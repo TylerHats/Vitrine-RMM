@@ -27,7 +27,7 @@ services:
     container_name: vitrine-rmm
     ports:
       - "8080:8080"
-      # Optional: expose 4433 ONLY if enabling the opt-in Intel vPro / AMT CIRA MPS module
+      # Optional: add this mapping to the repo's default docker-compose.yml ONLY if enabling opt-in Intel vPro / AMT CIRA MPS
       # - "4433:4433"
     volumes:
       # Named volumes are populated from the image with `node:node` ownership so `USER node` never hits EACCES
@@ -76,7 +76,7 @@ Vitrine RMM `v3.0.0` runs **100% natively without MeshCentral 2**. If you are mi
 ```bash
 MESHCENTRAL_HOSTNAME=mesh.example.com docker compose --profile full-stack up -d
 ```
-*   **Container-to-Container URL**: Inside Vitrine's Settings -> MeshCentral or Migration Hub, connect using `https://meshcentral:443`.
+*   **Container-to-Container URL**: Inside Vitrine's **Settings -> Code Signing, Proxy & Remote Engine** (or **Agent Migrations**), connect using `https://meshcentral:443`.
 *   **Self-Signed TLS**: Enable **Allow Self-Signed TLS** in Vitrine (or set `MESHCENTRAL_ALLOW_SELF_SIGNED=true`).
 *   **Post-Setup Lockdown**: Once your MeshCentral administrator account is created and a Login Token is generated, set `MESHCENTRAL_ALLOW_NEW_ACCOUNTS=false` and recreate the `meshcentral` container to close public registration.
 
@@ -105,27 +105,30 @@ docker compose up -d
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `PORT` | `8080` | HTTP/WebSocket listen port for Fastify control plane (`/api/*`, `/ws/agent`, `/ws/media/*`, `/ws/terminal`). |
+| `PORT` | `8080` | HTTP/WebSocket listen port for Fastify control plane (`/api/*`, `/ws/agent`, `/ws/media/:sessionId`, `/ws/terminal`, `/ws/telemetry`, `/ws/proxy-selftest`, `/ws/amt-kvm/:deviceId`). |
 | `HOST` | `0.0.0.0` | Network bind address inside the container. |
 | `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (`v19`), vault key, backups, WebM recordings, packages, signed agents, and macOS cache. |
 | `BRANDING_DIR` | `/app/branding` | Persistent storage for custom white-label logos (`logo.png` seeded on first boot if empty). |
 | `NODE_ENV` | `production` | Runtime mode (`production` disables cross-port dev CORS and enforces production OIDC HTTPS checks). |
 | `VITRINE_DOCKER` | `true` | Enables container-mode detection in System Updates (prevents in-place git self-pull inside immutable images). |
 | `VITRINE_TRUST_PROXY` | `false` | Set `true` **only** behind a trusted reverse proxy (`Nginx`, `Caddy`, `Traefik`, `Cloudflare Tunnel`) to honor `X-Forwarded-*` headers. |
-| `VITRINE_PUBLIC_URL` | *(unset)* | Explicit external base URL (e.g., `https://rmm.example.com`) used when generating agent enrollment & callback links. |
+| `VITRINE_PUBLIC_URL` *(alias `PUBLIC_URL`)* | *(unset)* | Explicit external base URL (e.g., `https://rmm.example.com`) used when generating agent enrollment & callback links. |
 | `VITRINE_ALLOWED_ORIGINS` | *(unset)* | Comma-separated extra CORS/WebSocket `Origin` allowlist entries beyond same-host and configured `custom_domain`. |
 | `VITRINE_MASTER_KEY` / `LAPS_MASTER_SECRET` | *(auto `.vault-key.json`)* | Optional explicit master key (min 16 chars; 64-hex-char 32-byte recommended) overriding `.vault-key.json`. |
-| `VITRINE_ALLOW_PRIVATE_OIDC` | `false` | Set `true` to allow OIDC discovery/token/JWKS endpoints on RFC1918/ULA private LAN addresses (HTTPS still required in production). |
+| `VITRINE_ALLOW_PRIVATE_OIDC` *(alias `ALLOW_LOCAL_OIDC`)* | `false` | Set `true` to allow OIDC discovery/token/JWKS endpoints on RFC1918/ULA private LAN addresses (HTTPS still required in production). |
+| `VITRINE_ALLOW_LOOPBACK_INTEGRATIONS` | `false` | Allow loopback (`127.0.0.1` / `localhost`) URLs for co-located integration targets during local testing. |
 | `FORCE_SECURE_COOKIE` | `false` | Forces `Secure` flag on `vitrine_session` cookies regardless of TLS termination headers. |
 | `MESHCENTRAL_ALLOW_SELF_SIGNED` | `false` | Global override allowing self-signed TLS certificates when connecting to optional MeshCentral 2 servers. |
 | `SMTP_ALLOW_SELF_SIGNED` | `false` | Global override allowing self-signed TLS certificates on outbound SMTP relays. |
 | `CODE_SIGNING_URL` | *(unset)* | Default HTTP/HTTPS URL for the Authenticode / RFC 3161 signing microservice (`POST /sign`). |
 | `CODE_SIGNING_API_KEY` | *(unset)* | Default signing API credential if configured via environment rather than Settings. |
 | `VITRINE_GITHUB_REPO` | `TylerHats/Vitrine-RMM` | GitHub `owner/repo` slug queried by the System Updates catalog checker and macOS universal release asset sync. |
+| `VITRINE_MACOS_RELEASE_URL` | *(unset)* | Optional custom HTTP/HTTPS URL override for downloading `vitrine-macos-universal.tar.gz` (useful for air-gapped or self-hosted mirrors). |
+| `VITRINE_ENABLE_GIT_SELF_PULL` / `VITRINE_DISABLE_GIT_SELF_PULL` | *(unset)* | Explicit overrides controlling bare-metal git self-updater pulls outside Docker deployments. |
 
 ### Exposed Ports
 *   **`8080/tcp`**: Primary HTTP & WebSocket control plane (place behind TLS reverse proxy for HTTPS & WSS).
-*   **`4433/tcp`**: Optional Intel vPro / AMT CIRA MPS TLS listener (active **only** when the `intel_amt` module is explicitly enabled & configured with TLS certificates).
+*   **`4433/tcp`**: Optional Intel vPro / AMT CIRA MPS TLS listener (active **only** when the `intel_amt` module is explicitly enabled & configured with TLS certificates for CIRA MPS, WS-MAN power control, and raw `KVMR` WebSocket bridging on `/ws/amt-kvm/:deviceId`).
 
 ---
 
