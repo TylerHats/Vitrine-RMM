@@ -1,6 +1,8 @@
 #include "posix_common.hpp"
 #include "posix_telemetry.hpp"
 #include "posix_tasks.hpp"
+#include "posix_pty.hpp"
+#include "posix_media.hpp"
 
 #include <deque>
 #include <libgen.h>
@@ -245,6 +247,8 @@ int main(int argc, char* argv[]) {
       // 1. Primary Persistent WSS / WS WebSocket Session (unless inside exponential backoff window)
       if (!onceFlag && nowSec >= nextWsRetryAt) {
         vitrine_posix::WsClient ws;
+        vitrine_posix::PosixPtyManager ptyMgr;
+        vitrine_posix::PosixMediaManager mediaMgr;
         std::string wsUrl = buildWsUrl(srv, tok, devId, variantStr);
         if (ws.connect(wsUrl, {{"x-vitrine-agent-token", tok}}, insecure, 8000)) {
           std::time_t sessionStart = std::time(nullptr);
@@ -284,12 +288,31 @@ int main(int argc, char* argv[]) {
                     if (!seenTasks.seenOrAdd(tid)) {
                       if (!vitrine_posix::executeAgentTask(
                               baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, *tv, &ws, traySeq)) {
+                        ptyMgr.closeAll();
+                        mediaMgr.stop();
+                        ws.close();
                         return 0;
                       }
                     }
                   }
                 } else if (mtype == "rpc_exec") {
                   vitrine_posix::handleRpcExec(ws, msg);
+                } else if (mtype == "pty_open") {
+                  ptyMgr.open(msg.getStr("ptyId"), msg.getStr("shell", "bash"),
+                              static_cast<int>(msg.getInt("cols", 120)),
+                              static_cast<int>(msg.getInt("rows", 34)), &ws);
+                } else if (mtype == "pty_input") {
+                  ptyMgr.writeInput(msg.getStr("ptyId"), msg.getStr("dataB64"));
+                } else if (mtype == "pty_resize") {
+                  ptyMgr.resize(msg.getStr("ptyId"),
+                                static_cast<int>(msg.getInt("cols", 120)),
+                                static_cast<int>(msg.getInt("rows", 34)));
+                } else if (mtype == "pty_close") {
+                  ptyMgr.close(msg.getStr("ptyId"));
+                } else if (mtype == "media_start") {
+                  mediaMgr.start(&ws, msg);
+                } else if (mtype == "media_stop" || mtype == "media_input" || mtype == "ghost_launch" || mtype == "set_quality") {
+                  mediaMgr.handleControl(msg, mtype);
                 } else if (mtype == "chat") {
                   std::string cmsg = vitrine_posix::trimStr(msg.getStr("message"));
                   if (!cmsg.empty()) {
@@ -303,6 +326,9 @@ int main(int argc, char* argv[]) {
                   vitrine_posix::writeAgentStatusFile(trayDir, true, lastOkEpoch, lastOkEpoch, sleepSec, 200, "wss");
                   if (!applyInboundResponsePayload(
                           msg, cfg, cfgPath, baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, &ws, traySeq, seenTasks)) {
+                    ptyMgr.closeAll();
+                    mediaMgr.stop();
+                    ws.close();
                     return 0;
                   }
                 }
@@ -323,6 +349,8 @@ int main(int argc, char* argv[]) {
             }
           }
 
+          ptyMgr.closeAll();
+          mediaMgr.stop();
           ws.close();
           if (std::time(nullptr) - sessionStart >= 15) {
             wsBackoffSec = 5;

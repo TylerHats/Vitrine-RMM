@@ -8,19 +8,27 @@ import os from 'os';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { initDatabase, closeDatabase, db, BRANDING_DIR_PATH, APP_VERSION } from './db/index.js';
+import { backfillAuditLogChain } from './services/audit/index.js';
 import { registerApiRoutes } from './routes/api.js';
 import {
   extractAuthContext,
   isSessionTokenActive,
   isTechnicianOrAbove,
+  isSuperAdminRole,
   canUserAccessTenant,
   hasUserPermission,
-  consumeEphemeralWsTicket
+  consumeEphemeralWsTicket,
+  extractUserFromWsTicket
 } from './services/auth/index.js';
 import { hmacVerifyToken } from './services/vault/index.js';
 import { meshBridge } from './services/meshcentral/index.js';
 import { agentSocketHub } from './services/agent/socketHub.js';
+import { mediaHub } from './services/media/mediaHub.js';
+import { amtMpsServer } from './services/amt/mpsServer.js';
+import { handleAmtKvmWebSocket } from './services/amt/kvmRedir.js';
+import { codeSigningService } from './services/signing/index.js';
 import { startScheduler, stopScheduler } from './services/scheduler/index.js';
+import { isModuleEnabled } from './services/modules/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -194,6 +202,8 @@ function buildContentSecurityPolicy(): string {
 
 async function startServer() {
   initDatabase();
+  backfillAuditLogChain();
+  void codeSigningService.autoResignTemplatesOnVersionUpdate().catch(() => {});
   meshBridge.checkConfig();
 
   const server = Fastify({
@@ -248,6 +258,11 @@ async function startServer() {
   });
 
   await server.register(fastifyWebsocket);
+
+  // Raw binary stream support (Reverse Proxy Upload Probe + High-Speed Chunked File Transfer)
+  server.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_req, payload, done) => {
+    done(null, payload);
+  });
 
   // ============================================================================
   // Branding Assets Static Endpoint (/branding/*) — Raster Images Only
@@ -414,72 +429,132 @@ async function startServer() {
       );
 
       let relay: { write: (data: string) => void; resize: (cols: number, rows: number) => void; close: () => void } | null = null;
+      let usedProtocol = 'ms2-pty';
       if (dev.status === 'online' || dev.status === 'isolated') {
-        relay = await meshBridge.openInteractiveTerminalRelay(dev.id, {
-          runAs: currentRunAs,
-          shell: currentShell,
-          cols: currentCols,
-          rows: currentRows,
-          onData: (chunk) => {
-            if (gen !== openGeneration || socket.readyState !== 1) return;
-            try {
-              socket.send(JSON.stringify({ type: 'output', data: chunk }));
-            } catch {}
-          },
-          onReady: ({ protocol, recorded }) => {
-            if (gen !== openGeneration || socket.readyState !== 1) return;
-            try {
-              socket.send(
-                JSON.stringify({
-                  type: 'status',
-                  mode: 'pty',
-                  deviceId: dev.id,
-                  shell: currentShell,
-                  runAs: currentRunAs,
-                  protocol,
-                  recorded
-                })
-              );
-            } catch {}
-          },
-          onClose: (reason) => {
-            if (gen !== openGeneration) return;
-            activeRelay = null;
-            if (terminalMode === 'pty') {
-              terminalMode = 'line_fallback';
+        if (agentSocketHub.isConnected(dev.id)) {
+          relay = agentSocketHub.openPtySession(dev.id, {
+            runAs: currentRunAs,
+            shell: currentShell,
+            cols: currentCols,
+            rows: currentRows,
+            onData: (chunk) => {
+              if (gen !== openGeneration || socket.readyState !== 1) return;
+              try {
+                socket.send(JSON.stringify({ type: 'output', data: chunk }));
+              } catch {}
+            },
+            onReady: (protocol) => {
+              if (gen !== openGeneration || socket.readyState !== 1) return;
+              try {
+                socket.send(
+                  JSON.stringify({
+                    type: 'status',
+                    mode: 'pty',
+                    deviceId: dev.id,
+                    shell: currentShell,
+                    runAs: currentRunAs,
+                    protocol,
+                    recorded: false
+                  })
+                );
+              } catch {}
+            },
+            onExit: (reason) => {
+              if (gen !== openGeneration) return;
+              activeRelay = null;
+              if (terminalMode === 'pty') {
+                terminalMode = 'line_fallback';
+              }
+              if (socket.readyState === 1) {
+                try {
+                  socket.send(
+                    JSON.stringify({
+                      type: 'output',
+                      data: `\r\n\x1b[33m[Native PTY Closed] ${reason || 'Remote shell disconnected.'}\x1b[0m\r\n`
+                    })
+                  );
+                  socket.send(
+                    JSON.stringify({
+                      type: 'status',
+                      mode: 'line_fallback',
+                      deviceId: dev.id,
+                      shell: currentShell,
+                      runAs: currentRunAs
+                    })
+                  );
+                } catch {}
+              }
             }
-            if (socket.readyState === 1) {
+          });
+          if (relay) usedProtocol = 'vitrine-native-pty';
+        }
+        if (!relay) {
+          relay = await meshBridge.openInteractiveTerminalRelay(dev.id, {
+            runAs: currentRunAs,
+            shell: currentShell,
+            cols: currentCols,
+            rows: currentRows,
+            onData: (chunk) => {
+              if (gen !== openGeneration || socket.readyState !== 1) return;
+              try {
+                socket.send(JSON.stringify({ type: 'output', data: chunk }));
+              } catch {}
+            },
+            onReady: ({ protocol, recorded }) => {
+              if (gen !== openGeneration || socket.readyState !== 1) return;
+              try {
+                socket.send(
+                  JSON.stringify({
+                    type: 'status',
+                    mode: 'pty',
+                    deviceId: dev.id,
+                    shell: currentShell,
+                    runAs: currentRunAs,
+                    protocol,
+                    recorded
+                  })
+                );
+              } catch {}
+            },
+            onClose: (reason) => {
+              if (gen !== openGeneration) return;
+              activeRelay = null;
+              if (terminalMode === 'pty') {
+                terminalMode = 'line_fallback';
+              }
+              if (socket.readyState === 1) {
+                try {
+                  socket.send(
+                    JSON.stringify({
+                      type: 'output',
+                      data: `\r\n\x1b[33m[PTY Closed] ${reason || 'Remote tunnel disconnected.'}\x1b[0m\r\n`
+                    })
+                  );
+                  socket.send(
+                    JSON.stringify({
+                      type: 'status',
+                      mode: 'line_fallback',
+                      deviceId: dev.id,
+                      shell: currentShell,
+                      runAs: currentRunAs
+                    })
+                  );
+                } catch {}
+              }
+            },
+            onError: (err) => {
+              if (gen !== openGeneration || socket.readyState !== 1) return;
               try {
                 socket.send(
                   JSON.stringify({
                     type: 'output',
-                    data: `\r\n\x1b[33m[PTY Closed] ${reason || 'Remote tunnel disconnected.'}\x1b[0m\r\n`
-                  })
-                );
-                socket.send(
-                  JSON.stringify({
-                    type: 'status',
-                    mode: 'line_fallback',
-                    deviceId: dev.id,
-                    shell: currentShell,
-                    runAs: currentRunAs
+                    data: `\r\n\x1b[31m[PTY Error] ${err}\x1b[0m\r\n`
                   })
                 );
               } catch {}
             }
-          },
-          onError: (err) => {
-            if (gen !== openGeneration || socket.readyState !== 1) return;
-            try {
-              socket.send(
-                JSON.stringify({
-                  type: 'output',
-                  data: `\r\n\x1b[31m[PTY Error] ${err}\x1b[0m\r\n`
-                })
-              );
-            } catch {}
-          }
-        });
+          });
+        }
       }
 
       if (gen !== openGeneration || socket.readyState !== 1) {
@@ -497,12 +572,12 @@ async function startServer() {
           `aud-pty-${crypto.randomUUID()}`,
           auth.user.username,
           dev.id,
-          `Opened live MS2 PTY tunnel (${currentRunAs.toUpperCase()}/${currentShell}) on ${dev.hostname}`
+          `Opened live PTY tunnel (${usedProtocol} · ${currentRunAs.toUpperCase()}/${currentShell}) on ${dev.hostname}`
         );
         socket.send(
           JSON.stringify({
             type: 'output',
-            data: `\x1b[36m[Vitrine Live PTY — ${dev.hostname} (${currentShell.toUpperCase()} / ${currentRunAs.toUpperCase()})]\x1b[0m\r\n`
+            data: `\x1b[36m[Vitrine Live PTY (${usedProtocol === 'vitrine-native-pty' ? 'Native WSS ConPTY/PTY' : 'MS2 Relay'}) — ${dev.hostname} (${currentShell.toUpperCase()} / ${currentRunAs.toUpperCase()})]\x1b[0m\r\n`
           })
         );
         socket.send(
@@ -974,11 +1049,192 @@ async function startServer() {
   });
 
   // ============================================================================
+  // Reverse Proxy WebSocket Self-Test Probe (/ws/proxy-selftest)
+  // ============================================================================
+  server.get('/ws/proxy-selftest', { websocket: true }, (rawSocket, req) => {
+    const socket = (rawSocket as any).socket || rawSocket;
+    if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, req.headers.host)) {
+      try {
+        socket.close(1008, 'Cross-origin WebSocket rejected');
+      } catch {}
+      return;
+    }
+    const auth = extractAuthContext(req);
+    if (!auth) {
+      const settingsRow = (db.prepare('SELECT is_onboarded, oobe_completed FROM settings WHERE id = 1').get() || {}) as any;
+      if (settingsRow.is_onboarded || settingsRow.oobe_completed) {
+        try {
+          socket.close(1008, 'Authentication required');
+        } catch {}
+        return;
+      }
+    }
+    try {
+      socket.send(
+        JSON.stringify({
+          type: 'proxy_ws_ready',
+          ts: Date.now(),
+          forwardedProto: req.headers['x-forwarded-proto'] || req.protocol || 'http'
+        })
+      );
+    } catch {}
+
+    socket.on('message', (data: Buffer | string, isBinary: boolean) => {
+      try {
+        if (isBinary) {
+          const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+          socket.send(buf, { binary: true });
+        } else {
+          const text = data.toString();
+          if (text.startsWith('ping:')) {
+            socket.send(`pong:${text.slice(5)}`);
+          } else {
+            socket.send(JSON.stringify({ type: 'echo', bytes: Buffer.byteLength(text), ts: Date.now() }));
+          }
+        }
+      } catch {}
+    });
+  });
+
+  // ============================================================================
   // Native & Companion Agent Bidirectional WebSocket Hub (/ws/agent)
   // ============================================================================
   server.get('/ws/agent', { websocket: true }, (rawSocket, req) => {
     const socket = (rawSocket as any).socket || rawSocket;
     agentSocketHub.handleConnection(socket, req);
+  });
+
+  // ============================================================================
+  // Native Live Screen & Ghost Session Binary Media Relay (/ws/media/:sessionId)
+  // ============================================================================
+  server.get('/ws/media/:sessionId', { websocket: true }, (rawSocket, req) => {
+    const socket = (rawSocket as any).socket || rawSocket;
+    if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, req.headers.host)) {
+      try {
+        socket.close(1008, 'Cross-origin WebSocket rejected');
+      } catch {}
+      return;
+    }
+
+    const params = (req.params || {}) as { sessionId?: string };
+    const sessionId = String(params.sessionId || '').trim();
+    const sess = mediaHub.getSession(sessionId);
+    if (!sess) {
+      try {
+        socket.close(1008, 'Media session not found or expired');
+      } catch {}
+      return;
+    }
+
+    const query = (req.query || {}) as Record<string, string>;
+    const authCtx = extractAuthContext(req);
+    const ticketUser = !authCtx && query.ticket ? extractUserFromWsTicket(query.ticket) : null;
+    const authedUser = authCtx?.user || ticketUser;
+
+    let authorizedGuest = false;
+    if (!authedUser && query.ticket) {
+      const consumed = consumeEphemeralWsTicket(query.ticket);
+      if (consumed?.grantId) {
+        const grant = db
+          .prepare('SELECT id, status, expires_at, can_remote_screen, can_ghost_session, device_ids_json FROM guest_access_grants WHERE id = ?')
+          .get(consumed.grantId) as any;
+        if (grant && grant.status === 'active' && grant.expires_at && new Date(grant.expires_at).getTime() > Date.now()) {
+          try {
+            const allowedIds: string[] = JSON.parse(grant.device_ids_json || '[]');
+            const modeAllowed = sess.mode === 'ghost' ? Boolean(grant.can_ghost_session) : Boolean(grant.can_remote_screen);
+            if (allowedIds.includes(sess.deviceId) && modeAllowed) {
+              authorizedGuest = true;
+            }
+          } catch {}
+        }
+      }
+    }
+
+    if (!authedUser && !authorizedGuest) {
+      try {
+        socket.close(1008, 'Authentication required');
+      } catch {}
+      return;
+    }
+
+    if (authedUser) {
+      const dev = db.prepare('SELECT tenant_id FROM devices WHERE id = ?').get(sess.deviceId) as { tenant_id?: string } | undefined;
+      if (
+        !dev ||
+        !isTechnicianOrAbove(authedUser.role) ||
+        !hasUserPermission(authedUser, 'remote:connect') ||
+        !canUserAccessTenant(authedUser, dev.tenant_id || null) ||
+        (sess.mode === 'ghost' && !isSuperAdminRole(authedUser.role) && !hasUserPermission(authedUser, 'remote:unattended'))
+      ) {
+        try {
+          socket.close(1008, 'Forbidden');
+        } catch {}
+        return;
+      }
+    }
+
+    if (!mediaHub.attachViewer(sessionId, socket)) {
+      try {
+        socket.close(1008, 'Session unavailable');
+      } catch {}
+      return;
+    }
+
+    socket.on('message', (raw: Buffer | string) => {
+      try {
+        const msg = JSON.parse(typeof raw === 'string' ? raw : raw.toString('utf8'));
+        if (msg && typeof msg === 'object') {
+          mediaHub.forwardViewerMessage(sessionId, msg);
+        }
+      } catch {}
+    });
+
+    const cleanup = () => {
+      mediaHub.detachViewer(sessionId, socket);
+    };
+    socket.on('close', cleanup);
+    socket.on('error', cleanup);
+  });
+
+  // ============================================================================
+  // Intel AMT / vPro Hardware KVM Redirection Bridge (/ws/amt-kvm/:deviceId)
+  // ============================================================================
+  server.get('/ws/amt-kvm/:deviceId', { websocket: true }, (rawSocket, req) => {
+    const socket = (rawSocket as any).socket || rawSocket;
+    if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, req.headers.host)) {
+      try {
+        socket.close(1008, 'Cross-origin WebSocket rejected');
+      } catch {}
+      return;
+    }
+
+    if (!isModuleEnabled('intel_amt')) {
+      try {
+        socket.close(1008, 'Intel AMT module is disabled');
+      } catch {}
+      return;
+    }
+
+    const params = (req.params || {}) as { deviceId?: string };
+    const deviceId = String(params.deviceId || '').trim();
+    const query = (req.query || {}) as Record<string, string>;
+    const authCtx = extractAuthContext(req);
+    const ticketUser = !authCtx && query.ticket ? extractUserFromWsTicket(query.ticket) : null;
+    const authedUser = authCtx?.user || ticketUser;
+    if (!authedUser || !isTechnicianOrAbove(authedUser.role) || !hasUserPermission(authedUser, 'remote:connect')) {
+      try {
+        socket.close(1008, 'Authentication required');
+      } catch {}
+      return;
+    }
+    const dev = db.prepare('SELECT tenant_id FROM devices WHERE id = ?').get(deviceId) as { tenant_id?: string } | undefined;
+    if (!dev || !canUserAccessTenant(authedUser, dev.tenant_id || null)) {
+      try {
+        socket.close(1008, 'Device unavailable');
+      } catch {}
+      return;
+    }
+    void handleAmtKvmWebSocket(socket, deviceId);
   });
 
   // ============================================================================
@@ -1027,8 +1283,9 @@ async function startServer() {
     return reply.status(404).send({ error: 'Endpoint Not Found' });
   });
 
-  // Start periodic background tasks
+  // Start periodic background tasks & opt-in Intel AMT MPS listener (if configured + enabled)
   startScheduler();
+  amtMpsServer.syncFromDatabase();
 
   const PORT = parseInt(process.env.PORT || '8080', 10);
   const HOST = process.env.HOST || '0.0.0.0';
@@ -1036,6 +1293,8 @@ async function startServer() {
   const gracefulShutdown = async (signal: string) => {
     console.log(`\n[Vitrine RMM] Received ${signal} — shutting down cleanly...`);
     stopScheduler();
+    amtMpsServer.stop();
+    mediaHub.shutdown();
     agentSocketHub.shutdown();
     try {
       await server.close();

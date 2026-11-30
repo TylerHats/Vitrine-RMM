@@ -17,11 +17,15 @@ import {
   BellRing,
   BookOpen,
   ScrollText,
-  Video
+  Video,
+  HardDrive,
+  ShieldAlert,
+  ArrowRightLeft
 } from 'lucide-react';
 import { AuthUser } from '../types/index.js';
 import { isSuperAdmin as checkIsSuperAdmin } from '../utils/permissions.js';
 import { sanitizeSafeUrl } from '../utils/urlSafety.js';
+import { DEFAULT_ENABLED_MODULES, type EnabledModulesMap, type FeatureModuleKey } from '../utils/modules.js';
 
 interface SidebarProps {
   currentView: string;
@@ -37,6 +41,7 @@ interface SidebarProps {
   currentUser?: AuthUser | null;
   meshConnected?: boolean;
   appVersion?: string;
+  enabledModules?: EnabledModulesMap;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -52,7 +57,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
   currentUser,
   meshConnected = false,
-  appVersion = '2.8.0'
+  appVersion = '3.0.0',
+  enabledModules = DEFAULT_ENABLED_MODULES
 }) => {
   const isClientAdmin = currentUser?.role === 'client_admin';
   const isSuperAdmin = Boolean(currentUser && checkIsSuperAdmin(currentUser));
@@ -68,14 +74,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'recordings', label: 'Session Recordings', icon: Video, allowClient: false }
   ].filter((item) => !isClientAdmin || item.allowClient);
 
-  const infraNavItems = [
-    { id: 'documentation', label: 'Documentation', icon: BookOpen, allowClient: true },
-    { id: 'topology', label: 'Network & Topology', icon: Network, allowClient: false },
-    { id: 'virtualization', label: 'Hypervisors & VMs', icon: Server, allowClient: false },
-    { id: 'psa', label: 'Tickets & Time', icon: Ticket, allowClient: false },
+  const infraNavItems: Array<{
+    id: string;
+    label: string;
+    icon: typeof BookOpen;
+    allowClient: boolean;
+    moduleKey?: FeatureModuleKey;
+  }> = [
+    { id: 'documentation', label: 'Documentation', icon: BookOpen, allowClient: true, moduleKey: 'documentation' as const },
+    { id: 'topology', label: 'Network & Topology', icon: Network, allowClient: false, moduleKey: 'network_topology' as const },
+    { id: 'virtualization', label: 'Hypervisors & VMs', icon: Server, allowClient: false, moduleKey: 'virtualization' as const },
+    { id: 'backups', label: 'Endpoint Backups', icon: HardDrive, allowClient: false, moduleKey: 'backups' as const },
+    { id: 'shadow-it', label: 'Shadow IT Detector', icon: ShieldAlert, allowClient: false, moduleKey: 'shadow_it' as const },
+    { id: 'psa', label: 'Tickets & Time', icon: Ticket, allowClient: false, moduleKey: 'psa_ticketing' as const },
     { id: 'audit', label: 'Audit Logs', icon: ScrollText, allowClient: false },
+    ...(isSuperAdmin ? [{ id: 'migrations', label: 'Agent Migrations', icon: ArrowRightLeft, allowClient: false }] : []),
     ...(isSuperAdmin ? [{ id: 'settings', label: 'Settings', icon: Settings, allowClient: false }] : [])
-  ].filter((item) => !isClientAdmin || item.allowClient);
+  ].filter((item) => {
+    if (isClientAdmin && !item.allowClient) return false;
+    if (item.moduleKey && !enabledModules[item.moduleKey]) return false;
+    return true;
+  });
 
   const handleNavClick = (id: string) => {
     onSelectView(id);
@@ -182,12 +201,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
           </button>
           <div style={{ fontSize: '0.73rem', color: 'var(--text-dim)', textAlign: 'right' }}>
-            Remote Engine
+            Agent Transport
             <br />
             {meshConnected ? (
-              <span style={{ color: 'var(--accent-success)', fontWeight: 600 }}>● Connected</span>
+              <span style={{ color: 'var(--accent-success)', fontWeight: 600 }}>● Native + MS2 Bridge</span>
             ) : (
-              <span style={{ color: 'var(--accent-warning)', fontWeight: 600 }}>○ Disconnected</span>
+              <span style={{ color: 'var(--accent-success)', fontWeight: 600 }}>● Native WSS Active</span>
             )}
           </div>
         </div>

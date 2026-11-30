@@ -307,8 +307,10 @@ inline void runCommandWithTimeout(
       while (true) {
         ssize_t n = ::read(outPipe[0], buf, sizeof(buf));
         if (n > 0) {
-          outStdout.append(buf, static_cast<size_t>(n));
-          if (outStdout.size() > 64000) outStdout.erase(0, outStdout.size() - 32000);
+          if (outStdout.size() < 2 * 1024 * 1024) {
+            size_t avail = (2 * 1024 * 1024) - outStdout.size();
+            outStdout.append(buf, std::min(static_cast<size_t>(n), avail));
+          }
         } else if (n == 0) {
           outOpen = false;
           break;
@@ -322,8 +324,10 @@ inline void runCommandWithTimeout(
       while (true) {
         ssize_t n = ::read(errPipe[0], buf, sizeof(buf));
         if (n > 0) {
-          outStderr.append(buf, static_cast<size_t>(n));
-          if (outStderr.size() > 32000) outStderr.erase(0, outStderr.size() - 16000);
+          if (outStderr.size() < 512 * 1024) {
+            size_t avail = (512 * 1024) - outStderr.size();
+            outStderr.append(buf, std::min(static_cast<size_t>(n), avail));
+          }
         } else if (n == 0) {
           errOpen = false;
           break;
@@ -349,8 +353,8 @@ inline void runCommandWithTimeout(
   } else if (WIFSIGNALED(status)) {
     outExitCode = 128 + WTERMSIG(status);
   }
-  if (outStdout.size() > 32000) outStdout = outStdout.substr(outStdout.size() - 32000);
-  if (outStderr.size() > 16000) outStderr = outStderr.substr(outStderr.size() - 16000);
+  if (outStdout.size() > 2 * 1024 * 1024) outStdout.resize(2 * 1024 * 1024);
+  if (outStderr.size() > 512 * 1024) outStderr.resize(512 * 1024);
 }
 
 inline void performSelfUninstall(
@@ -460,6 +464,61 @@ inline void sendTaskResult(
       15000);
 }
 
+inline bool performPosixOtaUpdate(
+    const std::string& srvUrl,
+    const std::string& token,
+    const std::string& expectedSha256,
+    bool headlessMode,
+    bool allowSelfSigned,
+    std::string& outErr) {
+#ifdef __APPLE__
+  std::string plat = "macos-universal";
+#else
+#if defined(__aarch64__) || defined(_M_ARM64)
+  std::string plat = headlessMode ? "linux-headless-arm64" : "linux-arm64";
+#else
+  std::string plat = headlessMode ? "linux-headless-x86_64" : "linux-x86_64";
+#endif
+#endif
+  char exeBuf[4096] = {0};
+  ssize_t n = ::readlink("/proc/self/exe", exeBuf, sizeof(exeBuf) - 1);
+  if (n <= 0) {
+    outErr = "Unable to resolve current executable path";
+    return false;
+  }
+  std::string curExe(exeBuf, static_cast<size_t>(n));
+  std::string tmpExe = curExe + ".ota.new";
+
+  HttpResponse res = httpGetBinary(
+      srvUrl + "/api/agent/ota-binary/" + plat,
+      {{"x-vitrine-agent-token", token}},
+      allowSelfSigned,
+      45000);
+  if (res.statusCode < 200 || res.statusCode >= 300 || res.body.size() < 4096) {
+    outErr = "OTA download failed (HTTP " + std::to_string(res.statusCode) + ")";
+    return false;
+  }
+  if (!writeTextFileAtomic(tmpExe, res.body, 0755)) {
+    outErr = "Failed to stage OTA binary to disk";
+    return false;
+  }
+  if (!expectedSha256.empty()) {
+    std::string actual = trimStr(runSimpleCmd(
+        "(sha256sum \"" + tmpExe + "\" 2>/dev/null || shasum -a 256 \"" + tmpExe + "\" 2>/dev/null) | awk '{print $1}'"));
+    if (toLowerAscii(actual) != toLowerAscii(expectedSha256)) {
+      ::unlink(tmpExe.c_str());
+      outErr = "OTA SHA-256 verification failed";
+      return false;
+    }
+  }
+  if (::rename(tmpExe.c_str(), curExe.c_str()) != 0) {
+    ::unlink(tmpExe.c_str());
+    outErr = "Failed to atomically replace executable";
+    return false;
+  }
+  return true;
+}
+
 inline bool executeAgentTask(
     const std::string& baseDir,
     const std::string& trayDir,
@@ -484,11 +543,137 @@ inline bool executeAgentTask(
     if (!pj.empty()) parseJson(pj, payload);
   }
 
-  if (ttype == "tray_notify" || ttype == "reboot_prompt") {
+  if (ttype == "tray_notify") {
     enqueueTrayInboxItem(trayDir, ++traySeq, serializeJson(taskVal), headlessMode);
     sendTaskResult(srvUrl, token, deviceId, taskId, 0,
         headlessMode ? "Headless agent ignored desktop prompt" : "Delivered to Linux desktop tray inbox",
         "", "", allowSelfSigned, ws);
+    return true;
+  }
+
+  if (ttype == "show_notice" || ttype == "reboot_prompt") {
+    enqueueTrayInboxItem(trayDir, ++traySeq, serializeJson(taskVal), headlessMode);
+    if (headlessMode) {
+      sendTaskResult(srvUrl, token, deviceId, taskId, 0, "Headless endpoint recorded notice", "", "", allowSelfSigned, ws);
+      return true;
+    }
+    std::string noticeId = payload.getStr("noticeId", taskId);
+    std::string bType = (ttype == "reboot_prompt" || payload.getStr("bannerType") == "reboot_prompt") ? "reboot_prompt" : "notice";
+    std::string title = payload.getStr("title", bType == "reboot_prompt" ? "System Restart Required" : "IT Maintenance Notice");
+    std::string msg = payload.getStr("message");
+    if (msg.empty()) msg = payload.getStr("body", "IT Support notification.");
+    std::string openUrl = payload.getStr("openUrlTarget");
+    bool isReboot = (bType == "reboot_prompt");
+    std::string ackBy = trimStr(runSimpleCmd("who | awk 'NR==1{print $1}'"));
+    if (ackBy.empty()) ackBy = "Desktop User";
+
+    std::string chosen = "dismiss";
+    int snoozeMin = 0;
+#ifdef __APPLE__
+    std::map<std::string, std::string> envVars;
+    envVars["VITRINE_B_TITLE"] = title;
+    envVars["VITRINE_B_MSG"] = msg;
+    int ec = 1;
+    std::string so, se;
+    std::string script = isReboot
+        ? "osascript -e 'button returned of (display dialog (system attribute \"VITRINE_B_MSG\") with title (system attribute \"VITRINE_B_TITLE\") buttons {\"Snooze 1h\", \"Acknowledge\", \"Reboot Now\"} default button \"Snooze 1h\")'"
+        : "osascript -e 'button returned of (display dialog (system attribute \"VITRINE_B_MSG\") with title (system attribute \"VITRINE_B_TITLE\") buttons {\"Dismiss\", \"Acknowledge\"} default button \"Acknowledge\")'";
+    runCommandWithTimeout(script, "bash", envVars, 120, ec, so, se);
+    std::string btn = trimStr(so);
+    if (btn == "Acknowledge") chosen = "acknowledge";
+    else if (btn == "Reboot Now") chosen = "reboot_now";
+    else if (btn.find("Snooze") != std::string::npos) { chosen = "snooze"; snoozeMin = 60; }
+#else
+    std::map<std::string, std::string> envVars;
+    envVars["VITRINE_B_TITLE"] = title;
+    envVars["VITRINE_B_MSG"] = msg;
+    envVars["VITRINE_B_URL"] = openUrl;
+    envVars["VITRINE_B_REBOOT"] = isReboot ? "1" : "0";
+    std::string guiSh = R"SH(
+DISP_LINE=$(ps -eo user=,args= | grep -E "Xorg|gnome-shell|plasmashell|xfce4-session|wayfire|sway" | head -n1 || true)
+U=$(echo "$DISP_LINE" | awk '{print $1}')
+[ -z "$U" ] && U=$(who | awk 'NR==1{print $1}')
+[ -z "$U" ] && U=root
+UID_NUM=$(id -u "$U" 2>/dev/null || echo 1000)
+export DISPLAY=${DISPLAY:-:0}
+export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$UID_NUM/bus}
+run_as_user() {
+  if [ "$(id -u)" -eq 0 ] && [ "$U" != "root" ] && command -v su >/dev/null 2>&1; then
+    su -s /bin/sh "$U" -c "DISPLAY=$DISPLAY DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS $*"
+  else
+    sh -c "$*"
+  fi
+}
+if command -v zenity >/dev/null 2>&1; then
+  if [ "$VITRINE_B_REBOOT" = "1" ]; then
+    RES=$(run_as_user "zenity --question --title=\"$VITRINE_B_TITLE\" --text=\"$VITRINE_B_MSG\" --ok-label='Reboot Now' --cancel-label='Snooze 60m' --extra-button='Acknowledge' 2>/dev/null; ec=\$?; echo EC:\$ec")
+    case "$RES" in
+      *Acknowledge*) echo "acknowledge";;
+      *EC:0*) echo "reboot_now";;
+      *EC:1*) echo "snooze";;
+      *) echo "dismiss";;
+    esac
+  else
+    if [ -n "$VITRINE_B_URL" ]; then
+      RES=$(run_as_user "zenity --info --title=\"$VITRINE_B_TITLE\" --text=\"$VITRINE_B_MSG\" --ok-label='Acknowledge' --extra-button='Open Details' --extra-button='Dismiss' 2>/dev/null")
+      if [ "$RES" = "Open Details" ]; then
+        run_as_user "xdg-open \"$VITRINE_B_URL\" >/dev/null 2>&1 &"
+        echo "open_url"
+      elif [ "$RES" = "Dismiss" ]; then
+        echo "dismiss"
+      else
+        echo "acknowledge"
+      fi
+    else
+      run_as_user "zenity --info --title=\"$VITRINE_B_TITLE\" --text=\"$VITRINE_B_MSG\" --ok-label='Acknowledge' 2>/dev/null"
+      echo "acknowledge"
+    fi
+  fi
+elif command -v kdialog >/dev/null 2>&1; then
+  if [ "$VITRINE_B_REBOOT" = "1" ]; then
+    if run_as_user "kdialog --yesnocancel \"$VITRINE_B_MSG\" --title \"$VITRINE_B_TITLE\" --yes-label 'Reboot Now' --no-label 'Snooze 60m' 2>/dev/null"; then
+      echo "reboot_now"
+    else
+      echo "snooze"
+    fi
+  else
+    run_as_user "kdialog --msgbox \"$VITRINE_B_MSG\" --title \"$VITRINE_B_TITLE\" 2>/dev/null"
+    echo "acknowledge"
+  fi
+elif command -v notify-send >/dev/null 2>&1; then
+  run_as_user "notify-send -u critical \"$VITRINE_B_TITLE\" \"$VITRINE_B_MSG\"" || true
+  echo "acknowledge"
+else
+  echo "dismiss"
+fi
+)SH";
+    int ec = 0;
+    std::string so, se;
+    runCommandWithTimeout(guiSh, "bash", envVars, 120, ec, so, se);
+    std::string outLine = trimStr(so);
+    if (outLine == "acknowledge" || outLine == "open_url" || outLine == "reboot_now" || outLine == "snooze") {
+      chosen = outLine;
+      if (chosen == "snooze") snoozeMin = 60;
+    }
+#endif
+    std::ostringstream ackJs;
+    ackJs << "{\"noticeId\":\"" << jsonEscape(noticeId) << "\""
+          << ",\"bannerType\":\"" << jsonEscape(bType) << "\""
+          << ",\"action\":\"" << jsonEscape(chosen) << "\""
+          << ",\"snoozeMinutes\":" << snoozeMin
+          << ",\"acknowledgedBy\":\"" << jsonEscape(ackBy) << "\"}";
+    httpPostJson(
+        srvUrl + "/api/agent/banner-ack",
+        ackJs.str(),
+        {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", token}},
+        allowSelfSigned,
+        8000);
+    if (isReboot && chosen == "reboot_now") {
+      int rEc = 0;
+      std::string rSo, rSe;
+      runCommandWithTimeout("shutdown -r +1 \"IT Support restart approved\" >/dev/null 2>&1 || reboot", "bash", {}, 10, rEc, rSo, rSe);
+    }
+    sendTaskResult(srvUrl, token, deviceId, taskId, 0, "Banner interaction: " + chosen, "", "", allowSelfSigned, ws);
     return true;
   }
 
@@ -498,6 +683,43 @@ inline bool executeAgentTask(
                                   static_cast<int>(payload.getInt("port", 9)), err);
     sendTaskResult(srvUrl, token, deviceId, taskId, ok ? 0 : 1,
         ok ? ("Magic packet relayed to " + payload.getStr("mac")) : "", err, "", allowSelfSigned, ws);
+    return true;
+  }
+
+  if (ttype == "elevate_session") {
+    std::string credSrc = payload.getStr("credSource", "end_user_uac");
+    int ec = 1;
+    std::string so, se;
+    if (::geteuid() == 0) {
+      ec = 0;
+      so = "0\nAlready running as root";
+    } else if (credSrc == "end_user_uac") {
+      runCommandWithTimeout(
+#ifdef __APPLE__
+        "osascript -e 'do shell script \"id -u\" with administrator privileges'",
+#else
+        "pkexec id -u",
+#endif
+        "bash", {}, 30, ec, so, se);
+    } else {
+      std::map<std::string, std::string> envVars;
+      envVars["VITRINE_PARAM_USER"] = payload.getStr("adminUsername");
+      envVars["VITRINE_PARAM_PASS"] = payload.getStr("adminPassword");
+      runCommandWithTimeout(
+        "printf '%s\\n' \"$VITRINE_PARAM_PASS\" | sudo -S id -u 2>/dev/null || printf '%s\\n' \"$VITRINE_PARAM_PASS\" | su -c 'id -u' \"$VITRINE_PARAM_USER\"",
+        "bash", envVars, 15, ec, so, se);
+    }
+    sendTaskResult(srvUrl, token, deviceId, taskId, ec, so, se, "", allowSelfSigned, ws);
+    return true;
+  }
+
+  if (ttype == "self_update") {
+    std::string updErr;
+    bool ok = performPosixOtaUpdate(srvUrl, token, payload.getStr("sha256"), headlessMode, allowSelfSigned, updErr);
+    sendTaskResult(srvUrl, token, deviceId, taskId, ok ? 0 : 1,
+        ok ? ("Updated binary to " + payload.getStr("targetVersion", "latest") + "; restarting") : "",
+        updErr, "", allowSelfSigned, ws);
+    if (ok) return false;
     return true;
   }
 

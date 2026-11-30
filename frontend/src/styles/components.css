@@ -492,6 +492,7 @@
   transform: translateY(-1px);
 }
 
+.btn-glass.btn-primary,
 .btn-primary {
   background: linear-gradient(135deg, var(--primary) 0%, #2563eb 100%);
   color: #ffffff;
@@ -499,7 +500,11 @@
   box-shadow: 0 0 15px var(--primary-glow);
 }
 
+.btn-glass.btn-primary:hover,
 .btn-primary:hover {
+  background: linear-gradient(135deg, var(--primary) 0%, #2563eb 100%);
+  color: #ffffff;
+  border-color: transparent;
   filter: brightness(1.1);
   transform: translateY(-1px);
   box-shadow: 0 0 22px var(--primary-glow);
@@ -807,16 +812,50 @@
 }
 
 @media (max-width: 600px) {
-  .metrics-grid {
+  .app-shell:not(.force-desktop-view) .metrics-grid {
     grid-template-columns: 1fr;
   }
 
-  .topbar-search {
+  .app-shell:not(.force-desktop-view) .topbar {
+    padding: 0 0.6rem;
+    gap: 0.35rem;
+    overflow: hidden;
+  }
+
+  .app-shell:not(.force-desktop-view) .topbar-left {
+    gap: 0.4rem;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .app-shell:not(.force-desktop-view) .topbar-search {
     display: none;
   }
 
-  #btn-gen-installer span {
-    display: none;
+  .app-shell:not(.force-desktop-view) .topbar-tenant-select {
+    min-width: 0 !important;
+    max-width: 105px !important;
+    padding: 0.34rem 0.4rem !important;
+    font-size: 0.74rem;
+  }
+
+  .app-shell:not(.force-desktop-view) .topbar-right {
+    gap: 0.22rem;
+    flex-shrink: 1;
+    min-width: 0;
+  }
+
+  .app-shell:not(.force-desktop-view) .topbar-right .btn-glass {
+    padding: 0.36rem 0.42rem;
+  }
+
+  .app-shell:not(.force-desktop-view) .mesh-status-indicator,
+  .app-shell:not(.force-desktop-view) #btn-gen-installer span,
+  .app-shell:not(.force-desktop-view) #btn-quicksupport-queue span,
+  .app-shell:not(.force-desktop-view) #btn-vendor-access span,
+  .app-shell:not(.force-desktop-view) .topbar-user-avatar,
+  .app-shell:not(.force-desktop-view) .topbar-user-meta {
+    display: none !important;
   }
 
   .tab-list {
@@ -919,12 +958,100 @@
   }
 }
 
+.devices-filter-grid {
+  display: grid;
+  grid-template-columns: minmax(190px, 1.4fr) repeat(4, minmax(135px, 1fr)) auto;
+  gap: 0.65rem;
+  align-items: end;
+}
+
+.mobile-bottom-nav {
+  display: none;
+}
+
 @media (max-width: 768px) {
-  .grid-2,
-  .grid-3,
-  .grid-4 {
+  .app-shell:not(.force-desktop-view) {
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  .app-shell:not(.force-desktop-view) .devices-filter-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .app-shell:not(.force-desktop-view) .devices-filter-grid > div:first-child {
+    grid-column: 1 / -1;
+  }
+
+  .app-shell:not(.force-desktop-view) .grid-2,
+  .app-shell:not(.force-desktop-view) .grid-3,
+  .app-shell:not(.force-desktop-view) .grid-4 {
     grid-template-columns: 1fr;
   }
+
+  .app-shell:not(.force-desktop-view) .content-container {
+    padding-bottom: 5.5rem;
+  }
+
+  .app-shell:not(.force-desktop-view) .mobile-bottom-nav {
+    display: flex;
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    z-index: 60;
+    background: var(--glass-bg, rgba(15, 23, 42, 0.94));
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border-top: 1px solid var(--glass-border);
+    padding: 0.45rem 0.5rem calc(0.45rem + env(safe-area-inset-bottom, 0px));
+    justify-content: space-around;
+    align-items: center;
+  }
+}
+
+.mobile-bottom-item {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.18rem;
+  font-size: 0.68rem;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0.3rem 0.55rem;
+  border-radius: 8px;
+}
+
+.mobile-bottom-item.active {
+  color: var(--primary);
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.app-shell.force-desktop-view {
+  min-width: 1280px;
+  overflow-x: auto;
+}
+
+.app-shell.force-desktop-view .sidebar {
+  transform: none !important;
+  width: var(--sidebar-width) !important;
+}
+
+.app-shell.force-desktop-view .main-wrapper {
+  margin-left: var(--sidebar-width) !important;
+  width: calc(100% - var(--sidebar-width)) !important;
+  max-width: none !important;
+}
+
+.app-shell.force-desktop-view .mobile-menu-btn {
+  display: none !important;
+}
+
+.app-shell.force-desktop-view .topbar-search {
+  display: flex !important;
 }
 
 .hover-underline:hover {

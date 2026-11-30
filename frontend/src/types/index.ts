@@ -41,6 +41,7 @@ export interface Device {
   quarantined: number;
   intel_amt_enabled: number;
   intel_amt_reachable?: number;
+  has_amt_mebx_password?: boolean;
   last_seen: string;
   created_at: string;
   enrolled_at?: string;
@@ -128,6 +129,15 @@ export interface ConditionAlertRule {
   autoResolveTicket: boolean;
   psaNoteOnUpdate?: boolean;
   psaNoteType?: 'Internal' | 'Public';
+  eventIdsCsv?: string;
+  eventLogName?: string;
+  eventSourceFilter?: string;
+  eventLevel?: string;
+  customFieldKey?: string;
+  customFieldOperator?: 'eq' | 'neq' | 'contains' | 'gt' | 'lt' | 'is_empty' | 'is_not_empty';
+  customFieldTargetValue?: string;
+  directEmailRecipients?: string[];
+  directEmailUserIds?: string[];
 }
 
 export interface TrayMenuItem {
@@ -142,6 +152,22 @@ export interface TrayMenuItem {
     | 'custom_message';
   target?: string;
   enabled?: boolean;
+}
+
+export interface BannerConfig {
+  title: string;
+  body: string;
+  accentColor: string;
+  headerLabel: string;
+  themeMode: 'inherit' | 'dark' | 'light' | 'system';
+  openUrlLabel: string;
+  openUrlTarget: string;
+  allowAcknowledge: boolean;
+  allowDismiss: boolean;
+  allowSnooze: boolean;
+  snoozeIntervalsMin: number[];
+  allowRebootNow: boolean;
+  countdownSec: number;
 }
 
 export interface Policy {
@@ -191,7 +217,6 @@ export interface Policy {
   bitlocker_enforced?: number | boolean;
   bitlocker_enforcement?: number | boolean;
   backup_policy_id?: string | null;
-  mdm_profile_id?: string | null;
   alert_rules?: ConditionAlertRule[];
   alert_rules_json?: string | null;
   tray_brand_name?: string | null;
@@ -204,6 +229,8 @@ export interface Policy {
   tray_support_email?: string | null;
   tray_menu_items?: TrayMenuItem[];
   tray_menu_items_json?: string | null;
+  banner_config?: BannerConfig | null;
+  banner_config_json?: string | null;
   companion_auto_deploy?: number | boolean | null;
 }
 
@@ -250,6 +277,51 @@ export interface ScriptItem {
   timeout_sec?: number;
   is_builtin?: number | boolean;
   tenant_id?: string | null;
+  custom_field_key?: string | null;
+  custom_field_mode?: 'markers' | 'json' | 'regex' | 'raw' | string;
+  custom_field_pattern?: string | null;
+}
+
+export interface ScriptVersionItem {
+  id: string;
+  script_id: string;
+  version_number: number;
+  name: string;
+  language: string;
+  code: string;
+  change_note?: string;
+  created_by?: string;
+  created_at: string;
+}
+
+export interface AuditVerifyResult {
+  valid: boolean;
+  totalChecked: number;
+  genesisHash: string | null;
+  headHash: string | null;
+  brokenAtSeq: number | null;
+  brokenId: string | null;
+  reason?: string;
+  verifiedAt: string;
+}
+
+export interface ProcessTreeItem {
+  pid: number;
+  ppid: number;
+  name: string;
+  user: string;
+  cpu: number;
+  memoryMb: number;
+  threads?: number;
+  commandLine?: string;
+}
+
+export interface StartupItem {
+  name: string;
+  location: string;
+  registryPath: string;
+  command: string;
+  enabled: boolean;
 }
 
 export interface SelfHealingMonitor {
@@ -354,6 +426,11 @@ export interface Settings {
   smtp_pass: string;
   smtp_from: string;
   smtp_tls?: number | boolean;
+  high_priority_email_recipients?: string;
+  digest_enabled?: number | boolean;
+  digest_schedule?: 'daily' | 'weekly' | string;
+  digest_recipients?: string;
+  digest_last_sent_at?: string | null;
   itflow_url: string;
   itflow_api_key: string;
   psa_webhook_secret?: string;
@@ -367,11 +444,24 @@ export interface Settings {
   code_signing_url?: string;
   code_signing_api_key?: string;
   code_signing_enabled?: number | boolean;
+  code_signing_auth_mode?: 'none' | 'bearer' | 'x_api_key' | 'custom_header';
+  code_signing_custom_header?: string;
+  code_signing_timeout_ms?: number;
+  code_signing_allow_self_signed?: number | boolean;
+  code_signing_auto_resign_on_update?: number | boolean;
   code_signing_sign_scripts?: number | boolean;
   code_signing_sign_agents?: number | boolean;
   code_signing_sign_assemblies?: number | boolean;
   code_signing_sign_ms2_binary?: number | boolean;
   code_signing_strict_verify?: number | boolean;
+  enabled_modules?: Record<string, boolean>;
+  enabled_modules_json?: string | null;
+  amt_mps_fqdn?: string;
+  amt_mps_port?: number;
+  amt_mps_tls_cert_pem?: string;
+  amt_mps_tls_key?: string;
+  has_amt_mps_tls_key?: boolean;
+  amt_randomize_mebx_passwords?: number | boolean;
   installer_download_role?: string;
   installer_require_ticket?: number | boolean;
   installer_gui_style?: 'modern_glass' | 'silent_headless' | 'native_ms2';
@@ -547,6 +637,8 @@ export interface SoftwareItem {
   highest_cvss: number;
   cve_list?: Array<{ id: string; cvss: number; severity: string; summary: string }>;
   auto_patchable: number | boolean;
+  package_manager?: string | null;
+  uninstall_command?: string | null;
 }
 
 export interface GuestAccessGrant {
@@ -646,6 +738,100 @@ export interface NetworkAppliance {
   metrics: Record<string, string | number>;
   alert_summary?: string | null;
   last_polled: string;
+  relay_device_id?: string | null;
+  redfish_enabled?: number | boolean;
+  redfish_url?: string;
+  redfish_username?: string;
+  has_redfish_password?: boolean;
+  redfish_metrics?: Record<string, any>;
+}
+
+export interface TopologyLink {
+  id: string;
+  tenant_id?: string;
+  tenantId?: string;
+  source_device_id?: string | null;
+  sourceDeviceId?: string | null;
+  source_name?: string;
+  sourceName?: string;
+  source_ip?: string;
+  sourceIp?: string;
+  source_port?: string;
+  sourcePort?: string;
+  target_name?: string;
+  targetName?: string;
+  target_ip?: string;
+  targetIp?: string;
+  target_mac?: string;
+  targetMac?: string;
+  target_port?: string;
+  targetPort?: string;
+  protocol: string;
+  vlan?: number | null;
+  speed_mbps?: number | null;
+  speedMbps?: number | null;
+  discovered_via_relay_id?: string | null;
+  discoveredViaRelayId?: string | null;
+}
+
+export interface RelayDeviceCandidate {
+  id: string;
+  tenantId: string;
+  siteId?: string | null;
+  hostname: string;
+  osType: string;
+  ipAddress: string;
+  status: string;
+  wsConnected: boolean;
+}
+
+export interface RelayConfigurationResponse {
+  tenants: Array<{
+    id: string;
+    name: string;
+    primaryRelayDeviceId: string | null;
+    fallbackRelayDeviceId: string | null;
+    primaryRelay: RelayDeviceCandidate | null;
+    fallbackRelay: RelayDeviceCandidate | null;
+    resolved: {
+      relayDeviceId: string | null;
+      hostname?: string;
+      slot: string;
+      online: boolean;
+      failoverUsed: boolean;
+    };
+  }>;
+  sites: Array<{
+    id: string;
+    tenantId: string;
+    name: string;
+    subnet: string;
+    primaryRelayDeviceId: string | null;
+    fallbackRelayDeviceId: string | null;
+    primaryRelay: RelayDeviceCandidate | null;
+    fallbackRelay: RelayDeviceCandidate | null;
+    resolved: {
+      relayDeviceId: string | null;
+      hostname?: string;
+      slot: string;
+      online: boolean;
+      failoverUsed: boolean;
+    };
+  }>;
+  candidates: RelayDeviceCandidate[];
+}
+
+export interface DeviceRelayAssignments {
+  deviceId: string;
+  isAssigned: boolean;
+  bindings: Array<{
+    scopeType: 'tenant' | 'site';
+    scopeId: string;
+    scopeName: string;
+    tenantId: string;
+    role: 'primary' | 'fallback';
+  }>;
+  summaryLabel: string;
 }
 
 export interface WakeChainStage {
@@ -693,6 +879,9 @@ export interface RemoteSessionDescriptor {
   sessionIsolation: string;
   audioPipeline: string;
   resolution: string;
+  transport?: 'native_wss' | 'meshcentral' | 'amt_kvm';
+  nativeWssConnected?: boolean;
+  mediaWsPath?: string | null;
   meshRelayUrl?: string | null;
   meshBridgeConnected?: boolean;
   shareLinkSource?: string;
@@ -950,6 +1139,7 @@ export interface AuthStatusResponse {
   mfaVerifiedUntil: string | null;
   isOnboarded: boolean;
   oidcEnabled: boolean;
+  enabled_modules?: Record<string, boolean>;
   branding: {
     brand_name: string;
     brand_logo_url: string;
@@ -971,6 +1161,7 @@ export interface PublicPortalConfig {
   quicksupport_icon_url?: string;
   quicksupport_theme_mode?: 'system' | 'dark' | 'light';
   code_signing_enabled: boolean;
+  enabled_modules?: Record<string, boolean>;
 }
 
 export interface ScheduledAutomation {
@@ -1113,6 +1304,7 @@ export interface PsaIntegration {
   default_board: string;
   auto_sync_tickets: boolean;
   auto_sync_assets: boolean;
+  auto_close_on_resolve?: number | boolean;
   enabled: boolean;
   last_synced_at?: string | null;
   last_status?: string | null;
@@ -1158,18 +1350,6 @@ export interface DeviceBackupJob {
   output?: string;
   started_at?: string;
   completed_at?: string | null;
-}
-
-export interface MdmProfile {
-  id: string;
-  name: string;
-  platform: 'macos' | 'windows' | 'linux';
-  profile_type: string;
-  tenant_id?: string | null;
-  payload_xml?: string;
-  settings?: Record<string, any>;
-  enabled: boolean;
-  created_at: string;
 }
 
 export interface CustomRole {
@@ -1476,4 +1656,29 @@ export interface ItflowTenantMappingSuggestion {
   suggested_client_name: string | null;
   confidence: number;
   match_reason: string;
+}
+
+export interface GlobalSearchHit {
+  kind: 'device' | 'tenant' | 'site' | 'appliance' | 'vm' | 'ticket' | 'doc';
+  id: string;
+  title: string;
+  subtitle: string;
+  status?: string;
+  os_type?: string;
+  ip_address?: string;
+  tenant_id?: string;
+  tenant_name?: string;
+  site_name?: string;
+  matchedField: string;
+  matchedValue: string;
+  matchType: 'exact' | 'prefix' | 'contains' | 'fuzzy';
+  score: number;
+}
+
+export interface GlobalSearchResponse {
+  query: string;
+  exactMatches: GlobalSearchHit[];
+  similarMatches: GlobalSearchHit[];
+  totalDevicesMatched: number;
+  totalEntitiesMatched: number;
 }

@@ -1587,8 +1587,8 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     db.prepare(`
       INSERT INTO psa_integrations (
         id, provider, name, base_url, client_id, api_key_encrypted, client_secret_encrypted,
-        default_board, auto_sync_tickets, auto_sync_assets, enabled
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        default_board, auto_sync_tickets, auto_sync_assets, auto_close_on_resolve, enabled
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       body.provider || 'halopsa',
@@ -1600,6 +1600,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       body.default_board || 'Service Desk',
       body.auto_sync_tickets !== false ? 1 : 0,
       body.auto_sync_assets ? 1 : 0,
+      (body as any).auto_close_on_resolve !== false ? 1 : 0,
       body.enabled !== false ? 1 : 0
     );
 
@@ -1743,7 +1744,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
   });
 
   // ============================================================================
-  // 7. Managed Endpoint Security (Defender Scan/Update, BitLocker Enable), Backups & MDM Profiles
+  // 7. Managed Endpoint Security (Defender Scan/Update, BitLocker Enable) & Backups
   // ============================================================================
   server.post('/api/devices/:id/security/action', async (request, reply) => {
     const { id } = request.params as { id: string };
@@ -2202,130 +2203,6 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
 
   server.post('/api/devices/:id/backup/run', handleRunDeviceBackup);
   server.post('/api/devices/:id/backups', handleRunDeviceBackup);
-
-  // MDM Compliance & Configuration Profiles (macOS mobileconfig / Windows CSP / Linux Policy)
-  server.get('/api/mdm-profiles', async (request) => {
-    const user = request.auth?.user;
-    const isGlobalUnrestricted = getAllowedTenantIds(user) === null;
-    const rows = db.prepare('SELECT * FROM mdm_profiles ORDER BY created_at DESC').all() as any[];
-    return rows
-      .filter((r) => (r.tenant_id ? canUserAccessTenant(user, r.tenant_id) : isGlobalUnrestricted))
-      .map((r) => ({
-        ...r,
-        enabled: Boolean(r.enabled),
-        settings: safeJsonParse<Record<string, any>>(r.settings_json, {})
-      }));
-  });
-
-  server.post('/api/mdm-profiles', async (request, reply) => {
-    const body = (request.body || {}) as {
-      name?: string;
-      platform?: 'macos' | 'windows' | 'linux';
-      profile_type?: string;
-      tenant_id?: string | null;
-      payload_xml?: string;
-      settings?: Record<string, any>;
-      enabled?: boolean;
-    };
-    if (!body.name?.trim()) return reply.status(400).send({ error: 'MDM profile name is required.' });
-    const user = request.auth?.user;
-    const allowedTenants = getAllowedTenantIds(user);
-    const rawTenantId = body.tenant_id && body.tenant_id !== 'all' ? String(body.tenant_id).trim() : null;
-    const resolvedTenantId =
-      rawTenantId || (allowedTenants !== null && allowedTenants.length === 1 ? allowedTenants[0] : null);
-    if (
-      (resolvedTenantId && !canUserAccessTenant(user, resolvedTenantId)) ||
-      (!resolvedTenantId && allowedTenants !== null)
-    ) {
-      return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
-    }
-    const id = `mdm-${crypto.randomUUID().slice(0, 8)}`;
-    db.prepare(`
-      INSERT INTO mdm_profiles (id, name, platform, profile_type, tenant_id, payload_xml, settings_json, enabled)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      body.name.trim(),
-      body.platform || 'macos',
-      body.profile_type || 'security_baseline',
-      resolvedTenantId,
-      body.payload_xml || '',
-      JSON.stringify(body.settings || {}),
-      body.enabled !== false ? 1 : 0
-    );
-    const created = db.prepare('SELECT * FROM mdm_profiles WHERE id = ?').get(id) as any;
-    return {
-      success: true,
-      profile: {
-        ...created,
-        enabled: Boolean(created.enabled),
-        settings: safeJsonParse<Record<string, any>>(created.settings_json, {})
-      }
-    };
-  });
-
-  server.put('/api/mdm-profiles/:id', async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const existing = db.prepare('SELECT * FROM mdm_profiles WHERE id = ?').get(id) as any;
-    if (!existing) return reply.status(404).send({ error: 'MDM profile not found.' });
-    const user = request.auth?.user;
-    if (existing.tenant_id ? !canUserAccessTenant(user, existing.tenant_id) : getAllowedTenantIds(user) !== null) {
-      return reply.status(403).send({ error: 'Forbidden' });
-    }
-
-    const body = (request.body || {}) as {
-      name?: string;
-      platform?: 'macos' | 'windows' | 'linux';
-      profile_type?: string;
-      payload_xml?: string;
-      settings?: Record<string, any>;
-      enabled?: boolean;
-    };
-
-    const nextName = body.name !== undefined ? String(body.name).trim() : existing.name;
-    if (!nextName) return reply.status(400).send({ error: 'MDM profile name cannot be empty.' });
-
-    db.prepare(`
-      UPDATE mdm_profiles
-      SET name = ?,
-          platform = ?,
-          profile_type = ?,
-          payload_xml = ?,
-          settings_json = ?,
-          enabled = ?
-      WHERE id = ?
-    `).run(
-      nextName,
-      body.platform || existing.platform,
-      body.profile_type || existing.profile_type,
-      body.payload_xml !== undefined ? body.payload_xml : existing.payload_xml,
-      body.settings !== undefined ? JSON.stringify(body.settings) : existing.settings_json,
-      body.enabled !== undefined ? (body.enabled ? 1 : 0) : existing.enabled,
-      id
-    );
-
-    const updated = db.prepare('SELECT * FROM mdm_profiles WHERE id = ?').get(id) as any;
-    return {
-      success: true,
-      profile: {
-        ...updated,
-        enabled: Boolean(updated.enabled),
-        settings: safeJsonParse<Record<string, any>>(updated.settings_json, {})
-      }
-    };
-  });
-
-  server.delete('/api/mdm-profiles/:id', async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const existing = db.prepare('SELECT * FROM mdm_profiles WHERE id = ?').get(id) as any;
-    if (!existing) return reply.status(404).send({ error: 'MDM profile not found.' });
-    const user = request.auth?.user;
-    if (existing.tenant_id ? !canUserAccessTenant(user, existing.tenant_id) : getAllowedTenantIds(user) !== null) {
-      return reply.status(403).send({ error: 'Forbidden' });
-    }
-    db.prepare('DELETE FROM mdm_profiles WHERE id = ?').run(id);
-    return { success: true };
-  });
 
   // ============================================================================
   // 8. Custom Granular RBAC Roles, Scoped REST API Keys, Offsite Backups & Audit Export

@@ -17,75 +17,73 @@ import {
   FileText,
   CornerLeftUp,
   Download,
-  Upload
+  Upload,
+  Search,
+  Shield,
+  Plus,
+  Rocket
 } from 'lucide-react';
-import { Terminal as XTerm } from '@xterm/xterm';
-import { FitAddon } from '@xterm/addon-fit';
-import '@xterm/xterm/css/xterm.css';
-import { Device, ProcessItem, ServiceItem, EventLogItem } from '../types/index.js';
+import { Device, ProcessItem, ProcessTreeItem, ServiceItem, EventLogItem, StartupItem } from '../types/index.js';
+import { MultiTabTerminalPanel } from './MultiTabTerminalPanel.js';
 import {
   fetchProcesses,
+  fetchProcessTree,
   killProcess,
+  killProcessTree,
   fetchServices,
   manageService,
+  setServiceStartupType,
   fetchRegistry,
-  setRegistryValue,
+  setRegistryValueFull,
   deleteRegistryValue,
+  deleteRegistryKey,
+  searchDeviceRegistry,
   fetchScheduledTasks,
   manageScheduledTask,
+  createDeviceScheduledTask,
+  deleteDeviceScheduledTask,
+  fetchDeviceStartupItems,
+  addDeviceStartupItem,
+  removeDeviceStartupItem,
   fetchFiles,
   manageRemoteFile,
-  getRemoteFileDownloadUrl,
-  fetchEventLogs,
-  fetchWsTicket
+  uploadFileChunked,
+  getChunkedFileDownloadUrl,
+  fetchFilePermissions,
+  updateFilePermissions,
+  fetchEventLogs
 } from '../services/api.js';
 
 interface BackgroundToolsModalProps {
   device: Device;
   initialTab?: string;
+  isStandalonePopout?: boolean;
   onClose: () => void;
 }
 
 export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
   device,
   initialTab = 'terminal',
+  isStandalonePopout = false,
   onClose
 }) => {
   const [activeTab, setActiveTab] = useState(initialTab);
   const osType = device.os_type || 'windows';
-
-  // Interactive PTY Terminal state (@xterm/xterm attached to /ws/terminal -> MS2 meshrelay.ashx)
-  const [runAsContext, setRunAsContext] = useState<'system' | 'user'>('system');
-  const [shellType, setShellType] = useState<string>(
-    osType === 'macos' ? 'zsh' : osType === 'linux' ? 'bash' : 'powershell'
-  );
-  const runAsContextRef = useRef<'system' | 'user'>(runAsContext);
-  const shellTypeRef = useRef<string>(shellType);
-  runAsContextRef.current = runAsContext;
-  shellTypeRef.current = shellType;
-  const [ws, setWs] = useState<WebSocket | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
-  const [wsState, setWsState] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
-  const [terminalMode, setTerminalMode] = useState<'pty' | 'line_fallback' | 'connecting' | 'unconnected'>('connecting');
-  const [terminalModeReason, setTerminalModeReason] = useState<string | null>(null);
-  const [reconnectSeq, setReconnectSeq] = useState(0);
   const [toolError, setToolError] = useState<string | null>(null);
 
-  const xtermContainerRef = useRef<HTMLDivElement | null>(null);
-  const xtermRef = useRef<XTerm | null>(null);
-  const fitAddonRef = useRef<FitAddon | null>(null);
-
-  // Process state
+  // Process state (+ Process Tree #11)
   const [processes, setProcesses] = useState<ProcessItem[]>([]);
+  const [procTree, setProcTree] = useState<ProcessTreeItem[]>([]);
+  const [procTreeMode, setProcTreeMode] = useState(false);
   const [procFilter, setProcFilter] = useState('');
   const [loadingProcs, setLoadingProcs] = useState(false);
 
-  // Services state
+  // Services state (+ Startup Type)
   const [services, setServices] = useState<ServiceItem[]>([]);
   const [svcFilter, setSvcFilter] = useState('');
   const [loadingSvcs, setLoadingSvcs] = useState(false);
 
-  // Registry / sysctl / plist state
+  // Registry / sysctl / plist state (+ Recursive Search & All Types #12)
   const [regPath, setRegPath] = useState(
     osType === 'windows'
       ? 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion'
@@ -98,16 +96,48 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
   const [newRegName, setNewRegName] = useState('');
   const [newRegType, setNewRegType] = useState('REG_SZ');
   const [newRegVal, setNewRegVal] = useState('');
+  const [regSearchQuery, setRegSearchQuery] = useState('');
+  const [searchingReg, setSearchingReg] = useState(false);
+  const [regSearchMatches, setRegSearchMatches] = useState<Array<{ path: string; name: string; type: string; value: string }> | null>(null);
 
-  // Tasks state
+  // Scheduled Tasks state (+ Rich Create/Edit Modal #13)
   const [tasks, setTasks] = useState<Array<{ name: string; path: string; state: string; lastRunTime: string; nextRunTime: string; lastResult: string }>>([]);
   const [loadingTasks, setLoadingTasks] = useState(false);
+  const [showTaskModal, setShowTaskModal] = useState(false);
+  const [taskDraft, setTaskDraft] = useState({
+    name: '',
+    command: '',
+    arguments: '',
+    triggerType: 'daily',
+    startTime: '03:00',
+    daysOfWeek: 'Monday',
+    intervalMinutes: 60,
+    cronExpr: '0 3 * * *',
+    runAsSystem: true,
+    enabled: true,
+    description: ''
+  });
 
-  // Files state
+  // Startup Programs state (#13)
+  const [startupItems, setStartupItems] = useState<StartupItem[]>([]);
+  const [loadingStartup, setLoadingStartup] = useState(false);
+  const [newStartupName, setNewStartupName] = useState('');
+  const [newStartupCmd, setNewStartupCmd] = useState('');
+  const [newStartupLoc, setNewStartupLoc] = useState('HKLM Run');
+
+  // Files state (+ 2 MiB Chunked Upload Progress & ACL/chmod Permissions #15)
   const [currentPath, setCurrentPath] = useState(osType === 'windows' ? 'C:\\' : '/');
   const [files, setFiles] = useState<Array<{ name: string; path: string; size: number; isDirectory: boolean; modified: string; permissions: string }>>([]);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [permModalPath, setPermModalPath] = useState<string | null>(null);
+  const [permData, setPermData] = useState<any>(null);
+  const [permOctal, setPermOctal] = useState('644');
+  const [permOwner, setPermOwner] = useState('');
+  const [permWinIdentity, setPermWinIdentity] = useState('BUILTIN\\Administrators');
+  const [permWinRights, setPermWinRights] = useState('FullControl');
+  const [savingPerms, setSavingPerms] = useState(false);
 
   // Event Viewer state
   const [eventLogs, setEventLogs] = useState<EventLogItem[]>([]);
@@ -117,193 +147,38 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
   const [loadingEvents, setLoadingEvents] = useState(false);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Mount @xterm/xterm & connect WebSocket when on terminal tab
-  useEffect(() => {
-    if (activeTab !== 'terminal') return;
-    const container = xtermContainerRef.current;
-    if (!container) return;
-
-    let cancelled = false;
-    let activeSocket: WebSocket | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const term = new XTerm({
-      cursorBlink: true,
-      fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-      fontSize: 13,
-      lineHeight: 1.35,
-      scrollback: 5000,
-      theme: {
-        background: '#0a0f1c',
-        foreground: '#e2e8f0',
-        cursor: '#00f2fe',
-        selectionBackground: 'rgba(0, 242, 254, 0.25)'
-      }
-    });
-    const fitAddon = new FitAddon();
-    term.loadAddon(fitAddon);
-    term.open(container);
-    try {
-      fitAddon.fit();
-    } catch {
-      // Ignore fit timing errors before container layout settles
-    }
-    term.focus();
-
-    xtermRef.current = term;
-    fitAddonRef.current = fitAddon;
-
-    const dataDisposable = term.onData((data) => {
-      const s = wsRef.current;
-      if (s && s.readyState === WebSocket.OPEN) {
-        s.send(JSON.stringify({ type: 'data', data }));
-      }
-    });
-
-    const resizeObserver = new ResizeObserver(() => {
-      try {
-        fitAddon.fit();
-        const s = wsRef.current;
-        if (s && s.readyState === WebSocket.OPEN) {
-          s.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-        }
-      } catch {
-        // Ignore resize race on unmount
-      }
-    });
-    resizeObserver.observe(container);
-
-    const connectSocket = async () => {
-      setWsState('connecting');
-      setTerminalMode('connecting');
-      setTerminalModeReason(null);
-      let ticketParam = '';
-      try {
-        const tRes = await fetchWsTicket();
-        if (tRes?.ticket) {
-          ticketParam = `&ticket=${encodeURIComponent(tRes.ticket)}`;
-        }
-      } catch {
-        // Same-origin HttpOnly cookie still authenticates WS upgrade
-      }
-      if (cancelled) return;
-
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const host = window.location.host;
-      const cols = Math.max(40, term.cols || 120);
-      const rows = Math.max(10, term.rows || 32);
-      const socket = new WebSocket(
-        `${protocol}//${host}/ws/terminal?deviceId=${encodeURIComponent(device.id)}&runAs=${runAsContextRef.current}&shell=${encodeURIComponent(shellTypeRef.current)}&cols=${cols}&rows=${rows}${ticketParam}`
-      );
-      activeSocket = socket;
-
-      socket.onopen = () => {
-        if (!cancelled) {
-          wsRef.current = socket;
-          setWs(socket);
-          setWsState('connected');
-          try {
-            fitAddon.fit();
-            socket.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-          } catch {
-            // Ignore fit race during socket open
-          }
-          term.focus();
-        }
-      };
-
-      socket.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data);
-          if (msg.type === 'output' && typeof msg.data === 'string') {
-            term.write(msg.data);
-          } else if (msg.type === 'status' && msg.mode) {
-            setTerminalMode(msg.mode);
-            if (msg.reason) setTerminalModeReason(String(msg.reason));
-          }
-        } catch {
-          term.write(String(event.data || ''));
-        }
-      };
-
-      socket.onclose = (ev) => {
-        if (cancelled) return;
-        wsRef.current = null;
-        setWsState('disconnected');
-        setTerminalMode('unconnected');
-        setWs(null);
-        if (ev.code !== 1000 && ev.code !== 1008) {
-          reconnectTimer = setTimeout(() => {
-            if (!cancelled) setReconnectSeq((n) => n + 1);
-          }, 2500);
-        }
-      };
-
-      socket.onerror = () => {
-        if (!cancelled) setWsState('disconnected');
-      };
-
-      setWs(socket);
-    };
-
-    connectSocket();
-
-    return () => {
-      cancelled = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      resizeObserver.disconnect();
-      dataDisposable.dispose();
-      wsRef.current = null;
-      if (activeSocket) {
-        try {
-          activeSocket.close(1000, 'Modal closed');
-        } catch {
-          // Ignore close error on already-closed socket
-        }
-      }
-      setWs(null);
-      try {
-        term.dispose();
-      } catch {
-        // Ignore xterm dispose error
-      }
-      xtermRef.current = null;
-      fitAddonRef.current = null;
-    };
-  }, [device.id, activeTab, reconnectSeq]);
-
-  const handleSwitchTerminalContext = (nextRunAs: 'system' | 'user', nextShell: string) => {
-    setRunAsContext(nextRunAs);
-    setShellType(nextShell);
-    setTerminalMode('connecting');
-    setTerminalModeReason(null);
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(
-        JSON.stringify({
-          type: 'switch_context',
-          deviceId: device.id,
-          runAs: nextRunAs,
-          shell: nextShell,
-          cols: xtermRef.current?.cols || 120,
-          rows: xtermRef.current?.rows || 32
-        })
-      );
-      xtermRef.current?.focus();
-    }
-  };
-
-  // Load processes
+  // Load processes (flat + tree)
   const loadProcesses = async () => {
     setLoadingProcs(true);
     setToolError(null);
     try {
-      const data = await fetchProcesses(device.id);
-      setProcesses(Array.isArray(data) ? data : []);
+      if (procTreeMode) {
+        const treeData = await fetchProcessTree(device.id);
+        setProcTree(Array.isArray(treeData) ? treeData : []);
+      } else {
+        const data = await fetchProcesses(device.id);
+        setProcesses(Array.isArray(data) ? data : []);
+      }
     } catch (err: any) {
       setProcesses([]);
+      setProcTree([]);
       setToolError(err?.message || 'Failed to query remote processes.');
     } finally {
       setLoadingProcs(false);
+    }
+  };
+
+  const loadStartupItems = async () => {
+    setLoadingStartup(true);
+    setToolError(null);
+    try {
+      const items = await fetchDeviceStartupItems(device.id);
+      setStartupItems(Array.isArray(items) ? items : []);
+    } catch (err: any) {
+      setStartupItems([]);
+      setToolError(err?.message || 'Failed to load startup programs.');
+    } finally {
+      setLoadingStartup(false);
     }
   };
 
@@ -412,49 +287,34 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     if (activeTab === 'services') loadServices();
     if (activeTab === 'registry') loadRegistry(regPath);
     if (activeTab === 'tasks') loadTasks();
+    if (activeTab === 'startup') loadStartupItems();
     if (activeTab === 'files') loadFiles(currentPath);
     if (activeTab === 'events') loadEvents(eventChannel, eventLevel);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab]);
 
-  const interactiveLabel = device.logged_in_user
-    ? `${device.logged_in_user} (Interactive User)`
-    : 'Interactive User';
+  useEffect(() => {
+    if (activeTab === 'processes') loadProcesses();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [procTreeMode]);
+
   const identityBadge =
     osType === 'windows'
-      ? runAsContext === 'system'
-        ? 'NT AUTHORITY\\SYSTEM'
-        : interactiveLabel
+      ? 'NT AUTHORITY\\SYSTEM'
       : osType === 'macos'
-        ? runAsContext === 'system'
-          ? 'root (UID 0 LaunchDaemon)'
-          : interactiveLabel
-        : runAsContext === 'system'
-          ? 'root (UID 0 systemd)'
-          : interactiveLabel;
+        ? 'root (UID 0 LaunchDaemon)'
+        : 'root (UID 0 systemd)';
 
-  const handleSnippet = (cmd: string) => {
-    if (cmd === 'clear') {
-      xtermRef.current?.clear();
-      xtermRef.current?.focus();
-      return;
-    }
-    const active = wsRef.current;
-    if (!active || active.readyState !== WebSocket.OPEN) return;
-    active.send(JSON.stringify({ type: 'data', data: `${cmd}\r` }));
-    xtermRef.current?.focus();
-  };
-
-  const handleKillProcess = async (pid: number) => {
-    if (confirm(`Are you sure you want to silently terminate PID ${pid}?`)) {
+  const handleKillProcess = async (pid: number, tree = false) => {
+    if (confirm(`Are you sure you want to silently terminate ${tree ? 'process tree rooted at ' : ''}PID ${pid}?`)) {
       setToolError(null);
       try {
-        const res = await killProcess(device.id, pid);
+        const res = tree ? await killProcessTree(device.id, pid) : await killProcess(device.id, pid);
         if (!res.success) {
           setToolError(res.error || `Failed to terminate PID ${pid}.`);
           return;
         }
-        setProcesses(processes.filter((p) => p.pid !== pid));
+        await loadProcesses();
       } catch (err: any) {
         setToolError(err?.message || `Failed to terminate PID ${pid}.`);
       }
@@ -475,47 +335,78 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     }
   };
 
-  const handleDownloadFile = (filePath: string) => {
-    window.open(getRemoteFileDownloadUrl(device.id, filePath), '_blank', 'noopener,noreferrer');
+  const handleChangeServiceStartup = async (name: string, startupType: string) => {
+    setToolError(null);
+    try {
+      const res = await setServiceStartupType(device.id, name, startupType);
+      if (!res.success) {
+        setToolError(res.error || `Failed to change startup type for ${name}.`);
+        return;
+      }
+      await loadServices();
+    } catch (err: any) {
+      setToolError(err?.message || `Failed to change startup type for ${name}.`);
+    }
   };
 
-  const handleUploadFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleDownloadFile = (filePath: string) => {
+    window.open(getChunkedFileDownloadUrl(device.id, filePath), '_blank', 'noopener,noreferrer');
+  };
+
+  const handleUploadFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 10 * 1024 * 1024) {
-      setToolError('File exceeds the 10 MB remote upload limit.');
+    if (file.size > 50 * 1024 * 1024) {
+      setToolError('File exceeds the 50 MiB chunked transfer limit.');
       if (fileUploadInputRef.current) fileUploadInputRef.current.value = '';
       return;
     }
-    const reader = new FileReader();
-    reader.onerror = () => {
-      setToolError('Failed to read selected file for upload.');
-      if (fileUploadInputRef.current) fileUploadInputRef.current.value = '';
-    };
-    reader.onload = async () => {
-      setToolError(null);
-      try {
-        const dataUrl = String(reader.result || '');
-        const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-        const res = await manageRemoteFile(device.id, {
-          path: currentPath,
-          action: 'upload',
-          name: file.name,
-          size: file.size,
-          contentBase64: base64
-        });
-        if (res.success) {
-          setFiles(res.files);
-        } else {
-          setToolError(res.error || 'Failed to upload file.');
-        }
-      } catch (err: any) {
-        setToolError(err?.message || 'Failed to upload file.');
-      } finally {
-        if (fileUploadInputRef.current) fileUploadInputRef.current.value = '';
+    setToolError(null);
+    setUploadProgress(5);
+    try {
+      const res = await uploadFileChunked(device.id, currentPath, file, (pct) => setUploadProgress(pct));
+      if (res.success) {
+        await loadFiles(currentPath);
+      } else {
+        setToolError(res.error || 'Failed to upload file chunks.');
       }
-    };
-    reader.readAsDataURL(file);
+    } catch (err: any) {
+      setToolError(err?.message || 'Failed to upload file chunks.');
+    } finally {
+      setUploadProgress(null);
+      if (fileUploadInputRef.current) fileUploadInputRef.current.value = '';
+    }
+  };
+
+  const handleOpenPermissions = async (targetPath: string) => {
+    setPermModalPath(targetPath);
+    setPermData(null);
+    try {
+      const p = await fetchFilePermissions(device.id, targetPath);
+      setPermData(p);
+      if (p?.modeOctal) setPermOctal(String(p.modeOctal));
+      if (p?.owner) setPermOwner(p.group ? `${p.owner}:${p.group}` : p.owner);
+    } catch (err: any) {
+      setToolError(err?.message || 'Failed to inspect permissions.');
+    }
+  };
+
+  const handleSearchRegistry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!regSearchQuery.trim()) {
+      setRegSearchMatches(null);
+      return;
+    }
+    setSearchingReg(true);
+    setToolError(null);
+    try {
+      const res = await searchDeviceRegistry(device.id, regPath, regSearchQuery.trim());
+      setRegSearchMatches(Array.isArray(res?.matches) ? res.matches : []);
+    } catch (err: any) {
+      setToolError(err?.message || 'Registry / OS config search failed.');
+    } finally {
+      setSearchingReg(false);
+    }
   };
 
   const handleSaveRegValue = async (e: React.FormEvent) => {
@@ -523,21 +414,21 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     if (!newRegName.trim()) return;
     setToolError(null);
     try {
-      const res = await setRegistryValue(device.id, {
+      const res = await setRegistryValueFull(device.id, {
         path: regPath,
         name: newRegName.trim(),
         type: newRegType,
         value: newRegVal
       });
       if (res.success) {
-        setRegData({ subkeys: res.subkeys, values: res.values });
         setNewRegName('');
         setNewRegVal('');
+        await loadRegistry(regPath);
       } else {
-        setToolError((res as any).error || 'Failed to set registry value.');
+        setToolError(res.error || 'Failed to set registry/OS config value.');
       }
     } catch (err: any) {
-      setToolError(err?.message || 'Failed to set registry value.');
+      setToolError(err?.message || 'Failed to set registry/OS config value.');
     }
   };
 
@@ -601,65 +492,34 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" id="background-tools-modal">
-      <div className="glass-modal glass-modal-lg" style={{ height: '90vh' }}>
+    <div
+      className={isStandalonePopout ? undefined : 'modal-backdrop'}
+      style={
+        isStandalonePopout
+          ? { position: 'fixed', inset: 0, zIndex: 999, background: 'var(--bg-gradient, #0a0f1c)', display: 'flex', flexDirection: 'column' }
+          : undefined
+      }
+      id="background-tools-modal"
+    >
+      <div
+        className="glass-modal glass-modal-lg"
+        style={
+          isStandalonePopout
+            ? { width: '100vw', height: '100vh', maxWidth: '100vw', maxHeight: '100vh', borderRadius: 0 }
+            : { height: '90vh' }
+        }
+      >
         {/* Header */}
         <div className="modal-header">
           <div className="modal-title">
             <Terminal size={20} style={{ color: '#00f2fe' }} />
             <span>Silent Background Management Suite — {device.hostname}</span>
-            <span
-              className={`status-pill ${runAsContext === 'system' ? 'status-online' : 'status-reboot'}`}
-              style={{ fontSize: '0.72rem' }}
-            >
+            <span className="status-pill status-online" style={{ fontSize: '0.72rem' }}>
               {identityBadge}
             </span>
             <span className="status-pill status-info" style={{ fontSize: '0.7rem' }}>
               {osType.toUpperCase()} Live Tools
             </span>
-            {activeTab === 'terminal' && (
-              <>
-                <span
-                  className={`status-pill ${
-                    wsState === 'connected'
-                      ? 'status-online'
-                      : wsState === 'connecting'
-                        ? 'status-reboot'
-                        : 'status-offline'
-                  }`}
-                  style={{ fontSize: '0.7rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
-                >
-                  <span>
-                    {wsState === 'connected'
-                      ? terminalMode === 'pty'
-                        ? 'Live MS2 PTY'
-                        : terminalMode === 'line_fallback'
-                          ? 'Command Relay Mode'
-                          : 'Connecting PTY...'
-                      : wsState === 'connecting'
-                        ? 'WS Connecting...'
-                        : 'WS Disconnected'}
-                  </span>
-                  {wsState === 'disconnected' && (
-                    <button
-                      type="button"
-                      onClick={() => setReconnectSeq((n) => n + 1)}
-                      style={{
-                        background: 'transparent',
-                        border: 'none',
-                        color: 'inherit',
-                        textDecoration: 'underline',
-                        cursor: 'pointer',
-                        fontSize: '0.7rem',
-                        padding: 0
-                      }}
-                    >
-                      Reconnect
-                    </button>
-                  )}
-                </span>
-              </>
-            )}
           </div>
           <button
             type="button"
@@ -682,7 +542,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
               id="tab-btn-terminal"
             >
               <Terminal size={16} />
-              <span>Live PTY Terminal</span>
+              <span>Multi-Tab PTY Terminal</span>
             </button>
             <button
               className={`tab-btn ${activeTab === 'processes' ? 'active' : ''}`}
@@ -756,6 +616,14 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                     : 'Cron & Timers'}
               </span>
             </button>
+            <button
+              className={`tab-btn ${activeTab === 'startup' ? 'active' : ''}`}
+              onClick={() => setActiveTab('startup')}
+              id="tab-btn-startup"
+            >
+              <Rocket size={16} />
+              <span>Startup Programs</span>
+            </button>
           </div>
         </div>
 
@@ -789,204 +657,37 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
             </div>
           )}
 
-          {/* TAB 1: TERMINAL */}
+          {/* TAB 1: MULTI-TAB PTY TERMINAL */}
           {activeTab === 'terminal' && (
-            <div style={{ display: 'flex', flexDirection: 'column', height: '100%', gap: '0.85rem' }}>
-              {/* Execution Context (SYSTEM/root vs Logged-In User) & Shell Selector Bar */}
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  gap: '0.75rem',
-                  padding: '0.6rem 0.9rem',
-                  background: 'var(--glass-bg)',
-                  border: '1px solid var(--glass-border)',
-                  borderRadius: '8px'
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: '0.75rem', color: 'var(--text-dim)', fontWeight: 600 }}>Run As Context:</span>
-                  <button
-                    type="button"
-                    className={`btn-glass ${runAsContext === 'system' ? 'btn-primary' : ''}`}
-                    style={{ padding: '0.22rem 0.65rem', fontSize: '0.74rem' }}
-                    onClick={() => handleSwitchTerminalContext('system', shellType)}
-                  >
-                    {osType === 'windows' ? 'SYSTEM (NT AUTHORITY\\SYSTEM)' : 'root (UID 0 Daemon)'}
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn-glass ${runAsContext === 'user' ? 'btn-primary' : ''}`}
-                    style={{ padding: '0.22rem 0.65rem', fontSize: '0.74rem' }}
-                    onClick={() => handleSwitchTerminalContext('user', shellType)}
-                  >
-                    {osType === 'windows'
-                      ? 'Logged-In User (Interactive)'
-                      : osType === 'macos'
-                        ? 'Logged-In User (Console)'
-                        : 'Logged-In User (UID 1000)'}
-                  </button>
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                  <span style={{ fontSize: '0.75rem', color: 'var(--text-dim)', fontWeight: 600 }}>Shell:</span>
-                  {osType === 'windows' ? (
-                    <>
-                      <button
-                        type="button"
-                        className={`btn-glass ${shellType === 'powershell' ? 'btn-primary' : ''}`}
-                        style={{ padding: '0.2rem 0.55rem', fontSize: '0.73rem' }}
-                        onClick={() => handleSwitchTerminalContext(runAsContext, 'powershell')}
-                      >
-                        PowerShell 7 / 5.1
-                      </button>
-                      <button
-                        type="button"
-                        className={`btn-glass ${shellType === 'cmd' ? 'btn-primary' : ''}`}
-                        style={{ padding: '0.2rem 0.55rem', fontSize: '0.73rem' }}
-                        onClick={() => handleSwitchTerminalContext(runAsContext, 'cmd')}
-                      >
-                        CMD.exe
-                      </button>
-                    </>
-                  ) : osType === 'macos' ? (
-                    <>
-                      <button
-                        type="button"
-                        className={`btn-glass ${shellType === 'zsh' ? 'btn-primary' : ''}`}
-                        style={{ padding: '0.2rem 0.55rem', fontSize: '0.73rem' }}
-                        onClick={() => handleSwitchTerminalContext(runAsContext, 'zsh')}
-                      >
-                        zsh (macOS Default)
-                      </button>
-                      <button
-                        type="button"
-                        className={`btn-glass ${shellType === 'bash' ? 'btn-primary' : ''}`}
-                        style={{ padding: '0.2rem 0.55rem', fontSize: '0.73rem' }}
-                        onClick={() => handleSwitchTerminalContext(runAsContext, 'bash')}
-                      >
-                        bash
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        className={`btn-glass ${shellType === 'bash' ? 'btn-primary' : ''}`}
-                        style={{ padding: '0.2rem 0.55rem', fontSize: '0.73rem' }}
-                        onClick={() => handleSwitchTerminalContext(runAsContext, 'bash')}
-                      >
-                        bash
-                      </button>
-                      <button
-                        type="button"
-                        className={`btn-glass ${shellType === 'sh' ? 'btn-primary' : ''}`}
-                        style={{ padding: '0.2rem 0.55rem', fontSize: '0.73rem' }}
-                        onClick={() => handleSwitchTerminalContext(runAsContext, 'sh')}
-                      >
-                        POSIX sh
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* OS-Specific Quick Snippets */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-dim)', fontWeight: 600 }}>Quick Snippets:</span>
-                <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('whoami')}>
-                  whoami
-                </button>
-                {osType !== 'windows' && (
-                  <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('id')}>
-                    id
-                  </button>
-                )}
-                {osType === 'windows' ? (
-                  <>
-                    <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('Get-Process')}>
-                      Get-Process
-                    </button>
-                    <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('Get-BitLockerVolume')}>
-                      Get-BitLockerVolume
-                    </button>
-                    <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('Get-Service')}>
-                      Get-Service
-                    </button>
-                    <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('winget list')}>
-                      winget list
-                    </button>
-                  </>
-                ) : osType === 'macos' ? (
-                  <>
-                    <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('ps aux')}>
-                      ps aux
-                    </button>
-                    <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('launchctl list')}>
-                      launchctl list
-                    </button>
-                    <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('fdesetup status')}>
-                      fdesetup (FileVault)
-                    </button>
-                    <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('brew list')}>
-                      brew list
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('ps aux')}>
-                      ps aux
-                    </button>
-                    <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('systemctl list-units --type=service')}>
-                      systemctl services
-                    </button>
-                    <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('df -h')}>
-                      df -h
-                    </button>
-                    <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('journalctl -n 20')}>
-                      journalctl
-                    </button>
-                  </>
-                )}
-                <button className="btn-glass" style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }} onClick={() => handleSnippet('clear')}>
-                  clear
-                </button>
-              </div>
-
-              <div
-                ref={xtermContainerRef}
-                className="xterm-terminal-host"
-                onClick={() => xtermRef.current?.focus()}
-                id="terminal-window-output"
-              />
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.74rem', color: 'var(--text-dim)', flexWrap: 'wrap', gap: '0.5rem' }}>
-                <span>
-                  Click inside the terminal above and type directly (full Ctrl+C, Tab autocomplete, ANSI/ConPTY support as {identityBadge}).
-                </span>
-                {terminalMode === 'line_fallback' && (
-                  <span style={{ color: '#fbbf24' }}>
-                    Command relay fallback active ({terminalModeReason || 'PTY tunnel unavailable'}) — commands execute on Enter.
-                  </span>
-                )}
-              </div>
-            </div>
+            <MultiTabTerminalPanel
+              device={device}
+              identityBadge={identityBadge}
+              isStandalonePopout={isStandalonePopout}
+            />
           )}
 
-          {/* TAB 2: PROCESSES */}
+          {/* TAB 2: PROCESSES (+ PROCESS TREE) */}
           {activeTab === 'processes' && (
             <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '1rem' }}>
-                <input
-                  type="text"
-                  className="glass-input"
-                  style={{ width: '280px' }}
-                  placeholder="Filter processes by name / PID..."
-                  value={procFilter}
-                  onChange={(e) => setProcFilter(e.target.value)}
-                />
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '1rem', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                  <input
+                    type="text"
+                    className="glass-input"
+                    style={{ width: '280px' }}
+                    placeholder="Filter processes by name / PID..."
+                    value={procFilter}
+                    onChange={(e) => setProcFilter(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className={`btn-glass ${procTreeMode ? 'btn-primary' : ''}`}
+                    onClick={() => setProcTreeMode(!procTreeMode)}
+                    title="Toggle Parent-Child Process Tree View with Command Lines"
+                  >
+                    <FolderTree size={14} /> {procTreeMode ? 'Tree View Active' : 'Tree View'}
+                  </button>
+                </div>
                 <button className="btn-glass" onClick={loadProcesses} disabled={loadingProcs}>
                   <RefreshCw size={14} className={loadingProcs ? 'spin' : ''} /> {loadingProcs ? 'Loading...' : 'Refresh'}
                 </button>
@@ -996,22 +697,89 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                 <table className="glass-table">
                   <thead>
                     <tr>
-                      <th>PID</th>
+                      <th>PID {procTreeMode ? '/ PPID' : ''}</th>
                       <th>Process Name</th>
                       <th>User Account</th>
                       <th>CPU %</th>
                       <th>RAM (MB)</th>
-                      <th>Threads</th>
+                      <th>{procTreeMode ? 'Command Line' : 'Threads'}</th>
                       <th>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {loadingProcs && processes.length === 0 ? (
+                    {loadingProcs && (procTreeMode ? procTree.length === 0 : processes.length === 0) ? (
                       <tr>
                         <td colSpan={7} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-dim)' }}>
                           Querying live processes from {device.hostname}...
                         </td>
                       </tr>
+                    ) : procTreeMode ? (
+                      (() => {
+                        const flt = procFilter.toLowerCase();
+                        const byPid = new Map(procTree.map((p) => [p.pid, p]));
+                        const depthOf = (p: ProcessTreeItem) => {
+                          let d = 0;
+                          let cur: ProcessTreeItem | undefined = p;
+                          const seen = new Set<number>([p.pid]);
+                          while (cur && cur.ppid && cur.ppid !== cur.pid && !seen.has(cur.ppid) && d < 6) {
+                            const par = byPid.get(cur.ppid);
+                            if (!par) break;
+                            seen.add(par.pid);
+                            cur = par;
+                            d++;
+                          }
+                          return d;
+                        };
+                        const rows = procTree.filter(
+                          (p) =>
+                            !flt ||
+                            p.name.toLowerCase().includes(flt) ||
+                            String(p.pid).includes(flt) ||
+                            String(p.commandLine || '').toLowerCase().includes(flt)
+                        );
+                        if (rows.length === 0) {
+                          return (
+                            <tr>
+                              <td colSpan={7} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-dim)' }}>
+                                No processes match current filter.
+                              </td>
+                            </tr>
+                          );
+                        }
+                        return rows.map((p) => {
+                          const depth = depthOf(p);
+                          return (
+                            <tr key={p.pid}>
+                              <td>
+                                <strong>{p.pid}</strong>{' '}
+                                <span style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>({p.ppid})</span>
+                              </td>
+                              <td style={{ paddingLeft: `${0.75 + depth * 1.1}rem` }}>
+                                {depth > 0 && <span style={{ color: '#38bdf8', marginRight: '0.3rem' }}>└─</span>}
+                                {p.name}
+                              </td>
+                              <td><span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{p.user}</span></td>
+                              <td>{Number(p.cpu || 0).toFixed(1)}%</td>
+                              <td>{Number(p.memoryMb || 0).toFixed(1)} MB</td>
+                              <td style={{ maxWidth: '280px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: '0.72rem', color: 'var(--text-dim)' }} title={p.commandLine}>
+                                {p.commandLine || p.name}
+                              </td>
+                              <td>
+                                <div className="action-group">
+                                  <button
+                                    className="btn-glass btn-danger"
+                                    style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
+                                    onClick={() => handleKillProcess(p.pid, true)}
+                                    title="Terminate process and all child processes"
+                                  >
+                                    <Trash2 size={12} /> Kill Tree
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        });
+                      })()
                     ) : processes.filter((p) => p.name.toLowerCase().includes(procFilter.toLowerCase()) || p.pid.toString().includes(procFilter)).length === 0 ? (
                       <tr>
                         <td colSpan={7} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-dim)' }}>
@@ -1036,7 +804,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                             <button
                               className="btn-glass btn-danger"
                               style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                              onClick={() => handleKillProcess(p.pid)}
+                              onClick={() => handleKillProcess(p.pid, false)}
                             >
                               <Trash2 size={12} /> Kill
                             </button>
@@ -1049,7 +817,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
             </div>
           )}
 
-          {/* TAB 3: SERVICES */}
+          {/* TAB 3: SERVICES (+ STARTUP TYPE EDITOR) */}
           {activeTab === 'services' && (
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '1rem' }}>
@@ -1101,7 +869,34 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                               {s.status}
                             </span>
                           </td>
-                          <td><span style={{ fontSize: '0.8rem', color: 'var(--text-dim)' }}>{s.startType}</span></td>
+                          <td>
+                            <select
+                              className="glass-select"
+                              style={{ width: 'auto', padding: '0.18rem 0.45rem', fontSize: '0.74rem' }}
+                              value={
+                                osType === 'windows'
+                                  ? s.startType || 'Manual'
+                                  : /enabled|active|auto/i.test(String(s.startType || ''))
+                                    ? 'enable'
+                                    : 'disable'
+                              }
+                              onChange={(e) => handleChangeServiceStartup(s.name, e.target.value)}
+                            >
+                              {osType === 'windows' ? (
+                                <>
+                                  <option value="Automatic">Automatic</option>
+                                  <option value="AutomaticDelayedStart">Automatic (Delayed)</option>
+                                  <option value="Manual">Manual</option>
+                                  <option value="Disabled">Disabled</option>
+                                </>
+                              ) : (
+                                <>
+                                  <option value="enable">Enabled at Boot</option>
+                                  <option value="disable">Disabled</option>
+                                </>
+                              )}
+                            </select>
+                          </td>
                           <td>
                             <div className="action-group">
                               {s.status === 'Running' ? (
@@ -1278,127 +1073,216 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
             </div>
           )}
 
-          {/* TAB 5: REGISTRY */}
+          {/* TAB 5: REGISTRY / SYSCTL / DEFAULTS (#12) */}
           {activeTab === 'registry' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              <div style={{ display: 'flex', gap: '0.65rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr auto auto', gap: '0.6rem' }}>
                 <input
                   type="text"
                   className="glass-input"
                   value={regPath}
                   onChange={(e) => setRegPath(e.target.value)}
-                  placeholder="Registry Hive Path / sysctl prefix / plist path..."
+                  placeholder={osType === 'windows' ? 'Registry Hive Path (HKLM\\SOFTWARE\\...)' : osType === 'macos' ? 'Defaults domain (e.g. NSGlobalDomain)' : 'sysctl prefix (e.g. net.ipv4.)'}
                 />
-                <button className="btn-glass btn-primary" onClick={() => loadRegistry(regPath)} disabled={loadingReg}>
+                <button className="btn-glass btn-primary" onClick={() => { setRegSearchMatches(null); loadRegistry(regPath); }} disabled={loadingReg}>
                   <RefreshCw size={14} className={loadingReg ? 'spin' : ''} /> {loadingReg ? 'Reading...' : 'Browse'}
                 </button>
+                {osType === 'windows' && (
+                  <button
+                    type="button"
+                    className="btn-glass btn-danger"
+                    onClick={async () => {
+                      if (!confirm(`Recursively delete registry key "${regPath}"?`)) return;
+                      const res = await deleteRegistryKey(device.id, regPath);
+                      if (!res.success) setToolError(res.error || 'Failed deleting key');
+                      else loadRegistry(regPath.replace(/\\[^\\]+$/, ''));
+                    }}
+                    title="Delete currently selected registry subkey"
+                  >
+                    <Trash2 size={14} /> Delete Key
+                  </button>
+                )}
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', gap: '1rem', minHeight: '360px' }}>
-                <div className="glass-card" style={{ padding: '1rem' }}>
-                  <div style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-dim)', marginBottom: '0.5rem' }}>SUBKEYS</div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
-                    {loadingReg && regData.subkeys.length === 0 ? (
-                      <div style={{ fontSize: '0.76rem', color: 'var(--text-dim)' }}>Loading subkeys...</div>
-                    ) : regData.subkeys.length === 0 ? (
-                      <div style={{ fontSize: '0.76rem', color: 'var(--text-dim)' }}>No subkeys at this path.</div>
-                    ) : regData.subkeys.map((sub) => (
-                      <button
-                        key={sub}
-                        className="btn-glass"
-                        style={{ textAlign: 'left', justifyContent: 'flex-start', padding: '0.4rem 0.65rem', fontSize: '0.78rem' }}
-                        onClick={() => {
-                          if (sub.startsWith('/')) {
-                            loadRegistry(sub);
-                          } else if (osType === 'windows') {
-                            loadRegistry(`${regPath.replace(/\\+$/, '')}\\${sub}`);
-                          } else if (osType === 'macos') {
-                            loadRegistry(`${regPath.replace(/\/+$/, '')}/${sub}`);
-                          } else {
-                            loadRegistry(regPath ? `${regPath.replace(/\.+$/, '')}.${sub}` : sub);
-                          }
-                        }}
-                      >
-                        <Folder size={14} color="var(--primary)" />
-                        <span>{sub}</span>
-                      </button>
-                    ))}
-                  </div>
+              {/* Recursive Registry / Config Search Bar */}
+              <form onSubmit={handleSearchRegistry} style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                <div style={{ position: 'relative', flex: 1 }}>
+                  <Search size={14} style={{ position: 'absolute', left: '0.7rem', top: '0.68rem', color: 'var(--text-dim)' }} />
+                  <input
+                    type="text"
+                    className="glass-input"
+                    style={{ paddingLeft: '2.1rem', fontSize: '0.8rem' }}
+                    placeholder={osType === 'windows' ? 'Recursively search keys, value names, and data under current hive...' : 'Search sysctl / defaults keys and values...'}
+                    value={regSearchQuery}
+                    onChange={(e) => setRegSearchQuery(e.target.value)}
+                  />
                 </div>
+                <button type="submit" className="btn-glass" disabled={searchingReg}>
+                  <Search size={14} /> {searchingReg ? 'Searching...' : 'Search'}
+                </button>
+                {regSearchMatches && (
+                  <button type="button" className="btn-glass" onClick={() => setRegSearchMatches(null)}>
+                    Clear Results
+                  </button>
+                )}
+              </form>
 
-                <div className="table-wrapper" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                  {osType === 'windows' && (
-                    <form onSubmit={handleSaveRegValue} style={{ display: 'flex', gap: '0.5rem', padding: '0.75rem', background: 'rgba(255,255,255,0.02)', borderBottom: '1px solid var(--glass-border)' }}>
-                      <input
-                        type="text"
-                        className="glass-input"
-                        placeholder="Value Name (e.g. MaxTelemetryQueue)"
-                        value={newRegName}
-                        onChange={(e) => setNewRegName(e.target.value)}
-                        style={{ flex: 1 }}
-                      />
-                      <select className="glass-select" value={newRegType} onChange={(e) => setNewRegType(e.target.value)} style={{ width: '140px' }}>
-                        <option value="REG_SZ">REG_SZ</option>
-                        <option value="REG_DWORD">REG_DWORD</option>
-                        <option value="REG_MULTI_SZ">REG_MULTI_SZ</option>
-                      </select>
-                      <input
-                        type="text"
-                        className="glass-input"
-                        placeholder="Value Data..."
-                        value={newRegVal}
-                        onChange={(e) => setNewRegVal(e.target.value)}
-                        style={{ flex: 1 }}
-                      />
-                      <button type="submit" className="btn-glass btn-primary" style={{ fontSize: '0.78rem' }}>
-                        + Set Value
-                      </button>
-                    </form>
-                  )}
+              {regSearchMatches ? (
+                <div className="table-wrapper">
                   <table className="glass-table">
                     <thead>
                       <tr>
-                        <th>Value Name</th>
+                        <th>Path</th>
+                        <th>Name</th>
                         <th>Type</th>
                         <th>Data</th>
-                        <th>Actions</th>
+                        <th>Action</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {loadingReg && regData.values.length === 0 ? (
-                        <tr>
-                          <td colSpan={4} style={{ textAlign: 'center', padding: '1.25rem', color: 'var(--text-dim)' }}>
-                            Reading values from {device.hostname}...
-                          </td>
-                        </tr>
-                      ) : regData.values.length === 0 ? (
-                        <tr>
-                          <td colSpan={4} style={{ textAlign: 'center', padding: '1.25rem', color: 'var(--text-dim)' }}>
-                            No values found at {regPath || 'this path'}.
-                          </td>
-                        </tr>
-                      ) : regData.values.map((v, idx) => (
-                        <tr key={idx}>
-                          <td><strong>{v.name}</strong></td>
-                          <td><span className="status-pill status-reboot" style={{ fontSize: '0.7rem' }}>{v.type}</span></td>
-                          <td><code>{v.value}</code></td>
+                      {regSearchMatches.length === 0 ? (
+                        <tr><td colSpan={5} style={{ textAlign: 'center', padding: '1.25rem', color: 'var(--text-dim)' }}>No matches found for &quot;{regSearchQuery}&quot;.</td></tr>
+                      ) : regSearchMatches.map((m, i) => (
+                        <tr key={i}>
+                          <td style={{ fontSize: '0.72rem', fontFamily: 'monospace' }}>{m.path}</td>
+                          <td><strong>{m.name}</strong></td>
+                          <td><span className="status-pill status-info" style={{ fontSize: '0.68rem' }}>{m.type}</span></td>
+                          <td><code>{m.value}</code></td>
                           <td>
-                            {v.name !== '(Default)' && (
-                              <button
-                                className="btn-glass btn-danger"
-                                style={{ padding: '0.18rem 0.45rem', fontSize: '0.7rem' }}
-                                onClick={() => handleDeleteRegValue(v.name)}
-                              >
-                                <Trash2 size={11} /> Delete
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              className="btn-glass"
+                              style={{ padding: '0.18rem 0.5rem', fontSize: '0.72rem' }}
+                              onClick={() => { setRegSearchMatches(null); loadRegistry(m.path); }}
+                            >
+                              Jump
+                            </button>
                           </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
-              </div>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', gap: '1rem', minHeight: '360px' }}>
+                  <div className="glass-card" style={{ padding: '1rem' }}>
+                    <div style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-dim)', marginBottom: '0.5rem' }}>SUBKEYS / PREFIXES</div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                      {loadingReg && regData.subkeys.length === 0 ? (
+                        <div style={{ fontSize: '0.76rem', color: 'var(--text-dim)' }}>Loading subkeys...</div>
+                      ) : regData.subkeys.length === 0 ? (
+                        <div style={{ fontSize: '0.76rem', color: 'var(--text-dim)' }}>No subkeys at this path.</div>
+                      ) : regData.subkeys.map((sub) => (
+                        <button
+                          key={sub}
+                          className="btn-glass"
+                          style={{ textAlign: 'left', justifyContent: 'flex-start', padding: '0.4rem 0.65rem', fontSize: '0.78rem' }}
+                          onClick={() => {
+                            if (sub.startsWith('/')) {
+                              loadRegistry(sub);
+                            } else if (osType === 'windows') {
+                              loadRegistry(`${regPath.replace(/\\+$/, '')}\\${sub}`);
+                            } else if (osType === 'macos') {
+                              loadRegistry(`${regPath.replace(/\/+$/, '')}/${sub}`);
+                            } else {
+                              loadRegistry(regPath ? `${regPath.replace(/\.+$/, '')}.${sub}` : sub);
+                            }
+                          }}
+                        >
+                          <Folder size={14} color="var(--primary)" />
+                          <span>{sub}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="table-wrapper" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                    <form onSubmit={handleSaveRegValue} style={{ display: 'flex', gap: '0.5rem', padding: '0.75rem', background: 'rgba(255,255,255,0.02)', borderBottom: '1px solid var(--glass-border)', flexWrap: 'wrap' }}>
+                      <input
+                        type="text"
+                        className="glass-input"
+                        placeholder={osType === 'windows' ? 'Entry Name (or empty for Default)' : osType === 'macos' ? 'Defaults Key Name' : 'sysctl key (e.g. vm.swappiness)'}
+                        value={newRegName}
+                        onChange={(e) => setNewRegName(e.target.value)}
+                        style={{ flex: 1, minWidth: '150px' }}
+                      />
+                      {osType === 'windows' && (
+                        <select className="glass-select" value={newRegType} onChange={(e) => setNewRegType(e.target.value)} style={{ width: '165px' }}>
+                          <option value="REG_SZ">REG_SZ</option>
+                          <option value="REG_EXPAND_SZ">REG_EXPAND_SZ</option>
+                          <option value="REG_MULTI_SZ">REG_MULTI_SZ</option>
+                          <option value="REG_DWORD">REG_DWORD</option>
+                          <option value="REG_QWORD">REG_QWORD</option>
+                          <option value="REG_BINARY">REG_BINARY (Hex)</option>
+                        </select>
+                      )}
+                      <input
+                        type="text"
+                        className="glass-input"
+                        placeholder={newRegType === 'REG_BINARY' ? 'Hex bytes (e.g. 0A FF 1B)' : 'Value Data...'}
+                        value={newRegVal}
+                        onChange={(e) => setNewRegVal(e.target.value)}
+                        style={{ flex: 1, minWidth: '150px' }}
+                      />
+                      <button type="submit" className="btn-glass btn-primary" style={{ fontSize: '0.78rem' }}>
+                        + Set Value
+                      </button>
+                    </form>
+                    <table className="glass-table">
+                      <thead>
+                        <tr>
+                          <th>Value Name</th>
+                          <th>Type</th>
+                          <th>Data</th>
+                          <th>Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {loadingReg && regData.values.length === 0 ? (
+                          <tr>
+                            <td colSpan={4} style={{ textAlign: 'center', padding: '1.25rem', color: 'var(--text-dim)' }}>
+                              Reading values from {device.hostname}...
+                            </td>
+                          </tr>
+                        ) : regData.values.length === 0 ? (
+                          <tr>
+                            <td colSpan={4} style={{ textAlign: 'center', padding: '1.25rem', color: 'var(--text-dim)' }}>
+                              No values found at {regPath || 'this path'}.
+                            </td>
+                          </tr>
+                        ) : regData.values.map((v, idx) => (
+                          <tr key={idx}>
+                            <td><strong>{v.name}</strong></td>
+                            <td><span className="status-pill status-reboot" style={{ fontSize: '0.7rem' }}>{v.type}</span></td>
+                            <td><code>{v.value}</code></td>
+                            <td>
+                              <div className="action-group">
+                                <button
+                                  type="button"
+                                  className="btn-glass"
+                                  style={{ padding: '0.18rem 0.45rem', fontSize: '0.7rem' }}
+                                  onClick={() => { setNewRegName(v.name === '(Default)' ? '' : v.name); setNewRegType(v.type || 'REG_SZ'); setNewRegVal(String(v.value || '')); }}
+                                >
+                                  Edit
+                                </button>
+                                {v.name !== '(Default)' && (
+                                  <button
+                                    className="btn-glass btn-danger"
+                                    style={{ padding: '0.18rem 0.45rem', fontSize: '0.7rem' }}
+                                    onClick={() => handleDeleteRegValue(v.name)}
+                                  >
+                                    <Trash2 size={11} /> Delete
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1446,10 +1330,16 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                 <button
                   className="btn-glass btn-primary"
                   onClick={() => fileUploadInputRef.current?.click()}
+                  disabled={uploadProgress !== null}
                 >
-                  <Upload size={14} /> Upload File
+                  <Upload size={14} /> {uploadProgress !== null ? `Uploading ${uploadProgress}%...` : 'Upload (2 MiB Chunked)'}
                 </button>
               </div>
+              {uploadProgress !== null && (
+                <div style={{ width: '100%', height: '6px', background: 'rgba(255,255,255,0.08)', borderRadius: '4px', overflow: 'hidden' }}>
+                  <div style={{ width: `${uploadProgress}%`, height: '100%', background: 'linear-gradient(90deg, #00f2fe, #4facfe)', transition: 'width 0.15s ease' }} />
+                </div>
+              )}
 
               <div className="table-wrapper">
                 <table className="glass-table">
@@ -1491,6 +1381,14 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                         <td><code>{f.permissions}</code></td>
                         <td>
                           <div className="action-group">
+                            <button
+                              className="btn-glass"
+                              style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
+                              onClick={() => handleOpenPermissions(f.path)}
+                              title="Inspect or modify ACL / POSIX chmod permissions"
+                            >
+                              <Shield size={12} /> Permissions
+                            </button>
                             {!f.isDirectory && (
                               <button
                                 className="btn-glass"
@@ -1517,10 +1415,32 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
             </div>
           )}
 
-          {/* TAB 7: TASKS */}
+          {/* TAB 7: TASKS (+ RICH CREATE/EDIT & DELETE #13) */}
           {activeTab === 'tasks' && (
             <div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '0.85rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.85rem' }}>
+                <button
+                  type="button"
+                  className="btn-glass btn-primary"
+                  onClick={() => {
+                    setTaskDraft({
+                      name: '',
+                      command: '',
+                      arguments: '',
+                      triggerType: 'daily',
+                      startTime: '03:00',
+                      daysOfWeek: 'Monday',
+                      intervalMinutes: 60,
+                      cronExpr: '0 3 * * *',
+                      runAsSystem: true,
+                      enabled: true,
+                      description: ''
+                    });
+                    setShowTaskModal(true);
+                  }}
+                >
+                  <Plus size={14} /> New Scheduled Task
+                </button>
                 <button className="btn-glass" onClick={loadTasks} disabled={loadingTasks}>
                   <RefreshCw size={14} className={loadingTasks ? 'spin' : ''} /> {loadingTasks ? 'Loading...' : 'Refresh Tasks'}
                 </button>
@@ -1589,12 +1509,319 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                                 Disable
                               </button>
                             )}
+                            <button
+                              type="button"
+                              className="btn-glass btn-danger"
+                              style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
+                              onClick={async () => {
+                                if (!confirm(`Delete scheduled task "${t.name}"?`)) return;
+                                await deleteDeviceScheduledTask(device.id, t.name);
+                                await loadTasks();
+                              }}
+                            >
+                              <Trash2 size={11} /> Delete
+                            </button>
                           </div>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 8: STARTUP PROGRAMS (#13) */}
+          {activeTab === 'startup' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!newStartupName.trim() || !newStartupCmd.trim()) return;
+                  const res = await addDeviceStartupItem(device.id, {
+                    name: newStartupName.trim(),
+                    command: newStartupCmd.trim(),
+                    location: newStartupLoc
+                  });
+                  if (!res.success) setToolError(res.error || 'Failed to add startup item');
+                  else {
+                    setNewStartupName('');
+                    setNewStartupCmd('');
+                    await loadStartupItems();
+                  }
+                }}
+                style={{ display: 'grid', gridTemplateColumns: '1fr 1.6fr 0.9fr auto auto', gap: '0.5rem', alignItems: 'center' }}
+              >
+                <input
+                  type="text"
+                  className="glass-input"
+                  placeholder="Entry Name"
+                  value={newStartupName}
+                  onChange={(e) => setNewStartupName(e.target.value)}
+                />
+                <input
+                  type="text"
+                  className="glass-input"
+                  placeholder="Executable path / command..."
+                  value={newStartupCmd}
+                  onChange={(e) => setNewStartupCmd(e.target.value)}
+                />
+                <select className="glass-select" value={newStartupLoc} onChange={(e) => setNewStartupLoc(e.target.value)}>
+                  {osType === 'windows' ? (
+                    <>
+                      <option value="HKLM Run">HKLM Run (All Users)</option>
+                      <option value="HKCU Run">HKCU Run (User)</option>
+                    </>
+                  ) : (
+                    <option value="System Autostart">System Autostart</option>
+                  )}
+                </select>
+                <button type="submit" className="btn-glass btn-primary">
+                  <Plus size={14} /> Add Startup Item
+                </button>
+                <button type="button" className="btn-glass" onClick={loadStartupItems} disabled={loadingStartup}>
+                  <RefreshCw size={14} className={loadingStartup ? 'spin' : ''} />
+                </button>
+              </form>
+
+              <div className="table-wrapper">
+                <table className="glass-table">
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Location</th>
+                      <th>Command / Unit</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {loadingStartup && startupItems.length === 0 ? (
+                      <tr><td colSpan={4} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-dim)' }}>Enumerating startup items...</td></tr>
+                    ) : startupItems.length === 0 ? (
+                      <tr><td colSpan={4} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-dim)' }}>No startup entries returned.</td></tr>
+                    ) : startupItems.map((it, idx) => (
+                      <tr key={idx}>
+                        <td><strong>{it.name}</strong></td>
+                        <td><span className="status-pill status-info" style={{ fontSize: '0.7rem' }}>{it.location}</span></td>
+                        <td><code style={{ fontSize: '0.74rem' }}>{it.command}</code></td>
+                        <td>
+                          <button
+                            type="button"
+                            className="btn-glass btn-danger"
+                            style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
+                            onClick={async () => {
+                              if (!confirm(`Remove startup entry "${it.name}"?`)) return;
+                              const res = await removeDeviceStartupItem(device.id, { name: it.name, registryPath: it.registryPath });
+                              if (!res.success) setToolError(res.error || 'Failed to remove startup item');
+                              else await loadStartupItems();
+                            }}
+                          >
+                            <Trash2 size={11} /> Remove
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* File Permissions / ACL Modal (#15) */}
+          {permModalPath && (
+            <div className="modal-backdrop" onClick={() => setPermModalPath(null)}>
+              <div className="glass-modal" style={{ maxWidth: '560px', padding: '1.4rem' }} onClick={(e) => e.stopPropagation()}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.85rem' }}>
+                  <h4 style={{ margin: 0, fontSize: '1rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                    <Shield size={16} color="#00f2fe" /> File Permissions — {permModalPath}
+                  </h4>
+                  <button type="button" className="btn-glass btn-icon" onClick={() => setPermModalPath(null)}><X size={15} /></button>
+                </div>
+                {!permData ? (
+                  <div style={{ color: 'var(--text-dim)', fontSize: '0.82rem' }}>Inspecting ACL / mode...</div>
+                ) : osType === 'windows' ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>Owner: <strong>{permData.owner}</strong></div>
+                    <div style={{ maxHeight: '180px', overflowY: 'auto', fontSize: '0.75rem', border: '1px solid var(--border-color)', borderRadius: '6px', padding: '0.5rem' }}>
+                      {(permData.entries || []).map((en: any, i: number) => (
+                        <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '0.2rem 0', borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                          <span>{en.identity}</span>
+                          <code>{en.rights} ({en.access})</code>
+                        </div>
+                      ))}
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.8fr auto', gap: '0.45rem' }}>
+                      <input type="text" className="glass-input" value={permWinIdentity} onChange={(e) => setPermWinIdentity(e.target.value)} placeholder="Domain\\Principal" />
+                      <select className="glass-select" value={permWinRights} onChange={(e) => setPermWinRights(e.target.value)}>
+                        <option value="FullControl">Full Control (F)</option>
+                        <option value="Modify">Modify (M)</option>
+                        <option value="ReadAndExecute">Read & Execute (RX)</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="btn-glass btn-primary"
+                        disabled={savingPerms}
+                        onClick={async () => {
+                          setSavingPerms(true);
+                          await updateFilePermissions(device.id, { path: permModalPath, mode: 'grant', identity: permWinIdentity, rights: permWinRights });
+                          setSavingPerms(false);
+                          await handleOpenPermissions(permModalPath);
+                          await loadFiles(currentPath);
+                        }}
+                      >
+                        Grant ACL
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                    <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                      Current: <code>{permData.permissionsText}</code> • Owner: <strong>{permData.owner}:{permData.group}</strong>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '0.6fr 1fr auto', gap: '0.5rem' }}>
+                      <input type="text" className="glass-input" value={permOctal} onChange={(e) => setPermOctal(e.target.value)} placeholder="chmod (e.g. 644)" />
+                      <input type="text" className="glass-input" value={permOwner} onChange={(e) => setPermOwner(e.target.value)} placeholder="chown (user:group)" />
+                      <button
+                        type="button"
+                        className="btn-glass btn-primary"
+                        disabled={savingPerms}
+                        onClick={async () => {
+                          setSavingPerms(true);
+                          await updateFilePermissions(device.id, { path: permModalPath, modeOctal: permOctal, owner: permOwner });
+                          setSavingPerms(false);
+                          await handleOpenPermissions(permModalPath);
+                          await loadFiles(currentPath);
+                        }}
+                      >
+                        Apply chmod/chown
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Rich Create / Edit Scheduled Task Modal (#13) */}
+          {showTaskModal && (
+            <div className="modal-backdrop" onClick={() => setShowTaskModal(false)}>
+              <div className="glass-modal" style={{ maxWidth: '580px', padding: '1.5rem' }} onClick={(e) => e.stopPropagation()}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+                  <h4 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700 }}>Create Scheduled Task ({osType.toUpperCase()})</h4>
+                  <button type="button" className="btn-glass btn-icon" onClick={() => setShowTaskModal(false)}><X size={16} /></button>
+                </div>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const res = await createDeviceScheduledTask(device.id, taskDraft);
+                    if (!res.success) {
+                      setToolError(res.error || 'Failed to save scheduled task.');
+                    } else {
+                      setShowTaskModal(false);
+                      await loadTasks();
+                    }
+                  }}
+                  style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}
+                >
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.65rem' }}>
+                    <input
+                      type="text"
+                      required
+                      className="glass-input"
+                      placeholder="Task Name (e.g. Vitrine Cleanup)"
+                      value={taskDraft.name}
+                      onChange={(e) => setTaskDraft({ ...taskDraft, name: e.target.value })}
+                    />
+                    <select
+                      className="glass-select"
+                      value={taskDraft.triggerType}
+                      onChange={(e) => setTaskDraft({ ...taskDraft, triggerType: e.target.value })}
+                    >
+                      <option value="daily">Daily Schedule</option>
+                      <option value="weekly">Weekly Schedule</option>
+                      <option value="interval">Repeating Interval (Minutes)</option>
+                      <option value="startup">At Boot / System Startup</option>
+                      <option value="logon">At User Logon</option>
+                      <option value="once">Run Once At Time</option>
+                    </select>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr', gap: '0.65rem' }}>
+                    <input
+                      type="text"
+                      required
+                      className="glass-input"
+                      placeholder={osType === 'windows' ? 'Executable (e.g. powershell.exe)' : 'Command (e.g. /usr/local/bin/job.sh)'}
+                      value={taskDraft.command}
+                      onChange={(e) => setTaskDraft({ ...taskDraft, command: e.target.value })}
+                    />
+                    <input
+                      type="text"
+                      className="glass-input"
+                      placeholder="Arguments (optional)"
+                      value={taskDraft.arguments}
+                      onChange={(e) => setTaskDraft({ ...taskDraft, arguments: e.target.value })}
+                    />
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.65rem' }}>
+                    {osType === 'linux' ? (
+                      <input
+                        type="text"
+                        className="glass-input"
+                        placeholder="Cron expression (e.g. 0 3 * * *)"
+                        value={taskDraft.cronExpr}
+                        onChange={(e) => setTaskDraft({ ...taskDraft, cronExpr: e.target.value })}
+                      />
+                    ) : (
+                      <input
+                        type="text"
+                        className="glass-input"
+                        placeholder="Start Time (HH:MM, e.g. 03:00)"
+                        value={taskDraft.startTime}
+                        onChange={(e) => setTaskDraft({ ...taskDraft, startTime: e.target.value })}
+                      />
+                    )}
+                    {taskDraft.triggerType === 'interval' ? (
+                      <input
+                        type="number"
+                        min={5}
+                        className="glass-input"
+                        placeholder="Interval (min)"
+                        value={taskDraft.intervalMinutes}
+                        onChange={(e) => setTaskDraft({ ...taskDraft, intervalMinutes: Number(e.target.value) })}
+                      />
+                    ) : taskDraft.triggerType === 'weekly' && osType === 'windows' ? (
+                      <input
+                        type="text"
+                        className="glass-input"
+                        placeholder="Days (e.g. Monday,Friday)"
+                        value={taskDraft.daysOfWeek}
+                        onChange={(e) => setTaskDraft({ ...taskDraft, daysOfWeek: e.target.value })}
+                      />
+                    ) : (
+                      <input
+                        type="text"
+                        className="glass-input"
+                        placeholder="Description"
+                        value={taskDraft.description}
+                        onChange={(e) => setTaskDraft({ ...taskDraft, description: e.target.value })}
+                      />
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: '1.25rem', fontSize: '0.8rem' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', cursor: 'pointer' }}>
+                      <input type="checkbox" checked={taskDraft.runAsSystem} onChange={(e) => setTaskDraft({ ...taskDraft, runAsSystem: e.target.checked })} />
+                      <span>Run with Highest SYSTEM / Root Privileges</span>
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', cursor: 'pointer' }}>
+                      <input type="checkbox" checked={taskDraft.enabled} onChange={(e) => setTaskDraft({ ...taskDraft, enabled: e.target.checked })} />
+                      <span>Enabled</span>
+                    </label>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.35rem' }}>
+                    <button type="button" className="btn-glass" onClick={() => setShowTaskModal(false)}>Cancel</button>
+                    <button type="submit" className="btn-glass btn-primary">Create / Save Task</button>
+                  </div>
+                </form>
               </div>
             </div>
           )}

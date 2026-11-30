@@ -1,4 +1,4 @@
-# Multi-stage Docker build for Vitrine RMM v2.8.0 (linux/amd64 & linux/arm64)
+# Multi-stage Docker build for Vitrine RMM v3.0.0 (linux/amd64 & linux/arm64)
 # Stage 1: Build Frontend and Backend (with native better-sqlite3 toolchain)
 FROM node:22-slim AS builder
 
@@ -38,7 +38,14 @@ FROM node:22-slim AS runner
 
 WORKDIR /app
 
-ARG VITRINE_GIT_COMMIT=v2.8.0
+# Runtime tools for native WSS session recording (.webm), TLS cert generation (Intel AMT CIRA MPS), and HTTPS trust
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    openssl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG VITRINE_GIT_COMMIT=v3.0.0
 ENV NODE_ENV=production
 ENV PORT=8080
 ENV DATA_DIR=/app/data
@@ -61,6 +68,7 @@ RUN mkdir -p \
         /app/data/packages \
         /app/data/signed-agents \
         /app/data/signing-staging \
+        /app/data/macos-cache \
         /app/branding \
         /app/branding-defaults && \
     chmod 700 \
@@ -69,7 +77,8 @@ RUN mkdir -p \
         /app/data/recordings \
         /app/data/packages \
         /app/data/signed-agents \
-        /app/data/signing-staging && \
+        /app/data/signing-staging \
+        /app/data/macos-cache && \
     chmod 755 /app/branding /app/branding-defaults && \
     chown -R node:node /app/data /app/branding
 
@@ -77,7 +86,7 @@ VOLUME ["/app/data", "/app/branding"]
 
 USER node
 
-EXPOSE 8080
+EXPOSE 8080 4433
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 8080) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"

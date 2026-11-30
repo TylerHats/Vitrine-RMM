@@ -30,10 +30,11 @@ import {
   Globe,
   Edit3,
   Activity,
-  Laptop,
   HardDrive,
   BellRing,
-  LogOut
+  LogOut,
+  Sliders,
+  Cpu
 } from 'lucide-react';
 import {
   Settings,
@@ -50,7 +51,6 @@ import {
   ScopedApiKey,
   ActiveAuthSession,
   BackupPolicy,
-  MdmProfile,
   Policy
 } from '../types/index.js';
 import {
@@ -60,6 +60,7 @@ import {
   updatePolicy,
   uploadPolicyTrayIcon,
   testSmtp,
+  sendHealthDigestNow,
   syncMeshCentral,
   fetchUsers,
   createUser,
@@ -111,6 +112,8 @@ import {
   deleteMaintenanceWindow,
   testOidcDiscovery,
   testCodeSigningPipeline,
+  runLiveTestSign,
+  updateFeatureModules,
   revealBackupRecoveryKey,
   acknowledgeBackupRecoveryKey,
   fetchCustomRoles,
@@ -124,10 +127,11 @@ import {
   createBackupPolicy,
   updateBackupPolicy,
   deleteBackupPolicy,
-  fetchMdmProfiles,
-  createMdmProfile,
-  updateMdmProfile,
-  deleteMdmProfile
+  fetchRelays,
+  updateTenantRelays,
+  updateSiteRelays,
+  fetchAmtStatus,
+  generateAmtMpsCert
 } from '../services/api.js';
 import { ALL_GRANULAR_PERMISSIONS } from '../utils/permissions.js';
 import { copyToClipboard } from '../utils/clipboard.js';
@@ -135,6 +139,9 @@ import { sanitizeSafeUrl } from '../utils/urlSafety.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { IconCropModal } from '../components/IconCropModal.js';
 import { ItflowSetupWizardModal } from '../components/ItflowSetupWizardModal.js';
+import { ReverseProxySelfTestPanel } from '../components/ReverseProxySelfTestPanel.js';
+import { SigningApiGuideBox } from '../components/SigningApiGuideBox.js';
+import { FEATURE_MODULES, resolveEnabledModules, type EnabledModulesMap } from '../utils/modules.js';
 
 function isErrorMessage(msg?: string | null): boolean {
   if (!msg) return false;
@@ -262,6 +269,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [smtpTestResult, setSmtpTestResult] = useState<string | null>(null);
   const [smtpTestSuccess, setSmtpTestSuccess] = useState(true);
   const [testingSmtp, setTestingSmtp] = useState(false);
+  const [sendingDigest, setSendingDigest] = useState(false);
   const [syncingMesh, setSyncingMesh] = useState(false);
   const [meshSyncResult, setMeshSyncResult] = useState<string | null>(null);
 
@@ -301,7 +309,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [currentSessionPrefix, setCurrentSessionPrefix] = useState<string | null>(null);
   const [showSessionsDrawer, setShowSessionsDrawer] = useState(false);
 
-  // Custom RBAC Roles, Scoped API Keys, Backup Policies, MDM Profiles & Health
+  // Custom RBAC Roles, Scoped API Keys, Backup Policies & Health
   const [customRoles, setCustomRoles] = useState<CustomRole[]>([]);
   const [availablePermissions, setAvailablePermissions] = useState<string[]>([]);
   const [newRoleName, setNewRoleName] = useState('');
@@ -317,6 +325,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [editingTenantId, setEditingTenantId] = useState<string | null>(null);
   const [editTenantName, setEditTenantName] = useState('');
   const [editTenantEmail, setEditTenantEmail] = useState('');
+  const [relayConfig, setRelayConfig] = useState<Awaited<ReturnType<typeof fetchRelays>> | null>(null);
+  const [editingRelayTenantId, setEditingRelayTenantId] = useState<string | null>(null);
+  const [savingRelayId, setSavingRelayId] = useState<string | null>(null);
 
   const [editingFieldId, setEditingFieldId] = useState<string | null>(null);
   const [editFieldLabel, setEditFieldLabel] = useState('');
@@ -336,16 +347,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [editBpCron, setEditBpCron] = useState('0 2 * * *');
   const [editBpRetention, setEditBpRetention] = useState<number | ''>(30);
 
-  const [editingMdmId, setEditingMdmId] = useState<string | null>(null);
-  const [editMdmName, setEditMdmName] = useState('');
-  const [editMdmPlatform, setEditMdmPlatform] = useState<'macos' | 'windows' | 'linux'>('macos');
-  const [editMdmType, setEditMdmType] = useState('security_baseline');
-  const [editMdmPayload, setEditMdmPayload] = useState('');
-
   const [activeSection, setActiveSection] = useState<
-    'all' | 'users' | 'security' | 'branding' | 'agents' | 'policies' | 'notifications' | 'updates'
+    'all' | 'users' | 'modules' | 'security' | 'branding' | 'agents' | 'policies' | 'notifications' | 'updates'
   >('users');
+  const [enabledModules, setEnabledModules] = useState<EnabledModulesMap>(() =>
+    resolveEnabledModules(settings?.enabled_modules || settings?.enabled_modules_json)
+  );
+  const [savingModules, setSavingModules] = useState(false);
+  const [moduleNotice, setModuleNotice] = useState<string | null>(null);
+  const [moduleReviewWarning, setModuleReviewWarning] = useState<string | null>(null);
+  const [amtStatus, setAmtStatus] = useState<Awaited<ReturnType<typeof fetchAmtStatus>> | null>(null);
+  const [amtFqdn, setAmtFqdn] = useState<string>(settings?.amt_mps_fqdn || '');
+  const [amtPort, setAmtPort] = useState<number>(Number(settings?.amt_mps_port || 4433));
+  const [amtCertPem, setAmtCertPem] = useState<string>(settings?.amt_mps_tls_cert_pem || '');
+  const [amtKeyPem, setAmtKeyPem] = useState<string>('');
+  const [amtHasKey, setAmtHasKey] = useState<boolean>(Boolean(settings?.has_amt_mps_tls_key));
+  const [amtRandomizeMebx, setAmtRandomizeMebx] = useState<boolean>(Boolean(settings?.amt_randomize_mebx_passwords));
+  const [amtSaving, setAmtSaving] = useState(false);
+  const [amtGenCertBusy, setAmtGenCertBusy] = useState(false);
+  const [amtConfigNotice, setAmtConfigNotice] = useState<string | null>(null);
   const [testingSigning, setTestingSigning] = useState(false);
+  const [liveTestingSign, setLiveTestingSign] = useState(false);
   const [signingTestMsg, setSigningTestMsg] = useState<string | null>(null);
   const [signingTestError, setSigningTestError] = useState(false);
 
@@ -366,13 +388,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newBpCron, setNewBpCron] = useState('0 2 * * *');
   const [newBpRetention, setNewBpRetention] = useState<number | ''>(30);
   const [bpNotice, setBpNotice] = useState<string | null>(null);
-
-  const [mdmProfiles, setMdmProfiles] = useState<MdmProfile[]>([]);
-  const [newMdmName, setNewMdmName] = useState('');
-  const [newMdmPlatform, setNewMdmPlatform] = useState<'macos' | 'windows' | 'linux'>('macos');
-  const [newMdmType, setNewMdmType] = useState('security_baseline');
-  const [newMdmPayload, setNewMdmPayload] = useState('');
-  const [mdmNotice, setMdmNotice] = useState<string | null>(null);
   const [schemaFieldNotice, setSchemaFieldNotice] = useState<string | null>(null);
 
   const [systemHealth, setSystemHealth] = useState<{
@@ -498,6 +513,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       })
       .catch(() => {});
     fetchUsers().then(setUsers).catch(() => {});
+    fetchRelays().then(setRelayConfig).catch(() => {});
     fetchTenants()
       .then((list) => {
         setTenants(list);
@@ -525,7 +541,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       .catch(() => {});
     fetchScopedApiKeys().then(setApiKeys).catch(() => {});
     fetchBackupPolicies().then(setBackupPolicies).catch(() => {});
-    fetchMdmProfiles().then(setMdmProfiles).catch(() => {});
     fetchSystemHealth().then(setSystemHealth).catch(() => {});
     fetchSystemBackups()
       .then((res) => {
@@ -541,6 +556,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       })
       .catch(() => {});
     fetchUpdaterStatus().then(setUpdaterStatus).catch(() => {});
+    fetchAmtStatus()
+      .then((amt) => {
+        setAmtStatus(amt);
+        if (amt?.prerequisites) {
+          setAmtFqdn((prev) => prev || amt.prerequisites.amt_mps_fqdn || '');
+          setAmtPort(amt.prerequisites.amt_mps_port || 4433);
+          setAmtHasKey(Boolean(amt.prerequisites.hasKey));
+          setAmtRandomizeMebx(Boolean(amt.prerequisites.amt_randomize_mebx_passwords));
+        }
+      })
+      .catch(() => {});
     fetchPolicies()
       .then((list: Policy[]) => {
         const qs = list.find((p) => p.id === 'pol-quicksupport' || p.tier === 'quicksupport');
@@ -925,6 +951,118 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleLiveTestSign = async () => {
+    setLiveTestingSign(true);
+    setSigningTestMsg(null);
+    setSigningTestError(false);
+    try {
+      await updateSettings({
+        code_signing_enabled: formData.code_signing_enabled ?? 1,
+        code_signing_url: formData.code_signing_url,
+        code_signing_api_key: formData.code_signing_api_key,
+        code_signing_auth_mode: formData.code_signing_auth_mode,
+        code_signing_custom_header: formData.code_signing_custom_header,
+        code_signing_timeout_ms: formData.code_signing_timeout_ms,
+        code_signing_allow_self_signed: formData.code_signing_allow_self_signed
+      });
+      const res = await runLiveTestSign();
+      if (res.success) {
+        setSigningTestError(false);
+        setSigningTestMsg(`✓ ${res.detail}`);
+      } else {
+        setSigningTestError(true);
+        setSigningTestMsg(res.error || res.detail || 'Live test sign failed.');
+      }
+    } catch (err: any) {
+      setSigningTestError(true);
+      setSigningTestMsg(`Live test sign failed: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setLiveTestingSign(false);
+    }
+  };
+
+  const handleToggleModule = async (modKey: keyof EnabledModulesMap, checked: boolean) => {
+    const previous = { ...enabledModules };
+    const next: EnabledModulesMap = { ...enabledModules, [modKey]: checked };
+    setEnabledModules(next);
+    setModuleNotice(null);
+    const meta = FEATURE_MODULES.find((m) => m.key === modKey);
+    if (checked && meta?.requiresSetupReview && meta.setupWarning) {
+      setModuleReviewWarning(meta.setupWarning);
+    } else if (!checked) {
+      setModuleReviewWarning(null);
+    }
+    setSavingModules(true);
+    try {
+      const res = await updateFeatureModules(next);
+      if (res.success && res.enabled) {
+        const updatedModules = resolveEnabledModules(res.enabled);
+        setEnabledModules(updatedModules);
+        setFormData((prev) => ({ ...prev, enabled_modules: updatedModules }));
+        onUpdated({ ...formData, enabled_modules: updatedModules } as Settings);
+        setModuleNotice(`✓ Saved Feature Modules (${meta?.label || modKey} ${checked ? 'enabled' : 'disabled'}).`);
+        if (modKey === 'intel_amt') {
+          fetchAmtStatus().then(setAmtStatus).catch(() => {});
+        }
+      } else {
+        setEnabledModules(previous);
+        setModuleNotice(`Failed: ${res.error || 'Could not update feature module.'}`);
+      }
+    } catch (err: any) {
+      setEnabledModules(previous);
+      setModuleNotice(`Failed to update modules: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setSavingModules(false);
+    }
+  };
+
+  const handleSaveAmtPrerequisites = async () => {
+    setAmtSaving(true);
+    setAmtConfigNotice(null);
+    try {
+      const payload: Partial<Settings> = {
+        amt_mps_fqdn: amtFqdn.trim(),
+        amt_mps_port: Number(amtPort) || 4433,
+        amt_mps_tls_cert_pem: amtCertPem.trim() || undefined,
+        amt_randomize_mebx_passwords: amtRandomizeMebx ? 1 : 0
+      };
+      if (amtKeyPem.trim()) payload.amt_mps_tls_key = amtKeyPem.trim();
+      const res = await updateSettings(payload as Settings);
+      if (res.success && res.settings) {
+        setAmtKeyPem('');
+        setAmtHasKey(Boolean(res.settings.has_amt_mps_tls_key));
+        onUpdated(res.settings);
+        const st = await fetchAmtStatus().catch(() => null);
+        if (st) setAmtStatus(st);
+        setAmtConfigNotice('✓ Saved Intel AMT CIRA MPS prerequisites.');
+      } else {
+        setAmtConfigNotice(`Failed: ${(res as any).error || 'Unable to save AMT prerequisites'}`);
+      }
+    } finally {
+      setAmtSaving(false);
+    }
+  };
+
+  const handleGenerateAmtCert = async () => {
+    setAmtGenCertBusy(true);
+    setAmtConfigNotice(null);
+    try {
+      const res = await generateAmtMpsCert(amtFqdn.trim() || undefined);
+      if (res.success) {
+        if (res.certPem) setAmtCertPem(res.certPem);
+        if (res.commonName && !amtFqdn.trim()) setAmtFqdn(res.commonName);
+        setAmtHasKey(true);
+        const st = await fetchAmtStatus().catch(() => null);
+        if (st) setAmtStatus(st);
+        setAmtConfigNotice(`✓ Generated RSA-2048 X.509 MPS TLS Certificate & Encrypted Private Key (CN=${res.commonName}).`);
+      } else {
+        setAmtConfigNotice(`Failed: ${res.error || 'OpenSSL certificate generation failed'}`);
+      }
+    } finally {
+      setAmtGenCertBusy(false);
+    }
+  };
+
   const handleAddUser = async () => {
     setUserNotice(null);
     if (!newUserEmail.trim() || !newUserName.trim()) {
@@ -1192,27 +1330,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleSaveEditMdmProfile = async (mpId: string) => {
-    setMdmNotice(null);
-    if (!editMdmName.trim()) {
-      setMdmNotice('Error: Profile name is required.');
-      return;
-    }
-    const res = await updateMdmProfile(mpId, {
-      name: editMdmName.trim(),
-      platform: editMdmPlatform,
-      profile_type: editMdmType,
-      payload_xml: editMdmPayload
-    });
-    if (res.success) {
-      setEditingMdmId(null);
-      setMdmNotice(`✓ Updated MDM profile "${editMdmName.trim()}".`);
-      loadAllAdminData();
-    } else {
-      setMdmNotice(`Failed to update MDM profile: ${res.error || 'Unknown error'}`);
-    }
-  };
-
   const handleMintScopedApiKey = async () => {
     setApiKeyNotice(null);
     const validScopes = newKeyScopes.filter((s) =>
@@ -1275,32 +1392,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
     } catch (err: any) {
       setBpNotice(`Failed to create backup policy: ${err?.message || 'Unknown error'}`);
-    }
-  };
-
-  const handleCreateMdmProfile = async () => {
-    setMdmNotice(null);
-    if (!newMdmName.trim()) {
-      setMdmNotice('Error: MDM profile name is required.');
-      return;
-    }
-    try {
-      const res = await createMdmProfile({
-        name: newMdmName.trim(),
-        platform: newMdmPlatform,
-        profile_type: newMdmType,
-        payload_xml: newMdmPayload.trim() || undefined
-      });
-      if (res.success) {
-        setNewMdmName('');
-        setNewMdmPayload('');
-        setMdmNotice('✓ MDM configuration profile created.');
-        loadAllAdminData();
-      } else {
-        setMdmNotice(`Failed to create MDM profile: ${(res as any).error || 'Unknown error'}`);
-      }
-    } catch (err: any) {
-      setMdmNotice(`Failed to create MDM profile: ${err?.message || 'Unknown error'}`);
     }
   };
 
@@ -1919,10 +2010,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {(
           [
             { id: 'users', label: 'Users, Clients & Roles' },
+            { id: 'modules', label: 'Feature Modules' },
             { id: 'branding', label: 'Branding & Portal' },
-            { id: 'agents', label: 'Code Signing & Remote Engine' },
+            { id: 'agents', label: 'Code Signing, Proxy & Remote Engine' },
             { id: 'security', label: 'MFA & API Keys' },
-            { id: 'policies', label: 'Fields, Backup Policies & MDM' },
+            { id: 'policies', label: 'Fields, Windows & Backup Policies' },
             { id: 'notifications', label: 'SSO, PSA & SMTP' },
             { id: 'updates', label: 'Updates & System Backups' },
             { id: 'all', label: 'All Sections' }
@@ -2393,9 +2485,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           )}
 
-          <div style={{ maxHeight: '230px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+          <div style={{ maxHeight: '320px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
             {tenants.map((t) => {
               const isArchived = t.lifecycle_state === 'archived';
+              const relayTenant = relayConfig?.tenants?.find((rt) => rt.id === t.id);
+              const tenantSites = relayConfig?.sites?.filter((rs) => rs.tenantId === t.id) || [];
+              const tenantCandidates = (relayConfig?.candidates || []).filter((c) => c.tenantId === t.id);
               return (
                 <div
                   key={t.id}
@@ -2408,14 +2503,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 600, gap: '0.5rem', flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                       <span>{t.name}</span>
                       <span className={`status-pill ${isArchived ? 'status-reboot' : 'status-online'}`} style={{ fontSize: '0.64rem' }}>
                         {isArchived ? 'Archived Vault (Last State Preserved)' : 'Active'}
                       </span>
+                      {relayTenant?.resolved?.relayDeviceId && (
+                        <span
+                          className="status-pill"
+                          style={{
+                            fontSize: '0.64rem',
+                            background: relayTenant.resolved.online ? 'rgba(56, 189, 248, 0.14)' : 'rgba(239, 68, 68, 0.14)',
+                            color: relayTenant.resolved.online ? '#38bdf8' : '#fca5a5'
+                          }}
+                        >
+                          Relay: {relayTenant.resolved.hostname} ({relayTenant.resolved.online ? 'Online' : 'Offline'})
+                        </span>
+                      )}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                       <span style={{ color: 'var(--primary)', fontSize: '0.74rem' }}>{t.device_count} devices</span>
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{ padding: '0.2rem 0.5rem', fontSize: '0.68rem', borderColor: 'rgba(56, 189, 248, 0.4)', color: '#38bdf8' }}
+                        onClick={() => setEditingRelayTenantId(editingRelayTenantId === t.id ? null : t.id)}
+                        title="Configure Primary & Fallback Network Relay Agents for this Client and Sites"
+                      >
+                        Relays
+                      </button>
                       {!isArchived ? (
                         <button
                           type="button"
@@ -2490,6 +2606,138 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <button type="button" className="btn-glass" style={{ fontSize: '0.72rem', padding: '0.28rem 0.55rem' }} onClick={() => setEditingTenantId(null)}>
                         Cancel
                       </button>
+                    </div>
+                  )}
+                  {editingRelayTenantId === t.id && (
+                    <div style={{ marginTop: '0.6rem', paddingTop: '0.55rem', borderTop: '1px solid var(--glass-border)', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <div style={{ fontSize: '0.72rem', fontWeight: 600, color: '#38bdf8' }}>
+                        Client Default Relays ({t.name}) — Precedence: Site Primary → Site Fallback → Client Primary → Client Fallback
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '0.45rem' }}>
+                        <div>
+                          <label style={{ fontSize: '0.68rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.15rem' }}>Client Primary Relay</label>
+                          <select
+                            className="glass-select"
+                            style={{ fontSize: '0.72rem' }}
+                            disabled={savingRelayId === t.id}
+                            value={relayTenant?.primaryRelayDeviceId || ''}
+                            onChange={async (e) => {
+                              setSavingRelayId(t.id);
+                              try {
+                                const res = await updateTenantRelays(t.id, {
+                                  primaryRelayDeviceId: e.target.value || null,
+                                  fallbackRelayDeviceId: relayTenant?.fallbackRelayDeviceId || null
+                                });
+                                if (!res.success) setClientActionNotice(`Failed: ${res.error}`);
+                                else {
+                                  setClientActionNotice(`✓ Updated primary relay for ${t.name}.`);
+                                  fetchRelays().then(setRelayConfig).catch(() => {});
+                                }
+                              } finally {
+                                setSavingRelayId(null);
+                              }
+                            }}
+                          >
+                            <option value="">-- Unassigned (Direct) --</option>
+                            {tenantCandidates.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.hostname} ({c.ipAddress || c.osType}) [{c.status}]
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label style={{ fontSize: '0.68rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.15rem' }}>Client Fallback Relay</label>
+                          <select
+                            className="glass-select"
+                            style={{ fontSize: '0.72rem' }}
+                            disabled={savingRelayId === t.id}
+                            value={relayTenant?.fallbackRelayDeviceId || ''}
+                            onChange={async (e) => {
+                              setSavingRelayId(t.id);
+                              try {
+                                const res = await updateTenantRelays(t.id, {
+                                  primaryRelayDeviceId: relayTenant?.primaryRelayDeviceId || null,
+                                  fallbackRelayDeviceId: e.target.value || null
+                                });
+                                if (!res.success) setClientActionNotice(`Failed: ${res.error}`);
+                                else {
+                                  setClientActionNotice(`✓ Updated fallback relay for ${t.name}.`);
+                                  fetchRelays().then(setRelayConfig).catch(() => {});
+                                }
+                              } finally {
+                                setSavingRelayId(null);
+                              }
+                            }}
+                          >
+                            <option value="">-- None --</option>
+                            {tenantCandidates.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.hostname} ({c.ipAddress || c.osType}) [{c.status}]
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                      {tenantSites.map((site) => (
+                        <div key={site.id} style={{ padding: '0.4rem 0.55rem', borderRadius: '6px', background: 'rgba(148, 163, 184, 0.05)', display: 'grid', gridTemplateColumns: 'minmax(110px, 1fr) 1fr 1fr', gap: '0.45rem', alignItems: 'center' }}>
+                          <span style={{ fontSize: '0.71rem', fontWeight: 600 }}>{site.name} ({site.subnet})</span>
+                          <select
+                            className="glass-select"
+                            style={{ fontSize: '0.7rem' }}
+                            disabled={savingRelayId === site.id}
+                            value={site.primaryRelayDeviceId || ''}
+                            onChange={async (e) => {
+                              setSavingRelayId(site.id);
+                              try {
+                                const res = await updateSiteRelays(site.id, {
+                                  primaryRelayDeviceId: e.target.value || null,
+                                  fallbackRelayDeviceId: site.fallbackRelayDeviceId || null
+                                });
+                                if (!res.success) setClientActionNotice(`Failed: ${res.error}`);
+                                else {
+                                  setClientActionNotice(`✓ Updated primary relay for site ${site.name}.`);
+                                  fetchRelays().then(setRelayConfig).catch(() => {});
+                                }
+                              } finally {
+                                setSavingRelayId(null);
+                              }
+                            }}
+                          >
+                            <option value="">Site Primary: Inherit Client</option>
+                            {tenantCandidates.map((c) => (
+                              <option key={c.id} value={c.id}>{c.hostname} [{c.status}]</option>
+                            ))}
+                          </select>
+                          <select
+                            className="glass-select"
+                            style={{ fontSize: '0.7rem' }}
+                            disabled={savingRelayId === site.id}
+                            value={site.fallbackRelayDeviceId || ''}
+                            onChange={async (e) => {
+                              setSavingRelayId(site.id);
+                              try {
+                                const res = await updateSiteRelays(site.id, {
+                                  primaryRelayDeviceId: site.primaryRelayDeviceId || null,
+                                  fallbackRelayDeviceId: e.target.value || null
+                                });
+                                if (!res.success) setClientActionNotice(`Failed: ${res.error}`);
+                                else {
+                                  setClientActionNotice(`✓ Updated fallback relay for site ${site.name}.`);
+                                  fetchRelays().then(setRelayConfig).catch(() => {});
+                                }
+                              } finally {
+                                setSavingRelayId(null);
+                              }
+                            }}
+                          >
+                            <option value="">Site Fallback: None</option>
+                            {tenantCandidates.map((c) => (
+                              <option key={c.id} value={c.id}>{c.hostname} [{c.status}]</option>
+                            ))}
+                          </select>
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>
@@ -3002,9 +3250,213 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       )}
 
       {renderSectionHeader(
+        'modules',
+        '2. Feature Modules & Workspace Surface Controls',
+        'Enable or disable optional capabilities across Vitrine. Disabled modules are cleanly hidden from regular technicians and blocked server-side.',
+        '#10b981'
+      )}
+
+      {showSection('modules') && (
+        <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }} id="feature-modules-panel">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.65rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+              <Sliders size={20} color="#10b981" />
+              <div>
+                <h3 style={{ fontSize: '1.05rem', fontWeight: 600, margin: 0 }}>Optional RMM Modules</h3>
+                <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                  Changes apply immediately for all users ({Object.values(enabledModules).filter(Boolean).length}/{FEATURE_MODULES.length} active)
+                </span>
+              </div>
+            </div>
+            {savingModules && <span style={{ fontSize: '0.76rem', color: 'var(--primary)' }}>Saving...</span>}
+          </div>
+
+          {moduleReviewWarning && (
+            <div style={{ padding: '0.75rem 0.95rem', borderRadius: '8px', background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.38)', color: '#fbbf24', fontSize: '0.78rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem' }}>
+              <span><strong>Setup Review Notice:</strong> {moduleReviewWarning}</span>
+              <button type="button" className="btn-glass" style={{ fontSize: '0.72rem', padding: '0.2rem 0.55rem' }} onClick={() => setModuleReviewWarning(null)}>Acknowledge</button>
+            </div>
+          )}
+
+          {moduleNotice && (
+            <div style={{ padding: '0.55rem 0.85rem', borderRadius: '8px', background: isErrorMessage(moduleNotice) ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)', border: `1px solid ${isErrorMessage(moduleNotice) ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`, color: isErrorMessage(moduleNotice) ? '#f87171' : '#34d399', fontSize: '0.78rem' }}>
+              {moduleNotice}
+            </div>
+          )}
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(310px, 1fr))', gap: '0.85rem' }}>
+            {FEATURE_MODULES.map((m) => {
+              const isOn = Boolean(enabledModules[m.key]);
+              return (
+                <label
+                  key={m.key}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    justifyContent: 'space-between',
+                    gap: '0.85rem',
+                    padding: '0.9rem 1rem',
+                    borderRadius: '10px',
+                    background: isOn ? 'rgba(16, 185, 129, 0.08)' : 'rgba(148, 163, 184, 0.05)',
+                    border: `1px solid ${isOn ? 'rgba(16, 185, 129, 0.32)' : 'var(--glass-border)'}`,
+                    cursor: 'pointer'
+                  }}
+                  id={`module-toggle-${m.key}`}
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: '0.88rem', color: 'var(--text-main)' }}>{m.label}</strong>
+                      <span className={`status-pill ${isOn ? 'status-online' : 'status-offline'}`} style={{ fontSize: '0.64rem' }}>
+                        {isOn ? 'Enabled' : 'Disabled'}
+                      </span>
+                    </div>
+                    <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', lineHeight: 1.4 }}>{m.description}</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={isOn}
+                    disabled={savingModules}
+                    onChange={(e) => handleToggleModule(m.key, e.target.checked)}
+                    style={{ width: '18px', height: '18px', marginTop: '0.15rem', flexShrink: 0, cursor: 'pointer' }}
+                  />
+                </label>
+              );
+            })}
+          </div>
+
+          {/* Intel AMT / vPro CIRA MPS & Randomized MEBx Prerequisites Panel */}
+          <div
+            style={{
+              marginTop: '0.5rem',
+              padding: '1.1rem',
+              borderRadius: '10px',
+              background: 'rgba(15, 23, 42, 0.35)',
+              border: '1px solid var(--glass-border)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.85rem'
+            }}
+            id="intel-amt-prereq-panel"
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+                <Cpu size={18} color="#38bdf8" />
+                <div>
+                  <strong style={{ fontSize: '0.92rem' }}>Intel AMT / vPro Out-of-Band &amp; CIRA MPS Prerequisites</strong>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                    All 4 items below must be configured and saved before activating the <code>intel_amt</code> module.
+                  </div>
+                </div>
+              </div>
+              <span
+                className={`status-pill ${amtStatus?.mps?.running ? 'status-online' : 'status-offline'}`}
+                style={{ fontSize: '0.7rem' }}
+              >
+                {amtStatus?.mps?.running
+                  ? `CIRA MPS Listening :${amtStatus.mps.port} (${amtStatus.mps.connectedClients} CIRA node(s))`
+                  : 'CIRA MPS Idle'}
+              </span>
+            </div>
+
+            <div className="grid-3" style={{ gap: '0.75rem', alignItems: 'end' }}>
+              <div>
+                <label className="form-label">CIRA MPS Public FQDN / IP</label>
+                <input
+                  type="text"
+                  className="glass-input"
+                  placeholder="mps.rmm.example.com"
+                  value={amtFqdn}
+                  onChange={(e) => setAmtFqdn(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="form-label">CIRA TLS Port</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  className="glass-input"
+                  value={amtPort}
+                  onChange={(e) => setAmtPort(Number(e.target.value) || 4433)}
+                />
+              </div>
+              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn-glass"
+                  disabled={amtGenCertBusy}
+                  onClick={handleGenerateAmtCert}
+                >
+                  <KeyRound size={14} /> {amtGenCertBusy ? 'Generating X.509...' : 'Generate Self-Signed TLS Cert'}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid-2" style={{ gap: '0.75rem' }}>
+              <div>
+                <label className="form-label">
+                  MPS TLS Server Certificate PEM {amtCertPem.includes('BEGIN CERTIFICATE') ? '✓ Ready' : '(Required)'}
+                </label>
+                <textarea
+                  className="glass-input"
+                  rows={2}
+                  style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem' }}
+                  placeholder="-----BEGIN CERTIFICATE-----"
+                  value={amtCertPem}
+                  onChange={(e) => setAmtCertPem(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="form-label">
+                  MPS TLS Private Key PEM {amtHasKey ? '✓ Vaulted Encrypted' : '(Required — Leave blank to keep generated)'}
+                </label>
+                <textarea
+                  className="glass-input"
+                  rows={2}
+                  style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem' }}
+                  placeholder={amtHasKey ? '•••••••• (Encrypted in Vault) — paste new key to replace' : '-----BEGIN PRIVATE KEY-----'}
+                  value={amtKeyPem}
+                  onChange={(e) => setAmtKeyPem(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.8rem', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={amtRandomizeMebx}
+                  onChange={(e) => setAmtRandomizeMebx(e.target.checked)}
+                />
+                <span>
+                  Enforce unique, randomized per-device MEBx passwords in Vault (blocks shared default AMT passwords)
+                </span>
+              </label>
+
+              <button
+                type="button"
+                className="btn-glass btn-primary"
+                disabled={amtSaving}
+                onClick={handleSaveAmtPrerequisites}
+                id="save-amt-prereqs-btn"
+              >
+                {amtSaving ? 'Saving...' : 'Save AMT Prerequisites'}
+              </button>
+            </div>
+
+            {amtConfigNotice && (
+              <div style={{ fontSize: '0.78rem', color: isErrorMessage(amtConfigNotice) ? '#fca5a5' : '#34d399' }}>
+                {amtConfigNotice}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {renderSectionHeader(
         'policies',
-        '3. Custom Attributes, Maintenance Windows, Endpoint Backups & MDM Profiles',
-        'Define custom metadata fields, fleet-wide alert suppression windows, endpoint backup repositories, and OS compliance baselines.',
+        '3. Custom Attributes, Maintenance Windows & Endpoint Backups',
+        'Define custom metadata fields, fleet-wide alert suppression windows, and endpoint backup repositories.',
         '#f59e0b'
       )}
 
@@ -3310,8 +3762,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
         </div>
 
-      {/* Endpoint Backup Policies & Cross-Platform MDM Configuration Profiles */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.5rem' }}>
+      {/* Endpoint Backup Policies */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
         <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
             <HardDrive size={20} color="#10b981" />
@@ -3460,153 +3912,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     />
                     <button type="button" className="btn-glass btn-primary" style={{ fontSize: '0.7rem', padding: '0.24rem 0.55rem' }} onClick={() => handleSaveEditBackupPolicy(bp.id)}>Save</button>
                     <button type="button" className="btn-glass" style={{ fontSize: '0.7rem', padding: '0.24rem 0.5rem' }} onClick={() => setEditingBpId(null)}>Cancel</button>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {/* Cross-Platform MDM Profiles */}
-        <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-            <Laptop size={20} color="#f59e0b" />
-            <div>
-              <h3 style={{ fontSize: '1.05rem', fontWeight: 600, margin: 0 }}>MDM &amp; OS Configuration Profiles</h3>
-              <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                macOS <code>.mobileconfig</code>, Windows CSP &amp; Linux sysctl baselines ({mdmProfiles.length})
-              </span>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-            <input
-              type="text"
-              className="glass-input"
-              style={{ flex: 1, fontSize: '0.76rem' }}
-              placeholder="Profile Name (e.g. macOS FileVault & Firewall)"
-              value={newMdmName}
-              onChange={(e) => setNewMdmName(e.target.value)}
-            />
-            <select
-              className="glass-select"
-              style={{ width: 'auto', fontSize: '0.76rem' }}
-              value={newMdmPlatform}
-              onChange={(e) => setNewMdmPlatform(e.target.value as 'macos' | 'windows' | 'linux')}
-            >
-              <option value="macos">macOS (.mobileconfig)</option>
-              <option value="windows">Windows (CSP / Policy)</option>
-              <option value="linux">Linux (sysctl / systemd)</option>
-            </select>
-            <select
-              className="glass-select"
-              style={{ width: 'auto', fontSize: '0.76rem' }}
-              value={newMdmType}
-              onChange={(e) => setNewMdmType(e.target.value)}
-            >
-              <option value="security_baseline">Security Baseline</option>
-              <option value="wifi_vpn">Wi-Fi / VPN Payload</option>
-              <option value="disk_encryption">Disk Encryption</option>
-              <option value="pppc_kiosk">PPPC / Kiosk Restrictions</option>
-            </select>
-            <button type="button" className="btn-glass btn-primary" style={{ fontSize: '0.76rem' }} onClick={handleCreateMdmProfile}>
-              <Plus size={13} /> Profile
-            </button>
-          </div>
-
-          <input
-            type="text"
-            className="glass-input"
-            style={{ fontSize: '0.74rem' }}
-            placeholder="Optional XML / plist / SyncML / JSON payload override"
-            value={newMdmPayload}
-            onChange={(e) => setNewMdmPayload(e.target.value)}
-          />
-
-          {mdmNotice && (
-            <div
-              style={{
-                fontSize: '0.74rem',
-                padding: '0.45rem 0.7rem',
-                borderRadius: '6px',
-                background: isErrorMessage(mdmNotice) ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
-                border: `1px solid ${isErrorMessage(mdmNotice) ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
-                color: isErrorMessage(mdmNotice) ? '#f87171' : '#34d399'
-              }}
-            >
-              {mdmNotice}
-            </div>
-          )}
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', maxHeight: '185px', overflowY: 'auto' }}>
-            {mdmProfiles.map((mp) => (
-              <div key={mp.id} style={{ padding: '0.45rem 0.65rem', borderRadius: '6px', background: 'rgba(148, 163, 184, 0.06)', border: '1px solid var(--glass-border)', fontSize: '0.73rem' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
-                  <div>
-                    <strong>{mp.name}</strong> ({mp.platform.toUpperCase()} • {mp.profile_type})
-                  </div>
-                  <div style={{ display: 'flex', gap: '0.3rem' }}>
-                    <button
-                      type="button"
-                      className="btn-glass btn-icon"
-                      title="Edit MDM Profile"
-                      onClick={() => {
-                        if (editingMdmId === mp.id) {
-                          setEditingMdmId(null);
-                        } else {
-                          setEditingMdmId(mp.id);
-                          setEditMdmName(mp.name || '');
-                          setEditMdmPlatform(mp.platform || 'macos');
-                          setEditMdmType(mp.profile_type || 'security_baseline');
-                          setEditMdmPayload(mp.payload_xml || '');
-                        }
-                      }}
-                    >
-                      <Edit3 size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-glass btn-icon"
-                      onClick={async () => {
-                        if (!confirm(`Delete MDM profile "${mp.name}"?`)) return;
-                        try {
-                          const res = await deleteMdmProfile(mp.id);
-                          if (res && res.success === false) {
-                            setMdmNotice(`Failed to delete MDM profile: ${(res as any).error || 'Request rejected'}`);
-                            return;
-                          }
-                          setMdmNotice(`✓ Deleted MDM profile "${mp.name}".`);
-                          loadAllAdminData();
-                        } catch (err: any) {
-                          setMdmNotice(`Failed to delete MDM profile: ${err?.message || 'Unknown error'}`);
-                        }
-                      }}
-                    >
-                      <Trash2 size={12} color="#ef4444" />
-                    </button>
-                  </div>
-                </div>
-                {editingMdmId === mp.id && (
-                  <div style={{ marginTop: '0.5rem', display: 'flex', flexDirection: 'column', gap: '0.4rem', paddingTop: '0.45rem', borderTop: '1px solid var(--glass-border)' }}>
-                    <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-                      <input type="text" className="glass-input" style={{ flex: 1, fontSize: '0.72rem' }} value={editMdmName} onChange={(e) => setEditMdmName(e.target.value)} />
-                      <select className="glass-select" style={{ width: 'auto', fontSize: '0.72rem' }} value={editMdmPlatform} onChange={(e) => setEditMdmPlatform(e.target.value as any)}>
-                        <option value="macos">macOS</option>
-                        <option value="windows">Windows</option>
-                        <option value="linux">Linux</option>
-                      </select>
-                      <select className="glass-select" style={{ width: 'auto', fontSize: '0.72rem' }} value={editMdmType} onChange={(e) => setEditMdmType(e.target.value)}>
-                        <option value="security_baseline">Security Baseline</option>
-                        <option value="wifi_vpn">Wi-Fi / VPN Payload</option>
-                        <option value="disk_encryption">Disk Encryption</option>
-                        <option value="pppc_kiosk">PPPC / Kiosk Restrictions</option>
-                      </select>
-                    </div>
-                    <input type="text" className="glass-input" style={{ fontSize: '0.72rem' }} value={editMdmPayload} onChange={(e) => setEditMdmPayload(e.target.value)} placeholder="XML / JSON payload" />
-                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.4rem' }}>
-                      <button type="button" className="btn-glass" style={{ fontSize: '0.7rem', padding: '0.24rem 0.5rem' }} onClick={() => setEditingMdmId(null)}>Cancel</button>
-                      <button type="button" className="btn-glass btn-primary" style={{ fontSize: '0.7rem', padding: '0.24rem 0.55rem' }} onClick={() => handleSaveEditMdmProfile(mp.id)}>Save</button>
-                    </div>
                   </div>
                 )}
               </div>
@@ -3987,19 +4292,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div>
                 <h3 style={{ fontSize: '1.1rem', fontWeight: 600, margin: 0 }}>Code Signing API &amp; Package Integrity</h3>
                 <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0.15rem 0 0 0' }}>
-                  Automates EV/OV code signing of generated agent installers, companion scripts, and tray utilities.
+                  Automates EV/OV Authenticode signing of agent binaries, installers, tray apps, and PowerShell scripts.
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              className="btn-glass"
-              style={{ fontSize: '0.78rem' }}
-              onClick={handleTestSigningSettings}
-              disabled={testingSigning}
-            >
-              <Shield size={14} /> {testingSigning ? 'Testing Endpoint...' : 'Test Signing API'}
-            </button>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn-glass"
+                style={{ fontSize: '0.78rem' }}
+                onClick={handleTestSigningSettings}
+                disabled={testingSigning || liveTestingSign}
+              >
+                <Shield size={14} /> {testingSigning ? 'Testing Endpoint...' : 'Test Signing API'}
+              </button>
+              <button
+                type="button"
+                className="btn-glass btn-primary"
+                style={{ fontSize: '0.78rem' }}
+                onClick={handleLiveTestSign}
+                disabled={liveTestingSign || testingSigning}
+              >
+                <KeyRound size={14} /> {liveTestingSign ? 'Signing Probe...' : 'Run Live Test Sign'}
+              </button>
+            </div>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
@@ -4029,25 +4345,64 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             )}
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr 1fr', gap: '1rem' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 0.85fr 1fr', gap: '1rem' }}>
               <div className="form-group">
                 <label className="form-label">Code Signing Webhook / API URL</label>
                 <input
                   type="text"
                   className="glass-input"
-                  placeholder="https://signer.internal/api/v1/sign"
+                  placeholder="http://10.10.10.20:5000 or https://signer.internal/sign"
                   value={formData.code_signing_url ?? ''}
                   onChange={(e) => setFormData({ ...formData, code_signing_url: e.target.value })}
                 />
+              </div>
+              <div className="form-group">
+                <label className="form-label">Authentication Mode</label>
+                <select
+                  className="glass-select"
+                  value={formData.code_signing_auth_mode || 'none'}
+                  onChange={(e) => setFormData({ ...formData, code_signing_auth_mode: e.target.value as any })}
+                >
+                  <option value="none">None (Trusted LAN)</option>
+                  <option value="bearer">Bearer Token</option>
+                  <option value="x_api_key">X-API-Key Header</option>
+                  <option value="custom_header">Custom Header</option>
+                </select>
               </div>
               <div className="form-group">
                 <label className="form-label">Code Signing API Key (Vaulted)</label>
                 <input
                   type="password"
                   className="glass-input"
-                  placeholder="••••••••••••••••"
+                  placeholder={formData.code_signing_auth_mode === 'none' ? 'Unauthenticated LAN mode' : '••••••••••••••••'}
+                  disabled={formData.code_signing_auth_mode === 'none'}
                   value={formData.code_signing_api_key ?? ''}
                   onChange={(e) => setFormData({ ...formData, code_signing_api_key: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem', alignItems: 'end' }}>
+              {formData.code_signing_auth_mode === 'custom_header' && (
+                <div className="form-group">
+                  <label className="form-label">Custom Auth Header Name</label>
+                  <input
+                    type="text"
+                    className="glass-input"
+                    value={formData.code_signing_custom_header || 'X-API-Key'}
+                    onChange={(e) => setFormData({ ...formData, code_signing_custom_header: e.target.value })}
+                  />
+                </div>
+              )}
+              <div className="form-group">
+                <label className="form-label">Request Timeout (ms)</label>
+                <input
+                  type="number"
+                  className="glass-input"
+                  min={3000}
+                  max={180000}
+                  value={formData.code_signing_timeout_ms ?? 30000}
+                  onChange={(e) => setFormData({ ...formData, code_signing_timeout_ms: Number(e.target.value) || 30000 })}
                 />
               </div>
               <div className="form-group">
@@ -4061,10 +4416,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <option value="permissive">Allow Unsigned Fallback When Unconfigured</option>
                 </select>
               </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', cursor: 'pointer', fontSize: '0.82rem', paddingBottom: '0.45rem' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(formData.code_signing_allow_self_signed)}
+                  onChange={(e) => setFormData({ ...formData, code_signing_allow_self_signed: e.target.checked ? 1 : 0 })}
+                />
+                <span>Allow Self-Signed TLS on Signer</span>
+              </label>
             </div>
 
             <div style={{ background: 'rgba(148, 163, 184, 0.06)', border: '1px solid var(--glass-border)', padding: '0.85rem 1rem', borderRadius: '8px', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
-              <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-dim)' }}>SIGNING TARGET SCOPE</span>
+              <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-dim)' }}>SIGNING TARGET SCOPE &amp; AUTO RE-SIGN</span>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.75rem' }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.82rem' }}>
                   <input
@@ -4072,7 +4435,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     checked={(formData.code_signing_sign_agents ?? 1) !== 0}
                     onChange={(e) => setFormData({ ...formData, code_signing_sign_agents: e.target.checked ? 1 : 0 })}
                   />
-                  <span>MeshAgent Binaries &amp; EXEs</span>
+                  <span>Native Agent Binaries &amp; EXEs</span>
                 </label>
 
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.82rem' }}>
@@ -4087,14 +4450,71 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.82rem' }}>
                   <input
                     type="checkbox"
+                    checked={(formData.code_signing_auto_resign_on_update ?? 1) !== 0}
+                    onChange={(e) => setFormData({ ...formData, code_signing_auto_resign_on_update: e.target.checked ? 1 : 0 })}
+                  />
+                  <span>Auto Re-Sign Agent Files on Server Update</span>
+                </label>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.82rem' }}>
+                  <input
+                    type="checkbox"
                     checked={(formData.code_signing_sign_ms2_binary ?? 1) !== 0}
                     onChange={(e) => setFormData({ ...formData, code_signing_sign_ms2_binary: e.target.checked ? 1 : 0 })}
                   />
-                  <span>Companion Tray &amp; MeshCentral Agent Payloads</span>
+                  <span>Companion Tray &amp; Legacy MS2 Payloads</span>
                 </label>
               </div>
             </div>
+
+            <SigningApiGuideBox />
           </div>
+        </div>
+
+        {/* Reverse Proxy Self-Test & Diagnostics Card */}
+        <div className="glass-card" style={{ display: showSection('agents') ? undefined : 'none' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', marginBottom: '1rem' }}>
+            <Globe size={20} color="#38bdf8" />
+            <div>
+              <h3 style={{ fontSize: '1.1rem', fontWeight: 600, margin: 0 }}>Reverse Proxy &amp; WebSocket Self-Test Diagnostics</h3>
+              <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0.15rem 0 0 0' }}>
+                Verify reverse proxy WebSocket upgrades, binary upload size limits, unbuffered streaming downloads, and long-lived stream timeouts.
+              </p>
+            </div>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '0.85rem' }}>
+            <div className="form-group">
+              <label className="form-label">TLS Mode</label>
+              <select
+                className="glass-select"
+                value={formData.tls_mode || 'reverse_proxy'}
+                onChange={(e) => setFormData({ ...formData, tls_mode: e.target.value as any })}
+              >
+                <option value="reverse_proxy">External Reverse Proxy Handles TLS</option>
+                <option value="letsencrypt">External Let&apos;s Encrypt / ACME</option>
+                <option value="self_signed">Direct LAN / Self-Signed TLS</option>
+              </select>
+            </div>
+            <div className="form-group">
+              <label className="form-label">Reverse Proxy Type</label>
+              <select
+                className="glass-select"
+                value={formData.reverse_proxy_type || 'nginx'}
+                onChange={(e) => setFormData({ ...formData, reverse_proxy_type: e.target.value as any })}
+              >
+                <option value="nginx">Nginx / Nginx Proxy Manager</option>
+                <option value="caddy">Caddy v2</option>
+                <option value="traefik">Traefik v3</option>
+                <option value="cloudflare">Cloudflare Tunnel</option>
+              </select>
+            </div>
+          </div>
+          <ReverseProxySelfTestPanel
+            tlsMode={formData.tls_mode}
+            proxyType={formData.reverse_proxy_type}
+            customDomain={formData.custom_domain}
+            quickSupportDomain={formData.quicksupport_custom_domain}
+          />
         </div>
 
         {/* Session Recording & Agent Installer Enforcement */}
@@ -4738,7 +5158,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Self-Update Engine (Stable Releases vs. Alpha Commits) &amp; Watchdog Auto-Rollback
                 </h3>
                 <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0.2rem 0 0 0' }}>
-                  Installed Version: <strong>v{updaterStatus?.installedVersion || formData.installed_version || '2.8.0'}</strong> • Installed Commit:{' '}
+                  Installed Version: <strong>v{updaterStatus?.installedVersion || formData.installed_version || '3.0.0'}</strong> • Installed Commit:{' '}
                   <code>{updaterStatus?.installedCommit || formData.installed_commit || 'HEAD'}</code> • DB Schema:{' '}
                   <code>v{backupStorage.currentAppSchemaVersion}</code> • Mode:{' '}
                   <strong>
@@ -5614,6 +6034,77 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </label>
           </div>
 
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.25rem', marginTop: '1rem', paddingTop: '1rem', borderTop: '1px solid var(--border-color)' }}>
+            <div className="form-group">
+              <label className="form-label">High-Priority Direct Alert Recipients (Critical / Warning)</label>
+              <input
+                type="text"
+                className="glass-input"
+                placeholder="oncall@msp.com, noc-lead@msp.com"
+                value={formData.high_priority_email_recipients ?? ''}
+                onChange={(e) => setFormData({ ...formData, high_priority_email_recipients: e.target.value })}
+              />
+              <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '0.25rem', display: 'block' }}>
+                Comma-separated addresses alerted immediately for Warning/Critical email rules alongside rule-specific recipients.
+              </span>
+            </div>
+
+            <div className="form-group">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
+                <label className="form-label" style={{ marginBottom: 0 }}>Opt-In Fleet Health Digest Summary</label>
+                <button
+                  type="button"
+                  className="btn-glass"
+                  style={{ fontSize: '0.72rem', padding: '0.22rem 0.55rem' }}
+                  disabled={sendingDigest}
+                  onClick={async () => {
+                    setSendingDigest(true);
+                    setSmtpTestResult(null);
+                    try {
+                      const res = await sendHealthDigestNow();
+                      setSmtpTestSuccess(Boolean(res.success));
+                      setSmtpTestResult(
+                        res.success
+                          ? `Health Digest sent to ${res.recipients ?? 1} recipient(s).`
+                          : res.error || 'Failed to send health digest.'
+                      );
+                    } finally {
+                      setSendingDigest(false);
+                    }
+                  }}
+                >
+                  <Send size={12} /> {sendingDigest ? 'Sending Digest...' : 'Send Digest Now'}
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap', marginBottom: '0.45rem' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.78rem', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(formData.digest_enabled)}
+                    onChange={(e) => setFormData({ ...formData, digest_enabled: e.target.checked ? 1 : 0 })}
+                  />
+                  <span>Enable Scheduled Digest</span>
+                </label>
+                <select
+                  className="glass-select"
+                  style={{ width: 'auto', fontSize: '0.76rem', padding: '0.25rem 0.5rem' }}
+                  value={formData.digest_schedule || 'daily'}
+                  onChange={(e) => setFormData({ ...formData, digest_schedule: e.target.value })}
+                >
+                  <option value="daily">Daily Summary</option>
+                  <option value="weekly">Weekly Summary</option>
+                </select>
+              </div>
+              <input
+                type="text"
+                className="glass-input"
+                placeholder="Digest recipients (defaults to on-call / super admin email)"
+                value={formData.digest_recipients ?? ''}
+                onChange={(e) => setFormData({ ...formData, digest_recipients: e.target.value })}
+              />
+            </div>
+          </div>
+
           {smtpTestResult && (
             <div
               style={{
@@ -5690,7 +6181,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div style={{ padding: '0.75rem', borderRadius: '8px', background: 'var(--glass-bg)', border: '1px solid var(--glass-border)' }}>
                   <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>Installed Software Target</div>
                   <div style={{ fontSize: '1.05rem', fontWeight: 700, color: '#38bdf8' }}>
-                    Schema v{schemaMismatchModal.appSchemaVersion} (App v{updaterStatus?.installedVersion || '2.8.0'})
+                    Schema v{schemaMismatchModal.appSchemaVersion} (App v{updaterStatus?.installedVersion || '3.0.0'})
                   </div>
                 </div>
               </div>

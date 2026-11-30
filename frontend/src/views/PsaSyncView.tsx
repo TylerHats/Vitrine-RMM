@@ -124,6 +124,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
   const [connBaseUrl, setConnBaseUrl] = useState('');
   const [connApiKey, setConnApiKey] = useState('');
   const [connClientId, setConnClientId] = useState('');
+  const [connAutoClose, setConnAutoClose] = useState(true);
   const [connectorNotice, setConnectorNotice] = useState<string | null>(null);
 
   // Technician Time Entries Drawer state
@@ -444,7 +445,8 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
       api_key: connApiKey.trim() || undefined,
       client_id: connClientId.trim() || undefined,
       enabled: true,
-      auto_sync_tickets: true
+      auto_sync_tickets: true,
+      auto_close_on_resolve: connAutoClose
     });
     if (res.success) {
       loadIntegrations();
@@ -1064,6 +1066,16 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                     onChange={(e) => setConnApiKey(e.target.value)}
                   />
                 </div>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginTop: '0.4rem' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.8rem', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={connAutoClose}
+                    onChange={(e) => setConnAutoClose(e.target.checked)}
+                  />
+                  <span>Auto-close external PSA ticket when alert condition recovers or ticket resolves</span>
+                </label>
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.5rem' }}>
                 <button type="button" className="btn-glass" onClick={() => setShowAddConnector(false)}>

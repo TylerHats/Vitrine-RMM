@@ -101,7 +101,7 @@ export const BRANDING_DIR_PATH = BRANDING_DIR;
 export const RECORDINGS_DIR_PATH = RECORDINGS_DIR;
 export const PACKAGES_DIR_PATH = PACKAGES_DIR;
 export const DB_FILE_PATH = DB_PATH;
-export const APP_VERSION = '2.8.0';
+export const APP_VERSION = '3.0.0';
 export const APP_SCHEMA_VERSION = 19;
 
 function detectInstalledCommit(): string {
@@ -140,7 +140,7 @@ function detectInstalledCommit(): string {
   } catch {
     // Git binary or repo unavailable
   }
-  return 'v2.8.0';
+  return 'v3.0.0';
 }
 
 export const APP_INSTALLED_COMMIT = detectInstalledCommit();
@@ -173,9 +173,30 @@ function openConfiguredDatabase(filePath: string): Database.Database {
 }
 
 let activeDb: Database.Database = openConfiguredDatabase(DB_PATH);
+let auditRowSealerFn: ((rowid: number | bigint) => void) | null = null;
+
+export function registerAuditRowSealer(fn: (rowid: number | bigint) => void): void {
+  auditRowSealerFn = fn;
+}
 
 export const db: Database.Database = new Proxy({} as Database.Database, {
   get(_target, prop, _receiver) {
+    if (prop === 'prepare') {
+      return (sql: string) => {
+        const stmt = activeDb.prepare(sql);
+        if (auditRowSealerFn && /^\s*INSERT\b[\s\S]*?\bINTO\s+audit_logs\b/i.test(sql)) {
+          const origRun = stmt.run.bind(stmt);
+          (stmt as any).run = (...args: any[]) => {
+            const info = origRun(...args);
+            if (info && info.changes > 0 && info.lastInsertRowid != null) {
+              auditRowSealerFn?.(info.lastInsertRowid);
+            }
+            return info;
+          };
+        }
+        return stmt;
+      };
+    }
     const val = (activeDb as any)[prop];
     return typeof val === 'function' ? val.bind(activeDb) : val;
   },
@@ -405,7 +426,23 @@ export function initDatabase() {
       device_id TEXT,
       action TEXT NOT NULL,
       details TEXT NOT NULL,
+      seq_num INTEGER,
+      prev_hash TEXT NOT NULL DEFAULT '',
+      row_hash TEXT NOT NULL DEFAULT '',
       timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS script_versions (
+      id TEXT PRIMARY KEY,
+      script_id TEXT NOT NULL,
+      version_number INTEGER NOT NULL,
+      name TEXT NOT NULL DEFAULT '',
+      language TEXT NOT NULL DEFAULT 'powershell',
+      code TEXT NOT NULL,
+      change_note TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT 'system',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (script_id) REFERENCES scripts(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS psa_tickets (
@@ -704,8 +741,8 @@ export function initDatabase() {
       file_path TEXT NOT NULL,
       size_bytes INTEGER NOT NULL DEFAULT 0,
       trigger_type TEXT NOT NULL DEFAULT 'manual',
-      app_version TEXT NOT NULL DEFAULT '2.8.0',
-      git_commit TEXT NOT NULL DEFAULT 'v2.8.0',
+      app_version TEXT NOT NULL DEFAULT '3.0.0',
+      git_commit TEXT NOT NULL DEFAULT 'v3.0.0',
       db_schema_version INTEGER NOT NULL DEFAULT 19,
       sha256_hash TEXT NOT NULL,
       includes_branding INTEGER NOT NULL DEFAULT 1,
@@ -979,19 +1016,6 @@ export function initDatabase() {
       FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
     );
 
-    CREATE TABLE IF NOT EXISTS mdm_profiles (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      provider TEXT NOT NULL DEFAULT 'intune',
-      platform TEXT NOT NULL DEFAULT 'windows',
-      config_json TEXT NOT NULL DEFAULT '{}',
-      compliance_rules_json TEXT NOT NULL DEFAULT '{}',
-      tenant_id TEXT,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      last_synced_at TEXT,
-      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-
     CREATE TABLE IF NOT EXISTS device_telemetry_history (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       device_id TEXT NOT NULL,
@@ -1173,9 +1197,27 @@ export function runDatabaseMigrations() {
   safeAddColumn('devices', 'av_last_scan TEXT');
   safeAddColumn('devices', "tags_json TEXT NOT NULL DEFAULT '[]'");
   safeAddColumn('devices', "mdm_compliance_status TEXT NOT NULL DEFAULT 'Unmanaged'");
+  safeAddColumn('devices', "mdm_provider TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('devices', 'screen_locked INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('devices', 'at_login_screen INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('devices', "event_log_alerts_json TEXT NOT NULL DEFAULT '[]'");
+  safeAddColumn('audit_logs', 'seq_num INTEGER');
+  safeAddColumn('audit_logs', "prev_hash TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('audit_logs', "row_hash TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('scripts', "custom_field_key TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('scripts', "custom_field_mode TEXT NOT NULL DEFAULT 'none'");
+  safeAddColumn('scripts', "custom_field_pattern TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('settings', "high_priority_email_recipients TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('settings', 'digest_enabled INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('settings', "digest_schedule TEXT NOT NULL DEFAULT 'daily'");
+  safeAddColumn('settings', "digest_recipients TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('settings', "digest_last_sent_at TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('alert_incidents', "external_psa_provider TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('alert_incidents', "external_psa_ticket_id TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('psa_integrations', 'auto_close_on_resolve INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('devices', "last_backup_status TEXT NOT NULL DEFAULT 'Unconfigured'");
   safeAddColumn('devices', 'last_backup_at TEXT');
-  safeAddColumn('devices', "companion_version TEXT NOT NULL DEFAULT '2.8.0'");
+  safeAddColumn('devices', "companion_version TEXT NOT NULL DEFAULT '3.0.0'");
   safeAddColumn('devices', 'logged_in_user TEXT');
   safeAddColumn('devices', 'reboot_required INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', 'uptime_seconds INTEGER NOT NULL DEFAULT 0');
@@ -1267,12 +1309,18 @@ export function runDatabaseMigrations() {
   safeAddColumn('policies', 'defender_managed INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('policies', 'bitlocker_enforced INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('policies', 'backup_policy_id TEXT');
-  safeAddColumn('policies', 'mdm_profile_id TEXT');
   safeAddColumn('kb_blacklist', "kb_id TEXT NOT NULL DEFAULT ''");
   safeAddColumn('kb_blacklist', "title TEXT NOT NULL DEFAULT ''");
 
   // Settings extended columns
   safeAddColumn('settings', "code_signing_url TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('settings', "code_signing_auth_mode TEXT NOT NULL DEFAULT 'none'");
+  safeAddColumn('settings', "code_signing_custom_header TEXT NOT NULL DEFAULT 'X-API-Key'");
+  safeAddColumn('settings', 'code_signing_timeout_ms INTEGER NOT NULL DEFAULT 30000');
+  safeAddColumn('settings', 'code_signing_allow_self_signed INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('settings', 'code_signing_auto_resign_on_update INTEGER NOT NULL DEFAULT 1');
+  safeAddColumn('settings', "last_signed_app_version TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('settings', 'enabled_modules_json TEXT');
   safeAddColumn('settings', 'session_recording_enabled INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'session_recording_retention_days INTEGER NOT NULL DEFAULT 90');
   safeAddColumn('settings', "session_recording_quality TEXT NOT NULL DEFAULT 'high'");
@@ -1304,8 +1352,8 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', "reverse_proxy_type TEXT NOT NULL DEFAULT 'nginx'");
   safeAddColumn('settings', "letsencrypt_email TEXT NOT NULL DEFAULT ''");
   safeAddColumn('settings', "update_channel TEXT NOT NULL DEFAULT 'stable'");
-  safeAddColumn('settings', "installed_version TEXT NOT NULL DEFAULT '2.8.0'");
-  safeAddColumn('settings', "installed_commit TEXT NOT NULL DEFAULT 'v2.8.0'");
+  safeAddColumn('settings', "installed_version TEXT NOT NULL DEFAULT '3.0.0'");
+  safeAddColumn('settings', "installed_commit TEXT NOT NULL DEFAULT 'v3.0.0'");
   safeAddColumn('settings', 'db_schema_version INTEGER NOT NULL DEFAULT 19');
   safeAddColumn('settings', 'update_auto_backup INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'update_auto_rollback INTEGER NOT NULL DEFAULT 1');
@@ -1431,10 +1479,6 @@ export function runDatabaseMigrations() {
   safeAddColumn('device_backup_jobs', "started_at TEXT NOT NULL DEFAULT '1970-01-01T00:00:00Z'");
   safeAddColumn('device_backup_jobs', 'completed_at TEXT');
 
-  safeAddColumn('mdm_profiles', "profile_type TEXT NOT NULL DEFAULT 'security_baseline'");
-  safeAddColumn('mdm_profiles', "payload_xml TEXT NOT NULL DEFAULT ''");
-  safeAddColumn('mdm_profiles', "settings_json TEXT NOT NULL DEFAULT '{}'");
-
   safeAddColumn('network_appliances', 'firmware_version TEXT');
   safeAddColumn('network_appliances', 'uptime_hours REAL NOT NULL DEFAULT 0.0');
   safeAddColumn('network_appliances', 'cpu_usage REAL NOT NULL DEFAULT 0.0');
@@ -1482,6 +1526,111 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', 'session_timeout_min INTEGER NOT NULL DEFAULT 720');
   safeAddColumn('self_healing_monitors', 'tenant_id TEXT');
   safeAddColumn('custom_field_definitions', 'tenant_id TEXT');
+
+  // Relay Agents, Topology Links & Redfish OOB columns
+  safeAddColumn('tenants', 'primary_relay_device_id TEXT');
+  safeAddColumn('tenants', 'fallback_relay_device_id TEXT');
+  safeAddColumn('sites', 'primary_relay_device_id TEXT');
+  safeAddColumn('sites', 'fallback_relay_device_id TEXT');
+  safeAddColumn('network_appliances', 'relay_device_id TEXT');
+  safeAddColumn('network_appliances', 'redfish_enabled INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('network_appliances', "redfish_url TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('network_appliances', "redfish_username TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('network_appliances', 'redfish_password_encrypted TEXT');
+  safeAddColumn('network_appliances', "redfish_metrics_json TEXT NOT NULL DEFAULT '{}'");
+  safeAddColumn('virtualization_hosts', 'relay_device_id TEXT');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS network_topology_links (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      source_device_id TEXT,
+      source_name TEXT NOT NULL,
+      source_ip TEXT NOT NULL DEFAULT '',
+      source_port TEXT NOT NULL DEFAULT '',
+      target_name TEXT NOT NULL,
+      target_ip TEXT NOT NULL DEFAULT '',
+      target_mac TEXT NOT NULL DEFAULT '',
+      target_port TEXT NOT NULL DEFAULT '',
+      protocol TEXT NOT NULL DEFAULT 'lldp',
+      vlan INTEGER,
+      speed_mbps INTEGER,
+      discovered_via_relay_id TEXT,
+      discovered_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  // Dynamic Notice & Reboot Banner configuration and endpoint ack telemetry
+  safeAddColumn('policies', 'banner_config_json TEXT');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS device_banner_acks (
+      id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL,
+      notice_id TEXT NOT NULL,
+      banner_type TEXT NOT NULL DEFAULT 'notice',
+      action TEXT NOT NULL,
+      snooze_minutes INTEGER NOT NULL DEFAULT 0,
+      acknowledged_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  // Milestone 6: OS keys, SMART, Drivers, AV/EDR, Uninstall commands, Shadow IT, Backups & QBR Schedules
+  safeAddColumn('devices', 'os_product_key_encrypted TEXT');
+  safeAddColumn('devices', "smart_details_json TEXT NOT NULL DEFAULT '[]'");
+  safeAddColumn('devices', "av_products_json TEXT NOT NULL DEFAULT '[]'");
+  safeAddColumn('devices', "oem_drivers_json TEXT NOT NULL DEFAULT '[]'");
+  safeAddColumn('devices', "pending_reboot_reasons_json TEXT NOT NULL DEFAULT '[]'");
+  safeAddColumn('software_inventory', "uninstall_command TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('software_inventory', "package_manager TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('self_healing_monitors', 'max_retries INTEGER NOT NULL DEFAULT 2');
+  safeAddColumn('self_healing_monitors', 'verify_after_sec INTEGER NOT NULL DEFAULT 15');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS shadow_it_detections (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT,
+      device_id TEXT NOT NULL,
+      app_name TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'remote_access',
+      source TEXT NOT NULL DEFAULT 'software_inventory',
+      risk_level TEXT NOT NULL DEFAULT 'medium',
+      detected_path TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'detected',
+      first_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS backup_storage_targets (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT,
+      name TEXT NOT NULL,
+      target_type TEXT NOT NULL DEFAULT 'local',
+      endpoint_or_path TEXT NOT NULL,
+      bucket_or_share TEXT NOT NULL DEFAULT '',
+      username TEXT NOT NULL DEFAULT '',
+      secret_encrypted TEXT,
+      restic_password_encrypted TEXT,
+      retention_daily INTEGER NOT NULL DEFAULT 7,
+      retention_weekly INTEGER NOT NULL DEFAULT 4,
+      status TEXT NOT NULL DEFAULT 'Ready',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS qbr_schedules (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT,
+      recipients_csv TEXT NOT NULL,
+      frequency TEXT NOT NULL DEFAULT 'monthly',
+      last_sent_at TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  // Milestone 9: Opt-In Intel AMT / vPro OOB MPS & Randomized MEBx Passwords
+  safeAddColumn('settings', "amt_mps_fqdn TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('settings', 'amt_mps_port INTEGER NOT NULL DEFAULT 4433');
+  safeAddColumn('settings', "amt_mps_tls_cert_pem TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('settings', 'amt_mps_tls_key_encrypted TEXT');
+  safeAddColumn('settings', 'amt_randomize_mebx_passwords INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('devices', 'amt_mebx_password_encrypted TEXT');
 
   // Deduplicate custom_field_values before enforcing UNIQUE(field_id, entity_id)
   try {

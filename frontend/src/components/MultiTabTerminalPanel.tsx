@@ -1,0 +1,499 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Terminal, Plus, X, ExternalLink } from 'lucide-react';
+import { Terminal as XTerm } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import '@xterm/xterm/css/xterm.css';
+import { Device } from '../types/index.js';
+import { fetchWsTicket } from '../services/api.js';
+
+interface TerminalTabDef {
+  id: string;
+  title: string;
+  runAs: 'system' | 'user';
+  shell: string;
+}
+
+interface SingleTerminalPaneProps {
+  device: Device;
+  tab: TerminalTabDef;
+  isActive: boolean;
+  identityBadge: string;
+  onUpdateTab: (patch: Partial<TerminalTabDef>) => void;
+}
+
+const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
+  device,
+  tab,
+  isActive,
+  identityBadge,
+  onUpdateTab
+}) => {
+  const osType = device.os_type || 'windows';
+  const [wsState, setWsState] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
+  const [terminalMode, setTerminalMode] = useState<'pty' | 'line_fallback' | 'connecting' | 'unconnected'>('connecting');
+  const [terminalModeReason, setTerminalModeReason] = useState<string | null>(null);
+  const [reconnectSeq, setReconnectSeq] = useState(0);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const xtermRef = useRef<XTerm | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const runAsRef = useRef(tab.runAs);
+  const shellRef = useRef(tab.shell);
+  runAsRef.current = tab.runAs;
+  shellRef.current = tab.shell;
+
+  useEffect(() => {
+    if (isActive && fitRef.current) {
+      setTimeout(() => {
+        try {
+          fitRef.current?.fit();
+          xtermRef.current?.focus();
+          const s = wsRef.current;
+          if (s && s.readyState === WebSocket.OPEN && xtermRef.current) {
+            s.send(JSON.stringify({ type: 'resize', cols: xtermRef.current.cols, rows: xtermRef.current.rows }));
+          }
+        } catch {}
+      }, 40);
+    }
+  }, [isActive]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    let cancelled = false;
+    let activeSocket: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const term = new XTerm({
+      cursorBlink: true,
+      fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
+      fontSize: 13,
+      lineHeight: 1.35,
+      scrollback: 5000,
+      theme: {
+        background: '#0a0f1c',
+        foreground: '#e2e8f0',
+        cursor: '#00f2fe',
+        selectionBackground: 'rgba(0, 242, 254, 0.25)'
+      }
+    });
+    const fitAddon = new FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(container);
+    try {
+      fitAddon.fit();
+    } catch {}
+    if (isActive) term.focus();
+
+    xtermRef.current = term;
+    fitRef.current = fitAddon;
+
+    const dataDisp = term.onData((data) => {
+      const s = wsRef.current;
+      if (s && s.readyState === WebSocket.OPEN) {
+        s.send(JSON.stringify({ type: 'data', data }));
+      }
+    });
+
+    const resizeObs = new ResizeObserver(() => {
+      try {
+        fitAddon.fit();
+        const s = wsRef.current;
+        if (s && s.readyState === WebSocket.OPEN) {
+          s.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        }
+      } catch {}
+    });
+    resizeObs.observe(container);
+
+    const connectSocket = async () => {
+      setWsState('connecting');
+      setTerminalMode('connecting');
+      setTerminalModeReason(null);
+      let ticketParam = '';
+      try {
+        const tRes = await fetchWsTicket();
+        if (tRes?.ticket) ticketParam = `&ticket=${encodeURIComponent(tRes.ticket)}`;
+      } catch {}
+      if (cancelled) return;
+
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const cols = Math.max(40, term.cols || 120);
+      const rows = Math.max(10, term.rows || 32);
+      const socket = new WebSocket(
+        `${protocol}//${window.location.host}/ws/terminal?deviceId=${encodeURIComponent(device.id)}&runAs=${runAsRef.current}&shell=${encodeURIComponent(shellRef.current)}&cols=${cols}&rows=${rows}${ticketParam}`
+      );
+      activeSocket = socket;
+
+      socket.onopen = () => {
+        if (!cancelled) {
+          wsRef.current = socket;
+          setWsState('connected');
+          try {
+            fitAddon.fit();
+            socket.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+          } catch {}
+          if (isActive) term.focus();
+        }
+      };
+
+      socket.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'output' && typeof msg.data === 'string') {
+            term.write(msg.data);
+          } else if (msg.type === 'status' && msg.mode) {
+            setTerminalMode(msg.mode);
+            if (msg.reason) setTerminalModeReason(String(msg.reason));
+          }
+        } catch {
+          term.write(String(ev.data || ''));
+        }
+      };
+
+      socket.onclose = (ev) => {
+        if (cancelled) return;
+        wsRef.current = null;
+        setWsState('disconnected');
+        setTerminalMode('unconnected');
+        if (ev.code !== 1000 && ev.code !== 1008) {
+          reconnectTimer = setTimeout(() => {
+            if (!cancelled) setReconnectSeq((n) => n + 1);
+          }, 2500);
+        }
+      };
+
+      socket.onerror = () => {
+        if (!cancelled) setWsState('disconnected');
+      };
+    };
+
+    connectSocket();
+
+    return () => {
+      cancelled = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      resizeObs.disconnect();
+      dataDisp.dispose();
+      wsRef.current = null;
+      if (activeSocket) {
+        try {
+          activeSocket.close(1000, 'Tab closed');
+        } catch {}
+      }
+      try {
+        term.dispose();
+      } catch {}
+      xtermRef.current = null;
+      fitRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [device.id, reconnectSeq]);
+
+  const switchContext = (nextRunAs: 'system' | 'user', nextShell: string) => {
+    onUpdateTab({ runAs: nextRunAs, shell: nextShell });
+    setTerminalMode('connecting');
+    setTerminalModeReason(null);
+    const s = wsRef.current;
+    if (s && s.readyState === WebSocket.OPEN) {
+      s.send(
+        JSON.stringify({
+          type: 'switch_context',
+          deviceId: device.id,
+          runAs: nextRunAs,
+          shell: nextShell,
+          cols: xtermRef.current?.cols || 120,
+          rows: xtermRef.current?.rows || 32
+        })
+      );
+      xtermRef.current?.focus();
+    }
+  };
+
+  const sendSnippet = (cmd: string) => {
+    if (cmd === 'clear') {
+      xtermRef.current?.clear();
+      xtermRef.current?.focus();
+      return;
+    }
+    const s = wsRef.current;
+    if (!s || s.readyState !== WebSocket.OPEN) return;
+    s.send(JSON.stringify({ type: 'data', data: `${cmd}\r` }));
+    xtermRef.current?.focus();
+  };
+
+  return (
+    <div style={{ display: isActive ? 'flex' : 'none', flexDirection: 'column', gap: '0.75rem', flex: 1, minHeight: 0 }}>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '0.65rem',
+          padding: '0.55rem 0.85rem',
+          background: 'var(--glass-bg)',
+          border: '1px solid var(--glass-border)',
+          borderRadius: '8px'
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-dim)', fontWeight: 600 }}>Context:</span>
+          <button
+            type="button"
+            className={`btn-glass ${tab.runAs === 'system' ? 'btn-primary' : ''}`}
+            style={{ padding: '0.2rem 0.6rem', fontSize: '0.73rem' }}
+            onClick={() => switchContext('system', tab.shell)}
+          >
+            {osType === 'windows' ? 'SYSTEM' : 'root (UID 0)'}
+          </button>
+          <button
+            type="button"
+            className={`btn-glass ${tab.runAs === 'user' ? 'btn-primary' : ''}`}
+            style={{ padding: '0.2rem 0.6rem', fontSize: '0.73rem' }}
+            onClick={() => switchContext('user', tab.shell)}
+          >
+            Logged-In User
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-dim)', fontWeight: 600 }}>Shell:</span>
+          {osType === 'windows' ? (
+            <>
+              <button
+                type="button"
+                className={`btn-glass ${tab.shell === 'powershell' ? 'btn-primary' : ''}`}
+                style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                onClick={() => switchContext(tab.runAs, 'powershell')}
+              >
+                PowerShell
+              </button>
+              <button
+                type="button"
+                className={`btn-glass ${tab.shell === 'cmd' ? 'btn-primary' : ''}`}
+                style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                onClick={() => switchContext(tab.runAs, 'cmd')}
+              >
+                CMD.exe
+              </button>
+            </>
+          ) : osType === 'macos' ? (
+            <>
+              <button
+                type="button"
+                className={`btn-glass ${tab.shell === 'zsh' ? 'btn-primary' : ''}`}
+                style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                onClick={() => switchContext(tab.runAs, 'zsh')}
+              >
+                zsh
+              </button>
+              <button
+                type="button"
+                className={`btn-glass ${tab.shell === 'bash' ? 'btn-primary' : ''}`}
+                style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                onClick={() => switchContext(tab.runAs, 'bash')}
+              >
+                bash
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className={`btn-glass ${tab.shell === 'bash' ? 'btn-primary' : ''}`}
+                style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                onClick={() => switchContext(tab.runAs, 'bash')}
+              >
+                bash
+              </button>
+              <button
+                type="button"
+                className={`btn-glass ${tab.shell === 'sh' ? 'btn-primary' : ''}`}
+                style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                onClick={() => switchContext(tab.runAs, 'sh')}
+              >
+                sh
+              </button>
+            </>
+          )}
+          <span
+            className={`status-pill ${
+              wsState === 'connected' ? 'status-online' : wsState === 'connecting' ? 'status-reboot' : 'status-offline'
+            }`}
+            style={{ fontSize: '0.68rem' }}
+          >
+            {wsState === 'connected'
+              ? terminalMode === 'pty'
+                ? 'Native ConPTY/PTY'
+                : terminalMode === 'line_fallback'
+                  ? 'RPC Fallback'
+                  : 'Attaching...'
+              : wsState}
+          </span>
+          {wsState === 'disconnected' && (
+            <button type="button" className="btn-glass" style={{ padding: '0.18rem 0.45rem', fontSize: '0.7rem' }} onClick={() => setReconnectSeq((n) => n + 1)}>
+              Reconnect
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+        <span style={{ fontSize: '0.73rem', color: 'var(--text-dim)', fontWeight: 600 }}>Quick Snippets:</span>
+        <button className="btn-glass" style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }} onClick={() => sendSnippet('whoami')}>whoami</button>
+        {osType === 'windows' ? (
+          <>
+            <button className="btn-glass" style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }} onClick={() => sendSnippet('Get-Process')}>Get-Process</button>
+            <button className="btn-glass" style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }} onClick={() => sendSnippet('Get-Service')}>Get-Service</button>
+          </>
+        ) : (
+          <>
+            <button className="btn-glass" style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }} onClick={() => sendSnippet('ps aux')}>ps aux</button>
+            <button className="btn-glass" style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }} onClick={() => sendSnippet('df -h')}>df -h</button>
+          </>
+        )}
+        <button className="btn-glass" style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }} onClick={() => sendSnippet('clear')}>clear</button>
+      </div>
+
+      <div
+        ref={containerRef}
+        className="xterm-terminal-host"
+        onClick={() => xtermRef.current?.focus()}
+        id={isActive ? 'terminal-window-output' : undefined}
+        style={{ flex: 1, minHeight: '360px' }}
+      />
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.72rem', color: 'var(--text-dim)' }}>
+        <span>Interactive ANSI/ConPTY terminal running as {identityBadge}.</span>
+        {terminalMode === 'line_fallback' && (
+          <span style={{ color: '#fbbf24' }}>RPC line fallback ({terminalModeReason || 'PTY unavailable'})</span>
+        )}
+      </div>
+    </div>
+  );
+};
+
+interface MultiTabTerminalPanelProps {
+  device: Device;
+  identityBadge: string;
+  isStandalonePopout?: boolean;
+}
+
+export const MultiTabTerminalPanel: React.FC<MultiTabTerminalPanelProps> = ({
+  device,
+  identityBadge,
+  isStandalonePopout = false
+}) => {
+  const osType = device.os_type || 'windows';
+  const defaultShell = osType === 'macos' ? 'zsh' : osType === 'linux' ? 'bash' : 'powershell';
+  const [tabs, setTabs] = useState<TerminalTabDef[]>([
+    { id: 'tab-1', title: 'Shell 1', runAs: 'system', shell: defaultShell }
+  ]);
+  const [activeId, setActiveId] = useState('tab-1');
+  const nextCounterRef = useRef(2);
+
+  const handleAddTab = () => {
+    const n = nextCounterRef.current++;
+    const newTab: TerminalTabDef = {
+      id: `tab-${n}`,
+      title: `Shell ${n}`,
+      runAs: 'system',
+      shell: defaultShell
+    };
+    setTabs((prev) => [...prev, newTab]);
+    setActiveId(newTab.id);
+  };
+
+  const handleCloseTab = (tabId: string) => {
+    setTabs((prev) => {
+      if (prev.length <= 1) return prev;
+      const filtered = prev.filter((t) => t.id !== tabId);
+      if (activeId === tabId && filtered[0]) {
+        setActiveId(filtered[0].id);
+      }
+      return filtered;
+    });
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', gap: '0.6rem', minHeight: 0 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+          {tabs.map((t) => {
+            const active = t.id === activeId;
+            return (
+              <div
+                key={t.id}
+                onClick={() => setActiveId(t.id)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.45rem',
+                  padding: '0.3rem 0.65rem',
+                  borderRadius: '6px',
+                  cursor: 'pointer',
+                  fontSize: '0.76rem',
+                  fontWeight: active ? 700 : 500,
+                  background: active ? 'rgba(0, 242, 254, 0.16)' : 'rgba(255, 255, 255, 0.04)',
+                  border: `1px solid ${active ? 'rgba(0, 242, 254, 0.45)' : 'var(--glass-border)'}`,
+                  color: active ? '#7dd3fc' : 'var(--text-muted)'
+                }}
+              >
+                <Terminal size={12} />
+                <span>{t.title} ({t.shell})</span>
+                {tabs.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleCloseTab(t.id);
+                    }}
+                    style={{ background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0, display: 'inline-flex' }}
+                    title="Close terminal tab"
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          <button
+            type="button"
+            className="btn-glass"
+            style={{ padding: '0.28rem 0.55rem', fontSize: '0.74rem' }}
+            onClick={handleAddTab}
+            title="Open another independent PTY shell tab"
+          >
+            <Plus size={13} /> New Tab
+          </button>
+        </div>
+
+        {!isStandalonePopout && (
+          <button
+            type="button"
+            className="btn-glass"
+            style={{ padding: '0.28rem 0.6rem', fontSize: '0.74rem' }}
+            onClick={() => window.open(`/popout/terminal/${encodeURIComponent(device.id)}`, '_blank', 'noopener,noreferrer,width=1280,height=820')}
+            title="Open dedicated full-window terminal pop-out"
+          >
+            <ExternalLink size={13} /> Pop Out Terminal
+          </button>
+        )}
+      </div>
+
+      {tabs.map((t) => (
+        <SingleTerminalPane
+          key={t.id}
+          device={device}
+          tab={t}
+          isActive={t.id === activeId}
+          identityBadge={identityBadge}
+          onUpdateTab={(patch) => setTabs((prev) => prev.map((item) => (item.id === t.id ? { ...item, ...patch } : item)))}
+        />
+      ))}
+    </div>
+  );
+};

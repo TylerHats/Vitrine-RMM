@@ -305,7 +305,9 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
       installDir,
       companionExe);
 
-  if (!st->silent && cfg.getBool("trayEnabled", true)) {
+  DWORD curSessId = 0;
+  ProcessIdToSessionId(GetCurrentProcessId(), &curSessId);
+  if ((curSessId != 0 || !st->silent) && cfg.getBool("trayEnabled", true)) {
     runProcessCapture(L"\"" + trayExe + L"\"", false);
   }
 

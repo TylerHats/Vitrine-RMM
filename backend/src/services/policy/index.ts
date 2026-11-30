@@ -1,13 +1,22 @@
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { maskSecretValue, decryptVaultSecret, safeOutboundFetch } from '../vault/index.js';
-import { sendAlertEmailUsingStoredSettings } from '../smtp/index.js';
+import { sendAlertEmailUsingStoredSettings, parseRecipientList } from '../smtp/index.js';
+import { getDeviceRelayAssignments, resolveActiveRelayForScope } from '../relays/index.js';
 import {
   getItflowRuntimeConfig,
   createItflowTicket,
   updateItflowTicket,
   addItflowTicketNote
 } from '../itflow/index.js';
+
+export function normalizeConsentTimeoutAction(raw?: string | null): 'allow' | 'deny' {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'allow' || val === 'autoconnect' || val === 'auto_connect' || val === 'grant') {
+    return 'allow';
+  }
+  return 'deny';
+}
 
 export interface ConditionAlertRule {
   conditionId: string;
@@ -23,6 +32,18 @@ export interface ConditionAlertRule {
   autoResolveTicket: boolean;
   psaNoteOnUpdate?: boolean;
   psaNoteType?: 'Internal' | 'Public';
+  // Event ID Alerting (#20)
+  eventIdsCsv?: string;
+  eventLogName?: string;
+  eventSourceFilter?: string;
+  eventLevel?: string;
+  // Custom Field Alerting (#33)
+  customFieldKey?: string;
+  customFieldOperator?: 'eq' | 'neq' | 'contains' | 'gt' | 'lt' | 'is_empty' | 'is_not_empty';
+  customFieldTargetValue?: string;
+  // Direct High-Priority Email Routing (#29)
+  directEmailRecipients?: string[];
+  directEmailUserIds?: string[];
 }
 
 export function getDefaultConditionAlertRules(tier?: string, targetId?: string | null): ConditionAlertRule[] {
@@ -202,6 +223,52 @@ export function getDefaultConditionAlertRules(tier?: string, targetId?: string |
       notifyEmail: true,
       createPsaTicket: true,
       autoResolveTicket: true
+    },
+    {
+      conditionId: 'event_log_match',
+      label: 'Windows / System Event ID Match Alert',
+      category: 'security',
+      enabled: false,
+      thresholdValue: 1,
+      thresholdUnit: 'state',
+      severity: 'warning',
+      notifyWebUi: true,
+      notifyEmail: true,
+      createPsaTicket: false,
+      autoResolveTicket: true,
+      eventIdsCsv: '4625,7034,41,6008',
+      eventLogName: 'System',
+      eventSourceFilter: '',
+      eventLevel: ''
+    },
+    {
+      conditionId: 'custom_field_match',
+      label: 'Device Custom Field Condition Match',
+      category: 'hardware_storage',
+      enabled: false,
+      thresholdValue: 1,
+      thresholdUnit: 'state',
+      severity: 'warning',
+      notifyWebUi: true,
+      notifyEmail: false,
+      createPsaTicket: false,
+      autoResolveTicket: true,
+      customFieldKey: '',
+      customFieldOperator: 'eq',
+      customFieldTargetValue: ''
+    },
+    {
+      conditionId: 'relay_agent_offline',
+      label: 'Assigned Client / Site Relay Agent Offline',
+      category: 'security',
+      enabled: true,
+      thresholdValue: 1,
+      thresholdUnit: 'state',
+      severity: 'critical',
+      notifyWebUi: true,
+      notifyEmail: true,
+      createPsaTicket: true,
+      autoResolveTicket: true
     }
   ];
 }
@@ -220,10 +287,19 @@ export function parsePolicyAlertRules(
   try {
     const parsed = JSON.parse(rawJson);
     if (!Array.isArray(parsed)) return defaults;
-    return defaults.map((def) => {
+    const defaultIds = new Set(defaults.map((d) => d.conditionId));
+    const mergedDefaults = defaults.map((def) => {
       const match = parsed.find((p: any) => p.conditionId === def.conditionId);
       return match ? { ...def, ...match } : def;
     });
+    const extras = parsed
+      .filter((p: any) => p && typeof p.conditionId === 'string' && !defaultIds.has(p.conditionId))
+      .map((p: any) => ({
+        psaNoteOnUpdate: true,
+        psaNoteType: 'Internal' as const,
+        ...p
+      }));
+    return [...mergedDefaults, ...extras];
   } catch {
     return defaults;
   }
@@ -239,10 +315,19 @@ function mergeAlertRules(baseRules: ConditionAlertRule[], overrideJson?: string 
   try {
     const parsed = JSON.parse(overrideJson);
     if (!Array.isArray(parsed)) return normalizedBase;
-    return normalizedBase.map((rule) => {
+    const baseIds = new Set(normalizedBase.map((r) => r.conditionId));
+    const merged = normalizedBase.map((rule) => {
       const override = parsed.find((o: any) => o.conditionId === rule.conditionId);
       return override ? { ...rule, ...override } : rule;
     });
+    const extras = parsed
+      .filter((o: any) => o && typeof o.conditionId === 'string' && !baseIds.has(o.conditionId))
+      .map((o: any) => ({
+        psaNoteOnUpdate: true,
+        psaNoteType: 'Internal' as const,
+        ...o
+      }));
+    return [...merged, ...extras];
   } catch {
     return normalizedBase;
   }
@@ -307,6 +392,72 @@ export function parsePolicyTrayMenuItems(rawJson?: string | null): TrayMenuItem[
   }
 }
 
+export interface BannerConfig {
+  title: string;
+  body: string;
+  accentColor: string;
+  headerLabel: string;
+  themeMode: 'inherit' | 'dark' | 'light' | 'system';
+  openUrlLabel: string;
+  openUrlTarget: string;
+  allowAcknowledge: boolean;
+  allowDismiss: boolean;
+  allowSnooze: boolean;
+  snoozeIntervalsMin: number[];
+  allowRebootNow: boolean;
+  countdownSec: number;
+}
+
+export const DEFAULT_BANNER_CONFIG: BannerConfig = {
+  title: 'IT Maintenance & System Update Notice',
+  body: 'Critical security updates have been staged on this endpoint. Save any open work and restart when convenient.',
+  accentColor: '#38bdf8',
+  headerLabel: 'IT Support Notification',
+  themeMode: 'inherit',
+  openUrlLabel: 'View Maintenance Notes',
+  openUrlTarget: '',
+  allowAcknowledge: true,
+  allowDismiss: true,
+  allowSnooze: true,
+  snoozeIntervalsMin: [15, 30, 60, 120, 240],
+  allowRebootNow: true,
+  countdownSec: 300
+};
+
+export function parsePolicyBannerConfig(rawJson?: string | null): BannerConfig {
+  if (!rawJson) return { ...DEFAULT_BANNER_CONFIG, snoozeIntervalsMin: [...DEFAULT_BANNER_CONFIG.snoozeIntervalsMin] };
+  try {
+    const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+    if (!parsed || typeof parsed !== 'object') {
+      return { ...DEFAULT_BANNER_CONFIG, snoozeIntervalsMin: [...DEFAULT_BANNER_CONFIG.snoozeIntervalsMin] };
+    }
+    const intervals = Array.isArray(parsed.snoozeIntervalsMin)
+      ? parsed.snoozeIntervalsMin.map((n: any) => Math.max(5, Math.min(1440, Number(n) || 60)))
+      : DEFAULT_BANNER_CONFIG.snoozeIntervalsMin;
+    return {
+      title: String(parsed.title ?? DEFAULT_BANNER_CONFIG.title).slice(0, 140),
+      body: String(parsed.body ?? DEFAULT_BANNER_CONFIG.body).slice(0, 1000),
+      accentColor: /^#[0-9a-fA-F]{6}$/.test(String(parsed.accentColor || ''))
+        ? String(parsed.accentColor)
+        : DEFAULT_BANNER_CONFIG.accentColor,
+      headerLabel: String(parsed.headerLabel ?? DEFAULT_BANNER_CONFIG.headerLabel).slice(0, 80),
+      themeMode: ['inherit', 'dark', 'light', 'system'].includes(String(parsed.themeMode))
+        ? (parsed.themeMode as BannerConfig['themeMode'])
+        : 'inherit',
+      openUrlLabel: String(parsed.openUrlLabel ?? DEFAULT_BANNER_CONFIG.openUrlLabel).slice(0, 60),
+      openUrlTarget: String(parsed.openUrlTarget ?? '').slice(0, 500),
+      allowAcknowledge: parsed.allowAcknowledge !== false,
+      allowDismiss: parsed.allowDismiss !== false,
+      allowSnooze: parsed.allowSnooze !== false,
+      snoozeIntervalsMin: intervals.length > 0 ? intervals : [...DEFAULT_BANNER_CONFIG.snoozeIntervalsMin],
+      allowRebootNow: parsed.allowRebootNow !== false,
+      countdownSec: Math.max(0, Math.min(3600, Number(parsed.countdownSec ?? DEFAULT_BANNER_CONFIG.countdownSec)))
+    };
+  } catch {
+    return { ...DEFAULT_BANNER_CONFIG, snoozeIntervalsMin: [...DEFAULT_BANNER_CONFIG.snoozeIntervalsMin] };
+  }
+}
+
 export interface PolicyRule {
   id: string;
   name: string;
@@ -315,7 +466,7 @@ export interface PolicyRule {
   telemetryIntervalSec: number;
   requireRemoteConsent: boolean;
   consentTimeoutSec: number;
-  consentTimeoutAction: 'cancel' | 'autoconnect';
+  consentTimeoutAction: 'allow' | 'deny';
   autoLockOnDisconnect: boolean;
   patchSchedule: string;
   patchRebootEnforcement: string;
@@ -367,7 +518,6 @@ export interface PolicyRule {
   requiredSoftwareJson?: string;
   defenderPolicyJson?: string;
   backupPolicyId?: string | null;
-  mdmProfileId?: string | null;
   trayBrandName: string;
   trayIconUrl: string;
   trayThemeMode: 'system' | 'dark' | 'light';
@@ -377,6 +527,7 @@ export interface PolicyRule {
   traySupportPhone: string;
   traySupportEmail: string;
   trayMenuItems: TrayMenuItem[];
+  bannerConfig: BannerConfig;
   companionAutoDeploy: boolean;
   alertRules: ConditionAlertRule[];
 }
@@ -415,7 +566,7 @@ function buildBaseEffectivePolicy(label: string, targetId: string | null): {
     telemetryIntervalSec: globalRow?.telemetry_interval_sec ?? 30,
     requireRemoteConsent: Boolean(globalRow?.require_remote_consent ?? 1),
     consentTimeoutSec: globalRow?.consent_timeout_sec ?? 30,
-    consentTimeoutAction: globalRow?.consent_timeout_action ?? 'cancel',
+    consentTimeoutAction: normalizeConsentTimeoutAction(globalRow?.consent_timeout_action),
     autoLockOnDisconnect: Boolean(globalRow?.auto_lock_on_disconnect ?? 1),
     patchSchedule: globalRow?.patch_schedule ?? 'Tuesdays @ 02:00 AM',
     patchRebootEnforcement: globalRow?.patch_reboot_enforcement ?? 'Prompt 4h, then force reboot',
@@ -457,7 +608,6 @@ function buildBaseEffectivePolicy(label: string, targetId: string | null): {
     requiredSoftwareJson: globalRow?.required_software_json || '[]',
     defenderPolicyJson: globalRow?.defender_policy_json || '{}',
     backupPolicyId: globalRow?.backup_policy_id || null,
-    mdmProfileId: globalRow?.mdm_profile_id || null,
     trayBrandName: String(globalRow?.tray_brand_name || settingsRow.brand_name || 'Vitrine RMM').trim(),
     trayIconUrl: String(globalRow?.tray_icon_url || settingsRow.brand_logo_url || '').trim(),
     trayThemeMode: baseTrayTheme as 'system' | 'dark' | 'light',
@@ -467,6 +617,7 @@ function buildBaseEffectivePolicy(label: string, targetId: string | null): {
     traySupportPhone: String(globalRow?.tray_support_phone || '').trim(),
     traySupportEmail: String(globalRow?.tray_support_email || '').trim(),
     trayMenuItems: parsePolicyTrayMenuItems(globalRow?.tray_menu_items_json),
+    bannerConfig: parsePolicyBannerConfig(globalRow?.banner_config_json),
     companionAutoDeploy: Boolean(globalRow?.companion_auto_deploy ?? 0),
     alertRules: parsePolicyAlertRules(globalRow?.alert_rules_json, 'global', null),
     inheritanceChain: [{ tier: 'global', name: globalRow?.name || 'Global MSP Baseline' }]
@@ -637,7 +788,7 @@ const SQLITE_POLICY_DEFAULTS: Record<string, unknown> = {
   telemetry_interval_sec: 30,
   require_remote_consent: 1,
   consent_timeout_sec: 30,
-  consent_timeout_action: 'cancel',
+  consent_timeout_action: 'deny',
   auto_lock_on_disconnect: 1,
   patch_schedule: 'Tuesdays @ 02:00 AM',
   patch_reboot_enforcement: 'Prompt 4h, then force reboot',
@@ -676,7 +827,6 @@ const SQLITE_POLICY_DEFAULTS: Record<string, unknown> = {
   required_software_json: '[]',
   defender_policy_json: '{}',
   backup_policy_id: null,
-  mdm_profile_id: null,
   tray_brand_name: '',
   tray_icon_url: '',
   tray_theme_mode: '',
@@ -686,6 +836,7 @@ const SQLITE_POLICY_DEFAULTS: Record<string, unknown> = {
   tray_support_phone: '',
   tray_support_email: '',
   tray_menu_items_json: null,
+  banner_config_json: null,
   companion_auto_deploy: 0
 };
 
@@ -713,7 +864,7 @@ function applyOverrides(target: EffectiveDevicePolicy, source: any, _globalRow?:
   if (shouldApply('telemetry_interval_sec')) target.telemetryIntervalSec = Number(source.telemetry_interval_sec);
   if (shouldApply('require_remote_consent')) target.requireRemoteConsent = Boolean(source.require_remote_consent);
   if (shouldApply('consent_timeout_sec')) target.consentTimeoutSec = Number(source.consent_timeout_sec);
-  if (shouldApply('consent_timeout_action')) target.consentTimeoutAction = source.consent_timeout_action;
+  if (shouldApply('consent_timeout_action')) target.consentTimeoutAction = normalizeConsentTimeoutAction(source.consent_timeout_action);
   if (shouldApply('auto_lock_on_disconnect')) target.autoLockOnDisconnect = Boolean(source.auto_lock_on_disconnect);
   if (shouldApply('patch_schedule')) target.patchSchedule = source.patch_schedule;
   if (shouldApply('patch_reboot_enforcement')) target.patchRebootEnforcement = source.patch_reboot_enforcement;
@@ -770,7 +921,6 @@ function applyOverrides(target: EffectiveDevicePolicy, source: any, _globalRow?:
   if (shouldApply('required_software_json')) target.requiredSoftwareJson = source.required_software_json;
   if (shouldApply('defender_policy_json')) target.defenderPolicyJson = source.defender_policy_json;
   if (shouldApply('backup_policy_id')) target.backupPolicyId = source.backup_policy_id;
-  if (shouldApply('mdm_profile_id')) target.mdmProfileId = source.mdm_profile_id;
 
   const applyNonEmptyStringOverride = (col: string, setter: (v: string) => void) => {
     if (!shouldApply(col)) return;
@@ -806,6 +956,9 @@ function applyOverrides(target: EffectiveDevicePolicy, source: any, _globalRow?:
   });
   if (source.tray_menu_items_json && (shouldApply('tray_menu_items_json') || source.tray_menu_items_json !== null)) {
     target.trayMenuItems = parsePolicyTrayMenuItems(source.tray_menu_items_json);
+  }
+  if (source.banner_config_json && (shouldApply('banner_config_json') || source.banner_config_json !== null)) {
+    target.bannerConfig = parsePolicyBannerConfig(source.banner_config_json);
   }
   if (shouldApply('companion_auto_deploy')) target.companionAutoDeploy = Boolean(source.companion_auto_deploy);
 
@@ -1185,8 +1338,38 @@ export async function syncTicketWithExternalPsas(ticket: {
         timeoutMs: 6000,
         safety: { allowLoopback: true, allowPrivateLan: true }
       });
+      const rawText = String(res.text || '');
+      let parsedResp: any = null;
+      try {
+        parsedResp = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        parsedResp = null;
+      }
       const syncIso = new Date().toISOString();
       if (res.status >= 200 && res.status < 300) {
+        const extTicketId =
+          parsedResp?.ticket?.id ??
+          parsedResp?.data?.ticket_id ??
+          parsedResp?.ticket_id ??
+          parsedResp?.itemId ??
+          parsedResp?.id ??
+          null;
+        if (ticket.localTicketId && extTicketId != null) {
+          try {
+            db.prepare(`
+              UPDATE psa_tickets
+              SET external_provider = COALESCE(external_provider, ?),
+                  external_ticket_id = COALESCE(external_ticket_id, ?)
+              WHERE id = ?
+            `).run(provider, String(extTicketId), ticket.localTicketId);
+            db.prepare(`
+              UPDATE alert_incidents
+              SET external_psa_provider = COALESCE(external_psa_provider, ?),
+                  external_psa_ticket_id = COALESCE(external_psa_ticket_id, ?)
+              WHERE psa_ticket_id = ?
+            `).run(provider, String(extTicketId), ticket.localTicketId);
+          } catch {}
+        }
         try {
           db.prepare(
             "UPDATE psa_integrations SET last_synced_at = ?, last_status = 'OK', last_error = NULL WHERE id = ?"
@@ -1227,6 +1410,95 @@ export async function syncTicketWithExternalPsas(ticket: {
         } catch {}
       }
     }
+  }
+}
+
+export async function resolveTicketAcrossExternalPsas(
+  localTicketId: string,
+  resolutionNote: string,
+  noteType: 'Internal' | 'Public' = 'Internal'
+): Promise<void> {
+  const tkt = db
+    .prepare('SELECT id, ticket_number, title, external_provider, external_ticket_id FROM psa_tickets WHERE id = ?')
+    .get(localTicketId) as any;
+  if (!tkt) return;
+
+  if (tkt.external_provider === 'itflow' && tkt.external_ticket_id) {
+    await addItflowTicketNote({
+      localTicketId: tkt.id,
+      author: 'Vitrine Condition Engine',
+      body: resolutionNote,
+      noteType,
+      status: 'Resolved'
+    }).catch(() => {});
+    await updateItflowTicket(tkt.id, { status: 'Resolved' }).catch(() => {});
+  }
+
+  let integrations: any[] = [];
+  try {
+    integrations = db.prepare('SELECT * FROM psa_integrations WHERE enabled = 1 AND COALESCE(auto_close_on_resolve, 1) = 1').all() as any[];
+  } catch {
+    return;
+  }
+  const extId = String(tkt.external_ticket_id || '').trim();
+  if (!extId) return;
+
+  for (const psa of integrations) {
+    const provider = String(psa.provider || '').toLowerCase();
+    if (provider === 'itflow' && tkt.external_provider === 'itflow') continue;
+    if (tkt.external_provider && tkt.external_provider !== provider) continue;
+
+    const baseUrl = String(psa.base_url || '').trim().replace(/\/$/, '');
+    const apiKey =
+      decryptVaultSecret(psa.api_key_encrypted) || decryptVaultSecret(psa.api_secret_encrypted) || '';
+    const clientSecret = decryptVaultSecret(psa.client_secret_encrypted) || '';
+    if (!baseUrl || (!apiKey && !clientSecret)) continue;
+
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      let endpoint = `${baseUrl}/api/tickets/${encodeURIComponent(extId)}/resolve`;
+      let method: 'POST' | 'PATCH' | 'PUT' = 'POST';
+      let payload: any = { status: 'Resolved', resolution_note: resolutionNote };
+
+      if (provider === 'halopsa') {
+        endpoint = `${baseUrl}/api/Tickets`;
+        headers.Authorization = `Bearer ${apiKey}`;
+        payload = [{ id: Number(extId) || extId, status_id: 9, close_note: resolutionNote }];
+      } else if (provider === 'connectwise') {
+        endpoint = `${baseUrl}/v4_6_release/apis/3.0/service/tickets/${encodeURIComponent(extId)}`;
+        headers.Authorization = `Basic ${Buffer.from(`${psa.client_id || ''}:${apiKey}`).toString('base64')}`;
+        if (clientSecret) headers.clientId = clientSecret;
+        method = 'PATCH';
+        payload = [{ op: 'replace', path: 'status/name', value: 'Closed' }];
+      } else if (provider === 'autotask') {
+        endpoint = `${baseUrl}/ATServicesRest/V1.0/Tickets`;
+        headers.ApiIntegrationCode = psa.client_id || '';
+        headers.UserName = psa.default_board || '';
+        headers.Secret = apiKey;
+        method = 'PATCH';
+        payload = { id: Number(extId) || extId, status: 5, resolution: resolutionNote };
+      } else if (provider === 'syncro') {
+        endpoint = `${baseUrl}/api/v1/tickets/${encodeURIComponent(extId)}`;
+        headers.Authorization = `Bearer ${apiKey}`;
+        method = 'PUT';
+        payload = { status: 'Resolved', comment: resolutionNote };
+      } else if (provider === 'zammad') {
+        endpoint = `${baseUrl}/api/v1/tickets/${encodeURIComponent(extId)}`;
+        headers.Authorization = `Token token=${apiKey}`;
+        method = 'PUT';
+        payload = { state: 'closed', article: { body: resolutionNote, type: 'note', internal: true } };
+      } else {
+        headers.Authorization = `Bearer ${apiKey}`;
+      }
+
+      await safeOutboundFetch(endpoint, {
+        method,
+        headers,
+        body: JSON.stringify(payload),
+        timeoutMs: 6000,
+        safety: { allowLoopback: true, allowPrivateLan: true }
+      });
+    } catch {}
   }
 }
 
@@ -1338,16 +1610,11 @@ export async function evaluateFleetAlertConditions(): Promise<{
     if (res.changes > 0) {
       autoResolvedTickets += res.changes;
       for (const tkt of openTicketsToResolve) {
-        if (tkt.external_provider === 'itflow' && tkt.external_ticket_id) {
-          await addItflowTicketNote({
-            localTicketId: tkt.id,
-            author: 'Vitrine Condition Engine',
-            body: `Condition cleared automatically on endpoint telemetry recovery (${rule.label} on ${entityName}).`,
-            noteType: rule.psaNoteType === 'Public' ? 'Public' : 'Internal',
-            status: 'Resolved'
-          }).catch(() => {});
-          await updateItflowTicket(tkt.id, { status: 'Resolved' }).catch(() => {});
-        }
+        await resolveTicketAcrossExternalPsas(
+          tkt.id,
+          `Condition cleared automatically on endpoint telemetry recovery (${rule.label} on ${entityName}).`,
+          rule.psaNoteType === 'Public' ? 'Public' : 'Internal'
+        ).catch(() => {});
       }
     }
   };
@@ -1447,12 +1714,38 @@ export async function evaluateFleetAlertConditions(): Promise<{
     }
 
     if (rule.notifyEmail && !isDeduplicated) {
+      // Collect high-priority direct recipients (#29): per-rule recipients + per-rule users + global high-priority recipients
+      const directTargets: string[] = [];
+      if (Array.isArray(rule.directEmailRecipients) && rule.directEmailRecipients.length > 0) {
+        directTargets.push(...parseRecipientList(rule.directEmailRecipients));
+      }
+      if (Array.isArray(rule.directEmailUserIds) && rule.directEmailUserIds.length > 0) {
+        try {
+          const ph = rule.directEmailUserIds.map(() => '?').join(',');
+          const rows = db
+            .prepare(`SELECT email FROM users WHERE id IN (${ph}) AND COALESCE(active, 1) = 1`)
+            .all(...rule.directEmailUserIds) as Array<{ email?: string }>;
+          for (const r of rows) {
+            directTargets.push(...parseRecipientList(r.email));
+          }
+        } catch {}
+      }
+      if (rule.severity === 'critical' || rule.severity === 'warning') {
+        try {
+          const hpRow = db.prepare('SELECT high_priority_email_recipients FROM settings WHERE id = 1').get() as
+            | { high_priority_email_recipients?: string }
+            | undefined;
+          directTargets.push(...parseRecipientList(hpRow?.high_priority_email_recipients));
+        } catch {}
+      }
+      const uniqueExplicit = Array.from(new Set(directTargets));
       const emailRes = await sendAlertEmailUsingStoredSettings({
         subject: `${expectedTitlePrefix}`,
         headline: `${rule.label} — ${entityName}`,
         bodyContent: `${detail}\nClient: ${clientName || 'Global MSP'}`,
         severity: rule.severity === 'critical' ? 'Critical' : rule.severity === 'warning' ? 'Warning' : 'Info',
-        targetDevice: entityName
+        targetDevice: entityName,
+        explicitRecipients: uniqueExplicit.length > 0 ? uniqueExplicit : undefined
       });
       if (emailRes.dispatched) {
         channels.push('Email Dispatch');
@@ -1830,6 +2123,123 @@ export async function evaluateFleetAlertConditions(): Promise<{
         );
       } else {
         await autoResolveConditionState(d.id, d.hostname, clientLabel, lapsRule, false, d.tenant_id);
+      }
+    }
+
+    // 12b. Windows / System Event ID Match Alerting (#20)
+    const eventRules = eff.alertRules.filter(
+      (r) => r.enabled && (r.conditionId === 'event_log_match' || r.conditionId.startsWith('event_log_match:'))
+    );
+    if (eventRules.length > 0) {
+      let devEvents: Array<{ log?: string; eventId?: number; source?: string; level?: string; message?: string }> = [];
+      try {
+        devEvents = d.event_log_alerts_json ? JSON.parse(d.event_log_alerts_json) : [];
+        if (!Array.isArray(devEvents)) devEvents = [];
+      } catch {
+        devEvents = [];
+      }
+      for (const evRule of eventRules) {
+        const wantedIds = new Set(
+          String(evRule.eventIdsCsv || '')
+            .split(/[\s,;]+/)
+            .map((s) => Number(s.trim()))
+            .filter((n) => Number.isFinite(n) && n > 0)
+        );
+        const wantedLog = String(evRule.eventLogName || '').trim().toLowerCase();
+        const wantedSource = String(evRule.eventSourceFilter || '').trim().toLowerCase();
+        const wantedLevel = String(evRule.eventLevel || '').trim().toLowerCase();
+        const matched = devEvents.find((ev) => {
+          if (wantedIds.size > 0 && !wantedIds.has(Number(ev.eventId))) return false;
+          if (wantedLog && String(ev.log || '').toLowerCase() !== wantedLog) return false;
+          if (wantedSource && !String(ev.source || '').toLowerCase().includes(wantedSource)) return false;
+          if (wantedLevel && String(ev.level || '').toLowerCase() !== wantedLevel) return false;
+          return true;
+        });
+        if (matched) {
+          await dispatchConditionAlert(
+            d.id,
+            d.hostname,
+            clientLabel,
+            evRule,
+            `Matched Event ID ${matched.eventId} in ${matched.log || 'Log'} (${matched.source || 'System'}): ${String(matched.message || '').slice(0, 200)}`,
+            graceMin,
+            d.tenant_id
+          );
+        } else {
+          await autoResolveConditionState(d.id, d.hostname, clientLabel, evRule, false, d.tenant_id);
+        }
+      }
+    }
+
+    // 12c. Custom Field Value Condition Rules (#33)
+    const cfRules = eff.alertRules.filter(
+      (r) =>
+        r.enabled &&
+        (r.conditionId === 'custom_field_match' || r.conditionId.startsWith('custom_field_match:')) &&
+        String(r.customFieldKey || '').trim() !== ''
+    );
+    for (const cfRule of cfRules) {
+      const cfKey = String(cfRule.customFieldKey || '').trim();
+      const row = db
+        .prepare(`
+          SELECT v.value, d.label
+          FROM custom_field_definitions d
+          LEFT JOIN custom_field_values v ON v.field_id = d.id AND v.entity_id = ?
+          WHERE LOWER(d.key) = LOWER(?)
+          LIMIT 1
+        `)
+        .get(d.id, cfKey) as { value?: string | null; label?: string } | undefined;
+      if (!row) continue;
+      const actual = String(row.value ?? '').trim();
+      const target = String(cfRule.customFieldTargetValue ?? '').trim();
+      const op = cfRule.customFieldOperator || 'eq';
+      let hit = false;
+      if (op === 'is_empty') hit = actual === '';
+      else if (op === 'is_not_empty') hit = actual !== '';
+      else if (op === 'eq') hit = actual.toLowerCase() === target.toLowerCase();
+      else if (op === 'neq') hit = actual.toLowerCase() !== target.toLowerCase();
+      else if (op === 'contains') hit = actual.toLowerCase().includes(target.toLowerCase());
+      else if (op === 'gt') hit = Number(actual) > Number(target);
+      else if (op === 'lt') hit = Number(actual) < Number(target);
+
+      if (hit) {
+        await dispatchConditionAlert(
+          d.id,
+          d.hostname,
+          clientLabel,
+          cfRule,
+          `Custom field '${row.label || cfKey}' matched condition (${op} '${target}'): actual='${actual || '(empty)'}'`,
+          graceMin,
+          d.tenant_id
+        );
+      } else {
+        await autoResolveConditionState(d.id, d.hostname, clientLabel, cfRule, false, d.tenant_id);
+      }
+    }
+
+    // 12d. Primary / Fallback Relay Agent Offline Alert & Failover Visibility
+    const relayRule = findRule('relay_agent_offline');
+    if (relayRule && relayRule.enabled) {
+      const relayAssign = getDeviceRelayAssignments(d.id);
+      if (relayAssign.isAssigned) {
+        if (d.status !== 'online') {
+          const fallbackResolved = resolveActiveRelayForScope({ tenantId: d.tenant_id, siteId: d.site_id });
+          const failoverText =
+            fallbackResolved.online && fallbackResolved.relayDeviceId
+              ? `Failover active via '${fallbackResolved.hostname}' (${fallbackResolved.slot}).`
+              : 'NO online fallback relay available for scope!';
+          await dispatchConditionAlert(
+            d.id,
+            d.hostname,
+            clientLabel,
+            relayRule,
+            `Designated relay agent offline (${relayAssign.summaryLabel}). ${failoverText}`,
+            graceMin,
+            d.tenant_id
+          );
+        } else {
+          await autoResolveConditionState(d.id, d.hostname, clientLabel, relayRule, false, d.tenant_id);
+        }
       }
     }
   }

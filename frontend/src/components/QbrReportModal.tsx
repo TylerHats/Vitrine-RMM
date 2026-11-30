@@ -1,6 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { FileText, Printer, CheckCircle2, Shield, AlertTriangle, X } from 'lucide-react';
-import { fetchQbrReport } from '../services/api.js';
+import { FileText, Printer, CheckCircle2, Shield, AlertTriangle, X, Download, Mail, Trash2 } from 'lucide-react';
+import {
+  fetchQbrReport,
+  getQbrPdfDownloadUrl,
+  fetchQbrSchedules,
+  createQbrSchedule,
+  deleteQbrSchedule,
+  sendQbrEmailNow
+} from '../services/api.js';
 import { Tenant } from '../types/index.js';
 import { sanitizeSafeUrl } from '../utils/urlSafety.js';
 
@@ -35,6 +42,14 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
   const [selectedTenantId, setSelectedTenantId] = useState(initialTenantId);
   const [data, setData] = useState<QbrReportData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [showEmailPanel, setShowEmailPanel] = useState(false);
+  const [schedules, setSchedules] = useState<any[]>([]);
+  const [recipientsCsv, setRecipientsCsv] = useState('');
+  const [frequency, setFrequency] = useState<'weekly' | 'monthly' | 'quarterly'>('monthly');
+  const [sendingEmail, setSendingEmail] = useState(false);
+  const [savingSchedule, setSavingSchedule] = useState(false);
+  const [qbrNotice, setQbrNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setLoading(true);
@@ -43,25 +58,96 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
       .finally(() => setLoading(false));
   }, [selectedTenantId]);
 
+  useEffect(() => {
+    if (!showEmailPanel) return;
+    fetchQbrSchedules().then(setSchedules).catch(() => setSchedules([]));
+  }, [showEmailPanel]);
+
   const handlePrint = () => {
     window.print();
+  };
+
+  const handleDownloadPdf = async () => {
+    setDownloadingPdf(true);
+    setQbrNotice(null);
+    try {
+      const url = getQbrPdfDownloadUrl(selectedTenantId);
+      const res = await fetch(url, { credentials: 'include' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = `vitrine-qbr-${selectedTenantId === 'all' ? 'fleet' : selectedTenantId}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(objUrl);
+    } catch (err: any) {
+      setQbrNotice(`⚠ PDF generation failed: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
+
+  const handleSendEmailNow = async () => {
+    if (!recipientsCsv.trim()) return;
+    setSendingEmail(true);
+    setQbrNotice(null);
+    try {
+      const res = await sendQbrEmailNow({
+        tenant_id: selectedTenantId === 'all' ? undefined : selectedTenantId,
+        recipients: recipientsCsv.trim()
+      });
+      setQbrNotice(
+        res.success
+          ? `✓ Branded QBR PDF emailed to ${res.sentCount || 1} recipient(s).`
+          : `⚠ ${res.error || 'Failed to email QBR PDF.'}`
+      );
+    } finally {
+      setSendingEmail(false);
+    }
+  };
+
+  const handleCreateSchedule = async () => {
+    if (!recipientsCsv.trim()) return;
+    setSavingSchedule(true);
+    setQbrNotice(null);
+    try {
+      const res = await createQbrSchedule({
+        tenant_id: selectedTenantId === 'all' ? undefined : selectedTenantId,
+        recipients_csv: recipientsCsv.trim(),
+        frequency
+      });
+      if (res.success) {
+        setQbrNotice(`✓ Scheduled ${frequency} QBR PDF delivery.`);
+        const updated = await fetchQbrSchedules().catch(() => []);
+        setSchedules(updated);
+      } else {
+        setQbrNotice(`⚠ ${res.error || 'Failed to save schedule.'}`);
+      }
+    } finally {
+      setSavingSchedule(false);
+    }
   };
 
   return (
     <div className="modal-backdrop" id="qbr-modal">
       <div className="glass-modal glass-modal-lg" style={{ maxHeight: '92vh' }}>
-        <div className="modal-header">
-          <div className="modal-title">
-            <FileText size={20} style={{ color: 'var(--primary)' }} />
-            <span>Executive Fleet Health &amp; QBR Report Generator</span>
+        <div className="modal-header" style={{ gap: '0.75rem', alignItems: 'center' }}>
+          <div className="modal-title" style={{ minWidth: 0, flex: '1 1 220px' }}>
+            <FileText size={20} style={{ color: 'var(--primary)', flexShrink: 0 }} />
+            <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              Executive Fleet Health &amp; QBR Report Generator
+            </span>
           </div>
-          <div style={{ display: 'flex', gap: '0.65rem', alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center', flexWrap: 'wrap', flexShrink: 0 }}>
             {tenants.length > 0 && (
               <select
                 className="glass-select"
                 value={selectedTenantId}
                 onChange={(e) => setSelectedTenantId(e.target.value)}
-                style={{ width: 'auto', minWidth: '180px', padding: '0.4rem 0.7rem', fontSize: '0.8rem' }}
+                style={{ width: 'auto', minWidth: '140px', maxWidth: '190px', padding: '0.4rem 0.6rem', fontSize: '0.78rem' }}
               >
                 <option value="all">All Managed Clients</option>
                 {tenants.map((t) => (
@@ -71,14 +157,76 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
                 ))}
               </select>
             )}
-            <button className="btn-glass btn-primary" onClick={handlePrint} id="print-qbr-btn">
-              <Printer size={15} /> Print / Export PDF
+            <button className="btn-glass" style={{ whiteSpace: 'nowrap' }} onClick={() => setShowEmailPanel((v) => !v)} id="qbr-email-toggle-btn">
+              <Mail size={15} /> Email &amp; Schedule
             </button>
-            <button className="btn-glass btn-icon" onClick={onClose} id="close-qbr-btn">
-              <X size={18} />
+            <button className="btn-glass btn-primary" style={{ whiteSpace: 'nowrap' }} onClick={handleDownloadPdf} disabled={downloadingPdf} id="download-qbr-pdf-btn">
+              <Download size={15} /> {downloadingPdf ? 'Rendering PDF...' : 'Download Branded PDF'}
+            </button>
+            <button className="btn-glass" style={{ whiteSpace: 'nowrap' }} onClick={handlePrint} id="print-qbr-btn">
+              <Printer size={15} /> Print
             </button>
           </div>
+          <button className="btn-glass btn-icon" style={{ flexShrink: 0 }} onClick={onClose} id="close-qbr-btn" aria-label="Close QBR modal">
+            <X size={18} />
+          </button>
         </div>
+
+        {showEmailPanel && (
+          <div className="no-print" style={{ padding: '1rem 2rem', borderBottom: '1px solid var(--glass-border)', background: 'rgba(15, 23, 42, 0.35)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+            <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', alignItems: 'end' }}>
+              <div style={{ flex: 2, minWidth: '220px' }}>
+                <label className="form-label">Recipient Email(s) (comma-separated)</label>
+                <input
+                  type="text"
+                  className="glass-input"
+                  placeholder="cto@client.com, account-mgr@msp.com"
+                  value={recipientsCsv}
+                  onChange={(e) => setRecipientsCsv(e.target.value)}
+                />
+              </div>
+              <div style={{ minWidth: '130px' }}>
+                <label className="form-label">Schedule Cadence</label>
+                <select className="glass-select" value={frequency} onChange={(e) => setFrequency(e.target.value as any)}>
+                  <option value="weekly">Weekly</option>
+                  <option value="monthly">Monthly</option>
+                  <option value="quarterly">Quarterly</option>
+                </select>
+              </div>
+              <button type="button" className="btn-glass" disabled={sendingEmail || !recipientsCsv.trim()} onClick={handleSendEmailNow}>
+                <Mail size={14} /> {sendingEmail ? 'Sending...' : 'Email Now'}
+              </button>
+              <button type="button" className="btn-glass btn-primary" disabled={savingSchedule || !recipientsCsv.trim()} onClick={handleCreateSchedule}>
+                {savingSchedule ? 'Saving...' : 'Save Schedule'}
+              </button>
+            </div>
+            {qbrNotice && (
+              <div style={{ fontSize: '0.78rem', color: qbrNotice.startsWith('✓') ? '#34d399' : '#fca5a5' }}>
+                {qbrNotice}
+              </div>
+            )}
+            {schedules.length > 0 && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
+                {schedules.map((sch) => (
+                  <span key={sch.id} className="status-pill" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.72rem', background: 'rgba(56,189,248,0.12)', border: '1px solid rgba(56,189,248,0.3)', color: '#38bdf8' }}>
+                    <strong>{String(sch.frequency).toUpperCase()}</strong> • {sch.tenant_name || 'All Clients'} → {sch.recipients_csv}
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await deleteQbrSchedule(sch.id);
+                        setSchedules((prev) => prev.filter((x) => x.id !== sch.id));
+                      }}
+                      style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer', padding: 0, display: 'inline-flex' }}
+                      title="Delete schedule"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="modal-body" style={{ padding: '2rem' }}>
           {loading ? (

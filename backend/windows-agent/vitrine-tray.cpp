@@ -16,6 +16,13 @@ using namespace vitrine;
 #define ID_INFO_COPY 3103
 #define ID_REBOOT_NOW 3201
 #define ID_REBOOT_SNOOZE 3202
+#define ID_BANNER_OPEN_URL 3210
+#define ID_BANNER_ACK 3211
+#define ID_BANNER_DISMISS 3212
+#define ID_BANNER_SNOOZE_COMBO 3213
+#define ID_BANNER_SNOOZE_BTN 3214
+#define ID_BANNER_REBOOT_NOW 3215
+#define ID_BANNER_TIMER 1005
 
 enum class AgentConnState {
   Online,
@@ -777,11 +784,14 @@ static void openThemedInfoModal(
   SetWindowPos(hDlg, HWND_TOPMOST, (sw - (rc.right - rc.left)) / 2, (sh - (rc.bottom - rc.top)) / 2, 0, 0, SWP_NOSIZE);
   ShowWindow(hDlg, SW_SHOW);
   SetForegroundWindow(hDlg);
+  if (state.hOk) SetFocus(state.hOk);
 
   MSG m{};
   while (!state.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
-    TranslateMessage(&m);
-    DispatchMessageW(&m);
+    if (!IsDialogMessageW(hDlg, &m)) {
+      TranslateMessage(&m);
+      DispatchMessageW(&m);
+    }
   }
   if (state.hTitleFont) DeleteObject(state.hTitleFont);
   if (state.hBodyFont) DeleteObject(state.hBodyFont);
@@ -838,6 +848,392 @@ static void handleMenuSelection(size_t idx) {
   }
 }
 
+static void reportBannerAckToServer(
+    const std::string& noticeId,
+    const std::string& bannerType,
+    const std::string& action,
+    int snoozeMinutes) {
+  if (!g_tray) return;
+  std::wstring selfDir = getSelfDir();
+  std::string userName = wideToUtf8(getEnvVar(L"USERNAME"));
+  if (userName.empty()) userName = "Desktop User";
+  std::string body = "{\"noticeId\":\"" + jsonEscape(noticeId) + "\",\"bannerType\":\"" + jsonEscape(bannerType) +
+      "\",\"action\":\"" + jsonEscape(action) + "\",\"snoozeMinutes\":" + fmtInt(snoozeMinutes) +
+      ",\"acknowledgedBy\":\"" + jsonEscape(userName) + "\"}";
+
+  JsonVal id;
+  if (parseJson(readTextFile(joinPath(selfDir, L"agent-identity.json")), id)) {
+    std::string tok = id.getStr("agentToken");
+    if (tok.empty()) tok = id.getStr("agentAuthToken");
+    std::string srv = id.getStr("vitrineServerUrl");
+    while (!srv.empty() && srv.back() == '/') srv.pop_back();
+    if (!tok.empty() && !srv.empty()) {
+      HttpResponse r = httpRequest(srv + "/api/agent/banner-ack", "POST", body,
+          {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", tok}}, g_tray->allowSelfSigned, 8000);
+      if (r.statusCode >= 200 && r.statusCode < 300) return;
+    }
+  }
+
+  std::wstring trayDir = getTrayDataDir(selfDir);
+  std::wstring tmpPath = joinPath(trayDir, L"banner-ack-outbox.json.tmp");
+  std::wstring outPath = joinPath(trayDir, L"banner-ack-outbox.json");
+  writeTextFile(tmpPath, body);
+  MoveFileExW(tmpPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+struct InteractiveBannerState {
+  HWND hHeader = nullptr;
+  HWND hHeading = nullptr;
+  HWND hBody = nullptr;
+  HWND hCountdown = nullptr;
+  HWND hOpenUrl = nullptr;
+  HWND hAck = nullptr;
+  HWND hDismiss = nullptr;
+  HWND hCombo = nullptr;
+  HWND hSnoozeBtn = nullptr;
+  HWND hRebootNow = nullptr;
+  HFONT hTitleFont = nullptr;
+  HFONT hBodyFont = nullptr;
+  HFONT hSubFont = nullptr;
+  HBRUSH hBgBrush = nullptr;
+  HBRUSH hSurfaceBrush = nullptr;
+  WinThemePalette pal{};
+  COLORREF accentRgb = RGB(56, 189, 248);
+  bool isDark = false;
+  bool isReboot = false;
+  bool done = false;
+  int remainingSec = 0;
+  std::string openUrl;
+  std::string chosenAction = "dismiss";
+  int chosenSnoozeMin = 0;
+  std::vector<int> snoozeOptions;
+};
+
+static COLORREF parseHexRgb(const std::string& hex, COLORREF fallbackRgb) {
+  if (hex.size() != 7 || hex[0] != '#') return fallbackRgb;
+  char* endp = nullptr;
+  unsigned long val = strtoul(hex.c_str() + 1, &endp, 16);
+  if (!endp || *endp != '\0') return fallbackRgb;
+  return RGB((val >> 16) & 0xff, (val >> 8) & 0xff, val & 0xff);
+}
+
+static LRESULT CALLBACK interactiveBannerProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* st = reinterpret_cast<InteractiveBannerState*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_CREATE: {
+      auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+      SetWindowLongPtrW(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+      return 0;
+    }
+    case WM_ERASEBKGND: {
+      if (st && st->hBgBrush) {
+        RECT rc{};
+        GetClientRect(hWnd, &rc);
+        FillRect(reinterpret_cast<HDC>(wp), &rc, st->hBgBrush);
+        return 1;
+      }
+      break;
+    }
+    case WM_PAINT: {
+      if (st) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hWnd, &ps);
+        RECT rc{};
+        GetClientRect(hWnd, &rc);
+        RECT accentBar{0, 0, rc.right, 5};
+        HBRUSH aBr = CreateSolidBrush(st->accentRgb);
+        FillRect(hdc, &accentBar, aBr);
+        DeleteObject(aBr);
+        RECT card{16, 62, rc.right - 16, rc.bottom - 88};
+        HBRUSH sBr = CreateSolidBrush(st->pal.surface);
+        HPEN pen = CreatePen(PS_SOLID, 1, st->pal.border);
+        HGDIOBJ oldBr = SelectObject(hdc, sBr);
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        RoundRect(hdc, card.left, card.top, card.right, card.bottom, 8, 8);
+        SelectObject(hdc, oldBr);
+        SelectObject(hdc, oldPen);
+        DeleteObject(sBr);
+        DeleteObject(pen);
+        EndPaint(hWnd, &ps);
+        return 0;
+      }
+      break;
+    }
+    case WM_CTLCOLORSTATIC: {
+      if (st) {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        HWND ctl = reinterpret_cast<HWND>(lp);
+        if (ctl == st->hBody && st->hSurfaceBrush) {
+          SetBkMode(hdc, OPAQUE);
+          SetBkColor(hdc, st->pal.surface);
+          SetTextColor(hdc, st->pal.text);
+          return reinterpret_cast<LRESULT>(st->hSurfaceBrush);
+        }
+        SetBkMode(hdc, OPAQUE);
+        SetBkColor(hdc, st->pal.bg);
+        SetTextColor(hdc, (ctl == st->hCountdown || ctl == st->hHeader) ? st->accentRgb : st->pal.text);
+        return reinterpret_cast<LRESULT>(st->hBgBrush);
+      }
+      break;
+    }
+    case WM_DRAWITEM: {
+      if (st) {
+        auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+        if (dis && dis->CtlType == ODT_BUTTON) {
+          bool primary = (dis->CtlID == ID_BANNER_ACK || dis->CtlID == ID_BANNER_OPEN_URL);
+          bool danger = (dis->CtlID == ID_BANNER_REBOOT_NOW);
+          drawThemedButton(dis, st->pal, primary, danger);
+          return TRUE;
+        }
+      }
+      break;
+    }
+    case WM_TIMER: {
+      if (st && wp == ID_BANNER_TIMER && st->remainingSec > 0) {
+        st->remainingSec--;
+        if (st->hCountdown) {
+          std::string lbl = "Scheduled countdown: " + fmtInt(st->remainingSec / 60) + "m " + fmtInt(st->remainingSec % 60) + "s";
+          SetWindowTextW(st->hCountdown, utf8ToWide(lbl).c_str());
+        }
+        if (st->remainingSec <= 0) {
+          KillTimer(hWnd, ID_BANNER_TIMER);
+          if (st->isReboot) {
+            st->chosenAction = "reboot_now";
+            st->done = true;
+            DestroyWindow(hWnd);
+          }
+        }
+        return 0;
+      }
+      break;
+    }
+    case WM_COMMAND: {
+      WORD cmdId = LOWORD(wp);
+      if (!st) break;
+      if (cmdId == ID_BANNER_OPEN_URL && !st->openUrl.empty()) {
+        ShellExecuteW(nullptr, L"open", utf8ToWide(st->openUrl).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        st->chosenAction = "open_url";
+        return 0;
+      } else if (cmdId == ID_BANNER_ACK) {
+        st->chosenAction = "acknowledge";
+        st->done = true;
+        DestroyWindow(hWnd);
+      } else if (cmdId == ID_BANNER_DISMISS) {
+        st->chosenAction = "dismiss";
+        st->done = true;
+        DestroyWindow(hWnd);
+      } else if (cmdId == ID_BANNER_SNOOZE_BTN) {
+        int idx = st->hCombo ? static_cast<int>(SendMessageW(st->hCombo, CB_GETCURSEL, 0, 0)) : 0;
+        if (idx >= 0 && static_cast<size_t>(idx) < st->snoozeOptions.size()) {
+          st->chosenSnoozeMin = st->snoozeOptions[idx];
+        } else {
+          st->chosenSnoozeMin = 60;
+        }
+        st->chosenAction = "snooze";
+        st->done = true;
+        DestroyWindow(hWnd);
+      } else if (cmdId == ID_BANNER_REBOOT_NOW) {
+        st->chosenAction = "reboot_now";
+        st->done = true;
+        DestroyWindow(hWnd);
+      }
+      return 0;
+    }
+    case WM_CLOSE:
+      if (st) {
+        st->chosenAction = "dismiss";
+        st->done = true;
+      }
+      DestroyWindow(hWnd);
+      return 0;
+  }
+  return DefWindowProcW(hWnd, msg, wp, lp);
+}
+
+static void openInteractiveBannerModal(const JsonVal& p, const std::string& ttype) {
+  if (!g_tray || g_tray->modalOpen) return;
+  g_tray->modalOpen = true;
+
+  static bool bannerReg = false;
+  if (!bannerReg) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = interactiveBannerProc;
+    wc.hInstance = g_tray->hInst;
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = L"VitrineInteractiveBannerWnd";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassW(&wc);
+    bannerReg = true;
+  }
+
+  std::string noticeId = p.getStr("noticeId", "notice");
+  bool isReboot = (ttype == "reboot_prompt" || p.getStr("bannerType") == "reboot_prompt");
+  std::string bannerType = isReboot ? "reboot_prompt" : "notice";
+  std::string hdrLabel = p.getStr("headerLabel", g_tray->brandName + " IT Support");
+  std::string heading = p.getStr("title", isReboot ? "System Restart Required" : "IT Maintenance Notice");
+  std::string bodyRaw = p.getStr("message");
+  if (bodyRaw.empty()) bodyRaw = p.getStr("body", "Important IT support notification.");
+  std::string openUrlLabel = p.getStr("openUrlLabel", "Open Details");
+  std::string openUrlTarget = p.getStr("openUrlTarget");
+  bool allowAck = p.getBool("allowAcknowledge", true);
+  bool allowDismiss = p.getBool("allowDismiss", true);
+  bool allowSnooze = p.getBool("allowSnooze", true);
+  bool allowRebootNow = p.getBool("allowRebootNow", true);
+  int countdownSec = static_cast<int>(p.getInt("countdownSec", isReboot ? 300 : 0));
+
+  std::vector<int> snoozeMins;
+  if (const JsonVal* arr = p.get("snoozeIntervalsMin"); arr && arr->type == JsonVal::J_ARR) {
+    for (const auto& el : arr->arrVal) {
+      int m = static_cast<int>(el.numVal);
+      if (m >= 5 && m <= 1440) snoozeMins.push_back(m);
+    }
+  }
+  if (snoozeMins.empty()) {
+    snoozeMins = {15, 30, 60, 120, 240};
+  }
+
+  std::string winBody;
+  int lines = 1;
+  for (size_t i = 0; i < bodyRaw.size(); i++) {
+    if (bodyRaw[i] == '\n') {
+      if (i == 0 || bodyRaw[i - 1] != '\r') winBody += "\r\n";
+      else winBody.push_back('\n');
+      lines++;
+    } else {
+      winBody.push_back(bodyRaw[i]);
+    }
+  }
+  int bodyH = std::max(88, std::min(220, lines * 20 + 24));
+  int winW = 520;
+  int winH = bodyH + 205;
+
+  InteractiveBannerState state;
+  state.isReboot = isReboot;
+  state.remainingSec = countdownSec;
+  state.openUrl = openUrlTarget;
+  state.snoozeOptions = snoozeMins;
+  state.accentRgb = parseHexRgb(p.getStr("accentColor"), isReboot ? RGB(239, 68, 68) : RGB(56, 189, 248));
+  refreshThemePalette(state.isDark, state.pal, state.hBgBrush, &state.hSurfaceBrush, true);
+
+  std::string cap = g_tray->brandName + " - " + hdrLabel;
+  HWND hDlg = CreateWindowExW(
+      WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+      L"VitrineInteractiveBannerWnd",
+      utf8ToWide(cap).c_str(),
+      WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+      CW_USEDEFAULT, CW_USEDEFAULT, winW, winH,
+      nullptr, nullptr, g_tray->hInst, &state);
+  if (!hDlg) {
+    if (state.hBgBrush) DeleteObject(state.hBgBrush);
+    if (state.hSurfaceBrush) DeleteObject(state.hSurfaceBrush);
+    g_tray->modalOpen = false;
+    return;
+  }
+  applyWindowTitleBarTheme(hDlg, state.isDark);
+  RECT clientRc{};
+  GetClientRect(hDlg, &clientRc);
+  int cw = clientRc.right - clientRc.left;
+  int ch = clientRc.bottom - clientRc.top;
+
+  state.hSubFont = createUiFont(-12, FW_SEMIBOLD);
+  state.hTitleFont = createUiFont(-17, FW_BOLD);
+  state.hBodyFont = createUiFont(0, FW_NORMAL);
+
+  state.hHeader = CreateWindowW(L"STATIC", utf8ToWide(hdrLabel).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+      16, 12, cw - 32, 18, hDlg, nullptr, g_tray->hInst, nullptr);
+  state.hHeading = CreateWindowW(L"STATIC", utf8ToWide(heading).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+      16, 32, cw - 32, 24, hDlg, nullptr, g_tray->hInst, nullptr);
+  state.hBody = CreateWindowW(L"STATIC", utf8ToWide(winBody).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+      28, 72, cw - 56, ch - 172, hDlg, reinterpret_cast<HMENU>(ID_INFO_BODY), g_tray->hInst, nullptr);
+
+  if (countdownSec > 0) {
+    std::string initTimer = "Scheduled countdown: " + fmtInt(countdownSec / 60) + "m " + fmtInt(countdownSec % 60) + "s";
+    state.hCountdown = CreateWindowW(L"STATIC", utf8ToWide(initTimer).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+        16, ch - 80, 220, 18, hDlg, nullptr, g_tray->hInst, nullptr);
+    SetTimer(hDlg, ID_BANNER_TIMER, 1000, nullptr);
+  }
+
+  int bx = 16;
+  int rowY = ch - 46;
+  if (!openUrlTarget.empty() && (openUrlTarget.rfind("http://", 0) == 0 || openUrlTarget.rfind("https://", 0) == 0)) {
+    state.hOpenUrl = CreateWindowW(L"BUTTON", utf8ToWide(openUrlLabel).c_str(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, bx, rowY, 102, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_OPEN_URL), g_tray->hInst, nullptr);
+    bx += 108;
+  }
+  if (allowSnooze) {
+    state.hCombo = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        bx, rowY + 3, 90, 140, hDlg, reinterpret_cast<HMENU>(ID_BANNER_SNOOZE_COMBO), g_tray->hInst, nullptr);
+    for (int m : snoozeMins) {
+      std::string lbl = (m >= 60 && m % 60 == 0) ? (fmtInt(m / 60) + " hr") : (fmtInt(m) + " min");
+      SendMessageW(state.hCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(utf8ToWide(lbl).c_str()));
+    }
+    SendMessageW(state.hCombo, CB_SETCURSEL, 0, 0);
+    bx += 96;
+    state.hSnoozeBtn = CreateWindowW(L"BUTTON", L"Snooze", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        bx, rowY, 74, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_SNOOZE_BTN), g_tray->hInst, nullptr);
+    bx += 80;
+  }
+  int rx = cw - 16;
+  if (isReboot && allowRebootNow) {
+    rx -= 106;
+    state.hRebootNow = CreateWindowW(L"BUTTON", L"Reboot Now", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        rx, rowY, 106, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_REBOOT_NOW), g_tray->hInst, nullptr);
+    rx -= 8;
+  }
+  if (allowAck) {
+    rx -= 96;
+    state.hAck = CreateWindowW(L"BUTTON", L"Acknowledge", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
+        rx, rowY, 96, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_ACK), g_tray->hInst, nullptr);
+    rx -= 8;
+  }
+  if (allowDismiss) {
+    rx -= 74;
+    state.hDismiss = CreateWindowW(L"BUTTON", L"Dismiss", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        rx, rowY, 74, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_DISMISS), g_tray->hInst, nullptr);
+  }
+
+  SendMessageW(state.hHeader, WM_SETFONT, reinterpret_cast<WPARAM>(state.hSubFont), TRUE);
+  SendMessageW(state.hHeading, WM_SETFONT, reinterpret_cast<WPARAM>(state.hTitleFont), TRUE);
+  SendMessageW(state.hBody, WM_SETFONT, reinterpret_cast<WPARAM>(state.hBodyFont), TRUE);
+  if (state.hCountdown) SendMessageW(state.hCountdown, WM_SETFONT, reinterpret_cast<WPARAM>(state.hSubFont), TRUE);
+  if (state.hOpenUrl) SendMessageW(state.hOpenUrl, WM_SETFONT, reinterpret_cast<WPARAM>(state.hBodyFont), TRUE);
+  if (state.hCombo) SendMessageW(state.hCombo, WM_SETFONT, reinterpret_cast<WPARAM>(state.hBodyFont), TRUE);
+  if (state.hSnoozeBtn) SendMessageW(state.hSnoozeBtn, WM_SETFONT, reinterpret_cast<WPARAM>(state.hBodyFont), TRUE);
+  if (state.hRebootNow) SendMessageW(state.hRebootNow, WM_SETFONT, reinterpret_cast<WPARAM>(state.hBodyFont), TRUE);
+  if (state.hAck) SendMessageW(state.hAck, WM_SETFONT, reinterpret_cast<WPARAM>(state.hBodyFont), TRUE);
+  if (state.hDismiss) SendMessageW(state.hDismiss, WM_SETFONT, reinterpret_cast<WPARAM>(state.hBodyFont), TRUE);
+
+  RECT rc{};
+  GetWindowRect(hDlg, &rc);
+  int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+  SetWindowPos(hDlg, HWND_TOPMOST, (sw - (rc.right - rc.left)) / 2, (sh - (rc.bottom - rc.top)) / 2, 0, 0, SWP_NOSIZE);
+  ShowWindow(hDlg, SW_SHOW);
+  SetForegroundWindow(hDlg);
+  if (state.hAck) SetFocus(state.hAck);
+  else if (state.hDismiss) SetFocus(state.hDismiss);
+
+  MSG m{};
+  while (!state.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+    if (!IsDialogMessageW(hDlg, &m)) {
+      TranslateMessage(&m);
+      DispatchMessageW(&m);
+    }
+  }
+  if (state.hTitleFont) DeleteObject(state.hTitleFont);
+  if (state.hBodyFont) DeleteObject(state.hBodyFont);
+  if (state.hSubFont) DeleteObject(state.hSubFont);
+  if (state.hBgBrush) DeleteObject(state.hBgBrush);
+  if (state.hSurfaceBrush) DeleteObject(state.hSurfaceBrush);
+  g_tray->modalOpen = false;
+
+  reportBannerAckToServer(noticeId, bannerType, state.chosenAction, state.chosenSnoozeMin);
+  if (isReboot && state.chosenAction == "reboot_now") {
+    runProcessCapture(L"shutdown.exe /r /t 5 /c \"Restart approved via IT Support prompt\"", false);
+  } else if (state.chosenAction == "snooze") {
+    showBalloon(g_tray->brandName, "Notice snoozed for " + fmtInt(state.chosenSnoozeMin) + " minutes.");
+  }
+}
+
 static void processTrayInboxFile(const std::wstring& filePath) {
   std::string raw = readTextFile(filePath);
   DeleteFileW(filePath.c_str());
@@ -861,13 +1257,8 @@ static void processTrayInboxFile(const std::wstring& filePath) {
 
   std::string title = p.getStr("title", "IT Support");
   std::string msg = p.getStr("message", "IT Support Notification");
-  if (ttype == "reboot_prompt") {
-    openThemedInfoModal(
-        (g_tray ? g_tray->brandName : "Vitrine RMM") + " - System Restart",
-        title.empty() ? "System Restart Required" : title,
-        msg.empty() ? "Your IT administrator scheduled an important restart to complete updates." : msg,
-        "",
-        true);
+  if (ttype == "show_notice" || ttype == "reboot_prompt") {
+    openInteractiveBannerModal(p, ttype);
     return;
   }
   showBalloon(title, msg);

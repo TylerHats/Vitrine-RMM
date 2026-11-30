@@ -1112,7 +1112,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
       {/* NinjaRMM-Style Primary Filter Bar + "+ More Filters" Popover */}
       <div className="glass-card" style={{ padding: '1rem 1.15rem', display: 'flex', flexDirection: 'column', gap: '0.85rem', zIndex: 20 }}>
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(190px, 1.4fr) repeat(4, minmax(135px, 1fr)) auto', gap: '0.65rem', alignItems: 'end' }}>
+        <div className="devices-filter-grid">
           <div>
             <label className="form-label" style={{ fontSize: '0.7rem', marginBottom: '0.25rem' }}>Search Devices</label>
             <div style={{ position: 'relative' }}>

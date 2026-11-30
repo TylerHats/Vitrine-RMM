@@ -1592,7 +1592,7 @@ export class MeshCentralBridge {
       serverUrl: this.connectedServerUrl,
       lastError: this.lastConnectionError,
       engine: 'MeshCentral 2 Micro-Agent Relay + Vitrine Companion',
-      version: '2.8.0',
+      version: '3.0.0',
       activeTunnels,
       federatedServers
     };
@@ -1730,7 +1730,19 @@ export class MeshCentralBridge {
     const osType: 'windows' | 'linux' | 'macos' =
       dev.os_type === 'linux' || dev.os_type === 'macos' ? dev.os_type : 'windows';
     const runAs = options?.runAs === 'user' ? 'user' : 'system';
-    const shell = options?.shell || (osType === 'macos' ? 'zsh' : osType === 'linux' ? 'bash' : 'powershell');
+    const rawShell = String(options?.shell || '').toLowerCase();
+    const isBatch = rawShell === 'batch' || rawShell === 'bat' || rawShell === 'cmd';
+    if (isBatch && osType !== 'windows') {
+      return {
+        live: true,
+        exitCode: 1,
+        output: `Batch (.bat/.cmd) scripts are only supported on Windows endpoints (target OS: ${osType}).`
+      };
+    }
+    const shell =
+      isBatch
+        ? 'batch'
+        : rawShell || (osType === 'macos' ? 'zsh' : osType === 'linux' ? 'bash' : 'powershell');
     const meshNodeId = dev.mesh_node_id || dev.id;
     const timeoutMs = options?.timeoutMs || 12000;
 
@@ -1757,7 +1769,7 @@ export class MeshCentralBridge {
         /^VITRINE_PARAM_[A-Z0-9_]{1,64}$/.test(k)
       );
       if (validEnvEntries.length > 0) {
-        if (osType === 'windows' && shell === 'cmd') {
+        if (osType === 'windows' && shell === 'batch') {
           const cmdEnv = validEnvEntries
             .map(([k, v]) => `set "${k}=${String(v).replace(/[\r\n\0"]/g, '')}"`)
             .join(' & ');
@@ -1776,7 +1788,19 @@ export class MeshCentralBridge {
       }
     }
 
-    // 1. Live MeshCentral 2 `/control.ashx` (`runcommands` serialized per-node via `enqueueNodeCommand` so MeshAgent never rejects concurrent commands)
+    // 1. Primary Native Transport: Persistent Vitrine Agent WebSocket Hub (WSS direct RPC without MeshCentral dependency)
+    if (agentSocketHub.isConnected(dev.id)) {
+      const wsRes = await agentSocketHub.executeRpcCommand(dev.id, {
+        command: `${envPrefix}${execCommand}`,
+        shell,
+        timeoutMs
+      });
+      if (wsRes !== null) {
+        return wsRes;
+      }
+    }
+
+    // 1b. Legacy Fallback: MeshCentral 2 `/control.ashx` (`runcommands` serialized per-node via `enqueueNodeCommand`)
     const isGenuineMeshNode = !meshNodeId.startsWith('node//dev-') || this.nodeServerMap.has(meshNodeId);
     const sock = isGenuineMeshNode ? this.getOpenSocketForNode(meshNodeId) : null;
     if (sock && sock.readyState === WebSocket.OPEN && dev.mesh_node_id && isGenuineMeshNode) {
@@ -1786,12 +1810,19 @@ export class MeshCentralBridge {
           if (!activeSock || activeSock.readyState !== WebSocket.OPEN) return null;
 
           const responseId = `cmd-${crypto.randomUUID()}`;
-          const cmdType = osType === 'windows' ? (shell === 'cmd' ? 1 : 2) : 3;
+          let cmdType = osType === 'windows' ? (shell === 'batch' ? 1 : 2) : 3;
           let sentinelCommand = '';
 
           if (osType === 'windows' && cmdType === 1) {
-            const cleanCmd = execCommand.includes('\n') ? execCommand.replace(/\r?\n/g, ' & ') : execCommand;
-            sentinelCommand = `@echo off & ${envPrefix}${cleanCmd} & call echo __VITRINE_RC:%%ERRORLEVEL%%:${responseId}`;
+            if (/[\r\n]/.test(execCommand)) {
+              const batContent = `${envPrefix ? `${envPrefix.replace(/ & /g, '\r\n')}\r\n` : ''}${execCommand.replace(/\r?\n/g, '\r\n')}`;
+              const batB64 = Buffer.from(batContent, 'utf8').toString('base64');
+              // Use PS runner via cmdType 2 when multi-line batch needs temp .bat file on disk
+              cmdType = 2;
+              sentinelCommand = `$__vBat = Join-Path $env:TEMP ('vitrine-run-' + [guid]::NewGuid().ToString('N') + '.bat'); $__vRc = 0; try { [IO.File]::WriteAllBytes($__vBat, [Convert]::FromBase64String('${batB64}')); & cmd.exe /d /c $__vBat; $__vRc = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 } } catch { $__vRc = 1; [Console]::Error.WriteLine($_.Exception.Message) } finally { if (Test-Path -LiteralPath $__vBat) { Remove-Item -LiteralPath $__vBat -Force -ErrorAction SilentlyContinue } }; Write-Output ('__VITRINE_RC:' + $__vRc + ':${responseId}')`;
+            } else {
+              sentinelCommand = `@echo off & ${envPrefix}${execCommand} & call echo __VITRINE_RC:%%ERRORLEVEL%%:${responseId}`;
+            }
           } else if (osType === 'windows') {
             // MeshCentral Windows PowerShell runcommands spawns `powershell.exe -command -` on stdin
             // without closing stdin until `exit`; multi-line blocks hang stdin, and `"$__vRc:${id}"` parses
@@ -1859,18 +1890,6 @@ export class MeshCentralBridge {
 
       if (liveRes !== null) {
         return { live: true, exitCode: liveRes.exitCode, output: liveRes.output };
-      }
-    }
-
-    // 1b. Persistent Vitrine Agent WebSocket Hub (WSS direct RPC without MeshCentral dependency)
-    if (agentSocketHub.isConnected(dev.id)) {
-      const wsRes = await agentSocketHub.executeRpcCommand(dev.id, {
-        command: `${envPrefix}${execCommand}`,
-        shell,
-        timeoutMs
-      });
-      if (wsRes !== null) {
-        return wsRes;
       }
     }
 
@@ -5451,3 +5470,9 @@ export function applyLocalMeshCentralConfig(options: {
 }
 
 export const meshBridge = new MeshCentralBridge();
+
+export const executeOnDevice = (
+  deviceId: string,
+  command: string,
+  options?: Parameters<MeshCentralBridge['executeCommandOnNode']>[2]
+) => meshBridge.executeCommandOnNode(deviceId, command, options);

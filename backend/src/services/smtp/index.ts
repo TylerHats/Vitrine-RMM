@@ -22,6 +22,7 @@ export interface EmailPayload {
   bodyContent: string;
   severity?: 'Info' | 'Warning' | 'Critical';
   targetDevice?: string;
+  attachments?: Array<{ filename: string; content: Buffer; contentType?: string }>;
 }
 
 export function escapeHtml(input?: string | null): string {
@@ -292,6 +293,7 @@ export async function sendAlertEmail(
       subject: cleanSubject,
       text: plainText,
       html,
+      attachments: payload.attachments,
       headers: {
         'X-Mailer': `Vitrine-RMM-Engine/${APP_VERSION}`,
         'X-Auto-Response-Suppress': 'OOF, AutoReply',
@@ -311,6 +313,18 @@ export async function sendAlertEmail(
   }
 }
 
+export function parseRecipientList(raw?: string | string[] | null): string[] {
+  const parts = Array.isArray(raw) ? raw : String(raw || '').split(/[,;\n]+/);
+  const unique = new Set<string>();
+  for (const part of parts) {
+    const check = validateRecipientEmail(String(part || '').trim());
+    if (check.valid && check.cleaned) {
+      unique.add(check.cleaned);
+    }
+  }
+  return Array.from(unique);
+}
+
 export async function sendAlertEmailUsingStoredSettings(payload: {
   subject: string;
   headline?: string;
@@ -318,46 +332,129 @@ export async function sendAlertEmailUsingStoredSettings(payload: {
   severity?: 'Info' | 'Warning' | 'Critical';
   targetDevice?: string;
   toOverride?: string;
-}): Promise<{ dispatched: boolean; error?: string }> {
+  explicitRecipients?: string[];
+  attachments?: Array<{ filename: string; content: Buffer; contentType?: string }>;
+}): Promise<{ dispatched: boolean; sentCount?: number; error?: string }> {
   try {
     const settings = db.prepare('SELECT * FROM settings WHERE id = 1').get() as any;
     const decryptedPass = decryptVaultSecret(settings?.smtp_pass);
-    // Only skip if smtp_host is empty OR still sitting at initial unauthenticated seed default (`smtp.mailgun.org` with blank user & pass)
     const isUnconfiguredSeed =
       settings?.smtp_host === 'smtp.mailgun.org' && !settings?.smtp_user && !decryptedPass;
     if (!settings || !settings.smtp_host || isUnconfiguredSeed) {
       return { dispatched: false, error: 'SMTP server not configured' };
     }
-    const adminRow = db
-      .prepare("SELECT email FROM users WHERE role IN ('msp_super_admin', 'super_admin', 'admin') ORDER BY created_at ASC LIMIT 1")
-      .get() as { email?: string } | undefined;
-    const recipient = payload.toOverride || adminRow?.email || settings.letsencrypt_email || settings.smtp_user;
-    if (!recipient || !recipient.includes('@')) {
-      return { dispatched: false, error: 'No recipient email configured' };
+
+    const explicitList = parseRecipientList(payload.explicitRecipients || []);
+    let targets: string[] = [];
+    if (payload.toOverride) {
+      targets = parseRecipientList(payload.toOverride);
+    } else if (explicitList.length > 0) {
+      targets = explicitList;
+    } else {
+      const adminRow = db
+        .prepare("SELECT email FROM users WHERE role IN ('msp_super_admin', 'super_admin', 'admin') ORDER BY created_at ASC LIMIT 1")
+        .get() as { email?: string } | undefined;
+      const fallback = adminRow?.email || settings.letsencrypt_email || settings.smtp_user;
+      targets = parseRecipientList(fallback);
+    }
+
+    if (targets.length === 0) {
+      return { dispatched: false, error: 'No valid recipient email configured' };
     }
 
     const smtpPort = Number(settings.smtp_port || 587);
-    const res = await sendAlertEmail(
-      {
-        host: settings.smtp_host,
-        port: smtpPort,
-        user: settings.smtp_user || undefined,
-        pass: decryptedPass || undefined,
-        from: settings.smtp_from || 'alerts@vitrine.local',
-        secure: smtpPort === 465,
-        tls: Boolean(settings.smtp_tls ?? 1)
-      },
-      {
-        to: recipient,
+    const smtpConfig: SmtpConfig = {
+      host: settings.smtp_host,
+      port: smtpPort,
+      user: settings.smtp_user || undefined,
+      pass: decryptedPass || undefined,
+      from: settings.smtp_from || 'alerts@vitrine.local',
+      secure: smtpPort === 465,
+      tls: Boolean(settings.smtp_tls ?? 1)
+    };
+
+    let sentCount = 0;
+    let lastError: string | undefined;
+    for (const toAddr of targets) {
+      const res = await sendAlertEmail(smtpConfig, {
+        to: toAddr,
         subject: payload.subject,
         headline: payload.headline,
         bodyContent: payload.bodyContent,
         severity: payload.severity,
-        targetDevice: payload.targetDevice
-      }
-    );
-    return { dispatched: res.success, error: res.error };
+        targetDevice: payload.targetDevice,
+        attachments: payload.attachments
+      });
+      if (res.success) sentCount++;
+      else lastError = res.error;
+    }
+    return { dispatched: sentCount > 0, sentCount, error: sentCount > 0 ? undefined : lastError };
   } catch (e: any) {
     return { dispatched: false, error: e?.message };
+  }
+}
+
+export async function sendHealthDigestSummaryIfDue(force = false): Promise<{
+  sent: boolean;
+  recipients?: number;
+  reason?: string;
+}> {
+  try {
+    const settings = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as any;
+    if (!force && !settings.digest_enabled) {
+      return { sent: false, reason: 'Scheduled digest disabled' };
+    }
+
+    const schedule = String(settings.digest_schedule || 'daily').toLowerCase();
+    const minGapHours = schedule === 'weekly' ? 166 : 23;
+    if (!force && settings.digest_last_sent_at) {
+      const lastMs = Date.parse(settings.digest_last_sent_at);
+      if (!Number.isNaN(lastMs) && Date.now() - lastMs < minGapHours * 3600_000) {
+        return { sent: false, reason: 'Digest interval not elapsed yet' };
+      }
+    }
+
+    const recipients = parseRecipientList(settings.digest_recipients || settings.high_priority_email_recipients);
+    const fallbackAdmin = db
+      .prepare("SELECT email FROM users WHERE role IN ('msp_super_admin', 'super_admin', 'admin') ORDER BY created_at ASC LIMIT 1")
+      .get() as { email?: string } | undefined;
+    const targets = recipients.length > 0 ? recipients : parseRecipientList(fallbackAdmin?.email);
+    if (targets.length === 0) {
+      return { sent: false, reason: 'No digest recipients configured' };
+    }
+
+    const totalDevices = (db.prepare("SELECT COUNT(*) as c FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active'").get() as any)?.c || 0;
+    const offlineServers = db
+      .prepare("SELECT hostname FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active' AND status != 'online' AND LOWER(device_role) LIKE '%server%'")
+      .all() as Array<{ hostname: string }>;
+    const pendingReboots = (db.prepare("SELECT COUNT(*) as c FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active' AND pending_reboot = 1").get() as any)?.c || 0;
+    const openCritical = (db.prepare("SELECT COUNT(*) as c FROM alert_incidents WHERE status != 'resolved' AND LOWER(severity) = 'critical'").get() as any)?.c || 0;
+    const openAlerts = (db.prepare("SELECT COUNT(*) as c FROM alert_incidents WHERE status != 'resolved'").get() as any)?.c || 0;
+    const failedBackups = (db.prepare("SELECT COUNT(*) as c FROM device_backup_jobs WHERE LOWER(status) LIKE '%fail%' AND started_at >= datetime('now', '-24 hours')").get() as any)?.c || 0;
+
+    const summaryBody = [
+      `Fleet Summary (${schedule.toUpperCase()} Digest):`,
+      `- Active Managed Endpoints: ${totalDevices}`,
+      `- Offline Servers (${offlineServers.length}): ${offlineServers.slice(0, 8).map((s) => s.hostname).join(', ') || 'None'}`,
+      `- Open Critical Alerts: ${openCritical} (${openAlerts} total open incidents)`,
+      `- Endpoints Pending Reboot: ${pendingReboots}`,
+      `- Failed Backups (24h): ${failedBackups}`
+    ].join('\n');
+
+    const res = await sendAlertEmailUsingStoredSettings({
+      subject: `[Vitrine RMM] ${schedule === 'weekly' ? 'Weekly' : 'Daily'} Fleet Health Digest`,
+      headline: `Fleet Health Digest — ${new Date().toLocaleDateString()}`,
+      bodyContent: summaryBody,
+      severity: openCritical > 0 || offlineServers.length > 0 ? 'Warning' : 'Info',
+      explicitRecipients: targets
+    });
+
+    if (res.dispatched) {
+      db.prepare('UPDATE settings SET digest_last_sent_at = ? WHERE id = 1').run(new Date().toISOString());
+      return { sent: true, recipients: targets.length };
+    }
+    return { sent: false, reason: res.error };
+  } catch (err: any) {
+    return { sent: false, reason: err?.message };
   }
 }

@@ -3,6 +3,7 @@ import type { FastifyRequest } from 'fastify';
 import { db } from '../../db/index.js';
 import { decryptVaultSecret } from '../vault/index.js';
 import { processAgentCheckin, processAgentTaskResult } from './checkinProcessor.js';
+import { mediaHub } from '../media/mediaHub.js';
 
 interface ConnectedAgentSession {
   socket: any;
@@ -20,6 +21,14 @@ interface PendingRpcWaiter {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface ActivePtyWaiter {
+  ptyId: string;
+  deviceId: string;
+  onData: (chunk: string) => void;
+  onReady?: (protocol: string) => void;
+  onExit?: (reason?: string) => void;
+}
+
 function constantTimeEquals(a: string, b: string): boolean {
   if (!a || !b) return false;
   const bufA = Buffer.from(a, 'utf8');
@@ -31,6 +40,17 @@ function constantTimeEquals(a: string, b: string): boolean {
 class AgentSocketHub {
   private sessions = new Map<string, ConnectedAgentSession>();
   private pendingRpc = new Map<string, PendingRpcWaiter>();
+  private activePtys = new Map<string, ActivePtyWaiter>();
+
+  constructor() {
+    mediaHub.registerCommandSender((deviceId, payload) => this.sendMediaCommand(deviceId, payload));
+  }
+
+  public sendMediaCommand(deviceId: string, payload: Record<string, any>): boolean {
+    const sess = this.sessions.get(deviceId);
+    if (!sess || sess.socket.readyState !== 1) return false;
+    return this.sendJson(sess.socket, payload);
+  }
 
   public getConnectedCount(): number {
     return this.sessions.size;
@@ -235,8 +255,28 @@ class AgentSocketHub {
         session.lastPongAt = Date.now();
       });
 
-      socket.on('message', (raw: Buffer | string) => {
+      socket.on('message', (raw: Buffer | string, isBinary?: boolean) => {
         session.lastPongAt = Date.now();
+        const buf = Buffer.isBuffer(raw) ? raw : null;
+        if (
+          (isBinary || buf) &&
+          buf &&
+          buf.length >= 10 &&
+          buf[0] === 0x56 &&
+          buf[1] === 0x4d &&
+          buf[2] === 0x46 &&
+          buf[3] === 0x31
+        ) {
+          const sidLen = buf[4];
+          if (sidLen > 0 && 9 + sidLen < buf.length) {
+            const sessionId = buf.subarray(5, 5 + sidLen).toString('utf8');
+            const width = buf.readUInt16BE(5 + sidLen);
+            const height = buf.readUInt16BE(7 + sidLen);
+            const jpegBuf = buf.subarray(9 + sidLen);
+            mediaHub.handleAgentFrame(sessionId, width, height, jpegBuf);
+          }
+          return;
+        }
         let msg: any;
         try {
           msg = JSON.parse(typeof raw === 'string' ? raw : raw.toString('utf8'));
@@ -245,6 +285,31 @@ class AgentSocketHub {
         }
         if (!msg || typeof msg !== 'object') return;
         const msgType = String(msg.type || '');
+
+        if (msgType === 'media_frame') {
+          const sessionId = String(msg.sessionId || '').trim();
+          const jpegB64 = String(msg.jpegB64 || '');
+          if (sessionId && jpegB64) {
+            try {
+              const jpegBuf = Buffer.from(jpegB64, 'base64');
+              mediaHub.handleAgentFrame(
+                sessionId,
+                Number(msg.width || 1280),
+                Number(msg.height || 720),
+                jpegBuf
+              );
+            } catch {}
+          }
+          return;
+        }
+
+        if (msgType === 'media_status') {
+          const sessionId = String(msg.sessionId || '').trim();
+          if (sessionId) {
+            mediaHub.handleAgentStatus(sessionId, msg);
+          }
+          return;
+        }
 
         if (msgType === 'pong') {
           session.lastPongAt = Date.now();
@@ -321,6 +386,44 @@ class AgentSocketHub {
           return;
         }
 
+        if (msgType === 'pty_ready') {
+          const ptyId = String(msg.ptyId || '').trim();
+          const p = this.activePtys.get(ptyId);
+          if (p && p.deviceId === dev.id) {
+            p.onReady?.(String(msg.protocol || 'vitrine-native-pty'));
+          }
+          return;
+        }
+
+        if (msgType === 'pty_output') {
+          const ptyId = String(msg.ptyId || '').trim();
+          const p = this.activePtys.get(ptyId);
+          if (p && p.deviceId === dev.id) {
+            let text = '';
+            if (typeof msg.dataB64 === 'string' && msg.dataB64) {
+              try {
+                text = Buffer.from(msg.dataB64, 'base64').toString('utf8');
+              } catch {
+                text = String(msg.data || '');
+              }
+            } else {
+              text = String(msg.data || '');
+            }
+            if (text) p.onData(text);
+          }
+          return;
+        }
+
+        if (msgType === 'pty_exit') {
+          const ptyId = String(msg.ptyId || '').trim();
+          const p = this.activePtys.get(ptyId);
+          if (p && p.deviceId === dev.id) {
+            this.activePtys.delete(ptyId);
+            p.onExit?.(String(msg.reason || 'Remote shell exited'));
+          }
+          return;
+        }
+
         if (msgType === 'chat') {
           const text = String(msg.message || '').trim().slice(0, 2000);
           const sender = String(msg.sender || 'Desktop User').trim().slice(0, 64) || 'Desktop User';
@@ -338,8 +441,15 @@ class AgentSocketHub {
 
       const cleanup = () => {
         clearInterval(session.pingTimer);
+        for (const [ptyId, pw] of this.activePtys.entries()) {
+          if (pw.deviceId === dev.id) {
+            this.activePtys.delete(ptyId);
+            pw.onExit?.('Agent WebSocket disconnected');
+          }
+        }
         if (this.sessions.get(dev.id) === session) {
           this.sessions.delete(dev.id);
+          mediaHub.handleAgentDisconnect(dev.id);
           try {
             db.prepare('UPDATE devices SET ws_connected = 0 WHERE id = ?').run(dev.id);
           } catch {}
@@ -447,6 +557,76 @@ class AgentSocketHub {
         resolve(null);
       }
     });
+  }
+
+  public openPtySession(
+    deviceId: string,
+    opts: {
+      shell?: string;
+      runAs?: 'system' | 'user';
+      cols?: number;
+      rows?: number;
+      onData: (chunk: string) => void;
+      onReady?: (protocol: string) => void;
+      onExit?: (reason?: string) => void;
+    }
+  ): { ptyId: string; write: (data: string) => void; resize: (cols: number, rows: number) => void; close: () => void } | null {
+    const sess = this.sessions.get(deviceId);
+    if (!sess || sess.socket.readyState !== 1) return null;
+
+    const ptyId = `pty-${crypto.randomUUID().slice(0, 12)}`;
+    this.activePtys.set(ptyId, {
+      ptyId,
+      deviceId,
+      onData: opts.onData,
+      onReady: opts.onReady,
+      onExit: opts.onExit
+    });
+
+    const ok = this.sendJson(sess.socket, {
+      type: 'pty_open',
+      ptyId,
+      shell: opts.shell || 'powershell',
+      runAs: opts.runAs || 'system',
+      cols: Math.max(20, Math.min(400, opts.cols || 120)),
+      rows: Math.max(10, Math.min(200, opts.rows || 34))
+    });
+    if (!ok) {
+      this.activePtys.delete(ptyId);
+      return null;
+    }
+
+    return {
+      ptyId,
+      write: (data: string) => {
+        const s = this.sessions.get(deviceId);
+        if (s && s.socket.readyState === 1) {
+          this.sendJson(s.socket, {
+            type: 'pty_input',
+            ptyId,
+            dataB64: Buffer.from(data, 'utf8').toString('base64')
+          });
+        }
+      },
+      resize: (cols: number, rows: number) => {
+        const s = this.sessions.get(deviceId);
+        if (s && s.socket.readyState === 1) {
+          this.sendJson(s.socket, {
+            type: 'pty_resize',
+            ptyId,
+            cols: Math.max(20, Math.min(400, cols)),
+            rows: Math.max(10, Math.min(200, rows))
+          });
+        }
+      },
+      close: () => {
+        this.activePtys.delete(ptyId);
+        const s = this.sessions.get(deviceId);
+        if (s && s.socket.readyState === 1) {
+          this.sendJson(s.socket, { type: 'pty_close', ptyId });
+        }
+      }
+    };
   }
 
   public shutdown(): void {

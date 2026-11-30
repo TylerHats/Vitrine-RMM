@@ -31,7 +31,7 @@ import {
   testDiscoverMeshServer,
   importFromMeshServer,
   testCodeSigningPipeline,
-  testProxyTlsSetup,
+  runLiveTestSign,
   testSmtp,
   createSystemBackup,
   revealBackupRecoveryKey,
@@ -41,6 +41,8 @@ import {
 import { copyToClipboard } from '../utils/clipboard.js';
 import { MfaChallengeModal } from './MfaChallengeModal.js';
 import { IconCropModal } from './IconCropModal.js';
+import { ReverseProxySelfTestPanel } from './ReverseProxySelfTestPanel.js';
+import { SigningApiGuideBox } from './SigningApiGuideBox.js';
 
 function parseMeshTokenPair(raw?: string | null): {
   user: string;
@@ -193,6 +195,11 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
     quicksupport_url_path: settings.quicksupport_url_path || '/remote',
     tls_mode: settings.tls_mode || 'reverse_proxy',
     reverse_proxy_type: settings.reverse_proxy_type || 'nginx',
+    code_signing_auth_mode: settings.code_signing_auth_mode || 'none',
+    code_signing_custom_header: settings.code_signing_custom_header || 'X-API-Key',
+    code_signing_timeout_ms: settings.code_signing_timeout_ms || 30000,
+    code_signing_allow_self_signed: settings.code_signing_allow_self_signed ?? 0,
+    code_signing_auto_resign_on_update: settings.code_signing_auto_resign_on_update ?? 1,
     code_signing_sign_ms2_binary: settings.code_signing_sign_ms2_binary ?? 1,
     code_signing_strict_verify: settings.code_signing_strict_verify ?? 1,
     backup_schedule_enabled: settings.backup_schedule_enabled ?? 1,
@@ -427,12 +434,9 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
 
   // Step 3: Code Signing Test State
   const [testingSigner, setTestingSigner] = useState(false);
+  const [liveTestingSign, setLiveTestingSign] = useState(false);
   const [signerResult, setSignerResult] = useState<string | null>(null);
   const [signerIsError, setSignerIsError] = useState(false);
-
-  // Step 4: Reverse Proxy / TLS Test State
-  const [testingProxy, setTestingProxy] = useState(false);
-  const [proxyTestChecks, setProxyTestChecks] = useState<Array<{ name: string; status: string; detail: string }> | null>(null);
 
   // Step 5: Outbound SMTP Credential Verification & Test Email State
   const [smtpTestRecipient, setSmtpTestRecipient] = useState(adminEmail || '');
@@ -582,26 +586,33 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
     }
   };
 
-  const handleTestProxy = async () => {
-    setTestingProxy(true);
+  const handleWizardLiveTestSign = async () => {
+    setLiveTestingSign(true);
+    setSignerResult(null);
+    setSignerIsError(false);
     try {
-      const res = await testProxyTlsSetup({
-        tls_mode: formData.tls_mode,
-        reverse_proxy_type: formData.reverse_proxy_type,
-        custom_domain: formData.custom_domain,
-        quicksupport_custom_domain: formData.quicksupport_custom_domain
+      await updateSettings({
+        code_signing_enabled: formData.code_signing_enabled ?? 1,
+        code_signing_url: formData.code_signing_url,
+        code_signing_api_key: formData.code_signing_api_key,
+        code_signing_auth_mode: formData.code_signing_auth_mode,
+        code_signing_custom_header: formData.code_signing_custom_header,
+        code_signing_timeout_ms: formData.code_signing_timeout_ms,
+        code_signing_allow_self_signed: formData.code_signing_allow_self_signed
       });
-      setProxyTestChecks(res.checks);
+      const res = await runLiveTestSign();
+      if (res.success) {
+        setSignerIsError(false);
+        setSignerResult(res.detail);
+      } else {
+        setSignerIsError(true);
+        setSignerResult(res.error || res.detail || 'Live sign probe failed.');
+      }
     } catch (err: any) {
-      setProxyTestChecks([
-        {
-          name: 'Proxy & TLS Verification',
-          status: 'fail',
-          detail: err?.message || 'Failed to verify reverse proxy / TLS setup.'
-        }
-      ]);
+      setSignerIsError(true);
+      setSignerResult(err?.message || 'Live sign probe failed.');
     } finally {
-      setTestingProxy(false);
+      setLiveTestingSign(false);
     }
   };
 
@@ -752,9 +763,9 @@ ingress:
 
   const steps = [
     { num: 1, title: '1. Brand & GUI', icon: Palette },
-    { num: 2, title: '2. Mesh & Import', icon: Server },
+    { num: 2, title: '2. Legacy Import (Optional)', icon: Server },
     { num: 3, title: '3. Code Signing', icon: KeyRound },
-    { num: 4, title: '4. Proxy & TLS', icon: Lock },
+    { num: 4, title: '4. Proxy & Self-Test', icon: Lock },
     { num: 5, title: '5. SMTP & Alerts', icon: Mail },
     { num: 6, title: '6. SSO & Backups', icon: HardDrive }
   ];
@@ -1029,20 +1040,34 @@ ingress:
             </div>
           )}
 
-          {/* STEP 2: MESHCENTRAL 2 CONNECTION, LOGIN TOKEN & LIVE DISCOVERY IMPORT */}
+          {/* STEP 2: AGENT TRANSPORT & OPTIONAL LEGACY MESHCENTRAL IMPORT */}
           {step === 2 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
+              <div style={{ background: 'rgba(16, 185, 129, 0.1)', border: '1px solid rgba(16, 185, 129, 0.3)', padding: '0.75rem 1rem', borderRadius: '8px', fontSize: '0.78rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                <div>
+                  <strong style={{ color: '#34d399' }}>✓ Native WSS Core Ready (MeshCentral Not Required):</strong>{' '}
+                  Vitrine operates natively via compiled WSS agents and needs zero external MeshCentral setup. Skip directly to Step 3 unless migrating from an existing MeshCentral 2 fleet.
+                </div>
+                <button
+                  type="button"
+                  className="btn-glass btn-primary"
+                  style={{ fontSize: '0.74rem', padding: '0.32rem 0.7rem', whiteSpace: 'nowrap' }}
+                  onClick={() => setStep(3)}
+                >
+                  Skip &amp; Continue Natively →
+                </button>
+              </div>
               {localMesh?.detected ? (
-                <div style={{ background: 'rgba(16, 185, 129, 0.1)', border: '1px solid rgba(16, 185, 129, 0.3)', padding: '0.75rem 1rem', borderRadius: '8px', fontSize: '0.78rem' }}>
-                  <strong style={{ color: '#34d399' }}>✓ Local MeshCentral 2 Instance Detected ({localMesh.installDir || localMesh.serviceName}):</strong>{' '}
-                  Vitrine is running in isolated co-existence mode alongside it and will never overwrite or stop your existing MeshCentral service.
+                <div style={{ background: 'rgba(56, 189, 248, 0.08)', border: '1px solid rgba(56, 189, 248, 0.28)', padding: '0.75rem 1rem', borderRadius: '8px', fontSize: '0.78rem' }}>
+                  <strong style={{ color: '#38bdf8' }}>Optional Local MeshCentral 2 Instance Detected ({localMesh.installDir || localMesh.serviceName}):</strong>{' '}
+                  Connect below if you want to import devices or transfer endpoints via Agent Migrations later.
                 </div>
               ) : (
-                <div style={{ background: 'rgba(56, 189, 248, 0.1)', border: '1px solid rgba(56, 189, 248, 0.3)', padding: '0.75rem 1rem', borderRadius: '8px', fontSize: '0.78rem', color: '#bae6fd' }}>
-                  <strong style={{ color: '#38bdf8' }}>
-                    {localMesh?.deploymentMode === 'docker' ? '🐳 Docker Container Mode' : '🖥️ Standalone Host Detected'}:
+                <div style={{ background: 'rgba(148, 163, 184, 0.08)', border: '1px solid var(--glass-border)', padding: '0.75rem 1rem', borderRadius: '8px', fontSize: '0.78rem', color: 'var(--text-dim)' }}>
+                  <strong style={{ color: 'var(--text-main)' }}>
+                    {localMesh?.deploymentMode === 'docker' ? '🐳 Docker Native Deployment' : '🖥️ Standalone Native Host'}:
                   </strong>{' '}
-                  No local MeshCentral 2 installation was found on this machine. Enter your remote MeshCentral 2 server URL and Login Token below (or auto-generate one over TLS).
+                  No local MeshCentral service detected. Leave blank to run purely on native Vitrine WSS agents, or enter an external MeshCentral URL if importing an existing fleet.
                 </div>
               )}
 
@@ -1471,7 +1496,7 @@ ingress:
 
           {/* STEP 3: CODE SIGNING & AGENT BINARY PROTECTION */}
           {step === 3 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '1.05rem' }}>
               <div className="form-group">
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontWeight: 700 }}>
                   <input
@@ -1486,13 +1511,13 @@ ingress:
                 </label>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr auto', gap: '0.85rem', alignItems: 'end' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 0.85fr 1fr', gap: '0.85rem', alignItems: 'end' }}>
                 <div className="form-group">
-                  <label className="form-label">Code Signing HSM / SignPath / Webhook Endpoint URL</label>
+                  <label className="form-label">Code Signing Server / Webhook URL</label>
                   <input
                     type="text"
                     className="glass-input"
-                    placeholder="https://signer.msp-domain.example/sign"
+                    placeholder="http://10.10.10.20:5000 or https://signer.internal/sign"
                     value={formData.code_signing_url || ''}
                     onChange={(e) => {
                       const nextUrl = e.target.value;
@@ -1505,35 +1530,94 @@ ingress:
                   />
                 </div>
                 <div className="form-group">
-                  <label className="form-label">Signing API Key / Bearer Token (Vaulted)</label>
+                  <label className="form-label">Authentication Mode</label>
+                  <select
+                    className="glass-select"
+                    value={formData.code_signing_auth_mode || 'none'}
+                    onChange={(e) => setFormData({ ...formData, code_signing_auth_mode: e.target.value as any })}
+                  >
+                    <option value="none">None (Trusted LAN)</option>
+                    <option value="bearer">Bearer Token</option>
+                    <option value="x_api_key">X-API-Key Header</option>
+                    <option value="custom_header">Custom Header</option>
+                  </select>
+                </div>
+                <div className="form-group">
+                  <label className="form-label">API Key / Secret Token</label>
                   <input
                     type="password"
                     className="glass-input"
-                    placeholder="Optional signing webhook key"
+                    placeholder={formData.code_signing_auth_mode === 'none' ? 'Unauthenticated LAN mode' : 'Secret token'}
+                    disabled={formData.code_signing_auth_mode === 'none'}
                     value={formData.code_signing_api_key || ''}
                     onChange={(e) => setFormData({ ...formData, code_signing_api_key: e.target.value })}
                   />
                 </div>
-                <button
-                  type="button"
-                  className="btn-glass btn-primary"
-                  onClick={handleTestCodeSigning}
-                  disabled={testingSigner}
-                  style={{ height: '38px' }}
-                >
-                  <Shield size={14} />
-                  <span>{testingSigner ? 'Verifying...' : 'Verify Signing API'}</span>
-                </button>
               </div>
 
-              <div style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem', fontSize: '0.8rem' }}>
+              <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                {formData.code_signing_auth_mode === 'custom_header' && (
+                  <input
+                    type="text"
+                    className="glass-input"
+                    style={{ width: '190px', fontSize: '0.78rem' }}
+                    placeholder="Header Name (X-Sign-Key)"
+                    value={formData.code_signing_custom_header || 'X-API-Key'}
+                    onChange={(e) => setFormData({ ...formData, code_signing_custom_header: e.target.value })}
+                  />
+                )}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.76rem' }}>
+                  <span>Timeout (ms):</span>
+                  <input
+                    type="number"
+                    className="glass-input"
+                    style={{ width: '95px', fontSize: '0.76rem' }}
+                    min={3000}
+                    max={180000}
+                    value={formData.code_signing_timeout_ms ?? 30000}
+                    onChange={(e) => setFormData({ ...formData, code_signing_timeout_ms: Number(e.target.value) || 30000 })}
+                  />
+                </div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.76rem', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(formData.code_signing_allow_self_signed)}
+                    onChange={(e) => setFormData({ ...formData, code_signing_allow_self_signed: e.target.checked ? 1 : 0 })}
+                  />
+                  <span>Allow Self-Signed TLS</span>
+                </label>
+                <div style={{ marginLeft: 'auto', display: 'flex', gap: '0.5rem' }}>
+                  <button
+                    type="button"
+                    className="btn-glass"
+                    onClick={handleTestCodeSigning}
+                    disabled={testingSigner || liveTestingSign}
+                    style={{ fontSize: '0.78rem' }}
+                  >
+                    <Shield size={14} />
+                    <span>{testingSigner ? 'Checking...' : 'Check Reachability'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-glass btn-primary"
+                    onClick={handleWizardLiveTestSign}
+                    disabled={liveTestingSign || testingSigner}
+                    style={{ fontSize: '0.78rem' }}
+                  >
+                    <KeyRound size={14} />
+                    <span>{liveTestingSign ? 'Signing Probe...' : 'Run Live Test Sign'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '0.9rem', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.65rem', fontSize: '0.78rem' }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
                   <input
                     type="checkbox"
-                    checked={Boolean(formData.code_signing_sign_ms2_binary ?? 1)}
-                    onChange={(e) => setFormData({ ...formData, code_signing_sign_ms2_binary: e.target.checked ? 1 : 0 })}
+                    checked={Boolean(formData.code_signing_sign_agents ?? 1)}
+                    onChange={(e) => setFormData({ ...formData, code_signing_sign_agents: e.target.checked ? 1 : 0 })}
                   />
-                  <span><strong>Stage 1:</strong> Sign Native MeshCentral Agent Binary &amp; Lock Auto-Updates to Signed Cache</span>
+                  <span>Sign Native Agent EXEs, GUI Installer &amp; QuickSupport</span>
                 </label>
 
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
@@ -1542,16 +1626,16 @@ ingress:
                     checked={Boolean(formData.code_signing_sign_scripts ?? 1)}
                     onChange={(e) => setFormData({ ...formData, code_signing_sign_scripts: e.target.checked ? 1 : 0 })}
                   />
-                  <span><strong>Stage 2:</strong> Sign Vitrine Tray Companion, Elevation Helper &amp; PowerShell Runbooks</span>
+                  <span>Sign PowerShell (.ps1) Companion &amp; Runbook Scripts</span>
                 </label>
 
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
                   <input
                     type="checkbox"
-                    checked={Boolean(formData.code_signing_sign_agents ?? 1)}
-                    onChange={(e) => setFormData({ ...formData, code_signing_sign_agents: e.target.checked ? 1 : 0 })}
+                    checked={Boolean(formData.code_signing_auto_resign_on_update ?? 1)}
+                    onChange={(e) => setFormData({ ...formData, code_signing_auto_resign_on_update: e.target.checked ? 1 : 0 })}
                   />
-                  <span><strong>Stage 3:</strong> Sign Modern Vitrine GUI Installer &amp; QuickSupport Packages</span>
+                  <span>Automatically Re-Sign Agent Binaries on Server Updates</span>
                 </label>
 
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
@@ -1560,7 +1644,7 @@ ingress:
                     checked={Boolean(formData.code_signing_strict_verify ?? 1)}
                     onChange={(e) => setFormData({ ...formData, code_signing_strict_verify: e.target.checked ? 1 : 0 })}
                   />
-                  <span><strong>Strict Pre-Flight Gate:</strong> Verify all 3 signatures before releasing any installer download</span>
+                  <span>Strict Signature Verification Gate Before Deployment</span>
                 </label>
               </div>
 
@@ -1579,17 +1663,19 @@ ingress:
                   {signerResult}
                 </div>
               )}
+
+              <SigningApiGuideBox />
             </div>
           )}
 
-          {/* STEP 4: REVERSE PROXY & LET'S ENCRYPT TLS SETUP */}
+          {/* STEP 4: REVERSE PROXY & SELF-TEST SUITE */}
           {step === 4 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
               <div style={{ background: 'rgba(0, 242, 254, 0.08)', border: '1px solid rgba(0, 242, 254, 0.25)', padding: '0.75rem 1rem', borderRadius: '8px', fontSize: '0.78rem' }}>
-                <strong>Local Setup Expected:</strong> You are currently configuring Vitrine locally. Choose whether an upstream Reverse Proxy or external Let&apos;s Encrypt / ACME tooling handles public TLS termination and WebSocket upgrades (<code>wss://</code>).
+                <strong>Reverse Proxy Verification:</strong> Run the live self-test below from your browser to verify WebSocket (<code>wss://</code>) upgrades, binary frame passthrough, large upload body limits (preventing slow/failing file transfers), unbuffered streaming, and long-lived connection timeouts.
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: '1rem', alignItems: 'end' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                 <div className="form-group">
                   <label className="form-label">TLS Termination Architecture</label>
                   <select
@@ -1603,14 +1689,14 @@ ingress:
                     }
                   >
                     <option value="reverse_proxy">External Reverse Proxy Handles TLS (Nginx / Caddy / Traefik / Cloudflare)</option>
-                    <option value="letsencrypt">External Let&apos;s Encrypt / Certbot Certificates (Reverse Proxy Recommended)</option>
-                    <option value="self_signed">Internal LAN Self-Signed TLS Certificate</option>
+                    <option value="letsencrypt">External Let&apos;s Encrypt / Certbot Certificates</option>
+                    <option value="self_signed">Direct LAN / Self-Signed TLS</option>
                   </select>
                 </div>
 
                 {formData.tls_mode === 'letsencrypt' ? (
                   <div className="form-group">
-                    <label className="form-label">Let&apos;s Encrypt ACME Registration Email</label>
+                    <label className="form-label">Let&apos;s Encrypt ACME Email</label>
                     <input
                       type="email"
                       className="glass-input"
@@ -1638,18 +1724,14 @@ ingress:
                     </select>
                   </div>
                 )}
-
-                <button
-                  type="button"
-                  className="btn-glass btn-primary"
-                  onClick={handleTestProxy}
-                  disabled={testingProxy}
-                  style={{ height: '38px' }}
-                >
-                  <Globe size={14} />
-                  <span>{testingProxy ? 'Testing...' : 'Test WebSockets & Routing'}</span>
-                </button>
               </div>
+
+              <ReverseProxySelfTestPanel
+                tlsMode={formData.tls_mode}
+                proxyType={formData.reverse_proxy_type}
+                customDomain={formData.custom_domain}
+                quickSupportDomain={formData.quicksupport_custom_domain}
+              />
 
               <div style={{ position: 'relative' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
@@ -1681,51 +1763,13 @@ ingress:
                     fontSize: '0.73rem',
                     fontFamily: 'var(--font-mono)',
                     overflowX: 'auto',
-                    maxHeight: '165px',
+                    maxHeight: '150px',
                     margin: 0
                   }}
                 >
                   {getGeneratedProxyConfig()}
                 </pre>
               </div>
-
-              {proxyTestChecks && (
-                <div
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '0.35rem',
-                    background: proxyTestChecks.some((c) => ['fail', 'error'].includes(String(c.status).toLowerCase()))
-                      ? 'rgba(239, 68, 68, 0.1)'
-                      : proxyTestChecks.some((c) => ['warn', 'warning'].includes(String(c.status).toLowerCase()))
-                        ? 'rgba(245, 158, 11, 0.1)'
-                        : 'rgba(16, 185, 129, 0.1)',
-                    border: `1px solid ${
-                      proxyTestChecks.some((c) => ['fail', 'error'].includes(String(c.status).toLowerCase()))
-                        ? 'rgba(239, 68, 68, 0.35)'
-                        : proxyTestChecks.some((c) => ['warn', 'warning'].includes(String(c.status).toLowerCase()))
-                          ? 'rgba(245, 158, 11, 0.35)'
-                          : 'rgba(16, 185, 129, 0.3)'
-                    }`,
-                    padding: '0.7rem 0.9rem',
-                    borderRadius: '8px',
-                    fontSize: '0.76rem'
-                  }}
-                >
-                  {proxyTestChecks.map((c, idx) => {
-                    const st = String(c.status || '').toLowerCase();
-                    const isFail = st === 'fail' || st === 'error';
-                    const isWarn = st === 'warn' || st === 'warning';
-                    const color = isFail ? '#f87171' : isWarn ? '#fbbf24' : '#34d399';
-                    const mark = isFail ? '✕' : isWarn ? '!' : '✓';
-                    return (
-                      <div key={idx}>
-                        <strong style={{ color }}>{mark} {c.name}:</strong> {c.detail}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
             </div>
           )}
 

@@ -37,7 +37,8 @@ import {
   BarChart3,
   Server,
   ChevronDown,
-  ExternalLink
+  ExternalLink,
+  Bell
 } from 'lucide-react';
 import { AuthUser, Device, DeviceItflowStatus, CustomFieldDefinition, OemWarranty, ChatMessage, HardwareHistoryItem, NetworkHistoryItem, SoftwareItem, DeviceNote, SessionRecording, WakeOnLanResult, DeviceBackupJob, DocumentationArticle, TelemetryHistoryResponse, DeviceHardwareDetails, Settings } from '../types/index.js';
 import {
@@ -80,13 +81,30 @@ import {
   fetchDeviceHardwareDetails,
   updateDeviceRole,
   syncSingleDeviceToItflow,
-  fetchDeviceDetail
+  fetchDeviceDetail,
+  triggerAgentOtaUpdate,
+  fetchDeviceRelayAssignments,
+  sendDeviceBannerNotice,
+  fetchDeviceBannerAcks,
+  runDeviceDeepTelemetryScan,
+  fetchDeviceExtendedTelemetry,
+  revealDeviceOsKey,
+  uninstallDeviceSoftware,
+  enforceDeviceDefenderPolicy,
+  fetchBackupStorageTargets,
+  runDeviceResticBackup,
+  fetchDeviceResticSnapshots,
+  restoreDeviceResticSnapshot,
+  provisionDeviceAmtMebx,
+  revealDeviceAmtMebx,
+  dispatchDeviceAmtPower
 } from '../services/api.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { TelemetryChartCard } from '../components/TelemetryCharts.js';
 import { copyToClipboard } from '../utils/clipboard.js';
 import { canMutateFleet } from '../utils/permissions.js';
 import { isIntelAmtEligible, isTemporaryOrNonServiceAgent } from '../utils/deviceHelpers.js';
+import { DEFAULT_ENABLED_MODULES, type EnabledModulesMap } from '../utils/modules.js';
 
 interface DeviceDetailViewProps {
   device: Device;
@@ -97,6 +115,7 @@ interface DeviceDetailViewProps {
   onOpenQuarantine: (device: Device) => void;
   currentUser?: AuthUser | null;
   settings?: Settings | null;
+  enabledModules?: EnabledModulesMap;
   onRefreshFleet?: () => void;
 }
 
@@ -154,6 +173,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
   onOpenQuarantine,
   currentUser,
   settings,
+  enabledModules = DEFAULT_ENABLED_MODULES,
   onRefreshFleet
 }) => {
   const canMutate = canMutateFleet(currentUser);
@@ -265,6 +285,41 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
   const [itflowInfo, setItflowInfo] = useState<DeviceItflowStatus | null>(device.itflow || null);
   const [syncingItflow, setSyncingItflow] = useState(false);
   const [itflowNotice, setItflowNotice] = useState<string | null>(null);
+  const [relayAssignments, setRelayAssignments] = useState<Awaited<ReturnType<typeof fetchDeviceRelayAssignments>> | null>(null);
+  const [showSendNoticeModal, setShowSendNoticeModal] = useState(false);
+  const [noticeBannerType, setNoticeBannerType] = useState<'notice' | 'reboot_prompt'>('notice');
+  const [noticeTitle, setNoticeTitle] = useState('IT Maintenance & Update Notice');
+  const [noticeMessage, setNoticeMessage] = useState('IT Support is performing scheduled maintenance on your workstation.');
+  const [noticeCountdownSec, setNoticeCountdownSec] = useState(300);
+  const [noticeOpenUrl, setNoticeOpenUrl] = useState('');
+  const [sendingNotice, setSendingNotice] = useState(false);
+  const [bannerAcks, setBannerAcks] = useState<Awaited<ReturnType<typeof fetchDeviceBannerAcks>>>([]);
+  const [extendedTelemetry, setExtendedTelemetry] = useState<{
+    hasOsProductKey: boolean;
+    smartDetails: Array<Record<string, any>>;
+    avProducts: Array<Record<string, any>>;
+    oemDrivers: Array<Record<string, any>>;
+    pendingRebootReasons: string[];
+  } | null>(null);
+  const [runningDeepScan, setRunningDeepScan] = useState(false);
+  const [revealedOsKey, setRevealedOsKey] = useState<string | null>(null);
+  const [showOsKeyMfa, setShowOsKeyMfa] = useState(false);
+  const [osKeyError, setOsKeyError] = useState<string | null>(null);
+  const [uninstallingSoftId, setUninstallingSoftId] = useState<string | null>(null);
+  const [softActionMsg, setSoftActionMsg] = useState<string | null>(null);
+  const [enforcingDefender, setEnforcingDefender] = useState(false);
+  const [backupTargets, setBackupTargets] = useState<any[]>([]);
+  const [selectedBackupTargetId, setSelectedBackupTargetId] = useState('');
+  const [resticIncludePaths, setResticIncludePaths] = useState('');
+  const [resticSnapshots, setResticSnapshots] = useState<any[]>([]);
+  const [runningRestic, setRunningRestic] = useState(false);
+  const [restoringSnapshotId, setRestoringSnapshotId] = useState<string | null>(null);
+  const [resticNotice, setResticNotice] = useState<string | null>(null);
+  const [amtPowerBusy, setAmtPowerBusy] = useState<string | null>(null);
+  const [hasAmtMebx, setHasAmtMebx] = useState<boolean>(Boolean(device.has_amt_mebx_password));
+  const [revealedAmtMebx, setRevealedAmtMebx] = useState<string | null>(null);
+  const [showAmtMebxMfa, setShowAmtMebxMfa] = useState(false);
+  const [amtProvisionBusy, setAmtProvisionBusy] = useState(false);
 
   useEffect(() => {
     setIsMaintenanceActive(Boolean(device.maintenance_active));
@@ -280,6 +335,13 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
     setIsBitlockerRevealed(false);
     setRevealedBitlockerKey(null);
     setBitlockerError(null);
+    setRevealedOsKey(null);
+    setOsKeyError(null);
+    setRevealedAmtMebx(null);
+    setSoftActionMsg(null);
+    setResticNotice(null);
+    setHasAmtMebx(Boolean(device.has_amt_mebx_password));
+    setRevealedAmtMebx(null);
     setRevealedSecretFields({});
     setCurrentRole(device.device_role || 'Workstation');
     setIsManualRole(Boolean(device.device_role_manual));
@@ -336,6 +398,8 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
     setTelemetryNotice(null);
     setItflowNotice(null);
     setItflowInfo(device.itflow || null);
+    fetchDeviceRelayAssignments(device.id).then(setRelayAssignments).catch(() => setRelayAssignments(null));
+    fetchDeviceBannerAcks(device.id).then(setBannerAcks).catch(() => setBannerAcks([]));
     fetchDeviceDetail(device.id)
       .then((full) => {
         if (full?.itflow) setItflowInfo(full.itflow);
@@ -361,6 +425,20 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
     fetchDeviceNotes(device.id).then(setNotes).catch(console.error);
     fetchRecordings(device.id).then(setRecordings).catch(console.error);
     fetchDeviceBackupJobs(device.id).then(setBackupJobs).catch(() => setBackupJobs([]));
+    fetchDeviceExtendedTelemetry(device.id).then(setExtendedTelemetry).catch(() => setExtendedTelemetry(null));
+    if (enabledModules.backups) {
+      fetchBackupStorageTargets(device.tenant_id)
+        .then((targets) => {
+          setBackupTargets(targets);
+          if (targets.length > 0 && !selectedBackupTargetId) {
+            setSelectedBackupTargetId(targets[0].id);
+          }
+        })
+        .catch(() => setBackupTargets([]));
+      fetchDeviceResticSnapshots(device.id)
+        .then((res) => setResticSnapshots(res?.snapshots || []))
+        .catch(() => setResticSnapshots([]));
+    }
     fetchDocumentation({ tenant_id: device.tenant_id }).then(setLinkedDocs).catch(() => setLinkedDocs([]));
     setLoadingHardware(true);
     fetchDeviceHardwareDetails(device.id)
@@ -625,6 +703,166 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
     }
   };
 
+  const handleUninstallSoftware = async (soft: SoftwareItem) => {
+    if (!confirm(`Silently uninstall "${soft.name}" from ${device.hostname}?`)) return;
+    setUninstallingSoftId(soft.id);
+    setSoftActionMsg(null);
+    try {
+      const res = await uninstallDeviceSoftware(device.id, soft.id);
+      if (res.success) {
+        setSoftActionMsg(`✓ "${soft.name}" uninstall executed (${res.dispatchedLive ? 'live' : 'completed'}).`);
+        const updated = await fetchDeviceSoftware(device.id);
+        setSoftwareItems(updated);
+      } else {
+        setSoftActionMsg(`⚠ Uninstall failed: ${res.error || res.output || 'Unknown error'}`);
+      }
+    } finally {
+      setUninstallingSoftId(null);
+    }
+  };
+
+  const handleDeepTelemetryScan = async () => {
+    setRunningDeepScan(true);
+    setTelemetryNotice(null);
+    try {
+      const res = await runDeviceDeepTelemetryScan(device.id);
+      if (res.success) {
+        setTelemetryNotice(
+          `✓ Deep OS Scan finished: ${res.smartCount} disk(s), ${res.driverCount} OEM driver(s), ${res.avCount} AV/EDR engine(s), ${res.packagesUpdated} unified package(s).`
+        );
+        const [ext, sw] = await Promise.all([
+          fetchDeviceExtendedTelemetry(device.id).catch(() => null),
+          fetchDeviceSoftware(device.id).catch(() => null)
+        ]);
+        if (ext) setExtendedTelemetry(ext);
+        if (sw) setSoftwareItems(sw);
+      } else {
+        setTelemetryNotice(`⚠ Deep telemetry scan failed: ${res.error || 'Agent offline or timed out'}`);
+      }
+    } finally {
+      setRunningDeepScan(false);
+    }
+  };
+
+  const handleRevealOsKey = async () => {
+    setOsKeyError(null);
+    setRevealedAmtMebx(null);
+    try {
+      const res = await revealDeviceOsKey(device.id);
+      if (res.mfaRequired) {
+        setShowOsKeyMfa(true);
+        return;
+      }
+      if (res.success) {
+        setRevealedOsKey(res.osProductKey || 'Not captured yet');
+      } else {
+        setOsKeyError(res.error || 'Unable to reveal OS product key.');
+      }
+    } catch (err: any) {
+      if (String(err?.message || '').toLowerCase().includes('mfa')) {
+        setShowOsKeyMfa(true);
+      } else {
+        setOsKeyError(err?.message || 'Unable to reveal OS product key.');
+      }
+    }
+  };
+
+  const handleEnforceDefenderPolicy = async () => {
+    setEnforcingDefender(true);
+    setSecurityActionOutput(null);
+    try {
+      const res = await enforceDeviceDefenderPolicy(device.id);
+      setSecurityActionOutput(res.success ? `✓ Defender policy applied:\n${res.output || 'Configured.'}` : `⚠ ${res.error || 'Failed to apply Defender policy.'}`);
+    } finally {
+      setEnforcingDefender(false);
+    }
+  };
+
+  const handleRunResticBackup = async () => {
+    setRunningRestic(true);
+    setResticNotice(null);
+    try {
+      const paths = resticIncludePaths
+        .split(',')
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const res = await runDeviceResticBackup(device.id, {
+        targetId: selectedBackupTargetId || undefined,
+        includePaths: paths.length > 0 ? paths : undefined
+      });
+      setResticNotice(res.success ? `✓ Restic backup ${res.status || 'completed'}: ${res.output || ''}` : `⚠ ${res.error || 'Backup failed.'}`);
+      const snapRes = await fetchDeviceResticSnapshots(device.id, selectedBackupTargetId || undefined).catch(() => null);
+      if (snapRes?.snapshots) setResticSnapshots(snapRes.snapshots);
+    } finally {
+      setRunningRestic(false);
+    }
+  };
+
+  const handleProvisionMebx = async () => {
+    setAmtProvisionBusy(true);
+    setAmtNotice(null);
+    try {
+      const res = await provisionDeviceAmtMebx(device.id);
+      if (res.success) {
+        setHasAmtMebx(true);
+        setAmtNotice('✓ Unique randomized Intel AMT MEBx credential generated and vaulted.');
+      } else {
+        setAmtNotice(`Error: ${res.error || 'Failed to provision MEBx credential'}`);
+      }
+    } finally {
+      setAmtProvisionBusy(false);
+    }
+  };
+
+  const handleRevealAmtMebx = async () => {
+    try {
+      const res = await revealDeviceAmtMebx(device.id);
+      if (res.mfaRequired) {
+        setShowAmtMebxMfa(true);
+        return;
+      }
+      if (res.success && res.mebxPassword) {
+        setRevealedAmtMebx(res.mebxPassword);
+      } else {
+        setAmtNotice(`Error: ${res.error || 'Failed to decrypt MEBx password'}`);
+      }
+    } catch (err: any) {
+      if (String(err?.message || '').toLowerCase().includes('mfa')) {
+        setShowAmtMebxMfa(true);
+      } else {
+        setAmtNotice(`Error: ${err?.message || 'Failed to reveal MEBx password'}`);
+      }
+    }
+  };
+
+  const handleAmtPower = async (action: 'power_on' | 'hard_off' | 'graceful_off' | 'hard_reset' | 'power_cycle' | 'boot_bios') => {
+    setAmtPowerBusy(action);
+    setAmtNotice(null);
+    try {
+      const res = await dispatchDeviceAmtPower(device.id, action);
+      setAmtNotice(res.success ? `✓ ${res.detail}` : `Error: ${res.detail}`);
+    } finally {
+      setAmtPowerBusy(null);
+    }
+  };
+
+  const handleRestoreResticSnapshot = async (snapshotId: string) => {
+    const restorePath = prompt(`Enter destination directory on ${device.hostname} to restore snapshot ${snapshotId}:`, device.os_type === 'windows' ? 'C:\\VitrineRestore' : '/tmp/vitrine-restore');
+    if (!restorePath?.trim()) return;
+    setRestoringSnapshotId(snapshotId);
+    setResticNotice(null);
+    try {
+      const res = await restoreDeviceResticSnapshot(device.id, {
+        targetId: selectedBackupTargetId || undefined,
+        snapshotId,
+        restorePath: restorePath.trim()
+      });
+      setResticNotice(res.success ? `✓ Snapshot ${snapshotId} restored to ${restorePath}.` : `⚠ ${res.error || 'Restore failed.'}`);
+    } finally {
+      setRestoringSnapshotId(null);
+    }
+  };
+
   const handleAckHardwareDrift = async (histId: string) => {
     setAckingHistId(histId);
     try {
@@ -710,9 +948,13 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
         if (res.newLifecycleState === 'archived') setDeviceStatus('offline');
         setOffboardNotice(`✓ ${res.message} (LAPS Action: ${res.lapsActionTaken})`);
         onRefreshFleet?.();
+      } else {
+        setShowOffboardCard(true);
+        setOffboardNotice(`Error: ${res.error || 'Unable to offboard device.'}`);
       }
     } catch (e: any) {
-      setOffboardNotice(`Offboard error: ${e.message}`);
+      setShowOffboardCard(true);
+      setOffboardNotice(`Error: Offboard failed: ${e.message}`);
     } finally {
       setOffboardingInProgress(false);
     }
@@ -725,6 +967,9 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
       setDeviceStatus('offline');
       setOffboardNotice(`✓ ${res.message}`);
       onRefreshFleet?.();
+    } else {
+      setShowOffboardCard(true);
+      setOffboardNotice(`Error: ${res.error || 'Force archive rejected.'}`);
     }
   };
 
@@ -751,6 +996,9 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
     if (res.success) {
       onRefreshFleet?.();
       onBack();
+    } else {
+      setShowOffboardCard(true);
+      setOffboardNotice(`Error: ${res.error || 'Permanent purge blocked.'}`);
     }
   };
 
@@ -992,7 +1240,21 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
               <span className={`status-pill ${device.quarantined ? 'status-isolated' : isMaintenanceActive ? 'status-reboot' : deviceStatus === 'offline' ? 'status-offline' : 'status-online'}`}>
                 {device.quarantined ? 'Quarantined' : isMaintenanceActive ? 'Maintenance Active' : deviceStatus}
               </span>
-              {Boolean(device.intel_amt_enabled) && (
+              {relayAssignments?.isAssigned && (
+                <span
+                  className="status-pill"
+                  style={{
+                    background: 'rgba(56, 189, 248, 0.14)',
+                    color: '#38bdf8',
+                    border: '1px solid rgba(56, 189, 248, 0.35)',
+                    fontSize: '0.72rem'
+                  }}
+                  title={`Active Relay Role(s): ${relayAssignments.summaryLabel}. Reassign in Settings before offboarding.`}
+                >
+                  Active Relay ({relayAssignments.bindings.length})
+                </span>
+              )}
+              {enabledModules.intel_amt && Boolean(device.intel_amt_enabled) && (
                 <span
                   className="status-pill"
                   style={{
@@ -1006,7 +1268,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                   ⚡ vPro / AMT Ready
                 </span>
               )}
-              {deviceStatus === 'offline' && Boolean(device.intel_amt_reachable) && (
+              {enabledModules.intel_amt && deviceStatus === 'offline' && Boolean(device.intel_amt_reachable) && (
                 <span
                   className="status-pill"
                   style={{
@@ -1019,6 +1281,18 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                   title="OS Agent offline, but Out-Of-Band Management Controller is reachable via same-subnet peer relays"
                 >
                   ⚡ OOB / Peer Reachable
+                </span>
+              )}
+              {(Boolean(device.pending_reboot) || (extendedTelemetry?.pendingRebootReasons?.length || 0) > 0) && (
+                <span
+                  className="status-pill status-reboot"
+                  style={{ fontSize: '0.72rem' }}
+                  title={(extendedTelemetry?.pendingRebootReasons || []).join(' | ') || 'OS pending reboot'}
+                >
+                  ↻ Reboot Required
+                  {extendedTelemetry?.pendingRebootReasons?.length
+                    ? ` (${extendedTelemetry.pendingRebootReasons[0]})`
+                    : ''}
                 </span>
               )}
             </div>
@@ -1180,7 +1454,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                       <Zap size={14} color="#38bdf8" /> {enablingWol ? 'Configuring WoL...' : 'Enable WoL (OS & BIOS)'}
                     </button>
                   )}
-                  {Boolean(device.intel_amt_enabled) && isIntelAmtEligible(device) && (
+                  {enabledModules.intel_amt && Boolean(device.intel_amt_enabled) && isIntelAmtEligible(device) && (
                     <button
                       type="button"
                       className="btn-glass"
@@ -1194,7 +1468,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                       <Power size={14} /> Peer-Relayed AMT Boot
                     </button>
                   )}
-                  {deviceStatus === 'online' && isIntelAmtEligible(device) && (
+                  {enabledModules.intel_amt && deviceStatus === 'online' && isIntelAmtEligible(device) && (
                     <button
                       type="button"
                       className="btn-glass"
@@ -1222,6 +1496,48 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                       <RotateCw size={14} className={syncingHardware ? 'spin' : ''} /> {syncingHardware ? 'Syncing Inventory...' : 'Sync Hardware Inventory'}
                     </button>
                   )}
+                  {deviceStatus === 'online' && (
+                    <button
+                      type="button"
+                      className="btn-glass"
+                      style={{ justifyContent: 'flex-start', width: '100%', fontSize: '0.8rem', border: 'none', color: '#a78bfa' }}
+                      onClick={() => {
+                        setShowMoreActions(false);
+                        setShowSendNoticeModal(true);
+                      }}
+                    >
+                      <Bell size={14} /> Send Interactive Notice / Reboot
+                    </button>
+                  )}
+                  {deviceStatus === 'online' && (
+                    <button
+                      type="button"
+                      className="btn-glass"
+                      style={{ justifyContent: 'flex-start', width: '100%', fontSize: '0.8rem', border: 'none', color: '#38bdf8' }}
+                      onClick={async () => {
+                        setShowMoreActions(false);
+                        const r = await triggerAgentOtaUpdate(device.id);
+                        setCompanionDeployNotice(
+                          r.success
+                            ? `OTA agent update (${r.version || 'latest'}) queued (${r.signed ? 'EV Signed' : 'Unsigned'}).`
+                            : `Error: ${r.error || 'Failed to queue OTA update.'}`
+                        );
+                      }}
+                    >
+                      <Download size={14} /> Push Agent OTA Update
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-glass"
+                    style={{ justifyContent: 'flex-start', width: '100%', fontSize: '0.8rem', border: 'none' }}
+                    onClick={() => {
+                      setShowMoreActions(false);
+                      window.open(`/popout/terminal/${encodeURIComponent(device.id)}`, '_blank', 'noopener,noreferrer,width=1280,height=820');
+                    }}
+                  >
+                    <Terminal size={14} /> Pop Out Dedicated Terminal
+                  </button>
                   <div style={{ height: '1px', background: 'var(--border-glass)', margin: '0.25rem 0.4rem' }} />
                   {!device.quarantined && (
                     <button
@@ -1895,6 +2211,16 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                   >
                     <Server size={13} /> {deepScanningHardware ? 'Scanning Hardware...' : 'Deep Hardware Scan'}
                   </button>
+                  <button
+                    type="button"
+                    className="btn-glass"
+                    style={{ fontSize: '0.78rem', borderColor: 'rgba(56, 189, 248, 0.4)', color: '#38bdf8' }}
+                    onClick={handleDeepTelemetryScan}
+                    disabled={runningDeepScan || deviceStatus !== 'online'}
+                    id="deep-telemetry-scan-btn"
+                  >
+                    <Cpu size={13} /> {runningDeepScan ? 'Running Deep OS Scan...' : 'Deep OS, SMART & Keys Scan'}
+                  </button>
                 </div>
               )}
             </div>
@@ -2105,6 +2431,61 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                     ) : (
                       <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>
                         Primary IP: <code>{hwNet?.primaryIp || device.ip_address || 'Unknown'}</code> • MAC: <code>{hwNet?.primaryMac || device.mac_address || 'Unknown'}</code>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Detailed SMART Physical Health & OEM Drivers */}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '1.25rem' }}>
+                  <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                      <HardDrive size={18} color="#34d399" />
+                      <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>SMART Drive Telemetry &amp; Health ({extendedTelemetry?.smartDetails?.length || 0})</h4>
+                    </div>
+                    {(extendedTelemetry?.smartDetails || []).length === 0 ? (
+                      <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>
+                        Run <strong>Deep OS, SMART &amp; Keys Scan</strong> to inspect SMART temperature, media wear, and bus counters.
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', maxHeight: '220px', overflowY: 'auto' }}>
+                        {extendedTelemetry!.smartDetails.map((sd, i) => (
+                          <div key={i} style={{ padding: '0.5rem 0.7rem', borderRadius: '6px', background: 'rgba(148,163,184,0.06)', border: '1px solid var(--glass-border)', fontSize: '0.76rem' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
+                              <span>{sd.model || sd.device || `Drive ${i + 1}`}</span>
+                              <span style={{ color: String(sd.health || sd.status).toLowerCase().includes('fail') ? '#f87171' : '#34d399' }}>
+                                {sd.health || sd.status || 'Healthy'}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: '0.71rem', color: 'var(--text-dim)', marginTop: '0.15rem' }}>
+                              {[sd.tempC != null ? `Temp: ${sd.tempC}°C` : null, sd.wearPct != null ? `Wear: ${sd.wearPct}%` : null, sd.powerOnHours != null ? `${sd.powerOnHours}h` : null, sd.serial ? `S/N: ${sd.serial}` : null].filter(Boolean).join(' • ') || 'Reported via OS SMART provider'}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                      <Package size={18} color="#a78bfa" />
+                      <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>OEM Drivers &amp; Kernel Modules ({extendedTelemetry?.oemDrivers?.length || 0})</h4>
+                    </div>
+                    {(extendedTelemetry?.oemDrivers || []).length === 0 ? (
+                      <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>
+                        Run <strong>Deep OS, SMART &amp; Keys Scan</strong> to capture hardware driver and kernel module versions.
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', maxHeight: '220px', overflowY: 'auto' }}>
+                        {extendedTelemetry!.oemDrivers.slice(0, 40).map((drv, i) => (
+                          <div key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.38rem 0.6rem', borderRadius: '6px', background: 'rgba(148,163,184,0.05)', fontSize: '0.74rem' }}>
+                            <div>
+                              <strong>{drv.name || drv.deviceName || 'Driver'}</strong>
+                              {drv.provider && <span style={{ color: 'var(--text-dim)' }}> • {drv.provider}</span>}
+                            </div>
+                            <code>{drv.version || '—'}</code>
+                          </div>
+                        ))}
                       </div>
                     )}
                   </div>
@@ -2520,7 +2901,13 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
             <div className="glass-card">
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', marginBottom: '1.25rem' }}>
                 <Lock size={20} color="var(--primary)" />
-                <h3 style={{ fontSize: '1.1rem', fontWeight: 600 }}>Volume Encryption &amp; BitLocker Key</h3>
+                <h3 style={{ fontSize: '1.1rem', fontWeight: 600 }}>
+                  {device.os_type === 'macos'
+                    ? 'Volume Encryption & FileVault PRK'
+                    : device.os_type === 'linux'
+                      ? 'Volume Encryption & LUKS Vault'
+                      : 'Volume Encryption & BitLocker Key'}
+                </h3>
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', fontSize: '0.85rem' }}>
@@ -2591,6 +2978,30 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                     <div style={{ fontWeight: 600 }}>{device.bios_version}</div>
                   </div>
                 </div>
+
+                <div style={{ paddingTop: '0.4rem', borderTop: '1px solid var(--glass-border)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.25rem' }}>
+                    <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>OS LICENSE / PRODUCT KEY (MFA VAULT)</span>
+                    {!revealedOsKey && canMutate && (
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem', color: 'var(--primary)' }}
+                        onClick={handleRevealOsKey}
+                      >
+                        <KeyRound size={12} /> Reveal OS Key (MFA)
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8rem', padding: '0.45rem 0.7rem', borderRadius: '6px', background: 'rgba(148,163,184,0.08)', border: '1px solid var(--glass-border)' }}>
+                    {revealedOsKey
+                      ? revealedOsKey
+                      : extendedTelemetry?.hasOsProductKey
+                      ? 'XXXXX-XXXXX-XXXXX-XXXXX-XXXXX'
+                      : 'Not Captured Yet'}
+                  </div>
+                  {osKeyError && <div style={{ fontSize: '0.74rem', color: '#f87171', marginTop: '0.25rem' }}>{osKeyError}</div>}
+                </div>
               </div>
             </div>
 
@@ -2610,6 +3021,16 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                   <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>SENSOR DEFINITIONS</span>
                   <div style={{ fontWeight: 600, color: '#10b981' }}>{device.edr_status}</div>
                 </div>
+
+                {(extendedTelemetry?.avProducts || []).length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                    {extendedTelemetry!.avProducts.map((av, idx) => (
+                      <span key={idx} className="status-pill status-online" style={{ fontSize: '0.69rem' }}>
+                        {av.name || av.displayName || 'AV Engine'} {av.enabled === false ? '(Disabled)' : '(Active)'}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                   <div>
@@ -2652,6 +3073,17 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                     >
                       {runningSecAction === 'verify_encryption' ? 'Checking...' : 'Verify Encryption'}
                     </button>
+                    {device.os_type === 'windows' && (
+                      <button
+                        type="button"
+                        className="btn-glass btn-primary"
+                        style={{ fontSize: '0.72rem', padding: '0.25rem 0.55rem' }}
+                        disabled={enforcingDefender}
+                        onClick={handleEnforceDefenderPolicy}
+                      >
+                        {enforcingDefender ? 'Applying...' : 'Enforce Defender Policy'}
+                      </button>
+                    )}
                   </div>
                 )}
                 {securityActionOutput && (
@@ -2663,8 +3095,10 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
             </div>
           </div>
 
-          {/* Endpoint Backup Snapshots & Linked Client Runbooks */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.5rem' }}>
+          {/* Endpoint Backup Snapshots & Linked Client Runbooks (Module-Gated) */}
+          {(enabledModules.backups || enabledModules.documentation) && (
+          <div style={{ display: 'grid', gridTemplateColumns: enabledModules.backups && enabledModules.documentation ? '1fr 1fr' : '1fr', gap: '1.5rem' }}>
+            {enabledModules.backups && (
             <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
@@ -2718,8 +3152,83 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                   ))
                 )}
               </div>
-            </div>
 
+              <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                <div style={{ fontSize: '0.78rem', fontWeight: 600 }}>Restic Encrypted Backup &amp; Snapshot Restore</div>
+                {backupTargets.length === 0 ? (
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-dim)' }}>
+                    Configure a Local / SMB / NFS / S3 storage target in <strong>Endpoint Backups</strong> to run restic backups.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                    <select
+                      className="glass-select"
+                      style={{ flex: 1, minWidth: '140px', padding: '0.3rem 0.5rem', fontSize: '0.74rem' }}
+                      value={selectedBackupTargetId}
+                      onChange={(e) => setSelectedBackupTargetId(e.target.value)}
+                    >
+                      {backupTargets.map((bt) => (
+                        <option key={bt.id} value={bt.id}>
+                          {bt.name} ({String(bt.target_type).toUpperCase()})
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      className="glass-input"
+                      style={{ flex: 1.4, minWidth: '150px', padding: '0.3rem 0.5rem', fontSize: '0.74rem' }}
+                      placeholder="Paths (comma-sep, optional)"
+                      value={resticIncludePaths}
+                      onChange={(e) => setResticIncludePaths(e.target.value)}
+                    />
+                    {canMutate && (
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{ fontSize: '0.74rem', padding: '0.3rem 0.6rem' }}
+                        disabled={runningRestic}
+                        onClick={handleRunResticBackup}
+                      >
+                        {runningRestic ? 'Running Restic...' : 'Restic Backup'}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {resticNotice && (
+                  <div style={{ fontSize: '0.74rem', color: resticNotice.startsWith('✓') ? '#34d399' : '#fca5a5' }}>
+                    {resticNotice}
+                  </div>
+                )}
+                {resticSnapshots.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', maxHeight: '115px', overflowY: 'auto' }}>
+                    {resticSnapshots.slice(0, 6).map((snap: any) => {
+                      const sid = snap.short_id || snap.id;
+                      return (
+                        <div key={sid} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.35rem 0.55rem', borderRadius: '6px', background: 'rgba(56,189,248,0.06)', fontSize: '0.72rem' }}>
+                          <span>
+                            <code>{sid}</code> • {snap.time ? new Date(snap.time).toLocaleString() : ''} {(snap.paths || []).join(', ')}
+                          </span>
+                          {canMutate && (
+                            <button
+                              type="button"
+                              className="btn-glass"
+                              style={{ padding: '0.15rem 0.45rem', fontSize: '0.68rem' }}
+                              disabled={restoringSnapshotId === sid}
+                              onClick={() => handleRestoreResticSnapshot(sid)}
+                            >
+                              {restoringSnapshotId === sid ? 'Restoring...' : 'Restore'}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+            )}
+
+            {enabledModules.documentation && (
             <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
                 <FileText size={18} color="#f59e0b" />
@@ -2756,7 +3265,97 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                 )}
               </div>
             </div>
+            )}
           </div>
+          )}
+
+          {/* Intel AMT / vPro Hardware Out-of-Band Control Card (Module-Gated) */}
+          {enabledModules.intel_amt && isIntelAmtEligible(device) && (
+            <div className="glass-card" id="device-intel-amt-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                  <Cpu size={19} color="#38bdf8" />
+                  <div>
+                    <h3 style={{ fontSize: '1.05rem', fontWeight: 600, margin: 0 }}>
+                      Intel AMT / vPro Hardware Out-of-Band Management
+                    </h3>
+                    <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                      WS-MAN OOB Power Control, Pre-Boot BIOS, Redirection KVM &amp; Per-Device Vaulted MEBx Credentials
+                    </span>
+                  </div>
+                </div>
+                <span className={`status-pill ${device.intel_amt_reachable ? 'status-online' : 'status-reboot'}`} style={{ fontSize: '0.72rem' }}>
+                  {device.intel_amt_reachable ? 'CIRA / OOB Connected' : device.amt_provisioned ? 'Provisioned (LAN / Offline)' : 'Not Provisioned'}
+                </span>
+              </div>
+
+              {canMutate && (
+                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  {(
+                    [
+                      { id: 'power_on', label: 'Power On' },
+                      { id: 'graceful_off', label: 'Graceful Shutdown' },
+                      { id: 'hard_reset', label: 'Hard Reset' },
+                      { id: 'power_cycle', label: 'Power Cycle' },
+                      { id: 'hard_off', label: 'Hard Power Off' },
+                      { id: 'boot_bios', label: 'Boot to BIOS Setup' }
+                    ] as const
+                  ).map((act) => (
+                    <button
+                      key={act.id}
+                      type="button"
+                      className={`btn-glass ${act.id === 'hard_off' ? 'btn-danger' : ''}`}
+                      style={{ fontSize: '0.74rem', padding: '0.28rem 0.6rem' }}
+                      disabled={Boolean(amtPowerBusy)}
+                      onClick={() => handleAmtPower(act.id)}
+                    >
+                      <Power size={12} /> {amtPowerBusy === act.id ? 'Dispatching...' : act.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="btn-glass btn-primary"
+                    style={{ fontSize: '0.74rem', padding: '0.28rem 0.6rem' }}
+                    onClick={() => onOpenRemote(device, false)}
+                  >
+                    <Monitor size={12} /> Hardware KVM Mode
+                  </button>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', alignItems: 'center', paddingTop: '0.5rem', borderTop: '1px solid var(--glass-border)' }}>
+                <span style={{ fontSize: '0.76rem', color: 'var(--text-dim)' }}>
+                  MEBx Credential Vault:{' '}
+                  <code style={{ color: 'var(--primary)' }}>
+                    {revealedAmtMebx ? revealedAmtMebx : hasAmtMebx ? '••••••••••••••••' : 'Not Provisioned'}
+                  </code>
+                </span>
+                {canMutate && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-glass"
+                      style={{ fontSize: '0.73rem', padding: '0.22rem 0.55rem' }}
+                      disabled={amtProvisionBusy}
+                      onClick={handleProvisionMebx}
+                    >
+                      <KeyRound size={12} /> {amtProvisionBusy ? 'Generating...' : hasAmtMebx ? 'Rotate Randomized MEBx' : 'Provision Randomized MEBx'}
+                    </button>
+                    {hasAmtMebx && !revealedAmtMebx && (
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{ fontSize: '0.73rem', padding: '0.22rem 0.55rem', color: 'var(--primary)' }}
+                        onClick={handleRevealAmtMebx}
+                      >
+                        <Eye size={12} /> Reveal MEBx (MFA)
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Technician Runbook Notes & Session Recordings */}
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.5rem' }}>
@@ -3117,12 +3716,29 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                 Automated application inventory normalized against National Vulnerability Database (NVD) with automated PSA ticket generation
               </span>
             </div>
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+              {canMutate && deviceStatus === 'online' && (
+                <button
+                  type="button"
+                  className="btn-glass"
+                  style={{ fontSize: '0.74rem' }}
+                  disabled={runningDeepScan}
+                  onClick={handleDeepTelemetryScan}
+                >
+                  <RotateCw size={12} className={runningDeepScan ? 'spin' : ''} /> {runningDeepScan ? 'Scanning Packages...' : 'Rescan Packages'}
+                </button>
+              )}
               <span className="status-pill status-isolated" style={{ fontSize: '0.72rem' }}>
                 {softwareItems.filter((s) => s.highest_cvss >= 7.0).length} High/Critical CVEs
               </span>
             </div>
           </div>
+
+          {softActionMsg && (
+            <div style={{ padding: '0.65rem 0.9rem', borderRadius: '8px', fontSize: '0.8rem', background: softActionMsg.startsWith('✓') ? 'rgba(16,185,129,0.12)' : 'rgba(239,68,68,0.12)', border: `1px solid ${softActionMsg.startsWith('✓') ? 'rgba(16,185,129,0.35)' : 'rgba(239,68,68,0.35)'}`, color: softActionMsg.startsWith('✓') ? '#34d399' : '#fca5a5' }}>
+              {softActionMsg}
+            </div>
+          )}
 
           <div className="glass-card" style={{ padding: 0 }}>
             <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
@@ -3150,7 +3766,14 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                       return (
                         <tr key={soft.id}>
                           <td>
-                            <strong>{soft.name}</strong>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                              <strong>{soft.name}</strong>
+                              {soft.package_manager && (
+                                <span className="status-pill" style={{ fontSize: '0.65rem', background: 'rgba(56,189,248,0.1)', color: '#38bdf8', border: '1px solid rgba(56,189,248,0.25)' }}>
+                                  {soft.package_manager}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td style={{ color: 'var(--text-dim)', fontSize: '0.82rem' }}>{soft.publisher || 'Third Party'}</td>
                           <td><code>{soft.version}</code></td>
@@ -3188,16 +3811,29 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                             )}
                           </td>
                           <td>
-                            {soft.cve_count > 0 && canMutate && (
-                              <button
-                                className="btn-glass btn-primary"
-                                style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                                disabled={upgradingSoftId === soft.id}
-                                onClick={() => handleUpgradeSoftware(soft)}
-                              >
-                                {upgradingSoftId === soft.id ? 'Patching...' : 'Auto-Remediate'}
-                              </button>
-                            )}
+                            <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                              {soft.cve_count > 0 && canMutate && (
+                                <button
+                                  className="btn-glass btn-primary"
+                                  style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
+                                  disabled={upgradingSoftId === soft.id}
+                                  onClick={() => handleUpgradeSoftware(soft)}
+                                >
+                                  {upgradingSoftId === soft.id ? 'Patching...' : 'Auto-Remediate'}
+                                </button>
+                              )}
+                              {canMutate && (
+                                <button
+                                  type="button"
+                                  className="btn-glass btn-danger"
+                                  style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
+                                  disabled={uninstallingSoftId === soft.id}
+                                  onClick={() => handleUninstallSoftware(soft)}
+                                >
+                                  <Trash2 size={11} /> {uninstallingSoftId === soft.id ? 'Uninstalling...' : 'Silent Uninstall'}
+                                </button>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );
@@ -3439,6 +4075,118 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
         secretType="custom_field_secret"
         deviceId={device.id}
       />
+
+      <MfaChallengeModal
+        isOpen={showOsKeyMfa}
+        onClose={() => setShowOsKeyMfa(false)}
+        onSuccess={() => {
+          setShowOsKeyMfa(false);
+          handleRevealOsKey();
+        }}
+        title="Step-Up MFA: Reveal OS Product Key"
+        description={`Verify your 6-digit authenticator code to decrypt the escrowed OS product/license key for ${device.hostname}.`}
+        secretType="os_product_key"
+        deviceId={device.id}
+      />
+
+      <MfaChallengeModal
+        isOpen={showAmtMebxMfa}
+        onClose={() => setShowAmtMebxMfa(false)}
+        onSuccess={() => {
+          setShowAmtMebxMfa(false);
+          handleRevealAmtMebx();
+        }}
+        title="Step-Up MFA: Reveal Intel AMT MEBx Credential"
+        description={`Verify your 6-digit authenticator code to decrypt the per-device MEBx administrator password for ${device.hostname}.`}
+        secretType="amt_mebx_password"
+        deviceId={device.id}
+      />
+
+      {showSendNoticeModal && (
+        <div className="modal-backdrop" onClick={() => setShowSendNoticeModal(false)}>
+          <div className="glass-modal" style={{ maxWidth: '540px', padding: '1.5rem' }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <Bell size={18} color="#a78bfa" />
+                <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700 }}>
+                  Send Interactive Desktop Notice — {device.hostname}
+                </h3>
+              </div>
+              <button type="button" className="btn-glass btn-icon" onClick={() => setShowSendNoticeModal(false)}>
+                ×
+              </button>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.65rem' }}>
+                <div>
+                  <label className="form-label">Banner Mode</label>
+                  <select className="glass-select" value={noticeBannerType} onChange={(e) => setNoticeBannerType(e.target.value as any)}>
+                    <option value="notice">Standard Interactive Notice</option>
+                    <option value="reboot_prompt">Reboot Prompt (Snooze / Countdown)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="form-label">Countdown Timer (Seconds)</label>
+                  <input type="number" min={0} max={3600} className="glass-input" value={noticeCountdownSec} onChange={(e) => setNoticeCountdownSec(Number(e.target.value) || 0)} />
+                </div>
+              </div>
+              <div>
+                <label className="form-label">Headline</label>
+                <input type="text" className="glass-input" value={noticeTitle} onChange={(e) => setNoticeTitle(e.target.value)} />
+              </div>
+              <div>
+                <label className="form-label">Message Body</label>
+                <textarea className="glass-input" rows={3} value={noticeMessage} onChange={(e) => setNoticeMessage(e.target.value)} />
+              </div>
+              <div>
+                <label className="form-label">Optional Action URL</label>
+                <input type="text" className="glass-input" placeholder="https://status.example.com" value={noticeOpenUrl} onChange={(e) => setNoticeOpenUrl(e.target.value)} />
+              </div>
+              {bannerAcks.length > 0 && (
+                <div style={{ maxHeight: '115px', overflowY: 'auto', padding: '0.5rem', borderRadius: '6px', background: 'rgba(148,163,184,0.08)', fontSize: '0.72rem' }}>
+                  <strong>Recent User Responses:</strong>
+                  {bannerAcks.slice(0, 5).map((a) => (
+                    <div key={a.id} style={{ color: 'var(--text-muted)', marginTop: '0.2rem' }}>
+                      [{a.banner_type}] <strong>{a.action}</strong>{a.snooze_minutes > 0 ? ` (${a.snooze_minutes}m)` : ''} by {a.acknowledged_by || 'user'}
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.4rem' }}>
+                <button type="button" className="btn-glass" onClick={() => setShowSendNoticeModal(false)}>Cancel</button>
+                <button
+                  type="button"
+                  className="btn-glass btn-primary"
+                  disabled={sendingNotice || !noticeTitle.trim()}
+                  onClick={async () => {
+                    setSendingNotice(true);
+                    try {
+                      const r = await sendDeviceBannerNotice(device.id, {
+                        bannerType: noticeBannerType,
+                        title: noticeTitle.trim(),
+                        message: noticeMessage.trim(),
+                        countdownSec: noticeCountdownSec,
+                        openUrlTarget: noticeOpenUrl.trim()
+                      });
+                      setShowSendNoticeModal(false);
+                      setCompanionDeployNotice(
+                        r.success
+                          ? `Interactive ${noticeBannerType} delivered (${r.dispatchedLive ? 'live WSS' : 'queued'}).`
+                          : `Error: ${r.error || 'Failed to dispatch notice.'}`
+                      );
+                      fetchDeviceBannerAcks(device.id).then(setBannerAcks).catch(() => {});
+                    } finally {
+                      setSendingNotice(false);
+                    }
+                  }}
+                >
+                  <Send size={14} /> {sendingNotice ? 'Sending...' : 'Dispatch to Endpoint'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

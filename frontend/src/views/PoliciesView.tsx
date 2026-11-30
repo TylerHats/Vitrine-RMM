@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { ArrowRight, Sliders, Edit3, X, Clock, KeyRound, ShieldCheck, Database, Zap, Plus, Trash2, Bell, AlertCircle, Upload, Monitor } from 'lucide-react';
-import { Policy, Device, Tenant, ConditionAlertRule, BackupPolicy, MdmProfile, AuthUser, TrayMenuItem } from '../types/index.js';
+import { Policy, Device, Tenant, ConditionAlertRule, BackupPolicy, AuthUser, TrayMenuItem, BannerConfig, RbacUser, CustomFieldDefinition } from '../types/index.js';
 import {
   fetchPolicies,
   updatePolicy,
@@ -9,10 +9,12 @@ import {
   evaluatePolicyConditions,
   fetchEffectiveDevicePolicy,
   fetchBackupPolicies,
-  fetchMdmProfiles,
-  uploadPolicyTrayIcon
+  uploadPolicyTrayIcon,
+  fetchUsers,
+  fetchCustomFields
 } from '../services/api.js';
 import { canMutateFleet } from '../utils/permissions.js';
+import { DEFAULT_ENABLED_MODULES, type EnabledModulesMap } from '../utils/modules.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { IconCropModal } from '../components/IconCropModal.js';
 
@@ -20,6 +22,7 @@ interface PoliciesViewProps {
   devices: Device[];
   tenants?: Tenant[];
   currentUser?: AuthUser | null;
+  enabledModules?: EnabledModulesMap;
 }
 
 interface InheritanceNode {
@@ -53,7 +56,6 @@ interface EffectivePolicy {
   patchDelayDays?: number;
   managedDefenderEnabled?: boolean;
   backupPolicyId?: string | null;
-  mdmProfileId?: string | null;
   alertRules?: ConditionAlertRule[];
   trayBrandName?: string;
   trayIconUrl?: string;
@@ -90,7 +92,12 @@ function parseTrayMenuItemsFromPolicy(p: Policy | null): TrayMenuItem[] | null {
   return null;
 }
 
-export const PoliciesView: React.FC<PoliciesViewProps> = ({ devices, tenants = [], currentUser }) => {
+export const PoliciesView: React.FC<PoliciesViewProps> = ({
+  devices,
+  tenants = [],
+  currentUser,
+  enabledModules = DEFAULT_ENABLED_MODULES
+}) => {
   const canMutate = canMutateFleet(currentUser);
   const trayIconInputRef = useRef<HTMLInputElement | null>(null);
   const [cropPolicyIconFile, setCropPolicyIconFile] = useState<File | null>(null);
@@ -98,7 +105,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({ devices, tenants = [
   const [trayIconStatus, setTrayIconStatus] = useState<string | null>(null);
   const [policies, setPolicies] = useState<Policy[]>([]);
   const [backupPolicies, setBackupPolicies] = useState<BackupPolicy[]>([]);
-  const [mdmProfiles, setMdmProfiles] = useState<MdmProfile[]>([]);
+  const [usersList, setUsersList] = useState<RbacUser[]>([]);
+  const [customFieldDefs, setCustomFieldDefs] = useState<CustomFieldDefinition[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(devices[0]?.id || '');
   const [effectivePolicy, setEffectivePolicy] = useState<EffectivePolicy | null>(null);
   const [editingPolicy, setEditingPolicy] = useState<Policy | null>(null);
@@ -166,6 +174,39 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({ devices, tenants = [
     setEditingPolicy({ ...editingPolicy, tray_menu_items: items });
   };
 
+  const DEFAULT_BANNER_CFG: BannerConfig = {
+    title: 'IT Maintenance & System Update Notice',
+    body: 'Critical security updates have been staged on this endpoint. Save any open work and restart when convenient.',
+    accentColor: '#38bdf8',
+    headerLabel: 'IT Support Notification',
+    themeMode: 'inherit',
+    openUrlLabel: 'Open Details',
+    openUrlTarget: '',
+    allowAcknowledge: true,
+    allowDismiss: true,
+    allowSnooze: true,
+    snoozeIntervalsMin: [15, 30, 60, 120, 240],
+    allowRebootNow: true,
+    countdownSec: 300
+  };
+  const getEditingBannerCfg = (pol: Policy): BannerConfig => ({
+    ...DEFAULT_BANNER_CFG,
+    ...(pol.banner_config || {}),
+    snoozeIntervalsMin:
+      Array.isArray(pol.banner_config?.snoozeIntervalsMin) && pol.banner_config.snoozeIntervalsMin.length > 0
+        ? pol.banner_config.snoozeIntervalsMin
+        : DEFAULT_BANNER_CFG.snoozeIntervalsMin
+  });
+  const handleUpdateBannerCfg = (patch: Partial<BannerConfig>) => {
+    if (!editingPolicy) return;
+    setEditingPolicy({
+      ...editingPolicy,
+      banner_config: { ...getEditingBannerCfg(editingPolicy), ...patch }
+    });
+  };
+  const [trayPreviewToast, setTrayPreviewToast] = useState<string | null>(null);
+  const [bannerPreviewMode, setBannerPreviewMode] = useState<'notice' | 'reboot_prompt'>('reboot_prompt');
+
   const handleTrayIconFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (trayIconInputRef.current) trayIconInputRef.current.value = '';
@@ -208,7 +249,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({ devices, tenants = [
   const loadPolicies = useCallback(() => {
     fetchPolicies().then(setPolicies).catch(() => {});
     fetchBackupPolicies().then(setBackupPolicies).catch(() => {});
-    fetchMdmProfiles().then(setMdmProfiles).catch(() => {});
+    fetchUsers().then(setUsersList).catch(() => {});
+    fetchCustomFields().then(setCustomFieldDefs).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -317,7 +359,6 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({ devices, tenants = [
           ? (editingPolicy.defender_managed ?? editingPolicy.managed_defender_enabled ?? 1)
           : (editingPolicy.defender_managed ?? editingPolicy.managed_defender_enabled ?? undefined),
         backup_policy_id: isGlobal ? (editingPolicy.backup_policy_id || null) : editingPolicy.backup_policy_id,
-        mdm_profile_id: isGlobal ? (editingPolicy.mdm_profile_id || null) : editingPolicy.mdm_profile_id,
         patch_reboot_enforcement: isGlobal
           ? (editingPolicy.patch_reboot_enforcement || '')
           : (editingPolicy.patch_reboot_enforcement ?? undefined),
@@ -363,6 +404,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({ devices, tenants = [
         tray_support_phone: editingPolicy.tray_support_phone ?? undefined,
         tray_support_email: editingPolicy.tray_support_email ?? undefined,
         tray_menu_items: trayItemsToSave,
+        banner_config: editingPolicy.banner_config ?? undefined,
         companion_auto_deploy:
           editingPolicy.companion_auto_deploy === undefined || editingPolicy.companion_auto_deploy === null
             ? undefined
@@ -1021,10 +1063,10 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({ devices, tenants = [
                 </div>
               </div>
 
-              {/* NinjaOne Parity: Patch Deployment Rings, Managed Endpoint Security, Backup & MDM Bindings */}
+              {/* NinjaOne Parity: Patch Deployment Rings, Managed Endpoint Security & Backup Bindings */}
               <div style={{ background: 'rgba(56, 189, 248, 0.05)', border: '1px solid rgba(56, 189, 248, 0.22)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ fontWeight: 600, fontSize: '0.9rem', color: '#38bdf8' }}>
-                  Patch Ring Rollout, Endpoint Security, Backup &amp; MDM Bindings
+                  Patch Ring Rollout, Endpoint Security &amp; Backup Bindings
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.85rem' }}>
                   <div>
@@ -1055,7 +1097,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({ devices, tenants = [
                     />
                   </div>
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.85rem' }}>
+                {enabledModules.backups && (
                   <div>
                     <label style={{ fontSize: '0.76rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
                       Endpoint Backup Policy
@@ -1073,24 +1115,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({ devices, tenants = [
                       ))}
                     </select>
                   </div>
-                  <div>
-                    <label style={{ fontSize: '0.76rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
-                      MDM / OS Configuration Profile
-                    </label>
-                    <select
-                      className="glass-select"
-                      value={editingPolicy.mdm_profile_id || ''}
-                      onChange={(e) => setEditingPolicy({ ...editingPolicy, mdm_profile_id: e.target.value || null })}
-                    >
-                      <option value="">-- Inherit / Unbound --</option>
-                      {mdmProfiles.map((mp) => (
-                        <option key={mp.id} value={mp.id}>
-                          {mp.name} ({mp.platform})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
+                )}
                 <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap', fontSize: '0.8rem' }}>
                   <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', cursor: 'pointer' }}>
                     <input
@@ -1847,90 +1872,396 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({ devices, tenants = [
                   </div>
                 </div>
 
-                {/* Interactive Popup Menu Builder */}
-                <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-main)' }}>
-                      Popup Context Menu Actions ({getEditingTrayItems(editingPolicy).length})
-                    </span>
-                    <button
-                      type="button"
-                      className="btn-glass"
-                      style={{ fontSize: '0.72rem', padding: '0.22rem 0.55rem' }}
-                      onClick={handleAddTrayMenuItem}
-                    >
-                      <Plus size={12} /> Add Menu Item
-                    </button>
-                  </div>
-
-                  {getEditingTrayItems(editingPolicy).map((item, idx) => (
-                    <div
-                      key={item.id || idx}
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'auto 1.1fr 1fr 1.1fr auto',
-                        gap: '0.45rem',
-                        alignItems: 'center',
-                        padding: '0.45rem',
-                        borderRadius: '6px',
-                        background: 'rgba(255,255,255,0.03)',
-                        border: '1px solid var(--border-color)'
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={item.enabled !== false}
-                        onChange={(e) => handleUpdateTrayMenuItem(idx, { enabled: e.target.checked })}
-                        title="Enable menu item"
-                      />
-                      <input
-                        type="text"
-                        className="glass-input"
-                        style={{ padding: '0.28rem 0.45rem', fontSize: '0.74rem' }}
-                        placeholder="Menu Label"
-                        value={item.label}
-                        onChange={(e) => handleUpdateTrayMenuItem(idx, { label: e.target.value })}
-                      />
-                      <select
-                        className="glass-select"
-                        style={{ padding: '0.28rem 0.45rem', fontSize: '0.73rem' }}
-                        value={item.action}
-                        onChange={(e) => handleUpdateTrayMenuItem(idx, { action: e.target.value as TrayMenuItem['action'] })}
-                      >
-                        <option value="open_url">Open Support URL</option>
-                        <option value="open_support_ticket">Open Ticket Form</option>
-                        <option value="show_device_info">Show Device Info HUD</option>
-                        <option value="request_remote_help">Request Remote Help</option>
-                        <option value="copy_hostname">Copy Hostname &amp; IP</option>
-                        <option value="custom_message">Show Notice Message</option>
-                      </select>
-                      <input
-                        type="text"
-                        className="glass-input"
-                        style={{ padding: '0.28rem 0.45rem', fontSize: '0.73rem' }}
-                        placeholder={
-                          item.action === 'open_url'
-                            ? 'https://... (or Support URL)'
-                            : item.action === 'custom_message'
-                              ? 'Popup notice text...'
-                              : 'Optional target / email'
-                        }
-                        value={item.target || ''}
-                        onChange={(e) => handleUpdateTrayMenuItem(idx, { target: e.target.value })}
-                      />
+                {/* Interactive Popup Menu Builder + Live Taskbar Tray Preview */}
+                <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '0.75rem', display: 'grid', gridTemplateColumns: 'minmax(0, 1.35fr) minmax(260px, 0.9fr)', gap: '1rem', alignItems: 'start' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-main)' }}>
+                        Popup Context Menu Actions ({getEditingTrayItems(editingPolicy).length})
+                      </span>
                       <button
                         type="button"
-                        className="btn-glass btn-danger btn-icon"
-                        style={{ padding: '0.25rem' }}
-                        onClick={() => handleRemoveTrayMenuItem(idx)}
-                        title="Remove menu item"
+                        className="btn-glass"
+                        style={{ fontSize: '0.72rem', padding: '0.22rem 0.55rem' }}
+                        onClick={handleAddTrayMenuItem}
                       >
-                        <Trash2 size={12} />
+                        <Plus size={12} /> Add Menu Item
                       </button>
                     </div>
-                  ))}
+
+                    {getEditingTrayItems(editingPolicy).map((item, idx) => (
+                      <div
+                        key={item.id || idx}
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '0.4rem',
+                          padding: '0.55rem',
+                          borderRadius: '6px',
+                          background: 'rgba(255,255,255,0.03)',
+                          border: '1px solid var(--border-color)'
+                        }}
+                      >
+                        <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center' }}>
+                          <input
+                            type="checkbox"
+                            checked={item.enabled !== false}
+                            onChange={(e) => handleUpdateTrayMenuItem(idx, { enabled: e.target.checked })}
+                            title="Enable menu item"
+                          />
+                          <input
+                            type="text"
+                            className="glass-input"
+                            style={{ flex: 1, minWidth: 0, padding: '0.32rem 0.5rem', fontSize: '0.76rem' }}
+                            placeholder="Menu Label"
+                            value={item.label}
+                            onChange={(e) => handleUpdateTrayMenuItem(idx, { label: e.target.value })}
+                          />
+                          <button
+                            type="button"
+                            className="btn-glass btn-danger btn-icon"
+                            style={{ padding: '0.28rem', flexShrink: 0 }}
+                            onClick={() => handleRemoveTrayMenuItem(idx)}
+                            title="Remove menu item"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr', gap: '0.45rem' }}>
+                          <select
+                            className="glass-select"
+                            style={{ width: '100%', minWidth: 0, padding: '0.32rem 0.5rem', fontSize: '0.74rem' }}
+                            value={item.action}
+                            onChange={(e) => handleUpdateTrayMenuItem(idx, { action: e.target.value as TrayMenuItem['action'] })}
+                          >
+                            <option value="open_url">Open Support URL</option>
+                            <option value="open_support_ticket">Open Ticket Form</option>
+                            <option value="show_device_info">Show Device Info HUD</option>
+                            <option value="request_remote_help">Request Remote Help</option>
+                            <option value="copy_hostname">Copy Hostname &amp; IP</option>
+                            <option value="custom_message">Show Notice Message</option>
+                          </select>
+                          <input
+                            type="text"
+                            className="glass-input"
+                            style={{ width: '100%', minWidth: 0, padding: '0.32rem 0.5rem', fontSize: '0.74rem' }}
+                            placeholder={
+                              item.action === 'open_url'
+                                ? 'https://... (or Support URL)'
+                                : item.action === 'custom_message'
+                                  ? 'Popup notice text...'
+                                  : 'Optional target / email'
+                            }
+                            value={item.target || ''}
+                            onChange={(e) => handleUpdateTrayMenuItem(idx, { target: e.target.value })}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Live Visual Tray Menu Preview */}
+                  {(() => {
+                    const isDarkPreview = editingPolicy.tray_theme_mode !== 'light';
+                    const brandLabel = editingPolicy.tray_brand_name?.trim() || 'Vitrine RMM Support';
+                    const bgCol = isDarkPreview ? '#0f172a' : '#f8fafc';
+                    const cardCol = isDarkPreview ? '#1e293b' : '#ffffff';
+                    const txtCol = isDarkPreview ? '#f1f5f9' : '#0f172a';
+                    const mutCol = isDarkPreview ? '#94a3b8' : '#64748b';
+                    const brdCol = isDarkPreview ? 'rgba(148,163,184,0.22)' : 'rgba(15,23,42,0.12)';
+                    const visibleItems = getEditingTrayItems(editingPolicy).filter((it) => it.enabled !== false);
+                    return (
+                      <div style={{ padding: '0.75rem', borderRadius: '10px', background: bgCol, border: `1px solid ${brdCol}`, display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span style={{ fontSize: '0.68rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: mutCol }}>
+                            Live Endpoint Tray Preview
+                          </span>
+                          <span style={{ fontSize: '0.65rem', color: '#34d399' }}>● Connected</span>
+                        </div>
+                        <div style={{ borderRadius: '8px', background: cardCol, border: `1px solid ${brdCol}`, boxShadow: '0 10px 25px rgba(0,0,0,0.28)', overflow: 'hidden', color: txtCol }}>
+                          <div style={{ padding: '0.55rem 0.7rem', borderBottom: `1px solid ${brdCol}`, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                            {editingPolicy.tray_icon_url ? (
+                              <img src={editingPolicy.tray_icon_url} alt="Brand" style={{ width: 20, height: 20, borderRadius: 4, objectFit: 'contain' }} />
+                            ) : (
+                              <div style={{ width: 20, height: 20, borderRadius: 4, background: 'linear-gradient(135deg,#00f2fe,#4facfe)', color: '#0f172a', fontWeight: 800, fontSize: '0.72rem', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                                {brandLabel.slice(0, 1).toUpperCase()}
+                              </div>
+                            )}
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: '0.76rem', fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{brandLabel}</div>
+                              <div style={{ fontSize: '0.64rem', color: mutCol, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {editingPolicy.tray_tooltip || 'Protected & Managed Endpoint'}
+                              </div>
+                            </div>
+                          </div>
+                          {(editingPolicy.tray_support_phone || editingPolicy.tray_support_email) && (
+                            <div style={{ padding: '0.3rem 0.7rem', fontSize: '0.64rem', color: mutCol, borderBottom: `1px solid ${brdCol}` }}>
+                              {editingPolicy.tray_support_phone ? `${editingPolicy.tray_support_phone} ` : ''}
+                              {editingPolicy.tray_support_email ? `• ${editingPolicy.tray_support_email}` : ''}
+                            </div>
+                          )}
+                          <div style={{ padding: '0.25rem 0', display: 'flex', flexDirection: 'column' }}>
+                            {visibleItems.map((it, i) => (
+                              <button
+                                key={it.id || i}
+                                type="button"
+                                onClick={() => setTrayPreviewToast(`Clicked "${it.label || it.action}" (${it.action})`)}
+                                style={{
+                                  textAlign: 'left',
+                                  background: 'transparent',
+                                  border: 'none',
+                                  color: txtCol,
+                                  padding: '0.35rem 0.75rem',
+                                  fontSize: '0.73rem',
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                {it.label || it.action}
+                              </button>
+                            ))}
+                            {visibleItems.length === 0 && (
+                              <div style={{ padding: '0.45rem 0.75rem', fontSize: '0.7rem', color: mutCol }}>No enabled menu items</div>
+                            )}
+                          </div>
+                        </div>
+                        {trayPreviewToast && (
+                          <div style={{ fontSize: '0.67rem', color: '#38bdf8' }}>{trayPreviewToast}</div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
+
+              {/* Visual Dynamic Notice & Reboot Banner Editor */}
+              {(() => {
+                const bCfg = getEditingBannerCfg(editingPolicy);
+                const snoozeText = bCfg.snoozeIntervalsMin.join(', ');
+                const isDarkBanner = bCfg.themeMode !== 'light';
+                return (
+                  <div style={{ background: 'rgba(139, 92, 246, 0.05)', border: '1px solid rgba(139, 92, 246, 0.28)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                      <div>
+                        <span style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-main)' }}>
+                          Visual Dynamic Notice &amp; Reboot Banner Designer
+                        </span>
+                        <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>
+                          Customize interactive end-user notifications and forced/snoozable reboot prompts across Windows, macOS, and Linux
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: '0.35rem' }}>
+                        <button
+                          type="button"
+                          className={`btn-glass ${bannerPreviewMode === 'notice' ? 'btn-primary' : ''}`}
+                          style={{ fontSize: '0.7rem', padding: '0.2rem 0.55rem' }}
+                          onClick={() => setBannerPreviewMode('notice')}
+                        >
+                          Notice Mode
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn-glass ${bannerPreviewMode === 'reboot_prompt' ? 'btn-primary' : ''}`}
+                          style={{ fontSize: '0.7rem', padding: '0.2rem 0.55rem' }}
+                          onClick={() => setBannerPreviewMode('reboot_prompt')}
+                        >
+                          Reboot Prompt Mode
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.2fr) minmax(290px, 1fr)', gap: '1rem', alignItems: 'start' }}>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', minWidth: 0 }}>
+                        <input
+                          type="text"
+                          className="glass-input"
+                          style={{ fontSize: '0.76rem', width: '100%' }}
+                          placeholder="Header Label (e.g. IT Support Notification)"
+                          value={bCfg.headerLabel}
+                          onChange={(e) => handleUpdateBannerCfg({ headerLabel: e.target.value })}
+                        />
+                        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                          <span style={{ fontSize: '0.73rem', color: 'var(--text-dim)', whiteSpace: 'nowrap' }}>Accent</span>
+                          <input
+                            type="color"
+                            value={bCfg.accentColor}
+                            onChange={(e) => handleUpdateBannerCfg({ accentColor: e.target.value })}
+                            style={{ width: 34, height: 32, border: 'none', background: 'transparent', cursor: 'pointer', flexShrink: 0 }}
+                            title="Banner Accent Color"
+                          />
+                          <select
+                            className="glass-select"
+                            style={{ fontSize: '0.74rem', flex: 1, minWidth: 0 }}
+                            value={bCfg.themeMode}
+                            onChange={(e) => handleUpdateBannerCfg({ themeMode: e.target.value as any })}
+                          >
+                            <option value="inherit">Inherit Theme</option>
+                            <option value="dark">Dark Mode</option>
+                            <option value="light">Light Mode</option>
+                            <option value="system">OS Match</option>
+                          </select>
+                        </div>
+                        <input
+                          type="text"
+                          className="glass-input"
+                          style={{ fontSize: '0.78rem', fontWeight: 600 }}
+                          placeholder="Banner Headline"
+                          value={bCfg.title}
+                          onChange={(e) => handleUpdateBannerCfg({ title: e.target.value })}
+                        />
+                        <textarea
+                          className="glass-input"
+                          rows={2}
+                          style={{ fontSize: '0.75rem', resize: 'vertical' }}
+                          placeholder="Banner message body..."
+                          value={bCfg.body}
+                          onChange={(e) => handleUpdateBannerCfg({ body: e.target.value })}
+                        />
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.4fr', gap: '0.5rem' }}>
+                          <input
+                            type="text"
+                            className="glass-input"
+                            style={{ fontSize: '0.74rem' }}
+                            placeholder="Button Label (Open Details)"
+                            value={bCfg.openUrlLabel}
+                            onChange={(e) => handleUpdateBannerCfg({ openUrlLabel: e.target.value })}
+                          />
+                          <input
+                            type="text"
+                            className="glass-input"
+                            style={{ fontSize: '0.74rem' }}
+                            placeholder="Optional Action URL (https://...)"
+                            value={bCfg.openUrlTarget}
+                            onChange={(e) => handleUpdateBannerCfg({ openUrlTarget: e.target.value })}
+                          />
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem' }}>
+                          <div>
+                            <label style={{ fontSize: '0.68rem', color: 'var(--text-dim)', display: 'block' }}>Snooze Options (Minutes CSV)</label>
+                            <input
+                              type="text"
+                              className="glass-input"
+                              style={{ fontSize: '0.74rem' }}
+                              value={snoozeText}
+                              onChange={(e) => {
+                                const nums = e.target.value
+                                  .split(',')
+                                  .map((s) => Number(s.trim()))
+                                  .filter((n) => Number.isFinite(n) && n >= 5);
+                                if (nums.length > 0) handleUpdateBannerCfg({ snoozeIntervalsMin: nums });
+                              }}
+                            />
+                          </div>
+                          <div>
+                            <label style={{ fontSize: '0.68rem', color: 'var(--text-dim)', display: 'block' }}>Reboot Countdown (Seconds)</label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={3600}
+                              className="glass-input"
+                              style={{ fontSize: '0.74rem' }}
+                              value={bCfg.countdownSec}
+                              onChange={(e) => handleUpdateBannerCfg({ countdownSec: Number(e.target.value) || 0 })}
+                            />
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem', fontSize: '0.74rem' }}>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
+                            <input type="checkbox" checked={bCfg.allowAcknowledge} onChange={(e) => handleUpdateBannerCfg({ allowAcknowledge: e.target.checked })} />
+                            Acknowledge Button
+                          </label>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
+                            <input type="checkbox" checked={bCfg.allowDismiss} onChange={(e) => handleUpdateBannerCfg({ allowDismiss: e.target.checked })} />
+                            Dismiss Button
+                          </label>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
+                            <input type="checkbox" checked={bCfg.allowSnooze} onChange={(e) => handleUpdateBannerCfg({ allowSnooze: e.target.checked })} />
+                            Snooze Dropdown
+                          </label>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
+                            <input type="checkbox" checked={bCfg.allowRebootNow} onChange={(e) => handleUpdateBannerCfg({ allowRebootNow: e.target.checked })} />
+                            Reboot Now
+                          </label>
+                        </div>
+                      </div>
+
+                      {/* Real-Time Desktop Modal Preview */}
+                      <div
+                        style={{
+                          borderRadius: '10px',
+                          background: isDarkBanner ? '#0f172a' : '#ffffff',
+                          color: isDarkBanner ? '#f8fafc' : '#0f172a',
+                          border: `1px solid ${isDarkBanner ? 'rgba(148,163,184,0.28)' : 'rgba(15,23,42,0.15)'}`,
+                          overflow: 'hidden',
+                          boxShadow: '0 14px 32px rgba(0,0,0,0.3)'
+                        }}
+                      >
+                        <div style={{ height: '5px', background: bCfg.accentColor }} />
+                        <div style={{ padding: '0.85rem', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                          <div style={{ fontSize: '0.68rem', fontWeight: 700, color: bCfg.accentColor, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                            {bCfg.headerLabel}
+                          </div>
+                          <div style={{ fontSize: '0.92rem', fontWeight: 700 }}>{bCfg.title}</div>
+                          <div
+                            style={{
+                              fontSize: '0.75rem',
+                              lineHeight: 1.45,
+                              padding: '0.6rem',
+                              borderRadius: '6px',
+                              background: isDarkBanner ? 'rgba(255,255,255,0.04)' : '#f1f5f9',
+                              color: isDarkBanner ? '#cbd5e1' : '#334155'
+                            }}
+                          >
+                            {bCfg.body}
+                          </div>
+                          {bannerPreviewMode === 'reboot_prompt' && bCfg.countdownSec > 0 && (
+                            <div style={{ fontSize: '0.72rem', fontWeight: 600, color: bCfg.accentColor }}>
+                              Scheduled countdown: {Math.floor(bCfg.countdownSec / 60)}m {bCfg.countdownSec % 60}s
+                            </div>
+                          )}
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem', paddingTop: '0.3rem' }}>
+                            <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                              {bCfg.openUrlTarget.trim() !== '' && (
+                                <span style={{ padding: '0.25rem 0.55rem', borderRadius: '5px', fontSize: '0.7rem', border: `1px solid ${bCfg.accentColor}`, color: bCfg.accentColor }}>
+                                  {bCfg.openUrlLabel || 'Open URL'}
+                                </span>
+                              )}
+                              {bCfg.allowSnooze && (
+                                <div style={{ display: 'flex', gap: '0.25rem', alignItems: 'center' }}>
+                                  <select style={{ fontSize: '0.68rem', padding: '0.2rem 0.35rem', borderRadius: '4px', background: isDarkBanner ? '#1e293b' : '#e2e8f0', color: 'inherit', border: 'none' }}>
+                                    {bCfg.snoozeIntervalsMin.map((m) => (
+                                      <option key={m} value={m}>{m >= 60 && m % 60 === 0 ? `${m / 60} hr` : `${m} min`}</option>
+                                    ))}
+                                  </select>
+                                  <span style={{ padding: '0.24rem 0.5rem', borderRadius: '5px', fontSize: '0.7rem', background: isDarkBanner ? '#334155' : '#cbd5e1' }}>
+                                    Snooze
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                            <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                              {bCfg.allowDismiss && (
+                                <span style={{ padding: '0.24rem 0.5rem', borderRadius: '5px', fontSize: '0.7rem', background: isDarkBanner ? '#1e293b' : '#e2e8f0' }}>
+                                  Dismiss
+                                </span>
+                              )}
+                              {bCfg.allowAcknowledge && (
+                                <span style={{ padding: '0.24rem 0.55rem', borderRadius: '5px', fontSize: '0.7rem', background: bCfg.accentColor, color: '#0f172a', fontWeight: 700 }}>
+                                  Acknowledge
+                                </span>
+                              )}
+                              {bannerPreviewMode === 'reboot_prompt' && bCfg.allowRebootNow && (
+                                <span style={{ padding: '0.24rem 0.55rem', borderRadius: '5px', fontSize: '0.7rem', background: '#ef4444', color: '#ffffff', fontWeight: 700 }}>
+                                  Reboot Now
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* 4-Tier Condition & State Notification Routing Matrix (Web UI, Email, Direct PSA Ticket) */}
               {editingPolicy.alert_rules && editingPolicy.alert_rules.length > 0 && (
@@ -2067,6 +2398,136 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({ devices, tenants = [
                             </select>
                           </div>
                         </div>
+
+                        {rule.notifyEmail && (
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem', marginTop: '0.25rem', paddingTop: '0.35rem', borderTop: '1px dashed var(--border-color)' }}>
+                            <input
+                              type="text"
+                              className="glass-input"
+                              style={{ padding: '0.25rem 0.45rem', fontSize: '0.71rem' }}
+                              placeholder="Direct email recipients (comma-separated, optional)"
+                              value={(rule.directEmailRecipients || []).join(', ')}
+                              onChange={(e) =>
+                                handleUpdateAlertRule(idx, {
+                                  directEmailRecipients: e.target.value
+                                    .split(/[,;\s]+/)
+                                    .map((s) => s.trim())
+                                    .filter(Boolean)
+                                })
+                              }
+                            />
+                            <select
+                              className="glass-select"
+                              style={{ padding: '0.25rem 0.45rem', fontSize: '0.71rem' }}
+                              value=""
+                              onChange={(e) => {
+                                const uid = e.target.value;
+                                if (!uid) return;
+                                const cur = new Set(rule.directEmailUserIds || []);
+                                if (cur.has(uid)) cur.delete(uid);
+                                else cur.add(uid);
+                                handleUpdateAlertRule(idx, { directEmailUserIds: Array.from(cur) });
+                              }}
+                            >
+                              <option value="">
+                                {rule.directEmailUserIds?.length
+                                  ? `Tagged Direct Users (${rule.directEmailUserIds.length}): Toggle...`
+                                  : 'Add Specific Vitrine User Email...'}
+                              </option>
+                              {usersList.map((u) => {
+                                const picked = (rule.directEmailUserIds || []).includes(u.id);
+                                return (
+                                  <option key={u.id} value={u.id}>
+                                    {picked ? '✓ ' : ''}{u.username} ({u.email})
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          </div>
+                        )}
+
+                        {rule.conditionId.startsWith('event_log_match') && (
+                          <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 0.8fr 1fr 0.7fr', gap: '0.4rem', marginTop: '0.2rem' }}>
+                            <input
+                              type="text"
+                              className="glass-input"
+                              style={{ padding: '0.25rem 0.45rem', fontSize: '0.71rem' }}
+                              placeholder="Event IDs CSV (e.g. 4625,7034,41,6008)"
+                              value={rule.eventIdsCsv ?? ''}
+                              onChange={(e) => handleUpdateAlertRule(idx, { eventIdsCsv: e.target.value })}
+                            />
+                            <select
+                              className="glass-select"
+                              style={{ padding: '0.25rem 0.45rem', fontSize: '0.71rem' }}
+                              value={rule.eventLogName ?? 'System'}
+                              onChange={(e) => handleUpdateAlertRule(idx, { eventLogName: e.target.value })}
+                            >
+                              <option value="">Any Log</option>
+                              <option value="System">System</option>
+                              <option value="Application">Application</option>
+                              <option value="Security">Security</option>
+                            </select>
+                            <input
+                              type="text"
+                              className="glass-input"
+                              style={{ padding: '0.25rem 0.45rem', fontSize: '0.71rem' }}
+                              placeholder="Source filter (optional)"
+                              value={rule.eventSourceFilter ?? ''}
+                              onChange={(e) => handleUpdateAlertRule(idx, { eventSourceFilter: e.target.value })}
+                            />
+                            <select
+                              className="glass-select"
+                              style={{ padding: '0.25rem 0.45rem', fontSize: '0.71rem' }}
+                              value={rule.eventLevel ?? ''}
+                              onChange={(e) => handleUpdateAlertRule(idx, { eventLevel: e.target.value })}
+                            >
+                              <option value="">Any Level</option>
+                              <option value="Error">Error</option>
+                              <option value="AuditFailure">Audit Failure</option>
+                              <option value="Critical">Critical</option>
+                            </select>
+                          </div>
+                        )}
+
+                        {rule.conditionId.startsWith('custom_field_match') && (
+                          <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 0.7fr 1.1fr', gap: '0.4rem', marginTop: '0.2rem' }}>
+                            <select
+                              className="glass-select"
+                              style={{ padding: '0.25rem 0.45rem', fontSize: '0.71rem' }}
+                              value={rule.customFieldKey ?? ''}
+                              onChange={(e) => handleUpdateAlertRule(idx, { customFieldKey: e.target.value })}
+                            >
+                              <option value="">Select Custom Field...</option>
+                              {customFieldDefs.map((cf) => (
+                                <option key={cf.id} value={cf.key}>
+                                  {cf.label} ({cf.key})
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              className="glass-select"
+                              style={{ padding: '0.25rem 0.45rem', fontSize: '0.71rem' }}
+                              value={rule.customFieldOperator ?? 'eq'}
+                              onChange={(e) => handleUpdateAlertRule(idx, { customFieldOperator: e.target.value as any })}
+                            >
+                              <option value="eq">Equals</option>
+                              <option value="neq">Not Equals</option>
+                              <option value="contains">Contains</option>
+                              <option value="gt">&gt; Numeric</option>
+                              <option value="lt">&lt; Numeric</option>
+                              <option value="is_empty">Is Empty</option>
+                              <option value="is_not_empty">Is Set</option>
+                            </select>
+                            <input
+                              type="text"
+                              className="glass-input"
+                              style={{ padding: '0.25rem 0.45rem', fontSize: '0.71rem' }}
+                              placeholder="Target match value..."
+                              value={rule.customFieldTargetValue ?? ''}
+                              onChange={(e) => handleUpdateAlertRule(idx, { customFieldTargetValue: e.target.value })}
+                            />
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>

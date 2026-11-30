@@ -28,13 +28,26 @@ import {
   sanitizeEffectivePolicyForResponse,
   parsePolicyAlertRules,
   parsePolicyTrayMenuItems,
+  parsePolicyBannerConfig,
+  normalizeConsentTimeoutAction,
+  resolveTicketAcrossExternalPsas,
   evaluateFleetAlertConditions,
   syncTicketWithExternalPsas
 } from '../services/policy/index.js';
+import {
+  ensureInitialScriptVersion,
+  recordScriptVersion,
+  ingestScriptCustomFieldsFromOutput
+} from '../services/automation/customFields.js';
 import { installerGenerator, quotePowerShellLiteral } from '../services/agent/installerGenerator.js';
 import { resolveCompiledPosixBinary } from '../services/agent/linuxPackageBuilder.js';
+import { resolveCompiledMacosArtifacts } from '../services/agent/macosPackageBuilder.js';
+import { amtMpsServer } from '../services/amt/mpsServer.js';
 import { resolvePublicIpForDevice } from '../services/agent/checkinProcessor.js';
 import { agentSocketHub } from '../services/agent/socketHub.js';
+import { mediaHub } from '../services/media/mediaHub.js';
+import { assertDeviceNotActiveRelay } from '../services/relays/index.js';
+import { scanSubnetViaRelayOrDirect } from '../services/network/redfishAndSnmp.js';
 import {
   getItflowRuntimeConfig,
   testItflowConnection,
@@ -52,6 +65,17 @@ import {
 } from '../services/itflow/index.js';
 import { sanitizeAndSquareBrandingPng } from '../services/agent/iconProcessor.js';
 import { codeSigningService } from '../services/signing/index.js';
+import {
+  getEnabledModules,
+  setEnabledModules,
+  parseEnabledModules,
+  isModuleEnabled,
+  isGlobalAdminUser,
+  requireModuleEnabled,
+  FEATURE_MODULE_DEFINITIONS,
+  type FeatureModuleKey
+} from '../services/modules/index.js';
+import { executeGlobalSearch } from '../services/search/index.js';
 import { backupService } from '../services/backup/index.js';
 import { systemUpdaterService } from '../services/updater/index.js';
 import {
@@ -109,6 +133,7 @@ import {
   shouldAutoUpdateDeviceRole
 } from '../utils/deviceRole.js';
 import { registerParityRoutes } from './parityRoutes.js';
+import { registerV3Routes } from './v3Routes.js';
 import {
   checkRateLimit,
   isSuperAdminRole,
@@ -209,7 +234,11 @@ function sanitizeDeviceRowForResponse(row: any): any {
   if (!row) return row;
   const copy = { ...row };
   copy.has_bitlocker_key = Boolean(copy.bitlocker_key && String(copy.bitlocker_key).trim() !== '');
+  copy.has_os_product_key = Boolean(copy.os_product_key_encrypted && String(copy.os_product_key_encrypted).trim() !== '');
+  copy.has_amt_mebx_password = Boolean(copy.amt_mebx_password_encrypted && String(copy.amt_mebx_password_encrypted).trim() !== '');
   delete copy.bitlocker_key;
+  delete copy.os_product_key_encrypted;
+  delete copy.amt_mebx_password_encrypted;
   delete copy.agent_auth_token;
   return copy;
 }
@@ -228,13 +257,17 @@ function sanitizeSettingsRowForResponse(row: any): any {
     'oidc_client_secret',
     'psa_webhook_secret',
     'agent_enrollment_secret',
-    'code_signing_api_key'
+    'code_signing_api_key',
+    'amt_mps_tls_key_encrypted'
   ];
   for (const col of secretCols) {
     copy[col] = maskSecretValue(copy[col]);
   }
+  copy.has_amt_mps_tls_key = Boolean(row.amt_mps_tls_key_encrypted && String(row.amt_mps_tls_key_encrypted).trim() !== '');
+  delete copy.amt_mps_tls_key_encrypted;
   copy.meshcentral_connected = meshBridge.getStatus().connected ? 1 : 0;
   copy.backup_key_acknowledged = Boolean(copy.backup_key_acknowledged);
+  copy.enabled_modules = parseEnabledModules(copy.enabled_modules_json);
   if (copy.mesh_external_delete_prompt === 1 || copy.mesh_external_delete_prompt === '1') {
     copy.mesh_external_delete_prompt = 'prompt';
   } else if (copy.mesh_external_delete_prompt === 0 || copy.mesh_external_delete_prompt === '0') {
@@ -540,8 +573,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     }
     if (
       (pathname.startsWith('/api/policies') ||
-        pathname.startsWith('/api/backup-policies') ||
-        pathname.startsWith('/api/mdm-profiles')) &&
+        pathname.startsWith('/api/backup-policies')) &&
       !isSafe &&
       pathname !== '/api/policies/evaluate-conditions'
     ) {
@@ -598,8 +630,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     if (pathname === '/api/policies/evaluate-conditions') return 'alerts:triage';
     if (
       pathname.startsWith('/api/policies') ||
-      pathname.startsWith('/api/backup-policies') ||
-      pathname.startsWith('/api/mdm-profiles')
+      pathname.startsWith('/api/backup-policies')
     ) {
       return 'policies:write';
     }
@@ -655,7 +686,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       pathname.startsWith('/api/discovery') ||
       pathname.startsWith('/api/network-appliances') ||
       pathname.startsWith('/api/virtualization') ||
-      pathname === '/api/reports/qbr'
+      pathname.startsWith('/api/reports/qbr')
     ) {
       return isSafe ? 'devices:read' : 'devices:manage';
     }
@@ -689,6 +720,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
       pathname === '/api/agent/chat' ||
       pathname === '/api/agent/mesh-binary' ||
       pathname === '/api/agent/binary' ||
+      pathname === '/api/agent/ota-manifest' ||
+      pathname.startsWith('/api/agent/ota-binary/') ||
+      pathname === '/api/agent/banner-ack' ||
+      pathname === '/api/agent/filevault-escrow' ||
       /^\/api\/agent\/tasks\/[^/]+\/result$/.test(pathname) ||
       /^\/api\/software-packages\/[^/]+\/download$/.test(pathname) ||
       pathname === '/api/public/portal-config' ||
@@ -706,6 +741,14 @@ export async function registerApiRoutes(server: FastifyInstance) {
       (pathname === '/api/quicksupport/sessions' && request.method === 'POST') ||
       pathname.startsWith('/api/guest-portal/');
 
+    if (pathname.startsWith('/api/guest-portal/') && !isModuleEnabled('guest_access')) {
+      return reply.status(403).send({
+        error: 'The Guest & Third-Party Vendor Access module is disabled by the Global Administrator.',
+        module: 'guest_access',
+        moduleDisabled: true
+      });
+    }
+
     if (isPublicEndpoint) {
       return;
     }
@@ -715,6 +758,30 @@ export async function registerApiRoutes(server: FastifyInstance) {
         error: 'Authentication required. Please sign in to Vitrine RMM.',
         code: 'AUTH_REQUIRED'
       });
+    }
+
+    // Enforce Feature Module toggles (non-Global-Admin roles & disabled operational modules)
+    const resolveRouteFeatureModule = (p: string): FeatureModuleKey | null => {
+      if (
+        p.startsWith('/api/backup-policies') ||
+        p.startsWith('/api/backup-jobs') ||
+        p.startsWith('/api/backup-storage-targets') ||
+        /^\/api\/devices\/[^/]+\/backup(\/|$)/.test(p)
+      ) {
+        return 'backups';
+      }
+      if (p.startsWith('/api/virtualization')) return 'virtualization';
+      if (p.startsWith('/api/discovery') || p.startsWith('/api/network-appliances')) return 'network_topology';
+      if (p.startsWith('/api/documentation')) return 'documentation';
+      if (p.startsWith('/api/psa/tickets') || p.startsWith('/api/psa/time-entries')) return 'psa_ticketing';
+      if (p.startsWith('/api/guest-grants')) return 'guest_access';
+      if (p.startsWith('/api/shadow-it')) return 'shadow_it';
+      if (p.startsWith('/api/amt') || /^\/api\/devices\/[^/]+\/amt(\/|$)/.test(p)) return 'intel_amt';
+      return null;
+    };
+    const gatedModule = resolveRouteFeatureModule(pathname);
+    if (gatedModule && !isModuleEnabled(gatedModule) && !isGlobalAdminUser(request.auth.user)) {
+      return requireModuleEnabled(gatedModule, request, reply);
     }
 
     // Enforce CSRF header (`X-Vitrine-CSRF: 1`) on cookie-authenticated state-mutating requests
@@ -747,6 +814,12 @@ export async function registerApiRoutes(server: FastifyInstance) {
       pathname === '/api/signing/sign' ||
       pathname === '/api/code-signing/test' ||
       pathname === '/api/proxy-tls/test' ||
+      pathname === '/api/proxy-tls/upload-probe' ||
+      pathname === '/api/proxy-tls/download-probe' ||
+      pathname === '/api/proxy-tls/timeout-probe' ||
+      pathname === '/api/signing/test-sign' ||
+      (pathname === '/api/modules' && !isSafeMethod) ||
+      pathname.startsWith('/api/migrations/') ||
       pathname === '/api/system/cleanup-vitrine-companions' ||
       pathname === '/api/mesh-servers/local-detect' ||
       (pathname.startsWith('/api/mesh-servers') && !isSafeMethod) ||
@@ -821,6 +894,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
       (request.method === 'POST' && pathname === '/api/devices/query') ||
       (isReadMethod &&
         (pathname === '/api/tenants' ||
+          pathname === '/api/modules' ||
+          pathname === '/api/search' ||
           pathname === '/api/devices' ||
           pathname === '/api/devices/filter-options' ||
           isSafeClientAdminDeviceSubroute ||
@@ -1339,7 +1414,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
       quicksupport_brand_name: qsBrandName,
       quicksupport_icon_url: qsIconUrl,
       quicksupport_theme_mode: qsThemeMode,
-      code_signing_enabled: Boolean(row.code_signing_enabled)
+      code_signing_enabled: Boolean(row.code_signing_enabled),
+      enabled_modules: getEnabledModules()
     };
   });
 
@@ -1349,7 +1425,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
   server.get('/api/auth/status', async (request) => {
     const settings = (db
       .prepare(
-        'SELECT is_onboarded, oobe_completed, oidc_enabled, oidc_issuer_url, oidc_client_id, brand_name, brand_logo_url, primary_color, theme_mode FROM settings WHERE id = 1'
+        'SELECT is_onboarded, oobe_completed, oidc_enabled, oidc_issuer_url, oidc_client_id, brand_name, brand_logo_url, primary_color, theme_mode, enabled_modules_json FROM settings WHERE id = 1'
       )
       .get() || {}) as any;
     const hasOidcConfig = Boolean(
@@ -1363,6 +1439,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       mfaVerifiedUntil: request.auth?.mfaVerifiedUntil || null,
       isOnboarded: Boolean(settings.is_onboarded || settings.oobe_completed),
       oidcEnabled: Boolean(hasOidcConfig && (settings.oidc_enabled ?? 1)),
+      enabled_modules: parseEnabledModules(settings.enabled_modules_json),
       branding: {
         brand_name: settings.brand_name || 'Vitrine RMM',
         brand_logo_url: settings.brand_logo_url || '/branding/logo.png',
@@ -1762,6 +1839,66 @@ export async function registerApiRoutes(server: FastifyInstance) {
     return sanitizeSettingsRowForResponse(row);
   });
 
+  // ============================================================================
+  // Feature Modules & Deep Global Search
+  // ============================================================================
+  server.get('/api/modules', async () => {
+    return {
+      modules: FEATURE_MODULE_DEFINITIONS,
+      enabled: getEnabledModules()
+    };
+  });
+
+  const handleUpdateModules = async (request: FastifyRequest, reply: FastifyReply) => {
+    const body = (request.body || {}) as Record<string, unknown>;
+    const patch = (body.enabled && typeof body.enabled === 'object' ? body.enabled : body) as Record<string, unknown>;
+
+    if (patch.intel_amt === true) {
+      const cfg = (db
+        .prepare(
+          'SELECT amt_mps_fqdn, amt_mps_port, amt_mps_tls_cert_pem, amt_mps_tls_key_encrypted, amt_randomize_mebx_passwords FROM settings WHERE id = 1'
+        )
+        .get() || {}) as Record<string, any>;
+      const missingPrerequisites: string[] = [];
+      if (!String(cfg.amt_mps_fqdn || '').trim()) missingPrerequisites.push('amt_mps_fqdn (MPS Server FQDN)');
+      const port = Number(cfg.amt_mps_port || 0);
+      if (!Number.isFinite(port) || port < 1 || port > 65535) missingPrerequisites.push('amt_mps_port (1-65535)');
+      if (!String(cfg.amt_mps_tls_cert_pem || '').trim()) missingPrerequisites.push('amt_mps_tls_cert_pem (MPS TLS Certificate)');
+      if (!String(cfg.amt_mps_tls_key_encrypted || '').trim()) missingPrerequisites.push('amt_mps_tls_key (MPS TLS Private Key)');
+      if (Number(cfg.amt_randomize_mebx_passwords || 0) !== 1) missingPrerequisites.push('amt_randomize_mebx_passwords (Enforce Randomized Per-Device MEBx Passwords)');
+
+      if (missingPrerequisites.length > 0) {
+        return reply.status(400).send({
+          success: false,
+          error: `Intel AMT module cannot be enabled until all security prerequisites are configured: ${missingPrerequisites.join(', ')}`,
+          missingPrerequisites
+        });
+      }
+    }
+
+    const updated = setEnabledModules(patch);
+    amtMpsServer.syncFromDatabase();
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, action, details)
+      VALUES (?, ?, 'Feature Modules Updated', ?)
+    `).run(`aud-mod-${crypto.randomUUID()}`, getActorUsername(request), JSON.stringify(updated));
+    return { success: true, enabled: updated };
+  };
+  server.put('/api/modules', handleUpdateModules);
+  server.post('/api/modules', handleUpdateModules);
+
+  server.get('/api/search', async (request) => {
+    const q = request.query as { q?: string; tenantId?: string; limit?: string };
+    const user = request.auth?.user;
+    return executeGlobalSearch({
+      query: q.q || '',
+      tenantId: q.tenantId || null,
+      allowedTenants: getAllowedTenantIds(user),
+      isClientAdmin: user?.role === 'client_admin',
+      limit: q.limit ? Number(q.limit) : 50
+    });
+  });
+
   const handleSaveSettings = async (request: FastifyRequest, reply: FastifyReply) => {
     const body = (request.body || {}) as Record<string, any>;
     const current = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as Record<string, any>;
@@ -1872,6 +2009,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
         smtp_pass = COALESCE(?, smtp_pass),
         smtp_from = COALESCE(?, smtp_from),
         smtp_tls = COALESCE(?, smtp_tls),
+        high_priority_email_recipients = COALESCE(?, high_priority_email_recipients),
+        digest_enabled = COALESCE(?, digest_enabled),
+        digest_schedule = COALESCE(?, digest_schedule),
+        digest_recipients = COALESCE(?, digest_recipients),
         itflow_url = COALESCE(?, itflow_url),
         itflow_api_key = COALESCE(?, itflow_api_key),
         oidc_enabled = COALESCE(?, oidc_enabled),
@@ -1883,11 +2024,17 @@ export async function registerApiRoutes(server: FastifyInstance) {
         code_signing_url = COALESCE(?, code_signing_url),
         code_signing_api_key = COALESCE(?, code_signing_api_key),
         code_signing_enabled = COALESCE(?, code_signing_enabled),
+        code_signing_auth_mode = COALESCE(?, code_signing_auth_mode),
+        code_signing_custom_header = COALESCE(?, code_signing_custom_header),
+        code_signing_timeout_ms = COALESCE(?, code_signing_timeout_ms),
+        code_signing_allow_self_signed = COALESCE(?, code_signing_allow_self_signed),
+        code_signing_auto_resign_on_update = COALESCE(?, code_signing_auto_resign_on_update),
         code_signing_sign_scripts = COALESCE(?, code_signing_sign_scripts),
         code_signing_sign_agents = COALESCE(?, code_signing_sign_agents),
         code_signing_sign_assemblies = COALESCE(?, code_signing_sign_assemblies),
         code_signing_sign_ms2_binary = COALESCE(?, code_signing_sign_ms2_binary),
         code_signing_strict_verify = COALESCE(?, code_signing_strict_verify),
+        enabled_modules_json = COALESCE(?, enabled_modules_json),
         installer_download_role = COALESCE(?, installer_download_role),
         installer_require_ticket = COALESCE(?, installer_require_ticket),
         installer_gui_style = COALESCE(?, installer_gui_style),
@@ -1942,6 +2089,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
         oobe_lock_signed_updates = COALESCE(?, oobe_lock_signed_updates),
         session_idle_timeout_min = COALESCE(?, session_idle_timeout_min),
         session_timeout_min = COALESCE(?, session_timeout_min),
+        amt_mps_fqdn = COALESCE(?, amt_mps_fqdn),
+        amt_mps_port = COALESCE(?, amt_mps_port),
+        amt_mps_tls_cert_pem = COALESCE(?, amt_mps_tls_cert_pem),
+        amt_mps_tls_key_encrypted = COALESCE(?, amt_mps_tls_key_encrypted),
+        amt_randomize_mebx_passwords = COALESCE(?, amt_randomize_mebx_passwords),
         updated_at = CURRENT_TIMESTAMP
       WHERE id = 1
     `).run(
@@ -1959,6 +2111,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
       resolveSecretUpdate('smtp_pass'),
       body.smtp_from ?? null,
       body.smtp_tls != null ? (body.smtp_tls ? 1 : 0) : null,
+      body.high_priority_email_recipients !== undefined ? String(body.high_priority_email_recipients || '').trim() : null,
+      body.digest_enabled != null ? (body.digest_enabled ? 1 : 0) : null,
+      body.digest_schedule !== undefined ? String(body.digest_schedule || 'daily').trim() : null,
+      body.digest_recipients !== undefined ? String(body.digest_recipients || '').trim() : null,
       body.itflow_url ?? null,
       resolveSecretUpdate('itflow_api_key'),
       resolvedOidcEnabled,
@@ -1970,11 +2126,23 @@ export async function registerApiRoutes(server: FastifyInstance) {
       body.code_signing_url ?? null,
       resolveSecretUpdate('code_signing_api_key'),
       body.code_signing_enabled != null ? (body.code_signing_enabled ? 1 : 0) : null,
+      body.code_signing_auth_mode !== undefined ? String(body.code_signing_auth_mode).trim() : null,
+      body.code_signing_custom_header !== undefined ? String(body.code_signing_custom_header).trim() : null,
+      body.code_signing_timeout_ms != null && Number.isFinite(Number(body.code_signing_timeout_ms))
+        ? Math.max(3000, Math.min(180000, Number(body.code_signing_timeout_ms)))
+        : null,
+      body.code_signing_allow_self_signed != null ? (body.code_signing_allow_self_signed ? 1 : 0) : null,
+      body.code_signing_auto_resign_on_update != null ? (body.code_signing_auto_resign_on_update ? 1 : 0) : null,
       body.code_signing_sign_scripts != null ? (body.code_signing_sign_scripts ? 1 : 0) : null,
       body.code_signing_sign_agents != null ? (body.code_signing_sign_agents ? 1 : 0) : null,
       body.code_signing_sign_assemblies != null ? (body.code_signing_sign_assemblies ? 1 : 0) : null,
       body.code_signing_sign_ms2_binary != null ? (body.code_signing_sign_ms2_binary ? 1 : 0) : null,
       body.code_signing_strict_verify != null ? (body.code_signing_strict_verify ? 1 : 0) : null,
+      body.enabled_modules !== undefined
+        ? JSON.stringify(parseEnabledModules(body.enabled_modules))
+        : body.enabled_modules_json !== undefined
+          ? JSON.stringify(parseEnabledModules(body.enabled_modules_json))
+          : null,
       body.installer_download_role ?? null,
       body.installer_require_ticket != null ? (body.installer_require_ticket ? 1 : 0) : null,
       body.installer_gui_style ?? null,
@@ -2032,8 +2200,19 @@ export async function registerApiRoutes(server: FastifyInstance) {
         : null,
       body.session_timeout_min != null && Number.isFinite(Number(body.session_timeout_min))
         ? Math.max(1, Math.min(43_200, Number(body.session_timeout_min)))
-        : null
+        : null,
+      body.amt_mps_fqdn !== undefined ? String(body.amt_mps_fqdn || '').trim() : null,
+      body.amt_mps_port != null && Number.isFinite(Number(body.amt_mps_port))
+        ? Math.max(1, Math.min(65535, Number(body.amt_mps_port)))
+        : null,
+      body.amt_mps_tls_cert_pem !== undefined ? String(body.amt_mps_tls_cert_pem || '').trim() : null,
+      body.amt_mps_tls_key !== undefined && String(body.amt_mps_tls_key).trim() && !isMaskedSecret(String(body.amt_mps_tls_key).trim())
+        ? encryptVaultSecret(String(body.amt_mps_tls_key).trim())
+        : null,
+      body.amt_randomize_mebx_passwords != null ? (body.amt_randomize_mebx_passwords ? 1 : 0) : null
     );
+
+    amtMpsServer.syncFromDatabase();
 
     await meshBridge.reconnectAndWait(3500);
 
@@ -3190,12 +3369,17 @@ export async function registerApiRoutes(server: FastifyInstance) {
       roleLower.includes('server') ||
       roleLower.includes('controller') ||
       roleLower.includes('hypervisor');
+    const screenLocked = Boolean(access.device.screen_locked);
+    const atLoginScreen = Boolean(access.device.at_login_screen);
+    const bypassed = isUnattendedRole || screenLocked || atLoginScreen;
     return {
-      requireConsent: policy.requireRemoteConsent && !isUnattendedRole,
+      requireConsent: policy.requireRemoteConsent && !bypassed,
       timeoutSec: policy.consentTimeoutSec,
-      timeoutAction: policy.consentTimeoutAction,
+      timeoutAction: normalizeConsentTimeoutAction(policy.consentTimeoutAction),
       autoLockOnDisconnect: policy.autoLockOnDisconnect,
-      bypassedDueToLockScreen: isUnattendedRole
+      bypassedDueToLockScreen: bypassed,
+      screenLocked,
+      atLoginScreen
     };
   });
 
@@ -3440,7 +3624,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
     laps_static_password: maskSecretValue(p.laps_static_password),
     overrides: safeJsonParse<string[]>(p.overrides_json, []),
     alert_rules: parsePolicyAlertRules(p.alert_rules_json, p.tier, p.target_id),
-    tray_menu_items: p.tray_menu_items_json ? parsePolicyTrayMenuItems(p.tray_menu_items_json) : null
+    tray_menu_items: p.tray_menu_items_json ? parsePolicyTrayMenuItems(p.tray_menu_items_json) : null,
+    banner_config: parsePolicyBannerConfig(p.banner_config_json)
   });
 
   const resolvePolicyTenantId = (tier?: string | null, targetId?: string | null): string | null => {
@@ -3527,6 +3712,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     'tray_support_phone',
     'tray_support_email',
     'tray_menu_items_json',
+    'banner_config_json',
     'companion_auto_deploy'
   ];
 
@@ -3570,6 +3756,13 @@ export async function registerApiRoutes(server: FastifyInstance) {
           ? body.tray_menu_items_json
           : null;
 
+    const bannerConfigJson =
+      body.banner_config !== undefined
+        ? JSON.stringify(parsePolicyBannerConfig(JSON.stringify(body.banner_config)))
+        : body.banner_config_json !== undefined
+          ? body.banner_config_json
+          : null;
+
     db.prepare(`
       INSERT INTO policies (
         id, name, tier, target_id, telemetry_interval_sec, require_remote_consent,
@@ -3588,10 +3781,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
         psa_flap_grace_minutes, auto_patch_cve_min_cvss,
         tray_brand_name, tray_icon_url, tray_theme_mode, tray_enabled,
         tray_tooltip, tray_support_url, tray_support_phone, tray_support_email,
-        tray_menu_items_json, companion_auto_deploy,
+        tray_menu_items_json, banner_config_json, companion_auto_deploy,
         overrides_json, alert_rules_json
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `).run(
       id,
@@ -3601,7 +3794,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       Number(body.telemetry_interval_sec ?? 30),
       body.require_remote_consent !== undefined ? (body.require_remote_consent ? 1 : 0) : 1,
       Number(body.consent_timeout_sec ?? 30),
-      body.consent_timeout_action || 'cancel',
+      normalizeConsentTimeoutAction(body.consent_timeout_action),
       body.auto_lock_on_disconnect !== undefined ? (body.auto_lock_on_disconnect ? 1 : 0) : 1,
       body.patch_schedule || 'Tuesdays @ 02:00 AM',
       body.patch_reboot_enforcement || 'Prompt 4h, then force reboot',
@@ -3644,6 +3837,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       String(body.tray_support_phone || ''),
       String(body.tray_support_email || ''),
       trayMenuItemsJson,
+      bannerConfigJson,
       body.companion_auto_deploy !== undefined ? (body.companion_auto_deploy ? 1 : 0) : 0,
       JSON.stringify(explicitOverrides),
       alertRulesJson
@@ -3741,6 +3935,17 @@ export async function registerApiRoutes(server: FastifyInstance) {
     if (normalizedTrayMenuJson !== undefined) {
       body.tray_menu_items_json = normalizedTrayMenuJson;
     }
+    const normalizedBannerConfigJson =
+      body.banner_config !== undefined
+        ? body.banner_config === null
+          ? null
+          : JSON.stringify(parsePolicyBannerConfig(JSON.stringify(body.banner_config)))
+        : body.banner_config_json !== undefined
+          ? body.banner_config_json
+          : undefined;
+    if (normalizedBannerConfigJson !== undefined) {
+      body.banner_config_json = normalizedBannerConfigJson;
+    }
     for (const col of OVERRIDABLE_POLICY_COLUMNS) {
       if (body[col] !== undefined && body[col] !== existing[col]) {
         prevOverrides.add(col);
@@ -3764,7 +3969,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       require_remote_consent:
         body.require_remote_consent !== undefined ? (body.require_remote_consent ? 1 : 0) : existing.require_remote_consent,
       consent_timeout_sec: body.consent_timeout_sec ?? existing.consent_timeout_sec,
-      consent_timeout_action: body.consent_timeout_action ?? existing.consent_timeout_action,
+      consent_timeout_action: normalizeConsentTimeoutAction(body.consent_timeout_action ?? existing.consent_timeout_action),
       auto_lock_on_disconnect:
         body.auto_lock_on_disconnect !== undefined ? (body.auto_lock_on_disconnect ? 1 : 0) : existing.auto_lock_on_disconnect,
       patch_schedule: body.patch_schedule ?? existing.patch_schedule,
@@ -3926,7 +4131,6 @@ export async function registerApiRoutes(server: FastifyInstance) {
       defenderVal !== undefined ||
       bitlockerVal !== undefined ||
       body.backup_policy_id !== undefined ||
-      body.mdm_profile_id !== undefined ||
       body.tray_brand_name !== undefined ||
       body.tray_icon_url !== undefined ||
       body.tray_theme_mode !== undefined ||
@@ -3937,6 +4141,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
       body.tray_support_email !== undefined ||
       body.tray_menu_items !== undefined ||
       body.tray_menu_items_json !== undefined ||
+      body.banner_config !== undefined ||
+      body.banner_config_json !== undefined ||
       body.companion_auto_deploy !== undefined
     ) {
       db.prepare(`
@@ -3946,7 +4152,6 @@ export async function registerApiRoutes(server: FastifyInstance) {
           defender_managed = COALESCE(?, defender_managed),
           bitlocker_enforced = COALESCE(?, bitlocker_enforced),
           backup_policy_id = ?,
-          mdm_profile_id = ?,
           tray_brand_name = COALESCE(?, tray_brand_name),
           tray_icon_url = COALESCE(?, tray_icon_url),
           tray_theme_mode = COALESCE(?, tray_theme_mode),
@@ -3956,6 +4161,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
           tray_support_phone = COALESCE(?, tray_support_phone),
           tray_support_email = COALESCE(?, tray_support_email),
           tray_menu_items_json = ?,
+          banner_config_json = ?,
           companion_auto_deploy = COALESCE(?, companion_auto_deploy)
         WHERE id = ?
       `).run(
@@ -3964,7 +4170,6 @@ export async function registerApiRoutes(server: FastifyInstance) {
         defenderVal != null ? (defenderVal ? 1 : 0) : null,
         bitlockerVal != null ? (bitlockerVal ? 1 : 0) : null,
         body.backup_policy_id !== undefined ? body.backup_policy_id : existing.backup_policy_id ?? null,
-        body.mdm_profile_id !== undefined ? body.mdm_profile_id : existing.mdm_profile_id ?? null,
         body.tray_brand_name !== undefined ? String(body.tray_brand_name) : null,
         body.tray_icon_url !== undefined ? String(body.tray_icon_url) : null,
         body.tray_theme_mode !== undefined ? String(body.tray_theme_mode) : null,
@@ -3974,6 +4179,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
         body.tray_support_phone !== undefined ? String(body.tray_support_phone) : null,
         body.tray_support_email !== undefined ? String(body.tray_support_email) : null,
         body.tray_menu_items_json !== undefined ? body.tray_menu_items_json : existing.tray_menu_items_json ?? null,
+        body.banner_config_json !== undefined ? body.banner_config_json : existing.banner_config_json ?? null,
         body.companion_auto_deploy !== undefined ? (body.companion_auto_deploy ? 1 : 0) : null,
         id
       );
@@ -4427,8 +4633,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const paramsSchemaJson = resolveScriptParametersSchemaJson(body) ?? '[]';
 
     db.prepare(`
-      INSERT INTO scripts (id, name, description, language, code, category, enabled, required_role, is_builtin, tenant_id, parameters_schema_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      INSERT INTO scripts (
+        id, name, description, language, code, category, enabled, required_role, is_builtin, tenant_id,
+        parameters_schema_json, custom_field_key, custom_field_mode, custom_field_pattern
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
     `).run(
       id,
       body.name.trim(),
@@ -4439,8 +4648,19 @@ export async function registerApiRoutes(server: FastifyInstance) {
       body.enabled != null ? (body.enabled ? 1 : 0) : 1,
       isSuperAdminRole(user?.role) ? body.required_role || 'technician' : 'technician',
       tenantId,
-      paramsSchemaJson
+      paramsSchemaJson,
+      body.custom_field_key ? String(body.custom_field_key).trim() : '',
+      body.custom_field_mode ? String(body.custom_field_mode).trim() : 'markers',
+      body.custom_field_pattern ? String(body.custom_field_pattern) : ''
     );
+    recordScriptVersion({
+      scriptId: id,
+      name: body.name.trim(),
+      language: body.language || 'powershell',
+      code: body.code,
+      changeNote: body.change_note || 'Initial version',
+      createdBy: getActorUsername(request)
+    });
     return { success: true, id, script: formatScriptRow(db.prepare('SELECT * FROM scripts WHERE id = ?').get(id)) };
   });
 
@@ -4492,6 +4712,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     }
 
     const nextSchemaJson = resolveScriptParametersSchemaJson(body);
+    ensureInitialScriptVersion(existing);
 
     db.prepare(`
       UPDATE scripts SET
@@ -4503,7 +4724,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
         enabled = COALESCE(?, enabled),
         required_role = COALESCE(?, required_role),
         tenant_id = ?,
-        parameters_schema_json = COALESCE(?, parameters_schema_json)
+        parameters_schema_json = COALESCE(?, parameters_schema_json),
+        custom_field_key = COALESCE(?, custom_field_key),
+        custom_field_mode = COALESCE(?, custom_field_mode),
+        custom_field_pattern = COALESCE(?, custom_field_pattern),
+        updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `).run(
       body.name ?? null,
@@ -4515,9 +4740,27 @@ export async function registerApiRoutes(server: FastifyInstance) {
       isSuperAdminRole(user?.role) ? body.required_role ?? null : null,
       nextTenantId,
       nextSchemaJson,
+      body.custom_field_key !== undefined ? String(body.custom_field_key || '').trim() : null,
+      body.custom_field_mode !== undefined ? String(body.custom_field_mode || 'markers').trim() : null,
+      body.custom_field_pattern !== undefined ? String(body.custom_field_pattern || '') : null,
       id
     );
-    return { success: true, script: formatScriptRow(db.prepare('SELECT * FROM scripts WHERE id = ?').get(id)) };
+    const updatedRow = db.prepare('SELECT * FROM scripts WHERE id = ?').get(id) as any;
+    if (
+      (body.code !== undefined && body.code !== existing.code) ||
+      (body.language !== undefined && body.language !== existing.language) ||
+      (body.name !== undefined && body.name !== existing.name)
+    ) {
+      recordScriptVersion({
+        scriptId: id,
+        name: updatedRow?.name || existing.name,
+        language: updatedRow?.language || existing.language,
+        code: updatedRow?.code || existing.code,
+        changeNote: body.change_note || 'Script updated',
+        createdBy: getActorUsername(request)
+      });
+    }
+    return { success: true, script: formatScriptRow(updatedRow) };
   });
 
   server.delete('/api/scripts/:id', async (request, reply) => {
@@ -4627,8 +4870,14 @@ export async function registerApiRoutes(server: FastifyInstance) {
       const dev = db.prepare('SELECT * FROM devices WHERE id = ?').get(devId) as any;
       if (!dev || !canUserAccessTenant(user, dev.tenant_id)) continue;
 
-      const shellLang: 'powershell' | 'bash' | 'python' =
-        script.language === 'bash' ? 'bash' : script.language === 'python' ? 'python' : 'powershell';
+      const shellLang: 'powershell' | 'bash' | 'python' | 'batch' =
+        script.language === 'bash'
+          ? 'bash'
+          : script.language === 'python'
+            ? 'python'
+            : script.language === 'batch' || script.language === 'cmd'
+              ? 'batch'
+              : 'powershell';
 
       // Bind parameters strictly via VITRINE_PARAM_* environment variables (NEVER string-substitute raw user text into code!)
       const envVars = buildSafeScriptEnvParams(script.parameters_schema_json, {
@@ -4641,7 +4890,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
       const safeRenderedCode = String(script.code || '');
 
       let bridgeCommand = safeRenderedCode;
-      let bridgeShell: 'powershell' | 'bash' = shellLang === 'bash' ? 'bash' : 'powershell';
+      let bridgeShell: 'powershell' | 'bash' | 'batch' =
+        shellLang === 'bash' ? 'bash' : shellLang === 'batch' ? 'batch' : 'powershell';
 
       if (shellLang === 'python') {
         const b64Py = Buffer.from(safeRenderedCode, 'utf8').toString('base64');
@@ -4694,6 +4944,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       if (!execRes.live && !isQueuedCompanion && dev.companion_installed) {
         const taskId = `task-${crypto.randomUUID().slice(0, 10)}`;
         const payloadStr = JSON.stringify({
+          scriptId: script.id,
           executionId: execId,
           language: shellLang,
           shell: shellLang,
@@ -4731,6 +4982,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
         dev.id,
         `Executed "${script.name}" as ${runAs.toUpperCase()} (${statusLabel})`
       );
+
+      if (execRes.live && execRes.exitCode === 0 && execRes.output) {
+        ingestScriptCustomFieldsFromOutput(dev.id, execRes.output, script);
+      }
 
       outputs.push(`[${dev.hostname}] ${execRes.output}`);
       dispatchedCount++;
@@ -5170,6 +5425,17 @@ export async function registerApiRoutes(server: FastifyInstance) {
       id
     );
     const updated = db.prepare('SELECT * FROM psa_tickets WHERE id = ?').get(id) as any;
+    const isClosingOrResolving =
+      (body.status === 'Resolved' || body.status === 'Closed') &&
+      existing.status !== 'Resolved' &&
+      existing.status !== 'Closed';
+    if (isClosingOrResolving) {
+      await resolveTicketAcrossExternalPsas(
+        id,
+        body.note?.trim() || `Ticket marked ${body.status} by ${getActorUsername(request)}`,
+        body.note_type === 'Public' ? 'Public' : 'Internal'
+      ).catch(() => {});
+    }
     if (updated?.external_provider === 'itflow' && updated?.external_ticket_id) {
       await updateItflowTicket(id, {
         subject: updated.title,
@@ -5185,13 +5451,13 @@ export async function registerApiRoutes(server: FastifyInstance) {
           timeWorkedSec: Number(body.time_worked_sec || 0),
           status: updated.status
         }).catch(() => {});
-      } else if (body.status === 'Resolved' && existing.status !== 'Resolved') {
+      } else if (isClosingOrResolving) {
         await addItflowTicketNote({
           localTicketId: id,
           author: getActorUsername(request),
-          body: `Ticket marked Resolved by ${getActorUsername(request)}`,
+          body: `Ticket marked ${body.status} by ${getActorUsername(request)}`,
           noteType: 'Internal',
-          status: 'Resolved'
+          status: updated.status
         }).catch(() => {});
       }
     } else if (updated) {
@@ -5204,12 +5470,12 @@ export async function registerApiRoutes(server: FastifyInstance) {
           timeWorkedSec: Number(body.time_worked_sec || 0)
         }).catch(() => {});
       }
-      if (body.status === 'Resolved' && existing.status !== 'Resolved') {
+      if (isClosingOrResolving && !updated.external_ticket_id) {
         await syncTicketWithExternalPsas({
           localTicketId: id,
           ticketNumber: updated.ticket_number || id,
-          title: `[RESOLVED] ${updated.title}`,
-          details: `Ticket marked Resolved by ${getActorUsername(request)}`,
+          title: `[${String(body.status || 'RESOLVED').toUpperCase()}] ${updated.title}`,
+          details: body.note?.trim() || `Ticket marked ${body.status} by ${getActorUsername(request)}`,
           clientName: updated.client_name,
           priority: updated.priority,
           deviceId: updated.device_id || null,
@@ -5708,6 +5974,84 @@ export async function registerApiRoutes(server: FastifyInstance) {
     };
   });
 
+  server.post('/api/signing/test-sign', async () => {
+    return codeSigningService.runLiveTestSign();
+  });
+
+  server.post('/api/proxy-tls/upload-probe', { bodyLimit: 32 * 1024 * 1024 }, async (request) => {
+    const started = Date.now();
+    let byteLength = 0;
+    if (Buffer.isBuffer(request.body)) {
+      byteLength = request.body.length;
+    } else if (typeof request.body === 'string') {
+      byteLength = Buffer.byteLength(request.body);
+    } else if (request.body && typeof request.body === 'object') {
+      byteLength = Buffer.byteLength(JSON.stringify(request.body));
+    }
+    const elapsedMs = Math.max(1, Date.now() - started);
+    return {
+      success: true,
+      bytesReceived: byteLength,
+      durationMs: elapsedMs,
+      throughputMbps: Number(((byteLength / (1024 * 1024)) / (elapsedMs / 1000)).toFixed(2))
+    };
+  });
+
+  server.get('/api/proxy-tls/download-probe', async (request, reply) => {
+    const query = (request.query || {}) as { sizeMb?: string };
+    const sizeMb = Math.max(1, Math.min(20, Number(query.sizeMb) || 5));
+    const totalBytes = sizeMb * 1024 * 1024;
+    reply.header('Content-Type', 'application/octet-stream');
+    reply.header('Content-Length', String(totalBytes));
+    reply.header('Cache-Control', 'no-store, no-transform');
+    reply.header('X-Accel-Buffering', 'no');
+    const chunk = crypto.randomBytes(64 * 1024);
+    const buf = Buffer.allocUnsafe(totalBytes);
+    for (let offset = 0; offset < totalBytes; offset += chunk.length) {
+      chunk.copy(buf, offset, 0, Math.min(chunk.length, totalBytes - offset));
+    }
+    return reply.send(buf);
+  });
+
+  server.get('/api/proxy-tls/timeout-probe', async (request, reply) => {
+    const query = (request.query || {}) as { seconds?: string };
+    const holdSec = Math.max(1, Math.min(70, Number(query.seconds) || 10));
+    reply.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    });
+    const started = Date.now();
+    reply.raw.write(`data: ${JSON.stringify({ tick: 0, elapsedSec: 0, targetSec: holdSec })}\n\n`);
+    await new Promise<void>((resolve) => {
+      let elapsed = 0;
+      const timer = setInterval(() => {
+        elapsed += 1;
+        try {
+          reply.raw.write(`data: ${JSON.stringify({ tick: elapsed, elapsedSec: elapsed, targetSec: holdSec })}\n\n`);
+        } catch {
+          clearInterval(timer);
+          resolve();
+          return;
+        }
+        if (elapsed >= holdSec) {
+          clearInterval(timer);
+          try {
+            reply.raw.write(`data: ${JSON.stringify({ done: true, durationMs: Date.now() - started, targetSec: holdSec })}\n\n`);
+            reply.raw.end();
+          } catch {}
+          resolve();
+        }
+      }, 1000);
+      request.raw.on('close', () => {
+        clearInterval(timer);
+        resolve();
+      });
+    });
+    return reply;
+  });
+
   server.post('/api/proxy-tls/test', async (request) => {
     const body = (request.body || {}) as {
       tls_mode?: string;
@@ -5789,6 +6133,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
             })();
     const firstSwitch = portRows[0];
 
+    const linkRows = (db.prepare('SELECT * FROM network_topology_links ORDER BY protocol ASC, target_name ASC').all() as any[]).filter((l) =>
+      allowedTenants === null || !l.tenant_id ? allowedTenants === null : allowedTenants.includes(l.tenant_id)
+    );
+
     return {
       coreSwitch: {
         name: firstSwitch?.switch_name || 'No Managed Switch Enrolled Yet',
@@ -5809,13 +6157,37 @@ export async function registerApiRoutes(server: FastifyInstance) {
         totalDiscovered: s.total_discovered,
         unmanaged: s.unmanaged,
         lastScanned: s.last_scanned
+      })),
+      topologyLinks: linkRows.map((l) => ({
+        id: l.id,
+        tenantId: l.tenant_id,
+        sourceDeviceId: l.source_device_id,
+        sourceName: l.source_name,
+        sourceIp: l.source_ip,
+        sourcePort: l.source_port,
+        targetName: l.target_name,
+        targetIp: l.target_ip,
+        targetMac: l.target_mac,
+        targetPort: l.target_port,
+        protocol: l.protocol,
+        vlan: l.vlan,
+        speedMbps: l.speed_mbps,
+        discoveredViaRelayId: l.discovered_via_relay_id,
+        discoveredAt: l.discovered_at
       }))
     };
   });
 
   const handleSubnetScan = async (request: FastifyRequest, reply: FastifyReply) => {
     const user = request.auth?.user;
-    const body = (request.body || {}) as { subnet?: string; probeHost?: string; snmpCommunity?: string; tenant_id?: string };
+    const body = (request.body || {}) as {
+      subnet?: string;
+      probeHost?: string;
+      snmpCommunity?: string;
+      tenant_id?: string;
+      site_id?: string;
+      relay_device_id?: string;
+    };
     const allowedTenants = getAllowedTenantIds(user);
     const fallbackTenant =
       allowedTenants && allowedTenants.length > 0
@@ -5827,15 +6199,23 @@ export async function registerApiRoutes(server: FastifyInstance) {
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
     }
     let discoveredHosts: any[] = [];
+    let scanMeta: { mode?: string; relayHostname?: string | null; failoverUsed?: boolean } = {};
     if (body.subnet) {
       try {
-        const scanRes = await networkDiscoveryService.scanSubnet({
+        const scanRes = await scanSubnetViaRelayOrDirect({
           tenantId: targetTenantId,
+          siteId: body.site_id || null,
+          relayDeviceId: body.relay_device_id || null,
           cidr: body.subnet,
           community: body.snmpCommunity || 'public',
           autoRegister: true
         });
         discoveredHosts = scanRes.discovered;
+        scanMeta = {
+          mode: scanRes.mode,
+          relayHostname: scanRes.relayHostname,
+          failoverUsed: scanRes.failoverUsed
+        };
       } catch (err: any) {
         return reply.status(400).send({ error: err?.message || 'Invalid subnet CIDR' });
       }
@@ -5849,10 +6229,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
     `).run(
       `aud-net-${crypto.randomUUID()}`,
       getActorUsername(request),
-      `Executed live discovery scan across ${body.subnet || 'registered subnets'} (${discoveredHosts.length} active host(s))`
+      `Executed live discovery scan across ${body.subnet || 'registered subnets'} via ${scanMeta.relayHostname || 'direct'} (${discoveredHosts.length} active host(s))`
     );
 
-    return { success: true, discoveredHosts };
+    return { success: true, discoveredHosts, ...scanMeta };
   };
   server.post('/api/discovery/scan', handleSubnetScan);
   server.post('/api/network-appliances/scan-subnet', handleSubnetScan);
@@ -5894,11 +6274,14 @@ export async function registerApiRoutes(server: FastifyInstance) {
       copy.vendor_api_token_encrypted || copy.api_token_encrypted || copy.vendor_api_token_masked
     );
     copy.snmp_community_masked = maskSecretValue(copy.snmp_community_encrypted);
+    copy.has_redfish_password = Boolean(copy.redfish_password_encrypted);
+    copy.redfish_metrics = safeJsonParse<Record<string, unknown>>(copy.redfish_metrics_json, {});
     delete copy.vendor_api_token_encrypted;
     delete copy.api_token_encrypted;
     delete copy.snmp_community_encrypted;
     delete copy.snmp_v3_auth_key_encrypted;
     delete copy.snmp_v3_priv_key_encrypted;
+    delete copy.redfish_password_encrypted;
     copy.metrics = safeJsonParse<Record<string, unknown>>(copy.metrics_json, {});
     return copy;
   };
@@ -5950,6 +6333,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
       tenant_id?: string;
       site_id?: string;
       probe_device_id?: string;
+      relay_device_id?: string;
+      redfish_enabled?: boolean | number;
+      redfish_url?: string;
+      redfish_username?: string;
+      redfish_password?: string;
     };
 
     if (!body.name?.trim() || !body.ip_address?.trim()) {
@@ -6034,20 +6422,28 @@ export async function registerApiRoutes(server: FastifyInstance) {
       'Managed Network Appliance';
     const v3User = body.snmp_v3_username || body.snmp_v3_user || null;
     const v3AuthProto = body.snmp_v3_auth_proto || body.snmp_v3_auth_protocol || 'SHA';
+    const encRedfishPw = body.redfish_password ? encryptVaultSecret(String(body.redfish_password).trim()) : null;
+    const redfishEnabled = body.redfish_enabled ? 1 : 0;
 
     db.prepare(`
       INSERT INTO network_appliances (
-        id, tenant_id, site_id, name, appliance_type, manufacturer, model, vendor_model, ip_address, mac_address,
+        id, tenant_id, site_id, relay_device_id, redfish_enabled, redfish_url, redfish_username, redfish_password_encrypted,
+        name, appliance_type, manufacturer, model, vendor_model, ip_address, mac_address,
         snmp_version, snmp_port, snmp_community_encrypted, snmp_v3_username, snmp_v3_auth_proto,
         snmp_v3_auth_key_encrypted, snmp_v3_priv_proto, snmp_v3_priv_key_encrypted,
         integration_protocol, vendor_api_endpoint, vendor_api_token_masked, vendor_api_token_encrypted,
         probe_device_id, probe_hostname, status, uptime_days, latency_ms,
         packet_loss_pct, cpu_pct, memory_pct, metrics_json, alert_summary, last_polled
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0.0, 0, 0.0, 0.0, 0.0, '{}', NULL, CURRENT_TIMESTAMP)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0.0, 0, 0.0, 0.0, 0.0, '{}', NULL, CURRENT_TIMESTAMP)
     `).run(
       id,
       tenantId,
       siteId,
+      body.relay_device_id || null,
+      redfishEnabled,
+      String(body.redfish_url || '').trim(),
+      String(body.redfish_username || '').trim(),
+      encRedfishPw,
       body.name.trim(),
       body.appliance_type || 'switch',
       manufacturer,
@@ -6172,10 +6568,22 @@ export async function registerApiRoutes(server: FastifyInstance) {
           ? [nextMfg, nextModel].filter(Boolean).join(' ') || existing.vendor_model
           : existing.vendor_model;
 
+    const nextRedfishPw =
+      body.redfish_password !== undefined && !isMaskedSecret(String(body.redfish_password))
+        ? String(body.redfish_password).trim()
+          ? encryptVaultSecret(String(body.redfish_password).trim())
+          : null
+        : existing.redfish_password_encrypted;
+
     db.prepare(`
       UPDATE network_appliances SET
         tenant_id = ?,
         site_id = ?,
+        relay_device_id = ?,
+        redfish_enabled = ?,
+        redfish_url = COALESCE(?, redfish_url),
+        redfish_username = COALESCE(?, redfish_username),
+        redfish_password_encrypted = ?,
         name = COALESCE(?, name),
         appliance_type = COALESCE(?, appliance_type),
         manufacturer = ?,
@@ -6199,6 +6607,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
     `).run(
       nextTenantId,
       body.site_id !== undefined ? body.site_id || null : existing.site_id,
+      body.relay_device_id !== undefined ? body.relay_device_id || null : existing.relay_device_id,
+      body.redfish_enabled !== undefined ? (body.redfish_enabled ? 1 : 0) : existing.redfish_enabled,
+      body.redfish_url !== undefined ? String(body.redfish_url || '').trim() : null,
+      body.redfish_username !== undefined ? String(body.redfish_username || '').trim() : null,
+      nextRedfishPw,
       body.name ? String(body.name).trim() : null,
       body.appliance_type ?? null,
       nextMfg,
@@ -6300,6 +6713,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
     return hosts.map((h) => ({
       id: h.id,
       tenantId: h.tenant_id || null,
+      relayDeviceId: h.relay_device_id || null,
+      linkedDeviceId: h.linked_device_id || null,
       name: h.name,
       hostType: h.host_type,
       ipAddress: h.ip_address,
@@ -6341,6 +6756,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
       tlsFingerprintSha256?: string;
       linkedDeviceId?: string;
       linked_device_id?: string;
+      relayDeviceId?: string | null;
+      relay_device_id?: string | null;
       tenantId?: string | null;
       tenant_id?: string | null;
       ramTotalGb?: number;
@@ -6351,6 +6768,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     }
 
     const linkedDeviceId = body.linkedDeviceId || body.linked_device_id || null;
+    const relayDeviceId = body.relayDeviceId ?? body.relay_device_id ?? null;
     let resolvedTenantId = (body.tenantId ?? body.tenant_id ?? null) || null;
 
     if (linkedDeviceId) {
@@ -6391,9 +6809,9 @@ export async function registerApiRoutes(server: FastifyInstance) {
     db.prepare(`
       INSERT INTO virtualization_hosts (
         id, tenant_id, name, host_type, ip_address, api_port, api_username, api_token_encrypted,
-        allow_self_signed, tls_fingerprint_sha256, linked_device_id,
+        allow_self_signed, tls_fingerprint_sha256, linked_device_id, relay_device_id,
         status, cpu_usage_pct, ram_usage_gb, ram_total_gb, storage_free_tb, storage_total_tb
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, ?, ?, ?)
     `).run(
       id,
       resolvedTenantId,
@@ -6406,6 +6824,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       body.allowSelfSigned !== false ? 1 : 0,
       body.tlsFingerprintSha256 || null,
       linkedDeviceId,
+      relayDeviceId,
       probe.reachable ? 'Online' : 'Unreachable',
       ramTotal,
       storageTotal,
@@ -7868,6 +8287,66 @@ export async function registerApiRoutes(server: FastifyInstance) {
       mode === 'amt_kvm';
     const requireConsent = policyConsentRequired && !isUnattended;
 
+    const nativeWssConnected = mode !== 'amt_kvm' && agentSocketHub.isConnected(id);
+    if (nativeWssConnected) {
+      const sessionId = `rsess-${crypto.randomUUID().slice(0, 8)}`;
+      const mediaMode = mode === 'ghost' ? 'ghost' : 'interactive';
+      mediaHub.createMediaSession({
+        sessionId,
+        deviceId: id,
+        mode: mediaMode,
+        technician: getActorUsername(request),
+        recordingEnabled: Boolean(settings.session_recording_enabled)
+      });
+
+      const ghostArchitecture =
+        dev.os_type === 'windows'
+          ? 'Native WSS Win32 CreateDesktopW + PrintWindow Composite'
+          : dev.os_type === 'macos'
+            ? 'Native WSS macOS Helper + Background Terminal'
+            : 'Native WSS Xvfb Isolated Display + Ghost App Launcher';
+
+      const displayDriver =
+        mode === 'ghost'
+          ? ghostArchitecture
+          : dev.os_type === 'windows'
+            ? 'Native WSS Win32 GDI/Desktop Capture'
+            : dev.os_type === 'macos'
+              ? 'Native WSS macOS Screen Capture'
+              : 'Native WSS X11 Desktop Capture';
+
+      db.prepare(`
+        INSERT INTO audit_logs (id, username, device_id, action, details)
+        VALUES (?, ?, ?, 'Remote Screen Session Initiated', ?)
+      `).run(
+        `aud-rem-${crypto.randomUUID()}`,
+        getActorUsername(request),
+        id,
+        `Opened ${mode} native WSS session (${sessionId}) to ${dev.hostname}`
+      );
+
+      return {
+        success: true,
+        sessionId,
+        deviceId: id,
+        hostname: dev.hostname,
+        osType: dev.os_type,
+        mode,
+        transport: 'native_wss',
+        nativeWssConnected: true,
+        mediaWsPath: `/ws/media/${sessionId}`,
+        displayDriver,
+        meshRelayUrl: null,
+        serverUrl: null,
+        meshRelayError: null,
+        shareLinkSource: 'vitrine_native_wss',
+        meshBridgeConnected: meshBridge.getStatus().connected,
+        ghostArchitecture: mode === 'ghost' ? ghostArchitecture : null,
+        recordingEnabled: Boolean(settings.session_recording_enabled),
+        visualIndicator: Boolean(settings.session_recording_visual_indicator)
+      };
+    }
+
     const liveSession = await meshBridge.createLiveDeviceSessionUrl({
       deviceId: id,
       mode: mode === 'ghost' ? 'terminal' : 'desktop',
@@ -7935,6 +8414,17 @@ export async function registerApiRoutes(server: FastifyInstance) {
       recordingEnabled: Boolean(settings.session_recording_enabled),
       visualIndicator: Boolean(settings.session_recording_visual_indicator)
     };
+  });
+
+  server.post('/api/remote-sessions/:sessionId/stop', async (request, reply) => {
+    const { sessionId } = request.params as { sessionId: string };
+    const sess = mediaHub.getSession(sessionId);
+    if (!sess) {
+      return { success: true, saved: false };
+    }
+    if (!ensureDeviceTenantAccess(request, reply, sess.deviceId).allowed) return reply;
+    const res = await mediaHub.closeMediaSession(sessionId, 'Closed by technician');
+    return { success: true, ...res };
   });
 
   server.post('/api/devices/:id/lock-screen', async (request, reply) => {
@@ -8651,6 +9141,40 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const dev = db.prepare('SELECT id, hostname, os_type, mesh_node_id FROM devices WHERE id = ?').get(deviceId) as any;
     if (!dev) return reply.status(404).send({ error: 'Device not found.' });
 
+    if (agentSocketHub.isConnected(deviceId)) {
+      const sessionId = `gsess-${crypto.randomUUID().slice(0, 8)}`;
+      mediaHub.createMediaSession({
+        sessionId,
+        deviceId,
+        mode: mode === 'ghost' ? 'ghost' : 'interactive',
+        technician: authz.grant.temp_username,
+        recordingEnabled: true
+      });
+      db.prepare(`
+        INSERT INTO audit_logs (id, username, device_id, action, details)
+        VALUES (?, ?, ?, 'Vendor Scoped Remote Session', ?)
+      `).run(
+        `aud-grem-${crypto.randomUUID()}`,
+        authz.grant.temp_username,
+        deviceId,
+        `Vendor '${authz.grant.vendor_name}' launched ${mode} native WSS session on ${dev.hostname}`
+      );
+      return {
+        success: true,
+        sessionId,
+        deviceId,
+        hostname: dev.hostname,
+        osType: dev.os_type,
+        mode,
+        transport: 'native_wss',
+        nativeWssConnected: true,
+        mediaWsPath: `/ws/media/${sessionId}`,
+        meshRelayUrl: null,
+        shareLinkSource: 'vitrine_native_wss',
+        isGuestPortal: true
+      };
+    }
+
     const liveSession = await meshBridge.createLiveDeviceSessionUrl({
       deviceId,
       mode: mode === 'ghost' ? 'terminal' : 'desktop',
@@ -8890,7 +9414,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       platform?: string;
       os?: string;
       mode?: 'permanent' | 'quicksupport' | 'companion_only';
-      format?: 'deb' | 'rpm' | 'sh';
+      format?: 'deb' | 'rpm' | 'pkg' | 'sh';
       variant?: 'desktop' | 'headless';
       arch?: 'amd64' | 'arm64';
       ticket_number?: string;
@@ -9000,6 +9524,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
       osParam === 'linux' && requestedMode === 'permanent' && (body.format === 'deb' || body.format === 'rpm' || body.format === 'sh')
         ? body.format
         : undefined;
+    const macFormat =
+      osParam === 'darwin' && requestedMode === 'permanent' && (body.format === 'pkg' || body.format === 'sh')
+        ? body.format
+        : undefined;
     const linuxVariant =
       osParam === 'linux' && requestedMode === 'permanent' && (body.variant === 'headless' || body.variant === 'desktop')
         ? body.variant
@@ -9009,6 +9537,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const dlParams = new URLSearchParams({ token: tokenId, os: osParam });
     if (requestedMode === 'companion_only') dlParams.set('mode', 'companion');
     if (linuxFormat) dlParams.set('format', linuxFormat);
+    if (macFormat) dlParams.set('format', macFormat);
     if (linuxVariant) dlParams.set('variant', linuxVariant);
     if (osParam === 'linux') dlParams.set('arch', pkgArch);
 
@@ -9021,6 +9550,9 @@ export async function registerApiRoutes(server: FastifyInstance) {
       success: true,
       token: tokenId,
       mode: requestedMode,
+      packageFormat: macFormat || linuxFormat || (osParam === 'windows' ? 'exe' : 'sh'),
+      packageVariant: linuxVariant,
+      packageArch: pkgArch,
       expiresAt,
       downloadUrl: `/api/agent/download?${dlParams.toString()}`,
       deployUrl: `${baseUrl}/api/agent/deploy?${deployParams.toString()}`,
@@ -9098,6 +9630,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
       : rawFormat === 'deb' || rawFormat === 'rpm'
         ? rawFormat
         : 'sh';
+    const macFormat: 'pkg' | 'sh' = isDeployRoute
+      ? 'sh'
+      : rawFormat === 'pkg'
+        ? 'pkg'
+        : 'sh';
     const linuxVariant: 'desktop' | 'headless' =
       String(query.variant || '').trim().toLowerCase() === 'headless' ? 'headless' : 'desktop';
     const pkgArch: 'amd64' | 'arm64' =
@@ -9115,6 +9652,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       targetDeviceId,
       vitrineServerUrl,
       linuxFormat,
+      macFormat,
       linuxVariant,
       arch: pkgArch
     });
@@ -9209,6 +9747,17 @@ export async function registerApiRoutes(server: FastifyInstance) {
     }
 
     const rawComp = String(query.component || '').trim().toLowerCase();
+    if (rawComp === 'macos-helper') {
+      const artifacts = await resolveCompiledMacosArtifacts().catch(() => ({ agentBuffer: null, helperBuffer: null }));
+      if (!artifacts.helperBuffer) {
+        return reply.status(404).send({ error: 'Compiled macOS VitrineHelper universal binary not available yet.' });
+      }
+      const sha256 = crypto.createHash('sha256').update(artifacts.helperBuffer).digest('hex');
+      reply.header('Content-Type', 'application/octet-stream');
+      reply.header('Content-Disposition', buildSafeContentDisposition('VitrineHelper'));
+      reply.header('X-Content-SHA256', sha256);
+      return reply.send(artifacts.helperBuffer);
+    }
     if (rawComp === 'posix-desktop' || rawComp === 'posix-headless' || rawComp === 'macos') {
       const target =
         rawComp === 'macos' ? 'macos' : rawComp === 'posix-headless' ? 'linux-headless' : 'linux-desktop';
@@ -9218,7 +9767,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
           : String(query.arch || '').toLowerCase() === 'arm64' || String(query.arch || '').toLowerCase() === 'aarch64'
             ? 'arm64'
             : 'amd64';
-      const binBuf = resolveCompiledPosixBinary(target, reqArch);
+      let binBuf = resolveCompiledPosixBinary(target, reqArch);
+      if (!binBuf && rawComp === 'macos') {
+        binBuf = (await resolveCompiledMacosArtifacts().catch(() => ({ agentBuffer: null }))).agentBuffer;
+      }
       if (!binBuf) {
         return reply.status(404).send({ error: `Compiled native binary for ${target}/${reqArch} not built.` });
       }
@@ -9414,11 +9966,34 @@ export async function registerApiRoutes(server: FastifyInstance) {
     let actuallyElevated = false;
 
     if (device) {
+      // First try native Vitrine agent elevate_session task via WSS if connected (works for both QuickSupport & Companion without MS2!)
+      const nativeElevatePayload = {
+        credSource,
+        elevationAction,
+        adminUsername: resolvedAdminUser,
+        adminPassword: resolvedAdminPass
+      };
+      if (agentSocketHub.isConnected(device.id)) {
+        const elevTaskId = `task-elev-${crypto.randomUUID().slice(0, 10)}`;
+        const elevTaskJson = JSON.stringify(nativeElevatePayload);
+        db.prepare(`
+          INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status)
+          VALUES (?, ?, ?, 'elevate_session', ?, 'queued')
+        `).run(elevTaskId, device.id, device.tenant_id || null, elevTaskJson);
+        agentSocketHub.dispatchTaskIfConnected(device.id, {
+          id: elevTaskId,
+          task_type: 'elevate_session',
+          payload_json: elevTaskJson
+        });
+      }
+
       const promoteSuffix =
         elevationAction === 'promote_permanent_service'
           ? device.os_type === 'windows'
-            ? '; Set-Service -Name "Mesh Agent" -StartupType Automatic -ErrorAction SilentlyContinue'
-            : '; systemctl enable meshagent 2>/dev/null || true'
+            ? '; Set-Service -Name "VitrineCompanion" -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service -Name "VitrineCompanion" -ErrorAction SilentlyContinue'
+            : device.os_type === 'macos'
+              ? '; launchctl kickstart -k system/com.vitrine.companion 2>/dev/null || true'
+              : '; systemctl enable --now vitrine-companion 2>/dev/null || true'
           : '';
 
       let elevCmd = '';
@@ -9435,20 +10010,20 @@ export async function registerApiRoutes(server: FastifyInstance) {
         envVars.VITRINE_ELEV_PASS = resolvedAdminPass;
         elevCmd =
           device.os_type === 'windows'
-            ? `$sec = ConvertTo-SecureString $env:VITRINE_ELEV_PASS -AsPlainText -Force; $cred = New-Object System.Management.Automation.PSCredential($env:VITRINE_ELEV_USER, $sec); $isAdm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); if (-not $isAdm) { Write-Output 'UNVERIFIED_USER_SESSION'; exit 1 }; Write-Output ("ELEVATED_CONTEXT_READY:" + $cred.UserName)${promoteSuffix}`
-            : `id -u${promoteSuffix}`;
+            ? `$isAdm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); if ($isAdm) { Write-Output ("ELEVATED_CONTEXT_READY:" + $env:VITRINE_ELEV_USER)${promoteSuffix}; exit 0 }; $sec = ConvertTo-SecureString $env:VITRINE_ELEV_PASS -AsPlainText -Force; $cred = New-Object System.Management.Automation.PSCredential($env:VITRINE_ELEV_USER, $sec); $p = Start-Process powershell.exe -Credential $cred -WindowStyle Hidden -PassThru -Wait -ArgumentList '-NoProfile -Command "exit 0"'; if ($p.ExitCode -eq 0) { Write-Output ("ELEVATED_CONTEXT_READY:" + $cred.UserName)${promoteSuffix} } else { Write-Output "ELEVATION_CREDENTIAL_REJECTED"; exit 1 }`
+            : `if [ "$(id -u)" = "0" ]; then id -u${promoteSuffix}; else printf '%s\n' "$VITRINE_ELEV_PASS" | su -c "id -u" "$VITRINE_ELEV_USER" 2>/dev/null || echo "$VITRINE_ELEV_PASS" | sudo -S id -u; fi`;
       }
 
       const execRes = await meshBridge.executeCommandOnNode(device.id, elevCmd, {
         runAs: credSource === 'end_user_uac' ? 'user' : 'system',
         shell: device.os_type === 'windows' ? 'powershell' : 'bash',
         env: envVars,
-        timeoutMs: 15_000
+        timeoutMs: 18_000
       });
       execOutput = execRes.output;
       dispatchedLive = execRes.live;
 
-      if (execRes.live && execRes.exitCode !== 0) {
+      if (execRes.live && execRes.exitCode !== 0 && !agentSocketHub.isConnected(device.id)) {
         return reply.status(502).send({
           success: false,
           elevated: false,
@@ -9468,6 +10043,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
         } else {
           actuallyElevated = execOutput.trim().split(/\r?\n/)[0]?.trim() === '0';
         }
+      }
+      if (actuallyElevated) {
+        try {
+          db.prepare("UPDATE devices SET agent_privilege_mode = 'admin' WHERE id = ?").run(device.id);
+        } catch {}
       }
     }
 
@@ -10448,6 +11028,14 @@ export async function registerApiRoutes(server: FastifyInstance) {
         actorUsername: getActorUsername(request)
       });
     } catch (err: any) {
+      if (err?.statusCode === 409 || err?.code === 'RELAY_ASSIGNED_BLOCK') {
+        return reply.status(409).send({
+          success: false,
+          code: 'RELAY_ASSIGNED_BLOCK',
+          error: err.message,
+          assignments: err.assignments
+        });
+      }
       return reply.status(400).send({ success: false, error: err?.message || 'Offboard failed' });
     }
   });
@@ -10464,6 +11052,14 @@ export async function registerApiRoutes(server: FastifyInstance) {
         actorUsername: getActorUsername(request)
       });
     } catch (err: any) {
+      if (err?.statusCode === 409 || err?.code === 'RELAY_ASSIGNED_BLOCK') {
+        return reply.status(409).send({
+          success: false,
+          code: 'RELAY_ASSIGNED_BLOCK',
+          error: err.message,
+          assignments: err.assignments
+        });
+      }
       return reply.status(400).send({ success: false, error: err?.message || 'Force archive failed' });
     }
   });
@@ -10482,6 +11078,16 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const { id } = request.params as { id: string };
     const dev = db.prepare('SELECT id, hostname, lifecycle_state FROM devices WHERE id = ?').get(id) as any;
     if (!dev) return reply.status(404).send({ error: 'Device not found.' });
+    try {
+      assertDeviceNotActiveRelay(id);
+    } catch (err: any) {
+      return reply.status(409).send({
+        success: false,
+        code: 'RELAY_ASSIGNED_BLOCK',
+        error: err?.message || 'Endpoint is assigned as an active relay.',
+        assignments: err?.assignments
+      });
+    }
     if (dev.lifecycle_state !== 'archived') {
       return reply.status(400).send({
         error: 'Only Archived endpoints can be permanently purged. Offboard or archive the endpoint first.'
@@ -10705,6 +11311,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
 
   // Register NinjaOne Feature Parity Routes (Companion Agent, Automations, Software Packages,
   // Stateful Alert Incidents, Notification Channels, Documentation, Multi-PSA, Managed Security,
-  // Endpoint Backups, MDM Profiles, Custom RBAC Roles, API Keys, Offsite Vault & Audit Export)
+  // Endpoint Backups, Custom RBAC Roles, API Keys, Offsite Vault & Audit Export)
   await registerParityRoutes(server);
+  await registerV3Routes(server);
 }

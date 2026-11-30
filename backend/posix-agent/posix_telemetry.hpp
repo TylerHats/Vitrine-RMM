@@ -223,6 +223,9 @@ inline std::string collectTelemetryPayload(
   std::string biosVer;
   std::string cpuModel = u.machine;
   std::string loggedUser;
+  bool screenLocked = false;
+  bool atLoginScreen = false;
+  bool isElevated = (::geteuid() == 0);
   std::string edrName;
   std::string edrStatus = "Unmonitored";
   bool encrypted = false;
@@ -290,7 +293,14 @@ inline std::string collectTelemetryPayload(
   rebootReq = pathExists("/Library/Updates/ProductMetadata.plist") || pathExists("/var/db/.AppleUpgrade");
   if (!headlessMode) {
     loggedUser = trimStr(runSimpleCmd("stat -f %Su /dev/console 2>/dev/null"));
-    if (loggedUser == "root" || loggedUser == "loginwindow") loggedUser.clear();
+    if (loggedUser == "root" || loggedUser == "loginwindow" || loggedUser == "_windowserver") {
+      if (loggedUser == "loginwindow") atLoginScreen = true;
+      loggedUser.clear();
+    }
+    std::string lockRes = trimStr(runSimpleCmd("ioreg -n Root -d1 2>/dev/null | grep -i CGSSessionScreenIsLocked || true"));
+    if (lockRes.find("Yes") != std::string::npos || lockRes.find("true") != std::string::npos) {
+      screenLocked = true;
+    }
   }
 #else
   osType = "linux";
@@ -427,6 +437,17 @@ inline std::string collectTelemetryPayload(
     "(loginctl list-sessions --no-legend 2>/dev/null | awk '$3 != \"\" && $3 != \"gdm\" && $3 != \"lightdm\" && $3 != \"sddm\" {print $3}'; "
     "who 2>/dev/null | while read -r u _r; do case \"$u\" in [0-9]*) id -nu \"$u\" 2>/dev/null;; *) [ -n \"$u\" ] && printf '%s\\n' \"$u\";; esac; done) "
     "| awk 'NF && !seen[$0]++' | paste -sd ', ' -"));
+  if (!headlessMode) {
+    std::string lockCheck = trimStr(runSimpleCmd(
+      "for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do "
+      "loginctl show-session \"$s\" -p LockedHint -p Class -p State --value 2>/dev/null | tr '\\n' '|'; echo; done"));
+    if (lockCheck.find("yes|user|active") != std::string::npos || lockCheck.find("yes|") != std::string::npos) {
+      screenLocked = true;
+    }
+    if (loggedUser.empty() && lockCheck.find("greeter") != std::string::npos) {
+      atLoginScreen = true;
+    }
+  }
 #endif
 
   std::string variantTag = headlessMode ? "posix-headless" :
@@ -476,6 +497,9 @@ inline std::string collectTelemetryPayload(
        << "\"netTxMbps\":" << nTx << ","
        << "\"uptimeSeconds\":" << uptimeSec << ","
        << "\"loggedInUser\":\"" << jsonEscape(loggedUser) << "\","
+       << "\"screenLocked\":" << (screenLocked ? "true" : "false") << ","
+       << "\"atLoginScreen\":" << (atLoginScreen ? "true" : "false") << ","
+       << "\"isElevated\":" << (isElevated ? "true" : "false") << ","
        << "\"edrStatus\":\"" << jsonEscape(edrStatus) << "\","
        << "\"edrName\":\"" << jsonEscape(edrName) << "\","
        << "\"avStatus\":\"" << jsonEscape(edrStatus) << "\","

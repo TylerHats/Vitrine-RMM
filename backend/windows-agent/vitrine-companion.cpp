@@ -1,4 +1,7 @@
 #include "vitrine-common.hpp"
+#include "win_pty.hpp"
+#include "win_media.hpp"
+#include <bcrypt.h>
 
 using namespace vitrine;
 
@@ -207,19 +210,33 @@ static void postTaskResult(
 
 static void flushTrayOutbox(const std::wstring& trayDir, const std::string& serverUrl, const std::string& token, const std::string& deviceId, bool allowSelfSigned) {
   std::wstring outboxPath = joinPath(trayDir, L"tray-outbox.json");
-  if (!fileExists(outboxPath)) return;
-  std::string raw = readTextFile(outboxPath);
-  DeleteFileW(outboxPath.c_str());
-  if (raw.empty()) return;
-  JsonVal j;
-  if (!parseJson(raw, j)) return;
-  std::string msg = j.getStr("message");
-  std::string sender = j.getStr("sender", "Desktop User");
-  if (msg.empty()) return;
-  std::string body = "{\"deviceId\":\"" + jsonEscape(deviceId) + "\",\"sender\":\"" + jsonEscape(sender) + "\",\"message\":\"" + jsonEscape(msg) + "\"}";
-  httpRequest(serverUrl + "/api/agent/chat", "POST", body,
-      {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", token}},
-      allowSelfSigned, 10000);
+  if (fileExists(outboxPath)) {
+    std::string raw = readTextFile(outboxPath);
+    DeleteFileW(outboxPath.c_str());
+    JsonVal j;
+    if (!raw.empty() && parseJson(raw, j)) {
+      std::string msg = j.getStr("message");
+      std::string sender = j.getStr("sender", "Desktop User");
+      if (!msg.empty()) {
+        std::string body = "{\"deviceId\":\"" + jsonEscape(deviceId) + "\",\"sender\":\"" + jsonEscape(sender) + "\",\"message\":\"" + jsonEscape(msg) + "\"}";
+        httpRequest(serverUrl + "/api/agent/chat", "POST", body,
+            {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", token}},
+            allowSelfSigned, 10000);
+      }
+    }
+  }
+
+  std::wstring ackPath = joinPath(trayDir, L"banner-ack-outbox.json");
+  if (fileExists(ackPath)) {
+    std::string raw = readTextFile(ackPath);
+    DeleteFileW(ackPath.c_str());
+    JsonVal bj;
+    if (!raw.empty() && parseJson(raw, bj)) {
+      httpRequest(serverUrl + "/api/agent/banner-ack", "POST", raw,
+          {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", token}},
+          allowSelfSigned, 10000);
+    }
+  }
 }
 
 static void enqueueTrayInboxItem(const std::wstring& trayDir, uint64_t seq, const std::string& jsonPayload) {
@@ -301,7 +318,7 @@ static ExecResult runWindowsScriptObject(
   std::string lang = pObj.getStr("language");
   std::string sh = pObj.getStr("shell");
   bool isPy = (sh == "python" || lang == "python");
-  bool isCmd = (sh == "cmd" || lang == "cmd");
+  bool isCmd = (sh == "cmd" || lang == "cmd" || sh == "batch" || lang == "batch");
 
   std::wstring tmpDir = getEnvVar(L"TEMP");
   if (tmpDir.empty()) tmpDir = selfDir;
@@ -328,7 +345,7 @@ static ExecResult runWindowsScriptObject(
     if (!er.launched) er = runProcessCapture(L"python3.exe \"" + tmpFile + L"\"", true, tOutMs);
     if (!er.launched) er = runProcessCapture(L"py.exe -3 \"" + tmpFile + L"\"", true, tOutMs);
   } else if (isCmd) {
-    er = runProcessCapture(L"cmd.exe /c \"" + tmpFile + L"\"", true, tOutMs);
+    er = runProcessCapture(L"cmd.exe /d /c \"" + tmpFile + L"\"", true, tOutMs);
   } else {
     wchar_t sysDir[MAX_PATH]{};
     UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
@@ -352,6 +369,84 @@ static ExecResult runWindowsScriptObject(
   DeleteFileW(tmpFile.c_str());
   for (const auto& wk : setVars) SetEnvironmentVariableW(wk.c_str(), nullptr);
   return er;
+}
+
+static bool performWindowsOtaUpdate(
+    const std::string& srvUrl,
+    const std::string& tok,
+    const std::string& expectedSha256,
+    const std::string& svcName,
+    bool requireSigned,
+    std::string& outErr) {
+  wchar_t exeBuf[MAX_PATH]{};
+  DWORD len = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+  if (len == 0 || len >= MAX_PATH) { outErr = "Cannot resolve executable path"; return false; }
+  std::wstring curExe(exeBuf, len);
+  std::wstring newExe = curExe + L".ota.new";
+  std::wstring oldExe = curExe + L".ota.old";
+
+  HttpResponse res = httpRequest(srvUrl + "/api/agent/ota-binary/windows", "GET", "",
+      {{"x-vitrine-agent-token", tok}}, false, 45000);
+  if (res.statusCode < 200 || res.statusCode >= 300 || res.body.size() < 8192) {
+    outErr = "OTA download failed (HTTP " + fmtInt(res.statusCode) + ")";
+    return false;
+  }
+  HANDLE hf = CreateFileW(newExe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (hf == INVALID_HANDLE_VALUE) { outErr = "Failed creating temp OTA file"; return false; }
+  DWORD wr = 0;
+  BOOL wrote = WriteFile(hf, res.body.data(), static_cast<DWORD>(res.body.size()), &wr, nullptr);
+  CloseHandle(hf);
+  if (!wrote || wr != res.body.size()) { DeleteFileW(newExe.c_str()); outErr = "Short write"; return false; }
+
+  if (!expectedSha256.empty()) {
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    BYTE hash[32]{};
+    bool hashOk = false;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+      if (BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) == 0) {
+        if (BCryptHashData(hHash, reinterpret_cast<PUCHAR>(const_cast<char*>(res.body.data())), static_cast<ULONG>(res.body.size()), 0) == 0 &&
+            BCryptFinishHash(hHash, hash, sizeof(hash), 0) == 0) {
+          hashOk = true;
+        }
+        BCryptDestroyHash(hHash);
+      }
+      BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+    if (hashOk) {
+      char hex[65]{};
+      for (int i = 0; i < 32; i++) std::snprintf(hex + i * 2, 3, "%02x", hash[i]);
+      if (toLowerAscii(std::string(hex)) != toLowerAscii(expectedSha256)) {
+        DeleteFileW(newExe.c_str());
+        outErr = "OTA SHA-256 verification failed";
+        return false;
+      }
+    }
+  }
+  if (requireSigned) {
+    std::string sigMsg;
+    if (!verifyAuthenticodeSignature(newExe, sigMsg)) {
+      DeleteFileW(newExe.c_str());
+      outErr = "OTA Authenticode verification failed: " + sigMsg;
+      return false;
+    }
+  }
+
+  DeleteFileW(oldExe.c_str());
+  if (!MoveFileExW(curExe.c_str(), oldExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    DeleteFileW(newExe.c_str());
+    outErr = "Cannot rename running companion binary";
+    return false;
+  }
+  if (!MoveFileExW(newExe.c_str(), curExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    MoveFileExW(oldExe.c_str(), curExe.c_str(), MOVEFILE_REPLACE_EXISTING);
+    outErr = "Cannot swap new companion binary into place";
+    return false;
+  }
+  std::wstring fullSvc = utf8ToWide(svcName) + L"-Companion";
+  std::wstring restartCmd = L"cmd.exe /c ping -n 2 127.0.0.1 >nul & sc stop \"" + fullSvc + L"\" & sc start \"" + fullSvc + L"\"";
+  runProcessCapture(restartCmd, false, 1000);
+  return true;
 }
 
 static bool executeSingleAgentTask(
@@ -379,7 +474,7 @@ static bool executeSingleAgentTask(
     if (!pj.empty()) parseJson(pj, pObj);
   }
 
-  if (ttype == "tray_notify" || ttype == "reboot_prompt") {
+  if (ttype == "tray_notify" || ttype == "show_notice" || ttype == "reboot_prompt") {
     enqueueTrayInboxItem(trayDir, ++traySeq, serializeJson(t));
     sendTaskResultDual(srv, tok, devId, taskId, 0, "Delivered to user tray", "", "", allowSelfSigned, ws);
     return true;
@@ -390,6 +485,79 @@ static bool executeSingleAgentTask(
     sendTaskResultDual(srv, tok, devId, taskId, ok ? 0 : 1,
         ok ? ("Magic packet relayed to " + pObj.getStr("mac")) : "", wErr, "", allowSelfSigned, ws);
     return true;
+  } else if (ttype == "elevate_session") {
+    std::string credSrc = pObj.getStr("credSource", "end_user_uac");
+    std::string elevAction = pObj.getStr("elevationAction", "elevate_session");
+    std::string admUser = pObj.getStr("adminUsername");
+    std::string admPass = pObj.getStr("adminPassword");
+
+    wchar_t exePath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring wParams = (elevAction == "promote_permanent_service") ? L"--install-service" : L"--user-mode";
+
+    if (credSrc == "end_user_uac") {
+      SHELLEXECUTEINFOW sei{};
+      sei.cbSize = sizeof(sei);
+      sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+      sei.lpVerb = L"runas";
+      sei.lpFile = exePath;
+      sei.lpParameters = wParams.c_str();
+      sei.nShow = SW_HIDE;
+      if (ShellExecuteExW(&sei)) {
+        if (sei.hProcess) CloseHandle(sei.hProcess);
+        sendTaskResultDual(srv, tok, devId, taskId, 0, "UAC_PROMPT_DISPATCHED", "", "", allowSelfSigned, ws);
+      } else {
+        DWORD err = GetLastError();
+        sendTaskResultDual(srv, tok, devId, taskId, 1, "", "UAC prompt rejected or failed (Win32 " + fmtInt(static_cast<int>(err)) + ")", "", allowSelfSigned, ws);
+      }
+      return true;
+    }
+
+    if (isWinProcessElevated()) {
+      sendTaskResultDual(srv, tok, devId, taskId, 0, "ELEVATED_CONTEXT_READY:" + admUser, "", "", allowSelfSigned, ws);
+      return true;
+    }
+
+    typedef BOOL (WINAPI *PFN_CPWL)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPCWSTR, LPWSTR, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+    HMODULE hAdv = GetModuleHandleW(L"advapi32.dll");
+    if (!hAdv) hAdv = LoadLibraryW(L"advapi32.dll");
+    auto pCreateWithLogon = hAdv ? reinterpret_cast<PFN_CPWL>(reinterpret_cast<void*>(GetProcAddress(hAdv, "CreateProcessWithLogonW"))) : nullptr;
+    if (pCreateWithLogon && !admUser.empty() && !admPass.empty()) {
+      std::wstring wUser = utf8ToWide(admUser);
+      std::wstring wDomain = L".";
+      size_t sl = wUser.find(L'\\');
+      if (sl != std::wstring::npos) {
+        wDomain = wUser.substr(0, sl);
+        wUser = wUser.substr(sl + 1);
+      }
+      std::wstring wPass = utf8ToWide(admPass);
+      std::wstring cmdLine = L"\"" + std::wstring(exePath) + L"\" " + wParams;
+      std::vector<wchar_t> cmdMut(cmdLine.begin(), cmdLine.end());
+      cmdMut.push_back(L'\0');
+      STARTUPINFOW si{};
+      si.cb = sizeof(si);
+      si.dwFlags = STARTF_USESHOWWINDOW;
+      si.wShowWindow = SW_HIDE;
+      PROCESS_INFORMATION pi{};
+      if (pCreateWithLogon(wUser.c_str(), wDomain.c_str(), wPass.c_str(), 1 /* LOGON_WITH_PROFILE */, nullptr, cmdMut.data(), CREATE_NO_WINDOW, nullptr, selfDir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        sendTaskResultDual(srv, tok, devId, taskId, 0, "ELEVATED_CONTEXT_READY:" + admUser, "", "", allowSelfSigned, ws);
+      } else {
+        DWORD err = GetLastError();
+        sendTaskResultDual(srv, tok, devId, taskId, 1, "", "CreateProcessWithLogonW failed (Win32 " + fmtInt(static_cast<int>(err)) + ")", "", allowSelfSigned, ws);
+      }
+      return true;
+    }
+    sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Missing credentials for elevation", "", allowSelfSigned, ws);
+    return true;
+  } else if (ttype == "self_update") {
+    std::string uErr;
+    bool ok = performWindowsOtaUpdate(srv, tok, pObj.getStr("sha256"), svcName, pObj.getBool("signed", false), uErr);
+    sendTaskResultDual(srv, tok, devId, taskId, ok ? 0 : 1,
+        ok ? ("OTA update staged (" + pObj.getStr("targetVersion", "latest") + "); restarting service") : "",
+        uErr, "", allowSelfSigned, ws);
+    return !ok;
   } else if (ttype == "self_uninstall") {
     sendTaskResultDual(srv, tok, devId, taskId, 0, "Self-uninstall initiated", "", "", allowSelfSigned, ws);
     performSelfUninstall(selfDir, svcName, &pObj, false);
@@ -535,6 +703,8 @@ static void runWorkerLoop() {
         // 1. Primary Persistent WinHTTP WSS WebSocket Session
         if (nowEpoch >= nextWsRetryEpoch) {
           WinHttpWsClient ws;
+          WinPtyManager ptyMgr;
+          WinMediaSessionManager mediaMgr;
           std::string wsUrl = buildWsUrlWin(srv, tok, devId);
           if (ws.connect(wsUrl, {{"x-vitrine-agent-token", tok}}, allowSelfSigned, 10000)) {
             int64_t sessStart = getCurrentUnixEpochSec();
@@ -563,6 +733,8 @@ static void runWorkerLoop() {
                     if (const JsonVal* tv = msg.get("task"); tv && tv->type == JsonVal::J_OBJ) {
                       if (!hasSeenOrAddTaskId(seenTaskIds, tv->getStr("id"))) {
                         if (!executeSingleAgentTask(selfDir, svcName, trayDir, srv, tok, devId, allowSelfSigned, *tv, traySeq, &ws)) {
+                          ptyMgr.closeAll();
+                          mediaMgr.stop();
                           ws.close();
                           return;
                         }
@@ -570,6 +742,22 @@ static void runWorkerLoop() {
                     }
                   } else if (mtype == "rpc_exec") {
                     handleRpcExecWin(ws, selfDir, msg);
+                  } else if (mtype == "pty_open") {
+                    ptyMgr.open(msg.getStr("ptyId"), msg.getStr("shell", "powershell"),
+                                static_cast<int>(msg.getInt("cols", 120)),
+                                static_cast<int>(msg.getInt("rows", 34)), &ws);
+                  } else if (mtype == "pty_input") {
+                    ptyMgr.writeInput(msg.getStr("ptyId"), msg.getStr("dataB64"));
+                  } else if (mtype == "pty_resize") {
+                    ptyMgr.resize(msg.getStr("ptyId"),
+                                  static_cast<int>(msg.getInt("cols", 120)),
+                                  static_cast<int>(msg.getInt("rows", 34)));
+                  } else if (mtype == "pty_close") {
+                    ptyMgr.close(msg.getStr("ptyId"));
+                  } else if (mtype == "media_start") {
+                    mediaMgr.start(&ws, msg);
+                  } else if (mtype == "media_stop" || mtype == "media_input" || mtype == "ghost_launch" || mtype == "send_sas" || mtype == "set_quality") {
+                    mediaMgr.handleControlMessage(msg, mtype);
                   } else if (mtype == "chat") {
                     std::string cmsg = msg.getStr("message");
                     if (!cmsg.empty()) {
@@ -582,6 +770,8 @@ static void runWorkerLoop() {
                     writeAgentStatusFile(trayDir, true, lastOkEpoch, lastOkEpoch, sleepSec, 200);
                     if (!applyCheckinResponsePayload(
                             msg, cfg, cfgPath, selfDir, svcName, trayDir, srv, tok, devId, allowSelfSigned, traySeq, seenTaskIds, &ws)) {
+                      ptyMgr.closeAll();
+                      mediaMgr.stop();
                       ws.close();
                       return;
                     }
@@ -613,6 +803,8 @@ static void runWorkerLoop() {
               }
             }
 
+            ptyMgr.closeAll();
+            mediaMgr.stop();
             ws.close();
             if (getCurrentUnixEpochSec() - sessStart >= 15) {
               wsBackoffSec = 5;
@@ -685,6 +877,16 @@ static void WINAPI serviceMain(DWORD, LPWSTR*) {
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
   int argc = 0;
   LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  if (argc >= 8 && _wcsicmp(argv[1], L"--media-helper") == 0) {
+    std::wstring pipeName = argv[2];
+    std::string sid = wideToUtf8(argv[3]);
+    std::string modeStr = wideToUtf8(argv[4]);
+    int fps = atoi(wideToUtf8(argv[5]).c_str());
+    int maxW = atoi(wideToUtf8(argv[6]).c_str());
+    int qual = atoi(wideToUtf8(argv[7]).c_str());
+    LocalFree(argv);
+    return WinMediaSessionManager::runAsSessionHelper(pipeName, sid, modeStr, fps, maxW, qual);
+  }
   bool userMode = false;
   bool uninstallAll = false;
   bool uninstallCompOnly = false;

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { ScrollText, Search, Download, RefreshCw } from 'lucide-react';
-import { AuditLogRecord } from '../types/index.js';
-import { fetchAuditLogs, getAuditExportUrl } from '../services/api.js';
+import { ScrollText, Search, Download, RefreshCw, ShieldCheck, AlertTriangle } from 'lucide-react';
+import { AuditLogRecord, AuditVerifyResult } from '../types/index.js';
+import { fetchAuditLogs, getAuditExportUrl, verifyAuditLogChain } from '../services/api.js';
 
 export const AuditExplorerView: React.FC = () => {
   const [logs, setLogs] = useState<AuditLogRecord[]>([]);
@@ -10,6 +10,20 @@ export const AuditExplorerView: React.FC = () => {
   const [action, setAction] = useState('');
   const [limit, setLimit] = useState(200);
   const [loading, setLoading] = useState(false);
+  const [verifyRes, setVerifyRes] = useState<AuditVerifyResult | null>(null);
+  const [verifying, setVerifying] = useState(false);
+
+  const runVerifyChain = useCallback(async () => {
+    setVerifying(true);
+    try {
+      const res = await verifyAuditLogChain();
+      setVerifyRes(res);
+    } catch {
+      setVerifyRes(null);
+    } finally {
+      setVerifying(false);
+    }
+  }, []);
 
   const loadLogs = useCallback(async () => {
     setLoading(true);
@@ -25,6 +39,10 @@ export const AuditExplorerView: React.FC = () => {
       setLoading(false);
     }
   }, [search, username, action, limit]);
+
+  useEffect(() => {
+    runVerifyChain();
+  }, [runVerifyChain]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -47,11 +65,35 @@ export const AuditExplorerView: React.FC = () => {
             Compliance Audit Log Explorer
           </h2>
           <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-            Immutable technician, LAPS, BitLocker, RBAC &amp; automation event ledger with SOC2 / HIPAA CSV &amp; JSON export
+            Immutable HMAC-SHA256 hash-chained technician, LAPS, BitLocker, RBAC &amp; automation event ledger
           </span>
         </div>
 
-        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+          <button
+            type="button"
+            className="btn-glass"
+            onClick={runVerifyChain}
+            disabled={verifying}
+            id="btn-verify-audit-chain"
+            style={{
+              fontSize: '0.78rem',
+              borderColor: verifyRes ? (verifyRes.valid ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.45)') : undefined,
+              color: verifyRes ? (verifyRes.valid ? '#34d399' : '#f87171') : undefined
+            }}
+            title={verifyRes?.headHash ? `Head HMAC: ${verifyRes.headHash}` : 'Verify HMAC-SHA256 hash chain'}
+          >
+            {verifyRes && !verifyRes.valid ? <AlertTriangle size={14} /> : <ShieldCheck size={14} />}
+            <span>
+              {verifying
+                ? 'Verifying Chain...'
+                : verifyRes
+                  ? verifyRes.valid
+                    ? `Chain Verified (${verifyRes.totalChecked} rows)`
+                    : `Integrity Alert @ #${verifyRes.brokenAtSeq ?? '?'}`
+                  : 'Verify Hash Chain'}
+            </span>
+          </button>
           <a
             href={getAuditExportUrl('csv', currentFilters)}
             download="vitrine-audit-logs.csv"

@@ -15,12 +15,22 @@ import {
   UserCheck,
   Monitor,
   LogOut,
-  LifeBuoy
+  LifeBuoy,
+  Network,
+  Server,
+  Ticket,
+  BookOpen,
+  Building2
 } from 'lucide-react';
-import { Tenant, AppNotification, Device, AuthUser } from '../types/index.js';
-import { fetchNotifications, markNotificationRead, executeNotificationAction } from '../services/api.js';
+import { Tenant, AppNotification, Device, AuthUser, GlobalSearchHit, GlobalSearchResponse } from '../types/index.js';
+import {
+  fetchNotifications,
+  markNotificationRead,
+  executeNotificationAction,
+  executeDeepGlobalSearch
+} from '../services/api.js';
 import { canMutateFleet } from '../utils/permissions.js';
-import { matchesDeviceSearch } from '../utils/deviceHelpers.js';
+import { DEFAULT_ENABLED_MODULES, type EnabledModulesMap } from '../utils/modules.js';
 import { MfaChallengeModal } from './MfaChallengeModal.js';
 
 interface TopNavbarProps {
@@ -39,6 +49,7 @@ interface TopNavbarProps {
   currentUser?: AuthUser | null;
   meshConnected?: boolean;
   onLogout?: () => void;
+  enabledModules?: EnabledModulesMap;
 }
 
 const ROLE_LABELS: Record<string, string> = {
@@ -67,7 +78,8 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
   onSelectView,
   currentUser,
   meshConnected = false,
-  onLogout
+  onLogout,
+  enabledModules = DEFAULT_ENABLED_MODULES
 }) => {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [isOpen, setIsOpen] = useState(false);
@@ -79,6 +91,8 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
     tenantId?: string;
   } | null>(null);
   const [searchFocused, setSearchFocused] = useState(false);
+  const [remoteSearchResult, setRemoteSearchResult] = useState<GlobalSearchResponse | null>(null);
+  const [searchingServer, setSearchingServer] = useState(false);
   const notifRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const searchWrapperRef = useRef<HTMLDivElement>(null);
@@ -160,17 +174,179 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
   };
 
   const tenantNameById = new Map(tenants.map((t) => [t.id, t.name]));
-  const quickMatchingDevices = searchQuery.trim()
-    ? devices
-        .filter((d) => selectedTenantId === 'all' || d.tenant_id === selectedTenantId)
-        .filter((d) =>
-          matchesDeviceSearch(d, searchQuery, {
-            tenantName: tenantNameById.get(d.tenant_id) || null,
-            siteName: d.site_name || null
-          })
-        )
-        .slice(0, 5)
-    : [];
+
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setRemoteSearchResult(null);
+      setSearchingServer(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchingServer(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await executeDeepGlobalSearch(trimmed, selectedTenantId, 40);
+        if (!cancelled) setRemoteSearchResult(res);
+      } catch {
+        if (!cancelled) setRemoteSearchResult(null);
+      } finally {
+        if (!cancelled) setSearchingServer(false);
+      }
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery, selectedTenantId]);
+
+  const computeLocalSearchHits = (): { exact: GlobalSearchHit[]; similar: GlobalSearchHit[] } => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return { exact: [], similar: [] };
+    const exact: GlobalSearchHit[] = [];
+    const similar: GlobalSearchHit[] = [];
+    const scoped = devices.filter((d) => selectedTenantId === 'all' || d.tenant_id === selectedTenantId);
+    for (const d of scoped) {
+      const tName = tenantNameById.get(d.tenant_id) || d.tenant_name || 'Unassigned';
+      const checks: Array<{ field: string; val?: string | null }> = [
+        { field: 'Hostname', val: d.hostname },
+        { field: 'Serial Number', val: d.serial_number },
+        { field: 'Logged-In User', val: d.logged_in_user },
+        { field: 'Private IP', val: d.ip_address },
+        { field: 'Public IP', val: d.public_ip },
+        { field: 'MAC Address', val: d.mac_address },
+        { field: 'Tags', val: Array.isArray((d as any).tags) ? (d as any).tags.join(', ') : (d as any).tags },
+        { field: 'Model', val: d.model },
+        { field: 'Manufacturer', val: d.manufacturer },
+        { field: 'OS Version', val: d.os_version },
+        { field: 'BIOS', val: d.bios_version },
+        { field: 'Role', val: d.device_role },
+        { field: 'Client', val: tName },
+        { field: 'Site', val: d.site_name }
+      ];
+      let matched: { exact: boolean; field: string; value: string } | null = null;
+      for (const c of checks) {
+        if (!c.val) continue;
+        const raw = String(c.val).trim();
+        const lower = raw.toLowerCase();
+        if (lower === q) {
+          matched = { exact: true, field: c.field, value: raw };
+          break;
+        }
+        if (!matched && lower.includes(q)) {
+          matched = { exact: false, field: c.field, value: raw };
+        }
+      }
+      if (matched) {
+        const hit: GlobalSearchHit = {
+          kind: 'device',
+          id: d.id,
+          title: d.hostname,
+          subtitle: `${tName}${d.site_name ? ` / ${d.site_name}` : ''} • ${d.ip_address || 'No IP'}${d.logged_in_user ? ` • ${d.logged_in_user}` : ''}`,
+          status: d.status,
+          os_type: d.os_type,
+          ip_address: d.ip_address,
+          tenant_id: d.tenant_id,
+          matchedField: matched.field,
+          matchedValue: matched.value,
+          matchType: matched.exact ? 'exact' : 'contains',
+          score: matched.exact ? 1000 : 500
+        };
+        if (matched.exact) exact.push(hit);
+        else similar.push(hit);
+      }
+    }
+    return { exact, similar };
+  };
+
+  const serverReady = remoteSearchResult && remoteSearchResult.query.toLowerCase() === searchQuery.trim().toLowerCase();
+  const localFallback = computeLocalSearchHits();
+  const exactHits = serverReady ? remoteSearchResult!.exactMatches : localFallback.exact;
+  const similarHits = serverReady ? remoteSearchResult!.similarMatches : localFallback.similar;
+
+  const handleSelectSearchHit = (hit: GlobalSearchHit) => {
+    setSearchFocused(false);
+    if (hit.kind === 'device') {
+      const existing = devices.find((d) => d.id === hit.id);
+      if (existing && onSelectDevice) {
+        onSelectDevice(existing);
+      } else if (onSelectDevice) {
+        onSelectDevice({ id: hit.id, hostname: hit.title, tenant_id: hit.tenant_id || '', status: (hit.status as any) || 'online' } as Device);
+      }
+      return;
+    }
+    if (hit.kind === 'tenant') {
+      onTenantChange(hit.id);
+      onSelectView?.('devices');
+      return;
+    }
+    if (hit.kind === 'appliance') onSelectView?.('topology');
+    else if (hit.kind === 'vm') onSelectView?.('virtualization');
+    else if (hit.kind === 'ticket') onSelectView?.('psa');
+    else if (hit.kind === 'doc') onSelectView?.('documentation');
+  };
+
+  const renderHitIcon = (kind: GlobalSearchHit['kind']) => {
+    if (kind === 'tenant') return <Building2 size={14} color="#38bdf8" />;
+    if (kind === 'appliance') return <Network size={14} color="#a78bfa" />;
+    if (kind === 'vm') return <Server size={14} color="#10b981" />;
+    if (kind === 'ticket') return <Ticket size={14} color="#f59e0b" />;
+    if (kind === 'doc') return <BookOpen size={14} color="#38bdf8" />;
+    return <Monitor size={14} color="var(--primary)" />;
+  };
+
+  const renderHitRow = (hit: GlobalSearchHit) => (
+    <button
+      key={`${hit.kind}-${hit.id}`}
+      type="button"
+      onClick={() => handleSelectSearchHit(hit)}
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '0.6rem',
+        padding: '0.5rem 0.7rem',
+        background: 'var(--glass-bg)',
+        border: '1px solid var(--glass-border)',
+        borderRadius: '6px',
+        color: 'var(--text-main)',
+        cursor: 'pointer',
+        textAlign: 'left'
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', minWidth: 0, flex: 1 }}>
+        {renderHitIcon(hit.kind)}
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '0.82rem', fontWeight: 600 }}>{hit.title}</span>
+            <span
+              style={{
+                fontSize: '0.65rem',
+                padding: '0.1rem 0.4rem',
+                borderRadius: '4px',
+                background: hit.matchType === 'exact' ? 'rgba(16, 185, 129, 0.16)' : 'rgba(56, 189, 248, 0.14)',
+                color: hit.matchType === 'exact' ? '#34d399' : '#7dd3fc',
+                border: `1px solid ${hit.matchType === 'exact' ? 'rgba(16, 185, 129, 0.3)' : 'rgba(56, 189, 248, 0.28)'}`
+              }}
+            >
+              {hit.matchedField}: {hit.matchedValue}
+            </span>
+          </div>
+          <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {hit.subtitle}
+          </div>
+        </div>
+      </div>
+      {hit.status && (
+        <span
+          className={`status-pill status-${hit.status === 'online' || hit.status === 'Running' ? 'online' : hit.status === 'isolated' ? 'isolated' : 'offline'}`}
+          style={{ fontSize: '0.66rem', flexShrink: 0 }}
+        >
+          {hit.status}
+        </span>
+      )}
+    </button>
+  );
 
   return (
     <header className="topbar" id="app-topbar">
@@ -219,77 +395,67 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
                 top: 'calc(100% + 8px)',
                 left: 0,
                 right: 0,
+                minWidth: '420px',
+                maxHeight: '460px',
+                overflowY: 'auto',
                 background: 'var(--surface-base)',
                 border: '1px solid var(--glass-border-highlight)',
                 borderRadius: '10px',
                 boxShadow: 'var(--glass-shadow)',
                 zIndex: 1100,
-                padding: '0.5rem',
+                padding: '0.55rem',
                 display: 'flex',
                 flexDirection: 'column',
-                gap: '0.25rem'
+                gap: '0.35rem'
               }}
+              id="global-search-dropdown"
             >
               <div
                 style={{
                   fontSize: '0.68rem',
                   color: 'var(--text-dim)',
-                  padding: '0.25rem 0.5rem',
+                  padding: '0.2rem 0.45rem',
+                  display: 'flex',
+                  justifyContent: 'space-between',
                   textTransform: 'uppercase',
                   letterSpacing: '0.05em'
                 }}
               >
-                Quick Endpoint Jump ({quickMatchingDevices.length})
+                <span>Deep Search ({exactHits.length + similarHits.length} results)</span>
+                {searchingServer && <span style={{ color: 'var(--primary)' }}>Searching software &amp; attributes...</span>}
               </div>
-              {quickMatchingDevices.length === 0 ? (
+
+              {exactHits.length === 0 && similarHits.length === 0 ? (
                 <div style={{ padding: '0.65rem', fontSize: '0.8rem', color: 'var(--text-dim)' }}>
-                  No matching endpoints for &ldquo;{searchQuery}&rdquo;
+                  No matching endpoints, users, serials, software, or entities for &ldquo;{searchQuery}&rdquo;
                 </div>
               ) : (
-                quickMatchingDevices.map((d) => (
-                  <button
-                    key={d.id}
-                    type="button"
-                    onClick={() => {
-                      if (onSelectDevice) onSelectDevice(d);
-                      setSearchFocused(false);
-                    }}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '0.55rem 0.75rem',
-                      background: 'var(--glass-bg)',
-                      border: '1px solid var(--glass-border)',
-                      borderRadius: '6px',
-                      color: 'var(--text-main)',
-                      cursor: 'pointer',
-                      textAlign: 'left'
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                      <Monitor size={14} color="var(--primary)" />
-                      <div>
-                        <div style={{ fontSize: '0.82rem', fontWeight: 600 }}>{d.hostname}</div>
-                        <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>
-                          {d.ip_address} • {d.tenant_name || d.device_role}
-                        </div>
+                <>
+                  {exactHits.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                      <div style={{ fontSize: '0.66rem', fontWeight: 700, color: '#34d399', padding: '0.15rem 0.45rem', textTransform: 'uppercase' }}>
+                        Exact Matches ({exactHits.length})
                       </div>
+                      {exactHits.slice(0, 12).map(renderHitRow)}
                     </div>
-                    <span
-                      className={`status-pill status-${d.status === 'online' ? 'online' : d.status === 'isolated' ? 'isolated' : 'offline'}`}
-                      style={{ fontSize: '0.68rem' }}
-                    >
-                      {d.status}
-                    </span>
-                  </button>
-                ))
+                  )}
+
+                  {similarHits.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', marginTop: exactHits.length > 0 ? '0.25rem' : 0 }}>
+                      <div style={{ fontSize: '0.66rem', fontWeight: 700, color: '#7dd3fc', padding: '0.15rem 0.45rem', textTransform: 'uppercase' }}>
+                        Similar &amp; Partial Matches ({similarHits.length})
+                      </div>
+                      {similarHits.slice(0, 20).map(renderHitRow)}
+                    </div>
+                  )}
+                </>
               )}
+
               {onSelectView && (
                 <button
                   type="button"
                   onClick={() => {
-                    onSelectView('dashboard');
+                    onSelectView('devices');
                     setSearchFocused(false);
                   }}
                   style={{
@@ -304,7 +470,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
                     textAlign: 'center'
                   }}
                 >
-                  View all filtered results in Fleet Dashboard →
+                  View all matching endpoints in Devices →
                 </button>
               )}
             </div>
@@ -313,7 +479,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
 
         {!isClientAdmin && (
           <select
-            className="glass-select"
+            className="glass-select topbar-tenant-select"
             style={{ flex: '0 1 200px', minWidth: '145px', maxWidth: '200px', padding: '0.45rem 0.75rem' }}
             value={selectedTenantId}
             onChange={(e) => onTenantChange(e.target.value)}
@@ -331,15 +497,15 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
 
       <div className="topbar-right">
         <div
-          className={`mesh-status-indicator ${meshConnected ? '' : 'mesh-status-disconnected'}`}
+          className={`mesh-status-indicator`}
           title={
             meshConnected
-              ? 'Connected to MeshCentral 2 Core via authenticated WebSocket Relay'
-              : 'MeshCentral 2 WebSocket bridge is disconnected (Standalone Mode)'
+              ? 'Native Agent WSS active; legacy MeshCentral 2 bridge connected'
+              : 'Operating 100% independently via Native Vitrine Agent WSS Hub'
           }
         >
           <div className="pulse-dot" />
-          <span>{meshConnected ? 'MeshCentral Live' : 'Standalone Mode'}</span>
+          <span>{meshConnected ? 'Native + MS2' : 'Native Core'}</span>
         </div>
 
         {canMutate && (
@@ -368,7 +534,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
               </button>
             )}
 
-            {onOpenGuestAccess && (
+            {onOpenGuestAccess && enabledModules.guest_access && (
               <button
                 type="button"
                 className="btn-glass"
@@ -610,6 +776,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', marginLeft: '0.25rem' }}>
           <div
+            className="topbar-user-avatar"
             style={{
               width: '32px',
               height: '32px',
@@ -623,7 +790,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
           >
             <User size={16} />
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column' }}>
+          <div className="topbar-user-meta" style={{ display: 'flex', flexDirection: 'column' }}>
             <span style={{ fontSize: '0.82rem', fontWeight: 600 }}>
               {currentUser?.username || 'Authenticated User'}
             </span>

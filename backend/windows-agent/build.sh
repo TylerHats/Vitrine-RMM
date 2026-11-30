@@ -198,7 +198,7 @@ build_target() {
 }
 
 build_target "vitrine-companion-template.exe" "vitrine-companion.cpp" "vitrine-companion.rc" \
-  -lwinhttp -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lwtsapi32 -lshell32 -luser32
+  -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lwtsapi32 -lshell32 -luser32 -lgdi32 -lbcrypt
 
 build_target "vitrine-tray-template.exe" "vitrine-tray.cpp" "vitrine-tray.rc" \
   -lwinhttp -ladvapi32 -liphlpapi -lws2_32 -lshell32 -luser32 -lgdi32 -lole32 -lgdiplus

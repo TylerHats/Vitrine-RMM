@@ -221,6 +221,53 @@ export function buildSnmpV2cGetPacket(community: string, oids: string[], request
   return encodeBerTlv(0x30, Buffer.concat([encodeBerInt(version), encodeBerOctetString(community), pdu]));
 }
 
+export function buildSnmpGetNextPacket(community: string, oid: string, requestId?: number, version: 0 | 1 = 1): Buffer {
+  const reqId = requestId ?? crypto.randomInt(10000, 0x7fffffff);
+  const varbindList = encodeBerTlv(0x30, encodeBerTlv(0x30, Buffer.concat([encodeBerOid(oid), encodeBerNull()])));
+  const pdu = encodeBerTlv(
+    0xa1, // GetNextRequest-PDU
+    Buffer.concat([encodeBerInt(reqId), encodeBerInt(0), encodeBerInt(0), varbindList])
+  );
+  return encodeBerTlv(0x30, Buffer.concat([encodeBerInt(version), encodeBerOctetString(community), pdu]));
+}
+
+export async function snmpWalk(
+  options: SnmpQueryOptions,
+  baseOid: string,
+  maxEntries = 128
+): Promise<Array<{ oid: string; value: string | number | null }>> {
+  const cleanBase = baseOid.replace(/^\./, '');
+  const port = options.port || 161;
+  const timeoutMs = options.timeoutMs || 2000;
+  const ver: 0 | 1 = options.version === '1' ? 0 : 1;
+  const community = options.community || 'public';
+  const results: Array<{ oid: string; value: string | number | null }> = [];
+  let cursor = cleanBase;
+  const visited = new Set<string>();
+
+  for (let i = 0; i < maxEntries; i++) {
+    const pkt = buildSnmpGetNextPacket(community, cursor, undefined, ver);
+    let resp: Record<string, string | number | null> = {};
+    try {
+      const raw = await sendUdpDatagram(options.host, port, pkt, timeoutMs);
+      resp = parseSnmpGetResponse(raw);
+    } catch {
+      break;
+    }
+    const nextOids = Object.keys(resp);
+    if (nextOids.length === 0) break;
+    const nextOid = nextOids[0].replace(/^\./, '');
+    const val = resp[nextOids[0]];
+    if (nextOid !== cleanBase && !nextOid.startsWith(`${cleanBase}.`)) break;
+    if (visited.has(nextOid) || val === null) break;
+    visited.add(nextOid);
+    results.push({ oid: nextOid, value: val });
+    cursor = nextOid;
+  }
+
+  return results;
+}
+
 export function parseSnmpGetResponse(packet: Buffer): Record<string, string | number | null> {
   const root = readBerElement(packet, 0);
   if (root.tag !== 0x30) throw new Error('Invalid SNMP outer SEQUENCE');

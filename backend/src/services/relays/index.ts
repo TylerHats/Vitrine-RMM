@@ -1,0 +1,371 @@
+import crypto from 'crypto';
+import { db } from '../../db/index.js';
+import { agentSocketHub } from '../agent/socketHub.js';
+import { executeOnDevice } from '../meshcentral/index.js';
+
+export interface RelayScopeBinding {
+  scopeType: 'tenant' | 'site';
+  scopeId: string;
+  scopeName: string;
+  tenantId: string;
+  role: 'primary' | 'fallback';
+}
+
+export interface RelayAssignmentSummary {
+  deviceId: string;
+  isAssigned: boolean;
+  bindings: RelayScopeBinding[];
+  summaryLabel: string;
+}
+
+export class RelayAssignedBlockError extends Error {
+  public readonly statusCode = 409;
+  public readonly code = 'RELAY_ASSIGNED_BLOCK';
+  public readonly assignments: RelayAssignmentSummary;
+
+  constructor(assignments: RelayAssignmentSummary) {
+    super(
+      `Cannot offboard or remove this endpoint because it is currently assigned as an active network relay (${assignments.summaryLabel}). Reassign the primary/fallback relay first.`
+    );
+    this.name = 'RelayAssignedBlockError';
+    this.assignments = assignments;
+  }
+}
+
+export function getDeviceRelayAssignments(deviceId: string): RelayAssignmentSummary {
+  const bindings: RelayScopeBinding[] = [];
+  const tenantRows = db
+    .prepare(
+      'SELECT id, name, primary_relay_device_id, fallback_relay_device_id FROM tenants WHERE primary_relay_device_id = ? OR fallback_relay_device_id = ?'
+    )
+    .all(deviceId, deviceId) as any[];
+
+  for (const t of tenantRows) {
+    if (t.primary_relay_device_id === deviceId) {
+      bindings.push({
+        scopeType: 'tenant',
+        scopeId: t.id,
+        scopeName: t.name,
+        tenantId: t.id,
+        role: 'primary'
+      });
+    }
+    if (t.fallback_relay_device_id === deviceId) {
+      bindings.push({
+        scopeType: 'tenant',
+        scopeId: t.id,
+        scopeName: t.name,
+        tenantId: t.id,
+        role: 'fallback'
+      });
+    }
+  }
+
+  const siteRows = db
+    .prepare(
+      'SELECT s.id, s.name, s.tenant_id, s.primary_relay_device_id, s.fallback_relay_device_id, t.name as tenant_name FROM sites s LEFT JOIN tenants t ON s.tenant_id = t.id WHERE s.primary_relay_device_id = ? OR s.fallback_relay_device_id = ?'
+    )
+    .all(deviceId, deviceId) as any[];
+
+  for (const s of siteRows) {
+    if (s.primary_relay_device_id === deviceId) {
+      bindings.push({
+        scopeType: 'site',
+        scopeId: s.id,
+        scopeName: `${s.tenant_name ? `${s.tenant_name} / ` : ''}${s.name}`,
+        tenantId: s.tenant_id,
+        role: 'primary'
+      });
+    }
+    if (s.fallback_relay_device_id === deviceId) {
+      bindings.push({
+        scopeType: 'site',
+        scopeId: s.id,
+        scopeName: `${s.tenant_name ? `${s.tenant_name} / ` : ''}${s.name}`,
+        tenantId: s.tenant_id,
+        role: 'fallback'
+      });
+    }
+  }
+
+  const summaryLabel = bindings
+    .map((b) => `${b.scopeType === 'tenant' ? 'Client' : 'Site'} "${b.scopeName}" (${b.role})`)
+    .join(', ');
+
+  return {
+    deviceId,
+    isAssigned: bindings.length > 0,
+    bindings,
+    summaryLabel
+  };
+}
+
+export function assertDeviceNotActiveRelay(deviceId: string): void {
+  const assignments = getDeviceRelayAssignments(deviceId);
+  if (assignments.isAssigned) {
+    throw new RelayAssignedBlockError(assignments);
+  }
+}
+
+export interface ResolvedRelayCandidate {
+  relayDeviceId: string | null;
+  hostname?: string;
+  osType?: string;
+  ipAddress?: string;
+  slot: 'explicit' | 'site_primary' | 'site_fallback' | 'tenant_primary' | 'tenant_fallback' | 'none';
+  online: boolean;
+  wsConnected: boolean;
+  failoverUsed: boolean;
+  offlineRelays: Array<{ id: string; hostname: string; slot: string }>;
+}
+
+/**
+ * Resolve the best online relay agent for a site/client/explicit override using
+ * deterministic precedence: explicit -> site primary -> site fallback -> tenant primary -> tenant fallback.
+ */
+export function resolveActiveRelayForScope(params: {
+  tenantId?: string | null;
+  siteId?: string | null;
+  explicitRelayDeviceId?: string | null;
+}): ResolvedRelayCandidate {
+  const candidates: Array<{ id: string; slot: ResolvedRelayCandidate['slot'] }> = [];
+
+  if (params.explicitRelayDeviceId) {
+    candidates.push({ id: params.explicitRelayDeviceId, slot: 'explicit' });
+  }
+  if (params.siteId) {
+    const site = db
+      .prepare('SELECT primary_relay_device_id, fallback_relay_device_id, tenant_id FROM sites WHERE id = ?')
+      .get(params.siteId) as any;
+    if (site?.primary_relay_device_id) {
+      candidates.push({ id: site.primary_relay_device_id, slot: 'site_primary' });
+    }
+    if (site?.fallback_relay_device_id) {
+      candidates.push({ id: site.fallback_relay_device_id, slot: 'site_fallback' });
+    }
+    if (!params.tenantId && site?.tenant_id) {
+      params.tenantId = site.tenant_id;
+    }
+  }
+  if (params.tenantId) {
+    const tenant = db
+      .prepare('SELECT primary_relay_device_id, fallback_relay_device_id FROM tenants WHERE id = ?')
+      .get(params.tenantId) as any;
+    if (tenant?.primary_relay_device_id) {
+      candidates.push({ id: tenant.primary_relay_device_id, slot: 'tenant_primary' });
+    }
+    if (tenant?.fallback_relay_device_id) {
+      candidates.push({ id: tenant.fallback_relay_device_id, slot: 'tenant_fallback' });
+    }
+  }
+
+  const seen = new Set<string>();
+  const offlineRelays: Array<{ id: string; hostname: string; slot: string }> = [];
+
+  for (const cand of candidates) {
+    if (!cand.id || seen.has(cand.id)) continue;
+    seen.add(cand.id);
+    const dev = db
+      .prepare('SELECT id, hostname, os_type, ip_address, status, lifecycle_state FROM devices WHERE id = ?')
+      .get(cand.id) as any;
+    if (!dev || (dev.lifecycle_state && dev.lifecycle_state !== 'active')) {
+      offlineRelays.push({ id: cand.id, hostname: dev?.hostname || cand.id, slot: cand.slot });
+      continue;
+    }
+    const wsConnected = agentSocketHub.isConnected(dev.id);
+    const isOnline = wsConnected || dev.status === 'online';
+    if (isOnline) {
+      return {
+        relayDeviceId: dev.id,
+        hostname: dev.hostname,
+        osType: dev.os_type,
+        ipAddress: dev.ip_address,
+        slot: cand.slot,
+        online: true,
+        wsConnected,
+        failoverUsed: offlineRelays.length > 0 || cand.slot.endsWith('fallback'),
+        offlineRelays
+      };
+    }
+    offlineRelays.push({ id: dev.id, hostname: dev.hostname || cand.id, slot: cand.slot });
+  }
+
+  return {
+    relayDeviceId: null,
+    slot: 'none',
+    online: false,
+    wsConnected: false,
+    failoverUsed: false,
+    offlineRelays
+  };
+}
+
+function validateRelayDeviceCandidate(deviceId: string | null | undefined, expectedTenantId: string): string | null {
+  const cleanId = deviceId ? String(deviceId).trim() : '';
+  if (!cleanId) return null;
+  const dev = db
+    .prepare('SELECT id, tenant_id, hostname, lifecycle_state FROM devices WHERE id = ?')
+    .get(cleanId) as any;
+  if (!dev) {
+    throw new Error(`Selected relay device '${cleanId}' was not found.`);
+  }
+  if (dev.lifecycle_state && dev.lifecycle_state !== 'active') {
+    throw new Error(`Endpoint '${dev.hostname || cleanId}' is archived/offboarding and cannot be assigned as a relay.`);
+  }
+  if (expectedTenantId && dev.tenant_id !== expectedTenantId) {
+    throw new Error(`Relay endpoint '${dev.hostname || cleanId}' belongs to a different client organization.`);
+  }
+  return cleanId;
+}
+
+export function setTenantRelays(
+  tenantId: string,
+  params: { primaryRelayDeviceId?: string | null; fallbackRelayDeviceId?: string | null },
+  actorUsername = 'admin'
+) {
+  const tenant = db.prepare('SELECT id, name FROM tenants WHERE id = ?').get(tenantId) as any;
+  if (!tenant) {
+    throw new Error('Client organization not found.');
+  }
+  const primaryId = validateRelayDeviceCandidate(params.primaryRelayDeviceId, tenantId);
+  const fallbackId = validateRelayDeviceCandidate(params.fallbackRelayDeviceId, tenantId);
+  if (primaryId && fallbackId && primaryId === fallbackId) {
+    throw new Error('Primary and fallback relay endpoints must be distinct devices.');
+  }
+  db.prepare('UPDATE tenants SET primary_relay_device_id = ?, fallback_relay_device_id = ? WHERE id = ?').run(
+    primaryId,
+    fallbackId,
+    tenantId
+  );
+  db.prepare(`
+    INSERT INTO audit_logs (id, username, device_id, action, details)
+    VALUES (?, ?, NULL, 'Client Relay Configuration Updated', ?)
+  `).run(
+    `aud-relay-${crypto.randomUUID()}`,
+    actorUsername,
+    `Updated relay agents for client "${tenant.name}": primary=${primaryId || 'none'}, fallback=${fallbackId || 'none'}`
+  );
+  return {
+    tenantId,
+    primaryRelayDeviceId: primaryId,
+    fallbackRelayDeviceId: fallbackId,
+    resolved: resolveActiveRelayForScope({ tenantId })
+  };
+}
+
+export function setSiteRelays(
+  siteId: string,
+  params: { primaryRelayDeviceId?: string | null; fallbackRelayDeviceId?: string | null },
+  actorUsername = 'admin'
+) {
+  const site = db.prepare('SELECT id, name, tenant_id FROM sites WHERE id = ?').get(siteId) as any;
+  if (!site) {
+    throw new Error('Branch site not found.');
+  }
+  const primaryId = validateRelayDeviceCandidate(params.primaryRelayDeviceId, site.tenant_id);
+  const fallbackId = validateRelayDeviceCandidate(params.fallbackRelayDeviceId, site.tenant_id);
+  if (primaryId && fallbackId && primaryId === fallbackId) {
+    throw new Error('Primary and fallback relay endpoints must be distinct devices.');
+  }
+  db.prepare('UPDATE sites SET primary_relay_device_id = ?, fallback_relay_device_id = ? WHERE id = ?').run(
+    primaryId,
+    fallbackId,
+    siteId
+  );
+  db.prepare(`
+    INSERT INTO audit_logs (id, username, device_id, action, details)
+    VALUES (?, ?, NULL, 'Site Relay Configuration Updated', ?)
+  `).run(
+    `aud-relay-${crypto.randomUUID()}`,
+    actorUsername,
+    `Updated relay agents for site "${site.name}": primary=${primaryId || 'none'}, fallback=${fallbackId || 'none'}`
+  );
+  return {
+    siteId,
+    tenantId: site.tenant_id,
+    primaryRelayDeviceId: primaryId,
+    fallbackRelayDeviceId: fallbackId,
+    resolved: resolveActiveRelayForScope({ tenantId: site.tenant_id, siteId })
+  };
+}
+
+export function listRelayConfiguration(allowedTenants: string[] | null) {
+  const tenants = (db.prepare('SELECT * FROM tenants ORDER BY name ASC').all() as any[]).filter(
+    (t) => allowedTenants === null || allowedTenants.includes(t.id)
+  );
+  const sites = (db.prepare('SELECT * FROM sites ORDER BY name ASC').all() as any[]).filter(
+    (s) => allowedTenants === null || allowedTenants.includes(s.tenant_id)
+  );
+  const devices = (
+    db
+      .prepare(
+        "SELECT id, tenant_id, site_id, hostname, os_type, ip_address, status, lifecycle_state FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active' ORDER BY status DESC, hostname ASC"
+      )
+      .all() as any[]
+  ).filter((d) => allowedTenants === null || allowedTenants.includes(d.tenant_id));
+
+  const devMap = new Map<string, any>();
+  for (const d of devices) {
+    devMap.set(d.id, {
+      id: d.id,
+      tenantId: d.tenant_id,
+      siteId: d.site_id || null,
+      hostname: d.hostname,
+      osType: d.os_type,
+      ipAddress: d.ip_address || '',
+      status: d.status,
+      wsConnected: agentSocketHub.isConnected(d.id)
+    });
+  }
+
+  return {
+    tenants: tenants.map((t) => ({
+      id: t.id,
+      name: t.name,
+      primaryRelayDeviceId: t.primary_relay_device_id || null,
+      fallbackRelayDeviceId: t.fallback_relay_device_id || null,
+      primaryRelay: t.primary_relay_device_id ? devMap.get(t.primary_relay_device_id) || null : null,
+      fallbackRelay: t.fallback_relay_device_id ? devMap.get(t.fallback_relay_device_id) || null : null,
+      resolved: resolveActiveRelayForScope({ tenantId: t.id })
+    })),
+    sites: sites.map((s) => ({
+      id: s.id,
+      tenantId: s.tenant_id,
+      name: s.name,
+      subnet: s.subnet,
+      primaryRelayDeviceId: s.primary_relay_device_id || null,
+      fallbackRelayDeviceId: s.fallback_relay_device_id || null,
+      primaryRelay: s.primary_relay_device_id ? devMap.get(s.primary_relay_device_id) || null : null,
+      fallbackRelay: s.fallback_relay_device_id ? devMap.get(s.fallback_relay_device_id) || null : null,
+      resolved: resolveActiveRelayForScope({ tenantId: s.tenant_id, siteId: s.id })
+    })),
+    candidates: devices.map((d) => devMap.get(d.id))
+  };
+}
+
+export async function executeScriptViaRelay(
+  relayDeviceId: string,
+  commands: { windowsPs: string; posixSh: string },
+  timeoutMs = 20000
+): Promise<{
+  ok: boolean;
+  output: string;
+  exitCode: number | null;
+  transport: string;
+  relayHostname: string;
+}> {
+  const dev = db.prepare('SELECT id, hostname, os_type, status FROM devices WHERE id = ?').get(relayDeviceId) as any;
+  if (!dev) {
+    return { ok: false, output: 'Relay device not found.', exitCode: -1, transport: 'none', relayHostname: relayDeviceId };
+  }
+  const isWin = String(dev.os_type || '').toLowerCase() === 'windows';
+  const script = isWin ? commands.windowsPs : commands.posixSh;
+  const res = await executeOnDevice(relayDeviceId, script, { runAs: 'system', timeoutMs });
+  return {
+    ok: Boolean(res.live && (res.exitCode === 0 || res.exitCode === undefined)),
+    output: String(res.output || ''),
+    exitCode: typeof res.exitCode === 'number' ? res.exitCode : null,
+    transport: agentSocketHub.isConnected(relayDeviceId) ? 'wss' : 'meshcentral',
+    relayHostname: dev.hostname || relayDeviceId
+  };
+}

@@ -50,7 +50,6 @@ import {
   PsaTimeEntry,
   BackupPolicy,
   DeviceBackupJob,
-  MdmProfile,
   CustomRole,
   ScopedApiKey,
   ActiveAuthSession,
@@ -62,7 +61,8 @@ import {
   PsaTicketNote,
   ItflowClientRecord,
   ItflowLocationRecord,
-  ItflowTenantMappingSuggestion
+  ItflowTenantMappingSuggestion,
+  GlobalSearchResponse
 } from '../types/index.js';
 
 const API_BASE = '/api';
@@ -635,9 +635,11 @@ export async function rotateLapsPassword(
 export async function fetchDeviceConsentStatus(id: string): Promise<{
   requireConsent: boolean;
   timeoutSec: number;
-  timeoutAction: string;
+  timeoutAction: 'allow' | 'deny' | string;
   autoLockOnDisconnect: boolean;
   bypassedDueToLockScreen: boolean;
+  screenLocked?: boolean;
+  atLoginScreen?: boolean;
 }> {
   return requestJson(`/devices/${encodeURIComponent(id)}/consent-status`);
 }
@@ -1702,6 +1704,11 @@ export async function createNetworkAppliance(data: {
   tenant_id?: string;
   site_id?: string;
   probe_device_id?: string;
+  relay_device_id?: string | null;
+  redfish_enabled?: boolean;
+  redfish_url?: string;
+  redfish_username?: string;
+  redfish_password?: string;
 }): Promise<{ success: boolean; appliance: NetworkAppliance; error?: string }> {
   return requestJson('/discovery/appliances', {
     method: 'POST',
@@ -1729,6 +1736,9 @@ export async function deleteNetworkAppliance(id: string): Promise<{ success: boo
 export async function fetchVirtualization(): Promise<
   Array<{
     id: string;
+    tenantId?: string | null;
+    relayDeviceId?: string | null;
+    linkedDeviceId?: string | null;
     name: string;
     hostType: string;
     ipAddress?: string;
@@ -1754,11 +1764,24 @@ export async function addVirtualizationHost(data: {
   apiPort?: number;
   apiUsername?: string;
   apiToken?: string;
+  relayDeviceId?: string | null;
+  tenantId?: string | null;
   ramTotalGb?: number;
   storageTotalTb?: number;
 }): Promise<{ success: boolean; id: string; reachable?: boolean; sync?: any; error?: string }> {
   return requestJson('/virtualization/hosts', {
     method: 'POST',
+    body: JSON.stringify(data),
+    returnErrorPayload: true
+  });
+}
+
+export async function updateVirtualizationHost(
+  id: string,
+  data: { relayDeviceId?: string | null; linkedDeviceId?: string | null; allowSelfSigned?: boolean; name?: string }
+): Promise<{ success: boolean; error?: string }> {
+  return requestJson(`/virtualization/hosts/${encodeURIComponent(id)}`, {
+    method: 'PUT',
     body: JSON.stringify(data),
     returnErrorPayload: true
   });
@@ -1908,14 +1931,18 @@ export async function negotiateRemoteSession(
     mode,
     monitor,
     displayDriver:
-      mode === 'ghost'
+      res.displayDriver ||
+      (mode === 'ghost'
         ? res.ghostArchitecture || 'Background Terminal / Session Relay'
         : mode === 'amt_kvm'
           ? 'Intel AMT Hardware Redirection'
-          : 'MeshCentral Desktop Multiplexer',
+          : 'MeshCentral Desktop Multiplexer'),
     sessionIsolation: mode === 'ghost' ? 'Hidden Background Session (Zero User Interruption)' : 'Shared Console Session',
     audioPipeline: 'Opus Low-Latency PCM',
     resolution: '1920x1080',
+    transport: res.transport,
+    nativeWssConnected: Boolean(res.nativeWssConnected),
+    mediaWsPath: res.mediaWsPath || null,
     meshRelayUrl: res.meshRelayUrl || null,
     meshBridgeConnected: Boolean(res.meshBridgeConnected),
     shareLinkSource: res.shareLinkSource,
@@ -2164,7 +2191,7 @@ export async function generateInstaller(data: {
   platform?: 'windows' | 'linux' | 'macos';
   mode?: 'permanent' | 'quicksupport';
   mesh_server_id?: string;
-  format?: 'deb' | 'rpm' | 'sh';
+  format?: 'deb' | 'rpm' | 'pkg' | 'sh';
   variant?: 'desktop' | 'headless';
   arch?: 'amd64' | 'arm64';
 }): Promise<{
@@ -2174,7 +2201,7 @@ export async function generateInstaller(data: {
   mode?: 'permanent' | 'quicksupport';
   tenantName?: string;
   ticketBound?: string | null;
-  packageFormat?: 'deb' | 'rpm' | 'sh' | 'exe';
+  packageFormat?: 'deb' | 'rpm' | 'pkg' | 'sh' | 'exe';
   packageVariant?: 'desktop' | 'headless';
   packageArch?: 'amd64' | 'arm64';
   codeSigned?: boolean;
@@ -3149,6 +3176,7 @@ export async function createPsaIntegration(data: {
   default_board?: string;
   auto_sync_tickets?: boolean;
   auto_sync_assets?: boolean;
+  auto_close_on_resolve?: boolean;
   enabled?: boolean;
 }): Promise<{ success: boolean; integration?: PsaIntegration; error?: string }> {
   return requestJson('/psa/integrations', {
@@ -3272,50 +3300,6 @@ export async function runDeviceBackupNow(
   return requestJson(`/devices/${encodeURIComponent(deviceId)}/backup/run`, {
     method: 'POST',
     body: JSON.stringify(policyId ? { policy_id: policyId } : {}),
-    returnErrorPayload: true
-  });
-}
-
-export async function fetchMdmProfiles(): Promise<MdmProfile[]> {
-  return requestJson<MdmProfile[]>('/mdm-profiles');
-}
-
-export async function createMdmProfile(data: {
-  name: string;
-  platform: 'macos' | 'windows' | 'linux';
-  profile_type: string;
-  tenant_id?: string | null;
-  payload_xml?: string;
-  settings?: Record<string, any>;
-}): Promise<{ success: boolean; profile?: MdmProfile; error?: string }> {
-  return requestJson('/mdm-profiles', {
-    method: 'POST',
-    body: JSON.stringify(data),
-    returnErrorPayload: true
-  });
-}
-
-export async function updateMdmProfile(
-  id: string,
-  data: {
-    name?: string;
-    platform?: 'macos' | 'windows' | 'linux';
-    profile_type?: string;
-    payload_xml?: string;
-    settings?: Record<string, any>;
-    enabled?: boolean;
-  }
-): Promise<{ success: boolean; profile?: MdmProfile; error?: string }> {
-  return requestJson(`/mdm-profiles/${encodeURIComponent(id)}`, {
-    method: 'PUT',
-    body: JSON.stringify(data),
-    returnErrorPayload: true
-  });
-}
-
-export async function deleteMdmProfile(id: string): Promise<{ success: boolean }> {
-  return requestJson(`/mdm-profiles/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
     returnErrorPayload: true
   });
 }
@@ -3529,5 +3513,709 @@ export async function updateDeviceRole(
   return requestJson(`/devices/${encodeURIComponent(deviceId)}/role`, {
     method: 'PATCH',
     body: JSON.stringify(payload)
+  });
+}
+
+export async function fetchFeatureModules(): Promise<{
+  enabled: Record<string, boolean>;
+}> {
+  return requestJson('/modules');
+}
+
+export async function updateFeatureModules(
+  enabled: Record<string, boolean>
+): Promise<{ success: boolean; enabled?: Record<string, boolean>; error?: string; missingPrerequisites?: string[] }> {
+  return requestJson('/modules', {
+    method: 'PUT',
+    body: JSON.stringify({ enabled }),
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchAmtStatus(): Promise<{
+  mps: {
+    moduleEnabled: boolean;
+    running: boolean;
+    port: number;
+    fqdn: string;
+    connectedCount?: number;
+    connectedClients?: number;
+    lastError?: string | null;
+  };
+  prerequisites: {
+    amt_mps_fqdn: string;
+    amt_mps_port: number;
+    hasCert: boolean;
+    hasKey: boolean;
+    amt_randomize_mebx_passwords: boolean;
+  };
+}> {
+  return requestJson('/amt/status');
+}
+
+export async function generateAmtMpsCert(commonName?: string): Promise<{
+  success: boolean;
+  commonName?: string;
+  certPem?: string;
+  error?: string;
+}> {
+  return requestJson('/amt/generate-cert', {
+    method: 'POST',
+    body: JSON.stringify({ commonName }),
+    returnErrorPayload: true
+  });
+}
+
+export async function provisionDeviceAmtMebx(deviceId: string): Promise<{
+  success: boolean;
+  hasMebxPassword?: boolean;
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/amt/provision-mebx`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+    returnErrorPayload: true
+  });
+}
+
+export async function revealDeviceAmtMebx(deviceId: string): Promise<{
+  success?: boolean;
+  mebxPassword?: string;
+  mfaRequired?: boolean;
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/amt/reveal-mebx`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+    returnErrorPayload: true
+  });
+}
+
+export async function dispatchDeviceAmtPower(
+  deviceId: string,
+  action: 'power_on' | 'hard_off' | 'graceful_off' | 'hard_reset' | 'power_cycle' | 'boot_bios'
+): Promise<{ success: boolean; transport?: string; status?: number; detail?: string; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/amt/power`, {
+    method: 'POST',
+    body: JSON.stringify({ action }),
+    returnErrorPayload: true
+  });
+}
+
+export async function executeDeepGlobalSearch(
+  query: string,
+  tenantId?: string,
+  limit = 50
+): Promise<GlobalSearchResponse> {
+  const qs = new URLSearchParams({ q: query, limit: String(limit) });
+  if (tenantId && tenantId !== 'all') qs.set('tenantId', tenantId);
+  return requestJson<GlobalSearchResponse>(`/search?${qs.toString()}`);
+}
+
+export async function runLiveTestSign(): Promise<{
+  success: boolean;
+  durationMs: number;
+  signedBytes?: number;
+  error?: string;
+  detail: string;
+}> {
+  return requestJson('/signing/test-sign', {
+    method: 'POST',
+    body: '{}',
+    returnErrorPayload: true
+  });
+}
+
+export async function verifyAuditLogChain(): Promise<import('../types/index.js').AuditVerifyResult & { success: boolean }> {
+  return requestJson('/audit-logs/verify');
+}
+
+export async function fetchScriptVersions(scriptId: string): Promise<{
+  success: boolean;
+  scriptId: string;
+  versions: import('../types/index.js').ScriptVersionItem[];
+}> {
+  return requestJson(`/scripts/${encodeURIComponent(scriptId)}/versions`);
+}
+
+export async function rollbackScriptVersion(
+  scriptId: string,
+  versionId: string
+): Promise<{
+  success: boolean;
+  script?: ScriptItem;
+  newVersion?: number;
+  restoredFromVersion?: number;
+  error?: string;
+}> {
+  return requestJson(`/scripts/${encodeURIComponent(scriptId)}/rollback/${encodeURIComponent(versionId)}`, {
+    method: 'POST',
+    body: '{}',
+    returnErrorPayload: true
+  });
+}
+
+export async function sendHealthDigestNow(): Promise<{
+  success: boolean;
+  sent?: boolean;
+  recipients?: number;
+  error?: string;
+}> {
+  return requestJson('/smtp/digest-now', {
+    method: 'POST',
+    body: '{}',
+    returnErrorPayload: true
+  });
+}
+
+// Milestone 3: Native Transport, OTA Self-Update, 2 MiB Chunked Transfers & Expanded Tools
+export async function triggerAgentOtaUpdate(deviceId: string): Promise<{
+  success: boolean;
+  taskId?: string;
+  liveDispatched?: boolean;
+  version?: string;
+  signed?: boolean;
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/ota-update`, {
+    method: 'POST',
+    body: '{}',
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchProcessTree(deviceId: string): Promise<import('../types/index.js').ProcessTreeItem[]> {
+  return requestBackgroundToolJson(`/devices/${encodeURIComponent(deviceId)}/processes-tree`, 'Failed to load process tree.');
+}
+
+export async function killProcessTree(deviceId: string, pid: number): Promise<{ success: boolean; output?: string; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/processes/${pid}/kill-tree`, {
+    method: 'POST',
+    body: '{}',
+    returnErrorPayload: true
+  });
+}
+
+export async function setServiceStartupType(
+  deviceId: string,
+  serviceName: string,
+  startupType: string
+): Promise<{ success: boolean; output?: string; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/services/${encodeURIComponent(serviceName)}/startup-type`, {
+    method: 'POST',
+    body: JSON.stringify({ startupType }),
+    returnErrorPayload: true
+  });
+}
+
+export async function searchDeviceRegistry(
+  deviceId: string,
+  rootPath: string,
+  query: string
+): Promise<{ matches: Array<{ path: string; name: string; type: string; value: string }> }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/registry/search`, {
+    method: 'POST',
+    body: JSON.stringify({ rootPath, query, maxResults: 80 }),
+    returnErrorPayload: true
+  });
+}
+
+export async function setRegistryValueFull(
+  deviceId: string,
+  payload: { path: string; name: string; type: string; value: string }
+): Promise<{ success: boolean; output?: string; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/registry/value-full`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    returnErrorPayload: true
+  });
+}
+
+export async function deleteRegistryKey(deviceId: string, keyPath: string): Promise<{ success: boolean; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/registry/key?path=${encodeURIComponent(keyPath)}`, {
+    method: 'DELETE',
+    returnErrorPayload: true
+  });
+}
+
+export async function createDeviceScheduledTask(deviceId: string, body: Record<string, any>): Promise<{ success: boolean; output?: string; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/tasks/create`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+    returnErrorPayload: true
+  });
+}
+
+export async function deleteDeviceScheduledTask(deviceId: string, taskName: string): Promise<{ success: boolean; output?: string; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/tasks/${encodeURIComponent(taskName)}`, {
+    method: 'DELETE',
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchDeviceStartupItems(deviceId: string): Promise<import('../types/index.js').StartupItem[]> {
+  return requestBackgroundToolJson(`/devices/${encodeURIComponent(deviceId)}/startup-items`, 'Failed to load startup programs.');
+}
+
+export async function addDeviceStartupItem(
+  deviceId: string,
+  body: { name: string; command: string; location?: string }
+): Promise<{ success: boolean; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/startup-items`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+    returnErrorPayload: true
+  });
+}
+
+export async function removeDeviceStartupItem(
+  deviceId: string,
+  body: { name: string; registryPath?: string }
+): Promise<{ success: boolean; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/startup-items`, {
+    method: 'DELETE',
+    body: JSON.stringify(body),
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchFilePermissions(deviceId: string, filePath: string): Promise<any> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/files/permissions?path=${encodeURIComponent(filePath)}`);
+}
+
+export async function updateFilePermissions(deviceId: string, body: Record<string, any>): Promise<{ success: boolean; output?: string; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/files/permissions`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+    returnErrorPayload: true
+  });
+}
+
+export function getChunkedFileDownloadUrl(deviceId: string, filePath: string): string {
+  return `/api/devices/${encodeURIComponent(deviceId)}/files/chunked-download?path=${encodeURIComponent(filePath)}`;
+}
+
+export async function uploadFileChunked(
+  deviceId: string,
+  directory: string,
+  file: File,
+  onProgress?: (pct: number) => void
+): Promise<{ success: boolean; remotePath?: string; error?: string }> {
+  const CHUNK_SIZE = 2 * 1024 * 1024;
+  const buf = await file.arrayBuffer();
+  let expectedSha256: string | undefined;
+  if (window.crypto?.subtle) {
+    try {
+      const digest = await window.crypto.subtle.digest('SHA-256', buf);
+      expectedSha256 = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    } catch {}
+  }
+  const totalChunks = Math.max(1, Math.ceil(buf.byteLength / CHUNK_SIZE));
+  const initRes: any = await requestJson(`/devices/${encodeURIComponent(deviceId)}/files/chunked-upload/init`, {
+    method: 'POST',
+    body: JSON.stringify({
+      directory,
+      fileName: file.name,
+      totalSize: buf.byteLength,
+      totalChunks,
+      expectedSha256
+    }),
+    returnErrorPayload: true
+  });
+  if (!initRes?.success || !initRes?.uploadId) {
+    return { success: false, error: initRes?.error || 'Failed to initialize chunked upload' };
+  }
+  const uploadId = initRes.uploadId;
+  for (let i = 0; i < totalChunks; i++) {
+    const start = i * CHUNK_SIZE;
+    const slice = buf.slice(start, Math.min(buf.byteLength, start + CHUNK_SIZE));
+    const resp = await fetch(
+      `/api/devices/${encodeURIComponent(deviceId)}/files/chunked-upload/chunk?uploadId=${encodeURIComponent(uploadId)}&index=${i}`,
+      {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Vitrine-CSRF': '1'
+        },
+        body: slice
+      }
+    );
+    if (!resp.ok) {
+      const errObj = await resp.json().catch(() => ({}));
+      return { success: false, error: errObj?.error || `Chunk ${i + 1}/${totalChunks} upload failed` };
+    }
+    onProgress?.(Math.round(((i + 1) / totalChunks) * 90));
+  }
+  const finRes: any = await requestJson(`/devices/${encodeURIComponent(deviceId)}/files/chunked-upload/finalize`, {
+    method: 'POST',
+    body: JSON.stringify({ uploadId }),
+    returnErrorPayload: true
+  });
+  onProgress?.(100);
+  return finRes;
+}
+
+export async function fetchRelays(): Promise<import('../types/index.js').RelayConfigurationResponse> {
+  return requestJson('/relays');
+}
+
+export async function updateTenantRelays(
+  tenantId: string,
+  data: { primaryRelayDeviceId?: string | null; fallbackRelayDeviceId?: string | null }
+): Promise<{ success: boolean; error?: string }> {
+  return requestJson(`/relays/tenant/${encodeURIComponent(tenantId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(data),
+    returnErrorPayload: true
+  });
+}
+
+export async function updateSiteRelays(
+  siteId: string,
+  data: { primaryRelayDeviceId?: string | null; fallbackRelayDeviceId?: string | null }
+): Promise<{ success: boolean; error?: string }> {
+  return requestJson(`/relays/site/${encodeURIComponent(siteId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(data),
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchDeviceRelayAssignments(
+  deviceId: string
+): Promise<import('../types/index.js').DeviceRelayAssignments> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/relay-assignments`);
+}
+
+export async function walkL2Topology(data: {
+  tenantId?: string;
+  siteId?: string | null;
+  relayDeviceId?: string | null;
+  switchIp?: string;
+  switchName?: string;
+  snmpCommunity?: string;
+  snmpVersion?: '1' | '2c' | '3';
+}): Promise<{
+  success: boolean;
+  mode: string;
+  relayHostname?: string | null;
+  failoverUsed?: boolean;
+  discoveredPorts: number;
+  discoveredLinks: number;
+  links: import('../types/index.js').TopologyLink[];
+  message?: string;
+  error?: string;
+}> {
+  return requestJson('/discovery/lldp-walk', {
+    method: 'POST',
+    body: JSON.stringify(data),
+    returnErrorPayload: true
+  });
+}
+
+export async function inspectNetworkApplianceRedfish(
+  id: string
+): Promise<{ success: boolean; snapshot?: Record<string, any>; error?: string }> {
+  return requestJson(`/network-appliances/${encodeURIComponent(id)}/redfish/inspect`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+    returnErrorPayload: true
+  });
+}
+
+export async function sendDeviceBannerNotice(
+  deviceId: string,
+  data: {
+    bannerType?: 'notice' | 'reboot_prompt';
+    title?: string;
+    message?: string;
+    accentColor?: string;
+    headerLabel?: string;
+    themeMode?: string;
+    openUrlLabel?: string;
+    openUrlTarget?: string;
+    allowAcknowledge?: boolean;
+    allowDismiss?: boolean;
+    allowSnooze?: boolean;
+    snoozeIntervalsMin?: number[];
+    allowRebootNow?: boolean;
+    countdownSec?: number;
+  }
+): Promise<{ success: boolean; noticeId?: string; dispatchedLive?: boolean; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/send-notice`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchDeviceBannerAcks(deviceId: string): Promise<
+  Array<{
+    id: string;
+    device_id: string;
+    notice_id: string;
+    banner_type: string;
+    action: string;
+    snooze_minutes: number;
+    acknowledged_by: string;
+    created_at: string;
+  }>
+> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/banner-acks`);
+}
+
+export async function dispatchNetworkApplianceRedfishAction(
+  id: string,
+  data: {
+    action: 'power' | 'boot' | 'insert_iso' | 'eject_iso';
+    powerOp?: string;
+    bootTarget?: string;
+    imageUrl?: string;
+    systemPath?: string;
+  }
+): Promise<{ success: boolean; transport?: string; detail?: string; error?: string }> {
+  return requestJson(`/network-appliances/${encodeURIComponent(id)}/redfish/action`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+    returnErrorPayload: true
+  });
+}
+
+export async function runDeviceDeepTelemetryScan(deviceId: string): Promise<{
+  success: boolean;
+  osProductKeyCaptured?: boolean;
+  smartCount: number;
+  driverCount: number;
+  avCount: number;
+  rebootReasons: string[];
+  packagesUpdated: number;
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/telemetry/deep-scan`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchDeviceExtendedTelemetry(deviceId: string): Promise<{
+  hasOsProductKey: boolean;
+  smartDetails: Array<Record<string, any>>;
+  avProducts: Array<Record<string, any>>;
+  oemDrivers: Array<Record<string, any>>;
+  pendingRebootReasons: string[];
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/telemetry/extended`);
+}
+
+export async function revealDeviceOsKey(deviceId: string): Promise<{
+  success?: boolean;
+  osProductKey?: string;
+  mfaRequired?: boolean;
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/reveal-os-key`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+    returnErrorPayload: true
+  });
+}
+
+export async function uninstallDeviceSoftware(
+  deviceId: string,
+  softId: string
+): Promise<{ success: boolean; dispatchedLive?: boolean; exitCode?: number; output?: string; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/software/${encodeURIComponent(softId)}/uninstall`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+    returnErrorPayload: true
+  });
+}
+
+export async function enforceDeviceDefenderPolicy(
+  deviceId: string,
+  overrides?: Record<string, any>
+): Promise<{ success: boolean; output?: string; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/defender/apply`, {
+    method: 'POST',
+    body: JSON.stringify(overrides || {}),
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchShadowItDetections(tenantId?: string): Promise<any[]> {
+  const qs = tenantId && tenantId !== 'all' ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+  return requestJson(`/shadow-it${qs}`);
+}
+
+export async function scanShadowIt(tenantId?: string): Promise<{ scannedDevices: number; flaggedCount: number; detections: any[] }> {
+  return requestJson('/shadow-it/scan', {
+    method: 'POST',
+    body: JSON.stringify({ tenant_id: tenantId || null }),
+    returnErrorPayload: true
+  });
+}
+
+export async function updateShadowItStatus(
+  id: string,
+  status: 'detected' | 'acknowledged' | 'approved' | 'remediated'
+): Promise<{ success: boolean; error?: string }> {
+  return requestJson(`/shadow-it/${encodeURIComponent(id)}/status`, {
+    method: 'PUT',
+    body: JSON.stringify({ status }),
+    returnErrorPayload: true
+  });
+}
+
+export async function remediateShadowItItem(
+  id: string
+): Promise<{ success: boolean; output?: string; queued?: boolean; error?: string }> {
+  return requestJson(`/shadow-it/${encodeURIComponent(id)}/remediate`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+    returnErrorPayload: true
+  });
+}
+
+export function getQbrPdfDownloadUrl(tenantId?: string): string {
+  const qs = tenantId && tenantId !== 'all' ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+  return `/api/reports/qbr.pdf${qs}`;
+}
+
+export async function fetchQbrSchedules(): Promise<any[]> {
+  return requestJson('/reports/qbr/schedules');
+}
+
+export async function createQbrSchedule(data: {
+  tenant_id?: string;
+  recipients_csv: string;
+  frequency: 'weekly' | 'monthly' | 'quarterly';
+}): Promise<{ success: boolean; schedule?: any; error?: string }> {
+  return requestJson('/reports/qbr/schedules', {
+    method: 'POST',
+    body: JSON.stringify(data),
+    returnErrorPayload: true
+  });
+}
+
+export async function deleteQbrSchedule(id: string): Promise<{ success: boolean }> {
+  return requestJson(`/reports/qbr/schedules/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    returnErrorPayload: true
+  });
+}
+
+export async function sendQbrEmailNow(data: {
+  tenant_id?: string;
+  recipients?: string;
+}): Promise<{ success?: boolean; sentCount?: number; error?: string }> {
+  return requestJson('/reports/qbr/send-now', {
+    method: 'POST',
+    body: JSON.stringify(data),
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchBackupStorageTargets(tenantId?: string): Promise<any[]> {
+  const qs = tenantId && tenantId !== 'all' ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+  return requestJson(`/backup-storage-targets${qs}`);
+}
+
+export async function createBackupStorageTarget(data: {
+  tenant_id?: string | null;
+  name: string;
+  target_type: 'local' | 'smb' | 'nfs' | 's3';
+  endpoint_or_path: string;
+  bucket_or_share?: string;
+  username?: string;
+  secret?: string;
+  restic_password: string;
+  retention_daily?: number;
+  retention_weekly?: number;
+}): Promise<{ success: boolean; target?: any; error?: string }> {
+  return requestJson('/backup-storage-targets', {
+    method: 'POST',
+    body: JSON.stringify(data),
+    returnErrorPayload: true
+  });
+}
+
+export async function deleteBackupStorageTarget(id: string): Promise<{ success: boolean }> {
+  return requestJson(`/backup-storage-targets/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    returnErrorPayload: true
+  });
+}
+
+export async function runDeviceResticBackup(
+  deviceId: string,
+  data?: { targetId?: string; includePaths?: string[]; excludePaths?: string[] }
+): Promise<{ success: boolean; jobId?: string; status?: string; output?: string; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/backup/restic-run`, {
+    method: 'POST',
+    body: JSON.stringify(data || {}),
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchDeviceResticSnapshots(
+  deviceId: string,
+  targetId?: string
+): Promise<{ targetName?: string; snapshots: any[]; rawOutput?: string; error?: string }> {
+  const qs = targetId ? `?targetId=${encodeURIComponent(targetId)}` : '';
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/backup/snapshots${qs}`);
+}
+
+export async function restoreDeviceResticSnapshot(
+  deviceId: string,
+  data: { targetId?: string; snapshotId: string; restorePath: string }
+): Promise<{ success: boolean; output?: string; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/backup/restore`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+    returnErrorPayload: true
+  });
+}
+
+export async function stopNativeRemoteSession(sessionId: string): Promise<{ success: boolean; saved?: boolean; recordingId?: string }> {
+  return requestJson(`/remote-sessions/${encodeURIComponent(sessionId)}/stop`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchMigrationProviders(): Promise<any[]> {
+  return requestJson('/migrations/providers');
+}
+
+export async function scanMigrationProvider(providerId: string, tenantId?: string): Promise<any[]> {
+  return requestJson(`/migrations/${encodeURIComponent(providerId)}/scan`, {
+    method: 'POST',
+    body: JSON.stringify({ tenantId: tenantId && tenantId !== 'all' ? tenantId : undefined })
+  });
+}
+
+export async function deployMigrationNativeAgents(providerId: string, deviceIds: string[], vitrineServerUrl?: string): Promise<any[]> {
+  return requestJson(`/migrations/${encodeURIComponent(providerId)}/deploy`, {
+    method: 'POST',
+    body: JSON.stringify({ deviceIds, vitrineServerUrl })
+  });
+}
+
+export async function verifyMigrationHealth(providerId: string, deviceIds: string[]): Promise<any[]> {
+  return requestJson(`/migrations/${encodeURIComponent(providerId)}/verify`, {
+    method: 'POST',
+    body: JSON.stringify({ deviceIds })
+  });
+}
+
+export async function uninstallLegacyMigrationAgents(providerId: string, deviceIds: string[]): Promise<any[]> {
+  return requestJson(`/migrations/${encodeURIComponent(providerId)}/uninstall`, {
+    method: 'POST',
+    body: JSON.stringify({ deviceIds })
   });
 }

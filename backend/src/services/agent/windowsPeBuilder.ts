@@ -28,6 +28,16 @@ export interface WindowsPeStampOptions {
 }
 
 export function resolveWindowsTemplatePath(templateName: WindowsTemplateName): string {
+  const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
+  const signedCachePath = path.join(dataDir, 'signed-agent-templates', templateName);
+  try {
+    const row = db
+      .prepare('SELECT code_signing_enabled, code_signing_sign_agents FROM settings WHERE id = 1')
+      .get() as { code_signing_enabled?: number; code_signing_sign_agents?: number } | undefined;
+    if (row?.code_signing_enabled && row?.code_signing_sign_agents && fs.existsSync(signedCachePath)) {
+      return signedCachePath;
+    }
+  } catch {}
   const candidates = [
     path.resolve(__dirname, '../../windows-agents', templateName),
     path.resolve(__dirname, '../../../dist/windows-agents', templateName),
@@ -123,10 +133,10 @@ export function buildStampedWindowsPe(
   }
 
   // Stamp branded VS_VERSION_INFO properties
-  const versionStr = options.fileVersion || '2.8.0.0';
+  const versionStr = options.fileVersion || '3.0.0.0';
   const verParts = versionStr.split('.').map((n) => Math.max(0, Math.min(65535, Number.parseInt(n, 10) || 0)));
-  const vMajor = verParts[0] ?? 2;
-  const vMinor = verParts[1] ?? 8;
+  const vMajor = verParts[0] ?? 3;
+  const vMinor = verParts[1] ?? 0;
   const vMicro = verParts[2] ?? 0;
   const vRev = verParts[3] ?? 0;
 
@@ -144,7 +154,7 @@ export function buildStampedWindowsPe(
       InternalName: options.internalName || options.originalFilename,
       FileVersion: `${vMajor}.${vMinor}.${vMicro}.${vRev}`,
       ProductVersion: `${vMajor}.${vMinor}.${vMicro}.${vRev}`,
-      LegalCopyright: options.legalCopyright || `Copyright (C) ${new Date().getFullYear()} ${options.companyName}`
+      LegalCopyright: options.legalCopyright || 'GNU GPL v3'
     }
   );
   vi.outputToResourceEntries(res.entries);

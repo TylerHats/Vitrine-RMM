@@ -18,16 +18,20 @@ import {
   Clock,
   Terminal,
   RefreshCw,
-  AlertCircle
+  AlertCircle,
+  History,
+  RotateCcw
 } from 'lucide-react';
 import {
   ScriptItem,
   ScriptParameterDef,
+  ScriptVersionItem,
   ScheduledAutomation,
   SmartGroup,
   Device,
   Tenant,
-  AuthUser
+  AuthUser,
+  CustomFieldDefinition
 } from '../types/index.js';
 import {
   fetchScripts,
@@ -36,6 +40,9 @@ import {
   updateScript,
   deleteScript,
   fetchScriptExecutions,
+  fetchScriptVersions,
+  rollbackScriptVersion,
+  fetchCustomFields,
   fetchTenants,
   fetchSmartGroups,
   fetchAutomations,
@@ -99,6 +106,19 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
   const [savingNewScript, setSavingNewScript] = useState(false);
   const [editingCode, setEditingCode] = useState(false);
   const [editedCodeBuffer, setEditedCodeBuffer] = useState('');
+  const [customFields, setCustomFields] = useState<CustomFieldDefinition[]>([]);
+  const [newCfKey, setNewCfKey] = useState('');
+  const [newCfMode, setNewCfMode] = useState<'markers' | 'json' | 'regex' | 'raw'>('markers');
+  const [newCfPattern, setNewCfPattern] = useState('');
+  const [editCfKey, setEditCfKey] = useState('');
+  const [editCfMode, setEditCfMode] = useState<'markers' | 'json' | 'regex' | 'raw'>('markers');
+  const [editCfPattern, setEditCfPattern] = useState('');
+  const [changeNoteBuffer, setChangeNoteBuffer] = useState('');
+  const [versionsModalOpen, setVersionsModalOpen] = useState(false);
+  const [scriptVersions, setScriptVersions] = useState<ScriptVersionItem[]>([]);
+  const [loadingVersions, setLoadingVersions] = useState(false);
+  const [selectedCompareVersion, setSelectedCompareVersion] = useState<ScriptVersionItem | null>(null);
+  const [rollingBackId, setRollingBackId] = useState<string | null>(null);
 
   // Scheduled Automations (Cron) state
   const [automations, setAutomations] = useState<ScheduledAutomation[]>([]);
@@ -160,6 +180,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
   useEffect(() => {
     fetchTenants().then(setTenants).catch(console.error);
     fetchSmartGroups().then(setSmartGroups).catch(() => {});
+    fetchCustomFields().then(setCustomFields).catch(() => {});
     loadScripts();
     loadAutomations();
   }, [loadScripts, loadAutomations]);
@@ -167,6 +188,10 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
   useEffect(() => {
     setEditingCode(false);
     setEditedCodeBuffer(selectedScript?.code || '');
+    setEditCfKey(selectedScript?.custom_field_key || '');
+    setEditCfMode(((selectedScript?.custom_field_mode as any) || 'markers'));
+    setEditCfPattern(selectedScript?.custom_field_pattern || '');
+    setChangeNoteBuffer('');
     if (!selectedScript) {
       setTypedParamValues({});
       return;
@@ -182,12 +207,50 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedScript?.id]);
 
+  const handleOpenVersionHistory = async (scriptId: string) => {
+    setVersionsModalOpen(true);
+    setLoadingVersions(true);
+    try {
+      const res = await fetchScriptVersions(scriptId);
+      const list = Array.isArray(res.versions) ? res.versions : [];
+      setScriptVersions(list);
+      setSelectedCompareVersion(list[0] || null);
+    } catch {
+      setScriptVersions([]);
+    } finally {
+      setLoadingVersions(false);
+    }
+  };
+
+  const handleRollbackVersion = async (v: ScriptVersionItem) => {
+    if (!selectedScript) return;
+    if (!confirm(`Restore "${selectedScript.name}" back to v${v.version_number}?`)) return;
+    setRollingBackId(v.id);
+    try {
+      const res = await rollbackScriptVersion(selectedScript.id, v.id);
+      if (res.success && res.script) {
+        setVersionsModalOpen(false);
+        setNoticeIsError(false);
+        setNotice(`✓ Rolled back "${selectedScript.name}" to v${res.restoredFromVersion} (recorded as v${res.newVersion}).`);
+        await loadScripts();
+      }
+    } finally {
+      setRollingBackId(null);
+    }
+  };
+
   const handleSaveEditedCode = async () => {
     if (!selectedScript || !editedCodeBuffer.trim()) return;
     setNotice(null);
     setNoticeIsError(false);
     try {
-      const res = await updateScript(selectedScript.id, { code: editedCodeBuffer });
+      const res = await updateScript(selectedScript.id, {
+        code: editedCodeBuffer,
+        custom_field_key: editCfKey.trim(),
+        custom_field_mode: editCfMode,
+        custom_field_pattern: editCfPattern,
+        change_note: changeNoteBuffer.trim() || undefined
+      } as any);
       if (res.mfaRequired) {
         setShowSaveCodeMfa(true);
         return;
@@ -199,7 +262,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
       }
       setEditingCode(false);
       setNoticeIsError(false);
-      setNotice(`✓ Saved updated code for "${selectedScript.name}".`);
+      setNotice(`✓ Saved updated code & version snapshot for "${selectedScript.name}".`);
       await loadScripts();
     } catch (err: any) {
       setNoticeIsError(true);
@@ -274,14 +337,20 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
         enabled: newScriptEnabled ? 1 : 0,
         is_builtin: 0,
         tenant_id: newScriptTenantId || null,
-        parameters_schema: cleanParams.length > 0 ? cleanParams : undefined
-      });
+        parameters_schema: cleanParams.length > 0 ? cleanParams : undefined,
+        custom_field_key: newCfKey.trim() || undefined,
+        custom_field_mode: newCfMode,
+        custom_field_pattern: newCfPattern || undefined
+      } as any);
       if (res.success) {
         setShowAddModal(false);
         setNewScriptName('');
         setNewScriptDesc('');
         setNewScriptCode('');
         setNewScriptTenantId('');
+        setNewCfKey('');
+        setNewCfMode('markers');
+        setNewCfPattern('');
         setNewParamDefs([]);
         setNoticeIsError(false);
         setNotice(`Script "${newScriptName.trim()}" added to library.`);
@@ -767,6 +836,14 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                         </button>
                         <button
                           className="btn-glass"
+                          onClick={() => handleOpenVersionHistory(selectedScript.id)}
+                          title="View Script Revision History & Rollback"
+                        >
+                          <History size={14} />
+                          <span>Versions</span>
+                        </button>
+                        <button
+                          className="btn-glass"
                           onClick={() => {
                             if (editingCode) {
                               setEditingCode(false);
@@ -811,13 +888,53 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
 
                 {/* Code Viewer / Editor */}
                 {editingCode ? (
-                  <textarea
-                    rows={9}
-                    className="glass-input"
-                    style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8rem', resize: 'vertical' }}
-                    value={editedCodeBuffer}
-                    onChange={(e) => setEditedCodeBuffer(e.target.value)}
-                  />
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                    <textarea
+                      rows={9}
+                      className="glass-input"
+                      style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8rem', resize: 'vertical' }}
+                      value={editedCodeBuffer}
+                      onChange={(e) => setEditedCodeBuffer(e.target.value)}
+                    />
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.85fr 1fr 1fr', gap: '0.5rem', background: 'rgba(56, 189, 248, 0.05)', padding: '0.65rem', borderRadius: '8px', border: '1px solid rgba(56, 189, 248, 0.2)' }}>
+                      <input
+                        type="text"
+                        className="glass-input"
+                        style={{ fontSize: '0.74rem' }}
+                        list="cf-keys-datalist"
+                        placeholder="Custom Field Key (e.g. bios_status)"
+                        value={editCfKey}
+                        onChange={(e) => setEditCfKey(e.target.value)}
+                      />
+                      <select
+                        className="glass-select"
+                        style={{ fontSize: '0.74rem' }}
+                        value={editCfMode}
+                        onChange={(e) => setEditCfMode(e.target.value as any)}
+                      >
+                        <option value="markers">Markers (VITRINE_CF_SET:key=val)</option>
+                        <option value="raw">Raw Stdout → Field</option>
+                        <option value="json">JSON Stdout / Path</option>
+                        <option value="regex">Regex Capture Group</option>
+                      </select>
+                      <input
+                        type="text"
+                        className="glass-input"
+                        style={{ fontSize: '0.74rem' }}
+                        placeholder="Regex / JSON path (optional)"
+                        value={editCfPattern}
+                        onChange={(e) => setEditCfPattern(e.target.value)}
+                      />
+                      <input
+                        type="text"
+                        className="glass-input"
+                        style={{ fontSize: '0.74rem' }}
+                        placeholder="Revision change note (optional)"
+                        value={changeNoteBuffer}
+                        onChange={(e) => setChangeNoteBuffer(e.target.value)}
+                      />
+                    </div>
+                  </div>
                 ) : (
                   <div className="terminal-window" style={{ height: '210px', color: '#7dd3fc', overflowY: 'auto' }}>
                     {selectedScript.code}
@@ -1310,11 +1427,47 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                   rows={7}
                   className="glass-input"
                   style={{ fontFamily: 'monospace', fontSize: '0.82rem', resize: 'vertical' }}
-                  placeholder="# Access typed variables via $env:VITRINE_PARAM_KEY or $VITRINE_PARAM_KEY"
+                  placeholder="# Access typed variables via $env:VITRINE_PARAM_KEY or emit VITRINE_CF_SET:key=value"
                   value={newScriptCode}
                   onChange={(e) => setNewScriptCode(e.target.value)}
                 />
               </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.9fr 1fr', gap: '0.6rem', background: 'rgba(56, 189, 248, 0.05)', padding: '0.65rem', borderRadius: '8px', border: '1px solid rgba(56, 189, 248, 0.2)' }}>
+                <input
+                  type="text"
+                  className="glass-input"
+                  style={{ fontSize: '0.76rem' }}
+                  list="cf-keys-datalist"
+                  placeholder="Output → Custom Field Key (optional)"
+                  value={newCfKey}
+                  onChange={(e) => setNewCfKey(e.target.value)}
+                />
+                <select
+                  className="glass-select"
+                  style={{ fontSize: '0.76rem' }}
+                  value={newCfMode}
+                  onChange={(e) => setNewCfMode(e.target.value as any)}
+                >
+                  <option value="markers">Inline Markers (VITRINE_CF_SET)</option>
+                  <option value="raw">Raw Output → Key</option>
+                  <option value="json">JSON Output / Dot-Path</option>
+                  <option value="regex">Regex Capture</option>
+                </select>
+                <input
+                  type="text"
+                  className="glass-input"
+                  style={{ fontSize: '0.76rem' }}
+                  placeholder="Regex or JSON key path"
+                  value={newCfPattern}
+                  onChange={(e) => setNewCfPattern(e.target.value)}
+                />
+              </div>
+              <datalist id="cf-keys-datalist">
+                {customFields.map((cf) => (
+                  <option key={cf.id} value={cf.key}>{cf.label}</option>
+                ))}
+              </datalist>
 
               <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.85rem' }}>
                 <input
@@ -1441,6 +1594,92 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {versionsModalOpen && selectedScript && (
+        <div className="modal-backdrop" onClick={() => setVersionsModalOpen(false)}>
+          <div className="glass-modal" style={{ maxWidth: '860px', width: '95vw', padding: '1.5rem' }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <History size={18} color="#38bdf8" /> Script Version History — {selectedScript.name}
+                </h3>
+                <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                  Review historical snapshots and restore any previous version with one click.
+                </span>
+              </div>
+              <button className="btn-glass btn-icon" onClick={() => setVersionsModalOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+
+            {loadingVersions ? (
+              <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-dim)' }}>Loading revision history...</div>
+            ) : (
+              <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', gap: '1rem', maxHeight: '62vh' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', overflowY: 'auto' }}>
+                  {scriptVersions.map((v) => {
+                    const active = selectedCompareVersion?.id === v.id;
+                    return (
+                      <div
+                        key={v.id}
+                        onClick={() => setSelectedCompareVersion(v)}
+                        style={{
+                          padding: '0.6rem 0.75rem',
+                          borderRadius: '8px',
+                          cursor: 'pointer',
+                          background: active ? 'rgba(56, 189, 248, 0.14)' : 'var(--surface-panel)',
+                          border: `1px solid ${active ? 'rgba(56, 189, 248, 0.45)' : 'var(--glass-border)'}`
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <strong style={{ fontSize: '0.82rem', color: '#38bdf8' }}>v{v.version_number}</strong>
+                          <span style={{ fontSize: '0.68rem', color: 'var(--text-dim)' }}>
+                            {new Date(v.created_at).toLocaleDateString()}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: '0.73rem', color: 'var(--text-main)', marginTop: '0.2rem' }}>
+                          {v.change_note || 'Revision snapshot'}
+                        </div>
+                        <div style={{ fontSize: '0.68rem', color: 'var(--text-dim)', marginTop: '0.15rem' }}>
+                          by {v.created_by || 'system'} • {v.language}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', overflowY: 'auto' }}>
+                  {selectedCompareVersion && (
+                    <>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span style={{ fontSize: '0.8rem', fontWeight: 600 }}>
+                          Snapshot v{selectedCompareVersion.version_number} ({new Date(selectedCompareVersion.created_at).toLocaleString()})
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-glass btn-primary"
+                          style={{ fontSize: '0.76rem' }}
+                          disabled={rollingBackId === selectedCompareVersion.id}
+                          onClick={() => handleRollbackVersion(selectedCompareVersion)}
+                        >
+                          <RotateCcw size={13} />
+                          <span>{rollingBackId === selectedCompareVersion.id ? 'Restoring...' : `Restore v${selectedCompareVersion.version_number}`}</span>
+                        </button>
+                      </div>
+                      <pre
+                        className="terminal-window"
+                        style={{ margin: 0, maxHeight: '42vh', overflow: 'auto', fontSize: '0.76rem', color: '#7dd3fc', whiteSpace: 'pre-wrap' }}
+                      >
+                        {selectedCompareVersion.code}
+                      </pre>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

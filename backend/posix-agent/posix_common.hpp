@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -704,6 +705,72 @@ struct HttpResponse {
   std::string body;
 };
 
+inline HttpResponse httpGetBinary(
+    const std::string& urlStr,
+    const std::map<std::string, std::string>& extraHeaders,
+    bool allowSelfSigned,
+    int timeoutMs = 45000) {
+  HttpResponse resp;
+  ParsedUrl u = parseUrl(urlStr);
+  if (!u.valid) return resp;
+
+  SocketStream sock;
+  if (!sock.connectTo(u.host, u.port, u.useTls, allowSelfSigned, timeoutMs)) {
+    return resp;
+  }
+
+  std::ostringstream req;
+  req << "GET " << u.path << " HTTP/1.1\r\n"
+      << "Host: " << u.host << ":" << u.port << "\r\n"
+      << "User-Agent: VitrinePosixAgent/3.0\r\n"
+      << "Connection: close\r\n";
+  for (const auto& kv : extraHeaders) {
+    req << kv.first << ": " << kv.second << "\r\n";
+  }
+  req << "\r\n";
+  std::string rawReq = req.str();
+  if (!sock.sendAll(rawReq.data(), rawReq.size())) {
+    return resp;
+  }
+
+  std::string raw;
+  char buf[8192];
+  while (raw.size() < 64 * 1024 * 1024) {
+    ssize_t n = sock.recvSome(buf, sizeof(buf));
+    if (n <= 0) break;
+    raw.append(buf, static_cast<size_t>(n));
+  }
+
+  size_t hdrEnd = raw.find("\r\n\r\n");
+  if (hdrEnd == std::string::npos) return resp;
+  std::string hdrs = raw.substr(0, hdrEnd);
+  std::string body = raw.substr(hdrEnd + 4);
+
+  size_t lineEnd = hdrs.find("\r\n");
+  std::string statusLine = (lineEnd == std::string::npos) ? hdrs : hdrs.substr(0, lineEnd);
+  size_t sp1 = statusLine.find(' ');
+  if (sp1 != std::string::npos) {
+    resp.statusCode = std::atoi(statusLine.c_str() + sp1 + 1);
+  }
+  if (toLowerAscii(hdrs).find("transfer-encoding: chunked") != std::string::npos) {
+    std::string decoded;
+    size_t p = 0;
+    while (p < body.size()) {
+      size_t crlf = body.find("\r\n", p);
+      if (crlf == std::string::npos) break;
+      size_t chunkSz = static_cast<size_t>(std::strtoul(body.substr(p, crlf - p).c_str(), nullptr, 16));
+      p = crlf + 2;
+      if (chunkSz == 0 || p + chunkSz > body.size()) break;
+      decoded.append(body, p, chunkSz);
+      p += chunkSz + 2;
+    }
+    resp.body = std::move(decoded);
+  } else {
+    resp.body = std::move(body);
+  }
+  return resp;
+}
+
 inline HttpResponse httpPostJson(
     const std::string& urlStr,
     const std::string& jsonBody,
@@ -778,6 +845,7 @@ class WsClient {
  public:
   SocketStream stream;
   std::string rxBuf;
+  std::mutex sendMtx;
   bool connected = false;
 
   void close() {
@@ -864,6 +932,7 @@ class WsClient {
   }
 
   bool sendFrame(uint8_t opcode, const std::string& payload) {
+    std::lock_guard<std::mutex> lk(sendMtx);
     if (stream.fd < 0) return false;
     std::vector<uint8_t> frame;
     frame.reserve(payload.size() + 16);
@@ -897,6 +966,11 @@ class WsClient {
 
   bool sendText(const std::string& text) {
     return connected && sendFrame(0x1, text);
+  }
+
+  bool sendBinary(const uint8_t* data, size_t len) {
+    if (!connected || !data || len == 0) return false;
+    return sendFrame(0x2, std::string(reinterpret_cast<const char*>(data), len));
   }
 
   // Returns 1 if message decoded, 0 on timeout, -1 on close/error

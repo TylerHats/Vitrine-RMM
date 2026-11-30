@@ -19,6 +19,11 @@ import {
   resolveCompiledPosixBinary
 } from './linuxPackageBuilder.js';
 import {
+  buildMacosComponentPkg,
+  resolveCompiledMacosArtifacts,
+  type MacosPackageFile
+} from './macosPackageBuilder.js';
+import {
   getDefaultTrayMenuItems,
   resolveEffectiveDevicePolicy,
   resolvePolicyForInstallerScope,
@@ -41,6 +46,7 @@ export interface InstallerOptions {
   allowSelfSignedTls?: boolean;
   targetDeviceId?: string;
   linuxFormat?: 'deb' | 'rpm' | 'sh';
+  macFormat?: 'pkg' | 'sh';
   linuxVariant?: 'desktop' | 'headless';
   arch?: 'amd64' | 'arm64';
 }
@@ -920,6 +926,88 @@ export class InstallerGeneratorService {
         telemetryIntervalSec: ctx.telemetryIntervalSec
       });
 
+      if (!ctx.isQuickSupport && !ctx.isCompanionOnly && options.macFormat === 'pkg') {
+        const slug = ctx.serviceName.toLowerCase();
+        const installDirRel = `Library/Application Support/${slug}`;
+        const pkgFiles: MacosPackageFile[] = [
+          {
+            relativePath: `${installDirRel}/install-${slug}-mac.sh`,
+            content: Buffer.from(script, 'utf8'),
+            mode: 0o755
+          }
+        ];
+        const artifacts = await resolveCompiledMacosArtifacts().catch(() => ({
+          agentBuffer: null,
+          helperBuffer: null
+        }));
+        if (artifacts.agentBuffer) {
+          pkgFiles.push({
+            relativePath: `${installDirRel}/vitrine-agent`,
+            content: artifacts.agentBuffer,
+            mode: 0o755
+          });
+        }
+        if (artifacts.helperBuffer) {
+          pkgFiles.push({
+            relativePath: `${installDirRel}/VitrineHelper`,
+            content: artifacts.helperBuffer,
+            mode: 0o755
+          });
+        }
+
+        const postinstall = [
+          '#!/usr/bin/env bash',
+          'set -e',
+          `INSTALL_DIR="/${installDirRel}"`,
+          `if [ -x "$INSTALL_DIR/install-${slug}-mac.sh" ]; then`,
+          `  bash "$INSTALL_DIR/install-${slug}-mac.sh" >/tmp/${slug}-pkg-install.log 2>&1 || true`,
+          'fi',
+          'CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"',
+          'if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ -x "$INSTALL_DIR/VitrineHelper" ]; then',
+          '  USER_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"',
+          `  PLIST="/Library/LaunchAgents/com.${slug}.helper.plist"`,
+          '  cat > "$PLIST" <<EOF',
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+          '<plist version="1.0"><dict>',
+          `  <key>Label</key><string>com.${slug}.helper</string>`,
+          '  <key>ProgramArguments</key><array>',
+          '    <string>/Library/Application Support/' + slug + '/VitrineHelper</string>',
+          '    <string>--base-dir</string>',
+          '    <string>/Library/Application Support/' + slug + '</string>',
+          '  </array>',
+          '  <key>RunAtLoad</key><true/>',
+          '  <key>KeepAlive</key><true/>',
+          '</dict></plist>',
+          'EOF',
+          '  chmod 644 "$PLIST"',
+          '  if [ -n "$USER_UID" ]; then launchctl bootstrap "gui/$USER_UID" "$PLIST" 2>/dev/null || true; fi',
+          'fi',
+          'exit 0',
+          ''
+        ].join('\n');
+
+        const pkgBuf = buildMacosComponentPkg({
+          identifier: `com.${slug}.agent`,
+          version: '3.0.0',
+          installLocation: '/',
+          directories: [
+            { relativePath: 'Library', mode: 0o755 },
+            { relativePath: 'Library/Application Support', mode: 0o755 },
+            { relativePath: installDirRel, mode: 0o700 }
+          ],
+          files: pkgFiles,
+          postinstallScript: postinstall
+        });
+
+        return {
+          filename: `install-${slug}-universal.pkg`,
+          contentType: 'application/octet-stream',
+          content: pkgBuf,
+          signingPipeline
+        };
+      }
+
       return {
         filename: ctx.isQuickSupport
           ? `quicksupport-${ctx.serviceName.toLowerCase()}-mac.sh`
@@ -1351,7 +1439,7 @@ export class InstallerGeneratorService {
       format,
       arch,
       packageName: pkgName,
-      version: '2.8.0',
+      version: '3.0.0',
       release: '1',
       summary: `${cleanBrand} Endpoint Management & Support Agent`,
       description: `Managed endpoint telemetry, automation, and remote support agent for ${cleanBrand}${ctx.tenantName ? ` (${ctx.tenantName})` : ''}.`,

@@ -17,6 +17,8 @@ import { meshBridge } from '../meshcentral/index.js';
 import { pruneTelemetryHistory } from '../telemetry/index.js';
 import { decryptVaultSecret } from '../vault/index.js';
 import { codeSigningService } from '../signing/index.js';
+import { sendHealthDigestSummaryIfDue } from '../smtp/index.js';
+import { dispatchScheduledQbrReportsIfDue } from '../reports/qbrPdf.js';
 import { addItflowTicketNote, getItflowRuntimeConfig, pullItflowTicketUpdates, syncAllItflowAssets } from '../itflow/index.js';
 
 let fastTimer: ReturnType<typeof setInterval> | null = null;
@@ -623,17 +625,29 @@ export async function runSelfHealingWatchdogSweep(): Promise<void> {
           const match = svcs.find((s) => s.name.toLowerCase() === condValStr.toLowerCase());
           if (match && match.status === 'Stopped') {
             triggered = true;
-            const svcOk = await meshBridge.manageService(dev.id, match.name, 'start', 'watchdog');
-            remOutput = svcOk
-              ? `Restarted stopped service '${match.name}'.`
-              : `Failed to restart stopped service '${match.name}'.`;
-            if (!svcOk) remStatus = 'Failed';
+            const maxRetries = Math.max(1, Math.min(4, Number(mon.max_retries || 2)));
+            const verifyWaitMs = Math.max(2000, Math.min(20000, Number(mon.verify_after_sec || 10) * 1000));
+            let verifiedRunning = false;
+            const logs: string[] = [];
 
-            if (isScriptCompatible) {
-              const remRes = await runCompatibleRemediation();
-              if (remRes.output) remOutput = `${remOutput}\n${remRes.output}`.trim();
-              if (!remRes.ok) remStatus = 'Failed';
+            for (let attempt = 1; attempt <= maxRetries; attempt++) {
+              const svcOk = await meshBridge.manageService(dev.id, match.name, 'start', 'watchdog');
+              logs.push(`Attempt ${attempt}/${maxRetries}: start '${match.name}' -> ${svcOk ? 'dispatched' : 'error'}`);
+              if (isScriptCompatible) {
+                const remRes = await runCompatibleRemediation();
+                if (remRes.output) logs.push(remRes.output.slice(0, 600));
+              }
+              await new Promise((r) => setTimeout(r, verifyWaitMs));
+              const recheckSvcs = await meshBridge.getServices(dev.id);
+              const afterMatch = recheckSvcs.find((s) => s.name.toLowerCase() === condValStr.toLowerCase());
+              if (!afterMatch || afterMatch.status !== 'Stopped') {
+                verifiedRunning = true;
+                logs.push(`Post-remediation verification passed after ${Math.round(verifyWaitMs / 1000)}s: '${match.name}' is Running.`);
+                break;
+              }
             }
+            remOutput = logs.join('\n');
+            if (!verifiedRunning) remStatus = 'Failed';
           }
         } else if (
           (condType === 'disk_space_low' || condType === 'disk_low') &&
@@ -751,6 +765,8 @@ export function startScheduler(): void {
       if (settings?.is_onboarded) {
         await runSelfHealingWatchdogSweep();
         await evaluateFleetAlertConditions();
+        await sendHealthDigestSummaryIfDue();
+        await dispatchScheduledQbrReportsIfDue();
       }
     } catch {
       // Ignore

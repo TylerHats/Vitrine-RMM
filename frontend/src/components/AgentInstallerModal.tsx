@@ -34,6 +34,7 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
   const [mode, setMode] = useState<'permanent' | 'quicksupport'>('permanent');
   const [platform, setPlatform] = useState<'windows' | 'linux' | 'macos'>('windows');
   const [linuxFormat, setLinuxFormat] = useState<'deb' | 'rpm' | 'sh'>('deb');
+  const [macFormat, setMacFormat] = useState<'pkg' | 'sh'>('pkg');
   const [linuxVariant, setLinuxVariant] = useState<'desktop' | 'headless'>('desktop');
   const [linuxArch, setLinuxArch] = useState<'amd64' | 'arm64'>('amd64');
   const [deviceRole, setDeviceRole] = useState('auto');
@@ -47,7 +48,7 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
     codeSigned?: boolean;
     ticketBound?: string | null;
     quickSupportPublicUrl?: string;
-    packageFormat?: 'deb' | 'rpm' | 'sh' | 'exe';
+    packageFormat?: 'deb' | 'rpm' | 'pkg' | 'sh' | 'exe';
     packageVariant?: 'desktop' | 'headless';
     packageArch?: 'amd64' | 'arm64';
     signingPipeline?: {
@@ -98,7 +99,9 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
           ? { format: linuxFormat, variant: linuxVariant, arch: linuxArch }
           : platform === 'linux'
             ? { format: 'sh', variant: 'desktop', arch: linuxArch }
-            : {})
+            : platform === 'macos' && mode === 'permanent'
+              ? { format: macFormat }
+              : {})
       });
 
       if (!res.success) {
@@ -317,6 +320,48 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
                 ))}
               </div>
             </div>
+
+            {platform === 'macos' && mode === 'permanent' && (
+              <div
+                style={{
+                  background: 'rgba(148, 163, 184, 0.1)',
+                  border: '1px solid var(--glass-border)',
+                  borderRadius: '8px',
+                  padding: '0.85rem',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.55rem'
+                }}
+              >
+                <label className="form-label" style={{ fontSize: '0.74rem' }}>macOS Package Format (Universal ARM64 + Intel)</label>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '0.5rem' }}>
+                  {(
+                    [
+                      { id: 'pkg', label: 'Universal Installer (.pkg)', sub: 'LaunchDaemon + VitrineHelper Menu Bar + FileVault PRK' },
+                      { id: 'sh', label: 'Shell Bootstrap (.sh)', sub: 'MDM / Terminal One-Liner Deployment' }
+                    ] as const
+                  ).map((fmt) => (
+                    <button
+                      key={fmt.id}
+                      type="button"
+                      disabled={generating || Boolean(result)}
+                      onClick={() => setMacFormat(fmt.id)}
+                      className="btn-glass"
+                      style={{
+                        flexDirection: 'column',
+                        padding: '0.5rem',
+                        gap: '0.15rem',
+                        border: `1px solid ${macFormat === fmt.id ? 'var(--primary)' : 'var(--glass-border)'}`,
+                        background: macFormat === fmt.id ? 'rgba(0, 242, 254, 0.14)' : 'rgba(148, 163, 184, 0.08)'
+                      }}
+                    >
+                      <span style={{ fontWeight: 700, fontSize: '0.78rem' }}>{fmt.label}</span>
+                      <span style={{ fontSize: '0.66rem', color: 'var(--text-dim)' }}>{fmt.sub}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {platform === 'linux' && mode === 'permanent' && (
               <div
@@ -601,7 +646,9 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
                                   : (result.packageVariant || linuxVariant) === 'headless'
                                     ? 'Headless Server Script (.sh)'
                                     : 'Deploy Script (.sh)'
-                              : 'Deploy Script (.sh)'}
+                              : (result.packageFormat || macFormat) === 'pkg'
+                                ? 'Universal Installer (.pkg)'
+                                : 'Deploy Script (.sh)'}
                       </span>
                     </a>
                   )}

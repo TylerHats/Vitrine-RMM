@@ -1,0 +1,106 @@
+name: Build Universal macOS Agent & Helper
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'backend/posix-agent/**'
+      - 'backend/macos-helper/**'
+      - '.github/workflows/macos-agent.yml'
+  release:
+    types:
+      - published
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-universal:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create staging output directory
+        run: mkdir -p dist-macos
+
+      - name: Compile Universal C++ POSIX Agent (arm64 + x86_64)
+        run: |
+          COMMON_FLAGS="-std=c++17 -O2 -Wall -Wextra -Wno-unused-result -Ibackend/posix-agent"
+          clang++ $COMMON_FLAGS -arch arm64 backend/posix-agent/vitrine-posix-agent.cpp -o dist-macos/vitrine-agent-arm64
+          clang++ $COMMON_FLAGS -arch x86_64 backend/posix-agent/vitrine-posix-agent.cpp -o dist-macos/vitrine-agent-x86_64
+          lipo -create dist-macos/vitrine-agent-arm64 dist-macos/vitrine-agent-x86_64 -output dist-macos/vitrine-agent-macos-universal
+          rm -f dist-macos/vitrine-agent-arm64 dist-macos/vitrine-agent-x86_64
+          chmod 755 dist-macos/vitrine-agent-macos-universal
+          lipo -info dist-macos/vitrine-agent-macos-universal
+          ./dist-macos/vitrine-agent-macos-universal --version
+
+      - name: Compile Universal Swift Menu Bar & GUI Helper (arm64 + x86_64)
+        run: |
+          swiftc -O -parse-as-library -target arm64-apple-macosx12.0 -framework Cocoa -framework CoreGraphics \
+            backend/macos-helper/VitrineHelper.swift -o dist-macos/VitrineHelper-arm64
+          swiftc -O -parse-as-library -target x86_64-apple-macosx12.0 -framework Cocoa -framework CoreGraphics \
+            backend/macos-helper/VitrineHelper.swift -o dist-macos/VitrineHelper-x86_64
+          lipo -create dist-macos/VitrineHelper-arm64 dist-macos/VitrineHelper-x86_64 -output dist-macos/VitrineHelper
+          rm -f dist-macos/VitrineHelper-arm64 dist-macos/VitrineHelper-x86_64
+          chmod 755 dist-macos/VitrineHelper
+          lipo -info dist-macos/VitrineHelper
+          ./dist-macos/VitrineHelper --version
+
+      - name: Sign Universal macOS Binaries (Apple Developer ID or Ad-Hoc)
+        env:
+          APPLE_SIGNING_CERT_P12: ${{ secrets.APPLE_SIGNING_CERT_P12 }}
+          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [ -n "$APPLE_SIGNING_CERT_P12" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "[*] Importing Apple Developer signing certificate..."
+            KEYCHAIN_PATH="$RUNNER_TEMP/vitrine-signing.keychain-db"
+            KEYCHAIN_PASS="vitrine-temp-keychain"
+            echo "$APPLE_SIGNING_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN_PATH" -P "$APPLE_SIGNING_CERT_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" \
+              dist-macos/vitrine-agent-macos-universal dist-macos/VitrineHelper
+            rm -f "$RUNNER_TEMP/cert.p12"
+          else
+            echo "[*] No Apple Developer Developer ID secrets set; applying ad-hoc codesign signature."
+            codesign --force --sign - dist-macos/vitrine-agent-macos-universal dist-macos/VitrineHelper
+          fi
+          codesign --verify --verbose dist-macos/vitrine-agent-macos-universal dist-macos/VitrineHelper
+
+      - name: Package vitrine-macos-universal.tar.gz & Checksum
+        run: |
+          cd dist-macos
+          tar -czf vitrine-macos-universal.tar.gz vitrine-agent-macos-universal VitrineHelper
+          shasum -a 256 vitrine-macos-universal.tar.gz vitrine-agent-macos-universal VitrineHelper > vitrine-macos-universal.sha256
+          ls -lh vitrine-macos-universal.tar.gz vitrine-macos-universal.sha256
+
+      - name: Upload macOS Universal Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitrine-macos-universal
+          path: |
+            dist-macos/vitrine-macos-universal.tar.gz
+            dist-macos/vitrine-macos-universal.sha256
+            dist-macos/vitrine-agent-macos-universal
+            dist-macos/VitrineHelper
+          retention-days: 90
+
+      - name: Attach Universal macOS Bundle to GitHub Release (if tag/release)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG_NAME="${{ github.event.release.tag_name || github.ref_name }}"
+          if [ -n "$TAG_NAME" ] && gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist-macos/vitrine-macos-universal.tar.gz dist-macos/vitrine-macos-universal.sha256 --clobber
+          else
+            echo "Release $TAG_NAME not created yet; workflow artifact remains downloadable."
+          fi

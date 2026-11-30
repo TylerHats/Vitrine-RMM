@@ -626,8 +626,8 @@ inline HttpResponse httpRequest(
     return resp;
   }
 
-  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/2.7.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/2.7.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.0.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.0.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!hSession) {
     resp.error = "WinHttpOpen failed";
     return resp;
@@ -913,6 +913,20 @@ class WinHttpWsClient {
     return true;
   }
 
+  bool sendBinary(const void* data, size_t len) {
+    if (!isConnected() || !fnSend) return false;
+    EnterCriticalSection(&sendCs);
+    DWORD err = fnSend(hWs, VWS_BINARY_MESSAGE,
+        (data && len > 0) ? const_cast<void*>(data) : nullptr,
+        static_cast<DWORD>(len));
+    LeaveCriticalSection(&sendCs);
+    if (err != ERROR_SUCCESS) {
+      InterlockedExchange(&closedFlag, 1);
+      return false;
+    }
+    return true;
+  }
+
   bool popMessage(std::string& outMsg) {
     EnterCriticalSection(&queueCs);
     if (rxQueue.empty()) {
@@ -1059,7 +1073,7 @@ inline void registerUninstallEntry(const std::wstring& keyName, const std::wstri
   };
   putSz(L"DisplayName", displayName);
   putSz(L"Publisher", publisher);
-  putSz(L"DisplayVersion", L"2.7.0");
+  putSz(L"DisplayVersion", L"3.0.0");
   putSz(L"UninstallString", uninstallCmd);
   putSz(L"QuietUninstallString", uninstallCmd);
   putSz(L"InstallLocation", installDir);
@@ -2206,6 +2220,132 @@ inline void drawThemedProgressBar(HDC hdc, const RECT& rc, int pct, const WinThe
   }
 }
 
+inline bool isWinProcessElevated() {
+  HANDLE hTok = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) return false;
+  TOKEN_ELEVATION elev{};
+  DWORD cb = sizeof(elev);
+  BOOL ok = GetTokenInformation(hTok, TokenElevation, &elev, sizeof(elev), &cb);
+  CloseHandle(hTok);
+  return ok && elev.TokenIsElevated != 0;
+}
+
+struct VitrineWtsInfoExW {
+  DWORD Level;
+  ULONG SessionId;
+  int SessionState;
+  LONG SessionFlags;
+};
+
+inline void detectWinSessionLockState(const std::string& luser, bool& outScreenLocked, bool& outAtLoginScreen) {
+  outScreenLocked = false;
+  outAtLoginScreen = false;
+
+  // 1. Check active input desktop name ("Winlogon" indicates lock screen, Ctrl+Alt+Del SAS, UAC, or sign-in screen)
+  bool onWinlogonDesktop = false;
+  HDESK hDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+  if (hDesk) {
+    wchar_t dname[128]{};
+    DWORD need = 0;
+    if (GetUserObjectInformationW(hDesk, UOI_NAME, dname, sizeof(dname), &need)) {
+      if (_wcsicmp(dname, L"Winlogon") == 0) {
+        onWinlogonDesktop = true;
+      }
+    }
+    CloseDesktop(hDesk);
+  }
+
+  // 2. Check active console session lock state via WTSQuerySessionInformationW (WTSSessionInfoEx = 25)
+  DWORD consoleSess = WTSGetActiveConsoleSessionId();
+  if (consoleSess != 0xFFFFFFFF) {
+    typedef BOOL (WINAPI *PFN_WTSQSIW)(HANDLE, DWORD, WTS_INFO_CLASS, LPWSTR*, DWORD*);
+    HMODULE hWts = GetModuleHandleW(L"wtsapi32.dll");
+    if (!hWts) hWts = LoadLibraryW(L"wtsapi32.dll");
+    if (hWts) {
+      auto pQuery = reinterpret_cast<PFN_WTSQSIW>(reinterpret_cast<void*>(GetProcAddress(hWts, "WTSQuerySessionInformationW")));
+      if (pQuery) {
+        LPWSTR pBuf = nullptr;
+        DWORD cbBytes = 0;
+        if (pQuery(WTS_CURRENT_SERVER_HANDLE, consoleSess, static_cast<WTS_INFO_CLASS>(25), &pBuf, &cbBytes) && pBuf) {
+          if (cbBytes >= sizeof(VitrineWtsInfoExW)) {
+            const auto* infoEx = reinterpret_cast<const VitrineWtsInfoExW*>(pBuf);
+            if (infoEx->Level == 1 && infoEx->SessionFlags == 0) {
+              outScreenLocked = true; // WTS_SESSIONSTATE_LOCK == 0
+            }
+          }
+          WTSFreeMemory(pBuf);
+        }
+      }
+    }
+  }
+
+  std::string trimmedUser = trimAscii(luser);
+  if (trimmedUser.empty()) {
+    outAtLoginScreen = true;
+    outScreenLocked = false;
+  } else if (onWinlogonDesktop) {
+    outScreenLocked = true;
+  }
+}
+
+inline std::string collectRecentWinEventAlertsJson() {
+  std::string arr = "[";
+  int count = 0;
+  time_t nowSec = 0;
+  FILETIME ftNow{};
+  GetSystemTimeAsFileTime(&ftNow);
+  ULARGE_INTEGER uiNow{};
+  uiNow.LowPart = ftNow.dwLowDateTime;
+  uiNow.HighPart = ftNow.dwHighDateTime;
+  if (uiNow.QuadPart > 116444736000000000ULL) {
+    nowSec = static_cast<time_t>((uiNow.QuadPart - 116444736000000000ULL) / 10000000ULL);
+  }
+  const time_t cutoffSec = nowSec > 900 ? (nowSec - 900) : 0;
+
+  const wchar_t* channels[2] = {L"System", L"Application"};
+  const char* channelNames[2] = {"System", "Application"};
+  std::vector<BYTE> buf(65536);
+
+  for (int ch = 0; ch < 2 && count < 15; ch++) {
+    HANDLE hLog = OpenEventLogW(nullptr, channels[ch]);
+    if (!hLog) continue;
+    DWORD bytesRead = 0;
+    DWORD minNeed = 0;
+    int scanned = 0;
+    while (count < 15 && scanned < 200 &&
+           ReadEventLogW(hLog, EVENTLOG_BACKWARDS_READ | EVENTLOG_SEQUENTIAL_READ, 0,
+                         buf.data(), static_cast<DWORD>(buf.size()), &bytesRead, &minNeed)) {
+      DWORD offset = 0;
+      while (offset < bytesRead && count < 15 && scanned < 200) {
+        auto* rec = reinterpret_cast<const EVENTLOGRECORD*>(buf.data() + offset);
+        if (rec->Length < sizeof(EVENTLOGRECORD)) break;
+        scanned++;
+        if (static_cast<time_t>(rec->TimeGenerated) < cutoffSec) {
+          scanned = 9999;
+          break;
+        }
+        if (rec->EventType == EVENTLOG_ERROR_TYPE || rec->EventType == EVENTLOG_AUDIT_FAILURE) {
+          DWORD evId = rec->EventID & 0xFFFF;
+          const wchar_t* srcW = reinterpret_cast<const wchar_t*>(reinterpret_cast<const BYTE*>(rec) + sizeof(EVENTLOGRECORD));
+          std::string srcStr = srcW ? wideToUtf8(std::wstring(srcW)) : std::string("System");
+          std::string lvl = (rec->EventType == EVENTLOG_AUDIT_FAILURE) ? "AuditFailure" : "Error";
+          if (count > 0) arr += ",";
+          arr += "{\"log\":\"" + std::string(channelNames[ch]) + "\","
+                 "\"eventId\":" + fmtInt(static_cast<int>(evId)) + ","
+                 "\"source\":\"" + jsonEscape(srcStr) + "\","
+                 "\"level\":\"" + lvl + "\","
+                 "\"message\":\"Windows " + lvl + " Event ID " + fmtInt(static_cast<int>(evId)) + " from " + jsonEscape(srcStr) + "\"}";
+          count++;
+        }
+        offset += rec->Length;
+      }
+    }
+    CloseEventLog(hLog);
+  }
+  arr += "]";
+  return arr;
+}
+
 inline std::string collectCheckinPayloadJson(const std::string& deviceId, TelemetrySampler& sampler, bool includeFullInventory = true) {
   std::string base = sampler.sampleJson();
   JsonVal parsed;
@@ -2286,7 +2426,7 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
   std::string osVer = getWindowsVersionCaption();
   std::string out = "{";
   out += "\"deviceId\":\"" + jsonEscape(deviceId) + "\",";
-  out += "\"companionVersion\":\"2.7.0\",";
+  out += "\"companionVersion\":\"3.0.0\",";
   out += "\"hostname\":\"" + jsonEscape(getHostnameStr()) + "\",";
   out += "\"osType\":\"windows\",";
   out += "\"osVersion\":\"" + jsonEscape(osVer) + "\",";
@@ -2305,6 +2445,13 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
   out += "\"netTxMbps\":" + fmtDouble(txMbps) + ",";
   out += "\"uptimeSeconds\":" + fmtUint64(upSec) + ",";
   out += "\"loggedInUser\":\"" + jsonEscape(luser) + "\",";
+  bool screenLocked = false;
+  bool atLoginScreen = false;
+  detectWinSessionLockState(luser, screenLocked, atLoginScreen);
+  out += std::string("\"screenLocked\":") + (screenLocked ? "true" : "false") + ",";
+  out += std::string("\"atLoginScreen\":") + (atLoginScreen ? "true" : "false") + ",";
+  out += std::string("\"isElevated\":") + (isWinProcessElevated() ? "true" : "false") + ",";
+  out += "\"eventLogAlerts\":" + collectRecentWinEventAlertsJson() + ",";
   out += std::string("\"rebootPending\":") + (rebootPending ? "true" : "false") + ",";
   out += std::string("\"rebootRequired\":") + (rebootPending ? "true" : "false") + ",";
   out += "\"avStatus\":\"" + edrState + "\",";

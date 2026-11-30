@@ -4,10 +4,12 @@ import {
   fetchVirtualization,
   manageVmPower,
   addVirtualizationHost,
+  updateVirtualizationHost,
   deleteVirtualizationHost,
-  syncVirtualizationHost
+  syncVirtualizationHost,
+  fetchRelays
 } from '../services/api.js';
-import { AuthUser } from '../types/index.js';
+import { AuthUser, RelayDeviceCandidate } from '../types/index.js';
 import { canMutateFleet } from '../utils/permissions.js';
 
 interface GuestVm {
@@ -22,6 +24,9 @@ interface GuestVm {
 
 interface HypervisorHost {
   id: string;
+  tenantId?: string | null;
+  relayDeviceId?: string | null;
+  linkedDeviceId?: string | null;
   name: string;
   hostType: string;
   ipAddress?: string;
@@ -54,9 +59,12 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
   const [newApiPort, setNewApiPort] = useState(8006);
   const [newApiUsername, setNewApiUsername] = useState('root@pam');
   const [newApiToken, setNewApiToken] = useState('');
+  const [newRelayDeviceId, setNewRelayDeviceId] = useState('');
+  const [relayCandidates, setRelayCandidates] = useState<RelayDeviceCandidate[]>([]);
 
   const loadHosts = useCallback(() => {
     fetchVirtualization().then((res) => setHosts(res as unknown as HypervisorHost[]));
+    fetchRelays().then((r) => setRelayCandidates(r.candidates || [])).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -103,13 +111,15 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
       ipAddress: newIpAddress.trim() || undefined,
       apiPort: newApiPort,
       apiUsername: newApiUsername.trim() || undefined,
-      apiToken: newApiToken.trim() || undefined
+      apiToken: newApiToken.trim() || undefined,
+      relayDeviceId: newRelayDeviceId || null
     });
     loadHosts();
     setShowAddHost(false);
     setNewHostName('');
     setNewIpAddress('');
     setNewApiToken('');
+    setNewRelayDeviceId('');
   };
 
   const handleDeleteHost = async (id: string, name: string) => {
@@ -182,10 +192,34 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
                     {h.hostType}
                     {h.ipAddress ? ` • ${h.ipAddress}:${h.apiPort || 8006}` : ''}
                     {h.hasApiToken ? ' • Vault API Token Stored' : ''}
+                    {h.relayDeviceId ? ` • Relay: ${relayCandidates.find((c) => c.id === h.relayDeviceId)?.hostname || h.relayDeviceId}` : ' • Direct LAN'}
                   </span>
                 </div>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                {canMutate && (
+                  <select
+                    className="glass-select"
+                    style={{ fontSize: '0.73rem', padding: '0.22rem 0.5rem', minHeight: 'auto', width: 'auto' }}
+                    value={h.relayDeviceId || ''}
+                    title="Optional Relay Agent tunnel for reaching isolated client hypervisors"
+                    onChange={async (e) => {
+                      const val = e.target.value || null;
+                      await updateVirtualizationHost(h.id, { relayDeviceId: val });
+                      setActionMsg(`Updated relay agent for "${h.name}".`);
+                      loadHosts();
+                    }}
+                  >
+                    <option value="">Direct Server Connection (or Client Relay)</option>
+                    {relayCandidates
+                      .filter((c) => !h.tenantId || c.tenantId === h.tenantId)
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>
+                          Relay: {c.hostname} ({c.status})
+                        </option>
+                      ))}
+                  </select>
+                )}
                 <span className={`status-pill ${isOnline ? 'status-online' : 'status-offline'}`}>
                   {h.status || 'Connected'}
                 </span>
@@ -377,6 +411,21 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
                     onChange={(e) => setNewApiToken(e.target.value)}
                   />
                 </div>
+              </div>
+              <div>
+                <label className="form-label">LAN Relay Agent (Optional — tunnels API through endpoint)</label>
+                <select
+                  className="glass-select"
+                  value={newRelayDeviceId}
+                  onChange={(e) => setNewRelayDeviceId(e.target.value)}
+                >
+                  <option value="">Auto (Direct Server or Client Default Relay)</option>
+                  {relayCandidates.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.hostname} ({c.ipAddress || c.osType}) — {c.status}
+                    </option>
+                  ))}
+                </select>
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.5rem' }}>
                 <button type="button" className="btn-glass" onClick={() => setShowAddHost(false)}>

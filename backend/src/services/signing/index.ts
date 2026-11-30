@@ -2,8 +2,12 @@ import fs from 'fs';
 import net from 'net';
 import path from 'path';
 import crypto from 'crypto';
-import { db, DATA_DIR_PATH } from '../../db/index.js';
+import { fileURLToPath } from 'url';
+import { db, DATA_DIR_PATH, APP_VERSION } from '../../db/index.js';
 import { decryptVaultSecret, isBlockedOutboundIp, safeOutboundFetch } from '../vault/index.js';
+
+const __filenameSign = fileURLToPath(import.meta.url);
+const __dirnameSign = path.dirname(__filenameSign);
 
 export interface SigningResult {
   success: boolean;
@@ -81,23 +85,62 @@ export class CodeSigningService {
     this.endpointUrl = endpointUrl;
   }
 
-  public getEndpoint(): string {
+  private getSigningConfig(): {
+    endpoint: string;
+    apiKey: string;
+    authMode: 'none' | 'bearer' | 'x_api_key' | 'custom_header';
+    customHeader: string;
+    timeoutMs: number;
+    allowSelfSigned: boolean;
+  } {
+    let row: any = {};
     try {
-      const settings = db.prepare('SELECT code_signing_url FROM settings WHERE id = 1').get() as any;
-      if (settings?.code_signing_url) return settings.code_signing_url;
+      row =
+        (db
+          .prepare(
+            `SELECT code_signing_url, code_signing_api_key, code_signing_auth_mode,
+                    code_signing_custom_header, code_signing_timeout_ms, code_signing_allow_self_signed
+             FROM settings WHERE id = 1`
+          )
+          .get() as any) || {};
     } catch {}
-    return this.endpointUrl;
+    const decrypted = row?.code_signing_api_key ? decryptVaultSecret(row.code_signing_api_key) : '';
+    const apiKey = (decrypted || process.env.CODE_SIGNING_API_KEY || '').replace(/[\r\n]+/g, '').trim();
+    const rawMode = String(row?.code_signing_auth_mode || (apiKey ? 'bearer' : 'none')).toLowerCase();
+    const authMode =
+      rawMode === 'none' || rawMode === 'x_api_key' || rawMode === 'custom_header' || rawMode === 'bearer'
+        ? rawMode
+        : 'bearer';
+    const customHeader = String(row?.code_signing_custom_header || 'X-API-Key').replace(/[\r\n:]+/g, '').trim() || 'X-API-Key';
+    const timeoutRaw = Number(row?.code_signing_timeout_ms);
+    const timeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw >= 3000 ? Math.min(180000, timeoutRaw) : 30000;
+    const allowSelfSigned = Boolean(row?.code_signing_allow_self_signed);
+    return {
+      endpoint: row?.code_signing_url || this.endpointUrl || '',
+      apiKey,
+      authMode,
+      customHeader,
+      timeoutMs,
+      allowSelfSigned
+    };
+  }
+
+  private buildAuthHeaders(
+    cfg: { apiKey: string; authMode: string; customHeader: string },
+    includeKey = true
+  ): Record<string, string> {
+    if (!includeKey || !cfg.apiKey || cfg.authMode === 'none') return {};
+    if (cfg.authMode === 'x_api_key') return { 'X-API-Key': cfg.apiKey };
+    if (cfg.authMode === 'custom_header') return { [cfg.customHeader]: cfg.apiKey };
+    return { Authorization: `Bearer ${cfg.apiKey}` };
+  }
+
+  public getEndpoint(): string {
+    return this.getSigningConfig().endpoint;
   }
 
   public getApiKey(): string {
-    try {
-      const settings = db.prepare('SELECT code_signing_api_key FROM settings WHERE id = 1').get() as any;
-      const decrypted = decryptVaultSecret(settings?.code_signing_api_key);
-      if (decrypted) {
-        return decrypted.replace(/[\r\n]+/g, '').trim();
-      }
-    } catch {}
-    return (process.env.CODE_SIGNING_API_KEY || '').replace(/[\r\n]+/g, '').trim();
+    return this.getSigningConfig().apiKey;
   }
 
   public async testConnection(urlOverride?: string): Promise<{
@@ -108,7 +151,8 @@ export class CodeSigningService {
     latencyMs: number;
     error?: string;
   }> {
-    const storedEndpoint = this.getEndpoint();
+    const cfg = this.getSigningConfig();
+    const storedEndpoint = cfg.endpoint;
     const rawTarget = urlOverride ?? storedEndpoint;
     const start = Date.now();
     const check = validateSigningEndpointUrl(rawTarget);
@@ -133,15 +177,15 @@ export class CodeSigningService {
         shouldSendStoredKey = false;
       }
     }
-    const apiKey = shouldSendStoredKey ? this.getApiKey() : '';
-    const authHeaders: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+    const authHeaders = this.buildAuthHeaders(cfg, shouldSendStoredKey);
 
     try {
       const healthBase = check.normalizedUrl.replace(/\/sign$/i, '');
       let res = await safeOutboundFetch(`${healthBase}/health`, {
         method: 'GET',
         headers: authHeaders,
-        timeoutMs: 5000,
+        timeoutMs: Math.min(8000, cfg.timeoutMs),
+        allowSelfSigned: cfg.allowSelfSigned,
         safety: { allowLoopback: true, allowPrivateLan: true }
       });
 
@@ -149,7 +193,8 @@ export class CodeSigningService {
         res = await safeOutboundFetch(`${healthBase}/`, {
           method: 'GET',
           headers: authHeaders,
-          timeoutMs: 5000,
+          timeoutMs: Math.min(8000, cfg.timeoutMs),
+          allowSelfSigned: cfg.allowSelfSigned,
           safety: { allowLoopback: true, allowPrivateLan: true }
         });
       }
@@ -205,7 +250,8 @@ export class CodeSigningService {
         };
       }
 
-      const activeEndpoint = this.getEndpoint();
+      const cfg = this.getSigningConfig();
+      const activeEndpoint = cfg.endpoint;
       const urlCheck = validateSigningEndpointUrl(activeEndpoint);
       if (!urlCheck.valid || !urlCheck.normalizedUrl) {
         return {
@@ -225,13 +271,10 @@ export class CodeSigningService {
       const post = Buffer.from(`\r\n--${boundary}--\r\n`);
       const body = Buffer.concat([pre, fileData, post]);
 
-      const apiKey = this.getApiKey();
       const reqHeaders: Record<string, string> = {
-        'Content-Type': `multipart/form-data; boundary=${boundary}`
+        'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        ...this.buildAuthHeaders(cfg, true)
       };
-      if (apiKey) {
-        reqHeaders.Authorization = `Bearer ${apiKey}`;
-      }
 
       const signTargetUrl = /\/sign$/i.test(urlCheck.normalizedUrl)
         ? urlCheck.normalizedUrl
@@ -241,8 +284,9 @@ export class CodeSigningService {
         method: 'POST',
         headers: reqHeaders,
         body,
-        timeoutMs: 10000,
+        timeoutMs: cfg.timeoutMs,
         maxBytes: 64 * 1024 * 1024,
+        allowSelfSigned: cfg.allowSelfSigned,
         safety: { allowLoopback: true, allowPrivateLan: true }
       });
 
@@ -312,12 +356,12 @@ export class CodeSigningService {
               };
             }
 
-            const dlHeaders: Record<string, string> = {};
-            if (apiKey) dlHeaders.Authorization = `Bearer ${apiKey}`;
+            const dlHeaders = this.buildAuthHeaders(cfg, true);
             const dlRes = await safeOutboundFetch(downloadUrl, {
               method: 'GET',
               headers: dlHeaders,
-              timeoutMs: 10000,
+              timeoutMs: cfg.timeoutMs,
+              allowSelfSigned: cfg.allowSelfSigned,
               maxBytes: 64 * 1024 * 1024,
               safety: { allowLoopback: true, allowPrivateLan: true }
             });
@@ -454,6 +498,146 @@ export class CodeSigningService {
         if (signedPathToClean && fs.existsSync(signedPathToClean)) fs.unlinkSync(signedPathToClean);
       } catch {}
     }
+  }
+
+  public async runLiveTestSign(): Promise<{
+    success: boolean;
+    durationMs: number;
+    signedBytes?: number;
+    error?: string;
+    detail: string;
+  }> {
+    const start = Date.now();
+    const stagingDir = path.join(DATA_DIR_PATH, 'signing-staging');
+    if (!fs.existsSync(stagingDir)) {
+      fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+    }
+    const probePs1 = path.join(stagingDir, `probe-${crypto.randomUUID().slice(0, 8)}.ps1`);
+    let signedPath: string | undefined;
+    try {
+      fs.writeFileSync(probePs1, 'Write-Output "Vitrine RMM Live Signing Probe"\n', { mode: 0o600 });
+      const res = await this.signFile(probePs1);
+      signedPath = res.signedFilePath;
+      if (!res.success || !signedPath || !fs.existsSync(signedPath)) {
+        return {
+          success: false,
+          durationMs: Date.now() - start,
+          error: res.error || 'Signing server did not return a signed payload.',
+          detail: res.error || 'Live sign probe failed.'
+        };
+      }
+      const stat = fs.statSync(signedPath);
+      return {
+        success: true,
+        durationMs: Date.now() - start,
+        signedBytes: stat.size,
+        detail: `Signed probe verified with valid Authenticode signature (${stat.size} bytes in ${Date.now() - start}ms).`
+      };
+    } finally {
+      try {
+        if (fs.existsSync(probePs1)) fs.unlinkSync(probePs1);
+      } catch {}
+      try {
+        if (signedPath && fs.existsSync(signedPath)) fs.unlinkSync(signedPath);
+      } catch {}
+    }
+  }
+
+  public getRawWindowsAgentsDir(): string {
+    const candidates = [
+      path.resolve(__dirnameSign, '..', '..', '..', 'dist', 'windows-agents'),
+      path.resolve(process.cwd(), 'backend', 'dist', 'windows-agents'),
+      path.resolve(process.cwd(), 'dist', 'windows-agents')
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return candidates[0];
+  }
+
+  public getSignedTemplatesCacheDir(): string {
+    const dir = path.join(DATA_DIR_PATH, 'signed-agent-templates');
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    return dir;
+  }
+
+  public getSignedOrRawTemplatePath(filename: string): { path: string; signed: boolean } | null {
+    const safeName = path.basename(filename);
+    const signedCandidate = path.join(this.getSignedTemplatesCacheDir(), safeName);
+    if (fs.existsSync(signedCandidate)) {
+      return { path: signedCandidate, signed: true };
+    }
+    const rawCandidate = path.join(this.getRawWindowsAgentsDir(), safeName);
+    if (fs.existsSync(rawCandidate)) {
+      return { path: rawCandidate, signed: false };
+    }
+    return null;
+  }
+
+  public async autoResignTemplatesOnVersionUpdate(force = false): Promise<{
+    ran: boolean;
+    signedCount: number;
+    failedCount: number;
+    version: string;
+  }> {
+    let settings: any = {};
+    try {
+      settings =
+        (db
+          .prepare(
+            'SELECT code_signing_enabled, code_signing_sign_agents, code_signing_auto_resign_on_update, code_signing_url, last_signed_app_version FROM settings WHERE id = 1'
+          )
+          .get() as any) || {};
+    } catch {
+      return { ran: false, signedCount: 0, failedCount: 0, version: APP_VERSION };
+    }
+
+    if (
+      !force &&
+      (!settings.code_signing_enabled ||
+        !settings.code_signing_sign_agents ||
+        settings.code_signing_auto_resign_on_update === 0 ||
+        !settings.code_signing_url ||
+        settings.last_signed_app_version === APP_VERSION)
+    ) {
+      return { ran: false, signedCount: 0, failedCount: 0, version: APP_VERSION };
+    }
+
+    const rawDir = this.getRawWindowsAgentsDir();
+    if (!fs.existsSync(rawDir)) {
+      return { ran: false, signedCount: 0, failedCount: 0, version: APP_VERSION };
+    }
+
+    const cacheDir = this.getSignedTemplatesCacheDir();
+    const exeFiles = fs.readdirSync(rawDir).filter((f) => f.endsWith('.exe'));
+    let signedCount = 0;
+    let failedCount = 0;
+
+    for (const f of exeFiles) {
+      const srcPath = path.join(rawDir, f);
+      const res = await this.signFile(srcPath);
+      if (res.success && res.signedFilePath && fs.existsSync(res.signedFilePath)) {
+        try {
+          fs.copyFileSync(res.signedFilePath, path.join(cacheDir, f));
+          fs.unlinkSync(res.signedFilePath);
+          signedCount++;
+        } catch {
+          failedCount++;
+        }
+      } else {
+        failedCount++;
+      }
+    }
+
+    if (signedCount > 0 && failedCount === 0) {
+      try {
+        db.prepare('UPDATE settings SET last_signed_app_version = ? WHERE id = 1').run(APP_VERSION);
+      } catch {}
+    }
+
+    return { ran: true, signedCount, failedCount, version: APP_VERSION };
   }
 }
 

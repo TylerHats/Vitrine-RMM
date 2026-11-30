@@ -18,9 +18,12 @@ import {
   Monitor,
   Globe,
   BookOpen,
-  CheckCircle2
+  CheckCircle2,
+  GitBranch,
+  Power,
+  Disc
 } from 'lucide-react';
-import { NetworkAppliance, AuthUser } from '../types/index.js';
+import { NetworkAppliance, AuthUser, TopologyLink, RelayDeviceCandidate } from '../types/index.js';
 import {
   fetchTopology,
   triggerTopologyScan,
@@ -28,7 +31,11 @@ import {
   fetchNetworkAppliances,
   createNetworkAppliance,
   pollNetworkAppliance,
-  deleteNetworkAppliance
+  deleteNetworkAppliance,
+  fetchRelays,
+  walkL2Topology,
+  inspectNetworkApplianceRedfish,
+  dispatchNetworkApplianceRedfishAction
 } from '../services/api.js';
 import { canMutateFleet } from '../utils/permissions.js';
 
@@ -56,6 +63,7 @@ interface DiscoveredSubnet {
 interface TopologyData {
   coreSwitch: CoreSwitch;
   discoveredSubnets: DiscoveredSubnet[];
+  topologyLinks?: TopologyLink[];
 }
 
 interface NetworkTopologyViewProps {
@@ -66,9 +74,14 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
   const canMutate = canMutateFleet(currentUser);
   const [data, setData] = useState<TopologyData | null>(null);
   const [appliances, setAppliances] = useState<NetworkAppliance[]>([]);
+  const [relayCandidates, setRelayCandidates] = useState<RelayDeviceCandidate[]>([]);
   const [pollingId, setPollingId] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [walkingL2, setWalkingL2] = useState(false);
   const [scanMsg, setScanMsg] = useState<string | null>(null);
+  const [walkSwitchIp, setWalkSwitchIp] = useState('');
+  const [walkCommunity, setWalkCommunity] = useState('public');
+  const [walkRelayId, setWalkRelayId] = useState('');
 
   // Add Switch Port Modal
   const [showAddPort, setShowAddPort] = useState(false);
@@ -87,6 +100,14 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
   const [appApiEndpoint, setAppApiEndpoint] = useState('');
   const [appApiToken, setAppApiToken] = useState('');
   const [appSnmp, setAppSnmp] = useState('UniFi OS Local REST API (X-API-KEY) + SNMPv3');
+  const [appRelayDeviceId, setAppRelayDeviceId] = useState('');
+  const [appRedfishEnabled, setAppRedfishEnabled] = useState(false);
+  const [appRedfishUrl, setAppRedfishUrl] = useState('');
+  const [appRedfishUser, setAppRedfishUser] = useState('');
+  const [appRedfishPass, setAppRedfishPass] = useState('');
+  const [expandedRedfishId, setExpandedRedfishId] = useState<string | null>(null);
+  const [redfishBusyId, setRedfishBusyId] = useState<string | null>(null);
+  const [isoMountUrls, setIsoMountUrls] = useState<Record<string, string>>({});
   const [showSetupGuideModal, setShowSetupGuideModal] = useState(false);
   const [selectedGuideProtocol, setSelectedGuideProtocol] = useState<string>('ubiquiti_unifi_api');
 
@@ -191,11 +212,66 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
   const loadTopology = useCallback(() => {
     fetchTopology().then((res) => setData(res as unknown as TopologyData));
     fetchNetworkAppliances().then(setAppliances).catch(console.error);
+    fetchRelays().then((r) => setRelayCandidates(r.candidates || [])).catch(() => {});
   }, []);
 
   useEffect(() => {
     loadTopology();
   }, [loadTopology]);
+
+  const handleWalkL2Topology = async () => {
+    setWalkingL2(true);
+    try {
+      const res = await walkL2Topology({
+        switchIp: walkSwitchIp.trim() || undefined,
+        snmpCommunity: walkCommunity.trim() || 'public',
+        relayDeviceId: walkRelayId || null
+      });
+      setScanMsg(
+        res.message ||
+          `L2 Walk (${res.mode}): ${res.discoveredPorts} ports, ${res.discoveredLinks} LLDP/CDP/ARP links.`
+      );
+      loadTopology();
+    } catch (err: any) {
+      setScanMsg(`Error: ${err?.message || 'L2 walk failed'}`);
+    } finally {
+      setWalkingL2(false);
+    }
+  };
+
+  const handleRedfishInspect = async (app: NetworkAppliance) => {
+    setRedfishBusyId(app.id);
+    setExpandedRedfishId(app.id);
+    try {
+      const res = await inspectNetworkApplianceRedfish(app.id);
+      if (!res.success) {
+        setScanMsg(`Error: ${res.error || 'Redfish inspection failed'}`);
+      } else {
+        setScanMsg(
+          `Redfish OOB inspected ${app.name} via ${res.snapshot?.transport || 'direct'} (${res.snapshot?.powerState || 'OK'})`
+        );
+        loadTopology();
+      }
+    } finally {
+      setRedfishBusyId(null);
+    }
+  };
+
+  const handleRedfishAction = async (
+    app: NetworkAppliance,
+    payload: { action: 'power' | 'boot' | 'insert_iso' | 'eject_iso'; powerOp?: string; bootTarget?: string; imageUrl?: string }
+  ) => {
+    setRedfishBusyId(app.id);
+    try {
+      const res = await dispatchNetworkApplianceRedfishAction(app.id, payload);
+      setScanMsg(res.success ? res.detail || 'Redfish command dispatched.' : `Error: ${res.error || 'Redfish action failed'}`);
+      if (res.success && payload.action === 'power') {
+        setTimeout(() => inspectNetworkApplianceRedfish(app.id).then(loadTopology).catch(() => {}), 2500);
+      }
+    } finally {
+      setRedfishBusyId(null);
+    }
+  };
 
   const handleTriggerSweep = async () => {
     setScanning(true);
@@ -235,13 +311,23 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
       snmp_version: appSnmp || guide.snmpLabel,
       integration_protocol: appProtocol,
       vendor_api_endpoint: appApiEndpoint.trim() || guide.defaultEndpoint,
-      vendor_api_token: appApiToken.trim() || undefined
+      vendor_api_token: appApiToken.trim() || undefined,
+      relay_device_id: appRelayDeviceId || null,
+      redfish_enabled: appRedfishEnabled || appType === 'oob_bmc' || appProtocol === 'redfish_bmc',
+      redfish_url: appRedfishUrl.trim() || undefined,
+      redfish_username: appRedfishUser.trim() || undefined,
+      redfish_password: appRedfishPass.trim() || undefined
     });
     if (res.success) {
       loadTopology();
       setShowAddAppliance(false);
       setAppName('');
       setAppApiToken('');
+      setAppRelayDeviceId('');
+      setAppRedfishEnabled(false);
+      setAppRedfishUrl('');
+      setAppRedfishUser('');
+      setAppRedfishPass('');
     }
   };
 
@@ -464,10 +550,20 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                   }}
                 >
                   <span>
-                    Probe Relay: <strong style={{ color: '#38bdf8' }}>{app.probe_hostname}</strong> ({app.snmp_version.split(' ')[0]})
+                    Probe Relay: <strong style={{ color: '#38bdf8' }}>{app.relay_device_id ? relayCandidates.find((c) => c.id === app.relay_device_id)?.hostname || app.probe_hostname : app.probe_hostname}</strong> ({app.snmp_version.split(' ')[0]})
                   </span>
                   {canMutate && (
-                    <div style={{ display: 'flex', gap: '0.4rem' }}>
+                    <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                      {(Boolean(app.redfish_enabled) || app.appliance_type === 'oob_bmc' || (app.integration_protocol || '').includes('redfish')) && (
+                        <button
+                          className="btn-glass"
+                          style={{ padding: '0.2rem 0.55rem', fontSize: '0.7rem', borderColor: 'rgba(16, 185, 129, 0.4)', color: '#34d399' }}
+                          onClick={() => (expandedRedfishId === app.id ? setExpandedRedfishId(null) : handleRedfishInspect(app))}
+                          disabled={redfishBusyId === app.id}
+                        >
+                          <Power size={11} /> {redfishBusyId === app.id ? 'Redfish...' : expandedRedfishId === app.id ? 'Hide Redfish' : 'Redfish OOB'}
+                        </button>
+                      )}
                       <button
                         className="btn-glass"
                         style={{ padding: '0.2rem 0.55rem', fontSize: '0.7rem' }}
@@ -486,24 +582,154 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                     </div>
                   )}
                 </div>
+                {expandedRedfishId === app.id && (
+                  <div style={{ marginTop: '0.4rem', padding: '0.7rem', borderRadius: '8px', background: 'rgba(16, 185, 129, 0.06)', border: '1px solid rgba(16, 185, 129, 0.25)', display: 'flex', flexDirection: 'column', gap: '0.5rem', fontSize: '0.74rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                      <strong style={{ color: '#34d399' }}>Redfish Out-of-Band BMC ({app.redfish_metrics?.model || 'iDRAC / iLO / Supermicro'})</strong>
+                      <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                        <span className="status-pill status-online" style={{ fontSize: '0.64rem' }}>
+                          Power: {app.redfish_metrics?.powerState || 'Unknown'}
+                        </span>
+                        <button type="button" className="btn-glass" style={{ padding: '0.15rem 0.45rem', fontSize: '0.68rem' }} onClick={() => handleRedfishInspect(app)} disabled={redfishBusyId === app.id}>
+                          Refresh Telemetry
+                        </button>
+                      </div>
+                    </div>
+                    {app.redfish_metrics?.inspectedAt && (
+                      <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', color: 'var(--text-muted)', fontSize: '0.71rem' }}>
+                        <span>BIOS: <strong>{app.redfish_metrics.biosVersion || 'N/A'}</strong></span>
+                        <span>CPU: <strong>{app.redfish_metrics.cpuCount || '-'} sockets</strong></span>
+                        <span>RAM: <strong>{app.redfish_metrics.memoryGib || '-'} GiB</strong></span>
+                        <span>PSU Draw: <strong>{app.redfish_metrics.consumedWatts ? `${app.redfish_metrics.consumedWatts}W` : 'N/A'}</strong></span>
+                        <span>Serial: <strong>{app.redfish_metrics.serialNumber || 'N/A'}</strong></span>
+                      </div>
+                    )}
+                    {canMutate && (
+                      <>
+                        <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: '#34d399' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'power', powerOp: 'on' })}>Power On</button>
+                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: '#fbbf24' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'power', powerOp: 'graceful_off' })}>Graceful Shutdown</button>
+                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: '#f87171' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'power', powerOp: 'off' })}>Force Off</button>
+                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'power', powerOp: 'reset' })}>Cold Reset</button>
+                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: '#38bdf8' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'boot', bootTarget: 'pxe' })}>Boot Once: PXE</button>
+                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: '#38bdf8' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'boot', bootTarget: 'bios' })}>Boot Once: BIOS</button>
+                        </div>
+                        <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                          <Disc size={13} color="#38bdf8" />
+                          <input
+                            type="text"
+                            className="glass-input"
+                            style={{ flex: 1, minWidth: '170px', fontSize: '0.7rem', padding: '0.22rem 0.5rem' }}
+                            placeholder="https://files.example.lan/recovery.iso"
+                            value={isoMountUrls[app.id] ?? app.redfish_metrics?.virtualMedia?.image ?? ''}
+                            onChange={(e) => setIsoMountUrls((prev) => ({ ...prev, [app.id]: e.target.value }))}
+                          />
+                          <button
+                            type="button"
+                            className="btn-glass"
+                            style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem' }}
+                            disabled={redfishBusyId === app.id}
+                            onClick={() => handleRedfishAction(app, { action: 'insert_iso', imageUrl: isoMountUrls[app.id] || '' })}
+                          >
+                            Mount ISO
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-glass"
+                            style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem' }}
+                            disabled={redfishBusyId === app.id}
+                            onClick={() => handleRedfishAction(app, { action: 'eject_iso' })}
+                          >
+                            Eject ISO
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })}
         </div>
       </div>
 
-      {/* Core Switch Card */}
+      {/* Core Switch Card + Relay-Dispatched SNMP L2/LLDP/CDP Walker */}
       <div className="glass-card">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.75rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
             <Router size={24} color="var(--primary)" />
             <div>
               <h3 style={{ fontSize: '1.1rem', fontWeight: 600 }}>{data.coreSwitch.name}</h3>
-              <span style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>IP: {data.coreSwitch.ip} • Polled via Managed Probe</span>
+              <span style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>IP: {data.coreSwitch.ip} • SNMP LLDP / CDP / Bridge-FDB &amp; ARP Walker</span>
             </div>
           </div>
-          <span className="status-pill status-online">SNMP v3 Active</span>
+          {canMutate && (
+            <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center', flexWrap: 'wrap' }}>
+              <input
+                type="text"
+                className="glass-input"
+                style={{ width: '130px', fontSize: '0.75rem', padding: '0.3rem 0.55rem' }}
+                placeholder="Switch IP (opt)"
+                value={walkSwitchIp}
+                onChange={(e) => setWalkSwitchIp(e.target.value)}
+              />
+              <input
+                type="text"
+                className="glass-input"
+                style={{ width: '95px', fontSize: '0.75rem', padding: '0.3rem 0.55rem' }}
+                placeholder="SNMP comm"
+                value={walkCommunity}
+                onChange={(e) => setWalkCommunity(e.target.value)}
+              />
+              <select
+                className="glass-select"
+                style={{ width: 'auto', minHeight: 'auto', fontSize: '0.74rem', padding: '0.3rem 0.55rem' }}
+                value={walkRelayId}
+                onChange={(e) => setWalkRelayId(e.target.value)}
+              >
+                <option value="">Auto Scope Relay</option>
+                {relayCandidates.map((c) => (
+                  <option key={c.id} value={c.id}>{c.hostname} ({c.status})</option>
+                ))}
+              </select>
+              <button type="button" className="btn-glass btn-primary" style={{ fontSize: '0.75rem', padding: '0.32rem 0.7rem' }} onClick={handleWalkL2Topology} disabled={walkingL2}>
+                <GitBranch size={13} /> {walkingL2 ? 'Walking L2...' : 'Walk L2 Topology'}
+              </button>
+            </div>
+          )}
         </div>
+
+        {(data.topologyLinks || []).length > 0 && (
+          <div style={{ marginBottom: '1rem' }}>
+            <h4 style={{ fontSize: '0.82rem', fontWeight: 600, color: '#38bdf8', marginBottom: '0.45rem' }}>
+              Discovered L2 / LLDP / CDP / ARP Links ({data.topologyLinks!.length})
+            </h4>
+            <div className="table-wrapper">
+              <table className="glass-table">
+                <thead>
+                  <tr>
+                    <th>Protocol</th>
+                    <th>Source Node / Port</th>
+                    <th>Neighbor / Target</th>
+                    <th>IP / MAC</th>
+                    <th>Remote Port</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.topologyLinks!.map((link) => (
+                    <tr key={link.id}>
+                      <td><span className="status-pill status-online" style={{ fontSize: '0.68rem', textTransform: 'uppercase' }}>{link.protocol}</span></td>
+                      <td><strong>{link.sourceName || link.source_name}</strong> <span style={{ color: 'var(--text-dim)', fontSize: '0.72rem' }}>({link.sourcePort || link.source_port})</span></td>
+                      <td style={{ color: 'var(--primary)', fontWeight: 600 }}>{link.targetName || link.target_name}</td>
+                      <td style={{ fontSize: '0.75rem' }}><code>{link.targetIp || link.target_ip || '-'}</code> {link.targetMac || link.target_mac ? `(${link.targetMac || link.target_mac})` : ''}</td>
+                      <td>{link.targetPort || link.target_port || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
 
         <div className="table-wrapper">
           <table className="glass-table">
@@ -612,6 +838,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                   onChange={(e) => setNewNeighbor(e.target.value)}
                 />
               </div>
+
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.5rem' }}>
                 <button type="button" className="btn-glass" onClick={() => setShowAddPort(false)}>
                   Cancel
@@ -810,6 +1037,35 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                 <div style={{ color: 'var(--text-muted)', fontSize: '0.72rem' }}>
                   {(VENDOR_SETUP_GUIDES[appProtocol] || VENDOR_SETUP_GUIDES.generic_snmp_v3).steps[0]}
                 </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem', padding: '0.65rem', borderRadius: '8px', background: 'rgba(16, 185, 129, 0.05)', border: '1px solid rgba(16, 185, 129, 0.25)' }}>
+                <div>
+                  <label style={{ fontSize: '0.75rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.2rem' }}>
+                    LAN Relay Agent Override (Optional)
+                  </label>
+                  <select className="glass-select" style={{ fontSize: '0.76rem' }} value={appRelayDeviceId} onChange={(e) => setAppRelayDeviceId(e.target.value)}>
+                    <option value="">Auto Scope Relay / Direct Server</option>
+                    {relayCandidates.map((c) => (
+                      <option key={c.id} value={c.id}>{c.hostname} ({c.ipAddress || c.osType}) [{c.status}]</option>
+                    ))}
+                  </select>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', paddingTop: '1rem' }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.76rem', cursor: 'pointer' }}>
+                    <input type="checkbox" checked={appRedfishEnabled} onChange={(e) => setAppRedfishEnabled(e.target.checked)} />
+                    <span>Enable Redfish OOB BMC (iDRAC / iLO / Supermicro)</span>
+                  </label>
+                </div>
+                {(appRedfishEnabled || appType === 'oob_bmc' || appProtocol === 'redfish_bmc') && (
+                  <>
+                    <input type="text" className="glass-input" style={{ fontSize: '0.75rem' }} placeholder="Redfish URL (optional, defaults https://<ip>)" value={appRedfishUrl} onChange={(e) => setAppRedfishUrl(e.target.value)} />
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.45rem' }}>
+                      <input type="text" className="glass-input" style={{ fontSize: '0.75rem' }} placeholder="BMC Username (root)" value={appRedfishUser} onChange={(e) => setAppRedfishUser(e.target.value)} />
+                      <input type="password" className="glass-input" style={{ fontSize: '0.75rem' }} placeholder="BMC Password" value={appRedfishPass} onChange={(e) => setAppRedfishPass(e.target.value)} />
+                    </div>
+                  </>
+                )}
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.5rem' }}>

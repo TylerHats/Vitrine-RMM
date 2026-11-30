@@ -3,6 +3,7 @@ import { db } from '../../db/index.js';
 import { meshBridge } from '../meshcentral/index.js';
 import { decryptVaultSecret } from '../vault/index.js';
 import { codeSigningService } from '../signing/index.js';
+import { ingestScriptCustomFieldsFromOutput } from './customFields.js';
 
 const ALLOWED_SMART_GROUP_COLUMNS = new Set([
   'id',
@@ -473,7 +474,14 @@ export async function executeScheduledAutomationNow(
   let succeededCount = 0;
   let failedCount = 0;
 
-  const scriptLang = script.language === 'powershell' ? 'powershell' : script.language === 'python' ? 'python' : 'bash';
+  const scriptLang =
+    script.language === 'powershell'
+      ? 'powershell'
+      : script.language === 'python'
+        ? 'python'
+        : script.language === 'batch' || script.language === 'cmd'
+          ? 'batch'
+          : 'bash';
 
   for (const dev of targetDevices) {
     const startMs = Date.now();
@@ -516,8 +524,14 @@ export async function executeScheduledAutomationNow(
     const durationMs = Math.max(1, Date.now() - startMs);
     const queued = Boolean(!res.live && (res.queued || res.output.startsWith('[Vitrine Companion Queue]')));
     const ok = res.live ? res.exitCode === 0 : queued;
-    if (ok) succeededCount++;
-    else failedCount++;
+    if (ok) {
+      succeededCount++;
+      if (res.live && res.output) {
+        ingestScriptCustomFieldsFromOutput(dev.id, res.output, script);
+      }
+    } else {
+      failedCount++;
+    }
     const execStatus = res.live ? (res.exitCode === 0 ? 'Completed' : 'Failed') : queued ? 'Queued' : 'Failed';
 
     db.prepare(`

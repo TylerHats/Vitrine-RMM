@@ -1,10 +1,13 @@
 import crypto from 'crypto';
 import net from 'net';
-import { db } from '../../db/index.js';
+import fs from 'fs';
+import { db, APP_VERSION } from '../../db/index.js';
 import { encryptVaultSecret } from '../vault/index.js';
+import { codeSigningService } from '../signing/index.js';
 import { handleAgentCheckInOrWake } from '../offboarding/index.js';
 import { resolveEffectiveDevicePolicy } from '../policy/index.js';
 import { recordDeviceTelemetrySample } from '../telemetry/index.js';
+import { ingestScriptCustomFieldsFromOutput } from '../automation/customFields.js';
 
 export interface AgentCheckinPayload {
   deviceId?: string;
@@ -27,8 +30,27 @@ export interface AgentCheckinPayload {
   bitlockerEncrypted?: boolean;
   bitlockerRecoveryKey?: string;
   loggedInUser?: string;
+  screenLocked?: boolean;
+  atLoginScreen?: boolean;
+  isElevated?: boolean;
+  uacEnabled?: boolean;
+  mdmEnrolled?: boolean;
+  mdmProvider?: string;
+  eventLogAlerts?: Array<{
+    log?: string;
+    eventId: number;
+    source?: string;
+    level?: string;
+    message?: string;
+    timeCreated?: string;
+  }>;
   rebootRequired?: boolean;
   rebootPending?: boolean;
+  rebootReasons?: string[];
+  osProductKey?: string;
+  smartDetails?: Array<Record<string, any>>;
+  avProducts?: Array<Record<string, any>>;
+  oemDrivers?: Array<Record<string, any>>;
   uptimeSeconds?: number;
   netRxMbps?: number;
   netTxMbps?: number;
@@ -41,7 +63,13 @@ export interface AgentCheckinPayload {
   gatewayIp?: string;
   interfaceName?: string;
   arpNeighbors?: Array<{ ip: string; mac: string }>;
-  installedSoftware?: Array<{ name: string; version: string; publisher?: string }>;
+  installedSoftware?: Array<{
+    name: string;
+    version: string;
+    publisher?: string;
+    packageManager?: string;
+    uninstallCommand?: string;
+  }>;
 }
 
 export interface AgentTaskResultPayload {
@@ -237,8 +265,19 @@ export function processAgentCheckin(
       bitlocker_status = COALESCE(?, bitlocker_status),
       bitlocker_key = COALESCE(?, bitlocker_key),
       logged_in_user = COALESCE(?, logged_in_user),
+      screen_locked = COALESCE(?, screen_locked),
+      at_login_screen = COALESCE(?, at_login_screen),
+      agent_privilege_mode = COALESCE(?, agent_privilege_mode),
+      mdm_compliance_status = COALESCE(NULLIF(?, ''), mdm_compliance_status),
+      mdm_provider = COALESCE(NULLIF(?, ''), mdm_provider),
+      event_log_alerts_json = COALESCE(?, event_log_alerts_json),
       reboot_required = COALESCE(?, reboot_required),
       pending_reboot = COALESCE(?, pending_reboot),
+      pending_reboot_reasons_json = COALESCE(?, pending_reboot_reasons_json),
+      os_product_key_encrypted = COALESCE(?, os_product_key_encrypted),
+      smart_details_json = COALESCE(?, smart_details_json),
+      av_products_json = COALESCE(?, av_products_json),
+      oem_drivers_json = COALESCE(?, oem_drivers_json),
       pending_reboot_since = CASE
         WHEN ? = 1 THEN COALESCE(pending_reboot_since, CURRENT_TIMESTAMP)
         WHEN ? = 0 THEN NULL
@@ -251,7 +290,7 @@ export function processAgentCheckin(
       last_seen = CURRENT_TIMESTAMP
     WHERE id = ?
   `).run(
-    body.companionVersion || '2.8.0',
+    body.companionVersion || '3.0.0',
     body.osVersion ?? null,
     body.osBuild ?? '',
     safeCheckinIp,
@@ -272,8 +311,19 @@ export function processAgentCheckin(
     resolvedBitlocker,
     encryptedRecoveryKey,
     body.loggedInUser ?? null,
+    typeof body.screenLocked === 'boolean' ? (body.screenLocked ? 1 : 0) : null,
+    typeof body.atLoginScreen === 'boolean' ? (body.atLoginScreen ? 1 : 0) : null,
+    typeof body.isElevated === 'boolean' ? (body.isElevated ? 'admin' : 'standard') : null,
+    typeof body.mdmEnrolled === 'boolean' ? (body.mdmEnrolled ? 'Compliant / Enrolled' : 'Unmanaged') : '',
+    body.mdmProvider ? String(body.mdmProvider).slice(0, 64) : '',
+    Array.isArray(body.eventLogAlerts) ? JSON.stringify(body.eventLogAlerts.slice(-50)) : null,
     rebootInt,
     rebootInt,
+    Array.isArray(body.rebootReasons) ? JSON.stringify(body.rebootReasons.slice(0, 20)) : null,
+    body.osProductKey && String(body.osProductKey).trim() ? encryptVaultSecret(String(body.osProductKey).trim()) : null,
+    Array.isArray(body.smartDetails) ? JSON.stringify(body.smartDetails.slice(0, 24)) : null,
+    Array.isArray(body.avProducts) ? JSON.stringify(body.avProducts.slice(0, 20)) : null,
+    Array.isArray(body.oemDrivers) ? JSON.stringify(body.oemDrivers.slice(0, 80)) : null,
     rebootInt,
     rebootInt,
     body.uptimeSeconds != null && Number.isFinite(Number(body.uptimeSeconds)) ? Math.floor(Number(body.uptimeSeconds)) : null,
@@ -335,7 +385,7 @@ export function processAgentCheckin(
   }
 
   if (Array.isArray(body.installedSoftware) && body.installedSoftware.length > 0) {
-    const syncTx = db.transaction((items: Array<{ name: string; version: string; publisher?: string }>) => {
+    const syncTx = db.transaction((items: Array<{ name: string; version: string; publisher?: string; packageManager?: string; uninstallCommand?: string }>) => {
       for (const sw of items.slice(0, 300)) {
         if (!sw.name) continue;
         const cleanName = String(sw.name).trim().slice(0, 180);
@@ -344,21 +394,32 @@ export function processAgentCheckin(
           .prepare('SELECT id FROM software_inventory WHERE device_id = ? AND LOWER(name) = LOWER(?) LIMIT 1')
           .get(dev.id, cleanName) as { id: string } | undefined;
         if (existing) {
-          db.prepare('UPDATE software_inventory SET version = ?, publisher = COALESCE(?, publisher) WHERE id = ?').run(
+          db.prepare(`
+            UPDATE software_inventory
+            SET version = ?,
+                publisher = COALESCE(?, publisher),
+                package_manager = COALESCE(NULLIF(?, ''), package_manager),
+                uninstall_command = COALESCE(NULLIF(?, ''), uninstall_command)
+            WHERE id = ?
+          `).run(
             String(sw.version || 'unknown').slice(0, 80),
             sw.publisher ? String(sw.publisher).slice(0, 120) : null,
+            sw.packageManager ? String(sw.packageManager).slice(0, 24) : '',
+            sw.uninstallCommand ? String(sw.uninstallCommand).slice(0, 500) : '',
             existing.id
           );
         } else {
           db.prepare(`
-            INSERT INTO software_inventory (id, device_id, name, version, publisher, install_date)
-            VALUES (?, ?, ?, ?, ?, date('now'))
+            INSERT INTO software_inventory (id, device_id, name, version, publisher, package_manager, uninstall_command, install_date)
+            VALUES (?, ?, ?, ?, ?, ?, ?, date('now'))
           `).run(
             `sw-${crypto.randomUUID().slice(0, 8)}`,
             dev.id,
             cleanName,
             String(sw.version || 'unknown').slice(0, 80),
-            String(sw.publisher || 'Installed Package').slice(0, 120)
+            String(sw.publisher || 'Installed Package').slice(0, 120),
+            String(sw.packageManager || '').slice(0, 24),
+            String(sw.uninstallCommand || '').slice(0, 500)
           );
         }
       }
@@ -419,12 +480,37 @@ export function processAgentCheckin(
   }
 
   const signingRow =
-    pendingTasks.length > 0
-      ? ((db.prepare('SELECT code_signing_enabled FROM settings WHERE id = 1').get() || {}) as {
-          code_signing_enabled?: number;
-        })
-      : null;
+    ((db.prepare('SELECT code_signing_enabled FROM settings WHERE id = 1').get() || {}) as {
+      code_signing_enabled?: number;
+    });
   const isSigningEnabled = Boolean(signingRow?.code_signing_enabled);
+
+  // Advertise OTA update if the enrolled native agent's reported version is older than server APP_VERSION
+  const reportedVer = String(body.companionVersion || '').replace(/^v/i, '').replace(/-.*$/, '').trim();
+  let otaUpdate: { available: boolean; targetVersion: string; sha256?: string; signed?: boolean } | null = null;
+  if (reportedVer && reportedVer !== APP_VERSION && /^\d+\.\d+\.\d+/.test(reportedVer)) {
+    const osNorm = String(dev.os_type || '').toLowerCase();
+    const tplName =
+      osNorm === 'windows'
+        ? 'vitrine-companion-template.exe'
+        : null;
+    if (tplName) {
+      const resolvedTpl = codeSigningService.getSignedOrRawTemplatePath(tplName);
+      if (resolvedTpl && fs.existsSync(resolvedTpl.path)) {
+        try {
+          const sha256 = crypto.createHash('sha256').update(fs.readFileSync(resolvedTpl.path)).digest('hex');
+          otaUpdate = {
+            available: true,
+            targetVersion: APP_VERSION,
+            sha256,
+            signed: resolvedTpl.signed
+          };
+        } catch {}
+      }
+    } else if (osNorm === 'linux') {
+      otaUpdate = { available: true, targetVersion: APP_VERSION };
+    }
+  }
 
   return {
     success: true,
@@ -433,6 +519,7 @@ export function processAgentCheckin(
     trayConfig,
     tasks: buildPendingTasksPayload(pendingTasks, isSigningEnabled),
     unreadChats,
+    otaUpdate,
     timestamp: new Date().toISOString()
   };
 }
@@ -481,6 +568,18 @@ export function processAgentTaskResult(task: any, body: AgentTaskResultPayload) 
       body.durationMs || null,
       payload.executionId
     );
+
+    if (exitCode === 0 && stdout) {
+      let scriptConfig: any = null;
+      if (payload.scriptId) {
+        try {
+          scriptConfig = db
+            .prepare('SELECT custom_field_key, custom_field_mode, custom_field_pattern FROM scripts WHERE id = ?')
+            .get(payload.scriptId);
+        } catch {}
+      }
+      ingestScriptCustomFieldsFromOutput(task.device_id, stdout, scriptConfig || payload);
+    }
   }
 
   if (payload.deploymentId) {

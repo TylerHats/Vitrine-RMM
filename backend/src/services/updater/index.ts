@@ -99,7 +99,7 @@ function buildBaselineCommits(): CommitInfo[] {
       sha: APP_INSTALLED_COMMIT,
       date: new Date().toISOString(),
       author: 'Tyler Hatfield',
-      message: 'release(v2.8.0): dedicated Devices inventory & NinjaRMM filters, native Linux .deb/.rpm & C++17 POSIX agents, WSS /ws/agent transport & bidirectional ITFlow sync',
+      message: 'release(v3.0.0): native WSS media & Ghost Sessions, zero-MeshCentral operation, modular UI, Agent Migrations Hub, macOS universal agent/helper, QBR PDF, Restic backups & opt-in Intel AMT',
       schemaVersion: APP_SCHEMA_VERSION
     }
   ];
@@ -144,17 +144,29 @@ const BASELINE_STABLE_RELEASES: ReleaseInfo[] = [
 - **Cross-Distro Linux Companion & Theme-Aware Tray Parity**: Debian/Ubuntu, RHEL/Fedora, and Arch/Manjaro parity with live System Light/Dark tracking.`
   },
   {
+    version: '2.8.0',
+    tag: 'v2.8.0',
+    commitSha: 'v2.8.0',
+    publishedAt: '2026-11-26T00:00:00Z',
+    schemaVersion: 19,
+    title: 'Vitrine RMM v2.8.0 — Dedicated Devices Inventory & Filters, Native Linux .deb/.rpm & POSIX C++ Agents, WSS Transport & Bidirectional ITFlow Sync',
+    releaseNotes: `### Highlights in v2.8.0
+- **Dedicated Devices Page, Column Sorting & NinjaRMM-Style Filtering**: Separated mass endpoint management from Fleet Dashboard with asc/desc column sorting and searchable \`+ More Filters\` (IPs, Logged-In User, Installed Software, Custom Fields with secret exclusion).
+- **Native Click-to-Run Linux \`.deb\`/\`.rpm\` GUI Packages & Compiled C++17 POSIX Agents**: Branded packages with GTK3 confirmation dialog, Headless Linux Server agent/\`.sh\`, \`x86_64\` & \`arm64\` cross-compilation, and \`curl\`/\`wget\` fallback QuickSupport.
+- **Native WSS \`/ws/agent\` Transport & Automatic HTTP Fallback**: Live bidirectional WebSocket transport across Windows (WinHTTP) and POSIX C++17 agents with live \`rpc_exec\` execution even without MeshCentral.
+- **Broadened Bidirectional ITFlow Integration**: Guided fuzzy-matching Setup Wizard, many-to-one mapping, Move vs Duplicate asset remapping, device-level sync status card, and two-way ticket/notes/reply sync.`
+  },
+  {
     version: APP_VERSION,
     tag: `v${APP_VERSION}`,
     commitSha: APP_INSTALLED_COMMIT,
     publishedAt: new Date().toISOString(),
     schemaVersion: APP_SCHEMA_VERSION,
-    title: `Vitrine RMM v${APP_VERSION} — Dedicated Devices Inventory & Filters, Native Linux .deb/.rpm & POSIX C++ Agents, WSS Transport & Bidirectional ITFlow Sync`,
+    title: `Vitrine RMM v${APP_VERSION} — Native WSS Remote Control & Ghost Sessions, Zero-MeshCentral Operation, Modular Suite, Agent Migrations Hub & macOS Parity`,
     releaseNotes: `### Highlights in v${APP_VERSION} (Stable Release)
-- **Dedicated Devices Page, Column Sorting & NinjaRMM-Style Filtering**: Separated mass endpoint management from Fleet Dashboard with asc/desc column sorting and searchable \`+ More Filters\` (IPs, Logged-In User, Installed Software, Custom Fields with secret exclusion).
-- **Native Click-to-Run Linux \`.deb\`/\`.rpm\` GUI Packages & Compiled C++17 POSIX Agents**: Branded packages with GTK3 confirmation dialog, Headless Linux Server agent/\`.sh\`, \`x86_64\` & \`arm64\` cross-compilation, and \`curl\`/\`wget\` fallback QuickSupport.
-- **Native WSS \`/ws/agent\` Transport & Automatic HTTP Fallback**: Live bidirectional WebSocket transport across Windows (WinHTTP) and POSIX C++17 agents with live \`rpc_exec\` execution even without MeshCentral.
-- **Broadened Bidirectional ITFlow Integration**: Guided fuzzy-matching Setup Wizard, many-to-one mapping, Move vs Duplicate asset remapping, device-level sync status card, and two-way ticket/notes/reply sync.`
+- **Standalone Zero-MeshCentral Architecture & Native WSS Media / Ghost Sessions (#8)**: Interactive desktop control, isolated off-screen Ghost Sessions (#8), and server-side \`.webm\` session recording directly over binary WSS \`VMF1\` frames on Windows and Linux without requiring MeshCentral.
+- **Modular Platform, Mobile PWA Navigation & NinjaRMM Deep Search**: Gated optional modules (Backups, Hypervisor, Network Discovery, Runbooks, PSA, Shadow IT, Guest Access, opt-in Intel AMT CIRA/WS-MAN/KVM) with sticky mobile bottom navigation and desktop-view override.
+- **Agent Migrations Hub, Visual Tray/Banner Designers & QBR PDF Engine**: Unified MeshCentral2 -> native Vitrine WSS migration pipeline, interactive desktop banner acknowledgements, branded executive QBR PDF reports & Restic backups, plus universal macOS \`.pkg\` / Swift helper / FileVault PRK escrow.`
   }
 ];
 
@@ -214,7 +226,7 @@ export class SystemUpdaterService {
               .slice()
               .reverse()
               .map((r: any) => {
-                const tag = String(r.tag_name || 'v2.8.0').trim();
+                const tag = String(r.tag_name || 'v3.0.0').trim();
                 const ver = tag.replace(/^v/i, '');
                 const rawTargetCommitish = String(r.target_commitish || '').trim();
                 const isHexCommitSha = /^[0-9a-f]{7,40}$/i.test(rawTargetCommitish);

@@ -4,6 +4,7 @@ import { resolveEffectiveDevicePolicy } from '../policy/index.js';
 import { rotateLapsPasswordVerifiedAsync } from '../laps/index.js';
 import { meshBridge } from '../meshcentral/index.js';
 import { decryptVaultSecret } from '../vault/index.js';
+import { assertDeviceNotActiveRelay } from '../relays/index.js';
 
 function normalizeEndpointOs(rawOs?: string | null): 'windows' | 'linux' | 'macos' {
   const lower = String(rawOs || 'windows').trim().toLowerCase();
@@ -145,10 +146,13 @@ export function initiateDeviceOffboard(
   if (!device) {
     throw new Error(`Device ${deviceId} not found`);
   }
+  const triggerSource = options.triggerSource || 'explicit_device';
+  if (triggerSource === 'explicit_device') {
+    assertDeviceNotActiveRelay(deviceId);
+  }
 
   const actor = options.actorUsername || 'admin';
   const policy = resolveEffectiveDevicePolicy(deviceId);
-  const triggerSource = options.triggerSource || 'explicit_device';
 
   let resolvedLapsAction: LapsOffboardAction = policy.lapsOffboardExplicitDeviceAction || 'remove_account';
   if (triggerSource === 'client_archived') {
@@ -404,9 +408,12 @@ export async function initiateDeviceOffboardAsync(
   if (!device) {
     throw new Error(`Device ${deviceId} not found`);
   }
+  const triggerSource = options.triggerSource || 'explicit_device';
+  if (triggerSource === 'explicit_device') {
+    assertDeviceNotActiveRelay(deviceId);
+  }
   const actor = options.actorUsername || 'admin';
   const policy = resolveEffectiveDevicePolicy(deviceId);
-  const triggerSource = options.triggerSource || 'explicit_device';
   let resolvedLapsAction: LapsOffboardAction = policy.lapsOffboardExplicitDeviceAction || 'remove_account';
   if (triggerSource === 'client_archived') {
     resolvedLapsAction = policy.lapsOffboardClientArchivedAction || 'keep_account_rotate_final';
