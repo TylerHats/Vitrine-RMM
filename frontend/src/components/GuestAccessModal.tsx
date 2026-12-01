@@ -14,6 +14,7 @@ import {
 import { Device, GuestAccessGrant } from '../types/index.js';
 import { fetchGuestGrants, createGuestGrant, revokeGuestGrant } from '../services/api.js';
 import { copyToClipboard as copyTextToClipboard } from '../utils/clipboard.js';
+import { formatOsLabel } from '../utils/displayFormatters.js';
 
 interface GuestAccessModalProps {
   devices: Device[];
@@ -611,7 +612,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                       />
                       <Laptop size={14} color="var(--primary)" />
                       <span style={{ fontWeight: 600 }}>{dev.hostname}</span>
-                      <span style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>({dev.ip_address} • {dev.os_type} {dev.os_version})</span>
+                      <span style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>({dev.ip_address} • {formatOsLabel(dev.os_type)} {dev.os_version})</span>
                     </label>
                   ))}
                 </div>
@@ -648,15 +649,15 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                     Vendor Pass Successfully Generated!
                   </h4>
                   <p style={{ margin: '0.25rem 0 0', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-                    Share the magic link or temporary credentials below with the vendor technician. This grant will auto-expire in {durationHours} hours.
+                    Share the portal link or temporary credentials below with the vendor technician. This access pass will auto-expire in {durationHours} hours.
                   </p>
                 </div>
               </div>
 
-              {/* Direct Portal Magic Link */}
+              {/* Direct Portal Link */}
               <div>
                 <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, marginBottom: '0.4rem' }}>
-                  Direct Vendor Portal Magic Link
+                  Direct Vendor Portal Link
                 </label>
                 <div style={{ display: 'flex', gap: '0.5rem' }}>
                   <input

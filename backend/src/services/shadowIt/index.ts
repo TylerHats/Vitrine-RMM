@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
-import { executeOnDevice } from '../meshcentral/index.js';
+import { uninstallDeviceSoftwarePackage } from '../tools/telemetryDeepScan.js';
 
 /**
  * Lightweight Rogue Tool / Shadow IT Detector (strictly NO license-hours or usage metering).
@@ -60,27 +60,49 @@ export function scanShadowItFromInventory(allowedTenants: string[] | null, tenan
     return true;
   });
 
-  let flaggedCount = 0;
-  for (const dev of devices) {
-    const swRows = db
-      .prepare('SELECT name, version, publisher FROM software_inventory WHERE device_id = ?')
-      .all(dev.id) as Array<{ name: string; version?: string; publisher?: string }>;
+  const devIds = new Set(devices.map((d) => d.id));
+  const devMap = new Map(devices.map((d) => [d.id, d]));
 
-    for (const sw of swRows) {
+  const existingRows = db.prepare('SELECT id, device_id, app_name FROM shadow_it_detections').all() as Array<{
+    id: string;
+    device_id: string;
+    app_name: string;
+  }>;
+  const existingMap = new Map<string, string>();
+  for (const er of existingRows) {
+    existingMap.set(`${er.device_id}::${String(er.app_name || '').toLowerCase()}`, er.id);
+  }
+
+  const allSw = db.prepare('SELECT device_id, name, version, publisher FROM software_inventory').all() as Array<{
+    device_id: string;
+    name: string;
+    version?: string;
+    publisher?: string;
+  }>;
+
+  let flaggedCount = 0;
+  const touchStmt = db.prepare('UPDATE shadow_it_detections SET last_seen = CURRENT_TIMESTAMP WHERE id = ?');
+  const insertStmt = db.prepare(`
+    INSERT INTO shadow_it_detections (
+      id, tenant_id, device_id, app_name, category, source, risk_level, detected_path, status
+    ) VALUES (?, ?, ?, ?, ?, 'software_inventory', ?, ?, 'detected')
+  `);
+
+  const scanTx = db.transaction(() => {
+    for (const sw of allSw) {
+      if (!devIds.has(sw.device_id)) continue;
+      const dev = devMap.get(sw.device_id);
+      if (!dev) continue;
       for (const sig of ROGUE_SIGNATURES) {
         if (sig.pattern.test(sw.name || '')) {
-          const existing = db
-            .prepare('SELECT id, status FROM shadow_it_detections WHERE device_id = ? AND app_name = ? LIMIT 1')
-            .get(dev.id, sw.name) as { id: string; status: string } | undefined;
-          if (existing) {
-            db.prepare('UPDATE shadow_it_detections SET last_seen = CURRENT_TIMESTAMP WHERE id = ?').run(existing.id);
+          const k = `${dev.id}::${String(sw.name || '').toLowerCase()}`;
+          const existingId = existingMap.get(k);
+          if (existingId) {
+            touchStmt.run(existingId);
           } else {
-            db.prepare(`
-              INSERT INTO shadow_it_detections (
-                id, tenant_id, device_id, app_name, category, source, risk_level, detected_path, status
-              ) VALUES (?, ?, ?, ?, ?, 'software_inventory', ?, ?, 'detected')
-            `).run(
-              `shd-${crypto.randomUUID().slice(0, 8)}`,
+            const newId = `shd-${crypto.randomUUID().slice(0, 8)}`;
+            insertStmt.run(
+              newId,
               dev.tenant_id || null,
               dev.id,
               sw.name,
@@ -88,13 +110,15 @@ export function scanShadowItFromInventory(allowedTenants: string[] | null, tenan
               sig.riskLevel,
               `${sw.publisher || sig.label} (${sw.version || 'installed'})`
             );
+            existingMap.set(k, newId);
             flaggedCount++;
           }
           break;
         }
       }
     }
-  }
+  });
+  scanTx();
 
   return {
     scannedDevices: devices.length,
@@ -119,20 +143,14 @@ export async function remediateShadowItDetection(id: string, actorUsername = 'ad
     .prepare('SELECT * FROM software_inventory WHERE device_id = ? AND LOWER(name) = LOWER(?) LIMIT 1')
     .get(dev.id, row.app_name) as any;
 
-  const cleanName = String(row.app_name || '').replace(/[^a-zA-Z0-9 ._-]/g, '');
-  const isWin = String(dev.os_type || '').toLowerCase() === 'windows';
-  const uninstallCmd = soft?.uninstall_command
-    ? String(soft.uninstall_command)
-    : isWin
-      ? `winget uninstall --name '${cleanName.replace(/'/g, "''")}' --silent --accept-source-agreements`
-      : `apt-get remove -y '${cleanName.toLowerCase()}' 2>/dev/null || dnf remove -y '${cleanName.toLowerCase()}'`;
+  const execRes = await uninstallDeviceSoftwarePackage(
+    dev,
+    soft || { name: row.app_name, package_manager: '', uninstall_command: '' },
+    actorUsername
+  );
 
-  const execRes = await executeOnDevice(dev.id, uninstallCmd, { runAs: 'system', timeoutMs: 25000 });
-  if (execRes.live && execRes.exitCode === 0) {
+  if (execRes.dispatchedLive && execRes.exitCode === 0) {
     db.prepare("UPDATE shadow_it_detections SET status = 'remediated', last_seen = CURRENT_TIMESTAMP WHERE id = ?").run(id);
-    if (soft?.id) {
-      db.prepare('DELETE FROM software_inventory WHERE id = ?').run(soft.id);
-    }
   }
   db.prepare(`
     INSERT INTO audit_logs (id, username, device_id, action, details)
@@ -144,9 +162,9 @@ export async function remediateShadowItDetection(id: string, actorUsername = 'ad
     `Dispatched removal for unapproved tool '${row.app_name}' on ${dev.hostname} (exit=${execRes.exitCode})`
   );
   return {
-    success: execRes.live ? execRes.exitCode === 0 : true,
+    success: execRes.success,
     output: execRes.output,
-    queued: execRes.queued,
+    queued: !execRes.dispatchedLive && execRes.success,
     detection: db.prepare('SELECT * FROM shadow_it_detections WHERE id = ?').get(id)
   };
 }

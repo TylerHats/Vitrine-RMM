@@ -93,11 +93,12 @@ import {
   isEncryptedVaultSecret,
   maskSecretValue,
   isMaskedSecret,
-  hashPasswordScrypt,
-  verifyPasswordScrypt,
+  hashPasswordScryptAsync,
+  verifyPasswordScryptAsync,
   generateRandomBase32,
   validateOutboundHostSafety,
-  safeOutboundFetch
+  safeOutboundFetch,
+  computeAgentTokenHash
 } from '../services/vault/index.js';
 import {
   createOidcAuthorizationRedirect,
@@ -118,7 +119,8 @@ import {
   evaluateDeviceAgainstRule,
   parseSmartGroupRuleSet,
   buildSafeScriptEnvParams,
-  type SmartGroupRule
+  type SmartGroupRule,
+  resolveVitrineScriptEnvTokens
 } from '../services/automation/index.js';
 import {
   recordDeviceTelemetrySample,
@@ -163,8 +165,21 @@ import {
   revokeUserSessions,
   listActiveSessions,
   revokeSessionByPrefix,
-  issueEphemeralWsTicket
+  issueEphemeralWsTicket,
+  bumpAuthEpoch
 } from '../services/auth/index.js';
+import { invalidateSecurityHeaderCaches } from '../server.js';
+import {
+  getDeviceWarrantyRecord,
+  getWarrantyApiConfigurationSummary,
+  lookupDeviceWarranty,
+  updateManualDeviceWarranty
+} from '../services/warranty/index.js';
+import {
+  resolveDeviceRemoteConsentPolicy,
+  verifyApprovedConsentForMediaStart
+} from '../services/consent/index.js';
+import { dispatchAmtPowerAction } from '../services/amt/wsmanClient.js';
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -240,6 +255,7 @@ function sanitizeDeviceRowForResponse(row: any): any {
   delete copy.os_product_key_encrypted;
   delete copy.amt_mebx_password_encrypted;
   delete copy.agent_auth_token;
+  delete copy.agent_token_hash;
   return copy;
 }
 
@@ -258,13 +274,28 @@ function sanitizeSettingsRowForResponse(row: any): any {
     'psa_webhook_secret',
     'agent_enrollment_secret',
     'code_signing_api_key',
-    'amt_mps_tls_key_encrypted'
+    'amt_mps_tls_key_encrypted',
+    'warranty_dell_client_secret_encrypted',
+    'warranty_lenovo_api_key_encrypted',
+    'warranty_hp_api_key_encrypted',
+    'warranty_hp_api_secret_encrypted'
   ];
   for (const col of secretCols) {
     copy[col] = maskSecretValue(copy[col]);
   }
   copy.has_amt_mps_tls_key = Boolean(row.amt_mps_tls_key_encrypted && String(row.amt_mps_tls_key_encrypted).trim() !== '');
   delete copy.amt_mps_tls_key_encrypted;
+  delete copy.warranty_dell_client_secret_encrypted;
+  delete copy.warranty_lenovo_api_key_encrypted;
+  delete copy.warranty_hp_api_key_encrypted;
+  delete copy.warranty_hp_api_secret_encrypted;
+  const warrantySummary = getWarrantyApiConfigurationSummary();
+  Object.assign(copy, warrantySummary);
+  copy.warranty_dell_configured = warrantySummary.dellConfigured;
+  copy.warranty_lenovo_configured = warrantySummary.lenovoConfigured;
+  copy.warranty_hp_configured = warrantySummary.hpConfigured;
+  copy.warrantyApiConfig = warrantySummary;
+  copy.itflow_allow_self_signed = Boolean(row.itflow_allow_self_signed);
   copy.meshcentral_connected = meshBridge.getStatus().connected ? 1 : 0;
   copy.backup_key_acknowledged = Boolean(copy.backup_key_acknowledged);
   copy.enabled_modules = parseEnabledModules(copy.enabled_modules_json);
@@ -326,7 +357,7 @@ function requireStepUpMfaIfEnforced(
 
   if (mfaRequired && !req.auth?.mfaVerified) {
     reply.status(403).send({
-      error: 'Step-Up Multi-Factor Authentication is required to access protected vault secrets.',
+      error: 'Two-factor authentication verification is required to access protected vault secrets.',
       code: 'MFA_REQUIRED',
       mfaRequired: true
     });
@@ -450,7 +481,7 @@ async function probeNetworkEndpoint(params: {
         headers,
         timeoutMs: 4000,
         allowPrivateLan: true,
-        allowSelfSigned: true
+        allowSelfSigned: false
       });
 
       const tlsSummary =
@@ -530,11 +561,15 @@ export async function registerApiRoutes(server: FastifyInstance) {
     if (
       /^\/api\/devices\/[^/]+\/bitlocker$/.test(pathname) ||
       (/^\/api\/devices\/[^/]+\/laps$/.test(pathname) && hasRevealQuery) ||
+      /^\/api\/devices\/[^/]+\/(reveal-os-key|amt\/reveal-mebx)$/.test(pathname) ||
       /^\/api\/documentation\/[^/]+\/secrets$/.test(pathname) ||
       (/^\/api\/devices\/[^/]+\/custom-fields$/.test(pathname) && hasRevealQuery) ||
       pathname === '/api/laps/break-glass-export'
     ) {
       return 'laps:reveal';
+    }
+    if (/^\/api\/devices\/[^/]+\/remote-consent(\/|$)/.test(pathname)) {
+      return 'remote:connect';
     }
     if (/^\/api\/devices\/[^/]+\/laps\/rotate$/.test(pathname)) {
       return 'laps:rotate';
@@ -716,6 +751,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const isPublicEndpoint =
       pathname === '/api/health' ||
       pathname === '/api/agent/enroll' ||
+      pathname === '/api/agent/consent-response' ||
       pathname === '/api/agent/checkin' ||
       pathname === '/api/agent/chat' ||
       pathname === '/api/agent/mesh-binary' ||
@@ -766,7 +802,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
         p.startsWith('/api/backup-policies') ||
         p.startsWith('/api/backup-jobs') ||
         p.startsWith('/api/backup-storage-targets') ||
-        /^\/api\/devices\/[^/]+\/backup(\/|$)/.test(p)
+        /^\/api\/devices\/[^/]+\/backups?(\/|$)/.test(p)
       ) {
         return 'backups';
       }
@@ -790,7 +826,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       const csrfHeader = String(request.headers['x-vitrine-csrf'] || '').trim();
       if (csrfHeader !== '1') {
         return reply.status(403).send({
-          error: 'CSRF verification failed: missing X-Vitrine-CSRF header.',
+          error: 'Session security check failed. Please refresh the page and try again.',
           code: 'CSRF_REQUIRED'
         });
       }
@@ -864,7 +900,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
         pathname.startsWith('/api/auth/') ||
         (request.method === 'POST' && /^\/api\/notifications\/[^/]+\/read$/.test(pathname));
       const isBlockedVaultOrInternalRead =
-        /^\/api\/devices\/[^/]+\/(bitlocker|laps|files|registry|processes|services|tasks|eventlogs)(\/|$)/.test(
+        /^\/api\/devices\/[^/]+\/(bitlocker|laps|files|registry|processes|processes-tree|services|tasks|eventlogs|os-config|startup-items|backup|backups|tools|oem-drivers|security|reveal-os-key|amt)(\/|$)/.test(
           pathname
         ) ||
         /^\/api\/documentation\/[^/]+\/secrets$/.test(pathname) ||
@@ -903,6 +939,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
           pathname === '/api/alerts' ||
           pathname === '/api/documentation' ||
           pathname === '/api/reports/qbr' ||
+          pathname === '/api/reports/qbr.pdf' ||
           pathname === '/api/notifications'));
 
     if (!isTechnicianOrAbove(userRole) && !isAllowedForClientAdmin) {
@@ -993,7 +1030,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       const csrfHeader = String(request.headers['x-vitrine-csrf'] || '').trim();
       if (csrfHeader !== '1') {
         return reply.status(403).send({
-          error: 'CSRF verification failed: missing X-Vitrine-CSRF header.',
+          error: 'Session security check failed. Please refresh the page and try again.',
           code: 'CSRF_REQUIRED'
         });
       }
@@ -1095,6 +1132,27 @@ export async function registerApiRoutes(server: FastifyInstance) {
           return { status: 401, payload: { error: 'QuickSupport session has expired.' } };
         }
 
+        const qsAgentToken = crypto.randomBytes(32).toString('hex');
+        const qsEncToken = encryptVaultSecret(qsAgentToken);
+        const qsTokenHash = computeAgentTokenHash(qsAgentToken);
+        const qsDeviceId = `dev-qs-${crypto.randomUUID().slice(0, 8)}`;
+
+        const claimQsRes = db
+          .prepare(`
+            UPDATE quicksupport_sessions
+            SET status = 'connected',
+                device_id = ?,
+                hostname = COALESCE(?, hostname),
+                username = COALESCE(?, username)
+            WHERE id = ?
+              AND status IN ('waiting', 'pending')
+              AND (device_id IS NULL OR device_id = '')
+          `)
+          .run(qsDeviceId, hostname, null, qsRow.id);
+        if (claimQsRes.changes !== 1) {
+          return { status: 409, payload: { error: 'QuickSupport session code has already been claimed.' } };
+        }
+
         const qsRawOs = String(body.osType || qsRow.platform || 'windows').trim().toLowerCase();
         const qsNormalizedOs: 'windows' | 'linux' | 'macos' =
           qsRawOs === 'darwin' || qsRawOs === 'macos' ? 'macos' : qsRawOs === 'linux' ? 'linux' : 'windows';
@@ -1102,17 +1160,14 @@ export async function registerApiRoutes(server: FastifyInstance) {
           qsRow.tenant_id ||
           (db.prepare('SELECT id FROM tenants ORDER BY created_at ASC LIMIT 1').get() as { id?: string } | undefined)?.id ||
           't-default';
-        const qsAgentToken = crypto.randomBytes(32).toString('hex');
-        const qsEncToken = encryptVaultSecret(qsAgentToken);
-        const qsDeviceId = `dev-qs-${crypto.randomUUID().slice(0, 8)}`;
         const qsHwJson = mergeHardwareDetailsJson('{}', body.hardwareDetails || null);
 
         db.prepare(`
           INSERT INTO devices (
             id, mesh_node_id, tenant_id, site_id, hostname, os_type, os_version, os_build,
             ip_address, public_ip, mac_address, status, device_role, device_role_manual, manufacturer, model, cpu_model, cpu_cores,
-            ram_total_gb, disk_total_gb, disk_free_gb, serial_number, hardware_details_json, companion_installed, agent_binary_variant, agent_auth_token
-          ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'online', 'QuickSupport', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            ram_total_gb, disk_total_gb, disk_free_gb, serial_number, hardware_details_json, companion_installed, agent_binary_variant, agent_auth_token, agent_token_hash
+          ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'online', 'QuickSupport', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
         `).run(
           qsDeviceId,
           body.meshNodeId || `node//${qsDeviceId}`,
@@ -1134,16 +1189,9 @@ export async function registerApiRoutes(server: FastifyInstance) {
           body.serialNumber || '',
           qsHwJson,
           enrollVariant,
-          qsEncToken
+          qsEncToken,
+          qsTokenHash
         );
-
-        db.prepare(`
-          UPDATE quicksupport_sessions
-          SET status = 'connected',
-              hostname = COALESCE(?, hostname),
-              username = COALESCE(?, username)
-          WHERE id = ?
-        `).run(hostname, null, qsRow.id);
 
         return {
           status: 200,
@@ -1200,6 +1248,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
 
       const rawAgentToken = crypto.randomBytes(32).toString('hex');
       const encryptedAgentToken = encryptVaultSecret(rawAgentToken);
+      const agentTokenHash = computeAgentTokenHash(rawAgentToken);
 
       if (body.deviceId) {
         const byIdAnyTenant = db
@@ -1303,6 +1352,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
               companion_deploy_pending = 0,
               agent_binary_variant = COALESCE(NULLIF(?, ''), agent_binary_variant),
               agent_auth_token = ?,
+              agent_token_hash = ?,
               last_seen = CURRENT_TIMESTAMP
           WHERE id = ? AND tenant_id = ?
         `).run(
@@ -1321,6 +1371,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
           mergedEnrollHwJson,
           enrollVariant,
           encryptedAgentToken,
+          agentTokenHash,
           deviceId,
           tokenRow.tenant_id
         );
@@ -1333,8 +1384,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
           INSERT INTO devices (
             id, mesh_node_id, tenant_id, site_id, hostname, os_type, os_version, os_build,
             ip_address, public_ip, mac_address, status, device_role, device_role_manual, manufacturer, model, bios_version, cpu_model, cpu_cores,
-            ram_total_gb, disk_total_gb, disk_free_gb, serial_number, hardware_details_json, companion_installed, agent_binary_variant, agent_auth_token
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            ram_total_gb, disk_total_gb, disk_free_gb, serial_number, hardware_details_json, companion_installed, agent_binary_variant, agent_auth_token, agent_token_hash
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
         `).run(
           deviceId,
           body.meshNodeId || `node//${deviceId}`,
@@ -1360,7 +1411,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
           body.serialNumber || '',
           mergedEnrollHwJson,
           enrollVariant,
-          encryptedAgentToken
+          encryptedAgentToken,
+          agentTokenHash
         );
       }
 
@@ -1531,7 +1583,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
 
     const body = (request.body || {}) as { username?: string; email?: string; password?: string };
     try {
-      const created = setupInitialSuperAdmin({
+      const created = await setupInitialSuperAdmin({
         username: body.username || '',
         email: body.email || '',
         password: body.password || ''
@@ -1571,7 +1623,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       });
     }
 
-    const user = authenticateUserPassword(identifier, body.password || '');
+    const user = await authenticateUserPassword(identifier, body.password || '');
     if (!user) {
       db.prepare(`
         INSERT INTO audit_logs (id, username, action, details)
@@ -1683,13 +1735,14 @@ export async function registerApiRoutes(server: FastifyInstance) {
       const csrfHeader = String(request.headers['x-vitrine-csrf'] || '').trim();
       if (csrfHeader !== '1') {
         return reply.status(403).send({
-          error: 'CSRF verification failed: missing X-Vitrine-CSRF header.',
+          error: 'Session security check failed. Please refresh the page and try again.',
           code: 'CSRF_REQUIRED'
         });
       }
     }
     if (auth) {
       db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(auth.tokenHash);
+      bumpAuthEpoch();
       db.prepare(`
         INSERT INTO audit_logs (id, username, action, details)
         VALUES (?, ?, 'User Signed Out', 'Session terminated')
@@ -1742,6 +1795,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       request.auth.user.id,
       isSuperAdminRole(request.auth.user.role)
     );
+    if (revoked) bumpAuthEpoch();
     return { success: revoked };
   });
 
@@ -1860,12 +1914,12 @@ export async function registerApiRoutes(server: FastifyInstance) {
         )
         .get() || {}) as Record<string, any>;
       const missingPrerequisites: string[] = [];
-      if (!String(cfg.amt_mps_fqdn || '').trim()) missingPrerequisites.push('amt_mps_fqdn (MPS Server FQDN)');
+      if (!String(cfg.amt_mps_fqdn || '').trim()) missingPrerequisites.push('Server Hostname');
       const port = Number(cfg.amt_mps_port || 0);
-      if (!Number.isFinite(port) || port < 1 || port > 65535) missingPrerequisites.push('amt_mps_port (1-65535)');
-      if (!String(cfg.amt_mps_tls_cert_pem || '').trim()) missingPrerequisites.push('amt_mps_tls_cert_pem (MPS TLS Certificate)');
-      if (!String(cfg.amt_mps_tls_key_encrypted || '').trim()) missingPrerequisites.push('amt_mps_tls_key (MPS TLS Private Key)');
-      if (Number(cfg.amt_randomize_mebx_passwords || 0) !== 1) missingPrerequisites.push('amt_randomize_mebx_passwords (Enforce Randomized Per-Device MEBx Passwords)');
+      if (!Number.isFinite(port) || port < 1 || port > 65535) missingPrerequisites.push('TLS Port (1-65535)');
+      if (!String(cfg.amt_mps_tls_cert_pem || '').trim()) missingPrerequisites.push('TLS Certificate');
+      if (!String(cfg.amt_mps_tls_key_encrypted || '').trim()) missingPrerequisites.push('TLS Private Key');
+      if (Number(cfg.amt_randomize_mebx_passwords || 0) !== 1) missingPrerequisites.push('Per-Device Randomized Passwords');
 
       if (missingPrerequisites.length > 0) {
         return reply.status(400).send({
@@ -1902,6 +1956,35 @@ export async function registerApiRoutes(server: FastifyInstance) {
   const handleSaveSettings = async (request: FastifyRequest, reply: FastifyReply) => {
     const body = (request.body || {}) as Record<string, any>;
     const current = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as Record<string, any>;
+
+    if (
+      Boolean(current.is_onboarded) &&
+      (body.is_onboarded === false || body.is_onboarded === 0 || body.oobe_completed === false || body.oobe_completed === 0)
+    ) {
+      return reply.status(403).send({ error: 'Initial onboarding cannot be reverted once completed.' });
+    }
+
+    if (body.itflow_url !== undefined && String(body.itflow_url || '').trim() !== '') {
+      const cleanItflowUrl = String(body.itflow_url).trim();
+      let parsedItflow: URL;
+      try {
+        parsedItflow = new URL(cleanItflowUrl);
+        if (parsedItflow.protocol !== 'http:' && parsedItflow.protocol !== 'https:') {
+          return reply.status(400).send({ error: 'ITFlow URL must use http:// or https://.' });
+        }
+      } catch {
+        return reply.status(400).send({ error: 'Invalid ITFlow integration URL.' });
+      }
+      const itflowSafety = await validateOutboundHostSafety(parsedItflow.toString(), {
+        allowLoopback: false,
+        allowPrivateLan: true
+      });
+      if (!itflowSafety.safe) {
+        return reply.status(400).send({
+          error: itflowSafety.reason || 'This ITFlow URL is not permitted by outbound security policy.'
+        });
+      }
+    }
 
     const hasPlainSettingChanged = (col: string): boolean => {
       if (body[col] === undefined || body[col] === null) return false;
@@ -1943,6 +2026,17 @@ export async function registerApiRoutes(server: FastifyInstance) {
       const strVal = String(body[col]).trim();
       if (isMaskedSecret(strVal)) {
         return current[col] ?? '';
+      }
+      if (strVal === '') return '';
+      return encryptVaultSecret(strVal);
+    };
+
+    const resolveAliasSecretUpdate = (plainKey: string, encCol: string): string | null => {
+      const incoming = body[plainKey] !== undefined ? body[plainKey] : body[encCol];
+      if (incoming === undefined || incoming === null) return null;
+      const strVal = String(incoming).trim();
+      if (isMaskedSecret(strVal)) {
+        return current[encCol] ?? '';
       }
       if (strVal === '') return '';
       return encryptVaultSecret(strVal);
@@ -2094,6 +2188,12 @@ export async function registerApiRoutes(server: FastifyInstance) {
         amt_mps_tls_cert_pem = COALESCE(?, amt_mps_tls_cert_pem),
         amt_mps_tls_key_encrypted = COALESCE(?, amt_mps_tls_key_encrypted),
         amt_randomize_mebx_passwords = COALESCE(?, amt_randomize_mebx_passwords),
+        itflow_allow_self_signed = COALESCE(?, itflow_allow_self_signed),
+        warranty_dell_client_id = COALESCE(?, warranty_dell_client_id),
+        warranty_dell_client_secret_encrypted = COALESCE(?, warranty_dell_client_secret_encrypted),
+        warranty_lenovo_api_key_encrypted = COALESCE(?, warranty_lenovo_api_key_encrypted),
+        warranty_hp_api_key_encrypted = COALESCE(?, warranty_hp_api_key_encrypted),
+        warranty_hp_api_secret_encrypted = COALESCE(?, warranty_hp_api_secret_encrypted),
         updated_at = CURRENT_TIMESTAMP
       WHERE id = 1
     `).run(
@@ -2209,7 +2309,13 @@ export async function registerApiRoutes(server: FastifyInstance) {
       body.amt_mps_tls_key !== undefined && String(body.amt_mps_tls_key).trim() && !isMaskedSecret(String(body.amt_mps_tls_key).trim())
         ? encryptVaultSecret(String(body.amt_mps_tls_key).trim())
         : null,
-      body.amt_randomize_mebx_passwords != null ? (body.amt_randomize_mebx_passwords ? 1 : 0) : null
+      body.amt_randomize_mebx_passwords != null ? (body.amt_randomize_mebx_passwords ? 1 : 0) : null,
+      body.itflow_allow_self_signed != null ? (body.itflow_allow_self_signed ? 1 : 0) : null,
+      body.warranty_dell_client_id !== undefined ? String(body.warranty_dell_client_id || '').trim() : null,
+      resolveAliasSecretUpdate('warranty_dell_client_secret', 'warranty_dell_client_secret_encrypted'),
+      resolveAliasSecretUpdate('warranty_lenovo_api_key', 'warranty_lenovo_api_key_encrypted'),
+      resolveAliasSecretUpdate('warranty_hp_api_key', 'warranty_hp_api_key_encrypted'),
+      resolveAliasSecretUpdate('warranty_hp_api_secret', 'warranty_hp_api_secret_encrypted')
     );
 
     amtMpsServer.syncFromDatabase();
@@ -2279,6 +2385,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       })();
     }
 
+    invalidateSecurityHeaderCaches();
     return { success: true, settings: sanitizeSettingsRowForResponse(updated) };
   };
   server.post('/api/settings', handleSaveSettings);
@@ -2289,7 +2396,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     filePrefix: string
   ): { ok: true; url: string } | { ok: false; status: number; error: string } => {
     if (!base64Data) {
-      return { ok: false, status: 400, error: 'base64Data is required' };
+      return { ok: false, status: 400, error: 'Image data is required.' };
     }
     const cleanB64 = base64Data.includes(',') ? base64Data.split(',').pop()! : base64Data;
     const buf = Buffer.from(cleanB64, 'base64');
@@ -2360,7 +2467,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
     return { success: true, brand_logo_url: saved.url };
   });
 
-  server.post('/api/demo/seed', async (request) => {
+  server.post('/api/demo/seed', async (request, reply) => {
+    if (process.env.ENABLE_LAB_DEMO !== 'true') {
+      return reply.status(404).send({ error: 'Not found' });
+    }
     seedDemoDataset();
     db.prepare(`
       INSERT INTO audit_logs (id, username, action, details)
@@ -2401,7 +2511,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const role = normalizeAndValidateRole(body.role || 'technician');
     if (!role) {
       return reply.status(400).send({
-        error: 'Invalid user role. Allowed roles: msp_super_admin, technician, client_admin, auditor.'
+        error: 'Invalid user role selected.'
       });
     }
 
@@ -2416,7 +2526,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     }
 
     const id = `u-${crypto.randomUUID().slice(0, 8)}`;
-    const passwordHash = hashPasswordScrypt(body.password);
+    const passwordHash = await hashPasswordScryptAsync(body.password);
     const rawBase32 = generateRandomBase32(20);
     const totpSecret = encryptVaultSecret(rawBase32);
     const { plaintextCodes, hashedCodes } = generateOneTimeRecoveryCodes(8);
@@ -2481,7 +2591,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       const validated = normalizeAndValidateRole(body.role);
       if (!validated) {
         return reply.status(400).send({
-          error: 'Invalid user role. Allowed roles: msp_super_admin, technician, client_admin, auditor.'
+          error: 'Invalid user role selected.'
         });
       }
       nextRole = validated;
@@ -2508,7 +2618,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     }
 
     const nextPassHash =
-      body.password && body.password.length >= 10 ? hashPasswordScrypt(body.password) : null;
+      body.password && body.password.length >= 10 ? await hashPasswordScryptAsync(body.password) : null;
 
     db.prepare(`
       UPDATE users
@@ -2532,6 +2642,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     // If password was rotated or role/tenant scope changed, revoke active sessions for that user immediately
     if (nextPassHash || nextRole !== existing.role || nextTenantId !== existing.tenant_id) {
       revokeUserSessions(id);
+      bumpAuthEpoch();
     }
 
     db.prepare(`
@@ -2557,6 +2668,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const { plaintextCodes, hashedCodes } = generateOneTimeRecoveryCodes(8);
     db.prepare('UPDATE users SET recovery_codes_json = ? WHERE id = ?').run(JSON.stringify(hashedCodes), id);
     revokeUserSessions(id);
+    bumpAuthEpoch();
 
     db.prepare(`
       INSERT INTO audit_logs (id, username, action, details)
@@ -2595,6 +2707,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     }
 
     db.prepare('DELETE FROM auth_sessions WHERE user_id = ?').run(id);
+    bumpAuthEpoch();
     db.prepare('DELETE FROM users WHERE id = ?').run(id);
     db.prepare(`
       INSERT INTO audit_logs (id, username, action, details)
@@ -2713,7 +2826,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
   server.post('/api/sites', async (request, reply) => {
     const body = (request.body || {}) as { tenant_id?: string; name?: string; subnet?: string };
     if (!body.tenant_id || !body.name?.trim()) {
-      return reply.status(400).send({ error: 'tenant_id and site name are required.' });
+      return reply.status(400).send({ error: 'Client and site name are required.' });
     }
     const id = `s-${crypto.randomUUID().slice(0, 8)}`;
     db.prepare(`
@@ -2726,29 +2839,65 @@ export async function registerApiRoutes(server: FastifyInstance) {
   // ============================================================================
   // Devices Inventory, Advanced Querying/Sorting, MFA-Gated BitLocker & LAPS
   // ============================================================================
+  let cachedSlimDeviceColsSql: string | null = null;
+  const getSlimDeviceColsSql = (): string => {
+    if (cachedSlimDeviceColsSql) return cachedSlimDeviceColsSql;
+    const cols = (db.prepare('PRAGMA table_info(devices)').all() as Array<{ name: string }>)
+      .map((c) => c.name)
+      .filter(
+        (name) =>
+          name !== 'hardware_details_json' &&
+          name !== 'agent_auth_token' &&
+          name !== 'agent_token_hash' &&
+          name !== 'public_ip'
+      );
+    cachedSlimDeviceColsSql = cols.length > 0 ? cols.map((name) => `d.${name}`).join(', ') : 'd.id';
+    return cachedSlimDeviceColsSql;
+  };
+
   const listScopedDevicesWithMetrics = (user: any): any[] => {
     const allowedTenants = getAllowedTenantIds(user);
     if (allowedTenants !== null && allowedTenants.length === 0) {
       return [];
     }
 
+    const deviceCols = getSlimDeviceColsSql();
     const baseSelect = `
-      SELECT d.*,
+      SELECT ${deviceCols},
              t.name as tenant_name,
              t.lifecycle_state as tenant_lifecycle_state,
              s.name as site_name,
              l.account_name as laps_account,
-             COALESCE(
-               NULLIF(d.public_ip, ''),
-               (SELECT nh.public_ip FROM network_history nh WHERE nh.device_id = d.id AND nh.public_ip IS NOT NULL AND nh.public_ip != '' ORDER BY nh.connected_at DESC LIMIT 1),
-               ''
-             ) as public_ip,
-             (SELECT COUNT(*) FROM patches p WHERE p.device_id = d.id AND p.status = 'Pending') as pending_patch_count,
-             (SELECT COUNT(*) FROM software_inventory sw WHERE sw.device_id = d.id) as software_count
+             COALESCE(NULLIF(d.public_ip, ''), lnh.public_ip, '') as public_ip,
+             COALESCE(pc.pending_patch_count, 0) as pending_patch_count,
+             COALESCE(sc.software_count, 0) as software_count
       FROM devices d
       LEFT JOIN tenants t ON d.tenant_id = t.id
       LEFT JOIN sites s ON d.site_id = s.id
       LEFT JOIN laps_vault l ON d.id = l.device_id
+      LEFT JOIN (
+        SELECT nh.device_id, nh.public_ip
+        FROM network_history nh
+        INNER JOIN (
+          SELECT device_id, MAX(connected_at) as max_conn
+          FROM network_history
+          WHERE public_ip IS NOT NULL AND public_ip != ''
+          GROUP BY device_id
+        ) latest ON latest.device_id = nh.device_id AND latest.max_conn = nh.connected_at
+        WHERE nh.public_ip IS NOT NULL AND nh.public_ip != ''
+        GROUP BY nh.device_id
+      ) lnh ON lnh.device_id = d.id
+      LEFT JOIN (
+        SELECT device_id, COUNT(*) as pending_patch_count
+        FROM patches
+        WHERE status = 'Pending'
+        GROUP BY device_id
+      ) pc ON pc.device_id = d.id
+      LEFT JOIN (
+        SELECT device_id, COUNT(*) as software_count
+        FROM software_inventory
+        GROUP BY device_id
+      ) sc ON sc.device_id = d.id
     `;
 
     const rows = (allowedTenants !== null
@@ -2857,7 +3006,14 @@ export async function registerApiRoutes(server: FastifyInstance) {
 
   server.get('/api/devices', async (request) => {
     sweepPendingOffboards();
-    return listScopedDevicesWithMetrics(request.auth?.user);
+    const list = listScopedDevicesWithMetrics(request.auth?.user);
+    const query = (request.query || {}) as { limit?: string; offset?: string };
+    if (query.limit !== undefined || query.offset !== undefined) {
+      const limit = Math.min(5000, Math.max(1, parseInt(String(query.limit || '500'), 10) || 500));
+      const offset = Math.max(0, parseInt(String(query.offset || '0'), 10) || 0);
+      return list.slice(offset, offset + limit);
+    }
+    return list;
   });
 
   server.get('/api/devices/filter-options', async (request) => {
@@ -2892,11 +3048,22 @@ export async function registerApiRoutes(server: FastifyInstance) {
       ).map((r) => r.name);
     }
 
-    const customFields = (
-      db
+    let customFields: Array<{ key: string; label: string; field_type: string; options?: string | null }> = [];
+    if (allowedTenants === null) {
+      customFields = db
         .prepare("SELECT key, label, field_type, options FROM custom_field_definitions WHERE scope = 'device' AND field_type != 'secret' ORDER BY label ASC")
-        .all() as Array<{ key: string; label: string; field_type: string; options?: string | null }>
-    ).filter(Boolean);
+        .all() as Array<{ key: string; label: string; field_type: string; options?: string | null }>;
+    } else if (allowedTenants.length > 0) {
+      const ph = allowedTenants.map(() => '?').join(',');
+      customFields = db
+        .prepare(
+          `SELECT key, label, field_type, options
+           FROM custom_field_definitions
+           WHERE scope = 'device' AND field_type != 'secret' AND (tenant_id IS NULL OR tenant_id IN (${ph}))
+           ORDER BY label ASC`
+        )
+        .all(...allowedTenants) as Array<{ key: string; label: string; field_type: string; options?: string | null }>;
+    }
 
     return {
       roles,
@@ -2922,6 +3089,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
       filters?: SmartGroupRule[];
       sortBy?: string;
       sortDir?: 'asc' | 'desc';
+      limit?: number;
+      offset?: number;
     };
 
     const allDevices = listScopedDevicesWithMetrics(user);
@@ -3017,8 +3186,12 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const sortDir: 'asc' | 'desc' = body.sortDir === 'desc' ? 'desc' : 'asc';
     filtered.sort((a, b) => compareDevicesForSort(a, b, sortBy, sortDir));
 
+    const hasPaging = body.limit !== undefined || body.offset !== undefined;
+    const limit = hasPaging ? Math.min(5000, Math.max(1, Number(body.limit || 500) || 500)) : filtered.length;
+    const offset = hasPaging ? Math.max(0, Number(body.offset || 0) || 0) : 0;
+
     return {
-      devices: filtered,
+      devices: hasPaging ? filtered.slice(offset, offset + limit) : filtered,
       totalCount: filtered.length
     };
   });
@@ -3362,22 +3535,23 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const { id } = request.params as { id: string };
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
+    const evaluation = resolveDeviceRemoteConsentPolicy(id, 'screen');
     const policy = resolveEffectiveDevicePolicy(id);
-    const roleLower = String(access.device.device_role || '').toLowerCase();
-    const isUnattendedRole =
-      access.device.status === 'isolated' ||
-      roleLower.includes('server') ||
-      roleLower.includes('controller') ||
-      roleLower.includes('hypervisor');
     const screenLocked = Boolean(access.device.screen_locked);
     const atLoginScreen = Boolean(access.device.at_login_screen);
-    const bypassed = isUnattendedRole || screenLocked || atLoginScreen;
+    const bypassedDueToLockScreen = evaluation.skippedReason === 'login_screen_or_locked';
+    const bypassedByRole = evaluation.skippedReason === 'device_role_exempt';
     return {
-      requireConsent: policy.requireRemoteConsent && !bypassed,
-      timeoutSec: policy.consentTimeoutSec,
-      timeoutAction: normalizeConsentTimeoutAction(policy.consentTimeoutAction),
+      requireConsent: evaluation.required,
+      skippedReason: evaluation.skippedReason || null,
+      matchedRole: evaluation.matchedRole || null,
+      timeoutSec: evaluation.timeoutSec,
+      timeoutAction: evaluation.timeoutAction,
+      skipWhenLocked: evaluation.skipWhenLocked,
+      skipRoles: evaluation.skipRoles,
       autoLockOnDisconnect: policy.autoLockOnDisconnect,
-      bypassedDueToLockScreen: bypassed,
+      bypassedDueToLockScreen,
+      bypassedByRole,
       screenLocked,
       atLoginScreen
     };
@@ -3622,6 +3796,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
   const formatPolicyRowForResponse = (p: any) => ({
     ...p,
     laps_static_password: maskSecretValue(p.laps_static_password),
+    consent_skip_when_locked: Boolean(p.consent_skip_when_locked ?? 1),
+    consent_skip_roles: safeJsonParse<string[]>(p.consent_skip_roles_json, ['Server', 'Domain Controller']),
     overrides: safeJsonParse<string[]>(p.overrides_json, []),
     alert_rules: parsePolicyAlertRules(p.alert_rules_json, p.tier, p.target_id),
     tray_menu_items: p.tray_menu_items_json ? parsePolicyTrayMenuItems(p.tray_menu_items_json) : null,
@@ -3666,6 +3842,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
     'require_remote_consent',
     'consent_timeout_sec',
     'consent_timeout_action',
+    'consent_skip_when_locked',
+    'consent_skip_roles_json',
     'auto_lock_on_disconnect',
     'patch_schedule',
     'patch_reboot_enforcement',
@@ -3703,6 +3881,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
     'patch_delay_days',
     'defender_managed',
     'bitlocker_enforced',
+    'backup_policy_id',
+    'os_patch_approval_json',
+    'third_party_patch_approval_json',
+    'required_software_json',
+    'defender_policy_json',
     'tray_brand_name',
     'tray_icon_url',
     'tray_theme_mode',
@@ -3715,6 +3898,16 @@ export async function registerApiRoutes(server: FastifyInstance) {
     'banner_config_json',
     'companion_auto_deploy'
   ];
+
+  const normalizePolicyJsonField = (objVal: unknown, strVal: unknown, fallback: string): string => {
+    if (objVal !== undefined) {
+      return typeof objVal === 'string' ? objVal : JSON.stringify(objVal);
+    }
+    if (strVal !== undefined && strVal !== null) {
+      return String(strVal);
+    }
+    return fallback;
+  };
 
   server.post('/api/policies', async (request, reply) => {
     const body = (request.body || {}) as Record<string, any>;
@@ -3731,7 +3924,39 @@ export async function registerApiRoutes(server: FastifyInstance) {
         return reply.status(403).send({ error: 'Forbidden for target policy scope.' });
       }
     }
+
+    const weakensSecurity =
+      body.require_mfa_for_secrets === false ||
+      body.require_mfa_for_secrets === 0 ||
+      (body.laps_static_password !== undefined &&
+        !isMaskedSecret(String(body.laps_static_password)) &&
+        String(body.laps_static_password).trim() !== '') ||
+      body.laps_offboard_client_deleted_action !== undefined;
+    if (weakensSecurity && !requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
+    }
+
     const id = `pol-${crypto.randomUUID().slice(0, 8)}`;
+
+    if (body.consent_skip_roles !== undefined && body.consent_skip_roles_json === undefined) {
+      body.consent_skip_roles_json = JSON.stringify(
+        Array.isArray(body.consent_skip_roles)
+          ? body.consent_skip_roles.map((r: any) => String(r || '').trim()).filter(Boolean)
+          : safeJsonParse<string[]>(String(body.consent_skip_roles || '[]'), ['Server', 'Domain Controller'])
+      );
+    }
+    if (body.os_patch_approval !== undefined && body.os_patch_approval_json === undefined) {
+      body.os_patch_approval_json = JSON.stringify(body.os_patch_approval);
+    }
+    if (body.third_party_patch_approval !== undefined && body.third_party_patch_approval_json === undefined) {
+      body.third_party_patch_approval_json = JSON.stringify(body.third_party_patch_approval);
+    }
+    if (body.required_software !== undefined && body.required_software_json === undefined) {
+      body.required_software_json = JSON.stringify(body.required_software);
+    }
+    if (body.defender_policy !== undefined && body.defender_policy_json === undefined) {
+      body.defender_policy_json = JSON.stringify(body.defender_policy);
+    }
 
     const explicitOverrides: string[] = Array.isArray(body.overrides)
       ? body.overrides
@@ -3763,11 +3988,18 @@ export async function registerApiRoutes(server: FastifyInstance) {
           ? body.banner_config_json
           : null;
 
+    const postDefenderVal = body.defender_managed ?? body.managed_defender_enabled;
+    const postBitlockerVal = body.bitlocker_enforced ?? body.bitlocker_enforcement;
+    const consentSkipRolesJson =
+      body.consent_skip_roles_json !== undefined
+        ? String(body.consent_skip_roles_json)
+        : '["Server","Domain Controller"]';
+
     db.prepare(`
       INSERT INTO policies (
         id, name, tier, target_id, telemetry_interval_sec, require_remote_consent,
-        consent_timeout_sec, consent_timeout_action, auto_lock_on_disconnect,
-        patch_schedule, patch_reboot_enforcement, self_healing_enabled,
+        consent_timeout_sec, consent_timeout_action, consent_skip_when_locked, consent_skip_roles_json,
+        auto_lock_on_disconnect, patch_schedule, patch_reboot_enforcement, self_healing_enabled,
         max_snooze_hours, force_reboot_after_snooze, final_countdown_sec,
         laps_enabled, laps_auto_create_account, laps_account_name, laps_password_mode,
         laps_password_length, laps_complexity, laps_passphrase_words, laps_passphrase_separator,
@@ -3779,12 +4011,14 @@ export async function registerApiRoutes(server: FastifyInstance) {
         hardware_audit_enabled, network_drift_detection_enabled,
         self_healing_max_hourly_runs, self_healing_alert_psa,
         psa_flap_grace_minutes, auto_patch_cve_min_cvss,
+        patch_ring, patch_delay_days, defender_managed, bitlocker_enforced, backup_policy_id,
+        os_patch_approval_json, third_party_patch_approval_json, required_software_json, defender_policy_json,
         tray_brand_name, tray_icon_url, tray_theme_mode, tray_enabled,
         tray_tooltip, tray_support_url, tray_support_phone, tray_support_email,
         tray_menu_items_json, banner_config_json, companion_auto_deploy,
         overrides_json, alert_rules_json
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `).run(
       id,
@@ -3795,6 +4029,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
       body.require_remote_consent !== undefined ? (body.require_remote_consent ? 1 : 0) : 1,
       Number(body.consent_timeout_sec ?? 30),
       normalizeConsentTimeoutAction(body.consent_timeout_action),
+      body.consent_skip_when_locked !== undefined ? (body.consent_skip_when_locked ? 1 : 0) : 1,
+      consentSkipRolesJson,
       body.auto_lock_on_disconnect !== undefined ? (body.auto_lock_on_disconnect ? 1 : 0) : 1,
       body.patch_schedule || 'Tuesdays @ 02:00 AM',
       body.patch_reboot_enforcement || 'Prompt 4h, then force reboot',
@@ -3828,6 +4064,15 @@ export async function registerApiRoutes(server: FastifyInstance) {
       body.self_healing_alert_psa !== undefined ? (body.self_healing_alert_psa ? 1 : 0) : 1,
       Number(body.psa_flap_grace_minutes ?? 15),
       Number(body.auto_patch_cve_min_cvss ?? 8.0),
+      String(body.patch_ring || 'production'),
+      Number(body.patch_delay_days ?? 0),
+      postDefenderVal !== undefined ? (postDefenderVal ? 1 : 0) : 1,
+      postBitlockerVal !== undefined ? (postBitlockerVal ? 1 : 0) : 0,
+      body.backup_policy_id || null,
+      normalizePolicyJsonField(body.os_patch_approval, body.os_patch_approval_json, '{}'),
+      normalizePolicyJsonField(body.third_party_patch_approval, body.third_party_patch_approval_json, '{}'),
+      normalizePolicyJsonField(body.required_software, body.required_software_json, '[]'),
+      normalizePolicyJsonField(body.defender_policy, body.defender_policy_json, '{}'),
       String(body.tray_brand_name || ''),
       String(body.tray_icon_url || ''),
       String(body.tray_theme_mode || ''),
@@ -3946,6 +4191,25 @@ export async function registerApiRoutes(server: FastifyInstance) {
     if (normalizedBannerConfigJson !== undefined) {
       body.banner_config_json = normalizedBannerConfigJson;
     }
+    if (body.consent_skip_roles !== undefined && body.consent_skip_roles_json === undefined) {
+      body.consent_skip_roles_json = JSON.stringify(
+        Array.isArray(body.consent_skip_roles)
+          ? body.consent_skip_roles.map((r: any) => String(r || '').trim()).filter(Boolean)
+          : safeJsonParse<string[]>(String(body.consent_skip_roles || '[]'), ['Server', 'Domain Controller'])
+      );
+    }
+    if (body.os_patch_approval !== undefined && body.os_patch_approval_json === undefined) {
+      body.os_patch_approval_json = JSON.stringify(body.os_patch_approval);
+    }
+    if (body.third_party_patch_approval !== undefined && body.third_party_patch_approval_json === undefined) {
+      body.third_party_patch_approval_json = JSON.stringify(body.third_party_patch_approval);
+    }
+    if (body.required_software !== undefined && body.required_software_json === undefined) {
+      body.required_software_json = JSON.stringify(body.required_software);
+    }
+    if (body.defender_policy !== undefined && body.defender_policy_json === undefined) {
+      body.defender_policy_json = JSON.stringify(body.defender_policy);
+    }
     for (const col of OVERRIDABLE_POLICY_COLUMNS) {
       if (body[col] !== undefined && body[col] !== existing[col]) {
         prevOverrides.add(col);
@@ -3970,6 +4234,14 @@ export async function registerApiRoutes(server: FastifyInstance) {
         body.require_remote_consent !== undefined ? (body.require_remote_consent ? 1 : 0) : existing.require_remote_consent,
       consent_timeout_sec: body.consent_timeout_sec ?? existing.consent_timeout_sec,
       consent_timeout_action: normalizeConsentTimeoutAction(body.consent_timeout_action ?? existing.consent_timeout_action),
+      consent_skip_when_locked:
+        body.consent_skip_when_locked !== undefined
+          ? (body.consent_skip_when_locked ? 1 : 0)
+          : existing.consent_skip_when_locked ?? 1,
+      consent_skip_roles_json:
+        body.consent_skip_roles_json !== undefined
+          ? String(body.consent_skip_roles_json)
+          : existing.consent_skip_roles_json ?? '["Server","Domain Controller"]',
       auto_lock_on_disconnect:
         body.auto_lock_on_disconnect !== undefined ? (body.auto_lock_on_disconnect ? 1 : 0) : existing.auto_lock_on_disconnect,
       patch_schedule: body.patch_schedule ?? existing.patch_schedule,
@@ -4049,6 +4321,22 @@ export async function registerApiRoutes(server: FastifyInstance) {
         body.auto_patch_cve_min_cvss !== undefined
           ? Number(body.auto_patch_cve_min_cvss)
           : existing.auto_patch_cve_min_cvss ?? 8.0,
+      os_patch_approval_json:
+        body.os_patch_approval_json !== undefined
+          ? String(body.os_patch_approval_json)
+          : existing.os_patch_approval_json ?? '{}',
+      third_party_patch_approval_json:
+        body.third_party_patch_approval_json !== undefined
+          ? String(body.third_party_patch_approval_json)
+          : existing.third_party_patch_approval_json ?? '{}',
+      required_software_json:
+        body.required_software_json !== undefined
+          ? String(body.required_software_json)
+          : existing.required_software_json ?? '[]',
+      defender_policy_json:
+        body.defender_policy_json !== undefined
+          ? String(body.defender_policy_json)
+          : existing.defender_policy_json ?? '{}',
       overrides_json: JSON.stringify(mergedOverrides),
       alert_rules_json:
         body.alert_rules !== undefined
@@ -4062,6 +4350,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       UPDATE policies SET
         name = ?, tier = ?, target_id = ?, telemetry_interval_sec = ?,
         require_remote_consent = ?, consent_timeout_sec = ?, consent_timeout_action = ?,
+        consent_skip_when_locked = ?, consent_skip_roles_json = ?,
         auto_lock_on_disconnect = ?, patch_schedule = ?, patch_reboot_enforcement = ?,
         self_healing_enabled = ?, max_snooze_hours = ?, force_reboot_after_snooze = ?,
         final_countdown_sec = ?, laps_enabled = ?, laps_auto_create_account = ?,
@@ -4075,6 +4364,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
         telemetry_history_retention_days = ?, hardware_audit_enabled = ?,
         network_drift_detection_enabled = ?, self_healing_max_hourly_runs = ?,
         self_healing_alert_psa = ?, psa_flap_grace_minutes = ?, auto_patch_cve_min_cvss = ?,
+        os_patch_approval_json = ?, third_party_patch_approval_json = ?,
+        required_software_json = ?, defender_policy_json = ?,
         overrides_json = ?, alert_rules_json = ?
       WHERE id = ?
     `).run(
@@ -4085,6 +4376,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
       updated.require_remote_consent,
       updated.consent_timeout_sec,
       updated.consent_timeout_action,
+      updated.consent_skip_when_locked,
+      updated.consent_skip_roles_json,
       updated.auto_lock_on_disconnect,
       updated.patch_schedule,
       updated.patch_reboot_enforcement,
@@ -4118,6 +4411,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
       updated.self_healing_alert_psa,
       updated.psa_flap_grace_minutes,
       updated.auto_patch_cve_min_cvss,
+      updated.os_patch_approval_json,
+      updated.third_party_patch_approval_json,
+      updated.required_software_json,
+      updated.defender_policy_json,
       updated.overrides_json,
       updated.alert_rules_json,
       id
@@ -4289,6 +4586,13 @@ export async function registerApiRoutes(server: FastifyInstance) {
     if (allowedTenants !== null && allowedTenants.length === 0) {
       return [];
     }
+    const query = (request.query || {}) as { limit?: string; offset?: string };
+    const hasPagination = query.limit !== undefined || query.offset !== undefined;
+    const parsedLimit = hasPagination
+      ? Math.min(2000, Math.max(1, parseInt(String(query.limit || '500'), 10) || 500))
+      : null;
+    const parsedOffset = hasPagination ? Math.max(0, parseInt(String(query.offset || '0'), 10) || 0) : 0;
+    const limitClause = parsedLimit !== null ? ' LIMIT ? OFFSET ?' : '';
     const rows = (allowedTenants !== null
       ? db
           .prepare(`
@@ -4296,19 +4600,39 @@ export async function registerApiRoutes(server: FastifyInstance) {
             FROM patches p
             JOIN devices d ON p.device_id = d.id
             WHERE d.tenant_id IN (${allowedTenants.map(() => '?').join(',')})
-            ORDER BY p.release_date DESC
+            ORDER BY p.release_date DESC${limitClause}
           `)
-          .all(...allowedTenants)
+          .all(...(parsedLimit !== null ? [...allowedTenants, parsedLimit, parsedOffset] : allowedTenants))
       : db
           .prepare(`
             SELECT p.*, d.hostname, d.tenant_id
             FROM patches p
             JOIN devices d ON p.device_id = d.id
-            ORDER BY p.release_date DESC
+            ORDER BY p.release_date DESC${limitClause}
           `)
-          .all()) as any[];
+          .all(...(parsedLimit !== null ? [parsedLimit, parsedOffset] : []))) as any[];
     return rows.filter((r) => canUserAccessTenant(user, r.tenant_id));
   });
+
+  const dispatchPatchInstallToEndpoint = async (patch: { id: string; device_id?: string | null; kb_id?: string | null; os_type?: string | null }) => {
+    if (!patch.device_id) return null;
+    const safeKb = String(patch.kb_id || '').replace(/[^a-zA-Z0-9._+-]/g, '');
+    const cmd =
+      patch.os_type === 'windows'
+        ? `if (Get-Command Install-WindowsUpdate -ErrorAction SilentlyContinue) { Install-WindowsUpdate -KBArticleID '${safeKb}' -AcceptAll -IgnoreReboot } else { UsoClient StartInstall }`
+        : patch.os_type === 'macos'
+          ? `softwareupdate -i '${safeKb}'`
+          : `if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y '${safeKb}'; elif command -v dnf >/dev/null 2>&1; then dnf update -y '${safeKb}'; elif command -v yum >/dev/null 2>&1; then yum update -y '${safeKb}'; elif command -v pacman >/dev/null 2>&1; then pacman -S --noconfirm '${safeKb}'; else echo 'No supported package manager found for update install' >&2; exit 127; fi`;
+    const liveResult = await meshBridge.executeCommandOnNode(patch.device_id, cmd, {
+      runAs: 'system',
+      shell: patch.os_type === 'windows' ? 'powershell' : 'bash',
+      timeoutMs: 20_000
+    });
+    if (liveResult.live && liveResult.exitCode === 0) {
+      db.prepare("UPDATE patches SET status = 'Installed' WHERE id = ?").run(patch.id);
+    }
+    return liveResult;
+  };
 
   server.post('/api/patches/:id/approve', async (request, reply) => {
     const { id } = request.params as { id: string };
@@ -4328,24 +4652,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     }
 
     db.prepare("UPDATE patches SET status = 'Approved' WHERE id = ?").run(id);
-    let liveResult: any = null;
-    if (patch.device_id) {
-      const safeKb = String(patch.kb_id || '').replace(/[^a-zA-Z0-9._+-]/g, '');
-      const cmd =
-        patch.os_type === 'windows'
-          ? `if (Get-Command Install-WindowsUpdate -ErrorAction SilentlyContinue) { Install-WindowsUpdate -KBArticleID '${safeKb}' -AcceptAll -IgnoreReboot } else { UsoClient StartInstall }`
-          : patch.os_type === 'macos'
-            ? `softwareupdate -i '${safeKb}'`
-            : `DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y '${safeKb}' 2>/dev/null || dnf update -y '${safeKb}' 2>/dev/null || true`;
-      liveResult = await meshBridge.executeCommandOnNode(patch.device_id, cmd, {
-        runAs: 'system',
-        shell: patch.os_type === 'windows' ? 'powershell' : 'bash',
-        timeoutMs: 20_000
-      });
-      if (liveResult.live && liveResult.exitCode === 0) {
-        db.prepare("UPDATE patches SET status = 'Installed' WHERE id = ?").run(id);
-      }
-    }
+    const liveResult = await dispatchPatchInstallToEndpoint(patch);
     return { success: true, liveDispatched: Boolean(liveResult?.live) };
   });
 
@@ -4357,16 +4664,19 @@ export async function registerApiRoutes(server: FastifyInstance) {
     );
     const stmt = db.prepare("UPDATE patches SET status = 'Approved' WHERE id = ?");
     let approvedCount = 0;
+    let dispatchedCount = 0;
     for (const pid of ids) {
       const p = db
-        .prepare('SELECT p.kb_id, d.tenant_id FROM patches p JOIN devices d ON p.device_id = d.id WHERE p.id = ?')
-        .get(pid) as { kb_id?: string; tenant_id?: string } | undefined;
+        .prepare('SELECT p.id, p.device_id, p.kb_id, d.tenant_id, d.os_type FROM patches p JOIN devices d ON p.device_id = d.id WHERE p.id = ?')
+        .get(pid) as { id: string; device_id: string; kb_id?: string; tenant_id?: string; os_type?: string } | undefined;
       if (!p || !canUserAccessTenant(request.auth?.user, p.tenant_id)) continue;
       if (p.kb_id && blockedSet.has(p.kb_id.toUpperCase())) continue;
       stmt.run(pid);
       approvedCount++;
+      const dispatchRes = await dispatchPatchInstallToEndpoint(p);
+      if (dispatchRes?.live) dispatchedCount++;
     }
-    return { success: true, approvedCount };
+    return { success: true, approvedCount, dispatchedCount };
   });
 
   server.post('/api/patches/scan', async (request) => {
@@ -4398,8 +4708,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
           d.os_type === 'windows'
             ? `$s = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search("IsInstalled=0"); foreach ($u in $s.Updates) { $kb = if ($u.KBArticleIDs.Count -gt 0) { "KB" + $u.KBArticleIDs.Item(0) } else { "WU-" + $u.Identity.UpdateID.Substring(0,6) }; Write-Output "$kb|$($u.Title)|$($u.MsrcSeverity)" }`
             : d.os_type === 'macos'
-              ? `softwareupdate -l 2>/dev/null | grep -E '^\\* Label:' | sed 's/* Label: //'`
-              : `apt list --upgradable 2>/dev/null | tail -n +2 | head -n 25`;
+              ? `softwareupdate -l 2>&1`
+              : `if command -v apt >/dev/null 2>&1; then apt list --upgradable 2>/dev/null | tail -n +2 | head -n 40 | awk '{print "APT|" $0}'; elif command -v dnf >/dev/null 2>&1; then dnf check-update -q 2>/dev/null | head -n 40 | awk 'NF>=2{print "RPM|" $0}'; elif command -v yum >/dev/null 2>&1; then yum check-update -q 2>/dev/null | head -n 40 | awk 'NF>=2{print "RPM|" $0}'; elif command -v pacman >/dev/null 2>&1; then pacman -Qu 2>/dev/null | head -n 40 | awk '{print "PAC|" $0}'; fi`;
 
         const res = await meshBridge.executeCommandOnNode(d.id, scanCmd, {
           runAs: 'system',
@@ -4409,55 +4719,75 @@ export async function registerApiRoutes(server: FastifyInstance) {
         if (res.live) {
           dispatchedProbes++;
           const lines = res.output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+          const upsertDiscoveredPatch = (kbId: string, title: string, category: string, severity: string, cvss: number) => {
+            if (!kbId) return;
+            const existing = db.prepare('SELECT id FROM patches WHERE device_id = ? AND kb_id = ? LIMIT 1').get(d.id, kbId);
+            if (!existing) {
+              const status = blockedSet.has(kbId.toUpperCase()) ? 'Blocked' : 'Pending';
+              db.prepare(`
+                INSERT INTO patches (id, device_id, kb_id, title, category, severity, cvss_score, status, release_date)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, date('now'))
+              `).run(`pat-${crypto.randomUUID().slice(0, 8)}`, d.id, kbId, title, category, severity, cvss, status);
+              discoveredCount++;
+            }
+          };
+
+          if (d.os_type === 'macos') {
+            for (let idx = 0; idx < lines.length; idx++) {
+              const line = lines[idx];
+              if (line.startsWith('* Label:')) {
+                const label = line.slice('* Label:'.length).trim();
+                const nextLine = lines[idx + 1] || '';
+                const rec = /Recommended:\s*YES/i.test(nextLine);
+                upsertDiscoveredPatch(label, label, 'macOS Software Update', rec ? 'Important' : 'Moderate', rec ? 7.5 : 4.5);
+              } else if (line.startsWith('* ') && !line.startsWith('* Label:')) {
+                const pkgLabel = line.slice(2).trim();
+                if (pkgLabel && !/^no new software/i.test(pkgLabel)) {
+                  upsertDiscoveredPatch(pkgLabel, pkgLabel, 'macOS Software Update', 'Important', 7.2);
+                }
+              }
+            }
+            continue;
+          }
+
           for (const line of lines) {
-            if (d.os_type === 'linux' && line.includes('/')) {
-              // e.g. openssl/jammy-security 3.0.2-0ubuntu1.15 amd64 [upgradable from: ...]
-              const pkgName = line.split('/')[0].trim();
-              const verPart = line.split(/\s+/)[1] || 'latest';
-              const isSec = line.toLowerCase().includes('security');
-              if (!pkgName || pkgName === 'Listing...') continue;
-              const existing = db
-                .prepare('SELECT id FROM patches WHERE device_id = ? AND kb_id = ? LIMIT 1')
-                .get(d.id, pkgName);
-              if (!existing) {
-                const status = blockedSet.has(pkgName.toUpperCase()) ? 'Blocked' : 'Pending';
-                db.prepare(`
-                  INSERT INTO patches (id, device_id, kb_id, title, category, severity, cvss_score, status, release_date)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, date('now'))
-                `).run(
-                  `pat-${crypto.randomUUID().slice(0, 8)}`,
-                  d.id,
+            if (d.os_type === 'linux') {
+              if (line.startsWith('APT|') || (!line.startsWith('RPM|') && !line.startsWith('PAC|') && line.includes('/'))) {
+                const raw = line.startsWith('APT|') ? line.slice(4).trim() : line;
+                const pkgName = raw.split('/')[0].trim();
+                const verPart = raw.split(/\s+/)[1] || 'latest';
+                const isSec = raw.toLowerCase().includes('security');
+                if (!pkgName || pkgName === 'Listing...') continue;
+                upsertDiscoveredPatch(
                   pkgName,
                   `${pkgName} -> ${verPart}`,
                   isSec ? 'Security Update' : 'Package Upgrade',
                   isSec ? 'Important' : 'Moderate',
-                  isSec ? 7.5 : 4.2,
-                  status
+                  isSec ? 7.5 : 4.2
                 );
-                discoveredCount++;
+              } else if (line.startsWith('RPM|')) {
+                const parts = line.slice(4).trim().split(/\s+/);
+                const pkgName = (parts[0] || '').replace(/\.[^.]+$/, '');
+                const verPart = parts[1] || 'latest';
+                if (!pkgName || pkgName.startsWith('Obsoleting')) continue;
+                upsertDiscoveredPatch(pkgName, `${pkgName} -> ${verPart}`, 'RPM Package Upgrade', 'Moderate', 5.0);
+              } else if (line.startsWith('PAC|')) {
+                const parts = line.slice(4).trim().split(/\s+/);
+                const pkgName = parts[0] || '';
+                const verPart = parts[parts.length - 1] || 'latest';
+                if (!pkgName) continue;
+                upsertDiscoveredPatch(pkgName, `${pkgName} -> ${verPart}`, 'Package Upgrade', 'Moderate', 5.0);
               }
             } else if (d.os_type === 'windows' && line.includes('|')) {
               const [kb, title, sev] = line.split('|');
               if (!kb || !title) continue;
-              const existing = db
-                .prepare('SELECT id FROM patches WHERE device_id = ? AND kb_id = ? LIMIT 1')
-                .get(d.id, kb.trim());
-              if (!existing) {
-                const status = blockedSet.has(kb.trim().toUpperCase()) ? 'Blocked' : 'Pending';
-                db.prepare(`
-                  INSERT INTO patches (id, device_id, kb_id, title, category, severity, cvss_score, status, release_date)
-                  VALUES (?, ?, ?, ?, 'Security Update', ?, ?, ?, date('now'))
-                `).run(
-                  `pat-${crypto.randomUUID().slice(0, 8)}`,
-                  d.id,
-                  kb.trim(),
-                  title.trim(),
-                  sev?.trim() || 'Important',
-                  sev?.trim() === 'Critical' ? 9.1 : 7.2,
-                  status
-                );
-                discoveredCount++;
-              }
+              upsertDiscoveredPatch(
+                kb.trim(),
+                title.trim(),
+                'Security Update',
+                sev?.trim() || 'Important',
+                sev?.trim() === 'Critical' ? 9.1 : 7.2
+              );
             }
           }
         }
@@ -4499,15 +4829,26 @@ export async function registerApiRoutes(server: FastifyInstance) {
     }
 
     const safeKb = String(patch.kb_id || '').replace(/^KB/i, '').replace(/[^a-zA-Z0-9._+-]/g, '');
+    const safeLinuxPkg = String(patch.kb_id || '').replace(/[^a-zA-Z0-9._+-]/g, '');
     const rollbackCmd =
       patch.os_type === 'windows'
         ? `wusa.exe /uninstall /kb:${safeKb} /quiet /norestart`
-        : `dnf history undo last -y 2>/dev/null || echo 'Package rollback logged'`;
-    await meshBridge.executeCommandOnNode(patch.device_id, rollbackCmd, {
+        : patch.os_type === 'macos'
+          ? `echo "macOS system updates require APFS Time Machine / ASR snapshot rollback." >&2; exit 2`
+          : `if command -v dnf >/dev/null 2>&1; then dnf history undo last -y; elif command -v yum >/dev/null 2>&1; then yum history undo last -y; elif command -v apt-get >/dev/null 2>&1; then apt-get install -y --allow-downgrades '${safeLinuxPkg}'; elif command -v pacman >/dev/null 2>&1; then echo "Arch Linux requires cached package file or snapshot rollback for ${safeLinuxPkg}." >&2; exit 2; else echo "No supported package manager found." >&2; exit 127; fi`;
+    const execRes = await meshBridge.executeCommandOnNode(patch.device_id, rollbackCmd, {
       runAs: 'system',
       shell: patch.os_type === 'windows' ? 'powershell' : 'bash',
       timeoutMs: 15_000
     });
+
+    if (execRes.live && execRes.exitCode !== 0) {
+      return reply.status(502).send({
+        success: false,
+        exitCode: execRes.exitCode,
+        error: execRes.output || `Rollback failed for ${patch.kb_id || id} (exit ${execRes.exitCode}).`
+      });
+    }
 
     db.prepare("UPDATE patches SET status = 'Rollback Pending' WHERE id = ?").run(id);
     db.prepare(`
@@ -4520,7 +4861,13 @@ export async function registerApiRoutes(server: FastifyInstance) {
       `Triggered rollback/uninstall for ${patch.kb_id} (${patch.title})`
     );
 
-    return { success: true, message: `Rollback job queued for ${patch.kb_id || id}` };
+    return {
+      success: true,
+      liveDispatched: Boolean(execRes.live),
+      message: execRes.live
+        ? `Rollback executed on ${patch.hostname} for ${patch.kb_id || id}.`
+        : `Rollback job queued for ${patch.kb_id || id}`
+    };
   });
 
   // ============================================================================
@@ -4617,7 +4964,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     }
     if (body.required_role !== undefined && !isSuperAdminRole(user?.role)) {
       if (String(body.required_role).trim().toLowerCase() !== 'technician') {
-        return reply.status(403).send({ error: 'Only MSP Super Admins can set script required_role.' });
+        return reply.status(403).send({ error: 'Only Super Administrators can set the required role for scripts.' });
       }
     }
 
@@ -4686,7 +5033,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       String(body.required_role).trim().toLowerCase() !== String(existing.required_role || 'technician').toLowerCase() &&
       !isSuperAdminRole(user?.role)
     ) {
-      return reply.status(403).send({ error: 'Only MSP Super Admins may change script required_role.' });
+      return reply.status(403).send({ error: 'Only Super Administrators can change the required role for scripts.' });
     }
 
     const nextTenantId =
@@ -4802,7 +5149,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     }
     if (!canUserRunScriptRole(user?.role || '', script.required_role)) {
       return reply.status(403).send({
-        error: `Forbidden: Script "${script.name}" requires role '${script.required_role}'.`
+        error: `Forbidden: Script "${script.name}" requires elevated administrator permissions.`
       });
     }
     if (script.tenant_id && script.tenant_id !== 'all' && !canUserAccessTenant(user, script.tenant_id)) {
@@ -4839,7 +5186,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       targetDeviceIds = Array.from(new Set([...targetDeviceIds, ...matched.map((m) => m.id)]));
     }
     if (targetDeviceIds.length === 0) {
-      return reply.status(400).send({ error: 'At least one target deviceId or smartGroupId is required.' });
+      return reply.status(400).send({ error: 'Select at least one target device or group.' });
     }
 
     const runAs: 'system' | 'user' = body.runAs === 'user' ? 'user' : 'system';
@@ -4880,13 +5227,45 @@ export async function registerApiRoutes(server: FastifyInstance) {
               : 'powershell';
 
       // Bind parameters strictly via VITRINE_PARAM_* environment variables (NEVER string-substitute raw user text into code!)
-      const envVars = buildSafeScriptEnvParams(script.parameters_schema_json, {
+      const rawEnvVars = buildSafeScriptEnvParams(script.parameters_schema_json, {
         ...runtimeParams,
         HOSTNAME: dev.hostname,
         IP_ADDRESS: dev.ip_address,
         DEVICE_ID: dev.id,
         TENANT_ID: dev.tenant_id
       });
+      const customFieldRows = db
+        .prepare(`
+          SELECT d.key, d.field_type, v.value
+          FROM custom_field_definitions d
+          JOIN custom_field_values v ON d.id = v.field_id
+          WHERE v.entity_id = ? AND d.field_type != 'secret' AND (d.tenant_id IS NULL OR d.tenant_id = ?)
+        `)
+        .all(dev.id, dev.tenant_id) as Array<{ key: string; value?: string | null }>;
+      const customFieldsMap: Record<string, string> = {};
+      for (const cf of customFieldRows) {
+        if (cf.key) customFieldsMap[cf.key] = String(cf.value ?? '');
+      }
+      const envVars = resolveVitrineScriptEnvTokens(rawEnvVars, {
+        id: dev.id,
+        hostname: dev.hostname,
+        tenant_id: dev.tenant_id,
+        customFields: customFieldsMap
+      });
+      const secretParamKeys = new Set<string>();
+      for (const def of safeJsonParse<Array<{ name?: string; type?: string }>>(script.parameters_schema_json, [])) {
+        if (def?.name && (def.type === 'secret' || /pass|secret|token|key|pwd/i.test(def.name))) {
+          secretParamKeys.add(def.name.toLowerCase());
+        }
+      }
+      const redactedRuntimeParams: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(runtimeParams)) {
+        if (secretParamKeys.has(pk.toLowerCase()) || /pass|secret|token|key|pwd/i.test(pk)) {
+          redactedRuntimeParams[pk] = pv ? '••••••••' : '';
+        } else {
+          redactedRuntimeParams[pk] = pv;
+        }
+      }
       const safeRenderedCode = String(script.code || '');
 
       let bridgeCommand = safeRenderedCode;
@@ -4967,7 +5346,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
         dev.id,
         dev.hostname,
         runAs,
-        JSON.stringify(runtimeParams),
+        JSON.stringify(redactedRuntimeParams),
         statusLabel,
         execRes.live ? (execRes.exitCode ?? 0) : -1,
         execRes.output,
@@ -5024,6 +5403,15 @@ export async function registerApiRoutes(server: FastifyInstance) {
     return rows.filter((r) => (r.tenant_id ? canUserAccessTenant(user, r.tenant_id) : isGlobalUser));
   });
 
+  const normalizeSelfHealingConditionType = (raw?: string | null): string => {
+    const val = String(raw || 'service_stopped').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    if (val.includes('service')) return 'service_stopped';
+    if (val.includes('disk')) return 'disk_space_low';
+    if (val.includes('cpu')) return 'cpu_high';
+    if (val.includes('ram') || val.includes('mem')) return 'ram_high';
+    return val || 'service_stopped';
+  };
+
   server.post('/api/self-healing', async (request, reply) => {
     const user = request.auth?.user;
     const body = (request.body || {}) as {
@@ -5032,6 +5420,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
       condition_value?: string;
       remediation_script_id?: string;
       cooldown_min?: number;
+      max_retries?: number;
+      verify_after_sec?: number;
       alert_on_failure?: boolean;
       tenant_id?: string | null;
     };
@@ -5052,16 +5442,20 @@ export async function registerApiRoutes(server: FastifyInstance) {
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
     }
     const id = `mon-${crypto.randomUUID().slice(0, 8)}`;
+    const maxRetries = Math.max(1, Math.min(5, Number(body.max_retries ?? 2) || 2));
+    const verifyAfterSec = Math.max(2, Math.min(60, Number(body.verify_after_sec ?? 15) || 15));
     db.prepare(`
-      INSERT INTO self_healing_monitors (id, name, condition_type, condition_value, remediation_script_id, cooldown_min, alert_on_failure, tenant_id, enabled)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+      INSERT INTO self_healing_monitors (id, name, condition_type, condition_value, remediation_script_id, cooldown_min, max_retries, verify_after_sec, alert_on_failure, tenant_id, enabled)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
     `).run(
       id,
       body.name.trim(),
-      body.condition_type || 'service_stopped',
+      normalizeSelfHealingConditionType(body.condition_type),
       body.condition_value || 'Spooler',
       scriptId,
       Math.max(1, Number(body.cooldown_min || 15)),
+      maxRetries,
+      verifyAfterSec,
       body.alert_on_failure !== false ? 1 : 0,
       targetTenantId
     );
@@ -5084,6 +5478,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const body = (request.body || {}) as {
       enabled?: boolean | number;
       cooldown_min?: number;
+      max_retries?: number;
+      verify_after_sec?: number;
+      condition_type?: string;
+      condition_value?: string;
+      alert_on_failure?: boolean;
       name?: string;
       remediation_script_id?: string;
       tenant_id?: string | null;
@@ -5114,6 +5513,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
       UPDATE self_healing_monitors SET
         enabled = COALESCE(?, enabled),
         cooldown_min = COALESCE(?, cooldown_min),
+        max_retries = COALESCE(?, max_retries),
+        verify_after_sec = COALESCE(?, verify_after_sec),
+        condition_type = COALESCE(?, condition_type),
+        condition_value = COALESCE(?, condition_value),
+        alert_on_failure = COALESCE(?, alert_on_failure),
         name = COALESCE(?, name),
         remediation_script_id = COALESCE(?, remediation_script_id),
         tenant_id = ?
@@ -5121,6 +5525,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
     `).run(
       body.enabled !== undefined ? (body.enabled ? 1 : 0) : null,
       body.cooldown_min != null ? Math.max(1, Number(body.cooldown_min)) : null,
+      body.max_retries != null ? Math.max(1, Math.min(5, Number(body.max_retries) || 2)) : null,
+      body.verify_after_sec != null ? Math.max(2, Math.min(60, Number(body.verify_after_sec) || 15)) : null,
+      body.condition_type !== undefined ? normalizeSelfHealingConditionType(body.condition_type) : null,
+      body.condition_value ?? null,
+      body.alert_on_failure !== undefined ? (body.alert_on_failure ? 1 : 0) : null,
       body.name ?? null,
       body.remediation_script_id ?? null,
       nextTenantId,
@@ -5238,10 +5647,23 @@ export async function registerApiRoutes(server: FastifyInstance) {
           let runOutput = matchedReason;
           let remediationOk = serviceRestartOk;
           if (scriptRow?.code) {
-            const execRes = await meshBridge.executeCommandOnNode(dev.id, scriptRow.code, {
+            let runCmd = String(scriptRow.code);
+            let runShell: 'powershell' | 'bash' | 'batch' =
+              scriptRow.language === 'bash' ? 'bash' : scriptRow.language === 'batch' || scriptRow.language === 'cmd' ? 'batch' : dev.os_type === 'windows' ? 'powershell' : 'bash';
+            if (scriptRow.language === 'python') {
+              const b64Py = Buffer.from(runCmd, 'utf8').toString('base64');
+              if (dev.os_type === 'windows') {
+                runShell = 'powershell';
+                runCmd = `$pyCode = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64Py}')); if (Get-Command py -ErrorAction SilentlyContinue) { $pyCode | py -3 - } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { $pyCode | python3 - } else { $pyCode | python - }`;
+              } else {
+                runShell = 'bash';
+                runCmd = `if command -v python3 >/dev/null 2>&1; then printf '%s' '${b64Py}' | (base64 -d 2>/dev/null || base64 -D) | python3 -; else printf '%s' '${b64Py}' | (base64 -d 2>/dev/null || base64 -D) | python -; fi`;
+              }
+            }
+            const execRes = await meshBridge.executeCommandOnNode(dev.id, runCmd, {
               runAs: 'system',
-              shell: scriptRow.language === 'bash' ? 'bash' : 'powershell',
-              timeoutMs: 5000
+              shell: runShell,
+              timeoutMs: 8000
             });
             remediationOk = remediationOk && execRes.exitCode === 0;
             runOutput = `${matchedReason}. Dispatched runbook "${scriptRow.name}": ${execRes.output}`;
@@ -5269,13 +5691,14 @@ export async function registerApiRoutes(server: FastifyInstance) {
           if (policy.selfHealingAlertPsa && (!remediationOk || !mon.alert_on_failure)) {
             const tktNum = `SH-${crypto.randomInt(1000, 9999)}`;
             db.prepare(`
-              INSERT INTO psa_tickets (id, ticket_number, title, client_name, device_id, status, priority)
-              VALUES (?, ?, ?, ?, ?, 'Open', ?)
+              INSERT INTO psa_tickets (id, ticket_number, title, client_name, tenant_id, device_id, status, priority)
+              VALUES (?, ?, ?, ?, ?, ?, 'Open', ?)
             `).run(
               `tkt-sh-${crypto.randomUUID().slice(0, 8)}`,
               tktNum,
               `[Self-Healing ${remStatus}] ${mon.name} on ${dev.hostname}`,
               dev.tenant_name || 'Managed Client',
+              dev.tenant_id || null,
               dev.id,
               remediationOk ? 'Medium' : 'High'
             );
@@ -6178,6 +6601,26 @@ export async function registerApiRoutes(server: FastifyInstance) {
     };
   });
 
+  const validateRelayDeviceTenantAccess = (
+    relayDeviceId: string | null | undefined,
+    expectedTenantId: string | null | undefined,
+    user: any
+  ): { ok: true } | { ok: false; status: number; error: string } => {
+    const cleanId = String(relayDeviceId || '').trim();
+    if (!cleanId) return { ok: true };
+    const relayDev = db.prepare('SELECT id, tenant_id FROM devices WHERE id = ?').get(cleanId) as
+      | { id: string; tenant_id: string }
+      | undefined;
+    if (!relayDev) return { ok: false, status: 404, error: 'Selected relay device not found.' };
+    if (!canUserAccessTenant(user, relayDev.tenant_id)) {
+      return { ok: false, status: 403, error: 'Forbidden: relay device belongs to another client.' };
+    }
+    if (expectedTenantId && relayDev.tenant_id !== expectedTenantId) {
+      return { ok: false, status: 400, error: 'Selected relay device must belong to the same client.' };
+    }
+    return { ok: true };
+  };
+
   const handleSubnetScan = async (request: FastifyRequest, reply: FastifyReply) => {
     const user = request.auth?.user;
     const body = (request.body || {}) as {
@@ -6198,6 +6641,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
     if (!canUserAccessTenant(user, targetTenantId)) {
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
     }
+    const relayAuth = validateRelayDeviceTenantAccess(body.relay_device_id, targetTenantId, user);
+    if (!relayAuth.ok) {
+      return reply.status(relayAuth.status).send({ error: relayAuth.error });
+    }
     let discoveredHosts: any[] = [];
     let scanMeta: { mode?: string; relayHostname?: string | null; failoverUsed?: boolean } = {};
     if (body.subnet) {
@@ -6216,6 +6663,20 @@ export async function registerApiRoutes(server: FastifyInstance) {
           relayHostname: scanRes.relayHostname,
           failoverUsed: scanRes.failoverUsed
         };
+        const existingSubnet = db
+          .prepare('SELECT id FROM topology_subnets WHERE subnet = ? LIMIT 1')
+          .get(body.subnet.trim()) as { id: string } | undefined;
+        const unmanagedCount = discoveredHosts.filter((h: any) => !h.managed && !h.matchedDeviceId).length;
+        const probeHostLabel = scanMeta.relayHostname || body.probeHost || 'Direct Server';
+        if (existingSubnet) {
+          db.prepare(
+            'UPDATE topology_subnets SET probe_host = ?, total_discovered = ?, unmanaged = ?, last_scanned = CURRENT_TIMESTAMP WHERE id = ?'
+          ).run(probeHostLabel, discoveredHosts.length, unmanagedCount, existingSubnet.id);
+        } else {
+          db.prepare(
+            'INSERT INTO topology_subnets (id, subnet, probe_host, total_discovered, unmanaged, last_scanned) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)'
+          ).run(`ts-${crypto.randomUUID().slice(0, 8)}`, body.subnet.trim(), probeHostLabel, discoveredHosts.length, unmanagedCount);
+        }
       } catch (err: any) {
         return reply.status(400).send({ error: err?.message || 'Invalid subnet CIDR' });
       }
@@ -6338,6 +6799,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       redfish_url?: string;
       redfish_username?: string;
       redfish_password?: string;
+      redfish_allow_self_signed?: boolean | number;
     };
 
     if (!body.name?.trim() || !body.ip_address?.trim()) {
@@ -6369,6 +6831,20 @@ export async function registerApiRoutes(server: FastifyInstance) {
         return reply.status(400).send({ error: 'Invalid vendor API endpoint URL.' });
       }
     }
+    if (body.redfish_url && String(body.redfish_url).trim()) {
+      try {
+        const rfUrl = new URL(String(body.redfish_url).trim());
+        if (rfUrl.protocol !== 'http:' && rfUrl.protocol !== 'https:') {
+          return reply.status(400).send({ error: 'Redfish URL must use http:// or https://.' });
+        }
+        const rfCheck = await validateOutboundHostSafety(rfUrl.hostname, { allowLoopback: false, allowPrivateLan: true });
+        if (!rfCheck.safe) {
+          return reply.status(400).send({ error: rfCheck.reason || 'This Redfish URL is not permitted by outbound security policy.' });
+        }
+      } catch {
+        return reply.status(400).send({ error: 'Invalid Redfish management URL.' });
+      }
+    }
 
     const id = `app-${crypto.randomUUID().slice(0, 8)}`;
     const firstTenant = db.prepare('SELECT id FROM tenants ORDER BY created_at ASC LIMIT 1').get() as
@@ -6379,6 +6855,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const tenantId = body.tenant_id || defaultTenant;
     if (!canUserAccessTenant(user, tenantId)) {
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
+    }
+    const relayCheck = validateRelayDeviceTenantAccess(body.relay_device_id, tenantId, user);
+    if (!relayCheck.ok) {
+      return reply.status(relayCheck.status).send({ error: relayCheck.error });
     }
     const siteId = body.site_id || null;
     if (siteId) {
@@ -6427,14 +6907,14 @@ export async function registerApiRoutes(server: FastifyInstance) {
 
     db.prepare(`
       INSERT INTO network_appliances (
-        id, tenant_id, site_id, relay_device_id, redfish_enabled, redfish_url, redfish_username, redfish_password_encrypted,
+        id, tenant_id, site_id, relay_device_id, redfish_enabled, redfish_url, redfish_username, redfish_password_encrypted, redfish_allow_self_signed,
         name, appliance_type, manufacturer, model, vendor_model, ip_address, mac_address,
         snmp_version, snmp_port, snmp_community_encrypted, snmp_v3_username, snmp_v3_auth_proto,
         snmp_v3_auth_key_encrypted, snmp_v3_priv_proto, snmp_v3_priv_key_encrypted,
         integration_protocol, vendor_api_endpoint, vendor_api_token_masked, vendor_api_token_encrypted,
         probe_device_id, probe_hostname, status, uptime_days, latency_ms,
         packet_loss_pct, cpu_pct, memory_pct, metrics_json, alert_summary, last_polled
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0.0, 0, 0.0, 0.0, 0.0, '{}', NULL, CURRENT_TIMESTAMP)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0.0, 0, 0.0, 0.0, 0.0, '{}', NULL, CURRENT_TIMESTAMP)
     `).run(
       id,
       tenantId,
@@ -6444,6 +6924,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       String(body.redfish_url || '').trim(),
       String(body.redfish_username || '').trim(),
       encRedfishPw,
+      body.redfish_allow_self_signed === true || body.redfish_allow_self_signed === 1 ? 1 : 0,
       body.name.trim(),
       body.appliance_type || 'switch',
       manufacturer,
@@ -6451,7 +6932,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       vendorModel,
       body.ip_address.trim(),
       body.mac_address || '00:00:00:00:00:00',
-      body.snmp_version || 'SNMPv3',
+      body.snmp_version || (v3User ? '3' : '2c'),
       Number(body.snmp_port || 161),
       encCommunity,
       v3User,
@@ -6459,7 +6940,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       encV3Auth,
       body.snmp_v3_priv_proto || 'AES',
       encV3Priv,
-      body.integration_protocol || 'generic_snmp_v3',
+      body.integration_protocol || 'generic_snmp_v2c',
       body.vendor_api_endpoint || null,
       encryptedToken ? '••••••••••••' : null,
       encryptedToken,
@@ -6500,6 +6981,12 @@ export async function registerApiRoutes(server: FastifyInstance) {
     if (nextTenantId ? !canUserAccessTenant(user, nextTenantId) : getAllowedTenantIds(user) !== null) {
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
     }
+    if (body.relay_device_id !== undefined && body.relay_device_id) {
+      const relayCheck = validateRelayDeviceTenantAccess(String(body.relay_device_id), nextTenantId, user);
+      if (!relayCheck.ok) {
+        return reply.status(relayCheck.status).send({ error: relayCheck.error });
+      }
+    }
 
     if (body.ip_address !== undefined) {
       const rawTarget = String(body.ip_address || '').trim();
@@ -6525,6 +7012,20 @@ export async function registerApiRoutes(server: FastifyInstance) {
         }
       } catch {
         return reply.status(400).send({ error: 'Invalid vendor API endpoint URL.' });
+      }
+    }
+    if (body.redfish_url && String(body.redfish_url).trim()) {
+      try {
+        const rfUrl = new URL(String(body.redfish_url).trim());
+        if (rfUrl.protocol !== 'http:' && rfUrl.protocol !== 'https:') {
+          return reply.status(400).send({ error: 'Redfish URL must use http:// or https://.' });
+        }
+        const rfCheck = await validateOutboundHostSafety(rfUrl.hostname, { allowLoopback: false, allowPrivateLan: true });
+        if (!rfCheck.safe) {
+          return reply.status(400).send({ error: rfCheck.reason || 'This Redfish URL is not permitted by outbound security policy.' });
+        }
+      } catch {
+        return reply.status(400).send({ error: 'Invalid Redfish management URL.' });
       }
     }
 
@@ -6584,6 +7085,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
         redfish_url = COALESCE(?, redfish_url),
         redfish_username = COALESCE(?, redfish_username),
         redfish_password_encrypted = ?,
+        redfish_allow_self_signed = COALESCE(?, redfish_allow_self_signed),
         name = COALESCE(?, name),
         appliance_type = COALESCE(?, appliance_type),
         manufacturer = ?,
@@ -6612,6 +7114,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       body.redfish_url !== undefined ? String(body.redfish_url || '').trim() : null,
       body.redfish_username !== undefined ? String(body.redfish_username || '').trim() : null,
       nextRedfishPw,
+      body.redfish_allow_self_signed !== undefined ? (body.redfish_allow_self_signed ? 1 : 0) : null,
       body.name ? String(body.name).trim() : null,
       body.appliance_type ?? null,
       nextMfg,
@@ -6782,7 +7285,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
         return reply.status(403).send({ error: 'Forbidden: linked device belongs to another tenant.' });
       }
       if (resolvedTenantId && resolvedTenantId !== linkedDev.tenant_id) {
-        return reply.status(400).send({ error: 'linked_device_id belongs to a different tenant than tenant_id.' });
+        return reply.status(400).send({ error: 'The linked device must belong to the same client.' });
       }
       resolvedTenantId = resolvedTenantId || linkedDev.tenant_id;
     }
@@ -6792,7 +7295,23 @@ export async function registerApiRoutes(server: FastifyInstance) {
         return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
       }
     } else if (!isGlobalUser) {
-      return reply.status(403).send({ error: 'Scoped accounts must provide an accessible tenant_id for hypervisor hosts.' });
+      return reply.status(403).send({ error: 'Select a client for this hypervisor host.' });
+    }
+    const relayCheck = validateRelayDeviceTenantAccess(relayDeviceId, resolvedTenantId, user);
+    if (!relayCheck.ok) {
+      return reply.status(relayCheck.status).send({ error: relayCheck.error });
+    }
+
+    const rawHostTarget = body.ipAddress.trim();
+    let parsedHost = rawHostTarget;
+    try {
+      parsedHost = rawHostTarget.includes('://') ? new URL(rawHostTarget).hostname : rawHostTarget.split(':')[0];
+    } catch {
+      return reply.status(400).send({ error: 'Invalid hypervisor host address.' });
+    }
+    const hostSafety = await validateOutboundHostSafety(parsedHost, { allowLoopback: false, allowPrivateLan: true });
+    if (!hostSafety.safe) {
+      return reply.status(400).send({ error: hostSafety.reason || 'This hypervisor address is not permitted by outbound security policy.' });
     }
 
     const id = `vh-${crypto.randomUUID().slice(0, 6)}`;
@@ -6802,8 +7321,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const encToken = body.apiToken ? encryptVaultSecret(body.apiToken) : null;
 
     const probe = await probeNetworkEndpoint({
-      ipOrHost: body.ipAddress.trim(),
-      apiEndpoint: `https://${body.ipAddress.trim()}:${apiPort}`
+      ipOrHost: rawHostTarget,
+      apiEndpoint: `https://${parsedHost}:${apiPort}`
     });
 
     db.prepare(`
@@ -6817,11 +7336,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
       resolvedTenantId,
       body.name.trim(),
       body.hostType || 'Proxmox VE',
-      body.ipAddress.trim(),
+      rawHostTarget,
       apiPort,
       body.apiUsername || null,
       encToken,
-      body.allowSelfSigned !== false ? 1 : 0,
+      body.allowSelfSigned === true ? 1 : 0,
       body.tlsFingerprintSha256 || null,
       linkedDeviceId,
       relayDeviceId,
@@ -6903,7 +7422,15 @@ export async function registerApiRoutes(server: FastifyInstance) {
     } catch (err: any) {
       return reply.status(502).send({
         success: false,
+        dispatchedLive: false,
         error: err?.message || 'Hypervisor API rejected the VM action.'
+      });
+    }
+    if (!liveResult.dispatchedLive) {
+      return reply.status(502).send({
+        success: false,
+        dispatchedLive: false,
+        error: liveResult.detail || 'Hypervisor control request could not be dispatched live.'
       });
     }
 
@@ -7395,7 +7922,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       : new Date(Date.now() + Math.max(5, Number(body.durationMinutes || 60)) * 60_000).toISOString();
 
     if (new Date(endIso).getTime() <= new Date(startIso).getTime()) {
-      return reply.status(400).send({ error: 'Maintenance end_time must be after start_time.' });
+      return reply.status(400).send({ error: 'Maintenance end time must be after the start time.' });
     }
 
     const id = `mw-${crypto.randomUUID().slice(0, 8)}`;
@@ -7480,7 +8007,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
         : existing.end_time;
 
     if (new Date(endIso).getTime() <= new Date(startIso).getTime()) {
-      return reply.status(400).send({ error: 'Maintenance end_time must be after start_time.' });
+      return reply.status(400).send({ error: 'Maintenance end time must be after the start time.' });
     }
 
     db.prepare(`
@@ -7691,7 +8218,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       mime_type?: string;
     };
     if (!body.device_id) {
-      return reply.status(400).send({ error: 'device_id is required.' });
+      return reply.status(400).send({ error: 'A target device is required.' });
     }
     if (!ensureDeviceTenantAccess(request, reply, body.device_id).allowed) return reply;
 
@@ -7858,60 +8385,34 @@ export async function registerApiRoutes(server: FastifyInstance) {
   });
 
   // ============================================================================
-  // OEM Warranty Lookup (Honest Hardware Manufacturer Derivation)
+  // OEM Warranty Lookup (Vendor API + Manual Override + Honest Unknown Fallback)
   // ============================================================================
   server.get('/api/devices/:id/warranty', async (request, reply) => {
     const { id } = request.params as { id: string };
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
-    return db.prepare('SELECT * FROM oem_warranties WHERE device_id = ?').get(id) || null;
+    return getDeviceWarrantyRecord(id);
   });
 
   server.post('/api/devices/:id/warranty/lookup', async (request, reply) => {
     const { id } = request.params as { id: string };
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
-    const dev = access.device;
+    return await lookupDeviceWarranty(id, getActorUsername(request));
+  });
 
-    const rawMfg = String(dev.manufacturer || '').trim();
-    const biosHint = String(dev.bios_version || '').toLowerCase();
-    let manufacturer = rawMfg;
-    if (!manufacturer) {
-      if (dev.os_type === 'macos') manufacturer = 'Apple Inc.';
-      else if (biosHint.includes('dell')) manufacturer = 'Dell Inc.';
-      else if (biosHint.includes('lenovo')) manufacturer = 'Lenovo';
-      else if (biosHint.includes('hp') || biosHint.includes('hewlett')) manufacturer = 'HP Inc.';
-      else manufacturer = 'Generic / Custom System';
+  server.put('/api/devices/:id/warranty', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    if (!isTechnicianOrAbove(request.auth?.user.role)) {
+      return reply.status(403).send({ error: 'Technician or Super Admin access is required.' });
     }
-
-    const serial = String(dev.serial_number || '').trim() || 'UNREPORTED';
-    const existing = db.prepare('SELECT * FROM oem_warranties WHERE device_id = ?').get(id) as any;
-
-    if (existing) {
-      db.prepare('UPDATE oem_warranties SET manufacturer = ?, serial_number = ?, last_checked = CURRENT_TIMESTAMP WHERE device_id = ?').run(
-        manufacturer,
-        serial,
-        id
-      );
-    } else {
-      const enrolledDate = dev.created_at ? new Date(dev.created_at) : new Date();
-      const purchaseIso = enrolledDate.toISOString().slice(0, 10);
-      const expIso = new Date(enrolledDate.getTime() + 3 * 365 * 86400_000).toISOString().slice(0, 10);
-      const serviceLevel =
-        serial === 'UNREPORTED' || manufacturer === 'Generic / Custom System'
-          ? 'Manual Verification Needed (No OEM API Key / Serial)'
-          : `${manufacturer} Hardware Support Record`;
-      const status = serial === 'UNREPORTED' ? 'Unknown' : 'Active';
-
-      db.prepare(`
-        INSERT INTO oem_warranties (device_id, serial_number, manufacturer, purchase_date, warranty_expiration, service_level, status, last_checked)
-        VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-      `).run(id, serial, manufacturer, purchaseIso, expIso, serviceLevel, status);
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+    const body = (request.body || {}) as Record<string, any>;
+    try {
+      return updateManualDeviceWarranty(id, getActorUsername(request), body);
+    } catch (err: any) {
+      return reply.status(400).send({ success: false, error: err?.message || 'Failed to update warranty record.' });
     }
-
-    return {
-      success: true,
-      warranty: db.prepare('SELECT * FROM oem_warranties WHERE device_id = ?').get(id)
-    };
   });
 
   // ============================================================================
@@ -8193,14 +8694,13 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const isQueued = execRes.output.startsWith('[Vitrine Companion Queue]') || (!execRes.live && execRes.exitCode === 0);
     const liveSucceeded = Boolean(execRes.live && execRes.exitCode === 0);
 
-    let updatedVersion = soft.version;
+    const updatedVersion = soft.version;
     if (liveSucceeded) {
-      updatedVersion = `${soft.version}-patched`;
       db.prepare(`
         UPDATE software_inventory
-        SET version = ?, cve_count = 0, highest_cvss = 0.0, cve_list_json = '[]'
+        SET cve_count = 0, highest_cvss = 0.0, cve_list_json = '[]'
         WHERE id = ?
-      `).run(updatedVersion, softId);
+      `).run(softId);
     }
 
     db.prepare(`
@@ -8242,7 +8742,12 @@ export async function registerApiRoutes(server: FastifyInstance) {
     if (!access.allowed || !access.device) return reply;
     const dev = access.device;
 
-    const body = (request.body || {}) as { mode?: 'interactive' | 'view_only' | 'ghost' | 'amt_kvm' | 'amt_sol' };
+    const body = (request.body || {}) as {
+      mode?: 'interactive' | 'view_only' | 'ghost' | 'amt_kvm' | 'amt_sol';
+      consentRequestId?: string;
+      adminBypassConsent?: boolean;
+      bypassReason?: string;
+    };
     const mode = body.mode || 'interactive';
     if (
       mode === 'ghost' &&
@@ -8250,7 +8755,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       !hasUserPermission(request.auth?.user, 'remote:unattended')
     ) {
       return reply.status(403).send({
-        error: "Forbidden: missing required permission 'remote:unattended' for Ghost background sessions.",
+        error: "Forbidden: missing required permission 'remote:unattended' for Ghost Sessions.",
         requiredPermission: 'remote:unattended'
       });
     }
@@ -8264,22 +8769,22 @@ export async function registerApiRoutes(server: FastifyInstance) {
           success: false,
           error:
             dev.os_type === 'macos'
-              ? 'Intel AMT / vPro KVM/SOL is not supported on macOS hardware.'
+              ? 'Intel vPro KVM/Serial Console is not supported on macOS hardware.'
               : nonIntel
-                ? `Endpoint CPU (${cpuStr}) does not support Intel vPro / AMT hardware KVM/SOL.`
-                : 'Intel vPro / AMT has not been detected or provisioned on this endpoint.'
+                ? `Endpoint processor (${cpuStr}) does not support Intel vPro hardware management.`
+                : 'Intel vPro has not been detected or provisioned on this endpoint.'
         });
       }
       const amtSessionId = `rsess-amt-${crypto.randomUUID().slice(0, 8)}`;
       const amtWsPath = mode === 'amt_sol' ? `/ws/amt-sol/${id}` : `/ws/amt-kvm/${id}`;
       db.prepare(`
         INSERT INTO audit_logs (id, username, device_id, action, details)
-        VALUES (?, ?, ?, 'Intel AMT Out-of-Band Session Initiated', ?)
+        VALUES (?, ?, ?, 'Intel vPro Out-of-Band Session Initiated', ?)
       `).run(
         `aud-amt-${crypto.randomUUID()}`,
         getActorUsername(request),
         id,
-        `Opened ${mode} Intel AMT session (${amtSessionId}) for ${dev.hostname}`
+        `Opened ${mode === 'amt_sol' ? 'Intel vPro Serial Console' : 'Intel vPro KVM'} session (${amtSessionId}) for ${dev.hostname}`
       );
       return {
         success: true,
@@ -8291,7 +8796,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
         transport: mode,
         nativeWssConnected: false,
         mediaWsPath: amtWsPath,
-        displayDriver: mode === 'amt_sol' ? 'Intel AMT Serial-Over-LAN (SOL)' : 'Intel AMT Silicon KVMR (RFB)',
+        displayDriver: mode === 'amt_sol' ? 'Intel vPro Serial Console' : 'Intel vPro Hardware KVM',
         meshRelayUrl: null,
         serverUrl: null,
         meshRelayError: null,
@@ -8303,19 +8808,43 @@ export async function registerApiRoutes(server: FastifyInstance) {
       };
     }
 
-    let policyConsentRequired = false;
-    try {
-      const policy = resolveEffectiveDevicePolicy(id);
-      policyConsentRequired = Boolean(policy?.requireRemoteConsent);
-    } catch {}
-    const roleLower = String(dev.device_role || '').toLowerCase();
-    const isUnattended =
-      dev.status === 'isolated' ||
-      roleLower.includes('server') ||
-      roleLower.includes('controller') ||
-      roleLower.includes('hypervisor') ||
-      mode === 'ghost';
-    const requireConsent = policyConsentRequired && !isUnattended;
+    const consentMode: 'screen' | 'ghost' = mode === 'ghost' ? 'ghost' : 'screen';
+    const consentPolicy = resolveDeviceRemoteConsentPolicy(id, consentMode);
+    let requireConsent = consentPolicy.required;
+
+    if (requireConsent) {
+      if (body.adminBypassConsent === true) {
+        if (!isSuperAdminRole(request.auth?.user.role) && !hasUserPermission(request.auth?.user, 'remote:unattended')) {
+          return reply.status(403).send({
+            success: false,
+            error: "Forbidden: missing required permission 'remote:unattended' to bypass remote consent.",
+            requiredPermission: 'remote:unattended'
+          });
+        }
+        requireConsent = false;
+        const reason = String(body.bypassReason || 'Unattended administrative override').trim().slice(0, 240);
+        db.prepare(`
+          INSERT INTO audit_logs (id, username, device_id, action, details)
+          VALUES (?, ?, ?, 'Remote Consent Bypassed', ?)
+        `).run(
+          `aud-cbyp-${crypto.randomUUID()}`,
+          getActorUsername(request),
+          id,
+          `Operator '${getActorUsername(request)}' bypassed interactive consent on ${dev.hostname}: ${reason}`
+        );
+      } else {
+        const consentCheck = verifyApprovedConsentForMediaStart(id, consentMode, body.consentRequestId);
+        if (!consentCheck.allowed) {
+          return reply.status(403).send({
+            success: false,
+            consentRequired: true,
+            timeoutSec: consentPolicy.timeoutSec,
+            timeoutAction: consentPolicy.timeoutAction,
+            error: consentCheck.error || 'User consent is required before starting this remote session.'
+          });
+        }
+      }
+    }
 
     const nativeWssConnected = agentSocketHub.isConnected(id);
     if (nativeWssConnected) {
@@ -8331,19 +8860,12 @@ export async function registerApiRoutes(server: FastifyInstance) {
 
       const ghostArchitecture =
         dev.os_type === 'windows'
-          ? 'Native WSS Win32 CreateDesktopW + PrintWindow Composite'
+          ? 'Ghost Session (Windows)'
           : dev.os_type === 'macos'
-            ? 'Native WSS macOS Helper + Background Terminal'
-            : 'Native WSS Xvfb Isolated Display + Ghost App Launcher';
+            ? 'Ghost Session (macOS)'
+            : 'Ghost Session (Linux)';
 
-      const displayDriver =
-        mode === 'ghost'
-          ? ghostArchitecture
-          : dev.os_type === 'windows'
-            ? 'Native WSS Win32 GDI/Desktop Capture'
-            : dev.os_type === 'macos'
-              ? 'Native WSS macOS Screen Capture'
-              : 'Native WSS X11 Desktop Capture';
+      const displayDriver = mode === 'ghost' ? ghostArchitecture : 'Desktop Capture';
 
       db.prepare(`
         INSERT INTO audit_logs (id, username, device_id, action, details)
@@ -8352,7 +8874,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
         `aud-rem-${crypto.randomUUID()}`,
         getActorUsername(request),
         id,
-        `Opened ${mode} native WSS session (${sessionId}) to ${dev.hostname}`
+        `Opened ${mode} session (${sessionId}) to ${dev.hostname}`
       );
 
       return {
@@ -8407,16 +8929,17 @@ export async function registerApiRoutes(server: FastifyInstance) {
 
     const meshRelayUrl = liveSession.url || fallbackUrl;
     const bridgeStatus = meshBridge.getStatus();
-    const meshRelayError =
-      liveSession.error ||
-      (!bridgeStatus.connected ? bridgeStatus.lastError || 'MeshCentral bridge not connected' : null);
+    const isMeshConfigured = Boolean(settings.meshcentral_enabled && validRawMeshUrl);
+    const meshRelayError = isMeshConfigured
+      ? liveSession.error || (!bridgeStatus.connected ? bridgeStatus.lastError || 'Remote relay bridge is currently unavailable.' : null)
+      : null;
 
     const ghostArchitecture =
       dev.os_type === 'windows'
-        ? 'Win32 CreateDesktopW / Background Session Host'
+        ? 'Ghost Session (Windows)'
         : dev.os_type === 'macos'
-          ? 'macOS Background SSH / Terminal Multiplexer'
-          : 'Linux Background PTY / Headless Session';
+          ? 'Ghost Session (macOS)'
+          : 'Ghost Session (Linux)';
 
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
@@ -8520,7 +9043,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
     };
   });
 
-  const executeReachabilityChain = async (dev: any, actorUsername: string) => {
+  const executeReachabilityChain = async (
+    dev: any,
+    actorUsername: string,
+    bootTarget: 'normal' | 'bios_uefi' = 'normal'
+  ) => {
     const subnetPrefix = String(dev.ip_address || '')
       .split('.')
       .slice(0, 3)
@@ -8569,67 +9096,107 @@ export async function registerApiRoutes(server: FastifyInstance) {
         const peerWolCmd =
           peerRelay.os_type === 'windows'
             ? `$mac = '${cleanHexMac}'; $pkt = [byte[]](,0xFF * 6) + (($mac -split '(..)' | Where-Object { $_ }) | ForEach-Object { [Convert]::ToByte($_, 16) }) * 16; $u = New-Object System.Net.Sockets.UdpClient; $u.EnableBroadcast = $true; [void]$u.Send($pkt, $pkt.Length, '255.255.255.255', 9); $u.Close()`
-            : `python3 -c "import socket; d=bytes.fromhex('ff'*6 + '${cleanHexMac}'*16); s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1); s.sendto(d, ('255.255.255.255', 9)); s.close()" 2>/dev/null || true`;
+            : `python3 -c "import socket; d=bytes.fromhex('ff'*6 + '${cleanHexMac}'*16); s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1); s.sendto(d, ('255.255.255.255', 9)); s.close()"`;
         void meshBridge.executeCommandOnNode(peerRelay.id, peerWolCmd, { runAs: 'system' });
+      }
+    }
+
+    let amtTierStatus = dev.amt_provisioned ? 'available' : dev.amt_supported ? 'unprovisioned' : 'unsupported';
+    let amtTierDetail = dev.amt_supported
+      ? 'Hardware supports Intel vPro, pending CIRA activation.'
+      : 'Endpoint chipset does not report Intel vPro hardware support.';
+    if (dev.amt_provisioned) {
+      const amtAct = bootTarget === 'bios_uefi' ? 'boot_bios' : 'power_on';
+      const amtRes = await dispatchAmtPowerAction(dev.id, amtAct).catch((e: any) => ({
+        success: false,
+        detail: e?.message || 'Intel vPro power command failed.'
+      }));
+      amtTierStatus = amtRes.success ? 'dispatched' : 'unavailable';
+      amtTierDetail = amtRes.detail || (amtRes.success ? 'Intel vPro power-on command dispatched.' : 'Intel vPro hardware unreachable.');
+    }
+
+    const linkedVm = db
+      .prepare(
+        `SELECT v.host_id, v.vmid, v.name, v.status, h.name as host_name
+         FROM virtualization_vms v
+         JOIN virtualization_hosts h ON v.host_id = h.id
+         WHERE h.tenant_id = ? AND (h.linked_device_id = ? OR LOWER(v.name) = LOWER(?))
+         LIMIT 1`
+      )
+      .get(dev.tenant_id, dev.id, dev.hostname) as
+      | { host_id: string; vmid: number | string; name: string; status?: string; host_name?: string }
+      | undefined;
+    let vmTierStatus =
+      String(dev.manufacturer || '').toLowerCase().includes('qemu') ||
+      String(dev.manufacturer || '').toLowerCase().includes('vmware') ||
+      linkedVm
+        ? 'available'
+        : 'not_applicable';
+    let vmTierDetail = 'No linked hypervisor VM found for this endpoint.';
+    if (linkedVm) {
+      if (dev.status !== 'online') {
+        const vmRes = await dispatchLiveHypervisorVmAction(linkedVm.host_id, linkedVm.vmid, 'start').catch((e: any) => ({
+          dispatchedLive: false,
+          detail: e?.message || 'Hypervisor start command failed.'
+        }));
+        vmTierStatus = vmRes.dispatchedLive ? 'dispatched' : 'unavailable';
+        vmTierDetail = `${linkedVm.host_name || 'Hypervisor'} VM '${linkedVm.name}': ${vmRes.detail}`;
+      } else {
+        vmTierStatus = 'reachable';
+        vmTierDetail = `Linked VM '${linkedVm.name}' on ${linkedVm.host_name || 'hypervisor'} is online.`;
       }
     }
 
     const tiers = [
       {
         tier: 1,
-        name: 'Primary MeshCentral WebSocket Tunnel',
+        name: 'Primary Agent Connection',
         status: dev.status === 'online' ? 'reachable' : 'offline',
         detail:
           dev.status === 'online'
-            ? `Active agent heartbeat over TLS relay (${dev.ip_address})`
-            : 'Agent WebSocket tunnel is currently disconnected.'
+            ? `Active agent connection (${dev.ip_address})`
+            : 'Agent connection is currently offline.'
       },
       {
         tier: 2,
-        name: 'Subnet Peer Wake-on-LAN Magic Packet Relay',
+        name: 'Subnet Peer Wake-on-LAN Relay',
         status: peerRelay && dev.wol_supported ? 'dispatched' : peerRelay ? 'wol_disabled_on_target' : 'no_online_peer',
         detail: peerRelay
-          ? `Online subnet peer ${peerRelay.hostname} (${peerRelay.ip_address}) relayed IEEE 802.3 UDP/9 magic packet to MAC ${dev.mac_address}.`
-          : `No online managed peer found on subnet ${subnetPrefix || 'unknown'}.0/24 to relay Layer-2 magic packet.`
+          ? `Online subnet peer ${peerRelay.hostname} (${peerRelay.ip_address}) relayed wake packet to MAC ${dev.mac_address}.`
+          : `No online managed peer found on subnet ${subnetPrefix || 'unknown'}.0/24 to relay wake packet.`
       },
       {
         tier: 3,
-        name: 'Site Router / Directed Subnet Broadcast',
+        name: 'Local Network Wake-on-LAN Relay',
         status: wolBroadcastResult.sent ? 'dispatched' : recentNet?.gateway_ip ? 'probed' : 'unavailable',
         detail: wolBroadcastResult.sent
-          ? `Server broadcast UDP/7 & UDP/9 IEEE Magic Packet to [${wolBroadcastResult.targets.join(', ')}] (Last gateway: ${recentNet?.gateway_ip || 'direct'}).`
+          ? `Sent Wake-on-LAN packet to [${wolBroadcastResult.targets.join(', ')}] (Last gateway: ${recentNet?.gateway_ip || 'direct'}).`
           : recentNet?.gateway_ip
             ? `Last recorded gateway ${recentNet.gateway_ip} (Interface: ${recentNet.interface_name || 'eth0'}, IP: ${recentNet.local_ip || dev.ip_address}).`
             : wolBroadcastResult.error || 'No valid MAC or gateway history recorded yet for this endpoint.'
       },
       {
         tier: 4,
-        name: 'Intel vPro / AMT Out-of-Band CIRA Management Engine',
-        status: dev.amt_provisioned ? 'available' : dev.amt_supported ? 'unprovisioned' : 'unsupported',
-        detail: dev.amt_provisioned
-          ? `Intel AMT ${dev.amt_version || '16.x'} CIRA tunnel provisioned — hardware power-up command queued.`
-          : dev.amt_supported
-            ? 'Hardware supports Intel AMT/vPro, but CIRA TLS provisioning has not been activated yet.'
-            : 'Endpoint chipset does not report Intel vPro / AMT hardware support.'
+        name: 'Intel vPro Out-of-Band Power',
+        status: amtTierStatus,
+        detail: amtTierDetail
       },
       {
         tier: 5,
-        name: 'Hypervisor / Smart PDU Power Control Fallback',
-        status: String(dev.manufacturer || '').toLowerCase().includes('qemu') || String(dev.manufacturer || '').toLowerCase().includes('vmware')
-          ? 'available'
-          : 'not_applicable',
-        detail: 'Checks enrolled Proxmox VE / VMware ESXi / Hyper-V hypervisor hosts if endpoint is virtualized.'
+        name: 'Hypervisor Power Control Fallback',
+        status: vmTierStatus,
+        detail: vmTierDetail
       }
     ];
 
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, ?, ?, '5-Tier Reachability & WoL Executed', ?)
+      VALUES (?, ?, ?, 'Wake & Reachability Executed', ?)
     `).run(
       `aud-wol-${crypto.randomUUID()}`,
       actorUsername,
       dev.id,
-      `Executed out-of-band reachability & WoL chain for ${dev.hostname} (UDP broadcast=${wolBroadcastResult.sent}, Peer relay=${peerRelay?.hostname || 'none'})`
+      `Executed out-of-band reachability & wake chain for ${dev.hostname} (bootTarget=${bootTarget}, broadcast=${wolBroadcastResult.sent}, peer=${peerRelay?.hostname || 'none'})`
     );
 
     return {
@@ -8638,6 +9205,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       hostname: dev.hostname,
       targetIp: dev.ip_address || siteSubnet?.split('/')[0] || null,
       macAddress: dev.mac_address,
+      bootTarget,
       wolSent: wolBroadcastResult.sent,
       wolTargets: wolBroadcastResult.targets,
       peerRelayHost: peerRelay?.hostname || null,
@@ -8649,28 +9217,36 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const { id } = request.params as { id: string };
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
-    return await executeReachabilityChain(access.device, getActorUsername(request));
+    const body = (request.body || {}) as { bootTarget?: string };
+    const bootTarget = body.bootTarget === 'bios_uefi' ? 'bios_uefi' : 'normal';
+    return await executeReachabilityChain(access.device, getActorUsername(request), bootTarget);
   });
 
   server.post('/api/devices/:id/wol', async (request, reply) => {
     const { id } = request.params as { id: string };
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
-    return await executeReachabilityChain(access.device, getActorUsername(request));
+    const body = (request.body || {}) as { bootTarget?: string };
+    const bootTarget = body.bootTarget === 'bios_uefi' ? 'bios_uefi' : 'normal';
+    return await executeReachabilityChain(access.device, getActorUsername(request), bootTarget);
   });
 
   server.post('/api/devices/:id/wake', async (request, reply) => {
     const { id } = request.params as { id: string };
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
-    return await executeReachabilityChain(access.device, getActorUsername(request));
+    const body = (request.body || {}) as { bootTarget?: string };
+    const bootTarget = body.bootTarget === 'bios_uefi' ? 'bios_uefi' : 'normal';
+    return await executeReachabilityChain(access.device, getActorUsername(request), bootTarget);
   });
 
   server.post('/api/devices/:id/reachability-chain', async (request, reply) => {
     const { id } = request.params as { id: string };
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
-    return await executeReachabilityChain(access.device, getActorUsername(request));
+    const body = (request.body || {}) as { bootTarget?: string };
+    const bootTarget = body.bootTarget === 'bios_uefi' ? 'bios_uefi' : 'normal';
+    return await executeReachabilityChain(access.device, getActorUsername(request), bootTarget);
   });
 
   server.post('/api/devices/:id/enable-wol', async (request, reply) => {
@@ -8682,9 +9258,9 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const mfg = String(dev.manufacturer || '').toLowerCase();
     const cmd =
       dev.os_type === 'windows'
-        ? `Get-NetAdapter | Where-Object Status -eq 'Up' | Enable-NetAdapterPowerManagement -WakeOnMagicPacket -ErrorAction SilentlyContinue`
+        ? `$adapters = Get-NetAdapter | Where-Object Status -eq 'Up'; if (-not $adapters) { Write-Error 'No active network adapter found'; exit 1 }; $adapters | Enable-NetAdapterPowerManagement -WakeOnMagicPacket -ErrorAction Stop`
         : dev.os_type === 'linux'
-          ? `for i in $(ls /sys/class/net | grep -v lo); do ethtool -s "$i" wol g 2>/dev/null || true; done`
+          ? `configured=0; for i in $(ls /sys/class/net | grep -v '^lo$'); do if ethtool -s "$i" wol g; then configured=$((configured+1)); fi; done; [ "$configured" -gt 0 ] || { echo "No NIC accepted Wake-on-LAN configuration" >&2; exit 1; }`
           : `pmset -a womp 1`;
 
     const execRes = await meshBridge.executeCommandOnNode(id, cmd, { runAs: 'system' });
@@ -8773,7 +9349,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
         )
     );
     const finalProvisioned = amtProvisioningConfirmed || Boolean(dev.amt_provisioned);
-    const resolvedVersion = dev.amt_version || (finalProvisioned ? '16.1 (CCM CIRA)' : '');
+    const resolvedVersion = dev.amt_version || '';
 
     db.prepare(`
       UPDATE devices
@@ -8854,7 +9430,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       const csrfHeader = String(request.headers['x-vitrine-csrf'] || '').trim();
       if (csrfHeader !== '1') {
         reply.status(403).send({
-          error: 'CSRF verification failed: missing X-Vitrine-CSRF header.',
+          error: 'Session security check failed. Please refresh the page and try again.',
           code: 'CSRF_REQUIRED'
         });
         return { ok: false };
@@ -8922,7 +9498,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     const vendorName = String(body.vendor_name || '').trim();
     const deviceIds = Array.isArray(body.device_ids) ? Array.from(new Set(body.device_ids.filter(Boolean))) : [];
     if (!vendorName || deviceIds.length === 0) {
-      return reply.status(400).send({ error: 'vendor_name and at least one scoped device_id are required.' });
+      return reply.status(400).send({ error: 'Vendor name and at least one device are required.' });
     }
 
     for (const devId of deviceIds) {
@@ -8951,7 +9527,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       typeof body.temp_password === 'string' && body.temp_password.length >= 8
         ? body.temp_password
         : generatedPassword;
-    const passwordHash = hashPasswordScrypt(tempPassword);
+    const passwordHash = await hashPasswordScryptAsync(tempPassword);
 
     db.prepare(`
       INSERT INTO guest_access_grants (
@@ -9065,7 +9641,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     }
 
     const storedHash = grant.password_hash || grant.temp_password;
-    if (!providedPass || !verifyPasswordScrypt(providedPass, storedHash)) {
+    if (!providedPass || !(await verifyPasswordScryptAsync(providedPass, storedHash))) {
       return reply.status(401).send({ error: 'Invalid temporary vendor username or password.' });
     }
 
@@ -9275,8 +9851,8 @@ export async function registerApiRoutes(server: FastifyInstance) {
     if (!authz.deviceIds.includes(deviceId)) {
       return reply.status(403).send({ error: 'Device is outside this vendor grant scope.' });
     }
-    const targetDev = db.prepare('SELECT id, tenant_id FROM devices WHERE id = ?').get(deviceId) as
-      | { id: string; tenant_id: string }
+    const targetDev = db.prepare('SELECT id, tenant_id, os_type FROM devices WHERE id = ?').get(deviceId) as
+      | { id: string; tenant_id: string; os_type?: string }
       | undefined;
     if (!targetDev) return reply.status(404).send({ error: 'Device not found.' });
 
@@ -9290,7 +9866,25 @@ export async function registerApiRoutes(server: FastifyInstance) {
       return reply.status(403).send({ error: 'Script is restricted or does not exist.' });
     }
 
-    const execRes = await meshBridge.executeCommandOnNode(deviceId, script.code, { runAs: 'user' });
+    let guestCmd = String(script.code || '');
+    let guestShell: 'powershell' | 'bash' | 'batch' =
+      script.language === 'bash' ? 'bash' : script.language === 'batch' || script.language === 'cmd' ? 'batch' : targetDev.os_type === 'windows' ? 'powershell' : 'bash';
+    if (script.language === 'python') {
+      const b64Py = Buffer.from(guestCmd, 'utf8').toString('base64');
+      if (targetDev.os_type === 'windows') {
+        guestShell = 'powershell';
+        guestCmd = `$pyCode = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64Py}')); if (Get-Command py -ErrorAction SilentlyContinue) { $pyCode | py -3 - } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { $pyCode | python3 - } else { $pyCode | python - }`;
+      } else {
+        guestShell = 'bash';
+        guestCmd = `if command -v python3 >/dev/null 2>&1; then printf '%s' '${b64Py}' | (base64 -d 2>/dev/null || base64 -D) | python3 -; else printf '%s' '${b64Py}' | (base64 -d 2>/dev/null || base64 -D) | python -; fi`;
+      }
+    }
+
+    const execRes = await meshBridge.executeCommandOnNode(deviceId, guestCmd, {
+      runAs: 'user',
+      shell: guestShell,
+      timeoutMs: 12_000
+    });
     const dispatched = execRes.live;
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
@@ -9302,7 +9896,22 @@ export async function registerApiRoutes(server: FastifyInstance) {
       `Vendor '${authz.grant.vendor_name}' executed '${script.name}'`
     );
 
-    return { success: true, dispatched };
+    if (execRes.live && execRes.exitCode !== 0) {
+      return reply.status(502).send({
+        success: false,
+        dispatched,
+        exitCode: execRes.exitCode,
+        output: execRes.output,
+        error: `Script exited with code ${execRes.exitCode}.`
+      });
+    }
+
+    return {
+      success: true,
+      dispatched,
+      exitCode: execRes.live ? execRes.exitCode : 0,
+      output: execRes.output
+    };
   });
 
   // ============================================================================
@@ -9359,8 +9968,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
 
   server.get('/api/agent/installer', async (request, reply) => {
     const settings = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as any;
+    if (!isTechnicianOrAbove(request.auth?.user.role)) {
+      return reply.status(403).send({ error: 'Technician or Super Admin privileges are required to download agent installers.' });
+    }
     if (
-      ['super_admin', 'msp_super_admin', 'admin'].includes(String(settings.installer_download_role || '')) &&
+      ['super_admin', 'msp_super_admin', 'admin'].includes(String(settings.installer_download_role || '').toLowerCase()) &&
       !isSuperAdminRole(request.auth?.user.role)
     ) {
       return reply.status(403).send({ error: 'Super Admin role is required to download permanent agent installers.' });
@@ -9430,8 +10042,11 @@ export async function registerApiRoutes(server: FastifyInstance) {
 
   server.post('/api/installers/generate', async (request, reply) => {
     const settings = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as any;
+    if (!isTechnicianOrAbove(request.auth?.user.role)) {
+      return reply.status(403).send({ error: 'Technician or Super Admin privileges are required to generate deployment tokens.' });
+    }
     if (
-      ['super_admin', 'msp_super_admin', 'admin'].includes(String(settings.installer_download_role || '')) &&
+      ['super_admin', 'msp_super_admin', 'admin'].includes(String(settings.installer_download_role || '').toLowerCase()) &&
       !isSuperAdminRole(request.auth?.user.role)
     ) {
       return reply.status(403).send({ error: 'Super Admin role is required to generate deployment tokens.' });
@@ -9862,7 +10477,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       const csrfHeader = String(request.headers['x-vitrine-csrf'] || '').trim();
       if (csrfHeader !== '1') {
         return reply.status(403).send({
-          error: 'CSRF verification failed: missing X-Vitrine-CSRF header.',
+          error: 'Session security check failed. Please refresh the page and try again.',
           code: 'CSRF_REQUIRED'
         });
       }
@@ -9972,6 +10587,12 @@ export async function registerApiRoutes(server: FastifyInstance) {
       if (!device) {
         return reply.status(400).send({ error: 'LAPS Vault elevation requires an enrolled managed endpoint.' });
       }
+      if (!isSuperAdminRole(request.auth?.user.role) && !hasUserPermission(request.auth?.user, 'laps:reveal')) {
+        return reply.status(403).send({
+          error: "Forbidden: missing required permission 'laps:reveal' to elevate using managed LAPS credentials.",
+          requiredPermission: 'laps:reveal'
+        });
+      }
       if (!requireStepUpMfaIfEnforced(request, reply, device.id)) {
         return reply;
       }
@@ -9988,7 +10609,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
       resolvedAdminUser = body.adminUsername.trim();
       resolvedAdminPass = body.adminPassword;
     } else if (credSource !== 'end_user_uac') {
-      return reply.status(400).send({ error: 'Invalid credentialSource. Expected laps, custom_admin, or end_user_uac.' });
+      return reply.status(400).send({ error: 'Invalid elevation credential method selected.' });
     }
 
     let execOutput = '';
@@ -9996,7 +10617,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     let actuallyElevated = false;
 
     if (device) {
-      // First try native Vitrine agent elevate_session task via WSS if connected (works for both QuickSupport & Companion without MS2!)
+      // Dispatch ephemeral credentials over WSS only; never persist raw adminPassword into SQLite agent_tasks.
       const nativeElevatePayload = {
         credSource,
         elevationAction,
@@ -10005,15 +10626,20 @@ export async function registerApiRoutes(server: FastifyInstance) {
       };
       if (agentSocketHub.isConnected(device.id)) {
         const elevTaskId = `task-elev-${crypto.randomUUID().slice(0, 10)}`;
-        const elevTaskJson = JSON.stringify(nativeElevatePayload);
+        const redactedTaskJson = JSON.stringify({
+          credSource,
+          elevationAction,
+          adminUsername: resolvedAdminUser,
+          secretRedacted: true
+        });
         db.prepare(`
           INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status)
           VALUES (?, ?, ?, 'elevate_session', ?, 'queued')
-        `).run(elevTaskId, device.id, device.tenant_id || null, elevTaskJson);
+        `).run(elevTaskId, device.id, device.tenant_id || null, redactedTaskJson);
         agentSocketHub.dispatchTaskIfConnected(device.id, {
           id: elevTaskId,
           task_type: 'elevate_session',
-          payload_json: elevTaskJson
+          payload_json: JSON.stringify(nativeElevatePayload)
         });
       }
 
@@ -10117,7 +10743,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     );
 
     return {
-      success: true,
+      success: actuallyElevated,
       elevated: actuallyElevated,
       privilege_level: nextPrivLevel,
       elevationAction,
@@ -10900,7 +11526,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
 
   server.post('/api/backups', async (request) => {
     const body = (request.body || {}) as { notes?: string };
-    const created = backupService.createBackup({
+    const created = await backupService.createBackupAsync({
       triggerType: 'manual',
       notes: body.notes
     });
@@ -11095,6 +11721,9 @@ export async function registerApiRoutes(server: FastifyInstance) {
   });
 
   server.post('/api/devices/:id/simulate-checkin', async (request, reply) => {
+    if (process.env.ENABLE_LAB_DEMO !== 'true') {
+      return reply.status(404).send({ error: 'Not found' });
+    }
     const { id } = request.params as { id: string };
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
     const body = (request.body || {}) as { triggerType?: 'wake_checkin' | 'reinstall_agent' };

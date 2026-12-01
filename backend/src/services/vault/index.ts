@@ -5,7 +5,10 @@ import http from 'http';
 import https from 'https';
 import net from 'net';
 import path from 'path';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+
+const scryptAsync = promisify(crypto.scrypt);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -282,20 +285,20 @@ export async function validateOutboundHostSafety(
     hostname === 'instance-data' ||
     hostname.endsWith('.internal.cloudapp.net')
   ) {
-    return { safe: false, reason: 'Cloud metadata hostnames are blocked for SSRF protection.' };
+    return { safe: false, reason: 'This address is not permitted by outbound security policy.' };
   }
 
   if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
     return allowLoopback
       ? { safe: true, resolvedAddresses: ['127.0.0.1'], hostname }
-      : { safe: false, reason: 'Loopback targets are disallowed for this endpoint.' };
+      : { safe: false, reason: 'This address is not permitted by outbound security policy.' };
   }
 
   if (net.isIP(hostname) !== 0) {
     if (isBlockedOutboundIp(hostname, safetyOpts)) {
       return {
         safe: false,
-        reason: `Target IP '${hostname}' is blocked by outbound SSRF security policy.`
+        reason: `This address is not permitted by outbound security policy.`
       };
     }
     return { safe: true, resolvedAddresses: [hostname], hostname };
@@ -311,7 +314,7 @@ export async function validateOutboundHostSafety(
       if (isBlockedOutboundIp(addr, safetyOpts)) {
         return {
           safe: false,
-          reason: `Hostname '${hostname}' resolved to restricted IP '${addr}' (DNS-rebinding / SSRF guard).`
+          reason: `This address is not permitted by outbound security policy.`
         };
       }
     }
@@ -365,7 +368,7 @@ export async function safeOutboundFetch(
     allowPrivateLan: options?.allowPrivateLan ?? options?.safety?.allowPrivateLan
   });
   if (!safety.safe || !safety.resolvedAddresses?.length) {
-    throw new Error(safety.reason || 'Blocked by outbound SSRF policy');
+    throw new Error(safety.reason || 'This address is not permitted by outbound security policy.');
   }
 
   const pinnedIp = safety.resolvedAddresses[0];
@@ -451,7 +454,7 @@ export async function safeOutboundFetch(
         const status = res.statusCode || 0;
         if (status >= 300 && status < 400) {
           res.resume();
-          finishReject(new Error(`Outbound HTTP redirect (${status}) blocked by SSRF policy`));
+          finishReject(new Error(`Outbound HTTP redirects (${status}) are not permitted by security policy.`));
           return;
         }
 
@@ -591,6 +594,16 @@ export function encryptBufferAesGcm(plainBuf: Buffer, passphrase: string): Buffe
   return Buffer.concat([ARCHIVE_MAGIC, salt, iv, tag, ciphertext]);
 }
 
+export async function encryptBufferAesGcmAsync(plainBuf: Buffer, passphrase: string): Promise<Buffer> {
+  const salt = crypto.randomBytes(16);
+  const iv = crypto.randomBytes(12);
+  const key = (await scryptAsync(passphrase, salt, 32)) as Buffer;
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ciphertext = Buffer.concat([cipher.update(plainBuf), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([ARCHIVE_MAGIC, salt, iv, tag, ciphertext]);
+}
+
 export function decryptBufferAesGcm(encBuf: Buffer, passphrase: string): Buffer {
   if (!isEncryptedArchiveBuffer(encBuf)) {
     return encBuf;
@@ -605,12 +618,32 @@ export function decryptBufferAesGcm(encBuf: Buffer, passphrase: string): Buffer 
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }
 
+export async function decryptBufferAesGcmAsync(encBuf: Buffer, passphrase: string): Promise<Buffer> {
+  if (!isEncryptedArchiveBuffer(encBuf)) {
+    return encBuf;
+  }
+  const salt = encBuf.subarray(8, 24);
+  const iv = encBuf.subarray(24, 36);
+  const tag = encBuf.subarray(36, 52);
+  const ciphertext = encBuf.subarray(52);
+  const key = (await scryptAsync(passphrase, salt, 32)) as Buffer;
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
 // ============================================================================
 // Password Hashing (Scrypt + Constant-Time Verification)
 // ============================================================================
 export function hashPasswordScrypt(password: string): string {
   const salt = crypto.randomBytes(16);
   const derived = crypto.scryptSync(password, salt, 64);
+  return `scrypt:v1:${salt.toString('hex')}:${derived.toString('hex')}`;
+}
+
+export async function hashPasswordScryptAsync(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16);
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer;
   return `scrypt:v1:${salt.toString('hex')}:${derived.toString('hex')}`;
 }
 
@@ -630,6 +663,32 @@ export function verifyPasswordScrypt(password: string, storedHash?: string | nul
   const b = Buffer.from(storedHash, 'utf8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+export async function verifyPasswordScryptAsync(password: string, storedHash?: string | null): Promise<boolean> {
+  if (!password || !storedHash) return false;
+  if (storedHash.startsWith('scrypt:v1:')) {
+    const parts = storedHash.split(':');
+    if (parts.length !== 4) return false;
+    const salt = Buffer.from(parts[2], 'hex');
+    const expected = Buffer.from(parts[3], 'hex');
+    const actual = (await scryptAsync(password, salt, expected.length)) as Buffer;
+    if (actual.length !== expected.length) return false;
+    return crypto.timingSafeEqual(actual, expected);
+  }
+  const a = Buffer.from(password, 'utf8');
+  const b = Buffer.from(storedHash, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Deterministic keyed HMAC-SHA256 digest of a raw agent auth token for O(1) indexed DB lookup.
+ */
+export function computeAgentTokenHash(rawToken?: string | null): string {
+  const token = String(rawToken || '').trim();
+  if (!token) return '';
+  return crypto.createHmac('sha256', getVaultMasterKey()).update(token, 'utf8').digest('hex');
 }
 
 // ============================================================================

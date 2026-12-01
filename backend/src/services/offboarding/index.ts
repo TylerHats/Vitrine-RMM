@@ -559,7 +559,7 @@ export function offboardClientTenant(
     `).run(
       `aud-cdel-${crypto.randomUUID()}`,
       actor,
-      `Permanently deleted client '${tenant.name}' (${devices.length} endpoints: ${onlineOffboardedCount} online offboarded, ${offlineQueuedCount} offline device tombstones registered for quiet future offboard).`
+      `Permanently deleted client '${tenant.name}' (${devices.length} endpoints: ${onlineOffboardedCount} online offboarded, ${offlineQueuedCount} offline endpoint(s) scheduled for automatic offboard).`
     );
 
     return {
@@ -571,7 +571,7 @@ export function offboardClientTenant(
       onlineOffboardedCount,
       offlineQueuedCount,
       archivedTotalCount: 0,
-      message: `Client '${tenant.name}' permanently deleted. ${onlineOffboardedCount} online endpoint(s) offboarded immediately, and ${offlineQueuedCount} offline endpoint tombstone(s) registered so any sleeping PC that wakes up later quietly offboards itself (Local Admin rule: ${deletedLapsAction}).`
+      message: `Client '${tenant.name}' permanently deleted. ${onlineOffboardedCount} online endpoint(s) offboarded immediately, and ${offlineQueuedCount} offline endpoint(s) scheduled for pending automatic uninstall when they reconnect (Local Admin rule: ${deletedLapsAction}).`
     };
   }
 
@@ -694,9 +694,9 @@ export function handleAgentCheckInOrWake(
   lapsActionExecuted?: string;
   message: string;
 } {
-  let device = db
-    .prepare('SELECT * FROM devices WHERE id = ? OR mesh_node_id = ? LIMIT 1')
-    .get(deviceIdentifier, deviceIdentifier) as any;
+  let device =
+    (db.prepare('SELECT * FROM devices WHERE id = ? LIMIT 1').get(deviceIdentifier) as any) ||
+    (db.prepare('SELECT * FROM devices WHERE mesh_node_id = ? LIMIT 1').get(deviceIdentifier) as any);
 
   // Scope hostname fallback strictly by tenantIdHint (or require unique hostname match) to prevent cross-tenant collisions!
   if (!device) {
@@ -771,7 +771,7 @@ export function handleAgentCheckInOrWake(
 
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, 'system', ?, 'Quiet Offboard Dispatched (Deleted Client Tombstone)', ?)
+      VALUES (?, 'system', ?, 'Quiet Offboard Dispatched (Deleted Client Record)', ?)
     `).run(
       `aud-qoff-tomb-${crypto.randomUUID()}`,
       devTombstone.device_id,
@@ -785,7 +785,7 @@ export function handleAgentCheckInOrWake(
       actionTaken: 'quiet_offboard_executed',
       newLifecycleState: 'purged_tombstone',
       lapsActionExecuted: lapsAction,
-      message: `Quiet Offboard Executed: Parent client '${devTombstone.tenant_name}' was permanently deleted. ${devTombstone.hostname} matched tombstone registry and received quiet self-uninstall (Local Admin: ${lapsAction}).`
+      message: `Quiet Offboard Executed: Parent client '${devTombstone.tenant_name}' was permanently deleted. ${devTombstone.hostname} matched pending automatic uninstall record and received quiet self-uninstall (Local Admin: ${lapsAction}).`
     };
   }
 

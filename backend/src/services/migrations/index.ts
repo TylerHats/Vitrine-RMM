@@ -15,7 +15,7 @@ export interface MigrationScanItem {
   nativeWssConnected: boolean;
   agentVariant: string | null;
   agentTransport: string | null;
-  stage: 'legacy_only' | 'dual_stack_unverified' | 'native_verified' | 'migrated_clean';
+  stage: 'legacy_only' | 'dual_stack_unverified' | 'native_verified' | 'migrated_clean' | 'native_offline';
   hasLegacyAgent: boolean;
 }
 
@@ -32,9 +32,9 @@ export interface MigrationProvider {
 
 const meshCentralMigrationProvider: MigrationProvider = {
   id: 'meshcentral2',
-  name: 'MeshCentral 2 Bridge -> Vitrine Native WSS',
+  name: 'MeshCentral to Native Agent',
   description:
-    'Safely migrate endpoints from MeshAgent (MeshCentral 2) to the dependency-free native Vitrine WSS agent with strict health verification before legacy removal.',
+    'Safely transition endpoints from MeshAgent (MeshCentral) to the native Vitrine agent with automated health verification before legacy cleanup.',
   supportedOs: ['windows', 'linux', 'macos'],
 
   async scan(opts) {
@@ -65,7 +65,7 @@ const meshCentralMigrationProvider: MigrationProvider = {
       } else if (!hasLegacyAgent && wsLive) {
         stage = 'migrated_clean';
       } else if (!hasLegacyAgent) {
-        stage = 'legacy_only';
+        stage = 'native_offline';
       }
 
       return {
@@ -95,7 +95,7 @@ const meshCentralMigrationProvider: MigrationProvider = {
         continue;
       }
       if (agentSocketHub.isConnected(deviceId)) {
-        results.push({ deviceId, hostname, dispatched: true, message: 'Native WSS agent already connected.' });
+        results.push({ deviceId, hostname, dispatched: true, message: 'Native agent is already connected.' });
         continue;
       }
       const res = await meshBridge.deployCompanionOverMesh(deviceId, vitrineServerUrl);
@@ -125,7 +125,7 @@ const meshCentralMigrationProvider: MigrationProvider = {
           wsConnected: false,
           rpcHealthy: false,
           verified: false,
-          detail: 'Native WSS WebSocket session is not connected yet.'
+          detail: 'Native agent is not connected yet.'
         });
         continue;
       }
@@ -143,8 +143,8 @@ const meshCentralMigrationProvider: MigrationProvider = {
         rpcHealthy,
         verified: rpcHealthy,
         detail: rpcHealthy
-          ? 'WSS connected & live RPC echo check (VITRINE_HEALTH_OK) succeeded.'
-          : `WSS connected, but live RPC verification failed (${rpc ? `exit ${rpc.exitCode}: ${rpc.output.slice(0, 120)}` : 'timeout'}).`
+          ? 'Agent connection and command check passed.'
+          : `Connected, but command verification failed (${rpc ? `exit ${rpc.exitCode}: ${rpc.output.slice(0, 120)}` : 'timeout'}).`
       });
     }
     return results;
@@ -168,7 +168,7 @@ const meshCentralMigrationProvider: MigrationProvider = {
           deviceId,
           hostname,
           removed: false,
-          detail: `Safety Block: ${gate?.detail || 'Endpoint failed live native WSS health gate. MeshAgent was preserved.'}`
+          detail: `Safety Block: ${gate?.detail || 'Endpoint did not pass live native agent health check. MeshAgent was preserved.'}`
         });
         continue;
       }
@@ -215,12 +215,12 @@ const meshCentralMigrationProvider: MigrationProvider = {
           ).run(`native-migrated-${crypto.randomUUID().slice(0, 8)}`, deviceId);
           db.prepare(
             `INSERT INTO audit_logs (id, username, device_id, action, details)
-             VALUES (?, ?, ?, 'Legacy MeshAgent Removed After WSS Verification', ?)`
+             VALUES (?, ?, ?, 'Legacy MeshAgent Removed After Verification', ?)`
           ).run(
             `aud-mig-${crypto.randomUUID()}`,
             actorUsername || 'admin',
             deviceId,
-            `Safely removed legacy MeshAgent from ${hostname} (${osType}) after live WSS RPC health gate passed.`
+            `Safely removed legacy MeshAgent from ${hostname} (${osType}) after native agent health check passed.`
           );
         } catch {}
       }
@@ -230,7 +230,7 @@ const meshCentralMigrationProvider: MigrationProvider = {
         hostname,
         removed: ok,
         detail: ok
-          ? 'Legacy MeshAgent uninstalled via native WSS; Vitrine native agent verified online.'
+          ? 'Legacy MeshAgent uninstalled; native agent verified online.'
           : `Failed removing legacy agent: ${rpcRes?.output || 'Timeout'}`
       });
     }

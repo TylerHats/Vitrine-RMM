@@ -8,6 +8,7 @@ import {
   verifyMigrationHealth,
   uninstallLegacyMigrationAgents
 } from '../services/api.js';
+import { formatMigrationStage, formatOsLabel } from '../utils/displayFormatters.js';
 
 interface MigrationsHubViewProps {
   tenants: Tenant[];
@@ -53,13 +54,14 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const selectByStage = (stage: string) => {
-    setSelectedIds(items.filter((i) => i.stage === stage).map((i) => i.deviceId));
+  const selectByStage = (stages: string | string[]) => {
+    const allowed = Array.isArray(stages) ? stages : [stages];
+    setSelectedIds(items.filter((i) => allowed.includes(i.stage)).map((i) => i.deviceId));
   };
 
   const runStep = async (action: 'deploy' | 'verify' | 'uninstall') => {
     if (selectedIds.length === 0) return;
-    if (action === 'uninstall' && !confirm(`Uninstall legacy MeshAgent on ${selectedIds.length} endpoint(s)? Only endpoints passing the live WSS + RPC echo health gate will proceed.`)) {
+    if (action === 'uninstall' && !confirm(`Remove the legacy remote access agent on ${selectedIds.length} endpoint(s)? Only endpoints verified online with the native Vitrine agent will proceed.`)) {
       return;
     }
     setBusyAction(action);
@@ -83,7 +85,8 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
 
   const activeProvider = providers.find((p) => p.id === providerId);
   const legacyCount = items.filter((i) => i.stage === 'legacy_only').length;
-  const dualCount = items.filter((i) => i.stage === 'dual_stack_unverified' || i.stage === 'native_verified').length;
+  const offlineCount = items.filter((i) => i.stage === 'native_offline').length;
+  const dualCount = items.filter((i) => i.stage === 'dual_stack_unverified' || i.stage === 'native_verified' || i.stage === 'native_offline').length;
   const cleanCount = items.filter((i) => i.stage === 'migrated_clean').length;
 
   return (
@@ -95,14 +98,14 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
             <span>Agent Migrations Hub</span>
           </h2>
           <span style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
-            {activeProvider?.description || 'Phased migration pipeline with mandatory live WSS + RPC echo verification prior to removing legacy RMM agents.'}
+            {activeProvider?.description || 'Phased migration workflow with automatic agent health verification before removing legacy remote access software.'}
           </span>
         </div>
 
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
           <select className="glass-select" value={providerId} onChange={(e) => setProviderId(e.target.value)} style={{ width: 'auto', minWidth: '240px' }}>
             {providers.length === 0 ? (
-              <option value="meshcentral2">MeshCentral 2 Bridge -&gt; Vitrine Native WSS</option>
+              <option value="meshcentral2">MeshCentral to Vitrine Agent</option>
             ) : (
               providers.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -119,15 +122,15 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
 
       <div className="grid-3" style={{ gap: '1rem' }}>
         <div className="glass-card" style={{ padding: '1rem', cursor: 'pointer' }} onClick={() => selectByStage('legacy_only')}>
-          <div style={{ fontSize: '0.74rem', color: 'var(--text-dim)' }}>LEGACY ONLY (NEEDS NATIVE DEPLOY)</div>
+          <div style={{ fontSize: '0.74rem', color: 'var(--text-dim)' }}>LEGACY AGENT ONLY (READY TO DEPLOY)</div>
           <div style={{ fontSize: '1.8rem', fontWeight: 700, color: '#fbbf24' }}>{legacyCount}</div>
         </div>
-        <div className="glass-card" style={{ padding: '1rem', cursor: 'pointer' }} onClick={() => selectByStage('native_verified')}>
-          <div style={{ fontSize: '0.74rem', color: 'var(--text-dim)' }}>DUAL-STACK READY FOR VERIFY / CLEANUP</div>
+        <div className="glass-card" style={{ padding: '1rem', cursor: 'pointer' }} onClick={() => selectByStage(['dual_stack_unverified', 'native_verified', 'native_offline'])}>
+          <div style={{ fontSize: '0.74rem', color: 'var(--text-dim)' }}>TRANSITIONING (DUAL AGENT){offlineCount > 0 ? ` • ${offlineCount} Offline` : ''}</div>
           <div style={{ fontSize: '1.8rem', fontWeight: 700, color: '#38bdf8' }}>{dualCount}</div>
         </div>
-        <div className="glass-card" style={{ padding: '1rem' }}>
-          <div style={{ fontSize: '0.74rem', color: 'var(--text-dim)' }}>PURE NATIVE WSS MIGRATED</div>
+        <div className="glass-card" style={{ padding: '1rem', cursor: 'pointer' }} onClick={() => selectByStage('migrated_clean')}>
+          <div style={{ fontSize: '0.74rem', color: 'var(--text-dim)' }}>VITRINE NATIVE MIGRATED</div>
           <div style={{ fontSize: '1.8rem', fontWeight: 700, color: '#34d399' }}>{cleanCount}</div>
         </div>
       </div>
@@ -155,13 +158,13 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
 
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
           <button type="button" className="btn-glass" disabled={selectedIds.length === 0 || Boolean(busyAction)} onClick={() => runStep('deploy')}>
-            <Rocket size={14} /> {busyAction === 'deploy' ? 'Deploying...' : '1. Batch Deploy Native'}
+            <Rocket size={14} /> {busyAction === 'deploy' ? 'Deploying...' : '1. Batch Deploy Agent'}
           </button>
           <button type="button" className="btn-glass btn-primary" disabled={selectedIds.length === 0 || Boolean(busyAction)} onClick={() => runStep('verify')}>
-            <ShieldCheck size={14} /> {busyAction === 'verify' ? 'Verifying RPC...' : '2. Verify WSS & RPC Health'}
+            <ShieldCheck size={14} /> {busyAction === 'verify' ? 'Verifying Health...' : '2. Verify Agent Health'}
           </button>
           <button type="button" className="btn-glass btn-danger" disabled={selectedIds.length === 0 || Boolean(busyAction)} onClick={() => runStep('uninstall')}>
-            <Trash2 size={14} /> {busyAction === 'uninstall' ? 'Uninstalling...' : '3. Remove Legacy MeshAgent'}
+            <Trash2 size={14} /> {busyAction === 'uninstall' ? 'Removing...' : '3. Remove Legacy Agent'}
           </button>
         </div>
       </div>
@@ -187,8 +190,8 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
                 <th style={{ width: '36px' }}></th>
                 <th>Hostname</th>
                 <th>Client / OS</th>
-                <th>Transport</th>
-                <th>WSS Live</th>
+                <th>Connection Mode</th>
+                <th>Agent Status</th>
                 <th>Migration Stage</th>
               </tr>
             </thead>
@@ -202,6 +205,16 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
               ) : (
                 items.map((item) => {
                   const checked = selectedIds.includes(item.deviceId);
+                  const transportLabel =
+                    item.agentTransport === 'native_wss' || item.agentTransport === 'native'
+                      ? 'Vitrine Native'
+                      : item.agentTransport === 'dual' || item.agentTransport === 'dual_stack'
+                        ? 'Dual Agent (Legacy + Native)'
+                        : item.agentTransport === 'meshcentral' || item.agentTransport === 'legacy'
+                          ? 'Legacy MeshCentral'
+                          : item.agentTransport
+                            ? String(item.agentTransport)
+                            : 'Not Enrolled';
                   return (
                     <tr key={item.deviceId}>
                       <td>
@@ -212,28 +225,28 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
                         <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>{item.ipAddress || '—'}</div>
                       </td>
                       <td style={{ fontSize: '0.82rem' }}>
-                        {item.tenantName} • {String(item.osType).toUpperCase()}
+                        {item.tenantName} • {formatOsLabel(item.osType)}
                       </td>
-                      <td>
-                        <code>{item.agentTransport || 'none'}</code>
+                      <td style={{ fontSize: '0.82rem' }}>
+                        {transportLabel}
                       </td>
                       <td>
                         {item.nativeWssConnected ? (
                           <span className="status-pill status-online" style={{ fontSize: '0.7rem' }}>
-                            <CheckCircle2 size={11} /> WSS Live
+                            <CheckCircle2 size={11} /> Online
                           </span>
                         ) : (
                           <span className="status-pill status-offline" style={{ fontSize: '0.7rem' }}>
-                            <AlertTriangle size={11} /> Disconnected
+                            <AlertTriangle size={11} /> Offline
                           </span>
                         )}
                       </td>
                       <td>
                         <span
-                          className={`status-pill ${item.stage === 'migrated_clean' ? 'status-online' : item.stage === 'native_verified' ? 'status-info' : 'status-reboot'}`}
+                          className={`status-pill ${item.stage === 'migrated_clean' ? 'status-online' : item.stage === 'native_verified' ? 'status-info' : item.stage === 'native_offline' ? 'status-offline' : 'status-reboot'}`}
                           style={{ fontSize: '0.7rem' }}
                         >
-                          {item.stage}
+                          {formatMigrationStage(item.stage)}
                         </span>
                       </td>
                     </tr>

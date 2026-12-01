@@ -34,10 +34,19 @@ export interface QbrScopeData {
 
 export function gatherQbrScopeData(tenantId?: string | null, allowedTenants: string[] | null = null): QbrScopeData {
   let scopedIds: string[] | null = null;
-  if (tenantId && tenantId !== 'all') {
+  if (allowedTenants !== null) {
+    if (allowedTenants.length === 0) {
+      scopedIds = ['__NONE__'];
+    } else if (tenantId && tenantId !== 'all') {
+      if (!allowedTenants.includes(tenantId)) {
+        throw new Error('Forbidden: Requested client tenant is outside your access scope.');
+      }
+      scopedIds = [tenantId];
+    } else {
+      scopedIds = allowedTenants;
+    }
+  } else if (tenantId && tenantId !== 'all') {
     scopedIds = [tenantId];
-  } else if (allowedTenants !== null) {
-    scopedIds = allowedTenants;
   }
 
   const activeWhere =
@@ -121,13 +130,20 @@ export function gatherQbrScopeData(tenantId?: string | null, allowedTenants: str
     .all(...params) as any[];
 
   const soonCutoff = new Date(Date.now() + 90 * 86400 * 1000).toISOString().slice(0, 10);
-  const warrantyExpiringCount = devs.filter((d) => d.warranty_expiration && d.warranty_expiration <= soonCutoff).length;
+  const warrantyExpiringCount =
+    (
+      db
+        .prepare(
+          `SELECT COUNT(*) as c FROM devices ${activeWhere} AND ((warranty_status IN ('Expired', 'Expiring Soon')) OR (warranty_expiration IS NOT NULL AND warranty_expiration != '' AND warranty_expiration <= ?))`
+        )
+        .get(...params, soonCutoff) as any
+    )?.c || 0;
 
   const availPct = totalDevices > 0 ? Math.round((onlineDevices / totalDevices) * 100) : 100;
   const patchPct = totalPatches > 0 ? Math.round((installedPatches / totalPatches) * 100) : 100;
   const encPct = totalDevices > 0 ? Math.round((encCount / totalDevices) * 100) : 100;
   const edrPct = totalDevices > 0 ? Math.round((edrCount / totalDevices) * 100) : 100;
-  const healthScore = Math.round(availPct * 0.25 + patchPct * 0.35 + encPct * 0.2 + edrPct * 0.2);
+  const healthScore = Math.round(availPct * 0.3 + patchPct * 0.25 + encPct * 0.25 + edrPct * 0.2);
 
   let tenantName = 'All Managed Clients';
   if (scopedIds && scopedIds.length === 1) {
@@ -188,8 +204,21 @@ export async function generateQbrPdfBuffer(params: {
     // Header Banner
     doc.rect(0, 0, doc.page.width, 84).fill('#0f172a');
     let logoLoaded = false;
-    const candidateLogo = path.join(BRANDING_DIR_PATH, 'logo.png');
-    if (fs.existsSync(candidateLogo)) {
+    const rawLogoUrl = String(settings.brand_logo_url || '').trim();
+    let candidateLogo = path.join(BRANDING_DIR_PATH, 'logo.png');
+    if (rawLogoUrl.startsWith('/branding/')) {
+      const customPath = path.resolve(BRANDING_DIR_PATH, path.basename(rawLogoUrl.split('?')[0]));
+      if (customPath.startsWith(path.resolve(BRANDING_DIR_PATH) + path.sep) && fs.existsSync(customPath)) {
+        candidateLogo = customPath;
+      }
+    }
+    if (rawLogoUrl.startsWith('data:image/png;base64,') || rawLogoUrl.startsWith('data:image/jpeg;base64,')) {
+      try {
+        const b64 = rawLogoUrl.slice(rawLogoUrl.indexOf(',') + 1);
+        doc.image(Buffer.from(b64, 'base64'), 44, 18, { fit: [46, 46] });
+        logoLoaded = true;
+      } catch {}
+    } else if (fs.existsSync(candidateLogo)) {
       try {
         doc.image(candidateLogo, 44, 18, { fit: [46, 46] });
         logoLoaded = true;

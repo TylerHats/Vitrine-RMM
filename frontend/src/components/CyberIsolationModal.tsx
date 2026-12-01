@@ -73,9 +73,9 @@ export const CyberIsolationModal: React.FC<CyberIsolationModalProps> = ({
               </div>
               <div style={{ fontSize: '0.78rem', color: 'var(--text-main)', lineHeight: 1.45 }}>
                 {isIsolated ? (
-                  'All general inbound and outbound network connectivity is blocked. Only the Vitrine & MeshCentral RMM management tunnel remains connected for forensic inspection.'
+                  'All general inbound and outbound network connectivity is blocked. Only the encrypted RMM management connection remains active for remote investigation.'
                 ) : (
-                  'Engaging Cyber Isolation injects strict host firewall rules dropping all local and internet traffic immediately. The persistent WebSocket control tunnel back to Vitrine is preserved.'
+                  'Engaging Cyber Isolation applies strict host firewall rules blocking all local and internet traffic immediately while preserving management access from this console.'
                 )}
               </div>
             </div>
@@ -84,9 +84,9 @@ export const CyberIsolationModal: React.FC<CyberIsolationModalProps> = ({
           <div style={{ background: 'rgba(0, 0, 0, 0.25)', padding: '1rem', borderRadius: '8px' }}>
             <div style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-dim)', marginBottom: '0.5rem' }}>ISOLATION FIREWALL RULES</div>
             <ul style={{ fontSize: '0.78rem', color: 'var(--text-muted)', paddingLeft: '1.2rem', lineHeight: 1.6 }}>
-              <li><code>BLOCK INBOUND *</code> from entire LAN and WAN</li>
-              <li><code>BLOCK OUTBOUND *</code> preventing malware lateral movement</li>
-              <li><code>ALLOW OUTBOUND TCP 443 / 8080</code> to Vitrine RMM server only</li>
+              <li>Block all inbound traffic from local and external networks</li>
+              <li>Block all outbound traffic to prevent lateral movement</li>
+              <li>Allow outbound RMM management traffic only</li>
             </ul>
           </div>
 
@@ -145,8 +145,8 @@ export const CyberIsolationModal: React.FC<CyberIsolationModalProps> = ({
           setMfaOpen(false);
           handleToggle();
         }}
-        title="Step-Up MFA: Endpoint Cyber Isolation"
-        description="Enter your 6-digit TOTP authenticator code or recovery code to modify endpoint quarantine firewall containment."
+        title="Verify Identity: Isolate Device"
+        description="Enter your 6-digit authenticator code or recovery code to modify endpoint isolation rules."
         secretType="device_quarantine"
         deviceId={device.id}
       />

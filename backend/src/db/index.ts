@@ -6,9 +6,11 @@ import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import {
   encryptVaultSecret,
+  decryptVaultSecret,
   isEncryptedVaultSecret,
   generateRandomBase32,
-  hashPasswordScrypt
+  hashPasswordScrypt,
+  computeAgentTokenHash
 } from '../services/vault/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -85,7 +87,8 @@ const DATA_DIR = resolveDataDir();
 const BRANDING_DIR = resolveBrandingDir();
 const RECORDINGS_DIR = path.join(DATA_DIR, 'recordings');
 const PACKAGES_DIR = path.join(DATA_DIR, 'packages');
-for (const subDir of [RECORDINGS_DIR, PACKAGES_DIR]) {
+const TMP_DIR = path.join(DATA_DIR, 'tmp');
+for (const subDir of [RECORDINGS_DIR, PACKAGES_DIR, TMP_DIR]) {
   if (!fs.existsSync(subDir)) {
     try {
       fs.mkdirSync(subDir, { recursive: true, mode: 0o700 });
@@ -100,9 +103,10 @@ export const DATA_DIR_PATH = DATA_DIR;
 export const BRANDING_DIR_PATH = BRANDING_DIR;
 export const RECORDINGS_DIR_PATH = RECORDINGS_DIR;
 export const PACKAGES_DIR_PATH = PACKAGES_DIR;
+export const TMP_DIR_PATH = TMP_DIR;
 export const DB_FILE_PATH = DB_PATH;
-export const APP_VERSION = '3.0.0';
-export const APP_SCHEMA_VERSION = 19;
+export const APP_VERSION = '3.1.0';
+export const APP_SCHEMA_VERSION = 20;
 
 function detectInstalledCommit(): string {
   if (process.env.VITRINE_GIT_COMMIT && process.env.VITRINE_GIT_COMMIT.trim()) {
@@ -140,7 +144,7 @@ function detectInstalledCommit(): string {
   } catch {
     // Git binary or repo unavailable
   }
-  return 'v3.0.0';
+  return 'v3.1.0';
 }
 
 export const APP_INSTALLED_COMMIT = detectInstalledCommit();
@@ -169,6 +173,10 @@ function openConfiguredDatabase(filePath: string): Database.Database {
   handle.pragma('journal_mode = WAL');
   handle.pragma('foreign_keys = ON');
   handle.pragma('busy_timeout = 5000');
+  handle.pragma('synchronous = NORMAL');
+  handle.pragma('cache_size = -64000');
+  handle.pragma('temp_store = MEMORY');
+  handle.pragma('mmap_size = 268435456');
   return handle;
 }
 
@@ -741,9 +749,9 @@ export function initDatabase() {
       file_path TEXT NOT NULL,
       size_bytes INTEGER NOT NULL DEFAULT 0,
       trigger_type TEXT NOT NULL DEFAULT 'manual',
-      app_version TEXT NOT NULL DEFAULT '3.0.0',
-      git_commit TEXT NOT NULL DEFAULT 'v3.0.0',
-      db_schema_version INTEGER NOT NULL DEFAULT 19,
+      app_version TEXT NOT NULL DEFAULT '3.1.0',
+      git_commit TEXT NOT NULL DEFAULT 'v3.1.0',
+      db_schema_version INTEGER NOT NULL DEFAULT 20,
       sha256_hash TEXT NOT NULL,
       includes_branding INTEGER NOT NULL DEFAULT 1,
       includes_mesh_config INTEGER NOT NULL DEFAULT 1,
@@ -1217,7 +1225,7 @@ export function runDatabaseMigrations() {
   safeAddColumn('psa_integrations', 'auto_close_on_resolve INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('devices', "last_backup_status TEXT NOT NULL DEFAULT 'Unconfigured'");
   safeAddColumn('devices', 'last_backup_at TEXT');
-  safeAddColumn('devices', "companion_version TEXT NOT NULL DEFAULT '3.0.0'");
+  safeAddColumn('devices', "companion_version TEXT NOT NULL DEFAULT '3.1.0'");
   safeAddColumn('devices', 'logged_in_user TEXT');
   safeAddColumn('devices', 'reboot_required INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', 'uptime_seconds INTEGER NOT NULL DEFAULT 0');
@@ -1352,9 +1360,9 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', "reverse_proxy_type TEXT NOT NULL DEFAULT 'nginx'");
   safeAddColumn('settings', "letsencrypt_email TEXT NOT NULL DEFAULT ''");
   safeAddColumn('settings', "update_channel TEXT NOT NULL DEFAULT 'stable'");
-  safeAddColumn('settings', "installed_version TEXT NOT NULL DEFAULT '3.0.0'");
-  safeAddColumn('settings', "installed_commit TEXT NOT NULL DEFAULT 'v3.0.0'");
-  safeAddColumn('settings', 'db_schema_version INTEGER NOT NULL DEFAULT 19');
+  safeAddColumn('settings', "installed_version TEXT NOT NULL DEFAULT '3.1.0'");
+  safeAddColumn('settings', "installed_commit TEXT NOT NULL DEFAULT 'v3.1.0'");
+  safeAddColumn('settings', 'db_schema_version INTEGER NOT NULL DEFAULT 20');
   safeAddColumn('settings', 'update_auto_backup INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'update_auto_rollback INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'update_notify_webui INTEGER NOT NULL DEFAULT 1');
@@ -1634,7 +1642,46 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', 'amt_randomize_mebx_passwords INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', 'amt_mebx_password_encrypted TEXT');
 
-  // Deduplicate custom_field_values before enforcing UNIQUE(field_id, entity_id)
+  // v3.1.0 Schema v20: O(1) Token Hash, AMT UUID, Real Consent Workflows, OEM Warranty Settings & Tenant Scopes
+  safeAddColumn('devices', 'agent_token_hash TEXT');
+  safeAddColumn('devices', 'amt_uuid TEXT');
+  safeAddColumn('devices', 'warranty_purchase_date TEXT');
+  safeAddColumn('devices', 'warranty_status TEXT');
+  safeAddColumn('devices', 'warranty_source TEXT');
+  safeAddColumn('devices', 'warranty_notes TEXT');
+  safeAddColumn('devices', 'warranty_checked_at TEXT');
+  safeAddColumn('quicksupport_sessions', 'device_id TEXT');
+  safeAddColumn('settings', 'itflow_allow_self_signed INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('settings', "warranty_dell_client_id TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('settings', 'warranty_dell_client_secret_encrypted TEXT');
+  safeAddColumn('settings', 'warranty_lenovo_api_key_encrypted TEXT');
+  safeAddColumn('settings', 'warranty_hp_api_key_encrypted TEXT');
+  safeAddColumn('settings', 'warranty_hp_api_secret_encrypted TEXT');
+  safeAddColumn('policies', 'consent_skip_when_locked INTEGER NOT NULL DEFAULT 1');
+  safeAddColumn('policies', "consent_skip_roles_json TEXT NOT NULL DEFAULT '[\"Server\",\"Domain Controller\"]'");
+  safeAddColumn('software_packages', 'tenant_id TEXT');
+  safeAddColumn('psa_tickets', 'tenant_id TEXT');
+  safeAddColumn('virtualization_hosts', 'allow_self_signed INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('network_appliances', 'redfish_allow_self_signed INTEGER NOT NULL DEFAULT 0');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS remote_consent_requests (
+      id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      session_mode TEXT NOT NULL DEFAULT 'interactive',
+      status TEXT NOT NULL DEFAULT 'pending',
+      reason TEXT NOT NULL DEFAULT '',
+      timeout_sec INTEGER NOT NULL DEFAULT 30,
+      timeout_action TEXT NOT NULL DEFAULT 'deny',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      expires_at TEXT NOT NULL,
+      responded_at TEXT,
+      responded_by TEXT
+    );
+  `);
+
+  // Deduplicate custom_field_values & software_inventory before enforcing UNIQUE constraints
   try {
     db.exec(`
       DELETE FROM custom_field_values
@@ -1646,6 +1693,60 @@ export function runDatabaseMigrations() {
     `);
   } catch {
     // Ignore if table empty or index exists
+  }
+
+  try {
+    db.exec(`
+      DELETE FROM software_inventory
+      WHERE rowid NOT IN (
+        SELECT MAX(rowid) FROM software_inventory GROUP BY device_id, LOWER(name)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_software_inv_device_name
+      ON software_inventory(device_id, name COLLATE NOCASE);
+    `);
+  } catch {
+    // Fallback non-unique index if constraint cannot be applied
+    try {
+      db.exec('CREATE INDEX IF NOT EXISTS idx_software_inv_device_id ON software_inventory(device_id);');
+    } catch {}
+  }
+
+  // Secondary Performance & Security Lookup Indexes (Schema v20)
+  const schemaIndexes = [
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_agent_token_hash ON devices(agent_token_hash) WHERE agent_token_hash IS NOT NULL',
+    'CREATE INDEX IF NOT EXISTS idx_devices_tenant_lifecycle ON devices(tenant_id, lifecycle_state, status)',
+    'CREATE INDEX IF NOT EXISTS idx_devices_mesh_node ON devices(mesh_node_id)',
+    'CREATE INDEX IF NOT EXISTS idx_devices_amt_uuid ON devices(amt_uuid)',
+    'CREATE INDEX IF NOT EXISTS idx_patches_device_status ON patches(device_id, status)',
+    'CREATE INDEX IF NOT EXISTS idx_agent_tasks_device_status ON agent_tasks(device_id, status, created_at)',
+    'CREATE INDEX IF NOT EXISTS idx_audit_logs_seq ON audit_logs(seq_num DESC, rowid DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs(timestamp DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_audit_logs_device_action ON audit_logs(device_id, action, timestamp)',
+    'CREATE INDEX IF NOT EXISTS idx_alert_incidents_cond_dev ON alert_incidents(status, condition_id, device_id)',
+    'CREATE INDEX IF NOT EXISTS idx_alert_incidents_cond_app ON alert_incidents(status, condition_id, appliance_id)',
+    'CREATE INDEX IF NOT EXISTS idx_alert_incidents_tenant ON alert_incidents(tenant_id, status, last_seen_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_network_history_device ON network_history(device_id, connected_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_hardware_history_device ON hardware_history(device_id, acknowledged, timestamp DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_chat_messages_device ON chat_messages(device_id, sender_role, read_status)',
+    'CREATE INDEX IF NOT EXISTS idx_remediation_logs_dev ON remediation_logs(device_id, monitor_id, executed_at)',
+    'CREATE INDEX IF NOT EXISTS idx_psa_tickets_dev_status ON psa_tickets(device_id, status)',
+    'CREATE INDEX IF NOT EXISTS idx_psa_tickets_tenant_status ON psa_tickets(tenant_id, status)',
+    'CREATE INDEX IF NOT EXISTS idx_maint_windows_active ON maintenance_windows(is_active, start_time, end_time)',
+    'CREATE INDEX IF NOT EXISTS idx_telemetry_recorded_at ON device_telemetry_history(recorded_at)',
+    'CREATE INDEX IF NOT EXISTS idx_banner_acks_device ON device_banner_acks(device_id, created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_script_versions_script ON script_versions(script_id, version_number DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_shadow_it_device ON shadow_it_detections(device_id, app_name)',
+    'CREATE INDEX IF NOT EXISTS idx_installer_audit_token ON installer_audit_log(token_id)',
+    'CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id, expires_at)',
+    'CREATE INDEX IF NOT EXISTS idx_auth_sessions_exp ON auth_sessions(expires_at)',
+    'CREATE INDEX IF NOT EXISTS idx_consent_req_device ON remote_consent_requests(device_id, status, expires_at)'
+  ];
+  for (const idxSql of schemaIndexes) {
+    try {
+      db.exec(idxSql);
+    } catch {
+      // Non-fatal if already present
+    }
   }
 
   // Synchronize runtime binary version/commit and migrate plaintext secrets to AES-256-GCM vault
@@ -1676,7 +1777,11 @@ function migrateSecretsAndRuntimeMetadata() {
         'oidc_client_secret',
         'psa_webhook_secret',
         'agent_enrollment_secret',
-        'code_signing_api_key'
+        'code_signing_api_key',
+        'warranty_dell_client_secret_encrypted',
+        'warranty_lenovo_api_key_encrypted',
+        'warranty_hp_api_key_encrypted',
+        'warranty_hp_api_secret_encrypted'
       ];
 
       for (const col of secretColumns) {
@@ -1745,6 +1850,47 @@ function migrateSecretsAndRuntimeMetadata() {
         db.prepare('UPDATE custom_field_values SET value = ? WHERE id = ?').run(encryptVaultSecret(sv.value), sv.id);
       }
     }
+
+    // Backfill agent_token_hash & amt_uuid for O(1) auth & CIRA lookups
+    const tokenRows = db
+      .prepare("SELECT id, agent_auth_token, agent_token_hash, hardware_details_json, amt_uuid FROM devices WHERE (agent_auth_token IS NOT NULL AND agent_auth_token != '' AND (agent_token_hash IS NULL OR agent_token_hash = '')) OR (amt_uuid IS NULL AND hardware_details_json IS NOT NULL)")
+      .all() as Array<{ id: string; agent_auth_token?: string; agent_token_hash?: string; hardware_details_json?: string; amt_uuid?: string }>;
+    for (const tr of tokenRows) {
+      let nextHash = tr.agent_token_hash || '';
+      if (!nextHash && tr.agent_auth_token) {
+        const plainTok = decryptVaultSecret(tr.agent_auth_token) || tr.agent_auth_token;
+        if (plainTok) nextHash = computeAgentTokenHash(plainTok);
+      }
+      let nextAmtUuid = tr.amt_uuid || null;
+      if (!nextAmtUuid && tr.hardware_details_json) {
+        try {
+          const hw = JSON.parse(tr.hardware_details_json);
+          const candidate = String(hw?.amtUuid || hw?.amt?.uuid || hw?.amt_uuid || '').trim();
+          if (candidate) nextAmtUuid = candidate.toLowerCase();
+        } catch {}
+      }
+      if ((nextHash && nextHash !== tr.agent_token_hash) || (nextAmtUuid && nextAmtUuid !== tr.amt_uuid)) {
+        db.prepare('UPDATE devices SET agent_token_hash = COALESCE(?, agent_token_hash), amt_uuid = COALESCE(?, amt_uuid) WHERE id = ?').run(
+          nextHash || null,
+          nextAmtUuid,
+          tr.id
+        );
+      }
+    }
+
+    // Backfill missing started_at on device_backup_jobs (fixing 1970 epoch display & SMTP counts)
+    db.prepare(`
+      UPDATE device_backup_jobs
+      SET started_at = COALESCE(NULLIF(completed_at, ''), CURRENT_TIMESTAMP)
+      WHERE started_at IS NULL OR started_at = '' OR started_at LIKE '1970-01-01%'
+    `).run();
+
+    // Backfill psa_tickets.tenant_id from linked devices where missing
+    db.prepare(`
+      UPDATE psa_tickets
+      SET tenant_id = (SELECT d.tenant_id FROM devices d WHERE d.id = psa_tickets.device_id LIMIT 1)
+      WHERE tenant_id IS NULL AND device_id IS NOT NULL
+    `).run();
 
     // Hash plaintext guest portal passwords and redact cleartext column
     const grants = db.prepare('SELECT id, temp_password, password_hash FROM guest_access_grants').all() as Array<{ id: string; temp_password: string; password_hash?: string }>;

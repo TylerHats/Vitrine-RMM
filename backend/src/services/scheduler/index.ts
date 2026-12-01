@@ -15,7 +15,7 @@ import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGene
 import { agentSocketHub } from '../agent/socketHub.js';
 import { meshBridge } from '../meshcentral/index.js';
 import { pruneTelemetryHistory } from '../telemetry/index.js';
-import { decryptVaultSecret } from '../vault/index.js';
+import { decryptVaultSecret, encryptVaultSecret } from '../vault/index.js';
 import { codeSigningService } from '../signing/index.js';
 import { sendHealthDigestSummaryIfDue } from '../smtp/index.js';
 import { dispatchScheduledQbrReportsIfDue } from '../reports/qbrPdf.js';
@@ -28,6 +28,8 @@ let conditionTickInProgress = false;
 let itflowAssetSyncInProgress = false;
 let itflowTicketPullInProgress = false;
 let lastItflowTicketPullAtMs = 0;
+let lastHourlyTelemetryPruneMs = 0;
+let lastDailyOpsPruneMs = 0;
 let schedulerPausedForDbSwap = false;
 
 // Ensure atomic SQLite restores pause background ticks cleanly
@@ -125,11 +127,9 @@ function buildBackupJobCommand(
 
   if (engine === 'restic' && targetRepo) {
     const quotedRepo = quoteBashLiteral(targetRepo);
-    const fallbackTar = quoteBashLiteral(`/tmp/vitrine-snap-${safeJobSlug}.tar.gz`);
-    const tarExPart = tarExcludeArgs ? `${tarExcludeArgs} ` : '';
     const resticExPart = resticExcludeArgs ? ` ${resticExcludeArgs}` : '';
     return {
-      code: `${bashResticEnv}if command -v restic >/dev/null 2>&1; then restic -r ${quotedRepo} backup${resticExPart} -- ${quotedPaths}; else tar -czf ${fallbackTar} ${tarExPart}-- ${quotedPaths} 2>/dev/null && ls -lh ${fallbackTar} && rm -f ${fallbackTar}; fi`,
+      code: `${bashResticEnv}if ! command -v restic >/dev/null 2>&1; then echo "Restic CLI is not installed on this endpoint." >&2; exit 1; fi; restic -r ${quotedRepo} backup${resticExPart} -- ${quotedPaths}`,
       shell: 'bash',
       includePaths,
       excludePaths
@@ -298,8 +298,23 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
       db.prepare('DELETE FROM session_recordings WHERE id = ?').run(rec.id);
     }
 
-    // Also prune aged telemetry history according to policy retention days
-    pruneTelemetryHistory();
+    const nowMs = Date.now();
+    if (nowMs - lastHourlyTelemetryPruneMs >= 3600_000) {
+      lastHourlyTelemetryPruneMs = nowMs;
+      pruneTelemetryHistory();
+    }
+    if (nowMs - lastDailyOpsPruneMs >= 24 * 3600_000) {
+      lastDailyOpsPruneMs = nowMs;
+      try {
+        db.prepare("DELETE FROM agent_tasks WHERE status IN ('completed', 'failed') AND datetime(created_at) <= datetime('now', '-30 days')").run();
+        db.prepare("DELETE FROM script_executions WHERE datetime(created_at) <= datetime('now', '-90 days')").run();
+        db.prepare("DELETE FROM alert_incidents WHERE status = 'resolved' AND resolved_at IS NOT NULL AND datetime(resolved_at) <= datetime('now', '-90 days')").run();
+        db.prepare("DELETE FROM quicksupport_sessions WHERE status != 'waiting' AND datetime(created_at) <= datetime('now', '-30 days')").run();
+        db.prepare("DELETE FROM guest_access_grants WHERE datetime(expires_at) <= datetime('now', '-30 days')").run();
+        db.prepare("DELETE FROM remote_consent_requests WHERE status != 'pending' AND datetime(created_at) <= datetime('now', '-30 days')").run();
+        db.prepare("DELETE FROM installer_audit_log WHERE datetime(created_at) <= datetime('now', '-180 days')").run();
+      } catch {}
+    }
   } catch {}
 
   // 4b. Lightweight background live telemetry sampling for online managed devices
@@ -316,7 +331,7 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
             AND d.mesh_node_id IS NOT NULL
             AND NOT EXISTS (
               SELECT 1 FROM device_telemetry_history h
-              WHERE h.device_id = d.id AND datetime(h.recorded_at) > datetime(?)
+              WHERE h.device_id = d.id AND h.recorded_at > ?
             )
           ORDER BY COALESCE(d.ram_used_gb, 0) ASC, d.last_seen DESC
           LIMIT 8
@@ -403,7 +418,7 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
       }
 
       if (shouldRunBackup) {
-        backupService.createBackup({
+        await backupService.createBackupAsync({
           triggerType: 'scheduled',
           notes: `Automated ${freq} scheduled backup`
         });
@@ -459,16 +474,21 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
 
       const onlineDevs = db
         .prepare(
-          "SELECT id, tenant_id, os_type FROM devices WHERE status = 'online' AND COALESCE(lifecycle_state, 'active') = 'active' AND (? IS NULL OR tenant_id = ?)"
+          "SELECT id, hostname, tenant_id, os_type FROM devices WHERE status = 'online' AND COALESCE(lifecycle_state, 'active') = 'active' AND (? IS NULL OR tenant_id = ?)"
         )
         .all(bp.tenant_id || null, bp.tenant_id || null) as Array<{
         id: string;
+        hostname: string;
         tenant_id: string;
         os_type?: string;
       }>;
 
       const rawResticPass =
-        bp.restic_password_encrypted || bp.repo_password_encrypted || bp.password_encrypted || '';
+        bp.repository_password_encrypted ||
+        bp.restic_password_encrypted ||
+        bp.repo_password_encrypted ||
+        bp.password_encrypted ||
+        '';
       const resticPassword = rawResticPass ? decryptVaultSecret(rawResticPass) : '';
 
       for (const dev of onlineDevs) {
@@ -486,10 +506,11 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
         );
 
         db.prepare(`
-          INSERT INTO device_backup_jobs (id, device_id, policy_id, engine, status, details, executed_at)
-          VALUES (?, ?, ?, ?, 'Queued', ?, ?)
-        `).run(jobId, dev.id, bp.id, bp.engine || 'restic', `Scheduled backup policy: ${bp.name || bp.id}`, nowIso);
+          INSERT INTO device_backup_jobs (id, device_id, policy_id, engine, status, details, started_at, executed_at, hostname)
+          VALUES (?, ?, ?, ?, 'Queued', ?, ?, ?, ?)
+        `).run(jobId, dev.id, bp.id, bp.engine || 'restic', `Scheduled backup policy: ${bp.name || bp.id}`, nowIso, nowIso, dev.hostname || dev.id);
 
+        // Store encrypted secret reference inside agent_tasks; unwrap ONLY at live dispatch time (H9)
         const taskPayload = JSON.stringify({
           backupJobId: jobId,
           jobId,
@@ -497,7 +518,7 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
           targetRepo: bp.target_repo || '',
           includePaths: built.includePaths,
           excludePaths: built.excludePaths,
-          env: resticPassword ? { VITRINE_PARAM_RESTIC_PASSWORD: resticPassword } : {},
+          ...(resticPassword ? { resticPasswordEncrypted: encryptVaultSecret(resticPassword) } : {}),
           shell: built.shell,
           language: built.shell,
           code: built.code
@@ -553,185 +574,191 @@ export async function runSelfHealingWatchdogSweep(): Promise<void> {
     if (monitors.length === 0) return;
 
     const onlineDevices = db
-      .prepare("SELECT * FROM devices WHERE status = 'online' AND COALESCE(lifecycle_state, 'active') = 'active'")
+      .prepare(
+        "SELECT id, hostname, tenant_id, os_type, maintenance_until, disk_total_gb, disk_free_gb, cpu_usage, ram_total_gb, ram_used_gb FROM devices WHERE status = 'online' AND COALESCE(lifecycle_state, 'active') = 'active'"
+      )
       .all() as any[];
 
-    for (const mon of monitors) {
+    const evalDeviceForMonitor = async (mon: any, scriptRow: any, dev: any) => {
       const condType = String(mon.condition_type || '').toLowerCase();
       const condValStr = String(mon.condition_value ?? mon.target_service ?? '').trim();
       const cooldownMs = Math.max(1, Number(mon.cooldown_min || 15)) * 60_000;
+
+      if (mon.tenant_id && mon.tenant_id !== dev.tenant_id) return;
+      if (isEntityInMaintenanceSuppression(dev.id, dev.tenant_id, dev.maintenance_until)) return;
+
+      let eff: ReturnType<typeof resolveEffectiveDevicePolicy>;
+      try {
+        eff = resolveEffectiveDevicePolicy(dev.id);
+      } catch {
+        return;
+      }
+      if (!eff.selfHealingEnabled) return;
+
+      const rateKey = `${mon.id}::${dev.id}`;
+      const lastCooldownTs = monitorCooldownMap.get(rateKey) || 0;
+      if (Date.now() - lastCooldownTs < cooldownMs) return;
+
+      const bucket = hourlyWatchdogRuns.get(rateKey);
+      if (bucket && bucket.hourBucket === hourBucket && bucket.count >= (eff.selfHealingMaxHourlyRuns || 3)) {
+        return;
+      }
+
+      let triggered = false;
+      let remStatus: 'Success' | 'Failed' = 'Success';
+      let remOutput = '';
+
+      const isWin = String(dev.os_type || '').toLowerCase() === 'windows';
+      const scriptLang = scriptRow?.language === 'powershell' ? 'powershell' : scriptRow?.language === 'python' ? 'python' : 'bash';
+      const isScriptCompatible = Boolean(
+        scriptRow?.code && ((isWin && scriptLang === 'powershell') || (!isWin && scriptLang === 'bash') || scriptLang === 'python')
+      );
+
+      const runCompatibleRemediation = async (): Promise<{ ok: boolean; output: string; queued?: boolean }> => {
+        if (!scriptRow?.code || !isScriptCompatible) {
+          return { ok: false, output: 'No OS-compatible remediation script configured.' };
+        }
+        let codeToRun = scriptRow.code;
+        if (isWin && scriptLang === 'powershell') {
+          const wrapped = await codeSigningService.wrapPowerShellExecutionIfSigningEnabled(codeToRun);
+          if (wrapped.error && !wrapped.command) {
+            return { ok: false, output: wrapped.error };
+          }
+          codeToRun = wrapped.command;
+        }
+        const execRes = await meshBridge.executeCommandOnNode(dev.id, codeToRun, {
+          shell: scriptLang,
+          timeoutMs: 20000
+        });
+        return {
+          ok: execRes.exitCode === 0 || Boolean(execRes.queued),
+          output: execRes.output || `Executed remediation script ${scriptRow.name}.`,
+          queued: execRes.queued
+        };
+      };
+
+      if (condType === 'service_stopped' && condValStr) {
+        const svcs = await meshBridge.getServices(dev.id);
+        const match = svcs.find((s) => s.name.toLowerCase() === condValStr.toLowerCase());
+        if (match && match.status === 'Stopped') {
+          triggered = true;
+          const maxRetries = Math.max(1, Math.min(4, Number(mon.max_retries || 2)));
+          const verifyWaitMs = Math.max(2000, Math.min(20000, Number(mon.verify_after_sec || 10) * 1000));
+          let verifiedRunning = false;
+          const logs: string[] = [];
+
+          for (let attempt = 1; attempt <= maxRetries; attempt++) {
+            const svcOk = await meshBridge.manageService(dev.id, match.name, 'start', 'watchdog');
+            logs.push(`Attempt ${attempt}/${maxRetries}: start '${match.name}' -> ${svcOk ? 'dispatched' : 'error'}`);
+            if (isScriptCompatible) {
+              const remRes = await runCompatibleRemediation();
+              if (remRes.output) logs.push(remRes.output.slice(0, 600));
+            }
+            await new Promise((r) => setTimeout(r, verifyWaitMs));
+            const recheckSvcs = await meshBridge.getServices(dev.id);
+            const afterMatch = recheckSvcs.find((s) => s.name.toLowerCase() === condValStr.toLowerCase());
+            if (!afterMatch || afterMatch.status !== 'Stopped') {
+              verifiedRunning = true;
+              logs.push(`Post-remediation verification passed after ${Math.round(verifyWaitMs / 1000)}s: '${match.name}' is Running.`);
+              break;
+            }
+          }
+          remOutput = logs.join('\n');
+          if (!verifiedRunning) remStatus = 'Failed';
+        }
+      } else if ((condType === 'disk_space_low' || condType === 'disk_low') && dev.disk_total_gb > 0) {
+        const thresholdPct = Number(condValStr || 10);
+        const freePct = (Number(dev.disk_free_gb || 0) / Number(dev.disk_total_gb)) * 100;
+        if (freePct < thresholdPct && isScriptCompatible) {
+          triggered = true;
+          const remRes = await runCompatibleRemediation();
+          remOutput = remRes.output;
+          if (!remRes.ok) remStatus = 'Failed';
+        }
+      } else if (condType === 'cpu_high' || condType === 'high_cpu') {
+        const thresholdPct = Number(condValStr || 90);
+        if (Number(dev.cpu_usage || 0) >= thresholdPct && isScriptCompatible) {
+          triggered = true;
+          const remRes = await runCompatibleRemediation();
+          remOutput = remRes.output;
+          if (!remRes.ok) remStatus = 'Failed';
+        }
+      } else if (condType === 'ram_high' || condType === 'high_ram' || condType === 'memory_high') {
+        const thresholdPct = Number(condValStr || 90);
+        const ramPct = dev.ram_total_gb > 0 ? (Number(dev.ram_used_gb || 0) / Number(dev.ram_total_gb)) * 100 : 0;
+        if (ramPct >= thresholdPct && isScriptCompatible) {
+          triggered = true;
+          const remRes = await runCompatibleRemediation();
+          remOutput = remRes.output;
+          if (!remRes.ok) remStatus = 'Failed';
+        }
+      }
+
+      if (triggered) {
+        monitorCooldownMap.set(rateKey, Date.now());
+        hourlyWatchdogRuns.set(rateKey, {
+          hourBucket,
+          count: bucket && bucket.hourBucket === hourBucket ? bucket.count + 1 : 1
+        });
+        try {
+          db.prepare(`
+            INSERT INTO remediation_logs (
+              id, monitor_id, monitor_name, device_id, hostname, script_id, status, output, executed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            `rem-${crypto.randomUUID()}`,
+            mon.id,
+            mon.name || mon.id,
+            dev.id,
+            dev.hostname || dev.id,
+            mon.remediation_script_id || 'service-restart',
+            remStatus,
+            remOutput.slice(0, 4000),
+            new Date().toISOString()
+          );
+        } catch {}
+        try {
+          const openTkt = db
+            .prepare(
+              "SELECT id FROM psa_tickets WHERE device_id = ? AND status NOT IN ('Resolved', 'Closed') AND external_provider = 'itflow' AND external_ticket_id IS NOT NULL ORDER BY created_at DESC LIMIT 1"
+            )
+            .get(dev.id) as { id?: string } | undefined;
+          if (openTkt?.id) {
+            await addItflowTicketNote({
+              localTicketId: openTkt.id,
+              author: 'Vitrine Self-Healing Watchdog',
+              body: `[Self-Healing ${remStatus}] Monitor '${mon.name || condType}':\n${remOutput.slice(0, 1500)}`,
+              noteType: 'Internal'
+            });
+          }
+        } catch {}
+        if (remStatus === 'Failed' && Boolean(mon.alert_on_failure)) {
+          try {
+            db.prepare(`
+              INSERT INTO notifications (id, tenant_id, type, title, message, severity)
+              VALUES (?, ?, 'self_healing_failure', ?, ?, 'warning')
+            `).run(
+              `notif-rem-${crypto.randomUUID()}`,
+              dev.tenant_id || null,
+              `Self-Healing Remediation Failed: ${mon.name || condType} on ${dev.hostname || dev.id}`,
+              remOutput.slice(0, 500) || 'Watchdog remediation returned a failure status.'
+            );
+          } catch {}
+        }
+      }
+    };
+
+    const CONCURRENCY = 5;
+    for (const mon of monitors) {
       const scriptRow = mon.remediation_script_id
         ? (db.prepare('SELECT id, name, language, code FROM scripts WHERE id = ?').get(mon.remediation_script_id) as
             | { id: string; name: string; language: string; code: string }
             | undefined)
         : undefined;
 
-      for (const dev of onlineDevices) {
-        if (mon.tenant_id && mon.tenant_id !== dev.tenant_id) continue;
-        if (isEntityInMaintenanceSuppression(dev.id, dev.tenant_id, dev.maintenance_until)) continue;
-
-        let eff: ReturnType<typeof resolveEffectiveDevicePolicy>;
-        try {
-          eff = resolveEffectiveDevicePolicy(dev.id);
-        } catch {
-          continue;
-        }
-        if (!eff.selfHealingEnabled) continue;
-
-        const rateKey = `${mon.id}::${dev.id}`;
-        const lastCooldownTs = monitorCooldownMap.get(rateKey) || 0;
-        if (Date.now() - lastCooldownTs < cooldownMs) continue;
-
-        const bucket = hourlyWatchdogRuns.get(rateKey);
-        if (bucket && bucket.hourBucket === hourBucket && bucket.count >= (eff.selfHealingMaxHourlyRuns || 3)) {
-          continue;
-        }
-
-        let triggered = false;
-        let remStatus: 'Success' | 'Failed' = 'Success';
-        let remOutput = '';
-
-        const isWin = String(dev.os_type || '').toLowerCase() === 'windows';
-        const scriptLang = scriptRow?.language === 'powershell' ? 'powershell' : scriptRow?.language === 'python' ? 'python' : 'bash';
-        const isScriptCompatible = Boolean(
-          scriptRow?.code && ((isWin && scriptLang === 'powershell') || (!isWin && scriptLang === 'bash') || scriptLang === 'python')
-        );
-
-        const runCompatibleRemediation = async (): Promise<{ ok: boolean; output: string; queued?: boolean }> => {
-          if (!scriptRow?.code || !isScriptCompatible) {
-            return { ok: false, output: 'No OS-compatible remediation script configured.' };
-          }
-          let codeToRun = scriptRow.code;
-          if (isWin && scriptLang === 'powershell') {
-            const wrapped = await codeSigningService.wrapPowerShellExecutionIfSigningEnabled(codeToRun);
-            if (wrapped.error && !wrapped.command) {
-              return { ok: false, output: wrapped.error };
-            }
-            codeToRun = wrapped.command;
-          }
-          const execRes = await meshBridge.executeCommandOnNode(dev.id, codeToRun, {
-            shell: scriptLang,
-            timeoutMs: 20000
-          });
-          return {
-            ok: execRes.exitCode === 0 || Boolean(execRes.queued),
-            output: execRes.output || `Executed remediation script ${scriptRow.name}.`,
-            queued: execRes.queued
-          };
-        };
-
-        if (condType === 'service_stopped' && condValStr) {
-          const svcs = await meshBridge.getServices(dev.id);
-          const match = svcs.find((s) => s.name.toLowerCase() === condValStr.toLowerCase());
-          if (match && match.status === 'Stopped') {
-            triggered = true;
-            const maxRetries = Math.max(1, Math.min(4, Number(mon.max_retries || 2)));
-            const verifyWaitMs = Math.max(2000, Math.min(20000, Number(mon.verify_after_sec || 10) * 1000));
-            let verifiedRunning = false;
-            const logs: string[] = [];
-
-            for (let attempt = 1; attempt <= maxRetries; attempt++) {
-              const svcOk = await meshBridge.manageService(dev.id, match.name, 'start', 'watchdog');
-              logs.push(`Attempt ${attempt}/${maxRetries}: start '${match.name}' -> ${svcOk ? 'dispatched' : 'error'}`);
-              if (isScriptCompatible) {
-                const remRes = await runCompatibleRemediation();
-                if (remRes.output) logs.push(remRes.output.slice(0, 600));
-              }
-              await new Promise((r) => setTimeout(r, verifyWaitMs));
-              const recheckSvcs = await meshBridge.getServices(dev.id);
-              const afterMatch = recheckSvcs.find((s) => s.name.toLowerCase() === condValStr.toLowerCase());
-              if (!afterMatch || afterMatch.status !== 'Stopped') {
-                verifiedRunning = true;
-                logs.push(`Post-remediation verification passed after ${Math.round(verifyWaitMs / 1000)}s: '${match.name}' is Running.`);
-                break;
-              }
-            }
-            remOutput = logs.join('\n');
-            if (!verifiedRunning) remStatus = 'Failed';
-          }
-        } else if (
-          (condType === 'disk_space_low' || condType === 'disk_low') &&
-          dev.disk_total_gb > 0
-        ) {
-          const thresholdPct = Number(condValStr || 10);
-          const freePct = (Number(dev.disk_free_gb || 0) / Number(dev.disk_total_gb)) * 100;
-          if (freePct < thresholdPct && isScriptCompatible) {
-            triggered = true;
-            const remRes = await runCompatibleRemediation();
-            remOutput = remRes.output;
-            if (!remRes.ok) remStatus = 'Failed';
-          }
-        } else if (condType === 'cpu_high' || condType === 'high_cpu') {
-          const thresholdPct = Number(condValStr || 90);
-          if (Number(dev.cpu_usage || 0) >= thresholdPct && isScriptCompatible) {
-            triggered = true;
-            const remRes = await runCompatibleRemediation();
-            remOutput = remRes.output;
-            if (!remRes.ok) remStatus = 'Failed';
-          }
-        } else if (condType === 'ram_high' || condType === 'high_ram' || condType === 'memory_high') {
-          const thresholdPct = Number(condValStr || 90);
-          const ramPct = dev.ram_total_gb > 0 ? (Number(dev.ram_used_gb || 0) / Number(dev.ram_total_gb)) * 100 : 0;
-          if (ramPct >= thresholdPct && isScriptCompatible) {
-            triggered = true;
-            const remRes = await runCompatibleRemediation();
-            remOutput = remRes.output;
-            if (!remRes.ok) remStatus = 'Failed';
-          }
-        }
-
-        if (triggered) {
-          monitorCooldownMap.set(rateKey, Date.now());
-          hourlyWatchdogRuns.set(rateKey, {
-            hourBucket,
-            count: bucket && bucket.hourBucket === hourBucket ? bucket.count + 1 : 1
-          });
-          try {
-            db.prepare(`
-              INSERT INTO remediation_logs (
-                id, monitor_id, monitor_name, device_id, hostname, script_id, status, output, executed_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(
-              `rem-${crypto.randomUUID()}`,
-              mon.id,
-              mon.name || mon.id,
-              dev.id,
-              dev.hostname || dev.id,
-              mon.remediation_script_id || 'service-restart',
-              remStatus,
-              remOutput.slice(0, 4000),
-              new Date().toISOString()
-            );
-          } catch {}
-          try {
-            const openTkt = db
-              .prepare(
-                "SELECT id FROM psa_tickets WHERE device_id = ? AND status NOT IN ('Resolved', 'Closed') AND external_provider = 'itflow' AND external_ticket_id IS NOT NULL ORDER BY created_at DESC LIMIT 1"
-              )
-              .get(dev.id) as { id?: string } | undefined;
-            if (openTkt?.id) {
-              await addItflowTicketNote({
-                localTicketId: openTkt.id,
-                author: 'Vitrine Self-Healing Watchdog',
-                body: `[Self-Healing ${remStatus}] Monitor '${mon.name || condType}':\n${remOutput.slice(0, 1500)}`,
-                noteType: 'Internal'
-              });
-            }
-          } catch {}
-          if (remStatus === 'Failed' && Boolean(mon.alert_on_failure)) {
-            try {
-              db.prepare(`
-                INSERT INTO notifications (id, tenant_id, type, title, message, severity)
-                VALUES (?, ?, 'self_healing_failure', ?, ?, 'warning')
-              `).run(
-                `notif-rem-${crypto.randomUUID()}`,
-                dev.tenant_id || null,
-                `Self-Healing Remediation Failed: ${mon.name || condType} on ${dev.hostname || dev.id}`,
-                remOutput.slice(0, 500) || 'Watchdog remediation returned a failure status.'
-              );
-            } catch {}
-          }
-        }
+      for (let i = 0; i < onlineDevices.length; i += CONCURRENCY) {
+        const chunk = onlineDevices.slice(i, i + CONCURRENCY);
+        await Promise.allSettled(chunk.map((dev) => evalDeviceForMonitor(mon, scriptRow, dev)));
       }
     }
   } catch {}

@@ -17,6 +17,8 @@ const SOL_DATA_TO_HOST = 0x28;
 const SOL_CONTROLS_FROM_HOST = 0x29;
 const SOL_DATA_FROM_HOST = 0x2a;
 const SOL_HEARTBEAT = 0x2b;
+const MAX_REDIR_RX_BUF = 2 * 1024 * 1024;
+const MAX_WS_BUFFERED_BYTES = 2 * 1024 * 1024;
 
 type AmtSessionKind = 'KVMR' | 'SOL ';
 
@@ -177,7 +179,7 @@ async function openAmtDeviceConn(
         JSON.stringify({
           type: 'amt_status',
           state: 'unavailable',
-          detail: `Intel AMT port 16994 unreachable via CIRA MPS or ${dev.ip_address || 'LAN'}. Ensure CIRA is provisioned and Intel vPro redirection is enabled in MEBx.`
+          detail: `Unable to reach Intel vPro hardware on ${dev.hostname}. Verify out-of-band management is provisioned and enabled.`
         })
       );
       socket.close(1011, 'AMT unreachable');
@@ -201,7 +203,6 @@ export async function handleAmtKvmWebSocket(socket: any, deviceId: string): Prom
   type KvmPhase = 'wait_start_reply' | 'wait_auth_challenge' | 'wait_auth_result' | 'rfb_live';
   let phase: KvmPhase = 'wait_start_reply';
   let rxBuf: Buffer = Buffer.alloc(0);
-  let sentBasicFallback = false;
 
   const sendStatus = (state: string, detail: string) => {
     if (socket.readyState !== 1) return;
@@ -229,6 +230,9 @@ export async function handleAmtKvmWebSocket(socket: any, deviceId: string): Prom
   conn.onData((chunk) => {
     if (phase === 'rfb_live') {
       if (socket.readyState === 1) {
+        if (typeof socket.bufferedAmount === 'number' && socket.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+          return;
+        }
         try {
           socket.send(chunk, { binary: true });
         } catch {}
@@ -236,6 +240,10 @@ export async function handleAmtKvmWebSocket(socket: any, deviceId: string): Prom
       return;
     }
 
+    if (rxBuf.length + chunk.length > MAX_REDIR_RX_BUF) {
+      conn.close();
+      return;
+    }
     rxBuf = Buffer.concat([rxBuf, chunk]);
 
     // Support direct RFB proxy/test endpoints that emit "RFB ..." banner immediately
@@ -304,12 +312,8 @@ export async function handleAmtKvmWebSocket(socket: any, deviceId: string): Prom
         if (phase === 'wait_auth_challenge' && authType === 0x04 && payload.length > 0) {
           phase = 'wait_auth_result';
           conn.write(buildAuthDigestResponsePacket(payload, 'admin', mebxPassword));
-        } else if (!sentBasicFallback) {
-          sentBasicFallback = true;
-          phase = 'wait_auth_result';
-          conn.write(buildAuthBasicPacket('admin', mebxPassword));
         } else {
-          sendStatus('error', `Intel AMT KVMR authentication failed (status=${authStatus}). Verify MEBx credential.`);
+          sendStatus('error', `Intel AMT KVMR Digest authentication failed (status=${authStatus}). Verify MEBx credential.`);
           conn.close();
           return;
         }
@@ -368,7 +372,6 @@ export async function handleAmtSolWebSocket(socket: any, deviceId: string): Prom
   type SolPhase = 'wait_start_reply' | 'wait_auth_challenge' | 'wait_auth_result' | 'wait_sol_start_reply' | 'sol_live';
   let phase: SolPhase = 'wait_start_reply';
   let rxBuf: Buffer = Buffer.alloc(0);
-  let sentBasicFallback = false;
 
   const sendStatus = (state: string, detail: string) => {
     if (socket.readyState !== 1) return;
@@ -394,6 +397,10 @@ export async function handleAmtSolWebSocket(socket: any, deviceId: string): Prom
   }
 
   conn.onData((chunk) => {
+    if (rxBuf.length + chunk.length > MAX_REDIR_RX_BUF) {
+      conn.close();
+      return;
+    }
     rxBuf = Buffer.concat([rxBuf, chunk]);
 
     while (rxBuf.length > 0) {
@@ -440,12 +447,8 @@ export async function handleAmtSolWebSocket(socket: any, deviceId: string): Prom
         if (phase === 'wait_auth_challenge' && authType === 0x04 && payload.length > 0) {
           phase = 'wait_auth_result';
           conn.write(buildAuthDigestResponsePacket(payload, 'admin', mebxPassword));
-        } else if (!sentBasicFallback) {
-          sentBasicFallback = true;
-          phase = 'wait_auth_result';
-          conn.write(buildAuthBasicPacket('admin', mebxPassword));
         } else {
-          sendStatus('error', `Intel AMT SOL authentication failed (status=${authStatus}).`);
+          sendStatus('error', `Intel AMT SOL Digest authentication failed (status=${authStatus}).`);
           conn.close();
           return;
         }

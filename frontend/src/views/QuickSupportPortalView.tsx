@@ -278,11 +278,11 @@ export const QuickSupportPortalView: React.FC = () => {
             </div>
           )}
 
-          {/* Honest Server Package & Signing Status */}
+          {/* Package Status */}
           {(preparing || sessionResult) && (
             <div
               style={{
-                padding: '1rem 1.25rem',
+                padding: '0.9rem 1.15rem',
                 borderRadius: '10px',
                 background: isLight ? 'rgba(15, 23, 42, 0.04)' : 'rgba(0, 0, 0, 0.35)',
                 border: `1px solid ${
@@ -293,50 +293,32 @@ export const QuickSupportPortalView: React.FC = () => {
                       : 'rgba(245, 158, 11, 0.32)'
                 }`,
                 display: 'flex',
-                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'space-between',
                 gap: '0.65rem'
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span
-                  style={{
-                    fontSize: '0.8rem',
-                    fontWeight: 700,
-                    color: preparing ? accent : sessionResult?.allSigned ? '#10b981' : '#f59e0b',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '0.4rem'
-                  }}
-                >
-                  <ShieldCheck size={16} />
-                  {preparing
-                    ? 'Preparing your QuickSupport launcher...'
-                    : sessionResult?.allSigned
-                      ? 'Verified & Signed Support Package Ready'
-                      : 'Support Download Ready (Unsigned / Partial Verification)'}
+              <span
+                style={{
+                  fontSize: '0.82rem',
+                  fontWeight: 600,
+                  color: preparing ? accent : sessionResult?.allSigned ? '#10b981' : '#f59e0b',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.45rem'
+                }}
+              >
+                <ShieldCheck size={16} />
+                {preparing
+                  ? 'Preparing your support download...'
+                  : sessionResult?.allSigned
+                    ? 'Verified Support Package Ready'
+                    : 'Support Download Ready'}
+              </span>
+              {sessionResult && !preparing && (
+                <span style={{ fontSize: '0.74rem', opacity: 0.78 }}>
+                  {sessionResult.allSigned ? 'Digitally Signed' : 'Temporary One-Time Session'}
                 </span>
-              </div>
-
-              {sessionResult && sessionResult.stages.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.75rem' }}>
-                  {sessionResult.stages.map((st, idx) => {
-                    const isOk = st.status === 'signed' || st.status === 'verified';
-                    const isWarn = st.status === 'bypassed';
-                    const marker = isOk ? '✓' : isWarn ? '○' : '✕';
-                    const markerColor = isOk ? '#10b981' : isWarn ? '#f59e0b' : '#ef4444';
-                    return (
-                      <div key={st.stepNumber || idx} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem' }}>
-                        <span>
-                          <span style={{ color: markerColor, fontWeight: 700, marginRight: '0.35rem' }}>{marker}</span>
-                          <strong>Step {st.stepNumber || idx + 1}:</strong> {st.description}
-                        </span>
-                        <span style={{ color: markerColor, textTransform: 'uppercase', fontSize: '0.68rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
-                          {st.status}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
               )}
             </div>
           )}
@@ -464,7 +446,7 @@ export const QuickSupportPortalView: React.FC = () => {
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
             <Terminal size={14} color="#f59e0b" />
-            <span>One-Time Enrollment Token</span>
+            <span>Single-Use Support Session</span>
           </div>
         </div>
       </div>

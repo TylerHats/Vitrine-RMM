@@ -455,7 +455,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
       setConnBaseUrl('');
       setConnApiKey('');
       setConnClientId('');
-      setConnectorNotice(`PSA connector "${connName.trim()}" saved with AES-256-GCM credential encryption.`);
+      setConnectorNotice(`PSA connector "${connName.trim()}" saved securely.`);
     }
   };
 
@@ -832,13 +832,13 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                     <td><strong>{c.name}</strong></td>
                     <td>
                       <span className="status-pill status-online" style={{ fontSize: '0.72rem' }}>
-                        {c.provider.toUpperCase()}
+                        {c.provider === 'itflow' ? 'ITFlow' : c.provider === 'halopsa' ? 'HaloPSA' : c.provider === 'autotask' ? 'Autotask PSA' : c.provider === 'connectwise' ? 'ConnectWise' : c.provider === 'generic_webhook' ? 'Custom Webhook' : c.provider}
                       </span>
                     </td>
                     <td><code>{c.base_url}</code></td>
                     <td>
                       <span style={{ color: c.has_api_key || Boolean(c.api_key) ? '#34d399' : '#94a3b8', fontSize: '0.78rem' }}>
-                        {c.has_api_key || Boolean(c.api_key) ? 'AES-256-GCM Encrypted' : 'Unauthenticated / Headerless'}
+                        {c.has_api_key || Boolean(c.api_key) ? 'Credentials Stored' : 'No Authentication'}
                       </span>
                     </td>
                     <td style={{ fontSize: '0.76rem', color: 'var(--text-dim)' }}>

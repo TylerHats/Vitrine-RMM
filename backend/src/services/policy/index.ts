@@ -18,6 +18,27 @@ export function normalizeConsentTimeoutAction(raw?: string | null): 'allow' | 'd
   return 'deny';
 }
 
+export function parseConsentSkipRoles(raw?: string | string[] | null): string[] {
+  const defaults = ['Server', 'Domain Controller'];
+  if (raw == null) return defaults;
+  let arr: any[] = [];
+  if (Array.isArray(raw)) {
+    arr = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return defaults;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) arr = parsed;
+      else return trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+    } catch {
+      return trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+    }
+  }
+  const clean = Array.from(new Set(arr.map((s) => String(s || '').trim()).filter(Boolean)));
+  return clean;
+}
+
 export interface ConditionAlertRule {
   conditionId: string;
   label: string;
@@ -467,6 +488,8 @@ export interface PolicyRule {
   requireRemoteConsent: boolean;
   consentTimeoutSec: number;
   consentTimeoutAction: 'allow' | 'deny';
+  consentSkipWhenLocked: boolean;
+  consentSkipRoles: string[];
   autoLockOnDisconnect: boolean;
   patchSchedule: string;
   patchRebootEnforcement: string;
@@ -567,6 +590,8 @@ function buildBaseEffectivePolicy(label: string, targetId: string | null): {
     requireRemoteConsent: Boolean(globalRow?.require_remote_consent ?? 1),
     consentTimeoutSec: globalRow?.consent_timeout_sec ?? 30,
     consentTimeoutAction: normalizeConsentTimeoutAction(globalRow?.consent_timeout_action),
+    consentSkipWhenLocked: Boolean(globalRow?.consent_skip_when_locked ?? 1),
+    consentSkipRoles: parseConsentSkipRoles(globalRow?.consent_skip_roles_json),
     autoLockOnDisconnect: Boolean(globalRow?.auto_lock_on_disconnect ?? 1),
     patchSchedule: globalRow?.patch_schedule ?? 'Tuesdays @ 02:00 AM',
     patchRebootEnforcement: globalRow?.patch_reboot_enforcement ?? 'Prompt 4h, then force reboot',
@@ -789,6 +814,8 @@ const SQLITE_POLICY_DEFAULTS: Record<string, unknown> = {
   require_remote_consent: 1,
   consent_timeout_sec: 30,
   consent_timeout_action: 'deny',
+  consent_skip_when_locked: 1,
+  consent_skip_roles_json: '["Server","Domain Controller"]',
   auto_lock_on_disconnect: 1,
   patch_schedule: 'Tuesdays @ 02:00 AM',
   patch_reboot_enforcement: 'Prompt 4h, then force reboot',
@@ -865,6 +892,8 @@ function applyOverrides(target: EffectiveDevicePolicy, source: any, _globalRow?:
   if (shouldApply('require_remote_consent')) target.requireRemoteConsent = Boolean(source.require_remote_consent);
   if (shouldApply('consent_timeout_sec')) target.consentTimeoutSec = Number(source.consent_timeout_sec);
   if (shouldApply('consent_timeout_action')) target.consentTimeoutAction = normalizeConsentTimeoutAction(source.consent_timeout_action);
+  if (shouldApply('consent_skip_when_locked')) target.consentSkipWhenLocked = Boolean(source.consent_skip_when_locked);
+  if (shouldApply('consent_skip_roles_json')) target.consentSkipRoles = parseConsentSkipRoles(source.consent_skip_roles_json);
   if (shouldApply('auto_lock_on_disconnect')) target.autoLockOnDisconnect = Boolean(source.auto_lock_on_disconnect);
   if (shouldApply('patch_schedule')) target.patchSchedule = source.patch_schedule;
   if (shouldApply('patch_reboot_enforcement')) target.patchRebootEnforcement = source.patch_reboot_enforcement;
@@ -1338,7 +1367,7 @@ export async function syncTicketWithExternalPsas(ticket: {
         timeoutMs: 6000,
         safety: { allowLoopback: true, allowPrivateLan: true }
       });
-      const rawText = String(res.text || '');
+      const rawText = typeof res.text === 'function' ? res.text() : String(res.text || '');
       let parsedResp: any = null;
       try {
         parsedResp = rawText ? JSON.parse(rawText) : null;
@@ -1522,12 +1551,120 @@ export async function evaluateFleetAlertConditions(): Promise<{
 }> {
   const activeDevices = db
     .prepare(
-      "SELECT d.*, t.name as tenant_name FROM devices d LEFT JOIN tenants t ON d.tenant_id = t.id WHERE COALESCE(d.lifecycle_state, 'active') = 'active'"
+      "SELECT d.id, d.hostname, d.tenant_id, d.site_id, d.device_role, d.status, d.last_seen, d.maintenance_until, d.disk_total_gb, d.disk_free_gb, d.smart_status, d.cpu_usage, d.ram_total_gb, d.ram_used_gb, d.edr_status, d.edr_name, d.bitlocker_status, d.pending_reboot, d.reboot_required, d.pending_reboot_since, d.enrolled_at, d.created_at, d.warranty_expiration, d.event_log_alerts_json, t.name as tenant_name FROM devices d LEFT JOIN tenants t ON d.tenant_id = t.id WHERE COALESCE(d.lifecycle_state, 'active') = 'active'"
     )
     .all() as any[];
   const appliances = db
     .prepare('SELECT a.*, t.name as tenant_name FROM network_appliances a LEFT JOIN tenants t ON a.tenant_id = t.id')
     .all() as any[];
+
+  // Preload alert sweep state once to avoid N+1 queries inside device loops
+  const sweepNowIso = new Date().toISOString();
+  let globalMaintenanceSuppressed = false;
+  const suppressedDeviceIds = new Set<string>();
+  const suppressedTenantIds = new Set<string>();
+  try {
+    const activeWins = db
+      .prepare(
+        `SELECT device_id, tenant_id FROM maintenance_windows
+         WHERE is_active = 1 AND suppress_alerts = 1
+           AND datetime(start_time) <= datetime(?) AND datetime(end_time) >= datetime(?)`
+      )
+      .all(sweepNowIso, sweepNowIso) as Array<{ device_id?: string | null; tenant_id?: string | null }>;
+    for (const w of activeWins) {
+      if (w.device_id) suppressedDeviceIds.add(w.device_id);
+      else if (w.tenant_id) suppressedTenantIds.add(w.tenant_id);
+      else globalMaintenanceSuppressed = true;
+    }
+  } catch {}
+
+  const openIncidentKeys = new Set<string>();
+  try {
+    const incRows = db
+      .prepare("SELECT condition_id, device_id, appliance_id FROM alert_incidents WHERE status != 'resolved'")
+      .all() as Array<{ condition_id: string; device_id?: string | null; appliance_id?: string | null }>;
+    for (const ir of incRows) {
+      if (ir.device_id) openIncidentKeys.add(`d:${ir.device_id}:${ir.condition_id}`);
+      if (ir.appliance_id) openIncidentKeys.add(`a:${ir.appliance_id}:${ir.condition_id}`);
+    }
+  } catch {}
+
+  const devicesWithOpenTickets = new Set<string>();
+  const clientsWithOpenTickets = new Set<string>();
+  try {
+    const openTktRows = db
+      .prepare("SELECT device_id, client_name FROM psa_tickets WHERE status != 'Resolved' AND status != 'Closed' AND title LIKE '[%'")
+      .all() as Array<{ device_id?: string | null; client_name?: string | null }>;
+    for (const tr of openTktRows) {
+      if (tr.device_id) devicesWithOpenTickets.add(tr.device_id);
+      if (tr.client_name) clientsWithOpenTickets.add(tr.client_name);
+    }
+  } catch {}
+
+  const topPatchByDevice = new Map<string, { kb_id?: string; cve_id?: string; cvss_score: number }>();
+  try {
+    const patchRows = db
+      .prepare(
+        "SELECT device_id, kb_id, cve_id, cvss_score FROM patches WHERE status != 'Installed' AND COALESCE(is_blacklisted, 0) = 0 AND COALESCE(cvss_score, 0) > 0 ORDER BY cvss_score DESC"
+      )
+      .all() as Array<{ device_id: string; kb_id?: string; cve_id?: string; cvss_score: number }>;
+    for (const pr of patchRows) {
+      if (!topPatchByDevice.has(pr.device_id)) topPatchByDevice.set(pr.device_id, pr);
+    }
+  } catch {}
+
+  const topSoftByDevice = new Map<string, { name: string; highest_cvss: number }>();
+  try {
+    const softRows = db
+      .prepare('SELECT device_id, name, highest_cvss FROM software_inventory WHERE cve_count > 0 AND highest_cvss > 0 ORDER BY highest_cvss DESC')
+      .all() as Array<{ device_id: string; name: string; highest_cvss: number }>;
+    for (const sr of softRows) {
+      if (!topSoftByDevice.has(sr.device_id)) topSoftByDevice.set(sr.device_id, sr);
+    }
+  } catch {}
+
+  const unackHwByDevice = new Map<string, { change_type?: string; description?: string }>();
+  try {
+    const hwRows = db
+      .prepare('SELECT device_id, change_type, description FROM hardware_history WHERE COALESCE(acknowledged, 0) = 0 ORDER BY timestamp DESC')
+      .all() as Array<{ device_id: string; change_type?: string; description?: string }>;
+    for (const hr of hwRows) {
+      if (!unackHwByDevice.has(hr.device_id)) unackHwByDevice.set(hr.device_id, hr);
+    }
+  } catch {}
+
+  const driftNetByDevice = new Map<string, { ssid?: string; subnet?: string; gateway_ip?: string }>();
+  try {
+    const netRows = db
+      .prepare('SELECT device_id, ssid, subnet, gateway_ip FROM network_history WHERE is_flagged_drift = 1 AND disconnected_at IS NULL ORDER BY connected_at DESC')
+      .all() as Array<{ device_id: string; ssid?: string; subnet?: string; gateway_ip?: string }>;
+    for (const nr of netRows) {
+      if (!driftNetByDevice.has(nr.device_id)) driftNetByDevice.set(nr.device_id, nr);
+    }
+  } catch {}
+
+  const warrantyByDevice = new Map<string, { warranty_expiration?: string; manufacturer?: string }>();
+  try {
+    const warRows = db.prepare('SELECT device_id, warranty_expiration, manufacturer FROM oem_warranties').all() as Array<{
+      device_id: string;
+      warranty_expiration?: string;
+      manufacturer?: string;
+    }>;
+    for (const wr of warRows) {
+      warrantyByDevice.set(wr.device_id, wr);
+    }
+  } catch {}
+
+  const recentLapsByDevice = new Map<string, { username?: string }>();
+  try {
+    const recentCutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+    const lapsRows = db
+      .prepare("SELECT device_id, username FROM audit_logs WHERE action = 'LAPS Ephemeral Access' AND timestamp >= ? ORDER BY timestamp DESC")
+      .all(recentCutoff) as Array<{ device_id?: string; username?: string }>;
+    for (const lr of lapsRows) {
+      if (lr.device_id && !recentLapsByDevice.has(lr.device_id)) recentLapsByDevice.set(lr.device_id, lr);
+    }
+  } catch {}
 
   const triggeredConditions: Array<{
     entityName: string;
@@ -1552,12 +1689,23 @@ export async function evaluateFleetAlertConditions(): Promise<{
     isAppliance = false,
     tenantId?: string | null
   ) => {
+    const incKey = `${isAppliance ? 'a' : 'd'}:${entityId}:${rule.conditionId}`;
+    const hasOpenInc = openIncidentKeys.has(incKey);
+    const mayHaveOpenTicket =
+      rule.autoResolveTicket &&
+      (isAppliance ? clientsWithOpenTickets.has(clientName || 'Global MSP') : devicesWithOpenTickets.has(entityId));
+    if (!hasOpenInc && !mayHaveOpenTicket) {
+      return;
+    }
+
     // 1. Resolve open alert_incidents row if present
-    const openInc = db
-      .prepare(
-        "SELECT id FROM alert_incidents WHERE condition_id = ? AND ((? = 0 AND device_id = ?) OR (? = 1 AND appliance_id = ?)) AND status != 'resolved' LIMIT 1"
-      )
-      .get(rule.conditionId, isAppliance ? 1 : 0, entityId, isAppliance ? 1 : 0, entityId) as { id?: string } | undefined;
+    const openInc = hasOpenInc
+      ? (db
+          .prepare(
+            "SELECT id FROM alert_incidents WHERE condition_id = ? AND ((? = 0 AND device_id = ?) OR (? = 1 AND appliance_id = ?)) AND status != 'resolved' LIMIT 1"
+          )
+          .get(rule.conditionId, isAppliance ? 1 : 0, entityId, isAppliance ? 1 : 0, entityId) as { id?: string } | undefined)
+      : undefined;
 
     if (openInc?.id) {
       db.prepare("UPDATE alert_incidents SET status = 'resolved', resolved_at = ? WHERE id = ?").run(
@@ -1839,7 +1987,13 @@ export async function evaluateFleetAlertConditions(): Promise<{
   };
 
   for (const d of activeDevices) {
-    if (isEntityInMaintenanceSuppression(d.id, d.tenant_id, d.maintenance_until)) {
+    const devMaintUntil = d.maintenance_until ? parseSqlTimestampMs(d.maintenance_until) : NaN;
+    if (
+      globalMaintenanceSuppressed ||
+      suppressedDeviceIds.has(d.id) ||
+      (d.tenant_id && suppressedTenantIds.has(d.tenant_id)) ||
+      (!Number.isNaN(devMaintUntil) && devMaintUntil > Date.now())
+    ) {
       suppressedByMaintenance++;
       continue;
     }
@@ -2008,16 +2162,10 @@ export async function evaluateFleetAlertConditions(): Promise<{
     // 8. Critical CVE Detected (CVSS >= X)
     const cveRule = findRule('critical_cve_detected');
     if (cveRule && cveRule.enabled) {
-      const critPatch = db
-        .prepare(
-          "SELECT kb_id, cve_id, cvss_score FROM patches WHERE device_id = ? AND status != 'Installed' AND COALESCE(is_blacklisted, 0) = 0 AND COALESCE(cvss_score, 0) >= ? ORDER BY cvss_score DESC LIMIT 1"
-        )
-        .get(d.id, cveRule.thresholdValue) as { kb_id?: string; cve_id?: string; cvss_score?: number } | undefined;
-      const critSoft = db
-        .prepare(
-          'SELECT name, highest_cvss FROM software_inventory WHERE device_id = ? AND cve_count > 0 AND highest_cvss >= ? ORDER BY highest_cvss DESC LIMIT 1'
-        )
-        .get(d.id, cveRule.thresholdValue) as { name?: string; highest_cvss?: number } | undefined;
+      const topPatch = topPatchByDevice.get(d.id);
+      const critPatch = topPatch && topPatch.cvss_score >= cveRule.thresholdValue ? topPatch : undefined;
+      const topSoft = topSoftByDevice.get(d.id);
+      const critSoft = topSoft && topSoft.highest_cvss >= cveRule.thresholdValue ? topSoft : undefined;
 
       if (critPatch || critSoft) {
         const desc = critPatch
@@ -2032,11 +2180,7 @@ export async function evaluateFleetAlertConditions(): Promise<{
     // 9. Hardware Component Drift / Physical Tamper
     const hwRule = findRule('hardware_tamper_drift');
     if (hwRule && hwRule.enabled && eff.hardwareAuditEnabled) {
-      const unackHw = db
-        .prepare(
-          'SELECT change_type, description FROM hardware_history WHERE device_id = ? AND COALESCE(acknowledged, 0) = 0 ORDER BY timestamp DESC LIMIT 1'
-        )
-        .get(d.id) as { change_type?: string; description?: string } | undefined;
+      const unackHw = unackHwByDevice.get(d.id);
       if (unackHw) {
         await dispatchConditionAlert(
           d.id,
@@ -2055,11 +2199,7 @@ export async function evaluateFleetAlertConditions(): Promise<{
     // 10. Network / Untrusted Gateway or Rogue Subnet Drift
     const netRule = findRule('network_rogue_drift');
     if (netRule && netRule.enabled && eff.networkDriftDetectionEnabled) {
-      const driftNet = db
-        .prepare(
-          'SELECT ssid, subnet, gateway_ip FROM network_history WHERE device_id = ? AND is_flagged_drift = 1 AND disconnected_at IS NULL ORDER BY connected_at DESC LIMIT 1'
-        )
-        .get(d.id) as { ssid?: string; subnet?: string; gateway_ip?: string } | undefined;
+      const driftNet = driftNetByDevice.get(d.id);
       if (driftNet) {
         await dispatchConditionAlert(
           d.id,
@@ -2078,9 +2218,7 @@ export async function evaluateFleetAlertConditions(): Promise<{
     // 11. OEM Hardware Warranty Expiring < X Days
     const warRule = findRule('warranty_expiring');
     if (warRule && warRule.enabled) {
-      const war = db
-        .prepare('SELECT warranty_expiration, manufacturer FROM oem_warranties WHERE device_id = ?')
-        .get(d.id) as { warranty_expiration?: string; manufacturer?: string } | undefined;
+      const war = warrantyByDevice.get(d.id);
       const expDateStr = war?.warranty_expiration || d.warranty_expiration;
       if (expDateStr) {
         const daysLeft = (new Date(expDateStr).getTime() - Date.now()) / (1000 * 86400);
@@ -2102,15 +2240,10 @@ export async function evaluateFleetAlertConditions(): Promise<{
       }
     }
 
-    // 12. LAPS Admin Secret Access / Break-Glass Audit Event (within last 15m — SQLite datetime() normalized!)
+    // 12. LAPS Admin Secret Access / Break-Glass Audit Event (within last 15m)
     const lapsRule = findRule('laps_secret_access');
     if (lapsRule && lapsRule.enabled) {
-      const recentCutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
-      const lapsAudit = db
-        .prepare(
-          "SELECT username, action FROM audit_logs WHERE device_id = ? AND action = 'LAPS Ephemeral Access' AND datetime(timestamp) >= datetime(?) ORDER BY timestamp DESC LIMIT 1"
-        )
-        .get(d.id, recentCutoff) as { username?: string; action?: string } | undefined;
+      const lapsAudit = recentLapsByDevice.get(d.id);
       if (lapsAudit) {
         await dispatchConditionAlert(
           d.id,

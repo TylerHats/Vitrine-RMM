@@ -4,8 +4,13 @@
 #include "posix_telemetry.hpp"
 
 #include <dirent.h>
+#include <fcntl.h>
+#include <mutex>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
+#include <unordered_map>
 
 namespace vitrine_posix {
 
@@ -83,6 +88,121 @@ inline void enqueueTrayInboxItem(const std::string& trayDir, uint64_t seq, const
 #endif
 }
 
+// Shared nonce registry used by both tray inbox issue and outbox verification
+inline bool managePosixRebootNonceRegistry(bool isIssue, std::string& nonceInOut) {
+  static std::mutex mtx;
+  static std::unordered_map<std::string, int64_t> active;
+  int64_t now = static_cast<int64_t>(std::time(nullptr));
+  std::lock_guard<std::mutex> lk(mtx);
+  for (auto it = active.begin(); it != active.end();) {
+    if (it->second <= now) it = active.erase(it);
+    else ++it;
+  }
+  if (isIssue) {
+    uint8_t rnd[16]{};
+    int rfd = ::open("/dev/urandom", O_RDONLY);
+    if (rfd >= 0) {
+      ssize_t got = 0;
+      while (got < static_cast<ssize_t>(sizeof(rnd))) {
+        ssize_t n = ::read(rfd, rnd + got, sizeof(rnd) - static_cast<size_t>(got));
+        if (n <= 0) break;
+        got += n;
+      }
+      ::close(rfd);
+    }
+    char hex[33]{};
+    for (size_t i = 0; i < sizeof(rnd); ++i) std::snprintf(hex + i * 2, 3, "%02x", rnd[i]);
+    nonceInOut = hex;
+    active[nonceInOut] = now + 1800;
+    return true;
+  }
+  if (nonceInOut.empty()) return false;
+  auto it = active.find(nonceInOut);
+  if (it == active.end() || it->second <= now) return false;
+  active.erase(it);
+  return true;
+}
+
+inline bool readOutboxFileBoundedSafe(const std::string& fp, std::string& outRaw) {
+  outRaw.clear();
+  int fd = ::open(fp.c_str(), O_RDONLY | O_NOFOLLOW);
+  if (fd < 0) return false;
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 65536) {
+    ::close(fd);
+    return false;
+  }
+  outRaw.resize(static_cast<size_t>(st.st_size));
+  size_t off = 0;
+  while (off < outRaw.size()) {
+    ssize_t r = ::read(fd, &outRaw[off], outRaw.size() - off);
+    if (r <= 0) break;
+    off += static_cast<size_t>(r);
+  }
+  ::close(fd);
+  outRaw.resize(off);
+  return true;
+}
+
+inline void sendPosixConsentResponseDual(
+    const std::string& srvUrl,
+    const std::string& token,
+    const std::string& deviceId,
+    const std::string& requestId,
+    const std::string& decision,
+    const std::string& autoReason,
+    bool allowSelfSigned,
+    WsClient* ws) {
+  if (requestId.empty()) return;
+  std::ostringstream js;
+  js << "{\"type\":\"consent_response\",\"deviceId\":\"" << jsonEscape(deviceId)
+     << "\",\"requestId\":\"" << jsonEscape(requestId)
+     << "\",\"decision\":\"" << (decision == "approved" ? "approved" : "denied") << "\"";
+  if (!autoReason.empty()) {
+    js << ",\"autoReason\":\"" << jsonEscape(autoReason) << "\"";
+  }
+  js << "}";
+  if (ws && ws->connected) {
+    ws->sendText(js.str());
+    return;
+  }
+  if (!srvUrl.empty() && !token.empty()) {
+    httpPostJson(srvUrl + "/api/agent/consent-response", js.str(),
+        {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", token}},
+        allowSelfSigned, 10000);
+  }
+}
+
+inline bool isPosixSessionLockedOrLogin() {
+#ifdef __APPLE__
+  std::string consoleUser = trimStr(runSimpleCmd("stat -f '%Su' /dev/console 2>/dev/null || true"));
+  if (consoleUser.empty() || consoleUser == "root" || consoleUser == "loginwindow") {
+    return true;
+  }
+  std::string cgLock = trimStr(runSimpleCmd(
+      "python3 -c 'import Quartz; d=Quartz.CGSessionCopyCurrentDictionary() or {}; print(1 if d.get(\"CGSSessionScreenIsLocked\") else 0)' 2>/dev/null || true"));
+  if (cgLock == "1") return true;
+  return false;
+#else
+  std::string hasLoginctl = trimStr(runSimpleCmd("command -v loginctl >/dev/null 2>&1 && echo 1 || echo 0"));
+  if (hasLoginctl != "1") {
+    const char* d = ::getenv("DISPLAY");
+    const char* w = ::getenv("WAYLAND_DISPLAY");
+    return !(d && d[0]) && !(w && w[0]);
+  }
+  std::string out = trimStr(runSimpleCmd(
+      "for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do "
+      "  vals=$(loginctl show-session \"$s\" -p Class -p LockedHint -p Type -p State --value 2>/dev/null | tr '\\n' '|'); "
+      "  case \"$vals\" in "
+      "    greeter\\|*\\|*x11\\|active*|greeter\\|*\\|*wayland\\|active*) echo LOCKED; exit 0;; "
+      "    user\\|yes\\|x11\\|active*|user\\|yes\\|wayland\\|active*) echo LOCKED; exit 0;; "
+      "    user\\|no\\|x11\\|active*|user\\|no\\|wayland\\|active*) echo UNLOCKED; exit 0;; "
+      "  esac; "
+      "done; echo NO_ACTIVE_GUI"));
+  return (out == "LOCKED" || out == "NO_ACTIVE_GUI");
+#endif
+}
+
 inline void flushTrayOutbox(
     const std::string& trayDir,
     const std::string& srvUrl,
@@ -112,17 +232,27 @@ inline void flushTrayOutbox(
   std::sort(files.begin(), files.end());
 
   for (const std::string& fp : files) {
-    struct stat lst{};
-    if (::lstat(fp.c_str(), &lst) != 0 || S_ISLNK(lst.st_mode)) continue;
-    std::string raw = readTextFile(fp);
+    std::string raw;
+    bool okRead = readOutboxFileBoundedSafe(fp, raw);
     ::unlink(fp.c_str());
+    if (!okRead) continue;
     JsonVal item;
     if (!parseJson(raw, item) || item.type != JsonVal::J_OBJ) continue;
     std::string act = item.getStr("action", "chat");
     if (act == "reboot") {
-      if (::fork() == 0) {
-        ::execl("/sbin/shutdown", "shutdown", "-r", "+0", "Restart approved via IT Support prompt", nullptr);
-        ::_exit(1);
+      std::string nonce = trimStr(item.getStr("nonce"));
+      if (managePosixRebootNonceRegistry(false, nonce)) {
+        if (::fork() == 0) {
+          ::execl("/sbin/shutdown", "shutdown", "-r", "+0", "Restart approved via IT Support prompt", nullptr);
+          ::_exit(1);
+        }
+      }
+    } else if (act == "consent_response" && !srvUrl.empty() && !token.empty()) {
+      std::string reqId = trimStr(item.getStr("requestId"));
+      std::string dec = trimStr(item.getStr("decision", "denied"));
+      std::string autoR = trimStr(item.getStr("autoReason"));
+      if (!reqId.empty()) {
+        sendPosixConsentResponseDual(srvUrl, token, deviceId, reqId, dec, autoR, allowSelfSigned, ws);
       }
     } else if (act == "chat" && !srvUrl.empty() && !token.empty()) {
       std::string msg = trimStr(item.getStr("message"));
@@ -502,10 +632,15 @@ inline bool performPosixOtaUpdate(
     outErr = "Failed to stage OTA binary to disk";
     return false;
   }
-  if (!expectedSha256.empty()) {
+  if (expectedSha256.size() != 64) {
+    ::unlink(tmpExe.c_str());
+    outErr = "OTA SHA-256 checksum is required for fail-closed verification";
+    return false;
+  }
+  {
     std::string actual = trimStr(runSimpleCmd(
         "(sha256sum \"" + tmpExe + "\" 2>/dev/null || shasum -a 256 \"" + tmpExe + "\" 2>/dev/null) | awk '{print $1}'"));
-    if (toLowerAscii(actual) != toLowerAscii(expectedSha256)) {
+    if (actual.empty() || toLowerAscii(actual) != toLowerAscii(expectedSha256)) {
       ::unlink(tmpExe.c_str());
       outErr = "OTA SHA-256 verification failed";
       return false;
@@ -517,6 +652,138 @@ inline bool performPosixOtaUpdate(
     return false;
   }
   return true;
+}
+
+inline void handlePosixRemoteConsentPrompt(
+    const std::string& baseDir,
+    const std::string& trayDir,
+    const std::string& srvUrl,
+    const std::string& token,
+    const std::string& deviceId,
+    bool allowSelfSigned,
+    bool headlessMode,
+    const JsonVal& payload,
+    WsClient* ws,
+    uint64_t& traySeq) {
+  std::string reqId = payload.getStr("requestId");
+  if (reqId.empty()) return;
+  bool skipLocked = payload.getBool("skipWhenLocked", true);
+  int timeoutSec = static_cast<int>(std::max<int64_t>(5, std::min<int64_t>(300, payload.getInt("timeoutSec", 30))));
+  std::string timeoutAct = toLowerAscii(payload.getStr("timeoutAction", "deny")) == "allow" ? "approved" : "denied";
+
+  if (skipLocked && isPosixSessionLockedOrLogin()) {
+    sendPosixConsentResponseDual(srvUrl, token, deviceId, reqId, "approved", "login_screen_or_locked", allowSelfSigned, ws);
+    return;
+  }
+
+  std::string reqBy = payload.getStr("requestedBy", "Administrator");
+  std::string reason = payload.getStr("reason", "Interactive remote support session");
+  std::string safeReqId = sanitizeId(reqId, "req", 64);
+
+#ifdef __APPLE__
+  int hEc = 1;
+  std::string hSo, hSe;
+  runCommandWithTimeout("pgrep -x VitrineHelper >/dev/null 2>&1", "bash", {}, 4, hEc, hSo, hSe);
+  if (hEc == 0) {
+    enqueueTrayInboxItem(trayDir, ++traySeq, "{\"type\":\"remote_consent_prompt\",\"payload\":" + serializeJson(payload) + "}", false);
+    std::string ackFile = trayDir + "/outbox/consent-ack-" + safeReqId + ".json";
+    std::thread([ackFile, reqId, srvUrl, token, deviceId, allowSelfSigned, timeoutSec, timeoutAct]() {
+      for (int i = 0; i < (timeoutSec + 3) * 2; ++i) {
+        std::string raw;
+        if (readOutboxFileBoundedSafe(ackFile, raw)) {
+          ::unlink(ackFile.c_str());
+          JsonVal cj;
+          if (parseJson(raw, cj) && cj.type == JsonVal::J_OBJ) {
+            std::string dec = cj.getStr("decision", timeoutAct);
+            std::string autoR = cj.getStr("autoReason");
+            sendPosixConsentResponseDual(srvUrl, token, deviceId, reqId, dec, autoR, allowSelfSigned, nullptr);
+            return;
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      }
+      sendPosixConsentResponseDual(srvUrl, token, deviceId, reqId, timeoutAct, "timeout", allowSelfSigned, nullptr);
+    }).detach();
+    return;
+  }
+  std::thread([reqId, reqBy, reason, srvUrl, token, deviceId, allowSelfSigned, timeoutSec, timeoutAct]() {
+    std::map<std::string, std::string> envVars;
+    envVars["VITRINE_C_MSG"] = reqBy + " is requesting remote desktop access to this Mac.\n\nReason: " + reason;
+    envVars["VITRINE_C_TSEC"] = std::to_string(timeoutSec);
+    int ec = 1;
+    std::string so, se;
+    runCommandWithTimeout(
+        "osascript -e 'display dialog (system attribute \"VITRINE_C_MSG\") with title \"Remote Support Consent\" buttons {\"Deny\", \"Allow\"} default button \"Deny\" giving up after ((system attribute \"VITRINE_C_TSEC\") as integer)'",
+        "bash", envVars, timeoutSec + 5, ec, so, se);
+    std::string dec = timeoutAct;
+    std::string autoR = "timeout";
+    if (ec == 0 && so.find("gave up:true") == std::string::npos) {
+      if (so.find("button returned:Allow") != std::string::npos) {
+        dec = "approved"; autoR.clear();
+      } else {
+        dec = "denied"; autoR.clear();
+      }
+    }
+    sendPosixConsentResponseDual(srvUrl, token, deviceId, reqId, dec, autoR, allowSelfSigned, nullptr);
+  }).detach();
+  (void)baseDir;
+  (void)headlessMode;
+#else
+  if (headlessMode) {
+    sendPosixConsentResponseDual(srvUrl, token, deviceId, reqId, timeoutAct, "headless_no_ui", allowSelfSigned, ws);
+    return;
+  }
+  int tEc = 1;
+  std::string tSo, tSe;
+  runCommandWithTimeout("pgrep -f vitrine-tray.py >/dev/null 2>&1", "bash", {}, 4, tEc, tSo, tSe);
+  if (tEc == 0) {
+    enqueueTrayInboxItem(trayDir, ++traySeq, "{\"type\":\"remote_consent_prompt\",\"payload\":" + serializeJson(payload) + "}", false);
+    return;
+  }
+  std::thread([reqId, reqBy, reason, srvUrl, token, deviceId, allowSelfSigned, timeoutSec, timeoutAct]() {
+    std::map<std::string, std::string> envVars;
+    envVars["VITRINE_C_MSG"] = reqBy + " is requesting permission to view and control this screen.\n\nReason: " + reason;
+    envVars["VITRINE_C_TSEC"] = std::to_string(timeoutSec);
+    std::string guiSh = R"SH(
+DISP_LINE=$(ps -eo user=,args= | grep -E "Xorg|gnome-shell|plasmashell|xfce4-session|wayfire|sway" | head -n1 || true)
+U=$(echo "$DISP_LINE" | awk '{print $1}')
+[ -z "$U" ] && U=$(who | awk 'NR==1{print $1}')
+[ -z "$U" ] && U=root
+UID_NUM=$(id -u "$U" 2>/dev/null || echo 1000)
+export DISPLAY=${DISPLAY:-:0}
+export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$UID_NUM/bus}
+if command -v zenity >/dev/null 2>&1; then
+  if [ "$(id -u)" -eq 0 ] && [ "$U" != "root" ] && command -v su >/dev/null 2>&1; then
+    su -s /bin/sh "$U" -c "DISPLAY=$DISPLAY DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS zenity --question --title='Remote Support Consent' --text=\"$VITRINE_C_MSG\" --ok-label='Allow' --cancel-label='Deny' --timeout=$VITRINE_C_TSEC" 2>/dev/null
+  else
+    zenity --question --title='Remote Support Consent' --text="$VITRINE_C_MSG" --ok-label='Allow' --cancel-label='Deny' --timeout="$VITRINE_C_TSEC" 2>/dev/null
+  fi
+  ec=$?
+  [ $ec -eq 0 ] && echo "ALLOW" || { [ $ec -eq 1 ] && echo "DENY" || echo "TIMEOUT"; }
+elif command -v kdialog >/dev/null 2>&1; then
+  if [ "$(id -u)" -eq 0 ] && [ "$U" != "root" ] && command -v su >/dev/null 2>&1; then
+    su -s /bin/sh "$U" -c "DISPLAY=$DISPLAY DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS kdialog --title 'Remote Support Consent' --yesno \"$VITRINE_C_MSG\" --yes-label Allow --no-label Deny" 2>/dev/null
+  else
+    kdialog --title 'Remote Support Consent' --yesno "$VITRINE_C_MSG" --yes-label Allow --no-label Deny 2>/dev/null
+  fi
+  [ $? -eq 0 ] && echo "ALLOW" || echo "DENY"
+else
+  echo "NO_UI"
+fi
+)SH";
+    int ec = 1;
+    std::string so, se;
+    runCommandWithTimeout(guiSh, "bash", envVars, timeoutSec + 3, ec, so, se);
+    std::string out = trimStr(so);
+    std::string dec = timeoutAct;
+    std::string autoR = "timeout";
+    if (out == "ALLOW") { dec = "approved"; autoR.clear(); }
+    else if (out == "DENY") { dec = "denied"; autoR.clear(); }
+    else if (out == "NO_UI") { autoR = "prompt_unavailable"; }
+    sendPosixConsentResponseDual(srvUrl, token, deviceId, reqId, dec, autoR, allowSelfSigned, nullptr);
+  }).detach();
+  (void)baseDir;
+#endif
 }
 
 inline bool executeAgentTask(
@@ -543,6 +810,12 @@ inline bool executeAgentTask(
     if (!pj.empty()) parseJson(pj, payload);
   }
 
+  if (ttype == "remote_consent_prompt") {
+    handlePosixRemoteConsentPrompt(baseDir, trayDir, srvUrl, token, deviceId, allowSelfSigned, headlessMode, payload, ws, traySeq);
+    sendTaskResult(srvUrl, token, deviceId, taskId, 0, "Consent prompt dispatched", "", "", allowSelfSigned, ws);
+    return true;
+  }
+
   if (ttype == "tray_notify") {
     enqueueTrayInboxItem(trayDir, ++traySeq, serializeJson(taskVal), headlessMode);
     sendTaskResult(srvUrl, token, deviceId, taskId, 0,
@@ -552,7 +825,15 @@ inline bool executeAgentTask(
   }
 
   if (ttype == "show_notice" || ttype == "reboot_prompt") {
-    enqueueTrayInboxItem(trayDir, ++traySeq, serializeJson(taskVal), headlessMode);
+    if (ttype == "reboot_prompt") {
+      std::string issuedNonce;
+      managePosixRebootNonceRegistry(true, issuedNonce);
+      std::string itemJson = "{\"id\":\"" + jsonEscape(taskId) + "\",\"type\":\"reboot_prompt\",\"nonce\":\"" +
+          jsonEscape(issuedNonce) + "\",\"payload\":" + serializeJson(payload) + "}";
+      enqueueTrayInboxItem(trayDir, ++traySeq, itemJson, headlessMode);
+    } else {
+      enqueueTrayInboxItem(trayDir, ++traySeq, serializeJson(taskVal), headlessMode);
+    }
     if (headlessMode) {
       sendTaskResult(srvUrl, token, deviceId, taskId, 0, "Headless endpoint recorded notice", "", "", allowSelfSigned, ws);
       return true;

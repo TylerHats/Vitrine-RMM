@@ -247,7 +247,7 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
             style={{ padding: '0.2rem 0.6rem', fontSize: '0.73rem' }}
             onClick={() => switchContext('system', tab.shell)}
           >
-            {osType === 'windows' ? 'SYSTEM' : 'root (UID 0)'}
+            {osType === 'windows' ? 'SYSTEM' : 'root'}
           </button>
           <button
             type="button"
@@ -277,7 +277,7 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
                 style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
                 onClick={() => switchContext(tab.runAs, 'cmd')}
               >
-                CMD.exe
+                CMD
               </button>
             </>
           ) : osType === 'macos' ? (
@@ -327,11 +327,13 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
           >
             {wsState === 'connected'
               ? terminalMode === 'pty'
-                ? 'Native ConPTY/PTY'
+                ? 'Interactive'
                 : terminalMode === 'line_fallback'
-                  ? 'RPC Fallback'
-                  : 'Attaching...'
-              : wsState}
+                  ? 'Basic Mode'
+                  : 'Connecting...'
+              : wsState === 'connecting'
+                ? 'Connecting'
+                : 'Disconnected'}
           </span>
           {wsState === 'disconnected' && (
             <button type="button" className="btn-glass" style={{ padding: '0.18rem 0.45rem', fontSize: '0.7rem' }} onClick={() => setReconnectSeq((n) => n + 1)}>
@@ -367,9 +369,9 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
       />
 
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.72rem', color: 'var(--text-dim)' }}>
-        <span>Interactive ANSI/ConPTY terminal running as {identityBadge}.</span>
+        <span>Connected to terminal session as {identityBadge}.</span>
         {terminalMode === 'line_fallback' && (
-          <span style={{ color: '#fbbf24' }}>RPC line fallback ({terminalModeReason || 'PTY unavailable'})</span>
+          <span style={{ color: '#fbbf24' }}>Basic command mode ({terminalModeReason || 'interactive shell unavailable'})</span>
         )}
       </div>
     </div>

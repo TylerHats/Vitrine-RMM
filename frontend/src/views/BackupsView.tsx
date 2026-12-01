@@ -76,7 +76,7 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
     setBucketOrShare('');
     setSecret('');
     setResticPw('');
-    setNotice('✓ Restic backup target stored in vault.');
+    setNotice('✓ Encrypted backup target saved.');
     load();
   };
 
@@ -84,10 +84,10 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }} id="endpoint-backups-view">
       <div>
         <h2 style={{ fontFamily: 'var(--font-heading)', fontSize: '1.5rem', fontWeight: 700 }}>
-          Endpoint File &amp; Folder Backups (Auto-Restic)
+          Endpoint File &amp; Folder Backups
         </h2>
         <span style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
-          Configure Local, auto-mounted SMB/NFS shares, S3/B2, or append-only Restic REST repositories with encrypted snapshots &amp; granular file recovery
+          Configure local storage, SMB/NFS shares, S3/B2 cloud buckets, or append-only backup servers with encrypted snapshots and file recovery
         </span>
       </div>
 
@@ -108,19 +108,19 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
       {canMutate && (
         <div className="glass-card">
           <h3 style={{ fontSize: '1rem', fontWeight: 600, marginBottom: '0.85rem' }}>
-            Add Storage Repository Target
+            Add Backup Storage Target
           </h3>
           <form onSubmit={handleAddTarget} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.65rem', alignItems: 'end' }}>
             <div>
               <label className="form-label">Target Name</label>
-              <input className="glass-input" required value={name} onChange={(e) => setName(e.target.value)} placeholder="Primary S3 Vault" />
+              <input className="glass-input" required value={name} onChange={(e) => setName(e.target.value)} placeholder="Primary Cloud Vault" />
             </div>
             <div>
-              <label className="form-label">Backend Type</label>
+              <label className="form-label">Storage Provider</label>
               <select className="glass-select" value={targetType} onChange={(e) => setTargetType(e.target.value as any)}>
                 <option value="s3">S3 / Backblaze / MinIO</option>
-                <option value="rest">Restic REST Server (Append-Only)</option>
-                <option value="smb">SMB / CIFS Share (Auto-Mount)</option>
+                <option value="rest">Append-Only Backup Server</option>
+                <option value="smb">SMB / CIFS Network Share</option>
                 <option value="nfs">NFS Export / Mount Path</option>
                 <option value="local">Local / USB Path</option>
               </select>
@@ -136,7 +136,7 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
                   targetType === 's3'
                     ? 's3.us-west-004.backblazeb2.com'
                     : targetType === 'rest'
-                      ? 'restic.example.com:8000'
+                      ? 'backup.example.com:8000'
                       : targetType === 'smb'
                         ? '//fileserver.local/backups'
                         : '/mnt/backups/endpoints'
@@ -145,7 +145,7 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
             </div>
             <div>
               <label className="form-label">Bucket / Subfolder</label>
-              <input className="glass-input" value={bucketOrShare} onChange={(e) => setBucketOrShare(e.target.value)} placeholder="client-restic-backups" />
+              <input className="glass-input" value={bucketOrShare} onChange={(e) => setBucketOrShare(e.target.value)} placeholder="client-endpoint-backups" />
             </div>
             <div>
               <label className="form-label">Access Key / Username</label>
@@ -156,7 +156,7 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
               <input type="password" className="glass-input" value={secret} onChange={(e) => setSecret(e.target.value)} placeholder="Encrypted at rest" />
             </div>
             <div>
-              <label className="form-label">Restic Repo Encryption Pass *</label>
+              <label className="form-label">Repository Encryption Password *</label>
               <input type="password" required className="glass-input" value={resticPw} onChange={(e) => setResticPw(e.target.value)} placeholder="Required" />
             </div>
             <button type="submit" className="btn-glass btn-primary">
@@ -256,7 +256,7 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
                   try {
                     const res = await fetchDeviceResticSnapshots(selectedDeviceId, selectedTargetId);
                     setSnapshots(res.snapshots || []);
-                    setNotice(`Loaded ${res.snapshots?.length || 0} Restic snapshot(s).`);
+                    setNotice(`Loaded ${res.snapshots?.length || 0} snapshot(s).`);
                   } finally {
                     setBusy(false);
                   }

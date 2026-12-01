@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Mail,
   Shield,
+  ShieldCheck,
   Palette,
   CheckCircle2,
   Send,
@@ -53,6 +54,16 @@ import {
   BackupPolicy,
   Policy
 } from '../types/index.js';
+import {
+  formatBackupEngine,
+  formatBackupTargetType,
+  formatBackupTriggerType,
+  formatDeviceStatus,
+  formatFieldType,
+  formatOsLabel,
+  formatPolicyTier,
+  formatRoleLabel
+} from '../utils/displayFormatters.js';
 import {
   updateSettings,
   uploadBrandLogo,
@@ -771,7 +782,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const confirmMsg =
       mode === 'archive_preserve'
         ? `Offboard client "${t.name}" into the Data Archive Vault? All endpoints, BitLocker recovery keys, LAPS history, and notes will be preserved in their last-known state while online agents cleanly uninstall.`
-        : `PERMANENTLY DELETE client "${t.name}"? A tombstone will be recorded so any sleeping agent that wakes up later will quietly offboard itself, and all client records will be permanently purged.`;
+        : `PERMANENTLY DELETE client "${t.name}"? A decommission record will be stored so any offline agent that reconnects later will automatically uninstall itself, and all client records will be permanently purged.`;
     if (!confirm(confirmMsg)) return;
     const res = await offboardTenant(t.id, {
       mode: mode === 'archive_preserve' ? 'archive_client' : 'delete_client_permanently',
@@ -898,9 +909,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       `Generated: ${new Date().toISOString()}`,
       '',
       'IMPORTANT: Store this passphrase in an external vault (1Password, Bitwarden, Keeper).',
-      'Required to decrypt .vrmm-backup.gz archives during bare-metal or cross-machine restoration.',
+      'Required to decrypt backup archives during server recovery or migration to a new host.',
       '',
-      'AES-256-GCM Backup Encryption Passphrase:',
+      'Backup Encryption Passphrase:',
       passphrase
     ].join('\n');
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
@@ -1193,7 +1204,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       (p) => p.includes(':') && (validCatalog.includes(p) || (ALL_GRANULAR_PERMISSIONS as readonly string[]).includes(p))
     );
     if (!newRoleName.trim() || validSelectedPerms.length === 0) {
-      setRoleNotice('Error: Role name and at least one granular colon permission are required.');
+      setRoleNotice('Error: Role name and at least one permission are required.');
       return;
     }
     try {
@@ -1349,7 +1360,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       if (res.mfaRequired) {
         setPendingMfaAction({
-          title: 'Step-Up MFA: Mint Scoped Public REST API Key',
+          title: 'Verify Identity: Create API Key',
           secretType: 'mint_api_key',
           onVerified: () => handleMintScopedApiKey()
         });
@@ -1358,10 +1369,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       if (res.success && res.rawKey) {
         setMintedRawApiKey(res.rawKey);
         setNewKeyName('');
-        setApiKeyNotice('✓ Scoped REST API Key minted. Copy it now — the raw token is never stored or shown again.');
+        setApiKeyNotice('✓ API key created. Copy it now — it will not be shown again.');
         loadAllAdminData();
       } else {
-        setApiKeyNotice(`Failed to mint API key: ${res.error || 'Unknown error'}`);
+        setApiKeyNotice(`Failed to create API key: ${res.error || 'Unknown error'}`);
       }
     } catch (err: any) {
       setApiKeyNotice(`Failed to mint API key: ${err?.message || 'Unknown error'}`);
@@ -1405,15 +1416,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         auto_push_companion: editMeshAutoPush ? 1 : 0
       });
       if (res && (res as any).success === false) {
-        setMeshSyncResult(`Failed to update MS2 instance: ${(res as any).error || 'Unknown error'}`);
+        setMeshSyncResult(`Failed to update MeshCentral instance: ${(res as any).error || 'Unknown error'}`);
         return;
       }
       setEditingMeshId(null);
       setEditMeshToken('');
-      setMeshSyncResult('✓ Updated federated MeshCentral 2 instance configuration.');
+      setMeshSyncResult('✓ Updated MeshCentral instance configuration.');
       loadAllAdminData();
     } catch (err: any) {
-      setMeshSyncResult(`Failed to update MS2 instance: ${err?.message || 'Unknown error'}`);
+      setMeshSyncResult(`Failed to update MeshCentral instance: ${err?.message || 'Unknown error'}`);
     }
   };
 
@@ -1511,16 +1522,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         auto_push_companion: 1
       });
       if (res && (res as any).success === false) {
-        setMeshSyncResult(`Failed to add MS2 instance: ${(res as any).error || 'Unknown error'}`);
+        setMeshSyncResult(`Failed to add MeshCentral instance: ${(res as any).error || 'Unknown error'}`);
         return;
       }
       setNewMeshName('');
       setNewMeshUrl('');
       setNewMeshToken('');
-      setMeshSyncResult('✓ Federated MeshCentral 2 instance registered.');
+      setMeshSyncResult('✓ MeshCentral instance added.');
       loadAllAdminData();
     } catch (err: any) {
-      setMeshSyncResult(`Failed to add MS2 instance: ${err?.message || 'Unknown error'}`);
+      setMeshSyncResult(`Failed to add MeshCentral instance: ${err?.message || 'Unknown error'}`);
     }
   };
 
@@ -1607,7 +1618,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       if (res.mfaRequired) {
         setPendingMfaAction({
-          title: 'Step-Up MFA: Update Local MeshCentral config.json',
+          title: 'Verify Identity: Update Local MeshCentral Configuration',
           secretType: 'system_settings',
           onVerified: () => handleApplyLocalMeshConfig()
         });
@@ -1615,7 +1626,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
       if (!res.success) {
         setLocalCfgIsError(true);
-        setLocalCfgMsg(res.error || 'Failed to update local config.json.');
+        setLocalCfgMsg(res.error || 'Failed to update local MeshCentral configuration.');
         return;
       }
       setLocalCfgIsError(false);
@@ -1623,7 +1634,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       fetchLocalMeshCentralStatus().then(setLocalMesh).catch(() => {});
     } catch (err: any) {
       setLocalCfgIsError(true);
-      setLocalCfgMsg(err?.message || 'Failed to update local config.json.');
+      setLocalCfgMsg(err?.message || 'Failed to update local MeshCentral configuration.');
     } finally {
       setApplyingLocalCfg(false);
     }
@@ -1656,11 +1667,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const res = await createSystemBackup({
         triggerType: 'manual',
-        notes: 'Admin On-Demand Full Self-Restore Bundle (DB + LAPS Vault + Branding + Config)'
+        notes: 'On-Demand Full System Backup (Database, Credential Vault, Branding, and Settings)'
       });
       if (res.success) {
         setBackupNotice(
-          '✓ Full self-restore backup bundle (.vrmm-backup.gz) created, encrypted, and verified with SHA-256 checksum.'
+          '✓ Encrypted backup archive created and verified.'
         );
         loadAllAdminData();
       }
@@ -1692,15 +1703,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           formData.backup_encryption_passphrase && !formData.backup_encryption_passphrase.includes('••••')
             ? formData.backup_encryption_passphrase
             : undefined,
-        notes: `Uploaded via Settings UI (${file.name})`
+        notes: `Uploaded via Settings (${file.name})`
       });
       if (res.success) {
         setBackupNotice(
-          `✓ Uploaded backup "${res.filename || file.name}" verified and registered in local vault.`
+          `✓ Uploaded backup "${res.filename || file.name}" verified and ready.`
         );
         loadAllAdminData();
       } else {
-        setBackupNotice(`Upload rejected: ${res.error || 'Invalid or corrupted .vrmm-backup.gz archive'}`);
+        setBackupNotice(`Upload rejected: ${res.error || 'Invalid or corrupted backup archive'}`);
       }
     } finally {
       setUploadingBackup(false);
@@ -1716,7 +1727,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         appSchemaVersion: backupStorage.currentAppSchemaVersion,
         warningMessage:
           backup.compatibility?.message ||
-          `Backup archive DB Schema (v${backup.db_schema_version}) is newer than the currently installed Vitrine software target (v${backupStorage.currentAppSchemaVersion}). Choose how you want to resolve this before restoring.`
+          `This backup archive was created by a newer version of Vitrine${backup.app_version ? ` (v${backup.app_version})` : ''}. Choose how you want to proceed before restoring.`
       });
       return;
     }
@@ -1803,15 +1814,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const res = await executeSystemUpdate();
       if (res.dockerManaged) {
         setUpdaterNotice(
-          `ℹ️ Container Deployment Mode Detected: ${res.instructions || 'Pull tylerhats/vitrine-rmm:latest on the Docker host to update container image.'}`
+          `ℹ️ Container deployment detected: ${res.instructions || 'Pull the latest container image on the Docker host to update.'}`
         );
       } else if (res.rolledBack) {
         setUpdaterNotice(
-          `⚠️ Update Failed & Auto-Rolled Back cleanly via pre-update backup (${res.preUpdateBackupId}): ${res.errorLog || res.error}`
+          `⚠️ Update failed and automatically rolled back from backup (${res.preUpdateBackupId}): ${res.errorLog || res.error}`
         );
       } else if (res.success) {
         setUpdaterNotice(
-          `✓ Updated cleanly from ${res.fromVersion} (${res.fromCommit}) -> ${res.toVersion} (${res.toCommit}). Pre-update backup: ${res.preUpdateBackupId || 'verified'}`
+          `✓ Updated cleanly from v${res.fromVersion} to v${res.toVersion}. Pre-update backup: ${res.preUpdateBackupId || 'verified'}`
         );
       } else {
         setUpdaterNotice(`Update did not run: ${res.error || 'Already up to date'}`);
@@ -2077,7 +2088,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Action Recommended: Escrow Your Disaster Recovery Backup Encryption Key
               </div>
               <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.15rem' }}>
-                Encrypted <code>.vrmm-backup.gz</code> archives require your Backup Encryption Passphrase if you ever restore onto a new server. Reveal &amp; download the recovery kit (Step-Up MFA) or set a custom passphrase in Backups below.
+                Encrypted server backup archives require your Backup Encryption Passphrase if you ever restore onto a new server. Verify with two-factor authentication to download your recovery kit, or set a custom passphrase in Backups below.
               </div>
             </div>
           </div>
@@ -2104,8 +2115,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {renderSectionHeader(
         'users',
-        '1. Users, Client Organizations & Role Permissions',
-        'Create and edit administrator/technician accounts, customize built-in or custom role permissions, and manage client organizations.',
+        'Users, Clients & Roles',
+        'Manage user accounts, role permissions, and client organizations.',
         'var(--primary)'
       )}
 
@@ -2225,7 +2236,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {activeSessions.map((sess) => (
                 <div key={sess.sessionPrefix} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.72rem', gap: '0.5rem' }}>
                   <span>
-                    <strong>{sess.username}</strong> ({sess.role}) • <code>{sess.sessionPrefix}</code>
+                    <strong>{sess.username}</strong> ({formatRoleLabel(sess.role)}) • <code>{sess.sessionPrefix}</code>
                     {currentSessionPrefix === sess.sessionPrefix && (
                       <span style={{ color: '#10b981', marginLeft: '0.35rem', fontWeight: 700 }}>(Current)</span>
                     )}
@@ -2277,7 +2288,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </td>
                       <td>
                         <span className="status-pill status-reboot" style={{ fontSize: '0.68rem' }}>
-                          {u.role}
+                          {formatRoleLabel(u.role)}
                         </span>
                         {u.custom_role_name && (
                           <div style={{ fontSize: '0.66rem', color: 'var(--primary)', marginTop: '0.15rem' }}>
@@ -2572,7 +2583,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <button
                         type="button"
                         className="btn-glass btn-icon"
-                        title="Permanently delete client & record Quiet-Offboard tombstone so any sleeping agent that wakes up later quietly uninstalls itself"
+                        title="Permanently delete client and schedule automatic uninstallation for any offline agents that reconnect"
                         onClick={() => handleOffboardClient(t, 'permanent_delete')}
                       >
                         <Trash2 size={12} color="#ef4444" />
@@ -2641,7 +2652,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <option value="">-- Unassigned (Direct) --</option>
                             {tenantCandidates.map((c) => (
                               <option key={c.id} value={c.id}>
-                                {c.hostname} ({c.ipAddress || c.osType}) [{c.status}]
+                                {c.hostname} — {c.ipAddress || formatOsLabel(c.osType)} ({formatDeviceStatus(c.status)})
                               </option>
                             ))}
                           </select>
@@ -2673,7 +2684,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <option value="">-- None --</option>
                             {tenantCandidates.map((c) => (
                               <option key={c.id} value={c.id}>
-                                {c.hostname} ({c.ipAddress || c.osType}) [{c.status}]
+                                {c.hostname} — {c.ipAddress || formatOsLabel(c.osType)} ({formatDeviceStatus(c.status)})
                               </option>
                             ))}
                           </select>
@@ -2706,7 +2717,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           >
                             <option value="">Site Primary: Inherit Client</option>
                             {tenantCandidates.map((c) => (
-                              <option key={c.id} value={c.id}>{c.hostname} [{c.status}]</option>
+                              <option key={c.id} value={c.id}>{c.hostname} ({formatDeviceStatus(c.status)})</option>
                             ))}
                           </select>
                           <select
@@ -2733,7 +2744,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           >
                             <option value="">Site Fallback: None</option>
                             {tenantCandidates.map((c) => (
-                              <option key={c.id} value={c.id}>{c.hostname} [{c.status}]</option>
+                              <option key={c.id} value={c.id}>{c.hostname} ({formatDeviceStatus(c.status)})</option>
                             ))}
                           </select>
                         </div>
@@ -2839,7 +2850,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         </span>
                       )}
                       <span style={{ color: 'var(--text-dim)' }}>
-                        ({cr.base_tier || 'technician'} • {cr.permissions.length} perms)
+                        ({formatRoleLabel(cr.base_tier || 'technician')} • {cr.permissions.length} {cr.permissions.length === 1 ? 'permission' : 'permissions'})
                       </span>
                       {cr.description && (
                         <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '0.15rem' }}>
@@ -2970,23 +2981,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {renderSectionHeader(
         'security',
-        '2. Step-Up MFA Vault & Public API Keys',
-        'Enroll or manage TOTP 2FA, one-time recovery codes, and scoped bearer tokens for external automation.',
+        'Two-Factor Authentication & API Keys',
+        'Manage authenticator two-factor security, emergency recovery codes, and scoped API keys for integrations.',
         '#34d399'
       )}
 
-      {/* Step-Up MFA Authenticator & Scoped REST API Keys */}
+      {/* Two-Factor Authenticator & Scoped API Keys */}
       {showSection('security') && (
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.5rem' }}>
-        {/* TOTP MFA & Single-Use Recovery Codes */}
+        {/* Two-Factor Authentication & Single-Use Recovery Codes */}
         <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
               <Lock size={20} color="#34d399" />
               <div>
-                <h3 style={{ fontSize: '1.05rem', fontWeight: 600, margin: 0 }}>Step-Up TOTP MFA &amp; Recovery Vault</h3>
+                <h3 style={{ fontSize: '1.05rem', fontWeight: 600, margin: 0 }}>Two-Factor Authentication &amp; Recovery Codes</h3>
                 <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                  RFC 6238 Authenticator enrollment for LAPS, BitLocker &amp; Break-Glass exports
+                  Authenticator verification for protected credentials and recovery exports
                 </span>
               </div>
             </div>
@@ -3000,11 +3011,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.6rem 0.85rem', borderRadius: '6px', background: 'rgba(148, 163, 184, 0.08)', border: '1px solid var(--glass-border)', fontSize: '0.78rem' }}>
                 <div>
                   <span style={{ color: 'var(--text-dim)', fontSize: '0.7rem', display: 'block' }}>
-                    TOTP BASE32 SECRET {mfaInfo.confirmed || mfaInfo.secretRedacted ? '(CONFIRMED & LOCKED)' : '(UNCONFIRMED SETUP)'}
+                    Authenticator Setup Key {mfaInfo.confirmed || mfaInfo.secretRedacted ? '(Confirmed & Locked)' : '(Setup Pending)'}
                   </span>
                   <code style={{ color: 'var(--primary)', fontWeight: 600 }}>
                     {showMfaSecret
-                      ? mfaInfo.secretBase32 || 'REDACTED_AFTER_CONFIRMATION'
+                      ? mfaInfo.secretBase32 || 'Hidden after confirmation'
                       : '••••••••••••••••••••••••••••••••'}
                   </code>
                 </div>
@@ -3104,7 +3115,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
             <KeyRound size={20} color="#38bdf8" />
             <div>
-              <h3 style={{ fontSize: '1.05rem', fontWeight: 600, margin: 0 }}>Scoped Public REST API Keys (<code>vrmm_live_...</code>)</h3>
+              <h3 style={{ fontSize: '1.05rem', fontWeight: 600, margin: 0 }}>Scoped REST API Keys</h3>
               <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                 SHA-256 hashed bearer keys for CI/CD, SIEM &amp; external automation ({apiKeys.filter((k) => !k.revoked).length} active)
               </span>
@@ -3251,8 +3262,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {renderSectionHeader(
         'modules',
-        '2. Feature Modules & Workspace Surface Controls',
-        'Enable or disable optional capabilities across Vitrine. Disabled modules are cleanly hidden from regular technicians and blocked server-side.',
+        'Feature Modules',
+        'Enable or disable optional capabilities across Vitrine.',
         '#10b981'
       )}
 
@@ -3342,9 +3353,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
                 <Cpu size={18} color="#38bdf8" />
                 <div>
-                  <strong style={{ fontSize: '0.92rem' }}>Intel AMT / vPro Out-of-Band &amp; CIRA MPS Prerequisites</strong>
+                  <strong style={{ fontSize: '0.92rem' }}>Intel vPro / AMT Out-of-Band Settings</strong>
                   <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
-                    All 4 items below must be configured and saved before activating the <code>intel_amt</code> module.
+                    All 4 settings below must be configured and saved before enabling the Intel vPro / AMT module.
                   </div>
                 </div>
               </div>
@@ -3353,24 +3364,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 style={{ fontSize: '0.7rem' }}
               >
                 {amtStatus?.mps?.running
-                  ? `CIRA MPS Listening :${amtStatus.mps.port} (${amtStatus.mps.connectedClients} CIRA node(s))`
-                  : 'CIRA MPS Idle'}
+                  ? `Out-of-Band Service Active (Port ${amtStatus.mps.port} • ${amtStatus.mps.connectedClients} connected)`
+                  : 'Service Idle'}
               </span>
             </div>
 
             <div className="grid-3" style={{ gap: '0.75rem', alignItems: 'end' }}>
               <div>
-                <label className="form-label">CIRA MPS Public FQDN / IP</label>
+                <label className="form-label">Out-of-Band Server Hostname / IP</label>
                 <input
                   type="text"
                   className="glass-input"
-                  placeholder="mps.rmm.example.com"
+                  placeholder="amt.rmm.example.com"
                   value={amtFqdn}
                   onChange={(e) => setAmtFqdn(e.target.value)}
                 />
               </div>
               <div>
-                <label className="form-label">CIRA TLS Port</label>
+                <label className="form-label">TLS Port</label>
                 <input
                   type="number"
                   min={1}
@@ -3387,7 +3398,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   disabled={amtGenCertBusy}
                   onClick={handleGenerateAmtCert}
                 >
-                  <KeyRound size={14} /> {amtGenCertBusy ? 'Generating X.509...' : 'Generate Self-Signed TLS Cert'}
+                  <KeyRound size={14} /> {amtGenCertBusy ? 'Generating Certificate...' : 'Generate Self-Signed TLS Cert'}
                 </button>
               </div>
             </div>
@@ -3395,7 +3406,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="grid-2" style={{ gap: '0.75rem' }}>
               <div>
                 <label className="form-label">
-                  MPS TLS Server Certificate PEM {amtCertPem.includes('BEGIN CERTIFICATE') ? '✓ Ready' : '(Required)'}
+                  TLS Certificate (PEM) {amtCertPem.includes('BEGIN CERTIFICATE') ? '✓ Ready' : '(Required)'}
                 </label>
                 <textarea
                   className="glass-input"
@@ -3408,7 +3419,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
               <div>
                 <label className="form-label">
-                  MPS TLS Private Key PEM {amtHasKey ? '✓ Vaulted Encrypted' : '(Required — Leave blank to keep generated)'}
+                  TLS Private Key (PEM) {amtHasKey ? '✓ Stored Encrypted' : '(Required — Leave blank to keep generated)'}
                 </label>
                 <textarea
                   className="glass-input"
@@ -3768,9 +3779,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
             <HardDrive size={20} color="#10b981" />
             <div>
-              <h3 style={{ fontSize: '1.05rem', fontWeight: 600, margin: 0 }}>Endpoint Backup Vault Policies</h3>
+              <h3 style={{ fontSize: '1.05rem', fontWeight: 600, margin: 0 }}>Endpoint Backup Policies</h3>
               <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                Restic, Borg, Windows VSS &amp; Time Machine repositories ({backupPolicies.length})
+                Cross-platform backup policies ({backupPolicies.length})
               </span>
             </div>
           </div>
@@ -3780,7 +3791,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               type="text"
               className="glass-input"
               style={{ flex: 1, fontSize: '0.76rem' }}
-              placeholder="Policy Name (e.g. Daily Restic S3)"
+              placeholder="Policy Name (e.g. Daily Cloud Backup)"
               value={newBpName}
               onChange={(e) => setNewBpName(e.target.value)}
             />
@@ -3790,9 +3801,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               value={newBpEngine}
               onChange={(e) => setNewBpEngine(e.target.value)}
             >
-              <option value="restic">Restic (Cross-OS)</option>
-              <option value="vss_wbadmin">Windows VSS / wbadmin</option>
-              <option value="borg">BorgBackup (Linux)</option>
+              <option value="restic">Cloud / S3 Backup (Cross-OS)</option>
+              <option value="vss_wbadmin">Windows System Image</option>
+              <option value="borg">Linux Encrypted Snapshot</option>
               <option value="timemachine">macOS Time Machine</option>
             </select>
             <input
@@ -3894,9 +3905,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div style={{ marginTop: '0.5rem', display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center', paddingTop: '0.45rem', borderTop: '1px solid var(--glass-border)' }}>
                     <input type="text" className="glass-input" style={{ flex: 1, fontSize: '0.72rem' }} value={editBpName} onChange={(e) => setEditBpName(e.target.value)} placeholder="Name" />
                     <select className="glass-select" style={{ width: 'auto', fontSize: '0.72rem' }} value={editBpEngine} onChange={(e) => setEditBpEngine(e.target.value)}>
-                      <option value="restic">Restic</option>
-                      <option value="vss_wbadmin">VSS</option>
-                      <option value="borg">Borg</option>
+                      <option value="restic">Cloud / S3 Backup</option>
+                      <option value="vss_wbadmin">Windows System Image</option>
+                      <option value="borg">Linux Encrypted Snapshot</option>
                       <option value="timemachine">Time Machine</option>
                     </select>
                     <input type="text" className="glass-input" style={{ flex: 1.3, fontSize: '0.72rem' }} value={editBpRepo} onChange={(e) => setEditBpRepo(e.target.value)} placeholder="Repo URL" />
@@ -3925,7 +3936,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <form noValidate onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
         {renderSectionHeader(
           'branding',
-          '4. Branding, Theme & Public Portal',
+          'Branding & Support Portal',
           'Customize the application name, logo, colors, theme defaults, agent service name, and QuickSupport portal path.',
           '#a78bfa'
         )}
@@ -4006,43 +4017,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             <div className="form-group">
-              <label className="form-label">Glassmorphic Blur Preset</label>
+              <label className="form-label">Surface Transparency</label>
               <select
                 className="glass-select"
                 value={formData.glass_blur_level ?? 'high'}
                 onChange={(e) => setFormData({ ...formData, glass_blur_level: e.target.value })}
               >
-                <option value="high">High Specular (16px Blur)</option>
-                <option value="medium">Medium Frosted (10px Blur)</option>
-                <option value="low">Subtle Minimalist (4px Blur)</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Subtle</option>
               </select>
             </div>
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.25rem', marginTop: '1rem' }}>
             <div className="form-group">
-              <label className="form-label">Adaptive Light / Dark Mode (Web UI, Tray, Installer &amp; QuickSupport)</label>
+              <label className="form-label">Color Theme (Web Console, Tray, Installer &amp; QuickSupport)</label>
               <select
                 className="glass-select"
                 value={formData.theme_mode ?? 'system'}
                 onChange={(e) => setFormData({ ...formData, theme_mode: e.target.value as 'system' | 'dark' | 'light' })}
               >
-                <option value="system">Auto-Detect OS / Browser Preference (prefers-color-scheme &amp; AppsUseLightTheme)</option>
-                <option value="dark">Force Obsidian Dark Mode</option>
-                <option value="light">Force High-Contrast Daylight Mode</option>
+                <option value="system">Match System Appearance</option>
+                <option value="dark">Dark</option>
+                <option value="light">Light</option>
               </select>
             </div>
 
             <div className="form-group">
-              <label className="form-label">Endpoint Companion Tray Default Theme</label>
+              <label className="form-label">Endpoint System Tray Theme</label>
               <select
                 className="glass-select"
                 value={formData.tray_theme_mode ?? 'system'}
                 onChange={(e) => setFormData({ ...formData, tray_theme_mode: e.target.value as 'system' | 'dark' | 'light' })}
               >
-                <option value="system">OS Registry Auto (AppsUseLightTheme / macOS / GNOME)</option>
-                <option value="dark">Always Obsidian Dark Tray &amp; HUD</option>
-                <option value="light">Always Crisp Daylight Tray &amp; HUD</option>
+                <option value="system">Match System Appearance</option>
+                <option value="dark">Always Dark</option>
+                <option value="light">Always Light</option>
               </select>
             </div>
           </div>
@@ -4076,7 +4087,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <input
                   type="text"
                   className="glass-input"
-                  placeholder="remote.domain2.com (Also served at /remote & /temporarysession)"
+                  placeholder="support.yourdomain.com"
                   value={formData.quicksupport_custom_domain ?? ''}
                   onChange={(e) => setFormData({ ...formData, quicksupport_custom_domain: e.target.value })}
                 />
@@ -4462,7 +4473,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     checked={(formData.code_signing_sign_ms2_binary ?? 1) !== 0}
                     onChange={(e) => setFormData({ ...formData, code_signing_sign_ms2_binary: e.target.checked ? 1 : 0 })}
                   />
-                  <span>Companion Tray &amp; Legacy MS2 Payloads</span>
+                  <span>Companion Tray &amp; Legacy MeshCentral Payloads</span>
                 </label>
               </div>
             </div>
@@ -4563,8 +4574,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 value={formData.session_recording_quality ?? '720p_balanced'}
                 onChange={(e) => setFormData({ ...formData, session_recording_quality: e.target.value })}
               >
-                <option value="1080p_high">1080p 60fps (High Fidelity)</option>
-                <option value="720p_balanced">720p 30fps VP8 (Recommended)</option>
+                <option value="1080p_high">1080p 60fps (High Quality)</option>
+                <option value="720p_balanced">720p 30fps Standard (Recommended)</option>
                 <option value="480p_compact">480p Compact</option>
               </select>
             </div>
@@ -4641,12 +4652,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <Shield size={20} color="var(--primary)" />
               <div>
                 <h3 style={{ fontSize: '1.1rem', fontWeight: 600, margin: 0 }}>
-                  MeshCentral 2 Bi-Directional Sync &amp; Multi-Instance Federation
+                  MeshCentral Sync &amp; Multi-Instance Federation
                 </h3>
                 <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0.2rem 0 0 0' }}>
                   {localMesh?.detected
-                    ? `Connected / Co-resident Mode: local MeshCentral 2 detected at ${localMesh.installDir || localMesh.serviceName} (isolated from Vitrine)`
-                    : 'Bi-directional mirroring of MeshCentral Device Groups <-> Vitrine Clients across remote or local MeshCentral 2 instances'}
+                    ? `Local MeshCentral installation detected (${localMesh.serviceName || localMesh.installDir})`
+                    : 'Two-way sync between MeshCentral device groups and Vitrine client organizations'}
                 </p>
               </div>
             </div>
@@ -4689,11 +4700,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {!useCombinedTokenMode ? (
               <>
                 <div className="form-group">
-                  <label className="form-label">Login Token Username (Vaulted)</label>
+                  <label className="form-label">Login Token Username</label>
                   <input
                     type="text"
                     className="glass-input"
-                    placeholder={meshTokenHasSaved ? 'Saved in vault (leave blank to keep)' : '~t:AbCdEf123456 (or admin)'}
+                    placeholder={meshTokenHasSaved ? 'Saved (leave blank to keep)' : 'Token Username (or admin)'}
                     value={meshTokenUser}
                     onChange={(e) => {
                       const val = e.target.value;
@@ -4713,7 +4724,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 <div className="form-group">
-                  <label className="form-label">Login Token Password (Vaulted)</label>
+                  <label className="form-label">Login Token Password</label>
                   <input
                     type="password"
                     className="glass-input"
@@ -4729,7 +4740,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </>
             ) : (
               <div className="form-group">
-                <label className="form-label">Combined Token / x-meshauth (Vaulted)</label>
+                <label className="form-label">Single-Line Login Token</label>
                 <input
                   type="password"
                   className="glass-input"
@@ -4759,7 +4770,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               >
                 {useCombinedTokenMode ? 'Use two-field Token Username + Password' : 'Enter raw base64 / combined token string'}
               </button>
-              2FA accounts: use <strong>My Account → Login Tokens</strong> in MS2 or click <strong>Auto-Generate Login Token</strong>.
+              2FA accounts: use <strong>My Account → Login Tokens</strong> in MeshCentral or click <strong>Auto-Generate Login Token</strong>.
             </span>
             <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', cursor: 'pointer', color: 'var(--text-main)' }}>
               <input
@@ -4934,7 +4945,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 type="text"
                 className="glass-input"
                 style={{ flex: 1, fontSize: '0.78rem' }}
-                placeholder="Label (e.g. Regional MS2 #2)"
+                placeholder="Label (e.g. Regional MeshCentral #2)"
                 value={newMeshName}
                 onChange={(e) => setNewMeshName(e.target.value)}
               />
@@ -4955,7 +4966,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onChange={(e) => setNewMeshToken(e.target.value)}
               />
               <button type="button" className="btn-glass btn-primary" style={{ fontSize: '0.78rem' }} onClick={handleAddMeshServer}>
-                <Plus size={14} /> Add MS2 Instance
+                <Plus size={14} /> Add Instance
               </button>
             </div>
 
@@ -4980,7 +4991,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         {Boolean(srv.is_primary) && <span className="status-pill status-online" style={{ fontSize: '0.65rem' }}>Primary</span>}
                       </div>
                       <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
-                        {srv.url} • Auto-Push Signed Vitrine Companion: {srv.auto_push_companion ? 'Enabled' : 'Disabled'}
+                        {srv.url} • Auto-Deploy Companion Agent: {srv.auto_push_companion ? 'Enabled' : 'Disabled'}
                       </div>
                     </div>
                     <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
@@ -4997,7 +5008,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <button
                         type="button"
                         className="btn-glass btn-icon"
-                        title="Edit MS2 Instance"
+                        title="Edit MeshCentral Instance"
                         onClick={() => {
                           if (editingMeshId === srv.id) {
                             setEditingMeshId(null);
@@ -5066,7 +5077,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           checked={editMeshAutoPush}
                           onChange={(e) => setEditMeshAutoPush(e.target.checked)}
                         />
-                        <span>Auto-Push Companion</span>
+                        <span>Auto-Deploy Companion</span>
                       </label>
                       <button
                         type="button"
@@ -5074,7 +5085,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         style={{ fontSize: '0.75rem', padding: '0.28rem 0.65rem' }}
                         onClick={() => handleSaveMeshServerEdit(srv.id)}
                       >
-                        Save MS2
+                        Save
                       </button>
                     </div>
                   )}
@@ -5158,8 +5169,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Self-Update Engine (Stable Releases vs. Alpha Commits) &amp; Watchdog Auto-Rollback
                 </h3>
                 <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0.2rem 0 0 0' }}>
-                  Installed Version: <strong>v{updaterStatus?.installedVersion || formData.installed_version || '3.0.0'}</strong> • Installed Commit:{' '}
-                  <code>{updaterStatus?.installedCommit || formData.installed_commit || 'HEAD'}</code> • DB Schema:{' '}
+                  Installed Version: <strong>v{updaterStatus?.installedVersion || formData.installed_version || '3.1.0'}</strong> • Revision:{' '}
+                  <code>{updaterStatus?.installedCommit || formData.installed_commit || 'release'}</code> • Data Format:{' '}
                   <code>v{backupStorage.currentAppSchemaVersion}</code> • Mode:{' '}
                   <strong>
                     {updaterStatus
@@ -5317,7 +5328,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {systemHealth && (
                   <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
                     <Activity size={13} color="#10b981" />
-                    Control Plane {systemHealth.status.toUpperCase()} • Uptime {Math.floor(systemHealth.uptime / 60)}m • Active Tunnels: {systemHealth.meshBridge?.activeTunnels ?? 0}
+                    Server Status: {systemHealth.status === 'ok' || systemHealth.status === 'healthy' ? 'Healthy' : systemHealth.status} • Uptime {Math.floor(systemHealth.uptime / 60)}m
                   </span>
                 )}
               </div>
@@ -5350,7 +5361,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Unified Self-Backup, Storage Management &amp; Schema-Aware Restoration
                 </h3>
                 <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0.2rem 0 0 0' }}>
-                  Full self-restore archives (<code>.vrmm-backup.gz</code>) bundling SQLite DB, AES-256-GCM Vault Master Key, White-Label Branding &amp; Manifest • Used:{' '}
+                  Full encrypted disaster-recovery backup archives bundling system database, vault encryption key, branding assets &amp; manifest • Used:{' '}
                   <strong>{(backupStorage.usedBytes / (1024 * 1024)).toFixed(2)} MB</strong> / {backupStorage.quotaMb} MB
                 </p>
               </div>
@@ -5380,7 +5391,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 disabled={uploadingBackup}
                 onClick={() => backupFileInputRef.current?.click()}
               >
-                <Upload size={14} /> {uploadingBackup ? 'Verifying Archive...' : 'Upload .vrmm-backup.gz'}
+                <Upload size={14} /> {uploadingBackup ? 'Verifying Archive...' : 'Upload Backup Archive'}
               </button>
             </div>
           </div>
@@ -5462,7 +5473,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onChange={(e) => setFormData({ ...formData, backup_encryption_enabled: e.target.checked ? 1 : 0 })}
                   />
                   <Lock size={14} color="#34d399" />
-                  <span>AES-256-GCM Archive Encryption (VRMMENC1)</span>
+                  <span>Encrypt Backup Archives</span>
                 </label>
 
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.82rem', fontWeight: 600, cursor: 'pointer', marginLeft: '0.75rem' }}>
@@ -5618,8 +5629,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   value={formData.backup_offsite_provider ?? 's3'}
                   onChange={(e) => setFormData({ ...formData, backup_offsite_provider: e.target.value as any })}
                 >
-                  <option value="s3">Amazon S3 / S3-Compatible (SigV4)</option>
-                  <option value="backblaze_b2">Backblaze B2 S3 API</option>
+                  <option value="s3">Amazon S3 / S3-Compatible</option>
+                  <option value="backblaze_b2">Backblaze B2</option>
                   <option value="minio">Self-Hosted MinIO Object Storage</option>
                   <option value="smb">Mounted SMB / NFS Local Directory</option>
                 </select>
@@ -5820,8 +5831,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         {renderSectionHeader(
           'notifications',
-          '7. Single Sign-On (OIDC), PSA Integrations & Outbound SMTP',
-          'Configure Enterprise OpenID Connect SSO, external PSA ticket bridges, and outbound email notification credentials.',
+          'Single Sign-On, PSA & Integrations',
+          'Configure Single Sign-On, external PSA ticket bridges, OEM warranty lookups, and outbound email.',
           '#fbbf24'
         )}
 
@@ -5831,9 +5842,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
               <Webhook size={20} color="var(--primary)" />
               <div>
-                <h3 style={{ fontSize: '1.1rem', fontWeight: 600, margin: 0 }}>PSA Bi-Directional Webhook &amp; OIDC Identity Provider</h3>
+                <h3 style={{ fontSize: '1.1rem', fontWeight: 600, margin: 0 }}>PSA Ticket Integration &amp; Single Sign-On</h3>
                 <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                  Configure HMAC-SHA256 PSA ticket dispatch (ITFlow, HaloPSA, Autotask) and OIDC SSO parameters
+                  Configure external ticketing dispatch (ITFlow, HaloPSA, Autotask) and OpenID Connect SSO
                 </span>
               </div>
             </div>
@@ -5847,7 +5858,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr 1fr', gap: '1.25rem', marginBottom: '1rem' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr 1fr', gap: '1.25rem', marginBottom: '0.75rem' }}>
             <div className="form-group">
               <label className="form-label">PSA / ITFlow Base URL</label>
               <input
@@ -5859,7 +5870,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               />
             </div>
             <div className="form-group">
-              <label className="form-label">PSA Outbound API Key (Vaulted)</label>
+              <label className="form-label">PSA Outbound API Key</label>
               <input
                 type="password"
                 className="glass-input"
@@ -5869,7 +5880,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               />
             </div>
             <div className="form-group">
-              <label className="form-label">Inbound PSA Webhook HMAC Secret (Vaulted)</label>
+              <label className="form-label">Inbound PSA Webhook Signing Secret</label>
               <input
                 type="password"
                 className="glass-input"
@@ -5880,6 +5891,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
 
+          <div style={{ marginBottom: '1rem' }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+              <input
+                type="checkbox"
+                checked={Boolean(formData.itflow_allow_self_signed)}
+                onChange={(e) => setFormData({ ...formData, itflow_allow_self_signed: e.target.checked ? 1 : 0 })}
+              />
+              <span>Allow self-signed TLS certificates for internal ITFlow servers</span>
+            </label>
+          </div>
+
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
             <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.84rem', fontWeight: 600 }}>
               <input
@@ -5887,7 +5909,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 checked={Boolean(formData.oidc_enabled)}
                 onChange={(e) => setFormData({ ...formData, oidc_enabled: e.target.checked ? 1 : 0 })}
               />
-              <span>Enable OpenID Connect (OIDC + S256 PKCE) Single Sign-On on Login Screen</span>
+              <span>Enable Single Sign-On (OpenID Connect) on Sign-In Screen</span>
             </label>
             <button
               type="button"
@@ -5921,7 +5943,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               />
             </div>
             <div className="form-group">
-              <label className="form-label">OIDC Client Secret (Vaulted)</label>
+              <label className="form-label">OIDC Client Secret</label>
               <input
                 type="password"
                 className="glass-input"
@@ -5947,6 +5969,85 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {oidcTestResult}
             </div>
           )}
+        </div>
+
+        {/* OEM Warranty Lookup API Keys Card */}
+        <div className="glass-card" id="oem-warranty-api-card" style={{ display: showSection('notifications') ? undefined : 'none' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.65rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+              <ShieldCheck size={20} color="#34d399" />
+              <div>
+                <h3 style={{ fontSize: '1.1rem', fontWeight: 600, margin: 0 }}>OEM Hardware Warranty Lookup APIs</h3>
+                <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                  Configure vendor API credentials for automated hardware warranty verification. Unconfigured vendors preserve manual entries or report Unknown status.
+                </span>
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+              <span className={`status-pill ${formData.warranty_dell_configured ? 'status-online' : 'status-offline'}`} style={{ fontSize: '0.7rem' }}>
+                Dell: {formData.warranty_dell_configured ? 'Configured' : 'Not Configured'}
+              </span>
+              <span className={`status-pill ${formData.warranty_lenovo_configured ? 'status-online' : 'status-offline'}`} style={{ fontSize: '0.7rem' }}>
+                Lenovo: {formData.warranty_lenovo_configured ? 'Configured' : 'Not Configured'}
+              </span>
+              <span className={`status-pill ${formData.warranty_hp_configured ? 'status-online' : 'status-offline'}`} style={{ fontSize: '0.7rem' }}>
+                HP: {formData.warranty_hp_configured ? 'Configured' : 'Not Configured'}
+              </span>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem' }}>
+            <div className="form-group">
+              <label className="form-label">Dell TechDirect Client ID</label>
+              <input
+                type="text"
+                className="glass-input"
+                placeholder="Dell TechDirect Client ID"
+                value={formData.warranty_dell_client_id ?? ''}
+                onChange={(e) => setFormData({ ...formData, warranty_dell_client_id: e.target.value })}
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label">Dell TechDirect Client Secret</label>
+              <input
+                type="password"
+                className="glass-input"
+                placeholder={formData.warranty_dell_configured ? '•••••••• (Configured)' : 'Enter Client Secret'}
+                value={formData.warranty_dell_client_secret ?? ''}
+                onChange={(e) => setFormData({ ...formData, warranty_dell_client_secret: e.target.value })}
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label">Lenovo Support API Key</label>
+              <input
+                type="password"
+                className="glass-input"
+                placeholder={formData.warranty_lenovo_configured ? '•••••••• (Configured)' : 'Enter Lenovo API Key'}
+                value={formData.warranty_lenovo_api_key ?? ''}
+                onChange={(e) => setFormData({ ...formData, warranty_lenovo_api_key: e.target.value })}
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label">HP Warranty API Key</label>
+              <input
+                type="password"
+                className="glass-input"
+                placeholder={formData.warranty_hp_configured ? '•••••••• (Configured)' : 'Enter HP API Key'}
+                value={formData.warranty_hp_api_key ?? ''}
+                onChange={(e) => setFormData({ ...formData, warranty_hp_api_key: e.target.value })}
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label">HP Warranty API Secret</label>
+              <input
+                type="password"
+                className="glass-input"
+                placeholder={formData.warranty_hp_configured ? '•••••••• (Configured)' : 'Enter HP API Secret'}
+                value={formData.warranty_hp_api_secret ?? ''}
+                onChange={(e) => setFormData({ ...formData, warranty_hp_api_secret: e.target.value })}
+              />
+            </div>
+          </div>
         </div>
 
         {/* Outbound SMTP Notifications Card */}
@@ -6051,7 +6152,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             <div className="form-group">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
-                <label className="form-label" style={{ marginBottom: 0 }}>Opt-In Fleet Health Digest Summary</label>
+                <label className="form-label" style={{ marginBottom: 0 }}>Fleet Health Digest Summary</label>
                 <button
                   type="button"
                   className="btn-glass"
@@ -6161,27 +6262,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="modal-header">
               <div className="modal-title" style={{ color: '#fbbf24' }}>
                 <AlertTriangle size={20} color="#fbbf24" />
-                <span>Database Schema Newer Than Installed Software Target</span>
+                <span>Backup Created With Newer Version</span>
               </div>
             </div>
             <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
               <div style={{ padding: '0.9rem 1.1rem', borderRadius: '8px', background: 'rgba(245, 158, 11, 0.14)', border: '1px solid rgba(245, 158, 11, 0.45)', fontSize: '0.84rem', color: 'var(--text-main)', lineHeight: 1.55 }}>
-                <strong>⚠️ Schema Version Conflict Detected:</strong>
+                <strong>⚠️ Version Compatibility Notice:</strong>
                 <br />
                 {schemaMismatchModal.warningMessage}
               </div>
 
               <div className="grid-2" style={{ gap: '0.85rem' }}>
                 <div style={{ padding: '0.75rem', borderRadius: '8px', background: 'var(--glass-bg)', border: '1px solid var(--glass-border)' }}>
-                  <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>Backup Archive DB Schema</div>
+                  <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>Backup Archive Version</div>
                   <div style={{ fontSize: '1.05rem', fontWeight: 700, color: '#fbbf24' }}>
-                    Schema v{schemaMismatchModal.backupSchemaVersion} (App v{schemaMismatchModal.backup.app_version})
+                    {schemaMismatchModal.backup.app_version ? `v${schemaMismatchModal.backup.app_version}` : 'Newer Release'}
                   </div>
                 </div>
                 <div style={{ padding: '0.75rem', borderRadius: '8px', background: 'var(--glass-bg)', border: '1px solid var(--glass-border)' }}>
-                  <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>Installed Software Target</div>
+                  <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>Installed Version</div>
                   <div style={{ fontSize: '1.05rem', fontWeight: 700, color: '#38bdf8' }}>
-                    Schema v{schemaMismatchModal.appSchemaVersion} (App v{updaterStatus?.installedVersion || '3.0.0'})
+                    {updaterStatus?.installedVersion || formData.installed_version ? `v${updaterStatus?.installedVersion || formData.installed_version}` : 'Current'}
                   </div>
                 </div>
               </div>
@@ -6196,10 +6297,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 >
                   <div>
                     <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>
-                      Option 1 (Recommended): Auto-Update Vitrine Software to Match Backup Target &amp; Restore
+                      Option 1 (Recommended): Update Vitrine to Match Backup Version &amp; Restore
                     </div>
                     <div style={{ fontSize: '0.75rem', opacity: 0.85, marginTop: '0.2rem' }}>
-                      Pulls the matching software release/commit (Schema v{schemaMismatchModal.backupSchemaVersion}) first, then cleanly restores the database, LAPS vault, and branding.
+                      Updates the server to the matching release first, then restores your database, credential vault, and branding.
                     </div>
                   </div>
                 </button>
@@ -6213,10 +6314,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 >
                   <div>
                     <div style={{ fontWeight: 700, fontSize: '0.86rem', color: '#38bdf8' }}>
-                      Option 2: Compatibility Safe-Import (Strip Unknown Newer Columns &amp; Preserve Core Data)
+                      Option 2: Compatibility Safe-Import (Preserve Compatible Data)
                     </div>
                     <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
-                      Takes a pre-restore safety snapshot first, then imports only columns recognized by Schema v{schemaMismatchModal.appSchemaVersion} without crashing.
+                      Takes a pre-restore safety snapshot first, then safely imports all compatible records for this version.
                     </div>
                   </div>
                 </button>
@@ -6242,8 +6343,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           setShowBackupKeyMfa(false);
           handleRevealBackupKey();
         }}
-        title="Step-Up MFA: Reveal Backup Encryption Key"
-        description="Verify your 6-digit TOTP authenticator or single-use recovery code to view and export the Disaster Recovery Backup Encryption Passphrase."
+        title="Verify Identity: Reveal Backup Encryption Key"
+        description="Enter your 6-digit authenticator code or single-use recovery code to view and export the Backup Encryption Passphrase."
         secretType="backup_recovery_key"
       />
 
@@ -6255,8 +6356,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           setPendingMfaAction(null);
           if (action) action.onVerified();
         }}
-        title={pendingMfaAction?.title || 'Step-Up MFA Verification'}
-        description="Verify your 6-digit TOTP authenticator or single-use recovery code to authorize this administrative security operation."
+        title={pendingMfaAction?.title || 'Verify Your Identity'}
+        description="Enter your 6-digit authenticator code or single-use recovery code to authorize this administrative setting change."
         secretType={pendingMfaAction?.secretType || 'admin_security_action'}
       />
 

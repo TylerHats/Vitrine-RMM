@@ -64,7 +64,7 @@ export const SigningApiGuideBox: React.FC = () => {
         <div style={{ padding: '0 0.85rem 0.85rem 0.85rem', display: 'flex', flexDirection: 'column', gap: '0.55rem', fontSize: '0.76rem', color: 'var(--text-dim)' }}>
           <ul style={{ margin: 0, paddingLeft: '1.1rem', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
             <li><strong>URL:</strong> Base URL (e.g. <code>http://10.10.10.20:5000</code>) or explicit <code>/sign</code> URL. Health check probes <code>/health</code> with automatic fallback to <code>/</code>.</li>
-            <li><strong>Authentication:</strong> Select <code>None (Trusted LAN)</code> if your internal LAN signing CT is unauthenticated, or configure <code>Bearer Token</code> / <code>X-API-Key</code> / custom header.</li>
+            <li><strong>Authentication:</strong> Select <code>None (Internal Network)</code> if your internal LAN signing service is unauthenticated, or configure <code>Bearer Token</code> / <code>API Key Header</code> / custom header.</li>
             <li><strong>Response Formats:</strong> Accepts raw signed binary bytes directly, or JSON with <code>signed_base64</code> / <code>file_base64</code> / <code>download_url</code>.</li>
             <li><strong>Auto Re-Signing:</strong> With Auto Re-Sign ON, Vitrine detects version or template binary changes at startup and re-signs cached Windows agents automatically.</li>
           </ul>

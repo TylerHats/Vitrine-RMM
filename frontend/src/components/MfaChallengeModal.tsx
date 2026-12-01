@@ -16,8 +16,8 @@ export const MfaChallengeModal: React.FC<MfaChallengeModalProps> = ({
   isOpen,
   onClose,
   onSuccess,
-  title = 'Step-Up MFA Verification Required',
-  description = 'To decrypt this protected secret (LAPS / BitLocker / Break-Glass Vault), enter your 6-digit TOTP code or a single-use recovery code.',
+  title = 'Verify Your Identity',
+  description = 'Enter your 6-digit authenticator code or a single-use recovery code to continue.',
   secretType = 'laps_credential',
   deviceId
 }) => {
@@ -98,7 +98,7 @@ export const MfaChallengeModal: React.FC<MfaChallengeModalProps> = ({
                 }}
               >
                 <ShieldCheck size={16} />
-                Zero-Trust Step-Up Secret Protection
+                Protected Action Verification
               </div>
               {description}
             </div>
@@ -124,9 +124,9 @@ export const MfaChallengeModal: React.FC<MfaChallengeModalProps> = ({
 
             <div className="form-group">
               <label className="form-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span>6-Digit TOTP or Recovery Code</span>
+                <span>Authenticator or Recovery Code</span>
                 <span style={{ fontSize: '0.7rem', color: 'var(--text-dim)', textTransform: 'none' }}>
-                  RFC 6238 / XXXX-XXXX
+                  123456 or XXXX-XXXX
                 </span>
               </label>
               <input

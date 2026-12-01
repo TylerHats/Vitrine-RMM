@@ -31,7 +31,13 @@ import {
   pullFileBufferFromDevice,
   extractJsonBetweenMarkers
 } from '../services/tools/deviceTools.js';
-import { decryptVaultSecret, encryptVaultSecret } from '../services/vault/index.js';
+import { computeAgentTokenHash, decryptVaultSecret, encryptVaultSecret } from '../services/vault/index.js';
+import {
+  cancelRemoteConsentRequest,
+  createRemoteConsentRequest,
+  getRemoteConsentRequestStatus,
+  recordAgentConsentResponse
+} from '../services/consent/index.js';
 import {
   runDeepHardwareAndPackageScan,
   uninstallDeviceSoftwarePackage,
@@ -104,21 +110,43 @@ function constantTimeEquals(a: string, b: string): boolean {
 }
 
 function authenticateAgentRequest(request: any): any | null {
-  const token = String(request.headers?.['x-vitrine-agent-token'] || (request.query as any)?.token || '').trim();
+  const token = String(request.headers?.['x-vitrine-agent-token'] || '').trim();
   if (!token) return null;
-  const devs = db
-    .prepare("SELECT id, hostname, os_type, agent_binary_variant, agent_auth_token FROM devices WHERE agent_auth_token IS NOT NULL AND COALESCE(lifecycle_state, 'active') != 'archived'")
+  const tokHash = computeAgentTokenHash(token);
+  const direct = db
+    .prepare(
+      "SELECT id, hostname, os_type, agent_binary_variant, agent_auth_token FROM devices WHERE agent_token_hash = ? AND COALESCE(lifecycle_state, 'active') != 'archived' LIMIT 1"
+    )
+    .get(tokHash) as any;
+  if (direct) {
+    const decrypted = decryptVaultSecret(direct.agent_auth_token) || String(direct.agent_auth_token || '');
+    if (decrypted && constantTimeEquals(token, decrypted)) {
+      return direct;
+    }
+  }
+  const legacyDevs = db
+    .prepare(
+      "SELECT id, hostname, os_type, agent_binary_variant, agent_auth_token FROM devices WHERE agent_token_hash IS NULL AND agent_auth_token IS NOT NULL AND COALESCE(lifecycle_state, 'active') != 'archived'"
+    )
     .all() as any[];
-  for (const d of devs) {
+  for (const d of legacyDevs) {
     const decrypted = decryptVaultSecret(d.agent_auth_token) || String(d.agent_auth_token || '');
     if (decrypted && constantTimeEquals(token, decrypted)) {
+      try {
+        db.prepare('UPDATE devices SET agent_token_hash = ? WHERE id = ?').run(tokHash, d.id);
+      } catch {}
       return d;
     }
   }
   return null;
 }
 
-function authorizeDeviceRequest(request: any, reply: any, deviceId: string): any | null {
+function authorizeDeviceRequest(
+  request: any,
+  reply: any,
+  deviceId: string,
+  opts: { allowReadOnlyAuditor?: boolean } = {}
+): any | null {
   const dev = db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceId) as any;
   if (!dev) {
     reply.code(404).send({ error: 'Device not found' });
@@ -127,6 +155,10 @@ function authorizeDeviceRequest(request: any, reply: any, deviceId: string): any
   const user = request.auth?.user;
   if (!canUserAccessTenant(user, dev.tenant_id)) {
     reply.code(403).send({ error: 'Forbidden' });
+    return null;
+  }
+  if (!opts.allowReadOnlyAuditor && !isTechnicianOrAbove(user?.role)) {
+    reply.code(403).send({ error: 'Technician role or higher is required.' });
     return null;
   }
   return dev;
@@ -179,9 +211,13 @@ export async function registerV3Routes(server: FastifyInstance) {
   // Script Version History & Rollback (#21)
   server.get('/api/scripts/:id/versions', async (request: any, reply: any) => {
     const { id } = request.params as { id: string };
+    const user = request.auth?.user;
     const script = db.prepare('SELECT * FROM scripts WHERE id = ?').get(id) as any;
     if (!script) {
       return reply.code(404).send({ error: 'Script not found' });
+    }
+    if (script.tenant_id && !canUserAccessTenant(user, script.tenant_id)) {
+      return reply.code(403).send({ error: 'Forbidden' });
     }
     ensureInitialScriptVersion(script);
     const versions = db
@@ -196,6 +232,33 @@ export async function registerV3Routes(server: FastifyInstance) {
 
   server.post('/api/scripts/:id/rollback/:versionId', async (request: any, reply: any) => {
     const { id, versionId } = request.params as { id: string; versionId: string };
+    const user = request.auth?.user;
+    if (!isTechnicianOrAbove(user?.role)) {
+      return reply.code(403).send({ error: 'Technician role required' });
+    }
+    const script = db.prepare('SELECT * FROM scripts WHERE id = ?').get(id) as any;
+    if (!script) {
+      return reply.code(404).send({ error: 'Script not found' });
+    }
+    if (script.tenant_id ? !canUserAccessTenant(user, script.tenant_id) : !isSuperAdminRole(user?.role)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    const isProtected =
+      Boolean(script.is_builtin) ||
+      ['admin', 'super_admin', 'msp_super_admin'].includes(String(script.required_role || '').toLowerCase());
+    if (isProtected && !isSuperAdminRole(user?.role)) {
+      return reply.code(403).send({ error: 'Only Super Administrators can roll back built-in or admin scripts.' });
+    }
+    if (isProtected && !request.auth?.mfaVerified) {
+      const mfaRow = (db.prepare('SELECT require_mfa_for_secrets FROM policies WHERE is_global = 1 LIMIT 1').get() || {}) as any;
+      if (Number(mfaRow.require_mfa_for_secrets ?? 1) === 1) {
+        return reply.code(403).send({
+          error: 'Two-factor authentication verification is required for this action.',
+          code: 'MFA_REQUIRED',
+          mfaRequired: true
+        });
+      }
+    }
     const actor = getActorUsername(request);
     const res = rollbackScriptToVersion(id, versionId, actor);
     if (!res.success) {
@@ -344,6 +407,8 @@ export async function registerV3Routes(server: FastifyInstance) {
       path.join(dir, 'meta.json'),
       JSON.stringify({
         deviceId: dev.id,
+        userId: request.auth?.user?.id || null,
+        createdAt: Date.now(),
         directory: String(body.directory || ''),
         fileName: path.basename(body.fileName),
         totalSize,
@@ -363,17 +428,25 @@ export async function registerV3Routes(server: FastifyInstance) {
     const uploadId = String(query.uploadId || body?.uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
     const index = parseInt(String(query.index ?? body?.index ?? '0'), 10);
     if (!uploadId || Number.isNaN(index) || index < 0 || index > 500) {
-      return reply.code(400).send({ error: 'Invalid uploadId or chunk index' });
+      return reply.code(400).send({ error: 'File upload session is invalid. Please retry the upload.' });
     }
     const dir = getChunkStagingDir(uploadId);
     const metaPath = path.join(dir, 'meta.json');
-    if (!fs.existsSync(metaPath)) return reply.code(404).send({ error: 'Upload session not found' });
+    if (!fs.existsSync(metaPath)) return reply.code(404).send({ error: 'File upload session expired or missing. Please retry.' });
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    if (meta.deviceId !== dev.id || (meta.userId && meta.userId !== request.auth?.user?.id && !isSuperAdminRole(request.auth?.user?.role))) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    if (Date.now() - Number(meta.createdAt || 0) > 3600_000) {
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      return reply.code(410).send({ error: 'File upload session expired. Please retry.' });
+    }
     const chunkBuf = Buffer.isBuffer(body)
       ? body
       : body?.chunkBase64
         ? Buffer.from(String(body.chunkBase64), 'base64')
         : null;
-    if (!chunkBuf || chunkBuf.length === 0) return reply.code(400).send({ error: 'Empty chunk payload' });
+    if (!chunkBuf || chunkBuf.length === 0) return reply.code(400).send({ error: 'Uploaded file chunk was empty.' });
     fs.writeFileSync(path.join(dir, `chunk-${index}.bin`), chunkBuf);
     return { success: true, index, receivedBytes: chunkBuf.length };
   });
@@ -384,18 +457,21 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!dev) return reply;
     const body = (request.body || {}) as { uploadId?: string };
     const uploadId = String(body.uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
-    if (!uploadId) return reply.code(400).send({ error: 'uploadId required' });
+    if (!uploadId) return reply.code(400).send({ error: 'File upload session expired or invalid. Please retry the upload.' });
     const dir = getChunkStagingDir(uploadId);
     const metaPath = path.join(dir, 'meta.json');
-    if (!fs.existsSync(metaPath)) return reply.code(404).send({ error: 'Upload session expired or missing' });
+    if (!fs.existsSync(metaPath)) return reply.code(404).send({ error: 'File upload session expired or missing. Please retry.' });
 
     const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    if (meta.deviceId !== dev.id || (meta.userId && meta.userId !== request.auth?.user?.id && !isSuperAdminRole(request.auth?.user?.role))) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
     const parts: Buffer[] = [];
     for (let i = 0; i < Number(meta.totalChunks || 1); i++) {
       const p = path.join(dir, `chunk-${i}.bin`);
       if (!fs.existsSync(p)) {
         fs.rmSync(dir, { recursive: true, force: true });
-        return reply.code(400).send({ error: `Missing uploaded chunk #${i}` });
+        return reply.code(400).send({ error: 'File upload was incomplete. Please retry the upload.' });
       }
       parts.push(fs.readFileSync(p));
     }
@@ -405,7 +481,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (meta.expectedSha256) {
       const actualSha = crypto.createHash('sha256').update(combined).digest('hex');
       if (actualSha !== meta.expectedSha256) {
-        return reply.code(400).send({ error: 'SHA-256 verification failed across assembled file chunks' });
+        return reply.code(400).send({ error: 'Uploaded file failed integrity verification. Please try again.' });
       }
     }
 
@@ -544,13 +620,16 @@ export async function registerV3Routes(server: FastifyInstance) {
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
     const osType = String(dev.os_type || 'linux').toLowerCase();
-    const prefix = String((request.query as any)?.prefix || (osType === 'macos' ? 'NSGlobalDomain' : 'kernel.')).trim();
-    if (osType === 'macos') {
-      const cmd = `defaults read ${quoteBashLiteral(prefix)} 2>&1 || true`;
-      const res = await executeOnDevice(dev.id, cmd, { shell: 'bash', timeoutMs: 12_000 });
-      return { osType, path: prefix, rawText: res.output };
+    const rawPrefix = String((request.query as any)?.prefix ?? (osType === 'macos' ? 'NSGlobalDomain' : 'kernel.')).trim();
+    if (rawPrefix && (!/^[a-zA-Z0-9_.*-]+$/.test(rawPrefix) || rawPrefix.startsWith('-') || rawPrefix.length > 96)) {
+      return reply.code(400).send({ error: 'Invalid configuration prefix.' });
     }
-    const cmd = `sysctl ${prefix ? `${quoteBashLiteral(prefix)}` : '-a'} 2>/dev/null || sysctl -a 2>/dev/null | grep -F -- ${quoteBashLiteral(prefix)} | head -n 120`;
+    if (osType === 'macos') {
+      const cmd = `defaults read ${quoteBashLiteral(rawPrefix || 'NSGlobalDomain')} 2>&1 || true`;
+      const res = await executeOnDevice(dev.id, cmd, { shell: 'bash', timeoutMs: 12_000 });
+      return { osType, path: rawPrefix, rawText: res.output };
+    }
+    const cmd = `sysctl ${rawPrefix ? quoteBashLiteral(rawPrefix) : '-a'} 2>/dev/null || sysctl -a 2>/dev/null | grep -F -- ${quoteBashLiteral(rawPrefix)} | head -n 120`;
     const res = await executeOnDevice(dev.id, cmd, { shell: 'bash', timeoutMs: 12_000 });
     const entries = String(res.output || '')
       .split(/\r?\n/)
@@ -559,7 +638,7 @@ export async function registerV3Routes(server: FastifyInstance) {
         const idx = l.indexOf('=');
         return { name: l.slice(0, idx).trim(), value: l.slice(idx + 1).trim() };
       });
-    return { osType, path: prefix, entries, rawText: res.output };
+    return { osType, path: rawPrefix, entries, rawText: res.output };
   });
 
   // ============================================================================
@@ -670,7 +749,7 @@ export async function registerV3Routes(server: FastifyInstance) {
 
   server.get('/api/devices/:id/relay-assignments', async (request: any, reply: any) => {
     const { id } = request.params as { id: string };
-    const dev = authorizeDeviceRequest(request, reply, id);
+    const dev = authorizeDeviceRequest(request, reply, id, { allowReadOnlyAuditor: true });
     if (!dev) return reply;
     return getDeviceRelayAssignments(dev.id);
   });
@@ -678,7 +757,7 @@ export async function registerV3Routes(server: FastifyInstance) {
   server.get('/api/discovery/links', async (request: any) => {
     const allowedTenants = getAllowedTenantIds(request.auth?.user);
     const rows = db.prepare('SELECT * FROM network_topology_links ORDER BY protocol ASC, target_name ASC').all() as any[];
-    return rows.filter((r) => allowedTenants === null || !r.tenant_id || allowedTenants.includes(r.tenant_id));
+    return rows.filter((r) => allowedTenants === null || (Boolean(r.tenant_id) && allowedTenants.includes(r.tenant_id)));
   });
 
   server.post('/api/discovery/lldp-walk', async (request: any, reply: any) => {
@@ -702,6 +781,12 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!canUserAccessTenant(user, tenantId)) {
       return reply.code(403).send({ error: 'Forbidden for target tenant scope' });
     }
+    if (body.relayDeviceId) {
+      const relayDev = db.prepare('SELECT id, tenant_id FROM devices WHERE id = ?').get(body.relayDeviceId) as any;
+      if (!relayDev || !canUserAccessTenant(user, relayDev.tenant_id) || (relayDev.tenant_id && relayDev.tenant_id !== tenantId)) {
+        return reply.code(403).send({ error: 'Selected site relay is outside the authorized client scope.' });
+      }
+    }
     try {
       return await walkL2Topology({
         tenantId,
@@ -713,7 +798,7 @@ export async function registerV3Routes(server: FastifyInstance) {
         snmpVersion: body.snmpVersion || '2c'
       });
     } catch (err: any) {
-      return reply.code(400).send({ success: false, error: err?.message || 'L2 topology walk failed' });
+      return reply.code(400).send({ success: false, error: err?.message || 'Switch topology discovery failed.' });
     }
   });
 
@@ -773,6 +858,14 @@ export async function registerV3Routes(server: FastifyInstance) {
       allowSelfSigned?: boolean;
       name?: string;
     };
+    for (const devRef of [body.relayDeviceId, body.linkedDeviceId]) {
+      if (devRef) {
+        const refDev = db.prepare('SELECT id, tenant_id FROM devices WHERE id = ?').get(devRef) as any;
+        if (!refDev || !canUserAccessTenant(user, refDev.tenant_id) || (host.tenant_id && refDev.tenant_id !== host.tenant_id)) {
+          return reply.code(403).send({ error: 'Selected relay or linked device is outside this client scope.' });
+        }
+      }
+    }
     db.prepare(`
       UPDATE virtualization_hosts
       SET name = COALESCE(?, name),
@@ -965,7 +1058,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     }
     if (mfaReq && !request.auth?.mfaVerified) {
       reply.code(403).send({
-        error: 'Step-Up MFA verification is required to reveal endpoint OS license keys.',
+        error: 'Two-factor authentication verification is required for this action.',
         code: 'MFA_REQUIRED',
         mfaRequired: true
       });
@@ -986,7 +1079,7 @@ export async function registerV3Routes(server: FastifyInstance) {
 
   server.get('/api/devices/:id/telemetry/extended', async (request: any, reply: any) => {
     const { id } = request.params as { id: string };
-    const dev = authorizeDeviceRequest(request, reply, id);
+    const dev = authorizeDeviceRequest(request, reply, id, { allowReadOnlyAuditor: true });
     if (!dev) return reply;
     const safeJson = <T>(raw: string | null | undefined, fb: T): T => {
       if (!raw) return fb;
@@ -1009,7 +1102,8 @@ export async function registerV3Routes(server: FastifyInstance) {
     const { id } = request.params as { id: string };
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
-    if (!hasUserPermission(request.auth?.user, 'laps:reveal') && !isSuperAdminRole(request.auth?.user?.role)) {
+    const isScopedKeyOk = !request.auth?.isApiKey || (Array.isArray(request.auth?.apiKeyScopes) && request.auth.apiKeyScopes.includes('laps:reveal'));
+    if (!isScopedKeyOk || (!hasUserPermission(request.auth?.user, 'laps:reveal') && !isSuperAdminRole(request.auth?.user?.role))) {
       return reply.code(403).send({ error: 'Insufficient permission to reveal vaulted OS keys' });
     }
     if (!enforceDeviceMfa(request, reply, dev.id)) return reply;
@@ -1046,7 +1140,7 @@ export async function registerV3Routes(server: FastifyInstance) {
 
   server.get('/api/devices/:id/oem-drivers/updates', async (request: any, reply: any) => {
     const { id } = request.params as { id: string };
-    const dev = authorizeDeviceRequest(request, reply, id);
+    const dev = authorizeDeviceRequest(request, reply, id, { allowReadOnlyAuditor: true });
     if (!dev) return reply;
     return getStoredOemUpdates(dev);
   });
@@ -1213,6 +1307,9 @@ fi
     if (!isTechnicianOrAbove(user?.role)) return reply.code(403).send({ error: 'Technician role required' });
     const allowedTenants = getAllowedTenantIds(user);
     const tenantId = (request.body as any)?.tenant_id || null;
+    if (tenantId && tenantId !== 'all' && !canUserAccessTenant(user, tenantId)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
     return scanShadowItFromInventory(allowedTenants, tenantId);
   });
 
@@ -1220,14 +1317,22 @@ fi
     const user = request.auth?.user;
     if (!isTechnicianOrAbove(user?.role)) return reply.code(403).send({ error: 'Technician role required' });
     const { id } = request.params as { id: string };
+    const det = db.prepare('SELECT id, tenant_id FROM shadow_it_detections WHERE id = ?').get(id) as any;
+    if (!det) return reply.code(404).send({ error: 'Detection not found' });
+    if (!canUserAccessTenant(user, det.tenant_id)) return reply.code(403).send({ error: 'Forbidden' });
     const status = (request.body as any)?.status || 'acknowledged';
     return { success: true, detection: updateShadowItStatus(id, status) };
   });
 
   server.post('/api/shadow-it/:id/remediate', async (request: any, reply: any) => {
     const user = request.auth?.user;
-    if (!isTechnicianOrAbove(user?.role)) return reply.code(403).send({ error: 'Technician role required' });
+    if (!isTechnicianOrAbove(user?.role) || !hasUserPermission(user, 'software:deploy')) {
+      return reply.code(403).send({ error: 'Software deployment permission required' });
+    }
     const { id } = request.params as { id: string };
+    const det = db.prepare('SELECT id, tenant_id FROM shadow_it_detections WHERE id = ?').get(id) as any;
+    if (!det) return reply.code(404).send({ error: 'Detection not found' });
+    if (!canUserAccessTenant(user, det.tenant_id)) return reply.code(403).send({ error: 'Forbidden' });
     try {
       return await remediateShadowItDetection(id, getActorUsername(request));
     } catch (err: any) {
@@ -1262,11 +1367,16 @@ fi
     const user = request.auth?.user;
     if (!isTechnicianOrAbove(user?.role)) return reply.code(403).send({ error: 'Technician role required' });
     const body = (request.body || {}) as { tenant_id?: string; recipients_csv?: string; frequency?: string };
+    const reqTenant = body.tenant_id || 'all';
+    const allowedTenants = getAllowedTenantIds(user);
+    if (reqTenant === 'all' ? allowedTenants !== null : !canUserAccessTenant(user, reqTenant)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
     try {
       return {
         success: true,
         schedule: upsertQbrSchedule({
-          tenantId: body.tenant_id || 'all',
+          tenantId: reqTenant,
           recipientsCsv: body.recipients_csv || '',
           frequency: body.frequency || 'monthly'
         })
@@ -1277,8 +1387,15 @@ fi
   });
 
   server.delete('/api/reports/qbr/schedules/:id', async (request: any, reply: any) => {
-    if (!isTechnicianOrAbove(request.auth?.user?.role)) return reply.code(403).send({ error: 'Forbidden' });
+    const user = request.auth?.user;
+    if (!isTechnicianOrAbove(user?.role)) return reply.code(403).send({ error: 'Forbidden' });
     const { id } = request.params as { id: string };
+    const existing = db.prepare('SELECT id, tenant_id FROM qbr_schedules WHERE id = ?').get(id) as any;
+    if (!existing) return reply.code(404).send({ error: 'Schedule not found' });
+    const allowedTenants = getAllowedTenantIds(user);
+    if (!existing.tenant_id || existing.tenant_id === 'all' ? allowedTenants !== null : !canUserAccessTenant(user, existing.tenant_id)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
     db.prepare('DELETE FROM qbr_schedules WHERE id = ?').run(id);
     return { success: true };
   });
@@ -1288,13 +1405,17 @@ fi
     if (!isTechnicianOrAbove(user?.role)) return reply.code(403).send({ error: 'Technician role required' });
     const body = (request.body || {}) as { tenant_id?: string; recipients?: string };
     const allowedTenants = getAllowedTenantIds(user);
+    const reqTenant = body.tenant_id || 'all';
+    if (reqTenant === 'all' ? allowedTenants !== null : !canUserAccessTenant(user, reqTenant)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
     const recList = String(body.recipients || '')
       .split(/[;,]/)
       .map((s) => s.trim())
       .filter((s) => s.includes('@'));
     if (recList.length > 0) {
       const { buffer, data, filename } = await generateQbrPdfBuffer({
-        tenantId: body.tenant_id || 'all',
+        tenantId: reqTenant,
         allowedTenants
       });
       const { sendAlertEmailUsingStoredSettings } = await import('../services/smtp/index.js');
@@ -1307,6 +1428,9 @@ fi
         attachments: [{ filename, content: buffer, contentType: 'application/pdf' }]
       });
       return { success: sent.dispatched, error: sent.error };
+    }
+    if (allowedTenants !== null) {
+      return reply.code(403).send({ error: 'Super Admin permission required to flush all tenant schedules.' });
     }
     return await dispatchScheduledQbrReportsIfDue();
   });
@@ -1321,9 +1445,13 @@ fi
     const user = request.auth?.user;
     if (!isTechnicianOrAbove(user?.role)) return reply.code(403).send({ error: 'Technician role required' });
     const b = (request.body || {}) as any;
+    const reqTenant = b.tenant_id ? String(b.tenant_id).trim() : null;
+    if (reqTenant ? !canUserAccessTenant(user, reqTenant) : !isSuperAdminRole(user?.role)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
     try {
       const created = createBackupStorageTarget({
-        tenantId: b.tenant_id || null,
+        tenantId: reqTenant,
         name: b.name,
         targetType: b.target_type || 'local',
         endpointOrPath: b.endpoint_or_path,
@@ -1341,11 +1469,27 @@ fi
   });
 
   server.delete('/api/backup-storage-targets/:id', async (request: any, reply: any) => {
-    if (!isTechnicianOrAbove(request.auth?.user?.role)) return reply.code(403).send({ error: 'Forbidden' });
+    const user = request.auth?.user;
+    if (!isTechnicianOrAbove(user?.role)) return reply.code(403).send({ error: 'Forbidden' });
     const { id } = request.params as { id: string };
+    const tgt = db.prepare('SELECT id, tenant_id FROM backup_storage_targets WHERE id = ?').get(id) as any;
+    if (!tgt) return reply.code(404).send({ error: 'Backup storage target not found' });
+    if (tgt.tenant_id ? !canUserAccessTenant(user, tgt.tenant_id) : !isSuperAdminRole(user?.role)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
     db.prepare('DELETE FROM backup_storage_targets WHERE id = ?').run(id);
     return { success: true };
   });
+
+  const verifyBackupTargetForDevice = (user: any, dev: any, targetId?: string | null): boolean => {
+    if (!targetId) return true;
+    const tgt = db.prepare('SELECT id, tenant_id FROM backup_storage_targets WHERE id = ?').get(targetId) as any;
+    if (!tgt) return false;
+    if (tgt.tenant_id) {
+      return tgt.tenant_id === dev.tenant_id && canUserAccessTenant(user, tgt.tenant_id);
+    }
+    return true;
+  };
 
   server.post('/api/devices/:id/backup/restic-run', async (request: any, reply: any) => {
     const { id } = request.params as { id: string };
@@ -1353,6 +1497,9 @@ fi
     if (!dev) return reply;
     if (!isTechnicianOrAbove(request.auth?.user?.role)) return reply.code(403).send({ error: 'Technician role required' });
     const b = (request.body || {}) as { targetId?: string; includePaths?: string[]; excludePaths?: string[] };
+    if (!verifyBackupTargetForDevice(request.auth?.user, dev, b.targetId)) {
+      return reply.code(403).send({ error: 'Backup storage target is outside the authorized client scope.' });
+    }
     try {
       return await runEndpointResticBackup({
         device: dev,
@@ -1370,7 +1517,11 @@ fi
     const { id } = request.params as { id: string };
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
-    return await listEndpointResticSnapshots(dev, (request.query as any)?.targetId);
+    const targetId = (request.query as any)?.targetId;
+    if (!verifyBackupTargetForDevice(request.auth?.user, dev, targetId)) {
+      return reply.code(403).send({ error: 'Backup storage target is outside the authorized client scope.' });
+    }
+    return await listEndpointResticSnapshots(dev, targetId);
   });
 
   server.get('/api/devices/:id/backup/snapshots/:snapshotId/files', async (request: any, reply: any) => {
@@ -1378,6 +1529,9 @@ fi
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
     const q = (request.query || {}) as { targetId?: string; pathPrefix?: string };
+    if (!verifyBackupTargetForDevice(request.auth?.user, dev, q.targetId)) {
+      return reply.code(403).send({ error: 'Backup storage target is outside the authorized client scope.' });
+    }
     return await browseEndpointResticSnapshotFiles({
       device: dev,
       snapshotId,
@@ -1392,6 +1546,9 @@ fi
     if (!dev) return reply;
     if (!isTechnicianOrAbove(request.auth?.user?.role)) return reply.code(403).send({ error: 'Technician role required' });
     const b = (request.body || {}) as { targetId?: string; snapshotId: string; restorePath: string; includePaths?: string[] };
+    if (!verifyBackupTargetForDevice(request.auth?.user, dev, b.targetId)) {
+      return reply.code(403).send({ error: 'Backup storage target is outside the authorized client scope.' });
+    }
     try {
       return await restoreEndpointResticSnapshot({
         device: dev,
@@ -1537,9 +1694,9 @@ fi
     if (!dev) return reply;
     if (!isTechnicianOrAbove(request.auth?.user?.role)) return reply.code(403).send({ error: 'Technician role required' });
 
-    const s = (db.prepare('SELECT amt_randomize_mebx_passwords FROM settings WHERE id = 1').get() || {}) as any;
+    const s = (db.prepare('SELECT amt_randomize_mebx_passwords, amt_mps_fqdn, amt_mps_port FROM settings WHERE id = 1').get() || {}) as any;
     if (Number(s.amt_randomize_mebx_passwords || 0) !== 1) {
-      return reply.code(400).send({ error: 'Enable "Enforce Per-Device Randomized MEBx Passwords" in Settings before provisioning MEBx.' });
+      return reply.code(400).send({ error: 'Enable per-device randomized Intel vPro passwords in Settings first.' });
     }
 
     const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -1553,34 +1710,132 @@ fi
       .join('');
 
     const encPw = encryptVaultSecret(rawPw);
-    db.prepare('UPDATE devices SET amt_mebx_password_encrypted = ?, amt_provisioned = 1, intel_amt_enabled = 1 WHERE id = ?').run(
-      encPw,
-      dev.id
-    );
+    db.prepare('UPDATE devices SET amt_mebx_password_encrypted = ? WHERE id = ?').run(encPw, dev.id);
+
+    const isWin = String(dev.os_type || '').toLowerCase() === 'windows';
+    const probeCmd = isWin
+      ? "$amt = Get-PnpDevice -Class System -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match 'Management Engine|AMT|SOL|HECI' } | Select-Object -First 1 FriendlyName, Status; if ($amt -and $amt.Status -eq 'OK') { Write-Output ('AMT_HW_OK:' + $amt.FriendlyName); exit 0 } else { Write-Error 'Intel Management Engine interface not active'; exit 2 }"
+      : "if [ -e /dev/mei0 ]; then echo 'AMT_HW_OK:/dev/mei0'; exit 0; else echo 'Intel MEI interface (/dev/mei0) not found' >&2; exit 2; fi";
+    const execRes = await executeOnDevice(dev.id, probeCmd, {
+      shell: isWin ? 'powershell' : 'bash',
+      timeoutMs: 15_000
+    });
+    const hwVerified = Boolean(execRes.live && execRes.exitCode === 0 && execRes.output.includes('AMT_HW_OK:'));
+    if (hwVerified) {
+      db.prepare('UPDATE devices SET amt_provisioned = 1, intel_amt_enabled = 1 WHERE id = ?').run(dev.id);
+    }
+
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, ?, ?, 'Intel AMT Randomized MEBx Credential Vaulted', ?)
-    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Provisioned randomized unique MEBx password for ${dev.hostname}`);
-    return { success: true, hasMebxPassword: true };
+      VALUES (?, ?, ?, 'Intel vPro Hardware Password Vaulted', ?)
+    `).run(
+      `aud-${crypto.randomUUID()}`,
+      getActorUsername(request),
+      dev.id,
+      `Vaulted randomized Intel vPro password for ${dev.hostname} (hardwareVerified=${hwVerified})`
+    );
+    return {
+      success: hwVerified,
+      hasMebxPassword: true,
+      provisioned: hwVerified,
+      vaultedOnly: !hwVerified,
+      output: execRes.output || 'Endpoint offline or Intel vPro interface not detected.'
+    };
   });
 
   server.post('/api/devices/:id/amt/reveal-mebx', async (request: any, reply: any) => {
     const { id } = request.params as { id: string };
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
-    if (!hasUserPermission(request.auth?.user, 'laps:reveal') && !isSuperAdminRole(request.auth?.user?.role)) {
-      return reply.code(403).send({ error: 'Insufficient permission to reveal MEBx credentials' });
+    const isScopedKeyOk = !request.auth?.isApiKey || (Array.isArray(request.auth?.apiKeyScopes) && request.auth.apiKeyScopes.includes('laps:reveal'));
+    if (!isScopedKeyOk || (!hasUserPermission(request.auth?.user, 'laps:reveal') && !isSuperAdminRole(request.auth?.user?.role))) {
+      return reply.code(403).send({ error: 'Insufficient permission to reveal Intel vPro passwords' });
     }
     if (!enforceDeviceMfa(request, reply, dev.id)) return reply;
     const plain = decryptVaultSecret(dev.amt_mebx_password_encrypted);
     if (!plain) {
-      return reply.code(404).send({ error: 'No MEBx password provisioned in vault for this device.' });
+      return reply.code(404).send({ error: 'No Intel vPro hardware password is stored for this device.' });
     }
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, ?, ?, 'Intel AMT MEBx Credential Revealed (MFA)', ?)
-    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Revealed MEBx admin credential for ${dev.hostname}`);
+      VALUES (?, ?, ?, 'Intel vPro Password Revealed (MFA)', ?)
+    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Revealed Intel vPro password for ${dev.hostname}`);
     return { success: true, mebxPassword: plain };
+  });
+
+  // ============================================================================
+  // Two-Way Endpoint Remote Consent Flow (Allow / Deny / Timeout / Role & Lock Skip)
+  // ============================================================================
+  server.post('/api/devices/:id/remote-consent/request', async (request: any, reply: any) => {
+    const { id } = request.params as { id: string };
+    const dev = authorizeDeviceRequest(request, reply, id);
+    if (!dev) return reply;
+    const user = request.auth?.user;
+    if (!hasUserPermission(user, 'remote:connect') && !isSuperAdminRole(user?.role)) {
+      return reply.code(403).send({ error: 'Remote control permission required.' });
+    }
+    const body = (request.body || {}) as { mode?: 'interactive' | 'screen' | 'ghost' | 'amt_kvm'; reason?: string };
+    const mode = body.mode === 'ghost' ? 'ghost' : 'screen';
+    const reason = String(body.reason || 'Interactive remote support session').slice(0, 240);
+    const requestedBy = getActorUsername(request);
+
+    const created = createRemoteConsentRequest({
+      deviceId: dev.id,
+      requestedBy,
+      mode,
+      reason
+    });
+
+    return {
+      success: true,
+      ...created,
+      liveDispatched: Boolean(created.deliveredViaWss)
+    };
+  });
+
+  server.get('/api/devices/:id/remote-consent/:requestId', async (request: any, reply: any) => {
+    const { id, requestId } = request.params as { id: string; requestId: string };
+    const dev = authorizeDeviceRequest(request, reply, id);
+    if (!dev) return reply;
+    const status = getRemoteConsentRequestStatus(dev.id, requestId);
+    if (!status) {
+      return reply.code(404).send({ error: 'Consent request not found' });
+    }
+    return { success: true, ...status };
+  });
+
+  server.post('/api/devices/:id/remote-consent/:requestId/cancel', async (request: any, reply: any) => {
+    const { id, requestId } = request.params as { id: string; requestId: string };
+    const dev = authorizeDeviceRequest(request, reply, id);
+    if (!dev) return reply;
+    const ok = cancelRemoteConsentRequest(dev.id, requestId, getActorUsername(request));
+    return { success: ok };
+  });
+
+  server.post('/api/agent/consent-response', async (request: any, reply: any) => {
+    const dev = authenticateAgentRequest(request);
+    if (!dev) {
+      return reply.code(401).send({ error: 'Unauthorized agent token' });
+    }
+    const b = (request.body || {}) as {
+      requestId?: string;
+      decision?: string;
+      autoReason?: string | null;
+    };
+    const requestId = String(b.requestId || '').trim();
+    if (!requestId) {
+      return reply.code(400).send({ error: 'requestId is required' });
+    }
+    const rawDecision = String(b.decision || '').trim().toLowerCase();
+    const mappedDecision =
+      rawDecision === 'approved' || rawDecision === 'allow'
+        ? b.autoReason === 'login_screen_or_locked'
+          ? 'locked_skip'
+          : 'approved'
+        : 'denied';
+    const respondedBy = b.autoReason ? `Agent (${b.autoReason})` : 'Endpoint User';
+    const res = recordAgentConsentResponse(dev.id, requestId, mappedDecision, respondedBy);
+    return { success: res.updated || res.status !== 'not_found', ...res };
   });
 
   server.post('/api/devices/:id/amt/power', async (request: any, reply: any) => {

@@ -29,15 +29,15 @@ export const FEATURE_MODULES: FeatureModuleMeta[] = [
   },
   {
     key: 'network_topology',
-    label: 'Network, L2 Topology & Out-of-Band (Redfish)',
-    description: 'SNMP Layer-2 switch port/VLAN/LLDP mapping, subnet scans, network appliances, and Dell iDRAC / HPE iLO / Redfish OOB servers.',
+    label: 'Network & Infrastructure',
+    description: 'Discover local subnets, map switch connections, monitor network appliances, and manage server hardware (iDRAC, iLO, Redfish).',
     defaultEnabled: true,
     requiresSetupReview: false
   },
   {
     key: 'backups',
     label: 'Endpoint Backup & Recovery',
-    description: 'Restic endpoint backup policies, shared network/host storage targets, automated prerequisite setup, and file recovery.',
+    description: 'Encrypted endpoint file and folder backup policies, shared or cloud storage targets, snapshot browsing, and file recovery.',
     defaultEnabled: false,
     requiresSetupReview: true,
     setupWarning: 'Enabling Endpoint Backup unlocks backup policies and storage targets for technicians. Configure an encrypted storage target (Host Path, SMB/NFS share, or S3/B2) and review retention policies after enabling.'
@@ -45,7 +45,7 @@ export const FEATURE_MODULES: FeatureModuleMeta[] = [
   {
     key: 'documentation',
     label: 'Runbooks & Knowledge Base',
-    description: 'Built-in wiki, client SOPs, and operational runbooks (leave disabled if using an external KB like ITFlow or Hudu).',
+    description: 'Built-in knowledge base, client runbooks, and standard operating procedures.',
     defaultEnabled: false,
     requiresSetupReview: false
   },
@@ -55,7 +55,7 @@ export const FEATURE_MODULES: FeatureModuleMeta[] = [
     description: 'Internal Vitrine service desk queue, ticket notes, and billable technician time logs.',
     defaultEnabled: false,
     requiresSetupReview: true,
-    setupWarning: 'Review external PSA integrations (ITFlow / HaloPSA / ConnectWise) and auto-close remediation rules after enabling so alerts route to the intended desk.'
+    setupWarning: 'Review external PSA integrations (ITFlow, HaloPSA, ConnectWise) and auto-close remediation rules after enabling so alerts route to the intended desk.'
   },
   {
     key: 'guest_access',
@@ -63,23 +63,23 @@ export const FEATURE_MODULES: FeatureModuleMeta[] = [
     description: 'Generate time-limited vendor/guest remote links scoped to selected devices or clients.',
     defaultEnabled: false,
     requiresSetupReview: true,
-    setupWarning: 'Security Review Required: Enabling Guest / Vendor Access lets authorized staff create external access tokens. Review expiration policies, session recording, and consent rules in Settings -> Security.'
+    setupWarning: 'Review default guest link expiration settings, session recording, and consent rules in Settings -> Security after enabling.'
   },
   {
     key: 'shadow_it',
-    label: 'Shadow IT & Rogue Tool Monitoring',
-    description: 'Lightweight periodic scan of user-writable directories and running processes for portable EXEs and unauthorized remote-access software.',
+    label: 'Shadow IT & Unauthorized Software',
+    description: 'Lightweight periodic scan of user-writable directories and running processes for portable executables and unauthorized remote-access software.',
     defaultEnabled: false,
     requiresSetupReview: true,
-    setupWarning: 'Review your approved MSP remote-tool allowlist after enabling so legitimate tools are not flagged as Shadow IT.'
+    setupWarning: 'Review your approved software allowlist after enabling so legitimate tools are not flagged as Shadow IT.'
   },
   {
     key: 'intel_amt',
-    label: 'Intel vPro / AMT Out-of-Band Engine',
-    description: 'Opt-in native CIRA/MPS listener, WS-MAN out-of-band power control, and BIOS-level hardware KVM/SOL.',
+    label: 'Intel vPro / AMT Management',
+    description: 'Out-of-band hardware power control, pre-boot BIOS console, and hardware KVM for Intel vPro endpoints.',
     defaultEnabled: false,
     requiresSetupReview: true,
-    setupWarning: 'Configuration Required: Before activating endpoints on Intel AMT, configure a CIRA MPS FQDN/port, provisioning certificate policy, and Vault-randomized per-device MEBx password generation in Settings -> Intel vPro / AMT.'
+    setupWarning: 'Configure the out-of-band server hostname, port, TLS certificate, and per-device hardware password policy in Settings before enabling.'
   }
 ];
 

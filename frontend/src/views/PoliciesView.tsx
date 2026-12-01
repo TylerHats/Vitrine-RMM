@@ -14,6 +14,7 @@ import {
   fetchCustomFields
 } from '../services/api.js';
 import { canMutateFleet } from '../utils/permissions.js';
+import { formatPolicyTier, formatLapsOffboardAction } from '../utils/displayFormatters.js';
 import { DEFAULT_ENABLED_MODULES, type EnabledModulesMap } from '../utils/modules.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { IconCropModal } from '../components/IconCropModal.js';
@@ -35,6 +36,9 @@ interface EffectivePolicy {
   telemetryIntervalSec: number;
   requireRemoteConsent: boolean;
   consentTimeoutSec: number;
+  consentTimeoutAction?: 'allow' | 'deny';
+  consentSkipWhenLocked?: boolean;
+  consentSkipRoles?: string[];
   autoLockOnDisconnect: boolean;
   bitlockerEnforcement?: boolean;
   patchSchedule: string;
@@ -125,7 +129,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
       const res = await evaluatePolicyConditions();
       if (res.success) {
         setEvalSummaryMsg(
-          `✓ Evaluated ${res.evaluatedDevices} active endpoints & ${res.evaluatedAppliances} specialty appliances across 4-tier policies: ${res.triggeredConditions.length} condition(s) matched → ${res.webUiNotificationsCreated} Web UI alert(s), ${res.emailsDispatched} Email dispatch(es), and ${res.psaTicketsCreated} Support Ticket(s) created.`
+          `✓ Evaluated ${res.evaluatedDevices} endpoint(s) & ${res.evaluatedAppliances} appliance(s): ${res.triggeredConditions.length} condition(s) matched → ${res.webUiNotificationsCreated} alert(s), ${res.emailsDispatched} email(s), and ${res.psaTicketsCreated} support ticket(s) created.`
         );
       }
     } finally {
@@ -342,12 +346,92 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
           : parsedTrayItems ?? undefined;
 
     try {
+      const origPolicy = policies.find((p) => p.id === editingPolicy.id);
+      const ovSet = new Set<string>(
+        Array.isArray(editingPolicy.overrides) ? editingPolicy.overrides : (origPolicy?.overrides || [])
+      );
+      if (!isGlobal && origPolicy) {
+        const trackCols = [
+          'telemetry_interval_sec',
+          'patch_schedule',
+          'patch_ring',
+          'patch_delay_days',
+          'defender_managed',
+          'bitlocker_enforced',
+          'backup_policy_id',
+          'patch_reboot_enforcement',
+          'max_snooze_hours',
+          'force_reboot_after_snooze',
+          'final_countdown_sec',
+          'laps_enabled',
+          'laps_account_name',
+          'laps_auto_create_account',
+          'laps_password_mode',
+          'laps_passphrase_words',
+          'laps_passphrase_separator',
+          'laps_password_length',
+          'laps_complexity',
+          'laps_rotation_days',
+          'laps_rotate_on_access',
+          'laps_post_access_grace_hours',
+          'laps_cleanup_old_account_on_rename',
+          'laps_disable_builtin_sid500_admin',
+          'laps_offboard_explicit_device_action',
+          'laps_offboard_client_archived_action',
+          'laps_offboard_client_deleted_action',
+          'offboard_offline_auto_archive_days',
+          'require_mfa_for_secrets',
+          'telemetry_history_retention_days',
+          'hardware_audit_enabled',
+          'network_drift_detection_enabled',
+          'self_healing_max_hourly_runs',
+          'self_healing_alert_psa',
+          'tray_brand_name',
+          'tray_icon_url',
+          'tray_theme_mode',
+          'tray_enabled',
+          'tray_tooltip',
+          'tray_support_url',
+          'tray_support_phone',
+          'tray_support_email',
+          'companion_auto_deploy'
+        ] as const;
+        for (const col of trackCols) {
+          if ((editingPolicy as any)[col] !== undefined && (editingPolicy as any)[col] !== (origPolicy as any)[col]) {
+            ovSet.add(col);
+          }
+        }
+        const inheritConsentCols = [
+          'require_remote_consent',
+          'consent_timeout_sec',
+          'consent_timeout_action',
+          'consent_skip_when_locked',
+          'consent_skip_roles_json',
+          'auto_lock_on_disconnect'
+        ] as const;
+        for (const col of inheritConsentCols) {
+          if ((editingPolicy as any)[col] === undefined || (editingPolicy as any)[col] === null) {
+            ovSet.delete(col);
+          } else {
+            ovSet.add(col);
+          }
+        }
+      }
+
       const res = await updatePolicy(editingPolicy.id, {
         name: editingPolicy.name,
+        overrides: isGlobal ? [] : Array.from(ovSet),
         telemetry_interval_sec: editingPolicy.telemetry_interval_sec,
         require_remote_consent: editingPolicy.require_remote_consent,
         consent_timeout_sec: editingPolicy.consent_timeout_sec,
         consent_timeout_action: editingPolicy.consent_timeout_action,
+        consent_skip_when_locked:
+          editingPolicy.consent_skip_when_locked === undefined || editingPolicy.consent_skip_when_locked === null
+            ? undefined
+            : editingPolicy.consent_skip_when_locked
+              ? 1
+              : 0,
+        consent_skip_roles_json: editingPolicy.consent_skip_roles_json,
         auto_lock_on_disconnect: editingPolicy.auto_lock_on_disconnect,
         bitlocker_enforced: isGlobal
           ? (editingPolicy.bitlocker_enforced ?? editingPolicy.bitlocker_enforcement ?? 1)
@@ -443,7 +527,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
             Hierarchical Policy Inheritance &amp; Reboot Governance
           </h2>
           <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-            Multi-tiered governance cascading from Global &rarr; Client Tenant &rarr; Site Location &rarr; Device Role with configurable tray snooze and transparent forced reboot HUD timers
+            Hierarchical policies cascading from Global &rarr; Client &rarr; Site &rarr; Device Role for patching, reboot notifications, security, and remote access
           </span>
         </div>
         {canMutate && (
@@ -455,7 +539,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
               onClick={handleEvaluateConditionsNow}
             >
               <Bell size={15} />{' '}
-              {evaluatingConditions ? 'Evaluating 4-Tier Conditions...' : 'Evaluate Fleet Conditions & Dispatch Alerts'}
+              {evaluatingConditions ? 'Evaluating Policies...' : 'Evaluate Fleet Conditions & Dispatch Alerts'}
             </button>
             <button
               className="btn-glass btn-primary"
@@ -529,7 +613,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   <th>Policy Name</th>
                   <th>Telemetry</th>
                   <th>Max Snooze</th>
-                  <th>Forced HUD</th>
+                  <th>Forced Reboot</th>
                   <th>Action</th>
                 </tr>
               </thead>
@@ -545,7 +629,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                           color: p.tier === 'quicksupport' ? '#34d399' : undefined
                         }}
                       >
-                        {p.tier === 'quicksupport' ? 'QUICKSUPPORT' : p.tier.toUpperCase()}
+                        {formatPolicyTier(p.tier)}
                       </span>
                     </td>
                     <td><strong>{p.name}</strong></td>
@@ -571,7 +655,21 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                             className="btn-glass"
                             onClick={() => {
                               setPolicyError(null);
-                              setEditingPolicy(p);
+                              const ov = new Set(p.overrides || []);
+                              setEditingPolicy(
+                                p.tier === 'global'
+                                  ? p
+                                  : {
+                                      ...p,
+                                      require_remote_consent: ov.has('require_remote_consent') ? p.require_remote_consent : undefined,
+                                      consent_timeout_sec: ov.has('consent_timeout_sec') ? p.consent_timeout_sec : undefined,
+                                      consent_timeout_action: ov.has('consent_timeout_action') ? p.consent_timeout_action : undefined,
+                                      consent_skip_when_locked: ov.has('consent_skip_when_locked') ? p.consent_skip_when_locked : undefined,
+                                      consent_skip_roles_json: ov.has('consent_skip_roles_json') ? p.consent_skip_roles_json : undefined,
+                                      consent_skip_roles: ov.has('consent_skip_roles_json') ? p.consent_skip_roles : undefined,
+                                      auto_lock_on_disconnect: ov.has('auto_lock_on_disconnect') ? p.auto_lock_on_disconnect : undefined
+                                    }
+                              );
                             }}
                             style={{ padding: '0.2rem 0.5rem', fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
                           >
@@ -655,7 +753,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   {effectivePolicy.inheritanceChain.map((node: InheritanceNode, idx: number) => (
                     <React.Fragment key={idx}>
                       <span style={{ background: 'rgba(255, 255, 255, 0.1)', padding: '0.2rem 0.5rem', borderRadius: '4px' }}>
-                        [{node.tier.toUpperCase()}] {node.name}
+                        [{formatPolicyTier(node.tier)}] {node.name}
                       </span>
                       {idx < effectivePolicy.inheritanceChain.length - 1 && <ArrowRight size={12} color="var(--text-dim)" />}
                     </React.Fragment>
@@ -674,8 +772,20 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 <div className="glass-card" style={{ padding: '0.85rem' }}>
                   <div style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>Remote Consent Rule</div>
                   <div style={{ fontWeight: 600, fontSize: '1.05rem', color: effectivePolicy.requireRemoteConsent ? '#fbbf24' : '#10b981' }}>
-                    {effectivePolicy.requireRemoteConsent ? `Prompt (${effectivePolicy.consentTimeoutSec}s)` : 'Instant Connect'}
+                    {effectivePolicy.requireRemoteConsent
+                      ? `Prompt (${effectivePolicy.consentTimeoutSec}s -> ${effectivePolicy.consentTimeoutAction === 'allow' ? 'Auto-Allow' : 'Deny'})`
+                      : 'Instant Connect'}
                   </div>
+                  {effectivePolicy.requireRemoteConsent && (
+                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
+                      When Locked: <strong>{effectivePolicy.consentSkipWhenLocked !== false ? 'Skip Prompt' : 'Prompt'}</strong> • Skip Roles:{' '}
+                      <strong>
+                        {effectivePolicy.consentSkipRoles && effectivePolicy.consentSkipRoles.length > 0
+                          ? effectivePolicy.consentSkipRoles.join(', ')
+                          : 'None'}
+                      </strong>
+                    </div>
+                  )}
                 </div>
 
                 <div className="glass-card" style={{ padding: '0.85rem' }}>
@@ -686,7 +796,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 </div>
 
                 <div className="glass-card" style={{ padding: '0.85rem' }}>
-                  <div style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>Transparent Forced Reboot HUD</div>
+                  <div style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>Forced Reboot Banner</div>
                   <div style={{ fontWeight: 600, fontSize: '1.05rem', color: effectivePolicy.forceRebootAfterSnooze ? '#f87171' : '#64748b' }}>
                     {effectivePolicy.forceRebootAfterSnooze ? `Active (${effectivePolicy.finalCountdownSec ?? 300}s timer)` : 'Disabled'}
                   </div>
@@ -705,18 +815,18 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 </div>
 
                 <div className="glass-card" style={{ padding: '0.85rem', gridColumn: 'span 2', borderColor: 'rgba(245, 158, 11, 0.3)' }}>
-                  <div style={{ color: '#fbbf24', fontSize: '0.75rem', fontWeight: 600 }}>Resolved LAPS Local Admin &amp; Offboarding Governance</div>
+                  <div style={{ color: '#fbbf24', fontSize: '0.75rem', fontWeight: 600 }}>Resolved Local Admin (LAPS) &amp; Offboarding Rules</div>
                   <div style={{ fontWeight: 600, fontSize: '0.86rem', marginTop: '0.2rem' }}>
                     Account: <code>{effectivePolicy.lapsAccountName || 'VitrineAdmin'}</code> • Mode:{' '}
                     <span style={{ color: '#38bdf8' }}>{(effectivePolicy.lapsPasswordMode || 'random').toUpperCase()}</span> •{' '}
-                    SID-500 Hardening: <span style={{ color: effectivePolicy.lapsDisableBuiltinSid500Admin !== false ? '#10b981' : '#94a3b8' }}>
-                      {effectivePolicy.lapsDisableBuiltinSid500Admin !== false ? 'Disabled' : 'Untouched'}
+                    Built-in Admin Hardening: <span style={{ color: effectivePolicy.lapsDisableBuiltinSid500Admin !== false ? '#10b981' : '#94a3b8' }}>
+                      {effectivePolicy.lapsDisableBuiltinSid500Admin !== false ? 'Disabled' : 'Unchanged'}
                     </span>
                   </div>
                   <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: '0.3rem' }}>
-                    Offboard Rules — Device: <code>{effectivePolicy.lapsOffboardExplicitDeviceAction || 'remove_account'}</code> • Client Archive:{' '}
-                    <code>{effectivePolicy.lapsOffboardClientArchivedAction || 'keep_account_rotate_final'}</code> • Client Delete:{' '}
-                    <code>{effectivePolicy.lapsOffboardClientDeletedAction || 'remove_account'}</code> • Offline Auto-Archive:{' '}
+                    Offboard Rules — Device: <strong>{formatLapsOffboardAction(effectivePolicy.lapsOffboardExplicitDeviceAction || 'remove_account')}</strong> • Client Archive:{' '}
+                    <strong>{formatLapsOffboardAction(effectivePolicy.lapsOffboardClientArchivedAction || 'keep_account_rotate_final')}</strong> • Client Delete:{' '}
+                    <strong>{formatLapsOffboardAction(effectivePolicy.lapsOffboardClientDeletedAction || 'remove_account')}</strong> • Offline Auto-Archive:{' '}
                     <strong>{effectivePolicy.offboardOfflineAutoArchiveDays ?? 14}d</strong>
                   </div>
                 </div>
@@ -926,7 +1036,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     checked={newPolicyAutoDeployCompanion}
                     onChange={(e) => setNewPolicyAutoDeployCompanion(e.target.checked)}
                   />
-                  <span>Auto-deploy Vitrine Companion on online MS2 devices in this scope</span>
+                  <span>Auto-deploy Vitrine Companion on MeshCentral devices in this scope</span>
                 </label>
                 <div>
                   <label style={{ fontSize: '0.74rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.2rem' }}>
@@ -1155,13 +1265,16 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                             ? '1'
                             : '0'
                       }
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const nextVal = e.target.value === '' ? undefined : Number(e.target.value);
+                        const nextOv = (editingPolicy.overrides || []).filter((c) => c !== 'require_remote_consent');
+                        if (nextVal !== undefined) nextOv.push('require_remote_consent');
                         setEditingPolicy({
                           ...editingPolicy,
-                          require_remote_consent:
-                            e.target.value === '' ? undefined : Number(e.target.value)
-                        })
-                      }
+                          require_remote_consent: nextVal,
+                          overrides: nextOv
+                        });
+                      }}
                     >
                       {editingPolicy.tier !== 'global' && <option value="">Inherit from Parent Tier</option>}
                       <option value="1">Require User Approval Prompt</option>
@@ -1178,14 +1291,18 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                       min={5}
                       max={300}
                       className="glass-input"
-                      placeholder={editingPolicy.tier === 'global' ? '15' : 'Inherit'}
+                      placeholder={editingPolicy.tier === 'global' ? '30' : 'Inherit'}
                       value={editingPolicy.consent_timeout_sec ?? ''}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const nextVal = e.target.value === '' ? undefined : Number(e.target.value);
+                        const nextOv = (editingPolicy.overrides || []).filter((c) => c !== 'consent_timeout_sec');
+                        if (nextVal !== undefined) nextOv.push('consent_timeout_sec');
                         setEditingPolicy({
                           ...editingPolicy,
-                          consent_timeout_sec: e.target.value === '' ? undefined : Number(e.target.value)
-                        })
-                      }
+                          consent_timeout_sec: nextVal,
+                          overrides: nextOv
+                        });
+                      }}
                     />
                   </div>
 
@@ -1196,12 +1313,16 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     <select
                       className="glass-select"
                       value={editingPolicy.consent_timeout_action ?? ''}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const nextVal = (e.target.value || undefined) as 'allow' | 'deny' | undefined;
+                        const nextOv = (editingPolicy.overrides || []).filter((c) => c !== 'consent_timeout_action');
+                        if (nextVal !== undefined) nextOv.push('consent_timeout_action');
                         setEditingPolicy({
                           ...editingPolicy,
-                          consent_timeout_action: (e.target.value || undefined) as 'allow' | 'deny' | undefined
-                        })
-                      }
+                          consent_timeout_action: nextVal,
+                          overrides: nextOv
+                        });
+                      }}
                     >
                       {editingPolicy.tier !== 'global' && <option value="">Inherit from Parent Tier</option>}
                       <option value="deny">Deny Remote Session</option>
@@ -1222,18 +1343,189 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                             ? '1'
                             : '0'
                       }
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const nextVal = e.target.value === '' ? undefined : Number(e.target.value);
+                        const nextOv = (editingPolicy.overrides || []).filter((c) => c !== 'auto_lock_on_disconnect');
+                        if (nextVal !== undefined) nextOv.push('auto_lock_on_disconnect');
                         setEditingPolicy({
                           ...editingPolicy,
-                          auto_lock_on_disconnect:
-                            e.target.value === '' ? undefined : Number(e.target.value)
-                        })
-                      }
+                          auto_lock_on_disconnect: nextVal,
+                          overrides: nextOv
+                        });
+                      }}
                     >
                       {editingPolicy.tier !== 'global' && <option value="">Inherit from Parent Tier</option>}
                       <option value="1">Auto-Lock Screen on Disconnect</option>
                       <option value="0">Leave Session Unlocked</option>
                     </select>
+                  </div>
+
+                  <div>
+                    <label style={{ fontSize: '0.76rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
+                      When Locked or at Sign-In Screen
+                    </label>
+                    <select
+                      className="glass-select"
+                      value={
+                        editingPolicy.consent_skip_when_locked === undefined || editingPolicy.consent_skip_when_locked === null
+                          ? ''
+                          : editingPolicy.consent_skip_when_locked
+                            ? '1'
+                            : '0'
+                      }
+                      onChange={(e) => {
+                        const nextVal = e.target.value === '' ? undefined : Number(e.target.value);
+                        const nextOv = (editingPolicy.overrides || []).filter((c) => c !== 'consent_skip_when_locked');
+                        if (nextVal !== undefined) nextOv.push('consent_skip_when_locked');
+                        setEditingPolicy({
+                          ...editingPolicy,
+                          consent_skip_when_locked: nextVal,
+                          overrides: nextOv
+                        });
+                      }}
+                    >
+                      {editingPolicy.tier !== 'global' && <option value="">Inherit from Parent Tier</option>}
+                      <option value="1">Skip Prompt When Locked or at Sign-In</option>
+                      <option value="0">Always Prompt Even If Locked</option>
+                    </select>
+                  </div>
+
+                  <div style={{ gridColumn: '1 / -1', marginTop: '0.25rem' }}>
+                    {(() => {
+                      const isGlobalTier = editingPolicy.tier === 'global';
+                      const ovSet = new Set(editingPolicy.overrides || []);
+                      const isOverridingRoles =
+                        isGlobalTier ||
+                        ovSet.has('consent_skip_roles_json') ||
+                        editingPolicy.consent_skip_roles_json !== undefined;
+                      const activeRoles: string[] = (() => {
+                        if (typeof editingPolicy.consent_skip_roles_json === 'string' && editingPolicy.consent_skip_roles_json.trim()) {
+                          try {
+                            const parsed = JSON.parse(editingPolicy.consent_skip_roles_json);
+                            if (Array.isArray(parsed)) return parsed.map((r) => String(r).trim()).filter(Boolean);
+                          } catch {
+                            // fall through
+                          }
+                        }
+                        if (Array.isArray(editingPolicy.consent_skip_roles)) {
+                          return editingPolicy.consent_skip_roles.map((r) => String(r).trim()).filter(Boolean);
+                        }
+                        return ['Server', 'Domain Controller'];
+                      })();
+                      const standardRoles = ['Server', 'Domain Controller', 'Workstation', 'Laptop', 'Virtual Machine'];
+                      const allDisplayedRoles = Array.from(new Set([...standardRoles, ...activeRoles]));
+                      const applyRoles = (nextRoles: string[]) => {
+                        const cleaned = Array.from(new Set(nextRoles.map((r) => r.trim()).filter(Boolean)));
+                        const nextOv = (editingPolicy.overrides || []).filter((c) => c !== 'consent_skip_roles_json');
+                        if (!isGlobalTier) nextOv.push('consent_skip_roles_json');
+                        setEditingPolicy({
+                          ...editingPolicy,
+                          consent_skip_roles_json: JSON.stringify(cleaned),
+                          consent_skip_roles: cleaned,
+                          overrides: nextOv
+                        });
+                      };
+                      return (
+                        <div style={{ padding: '0.75rem', borderRadius: '6px', background: 'rgba(148, 163, 184, 0.05)', border: '1px solid var(--glass-border)' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', marginBottom: '0.45rem' }}>
+                            <div>
+                              <div style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-main)' }}>
+                                Skip Consent Prompt by Device Role
+                              </div>
+                              <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>
+                                Endpoints matching these roles allow unattended connections without prompting (Ghost Sessions always connect unprompted).
+                              </div>
+                            </div>
+                            {!isGlobalTier && (
+                              <select
+                                className="glass-select"
+                                style={{ width: 'auto', fontSize: '0.74rem', padding: '0.25rem 0.5rem' }}
+                                value={isOverridingRoles ? 'override' : 'inherit'}
+                                onChange={(e) => {
+                                  const nextOv = (editingPolicy.overrides || []).filter((c) => c !== 'consent_skip_roles_json');
+                                  if (e.target.value === 'inherit') {
+                                    setEditingPolicy({
+                                      ...editingPolicy,
+                                      consent_skip_roles_json: undefined,
+                                      consent_skip_roles: undefined,
+                                      overrides: nextOv
+                                    });
+                                  } else {
+                                    nextOv.push('consent_skip_roles_json');
+                                    setEditingPolicy({
+                                      ...editingPolicy,
+                                      consent_skip_roles_json: JSON.stringify(activeRoles),
+                                      consent_skip_roles: activeRoles,
+                                      overrides: nextOv
+                                    });
+                                  }
+                                }}
+                              >
+                                <option value="inherit">Inherit from Parent Tier</option>
+                                <option value="override">Override Skip Roles</option>
+                              </select>
+                            )}
+                          </div>
+                          {isOverridingRoles && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
+                                {allDisplayedRoles.map((roleName) => {
+                                  const checked = activeRoles.some((r) => r.toLowerCase() === roleName.toLowerCase());
+                                  return (
+                                    <label
+                                      key={roleName}
+                                      style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '0.35rem',
+                                        padding: '0.28rem 0.6rem',
+                                        borderRadius: '999px',
+                                        fontSize: '0.74rem',
+                                        cursor: 'pointer',
+                                        background: checked ? 'rgba(56, 189, 248, 0.16)' : 'rgba(148, 163, 184, 0.08)',
+                                        border: `1px solid ${checked ? 'rgba(56, 189, 248, 0.45)' : 'var(--glass-border)'}`,
+                                        color: checked ? '#7dd3fc' : 'var(--text-muted)'
+                                      }}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={(e) => {
+                                          if (e.target.checked) {
+                                            applyRoles([...activeRoles, roleName]);
+                                          } else {
+                                            applyRoles(activeRoles.filter((r) => r.toLowerCase() !== roleName.toLowerCase()));
+                                          }
+                                        }}
+                                      />
+                                      <span>{roleName}</span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                              <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center' }}>
+                                <input
+                                  type="text"
+                                  className="glass-input"
+                                  style={{ fontSize: '0.74rem', padding: '0.3rem 0.55rem', maxWidth: '280px' }}
+                                  placeholder="Add custom role & press Enter (e.g. Kiosk)"
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      const val = e.currentTarget.value.trim();
+                                      if (val) {
+                                        applyRoles([...activeRoles, val]);
+                                        e.currentTarget.value = '';
+                                      }
+                                    }
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               </div>
@@ -1507,7 +1799,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                       checked={Boolean(editingPolicy.laps_disable_builtin_sid500_admin ?? 1)}
                       onChange={(e) => setEditingPolicy({ ...editingPolicy, laps_disable_builtin_sid500_admin: e.target.checked ? 1 : 0 })}
                     />
-                    <span>Harden Endpoint: Automatically disable built-in OS SID <code>-500</code> Administrator account once managed LAPS admin is active</span>
+                    <span>Harden Endpoint: Automatically disable the default built-in local Administrator account once managed LAPS access is active</span>
                   </label>
                 </div>
 
@@ -1554,7 +1846,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '0.75rem' }}>
                     <div>
                       <label style={{ fontSize: '0.73rem', fontWeight: 600, color: 'var(--text-dim)', display: 'block', marginBottom: '0.3rem' }}>
-                        1. Explicit Agent Offboard
+                        Explicit Device Removal
                       </label>
                       <select
                         className="glass-select"
@@ -1571,7 +1863,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
 
                     <div>
                       <label style={{ fontSize: '0.73rem', fontWeight: 600, color: 'var(--text-dim)', display: 'block', marginBottom: '0.3rem' }}>
-                        2. Client Archived / Offboarded
+                        Client Archived
                       </label>
                       <select
                         className="glass-select"
@@ -1588,7 +1880,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
 
                     <div>
                       <label style={{ fontSize: '0.73rem', fontWeight: 600, color: 'var(--text-dim)', display: 'block', marginBottom: '0.3rem' }}>
-                        3. Client Permanently Deleted
+                        Client Deleted
                       </label>
                       <select
                         className="glass-select"
@@ -1606,12 +1898,12 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 </div>
               </div>
 
-              {/* Zero-Trust & MFA Settings */}
+              {/* Security Verification */}
               <div style={{ background: 'var(--surface-panel)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                   <ShieldCheck size={16} color="#34d399" />
                   <span style={{ fontWeight: 600, fontSize: '0.9rem', color: 'var(--text-main)' }}>
-                    Zero-Trust Secret Protection &amp; Step-Up MFA
+                    Sensitive Data Protection
                   </span>
                 </div>
 
@@ -1621,7 +1913,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     checked={Boolean(editingPolicy.require_mfa_for_secrets ?? 1)}
                     onChange={(e) => setEditingPolicy({ ...editingPolicy, require_mfa_for_secrets: e.target.checked ? 1 : 0 })}
                   />
-                  <span>Require Step-Up MFA Authenticator (TOTP) to decrypt LAPS passwords, BitLocker keys, and secure attributes</span>
+                  <span>Require two-factor authentication to reveal Local Admin passwords, BitLocker keys, and encrypted fields</span>
                 </label>
               </div>
 
@@ -1736,7 +2028,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                       checked={editingPolicy.companion_auto_deploy !== 0 && editingPolicy.companion_auto_deploy !== false}
                       onChange={(e) => setEditingPolicy({ ...editingPolicy, companion_auto_deploy: e.target.checked ? 1 : 0 })}
                     />
-                    <span>Auto-deploy Vitrine Companion &amp; Tray onto online MS2-managed devices in this tier</span>
+                    <span>Auto-deploy Vitrine Companion &amp; Tray onto online MeshCentral-managed devices in this tier</span>
                   </label>
                 </div>
 
@@ -1755,7 +2047,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   </div>
                   <div>
                     <label style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
-                      Tray &amp; HUD Color Theme
+                      Tray &amp; Notification Theme
                     </label>
                     <select
                       className="glass-select"
@@ -1763,9 +2055,9 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                       onChange={(e) => setEditingPolicy({ ...editingPolicy, tray_theme_mode: e.target.value as any })}
                     >
                       <option value="inherit">Inherit Parent / Global Theme</option>
-                      <option value="system">OS Registry Auto (AppsUseLightTheme)</option>
-                      <option value="dark">Force Obsidian Dark</option>
-                      <option value="light">Force Crisp Daylight</option>
+                      <option value="system">Follow Operating System Theme</option>
+                      <option value="dark">Dark</option>
+                      <option value="light">Light</option>
                     </select>
                   </div>
                 </div>
@@ -1936,7 +2228,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                           >
                             <option value="open_url">Open Support URL</option>
                             <option value="open_support_ticket">Open Ticket Form</option>
-                            <option value="show_device_info">Show Device Info HUD</option>
+                            <option value="show_device_info">Show Device Info</option>
                             <option value="request_remote_help">Request Remote Help</option>
                             <option value="copy_hostname">Copy Hostname &amp; IP</option>
                             <option value="custom_message">Show Notice Message</option>
@@ -2586,8 +2878,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
             performCreatePolicy();
           }
         }}
-        title="Step-Up MFA: Policy Governance"
-        description="Enter your 6-digit TOTP authenticator code or recovery code to authorize modifying hierarchical fleet security & LAPS policies."
+        title="Verify Identity: Security Policy Changes"
+        description="Enter your 6-digit authenticator code or a recovery code to update security and local administrator policies."
         secretType="policy_governance"
       />
 

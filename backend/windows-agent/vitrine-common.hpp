@@ -626,8 +626,8 @@ inline HttpResponse httpRequest(
     return resp;
   }
 
-  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.0.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.0.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!hSession) {
     resp.error = "WinHttpOpen failed";
     return resp;
@@ -1073,7 +1073,7 @@ inline void registerUninstallEntry(const std::wstring& keyName, const std::wstri
   };
   putSz(L"DisplayName", displayName);
   putSz(L"Publisher", publisher);
-  putSz(L"DisplayVersion", L"3.0.0");
+  putSz(L"DisplayVersion", L"3.1.0");
   putSz(L"UninstallString", uninstallCmd);
   putSz(L"QuietUninstallString", uninstallCmd);
   putSz(L"InstallLocation", installDir);
@@ -2426,7 +2426,7 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
   std::string osVer = getWindowsVersionCaption();
   std::string out = "{";
   out += "\"deviceId\":\"" + jsonEscape(deviceId) + "\",";
-  out += "\"companionVersion\":\"3.0.0\",";
+  out += "\"companionVersion\":\"3.1.0\",";
   out += "\"hostname\":\"" + jsonEscape(getHostnameStr()) + "\",";
   out += "\"osType\":\"windows\",";
   out += "\"osVersion\":\"" + jsonEscape(osVer) + "\",";

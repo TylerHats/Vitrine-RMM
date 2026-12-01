@@ -159,16 +159,21 @@ arp -a | ForEach-Object { if ($_ -match '^\\s*(\\d+\\.\\d+\\.\\d+\\.\\d+)\\s+([0
 $found = @()
 foreach ($ip in $ips) {
   $open = @()
+  $lat = $null
   foreach ($p in $ports) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $c = New-Object System.Net.Sockets.TcpClient
     try {
       $iar = $c.BeginConnect($ip, $p, $null, $null)
-      if ($iar.AsyncWaitHandle.WaitOne(120, $false) -and $c.Connected) { $open += $p }
+      if ($iar.AsyncWaitHandle.WaitOne(120, $false) -and $c.Connected) {
+        $open += $p
+        if ($null -eq $lat) { $lat = [Math]::Max(1, [int][Math]::Round($sw.Elapsed.TotalMilliseconds)) }
+      }
     } catch {} finally { $c.Close() }
   }
   if ($open.Count -gt 0 -or $arp.ContainsKey($ip)) {
     $itype = if ($open -contains 9100) { 'printer' } elseif ($open -contains 5001) { 'nas' } elseif ($open -contains 8443) { 'firewall' } else { 'switch' }
-    $found += @{ ipAddress = $ip; macAddress = $arp[$ip]; openPorts = $open; inferredType = $itype; latencyMs = 4 }
+    $found += @{ ipAddress = $ip; macAddress = $arp[$ip]; openPorts = $open; inferredType = $itype; latencyMs = $lat }
   }
 }
 @{ discovered = $found } | ConvertTo-Json -Depth 4 -Compress
@@ -204,10 +209,10 @@ foreach ($ip in $ips) {
                 probe_device_id: relay.relayDeviceId,
                 probe_hostname: relay.hostname || os.hostname(),
                 status: 'Healthy',
-                latency_ms: Number(d.latencyMs || 4),
+                latency_ms: d.latencyMs != null ? Number(d.latencyMs) : null,
                 firmware_version: `Relay Sweep (${relay.hostname})`,
                 snmp_community_encrypted: encryptVaultSecret(params.community || 'public'),
-                metrics_json: JSON.stringify({ openTcpPorts: d.openPorts || [], latencyMs: d.latencyMs || 4, viaRelay: relay.hostname }),
+                metrics_json: JSON.stringify({ openTcpPorts: d.openPorts || [], latencyMs: d.latencyMs ?? null, viaRelay: relay.hostname }),
                 last_polled: nowIso
               };
               const cols = Object.keys(row).filter((c) => validCols.has(c));
@@ -249,6 +254,7 @@ interface ParsedSnmpWalkItem {
   ifName?: string;
   ifStatus?: number;
   speedMbps?: number;
+  vlan?: number;
   remoteSysName?: string;
   remotePort?: string;
   remoteIp?: string;
@@ -267,6 +273,11 @@ export async function walkL2Topology(params: {
   switchName?: string | null;
   snmpCommunity?: string;
   snmpVersion?: '1' | '2c' | '3';
+  v3Username?: string;
+  v3AuthProtocol?: 'none' | 'MD5' | 'SHA' | 'SHA-256';
+  v3AuthKey?: string;
+  v3PrivProtocol?: 'none' | 'DES' | 'AES' | 'AES-128';
+  v3PrivKey?: string;
 }): Promise<{
   success: boolean;
   mode: 'relay' | 'direct';
@@ -329,9 +340,10 @@ sw = "${swIpEsc}"
 comm = "${commEsc}"
 snmpwalk_bin = shutil.which("snmpwalk")
 if sw and snmpwalk_bin:
+  ver_flag = "${snmpVersion === '1' ? '-v1' : '-v2c'}"
   def walk(oid):
     try:
-      out = subprocess.check_output([snmpwalk_bin, "-v2c", "-c", comm, "-On", "-t", "2", "-r", "1", sw, oid], stderr=subprocess.DEVNULL, text=True)
+      out = subprocess.check_output([snmpwalk_bin, ver_flag, "-c", comm, "-On", "-t", "2", "-r", "1", sw, oid], stderr=subprocess.DEVNULL, text=True)
       rows = []
       for l in out.splitlines():
         m = re.match(r'^\\.?(1\\.[0-9.]+)\\s*=\\s*[^:]+:\\s*(.+)$', l.strip())
@@ -389,12 +401,23 @@ Get-NetNeighbor -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object
 
   // Direct SNMP walk against managed switch IP when reachable directly or when relay returned only ARP links
   if (cleanSwitchIp) {
-    const opts = { host: cleanSwitchIp, community, version: snmpVersion === '1' ? ('1' as const) : ('2c' as const), timeoutMs: 1200 };
-    const [ifNameRows, ifOperRows, ifSpeedRows, lldpSysRows, lldpPortRows, cdpSysRows, cdpPortRows, arpRows] =
+    const opts = {
+      host: cleanSwitchIp,
+      community,
+      version: snmpVersion,
+      v3Username: params.v3Username,
+      v3AuthProtocol: params.v3AuthProtocol,
+      v3AuthKey: params.v3AuthKey,
+      v3PrivProtocol: params.v3PrivProtocol,
+      v3PrivKey: params.v3PrivKey,
+      timeoutMs: 1200
+    };
+    const [ifNameRows, ifOperRows, ifSpeedRows, pvidRows, lldpSysRows, lldpPortRows, cdpSysRows, cdpPortRows, arpRows] =
       await Promise.all([
         snmpWalk(opts, '1.3.6.1.2.1.31.1.1.1.1', 64), // ifName
         snmpWalk(opts, '1.3.6.1.2.1.2.2.1.8', 64), // ifOperStatus
         snmpWalk(opts, '1.3.6.1.2.1.2.2.1.5', 64), // ifSpeed (bps)
+        snmpWalk(opts, '1.3.6.1.2.1.17.7.1.4.5.1.1', 64), // dot1qPvid (Q-BRIDGE-MIB)
         snmpWalk(opts, '1.0.8802.1.1.2.1.4.1.1.9', 64), // lldpRemSysName
         snmpWalk(opts, '1.0.8802.1.1.2.1.4.1.1.7', 64), // lldpRemPortId
         snmpWalk(opts, '1.3.6.1.4.1.9.9.23.1.2.1.1.6', 64), // cdpCacheDeviceId
@@ -403,8 +426,14 @@ Get-NetNeighbor -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object
       ]);
 
     const portMap = new Map<string, ParsedSnmpWalkItem>();
+    const pvidByIfIndex = new Map<string, number>();
+    for (const r of pvidRows) {
+      const idx = r.oid.split('.').pop() || '';
+      const v = Number(r.value);
+      if (idx && Number.isFinite(v) && v > 0) pvidByIfIndex.set(idx, v);
+    }
     const ensurePort = (idx: string): ParsedSnmpWalkItem => {
-      if (!portMap.has(idx)) portMap.set(idx, { ifIndex: idx });
+      if (!portMap.has(idx)) portMap.set(idx, { ifIndex: idx, vlan: pvidByIfIndex.get(idx) ?? 1 });
       return portMap.get(idx)!;
     };
 
@@ -435,7 +464,7 @@ Get-NetNeighbor -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object
           targetMac: '',
           targetPort: p.remotePort,
           protocol: 'lldp',
-          vlan: 1,
+          vlan: pvidByIfIndex.get(locIdx) ?? null,
           speedMbps: p.speedMbps || null
         });
       }
@@ -465,7 +494,7 @@ Get-NetNeighbor -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object
           targetMac: '',
           targetPort: remPort,
           protocol: 'cdp',
-          vlan: 1,
+          vlan: pvidByIfIndex.get(locIdx) ?? null,
           speedMbps: p.speedMbps || null
         });
       }
@@ -487,7 +516,7 @@ Get-NetNeighbor -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object
           targetMac: mac,
           targetPort: 'host',
           protocol: 'arp',
-          vlan: 1,
+          vlan: pvidByIfIndex.get(ifIdx) ?? null,
           speedMbps: null
         });
       }
@@ -495,10 +524,10 @@ Get-NetNeighbor -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object
 
     for (const item of portMap.values()) {
       if (!item.ifName) continue;
-      const spd = item.speedMbps && item.speedMbps >= 1000 ? `${Math.round(item.speedMbps / 1000)} Gbps` : item.speedMbps ? `${item.speedMbps} Mbps` : '1 Gbps';
+      const spd = item.speedMbps && item.speedMbps >= 1000 ? `${Math.round(item.speedMbps / 1000)} Gbps` : item.speedMbps ? `${item.speedMbps} Mbps` : 'Unknown';
       collectedPorts.push({
         port: item.ifName,
-        vlan: 1,
+        vlan: pvidByIfIndex.get(item.ifIndex) ?? 1,
         status: item.ifStatus === 1 ? 'Up' : 'Down',
         speed: spd,
         lldpNeighbor: item.remoteSysName ? `${item.remoteSysName}${item.remotePort ? ` (${item.remotePort})` : ''}` : '—'
@@ -603,13 +632,13 @@ async function redfishRequest(params: {
 
   if (params.relayDeviceId) {
     const reqSpecB64 = Buffer.from(
-      JSON.stringify({ url: params.url, method, auth: authHeader, body: payloadJson }),
+      JSON.stringify({ url: params.url, method, auth: authHeader, body: payloadJson, allowInsecure: Boolean(params.allowInsecureTls) }),
       'utf8'
     ).toString('base64');
     const posixSh = `python3 - <<'PY'
 import base64, json, ssl, urllib.request, urllib.error
 spec = json.loads(base64.b64decode("${reqSpecB64}").decode())
-ctx = ssl._create_unverified_context()
+ctx = ssl._create_unverified_context() if spec.get("allowInsecure") else ssl.create_default_context()
 headers = {"Accept": "application/json", "Content-Type": "application/json"}
 if spec.get("auth"): headers["Authorization"] = spec["auth"]
 data = spec["body"].encode("utf-8") if spec.get("body") else None
@@ -623,8 +652,8 @@ except Exception as ex:
   print(json.dumps({"status": 0, "text": str(ex)}))
 PY`;
     const windowsPs = `
-[System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
 $spec = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${reqSpecB64}')) | ConvertFrom-Json
+if ($spec.allowInsecure) { [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true } }
 $h = @{ 'Accept' = 'application/json'; 'Content-Type' = 'application/json' }
 if ($spec.auth) { $h['Authorization'] = $spec.auth }
 try {
@@ -661,7 +690,7 @@ try {
     headers,
     body: payloadJson || undefined,
     timeoutMs: params.timeoutMs || 5000,
-    allowInsecureTls: params.allowInsecureTls !== false,
+    allowInsecureTls: Boolean(params.allowInsecureTls),
     safety: { allowLoopback: false, allowPrivateLan: true }
   });
   const rawText = directRes.text();
@@ -682,6 +711,7 @@ function getRedfishConfigForAppliance(row: any): {
   baseUrl: string;
   username: string;
   password: string;
+  allowSelfSigned: boolean;
   relayDeviceId: string | null;
   relayHostname: string | null;
 } {
@@ -707,6 +737,7 @@ function getRedfishConfigForAppliance(row: any): {
     baseUrl: rawBase,
     username,
     password,
+    allowSelfSigned: Boolean(row.redfish_allow_self_signed || row.allow_self_signed),
     relayDeviceId: relay.online ? relay.relayDeviceId : null,
     relayHostname: relay.online ? relay.hostname || null : null
   };
@@ -725,6 +756,7 @@ export async function inspectRedfishAppliance(applianceId: string) {
     url: `${cfg.baseUrl}/redfish/v1/Systems`,
     username: cfg.username,
     password: cfg.password,
+    allowInsecureTls: cfg.allowSelfSigned,
     relayDeviceId: cfg.relayDeviceId
   });
   if (!sysCol.ok && sysCol.status === 0) {
@@ -736,10 +768,10 @@ export async function inspectRedfishAppliance(applianceId: string) {
 
   const systemPath = sysCol.json?.Members?.[0]?.['@odata.id'] || '/redfish/v1/Systems/System.Embedded.1';
   const [sysDetail, chassisCol, fwCol, mgrCol] = await Promise.all([
-    redfishRequest({ url: `${cfg.baseUrl}${systemPath}`, username: cfg.username, password: cfg.password, relayDeviceId: cfg.relayDeviceId }),
-    redfishRequest({ url: `${cfg.baseUrl}/redfish/v1/Chassis`, username: cfg.username, password: cfg.password, relayDeviceId: cfg.relayDeviceId }).catch(() => null),
-    redfishRequest({ url: `${cfg.baseUrl}/redfish/v1/UpdateService/FirmwareInventory`, username: cfg.username, password: cfg.password, relayDeviceId: cfg.relayDeviceId }).catch(() => null),
-    redfishRequest({ url: `${cfg.baseUrl}/redfish/v1/Managers`, username: cfg.username, password: cfg.password, relayDeviceId: cfg.relayDeviceId }).catch(() => null)
+    redfishRequest({ url: `${cfg.baseUrl}${systemPath}`, username: cfg.username, password: cfg.password, allowInsecureTls: cfg.allowSelfSigned, relayDeviceId: cfg.relayDeviceId }),
+    redfishRequest({ url: `${cfg.baseUrl}/redfish/v1/Chassis`, username: cfg.username, password: cfg.password, allowInsecureTls: cfg.allowSelfSigned, relayDeviceId: cfg.relayDeviceId }).catch(() => null),
+    redfishRequest({ url: `${cfg.baseUrl}/redfish/v1/UpdateService/FirmwareInventory`, username: cfg.username, password: cfg.password, allowInsecureTls: cfg.allowSelfSigned, relayDeviceId: cfg.relayDeviceId }).catch(() => null),
+    redfishRequest({ url: `${cfg.baseUrl}/redfish/v1/Managers`, username: cfg.username, password: cfg.password, allowInsecureTls: cfg.allowSelfSigned, relayDeviceId: cfg.relayDeviceId }).catch(() => null)
   ]);
 
   const sysJson = sysDetail?.json || {};
@@ -748,13 +780,13 @@ export async function inspectRedfishAppliance(applianceId: string) {
 
   const [thermalRes, powerRes, vmRes] = await Promise.all([
     chassisPath
-      ? redfishRequest({ url: `${cfg.baseUrl}${chassisPath}/Thermal`, username: cfg.username, password: cfg.password, relayDeviceId: cfg.relayDeviceId }).catch(() => null)
+      ? redfishRequest({ url: `${cfg.baseUrl}${chassisPath}/Thermal`, username: cfg.username, password: cfg.password, allowInsecureTls: cfg.allowSelfSigned, relayDeviceId: cfg.relayDeviceId }).catch(() => null)
       : Promise.resolve(null),
     chassisPath
-      ? redfishRequest({ url: `${cfg.baseUrl}${chassisPath}/Power`, username: cfg.username, password: cfg.password, relayDeviceId: cfg.relayDeviceId }).catch(() => null)
+      ? redfishRequest({ url: `${cfg.baseUrl}${chassisPath}/Power`, username: cfg.username, password: cfg.password, allowInsecureTls: cfg.allowSelfSigned, relayDeviceId: cfg.relayDeviceId }).catch(() => null)
       : Promise.resolve(null),
     mgrPath
-      ? redfishRequest({ url: `${cfg.baseUrl}${mgrPath}/VirtualMedia`, username: cfg.username, password: cfg.password, relayDeviceId: cfg.relayDeviceId }).catch(() => null)
+      ? redfishRequest({ url: `${cfg.baseUrl}${mgrPath}/VirtualMedia`, username: cfg.username, password: cfg.password, allowInsecureTls: cfg.allowSelfSigned, relayDeviceId: cfg.relayDeviceId }).catch(() => null)
       : Promise.resolve(null)
   ]);
 
@@ -792,6 +824,7 @@ export async function inspectRedfishAppliance(applianceId: string) {
       url: `${cfg.baseUrl}${vmMember['@odata.id']}`,
       username: cfg.username,
       password: cfg.password,
+      allowInsecureTls: cfg.allowSelfSigned,
       relayDeviceId: cfg.relayDeviceId
     }).catch(() => null);
     if (vmDetail?.ok && vmDetail.json) {
@@ -870,6 +903,7 @@ export async function dispatchRedfishAction(
       method: 'POST',
       username: cfg.username,
       password: cfg.password,
+      allowInsecureTls: cfg.allowSelfSigned,
       body: { ResetType: resetType },
       relayDeviceId: cfg.relayDeviceId
     });
@@ -892,6 +926,7 @@ export async function dispatchRedfishAction(
       method: 'PATCH',
       username: cfg.username,
       password: cfg.password,
+      allowInsecureTls: cfg.allowSelfSigned,
       body: { Boot: { BootSourceOverrideTarget: target, BootSourceOverrideEnabled: enabled } },
       relayDeviceId: cfg.relayDeviceId
     });
@@ -910,6 +945,7 @@ export async function dispatchRedfishAction(
       method: 'POST',
       username: cfg.username,
       password: cfg.password,
+      allowInsecureTls: cfg.allowSelfSigned,
       body: { Image: imageUrl, Inserted: true, WriteProtected: true },
       relayDeviceId: cfg.relayDeviceId
     });
@@ -922,6 +958,7 @@ export async function dispatchRedfishAction(
     method: 'POST',
     username: cfg.username,
     password: cfg.password,
+    allowInsecureTls: cfg.allowSelfSigned,
     body: {},
     relayDeviceId: cfg.relayDeviceId
   });

@@ -4,6 +4,7 @@ import os from 'os';
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { agentSocketHub } from '../agent/socketHub.js';
+import { resolveActiveRelayForScope, executeScriptViaRelay } from '../relays/index.js';
 import {
   decryptVaultSecret,
   encryptVaultSecret,
@@ -239,11 +240,33 @@ export async function snmpWalk(
   const cleanBase = baseOid.replace(/^\./, '');
   const port = options.port || 161;
   const timeoutMs = options.timeoutMs || 2000;
-  const ver: 0 | 1 = options.version === '1' ? 0 : 1;
-  const community = options.community || 'public';
   const results: Array<{ oid: string; value: string | number | null }> = [];
   let cursor = cleanBase;
   const visited = new Set<string>();
+
+  if (options.version === '3') {
+    for (let i = 0; i < maxEntries; i++) {
+      let resp: Record<string, string | number | null> = {};
+      try {
+        resp = await sendSnmpV3Request(options, 0xa1, [cursor]);
+      } catch {
+        break;
+      }
+      const nextOids = Object.keys(resp);
+      if (nextOids.length === 0) break;
+      const nextOid = nextOids[0].replace(/^\./, '');
+      const val = resp[nextOids[0]];
+      if (nextOid !== cleanBase && !nextOid.startsWith(`${cleanBase}.`)) break;
+      if (visited.has(nextOid) || val === null) break;
+      visited.add(nextOid);
+      results.push({ oid: nextOid, value: val });
+      cursor = nextOid;
+    }
+    return results;
+  }
+
+  const ver: 0 | 1 = options.version === '1' ? 0 : 1;
+  const community = options.community || 'public';
 
   for (let i = 0; i < maxEntries; i++) {
     const pkt = buildSnmpGetNextPacket(community, cursor, undefined, ver);
@@ -268,7 +291,13 @@ export async function snmpWalk(
   return results;
 }
 
-export function parseSnmpGetResponse(packet: Buffer): Record<string, string | number | null> {
+export interface SnmpV3DecryptContext {
+  privProtocol?: 'none' | 'DES' | 'AES' | 'AES-128';
+  privKey?: string;
+  authAlgo?: 'md5' | 'sha' | 'sha256';
+}
+
+export function parseSnmpGetResponse(packet: Buffer, v3Ctx?: SnmpV3DecryptContext): Record<string, string | number | null> {
   const root = readBerElement(packet, 0);
   if (root.tag !== 0x30) throw new Error('Invalid SNMP outer SEQUENCE');
   const top = decodeBerChildren(root.value);
@@ -278,10 +307,34 @@ export function parseSnmpGetResponse(packet: Buffer): Record<string, string | nu
   if (version === 0 || version === 1) {
     pduEl = top[2];
   } else if (version === 3 && top.length >= 4) {
-    // ScopedPDU for unencrypted / authNoPriv v3
     if (top[3].tag === 0x30) {
       const scoped = decodeBerChildren(top[3].value);
       pduEl = scoped[2];
+    } else if (top[3].tag === 0x04 && v3Ctx?.privKey && v3Ctx.privProtocol && v3Ctx.privProtocol !== 'none') {
+      try {
+        const usmInner = readBerElement(top[2].value, 0);
+        const usmParts = decodeBerChildren(usmInner.value);
+        const engId = usmParts[0]?.value || Buffer.alloc(0);
+        const engBoots = decodeBerInt(usmParts[1]?.value || Buffer.alloc(0));
+        const engTime = decodeBerInt(usmParts[2]?.value || Buffer.alloc(0));
+        const privParams = usmParts[5]?.value || Buffer.alloc(0);
+        const kulPriv = localizeSnmpV3AuthKey(v3Ctx.privKey, engId, v3Ctx.authAlgo || 'sha');
+        if (privParams.length >= 8 && (v3Ctx.privProtocol === 'AES' || v3Ctx.privProtocol === 'AES-128')) {
+          const iv = Buffer.allocUnsafe(16);
+          iv.writeUInt32BE(engBoots >>> 0, 0);
+          iv.writeUInt32BE(engTime >>> 0, 4);
+          privParams.subarray(0, 8).copy(iv, 8);
+          const decipher = crypto.createDecipheriv('aes-128-cfb', kulPriv.subarray(0, 16), iv);
+          const plainScoped = Buffer.concat([decipher.update(top[3].value), decipher.final()]);
+          const scopedEl = readBerElement(plainScoped, 0);
+          if (scopedEl.tag === 0x30) {
+            const scoped = decodeBerChildren(scopedEl.value);
+            pduEl = scoped[2];
+          }
+        }
+      } catch {
+        return {};
+      }
     }
   }
 
@@ -383,21 +436,18 @@ export interface SnmpQueryOptions {
   v3Username?: string;
   v3AuthProtocol?: 'none' | 'MD5' | 'SHA' | 'SHA-256';
   v3AuthKey?: string;
+  v3PrivProtocol?: 'none' | 'DES' | 'AES' | 'AES-128';
+  v3PrivKey?: string;
   timeoutMs?: number;
 }
 
-export async function snmpGet(options: SnmpQueryOptions, oids: string[]): Promise<Record<string, string | number | null>> {
+async function sendSnmpV3Request(
+  options: SnmpQueryOptions,
+  pduTag: number,
+  oids: string[]
+): Promise<Record<string, string | number | null>> {
   const port = options.port || 161;
   const timeoutMs = options.timeoutMs || 2500;
-  const ver = options.version || '2c';
-
-  if (ver === '1' || ver === '2c') {
-    const pkt = buildSnmpV2cGetPacket(options.community || 'public', oids, undefined, ver === '1' ? 0 : 1);
-    const resp = await sendUdpDatagram(options.host, port, pkt, timeoutMs);
-    return parseSnmpGetResponse(resp);
-  }
-
-  // SNMPv3 Authoritative Engine Discovery + USM Authenticated GET
   const msgId1 = crypto.randomInt(1000, 0x3fffffff);
   const emptyUsm = encodeBerTlv(
     0x30,
@@ -415,8 +465,8 @@ export async function snmpGet(options: SnmpQueryOptions, oids: string[]): Promis
     Buffer.concat([
       encodeBerInt(msgId1),
       encodeBerInt(65507),
-      encodeBerOctetString(Buffer.from([0x04])), // reportable=1
-      encodeBerInt(3) // USM
+      encodeBerOctetString(Buffer.from([0x04])),
+      encodeBerInt(3)
     ])
   );
   const emptyScoped = encodeBerTlv(
@@ -456,11 +506,12 @@ export async function snmpGet(options: SnmpQueryOptions, oids: string[]): Promis
   const msgId2 = msgId1 + 1;
   const username = options.v3Username || 'snmpuser';
   const hasAuth = Boolean(options.v3AuthKey && options.v3AuthProtocol && options.v3AuthProtocol !== 'none');
-  const flagsByte = hasAuth ? 0x05 : 0x04; // auth + reportable, or noAuthNoPriv + reportable
+  const hasPriv = Boolean(hasAuth && options.v3PrivKey && options.v3PrivProtocol && options.v3PrivProtocol !== 'none');
+  const flagsByte = 0x04 | (hasAuth ? 0x01 : 0x00) | (hasPriv ? 0x02 : 0x00);
 
   const varbinds = oids.map((oid) => encodeBerTlv(0x30, Buffer.concat([encodeBerOid(oid), encodeBerNull()])));
   const getPdu = encodeBerTlv(
-    0xa0,
+    pduTag,
     Buffer.concat([encodeBerInt(msgId2), encodeBerInt(0), encodeBerInt(0), encodeBerTlv(0x30, Buffer.concat(varbinds))])
   );
   const scopedPdu = encodeBerTlv(
@@ -472,6 +523,30 @@ export async function snmpGet(options: SnmpQueryOptions, oids: string[]): Promis
     Buffer.concat([encodeBerInt(msgId2), encodeBerInt(65507), encodeBerOctetString(Buffer.from([flagsByte])), encodeBerInt(3)])
   );
 
+  const algo: 'md5' | 'sha' | 'sha256' =
+    options.v3AuthProtocol === 'MD5' ? 'md5' : options.v3AuthProtocol === 'SHA-256' ? 'sha256' : 'sha';
+
+  let pduSection: Buffer = scopedPdu;
+  let privParams: Buffer = Buffer.alloc(0);
+  if (hasPriv && options.v3PrivKey) {
+    const kulPriv = localizeSnmpV3AuthKey(options.v3PrivKey, engineId, algo);
+    const salt = crypto.randomBytes(8);
+    privParams = salt;
+    if (options.v3PrivProtocol === 'DES') {
+      const iv = Buffer.allocUnsafe(8);
+      for (let i = 0; i < 8; i++) iv[i] = kulPriv[8 + i] ^ salt[i];
+      const cipher = crypto.createCipheriv('des-cbc', kulPriv.subarray(0, 8), iv);
+      pduSection = encodeBerOctetString(Buffer.concat([cipher.update(scopedPdu), cipher.final()]));
+    } else {
+      const iv = Buffer.allocUnsafe(16);
+      iv.writeUInt32BE(engineBoots >>> 0, 0);
+      iv.writeUInt32BE(engineTime >>> 0, 4);
+      salt.copy(iv, 8);
+      const cipher = crypto.createCipheriv('aes-128-cfb', kulPriv.subarray(0, 16), iv);
+      pduSection = encodeBerOctetString(Buffer.concat([cipher.update(scopedPdu), cipher.final()]));
+    }
+  }
+
   const macLen = options.v3AuthProtocol === 'SHA-256' ? 24 : 12;
   const zeroAuthPlaceholder = hasAuth ? Buffer.alloc(macLen, 0) : Buffer.alloc(0);
   const usmPlaceholder = encodeBerTlv(
@@ -482,17 +557,16 @@ export async function snmpGet(options: SnmpQueryOptions, oids: string[]): Promis
       encodeBerInt(engineTime),
       encodeBerOctetString(username),
       encodeBerOctetString(zeroAuthPlaceholder),
-      encodeBerOctetString(Buffer.alloc(0))
+      encodeBerOctetString(privParams)
     ])
   );
 
   let wholeMsg = encodeBerTlv(
     0x30,
-    Buffer.concat([encodeBerInt(3), globalData, encodeBerOctetString(usmPlaceholder), scopedPdu])
+    Buffer.concat([encodeBerInt(3), globalData, encodeBerOctetString(usmPlaceholder), pduSection])
   );
 
   if (hasAuth && options.v3AuthKey) {
-    const algo = options.v3AuthProtocol === 'MD5' ? 'md5' : options.v3AuthProtocol === 'SHA-256' ? 'sha256' : 'sha';
     const kul = localizeSnmpV3AuthKey(options.v3AuthKey, engineId, algo);
     const hmacAlgo = algo === 'md5' ? 'md5' : algo === 'sha256' ? 'sha256' : 'sha1';
     const mac = crypto.createHmac(hmacAlgo, kul).update(wholeMsg).digest().subarray(0, macLen);
@@ -504,17 +578,31 @@ export async function snmpGet(options: SnmpQueryOptions, oids: string[]): Promis
         encodeBerInt(engineTime),
         encodeBerOctetString(username),
         encodeBerOctetString(mac),
-        encodeBerOctetString(Buffer.alloc(0))
+        encodeBerOctetString(privParams)
       ])
     );
     wholeMsg = encodeBerTlv(
       0x30,
-      Buffer.concat([encodeBerInt(3), globalData, encodeBerOctetString(usmSigned), scopedPdu])
+      Buffer.concat([encodeBerInt(3), globalData, encodeBerOctetString(usmSigned), pduSection])
     );
   }
 
   const finalResp = await sendUdpDatagram(options.host, port, wholeMsg, timeoutMs);
-  return parseSnmpGetResponse(finalResp);
+  return parseSnmpGetResponse(finalResp, hasPriv ? { privProtocol: options.v3PrivProtocol, privKey: options.v3PrivKey, authAlgo: algo } : undefined);
+}
+
+export async function snmpGet(options: SnmpQueryOptions, oids: string[]): Promise<Record<string, string | number | null>> {
+  const port = options.port || 161;
+  const timeoutMs = options.timeoutMs || 2500;
+  const ver = options.version || '2c';
+
+  if (ver === '1' || ver === '2c') {
+    const pkt = buildSnmpV2cGetPacket(options.community || 'public', oids, undefined, ver === '1' ? 0 : 1);
+    const resp = await sendUdpDatagram(options.host, port, pkt, timeoutMs);
+    return parseSnmpGetResponse(resp);
+  }
+
+  return sendSnmpV3Request(options, 0xa0, oids);
 }
 
 // ============================================================================
@@ -711,7 +799,12 @@ export class NetworkDiscoveryService {
       allowLoopback: false,
       allowPrivateLan: true
     });
-    if (!hostSafety.safe) {
+    const scopeRelay = resolveActiveRelayForScope({
+      tenantId: row.tenant_id,
+      siteId: row.site_id,
+      explicitRelayDeviceId: row.relay_device_id || row.probe_device_id
+    });
+    if (!hostSafety.safe && !scopeRelay.online) {
       throw new Error(hostSafety.reason || `Target appliance host '${host}' is blocked by outbound SSRF policy.`);
     }
 
@@ -735,6 +828,7 @@ export class NetworkDiscoveryService {
     const snmpPort = Number(row.snmp_port || 161);
     const community = decryptVaultSecret(row.snmp_community_encrypted) || 'public';
     const v3AuthKey = decryptVaultSecret(row.snmp_v3_auth_key_encrypted) || '';
+    const v3PrivKey = decryptVaultSecret(row.snmp_v3_priv_key_encrypted) || '';
 
     const standardOids = [
       '1.3.6.1.2.1.1.1.0', // sysDescr.0
@@ -746,21 +840,90 @@ export class NetworkDiscoveryService {
       '1.3.6.1.4.1.6574.1.2.0' // Synology System Temperature C
     ];
 
-    try {
-      const snmpStart = Date.now();
-      const snmpRes = await snmpGet(
-        {
-          host,
-          port: snmpPort,
-          version: snmpVersion,
-          community,
-          v3Username: row.snmp_v3_username || undefined,
-          v3AuthProtocol: row.snmp_v3_auth_proto || row.snmp_v3_auth_protocol || 'SHA',
-          v3AuthKey: v3AuthKey || undefined,
-          timeoutMs: 2200
-        },
-        standardOids
-      );
+    if (scopeRelay.online && scopeRelay.relayDeviceId) {
+      try {
+        const specB64 = Buffer.from(JSON.stringify({ host, port: snmpPort, version: snmpVersion, community }), 'utf8').toString('base64');
+        const posixSh = `python3 - <<'PY'
+import base64, json, socket, time, shutil, subprocess
+spec = json.loads(base64.b64decode("${specB64}").decode())
+h = spec["host"]
+ports = [443, 80, 22, 8443, 5001, 9100]
+open_ports = []
+lat = None
+for p in ports:
+  s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+  s.settimeout(0.8)
+  t0 = time.monotonic()
+  try:
+    if s.connect_ex((h, p)) == 0:
+      open_ports.append(p)
+      if lat is None: lat = max(1, int((time.monotonic() - t0) * 1000))
+  except Exception: pass
+  finally: s.close()
+sys_descr = None
+sys_name = None
+if shutil.which("snmpget") and spec.get("version") in ("1", "2c"):
+  ver = "-v1" if spec.get("version") == "1" else "-v2c"
+  try:
+    out = subprocess.check_output(["snmpget", ver, "-c", spec.get("community","public"), "-Oqv", "-t", "2", "-r", "1", f"{h}:{spec.get('port',161)}", "1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.5.0"], stderr=subprocess.DEVNULL, text=True).splitlines()
+    if len(out) >= 1: sys_descr = out[0].strip().strip('"')
+    if len(out) >= 2: sys_name = out[1].strip().strip('"')
+  except Exception: pass
+print(json.dumps({"reachable": bool(open_ports or sys_descr), "latencyMs": lat, "openPorts": open_ports, "sysDescr": sys_descr, "sysName": sys_name}))
+PY`;
+        const windowsPs = `
+$h = '${host.replace(/'/g, "''")}'
+$open = @()
+$lat = $null
+foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $c = New-Object System.Net.Sockets.TcpClient
+  try {
+    $ar = $c.BeginConnect($h, $p, $null, $null)
+    if ($ar.AsyncWaitHandle.WaitOne(800, $false) -and $c.Connected) {
+      $open += $p
+      if ($null -eq $lat) { $lat = [Math]::Max(1, [int][Math]::Round($sw.Elapsed.TotalMilliseconds)) }
+    }
+  } catch {} finally { $c.Close() }
+}
+@{ reachable = ($open.Count -gt 0); latencyMs = $lat; openPorts = $open } | ConvertTo-Json -Compress
+`;
+        const relayPoll = await executeScriptViaRelay(scopeRelay.relayDeviceId, { windowsPs, posixSh }, 15000);
+        if (relayPoll.ok && relayPoll.output) {
+          const line = relayPoll.output.trim().split(/\r?\n/).reverse().find((l) => l.startsWith('{'));
+          if (line) {
+            const parsed = JSON.parse(line);
+            if (parsed.reachable) {
+              reachable = true;
+              latencyMs = typeof parsed.latencyMs === 'number' ? parsed.latencyMs : latencyMs;
+              if (parsed.sysDescr) sysDescr = String(parsed.sysDescr);
+              if (parsed.sysName) sysName = String(parsed.sysName);
+              if (Array.isArray(parsed.openPorts)) vendorTelemetry.openTcpPorts = parsed.openPorts;
+              vendorTelemetry.polledViaRelay = scopeRelay.hostname || scopeRelay.relayDeviceId;
+            }
+          }
+        }
+      } catch {}
+    }
+
+    if (!reachable && hostSafety.safe) {
+      try {
+        const snmpStart = Date.now();
+        const snmpRes = await snmpGet(
+          {
+            host,
+            port: snmpPort,
+            version: snmpVersion,
+            community,
+            v3Username: row.snmp_v3_username || undefined,
+            v3AuthProtocol: row.snmp_v3_auth_proto || row.snmp_v3_auth_protocol || 'SHA',
+            v3AuthKey: v3AuthKey || undefined,
+            v3PrivProtocol: row.snmp_v3_priv_proto || row.snmp_v3_priv_protocol || 'AES',
+            v3PrivKey: v3PrivKey || undefined,
+            timeoutMs: 2200
+          },
+          standardOids
+        );
       reachable = Object.keys(snmpRes).length > 0;
       if (reachable) {
         latencyMs = Math.max(1, Date.now() - snmpStart);
@@ -788,9 +951,10 @@ export class NetworkDiscoveryService {
         }
         vendorTelemetry.snmpResponded = true;
       }
-    } catch (err: any) {
-      vendorTelemetry.snmpResponded = false;
-      vendorTelemetry.snmpLastError = err?.message || 'SNMP unreachable';
+      } catch (err: any) {
+        vendorTelemetry.snmpResponded = false;
+        vendorTelemetry.snmpLastError = err?.message || 'SNMP unreachable';
+      }
     }
 
     // 2. Vendor-specific HTTPS REST API Pollers (Redfish iDRAC/iLO, FortiOS, Synology DSM, UniFi)

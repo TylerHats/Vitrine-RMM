@@ -176,10 +176,13 @@ export interface Policy {
   tier: 'global' | 'quicksupport' | 'client' | 'site' | 'role';
   target_id: string | null;
   telemetry_interval_sec?: number;
-  require_remote_consent?: number;
+  require_remote_consent?: number | boolean;
   consent_timeout_sec?: number;
-  consent_timeout_action?: string;
-  auto_lock_on_disconnect?: number;
+  consent_timeout_action?: 'allow' | 'deny' | string;
+  consent_skip_when_locked?: number | boolean;
+  consent_skip_roles_json?: string | null;
+  consent_skip_roles?: string[];
+  auto_lock_on_disconnect?: number | boolean;
   patch_schedule: string;
   patch_reboot_enforcement: string;
   self_healing_enabled: number;
@@ -217,6 +220,7 @@ export interface Policy {
   bitlocker_enforced?: number | boolean;
   bitlocker_enforcement?: number | boolean;
   backup_policy_id?: string | null;
+  overrides?: string[];
   alert_rules?: ConditionAlertRule[];
   alert_rules_json?: string | null;
   tray_brand_name?: string | null;
@@ -433,8 +437,17 @@ export interface Settings {
   digest_last_sent_at?: string | null;
   itflow_url: string;
   itflow_api_key: string;
+  itflow_allow_self_signed?: number | boolean;
   psa_webhook_secret?: string;
   agent_enrollment_secret?: string;
+  warranty_dell_client_id?: string;
+  warranty_dell_client_secret?: string;
+  warranty_dell_configured?: boolean;
+  warranty_lenovo_api_key?: string;
+  warranty_lenovo_configured?: boolean;
+  warranty_hp_api_key?: string;
+  warranty_hp_api_secret?: string;
+  warranty_hp_configured?: boolean;
   oidc_enabled: number;
   oidc_issuer_url: string;
   oidc_client_id: string;
@@ -590,10 +603,13 @@ export interface OemWarranty {
   device_id: string;
   serial_number: string;
   manufacturer: string;
-  purchase_date?: string;
-  warranty_expiration?: string;
-  service_level?: string;
+  purchase_date?: string | null;
+  warranty_expiration?: string | null;
+  service_level?: string | null;
   status: string;
+  source?: string | null;
+  provider?: string | null;
+  notes?: string | null;
   last_checked: string;
 }
 
@@ -889,6 +905,9 @@ export interface RemoteSessionDescriptor {
   serverUrl?: string | null;
   recordingEnabled?: boolean;
   visualIndicator?: boolean;
+  consentRequired?: boolean;
+  timeoutSec?: number;
+  timeoutAction?: 'allow' | 'deny' | string;
   userInterference: string;
 }
 

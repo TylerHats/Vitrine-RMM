@@ -171,7 +171,7 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
             <div className="metric-icon-wrap"><Cpu size={18} /></div>
           </div>
           <div className="metric-value">{totalCount}</div>
-          <div className="metric-subtext">{onlineCount} online • {wssCount} live WSS</div>
+          <div className="metric-subtext">{onlineCount} online • {Math.max(0, totalCount - onlineCount)} offline</div>
         </div>
 
         <div
@@ -244,17 +244,17 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.85rem' }}>
             <div style={{ fontWeight: 700, fontSize: '1.08rem' }}>No Endpoints Enrolled Yet</div>
             <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)', maxWidth: '540px' }}>
-              Your Vitrine control plane starts clean with zero fake demo clients. Provision a signed agent installer, import existing device groups from MeshCentral 2, or load the optional evaluation lab dataset.
+              No devices have been enrolled yet. Deploy an agent installer to your first endpoint, or launch the Setup Wizard to import existing devices.
             </div>
             <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', justifyContent: 'center', marginTop: '0.35rem' }}>
               {onOpenInstaller && canMutate && (
                 <button className="btn-glass btn-primary" onClick={onOpenInstaller}>
-                  <Download size={14} /> Provision Signed Agent
+                  <Download size={14} /> Deploy Agent
                 </button>
               )}
               {onOpenOnboarding && isSuperAdmin(currentUser) && (
                 <button className="btn-glass" onClick={onOpenOnboarding}>
-                  Import from MeshCentral
+                  Launch Setup Wizard
                 </button>
               )}
               {enableLabDemo && isSuperAdmin(currentUser) && (
@@ -270,9 +270,9 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
           {/* Fleet Breakdown Card */}
           <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0, fontSize: '1.02rem', fontWeight: 600 }}>Fleet Breakdown &amp; Transport</h3>
+              <h3 style={{ margin: 0, fontSize: '1.02rem', fontWeight: 600 }}>Fleet Breakdown</h3>
               <span style={{ fontSize: '0.74rem', color: 'var(--text-dim)', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
-                <Wifi size={13} color="#38bdf8" /> {wssCount} WSS / {Math.max(0, totalCount - wssCount)} HTTP
+                <Wifi size={13} color="#38bdf8" /> {onlineCount} Online / {Math.max(0, totalCount - onlineCount)} Offline
               </span>
             </div>
 

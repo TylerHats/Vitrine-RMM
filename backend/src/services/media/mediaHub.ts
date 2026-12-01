@@ -35,6 +35,17 @@ export interface ActiveMediaSession {
   idleCloseTimer?: ReturnType<typeof setTimeout>;
 }
 
+const ALLOWED_GHOST_LAUNCH_APPS = new Set([
+  'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
+  'taskmgr', 'taskmgr.exe', 'regedit', 'regedit.exe', 'notepad', 'notepad.exe',
+  'control', 'control.exe', 'services.msc', 'eventvwr.msc', 'devmgmt.msc',
+  'diskmgmt.msc', 'compmgmt.msc', 'mmc', 'mmc.exe', 'explorer', 'explorer.exe',
+  'wt.exe', 'terminal', 'xterm', 'gnome-terminal', 'konsole', 'xfce4-terminal',
+  'htop', 'top', 'bash', 'sh', 'zsh'
+]);
+
+const MAX_VIEWER_BUFFERED_BYTES = 2 * 1024 * 1024;
+
 type AgentCommandSender = (deviceId: string, payload: Record<string, any>) => boolean;
 
 class MediaRelayHub {
@@ -167,6 +178,12 @@ class MediaRelayHub {
         this.ffmpegAvailable = false;
       });
 
+      proc.on('exit', () => {
+        if (sess.ffmpegProc === proc) {
+          sess.ffmpegProc = null;
+        }
+      });
+
       proc.stdin.on('error', () => {
         sess.ffmpegFailed = true;
       });
@@ -273,6 +290,9 @@ class MediaRelayHub {
     const packet = this.buildViewerPacket(sess.width, sess.height, jpegBuf);
     for (const viewer of Array.from(sess.viewers)) {
       if (viewer.readyState === 1) {
+        if (typeof viewer.bufferedAmount === 'number' && viewer.bufferedAmount > MAX_VIEWER_BUFFERED_BYTES) {
+          continue; // Drop frame for slow viewer rather than growing heap unboundedly
+        }
         try {
           viewer.send(packet, { binary: true });
         } catch {
@@ -326,7 +346,7 @@ class MediaRelayHub {
     }
   }
 
-  public forwardViewerMessage(sessionId: string, msg: Record<string, any>): boolean {
+  public forwardViewerMessage(sessionId: string, msg: Record<string, any>, isGhostPermitted = true): boolean {
     const sess = this.sessions.get(sessionId);
     if (!sess || sess.closing || !this.sendToAgent) return false;
     const msgType = String(msg.type || '');
@@ -334,10 +354,50 @@ class MediaRelayHub {
       void this.closeMediaSession(sessionId, 'Closed by technician');
       return true;
     }
-    return this.sendToAgent(sess.deviceId, {
-      ...msg,
-      sessionId
-    });
+
+    // Strict viewer-to-agent allowlist prevents injecting rpc_exec / task / pty_open / media_start (C1)
+    let sanitized: Record<string, any> | null = null;
+    if (msgType === 'media_input') {
+      sanitized = {
+        type: 'media_input',
+        sessionId,
+        event: String(msg.event || '').slice(0, 32),
+        x: Number.isFinite(Number(msg.x)) ? Number(msg.x) : 0,
+        y: Number.isFinite(Number(msg.y)) ? Number(msg.y) : 0,
+        button: msg.button ? String(msg.button).slice(0, 16) : undefined,
+        deltaY: Number.isFinite(Number(msg.deltaY)) ? Number(msg.deltaY) : undefined,
+        key: msg.key !== undefined ? String(msg.key).slice(0, 64) : undefined,
+        code: msg.code !== undefined ? String(msg.code).slice(0, 64) : undefined,
+        ctrl: Boolean(msg.ctrl),
+        shift: Boolean(msg.shift),
+        alt: Boolean(msg.alt),
+        meta: Boolean(msg.meta)
+      };
+    } else if (msgType === 'media_clipboard') {
+      const text = typeof msg.text === 'string' ? msg.text.slice(0, 65536) : '';
+      if (!text) return false;
+      sanitized = { type: 'media_clipboard', sessionId, text };
+    } else if (msgType === 'set_quality') {
+      sanitized = {
+        type: 'set_quality',
+        sessionId,
+        fps: Math.max(2, Math.min(20, Number(msg.fps) || 8)),
+        maxWidth: Math.max(640, Math.min(1920, Number(msg.maxWidth) || 1280)),
+        quality: Math.max(30, Math.min(95, Number(msg.quality) || 65))
+      };
+    } else if (msgType === 'send_sas') {
+      sanitized = { type: 'send_sas', sessionId };
+    } else if (msgType === 'ghost_launch' && sess.mode === 'ghost' && isGhostPermitted) {
+      const rawCmd = String(msg.command || msg.app || '').trim();
+      const normalized = rawCmd.toLowerCase();
+      if (!rawCmd || !ALLOWED_GHOST_LAUNCH_APPS.has(normalized)) {
+        return false;
+      }
+      sanitized = { type: 'ghost_launch', sessionId, command: rawCmd };
+    }
+
+    if (!sanitized) return false;
+    return this.sendToAgent(sess.deviceId, sanitized);
   }
 
   public handleAgentDisconnect(deviceId: string): void {
@@ -429,8 +489,13 @@ class MediaRelayHub {
             videoPath = sess.videoPath;
             fileSizeBytes = stat.size;
             sizeMb = Number((stat.size / (1024 * 1024)).toFixed(3));
-            const buf = fs.readFileSync(sess.videoPath);
-            sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+            sha256 = await new Promise<string>((resolve, reject) => {
+              const hash = crypto.createHash('sha256');
+              const rs = fs.createReadStream(sess.videoPath!);
+              rs.on('data', (chunk) => hash.update(chunk));
+              rs.on('end', () => resolve(hash.digest('hex')));
+              rs.on('error', reject);
+            });
           }
         } catch {
           videoPath = null;
@@ -457,7 +522,7 @@ class MediaRelayHub {
           `INSERT INTO session_recordings (
              id, device_id, technician, duration_sec, file_path, video_path, mime_type,
              file_size_bytes, file_size_mb, sha256_hash, is_ghost_session
-           ) VALUES (?, ?, ?, ?, ?, ?, 'video/webm', ?, ?, ?, ?)`
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           recId,
           sess.deviceId,
@@ -465,6 +530,7 @@ class MediaRelayHub {
           durationSec,
           videoPath || path.join(RECORDINGS_DIR_PATH, `${recId}.json`),
           videoPath,
+          videoPath ? 'video/webm' : 'application/json',
           fileSizeBytes,
           sizeMb,
           sha256,
@@ -479,10 +545,11 @@ class MediaRelayHub {
     return { saved: false };
   }
 
-  public shutdown(): void {
-    for (const sid of Array.from(this.sessions.keys())) {
-      void this.closeMediaSession(sid, 'Server shutting down');
-    }
+  public async shutdown(): Promise<void> {
+    const closingAll = Array.from(this.sessions.keys()).map((sid) =>
+      this.closeMediaSession(sid, 'Server shutting down').catch(() => ({ saved: false }))
+    );
+    await Promise.all(closingAll);
   }
 }
 

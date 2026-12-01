@@ -47,6 +47,34 @@ export function listBackupStorageTargets(allowedTenants: string[] | null, tenant
     }));
 }
 
+function assertSafeTargetInput(val: string, fieldLabel: string): string {
+  const clean = String(val || '').trim();
+  if (/[\r\n\0]/.test(clean)) {
+    throw new Error(`${fieldLabel} contains invalid control characters.`);
+  }
+  if (clean.startsWith('-')) {
+    throw new Error(`${fieldLabel} cannot begin with a hyphen.`);
+  }
+  return clean;
+}
+
+function resolveAuthorizedBackupTarget(deviceTenantId: string | null | undefined, targetId?: string): any | null {
+  if (targetId) {
+    const t = db.prepare('SELECT * FROM backup_storage_targets WHERE id = ?').get(targetId) as any;
+    if (!t) return null;
+    if (t.tenant_id && t.tenant_id !== deviceTenantId) {
+      return null;
+    }
+    return t;
+  }
+  const rows = db
+    .prepare(
+      'SELECT * FROM backup_storage_targets WHERE tenant_id IS NULL OR tenant_id = ? ORDER BY CASE WHEN tenant_id = ? THEN 0 ELSE 1 END, created_at DESC LIMIT 1'
+    )
+    .all(deviceTenantId || '', deviceTenantId || '') as any[];
+  return rows[0] || null;
+}
+
 export function createBackupStorageTarget(params: {
   tenantId?: string | null;
   name: string;
@@ -60,7 +88,13 @@ export function createBackupStorageTarget(params: {
   retentionWeekly?: number;
 }) {
   if (!params.name?.trim() || !params.endpointOrPath?.trim() || !params.resticPassword?.trim()) {
-    throw new Error('Target name, repository endpoint/path, and Restic repository password are required.');
+    throw new Error('Target name, repository endpoint/path, and repository password are required.');
+  }
+  const cleanName = assertSafeTargetInput(params.name, 'Target name');
+  const cleanEndpoint = assertSafeTargetInput(params.endpointOrPath, 'Repository endpoint/path');
+  const cleanBucket = params.bucketOrShare ? assertSafeTargetInput(params.bucketOrShare, 'Bucket or share subpath') : '';
+  if (cleanBucket.split(/[\\/]/).includes('..')) {
+    throw new Error('Bucket or share subpath cannot contain path traversal.');
   }
   const id = `btgt-${crypto.randomUUID().slice(0, 8)}`;
   const encSecret = params.secret?.trim() ? encryptVaultSecret(params.secret.trim()) : null;
@@ -74,10 +108,10 @@ export function createBackupStorageTarget(params: {
   `).run(
     id,
     params.tenantId || null,
-    params.name.trim(),
+    cleanName,
     params.targetType,
-    params.endpointOrPath.trim(),
-    String(params.bucketOrShare || '').trim(),
+    cleanEndpoint,
+    cleanBucket,
     String(params.username || '').trim(),
     encSecret,
     encResticPw,
@@ -153,6 +187,9 @@ function wrapWithTargetMountPosix(target: any, innerCmd: string): string {
   const secret = target.secret_encrypted ? decryptVaultSecret(target.secret_encrypted) || '' : '';
   const user = String(target.username || '').trim();
   const sub = String(target.bucket_or_share || '').trim().replace(/^\/+/, '');
+  if (repo.startsWith('-') || sub.startsWith('-') || sub.split(/[\\/]/).includes('..') || /[\r\n\0]/.test(repo + sub)) {
+    throw new Error('Backup storage target contains unsafe path characters.');
+  }
 
   let env = `export RESTIC_REPOSITORY=${quoteBashLiteral(repo)}\nexport RESTIC_PASSWORD=${quoteBashLiteral(resticPw)}\n`;
   if (target.target_type === 's3' && user && secret) {
@@ -161,28 +198,29 @@ function wrapWithTargetMountPosix(target: any, innerCmd: string): string {
 
   if (target.target_type === 'smb' && (repo.startsWith('//') || repo.startsWith('\\\\'))) {
     const unc = repo.replace(/\\/g, '/').replace(/\/+$/, '');
+    const hostShare = unc.replace(/^\/\//, '');
     return `
 export RESTIC_PASSWORD=${quoteBashLiteral(resticPw)}
-VMNT="/tmp/vitrine-restic-mnt-$$"
-VCRED="/tmp/vitrine-restic-cred-$$"
+umask 077
+VMNT="$(mktemp -d /tmp/vitrine-restic-mnt-XXXXXX)"
+VCRED="$(mktemp /tmp/vitrine-restic-cred-XXXXXX)"
 cleanup_vmnt() {
   umount "$VMNT" 2>/dev/null || true
   rmdir "$VMNT" 2>/dev/null || true
   rm -f "$VCRED" 2>/dev/null || true
 }
 trap cleanup_vmnt EXIT
-mkdir -p "$VMNT"
 ${user && secret
-    ? `umask 077; printf "username=%s\npassword=%s\n" ${quoteBashLiteral(user)} ${quoteBashLiteral(secret)} > "$VCRED"; chmod 600 "$VCRED"`
+    ? `printf "username=%s\npassword=%s\n" ${quoteBashLiteral(user)} ${quoteBashLiteral(secret)} > "$VCRED"; chmod 600 "$VCRED"`
     : ''}
 if [ "$(uname -s)" = "Darwin" ]; then
-  ${user && secret
-      ? `mount_smbfs "//$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1])+":"+urllib.parse.quote(sys.argv[2]))' ${quoteBashLiteral(user)} ${quoteBashLiteral(secret)})@${unc.replace(/^\/\//, '')}" "$VMNT"`
-      : `mount_smbfs "//guest@${unc.replace(/^\/\//, '')}" "$VMNT"`}
+  VSMB_URL=$(python3 -c 'import urllib.parse,sys; u,p,h=sys.argv[1:4]; auth=(urllib.parse.quote(u)+":"+urllib.parse.quote(p)+"@") if u else "guest@"; print("//"+auth+h)' ${quoteBashLiteral(user)} ${quoteBashLiteral(secret)} ${quoteBashLiteral(hostShare)})
+  mount_smbfs "$VSMB_URL" "$VMNT"
 else
   mount -t cifs ${quoteBashLiteral(unc)} "$VMNT" -o ${user && secret ? 'credentials="$VCRED",iocharset=utf8' : 'guest,iocharset=utf8'}
 fi
-export RESTIC_REPOSITORY="$VMNT${sub ? `/${sub}` : ''}"
+VSUB=${quoteBashLiteral(sub)}
+export RESTIC_REPOSITORY="${'$'}VMNT${sub ? '/$VSUB' : ''}"
 ${innerCmd}
 `;
   }
@@ -190,15 +228,16 @@ ${innerCmd}
   if (target.target_type === 'nfs' && repo.includes(':')) {
     return `
 export RESTIC_PASSWORD=${quoteBashLiteral(resticPw)}
-VMNT="/tmp/vitrine-restic-nfs-$$"
+umask 077
+VMNT="$(mktemp -d /tmp/vitrine-restic-nfs-XXXXXX)"
 cleanup_vnfs() {
   umount "$VMNT" 2>/dev/null || true
   rmdir "$VMNT" 2>/dev/null || true
 }
 trap cleanup_vnfs EXIT
-mkdir -p "$VMNT"
 mount -t nfs ${quoteBashLiteral(repo)} "$VMNT"
-export RESTIC_REPOSITORY="$VMNT${sub ? `/${sub}` : ''}"
+VSUB=${quoteBashLiteral(sub)}
+export RESTIC_REPOSITORY="${'$'}VMNT${sub ? '/$VSUB' : ''}"
 ${innerCmd}
 `;
   }
@@ -214,40 +253,43 @@ export async function runEndpointResticBackup(params: {
   actorUsername?: string;
 }) {
   const dev = params.device;
-  const targets = db.prepare('SELECT * FROM backup_storage_targets').all() as any[];
-  const target =
-    (params.targetId ? targets.find((t) => t.id === params.targetId) : targets.find((t) => !t.tenant_id || t.tenant_id === dev.tenant_id)) ||
-    null;
+  const target = resolveAuthorizedBackupTarget(dev.tenant_id, params.targetId);
   if (!target) {
-    throw new Error('No Restic backup storage target configured. Add a Local/SMB/NFS/S3/REST target first.');
+    throw new Error('No authorized backup storage target configured for this tenant. Add a storage target first.');
   }
 
   const isWin = String(dev.os_type || '').toLowerCase() === 'windows';
   const defaultPaths = isWin ? ['C:\\Users', 'C:\\ProgramData'] : ['/etc', '/home'];
-  const includeList = (Array.isArray(params.includePaths) && params.includePaths.length > 0 ? params.includePaths : defaultPaths).map((p) => String(p).trim()).filter(Boolean);
-  const excludeList = (Array.isArray(params.excludePaths) ? params.excludePaths : ['*.tmp', 'node_modules', '.cache']).map((p) => String(p).trim()).filter(Boolean);
+  const includeList = (Array.isArray(params.includePaths) && params.includePaths.length > 0 ? params.includePaths : defaultPaths)
+    .map((p) => String(p).trim())
+    .filter((p) => p && !p.startsWith('-') && !/[\r\n\0]/.test(p));
+  const excludeList = (Array.isArray(params.excludePaths) ? params.excludePaths : ['*.tmp', 'node_modules', '.cache'])
+    .map((p) => String(p).trim())
+    .filter((p) => p && !p.startsWith('-') && !/[\r\n\0]/.test(p));
+
+  if (includeList.length === 0) {
+    throw new Error('At least one valid backup path is required.');
+  }
 
   const jobId = `bjob-${crypto.randomUUID().slice(0, 8)}`;
   db.prepare(`
-    INSERT INTO device_backup_jobs (id, device_id, policy_id, engine, status, details, executed_at, hostname)
-    VALUES (?, ?, ?, 'restic', 'Running', ?, CURRENT_TIMESTAMP, ?)
-  `).run(jobId, dev.id, target.id, `Restic snapshot -> ${target.name} (${includeList.join(', ')})`, dev.hostname);
+    INSERT INTO device_backup_jobs (id, device_id, policy_id, engine, status, details, started_at, executed_at, hostname)
+    VALUES (?, ?, ?, 'restic', 'Running', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)
+  `).run(jobId, dev.id, target.id, `Backup snapshot -> ${target.name} (${includeList.join(', ')})`, dev.hostname);
 
   const innerWin = `
 $binDir = "$env:ProgramData\\VitrineRMM\\bin"
 $resticExe = (Get-Command restic -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
 if (-not $resticExe -and (Test-Path "$binDir\\restic.exe")) { $resticExe = "$binDir\\restic.exe" }
 if (-not $resticExe) {
-  New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-  winget install --id restic.restic --silent --accept-package-agreements --accept-source-agreements 2>$null | Out-Null
-  $resticExe = (Get-Command restic -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+  Write-Error "Restic CLI is not installed on this endpoint."
+  exit 1
 }
-if (-not $resticExe) { throw "Restic binary missing and auto-install failed" }
 & $resticExe snapshots --json 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) { & $resticExe init | Out-Null }
 $paths = @(${includeList.map((p) => quotePowerShellLiteral(p)).join(', ')})
 $exArgs = @(${excludeList.map((e) => `'--exclude', ${quotePowerShellLiteral(e)}`).join(', ')})
-$out = & $resticExe backup $paths @exArgs --json 2>&1 | Out-String
+$out = & $resticExe backup @exArgs --json -- $paths 2>&1 | Out-String
 $exit = $LASTEXITCODE
 if ($exit -eq 0) {
   & $resticExe forget --keep-daily ${Number(target.retention_daily || 7)} --keep-weekly ${Number(target.retention_weekly || 4)} --prune 2>$null | Out-Null
@@ -259,13 +301,11 @@ exit $exit
   const innerPosix = `
 set -e
 if ! command -v restic >/dev/null 2>&1; then
-  if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq restic
-  elif command -v dnf >/dev/null 2>&1; then dnf install -y -q restic
-  elif command -v brew >/dev/null 2>&1; then brew install restic
-  fi
+  echo "Restic CLI is not installed on this endpoint." >&2
+  exit 1
 fi
 restic snapshots --json >/dev/null 2>&1 || restic init
-restic backup ${includeList.map((p) => quoteBashLiteral(p)).join(' ')} ${excludeList.map((e) => `--exclude=${quoteBashLiteral(e)}`).join(' ')} --json
+restic backup ${excludeList.map((e) => `--exclude=${quoteBashLiteral(e)}`).join(' ')} --json -- ${includeList.map((p) => quoteBashLiteral(p)).join(' ')}
 restic forget --keep-daily ${Number(target.retention_daily || 7)} --keep-weekly ${Number(target.retention_weekly || 4)} --prune >/dev/null 2>&1 || true
 `;
 
@@ -289,10 +329,8 @@ restic forget --keep-daily ${Number(target.retention_daily || 7)} --keep-weekly 
 }
 
 export async function listEndpointResticSnapshots(device: any, targetId?: string) {
-  const targets = db.prepare('SELECT * FROM backup_storage_targets').all() as any[];
-  const target =
-    (targetId ? targets.find((t) => t.id === targetId) : targets.find((t) => !t.tenant_id || t.tenant_id === device.tenant_id)) || null;
-  if (!target) return { snapshots: [], error: 'No backup target configured' };
+  const target = resolveAuthorizedBackupTarget(device.tenant_id, targetId);
+  if (!target) return { snapshots: [], error: 'No authorized backup target configured' };
 
   const isWin = String(device.os_type || '').toLowerCase() === 'windows';
   const cmd = isWin
@@ -319,20 +357,17 @@ export async function browseEndpointResticSnapshotFiles(params: {
   targetId?: string;
   pathPrefix?: string;
 }) {
-  const targets = db.prepare('SELECT * FROM backup_storage_targets').all() as any[];
-  const target =
-    (params.targetId ? targets.find((t) => t.id === params.targetId) : targets.find((t) => !t.tenant_id || t.tenant_id === params.device.tenant_id)) ||
-    null;
+  const target = resolveAuthorizedBackupTarget(params.device.tenant_id, params.targetId);
   if (!target) {
-    return { success: false, files: [], error: 'No backup target configured' };
+    return { success: false, files: [], error: 'No authorized backup target configured' };
   }
 
   const snap = String(params.snapshotId || 'latest').replace(/[^a-zA-Z0-9_-]/g, '') || 'latest';
   const prefix = String(params.pathPrefix || '').trim();
   const isWin = String(params.device.os_type || '').toLowerCase() === 'windows';
   const inner = isWin
-    ? `restic ls ${snap} ${prefix ? quotePowerShellLiteral(prefix) : ''} --json | Select-Object -First 500`
-    : `restic ls ${snap} ${prefix ? quoteBashLiteral(prefix) : ''} --json | head -n 500`;
+    ? `restic ls ${snap} ${prefix && !prefix.startsWith('-') ? quotePowerShellLiteral(prefix) : ''} --json | Select-Object -First 500`
+    : `restic ls ${snap} ${prefix && !prefix.startsWith('-') ? quoteBashLiteral(prefix) : ''} --json | head -n 500`;
   const cmd = isWin ? wrapWithTargetMountWindows(target, inner) : wrapWithTargetMountPosix(target, inner);
 
   const res = await executeOnDevice(params.device.id, cmd, { runAs: 'system', timeoutMs: 25000 });
@@ -371,17 +406,19 @@ export async function restoreEndpointResticSnapshot(params: {
   restorePath: string;
   includePaths?: string[];
 }) {
-  const targets = db.prepare('SELECT * FROM backup_storage_targets').all() as any[];
-  const target =
-    (params.targetId ? targets.find((t) => t.id === params.targetId) : targets.find((t) => !t.tenant_id || t.tenant_id === params.device.tenant_id)) ||
-    null;
-  if (!target) throw new Error('Backup storage target not found.');
+  const target = resolveAuthorizedBackupTarget(params.device.tenant_id, params.targetId);
+  if (!target) throw new Error('Authorized backup storage target not found.');
   const snap = String(params.snapshotId || 'latest').replace(/[^a-zA-Z0-9_-]/g, '') || 'latest';
   const rPath = String(params.restorePath || '').trim();
-  if (!rPath) throw new Error('Target restore directory path is required.');
+  if (!rPath || rPath.startsWith('-') || /[\r\n\0]/.test(rPath)) {
+    throw new Error('A valid target restore directory path is required.');
+  }
 
   const includes = Array.isArray(params.includePaths)
-    ? params.includePaths.map((p) => String(p).trim()).filter(Boolean).slice(0, 50)
+    ? params.includePaths
+        .map((p) => String(p).trim())
+        .filter((p) => p && !p.startsWith('-') && !/[\r\n\0]/.test(p))
+        .slice(0, 50)
     : [];
 
   const isWin = String(params.device.os_type || '').toLowerCase() === 'windows';

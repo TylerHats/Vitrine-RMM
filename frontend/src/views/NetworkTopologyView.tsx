@@ -23,6 +23,7 @@ import {
   Power,
   Disc
 } from 'lucide-react';
+import { formatApplianceProtocol, formatDeviceStatus, formatOsLabel } from '../utils/displayFormatters.js';
 import { NetworkAppliance, AuthUser, TopologyLink, RelayDeviceCandidate } from '../types/index.js';
 import {
   fetchTopology,
@@ -478,7 +479,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                             }}
                             title="Click to view Vendor API integration guide"
                           >
-                            ⚡ {app.integration_protocol.replace(/_/g, ' ').toUpperCase()}
+                            ⚡ {formatApplianceProtocol(app.integration_protocol)}
                           </span>
                         )}
                       </div>
@@ -493,7 +494,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                     }`}
                     style={{ fontSize: '0.7rem' }}
                   >
-                    {app.status.toUpperCase()}
+                    {formatDeviceStatus(app.status)}
                   </span>
                 </div>
 
@@ -519,23 +520,53 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                   <span>Uptime: <strong>{app.uptime_days}d</strong></span>
                 </div>
 
-                {/* Appliance-Specific SNMP OID Metrics */}
+                {/* Appliance Metrics */}
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
-                  {Object.entries(app.metrics || {}).map(([k, v]) => (
-                    <span
-                      key={k}
-                      style={{
-                        padding: '0.2rem 0.5rem',
-                        borderRadius: '5px',
-                        background: 'rgba(148, 163, 184, 0.1)',
-                        border: '1px solid var(--border-color)',
-                        fontSize: '0.71rem',
-                        color: 'var(--text-main)'
-                      }}
-                    >
-                      <span style={{ color: 'var(--text-dim)' }}>{k}:</span> <strong>{String(v)}</strong>
-                    </span>
-                  ))}
+                  {Object.entries(app.metrics || {})
+                    .filter(([k, v]) => {
+                      if (v === null || v === undefined || v === '') return false;
+                      if (k === 'latencyMs' || k === 'snmpLastError') return false;
+                      return true;
+                    })
+                    .map(([k, v]) => {
+                      let label = k
+                        .replace(/([a-z])([A-Z])/g, '$1 $2')
+                        .replace(/_/g, ' ')
+                        .replace(/\b\w/g, (c) => c.toUpperCase());
+                      let displayVal = String(v);
+                      if (k === 'snmpResponded') {
+                        label = 'SNMP';
+                        displayVal = v ? 'Connected' : 'Unreachable';
+                      } else if (k === 'lastProbeIso') {
+                        label = 'Last Checked';
+                        const dt = new Date(String(v));
+                        displayVal = Number.isNaN(dt.getTime()) ? String(v) : dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                      } else if (k === 'openTcpPorts') {
+                        label = 'Open Ports';
+                        displayVal = Array.isArray(v) ? v.join(', ') : String(v);
+                      } else if (k === 'sysDescr') {
+                        label = 'System';
+                      } else if (k === 'sysName') {
+                        label = 'Host';
+                      } else if (k === 'viaRelay') {
+                        label = 'Relay';
+                      }
+                      return (
+                        <span
+                          key={k}
+                          style={{
+                            padding: '0.2rem 0.5rem',
+                            borderRadius: '5px',
+                            background: 'rgba(148, 163, 184, 0.1)',
+                            border: '1px solid var(--border-color)',
+                            fontSize: '0.71rem',
+                            color: 'var(--text-main)'
+                          }}
+                        >
+                          <span style={{ color: 'var(--text-dim)' }}>{label}:</span> <strong>{displayVal}</strong>
+                        </span>
+                      );
+                    })}
                 </div>
 
                 <div
@@ -550,7 +581,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                   }}
                 >
                   <span>
-                    Probe Relay: <strong style={{ color: '#38bdf8' }}>{app.relay_device_id ? relayCandidates.find((c) => c.id === app.relay_device_id)?.hostname || app.probe_hostname : app.probe_hostname}</strong> ({app.snmp_version.split(' ')[0]})
+                    Site Relay: <strong style={{ color: '#38bdf8' }}>{app.relay_device_id ? relayCandidates.find((c) => c.id === app.relay_device_id)?.hostname || app.probe_hostname : app.probe_hostname}</strong> ({app.snmp_version.split(' ')[0]})
                   </span>
                   {canMutate && (
                     <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
@@ -561,7 +592,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                           onClick={() => (expandedRedfishId === app.id ? setExpandedRedfishId(null) : handleRedfishInspect(app))}
                           disabled={redfishBusyId === app.id}
                         >
-                          <Power size={11} /> {redfishBusyId === app.id ? 'Redfish...' : expandedRedfishId === app.id ? 'Hide Redfish' : 'Redfish OOB'}
+                          <Power size={11} /> {redfishBusyId === app.id ? 'Checking...' : expandedRedfishId === app.id ? 'Hide Redfish' : 'Out-of-Band'}
                         </button>
                       )}
                       <button
@@ -570,7 +601,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                         onClick={() => handlePollAppliance(app.id)}
                         disabled={pollingId === app.id}
                       >
-                        <Activity size={11} /> {pollingId === app.id ? 'Polling...' : 'Poll Probe'}
+                        <Activity size={11} /> {pollingId === app.id ? 'Refreshing...' : 'Refresh Status'}
                       </button>
                       <button
                         className="btn-glass btn-danger"
@@ -653,14 +684,14 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
         </div>
       </div>
 
-      {/* Core Switch Card + Relay-Dispatched SNMP L2/LLDP/CDP Walker */}
+      {/* Core Switch & Topology Discovery */}
       <div className="glass-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.75rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
             <Router size={24} color="var(--primary)" />
             <div>
               <h3 style={{ fontSize: '1.1rem', fontWeight: 600 }}>{data.coreSwitch.name}</h3>
-              <span style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>IP: {data.coreSwitch.ip} • SNMP LLDP / CDP / Bridge-FDB &amp; ARP Walker</span>
+              <span style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>IP: {data.coreSwitch.ip} • Layer-2 Switch &amp; Neighbor Discovery</span>
             </div>
           </div>
           {canMutate && (
@@ -668,16 +699,16 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
               <input
                 type="text"
                 className="glass-input"
-                style={{ width: '130px', fontSize: '0.75rem', padding: '0.3rem 0.55rem' }}
-                placeholder="Switch IP (opt)"
+                style={{ width: '145px', fontSize: '0.75rem', padding: '0.3rem 0.55rem' }}
+                placeholder="Switch IP (optional)"
                 value={walkSwitchIp}
                 onChange={(e) => setWalkSwitchIp(e.target.value)}
               />
               <input
                 type="text"
                 className="glass-input"
-                style={{ width: '95px', fontSize: '0.75rem', padding: '0.3rem 0.55rem' }}
-                placeholder="SNMP comm"
+                style={{ width: '125px', fontSize: '0.75rem', padding: '0.3rem 0.55rem' }}
+                placeholder="SNMP Community"
                 value={walkCommunity}
                 onChange={(e) => setWalkCommunity(e.target.value)}
               />
@@ -687,13 +718,13 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                 value={walkRelayId}
                 onChange={(e) => setWalkRelayId(e.target.value)}
               >
-                <option value="">Auto Scope Relay</option>
+                <option value="">Auto-Select Site Relay</option>
                 {relayCandidates.map((c) => (
                   <option key={c.id} value={c.id}>{c.hostname} ({c.status})</option>
                 ))}
               </select>
               <button type="button" className="btn-glass btn-primary" style={{ fontSize: '0.75rem', padding: '0.32rem 0.7rem' }} onClick={handleWalkL2Topology} disabled={walkingL2}>
-                <GitBranch size={13} /> {walkingL2 ? 'Walking L2...' : 'Walk L2 Topology'}
+                <GitBranch size={13} /> {walkingL2 ? 'Scanning Topology...' : 'Discover Switch Topology'}
               </button>
             </div>
           )}
@@ -702,7 +733,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
         {(data.topologyLinks || []).length > 0 && (
           <div style={{ marginBottom: '1rem' }}>
             <h4 style={{ fontSize: '0.82rem', fontWeight: 600, color: '#38bdf8', marginBottom: '0.45rem' }}>
-              Discovered L2 / LLDP / CDP / ARP Links ({data.topologyLinks!.length})
+              Discovered Switch Links ({data.topologyLinks!.length})
             </h4>
             <div className="table-wrapper">
               <table className="glass-table">

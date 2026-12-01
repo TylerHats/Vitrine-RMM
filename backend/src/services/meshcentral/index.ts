@@ -1764,16 +1764,18 @@ export class MeshCentralBridge {
 
     // Build shell-appropriate environment variable assignments (zero code interpolation!)
     let envPrefix = '';
+    const batchEnvLines: string[] = [];
     if (options?.env && Object.keys(options.env).length > 0) {
       const validEnvEntries = Object.entries(options.env).filter(([k]) =>
-        /^VITRINE_PARAM_[A-Z0-9_]{1,64}$/.test(k)
+        /^(VITRINE_PARAM_[A-Z0-9_]{1,64}|VITRINE_ELEV_(USER|PASS))$/.test(k)
       );
       if (validEnvEntries.length > 0) {
         if (osType === 'windows' && shell === 'batch') {
-          const cmdEnv = validEnvEntries
-            .map(([k, v]) => `set "${k}=${String(v).replace(/[\r\n\0"]/g, '')}"`)
-            .join(' & ');
-          envPrefix = `${cmdEnv} & `;
+          for (const [k, v] of validEnvEntries) {
+            const safeVal = String(v).replace(/[\r\n\0"&|<>^]/g, '');
+            batchEnvLines.push(`set "${k}=${safeVal}"`);
+          }
+          envPrefix = `${batchEnvLines.join(' & ')} & `;
         } else if (osType === 'windows') {
           const psEnv = validEnvEntries
             .map(([k, v]) => `$env:${k} = ${quotePowerShellLiteral(String(v))}`)
@@ -1815,7 +1817,8 @@ export class MeshCentralBridge {
 
           if (osType === 'windows' && cmdType === 1) {
             if (/[\r\n]/.test(execCommand)) {
-              const batContent = `${envPrefix ? `${envPrefix.replace(/ & /g, '\r\n')}\r\n` : ''}${execCommand.replace(/\r?\n/g, '\r\n')}`;
+              const batHeader = batchEnvLines.length > 0 ? `${batchEnvLines.join('\r\n')}\r\n` : '';
+              const batContent = `${batHeader}${execCommand.replace(/\r?\n/g, '\r\n')}`;
               const batB64 = Buffer.from(batContent, 'utf8').toString('base64');
               // Use PS runner via cmdType 2 when multi-line batch needs temp .bat file on disk
               cmdType = 2;

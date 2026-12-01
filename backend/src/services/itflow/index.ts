@@ -145,7 +145,7 @@ export function getItflowRuntimeConfig(overrideCreds?: {
     syncIntervalMin: Math.max(5, Math.min(1440, Number(row.itflow_sync_interval_min || 60))),
     lastAssetSyncAt: row.itflow_last_asset_sync_at || null,
     lastAssetSyncSummary: row.itflow_last_asset_sync_summary || null,
-    allowSelfSigned: overrideCreds?.allowSelfSigned ?? Boolean(row.meshcentral_allow_self_signed),
+    allowSelfSigned: overrideCreds?.allowSelfSigned ?? Boolean(row.itflow_allow_self_signed),
     customDomain: String(row.custom_domain || '').trim(),
     options: {
       ...DEFAULT_ITFLOW_CONFIG_OPTIONS,

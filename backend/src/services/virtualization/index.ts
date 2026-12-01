@@ -137,7 +137,7 @@ async function requestHypervisorJson(
       timeoutMs: options.timeoutMs || 7000,
       allowInsecureTls: Boolean(options.allowSelfSigned),
       expectedCertSha256: options.pinnedFingerprintSha256 || undefined,
-      safety: { allowLoopback: true, allowPrivateLan: true }
+      safety: { allowLoopback: false, allowPrivateLan: true }
     });
 
     const text = res.body.toString('utf8');
@@ -247,7 +247,7 @@ export async function syncVirtualizationHost(
             const statusStr = String(vm.StateStr || '').toLowerCase() === 'running' ? 'Running' : 'Stopped';
             db.prepare(`
               INSERT INTO virtualization_vms (id, host_id, vmid, name, status, os, cpu, ram_gb, last_snapshot, moref_id)
-              VALUES (?, ?, ?, ?, ?, 'Hyper-V Guest', ?, ?, 'Hyper-V Checkpoint Ready', ?)
+              VALUES (?, ?, ?, ?, ?, 'Hyper-V Guest', ?, ?, NULL, ?)
               ON CONFLICT(id) DO UPDATE SET name = excluded.name, status = excluded.status, cpu = excluded.cpu, ram_gb = excluded.ram_gb, moref_id = excluded.moref_id
             `).run(
               vmRowId,
@@ -289,7 +289,7 @@ export async function syncVirtualizationHost(
   const hostRelay = resolveActiveRelayForScope({ tenantId: host.tenant_id, explicitRelayDeviceId: host.relay_device_id });
   const bracketedHost = formatHostForUrl(ipOrHost);
   const safety = await validateOutboundHostSafety(`https://${bracketedHost}:${port}`, {
-    allowLoopback: true,
+    allowLoopback: false,
     allowPrivateLan: true
   });
   if (!safety.safe && !hostRelay.online) {
@@ -358,7 +358,7 @@ export async function syncVirtualizationHost(
 
                 db.prepare(`
                   INSERT INTO virtualization_vms (id, host_id, vmid, name, status, os, cpu, ram_gb, last_snapshot, node_name)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT last_snapshot FROM virtualization_vms WHERE id = ?), 'Managed via PVE'), ?)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_snapshot FROM virtualization_vms WHERE id = ?), ?)
                   ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     status = excluded.status,
@@ -442,7 +442,7 @@ export async function syncVirtualizationHost(
           const cpus = Math.max(1, Number(vm.cpu_count || 2));
           db.prepare(`
             INSERT INTO virtualization_vms (id, host_id, vmid, name, status, os, cpu, ram_gb, last_snapshot, moref_id)
-            VALUES (?, ?, ?, ?, ?, 'vSphere Guest', ?, ?, 'vCenter Managed', ?)
+            VALUES (?, ?, ?, ?, ?, 'vSphere Guest', ?, ?, NULL, ?)
             ON CONFLICT(id) DO UPDATE SET name = excluded.name, status = excluded.status, cpu = excluded.cpu, ram_gb = excluded.ram_gb, moref_id = excluded.moref_id
           `).run(vmRowId, host.id, vmid, String(vm.name || `VM-${vmid}`), statusStr, cpus, ramGb, moref);
         }
@@ -529,12 +529,12 @@ export async function dispatchLiveHypervisorVmAction(
   }
 
   if (!host.ip_address || !host.api_token_encrypted) {
-    return { dispatchedLive: false, detail: 'Local state updated (no hypervisor API token configured).' };
+    return { dispatchedLive: false, detail: 'Hypervisor API token is not configured — cannot execute live VM action.' };
   }
 
   const decryptedSecret = decryptVaultSecret(host.api_token_encrypted);
   if (!decryptedSecret) {
-    return { dispatchedLive: false, detail: 'Local state updated (unable to decrypt hypervisor API token).' };
+    return { dispatchedLive: false, detail: 'Unable to decrypt hypervisor API token — cannot execute live VM action.' };
   }
 
   const bracketedHost = formatHostForUrl(host.ip_address);
@@ -544,7 +544,7 @@ export async function dispatchLiveHypervisorVmAction(
 
   const hostRelay = resolveActiveRelayForScope({ tenantId: host.tenant_id, explicitRelayDeviceId: host.relay_device_id });
   const safety = await validateOutboundHostSafety(`https://${bracketedHost}:${port}`, {
-    allowLoopback: true,
+    allowLoopback: false,
     allowPrivateLan: true
   });
   if (!safety.safe && !hostRelay.online) {
@@ -680,5 +680,5 @@ export async function dispatchLiveHypervisorVmAction(
     return { dispatchedLive: true, detail: `Dispatched vSphere '${powerOp}' on VM '${moref}'${vsRes.viaRelayHostname ? ` via relay '${vsRes.viaRelayHostname}'` : ''}.` };
   }
 
-  return { dispatchedLive: false, detail: 'Updated VM state in Vitrine catalog.' };
+  return { dispatchedLive: false, detail: `Hypervisor platform '${host.host_type}' does not have an active control connector.` };
 }

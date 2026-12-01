@@ -145,7 +145,7 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
             Hypervisor &amp; Virtualization Host Monitoring
           </h2>
           <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-            Agentless API integration for Proxmox VE, Hyper-V, and VMware ESXi clusters with AES-256-GCM credential vaulting
+            Agentless integration for Proxmox VE, Hyper-V, and VMware ESXi clusters with encrypted credential storage
           </span>
         </div>
         {canMutate && (
@@ -364,9 +364,9 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
                     else setNewApiPort(8006);
                   }}
                 >
-                  <option value="Proxmox VE 8.2">Proxmox VE 8.x</option>
-                  <option value="VMware ESXi 8.0">VMware ESXi 8.0</option>
-                  <option value="Microsoft Hyper-V 2022">Microsoft Hyper-V 2022</option>
+                  <option value="Proxmox VE 8.2">Proxmox VE</option>
+                  <option value="VMware ESXi 8.0">VMware ESXi</option>
+                  <option value="Microsoft Hyper-V 2022">Microsoft Hyper-V</option>
                 </select>
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '0.75rem' }}>
@@ -413,7 +413,7 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
                 </div>
               </div>
               <div>
-                <label className="form-label">LAN Relay Agent (Optional — tunnels API through endpoint)</label>
+                <label className="form-label">Site Relay Agent (Optional)</label>
                 <select
                   className="glass-select"
                   value={newRelayDeviceId}
@@ -422,7 +422,7 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
                   <option value="">Auto (Direct Server or Client Default Relay)</option>
                   {relayCandidates.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.hostname} ({c.ipAddress || c.osType}) — {c.status}
+                      {c.hostname} ({c.ipAddress || c.osType}) — {String(c.status || '').replace(/\b\w/g, (ch) => ch.toUpperCase())}
                     </option>
                   ))}
                 </select>

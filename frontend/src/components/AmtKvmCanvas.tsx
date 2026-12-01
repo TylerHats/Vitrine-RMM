@@ -255,14 +255,17 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
         if (ctx && imgData) {
           ctx.putImageData(imgData, 0, 0);
         }
-        setStatus((prev) => ({
-          ...prev,
-          state: 'rfb_live',
-          w: fbW,
-          h: fbH,
-          frames: prev.frames + 1,
-          hasFramebuffer: true
-        }));
+        setStatus((prev) =>
+          prev.hasFramebuffer && prev.w === fbW && prev.h === fbH && prev.state === 'rfb_live'
+            ? prev
+            : {
+                ...prev,
+                state: 'rfb_live',
+                w: fbW,
+                h: fbH,
+                hasFramebuffer: true
+              }
+        );
         sendFbRequest(1, 0, 0, fbW, fbH);
       };
 
@@ -633,7 +636,6 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
         } else if (ev.data instanceof ArrayBuffer) {
           const chunk = new Uint8Array(ev.data);
           rxBuf = concatU8(rxBuf, chunk);
-          setStatus((prev) => ({ ...prev, rxBytes: prev.rxBytes + chunk.byteLength }));
           processRfb();
         }
       };
@@ -643,7 +645,7 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
           setStatus((prev) => ({
             ...prev,
             state: 'unavailable',
-            detail: prev.detail || 'Intel AMT KVMR WebSocket connection failed.'
+            detail: prev.detail || 'Unable to connect to Intel vPro Hardware KVM.'
           }));
         }
       };
@@ -685,10 +687,10 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
           <span className={`status-pill ${status.hasFramebuffer ? 'status-online' : 'status-reboot'}`} style={{ fontSize: '0.68rem' }}>
-            {status.hasFramebuffer ? 'AMT RFB LIVE' : status.state.toUpperCase()}
+            {status.hasFramebuffer ? 'Connected' : status.state === 'connecting' ? 'Connecting' : 'Disconnected'}
           </span>
           <span>
-            {status.detail} • {status.w}×{status.h} • {status.frames} frames ({status.rxBytes} bytes)
+            {status.detail}{status.hasFramebuffer ? ` • ${status.w}×${status.h}` : ''}
           </span>
         </div>
         <div style={{ display: 'flex', gap: '0.45rem' }}>
@@ -696,7 +698,7 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
             <ShieldAlert size={12} /> Ctrl+Alt+Del
           </button>
           <button type="button" className="btn-glass btn-primary" style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }} onClick={() => setRetrySeq((s) => s + 1)}>
-            <RefreshCw size={12} /> Reconnect KVMR
+            <RefreshCw size={12} /> Reconnect
           </button>
         </div>
       </div>
@@ -757,9 +759,9 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
               <Cpu size={24} color={status.state === 'error' || status.state === 'unavailable' ? '#f87171' : '#38bdf8'} />
               <div>
-                <h3 style={{ margin: 0, fontSize: '1.05rem' }}>Intel AMT / vPro Silicon KVMR — {hostname}</h3>
+                <h3 style={{ margin: 0, fontSize: '1.05rem' }}>Intel vPro Hardware KVM — {hostname}</h3>
                 <div style={{ fontSize: '0.77rem', color: 'var(--text-dim)', marginTop: '0.15rem' }}>
-                  Transport: <strong>{status.transport}</strong> • State: <strong>{status.state.toUpperCase()}</strong>
+                  Connection: <strong>{status.transport}</strong> • Status: <strong>{status.state === 'connecting' ? 'Connecting' : status.state === 'error' || status.state === 'unavailable' ? 'Unavailable' : status.state}</strong>
                 </div>
               </div>
             </div>
@@ -768,7 +770,7 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
             </div>
             <div>
               <button type="button" className="btn-glass btn-primary" onClick={() => setRetrySeq((s) => s + 1)}>
-                <RefreshCw size={14} /> Retry KVMR Connection
+                <RefreshCw size={14} /> Retry Connection
               </button>
             </div>
           </div>

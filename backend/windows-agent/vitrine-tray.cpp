@@ -23,6 +23,9 @@ using namespace vitrine;
 #define ID_BANNER_SNOOZE_BTN 3214
 #define ID_BANNER_REBOOT_NOW 3215
 #define ID_BANNER_TIMER 1005
+#define ID_CONSENT_ALLOW 3220
+#define ID_CONSENT_DENY 3221
+#define ID_CONSENT_TIMER 1006
 
 enum class AgentConnState {
   Online,
@@ -1234,6 +1237,272 @@ static void openInteractiveBannerModal(const JsonVal& p, const std::string& ttyp
   }
 }
 
+struct RemoteConsentState {
+  HWND hHeader = nullptr;
+  HWND hHeading = nullptr;
+  HWND hBody = nullptr;
+  HWND hCountdown = nullptr;
+  HWND hAllow = nullptr;
+  HWND hDeny = nullptr;
+  HFONT hTitleFont = nullptr;
+  HFONT hBodyFont = nullptr;
+  HFONT hSubFont = nullptr;
+  HBRUSH hBgBrush = nullptr;
+  HBRUSH hSurfaceBrush = nullptr;
+  WinThemePalette pal{};
+  COLORREF accentRgb = RGB(56, 189, 248);
+  bool isDark = false;
+  bool done = false;
+  int remainingSec = 30;
+  std::string timeoutAction = "deny";
+  std::string decision = "denied";
+  std::string autoReason;
+};
+
+static LRESULT CALLBACK remoteConsentProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* st = reinterpret_cast<RemoteConsentState*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_CREATE: {
+      auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+      SetWindowLongPtrW(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+      return 0;
+    }
+    case WM_ERASEBKGND: {
+      if (st && st->hBgBrush) {
+        RECT rc{};
+        GetClientRect(hWnd, &rc);
+        FillRect(reinterpret_cast<HDC>(wp), &rc, st->hBgBrush);
+        return 1;
+      }
+      break;
+    }
+    case WM_PAINT: {
+      if (st) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hWnd, &ps);
+        RECT rc{};
+        GetClientRect(hWnd, &rc);
+        RECT accentBar{0, 0, rc.right, 5};
+        HBRUSH aBr = CreateSolidBrush(st->accentRgb);
+        FillRect(hdc, &accentBar, aBr);
+        DeleteObject(aBr);
+        RECT card{16, 62, rc.right - 16, rc.bottom - 88};
+        HBRUSH sBr = CreateSolidBrush(st->pal.surface);
+        HPEN pen = CreatePen(PS_SOLID, 1, st->pal.border);
+        HGDIOBJ oldBr = SelectObject(hdc, sBr);
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        RoundRect(hdc, card.left, card.top, card.right, card.bottom, 8, 8);
+        SelectObject(hdc, oldBr);
+        SelectObject(hdc, oldPen);
+        DeleteObject(sBr);
+        DeleteObject(pen);
+        EndPaint(hWnd, &ps);
+        return 0;
+      }
+      break;
+    }
+    case WM_CTLCOLORSTATIC: {
+      if (st) {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        HWND ctl = reinterpret_cast<HWND>(lp);
+        if (ctl == st->hBody && st->hSurfaceBrush) {
+          SetBkMode(hdc, OPAQUE);
+          SetBkColor(hdc, st->pal.surface);
+          SetTextColor(hdc, st->pal.text);
+          return reinterpret_cast<LRESULT>(st->hSurfaceBrush);
+        }
+        SetBkMode(hdc, OPAQUE);
+        SetBkColor(hdc, st->pal.bg);
+        SetTextColor(hdc, (ctl == st->hCountdown || ctl == st->hHeader) ? st->accentRgb : st->pal.text);
+        return reinterpret_cast<LRESULT>(st->hBgBrush);
+      }
+      break;
+    }
+    case WM_DRAWITEM: {
+      if (st) {
+        auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+        if (dis && dis->CtlType == ODT_BUTTON) {
+          bool primary = (dis->CtlID == ID_CONSENT_ALLOW);
+          bool danger = (dis->CtlID == ID_CONSENT_DENY);
+          drawThemedButton(dis, st->pal, primary, danger);
+          return TRUE;
+        }
+      }
+      break;
+    }
+    case WM_TIMER: {
+      if (st && wp == ID_CONSENT_TIMER && st->remainingSec > 0) {
+        st->remainingSec--;
+        if (st->hCountdown) {
+          std::string defWord = (st->timeoutAction == "allow") ? "Allow" : "Deny";
+          std::string lbl = "Responding automatically (" + defWord + ") in " + fmtInt(st->remainingSec) + "s";
+          SetWindowTextW(st->hCountdown, utf8ToWide(lbl).c_str());
+        }
+        if (st->remainingSec <= 0) {
+          KillTimer(hWnd, ID_CONSENT_TIMER);
+          st->decision = (st->timeoutAction == "allow") ? "approved" : "denied";
+          st->autoReason = "timeout";
+          st->done = true;
+          DestroyWindow(hWnd);
+        }
+        return 0;
+      }
+      break;
+    }
+    case WM_COMMAND: {
+      WORD cmdId = LOWORD(wp);
+      if (!st) break;
+      if (cmdId == ID_CONSENT_ALLOW) {
+        st->decision = "approved";
+        st->autoReason.clear();
+        st->done = true;
+        DestroyWindow(hWnd);
+        return 0;
+      } else if (cmdId == ID_CONSENT_DENY) {
+        st->decision = "denied";
+        st->autoReason.clear();
+        st->done = true;
+        DestroyWindow(hWnd);
+        return 0;
+      }
+      break;
+    }
+    case WM_CLOSE:
+      if (st) {
+        st->decision = "denied";
+        st->autoReason.clear();
+        st->done = true;
+      }
+      DestroyWindow(hWnd);
+      return 0;
+  }
+  return DefWindowProcW(hWnd, msg, wp, lp);
+}
+
+static void openRemoteConsentModal(const JsonVal& p) {
+  static bool consentModalOpen = false;
+  if (!g_tray || consentModalOpen) return;
+  consentModalOpen = true;
+
+  static bool consentReg = false;
+  if (!consentReg) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = remoteConsentProc;
+    wc.hInstance = g_tray->hInst;
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = L"VitrineRemoteConsentWnd";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassW(&wc);
+    consentReg = true;
+  }
+
+  std::string reqId = p.getStr("requestId");
+  std::string safeReqId = sanitizeIdentifier(reqId, "req", 64);
+  std::string reqBy = p.getStr("requestedBy", "Administrator");
+  std::string reason = p.getStr("reason", "Interactive remote support session");
+  int timeoutSec = std::max(5, std::min(300, static_cast<int>(p.getInt("timeoutSec", 30))));
+  std::string timeoutAct = toLowerAscii(p.getStr("timeoutAction", "deny")) == "allow" ? "allow" : "deny";
+
+  std::string bodyTxt = reqBy + " is requesting permission to view and control this screen.\r\n\r\nReason: " + reason;
+
+  RemoteConsentState state;
+  state.remainingSec = timeoutSec;
+  state.timeoutAction = timeoutAct;
+  state.accentRgb = RGB(56, 189, 248);
+  refreshThemePalette(state.isDark, state.pal, state.hBgBrush, &state.hSurfaceBrush, true);
+
+  std::string cap = g_tray->brandName + " - Remote Access Consent";
+  HWND hDlg = CreateWindowExW(
+      WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+      L"VitrineRemoteConsentWnd",
+      utf8ToWide(cap).c_str(),
+      WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+      CW_USEDEFAULT, CW_USEDEFAULT, 500, 290,
+      nullptr, nullptr, g_tray->hInst, &state);
+  if (!hDlg) {
+    if (state.hBgBrush) DeleteObject(state.hBgBrush);
+    if (state.hSurfaceBrush) DeleteObject(state.hSurfaceBrush);
+    consentModalOpen = false;
+    return;
+  }
+  applyWindowTitleBarTheme(hDlg, state.isDark);
+  RECT clientRc{};
+  GetClientRect(hDlg, &clientRc);
+  int cw = clientRc.right - clientRc.left;
+  int ch = clientRc.bottom - clientRc.top;
+
+  state.hSubFont = createUiFont(-12, FW_SEMIBOLD);
+  state.hTitleFont = createUiFont(-17, FW_BOLD);
+  state.hBodyFont = createUiFont(0, FW_NORMAL);
+
+  std::string hdr = g_tray->brandName + " Remote Support";
+  state.hHeader = CreateWindowW(L"STATIC", utf8ToWide(hdr).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+      16, 12, cw - 32, 18, hDlg, nullptr, g_tray->hInst, nullptr);
+  state.hHeading = CreateWindowW(L"STATIC", L"Remote Desktop Access Request", WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+      16, 32, cw - 32, 24, hDlg, nullptr, g_tray->hInst, nullptr);
+  state.hBody = CreateWindowW(L"STATIC", utf8ToWide(bodyTxt).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+      28, 74, cw - 56, ch - 174, hDlg, reinterpret_cast<HMENU>(ID_INFO_BODY), g_tray->hInst, nullptr);
+
+  std::string defWord = (timeoutAct == "allow") ? "Allow" : "Deny";
+  std::string initTimer = "Responding automatically (" + defWord + ") in " + fmtInt(timeoutSec) + "s";
+  state.hCountdown = CreateWindowW(L"STATIC", utf8ToWide(initTimer).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+      16, ch - 80, cw - 32, 18, hDlg, nullptr, g_tray->hInst, nullptr);
+  SetTimer(hDlg, ID_CONSENT_TIMER, 1000, nullptr);
+
+  int rowY = ch - 46;
+  int rx = cw - 16;
+  rx -= 124;
+  state.hAllow = CreateWindowW(L"BUTTON", L"Allow Session", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+      rx, rowY, 124, 30, hDlg, reinterpret_cast<HMENU>(ID_CONSENT_ALLOW), g_tray->hInst, nullptr);
+  rx -= 10;
+  rx -= 96;
+  state.hDeny = CreateWindowW(L"BUTTON", L"Deny", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
+      rx, rowY, 96, 30, hDlg, reinterpret_cast<HMENU>(ID_CONSENT_DENY), g_tray->hInst, nullptr);
+
+  SendMessageW(state.hHeader, WM_SETFONT, reinterpret_cast<WPARAM>(state.hSubFont), TRUE);
+  SendMessageW(state.hHeading, WM_SETFONT, reinterpret_cast<WPARAM>(state.hTitleFont), TRUE);
+  SendMessageW(state.hBody, WM_SETFONT, reinterpret_cast<WPARAM>(state.hBodyFont), TRUE);
+  SendMessageW(state.hCountdown, WM_SETFONT, reinterpret_cast<WPARAM>(state.hSubFont), TRUE);
+  SendMessageW(state.hAllow, WM_SETFONT, reinterpret_cast<WPARAM>(state.hBodyFont), TRUE);
+  SendMessageW(state.hDeny, WM_SETFONT, reinterpret_cast<WPARAM>(state.hBodyFont), TRUE);
+
+  RECT rc{};
+  GetWindowRect(hDlg, &rc);
+  int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+  SetWindowPos(hDlg, HWND_TOPMOST, (sw - (rc.right - rc.left)) / 2, (sh - (rc.bottom - rc.top)) / 2, 0, 0, SWP_NOSIZE);
+  ShowWindow(hDlg, SW_SHOW);
+  SetForegroundWindow(hDlg);
+  SetFocus(state.hDeny);
+
+  MSG m{};
+  while (!state.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+    if (!IsDialogMessageW(hDlg, &m)) {
+      TranslateMessage(&m);
+      DispatchMessageW(&m);
+    }
+  }
+  if (state.hTitleFont) DeleteObject(state.hTitleFont);
+  if (state.hBodyFont) DeleteObject(state.hBodyFont);
+  if (state.hSubFont) DeleteObject(state.hSubFont);
+  if (state.hBgBrush) DeleteObject(state.hBgBrush);
+  if (state.hSurfaceBrush) DeleteObject(state.hSurfaceBrush);
+  consentModalOpen = false;
+
+  if (!reqId.empty()) {
+    std::string ackJson = "{\"requestId\":\"" + jsonEscape(reqId) +
+        "\",\"decision\":\"" + jsonEscape(state.decision) + "\"";
+    if (!state.autoReason.empty()) {
+      ackJson += ",\"autoReason\":\"" + jsonEscape(state.autoReason) + "\"";
+    }
+    ackJson += "}";
+    std::wstring trayDir = getTrayDataDir(getSelfDir());
+    std::wstring tmpPath = joinPath(trayDir, L"consent-ack-" + utf8ToWide(safeReqId) + L".json.tmp");
+    std::wstring outPath = joinPath(trayDir, L"consent-ack-" + utf8ToWide(safeReqId) + L".json");
+    writeTextFile(tmpPath, ackJson);
+    MoveFileExW(tmpPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+  }
+}
+
 static void processTrayInboxFile(const std::wstring& filePath) {
   std::string raw = readTextFile(filePath);
   DeleteFileW(filePath.c_str());
@@ -1259,6 +1528,10 @@ static void processTrayInboxFile(const std::wstring& filePath) {
   std::string msg = p.getStr("message", "IT Support Notification");
   if (ttype == "show_notice" || ttype == "reboot_prompt") {
     openInteractiveBannerModal(p, ttype);
+    return;
+  }
+  if (ttype == "remote_consent_prompt") {
+    openRemoteConsentModal(p);
     return;
   }
   showBalloon(title, msg);
@@ -1519,7 +1792,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     st.cfgMtime = fad.ftLastWriteTime;
   }
   applyTrayConfig(true);
-  SetTimer(st.hMainWnd, ID_TRAY_TIMER, 4000, nullptr);
+  SetTimer(st.hMainWnd, ID_TRAY_TIMER, 1500, nullptr);
 
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

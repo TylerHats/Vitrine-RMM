@@ -322,10 +322,10 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
                 <h3 style={{ fontSize: '1rem', fontWeight: 600, marginBottom: '0.75rem' }}>Executive Summary &amp; Live Fleet Posture</h3>
                 <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', lineHeight: 1.6 }}>
                   {data.totalManagedEndpoints === 0 ? (
-                    <>No active endpoints are currently enrolled under <strong>{data.tenantName || 'All Managed Clients'}</strong>. Deploy signed Vitrine agents or import existing MeshCentral 2 groups to populate live compliance metrics.</>
+                    <>No active endpoints are currently enrolled under <strong>{data.tenantName || 'All Managed Clients'}</strong>. Deploy endpoint agents to begin tracking live compliance metrics.</>
                   ) : (
                     <>
-                      During <strong>{data.quarter}</strong>, <strong>{data.tenantName || 'the managed fleet'}</strong> ({data.totalManagedEndpoints} active endpoint{data.totalManagedEndpoints === 1 ? '' : 's'}) achieved a composite health index of <strong>{data.fleetHealthScore}/100</strong> with <strong>{data.endpointAvailability}</strong> live connectivity and <strong>{data.patchCompliance}</strong> OS/application patch compliance. Disk encryption coverage stands at <strong>{data.encryptionCompliance}</strong> with recovery keys escrowed in the AES-256-GCM vault, EDR protection is active across <strong>{data.edrProtectionRate}</strong> of endpoints, and self-healing monitors executed <strong>{data.remediationsAutomated}</strong> automated remediation runbook{data.remediationsAutomated === 1 ? '' : 's'}.
+                      During <strong>{data.quarter}</strong>, <strong>{data.tenantName || 'the managed fleet'}</strong> ({data.totalManagedEndpoints} active endpoint{data.totalManagedEndpoints === 1 ? '' : 's'}) achieved a composite health index of <strong>{data.fleetHealthScore}/100</strong> with <strong>{data.endpointAvailability}</strong> live connectivity and <strong>{data.patchCompliance}</strong> OS/application patch compliance. Disk encryption coverage stands at <strong>{data.encryptionCompliance}</strong> with recovery keys stored securely in the encrypted recovery vault, endpoint protection is active across <strong>{data.edrProtectionRate}</strong> of endpoints, and automated monitoring executed <strong>{data.remediationsAutomated}</strong> remediation runbook{data.remediationsAutomated === 1 ? '' : 's'}.
                     </>
                   )}
                 </p>

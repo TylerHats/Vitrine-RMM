@@ -3,14 +3,23 @@ import net from 'net';
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
 import { db } from '../../db/index.js';
-import { decryptVaultSecret } from '../vault/index.js';
+import { decryptVaultSecret, validateOutboundHostSafety } from '../vault/index.js';
 
 // Intel AMT APF (AMT Port Forwarding) constants
 const APF_DISCONNECT = 1;
 const APF_SERVICE_REQUEST = 5;
 const APF_SERVICE_ACCEPT = 6;
 const APF_USERAUTH_REQUEST = 50;
+const APF_USERAUTH_FAILURE = 51;
 const APF_USERAUTH_SUCCESS = 52;
+const MAX_CIRA_RX_BUF = 1024 * 1024; // 1 MiB CIRA frame buffer cap
+
+function timingSafeStrEq(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const ba = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
 const APF_GLOBAL_REQUEST = 80;
 const APF_REQUEST_SUCCESS = 81;
 const APF_CHANNEL_OPEN = 90;
@@ -62,7 +71,9 @@ export class CiraChannel extends EventEmitter {
 interface CiraSession {
   socket: tls.TLSSocket;
   uuid: string | null;
+  candidateDeviceId: string | null;
   deviceId: string | null;
+  authenticated: boolean;
   remoteIp: string;
   connectedAt: string;
   lastActivityAt: string;
@@ -207,13 +218,14 @@ class IntelAmtMpsServer {
 
   public isDeviceConnected(deviceId: string): boolean {
     const key = this.deviceToSessionKey.get(deviceId);
-    return Boolean(key && this.sessions.has(key));
+    const sess = key ? this.sessions.get(key) : undefined;
+    return Boolean(sess && sess.authenticated);
   }
 
   public async openCiraChannel(deviceId: string, targetPort: number, timeoutMs = 4000): Promise<CiraChannel | null> {
     const key = this.deviceToSessionKey.get(deviceId);
     const sess = key ? this.sessions.get(key) : undefined;
-    if (!sess || sess.socket.destroyed) return null;
+    if (!sess || !sess.authenticated || sess.socket.destroyed) return null;
 
     const senderChannel = sess.nextChannelId++;
     const channelType = Buffer.from('forwarded-tcpip', 'ascii');
@@ -258,7 +270,9 @@ class IntelAmtMpsServer {
     const sess: CiraSession = {
       socket,
       uuid: null,
+      candidateDeviceId: null,
       deviceId: null,
+      authenticated: false,
       remoteIp,
       connectedAt: new Date().toISOString(),
       lastActivityAt: new Date().toISOString(),
@@ -269,17 +283,28 @@ class IntelAmtMpsServer {
     };
     this.sessions.set(key, sess);
 
+    try {
+      socket.setKeepAlive(true, 30_000);
+      socket.setTimeout(90_000, () => {
+        try {
+          socket.destroy();
+        } catch {}
+      });
+    } catch {}
+
     const matched = db.prepare("SELECT id FROM devices WHERE ip_address = ? AND COALESCE(lifecycle_state, 'active') = 'active' LIMIT 1").get(remoteIp) as { id: string } | undefined;
     if (matched) {
-      sess.deviceId = matched.id;
-      this.deviceToSessionKey.set(matched.id, key);
-      try {
-        db.prepare('UPDATE devices SET intel_amt_reachable = 1 WHERE id = ?').run(matched.id);
-      } catch {}
+      sess.candidateDeviceId = matched.id;
     }
 
     socket.on('data', (chunk: Buffer) => {
       sess.lastActivityAt = new Date().toISOString();
+      if (sess.rxBuf.length + chunk.length > MAX_CIRA_RX_BUF) {
+        try {
+          socket.destroy();
+        } catch {}
+        return;
+      }
       sess.rxBuf = Buffer.concat([sess.rxBuf, chunk]);
       this.processApfBuffer(key, sess);
     });
@@ -313,15 +338,16 @@ class IntelAmtMpsServer {
         const uuid = formatUuidBytes(sess.rxBuf.subarray(17, 33));
         sess.uuid = uuid;
         if (uuid) {
-          const dev = db
-            .prepare("SELECT id FROM devices WHERE LOWER(hardware_details_json) LIKE ? AND COALESCE(lifecycle_state, 'active') = 'active' LIMIT 1")
-            .get(`%${uuid.toLowerCase()}%`) as { id: string } | undefined;
+          let dev = db
+            .prepare("SELECT id FROM devices WHERE amt_uuid = ? AND COALESCE(lifecycle_state, 'active') = 'active' LIMIT 1")
+            .get(uuid.toLowerCase()) as { id: string } | undefined;
+          if (!dev) {
+            dev = db
+              .prepare("SELECT id FROM devices WHERE LOWER(hardware_details_json) LIKE ? AND COALESCE(lifecycle_state, 'active') = 'active' LIMIT 1")
+              .get(`%${uuid.toLowerCase()}%`) as { id: string } | undefined;
+          }
           if (dev) {
-            sess.deviceId = dev.id;
-            this.deviceToSessionKey.set(dev.id, sessionKey);
-            try {
-              db.prepare('UPDATE devices SET intel_amt_reachable = 1, amt_provisioned = 1 WHERE id = ?').run(dev.id);
-            } catch {}
+            sess.candidateDeviceId = dev.id;
           }
         }
         // Echo APF_PROTOCOLVERSION response (major=1, minor=0)
@@ -348,15 +374,77 @@ class IntelAmtMpsServer {
         const method = readU32String(sess.rxBuf, svc.nextOffset);
         if (!method) return;
         consumed = method.nextOffset;
+        let presentedPass = '';
         if (method.value === 'password') {
           if (consumed >= sess.rxBuf.length) return;
           consumed += 1;
           const pw = readU32String(sess.rxBuf, consumed);
           if (!pw) return;
+          presentedPass = pw.value;
           consumed = pw.nextOffset;
+        }
+
+        // Authenticate against device MEBx secret or MPS enrollment secret BEFORE binding session (C2)
+        let authOk = false;
+        if (method.value === 'password' && presentedPass) {
+          if (sess.candidateDeviceId) {
+            const devSec = db
+              .prepare('SELECT amt_mebx_password_encrypted FROM devices WHERE id = ?')
+              .get(sess.candidateDeviceId) as { amt_mebx_password_encrypted?: string } | undefined;
+            const mebxPlain = devSec?.amt_mebx_password_encrypted
+              ? decryptVaultSecret(devSec.amt_mebx_password_encrypted)
+              : '';
+            if (mebxPlain && timingSafeStrEq(presentedPass, mebxPlain)) {
+              authOk = true;
+            }
+          }
+          if (!authOk) {
+            const settingsRow = db
+              .prepare('SELECT agent_enrollment_secret FROM settings WHERE id = 1')
+              .get() as { agent_enrollment_secret?: string } | undefined;
+            const enrollSecret = settingsRow?.agent_enrollment_secret
+              ? decryptVaultSecret(settingsRow.agent_enrollment_secret)
+              : '';
+            if (enrollSecret && timingSafeStrEq(presentedPass, enrollSecret)) {
+              authOk = true;
+            }
+          }
+        }
+
+        if (!authOk) {
+          const mBytes = Buffer.from('password', 'ascii');
+          const failPkt = Buffer.allocUnsafe(6 + mBytes.length);
+          failPkt[0] = APF_USERAUTH_FAILURE;
+          failPkt.writeUInt32BE(mBytes.length, 1);
+          mBytes.copy(failPkt, 5);
+          failPkt[5 + mBytes.length] = 0;
+          try {
+            sess.socket.write(failPkt);
+            sess.socket.destroy();
+          } catch {}
+          return;
+        }
+
+        sess.authenticated = true;
+        if (sess.candidateDeviceId) {
+          const existingKey = this.deviceToSessionKey.get(sess.candidateDeviceId);
+          if (!existingKey || !this.sessions.has(existingKey) || existingKey === sessionKey) {
+            sess.deviceId = sess.candidateDeviceId;
+            this.deviceToSessionKey.set(sess.candidateDeviceId, sessionKey);
+            try {
+              db.prepare('UPDATE devices SET intel_amt_reachable = 1, amt_provisioned = 1, amt_uuid = COALESCE(amt_uuid, ?) WHERE id = ?').run(
+                sess.uuid ? sess.uuid.toLowerCase() : null,
+                sess.candidateDeviceId
+              );
+            } catch {}
+          }
         }
         sess.socket.write(Buffer.from([APF_USERAUTH_SUCCESS]));
       } else if (cmd === APF_GLOBAL_REQUEST) {
+        if (!sess.authenticated) {
+          sess.socket.destroy();
+          return;
+        }
         const reqName = readU32String(sess.rxBuf, 1);
         if (!reqName || reqName.nextOffset + 1 > sess.rxBuf.length) return;
         const wantReply = sess.rxBuf[reqName.nextOffset];
@@ -462,6 +550,15 @@ export async function connectAmtPort(deviceId: string, ipAddress: string | null 
 
   const host = String(ipAddress || '').trim();
   if (!host) return null;
+
+  // Enforce SSRF validation before dialing direct LAN AMT IP (H5)
+  const safety = await validateOutboundHostSafety(`https://${host}:${port}`, {
+    allowLoopback: process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true',
+    allowPrivateLan: true
+  });
+  if (!safety.safe) {
+    return null;
+  }
 
   return new Promise((resolve) => {
     const sock = net.createConnection({ host, port });

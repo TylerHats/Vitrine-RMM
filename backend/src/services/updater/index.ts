@@ -1,7 +1,8 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { execSync, execFileSync } from 'child_process';
+import util from 'util';
+import { execFile } from 'child_process';
 import { fileURLToPath } from 'url';
 import {
   db,
@@ -15,6 +16,8 @@ import { backupService } from '../backup/index.js';
 import { installerGenerator } from '../agent/installerGenerator.js';
 import { sendAlertEmailUsingStoredSettings } from '../smtp/index.js';
 import { safeOutboundFetch } from '../vault/index.js';
+
+const execFileAsync = util.promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -51,55 +54,21 @@ function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-// Baseline local commit & release metadata used before/without GitHub API connectivity
+// Baseline release metadata used before/without GitHub API connectivity
 function buildBaselineCommits(): CommitInfo[] {
-  try {
-    const repoRoot = path.resolve(__dirname, '../../../..');
-    const altRoot = path.resolve(__dirname, '../../..');
-    const gitDir = fs.existsSync(path.join(altRoot, '.git'))
-      ? altRoot
-      : fs.existsSync(path.join(repoRoot, '.git'))
-        ? repoRoot
-        : null;
-    if (gitDir) {
-      const raw = execSync('git log -n 10 --pretty=format:"%h|%cI|%an|%s" --reverse', {
-        cwd: gitDir,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore']
-      });
-      const parsed = raw
-        .split(/\r?\n/)
-        .filter(Boolean)
-        .map((line) => {
-          const [sha, date, author, ...msgParts] = line.split('|');
-          return {
-            sha: (sha || '').trim(),
-            date: (date || new Date().toISOString()).trim(),
-            author: (author || 'Vitrine Maintainer').trim(),
-            message: msgParts.join('|').trim(),
-            schemaVersion: APP_SCHEMA_VERSION
-          };
-        })
-        .filter((c) => Boolean(c.sha));
-      if (parsed.length > 0) return parsed;
-    }
-  } catch {
-    // Fallback to static release history
-  }
-
   return [
     {
       sha: '2ae86f1',
       date: '2026-11-05T23:17:22Z',
-      author: 'Tyler Hatfield',
-      message: 'feat: add 3-OS parity, SYSTEM/User PTY shell, OS-isolated Ghost desktops, and 5-tier WoL/AMT chain',
+      author: 'Vitrine Release Channel',
+      message: '3-OS parity, interactive remote terminal, isolated Ghost Sessions, and remote wake orchestration',
       schemaVersion: 14
     },
     {
       sha: APP_INSTALLED_COMMIT,
       date: new Date().toISOString(),
-      author: 'Tyler Hatfield',
-      message: 'release(v3.0.0): native WSS media & Ghost Sessions, zero-MeshCentral operation, modular UI, Agent Migrations Hub, macOS universal agent/helper, QBR PDF, Restic backups & opt-in Intel AMT',
+      author: 'Vitrine Release Channel',
+      message: `Vitrine RMM v${APP_VERSION} — OEM warranty integrations, two-way remote consent, platform performance & security hardening`,
       schemaVersion: APP_SCHEMA_VERSION
     }
   ];
@@ -112,12 +81,12 @@ const BASELINE_STABLE_RELEASES: ReleaseInfo[] = [
     commitSha: '2ae86f1',
     publishedAt: '2026-11-05T23:30:00Z',
     schemaVersion: 14,
-    title: 'Vitrine RMM v2.4.0 — 3-OS Parity, Ghost Desktops & 5-Tier WoL/AMT',
+    title: 'Vitrine RMM v2.4.0 — Cross-Platform Parity, Ghost Sessions & Wake Orchestration',
     releaseNotes: `### Highlights in v2.4.0
-- **Interactive Remote Screen Control**: Standard KVM, OS-isolated Ghost Desktops, and Intel AMT Hardware KVM.
-- **Dual-Context PTY Shell**: Toggle between SYSTEM/root and Logged-In User sessions.
-- **Network Appliance Fleet**: Live probes and designated local agent relays.
-- **5-Tier Peer-Relayed WoL & AMT**: Reachability chain across local and historical roaming subnets.`
+- **Interactive Remote Screen Control**: Attended sessions, OS-isolated Ghost Sessions, and Intel AMT hardware KVM.
+- **Dual-Context Remote Terminal**: Switch seamlessly between system service context and active desktop user context.
+- **Network Appliance Fleet**: SNMP health monitoring and site relay forwarding.
+- **Multi-Stage Wake Orchestration**: Reliable Wake-on-LAN and hardware wake workflows across local and remote subnets.`
   },
   {
     version: '2.6.1',
@@ -125,11 +94,11 @@ const BASELINE_STABLE_RELEASES: ReleaseInfo[] = [
     commitSha: 'v2.6.1',
     publishedAt: '2026-11-18T12:00:00Z',
     schemaVersion: 18,
-    title: 'Vitrine RMM v2.6.1 — Enterprise Security Hardening, Multi-MS2 Federation & Atomic Backups',
+    title: 'Vitrine RMM v2.6.1 — Enterprise Security, Multi-Server Federation & Snapshots',
     releaseNotes: `### Highlights in v2.6.1
-- **Zero-Trust Session Auth, RBAC & Step-Up MFA**: Scrypt password hashing, RFC 6238 TOTP with replay guard, one-time recovery codes, and tenant-scoped RBAC.
-- **Per-Instance AES-256-GCM Secret Vault**: Encrypts LAPS, BitLocker recovery keys, MeshCentral tokens, SMTP, S3, and specialty vendor tokens at rest.
-- **Atomic Self-Backup & Live SQLite Restore**: \`VACUUM INTO\` consistent database snapshots, optional AES-256-GCM archive encryption, AWS SigV4 S3/B2/R2 offsite sync, and schema compatibility checks.`
+- **Session Protection, RBAC & Multi-Factor Auth**: Strong password hashing, authenticator app verification, recovery codes, and tenant-scoped permissions.
+- **Encrypted Credential Vault**: Secures LAPS credentials, BitLocker recovery keys, integration tokens, and storage keys at rest.
+- **Encrypted System Backups**: Consistent database snapshots, optional archive encryption, S3-compatible offsite sync, and schema safety checks.`
   },
   {
     version: '2.7.0',
@@ -137,11 +106,11 @@ const BASELINE_STABLE_RELEASES: ReleaseInfo[] = [
     commitSha: '0af0e42',
     publishedAt: '2026-11-23T00:00:00Z',
     schemaVersion: 18,
-    title: 'Vitrine RMM v2.7.0 — Native 6-Section UCRT Windows PE Agents, Custom Icon Cropper & Full Telemetry Parity',
+    title: 'Vitrine RMM v2.7.0 — Native Windows Agents, Custom App Branding & Telemetry Parity',
     releaseNotes: `### Highlights in v2.7.0
-- **Native 6-Section Clang+LLD+UCRT Windows PE Agents**: Rebuilt all 5 Windows executables with clean 6-section MSVC-style PEs and EV Authenticode signing.
-- **4-Tier Custom Icon Cropper & QuickSupport Branding**: Interactive square icon sanitization embedded natively into generated \`.exe\` resources and Linux trays.
-- **Cross-Distro Linux Companion & Theme-Aware Tray Parity**: Debian/Ubuntu, RHEL/Fedora, and Arch/Manjaro parity with live System Light/Dark tracking.`
+- **Native Windows Executables**: Rebuilt desktop, service, tray, installer, and QuickSupport executables with code-signing support.
+- **Branded Installers & Portal Icons**: Custom square logo framing embedded into installers and desktop tray menus.
+- **Cross-Distro Linux Support**: Adaptive light/dark desktop trays across major Linux distributions.`
   },
   {
     version: '2.8.0',
@@ -149,12 +118,12 @@ const BASELINE_STABLE_RELEASES: ReleaseInfo[] = [
     commitSha: 'v2.8.0',
     publishedAt: '2026-11-26T00:00:00Z',
     schemaVersion: 19,
-    title: 'Vitrine RMM v2.8.0 — Dedicated Devices Inventory & Filters, Native Linux .deb/.rpm & POSIX C++ Agents, WSS Transport & Bidirectional ITFlow Sync',
+    title: 'Vitrine RMM v2.8.0 — Dedicated Endpoint Inventory, Native Linux Packages & Two-Way ITFlow Sync',
     releaseNotes: `### Highlights in v2.8.0
-- **Dedicated Devices Page, Column Sorting & NinjaRMM-Style Filtering**: Separated mass endpoint management from Fleet Dashboard with asc/desc column sorting and searchable \`+ More Filters\` (IPs, Logged-In User, Installed Software, Custom Fields with secret exclusion).
-- **Native Click-to-Run Linux \`.deb\`/\`.rpm\` GUI Packages & Compiled C++17 POSIX Agents**: Branded packages with GTK3 confirmation dialog, Headless Linux Server agent/\`.sh\`, \`x86_64\` & \`arm64\` cross-compilation, and \`curl\`/\`wget\` fallback QuickSupport.
-- **Native WSS \`/ws/agent\` Transport & Automatic HTTP Fallback**: Live bidirectional WebSocket transport across Windows (WinHTTP) and POSIX C++17 agents with live \`rpc_exec\` execution even without MeshCentral.
-- **Broadened Bidirectional ITFlow Integration**: Guided fuzzy-matching Setup Wizard, many-to-one mapping, Move vs Duplicate asset remapping, device-level sync status card, and two-way ticket/notes/reply sync.`
+- **Dedicated Endpoint Inventory & Advanced Filters**: Searchable multi-criteria device filters across hardware, software, IPs, and custom fields.
+- **Signed Linux Desktop Packages & Universal Native Agents**: Click-to-run .deb/.rpm installers, headless server installers, and multi-architecture native binaries.
+- **Persistent Agent Connectivity**: Instant bidirectional command execution with automatic connection fallback.
+- **Bidirectional ITFlow Sync**: Guided setup wizard, flexible client/asset mapping, and two-way ticket note synchronization.`
   },
   {
     version: APP_VERSION,
@@ -162,11 +131,11 @@ const BASELINE_STABLE_RELEASES: ReleaseInfo[] = [
     commitSha: APP_INSTALLED_COMMIT,
     publishedAt: new Date().toISOString(),
     schemaVersion: APP_SCHEMA_VERSION,
-    title: `Vitrine RMM v${APP_VERSION} — Native WSS Remote Control & Ghost Sessions, Zero-MeshCentral Operation, Modular Suite, Agent Migrations Hub & macOS Parity`,
+    title: `Vitrine RMM v${APP_VERSION} — OEM Warranty Connectors, Two-Way Remote Consent & Product Polish`,
     releaseNotes: `### Highlights in v${APP_VERSION} (Stable Release)
-- **Standalone Zero-MeshCentral Architecture & Native WSS Media / Ghost Sessions (#8)**: Interactive desktop control, isolated off-screen Ghost Sessions (#8), and server-side \`.webm\` session recording directly over binary WSS \`VMF1\` frames on Windows and Linux without requiring MeshCentral.
-- **Modular Platform, Mobile PWA Navigation & NinjaRMM Deep Search**: Gated optional modules (Backups, Hypervisor, Network Discovery, Runbooks, PSA, Shadow IT, Guest Access, opt-in Intel AMT CIRA/WS-MAN/KVM) with sticky mobile bottom navigation and desktop-view override.
-- **Agent Migrations Hub, Visual Tray/Banner Designers & QBR PDF Engine**: Unified MeshCentral2 -> native Vitrine WSS migration pipeline, interactive desktop banner acknowledgements, branded executive QBR PDF reports & Restic backups, plus universal macOS \`.pkg\` / Swift helper / FileVault PRK escrow.`
+- **Standalone Operation & Native Remote Control**: Attended sessions, isolated Ghost Sessions, and automated session recording across Windows, Linux, and macOS endpoints.
+- **Two-Way Remote Consent & OEM Warranty Integrations**: Real endpoint Allow/Deny approval dialogs with role/lock-screen bypass policies, plus Dell, Lenovo, and HP warranty connectors with manual override support.
+- **Security, Scalability & Product Polish**: Enterprise-grade RBAC isolation, indexed high-scale fleet telemetry, response compression, and refined administrative workflows.`
   }
 ];
 
@@ -177,7 +146,7 @@ export class SystemUpdaterService {
   private upstreamSource: 'github_live' | 'local_git' = 'local_git';
 
   public async refreshUpstreamCatalog(force = false): Promise<void> {
-    if (!force && Date.now() - this.lastUpstreamFetchMs < 60_000) {
+    if (!force && Date.now() - this.lastUpstreamFetchMs < 15 * 60_000) {
       return;
     }
     this.lastUpstreamFetchMs = Date.now();
@@ -448,21 +417,19 @@ export class SystemUpdaterService {
     };
   }
 
-  private installAndBuildPackages(repoRoot: string): void {
+  private async installAndBuildPackages(repoRoot: string): Promise<void> {
     const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
     for (const pkgDir of ['frontend', 'backend']) {
       const hasLockfile = fs.existsSync(path.join(repoRoot, pkgDir, 'package-lock.json'));
       const installArgs = hasLockfile
         ? ['ci', '--no-audit', '--no-fund', '--prefix', pkgDir]
         : ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', pkgDir];
-      execFileSync(npmBin, installArgs, {
+      await execFileAsync(npmBin, installArgs, {
         cwd: repoRoot,
-        stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 180000
       });
-      execFileSync(npmBin, ['run', 'build', '--prefix', pkgDir], {
+      await execFileAsync(npmBin, ['run', 'build', '--prefix', pkgDir], {
         cwd: repoRoot,
-        stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 180000
       });
     }
@@ -482,7 +449,7 @@ export class SystemUpdaterService {
     const repoCandidates = [path.resolve(__dirname, '../../..'), path.resolve(__dirname, '../../../..')];
     const repoRoot = repoCandidates.find((r) => fs.existsSync(path.join(r, '.git'))) || null;
     if (!repoRoot) {
-      throw new Error('Git repository root (.git) not found; bare-metal rollback cannot run.');
+      throw new Error('Source repository was not found; installation rollback cannot run.');
     }
 
     const lastCompleted = db
@@ -493,24 +460,22 @@ export class SystemUpdaterService {
 
     if (rollbackRef) {
       if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(rollbackRef) || rollbackRef.includes('..')) {
-        throw new Error(`Invalid rollback git reference '${rollbackRef}'.`);
+        throw new Error(`Invalid rollback reference '${rollbackRef}'.`);
       }
-      const resolvedCommit = execFileSync(
+      const { stdout: resolvedRaw } = await execFileAsync(
         'git',
         ['rev-parse', '--verify', '--', `${rollbackRef}^{commit}`],
         {
           cwd: repoRoot,
           encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
           timeout: 10000
         }
-      ).trim();
-      execFileSync('git', ['reset', '--hard', resolvedCommit], {
+      );
+      await execFileAsync('git', ['reset', '--hard', resolvedRaw.trim()], {
         cwd: repoRoot,
-        stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 30000
       });
-      this.installAndBuildPackages(repoRoot);
+      await this.installAndBuildPackages(repoRoot);
     }
 
     let dbRestored = false;
@@ -525,7 +490,7 @@ export class SystemUpdaterService {
     `).run(
       `aud-rb-${crypto.randomUUID()}`,
       actor,
-      `Rolled back bare-metal installation to '${rollbackRef || 'unchanged'}' (Backup restored: ${dbRestored ? rollbackBackupId : 'none'}).`
+      `Rolled back installation to '${rollbackRef || 'unchanged'}' (Backup restored: ${dbRestored ? rollbackBackupId : 'none'}).`
     );
 
     return {
@@ -559,7 +524,7 @@ export class SystemUpdaterService {
     // 1. Pre-Update Automatic Snapshot
     let preUpdateBackupId: string | null = null;
     if (settings.update_auto_backup) {
-      const bak = backupService.createBackup({
+      const bak = await backupService.createBackupAsync({
         triggerType: 'pre-update',
         notes: `Automatic pre-update snapshot before upgrading ${fromVersion} (${fromCommit}) -> ${targetVersion} (${recordedCommit})`
       });
@@ -575,9 +540,9 @@ export class SystemUpdaterService {
         rolledBack: false,
         preUpdateBackupId,
         instructions:
-          'This Vitrine RMM instance is running inside an immutable Docker container. A pre-upgrade backup snapshot has been saved to your persistent /app/data/backups volume. To complete the upgrade, run `docker compose pull && docker compose up -d` on your Docker host.',
+          'This Vitrine RMM instance is running inside a container. A pre-upgrade backup snapshot has been saved to your persistent backups directory. To complete the upgrade, run `docker compose pull && docker compose up -d` on your host.',
         error:
-          'Containerized deployment detected: pull the updated `tylerhats/vitrine-rmm` Docker image on the host (`docker compose pull && docker compose up -d`). Pre-upgrade backup created.',
+          'Containerized deployment detected: pull the updated container image on the host (`docker compose pull && docker compose up -d`). Pre-upgrade backup created.',
         status: this.getStatus()
       };
     }
@@ -594,73 +559,66 @@ export class SystemUpdaterService {
 
       if (!repoRoot) {
         throw new Error(
-          'Git repository root (.git) was not found on disk. Bare-metal self-update cannot proceed without a git working tree.'
+          'Source repository was not found on disk. Self-update requires a standard installation with git metadata.'
         );
       }
       if (gitSelfPullDisabled) {
-        throw new Error(
-          'Bare-metal git self-pull is disabled by environment policy (VITRINE_DISABLE_GIT_SELF_PULL=true).'
-        );
+        throw new Error('Self-update is disabled by environment configuration.');
       }
 
-      const dirtyStatus = execFileSync('git', ['status', '--porcelain'], {
+      const { stdout: dirtyRaw } = await execFileAsync('git', ['status', '--porcelain'], {
         cwd: repoRoot,
         encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 15000
-      }).trim();
+      });
 
-      if (dirtyStatus) {
+      if (dirtyRaw.trim()) {
         throw new Error(
-          'Local repository has uncommitted modifications (`git status --porcelain` is non-empty). Commit or stash local changes before running bare-metal self-update.'
+          'Local installation has uncommitted modifications. Commit or stash local changes before running self-update.'
         );
       }
 
-      preHeadSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      const { stdout: preHeadRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
         cwd: repoRoot,
         encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 10000
-      }).trim();
+      });
+      preHeadSha = preHeadRaw.trim();
 
       const rawTag = String(status.latestStable.tag || `v${status.latestStable.version}`).trim();
       const rawRef = status.channel === 'stable' ? `refs/tags/${rawTag}` : 'origin/main';
       if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(rawRef) || rawRef.includes('..')) {
-        throw new Error(`Invalid target git reference '${rawRef}'.`);
+        throw new Error(`Invalid target release reference '${rawRef}'.`);
       }
 
-      execFileSync('git', ['fetch', '--tags', '--force', 'origin'], {
+      await execFileAsync('git', ['fetch', '--tags', '--force', 'origin'], {
         cwd: repoRoot,
-        stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 60000
       });
 
       if (status.channel === 'stable') {
-        const resolvedTagCommit = execFileSync('git', ['rev-parse', '--verify', '--', `${rawRef}^{commit}`], {
+        const { stdout: tagCommitRaw } = await execFileAsync('git', ['rev-parse', '--verify', '--', `${rawRef}^{commit}`], {
           cwd: repoRoot,
           encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
           timeout: 10000
-        }).trim();
-        execFileSync('git', ['checkout', resolvedTagCommit], {
+        });
+        await execFileAsync('git', ['checkout', tagCommitRaw.trim()], {
           cwd: repoRoot,
-          stdio: ['ignore', 'pipe', 'pipe'],
           timeout: 30000
         });
       } else {
-        execFileSync('git', ['merge', '--ff-only', rawRef], {
+        await execFileAsync('git', ['merge', '--ff-only', rawRef], {
           cwd: repoRoot,
-          stdio: ['ignore', 'pipe', 'pipe'],
           timeout: 30000
         });
       }
 
-      const postHeadSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      const { stdout: postHeadRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
         cwd: repoRoot,
         encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 10000
-      }).trim();
+      });
+      const postHeadSha = postHeadRaw.trim();
 
       if (postHeadSha) {
         recordedCommit = postHeadSha.slice(0, 7);
@@ -668,7 +626,7 @@ export class SystemUpdaterService {
 
       if (postHeadSha !== preHeadSha || explicitGitSelfPull) {
         gitUpdated = postHeadSha !== preHeadSha;
-        this.installAndBuildPackages(repoRoot);
+        await this.installAndBuildPackages(repoRoot);
       }
 
       // Re-verify code signing pipeline and re-sign MS2 binaries only when signing is enabled
@@ -755,12 +713,11 @@ export class SystemUpdaterService {
         // 1. Revert git working tree, restore previous node_modules, & recompile previous working build if git HEAD was captured
         if (repoRoot && preHeadSha) {
           try {
-            execFileSync('git', ['reset', '--hard', preHeadSha], {
+            await execFileAsync('git', ['reset', '--hard', preHeadSha], {
               cwd: repoRoot,
-              stdio: ['ignore', 'pipe', 'pipe'],
               timeout: 30000
             });
-            this.installAndBuildPackages(repoRoot);
+            await this.installAndBuildPackages(repoRoot);
             rolledBack = true;
           } catch {
             // Continue to DB snapshot restore

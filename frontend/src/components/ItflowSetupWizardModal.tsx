@@ -322,7 +322,7 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
               <span>ITFlow Guided Integration Setup</span>
             </h2>
             <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-              Step-by-step handshake, fuzzy client mapping review, ticket rules, and automated asset synchronization
+              Guided connection setup, client mapping review, ticket rules, and automated asset synchronization
             </p>
           </div>
           <button type="button" className="btn-glass btn-icon" onClick={onClose}>
@@ -477,7 +477,7 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
                     lineHeight: 1.45
                   }}
                 >
-                  <strong>Mandatory Review Before Sync:</strong> Vitrine scanned <strong>{itflowClients.length}</strong> client(s) in ITFlow and fuzzily matched them to your <strong>{suggestions.length}</strong> Vitrine organization(s). You can link each client to any ITFlow client (including sharing one ITFlow client across multiple Vitrine tenants), create a populated ITFlow client, or disable sync.
+                  <strong>Review Client Mappings:</strong> Vitrine scanned <strong>{itflowClients.length}</strong> client(s) in ITFlow and matched them to your <strong>{suggestions.length}</strong> Vitrine organization(s). You can link each client to any ITFlow client, create a new ITFlow client, or disable sync.
                 </div>
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
@@ -533,8 +533,8 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
                                 style={{ fontSize: '0.66rem' }}
                               >
                                 {s.confidence >= 50
-                                  ? `Fuzzy Match ${s.confidence}%: ${s.suggested_client_name}`
-                                  : `No Match (${s.match_reason})`}
+                                  ? `Suggested Match (${s.confidence}%): ${s.suggested_client_name}`
+                                  : 'Not Matched'}
                               </span>
                             </div>
                           </div>

@@ -174,12 +174,15 @@ export function executeGlobalSearch(params: {
     }
   } catch {}
 
-  // Preload installed software per device
+  // Preload installed software matching the query via SQL pushdown instead of full-table V8 scan
   const swByDevice = new Map<string, Array<{ name: string; version: string }>>();
   try {
+    const swLike = `%${qLower.replace(/[\\%_]/g, '\\$&')}%`;
     const swRows = db
-      .prepare("SELECT device_id, name, version FROM software_inventory WHERE COALESCE(name, '') != ''")
-      .all() as Array<{ device_id: string; name: string; version?: string }>;
+      .prepare(
+        "SELECT device_id, name, version FROM software_inventory WHERE LOWER(name) LIKE ? ESCAPE '\\' LIMIT 150"
+      )
+      .all(swLike) as Array<{ device_id: string; name: string; version?: string }>;
     for (const row of swRows) {
       let arr = swByDevice.get(row.device_id);
       if (!arr) {
@@ -199,7 +202,13 @@ export function executeGlobalSearch(params: {
   };
 
   const devices = db
-    .prepare("SELECT * FROM devices WHERE COALESCE(lifecycle_state, 'active') != 'archived'")
+    .prepare(
+      `SELECT id, tenant_id, site_id, hostname, serial_number, logged_in_user, ip_address, public_ip, mac_address,
+              tags_json, model, manufacturer, os_type, os_version, os_build, cpu_model, bios_version, device_role,
+              status, edr_name, av_products_json, mdm_provider, mdm_compliance_status
+       FROM devices
+       WHERE COALESCE(lifecycle_state, 'active') != 'archived'`
+    )
     .all() as any[];
 
   const deviceTenantById = new Map<string, string>();
@@ -221,7 +230,7 @@ export function executeGlobalSearch(params: {
       { label: 'Private IP', val: d.ip_address, weight: 44 },
       { label: 'Public IP', val: d.public_ip, weight: 42 },
       { label: 'MAC Address', val: d.mac_address, weight: 40 },
-      { label: 'Tags', val: d.tags, weight: 32 },
+      { label: 'Tags', val: d.tags_json, weight: 32 },
       { label: 'Model', val: d.model, weight: 28 },
       { label: 'Manufacturer', val: d.manufacturer, weight: 25 },
       { label: 'OS Version', val: d.os_version, weight: 24 },
@@ -231,10 +240,9 @@ export function executeGlobalSearch(params: {
       { label: 'Role', val: d.device_role, weight: 16 },
       { label: 'Client', val: tenantName, weight: 14 },
       { label: 'Site', val: siteName, weight: 14 },
-      { label: 'Security / EDR', val: d.antivirus_name || d.edr_name, weight: 14 },
+      { label: 'Security / EDR', val: d.edr_name || d.av_products_json, weight: 14 },
       { label: 'MDM Status', val: d.mdm_provider || d.mdm_compliance_status, weight: 12 },
-      { label: 'Device ID', val: d.id, weight: 10 },
-      { label: 'Hardware Details', val: d.hardware_details_json, weight: 6 }
+      { label: 'Device ID', val: d.id, weight: 10 }
     ];
 
     let best: { matchType: SearchMatchType; score: number; field: string; preview: string } | null = null;
@@ -359,12 +367,13 @@ export function executeGlobalSearch(params: {
       try {
         const vms = db
           .prepare(`
-            SELECT v.id, v.host_id, v.vmid, v.name, v.status, v.os, h.name as host_name
+            SELECT v.id, v.host_id, v.vmid, v.name, v.status, v.os, h.name as host_name, h.tenant_id
             FROM virtualization_vms v
             LEFT JOIN virtualization_hosts h ON h.id = v.host_id
           `)
           .all() as any[];
         for (const v of vms) {
+          if (!isTenantVisible(v.tenant_id)) continue;
           const m = scoreFieldMatch(v.name, qLower, 28) || scoreFieldMatch(v.os, qLower, 18);
           if (m) {
             recordHit({
@@ -373,6 +382,7 @@ export function executeGlobalSearch(params: {
               title: v.name,
               subtitle: `VM (${v.host_name || 'Hypervisor'}) • ${v.status || 'Unknown'}`,
               status: v.status,
+              tenant_id: v.tenant_id || undefined,
               matchedField: 'Virtual Machine',
               matchedValue: m.preview.slice(0, 80),
               matchType: m.matchType,
@@ -386,11 +396,20 @@ export function executeGlobalSearch(params: {
     if (isModuleEnabled('psa_ticketing')) {
       try {
         const tickets = db
-          .prepare('SELECT id, ticket_number, title, client_name, device_id, status, priority FROM psa_tickets')
+          .prepare(`
+            SELECT p.id, p.ticket_number, p.title, p.client_name, p.device_id, p.tenant_id as ticket_tenant_id, p.status, p.priority,
+                   t.id as resolved_client_tenant_id
+            FROM psa_tickets p
+            LEFT JOIN tenants t ON LOWER(p.client_name) = LOWER(t.name)
+          `)
           .all() as any[];
         for (const tk of tickets) {
-          const devTenant = tk.device_id ? deviceTenantById.get(tk.device_id) || null : null;
-          if (devTenant && !isTenantVisible(devTenant)) continue;
+          const ticketTenant =
+            tk.ticket_tenant_id ||
+            (tk.device_id ? deviceTenantById.get(tk.device_id) || null : null) ||
+            tk.resolved_client_tenant_id ||
+            null;
+          if (!isTenantVisible(ticketTenant)) continue;
           const m =
             scoreFieldMatch(tk.ticket_number, qLower, 34) ||
             scoreFieldMatch(tk.title, qLower, 26) ||
@@ -402,7 +421,7 @@ export function executeGlobalSearch(params: {
               title: tk.ticket_number ? `${tk.ticket_number}: ${tk.title}` : tk.title,
               subtitle: `Ticket (${tk.priority}) • ${tk.status}`,
               status: tk.status,
-              tenant_id: devTenant || undefined,
+              tenant_id: ticketTenant || undefined,
               matchedField: 'Ticket',
               matchedValue: m.preview.slice(0, 80),
               matchType: m.matchType,

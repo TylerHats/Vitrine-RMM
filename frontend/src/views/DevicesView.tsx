@@ -56,6 +56,7 @@ import {
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { isSuperAdmin, canMutateFleet } from '../utils/permissions.js';
 import { matchesDeviceSearch } from '../utils/deviceHelpers.js';
+import { formatDeviceStatus, formatLifecycleState, formatOsLabel } from '../utils/displayFormatters.js';
 
 function sanitizeCsvCell(val: unknown): string {
   const raw = String(val ?? '');
@@ -82,12 +83,12 @@ const BUILTIN_FILTER_FIELDS: FilterFieldDef[] = [
   { field: 'mac_address', label: 'MAC Address', category: 'User & Network', kind: 'text', placeholder: 'e.g. 00:1A:2B' },
   {
     field: 'agent_transport',
-    label: 'Agent Transport',
+    label: 'Connection Mode',
     category: 'User & Network',
     kind: 'enum',
     enumOptions: [
-      { value: 'wss', label: 'WSS Real-Time' },
-      { value: 'http', label: 'HTTP Polling' }
+      { value: 'wss', label: 'Real-Time' },
+      { value: 'http', label: 'Standard Check-In' }
     ]
   },
 
@@ -847,7 +848,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       'Current LAPS Password',
       'Previous LAPS Account',
       'Previous (N-1) LAPS Password',
-      'SID -500 Built-in Admin Disabled',
+      'Built-in Local Admin Disabled',
       'BitLocker Status',
       'BitLocker Recovery Key'
     ];
@@ -1064,7 +1065,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               className="btn-glass"
               style={{ fontSize: '0.78rem', padding: '0.4rem 0.85rem', borderColor: 'rgba(245, 158, 11, 0.45)', color: '#fbbf24' }}
               onClick={() => setShowBreakGlassMfa(true)}
-              title="Step-Up MFA-gated emergency offline Break-Glass export containing current + N-1 LAPS passwords and BitLocker recovery keys"
+              title="Export an encrypted offline recovery bundle containing current and previous local admin passwords and BitLocker keys (MFA required)"
             >
               <FileSpreadsheet size={14} /> Break-Glass Sheet
             </button>
@@ -1457,7 +1458,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             className={`btn-glass ${smartGroup === cg.id ? 'btn-primary' : ''}`}
             style={{ padding: '0.32rem 0.72rem', fontSize: '0.78rem', display: 'flex', alignItems: 'center', gap: '0.38rem' }}
             onClick={() => setSmartGroup(cg.id)}
-            title={`${cg.description || ''} (${cg.criteria_json})`}
+            title={cg.description || cg.name}
           >
             <span>
               ⚡ {cg.name}
@@ -1659,12 +1660,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                           : d.quarantined
                           ? 'Isolated'
                           : d.pending_reboot
-                          ? 'Reboot Req'
-                          : d.status}
+                          ? 'Reboot Pending'
+                          : formatDeviceStatus(d.status)}
                       </span>
-                      {d.ws_connected ? (
-                        <span style={{ fontSize: '0.64rem', color: '#38bdf8', fontWeight: 600 }}>● WSS Live</span>
-                      ) : null}
                     </div>
                   </td>
 
@@ -1709,7 +1707,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                     <div style={{ display: 'flex', flexDirection: 'column', fontFamily: 'var(--font-mono)', fontSize: '0.75rem' }}>
                       <span>{d.ip_address || '—'}</span>
                       <span style={{ fontSize: '0.68rem', color: 'var(--text-dim)' }}>
-                        {d.public_ip ? `Pub: ${d.public_ip}` : 'Pub: —'}
+                        {d.public_ip ? `Public: ${d.public_ip}` : 'Public: —'}
                       </span>
                     </div>
                   </td>
@@ -1717,7 +1715,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   <td>
                     <div style={{ display: 'flex', flexDirection: 'column' }}>
                       <span style={{ fontSize: '0.8rem' }}>{d.os_version}</span>
-                      <span style={{ fontSize: '0.69rem', color: 'var(--text-dim)' }}>{d.os_build || d.os_type}</span>
+                      <span style={{ fontSize: '0.69rem', color: 'var(--text-dim)' }}>{d.os_build || formatOsLabel(d.os_type)}</span>
                     </div>
                   </td>
 
@@ -1871,17 +1869,17 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.85rem' }}>
                         <div style={{ fontWeight: 700, fontSize: '1rem' }}>No Endpoints Enrolled Yet</div>
                         <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', maxWidth: '520px' }}>
-                          Provision a signed agent installer, import existing device groups from MeshCentral 2, or load the evaluation lab dataset.
+                          Deploy your first endpoint agent or launch the Setup Wizard to get started.
                         </div>
                         <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', justifyContent: 'center', marginTop: '0.35rem' }}>
                           {onOpenInstaller && canMutate && (
                             <button className="btn-glass btn-primary" onClick={onOpenInstaller}>
-                              <Download size={14} /> Provision Signed Agent
+                              <Download size={14} /> Deploy Agent
                             </button>
                           )}
                           {onOpenOnboarding && isSuperAdmin(currentUser) && (
                             <button className="btn-glass" onClick={onOpenOnboarding}>
-                              Import from MeshCentral
+                              Launch Setup Wizard
                             </button>
                           )}
                           {enableLabDemo && isSuperAdmin(currentUser) && (
@@ -1957,7 +1955,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       <option value="cpu_usage">CPU %</option>
                       <option value="ram_used_gb">RAM Used (GB)</option>
                       <option value="disk_free_gb">Disk Free (GB)</option>
-                      <option value="os_type">OS Type (windows/linux/macos)</option>
+                      <option value="os_type">Operating System</option>
                       <option value="os_version">OS Version</option>
                       <option value="device_role">Device Role</option>
                       <option value="status">Online Status</option>
@@ -1965,7 +1963,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       <option value="ip_address">Private IP</option>
                       <option value="public_ip">Public IP</option>
                       <option value="installed_software">Installed Program</option>
-                      <option value="pending_reboot">Pending Reboot (0/1)</option>
+                      <option value="pending_reboot">Pending Reboot</option>
                       <option value="edr_status">EDR Status</option>
                       <option value="bitlocker_status">Disk Encryption</option>
                       <option value="hostname">Hostname</option>
@@ -2051,8 +2049,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         isOpen={showBreakGlassMfa}
         onClose={() => setShowBreakGlassMfa(false)}
         onSuccess={handleBreakGlassExportSuccess}
-        title="Step-Up MFA: Emergency Break-Glass LAPS & BitLocker Export"
-        description="Enter your 6-digit authenticator code to export all current + N-1 historical LAPS passwords and BitLocker recovery keys (including Archived endpoints)."
+        title="Verify Identity: Emergency Recovery Export"
+        description="Enter your 6-digit authenticator code to export all current and previous local admin passwords and BitLocker recovery keys (including Archived endpoints)."
         secretType="laps_credential"
         deviceId="fleet-break-glass"
       />
@@ -2064,7 +2062,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <div className="modal-header">
               <div className="modal-title" style={{ color: '#fbbf24' }}>
                 <FileSpreadsheet size={20} color="#fbbf24" />
-                <span>Emergency Break-Glass Recovery Sheet (LAPS + BitLocker Escrowed Keys)</span>
+                <span>Emergency Recovery Sheet (Local Admin &amp; BitLocker Keys)</span>
               </div>
               <button className="btn-glass btn-icon" onClick={() => setBreakGlassRows(null)}>
                 <X size={18} />
@@ -2072,7 +2070,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             </div>
             <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
               <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                Includes both <strong>Active</strong> and <strong>Archived Vault</strong> endpoints so you never lose a BitLocker recovery key or LAPS password months after offboarding a machine.
+                Includes both <strong>Active</strong> and <strong>Archived</strong> endpoints so you never lose a BitLocker recovery key or local admin password after offboarding a machine.
               </div>
               <div className="table-wrapper" style={{ maxHeight: '360px', overflowY: 'auto' }}>
                 <table className="glass-table">
@@ -2082,7 +2080,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       <th>Client / Site</th>
                       <th>LAPS Admin Account</th>
                       <th>Current Password</th>
-                      <th>N-1 Previous Password</th>
+                      <th>Previous Password</th>
                       <th>BitLocker Recovery Key</th>
                     </tr>
                   </thead>
@@ -2092,7 +2090,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         <td>
                           <div style={{ fontWeight: 600, fontSize: '0.8rem' }}>{r.hostname}</div>
                           <span className={`status-pill ${r.lifecycleState === 'archived' ? 'status-offline' : 'status-online'}`} style={{ fontSize: '0.65rem' }}>
-                            {r.lifecycleState}
+                            {formatLifecycleState(r.lifecycleState)}
                           </span>
                         </td>
                         <td style={{ fontSize: '0.76rem' }}>

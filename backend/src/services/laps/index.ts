@@ -3,6 +3,7 @@ import { db } from '../../db/index.js';
 import { resolveEffectiveDevicePolicy } from '../policy/index.js';
 import { encryptVaultSecret, decryptVaultSecret } from '../vault/index.js';
 import { meshBridge } from '../meshcentral/index.js';
+import { agentSocketHub } from '../agent/socketHub.js';
 
 // High-entropy unambiguous passphrase dictionary (512 distinct roots x 2 forms = >9 bits/word)
 const BASE_WORDS = [
@@ -408,11 +409,12 @@ export async function rotateLapsPasswordVerifiedAsync(
 
   const candidatePass = generateNewLapsSecret(policy, accountName);
 
-  // Verify live MeshCentral execution BEFORE committing any password into laps_vault!
-  // Never allow offline or companion-only `agent_tasks` queue fallback to change endpoint password to a discarded credential (C-7).
-  const hasLiveMeshTunnel = Boolean(meshBridge.getStatus().connected && device.mesh_node_id);
-  if (!hasLiveMeshTunnel) {
-    const noTunnelMsg = `No live MeshCentral relay tunnel is connected for ${device.hostname}; cannot verify local account '${accountName}' on the endpoint.`;
+  // Verify live endpoint execution (native WSS agent OR MeshCentral relay) BEFORE committing any password into laps_vault!
+  // Never allow offline `agent_tasks` queue fallback to change endpoint password to an unverified credential.
+  const hasLiveTunnel =
+    agentSocketHub.isConnected(deviceId) || Boolean(meshBridge.getStatus().connected && device.mesh_node_id);
+  if (!hasLiveTunnel) {
+    const noTunnelMsg = `No live agent connection is active for ${device.hostname}; cannot verify local account '${accountName}' on the endpoint.`;
     if (existingRow) {
       db.prepare(`
         UPDATE laps_vault

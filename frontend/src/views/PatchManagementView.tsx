@@ -170,7 +170,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
   };
 
   const handleRollback = async (id: string, kbId: string) => {
-    if (!confirm(`Are you sure you want to trigger DISM/WUSA rollback and uninstall ${kbId}?`)) return;
+    if (!confirm(`Are you sure you want to uninstall and roll back ${kbId}?`)) return;
     const res = await rollbackPatch(id);
     if (res.success) {
       setPatches(patches.map((p) => (p.id === id ? { ...p, status: 'Rolled Back' } : p)));
@@ -295,10 +295,10 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
         <div>
           <h2 style={{ fontFamily: 'var(--font-heading)', fontSize: '1.5rem', fontWeight: 700 }}>
-            OS Patching, Software Deployment Catalog &amp; KB Blocklist
+            Patch &amp; Software Management
           </h2>
           <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-            Staged ring patch orchestration, silent MSI/EXE/PKG/Winget/APT software catalog deployment, and problematic KB blocklisting
+            Manage OS updates, application deployments, and update approval rules across managed endpoints
           </span>
         </div>
         <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
@@ -449,7 +449,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
               className={`btn-glass ${filterCategory === 'third_party' ? 'btn-primary' : ''}`}
               onClick={() => setFilterCategory('third_party')}
             >
-              📦 Third-Party Repos (Winget / Choco / APT / Brew)
+              Third-Party Packages (Winget / Chocolatey / APT / Homebrew)
             </button>
           </div>
 
@@ -831,10 +831,10 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
             <div>
               <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600 }}>
-                Native OEM Driver &amp; Firmware Platform (Dell DCU / Lenovo LSUClient / HP HPIA / Linux LVFS)
+                OEM Driver &amp; Firmware Updates (Dell / Lenovo / HP / Linux Firmware)
               </h3>
               <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                Scan and deploy vendor-native hardware drivers and BIOS/UEFI firmware over Vitrine WSS
+                Scan and deploy vendor hardware drivers and BIOS/UEFI firmware across managed endpoints
               </span>
             </div>
             <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -850,13 +850,13 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
               >
                 {devices.filter((d) => d.os_type !== 'macos').map((d) => (
                   <option key={d.id} value={d.id}>
-                    {d.hostname} ({d.manufacturer || d.os_type}) — {d.status}
+                    {d.hostname} ({d.manufacturer || d.os_type}) — {String(d.status || '').replace(/\b\w/g, (c) => c.toUpperCase())}
                   </option>
                 ))}
               </select>
               <label style={{ fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '0.3rem', cursor: 'pointer' }}>
                 <input type="checkbox" checked={oemAutoInstallTool} onChange={(e) => setOemAutoInstallTool(e.target.checked)} />
-                Auto-install CLI
+                Auto-install vendor utility
               </label>
               <label style={{ fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '0.3rem', cursor: 'pointer' }}>
                 <input type="checkbox" checked={oemIncludeBios} onChange={(e) => setOemIncludeBios(e.target.checked)} />

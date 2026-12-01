@@ -26,7 +26,7 @@ KEEP_ENV=0
 
 usage() {
     cat <<'EOF'
-Vitrine RMM Uninstallation Script (v3.0.0)
+Vitrine RMM Uninstallation Script (v3.1.0)
 
 Usage:
   ./uninstall.sh [OPTIONS]

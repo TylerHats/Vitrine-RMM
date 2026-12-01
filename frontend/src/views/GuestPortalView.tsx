@@ -21,6 +21,7 @@ import {
 } from '../services/api.js';
 import { Device, ScriptItem } from '../types/index.js';
 import { RemoteScreenModal } from '../components/RemoteScreenModal.js';
+import { formatOsLabel } from '../utils/displayFormatters.js';
 
 interface GuestPortalGrant {
   id: string;
@@ -509,7 +510,7 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
                       <div>
                         <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 600, color: 'var(--text-main)' }}>{device.hostname}</h3>
                         <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
-                          {device.os_type} {device.os_version} • {device.ip_address}
+                          {formatOsLabel(device.os_type)} {device.os_version} • {device.ip_address}
                         </div>
                       </div>
                       <span className={`status-pill ${isOnline ? 'status-online' : 'status-offline'}`} style={{ fontSize: '0.72rem' }}>
@@ -537,7 +538,7 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
                     {perms.can_view_hardware && (
                       <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
                         <div><strong>CPU / Role:</strong> {device.cpu_model || 'Standard Endpoint'} • {device.device_role}</div>
-                        <div><strong>Serial / BIOS:</strong> {device.serial_number || 'N/A'} • {device.bios_version || 'UEFI'}</div>
+                        <div><strong>Serial / BIOS:</strong> {device.serial_number || 'Unknown'} • {device.bios_version || 'UEFI'}</div>
                       </div>
                     )}
 

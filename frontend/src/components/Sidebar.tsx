@@ -57,7 +57,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
   currentUser,
   meshConnected = false,
-  appVersion = '3.0.0',
+  appVersion,
   enabledModules = DEFAULT_ENABLED_MODULES
 }) => {
   const isClientAdmin = currentUser?.role === 'client_admin';
@@ -85,7 +85,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'topology', label: 'Network & Topology', icon: Network, allowClient: false, moduleKey: 'network_topology' as const },
     { id: 'virtualization', label: 'Hypervisors & VMs', icon: Server, allowClient: false, moduleKey: 'virtualization' as const },
     { id: 'backups', label: 'Endpoint Backups', icon: HardDrive, allowClient: false, moduleKey: 'backups' as const },
-    { id: 'shadow-it', label: 'Shadow IT Detector', icon: ShieldAlert, allowClient: false, moduleKey: 'shadow_it' as const },
+    { id: 'shadow-it', label: 'Shadow IT', icon: ShieldAlert, allowClient: false, moduleKey: 'shadow_it' as const },
     { id: 'psa', label: 'Tickets & Time', icon: Ticket, allowClient: false, moduleKey: 'psa_ticketing' as const },
     { id: 'audit', label: 'Audit Logs', icon: ScrollText, allowClient: false },
     ...(isSuperAdmin ? [{ id: 'migrations', label: 'Agent Migrations', icon: ArrowRightLeft, allowClient: false }] : []),
@@ -116,7 +116,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             className="brand-logo-img"
           />
           <span className="brand-title">{brandName || 'Vitrine RMM'}</span>
-          <span className="brand-badge">v{appVersion}</span>
+          {appVersion && <span className="brand-badge">v{appVersion}</span>}
         </div>
 
         <nav className="sidebar-nav">
@@ -201,13 +201,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
           </button>
           <div style={{ fontSize: '0.73rem', color: 'var(--text-dim)', textAlign: 'right' }}>
-            Agent Transport
+            System Status
             <br />
-            {meshConnected ? (
-              <span style={{ color: 'var(--accent-success)', fontWeight: 600 }}>● Native + MS2 Bridge</span>
-            ) : (
-              <span style={{ color: 'var(--accent-success)', fontWeight: 600 }}>● Native WSS Active</span>
-            )}
+            <span style={{ color: 'var(--accent-success)', fontWeight: 600 }}>
+              {meshConnected ? '● Connected (Bridge Active)' : '● Online'}
+            </span>
           </div>
         </div>
       </aside>

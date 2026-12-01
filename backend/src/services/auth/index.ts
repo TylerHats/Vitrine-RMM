@@ -5,7 +5,9 @@ import {
   encryptVaultSecret,
   decryptVaultSecret,
   hashPasswordScrypt,
+  hashPasswordScryptAsync,
   verifyPasswordScrypt,
+  verifyPasswordScryptAsync,
   generateRandomBase32,
   verifyTotp,
   buildOtpAuthUri,
@@ -70,6 +72,40 @@ interface RateBucket {
 const rateBuckets = new Map<string, RateBucket>();
 const usedWsNonces = new Map<string, number>();
 const usedLoginMfaNonces = new Map<string, number>();
+
+// Monotonic epoch incremented on session/user/role revocation so active WebSockets
+// can re-validate immediately without hitting SQLite on every terminal frame.
+let authRevocationEpoch = 1;
+
+export function getAuthEpoch(): number {
+  return authRevocationEpoch;
+}
+
+export function bumpAuthEpoch(): void {
+  authRevocationEpoch++;
+}
+
+// Background sweep so expired nonces, idle rate buckets, and stale sessions are reclaimed
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, b] of rateBuckets.entries()) {
+    const bCutoff = now - b.windowMs;
+    const pruned = b.timestamps.filter((ts) => ts > bCutoff);
+    if (pruned.length === 0) rateBuckets.delete(k);
+    else rateBuckets.set(k, { timestamps: pruned, windowMs: b.windowMs });
+  }
+  for (const [n, exp] of usedWsNonces.entries()) {
+    if (exp <= now) usedWsNonces.delete(n);
+  }
+  for (const [n, exp] of usedLoginMfaNonces.entries()) {
+    if (exp <= now) usedLoginMfaNonces.delete(n);
+  }
+  try {
+    db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ?').run(new Date(now).toISOString());
+  } catch {
+    // DB may not be initialized yet
+  }
+}, 5 * 60_000).unref();
 
 export function checkRateLimit(
   bucketKey: string,
@@ -389,17 +425,17 @@ export function generateOneTimeRecoveryCodes(count = 8): {
   return { plaintextCodes, hashedCodes };
 }
 
-export function setupInitialSuperAdmin(params: {
+export async function setupInitialSuperAdmin(params: {
   username: string;
   email: string;
   password: string;
-}): {
+}): Promise<{
   user: AuthenticatedUser;
   totpSecret: string;
   otpAuthUri: string;
   qrCodeSvg: string;
   recoveryCodes: string[];
-} {
+}> {
   if (hasConfiguredAdminUser()) {
     throw new Error('Initial administrator has already been configured.');
   }
@@ -423,7 +459,7 @@ export function setupInitialSuperAdmin(params: {
   const otpAuthUri = buildOtpAuthUri(username, issuer, totpSecret);
   const qrCodeSvg = generateQrCodeSvg(otpAuthUri);
   const { plaintextCodes, hashedCodes } = generateOneTimeRecoveryCodes(8);
-  const passwordHash = hashPasswordScrypt(password);
+  const passwordHash = await hashPasswordScryptAsync(password);
 
   db.prepare('UPDATE settings SET totp_secret = ? WHERE id = 1').run(encryptVaultSecret(totpSecret));
 
@@ -540,6 +576,7 @@ export function createUserSession(
 }
 
 export function revokeUserSessions(userId: string, keepTokenHash?: string): number {
+  bumpAuthEpoch();
   if (keepTokenHash) {
     return db
       .prepare('DELETE FROM auth_sessions WHERE user_id = ? AND token_hash != ?')
@@ -607,6 +644,7 @@ export function revokeSessionByPrefix(
     : db
         .prepare('DELETE FROM auth_sessions WHERE user_id = ? AND token_hash LIKE ?')
         .run(requesterUserId, `${clean}%`);
+  if (res.changes > 0) bumpAuthEpoch();
   return res.changes > 0;
 }
 
@@ -995,8 +1033,10 @@ export function extractAuthContext(req: FastifyRequest): AuthContext | null {
     return null;
   }
 
+  // Throttle idle-timeout SQLite writes to at most once every 60s (or half the TTL on short sessions)
   const { ttlMs, isIdleTimeout } = getConfiguredSessionTtlMs();
-  if (isIdleTimeout && expiresMs - Date.now() < ttlMs - 1000) {
+  const throttleGapMs = Math.min(60_000, Math.max(1000, Math.floor(ttlMs / 2)));
+  if (isIdleTimeout && expiresMs - Date.now() < ttlMs - throttleGapMs) {
     try {
       const nextExpiresAt = new Date(Date.now() + ttlMs).toISOString();
       db.prepare('UPDATE auth_sessions SET expires_at = ? WHERE token_hash = ?').run(nextExpiresAt, tokenHash);
@@ -1080,10 +1120,10 @@ export function isSessionTokenActive(tokenHash?: string | null): AuthenticatedUs
   return hydrateUserRow(row);
 }
 
-export function authenticateUserPassword(
+export async function authenticateUserPassword(
   identifier: string,
   password: string
-): AuthenticatedUser | null {
+): Promise<AuthenticatedUser | null> {
   const cleanId = (identifier || '').trim();
   if (!cleanId || !password) return null;
 
@@ -1094,11 +1134,11 @@ export function authenticateUserPassword(
     .get(cleanId, cleanId) as any;
 
   if (!row || !row.password_hash) {
-    hashPasswordScrypt('dummy-timing-equalizer');
+    await hashPasswordScryptAsync('dummy-timing-equalizer');
     return null;
   }
 
-  if (!verifyPasswordScrypt(password, row.password_hash)) {
+  if (!(await verifyPasswordScryptAsync(password, row.password_hash))) {
     return null;
   }
 

@@ -292,7 +292,7 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
 
             {/* Platform Selection */}
             <div className="form-group">
-              <label className="form-label">Target Platform Architecture</label>
+              <label className="form-label">Operating System</label>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.75rem' }}>
                 {(
                   [
@@ -337,8 +337,8 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '0.5rem' }}>
                   {(
                     [
-                      { id: 'pkg', label: 'Universal Installer (.pkg)', sub: 'LaunchDaemon + VitrineHelper Menu Bar + FileVault PRK' },
-                      { id: 'sh', label: 'Shell Bootstrap (.sh)', sub: 'MDM / Terminal One-Liner Deployment' }
+                      { id: 'pkg', label: 'Universal Installer (.pkg)', sub: 'Background Service, Menu Bar App & FileVault Recovery' },
+                      { id: 'sh', label: 'Shell Installer (.sh)', sub: 'MDM / Terminal One-Line Deployment' }
                     ] as const
                   ).map((fmt) => (
                     <button
@@ -439,19 +439,19 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="form-label" style={{ fontSize: '0.74rem' }}>Agent Runtime Profile</label>
+                  <label className="form-label" style={{ fontSize: '0.74rem' }}>Deployment Profile</label>
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '0.5rem' }}>
                     {(
                       [
                         {
                           id: 'desktop',
-                          label: 'Desktop Workstation (Full GUI + Confirmation)',
+                          label: 'Desktop (Interactive Installer & Tray)',
                           sub: 'Double-click package shows branded install confirmation window'
                         },
                         {
                           id: 'headless',
-                          label: 'Headless Linux Server (Lightweight Zero-GUI)',
-                          sub: 'Minimal CLI footprint without desktop/tray/confirmation dependencies'
+                          label: 'Server (Headless / CLI Only)',
+                          sub: 'Minimal CLI footprint without desktop or system tray components'
                         }
                       ] as const
                     ).map((vr) => (
@@ -546,34 +546,39 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
                     <Shield size={16} />
                     <span>
                       {generating
-                        ? 'Provisioning Enrollment Token & Running Server Signing Pipeline...'
+                        ? 'Generating installer package...'
                         : result?.signingPipeline?.allSigned
-                          ? 'All Package Components Verified & Digitally Signed'
-                          : 'Enrollment Token Provisioned (Unsigned / Partial Signing Pipeline)'}
+                          ? 'Package Verified & Digitally Signed'
+                          : 'Installer Ready (Not Digitally Signed)'}
                     </span>
                   </div>
                 </div>
 
                 {result?.signingPipeline?.stages && result.signingPipeline.stages.length > 0 && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.73rem', color: 'var(--text-muted)' }}>
-                    {result.signingPipeline.stages.map((st, idx) => {
-                      const isOk = st.status === 'signed' || st.status === 'verified';
-                      const isWarn = st.status === 'bypassed';
-                      const marker = isOk ? '✓' : isWarn ? '○' : '✕';
-                      const markerColor = isOk ? '#34d399' : isWarn ? '#fbbf24' : '#f87171';
-                      return (
-                        <div key={st.stepNumber || idx} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem' }}>
-                          <span>
-                            <span style={{ color: markerColor, fontWeight: 700, marginRight: '0.35rem' }}>{marker}</span>
-                            <strong>Step {st.stepNumber || idx + 1} ({st.component}):</strong> {st.description}
-                          </span>
-                          <span style={{ color: markerColor, textTransform: 'uppercase', fontSize: '0.68rem', fontWeight: 700, whiteSpace: 'nowrap' }}>
-                            {st.status}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <details style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
+                    <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+                      Code Signing Details
+                    </summary>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', marginTop: '0.45rem' }}>
+                      {result.signingPipeline.stages.map((st, idx) => {
+                        const isOk = st.status === 'signed' || st.status === 'verified';
+                        const isWarn = st.status === 'bypassed';
+                        const marker = isOk ? '✓' : isWarn ? '○' : '✕';
+                        const markerColor = isOk ? '#34d399' : isWarn ? '#fbbf24' : '#f87171';
+                        return (
+                          <div key={st.stepNumber || idx} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem' }}>
+                            <span>
+                              <span style={{ color: markerColor, fontWeight: 700, marginRight: '0.35rem' }}>{marker}</span>
+                              <strong>{st.component}:</strong> {st.description}
+                            </span>
+                            <span style={{ color: markerColor, fontSize: '0.7rem', fontWeight: 600, whiteSpace: 'nowrap' }}>
+                              {isOk ? 'Signed' : isWarn ? 'Not Configured' : 'Unsigned'}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </details>
                 )}
               </div>
             )}
@@ -593,7 +598,7 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--primary)' }}>
-                    PROVISIONED DEPLOYMENT TOKEN: {result.tokenId}
+                    Deployment ID: {result.tokenId}
                   </span>
                   {result.ticketBound && (
                     <span className="status-pill status-online" style={{ fontSize: '0.68rem' }}>

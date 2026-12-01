@@ -310,7 +310,7 @@ export const IconCropModal: React.FC<IconCropModalProps> = ({
                     }}
                   >
                     <div style={{ fontSize: '0.68rem', color: 'var(--text-dim)', marginBottom: '0.4rem', fontWeight: 600 }}>
-                      Windows Icon Preview (Tray / EXE / Web)
+                      Windows Icon Preview (Tray &amp; Installer)
                     </div>
                     <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: '0.5rem' }}>
                       {[

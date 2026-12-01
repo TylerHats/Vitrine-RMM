@@ -7,6 +7,7 @@ import { FleetDashboard } from './views/FleetDashboard.js';
 import { MfaChallengeModal } from './components/MfaChallengeModal.js';
 import { isSuperAdmin as checkIsSuperAdmin, canMutateFleet } from './utils/permissions.js';
 import { sanitizeSafeUrl } from './utils/urlSafety.js';
+import { formatOsLabel, formatPrivilegeLevel, formatQuickSupportStatus } from './utils/displayFormatters.js';
 
 const DevicesView = lazy(() =>
   import('./views/DevicesView.js').then((m) => ({ default: m.DevicesView }))
@@ -831,7 +832,7 @@ export function App() {
         onCloseMobile={() => setIsMobileSidebarOpen(false)}
         currentUser={currentUser}
         meshConnected={Boolean(settings?.meshcentral_connected)}
-        appVersion={updaterStatus?.installedVersion || '3.0.0'}
+        appVersion={updaterStatus?.installedVersion}
         enabledModules={enabledModules}
       />
 
@@ -880,16 +881,16 @@ export function App() {
               >
                 <div>
                   <strong style={{ color: 'var(--primary)' }}>
-                    Vitrine-RMM System Update Available ({updaterStatus.channel.toUpperCase()} Channel):
+                    System Update Available:
                   </strong>{' '}
                   <span>
-                    Target{' '}
+                    Version{' '}
                     <strong>
                       {updaterStatus.channel === 'stable'
                         ? updaterStatus.latestStable.version
-                        : `Alpha (${updaterStatus.latestAlpha.sha})`}
+                        : 'Preview Release'}
                     </strong>{' '}
-                    is ready with automatic pre-update backup &amp; rollback protection.
+                    is ready to install (automatic pre-update backup and rollback included).
                   </span>
                 </div>
                 <div style={{ display: 'flex', gap: '0.5rem' }}>
@@ -1127,7 +1128,7 @@ export function App() {
             <div className="modal-header">
               <div className="modal-title">
                 <Sparkles size={18} style={{ color: 'var(--primary)' }} />
-                <span>QuickSupport Temporary Session Queue</span>
+                <span>QuickSupport Sessions</span>
               </div>
               <div style={{ display: 'flex', gap: '0.5rem' }}>
                 <button className="btn-glass" onClick={loadQuickSupportQueue} style={{ fontSize: '0.75rem' }}>
@@ -1196,10 +1197,10 @@ export function App() {
                       }
                     >
                       {Boolean(qsSelectedSession.device_id) && (
-                        <option value="laps">Use Escrowed Vitrine LAPS Vault Credential</option>
+                        <option value="laps">Use Stored Local Admin (LAPS)</option>
                       )}
-                      <option value="end_user_uac">Trigger Interactive End-User UAC / Polkit Consent Prompt</option>
-                      <option value="custom_admin">Supply One-Time Local / Domain Admin Credentials</option>
+                      <option value="end_user_uac">Prompt End User for Admin Permission</option>
+                      <option value="custom_admin">Enter Administrator Credentials</option>
                     </select>
                   </div>
 
@@ -1237,8 +1238,8 @@ export function App() {
                     >
                       <ShieldCheck size={14} />{' '}
                       {qsElevationAction === 'promote_permanent_service'
-                        ? 'Dispatch Service Promotion'
-                        : 'Dispatch Self-Elevation'}
+                        ? 'Promote to Managed Agent'
+                        : 'Elevate Session'}
                     </button>
                   </div>
                 </div>
@@ -1256,10 +1257,12 @@ export function App() {
                       <div style={{ fontWeight: 700, fontSize: '0.95rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                         <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--primary)' }}>{qs.session_code}</span>
                         <span>• {qs.client_name}</span>
-                        <span className="status-pill status-online" style={{ fontSize: '0.68rem' }}>{qs.status}</span>
+                        <span className="status-pill status-online" style={{ fontSize: '0.68rem' }}>
+                          {formatQuickSupportStatus(qs.status)}
+                        </span>
                       </div>
                       <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
-                        OS: {qs.platform.toUpperCase()} • Privilege: <strong>{qs.privilege_level}</strong> • Expires {new Date(qs.expires_at).toLocaleTimeString()}
+                        OS: {formatOsLabel(qs.platform)} • Privilege: <strong>{formatPrivilegeLevel(qs.privilege_level)}</strong> • Expires {new Date(qs.expires_at).toLocaleTimeString()}
                       </div>
                     </div>
                     {canMutateFleet(currentUser) && (() => {
@@ -1307,8 +1310,8 @@ export function App() {
         isOpen={globalMfaModal.open}
         onClose={() => setGlobalMfaModal({ open: false, secretType: 'step_up_action' })}
         onSuccess={() => setGlobalMfaModal({ open: false, secretType: 'step_up_action' })}
-        title="Step-Up MFA Verification Required"
-        description="This administrative or vault action requires a fresh 6-digit TOTP authenticator code or recovery code. Once verified, you can retry your action immediately."
+        title="Verify Your Identity"
+        description="Enter the 6-digit code from your authenticator app or a recovery code to continue, then retry your action."
         secretType={globalMfaModal.secretType}
       />
 

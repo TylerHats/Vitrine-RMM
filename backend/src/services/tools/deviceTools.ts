@@ -119,8 +119,11 @@ export async function setDeviceServiceStartupType(device: any, serviceName: stri
 
   const qUnit = quoteBashLiteral(cleanName);
   if (osType === 'macos') {
+    if (!/^[a-zA-Z0-9._@-]+$/.test(cleanName)) {
+      return { success: false, output: 'Invalid macOS service label' };
+    }
     const action = modeLower === 'disabled' || modeLower === 'disable' ? 'disable' : 'enable';
-    const cmd = `launchctl ${action} system/${cleanName} 2>&1 || true`;
+    const cmd = `launchctl ${action} ${quoteBashLiteral(`system/${cleanName}`)} 2>&1 || true`;
     const res = await executeOnDevice(device.id, cmd, { shell: 'bash', timeoutMs: 12_000 });
     return { success: res.live && res.exitCode === 0, output: res.output };
   }
@@ -284,10 +287,11 @@ Write-Output 'OK'
   }
 
   const keyClean = String(params.name || '').trim();
-  if (!/^[a-zA-Z0-9._-]+$/.test(keyClean)) {
-    return { success: false, output: 'Invalid sysctl key syntax' };
+  const sysctlVal = String(params.value ?? '').replace(/[\r\n\0]/g, '').trim();
+  if (!/^[a-zA-Z0-9._-]+$/.test(keyClean) || sysctlVal === '') {
+    return { success: false, output: 'Invalid sysctl key or value syntax' };
   }
-  const cmd = `sysctl -w ${quoteBashLiteral(`${keyClean}=${params.value}`)} && (grep -v "^${keyClean}=" /etc/sysctl.d/99-vitrine.conf 2>/dev/null || true; echo ${quoteBashLiteral(`${keyClean}=${params.value}`)}) > /etc/sysctl.d/99-vitrine.conf.tmp && mv /etc/sysctl.d/99-vitrine.conf.tmp /etc/sysctl.d/99-vitrine.conf`;
+  const cmd = `sysctl -w ${quoteBashLiteral(`${keyClean}=${sysctlVal}`)} && (grep -F -v -e ${quoteBashLiteral(`${keyClean}=`)} /etc/sysctl.d/99-vitrine.conf 2>/dev/null || true; echo ${quoteBashLiteral(`${keyClean}=${sysctlVal}`)}) > /etc/sysctl.d/99-vitrine.conf.tmp && mv /etc/sysctl.d/99-vitrine.conf.tmp /etc/sysctl.d/99-vitrine.conf`;
   const res = await executeOnDevice(device.id, cmd, { shell: 'bash', timeoutMs: 12_000 });
   return { success: res.live && res.exitCode === 0, output: res.output };
 }
@@ -349,15 +353,27 @@ Write-Output 'TASK_SAVED'
     return { success: res.live && res.exitCode === 0, output: res.output };
   }
 
-  const slug = taskName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
+  const slug = taskName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+  if (!slug || !/^[a-z0-9][a-z0-9_-]*$/.test(slug)) {
+    return { success: false, error: 'Task name must contain alphanumeric characters' };
+  }
+  const escapeXmlText = (v: string) =>
+    String(v || '')
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+
   if (osType === 'macos') {
     const plistPath = `/Library/LaunchDaemons/com.vitrine.task.${slug}.plist`;
     const intervalSec = Math.max(60, Number(body.intervalMinutes || 60) * 60);
     const plistXml = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>com.vitrine.task.${slug}</string>
-  <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>${command}</string></array>
+  <key>Label</key><string>${escapeXmlText(`com.vitrine.task.${slug}`)}</string>
+  <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>${escapeXmlText(command)}</string></array>
   <key>StartInterval</key><integer>${intervalSec}</integer>
   <key>RunAtLoad</key><${body.triggerType === 'startup' ? 'true' : 'false'}/>
 </dict></plist>`;
@@ -368,11 +384,16 @@ Write-Output 'TASK_SAVED'
   }
 
   // Linux /etc/cron.d/vitrine-<slug>
-  const cronExpr = String(body.cronExpr || '0 3 * * *').trim().replace(/[\r\n]/g, '');
+  const cronExpr = String(body.cronExpr || '0 3 * * *').replace(/[\r\n\0]/g, '').trim();
+  if (!/^(@(reboot|yearly|annually|monthly|weekly|daily|hourly)|([\d*/,-]+\s+){4}[\d*/,-]+)$/.test(cronExpr)) {
+    return { success: false, error: 'Invalid cron schedule expression' };
+  }
+  const cleanCmd = command.replace(/[\r\n\0]/g, ' ').trim();
+  const cleanArgs = String(body.arguments || '').replace(/[\r\n\0]/g, ' ').trim();
   const cronFile = `/etc/cron.d/vitrine-${slug}`;
-  const cronLine = `${cronExpr} root ${command} ${body.arguments || ''}\n`;
+  const cronLine = `${cronExpr} root ${cleanCmd}${cleanArgs ? ` ${cleanArgs}` : ''}\n`;
   const b64 = Buffer.from(cronLine, 'utf8').toString('base64');
-  const cmd = `printf '%s' ${quoteBashLiteral(b64)} | base64 -d > ${quoteBashLiteral(cronFile)} && chmod 644 ${quoteBashLiteral(cronFile)}`;
+  const cmd = `printf '%s' ${quoteBashLiteral(b64)} | base64 -d > ${quoteBashLiteral(cronFile)} && chmod 644 -- ${quoteBashLiteral(cronFile)}`;
   const res = await executeOnDevice(device.id, cmd, { shell: 'bash', timeoutMs: 12_000 });
   return { success: res.live && res.exitCode === 0, output: res.output };
 }
@@ -385,13 +406,20 @@ export async function deleteDeviceScheduledTask(device: any, taskName: string) {
     const res = await executeOnDevice(device.id, ps, { shell: 'powershell', timeoutMs: 12_000 });
     return { success: res.live, output: res.output };
   }
-  const slug = cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
+  const slug = cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+  if (!slug || /[/\\]/.test(cleanName) || cleanName.includes('..')) {
+    return { success: false, error: 'Invalid scheduled task identifier' };
+  }
   if (osType === 'macos') {
-    const cmd = `launchctl unload -w /Library/LaunchDaemons/com.vitrine.task.${slug}.plist 2>/dev/null || true; rm -f /Library/LaunchDaemons/com.vitrine.task.${slug}.plist`;
+    const plistPath = `/Library/LaunchDaemons/com.vitrine.task.${slug}.plist`;
+    const cmd = `launchctl unload -w ${quoteBashLiteral(plistPath)} 2>/dev/null || true; rm -f -- ${quoteBashLiteral(plistPath)}`;
     const res = await executeOnDevice(device.id, cmd, { shell: 'bash', timeoutMs: 12_000 });
     return { success: res.live, output: res.output };
   }
-  const res = await executeOnDevice(device.id, `rm -f ${quoteBashLiteral(`/etc/cron.d/vitrine-${slug}`)} ${quoteBashLiteral(`/etc/cron.d/${cleanName}`)}`, {
+  const exactSafe = /^[a-zA-Z0-9._-]+$/.test(cleanName) ? `/etc/cron.d/${cleanName}` : null;
+  const targets = [quoteBashLiteral(`/etc/cron.d/vitrine-${slug}`)];
+  if (exactSafe) targets.push(quoteBashLiteral(exactSafe));
+  const res = await executeOnDevice(device.id, `rm -f -- ${targets.join(' ')}`, {
     shell: 'bash',
     timeoutMs: 10_000
   });
@@ -474,8 +502,17 @@ export async function addOrRemoveStartupItem(
       const res = await executeOnDevice(device.id, ps, { shell: 'powershell', timeoutMs: 12_000 });
       return { success: res.live && res.exitCode === 0, output: res.output };
     }
-    const rp = String(body.registryPath || 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run');
-    const ps = rp.startsWith('HK')
+    const rp = String(body.registryPath || 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run').trim();
+    const isAllowedRegPath = /^(HKLM|HKCU):\\SOFTWARE\\(WOW6432Node\\)?Microsoft\\Windows\\CurrentVersion\\Run(Once)?$/i.test(rp);
+    const isAllowedStartupFile =
+      !rp.includes('..') &&
+      /^[a-zA-Z]:\\(?:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\[^\\]+|Users\\[^\\]+\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\[^\\]+)$/i.test(
+        rp
+      );
+    if (!isAllowedRegPath && !isAllowedStartupFile) {
+      return { success: false, error: 'Refusing startup removal outside standard Run keys and Startup folders' };
+    }
+    const ps = isAllowedRegPath
       ? `Remove-ItemProperty -LiteralPath ${quotePowerShellLiteral(rp)} -Name ${quotePowerShellLiteral(cleanName)} -ErrorAction Stop; Write-Output 'REMOVED'`
       : `Remove-Item -LiteralPath ${quotePowerShellLiteral(rp)} -Force -ErrorAction Stop; Write-Output 'REMOVED'`;
     const res = await executeOnDevice(device.id, ps, { shell: 'powershell', timeoutMs: 12_000 });
@@ -483,19 +520,31 @@ export async function addOrRemoveStartupItem(
   }
 
   if (action === 'add') {
-    const slug = cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
-    const desktopEntry = `[Desktop Entry]\nType=Application\nName=${cleanName}\nExec=${body.command || ''}\nX-GNOME-Autostart-enabled=true\n`;
+    const slug = cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+    if (!slug) return { success: false, error: 'Invalid startup entry name' };
+    const safeDisplayName = cleanName.replace(/[\r\n\0]/g, ' ');
+    const safeExec = String(body.command || '').replace(/[\r\n\0]/g, ' ');
+    const desktopEntry = `[Desktop Entry]\nType=Application\nName=${safeDisplayName}\nExec=${safeExec}\nX-GNOME-Autostart-enabled=true\n`;
     const b64 = Buffer.from(desktopEntry, 'utf8').toString('base64');
     const cmd = `mkdir -p /etc/xdg/autostart && printf '%s' ${quoteBashLiteral(b64)} | base64 -d > ${quoteBashLiteral(`/etc/xdg/autostart/${slug}.desktop`)}`;
     const res = await executeOnDevice(device.id, cmd, { shell: 'bash', timeoutMs: 12_000 });
     return { success: res.live && res.exitCode === 0, output: res.output };
   }
 
-  const target = String(body.registryPath || '');
-  const cmd = target.startsWith('/etc/xdg/autostart/') || target.startsWith('/Library/Launch')
-    ? `rm -f ${quoteBashLiteral(target)}`
-    : target.endsWith('.service')
-      ? `systemctl disable ${quoteBashLiteral(target)}`
+  const rawTarget = String(body.registryPath || '').trim();
+  const normalizedTarget = rawTarget.startsWith('/') ? path.posix.normalize(rawTarget) : '';
+  const hasSafeStartupPrefix =
+    normalizedTarget !== '' &&
+    !rawTarget.includes('..') &&
+    !normalizedTarget.endsWith('/') &&
+    ((normalizedTarget.startsWith('/etc/xdg/autostart/') && normalizedTarget.length > '/etc/xdg/autostart/'.length) ||
+      (normalizedTarget.startsWith('/Library/LaunchDaemons/') && normalizedTarget.length > '/Library/LaunchDaemons/'.length) ||
+      (normalizedTarget.startsWith('/Library/LaunchAgents/') && normalizedTarget.length > '/Library/LaunchAgents/'.length));
+  const isSafeServiceUnit = /^[a-zA-Z0-9@._-]+\.service$/.test(rawTarget);
+  const cmd = hasSafeStartupPrefix
+    ? `rm -f -- ${quoteBashLiteral(normalizedTarget)}`
+    : isSafeServiceUnit
+      ? `systemctl disable -- ${quoteBashLiteral(rawTarget)}`
       : `echo "Protected or invalid target" >&2; exit 1`;
   const res = await executeOnDevice(device.id, cmd, { shell: 'bash', timeoutMs: 12_000 });
   return { success: res.live && res.exitCode === 0, output: res.output };
@@ -567,12 +616,15 @@ export async function updateDeviceFilePermissions(device: any, body: any) {
     return { success: res.live && res.exitCode === 0, output: res.output };
   }
 
+  if (!filePath || filePath.includes('\0') || filePath.includes('..') || filePath.startsWith('-')) {
+    return { success: false, error: 'Invalid file path' };
+  }
   const cmds: string[] = [];
   if (body.modeOctal && /^[0-7]{3,4}$/.test(String(body.modeOctal).trim())) {
-    cmds.push(`chmod ${String(body.modeOctal).trim()} ${quoteBashLiteral(filePath)}`);
+    cmds.push(`chmod ${String(body.modeOctal).trim()} -- ${quoteBashLiteral(filePath)}`);
   }
   if (body.owner && /^[a-zA-Z0-9_.-]+(:[a-zA-Z0-9_.-]+)?$/.test(String(body.owner).trim())) {
-    cmds.push(`chown ${String(body.owner).trim()} ${quoteBashLiteral(filePath)}`);
+    cmds.push(`chown ${String(body.owner).trim()} -- ${quoteBashLiteral(filePath)}`);
   }
   if (cmds.length === 0) return { success: false, error: 'Provide valid modeOctal (e.g. 644) or owner' };
   const res = await executeOnDevice(device.id, cmds.join(' && '), { shell: 'bash', timeoutMs: 12_000 });

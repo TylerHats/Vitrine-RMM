@@ -600,8 +600,8 @@ export class InstallerGeneratorService {
       if (!signingEnabled || !stageFlag) return 'Unsigned (Signing Disabled in Settings)';
       if (endpointReady) return `Signing Endpoint Verified (${settings.code_signing_url})`;
       return probeError
-        ? `Signing API Unreachable (${probeError})`
-        : `Signing API Unreachable (${settings.code_signing_url})`;
+        ? `Signing Service Unreachable (${probeError})`
+        : `Signing Service Unreachable (${settings.code_signing_url})`;
     };
 
     // Stage 1: Native MeshCentral 2 Core Agent Binary
@@ -633,8 +633,8 @@ export class InstallerGeneratorService {
 
     stages.push({
       stepNumber: 1,
-      component: `MeshCentral 2 Core Agent (${safeOs === 'windows' ? 'MeshService64.exe' : 'meshagent'})`,
-      description: 'Authenticode PE header verification & signed-agents/ update cache lock',
+      component: 'Core Agent Service',
+      description: 'Verified package integrity and update verification',
       status: stage1Status,
       sha256: stage1Sha256,
       timestampAuthority: stage1Authority,
@@ -742,9 +742,9 @@ export class InstallerGeneratorService {
       stepNumber: 2,
       component:
         safeOs === 'windows'
-          ? 'Vitrine Desktop Companion & Tray Executables (vitrine-companion.exe / vitrine-tray.exe)'
-          : 'Vitrine Desktop Companion & Telemetry Agent',
-      description: 'Native Windows Service, Tray HUD, Check-in Task Runner & LAPS module',
+          ? 'Desktop Companion & System Tray'
+          : 'Desktop Companion & Telemetry Service',
+      description: 'Background monitoring service, system tray interface, and local admin security',
       status: companionStatus,
       sha256: companionHash,
       timestampAuthority: companionAuthority,
@@ -756,11 +756,11 @@ export class InstallerGeneratorService {
       stepNumber: 3,
       component:
         options.mode === 'quicksupport'
-          ? 'Vitrine QuickSupport On-Demand Launcher (.exe, asInvoker)'
+          ? 'QuickSupport Launcher'
           : options.mode === 'companion_only'
-            ? 'Vitrine Companion Setup Executable (.exe, requireAdministrator)'
-            : 'Vitrine Modern GUI Installer (.exe, requireAdministrator)',
-      description: 'Native Win32 PE32+ executable with VS_VERSION_INFO, Manifest, Brand Icon & digital signature',
+            ? 'Companion Setup Package'
+            : 'Branded Installer Package',
+      description: 'Signed platform installer with custom organization branding',
       status: resolveStatus(signAgents),
       sha256: installerHash,
       timestampAuthority: resolveAuthority(signAgents),
@@ -1982,7 +1982,7 @@ export class InstallerGeneratorService {
       '# Write Python3 macOS Companion Worker (Telemetry, Unified Task Runner, WoL Relay & Self-Uninstall)',
       'cat > "$INSTALL_DIR/vitrine-companion.py" <<\'PYMAC\'',
       '#!/usr/bin/env python3',
-      'import getpass, json, os, platform, re, shutil, socket, ssl, subprocess, sys, time, urllib.parse, urllib.request',
+      'import getpass, hashlib, json, os, platform, re, shutil, socket, ssl, subprocess, sys, time, urllib.parse, urllib.request',
       '',
       'BASE_DIR = os.path.dirname(os.path.abspath(__file__))',
       'ID_PATH = os.path.join(BASE_DIR, "agent-identity.json")',
@@ -2211,11 +2211,87 @@ export class InstallerGeneratorService {
       '            else:',
       '                exit_code = 1',
       '                stderr_str = "Invalid MAC address"',
-      '        elif ttype in ("tray_notify", "reboot_prompt"):',
+      '        elif ttype in ("tray_notify", "reboot_prompt", "show_notice"):',
       '            title = str(payload.get("title") or "IT Support")',
       '            msg = str(payload.get("message") or "")',
       '            subprocess.run(["osascript", "-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)", "-e", "end run", msg, title], capture_output=True, timeout=5)',
       '            stdout_str = "Notification delivered"',
+      '        elif ttype == "elevate_session":',
+      '            stdout_str = "Companion service running under elevated LaunchDaemon context."',
+      '        elif ttype == "self_update":',
+      '            expected_sha = str(payload.get("sha256") or "").strip().lower()',
+      '            dl_url = str(payload.get("downloadUrl") or payload.get("url") or "").strip()',
+      '            if len(expected_sha) != 64 or not dl_url:',
+      '                exit_code = 1',
+      '                stderr_str = "OTA update requires valid downloadUrl and 64-hex sha256."',
+      '            else:',
+      '                req_u = urllib.request.Request(dl_url, method="GET")',
+      '                req_u.add_header("x-vitrine-agent-token", token)',
+      '                ctx_u = ssl._create_unverified_context() if insecure else ssl.create_default_context()',
+      '                with urllib.request.urlopen(req_u, timeout=60, context=ctx_u) as r_u:',
+      '                    raw_u = r_u.read(64 * 1024 * 1024)',
+      '                actual_sha = hashlib.sha256(raw_u).hexdigest().lower()',
+      '                if actual_sha != expected_sha:',
+      '                    exit_code = 1',
+      '                    stderr_str = f"OTA SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"',
+      '                else:',
+      '                    target_bin = os.path.join(BASE_DIR, "vitrine-agent")',
+      '                    tmp_bin = target_bin + ".ota.tmp"',
+      '                    fd_u = os.open(tmp_bin, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)',
+      '                    with os.fdopen(fd_u, "wb") as f_u:',
+      '                        f_u.write(raw_u)',
+      '                    os.replace(tmp_bin, target_bin)',
+      '                    stdout_str = f"Verified OTA payload ({actual_sha[:12]})"',
+      '        elif ttype == "remote_consent_prompt":',
+      '            req_id = str(payload.get("requestId") or "").strip()',
+      '            req_by = str(payload.get("requestedBy") or "Administrator").strip()',
+      '            reason = str(payload.get("reason") or "Interactive remote support session").strip()',
+      '            t_sec = max(5, min(300, int(payload.get("timeoutSec") or 30)))',
+      '            t_act = "allow" if str(payload.get("timeoutAction") or "deny").lower() == "allow" else "deny"',
+      '            skip_locked = bool(payload.get("skipWhenLocked", True))',
+      '            is_locked = False',
+      '            try:',
+      '                p_who = subprocess.run(["stat", "-f", "%Su", "/dev/console"], capture_output=True, text=True, timeout=3)',
+      '                console_u = (p_who.stdout or "").strip()',
+      '                if not console_u or console_u == "root" or console_u == "loginwindow":',
+      '                    is_locked = True',
+      '                else:',
+      '                    p_cg = subprocess.run([sys.executable, "-c", "import Quartz; d=Quartz.CGSessionCopyCurrentDictionary() or {}; print(1 if d.get(\\"CGSSessionScreenIsLocked\\") else 0)"], capture_output=True, text=True, timeout=3)',
+      '                    if (p_cg.stdout or "").strip() == "1":',
+      '                        is_locked = True',
+      '            except Exception:',
+      '                pass',
+      '            decision = ""',
+      '            auto_reason = ""',
+      '            if skip_locked and is_locked:',
+      '                decision = "approved"',
+      '                auto_reason = "login_screen_or_locked"',
+      '            else:',
+      '                prompt_txt = f"{req_by} is requesting remote desktop access to this Mac.\\n\\nReason: {reason}\\n\\nDo you allow this session?"',
+      '                try:',
+      '                    p_osa = subprocess.run([',
+      '                        "osascript", "-e", "on run argv",',
+      '                        "-e", f"display dialog (item 1 of argv) buttons {{\\"Deny\\", \\"Allow\\"}} default button \\"Deny\\" with title (item 2 of argv) giving up after {t_sec}",',
+      '                        "-e", "end run",',
+      '                        prompt_txt, "Remote Support Consent"',
+      '                    ], capture_output=True, text=True, timeout=t_sec + 5)',
+      '                    osa_out = (p_osa.stdout or "").strip()',
+      '                    if "gave up:true" in osa_out:',
+      '                        decision = "approved" if t_act == "allow" else "denied"',
+      '                        auto_reason = "timeout"',
+      '                    elif "button returned:Allow" in osa_out:',
+      '                        decision = "approved"',
+      '                    else:',
+      '                        decision = "denied"',
+      '                except Exception:',
+      '                    decision = "approved" if t_act == "allow" else "denied"',
+      '                    auto_reason = "prompt_unavailable"',
+      '            if req_id:',
+      '                post_json(f"{server_url}/api/agent/consent-response", {',
+      '                    "deviceId": ident.get("deviceId"), "requestId": req_id,',
+      '                    "decision": decision, "autoReason": auto_reason or None',
+      '                }, token, insecure)',
+      '            stdout_str = f"Consent {decision} ({auto_reason or \'user\'})"',
       '    except Exception as exc:',
       '        exit_code = 1',
       '        stderr_str = str(exc)',

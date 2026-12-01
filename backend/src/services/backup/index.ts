@@ -1,5 +1,4 @@
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import util from 'util';
 import zlib from 'zlib';
@@ -7,6 +6,7 @@ import crypto from 'crypto';
 import {
   db,
   DATA_DIR_PATH,
+  TMP_DIR_PATH,
   BRANDING_DIR_PATH,
   DB_FILE_PATH,
   APP_VERSION,
@@ -20,7 +20,9 @@ import {
   encryptVaultSecret,
   decryptVaultSecret,
   encryptBufferAesGcm,
+  encryptBufferAesGcmAsync,
   decryptBufferAesGcm,
+  decryptBufferAesGcmAsync,
   isEncryptedArchiveBuffer,
   reloadVaultMasterKey,
   safeOutboundFetch
@@ -401,7 +403,7 @@ export class BackupService {
       if (!pass) {
         throw new Error('Backup archive is AES-256-GCM encrypted, and no decryption passphrase is available.');
       }
-      gzBuf = decryptBufferAesGcm(rawBuf, pass);
+      gzBuf = await decryptBufferAesGcmAsync(rawBuf, pass);
     }
     const jsonBuf = (await gunzipAsync(gzBuf, { maxOutputLength: MAX_GUNZIP_BYTES })) as Buffer;
     return JSON.parse(jsonBuf.toString('utf8'));
@@ -462,12 +464,12 @@ export class BackupService {
         backupGitCommit: backupCommit,
         canRestoreCleanly: true,
         requiresAdminResolution: false,
-        message: `Database schema v${backupSchemaVersion} matches installed software v${currentAppVersion} (Schema v${APP_SCHEMA_VERSION}) exactly.`,
+        message: `Backup database format (v${backupSchemaVersion}) matches installed version v${currentAppVersion}.`,
         resolutionOptions: [
           {
             id: 'auto_migrate',
-            label: 'Standard Atomic Restore',
-            description: 'Atomically restore SQLite database, LAPS/BitLocker vault keys, branding assets, and MeshCentral bridge settings.',
+            label: 'Standard Restore',
+            description: 'Atomically restore the database, credential vault keys, branding assets, and integration settings.',
             recommended: true
           }
         ]
@@ -484,12 +486,12 @@ export class BackupService {
         backupGitCommit: backupCommit,
         canRestoreCleanly: true,
         requiresAdminResolution: false,
-        message: `Backup DB is from an older schema (v${backupSchemaVersion}, App ${backupAppVersion}). Vitrine will automatically run forward schema migrations to upgrade the restored DB to v${APP_SCHEMA_VERSION} (${currentAppVersion}).`,
+        message: `This backup was created by an older version (${backupAppVersion}). Vitrine will automatically upgrade the restored database for v${currentAppVersion}.`,
         resolutionOptions: [
           {
             id: 'auto_migrate',
-            label: `Restore & Auto-Upgrade DB Schema (v${backupSchemaVersion} -> v${APP_SCHEMA_VERSION})`,
-            description: 'Restores all data from the older backup and automatically applies forward non-destructive DDL migrations.',
+            label: `Restore & Upgrade Automatically (v${backupSchemaVersion} to v${APP_SCHEMA_VERSION})`,
+            description: 'Restores all data from the older backup and automatically applies forward database upgrades.',
             recommended: true
           }
         ]
@@ -505,18 +507,18 @@ export class BackupService {
       backupGitCommit: backupCommit,
       canRestoreCleanly: false,
       requiresAdminResolution: true,
-      message: `WARNING: Backup Database Schema (v${backupSchemaVersion} from App ${backupAppVersion}, commit ${backupCommit}) is NEWER than the currently installed software target (Schema v${APP_SCHEMA_VERSION}, App ${currentAppVersion}).`,
+      message: `This backup was created by a newer version of the platform (v${backupAppVersion}). Update the server first before restoring, or use Safe Compatibility Import.`,
       resolutionOptions: [
         {
           id: 'upgrade_software_to_match',
           label: `Update Vitrine Software First, Then Restore`,
-          description: 'Upgrade the Vitrine RMM binary/image to match or exceed the backup schema version before restoring.',
+          description: 'Upgrade the server before restoring this newer backup archive.',
           recommended: true
         },
         {
           id: 'compatibility_safe_import',
-          label: `Force Compatibility Import into Schema v${APP_SCHEMA_VERSION}`,
-          description: 'Creates a pre-restore snapshot and transactionally imports all matching tables/columns while ignoring unrecognized newer columns.',
+          label: `Safe Compatibility Import (v${APP_SCHEMA_VERSION})`,
+          description: 'Creates a pre-restore safety backup and safely imports compatible records.',
           recommended: false
         },
         {
@@ -529,10 +531,14 @@ export class BackupService {
   }
 
   private createConsistentSqliteSnapshotBuffer(): Buffer {
-    const tmpSnapshot = path.join(os.tmpdir(), `vitrine-snap-${crypto.randomUUID()}.db`);
+    fs.mkdirSync(TMP_DIR_PATH, { recursive: true, mode: 0o700 });
+    const tmpSnapshot = path.join(TMP_DIR_PATH, `vitrine-snap-${crypto.randomUUID()}.db`);
     try {
       const escapedPath = tmpSnapshot.replace(/'/g, "''");
       db.exec(`VACUUM INTO '${escapedPath}'`);
+      try {
+        fs.chmodSync(tmpSnapshot, 0o600);
+      } catch {}
       return fs.readFileSync(tmpSnapshot);
     } catch {
       try {
@@ -546,10 +552,33 @@ export class BackupService {
     }
   }
 
+  private async createConsistentSqliteSnapshotBufferAsync(): Promise<Buffer> {
+    await fs.promises.mkdir(TMP_DIR_PATH, { recursive: true, mode: 0o700 });
+    const tmpSnapshot = path.join(TMP_DIR_PATH, `vitrine-snap-${crypto.randomUUID()}.db`);
+    try {
+      const escapedPath = tmpSnapshot.replace(/'/g, "''");
+      db.exec(`VACUUM INTO '${escapedPath}'`);
+      try {
+        await fs.promises.chmod(tmpSnapshot, 0o600);
+      } catch {}
+      return await fs.promises.readFile(tmpSnapshot);
+    } catch {
+      try {
+        db.pragma('wal_checkpoint(TRUNCATE)');
+      } catch {}
+      return fs.existsSync(DB_FILE_PATH) ? await fs.promises.readFile(DB_FILE_PATH) : Buffer.alloc(0);
+    } finally {
+      try {
+        if (fs.existsSync(tmpSnapshot)) await fs.promises.unlink(tmpSnapshot);
+      } catch {}
+    }
+  }
+
   private snapshotAllTables(): Record<string, any[]> {
+    // High-volume ephemeral history tables live intact inside rawDbBase64; skip redundant double-serialization in JSON.
     const tableRows = db
       .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('system_backups', 'auth_sessions')"
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('system_backups', 'auth_sessions', 'telemetry_history', 'network_history', 'agent_tasks', 'script_executions', 'software_inventory')"
       )
       .all() as Array<{ name: string }>;
 
@@ -562,7 +591,7 @@ export class BackupService {
     return snapshot;
   }
 
-  public createBackup(options?: {
+  private prepareBackupAssembly(options?: {
     triggerType?: 'manual' | 'scheduled' | 'pre-update' | 'pre-restore';
     notes?: string;
     actorUsername?: string;
@@ -590,7 +619,6 @@ export class BackupService {
     const lapsCount = (db.prepare('SELECT COUNT(*) as c FROM laps_vault').get() as any)?.c || 0;
     const meshServersCount = (db.prepare('SELECT COUNT(*) as c FROM mesh_servers').get() as any)?.c || 0;
 
-    // Bundle verified raster branding files from canonical BRANDING_DIR_PATH
     let brandingLogoBase64: string | null = null;
     const brandingFiles: Record<string, string> = {};
     if (includesBranding && fs.existsSync(BRANDING_DIR_PATH)) {
@@ -610,7 +638,6 @@ export class BackupService {
       }
     }
 
-    // Read verified local MeshCentral config.json only inside permitted MeshCentral directories
     let meshConfigJson: string | null = null;
     if (includesMeshConfig) {
       const primaryServer = db
@@ -642,7 +669,6 @@ export class BackupService {
       }
     }
 
-    // Auto-generate encryption passphrase BEFORE snapshotting DB if encryption is enabled so DB & archive stay in sync!
     const encryptionRequested = Boolean(settings.backup_encryption_enabled ?? 1);
     let encryptionPassphrase = this.getBackupEncryptionPassphrase();
     if (encryptionRequested && !encryptionPassphrase) {
@@ -650,7 +676,6 @@ export class BackupService {
     }
     const actuallyEncrypted = Boolean(encryptionRequested && encryptionPassphrase);
 
-    // Include .vault-key.json inside archive ONLY when encrypted (never bundle plaintext master key in unencrypted archives! H-13)
     let vaultKeyJson: string | null = null;
     const vaultKeyPath = path.join(DATA_DIR_PATH, '.vault-key.json');
     if (actuallyEncrypted && fs.existsSync(vaultKeyPath)) {
@@ -660,47 +685,39 @@ export class BackupService {
     }
 
     const tablesSnapshot = this.snapshotAllTables();
-    const rawDbBuffer = this.createConsistentSqliteSnapshotBuffer();
-    const rawDbBase64 = rawDbBuffer.toString('base64');
-
-    const archivePayload = {
-      format: 'VITRINE_RMM_UNIFIED_BACKUP_V2',
-      manifest: {
-        backupId,
-        filename,
-        createdAt: new Date().toISOString(),
-        triggerType,
-        appVersion,
-        gitCommit,
-        dbSchemaVersion,
-        includesBranding,
-        includesMeshConfig,
-        encrypted: actuallyEncrypted,
-        notes: options?.notes || `Automated ${triggerType} system snapshot`,
-        tableCounts: {
-          tenants: tenantsCount,
-          devices: devicesCount,
-          policies: policiesCount,
-          lapsVault: lapsCount,
-          meshServers: meshServersCount
-        }
-      },
+    return {
+      triggerType,
+      appVersion,
+      gitCommit,
+      dbSchemaVersion,
+      includesBranding,
+      includesMeshConfig,
+      backupId,
+      filename,
+      filePath,
+      actuallyEncrypted,
+      encryptionPassphrase,
       brandingLogoBase64,
       brandingFiles,
       meshConfigJson,
       vaultKeyJson,
       tablesSnapshot,
-      rawDbBase64
+      tableCounts: {
+        tenants: tenantsCount,
+        devices: devicesCount,
+        policies: policiesCount,
+        lapsVault: lapsCount,
+        meshServers: meshServersCount
+      }
     };
+  }
 
-    const jsonBuffer = Buffer.from(JSON.stringify(archivePayload), 'utf8');
-    const compressed = zlib.gzipSync(jsonBuffer);
-    const finalDiskBuffer = actuallyEncrypted
-      ? encryptBufferAesGcm(compressed, encryptionPassphrase)
-      : compressed;
-
+  private finalizeBackupRecord(
+    prep: ReturnType<BackupService['prepareBackupAssembly']>,
+    finalDiskBuffer: Buffer,
+    options?: { notes?: string }
+  ) {
     const sha256Hash = crypto.createHash('sha256').update(finalDiskBuffer).digest('hex');
-    fs.writeFileSync(filePath, finalDiskBuffer, { mode: 0o600 });
     const sizeBytes = finalDiskBuffer.length;
 
     db.prepare(`
@@ -710,47 +727,130 @@ export class BackupService {
         encrypted, offsite_synced, offsite_location
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'local-only')
     `).run(
-      backupId,
-      filename,
-      filePath,
+      prep.backupId,
+      prep.filename,
+      prep.filePath,
       sizeBytes,
-      triggerType,
-      appVersion,
-      gitCommit,
-      dbSchemaVersion,
+      prep.triggerType,
+      prep.appVersion,
+      prep.gitCommit,
+      prep.dbSchemaVersion,
       sha256Hash,
-      includesBranding ? 1 : 0,
-      includesMeshConfig ? 1 : 0,
-      options?.notes || `System backup (${triggerType})`,
-      actuallyEncrypted ? 1 : 0
+      prep.includesBranding ? 1 : 0,
+      prep.includesMeshConfig ? 1 : 0,
+      options?.notes || `System backup (${prep.triggerType})`,
+      prep.actuallyEncrypted ? 1 : 0
     );
 
     this.enforceRetentionPolicy();
 
+    const createdAtIso = new Date().toISOString();
     return {
-      id: backupId,
-      filename,
+      id: prep.backupId,
+      filename: prep.filename,
       sizeBytes,
       size_bytes: sizeBytes,
-      triggerType,
-      trigger_type: triggerType,
-      appVersion,
-      app_version: appVersion,
-      gitCommit,
-      git_commit: gitCommit,
-      dbSchemaVersion,
-      db_schema_version: dbSchemaVersion,
+      triggerType: prep.triggerType,
+      trigger_type: prep.triggerType,
+      appVersion: prep.appVersion,
+      app_version: prep.appVersion,
+      gitCommit: prep.gitCommit,
+      git_commit: prep.gitCommit,
+      dbSchemaVersion: prep.dbSchemaVersion,
+      db_schema_version: prep.dbSchemaVersion,
       sha256Hash,
       sha256_hash: sha256Hash,
-      includesBranding,
-      includesMeshConfig,
-      encrypted: actuallyEncrypted,
+      includesBranding: prep.includesBranding,
+      includesMeshConfig: prep.includesMeshConfig,
+      encrypted: prep.actuallyEncrypted,
       offsiteSynced: false,
       offsiteLocation: 'local-only',
-      notes: options?.notes || `System backup (${triggerType})`,
-      createdAt: archivePayload.manifest.createdAt,
-      created_at: archivePayload.manifest.createdAt
+      notes: options?.notes || `System backup (${prep.triggerType})`,
+      createdAt: createdAtIso,
+      created_at: createdAtIso
     };
+  }
+
+  public createBackup(options?: {
+    triggerType?: 'manual' | 'scheduled' | 'pre-update' | 'pre-restore';
+    notes?: string;
+    actorUsername?: string;
+  }) {
+    const prep = this.prepareBackupAssembly(options);
+    const rawDbBuffer = this.createConsistentSqliteSnapshotBuffer();
+    const archivePayload = {
+      format: 'VITRINE_RMM_UNIFIED_BACKUP_V2',
+      manifest: {
+        backupId: prep.backupId,
+        filename: prep.filename,
+        createdAt: new Date().toISOString(),
+        triggerType: prep.triggerType,
+        appVersion: prep.appVersion,
+        gitCommit: prep.gitCommit,
+        dbSchemaVersion: prep.dbSchemaVersion,
+        includesBranding: prep.includesBranding,
+        includesMeshConfig: prep.includesMeshConfig,
+        encrypted: prep.actuallyEncrypted,
+        notes: options?.notes || `Automated ${prep.triggerType} system snapshot`,
+        tableCounts: prep.tableCounts
+      },
+      brandingLogoBase64: prep.brandingLogoBase64,
+      brandingFiles: prep.brandingFiles,
+      meshConfigJson: prep.meshConfigJson,
+      vaultKeyJson: prep.vaultKeyJson,
+      tablesSnapshot: prep.tablesSnapshot,
+      rawDbBase64: rawDbBuffer.toString('base64')
+    };
+
+    const jsonBuffer = Buffer.from(JSON.stringify(archivePayload), 'utf8');
+    const compressed = zlib.gzipSync(jsonBuffer, { level: 6 });
+    const finalDiskBuffer = prep.actuallyEncrypted
+      ? encryptBufferAesGcm(compressed, prep.encryptionPassphrase)
+      : compressed;
+
+    fs.writeFileSync(prep.filePath, finalDiskBuffer, { mode: 0o600 });
+    return this.finalizeBackupRecord(prep, finalDiskBuffer, options);
+  }
+
+  public async createBackupAsync(options?: {
+    triggerType?: 'manual' | 'scheduled' | 'pre-update' | 'pre-restore';
+    notes?: string;
+    actorUsername?: string;
+  }) {
+    const prep = this.prepareBackupAssembly(options);
+    const rawDbBuffer = await this.createConsistentSqliteSnapshotBufferAsync();
+    const archivePayload = {
+      format: 'VITRINE_RMM_UNIFIED_BACKUP_V2',
+      manifest: {
+        backupId: prep.backupId,
+        filename: prep.filename,
+        createdAt: new Date().toISOString(),
+        triggerType: prep.triggerType,
+        appVersion: prep.appVersion,
+        gitCommit: prep.gitCommit,
+        dbSchemaVersion: prep.dbSchemaVersion,
+        includesBranding: prep.includesBranding,
+        includesMeshConfig: prep.includesMeshConfig,
+        encrypted: prep.actuallyEncrypted,
+        notes: options?.notes || `Automated ${prep.triggerType} system snapshot`,
+        tableCounts: prep.tableCounts
+      },
+      brandingLogoBase64: prep.brandingLogoBase64,
+      brandingFiles: prep.brandingFiles,
+      meshConfigJson: prep.meshConfigJson,
+      vaultKeyJson: prep.vaultKeyJson,
+      tablesSnapshot: prep.tablesSnapshot,
+      rawDbBase64: rawDbBuffer.toString('base64')
+    };
+
+    const jsonBuffer = Buffer.from(JSON.stringify(archivePayload), 'utf8');
+    const compressed = (await gzipAsync(jsonBuffer, { level: 6 })) as Buffer;
+    const finalDiskBuffer = prep.actuallyEncrypted
+      ? await encryptBufferAesGcmAsync(compressed, prep.encryptionPassphrase)
+      : compressed;
+
+    await fs.promises.writeFile(prep.filePath, finalDiskBuffer, { mode: 0o600 });
+    return this.finalizeBackupRecord(prep, finalDiskBuffer, options);
   }
 
   public async syncAllToOffsiteVault(forceAll = false): Promise<{
@@ -1237,7 +1337,7 @@ export class BackupService {
       if (!sqliteHeader.startsWith('SQLite format 3')) {
         return {
           success: false,
-          error: 'Backup archive contains an invalid SQLite database image.'
+          error: 'Backup archive contains an invalid database image.'
         };
       }
 
@@ -1261,7 +1361,7 @@ export class BackupService {
           } catch {}
           return {
             success: false,
-            error: `Backup SQLite database failed PRAGMA integrity_check (${integrityResult || 'unknown'}); live database left untouched.`
+            error: `Backup database failed integrity check (${integrityResult || 'unknown'}); live database left untouched.`
           };
         }
       } catch (integErr: any) {
@@ -1270,7 +1370,7 @@ export class BackupService {
         } catch {}
         return {
           success: false,
-          error: `Backup SQLite database failed integrity verification: ${integErr?.message || 'corrupt database'}`
+          error: `Backup database failed integrity verification: ${integErr?.message || 'corrupt database'}`
         };
       }
 
@@ -1431,10 +1531,10 @@ export class BackupService {
       migrationsApplied,
       compatibility: compat,
       message: migrationsApplied
-        ? `Restored ${row.filename} and automatically migrated database schema from v${actualSchemaVersion} to v${APP_SCHEMA_VERSION}.`
+        ? `Restored ${row.filename} and automatically upgraded the database.`
         : resolutionMode === 'compatibility_safe_import'
-        ? `Completed Compatibility-Safe Import of ${row.filename} into Schema v${APP_SCHEMA_VERSION}.`
-        : `Successfully restored ${row.filename} (SQLite Database, LAPS/BitLocker Vault, and Branding Assets).`
+        ? `Completed compatibility import of ${row.filename}.`
+        : `Successfully restored ${row.filename} (database, credential vault, and branding assets).`
     };
   }
 

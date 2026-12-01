@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import net from 'net';
 import fs from 'fs';
 import { db, APP_VERSION } from '../../db/index.js';
-import { encryptVaultSecret } from '../vault/index.js';
+import { encryptVaultSecret, decryptVaultSecret } from '../vault/index.js';
 import { codeSigningService } from '../signing/index.js';
 import { handleAgentCheckInOrWake } from '../offboarding/index.js';
 import { resolveEffectiveDevicePolicy } from '../policy/index.js';
@@ -144,12 +144,32 @@ export function resolvePublicIpForDevice(
   return '';
 }
 
+const otaBinarySha256Cache = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
+
+function getCachedFileSha256(filePath: string): string {
+  const st = fs.statSync(filePath);
+  const cached = otaBinarySha256Cache.get(filePath);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.sha256;
+  }
+  const sha256 = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  otaBinarySha256Cache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, sha256 });
+  return sha256;
+}
+
 export function buildPendingTasksPayload(
   pendingTasks: any[],
   isSigningEnabled: boolean
 ): Array<{ id: string; type: string; task_type: string; payload: Record<string, any>; payload_json: string }> {
   return pendingTasks.map((t) => {
     const payload = safeJsonParse<Record<string, any>>(t.payload_json, {});
+    if (typeof payload.resticPasswordEncrypted === 'string' && payload.resticPasswordEncrypted) {
+      const decryptedPass = decryptVaultSecret(payload.resticPasswordEncrypted);
+      delete payload.resticPasswordEncrypted;
+      if (decryptedPass) {
+        payload.env = { ...(payload.env || {}), VITRINE_PARAM_RESTIC_PASSWORD: decryptedPass };
+      }
+    }
     if (
       !isSigningEnabled &&
       !payload.executionPolicy &&
@@ -240,226 +260,219 @@ export function processAgentCheckin(
   const resolvedMac = String(body.macAddress || hwNet?.primaryMac || '').trim();
   const resolvedVariant = body.agentVariant ? String(body.agentVariant).trim().slice(0, 48) : null;
 
-  db.prepare(`
-    UPDATE devices SET
-      status = CASE WHEN quarantined = 1 THEN 'isolated' ELSE 'online' END,
-      companion_installed = 1,
-      companion_version = COALESCE(?, companion_version),
-      os_version = COALESCE(?, os_version),
-      os_build = COALESCE(NULLIF(?, ''), os_build),
-      ip_address = COALESCE(?, ip_address),
-      public_ip = COALESCE(NULLIF(?, ''), public_ip),
-      mac_address = COALESCE(NULLIF(?, ''), mac_address),
-      serial_number = COALESCE(NULLIF(?, ''), serial_number),
-      manufacturer = COALESCE(NULLIF(?, ''), manufacturer),
-      model = COALESCE(NULLIF(?, ''), model),
-      bios_version = COALESCE(NULLIF(?, ''), bios_version),
-      cpu_model = COALESCE(NULLIF(?, ''), cpu_model),
-      cpu_cores = COALESCE(?, cpu_cores),
-      cpu_usage = COALESCE(?, cpu_usage),
-      ram_used_gb = COALESCE(?, ram_used_gb),
-      ram_total_gb = COALESCE(?, ram_total_gb),
-      disk_free_gb = COALESCE(?, disk_free_gb),
-      disk_total_gb = COALESCE(?, disk_total_gb),
-      edr_status = COALESCE(?, edr_status),
-      bitlocker_status = COALESCE(?, bitlocker_status),
-      bitlocker_key = COALESCE(?, bitlocker_key),
-      logged_in_user = COALESCE(?, logged_in_user),
-      screen_locked = COALESCE(?, screen_locked),
-      at_login_screen = COALESCE(?, at_login_screen),
-      agent_privilege_mode = COALESCE(?, agent_privilege_mode),
-      mdm_compliance_status = COALESCE(NULLIF(?, ''), mdm_compliance_status),
-      mdm_provider = COALESCE(NULLIF(?, ''), mdm_provider),
-      event_log_alerts_json = COALESCE(?, event_log_alerts_json),
-      reboot_required = COALESCE(?, reboot_required),
-      pending_reboot = COALESCE(?, pending_reboot),
-      pending_reboot_reasons_json = COALESCE(?, pending_reboot_reasons_json),
-      os_product_key_encrypted = COALESCE(?, os_product_key_encrypted),
-      smart_details_json = COALESCE(?, smart_details_json),
-      av_products_json = COALESCE(?, av_products_json),
-      oem_drivers_json = COALESCE(?, oem_drivers_json),
-      pending_reboot_since = CASE
-        WHEN ? = 1 THEN COALESCE(pending_reboot_since, CURRENT_TIMESTAMP)
-        WHEN ? = 0 THEN NULL
-        ELSE pending_reboot_since
-      END,
-      uptime_seconds = COALESCE(?, uptime_seconds),
-      agent_transport = ?,
-      ws_connected = ?,
-      agent_binary_variant = COALESCE(NULLIF(?, ''), agent_binary_variant),
-      last_seen = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `).run(
-    body.companionVersion || '3.0.0',
-    body.osVersion ?? null,
-    body.osBuild ?? '',
-    safeCheckinIp,
-    resolvedPublicIp,
-    resolvedMac,
-    resolvedSerial,
-    resolvedManufacturer,
-    resolvedModel,
-    resolvedBiosVer,
-    resolvedCpuModel,
-    resolvedCpuCores,
-    body.cpuUsage != null && Number.isFinite(Number(body.cpuUsage)) ? Number(body.cpuUsage) : null,
-    resolvedRamUsedGb,
-    body.ramTotalGb != null && Number.isFinite(Number(body.ramTotalGb)) ? Number(body.ramTotalGb) : null,
-    resolvedDiskFreeGb,
-    body.diskTotalGb != null && Number.isFinite(Number(body.diskTotalGb)) ? Number(body.diskTotalGb) : null,
-    resolvedEdr,
-    resolvedBitlocker,
-    encryptedRecoveryKey,
-    body.loggedInUser ?? null,
-    typeof body.screenLocked === 'boolean' ? (body.screenLocked ? 1 : 0) : null,
-    typeof body.atLoginScreen === 'boolean' ? (body.atLoginScreen ? 1 : 0) : null,
-    typeof body.isElevated === 'boolean' ? (body.isElevated ? 'admin' : 'standard') : null,
-    typeof body.mdmEnrolled === 'boolean' ? (body.mdmEnrolled ? 'Compliant / Enrolled' : 'Unmanaged') : '',
-    body.mdmProvider ? String(body.mdmProvider).slice(0, 64) : '',
-    Array.isArray(body.eventLogAlerts) ? JSON.stringify(body.eventLogAlerts.slice(-50)) : null,
-    rebootInt,
-    rebootInt,
-    Array.isArray(body.rebootReasons) ? JSON.stringify(body.rebootReasons.slice(0, 20)) : null,
-    body.osProductKey && String(body.osProductKey).trim() ? encryptVaultSecret(String(body.osProductKey).trim()) : null,
-    Array.isArray(body.smartDetails) ? JSON.stringify(body.smartDetails.slice(0, 24)) : null,
-    Array.isArray(body.avProducts) ? JSON.stringify(body.avProducts.slice(0, 20)) : null,
-    Array.isArray(body.oemDrivers) ? JSON.stringify(body.oemDrivers.slice(0, 80)) : null,
-    rebootInt,
-    rebootInt,
-    body.uptimeSeconds != null && Number.isFinite(Number(body.uptimeSeconds)) ? Math.floor(Number(body.uptimeSeconds)) : null,
-    transport,
-    transport === 'wss' ? 1 : 0,
-    resolvedVariant || '',
-    dev.id
-  );
+  let pendingTasks: any[] = [];
+  let unreadChats: any[] = [];
 
-  const parsedNetRx =
-    body.netRxMbps != null && Number.isFinite(Number(body.netRxMbps))
-      ? Number(body.netRxMbps)
-      : body.networkMbps != null && Number.isFinite(Number(body.networkMbps))
-        ? Number(body.networkMbps)
-        : null;
-  const parsedNetTx =
-    body.netTxMbps != null && Number.isFinite(Number(body.netTxMbps)) ? Number(body.netTxMbps) : null;
+  const checkinTx = db.transaction(() => {
+    db.prepare(`
+      UPDATE devices SET
+        status = CASE WHEN quarantined = 1 THEN 'isolated' ELSE 'online' END,
+        companion_installed = 1,
+        companion_version = COALESCE(?, companion_version),
+        os_version = COALESCE(?, os_version),
+        os_build = COALESCE(NULLIF(?, ''), os_build),
+        ip_address = COALESCE(?, ip_address),
+        public_ip = COALESCE(NULLIF(?, ''), public_ip),
+        mac_address = COALESCE(NULLIF(?, ''), mac_address),
+        serial_number = COALESCE(NULLIF(?, ''), serial_number),
+        manufacturer = COALESCE(NULLIF(?, ''), manufacturer),
+        model = COALESCE(NULLIF(?, ''), model),
+        bios_version = COALESCE(NULLIF(?, ''), bios_version),
+        cpu_model = COALESCE(NULLIF(?, ''), cpu_model),
+        cpu_cores = COALESCE(?, cpu_cores),
+        cpu_usage = COALESCE(?, cpu_usage),
+        ram_used_gb = COALESCE(?, ram_used_gb),
+        ram_total_gb = COALESCE(?, ram_total_gb),
+        disk_free_gb = COALESCE(?, disk_free_gb),
+        disk_total_gb = COALESCE(?, disk_total_gb),
+        edr_status = COALESCE(?, edr_status),
+        bitlocker_status = COALESCE(?, bitlocker_status),
+        bitlocker_key = COALESCE(?, bitlocker_key),
+        logged_in_user = COALESCE(?, logged_in_user),
+        screen_locked = COALESCE(?, screen_locked),
+        at_login_screen = COALESCE(?, at_login_screen),
+        agent_privilege_mode = COALESCE(?, agent_privilege_mode),
+        mdm_compliance_status = COALESCE(NULLIF(?, ''), mdm_compliance_status),
+        mdm_provider = COALESCE(NULLIF(?, ''), mdm_provider),
+        event_log_alerts_json = COALESCE(?, event_log_alerts_json),
+        reboot_required = COALESCE(?, reboot_required),
+        pending_reboot = COALESCE(?, pending_reboot),
+        pending_reboot_reasons_json = COALESCE(?, pending_reboot_reasons_json),
+        os_product_key_encrypted = COALESCE(?, os_product_key_encrypted),
+        smart_details_json = COALESCE(?, smart_details_json),
+        av_products_json = COALESCE(?, av_products_json),
+        oem_drivers_json = COALESCE(?, oem_drivers_json),
+        pending_reboot_since = CASE
+          WHEN ? = 1 THEN COALESCE(pending_reboot_since, CURRENT_TIMESTAMP)
+          WHEN ? = 0 THEN NULL
+          ELSE pending_reboot_since
+        END,
+        uptime_seconds = COALESCE(?, uptime_seconds),
+        agent_transport = ?,
+        ws_connected = ?,
+        agent_binary_variant = COALESCE(NULLIF(?, ''), agent_binary_variant),
+        last_seen = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(
+      body.companionVersion || '3.1.0',
+      body.osVersion ?? null,
+      body.osBuild ?? '',
+      safeCheckinIp,
+      resolvedPublicIp,
+      resolvedMac,
+      resolvedSerial,
+      resolvedManufacturer,
+      resolvedModel,
+      resolvedBiosVer,
+      resolvedCpuModel,
+      resolvedCpuCores,
+      body.cpuUsage != null && Number.isFinite(Number(body.cpuUsage)) ? Number(body.cpuUsage) : null,
+      resolvedRamUsedGb,
+      body.ramTotalGb != null && Number.isFinite(Number(body.ramTotalGb)) ? Number(body.ramTotalGb) : null,
+      resolvedDiskFreeGb,
+      body.diskTotalGb != null && Number.isFinite(Number(body.diskTotalGb)) ? Number(body.diskTotalGb) : null,
+      resolvedEdr,
+      resolvedBitlocker,
+      encryptedRecoveryKey,
+      body.loggedInUser ?? null,
+      typeof body.screenLocked === 'boolean' ? (body.screenLocked ? 1 : 0) : null,
+      typeof body.atLoginScreen === 'boolean' ? (body.atLoginScreen ? 1 : 0) : null,
+      typeof body.isElevated === 'boolean' ? (body.isElevated ? 'admin' : 'standard') : null,
+      typeof body.mdmEnrolled === 'boolean' ? (body.mdmEnrolled ? 'Compliant / Enrolled' : 'Unmanaged') : '',
+      body.mdmProvider ? String(body.mdmProvider).slice(0, 64) : '',
+      Array.isArray(body.eventLogAlerts) ? JSON.stringify(body.eventLogAlerts.slice(-50)) : null,
+      rebootInt,
+      rebootInt,
+      Array.isArray(body.rebootReasons) ? JSON.stringify(body.rebootReasons.slice(0, 20)) : null,
+      body.osProductKey && String(body.osProductKey).trim() ? encryptVaultSecret(String(body.osProductKey).trim()) : null,
+      Array.isArray(body.smartDetails) ? JSON.stringify(body.smartDetails.slice(0, 24)) : null,
+      Array.isArray(body.avProducts) ? JSON.stringify(body.avProducts.slice(0, 20)) : null,
+      Array.isArray(body.oemDrivers) ? JSON.stringify(body.oemDrivers.slice(0, 80)) : null,
+      rebootInt,
+      rebootInt,
+      body.uptimeSeconds != null && Number.isFinite(Number(body.uptimeSeconds)) ? Math.floor(Number(body.uptimeSeconds)) : null,
+      transport,
+      transport === 'wss' ? 1 : 0,
+      resolvedVariant || '',
+      dev.id
+    );
 
-  recordDeviceTelemetrySample(dev.id, {
-    cpuUsage: body.cpuUsage != null && Number.isFinite(Number(body.cpuUsage)) ? Number(body.cpuUsage) : null,
-    ramUsedGb: resolvedRamUsedGb,
-    ramTotalGb: body.ramTotalGb != null && Number.isFinite(Number(body.ramTotalGb)) ? Number(body.ramTotalGb) : null,
-    diskFreeGb: resolvedDiskFreeGb,
-    diskTotalGb: body.diskTotalGb != null && Number.isFinite(Number(body.diskTotalGb)) ? Number(body.diskTotalGb) : null,
-    netRxMbps: parsedNetRx,
-    netTxMbps: parsedNetTx,
-    uptimeSeconds:
-      body.uptimeSeconds != null && Number.isFinite(Number(body.uptimeSeconds))
-        ? Math.floor(Number(body.uptimeSeconds))
-        : null,
-    loggedInUser: body.loggedInUser ?? null,
-    hardwareDetails: body.hardwareDetails ?? null
-  });
+    const parsedNetRx =
+      body.netRxMbps != null && Number.isFinite(Number(body.netRxMbps))
+        ? Number(body.netRxMbps)
+        : body.networkMbps != null && Number.isFinite(Number(body.networkMbps))
+          ? Number(body.networkMbps)
+          : null;
+    const parsedNetTx =
+      body.netTxMbps != null && Number.isFinite(Number(body.netTxMbps)) ? Number(body.netTxMbps) : null;
 
-  if (body.gatewayIp || safeCheckinIp || resolvedPublicIp) {
-    const lastNet = db
-      .prepare('SELECT local_ip, gateway_ip, public_ip FROM network_history WHERE device_id = ? ORDER BY connected_at DESC LIMIT 1')
-      .get(dev.id) as { local_ip?: string; gateway_ip?: string; public_ip?: string } | undefined;
-    const curIp = safeCheckinIp || dev.ip_address;
-    const curPub = resolvedPublicIp || reqIp || '';
-    if (
-      !lastNet ||
-      lastNet.local_ip !== curIp ||
-      (body.gatewayIp && lastNet.gateway_ip !== body.gatewayIp) ||
-      (curPub && lastNet.public_ip !== curPub)
-    ) {
-      db.prepare(`
-        INSERT INTO network_history (id, device_id, interface_name, local_ip, gateway_ip, public_ip)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        `nh-${crypto.randomUUID().slice(0, 8)}`,
-        dev.id,
-        body.interfaceName || 'primary',
-        curIp,
-        body.gatewayIp || '',
-        curPub
-      );
+    recordDeviceTelemetrySample(dev.id, {
+      cpuUsage: body.cpuUsage != null && Number.isFinite(Number(body.cpuUsage)) ? Number(body.cpuUsage) : null,
+      ramUsedGb: resolvedRamUsedGb,
+      ramTotalGb: body.ramTotalGb != null && Number.isFinite(Number(body.ramTotalGb)) ? Number(body.ramTotalGb) : null,
+      diskFreeGb: resolvedDiskFreeGb,
+      diskTotalGb: body.diskTotalGb != null && Number.isFinite(Number(body.diskTotalGb)) ? Number(body.diskTotalGb) : null,
+      netRxMbps: parsedNetRx,
+      netTxMbps: parsedNetTx,
+      uptimeSeconds:
+        body.uptimeSeconds != null && Number.isFinite(Number(body.uptimeSeconds))
+          ? Math.floor(Number(body.uptimeSeconds))
+          : null,
+      loggedInUser: body.loggedInUser ?? null,
+      hardwareDetails: body.hardwareDetails ?? null
+    });
+
+    if (body.gatewayIp || safeCheckinIp || resolvedPublicIp) {
+      const lastNet = db
+        .prepare('SELECT local_ip, gateway_ip, public_ip FROM network_history WHERE device_id = ? ORDER BY connected_at DESC LIMIT 1')
+        .get(dev.id) as { local_ip?: string; gateway_ip?: string; public_ip?: string } | undefined;
+      const curIp = safeCheckinIp || dev.ip_address;
+      const curPub = resolvedPublicIp || reqIp || '';
+      if (
+        !lastNet ||
+        lastNet.local_ip !== curIp ||
+        (body.gatewayIp && lastNet.gateway_ip !== body.gatewayIp) ||
+        (curPub && lastNet.public_ip !== curPub)
+      ) {
+        db.prepare(`
+          INSERT INTO network_history (id, device_id, interface_name, local_ip, gateway_ip, public_ip)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(
+          `nh-${crypto.randomUUID().slice(0, 8)}`,
+          dev.id,
+          body.interfaceName || 'primary',
+          curIp,
+          body.gatewayIp || '',
+          curPub
+        );
+      }
     }
-  }
 
-  if (Array.isArray(body.installedSoftware) && body.installedSoftware.length > 0) {
-    const syncTx = db.transaction((items: Array<{ name: string; version: string; publisher?: string; packageManager?: string; uninstallCommand?: string }>) => {
-      for (const sw of items.slice(0, 300)) {
+    if (Array.isArray(body.installedSoftware) && body.installedSoftware.length > 0) {
+      const upsertSw = db.prepare(`
+        INSERT INTO software_inventory (id, device_id, name, version, publisher, package_manager, uninstall_command, install_date)
+        VALUES (?, ?, ?, ?, ?, ?, ?, date('now'))
+        ON CONFLICT(device_id, name COLLATE NOCASE) DO UPDATE SET
+          version = excluded.version,
+          publisher = COALESCE(excluded.publisher, software_inventory.publisher),
+          package_manager = COALESCE(NULLIF(excluded.package_manager, ''), software_inventory.package_manager),
+          uninstall_command = COALESCE(NULLIF(excluded.uninstall_command, ''), software_inventory.uninstall_command)
+      `);
+      for (const sw of body.installedSoftware.slice(0, 300)) {
         if (!sw.name) continue;
         const cleanName = String(sw.name).trim().slice(0, 180);
         if (!cleanName) continue;
-        const existing = db
-          .prepare('SELECT id FROM software_inventory WHERE device_id = ? AND LOWER(name) = LOWER(?) LIMIT 1')
-          .get(dev.id, cleanName) as { id: string } | undefined;
-        if (existing) {
-          db.prepare(`
-            UPDATE software_inventory
-            SET version = ?,
-                publisher = COALESCE(?, publisher),
-                package_manager = COALESCE(NULLIF(?, ''), package_manager),
-                uninstall_command = COALESCE(NULLIF(?, ''), uninstall_command)
-            WHERE id = ?
-          `).run(
-            String(sw.version || 'unknown').slice(0, 80),
-            sw.publisher ? String(sw.publisher).slice(0, 120) : null,
-            sw.packageManager ? String(sw.packageManager).slice(0, 24) : '',
-            sw.uninstallCommand ? String(sw.uninstallCommand).slice(0, 500) : '',
-            existing.id
-          );
-        } else {
-          db.prepare(`
-            INSERT INTO software_inventory (id, device_id, name, version, publisher, package_manager, uninstall_command, install_date)
-            VALUES (?, ?, ?, ?, ?, ?, ?, date('now'))
-          `).run(
-            `sw-${crypto.randomUUID().slice(0, 8)}`,
-            dev.id,
-            cleanName,
-            String(sw.version || 'unknown').slice(0, 80),
-            String(sw.publisher || 'Installed Package').slice(0, 120),
-            String(sw.packageManager || '').slice(0, 24),
-            String(sw.uninstallCommand || '').slice(0, 500)
-          );
-        }
+        const rawUninst = sw.uninstallCommand ? String(sw.uninstallCommand).trim().slice(0, 500) : '';
+        // Strip untrusted HKCU or shell-metacharacter uninstall strings at ingestion (C9)
+        const safeUninst =
+          !rawUninst || /hkcu|\\users\\|[&|;`$><\r\n%]/i.test(rawUninst) ? '' : rawUninst;
+        upsertSw.run(
+          `sw-${crypto.randomUUID().slice(0, 8)}`,
+          dev.id,
+          cleanName,
+          String(sw.version || 'unknown').slice(0, 80),
+          String(sw.publisher || 'Installed Package').slice(0, 120),
+          String(sw.packageManager || '').slice(0, 24),
+          safeUninst
+        );
       }
-    });
-    syncTx(body.installedSoftware);
-  }
+    }
+
+    pendingTasks = db
+      .prepare(`
+        SELECT id, task_type, payload_json, created_at
+        FROM agent_tasks
+        WHERE device_id = ? AND status = 'queued'
+        ORDER BY created_at ASC
+        LIMIT 10
+      `)
+      .all(dev.id) as any[];
+
+    if (pendingTasks.length > 0) {
+      const markDispatched = db.prepare(
+        "UPDATE agent_tasks SET status = 'dispatched', dispatched_at = CURRENT_TIMESTAMP WHERE id = ?"
+      );
+      for (const t of pendingTasks) {
+        markDispatched.run(t.id);
+      }
+    }
+
+    unreadChats = db
+      .prepare(`
+        SELECT id, sender, message, created_at
+        FROM chat_messages
+        WHERE device_id = ? AND sender_role = 'technician' AND read_status = 0
+        ORDER BY created_at ASC
+        LIMIT 10
+      `)
+      .all(dev.id) as any[];
+    if (unreadChats.length > 0) {
+      db.prepare("UPDATE chat_messages SET read_status = 1 WHERE device_id = ? AND sender_role = 'technician'").run(dev.id);
+    }
+  });
+  checkinTx();
 
   const lifecycle = handleAgentCheckInOrWake(dev.id, 'wake_checkin');
-
-  const pendingTasks = db
-    .prepare(`
-      SELECT id, task_type, payload_json, created_at
-      FROM agent_tasks
-      WHERE device_id = ? AND status = 'queued'
-      ORDER BY created_at ASC
-      LIMIT 10
-    `)
-    .all(dev.id) as any[];
-
-  if (pendingTasks.length > 0) {
-    const markDispatched = db.prepare(
-      "UPDATE agent_tasks SET status = 'dispatched', dispatched_at = CURRENT_TIMESTAMP WHERE id = ?"
-    );
-    for (const t of pendingTasks) {
-      markDispatched.run(t.id);
-    }
-  }
-
-  const unreadChats = db
-    .prepare(`
-      SELECT id, sender, message, created_at
-      FROM chat_messages
-      WHERE device_id = ? AND sender_role = 'technician' AND read_status = 0
-      ORDER BY created_at ASC
-      LIMIT 10
-    `)
-    .all(dev.id) as any[];
-  if (unreadChats.length > 0) {
-    db.prepare("UPDATE chat_messages SET read_status = 1 WHERE device_id = ? AND sender_role = 'technician'").run(dev.id);
-  }
 
   let trayConfig: Record<string, unknown> | null = null;
   try {
@@ -498,7 +511,7 @@ export function processAgentCheckin(
       const resolvedTpl = codeSigningService.getSignedOrRawTemplatePath(tplName);
       if (resolvedTpl && fs.existsSync(resolvedTpl.path)) {
         try {
-          const sha256 = crypto.createHash('sha256').update(fs.readFileSync(resolvedTpl.path)).digest('hex');
+          const sha256 = getCachedFileSha256(resolvedTpl.path);
           otaUpdate = {
             available: true,
             targetVersion: APP_VERSION,

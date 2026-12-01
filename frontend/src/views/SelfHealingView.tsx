@@ -113,10 +113,10 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
         <div>
           <h2 style={{ fontFamily: 'var(--font-heading)', fontSize: '1.5rem', fontWeight: 700 }}>
-            Condition Monitoring &amp; Auto-Remediation (Self-Healing)
+            Self-Healing &amp; Automation Rules
           </h2>
           <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-            Event-driven watchdog engine evaluating stopped services, low storage, or high load with automatic script triggers and circuit-breaker flap protection
+            Automated monitoring rules for stopped services, low disk space, and high load with repeat-trigger cooldown protection
           </span>
         </div>
         {canMutate && (
@@ -125,7 +125,7 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
               <RefreshCw size={15} /> {evaluating ? 'Evaluating Fleet...' : 'Evaluate Fleet Now'}
             </button>
             <button className="btn-glass btn-primary" onClick={() => setShowCreateModal(true)}>
-              <Plus size={15} /> New Watchdog Monitor
+              <Plus size={15} /> New Monitor Rule
             </button>
           </div>
         )}
@@ -148,33 +148,33 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
 
       <div className="metrics-grid">
         <div className="glass-card">
-          <div className="metric-title">ACTIVE WATCHDOG MONITORS</div>
+          <div className="metric-title">ACTIVE MONITORS</div>
           <div className="metric-value" style={{ color: 'var(--primary)' }}>
             {monitors.filter((m) => m.enabled).length} / {monitors.length}
           </div>
-          <div className="metric-subtext">Evaluating telemetry stream in real-time</div>
+          <div className="metric-subtext">Evaluating fleet health continuously</div>
         </div>
 
         <div className="glass-card">
           <div className="metric-title">RECORDED REMEDIATIONS</div>
           <div className="metric-value" style={{ color: '#34d399' }}>{logs.length}</div>
-          <div className="metric-subtext">Issues resolved with zero technician tickets</div>
+          <div className="metric-subtext">Issues resolved automatically</div>
         </div>
 
         <div className="glass-card">
-          <div className="metric-title">WATCHDOG COOLDOWN SAFETY</div>
+          <div className="metric-title">MINIMUM COOLDOWN</div>
           <div className="metric-value">{minCooldownMin}m</div>
-          <div className="metric-subtext">Minimum monitor cooldown window</div>
+          <div className="metric-subtext">Cooldown between automated runs</div>
         </div>
 
         <div className="glass-card">
-          <div className="metric-title">CIRCUIT BREAKER TRIP RATE</div>
+          <div className="metric-title">COOLDOWN TRIGGER LIMIT</div>
           <div className="metric-value" style={{ color: '#a855f7' }}>{maxHourlyRuns}/hr</div>
-          <div className="metric-subtext">Policy max hourly runs before PSA ticket trigger</div>
+          <div className="metric-subtext">Hourly limit before escalating to support ticket</div>
         </div>
       </div>
 
-      {/* Circuit Breaker & Safeguard Banner */}
+      {/* Safeguard Banner */}
       <div
         className="glass-card"
         style={{
@@ -188,11 +188,11 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
           <Zap size={20} color="#a855f7" />
           <h3 style={{ fontSize: '1.1rem', fontWeight: 600, margin: 0 }}>
-            Policy-Governed Self-Healing Safeguards &amp; Flap Protection
+            Policy-Governed Automation Safeguards
           </h3>
         </div>
         <p style={{ fontSize: '0.82rem', color: 'var(--text-dim)', margin: 0, lineHeight: 1.5 }}>
-          To prevent infinite retry storms or resource exhaustion on failing endpoints, Vitrine enforces circuit-breaker trip thresholds configured per Policy tier. If an automated runbook fails or triggers more than the allowable hourly limit, the monitor automatically dispatches an urgent incident to the connected PSA and suppresses further execution.
+          To prevent infinite retry loops or resource exhaustion on failing endpoints, Vitrine enforces repeat-trigger cooldown limits configured per Policy tier. If an automated remediation fails or triggers more than the hourly limit, an incident ticket is created and further execution is paused.
         </p>
         <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap', fontSize: '0.78rem', color: 'var(--text-main)', paddingTop: '0.35rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
@@ -290,7 +290,7 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
             <tbody>
               {logs.map((log) => (
                 <tr key={log.id}>
-                  <td style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>{log.executed_at}</td>
+                  <td style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>{log.executed_at ? new Date(log.executed_at).toLocaleString() : 'Unknown'}</td>
                   <td><strong>{log.monitor_name}</strong></td>
                   <td><code>{log.hostname}</code></td>
                   <td>

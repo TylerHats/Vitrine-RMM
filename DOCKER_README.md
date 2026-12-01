@@ -1,4 +1,4 @@
-# Vitrine RMM — Official Multi-Arch Docker Image (`v3.0.0`)
+# Vitrine RMM — Official Multi-Arch Docker Image (`v3.1.0`)
 
 Vitrine RMM is a modern, glassmorphic, self-hosted Remote Monitoring and Management (RMM) platform built for zero-trust MSP governance, native **WSS (`/ws/agent` & `/ws/media`) Remote Control & Ghost Sessions** with server-side `ffmpeg` WebM recording, OpenID Connect (`OIDC` + `S256 PKCE`) SSO, native 6-section UCRT Windows PE, C++17 POSIX Linux (`.deb`/`.rpm`/`.sh`), and macOS Universal (`.pkg`) agents — with **zero MeshCentral dependency**.
 
@@ -6,7 +6,7 @@ Vitrine RMM is a modern, glassmorphic, self-hosted Remote Monitoring and Managem
 
 ## 🏗️ Supported Architectures (`linux/amd64` & `linux/arm64`)
 
-Both `tylerhats/vitrine-rmm:latest` and `tylerhats/vitrine-rmm:3.0.0` are published as **multi-architecture OCI manifests** supporting:
+Both `tylerhats/vitrine-rmm:latest` and `tylerhats/vitrine-rmm:3.1.0` are published as **multi-architecture OCI manifests** supporting:
 *   **`linux/amd64`** — Intel / AMD `x86_64` bare-metal servers, Proxmox VMs, and cloud instances.
 *   **`linux/arm64`** — ARM64 servers, AWS Graviton, Oracle Ampere, Apple Silicon Docker hosts, and Raspberry Pi 5 appliances.
 
@@ -72,7 +72,7 @@ docker compose up -d
 ```
 
 ### Optional Legacy MeshCentral 2 Migration Profile (`--profile full-stack`)
-Vitrine RMM `v3.0.0` runs **100% natively without MeshCentral 2**. If you are migrating an existing fleet via the built-in **Agent Migration Hub** or want an isolated co-located MeshCentral container, launch the optional `full-stack` profile:
+Vitrine RMM `v3.1.0` runs **100% natively without MeshCentral 2**. If you are migrating an existing fleet via the built-in **Agent Migration Hub** or want an isolated co-located MeshCentral container, launch the optional `full-stack` profile:
 ```bash
 MESHCENTRAL_HOSTNAME=mesh.example.com docker compose --profile full-stack up -d
 ```
@@ -89,8 +89,8 @@ Open `http://localhost:8080` in your browser:
 
 ## 🏷️ Image Tags & Updating
 
-*   `tylerhats/vitrine-rmm:latest` — Latest stable multi-arch production release (`v3.0.0`, `linux/amd64` + `linux/arm64`).
-*   `tylerhats/vitrine-rmm:3.0.0` — Pinned version tag for reproducible deployments (`linux/amd64` + `linux/arm64`).
+*   `tylerhats/vitrine-rmm:latest` — Latest stable multi-arch production release (`v3.1.0`, `linux/amd64` + `linux/arm64`).
+*   `tylerhats/vitrine-rmm:3.1.0` — Pinned version tag for reproducible deployments (`linux/amd64` + `linux/arm64`).
 
 Because containers are immutable, Vitrine RMM detects `VITRINE_DOCKER=true` in **Settings -> Updates & System Backups** and surfaces update availability alongside exact upgrade commands:
 
@@ -107,7 +107,7 @@ docker compose up -d
 | :--- | :--- | :--- |
 | `PORT` | `8080` | HTTP/WebSocket listen port for Fastify control plane (`/api/*`, `/ws/agent`, `/ws/media/:sessionId`, `/ws/terminal`, `/ws/telemetry`, `/ws/proxy-selftest`, `/ws/amt-kvm/:deviceId`, `/ws/amt-sol/:deviceId`). |
 | `HOST` | `0.0.0.0` | Network bind address inside the container. |
-| `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (`v19`), vault key, backups, WebM recordings, packages, signed agents, and macOS cache. |
+| `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (`v20`), vault key, backups, WebM recordings, packages, signed agents, and macOS cache. |
 | `BRANDING_DIR` | `/app/branding` | Persistent storage for custom white-label logos (`logo.png` seeded on first boot if empty). |
 | `NODE_ENV` | `production` | Runtime mode (`production` disables cross-port dev CORS and enforces production OIDC HTTPS checks). |
 | `VITRINE_DOCKER` | `true` | Enables container-mode detection in System Updates (prevents in-place git self-pull inside immutable images). |
@@ -135,7 +135,7 @@ docker compose up -d
 ## 📁 Persistent Volumes & Disaster Recovery (`/app/data` & `/app/branding`)
 
 *   `/app/data` (`chmod 700` inside container):
-    *   `vitrine.db`: SQLite WAL database (Schema `v19`) with HMAC-SHA256 hash-chained audit logs.
+    *   `vitrine.db`: SQLite WAL database (Schema `v20`) with HMAC-SHA256 hash-chained audit logs.
     *   `.vault-key.json`: Auto-generated instance master secret & KDF salt (`0600` permissions, unless overridden by `VITRINE_MASTER_KEY` / `LAPS_MASTER_SECRET`).
     *   `backups/`: Scheduled, manual, and pre-upgrade AES-256-GCM `.vrmm-backup.gz` (`VRMMENC1`) archives.
     *   `recordings/`: Server-side `ffmpeg` VP8 `.webm` remote & Ghost session recordings with SHA-256 verification.

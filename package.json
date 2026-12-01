@@ -1,6 +1,6 @@
 {
   "name": "vitrine-rmm",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Modern, glassmorphic self-hosted RMM with native WSS agents, optional MeshCentral 2 bridge, Ghost Sessions, Intel AMT & PSA integrations.",
   "private": true,
   "engines": {

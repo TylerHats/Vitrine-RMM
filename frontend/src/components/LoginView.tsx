@@ -27,21 +27,21 @@ import { isSuperAdmin as checkIsSuperAdmin } from '../utils/permissions.js';
 import { sanitizeSafeUrl } from '../utils/urlSafety.js';
 
 const SSO_ERROR_MESSAGES: Record<string, string> = {
-  access_denied: 'Single Sign-On authorization was cancelled or denied by the identity provider.',
-  invalid_request: 'Invalid Single Sign-On request parameters.',
-  unauthorized_client: 'OIDC client is not authorized for this grant type.',
-  invalid_state: 'Single Sign-On session state mismatch or expired. Please try signing in again.',
-  missing_code: 'Identity provider callback did not include an authorization code.',
-  oidc_disabled: 'OpenID Connect SSO is currently disabled by your administrator.',
-  oidc_not_configured: 'OpenID Connect SSO is not yet configured on this server.',
-  token_exchange_failed: 'Failed to exchange authorization code with the OIDC identity provider.',
-  invalid_id_token: 'Identity provider returned an invalid or untrusted ID token.',
-  email_unverified: 'Your SSO provider did not assert a verified email address.',
-  user_not_provisioned: 'No matching Vitrine user account is provisioned for your SSO identity.',
+  access_denied: 'Single sign-on was cancelled or denied by your identity provider.',
+  invalid_request: 'Invalid single sign-on request. Please try again.',
+  unauthorized_client: 'Single sign-on is not authorized for this application. Contact your administrator.',
+  invalid_state: 'Your sign-in session expired or did not match. Please try signing in again.',
+  missing_code: 'Your identity provider did not return a valid sign-in response.',
+  oidc_disabled: 'Single sign-on is currently disabled by your administrator.',
+  oidc_not_configured: 'Single sign-on is not yet configured on this server.',
+  token_exchange_failed: 'Unable to complete sign-in with your identity provider. Please try again.',
+  invalid_id_token: 'Your identity provider returned an unrecognized sign-in response.',
+  email_unverified: 'Your identity provider did not provide a verified email address.',
+  user_not_provisioned: 'No matching user account exists for your identity. Contact your administrator.',
   user_disabled: 'Your user account has been disabled. Contact your administrator.',
-  server_error: 'The OIDC identity provider encountered an internal error.',
-  temporarily_unavailable: 'The OIDC identity provider is temporarily unavailable.',
-  sso_failed: 'Single Sign-On authentication failed. Please try again or use local credentials.'
+  server_error: 'Your identity provider encountered an error. Please try again shortly.',
+  temporarily_unavailable: 'Your identity provider is temporarily unavailable.',
+  sso_failed: 'Single sign-on failed. Please try again or use your local username and password.'
 };
 
 interface LoginViewProps {
@@ -354,7 +354,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           </h2>
           {loadingPendingMfa ? (
             <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-              Loading TOTP MFA setup for {pendingMfaUser.username}...
+              Loading two-factor authentication setup for {pendingMfaUser.username}...
             </p>
           ) : (
             <>
@@ -402,10 +402,10 @@ export const LoginView: React.FC<LoginViewProps> = ({
             <ShieldCheck size={28} color="var(--accent-success)" />
             <div>
               <h2 style={{ fontSize: '1.35rem', fontWeight: 700 }}>
-                Enroll Step-Up MFA &amp; Save Recovery Codes
+                Set Up Two-Factor Authentication
               </h2>
               <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-                Required to decrypt LAPS local admin passwords, BitLocker keys, and Break-Glass exports.
+                Required to view protected local admin credentials, BitLocker recovery keys, and system backups.
               </p>
             </div>
           </div>
@@ -420,7 +420,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             }}
           >
             <div style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--primary)', marginBottom: '0.5rem' }}>
-              1. Scan QR Code or Add Base32 Secret to Authenticator App (1Password, Bitwarden, Authy, Google/Microsoft Authenticator)
+              Scan QR Code or Enter Setup Key in Your Authenticator App (1Password, Bitwarden, Authy, Google or Microsoft Authenticator)
             </div>
             {provisionedMfa.otpAuthUri && (
               <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '0.75rem' }}>
@@ -439,7 +439,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                         ? `data:image/svg+xml;utf8,${encodeURIComponent(provisionedMfa.qrSvg)}`
                         : getLocalQrSvgUrl(provisionedMfa.otpAuthUri)
                     }
-                    alt="TOTP MFA Enrollment QR Code"
+                    alt="Two-Factor Authenticator QR Code"
                     style={{ width: 168, height: 168, display: 'block' }}
                   />
                 </div>
@@ -483,7 +483,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
               <>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
                   <span style={{ fontSize: '0.76rem', fontWeight: 600, color: 'var(--accent-warning)' }}>
-                    2. One-Time Emergency Recovery Codes (8 Single-Use Backup Codes)
+                    Save Emergency Recovery Codes (8 Single-Use Codes)
                   </span>
                   <div style={{ display: 'flex', gap: '0.4rem' }}>
                     <button
@@ -538,12 +538,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
             ) : (
               <div>
                 <div style={{ fontSize: '0.76rem', fontWeight: 600, color: 'var(--accent-warning)', marginBottom: '0.3rem' }}>
-                  2. Single-Use Emergency Recovery Codes
+                  Emergency Recovery Codes
                 </div>
                 <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: 0 }}>
                   {provisionedMfa.remainingRecoveryCodes ?? 8} single-use emergency recovery codes are active for{' '}
                   <strong>{provisionedMfa.user.username}</strong>. Once setup completes, you can regenerate recovery codes
-                  anytime in <strong>Settings → Security &amp; MFA</strong>.
+                  anytime in <strong>Settings → Security</strong>.
                 </p>
               </div>
             )}
@@ -569,7 +569,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   marginBottom: '0.45rem'
                 }}
               >
-                3. Enter Current 6-Digit Authenticator Code to Continue
+                Enter Verification Code to Continue
               </label>
               <input
                 id="initial-totp-code-input"
@@ -594,7 +594,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 }}
               />
               <p style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '0.45rem', marginBottom: 0 }}>
-                Confirm your authenticator app is synced by entering the current 6-digit TOTP code.
+                Confirm your authenticator app is synced by entering the 6-digit code from your authenticator app.
               </p>
             </div>
 
@@ -884,7 +884,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 ? 'Creating Administrator Account...'
                 : 'Signing In...'
               : isFirstSetup
-                ? 'Initialize Super Admin & Vault'
+                ? 'Create Administrator Account'
                 : 'Sign In'}
           </button>
 
@@ -936,7 +936,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
               onClick={onOpenQuickSupport}
             >
               <LifeBuoy size={14} />
-              <span>Need On-Demand Client Support? Open QuickSupport Portal</span>
+              <span>Need Remote Support? Launch QuickSupport</span>
             </button>
           </div>
         )}

@@ -135,16 +135,24 @@ export function ingestScriptCustomFieldsFromOutput(
     const updated = upsertDeviceCustomFieldValue(deviceId, targetKey, output.trim());
     if (updated) updates.push({ ...updated, source: 'raw' });
   } else if (mode === 'regex' && targetKey && pattern) {
-    try {
-      const re = new RegExp(pattern, 'm');
-      const m = output.match(re);
-      if (m) {
-        const extracted = m[1] !== undefined ? m[1] : m[0];
-        const updated = upsertDeviceCustomFieldValue(deviceId, targetKey, extracted);
-        if (updated) updates.push({ ...updated, source: 'regex' });
+    // ReDoS protection: bound pattern complexity and target slice length
+    const looksUnsafeReDos =
+      pattern.length > 200 ||
+      /\((?:[^()\\]|\\.)*[+*?][^)]*\)\s*[+*{]/.test(pattern) ||
+      /([+*?])\s*\1/.test(pattern) ||
+      /(\[[^\]]+\])\s*[+*]\s*\1/.test(pattern);
+    if (!looksUnsafeReDos) {
+      try {
+        const re = new RegExp(pattern, 'm');
+        const m = output.slice(0, 65_536).match(re);
+        if (m) {
+          const extracted = m[1] !== undefined ? m[1] : m[0];
+          const updated = upsertDeviceCustomFieldValue(deviceId, targetKey, extracted);
+          if (updated) updates.push({ ...updated, source: 'regex' });
+        }
+      } catch {
+        // Ignore invalid user regex without breaking execution
       }
-    } catch {
-      // Ignore invalid user regex without breaking execution
     }
   } else if (mode === 'json') {
     const trimmedOutput = output.trim();

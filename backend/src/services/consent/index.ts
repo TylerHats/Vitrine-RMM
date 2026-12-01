@@ -1,0 +1,443 @@
+import crypto from 'crypto';
+import { db } from '../../db/index.js';
+import { resolveEffectiveDevicePolicy } from '../policy/index.js';
+
+export type ConsentSessionMode = 'screen' | 'ghost';
+
+export interface ConsentPolicyEvaluation {
+  required: boolean;
+  skippedReason?:
+    | 'ghost_session_exempt'
+    | 'policy_disabled'
+    | 'device_role_exempt'
+    | 'login_screen_or_locked';
+  matchedRole?: string;
+  timeoutSec: number;
+  timeoutAction: 'allow' | 'deny';
+  skipWhenLocked: boolean;
+  skipRoles: string[];
+  policyId: string;
+  policyName: string;
+}
+
+export type ConsentRequestStatus = 'pending' | 'approved' | 'denied' | 'timed_out' | 'auto_skipped';
+
+let consentPromptSender: ((deviceId: string, payload: Record<string, any>) => boolean) | null = null;
+const consumedConsentIds = new Map<string, number>();
+
+export function registerConsentPromptSender(
+  fn: (deviceId: string, payload: Record<string, any>) => boolean
+): void {
+  consentPromptSender = fn;
+}
+
+function isLoginOrLockedUser(loggedInUser?: string | null, hardwareDetailsJson?: string | null): boolean {
+  if (hardwareDetailsJson) {
+    try {
+      const hw = JSON.parse(hardwareDetailsJson);
+      if (
+        hw &&
+        (hw.session_locked === true ||
+          hw.screen_locked === true ||
+          hw.desktop_state === 'locked' ||
+          hw.desktop_state === 'login')
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed hardware json
+    }
+  }
+  const cleanUser = String(loggedInUser || '').trim();
+  if (!cleanUser) return true;
+  return /^(none|n\/a|unknown|locked|loginwindow|_windowserver|gdm|lightdm|sddm|system|nt authority\\system)$/i.test(
+    cleanUser
+  );
+}
+
+function doesDeviceRoleMatchSkipList(deviceRole: string, skipRoles: string[]): boolean {
+  const normRole = String(deviceRole || '').trim().toLowerCase();
+  if (!normRole || !Array.isArray(skipRoles) || skipRoles.length === 0) return false;
+  for (const entry of skipRoles) {
+    const normEntry = String(entry || '').trim().toLowerCase();
+    if (!normEntry) continue;
+    if (normRole === normEntry) return true;
+    if (normEntry === 'server' && (normRole.includes('server') || normRole.includes('domain controller'))) {
+      return true;
+    }
+    if (
+      normEntry === 'domain controller' &&
+      (normRole.includes('domain controller') || normRole === 'dc')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveDeviceRemoteConsentPolicy(
+  deviceId: string,
+  mode: ConsentSessionMode = 'screen'
+): ConsentPolicyEvaluation {
+  const dev = db
+    .prepare('SELECT id, device_role, logged_in_user, hardware_details_json FROM devices WHERE id = ?')
+    .get(deviceId) as
+    | {
+        id: string;
+        device_role?: string | null;
+        logged_in_user?: string | null;
+        hardware_details_json?: string | null;
+      }
+    | undefined;
+
+  if (!dev) {
+    throw new Error('Device not found.');
+  }
+
+  const policy = resolveEffectiveDevicePolicy(deviceId);
+  const timeoutSec = Math.max(5, Math.min(300, Number(policy.consentTimeoutSec) || 30));
+  const timeoutAction: 'allow' | 'deny' = policy.consentTimeoutAction === 'allow' ? 'allow' : 'deny';
+  const skipWhenLocked = policy.consentSkipWhenLocked !== false;
+  const skipRoles = Array.isArray(policy.consentSkipRoles)
+    ? policy.consentSkipRoles
+    : ['Server', 'Domain Controller'];
+
+  const base = {
+    timeoutSec,
+    timeoutAction,
+    skipWhenLocked,
+    skipRoles,
+    policyId: policy.id,
+    policyName: policy.name
+  };
+
+  if (mode === 'ghost') {
+    return { ...base, required: false, skippedReason: 'ghost_session_exempt' };
+  }
+
+  if (!policy.requireRemoteConsent) {
+    return { ...base, required: false, skippedReason: 'policy_disabled' };
+  }
+
+  const role = String(dev.device_role || '').trim();
+  if (doesDeviceRoleMatchSkipList(role, skipRoles)) {
+    return { ...base, required: false, skippedReason: 'device_role_exempt', matchedRole: role };
+  }
+
+  if (skipWhenLocked && isLoginOrLockedUser(dev.logged_in_user, dev.hardware_details_json)) {
+    return { ...base, required: false, skippedReason: 'login_screen_or_locked' };
+  }
+
+  return { ...base, required: true };
+}
+
+export function createRemoteConsentRequest(params: {
+  deviceId: string;
+  requestedBy: string;
+  mode?: ConsentSessionMode;
+  reason?: string;
+}): {
+  required: boolean;
+  approved: boolean;
+  requestId: string | null;
+  status: ConsentRequestStatus;
+  skippedReason?: string;
+  timeoutSec: number;
+  timeoutAction: 'allow' | 'deny';
+  skipWhenLocked: boolean;
+  skipRoles: string[];
+  expiresAt?: string;
+  deliveredViaWss?: boolean;
+} {
+  const mode: ConsentSessionMode = params.mode === 'ghost' ? 'ghost' : 'screen';
+  const evaluation = resolveDeviceRemoteConsentPolicy(params.deviceId, mode);
+
+  if (!evaluation.required) {
+    try {
+      db.prepare(
+        `INSERT INTO audit_logs (id, username, device_id, action, details)
+         VALUES (?, ?, ?, 'Remote Consent Skipped', ?)`
+      ).run(
+        `aud-cns-${crypto.randomUUID().slice(0, 8)}`,
+        params.requestedBy,
+        params.deviceId,
+        `Consent prompt bypassed (${evaluation.skippedReason}) per policy '${evaluation.policyName}'.`
+      );
+    } catch {}
+
+    return {
+      required: false,
+      approved: true,
+      requestId: null,
+      status: 'auto_skipped',
+      skippedReason: evaluation.skippedReason,
+      timeoutSec: evaluation.timeoutSec,
+      timeoutAction: evaluation.timeoutAction,
+      skipWhenLocked: evaluation.skipWhenLocked,
+      skipRoles: evaluation.skipRoles
+    };
+  }
+
+  const requestId = `cns-${crypto.randomUUID().slice(0, 12)}`;
+  const now = Date.now();
+  const expiresAt = new Date(now + evaluation.timeoutSec * 1000).toISOString();
+  const reason = String(params.reason || '').trim().slice(0, 300);
+
+  const settings = (db.prepare('SELECT brand_name FROM settings WHERE id = 1').get() || {}) as {
+    brand_name?: string;
+  };
+  const brandName = String(settings.brand_name || 'Vitrine RMM').trim() || 'Vitrine RMM';
+
+  db.prepare(
+    `INSERT INTO remote_consent_requests
+     (id, device_id, requested_by, session_mode, status, reason, timeout_sec, timeout_action, expires_at)
+     VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)`
+  ).run(
+    requestId,
+    params.deviceId,
+    params.requestedBy,
+    mode,
+    reason,
+    evaluation.timeoutSec,
+    evaluation.timeoutAction,
+    expiresAt
+  );
+
+  const promptPayload = {
+    type: 'remote_consent_prompt',
+    requestId,
+    deviceId: params.deviceId,
+    technician: params.requestedBy,
+    brandName,
+    mode,
+    reason,
+    timeoutSec: evaluation.timeoutSec,
+    timeoutAction: evaluation.timeoutAction,
+    skipWhenLocked: evaluation.skipWhenLocked
+  };
+
+  const deliveredViaWss = consentPromptSender ? consentPromptSender(params.deviceId, promptPayload) : false;
+
+  if (!deliveredViaWss) {
+    // Queue task fallback so HTTP check-in agents also receive the prompt
+    db.prepare(
+      `INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status, created_by)
+       VALUES (?, ?, 'remote_consent_prompt', ?, 'queued', ?)`
+    ).run(`tsk-${crypto.randomUUID().slice(0, 10)}`, params.deviceId, JSON.stringify(promptPayload), params.requestedBy);
+  }
+
+  db.prepare(
+    `INSERT INTO audit_logs (id, username, device_id, action, details)
+     VALUES (?, ?, ?, 'Remote Consent Requested', ?)`
+  ).run(
+    `aud-cns-${crypto.randomUUID().slice(0, 8)}`,
+    params.requestedBy,
+    params.deviceId,
+    `Sent interactive consent request ${requestId} (${evaluation.timeoutSec}s timeout, on timeout: ${evaluation.timeoutAction}).`
+  );
+
+  return {
+    required: true,
+    approved: false,
+    requestId,
+    status: 'pending',
+    timeoutSec: evaluation.timeoutSec,
+    timeoutAction: evaluation.timeoutAction,
+    skipWhenLocked: evaluation.skipWhenLocked,
+    skipRoles: evaluation.skipRoles,
+    expiresAt,
+    deliveredViaWss
+  };
+}
+
+export function getRemoteConsentRequestStatus(deviceId: string, requestId: string): {
+  requestId: string;
+  deviceId: string;
+  status: ConsentRequestStatus;
+  approved: boolean;
+  respondedBy: string | null;
+  respondedAt: string | null;
+  remainingSec: number;
+  timeoutSec: number;
+  timeoutAction: 'allow' | 'deny';
+  expiresAt: string;
+  reason: string;
+} | null {
+  let row = db
+    .prepare('SELECT * FROM remote_consent_requests WHERE id = ? AND device_id = ?')
+    .get(requestId, deviceId) as any;
+  if (!row) return null;
+
+  const expMs = new Date(row.expires_at).getTime();
+  const nowMs = Date.now();
+
+  if (row.status === 'pending' && Number.isFinite(expMs) && expMs <= nowMs) {
+    const resolvedStatus: ConsentRequestStatus = row.timeout_action === 'allow' ? 'approved' : 'timed_out';
+    const respondedAtIso = new Date(nowMs).toISOString();
+    const res = db
+      .prepare(
+        `UPDATE remote_consent_requests
+         SET status = ?, responded_at = ?, responded_by = ?
+         WHERE id = ? AND status = 'pending'`
+      )
+      .run(resolvedStatus, respondedAtIso, 'Consent Timeout Policy', requestId);
+
+    if (res.changes > 0) {
+      db.prepare(
+        `INSERT INTO audit_logs (id, username, device_id, action, details)
+         VALUES (?, 'system', ?, 'Remote Consent Timed Out', ?)`
+      ).run(
+        `aud-cns-${crypto.randomUUID().slice(0, 8)}`,
+        deviceId,
+        `Consent request ${requestId} expired after ${row.timeout_sec}s; resolved to '${resolvedStatus}'.`
+      );
+    }
+
+    row = db.prepare('SELECT * FROM remote_consent_requests WHERE id = ?').get(requestId) as any;
+  }
+
+  const remainingSec =
+    row.status === 'pending' && Number.isFinite(expMs)
+      ? Math.max(0, Math.ceil((expMs - nowMs) / 1000))
+      : 0;
+
+  return {
+    requestId: row.id,
+    deviceId: row.device_id,
+    status: row.status,
+    approved: row.status === 'approved' || row.status === 'auto_skipped',
+    respondedBy: row.responded_by || null,
+    respondedAt: row.responded_at || null,
+    remainingSec,
+    timeoutSec: Number(row.timeout_sec || 30),
+    timeoutAction: row.timeout_action === 'allow' ? 'allow' : 'deny',
+    expiresAt: row.expires_at,
+    reason: row.reason || ''
+  };
+}
+
+export function recordAgentConsentResponse(
+  deviceId: string,
+  requestId: string,
+  decision: string,
+  respondedBy?: string | null
+): {
+  updated: boolean;
+  status: ConsentRequestStatus | 'not_found';
+  approved: boolean;
+} {
+  const cleanId = String(requestId || '').trim();
+  if (!cleanId) return { updated: false, status: 'not_found', approved: false };
+
+  const current = getRemoteConsentRequestStatus(deviceId, cleanId);
+  if (!current) return { updated: false, status: 'not_found', approved: false };
+  if (current.status !== 'pending') {
+    return { updated: false, status: current.status, approved: current.approved };
+  }
+
+  const normDecision = String(decision || '').trim().toLowerCase();
+  let finalStatus: ConsentRequestStatus = 'denied';
+
+  if (normDecision === 'allow' || normDecision === 'approved' || normDecision === 'yes') {
+    finalStatus = 'approved';
+  } else if (normDecision === 'locked_skip' || normDecision === 'login_screen') {
+    let skipWhenLocked = true;
+    try {
+      skipWhenLocked = resolveEffectiveDevicePolicy(deviceId).consentSkipWhenLocked !== false;
+    } catch {}
+    finalStatus = skipWhenLocked ? 'auto_skipped' : 'denied';
+  } else {
+    finalStatus = 'denied';
+  }
+
+  const actorLabel = String(respondedBy || 'Endpoint User').trim().slice(0, 100) || 'Endpoint User';
+  const nowIso = new Date().toISOString();
+
+  const res = db
+    .prepare(
+      `UPDATE remote_consent_requests
+       SET status = ?, responded_at = ?, responded_by = ?
+       WHERE id = ? AND device_id = ? AND status = 'pending'`
+    )
+    .run(finalStatus, nowIso, actorLabel, cleanId, deviceId);
+
+  if (res.changes > 0) {
+    db.prepare(
+      `INSERT INTO audit_logs (id, username, device_id, action, details)
+       VALUES (?, ?, ?, 'Remote Consent Decision', ?)`
+    ).run(
+      `aud-cns-${crypto.randomUUID().slice(0, 8)}`,
+      actorLabel,
+      deviceId,
+      `Endpoint responded '${finalStatus}' for consent request ${cleanId}.`
+    );
+  }
+
+  return {
+    updated: res.changes > 0,
+    status: finalStatus,
+    approved: finalStatus === 'approved' || finalStatus === 'auto_skipped'
+  };
+}
+
+export function cancelRemoteConsentRequest(deviceId: string, requestId: string, actor: string): boolean {
+  const res = db
+    .prepare(
+      `UPDATE remote_consent_requests
+       SET status = 'denied', responded_at = ?, responded_by = ?
+       WHERE id = ? AND device_id = ? AND status = 'pending'`
+    )
+    .run(new Date().toISOString(), `Cancelled by ${actor}`, requestId, deviceId);
+  return res.changes > 0;
+}
+
+export function verifyApprovedConsentForMediaStart(
+  deviceId: string,
+  mode: ConsentSessionMode,
+  consentRequestId?: string | null
+): { allowed: boolean; error?: string; skippedReason?: string } {
+  const evaluation = resolveDeviceRemoteConsentPolicy(deviceId, mode);
+  if (!evaluation.required) {
+    return { allowed: true, skippedReason: evaluation.skippedReason };
+  }
+
+  const reqId = String(consentRequestId || '').trim();
+  if (!reqId) {
+    return {
+      allowed: false,
+      error: 'Remote user consent is required by policy before launching an interactive screen session.'
+    };
+  }
+
+  const now = Date.now();
+  for (const [k, exp] of consumedConsentIds.entries()) {
+    if (exp <= now) consumedConsentIds.delete(k);
+  }
+  if (consumedConsentIds.has(reqId)) {
+    return { allowed: false, error: 'Consent approval token has already been used.' };
+  }
+
+  const status = getRemoteConsentRequestStatus(deviceId, reqId);
+  if (!status) {
+    return { allowed: false, error: 'Consent request record not found for this device.' };
+  }
+  if (!status.approved) {
+    return {
+      allowed: false,
+      error:
+        status.status === 'pending'
+          ? 'Waiting for endpoint user consent decision.'
+          : status.status === 'timed_out'
+            ? 'Remote consent request timed out and was denied by policy.'
+            : 'Remote user declined the screen sharing request.'
+    };
+  }
+
+  const resolvedMs = status.respondedAt ? new Date(status.respondedAt).getTime() : now;
+  if (!Number.isFinite(resolvedMs) || now - resolvedMs > 180_000) {
+    return { allowed: false, error: 'Consent approval expired. Please request consent again.' };
+  }
+
+  consumedConsentIds.set(reqId, now + 5 * 60_000);
+  return { allowed: true };
+}

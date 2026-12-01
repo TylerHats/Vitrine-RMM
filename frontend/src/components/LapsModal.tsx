@@ -171,7 +171,7 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
                 Endpoint: {device.hostname}
               </div>
               <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                Encrypted at rest with AES-256-GCM. Every reveal or rotation is recorded in the audit log.
+                Stored securely in the encrypted credential vault. Every access or rotation is recorded in the audit log.
               </div>
             </div>
 
@@ -296,7 +296,7 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
                 </label>
                 {device.os_type === 'windows' && lapsData?.sid500BuiltinDisabled === true && (
                   <span className="status-pill status-online" style={{ fontSize: '0.68rem' }}>
-                    SID -500 Built-in Admin Disabled
+                    Built-in Administrator Account Disabled
                   </span>
                 )}
               </div>
@@ -379,7 +379,7 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
                   className="form-label"
                   style={{ fontSize: '0.74rem', color: 'var(--text-dim)', marginBottom: '0.25rem' }}
                 >
-                  N-1 Historical Password ({lapsData?.previousAccountName || lapsData?.accountName})
+                  Previous Password ({lapsData?.previousAccountName || lapsData?.accountName})
                 </label>
                 <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.82rem', userSelect: 'all' }}>
                   {lapsData?.previousPassword}
@@ -409,7 +409,7 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
             >
               <ShieldAlert size={16} color="#ef4444" />
               <span style={{ fontSize: '0.72rem', color: '#f87171' }}>
-                Revealing passwords records an immutable audit entry bound to your authenticated user session.
+                Viewing passwords records an immutable audit entry bound to your authenticated user session.
               </span>
             </div>
           </div>
@@ -453,8 +453,8 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
             loadLaps(true);
           }
         }}
-        title="Step-Up MFA: Unlock LAPS Vault"
-        description={`Verify your identity to decrypt the local administrator credentials for ${device.hostname}.`}
+        title="Verify Identity: View Local Admin Password"
+        description={`Verify your identity to view the local administrator credentials for ${device.hostname}.`}
         secretType="laps_credential"
         deviceId={device.id}
       />

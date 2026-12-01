@@ -611,23 +611,33 @@ export class CodeSigningService {
     }
 
     const cacheDir = this.getSignedTemplatesCacheDir();
+    const stagingDir = path.join(DATA_DIR_PATH, 'signing-staging');
+    if (!fs.existsSync(stagingDir)) fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
     const exeFiles = fs.readdirSync(rawDir).filter((f) => f.endsWith('.exe'));
     let signedCount = 0;
     let failedCount = 0;
 
     for (const f of exeFiles) {
       const srcPath = path.join(rawDir, f);
-      const res = await this.signFile(srcPath);
-      if (res.success && res.signedFilePath && fs.existsSync(res.signedFilePath)) {
-        try {
+      const stagedPath = path.join(stagingDir, `resign-${crypto.randomUUID().slice(0, 8)}-${f}`);
+      try {
+        fs.copyFileSync(srcPath, stagedPath);
+        const res = await this.signFile(stagedPath);
+        if (res.success && res.signedFilePath && fs.existsSync(res.signedFilePath)) {
           fs.copyFileSync(res.signedFilePath, path.join(cacheDir, f));
-          fs.unlinkSync(res.signedFilePath);
+          try {
+            fs.unlinkSync(res.signedFilePath);
+          } catch {}
           signedCount++;
-        } catch {
+        } else {
           failedCount++;
         }
-      } else {
+      } catch {
         failedCount++;
+      } finally {
+        try {
+          if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath);
+        } catch {}
       }
     }
 

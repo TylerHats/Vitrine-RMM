@@ -471,7 +471,7 @@ inline std::string collectTelemetryPayload(
   if (!forEnrollOnly) {
     js << "\"hostname\":\"" << jsonEscape(hostname) << "\","
        << "\"osType\":\"" << jsonEscape(osType) << "\","
-       << "\"companionVersion\":\"3.0.0-posix\","
+       << "\"companionVersion\":\"3.1.0-posix\","
        << "\"agentVariant\":\"" << jsonEscape(variantTag) << "\",";
   } else {
     js << "\"agentVariant\":\"" << jsonEscape(variantTag) << "\",";

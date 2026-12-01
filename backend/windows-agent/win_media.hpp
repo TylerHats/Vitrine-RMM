@@ -2,9 +2,13 @@
 
 #include "vitrine-common.hpp"
 #include "tiny_jpeg.hpp"
+#include <bcrypt.h>
 
 #ifndef PW_RENDERFULLCONTENT
 #define PW_RENDERFULLCONTENT 0x00000002
+#endif
+#ifndef PIPE_REJECT_REMOTE_CLIENTS
+#define PIPE_REJECT_REMOTE_CLIENTS 0x00000008
 #endif
 
 namespace vitrine {
@@ -771,30 +775,47 @@ class WinMediaSessionManager {
 
   void runSessionProxyLoop() {
     DWORD targetSess = findTargetInteractiveSessionId();
+    uint64_t pipeRand = 0;
+    if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&pipeRand), sizeof(pipeRand), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+      pipeRand = GetTickCount64() ^ (static_cast<uint64_t>(GetCurrentProcessId()) << 32);
+    }
     std::wstring pipePrefix = L"\\\\.\\pipe\\VitrineMedia_" +
         utf8ToWide(sanitizeIdentifier(activeSessionId, "s", 24)) + L"_" +
-        utf8ToWide(fmtUint64(GetTickCount64()));
+        utf8ToWide(fmtUint64(pipeRand));
     std::wstring pipeUpName = pipePrefix + L"_up";
     std::wstring pipeDnName = pipePrefix + L"_dn";
+
+    PSECURITY_DESCRIPTOR pPipeSd = nullptr;
+    SECURITY_ATTRIBUTES pipeSa{};
+    pipeSa.nLength = sizeof(pipeSa);
+    pipeSa.bInheritHandle = FALSE;
+    LPSECURITY_ATTRIBUTES pSa = nullptr;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;SY)", SDDL_REVISION_1, &pPipeSd, nullptr) &&
+        pPipeSd) {
+      pipeSa.lpSecurityDescriptor = pPipeSd;
+      pSa = &pipeSa;
+    }
 
     hPipeUp = CreateNamedPipeW(
         pipeUpName.c_str(),
         PIPE_ACCESS_INBOUND,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         1,
         256 * 1024,
         4 * 1024 * 1024,
         5000,
-        nullptr);
+        pSa);
     hPipeDn = CreateNamedPipeW(
         pipeDnName.c_str(),
         PIPE_ACCESS_OUTBOUND,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         1,
         256 * 1024,
         64 * 1024,
         5000,
-        nullptr);
+        pSa);
+    if (pPipeSd) LocalFree(pPipeSd);
     if (hPipeUp == INVALID_HANDLE_VALUE || hPipeDn == INVALID_HANDLE_VALUE) {
       postStatus(activeSessionId, "error", "Failed to create Session 0->1 unidirectional media IPC pipes");
       if (hPipeUp != INVALID_HANDLE_VALUE) { CloseHandle(hPipeUp); hPipeUp = INVALID_HANDLE_VALUE; }
@@ -861,6 +882,19 @@ class WinMediaSessionManager {
         (!ConnectNamedPipe(hPipeDn, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED)) {
       if (InterlockedCompareExchange(&stopFlag, 0, 0) == 0) {
         postStatus(activeSessionId, "error", "Session media helper failed to connect unidirectional IPC pipes");
+      }
+      return;
+    }
+
+    ULONG clientPidUp = 0;
+    ULONG clientPidDn = 0;
+    if (!GetNamedPipeClientProcessId(hPipeUp, &clientPidUp) ||
+        !GetNamedPipeClientProcessId(hPipeDn, &clientPidDn) ||
+        clientPidUp != pi.dwProcessId ||
+        clientPidDn != pi.dwProcessId) {
+      postStatus(activeSessionId, "error", "Session media helper client process identity verification failed");
+      if (hHelperProc) {
+        TerminateProcess(hHelperProc, 1);
       }
       return;
     }

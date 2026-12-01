@@ -4,8 +4,19 @@ import { getVaultMasterKey } from '../vault/index.js';
 
 const GENESIS_PREV_HASH = '0'.repeat(64);
 
+let cachedHmacKey: { masterHex: string; key: Buffer } | null = null;
+
 function getAuditHmacKey(): Buffer {
-  return Buffer.from(crypto.hkdfSync('sha256', getVaultMasterKey(), Buffer.from('vitrine-audit-salt'), Buffer.from('vitrine-audit-chain-v1'), 32));
+  const master = getVaultMasterKey();
+  const hex = master.toString('hex');
+  if (cachedHmacKey && cachedHmacKey.masterHex === hex) {
+    return cachedHmacKey.key;
+  }
+  const key = Buffer.from(
+    crypto.hkdfSync('sha256', master, Buffer.from('vitrine-audit-salt'), Buffer.from('vitrine-audit-chain-v1'), 32)
+  );
+  cachedHmacKey = { masterHex: hex, key };
+  return key;
 }
 
 export function computeAuditRowHash(params: {
@@ -91,21 +102,23 @@ export function verifyAuditLogChain(): {
   reason?: string;
   verifiedAt: string;
 } {
-  const rows = db
-    .prepare('SELECT rowid, id, username, device_id, action, details, timestamp, seq_num, prev_hash, row_hash FROM audit_logs ORDER BY COALESCE(seq_num, rowid) ASC, rowid ASC')
-    .all() as any[];
+  const stmt = db.prepare(
+    'SELECT rowid, id, username, device_id, action, details, timestamp, seq_num, prev_hash, row_hash FROM audit_logs ORDER BY COALESCE(seq_num, rowid) ASC, rowid ASC'
+  );
 
   let expectedPrev = GENESIS_PREV_HASH;
   let expectedSeq = 1;
   let genesisHash: string | null = null;
   let headHash: string | null = null;
+  let checked = 0;
 
-  for (const r of rows) {
+  for (const r of stmt.iterate() as IterableIterator<any>) {
+    checked++;
     const actualSeq = Number(r.seq_num || 0);
     if (!r.row_hash || !r.prev_hash || actualSeq !== expectedSeq || r.prev_hash !== expectedPrev) {
       return {
         valid: false,
-        totalChecked: rows.length,
+        totalChecked: checked,
         genesisHash,
         headHash,
         brokenAtSeq: actualSeq || expectedSeq,
@@ -131,12 +144,12 @@ export function verifyAuditLogChain(): {
     if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
       return {
         valid: false,
-        totalChecked: rows.length,
+        totalChecked: checked,
         genesisHash,
         headHash,
         brokenAtSeq: actualSeq,
         brokenId: r.id,
-        reason: `HMAC-SHA256 digest mismatch at seq #${actualSeq} ('${r.id}'): row contents altered after insertion.`,
+        reason: `Audit log verification failed at entry #${actualSeq}: record was altered after creation.`,
         verifiedAt: new Date().toISOString()
       };
     }
@@ -149,7 +162,7 @@ export function verifyAuditLogChain(): {
 
   return {
     valid: true,
-    totalChecked: rows.length,
+    totalChecked: checked,
     genesisHash,
     headHash,
     brokenAtSeq: null,

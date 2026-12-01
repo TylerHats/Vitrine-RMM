@@ -69,6 +69,8 @@ class PosixMediaManager {
   pid_t xvfbPid = -1;
   pid_t wmPid = -1;
   std::string ghostDisplay;
+  std::string ghostXauthPath;
+  std::string ghostXdgDir;
   std::vector<pid_t> ghostChildPids;
   bool pendingInitialGhostApp = false;
   std::vector<std::string> pendingLaunches;
@@ -215,6 +217,92 @@ class PosixMediaManager {
     }
   }
 
+  static std::string resolveSecureRuntimeRoot() {
+    std::vector<std::string> candidates;
+    if (::geteuid() == 0) {
+      candidates.push_back("/run/vitrine-agent");
+      candidates.push_back("/var/run/vitrine-agent");
+    }
+    if (const char* xdg = ::getenv("XDG_RUNTIME_DIR"); xdg && xdg[0] == '/') {
+      candidates.push_back(std::string(xdg) + "/vitrine-agent");
+    }
+    if (const char* home = ::getenv("HOME"); home && home[0] == '/') {
+      candidates.push_back(std::string(home) + "/.local/state/vitrine-agent");
+    }
+    for (const auto& dir : candidates) {
+      if (::mkdir(dir.c_str(), 0700) == 0 || errno == EEXIST) {
+        ::chmod(dir.c_str(), 0700);
+        struct stat st{};
+        if (::lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
+          return dir;
+        }
+      }
+    }
+    return "/tmp";
+  }
+
+  static void appendBeU16(std::vector<uint8_t>& buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
+    buf.push_back(static_cast<uint8_t>(v & 0xff));
+  }
+
+  static void appendXauthEntry(
+      std::vector<uint8_t>& buf,
+      uint16_t family,
+      const std::string& addr,
+      const std::string& dispNum,
+      const std::string& protoName,
+      const uint8_t* cookie,
+      uint16_t cookieLen) {
+    appendBeU16(buf, family);
+    appendBeU16(buf, static_cast<uint16_t>(addr.size()));
+    buf.insert(buf.end(), addr.begin(), addr.end());
+    appendBeU16(buf, static_cast<uint16_t>(dispNum.size()));
+    buf.insert(buf.end(), dispNum.begin(), dispNum.end());
+    appendBeU16(buf, static_cast<uint16_t>(protoName.size()));
+    buf.insert(buf.end(), protoName.begin(), protoName.end());
+    appendBeU16(buf, cookieLen);
+    buf.insert(buf.end(), cookie, cookie + cookieLen);
+  }
+
+  static bool writePrivateXauthFile(const std::string& xauthFile, const std::string& dispNum) {
+    uint8_t cookie[16]{};
+    int rfd = ::open("/dev/urandom", O_RDONLY);
+    if (rfd < 0) return false;
+    ssize_t got = 0;
+    while (got < static_cast<ssize_t>(sizeof(cookie))) {
+      ssize_t n = ::read(rfd, cookie + got, sizeof(cookie) - static_cast<size_t>(got));
+      if (n <= 0) break;
+      got += n;
+    }
+    ::close(rfd);
+    if (got != static_cast<ssize_t>(sizeof(cookie))) return false;
+
+    char hostBuf[256]{};
+    if (::gethostname(hostBuf, sizeof(hostBuf) - 1) != 0 || hostBuf[0] == '\0') {
+      std::snprintf(hostBuf, sizeof(hostBuf), "localhost");
+    }
+
+    std::vector<uint8_t> raw;
+    appendXauthEntry(raw, 256 /* FamilyLocal */, hostBuf, dispNum, "MIT-MAGIC-COOKIE-1", cookie, sizeof(cookie));
+    appendXauthEntry(raw, 65535 /* FamilyWild */, "", dispNum, "MIT-MAGIC-COOKIE-1", cookie, sizeof(cookie));
+
+    ::unlink(xauthFile.c_str());
+    int fd = ::open(xauthFile.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    size_t off = 0;
+    bool ok = true;
+    while (off < raw.size()) {
+      ssize_t w = ::write(fd, raw.data() + off, raw.size() - off);
+      if (w <= 0) { ok = false; break; }
+      off += static_cast<size_t>(w);
+    }
+    ::fchmod(fd, 0600);
+    ::close(fd);
+    if (!ok) ::unlink(xauthFile.c_str());
+    return ok;
+  }
+
   void cleanupGhostProcesses() {
     for (pid_t p : ghostChildPids) {
       terminateProcessGroup(p, false);
@@ -235,6 +323,14 @@ class PosixMediaManager {
       ::unlink(sockPath.c_str());
       ::unlink(lockPath.c_str());
     }
+    if (!ghostXauthPath.empty()) {
+      ::unlink(ghostXauthPath.c_str());
+      ghostXauthPath.clear();
+    }
+    if (!ghostXdgDir.empty()) {
+      ::rmdir(ghostXdgDir.c_str());
+      ghostXdgDir.clear();
+    }
     ghostDisplay.clear();
   }
 
@@ -244,7 +340,14 @@ class PosixMediaManager {
       ::setsid();
       if (!disp.empty()) {
         ::setenv("DISPLAY", disp.c_str(), 1);
-        ::unsetenv("XAUTHORITY");
+        if (!ghostXauthPath.empty()) {
+          ::setenv("XAUTHORITY", ghostXauthPath.c_str(), 1);
+        } else {
+          ::unsetenv("XAUTHORITY");
+        }
+        if (!ghostXdgDir.empty()) {
+          ::setenv("XDG_RUNTIME_DIR", ghostXdgDir.c_str(), 1);
+        }
         ::unsetenv("WAYLAND_DISPLAY");
         ::unsetenv("DBUS_SESSION_BUS_ADDRESS");
         ::setenv("GDK_BACKEND", "x11", 1);
@@ -273,7 +376,7 @@ class PosixMediaManager {
       } else {
         std::string dbusRun = findBinaryInPath({"dbus-run-session"});
         if (!dbusRun.empty()) {
-          cmd = "mkdir -p /tmp/vitrine-ghost-xdg && chmod 700 /tmp/vitrine-ghost-xdg && XDG_RUNTIME_DIR=/tmp/vitrine-ghost-xdg " + dbusRun + " -- " + termBin;
+          cmd = dbusRun + " -- " + termBin;
         } else {
           cmd = termBin;
         }
@@ -931,18 +1034,27 @@ class PosixMediaManager {
         injectMacOsInput(ev, lastFrameW, lastFrameH);
       }
 
-      std::string tmpJpg = "/tmp/vitrine-cap-" + sanitizeId(sid, "s", 24) + ".jpg";
-      std::string cmd = "screencapture -x -t jpg -C " + tmpJpg + " >/dev/null 2>&1";
-      if (std::system(cmd.c_str()) == 0 && fileExists(tmpJpg)) {
-        std::ifstream ifs(tmpJpg, std::ios::binary);
-        if (ifs) {
-          std::vector<uint8_t> jpeg((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-          ::unlink(tmpJpg.c_str());
-          if (!jpeg.empty()) {
-            parseJpegSofDimensions(jpeg.data(), jpeg.size(), lastFrameW, lastFrameH);
-            sendJpegPkt(sid, jpeg.data(), jpeg.size(), lastFrameW, lastFrameH);
+      std::string rtRoot = resolveSecureRuntimeRoot();
+      std::string capTpl = rtRoot + "/vitrine-cap-" + sanitizeId(sid, "s", 24) + "-XXXXXX";
+      std::vector<char> capBuf(capTpl.begin(), capTpl.end());
+      capBuf.push_back('\0');
+      int capFd = ::mkstemp(capBuf.data());
+      if (capFd >= 0) {
+        ::fchmod(capFd, 0600);
+        ::close(capFd);
+        std::string tmpJpg(capBuf.data());
+        std::string cmd = "screencapture -x -t jpg -C \"" + tmpJpg + "\" >/dev/null 2>&1";
+        if (std::system(cmd.c_str()) == 0 && fileExists(tmpJpg)) {
+          std::ifstream ifs(tmpJpg, std::ios::binary);
+          if (ifs) {
+            std::vector<uint8_t> jpeg((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            if (!jpeg.empty()) {
+              parseJpegSofDimensions(jpeg.data(), jpeg.size(), lastFrameW, lastFrameH);
+              sendJpegPkt(sid, jpeg.data(), jpeg.size(), lastFrameW, lastFrameH);
+            }
           }
         }
+        ::unlink(tmpJpg.c_str());
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1000 / std::max(2, targetFps)));
     }
@@ -1031,12 +1143,25 @@ class PosixMediaManager {
       }
       if (targetDisp.empty()) targetDisp = ":99";
       ghostDisplay = targetDisp;
+      std::string rtRoot = resolveSecureRuntimeRoot();
+      std::string cleanSid = sanitizeId(sid, "s", 24);
+      ghostXdgDir = rtRoot + "/xdg-" + cleanSid;
+      ::mkdir(ghostXdgDir.c_str(), 0700);
+      ::chmod(ghostXdgDir.c_str(), 0700);
+      ghostXauthPath = rtRoot + "/xauth-" + cleanSid;
+      if (!writePrivateXauthFile(ghostXauthPath, targetDisp.substr(1))) {
+        sendStatus(sid, "error", "Failed to provision private Xauthority cookie for Ghost Session");
+        cleanupGhostProcesses();
+        if (hXtst) ::dlclose(hXtst);
+        ::dlclose(hX11);
+        return;
+      }
 
-      std::string xvfbCmd = xvfbBin + " " + targetDisp + " -screen 0 1280x720x24 -nolisten tcp -ac";
+      std::string xvfbCmd = xvfbBin + " " + targetDisp + " -screen 0 1280x720x24 -nolisten tcp -auth \"" + ghostXauthPath + "\"";
       xvfbPid = spawnOnDisplay("", xvfbCmd);
 
       std::string dispSock = "/tmp/.X11-unix/X" + targetDisp.substr(1);
-      ::unsetenv("XAUTHORITY");
+      ::setenv("XAUTHORITY", ghostXauthPath.c_str(), 1);
       for (int tries = 0; tries < 30 && !stopReq; ++tries) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if (!fileExists(dispSock)) continue;

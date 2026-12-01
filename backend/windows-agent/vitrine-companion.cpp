@@ -208,7 +208,104 @@ static void postTaskResult(
       allowSelfSigned, 15000);
 }
 
-static void flushTrayOutbox(const std::wstring& trayDir, const std::string& serverUrl, const std::string& token, const std::string& deviceId, bool allowSelfSigned) {
+static void enqueueTrayInboxItem(const std::wstring& trayDir, uint64_t seq, const std::string& jsonPayload) {
+  std::wstring name = L"inbox-" + utf8ToWide(fmtUint64(GetTickCount64())) + L"-" + utf8ToWide(fmtUint64(seq)) + L".json";
+  std::wstring tmpPath = joinPath(trayDir, name + L".tmp");
+  std::wstring finalPath = joinPath(trayDir, name);
+  writeTextFile(tmpPath, jsonPayload);
+  MoveFileExW(tmpPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+static void sendConsentResponseDual(
+    const std::string& serverUrl,
+    const std::string& token,
+    const std::string& deviceId,
+    const std::string& requestId,
+    const std::string& decision,
+    const std::string& autoReason,
+    bool allowSelfSigned,
+    WinHttpWsClient* ws) {
+  if (requestId.empty()) return;
+  std::string body = "{\"type\":\"consent_response\",\"deviceId\":\"" + jsonEscape(deviceId) +
+      "\",\"requestId\":\"" + jsonEscape(requestId) +
+      "\",\"decision\":\"" + jsonEscape(decision == "approved" ? "approved" : "denied") + "\"";
+  if (!autoReason.empty()) {
+    body += ",\"autoReason\":\"" + jsonEscape(autoReason) + "\"";
+  }
+  body += "}";
+  if (ws && ws->isConnected()) {
+    ws->sendText(body);
+    return;
+  }
+  httpRequest(serverUrl + "/api/agent/consent-response", "POST", body,
+      {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", token}},
+      allowSelfSigned, 10000);
+}
+
+static bool isWinTrayRunningInSession(DWORD sessId) {
+  if (sessId == 0xFFFFFFFF) return false;
+  HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (hSnap == INVALID_HANDLE_VALUE) return false;
+  PROCESSENTRY32W pe{};
+  pe.dwSize = sizeof(pe);
+  bool found = false;
+  if (Process32FirstW(hSnap, &pe)) {
+    do {
+      std::string exe = toLowerAscii(wideToUtf8(pe.szExeFile));
+      if (exe.rfind("tray.exe") != std::string::npos || exe.find("vitrine-tray") != std::string::npos) {
+        DWORD pSess = 0;
+        if (ProcessIdToSessionId(pe.th32ProcessID, &pSess) && pSess == sessId) {
+          found = true;
+          break;
+        }
+      }
+    } while (Process32NextW(hSnap, &pe));
+  }
+  CloseHandle(hSnap);
+  return found;
+}
+
+static void handleRemoteConsentPrompt(
+    const std::wstring& trayDir,
+    const std::string& serverUrl,
+    const std::string& token,
+    const std::string& deviceId,
+    bool allowSelfSigned,
+    const JsonVal& pObj,
+    uint64_t& traySeq,
+    WinHttpWsClient* ws) {
+  std::string reqId = pObj.getStr("requestId");
+  if (reqId.empty()) return;
+  bool skipLocked = pObj.getBool("skipWhenLocked", true);
+  std::string timeoutAct = toLowerAscii(pObj.getStr("timeoutAction", "deny")) == "allow" ? "approved" : "denied";
+
+  DWORD consoleSess = WTSGetActiveConsoleSessionId();
+  std::string consoleUser;
+  if (consoleSess != 0xFFFFFFFF) {
+    LPWSTR pUser = nullptr;
+    DWORD uBytes = 0;
+    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, consoleSess, WTSUserName, &pUser, &uBytes) && pUser) {
+      consoleUser = wideToUtf8(pUser);
+      WTSFreeMemory(pUser);
+    }
+  }
+
+  bool scrLocked = false;
+  bool atLogin = false;
+  detectWinSessionLockState(consoleUser, scrLocked, atLogin);
+  if (skipLocked && (scrLocked || atLogin)) {
+    sendConsentResponseDual(serverUrl, token, deviceId, reqId, "approved", "login_screen_or_locked", allowSelfSigned, ws);
+    return;
+  }
+  if (!isWinTrayRunningInSession(consoleSess)) {
+    sendConsentResponseDual(serverUrl, token, deviceId, reqId, timeoutAct, "tray_unavailable", allowSelfSigned, ws);
+    return;
+  }
+  std::string wrap = "{\"type\":\"remote_consent_prompt\",\"payload\":" + serializeJson(pObj) + "}";
+  enqueueTrayInboxItem(trayDir, ++traySeq, wrap);
+}
+
+static void flushTrayOutbox(const std::wstring& trayDir, const std::string& serverUrl, const std::string& token, const std::string& deviceId, bool allowSelfSigned, WinHttpWsClient* ws = nullptr) {
   std::wstring outboxPath = joinPath(trayDir, L"tray-outbox.json");
   if (fileExists(outboxPath)) {
     std::string raw = readTextFile(outboxPath);
@@ -237,14 +334,28 @@ static void flushTrayOutbox(const std::wstring& trayDir, const std::string& serv
           allowSelfSigned, 10000);
     }
   }
-}
 
-static void enqueueTrayInboxItem(const std::wstring& trayDir, uint64_t seq, const std::string& jsonPayload) {
-  std::wstring name = L"inbox-" + utf8ToWide(fmtUint64(GetTickCount64())) + L"-" + utf8ToWide(fmtUint64(seq)) + L".json";
-  std::wstring tmpPath = joinPath(trayDir, name + L".tmp");
-  std::wstring finalPath = joinPath(trayDir, name);
-  writeTextFile(tmpPath, jsonPayload);
-  MoveFileExW(tmpPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+  WIN32_FIND_DATAW fd{};
+  std::wstring globPat = joinPath(trayDir, L"consent-ack-*.json");
+  HANDLE hFind = FindFirstFileW(globPat.c_str(), &fd);
+  if (hFind != INVALID_HANDLE_VALUE) {
+    do {
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+      std::wstring fp = joinPath(trayDir, fd.cFileName);
+      std::string raw = readTextFile(fp);
+      DeleteFileW(fp.c_str());
+      JsonVal cj;
+      if (!raw.empty() && parseJson(raw, cj)) {
+        std::string reqId = cj.getStr("requestId");
+        std::string dec = cj.getStr("decision");
+        std::string autoR = cj.getStr("autoReason");
+        if (!reqId.empty() && !dec.empty()) {
+          sendConsentResponseDual(serverUrl, token, deviceId, reqId, dec, autoR, allowSelfSigned, ws);
+        }
+      }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+  }
 }
 
 static void writeAgentStatusFile(
@@ -266,14 +377,14 @@ static void writeAgentStatusFile(
   }
 }
 
-static std::string buildWsUrlWin(const std::string& srvUrl, const std::string& tok, const std::string& devId) {
+static std::string buildWsUrlWin(const std::string& srvUrl, const std::string& devId) {
   std::string base = srvUrl;
   while (!base.empty() && base.back() == '/') base.pop_back();
   std::string wsBase;
   if (base.rfind("https://", 0) == 0) wsBase = "wss://" + base.substr(8);
   else if (base.rfind("http://", 0) == 0) wsBase = "ws://" + base.substr(7);
   else wsBase = "wss://" + base;
-  return wsBase + "/ws/agent?token=" + tok + "&deviceId=" + devId + "&variant=windows-native";
+  return wsBase + "/ws/agent?deviceId=" + devId + "&variant=windows-native";
 }
 
 static bool hasSeenOrAddTaskId(std::vector<std::string>& cache, const std::string& id) {
@@ -398,7 +509,12 @@ static bool performWindowsOtaUpdate(
   CloseHandle(hf);
   if (!wrote || wr != res.body.size()) { DeleteFileW(newExe.c_str()); outErr = "Short write"; return false; }
 
-  if (!expectedSha256.empty()) {
+  if (expectedSha256.size() != 64) {
+    DeleteFileW(newExe.c_str());
+    outErr = "OTA SHA-256 checksum is required for fail-closed verification";
+    return false;
+  }
+  {
     BCRYPT_ALG_HANDLE hAlg = nullptr;
     BCRYPT_HASH_HANDLE hHash = nullptr;
     BYTE hash[32]{};
@@ -413,14 +529,17 @@ static bool performWindowsOtaUpdate(
       }
       BCryptCloseAlgorithmProvider(hAlg, 0);
     }
-    if (hashOk) {
-      char hex[65]{};
-      for (int i = 0; i < 32; i++) std::snprintf(hex + i * 2, 3, "%02x", hash[i]);
-      if (toLowerAscii(std::string(hex)) != toLowerAscii(expectedSha256)) {
-        DeleteFileW(newExe.c_str());
-        outErr = "OTA SHA-256 verification failed";
-        return false;
-      }
+    if (!hashOk) {
+      DeleteFileW(newExe.c_str());
+      outErr = "Failed computing OTA SHA-256 hash";
+      return false;
+    }
+    char hex[65]{};
+    for (int i = 0; i < 32; i++) std::snprintf(hex + i * 2, 3, "%02x", hash[i]);
+    if (toLowerAscii(std::string(hex)) != toLowerAscii(expectedSha256)) {
+      DeleteFileW(newExe.c_str());
+      outErr = "OTA SHA-256 verification failed";
+      return false;
     }
   }
   if (requireSigned) {
@@ -477,6 +596,10 @@ static bool executeSingleAgentTask(
   if (ttype == "tray_notify" || ttype == "show_notice" || ttype == "reboot_prompt") {
     enqueueTrayInboxItem(trayDir, ++traySeq, serializeJson(t));
     sendTaskResultDual(srv, tok, devId, taskId, 0, "Delivered to user tray", "", "", allowSelfSigned, ws);
+    return true;
+  } else if (ttype == "remote_consent_prompt") {
+    handleRemoteConsentPrompt(trayDir, srv, tok, devId, allowSelfSigned, pObj, traySeq, ws);
+    sendTaskResultDual(srv, tok, devId, taskId, 0, "Consent prompt dispatched", "", "", allowSelfSigned, ws);
     return true;
   } else if (ttype == "wol_relay") {
     std::string wErr;
@@ -705,12 +828,12 @@ static void runWorkerLoop() {
           WinHttpWsClient ws;
           WinPtyManager ptyMgr;
           WinMediaSessionManager mediaMgr;
-          std::string wsUrl = buildWsUrlWin(srv, tok, devId);
+          std::string wsUrl = buildWsUrlWin(srv, devId);
           if (ws.connect(wsUrl, {{"x-vitrine-agent-token", tok}}, allowSelfSigned, 10000)) {
             int64_t sessStart = getCurrentUnixEpochSec();
             lastOkEpoch = sessStart;
             writeAgentStatusFile(trayDir, true, lastOkEpoch, sessStart, sleepSec, 101);
-            ws.sendText("{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":\"windows\",\"version\":\"3.0.0\"}");
+            ws.sendText("{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":\"windows\",\"version\":\"3.1.0\"}");
 
             bool fullInv = (checkinCount % 24 == 0);
             checkinCount++;
@@ -720,7 +843,7 @@ static void runWorkerLoop() {
 
             while (ws.isConnected()) {
               if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) break;
-              flushTrayOutbox(trayDir, srv, tok, devId, allowSelfSigned);
+              flushTrayOutbox(trayDir, srv, tok, devId, allowSelfSigned, &ws);
 
               std::string inbound;
               while (ws.popMessage(inbound)) {
@@ -758,6 +881,10 @@ static void runWorkerLoop() {
                     mediaMgr.start(&ws, msg);
                   } else if (mtype == "media_stop" || mtype == "media_input" || mtype == "ghost_launch" || mtype == "send_sas" || mtype == "set_quality") {
                     mediaMgr.handleControlMessage(msg, mtype);
+                  } else if (mtype == "remote_consent_prompt") {
+                    const JsonVal* pv = msg.get("payload");
+                    JsonVal pObj = (pv && pv->type == JsonVal::J_OBJ) ? *pv : msg;
+                    handleRemoteConsentPrompt(trayDir, srv, tok, devId, allowSelfSigned, pObj, traySeq, &ws);
                   } else if (mtype == "chat") {
                     std::string cmsg = msg.getStr("message");
                     if (!cmsg.empty()) {

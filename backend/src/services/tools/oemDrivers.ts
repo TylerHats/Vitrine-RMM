@@ -63,7 +63,7 @@ export function getStoredOemUpdates(device: any): {
             ? 'HP Image Assistant / HPCMSL'
             : platform === 'lvfs'
               ? 'Linux fwupd (LVFS)'
-              : 'No Vendor OEM CLI Matched',
+              : 'Standard Hardware (No Vendor Update Utility)',
     installed: false
   };
   try {
@@ -393,28 +393,47 @@ Write-Output "Applied $($updates.Count) Lenovo update(s)."
 `;
   } else if (platform === 'hp') {
     const categories = includeBios ? 'All' : 'Drivers,Software';
-    script = `
+    if (cleanIds.length === 0) {
+      script = `
 $ErrorActionPreference = 'Stop'
 $hpia = @('C:\\Program Files\\HP\\HPIA\\HPImageAssistant.exe', 'C:\\SWSetup\\HPImageAssistant\\HPImageAssistant.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($hpia) {
   & $hpia /Operation:Analyze /Action:Install /Selection:All /Category:${categories} /Silent ${autoReboot ? '' : '/NoReboot'}
 } else {
   Import-Module HPCMSL
+  Write-Output 'Select explicit HP SoftPaq IDs or install HPImageAssistant.exe for full automatic driver/firmware installation.'
+}
+`;
+    } else {
+      script = `
+$ErrorActionPreference = 'Stop'
+$hpia = @('C:\\Program Files\\HP\\HPIA\\HPImageAssistant.exe', 'C:\\SWSetup\\HPImageAssistant\\HPImageAssistant.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (Get-Module -ListAvailable -Name HPCMSL) {
+  Import-Module HPCMSL
   ${cleanIds.length > 0
     ? cleanIds.map((sp) => `Get-Softpaq '${sp}' -SaveAs "$env:TEMP\\${sp}.exe" -Overwrite; Get-Softpaq '${sp}' -Action Install -Silent`).join('\n  ')
     : "Write-Output 'Select explicit HP SoftPaq IDs or install HPImageAssistant.exe for full automatic driver/firmware installation.'"}
+} elseif ($hpia) {
+  & $hpia /Operation:Analyze /Action:Install /Selection:All /Category:${categories} /Silent ${autoReboot ? '' : '/NoReboot'}
+} else {
+  throw 'Neither HPCMSL module nor HPImageAssistant.exe is installed on this endpoint.'
 }
 `;
+    }
   } else {
     language = 'bash';
+    const targetedLvfsCmd =
+      cleanIds.length > 0
+        ? cleanIds.map((id) => `fwupdmgr update '${id}' -y --no-reboot-check`).join('\n')
+        : 'fwupdmgr update -y --no-reboot-check';
     script = `
 set -e
 if ! command -v fwupdmgr >/dev/null 2>&1; then
-  echo "fwupdmgr not installed" >&2
+  echo "fwupdmgr is not installed on this endpoint." >&2
   exit 1
 fi
 fwupdmgr refresh --force || true
-fwupdmgr update -y --no-reboot-check
+${targetedLvfsCmd}
 `;
   }
 

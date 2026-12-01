@@ -354,6 +354,45 @@ export function buildSafeScriptEnvParams(
   return env;
 }
 
+/**
+ * Resolves supported `$vitrine.*` placeholder tokens inside validated environment parameter
+ * values (e.g., `$vitrine.device.hostname`, `$vitrine.device.client_id`, `$vitrine.custom.<key>`).
+ */
+export function resolveVitrineScriptEnvTokens(
+  env: Record<string, string>,
+  deviceContext?: {
+    id?: string | null;
+    hostname?: string | null;
+    tenant_id?: string | null;
+    customFields?: Record<string, string>;
+  } | null
+): Record<string, string> {
+  if (!deviceContext) return env;
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(env)) {
+    if (typeof val !== 'string' || !val.includes('$vitrine.')) {
+      out[k] = val;
+      continue;
+    }
+    let resolved = val
+      .replace(/\$vitrine\.device\.hostname\b/gi, String(deviceContext.hostname || ''))
+      .replace(/\$vitrine\.device\.id\b/gi, String(deviceContext.id || ''))
+      .replace(/\$vitrine\.device\.client_id\b/gi, String(deviceContext.tenant_id || ''))
+      .replace(/\$vitrine\.device\.tenant_id\b/gi, String(deviceContext.tenant_id || ''));
+    if (deviceContext.customFields) {
+      resolved = resolved.replace(/\$vitrine\.custom\.([a-zA-Z0-9_-]+)/gi, (_m, key) => {
+        const cfKey = String(key || '').toLowerCase();
+        for (const [ck, cv] of Object.entries(deviceContext.customFields || {})) {
+          if (ck.toLowerCase() === cfKey) return String(cv ?? '');
+        }
+        return '';
+      });
+    }
+    out[k] = resolved.slice(0, 4096);
+  }
+  return out;
+}
+
 function matchesCronField(fieldExpr: string, value: number, min: number, max: number): boolean {
   const expr = fieldExpr.trim();
   if (expr === '*') return true;

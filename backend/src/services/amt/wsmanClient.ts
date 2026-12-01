@@ -131,7 +131,7 @@ export async function dispatchAmtPowerAction(
   if (!mebxPassword) {
     return {
       success: false,
-      detail: 'No randomized per-device MEBx credential provisioned in Vitrine Vault for this endpoint.'
+      detail: 'No Intel vPro hardware password has been provisioned for this device yet.'
     };
   }
 
@@ -140,22 +140,56 @@ export async function dispatchAmtPowerAction(
 
   if (action === 'boot_bios' || action === 'boot_sol') {
     const useSolXml = action === 'boot_sol' ? 'true' : 'false';
+    const biosSetupXml = action === 'boot_bios' ? 'true' : 'false';
+    const targetHost = dev.ip_address || '127.0.0.1';
     const bootSoap = `<?xml version="1.0" encoding="UTF-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:wsman="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd">
   <s:Header>
-    <wsa:To>http://${dev.ip_address || '127.0.0.1'}:16992/wsman</wsa:To>
+    <wsa:To>http://${targetHost}:16992/wsman</wsa:To>
     <wsman:ResourceURI s:mustUnderstand="true">http://intel.com/wbem/wscim/1/amt-schema/1/AMT_BootSettingData</wsman:ResourceURI>
     <wsa:MessageID>${msgId}</wsa:MessageID>
     <wsa:Action s:mustUnderstand="true">http://schemas.xmlsoap.org/ws/2004/09/transfer/Put</wsa:Action>
+    <wsman:SelectorSet>
+      <wsman:Selector Name="InstanceID">Intel(r) AMT:BootSettingData 0</wsman:Selector>
+    </wsman:SelectorSet>
   </s:Header>
   <s:Body>
     <AMT_BootSettingData xmlns="http://intel.com/wbem/wscim/1/amt-schema/1/AMT_BootSettingData">
-      <BIOSPause>true</BIOSPause>
+      <BIOSPause>${biosSetupXml}</BIOSPause>
+      <BIOSSetup>${biosSetupXml}</BIOSSetup>
       <UseSOL>${useSolXml}</UseSOL>
     </AMT_BootSettingData>
   </s:Body>
 </s:Envelope>`;
     await sendWsmanHttp(dev.id, dev.ip_address || '', 'admin', mebxPassword, bootSoap);
+
+    const roleSoap = `<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:wsman="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd" xmlns:b="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_BootService">
+  <s:Header>
+    <wsa:To>http://${targetHost}:16992/wsman</wsa:To>
+    <wsman:ResourceURI s:mustUnderstand="true">http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_BootService</wsman:ResourceURI>
+    <wsa:MessageID>uuid:${crypto.randomUUID()}</wsa:MessageID>
+    <wsa:Action s:mustUnderstand="true">http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_BootService/SetBootConfigRole</wsa:Action>
+    <wsman:SelectorSet>
+      <wsman:Selector Name="Name">Intel(r) AMT Boot Service</wsman:Selector>
+    </wsman:SelectorSet>
+  </s:Header>
+  <s:Body>
+    <b:SetBootConfigRole_INPUT>
+      <b:BootConfigSetting>
+        <wsa:Address>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:Address>
+        <wsa:ReferenceParameters>
+          <wsman:ResourceURI>http://intel.com/wbem/wscim/1/amt-schema/1/AMT_BootSettingData</wsman:ResourceURI>
+          <wsman:SelectorSet>
+            <wsman:Selector Name="InstanceID">Intel(r) AMT:BootSettingData 0</wsman:Selector>
+          </wsman:SelectorSet>
+        </wsa:ReferenceParameters>
+      </b:BootConfigSetting>
+      <b:Role>1</b:Role>
+    </b:SetBootConfigRole_INPUT>
+  </s:Body>
+</s:Envelope>`;
+    await sendWsmanHttp(dev.id, dev.ip_address || '', 'admin', mebxPassword, roleSoap);
   }
 
   const soap = `<?xml version="1.0" encoding="UTF-8"?>

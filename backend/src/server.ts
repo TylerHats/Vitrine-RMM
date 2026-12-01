@@ -1,6 +1,7 @@
 import Fastify from 'fastify';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
+import compress from '@fastify/compress';
 import fastifyWebsocket from '@fastify/websocket';
 import path from 'path';
 import fs from 'fs';
@@ -13,6 +14,7 @@ import { registerApiRoutes } from './routes/api.js';
 import {
   extractAuthContext,
   isSessionTokenActive,
+  getAuthEpoch,
   isTechnicianOrAbove,
   isSuperAdminRole,
   canUserAccessTenant,
@@ -98,9 +100,9 @@ function sendVerifiedStaticFile(
     }
 
     reply.header('Content-Type', contentType);
-    reply.header('Content-Length', stat.size);
 
     if (req.method === 'HEAD') {
+      reply.header('Content-Length', stat.size);
       reply.status(200).send();
       return true;
     }
@@ -113,13 +115,25 @@ function sendVerifiedStaticFile(
 }
 
 const SAFE_BRANDING_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.ico']);
+const SECURITY_HEADER_CACHE_TTL_MS = 10_000;
+let cachedCorsDomains: { customDomain?: string; qsCustomDomain?: string; expiresAt: number } | null = null;
+let cachedCspResult: { value: string; expiresAt: number } | null = null;
+
+export function invalidateSecurityHeaderCaches(): void {
+  cachedCorsDomains = null;
+  cachedCspResult = null;
+}
 
 export function isAllowedCorsOrigin(origin: string | undefined, requestHost?: string): boolean {
   if (!origin) return true;
   try {
     const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
     const host = parsed.hostname.toLowerCase();
     const originHostWithPort = parsed.host.toLowerCase();
+    const normalizedOrigin = parsed.origin.toLowerCase();
 
     // Same-origin requests (matching the HTTP Host header, e.g. LAN OOBE or reverse proxy) are always valid
     if (requestHost && originHostWithPort === requestHost.trim().toLowerCase()) {
@@ -134,28 +148,55 @@ export function isAllowedCorsOrigin(origin: string | undefined, requestHost?: st
       return true;
     }
 
-    const settings = (db.prepare('SELECT custom_domain, quicksupport_custom_domain FROM settings WHERE id = 1').get() ||
-      {}) as { custom_domain?: string; quicksupport_custom_domain?: string };
+    const nowMs = Date.now();
+    if (!cachedCorsDomains || cachedCorsDomains.expiresAt <= nowMs) {
+      try {
+        const settings = (db.prepare('SELECT custom_domain, quicksupport_custom_domain FROM settings WHERE id = 1').get() ||
+          {}) as { custom_domain?: string; quicksupport_custom_domain?: string };
+        cachedCorsDomains = {
+          customDomain: settings.custom_domain,
+          qsCustomDomain: settings.quicksupport_custom_domain,
+          expiresAt: nowMs + SECURITY_HEADER_CACHE_TTL_MS
+        };
+      } catch {
+        cachedCorsDomains = { expiresAt: nowMs + 2000 };
+      }
+    }
 
-    const configuredHosts = [settings.custom_domain, settings.quicksupport_custom_domain]
-      .filter(Boolean)
-      .map((val) => {
-        const s = String(val).trim();
-        try {
-          return s.includes('://') ? new URL(s).hostname.toLowerCase() : s.split('/')[0].split(':')[0].toLowerCase();
-        } catch {
-          return s.toLowerCase();
+    for (const val of [cachedCorsDomains.customDomain, cachedCorsDomains.qsCustomDomain]) {
+      if (!val) continue;
+      const s = String(val).trim();
+      if (!s) continue;
+      try {
+        if (s.includes('://')) {
+          if (new URL(s).origin.toLowerCase() === normalizedOrigin) return true;
+        } else {
+          const cleanHost = s.split('/')[0].toLowerCase();
+          if (
+            normalizedOrigin === `https://${cleanHost}` ||
+            (process.env.NODE_ENV !== 'production' && normalizedOrigin === `http://${cleanHost}`)
+          ) {
+            return true;
+          }
         }
-      });
-
-    if (configuredHosts.includes(host)) {
-      return true;
+      } catch {
+        // Ignore malformed configured domain
+      }
     }
 
     if (process.env.VITRINE_ALLOWED_ORIGINS) {
-      const extras = process.env.VITRINE_ALLOWED_ORIGINS.split(',').map((o) => o.trim().toLowerCase());
-      if (extras.includes(origin.toLowerCase()) || extras.includes(host)) {
-        return true;
+      const extras = process.env.VITRINE_ALLOWED_ORIGINS.split(',')
+        .map((o) => o.trim().toLowerCase())
+        .filter(Boolean);
+      for (const extra of extras) {
+        if (extra.includes('://')) {
+          if (extra === normalizedOrigin) return true;
+        } else if (
+          normalizedOrigin === `https://${extra}` ||
+          (process.env.NODE_ENV !== 'production' && normalizedOrigin === `http://${extra}`)
+        ) {
+          return true;
+        }
       }
     }
 
@@ -166,6 +207,11 @@ export function isAllowedCorsOrigin(origin: string | undefined, requestHost?: st
 }
 
 function buildContentSecurityPolicy(): string {
+  const nowMs = Date.now();
+  if (cachedCspResult && cachedCspResult.expiresAt > nowMs) {
+    return cachedCspResult.value;
+  }
+
   const frameOrigins = new Set<string>(["'self'"]);
   try {
     const s = db.prepare('SELECT meshcentral_url FROM settings WHERE id = 1').get() as { meshcentral_url?: string } | undefined;
@@ -185,7 +231,7 @@ function buildContentSecurityPolicy(): string {
     // DB initializing
   }
 
-  return [
+  const csp = [
     "default-src 'self'",
     "script-src 'self'",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
@@ -198,6 +244,9 @@ function buildContentSecurityPolicy(): string {
     "base-uri 'self'",
     "frame-ancestors 'self'"
   ].join('; ');
+
+  cachedCspResult = { value: csp, expiresAt: nowMs + SECURITY_HEADER_CACHE_TTL_MS };
+  return csp;
 }
 
 async function startServer() {
@@ -230,6 +279,11 @@ async function startServer() {
       // Never block response delivery if header serialization throws
     }
     done(null, payload);
+  });
+
+  await server.register(compress, {
+    global: true,
+    threshold: 1024
   });
 
   await server.register(cors, {
@@ -669,6 +723,9 @@ async function startServer() {
 
     void openTerminalSession();
 
+    let lastTerminalAuthCheck = Date.now();
+    let lastTerminalAuthEpoch = getAuthEpoch();
+
     socket.on('close', () => {
       openGeneration++;
       closeActiveRelay();
@@ -681,31 +738,40 @@ async function startServer() {
 
     socket.on('message', async (message: Buffer) => {
       try {
-        const liveUser = isSessionTokenActive(auth.tokenHash);
-        const currentDev = currentDeviceId ? getDeviceRow(currentDeviceId) : null;
-        const tenantRevoked = Boolean(
-          currentDeviceId && (!currentDev || !canUserAccessTenant(liveUser, currentDev.tenant_id))
-        );
-        if (
-          !liveUser ||
-          !isTechnicianOrAbove(liveUser.role) ||
-          !hasUserPermission(liveUser, 'remote:connect') ||
-          tenantRevoked
-        ) {
-          socket.send(
-            JSON.stringify({
-              type: 'output',
-              data: '\r\n\x1b[31m[Session Terminated] Your session expired or privileges were revoked.\x1b[0m\r\n'
-            })
-          );
-          openGeneration++;
-          closeActiveRelay();
-          socket.close(1008, 'Session expired or revoked');
-          return;
-        }
-        auth.user = liveUser;
-
+        const nowMs = Date.now();
+        const currentEpoch = getAuthEpoch();
         const parsed = JSON.parse(message.toString());
+        if (
+          nowMs - lastTerminalAuthCheck > 20_000 ||
+          currentEpoch !== lastTerminalAuthEpoch ||
+          parsed.type === 'switch_context'
+        ) {
+          const liveUser = isSessionTokenActive(auth.tokenHash);
+          const currentDev = currentDeviceId ? getDeviceRow(currentDeviceId) : null;
+          const tenantRevoked = Boolean(
+            currentDeviceId && (!currentDev || !canUserAccessTenant(liveUser, currentDev.tenant_id))
+          );
+          if (
+            !liveUser ||
+            !isTechnicianOrAbove(liveUser.role) ||
+            !hasUserPermission(liveUser, 'remote:connect') ||
+            tenantRevoked
+          ) {
+            socket.send(
+              JSON.stringify({
+                type: 'output',
+                data: '\r\n\x1b[31m[Session Terminated] Your session expired or privileges were revoked.\x1b[0m\r\n'
+              })
+            );
+            openGeneration++;
+            closeActiveRelay();
+            socket.close(1008, 'Session expired or revoked');
+            return;
+          }
+          auth.user = liveUser;
+          lastTerminalAuthCheck = nowMs;
+          lastTerminalAuthEpoch = currentEpoch;
+        }
 
         if (parsed.type === 'switch_context') {
           if (parsed.deviceId) {
@@ -1132,6 +1198,8 @@ async function startServer() {
     const authedUser = authCtx?.user || ticketUser;
 
     let authorizedGuest = false;
+    let authorizedGuestGrantId: string | null = null;
+    let authorizedGuestCanGhost = false;
     if (!authedUser && query.ticket) {
       const consumed = consumeEphemeralWsTicket(query.ticket);
       if (consumed?.grantId) {
@@ -1144,6 +1212,8 @@ async function startServer() {
             const modeAllowed = sess.mode === 'ghost' ? Boolean(grant.can_ghost_session) : Boolean(grant.can_remote_screen);
             if (allowedIds.includes(sess.deviceId) && modeAllowed) {
               authorizedGuest = true;
+              authorizedGuestGrantId = String(grant.id);
+              authorizedGuestCanGhost = Boolean(grant.can_ghost_session);
             }
           } catch {}
         }
@@ -1173,6 +1243,10 @@ async function startServer() {
       }
     }
 
+    const isGhostPermitted = authedUser
+      ? (isSuperAdminRole(authedUser.role) || hasUserPermission(authedUser, 'remote:unattended'))
+      : authorizedGuestCanGhost;
+
     if (!mediaHub.attachViewer(sessionId, socket)) {
       try {
         socket.close(1008, 'Session unavailable');
@@ -1180,16 +1254,44 @@ async function startServer() {
       return;
     }
 
+    const sessionTokenHash = authCtx?.tokenHash || (ticketUser ? `ws-ticket-${ticketUser.id}` : null);
+    const mediaAuthTimer = setInterval(() => {
+      try {
+        if (sessionTokenHash) {
+          const liveUser = isSessionTokenActive(sessionTokenHash);
+          const dev = db.prepare('SELECT tenant_id FROM devices WHERE id = ?').get(sess.deviceId) as { tenant_id?: string } | undefined;
+          if (
+            !liveUser ||
+            !dev ||
+            !isTechnicianOrAbove(liveUser.role) ||
+            !hasUserPermission(liveUser, 'remote:connect') ||
+            !canUserAccessTenant(liveUser, dev.tenant_id || null)
+          ) {
+            socket.close(1008, 'Session expired or revoked');
+          }
+        } else if (authorizedGuestGrantId) {
+          const grant = db
+            .prepare('SELECT status, expires_at FROM guest_access_grants WHERE id = ?')
+            .get(authorizedGuestGrantId) as { status?: string; expires_at?: string } | undefined;
+          if (!grant || grant.status !== 'active' || !grant.expires_at || new Date(grant.expires_at).getTime() <= Date.now()) {
+            socket.close(1008, 'Guest access expired or revoked');
+          }
+        }
+      } catch {}
+    }, 20_000);
+    mediaAuthTimer.unref();
+
     socket.on('message', (raw: Buffer | string) => {
       try {
         const msg = JSON.parse(typeof raw === 'string' ? raw : raw.toString('utf8'));
         if (msg && typeof msg === 'object') {
-          mediaHub.forwardViewerMessage(sessionId, msg);
+          mediaHub.forwardViewerMessage(sessionId, msg, isGhostPermitted);
         }
       } catch {}
     });
 
     const cleanup = () => {
+      clearInterval(mediaAuthTimer);
       mediaHub.detachViewer(sessionId, socket);
     };
     socket.on('close', cleanup);
@@ -1199,7 +1301,7 @@ async function startServer() {
   // ============================================================================
   // Intel AMT / vPro Hardware KVM & Serial-Over-LAN Bridges (/ws/amt-kvm, /ws/amt-sol)
   // ============================================================================
-  const authorizeAmtWs = (rawSocket: any, req: any): { socket: any; deviceId: string } | null => {
+  const authorizeAmtWs = (rawSocket: any, req: any): { socket: any; deviceId: string; sessionTokenHash: string } | null => {
     const socket = (rawSocket as any).socket || rawSocket;
     if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, req.headers.host)) {
       try {
@@ -1234,18 +1336,46 @@ async function startServer() {
       } catch {}
       return null;
     }
-    return { socket, deviceId };
+    return {
+      socket,
+      deviceId,
+      sessionTokenHash: authCtx?.tokenHash || `ws-ticket-${authedUser.id}`
+    };
+  };
+
+  const attachAmtSessionWatchdog = (socket: any, deviceId: string, sessionTokenHash: string) => {
+    const timer = setInterval(() => {
+      try {
+        const liveUser = isSessionTokenActive(sessionTokenHash);
+        const dev = db.prepare('SELECT tenant_id FROM devices WHERE id = ?').get(deviceId) as { tenant_id?: string } | undefined;
+        if (
+          !liveUser ||
+          !dev ||
+          !isTechnicianOrAbove(liveUser.role) ||
+          !hasUserPermission(liveUser, 'remote:connect') ||
+          !canUserAccessTenant(liveUser, dev.tenant_id || null)
+        ) {
+          socket.close(1008, 'Session expired or revoked');
+        }
+      } catch {}
+    }, 20_000);
+    timer.unref();
+    const stopTimer = () => clearInterval(timer);
+    socket.on('close', stopTimer);
+    socket.on('error', stopTimer);
   };
 
   server.get('/ws/amt-kvm/:deviceId', { websocket: true }, (rawSocket, req) => {
     const ctx = authorizeAmtWs(rawSocket, req);
     if (!ctx) return;
+    attachAmtSessionWatchdog(ctx.socket, ctx.deviceId, ctx.sessionTokenHash);
     void handleAmtKvmWebSocket(ctx.socket, ctx.deviceId);
   });
 
   server.get('/ws/amt-sol/:deviceId', { websocket: true }, (rawSocket, req) => {
     const ctx = authorizeAmtWs(rawSocket, req);
     if (!ctx) return;
+    attachAmtSessionWatchdog(ctx.socket, ctx.deviceId, ctx.sessionTokenHash);
     void handleAmtSolWebSocket(ctx.socket, ctx.deviceId);
   });
 
@@ -1306,7 +1436,7 @@ async function startServer() {
     console.log(`\n[Vitrine RMM] Received ${signal} — shutting down cleanly...`);
     stopScheduler();
     amtMpsServer.stop();
-    mediaHub.shutdown();
+    await mediaHub.shutdown();
     agentSocketHub.shutdown();
     try {
       await server.close();

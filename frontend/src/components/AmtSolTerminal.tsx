@@ -52,7 +52,7 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
     } catch {}
     termRef.current = term;
 
-    term.writeln(`\x1b[36m[Intel AMT SOL]\x1b[0m Connecting to ${hostname} (/ws/amt-sol/${deviceId})...`);
+    term.writeln(`\x1b[36m[Serial Console]\x1b[0m Connecting to ${hostname}...`);
 
     const onDataDisp = term.onData((data) => {
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -91,12 +91,12 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
               const dt = String(msg.detail || '');
               setSolStatus({
                 state: st,
-                transport: msg.transport ? String(msg.transport).toUpperCase() : 'CIRA / TCP',
+                transport: msg.transport ? String(msg.transport).toUpperCase() : 'Out-of-Band',
                 detail: dt
               });
               if (dt) {
                 const color = st === 'connected' ? '32' : st === 'error' || st === 'unavailable' ? '31' : '36';
-                term.writeln(`\r\n\x1b[${color}m[AMT SOL ${st.toUpperCase()}]\x1b[0m ${dt}`);
+                term.writeln(`\r\n\x1b[${color}m[Serial Console]\x1b[0m ${dt}`);
               }
             }
           } catch {}
@@ -108,7 +108,7 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
           setSolStatus((prev) => ({
             ...prev,
             state: 'unavailable',
-            detail: prev.detail || 'Intel AMT SOL WebSocket connection closed.'
+            detail: prev.detail || 'Serial console connection closed.'
           }));
         }
       };
@@ -130,14 +130,14 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
   const handleSendBreak = () => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'break' }));
-      termRef.current?.writeln('\r\n\x1b[33m[AMT SOL]\x1b[0m Sent RS-232 serial BREAK signal.');
+      termRef.current?.writeln('\r\n\x1b[33m[Serial Console]\x1b[0m Sent serial BREAK signal.');
     }
   };
 
   const handleSendCad = () => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'ctrl_alt_del' }));
-      termRef.current?.writeln('\r\n\x1b[33m[AMT SOL]\x1b[0m Sent serial Delete / Reboot sequence.');
+      termRef.current?.writeln('\r\n\x1b[33m[Serial Console]\x1b[0m Sent serial reboot sequence.');
     }
   };
 
@@ -146,7 +146,7 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
     try {
       const res = await dispatchDeviceAmtPower(deviceId, 'boot_sol');
       termRef.current?.writeln(
-        `\r\n\x1b[${res.success ? '32' : '31'}m[AMT WS-MAN]\x1b[0m ${res.detail || res.error || 'Boot-to-BIOS (SOL) dispatched'}`
+        `\r\n\x1b[${res.success ? '32' : '31'}m[Hardware Power]\x1b[0m ${res.detail || res.error || 'Boot-to-BIOS requested'}`
       );
     } finally {
       setBootingBios(false);
@@ -171,7 +171,7 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
           <span className={`status-pill ${solStatus.state === 'connected' ? 'status-online' : 'status-reboot'}`} style={{ fontSize: '0.68rem' }}>
-            {solStatus.state === 'connected' ? 'AMT SOL ACTIVE' : solStatus.state.toUpperCase()}
+            {solStatus.state === 'connected' ? 'Connected' : solStatus.state === 'connecting' ? 'Connecting' : 'Disconnected'}
           </span>
           <span>
             <Cpu size={12} style={{ verticalAlign: 'middle', marginRight: '0.3rem' }} />

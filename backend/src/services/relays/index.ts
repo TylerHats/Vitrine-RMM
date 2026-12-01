@@ -166,11 +166,14 @@ export function resolveActiveRelayForScope(params: {
     if (!cand.id || seen.has(cand.id)) continue;
     seen.add(cand.id);
     const dev = db
-      .prepare('SELECT id, hostname, os_type, ip_address, status, lifecycle_state FROM devices WHERE id = ?')
+      .prepare('SELECT id, tenant_id, hostname, os_type, ip_address, status, lifecycle_state FROM devices WHERE id = ?')
       .get(cand.id) as any;
     if (!dev || (dev.lifecycle_state && dev.lifecycle_state !== 'active')) {
       offlineRelays.push({ id: cand.id, hostname: dev?.hostname || cand.id, slot: cand.slot });
       continue;
+    }
+    if (params.tenantId && dev.tenant_id && dev.tenant_id !== params.tenantId) {
+      continue; // Enforce tenant isolation across explicit/site/tenant relay bindings (C5)
     }
     const wsConnected = agentSocketHub.isConnected(dev.id);
     const isOnline = wsConnected || dev.status === 'online';
@@ -318,6 +321,47 @@ export function listRelayConfiguration(allowedTenants: string[] | null) {
     });
   }
 
+  const resolveInMem = (ids: Array<{ id: string | null | undefined; slot: ResolvedRelayCandidate['slot'] }>): ResolvedRelayCandidate => {
+    const offlineRelays: Array<{ id: string; hostname: string; slot: string }> = [];
+    const seen = new Set<string>();
+    for (const c of ids) {
+      if (!c.id || seen.has(c.id)) continue;
+      seen.add(c.id);
+      const d = devMap.get(c.id);
+      if (!d) {
+        offlineRelays.push({ id: c.id, hostname: c.id, slot: c.slot });
+        continue;
+      }
+      if (d.wsConnected || d.status === 'online') {
+        return {
+          relayDeviceId: d.id,
+          hostname: d.hostname,
+          osType: d.osType,
+          ipAddress: d.ipAddress,
+          slot: c.slot,
+          online: true,
+          wsConnected: Boolean(d.wsConnected),
+          failoverUsed: offlineRelays.length > 0 || c.slot.endsWith('fallback'),
+          offlineRelays
+        };
+      }
+      offlineRelays.push({ id: d.id, hostname: d.hostname || c.id, slot: c.slot });
+    }
+    return {
+      relayDeviceId: null,
+      hostname: undefined,
+      osType: undefined,
+      ipAddress: undefined,
+      slot: 'none',
+      online: false,
+      wsConnected: false,
+      failoverUsed: false,
+      offlineRelays
+    };
+  };
+
+  const tenantMap = new Map(tenants.map((t) => [t.id, t]));
+
   return {
     tenants: tenants.map((t) => ({
       id: t.id,
@@ -326,19 +370,30 @@ export function listRelayConfiguration(allowedTenants: string[] | null) {
       fallbackRelayDeviceId: t.fallback_relay_device_id || null,
       primaryRelay: t.primary_relay_device_id ? devMap.get(t.primary_relay_device_id) || null : null,
       fallbackRelay: t.fallback_relay_device_id ? devMap.get(t.fallback_relay_device_id) || null : null,
-      resolved: resolveActiveRelayForScope({ tenantId: t.id })
+      resolved: resolveInMem([
+        { id: t.primary_relay_device_id, slot: 'tenant_primary' },
+        { id: t.fallback_relay_device_id, slot: 'tenant_fallback' }
+      ])
     })),
-    sites: sites.map((s) => ({
-      id: s.id,
-      tenantId: s.tenant_id,
-      name: s.name,
-      subnet: s.subnet,
-      primaryRelayDeviceId: s.primary_relay_device_id || null,
-      fallbackRelayDeviceId: s.fallback_relay_device_id || null,
-      primaryRelay: s.primary_relay_device_id ? devMap.get(s.primary_relay_device_id) || null : null,
-      fallbackRelay: s.fallback_relay_device_id ? devMap.get(s.fallback_relay_device_id) || null : null,
-      resolved: resolveActiveRelayForScope({ tenantId: s.tenant_id, siteId: s.id })
-    })),
+    sites: sites.map((s) => {
+      const pt = tenantMap.get(s.tenant_id);
+      return {
+        id: s.id,
+        tenantId: s.tenant_id,
+        name: s.name,
+        subnet: s.subnet,
+        primaryRelayDeviceId: s.primary_relay_device_id || null,
+        fallbackRelayDeviceId: s.fallback_relay_device_id || null,
+        primaryRelay: s.primary_relay_device_id ? devMap.get(s.primary_relay_device_id) || null : null,
+        fallbackRelay: s.fallback_relay_device_id ? devMap.get(s.fallback_relay_device_id) || null : null,
+        resolved: resolveInMem([
+          { id: s.primary_relay_device_id, slot: 'site_primary' },
+          { id: s.fallback_relay_device_id, slot: 'site_fallback' },
+          { id: pt?.primary_relay_device_id, slot: 'tenant_primary' },
+          { id: pt?.fallback_relay_device_id, slot: 'tenant_fallback' }
+        ])
+      };
+    }),
     candidates: devices.map((d) => devMap.get(d.id))
   };
 }

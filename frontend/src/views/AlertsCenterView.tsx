@@ -468,7 +468,7 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
                     <option value="teams">Microsoft Teams Adaptive Card</option>
                     <option value="discord">Discord Webhook</option>
                     <option value="pagerduty">PagerDuty Events API v2</option>
-                    <option value="webhook">Generic JSON HMAC-SHA256 Webhook</option>
+                    <option value="webhook">Custom Webhook (JSON)</option>
                   </select>
                 </div>
                 <div>
@@ -502,7 +502,7 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
 
               <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr 1fr auto', gap: '0.75rem', alignItems: 'end' }}>
                 <div>
-                  <label className="form-label">Webhook Endpoint URL (SSRF-Validated HTTPS)</label>
+                  <label className="form-label">Webhook Endpoint URL (HTTPS)</label>
                   <input
                     type="text"
                     className="glass-input"
@@ -522,7 +522,7 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="form-label">HMAC Signing Secret (Vaulted)</label>
+                  <label className="form-label">Signing Secret (Optional)</label>
                   <input
                     type="password"
                     className="glass-input"

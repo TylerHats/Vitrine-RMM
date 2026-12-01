@@ -1,6 +1,6 @@
 {
   "name": "vitrine-rmm-backend",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "type": "module",
   "description": "Backend API and MeshCentral 2 bridge for Vitrine RMM",
   "main": "dist/server.js",
@@ -14,6 +14,7 @@
     "seed": "node --input-type=module -e \"import('./dist/db/index.js').then(m => m.initDatabase())\""
   },
   "dependencies": {
+    "@fastify/compress": "^9.3.1",
     "@fastify/cors": "^11.4.1",
     "@fastify/websocket": "^11.3.7",
     "better-sqlite3": "^11.8.1",

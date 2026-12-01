@@ -89,19 +89,19 @@ export const ShadowItView: React.FC<ShadowItViewProps> = ({ selectedTenantId = '
                       }`}
                       style={{ fontSize: '0.68rem', textTransform: 'uppercase' }}
                     >
-                      {d.risk_level}
+                      {String(d.risk_level || '').replace(/\b\w/g, (c) => c.toUpperCase())}
                     </span>
                   </td>
                   <td>
                     <strong>{d.app_name}</strong>
                     <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>{d.detected_path}</div>
                   </td>
-                  <td style={{ fontSize: '0.76rem' }}>{String(d.category || '').replace(/_/g, ' ')}</td>
+                  <td style={{ fontSize: '0.76rem' }}>{String(d.category || '').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())}</td>
                   <td><strong>{d.hostname || d.device_id}</strong></td>
                   <td style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{d.tenant_name || 'Global'}</td>
                   <td>
                     <span className={`status-pill ${d.status === 'approved' || d.status === 'remediated' ? 'status-online' : 'status-reboot'}`} style={{ fontSize: '0.68rem' }}>
-                      {d.status}
+                      {String(d.status || '').replace(/\b\w/g, (c) => c.toUpperCase())}
                     </span>
                   </td>
                   <td style={{ textAlign: 'right' }}>
@@ -142,7 +142,7 @@ export const ShadowItView: React.FC<ShadowItViewProps> = ({ selectedTenantId = '
                               }
                             }}
                           >
-                            <Eye size={12} /> Ack
+                            <Eye size={12} /> Acknowledge
                           </button>
                         )}
                         {d.status !== 'remediated' && (

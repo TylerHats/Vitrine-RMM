@@ -1,9 +1,10 @@
 import crypto from 'crypto';
 import type { FastifyRequest } from 'fastify';
 import { db } from '../../db/index.js';
-import { decryptVaultSecret } from '../vault/index.js';
+import { decryptVaultSecret, computeAgentTokenHash } from '../vault/index.js';
 import { processAgentCheckin, processAgentTaskResult } from './checkinProcessor.js';
 import { mediaHub } from '../media/mediaHub.js';
+import { registerConsentPromptSender, recordAgentConsentResponse } from '../consent/index.js';
 
 interface ConnectedAgentSession {
   socket: any;
@@ -12,7 +13,6 @@ interface ConnectedAgentSession {
   variant: string;
   connectedAt: number;
   lastPongAt: number;
-  pingTimer: ReturnType<typeof setInterval>;
 }
 
 interface PendingRpcWaiter {
@@ -41,12 +41,36 @@ class AgentSocketHub {
   private sessions = new Map<string, ConnectedAgentSession>();
   private pendingRpc = new Map<string, PendingRpcWaiter>();
   private activePtys = new Map<string, ActivePtyWaiter>();
+  private heartbeatTimer: ReturnType<typeof setInterval>;
 
   constructor() {
     mediaHub.registerCommandSender((deviceId, payload) => this.sendMediaCommand(deviceId, payload));
+    registerConsentPromptSender((deviceId, payload) => this.sendConsentPrompt(deviceId, payload));
+    this.heartbeatTimer = setInterval(() => {
+      const now = Date.now();
+      for (const session of this.sessions.values()) {
+        if (now - session.lastPongAt > 70_000 || session.socket.readyState !== 1) {
+          try {
+            session.socket.terminate ? session.socket.terminate() : session.socket.close(4000, 'Heartbeat timeout');
+          } catch {}
+          continue;
+        }
+        try {
+          if (typeof session.socket.ping === 'function') session.socket.ping();
+        } catch {}
+        this.sendJson(session.socket, { type: 'ping', ts: now });
+      }
+    }, 25_000);
+    if (typeof this.heartbeatTimer.unref === 'function') this.heartbeatTimer.unref();
   }
 
   public sendMediaCommand(deviceId: string, payload: Record<string, any>): boolean {
+    const sess = this.sessions.get(deviceId);
+    if (!sess || sess.socket.readyState !== 1) return false;
+    return this.sendJson(sess.socket, payload);
+  }
+
+  public sendConsentPrompt(deviceId: string, payload: Record<string, any>): boolean {
     const sess = this.sessions.get(deviceId);
     if (!sess || sess.socket.readyState !== 1) return false;
     return this.sendJson(sess.socket, payload);
@@ -62,9 +86,11 @@ class AgentSocketHub {
   }
 
   private resolveClientIp(req: FastifyRequest): string {
-    const xff = req.headers['x-forwarded-for'];
-    if (typeof xff === 'string' && xff.trim()) {
-      return xff.split(',')[0].trim();
+    if (process.env.VITRINE_TRUST_PROXY === 'true') {
+      const xff = req.headers['x-forwarded-for'];
+      if (typeof xff === 'string' && xff.trim()) {
+        return xff.split(',')[0].trim();
+      }
     }
     return req.ip || '127.0.0.1';
   }
@@ -78,24 +104,53 @@ class AgentSocketHub {
     | null {
     if (!token) return null;
 
+    const AUTH_DEV_COLS =
+      'id, tenant_id, agent_auth_token, agent_token_hash, agent_binary_variant, quarantined, lifecycle_state, status, os_type, hostname, device_role, site_id';
+
     if (deviceIdHint) {
       const candidate = db
-        .prepare("SELECT * FROM devices WHERE id = ? AND COALESCE(lifecycle_state, 'active') != 'archived'")
+        .prepare(`SELECT ${AUTH_DEV_COLS} FROM devices WHERE id = ? AND COALESCE(lifecycle_state, 'active') != 'archived'`)
         .get(deviceIdHint) as any;
       if (candidate?.agent_auth_token) {
         const plain = decryptVaultSecret(candidate.agent_auth_token);
         if (plain && constantTimeEquals(plain, token)) {
+          if (!candidate.agent_token_hash) {
+            try {
+              db.prepare('UPDATE devices SET agent_token_hash = ? WHERE id = ?').run(computeAgentTokenHash(token), candidate.id);
+            } catch {}
+          }
           return { kind: 'device', device: candidate };
         }
       }
     }
 
-    const candidates = db
-      .prepare("SELECT * FROM devices WHERE agent_auth_token IS NOT NULL AND COALESCE(lifecycle_state, 'active') != 'archived'")
+    const tokenHmac = computeAgentTokenHash(token);
+    if (tokenHmac) {
+      const indexed = db
+        .prepare(
+          `SELECT ${AUTH_DEV_COLS} FROM devices WHERE agent_token_hash = ? AND COALESCE(lifecycle_state, 'active') != 'archived' LIMIT 1`
+        )
+        .get(tokenHmac) as any;
+      if (indexed?.agent_auth_token) {
+        const plain = decryptVaultSecret(indexed.agent_auth_token);
+        if (plain && constantTimeEquals(plain, token)) {
+          return { kind: 'device', device: indexed };
+        }
+      }
+    }
+
+    // Legacy fallback ONLY for rows missing agent_token_hash backfill (lazily populates hash on hit)
+    const legacyCandidates = db
+      .prepare(
+        `SELECT ${AUTH_DEV_COLS} FROM devices WHERE agent_auth_token IS NOT NULL AND agent_token_hash IS NULL AND COALESCE(lifecycle_state, 'active') != 'archived'`
+      )
       .all() as any[];
-    for (const dev of candidates) {
+    for (const dev of legacyCandidates) {
       const plain = decryptVaultSecret(dev.agent_auth_token);
       if (plain && constantTimeEquals(plain, token)) {
+        try {
+          if (tokenHmac) db.prepare('UPDATE devices SET agent_token_hash = ? WHERE id = ?').run(tokenHmac, dev.id);
+        } catch {}
         return { kind: 'device', device: dev };
       }
     }
@@ -162,8 +217,7 @@ class AgentSocketHub {
 
   public handleConnection(socket: any, req: FastifyRequest): void {
     const query = (req.query || {}) as Record<string, string>;
-    const headerTok = String(req.headers['x-vitrine-agent-token'] || '').trim();
-    const token = headerTok || String(query.token || '').trim();
+    const token = String(req.headers['x-vitrine-agent-token'] || '').trim();
     const deviceIdHint = String(req.headers['x-vitrine-device-id'] || query.deviceId || '').trim();
 
     const auth = this.authenticateToken(token, deviceIdHint || undefined);
@@ -200,7 +254,6 @@ class AgentSocketHub {
     const dev = auth.device;
     const prev = this.sessions.get(dev.id);
     if (prev) {
-      clearInterval(prev.pingTimer);
       try {
         prev.socket.close(4001, 'Replaced by newer agent session');
       } catch {}
@@ -215,26 +268,8 @@ class AgentSocketHub {
       tenantId: dev.tenant_id,
       variant,
       connectedAt: Date.now(),
-      lastPongAt: Date.now(),
-      pingTimer: setInterval(() => {
-        const cur = this.sessions.get(dev.id);
-        if (!cur || cur !== session) {
-          clearInterval(session.pingTimer);
-          return;
-        }
-        if (Date.now() - session.lastPongAt > 70_000 || socket.readyState !== 1) {
-          try {
-            socket.terminate ? socket.terminate() : socket.close(4000, 'Heartbeat timeout');
-          } catch {}
-          return;
-        }
-        try {
-          if (typeof socket.ping === 'function') socket.ping();
-        } catch {}
-        this.sendJson(socket, { type: 'ping', ts: Date.now() });
-      }, 25_000)
+      lastPongAt: Date.now()
     };
-    if (typeof session.pingTimer.unref === 'function') session.pingTimer.unref();
 
     this.sessions.set(dev.id, session);
 
@@ -270,10 +305,13 @@ class AgentSocketHub {
           const sidLen = buf[4];
           if (sidLen > 0 && 9 + sidLen < buf.length) {
             const sessionId = buf.subarray(5, 5 + sidLen).toString('utf8');
-            const width = buf.readUInt16BE(5 + sidLen);
-            const height = buf.readUInt16BE(7 + sidLen);
-            const jpegBuf = buf.subarray(9 + sidLen);
-            mediaHub.handleAgentFrame(sessionId, width, height, jpegBuf);
+            const msess = mediaHub.getSession(sessionId);
+            if (msess && msess.deviceId === dev.id) {
+              const width = buf.readUInt16BE(5 + sidLen);
+              const height = buf.readUInt16BE(7 + sidLen);
+              const jpegBuf = buf.subarray(9 + sidLen);
+              mediaHub.handleAgentFrame(sessionId, width, height, jpegBuf);
+            }
           }
           return;
         }
@@ -289,7 +327,8 @@ class AgentSocketHub {
         if (msgType === 'media_frame') {
           const sessionId = String(msg.sessionId || '').trim();
           const jpegB64 = String(msg.jpegB64 || '');
-          if (sessionId && jpegB64) {
+          const msess = sessionId ? mediaHub.getSession(sessionId) : null;
+          if (msess && msess.deviceId === dev.id && jpegB64) {
             try {
               const jpegBuf = Buffer.from(jpegB64, 'base64');
               mediaHub.handleAgentFrame(
@@ -305,8 +344,19 @@ class AgentSocketHub {
 
         if (msgType === 'media_status') {
           const sessionId = String(msg.sessionId || '').trim();
-          if (sessionId) {
+          const msess = sessionId ? mediaHub.getSession(sessionId) : null;
+          if (msess && msess.deviceId === dev.id) {
             mediaHub.handleAgentStatus(sessionId, msg);
+          }
+          return;
+        }
+
+        if (msgType === 'consent_response') {
+          const reqId = String(msg.requestId || '').trim();
+          const decision = String(msg.decision || 'deny').trim();
+          const respondedBy = typeof msg.respondedBy === 'string' ? msg.respondedBy : undefined;
+          if (reqId) {
+            recordAgentConsentResponse(dev.id, reqId, decision, respondedBy);
           }
           return;
         }
@@ -440,7 +490,6 @@ class AgentSocketHub {
       });
 
       const cleanup = () => {
-        clearInterval(session.pingTimer);
         for (const [ptyId, pw] of this.activePtys.entries()) {
           if (pw.deviceId === dev.id) {
             this.activePtys.delete(ptyId);
@@ -489,6 +538,14 @@ class AgentSocketHub {
         payload = JSON.parse(task.payload_json);
       } catch {
         payload = {};
+      }
+    }
+    if (payload && typeof payload === 'object' && typeof payload.resticPasswordEncrypted === 'string' && payload.resticPasswordEncrypted) {
+      payload = { ...payload };
+      const decryptedPass = decryptVaultSecret(payload.resticPasswordEncrypted);
+      delete payload.resticPasswordEncrypted;
+      if (decryptedPass) {
+        payload.env = { ...(payload.env || {}), VITRINE_PARAM_RESTIC_PASSWORD: decryptedPass };
       }
     }
 
@@ -630,8 +687,8 @@ class AgentSocketHub {
   }
 
   public shutdown(): void {
+    clearInterval(this.heartbeatTimer);
     for (const [devId, sess] of this.sessions.entries()) {
-      clearInterval(sess.pingTimer);
       try {
         sess.socket.close(1001, 'Server shutting down');
       } catch {}

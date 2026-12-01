@@ -491,7 +491,7 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
       `Generated: ${new Date().toISOString()}`,
       '',
       'IMPORTANT: Store this passphrase in an external password manager (1Password, Bitwarden, Keeper).',
-      'You will need this passphrase to decrypt .vrmm-backup.gz archives during bare-metal or cross-host disaster recovery.',
+      'You will need this passphrase to decrypt server backup archives during bare-metal or cross-host disaster recovery.',
       '',
       `AES-256-GCM Backup Passphrase:`,
       passphrase
@@ -762,12 +762,12 @@ ingress:
   };
 
   const steps = [
-    { num: 1, title: '1. Brand & GUI', icon: Palette },
-    { num: 2, title: '2. Legacy Import (Optional)', icon: Server },
-    { num: 3, title: '3. Code Signing', icon: KeyRound },
-    { num: 4, title: '4. Proxy & Self-Test', icon: Lock },
-    { num: 5, title: '5. SMTP & Alerts', icon: Mail },
-    { num: 6, title: '6. SSO & Backups', icon: HardDrive }
+    { num: 1, title: 'Brand & Appearance', icon: Palette },
+    { num: 2, title: 'Legacy Import (Optional)', icon: Server },
+    { num: 3, title: 'Code Signing', icon: KeyRound },
+    { num: 4, title: 'Proxy & Connectivity', icon: Lock },
+    { num: 5, title: 'Email & Alerts', icon: Mail },
+    { num: 6, title: 'SSO & Backups', icon: HardDrive }
   ];
 
   return (
@@ -900,9 +900,9 @@ ingress:
                     value={formData.theme_mode || 'system'}
                     onChange={(e) => setFormData({ ...formData, theme_mode: e.target.value as 'system' | 'dark' | 'light' })}
                   >
-                    <option value="system">System / Browser Auto (Respects OS Light/Dark)</option>
-                    <option value="dark">Force Dark Glassmorphic</option>
-                    <option value="light">Force Daylight Crisp Light</option>
+                    <option value="system">Match Operating System Theme</option>
+                    <option value="dark">Dark</option>
+                    <option value="light">Light</option>
                   </select>
                 </div>
 
@@ -913,9 +913,9 @@ ingress:
                     value={formData.tray_theme_mode || 'system'}
                     onChange={(e) => setFormData({ ...formData, tray_theme_mode: e.target.value as 'system' | 'dark' | 'light' })}
                   >
-                    <option value="system">OS Registry Auto (AppsUseLightTheme / Dark)</option>
-                    <option value="dark">Always Dark Tray &amp; HUD</option>
-                    <option value="light">Always Light Tray &amp; HUD</option>
+                    <option value="system">Match Operating System Theme</option>
+                    <option value="dark">Always Dark</option>
+                    <option value="light">Always Light</option>
                   </select>
                 </div>
 
@@ -940,7 +940,7 @@ ingress:
 
               <div style={{ background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--glass-border)', padding: '1rem', borderRadius: '8px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                 <div className="form-group">
-                  <label className="form-label">Modern Vitrine Installer Architecture</label>
+                  <label className="form-label">Installer Experience</label>
                   <select
                     className="glass-select"
                     value={formData.installer_gui_style || 'modern_glass'}
@@ -952,8 +952,8 @@ ingress:
                     }
                   >
                     <option value="modern_glass">Branded Guided Installer (Recommended)</option>
-                    <option value="silent_headless">Zero-Touch Silent Service Installer (GPO / Intune)</option>
-                    <option value="native_ms2">Stock MeshCentral 2 Native Dialog</option>
+                    <option value="silent_headless">Silent Background Installer (GPO / MDM)</option>
+                    <option value="native_ms2">Legacy MeshCentral Installer</option>
                   </select>
                 </div>
 
@@ -1045,8 +1045,8 @@ ingress:
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
               <div style={{ background: 'rgba(16, 185, 129, 0.1)', border: '1px solid rgba(16, 185, 129, 0.3)', padding: '0.75rem 1rem', borderRadius: '8px', fontSize: '0.78rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
                 <div>
-                  <strong style={{ color: '#34d399' }}>✓ Native WSS Core Ready (MeshCentral Not Required):</strong>{' '}
-                  Vitrine operates natively via compiled WSS agents and needs zero external MeshCentral setup. Skip directly to Step 3 unless migrating from an existing MeshCentral 2 fleet.
+                  <strong style={{ color: '#34d399' }}>✓ Standalone Mode Ready:</strong>{' '}
+                  Legacy MeshCentral import is optional. Skip this step unless migrating existing MeshCentral devices.
                 </div>
                 <button
                   type="button"
@@ -1054,26 +1054,26 @@ ingress:
                   style={{ fontSize: '0.74rem', padding: '0.32rem 0.7rem', whiteSpace: 'nowrap' }}
                   onClick={() => setStep(3)}
                 >
-                  Skip &amp; Continue Natively →
+                  Skip This Step →
                 </button>
               </div>
               {localMesh?.detected ? (
                 <div style={{ background: 'rgba(56, 189, 248, 0.08)', border: '1px solid rgba(56, 189, 248, 0.28)', padding: '0.75rem 1rem', borderRadius: '8px', fontSize: '0.78rem' }}>
-                  <strong style={{ color: '#38bdf8' }}>Optional Local MeshCentral 2 Instance Detected ({localMesh.installDir || localMesh.serviceName}):</strong>{' '}
-                  Connect below if you want to import devices or transfer endpoints via Agent Migrations later.
+                  <strong style={{ color: '#38bdf8' }}>Optional Local MeshCentral Installation Detected ({localMesh.serviceName || localMesh.installDir}):</strong>{' '}
+                  Connect below if you want to import devices or transition endpoints later.
                 </div>
               ) : (
                 <div style={{ background: 'rgba(148, 163, 184, 0.08)', border: '1px solid var(--glass-border)', padding: '0.75rem 1rem', borderRadius: '8px', fontSize: '0.78rem', color: 'var(--text-dim)' }}>
                   <strong style={{ color: 'var(--text-main)' }}>
-                    {localMesh?.deploymentMode === 'docker' ? '🐳 Docker Native Deployment' : '🖥️ Standalone Native Host'}:
+                    {localMesh?.deploymentMode === 'docker' ? 'Docker Deployment' : 'Linux Server Deployment'}:
                   </strong>{' '}
-                  No local MeshCentral service detected. Leave blank to run purely on native Vitrine WSS agents, or enter an external MeshCentral URL if importing an existing fleet.
+                  No local MeshCentral service detected. Leave blank to run solely with native Vitrine agents, or enter an external MeshCentral URL if importing an existing fleet.
                 </div>
               )}
 
               <div style={{ display: 'grid', gridTemplateColumns: '1.5fr auto', gap: '0.85rem', alignItems: 'end' }}>
                 <div className="form-group" style={{ marginBottom: 0 }}>
-                  <label className="form-label">Primary MeshCentral 2 Server Endpoint URL</label>
+                  <label className="form-label">Primary MeshCentral Server URL</label>
                   <input
                     type="text"
                     className="glass-input"
@@ -1102,7 +1102,7 @@ ingress:
                     <input
                       type="text"
                       className="glass-input"
-                      placeholder={meshTokenInitiallyMasked ? 'Saved in vault (leave blank to keep)' : '~t:AbCdEf123456 (or admin)'}
+                      placeholder={meshTokenInitiallyMasked ? 'Saved (leave blank to keep)' : 'Token Username (or admin)'}
                       value={meshTokenUser}
                       onChange={(e) => handleMeshTokenUserChange(e.target.value)}
                     />
@@ -1121,11 +1121,11 @@ ingress:
                 </div>
               ) : (
                 <div className="form-group">
-                  <label className="form-label">Combined Login Token / Base64 x-meshauth / Cookie Token</label>
+                  <label className="form-label">API / Login Token</label>
                   <input
                     type="password"
                     className="glass-input"
-                    placeholder="~t:TokenUser:TokenPass or base64(user),base64(pass)"
+                    placeholder="Paste your single-line login token"
                     value={formData.meshcentral_api_token || ''}
                     onChange={(e) => setFormData({ ...formData, meshcentral_api_token: e.target.value })}
                   />
@@ -2115,7 +2115,7 @@ ingress:
                   </div>
                 </div>
                 <div style={{ fontSize: '0.77rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>
-                  All <code>.vrmm-backup.gz</code> archives are encrypted with AES-256-GCM. Save your recovery passphrase in 1Password/Bitwarden now—or set a custom passphrase below—so you can restore backups on a replacement server if this host is ever lost.
+                  All server backup archives are end-to-end encrypted. Save your recovery passphrase in a secure password manager now — or set a custom passphrase below — so you can restore backups on a replacement server if this host is ever lost.
                 </div>
 
                 {backupKeyError && (
@@ -2247,7 +2247,7 @@ ingress:
 
               <div style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--primary)' }}>
-                  UNIFIED SELF-BACKUP &amp; PRE-UPDATE SNAPSHOT SCHEDULE
+                  SYSTEM BACKUP SCHEDULE
                 </div>
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '1rem' }}>
@@ -2270,7 +2270,7 @@ ingress:
                   </div>
 
                   <div className="form-group">
-                    <label className="form-label">Keep Last N Backups</label>
+                    <label className="form-label">Backups to Retain</label>
                     <input
                       type="number"
                       className="glass-input"
@@ -2296,7 +2296,7 @@ ingress:
                     checked={createInitialBackup}
                     onChange={(e) => setCreateInitialBackup(e.target.checked)}
                   />
-                  <span>Create an initial self-restoring baseline backup archive (DB + LAPS Vault + Branding) upon completing guided setup</span>
+                  <span>Create an initial full system backup (database, vault, and branding) after finishing setup</span>
                 </label>
               </div>
             </div>
@@ -2423,8 +2423,8 @@ ingress:
           setShowWizardBackupKeyMfa(false);
           handleRevealWizardBackupKey();
         }}
-        title="Step-Up MFA: Reveal Backup Recovery Key"
-        description="Enter your 6-digit TOTP authenticator code or recovery code to view and download the AES-256-GCM Backup Encryption Passphrase."
+        title="Verify Identity: Reveal Backup Recovery Key"
+        description="Enter your 6-digit authenticator code or recovery code to view and download the Backup Encryption Passphrase."
         secretType="backup_recovery_key"
       />
 
@@ -2444,8 +2444,8 @@ ingress:
             handleSave();
           }
         }}
-        title={pendingMfaAction === 'local_cfg' ? 'Step-Up MFA: Update Local MeshCentral config.json' : 'Step-Up MFA: Complete Guided Setup'}
-        description="Enter your 6-digit TOTP authenticator code or recovery code to authorize this configuration update."
+        title={pendingMfaAction === 'local_cfg' ? 'Verify Identity: Update Local MeshCentral Configuration' : 'Verify Identity: Complete Guided Setup'}
+        description="Enter your 6-digit authenticator code or recovery code to authorize this configuration update."
         secretType="system_settings"
       />
 

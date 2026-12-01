@@ -19,6 +19,9 @@ import { Device, RemoteSessionDescriptor } from '../types/index.js';
 import {
   fetchSettings,
   fetchDeviceConsentStatus,
+  requestRemoteConsent,
+  pollRemoteConsentStatus,
+  cancelRemoteConsentRequest,
   negotiateRemoteSession,
   elevateRemoteAgent,
   startGuestPortalRemoteSession,
@@ -33,6 +36,13 @@ import { AmtKvmCanvas } from './AmtKvmCanvas.js';
 import { AmtSolTerminal } from './AmtSolTerminal.js';
 import { isIntelAmtEligible, isTemporaryOrNonServiceAgent } from '../utils/deviceHelpers.js';
 import { sanitizeSafeUrl } from '../utils/urlSafety.js';
+import {
+  formatConsentSkipReason,
+  formatDeviceStatus,
+  formatOsLabel,
+  formatPrivilegeLevel,
+  formatRemoteModeLabel
+} from '../utils/displayFormatters.js';
 
 interface RemoteScreenModalProps {
   device: Device;
@@ -66,9 +76,13 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [sessionLoading, setSessionLoading] = useState(true);
   const [sessionRetrySeq, setSessionRetrySeq] = useState(0);
   const [consentGranted, setConsentGranted] = useState(false);
-  const [consentCountdown, setConsentCountdown] = useState(15);
+  const [consentCountdown, setConsentCountdown] = useState(30);
   const [consentTimeoutAction, setConsentTimeoutAction] = useState<'allow' | 'deny'>('deny');
   const [consentTimedOut, setConsentTimedOut] = useState(false);
+  const [consentDenied, setConsentDenied] = useState(false);
+  const [consentStatusDetail, setConsentStatusDetail] = useState<string | null>(null);
+  const [consentRequestId, setConsentRequestId] = useState<string | null>(null);
+  const [adminConsentBypassed, setAdminConsentBypassed] = useState(false);
   const [consentConfigLoaded, setConsentConfigLoaded] = useState(false);
   const [consentBypassReason, setConsentBypassReason] = useState<string | null>(null);
   const [consentRetrySeq, setConsentRetrySeq] = useState(0);
@@ -117,8 +131,15 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     }
   }, [amtEligible, canUseKvm, sessionMode]);
 
-  // Negotiate live MeshCentral relay session URL with backend
+  // Negotiate live session only once consent requirement is resolved or exempt (Ghost Session / Intel vPro / Guest Portal)
+  const modeRequiresConsentPrompt = !guestGrantId && sessionMode === 'kvm';
+  const readyToNegotiateSession = !modeRequiresConsentPrompt || (consentConfigLoaded && (consentGranted || adminConsentBypassed));
+
   useEffect(() => {
+    if (!readyToNegotiateSession) {
+      setSessionLoading(false);
+      return;
+    }
     let active = true;
     setSessionLoading(true);
     if (guestGrantId) {
@@ -141,19 +162,19 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               osType: device.os_type,
               mode: sessionMode,
               monitor: 1,
-              displayDriver: resTransport === 'native_wss' ? 'Vitrine Native WSS Media' : relayUrl ? 'MeshCentral Live Relay' : 'Scoped Vendor KVM Relay',
+              displayDriver: resTransport === 'native_wss' ? 'Direct Remote Stream' : relayUrl ? 'Remote Bridge' : 'Guest Remote Session',
               sessionIsolation:
                 sessionMode === 'ghost'
                   ? 'Scoped Vendor Ghost Session'
                   : 'Scoped Vendor Interactive Session',
-              audioPipeline: 'WebAudio Opus',
+              audioPipeline: 'Low-Latency Audio',
               resolution: '1920x1080',
               transport: resTransport,
               nativeWssConnected: Boolean((res as any).nativeWssConnected),
               mediaWsPath: mediaPath,
               meshRelayUrl: relayUrl,
               meshBridgeConnected: Boolean(relayUrl),
-              userInterference: sessionMode === 'ghost' ? 'None (Background Isolated)' : 'Shared Console'
+              userInterference: sessionMode === 'ghost' ? 'None (Ghost Session)' : 'Shared Console'
             });
             setConsentGranted(true);
           }
@@ -167,10 +188,18 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       };
     }
 
-    negotiateRemoteSession(device.id, sessionMode, 1)
+    negotiateRemoteSession(device.id, sessionMode, 1, {
+      consentRequestId: consentRequestId || undefined,
+      adminBypassConsent: adminConsentBypassed || undefined,
+      bypassReason: consentBypassReason || undefined
+    })
       .then((desc) => {
         if (!active) return;
         setSessionDescriptor(desc);
+        if (desc.consentRequired && !desc.success) {
+          setConsentGranted(false);
+          setConsentRetrySeq((s) => s + 1);
+        }
       })
       .catch(() => {})
       .finally(() => {
@@ -180,7 +209,18 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     return () => {
       active = false;
     };
-  }, [device.id, device.hostname, device.os_type, guestGrantId, sessionMode, sessionRetrySeq]);
+  }, [
+    device.id,
+    device.hostname,
+    device.os_type,
+    guestGrantId,
+    sessionMode,
+    sessionRetrySeq,
+    readyToNegotiateSession,
+    consentRequestId,
+    adminConsentBypassed,
+    consentBypassReason
+  ]);
 
   // Load stealth settings & policy consent configuration
   useEffect(() => {
@@ -202,12 +242,16 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           const normalizedAction: 'allow' | 'deny' =
             rawAction === 'allow' || rawAction === 'autoconnect' || rawAction === 'auto_connect' ? 'allow' : 'deny';
           setConsentTimeoutAction(normalizedAction);
-          if (!cs.requireConsent || cs.bypassedDueToLockScreen) {
+          if (!cs.requireConsent || cs.bypassedDueToLockScreen || cs.bypassedByRole) {
             setConsentGranted(true);
-            if (cs.atLoginScreen) {
-              setConsentBypassReason('Endpoint is at OS Sign-In / Login screen (Consent auto-bypassed)');
+            if (cs.skippedReason) {
+              setConsentBypassReason(formatConsentSkipReason(cs.skippedReason));
+            } else if (cs.bypassedByRole) {
+              setConsentBypassReason('Consent skipped for unattended device role by policy.');
+            } else if (cs.atLoginScreen) {
+              setConsentBypassReason('Endpoint is at the sign-in screen (consent skipped by policy).');
             } else if (cs.screenLocked) {
-              setConsentBypassReason('Endpoint screen is locked (Consent auto-bypassed)');
+              setConsentBypassReason('Endpoint screen is locked (consent skipped by policy).');
             }
           } else if (cs.timeoutSec) {
             setConsentCountdown(cs.timeoutSec);
@@ -283,7 +327,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       mediaStreamRef.current = stream;
       mediaRecorderRef.current = recorder;
       setVideoCapturing(true);
-      showTransientBanner('Capturing WebM session video — it will save to Session Recordings on close.');
+      showTransientBanner('Capturing session video — it will save to Session Recordings on close.');
     } catch {
       showTransientBanner('Screen capture permission cancelled.');
     }
@@ -291,6 +335,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
 
   const handleClose = async () => {
     if (closingAndSaving) return;
+    if (consentRequestId && !consentGranted) {
+      cancelRemoteConsentRequest(device.id, consentRequestId).catch(() => {});
+    }
     setClosingAndSaving(true);
     try {
       let videoBase64: string | undefined;
@@ -362,37 +409,105 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     }
   };
 
-  // Ghost Sessions and Out-of-Band AMT KVM never interrupt or prompt the physical user
+  // Ghost Sessions and Out-of-Band Intel vPro KVM/Serial never prompt the signed-in user
   const bypassesUserPrompt =
-    device.device_role.toLowerCase().includes('server') ||
-    device.device_role.toLowerCase().includes('controller') ||
+    Boolean(guestGrantId) ||
     sessionMode === 'ghost' ||
     sessionMode === 'amt_kvm' ||
     sessionMode === 'amt_sol';
 
+  // Two-way endpoint consent prompt dispatch + polling loop
   useEffect(() => {
     if (bypassesUserPrompt) {
       setConsentTimedOut(false);
+      setConsentDenied(false);
       setConsentGranted(true);
       return;
     }
-    if (!consentConfigLoaded || consentGranted || consentTimedOut) return;
-    const timer = setInterval(() => {
-      setConsentCountdown((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          if (consentTimeoutAction === 'allow') {
-            setConsentGranted(true);
-          } else {
-            setConsentTimedOut(true);
-          }
-          return 0;
+    if (!consentConfigLoaded || consentGranted || adminConsentBypassed || consentTimedOut || consentDenied) return;
+
+    let cancelled = false;
+    let activeReqId: string | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let tickTimer: ReturnType<typeof setInterval> | null = null;
+
+    (async () => {
+      try {
+        const reqRes = await requestRemoteConsent(device.id, 'interactive', 'Interactive remote support session');
+        if (cancelled) return;
+        if (!reqRes.success && reqRes.error) {
+          setConsentError(reqRes.error);
+          return;
         }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [bypassesUserPrompt, consentConfigLoaded, consentGranted, consentTimedOut, consentTimeoutAction, consentRetrySeq]);
+        activeReqId = reqRes.requestId;
+        setConsentRequestId(reqRes.requestId);
+        if (typeof reqRes.timeoutSec === 'number') setConsentCountdown(reqRes.timeoutSec);
+        if (reqRes.timeoutAction) setConsentTimeoutAction(reqRes.timeoutAction);
+
+        if (!reqRes.required || reqRes.status === 'approved' || reqRes.status === 'auto_skipped') {
+          if (reqRes.skippedReason) {
+            setConsentBypassReason(formatConsentSkipReason(reqRes.skippedReason));
+          }
+          setConsentGranted(true);
+          return;
+        }
+
+        tickTimer = setInterval(() => {
+          setConsentCountdown((prev) => Math.max(0, prev - 1));
+        }, 1000);
+
+        pollTimer = setInterval(async () => {
+          if (!activeReqId || cancelled) return;
+          try {
+            const st = await pollRemoteConsentStatus(device.id, activeReqId);
+            if (cancelled) return;
+            if (typeof st.remainingSeconds === 'number') {
+              setConsentCountdown(st.remainingSeconds);
+            }
+            if (st.status === 'approved' || st.status === 'auto_skipped') {
+              if (pollTimer) clearInterval(pollTimer);
+              if (tickTimer) clearInterval(tickTimer);
+              if (st.decisionReason) setConsentBypassReason(st.decisionReason);
+              setConsentGranted(true);
+            } else if (st.status === 'denied') {
+              if (pollTimer) clearInterval(pollTimer);
+              if (tickTimer) clearInterval(tickTimer);
+              setConsentStatusDetail(st.decisionReason || 'End user declined remote access.');
+              setConsentDenied(true);
+            } else if (st.status === 'timed_out') {
+              if (pollTimer) clearInterval(pollTimer);
+              if (tickTimer) clearInterval(tickTimer);
+              if (st.timeoutAction === 'allow') {
+                setConsentGranted(true);
+              } else {
+                setConsentTimedOut(true);
+              }
+            }
+          } catch {}
+        }, 1000);
+      } catch (err: any) {
+        if (!cancelled) setConsentError(err?.message || 'Unable to reach endpoint for consent verification.');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (pollTimer) clearInterval(pollTimer);
+      if (tickTimer) clearInterval(tickTimer);
+      if (activeReqId) {
+        cancelRemoteConsentRequest(device.id, activeReqId).catch(() => {});
+      }
+    };
+  }, [
+    device.id,
+    bypassesUserPrompt,
+    consentConfigLoaded,
+    consentGranted,
+    adminConsentBypassed,
+    consentTimedOut,
+    consentDenied,
+    consentRetrySeq
+  ]);
 
   const handleToggleRecording = () => {
     const next = !isRecording;
@@ -417,7 +532,11 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     try {
       const res = await bypassRemoteConsent(device.id);
       if (res.success) {
+        setAdminConsentBypassed(true);
+        setConsentDenied(false);
+        setConsentTimedOut(false);
         setConsentGranted(true);
+        setConsentBypassReason('Unattended administrative bypass applied.');
         showTransientBanner(`Consent bypass authorized and audited for ${device.hostname}.`);
       } else {
         setConsentError(res.error || 'Failed to bypass remote user consent.');
@@ -545,7 +664,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             }
             bmp.close();
             setNativeWsState('live');
-            setFrameStats((prev) => ({ w, h, frames: prev.frames + 1 }));
+            setFrameStats((prev) => (prev.w === w && prev.h === h ? prev : { w, h, frames: prev.frames + 1 }));
           } catch {}
         }
       };
@@ -610,32 +729,32 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             {sessionMode === 'ghost' ? (
               <>
                 <EyeOff size={18} style={{ color: '#a855f7' }} />
-                <span>Ghost Backstage Session — {device.hostname}</span>
+                <span>Ghost Session — {device.hostname}</span>
                 <span className="status-pill status-isolated" style={{ background: 'rgba(168, 85, 247, 0.15)', color: '#c084fc', border: '1px solid rgba(168, 85, 247, 0.3)' }}>
-                  Background Terminal / Session Relay (User Undisturbed)
+                  Ghost Session (User Undisturbed)
                 </span>
               </>
             ) : sessionMode === 'amt_kvm' ? (
               <>
                 <Cpu size={18} style={{ color: '#3b82f6' }} />
-                <span>Intel AMT / vPro Hardware KVM — {device.hostname}</span>
+                <span>Intel vPro Hardware KVM — {device.hostname}</span>
                 <span className="status-pill status-online" style={{ background: 'rgba(59, 130, 246, 0.18)', color: '#60a5fa' }}>
-                  Out-of-Band Silicon KVMR
+                  Hardware KVM (Out-of-Band)
                 </span>
               </>
             ) : sessionMode === 'amt_sol' ? (
               <>
                 <Terminal size={18} style={{ color: '#38bdf8' }} />
-                <span>Intel AMT Serial-Over-LAN (SOL) — {device.hostname}</span>
+                <span>Intel vPro Serial Console — {device.hostname}</span>
                 <span className="status-pill status-online" style={{ background: 'rgba(56, 189, 248, 0.18)', color: '#38bdf8' }}>
-                  OOB Serial BIOS Console
+                  Serial BIOS Console
                 </span>
               </>
             ) : (
               <>
                 <Monitor size={18} style={{ color: '#00f2fe' }} />
                 <span>Interactive Screen Control — {device.hostname}</span>
-                <span className="status-pill status-online">Low-Latency KVM</span>
+                <span className="status-pill status-online">Remote Desktop</span>
               </>
             )}
 
@@ -648,7 +767,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
                   onClick={() => setSessionMode('kvm')}
                 >
-                  Standard KVM
+                  Remote Desktop
                 </button>
               )}
               {canUseGhost && (
@@ -657,9 +776,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   className={`btn-glass ${sessionMode === 'ghost' ? 'btn-primary' : ''}`}
                   style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
                   onClick={() => setSessionMode('ghost')}
-                  title="Open an isolated background MeshCentral session without interfering with the logged-in user console"
+                  title="Open an isolated Ghost Session without interfering with the signed-in user"
                 >
-                  Ghost Session (Backstage)
+                  Ghost Session
                 </button>
               )}
               {!isGuestPortal && amtEligible && (
@@ -669,18 +788,18 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     className={`btn-glass ${sessionMode === 'amt_kvm' ? 'btn-primary' : ''}`}
                     style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
                     onClick={() => setSessionMode('amt_kvm')}
-                    title="Out-of-Band Intel AMT / vPro Hardware KVM (BIOS / Pre-Boot RFB)"
+                    title="Connect to hardware KVM (BIOS / pre-boot access)"
                   >
-                    Intel AMT KVM
+                    Intel vPro KVM
                   </button>
                   <button
                     type="button"
                     className={`btn-glass ${sessionMode === 'amt_sol' ? 'btn-primary' : ''}`}
                     style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
                     onClick={() => setSessionMode('amt_sol')}
-                    title="Out-of-Band Intel AMT Serial-Over-LAN (BIOS / Serial Console)"
+                    title="Out-of-Band Intel vPro Serial Console"
                   >
-                    Intel AMT SOL
+                    Serial Console
                   </button>
                 </>
               )}
@@ -785,10 +904,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   color: '#fbbf24'
                 }}
                 onClick={() => setShowElevateModal(!showElevateModal)}
-                title="Remotely self-elevate standard-user QuickSupport agent or promote to permanent service using LAPS or Tech credentials"
+                title="Elevate session privileges"
               >
                 <KeyRound size={13} />
-                <span>Elevate Agent ({agentPrivilegeLevel})</span>
+                <span>Elevate Session ({formatPrivilegeLevel(agentPrivilegeLevel)})</span>
               </button>
             )}
 
@@ -839,36 +958,40 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           </div>
         )}
 
-        {/* Consent Warning Banner (Feature 9) */}
+        {/* Consent Warning Banner */}
         {!consentGranted && (
           <div
             style={{
               padding: '0.75rem 1.5rem',
-              background: consentTimedOut ? 'rgba(239, 68, 68, 0.16)' : 'rgba(245, 158, 11, 0.15)',
-              borderBottom: `1px solid ${consentTimedOut ? 'rgba(239, 68, 68, 0.4)' : 'rgba(245, 158, 11, 0.3)'}`,
+              background: consentTimedOut || consentDenied ? 'rgba(239, 68, 68, 0.16)' : 'rgba(245, 158, 11, 0.15)',
+              borderBottom: `1px solid ${consentTimedOut || consentDenied ? 'rgba(239, 68, 68, 0.4)' : 'rgba(245, 158, 11, 0.3)'}`,
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: '0.75rem',
-              color: consentTimedOut ? '#f87171' : '#fbbf24',
+              color: consentTimedOut || consentDenied ? '#f87171' : '#fbbf24',
               fontSize: '0.85rem'
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
               <Shield size={18} />
-              {consentTimedOut ? (
+              {consentDenied ? (
                 <span>
-                  <strong>End-user consent timed out (Denied by policy):</strong> The remote user did not approve interactive screen sharing within the policy window.
+                  <strong>End user declined remote access:</strong> {consentStatusDetail || 'The remote user clicked Deny on the consent prompt.'}
+                </span>
+              ) : consentTimedOut ? (
+                <span>
+                  <strong>End-user consent timed out (Denied by policy):</strong> The remote user did not approve screen sharing within the policy window.
                 </span>
               ) : (
                 <span>
-                  <strong>User Privacy Policy Enforced:</strong> Prompting end-user on target endpoint ({consentCountdown}s remaining — timeout action:{' '}
+                  <strong>User Consent Required:</strong> Prompting end user on {device.hostname} ({consentCountdown}s remaining — timeout action:{' '}
                   <strong>{consentTimeoutAction === 'allow' ? 'Auto-Allow' : 'Deny Session'}</strong>).
                 </span>
               )}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              {consentTimedOut && (
+              {(consentTimedOut || consentDenied) && (
                 <>
                   <button
                     type="button"
@@ -876,7 +999,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     style={{ padding: '0.25rem 0.75rem', fontSize: '0.75rem' }}
                     onClick={() => {
                       setConsentTimedOut(false);
-                      setConsentCountdown(15);
+                      setConsentDenied(false);
+                      setConsentStatusDetail(null);
+                      setConsentCountdown(30);
                       setConsentRetrySeq((s) => s + 1);
                     }}
                   >
@@ -886,13 +1011,13 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     type="button"
                     className="btn-glass btn-danger"
                     style={{ padding: '0.25rem 0.75rem', fontSize: '0.75rem' }}
-                    onClick={onClose}
+                    onClick={handleClose}
                   >
                     Close
                   </button>
                 </>
               )}
-              {!isGuestPortal && !consentTimedOut && (
+              {!isGuestPortal && !consentTimedOut && !consentDenied && (
                 <button
                   type="button"
                   className="btn-glass"
@@ -900,7 +1025,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   disabled={bypassingConsent}
                   onClick={handleBypassConsent}
                 >
-                  {bypassingConsent ? 'Authorizing Bypass...' : 'Bypass Consent (Admin Elevation)'}
+                  {bypassingConsent ? 'Authorizing...' : 'Bypass Consent (Unattended)'}
                 </button>
               )}
             </div>
@@ -937,10 +1062,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
                   <span className={`status-pill ${nativeWsState === 'live' ? 'status-online' : 'status-reboot'}`} style={{ fontSize: '0.68rem' }}>
-                    {nativeWsState === 'live' ? 'NATIVE WSS LIVE' : nativeWsState.toUpperCase()}
+                    {nativeWsState === 'live' ? 'Live' : nativeWsState === 'connecting' ? 'Connecting' : 'Disconnected'}
                   </span>
                   <span>
-                    {nativeStatusMsg || sessionDescriptor?.displayDriver || 'Native WSS Binary Media Relay'} ({frameStats.w}×{frameStats.h} • {frameStats.frames} frames)
+                    {nativeStatusMsg || sessionDescriptor?.displayDriver || 'Connected'} ({frameStats.w}×{frameStats.h})
                   </span>
                 </div>
                 <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -950,7 +1075,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                       className="btn-glass"
                       style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }}
                       onClick={() => sendMediaControl({ type: 'send_sas' })}
-                      title="Inject Secure Attention Sequence (Ctrl+Alt+Del) into Windows desktop/Winlogon"
+                      title="Send Ctrl+Alt+Del to remote desktop"
                     >
                       Ctrl+Alt+Del
                     </button>
@@ -1119,7 +1244,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 }}
               >
                 <span>
-                  Connected via {sessionDescriptor?.shareLinkSource === 'meshcentral_share_link' ? 'authenticated MeshCentral Share Link' : 'MeshCentral Direct Node Relay'}. Use the native MeshCentral toolbar inside the stream for Ctrl+Alt+Del, clipboard, audio, and monitor selection.
+                  {sessionDescriptor?.shareLinkSource === 'meshcentral_share_link' ? 'Connected via authenticated remote link.' : 'Connected via remote relay.'}
                 </span>
                 <button
                   type="button"
@@ -1127,12 +1252,12 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   style={{ padding: '0.18rem 0.55rem', fontSize: '0.71rem' }}
                   onClick={() => setSessionRetrySeq((s) => s + 1)}
                 >
-                  <RefreshCw size={11} /> Re-Negotiate
+                  <RefreshCw size={11} /> Reconnect
                 </button>
               </div>
               <iframe
                 src={safeMeshRelayUrl}
-                title={`MeshCentral Live WebRTC — ${device.hostname}`}
+                title={`Remote Desktop — ${device.hostname}`}
                 sandbox="allow-scripts allow-same-origin allow-forms"
                 referrerPolicy="no-referrer"
                 style={{ flex: 1, width: '100%', height: '100%', border: 'none' }}
@@ -1156,14 +1281,19 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   <div>
                     <h3 style={{ margin: 0, fontSize: '1.08rem' }}>
                       {sessionLoading
-                        ? `Negotiating Live MeshCentral Relay for ${device.hostname}...`
-                        : 'Live Remote Display Relay Unavailable'}
+                        ? `Connecting to ${device.hostname}...`
+                        : 'Remote Display Unavailable'}
                     </h3>
                     <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)', marginTop: '0.2rem' }}>
-                      Device Status: <strong>{String(device.status || 'unknown').toUpperCase()}</strong> • MeshCentral Bridge:{' '}
-                      <strong style={{ color: sessionDescriptor?.meshBridgeConnected ? '#34d399' : '#f87171' }}>
-                        {sessionDescriptor?.meshBridgeConnected ? 'Connected' : 'Disconnected'}
-                      </strong>
+                      Device Status: <strong>{formatDeviceStatus(device.status)}</strong>
+                      {Boolean(safeServerUrl) && (
+                        <>
+                          {' '}• Remote Bridge:{' '}
+                          <strong style={{ color: sessionDescriptor?.meshBridgeConnected ? '#34d399' : '#f87171' }}>
+                            {sessionDescriptor?.meshBridgeConnected ? 'Connected' : 'Disconnected'}
+                          </strong>
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1171,13 +1301,13 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 <div style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.25)', borderRadius: '8px', padding: '0.85rem 1rem', fontSize: '0.8rem', color: '#fca5a5', lineHeight: 1.5 }}>
                   {sessionDescriptor?.meshRelayError ||
                     (device.status !== 'online'
-                      ? `${device.hostname} is currently ${device.status}. Bring the endpoint online (or use Wake-on-LAN / Power Control) before starting a live remote stream.`
-                      : 'MeshCentral did not return a live sharing URL for this node. Verify Settings -> MeshCentral URL & Login Token and ensure the agent is online in MeshCentral.')}
+                      ? `${device.hostname} is currently ${formatDeviceStatus(device.status).toLowerCase()}. Bring the endpoint online (or use Wake-on-LAN / Power Control) before starting a remote session.`
+                      : `Unable to establish a live remote session with ${device.hostname}. Ensure the endpoint is online and the agent service is running.`)}
                 </div>
 
                 {sessionMode === 'ghost' && (
                   <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>
-                    Note: Ghost / Backstage mode uses MeshCentral&apos;s background terminal relay (<code>{sessionDescriptor?.displayDriver || 'Background PTY'}</code>) rather than an interactive desktop screen capture so the logged-in user is never interrupted.
+                    Note: Ghost Session mode runs in an isolated background session so the signed-in user is never interrupted.
                   </div>
                 )}
 
@@ -1225,14 +1355,14 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', color: '#fbbf24', fontWeight: 700, fontSize: '0.9rem' }}>
                   <KeyRound size={16} />
-                  <span>Tech-Side Remote Self-Elevation</span>
+                  <span>Elevate Remote Session</span>
                 </div>
                 <button className="btn-glass btn-icon" style={{ padding: '0.2rem' }} onClick={() => setShowElevateModal(false)}>
                   <X size={14} />
                 </button>
               </div>
               <p style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginBottom: '0.75rem', lineHeight: 1.45 }}>
-                Elevate a non-admin QuickSupport / standard-user session to full <code>SYSTEM / Administrator</code> privileges (including UAC prompt capture) or promote it into a permanent signed service.
+                Elevate a standard-user session to Administrator privileges or convert it into a permanent managed service.
               </p>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
@@ -1244,9 +1374,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     value={elevateSource}
                     onChange={(e) => setElevateSource(e.target.value as any)}
                   >
-                    <option value="laps">1-Click Vaulted LAPS Local Admin ({device.laps_account || 'VitrineLocalAdmin'})</option>
-                    <option value="custom_admin">Custom Admin / Domain Credentials (Tech Input)</option>
-                    <option value="end_user_uac">Trigger End-User UAC Consent Prompt on Screen</option>
+                    <option value="laps">Use Stored Local Admin (LAPS: {device.laps_account || 'LocalAdmin'})</option>
+                    <option value="custom_admin">Enter Custom Administrator Credentials</option>
+                    <option value="end_user_uac">Prompt End User for Admin Permission</option>
                   </select>
                 </div>
 
@@ -1297,7 +1427,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   onClick={handleTriggerElevation}
                 >
                   <KeyRound size={14} />
-                  <span>{elevating ? 'Injecting Encrypted Elevation Token...' : 'Execute Remote Self-Elevation Now'}</span>
+                  <span>{elevating ? 'Elevating Session...' : 'Elevate Session'}</span>
                 </button>
 
                 {elevateSuccessMsg && (
@@ -1335,33 +1465,33 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             }}
           >
             <div style={{ display: 'flex', gap: '14px', alignItems: 'center', flexWrap: 'wrap' }}>
-              <span>OS: <strong style={{ color: '#38bdf8' }}>{device.os_type.toUpperCase()}</strong></span>
-              <span>Driver: <strong>{sessionDescriptor?.displayDriver || 'MeshCentral WebRTC'}</strong></span>
+              <span>OS: <strong style={{ color: '#38bdf8' }}>{formatOsLabel(device.os_type)}</strong></span>
+              <span>Mode: <strong>{formatRemoteModeLabel(sessionMode)}</strong></span>
               <span>Isolation: <strong style={{ color: sessionMode === 'ghost' ? '#c084fc' : '#10b981' }}>{sessionDescriptor?.sessionIsolation || 'Active'}</strong></span>
             </div>
             <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
               <span>
-                Relay Source:{' '}
+                Connection:{' '}
                 <strong style={{ color: liveStreamActive ? '#10b981' : '#fbbf24' }}>
                   {sessionMode === 'amt_kvm'
-                    ? 'Intel AMT CIRA / TCP KVMR (/ws/amt-kvm)'
+                    ? 'Intel vPro Hardware KVM'
                     : sessionMode === 'amt_sol'
-                      ? 'Intel AMT Serial-Over-LAN (/ws/amt-sol)'
+                      ? 'Intel vPro Serial Console'
                       : isNativeWss
-                        ? 'Vitrine Native WSS Binary Media Relay'
-                        : sessionDescriptor?.shareLinkSource === 'meshcentral_share_link'
-                          ? 'MeshCentral Authenticated Share Link'
-                          : sessionDescriptor?.shareLinkSource === 'meshcentral_gotonode'
-                            ? 'MeshCentral Direct Node Relay'
-                            : 'Not Connected'}
+                        ? 'Direct Connection'
+                        : sessionDescriptor?.shareLinkSource === 'meshcentral_share_link' || sessionDescriptor?.shareLinkSource === 'meshcentral_gotonode'
+                          ? 'Remote Bridge'
+                          : 'Disconnected'}
                 </strong>
               </span>
-              <span>
-                MeshCentral Bridge:{' '}
-                <strong style={{ color: sessionDescriptor?.meshBridgeConnected ? '#10b981' : '#f87171' }}>
-                  {sessionDescriptor?.meshBridgeConnected ? 'Connected' : 'Disconnected'}
-                </strong>
-              </span>
+              {Boolean(safeServerUrl) && (
+                <span>
+                  Remote Bridge:{' '}
+                  <strong style={{ color: sessionDescriptor?.meshBridgeConnected ? '#10b981' : '#f87171' }}>
+                    {sessionDescriptor?.meshBridgeConnected ? 'Connected' : 'Disconnected'}
+                  </strong>
+                </span>
+              )}
             </div>
           </div>
         </div>

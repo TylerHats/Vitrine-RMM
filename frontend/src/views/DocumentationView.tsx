@@ -654,7 +654,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
                   <span style={{ fontSize: '0.8rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                    <Lock size={14} color="#fbbf24" /> AES-256-GCM Encrypted Vault Credentials (Step-Up MFA Protected)
+                    <Lock size={14} color="#fbbf24" /> Encrypted Credentials (Two-Factor Protected)
                   </span>
                   {!isVaultLockedInEditor && (
                     <button
@@ -686,7 +686,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                     }}
                   >
                     <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                      Existing encrypted credentials are protected in the vault. Unlock them with Step-Up MFA before adding, editing, or removing secrets (markdown edits can still be saved safely without unlocking).
+                      Stored credentials are protected in the encrypted vault. Verify two-factor authentication before adding, editing, or removing secrets.
                     </span>
                     <button
                       type="button"
@@ -694,7 +694,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                       style={{ fontSize: '0.75rem', borderColor: 'rgba(251, 191, 36, 0.45)', color: '#fbbf24' }}
                       onClick={() => performRevealSecrets(activeArticle.id, true)}
                     >
-                      <Unlock size={13} /> Unlock Existing Secrets (MFA) to Edit
+                      <Unlock size={13} /> Unlock Secrets to Edit
                     </button>
                   </div>
                 ) : (
@@ -894,7 +894,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
                     <span style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.82rem', fontWeight: 600 }}>
-                      <Lock size={15} color="#fbbf24" /> Encrypted Runbook Credentials Attached (AES-256-GCM)
+                      <Lock size={15} color="#fbbf24" /> Encrypted Runbook Credentials Attached
                     </span>
                     {canRevealVault ? (
                       revealedSecrets[activeArticle.id] ? (
@@ -998,8 +998,8 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
             performSaveArticle();
           }
         }}
-        title="Step-Up MFA: Documentation Vault Credentials"
-        description="Enter your 6-digit TOTP authenticator code or recovery code to decrypt or modify AES-256-GCM runbook secrets."
+        title="Verify Identity: Protected Documentation Credentials"
+        description="Enter your 6-digit authenticator code or recovery code to view or modify protected credentials."
         secretType="documentation_vault"
       />
     </div>

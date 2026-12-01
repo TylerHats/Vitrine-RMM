@@ -32,30 +32,30 @@ export const FEATURE_MODULE_DEFINITIONS: FeatureModuleDefinition[] = [
   },
   {
     key: 'network_topology',
-    label: 'Network, L2 Topology & Out-of-Band (Redfish)',
-    description: 'SNMP Layer-2 switch port/VLAN/LLDP mapping, subnet discovery, network appliances, and relay-backed Dell iDRAC / HPE iLO / Redfish OOB servers.',
+    label: 'Network & Infrastructure',
+    description: 'Discover local subnets, map switch connections, monitor network appliances, and manage server hardware (iDRAC, iLO, Redfish).',
     defaultEnabled: true,
     requiresSetupReview: false
   },
   {
     key: 'backups',
     label: 'Endpoint Backup & Recovery',
-    description: 'Automated restic-backed endpoint backup policies, shared NAS/SMB/host storage targets, snapshot browsing, and file recovery.',
+    description: 'Encrypted endpoint file and folder backup policies, shared or cloud storage targets, snapshot browsing, and file recovery.',
     defaultEnabled: false,
     requiresSetupReview: true,
-    setupWarning: 'Before rolling out backup policies, configure an encrypted storage target (Host Path, SMB/NFS share, or S3/B2) and review retention schedules.'
+    setupWarning: 'Before rolling out backup policies, configure an encrypted storage target (Host Path, SMB/NFS share, or Cloud Storage) and review retention schedules.'
   },
   {
     key: 'documentation',
     label: 'Runbooks & Knowledge Base',
-    description: 'Built-in technical wiki, client runbooks, and infrastructure SOP articles (disable if you use ITFlow/Hudu/IT Glue exclusively).',
+    description: 'Built-in knowledge base, client runbooks, and standard operating procedures.',
     defaultEnabled: false,
     requiresSetupReview: false
   },
   {
     key: 'psa_ticketing',
     label: 'Built-In PSA Tickets & Time Tracking',
-    description: 'Internal Vitrine service desk ticket queue, triage notes, and technician billable time tracking.',
+    description: 'Internal service desk ticket queue, triage notes, and technician billable time tracking.',
     defaultEnabled: false,
     requiresSetupReview: true,
     setupWarning: 'Review external PSA sync (ITFlow, HaloPSA, ConnectWise) and auto-close remediation rules so duplicate tickets are not opened.'
@@ -66,23 +66,23 @@ export const FEATURE_MODULE_DEFINITIONS: FeatureModuleDefinition[] = [
     description: 'Issue time-limited, token-scoped vendor/guest remote links with optional approval and MFA verification.',
     defaultEnabled: false,
     requiresSetupReview: true,
-    setupWarning: 'Verify guest link TTL defaults, approval requirements, and audit logging before allowing technicians to invite external vendors.'
+    setupWarning: 'Verify default guest link expiration settings, approval requirements, and audit logging before allowing technicians to invite external vendors.'
   },
   {
     key: 'shadow_it',
     label: 'Shadow IT & Rogue Tool Detection',
-    description: 'Lightweight periodic scan of user-writable directories and running processes for portable executables and unauthorized remote-access tools.',
+    description: 'Periodic audit of installed applications for unapproved utilities and unauthorized remote-access tools.',
     defaultEnabled: false,
     requiresSetupReview: true,
     setupWarning: 'Review your approved MSP remote-tool allowlist (e.g., ScreenConnect, TeamViewer) so authorized tools do not trigger false alerts.'
   },
   {
     key: 'intel_amt',
-    label: 'Intel vPro / AMT Out-of-Band Engine',
-    description: 'Native CIRA/MPS listener, WS-MAN power control, and hardware BIOS KVM/SOL for Intel vPro hardware.',
+    label: 'Intel vPro / AMT Management',
+    description: 'Out-of-band hardware power control, pre-boot BIOS console, and hardware KVM for Intel vPro endpoints.',
     defaultEnabled: false,
     requiresSetupReview: true,
-    setupWarning: 'Enabling Intel AMT requires configuring a TLS CIRA MPS hostname/port, provisioning certificate policy, and unique per-device randomized MEBx passwords in the Vault before activation.'
+    setupWarning: 'Configure the out-of-band server hostname, port, TLS certificate, and per-device hardware password policy in Settings before enabling.'
   }
 ];
 
@@ -165,7 +165,7 @@ export function requireModuleEnabled(
   if (isModuleEnabled(key)) return true;
   const def = FEATURE_MODULE_DEFINITIONS.find((d) => d.key === key);
   reply.status(403).send({
-    error: `The "${def?.label || key}" module is disabled by the Global Administrator.`,
+    error: `The "${def?.label || key}" feature is currently disabled by your administrator.`,
     module: key,
     moduleDisabled: true
   });

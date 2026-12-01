@@ -498,10 +498,10 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '1rem' }}>
         <div>
           <h2 style={{ fontFamily: 'var(--font-heading)', fontSize: '1.5rem', fontWeight: 700 }}>
-            Centralized Automation, Typed Runbooks &amp; Cron Schedules
+            Scripts &amp; Automation
           </h2>
           <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-            Production-grade automation repository with typed runtime parameters (<code>$env:VITRINE_PARAM_*</code>), live execution logs, and recurring Cron orchestration
+            Manage reusable automation scripts, configurable parameters, live execution logs, and recurring schedules
           </span>
         </div>
 
@@ -912,9 +912,9 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                         value={editCfMode}
                         onChange={(e) => setEditCfMode(e.target.value as any)}
                       >
-                        <option value="markers">Markers (VITRINE_CF_SET:key=val)</option>
-                        <option value="raw">Raw Stdout → Field</option>
-                        <option value="json">JSON Stdout / Path</option>
+                        <option value="markers">Structured Field Output</option>
+                        <option value="raw">Save Output to Field</option>
+                        <option value="json">Extract JSON Value to Field</option>
                         <option value="regex">Regex Capture Group</option>
                       </select>
                       <input
@@ -941,11 +941,11 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                   </div>
                 )}
 
-                {/* Typed Runtime Parameters Form (if defined on script) */}
+                {/* Script Parameters Form (if defined on script) */}
                 {activeParamDefs.length > 0 && (
                   <div style={{ background: 'rgba(56, 189, 248, 0.05)', border: '1px solid rgba(56, 189, 248, 0.25)', borderRadius: '8px', padding: '0.85rem' }}>
                     <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#38bdf8', marginBottom: '0.55rem' }}>
-                      Typed Script Variables (Injected safely as <code>VITRINE_PARAM_*</code> environment variables)
+                      Script Input Parameters
                     </div>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem' }}>
                       {activeParamDefs.map((pd) => (
@@ -1691,8 +1691,8 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
           setShowSaveCodeMfa(false);
           handleSaveEditedCode();
         }}
-        title="Step-Up MFA: Edit Built-In / Protected Script"
-        description="Enter your 6-digit TOTP authenticator code or recovery code to authorize modifying protected automation script code."
+        title="Verify Identity: Edit Protected Script"
+        description="Enter your 6-digit authenticator code or recovery code to authorize modifying protected automation script code."
         secretType="script_library_write"
       />
     </div>

@@ -53,6 +53,14 @@ struct BannerNoticePayload: Codable {
   let accentColor: String?
 }
 
+struct ConsentRequestPayload {
+  let requestId: String
+  let requestedBy: String
+  let reason: String
+  let timeoutSec: Int
+  let timeoutAction: String
+}
+
 // MARK: - Native ScreenCaptureKit Pipe Streamer (--capture-stream)
 
 @available(macOS 12.3, *)
@@ -156,7 +164,7 @@ func runCaptureStreamMode(args: [String]) -> Never {
     // Fallback loop for macOS 12.0 - 12.2
     let interval = 1.0 / Double(fps)
     while getppid() > 1 {
-      let tmpJpg = "/tmp/vitrine-sc-\(getpid()).jpg"
+      let tmpJpg = FileManager.default.temporaryDirectory.appendingPathComponent("vitrine-sc-\(UUID().uuidString).jpg").path
       let p = Process()
       p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
       p.arguments = ["-x", "-t", "jpg", "-C", tmpJpg]
@@ -363,6 +371,140 @@ final class BannerPanelController: NSObject {
   }
 }
 
+// MARK: - Glassmorphic Floating Remote Consent NSPanel
+
+final class ConsentPanelController: NSObject {
+  private let req: ConsentRequestPayload
+  private let brandName: String
+  private let onDecision: (_ decision: String, _ autoReason: String?) -> Void
+
+  private var panel: NSPanel!
+  private var countdownLabel: NSTextField?
+  private var countdownTimer: Timer?
+  private var secondsRemaining: Int
+  private var completed = false
+
+  init(req: ConsentRequestPayload, brandName: String, onDecision: @escaping (_ decision: String, _ autoReason: String?) -> Void) {
+    self.req = req
+    self.brandName = brandName
+    self.onDecision = onDecision
+    self.secondsRemaining = max(5, min(300, req.timeoutSec))
+    super.init()
+  }
+
+  func show() {
+    NSApp.activate(ignoringOtherApps: true)
+    let width: CGFloat = 460
+    let height: CGFloat = 235
+
+    let p = NSPanel(
+      contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+      styleMask: [.titled, .nonactivatingPanel, .utilityWindow, .fullSizeContentView],
+      backing: .buffered,
+      defer: false
+    )
+    p.isFloatingPanel = true
+    p.level = .floating
+    p.titleVisibility = .hidden
+    p.titlebarAppearsTransparent = true
+    p.isMovableByWindowBackground = true
+    p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    p.backgroundColor = .clear
+    p.isOpaque = false
+    self.panel = p
+
+    let vfx = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+    vfx.material = .hudWindow
+    vfx.blendingMode = .behindWindow
+    vfx.state = .active
+    vfx.wantsLayer = true
+    vfx.layer?.cornerRadius = 14
+    vfx.layer?.borderWidth = 1
+    vfx.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+    p.contentView = vfx
+
+    let hdr = NSTextField(labelWithString: "\(brandName) Remote Support")
+    hdr.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    hdr.textColor = NSColor.systemTeal
+    hdr.frame = NSRect(x: 20, y: height - 36, width: width - 40, height: 18)
+    vfx.addSubview(hdr)
+
+    let titleLbl = NSTextField(labelWithString: "Remote Desktop Access Request")
+    titleLbl.font = NSFont.systemFont(ofSize: 16, weight: .bold)
+    titleLbl.textColor = NSColor.labelColor
+    titleLbl.frame = NSRect(x: 20, y: height - 62, width: width - 40, height: 22)
+    vfx.addSubview(titleLbl)
+
+    let bodyLbl = NSTextField(wrappingLabelWithString: "\(req.requestedBy) is requesting permission to view and control this screen.\n\nReason: \(req.reason)")
+    bodyLbl.font = NSFont.systemFont(ofSize: 13)
+    bodyLbl.textColor = NSColor.labelColor
+    bodyLbl.frame = NSRect(x: 20, y: 82, width: width - 40, height: 82)
+    vfx.addSubview(bodyLbl)
+
+    let defaultWord = req.timeoutAction == "allow" ? "Allow" : "Deny"
+    let cntLbl = NSTextField(labelWithString: "Responding automatically (\(defaultWord)) in \(secondsRemaining)s")
+    cntLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+    cntLbl.textColor = NSColor.secondaryLabelColor
+    cntLbl.frame = NSRect(x: 20, y: 54, width: width - 40, height: 16)
+    vfx.addSubview(cntLbl)
+    self.countdownLabel = cntLbl
+
+    let denyBtn = NSButton(title: "Deny", target: self, action: #selector(handleDeny))
+    denyBtn.bezelStyle = .rounded
+    denyBtn.keyEquivalent = "\u{1b}"
+    denyBtn.frame = NSRect(x: width - 235, y: 16, width: 95, height: 28)
+    vfx.addSubview(denyBtn)
+
+    let allowBtn = NSButton(title: "Allow Session", target: self, action: #selector(handleAllow))
+    allowBtn.bezelStyle = .rounded
+    allowBtn.keyEquivalent = "\r"
+    allowBtn.frame = NSRect(x: width - 135, y: 16, width: 115, height: 28)
+    vfx.addSubview(allowBtn)
+
+    if let scr = NSScreen.main {
+      let vf = scr.visibleFrame
+      p.setFrameOrigin(NSPoint(x: vf.maxX - width - 24, y: vf.maxY - height - 24))
+    } else {
+      p.center()
+    }
+    p.makeKeyAndOrderFront(nil)
+    p.makeFirstResponder(denyBtn)
+
+    countdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+      self?.tick()
+    }
+  }
+
+  @objc private func tick() {
+    guard !completed else { return }
+    secondsRemaining -= 1
+    if secondsRemaining <= 0 {
+      finish(decision: req.timeoutAction == "allow" ? "approved" : "denied", autoReason: "timeout")
+    } else {
+      let defaultWord = req.timeoutAction == "allow" ? "Allow" : "Deny"
+      countdownLabel?.stringValue = "Responding automatically (\(defaultWord)) in \(secondsRemaining)s"
+    }
+  }
+
+  @objc private func handleAllow() {
+    finish(decision: "approved", autoReason: nil)
+  }
+
+  @objc private func handleDeny() {
+    finish(decision: "denied", autoReason: nil)
+  }
+
+  private func finish(decision: String, autoReason: String?) {
+    guard !completed else { return }
+    completed = true
+    countdownTimer?.invalidate()
+    countdownTimer = nil
+    panel.orderOut(nil)
+    panel.close()
+    onDecision(decision, autoReason)
+  }
+}
+
 // MARK: - Menu Bar Agent Delegate
 
 final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
@@ -371,6 +513,7 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
   private var baseDir: URL
   private var seenBanners = Set<String>()
   private var activeBannerControllers: [BannerPanelController] = []
+  private var activeConsentControllers: [ConsentPanelController] = []
   private var trayConfig: TrayConfig?
 
   override init() {
@@ -533,13 +676,70 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
       let fname = file.lastPathComponent
       if seenBanners.contains(fname) { continue }
       seenBanners.insert(fname)
-      guard let data = try? Data(contentsOf: file),
-            let payload = try? JSONDecoder().decode(BannerNoticePayload.self, from: data) else {
+      guard let data = try? Data(contentsOf: file) else {
         try? FileManager.default.removeItem(at: file)
         continue
       }
       try? FileManager.default.removeItem(at: file)
-      presentInteractiveBanner(payload)
+      if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+         let topType = obj["type"] as? String,
+         topType == "remote_consent_prompt" {
+        let p = (obj["payload"] as? [String: Any]) ?? obj
+        let reqId = (p["requestId"] as? String) ?? ""
+        if !reqId.isEmpty {
+          let consentReq = ConsentRequestPayload(
+            requestId: reqId,
+            requestedBy: (p["requestedBy"] as? String) ?? "Administrator",
+            reason: (p["reason"] as? String) ?? "Interactive remote support session",
+            timeoutSec: (p["timeoutSec"] as? Int) ?? 30,
+            timeoutAction: ((p["timeoutAction"] as? String) ?? "deny").lowercased()
+          )
+          presentConsentPrompt(consentReq)
+          continue
+        }
+      }
+      let bannerData: Data
+      if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+         let nested = obj["payload"] as? [String: Any],
+         let reData = try? JSONSerialization.data(withJSONObject: nested) {
+        bannerData = reData
+      } else {
+        bannerData = data
+      }
+      if let payload = try? JSONDecoder().decode(BannerNoticePayload.self, from: bannerData) {
+        presentInteractiveBanner(payload)
+      }
+    }
+  }
+
+  private func presentConsentPrompt(_ req: ConsentRequestPayload) {
+    weak var weakController: ConsentPanelController?
+    let controller = ConsentPanelController(req: req, brandName: trayConfig?.brandName ?? "Vitrine RMM") { [weak self] decision, autoReason in
+      guard let self = self else { return }
+      self.writeConsentAck(requestId: req.requestId, decision: decision, autoReason: autoReason)
+      if let c = weakController {
+        self.activeConsentControllers.removeAll { $0 === c }
+      }
+    }
+    weakController = controller
+    activeConsentControllers.append(controller)
+    controller.show()
+  }
+
+  private func writeConsentAck(requestId: String, decision: String, autoReason: String?) {
+    let outboxDir = baseDir.appendingPathComponent("tray/outbox")
+    try? FileManager.default.createDirectory(at: outboxDir, withIntermediateDirectories: true)
+    let safeId = String(requestId.map { c in
+      (c.isLetter || c.isNumber || c == "_" || c == "-") ? c : "_"
+    }.prefix(64))
+    var body: [String: Any] = ["requestId": requestId, "decision": decision]
+    if let r = autoReason, !r.isEmpty { body["autoReason"] = r }
+    if let jsonData = try? JSONSerialization.data(withJSONObject: body) {
+      let tmpUrl = outboxDir.appendingPathComponent("consent-ack-\(safeId).json.tmp")
+      let dstUrl = outboxDir.appendingPathComponent("consent-ack-\(safeId).json")
+      try? jsonData.write(to: tmpUrl, options: .atomic)
+      try? FileManager.default.removeItem(at: dstUrl)
+      try? FileManager.default.moveItem(at: tmpUrl, to: dstUrl)
     }
   }
 
@@ -602,7 +802,7 @@ struct VitrineHelperEntry {
   static func main() {
     let args = CommandLine.arguments
     if args.contains("--version") {
-      print("VitrineHelper 3.0.0")
+      print("VitrineHelper 3.1.0")
       return
     }
     if args.contains("--check-permissions") {

@@ -126,7 +126,7 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
             Recorded Remote Control Sessions
           </h2>
           <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-            Browse, play back WebM video captures, and export compliance session logs across all managed endpoints
+            Browse, play back video recordings, and export compliance session logs across all managed endpoints
           </span>
         </div>
         <button type="button" className="btn-glass" onClick={loadRecordings} disabled={loading}>
@@ -148,7 +148,7 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
 
         <div className="glass-card">
           <div className="metric-header">
-            <span className="metric-title">VIDEO CAPTURES (WEBM)</span>
+            <span className="metric-title">VIDEO RECORDINGS</span>
             <div className="metric-icon-wrap" style={{ color: '#c084fc' }}><Play size={18} /></div>
           </div>
           <div className="metric-value">{videoCount}</div>
@@ -339,7 +339,7 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
                         className={`status-pill ${rec.is_ghost_session ? 'status-isolated' : 'status-online'}`}
                         style={{ fontSize: '0.68rem' }}
                       >
-                        {rec.is_ghost_session ? 'Backstage Ghost' : 'Interactive KVM'}
+                        {rec.is_ghost_session ? 'Ghost Session' : 'Remote Desktop'}
                       </span>
                     </td>
                     <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.78rem' }}>
@@ -347,7 +347,7 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
                     </td>
                     <td>
                       <span className="status-pill" style={{ fontSize: '0.68rem', background: hasVideo ? 'rgba(192, 132, 252, 0.16)' : 'rgba(148, 163, 184, 0.14)', color: hasVideo ? '#d8b4fe' : 'var(--text-muted)' }}>
-                        {hasVideo ? 'WebM Video' : 'Audit Log'} • {Number(rec.file_size_mb || 0).toFixed(2)} MB
+                        {hasVideo ? 'Video' : 'Audit Log'} • {Number(rec.file_size_mb || 0).toFixed(2)} MB
                       </span>
                     </td>
                     <td style={{ textAlign: 'right' }}>
@@ -391,7 +391,7 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
                 <tr>
                   <td colSpan={8} style={{ textAlign: 'center', padding: '2.75rem', color: 'var(--text-dim)', fontSize: '0.84rem' }}>
                     {recordings.length === 0
-                      ? 'No control sessions recorded yet. When technicians open a remote desktop or backstage session (with recording enabled in Settings), sessions are archived here upon closing — use "Capture Video" inside the session toolbar to save a WebM video.'
+                      ? 'No remote sessions recorded yet. When technicians start a remote desktop or Ghost Session with recording enabled in Settings, sessions are archived here upon closing.'
                       : 'No session recordings match the current filter.'}
                   </td>
                 </tr>

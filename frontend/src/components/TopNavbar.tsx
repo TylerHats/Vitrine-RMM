@@ -23,6 +23,7 @@ import {
   Building2
 } from 'lucide-react';
 import { Tenant, AppNotification, Device, AuthUser, GlobalSearchHit, GlobalSearchResponse } from '../types/index.js';
+import { formatDeviceStatus } from '../utils/displayFormatters.js';
 import {
   fetchNotifications,
   markNotificationRead,
@@ -342,7 +343,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
           className={`status-pill status-${hit.status === 'online' || hit.status === 'Running' ? 'online' : hit.status === 'isolated' ? 'isolated' : 'offline'}`}
           style={{ fontSize: '0.66rem', flexShrink: 0 }}
         >
-          {hit.status}
+          {formatDeviceStatus(hit.status)}
         </span>
       )}
     </button>
@@ -421,8 +422,8 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
                   letterSpacing: '0.05em'
                 }}
               >
-                <span>Deep Search ({exactHits.length + similarHits.length} results)</span>
-                {searchingServer && <span style={{ color: 'var(--primary)' }}>Searching software &amp; attributes...</span>}
+                <span>Search Results ({exactHits.length + similarHits.length})</span>
+                {searchingServer && <span style={{ color: 'var(--primary)' }}>Searching devices, software &amp; attributes...</span>}
               </div>
 
               {exactHits.length === 0 && similarHits.length === 0 ? (
@@ -485,7 +486,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
             onChange={(e) => onTenantChange(e.target.value)}
             id="tenant-filter-select"
           >
-            <option value="all">All Clients (MSP View)</option>
+            <option value="all">All Clients</option>
             {tenants.map((t) => (
               <option key={t.id} value={t.id}>
                 {t.name} ({t.device_count} devices)
@@ -500,12 +501,12 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
           className={`mesh-status-indicator`}
           title={
             meshConnected
-              ? 'Native Agent WSS active; legacy MeshCentral 2 bridge connected'
-              : 'Operating 100% independently via Native Vitrine Agent WSS Hub'
+              ? 'All core services operational; external MeshCentral bridge connected'
+              : 'All core services operational'
           }
         >
           <div className="pulse-dot" />
-          <span>{meshConnected ? 'Native + MS2' : 'Native Core'}</span>
+          <span>{meshConnected ? 'Healthy (Bridge)' : 'System Healthy'}</span>
         </div>
 
         {canMutate && (
@@ -514,7 +515,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
               type="button"
               className="btn-glass"
               onClick={onDownloadInstaller}
-              title="Generate on-demand tokenized agent installer"
+              title="Generate or download an agent installer"
               id="btn-gen-installer"
             >
               <Download size={15} />
@@ -824,8 +825,8 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
                 handleNotificationAction(actionToRun.notifId, actionToRun.actionKey, actionToRun.tenantId);
               }
             }}
-            title="Step-Up MFA: Notification Action"
-            description="Enter your 6-digit TOTP authenticator code or recovery code to authorize this administrative notification action."
+            title="Verify Your Identity"
+            description="Enter the 6-digit code from your authenticator app or a recovery code to authorize this action."
             secretType="notification_action"
           />,
           document.body

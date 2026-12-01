@@ -47,6 +47,7 @@ import {
   saveDeviceCustomFields,
   fetchWarranty,
   triggerWarrantyLookup,
+  updateManualWarranty,
   fetchChatMessages,
   sendChatMessage,
   toggleDeviceMaintenance,
@@ -108,6 +109,7 @@ import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { TelemetryChartCard } from '../components/TelemetryCharts.js';
 import { copyToClipboard } from '../utils/clipboard.js';
 import { canMutateFleet } from '../utils/permissions.js';
+import { formatOsLabel, formatWarrantyStatus, sanitizeExternalUrl } from '../utils/displayFormatters.js';
 import { isIntelAmtEligible, isTemporaryOrNonServiceAgent } from '../utils/deviceHelpers.js';
 import { DEFAULT_ENABLED_MODULES, type EnabledModulesMap } from '../utils/modules.js';
 
@@ -203,6 +205,18 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
   // Warranty state
   const [warranty, setWarranty] = useState<OemWarranty | null>(device.warranty || null);
   const [loadingWarranty, setLoadingWarranty] = useState(false);
+  const [warrantyNotice, setWarrantyNotice] = useState<string | null>(null);
+  const [editingWarranty, setEditingWarranty] = useState(false);
+  const [savingWarranty, setSavingWarranty] = useState(false);
+  const [warrantyDraft, setWarrantyDraft] = useState({
+    manufacturer: '',
+    serial_number: '',
+    purchase_date: '',
+    warranty_expiration: '',
+    service_level: '',
+    status: 'Unknown',
+    notes: ''
+  });
 
   // Custom Fields state
   const [customFields, setCustomFields] = useState<CustomFieldDefinition[]>([]);
@@ -1055,12 +1069,12 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
     try {
       const res = await enableDeviceWakeOnLan(device.id);
       if (res.success) {
-        setWolNotice(`✅ Wake-on-LAN Successfully Configured! OS Driver: *WakeOnMagicPacket & *WakeOnPattern set to Enabled. Power: Fast Startup power-cut disabled (HiberbootEnabled=0). Firmware: ${warranty?.manufacturer || 'OEM Enterprise'} WMI BIOS enabler executed.`);
+        setWolNotice(`Wake-on-LAN configured successfully. Network adapter wake packets enabled, fast startup disabled, and firmware wake settings updated${warranty?.manufacturer ? ` (${warranty.manufacturer})` : ''}.`);
       } else {
-        setWolNotice(`WoL Configuration failed: ${res.error || 'Unknown error'}`);
+        setWolNotice(`Wake-on-LAN configuration failed: ${res.error || 'Unknown error'}`);
       }
     } catch {
-      setWolNotice('Error dispatching Wake-on-LAN enabler runbook.');
+      setWolNotice('Error dispatching Wake-on-LAN configuration task.');
     } finally {
       setEnablingWol(false);
     }
@@ -1068,16 +1082,16 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
 
   const handleProvisionAmt = async () => {
     setProvisioningAmt(true);
-    setAmtNotice('Querying Intel MEI driver and initiating host-based zero-touch AMT activation...');
+    setAmtNotice('Querying Intel management driver and initiating zero-touch hardware activation...');
     try {
       const res = await provisionDeviceAmt(device.id);
       if (res.success) {
-        setAmtNotice(`⚡ Intel vPro / AMT Activated! Node Deduplication: Unified Node Preserved (No Duplicate Mesh Node Created). Out-of-band power, hardware KVM, and force BIOS boot are now unlocked.`);
+        setAmtNotice('Intel vPro / AMT activated. Out-of-band power control, hardware KVM, and BIOS access are now unlocked.');
       } else {
-        setAmtNotice(`vPro / AMT Provisioning failed: ${res.error || 'Unknown error'}`);
+        setAmtNotice(`vPro / AMT provisioning failed: ${res.error || 'Unknown error'}`);
       }
     } catch {
-      setAmtNotice('Error communicating with Intel AMT provisioning engine.');
+      setAmtNotice('Error communicating with Intel AMT provisioning service.');
     } finally {
       setProvisioningAmt(false);
     }
@@ -1091,7 +1105,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
       if (res.success) {
         setCompanionDeployNotice(
           res.live
-            ? `✓ Vitrine companion & tray deployed over live MS2 relay (${res.output?.slice(0, 120) || 'enrolled'}).`
+            ? `✓ Vitrine companion & tray deployed over MeshCentral bridge (${res.output?.slice(0, 120) || 'enrolled'}).`
             : `Vitrine companion rollout queued: ${res.output || 'will execute on next online check-in'}`
         );
         onRefreshFleet?.();
@@ -1190,13 +1204,61 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
 
   const handleLookupWarranty = async () => {
     setLoadingWarranty(true);
+    setWarrantyNotice(null);
     try {
       const res = await triggerWarrantyLookup(device.id);
-      if (res.success) {
+      if (res.success && res.warranty) {
         setWarranty(res.warranty);
+        const notesLower = String(res.warranty.notes || '').toLowerCase();
+        if (res.warranty.status === 'Unknown' || notesLower.includes('not configured') || notesLower.includes('no api')) {
+          setWarrantyNotice(res.warranty.notes || 'Vendor API returned no match or is not configured in Settings. You can enter warranty details manually.');
+        } else {
+          setWarrantyNotice('✓ Warranty information synchronized.');
+        }
+      } else {
+        setWarrantyNotice((res as any)?.error || 'Unable to look up warranty.');
       }
     } finally {
       setLoadingWarranty(false);
+    }
+  };
+
+  const handleOpenManualWarranty = () => {
+    setWarrantyDraft({
+      manufacturer: warranty?.manufacturer || device.manufacturer || '',
+      serial_number: warranty?.serial_number || device.serial_number || '',
+      purchase_date: warranty?.purchase_date && warranty.purchase_date !== 'Unknown' ? warranty.purchase_date : '',
+      warranty_expiration: warranty?.warranty_expiration && warranty.warranty_expiration !== 'Unknown' ? warranty.warranty_expiration : '',
+      service_level: warranty?.service_level && warranty.service_level !== 'Unknown' ? warranty.service_level : '',
+      status: warranty?.status || 'Unknown',
+      notes: warranty?.notes || ''
+    });
+    setEditingWarranty(true);
+  };
+
+  const handleSaveManualWarranty = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingWarranty(true);
+    setWarrantyNotice(null);
+    try {
+      const res = await updateManualWarranty(device.id, {
+        manufacturer: warrantyDraft.manufacturer.trim() || null,
+        serial_number: warrantyDraft.serial_number.trim() || null,
+        purchase_date: warrantyDraft.purchase_date.trim() || null,
+        warranty_expiration: warrantyDraft.warranty_expiration.trim() || null,
+        service_level: warrantyDraft.service_level.trim() || null,
+        status: warrantyDraft.status || 'Unknown',
+        notes: warrantyDraft.notes.trim() || null
+      });
+      if (res.success && res.warranty) {
+        setWarranty(res.warranty);
+        setEditingWarranty(false);
+        setWarrantyNotice('✓ Manual warranty details saved.');
+      } else {
+        setWarrantyNotice(res.error || 'Failed to save warranty details.');
+      }
+    } finally {
+      setSavingWarranty(false);
     }
   };
 
@@ -2762,23 +2824,135 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                   <h3 style={{ fontSize: '1.1rem', fontWeight: 600 }}>OEM Hardware Lifecycle &amp; Warranty</h3>
                 </div>
                 {canMutate && (
-                  <button className="btn-glass" onClick={handleLookupWarranty} disabled={loadingWarranty} style={{ fontSize: '0.78rem' }}>
-                    <RotateCw size={13} /> {loadingWarranty ? 'Querying OEM...' : 'Refresh OEM'}
-                  </button>
+                  <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn-glass"
+                      onClick={() => (editingWarranty ? setEditingWarranty(false) : handleOpenManualWarranty())}
+                      style={{ fontSize: '0.78rem' }}
+                    >
+                      {editingWarranty ? 'Cancel' : 'Edit Manually'}
+                    </button>
+                    <button type="button" className="btn-glass" onClick={handleLookupWarranty} disabled={loadingWarranty} style={{ fontSize: '0.78rem' }}>
+                      <RotateCw size={13} /> {loadingWarranty ? 'Checking OEM...' : 'Refresh OEM'}
+                    </button>
+                  </div>
                 )}
               </div>
 
-              {warranty ? (
+              {warrantyNotice && (
+                <div
+                  style={{
+                    marginBottom: '0.85rem',
+                    padding: '0.55rem 0.85rem',
+                    borderRadius: '6px',
+                    fontSize: '0.78rem',
+                    background: warrantyNotice.startsWith('✓') ? 'rgba(16, 185, 129, 0.12)' : 'rgba(245, 158, 11, 0.12)',
+                    border: `1px solid ${warrantyNotice.startsWith('✓') ? 'rgba(16, 185, 129, 0.35)' : 'rgba(245, 158, 11, 0.35)'}`,
+                    color: warrantyNotice.startsWith('✓') ? '#34d399' : '#fbbf24'
+                  }}
+                >
+                  {warrantyNotice}
+                </div>
+              )}
+
+              {editingWarranty ? (
+                <form onSubmit={handleSaveManualWarranty} style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', fontSize: '0.82rem' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                    <div>
+                      <label style={{ fontSize: '0.72rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.2rem' }}>Manufacturer</label>
+                      <input
+                        type="text"
+                        className="glass-input"
+                        placeholder="e.g. Dell, Lenovo, HP"
+                        value={warrantyDraft.manufacturer}
+                        onChange={(e) => setWarrantyDraft({ ...warrantyDraft, manufacturer: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.72rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.2rem' }}>Serial / Service Tag</label>
+                      <input
+                        type="text"
+                        className="glass-input"
+                        placeholder="Serial number or service tag"
+                        value={warrantyDraft.serial_number}
+                        onChange={(e) => setWarrantyDraft({ ...warrantyDraft, serial_number: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '0.75rem' }}>
+                    <div>
+                      <label style={{ fontSize: '0.72rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.2rem' }}>Status</label>
+                      <select
+                        className="glass-select"
+                        value={warrantyDraft.status}
+                        onChange={(e) => setWarrantyDraft({ ...warrantyDraft, status: e.target.value })}
+                      >
+                        <option value="Active">Active</option>
+                        <option value="Expiring Soon">Expiring Soon</option>
+                        <option value="Expired">Expired</option>
+                        <option value="Unknown">Unknown</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.72rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.2rem' }}>Purchase Date</label>
+                      <input
+                        type="date"
+                        className="glass-input"
+                        value={warrantyDraft.purchase_date}
+                        onChange={(e) => setWarrantyDraft({ ...warrantyDraft, purchase_date: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.72rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.2rem' }}>Expiration Date</label>
+                      <input
+                        type="date"
+                        className="glass-input"
+                        value={warrantyDraft.warranty_expiration}
+                        onChange={(e) => setWarrantyDraft({ ...warrantyDraft, warranty_expiration: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label style={{ fontSize: '0.72rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.2rem' }}>Service Level / Support Tier</label>
+                    <input
+                      type="text"
+                      className="glass-input"
+                      placeholder="e.g. ProSupport Plus Next Business Day"
+                      value={warrantyDraft.service_level}
+                      onChange={(e) => setWarrantyDraft({ ...warrantyDraft, service_level: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: '0.72rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.2rem' }}>Notes</label>
+                    <input
+                      type="text"
+                      className="glass-input"
+                      placeholder="Optional contract or coverage notes"
+                      value={warrantyDraft.notes}
+                      onChange={(e) => setWarrantyDraft({ ...warrantyDraft, notes: e.target.value })}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                    <button type="button" className="btn-glass" onClick={() => setEditingWarranty(false)}>
+                      Cancel
+                    </button>
+                    <button type="submit" className="btn-glass btn-primary" disabled={savingWarranty}>
+                      <Save size={13} /> {savingWarranty ? 'Saving...' : 'Save Warranty'}
+                    </button>
+                  </div>
+                </form>
+              ) : warranty ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', fontSize: '0.85rem' }}>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                     <div>
                       <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>MANUFACTURER</span>
-                      <div style={{ fontWeight: 600 }}>{warranty.manufacturer}</div>
+                      <div style={{ fontWeight: 600 }}>{warranty.manufacturer || device.manufacturer || 'Unknown'}</div>
                     </div>
                     <div>
                       <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>SERIAL / SERVICE TAG</span>
                       <div style={{ fontFamily: 'var(--font-mono)', fontWeight: 600, color: 'var(--primary)' }}>
-                        {warranty.serial_number}
+                        {warranty.serial_number || device.serial_number || 'Unknown'}
                       </div>
                     </div>
                   </div>
@@ -2786,22 +2960,25 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                     <div>
                       <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>ENTITLEMENT STATUS</span>
-                      <div>
-                        <span className={`status-pill ${warranty.status === 'Active' ? 'status-online' : 'status-reboot'}`}>
-                          {warranty.status}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap', marginTop: '0.15rem' }}>
+                        <span className={`status-pill ${warranty.status === 'Active' ? 'status-online' : warranty.status === 'Unknown' || !warranty.status ? 'status-offline' : 'status-reboot'}`}>
+                          {formatWarrantyStatus(warranty.status)}
+                        </span>
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>
+                          {warranty.source === 'manual' ? 'Manual Entry' : warranty.source === 'vendor_api' || (warranty.provider && warranty.provider !== 'unconfigured') ? 'Vendor API' : 'Unconfigured'}
                         </span>
                       </div>
                     </div>
                     <div>
                       <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>EXPIRATION DATE</span>
-                      <div style={{ fontWeight: 600 }}>{warranty.warranty_expiration || 'Ongoing'}</div>
+                      <div style={{ fontWeight: 600 }}>{warranty.warranty_expiration || 'Unknown'}</div>
                     </div>
                   </div>
 
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                     <div>
                       <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>PURCHASE / SHIP DATE</span>
-                      <div style={{ fontWeight: 600 }}>{warranty.purchase_date || 'N/A'}</div>
+                      <div style={{ fontWeight: 600 }}>{warranty.purchase_date || 'Unknown'}</div>
                     </div>
                     <div>
                       <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>ENROLLED INTO VITRINE</span>
@@ -2814,12 +2991,29 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                   <div>
                     <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>SERVICE LEVEL AGREEMENT</span>
                     <div style={{ background: 'rgba(148, 163, 184, 0.08)', padding: '0.5rem 0.75rem', borderRadius: '6px', fontSize: '0.8rem', marginTop: '0.2rem' }}>
-                      {warranty.service_level || 'Standard OEM Support'}
+                      {warranty.service_level || 'Unknown'}
                     </div>
                   </div>
+                  {warranty.notes && (
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>
+                      {warranty.notes}
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', fontSize: '0.85rem' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+                    <div>
+                      <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>MANUFACTURER</span>
+                      <div style={{ fontWeight: 600 }}>{device.manufacturer || 'Unknown'}</div>
+                    </div>
+                    <div>
+                      <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>SERIAL / SERVICE TAG</span>
+                      <div style={{ fontFamily: 'var(--font-mono)', fontWeight: 600, color: 'var(--primary)' }}>
+                        {device.serial_number || 'Unknown'}
+                      </div>
+                    </div>
+                  </div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                     <div>
                       <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>ENROLLED INTO VITRINE</span>
@@ -2828,12 +3022,12 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                       </div>
                     </div>
                     <div>
-                      <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>LAST TELEMETRY CHECKIN</span>
-                      <div style={{ fontWeight: 600 }}>{device.last_seen || 'Active'}</div>
+                      <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>LAST CHECK-IN</span>
+                      <div style={{ fontWeight: 600 }}>{device.last_seen || 'Unknown'}</div>
                     </div>
                   </div>
-                  <div style={{ color: 'var(--text-dim)', fontSize: '0.85rem' }}>
-                    No warranty records synchronized. Click &quot;Refresh OEM&quot; to query vendor lifecycle database.
+                  <div style={{ color: 'var(--text-dim)', fontSize: '0.82rem' }}>
+                    No warranty details recorded yet. Click <strong>Refresh OEM</strong> to query vendor APIs or <strong>Edit Manually</strong> to enter coverage dates.
                   </div>
                 </div>
               )}
@@ -2903,9 +3097,9 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                 )}
               </div>
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                {itflowInfo?.assetUrl && (
+                {sanitizeExternalUrl(itflowInfo?.assetUrl) && (
                   <a
-                    href={itflowInfo.assetUrl}
+                    href={sanitizeExternalUrl(itflowInfo?.assetUrl) || '#'}
                     target="_blank"
                     rel="noreferrer"
                     className="btn-glass"
@@ -3259,10 +3453,10 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
               </div>
 
               <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                <div style={{ fontSize: '0.78rem', fontWeight: 600 }}>Restic Encrypted Backup &amp; Snapshot Restore</div>
+                <div style={{ fontSize: '0.78rem', fontWeight: 600 }}>Encrypted File Backup &amp; Snapshot Restore</div>
                 {backupTargets.length === 0 ? (
                   <div style={{ fontSize: '0.74rem', color: 'var(--text-dim)' }}>
-                    Configure a Local / SMB / NFS / S3 storage target in <strong>Endpoint Backups</strong> to run restic backups.
+                    Configure a storage target in <strong>Backups</strong> to run encrypted file backups.
                   </div>
                 ) : (
                   <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -3294,7 +3488,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                         disabled={runningRestic}
                         onClick={handleRunResticBackup}
                       >
-                        {runningRestic ? 'Running Restic...' : 'Restic Backup'}
+                        {runningRestic ? 'Backing Up...' : 'Run Backup'}
                       </button>
                     )}
                   </div>
@@ -3456,12 +3650,12 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                       Intel AMT / vPro Hardware Out-of-Band Management
                     </h3>
                     <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                      WS-MAN OOB Power Control, Pre-Boot BIOS, Redirection KVM &amp; Per-Device Vaulted MEBx Credentials
+                      Out-of-Band Hardware Power Control, Pre-Boot BIOS Access &amp; Hardware Credentials
                     </span>
                   </div>
                 </div>
                 <span className={`status-pill ${device.intel_amt_reachable ? 'status-online' : 'status-reboot'}`} style={{ fontSize: '0.72rem' }}>
-                  {device.intel_amt_reachable ? 'CIRA / OOB Connected' : device.amt_provisioned ? 'Provisioned (LAN / Offline)' : 'Not Provisioned'}
+                  {device.intel_amt_reachable ? 'Out-of-Band Connected' : device.amt_provisioned ? 'Provisioned (Offline)' : 'Not Provisioned'}
                 </span>
               </div>
 
@@ -3475,7 +3669,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                       { id: 'power_cycle', label: 'Power Cycle' },
                       { id: 'hard_off', label: 'Hard Power Off' },
                       { id: 'boot_bios', label: 'Boot to BIOS Setup' },
-                      { id: 'boot_sol', label: 'Boot to BIOS (SOL)' }
+                      { id: 'boot_sol', label: 'Boot to Serial Console' }
                     ] as const
                   ).map((act) => (
                     <button
@@ -3495,14 +3689,14 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                     style={{ fontSize: '0.74rem', padding: '0.28rem 0.6rem' }}
                     onClick={() => onOpenRemote(device, false)}
                   >
-                    <Monitor size={12} /> Hardware KVM / SOL
+                    <Monitor size={12} /> Hardware KVM / Serial Console
                   </button>
                 </div>
               )}
 
               <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', alignItems: 'center', paddingTop: '0.5rem', borderTop: '1px solid var(--glass-border)' }}>
                 <span style={{ fontSize: '0.76rem', color: 'var(--text-dim)' }}>
-                  MEBx Credential Vault:{' '}
+                  Hardware Admin Credential:{' '}
                   <code style={{ color: 'var(--primary)' }}>
                     {revealedAmtMebx ? revealedAmtMebx : hasAmtMebx ? '••••••••••••••••' : 'Not Provisioned'}
                   </code>
@@ -3516,7 +3710,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                       disabled={amtProvisionBusy}
                       onClick={handleProvisionMebx}
                     >
-                      <KeyRound size={12} /> {amtProvisionBusy ? 'Generating...' : hasAmtMebx ? 'Rotate Randomized MEBx' : 'Provision Randomized MEBx'}
+                      <KeyRound size={12} /> {amtProvisionBusy ? 'Generating...' : hasAmtMebx ? 'Rotate Password' : 'Generate Password'}
                     </button>
                     {hasAmtMebx && !revealedAmtMebx && (
                       <button
@@ -3525,7 +3719,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                         style={{ fontSize: '0.73rem', padding: '0.22rem 0.55rem', color: 'var(--primary)' }}
                         onClick={handleRevealAmtMebx}
                       >
-                        <Eye size={12} /> Reveal MEBx (MFA)
+                        <Eye size={12} /> Reveal Password
                       </button>
                     )}
                   </>
@@ -4030,7 +4224,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
             <div>
               <h3 style={{ fontSize: '1.15rem', fontWeight: 600 }}>Custom Attributes &amp; Inventory Parameters</h3>
               <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                Custom endpoint attributes. Values are passed to scripts and automations via <code>VITRINE_PARAM_*</code> environment variables.
+                Custom endpoint attributes. Values are available to automation scripts and policies.
               </span>
             </div>
             {canMutate && (

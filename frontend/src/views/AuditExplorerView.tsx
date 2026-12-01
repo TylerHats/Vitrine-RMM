@@ -62,10 +62,10 @@ export const AuditExplorerView: React.FC = () => {
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
         <div>
           <h2 style={{ fontFamily: 'var(--font-heading)', fontSize: '1.5rem', fontWeight: 700, margin: 0 }}>
-            Compliance Audit Log Explorer
+            Compliance Audit Log
           </h2>
           <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-            Immutable HMAC-SHA256 hash-chained technician, LAPS, BitLocker, RBAC &amp; automation event ledger
+            Tamper-evident record of technician actions, credential access, role changes, and automation activity
           </span>
         </div>
 
@@ -81,17 +81,17 @@ export const AuditExplorerView: React.FC = () => {
               borderColor: verifyRes ? (verifyRes.valid ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.45)') : undefined,
               color: verifyRes ? (verifyRes.valid ? '#34d399' : '#f87171') : undefined
             }}
-            title={verifyRes?.headHash ? `Head HMAC: ${verifyRes.headHash}` : 'Verify HMAC-SHA256 hash chain'}
+            title={verifyRes?.headHash ? `Signature: ${verifyRes.headHash}` : 'Verify audit log integrity'}
           >
             {verifyRes && !verifyRes.valid ? <AlertTriangle size={14} /> : <ShieldCheck size={14} />}
             <span>
               {verifying
-                ? 'Verifying Chain...'
+                ? 'Verifying Integrity...'
                 : verifyRes
                   ? verifyRes.valid
-                    ? `Chain Verified (${verifyRes.totalChecked} rows)`
-                    : `Integrity Alert @ #${verifyRes.brokenAtSeq ?? '?'}`
-                  : 'Verify Hash Chain'}
+                    ? `Integrity Verified (${verifyRes.totalChecked} events)`
+                    : `Integrity Issue at Entry #${verifyRes.brokenAtSeq ?? '?'}`
+                  : 'Verify Log Integrity'}
             </span>
           </button>
           <a
@@ -191,10 +191,10 @@ export const AuditExplorerView: React.FC = () => {
                     </td>
                     <td>
                       <span className="status-pill status-online" style={{ fontSize: '0.68rem' }}>
-                        {row.action}
+                        {String(row.action || '').replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())}
                       </span>
                     </td>
-                    <td style={{ fontSize: '0.78rem' }}>{row.hostname || row.device_id || 'Control Plane'}</td>
+                    <td style={{ fontSize: '0.78rem' }}>{row.hostname || row.device_id || 'System'}</td>
                     <td style={{ fontSize: '0.78rem', color: 'var(--text-main)', wordBreak: 'break-word' }}>
                       {row.details}
                     </td>

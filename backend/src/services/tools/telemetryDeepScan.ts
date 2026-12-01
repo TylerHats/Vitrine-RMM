@@ -182,6 +182,10 @@ try:
     for l in bw.splitlines()[:120]:
       p = l.split()
       if p: out["packages"].append({"name": p[0], "version": p[1] if len(p)>1 else "", "publisher": "Homebrew", "packageManager": "brew", "uninstallCommand": f"brew uninstall {p[0]}"})
+  if os.path.exists("/Applications"):
+    for app_name in sorted(os.listdir("/Applications"))[:120]:
+      if app_name.endswith(".app"):
+        out["packages"].append({"name": app_name[:-4], "version": "", "publisher": "macOS Application", "packageManager": "app", "uninstallCommand": ""})
 except Exception: pass
 print("__VITRINE_JSON__")
 print(json.dumps(out))
@@ -386,29 +390,42 @@ export async function uninstallDeviceSoftwarePackage(dev: any, softRow: any, act
 
   let cmd = '';
   if (isWin) {
-    const msiGuid = storedCmd.match(/\{[0-9a-fA-F-]{36}\}/)?.[0];
+    const msiGuid = storedCmd.match(/\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}/)?.[0];
     if (msiGuid) {
       cmd = `Start-Process msiexec.exe -ArgumentList '/x', '${msiGuid}', '/qn', '/norestart' -Wait -PassThru | ForEach-Object { exit $_.ExitCode }`;
-    } else if (storedCmd && !/[;&|`$]/.test(storedCmd)) {
-      const exeOnly = storedCmd.replace(/^"([^"]+)".*$/, '$1').split(/\s+/)[0];
-      cmd = `winget uninstall --name '${safePkg.replace(/'/g, "''")}' --silent --accept-source-agreements; if ($LASTEXITCODE -ne 0 -and (Test-Path '${exeOnly.replace(/'/g, "''")}')) { Start-Process cmd.exe -ArgumentList '/c', '${storedCmd.replace(/'/g, "''")} /S /quiet /qn' -Wait -PassThru | ForEach-Object { exit $_.ExitCode } }`;
     } else {
-      cmd = `winget uninstall --name '${safePkg.replace(/'/g, "''")}' --silent --accept-source-agreements`;
+      const exeOnly = storedCmd.replace(/^"([^"]+)".*$/, '$1').split(/\s+/)[0].trim();
+      const isTrustedSystemExe =
+        exeOnly.length > 0 &&
+        !/[&|;`$><^\r\n%'"]/.test(exeOnly) &&
+        !/^(cmd|cmd\.exe|powershell|powershell\.exe|pwsh|pwsh\.exe|wscript|cscript|mshta)$/i.test(exeOnly.split('\\').pop() || '') &&
+        /^[a-zA-Z]:\\(?:Program Files(?: \(x86\))?|ProgramData|Windows)\\.+\.exe$/i.test(exeOnly);
+
+      if (isTrustedSystemExe) {
+        cmd = `winget uninstall --name '${safePkg.replace(/'/g, "''")}' --silent --accept-source-agreements; if ($LASTEXITCODE -ne 0 -and (Test-Path -LiteralPath '${exeOnly.replace(/'/g, "''")}')) { Start-Process -FilePath '${exeOnly.replace(/'/g, "''")}' -ArgumentList '/S' -Wait -PassThru | ForEach-Object { exit $_.ExitCode } }`;
+      } else {
+        cmd = `winget uninstall --name '${safePkg.replace(/'/g, "''")}' --silent --accept-source-agreements`;
+      }
     }
   } else {
-    const cleanPosixPkg = safePkg.replace(/[^a-zA-Z0-9._+:-]/g, '');
+    const cleanPosixPkg = pkgName.replace(/[^a-zA-Z0-9.+_-]/g, '');
+    if (!cleanPosixPkg || cleanPosixPkg.startsWith('-')) {
+      return { success: false, dispatchedLive: false, exitCode: 1, output: 'Invalid POSIX package identifier.' };
+    }
     if (pm === 'snap') cmd = `snap remove '${cleanPosixPkg}'`;
     else if (pm === 'flatpak') cmd = `flatpak uninstall -y '${cleanPosixPkg}'`;
     else if (pm === 'brew') cmd = `brew uninstall '${cleanPosixPkg}'`;
-    else if (pm === 'dnf') cmd = `dnf remove -y '${cleanPosixPkg}'`;
-    else if (pm === 'pacman') cmd = `pacman -R --noconfirm '${cleanPosixPkg}'`;
-    else cmd = `DEBIAN_FRONTEND=noninteractive apt-get remove -y '${cleanPosixPkg}' 2>/dev/null || dnf remove -y '${cleanPosixPkg}'`;
+    else if (pm === 'dnf') cmd = `dnf remove -y -- '${cleanPosixPkg}'`;
+    else if (pm === 'pacman') cmd = `pacman -R --noconfirm -- '${cleanPosixPkg}'`;
+    else cmd = `DEBIAN_FRONTEND=noninteractive apt-get remove -y -- '${cleanPosixPkg}' 2>/dev/null || dnf remove -y -- '${cleanPosixPkg}'`;
   }
 
   const execRes = await executeOnDevice(dev.id, cmd, { runAs: 'system', timeoutMs: 45000 });
   const succeeded = Boolean(execRes.live && execRes.exitCode === 0);
   if (succeeded) {
-    db.prepare('DELETE FROM software_inventory WHERE id = ?').run(softRow.id);
+    if (softRow.id) {
+      db.prepare('DELETE FROM software_inventory WHERE id = ?').run(softRow.id);
+    }
     db.prepare("DELETE FROM shadow_it_detections WHERE device_id = ? AND LOWER(app_name) = LOWER(?)").run(dev.id, pkgName);
   }
   db.prepare(`
@@ -428,6 +445,8 @@ export async function uninstallDeviceSoftwarePackage(dev: any, softRow: any, act
   };
 }
 
+const ALLOWED_DEFENDER_MAPS = new Set(['Disabled', 'Basic', 'Advanced']);
+
 export async function enforceWindowsDefenderPolicy(dev: any, customPrefs?: Record<string, any>, actorUsername = 'admin') {
   if (String(dev.os_type || '').toLowerCase() !== 'windows') {
     return { success: false, error: 'Set-MpPreference Defender policy enforcement is Windows-specific.' };
@@ -441,12 +460,16 @@ export async function enforceWindowsDefenderPolicy(dev: any, customPrefs?: Recor
 
   const rtDisabled = merged.disableRealtime === true ? '$true' : '$false';
   const pua = merged.puaProtection === 0 ? 'Disabled' : 'Enabled';
-  const maps = merged.mapsReporting || 'Advanced';
+  const maps = ALLOWED_DEFENDER_MAPS.has(String(merged.mapsReporting)) ? String(merged.mapsReporting) : 'Advanced';
   const exclusions = Array.isArray(merged.exclusionPaths)
-    ? merged.exclusionPaths.map((p: any) => `'${String(p).replace(/'/g, "''")}'`).join(', ')
+    ? merged.exclusionPaths
+        .map((p: any) => String(p).replace(/[\r\n\0]/g, '').trim())
+        .filter(Boolean)
+        .map((p: string) => `'${p.replace(/'/g, "''")}'`)
+        .join(', ')
     : '';
   const asrIds = Array.isArray(merged.asrRuleIds)
-    ? merged.asrRuleIds.map((id: any) => `'${String(id).replace(/[^a-fA-F0-9-]/g, '')}'`).join(', ')
+    ? merged.asrRuleIds.map((id: any) => `'${String(id).replace(/[^a-fA-F0-9-]/g, '')}'`).filter((s: string) => s.length > 2).join(', ')
     : '';
 
   const ps = `

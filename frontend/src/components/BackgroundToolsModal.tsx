@@ -301,9 +301,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
   const identityBadge =
     osType === 'windows'
       ? 'NT AUTHORITY\\SYSTEM'
-      : osType === 'macos'
-        ? 'root (UID 0 LaunchDaemon)'
-        : 'root (UID 0 systemd)';
+      : 'root (System)';
 
   const handleKillProcess = async (pid: number, tree = false) => {
     if (confirm(`Are you sure you want to silently terminate ${tree ? 'process tree rooted at ' : ''}PID ${pid}?`)) {

@@ -373,8 +373,8 @@ export function queryDeviceTelemetryHistory(
       SELECT cpu_usage, ram_used_gb, ram_total_gb, disk_used_pct, disk_free_gb, disk_total_gb,
              net_rx_mbps, net_tx_mbps, recorded_at
       FROM device_telemetry_history
-      WHERE device_id = ? AND datetime(recorded_at) >= datetime(?)
-      ORDER BY datetime(recorded_at) ASC, id ASC
+      WHERE device_id = ? AND recorded_at >= ?
+      ORDER BY recorded_at ASC, id ASC
     `)
     .all(deviceId, cutoffIso) as any[];
 
@@ -479,9 +479,15 @@ export function pruneTelemetryHistory(): number {
     }
   } catch {}
   const cutoffIso = new Date(Date.now() - retentionDays * 86400_000).toISOString();
-  const res = db
-    .prepare('DELETE FROM device_telemetry_history WHERE datetime(recorded_at) <= datetime(?)')
-    .run(cutoffIso);
-  return res.changes;
+  const deleteChunk = db.prepare(
+    'DELETE FROM device_telemetry_history WHERE id IN (SELECT id FROM device_telemetry_history WHERE recorded_at <= ? LIMIT 10000)'
+  );
+  let totalDeleted = 0;
+  for (let i = 0; i < 20; i++) {
+    const res = deleteChunk.run(cutoffIso);
+    totalDeleted += res.changes;
+    if (res.changes < 10000) break;
+  }
+  return totalDeleted;
 }
 

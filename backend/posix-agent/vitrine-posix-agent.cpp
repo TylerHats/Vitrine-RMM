@@ -56,7 +56,6 @@ std::string getExecutableDir(const char* argv0) {
 
 std::string buildWsUrl(
     const std::string& httpBaseUrl,
-    const std::string& token,
     const std::string& deviceId,
     const std::string& variant) {
   std::string base = vitrine_posix::trimStr(httpBaseUrl);
@@ -69,8 +68,7 @@ std::string buildWsUrl(
   } else {
     wsBase = "wss://" + base;
   }
-  return wsBase + "/ws/agent?token=" + vitrine_posix::urlEncodeParam(token) +
-         "&deviceId=" + vitrine_posix::urlEncodeParam(deviceId) +
+  return wsBase + "/ws/agent?deviceId=" + vitrine_posix::urlEncodeParam(deviceId) +
          "&variant=" + vitrine_posix::urlEncodeParam(variant);
 }
 
@@ -164,7 +162,7 @@ int main(int argc, char* argv[]) {
 #endif
 
   if (printVersion) {
-    std::printf("vitrine-posix-agent 3.0.0 (%s)\n", headlessFlag ? "headless" : "desktop");
+    std::printf("vitrine-posix-agent 3.1.0 (%s)\n", headlessFlag ? "headless" : "desktop");
     return 0;
   }
 
@@ -250,7 +248,7 @@ int main(int argc, char* argv[]) {
         vitrine_posix::WsClient ws;
         vitrine_posix::PosixPtyManager ptyMgr;
         vitrine_posix::PosixMediaManager mediaMgr;
-        std::string wsUrl = buildWsUrl(srv, tok, devId, variantStr);
+        std::string wsUrl = buildWsUrl(srv, devId, variantStr);
         if (ws.connect(wsUrl, {{"x-vitrine-agent-token", tok}}, insecure, 8000)) {
           std::time_t sessionStart = std::time(nullptr);
           lastOkEpoch = static_cast<int64_t>(sessionStart);
@@ -263,7 +261,7 @@ int main(int argc, char* argv[]) {
             "linux";
 #endif
           ws.sendText("{\"type\":\"hello\",\"variant\":\"" + vitrine_posix::jsonEscape(variantStr) +
-                      "\",\"osType\":\"" + osTag + "\",\"version\":\"3.0.0-posix\"}");
+                      "\",\"osType\":\"" + osTag + "\",\"version\":\"3.1.0-posix\"}");
 
           bool fullInv = (checkinCount % 24 == 0);
           checkinCount++;
@@ -315,6 +313,11 @@ int main(int argc, char* argv[]) {
                   mediaMgr.start(&ws, msg);
                 } else if (mtype == "media_stop" || mtype == "media_input" || mtype == "media_clipboard" || mtype == "ghost_launch" || mtype == "set_quality") {
                   mediaMgr.handleControl(msg, mtype);
+                } else if (mtype == "remote_consent_prompt") {
+                  const vitrine_posix::JsonVal* pv = msg.get("payload");
+                  vitrine_posix::JsonVal cPayload = (pv && pv->type == vitrine_posix::JsonVal::J_OBJ) ? *pv : msg;
+                  vitrine_posix::handlePosixRemoteConsentPrompt(
+                      baseDir, trayDir, srv, tok, devId, insecure, headlessFlag, cPayload, &ws, traySeq);
                 } else if (mtype == "chat") {
                   std::string cmsg = vitrine_posix::trimStr(msg.getStr("message"));
                   if (!cmsg.empty()) {

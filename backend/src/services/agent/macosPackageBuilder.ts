@@ -269,38 +269,55 @@ export async function resolveCompiledMacosArtifacts(): Promise<{
   lastReleaseFetchAttemptMs = Date.now();
 
   try {
-    let curUrl =
+    const fetchWithRedirects = async (initialUrl: string, maxBytes: number): Promise<Buffer | null> => {
+      let cur = initialUrl;
+      for (let hop = 0; hop < 5; hop++) {
+        const res = await safeOutboundFetch(cur, { timeoutMs: 25_000, maxBytes, method: 'GET' });
+        if ([301, 302, 303, 307, 308].includes(res.status)) {
+          const loc = res.headers.location;
+          const nextUrl = Array.isArray(loc) ? loc[0] : loc;
+          if (!nextUrl || !nextUrl.startsWith('https://')) break;
+          cur = nextUrl;
+          continue;
+        }
+        if (res.ok && res.bodyBuffer && res.bodyBuffer.length > 0) {
+          return res.bodyBuffer;
+        }
+        break;
+      }
+      return null;
+    };
+
+    const tarUrl =
       process.env.VITRINE_MACOS_RELEASE_URL ||
       'https://github.com/TylerHats/Vitrine-RMM/releases/latest/download/vitrine-macos-universal.tar.gz';
-    let tarBuf: Buffer | null = null;
-    for (let hop = 0; hop < 5; hop++) {
-      const res = await safeOutboundFetch(curUrl, {
-        timeoutMs: 25_000,
-        maxBytes: 25 * 1024 * 1024,
-        method: 'GET'
-      });
-      if ([301, 302, 303, 307, 308].includes(res.status)) {
-        const loc = res.headers.location;
-        const nextUrl = Array.isArray(loc) ? loc[0] : loc;
-        if (!nextUrl || !nextUrl.startsWith('https://')) break;
-        curUrl = nextUrl;
-        continue;
-      }
-      if (res.ok && res.bodyBuffer && res.bodyBuffer.length >= 4096) {
-        tarBuf = res.bodyBuffer;
-      }
-      break;
+    const shaUrl = process.env.VITRINE_MACOS_SHA256_URL || `${tarUrl}.sha256`;
+
+    const [tarBuf, shaBuf] = await Promise.all([
+      fetchWithRedirects(tarUrl, 25 * 1024 * 1024),
+      fetchWithRedirects(shaUrl, 4096)
+    ]);
+    if (!tarBuf || tarBuf.length < 4096 || !shaBuf) return localFound;
+
+    const expectedSha = shaBuf.toString('utf8').trim().split(/\s+/)[0]?.toLowerCase() || '';
+    if (!/^[0-9a-f]{64}$/.test(expectedSha)) return localFound;
+
+    const actualSha = crypto.createHash('sha256').update(tarBuf).digest('hex').toLowerCase();
+    if (!crypto.timingSafeEqual(Buffer.from(actualSha, 'ascii'), Buffer.from(expectedSha, 'ascii'))) {
+      return localFound;
     }
-    if (!tarBuf) return localFound;
 
     const cacheDir = path.join(DATA_DIR_PATH, 'macos-cache');
-    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o755 });
-    const tmpTar = path.join(cacheDir, 'vitrine-macos-universal.tar.gz');
-    fs.writeFileSync(tmpTar, tarBuf);
-    await execFileAsync('tar', ['-xzf', tmpTar, '-C', cacheDir]);
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const tmpTar = path.join(cacheDir, `vitrine-macos-${crypto.randomUUID()}.tar.gz`);
     try {
-      fs.unlinkSync(tmpTar);
-    } catch {}
+      fs.writeFileSync(tmpTar, tarBuf, { mode: 0o600 });
+      await execFileAsync('tar', ['-xzf', tmpTar, '-C', cacheDir]);
+    } finally {
+      try {
+        if (fs.existsSync(tmpTar)) fs.unlinkSync(tmpTar);
+      } catch {}
+    }
     return readPair();
   } catch {
     return localFound;

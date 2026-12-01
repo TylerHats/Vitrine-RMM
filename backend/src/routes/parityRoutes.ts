@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { db, PACKAGES_DIR_PATH } from '../db/index.js';
 import {
+  computeAgentTokenHash,
   encryptVaultSecret,
   decryptVaultSecret,
   maskSecretValue,
@@ -24,6 +25,7 @@ import {
   createScopedApiKey,
   listScopedApiKeys,
   revokeScopedApiKey,
+  bumpAuthEpoch,
   ALL_GRANULAR_PERMISSIONS
 } from '../services/auth/index.js';
 import { generateQrCodeSvg } from '../services/auth/qrcode.js';
@@ -155,7 +157,7 @@ function requireParityStepUpMfa(req: FastifyRequest, reply: FastifyReply): boole
   const mfaRequired = Boolean(globalPol?.require_mfa_for_secrets ?? 1);
   if (mfaRequired && !req.auth?.mfaVerified) {
     reply.status(403).send({
-      error: 'Step-Up Multi-Factor Authentication is required for this security operation.',
+      error: 'Two-factor authentication verification is required for this security operation.',
       code: 'MFA_REQUIRED',
       mfaRequired: true
     });
@@ -171,12 +173,26 @@ function authenticateAgentRequest(
 ): { valid: boolean; device: any | null; tombstoned?: any | null } {
   const providedToken = String(request.headers['x-vitrine-agent-token'] || '').trim();
   if (!providedToken) return { valid: false, device: null };
+  const tokHash = computeAgentTokenHash(providedToken);
+
+  const direct = db
+    .prepare("SELECT * FROM devices WHERE agent_token_hash = ? AND COALESCE(lifecycle_state, 'active') != 'archived' LIMIT 1")
+    .get(tokHash) as any;
+  if (direct?.agent_auth_token) {
+    const deviceToken = decryptVaultSecret(direct.agent_auth_token);
+    if (deviceToken && constantTimeEquals(providedToken, deviceToken)) {
+      return { valid: true, device: direct };
+    }
+  }
 
   if (deviceIdHint) {
     const candidate = db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceIdHint) as any;
     if (candidate?.agent_auth_token) {
       const deviceToken = decryptVaultSecret(candidate.agent_auth_token);
       if (deviceToken && constantTimeEquals(providedToken, deviceToken)) {
+        if (!candidate.agent_token_hash) {
+          try { db.prepare('UPDATE devices SET agent_token_hash = ? WHERE id = ?').run(tokHash, candidate.id); } catch {}
+        }
         return { valid: true, device: candidate };
       }
     }
@@ -188,17 +204,20 @@ function authenticateAgentRequest(
       if (!candidate.agent_auth_token) continue;
       const deviceToken = decryptVaultSecret(candidate.agent_auth_token);
       if (deviceToken && constantTimeEquals(providedToken, deviceToken)) {
+        if (!candidate.agent_token_hash) {
+          try { db.prepare('UPDATE devices SET agent_token_hash = ? WHERE id = ?').run(tokHash, candidate.id); } catch {}
+        }
         return { valid: true, device: candidate };
       }
     }
   } else {
-    // Token-only lookup (e.g. package download by agent without deviceId query param)
-    const tokenDevices = db
-      .prepare("SELECT * FROM devices WHERE agent_auth_token IS NOT NULL AND agent_auth_token != ''")
+    const legacyDevices = db
+      .prepare("SELECT * FROM devices WHERE agent_token_hash IS NULL AND agent_auth_token IS NOT NULL AND agent_auth_token != ''")
       .all() as any[];
-    for (const candidate of tokenDevices) {
+    for (const candidate of legacyDevices) {
       const deviceToken = decryptVaultSecret(candidate.agent_auth_token);
       if (deviceToken && constantTimeEquals(providedToken, deviceToken)) {
+        try { db.prepare('UPDATE devices SET agent_token_hash = ? WHERE id = ?').run(tokHash, candidate.id); } catch {}
         return { valid: true, device: candidate };
       }
     }
@@ -419,13 +438,13 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       enabled?: boolean;
     };
     if (!body.name?.trim() || !body.script_id) {
-      return reply.status(400).send({ error: 'Automation name and script_id are required.' });
+      return reply.status(400).send({ error: 'Automation name and script are required.' });
     }
     const scriptRow = db.prepare('SELECT * FROM scripts WHERE id = ?').get(body.script_id) as any;
     if (!scriptRow) return reply.status(404).send({ error: 'Referenced script not found.' });
     if (!canUserRunScriptRole(user?.role || '', scriptRow.required_role)) {
       return reply.status(403).send({
-        error: `Forbidden: Script "${scriptRow.name}" requires role '${scriptRow.required_role}'.`
+        error: `You do not have permission to schedule "${scriptRow.name}".`
       });
     }
     if (scriptRow.tenant_id && scriptRow.tenant_id !== 'all' && !canUserAccessTenant(user, scriptRow.tenant_id)) {
@@ -504,7 +523,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     if (!nextScript) return reply.status(404).send({ error: 'Referenced script not found.' });
     if (!canUserRunScriptRole(user?.role || '', nextScript.required_role)) {
       return reply.status(403).send({
-        error: `Forbidden: Script "${nextScript.name}" requires role '${nextScript.required_role}'.`
+        error: `You do not have permission to schedule "${nextScript.name}".`
       });
     }
     if (nextScript.tenant_id && nextScript.tenant_id !== 'all' && !canUserAccessTenant(user, nextScript.tenant_id)) {
@@ -599,7 +618,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     if (scriptRow && !canUserRunScriptRole(user?.role || '', scriptRow.required_role)) {
       return reply.status(403).send({
         success: false,
-        error: `Forbidden: Script "${scriptRow.name}" requires role '${scriptRow.required_role}'.`
+        error: `You do not have permission to run "${scriptRow.name}".`
       });
     }
     if (scriptRow?.tenant_id && scriptRow.tenant_id !== 'all' && !canUserAccessTenant(user, scriptRow.tenant_id)) {
@@ -620,23 +639,31 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
   // ============================================================================
   // 3. Software Package Catalog & 3rd-Party Deployments (Winget/Choco/Apt/Brew/MSI)
   // ============================================================================
-  server.get('/api/software-packages', async () => {
+  server.get('/api/software-packages', async (request) => {
+    const allowedTenants = getAllowedTenantIds(request.auth?.user);
     const rows = db.prepare('SELECT * FROM software_packages ORDER BY category ASC, name ASC').all() as any[];
-    return rows.map((r) => ({
-      ...r,
-      os_type: r.os_type || r.platform || 'windows',
-      package_manager: r.package_manager || r.package_type || 'winget',
-      installer_url: r.installer_url || r.download_url || ''
-    }));
+    return rows
+      .filter((r) => allowedTenants === null || !r.tenant_id || allowedTenants.includes(r.tenant_id))
+      .map((r) => ({
+        ...r,
+        os_type: r.os_type || r.platform || 'windows',
+        package_manager: r.package_manager || r.package_type || 'winget',
+        installer_url: r.installer_url || r.download_url || ''
+      }));
   });
 
   server.post('/api/software-packages', { bodyLimit: 100 * 1024 * 1024 }, async (request, reply) => {
+    const user = request.auth?.user;
+    if (!isTechnicianOrAbove(user?.role)) {
+      return reply.status(403).send({ error: 'Technician role required.' });
+    }
     const body = (request.body || {}) as {
+      tenant_id?: string | null;
       name?: string;
       vendor?: string;
       version?: string;
       os_type?: 'windows' | 'linux' | 'macos' | 'cross_platform';
-      package_manager?: 'winget' | 'choco' | 'apt' | 'dnf' | 'brew' | 'msi_url' | 'deb_upload' | 'custom_cmd';
+      package_manager?: 'winget' | 'choco' | 'apt' | 'dnf' | 'brew' | 'msi_url' | 'deb_upload' | 'msi' | 'exe' | 'pkg' | 'custom_cmd';
       package_identifier?: string;
       install_args?: string;
       uninstall_args?: string;
@@ -647,12 +674,24 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       filename?: string;
     };
 
+    const reqTenant = body.tenant_id && body.tenant_id !== 'all' ? String(body.tenant_id).trim() : null;
+    if (reqTenant ? !canUserAccessTenant(user, reqTenant) : !isSuperAdminRole(user?.role)) {
+      return reply.status(403).send({ error: 'Only Super Administrators can create global software packages.' });
+    }
+    const pkgMgr = body.package_manager || 'winget';
+    if (pkgMgr === 'custom_cmd' && !hasUserPermission(user, 'scripts:run') && !isSuperAdminRole(user?.role)) {
+      return reply.status(403).send({ error: 'Script execution permission is required for custom command packages.' });
+    }
+
     if (!body.name?.trim()) {
       return reply.status(400).send({ error: 'Software package name is required.' });
     }
 
     const id = `pkg-${crypto.randomUUID().slice(0, 8)}`;
     let installerUrl = body.installer_url || '';
+    if (!installerUrl && ['msi', 'exe', 'pkg', 'msi_url'].includes(pkgMgr) && /^https?:\/\//i.test(String(body.package_identifier || ''))) {
+      installerUrl = String(body.package_identifier).trim();
+    }
     let localFilePath = '';
     let sha256 = body.sha256_hash || '';
 
@@ -668,15 +707,15 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     }
 
     const osType = body.os_type || 'windows';
-    const pkgMgr = body.package_manager || 'winget';
 
     db.prepare(`
       INSERT INTO software_packages (
-        id, name, vendor, version, platform, os_type, package_type, package_manager, package_identifier,
+        id, tenant_id, name, vendor, version, platform, os_type, package_type, package_manager, package_identifier,
         install_args, uninstall_args, download_url, installer_url, local_file_path, sha256_hash, category
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
+      reqTenant,
       body.name.trim(),
       body.vendor || 'Vendor',
       body.version || 'latest',
@@ -705,7 +744,8 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     const query = (request.query || {}) as { sig?: string; exp?: string; devId?: string };
     const userAuthed = Boolean(request.auth && hasUserPermission(request.auth.user, 'devices:read'));
     const signedValid = verifyPackageDownloadSignature(id, query.devId, query.exp, query.sig);
-    const agentAuthed = userAuthed || signedValid ? false : authenticateAgentRequest(request).valid;
+    const agentAuth = userAuthed || signedValid ? null : authenticateAgentRequest(request, query.devId);
+    const agentAuthed = Boolean(agentAuth?.valid);
     if (!userAuthed && !signedValid && !agentAuthed) {
       return reply.status(401).send({ error: 'Authentication or valid signed download token required to download software package.' });
     }
@@ -713,6 +753,14 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     const pkg = db.prepare('SELECT * FROM software_packages WHERE id = ?').get(id) as any;
     if (!pkg || !pkg.local_file_path) {
       return reply.status(404).send({ error: 'Uploaded software package artifact not found.' });
+    }
+    if (pkg.tenant_id) {
+      if (userAuthed && !canUserAccessTenant(request.auth?.user, pkg.tenant_id)) {
+        return reply.status(403).send({ error: 'Forbidden' });
+      }
+      if (agentAuthed && agentAuth?.device?.tenant_id !== pkg.tenant_id) {
+        return reply.status(403).send({ error: 'Forbidden' });
+      }
     }
 
     const basePackagesDir = path.resolve(PACKAGES_DIR_PATH);
@@ -729,11 +777,19 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     return reply.send(fs.createReadStream(resolvedFilePath));
   });
 
-  server.delete('/api/software-packages/:id', async (request) => {
+  server.delete('/api/software-packages/:id', async (request, reply) => {
+    const user = request.auth?.user;
+    if (!isTechnicianOrAbove(user?.role)) {
+      return reply.status(403).send({ error: 'Technician role required.' });
+    }
     const { id } = request.params as { id: string };
-    const existing = db.prepare('SELECT local_file_path FROM software_packages WHERE id = ?').get(id) as
-      | { local_file_path?: string }
+    const existing = db.prepare('SELECT local_file_path, tenant_id FROM software_packages WHERE id = ?').get(id) as
+      | { local_file_path?: string; tenant_id?: string | null }
       | undefined;
+    if (!existing) return reply.status(404).send({ error: 'Software package not found.' });
+    if (existing.tenant_id ? !canUserAccessTenant(user, existing.tenant_id) : !isSuperAdminRole(user?.role)) {
+      return reply.status(403).send({ error: 'Only Super Administrators can delete global software packages.' });
+    }
     if (existing?.local_file_path) {
       const basePackagesDir = path.resolve(PACKAGES_DIR_PATH);
       const resolvedFilePath = path.resolve(String(existing.local_file_path));
@@ -779,9 +835,13 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
   });
 
   server.post('/api/software-packages/:id/deploy', async (request, reply) => {
+    const user = request.auth?.user;
     const { id } = request.params as { id: string };
     const pkg = db.prepare('SELECT * FROM software_packages WHERE id = ?').get(id) as any;
     if (!pkg) return reply.status(404).send({ error: 'Software package not found.' });
+    if (pkg.tenant_id && !canUserAccessTenant(user, pkg.tenant_id)) {
+      return reply.status(403).send({ error: 'Forbidden' });
+    }
 
     const body = (request.body || {}) as {
       deviceIds?: string[];
@@ -793,7 +853,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     let targetIds = [...explicitIds];
     if (body.smartGroupId) {
       const sg = db.prepare('SELECT * FROM smart_groups WHERE id = ?').get(body.smartGroupId) as any;
-      if (sg && (sg.tenant_id ? canUserAccessTenant(request.auth?.user, sg.tenant_id) : getAllowedTenantIds(request.auth?.user) === null)) {
+      if (sg && (sg.tenant_id ? canUserAccessTenant(user, sg.tenant_id) : getAllowedTenantIds(user) === null)) {
         const matched = evaluateSmartGroupDevices(sg.criteria_json, sg.tenant_id);
         targetIds = Array.from(new Set([...targetIds, ...matched.map((d) => d.id)]));
       }
@@ -806,12 +866,19 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       body.action === 'uninstall' ? 'uninstall' : body.action === 'upgrade' ? 'upgrade' : 'install';
     const actor = getActorUsername(request);
     const pkgMgr = String(pkg.package_manager || pkg.package_type || 'winget');
+    if (
+      !['winget', 'choco', 'apt', 'dnf', 'brew', 'msi_url', 'deb_upload', 'msi', 'exe', 'pkg'].includes(pkgMgr) &&
+      !hasUserPermission(user, 'scripts:run') &&
+      !isSuperAdminRole(user?.role)
+    ) {
+      return reply.status(403).send({ error: 'Script execution permission is required for custom command packages.' });
+    }
     const rawPkgOs = String(pkg.os_type || pkg.platform || '').trim().toLowerCase();
     const pkgOs = rawPkgOs === 'darwin' ? 'macos' : rawPkgOs;
     const rawIdentifier = String(pkg.package_identifier || '').trim();
     const safeId = rawIdentifier.replace(/[^a-zA-Z0-9._/@+-]/g, '');
     if (['winget', 'choco', 'apt', 'dnf', 'brew'].includes(pkgMgr) && (!safeId || safeId.startsWith('-'))) {
-      return reply.status(400).send({ error: 'Invalid or unsafe package_identifier (cannot be empty or start with "-").' });
+      return reply.status(400).send({ error: 'Invalid package identifier.' });
     }
 
     const isCompatibleDeviceOs = (devOsRaw: string): boolean => {
@@ -819,9 +886,9 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       if (pkgOs && pkgOs !== 'cross_platform' && pkgOs !== 'all' && pkgOs !== devOs) {
         return false;
       }
-      if (['winget', 'choco', 'msi_url'].includes(pkgMgr) && devOs !== 'windows') return false;
+      if (['winget', 'choco', 'msi_url', 'msi', 'exe'].includes(pkgMgr) && devOs !== 'windows') return false;
       if (['apt', 'dnf', 'deb_upload'].includes(pkgMgr) && devOs !== 'linux') return false;
-      if (pkgMgr === 'brew' && devOs !== 'macos') return false;
+      if (['brew', 'pkg'].includes(pkgMgr) && devOs !== 'macos') return false;
       return true;
     };
 
@@ -829,7 +896,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     for (const devId of targetIds) {
       const dev = db.prepare('SELECT * FROM devices WHERE id = ?').get(devId) as any;
       if (!dev) continue;
-      if (!canUserAccessTenant(request.auth?.user, dev.tenant_id)) {
+      if (!canUserAccessTenant(user, dev.tenant_id)) {
         if (explicitIds.includes(devId)) {
           return reply.status(403).send({ error: 'Forbidden: target endpoint is outside your tenant scope.' });
         }
@@ -853,7 +920,9 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     }
 
     const baseControlUrl = resolveSafeParityBaseUrl(request);
-    const rawInstallerUrl = String(pkg.installer_url || pkg.download_url || '').trim();
+    const rawInstallerUrl =
+      String(pkg.installer_url || pkg.download_url || '').trim() ||
+      (/^https?:\/\//i.test(rawIdentifier) ? rawIdentifier : '');
     const expectedSha256 = String(pkg.sha256_hash || '').trim().toLowerCase();
     const results: any[] = [];
 
@@ -881,13 +950,26 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
         cmd = action === 'uninstall' ? `dnf remove -y -- ${shId}` : `dnf install -y -- ${shId}`;
       } else if (pkgMgr === 'brew') {
         cmd = action === 'uninstall' ? `brew uninstall -- ${shId}` : `brew install -- ${shId}`;
-      } else if (pkgMgr === 'msi_url' && action !== 'uninstall' && resolvedInstallerUrl) {
+      } else if ((pkgMgr === 'msi_url' || pkgMgr === 'msi') && action !== 'uninstall' && resolvedInstallerUrl) {
         const psUrl = quotePowerShellLiteral(resolvedInstallerUrl);
         const psExtra = String(pkg.install_args || '/qn /norestart').trim();
         const shaCheck = /^[a-f0-9]{64}$/.test(expectedSha256)
           ? `$actual = (Get-FileHash -Path $tmpMsi -Algorithm SHA256).Hash.ToLower(); if ($actual -ne '${expectedSha256}') { Remove-Item -Force $tmpMsi -ErrorAction SilentlyContinue; throw "SHA-256 mismatch ($actual)" }; `
           : '';
         cmd = `$ErrorActionPreference = 'Stop'; $tmpMsi = Join-Path $env:TEMP ('vitrine-' + [guid]::NewGuid().ToString() + '.msi'); Invoke-WebRequest -Uri ${psUrl} -UseBasicParsing -OutFile $tmpMsi; ${shaCheck}$p = Start-Process -FilePath 'msiexec.exe' -ArgumentList (@('/i', $tmpMsi) + @(${quotePowerShellLiteral(psExtra)} -split ' ')) -Wait -PassThru; Remove-Item -Force $tmpMsi -ErrorAction SilentlyContinue; exit $p.ExitCode`;
+      } else if (pkgMgr === 'exe' && action !== 'uninstall' && resolvedInstallerUrl) {
+        const psUrl = quotePowerShellLiteral(resolvedInstallerUrl);
+        const psExtra = String(pkg.install_args || '/S').trim();
+        const shaCheck = /^[a-f0-9]{64}$/.test(expectedSha256)
+          ? `$actual = (Get-FileHash -Path $tmpExe -Algorithm SHA256).Hash.ToLower(); if ($actual -ne '${expectedSha256}') { Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue; throw "SHA-256 mismatch ($actual)" }; `
+          : '';
+        cmd = `$ErrorActionPreference = 'Stop'; $tmpExe = Join-Path $env:TEMP ('vitrine-' + [guid]::NewGuid().ToString() + '.exe'); Invoke-WebRequest -Uri ${psUrl} -UseBasicParsing -OutFile $tmpExe; ${shaCheck}$argArr = @(${quotePowerShellLiteral(psExtra)} -split ' ' | Where-Object { $_ }); $p = Start-Process -FilePath $tmpExe -ArgumentList $argArr -Wait -PassThru; Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue; exit $p.ExitCode`;
+      } else if (pkgMgr === 'pkg' && action !== 'uninstall' && resolvedInstallerUrl) {
+        const shUrl = quotePosixLiteral(resolvedInstallerUrl);
+        const shaCheck = /^[a-f0-9]{64}$/.test(expectedSha256)
+          ? `echo "${expectedSha256}  $TMP_PKG" | shasum -a 256 -c - || { rm -f "$TMP_PKG"; exit 1; }; `
+          : '';
+        cmd = `set -e; TMP_PKG="/tmp/vitrine-${pkg.id}-$$.pkg"; curl -fsSL ${shUrl} -o "$TMP_PKG"; ${shaCheck}installer -pkg "$TMP_PKG" -target /; rm -f "$TMP_PKG"`;
       } else if (pkgMgr === 'deb_upload' && action !== 'uninstall' && resolvedInstallerUrl) {
         const shUrl = quotePosixLiteral(resolvedInstallerUrl);
         const shaCheck = /^[a-f0-9]{64}$/.test(expectedSha256)
@@ -1151,7 +1233,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     if (body.webhook_url) {
       const check = await validateOutboundHostSafety(body.webhook_url, { allowLoopback: false });
       if (!check.safe) {
-        return reply.status(400).send({ error: check.reason || 'Webhook URL blocked by SSRF guard.' });
+        return reply.status(400).send({ error: check.reason || 'This URL is not permitted by outbound security policy.' });
       }
     }
 
@@ -1211,7 +1293,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
 
     const urlSafety = await validateOutboundHostSafety(targetUrl, { allowLoopback: false });
     if (!urlSafety.safe) {
-      const msg = urlSafety.reason || 'Blocked by SSRF guard.';
+      const msg = urlSafety.reason || 'This URL is not permitted by outbound security policy.';
       db.prepare('UPDATE notification_channels SET last_status = ?, last_error = ? WHERE id = ?').run(
         `Blocked: ${msg}`,
         msg,
@@ -1252,7 +1334,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     const bodyStr = JSON.stringify(payloadObj);
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (signingSecret) {
-      headers['X-Vitrine-Signature'] = crypto.createHmac('sha256', signingSecret).update(bodyStr).digest('hex');
+      headers['X-Vitrine-Signature-256'] = `sha256=${crypto.createHmac('sha256', signingSecret).update(bodyStr).digest('hex')}`;
     }
 
     try {
@@ -1364,6 +1446,12 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
 
     if (resolvedTenantId ? !canUserAccessTenant(user, resolvedTenantId) : !isGlobalUser) {
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
+    }
+    if (body.linked_script_id) {
+      const linkedScript = db.prepare('SELECT id, tenant_id FROM scripts WHERE id = ?').get(body.linked_script_id) as any;
+      if (linkedScript?.tenant_id && linkedScript.tenant_id !== 'all' && !canUserAccessTenant(user, linkedScript.tenant_id)) {
+        return reply.status(403).send({ error: 'Linked script belongs to another client.' });
+      }
     }
 
     const id = `doc-${crypto.randomUUID().slice(0, 8)}`;
@@ -1489,7 +1577,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     const mfaRequired = Boolean(globalPol?.require_mfa_for_secrets ?? 1);
     if (mfaRequired && !request.auth?.mfaVerified) {
       return reply.status(403).send({
-        error: 'Step-Up Multi-Factor Authentication is required to reveal encrypted runbook secrets.',
+        error: 'Two-factor authentication verification is required to reveal encrypted runbook secrets.',
         code: 'MFA_REQUIRED',
         mfaRequired: true
       });
@@ -1557,12 +1645,18 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     return null;
   };
 
-  server.get('/api/psa/integrations', async () => {
+  server.get('/api/psa/integrations', async (request, reply) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.status(403).send({ error: 'Super Administrator role required.' });
+    }
     const rows = db.prepare('SELECT * FROM psa_integrations ORDER BY created_at DESC').all() as any[];
     return rows.map(sanitizePsa);
   });
 
   server.post('/api/psa/integrations', async (request, reply) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.status(403).send({ error: 'Super Administrator role required.' });
+    }
     const body = (request.body || {}) as {
       provider?: 'itflow' | 'halopsa' | 'connectwise' | 'autotask' | 'syncro' | 'zammad' | 'generic_webhook';
       name?: string;
@@ -1580,7 +1674,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     }
     const urlCheck = await validateOutboundHostSafety(body.base_url.trim(), { allowLoopback: false, allowPrivateLan: true });
     if (!urlCheck.safe) {
-      return reply.status(400).send({ error: urlCheck.reason || 'PSA base URL blocked by SSRF guard.' });
+      return reply.status(400).send({ error: 'That URL is not allowed by outbound security policy.' });
     }
 
     const id = `psa-${crypto.randomUUID().slice(0, 8)}`;
@@ -1611,13 +1705,16 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
   });
 
   server.post('/api/psa/integrations/:id/test', async (request, reply) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.status(403).send({ success: false, error: 'Super Administrator role required.' });
+    }
     const { id } = request.params as { id: string };
     const row = db.prepare('SELECT * FROM psa_integrations WHERE id = ?').get(id) as any;
     if (!row) return reply.status(404).send({ success: false, error: 'PSA integration not found.' });
 
     const urlCheck = await validateOutboundHostSafety(row.base_url, { allowLoopback: false, allowPrivateLan: true });
     if (!urlCheck.safe) {
-      const blockMsg = urlCheck.reason || 'Blocked by SSRF guard.';
+      const blockMsg = 'That URL is not allowed by outbound security policy.';
       db.prepare('UPDATE psa_integrations SET last_status = ?, last_error = ? WHERE id = ?').run(
         `Blocked: ${blockMsg}`,
         blockMsg,
@@ -1638,8 +1735,8 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
         allowLoopback: false,
         allowPrivateLan: true
       });
-      const ok = res.status >= 200 && res.status < 500;
-      const statusText = ok ? `HTTP ${res.status} Reachable` : `HTTP ${res.status} Error`;
+      const ok = res.status >= 200 && res.status < 300;
+      const statusText = ok ? `HTTP ${res.status} Connected` : `HTTP ${res.status} Error`;
       db.prepare(
         'UPDATE psa_integrations SET last_synced_at = CURRENT_TIMESTAMP, last_status = ?, last_error = ? WHERE id = ?'
       ).run(statusText, ok ? null : statusText, id);
@@ -1659,7 +1756,10 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     }
   });
 
-  server.delete('/api/psa/integrations/:id', async (request) => {
+  server.delete('/api/psa/integrations/:id', async (request, reply) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.status(403).send({ error: 'Super Administrator role required.' });
+    }
     const { id } = request.params as { id: string };
     db.prepare('DELETE FROM psa_integrations WHERE id = ?').run(id);
     return { success: true };
@@ -1753,6 +1853,9 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     if (!canUserAccessTenant(request.auth?.user, dev.tenant_id)) {
       return reply.status(403).send({ error: 'Forbidden' });
     }
+    if (!isTechnicianOrAbove(request.auth?.user.role)) {
+      return reply.status(403).send({ error: 'Technician or Super Admin access is required.' });
+    }
 
     const body = (request.body || {}) as {
       action?: 'av_quick_scan' | 'av_full_scan' | 'av_update_signatures' | 'enable_disk_encryption' | 'enable_encryption' | 'verify_encryption';
@@ -1765,31 +1868,31 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       cmd =
         dev.os_type === 'windows'
           ? 'Start-MpScan -ScanType QuickScan'
-          : 'clamscan -r --bell -i /home /tmp 2>/dev/null || echo "AV Quick Scan completed"';
+          : 'command -v clamscan >/dev/null 2>&1 || { echo "No supported antivirus engine (clamscan) installed on endpoint." >&2; exit 127; }; clamscan -r -i /home /tmp';
     } else if (act === 'av_full_scan') {
       cmd =
         dev.os_type === 'windows'
           ? 'Start-MpScan -ScanType FullScan'
-          : 'clamscan -r -i / 2>/dev/null || echo "AV Full Scan queued"';
+          : 'command -v clamscan >/dev/null 2>&1 || { echo "No supported antivirus engine (clamscan) installed on endpoint." >&2; exit 127; }; clamscan -r -i /';
     } else if (act === 'av_update_signatures') {
       cmd =
         dev.os_type === 'windows'
           ? 'Update-MpSignature'
-          : 'freshclam 2>/dev/null || echo "Signature definitions verified"';
+          : 'command -v freshclam >/dev/null 2>&1 || { echo "Antivirus signature updater (freshclam) is not installed on endpoint." >&2; exit 127; }; freshclam';
     } else if (act === 'verify_encryption') {
       cmd =
         dev.os_type === 'windows'
           ? 'Get-BitLockerVolume -MountPoint "C:" | Select-Object MountPoint,VolumeStatus,ProtectionStatus | Format-List'
           : dev.os_type === 'macos'
             ? 'fdesetup status'
-            : 'lsblk -f 2>/dev/null | head -n 15 || echo "Volume encryption probe completed"';
+            : 'lsblk -f | head -n 15';
     } else if (act === 'enable_disk_encryption' || act === 'enable_encryption') {
       cmd =
         dev.os_type === 'windows'
           ? 'Enable-BitLocker -MountPoint "C:" -EncryptionMethod XtsAes256 -RecoveryPasswordProtector -SkipHardwareTest'
           : dev.os_type === 'macos'
-            ? 'fdesetup status'
-            : 'cryptsetup status root || lsblk -f';
+            ? 'if fdesetup status | grep -qi "FileVault is On"; then echo "FileVault is already enabled."; else echo "FileVault requires interactive MDM or user credential authorization to enable." >&2; exit 2; fi'
+            : 'if command -v cryptsetup >/dev/null 2>&1 && cryptsetup status root >/dev/null 2>&1; then cryptsetup status root; else echo "Automated LUKS encryption of a mounted root volume requires offline provisioning." >&2; exit 2; fi';
     }
 
     const execRes = await meshBridge.executeCommandOnNode(id, cmd, { runAs: 'system', shell, timeoutMs: 20_000 });
@@ -1799,7 +1902,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     `).run(`aud-sec-${crypto.randomUUID()}`, getActorUsername(request), id, `Triggered '${act}' on ${dev.hostname}`);
 
     return {
-      success: true,
+      success: execRes.live ? execRes.exitCode === 0 : Boolean(execRes.queued),
       action: act,
       live: execRes.live,
       exitCode: execRes.exitCode,
@@ -2048,8 +2151,8 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     const recordFailure = (errorMessage: string) => {
       db.prepare(`
         INSERT INTO device_backup_jobs (
-          id, policy_id, device_id, hostname, engine, status, snapshot_id, bytes_processed, output, completed_at
-        ) VALUES (?, ?, ?, ?, ?, 'failed', ?, 0, ?, CURRENT_TIMESTAMP)
+          id, policy_id, device_id, hostname, engine, status, snapshot_id, bytes_processed, output, started_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, 'failed', ?, 0, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
       `).run(
         jobId,
         bpol?.id || null,
@@ -2081,14 +2184,14 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
         const psPaths = safePaths.map((p) => quotePowerShellLiteral(p)).join(' ');
         cmd = [
           `$env:RESTIC_REPOSITORY = ${quotePowerShellLiteral(repo)}`,
-          `$env:RESTIC_PASSWORD = ${quotePowerShellLiteral(repoPass)}`,
-          `if (-not (Get-Command restic -ErrorAction SilentlyContinue)) { Write-Error 'restic binary not installed on endpoint'; exit 127 }`,
+          `$env:RESTIC_PASSWORD = $env:VITRINE_PARAM_RESTIC_PASSWORD`,
+          `if (-not (Get-Command restic -ErrorAction SilentlyContinue)) { Write-Error 'Backup utility (restic) is not installed on endpoint'; exit 127 }`,
           `restic backup --json ${psExcludes} -- ${psPaths}`.replace(/\s+/g, ' ').trim()
         ].join('; ');
       } else {
         const posixExcludes = safeExcludes.map((ex) => `--exclude ${quotePosixLiteral(ex)}`).join(' ');
         const posixPaths = safePaths.map((p) => quotePosixLiteral(p)).join(' ');
-        cmd = `command -v restic >/dev/null 2>&1 || { echo 'restic binary not installed on endpoint' >&2; exit 127; }; RESTIC_REPOSITORY=${quotePosixLiteral(repo)} RESTIC_PASSWORD=${quotePosixLiteral(repoPass)} restic backup --json ${posixExcludes} -- ${posixPaths}`;
+        cmd = `command -v restic >/dev/null 2>&1 || { echo 'Backup utility (restic) is not installed on endpoint' >&2; exit 127; }; RESTIC_REPOSITORY=${quotePosixLiteral(repo)} RESTIC_PASSWORD="$VITRINE_PARAM_RESTIC_PASSWORD" restic backup --json ${posixExcludes} -- ${posixPaths}`;
       }
     } else if (engine === 'borg') {
       if (isWindows) {
@@ -2096,7 +2199,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       }
       const posixExcludes = safeExcludes.map((ex) => `--exclude ${quotePosixLiteral(ex)}`).join(' ');
       const posixPaths = safePaths.map((p) => quotePosixLiteral(p)).join(' ');
-      cmd = `command -v borg >/dev/null 2>&1 || { echo 'borg binary not installed on endpoint' >&2; exit 127; }; BORG_REPO=${quotePosixLiteral(repo)} BORG_PASSPHRASE=${quotePosixLiteral(repoPass)} borg create --stats --json ::${quotePosixLiteral(`vitrine-${jobId}`)} ${posixExcludes} -- ${posixPaths}`;
+      cmd = `command -v borg >/dev/null 2>&1 || { echo 'Backup utility (borg) is not installed on endpoint' >&2; exit 127; }; BORG_REPO=${quotePosixLiteral(repo)} BORG_PASSPHRASE="$VITRINE_PARAM_RESTIC_PASSWORD" borg create --stats --json ::${quotePosixLiteral(`vitrine-${jobId}`)} ${posixExcludes} -- ${posixPaths}`;
     } else if (engine === 'timemachine' || engine === 'tmutil') {
       if (!isMacos) {
         return recordFailure('Time Machine backup requires a macOS endpoint.');
@@ -2113,9 +2216,11 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       return recordFailure(`Unsupported backup engine: ${engine}`);
     }
 
+    const liveEnv: Record<string, string> = repoPass ? { VITRINE_PARAM_RESTIC_PASSWORD: repoPass } : {};
     const execRes = await meshBridge.executeCommandOnNode(id, cmd, {
       runAs: 'system',
       shell,
+      env: liveEnv,
       timeoutMs: 30_000
     });
 
@@ -2135,6 +2240,12 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     const isQueued = !execRes.live && (queuedViaMeshBridge || Boolean(dev.companion_installed));
     const status = execRes.live ? (execRes.exitCode === 0 ? 'completed' : 'failed') : isQueued ? 'queued' : 'failed';
 
+    const encTaskPass = bpol?.repository_password_encrypted
+      ? String(bpol.repository_password_encrypted)
+      : repoPass
+        ? encryptVaultSecret(repoPass)
+        : undefined;
+
     if (!execRes.live && queuedViaMeshBridge) {
       const existingQueued = execRes.taskId
         ? (db
@@ -2148,6 +2259,10 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       if (existingQueued) {
         const parsedPayload = safeJsonParse<Record<string, any>>(existingQueued.payload_json, {});
         parsedPayload.backupJobId = jobId;
+        if (parsedPayload.env && typeof parsedPayload.env === 'object') {
+          delete parsedPayload.env.VITRINE_PARAM_RESTIC_PASSWORD;
+        }
+        if (encTaskPass) parsedPayload.resticPasswordEncrypted = encTaskPass;
         db.prepare('UPDATE agent_tasks SET payload_json = ? WHERE id = ?').run(
           JSON.stringify(parsedPayload),
           existingQueued.id
@@ -2155,7 +2270,9 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       }
     } else if (!execRes.live && dev.companion_installed) {
       const taskId = `task-${crypto.randomUUID().slice(0, 10)}`;
-      const payloadStr = JSON.stringify({ backupJobId: jobId, language: shell, shell, code: cmd, runAs: 'system' });
+      const taskObj: Record<string, any> = { backupJobId: jobId, language: shell, shell, code: cmd, runAs: 'system' };
+      if (encTaskPass) taskObj.resticPasswordEncrypted = encTaskPass;
+      const payloadStr = JSON.stringify(taskObj);
       db.prepare(`
         INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status)
         VALUES (?, ?, 'script', ?, 'queued')
@@ -2167,11 +2284,11 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       db.prepare('UPDATE backup_policies SET last_run_at = CURRENT_TIMESTAMP WHERE id = ?').run(bpol.id);
     }
 
-    const snapshotId = status === 'failed' ? null : snapMatch ? snapMatch[1] : `snap-${crypto.randomBytes(4).toString('hex')}`;
+    const snapshotId = status === 'failed' ? null : snapMatch ? snapMatch[1] : null;
     db.prepare(`
       INSERT INTO device_backup_jobs (
-        id, policy_id, device_id, hostname, engine, status, snapshot_id, bytes_processed, output, completed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? IN ('completed', 'failed') THEN CURRENT_TIMESTAMP ELSE NULL END)
+        id, policy_id, device_id, hostname, engine, status, snapshot_id, bytes_processed, output, started_at, completed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CASE WHEN ? IN ('completed', 'failed') THEN CURRENT_TIMESTAMP ELSE NULL END)
     `).run(
       jobId,
       bpol?.id || null,
@@ -2329,6 +2446,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       allowedTenants ? JSON.stringify(allowedTenants) : null,
       id
     );
+    bumpAuthEpoch();
 
     return {
       success: true,
@@ -2346,6 +2464,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     }
     db.prepare('UPDATE users SET custom_role_id = NULL WHERE custom_role_id = ?').run(id);
     db.prepare('DELETE FROM custom_roles WHERE id = ?').run(id);
+    bumpAuthEpoch();
     return { success: true };
   });
 

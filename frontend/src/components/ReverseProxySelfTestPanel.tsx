@@ -106,9 +106,9 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
         };
         const timer = window.setTimeout(() => {
           finish({
-            name: `WebSocket Upgrade & Binary Frame Echo (${wsProto}//)`,
+            name: `WebSocket Upgrade & Connection Check (${wsProto}//)`,
             status: 'fail',
-            detail: 'Timed out waiting for WSS handshake/echo across proxy. Verify Upgrade and Connection headers are forwarded.'
+            detail: 'Timed out waiting for WebSocket connection across proxy. Verify Upgrade and Connection headers are forwarded.'
           });
         }, 7000);
 

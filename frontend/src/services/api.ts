@@ -634,14 +634,75 @@ export async function rotateLapsPassword(
 
 export async function fetchDeviceConsentStatus(id: string): Promise<{
   requireConsent: boolean;
+  skippedReason?: string | null;
+  matchedRole?: string | null;
   timeoutSec: number;
   timeoutAction: 'allow' | 'deny' | string;
+  skipWhenLocked?: boolean;
+  skipRoles?: string[];
   autoLockOnDisconnect: boolean;
   bypassedDueToLockScreen: boolean;
+  bypassedByRole?: boolean;
   screenLocked?: boolean;
   atLoginScreen?: boolean;
 }> {
   return requestJson(`/devices/${encodeURIComponent(id)}/consent-status`);
+}
+
+export async function requestRemoteConsent(
+  deviceId: string,
+  mode: 'interactive' | 'screen' | 'ghost' | 'amt_kvm' = 'interactive',
+  reason?: string
+): Promise<{
+  success: boolean;
+  requestId: string;
+  status: 'pending' | 'approved' | 'denied' | 'timed_out' | 'auto_skipped';
+  required: boolean;
+  skippedReason?: string | null;
+  timeoutSec: number;
+  timeoutAction: 'allow' | 'deny';
+  expiresAt?: string | null;
+  liveDispatched?: boolean;
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/remote-consent/request`, {
+    method: 'POST',
+    body: JSON.stringify({ mode, reason }),
+    returnErrorPayload: true
+  });
+}
+
+export async function pollRemoteConsentStatus(
+  deviceId: string,
+  requestId: string
+): Promise<{
+  success: boolean;
+  requestId: string;
+  status: 'pending' | 'approved' | 'denied' | 'timed_out' | 'auto_skipped';
+  decisionReason?: string | null;
+  respondedBy?: string | null;
+  remainingSeconds?: number;
+  timeoutAction?: 'allow' | 'deny';
+  error?: string;
+}> {
+  return requestJson(
+    `/devices/${encodeURIComponent(deviceId)}/remote-consent/${encodeURIComponent(requestId)}`,
+    { returnErrorPayload: true }
+  );
+}
+
+export async function cancelRemoteConsentRequest(
+  deviceId: string,
+  requestId: string
+): Promise<{ success: boolean }> {
+  return requestJson(
+    `/devices/${encodeURIComponent(deviceId)}/remote-consent/${encodeURIComponent(requestId)}/cancel`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+      returnErrorPayload: true
+    }
+  );
 }
 
 export async function fetchProcesses(deviceId: string): Promise<ProcessItem[]> {
@@ -1387,7 +1448,7 @@ export async function revealDeviceSecretCustomFields(
     return {
       success: false,
       mfaRequired: Boolean(res?.mfaRequired),
-      error: res?.error || 'Step-Up MFA verification required.'
+      error: res?.error || 'Two-factor authentication verification is required.'
     };
   }
   return {
@@ -1531,9 +1592,28 @@ export async function fetchWarranty(deviceId: string): Promise<OemWarranty | nul
 
 export async function triggerWarrantyLookup(
   deviceId: string
-): Promise<{ success: boolean; warranty: OemWarranty }> {
+): Promise<{ success: boolean; warranty: OemWarranty; provider?: string; error?: string }> {
   return requestJson(`/devices/${encodeURIComponent(deviceId)}/warranty/lookup`, {
     method: 'POST',
+    returnErrorPayload: true
+  });
+}
+
+export async function updateManualWarranty(
+  deviceId: string,
+  data: {
+    manufacturer?: string | null;
+    serial_number?: string | null;
+    purchase_date?: string | null;
+    warranty_expiration?: string | null;
+    service_level?: string | null;
+    status?: string | null;
+    notes?: string | null;
+  }
+): Promise<{ success: boolean; warranty: OemWarranty; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/warranty`, {
+    method: 'PUT',
+    body: JSON.stringify(data),
     returnErrorPayload: true
   });
 }
@@ -1853,8 +1933,8 @@ export async function wakeDeviceOnLan(
     stages: tiers.map((t: any) => ({
       tier: t.tier,
       name: t.name,
-      protocol: t.tier === 2 ? 'UDP/9 Magic Packet' : t.tier === 4 ? 'Intel AMT CIRA' : 'TLS Relay',
-      relayHost: res.peerRelayHost || 'Control Plane',
+      protocol: t.tier === 2 || t.tier === 3 ? 'Wake-on-LAN' : t.tier === 4 ? 'Intel vPro Power' : t.tier === 5 ? 'Hypervisor Control' : 'Direct Connection',
+      relayHost: res.peerRelayHost || 'Server',
       targetEndpoint: res.hostname || deviceId,
       status:
         t.status === 'reachable' || t.status === 'dispatched' || t.status === 'available' || t.status === 'probed'
@@ -1866,7 +1946,7 @@ export async function wakeDeviceOnLan(
       detail: t.detail
     })),
     confirmationWindowSec: 45,
-    verificationMode: 'MeshCentral Heartbeat + Peer ARP',
+    verificationMode: 'Agent Heartbeat & Local Network Probe',
     error: res.error
   };
 }
@@ -1914,7 +1994,8 @@ export async function provisionDeviceAmt(id: string): Promise<{
 export async function negotiateRemoteSession(
   deviceId: string,
   mode: 'kvm' | 'ghost' | 'amt_kvm' | 'amt_sol',
-  monitor = 1
+  monitor = 1,
+  options?: { consentRequestId?: string; adminBypassConsent?: boolean; bypassReason?: string }
 ): Promise<RemoteSessionDescriptor> {
   const mappedMode =
     mode === 'amt_kvm'
@@ -1926,7 +2007,12 @@ export async function negotiateRemoteSession(
           : 'interactive';
   const res = await requestJson<any>(`/devices/${encodeURIComponent(deviceId)}/remote-session`, {
     method: 'POST',
-    body: JSON.stringify({ mode: mappedMode, monitor }),
+    body: JSON.stringify({
+      mode: mappedMode,
+      monitor,
+      ...(options?.consentRequestId ? { consentRequestId: options.consentRequestId } : {}),
+      ...(options?.adminBypassConsent ? { adminBypassConsent: true, bypassReason: options.bypassReason } : {})
+    }),
     returnErrorPayload: true
   });
   return {
@@ -1940,14 +2026,14 @@ export async function negotiateRemoteSession(
     displayDriver:
       res.displayDriver ||
       (mode === 'ghost'
-        ? res.ghostArchitecture || 'Background Terminal / Session Relay'
+        ? res.ghostArchitecture || 'Ghost Session'
         : mode === 'amt_sol'
-          ? 'Intel AMT Serial-Over-LAN (SOL)'
+          ? 'Intel vPro Serial Console'
           : mode === 'amt_kvm'
-            ? 'Intel AMT Silicon KVMR (RFB)'
-            : 'MeshCentral Desktop Multiplexer'),
-    sessionIsolation: mode === 'ghost' ? 'Hidden Background Session (Zero User Interruption)' : 'Shared Console Session',
-    audioPipeline: 'Opus Low-Latency PCM',
+            ? 'Intel vPro Hardware KVM'
+            : 'Remote Desktop'),
+    sessionIsolation: mode === 'ghost' ? 'Ghost Session (User Undisturbed)' : 'Shared Console Session',
+    audioPipeline: 'Low-Latency Audio',
     resolution: '1920x1080',
     transport: res.transport,
     nativeWssConnected: Boolean(res.nativeWssConnected),
@@ -1959,7 +2045,10 @@ export async function negotiateRemoteSession(
     serverUrl: res.serverUrl || null,
     recordingEnabled: Boolean(res.recordingEnabled),
     visualIndicator: Boolean(res.visualIndicator),
-    userInterference: mode === 'ghost' ? 'None (Background Session)' : 'Interactive'
+    consentRequired: Boolean(res.consentRequired),
+    timeoutSec: typeof res.timeoutSec === 'number' ? res.timeoutSec : undefined,
+    timeoutAction: res.timeoutAction,
+    userInterference: mode === 'ghost' ? 'None (Ghost Session)' : 'Interactive'
   };
 }
 
@@ -2430,15 +2519,15 @@ export async function testDiscoverMeshServer(data: {
     serverUrl: res.serverUrl || data.url || '',
     meshVersion:
       res.source === 'websocket_control_api' || res.source === 'live_ws_control'
-        ? 'MeshCentral 2 (WebSocket Verified)'
+        ? 'MeshCentral (Connected)'
         : res.source || 'Probed',
     coexistenceSafe: true,
     tlsVerified: String(res.serverUrl || data.url || '').startsWith('https://'),
     summary: !reachable
-      ? res.error || 'Unable to reach MeshCentral 2 server.'
+      ? res.error || 'Unable to reach MeshCentral server.'
       : !authenticated
-        ? res.error || 'MeshCentral server is reachable, but WebSocket API authentication failed.'
-        : `Discovered ${groups.length} device group(s) and ${agents.length} agent(s) via ${res.source} (${res.latencyMs || 0}ms).`,
+        ? res.error || 'MeshCentral server is reachable, but API authentication failed.'
+        : `Discovered ${groups.length} group(s) and ${agents.length} device(s).`,
     discoveredGroups: groups.map((g: any) => ({
       meshGroupId: g.meshid,
       name: g.name,
