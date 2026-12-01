@@ -252,7 +252,7 @@ static bool isWinTrayRunningInSession(DWORD sessId) {
   if (Process32FirstW(hSnap, &pe)) {
     do {
       std::string exe = toLowerAscii(wideToUtf8(pe.szExeFile));
-      if (exe.rfind("tray.exe") != std::string::npos || exe.find("vitrine-tray") != std::string::npos) {
+      if (exe == "vitrine-tray.exe" || exe.find("vitrine-tray") != std::string::npos) {
         DWORD pSess = 0;
         if (ProcessIdToSessionId(pe.th32ProcessID, &pSess) && pSess == sessId) {
           found = true;
@@ -867,6 +867,7 @@ static void runWorkerLoop() {
                     handleRpcExecWin(ws, selfDir, msg);
                   } else if (mtype == "pty_open") {
                     ptyMgr.open(msg.getStr("ptyId"), msg.getStr("shell", "powershell"),
+                                msg.getStr("runAs", "system"),
                                 static_cast<int>(msg.getInt("cols", 120)),
                                 static_cast<int>(msg.getInt("rows", 34)), &ws);
                   } else if (mtype == "pty_input") {

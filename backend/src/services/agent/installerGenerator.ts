@@ -989,7 +989,7 @@ export class InstallerGeneratorService {
 
         const pkgBuf = buildMacosComponentPkg({
           identifier: `com.${slug}.agent`,
-          version: '3.0.0',
+          version: '3.1.0',
           installLocation: '/',
           directories: [
             { relativePath: 'Library', mode: 0o755 },
@@ -1439,7 +1439,7 @@ export class InstallerGeneratorService {
       format,
       arch,
       packageName: pkgName,
-      version: '3.0.0',
+      version: '3.1.0',
       release: '1',
       summary: `${cleanBrand} Endpoint Management & Support Agent`,
       description: `Managed endpoint telemetry, automation, and remote support agent for ${cleanBrand}${ctx.tenantName ? ` (${ctx.tenantName})` : ''}.`,
@@ -2244,7 +2244,7 @@ export class InstallerGeneratorService {
       '                    stdout_str = f"Verified OTA payload ({actual_sha[:12]})"',
       '        elif ttype == "remote_consent_prompt":',
       '            req_id = str(payload.get("requestId") or "").strip()',
-      '            req_by = str(payload.get("requestedBy") or "Administrator").strip()',
+      '            req_by = str(payload.get("requestedBy") or payload.get("technician") or "Administrator").strip()',
       '            reason = str(payload.get("reason") or "Interactive remote support session").strip()',
       '            t_sec = max(5, min(300, int(payload.get("timeoutSec") or 30)))',
       '            t_act = "allow" if str(payload.get("timeoutAction") or "deny").lower() == "allow" else "deny"',

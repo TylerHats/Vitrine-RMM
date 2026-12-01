@@ -644,7 +644,7 @@ export async function pushFileBufferToDevice(device: any, destDir: string, fileN
   const sep = osType === 'windows' ? '\\' : '/';
   const cleanDir = String(destDir || (osType === 'windows' ? 'C:\\Temp' : '/tmp')).replace(/[\\/]+$/, '') || (osType === 'windows' ? 'C:' : '');
   const remotePath = `${cleanDir}${sep}${safeName}`;
-  const CHUNK = agentSocketHub.isConnected(device.id) ? 512 * 1024 : 24 * 1024;
+  const CHUNK = agentSocketHub.isConnected(device.id) ? (osType === 'windows' ? 512 * 1024 : 48 * 1024) : 24 * 1024;
   const tmpRemote = `${remotePath}.vitrine.part`;
 
   if (osType === 'windows') {

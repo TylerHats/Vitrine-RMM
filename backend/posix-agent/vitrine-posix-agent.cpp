@@ -299,6 +299,7 @@ int main(int argc, char* argv[]) {
                   vitrine_posix::handleRpcExec(ws, msg);
                 } else if (mtype == "pty_open") {
                   ptyMgr.open(msg.getStr("ptyId"), msg.getStr("shell", "bash"),
+                              msg.getStr("runAs", "system"),
                               static_cast<int>(msg.getInt("cols", 120)),
                               static_cast<int>(msg.getInt("rows", 34)), &ws);
                 } else if (mtype == "pty_input") {

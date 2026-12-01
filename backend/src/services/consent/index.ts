@@ -208,6 +208,7 @@ export function createRemoteConsentRequest(params: {
     requestId,
     deviceId: params.deviceId,
     technician: params.requestedBy,
+    requestedBy: params.requestedBy,
     brandName,
     mode,
     reason,

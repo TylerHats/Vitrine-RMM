@@ -63,6 +63,7 @@ inline void writeAgentStatusFile(
   std::ostringstream js;
   js << "{\"online\":" << (online ? "true" : "false")
      << ",\"lastOkEpoch\":" << lastOkEpoch
+     << ",\"lastCheckinEpoch\":" << lastOkEpoch
      << ",\"lastAttemptEpoch\":" << lastAttemptEpoch
      << ",\"intervalSec\":" << intervalSec
      << ",\"statusCode\":" << statusCode
@@ -192,12 +193,17 @@ inline bool isPosixSessionLockedOrLogin() {
   }
   std::string out = trimStr(runSimpleCmd(
       "for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do "
-      "  vals=$(loginctl show-session \"$s\" -p Class -p LockedHint -p Type -p State --value 2>/dev/null | tr '\\n' '|'); "
-      "  case \"$vals\" in "
-      "    greeter\\|*\\|*x11\\|active*|greeter\\|*\\|*wayland\\|active*) echo LOCKED; exit 0;; "
-      "    user\\|yes\\|x11\\|active*|user\\|yes\\|wayland\\|active*) echo LOCKED; exit 0;; "
-      "    user\\|no\\|x11\\|active*|user\\|no\\|wayland\\|active*) echo UNLOCKED; exit 0;; "
-      "  esac; "
+      "  cls=''; locked=''; typ=''; st=''; "
+      "  for kv in $(loginctl show-session \"$s\" -p Class -p LockedHint -p Type -p State 2>/dev/null); do "
+      "    case \"$kv\" in "
+      "      Class=*) cls=${kv#Class=};; LockedHint=*) locked=${kv#LockedHint=};; "
+      "      Type=*) typ=${kv#Type=};; State=*) st=${kv#State=};; "
+      "    esac; "
+      "  done; "
+      "  if { [ \"$typ\" = 'x11' ] || [ \"$typ\" = 'wayland' ]; } && [ \"$st\" = 'active' ]; then "
+      "    if [ \"$cls\" = 'greeter' ] || [ \"$locked\" = 'yes' ]; then echo LOCKED; exit 0; fi; "
+      "    if [ \"$cls\" = 'user' ] && [ \"$locked\" = 'no' ]; then echo UNLOCKED; exit 0; fi; "
+      "  fi; "
       "done; echo NO_ACTIVE_GUI"));
   return (out == "LOCKED" || out == "NO_ACTIVE_GUI");
 #endif
@@ -243,10 +249,32 @@ inline void flushTrayOutbox(
       std::string nonce = trimStr(item.getStr("nonce"));
       if (managePosixRebootNonceRegistry(false, nonce)) {
         if (::fork() == 0) {
-          ::execl("/sbin/shutdown", "shutdown", "-r", "+0", "Restart approved via IT Support prompt", nullptr);
+          ::setsid();
+          ::sleep(2);
+          ::execl("/usr/bin/systemctl", "systemctl", "reboot", nullptr);
+          ::execl("/sbin/shutdown", "shutdown", "-r", "now", "Restart approved via IT Support prompt", nullptr);
+          ::execl("/usr/sbin/shutdown", "shutdown", "-r", "now", "Restart approved via IT Support prompt", nullptr);
           ::_exit(1);
         }
       }
+    } else if (act == "banner_ack" && !srvUrl.empty() && !token.empty()) {
+      std::string noticeId = trimStr(item.getStr("noticeId", "notice"));
+      std::string bType = trimStr(item.getStr("bannerType", "notice"));
+      std::string choice = trimStr(item.getStr("bannerAction", "acknowledge"));
+      std::string ackBy = trimStr(item.getStr("acknowledgedBy", "Desktop User"));
+      int snoozeMin = static_cast<int>(item.getInt("snoozeMinutes", 0));
+      std::ostringstream ackJs;
+      ackJs << "{\"noticeId\":\"" << jsonEscape(noticeId) << "\""
+            << ",\"bannerType\":\"" << jsonEscape(bType) << "\""
+            << ",\"action\":\"" << jsonEscape(choice) << "\""
+            << ",\"snoozeMinutes\":" << snoozeMin
+            << ",\"acknowledgedBy\":\"" << jsonEscape(ackBy) << "\"}";
+      httpPostJson(
+          srvUrl + "/api/agent/banner-ack",
+          ackJs.str(),
+          {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", token}},
+          allowSelfSigned,
+          8000);
     } else if (act == "consent_response" && !srvUrl.empty() && !token.empty()) {
       std::string reqId = trimStr(item.getStr("requestId"));
       std::string dec = trimStr(item.getStr("decision", "denied"));
@@ -361,11 +389,31 @@ inline void runCommandWithTimeout(
   outStderr.clear();
   int clampSec = std::max(5, std::min(3600, timeoutSec));
 
+  std::string tmpScriptPath;
+  if (cmd.size() > 32768) {
+    char tmpl[] = "/tmp/vitrine-run-XXXXXX";
+    int tfd = ::mkstemp(tmpl);
+    if (tfd >= 0) {
+      size_t off = 0;
+      bool wOk = true;
+      while (off < cmd.size()) {
+        ssize_t w = ::write(tfd, cmd.data() + off, cmd.size() - off);
+        if (w <= 0) { wOk = false; break; }
+        off += static_cast<size_t>(w);
+      }
+      ::fchmod(tfd, 0700);
+      ::close(tfd);
+      if (wOk) tmpScriptPath = tmpl;
+      else ::unlink(tmpl);
+    }
+  }
+
   int outPipe[2] = {-1, -1};
   int errPipe[2] = {-1, -1};
   if (::pipe(outPipe) != 0 || ::pipe(errPipe) != 0) {
     if (outPipe[0] >= 0) { ::close(outPipe[0]); ::close(outPipe[1]); }
     if (errPipe[0] >= 0) { ::close(errPipe[0]); ::close(errPipe[1]); }
+    if (!tmpScriptPath.empty()) ::unlink(tmpScriptPath.c_str());
     outStderr = "pipe() failed";
     return;
   }
@@ -374,6 +422,7 @@ inline void runCommandWithTimeout(
   if (pid < 0) {
     ::close(outPipe[0]); ::close(outPipe[1]);
     ::close(errPipe[0]); ::close(errPipe[1]);
+    if (!tmpScriptPath.empty()) ::unlink(tmpScriptPath.c_str());
     outStderr = "fork() failed";
     return;
   }
@@ -392,8 +441,13 @@ inline void runCommandWithTimeout(
     }
 
     if (shellOrLang == "python") {
-      ::execlp("python3", "python3", "-c", cmd.c_str(), nullptr);
-      ::execlp("python", "python", "-c", cmd.c_str(), nullptr);
+      if (!tmpScriptPath.empty()) {
+        ::execlp("python3", "python3", tmpScriptPath.c_str(), nullptr);
+        ::execlp("python", "python", tmpScriptPath.c_str(), nullptr);
+      } else {
+        ::execlp("python3", "python3", "-c", cmd.c_str(), nullptr);
+        ::execlp("python", "python", "-c", cmd.c_str(), nullptr);
+      }
       ::_exit(127);
     } else {
       std::string shBin = "/bin/bash";
@@ -402,8 +456,13 @@ inline void runCommandWithTimeout(
 #else
       if (!pathExists("/bin/bash")) shBin = "/bin/sh";
 #endif
-      ::execl(shBin.c_str(), shBin.c_str(), "-c", cmd.c_str(), nullptr);
-      ::execl("/bin/sh", "sh", "-c", cmd.c_str(), nullptr);
+      if (!tmpScriptPath.empty()) {
+        ::execl(shBin.c_str(), shBin.c_str(), tmpScriptPath.c_str(), nullptr);
+        ::execl("/bin/sh", "sh", tmpScriptPath.c_str(), nullptr);
+      } else {
+        ::execl(shBin.c_str(), shBin.c_str(), "-c", cmd.c_str(), nullptr);
+        ::execl("/bin/sh", "sh", "-c", cmd.c_str(), nullptr);
+      }
       ::_exit(127);
     }
   }
@@ -474,6 +533,7 @@ inline void runCommandWithTimeout(
 
   int status = 0;
   ::waitpid(pid, &status, 0);
+  if (!tmpScriptPath.empty()) ::unlink(tmpScriptPath.c_str());
   if (timedOut) {
     outExitCode = 124;
     if (!outStderr.empty()) outStderr += "\n";
@@ -676,7 +736,8 @@ inline void handlePosixRemoteConsentPrompt(
     return;
   }
 
-  std::string reqBy = payload.getStr("requestedBy", "Administrator");
+  std::string reqBy = payload.getStr("requestedBy");
+  if (reqBy.empty()) reqBy = payload.getStr("technician", "Administrator");
   std::string reason = payload.getStr("reason", "Interactive remote support session");
   std::string safeReqId = sanitizeId(reqId, "req", 64);
 
@@ -735,7 +796,7 @@ inline void handlePosixRemoteConsentPrompt(
   }
   int tEc = 1;
   std::string tSo, tSe;
-  runCommandWithTimeout("pgrep -f vitrine-tray.py >/dev/null 2>&1", "bash", {}, 4, tEc, tSo, tSe);
+  runCommandWithTimeout("pgrep -f '[v]itrine-tray.py' >/dev/null 2>&1", "bash", {}, 4, tEc, tSo, tSe);
   if (tEc == 0) {
     enqueueTrayInboxItem(trayDir, ++traySeq, "{\"type\":\"remote_consent_prompt\",\"payload\":" + serializeJson(payload) + "}", false);
     return;
@@ -876,6 +937,13 @@ inline bool executeAgentTask(
     else if (btn == "Reboot Now") chosen = "reboot_now";
     else if (btn.find("Snooze") != std::string::npos) { chosen = "snooze"; snoozeMin = 60; }
 #else
+    int trayEc = 1;
+    std::string traySo, traySe;
+    runCommandWithTimeout("pgrep -f '[v]itrine-tray.py' >/dev/null 2>&1", "bash", {}, 4, trayEc, traySo, traySe);
+    if (trayEc == 0) {
+      sendTaskResult(srvUrl, token, deviceId, taskId, 0, "Banner delivered to themed Linux GTK3 tray", "", "", allowSelfSigned, ws);
+      return true;
+    }
     std::map<std::string, std::string> envVars;
     envVars["VITRINE_B_TITLE"] = title;
     envVars["VITRINE_B_MSG"] = msg;

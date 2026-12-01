@@ -2230,11 +2230,29 @@ inline bool isWinProcessElevated() {
   return ok && elev.TokenIsElevated != 0;
 }
 
-struct VitrineWtsInfoExW {
-  DWORD Level;
+struct alignas(8) VitrineWtsInfoExLevel1W {
   ULONG SessionId;
   int SessionState;
   LONG SessionFlags;
+  WCHAR WinStationName[33];
+  WCHAR UserName[21];
+  WCHAR DomainName[18];
+  LARGE_INTEGER LogonTime;
+  LARGE_INTEGER ConnectTime;
+  LARGE_INTEGER DisconnectTime;
+  LARGE_INTEGER LastInputTime;
+  LARGE_INTEGER CurrentTime;
+  DWORD IncomingBytes;
+  DWORD OutgoingBytes;
+  DWORD IncomingFrames;
+  DWORD OutgoingFrames;
+  DWORD IncomingCompressedBytes;
+  DWORD OutgoingCompressedBytes;
+};
+
+struct VitrineWtsInfoExW {
+  DWORD Level;
+  VitrineWtsInfoExLevel1W Data;
 };
 
 inline void detectWinSessionLockState(const std::string& luser, bool& outScreenLocked, bool& outAtLoginScreen) {
@@ -2267,9 +2285,9 @@ inline void detectWinSessionLockState(const std::string& luser, bool& outScreenL
         LPWSTR pBuf = nullptr;
         DWORD cbBytes = 0;
         if (pQuery(WTS_CURRENT_SERVER_HANDLE, consoleSess, static_cast<WTS_INFO_CLASS>(25), &pBuf, &cbBytes) && pBuf) {
-          if (cbBytes >= sizeof(VitrineWtsInfoExW)) {
+          if (cbBytes >= offsetof(VitrineWtsInfoExW, Data) + offsetof(VitrineWtsInfoExLevel1W, WinStationName)) {
             const auto* infoEx = reinterpret_cast<const VitrineWtsInfoExW*>(pBuf);
-            if (infoEx->Level == 1 && infoEx->SessionFlags == 0) {
+            if (infoEx->Level == 1 && infoEx->Data.SessionFlags == 0) {
               outScreenLocked = true; // WTS_SESSIONSTATE_LOCK == 0
             }
           }
@@ -2499,6 +2517,140 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
   }
   out += "}";
   return out;
+}
+
+inline bool enableWinProcessPrivilege(HANDLE hTok, LPCWSTR privName) {
+  LUID luid{};
+  if (!LookupPrivilegeValueW(nullptr, privName, &luid)) return false;
+  TOKEN_PRIVILEGES tp{};
+  tp.PrivilegeCount = 1;
+  tp.Privileges[0].Luid = luid;
+  tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+  return AdjustTokenPrivileges(hTok, FALSE, &tp, sizeof(tp), nullptr, nullptr) &&
+         GetLastError() == ERROR_SUCCESS;
+}
+
+inline void destroyUserEnvBlock(void* pEnv) {
+  if (!pEnv) return;
+  HMODULE hUenv = GetModuleHandleW(L"userenv.dll");
+  if (!hUenv) hUenv = LoadLibraryW(L"userenv.dll");
+  if (hUenv) {
+    typedef BOOL (WINAPI *PFN_DestroyEnv)(LPVOID);
+    auto fnDestroy = reinterpret_cast<PFN_DestroyEnv>(reinterpret_cast<void*>(GetProcAddress(hUenv, "DestroyEnvironmentBlock")));
+    if (fnDestroy) fnDestroy(pEnv);
+  }
+}
+
+inline bool acquireActiveConsoleUserPrimaryToken(
+    HANDLE& outTok,
+    std::wstring& outProfileDir,
+    void*& outEnv,
+    std::wstring& outUserSidStr) {
+  outTok = nullptr;
+  outProfileDir.clear();
+  outEnv = nullptr;
+  outUserSidStr.clear();
+
+  DWORD sessId = WTSGetActiveConsoleSessionId();
+  if (sessId == 0xFFFFFFFF || sessId == 0) return false;
+
+  HANDLE hSelfTok = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hSelfTok)) {
+    enableWinProcessPrivilege(hSelfTok, SE_ASSIGNPRIMARYTOKEN_NAME);
+    enableWinProcessPrivilege(hSelfTok, SE_INCREASE_QUOTA_NAME);
+    enableWinProcessPrivilege(hSelfTok, SE_TCB_NAME);
+    CloseHandle(hSelfTok);
+  }
+
+  typedef BOOL (WINAPI *PFN_WTSQueryUserToken)(ULONG, PHANDLE);
+  HMODULE hWts = GetModuleHandleW(L"wtsapi32.dll");
+  if (!hWts) hWts = LoadLibraryW(L"wtsapi32.dll");
+  if (!hWts) return false;
+  auto fnWtsQuery = reinterpret_cast<PFN_WTSQueryUserToken>(
+      reinterpret_cast<void*>(GetProcAddress(hWts, "WTSQueryUserToken")));
+  if (!fnWtsQuery) return false;
+
+  HANDLE hRawTok = nullptr;
+  if (!fnWtsQuery(sessId, &hRawTok) || !hRawTok) return false;
+
+  HANDLE hPrimary = nullptr;
+  if (!DuplicateTokenEx(hRawTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hPrimary)) {
+    hPrimary = hRawTok;
+  } else {
+    CloseHandle(hRawTok);
+  }
+
+  DWORD retLen = 0;
+  GetTokenInformation(hPrimary, TokenUser, nullptr, 0, &retLen);
+  if (retLen > 0) {
+    std::vector<BYTE> tokBuf(retLen);
+    if (GetTokenInformation(hPrimary, TokenUser, tokBuf.data(), retLen, &retLen)) {
+      const auto* tu = reinterpret_cast<const TOKEN_USER*>(tokBuf.data());
+      LPWSTR sidStr = nullptr;
+      if (tu->User.Sid && ConvertSidToStringSidW(tu->User.Sid, &sidStr) && sidStr) {
+        outUserSidStr = sidStr;
+        LocalFree(sidStr);
+      }
+    }
+  }
+
+  HMODULE hUenv = GetModuleHandleW(L"userenv.dll");
+  if (!hUenv) hUenv = LoadLibraryW(L"userenv.dll");
+  if (hUenv) {
+    typedef BOOL (WINAPI *PFN_CreateEnv)(LPVOID*, HANDLE, BOOL);
+    typedef BOOL (WINAPI *PFN_GetUserProf)(HANDLE, LPWSTR, LPDWORD);
+    auto fnCreateEnv = reinterpret_cast<PFN_CreateEnv>(reinterpret_cast<void*>(GetProcAddress(hUenv, "CreateEnvironmentBlock")));
+    auto fnGetProf = reinterpret_cast<PFN_GetUserProf>(reinterpret_cast<void*>(GetProcAddress(hUenv, "GetUserProfileDirectoryW")));
+    if (fnCreateEnv) {
+      fnCreateEnv(&outEnv, hPrimary, FALSE);
+    }
+    if (fnGetProf) {
+      wchar_t profBuf[MAX_PATH]{};
+      DWORD profLen = MAX_PATH;
+      if (fnGetProf(hPrimary, profBuf, &profLen) && profBuf[0]) {
+        outProfileDir = profBuf;
+      }
+    }
+  }
+
+  outTok = hPrimary;
+  return true;
+}
+
+inline bool launchProcessInActiveConsoleSession(const std::wstring& exePath) {
+  HANDLE hUserTok = nullptr;
+  std::wstring profileDir;
+  void* pEnv = nullptr;
+  std::wstring sidStr;
+  if (!acquireActiveConsoleUserPrimaryToken(hUserTok, profileDir, pEnv, sidStr)) {
+    return false;
+  }
+  std::wstring cmd = L"\"" + exePath + L"\"";
+  std::vector<wchar_t> cmdMut(cmd.begin(), cmd.end());
+  cmdMut.push_back(L'\0');
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+  PROCESS_INFORMATION pi{};
+  BOOL ok = CreateProcessAsUserW(
+      hUserTok,
+      exePath.c_str(),
+      cmdMut.data(),
+      nullptr,
+      nullptr,
+      FALSE,
+      pEnv ? CREATE_UNICODE_ENVIRONMENT : 0,
+      pEnv,
+      profileDir.empty() ? nullptr : profileDir.c_str(),
+      &si,
+      &pi);
+  if (ok) {
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+  }
+  destroyUserEnvBlock(pEnv);
+  CloseHandle(hUserTok);
+  return ok != FALSE;
 }
 
 }  // namespace vitrine

@@ -1398,7 +1398,8 @@ static void openRemoteConsentModal(const JsonVal& p) {
 
   std::string reqId = p.getStr("requestId");
   std::string safeReqId = sanitizeIdentifier(reqId, "req", 64);
-  std::string reqBy = p.getStr("requestedBy", "Administrator");
+  std::string reqBy = p.getStr("requestedBy");
+  if (reqBy.empty()) reqBy = p.getStr("technician", "Administrator");
   std::string reason = p.getStr("reason", "Interactive remote support session");
   int timeoutSec = std::max(5, std::min(300, static_cast<int>(p.getInt("timeoutSec", 30))));
   std::string timeoutAct = toLowerAscii(p.getStr("timeoutAction", "deny")) == "allow" ? "allow" : "deny";

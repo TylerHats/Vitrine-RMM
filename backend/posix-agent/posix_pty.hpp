@@ -2,17 +2,33 @@
 
 #include "posix_common.hpp"
 #include <fcntl.h>
+#include <grp.h>
 #include <mutex>
 #include <poll.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 #include <vector>
 
 namespace vitrine_posix {
+
+inline std::string detectActiveConsoleUserForPty() {
+#ifdef __APPLE__
+  std::string u = trimStr(runSimpleCmd("stat -f %Su /dev/console 2>/dev/null"));
+  if (u == "root" || u == "loginwindow" || u == "_windowserver") return "";
+  return u;
+#else
+  std::string u = trimStr(runSimpleCmd(
+    "(loginctl list-sessions --no-legend 2>/dev/null | awk '$3 != \"\" && $3 != \"root\" && $3 != \"gdm\" && $3 != \"lightdm\" && $3 != \"sddm\" {print $3; exit}'; "
+    "who 2>/dev/null | awk '$1 != \"\" && $1 != \"root\" {print $1; exit}') | head -n1"));
+  return u;
+#endif
+}
 
 inline std::string posixBase64DecodeStr(const std::string& in) {
   static const int kDec[256] = {
@@ -106,9 +122,37 @@ class PosixPtyManager {
  public:
   ~PosixPtyManager() { closeAll(); }
 
-  void open(const std::string& ptyId, const std::string& shell, int cols, int rows, WsClient* ws) {
+  void open(const std::string& ptyId, const std::string& shell, const std::string& runAs, int cols, int rows, WsClient* ws) {
     if (ptyId.empty() || !ws) return;
     close(ptyId);
+
+    bool wantUser = (toLowerAscii(runAs) == "user");
+    bool dropPrivs = false;
+    uid_t targetUid = 0;
+    gid_t targetGid = 0;
+    std::string targetUser;
+    std::string targetHome;
+
+    if (wantUser && ::geteuid() == 0) {
+      targetUser = detectActiveConsoleUserForPty();
+      struct passwd* pw = !targetUser.empty() ? ::getpwnam(targetUser.c_str()) : nullptr;
+      if (!pw || pw->pw_uid == 0) {
+        std::string errMsg = "\r\n[Vitrine PTY] No active non-root desktop user session found for User-context terminal.\r\n";
+        std::string b64 = base64Encode(reinterpret_cast<const uint8_t*>(errMsg.data()), errMsg.size());
+        sendMtx_.lock();
+        if (ws->connected) {
+          ws->sendText("{\"type\":\"pty_ready\",\"ptyId\":\"" + jsonEscape(ptyId) + "\",\"protocol\":\"vitrine-posix-error\"}");
+          ws->sendText("{\"type\":\"pty_output\",\"ptyId\":\"" + jsonEscape(ptyId) + "\",\"dataB64\":\"" + b64 + "\"}");
+          ws->sendText("{\"type\":\"pty_exit\",\"ptyId\":\"" + jsonEscape(ptyId) + "\",\"reason\":\"User session unavailable\"}");
+        }
+        sendMtx_.unlock();
+        return;
+      }
+      targetUid = pw->pw_uid;
+      targetGid = pw->pw_gid;
+      targetHome = pw->pw_dir ? pw->pw_dir : "/tmp";
+      dropPrivs = true;
+    }
 
     int mfd = ::posix_openpt(O_RDWR | O_NOCTTY);
     if (mfd < 0) return;
@@ -129,6 +173,9 @@ class PosixPtyManager {
       return;
     }
 #endif
+    if (dropPrivs) {
+      (void)::chown(slaveName, targetUid, targetGid);
+    }
 
     struct winsize wsz{};
     wsz.ws_col = static_cast<unsigned short>(std::max(20, std::min(400, cols)));
@@ -152,6 +199,29 @@ class PosixPtyManager {
       ::dup2(sfd, STDOUT_FILENO);
       ::dup2(sfd, STDERR_FILENO);
       if (sfd > STDERR_FILENO) ::close(sfd);
+
+      if (dropPrivs) {
+        ::initgroups(targetUser.c_str(), targetGid);
+        if (::setgid(targetGid) != 0 || ::setuid(targetUid) != 0) {
+          ::_exit(126);
+        }
+        ::setenv("HOME", targetHome.c_str(), 1);
+        ::setenv("USER", targetUser.c_str(), 1);
+        ::setenv("LOGNAME", targetUser.c_str(), 1);
+#ifndef __APPLE__
+        std::string xdgDir = "/run/user/" + std::to_string(static_cast<unsigned long>(targetUid));
+        struct stat stRun{};
+        if (::stat(xdgDir.c_str(), &stRun) == 0 && S_ISDIR(stRun.st_mode)) {
+          ::setenv("XDG_RUNTIME_DIR", xdgDir.c_str(), 1);
+          std::string dbusSock = xdgDir + "/bus";
+          if (::access(dbusSock.c_str(), R_OK) == 0) {
+            std::string busUri = "unix:path=" + dbusSock;
+            ::setenv("DBUS_SESSION_BUS_ADDRESS", busUri.c_str(), 1);
+          }
+        }
+#endif
+        (void)::chdir(targetHome.c_str());
+      }
 
       ::setenv("TERM", "xterm-256color", 1);
       std::string shBin = "/bin/bash";

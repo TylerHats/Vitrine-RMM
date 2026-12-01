@@ -18,6 +18,9 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <mach-o/dyld.h>
 #include <util.h>
+#else
+#include <grp.h>
+#include <pwd.h>
 #endif
 
 namespace vitrine_posix {
@@ -351,6 +354,8 @@ class PosixMediaManager {
         ::unsetenv("WAYLAND_DISPLAY");
         ::unsetenv("DBUS_SESSION_BUS_ADDRESS");
         ::setenv("GDK_BACKEND", "x11", 1);
+        ::setenv("GSK_RENDERER", "cairo", 1);
+        ::setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
       }
       int nullFd = ::open("/dev/null", O_RDWR);
       if (nullFd >= 0) {
@@ -365,25 +370,109 @@ class PosixMediaManager {
     return pid;
   }
 
+  static const char* ghostVteTerminalScript() {
+    return R"VGHOST(
+import os, sys, pty, fcntl, termios, signal
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('Vte', '2.91')
+from gi.repository import Gtk, Gdk, Pango, Vte
+
+shell = os.environ.get('SHELL') or '/bin/bash'
+if not os.path.exists(shell):
+    shell = '/bin/sh'
+cmd = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else ''
+
+mfd, sfd = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    try:
+        fcntl.ioctl(sfd, termios.TIOCSCTTY, 0)
+    except Exception:
+        pass
+    os.dup2(sfd, 0)
+    os.dup2(sfd, 1)
+    os.dup2(sfd, 2)
+    if mfd > 2: os.close(mfd)
+    if sfd > 2: os.close(sfd)
+    os.environ['TERM'] = 'xterm-256color'
+    if cmd:
+        os.execl(shell, shell, '-c', cmd)
+    os.execl(shell, shell, '-i')
+    os._exit(127)
+os.close(sfd)
+
+win = Gtk.Window(title='Vitrine Ghost Session Terminal')
+win.set_default_size(980, 620)
+win.move(48, 36)
+term = Vte.Terminal()
+term.set_font(Pango.FontDescription.from_string('Monospace 11'))
+bg, fg = Gdk.RGBA(), Gdk.RGBA()
+bg.parse('#0b1120'); fg.parse('#e2e8f0')
+term.set_color_background(bg)
+term.set_color_foreground(fg)
+term.set_pty(Vte.Pty.new_foreign_sync(mfd))
+term.connect('child-exited', lambda *_a: Gtk.main_quit())
+win.connect('destroy', lambda *_a: Gtk.main_quit())
+sc = Gtk.ScrolledWindow()
+sc.add(term)
+win.add(sc)
+win.show_all()
+term.grab_focus()
+try:
+    Gtk.main()
+finally:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+)VGHOST";
+  }
+
   void launchGhostApp(const std::string& disp, const std::string& appReq) {
     std::string cmd;
     std::string req = toLowerAscii(trimStr(appReq));
-    if (req.empty() || req == "terminal" || req == "bash" || req == "sh" || req == "xterm") {
-      std::string termBin = findBinaryInPath({"xterm", "x-terminal-emulator", "xfce4-terminal", "gnome-terminal", "konsole"});
-      if (termBin.empty()) return;
-      if (termBin.find("xterm") != std::string::npos) {
-        cmd = termBin + " -geometry 110x34 -fa Monospace -fs 11 -bg '#0b1120' -fg '#e2e8f0'";
-      } else {
-        std::string dbusRun = findBinaryInPath({"dbus-run-session"});
-        if (!dbusRun.empty()) {
-          cmd = dbusRun + " -- " + termBin;
+    if (req.empty() || req == "terminal" || req == "bash" || req == "sh" || req == "xterm" || req == "htop" || req == "top") {
+      std::string innerCmd = (req == "htop" || req == "top") ? req : "";
+      std::string classicTerm = findBinaryInPath({"xterm", "xfce4-terminal", "konsole", "gnome-terminal", "lxterminal", "mate-terminal"});
+      if (!classicTerm.empty()) {
+        if (classicTerm.find("xterm") != std::string::npos) {
+          cmd = classicTerm + " -geometry 110x34 -fa Monospace -fs 11 -bg '#0b1120' -fg '#e2e8f0'";
+          if (!innerCmd.empty()) cmd += " -e " + innerCmd;
         } else {
-          cmd = termBin;
+          std::string dbusRun = findBinaryInPath({"dbus-run-session"});
+          std::string base = classicTerm + (innerCmd.empty() ? "" : (" -e " + innerCmd));
+          cmd = !dbusRun.empty() ? (dbusRun + " -- " + base) : base;
+        }
+      } else {
+        std::string pyBin = findBinaryInPath({"python3"});
+        if (!pyBin.empty()) {
+          pid_t pid = ::fork();
+          if (pid == 0) {
+            ::setsid();
+            ::setenv("DISPLAY", disp.c_str(), 1);
+            if (!ghostXauthPath.empty()) ::setenv("XAUTHORITY", ghostXauthPath.c_str(), 1);
+            if (!ghostXdgDir.empty()) ::setenv("XDG_RUNTIME_DIR", ghostXdgDir.c_str(), 1);
+            ::unsetenv("WAYLAND_DISPLAY");
+            ::unsetenv("DBUS_SESSION_BUS_ADDRESS");
+            ::setenv("GDK_BACKEND", "x11", 1);
+            ::setenv("GSK_RENDERER", "cairo", 1);
+            ::setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+            int nullFd = ::open("/dev/null", O_RDWR);
+            if (nullFd >= 0) {
+              ::dup2(nullFd, STDIN_FILENO);
+              ::dup2(nullFd, STDOUT_FILENO);
+              ::dup2(nullFd, STDERR_FILENO);
+              if (nullFd > 2) ::close(nullFd);
+            }
+            ::execl(pyBin.c_str(), "python3", "-c", ghostVteTerminalScript(), innerCmd.c_str(), nullptr);
+            ::_exit(127);
+          }
+          if (pid > 0) ghostChildPids.push_back(pid);
+          return;
         }
       }
-    } else if (req == "htop" || req == "top") {
-      std::string xterm = findBinaryInPath({"xterm", "x-terminal-emulator"});
-      if (!xterm.empty()) cmd = xterm + " -e " + req;
     } else {
       cmd = appReq;
     }
@@ -744,6 +833,598 @@ class PosixMediaManager {
     return found;
   }
 
+  static bool detectActiveWaylandConsoleSession(
+      uid_t& outUid,
+      gid_t& outGid,
+      std::string& outUser,
+      std::string& outHome,
+      std::string& outRuntimeDir,
+      std::string& outWaylandDisp,
+      std::string& outDbusAddr) {
+    DIR* ru = ::opendir("/run/user");
+    if (!ru) return false;
+    struct dirent* ue;
+    bool found = false;
+    while ((ue = ::readdir(ru)) != nullptr) {
+      if (ue->d_name[0] < '0' || ue->d_name[0] > '9') continue;
+      uid_t uid = static_cast<uid_t>(std::strtoul(ue->d_name, nullptr, 10));
+      std::string rtDir = std::string("/run/user/") + ue->d_name;
+      std::string busSock = rtDir + "/bus";
+      if (!fileExists(busSock)) continue;
+
+      std::string wDisp;
+      if (DIR* sd = ::opendir(rtDir.c_str())) {
+        struct dirent* se;
+        while ((se = ::readdir(sd)) != nullptr) {
+          if (std::strncmp(se->d_name, "wayland-", 8) == 0 && std::strstr(se->d_name, ".lock") == nullptr) {
+            wDisp = se->d_name;
+            break;
+          }
+        }
+        ::closedir(sd);
+      }
+      if (wDisp.empty()) continue;
+
+      struct passwd* pw = ::getpwuid(uid);
+      if (!pw) continue;
+      outUid = uid;
+      outGid = pw->pw_gid;
+      outUser = pw->pw_name ? pw->pw_name : "";
+      outHome = pw->pw_dir ? pw->pw_dir : "/tmp";
+      outRuntimeDir = rtDir;
+      outWaylandDisp = wDisp;
+      outDbusAddr = "unix:path=" + busSock;
+      found = true;
+      break;
+    }
+    ::closedir(ru);
+    return found;
+  }
+
+  static bool writeFdAll(int fd, const char* buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+      ssize_t w = ::write(fd, buf + off, len - off);
+      if (w > 0) {
+        off += static_cast<size_t>(w);
+      } else if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+        struct pollfd pfd{fd, POLLOUT, 0};
+        if (::poll(&pfd, 1, 500) <= 0) return false;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static const char* waylandPortalHelperScript() {
+    return R"VPY(
+import sys, os, time, json, struct, threading, pathlib
+import gi
+gi.require_version('Gio', '2.0')
+gi.require_version('GLib', '2.0')
+gi.require_version('Gst', '1.0')
+from gi.repository import Gio, GLib, Gst
+
+INIT_FPS = max(2, min(15, int(sys.argv[1]) if len(sys.argv) > 1 else 8))
+MAX_W = max(640, min(1920, int(sys.argv[2]) if len(sys.argv) > 2 else 1280))
+INIT_QUAL = max(30, min(90, int(sys.argv[3]) if len(sys.argv) > 3 else 65))
+
+w_lock = threading.Lock()
+def write_pkt(magic4, w, h, payload):
+    hdr = struct.pack('>4sHHI', magic4, w & 0xffff, h & 0xffff, len(payload))
+    buf = hdr + payload
+    with w_lock:
+        off = 0
+        while off < len(buf):
+            n = os.write(1, buf[off:])
+            if n <= 0:
+                raise BrokenPipeError()
+            off += n
+
+def send_stat(state, detail):
+    try:
+        write_pkt(b'STAT', 0, 0, (state + '|' + detail).encode('utf-8', 'replace'))
+    except Exception:
+        pass
+
+Gst.init(None)
+if not Gst.ElementFactory.find('pipewiresrc') or not Gst.ElementFactory.find('jpegenc'):
+    send_stat('unavailable', 'Wayland capture requires gstreamer1.0-pipewire and gstreamer1.0-plugins-good.')
+    sys.exit(0)
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+sender_clean = bus.get_unique_name().lstrip(':').replace('.', '_')
+tok_seq = [0]
+def next_tok(pfx):
+    tok_seq[0] += 1
+    return f'{pfx}_{os.getpid()}_{tok_seq[0]}'
+
+def portal_call(iface, method, args_tuple, handle_tok, timeout_sec=35.0):
+    box = []
+    actual_handle = [f'/org/freedesktop/portal/desktop/request/{sender_clean}/{handle_tok}']
+    def on_resp(conn, sender, path, i_name, sig, params):
+        if path == actual_handle[0] or path.endswith('/' + handle_tok):
+            rc, res = params.unpack()
+            box.append((rc, res))
+    sub = bus.signal_subscribe(
+        'org.freedesktop.portal.Desktop',
+        'org.freedesktop.portal.Request',
+        'Response', None, None, Gio.DBusSignalFlags.NONE, on_resp
+    )
+    try:
+        ret = bus.call_sync(
+            'org.freedesktop.portal.Desktop',
+            '/org/freedesktop/portal/desktop',
+            iface, method, args_tuple,
+            GLib.VariantType('(o)'),
+            Gio.DBusCallFlags.NONE, 15000, None
+        )
+        actual_handle[0] = ret.unpack()[0]
+        ctx = GLib.MainContext.default()
+        deadline = time.monotonic() + timeout_sec
+        while not box and time.monotonic() < deadline:
+            ctx.iteration(False)
+            if not box:
+                time.sleep(0.015)
+        if not box:
+            return (-1, {})
+        return box[0]
+    finally:
+        bus.signal_unsubscribe(sub)
+
+cache_dir = pathlib.Path.home() / '.cache'
+cache_dir.mkdir(parents=True, exist_ok=True)
+tok_file = cache_dir / 'vitrine-wayland-restore.token'
+
+def close_portal_sess(sp):
+    if not sp:
+        return
+    try:
+        bus.call_sync('org.freedesktop.portal.Desktop', sp, 'org.freedesktop.portal.Session', 'Close', None, None, Gio.DBusCallFlags.NONE, 2000, None)
+    except Exception:
+        pass
+
+def start_portal_session(use_saved_tok):
+    ht1 = next_tok('vit_cs')
+    st1 = next_tok('vit_sess')
+    rc, res = portal_call(
+        'org.freedesktop.portal.RemoteDesktop', 'CreateSession',
+        GLib.Variant('(a{sv})', ({
+            'handle_token': GLib.Variant('s', ht1),
+            'session_handle_token': GLib.Variant('s', st1)
+        },)),
+        ht1, 15.0
+    )
+    if rc != 0 or 'session_handle' not in res:
+        return (None, None, None)
+    sp = res['session_handle']
+
+    saved_tok = ''
+    if use_saved_tok and tok_file.exists():
+        try:
+            saved_tok = tok_file.read_text(encoding='utf-8').strip()
+        except Exception:
+            saved_tok = ''
+
+    ht2 = next_tok('vit_dev')
+    dev_opts = {
+        'handle_token': GLib.Variant('s', ht2),
+        'types': GLib.Variant('u', 3),
+        'persist_mode': GLib.Variant('u', 2)
+    }
+    if saved_tok:
+        dev_opts['restore_token'] = GLib.Variant('s', saved_tok)
+    try:
+        rc2, _ = portal_call('org.freedesktop.portal.RemoteDesktop', 'SelectDevices', GLib.Variant('(oa{sv})', (sp, dev_opts)), ht2, 15.0)
+    except Exception:
+        ht2 = next_tok('vit_dev2')
+        rc2, _ = portal_call('org.freedesktop.portal.RemoteDesktop', 'SelectDevices', GLib.Variant('(oa{sv})', (sp, {'handle_token': GLib.Variant('s', ht2), 'types': GLib.Variant('u', 3)})), ht2, 15.0)
+    if rc2 != 0:
+        close_portal_sess(sp)
+        return (None, None, None)
+
+    ht3 = next_tok('vit_src')
+    src_opts = {
+        'handle_token': GLib.Variant('s', ht3),
+        'types': GLib.Variant('u', 1),
+        'multiple': GLib.Variant('b', False),
+        'cursor_mode': GLib.Variant('u', 2)
+    }
+    rc3, _ = portal_call('org.freedesktop.portal.ScreenCast', 'SelectSources', GLib.Variant('(oa{sv})', (sp, src_opts)), ht3, 15.0)
+    if rc3 != 0:
+        close_portal_sess(sp)
+        return (None, None, None)
+
+    send_stat('starting', 'Awaiting Wayland desktop sharing approval...')
+    ht4 = next_tok('vit_st')
+    rc4, res4 = portal_call('org.freedesktop.portal.RemoteDesktop', 'Start', GLib.Variant('(osa{sv})', (sp, '', {'handle_token': GLib.Variant('s', ht4)})), ht4, 60.0)
+    if rc4 != 0:
+        close_portal_sess(sp)
+        return ('retry_no_tok' if saved_tok else None, None, None)
+    return (sp, res4, True)
+
+sess_path, start_res, ok_flag = start_portal_session(True)
+if sess_path == 'retry_no_tok':
+    try:
+        tok_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+    sess_path, start_res, ok_flag = start_portal_session(False)
+
+if not sess_path or not ok_flag or not isinstance(start_res, dict) or not start_res.get('streams'):
+    send_stat('unavailable', 'Wayland screen sharing permission declined or unavailable.')
+    sys.exit(0)
+
+new_tok = start_res.get('restore_token')
+if isinstance(new_tok, str) and new_tok:
+    try:
+        tok_file.write_text(new_tok, encoding='utf-8')
+        os.chmod(tok_file, 0o600)
+    except Exception:
+        pass
+
+stream_entry = start_res['streams'][0]
+node_id = int(stream_entry[0])
+sprops = stream_entry[1] if len(stream_entry) > 1 and isinstance(stream_entry[1], dict) else {}
+raw_sz = sprops.get('size')
+src_dim = [int(raw_sz[0]), int(raw_sz[1])] if isinstance(raw_sz, (tuple, list)) and len(raw_sz) >= 2 else [1280, 720]
+out_dim = [src_dim[0], src_dim[1]]
+
+def calc_out_dim(sw, sh):
+    if sw <= 0 or sh <= 0:
+        return (1280, 720)
+    if sw > MAX_W:
+        ow = MAX_W & ~7
+        oh = max(8, ((sh * ow) // sw) & ~7)
+        return (ow, oh)
+    return ((sw + 1) & ~1, (sh + 1) & ~1)
+
+fd_res, fd_list = bus.call_with_unix_fd_list_sync(
+    'org.freedesktop.portal.Desktop',
+    '/org/freedesktop/portal/desktop',
+    'org.freedesktop.portal.ScreenCast',
+    'OpenPipeWireRemote',
+    GLib.Variant('(oa{sv})', (sess_path, {})),
+    GLib.VariantType('(h)'),
+    Gio.DBusCallFlags.NONE, 10000, None, None
+)
+pw_fd = fd_list.steal_fds()[fd_res.unpack()[0]]
+
+pipe_str = f'pipewiresrc fd={pw_fd} path={node_id} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! jpegenc name=jenc quality={INIT_QUAL} ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'
+pipeline = Gst.parse_launch(pipe_str)
+sc_filt = pipeline.get_by_name('sc')
+jenc = pipeline.get_by_name('jenc')
+sink = pipeline.get_by_name('sink')
+
+if isinstance(raw_sz, (tuple, list)) and len(raw_sz) >= 2:
+    ow, oh = calc_out_dim(src_dim[0], src_dim[1])
+    out_dim[0], out_dim[1] = ow, oh
+    if ow != src_dim[0] or oh != src_dim[1]:
+        sc_filt.set_property('caps', Gst.Caps.from_string(f'video/x-raw,width={ow},height={oh}'))
+
+state_cfg = {'fps': INIT_FPS, 'last_frame': 0.0, 'scaled_caps_set': False}
+main_loop = GLib.MainLoop()
+
+def on_sample(app_sink):
+    sample = app_sink.emit('pull-sample')
+    if not sample:
+        return Gst.FlowReturn.OK
+    now = time.monotonic()
+    min_dt = 1.0 / max(2, state_cfg['fps'])
+    if state_cfg['last_frame'] > 0 and (now - state_cfg['last_frame']) < min_dt * 0.85:
+        return Gst.FlowReturn.OK
+    caps = sample.get_caps()
+    w, h = out_dim[0], out_dim[1]
+    if caps and caps.get_size() > 0:
+        st = caps.get_structure(0)
+        ok_w, cw = st.get_int('width')
+        ok_h, ch = st.get_int('height')
+        if ok_w and ok_h and cw > 0 and ch > 0:
+            w, h = cw, ch
+            out_dim[0], out_dim[1] = cw, ch
+            if not isinstance(raw_sz, (tuple, list)) and not state_cfg['scaled_caps_set']:
+                src_dim[0], src_dim[1] = cw, ch
+                ow, oh = calc_out_dim(cw, ch)
+                state_cfg['scaled_caps_set'] = True
+                if ow != cw or oh != ch:
+                    out_dim[0], out_dim[1] = ow, oh
+                    GLib.idle_add(lambda: sc_filt.set_property('caps', Gst.Caps.from_string(f'video/x-raw,width={ow},height={oh}')) or False)
+    buf = sample.get_buffer()
+    ok_m, map_info = buf.map(Gst.MapFlags.READ)
+    if ok_m:
+        try:
+            state_cfg['last_frame'] = now
+            write_pkt(b'FRAM', w, h, bytes(map_info.data))
+        except Exception:
+            GLib.idle_add(main_loop.quit)
+        finally:
+            buf.unmap(map_info)
+    return Gst.FlowReturn.OK
+
+sink.connect('new-sample', on_sample)
+bus_gst = pipeline.get_bus()
+bus_gst.add_signal_watch()
+def on_gst_err(b, m):
+    if m.type == Gst.MessageType.ERROR:
+        GLib.idle_add(main_loop.quit)
+bus_gst.connect('message::error', on_gst_err)
+
+KEY_MAP = {
+    'Enter': 0xFF0D, 'Backspace': 0xFF08, 'Tab': 0xFF09, 'Escape': 0xFF1B,
+    'Delete': 0xFFFF, 'Home': 0xFF50, 'End': 0xFF57, 'ArrowUp': 0xFF52,
+    'ArrowDown': 0xFF54, 'ArrowLeft': 0xFF51, 'ArrowRight': 0xFF53,
+    ' ': 0x0020, 'Control': 0xFFE3, 'Alt': 0xFFE9, 'Shift': 0xFFE1
+}
+
+def dispatch_ev(ev):
+    kind = ev.get('event') or ev.get('type') or ''
+    if kind == 'stop':
+        main_loop.quit()
+        return False
+    if kind == 'set_quality':
+        q = max(30, min(90, int(ev.get('quality', INIT_QUAL))))
+        f = max(2, min(15, int(ev.get('fps', INIT_FPS))))
+        state_cfg['fps'] = f
+        jenc.set_property('quality', q)
+        return False
+    try:
+        if kind in ('mouse_move', 'mouse_down', 'mouse_up'):
+            ow = max(1, out_dim[0])
+            oh = max(1, out_dim[1])
+            ax = float(max(0, min(src_dim[0] - 1, (int(ev.get('x', 0)) * src_dim[0]) / ow)))
+            ay = float(max(0, min(src_dim[1] - 1, (int(ev.get('y', 0)) * src_dim[1]) / oh)))
+            bus.call_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop',
+                'org.freedesktop.portal.RemoteDesktop', 'NotifyPointerMotionAbsolute',
+                GLib.Variant('(oa{sv}udd)', (sess_path, {}, node_id, ax, ay)), None, Gio.DBusCallFlags.NONE, 1000, None)
+            if kind in ('mouse_down', 'mouse_up'):
+                bname = ev.get('button', 'left')
+                btn = 273 if bname == 'right' else 274 if bname == 'middle' else 272
+                bus.call_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop',
+                    'org.freedesktop.portal.RemoteDesktop', 'NotifyPointerButton',
+                    GLib.Variant('(oa{sv}iu)', (sess_path, {}, btn, 1 if kind == 'mouse_down' else 0)), None, Gio.DBusCallFlags.NONE, 1000, None)
+        elif kind == 'mouse_wheel':
+            step = -1 if int(ev.get('deltaY', 0)) < 0 else 1
+            bus.call_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop',
+                'org.freedesktop.portal.RemoteDesktop', 'NotifyPointerAxisDiscrete',
+                GLib.Variant('(oa{sv}ui)', (sess_path, {}, 0, step)), None, Gio.DBusCallFlags.NONE, 1000, None)
+        elif kind in ('key_down', 'key_up'):
+            k = ev.get('key') or ''
+            ks = KEY_MAP.get(k)
+            if ks is None and len(k) == 1:
+                ks = ord(k)
+            if ks:
+                bus.call_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop',
+                    'org.freedesktop.portal.RemoteDesktop', 'NotifyKeyboardKeysym',
+                    GLib.Variant('(oa{sv}iu)', (sess_path, {}, int(ks), 1 if kind == 'key_down' else 0)), None, Gio.DBusCallFlags.NONE, 1000, None)
+        elif kind == 'text_input':
+            for ch in (ev.get('text') or ''):
+                ks = ord(ch)
+                for st_v in (1, 0):
+                    bus.call_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop',
+                        'org.freedesktop.portal.RemoteDesktop', 'NotifyKeyboardKeysym',
+                        GLib.Variant('(oa{sv}iu)', (sess_path, {}, int(ks), st_v)), None, Gio.DBusCallFlags.NONE, 1000, None)
+    except Exception:
+        pass
+    return False
+
+def stdin_thread():
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            GLib.idle_add(main_loop.quit)
+            break
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+            GLib.idle_add(dispatch_ev, ev)
+        except Exception:
+            pass
+
+pipeline.set_state(Gst.State.PLAYING)
+send_stat('active', 'Interactive Linux Wayland Desktop Capture active (Portal/PipeWire)')
+threading.Thread(target=stdin_thread, daemon=True).start()
+try:
+    main_loop.run()
+finally:
+    pipeline.set_state(Gst.State.NULL)
+    try:
+        os.close(pw_fd)
+    except Exception:
+        pass
+    close_portal_sess(sess_path)
+)VPY";
+  }
+
+  void runWaylandPortalLoop(const std::string& sid) {
+    uid_t targetUid = 0;
+    gid_t targetGid = 0;
+    std::string uName, uHome, uRuntime, wDisp, dbusAddr;
+    if (!detectActiveWaylandConsoleSession(targetUid, targetGid, uName, uHome, uRuntime, wDisp, dbusAddr)) {
+      sendStatus(sid, "unavailable", "No active Wayland user session detected; Ghost Session (Xvfb) or Background PTY works independently.");
+      while (!stopReq && wsPtr && wsPtr->connected) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      }
+      return;
+    }
+
+    std::string pyBin = findBinaryInPath({"python3"});
+    if (pyBin.empty()) {
+      sendStatus(sid, "unavailable", "Wayland portal capture requires python3 with GI/GStreamer; Ghost Session (Xvfb) or Background PTY works independently.");
+      while (!stopReq && wsPtr && wsPtr->connected) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      }
+      return;
+    }
+
+    int toChild[2]{-1, -1};
+    int fromChild[2]{-1, -1};
+    if (::pipe(toChild) != 0 || ::pipe(fromChild) != 0) {
+      if (toChild[0] >= 0) { ::close(toChild[0]); ::close(toChild[1]); }
+      if (fromChild[0] >= 0) { ::close(fromChild[0]); ::close(fromChild[1]); }
+      sendStatus(sid, "error", "Failed to create IPC pipes for Wayland capture helper");
+      return;
+    }
+
+    std::string fpsStr = std::to_string(targetFps);
+    std::string maxWStr = std::to_string(maxWidth);
+    std::string qualStr = std::to_string(quality);
+
+    pid_t pid = ::fork();
+    if (pid == 0) {
+      ::setsid();
+      ::dup2(toChild[0], STDIN_FILENO);
+      ::dup2(fromChild[1], STDOUT_FILENO);
+      int nullFd = ::open("/dev/null", O_RDWR);
+      if (nullFd >= 0) {
+        ::dup2(nullFd, STDERR_FILENO);
+        if (nullFd > 2) ::close(nullFd);
+      }
+      ::close(toChild[0]); ::close(toChild[1]);
+      ::close(fromChild[0]); ::close(fromChild[1]);
+
+      if (::geteuid() == 0 && targetUid != 0) {
+        if (!uName.empty()) ::initgroups(uName.c_str(), targetGid);
+        if (::setgid(targetGid) != 0) ::_exit(126);
+        if (::setuid(targetUid) != 0) ::_exit(126);
+      }
+
+      ::setenv("HOME", uHome.c_str(), 1);
+      if (!uName.empty()) {
+        ::setenv("USER", uName.c_str(), 1);
+        ::setenv("LOGNAME", uName.c_str(), 1);
+      }
+      ::setenv("XDG_RUNTIME_DIR", uRuntime.c_str(), 1);
+      ::setenv("DBUS_SESSION_BUS_ADDRESS", dbusAddr.c_str(), 1);
+      ::setenv("WAYLAND_DISPLAY", wDisp.c_str(), 1);
+      ::setenv("PYTHONUNBUFFERED", "1", 1);
+
+      ::execl(
+          pyBin.c_str(), "python3", "-u", "-c", waylandPortalHelperScript(),
+          fpsStr.c_str(), maxWStr.c_str(), qualStr.c_str(), nullptr);
+      ::_exit(127);
+    }
+
+    ::close(toChild[0]);
+    ::close(fromChild[1]);
+    if (pid < 0) {
+      ::close(toChild[1]);
+      ::close(fromChild[0]);
+      sendStatus(sid, "error", "Failed to fork Wayland portal helper");
+      return;
+    }
+
+    int fl = ::fcntl(fromChild[0], F_GETFL, 0);
+    if (fl >= 0) ::fcntl(fromChild[0], F_SETFL, fl | O_NONBLOCK);
+
+    int lastSentFps = targetFps;
+    int lastSentQual = quality;
+    std::vector<uint8_t> rxBuf;
+    bool childEnded = false;
+    uint8_t tmp[65536];
+
+    while (!stopReq && wsPtr && wsPtr->connected && !childEnded) {
+      if (lastSentFps != targetFps || lastSentQual != quality) {
+        lastSentFps = targetFps;
+        lastSentQual = quality;
+        std::string qLine = "{\"type\":\"set_quality\",\"fps\":" + std::to_string(lastSentFps) +
+            ",\"quality\":" + std::to_string(lastSentQual) + "}\n";
+        if (!writeFdAll(toChild[1], qLine.data(), qLine.size())) break;
+      }
+
+      std::vector<InboundEv> evs;
+      {
+        std::lock_guard<std::mutex> lk(queueMtx);
+        evs.swap(inputEvents);
+      }
+      for (const auto& ev : evs) {
+        std::string j = "{\"event\":\"" + jsonEscape(ev.kind) +
+            "\",\"x\":" + std::to_string(ev.x) +
+            ",\"y\":" + std::to_string(ev.y) +
+            ",\"button\":\"" + jsonEscape(ev.button) + "\"" +
+            ",\"deltaY\":" + std::to_string(ev.deltaY) +
+            ",\"key\":\"" + jsonEscape(ev.key) + "\"" +
+            ",\"keyCode\":" + std::to_string(ev.keyCode) +
+            ",\"text\":\"" + jsonEscape(ev.text) + "\"}\n";
+        if (!writeFdAll(toChild[1], j.data(), j.size())) {
+          childEnded = true;
+          break;
+        }
+      }
+
+      struct pollfd pfd{fromChild[0], POLLIN | POLLHUP | POLLERR, 0};
+      int pr = ::poll(&pfd, 1, 50);
+      if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+        while (true) {
+          ssize_t n = ::read(fromChild[0], tmp, sizeof(tmp));
+          if (n > 0) {
+            rxBuf.insert(rxBuf.end(), tmp, tmp + n);
+          } else if (n == 0) {
+            childEnded = true;
+            break;
+          } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            childEnded = true;
+            break;
+          }
+        }
+      } else if (pr > 0 && (pfd.revents & POLLERR)) {
+        childEnded = true;
+      }
+
+      size_t parseOff = 0;
+      while (rxBuf.size() - parseOff >= 12) {
+        const uint8_t* p = rxBuf.data() + parseOff;
+        uint16_t w = static_cast<uint16_t>((p[4] << 8) | p[5]);
+        uint16_t h = static_cast<uint16_t>((p[6] << 8) | p[7]);
+        uint32_t plen = (static_cast<uint32_t>(p[8]) << 24) |
+            (static_cast<uint32_t>(p[9]) << 16) |
+            (static_cast<uint32_t>(p[10]) << 8) |
+            static_cast<uint32_t>(p[11]);
+        if (plen > 8u * 1024u * 1024u) {
+          childEnded = true;
+          break;
+        }
+        if (rxBuf.size() - parseOff < 12u + plen) break;
+        const uint8_t* payload = p + 12;
+        if (std::memcmp(p, "FRAM", 4) == 0) {
+          sendJpegPkt(sid, payload, plen, w, h);
+        } else if (std::memcmp(p, "STAT", 4) == 0) {
+          std::string stStr(reinterpret_cast<const char*>(payload), plen);
+          size_t bar = stStr.find('|');
+          std::string stName = (bar != std::string::npos) ? stStr.substr(0, bar) : stStr;
+          std::string stDetail = (bar != std::string::npos) ? stStr.substr(bar + 1) : "";
+          sendStatus(sid, stName, stDetail);
+        }
+        parseOff += 12u + plen;
+      }
+      if (parseOff > 0) {
+        rxBuf.erase(rxBuf.begin(), rxBuf.begin() + static_cast<ptrdiff_t>(parseOff));
+      }
+    }
+
+    const std::string stopLine = "{\"type\":\"stop\"}\n";
+    writeFdAll(toChild[1], stopLine.data(), stopLine.size());
+    ::close(toChild[1]);
+    ::close(fromChild[0]);
+
+    bool reaped = false;
+    for (int i = 0; i < 24; ++i) {
+      int st = 0;
+      pid_t r = ::waitpid(pid, &st, WNOHANG);
+      if (r == pid || r < 0) {
+        reaped = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (!reaped) {
+      terminateProcessGroup(pid, true);
+    }
+  }
+
   static void detectActiveLinuxX11(std::string& outDisplay, std::string& outXauth) {
     const char* curDisp = ::getenv("DISPLAY");
     if (curDisp && curDisp[0] != '\0') outDisplay = curDisp;
@@ -814,6 +1495,16 @@ class PosixMediaManager {
     if (key == "Control") return "Control_L";
     if (key == "Alt") return "Alt_L";
     if (key == "Shift") return "Shift_L";
+    if (key == "-") return "minus";
+    if (key == "=") return "equal";
+    if (key == ".") return "period";
+    if (key == ",") return "comma";
+    if (key == "/") return "slash";
+    if (key == ";") return "semicolon";
+    if (key == "'") return "apostrophe";
+    if (key == "[") return "bracketleft";
+    if (key == "]") return "bracketright";
+    if (key == "\\") return "backslash";
     return nullptr;
   }
 #endif
@@ -1183,10 +1874,7 @@ class PosixMediaManager {
       sendStatus(sid, "active", "Isolated Xvfb Ghost Display active on " + targetDisp, targetDisp);
     } else {
       if (hasActiveWaylandSessionWithoutXorg()) {
-        sendStatus(sid, "unavailable", "Endpoint desktop is using Wayland without Xorg X11 root capture; Ghost Session (Xvfb) or Background PTY works independently.");
-        while (!stopReq && wsPtr && wsPtr->connected) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        }
+        runWaylandPortalLoop(sid);
         if (hXtst) ::dlclose(hXtst);
         ::dlclose(hX11);
         return;

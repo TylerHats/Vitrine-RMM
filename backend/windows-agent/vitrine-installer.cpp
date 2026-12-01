@@ -307,8 +307,12 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
 
   DWORD curSessId = 0;
   ProcessIdToSessionId(GetCurrentProcessId(), &curSessId);
-  if ((curSessId != 0 || !st->silent) && cfg.getBool("trayEnabled", true)) {
-    runProcessCapture(L"\"" + trayExe + L"\"", false);
+  if (cfg.getBool("trayEnabled", true)) {
+    if (curSessId != 0 || !st->silent) {
+      runProcessCapture(L"\"" + trayExe + L"\"", false);
+    } else {
+      launchProcessInActiveConsoleSession(trayExe);
+    }
   }
 
   postUiProgress(st, 100, brandName + " installed successfully (" + devId + ").");

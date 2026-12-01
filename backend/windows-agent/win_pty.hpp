@@ -125,6 +125,7 @@ class WinPtyManager {
   void open(
       const std::string& ptyId,
       const std::string& shell,
+      const std::string& runAs,
       int cols,
       int rows,
       WinHttpWsClient* ws) {
@@ -136,9 +137,36 @@ class WinPtyManager {
     auto fnResize = hK32 ? reinterpret_cast<PFN_ResizePseudoConsole>(reinterpret_cast<void*>(GetProcAddress(hK32, "ResizePseudoConsole"))) : nullptr;
     auto fnClose = hK32 ? reinterpret_cast<PFN_ClosePseudoConsole>(reinterpret_cast<void*>(GetProcAddress(hK32, "ClosePseudoConsole"))) : nullptr;
 
-    std::wstring cmdLine = (shell == "cmd" || shell == "batch")
-        ? L"cmd.exe /k"
-        : L"powershell.exe -NoLogo -NoExit";
+    bool isCmd = (shell == "cmd" || shell == "batch");
+    std::wstring cmdLine = isCmd ? L"cmd.exe /k" : L"powershell.exe -NoLogo -NoExit";
+
+    bool wantUser = (toLowerAscii(runAs) == "user");
+    DWORD curSess = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &curSess);
+    HANDLE hUserTok = nullptr;
+    std::wstring userCwd;
+    void* pUserEnv = nullptr;
+    std::wstring userSidStr;
+    bool useUserToken = false;
+
+    auto sendDirectPtyErrAndExit = [&](const std::string& msgText) {
+      EnterCriticalSection(&sendLock_);
+      if (ws->isConnected()) {
+        ws->sendText("{\"type\":\"pty_ready\",\"ptyId\":\"" + jsonEscape(ptyId) + "\",\"protocol\":\"vitrine-win-error\"}");
+        std::string b64 = winBase64Encode(reinterpret_cast<const uint8_t*>(msgText.data()), msgText.size());
+        ws->sendText("{\"type\":\"pty_output\",\"ptyId\":\"" + jsonEscape(ptyId) + "\",\"dataB64\":\"" + b64 + "\"}");
+        ws->sendText("{\"type\":\"pty_exit\",\"ptyId\":\"" + jsonEscape(ptyId) + "\",\"reason\":\"User session unavailable\"}");
+      }
+      LeaveCriticalSection(&sendLock_);
+    };
+
+    if (wantUser && curSess == 0) {
+      if (!acquireActiveConsoleUserPrimaryToken(hUserTok, userCwd, pUserEnv, userSidStr)) {
+        sendDirectPtyErrAndExit("\r\n[Vitrine PTY] No active desktop user session is logged on for User-context terminal.\r\n");
+        return;
+      }
+      useUserToken = true;
+    }
 
     auto* sess = new WinPtySession();
     sess->ptyId = ptyId;
@@ -150,9 +178,17 @@ class WinPtyManager {
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
+    PSECURITY_DESCRIPTOR pPipeSd = nullptr;
+    if (useUserToken && !userSidStr.empty()) {
+      std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + userSidStr + L")";
+      if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &pPipeSd, nullptr) && pPipeSd) {
+        sa.lpSecurityDescriptor = pPipeSd;
+      }
+    }
 
     HANDLE hPipeInRead = nullptr;
     HANDLE hPipeOutWrite = nullptr;
+    const wchar_t* cwdPtr = userCwd.empty() ? nullptr : userCwd.c_str();
 
     bool conptyOk = false;
     if (fnCreate && fnResize && fnClose) {
@@ -166,6 +202,9 @@ class WinPtyManager {
 
           STARTUPINFOEXW siEx{};
           siEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+          if (useUserToken) {
+            siEx.StartupInfo.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+          }
           SIZE_T attrSize = 0;
           InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
           std::vector<BYTE> attrBuf(attrSize);
@@ -176,9 +215,13 @@ class WinPtyManager {
             std::vector<wchar_t> cmdMut(cmdLine.begin(), cmdLine.end());
             cmdMut.push_back(L'\0');
             PROCESS_INFORMATION pi{};
-            if (CreateProcessW(nullptr, cmdMut.data(), nullptr, nullptr, FALSE,
-                               EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                               nullptr, nullptr, &siEx.StartupInfo, &pi)) {
+            DWORD cFlags = EXTENDED_STARTUPINFO_PRESENT | (pUserEnv || !useUserToken ? CREATE_UNICODE_ENVIRONMENT : 0);
+            BOOL ok = useUserToken
+                ? CreateProcessAsUserW(hUserTok, nullptr, cmdMut.data(), nullptr, nullptr, FALSE,
+                                       cFlags, pUserEnv, cwdPtr, &siEx.StartupInfo, &pi)
+                : CreateProcessW(nullptr, cmdMut.data(), nullptr, nullptr, FALSE,
+                                 cFlags, nullptr, nullptr, &siEx.StartupInfo, &pi);
+            if (ok) {
               sess->hProcess = pi.hProcess;
               sess->hThread = pi.hThread;
               conptyOk = true;
@@ -196,12 +239,15 @@ class WinPtyManager {
       if (sess->hPipeInWrite) { CloseHandle(sess->hPipeInWrite); sess->hPipeInWrite = nullptr; }
       if (sess->hPipeOutRead) { CloseHandle(sess->hPipeOutRead); sess->hPipeOutRead = nullptr; }
 
-      // Pipe fallback for pre-1809 Windows Server
+      // Pipe fallback for pre-1809 Windows Server or cross-session user token
       HANDLE hInR = nullptr, hOutW = nullptr;
       if (!CreatePipe(&hInR, &sess->hPipeInWrite, &sa, 0) ||
           !CreatePipe(&sess->hPipeOutRead, &hOutW, &sa, 0)) {
         if (hInR) CloseHandle(hInR);
         if (hOutW) CloseHandle(hOutW);
+        if (pPipeSd) LocalFree(pPipeSd);
+        destroyUserEnvBlock(pUserEnv);
+        if (hUserTok) CloseHandle(hUserTok);
         delete sess;
         return;
       }
@@ -211,24 +257,40 @@ class WinPtyManager {
       si.cb = sizeof(si);
       si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
       si.wShowWindow = SW_HIDE;
+      if (useUserToken) si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
       si.hStdInput = hInR;
       si.hStdOutput = hOutW;
       si.hStdError = hOutW;
       PROCESS_INFORMATION pi{};
-      std::vector<wchar_t> cmdMut(cmdLine.begin(), cmdLine.end());
+      std::wstring pipeCmdLine = isCmd ? L"cmd.exe /k" : L"powershell.exe -NoLogo -NoExit -Command -";
+      std::vector<wchar_t> cmdMut(pipeCmdLine.begin(), pipeCmdLine.end());
       cmdMut.push_back(L'\0');
-      BOOL created = CreateProcessW(nullptr, cmdMut.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+      DWORD pipeFlags = CREATE_NO_WINDOW | (pUserEnv ? CREATE_UNICODE_ENVIRONMENT : 0);
+      BOOL created = useUserToken
+          ? CreateProcessAsUserW(hUserTok, nullptr, cmdMut.data(), nullptr, nullptr, TRUE,
+                                 pipeFlags, pUserEnv, cwdPtr, &si, &pi)
+          : CreateProcessW(nullptr, cmdMut.data(), nullptr, nullptr, TRUE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
       CloseHandle(hInR);
       CloseHandle(hOutW);
       if (!created) {
+        DWORD errCode = GetLastError();
         CloseHandle(sess->hPipeInWrite);
         CloseHandle(sess->hPipeOutRead);
+        if (pPipeSd) LocalFree(pPipeSd);
+        destroyUserEnvBlock(pUserEnv);
+        if (hUserTok) CloseHandle(hUserTok);
         delete sess;
+        sendDirectPtyErrAndExit("\r\n[Vitrine PTY] Failed spawning shell process (err=" + fmtInt(static_cast<int64_t>(errCode)) + ").\r\n");
         return;
       }
       sess->hProcess = pi.hProcess;
       sess->hThread = pi.hThread;
     }
+
+    if (pPipeSd) LocalFree(pPipeSd);
+    destroyUserEnvBlock(pUserEnv);
+    if (hUserTok) CloseHandle(hUserTok);
 
     sessions_.push_back(sess);
     winPtySendTextSafe(
@@ -243,8 +305,22 @@ class WinPtyManager {
     if (raw.empty()) return;
     for (auto* s : sessions_) {
       if (s->ptyId == ptyId && s->hPipeInWrite) {
+        std::string sendBuf;
+        const std::string* pBuf = &raw;
+        if (!s->hPC && raw.find('\r') != std::string::npos) {
+          sendBuf.reserve(raw.size() + 8);
+          for (size_t i = 0; i < raw.size(); i++) {
+            if (raw[i] == '\r' && (i + 1 >= raw.size() || raw[i + 1] != '\n')) {
+              sendBuf.push_back('\r');
+              sendBuf.push_back('\n');
+            } else {
+              sendBuf.push_back(raw[i]);
+            }
+          }
+          pBuf = &sendBuf;
+        }
         DWORD written = 0;
-        WriteFile(s->hPipeInWrite, raw.data(), static_cast<DWORD>(raw.size()), &written, nullptr);
+        WriteFile(s->hPipeInWrite, pBuf->data(), static_cast<DWORD>(pBuf->size()), &written, nullptr);
         break;
       }
     }
@@ -283,12 +359,37 @@ class WinPtyManager {
     if (!s) return;
     InterlockedExchange(&s->closed, 1);
     if (s->hPipeInWrite) { CloseHandle(s->hPipeInWrite); s->hPipeInWrite = nullptr; }
-    if (s->hPC && s->fnClose) { s->fnClose(s->hPC); s->hPC = nullptr; }
-    if (s->hPipeOutRead) { CloseHandle(s->hPipeOutRead); s->hPipeOutRead = nullptr; }
-    if (s->hProcess) { TerminateProcess(s->hProcess, 0); CloseHandle(s->hProcess); s->hProcess = nullptr; }
+    if (s->hProcess) {
+      TerminateProcess(s->hProcess, 0);
+      WaitForSingleObject(s->hProcess, 1000);
+    }
+    if (s->hPC && s->fnClose) {
+      s->fnClose(s->hPC);
+      s->hPC = nullptr;
+    }
+    bool readerExited = (s->hReaderThread == nullptr);
+    if (s->hReaderThread) {
+      typedef BOOL (WINAPI *PFN_CancelSyncIo)(HANDLE);
+      HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+      auto fnCancel = hK32
+          ? reinterpret_cast<PFN_CancelSyncIo>(reinterpret_cast<void*>(GetProcAddress(hK32, "CancelSynchronousIo")))
+          : nullptr;
+      for (int attempt = 0; attempt < 10; attempt++) {
+        if (WaitForSingleObject(s->hReaderThread, 200) == WAIT_OBJECT_0) {
+          readerExited = true;
+          break;
+        }
+        if (fnCancel) fnCancel(s->hReaderThread);
+      }
+      CloseHandle(s->hReaderThread);
+      s->hReaderThread = nullptr;
+    }
+    if (s->hProcess) { CloseHandle(s->hProcess); s->hProcess = nullptr; }
     if (s->hThread) { CloseHandle(s->hThread); s->hThread = nullptr; }
-    if (s->hReaderThread) { WaitForSingleObject(s->hReaderThread, 500); CloseHandle(s->hReaderThread); s->hReaderThread = nullptr; }
-    delete s;
+    if (readerExited) {
+      if (s->hPipeOutRead) { CloseHandle(s->hPipeOutRead); s->hPipeOutRead = nullptr; }
+      delete s;
+    }
   }
 
   CRITICAL_SECTION sendLock_{};

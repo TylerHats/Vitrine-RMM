@@ -28,16 +28,6 @@ export interface WindowsPeStampOptions {
 }
 
 export function resolveWindowsTemplatePath(templateName: WindowsTemplateName): string {
-  const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
-  const signedCachePath = path.join(dataDir, 'signed-agent-templates', templateName);
-  try {
-    const row = db
-      .prepare('SELECT code_signing_enabled, code_signing_sign_agents FROM settings WHERE id = 1')
-      .get() as { code_signing_enabled?: number; code_signing_sign_agents?: number } | undefined;
-    if (row?.code_signing_enabled && row?.code_signing_sign_agents && fs.existsSync(signedCachePath)) {
-      return signedCachePath;
-    }
-  } catch {}
   const candidates = [
     path.resolve(__dirname, '../../windows-agents', templateName),
     path.resolve(__dirname, '../../../dist/windows-agents', templateName),
@@ -123,7 +113,7 @@ export function buildStampedWindowsPe(
   const tplPath = resolveWindowsTemplatePath(templateName);
   const rawTpl = fs.readFileSync(tplPath);
 
-  const exe = ResEdit.NtExecutable.from(rawTpl);
+  const exe = ResEdit.NtExecutable.from(rawTpl, { ignoreCert: true });
   const res = ResEdit.NtExecutableResource.from(exe);
 
   // Inject RT_RCDATA resource ID 101 (UTF-8 JSON runtime config)

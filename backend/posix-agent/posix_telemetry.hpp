@@ -440,11 +440,22 @@ inline std::string collectTelemetryPayload(
   if (!headlessMode) {
     std::string lockCheck = trimStr(runSimpleCmd(
       "for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do "
-      "loginctl show-session \"$s\" -p LockedHint -p Class -p State --value 2>/dev/null | tr '\\n' '|'; echo; done"));
-    if (lockCheck.find("yes|user|active") != std::string::npos || lockCheck.find("yes|") != std::string::npos) {
+      "  cls=''; locked=''; typ=''; st=''; "
+      "  for kv in $(loginctl show-session \"$s\" -p Class -p LockedHint -p Type -p State 2>/dev/null); do "
+      "    case \"$kv\" in "
+      "      Class=*) cls=${kv#Class=};; LockedHint=*) locked=${kv#LockedHint=};; "
+      "      Type=*) typ=${kv#Type=};; State=*) st=${kv#State=};; "
+      "    esac; "
+      "  done; "
+      "  if { [ \"$typ\" = 'x11' ] || [ \"$typ\" = 'wayland' ]; } && [ \"$st\" = 'active' ]; then "
+      "    [ \"$cls\" = 'greeter' ] && echo GREETER; "
+      "    [ \"$cls\" = 'user' ] && [ \"$locked\" = 'yes' ] && echo LOCKED; "
+      "  fi; "
+      "done"));
+    if (lockCheck.find("LOCKED") != std::string::npos) {
       screenLocked = true;
     }
-    if (loggedUser.empty() && lockCheck.find("greeter") != std::string::npos) {
+    if (loggedUser.empty() && lockCheck.find("GREETER") != std::string::npos) {
       atLoginScreen = true;
     }
   }
