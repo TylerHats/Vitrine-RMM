@@ -1,4 +1,4 @@
-# Multi-stage Docker build for Vitrine RMM v3.0.0 (linux/amd64 & linux/arm64)
+# Multi-stage Docker build for Vitrine RMM v3.1.0 (linux/amd64 & linux/arm64)
 # Stage 1: Build Frontend and Backend (with native better-sqlite3 toolchain)
 FROM node:22-slim AS builder
 
@@ -45,7 +45,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-ARG VITRINE_GIT_COMMIT=v3.0.0
+ARG VITRINE_GIT_COMMIT=v3.1.0
 ENV NODE_ENV=production
 ENV PORT=8080
 ENV DATA_DIR=/app/data
