@@ -97,7 +97,12 @@ import {
   restoreDeviceResticSnapshot,
   provisionDeviceAmtMebx,
   revealDeviceAmtMebx,
-  dispatchDeviceAmtPower
+  dispatchDeviceAmtPower,
+  fetchDeviceOemDriverUpdates,
+  scanDeviceOemDriverUpdates,
+  applyDeviceOemDriverUpdates,
+  fetchDeviceResticSnapshotFiles,
+  type OemDriverUpdatesResponse
 } from '../services/api.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { TelemetryChartCard } from '../components/TelemetryCharts.js';
@@ -320,6 +325,16 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
   const [revealedAmtMebx, setRevealedAmtMebx] = useState<string | null>(null);
   const [showAmtMebxMfa, setShowAmtMebxMfa] = useState(false);
   const [amtProvisionBusy, setAmtProvisionBusy] = useState(false);
+  const [oemUpdateInfo, setOemUpdateInfo] = useState<OemDriverUpdatesResponse | null>(null);
+  const [scanningOem, setScanningOem] = useState(false);
+  const [applyingOem, setApplyingOem] = useState(false);
+  const [oemAutoInstallTool, setOemAutoInstallTool] = useState(false);
+  const [oemIncludeBios, setOemIncludeBios] = useState(false);
+  const [oemActionNotice, setOemActionNotice] = useState<string | null>(null);
+  const [browsingSnapshotId, setBrowsingSnapshotId] = useState<string | null>(null);
+  const [snapshotFiles, setSnapshotFiles] = useState<Array<{ path: string; name: string; type: string; size?: number; mtime?: string }>>([]);
+  const [selectedRestoreFiles, setSelectedRestoreFiles] = useState<string[]>([]);
+  const [loadingSnapFiles, setLoadingSnapFiles] = useState(false);
 
   useEffect(() => {
     setIsMaintenanceActive(Boolean(device.maintenance_active));
@@ -426,6 +441,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
     fetchRecordings(device.id).then(setRecordings).catch(console.error);
     fetchDeviceBackupJobs(device.id).then(setBackupJobs).catch(() => setBackupJobs([]));
     fetchDeviceExtendedTelemetry(device.id).then(setExtendedTelemetry).catch(() => setExtendedTelemetry(null));
+    fetchDeviceOemDriverUpdates(device.id).then(setOemUpdateInfo).catch(() => setOemUpdateInfo(null));
     if (enabledModules.backups) {
       fetchBackupStorageTargets(device.tenant_id)
         .then((targets) => {
@@ -835,7 +851,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
     }
   };
 
-  const handleAmtPower = async (action: 'power_on' | 'hard_off' | 'graceful_off' | 'hard_reset' | 'power_cycle' | 'boot_bios') => {
+  const handleAmtPower = async (action: 'power_on' | 'hard_off' | 'graceful_off' | 'hard_reset' | 'power_cycle' | 'boot_bios' | 'boot_sol') => {
     setAmtPowerBusy(action);
     setAmtNotice(null);
     try {
@@ -2466,21 +2482,110 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                     )}
                   </div>
 
-                  <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                      <Package size={18} color="#a78bfa" />
-                      <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>OEM Drivers &amp; Kernel Modules ({extendedTelemetry?.oemDrivers?.length || 0})</h4>
+                  <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }} id="device-oem-drivers-card">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                        <Package size={18} color="#a78bfa" />
+                        <div>
+                          <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>
+                            OEM Drivers, Firmware &amp; Platform Updates ({extendedTelemetry?.oemDrivers?.length || 0})
+                          </h4>
+                          {oemUpdateInfo && (
+                            <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>
+                              Provider: <strong>{oemUpdateInfo.toolStatus.toolName}</strong> ({oemUpdateInfo.platform.toUpperCase()})
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      {canMutate && (
+                        <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                          <label style={{ fontSize: '0.72rem', display: 'flex', alignItems: 'center', gap: '0.25rem', cursor: 'pointer' }}>
+                            <input type="checkbox" checked={oemAutoInstallTool} onChange={(e) => setOemAutoInstallTool(e.target.checked)} />
+                            Auto-install CLI
+                          </label>
+                          <label style={{ fontSize: '0.72rem', display: 'flex', alignItems: 'center', gap: '0.25rem', cursor: 'pointer' }}>
+                            <input type="checkbox" checked={oemIncludeBios} onChange={(e) => setOemIncludeBios(e.target.checked)} />
+                            Include BIOS
+                          </label>
+                          <button
+                            type="button"
+                            className="btn-glass btn-primary"
+                            style={{ fontSize: '0.72rem', padding: '0.25rem 0.55rem' }}
+                            disabled={scanningOem || deviceStatus === 'offline'}
+                            onClick={async () => {
+                              setScanningOem(true);
+                              setOemActionNotice(null);
+                              try {
+                                const res = await scanDeviceOemDriverUpdates(device.id, { autoInstallTool: oemAutoInstallTool });
+                                setOemUpdateInfo(res);
+                                setOemActionNotice(res.toolStatus?.message || `Scanned ${res.platform} updates.`);
+                              } finally {
+                                setScanningOem(false);
+                              }
+                            }}
+                          >
+                            <RotateCw size={12} className={scanningOem ? 'spin' : ''} /> {scanningOem ? 'Scanning...' : 'Scan OEM Updates'}
+                          </button>
+                          {(oemUpdateInfo?.updates?.length || 0) > 0 && (
+                            <button
+                              type="button"
+                              className="btn-glass"
+                              style={{ fontSize: '0.72rem', padding: '0.25rem 0.55rem', color: '#34d399' }}
+                              disabled={applyingOem || deviceStatus === 'offline'}
+                              onClick={async () => {
+                                setApplyingOem(true);
+                                setOemActionNotice(null);
+                                try {
+                                  const res = await applyDeviceOemDriverUpdates(device.id, {
+                                    updateIds: oemUpdateInfo!.updates.map((u) => u.id),
+                                    includeBios: oemIncludeBios,
+                                    autoInstallTool: oemAutoInstallTool
+                                  });
+                                  setOemActionNotice(res.success ? `✓ Applied ${res.platform.toUpperCase()} updates.` : `⚠ ${res.error || res.output || 'Update failed'}`);
+                                } finally {
+                                  setApplyingOem(false);
+                                }
+                              }}
+                            >
+                              <Download size={12} /> {applyingOem ? 'Installing...' : `Apply (${oemUpdateInfo!.updates.length})`}
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
+                    {oemActionNotice && (
+                      <div style={{ fontSize: '0.74rem', color: oemActionNotice.startsWith('⚠') ? '#fca5a5' : '#38bdf8' }}>
+                        {oemActionNotice}
+                      </div>
+                    )}
+                    {(oemUpdateInfo?.updates || []).length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', padding: '0.5rem', borderRadius: '8px', background: 'rgba(56,189,248,0.06)', border: '1px solid rgba(56,189,248,0.2)', maxHeight: '160px', overflowY: 'auto' }}>
+                        <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#38bdf8' }}>
+                          Applicable OEM Vendor Updates ({oemUpdateInfo!.updates.length})
+                        </div>
+                        {oemUpdateInfo!.updates.map((upd, idx) => (
+                          <div key={upd.id || idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.72rem', gap: '0.5rem' }}>
+                            <span>
+                              <strong>{upd.name}</strong> <span style={{ color: 'var(--text-dim)' }}>({upd.category} • {upd.urgency})</span>
+                            </span>
+                            <span style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
+                              <code>{upd.version}</code>
+                              {upd.rebootRequired && <span className="status-pill status-reboot" style={{ fontSize: '0.62rem' }}>Reboot</span>}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     {(extendedTelemetry?.oemDrivers || []).length === 0 ? (
                       <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>
-                        Run <strong>Deep OS, SMART &amp; Keys Scan</strong> to capture hardware driver and kernel module versions.
+                        Run <strong>Deep OS, SMART &amp; Keys Scan</strong> to capture hardware driver versions, or click <strong>Scan OEM Updates</strong> for Dell DCU / Lenovo LSU / HP HPIA / LVFS checks.
                       </div>
                     ) : (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', maxHeight: '220px', overflowY: 'auto' }}>
                         {extendedTelemetry!.oemDrivers.slice(0, 40).map((drv, i) => (
                           <div key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.38rem 0.6rem', borderRadius: '6px', background: 'rgba(148,163,184,0.05)', fontSize: '0.74rem' }}>
                             <div>
-                              <strong>{drv.name || drv.deviceName || 'Driver'}</strong>
+                              <strong>{drv.device || drv.name || drv.deviceName || 'Driver'}</strong>
                               {drv.provider && <span style={{ color: 'var(--text-dim)' }}> • {drv.provider}</span>}
                             </div>
                             <code>{drv.version || '—'}</code>
@@ -3209,19 +3314,90 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                             <code>{sid}</code> • {snap.time ? new Date(snap.time).toLocaleString() : ''} {(snap.paths || []).join(', ')}
                           </span>
                           {canMutate && (
-                            <button
-                              type="button"
-                              className="btn-glass"
-                              style={{ padding: '0.15rem 0.45rem', fontSize: '0.68rem' }}
-                              disabled={restoringSnapshotId === sid}
-                              onClick={() => handleRestoreResticSnapshot(sid)}
-                            >
-                              {restoringSnapshotId === sid ? 'Restoring...' : 'Restore'}
-                            </button>
+                            <div style={{ display: 'flex', gap: '0.35rem' }}>
+                              <button
+                                type="button"
+                                className="btn-glass"
+                                style={{ padding: '0.15rem 0.45rem', fontSize: '0.68rem' }}
+                                disabled={loadingSnapFiles}
+                                onClick={async () => {
+                                  setLoadingSnapFiles(true);
+                                  setBrowsingSnapshotId(sid);
+                                  setSelectedRestoreFiles([]);
+                                  try {
+                                    const fRes = await fetchDeviceResticSnapshotFiles(device.id, sid, selectedBackupTargetId || undefined);
+                                    setSnapshotFiles(fRes.files || []);
+                                    setResticNotice(`Indexed ${fRes.files?.length || 0} path(s) in ${sid}.`);
+                                  } finally {
+                                    setLoadingSnapFiles(false);
+                                  }
+                                }}
+                              >
+                                Browse Files
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-glass"
+                                style={{ padding: '0.15rem 0.45rem', fontSize: '0.68rem' }}
+                                disabled={restoringSnapshotId === sid}
+                                onClick={() => handleRestoreResticSnapshot(sid)}
+                              >
+                                {restoringSnapshotId === sid ? 'Restoring...' : 'Restore'}
+                              </button>
+                            </div>
                           )}
                         </div>
                       );
                     })}
+                    {browsingSnapshotId && (
+                      <div style={{ marginTop: '0.35rem', padding: '0.5rem', borderRadius: '6px', background: 'rgba(15,23,42,0.45)', border: '1px solid var(--glass-border)', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span style={{ fontSize: '0.7rem', fontWeight: 600 }}>Snapshot <code>{browsingSnapshotId}</code> Files</span>
+                          {canMutate && (
+                            <button
+                              type="button"
+                              className="btn-glass btn-primary"
+                              style={{ padding: '0.15rem 0.45rem', fontSize: '0.68rem' }}
+                              disabled={selectedRestoreFiles.length === 0 || restoringSnapshotId === browsingSnapshotId}
+                              onClick={async () => {
+                                const rPath = prompt(`Destination path for ${selectedRestoreFiles.length} file(s):`, device.os_type === 'windows' ? 'C:\\VitrineRestore' : '/tmp/vitrine-restore');
+                                if (!rPath?.trim()) return;
+                                setRestoringSnapshotId(browsingSnapshotId);
+                                try {
+                                  const r = await restoreDeviceResticSnapshot(device.id, {
+                                    targetId: selectedBackupTargetId || undefined,
+                                    snapshotId: browsingSnapshotId,
+                                    restorePath: rPath.trim(),
+                                    includePaths: selectedRestoreFiles
+                                  });
+                                  setResticNotice(r.success ? `✓ Restored ${selectedRestoreFiles.length} selected file(s) to ${rPath}.` : `⚠ ${r.error || 'Restore failed.'}`);
+                                } finally {
+                                  setRestoringSnapshotId(null);
+                                }
+                              }}
+                            >
+                              Restore Selected ({selectedRestoreFiles.length})
+                            </button>
+                          )}
+                        </div>
+                        <div style={{ maxHeight: '110px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
+                          {snapshotFiles.slice(0, 60).map((f) => (
+                            <label key={f.path} style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.68rem', cursor: 'pointer' }}>
+                              <input
+                                type="checkbox"
+                                checked={selectedRestoreFiles.includes(f.path)}
+                                onChange={(e) =>
+                                  setSelectedRestoreFiles((prev) =>
+                                    e.target.checked ? Array.from(new Set([...prev, f.path])) : prev.filter((x) => x !== f.path)
+                                  )
+                                }
+                              />
+                              <code>{f.path}</code>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -3298,7 +3474,8 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                       { id: 'hard_reset', label: 'Hard Reset' },
                       { id: 'power_cycle', label: 'Power Cycle' },
                       { id: 'hard_off', label: 'Hard Power Off' },
-                      { id: 'boot_bios', label: 'Boot to BIOS Setup' }
+                      { id: 'boot_bios', label: 'Boot to BIOS Setup' },
+                      { id: 'boot_sol', label: 'Boot to BIOS (SOL)' }
                     ] as const
                   ).map((act) => (
                     <button
@@ -3318,7 +3495,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
                     style={{ fontSize: '0.74rem', padding: '0.28rem 0.6rem' }}
                     onClick={() => onOpenRemote(device, false)}
                   >
-                    <Monitor size={12} /> Hardware KVM Mode
+                    <Monitor size={12} /> Hardware KVM / SOL
                   </button>
                 </div>
               )}

@@ -105,7 +105,7 @@ docker compose up -d
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `PORT` | `8080` | HTTP/WebSocket listen port for Fastify control plane (`/api/*`, `/ws/agent`, `/ws/media/:sessionId`, `/ws/terminal`, `/ws/telemetry`, `/ws/proxy-selftest`, `/ws/amt-kvm/:deviceId`). |
+| `PORT` | `8080` | HTTP/WebSocket listen port for Fastify control plane (`/api/*`, `/ws/agent`, `/ws/media/:sessionId`, `/ws/terminal`, `/ws/telemetry`, `/ws/proxy-selftest`, `/ws/amt-kvm/:deviceId`, `/ws/amt-sol/:deviceId`). |
 | `HOST` | `0.0.0.0` | Network bind address inside the container. |
 | `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (`v19`), vault key, backups, WebM recordings, packages, signed agents, and macOS cache. |
 | `BRANDING_DIR` | `/app/branding` | Persistent storage for custom white-label logos (`logo.png` seeded on first boot if empty). |
@@ -128,7 +128,7 @@ docker compose up -d
 
 ### Exposed Ports
 *   **`8080/tcp`**: Primary HTTP & WebSocket control plane (place behind TLS reverse proxy for HTTPS & WSS).
-*   **`4433/tcp`**: Optional Intel vPro / AMT CIRA MPS TLS listener (active **only** when the `intel_amt` module is explicitly enabled & configured with TLS certificates for CIRA MPS, WS-MAN power control, and raw `KVMR` WebSocket bridging on `/ws/amt-kvm/:deviceId`).
+*   **`4433/tcp`**: Optional Intel vPro / AMT CIRA MPS TLS listener (active **only** when the `intel_amt` module is explicitly enabled & configured with TLS certificates for CIRA MPS, WS-MAN power control including `boot_sol`, native RFB 3.8/4.0 `<canvas>` KVMR on `/ws/amt-kvm/:deviceId`, and `@xterm/xterm` Serial-Over-LAN on `/ws/amt-sol/:deviceId`).
 
 ---
 

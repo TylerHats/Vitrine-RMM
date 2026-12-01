@@ -29,6 +29,8 @@ import {
   stopNativeRemoteSession
 } from '../services/api.js';
 import { MfaChallengeModal } from './MfaChallengeModal.js';
+import { AmtKvmCanvas } from './AmtKvmCanvas.js';
+import { AmtSolTerminal } from './AmtSolTerminal.js';
 import { isIntelAmtEligible, isTemporaryOrNonServiceAgent } from '../utils/deviceHelpers.js';
 import { sanitizeSafeUrl } from '../utils/urlSafety.js';
 
@@ -57,7 +59,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const showElevateButton = isTemporaryOrNonServiceAgent(device);
   const canUseKvm = !isGuestPortal || !guestPermissions || guestPermissions.canRemoteScreen !== false;
   const canUseGhost = !isGuestPortal || !guestPermissions || Boolean(guestPermissions.canGhostSession);
-  const [sessionMode, setSessionMode] = useState<'kvm' | 'ghost' | 'amt_kvm'>(
+  const [sessionMode, setSessionMode] = useState<'kvm' | 'ghost' | 'amt_kvm' | 'amt_sol'>(
     isGhostSession && canUseGhost ? 'ghost' : canUseKvm ? 'kvm' : 'ghost'
   );
   const [sessionDescriptor, setSessionDescriptor] = useState<RemoteSessionDescriptor | null>(null);
@@ -103,12 +105,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [nativeStatusMsg, setNativeStatusMsg] = useState<string>('');
   const [frameStats, setFrameStats] = useState<{ w: number; h: number; frames: number }>({ w: 1280, h: 720, frames: 0 });
   const [ghostCmdInput, setGhostCmdInput] = useState<string>('');
-  const [amtKvmStatus, setAmtKvmStatus] = useState<{ state: string; detail: string; rxBytes: number }>({
-    state: 'idle',
-    detail: '',
-    rxBytes: 0
-  });
-  const [amtRetrySeq, setAmtRetrySeq] = useState(0);
 
   const showTransientBanner = (msg: string) => {
     setStatusBanner(msg);
@@ -116,7 +112,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   };
 
   useEffect(() => {
-    if (sessionMode === 'amt_kvm' && !amtEligible) {
+    if ((sessionMode === 'amt_kvm' || sessionMode === 'amt_sol') && !amtEligible) {
       setSessionMode(canUseKvm ? 'kvm' : 'ghost');
     }
   }, [amtEligible, canUseKvm, sessionMode]);
@@ -371,7 +367,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     device.device_role.toLowerCase().includes('server') ||
     device.device_role.toLowerCase().includes('controller') ||
     sessionMode === 'ghost' ||
-    sessionMode === 'amt_kvm';
+    sessionMode === 'amt_kvm' ||
+    sessionMode === 'amt_sol';
 
   useEffect(() => {
     if (bypassesUserPrompt) {
@@ -467,8 +464,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const isNativeWss =
     sessionDescriptor?.transport === 'native_wss' &&
     Boolean(sessionDescriptor?.mediaWsPath) &&
-    sessionMode !== 'amt_kvm';
-  const liveStreamActive = isNativeWss || sessionMode === 'amt_kvm' || Boolean(safeMeshRelayUrl);
+    sessionMode !== 'amt_kvm' &&
+    sessionMode !== 'amt_sol';
+  const liveStreamActive = isNativeWss || sessionMode === 'amt_kvm' || sessionMode === 'amt_sol' || Boolean(safeMeshRelayUrl);
 
   const sendMediaControl = (payload: Record<string, any>) => {
     const ws = mediaWsRef.current;
@@ -576,58 +574,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     };
   }, [isNativeWss, consentGranted, sessionDescriptor?.mediaWsPath, isGuestPortal]);
 
-  useEffect(() => {
-    if (sessionMode !== 'amt_kvm' || isGuestPortal) return;
-    let cancelled = false;
-    let amtWs: WebSocket | null = null;
-    setAmtKvmStatus({ state: 'connecting', detail: `Connecting Intel AMT KVMR tunnel to ${device.hostname}...`, rxBytes: 0 });
-
-    (async () => {
-      let query = '';
-      try {
-        const tk = await fetchWsTicket();
-        if (tk?.ticket) query = `?ticket=${encodeURIComponent(tk.ticket)}`;
-      } catch {}
-      if (cancelled) return;
-      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      amtWs = new WebSocket(`${wsProto}//${window.location.host}/ws/amt-kvm/${encodeURIComponent(device.id)}${query}`);
-      amtWs.binaryType = 'arraybuffer';
-      amtWs.onmessage = (ev) => {
-        if (cancelled) return;
-        if (typeof ev.data === 'string') {
-          try {
-            const msg = JSON.parse(ev.data);
-            if (msg.type === 'amt_status') {
-              setAmtKvmStatus((prev) => ({
-                state: String(msg.state || prev.state),
-                detail: String(msg.detail || prev.detail),
-                rxBytes: prev.rxBytes
-              }));
-            }
-          } catch {}
-        } else if (ev.data instanceof ArrayBuffer) {
-          setAmtKvmStatus((prev) => ({ ...prev, state: 'connected', rxBytes: prev.rxBytes + ev.data.byteLength }));
-        }
-      };
-      amtWs.onerror = () => {
-        if (!cancelled) {
-          setAmtKvmStatus((prev) => ({
-            ...prev,
-            state: 'unavailable',
-            detail: prev.detail || 'Intel AMT KVM WebSocket connection closed.'
-          }));
-        }
-      };
-    })();
-
-    return () => {
-      cancelled = true;
-      try {
-        amtWs?.close();
-      } catch {}
-    };
-  }, [sessionMode, device.id, device.hostname, isGuestPortal, amtRetrySeq]);
-
   const mapCanvasCoords = (e: React.MouseEvent<HTMLCanvasElement>): { x: number; y: number } => {
     const canvas = canvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
@@ -674,7 +620,15 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 <Cpu size={18} style={{ color: '#3b82f6' }} />
                 <span>Intel AMT / vPro Hardware KVM — {device.hostname}</span>
                 <span className="status-pill status-online" style={{ background: 'rgba(59, 130, 246, 0.18)', color: '#60a5fa' }}>
-                  Out-of-Band Silicon KVM
+                  Out-of-Band Silicon KVMR
+                </span>
+              </>
+            ) : sessionMode === 'amt_sol' ? (
+              <>
+                <Terminal size={18} style={{ color: '#38bdf8' }} />
+                <span>Intel AMT Serial-Over-LAN (SOL) — {device.hostname}</span>
+                <span className="status-pill status-online" style={{ background: 'rgba(56, 189, 248, 0.18)', color: '#38bdf8' }}>
+                  OOB Serial BIOS Console
                 </span>
               </>
             ) : (
@@ -709,15 +663,26 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 </button>
               )}
               {!isGuestPortal && amtEligible && (
-                <button
-                  type="button"
-                  className={`btn-glass ${sessionMode === 'amt_kvm' ? 'btn-primary' : ''}`}
-                  style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
-                  onClick={() => setSessionMode('amt_kvm')}
-                  title="Out-of-Band Intel AMT / vPro Hardware KVM (BIOS / Pre-Boot)"
-                >
-                  Intel AMT KVM
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className={`btn-glass ${sessionMode === 'amt_kvm' ? 'btn-primary' : ''}`}
+                    style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                    onClick={() => setSessionMode('amt_kvm')}
+                    title="Out-of-Band Intel AMT / vPro Hardware KVM (BIOS / Pre-Boot RFB)"
+                  >
+                    Intel AMT KVM
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn-glass ${sessionMode === 'amt_sol' ? 'btn-primary' : ''}`}
+                    style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                    onClick={() => setSessionMode('amt_sol')}
+                    title="Out-of-Band Intel AMT Serial-Over-LAN (BIOS / Serial Console)"
+                  >
+                    Intel AMT SOL
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -951,29 +916,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         {/* Live Native WSS Canvas, Intel AMT KVM Tunnel or MeshCentral Fallback Iframe */}
         <div style={{ flex: 1, position: 'relative', background: '#070b14', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
           {sessionMode === 'amt_kvm' ? (
-            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem' }}>
-              <div className="glass-card" style={{ maxWidth: '600px', width: '100%', padding: '1.75rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                  <Cpu size={24} color={amtKvmStatus.state === 'connected' ? '#34d399' : '#38bdf8'} />
-                  <div>
-                    <h3 style={{ margin: 0, fontSize: '1.08rem' }}>
-                      Intel AMT / vPro Silicon KVMR — {device.hostname}
-                    </h3>
-                    <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)', marginTop: '0.2rem' }}>
-                      Tunnel State: <strong>{amtKvmStatus.state.toUpperCase()}</strong> • Redirection Stream: <strong>{amtKvmStatus.rxBytes} bytes</strong>
-                    </div>
-                  </div>
-                </div>
-                <div style={{ padding: '0.85rem 1rem', borderRadius: '8px', background: amtKvmStatus.state === 'connected' ? 'rgba(16, 185, 129, 0.12)' : 'rgba(56, 189, 248, 0.1)', border: `1px solid ${amtKvmStatus.state === 'connected' ? 'rgba(16, 185, 129, 0.35)' : 'rgba(56, 189, 248, 0.3)'}`, fontSize: '0.82rem', color: amtKvmStatus.state === 'connected' ? '#34d399' : 'var(--text-main)' }}>
-                  {amtKvmStatus.detail || 'Awaiting Intel AMT KVMR negotiation on /ws/amt-kvm...'}
-                </div>
-                <div style={{ display: 'flex', gap: '0.5rem' }}>
-                  <button type="button" className="btn-glass btn-primary" onClick={() => setAmtRetrySeq((s) => s + 1)}>
-                    <RefreshCw size={14} /> Reconnect AMT KVMR
-                  </button>
-                </div>
-              </div>
-            </div>
+            <AmtKvmCanvas deviceId={device.id} hostname={device.hostname} />
+          ) : sessionMode === 'amt_sol' ? (
+            <AmtSolTerminal deviceId={device.id} hostname={device.hostname} />
           ) : isNativeWss && consentGranted ? (
             <>
               <div
@@ -1398,13 +1343,17 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               <span>
                 Relay Source:{' '}
                 <strong style={{ color: liveStreamActive ? '#10b981' : '#fbbf24' }}>
-                  {isNativeWss
-                    ? 'Vitrine Native WSS Binary Media Relay'
-                    : sessionDescriptor?.shareLinkSource === 'meshcentral_share_link'
-                      ? 'MeshCentral Authenticated Share Link'
-                      : sessionDescriptor?.shareLinkSource === 'meshcentral_gotonode'
-                        ? 'MeshCentral Direct Node Relay'
-                        : 'Not Connected'}
+                  {sessionMode === 'amt_kvm'
+                    ? 'Intel AMT CIRA / TCP KVMR (/ws/amt-kvm)'
+                    : sessionMode === 'amt_sol'
+                      ? 'Intel AMT Serial-Over-LAN (/ws/amt-sol)'
+                      : isNativeWss
+                        ? 'Vitrine Native WSS Binary Media Relay'
+                        : sessionDescriptor?.shareLinkSource === 'meshcentral_share_link'
+                          ? 'MeshCentral Authenticated Share Link'
+                          : sessionDescriptor?.shareLinkSource === 'meshcentral_gotonode'
+                            ? 'MeshCentral Direct Node Relay'
+                            : 'Not Connected'}
                 </strong>
               </span>
               <span>

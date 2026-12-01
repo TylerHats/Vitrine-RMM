@@ -38,6 +38,11 @@ import {
   enforceWindowsDefenderPolicy
 } from '../services/tools/telemetryDeepScan.js';
 import {
+  getStoredOemUpdates,
+  scanOemDriverUpdates,
+  applyOemDriverUpdates
+} from '../services/tools/oemDrivers.js';
+import {
   listShadowItDetections,
   scanShadowItFromInventory,
   updateShadowItStatus,
@@ -53,6 +58,7 @@ import {
   createBackupStorageTarget,
   runEndpointResticBackup,
   listEndpointResticSnapshots,
+  browseEndpointResticSnapshotFiles,
   restoreEndpointResticSnapshot
 } from '../services/backup/endpointBackups.js';
 import {
@@ -1038,31 +1044,161 @@ export async function registerV3Routes(server: FastifyInstance) {
     return await enforceWindowsDefenderPolicy(dev, (request.body || {}) as Record<string, any>, getActorUsername(request));
   });
 
+  server.get('/api/devices/:id/oem-drivers/updates', async (request: any, reply: any) => {
+    const { id } = request.params as { id: string };
+    const dev = authorizeDeviceRequest(request, reply, id);
+    if (!dev) return reply;
+    return getStoredOemUpdates(dev);
+  });
+
+  server.post('/api/devices/:id/oem-drivers/scan', async (request: any, reply: any) => {
+    const { id } = request.params as { id: string };
+    const dev = authorizeDeviceRequest(request, reply, id);
+    if (!dev) return reply;
+    if (!isTechnicianOrAbove(request.auth?.user?.role)) return reply.code(403).send({ error: 'Technician role required' });
+    const b = (request.body || {}) as { autoInstallTool?: boolean };
+    return await scanOemDriverUpdates(dev, {
+      autoInstallTool: Boolean(b.autoInstallTool),
+      actorUsername: getActorUsername(request)
+    });
+  });
+
+  server.post('/api/devices/:id/oem-drivers/apply', async (request: any, reply: any) => {
+    const { id } = request.params as { id: string };
+    const dev = authorizeDeviceRequest(request, reply, id);
+    if (!dev) return reply;
+    if (!isTechnicianOrAbove(request.auth?.user?.role)) return reply.code(403).send({ error: 'Technician role required' });
+    const b = (request.body || {}) as {
+      updateIds?: string[];
+      includeBios?: boolean;
+      autoReboot?: boolean;
+      autoInstallTool?: boolean;
+    };
+    return await applyOemDriverUpdates(dev, {
+      updateIds: b.updateIds,
+      includeBios: Boolean(b.includeBios),
+      autoReboot: Boolean(b.autoReboot),
+      autoInstallTool: Boolean(b.autoInstallTool),
+      actorUsername: getActorUsername(request)
+    });
+  });
+
   server.post('/api/patches/third-party-auto', async (request: any, reply: any) => {
     const user = request.auth?.user;
     if (!isTechnicianOrAbove(user?.role)) return reply.code(403).send({ error: 'Technician role required' });
     const body = (request.body || {}) as { deviceId?: string };
-    const blacklistedNames = new Set(
-      (db.prepare('SELECT LOWER(name) as n FROM patch_blacklist').all() as Array<{ n: string }>).map((b) => b.n)
-    );
+
+    const kbRows = db
+      .prepare("SELECT LOWER(COALESCE(NULLIF(kb_or_pkg_id, ''), kb_id)) as pkg, LOWER(COALESCE(title, '')) as title, LOWER(COALESCE(platform, 'all')) as platform, tenant_id FROM kb_blacklist")
+      .all() as Array<{ pkg: string; title: string; platform: string; tenant_id: string | null }>;
+
     const devs = body.deviceId
       ? ([db.prepare("SELECT * FROM devices WHERE id = ? AND status = 'online'").get(body.deviceId)].filter(Boolean) as any[])
       : (db.prepare("SELECT * FROM devices WHERE status = 'online' AND COALESCE(lifecycle_state, 'active') = 'active' LIMIT 25").all() as any[]);
-    const results: Array<{ deviceId: string; hostname: string; ok: boolean; output: string }> = [];
+    const results: Array<{ deviceId: string; hostname: string; ok: boolean; skippedCount: number; output: string }> = [];
+    const matchedRuleTokens = new Set<string>();
+
     for (const d of devs) {
       if (!canUserAccessTenant(user, d.tenant_id)) continue;
-      const isWin = String(d.os_type || '').toLowerCase() === 'windows';
-      const isMac = String(d.os_type || '').toLowerCase() === 'macos';
-      const blArray = Array.from(blacklistedNames).map((s) => s.replace(/[^a-zA-Z0-9._-]/g, '')).filter(Boolean);
-      const cmd = isWin
-        ? `winget list --upgrade-available | Out-Null; $bl = @(${blArray.map((b) => `'${b}'`).join(',')}); winget upgrade --all --silent --accept-package-agreements --accept-source-agreements`
-        : isMac
-          ? 'brew upgrade'
-          : `DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get upgrade -y -qq 2>/dev/null || dnf upgrade -y -q`;
-      const exec = await executeOnDevice(d.id, cmd, { runAs: 'system', timeoutMs: 45000 });
-      results.push({ deviceId: d.id, hostname: d.hostname, ok: Boolean(exec.live && exec.exitCode === 0), output: exec.output.slice(0, 600) });
+      const osLower = String(d.os_type || '').toLowerCase();
+      const isWin = osLower === 'windows';
+      const isMac = osLower === 'macos';
+
+      const scopedTokens = new Set<string>();
+      for (const r of kbRows) {
+        if (r.tenant_id && r.tenant_id !== d.tenant_id) continue;
+        if (r.platform !== 'all' && r.platform !== osLower) continue;
+        for (const rawTok of [r.pkg, r.title]) {
+          const clean = String(rawTok || '').trim().replace(/[^a-z0-9._-]/gi, '').toLowerCase();
+          if (clean) {
+            scopedTokens.add(clean);
+            matchedRuleTokens.add(clean);
+          }
+        }
+      }
+      const blArray = Array.from(scopedTokens);
+
+      let cmd = '';
+      if (isWin) {
+        if (blArray.length === 0) {
+          cmd = 'winget upgrade --all --silent --accept-package-agreements --accept-source-agreements';
+        } else {
+          const psBl = blArray.map((b) => `'${b}'`).join(',');
+          cmd = `
+$bl = @(${psBl})
+$raw = @(winget list --upgrade-available --source winget --accept-source-agreements 2>$null)
+$upgraded = 0; $skipped = 0
+foreach ($line in $raw) {
+  if ($line -match '^(.+?)\\s{2,}([A-Za-z0-9][A-Za-z0-9._+-]{2,})\\s+\\S+\\s+\\S+') {
+    $pkgName = $Matches[1].Trim().ToLower()
+    $pkgId = $Matches[2].Trim()
+    $pkgIdLow = $pkgId.ToLower()
+    if ($pkgIdLow -eq 'id' -or $pkgIdLow -match '^-+$') { continue }
+    $blocked = $false
+    foreach ($b in $bl) {
+      if ($pkgIdLow -like "*$b*" -or $pkgName -like "*$b*") { $blocked = $true; break }
     }
-    return { success: true, processed: results.length, blacklistedExcluded: blacklistedNames.size, results };
+    if ($blocked) {
+      Write-Output "SKIP_BLACKLIST: $pkgId"
+      $skipped++
+    } else {
+      winget upgrade --id $pkgId --silent --accept-package-agreements --accept-source-agreements
+      $upgraded++
+    }
+  }
+}
+Write-Output "Winget summary: upgraded=$upgraded skipped_blacklisted=$skipped"
+`;
+        }
+      } else if (isMac) {
+        if (blArray.length === 0) {
+          cmd = 'brew upgrade';
+        } else {
+          const blRegex = blArray.map((b) => b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+          cmd = `
+OUTDATED=$(brew outdated --quiet 2>/dev/null || true)
+ALLOWED=$(printf '%s\\n' "$OUTDATED" | grep -Eiv '^(${blRegex})$' || true)
+if [ -n "$ALLOWED" ]; then
+  echo "$ALLOWED" | xargs brew upgrade
+else
+  echo "No non-blacklisted Homebrew upgrades pending."
+fi
+`;
+        }
+      } else {
+        const exclCsv = blArray.join(',');
+        if (blArray.length === 0) {
+          cmd = 'DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get upgrade -y -qq 2>/dev/null || dnf upgrade -y -q';
+        } else {
+          const blRegex = blArray.map((b) => b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+          cmd = `
+if command -v apt-get >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  PKGS=$(apt list --upgradable 2>/dev/null | awk -F/ 'NR>1 && $1!="" {print $1}' | grep -Eiv '(${blRegex})' | tr '\\n' ' ')
+  if [ -n "$PKGS" ]; then
+    DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y -qq $PKGS
+  else
+    echo "No non-blacklisted APT upgrades pending."
+  fi
+elif command -v dnf >/dev/null 2>&1; then
+  dnf upgrade -y -q --exclude='${exclCsv}'
+fi
+`;
+        }
+      }
+
+      const exec = await executeOnDevice(d.id, cmd, { runAs: 'system', timeoutMs: 45000 });
+      results.push({
+        deviceId: d.id,
+        hostname: d.hostname,
+        ok: Boolean(exec.live && exec.exitCode === 0),
+        skippedCount: blArray.length,
+        output: exec.output.slice(0, 600)
+      });
+    }
+
+    const totalBlacklisted = matchedRuleTokens.size > 0 ? matchedRuleTokens.size : kbRows.length;
+    return { success: true, processed: results.length, blacklistedExcluded: totalBlacklisted, results };
   });
 
   // Shadow IT (Opt-in module gated in api.ts central preHandler; zero usage/hours metering)
@@ -1237,18 +1373,32 @@ export async function registerV3Routes(server: FastifyInstance) {
     return await listEndpointResticSnapshots(dev, (request.query as any)?.targetId);
   });
 
+  server.get('/api/devices/:id/backup/snapshots/:snapshotId/files', async (request: any, reply: any) => {
+    const { id, snapshotId } = request.params as { id: string; snapshotId: string };
+    const dev = authorizeDeviceRequest(request, reply, id);
+    if (!dev) return reply;
+    const q = (request.query || {}) as { targetId?: string; pathPrefix?: string };
+    return await browseEndpointResticSnapshotFiles({
+      device: dev,
+      snapshotId,
+      targetId: q.targetId,
+      pathPrefix: q.pathPrefix
+    });
+  });
+
   server.post('/api/devices/:id/backup/restore', async (request: any, reply: any) => {
     const { id } = request.params as { id: string };
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
     if (!isTechnicianOrAbove(request.auth?.user?.role)) return reply.code(403).send({ error: 'Technician role required' });
-    const b = (request.body || {}) as { targetId?: string; snapshotId: string; restorePath: string };
+    const b = (request.body || {}) as { targetId?: string; snapshotId: string; restorePath: string; includePaths?: string[] };
     try {
       return await restoreEndpointResticSnapshot({
         device: dev,
         targetId: b.targetId,
         snapshotId: b.snapshotId,
-        restorePath: b.restorePath
+        restorePath: b.restorePath,
+        includePaths: b.includePaths
       });
     } catch (err: any) {
       return reply.code(400).send({ success: false, error: err?.message || 'Restore failed' });
@@ -1439,7 +1589,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!dev) return reply;
     if (!isTechnicianOrAbove(request.auth?.user?.role)) return reply.code(403).send({ error: 'Technician role required' });
     const b = (request.body || {}) as { action?: AmtPowerAction };
-    const validActions = new Set<AmtPowerAction>(['power_on', 'hard_off', 'graceful_off', 'hard_reset', 'power_cycle', 'boot_bios']);
+    const validActions = new Set<AmtPowerAction>(['power_on', 'hard_off', 'graceful_off', 'hard_reset', 'power_cycle', 'boot_bios', 'boot_sol']);
     const action = b.action && validActions.has(b.action) ? b.action : 'power_on';
 
     const res = await dispatchAmtPowerAction(dev.id, action);

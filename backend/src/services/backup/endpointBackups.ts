@@ -4,11 +4,13 @@ import { decryptVaultSecret, encryptVaultSecret } from '../vault/index.js';
 import { executeOnDevice } from '../meshcentral/index.js';
 import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGenerator.js';
 
+export type ResticTargetType = 'local' | 'smb' | 'nfs' | 's3' | 'rest';
+
 export interface BackupStorageTargetRecord {
   id: string;
   tenant_id: string | null;
   name: string;
-  target_type: 'local' | 'smb' | 'nfs' | 's3';
+  target_type: ResticTargetType;
   endpoint_or_path: string;
   bucket_or_share: string;
   username: string;
@@ -48,7 +50,7 @@ export function listBackupStorageTargets(allowedTenants: string[] | null, tenant
 export function createBackupStorageTarget(params: {
   tenantId?: string | null;
   name: string;
-  targetType: 'local' | 'smb' | 'nfs' | 's3';
+  targetType: ResticTargetType;
   endpointOrPath: string;
   bucketOrShare?: string;
   username?: string;
@@ -92,31 +94,116 @@ function buildResticRepoString(target: any): string {
     const cleanEp = ep.replace(/^https?:\/\//i, '');
     return `s3:https://${cleanEp}${bucket ? `/${bucket.replace(/^\/+/, '')}` : ''}`;
   }
+  if (target.target_type === 'rest') {
+    const hasHttp = /^http:\/\//i.test(ep);
+    const scheme = hasHttp ? 'http://' : 'https://';
+    const hostPath = ep.replace(/^rest:/i, '').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const user = String(target.username || '').trim();
+    const secret = target.secret_encrypted ? decryptVaultSecret(target.secret_encrypted) || '' : '';
+    const auth = user ? `${encodeURIComponent(user)}:${encodeURIComponent(secret)}@` : '';
+    const sub = bucket ? `/${bucket.replace(/^\/+/, '')}` : '';
+    return `rest:${scheme}${auth}${hostPath}${sub}`;
+  }
   return ep;
 }
 
-function buildResticEnvPreamblePosix(target: any): string {
-  const repo = buildResticRepoString(target);
-  const resticPw = decryptVaultSecret(target.restic_password_encrypted) || '';
-  const secret = decryptVaultSecret(target.secret_encrypted) || '';
-  const user = String(target.username || '');
-  let env = `export RESTIC_REPOSITORY=${quoteBashLiteral(repo)}\nexport RESTIC_PASSWORD=${quoteBashLiteral(resticPw)}\n`;
-  if (target.target_type === 's3' && user && secret) {
-    env += `export AWS_ACCESS_KEY_ID=${quoteBashLiteral(user)}\nexport AWS_SECRET_ACCESS_KEY=${quoteBashLiteral(secret)}\n`;
-  }
-  return env;
+function normalizeSmbShareForWindows(ep: string, sub: string): string {
+  const slashNorm = ep.replace(/\//g, '\\').replace(/\\+$/, '');
+  const subNorm = sub.replace(/\//g, '\\').replace(/^\\+/, '');
+  return subNorm ? `${slashNorm}\\${subNorm}` : slashNorm;
 }
 
-function buildResticEnvPreambleWindows(target: any): string {
+function wrapWithTargetMountWindows(target: any, innerCmd: string): string {
   const repo = buildResticRepoString(target);
   const resticPw = decryptVaultSecret(target.restic_password_encrypted) || '';
-  const secret = decryptVaultSecret(target.secret_encrypted) || '';
-  const user = String(target.username || '');
+  const secret = target.secret_encrypted ? decryptVaultSecret(target.secret_encrypted) || '' : '';
+  const user = String(target.username || '').trim();
+
   let env = `$env:RESTIC_REPOSITORY = ${quotePowerShellLiteral(repo)}\n$env:RESTIC_PASSWORD = ${quotePowerShellLiteral(resticPw)}\n`;
   if (target.target_type === 's3' && user && secret) {
     env += `$env:AWS_ACCESS_KEY_ID = ${quotePowerShellLiteral(user)}\n$env:AWS_SECRET_ACCESS_KEY = ${quotePowerShellLiteral(secret)}\n`;
   }
-  return env;
+
+  if (target.target_type === 'smb' && repo.startsWith('\\\\')) {
+    const sub = String(target.bucket_or_share || '').trim();
+    const fullRepo = normalizeSmbShareForWindows(repo, sub);
+    const shareParts = fullRepo.replace(/^\\\\/, '').split('\\').filter(Boolean);
+    const rootShare = shareParts.length >= 2 ? `\\\\${shareParts[0]}\\${shareParts[1]}` : fullRepo;
+    env = `$env:RESTIC_REPOSITORY = ${quotePowerShellLiteral(fullRepo)}\n$env:RESTIC_PASSWORD = ${quotePowerShellLiteral(resticPw)}\n`;
+    if (user && secret) {
+      return `
+${env}
+$smbRoot = ${quotePowerShellLiteral(rootShare)}
+net use $smbRoot ${quotePowerShellLiteral(secret)} /user:${quotePowerShellLiteral(user)} /persistent:no 2>&1 | Out-Null
+try {
+${innerCmd}
+} finally {
+  net use $smbRoot /delete /y 2>$null | Out-Null
+}
+`;
+    }
+  }
+
+  return `${env}\n${innerCmd}`;
+}
+
+function wrapWithTargetMountPosix(target: any, innerCmd: string): string {
+  const repo = buildResticRepoString(target);
+  const resticPw = decryptVaultSecret(target.restic_password_encrypted) || '';
+  const secret = target.secret_encrypted ? decryptVaultSecret(target.secret_encrypted) || '' : '';
+  const user = String(target.username || '').trim();
+  const sub = String(target.bucket_or_share || '').trim().replace(/^\/+/, '');
+
+  let env = `export RESTIC_REPOSITORY=${quoteBashLiteral(repo)}\nexport RESTIC_PASSWORD=${quoteBashLiteral(resticPw)}\n`;
+  if (target.target_type === 's3' && user && secret) {
+    env += `export AWS_ACCESS_KEY_ID=${quoteBashLiteral(user)}\nexport AWS_SECRET_ACCESS_KEY=${quoteBashLiteral(secret)}\n`;
+  }
+
+  if (target.target_type === 'smb' && (repo.startsWith('//') || repo.startsWith('\\\\'))) {
+    const unc = repo.replace(/\\/g, '/').replace(/\/+$/, '');
+    return `
+export RESTIC_PASSWORD=${quoteBashLiteral(resticPw)}
+VMNT="/tmp/vitrine-restic-mnt-$$"
+VCRED="/tmp/vitrine-restic-cred-$$"
+cleanup_vmnt() {
+  umount "$VMNT" 2>/dev/null || true
+  rmdir "$VMNT" 2>/dev/null || true
+  rm -f "$VCRED" 2>/dev/null || true
+}
+trap cleanup_vmnt EXIT
+mkdir -p "$VMNT"
+${user && secret
+    ? `umask 077; printf "username=%s\npassword=%s\n" ${quoteBashLiteral(user)} ${quoteBashLiteral(secret)} > "$VCRED"; chmod 600 "$VCRED"`
+    : ''}
+if [ "$(uname -s)" = "Darwin" ]; then
+  ${user && secret
+      ? `mount_smbfs "//$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1])+":"+urllib.parse.quote(sys.argv[2]))' ${quoteBashLiteral(user)} ${quoteBashLiteral(secret)})@${unc.replace(/^\/\//, '')}" "$VMNT"`
+      : `mount_smbfs "//guest@${unc.replace(/^\/\//, '')}" "$VMNT"`}
+else
+  mount -t cifs ${quoteBashLiteral(unc)} "$VMNT" -o ${user && secret ? 'credentials="$VCRED",iocharset=utf8' : 'guest,iocharset=utf8'}
+fi
+export RESTIC_REPOSITORY="$VMNT${sub ? `/${sub}` : ''}"
+${innerCmd}
+`;
+  }
+
+  if (target.target_type === 'nfs' && repo.includes(':')) {
+    return `
+export RESTIC_PASSWORD=${quoteBashLiteral(resticPw)}
+VMNT="/tmp/vitrine-restic-nfs-$$"
+cleanup_vnfs() {
+  umount "$VMNT" 2>/dev/null || true
+  rmdir "$VMNT" 2>/dev/null || true
+}
+trap cleanup_vnfs EXIT
+mkdir -p "$VMNT"
+mount -t nfs ${quoteBashLiteral(repo)} "$VMNT"
+export RESTIC_REPOSITORY="$VMNT${sub ? `/${sub}` : ''}"
+${innerCmd}
+`;
+  }
+
+  return `${env}\n${innerCmd}`;
 }
 
 export async function runEndpointResticBackup(params: {
@@ -132,7 +219,7 @@ export async function runEndpointResticBackup(params: {
     (params.targetId ? targets.find((t) => t.id === params.targetId) : targets.find((t) => !t.tenant_id || t.tenant_id === dev.tenant_id)) ||
     null;
   if (!target) {
-    throw new Error('No Restic backup storage target configured. Add a Local/SMB/NFS/S3 target first.');
+    throw new Error('No Restic backup storage target configured. Add a Local/SMB/NFS/S3/REST target first.');
   }
 
   const isWin = String(dev.os_type || '').toLowerCase() === 'windows';
@@ -146,9 +233,7 @@ export async function runEndpointResticBackup(params: {
     VALUES (?, ?, ?, 'restic', 'Running', ?, CURRENT_TIMESTAMP, ?)
   `).run(jobId, dev.id, target.id, `Restic snapshot -> ${target.name} (${includeList.join(', ')})`, dev.hostname);
 
-  const cmd = isWin
-    ? `
-${buildResticEnvPreambleWindows(target)}
+  const innerWin = `
 $binDir = "$env:ProgramData\\VitrineRMM\\bin"
 $resticExe = (Get-Command restic -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
 if (-not $resticExe -and (Test-Path "$binDir\\restic.exe")) { $resticExe = "$binDir\\restic.exe" }
@@ -169,10 +254,10 @@ if ($exit -eq 0) {
 }
 Write-Output $out
 exit $exit
-`
-    : `
+`;
+
+  const innerPosix = `
 set -e
-${buildResticEnvPreamblePosix(target)}
 if ! command -v restic >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq restic
   elif command -v dnf >/dev/null 2>&1; then dnf install -y -q restic
@@ -183,6 +268,8 @@ restic snapshots --json >/dev/null 2>&1 || restic init
 restic backup ${includeList.map((p) => quoteBashLiteral(p)).join(' ')} ${excludeList.map((e) => `--exclude=${quoteBashLiteral(e)}`).join(' ')} --json
 restic forget --keep-daily ${Number(target.retention_daily || 7)} --keep-weekly ${Number(target.retention_weekly || 4)} --prune >/dev/null 2>&1 || true
 `;
+
+  const cmd = isWin ? wrapWithTargetMountWindows(target, innerWin) : wrapWithTargetMountPosix(target, innerPosix);
 
   const execRes = await executeOnDevice(dev.id, cmd, { runAs: 'system', timeoutMs: 60000 });
   const ok = Boolean(execRes.live && execRes.exitCode === 0);
@@ -209,9 +296,9 @@ export async function listEndpointResticSnapshots(device: any, targetId?: string
 
   const isWin = String(device.os_type || '').toLowerCase() === 'windows';
   const cmd = isWin
-    ? `${buildResticEnvPreambleWindows(target)}\nrestic snapshots --json`
-    : `${buildResticEnvPreamblePosix(target)}\nrestic snapshots --json`;
-  const res = await executeOnDevice(device.id, cmd, { runAs: 'system', timeoutMs: 20000 });
+    ? wrapWithTargetMountWindows(target, 'restic snapshots --json')
+    : wrapWithTargetMountPosix(target, 'restic snapshots --json');
+  const res = await executeOnDevice(device.id, cmd, { runAs: 'system', timeoutMs: 25000 });
   let snapshots: any[] = [];
   if (res.live && res.output) {
     try {
@@ -226,11 +313,63 @@ export async function listEndpointResticSnapshots(device: any, targetId?: string
   };
 }
 
+export async function browseEndpointResticSnapshotFiles(params: {
+  device: any;
+  snapshotId: string;
+  targetId?: string;
+  pathPrefix?: string;
+}) {
+  const targets = db.prepare('SELECT * FROM backup_storage_targets').all() as any[];
+  const target =
+    (params.targetId ? targets.find((t) => t.id === params.targetId) : targets.find((t) => !t.tenant_id || t.tenant_id === params.device.tenant_id)) ||
+    null;
+  if (!target) {
+    return { success: false, files: [], error: 'No backup target configured' };
+  }
+
+  const snap = String(params.snapshotId || 'latest').replace(/[^a-zA-Z0-9_-]/g, '') || 'latest';
+  const prefix = String(params.pathPrefix || '').trim();
+  const isWin = String(params.device.os_type || '').toLowerCase() === 'windows';
+  const inner = isWin
+    ? `restic ls ${snap} ${prefix ? quotePowerShellLiteral(prefix) : ''} --json | Select-Object -First 500`
+    : `restic ls ${snap} ${prefix ? quoteBashLiteral(prefix) : ''} --json | head -n 500`;
+  const cmd = isWin ? wrapWithTargetMountWindows(target, inner) : wrapWithTargetMountPosix(target, inner);
+
+  const res = await executeOnDevice(params.device.id, cmd, { runAs: 'system', timeoutMs: 25000 });
+  const files: Array<{ path: string; name: string; type: string; size?: number; mtime?: string }> = [];
+  if (res.live && res.output) {
+    for (const line of res.output.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) continue;
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj.message_type === 'node' || obj.struct_type === 'node' || obj.path) {
+          if (obj.path) {
+            files.push({
+              path: String(obj.path),
+              name: String(obj.name || obj.path.split(/[\\/]/).pop() || obj.path),
+              type: String(obj.type || 'file'),
+              size: typeof obj.size === 'number' ? obj.size : undefined,
+              mtime: obj.mtime ? String(obj.mtime) : undefined
+            });
+          }
+        }
+      } catch {}
+    }
+  }
+  return {
+    success: Boolean(res.live),
+    files: files.slice(0, 500),
+    error: res.live ? undefined : 'Endpoint offline or unable to list snapshot contents'
+  };
+}
+
 export async function restoreEndpointResticSnapshot(params: {
   device: any;
   targetId?: string;
   snapshotId: string;
   restorePath: string;
+  includePaths?: string[];
 }) {
   const targets = db.prepare('SELECT * FROM backup_storage_targets').all() as any[];
   const target =
@@ -241,10 +380,18 @@ export async function restoreEndpointResticSnapshot(params: {
   const rPath = String(params.restorePath || '').trim();
   if (!rPath) throw new Error('Target restore directory path is required.');
 
+  const includes = Array.isArray(params.includePaths)
+    ? params.includePaths.map((p) => String(p).trim()).filter(Boolean).slice(0, 50)
+    : [];
+
   const isWin = String(params.device.os_type || '').toLowerCase() === 'windows';
-  const cmd = isWin
-    ? `${buildResticEnvPreambleWindows(target)}\nNew-Item -ItemType Directory -Force -Path ${quotePowerShellLiteral(rPath)} | Out-Null\nrestic restore ${snap} --target ${quotePowerShellLiteral(rPath)}`
-    : `${buildResticEnvPreamblePosix(target)}\nmkdir -p ${quoteBashLiteral(rPath)}\nrestic restore ${snap} --target ${quoteBashLiteral(rPath)}`;
+  const includeWinFlags = includes.map((p) => `--include ${quotePowerShellLiteral(p)}`).join(' ');
+  const includePosixFlags = includes.map((p) => `--include ${quoteBashLiteral(p)}`).join(' ');
+
+  const innerWin = `New-Item -ItemType Directory -Force -Path ${quotePowerShellLiteral(rPath)} | Out-Null\nrestic restore ${snap} --target ${quotePowerShellLiteral(rPath)} ${includeWinFlags}`;
+  const innerPosix = `mkdir -p ${quoteBashLiteral(rPath)}\nrestic restore ${snap} --target ${quoteBashLiteral(rPath)} ${includePosixFlags}`;
+
+  const cmd = isWin ? wrapWithTargetMountWindows(target, innerWin) : wrapWithTargetMountPosix(target, innerPosix);
   const res = await executeOnDevice(params.device.id, cmd, { runAs: 'system', timeoutMs: 60000 });
   return {
     success: Boolean(res.live && res.exitCode === 0),

@@ -6,10 +6,19 @@
 #include <atomic>
 #include <chrono>
 #include <dirent.h>
+#include <fcntl.h>
 #include <mutex>
+#include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <thread>
+
+#ifdef __APPLE__
+#include <ApplicationServices/ApplicationServices.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <mach-o/dyld.h>
+#include <util.h>
+#endif
 
 namespace vitrine_posix {
 
@@ -136,6 +145,17 @@ class PosixMediaManager {
     if (mtype == "set_quality") {
       quality = static_cast<int>(std::max<int64_t>(30, std::min<int64_t>(90, msg.getInt("quality", quality))));
       targetFps = static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(15, msg.getInt("fps", targetFps))));
+      return;
+    }
+    if (mtype == "media_clipboard") {
+      std::string txt = msg.getStr("text");
+      if (!txt.empty()) {
+        InboundEv ev;
+        ev.kind = "clipboard";
+        ev.text = std::move(txt);
+        std::lock_guard<std::mutex> lk(queueMtx);
+        if (inputEvents.size() < 256) inputEvents.push_back(std::move(ev));
+      }
       return;
     }
     if (mtype == "media_input") {
@@ -288,6 +308,293 @@ class PosixMediaManager {
     wsPtr->sendBinary(pkt.data(), pkt.size());
   }
 
+  void sendJpegPkt(const std::string& sid, const uint8_t* jpegData, size_t jpegLen, int w, int h) {
+    if (!wsPtr || !wsPtr->connected || !jpegData || jpegLen == 0) return;
+    uint8_t sidLen = static_cast<uint8_t>(std::min<size_t>(200, sid.size()));
+    std::vector<uint8_t> pkt;
+    pkt.reserve(9 + sidLen + jpegLen);
+    pkt.push_back('V'); pkt.push_back('M'); pkt.push_back('F'); pkt.push_back('1');
+    pkt.push_back(sidLen);
+    pkt.insert(pkt.end(), sid.data(), sid.data() + sidLen);
+    pkt.push_back(static_cast<uint8_t>((w >> 8) & 0xFF));
+    pkt.push_back(static_cast<uint8_t>(w & 0xFF));
+    pkt.push_back(static_cast<uint8_t>((h >> 8) & 0xFF));
+    pkt.push_back(static_cast<uint8_t>(h & 0xFF));
+    pkt.insert(pkt.end(), jpegData, jpegData + jpegLen);
+    wsPtr->sendBinary(pkt.data(), pkt.size());
+  }
+
+#ifdef __APPLE__
+  static bool parseJpegSofDimensions(const uint8_t* data, size_t len, int& outW, int& outH) {
+    size_t i = 2;
+    if (len < 12 || data[0] != 0xFF || data[1] != 0xD8) return false;
+    while (i + 9 < len) {
+      if (data[i] != 0xFF) { i++; continue; }
+      uint8_t marker = data[i + 1];
+      if (marker == 0xD9 || marker == 0xDA) break;
+      if (marker == 0x00 || (marker >= 0xD0 && marker <= 0xD8)) { i += 2; continue; }
+      if (i + 4 > len) break;
+      uint16_t segLen = static_cast<uint16_t>((data[i + 2] << 8) | data[i + 3]);
+      if (segLen < 2 || i + 2 + segLen > len) break;
+      if ((marker == 0xC0 || marker == 0xC1 || marker == 0xC2) && i + 9 < len) {
+        outH = (data[i + 5] << 8) | data[i + 6];
+        outW = (data[i + 7] << 8) | data[i + 8];
+        return outW > 0 && outH > 0;
+      }
+      i += 2 + segLen;
+    }
+    return false;
+  }
+
+  static std::string findMacHelperBinary() {
+    char exeBuf[PATH_MAX] = {0};
+    uint32_t sz = sizeof(exeBuf);
+    if (_NSGetExecutablePath(exeBuf, &sz) == 0) {
+      char real[PATH_MAX] = {0};
+      if (::realpath(exeBuf, real)) {
+        std::string dir(real);
+        size_t sl = dir.rfind('/');
+        if (sl != std::string::npos) {
+          std::string cand = dir.substr(0, sl) + "/VitrineHelper";
+          if (fileExists(cand)) return cand;
+        }
+      }
+    }
+    if (fileExists("/Library/Application Support/vitrineagent/VitrineHelper")) {
+      return "/Library/Application Support/vitrineagent/VitrineHelper";
+    }
+    return "";
+  }
+
+  static bool mapDomKeyToMacKeyCode(const std::string& key, CGKeyCode& outCode) {
+    if (key == "Enter") { outCode = 0x24; return true; }
+    if (key == "Tab") { outCode = 0x30; return true; }
+    if (key == " ") { outCode = 0x31; return true; }
+    if (key == "Backspace") { outCode = 0x33; return true; }
+    if (key == "Escape") { outCode = 0x35; return true; }
+    if (key == "Delete") { outCode = 0x75; return true; }
+    if (key == "Home") { outCode = 0x73; return true; }
+    if (key == "End") { outCode = 0x77; return true; }
+    if (key == "PageUp") { outCode = 0x74; return true; }
+    if (key == "PageDown") { outCode = 0x79; return true; }
+    if (key == "ArrowLeft") { outCode = 0x7B; return true; }
+    if (key == "ArrowRight") { outCode = 0x7C; return true; }
+    if (key == "ArrowDown") { outCode = 0x7D; return true; }
+    if (key == "ArrowUp") { outCode = 0x7E; return true; }
+    if (key == "Shift") { outCode = 0x38; return true; }
+    if (key == "Control") { outCode = 0x3B; return true; }
+    if (key == "Alt") { outCode = 0x3A; return true; }
+    if (key == "Meta") { outCode = 0x37; return true; }
+    if (key == "F1") { outCode = 0x7A; return true; }
+    if (key == "F2") { outCode = 0x78; return true; }
+    if (key == "F3") { outCode = 0x63; return true; }
+    if (key == "F4") { outCode = 0x76; return true; }
+    if (key == "F5") { outCode = 0x60; return true; }
+    if (key == "F6") { outCode = 0x61; return true; }
+    if (key == "F7") { outCode = 0x62; return true; }
+    if (key == "F8") { outCode = 0x64; return true; }
+    if (key == "F9") { outCode = 0x65; return true; }
+    if (key == "F10") { outCode = 0x6D; return true; }
+    if (key == "F11") { outCode = 0x67; return true; }
+    if (key == "F12") { outCode = 0x6F; return true; }
+    if (key.size() == 1) {
+      char c = static_cast<char>(std::tolower(static_cast<unsigned char>(key[0])));
+      switch (c) {
+        case 'a': outCode = 0x00; return true; case 's': outCode = 0x01; return true;
+        case 'd': outCode = 0x02; return true; case 'f': outCode = 0x03; return true;
+        case 'h': outCode = 0x04; return true; case 'g': outCode = 0x05; return true;
+        case 'z': outCode = 0x06; return true; case 'x': outCode = 0x07; return true;
+        case 'c': outCode = 0x08; return true; case 'v': outCode = 0x09; return true;
+        case 'b': outCode = 0x0B; return true; case 'q': outCode = 0x0C; return true;
+        case 'w': outCode = 0x0D; return true; case 'e': outCode = 0x0E; return true;
+        case 'r': outCode = 0x0F; return true; case 'y': outCode = 0x10; return true;
+        case 't': outCode = 0x11; return true; case '1': outCode = 0x12; return true;
+        case '2': outCode = 0x13; return true; case '3': outCode = 0x14; return true;
+        case '4': outCode = 0x15; return true; case '6': outCode = 0x16; return true;
+        case '5': outCode = 0x17; return true; case '9': outCode = 0x19; return true;
+        case '7': outCode = 0x1A; return true; case '8': outCode = 0x1C; return true;
+        case '0': outCode = 0x1D; return true; case 'o': outCode = 0x1F; return true;
+        case 'u': outCode = 0x20; return true; case 'i': outCode = 0x22; return true;
+        case 'p': outCode = 0x23; return true; case 'l': outCode = 0x25; return true;
+        case 'j': outCode = 0x26; return true; case 'k': outCode = 0x28; return true;
+        case 'n': outCode = 0x2D; return true; case 'm': outCode = 0x2E; return true;
+        default: break;
+      }
+    }
+    return false;
+  }
+
+  static void injectMacOsInput(const InboundEv& ev, int fbW, int fbH) {
+    if (ev.kind == "clipboard" && !ev.text.empty()) {
+      FILE* p = ::popen("/usr/bin/pbcopy", "w");
+      if (p) {
+        ::fwrite(ev.text.data(), 1, ev.text.size(), p);
+        ::pclose(p);
+      }
+      return;
+    }
+
+    CGDirectDisplayID mainDisp = CGMainDisplayID();
+    double dispW = static_cast<double>(std::max<size_t>(1, CGDisplayPixelsWide(mainDisp)));
+    double dispH = static_cast<double>(std::max<size_t>(1, CGDisplayPixelsHigh(mainDisp)));
+    double px = (static_cast<double>(ev.x) * dispW) / static_cast<double>(std::max(1, fbW));
+    double py = (static_cast<double>(ev.y) * dispH) / static_cast<double>(std::max(1, fbH));
+    px = std::max(0.0, std::min(dispW - 1.0, px));
+    py = std::max(0.0, std::min(dispH - 1.0, py));
+    CGPoint pt = CGPointMake(px, py);
+
+    if (ev.kind == "mouse_move") {
+      if (CGEventRef cev = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, pt, kCGMouseButtonLeft)) {
+        CGEventPost(kCGHIDEventTap, cev);
+        CFRelease(cev);
+      }
+    } else if (ev.kind == "mouse_down" || ev.kind == "mouse_up") {
+      bool down = (ev.kind == "mouse_down");
+      CGMouseButton btn = kCGMouseButtonLeft;
+      CGEventType et = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+      if (ev.button == "right") {
+        btn = kCGMouseButtonRight;
+        et = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+      } else if (ev.button == "middle") {
+        btn = kCGMouseButtonCenter;
+        et = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+      }
+      if (CGEventRef cev = CGEventCreateMouseEvent(nullptr, et, pt, btn)) {
+        CGEventPost(kCGHIDEventTap, cev);
+        CFRelease(cev);
+      }
+    } else if (ev.kind == "mouse_wheel") {
+      int32_t delta = (ev.deltaY < 0) ? 4 : -4;
+      if (CGEventRef cev = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 1, delta)) {
+        CGEventPost(kCGHIDEventTap, cev);
+        CFRelease(cev);
+      }
+    } else if (ev.kind == "key_down" || ev.kind == "key_up") {
+      bool down = (ev.kind == "key_down");
+      CGKeyCode kc = 0;
+      if (mapDomKeyToMacKeyCode(ev.key, kc)) {
+        if (CGEventRef kev = CGEventCreateKeyboardEvent(nullptr, kc, down)) {
+          CGEventPost(kCGHIDEventTap, kev);
+          CFRelease(kev);
+        }
+      } else if (ev.key.size() == 1 && static_cast<unsigned char>(ev.key[0]) >= 0x20) {
+        UniChar ch = static_cast<UniChar>(static_cast<unsigned char>(ev.key[0]));
+        if (CGEventRef kev = CGEventCreateKeyboardEvent(nullptr, 0, down)) {
+          CGEventKeyboardSetUnicodeString(kev, 1, &ch);
+          CGEventPost(kCGHIDEventTap, kev);
+          CFRelease(kev);
+        }
+      }
+    }
+  }
+
+  static void renderMacGhostConsole(const std::vector<std::string>& lines, int w, int h, std::vector<uint8_t>& rgbBuf) {
+    // Minimal 5x7 ASCII glyph rows (packed 5 bits per row across 7 rows for ASCII 32..126 fallback)
+    static const uint8_t kHexDigits[16][7] = {
+      {14,17,19,21,25,17,14},{4,12,4,4,4,4,14},{14,17,1,6,8,16,31},{30,1,1,14,1,1,30},
+      {2,6,10,18,31,2,2},{31,16,30,1,1,17,14},{14,16,30,17,17,17,14},{31,1,2,4,8,8,8},
+      {14,17,17,14,17,17,14},{14,17,17,15,1,1,14},{4,10,17,31,17,17,17},{30,17,17,30,17,17,30},
+      {14,17,16,16,16,17,14},{28,18,17,17,17,18,28},{31,16,16,28,16,16,31},{31,16,16,28,16,16,16}
+    };
+    auto getGlyphRow = [](unsigned char ch, int r) -> uint8_t {
+      if (ch == ' ') return 0;
+      if (ch >= '0' && ch <= '9') return kHexDigits[ch - '0'][r];
+      if (ch >= 'a' && ch <= 'z') ch = static_cast<unsigned char>(ch - 32);
+      switch (ch) {
+        case 'A': return kHexDigits[10][r]; case 'B': return kHexDigits[11][r];
+        case 'C': return kHexDigits[12][r]; case 'D': return kHexDigits[13][r];
+        case 'E': return kHexDigits[14][r]; case 'F': return kHexDigits[15][r];
+        case 'G': { static const uint8_t g[7] = {14,16,16,23,17,17,15}; return g[r]; }
+        case 'H': { static const uint8_t g[7] = {17,17,17,31,17,17,17}; return g[r]; }
+        case 'I': { static const uint8_t g[7] = {14,4,4,4,4,4,14}; return g[r]; }
+        case 'J': { static const uint8_t g[7] = {7,2,2,2,18,18,12}; return g[r]; }
+        case 'K': { static const uint8_t g[7] = {17,18,20,24,20,18,17}; return g[r]; }
+        case 'L': { static const uint8_t g[7] = {16,16,16,16,16,16,31}; return g[r]; }
+        case 'M': { static const uint8_t g[7] = {17,27,21,21,17,17,17}; return g[r]; }
+        case 'N': { static const uint8_t g[7] = {17,25,21,19,17,17,17}; return g[r]; }
+        case 'O': { static const uint8_t g[7] = {14,17,17,17,17,17,14}; return g[r]; }
+        case 'P': { static const uint8_t g[7] = {30,17,17,30,16,16,16}; return g[r]; }
+        case 'Q': { static const uint8_t g[7] = {14,17,17,17,21,18,13}; return g[r]; }
+        case 'R': { static const uint8_t g[7] = {30,17,17,30,20,18,17}; return g[r]; }
+        case 'S': { static const uint8_t g[7] = {15,16,16,14,1,1,30}; return g[r]; }
+        case 'T': { static const uint8_t g[7] = {31,4,4,4,4,4,4}; return g[r]; }
+        case 'U': { static const uint8_t g[7] = {17,17,17,17,17,17,14}; return g[r]; }
+        case 'V': { static const uint8_t g[7] = {17,17,17,17,17,10,4}; return g[r]; }
+        case 'W': { static const uint8_t g[7] = {17,17,17,21,21,27,17}; return g[r]; }
+        case 'X': { static const uint8_t g[7] = {17,17,10,4,10,17,17}; return g[r]; }
+        case 'Y': { static const uint8_t g[7] = {17,17,10,4,4,4,4}; return g[r]; }
+        case 'Z': { static const uint8_t g[7] = {31,1,2,4,8,16,31}; return g[r]; }
+        case '.': return r == 6 ? 4 : 0;
+        case ',': return r == 5 ? 4 : (r == 6 ? 8 : 0);
+        case ':': return (r == 2 || r == 5) ? 4 : 0;
+        case ';': return r == 2 ? 4 : (r == 5 ? 4 : (r == 6 ? 8 : 0));
+        case '-': return r == 3 ? 31 : 0;
+        case '_': return r == 6 ? 31 : 0;
+        case '+': return r == 3 ? 14 : (r == 2 || r == 4 ? 4 : 0);
+        case '=': return (r == 2 || r == 4) ? 31 : 0;
+        case '/': return (r < 7) ? static_cast<uint8_t>(1 << (r / 2 + 1)) : 0;
+        case '>': return r == 3 ? 4 : ((r == 2 || r == 4) ? 8 : ((r == 1 || r == 5) ? 16 : 0));
+        case '$': return (r == 0 || r == 3 || r == 6) ? 14 : 4;
+        case '[': return (r == 0 || r == 6) ? 12 : 8;
+        case ']': return (r == 0 || r == 6) ? 12 : 4;
+        case '(': return (r == 0 || r == 6) ? 6 : 8;
+        case ')': return (r == 0 || r == 6) ? 12 : 2;
+        default: return (r == 0 || r == 6) ? 14 : 10;
+      }
+    };
+
+    rgbBuf.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
+    // Fill dark slate terminal background + top header strip
+    for (int y = 0; y < h; ++y) {
+      bool hdr = (y < 28);
+      for (int x = 0; x < w; ++x) {
+        size_t o = (static_cast<size_t>(y) * w + x) * 4u;
+        rgbBuf[o + 0] = hdr ? 38 : 20;  // B
+        rgbBuf[o + 1] = hdr ? 23 : 12;  // G
+        rgbBuf[o + 2] = hdr ? 15 : 8;   // R
+        rgbBuf[o + 3] = 255;
+      }
+    }
+
+    auto drawLine = [&](const std::string& s, int startX, int startY, int scale, uint8_t r, uint8_t g, uint8_t b) {
+      int cx = startX;
+      for (unsigned char ch : s) {
+        if (cx + 6 * scale >= w - 8) break;
+        for (int row = 0; row < 7; ++row) {
+          uint8_t bits = getGlyphRow(ch, row);
+          for (int col = 0; col < 5; ++col) {
+            if ((bits >> (4 - col)) & 1) {
+              for (int sy = 0; sy < scale; ++sy) {
+                for (int sx = 0; sx < scale; ++sx) {
+                  int px = cx + col * scale + sx;
+                  int py = startY + row * scale + sy;
+                  if (px >= 0 && px < w && py >= 0 && py < h) {
+                    size_t o = (static_cast<size_t>(py) * w + px) * 4u;
+                    rgbBuf[o + 0] = b;
+                    rgbBuf[o + 1] = g;
+                    rgbBuf[o + 2] = r;
+                    rgbBuf[o + 3] = 255;
+                  }
+                }
+              }
+            }
+          }
+        }
+        cx += 6 * scale;
+      }
+    };
+
+    drawLine("VITRINE MACOS GHOST BACKSTAGE SESSION (USER UNDISTURBED)", 12, 8, 2, 56, 189, 248);
+    int maxVisible = (h - 44) / 18;
+    int startIdx = lines.size() > static_cast<size_t>(maxVisible) ? static_cast<int>(lines.size() - maxVisible) : 0;
+    int cy = 38;
+    for (int i = startIdx; i < static_cast<int>(lines.size()); ++i) {
+      drawLine(lines[static_cast<size_t>(i)], 12, cy, 2, 226, 232, 240);
+      cy += 18;
+    }
+  }
+#endif
+
 #ifndef __APPLE__
   static bool hasProcNamed(const std::string& targetName) {
     DIR* proc = ::opendir("/proc");
@@ -414,35 +721,230 @@ class PosixMediaManager {
 
 #ifdef __APPLE__
     if (isGhost) {
-      sendStatus(sid, "active", "macOS Ghost Backstage session active via PTY/Shell multiplexer (zero user interruption)");
-    } else {
-      sendStatus(sid, "active", "macOS interactive screen stream via screencapture");
-    }
-    while (!stopReq && wsPtr && wsPtr->connected) {
-      if (!isGhost) {
-        std::string tmpJpg = "/tmp/vitrine-cap-" + sanitizeId(sid, "s", 24) + ".jpg";
-        std::string cmd = "screencapture -x -t jpg -C " + tmpJpg + " >/dev/null 2>&1";
-        if (std::system(cmd.c_str()) == 0 && fileExists(tmpJpg)) {
-          std::ifstream ifs(tmpJpg, std::ios::binary);
-          if (ifs) {
-            std::vector<uint8_t> jpeg((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            ::unlink(tmpJpg.c_str());
-            if (!jpeg.empty()) {
-              uint8_t sidLen = static_cast<uint8_t>(std::min<size_t>(200, sid.size()));
-              std::vector<uint8_t> pkt;
-              pkt.reserve(9 + sidLen + jpeg.size());
-              pkt.push_back('V'); pkt.push_back('M'); pkt.push_back('F'); pkt.push_back('1');
-              pkt.push_back(sidLen);
-              pkt.insert(pkt.end(), sid.data(), sid.data() + sidLen);
-              pkt.push_back(0x05); pkt.push_back(0x00); // 1280 hint
-              pkt.push_back(0x02); pkt.push_back(0xD0); // 720 hint
-              pkt.insert(pkt.end(), jpeg.begin(), jpeg.end());
-              wsPtr->sendBinary(pkt.data(), pkt.size());
+      int masterFd = -1;
+      pid_t ptyPid = ::forkpty(&masterFd, nullptr, nullptr, nullptr);
+      if (ptyPid == 0) {
+        ::setenv("TERM", "xterm-256color", 1);
+        const char* sh = ::access("/bin/zsh", X_OK) == 0 ? "/bin/zsh" : "/bin/sh";
+        ::execl(sh, sh, "-i", nullptr);
+        ::_exit(127);
+      }
+      if (masterFd >= 0) {
+        ::fcntl(masterFd, F_SETFL, O_NONBLOCK);
+      }
+
+      std::vector<std::string> scrollback = {
+        "macOS Ghost Backstage Pty Session Active",
+        "Type commands or click Quick Launch to run tools silently."
+      };
+      std::string curLine;
+      const int gw = 960, gh = 540;
+      std::vector<uint8_t> rgbBuf;
+      sendStatus(sid, "active", "macOS Ghost Backstage PTY visual canvas active (zero user interruption)");
+
+      while (!stopReq && wsPtr && wsPtr->connected) {
+        bool dirty = false;
+        std::vector<std::string> cmds;
+        std::vector<InboundEv> evs;
+        {
+          std::lock_guard<std::mutex> lk(queueMtx);
+          cmds.swap(pendingLaunches);
+          pendingInitialGhostApp = false;
+          evs.swap(inputEvents);
+        }
+
+        if (masterFd >= 0) {
+          for (const auto& c : cmds) {
+            std::string runStr = c;
+            if (c == "terminal") runStr = "uname -a; sw_vers; whoami";
+            else if (c == "cmd") runStr = "ls -la";
+            runStr += "\n";
+            ::write(masterFd, runStr.data(), runStr.size());
+          }
+          for (const auto& ev : evs) {
+            if (ev.kind == "clipboard" && !ev.text.empty()) {
+              ::write(masterFd, ev.text.data(), ev.text.size());
+            } else if (ev.kind == "key_down") {
+              if (ev.key == "Enter") ::write(masterFd, "\n", 1);
+              else if (ev.key == "Backspace") ::write(masterFd, "\b", 1);
+              else if (ev.key == "Tab") ::write(masterFd, "\t", 1);
+              else if (ev.key.size() == 1) ::write(masterFd, ev.key.data(), 1);
+            }
+          }
+
+          char rbuf[4096];
+          ssize_t rn;
+          bool inEsc = false;
+          while ((rn = ::read(masterFd, rbuf, sizeof(rbuf))) > 0) {
+            dirty = true;
+            for (ssize_t k = 0; k < rn; ++k) {
+              char ch = rbuf[k];
+              if (inEsc) {
+                if (ch >= '@' && ch <= '~') inEsc = false;
+                continue;
+              }
+              if (ch == 0x1B) { inEsc = true; continue; }
+              if (ch == '\r') continue;
+              if (ch == '\n') {
+                scrollback.push_back(curLine);
+                curLine.clear();
+                if (scrollback.size() > 80) scrollback.erase(scrollback.begin());
+              } else if (ch == '\b' || ch == 0x7F) {
+                if (!curLine.empty()) curLine.pop_back();
+              } else if (static_cast<unsigned char>(ch) >= 0x20 && static_cast<unsigned char>(ch) <= 0x7E) {
+                curLine.push_back(ch);
+              }
             }
           }
         }
+
+        if (dirty || scrollback.size() <= 2) {
+          std::vector<std::string> dispLines = scrollback;
+          if (!curLine.empty()) dispLines.push_back(curLine + "_");
+          renderMacGhostConsole(dispLines, gw, gh, rgbBuf);
+          std::vector<uint8_t> jpeg;
+          if (vitrine_posix_jpeg::encodePixelBufferToJpeg(rgbBuf.data(), gw, gh, gw * 4, 4, true, quality, jpeg)) {
+            sendJpegPkt(sid, jpeg.data(), jpeg.size(), gw, gh);
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(140));
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(isGhost ? 500 : (1000 / std::max(2, targetFps))));
+
+      if (masterFd >= 0) ::close(masterFd);
+      if (ptyPid > 0) {
+        ::kill(ptyPid, SIGKILL);
+        int st = 0;
+        ::waitpid(ptyPid, &st, WNOHANG);
+      }
+      return;
+    }
+
+    // macOS Interactive Remote Control via ScreenCaptureKit helper + CGEventPost input injection
+    int lastFrameW = 1280;
+    int lastFrameH = 720;
+    std::string helperBin = findMacHelperBinary();
+    int scPipe[2] = {-1, -1};
+    pid_t helperPid = -1;
+
+    if (!helperBin.empty() && ::pipe(scPipe) == 0) {
+      helperPid = ::fork();
+      if (helperPid == 0) {
+        ::close(scPipe[0]);
+        ::dup2(scPipe[1], STDOUT_FILENO);
+        ::close(scPipe[1]);
+        std::string fpsArg = std::to_string(std::max(2, targetFps));
+        std::string mwArg = std::to_string(std::max(640, maxWidth));
+        const char* argv[] = {
+          helperBin.c_str(),
+          "--capture-stream",
+          "--fps", fpsArg.c_str(),
+          "--max-width", mwArg.c_str(),
+          nullptr
+        };
+        ::execv(helperBin.c_str(), const_cast<char* const*>(argv));
+        ::_exit(127);
+      }
+      ::close(scPipe[1]);
+      if (helperPid > 0) {
+        ::fcntl(scPipe[0], F_SETFL, O_NONBLOCK);
+        sendStatus(sid, "active", "macOS interactive ScreenCaptureKit + CGEventPost stream active");
+      } else {
+        ::close(scPipe[0]);
+        scPipe[0] = -1;
+      }
+    }
+
+    if (scPipe[0] >= 0) {
+      std::vector<uint8_t> rxStream;
+      rxStream.reserve(256 * 1024);
+      auto startedAt = std::chrono::steady_clock::now();
+      bool gotFirstFrame = false;
+
+      while (!stopReq && wsPtr && wsPtr->connected) {
+        std::vector<InboundEv> evs;
+        {
+          std::lock_guard<std::mutex> lk(queueMtx);
+          evs.swap(inputEvents);
+        }
+        for (const auto& ev : evs) {
+          injectMacOsInput(ev, lastFrameW, lastFrameH);
+        }
+
+        struct pollfd pfd{};
+        pfd.fd = scPipe[0];
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, 20);
+        if (pr > 0) {
+          if (pfd.revents & POLLIN) {
+            uint8_t tmp[65536];
+            ssize_t n;
+            while ((n = ::read(scPipe[0], tmp, sizeof(tmp))) > 0) {
+              rxStream.insert(rxStream.end(), tmp, tmp + n);
+            }
+            while (rxStream.size() >= 4) {
+              uint32_t flen = (static_cast<uint32_t>(rxStream[0]) << 24) |
+                              (static_cast<uint32_t>(rxStream[1]) << 16) |
+                              (static_cast<uint32_t>(rxStream[2]) << 8) |
+                              static_cast<uint32_t>(rxStream[3]);
+              if (flen == 0 || flen > 16u * 1024u * 1024u) {
+                rxStream.clear();
+                break;
+              }
+              if (rxStream.size() < 4u + flen) break;
+              int fw = lastFrameW, fh = lastFrameH;
+              if (parseJpegSofDimensions(rxStream.data() + 4, flen, fw, fh)) {
+                lastFrameW = fw;
+                lastFrameH = fh;
+              }
+              sendJpegPkt(sid, rxStream.data() + 4, flen, lastFrameW, lastFrameH);
+              gotFirstFrame = true;
+              rxStream.erase(rxStream.begin(), rxStream.begin() + 4u + flen);
+            }
+          }
+          if (pfd.revents & (POLLHUP | POLLERR)) break;
+        }
+
+        if (!gotFirstFrame &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startedAt).count() > 4500) {
+          break; // Fall back to screencapture CLI
+        }
+      }
+
+      ::close(scPipe[0]);
+      if (helperPid > 0) {
+        ::kill(helperPid, SIGTERM);
+        int st = 0;
+        ::waitpid(helperPid, &st, 0);
+      }
+      if (gotFirstFrame || stopReq) return;
+    }
+
+    // Fallback screencapture CLI loop (still delivers CGEventPost input)
+    sendStatus(sid, "active", "macOS interactive screen stream via screencapture + CGEventPost");
+    while (!stopReq && wsPtr && wsPtr->connected) {
+      std::vector<InboundEv> evs;
+      {
+        std::lock_guard<std::mutex> lk(queueMtx);
+        evs.swap(inputEvents);
+      }
+      for (const auto& ev : evs) {
+        injectMacOsInput(ev, lastFrameW, lastFrameH);
+      }
+
+      std::string tmpJpg = "/tmp/vitrine-cap-" + sanitizeId(sid, "s", 24) + ".jpg";
+      std::string cmd = "screencapture -x -t jpg -C " + tmpJpg + " >/dev/null 2>&1";
+      if (std::system(cmd.c_str()) == 0 && fileExists(tmpJpg)) {
+        std::ifstream ifs(tmpJpg, std::ios::binary);
+        if (ifs) {
+          std::vector<uint8_t> jpeg((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+          ::unlink(tmpJpg.c_str());
+          if (!jpeg.empty()) {
+            parseJpegSofDimensions(jpeg.data(), jpeg.size(), lastFrameW, lastFrameH);
+            sendJpegPkt(sid, jpeg.data(), jpeg.size(), lastFrameW, lastFrameH);
+          }
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1000 / std::max(2, targetFps)));
     }
     return;
 #else

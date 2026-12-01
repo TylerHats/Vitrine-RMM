@@ -10,7 +10,9 @@ import {
   Ban,
   Plus,
   Trash2,
-  X
+  X,
+  Cpu,
+  RefreshCw
 } from 'lucide-react';
 import {
   Patch,
@@ -38,7 +40,12 @@ import {
   addPatchBlacklist,
   removePatchBlacklist,
   fetchDevices,
-  fetchTenants
+  fetchTenants,
+  triggerThirdPartyAutoPatch,
+  fetchDeviceOemDriverUpdates,
+  scanDeviceOemDriverUpdates,
+  applyDeviceOemDriverUpdates,
+  type OemDriverUpdatesResponse
 } from '../services/api.js';
 import { canMutateFleet, isSuperAdmin } from '../utils/permissions.js';
 
@@ -55,7 +62,14 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
 }) => {
   const canMutate = canMutateFleet(currentUser);
   const isSuper = isSuperAdmin(currentUser);
-  const [activeTab, setActiveTab] = useState<'patches' | 'catalog' | 'blacklist'>('patches');
+  const [activeTab, setActiveTab] = useState<'patches' | 'catalog' | 'blacklist' | 'oem'>('patches');
+  const [autoPatching, setAutoPatching] = useState(false);
+  const [selectedOemDeviceId, setSelectedOemDeviceId] = useState('');
+  const [oemAutoInstallTool, setOemAutoInstallTool] = useState(false);
+  const [oemIncludeBios, setOemIncludeBios] = useState(false);
+  const [oemScanRes, setOemScanRes] = useState<OemDriverUpdatesResponse | null>(null);
+  const [oemSelectedIds, setOemSelectedIds] = useState<string[]>([]);
+  const [oemBusy, setOemBusy] = useState(false);
   const [patches, setPatches] = useState<Patch[]>([]);
   const [filterCategory, setFilterCategory] = useState('all');
   const [autoApproveThirdParty, setAutoApproveThirdParty] = useState(
@@ -105,6 +119,11 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
     fetchDevices().then((d) => {
       setDevices(d);
       setSelectedDeployDevices((prev) => (prev.length > 0 ? prev : d.slice(0, 1).map((x) => x.id)));
+      setSelectedOemDeviceId((prev) => {
+        if (prev) return prev;
+        const firstWinOrLinux = d.find((x) => x.os_type === 'windows' || x.os_type === 'linux') || d[0];
+        return firstWinOrLinux ? firstWinOrLinux.id : '';
+      });
     }).catch(() => {});
     fetchTenants().then(setTenants).catch(() => {});
   }, []);
@@ -301,6 +320,17 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
           >
             <Ban size={14} /> KB Blocklist ({blacklist.length})
           </button>
+          <button
+            className={`btn-glass ${activeTab === 'oem' ? 'btn-primary' : ''}`}
+            onClick={() => {
+              setActiveTab('oem');
+              if (selectedOemDeviceId) {
+                fetchDeviceOemDriverUpdates(selectedOemDeviceId).then(setOemScanRes).catch(() => {});
+              }
+            }}
+          >
+            <Cpu size={14} /> OEM Drivers &amp; Firmware
+          </button>
           {canMutate && activeTab === 'patches' && (
             <>
               {pendingCount > 0 && (
@@ -308,6 +338,25 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                   <CheckCircle2 size={15} color="#10b981" /> Approve Pending ({pendingCount})
                 </button>
               )}
+              <button
+                className="btn-glass"
+                disabled={autoPatching}
+                onClick={async () => {
+                  setAutoPatching(true);
+                  try {
+                    const res = await triggerThirdPartyAutoPatch();
+                    showNotification(
+                      res.success
+                        ? `Dispatched 3rd-party updates to ${res.processed} online endpoint(s) (${res.blacklistedExcluded} blocklist entry/entries respected).`
+                        : `⚠ ${res.error || '3rd-party auto-patch failed'}`
+                    );
+                  } finally {
+                    setAutoPatching(false);
+                  }
+                }}
+              >
+                <Sparkles size={15} color="#38bdf8" /> {autoPatching ? 'Patching...' : 'Auto-Patch 3rd-Party'}
+              </button>
               <button className="btn-glass btn-primary" onClick={handleFleetScan}>
                 <Play size={15} /> Trigger Fleet Scan
               </button>
@@ -773,6 +822,155 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                 </tbody>
               </table>
             </div>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'oem' && (
+        <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }} id="oem-driver-platform-panel">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600 }}>
+                Native OEM Driver &amp; Firmware Platform (Dell DCU / Lenovo LSUClient / HP HPIA / Linux LVFS)
+              </h3>
+              <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                Scan and deploy vendor-native hardware drivers and BIOS/UEFI firmware over Vitrine WSS
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', alignItems: 'center' }}>
+              <select
+                className="glass-select"
+                value={selectedOemDeviceId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setSelectedOemDeviceId(id);
+                  setOemSelectedIds([]);
+                  if (id) fetchDeviceOemDriverUpdates(id).then(setOemScanRes).catch(() => {});
+                }}
+              >
+                {devices.filter((d) => d.os_type !== 'macos').map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.hostname} ({d.manufacturer || d.os_type}) — {d.status}
+                  </option>
+                ))}
+              </select>
+              <label style={{ fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '0.3rem', cursor: 'pointer' }}>
+                <input type="checkbox" checked={oemAutoInstallTool} onChange={(e) => setOemAutoInstallTool(e.target.checked)} />
+                Auto-install CLI
+              </label>
+              <label style={{ fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '0.3rem', cursor: 'pointer' }}>
+                <input type="checkbox" checked={oemIncludeBios} onChange={(e) => setOemIncludeBios(e.target.checked)} />
+                Include BIOS
+              </label>
+              {canMutate && (
+                <button
+                  type="button"
+                  className="btn-glass btn-primary"
+                  disabled={oemBusy || !selectedOemDeviceId}
+                  onClick={async () => {
+                    setOemBusy(true);
+                    try {
+                      const res = await scanDeviceOemDriverUpdates(selectedOemDeviceId, { autoInstallTool: oemAutoInstallTool });
+                      setOemScanRes(res);
+                      setOemSelectedIds((res.updates || []).map((u) => u.id));
+                      showNotification(res.toolStatus?.message || `Completed ${res.platform.toUpperCase()} OEM scan.`);
+                    } finally {
+                      setOemBusy(false);
+                    }
+                  }}
+                >
+                  <RefreshCw size={14} className={oemBusy ? 'spin' : ''} /> {oemBusy ? 'Scanning...' : 'Scan OEM Updates'}
+                </button>
+              )}
+              {canMutate && (oemScanRes?.updates?.length || 0) > 0 && (
+                <button
+                  type="button"
+                  className="btn-glass"
+                  style={{ color: '#34d399' }}
+                  disabled={oemBusy || oemSelectedIds.length === 0}
+                  onClick={async () => {
+                    setOemBusy(true);
+                    try {
+                      const res = await applyDeviceOemDriverUpdates(selectedOemDeviceId, {
+                        updateIds: oemSelectedIds,
+                        includeBios: oemIncludeBios,
+                        autoInstallTool: oemAutoInstallTool
+                      });
+                      showNotification(
+                        res.success
+                          ? `Applied ${oemSelectedIds.length} ${res.platform.toUpperCase()} OEM update(s).`
+                          : `⚠ OEM install error: ${res.error || res.output}`
+                      );
+                    } finally {
+                      setOemBusy(false);
+                    }
+                  }}
+                >
+                  Install Selected ({oemSelectedIds.length})
+                </button>
+              )}
+            </div>
+          </div>
+
+          {oemScanRes && (
+            <div style={{ fontSize: '0.78rem', padding: '0.65rem 0.9rem', borderRadius: '8px', background: 'rgba(148,163,184,0.06)', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <span>
+                Provider: <strong>{oemScanRes.toolStatus.toolName}</strong> ({oemScanRes.platform.toUpperCase()}) • Tool Detected:{' '}
+                <strong style={{ color: oemScanRes.toolStatus.installed ? '#34d399' : '#fbbf24' }}>
+                  {oemScanRes.toolStatus.installed ? 'Yes' : 'No'}
+                </strong>
+              </span>
+              <span style={{ color: 'var(--text-dim)' }}>{oemScanRes.toolStatus.message}</span>
+            </div>
+          )}
+
+          <div className="table-wrapper">
+            <table className="glass-table">
+              <thead>
+                <tr>
+                  <th style={{ width: '36px' }}>Sel</th>
+                  <th>Release ID</th>
+                  <th>Driver / Firmware Package</th>
+                  <th>Category</th>
+                  <th>Urgency</th>
+                  <th>Version</th>
+                  <th>Reboot</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(oemScanRes?.updates || []).map((u) => {
+                  const checked = oemSelectedIds.includes(u.id);
+                  return (
+                    <tr key={u.id}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setOemSelectedIds((prev) =>
+                              e.target.checked ? Array.from(new Set([...prev, u.id])) : prev.filter((x) => x !== u.id)
+                            )
+                          }
+                        />
+                      </td>
+                      <td><code>{u.id}</code></td>
+                      <td><strong>{u.name}</strong></td>
+                      <td>{u.category}</td>
+                      <td>{u.urgency}</td>
+                      <td><code>{u.version}</code></td>
+                      <td>{u.rebootRequired ? <span className="status-pill status-reboot">Yes</span> : 'No'}</td>
+                    </tr>
+                  );
+                })}
+                {(oemScanRes?.updates || []).length === 0 && (
+                  <tr>
+                    <td colSpan={7} style={{ textAlign: 'center', padding: '1.75rem', color: 'var(--text-muted)' }}>
+                      Select an endpoint and click <strong>Scan OEM Updates</strong> to inspect Dell Command | Update, Lenovo LSUClient, HP Image Assistant, or Linux fwupd updates.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
           </div>
         </div>
       )}

@@ -873,13 +873,13 @@ export interface RemoteSessionDescriptor {
   deviceId: string;
   hostname: string;
   osType: 'windows' | 'linux' | 'macos';
-  mode: 'kvm' | 'ghost' | 'amt_kvm';
+  mode: 'kvm' | 'ghost' | 'amt_kvm' | 'amt_sol';
   monitor: number;
   displayDriver: string;
   sessionIsolation: string;
   audioPipeline: string;
   resolution: string;
-  transport?: 'native_wss' | 'meshcentral' | 'amt_kvm';
+  transport?: 'native_wss' | 'meshcentral' | 'amt_kvm' | 'amt_sol';
   nativeWssConnected?: boolean;
   mediaWsPath?: string | null;
   meshRelayUrl?: string | null;

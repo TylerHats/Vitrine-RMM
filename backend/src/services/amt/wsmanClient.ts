@@ -3,7 +3,7 @@ import { db } from '../../db/index.js';
 import { decryptVaultSecret } from '../vault/index.js';
 import { connectAmtPort } from './mpsServer.js';
 
-export type AmtPowerAction = 'power_on' | 'hard_off' | 'graceful_off' | 'hard_reset' | 'power_cycle' | 'boot_bios';
+export type AmtPowerAction = 'power_on' | 'hard_off' | 'graceful_off' | 'hard_reset' | 'power_cycle' | 'boot_bios' | 'boot_sol';
 
 const POWER_STATE_MAP: Record<AmtPowerAction, number> = {
   power_on: 2,
@@ -11,7 +11,8 @@ const POWER_STATE_MAP: Record<AmtPowerAction, number> = {
   hard_off: 8,
   hard_reset: 10,
   graceful_off: 12,
-  boot_bios: 10
+  boot_bios: 10,
+  boot_sol: 10
 };
 
 function md5Hex(s: string): string {
@@ -137,7 +138,8 @@ export async function dispatchAmtPowerAction(
   const powerState = POWER_STATE_MAP[action];
   const msgId = `uuid:${crypto.randomUUID()}`;
 
-  if (action === 'boot_bios') {
+  if (action === 'boot_bios' || action === 'boot_sol') {
+    const useSolXml = action === 'boot_sol' ? 'true' : 'false';
     const bootSoap = `<?xml version="1.0" encoding="UTF-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:wsman="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd">
   <s:Header>
@@ -149,7 +151,7 @@ export async function dispatchAmtPowerAction(
   <s:Body>
     <AMT_BootSettingData xmlns="http://intel.com/wbem/wscim/1/amt-schema/1/AMT_BootSettingData">
       <BIOSPause>true</BIOSPause>
-      <UseSOL>false</UseSOL>
+      <UseSOL>${useSolXml}</UseSOL>
     </AMT_BootSettingData>
   </s:Body>
 </s:Envelope>`;

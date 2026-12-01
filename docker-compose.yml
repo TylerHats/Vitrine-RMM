@@ -5,6 +5,8 @@ services:
     container_name: vitrine-rmm
     ports:
       - "8080:8080"
+      # Optional: expose 4433 ONLY if enabling opt-in Intel vPro / AMT CIRA MPS (`Settings -> Feature Modules`)
+      # - "4433:4433"
     volumes:
       # Named volumes are populated from the image with `node:node` ownership so `USER node` never hits EACCES
       - vitrine_data:/app/data

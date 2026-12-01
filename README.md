@@ -28,18 +28,29 @@
 | :---: | :---: |
 | ![Device Hardware Telemetry](docs/screenshots/device-detail-telemetry.png) | ![Background Tools Live Terminal](docs/screenshots/background-tools-terminal.png) |
 
+| Native Intel AMT RFB 3.8/4.0 KVM &amp; Ghost Control | Multi-Tab Native OEM Drivers &amp; Firmware (Dell / Lenovo / HP / LVFS) |
+| :---: | :---: |
+| ![Intel AMT RFB Hardware KVM](docs/screenshots/remote-control-amt-ghost.png) | ![Native OEM Driver Platform](docs/screenshots/oem-drivers-firmware.png) |
+
 | Native Windows EV-Signed GUI Installer | Cross-Distro Linux Theme-Aware Tray &amp; Dialogs |
 | :---: | :---: |
 | ![Windows Installer Live](docs/screenshots/windows-agent-live.png) | ![Linux Agent Live](docs/screenshots/linux-agent-live.png) |
 
-| Per-Policy &amp; Tray Square Icon Cropper | QuickSupport Client Portal (`/remote`) |
+| Restic REST/S3 Backups &amp; Granular File Recovery | Network Relays, Redfish OOB &amp; L2 Topology |
 | :---: | :---: |
-| ![Icon Cropper Modal](docs/screenshots/policies-icon-cropper.png) | ![QuickSupport Portal](docs/screenshots/quicksupport-portal.png) |
+| ![Restic Granular File Recovery](docs/screenshots/endpoint-backups-restic.png) | ![Network Topology & Relays](docs/screenshots/network-topology-relays.png) |
 
-<p align="center">
-  <strong>Focused Settings &amp; Multi-Tenant Administration</strong><br/>
-  <img src="docs/screenshots/settings-overview.png" alt="System Settings Overview" width="84%" />
-</p>
+| Visual Dynamic Notice &amp; Reboot Snooze Banner Designer | Per-Policy &amp; Tray Square Icon Cropper |
+| :---: | :---: |
+| ![Visual Banner Designer](docs/screenshots/visual-banner-designer.png) | ![Icon Cropper Modal](docs/screenshots/policies-icon-cropper.png) |
+
+| Cryptographic Audit Chain &amp; Global Search (`Ctrl+K`) | Modular Feature Gating (`Settings -> Feature Modules`) |
+| :---: | :---: |
+| ![Audit Trail & Global Search](docs/screenshots/audit-global-search.png) | ![Feature Modules Settings](docs/screenshots/feature-modules-settings.png) |
+
+| QuickSupport Client Portal (`/remote`) | Focused Settings &amp; Multi-Tenant Administration |
+| :---: | :---: |
+| ![QuickSupport Portal](docs/screenshots/quicksupport-portal.png) | ![System Settings Overview](docs/screenshots/settings-overview.png) |
 
 ---
 
@@ -52,10 +63,10 @@ All deep architectural guides, API references, security specifications, and setu
 *   [**Offboarding & Data Archive Vault**](https://github.com/TylerHats/Vitrine-RMM/wiki/Offboarding-and-Archive-Vault) — Clean endpoint & client offboarding, **Per-Site Primary/Fallback Relay `409` Offboarding Protection Guard**, offline queue & auto-archive rules, preserved BitLocker/LAPS Data Archive Vault, automatic resurrection, and deleted-tenant tombstones.
 *   [**Hierarchical Policy & Condition Alerting Engine**](https://github.com/TylerHats/Vitrine-RMM/wiki/Hierarchical-Policy-Engine) — 4-tier cascading governance (`Global -> Client -> Site -> Role`), **Visual Tray Menu Editor** with live Light/Dark preview, **Visual Dynamic Notice & Reboot Snooze Banner Designer** (Windows/Linux/macOS native dialogs + ack telemetry), **Windows Event ID Alerting**, Script-to-Custom-Field rules, and stateful incidents across Web UI, SMTP, Multi-Channel Webhooks, and auto-closing PSA tickets.
 *   [**Native WSS Agents, Remote Control, Ghost Sessions & Migrations**](https://github.com/TylerHats/Vitrine-RMM/wiki/Native-WSS-Agents-and-Remote-Control) — Zero-MeshCentral **Native WSS (`/ws/agent` + `/ws/media/:sessionId`)** transport, Session-0 -> Console Session `TokenUIAccess` interactive remote control, **Native Ghost Sessions** (Win32 `CreateDesktopW` / Linux `Xvfb`), automatic server-side **`ffmpeg` VP8 `.webm` session recordings**, QuickSupport ad-hoc self-elevation, login/lock-screen consent detection, GitHub Actions **macOS Universal CI + Linux `.pkg` builder**, Auto Re-Sign & OTA self-updates, and the **Agent Migration Hub** (`MeshCentral 2` provider).
-*   [**Network Discovery, Relays, Redfish OOB & Virtualization**](https://github.com/TylerHats/Vitrine-RMM/wiki/Network-Discovery-and-Topology) — Per-Site Primary/Fallback Relay Agents with automatic failover, relay-routed **SNMPv2c/v3 L2 Topology (`LLDP`/`CDP`/VLANs)**, relay-routed **DMTF Redfish OOB** (Dell iDRAC / HPE iLO / Supermicro sensors, SEL & power actions), **Proxmox VE / VMware vSphere / Hyper-V** monitoring & actions, and opt-in **Native Intel vPro / AMT CIRA MPS (`:4433`)**.
-*   [**Backups, Self-Updater & Disaster Recovery**](https://github.com/TylerHats/Vitrine-RMM/wiki/Backups-Updates-and-Maintenance) — Unified AES-256-GCM `.vrmm-backup.gz` (`VRMMENC1`, Schema `v19`) control-plane backups, **Modular Endpoint Restic Backups** (Local Host Path, endpoint-accessible SMB/NFS, S3/B2 with auto-`restic` setup, snapshot browse & target-directory restore), key escrow, and bare-metal/Docker upgrades.
+*   [**Network Discovery, Relays, Redfish OOB & Virtualization**](https://github.com/TylerHats/Vitrine-RMM/wiki/Network-Discovery-and-Topology) — Per-Site Primary/Fallback Relay Agents with automatic failover, relay-routed **SNMPv2c/v3 L2 Topology (`LLDP`/`CDP`/VLANs)**, relay-routed **DMTF Redfish OOB** (Dell iDRAC / HPE iLO / Supermicro sensors, SEL & power actions), **Proxmox VE / VMware vSphere / Hyper-V** monitoring & actions, and opt-in **Native Intel vPro / AMT CIRA MPS (`:4433`)** with browser **RFB 3.8/4.0 `<canvas>` KVMR**, **`@xterm/xterm` Serial-Over-LAN (`SOL`)**, and **`boot_sol` BIOS redirect**.
+*   [**Backups, Self-Updater & Disaster Recovery**](https://github.com/TylerHats/Vitrine-RMM/wiki/Backups-Updates-and-Maintenance) — Unified AES-256-GCM `.vrmm-backup.gz` (`VRMMENC1`, Schema `v19`) control-plane backups, **Modular Endpoint Restic Backups** (Local Host Path, automatic SMB/NFS OS mount/unmount, append-only `rest:` REST server, S3/B2 with auto-`restic` setup, granular snapshot file browser & selective `--include` restore), key escrow, and bare-metal/Docker upgrades.
 *   [**Silent Background Management Suite**](https://github.com/TylerHats/Vitrine-RMM/wiki/Background-Management-Suite) — Multi-tab `@xterm/xterm` **ConPTY / `forkpty` PTY terminals** with standalone **Pop-Out Windows**, 2 MiB reverse-proxy-safe **chunked binary file transfers + ACL editor**, Process Tree & Kill Tree, Service Startup Type editor, Recursive Windows Registry search & CRUD / Linux `sysctl` / macOS `defaults`, Rich Scheduled Task CRUD, Cross-OS Startup Items, and **Mobile PWA mode** with Desktop View override.
-*   [**Patch Management, Deep Telemetry & Shadow IT**](https://github.com/TylerHats/Vitrine-RMM/wiki/Patch-Management-and-Deployments) — Vault-encrypted Windows OS Product Key reveal, real **NVMe/SATA SMART** disk health, OEM driver inventory, Linux `apt`/`dnf`/`pacman`/`snap`/`flatpak` inventory, OS & 3rd-party updates, **1-click silent software uninstall**, Pending Reboot triggers, Defender + 3rd-party AV/EDR telemetry, NVD CVE tracking, and modular **Shadow IT / Rogue Remote-Tool Detection**.
+*   [**Patch Management, Deep Telemetry & Shadow IT**](https://github.com/TylerHats/Vitrine-RMM/wiki/Patch-Management-and-Deployments) — Vault-encrypted Windows OS Product Key reveal, real **NVMe/SATA SMART** disk health, **Native OEM Driver & Firmware Platforms** (Dell `dcu-cli.exe`, Lenovo `LSUClient`, HP `HPIA`/`HPCMSL`, Linux LVFS `fwupdmgr`), Linux `apt`/`dnf`/`pacman`/`snap`/`flatpak` inventory, OS & 3rd-party updates with **`kb_blacklist` exclusion** across `winget`/`brew`/`apt`/`dnf`, **1-click silent software uninstall**, Pending Reboot triggers, Defender + 3rd-party AV/EDR telemetry, NVD CVE tracking, and modular **Shadow IT / Rogue Remote-Tool Detection**.
 *   [**Self-Healing, Script Versioning & Automations**](https://github.com/TylerHats/Vitrine-RMM/wiki/Self-Healing-and-Automations) — Condition watchdogs with circuit-breaker flap protection, **Script Version History, Diff & Rollback**, native `cmd.exe /d /c` batch execution, **Expanded Script-to-Custom-Fields** (`VITRINE_CF_SET`, JSON stdout & regex), Scheduled Cron Automations, and modular Runbooks/SOPs.
 *   [**Two-Way PSA, Bidirectional ITFlow, QBR PDFs & REST API**](https://github.com/TylerHats/Vitrine-RMM/wiki/Two-Way-PSA-and-REST-API) — **Bidirectional ITFlow** setup wizard & asset/ticket sync, HaloPSA/ConnectWise/Autotask/Syncro/Zammad adapters with **PSA auto-close on recovery**, **NinjaRMM-style Global Search (`Ctrl+K`)**, server-side **`pdfkit` Executive QBR PDFs** with monthly/quarterly email scheduling, and REST/WebSocket reference.
 
@@ -100,14 +111,11 @@ Pull the official multi-architecture (`linux/amd64` & `linux/arm64`) image direc
 
 ### 3. Automated Bare-Metal Installation (`systemd`)
 ```bash
-# Install runtime media & TLS prerequisites (required on bare-metal Debian/Ubuntu)
-sudo apt-get update && sudo apt-get install -y ffmpeg openssl
-
 git clone https://github.com/TylerHats/Vitrine-RMM.git
 cd Vitrine-RMM
 ./install.sh
 ```
-`install.sh` validates **Node.js 20+** and `npm`, installs the **Clang + LLD + MinGW-w64** and Linux POSIX (`x86_64` / `aarch64`) cross-compiler toolchains, runs clean `npm ci` builds for `frontend/` and `backend/`, locks `./data` subdirectories (`chmod 700`; `data/macos-cache/` is created automatically on first macOS asset sync), preserves `.env` overrides across upgrades, and installs/restarts `vitrine-rmm.service`.
+`install.sh` automatically validates/installs **Node.js 20+**, **`ffmpeg`**, **`openssl`**, **`ca-certificates`**, **Clang + LLD + MinGW-w64**, and Linux POSIX (`x86_64` / `aarch64`) cross-compiler toolchains; runs clean `npm ci` builds for `frontend/` and `backend/`; locks `./data` subdirectories (`chmod 700`, including `data/macos-cache/`); preserves `.env` overrides across upgrades; and installs/restarts `vitrine-rmm.service`.
 
 ### 4. First-Run Bootstrap & MeshCentral-Free OOBE
 Open `http://localhost:8080/` in your browser:
@@ -150,23 +158,29 @@ Open `http://localhost:8080/` in your browser:
    * **Multi-Tab `ConPTY` / `forkpty` Terminal + Pop-Out Windows**: Open parallel PowerShell, CMD, Bash, or SYSTEM/User shell tabs in `BackgroundToolsModal` or pop out Terminal, Interactive Remote, and Ghost sessions into dedicated `/popout/...` browser windows.
    * **Reverse-Proxy-Safe Chunked File Transfers + ACL Editor**: Transfer up to 50 MiB via 2 MiB binary chunks with SHA-256 verification and `icacls` / `chmod` / `chown` permission editing.
    * **Cross-OS Background Tools**: Process Tree + Kill Tree, Service Startup Type editor, Recursive Windows Registry search + full-type CRUD (`REG_SZ`, `REG_EXPAND_SZ`, `REG_MULTI_SZ`, `REG_DWORD`, `REG_QWORD`, `REG_BINARY`), Linux `sysctl` / macOS `defaults`, Rich Scheduled Task CRUD, and Cross-OS Startup Items manager.
-   * **GitHub Actions macOS Universal CI & Linux-Native `.pkg` Builder**: Builds universal (`arm64` + `x86_64`) C++ `vitrine-agent-macos-universal` (`screencapture` view streaming + PTY/shell backstage Ghost) and Swift `VitrineHelper` (`NSStatusBar` tray, `NSAlert` dynamic/reboot banners with `/api/agent/banner-ack` reporting, and `--check-permissions` via `CGPreflightScreenCaptureAccess`) on `macos-latest`, synced and packaged dynamically into `.pkg` installers on Linux (`POST /api/agent/filevault-escrow` endpoint available for script/agent PRK escrow).
+   * **Intel AMT / vPro Out-of-Band RFB KVM & Serial-Over-LAN (Opt-In)**: Negotiates full AMT Redirection sessions (`0x10..0x14` Digest/Basic authentication using vaulted per-device MEBx passwords) over CIRA MPS (`:4433`) or LAN `:16994` to stream live hardware **RFB 3.8/4.0 `<canvas>`** pixels (`/ws/amt-kvm/:deviceId`) and interactive **`@xterm/xterm` Serial-Over-LAN (`SOL`)** consoles (`/ws/amt-sol/:deviceId` with `boot_sol`, serial break, and Ctrl+Alt+Del).
+   * **GitHub Actions macOS Universal CI & Full Endpoint Parity**: Builds universal (`arm64` + `x86_64`) C++ `vitrine-agent-macos-universal` and Swift `VitrineHelper` on `macos-latest` — featuring `ScreenCaptureKit` (`--capture-stream` with `<12.3` `screencapture` fallback), `CGEventPost` input injection, clipboard sync, `forkpty` Ghost canvas, glassmorphic floating `NSPanel` notice/reboot banners with countdown timer + snooze dropdown + `/api/agent/banner-ack`, `--check-permissions` (`CGPreflightScreenCaptureAccess` + `AXIsProcessTrusted`), and automatic **FileVault PRK escrow** (`POST /api/agent/filevault-escrow`).
 5. **Per-Site Relay Agents, Redfish OOB, Virtualization & Built-In Agent Migration Hub**:
    * **Primary / Fallback Site Relays + `409` Offboarding Protection**: Route subnet sweeps, SNMP L2 LLDP/CDP/VLAN topology walks, Hypervisor polling, and DMTF **Redfish (iDRAC/iLO/BMC)** inspection/power actions through site relay agents with automatic failover, offline alerts, and a hard `409 Conflict` guard blocking offboarding/archiving/deletion of active relays until reassigned.
    * **Agent Migration Hub (`MigrationsHubView`)**: Extensible `MigrationProvider` workflow (starting with **MeshCentral 2**) to discover groups, deploy EV-signed native Vitrine WSS agents, verify WSS + `rpc_exec` + telemetry health gates, and safely uninstall legacy `MeshAgent`.
-6. **Visual Tray/Banner Designers, Deep Telemetry, Restic Backups, PDF QBRs & Mobile PWA**:
+6. **Visual Tray/Banner Designers, Native OEM Drivers, Restic File Recovery, QBRs & Mobile PWA**:
    * **Visual Designers**: Live Light/Dark **Tray Menu Editor** and **Dynamic Notice & Reboot Snooze Banner Designer** delivering interactive modals with countdowns, snooze dropdowns, links, and acknowledgement tracking (`device_banner_acks`).
-   * **Deep Telemetry & Security**: Encrypted OS Product Key reveal, real SMART disk health, OEM driver inventory, Linux `apt`/`dnf`/`pacman`/`snap`/`flatpak` inventory, **1-click silent software uninstall**, Pending Reboot triggers, Defender + 3rd-party AV/EDR, and modular **Shadow IT** portable/remote-tool detection.
-   * **Restic Endpoint Backups, Server-Side `pdfkit` QBRs & Mobile PWA**: Encrypted `restic` backups to Local Host Path, endpoint-accessible SMB/NFS, or S3/B2 targets (automatic S3 credential injection, snapshot browse & target-directory restore); multi-page server-generated **PDF QBR reports** with scheduled delivery; and responsive `< 768px` **Mobile PWA mode** with persistent **Desktop View** override.
+   * **Deep Telemetry, Native OEM Drivers & `kb_blacklist` Patch Enforcement**: Encrypted OS Product Key reveal, real SMART disk health, **Native OEM Driver & Firmware updates** (`Dell dcu-cli.exe`, `Lenovo LSUClient`, `HP HPIA/HPCMSL`, Linux LVFS `fwupdmgr`), Linux `apt`/`dnf`/`pacman`/`snap`/`flatpak` inventory, `kb_blacklist`-scoped 3rd-party auto-patching (`winget`/`brew`/`apt`/`dnf`), **1-click silent software uninstall**, Pending Reboot triggers, Defender + 3rd-party AV/EDR, and modular **Shadow IT** detection.
+   * **Restic Endpoint Backups, Server-Side `pdfkit` QBRs & Mobile PWA**: Encrypted `restic` backups across Local Host Path, automatic Windows/POSIX SMB & NFS mount/unmount targets, append-only `rest:` REST repositories, and S3/B2 — complete with **Granular Snapshot File Browser (`restic ls --json`)** and **selective `--include` restore**; multi-page server-generated **PDF QBR reports** with scheduled delivery; and responsive `< 768px` **Mobile PWA mode** with persistent **Desktop View** override.
 
 ---
 
-## 🧹 Clean Uninstallation
+## 🧹 Clean Uninstallation & Selective Data Retention
 
 ```bash
+# Interactive uninstaller (choose keep-all-data, custom retention, or full wipe)
 ./uninstall.sh
+
+# Non-interactive automated examples:
+./uninstall.sh --non-interactive --export-backup ~/vitrine-final.vrmm-backup.gz --keep-backups --keep-env
+./uninstall.sh --non-interactive --purge-all-data --remove-agents --remove-dir
 ```
-Optionally cleans Vitrine companion components across managed endpoints, exports a final encrypted backup archive, removes `vitrine-rmm.service`, and leaves any separate legacy MeshCentral 2 directory untouched.
+`uninstall.sh` supports three interactive cleanup profiles plus full CLI flags (`--keep-db`, `--keep-vault`, `--keep-backups`, `--keep-recordings`, `--keep-packages`, `--keep-branding`, `--keep-env`, `--purge-all-data`, `--export-backup`, `--remove-agents`, `--remove-dir`) so operators can preserve encrypted databases, vaults, `.vrmm-backup.gz` archives, recordings, or branding cleanly — or perform a complete wipe while leaving any separate legacy MeshCentral 2 directory untouched.
 
 ---
 

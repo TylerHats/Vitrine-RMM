@@ -1913,10 +1913,17 @@ export async function provisionDeviceAmt(id: string): Promise<{
 
 export async function negotiateRemoteSession(
   deviceId: string,
-  mode: 'kvm' | 'ghost' | 'amt_kvm',
+  mode: 'kvm' | 'ghost' | 'amt_kvm' | 'amt_sol',
   monitor = 1
 ): Promise<RemoteSessionDescriptor> {
-  const mappedMode = mode === 'amt_kvm' ? 'amt_kvm' : mode === 'ghost' ? 'ghost' : 'interactive';
+  const mappedMode =
+    mode === 'amt_kvm'
+      ? 'amt_kvm'
+      : mode === 'amt_sol'
+        ? 'amt_sol'
+        : mode === 'ghost'
+          ? 'ghost'
+          : 'interactive';
   const res = await requestJson<any>(`/devices/${encodeURIComponent(deviceId)}/remote-session`, {
     method: 'POST',
     body: JSON.stringify({ mode: mappedMode, monitor }),
@@ -1934,9 +1941,11 @@ export async function negotiateRemoteSession(
       res.displayDriver ||
       (mode === 'ghost'
         ? res.ghostArchitecture || 'Background Terminal / Session Relay'
-        : mode === 'amt_kvm'
-          ? 'Intel AMT Hardware Redirection'
-          : 'MeshCentral Desktop Multiplexer'),
+        : mode === 'amt_sol'
+          ? 'Intel AMT Serial-Over-LAN (SOL)'
+          : mode === 'amt_kvm'
+            ? 'Intel AMT Silicon KVMR (RFB)'
+            : 'MeshCentral Desktop Multiplexer'),
     sessionIsolation: mode === 'ghost' ? 'Hidden Background Session (Zero User Interruption)' : 'Shared Console Session',
     audioPipeline: 'Opus Low-Latency PCM',
     resolution: '1920x1080',
@@ -3593,7 +3602,7 @@ export async function revealDeviceAmtMebx(deviceId: string): Promise<{
 
 export async function dispatchDeviceAmtPower(
   deviceId: string,
-  action: 'power_on' | 'hard_off' | 'graceful_off' | 'hard_reset' | 'power_cycle' | 'boot_bios'
+  action: 'power_on' | 'hard_off' | 'graceful_off' | 'hard_reset' | 'power_cycle' | 'boot_bios' | 'boot_sol'
 ): Promise<{ success: boolean; transport?: string; status?: number; detail?: string; error?: string }> {
   return requestJson(`/devices/${encodeURIComponent(deviceId)}/amt/power`, {
     method: 'POST',
@@ -4127,7 +4136,7 @@ export async function fetchBackupStorageTargets(tenantId?: string): Promise<any[
 export async function createBackupStorageTarget(data: {
   tenant_id?: string | null;
   name: string;
-  target_type: 'local' | 'smb' | 'nfs' | 's3';
+  target_type: 'local' | 'smb' | 'nfs' | 's3' | 'rest';
   endpoint_or_path: string;
   bucket_or_share?: string;
   username?: string;
@@ -4171,7 +4180,7 @@ export async function fetchDeviceResticSnapshots(
 
 export async function restoreDeviceResticSnapshot(
   deviceId: string,
-  data: { targetId?: string; snapshotId: string; restorePath: string }
+  data: { targetId?: string; snapshotId: string; restorePath: string; includePaths?: string[] }
 ): Promise<{ success: boolean; output?: string; error?: string }> {
   return requestJson(`/devices/${encodeURIComponent(deviceId)}/backup/restore`, {
     method: 'POST',
@@ -4210,6 +4219,82 @@ export async function verifyMigrationHealth(providerId: string, deviceIds: strin
   return requestJson(`/migrations/${encodeURIComponent(providerId)}/verify`, {
     method: 'POST',
     body: JSON.stringify({ deviceIds })
+  });
+}
+
+export interface OemDriverUpdateItem {
+  id: string;
+  name: string;
+  version: string;
+  currentVersion?: string;
+  category: string;
+  urgency: string;
+  releaseDate: string;
+  rebootRequired: boolean;
+  vendor: string;
+}
+
+export interface OemDriverUpdatesResponse {
+  success?: boolean;
+  platform: 'dell' | 'lenovo' | 'hp' | 'lvfs' | 'generic';
+  toolStatus: {
+    platform: string;
+    toolName: string;
+    installed: boolean;
+    version?: string;
+    lastScannedAt?: string;
+    message?: string;
+  };
+  updates: OemDriverUpdateItem[];
+  rawOutput?: string;
+}
+
+export async function fetchDeviceOemDriverUpdates(deviceId: string): Promise<OemDriverUpdatesResponse> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/oem-drivers/updates`);
+}
+
+export async function scanDeviceOemDriverUpdates(
+  deviceId: string,
+  options?: { autoInstallTool?: boolean }
+): Promise<OemDriverUpdatesResponse> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/oem-drivers/scan`, {
+    method: 'POST',
+    body: JSON.stringify(options || {}),
+    returnErrorPayload: true
+  });
+}
+
+export async function applyDeviceOemDriverUpdates(
+  deviceId: string,
+  options?: { updateIds?: string[]; includeBios?: boolean; autoReboot?: boolean; autoInstallTool?: boolean }
+): Promise<{ success: boolean; platform: string; appliedIds: string[]; output?: string; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/oem-drivers/apply`, {
+    method: 'POST',
+    body: JSON.stringify(options || {}),
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchDeviceResticSnapshotFiles(
+  deviceId: string,
+  snapshotId: string,
+  targetId?: string,
+  pathPrefix?: string
+): Promise<{ success?: boolean; files: Array<{ path: string; name: string; type: string; size?: number; mtime?: string }>; error?: string }> {
+  const qs = new URLSearchParams();
+  if (targetId) qs.set('targetId', targetId);
+  if (pathPrefix) qs.set('pathPrefix', pathPrefix);
+  const tail = qs.toString() ? `?${qs.toString()}` : '';
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/backup/snapshots/${encodeURIComponent(snapshotId)}/files${tail}`);
+}
+
+export async function triggerThirdPartyAutoPatch(
+  deviceId?: string
+): Promise<{ success: boolean; processed: number; blacklistedExcluded: number; results: Array<{ deviceId: string; hostname: string; ok: boolean; output: string }>; error?: string }> {
+  return requestJson('/patches/third-party-auto', {
+    method: 'POST',
+    body: JSON.stringify(deviceId ? { deviceId } : {}),
+    returnErrorPayload: true
   });
 }
 

@@ -216,6 +216,7 @@ int main(int argc, char* argv[]) {
   int wsBackoffSec = 5;
   std::time_t nextWsRetryAt = 0;
   SeenTasksCache seenTasks;
+  std::string lastFileVaultStatus;
 
   std::string variantStr = headlessFlag ? "posix-headless" :
 #ifdef __APPLE__
@@ -266,6 +267,7 @@ int main(int argc, char* argv[]) {
 
           bool fullInv = (checkinCount % 24 == 0);
           checkinCount++;
+          vitrine_posix::tryEscrowMacOsFileVault(baseDir, srv, tok, insecure, lastFileVaultStatus);
           std::string initTel = vitrine_posix::collectTelemetryPayload(sampler, devId, fullInv, headlessFlag, false);
           ws.sendText("{\"type\":\"telemetry\",\"payload\":" + initTel + "}");
           std::time_t lastTelemetrySent = std::time(nullptr);
@@ -311,7 +313,7 @@ int main(int argc, char* argv[]) {
                   ptyMgr.close(msg.getStr("ptyId"));
                 } else if (mtype == "media_start") {
                   mediaMgr.start(&ws, msg);
-                } else if (mtype == "media_stop" || mtype == "media_input" || mtype == "ghost_launch" || mtype == "set_quality") {
+                } else if (mtype == "media_stop" || mtype == "media_input" || mtype == "media_clipboard" || mtype == "ghost_launch" || mtype == "set_quality") {
                   mediaMgr.handleControl(msg, mtype);
                 } else if (mtype == "chat") {
                   std::string cmsg = vitrine_posix::trimStr(msg.getStr("message"));
@@ -341,6 +343,7 @@ int main(int argc, char* argv[]) {
               sleepSec = std::max<int64_t>(10, std::min<int64_t>(3600, cfg.getInt("TelemetryIntervalSec", 25)));
               bool doFull = (checkinCount % 24 == 0);
               checkinCount++;
+              if (doFull) vitrine_posix::tryEscrowMacOsFileVault(baseDir, srv, tok, insecure, lastFileVaultStatus);
               std::string telJson = vitrine_posix::collectTelemetryPayload(sampler, devId, doFull, headlessFlag, false);
               if (!ws.sendText("{\"type\":\"telemetry\",\"payload\":" + telJson + "}")) break;
               lastTelemetrySent = curNow;

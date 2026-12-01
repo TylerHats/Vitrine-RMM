@@ -49,7 +49,7 @@ run_as_owner() {
     fi
 }
 
-APP_VERSION="$(node -p "try { require('./package.json').version || require('./backend/package.json').version } catch { '2.8.0' }" 2>/dev/null || echo "2.8.0")"
+APP_VERSION="$(node -p "try { require('./package.json').version || require('./backend/package.json').version } catch { '3.0.0' }" 2>/dev/null || echo "3.0.0")"
 
 LOCAL_MS2_FOUND=0
 LOCAL_MS2_DIR=""
@@ -259,6 +259,19 @@ install_pkg_deps() {
     fi
 }
 
+# Ensure runtime media & TLS tools (ffmpeg, openssl, ca-certificates) are installed for WebM session recording and TLS cert generation
+if ! command -v ffmpeg &> /dev/null || ! command -v openssl &> /dev/null; then
+    if command -v apt-get &> /dev/null; then
+        echo "--> Installing runtime media & TLS prerequisites (ffmpeg, openssl, ca-certificates)..."
+        run_priv apt-get update -qq
+        run_priv apt-get install -y --no-install-recommends ffmpeg openssl ca-certificates || true
+    elif command -v dnf &> /dev/null; then
+        echo "    [!] Warning: Please ensure 'ffmpeg' and 'openssl' are installed (e.g., sudo dnf install -y ffmpeg openssl) for WebM recordings & TLS certs."
+    else
+        echo "    [!] Warning: 'ffmpeg' or 'openssl' not found on PATH; server-side .webm recording & cert generation require them."
+    fi
+fi
+
 if ! command -v x86_64-w64-mingw32-g++ &> /dev/null || ! command -v x86_64-w64-mingw32-windres &> /dev/null || ! command -v clang++ &> /dev/null || ! command -v ld.lld &> /dev/null; then
     if command -v apt-get &> /dev/null; then
         echo "--> Installing Windows PE cross-compiler toolchain (mingw-w64, clang, lld)..."
@@ -308,6 +321,7 @@ mkdir -p \
     "$PROJ_ROOT/data/signed-agents" \
     "$PROJ_ROOT/data/signing-staging" \
     "$PROJ_ROOT/data/recordings" \
+    "$PROJ_ROOT/data/macos-cache" \
     "$PROJ_ROOT/branding"
 chmod 700 \
     "$PROJ_ROOT/data" \
@@ -315,7 +329,8 @@ chmod 700 \
     "$PROJ_ROOT/data/packages" \
     "$PROJ_ROOT/data/signed-agents" \
     "$PROJ_ROOT/data/signing-staging" \
-    "$PROJ_ROOT/data/recordings"
+    "$PROJ_ROOT/data/recordings" \
+    "$PROJ_ROOT/data/macos-cache"
 chmod 755 "$PROJ_ROOT/branding"
 
 # Record current git commit SHA and version metadata for the Self-Updater before final ownership alignment
@@ -438,9 +453,9 @@ echo "=========================================================="
 echo "Vitrine RMM v${APP_VERSION} setup completed successfully!"
 if [ "$LOCAL_MS2_FOUND" -eq 1 ]; then
     echo "Local MeshCentral 2 installation was left untouched."
-else
-    echo "Connect your remote MeshCentral 2 server in Step 2 of the OOBE Wizard."
 fi
+echo "Native WSS (/ws/agent & /ws/media) is active with zero MeshCentral required."
+echo "Use Agent Migrations later if you wish to import legacy MeshCentral fleets."
 echo ""
 echo "Open http://localhost:${DEFAULT_PORT}/ in your browser to create"
 echo "your initial Super Admin account and launch the OOBE Wizard."

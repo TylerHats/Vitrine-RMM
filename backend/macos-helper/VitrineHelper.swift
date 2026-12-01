@@ -1,6 +1,11 @@
+import ApplicationServices
 import Cocoa
 import CoreGraphics
+import CoreImage
+import CoreMedia
 import Foundation
+import ImageIO
+import ScreenCaptureKit
 
 struct TrayMenuConfigItem: Codable {
   let id: String?
@@ -35,20 +40,336 @@ struct AgentStatusInfo: Codable {
 
 struct BannerNoticePayload: Codable {
   let id: String?
+  let noticeId: String?
   let bannerType: String?
   let title: String?
   let message: String?
+  let body: String?
   let countdownSec: Int?
   let openUrlTarget: String?
   let allowSnooze: Bool?
+  let snoozeMinutes: [Int]?
   let primaryButtonLabel: String?
+  let accentColor: String?
 }
+
+// MARK: - Native ScreenCaptureKit Pipe Streamer (--capture-stream)
+
+@available(macOS 12.3, *)
+final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelegate {
+  private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+  private let writeQueue = DispatchQueue(label: "com.vitrine.rmm.screencapture.io")
+  private var stream: SCStream?
+
+  func start(fps: Int, maxWidth: Int) {
+    signal(SIGPIPE, SIG_IGN)
+    SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, err in
+      guard let self = self else { return }
+      if let err = err {
+        fputs("ScreenCaptureKit shareable content error: \(err.localizedDescription)\n", stderr)
+        exit(2)
+      }
+      guard let display = content?.displays.first else {
+        fputs("ScreenCaptureKit no active display available\n", stderr)
+        exit(3)
+      }
+
+      let srcW = max(64, Int(display.width))
+      let srcH = max(64, Int(display.height))
+      var outW = min(srcW, max(640, min(1920, maxWidth)))
+      var outH = max(64, (srcH * outW) / srcW)
+      outW = (outW + 1) & ~1
+      outH = (outH + 1) & ~1
+
+      let filter = SCContentFilter(display: display, excludingWindows: [])
+      let cfg = SCStreamConfiguration()
+      cfg.width = outW
+      cfg.height = outH
+      cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(2, min(15, fps))))
+      cfg.queueDepth = 3
+      cfg.pixelFormat = kCVPixelFormatType_32BGRA
+      cfg.showsCursor = true
+
+      let sc = SCStream(filter: filter, configuration: cfg, delegate: self)
+      self.stream = sc
+      do {
+        try sc.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.writeQueue)
+        sc.startCapture { startErr in
+          if let startErr = startErr {
+            fputs("ScreenCaptureKit startCapture error: \(startErr.localizedDescription)\n", stderr)
+            exit(4)
+          }
+        }
+      } catch {
+        fputs("ScreenCaptureKit setup error: \(error.localizedDescription)\n", stderr)
+        exit(5)
+      }
+    }
+  }
+
+  func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+    guard type == .screen, let pixBuf = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    let ciImg = CIImage(cvPixelBuffer: pixBuf)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let opts: [CIImageRepresentationOption: Any] = [
+      CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.65
+    ]
+    guard let jpeg = ciContext.jpegRepresentation(of: ciImg, colorSpace: colorSpace, options: opts) else { return }
+    var beLen = UInt32(jpeg.count).bigEndian
+    var packet = Data(bytes: &beLen, count: 4)
+    packet.append(jpeg)
+    do {
+      try FileHandle.standardOutput.write(contentsOf: packet)
+    } catch {
+      exit(0)
+    }
+  }
+
+  func stream(_ stream: SCStream, didStopWithError error: Error) {
+    fputs("ScreenCaptureKit stopped: \(error.localizedDescription)\n", stderr)
+    exit(6)
+  }
+}
+
+func runCaptureStreamMode(args: [String]) -> Never {
+  var fps = 8
+  var maxWidth = 1280
+  if let idx = args.firstIndex(of: "--fps"), idx + 1 < args.count, let v = Int(args[idx + 1]) {
+    fps = max(2, min(15, v))
+  }
+  if let idx = args.firstIndex(of: "--max-width"), idx + 1 < args.count, let v = Int(args[idx + 1]) {
+    maxWidth = max(640, min(1920, v))
+  }
+
+  signal(SIGPIPE, SIG_IGN)
+  if #available(macOS 12.3, *) {
+    let handler = ScreenCaptureStreamHandler()
+    handler.start(fps: fps, maxWidth: maxWidth)
+    Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
+      if getppid() <= 1 { exit(0) }
+    }
+    withExtendedLifetime(handler) {
+      RunLoop.main.run()
+    }
+    exit(0)
+  } else {
+    // Fallback loop for macOS 12.0 - 12.2
+    let interval = 1.0 / Double(fps)
+    while getppid() > 1 {
+      let tmpJpg = "/tmp/vitrine-sc-\(getpid()).jpg"
+      let p = Process()
+      p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+      p.arguments = ["-x", "-t", "jpg", "-C", tmpJpg]
+      try? p.run()
+      p.waitUntilExit()
+      if p.terminationStatus == 0, let jpeg = try? Data(contentsOf: URL(fileURLWithPath: tmpJpg)) {
+        try? FileManager.default.removeItem(atPath: tmpJpg)
+        var beLen = UInt32(jpeg.count).bigEndian
+        var packet = Data(bytes: &beLen, count: 4)
+        packet.append(jpeg)
+        do {
+          try FileHandle.standardOutput.write(contentsOf: packet)
+        } catch {
+          exit(0)
+        }
+      }
+      Thread.sleep(forTimeInterval: interval)
+    }
+    exit(0)
+  }
+}
+
+// MARK: - Glassmorphic Floating Banner NSPanel (NSWindow)
+
+final class BannerPanelController {
+  private let banner: BannerNoticePayload
+  private let isReboot: Bool
+  private let onComplete: (_ action: String, _ snoozeMinutes: Int) -> Void
+
+  private var panel: NSPanel!
+  private var snoozePopup: NSPopUpButton?
+  private var countdownLabel: NSTextField?
+  private var countdownTimer: Timer?
+  private var secondsRemaining: Int
+  private var completed = false
+
+  init(banner: BannerNoticePayload, onComplete: @escaping (_ action: String, _ snoozeMinutes: Int) -> Void) {
+    self.banner = banner
+    self.isReboot = (banner.bannerType == "reboot_prompt")
+    self.onComplete = onComplete
+    self.secondsRemaining = max(0, banner.countdownSec ?? 0)
+  }
+
+  func show() {
+    NSApp.activate(ignoringOtherApps: true)
+    let width: CGFloat = 460
+    let height: CGFloat = isReboot || secondsRemaining > 0 ? 250 : 215
+
+    let p = NSPanel(
+      contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+      styleMask: [.titled, .nonactivatingPanel, .utilityWindow, .fullSizeContentView],
+      backing: .buffered,
+      defer: false
+    )
+    p.isFloatingPanel = true
+    p.level = .floating
+    p.titleVisibility = .hidden
+    p.titlebarAppearsTransparent = true
+    p.isMovableByWindowBackground = true
+    p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    p.backgroundColor = .clear
+    p.isOpaque = false
+    self.panel = p
+
+    let vfx = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+    vfx.material = .hudWindow
+    vfx.blendingMode = .behindWindow
+    vfx.state = .active
+    vfx.wantsLayer = true
+    vfx.layer?.cornerRadius = 14
+    vfx.layer?.masksToBounds = true
+    p.contentView = vfx
+
+    // Top accent bar
+    let accent = NSView(frame: NSRect(x: 0, y: height - 5, width: width, height: 5))
+    accent.wantsLayer = true
+    accent.layer?.backgroundColor = (isReboot ? NSColor.systemRed : NSColor.systemTeal).cgColor
+    vfx.addSubview(accent)
+
+    let titleStr = banner.title ?? (isReboot ? "System Restart Recommended" : "IT Maintenance Notice")
+    let titleField = NSTextField(labelWithString: titleStr)
+    titleField.font = NSFont.boldSystemFont(ofSize: 15)
+    titleField.textColor = .labelColor
+    titleField.frame = NSRect(x: 20, y: height - 38, width: width - 40, height: 22)
+    vfx.addSubview(titleField)
+
+    let bodyStr = banner.message ?? banner.body ?? "IT Support sent a notification to this endpoint."
+    let bodyField = NSTextField(wrappingLabelWithString: bodyStr)
+    bodyField.font = NSFont.systemFont(ofSize: 13)
+    bodyField.textColor = .secondaryLabelColor
+    bodyField.frame = NSRect(x: 20, y: height - 122, width: width - 40, height: 76)
+    vfx.addSubview(bodyField)
+
+    var nextY: CGFloat = 58
+    if secondsRemaining > 0 {
+      let cLabel = NSTextField(labelWithString: countdownText(secondsRemaining))
+      cLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+      cLabel.textColor = isReboot ? .systemOrange : .systemTeal
+      cLabel.frame = NSRect(x: 20, y: nextY, width: width - 40, height: 18)
+      vfx.addSubview(cLabel)
+      self.countdownLabel = cLabel
+      nextY += 22
+    }
+
+    if isReboot || (banner.allowSnooze ?? false) {
+      let pop = NSPopUpButton(frame: NSRect(x: 20, y: 18, width: 138, height: 28), pullsDown: false)
+      let mins = (banner.snoozeMinutes?.isEmpty == false) ? banner.snoozeMinutes! : [15, 30, 60, 120, 240]
+      for m in mins {
+        pop.addItem(withTitle: "\(m) min")
+        pop.lastItem?.tag = m
+      }
+      vfx.addSubview(pop)
+      self.snoozePopup = pop
+
+      let snoozeBtn = NSButton(title: "Snooze", target: self, action: #selector(handleSnooze))
+      snoozeBtn.bezelStyle = .rounded
+      snoozeBtn.frame = NSRect(x: 164, y: 18, width: 76, height: 28)
+      vfx.addSubview(snoozeBtn)
+    } else {
+      let dismissBtn = NSButton(title: "Dismiss", target: self, action: #selector(handleDismiss))
+      dismissBtn.bezelStyle = .rounded
+      dismissBtn.frame = NSRect(x: 20, y: 18, width: 84, height: 28)
+      vfx.addSubview(dismissBtn)
+    }
+
+    if let u = banner.openUrlTarget, !u.isEmpty {
+      let openBtn = NSButton(title: "Open Link", target: self, action: #selector(handleOpenLink))
+      openBtn.bezelStyle = .rounded
+      openBtn.frame = NSRect(x: width - 235, y: 18, width: 92, height: 28)
+      vfx.addSubview(openBtn)
+    }
+
+    let primaryLabel = banner.primaryButtonLabel ?? (isReboot ? "Restart Now" : "Acknowledge")
+    let primaryBtn = NSButton(title: primaryLabel, target: self, action: #selector(handlePrimary))
+    primaryBtn.bezelStyle = .rounded
+    primaryBtn.keyEquivalent = "\r"
+    primaryBtn.frame = NSRect(x: width - 135, y: 18, width: 115, height: 28)
+    vfx.addSubview(primaryBtn)
+
+    if let scr = NSScreen.main {
+      let vf = scr.visibleFrame
+      let px = vf.maxX - width - 24
+      let py = vf.maxY - height - 24
+      p.setFrameOrigin(NSPoint(x: px, y: py))
+    } else {
+      p.center()
+    }
+    p.makeKeyAndOrderFront(nil)
+
+    if secondsRemaining > 0 {
+      countdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        self?.tickCountdown()
+      }
+    }
+  }
+
+  private func countdownText(_ sec: Int) -> String {
+    let m = sec / 60
+    let s = sec % 60
+    return isReboot
+      ? String(format: "Automatic restart in %02d:%02d unless snoozed", m, s)
+      : String(format: "Notice closes automatically in %02d:%02d", m, s)
+  }
+
+  @objc private func tickCountdown() {
+    guard !completed else { return }
+    secondsRemaining -= 1
+    if secondsRemaining <= 0 {
+      finish(action: isReboot ? "reboot_now" : "acknowledge", snoozeMinutes: 0)
+    } else {
+      countdownLabel?.stringValue = countdownText(secondsRemaining)
+    }
+  }
+
+  @objc private func handlePrimary() {
+    finish(action: isReboot ? "reboot_now" : "acknowledge", snoozeMinutes: 0)
+  }
+
+  @objc private func handleSnooze() {
+    let mins = snoozePopup?.selectedItem?.tag ?? 60
+    finish(action: "snooze", snoozeMinutes: max(1, mins))
+  }
+
+  @objc private func handleDismiss() {
+    finish(action: "dismiss", snoozeMinutes: 0)
+  }
+
+  @objc private func handleOpenLink() {
+    if let raw = banner.openUrlTarget, let url = URL(string: raw) {
+      NSWorkspace.shared.open(url)
+    }
+    finish(action: "open_url", snoozeMinutes: 0)
+  }
+
+  private func finish(action: String, snoozeMinutes: Int) {
+    guard !completed else { return }
+    completed = true
+    countdownTimer?.invalidate()
+    countdownTimer = nil
+    panel.orderOut(nil)
+    panel.close()
+    onComplete(action, snoozeMinutes)
+  }
+}
+
+// MARK: - Menu Bar Agent Delegate
 
 final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
   private var statusItem: NSStatusItem!
   private var pollTimer: Timer?
   private var baseDir: URL
   private var seenBanners = Set<String>()
+  private var activeBannerControllers: [BannerPanelController] = []
   private var trayConfig: TrayConfig?
 
   override init() {
@@ -83,6 +404,24 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
     let url = baseDir.appendingPathComponent("tray/agent-status.json")
     guard let data = try? Data(contentsOf: url) else { return nil }
     return try? JSONDecoder().decode(AgentStatusInfo.self, from: data)
+  }
+
+  private func readFileVaultSummary() -> String {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/fdesetup")
+    p.arguments = ["status"]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    do {
+      try p.run()
+      p.waitUntilExit()
+      let data = pipe.fileHandleForReading.readDataToEndOfFile()
+      let out = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return out.isEmpty ? "Unknown" : out
+    } catch {
+      return "Unavailable"
+    }
   }
 
   private func reloadConfigAndMenu() {
@@ -164,6 +503,8 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
     let osVer = ProcessInfo.processInfo.operatingSystemVersionString
     let connText = (status?.connected ?? false) ? "Online (\(status?.transport ?? "WSS"))" : "Disconnected"
     let screenOk = CGPreflightScreenCaptureAccess() ? "Granted" : "Needs System Settings Approval"
+    let axOk = AXIsProcessTrusted() ? "Granted" : "Needs Accessibility Approval"
+    let fvStatus = readFileVaultSummary()
 
     let alert = NSAlert()
     alert.messageText = "\(trayConfig?.brandName ?? "Vitrine RMM") — Endpoint Diagnostics"
@@ -172,6 +513,8 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
     macOS: \(osVer)
     Transport: \(connText)
     Screen Capture Permission: \(screenOk)
+    Accessibility Input Control: \(axOk)
+    FileVault: \(fvStatus)
     Support Email: \(trayConfig?.supportEmail ?? "Not Configured")
     Support Phone: \(trayConfig?.supportPhone ?? "Not Configured")
     """
@@ -200,53 +543,31 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func presentInteractiveBanner(_ banner: BannerNoticePayload) {
-    NSApp.activate(ignoringOtherApps: true)
-    let isReboot = (banner.bannerType == "reboot_prompt")
-    let alert = NSAlert()
-    alert.messageText = banner.title ?? (isReboot ? "System Restart Recommended" : "IT Maintenance Notice")
-    alert.informativeText = banner.message ?? "IT Support sent a notification to this endpoint."
-    alert.alertStyle = isReboot ? .warning : .informational
-
-    alert.addButton(withTitle: banner.primaryButtonLabel ?? (isReboot ? "Restart Now" : "Acknowledge"))
-    var snoozePopup: NSPopUpButton?
-    if isReboot || (banner.allowSnooze ?? false) {
-      alert.addButton(withTitle: "Snooze")
-      let pop = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 180, height: 26), pullsDown: false)
-      pop.addItems(withTitles: ["15 minutes", "60 minutes", "240 minutes"])
-      alert.accessoryView = pop
-      snoozePopup = pop
+    weak var weakController: BannerPanelController?
+    let controller = BannerPanelController(banner: banner) { [weak self] actionTaken, snoozeMinutes in
+      guard let self = self else { return }
+      self.postBannerAck(
+        noticeId: banner.noticeId ?? banner.id ?? "",
+        bannerType: banner.bannerType ?? "notice",
+        action: actionTaken,
+        snoozeMinutes: snoozeMinutes
+      )
+      if actionTaken == "reboot_now" {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        task.arguments = ["-e", "tell application \"Finder\" to restart"]
+        try? task.run()
+      }
+      if let c = weakController {
+        self.activeBannerControllers.removeAll { $0 === c }
+      }
     }
-    if let u = banner.openUrlTarget, !u.isEmpty {
-      alert.addButton(withTitle: "Open Link")
-    }
-
-    let response = alert.runModal()
-    var actionTaken = "acknowledged"
-    var snoozeMinutes = 0
-    if response == .alertFirstButtonReturn {
-      actionTaken = isReboot ? "reboot_now" : "acknowledged"
-    } else if response == .alertSecondButtonReturn && snoozePopup != nil {
-      actionTaken = "snoozed"
-      let title = snoozePopup?.titleOfSelectedItem ?? "15 minutes"
-      if title.contains("240") { snoozeMinutes = 240 }
-      else if title.contains("60") { snoozeMinutes = 60 }
-      else { snoozeMinutes = 15 }
-    } else if let u = banner.openUrlTarget, let url = URL(string: u) {
-      actionTaken = "open_url"
-      NSWorkspace.shared.open(url)
-    }
-
-    postBannerAck(bannerType: banner.bannerType ?? "notice", action: actionTaken, snoozeMinutes: snoozeMinutes)
-
-    if actionTaken == "reboot_now" {
-      let task = Process()
-      task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-      task.arguments = ["-e", "tell application \"Finder\" to restart"]
-      try? task.run()
-    }
+    weakController = controller
+    activeBannerControllers.append(controller)
+    controller.show()
   }
 
-  private func postBannerAck(bannerType: String, action: String, snoozeMinutes: Int) {
+  private func postBannerAck(noticeId: String, bannerType: String, action: String, snoozeMinutes: Int) {
     guard let ident = loadIdentity(),
           let srv = ident.vitrineServerUrl,
           let devId = ident.deviceId else { return }
@@ -260,13 +581,18 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
     req.setValue(tok, forHTTPHeaderField: "x-vitrine-agent-token")
     let body: [String: Any] = [
       "deviceId": devId,
+      "noticeId": noticeId,
       "bannerType": bannerType,
       "action": action,
       "snoozeMinutes": snoozeMinutes,
       "acknowledgedBy": NSUserName()
     ]
     req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-    URLSession.shared.dataTask(with: req).resume()
+    let sem = DispatchSemaphore(value: 0)
+    URLSession.shared.dataTask(with: req) { _, _, _ in
+      sem.signal()
+    }.resume()
+    _ = sem.wait(timeout: .now() + 4.0)
   }
 }
 
@@ -280,8 +606,12 @@ struct VitrineHelperEntry {
     }
     if args.contains("--check-permissions") {
       let screenOk = CGPreflightScreenCaptureAccess()
-      print("{\"screenCapture\":\(screenOk ? "true" : "false")}")
+      let axOk = AXIsProcessTrusted()
+      print("{\"screenCapture\":\(screenOk ? "true" : "false"),\"accessibility\":\(axOk ? "true" : "false")}")
       return
+    }
+    if args.contains("--capture-stream") {
+      runCaptureStreamMode(args: args)
     }
     let app = NSApplication.shared
     let delegate = VitrineHelperDelegate()

@@ -25,7 +25,7 @@ import { meshBridge } from './services/meshcentral/index.js';
 import { agentSocketHub } from './services/agent/socketHub.js';
 import { mediaHub } from './services/media/mediaHub.js';
 import { amtMpsServer } from './services/amt/mpsServer.js';
-import { handleAmtKvmWebSocket } from './services/amt/kvmRedir.js';
+import { handleAmtKvmWebSocket, handleAmtSolWebSocket } from './services/amt/kvmRedir.js';
 import { codeSigningService } from './services/signing/index.js';
 import { startScheduler, stopScheduler } from './services/scheduler/index.js';
 import { isModuleEnabled } from './services/modules/index.js';
@@ -1197,22 +1197,22 @@ async function startServer() {
   });
 
   // ============================================================================
-  // Intel AMT / vPro Hardware KVM Redirection Bridge (/ws/amt-kvm/:deviceId)
+  // Intel AMT / vPro Hardware KVM & Serial-Over-LAN Bridges (/ws/amt-kvm, /ws/amt-sol)
   // ============================================================================
-  server.get('/ws/amt-kvm/:deviceId', { websocket: true }, (rawSocket, req) => {
+  const authorizeAmtWs = (rawSocket: any, req: any): { socket: any; deviceId: string } | null => {
     const socket = (rawSocket as any).socket || rawSocket;
     if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, req.headers.host)) {
       try {
         socket.close(1008, 'Cross-origin WebSocket rejected');
       } catch {}
-      return;
+      return null;
     }
 
     if (!isModuleEnabled('intel_amt')) {
       try {
         socket.close(1008, 'Intel AMT module is disabled');
       } catch {}
-      return;
+      return null;
     }
 
     const params = (req.params || {}) as { deviceId?: string };
@@ -1225,16 +1225,28 @@ async function startServer() {
       try {
         socket.close(1008, 'Authentication required');
       } catch {}
-      return;
+      return null;
     }
     const dev = db.prepare('SELECT tenant_id FROM devices WHERE id = ?').get(deviceId) as { tenant_id?: string } | undefined;
     if (!dev || !canUserAccessTenant(authedUser, dev.tenant_id || null)) {
       try {
         socket.close(1008, 'Device unavailable');
       } catch {}
-      return;
+      return null;
     }
-    void handleAmtKvmWebSocket(socket, deviceId);
+    return { socket, deviceId };
+  };
+
+  server.get('/ws/amt-kvm/:deviceId', { websocket: true }, (rawSocket, req) => {
+    const ctx = authorizeAmtWs(rawSocket, req);
+    if (!ctx) return;
+    void handleAmtKvmWebSocket(ctx.socket, ctx.deviceId);
+  });
+
+  server.get('/ws/amt-sol/:deviceId', { websocket: true }, (rawSocket, req) => {
+    const ctx = authorizeAmtWs(rawSocket, req);
+    if (!ctx) return;
+    void handleAmtSolWebSocket(ctx.socket, ctx.deviceId);
   });
 
   // ============================================================================

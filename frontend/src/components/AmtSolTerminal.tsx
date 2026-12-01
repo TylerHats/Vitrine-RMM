@@ -1,0 +1,200 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Terminal as XTerm } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import '@xterm/xterm/css/xterm.css';
+import { RefreshCw, Cpu, Zap, ShieldAlert } from 'lucide-react';
+import { dispatchDeviceAmtPower, fetchWsTicket } from '../services/api.js';
+
+interface AmtSolTerminalProps {
+  deviceId: string;
+  hostname: string;
+}
+
+/**
+ * Hardware Serial-Over-LAN (SOL) terminal bridged via `/ws/amt-sol/:deviceId`
+ * to `@xterm/xterm` for BIOS Setup, EFI shells, and headless serial recovery.
+ */
+export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostname }) => {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const termRef = useRef<XTerm | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
+  const [bootingBios, setBootingBios] = useState(false);
+  const [solStatus, setSolStatus] = useState<{ state: string; transport: string; detail: string }>({
+    state: 'connecting',
+    transport: 'CIRA / TCP',
+    detail: `Opening Intel AMT Serial-Over-LAN session for ${hostname}...`
+  });
+
+  useEffect(() => {
+    const container = hostRef.current;
+    if (!container) return;
+
+    let cancelled = false;
+    let ws: WebSocket | null = null;
+    const term = new XTerm({
+      cursorBlink: true,
+      fontSize: 13,
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+      theme: {
+        background: '#070b14',
+        foreground: '#e2e8f0',
+        cursor: '#38bdf8'
+      },
+      convertEol: true
+    });
+    const fitAddon = new FitAddon();
+    term.loadAddon(fitAddon);
+    container.innerHTML = '';
+    term.open(container);
+    try {
+      fitAddon.fit();
+    } catch {}
+    termRef.current = term;
+
+    term.writeln(`\x1b[36m[Intel AMT SOL]\x1b[0m Connecting to ${hostname} (/ws/amt-sol/${deviceId})...`);
+
+    const onDataDisp = term.onData((data) => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'data', data }));
+      }
+    });
+
+    const ro = new ResizeObserver(() => {
+      try {
+        fitAddon.fit();
+      } catch {}
+    });
+    ro.observe(container);
+
+    (async () => {
+      let query = '';
+      try {
+        const tk = await fetchWsTicket();
+        if (tk?.ticket) query = `?ticket=${encodeURIComponent(tk.ticket)}`;
+      } catch {}
+      if (cancelled) return;
+
+      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${wsProto}//${window.location.host}/ws/amt-sol/${encodeURIComponent(deviceId)}${query}`);
+      wsRef.current = ws;
+
+      ws.onmessage = (ev) => {
+        if (cancelled) return;
+        if (typeof ev.data === 'string') {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === 'data' && typeof msg.data === 'string') {
+              term.write(msg.data);
+            } else if (msg.type === 'amt_status') {
+              const st = String(msg.state || 'info');
+              const dt = String(msg.detail || '');
+              setSolStatus({
+                state: st,
+                transport: msg.transport ? String(msg.transport).toUpperCase() : 'CIRA / TCP',
+                detail: dt
+              });
+              if (dt) {
+                const color = st === 'connected' ? '32' : st === 'error' || st === 'unavailable' ? '31' : '36';
+                term.writeln(`\r\n\x1b[${color}m[AMT SOL ${st.toUpperCase()}]\x1b[0m ${dt}`);
+              }
+            }
+          } catch {}
+        }
+      };
+
+      ws.onerror = () => {
+        if (!cancelled) {
+          setSolStatus((prev) => ({
+            ...prev,
+            state: 'unavailable',
+            detail: prev.detail || 'Intel AMT SOL WebSocket connection closed.'
+          }));
+        }
+      };
+    })();
+
+    return () => {
+      cancelled = true;
+      onDataDisp.dispose();
+      ro.disconnect();
+      try {
+        ws?.close();
+      } catch {}
+      try {
+        term.dispose();
+      } catch {}
+    };
+  }, [deviceId, hostname, retrySeq]);
+
+  const handleSendBreak = () => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'break' }));
+      termRef.current?.writeln('\r\n\x1b[33m[AMT SOL]\x1b[0m Sent RS-232 serial BREAK signal.');
+    }
+  };
+
+  const handleSendCad = () => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'ctrl_alt_del' }));
+      termRef.current?.writeln('\r\n\x1b[33m[AMT SOL]\x1b[0m Sent serial Delete / Reboot sequence.');
+    }
+  };
+
+  const handleBootBiosSol = async () => {
+    setBootingBios(true);
+    try {
+      const res = await dispatchDeviceAmtPower(deviceId, 'boot_sol');
+      termRef.current?.writeln(
+        `\r\n\x1b[${res.success ? '32' : '31'}m[AMT WS-MAN]\x1b[0m ${res.detail || res.error || 'Boot-to-BIOS (SOL) dispatched'}`
+      );
+    } finally {
+      setBootingBios(false);
+    }
+  };
+
+  return (
+    <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: '#070b14' }} id="amt-sol-terminal-view">
+      <div
+        style={{
+          padding: '0.45rem 1rem',
+          background: 'rgba(15, 23, 42, 0.95)',
+          borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '0.5rem',
+          fontSize: '0.73rem',
+          color: 'var(--text-dim)'
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+          <span className={`status-pill ${solStatus.state === 'connected' ? 'status-online' : 'status-reboot'}`} style={{ fontSize: '0.68rem' }}>
+            {solStatus.state === 'connected' ? 'AMT SOL ACTIVE' : solStatus.state.toUpperCase()}
+          </span>
+          <span>
+            <Cpu size={12} style={{ verticalAlign: 'middle', marginRight: '0.3rem' }} />
+            {solStatus.transport} • {solStatus.detail}
+          </span>
+        </div>
+        <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+          <button type="button" className="btn-glass" style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }} disabled={bootingBios} onClick={handleBootBiosSol}>
+            <Zap size={12} /> {bootingBios ? 'Rebooting...' : 'Boot BIOS (SOL)'}
+          </button>
+          <button type="button" className="btn-glass" style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }} onClick={handleSendBreak}>
+            Send Break
+          </button>
+          <button type="button" className="btn-glass" style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }} onClick={handleSendCad}>
+            <ShieldAlert size={12} /> Serial Del
+          </button>
+          <button type="button" className="btn-glass btn-primary" style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }} onClick={() => setRetrySeq((s) => s + 1)}>
+            <RefreshCw size={12} /> Reconnect SOL
+          </button>
+        </div>
+      </div>
+
+      <div ref={hostRef} style={{ flex: 1, padding: '0.5rem', minHeight: '340px' }} />
+    </div>
+  );
+};

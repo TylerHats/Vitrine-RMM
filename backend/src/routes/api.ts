@@ -8242,7 +8242,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     if (!access.allowed || !access.device) return reply;
     const dev = access.device;
 
-    const body = (request.body || {}) as { mode?: 'interactive' | 'view_only' | 'ghost' | 'amt_kvm' };
+    const body = (request.body || {}) as { mode?: 'interactive' | 'view_only' | 'ghost' | 'amt_kvm' | 'amt_sol' };
     const mode = body.mode || 'interactive';
     if (
       mode === 'ghost' &&
@@ -8256,7 +8256,7 @@ export async function registerApiRoutes(server: FastifyInstance) {
     }
     const settings = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as any;
 
-    if (mode === 'amt_kvm') {
+    if (mode === 'amt_kvm' || mode === 'amt_sol') {
       const cpuStr = String(dev.cpu_model || '');
       const nonIntel = /\b(amd|ryzen|epyc|threadripper|athlon|apple|arm|aarch64|qualcomm|snapdragon)\b/i.test(cpuStr);
       if (dev.os_type === 'macos' || nonIntel || (!dev.amt_supported && !dev.amt_provisioned)) {
@@ -8264,12 +8264,43 @@ export async function registerApiRoutes(server: FastifyInstance) {
           success: false,
           error:
             dev.os_type === 'macos'
-              ? 'Intel AMT / vPro KVM is not supported on macOS hardware.'
+              ? 'Intel AMT / vPro KVM/SOL is not supported on macOS hardware.'
               : nonIntel
-                ? `Endpoint CPU (${cpuStr}) does not support Intel vPro / AMT hardware KVM.`
+                ? `Endpoint CPU (${cpuStr}) does not support Intel vPro / AMT hardware KVM/SOL.`
                 : 'Intel vPro / AMT has not been detected or provisioned on this endpoint.'
         });
       }
+      const amtSessionId = `rsess-amt-${crypto.randomUUID().slice(0, 8)}`;
+      const amtWsPath = mode === 'amt_sol' ? `/ws/amt-sol/${id}` : `/ws/amt-kvm/${id}`;
+      db.prepare(`
+        INSERT INTO audit_logs (id, username, device_id, action, details)
+        VALUES (?, ?, ?, 'Intel AMT Out-of-Band Session Initiated', ?)
+      `).run(
+        `aud-amt-${crypto.randomUUID()}`,
+        getActorUsername(request),
+        id,
+        `Opened ${mode} Intel AMT session (${amtSessionId}) for ${dev.hostname}`
+      );
+      return {
+        success: true,
+        sessionId: amtSessionId,
+        deviceId: id,
+        hostname: dev.hostname,
+        osType: dev.os_type,
+        mode,
+        transport: mode,
+        nativeWssConnected: false,
+        mediaWsPath: amtWsPath,
+        displayDriver: mode === 'amt_sol' ? 'Intel AMT Serial-Over-LAN (SOL)' : 'Intel AMT Silicon KVMR (RFB)',
+        meshRelayUrl: null,
+        serverUrl: null,
+        meshRelayError: null,
+        shareLinkSource: 'vitrine_intel_amt',
+        meshBridgeConnected: false,
+        ghostArchitecture: null,
+        recordingEnabled: false,
+        visualIndicator: false
+      };
     }
 
     let policyConsentRequired = false;
@@ -8283,11 +8314,10 @@ export async function registerApiRoutes(server: FastifyInstance) {
       roleLower.includes('server') ||
       roleLower.includes('controller') ||
       roleLower.includes('hypervisor') ||
-      mode === 'ghost' ||
-      mode === 'amt_kvm';
+      mode === 'ghost';
     const requireConsent = policyConsentRequired && !isUnattended;
 
-    const nativeWssConnected = mode !== 'amt_kvm' && agentSocketHub.isConnected(id);
+    const nativeWssConnected = agentSocketHub.isConnected(id);
     if (nativeWssConnected) {
       const sessionId = `rsess-${crypto.randomUUID().slice(0, 8)}`;
       const mediaMode = mode === 'ghost' ? 'ghost' : 'interactive';

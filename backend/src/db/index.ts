@@ -1579,6 +1579,8 @@ export function runDatabaseMigrations() {
   safeAddColumn('devices', "smart_details_json TEXT NOT NULL DEFAULT '[]'");
   safeAddColumn('devices', "av_products_json TEXT NOT NULL DEFAULT '[]'");
   safeAddColumn('devices', "oem_drivers_json TEXT NOT NULL DEFAULT '[]'");
+  safeAddColumn('devices', "oem_updates_json TEXT NOT NULL DEFAULT '[]'");
+  safeAddColumn('devices', "oem_tool_status_json TEXT NOT NULL DEFAULT '{}'");
   safeAddColumn('devices', "pending_reboot_reasons_json TEXT NOT NULL DEFAULT '[]'");
   safeAddColumn('software_inventory', "uninstall_command TEXT NOT NULL DEFAULT ''");
   safeAddColumn('software_inventory', "package_manager TEXT NOT NULL DEFAULT ''");

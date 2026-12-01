@@ -7,6 +7,7 @@ import {
   deleteBackupStorageTarget,
   runDeviceResticBackup,
   fetchDeviceResticSnapshots,
+  fetchDeviceResticSnapshotFiles,
   restoreDeviceResticSnapshot
 } from '../services/api.js';
 import { canMutateFleet } from '../utils/permissions.js';
@@ -21,7 +22,7 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
   const canMutate = canMutateFleet(currentUser);
   const [targets, setTargets] = useState<any[]>([]);
   const [name, setName] = useState('');
-  const [targetType, setTargetType] = useState<'local' | 'smb' | 'nfs' | 's3'>('s3');
+  const [targetType, setTargetType] = useState<'local' | 'smb' | 'nfs' | 's3' | 'rest'>('s3');
   const [endpointOrPath, setEndpointOrPath] = useState('');
   const [bucketOrShare, setBucketOrShare] = useState('');
   const [username, setUsername] = useState('');
@@ -32,6 +33,10 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
   const [selectedTargetId, setSelectedTargetId] = useState('');
   const [snapshots, setSnapshots] = useState<any[]>([]);
   const [restorePath, setRestorePath] = useState('/tmp/vitrine-restore');
+  const [browsingSnapshotId, setBrowsingSnapshotId] = useState<string | null>(null);
+  const [snapshotFiles, setSnapshotFiles] = useState<Array<{ path: string; name: string; type: string; size?: number }>>([]);
+  const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
+  const [fileFilter, setFileFilter] = useState('');
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(() => {
@@ -82,7 +87,7 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
           Endpoint File &amp; Folder Backups (Auto-Restic)
         </h2>
         <span style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
-          Configure Local, SMB, NFS, or S3-compatible Restic repositories with automatic endpoint agent installation, initialization, snapshots &amp; restore
+          Configure Local, auto-mounted SMB/NFS shares, S3/B2, or append-only Restic REST repositories with encrypted snapshots &amp; granular file recovery
         </span>
       </div>
 
@@ -114,19 +119,28 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
               <label className="form-label">Backend Type</label>
               <select className="glass-select" value={targetType} onChange={(e) => setTargetType(e.target.value as any)}>
                 <option value="s3">S3 / Backblaze / MinIO</option>
-                <option value="smb">SMB / CIFS Share</option>
-                <option value="nfs">NFS Mount Path</option>
+                <option value="rest">Restic REST Server (Append-Only)</option>
+                <option value="smb">SMB / CIFS Share (Auto-Mount)</option>
+                <option value="nfs">NFS Export / Mount Path</option>
                 <option value="local">Local / USB Path</option>
               </select>
             </div>
             <div>
-              <label className="form-label">{targetType === 's3' ? 'S3 Endpoint Host' : 'Repository Path'}</label>
+              <label className="form-label">{targetType === 's3' || targetType === 'rest' ? 'Endpoint Host' : 'Repository Path'}</label>
               <input
                 className="glass-input"
                 required
                 value={endpointOrPath}
                 onChange={(e) => setEndpointOrPath(e.target.value)}
-                placeholder={targetType === 's3' ? 's3.us-west-004.backblazeb2.com' : '/mnt/backups/endpoints'}
+                placeholder={
+                  targetType === 's3'
+                    ? 's3.us-west-004.backblazeb2.com'
+                    : targetType === 'rest'
+                      ? 'restic.example.com:8000'
+                      : targetType === 'smb'
+                        ? '//fileserver.local/backups'
+                        : '/mnt/backups/endpoints'
+                }
               />
             </div>
             <div>
@@ -266,30 +280,120 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
                   <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>{(s.paths || []).join(', ')}</div>
                 </div>
                 {canMutate && (
-                  <button
-                    type="button"
-                    className="btn-glass"
-                    style={{ fontSize: '0.72rem' }}
-                    disabled={busy}
-                    onClick={async () => {
-                      setBusy(true);
-                      try {
-                        const r = await restoreDeviceResticSnapshot(selectedDeviceId, {
-                          targetId: selectedTargetId,
-                          snapshotId: s.id,
-                          restorePath
-                        });
-                        setNotice(r.success ? `✓ Snapshot restored to ${restorePath}` : `Error: ${r.error || 'Restore failed'}`);
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}
-                  >
-                    <RotateCcw size={12} /> Restore Here
-                  </button>
+                  <div style={{ display: 'flex', gap: '0.4rem' }}>
+                    <button
+                      type="button"
+                      className="btn-glass"
+                      style={{ fontSize: '0.72rem' }}
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        setBrowsingSnapshotId(s.short_id || s.id);
+                        setSelectedFiles([]);
+                        try {
+                          const fRes = await fetchDeviceResticSnapshotFiles(selectedDeviceId, s.short_id || s.id, selectedTargetId);
+                          setSnapshotFiles(fRes.files || []);
+                          setNotice(`Indexed ${fRes.files?.length || 0} item(s) in snapshot ${s.short_id || s.id}.`);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      Browse Files
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-glass"
+                      style={{ fontSize: '0.72rem' }}
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          const r = await restoreDeviceResticSnapshot(selectedDeviceId, {
+                            targetId: selectedTargetId,
+                            snapshotId: s.id,
+                            restorePath
+                          });
+                          setNotice(r.success ? `✓ Snapshot restored to ${restorePath}` : `Error: ${r.error || 'Restore failed'}`);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      <RotateCcw size={12} /> Restore All
+                    </button>
+                  </div>
                 )}
               </div>
             ))}
+            {browsingSnapshotId && (
+              <div style={{ marginTop: '0.5rem', padding: '0.75rem', borderRadius: '8px', background: 'rgba(15, 23, 42, 0.55)', border: '1px solid var(--glass-border)', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <strong style={{ fontSize: '0.82rem' }}>
+                    Granular File Browser — Snapshot <code>{browsingSnapshotId}</code>
+                  </strong>
+                  <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center' }}>
+                    <input
+                      className="glass-input"
+                      style={{ padding: '0.2rem 0.5rem', fontSize: '0.74rem', width: '180px' }}
+                      placeholder="Filter paths..."
+                      value={fileFilter}
+                      onChange={(e) => setFileFilter(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-glass btn-primary"
+                      style={{ fontSize: '0.72rem', padding: '0.22rem 0.6rem' }}
+                      disabled={busy || selectedFiles.length === 0}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          const r = await restoreDeviceResticSnapshot(selectedDeviceId, {
+                            targetId: selectedTargetId,
+                            snapshotId: browsingSnapshotId,
+                            restorePath,
+                            includePaths: selectedFiles
+                          });
+                          setNotice(r.success ? `✓ Restored ${selectedFiles.length} item(s) to ${restorePath}` : `Error: ${r.error || 'Restore failed'}`);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      Restore Selected ({selectedFiles.length})
+                    </button>
+                  </div>
+                </div>
+                <div style={{ maxHeight: '190px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                  {snapshotFiles
+                    .filter((f) => !fileFilter.trim() || f.path.toLowerCase().includes(fileFilter.toLowerCase()))
+                    .slice(0, 120)
+                    .map((f) => {
+                      const checked = selectedFiles.includes(f.path);
+                      return (
+                        <label key={f.path} style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.74rem', cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) =>
+                              setSelectedFiles((prev) =>
+                                e.target.checked ? Array.from(new Set([...prev, f.path])) : prev.filter((x) => x !== f.path)
+                              )
+                            }
+                          />
+                          <code>{f.path}</code>
+                          <span style={{ color: 'var(--text-dim)', marginLeft: 'auto' }}>
+                            {f.type}{typeof f.size === 'number' ? ` • ${Math.round(f.size / 1024)} KB` : ''}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  {snapshotFiles.length === 0 && (
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>No file nodes indexed in snapshot.</div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

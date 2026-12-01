@@ -570,6 +570,17 @@ inline bool executeAgentTask(
     std::string chosen = "dismiss";
     int snoozeMin = 0;
 #ifdef __APPLE__
+    std::string chosen = "acknowledge";
+    int snoozeMin = 0;
+    // VitrineHelper.app / VitrineHelper process polls trayDir/inbox/ and displays floating glassmorphic NSWindow banners.
+    // Only fall back to osascript modal dialog if VitrineHelper is not currently running.
+    int hEc = 1;
+    std::string hSo, hSe;
+    runCommandWithTimeout("pgrep -x VitrineHelper >/dev/null 2>&1", "bash", {}, 5, hEc, hSo, hSe);
+    if (hEc == 0) {
+      sendTaskResult(srvUrl, token, deviceId, taskId, 0, "Banner delivered to macOS VitrineHelper NSWindow", "", "", allowSelfSigned, ws);
+      return true;
+    }
     std::map<std::string, std::string> envVars;
     envVars["VITRINE_B_TITLE"] = title;
     envVars["VITRINE_B_MSG"] = msg;
@@ -580,6 +591,7 @@ inline bool executeAgentTask(
         : "osascript -e 'button returned of (display dialog (system attribute \"VITRINE_B_MSG\") with title (system attribute \"VITRINE_B_TITLE\") buttons {\"Dismiss\", \"Acknowledge\"} default button \"Acknowledge\")'";
     runCommandWithTimeout(script, "bash", envVars, 120, ec, so, se);
     std::string btn = trimStr(so);
+    chosen = "dismiss";
     if (btn == "Acknowledge") chosen = "acknowledge";
     else if (btn == "Reboot Now") chosen = "reboot_now";
     else if (btn.find("Snooze") != std::string::npos) { chosen = "snooze"; snoozeMin = 60; }
@@ -729,6 +741,38 @@ fi
     return false;
   }
 
+  if (ttype == "filevault_escrow") {
+#ifdef __APPLE__
+    std::string statusTxt = trimStr(runSimpleCmd("fdesetup status 2>/dev/null || true"));
+    std::string prk = trimStr(payload.getStr("personalRecoveryKey", payload.getStr("prk")));
+    if (prk.empty()) {
+      for (const std::string& p : {baseDir + "/filevault-prk.txt", baseDir + "/.filevault-prk", std::string("/Library/Application Support/vitrineagent/filevault-prk.txt")}) {
+        std::string cand = trimStr(readTextFile(p));
+        if (cand.size() >= 8) {
+          prk = cand;
+          break;
+        }
+      }
+    }
+    std::ostringstream fvJs;
+    fvJs << "{\"status\":\"" << jsonEscape(statusTxt.empty() ? "FileVault Active" : statusTxt) << "\"";
+    if (prk.size() >= 8) fvJs << ",\"personalRecoveryKey\":\"" << jsonEscape(prk) << "\"";
+    fvJs << "}";
+    HttpResponse fvr = httpPostJson(srvUrl + "/api/agent/filevault-escrow", fvJs.str(),
+        {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", token}}, allowSelfSigned, 8000);
+    if (fvr.statusCode >= 200 && fvr.statusCode < 300 && prk.size() >= 8) {
+      ::unlink((baseDir + "/filevault-prk.txt").c_str());
+      ::unlink((baseDir + "/.filevault-prk").c_str());
+      ::unlink("/Library/Application Support/vitrineagent/filevault-prk.txt");
+    }
+    sendTaskResult(srvUrl, token, deviceId, taskId, (fvr.statusCode >= 200 && fvr.statusCode < 300) ? 0 : 1,
+        fvr.body, "", "", allowSelfSigned, ws);
+#else
+    sendTaskResult(srvUrl, token, deviceId, taskId, 0, "FileVault escrow applies to macOS endpoints only.", "", "", allowSelfSigned, ws);
+#endif
+    return true;
+  }
+
   if (ttype == "script" || ttype == "run_script" || ttype == "patch_scan" ||
       ttype == "patch_install" || ttype == "software_deploy" || ttype == "backup_job") {
     std::string code = payload.getStr("code");
@@ -761,6 +805,47 @@ fi
 
   sendTaskResult(srvUrl, token, deviceId, taskId, 0, "Task acknowledged", "", "", allowSelfSigned, ws);
   return true;
+}
+
+inline void tryEscrowMacOsFileVault(
+    const std::string& baseDir,
+    const std::string& srvUrl,
+    const std::string& token,
+    bool allowSelfSigned,
+    std::string& lastStatusOut) {
+#ifdef __APPLE__
+  std::string statusTxt = trimStr(runSimpleCmd("fdesetup status 2>/dev/null || true"));
+  if (statusTxt.empty()) statusTxt = "FileVault Status Unknown";
+  std::string prkPathFound;
+  std::string prk;
+  for (const std::string& p : {
+           baseDir + "/filevault-prk.txt",
+           baseDir + "/.filevault-prk",
+           std::string("/Library/Application Support/vitrineagent/filevault-prk.txt"),
+           std::string("/Library/Application Support/vitrineagent/recovery-key.txt")}) {
+    std::string cand = trimStr(readTextFile(p));
+    if (cand.size() >= 8) {
+      prk = cand;
+      prkPathFound = p;
+      break;
+    }
+  }
+  if (prk.empty() && statusTxt == lastStatusOut) return;
+  std::ostringstream fvJs;
+  fvJs << "{\"status\":\"" << jsonEscape(statusTxt) << "\"";
+  if (!prk.empty()) fvJs << ",\"personalRecoveryKey\":\"" << jsonEscape(prk) << "\"";
+  fvJs << "}";
+  HttpResponse res = httpPostJson(srvUrl + "/api/agent/filevault-escrow", fvJs.str(),
+      {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", token}}, allowSelfSigned, 6000);
+  if (res.statusCode >= 200 && res.statusCode < 300) {
+    lastStatusOut = statusTxt;
+    if (!prkPathFound.empty()) {
+      ::unlink(prkPathFound.c_str());
+    }
+  }
+#else
+  (void)baseDir; (void)srvUrl; (void)token; (void)allowSelfSigned; (void)lastStatusOut;
+#endif
 }
 
 inline void handleRpcExec(WsClient& ws, const JsonVal& msg) {
