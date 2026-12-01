@@ -40,7 +40,7 @@ jobs:
 
       - name: Compile Universal Swift Menu Bar & GUI Helper (arm64 + x86_64)
         run: |
-          SWIFT_FRAMEWORKS="-framework Cocoa -framework CoreGraphics -framework CoreMedia -framework CoreImage -framework ApplicationServices -framework ImageIO -weak_framework ScreenCaptureKit"
+          SWIFT_FRAMEWORKS="-framework Cocoa -framework CoreGraphics -framework CoreMedia -framework CoreImage -framework ApplicationServices -framework ImageIO -Xlinker -weak_framework -Xlinker ScreenCaptureKit"
           swiftc -O -parse-as-library -target arm64-apple-macosx12.0 $SWIFT_FRAMEWORKS \
             backend/macos-helper/VitrineHelper.swift -o dist-macos/VitrineHelper-arm64
           swiftc -O -parse-as-library -target x86_64-apple-macosx12.0 $SWIFT_FRAMEWORKS \

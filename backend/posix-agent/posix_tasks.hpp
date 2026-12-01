@@ -570,8 +570,7 @@ inline bool executeAgentTask(
     std::string chosen = "dismiss";
     int snoozeMin = 0;
 #ifdef __APPLE__
-    std::string chosen = "acknowledge";
-    int snoozeMin = 0;
+    chosen = "acknowledge";
     // VitrineHelper.app / VitrineHelper process polls trayDir/inbox/ and displays floating glassmorphic NSWindow banners.
     // Only fall back to osascript modal dialog if VitrineHelper is not currently running.
     int hEc = 1;

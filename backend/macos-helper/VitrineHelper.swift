@@ -181,7 +181,7 @@ func runCaptureStreamMode(args: [String]) -> Never {
 
 // MARK: - Glassmorphic Floating Banner NSPanel (NSWindow)
 
-final class BannerPanelController {
+final class BannerPanelController: NSObject {
   private let banner: BannerNoticePayload
   private let isReboot: Bool
   private let onComplete: (_ action: String, _ snoozeMinutes: Int) -> Void
@@ -198,6 +198,7 @@ final class BannerPanelController {
     self.isReboot = (banner.bannerType == "reboot_prompt")
     self.onComplete = onComplete
     self.secondsRemaining = max(0, banner.countdownSec ?? 0)
+    super.init()
   }
 
   func show() {
