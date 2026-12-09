@@ -32,6 +32,6 @@
     "@types/pdfkit": "^0.17.7",
     "@types/ws": "^8.5.14",
     "tsx": "^4.23.15",
-    "typescript": "^5.7.3"
+    "typescript": "^7.0.2"
   }
 }
