@@ -46,11 +46,19 @@ LABEL org.opencontainers.image.title="Vitrine RMM" \
 WORKDIR /app
 
 # Runtime tools: tini init reaper, TLS cert generation (Intel AMT CIRA MPS), and HTTPS trust
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     tini \
     openssl \
     ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+              /usr/local/lib/node_modules/npm \
+              /usr/local/lib/node_modules/corepack \
+              /usr/local/bin/npm \
+              /usr/local/bin/npx \
+              /usr/local/bin/corepack \
+              /opt/yarn* \
+              /usr/local/bin/yarn \
+              /usr/local/bin/yarnpkg
 
 # Slim static multi-arch ffmpeg binary (linux/amd64 & linux/arm64) for native WSS .webm session recording
 COPY --from=mwader/static-ffmpeg:9.1 /ffmpeg /usr/local/bin/ffmpeg
