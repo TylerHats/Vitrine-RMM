@@ -103,6 +103,13 @@ if [ "$USE_LLVM_UCRT" -eq 1 ]; then
     fi
   done < <("$CXX" -E -Wp,-v -x c++ /dev/null 2>&1 | sed -n '/#include <\.\.\.> search starts here:/,/End of search list\./p' | grep '^ ' || true)
 
+  TRIVIAL_INIT_FLAGS=()
+  if clang++ --target=x86_64-w64-mingw32 -ftrivial-auto-var-init=zero -c -x c++ /dev/null -o /dev/null 2>/dev/null; then
+    TRIVIAL_INIT_FLAGS=(-ftrivial-auto-var-init=zero)
+  elif clang++ --target=x86_64-w64-mingw32 -ftrivial-auto-var-init=zero -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang -c -x c++ /dev/null -o /dev/null 2>/dev/null; then
+    TRIVIAL_INIT_FLAGS=(-ftrivial-auto-var-init=zero -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang)
+  fi
+
   COMMON_FLAGS=(
     --target=x86_64-w64-mingw32
     -fuse-ld=lld
@@ -124,7 +131,7 @@ if [ "$USE_LLVM_UCRT" -eq 1 ]; then
     -Wformat-security
     -Wno-unused-parameter
     -fstack-protector-strong
-    -ftrivial-auto-var-init=zero
+    ${TRIVIAL_INIT_FLAGS[@]+"${TRIVIAL_INIT_FLAGS[@]}"}
     -fno-strict-overflow
     -nostdlib
     -Wl,--subsystem,windows
