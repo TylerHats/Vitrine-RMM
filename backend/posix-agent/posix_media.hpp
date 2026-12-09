@@ -9,14 +9,19 @@
 #include <fcntl.h>
 #include <mutex>
 #include <poll.h>
+#include <setjmp.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <thread>
 
 #ifdef __APPLE__
 #include <ApplicationServices/ApplicationServices.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <mach-o/dyld.h>
+#include <pwd.h>
+#include <sys/un.h>
 #include <util.h>
 #else
 #include <grp.h>
@@ -24,6 +29,67 @@
 #endif
 
 namespace vitrine_posix {
+
+#ifndef __APPLE__
+inline thread_local sigjmp_buf g_vitrineX11IoJmp{};
+inline thread_local bool g_vitrineX11IoArmed = false;
+
+extern "C" inline int vitrineX11ErrorHandler(void*, void*) {
+  return 0;
+}
+
+extern "C" inline int vitrineX11IoErrorHandler(void*) {
+  if (g_vitrineX11IoArmed) {
+    g_vitrineX11IoArmed = false;
+    siglongjmp(g_vitrineX11IoJmp, 1);
+  }
+  return 0;
+}
+
+struct VitrineXRRScreenResources {
+  unsigned long timestamp;
+  unsigned long configTimestamp;
+  int ncrtc;
+  unsigned long* crtcs;
+  int noutput;
+  unsigned long* outputs;
+  int nmode;
+  void* modes;
+};
+
+struct VitrineXRROutputInfo {
+  unsigned long timestamp;
+  unsigned long crtc;
+  char* name;
+  int nameLen;
+  unsigned long mm_width;
+  unsigned long mm_height;
+  unsigned short connection;
+  unsigned short subpixel_order;
+  int ncrtc;
+  unsigned long* crtcs;
+  int nclone;
+  unsigned long* clones;
+  int nmode;
+  int npreferred;
+  unsigned long* modes;
+};
+
+struct VitrineXRRCrtcInfo {
+  unsigned long timestamp;
+  int x;
+  int y;
+  unsigned int width;
+  unsigned int height;
+  unsigned long mode;
+  unsigned short rotation;
+  int noutput;
+  unsigned long* outputs;
+  unsigned short rotations;
+  int npossible;
+  unsigned long* possible;
+};
+#endif
 
 struct VitrineXImage;
 
@@ -56,6 +122,216 @@ struct VitrineXImage {
   VitrineXImageFuncs f;
 };
 
+#ifndef __APPLE__
+struct VitrineX11Fns {
+  void* (*open)(const char*) = nullptr;
+  int (*close)(void*) = nullptr;
+  int (*screen)(void*) = nullptr;
+  unsigned long (*root)(void*, int) = nullptr;
+  int (*width)(void*, int) = nullptr;
+  int (*height)(void*, int) = nullptr;
+  VitrineXImage* (*getImage)(void*, unsigned long, int, int, unsigned int, unsigned int, unsigned long, int) = nullptr;
+  int (*destroyImg)(VitrineXImage*) = nullptr;
+  unsigned long (*strKeysym)(const char*) = nullptr;
+  unsigned int (*keycode)(void*, unsigned long) = nullptr;
+  unsigned long (*keycodeToKeysym)(void*, unsigned int, int) = nullptr;
+  int (*flush)(void*) = nullptr;
+  void (*setAuth)(char*, int, char*, int) = nullptr;
+  typedef int (*VitrineXErrFn)(void*, void*);
+  typedef int (*VitrineXIoErrFn)(void*);
+  VitrineXErrFn (*setErr)(VitrineXErrFn) = nullptr;
+  VitrineXIoErrFn (*setIoErr)(VitrineXIoErrFn) = nullptr;
+  int (*motion)(void*, int, int, int, unsigned long) = nullptr;
+  int (*button)(void*, unsigned int, int, unsigned long) = nullptr;
+  int (*key)(void*, unsigned int, int, unsigned long) = nullptr;
+  VitrineXRRScreenResources* (*xrrGetResCur)(void*, unsigned long) = nullptr;
+  VitrineXRRScreenResources* (*xrrGetRes)(void*, unsigned long) = nullptr;
+  void (*xrrFreeRes)(VitrineXRRScreenResources*) = nullptr;
+  VitrineXRROutputInfo* (*xrrGetOut)(void*, VitrineXRRScreenResources*, unsigned long) = nullptr;
+  void (*xrrFreeOut)(VitrineXRROutputInfo*) = nullptr;
+  VitrineXRRCrtcInfo* (*xrrGetCrtc)(void*, VitrineXRRScreenResources*, unsigned long) = nullptr;
+  void (*xrrFreeCrtc)(VitrineXRRCrtcInfo*) = nullptr;
+  unsigned long (*xrrGetPrimary)(void*, unsigned long) = nullptr;
+};
+
+struct X11PodDisplayRect {
+  int left;
+  int top;
+  int width;
+  int height;
+  int primary;
+  char name[64];
+};
+
+// POD-only helpers so siglongjmp never unwinds across non-trivial C++ frames
+inline __attribute__((noinline)) void* x11PodOpenDisplay(
+    const VitrineX11Fns* fns,
+    const char* dispName,
+    char* protoMut,
+    int protoLen,
+    char* ckMut,
+    int ckLen,
+    bool* outIoErr) {
+  *outIoErr = false;
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return nullptr;
+  }
+  g_vitrineX11IoArmed = true;
+  if (fns->setAuth && protoMut && protoLen > 0 && ckMut && ckLen > 0) {
+    fns->setAuth(protoMut, protoLen, ckMut, ckLen);
+  }
+  void* d = fns->open(dispName);
+  g_vitrineX11IoArmed = false;
+  return d;
+}
+
+inline __attribute__((noinline)) int x11PodQueryDisplays(
+    const VitrineX11Fns* fns,
+    void* disp,
+    unsigned long rootWin,
+    X11PodDisplayRect* outRects,
+    int maxRects,
+    int* outRootW,
+    int* outRootH,
+    int scr,
+    bool* outIoErr) {
+  *outIoErr = false;
+  int count = 0;
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return 0;
+  }
+  g_vitrineX11IoArmed = true;
+  *outRootW = fns->width(disp, scr);
+  *outRootH = fns->height(disp, scr);
+  if (fns->xrrFreeRes && fns->xrrGetCrtc && fns->xrrFreeCrtc) {
+    VitrineXRRScreenResources* res = fns->xrrGetResCur ? fns->xrrGetResCur(disp, rootWin)
+                                                       : (fns->xrrGetRes ? fns->xrrGetRes(disp, rootWin) : nullptr);
+    if (res) {
+      unsigned long primaryOut = fns->xrrGetPrimary ? fns->xrrGetPrimary(disp, rootWin) : 0;
+      for (int ci = 0; ci < res->ncrtc && count < maxRects; ++ci) {
+        VitrineXRRCrtcInfo* ciInfo = fns->xrrGetCrtc(disp, res, res->crtcs[ci]);
+        if (!ciInfo) continue;
+        if (ciInfo->width > 0 && ciInfo->height > 0 && ciInfo->mode != 0) {
+          X11PodDisplayRect r{};
+          r.left = ciInfo->x;
+          r.top = ciInfo->y;
+          r.width = static_cast<int>(ciInfo->width);
+          r.height = static_cast<int>(ciInfo->height);
+          r.primary = 0;
+          std::snprintf(r.name, sizeof(r.name), "Display %d", count + 1);
+          if (fns->xrrGetOut && fns->xrrFreeOut && ciInfo->noutput > 0 && ciInfo->outputs) {
+            for (int oi = 0; oi < ciInfo->noutput; ++oi) {
+              if (ciInfo->outputs[oi] == primaryOut && primaryOut != 0) r.primary = 1;
+              if (oi == 0) {
+                VitrineXRROutputInfo* oInfo = fns->xrrGetOut(disp, res, ciInfo->outputs[0]);
+                if (oInfo) {
+                  if (oInfo->name && oInfo->nameLen > 0) {
+                    int cp = oInfo->nameLen < 60 ? oInfo->nameLen : 60;
+                    std::memcpy(r.name, oInfo->name, static_cast<size_t>(cp));
+                    r.name[cp] = '\0';
+                  }
+                  fns->xrrFreeOut(oInfo);
+                }
+              }
+            }
+          }
+          outRects[count++] = r;
+        }
+        fns->xrrFreeCrtc(ciInfo);
+      }
+      fns->xrrFreeRes(res);
+    }
+  }
+  g_vitrineX11IoArmed = false;
+  return count;
+}
+
+inline __attribute__((noinline)) VitrineXImage* x11PodGetImage(
+    const VitrineX11Fns* fns,
+    void* disp,
+    unsigned long rootWin,
+    int x,
+    int y,
+    unsigned int w,
+    unsigned int h,
+    bool* outIoErr) {
+  *outIoErr = false;
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return nullptr;
+  }
+  g_vitrineX11IoArmed = true;
+  VitrineXImage* img = fns->getImage(disp, rootWin, x, y, w, h, 0xFFFFFFFFul, 2 /* ZPixmap */);
+  g_vitrineX11IoArmed = false;
+  return img;
+}
+
+inline __attribute__((noinline)) void x11PodSendKeyCode(
+    const VitrineX11Fns* fns,
+    void* disp,
+    unsigned int kc,
+    int isDown,
+    bool* outIoErr) {
+  if (!kc || !fns->key) return;
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return;
+  }
+  g_vitrineX11IoArmed = true;
+  fns->key(disp, kc, isDown, 0);
+  g_vitrineX11IoArmed = false;
+}
+
+inline __attribute__((noinline)) void x11PodSendMouse(
+    const VitrineX11Fns* fns,
+    void* disp,
+    int cx,
+    int cy,
+    unsigned int btn,
+    int btnAction /* -1=move only, 0=up, 1=down, 2=click */,
+    bool* outIoErr) {
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return;
+  }
+  g_vitrineX11IoArmed = true;
+  if (fns->motion && cx >= 0 && cy >= 0) {
+    fns->motion(disp, -1, cx, cy, 0);
+  }
+  if (fns->button && btn > 0) {
+    if (btnAction == 2) {
+      fns->button(disp, btn, 1, 0);
+      fns->button(disp, btn, 0, 0);
+    } else if (btnAction == 0 || btnAction == 1) {
+      fns->button(disp, btn, btnAction, 0);
+    }
+  }
+  g_vitrineX11IoArmed = false;
+}
+
+inline __attribute__((noinline)) void x11PodFlush(
+    const VitrineX11Fns* fns,
+    void* disp,
+    bool* outIoErr) {
+  if (!fns->flush) return;
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return;
+  }
+  g_vitrineX11IoArmed = true;
+  fns->flush(disp);
+  g_vitrineX11IoArmed = false;
+}
+#endif
+
 class PosixMediaManager {
  public:
   WsClient* wsPtr = nullptr;
@@ -65,15 +341,20 @@ class PosixMediaManager {
 
   std::string sessionId;
   std::string mode = "interactive";
-  int targetFps = 8;
-  int maxWidth = 1280;
-  int quality = 65;
+  std::atomic<int> targetFps{12};
+  std::atomic<int> maxWidth{1920};
+  std::atomic<int> quality{75};
+  std::atomic<int> selectedMonitorIndex{-1};
+  std::atomic<bool> monitorSwitchRequested{false};
+  std::atomic<bool> macQualityUpdateRequested{false};
 
   pid_t xvfbPid = -1;
   pid_t wmPid = -1;
+  pid_t ghostDbusPid = -1;
   std::string ghostDisplay;
   std::string ghostXauthPath;
   std::string ghostXdgDir;
+  std::string ghostDbusAddr;
   std::vector<pid_t> ghostChildPids;
   bool pendingInitialGhostApp = false;
   std::vector<std::string> pendingLaunches;
@@ -87,6 +368,10 @@ class PosixMediaManager {
     std::string key;
     int keyCode = 0;
     std::string text;
+    bool ctrl = false;
+    bool shift = false;
+    bool alt = false;
+    bool meta = false;
   };
   std::vector<InboundEv> inputEvents;
 
@@ -94,11 +379,19 @@ class PosixMediaManager {
     stop();
   }
 
-  void sendStatus(const std::string& sid, const std::string& state, const std::string& detail, const std::string& ghostDisp = "") {
+  void sendStatus(
+      const std::string& sid,
+      const std::string& state,
+      const std::string& detail,
+      const std::string& ghostDisp = "",
+      const std::string& displaysJson = "",
+      int activeMonitorIdx = -2) {
     if (!wsPtr || !wsPtr->connected) return;
     std::string j = "{\"type\":\"media_status\",\"sessionId\":\"" + jsonEscape(sid) +
         "\",\"state\":\"" + jsonEscape(state) + "\",\"detail\":\"" + jsonEscape(detail) + "\"";
     if (!ghostDisp.empty()) j += ",\"ghostDesktop\":\"" + jsonEscape(ghostDisp) + "\"";
+    if (!displaysJson.empty()) j += ",\"displays\":" + displaysJson;
+    if (activeMonitorIdx >= -1) j += ",\"activeMonitorIndex\":" + std::to_string(activeMonitorIdx);
     j += "}";
     wsPtr->sendText(j);
   }
@@ -110,9 +403,12 @@ class PosixMediaManager {
     if (sessionId.empty()) return;
 
     mode = msg.getStr("mode", "interactive");
-    targetFps = static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(15, msg.getInt("fps", 8))));
-    maxWidth = static_cast<int>(std::max<int64_t>(640, std::min<int64_t>(1920, msg.getInt("maxWidth", 1280))));
-    quality = static_cast<int>(std::max<int64_t>(30, std::min<int64_t>(90, msg.getInt("quality", 65))));
+    targetFps.store(static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(24, msg.getInt("fps", 12)))));
+    maxWidth.store(static_cast<int>(std::max<int64_t>(640, std::min<int64_t>(3840, msg.getInt("maxWidth", 1920)))));
+    quality.store(static_cast<int>(std::max<int64_t>(30, std::min<int64_t>(95, msg.getInt("quality", 75)))));
+    selectedMonitorIndex.store(static_cast<int>(std::max<int64_t>(-1, std::min<int64_t>(32, msg.getInt("monitorIndex", -1)))));
+    monitorSwitchRequested.store(false);
+    macQualityUpdateRequested.store(false);
 
     {
       std::lock_guard<std::mutex> lk(queueMtx);
@@ -148,13 +444,35 @@ class PosixMediaManager {
       return;
     }
     if (mtype == "set_quality") {
-      quality = static_cast<int>(std::max<int64_t>(30, std::min<int64_t>(90, msg.getInt("quality", quality))));
-      targetFps = static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(15, msg.getInt("fps", targetFps))));
+      quality.store(static_cast<int>(std::max<int64_t>(30, std::min<int64_t>(95, msg.getInt("quality", quality.load())))));
+      targetFps.store(static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(24, msg.getInt("fps", targetFps.load())))));
+      maxWidth.store(static_cast<int>(std::max<int64_t>(640, std::min<int64_t>(3840, msg.getInt("maxWidth", maxWidth.load())))));
+      macQualityUpdateRequested.store(true);
+      return;
+    }
+    if (mtype == "select_monitor") {
+      int64_t idx = msg.getInt("monitorIndex", -1);
+      if (idx >= -1 && idx <= 32) {
+        selectedMonitorIndex.store(static_cast<int>(idx));
+        monitorSwitchRequested.store(true);
+      }
+      return;
+    }
+    if (mtype == "send_combo" || mtype == "send_sas") {
+      std::string combo = (mtype == "send_sas") ? "ctrl_alt_del" : toLowerAscii(trimStr(msg.getStr("combo")));
+      if (!combo.empty()) {
+        InboundEv ev;
+        ev.kind = "send_combo";
+        ev.text = std::move(combo);
+        std::lock_guard<std::mutex> lk(queueMtx);
+        if (inputEvents.size() < 256) inputEvents.push_back(std::move(ev));
+      }
       return;
     }
     if (mtype == "media_clipboard") {
       std::string txt = msg.getStr("text");
-      if (!txt.empty()) {
+      if (txt.empty()) txt = msg.getStr("content");
+      if (!txt.empty() && txt.size() <= 65536) {
         InboundEv ev;
         ev.kind = "clipboard";
         ev.text = std::move(txt);
@@ -173,6 +491,10 @@ class PosixMediaManager {
       ev.key = msg.getStr("key");
       ev.keyCode = static_cast<int>(msg.getInt("keyCode", 0));
       ev.text = msg.getStr("text");
+      ev.ctrl = msg.getBool("ctrl", false);
+      ev.shift = msg.getBool("shift", false);
+      ev.alt = msg.getBool("alt", false);
+      ev.meta = msg.getBool("meta", false);
       std::lock_guard<std::mutex> lk(queueMtx);
       if (inputEvents.size() < 256) inputEvents.push_back(std::move(ev));
     }
@@ -188,6 +510,11 @@ class PosixMediaManager {
     const char* pathEnv = ::getenv("PATH");
     std::string pStr = pathEnv ? pathEnv : "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
     for (const auto& name : names) {
+      if (name.empty()) continue;
+      if (name[0] == '/') {
+        if (::access(name.c_str(), X_OK) == 0) return name;
+        continue;
+      }
       std::stringstream ss(pStr);
       std::string dir;
       while (std::getline(ss, dir, ':')) {
@@ -197,6 +524,22 @@ class PosixMediaManager {
       }
     }
     return "";
+  }
+
+  static bool writeFdAll(int fd, const char* buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+      ssize_t w = ::write(fd, buf + off, len - off);
+      if (w > 0) {
+        off += static_cast<size_t>(w);
+      } else if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+        struct pollfd pfd{fd, POLLOUT, 0};
+        if (::poll(&pfd, 1, 500) <= 0) return false;
+      } else {
+        return false;
+      }
+    }
+    return true;
   }
 
   static void terminateProcessGroup(pid_t pid, bool waitReap) {
@@ -222,7 +565,8 @@ class PosixMediaManager {
 
   static std::string resolveSecureRuntimeRoot() {
     std::vector<std::string> candidates;
-    if (::geteuid() == 0) {
+    uid_t myUid = ::geteuid();
+    if (myUid == 0) {
       candidates.push_back("/run/vitrine-agent");
       candidates.push_back("/var/run/vitrine-agent");
     }
@@ -233,15 +577,21 @@ class PosixMediaManager {
       candidates.push_back(std::string(home) + "/.local/state/vitrine-agent");
     }
     for (const auto& dir : candidates) {
-      if (::mkdir(dir.c_str(), 0700) == 0 || errno == EEXIST) {
-        ::chmod(dir.c_str(), 0700);
+      if (::mkdir(dir.c_str(), 0700) == 0) {
         struct stat st{};
-        if (::lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
+        if (::lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && st.st_uid == myUid) {
+          ::chmod(dir.c_str(), 0700);
+          return dir;
+        }
+      } else if (errno == EEXIST) {
+        struct stat st{};
+        if (::lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && st.st_uid == myUid) {
+          ::chmod(dir.c_str(), 0700);
           return dir;
         }
       }
     }
-    return "/tmp";
+    return "";
   }
 
   static void appendBeU16(std::vector<uint8_t>& buf, uint16_t v) {
@@ -268,18 +618,8 @@ class PosixMediaManager {
     buf.insert(buf.end(), cookie, cookie + cookieLen);
   }
 
-  static bool writePrivateXauthFile(const std::string& xauthFile, const std::string& dispNum) {
-    uint8_t cookie[16]{};
-    int rfd = ::open("/dev/urandom", O_RDONLY);
-    if (rfd < 0) return false;
-    ssize_t got = 0;
-    while (got < static_cast<ssize_t>(sizeof(cookie))) {
-      ssize_t n = ::read(rfd, cookie + got, sizeof(cookie) - static_cast<size_t>(got));
-      if (n <= 0) break;
-      got += n;
-    }
-    ::close(rfd);
-    if (got != static_cast<ssize_t>(sizeof(cookie))) return false;
+  static bool writePrivateXauthFile(const std::string& xauthFile, const std::string& dispNum, uint8_t outCookie[16]) {
+    if (!fillCsprngBytes(outCookie, 16)) return false;
 
     char hostBuf[256]{};
     if (::gethostname(hostBuf, sizeof(hostBuf) - 1) != 0 || hostBuf[0] == '\0') {
@@ -287,16 +627,22 @@ class PosixMediaManager {
     }
 
     std::vector<uint8_t> raw;
-    appendXauthEntry(raw, 256 /* FamilyLocal */, hostBuf, dispNum, "MIT-MAGIC-COOKIE-1", cookie, sizeof(cookie));
-    appendXauthEntry(raw, 65535 /* FamilyWild */, "", dispNum, "MIT-MAGIC-COOKIE-1", cookie, sizeof(cookie));
+    appendXauthEntry(raw, 256 /* FamilyLocal */, hostBuf, dispNum, "MIT-MAGIC-COOKIE-1", outCookie, 16);
+    appendXauthEntry(raw, 65535 /* FamilyWild */, "", dispNum, "MIT-MAGIC-COOKIE-1", outCookie, 16);
 
     ::unlink(xauthFile.c_str());
-    int fd = ::open(xauthFile.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = ::open(xauthFile.c_str(), flags, 0600);
     if (fd < 0) return false;
+    setFdCloexec(fd);
     size_t off = 0;
     bool ok = true;
     while (off < raw.size()) {
       ssize_t w = ::write(fd, raw.data() + off, raw.size() - off);
+      if (w < 0 && errno == EINTR) continue;
       if (w <= 0) { ok = false; break; }
       off += static_cast<size_t>(w);
     }
@@ -306,14 +652,82 @@ class PosixMediaManager {
     return ok;
   }
 
+  static bool readXauthCookieForDisplay(
+      const std::string& xauthPath,
+      const std::string& dispStr,
+      std::string& outProto,
+      std::vector<uint8_t>& outCookie) {
+    outProto.clear();
+    outCookie.clear();
+    if (xauthPath.empty()) return false;
+    int fd = ::open(xauthPath.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 262144) {
+      ::close(fd);
+      return false;
+    }
+    std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
+    size_t off = 0;
+    while (off < buf.size()) {
+      ssize_t r = ::read(fd, buf.data() + off, buf.size() - off);
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) break;
+      off += static_cast<size_t>(r);
+    }
+    ::close(fd);
+    buf.resize(off);
+
+    std::string targetNum = dispStr;
+    size_t col = targetNum.find(':');
+    if (col != std::string::npos) targetNum = targetNum.substr(col + 1);
+    size_t dot = targetNum.find('.');
+    if (dot != std::string::npos) targetNum = targetNum.substr(0, dot);
+
+    auto readU16 = [&](size_t& p, uint16_t& v) -> bool {
+      if (p + 2 > buf.size()) return false;
+      v = static_cast<uint16_t>((buf[p] << 8) | buf[p + 1]);
+      p += 2;
+      return true;
+    };
+    auto readStr = [&](size_t& p, std::string& s) -> bool {
+      uint16_t n = 0;
+      if (!readU16(p, n) || p + n > buf.size()) return false;
+      s.assign(reinterpret_cast<const char*>(buf.data() + p), n);
+      p += n;
+      return true;
+    };
+
+    size_t p = 0;
+    while (p < buf.size()) {
+      uint16_t fam = 0, dataLen = 0;
+      std::string addr, num, proto;
+      if (!readU16(p, fam) || !readStr(p, addr) || !readStr(p, num) ||
+          !readStr(p, proto) || !readU16(p, dataLen) || p + dataLen > buf.size()) {
+        break;
+      }
+      if ((num.empty() || num == targetNum) && proto == "MIT-MAGIC-COOKIE-1" && dataLen > 0) {
+        outProto = proto;
+        outCookie.assign(buf.begin() + static_cast<ptrdiff_t>(p), buf.begin() + static_cast<ptrdiff_t>(p + dataLen));
+        return true;
+      }
+      p += dataLen;
+    }
+    return false;
+  }
+
   void cleanupGhostProcesses() {
     for (pid_t p : ghostChildPids) {
-      terminateProcessGroup(p, false);
+      terminateProcessGroup(p, true);
     }
     ghostChildPids.clear();
     if (wmPid > 0) {
-      terminateProcessGroup(wmPid, false);
+      terminateProcessGroup(wmPid, true);
       wmPid = -1;
+    }
+    if (ghostDbusPid > 0) {
+      terminateProcessGroup(ghostDbusPid, true);
+      ghostDbusPid = -1;
     }
     if (xvfbPid > 0) {
       terminateProcessGroup(xvfbPid, true);
@@ -331,40 +745,44 @@ class PosixMediaManager {
       ghostXauthPath.clear();
     }
     if (!ghostXdgDir.empty()) {
-      ::rmdir(ghostXdgDir.c_str());
+      removeTreeNoFollow(ghostXdgDir);
       ghostXdgDir.clear();
     }
+    ghostDbusAddr.clear();
     ghostDisplay.clear();
   }
 
   pid_t spawnOnDisplay(const std::string& disp, const std::string& cmdLine) {
+    std::map<std::string, std::string> envOverrides;
+    std::vector<std::string> unsetKeys;
+    if (!disp.empty()) {
+      envOverrides["DISPLAY"] = disp;
+      if (!ghostXauthPath.empty()) envOverrides["XAUTHORITY"] = ghostXauthPath;
+      else unsetKeys.push_back("XAUTHORITY");
+      if (!ghostXdgDir.empty()) envOverrides["XDG_RUNTIME_DIR"] = ghostXdgDir;
+      unsetKeys.push_back("WAYLAND_DISPLAY");
+      if (!ghostDbusAddr.empty()) envOverrides["DBUS_SESSION_BUS_ADDRESS"] = ghostDbusAddr;
+      else unsetKeys.push_back("DBUS_SESSION_BUS_ADDRESS");
+      envOverrides["GDK_BACKEND"] = "x11";
+      envOverrides["GSK_RENDERER"] = "cairo";
+      envOverrides["LIBGL_ALWAYS_SOFTWARE"] = "1";
+    }
+    std::vector<std::string> envStorage;
+    std::vector<char*> envPtrs;
+    buildMergedEnv(envOverrides, envStorage, envPtrs, unsetKeys);
+    const char* argv[] = {"/bin/sh", "-c", cmdLine.c_str(), nullptr};
+
     pid_t pid = ::fork();
     if (pid == 0) {
       ::setsid();
-      if (!disp.empty()) {
-        ::setenv("DISPLAY", disp.c_str(), 1);
-        if (!ghostXauthPath.empty()) {
-          ::setenv("XAUTHORITY", ghostXauthPath.c_str(), 1);
-        } else {
-          ::unsetenv("XAUTHORITY");
-        }
-        if (!ghostXdgDir.empty()) {
-          ::setenv("XDG_RUNTIME_DIR", ghostXdgDir.c_str(), 1);
-        }
-        ::unsetenv("WAYLAND_DISPLAY");
-        ::unsetenv("DBUS_SESSION_BUS_ADDRESS");
-        ::setenv("GDK_BACKEND", "x11", 1);
-        ::setenv("GSK_RENDERER", "cairo", 1);
-        ::setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
-      }
       int nullFd = ::open("/dev/null", O_RDWR);
       if (nullFd >= 0) {
         ::dup2(nullFd, STDIN_FILENO);
         ::dup2(nullFd, STDOUT_FILENO);
         ::dup2(nullFd, STDERR_FILENO);
-        if (nullFd > 2) ::close(nullFd);
       }
-      ::execl("/bin/sh", "sh", "-c", cmdLine.c_str(), nullptr);
+      closeAllFdsFrom(STDERR_FILENO + 1);
+      ::execve("/bin/sh", const_cast<char* const*>(argv), envPtrs.data());
       ::_exit(127);
     }
     return pid;
@@ -430,51 +848,100 @@ finally:
 )VGHOST";
   }
 
+  static bool isSafeGhostCmd(const std::string& raw) {
+    if (raw.empty() || raw.size() > 256) return false;
+    for (unsigned char c : raw) {
+      if (c < 0x20 || c == 0x7F) return false;
+      if (std::strchr(";|&$`><(){}!\'\"\\", static_cast<char>(c)) != nullptr) return false;
+    }
+    return true;
+  }
+
   void launchGhostApp(const std::string& disp, const std::string& appReq) {
     std::string cmd;
     std::string req = toLowerAscii(trimStr(appReq));
-    if (req.empty() || req == "terminal" || req == "bash" || req == "sh" || req == "xterm" || req == "htop" || req == "top") {
+    std::string dbusRun = ghostDbusAddr.empty() ? findBinaryInPath({"dbus-run-session"}) : "";
+    auto wrapDbus = [&](const std::string& inner) -> std::string {
+      if (inner.empty() || dbusRun.empty()) return inner;
+      return dbusRun + " -- " + inner;
+    };
+
+    if (req.empty() || req == "terminal" || req == "bash" || req == "sh" || req == "xterm" ||
+        req == "htop" || req == "top" || req == "gnome-terminal" || req == "konsole" || req == "xfce4-terminal") {
       std::string innerCmd = (req == "htop" || req == "top") ? req : "";
-      std::string classicTerm = findBinaryInPath({"xterm", "xfce4-terminal", "konsole", "gnome-terminal", "lxterminal", "mate-terminal"});
+      std::vector<std::string> termOrder = {"xterm", "xfce4-terminal", "konsole", "gnome-terminal", "lxterminal", "mate-terminal"};
+      if (req == "gnome-terminal" || req == "konsole" || req == "xfce4-terminal") {
+        termOrder.insert(termOrder.begin(), req);
+      }
+      std::string classicTerm = findBinaryInPath(termOrder);
       if (!classicTerm.empty()) {
         if (classicTerm.find("xterm") != std::string::npos) {
           cmd = classicTerm + " -geometry 110x34 -fa Monospace -fs 11 -bg '#0b1120' -fg '#e2e8f0'";
           if (!innerCmd.empty()) cmd += " -e " + innerCmd;
         } else {
-          std::string dbusRun = findBinaryInPath({"dbus-run-session"});
-          std::string base = classicTerm + (innerCmd.empty() ? "" : (" -e " + innerCmd));
-          cmd = !dbusRun.empty() ? (dbusRun + " -- " + base) : base;
+          cmd = wrapDbus(classicTerm + (innerCmd.empty() ? "" : (" -e " + innerCmd)));
         }
       } else {
         std::string pyBin = findBinaryInPath({"python3"});
         if (!pyBin.empty()) {
+          std::map<std::string, std::string> envOverrides;
+          std::vector<std::string> unsetKeys = {"WAYLAND_DISPLAY"};
+          envOverrides["DISPLAY"] = disp;
+          if (!ghostXauthPath.empty()) envOverrides["XAUTHORITY"] = ghostXauthPath;
+          else unsetKeys.push_back("XAUTHORITY");
+          if (!ghostXdgDir.empty()) envOverrides["XDG_RUNTIME_DIR"] = ghostXdgDir;
+          if (!ghostDbusAddr.empty()) envOverrides["DBUS_SESSION_BUS_ADDRESS"] = ghostDbusAddr;
+          else unsetKeys.push_back("DBUS_SESSION_BUS_ADDRESS");
+          envOverrides["GDK_BACKEND"] = "x11";
+          envOverrides["GSK_RENDERER"] = "cairo";
+          envOverrides["LIBGL_ALWAYS_SOFTWARE"] = "1";
+          std::vector<std::string> envStorage;
+          std::vector<char*> envPtrs;
+          buildMergedEnv(envOverrides, envStorage, envPtrs, unsetKeys);
+          std::string pyScript(ghostVteTerminalScript());
+          const char* pyArgv[] = {pyBin.c_str(), "-I", "-c", pyScript.c_str(), innerCmd.c_str(), nullptr};
+
           pid_t pid = ::fork();
           if (pid == 0) {
             ::setsid();
-            ::setenv("DISPLAY", disp.c_str(), 1);
-            if (!ghostXauthPath.empty()) ::setenv("XAUTHORITY", ghostXauthPath.c_str(), 1);
-            if (!ghostXdgDir.empty()) ::setenv("XDG_RUNTIME_DIR", ghostXdgDir.c_str(), 1);
-            ::unsetenv("WAYLAND_DISPLAY");
-            ::unsetenv("DBUS_SESSION_BUS_ADDRESS");
-            ::setenv("GDK_BACKEND", "x11", 1);
-            ::setenv("GSK_RENDERER", "cairo", 1);
-            ::setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
             int nullFd = ::open("/dev/null", O_RDWR);
             if (nullFd >= 0) {
               ::dup2(nullFd, STDIN_FILENO);
               ::dup2(nullFd, STDOUT_FILENO);
               ::dup2(nullFd, STDERR_FILENO);
-              if (nullFd > 2) ::close(nullFd);
             }
-            ::execl(pyBin.c_str(), "python3", "-c", ghostVteTerminalScript(), innerCmd.c_str(), nullptr);
+            closeAllFdsFrom(STDERR_FILENO + 1);
+            ::execve(pyBin.c_str(), const_cast<char* const*>(pyArgv), envPtrs.data());
             ::_exit(127);
           }
           if (pid > 0) ghostChildPids.push_back(pid);
           return;
         }
       }
-    } else {
-      cmd = appReq;
+    } else if (req == "settings" || req == "gnome-control-center" || req == "systemsettings" ||
+               req == "control" || req == "control.exe") {
+      std::vector<std::string> cands = (req == "systemsettings")
+          ? std::vector<std::string>{"systemsettings", "systemsettings5", "gnome-control-center", "xfce4-settings-manager", "mate-control-center"}
+          : std::vector<std::string>{"gnome-control-center", "systemsettings", "systemsettings5", "xfce4-settings-manager", "mate-control-center", "lxappearance"};
+      std::string bin = findBinaryInPath(cands);
+      if (!bin.empty()) cmd = wrapDbus(bin);
+    } else if (req == "file-manager" || req == "explorer" || req == "explorer.exe" ||
+               req == "nautilus" || req == "dolphin" || req == "thunar") {
+      std::vector<std::string> cands = {"nautilus", "dolphin", "thunar", "pcmanfm", "nemo", "caja"};
+      if (req == "nautilus" || req == "dolphin" || req == "thunar") {
+        cands.insert(cands.begin(), req);
+      }
+      std::string bin = findBinaryInPath(cands);
+      if (!bin.empty()) cmd = wrapDbus(bin);
+    } else if (isSafeGhostCmd(appReq)) {
+      std::string trimmed = trimStr(appReq);
+      size_t sp = trimmed.find(' ');
+      std::string firstTok = (sp == std::string::npos) ? trimmed : trimmed.substr(0, sp);
+      std::string resolved = findBinaryInPath({firstTok});
+      if (!resolved.empty()) {
+        std::string rest = (sp == std::string::npos) ? "" : trimmed.substr(sp);
+        cmd = wrapDbus(resolved + rest);
+      }
     }
     if (cmd.empty()) return;
     pid_t cpid = spawnOnDisplay(disp, cmd);
@@ -558,6 +1025,70 @@ finally:
     return "";
   }
 
+  struct MacDisplayMeta {
+    CGDirectDisplayID id = 0;
+    CGRect bounds{};
+    int pxW = 0;
+    int pxH = 0;
+    bool primary = false;
+    std::string name;
+  };
+
+  static std::vector<MacDisplayMeta> enumerateMacDisplays() {
+    std::vector<MacDisplayMeta> out;
+    CGDirectDisplayID ids[16]{};
+    uint32_t cnt = 0;
+    if (CGGetActiveDisplayList(16, ids, &cnt) != kCGErrorSuccess || cnt == 0) {
+      CGDirectDisplayID m = CGMainDisplayID();
+      MacDisplayMeta d;
+      d.id = m;
+      d.bounds = CGDisplayBounds(m);
+      d.pxW = static_cast<int>(std::max<size_t>(1, CGDisplayPixelsWide(m)));
+      d.pxH = static_cast<int>(std::max<size_t>(1, CGDisplayPixelsHigh(m)));
+      d.primary = true;
+      d.name = "Main Display";
+      out.push_back(d);
+      return out;
+    }
+    for (uint32_t i = 0; i < cnt; ++i) {
+      CGDirectDisplayID did = ids[i];
+      MacDisplayMeta d;
+      d.id = did;
+      d.bounds = CGDisplayBounds(did);
+      d.pxW = static_cast<int>(std::max<size_t>(1, CGDisplayPixelsWide(did)));
+      d.pxH = static_cast<int>(std::max<size_t>(1, CGDisplayPixelsHigh(did)));
+      d.primary = (CGDisplayIsMain(did) != 0);
+      out.push_back(d);
+    }
+    std::sort(out.begin(), out.end(), [](const MacDisplayMeta& a, const MacDisplayMeta& b) {
+      if (a.primary != b.primary) return a.primary > b.primary;
+      if (a.bounds.origin.x != b.bounds.origin.x) return a.bounds.origin.x < b.bounds.origin.x;
+      if (a.bounds.origin.y != b.bounds.origin.y) return a.bounds.origin.y < b.bounds.origin.y;
+      return a.id < b.id;
+    });
+    for (size_t i = 0; i < out.size(); ++i) {
+      out[i].name = out[i].primary ? ("Display " + std::to_string(i + 1) + " (Primary)") : ("Display " + std::to_string(i + 1));
+    }
+    return out;
+  }
+
+  static std::string buildMacDisplaysJson(const std::vector<MacDisplayMeta>& disps) {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < disps.size(); ++i) {
+      if (i > 0) oss << ",";
+      oss << "{\"index\":" << i
+          << ",\"name\":\"" << jsonEscape(disps[i].name)
+          << "\",\"width\":" << disps[i].pxW
+          << ",\"height\":" << disps[i].pxH
+          << ",\"left\":" << static_cast<int>(disps[i].bounds.origin.x)
+          << ",\"top\":" << static_cast<int>(disps[i].bounds.origin.y)
+          << ",\"primary\":" << (disps[i].primary ? "true" : "false") << "}";
+    }
+    oss << "]";
+    return oss.str();
+  }
+
   static bool mapDomKeyToMacKeyCode(const std::string& key, CGKeyCode& outCode) {
     if (key == "Enter") { outCode = 0x24; return true; }
     if (key == "Tab") { outCode = 0x30; return true; }
@@ -565,10 +1096,13 @@ finally:
     if (key == "Backspace") { outCode = 0x33; return true; }
     if (key == "Escape") { outCode = 0x35; return true; }
     if (key == "Delete") { outCode = 0x75; return true; }
+    if (key == "Insert") { outCode = 0x72; return true; }
     if (key == "Home") { outCode = 0x73; return true; }
     if (key == "End") { outCode = 0x77; return true; }
     if (key == "PageUp") { outCode = 0x74; return true; }
     if (key == "PageDown") { outCode = 0x79; return true; }
+    if (key == "CapsLock") { outCode = 0x39; return true; }
+    if (key == "PrintScreen") { outCode = 0x69; return true; }
     if (key == "ArrowLeft") { outCode = 0x7B; return true; }
     if (key == "ArrowRight") { outCode = 0x7C; return true; }
     if (key == "ArrowDown") { outCode = 0x7D; return true; }
@@ -576,7 +1110,7 @@ finally:
     if (key == "Shift") { outCode = 0x38; return true; }
     if (key == "Control") { outCode = 0x3B; return true; }
     if (key == "Alt") { outCode = 0x3A; return true; }
-    if (key == "Meta") { outCode = 0x37; return true; }
+    if (key == "Meta" || key == "Super" || key == "Super_L") { outCode = 0x37; return true; }
     if (key == "F1") { outCode = 0x7A; return true; }
     if (key == "F2") { outCode = 0x78; return true; }
     if (key == "F3") { outCode = 0x63; return true; }
@@ -610,33 +1144,176 @@ finally:
         case 'p': outCode = 0x23; return true; case 'l': outCode = 0x25; return true;
         case 'j': outCode = 0x26; return true; case 'k': outCode = 0x28; return true;
         case 'n': outCode = 0x2D; return true; case 'm': outCode = 0x2E; return true;
+        case '-': outCode = 0x1B; return true; case '=': outCode = 0x18; return true;
+        case '[': outCode = 0x21; return true; case ']': outCode = 0x1E; return true;
+        case '\\': outCode = 0x2A; return true; case ';': outCode = 0x29; return true;
+        case '\'': outCode = 0x27; return true; case ',': outCode = 0x2B; return true;
+        case '.': outCode = 0x2F; return true; case '/': outCode = 0x2C; return true;
+        case '`': outCode = 0x32; return true;
         default: break;
       }
     }
     return false;
   }
 
-  static void injectMacOsInput(const InboundEv& ev, int fbW, int fbH) {
+  static bool detectActiveMacConsoleUid(uid_t& outUid) {
+    outUid = 0;
+    struct stat st{};
+    if (::stat("/dev/console", &st) == 0 && st.st_uid > 0) {
+      outUid = st.st_uid;
+      return true;
+    }
+    return false;
+  }
+
+  static void postMacKeyCombo(CGKeyCode kc, CGEventFlags flags) {
+    if (CGEventRef kd = CGEventCreateKeyboardEvent(nullptr, kc, true)) {
+      if (flags != 0) CGEventSetFlags(kd, flags);
+      CGEventPost(kCGHIDEventTap, kd);
+      CFRelease(kd);
+    }
+    if (CGEventRef ku = CGEventCreateKeyboardEvent(nullptr, kc, false)) {
+      if (flags != 0) CGEventSetFlags(ku, flags);
+      CGEventPost(kCGHIDEventTap, ku);
+      CFRelease(ku);
+    }
+  }
+
+  static void injectMacOsInput(const InboundEv& ev, int fbW, int fbH, const CGRect* targetBounds = nullptr) {
     if (ev.kind == "clipboard" && !ev.text.empty()) {
-      FILE* p = ::popen("/usr/bin/pbcopy", "w");
-      if (p) {
-        ::fwrite(ev.text.data(), 1, ev.text.size(), p);
-        ::pclose(p);
+      int pfd[2]{-1, -1};
+      if (::pipe(pfd) == 0) {
+        setFdCloexec(pfd[0]);
+        setFdCloexec(pfd[1]);
+        uid_t cUid = 0;
+        bool asConsole = (::geteuid() == 0) && detectActiveMacConsoleUid(cUid);
+        std::string uidStr = asConsole ? std::to_string(static_cast<unsigned long>(cUid)) : "";
+        pid_t pid = ::fork();
+        if (pid == 0) {
+          ::dup2(pfd[0], STDIN_FILENO);
+          int dn = ::open("/dev/null", O_WRONLY);
+          if (dn >= 0) {
+            ::dup2(dn, STDOUT_FILENO);
+            ::dup2(dn, STDERR_FILENO);
+          }
+          closeAllFdsFrom(STDERR_FILENO + 1);
+          if (asConsole) {
+            const char* argv[] = {"/bin/launchctl", "asuser", uidStr.c_str(), "/usr/bin/pbcopy", nullptr};
+            ::execv("/bin/launchctl", const_cast<char* const*>(argv));
+          } else {
+            const char* argv[] = {"/usr/bin/pbcopy", nullptr};
+            ::execv("/usr/bin/pbcopy", const_cast<char* const*>(argv));
+          }
+          ::_exit(127);
+        }
+        ::close(pfd[0]);
+        if (pid > 0) {
+          size_t off = 0;
+          while (off < ev.text.size()) {
+            ssize_t w = ::write(pfd[1], ev.text.data() + off, ev.text.size() - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) break;
+            off += static_cast<size_t>(w);
+          }
+          ::close(pfd[1]);
+          int st = 0;
+          while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        } else {
+          ::close(pfd[1]);
+        }
       }
       return;
     }
 
-    CGDirectDisplayID mainDisp = CGMainDisplayID();
-    double dispW = static_cast<double>(std::max<size_t>(1, CGDisplayPixelsWide(mainDisp)));
-    double dispH = static_cast<double>(std::max<size_t>(1, CGDisplayPixelsHigh(mainDisp)));
-    double px = (static_cast<double>(ev.x) * dispW) / static_cast<double>(std::max(1, fbW));
-    double py = (static_cast<double>(ev.y) * dispH) / static_cast<double>(std::max(1, fbH));
-    px = std::max(0.0, std::min(dispW - 1.0, px));
-    py = std::max(0.0, std::min(dispH - 1.0, py));
+    if (ev.kind == "text_input" && !ev.text.empty()) {
+      std::string chunk;
+      auto flushChunk = [&]() {
+        if (chunk.empty()) return;
+        CFStringRef cfStr = CFStringCreateWithBytes(
+            kCFAllocatorDefault,
+            reinterpret_cast<const UInt8*>(chunk.data()),
+            static_cast<CFIndex>(chunk.size()),
+            kCFStringEncodingUTF8,
+            false);
+        chunk.clear();
+        if (!cfStr) return;
+        CFIndex len = CFStringGetLength(cfStr);
+        for (CFIndex off = 0; off < len; off += 16) {
+          CFIndex n = std::min<CFIndex>(16, len - off);
+          UniChar ubuf[16]{};
+          CFStringGetCharacters(cfStr, CFRangeMake(off, n), ubuf);
+          if (CGEventRef kd = CGEventCreateKeyboardEvent(nullptr, 0, true)) {
+            CGEventKeyboardSetUnicodeString(kd, static_cast<UniCharCount>(n), ubuf);
+            CGEventPost(kCGHIDEventTap, kd);
+            CFRelease(kd);
+          }
+          if (CGEventRef ku = CGEventCreateKeyboardEvent(nullptr, 0, false)) {
+            CGEventKeyboardSetUnicodeString(ku, static_cast<UniCharCount>(n), ubuf);
+            CGEventPost(kCGHIDEventTap, ku);
+            CFRelease(ku);
+          }
+        }
+        CFRelease(cfStr);
+      };
+      for (size_t i = 0; i < ev.text.size(); ++i) {
+        char ch = ev.text[i];
+        if (ch == '\r') {
+          if (i + 1 < ev.text.size() && ev.text[i + 1] == '\n') ++i;
+          flushChunk();
+          postMacKeyCombo(0x24, 0);
+        } else if (ch == '\n') {
+          flushChunk();
+          postMacKeyCombo(0x24, 0);
+        } else if (ch == '\t') {
+          flushChunk();
+          postMacKeyCombo(0x30, 0);
+        } else {
+          chunk.push_back(ch);
+        }
+      }
+      flushChunk();
+      return;
+    }
+
+    if (ev.kind == "send_combo") {
+      if (ev.text == "ctrl_alt_del") {
+        postMacKeyCombo(0x35 /* Esc */, kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate);
+      } else if (ev.text == "win") {
+        postMacKeyCombo(0x31 /* Space */, kCGEventFlagMaskCommand);
+      } else if (ev.text == "alt_tab") {
+        postMacKeyCombo(0x30 /* Tab */, kCGEventFlagMaskCommand);
+      } else if (ev.text == "alt_f4") {
+        postMacKeyCombo(0x0C /* Q */, kCGEventFlagMaskCommand);
+      } else if (ev.text == "ctrl_shift_esc") {
+        postMacKeyCombo(0x35 /* Esc */, kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate);
+      } else if (ev.text == "printscreen") {
+        postMacKeyCombo(0x69 /* F13 */, 0);
+      } else if (ev.text == "win_l") {
+        postMacKeyCombo(0x0C /* Q */, kCGEventFlagMaskControl | kCGEventFlagMaskCommand);
+      }
+      return;
+    }
+
+    CGEventFlags modFlags = 0;
+    if (ev.ctrl) modFlags |= kCGEventFlagMaskControl;
+    if (ev.shift) modFlags |= kCGEventFlagMaskShift;
+    if (ev.alt) modFlags |= kCGEventFlagMaskAlternate;
+    if (ev.meta) modFlags |= kCGEventFlagMaskCommand;
+
+    CGRect bounds = (targetBounds && targetBounds->size.width > 0 && targetBounds->size.height > 0)
+        ? *targetBounds
+        : CGDisplayBounds(CGMainDisplayID());
+    double dispW = std::max(1.0, static_cast<double>(bounds.size.width));
+    double dispH = std::max(1.0, static_cast<double>(bounds.size.height));
+    double px = bounds.origin.x + (static_cast<double>(ev.x) * dispW) / static_cast<double>(std::max(1, fbW));
+    double py = bounds.origin.y + (static_cast<double>(ev.y) * dispH) / static_cast<double>(std::max(1, fbH));
+    px = std::max(static_cast<double>(bounds.origin.x), std::min(static_cast<double>(bounds.origin.x) + dispW - 1.0, px));
+    py = std::max(static_cast<double>(bounds.origin.y), std::min(static_cast<double>(bounds.origin.y) + dispH - 1.0, py));
     CGPoint pt = CGPointMake(px, py);
 
     if (ev.kind == "mouse_move") {
       if (CGEventRef cev = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, pt, kCGMouseButtonLeft)) {
+        if (modFlags != 0) CGEventSetFlags(cev, modFlags);
         CGEventPost(kCGHIDEventTap, cev);
         CFRelease(cev);
       }
@@ -652,12 +1329,14 @@ finally:
         et = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
       }
       if (CGEventRef cev = CGEventCreateMouseEvent(nullptr, et, pt, btn)) {
+        if (modFlags != 0) CGEventSetFlags(cev, modFlags);
         CGEventPost(kCGHIDEventTap, cev);
         CFRelease(cev);
       }
     } else if (ev.kind == "mouse_wheel") {
       int32_t delta = (ev.deltaY < 0) ? 4 : -4;
       if (CGEventRef cev = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 1, delta)) {
+        if (modFlags != 0) CGEventSetFlags(cev, modFlags);
         CGEventPost(kCGHIDEventTap, cev);
         CFRelease(cev);
       }
@@ -666,15 +1345,30 @@ finally:
       CGKeyCode kc = 0;
       if (mapDomKeyToMacKeyCode(ev.key, kc)) {
         if (CGEventRef kev = CGEventCreateKeyboardEvent(nullptr, kc, down)) {
+          if (modFlags != 0) CGEventSetFlags(kev, modFlags);
           CGEventPost(kCGHIDEventTap, kev);
           CFRelease(kev);
         }
-      } else if (ev.key.size() == 1 && static_cast<unsigned char>(ev.key[0]) >= 0x20) {
-        UniChar ch = static_cast<UniChar>(static_cast<unsigned char>(ev.key[0]));
-        if (CGEventRef kev = CGEventCreateKeyboardEvent(nullptr, 0, down)) {
-          CGEventKeyboardSetUnicodeString(kev, 1, &ch);
-          CGEventPost(kCGHIDEventTap, kev);
-          CFRelease(kev);
+      } else if (!ev.key.empty()) {
+        CFStringRef cfStr = CFStringCreateWithBytes(
+            kCFAllocatorDefault,
+            reinterpret_cast<const UInt8*>(ev.key.data()),
+            static_cast<CFIndex>(ev.key.size()),
+            kCFStringEncodingUTF8,
+            false);
+        if (cfStr) {
+          CFIndex len = std::min<CFIndex>(16, CFStringGetLength(cfStr));
+          if (len > 0) {
+            UniChar ubuf[16]{};
+            CFStringGetCharacters(cfStr, CFRangeMake(0, len), ubuf);
+            if (CGEventRef kev = CGEventCreateKeyboardEvent(nullptr, 0, down)) {
+              if (modFlags != 0) CGEventSetFlags(kev, modFlags);
+              CGEventKeyboardSetUnicodeString(kev, static_cast<UniCharCount>(len), ubuf);
+              CGEventPost(kCGHIDEventTap, kev);
+              CFRelease(kev);
+            }
+          }
+          CFRelease(cfStr);
         }
       }
     }
@@ -788,49 +1482,71 @@ finally:
 #endif
 
 #ifndef __APPLE__
-  static bool hasProcNamed(const std::string& targetName) {
-    DIR* proc = ::opendir("/proc");
-    if (!proc) return false;
-    struct dirent* pe;
-    bool found = false;
-    while ((pe = ::readdir(proc)) != nullptr) {
-      if (!std::isdigit(static_cast<unsigned char>(pe->d_name[0]))) continue;
-      std::string commPath = std::string("/proc/") + pe->d_name + "/comm";
-      std::string c = trimStr(readTextFile(commPath));
-      if (c == targetName) {
-        found = true;
-        break;
+  static std::string detectActiveConsoleSessionType(
+      uid_t* outUid = nullptr,
+      std::string* outUser = nullptr) {
+    std::string lctl = findBinaryInPath({"loginctl"});
+    if (lctl.empty()) return "";
+    int pfd[2]{-1, -1};
+    if (::pipe(pfd) != 0) return "";
+    setFdCloexec(pfd[0]);
+    setFdCloexec(pfd[1]);
+    pid_t pid = ::fork();
+    if (pid == 0) {
+      ::dup2(pfd[1], STDOUT_FILENO);
+      int dn = ::open("/dev/null", O_RDWR);
+      if (dn >= 0) { ::dup2(dn, STDIN_FILENO); ::dup2(dn, STDERR_FILENO); }
+      closeAllFdsFrom(STDERR_FILENO + 1);
+      const char* shCmd =
+          "for sid in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do "
+          "  props=$(loginctl show-session \"$sid\" -p Name -p Class -p State -p Active -p Type -p User 2>/dev/null); "
+          "  u=''; cls=''; st=''; act=''; typ=''; uid=''; "
+          "  while IFS='=' read -r k v; do case \"$k\" in "
+          "    Name) u=$v;; Class) cls=$v;; State) st=$v;; Active) act=$v;; Type) typ=$v;; User) uid=$v;; "
+          "  esac; done <<EOF\n$props\nEOF\n"
+          "  if [ \"$cls\" = \"user\" ] && { [ \"$st\" = \"active\" ] || [ \"$act\" = \"yes\" ]; } && "
+          "     { [ \"$typ\" = \"wayland\" ] || [ \"$typ\" = \"x11\" ]; } && [ -n \"$u\" ] && [ \"$u\" != \"root\" ]; then "
+          "    printf '%s\\t%s\\t%s\\n' \"$typ\" \"$u\" \"$uid\"; exit 0; fi; "
+          "done";
+      const char* argv[] = {"/bin/sh", "-c", shCmd, nullptr};
+      ::execv("/bin/sh", const_cast<char* const*>(argv));
+      ::_exit(127);
+    }
+    ::close(pfd[1]);
+    std::string res;
+    if (pid > 0) {
+      char buf[512];
+      int64_t deadline = getMonotonicMs() + 2500;
+      while (res.size() < 4096) {
+        int64_t rem = deadline - getMonotonicMs();
+        if (rem <= 0) break;
+        struct pollfd pf{pfd[0], POLLIN, 0};
+        if (::poll(&pf, 1, static_cast<int>(rem)) <= 0) break;
+        ssize_t n = ::read(pfd[0], buf, sizeof(buf));
+        if (n <= 0) break;
+        res.append(buf, static_cast<size_t>(n));
+      }
+      ::close(pfd[0]);
+      int wst = 0;
+      while (::waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
+    } else {
+      ::close(pfd[0]);
+      return "";
+    }
+    std::string line = trimStr(res);
+    if (line.empty()) return "";
+    size_t t1 = line.find('\t');
+    std::string sType = trimStr(t1 == std::string::npos ? line : line.substr(0, t1));
+    if (t1 != std::string::npos) {
+      size_t t2 = line.find('\t', t1 + 1);
+      std::string uName = trimStr(t2 == std::string::npos ? line.substr(t1 + 1) : line.substr(t1 + 1, t2 - t1 - 1));
+      std::string uIdStr = (t2 == std::string::npos) ? "" : trimStr(line.substr(t2 + 1));
+      if (outUser) *outUser = uName;
+      if (outUid && !uIdStr.empty()) {
+        *outUid = static_cast<uid_t>(std::strtoul(uIdStr.c_str(), nullptr, 10));
       }
     }
-    ::closedir(proc);
-    return found;
-  }
-
-  static bool hasActiveWaylandSessionWithoutXorg() {
-    if (hasProcNamed("Xorg")) return false;
-    const char* wEnv = ::getenv("WAYLAND_DISPLAY");
-    if (wEnv && wEnv[0] != '\0') return true;
-    DIR* ru = ::opendir("/run/user");
-    if (!ru) return false;
-    struct dirent* ue;
-    bool found = false;
-    while ((ue = ::readdir(ru)) != nullptr) {
-      if (ue->d_name[0] == '.') continue;
-      std::string dir = std::string("/run/user/") + ue->d_name;
-      DIR* sd = ::opendir(dir.c_str());
-      if (!sd) continue;
-      struct dirent* se;
-      while ((se = ::readdir(sd)) != nullptr) {
-        if (std::strncmp(se->d_name, "wayland-", 8) == 0 && std::strstr(se->d_name, ".lock") == nullptr) {
-          found = true;
-          break;
-        }
-      }
-      ::closedir(sd);
-      if (found) break;
-    }
-    ::closedir(ru);
-    return found;
+    return sType;
   }
 
   static bool detectActiveWaylandConsoleSession(
@@ -841,6 +1557,44 @@ finally:
       std::string& outRuntimeDir,
       std::string& outWaylandDisp,
       std::string& outDbusAddr) {
+    uid_t sessUid = 0;
+    std::string sessUser;
+    std::string sessType = detectActiveConsoleSessionType(&sessUid, &sessUser);
+    if (!sessType.empty()) {
+      if (sessType != "wayland") return false;
+      struct passwd* pw = !sessUser.empty() ? ::getpwnam(sessUser.c_str())
+                                            : (sessUid > 0 ? ::getpwuid(sessUid) : nullptr);
+      if (pw && pw->pw_uid != 0) {
+        std::string rtDir = "/run/user/" + std::to_string(static_cast<unsigned long>(pw->pw_uid));
+        std::string busSock = rtDir + "/bus";
+        std::string wDisp;
+        if (DIR* sd = ::opendir(rtDir.c_str())) {
+          struct dirent* se;
+          while ((se = ::readdir(sd)) != nullptr) {
+            if (std::strncmp(se->d_name, "wayland-", 8) == 0 && std::strstr(se->d_name, ".lock") == nullptr) {
+              wDisp = se->d_name;
+              break;
+            }
+          }
+          ::closedir(sd);
+        }
+        if (!wDisp.empty() && fileExists(busSock)) {
+          outUid = pw->pw_uid;
+          outGid = pw->pw_gid;
+          outUser = pw->pw_name ? pw->pw_name : "";
+          outHome = pw->pw_dir ? pw->pw_dir : "/tmp";
+          outRuntimeDir = rtDir;
+          outWaylandDisp = wDisp;
+          outDbusAddr = "unix:path=" + busSock;
+          return true;
+        }
+      }
+      return false;
+    }
+
+    const char* xdgType = ::getenv("XDG_SESSION_TYPE");
+    if (xdgType && std::strcmp(xdgType, "x11") == 0) return false;
+
     DIR* ru = ::opendir("/run/user");
     if (!ru) return false;
     struct dirent* ue;
@@ -848,6 +1602,7 @@ finally:
     while ((ue = ::readdir(ru)) != nullptr) {
       if (ue->d_name[0] < '0' || ue->d_name[0] > '9') continue;
       uid_t uid = static_cast<uid_t>(std::strtoul(ue->d_name, nullptr, 10));
+      if (uid == 0) continue;
       std::string rtDir = std::string("/run/user/") + ue->d_name;
       std::string busSock = rtDir + "/bus";
       if (!fileExists(busSock)) continue;
@@ -881,34 +1636,19 @@ finally:
     return found;
   }
 
-  static bool writeFdAll(int fd, const char* buf, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-      ssize_t w = ::write(fd, buf + off, len - off);
-      if (w > 0) {
-        off += static_cast<size_t>(w);
-      } else if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-        struct pollfd pfd{fd, POLLOUT, 0};
-        if (::poll(&pfd, 1, 500) <= 0) return false;
-      } else {
-        return false;
-      }
-    }
-    return true;
-  }
-
   static const char* waylandPortalHelperScript() {
     return R"VPY(
-import sys, os, time, json, struct, threading, pathlib
+import sys, os, time, json, struct, threading, pathlib, subprocess
 import gi
 gi.require_version('Gio', '2.0')
 gi.require_version('GLib', '2.0')
 gi.require_version('Gst', '1.0')
 from gi.repository import Gio, GLib, Gst
 
-INIT_FPS = max(2, min(15, int(sys.argv[1]) if len(sys.argv) > 1 else 8))
-MAX_W = max(640, min(1920, int(sys.argv[2]) if len(sys.argv) > 2 else 1280))
-INIT_QUAL = max(30, min(90, int(sys.argv[3]) if len(sys.argv) > 3 else 65))
+INIT_FPS = max(2, min(24, int(sys.argv[1]) if len(sys.argv) > 1 else 12))
+MAX_W = max(640, min(3840, int(sys.argv[2]) if len(sys.argv) > 2 else 1920))
+INIT_QUAL = max(30, min(95, int(sys.argv[3]) if len(sys.argv) > 3 else 75))
+INIT_MON = int(sys.argv[4]) if len(sys.argv) > 4 else -1
 
 w_lock = threading.Lock()
 def write_pkt(magic4, w, h, payload):
@@ -985,7 +1725,7 @@ def close_portal_sess(sp):
     except Exception:
         pass
 
-def start_portal_session(use_saved_tok):
+def start_portal_session(use_saved_tok, allow_multiple=True):
     ht1 = next_tok('vit_cs')
     st1 = next_tok('vit_sess')
     rc, res = portal_call(
@@ -1028,10 +1768,13 @@ def start_portal_session(use_saved_tok):
     src_opts = {
         'handle_token': GLib.Variant('s', ht3),
         'types': GLib.Variant('u', 1),
-        'multiple': GLib.Variant('b', False),
+        'multiple': GLib.Variant('b', bool(allow_multiple)),
         'cursor_mode': GLib.Variant('u', 2)
     }
     rc3, _ = portal_call('org.freedesktop.portal.ScreenCast', 'SelectSources', GLib.Variant('(oa{sv})', (sp, src_opts)), ht3, 15.0)
+    if rc3 != 0 and allow_multiple:
+        close_portal_sess(sp)
+        return ('retry_single', None, None)
     if rc3 != 0:
         close_portal_sess(sp)
         return (None, None, None)
@@ -1044,13 +1787,17 @@ def start_portal_session(use_saved_tok):
         return ('retry_no_tok' if saved_tok else None, None, None)
     return (sp, res4, True)
 
-sess_path, start_res, ok_flag = start_portal_session(True)
+sess_path, start_res, ok_flag = start_portal_session(True, True)
+if sess_path == 'retry_single':
+    sess_path, start_res, ok_flag = start_portal_session(True, False)
 if sess_path == 'retry_no_tok':
     try:
         tok_file.unlink(missing_ok=True)
     except Exception:
         pass
-    sess_path, start_res, ok_flag = start_portal_session(False)
+    sess_path, start_res, ok_flag = start_portal_session(False, True)
+    if sess_path == 'retry_single':
+        sess_path, start_res, ok_flag = start_portal_session(False, False)
 
 if not sess_path or not ok_flag or not isinstance(start_res, dict) or not start_res.get('streams'):
     send_stat('unavailable', 'Wayland screen sharing permission declined or unavailable.')
@@ -1059,23 +1806,61 @@ if not sess_path or not ok_flag or not isinstance(start_res, dict) or not start_
 new_tok = start_res.get('restore_token')
 if isinstance(new_tok, str) and new_tok:
     try:
-        tok_file.write_text(new_tok, encoding='utf-8')
-        os.chmod(tok_file, 0o600)
+        try:
+            os.chmod(str(cache_dir), 0o700)
+        except Exception:
+            pass
+        tmp_tok = str(tok_file) + f'.tmp.{os.getpid()}'
+        tfd = os.open(tmp_tok, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(tfd, new_tok.encode('utf-8'))
+        finally:
+            os.close(tfd)
+        os.replace(tmp_tok, str(tok_file))
     except Exception:
         pass
 
-stream_entry = start_res['streams'][0]
-node_id = int(stream_entry[0])
-sprops = stream_entry[1] if len(stream_entry) > 1 and isinstance(stream_entry[1], dict) else {}
-raw_sz = sprops.get('size')
-src_dim = [int(raw_sz[0]), int(raw_sz[1])] if isinstance(raw_sz, (tuple, list)) and len(raw_sz) >= 2 else [1280, 720]
-out_dim = [src_dim[0], src_dim[1]]
+displays_meta = []
+for idx, sentry in enumerate(start_res.get('streams') or []):
+    nid = int(sentry[0])
+    sp_d = sentry[1] if len(sentry) > 1 and isinstance(sentry[1], dict) else {}
+    rsz = sp_d.get('size')
+    rpos = sp_d.get('position')
+    w_s = int(rsz[0]) if isinstance(rsz, (tuple, list)) and len(rsz) >= 2 else 1920
+    h_s = int(rsz[1]) if isinstance(rsz, (tuple, list)) and len(rsz) >= 2 else 1080
+    lx = int(rpos[0]) if isinstance(rpos, (tuple, list)) and len(rpos) >= 2 else 0
+    ty = int(rpos[1]) if isinstance(rpos, (tuple, list)) and len(rpos) >= 2 else 0
+    displays_meta.append({
+        'index': idx,
+        'name': str(sp_d.get('id') or f'Display {idx + 1}'),
+        'width': w_s,
+        'height': h_s,
+        'left': lx,
+        'top': ty,
+        'primary': (idx == 0),
+        '_has_sz': bool(isinstance(rsz, (tuple, list)) and len(rsz) >= 2),
+        '_node_id': nid,
+    })
 
-def calc_out_dim(sw, sh):
+active_idx = INIT_MON if 0 <= INIT_MON < len(displays_meta) else 0
+cur_mon = displays_meta[active_idx]
+node_id = cur_mon['_node_id']
+
+def emit_displays_pkt():
+    clean = [{
+        'index': d['index'], 'name': d['name'], 'width': d['width'],
+        'height': d['height'], 'left': d['left'], 'top': d['top'], 'primary': d['primary']
+    } for d in displays_meta]
+    try:
+        write_pkt(b'DISP', active_idx, 0, json.dumps(clean).encode('utf-8'))
+    except Exception:
+        pass
+
+def calc_out_dim(sw, sh, max_w):
     if sw <= 0 or sh <= 0:
         return (1280, 720)
-    if sw > MAX_W:
-        ow = MAX_W & ~7
+    if sw > max_w:
+        ow = max_w & ~7
         oh = max(8, ((sh * ow) // sw) & ~7)
         return (ow, oh)
     return ((sw + 1) & ~1, (sh + 1) & ~1)
@@ -1091,19 +1876,32 @@ fd_res, fd_list = bus.call_with_unix_fd_list_sync(
 )
 pw_fd = fd_list.steal_fds()[fd_res.unpack()[0]]
 
-pipe_str = f'pipewiresrc fd={pw_fd} path={node_id} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! jpegenc name=jenc quality={INIT_QUAL} ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'
+pipe_str = f'pipewiresrc name=pwsrc fd={pw_fd} path={node_id} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! jpegenc name=jenc quality={INIT_QUAL} ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'
 pipeline = Gst.parse_launch(pipe_str)
+pw_src = pipeline.get_by_name('pwsrc')
 sc_filt = pipeline.get_by_name('sc')
 jenc = pipeline.get_by_name('jenc')
 sink = pipeline.get_by_name('sink')
 
-if isinstance(raw_sz, (tuple, list)) and len(raw_sz) >= 2:
-    ow, oh = calc_out_dim(src_dim[0], src_dim[1])
-    out_dim[0], out_dim[1] = ow, oh
-    if ow != src_dim[0] or oh != src_dim[1]:
-        sc_filt.set_property('caps', Gst.Caps.from_string(f'video/x-raw,width={ow},height={oh}'))
+src_dim = [cur_mon['width'], cur_mon['height']]
+out_dim = [src_dim[0], src_dim[1]]
 
-state_cfg = {'fps': INIT_FPS, 'last_frame': 0.0, 'scaled_caps_set': False}
+def apply_scale_caps(sw, sh, max_w):
+    ow, oh = calc_out_dim(sw, sh, max_w)
+    out_dim[0], out_dim[1] = ow, oh
+    if ow != sw or oh != sh:
+        sc_filt.set_property('caps', Gst.Caps.from_string(f'video/x-raw,width={ow},height={oh}'))
+    else:
+        sc_filt.set_property('caps', Gst.Caps.new_any())
+
+if cur_mon['_has_sz']:
+    apply_scale_caps(src_dim[0], src_dim[1], MAX_W)
+
+state_cfg = {
+    'fps': INIT_FPS, 'max_w': MAX_W, 'qual': INIT_QUAL,
+    'last_frame': 0.0, 'scaled_caps_set': False,
+    'active_idx': active_idx, 'node_id': node_id
+}
 main_loop = GLib.MainLoop()
 
 def on_sample(app_sink):
@@ -1123,10 +1921,14 @@ def on_sample(app_sink):
         if ok_w and ok_h and cw > 0 and ch > 0:
             w, h = cw, ch
             out_dim[0], out_dim[1] = cw, ch
-            if not isinstance(raw_sz, (tuple, list)) and not state_cfg['scaled_caps_set']:
+            cm = displays_meta[state_cfg['active_idx']]
+            if not cm['_has_sz'] and not state_cfg['scaled_caps_set']:
                 src_dim[0], src_dim[1] = cw, ch
-                ow, oh = calc_out_dim(cw, ch)
+                cm['width'], cm['height'] = cw, ch
+                cm['_has_sz'] = True
                 state_cfg['scaled_caps_set'] = True
+                emit_displays_pkt()
+                ow, oh = calc_out_dim(cw, ch, state_cfg['max_w'])
                 if ow != cw or oh != ch:
                     out_dim[0], out_dim[1] = ow, oh
                     GLib.idle_add(lambda: sc_filt.set_property('caps', Gst.Caps.from_string(f'video/x-raw,width={ow},height={oh}')) or False)
@@ -1152,21 +1954,66 @@ bus_gst.connect('message::error', on_gst_err)
 
 KEY_MAP = {
     'Enter': 0xFF0D, 'Backspace': 0xFF08, 'Tab': 0xFF09, 'Escape': 0xFF1B,
-    'Delete': 0xFFFF, 'Home': 0xFF50, 'End': 0xFF57, 'ArrowUp': 0xFF52,
-    'ArrowDown': 0xFF54, 'ArrowLeft': 0xFF51, 'ArrowRight': 0xFF53,
-    ' ': 0x0020, 'Control': 0xFFE3, 'Alt': 0xFFE9, 'Shift': 0xFFE1
+    'Delete': 0xFFFF, 'Insert': 0xFF63, 'Home': 0xFF50, 'End': 0xFF57,
+    'PageUp': 0xFF55, 'PageDown': 0xFF56, 'CapsLock': 0xFFE5, 'PrintScreen': 0xFF61,
+    'ArrowUp': 0xFF52, 'ArrowDown': 0xFF54, 'ArrowLeft': 0xFF51, 'ArrowRight': 0xFF53,
+    ' ': 0x0020, 'Control': 0xFFE3, 'Alt': 0xFFE9, 'Shift': 0xFFE1,
+    'Meta': 0xFFEB, 'Super': 0xFFEB, 'Super_L': 0xFFEB,
+    'F1': 0xFFBE, 'F2': 0xFFBF, 'F3': 0xFFC0, 'F4': 0xFFC1,
+    'F5': 0xFFC2, 'F6': 0xFFC3, 'F7': 0xFFC4, 'F8': 0xFFC5,
+    'F9': 0xFFC6, 'F10': 0xFFC7, 'F11': 0xFFC8, 'F12': 0xFFC9,
 }
 
+def ks_for_char(ch):
+    if ch in ('\n', '\r'):
+        return 0xFF0D
+    if ch == '\t':
+        return 0xFF09
+    cp = ord(ch)
+    if 0x20 <= cp <= 0x7E:
+        return cp
+    if cp > 0x7E:
+        return 0x01000000 | cp
+    return 0
+
+def send_ks(ks, st_v):
+    bus.call_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop',
+        'org.freedesktop.portal.RemoteDesktop', 'NotifyKeyboardKeysym',
+        GLib.Variant('(oa{sv}iu)', (sess_path, {}, int(ks), int(st_v))), None, Gio.DBusCallFlags.NONE, 1000, None)
+
 def dispatch_ev(ev):
+    global active_idx, node_id
     kind = ev.get('event') or ev.get('type') or ''
     if kind == 'stop':
         main_loop.quit()
         return False
     if kind == 'set_quality':
-        q = max(30, min(90, int(ev.get('quality', INIT_QUAL))))
-        f = max(2, min(15, int(ev.get('fps', INIT_FPS))))
+        q = max(30, min(95, int(ev.get('quality', state_cfg['qual']))))
+        f = max(2, min(24, int(ev.get('fps', state_cfg['fps']))))
+        mw = max(640, min(3840, int(ev.get('maxWidth', state_cfg['max_w']))))
         state_cfg['fps'] = f
+        state_cfg['qual'] = q
+        state_cfg['max_w'] = mw
         jenc.set_property('quality', q)
+        apply_scale_caps(src_dim[0], src_dim[1], mw)
+        return False
+    if kind == 'select_monitor':
+        mi = int(ev.get('monitorIndex', 0))
+        if mi < 0:
+            mi = 0
+        if 0 <= mi < len(displays_meta) and mi != state_cfg['active_idx']:
+            active_idx = mi
+            state_cfg['active_idx'] = mi
+            nm = displays_meta[mi]
+            node_id = nm['_node_id']
+            state_cfg['node_id'] = node_id
+            state_cfg['scaled_caps_set'] = False
+            src_dim[0], src_dim[1] = nm['width'], nm['height']
+            pipeline.set_state(Gst.State.READY)
+            pw_src.set_property('path', str(node_id))
+            apply_scale_caps(src_dim[0], src_dim[1], state_cfg['max_w'])
+            pipeline.set_state(Gst.State.PLAYING)
+            emit_displays_pkt()
         return False
     try:
         if kind in ('mouse_move', 'mouse_down', 'mouse_up'):
@@ -1192,18 +2039,42 @@ def dispatch_ev(ev):
             k = ev.get('key') or ''
             ks = KEY_MAP.get(k)
             if ks is None and len(k) == 1:
-                ks = ord(k)
+                ks = ks_for_char(k)
             if ks:
-                bus.call_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop',
-                    'org.freedesktop.portal.RemoteDesktop', 'NotifyKeyboardKeysym',
-                    GLib.Variant('(oa{sv}iu)', (sess_path, {}, int(ks), 1 if kind == 'key_down' else 0)), None, Gio.DBusCallFlags.NONE, 1000, None)
+                send_ks(ks, 1 if kind == 'key_down' else 0)
         elif kind == 'text_input':
-            for ch in (ev.get('text') or ''):
-                ks = ord(ch)
-                for st_v in (1, 0):
-                    bus.call_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop',
-                        'org.freedesktop.portal.RemoteDesktop', 'NotifyKeyboardKeysym',
-                        GLib.Variant('(oa{sv}iu)', (sess_path, {}, int(ks), st_v)), None, Gio.DBusCallFlags.NONE, 1000, None)
+            txt = ev.get('text') or ''
+            i = 0
+            while i < len(txt):
+                ch = txt[i]
+                if ch == '\r' and i + 1 < len(txt) and txt[i + 1] == '\n':
+                    i += 1
+                ks = ks_for_char(ch)
+                if ks:
+                    send_ks(ks, 1)
+                    send_ks(ks, 0)
+                i += 1
+        elif kind == 'send_combo':
+            c = (ev.get('text') or ev.get('combo') or '').lower()
+            seq = []
+            if c == 'ctrl_alt_del': seq = [0xFFE3, 0xFFE9, 0xFFFF]
+            elif c == 'win': seq = [0xFFEB]
+            elif c == 'alt_tab': seq = [0xFFE9, 0xFF09]
+            elif c == 'alt_f4': seq = [0xFFE9, 0xFFC1]
+            elif c == 'ctrl_shift_esc': seq = [0xFFE3, 0xFFE1, 0xFF1B]
+            elif c in ('print_screen', 'printscreen'): seq = [0xFF61]
+            elif c == 'win_l': seq = [0xFFEB, ord('l')]
+            for ks in seq:
+                send_ks(ks, 1)
+            for ks in reversed(seq):
+                send_ks(ks, 0)
+        elif kind == 'clipboard':
+            txt = ev.get('text') or ''
+            if txt:
+                try:
+                    subprocess.run(['wl-copy'], input=txt.encode('utf-8'), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=False)
+                except Exception:
+                    pass
     except Exception:
         pass
     return False
@@ -1224,6 +2095,7 @@ def stdin_thread():
             pass
 
 pipeline.set_state(Gst.State.PLAYING)
+emit_displays_pkt()
 send_stat('active', 'Interactive Linux Wayland Desktop Capture active (Portal/PipeWire)')
 threading.Thread(target=stdin_thread, daemon=True).start()
 try:
@@ -1267,10 +2139,34 @@ finally:
       sendStatus(sid, "error", "Failed to create IPC pipes for Wayland capture helper");
       return;
     }
+    setFdCloexec(toChild[0]); setFdCloexec(toChild[1]);
+    setFdCloexec(fromChild[0]); setFdCloexec(fromChild[1]);
 
-    std::string fpsStr = std::to_string(targetFps);
-    std::string maxWStr = std::to_string(maxWidth);
-    std::string qualStr = std::to_string(quality);
+    int curFps = targetFps.load();
+    int curMaxW = maxWidth.load();
+    int curQual = quality.load();
+    int curMon = selectedMonitorIndex.load();
+    std::string fpsStr = std::to_string(curFps);
+    std::string maxWStr = std::to_string(curMaxW);
+    std::string qualStr = std::to_string(curQual);
+    std::string monStr = std::to_string(curMon);
+    std::string wScript(waylandPortalHelperScript());
+    std::map<std::string, std::string> envOverrides;
+    envOverrides["HOME"] = uHome;
+    if (!uName.empty()) {
+      envOverrides["USER"] = uName;
+      envOverrides["LOGNAME"] = uName;
+    }
+    envOverrides["XDG_RUNTIME_DIR"] = uRuntime;
+    envOverrides["DBUS_SESSION_BUS_ADDRESS"] = dbusAddr;
+    envOverrides["WAYLAND_DISPLAY"] = wDisp;
+    envOverrides["PYTHONUNBUFFERED"] = "1";
+    std::vector<std::string> envStorage;
+    std::vector<char*> envPtrs;
+    buildMergedEnv(envOverrides, envStorage, envPtrs);
+    const char* argv[] = {
+        pyBin.c_str(), "-I", "-u", "-c", wScript.c_str(),
+        fpsStr.c_str(), maxWStr.c_str(), qualStr.c_str(), monStr.c_str(), nullptr};
 
     pid_t pid = ::fork();
     if (pid == 0) {
@@ -1280,30 +2176,16 @@ finally:
       int nullFd = ::open("/dev/null", O_RDWR);
       if (nullFd >= 0) {
         ::dup2(nullFd, STDERR_FILENO);
-        if (nullFd > 2) ::close(nullFd);
       }
-      ::close(toChild[0]); ::close(toChild[1]);
-      ::close(fromChild[0]); ::close(fromChild[1]);
+      closeAllFdsFrom(STDERR_FILENO + 1);
 
       if (::geteuid() == 0 && targetUid != 0) {
-        if (!uName.empty()) ::initgroups(uName.c_str(), targetGid);
+        if (!uName.empty() && ::initgroups(uName.c_str(), targetGid) != 0) ::_exit(126);
         if (::setgid(targetGid) != 0) ::_exit(126);
         if (::setuid(targetUid) != 0) ::_exit(126);
       }
 
-      ::setenv("HOME", uHome.c_str(), 1);
-      if (!uName.empty()) {
-        ::setenv("USER", uName.c_str(), 1);
-        ::setenv("LOGNAME", uName.c_str(), 1);
-      }
-      ::setenv("XDG_RUNTIME_DIR", uRuntime.c_str(), 1);
-      ::setenv("DBUS_SESSION_BUS_ADDRESS", dbusAddr.c_str(), 1);
-      ::setenv("WAYLAND_DISPLAY", wDisp.c_str(), 1);
-      ::setenv("PYTHONUNBUFFERED", "1", 1);
-
-      ::execl(
-          pyBin.c_str(), "python3", "-u", "-c", waylandPortalHelperScript(),
-          fpsStr.c_str(), maxWStr.c_str(), qualStr.c_str(), nullptr);
+      ::execve(pyBin.c_str(), const_cast<char* const*>(argv), envPtrs.data());
       ::_exit(127);
     }
 
@@ -1319,19 +2201,34 @@ finally:
     int fl = ::fcntl(fromChild[0], F_GETFL, 0);
     if (fl >= 0) ::fcntl(fromChild[0], F_SETFL, fl | O_NONBLOCK);
 
-    int lastSentFps = targetFps;
-    int lastSentQual = quality;
+    int lastSentFps = curFps;
+    int lastSentMaxW = curMaxW;
+    int lastSentQual = curQual;
+    int lastSentMon = curMon;
+    std::string cachedDisplaysJson;
+    int cachedActiveMon = 0;
     std::vector<uint8_t> rxBuf;
     bool childEnded = false;
     uint8_t tmp[65536];
 
     while (!stopReq && wsPtr && wsPtr->connected && !childEnded) {
-      if (lastSentFps != targetFps || lastSentQual != quality) {
-        lastSentFps = targetFps;
-        lastSentQual = quality;
+      int nFps = targetFps.load();
+      int nMaxW = maxWidth.load();
+      int nQual = quality.load();
+      int nMon = selectedMonitorIndex.load();
+      if (lastSentFps != nFps || lastSentMaxW != nMaxW || lastSentQual != nQual) {
+        lastSentFps = nFps;
+        lastSentMaxW = nMaxW;
+        lastSentQual = nQual;
         std::string qLine = "{\"type\":\"set_quality\",\"fps\":" + std::to_string(lastSentFps) +
+            ",\"maxWidth\":" + std::to_string(lastSentMaxW) +
             ",\"quality\":" + std::to_string(lastSentQual) + "}\n";
         if (!writeFdAll(toChild[1], qLine.data(), qLine.size())) break;
+      }
+      if (monitorSwitchRequested.exchange(false) || nMon != lastSentMon) {
+        lastSentMon = nMon;
+        std::string mLine = "{\"type\":\"select_monitor\",\"monitorIndex\":" + std::to_string(lastSentMon) + "}\n";
+        if (!writeFdAll(toChild[1], mLine.data(), mLine.size())) break;
       }
 
       std::vector<InboundEv> evs;
@@ -1391,12 +2288,16 @@ finally:
         const uint8_t* payload = p + 12;
         if (std::memcmp(p, "FRAM", 4) == 0) {
           sendJpegPkt(sid, payload, plen, w, h);
+        } else if (std::memcmp(p, "DISP", 4) == 0) {
+          cachedDisplaysJson.assign(reinterpret_cast<const char*>(payload), plen);
+          cachedActiveMon = static_cast<int>(w);
+          sendStatus(sid, "active", "Interactive Linux Wayland Desktop Capture active (Portal/PipeWire)", "", cachedDisplaysJson, cachedActiveMon);
         } else if (std::memcmp(p, "STAT", 4) == 0) {
           std::string stStr(reinterpret_cast<const char*>(payload), plen);
           size_t bar = stStr.find('|');
           std::string stName = (bar != std::string::npos) ? stStr.substr(0, bar) : stStr;
           std::string stDetail = (bar != std::string::npos) ? stStr.substr(bar + 1) : "";
-          sendStatus(sid, stName, stDetail);
+          sendStatus(sid, stName, stDetail, "", cachedDisplaysJson, cachedDisplaysJson.empty() ? -2 : cachedActiveMon);
         }
         parseOff += 12u + plen;
       }
@@ -1479,14 +2380,20 @@ finally:
     }
   }
 
-  static const char* mapKeyToX11KeysymName(const std::string& key) {
+  static const char* mapKeyToX11KeysymName(const std::string& key, bool* outNeedsShift = nullptr) {
+    if (outNeedsShift) *outNeedsShift = false;
     if (key == "Enter") return "Return";
     if (key == "Backspace") return "BackSpace";
     if (key == "Tab") return "Tab";
     if (key == "Escape") return "Escape";
     if (key == "Delete") return "Delete";
+    if (key == "Insert") return "Insert";
     if (key == "Home") return "Home";
     if (key == "End") return "End";
+    if (key == "PageUp") return "Page_Up";
+    if (key == "PageDown") return "Page_Down";
+    if (key == "CapsLock") return "Caps_Lock";
+    if (key == "PrintScreen") return "Print";
     if (key == "ArrowUp") return "Up";
     if (key == "ArrowDown") return "Down";
     if (key == "ArrowLeft") return "Left";
@@ -1495,6 +2402,19 @@ finally:
     if (key == "Control") return "Control_L";
     if (key == "Alt") return "Alt_L";
     if (key == "Shift") return "Shift_L";
+    if (key == "Meta" || key == "Super" || key == "Super_L") return "Super_L";
+    if (key == "F1") return "F1";
+    if (key == "F2") return "F2";
+    if (key == "F3") return "F3";
+    if (key == "F4") return "F4";
+    if (key == "F5") return "F5";
+    if (key == "F6") return "F6";
+    if (key == "F7") return "F7";
+    if (key == "F8") return "F8";
+    if (key == "F9") return "F9";
+    if (key == "F10") return "F10";
+    if (key == "F11") return "F11";
+    if (key == "F12") return "F12";
     if (key == "-") return "minus";
     if (key == "=") return "equal";
     if (key == ".") return "period";
@@ -1505,7 +2425,105 @@ finally:
     if (key == "[") return "bracketleft";
     if (key == "]") return "bracketright";
     if (key == "\\") return "backslash";
+    if (key == "`") return "grave";
+    if (key.size() == 1) {
+      if (outNeedsShift && (std::isupper(static_cast<unsigned char>(key[0])) ||
+          std::strchr("!@#$%^&*()_+{}|:\"<>?~", key[0]) != nullptr)) {
+        *outNeedsShift = true;
+      }
+      switch (key[0]) {
+        case '!': return "exclam";
+        case '@': return "at";
+        case '#': return "numbersign";
+        case '$': return "dollar";
+        case '%': return "percent";
+        case '^': return "asciicircum";
+        case '&': return "ampersand";
+        case '*': return "asterisk";
+        case '(': return "parenleft";
+        case ')': return "parenright";
+        case '_': return "underscore";
+        case '+': return "plus";
+        case '{': return "braceleft";
+        case '}': return "braceright";
+        case '|': return "bar";
+        case ':': return "colon";
+        case '"': return "quotedbl";
+        case '<': return "less";
+        case '>': return "greater";
+        case '?': return "question";
+        case '~': return "asciitilde";
+        default: break;
+      }
+    }
     return nullptr;
+  }
+#endif
+
+  static uint64_t computeFrameFnv1aSample(const uint8_t* data, size_t totalBytes) {
+    if (!data || totalBytes == 0) return 0;
+    uint64_t h = 14695981039346656037ULL;
+    size_t step = totalBytes > 16384 ? (totalBytes / 4096) : 16;
+    if (step < 1) step = 1;
+    for (size_t i = 0; i < totalBytes; i += step) {
+      h ^= static_cast<uint64_t>(data[i]);
+      h *= 1099511628211ULL;
+    }
+    return h;
+  }
+
+#ifndef __APPLE__
+  static void sendLinuxX11Clipboard(
+      const std::string& text,
+      const std::string& dispStr,
+      const std::string& xauthPath) {
+    if (text.empty() || dispStr.empty()) return;
+    std::string tool = findBinaryInPath({"xclip"});
+    bool isXclip = !tool.empty();
+    if (!isXclip) tool = findBinaryInPath({"xsel"});
+    if (tool.empty()) return;
+
+    std::map<std::string, std::string> envOverrides;
+    std::vector<std::string> unsetKeys;
+    envOverrides["DISPLAY"] = dispStr;
+    if (!xauthPath.empty()) envOverrides["XAUTHORITY"] = xauthPath;
+    else unsetKeys.push_back("XAUTHORITY");
+    std::vector<std::string> envStorage;
+    std::vector<char*> envPtrs;
+    buildMergedEnv(envOverrides, envStorage, envPtrs, unsetKeys);
+
+    int pfd[2]{-1, -1};
+    if (::pipe(pfd) != 0) return;
+    setFdCloexec(pfd[0]);
+    setFdCloexec(pfd[1]);
+    pid_t pid = ::fork();
+    if (pid == 0) {
+      ::dup2(pfd[0], STDIN_FILENO);
+      int dn = ::open("/dev/null", O_WRONLY);
+      if (dn >= 0) { ::dup2(dn, STDOUT_FILENO); ::dup2(dn, STDERR_FILENO); }
+      closeAllFdsFrom(STDERR_FILENO + 1);
+      if (isXclip) {
+        const char* argv[] = {tool.c_str(), "-selection", "clipboard", nullptr};
+        ::execve(tool.c_str(), const_cast<char* const*>(argv), envPtrs.data());
+      } else {
+        const char* argv[] = {tool.c_str(), "--clipboard", "--input", nullptr};
+        ::execve(tool.c_str(), const_cast<char* const*>(argv), envPtrs.data());
+      }
+      ::_exit(127);
+    }
+    ::close(pfd[0]);
+    if (pid > 0) {
+      writeFdAll(pfd[1], text.data(), text.size());
+      ::close(pfd[1]);
+      for (int i = 0; i < 20; ++i) {
+        int st = 0;
+        pid_t r = ::waitpid(pid, &st, WNOHANG);
+        if (r == pid || r < 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      }
+    } else {
+      ::close(pfd[1]);
+    }
   }
 #endif
 
@@ -1516,14 +2534,27 @@ finally:
 #ifdef __APPLE__
     if (isGhost) {
       int masterFd = -1;
+      bool hasZsh = (::access("/bin/zsh", X_OK) == 0);
+      const char* sh = hasZsh ? "/bin/zsh" : "/bin/sh";
+      std::map<std::string, std::string> envOverrides;
+      envOverrides["TERM"] = "dumb";
+      envOverrides["PROMPT"] = "vitrine-ghost> ";
+      envOverrides["RPROMPT"] = "";
+      envOverrides["NO_COLOR"] = "1";
+      std::vector<std::string> envStorage;
+      std::vector<char*> envPtrs;
+      buildMergedEnv(envOverrides, envStorage, envPtrs);
+      const char* zshArgv[] = {sh, "-f", "-o", "NO_ZLE", "-o", "NO_PROMPT_SP", "-i", nullptr};
+      const char* shArgv[] = {sh, "-i", nullptr};
+
       pid_t ptyPid = ::forkpty(&masterFd, nullptr, nullptr, nullptr);
       if (ptyPid == 0) {
-        ::setenv("TERM", "xterm-256color", 1);
-        const char* sh = ::access("/bin/zsh", X_OK) == 0 ? "/bin/zsh" : "/bin/sh";
-        ::execl(sh, sh, "-i", nullptr);
+        closeAllFdsFrom(STDERR_FILENO + 1);
+        ::execve(sh, const_cast<char* const*>(hasZsh ? zshArgv : shArgv), envPtrs.data());
         ::_exit(127);
       }
       if (masterFd >= 0) {
+        setFdCloexec(masterFd);
         ::fcntl(masterFd, F_SETFL, O_NONBLOCK);
       }
 
@@ -1532,7 +2563,15 @@ finally:
         "Type commands or click Quick Launch to run tools silently."
       };
       std::string curLine;
-      const int gw = 960, gh = 540;
+      enum class EscState { Text, EscStart, Csi, Osc, OscEsc, SkipOne } escState = EscState::Text;
+      const int gw = (maxWidth.load() >= 1280) ? 1280 : 960;
+      const int gh = (gw == 1280) ? 720 : 540;
+      if (masterFd >= 0) {
+        struct winsize wsz{};
+        wsz.ws_col = static_cast<unsigned short>(std::max(40, (gw - 24) / 12));
+        wsz.ws_row = static_cast<unsigned short>(std::max(12, (gh - 44) / 18));
+        ::ioctl(masterFd, TIOCSWINSZ, &wsz);
+      }
       std::vector<uint8_t> rgbBuf;
       sendStatus(sid, "active", "macOS Ghost Backstage PTY visual canvas active (zero user interruption)");
 
@@ -1553,39 +2592,78 @@ finally:
             if (c == "terminal") runStr = "uname -a; sw_vers; whoami";
             else if (c == "cmd") runStr = "ls -la";
             runStr += "\n";
-            ::write(masterFd, runStr.data(), runStr.size());
+            writeFdAll(masterFd, runStr.data(), runStr.size());
           }
           for (const auto& ev : evs) {
-            if (ev.kind == "clipboard" && !ev.text.empty()) {
-              ::write(masterFd, ev.text.data(), ev.text.size());
+            if ((ev.kind == "clipboard" || ev.kind == "text_input") && !ev.text.empty()) {
+              writeFdAll(masterFd, ev.text.data(), ev.text.size());
+            } else if (ev.kind == "send_combo") {
+              if (ev.text == "ctrl_c") writeFdAll(masterFd, "\x03", 1);
+              else if (ev.text == "ctrl_d") writeFdAll(masterFd, "\x04", 1);
             } else if (ev.kind == "key_down") {
-              if (ev.key == "Enter") ::write(masterFd, "\n", 1);
-              else if (ev.key == "Backspace") ::write(masterFd, "\b", 1);
-              else if (ev.key == "Tab") ::write(masterFd, "\t", 1);
-              else if (ev.key.size() == 1) ::write(masterFd, ev.key.data(), 1);
+              if (ev.key == "Enter") writeFdAll(masterFd, "\n", 1);
+              else if (ev.key == "Backspace") writeFdAll(masterFd, "\b", 1);
+              else if (ev.key == "Tab") writeFdAll(masterFd, "\t", 1);
+              else if (ev.key == "Escape") writeFdAll(masterFd, "\x1b", 1);
+              else if (ev.key == "ArrowUp") writeFdAll(masterFd, "\x1b[A", 3);
+              else if (ev.key == "ArrowDown") writeFdAll(masterFd, "\x1b[B", 3);
+              else if (ev.key == "ArrowRight") writeFdAll(masterFd, "\x1b[C", 3);
+              else if (ev.key == "ArrowLeft") writeFdAll(masterFd, "\x1b[D", 3);
+              else if (ev.key == "Home") writeFdAll(masterFd, "\x1b[H", 3);
+              else if (ev.key == "End") writeFdAll(masterFd, "\x1b[F", 3);
+              else if (ev.key == "Delete") writeFdAll(masterFd, "\x1b[3~", 4);
+              else if (ev.ctrl && ev.key.size() == 1) {
+                unsigned char c = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(ev.key[0])));
+                if (c >= 'a' && c <= 'z') {
+                  char ctrlCh = static_cast<char>(c - 'a' + 1);
+                  writeFdAll(masterFd, &ctrlCh, 1);
+                }
+              } else if (ev.key.size() == 1) {
+                writeFdAll(masterFd, ev.key.data(), 1);
+              }
             }
           }
 
           char rbuf[4096];
           ssize_t rn;
-          bool inEsc = false;
           while ((rn = ::read(masterFd, rbuf, sizeof(rbuf))) > 0) {
             dirty = true;
             for (ssize_t k = 0; k < rn; ++k) {
-              char ch = rbuf[k];
-              if (inEsc) {
-                if (ch >= '@' && ch <= '~') inEsc = false;
+              unsigned char uch = static_cast<unsigned char>(rbuf[k]);
+              char ch = static_cast<char>(uch);
+              if (escState == EscState::EscStart) {
+                if (ch == '[') escState = EscState::Csi;
+                else if (ch == ']') escState = EscState::Osc;
+                else if (ch == '(' || ch == ')' || ch == '*' || ch == '+' || ch == '#') escState = EscState::SkipOne;
+                else escState = EscState::Text;
                 continue;
               }
-              if (ch == 0x1B) { inEsc = true; continue; }
+              if (escState == EscState::SkipOne) {
+                escState = EscState::Text;
+                continue;
+              }
+              if (escState == EscState::Csi) {
+                if (uch >= 0x40 && uch <= 0x7E) escState = EscState::Text;
+                continue;
+              }
+              if (escState == EscState::Osc) {
+                if (uch == 0x07) escState = EscState::Text;
+                else if (uch == 0x1B) escState = EscState::OscEsc;
+                continue;
+              }
+              if (escState == EscState::OscEsc) {
+                escState = (ch == '\\') ? EscState::Text : EscState::Osc;
+                continue;
+              }
+              if (uch == 0x1B) { escState = EscState::EscStart; continue; }
               if (ch == '\r') continue;
               if (ch == '\n') {
                 scrollback.push_back(curLine);
                 curLine.clear();
                 if (scrollback.size() > 80) scrollback.erase(scrollback.begin());
-              } else if (ch == '\b' || ch == 0x7F) {
+              } else if (ch == '\b' || uch == 0x7F) {
                 if (!curLine.empty()) curLine.pop_back();
-              } else if (static_cast<unsigned char>(ch) >= 0x20 && static_cast<unsigned char>(ch) <= 0x7E) {
+              } else if (uch >= 0x20 && uch <= 0x7E) {
                 curLine.push_back(ch);
               }
             }
@@ -1597,7 +2675,7 @@ finally:
           if (!curLine.empty()) dispLines.push_back(curLine + "_");
           renderMacGhostConsole(dispLines, gw, gh, rgbBuf);
           std::vector<uint8_t> jpeg;
-          if (vitrine_posix_jpeg::encodePixelBufferToJpeg(rgbBuf.data(), gw, gh, gw * 4, 4, true, quality, jpeg)) {
+          if (vitrine_posix_jpeg::encodePixelBufferToJpeg(rgbBuf.data(), gw, gh, gw * 4, 4, true, quality.load(), jpeg)) {
             sendJpegPkt(sid, jpeg.data(), jpeg.size(), gw, gh);
           }
         }
@@ -1613,66 +2691,79 @@ finally:
       return;
     }
 
-    // macOS Interactive Remote Control via ScreenCaptureKit helper + CGEventPost input injection
-    int lastFrameW = 1280;
-    int lastFrameH = 720;
+    // macOS Interactive Remote Control via GUI LaunchAgent ScreenCaptureKit UNIX socket + CGEventPost input injection
+    std::vector<MacDisplayMeta> macDisps = enumerateMacDisplays();
+    std::string macDispsJson = buildMacDisplaysJson(macDisps);
+    auto resolveActiveMacDispIdx = [&]() -> int {
+      int reqIdx = selectedMonitorIndex.load();
+      if (reqIdx >= 0 && reqIdx < static_cast<int>(macDisps.size())) return reqIdx;
+      return 0;
+    };
+    int curMacDispIdx = resolveActiveMacDispIdx();
+    int lastFrameW = (!macDisps.empty()) ? macDisps[static_cast<size_t>(curMacDispIdx)].pxW : 1280;
+    int lastFrameH = (!macDisps.empty()) ? macDisps[static_cast<size_t>(curMacDispIdx)].pxH : 720;
     std::string helperBin = findMacHelperBinary();
-    int scPipe[2] = {-1, -1};
-    pid_t helperPid = -1;
 
-    if (!helperBin.empty() && ::pipe(scPipe) == 0) {
-      helperPid = ::fork();
-      if (helperPid == 0) {
-        ::close(scPipe[0]);
-        ::dup2(scPipe[1], STDOUT_FILENO);
-        ::close(scPipe[1]);
-        std::string fpsArg = std::to_string(std::max(2, targetFps));
-        std::string mwArg = std::to_string(std::max(640, maxWidth));
-        const char* argv[] = {
-          helperBin.c_str(),
-          "--capture-stream",
-          "--fps", fpsArg.c_str(),
-          "--max-width", mwArg.c_str(),
-          nullptr
-        };
-        ::execv(helperBin.c_str(), const_cast<char* const*>(argv));
-        ::_exit(127);
-      }
-      ::close(scPipe[1]);
-      if (helperPid > 0) {
-        ::fcntl(scPipe[0], F_SETFL, O_NONBLOCK);
-        sendStatus(sid, "active", "macOS interactive ScreenCaptureKit + CGEventPost stream active");
-      } else {
-        ::close(scPipe[0]);
-        scPipe[0] = -1;
-      }
-    }
-
-    if (scPipe[0] >= 0) {
+    auto pumpFramedMacStream = [&](int streamFd, bool bidirectional, int noFrameTimeoutMs, const char* activeDetail) -> bool {
       std::vector<uint8_t> rxStream;
       rxStream.reserve(256 * 1024);
       auto startedAt = std::chrono::steady_clock::now();
       bool gotFirstFrame = false;
+      ::fcntl(streamFd, F_SETFL, O_NONBLOCK);
+      sendStatus(sid, "active", activeDetail, "", macDispsJson, curMacDispIdx);
+
+      int lastSentFps = targetFps.load();
+      int lastSentMaxW = maxWidth.load();
+      int lastSentQual = quality.load();
+      int lastSentMon = selectedMonitorIndex.load();
 
       while (!stopReq && wsPtr && wsPtr->connected) {
+        int nFps = targetFps.load();
+        int nMaxW = maxWidth.load();
+        int nQual = quality.load();
+        int nMon = selectedMonitorIndex.load();
+        bool qChanged = macQualityUpdateRequested.exchange(false) || (nFps != lastSentFps) || (nMaxW != lastSentMaxW) || (nQual != lastSentQual);
+        bool mChanged = monitorSwitchRequested.exchange(false) || (nMon != lastSentMon);
+        if (qChanged || mChanged) {
+          lastSentFps = nFps;
+          lastSentMaxW = nMaxW;
+          lastSentQual = nQual;
+          lastSentMon = nMon;
+          curMacDispIdx = resolveActiveMacDispIdx();
+          if (bidirectional) {
+            std::string ctl = "{\"type\":\"set_quality\",\"fps\":" + std::to_string(lastSentFps) +
+                ",\"maxWidth\":" + std::to_string(lastSentMaxW) +
+                ",\"quality\":" + std::to_string(lastSentQual) +
+                ",\"monitorIndex\":" + std::to_string(curMacDispIdx) + "}\n";
+            if (!writeFdAll(streamFd, ctl.data(), ctl.size())) break;
+            sendStatus(sid, "active", activeDetail, "", macDispsJson, curMacDispIdx);
+          } else {
+            // Restart pipe helper cleanly when settings or monitor changed
+            break;
+          }
+        }
+
+        const CGRect* activeBounds = (!macDisps.empty() && curMacDispIdx >= 0 && curMacDispIdx < static_cast<int>(macDisps.size()))
+            ? &macDisps[static_cast<size_t>(curMacDispIdx)].bounds : nullptr;
+
         std::vector<InboundEv> evs;
         {
           std::lock_guard<std::mutex> lk(queueMtx);
           evs.swap(inputEvents);
         }
         for (const auto& ev : evs) {
-          injectMacOsInput(ev, lastFrameW, lastFrameH);
+          injectMacOsInput(ev, lastFrameW, lastFrameH, activeBounds);
         }
 
         struct pollfd pfd{};
-        pfd.fd = scPipe[0];
+        pfd.fd = streamFd;
         pfd.events = POLLIN;
         int pr = ::poll(&pfd, 1, 20);
         if (pr > 0) {
           if (pfd.revents & POLLIN) {
             uint8_t tmp[65536];
             ssize_t n;
-            while ((n = ::read(scPipe[0], tmp, sizeof(tmp))) > 0) {
+            while ((n = ::read(streamFd, tmp, sizeof(tmp))) > 0) {
               rxStream.insert(rxStream.end(), tmp, tmp + n);
             }
             while (rxStream.size() >= 4) {
@@ -1699,33 +2790,202 @@ finally:
         }
 
         if (!gotFirstFrame &&
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startedAt).count() > 4500) {
-          break; // Fall back to screencapture CLI
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startedAt).count() > noFrameTimeoutMs) {
+          break;
         }
       }
+      return gotFirstFrame;
+    };
 
-      ::close(scPipe[0]);
+    if (!helperBin.empty()) {
+      size_t sl = helperBin.rfind('/');
+      std::string helperDir = (sl != std::string::npos) ? helperBin.substr(0, sl) : "";
+      if (!helperDir.empty()) {
+        std::string trayDir = helperDir + "/tray";
+        ensureDir(trayDir, 0755);
+        uid_t cUid = 0;
+        bool asConsole = (::geteuid() == 0) && detectActiveMacConsoleUid(cUid);
+        gid_t cGid = 0;
+        if (asConsole) {
+          struct passwd* pw = ::getpwuid(cUid);
+          if (pw) cGid = pw->pw_gid;
+        }
+        uid_t sockUid = asConsole ? cUid : ::geteuid();
+        std::string capDir = "/tmp/vt-cap-" + std::to_string(static_cast<unsigned long>(sockUid));
+        bool capDirOk = false;
+        if (::mkdir(capDir.c_str(), 0755) == 0 || errno == EEXIST) {
+          int capDfd = ::open(capDir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+          if (capDfd >= 0) {
+            struct stat dst{};
+            if (::fstat(capDfd, &dst) == 0 && S_ISDIR(dst.st_mode) && dst.st_uid == ::geteuid()) {
+              ::fchmod(capDfd, 0755);
+              capDirOk = true;
+            }
+            ::close(capDfd);
+          }
+        }
+        if (capDirOk) {
+          std::string shortSid = sanitizeId(sid, "s", 16);
+          std::string sockPath = capDir + "/cap-" + shortSid + ".sock";
+          std::string reqPath = trayDir + "/capture-req.json";
+          ::unlink(sockPath.c_str());
+
+          int srvFd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+          if (srvFd >= 0) {
+            setFdCloexec(srvFd);
+            struct sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            if (sockPath.size() < 100 && sockPath.size() < sizeof(addr.sun_path)) {
+              std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sockPath.c_str());
+              if (::bind(srvFd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                  ::listen(srvFd, 2) == 0) {
+                struct stat skSt{};
+                bool sockOk = (::lstat(sockPath.c_str(), &skSt) == 0 && S_ISSOCK(skSt.st_mode) && !S_ISLNK(skSt.st_mode));
+                if (sockOk) {
+                  if (asConsole && cUid != 0) (void)::chown(sockPath.c_str(), cUid, cGid);
+                  ::chmod(sockPath.c_str(), 0600);
+
+                  std::ostringstream reqJs;
+                  reqJs << "{\"sessionId\":\"" << jsonEscape(sid)
+                        << "\",\"socket\":\"" << jsonEscape(sockPath)
+                        << "\",\"fps\":" << std::max(2, targetFps.load())
+                        << ",\"maxWidth\":" << std::max(640, maxWidth.load())
+                        << ",\"quality\":" << std::max(30, quality.load())
+                        << ",\"monitorIndex\":" << curMacDispIdx << "}";
+                  writeTextFileAtomic(reqPath, reqJs.str(), 0644);
+
+                  int clientFd = -1;
+                  auto waitStart = std::chrono::steady_clock::now();
+                  while (!stopReq &&
+                         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - waitStart).count() < 3500) {
+                    struct pollfd spfd{srvFd, POLLIN, 0};
+                    if (::poll(&spfd, 1, 100) > 0 && (spfd.revents & POLLIN)) {
+                      int acc = ::accept(srvFd, nullptr, nullptr);
+                      if (acc >= 0) {
+                        setFdCloexec(acc);
+                        uid_t pUid = 0;
+                        gid_t pGid = 0;
+                        bool peerOk = (::getpeereid(acc, &pUid, &pGid) == 0) &&
+                                      (pUid == 0 || (asConsole && pUid == cUid) || (!asConsole && pUid == ::geteuid()));
+                        if (peerOk) {
+                          clientFd = acc;
+                          break;
+                        }
+                        ::close(acc);
+                      }
+                    }
+                  }
+                  ::close(srvFd);
+                  srvFd = -1;
+
+                  bool gotFrames = false;
+                  if (clientFd >= 0) {
+                    gotFrames = pumpFramedMacStream(
+                        clientFd, true, 4500, "macOS interactive ScreenCaptureKit (LaunchAgent) + CGEventPost stream active");
+                    ::close(clientFd);
+                  }
+                  ::unlink(reqPath.c_str());
+                  ::unlink(sockPath.c_str());
+                  if (gotFrames || stopReq) return;
+                } else {
+                  ::close(srvFd);
+                  srvFd = -1;
+                  ::unlink(sockPath.c_str());
+                }
+              } else {
+                ::close(srvFd);
+                srvFd = -1;
+                ::unlink(sockPath.c_str());
+              }
+            } else {
+              ::close(srvFd);
+              srvFd = -1;
+            }
+          }
+        }
+      }
+    }
+
+    while (!helperBin.empty() && !stopReq && wsPtr && wsPtr->connected) {
+      int scPipe[2] = {-1, -1};
+      if (::pipe(scPipe) != 0) break;
+      setFdCloexec(scPipe[0]);
+      setFdCloexec(scPipe[1]);
+      uid_t cUid = 0;
+      bool asConsole = (::geteuid() == 0) && detectActiveMacConsoleUid(cUid);
+      std::string uidStr = asConsole ? std::to_string(static_cast<unsigned long>(cUid)) : "";
+      std::string fpsArg = std::to_string(std::max(2, targetFps.load()));
+      std::string mwArg = std::to_string(std::max(640, maxWidth.load()));
+      std::string qArg = std::to_string(std::max(30, quality.load()));
+      std::string mArg = std::to_string(curMacDispIdx);
+
+      pid_t helperPid = ::fork();
+      if (helperPid == 0) {
+        ::dup2(scPipe[1], STDOUT_FILENO);
+        int dn = ::open("/dev/null", O_RDWR);
+        if (dn >= 0) { ::dup2(dn, STDIN_FILENO); ::dup2(dn, STDERR_FILENO); }
+        closeAllFdsFrom(STDERR_FILENO + 1);
+        if (asConsole) {
+          const char* argv[] = {
+            "/bin/launchctl", "asuser", uidStr.c_str(),
+            helperBin.c_str(), "--capture-stream", "--fps", fpsArg.c_str(),
+            "--max-width", mwArg.c_str(), "--quality", qArg.c_str(),
+            "--monitor", mArg.c_str(), nullptr
+          };
+          ::execv("/bin/launchctl", const_cast<char* const*>(argv));
+        } else {
+          const char* argv[] = {
+            helperBin.c_str(), "--capture-stream", "--fps", fpsArg.c_str(),
+            "--max-width", mwArg.c_str(), "--quality", qArg.c_str(),
+            "--monitor", mArg.c_str(), nullptr
+          };
+          ::execv(helperBin.c_str(), const_cast<char* const*>(argv));
+        }
+        ::_exit(127);
+      }
+      ::close(scPipe[1]);
       if (helperPid > 0) {
+        bool gotFirstFrame = pumpFramedMacStream(
+            scPipe[0], false, 4500, "macOS interactive ScreenCaptureKit + CGEventPost stream active");
+        ::close(scPipe[0]);
         ::kill(helperPid, SIGTERM);
         int st = 0;
         ::waitpid(helperPid, &st, 0);
+        if (stopReq || !wsPtr || !wsPtr->connected) return;
+        if (gotFirstFrame) continue;  // restarted due to live quality/monitor change
+        break;
+      } else {
+        ::close(scPipe[0]);
+        break;
       }
-      if (gotFirstFrame || stopReq) return;
     }
 
     // Fallback screencapture CLI loop (still delivers CGEventPost input)
-    sendStatus(sid, "active", "macOS interactive screen stream via screencapture + CGEventPost");
+    sendStatus(sid, "active", "macOS interactive screen stream via screencapture + CGEventPost", "", macDispsJson, curMacDispIdx);
+    uint64_t lastMacHash = 0;
+    int64_t lastMacSentMs = 0;
     while (!stopReq && wsPtr && wsPtr->connected) {
+      curMacDispIdx = resolveActiveMacDispIdx();
+      if (monitorSwitchRequested.exchange(false)) {
+        sendStatus(sid, "active", "macOS interactive screen stream via screencapture + CGEventPost", "", macDispsJson, curMacDispIdx);
+      }
+      const CGRect* activeBounds = (!macDisps.empty() && curMacDispIdx >= 0 && curMacDispIdx < static_cast<int>(macDisps.size()))
+          ? &macDisps[static_cast<size_t>(curMacDispIdx)].bounds : nullptr;
+
       std::vector<InboundEv> evs;
       {
         std::lock_guard<std::mutex> lk(queueMtx);
         evs.swap(inputEvents);
       }
       for (const auto& ev : evs) {
-        injectMacOsInput(ev, lastFrameW, lastFrameH);
+        injectMacOsInput(ev, lastFrameW, lastFrameH, activeBounds);
       }
 
       std::string rtRoot = resolveSecureRuntimeRoot();
+      if (rtRoot.empty()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000 / std::max(2, targetFps.load())));
+        continue;
+      }
       std::string capTpl = rtRoot + "/vitrine-cap-" + sanitizeId(sid, "s", 24) + "-XXXXXX";
       std::vector<char> capBuf(capTpl.begin(), capTpl.end());
       capBuf.push_back('\0');
@@ -1734,20 +2994,56 @@ finally:
         ::fchmod(capFd, 0600);
         ::close(capFd);
         std::string tmpJpg(capBuf.data());
-        std::string cmd = "screencapture -x -t jpg -C \"" + tmpJpg + "\" >/dev/null 2>&1";
-        if (std::system(cmd.c_str()) == 0 && fileExists(tmpJpg)) {
+        uid_t cUid = 0;
+        bool asConsole = (::geteuid() == 0) && detectActiveMacConsoleUid(cUid);
+        std::string uidStr = asConsole ? std::to_string(static_cast<unsigned long>(cUid)) : "";
+        std::string dispNumArg = std::to_string(curMacDispIdx + 1);
+        pid_t capPid = ::fork();
+        if (capPid == 0) {
+          int dn = ::open("/dev/null", O_RDWR);
+          if (dn >= 0) {
+            ::dup2(dn, STDIN_FILENO);
+            ::dup2(dn, STDOUT_FILENO);
+            ::dup2(dn, STDERR_FILENO);
+          }
+          closeAllFdsFrom(STDERR_FILENO + 1);
+          if (asConsole) {
+            const char* argv[] = {
+              "/bin/launchctl", "asuser", uidStr.c_str(),
+              "/usr/sbin/screencapture", "-x", "-t", "jpg", "-C", "-D", dispNumArg.c_str(), tmpJpg.c_str(), nullptr
+            };
+            ::execv("/bin/launchctl", const_cast<char* const*>(argv));
+          } else {
+            const char* argv[] = {"/usr/sbin/screencapture", "-x", "-t", "jpg", "-C", "-D", dispNumArg.c_str(), tmpJpg.c_str(), nullptr};
+            ::execv("/usr/sbin/screencapture", const_cast<char* const*>(argv));
+          }
+          ::_exit(127);
+        }
+        int capRc = 1;
+        if (capPid > 0) {
+          int st = 0;
+          while (::waitpid(capPid, &st, 0) < 0 && errno == EINTR) {}
+          if (WIFEXITED(st)) capRc = WEXITSTATUS(st);
+        }
+        if (capRc == 0 && fileExists(tmpJpg)) {
           std::ifstream ifs(tmpJpg, std::ios::binary);
           if (ifs) {
             std::vector<uint8_t> jpeg((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
             if (!jpeg.empty()) {
-              parseJpegSofDimensions(jpeg.data(), jpeg.size(), lastFrameW, lastFrameH);
-              sendJpegPkt(sid, jpeg.data(), jpeg.size(), lastFrameW, lastFrameH);
+              uint64_t h = computeFrameFnv1aSample(jpeg.data(), jpeg.size());
+              int64_t nowMs = getMonotonicMs();
+              if (h != lastMacHash || (nowMs - lastMacSentMs) >= 4000) {
+                parseJpegSofDimensions(jpeg.data(), jpeg.size(), lastFrameW, lastFrameH);
+                sendJpegPkt(sid, jpeg.data(), jpeg.size(), lastFrameW, lastFrameH);
+                lastMacHash = h;
+                lastMacSentMs = nowMs;
+              }
             }
           }
         }
         ::unlink(tmpJpg.c_str());
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1000 / std::max(2, targetFps)));
+      std::this_thread::sleep_for(std::chrono::milliseconds(1000 / std::max(2, targetFps.load())));
     }
     return;
 #else
@@ -1762,8 +3058,20 @@ finally:
     }
 #endif
 
+    // Check active Wayland session BEFORE checking/loading libX11.so.6 so pure-Wayland systems work even without X11 libs
+    if (!isGhost) {
+      uid_t wUid = 0;
+      gid_t wGid = 0;
+      std::string wUser, wHome, wRt, wDisp, wBus;
+      if (detectActiveWaylandConsoleSession(wUid, wGid, wUser, wHome, wRt, wDisp, wBus)) {
+        runWaylandPortalLoop(sid);
+        return;
+      }
+    }
+
     void* hX11 = ::dlopen("libX11.so.6", RTLD_LAZY);
     void* hXtst = ::dlopen("libXtst.so.6", RTLD_LAZY);
+    void* hXrandr = ::dlopen("libXrandr.so.2", RTLD_LAZY);
     if (!hX11) {
       sendStatus(sid, "unavailable", "libX11.so.6 not available on this host; use Background PTY Shell.");
       while (!stopReq && wsPtr && wsPtr->connected) {
@@ -1772,46 +3080,102 @@ finally:
       return;
     }
 
-    typedef void* (*FnXOpenDisplay)(const char*);
-    typedef int (*FnXCloseDisplay)(void*);
-    typedef int (*FnXDefaultScreen)(void*);
-    typedef unsigned long (*FnXRootWindow)(void*, int);
-    typedef int (*FnXDisplayWidth)(void*, int);
-    typedef int (*FnXDisplayHeight)(void*, int);
-    typedef VitrineXImage* (*FnXGetImage)(void*, unsigned long, int, int, unsigned int, unsigned int, unsigned long, int);
-    typedef int (*FnXDestroyImage)(VitrineXImage*);
-    typedef unsigned long (*FnXStringToKeysym)(const char*);
-    typedef unsigned int (*FnXKeysymToKeycode)(void*, unsigned long);
-    typedef int (*FnXFlush)(void*);
-    typedef int (*FnXTestMotion)(void*, int, int, int, unsigned long);
-    typedef int (*FnXTestButton)(void*, unsigned int, int, unsigned long);
-    typedef int (*FnXTestKey)(void*, unsigned int, int, unsigned long);
+    typedef int (*FnXErrorHandler)(void*, void*);
+    typedef int (*FnXIoErrorHandler)(void*);
+    typedef decltype(VitrineX11Fns::open) FnOpen;
+    typedef decltype(VitrineX11Fns::close) FnClose;
+    typedef decltype(VitrineX11Fns::screen) FnScreen;
+    typedef decltype(VitrineX11Fns::root) FnRoot;
+    typedef decltype(VitrineX11Fns::width) FnWidth;
+    typedef decltype(VitrineX11Fns::height) FnHeight;
+    typedef decltype(VitrineX11Fns::getImage) FnGetImg;
+    typedef decltype(VitrineX11Fns::destroyImg) FnDestroyImg;
+    typedef decltype(VitrineX11Fns::strKeysym) FnStrKs;
+    typedef decltype(VitrineX11Fns::keycode) FnKc;
+    typedef decltype(VitrineX11Fns::keycodeToKeysym) FnKcToKs;
+    typedef decltype(VitrineX11Fns::flush) FnFlush;
+    typedef decltype(VitrineX11Fns::setAuth) FnSetAuth;
+    typedef decltype(VitrineX11Fns::motion) FnMotion;
+    typedef decltype(VitrineX11Fns::button) FnBtn;
+    typedef decltype(VitrineX11Fns::key) FnKey;
 
-    auto fnOpen = reinterpret_cast<FnXOpenDisplay>(::dlsym(hX11, "XOpenDisplay"));
-    auto fnClose = reinterpret_cast<FnXCloseDisplay>(::dlsym(hX11, "XCloseDisplay"));
-    auto fnScreen = reinterpret_cast<FnXDefaultScreen>(::dlsym(hX11, "XDefaultScreen"));
-    auto fnRoot = reinterpret_cast<FnXRootWindow>(::dlsym(hX11, "XRootWindow"));
-    auto fnWidth = reinterpret_cast<FnXDisplayWidth>(::dlsym(hX11, "XDisplayWidth"));
-    auto fnHeight = reinterpret_cast<FnXDisplayHeight>(::dlsym(hX11, "XDisplayHeight"));
-    auto fnGetImage = reinterpret_cast<FnXGetImage>(::dlsym(hX11, "XGetImage"));
-    auto fnDestroyImg = reinterpret_cast<FnXDestroyImage>(::dlsym(hX11, "XDestroyImage"));
-    auto fnStrKeysym = reinterpret_cast<FnXStringToKeysym>(::dlsym(hX11, "XStringToKeysym"));
-    auto fnKeycode = reinterpret_cast<FnXKeysymToKeycode>(::dlsym(hX11, "XKeysymToKeycode"));
-    auto fnFlush = reinterpret_cast<FnXFlush>(::dlsym(hX11, "XFlush"));
+    VitrineX11Fns xfns{};
+    xfns.open = reinterpret_cast<FnOpen>(::dlsym(hX11, "XOpenDisplay"));
+    xfns.close = reinterpret_cast<FnClose>(::dlsym(hX11, "XCloseDisplay"));
+    xfns.screen = reinterpret_cast<FnScreen>(::dlsym(hX11, "XDefaultScreen"));
+    xfns.root = reinterpret_cast<FnRoot>(::dlsym(hX11, "XRootWindow"));
+    xfns.width = reinterpret_cast<FnWidth>(::dlsym(hX11, "XDisplayWidth"));
+    xfns.height = reinterpret_cast<FnHeight>(::dlsym(hX11, "XDisplayHeight"));
+    xfns.getImage = reinterpret_cast<FnGetImg>(::dlsym(hX11, "XGetImage"));
+    xfns.destroyImg = reinterpret_cast<FnDestroyImg>(::dlsym(hX11, "XDestroyImage"));
+    xfns.strKeysym = reinterpret_cast<FnStrKs>(::dlsym(hX11, "XStringToKeysym"));
+    xfns.keycode = reinterpret_cast<FnKc>(::dlsym(hX11, "XKeysymToKeycode"));
+    xfns.keycodeToKeysym = reinterpret_cast<FnKcToKs>(::dlsym(hX11, "XKeycodeToKeysym"));
+    xfns.flush = reinterpret_cast<FnFlush>(::dlsym(hX11, "XFlush"));
+    xfns.setAuth = reinterpret_cast<FnSetAuth>(::dlsym(hX11, "XSetAuthorization"));
+    xfns.setErr = reinterpret_cast<decltype(VitrineX11Fns::setErr)>(::dlsym(hX11, "XSetErrorHandler"));
+    xfns.setIoErr = reinterpret_cast<decltype(VitrineX11Fns::setIoErr)>(::dlsym(hX11, "XSetIOErrorHandler"));
 
-    auto fnMotion = hXtst ? reinterpret_cast<FnXTestMotion>(::dlsym(hXtst, "XTestFakeMotionEvent")) : nullptr;
-    auto fnButton = hXtst ? reinterpret_cast<FnXTestButton>(::dlsym(hXtst, "XTestFakeButtonEvent")) : nullptr;
-    auto fnKey = hXtst ? reinterpret_cast<FnXTestKey>(::dlsym(hXtst, "XTestFakeKeyEvent")) : nullptr;
+    xfns.motion = hXtst ? reinterpret_cast<FnMotion>(::dlsym(hXtst, "XTestFakeMotionEvent")) : nullptr;
+    xfns.button = hXtst ? reinterpret_cast<FnBtn>(::dlsym(hXtst, "XTestFakeButtonEvent")) : nullptr;
+    xfns.key = hXtst ? reinterpret_cast<FnKey>(::dlsym(hXtst, "XTestFakeKeyEvent")) : nullptr;
 
-    if (!fnOpen || !fnClose || !fnScreen || !fnRoot || !fnWidth || !fnHeight || !fnGetImage) {
+    if (hXrandr) {
+      xfns.xrrGetResCur = reinterpret_cast<decltype(VitrineX11Fns::xrrGetResCur)>(::dlsym(hXrandr, "XRRGetScreenResourcesCurrent"));
+      xfns.xrrGetRes = reinterpret_cast<decltype(VitrineX11Fns::xrrGetRes)>(::dlsym(hXrandr, "XRRGetScreenResources"));
+      xfns.xrrFreeRes = reinterpret_cast<decltype(VitrineX11Fns::xrrFreeRes)>(::dlsym(hXrandr, "XRRFreeScreenResources"));
+      xfns.xrrGetOut = reinterpret_cast<decltype(VitrineX11Fns::xrrGetOut)>(::dlsym(hXrandr, "XRRGetOutputInfo"));
+      xfns.xrrFreeOut = reinterpret_cast<decltype(VitrineX11Fns::xrrFreeOut)>(::dlsym(hXrandr, "XRRFreeOutputInfo"));
+      xfns.xrrGetCrtc = reinterpret_cast<decltype(VitrineX11Fns::xrrGetCrtc)>(::dlsym(hXrandr, "XRRGetCrtcInfo"));
+      xfns.xrrFreeCrtc = reinterpret_cast<decltype(VitrineX11Fns::xrrFreeCrtc)>(::dlsym(hXrandr, "XRRFreeCrtcInfo"));
+      xfns.xrrGetPrimary = reinterpret_cast<decltype(VitrineX11Fns::xrrGetPrimary)>(::dlsym(hXrandr, "XRRGetOutputPrimary"));
+    }
+
+    if (!xfns.open || !xfns.close || !xfns.screen || !xfns.root || !xfns.width || !xfns.height || !xfns.getImage) {
       sendStatus(sid, "unavailable", "Required X11 symbols unavailable in libX11.so.6");
+      if (hXrandr) ::dlclose(hXrandr);
       if (hXtst) ::dlclose(hXtst);
       ::dlclose(hX11);
       return;
     }
 
+    auto fnSetErr = xfns.setErr;
+    auto fnSetIoErr = xfns.setIoErr;
+    FnXErrorHandler prevErrHandler = fnSetErr ? fnSetErr(vitrineX11ErrorHandler) : nullptr;
+    FnXIoErrorHandler prevIoHandler = fnSetIoErr ? fnSetIoErr(vitrineX11IoErrorHandler) : nullptr;
+    auto restoreX11Handlers = [&]() {
+      g_vitrineX11IoArmed = false;
+      if (fnSetErr) fnSetErr(prevErrHandler);
+      if (fnSetIoErr) fnSetIoErr(prevIoHandler);
+    };
+    auto closeX11Libs = [&]() {
+      if (hXrandr) ::dlclose(hXrandr);
+      if (hXtst) ::dlclose(hXtst);
+      ::dlclose(hX11);
+    };
+
+    static std::mutex s_xauthMtx;
+    auto openDisplayWithAuth = [&](const std::string& dispName, const std::string& authProto, const std::vector<uint8_t>& authCookie, bool* outIoErr = nullptr) -> void* {
+      std::lock_guard<std::mutex> lk(s_xauthMtx);
+      bool dummyIo = false;
+      bool* ioPtr = outIoErr ? outIoErr : &dummyIo;
+      char protoBuf[64]{};
+      int protoLen = 0;
+      char ckBuf[256]{};
+      int ckLen = 0;
+      if (!authProto.empty() && !authCookie.empty()) {
+        protoLen = static_cast<int>(std::min<size_t>(sizeof(protoBuf) - 1, authProto.size()));
+        std::memcpy(protoBuf, authProto.data(), static_cast<size_t>(protoLen));
+        ckLen = static_cast<int>(std::min<size_t>(sizeof(ckBuf), authCookie.size()));
+        std::memcpy(ckBuf, authCookie.data(), static_cast<size_t>(ckLen));
+      }
+      return x11PodOpenDisplay(&xfns, dispName.c_str(), protoBuf, protoLen, ckBuf, ckLen, ioPtr);
+    };
+
     std::string targetDisp;
+    std::string activeXauthPath;
     void* disp = nullptr;
+    bool x11IoDisconnected = false;
 
     if (isGhost) {
       std::string xvfbBin = findBinaryInPath({"Xvfb"});
@@ -1820,8 +3184,8 @@ finally:
         while (!stopReq && wsPtr && wsPtr->connected) {
           std::this_thread::sleep_for(std::chrono::milliseconds(300));
         }
-        if (hXtst) ::dlclose(hXtst);
-        ::dlclose(hX11);
+        restoreX11Handlers();
+        closeX11Libs();
         return;
       }
 
@@ -1835,56 +3199,88 @@ finally:
       if (targetDisp.empty()) targetDisp = ":99";
       ghostDisplay = targetDisp;
       std::string rtRoot = resolveSecureRuntimeRoot();
+      if (rtRoot.empty()) {
+        sendStatus(sid, "error", "Failed to locate secure runtime directory for Ghost Session");
+        cleanupGhostProcesses();
+        restoreX11Handlers();
+        closeX11Libs();
+        return;
+      }
       std::string cleanSid = sanitizeId(sid, "s", 24);
       ghostXdgDir = rtRoot + "/xdg-" + cleanSid;
       ::mkdir(ghostXdgDir.c_str(), 0700);
       ::chmod(ghostXdgDir.c_str(), 0700);
       ghostXauthPath = rtRoot + "/xauth-" + cleanSid;
-      if (!writePrivateXauthFile(ghostXauthPath, targetDisp.substr(1))) {
+      activeXauthPath = ghostXauthPath;
+      uint8_t ghostCookie[16]{};
+      if (!writePrivateXauthFile(ghostXauthPath, targetDisp.substr(1), ghostCookie)) {
         sendStatus(sid, "error", "Failed to provision private Xauthority cookie for Ghost Session");
         cleanupGhostProcesses();
-        if (hXtst) ::dlclose(hXtst);
-        ::dlclose(hX11);
+        restoreX11Handlers();
+        closeX11Libs();
         return;
       }
 
-      std::string xvfbCmd = xvfbBin + " " + targetDisp + " -screen 0 1280x720x24 -nolisten tcp -auth \"" + ghostXauthPath + "\"";
+      int ghostW = (maxWidth.load() >= 1920) ? 1920 : 1280;
+      int ghostH = (ghostW == 1920) ? 1080 : 720;
+      std::string xvfbCmd = xvfbBin + " " + targetDisp + " -screen 0 " + std::to_string(ghostW) + "x" + std::to_string(ghostH) +
+          "x24 -nolisten tcp -auth \"" + ghostXauthPath + "\"";
       xvfbPid = spawnOnDisplay("", xvfbCmd);
 
       std::string dispSock = "/tmp/.X11-unix/X" + targetDisp.substr(1);
-      ::setenv("XAUTHORITY", ghostXauthPath.c_str(), 1);
+      std::vector<uint8_t> ckVec(ghostCookie, ghostCookie + 16);
       for (int tries = 0; tries < 30 && !stopReq; ++tries) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if (!fileExists(dispSock)) continue;
-        disp = fnOpen(targetDisp.c_str());
+        disp = openDisplayWithAuth(targetDisp, "MIT-MAGIC-COOKIE-1", ckVec, &x11IoDisconnected);
         if (disp) break;
       }
       if (!disp) {
         sendStatus(sid, "error", "Failed to start Xvfb Ghost X11 display on " + targetDisp);
         cleanupGhostProcesses();
-        if (hXtst) ::dlclose(hXtst);
-        ::dlclose(hX11);
+        restoreX11Handlers();
+        closeX11Libs();
         return;
       }
 
-      std::string wmBin = findBinaryInPath({"openbox", "fluxbox", "xfwm4", "metacity"});
+      // Start isolated session D-Bus daemon for GTK4/Qt/Chromium apps inside Ghost session
+      std::string dbusDaemonBin = findBinaryInPath({"dbus-daemon"});
+      if (!dbusDaemonBin.empty()) {
+        std::string dbusSockPath = ghostXdgDir + "/bus";
+        ::unlink(dbusSockPath.c_str());
+        ghostDbusAddr = "unix:path=" + dbusSockPath;
+        std::string dbusCmd = dbusDaemonBin + " --session --nopidfile --nofork --address=\"" + ghostDbusAddr + "\"";
+        ghostDbusPid = spawnOnDisplay(targetDisp, dbusCmd);
+        for (int wi = 0; wi < 10 && !fileExists(dbusSockPath); ++wi) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (!fileExists(dbusSockPath)) ghostDbusAddr.clear();
+      }
+
+      std::string wmBin = findBinaryInPath({"openbox", "fluxbox", "xfwm4", "metacity", "kwin_x11"});
       if (!wmBin.empty()) {
-        wmPid = spawnOnDisplay(targetDisp, wmBin);
+        std::string wmCmd = wmBin;
+        if (ghostDbusAddr.empty()) {
+          std::string drs = findBinaryInPath({"dbus-run-session"});
+          if (!drs.empty()) wmCmd = drs + " -- " + wmBin;
+        }
+        wmPid = spawnOnDisplay(targetDisp, wmCmd);
       }
-      sendStatus(sid, "active", "Isolated Xvfb Ghost Display active on " + targetDisp, targetDisp);
+      std::string ghostDispJson = "[{\"index\":0,\"name\":\"Ghost Virtual Display\",\"width\":" +
+          std::to_string(ghostW) + ",\"height\":" + std::to_string(ghostH) +
+          ",\"left\":0,\"top\":0,\"primary\":true}]";
+      sendStatus(sid, "active", "Isolated Xvfb Ghost Display active on " + targetDisp, targetDisp, ghostDispJson, 0);
     } else {
-      if (hasActiveWaylandSessionWithoutXorg()) {
-        runWaylandPortalLoop(sid);
-        if (hXtst) ::dlclose(hXtst);
-        ::dlclose(hX11);
-        return;
-      }
       std::string xauthPath;
       detectActiveLinuxX11(targetDisp, xauthPath);
-      if (!xauthPath.empty()) ::setenv("XAUTHORITY", xauthPath.c_str(), 1);
+      activeXauthPath = xauthPath;
       if (!targetDisp.empty()) {
-        ::setenv("DISPLAY", targetDisp.c_str(), 1);
-        disp = fnOpen(targetDisp.c_str());
+        std::string authProto;
+        std::vector<uint8_t> authCookie;
+        if (!xauthPath.empty()) {
+          readXauthCookieForDisplay(xauthPath, targetDisp, authProto, authCookie);
+        }
+        disp = openDisplayWithAuth(targetDisp, authProto, authCookie, &x11IoDisconnected);
       }
       if (!disp) {
         const char* wDisp = ::getenv("WAYLAND_DISPLAY");
@@ -1895,120 +3291,294 @@ finally:
         while (!stopReq && wsPtr && wsPtr->connected) {
           std::this_thread::sleep_for(std::chrono::milliseconds(350));
         }
-        if (hXtst) ::dlclose(hXtst);
-        ::dlclose(hX11);
+        restoreX11Handlers();
+        closeX11Libs();
         return;
       }
-      sendStatus(sid, "active", "Interactive Linux X11 Desktop Capture active (" + targetDisp + ")");
     }
 
-    int scr = fnScreen(disp);
-    unsigned long rootWin = fnRoot(disp, scr);
-    std::vector<uint8_t> downscaleBuf;
+    int scr = xfns.screen(disp);
+    unsigned long rootWin = xfns.root(disp, scr);
+    X11PodDisplayRect monRects[16]{};
+    int monCount = 0;
+    int rootW = 1280, rootH = 720;
 
-    while (!stopReq && wsPtr && wsPtr->connected) {
+    auto refreshX11Monitors = [&](int& outActiveIdx, std::string& outJson) {
+      monCount = x11PodQueryDisplays(&xfns, disp, rootWin, monRects, 16, &rootW, &rootH, scr, &x11IoDisconnected);
+      if (x11IoDisconnected) return;
+      if (rootW <= 0) rootW = 1280;
+      if (rootH <= 0) rootH = 720;
+      if (monCount <= 0) {
+        monRects[0] = X11PodDisplayRect{0, 0, rootW, rootH, 1, "Display 1"};
+        monCount = 1;
+      }
+      std::sort(monRects, monRects + monCount, [](const X11PodDisplayRect& a, const X11PodDisplayRect& b) {
+        if (a.primary != b.primary) return a.primary > b.primary;
+        if (a.left != b.left) return a.left < b.left;
+        return a.top < b.top;
+      });
+      int req = selectedMonitorIndex.load();
+      outActiveIdx = (req >= 0 && req < monCount) ? req : 0;
+      std::ostringstream oss;
+      oss << "[";
+      for (int i = 0; i < monCount; ++i) {
+        if (i > 0) oss << ",";
+        oss << "{\"index\":" << i
+            << ",\"name\":\"" << jsonEscape(monRects[i].name)
+            << "\",\"width\":" << monRects[i].width
+            << ",\"height\":" << monRects[i].height
+            << ",\"left\":" << monRects[i].left
+            << ",\"top\":" << monRects[i].top
+            << ",\"primary\":" << (monRects[i].primary ? "true" : "false") << "}";
+      }
+      oss << "]";
+      outJson = oss.str();
+    };
+
+    int activeMonIdx = 0;
+    std::string x11DispsJson;
+    refreshX11Monitors(activeMonIdx, x11DispsJson);
+    if (!isGhost && !x11IoDisconnected) {
+      sendStatus(sid, "active", "Interactive Linux X11 Desktop Capture active (" + targetDisp + ")", "", x11DispsJson, activeMonIdx);
+    }
+
+    std::vector<uint8_t> downscaleBuf;
+    std::vector<std::string> cmdsBuf;
+    std::vector<InboundEv> evsBuf;
+    std::string singleBuf;
+    uint64_t lastX11Hash = 0;
+    int64_t lastX11SentMs = 0;
+    int lastSentMonIdx = activeMonIdx;
+    unsigned int shiftKc = (xfns.strKeysym && xfns.keycode) ? xfns.keycode(disp, xfns.strKeysym("Shift_L")) : 0;
+
+    auto sendX11Keysym = [&](unsigned long ks, int action /* -1=tap, 0=up, 1=down */, bool forceShift) {
+      if (ks == 0 || !xfns.keycode || !xfns.key || x11IoDisconnected) return;
+      unsigned int kc = xfns.keycode(disp, ks);
+      if (kc == 0) return;
+      bool needShift = forceShift;
+      if (!needShift && xfns.keycodeToKeysym) {
+        unsigned long unshiftedKs = xfns.keycodeToKeysym(disp, kc, 0);
+        if (unshiftedKs != ks && xfns.keycodeToKeysym(disp, kc, 1) == ks) {
+          needShift = true;
+        }
+      }
+      if (needShift && shiftKc != 0 && action != 0) {
+        x11PodSendKeyCode(&xfns, disp, shiftKc, 1, &x11IoDisconnected);
+      }
+      if (!x11IoDisconnected) {
+        if (action == -1) {
+          x11PodSendKeyCode(&xfns, disp, kc, 1, &x11IoDisconnected);
+          if (!x11IoDisconnected) x11PodSendKeyCode(&xfns, disp, kc, 0, &x11IoDisconnected);
+        } else {
+          x11PodSendKeyCode(&xfns, disp, kc, action, &x11IoDisconnected);
+        }
+      }
+      if (needShift && shiftKc != 0 && action != 1 && !x11IoDisconnected) {
+        x11PodSendKeyCode(&xfns, disp, shiftKc, 0, &x11IoDisconnected);
+      }
+    };
+
+    auto lookupUtf8Keysym = [&](const std::string& utf8Ch) -> unsigned long {
+      if (utf8Ch.empty() || !xfns.strKeysym) return 0;
+      if (utf8Ch.size() == 1) {
+        unsigned char c = static_cast<unsigned char>(utf8Ch[0]);
+        if (c == '\n' || c == '\r') return xfns.strKeysym("Return");
+        if (c == '\t') return xfns.strKeysym("Tab");
+        bool ns = false;
+        const char* nm = mapKeyToX11KeysymName(utf8Ch, &ns);
+        if (nm) return xfns.strKeysym(nm);
+        return xfns.strKeysym(utf8Ch.c_str());
+      }
+      // Decode single UTF-8 codepoint into X11 Unicode keysym (0x01000000 | codepoint)
+      uint32_t cp = 0;
+      const uint8_t b0 = static_cast<uint8_t>(utf8Ch[0]);
+      if ((b0 & 0xE0) == 0xC0 && utf8Ch.size() >= 2) {
+        cp = ((b0 & 0x1F) << 6) | (static_cast<uint8_t>(utf8Ch[1]) & 0x3F);
+      } else if ((b0 & 0xF0) == 0xE0 && utf8Ch.size() >= 3) {
+        cp = ((b0 & 0x0F) << 12) | ((static_cast<uint8_t>(utf8Ch[1]) & 0x3F) << 6) | (static_cast<uint8_t>(utf8Ch[2]) & 0x3F);
+      } else if ((b0 & 0xF8) == 0xF0 && utf8Ch.size() >= 4) {
+        cp = ((b0 & 0x07) << 18) | ((static_cast<uint8_t>(utf8Ch[1]) & 0x3F) << 12) |
+             ((static_cast<uint8_t>(utf8Ch[2]) & 0x3F) << 6) | (static_cast<uint8_t>(utf8Ch[3]) & 0x3F);
+      }
+      return (cp > 0x7E) ? (0x01000000ul | static_cast<unsigned long>(cp)) : 0;
+    };
+
+    while (!stopReq && wsPtr && wsPtr->connected && !x11IoDisconnected) {
       auto t0 = std::chrono::steady_clock::now();
 
       if (isGhost) {
         bool doDef = false;
-        std::vector<std::string> cmds;
+        cmdsBuf.clear();
         {
           std::lock_guard<std::mutex> lk(queueMtx);
           doDef = pendingInitialGhostApp;
           pendingInitialGhostApp = false;
-          cmds.swap(pendingLaunches);
+          cmdsBuf.swap(pendingLaunches);
         }
         if (doDef) launchGhostApp(targetDisp, "terminal");
-        for (const auto& c : cmds) launchGhostApp(targetDisp, c);
+        for (const auto& c : cmdsBuf) launchGhostApp(targetDisp, c);
       }
 
-      std::vector<InboundEv> evs;
-      {
-        std::lock_guard<std::mutex> lk(queueMtx);
-        evs.swap(inputEvents);
+      if (monitorSwitchRequested.exchange(false)) {
+        refreshX11Monitors(activeMonIdx, x11DispsJson);
+        if (!x11IoDisconnected && activeMonIdx != lastSentMonIdx) {
+          lastSentMonIdx = activeMonIdx;
+          sendStatus(sid, "active", "Interactive Linux X11 Desktop Capture active (" + targetDisp + ")", "", x11DispsJson, activeMonIdx);
+        }
+      } else {
+        int reqM = selectedMonitorIndex.load();
+        int desired = (reqM >= 0 && reqM < monCount) ? reqM : 0;
+        if (desired != activeMonIdx) {
+          activeMonIdx = desired;
+          lastSentMonIdx = desired;
+          sendStatus(sid, "active", "Interactive Linux X11 Desktop Capture active (" + targetDisp + ")", "", x11DispsJson, activeMonIdx);
+        }
       }
+      if (x11IoDisconnected) break;
 
-      int srcW = fnWidth(disp, scr);
-      int srcH = fnHeight(disp, scr);
-      if (srcW <= 0) srcW = 1280;
-      if (srcH <= 0) srcH = 720;
+      const X11PodDisplayRect& curMon = monRects[std::max(0, std::min(monCount - 1, activeMonIdx))];
+      int srcX = std::max(0, curMon.left);
+      int srcY = std::max(0, curMon.top);
+      int srcW = (curMon.width > 0) ? curMon.width : rootW;
+      int srcH = (curMon.height > 0) ? curMon.height : rootH;
+      if (srcX + srcW > rootW) srcW = std::max(16, rootW - srcX);
+      if (srcY + srcH > rootH) srcH = std::max(16, rootH - srcY);
 
-      int outW = (srcW > maxWidth) ? maxWidth : srcW;
+      int curMaxW = maxWidth.load();
+      int outW = (srcW > curMaxW) ? curMaxW : srcW;
       int outH = std::max(8, (srcH * outW) / std::max(1, srcW));
       outW = (outW + 7) & ~7;
       outH = (outH + 7) & ~7;
 
-      for (const auto& ev : evs) {
-        if ((ev.kind == "mouse_move" || ev.kind == "mouse_down" || ev.kind == "mouse_up") && fnMotion && fnButton) {
-          int cx = std::max(0, std::min(srcW - 1, (ev.x * srcW) / std::max(1, outW)));
-          int cy = std::max(0, std::min(srcH - 1, (ev.y * srcH) / std::max(1, outH)));
-          fnMotion(disp, -1, cx, cy, 0);
-          if (ev.kind == "mouse_down" || ev.kind == "mouse_up") {
-            unsigned int btn = (ev.button == "right") ? 3u : (ev.button == "middle") ? 2u : 1u;
-            fnButton(disp, btn, ev.kind == "mouse_down" ? 1 : 0, 0);
-          }
-        } else if (ev.kind == "mouse_wheel" && fnButton) {
+      evsBuf.clear();
+      {
+        std::lock_guard<std::mutex> lk(queueMtx);
+        evsBuf.swap(inputEvents);
+      }
+
+      for (const auto& ev : evsBuf) {
+        if (x11IoDisconnected) break;
+        if (ev.kind == "clipboard" && !ev.text.empty()) {
+          sendLinuxX11Clipboard(ev.text, targetDisp, activeXauthPath);
+        } else if ((ev.kind == "mouse_move" || ev.kind == "mouse_down" || ev.kind == "mouse_up") && xfns.motion && xfns.button) {
+          int cx = srcX + std::max(0, std::min(srcW - 1, (ev.x * srcW) / std::max(1, outW)));
+          int cy = srcY + std::max(0, std::min(srcH - 1, (ev.y * srcH) / std::max(1, outH)));
+          unsigned int btn = (ev.button == "right") ? 3u : (ev.button == "middle") ? 2u : 1u;
+          int act = (ev.kind == "mouse_down") ? 1 : (ev.kind == "mouse_up") ? 0 : -1;
+          x11PodSendMouse(&xfns, disp, cx, cy, (act >= 0 ? btn : 0u), act, &x11IoDisconnected);
+        } else if (ev.kind == "mouse_wheel" && xfns.button) {
           unsigned int btn = (ev.deltaY < 0) ? 4u : 5u;
-          fnButton(disp, btn, 1, 0);
-          fnButton(disp, btn, 0, 0);
-        } else if ((ev.kind == "key_down" || ev.kind == "key_up") && fnKey && fnStrKeysym && fnKeycode) {
-          const char* symName = mapKeyToX11KeysymName(ev.key);
-          std::string singleBuf;
+          x11PodSendMouse(&xfns, disp, -1, -1, btn, 2, &x11IoDisconnected);
+        } else if ((ev.kind == "key_down" || ev.kind == "key_up") && xfns.key && xfns.strKeysym && xfns.keycode) {
+          bool needShift = false;
+          const char* symName = mapKeyToX11KeysymName(ev.key, &needShift);
           if (!symName && ev.key.size() == 1) {
             singleBuf = ev.key;
             symName = singleBuf.c_str();
           }
-          if (symName) {
-            unsigned long ks = fnStrKeysym(symName);
-            if (ks != 0) {
-              unsigned int kc = fnKeycode(disp, ks);
-              if (kc != 0) fnKey(disp, kc, ev.kind == "key_down" ? 1 : 0, 0);
+          unsigned long ks = symName ? xfns.strKeysym(symName) : lookupUtf8Keysym(ev.key);
+          if (ks != 0) {
+            sendX11Keysym(ks, (ev.kind == "key_down" ? 1 : 0), needShift && !ev.shift);
+          }
+        } else if (ev.kind == "text_input" && !ev.text.empty() && xfns.key && xfns.strKeysym && xfns.keycode) {
+          for (size_t ti = 0; ti < ev.text.size() && !x11IoDisconnected; ) {
+            uint8_t b0 = static_cast<uint8_t>(ev.text[ti]);
+            if (b0 == '\r' && ti + 1 < ev.text.size() && ev.text[ti + 1] == '\n') {
+              sendX11Keysym(xfns.strKeysym("Return"), -1, false);
+              ti += 2;
+              continue;
             }
+            size_t seqLen = 1;
+            if ((b0 & 0xE0) == 0xC0) seqLen = 2;
+            else if ((b0 & 0xF0) == 0xE0) seqLen = 3;
+            else if ((b0 & 0xF8) == 0xF0) seqLen = 4;
+            if (ti + seqLen > ev.text.size()) seqLen = 1;
+            std::string chStr = ev.text.substr(ti, seqLen);
+            ti += seqLen;
+            bool ns = false;
+            if (seqLen == 1) mapKeyToX11KeysymName(chStr, &ns);
+            unsigned long ks = lookupUtf8Keysym(chStr);
+            if (ks != 0) sendX11Keysym(ks, -1, ns);
+          }
+        } else if (ev.kind == "send_combo" && xfns.key && xfns.strKeysym && xfns.keycode) {
+          std::vector<const char*> seq;
+          if (ev.text == "ctrl_alt_del") seq = {"Control_L", "Alt_L", "Delete"};
+          else if (ev.text == "win") seq = {"Super_L"};
+          else if (ev.text == "alt_tab") seq = {"Alt_L", "Tab"};
+          else if (ev.text == "alt_f4") seq = {"Alt_L", "F4"};
+          else if (ev.text == "ctrl_shift_esc") seq = {"Control_L", "Shift_L", "Escape"};
+          else if (ev.text == "printscreen") seq = {"Print"};
+          else if (ev.text == "win_l") seq = {"Super_L", "l"};
+          std::vector<unsigned int> kcs;
+          for (const char* sn : seq) {
+            unsigned long ks = xfns.strKeysym(sn);
+            unsigned int kc = ks ? xfns.keycode(disp, ks) : 0;
+            if (kc) kcs.push_back(kc);
+          }
+          for (unsigned int kc : kcs) {
+            if (!x11IoDisconnected) x11PodSendKeyCode(&xfns, disp, kc, 1, &x11IoDisconnected);
+          }
+          for (auto it = kcs.rbegin(); it != kcs.rend(); ++it) {
+            if (!x11IoDisconnected) x11PodSendKeyCode(&xfns, disp, *it, 0, &x11IoDisconnected);
           }
         }
       }
-      if (!evs.empty() && fnFlush) fnFlush(disp);
+      if (!evsBuf.empty() && !x11IoDisconnected) x11PodFlush(&xfns, disp, &x11IoDisconnected);
+      if (x11IoDisconnected) break;
 
-      VitrineXImage* img = fnGetImage(disp, rootWin, 0, 0, static_cast<unsigned int>(srcW), static_cast<unsigned int>(srcH), 0xFFFFFFFFul, 2 /* ZPixmap */);
-      if (img && img->data && img->bits_per_pixel >= 24) {
-        int bpp = img->bits_per_pixel / 8;
-        if (outW == srcW && outH == srcH && bpp == 4) {
-          sendEncodedFrame(sid, reinterpret_cast<const uint8_t*>(img->data), outW, outH, img->bytes_per_line);
-        } else {
-          downscaleBuf.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u);
-          const uint8_t* srcPtr = reinterpret_cast<const uint8_t*>(img->data);
-          for (int y = 0; y < outH; ++y) {
-            int sy = (y * srcH) / outH;
-            const uint8_t* srcRow = srcPtr + sy * img->bytes_per_line;
-            uint8_t* dstRow = downscaleBuf.data() + y * outW * 4;
-            for (int x = 0; x < outW; ++x) {
-              int sx = (x * srcW) / outW;
-              const uint8_t* sp = srcRow + sx * bpp;
-              dstRow[x * 4 + 0] = sp[0];
-              dstRow[x * 4 + 1] = sp[1];
-              dstRow[x * 4 + 2] = sp[2];
-              dstRow[x * 4 + 3] = 255;
+      VitrineXImage* img = x11PodGetImage(&xfns, disp, rootWin, srcX, srcY, static_cast<unsigned int>(srcW), static_cast<unsigned int>(srcH), &x11IoDisconnected);
+      if (img) {
+        if (img->data && img->bits_per_pixel >= 24) {
+          int bpp = img->bits_per_pixel / 8;
+          int64_t nowMs = getMonotonicMs();
+          if (outW == srcW && outH == srcH && bpp == 4) {
+            size_t totalBytes = static_cast<size_t>(outH) * static_cast<size_t>(img->bytes_per_line);
+            uint64_t fHash = computeFrameFnv1aSample(reinterpret_cast<const uint8_t*>(img->data), totalBytes);
+            if (fHash != lastX11Hash || (nowMs - lastX11SentMs) >= 4000) {
+              sendEncodedFrame(sid, reinterpret_cast<const uint8_t*>(img->data), outW, outH, img->bytes_per_line);
+              lastX11Hash = fHash;
+              lastX11SentMs = nowMs;
+            }
+          } else {
+            downscaleBuf.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u);
+            const uint8_t* srcPtr = reinterpret_cast<const uint8_t*>(img->data);
+            for (int y = 0; y < outH; ++y) {
+              int sy = (y * srcH) / outH;
+              const uint8_t* srcRow = srcPtr + static_cast<size_t>(sy) * static_cast<size_t>(img->bytes_per_line);
+              uint8_t* dstRow = downscaleBuf.data() + static_cast<size_t>(y) * static_cast<size_t>(outW) * 4u;
+              for (int x = 0; x < outW; ++x) {
+                int sx = (x * srcW) / outW;
+                const uint8_t* sp = srcRow + static_cast<size_t>(sx) * static_cast<size_t>(bpp);
+                dstRow[x * 4 + 0] = sp[0];
+                dstRow[x * 4 + 1] = sp[1];
+                dstRow[x * 4 + 2] = sp[2];
+                dstRow[x * 4 + 3] = 255;
+              }
+            }
+            uint64_t fHash = computeFrameFnv1aSample(downscaleBuf.data(), downscaleBuf.size());
+            if (fHash != lastX11Hash || (nowMs - lastX11SentMs) >= 4000) {
+              sendEncodedFrame(sid, downscaleBuf.data(), outW, outH, outW * 4);
+              lastX11Hash = fHash;
+              lastX11SentMs = nowMs;
             }
           }
-          sendEncodedFrame(sid, downscaleBuf.data(), outW, outH, outW * 4);
         }
-
         if (img->f.destroy_image) {
           img->f.destroy_image(img);
-        } else if (fnDestroyImg) {
-          fnDestroyImg(img);
+        } else if (xfns.destroyImg) {
+          xfns.destroyImg(img);
         }
       }
 
       auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-      int frameMs = 1000 / std::max(2, targetFps);
+      int frameMs = 1000 / std::max(2, targetFps.load());
       int waitMs = (elapsedMs < frameMs) ? static_cast<int>(frameMs - elapsedMs) : 10;
       std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
     }
 
-    fnClose(disp);
-    if (hXtst) ::dlclose(hXtst);
-    ::dlclose(hX11);
+    restoreX11Handlers();
+    if (!x11IoDisconnected && disp) xfns.close(disp);
+    closeX11Libs();
     cleanupGhostProcesses();
 #endif
   }

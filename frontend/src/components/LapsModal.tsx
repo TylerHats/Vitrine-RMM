@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { KeyRound, ShieldAlert, Copy, RotateCcw, X, CheckCircle, Eye, Clock, AlertCircle } from 'lucide-react';
 import { AuthUser, Device, LapsCredential } from '../types/index.js';
 import { fetchLapsPassword, rotateLapsPassword } from '../services/api.js';
 import { MfaChallengeModal } from './MfaChallengeModal.js';
+import { ConfirmActionModal } from './ConfirmActionModal.js';
 import { copyToClipboard } from '../utils/clipboard.js';
 import { hasPermission } from '../utils/permissions.js';
 
@@ -12,17 +13,37 @@ interface LapsModalProps {
   onClose: () => void;
 }
 
-export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClose }) => {
+const LapsModalDialog: React.FC<LapsModalProps> = ({ device, currentUser, onClose }) => {
   const canRevealLaps = hasPermission(currentUser, 'laps:reveal');
   const canRotateLaps = hasPermission(currentUser, 'laps:rotate');
   const [lapsData, setLapsData] = useState<LapsCredential | null>(null);
   const [isRevealed, setIsRevealed] = useState(false);
   const [copied, setCopied] = useState(false);
   const [countdown, setCountdown] = useState(900);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showMfa, setShowMfa] = useState(false);
   const [pendingActionAfterMfa, setPendingActionAfterMfa] = useState<'reveal' | 'rotate'>('reveal');
+  const [rotateConfirmPrompt, setRotateConfirmPrompt] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (showMfa || rotateConfirmPrompt) return;
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showMfa, rotateConfirmPrompt, onClose]);
 
   const isPasswordCleartext = (val?: string | null) => Boolean(val && !val.includes('••'));
 
@@ -47,8 +68,8 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
         } else if (!reveal) {
           setIsRevealed(false);
         }
-      } catch (err: any) {
-        setError(err?.message || 'Failed to load LAPS vault record.');
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Failed to load LAPS vault record.');
       } finally {
         setLoading(false);
       }
@@ -57,25 +78,51 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
   );
 
   useEffect(() => {
-    setIsRevealed(false);
-    setLapsData(null);
-    loadLaps(false);
-  }, [loadLaps]);
+    let cancelled = false;
+    (async () => {
+      try {
+        const data = await fetchLapsPassword(device.id, false);
+        if (cancelled) return;
+        if (data.mfaRequired) {
+          setPendingActionAfterMfa('reveal');
+          setShowMfa(true);
+          return;
+        }
+        setLapsData(data);
+        setError(data.error || null);
+        setIsRevealed(false);
+      } catch (err: unknown) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Failed to load LAPS vault record.');
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [device.id]);
 
   useEffect(() => {
     if (!isRevealed) return;
     const interval = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) {
-          setIsRevealed(false);
-          loadLaps(false);
-          return 900;
-        }
-        return prev - 1;
-      });
+      setCountdown((prev) => Math.max(0, prev - 1));
     }, 1000);
     return () => clearInterval(interval);
-  }, [isRevealed, loadLaps]);
+  }, [isRevealed]);
+
+  useEffect(() => {
+    if (!isRevealed || countdown > 0) return;
+    const timer = setTimeout(() => {
+      setIsRevealed(false);
+      setCountdown(900);
+      void loadLaps(false);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [isRevealed, countdown, loadLaps]);
 
   const executeRotation = async (revealAfterRotate: boolean) => {
     setLoading(true);
@@ -97,8 +144,8 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
       } else {
         setIsRevealed(false);
       }
-    } catch (err: any) {
-      setError(err?.message || 'Failed to rotate LAPS password.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to rotate LAPS password.');
     } finally {
       setLoading(false);
     }
@@ -116,7 +163,7 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
       (lapsData.lastRotated || lapsData.password)
   );
 
-  const handleRotate = async () => {
+  const handleRotate = () => {
     const acc = lapsData?.accountName || 'LocalAdmin';
     const promptMsg = !isProvisioned
       ? `Provision local admin account '${acc}' and set a verified LAPS password on ${device.hostname}?`
@@ -125,16 +172,15 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
         : device.status !== 'online'
           ? `${device.hostname} is currently OFFLINE. Queue a deferred rotation that will ONLY execute once the endpoint returns online (keeping the current working password intact in Vitrine so you are never locked out)?`
           : `Immediately rotate the local administrator (${acc}) password on ${device.hostname}?`;
-    if (confirm(promptMsg)) {
-      await executeRotation(device.status === 'online' && device.lifecycle_state !== 'pending_offboard');
-    }
+    setRotateConfirmPrompt(promptMsg);
   };
 
   const handleCopy = () => {
     if (lapsData?.password && isRevealed && isPasswordCleartext(lapsData.password)) {
       copyToClipboard(lapsData.password);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
     }
   };
 
@@ -146,14 +192,20 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
 
   return (
     <>
-      <div className="modal-backdrop" id="laps-modal">
-        <div className="glass-modal glass-modal-sm">
+      <div className="modal-backdrop" id="laps-modal" onClick={onClose}>
+        <div
+          className="glass-modal glass-modal-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Automated LAPS Vault"
+          onClick={(e) => e.stopPropagation()}
+        >
           <div className="modal-header">
             <div className="modal-title">
               <KeyRound size={20} style={{ color: 'var(--primary)' }} />
               <span>Automated LAPS Vault</span>
             </div>
-            <button type="button" className="btn-glass btn-icon" onClick={onClose} id="close-laps-btn">
+            <button type="button" className="btn-glass btn-icon" onClick={onClose} id="close-laps-btn" aria-label="Close LAPS modal">
               <X size={18} />
             </button>
           </div>
@@ -186,7 +238,7 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
                   padding: '0.65rem 0.85rem',
                   borderRadius: '6px',
                   fontSize: '0.78rem',
-                  color: '#f87171'
+                  color: 'var(--accent-danger)'
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -219,7 +271,7 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
                   lineHeight: 1.45
                 }}
               >
-                <ShieldAlert size={16} style={{ flexShrink: 0, marginTop: '0.1rem', color: '#fbbf24' }} />
+                <ShieldAlert size={16} style={{ flexShrink: 0, marginTop: '0.1rem', color: 'var(--accent-warning)' }} />
                 <div>
                   <strong>Account &apos;{lapsData.accountName}&apos; Not Yet Provisioned on Endpoint:</strong>{' '}
                   {lapsData.pendingRotationReason ||
@@ -239,7 +291,7 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
                   padding: '0.65rem 0.85rem',
                   borderRadius: '6px',
                   fontSize: '0.75rem',
-                  color: '#f59e0b'
+                  color: 'var(--accent-warning)'
                 }}
               >
                 <Clock size={16} />
@@ -321,7 +373,7 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
                   Current Password
                 </label>
                 {isRevealed && (
-                  <span style={{ fontSize: '0.75rem', color: '#f59e0b', fontWeight: 600 }}>
+                  <span style={{ fontSize: '0.75rem', color: 'var(--accent-warning)', fontWeight: 600 }}>
                     Auto-Masking in {formatTime(countdown)}
                   </span>
                 )}
@@ -347,7 +399,7 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
                 />
                 {isProvisioned && isRevealed && isPasswordCleartext(lapsData?.password) ? (
                   <button type="button" className="btn-glass" onClick={handleCopy} title="Copy to clipboard">
-                    {copied ? <CheckCircle size={16} color="#10b981" /> : <Copy size={16} />}
+                    {copied ? <CheckCircle size={16} style={{ color: 'var(--accent-success)' }} /> : <Copy size={16} />}
                   </button>
                 ) : canRevealLaps ? (
                   <button
@@ -407,8 +459,8 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
                 borderRadius: '6px'
               }}
             >
-              <ShieldAlert size={16} color="#ef4444" />
-              <span style={{ fontSize: '0.72rem', color: '#f87171' }}>
+              <ShieldAlert size={16} style={{ color: 'var(--accent-danger)' }} />
+              <span style={{ fontSize: '0.72rem', color: 'var(--accent-danger)' }}>
                 Viewing passwords records an immutable audit entry bound to your authenticated user session.
               </span>
             </div>
@@ -443,6 +495,20 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
         </div>
       </div>
 
+      <ConfirmActionModal
+        isOpen={Boolean(rotateConfirmPrompt)}
+        onClose={() => !loading && setRotateConfirmPrompt(null)}
+        onConfirm={async () => {
+          setRotateConfirmPrompt(null);
+          await executeRotation(device.status === 'online' && device.lifecycle_state !== 'pending_offboard');
+        }}
+        title={!isProvisioned ? 'Provision Local Admin LAPS' : 'Rotate LAPS Password'}
+        description={rotateConfirmPrompt || ''}
+        confirmLabel={!isProvisioned ? 'Provision & Set' : device.status !== 'online' ? 'Queue Rotation' : 'Rotate Password'}
+        variant="warning"
+        loading={loading}
+      />
+
       <MfaChallengeModal
         isOpen={showMfa}
         onClose={() => setShowMfa(false)}
@@ -461,3 +527,7 @@ export const LapsModal: React.FC<LapsModalProps> = ({ device, currentUser, onClo
     </>
   );
 };
+
+export const LapsModal: React.FC<LapsModalProps> = (props) => (
+  <LapsModalDialog key={props.device.id} {...props} />
+);

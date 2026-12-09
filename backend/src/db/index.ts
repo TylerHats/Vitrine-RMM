@@ -7,10 +7,12 @@ import { fileURLToPath } from 'url';
 import {
   encryptVaultSecret,
   decryptVaultSecret,
+  decryptLegacySeedSecretForMigration,
   isEncryptedVaultSecret,
   generateRandomBase32,
   hashPasswordScrypt,
-  computeAgentTokenHash
+  computeAgentTokenHash,
+  computeLegacyAgentTokenHash
 } from '../services/vault/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -57,7 +59,7 @@ function resolveBrandingDir(): string {
   }
 
   if (!fs.existsSync(found)) {
-    fs.mkdirSync(found, { recursive: true });
+    fs.mkdirSync(found, { recursive: true, mode: 0o755 });
   }
 
   // If branding directory is an empty bind-mount (e.g. Docker first boot), seed default logo
@@ -105,8 +107,9 @@ export const RECORDINGS_DIR_PATH = RECORDINGS_DIR;
 export const PACKAGES_DIR_PATH = PACKAGES_DIR;
 export const TMP_DIR_PATH = TMP_DIR;
 export const DB_FILE_PATH = DB_PATH;
-export const APP_VERSION = '3.1.0';
-export const APP_SCHEMA_VERSION = 20;
+export const APP_VERSION = '3.2.0';
+export const APP_SCHEMA_VERSION = 21;
+export const QUICKSUPPORT_SANDBOX_TENANT_ID = 't-quicksupport';
 
 function detectInstalledCommit(): string {
   if (process.env.VITRINE_GIT_COMMIT && process.env.VITRINE_GIT_COMMIT.trim()) {
@@ -144,7 +147,7 @@ function detectInstalledCommit(): string {
   } catch {
     // Git binary or repo unavailable
   }
-  return 'v3.1.0';
+  return `v${APP_VERSION}`;
 }
 
 export const APP_INSTALLED_COMMIT = detectInstalledCommit();
@@ -195,11 +198,17 @@ export const db: Database.Database = new Proxy({} as Database.Database, {
         if (auditRowSealerFn && /^\s*INSERT\b[\s\S]*?\bINTO\s+audit_logs\b/i.test(sql)) {
           const origRun = stmt.run.bind(stmt);
           (stmt as any).run = (...args: any[]) => {
-            const info = origRun(...args);
-            if (info && info.changes > 0 && info.lastInsertRowid != null) {
-              auditRowSealerFn?.(info.lastInsertRowid);
+            const runAndSeal = () => {
+              const info = origRun(...args);
+              if (info && info.changes > 0 && info.lastInsertRowid != null) {
+                auditRowSealerFn?.(info.lastInsertRowid);
+              }
+              return info;
+            };
+            if (!activeDb.inTransaction) {
+              return activeDb.transaction(runAndSeal).immediate();
             }
-            return info;
+            return runAndSeal();
           };
         }
         return stmt;
@@ -749,9 +758,9 @@ export function initDatabase() {
       file_path TEXT NOT NULL,
       size_bytes INTEGER NOT NULL DEFAULT 0,
       trigger_type TEXT NOT NULL DEFAULT 'manual',
-      app_version TEXT NOT NULL DEFAULT '3.1.0',
-      git_commit TEXT NOT NULL DEFAULT 'v3.1.0',
-      db_schema_version INTEGER NOT NULL DEFAULT 20,
+      app_version TEXT NOT NULL DEFAULT '3.2.0',
+      git_commit TEXT NOT NULL DEFAULT 'v3.2.0',
+      db_schema_version INTEGER NOT NULL DEFAULT 21,
       sha256_hash TEXT NOT NULL,
       includes_branding INTEGER NOT NULL DEFAULT 1,
       includes_mesh_config INTEGER NOT NULL DEFAULT 1,
@@ -1124,16 +1133,65 @@ export function initDatabase() {
     );
   }
 
+  // Reset stale live WebSocket flags on startup after any prior unclean termination
+  try {
+    db.prepare('UPDATE devices SET ws_connected = 0 WHERE ws_connected != 0').run();
+  } catch {
+    // Non-fatal on initial boot
+  }
+
   // Always seed essential baseline policies, standard custom field definitions, and built-in RMM scripts
   seedProductionBaseline();
 
   // Only load demo MSP dataset if explicitly requested via SEED_DEMO_DATA=true
   if (process.env.SEED_DEMO_DATA === 'true') {
-    const tenantCount = (db.prepare('SELECT COUNT(*) as count FROM tenants').get() as { count: number }).count;
+    const tenantCount = (
+      db.prepare('SELECT COUNT(*) as count FROM tenants WHERE COALESCE(is_system_sandbox, 0) = 0').get() as {
+        count: number;
+      }
+    ).count;
     if (tenantCount === 0) {
       seedDemoDataset();
     }
   }
+}
+
+export function ensureQuickSupportSandboxTenant(): string {
+  const existing = db
+    .prepare('SELECT id FROM tenants WHERE id = ? LIMIT 1')
+    .get(QUICKSUPPORT_SANDBOX_TENANT_ID) as { id: string } | undefined;
+  if (!existing) {
+    db.prepare(`
+      INSERT INTO tenants (id, name, slug, contact_email, device_count, lifecycle_state, is_system_sandbox)
+      VALUES (?, 'QuickSupport (Ad-Hoc)', 'quicksupport-adhoc', 'quicksupport@vitrine.local', 0, 'active', 1)
+    `).run(QUICKSUPPORT_SANDBOX_TENANT_ID);
+  }
+  return QUICKSUPPORT_SANDBOX_TENANT_ID;
+}
+
+export function ensureDefaultClientTenant(): string {
+  const firstActive = db
+    .prepare(
+      "SELECT id FROM tenants WHERE COALESCE(is_system_sandbox, 0) = 0 AND COALESCE(lifecycle_state, 'active') != 'deleted' ORDER BY created_at ASC LIMIT 1"
+    )
+    .get() as { id: string } | undefined;
+  if (firstActive?.id) return firstActive.id;
+
+  const existingDefault = db
+    .prepare('SELECT id FROM tenants WHERE id = ? LIMIT 1')
+    .get('default') as { id: string } | undefined;
+  if (!existingDefault) {
+    const tombstoned = db
+      .prepare('SELECT 1 FROM deleted_tenants_tombstones WHERE tenant_id = ? LIMIT 1')
+      .get('default');
+    if (!tombstoned) {
+      db.prepare(`
+        INSERT OR IGNORE INTO tenants (id, name, slug, contact_email, device_count, lifecycle_state, is_system_sandbox)
+        VALUES ('default', 'Default Organization', 'default', 'ops@vitrine.local', 0, 'active', 0)
+      `).run();
+    }
+  }
+  return 'default';
 }
 
 export function runDatabaseMigrations() {
@@ -1225,7 +1283,7 @@ export function runDatabaseMigrations() {
   safeAddColumn('psa_integrations', 'auto_close_on_resolve INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('devices', "last_backup_status TEXT NOT NULL DEFAULT 'Unconfigured'");
   safeAddColumn('devices', 'last_backup_at TEXT');
-  safeAddColumn('devices', "companion_version TEXT NOT NULL DEFAULT '3.1.0'");
+  safeAddColumn('devices', "companion_version TEXT NOT NULL DEFAULT '3.2.0'");
   safeAddColumn('devices', 'logged_in_user TEXT');
   safeAddColumn('devices', 'reboot_required INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', 'uptime_seconds INTEGER NOT NULL DEFAULT 0');
@@ -1360,9 +1418,9 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', "reverse_proxy_type TEXT NOT NULL DEFAULT 'nginx'");
   safeAddColumn('settings', "letsencrypt_email TEXT NOT NULL DEFAULT ''");
   safeAddColumn('settings', "update_channel TEXT NOT NULL DEFAULT 'stable'");
-  safeAddColumn('settings', "installed_version TEXT NOT NULL DEFAULT '3.1.0'");
-  safeAddColumn('settings', "installed_commit TEXT NOT NULL DEFAULT 'v3.1.0'");
-  safeAddColumn('settings', 'db_schema_version INTEGER NOT NULL DEFAULT 20');
+  safeAddColumn('settings', "installed_version TEXT NOT NULL DEFAULT '3.2.0'");
+  safeAddColumn('settings', "installed_commit TEXT NOT NULL DEFAULT 'v3.2.0'");
+  safeAddColumn('settings', 'db_schema_version INTEGER NOT NULL DEFAULT 21');
   safeAddColumn('settings', 'update_auto_backup INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'update_auto_rollback INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'update_notify_webui INTEGER NOT NULL DEFAULT 1');
@@ -1661,6 +1719,8 @@ export function runDatabaseMigrations() {
   safeAddColumn('policies', "consent_skip_roles_json TEXT NOT NULL DEFAULT '[\"Server\",\"Domain Controller\"]'");
   safeAddColumn('software_packages', 'tenant_id TEXT');
   safeAddColumn('psa_tickets', 'tenant_id TEXT');
+  safeAddColumn('topology_ports', 'tenant_id TEXT');
+  safeAddColumn('device_backup_jobs', "snapshot_id TEXT NOT NULL DEFAULT ''");
   safeAddColumn('virtualization_hosts', 'allow_self_signed INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('network_appliances', 'redfish_allow_self_signed INTEGER NOT NULL DEFAULT 0');
 
@@ -1677,7 +1737,44 @@ export function runDatabaseMigrations() {
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       expires_at TEXT NOT NULL,
       responded_at TEXT,
-      responded_by TEXT
+      responded_by TEXT,
+      consumed_at TEXT,
+      consumed_by TEXT
+    );
+  `);
+
+  // v3.2.0 Schema v21: Scripts/Tasks columns, QuickSupport tenant isolation, Consent single-use & Token hashing
+  safeAddColumn('scripts', 'updated_at TEXT');
+  safeAddColumn('agent_tasks', 'created_by TEXT');
+  safeAddColumn('settings', 'quicksupport_require_tech_code INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('settings', 'update_auto_push_agents INTEGER NOT NULL DEFAULT 1');
+  safeAddColumn('devices', "device_scope TEXT NOT NULL DEFAULT 'standard'");
+  safeAddColumn('devices', 'agent_protocol_version INTEGER NOT NULL DEFAULT 1');
+  safeAddColumn('devices', 'tray_version TEXT');
+  safeAddColumn('devices', 'last_ota_status TEXT');
+  safeAddColumn('devices', 'last_ota_at TEXT');
+  safeAddColumn('devices', 'last_ota_error TEXT');
+  safeAddColumn('tenants', 'is_system_sandbox INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('installer_audit_log', 'token_prefix TEXT');
+  safeAddColumn('installer_audit_log', 'token_hash TEXT');
+  safeAddColumn('remote_consent_requests', 'consumed_at TEXT');
+  safeAddColumn('remote_consent_requests', 'consumed_by TEXT');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS agent_update_policies (
+      id TEXT PRIMARY KEY,
+      scope_tier TEXT NOT NULL DEFAULT 'global',
+      target_id TEXT,
+      mode TEXT NOT NULL DEFAULT 'scheduled_window',
+      update_tray INTEGER NOT NULL DEFAULT 1,
+      auto_rollback INTEGER NOT NULL DEFAULT 1,
+      allow_newer_agents INTEGER NOT NULL DEFAULT 1,
+      pinned_version TEXT,
+      window_days_json TEXT NOT NULL DEFAULT '["sun","mon","tue","wed","thu","fri","sat"]',
+      window_start_utc TEXT NOT NULL DEFAULT '02:00',
+      window_end_utc TEXT NOT NULL DEFAULT '05:00',
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(scope_tier, target_id)
     );
   `);
 
@@ -1737,9 +1834,21 @@ export function runDatabaseMigrations() {
     'CREATE INDEX IF NOT EXISTS idx_script_versions_script ON script_versions(script_id, version_number DESC)',
     'CREATE INDEX IF NOT EXISTS idx_shadow_it_device ON shadow_it_detections(device_id, app_name)',
     'CREATE INDEX IF NOT EXISTS idx_installer_audit_token ON installer_audit_log(token_id)',
+    'CREATE INDEX IF NOT EXISTS idx_installer_audit_hash ON installer_audit_log(token_hash)',
     'CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id, expires_at)',
     'CREATE INDEX IF NOT EXISTS idx_auth_sessions_exp ON auth_sessions(expires_at)',
-    'CREATE INDEX IF NOT EXISTS idx_consent_req_device ON remote_consent_requests(device_id, status, expires_at)'
+    'CREATE INDEX IF NOT EXISTS idx_consent_req_device ON remote_consent_requests(device_id, status, expires_at)',
+    'CREATE INDEX IF NOT EXISTS idx_cfv_entity_id ON custom_field_values(entity_id)',
+    'CREATE INDEX IF NOT EXISTS idx_cfd_lower_key ON custom_field_definitions(LOWER(key))',
+    'CREATE INDEX IF NOT EXISTS idx_policies_tier_target ON policies(tier, target_id)',
+    'CREATE INDEX IF NOT EXISTS idx_laps_pending_exp ON laps_vault(rotation_pending_online, expires_at)',
+    'CREATE INDEX IF NOT EXISTS idx_backup_jobs_started_status ON device_backup_jobs(started_at, status)',
+    'CREATE INDEX IF NOT EXISTS idx_psa_ext_lookup ON psa_tickets(external_provider, external_ticket_id, updated_at)',
+    'CREATE INDEX IF NOT EXISTS idx_soft_inv_lower_name ON software_inventory(LOWER(name))',
+    'CREATE INDEX IF NOT EXISTS idx_net_app_tenant_ip ON network_appliances(tenant_id, ip_address)',
+    'CREATE INDEX IF NOT EXISTS idx_topology_ports_tenant ON topology_ports(tenant_id)',
+    'CREATE INDEX IF NOT EXISTS idx_device_notes_device_id ON device_notes(device_id)',
+    'CREATE INDEX IF NOT EXISTS idx_agent_update_policies_scope ON agent_update_policies(scope_tier, target_id)'
   ];
   for (const idxSql of schemaIndexes) {
     try {
@@ -1753,113 +1862,176 @@ export function runDatabaseMigrations() {
   migrateSecretsAndRuntimeMetadata();
 }
 
-function migrateSecretsAndRuntimeMetadata() {
+function runMigrationStep(stepName: string, fn: () => void): void {
   try {
+    fn();
+  } catch (err: any) {
+    console.error(`[db:migrate:${stepName}] Migration step failed:`, err?.message || err);
+  }
+}
+
+function migrateSecretsAndRuntimeMetadata() {
+  runMigrationStep('settings_and_secrets', () => {
     const settings = db.prepare('SELECT * FROM settings WHERE id = 1').get() as any;
-    if (settings) {
-      // Keep running software version & schema version synchronized with the actual binary on disk
-      db.prepare(`
-        UPDATE settings
-        SET installed_version = ?,
-            installed_commit = ?,
-            db_schema_version = ?
-        WHERE id = 1
-      `).run(APP_VERSION, APP_INSTALLED_COMMIT, APP_SCHEMA_VERSION);
+    if (!settings) return;
 
-      const secretColumns = [
-        'meshcentral_api_token',
-        'smtp_pass',
-        'itflow_api_key',
-        'totp_secret',
-        'backup_encryption_passphrase',
-        'backup_offsite_access_key',
-        'backup_offsite_secret_key',
-        'oidc_client_secret',
-        'psa_webhook_secret',
-        'agent_enrollment_secret',
-        'code_signing_api_key',
-        'warranty_dell_client_secret_encrypted',
-        'warranty_lenovo_api_key_encrypted',
-        'warranty_hp_api_key_encrypted',
-        'warranty_hp_api_secret_encrypted'
-      ];
+    db.prepare(`
+      UPDATE settings
+      SET installed_version = ?,
+          installed_commit = ?,
+          db_schema_version = ?
+      WHERE id = 1
+    `).run(APP_VERSION, APP_INSTALLED_COMMIT, APP_SCHEMA_VERSION);
 
-      for (const col of secretColumns) {
-        let rawVal = settings[col];
-        if (col === 'totp_secret' && (!rawVal || rawVal === 'JBSWY3DPEHPK3PXP')) {
-          rawVal = generateRandomBase32(20);
-        }
-        if (col === 'psa_webhook_secret' && !rawVal) {
-          rawVal = crypto.randomBytes(24).toString('hex');
-        }
-        if (col === 'agent_enrollment_secret' && !rawVal) {
-          rawVal = crypto.randomBytes(24).toString('hex');
-        }
-        if (col === 'backup_encryption_passphrase' && !rawVal) {
-          rawVal = crypto.randomBytes(24).toString('base64url');
-        }
-        if (col === 'backup_offsite_access_key' && rawVal === 'AKIAVITRINERMMVAULT') {
-          rawVal = '';
-        }
-        if (rawVal && !isEncryptedVaultSecret(rawVal)) {
-          db.prepare(`UPDATE settings SET ${col} = ? WHERE id = 1`).run(encryptVaultSecret(rawVal));
-        } else if (rawVal === '' && (col === 'backup_offsite_access_key')) {
-          db.prepare(`UPDATE settings SET ${col} = '' WHERE id = 1`).run();
-        }
+    const secretColumns = [
+      'meshcentral_api_token',
+      'smtp_pass',
+      'itflow_api_key',
+      'totp_secret',
+      'backup_encryption_passphrase',
+      'backup_offsite_access_key',
+      'backup_offsite_secret_key',
+      'oidc_client_secret',
+      'psa_webhook_secret',
+      'agent_enrollment_secret',
+      'code_signing_api_key',
+      'warranty_dell_client_secret_encrypted',
+      'warranty_lenovo_api_key_encrypted',
+      'warranty_hp_api_key_encrypted',
+      'warranty_hp_api_secret_encrypted'
+    ];
+
+    for (const col of secretColumns) {
+      let rawVal = settings[col];
+      if (col === 'totp_secret' && (!rawVal || rawVal === 'JBSWY3DPEHPK3PXP')) {
+        rawVal = generateRandomBase32(20);
       }
-
-      // If legacy unreachable code signing IP is still set without explicit user configuration, disable by default
-      if (settings.code_signing_url === 'http://10.10.10.20:5000' && !settings.oobe_completed) {
-        db.prepare("UPDATE settings SET code_signing_enabled = 0, code_signing_url = '' WHERE id = 1").run();
+      if (col === 'psa_webhook_secret' && !rawVal) {
+        rawVal = crypto.randomBytes(24).toString('hex');
+      }
+      if (col === 'agent_enrollment_secret' && !rawVal) {
+        rawVal = crypto.randomBytes(24).toString('hex');
+      }
+      if (col === 'backup_encryption_passphrase' && !rawVal) {
+        rawVal = crypto.randomBytes(24).toString('base64url');
+      }
+      if (col === 'backup_offsite_access_key' && rawVal === 'AKIAVITRINERMMVAULT') {
+        rawVal = '';
+      }
+      if (rawVal && !isEncryptedVaultSecret(rawVal)) {
+        db.prepare(`UPDATE settings SET ${col} = ? WHERE id = 1`).run(encryptVaultSecret(rawVal));
+      } else if (rawVal === '' && col === 'backup_offsite_access_key') {
+        db.prepare(`UPDATE settings SET ${col} = '' WHERE id = 1`).run();
       }
     }
 
-    // Encrypt plaintext BitLocker keys at rest
-    const devices = db.prepare("SELECT id, bitlocker_key FROM devices WHERE bitlocker_key IS NOT NULL AND bitlocker_key != ''").all() as Array<{ id: string; bitlocker_key: string }>;
+    if (settings.code_signing_url === 'http://10.10.10.20:5000' && !settings.oobe_completed) {
+      db.prepare("UPDATE settings SET code_signing_enabled = 0, code_signing_url = '' WHERE id = 1").run();
+    }
+  });
+
+  runMigrationStep('bitlocker_keys', () => {
+    const devices = db
+      .prepare("SELECT id, bitlocker_key FROM devices WHERE bitlocker_key IS NOT NULL AND bitlocker_key != ''")
+      .all() as Array<{ id: string; bitlocker_key: string }>;
     for (const dev of devices) {
       if (!isEncryptedVaultSecret(dev.bitlocker_key)) {
         db.prepare('UPDATE devices SET bitlocker_key = ? WHERE id = ?').run(encryptVaultSecret(dev.bitlocker_key), dev.id);
       }
     }
+  });
 
-    // Encrypt plaintext static LAPS passwords in policies
-    const policies = db.prepare("SELECT id, laps_static_password FROM policies WHERE laps_static_password IS NOT NULL AND laps_static_password != ''").all() as Array<{ id: string; laps_static_password: string }>;
-    for (const pol of policies) {
-      if (!isEncryptedVaultSecret(pol.laps_static_password)) {
-        db.prepare('UPDATE policies SET laps_static_password = ? WHERE id = ?').run(encryptVaultSecret(pol.laps_static_password), pol.id);
+  runMigrationStep('legacy_laps_seed_reencryption', () => {
+    const lapsRows = db
+      .prepare("SELECT device_id, encrypted_password, previous_encrypted_password FROM laps_vault WHERE encrypted_password IS NOT NULL AND encrypted_password != ''")
+      .all() as Array<{ device_id: string; encrypted_password: string; previous_encrypted_password?: string | null }>;
+    for (const lr of lapsRows) {
+      if (!isEncryptedVaultSecret(lr.encrypted_password)) {
+        const legacyPlain = decryptLegacySeedSecretForMigration(lr.encrypted_password);
+        if (legacyPlain !== null) {
+          db.prepare('UPDATE laps_vault SET encrypted_password = ? WHERE device_id = ?').run(
+            encryptVaultSecret(legacyPlain),
+            lr.device_id
+          );
+        }
+      }
+      if (lr.previous_encrypted_password && !isEncryptedVaultSecret(lr.previous_encrypted_password)) {
+        const prevPlain = decryptLegacySeedSecretForMigration(lr.previous_encrypted_password);
+        if (prevPlain !== null) {
+          db.prepare('UPDATE laps_vault SET previous_encrypted_password = ? WHERE device_id = ?').run(
+            encryptVaultSecret(prevPlain),
+            lr.device_id
+          );
+        }
       }
     }
+  });
 
-    // Encrypt plaintext MeshCentral server tokens
-    const meshServers = db.prepare("SELECT id, api_token FROM mesh_servers WHERE api_token IS NOT NULL AND api_token != ''").all() as Array<{ id: string; api_token: string }>;
+  runMigrationStep('policy_laps_passwords', () => {
+    const policies = db
+      .prepare("SELECT id, laps_static_password FROM policies WHERE laps_static_password IS NOT NULL AND laps_static_password != ''")
+      .all() as Array<{ id: string; laps_static_password: string }>;
+    for (const pol of policies) {
+      if (!isEncryptedVaultSecret(pol.laps_static_password)) {
+        db.prepare('UPDATE policies SET laps_static_password = ? WHERE id = ?').run(
+          encryptVaultSecret(pol.laps_static_password),
+          pol.id
+        );
+      }
+    }
+  });
+
+  runMigrationStep('mesh_server_tokens', () => {
+    const meshServers = db
+      .prepare("SELECT id, api_token FROM mesh_servers WHERE api_token IS NOT NULL AND api_token != ''")
+      .all() as Array<{ id: string; api_token: string }>;
     for (const ms of meshServers) {
       if (!isEncryptedVaultSecret(ms.api_token)) {
         db.prepare('UPDATE mesh_servers SET api_token = ? WHERE id = ?').run(encryptVaultSecret(ms.api_token), ms.id);
       }
     }
+  });
 
-    // Encrypt plaintext 'secret'-type custom field values at rest
-    const secretFieldVals = db.prepare(`
-      SELECT v.id, v.value
-      FROM custom_field_values v
-      JOIN custom_field_definitions d ON v.field_id = d.id
-      WHERE d.field_type = 'secret' AND v.value IS NOT NULL AND v.value != ''
-    `).all() as Array<{ id: string; value: string }>;
+  runMigrationStep('secret_custom_fields', () => {
+    const secretFieldVals = db
+      .prepare(`
+        SELECT v.id, v.value
+        FROM custom_field_values v
+        JOIN custom_field_definitions d ON v.field_id = d.id
+        WHERE d.field_type = 'secret' AND v.value IS NOT NULL AND v.value != ''
+      `)
+      .all() as Array<{ id: string; value: string }>;
     for (const sv of secretFieldVals) {
       if (!isEncryptedVaultSecret(sv.value)) {
         db.prepare('UPDATE custom_field_values SET value = ? WHERE id = ?').run(encryptVaultSecret(sv.value), sv.id);
       }
     }
+  });
 
-    // Backfill agent_token_hash & amt_uuid for O(1) auth & CIRA lookups
+  runMigrationStep('agent_token_hashes_and_amt_uuid', () => {
     const tokenRows = db
-      .prepare("SELECT id, agent_auth_token, agent_token_hash, hardware_details_json, amt_uuid FROM devices WHERE (agent_auth_token IS NOT NULL AND agent_auth_token != '' AND (agent_token_hash IS NULL OR agent_token_hash = '')) OR (amt_uuid IS NULL AND hardware_details_json IS NOT NULL)")
-      .all() as Array<{ id: string; agent_auth_token?: string; agent_token_hash?: string; hardware_details_json?: string; amt_uuid?: string }>;
+      .prepare(
+        "SELECT id, agent_auth_token, agent_token_hash, hardware_details_json, amt_uuid FROM devices WHERE (agent_auth_token IS NOT NULL AND agent_auth_token != '') OR (amt_uuid IS NULL AND hardware_details_json IS NOT NULL)"
+      )
+      .all() as Array<{
+      id: string;
+      agent_auth_token?: string;
+      agent_token_hash?: string;
+      hardware_details_json?: string;
+      amt_uuid?: string;
+    }>;
     for (const tr of tokenRows) {
       let nextHash = tr.agent_token_hash || '';
-      if (!nextHash && tr.agent_auth_token) {
-        const plainTok = decryptVaultSecret(tr.agent_auth_token) || tr.agent_auth_token;
-        if (plainTok) nextHash = computeAgentTokenHash(plainTok);
+      if (tr.agent_auth_token) {
+        const plainTok = isEncryptedVaultSecret(tr.agent_auth_token)
+          ? decryptVaultSecret(tr.agent_auth_token)
+          : tr.agent_auth_token;
+        if (plainTok) {
+          const domainHash = computeAgentTokenHash(plainTok);
+          if (!nextHash || nextHash === computeLegacyAgentTokenHash(plainTok)) {
+            nextHash = domainHash;
+          }
+        }
       }
       let nextAmtUuid = tr.amt_uuid || null;
       if (!nextAmtUuid && tr.hardware_details_json) {
@@ -1877,23 +2049,44 @@ function migrateSecretsAndRuntimeMetadata() {
         );
       }
     }
+  });
 
-    // Backfill missing started_at on device_backup_jobs (fixing 1970 epoch display & SMTP counts)
+  runMigrationStep('installer_token_hashes', () => {
+    const instRows = db
+      .prepare("SELECT id, token_id FROM installer_audit_log WHERE token_id IS NOT NULL AND token_id != '' AND (token_hash IS NULL OR token_hash = '')")
+      .all() as Array<{ id: string; token_id: string }>;
+    for (const ir of instRows) {
+      const tokHash = crypto.createHash('sha256').update(ir.token_id).digest('hex');
+      const prefix = ir.token_id.slice(0, 10);
+      db.prepare('UPDATE installer_audit_log SET token_hash = ?, token_prefix = COALESCE(token_prefix, ?) WHERE id = ?').run(
+        tokHash,
+        prefix,
+        ir.id
+      );
+    }
+  });
+
+  runMigrationStep('backup_jobs_started_at', () => {
     db.prepare(`
       UPDATE device_backup_jobs
-      SET started_at = COALESCE(NULLIF(completed_at, ''), CURRENT_TIMESTAMP)
-      WHERE started_at IS NULL OR started_at = '' OR started_at LIKE '1970-01-01%'
+      SET started_at = COALESCE(NULLIF(completed_at, ''), CURRENT_TIMESTAMP),
+          snapshot_id = COALESCE(snapshot_id, '')
+      WHERE started_at IS NULL OR started_at = '' OR started_at LIKE '1970-01-01%' OR snapshot_id IS NULL
     `).run();
+  });
 
-    // Backfill psa_tickets.tenant_id from linked devices where missing
+  runMigrationStep('psa_tickets_tenant_id', () => {
     db.prepare(`
       UPDATE psa_tickets
       SET tenant_id = (SELECT d.tenant_id FROM devices d WHERE d.id = psa_tickets.device_id LIMIT 1)
       WHERE tenant_id IS NULL AND device_id IS NOT NULL
     `).run();
+  });
 
-    // Hash plaintext guest portal passwords and redact cleartext column
-    const grants = db.prepare('SELECT id, temp_password, password_hash FROM guest_access_grants').all() as Array<{ id: string; temp_password: string; password_hash?: string }>;
+  runMigrationStep('guest_portal_passwords', () => {
+    const grants = db
+      .prepare('SELECT id, temp_password, password_hash FROM guest_access_grants')
+      .all() as Array<{ id: string; temp_password: string; password_hash?: string }>;
     for (const g of grants) {
       if (!g.password_hash && g.temp_password && g.temp_password !== '[HASHED]') {
         db.prepare('UPDATE guest_access_grants SET password_hash = ?, temp_password = ? WHERE id = ?').run(
@@ -1903,9 +2096,7 @@ function migrateSecretsAndRuntimeMetadata() {
         );
       }
     }
-  } catch {
-    // Safe fallback if migrating partial schema
-  }
+  });
 }
 
 function seedProductionBaseline() {
@@ -1943,6 +2134,24 @@ function seedProductionBaseline() {
         30, 'cancel', 0,
         'On-Demand Only', 'Standard', 0,
         '', '', '', 1, '', '[]'
+      )
+    `).run();
+  }
+
+  // 1c. Default Global Agent Update Policy
+  const globalAupCount = (
+    db.prepare("SELECT COUNT(*) as c FROM agent_update_policies WHERE id = 'aup-global' OR scope_tier = 'global'").get() as {
+      c: number;
+    }
+  ).c;
+  if (globalAupCount === 0) {
+    db.prepare(`
+      INSERT INTO agent_update_policies (
+        id, scope_tier, target_id, mode, update_tray, auto_rollback, allow_newer_agents,
+        pinned_version, window_days_json, window_start_utc, window_end_utc
+      ) VALUES (
+        'aup-global', 'global', NULL, 'scheduled_window', 1, 1, 1,
+        NULL, '["sun","mon","tue","wed","thu","fri","sat"]', '02:00', '05:00'
       )
     `).run();
   }

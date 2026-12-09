@@ -3,6 +3,7 @@ import { Video, Download, Trash2, Search, RefreshCw, Play, X, Clock, HardDrive, 
 import { AuthUser, Device, SessionRecording, Tenant } from '../types/index.js';
 import { fetchRecordings, getRecordingDownloadUrl, deleteRecording } from '../services/api.js';
 import { isSuperAdmin as checkIsSuperAdmin } from '../utils/permissions.js';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 
 interface SessionRecordingsViewProps {
   tenants: Tenant[];
@@ -33,16 +34,15 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
   const [recordings, setRecordings] = useState<SessionRecording[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-  const [tenantFilter, setTenantFilter] = useState(selectedTenantId || 'all');
+  const propTenant = selectedTenantId || 'all';
+  const [tenantSelection, setTenantSelection] = useState<{ base: string; value: string } | null>(null);
+  const tenantFilter = tenantSelection && tenantSelection.base === propTenant ? tenantSelection.value : propTenant;
+  const setTenantFilter = (val: string) => setTenantSelection({ base: propTenant, value: val });
   const [modeFilter, setModeFilter] = useState<'all' | 'kvm' | 'ghost'>('all');
   const [mediaFilter, setMediaFilter] = useState<'all' | 'video' | 'audit'>('all');
   const [activePlayback, setActivePlayback] = useState<SessionRecording | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeIsError, setNoticeIsError] = useState(false);
-
-  useEffect(() => {
-    setTenantFilter(selectedTenantId || 'all');
-  }, [selectedTenantId]);
 
   const loadRecordings = useCallback(async () => {
     setLoading(true);
@@ -57,8 +57,21 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
   }, []);
 
   useEffect(() => {
-    loadRecordings();
-  }, [loadRecordings]);
+    let cancelled = false;
+    fetchRecordings()
+      .then((list) => {
+        if (!cancelled) setRecordings(Array.isArray(list) ? list : []);
+      })
+      .catch(() => {
+        if (!cancelled) setRecordings([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const deviceById = useMemo(() => new Map(devices.map((d) => [d.id, d])), [devices]);
 
@@ -98,23 +111,29 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
     () => recordings.filter((r) => Boolean(r.has_video || r.mime_type?.startsWith('video/'))).length,
     [recordings]
   );
+  const [pendingDeleteRec, setPendingDeleteRec] = useState<SessionRecording | null>(null);
+  const [deletingRec, setDeletingRec] = useState(false);
 
-  const handleDelete = async (rec: SessionRecording) => {
-    if (!confirm(`Permanently delete recorded session for ${rec.hostname || rec.device_id}?`)) return;
+  const executeDeleteRecording = async () => {
+    if (!pendingDeleteRec) return;
+    setDeletingRec(true);
     try {
-      const res = await deleteRecording(rec.id);
-      if (res.success) {
-        if (activePlayback?.id === rec.id) setActivePlayback(null);
+      const res = await deleteRecording(pendingDeleteRec.id);
+      if (res.success !== false) {
+        if (activePlayback?.id === pendingDeleteRec.id) setActivePlayback(null);
         setNoticeIsError(false);
-        setNotice(`Removed recording ${rec.id}.`);
+        setNotice(`Removed recording ${pendingDeleteRec.id}.`);
         loadRecordings();
       } else {
         setNoticeIsError(true);
         setNotice(res.error || 'Failed to delete session recording.');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setNoticeIsError(true);
-      setNotice(err?.message || 'Failed to delete session recording.');
+      setNotice(err instanceof Error ? err.message : 'Failed to delete session recording.');
+    } finally {
+      setDeletingRec(false);
+      setPendingDeleteRec(null);
     }
   };
 
@@ -149,7 +168,7 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
         <div className="glass-card">
           <div className="metric-header">
             <span className="metric-title">VIDEO RECORDINGS</span>
-            <div className="metric-icon-wrap" style={{ color: '#c084fc' }}><Play size={18} /></div>
+            <div className="metric-icon-wrap" style={{ color: 'var(--secondary)' }}><Play size={18} /></div>
           </div>
           <div className="metric-value">{videoCount}</div>
           <div className="metric-subtext">Playable directly in browser</div>
@@ -182,7 +201,7 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
             fontSize: '0.82rem',
             background: noticeIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
             borderColor: noticeIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)',
-            color: noticeIsError ? '#f87171' : '#34d399'
+            color: noticeIsError ? 'var(--accent-danger)' : 'var(--accent-success)'
           }}
         >
           {notice}
@@ -194,7 +213,7 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
         <div className="glass-card" style={{ borderColor: 'rgba(192, 132, 252, 0.45)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-              <Video size={18} color="#c084fc" />
+              <Video size={18} color="var(--secondary)" />
               <strong>
                 Playback: {activePlayback.hostname || activePlayback.device_id} — {activePlayback.technician}
               </strong>
@@ -260,7 +279,7 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
           className="glass-select"
           style={{ width: 'auto', fontSize: '0.8rem' }}
           value={modeFilter}
-          onChange={(e) => setModeFilter(e.target.value as any)}
+          onChange={(e) => setModeFilter(e.target.value as 'all' | 'kvm' | 'ghost')}
         >
           <option value="all">All Session Modes</option>
           <option value="kvm">Interactive Screen</option>
@@ -271,7 +290,7 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
           className="glass-select"
           style={{ width: 'auto', fontSize: '0.8rem' }}
           value={mediaFilter}
-          onChange={(e) => setMediaFilter(e.target.value as any)}
+          onChange={(e) => setMediaFilter(e.target.value as 'all' | 'video' | 'audit')}
         >
           <option value="all">All Formats</option>
           <option value="video">Video Captures Only</option>
@@ -346,7 +365,7 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
                       {formatDuration(rec.duration_sec)}
                     </td>
                     <td>
-                      <span className="status-pill" style={{ fontSize: '0.68rem', background: hasVideo ? 'rgba(192, 132, 252, 0.16)' : 'rgba(148, 163, 184, 0.14)', color: hasVideo ? '#d8b4fe' : 'var(--text-muted)' }}>
+                      <span className="status-pill" style={{ fontSize: '0.68rem', background: hasVideo ? 'rgba(192, 132, 252, 0.16)' : 'rgba(148, 163, 184, 0.14)', color: hasVideo ? 'var(--secondary)' : 'var(--text-muted)' }}>
                         {hasVideo ? 'Video' : 'Audit Log'} • {Number(rec.file_size_mb || 0).toFixed(2)} MB
                       </span>
                     </td>
@@ -356,7 +375,7 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
                           <button
                             type="button"
                             className="btn-glass"
-                            style={{ padding: '0.25rem 0.6rem', fontSize: '0.73rem', color: '#d8b4fe' }}
+                            style={{ padding: '0.25rem 0.6rem', fontSize: '0.73rem', color: 'var(--secondary)' }}
                             onClick={() => setActivePlayback(activePlayback?.id === rec.id ? null : rec)}
                           >
                             <Play size={12} /> {activePlayback?.id === rec.id ? 'Hide' : 'Play'}
@@ -375,10 +394,10 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
                           <button
                             type="button"
                             className="btn-glass btn-icon"
-                            onClick={() => handleDelete(rec)}
+                            onClick={() => setPendingDeleteRec(rec)}
                             title="Delete Recording"
                           >
-                            <Trash2 size={13} color="#ef4444" />
+                            <Trash2 size={13} color="var(--accent-danger)" />
                           </button>
                         )}
                       </div>
@@ -400,6 +419,18 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
           </table>
         </div>
       </div>
+      <ConfirmActionModal
+        isOpen={Boolean(pendingDeleteRec)}
+        onClose={() => {
+          if (!deletingRec) setPendingDeleteRec(null);
+        }}
+        onConfirm={executeDeleteRecording}
+        title="Delete Session Recording"
+        description={`Permanently delete recorded session for ${pendingDeleteRec?.hostname || pendingDeleteRec?.device_id || 'this endpoint'}? This audit archive cannot be recovered.`}
+        confirmLabel="Delete Recording"
+        variant="danger"
+        loading={deletingRec}
+      />
     </div>
   );
 };

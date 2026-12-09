@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ShieldAlert, ShieldCheck, X, AlertTriangle, AlertCircle } from 'lucide-react';
 import { Device } from '../types/index.js';
 import { toggleQuarantine } from '../services/api.js';
@@ -20,6 +20,14 @@ export const CyberIsolationModal: React.FC<CyberIsolationModalProps> = ({
   const [mfaOpen, setMfaOpen] = useState(false);
   const isIsolated = Boolean(device.quarantined);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !mfaOpen && !loading) onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mfaOpen, loading, onClose]);
+
   const handleToggle = async () => {
     setLoading(true);
     setError(null);
@@ -35,22 +43,28 @@ export const CyberIsolationModal: React.FC<CyberIsolationModalProps> = ({
       }
       onUpdated(res.quarantined);
       onClose();
-    } catch (err: any) {
-      setError(err?.message || 'Failed to update endpoint quarantine state.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to update endpoint quarantine state.');
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="modal-backdrop" id="quarantine-modal">
-      <div className="glass-modal glass-modal-sm">
+    <div className="modal-backdrop" id="quarantine-modal" onClick={() => !loading && onClose()}>
+      <div
+        className="glass-modal glass-modal-sm"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Endpoint Cyber Isolation"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <div className="modal-title">
-            <ShieldAlert size={20} style={{ color: isIsolated ? '#10b981' : '#ef4444' }} />
+            <ShieldAlert size={20} style={{ color: isIsolated ? 'var(--accent-success)' : 'var(--accent-danger)' }} />
             <span>Endpoint Cyber Isolation (Quarantine)</span>
           </div>
-          <button className="btn-glass btn-icon" onClick={onClose} id="close-quarantine-btn">
+          <button type="button" className="btn-glass btn-icon" onClick={onClose} id="close-quarantine-btn" aria-label="Close quarantine modal">
             <X size={18} />
           </button>
         </div>
@@ -66,9 +80,9 @@ export const CyberIsolationModal: React.FC<CyberIsolationModalProps> = ({
               gap: '0.85rem'
             }}
           >
-            <AlertTriangle size={24} color={isIsolated ? '#10b981' : '#ef4444'} style={{ flexShrink: 0 }} />
+            <AlertTriangle size={24} style={{ color: isIsolated ? 'var(--accent-success)' : 'var(--accent-danger)', flexShrink: 0 }} />
             <div>
-              <div style={{ fontWeight: 600, color: isIsolated ? '#10b981' : '#f87171', marginBottom: '0.25rem' }}>
+              <div style={{ fontWeight: 600, color: isIsolated ? 'var(--accent-success)' : 'var(--accent-danger)', marginBottom: '0.25rem' }}>
                 {isIsolated ? 'Target Endpoint is Currently Isolated' : 'Emergency Cyber Containment'}
               </div>
               <div style={{ fontSize: '0.78rem', color: 'var(--text-main)', lineHeight: 1.45 }}>
@@ -81,7 +95,7 @@ export const CyberIsolationModal: React.FC<CyberIsolationModalProps> = ({
             </div>
           </div>
 
-          <div style={{ background: 'rgba(0, 0, 0, 0.25)', padding: '1rem', borderRadius: '8px' }}>
+          <div style={{ background: 'var(--surface-panel-muted)', border: '1px solid var(--glass-border)', padding: '1rem', borderRadius: '8px' }}>
             <div style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-dim)', marginBottom: '0.5rem' }}>ISOLATION FIREWALL RULES</div>
             <ul style={{ fontSize: '0.78rem', color: 'var(--text-muted)', paddingLeft: '1.2rem', lineHeight: 1.6 }}>
               <li>Block all inbound traffic from local and external networks</li>
@@ -105,7 +119,7 @@ export const CyberIsolationModal: React.FC<CyberIsolationModalProps> = ({
                 borderRadius: '8px',
                 background: 'rgba(239, 68, 68, 0.14)',
                 border: '1px solid rgba(239, 68, 68, 0.35)',
-                color: '#f87171',
+                color: 'var(--accent-danger)',
                 fontSize: '0.8rem'
               }}
             >

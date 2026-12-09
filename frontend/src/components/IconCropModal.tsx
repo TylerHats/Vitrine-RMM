@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Crop, RotateCcw, Check, X } from 'lucide-react';
 
 export interface IconCropModalProps {
@@ -82,10 +82,14 @@ function renderCroppedSquare(
   ctx.restore();
 }
 
-export const IconCropModal: React.FC<IconCropModalProps> = ({
-  isOpen,
+const IconCropModalDialog: React.FC<{
+  file: File;
+  title: string;
+  onCancel: () => void;
+  onConfirm: (result: { filename: string; base64Data: string; previewDataUrl: string }) => void;
+}> = ({
   file,
-  title = 'Crop & Prepare Square Icon (256x256 PNG)',
+  title,
   onCancel,
   onConfirm
 }) => {
@@ -108,60 +112,55 @@ export const IconCropModal: React.FC<IconCropModalProps> = ({
   const [bgMode, setBgMode] = useState<BgMode>('transparent');
   const [bgColor, setBgColor] = useState<string>('#0f172a');
   const [radiusPct, setRadiusPct] = useState<number>(0);
-  const [previewUrl, setPreviewUrl] = useState<string>('');
 
   useEffect(() => {
-    if (!isOpen || !file) {
-      setLoadedImg(null);
-      setLoadError(null);
-      setPreviewUrl('');
-      return;
-    }
-
-    setLoadError(null);
-    setFit('contain');
-    setZoom(1);
-    setPanX(0);
-    setPanY(0);
-    setPaddingPct(4);
-    setBgMode('transparent');
-    setRadiusPct(0);
-
+    let active = true;
     const objUrl = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
-      setLoadedImg(img);
+      if (active) setLoadedImg(img);
     };
     img.onerror = () => {
-      setLoadError('Unable to decode selected image file. Please choose a valid PNG, JPEG, WebP, or ICO image.');
+      if (active) {
+        setLoadError('Unable to decode selected image file. Please choose a valid PNG, JPEG, WebP, or ICO image.');
+      }
     };
     img.src = objUrl;
 
     return () => {
+      active = false;
       URL.revokeObjectURL(objUrl);
     };
-  }, [isOpen, file]);
+  }, [file]);
 
-  useEffect(() => {
-    if (!isOpen || !loadedImg || !editorCanvasRef.current) return;
-    const opts = { fit, zoom, panX, panY, paddingPct, bgMode, bgColor, radiusPct };
-
-    const edCtx = editorCanvasRef.current.getContext('2d');
-    if (edCtx) {
-      renderCroppedSquare(edCtx, 240, loadedImg, opts);
-    }
-
+  const previewUrl = useMemo(() => {
+    if (!loadedImg) return '';
     const outCanvas = document.createElement('canvas');
     outCanvas.width = 256;
     outCanvas.height = 256;
     const outCtx = outCanvas.getContext('2d');
-    if (outCtx) {
-      renderCroppedSquare(outCtx, 256, loadedImg, opts);
-      setPreviewUrl(outCanvas.toDataURL('image/png'));
-    }
-  }, [isOpen, loadedImg, fit, zoom, panX, panY, paddingPct, bgMode, bgColor, radiusPct]);
+    if (!outCtx) return '';
+    renderCroppedSquare(outCtx, 256, loadedImg, {
+      fit,
+      zoom,
+      panX,
+      panY,
+      paddingPct,
+      bgMode,
+      bgColor,
+      radiusPct
+    });
+    return outCanvas.toDataURL('image/png');
+  }, [loadedImg, fit, zoom, panX, panY, paddingPct, bgMode, bgColor, radiusPct]);
 
-  if (!isOpen || !file) return null;
+  useEffect(() => {
+    if (!loadedImg || !editorCanvasRef.current) return;
+    const opts = { fit, zoom, panX, panY, paddingPct, bgMode, bgColor, radiusPct };
+    const edCtx = editorCanvasRef.current.getContext('2d');
+    if (edCtx) {
+      renderCroppedSquare(edCtx, 240, loadedImg, opts);
+    }
+  }, [loadedImg, fit, zoom, panX, panY, paddingPct, bgMode, bgColor, radiusPct]);
 
   const handleReset = () => {
     setFit('contain');
@@ -223,10 +222,24 @@ export const IconCropModal: React.FC<IconCropModalProps> = ({
     dragStateRef.current.dragging = false;
   };
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onCancel();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onCancel]);
+
   return (
     <div className="modal-backdrop" id="icon-crop-modal" style={{ zIndex: 1200 }} onClick={onCancel}>
       <div
         className="glass-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         style={{ maxWidth: '680px', width: '95vw' }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -235,7 +248,7 @@ export const IconCropModal: React.FC<IconCropModalProps> = ({
             <Crop size={18} style={{ color: 'var(--primary)' }} />
             <span>{title}</span>
           </div>
-          <button type="button" className="btn-glass btn-icon" onClick={onCancel} title="Cancel">
+          <button type="button" className="btn-glass btn-icon" onClick={onCancel} title="Cancel" aria-label="Close icon crop dialog">
             <X size={18} />
           </button>
         </div>
@@ -248,7 +261,7 @@ export const IconCropModal: React.FC<IconCropModalProps> = ({
                 borderRadius: '8px',
                 background: 'rgba(239, 68, 68, 0.14)',
                 border: '1px solid rgba(239, 68, 68, 0.35)',
-                color: '#f87171',
+                color: 'var(--accent-danger)',
                 fontSize: '0.82rem'
               }}
             >
@@ -305,7 +318,7 @@ export const IconCropModal: React.FC<IconCropModalProps> = ({
                       width: '100%',
                       padding: '0.55rem 0.65rem',
                       borderRadius: '8px',
-                      background: 'rgba(15, 23, 42, 0.55)',
+                      background: 'var(--surface-panel-muted)',
                       border: '1px solid var(--glass-border)'
                     }}
                   >
@@ -466,6 +479,25 @@ export const IconCropModal: React.FC<IconCropModalProps> = ({
         </div>
       </div>
     </div>
+  );
+};
+
+export const IconCropModal: React.FC<IconCropModalProps> = ({
+  isOpen,
+  file,
+  title = 'Crop & Prepare Square Icon (256x256 PNG)',
+  onCancel,
+  onConfirm
+}) => {
+  if (!isOpen || !file) return null;
+  return (
+    <IconCropModalDialog
+      key={`${file.name}-${file.size}-${file.lastModified}`}
+      file={file}
+      title={title}
+      onCancel={onCancel}
+      onConfirm={onConfirm}
+    />
   );
 };
 

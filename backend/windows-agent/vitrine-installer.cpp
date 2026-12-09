@@ -31,6 +31,7 @@ struct InstallerState {
   std::string errMsg;
   JsonVal cfg;
   std::wstring logPath;
+  WinHttpCancelCtx httpCancel{};
 };
 
 static InstallerState* g_state = nullptr;
@@ -61,12 +62,17 @@ static std::string generateCsprngPassword() {
   static const char chars[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*_-";
   uint8_t rnd[22]{};
   if (BCryptGenRandom(nullptr, rnd, sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
-    for (size_t i = 0; i < sizeof(rnd); i++) rnd[i] = static_cast<uint8_t>((GetTickCount64() + i * 37) & 0xFF);
+    return "";
   }
   std::string pw;
   for (size_t i = 0; i < sizeof(rnd); i++) pw.push_back(chars[rnd[i] % (sizeof(chars) - 1)]);
+  SecureZeroMemory(rnd, sizeof(rnd));
   pw += "!9vR";
   return pw;
+}
+
+static bool launchTrayDeElevated(const std::wstring& trayExe, const std::wstring& workDir) {
+  return launchTrayInUserSession(trayExe, workDir);
 }
 
 static DWORD WINAPI installerWorkerThread(LPVOID param) {
@@ -83,6 +89,7 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
   std::string targetDeviceId = cfg.getStr("targetDeviceId");
   bool allowSelfSigned = cfg.getBool("allowSelfSignedTls", false);
   bool strictVerify = cfg.getBool("strictAuthenticodeVerify", false);
+  bool checkRevocation = cfg.getBool("checkRevocation", false);
 #ifdef VITRINE_COMPANION_ONLY_DEFAULT
   bool companionOnly = cfg.getBool("companionOnly", true);
 #else
@@ -134,7 +141,7 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
     DeleteFileW(joinPath(installDir, L"MeshAgent.exe").c_str());
     DeleteFileW(joinPath(installDir, L"MeshAgent.db").c_str());
 
-    postUiProgress(st, 28, "Downloading EV-signed MeshCentral core agent binary (" + archKey + ")...");
+    postUiProgress(st, 28, "Downloading remote engine component (" + archKey + ")...");
     std::wstring agentExe = joinPath(installDir, wSvc + L".exe");
     std::wstring agentMsh = joinPath(installDir, wSvc + L".msh");
 
@@ -142,58 +149,73 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
       std::string gid = meshGroupId;
       if (gid.rfind("mesh//", 0) == 0) gid = gid.substr(6);
       std::string dummyErr;
-      httpDownloadToFile(meshServerUrl + "/meshsettings?id=" + urlEncodeAscii(gid), agentMsh, allowSelfSigned, dummyErr, 15000);
+      httpDownloadToFile(meshServerUrl + "/meshsettings?id=" + urlEncodeAscii(gid), agentMsh, allowSelfSigned, dummyErr, 15000, {}, &st->httpCancel);
     }
 
     std::string dlErr;
-    std::string meshBinUrl = vitrineServerUrl + "/api/agent/mesh-binary?arch=" + archKey + "&token=" + urlEncodeAscii(enrollmentToken);
-    if (!httpDownloadToFile(meshBinUrl, agentExe, allowSelfSigned, dlErr, 30000)) {
+    std::string meshBinUrl = vitrineServerUrl + "/api/agent/mesh-binary?arch=" + archKey;
+    if (!httpDownloadToFile(meshBinUrl, agentExe, allowSelfSigned, dlErr, 30000,
+            {{"x-vitrine-enrollment-token", enrollmentToken}}, &st->httpCancel)) {
       writeInstallLog(st->logPath, "Primary mesh-binary failed (" + dlErr + "), falling back to MeshCentral direct binary...");
       std::string archNum = (archKey == "arm64") ? "43" : (archKey == "x86") ? "3" : "4";
-      if (!httpDownloadToFile(meshServerUrl + "/meshagents?id=" + archNum, agentExe, allowSelfSigned, dlErr, 30000)) {
+      if (!httpDownloadToFile(meshServerUrl + "/meshagents?id=" + archNum, agentExe, allowSelfSigned, dlErr, 30000, {}, &st->httpCancel)) {
         writeInstallLog(st->logPath, "WARNING: MeshAgent download failed: " + dlErr);
       }
     }
 
     if (fileExists(agentExe)) {
       std::string sigStatus;
-      if (strictVerify && !verifyAuthenticodeSignature(agentExe, sigStatus)) {
+      if (strictVerify && !verifyAuthenticodeSignature(agentExe, sigStatus, checkRevocation)) {
         DeleteFileW(agentExe.c_str());
         return failWith("Strict Authenticode verification failed for " + svcName + ".exe: " + sigStatus);
       }
-      postUiProgress(st, 45, "Installing MeshCentral Windows service...");
+      postUiProgress(st, 45, "Installing remote engine service...");
       runProcessCapture(L"\"" + agentExe + L"\" -install --meshServiceName=\"" + wSvc + L"\"", true, 30000);
     }
   }
 
   if (!companionOnly && lapsAutoCreate) {
     postUiProgress(st, 55, "Configuring managed local administrator account (" + lapsAccountName + ")...");
-    createOrUpdateLocalAdminAccount(utf8ToWide(lapsAccountName), utf8ToWide(generateCsprngPassword()));
+    std::string lapsPw = generateCsprngPassword();
+    if (lapsPw.empty()) {
+      writeInstallLog(st->logPath, "WARNING: CSPRNG failure generating local admin password; skipping LAPS account update.");
+    } else {
+      std::wstring wPw = utf8ToWide(lapsPw);
+      SecureZeroMemory(&lapsPw[0], lapsPw.size());
+      lapsPw.clear();
+      createOrUpdateLocalAdminAccount(utf8ToWide(lapsAccountName), wPw);
+      if (!wPw.empty()) {
+        SecureZeroMemory(&wPw[0], wPw.size() * sizeof(wchar_t));
+        wPw.clear();
+      }
+    }
   }
 
   postUiProgress(st, 65, "Downloading signed Vitrine Companion & Desktop Tray executables...");
   std::wstring companionExe = joinPath(installDir, L"vitrine-companion.exe");
   std::wstring trayExe = joinPath(installDir, L"vitrine-tray.exe");
   std::string dlCompErr, dlTrayErr;
-  std::string binQuerySuffix = "&token=" + urlEncodeAscii(enrollmentToken);
+  std::string binQuerySuffix;
   if (!targetDeviceId.empty()) {
     binQuerySuffix += "&deviceId=" + urlEncodeAscii(targetDeviceId);
   }
 
-  if (!httpDownloadToFile(vitrineServerUrl + "/api/agent/binary?component=companion" + binQuerySuffix, companionExe, allowSelfSigned, dlCompErr, 30000)) {
+  if (!httpDownloadToFile(vitrineServerUrl + "/api/agent/binary?component=companion" + binQuerySuffix, companionExe, allowSelfSigned, dlCompErr, 30000,
+          {{"x-vitrine-enrollment-token", enrollmentToken}}, &st->httpCancel)) {
     return failWith("Failed to download vitrine-companion.exe: " + dlCompErr);
   }
-  if (!httpDownloadToFile(vitrineServerUrl + "/api/agent/binary?component=tray" + binQuerySuffix, trayExe, allowSelfSigned, dlTrayErr, 30000)) {
+  if (!httpDownloadToFile(vitrineServerUrl + "/api/agent/binary?component=tray" + binQuerySuffix, trayExe, allowSelfSigned, dlTrayErr, 30000,
+          {{"x-vitrine-enrollment-token", enrollmentToken}}, &st->httpCancel)) {
     return failWith("Failed to download vitrine-tray.exe: " + dlTrayErr);
   }
 
   if (strictVerify) {
     std::string cs, ts;
-    if (!verifyAuthenticodeSignature(companionExe, cs)) {
+    if (!verifyAuthenticodeSignature(companionExe, cs, checkRevocation)) {
       DeleteFileW(companionExe.c_str());
       return failWith("Strict Authenticode check failed for vitrine-companion.exe: " + cs);
     }
-    if (!verifyAuthenticodeSignature(trayExe, ts)) {
+    if (!verifyAuthenticodeSignature(trayExe, ts, checkRevocation)) {
       DeleteFileW(trayExe.c_str());
       return failWith("Strict Authenticode check failed for vitrine-tray.exe: " + ts);
     }
@@ -245,12 +267,16 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
       vitrineServerUrl + "/api/agent/enroll",
       "POST",
       enrollBody,
-      {{"Content-Type", "application/json"}},
+      {{"Content-Type", "application/json"}, {"x-vitrine-enrollment-token", enrollmentToken}},
       allowSelfSigned,
-      15000);
+      15000,
+      &st->httpCancel);
   JsonVal enrollJson;
   if (er.statusCode < 200 || er.statusCode >= 300 || !parseJson(er.body, enrollJson)) {
     return failWith("Endpoint enrollment failed (HTTP " + fmtInt(er.statusCode) + "): " + er.body);
+  }
+  if (enrollJson.getBool("quietOffboard")) {
+    return failWith("Enrollment declined: client organization was offboarded or removed.");
   }
   std::string devId = enrollJson.getStr("deviceId");
   std::string agTok = enrollJson.getStr("agentToken");
@@ -268,18 +294,44 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
       "\"tenantId\":\"" + jsonEscape(tenantId) + "\","
       "\"serviceName\":\"" + jsonEscape(svcName) + "\""
       "}";
-  writeTextFile(idPath, idOut);
-  hardenAdminOnlyAcl(idPath);
+  if (!writeAdminOnlyTextFileAtomic(idPath, idOut)) {
+    return failWith("Failed to write agent-identity.json with restricted permissions.");
+  }
 
   std::wstring trayDir = joinPath(joinPath(progData, wSvc), L"tray");
-  ensureDirRecursive(trayDir);
-  grantUsersModifyAcl(trayDir);
-
-  std::string compCfgStr = "{}";
-  if (const JsonVal* cc = cfg.get("companionConfig"); cc && cc->type == JsonVal::J_OBJ) {
-    compCfgStr = serializeJson(*cc);
+  std::wstring trayInboxDir, trayOutboxDir;
+  if (!ensureHardenedTrayDirs(trayDir, false, trayInboxDir, trayOutboxDir)) {
+    return failWith("Failed to initialize hardened tray IPC directories.");
   }
-  writeTextFile(joinPath(installDir, L"companion-config.json"), compCfgStr);
+
+  JsonVal compCfgObj;
+  if (const JsonVal* cc = cfg.get("companionConfig"); cc && cc->type == JsonVal::J_OBJ) {
+    compCfgObj = *cc;
+  } else {
+    compCfgObj.type = JsonVal::J_OBJ;
+  }
+  if (!st->themeMode.empty()) {
+    JsonVal tmVal;
+    tmVal.type = JsonVal::J_STR;
+    tmVal.strVal = st->themeMode;
+    compCfgObj.setObj("ThemeMode", std::move(tmVal));
+  }
+  if (compCfgObj.getStr("ServiceName").empty()) {
+    JsonVal snVal;
+    snVal.type = JsonVal::J_STR;
+    snVal.strVal = svcName;
+    compCfgObj.setObj("ServiceName", std::move(snVal));
+  }
+  if (compCfgObj.getStr("BrandName").empty()) {
+    JsonVal bnVal;
+    bnVal.type = JsonVal::J_STR;
+    bnVal.strVal = brandName;
+    compCfgObj.setObj("BrandName", std::move(bnVal));
+  }
+  std::string compCfgStr = serializeJson(compCfgObj);
+  if (!writeTextFileAtomic(joinPath(installDir, L"companion-config.json"), compCfgStr)) {
+    return failWith("Failed to write companion-config.json.");
+  }
 
   // Clean up any legacy .ps1 files from earlier PS1 installations
   DeleteFileW(joinPath(installDir, L"vitrine-companion.ps1").c_str());
@@ -305,14 +357,8 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
       installDir,
       companionExe);
 
-  DWORD curSessId = 0;
-  ProcessIdToSessionId(GetCurrentProcessId(), &curSessId);
   if (cfg.getBool("trayEnabled", true)) {
-    if (curSessId != 0 || !st->silent) {
-      runProcessCapture(L"\"" + trayExe + L"\"", false);
-    } else {
-      launchProcessInActiveConsoleSession(trayExe);
-    }
+    launchTrayDeElevated(trayExe, installDir);
   }
 
   postUiProgress(st, 100, brandName + " installed successfully (" + devId + ").");
@@ -440,37 +486,52 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
   }
   if (argv) LocalFree(argv);
 
-  InstallerState st;
-  st.silent = silent;
-  g_state = &st;
+  InstallerState* st = new InstallerState();
+  st->silent = silent;
+  g_state = st;
 
   std::string emb = readEmbeddedConfigJson();
-  if (!parseJson(emb, st.cfg)) {
+  if (!parseJson(emb, st->cfg)) {
     if (!silent) MessageBoxW(nullptr, L"Invalid embedded configuration resource.", L"Vitrine RMM Installer", MB_OK | MB_ICONERROR);
+    g_state = nullptr;
+    delete st;
     return 1;
   }
-  if (st.cfg.getStr("guiStyle") == "silent_headless") st.silent = true;
+  if (st->cfg.getStr("guiStyle") == "silent_headless") st->silent = true;
 
-  st.themeMode = st.cfg.getStr("trayThemeMode");
-  if (st.themeMode.empty()) {
-    if (const JsonVal* cc = st.cfg.get("companionConfig"); cc && cc->type == JsonVal::J_OBJ) {
-      st.themeMode = cc->getStr("ThemeMode", "system");
+  st->themeMode = st->cfg.getStr("trayThemeMode");
+  if (st->themeMode.empty()) {
+    if (const JsonVal* cc = st->cfg.get("companionConfig"); cc && cc->type == JsonVal::J_OBJ) {
+      st->themeMode = cc->getStr("ThemeMode", "system");
     }
   }
-  if (st.themeMode.empty()) st.themeMode = "system";
+  if (st->themeMode.empty()) st->themeMode = "system";
 
-  if (st.silent) {
-    HANDLE hThread = CreateThread(nullptr, 0, installerWorkerThread, &st, 0, nullptr);
+  if (st->silent) {
+    HANDLE hThread = CreateThread(nullptr, 0, installerWorkerThread, st, 0, nullptr);
+    bool ok = false;
     if (hThread) {
-      WaitForSingleObject(hThread, 180000);
-      CloseHandle(hThread);
+      DWORD wr = WaitForSingleObject(hThread, 180000);
+      if (wr == WAIT_OBJECT_0) {
+        ok = st->success;
+        CloseHandle(hThread);
+        g_state = nullptr;
+        delete st;
+      } else {
+        st->httpCancel.cancel();
+        CloseHandle(hThread);
+        g_state = nullptr;
+      }
+    } else {
+      g_state = nullptr;
+      delete st;
     }
-    return st.success ? 0 : 1;
+    return ok ? 0 : 1;
   }
 
-  st.useDarkTheme = resolveUseDarkTheme(st.themeMode);
-  st.palette = getWinThemePalette(st.useDarkTheme);
-  st.hBgBrush = CreateSolidBrush(st.palette.bg);
+  st->useDarkTheme = resolveUseDarkTheme(st->themeMode);
+  st->palette = getWinThemePalette(st->useDarkTheme);
+  st->hBgBrush = CreateSolidBrush(st->palette.bg);
 
   WNDCLASSW wc{};
   wc.lpfnWndProc = installerWndProc;
@@ -480,64 +541,71 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
   wc.lpszClassName = L"VitrineInstallerWnd";
   RegisterClassW(&wc);
 
-  std::string brandName = st.cfg.getStr("brandName", "Vitrine RMM");
-  std::string welcomeText = st.cfg.getStr("welcomeText", "Installing Enterprise IT Support & Endpoint Protection");
+  std::string brandName = st->cfg.getStr("brandName", "Vitrine RMM");
+  std::string welcomeText = st->cfg.getStr("welcomeText", "Installing Enterprise IT Support & Endpoint Protection");
   std::wstring wTitle = utf8ToWide(brandName + " Installer");
 
-  st.hWnd = CreateWindowExW(
+  st->hWnd = CreateWindowExW(
       0, L"VitrineInstallerWnd", wTitle.c_str(),
       WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
       CW_USEDEFAULT, CW_USEDEFAULT, 520, 250,
       nullptr, nullptr, hInst, nullptr);
-  applyWindowTitleBarTheme(st.hWnd, st.useDarkTheme);
+  applyWindowTitleBarTheme(st->hWnd, st->useDarkTheme);
 
   HICON hAppIconBig = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
   HICON hAppIconSmall = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
-  if (hAppIconBig) SendMessageW(st.hWnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hAppIconBig));
-  if (hAppIconSmall) SendMessageW(st.hWnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hAppIconSmall));
+  if (hAppIconBig) SendMessageW(st->hWnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hAppIconBig));
+  if (hAppIconSmall) SendMessageW(st->hWnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hAppIconSmall));
 
   NONCLIENTMETRICSW ncm{};
   ncm.cbSize = sizeof(ncm);
   SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
-  st.hFontBody = CreateFontIndirectW(&ncm.lfMessageFont);
+  st->hFontBody = CreateFontIndirectW(&ncm.lfMessageFont);
   LOGFONTW lfTitle = ncm.lfMessageFont;
   lfTitle.lfHeight = -22;
   lfTitle.lfWeight = FW_BOLD;
-  st.hFontTitle = CreateFontIndirectW(&lfTitle);
+  st->hFontTitle = CreateFontIndirectW(&lfTitle);
 
-  HWND hIconCtl = CreateWindowW(L"STATIC", nullptr, WS_CHILD | WS_VISIBLE | SS_ICON | SS_CENTERIMAGE, 24, 22, 40, 40, st.hWnd, nullptr, hInst, nullptr);
+  HWND hIconCtl = CreateWindowW(L"STATIC", nullptr, WS_CHILD | WS_VISIBLE | SS_ICON | SS_CENTERIMAGE, 24, 22, 40, 40, st->hWnd, nullptr, hInst, nullptr);
   if (hIconCtl && hAppIconBig) SendMessageW(hIconCtl, STM_SETICON, reinterpret_cast<WPARAM>(hAppIconBig), 0);
-  st.hTitle = CreateWindowW(L"STATIC", utf8ToWide(brandName).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 74, 20, 406, 30, st.hWnd, reinterpret_cast<HMENU>(ID_TITLE_LBL), hInst, nullptr);
-  st.hWelcome = CreateWindowW(L"STATIC", utf8ToWide(welcomeText).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 74, 52, 406, 26, st.hWnd, reinterpret_cast<HMENU>(ID_WELCOME_LBL), hInst, nullptr);
-  st.hStatus = CreateWindowW(L"STATIC", L"Initializing setup...", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 24, 126, 456, 36, st.hWnd, reinterpret_cast<HMENU>(ID_STATUS_LBL), hInst, nullptr);
-  st.hCloseBtn = CreateWindowW(L"BUTTON", L"Installing...", WS_CHILD | WS_VISIBLE | WS_DISABLED | BS_OWNERDRAW, 372, 172, 108, 30, st.hWnd, reinterpret_cast<HMENU>(ID_BTN_CLOSE), hInst, nullptr);
+  st->hTitle = CreateWindowW(L"STATIC", utf8ToWide(brandName).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 74, 20, 406, 30, st->hWnd, reinterpret_cast<HMENU>(ID_TITLE_LBL), hInst, nullptr);
+  st->hWelcome = CreateWindowW(L"STATIC", utf8ToWide(welcomeText).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 74, 52, 406, 26, st->hWnd, reinterpret_cast<HMENU>(ID_WELCOME_LBL), hInst, nullptr);
+  st->hStatus = CreateWindowW(L"STATIC", L"Initializing setup...", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 24, 126, 456, 36, st->hWnd, reinterpret_cast<HMENU>(ID_STATUS_LBL), hInst, nullptr);
+  st->hCloseBtn = CreateWindowW(L"BUTTON", L"Installing...", WS_CHILD | WS_VISIBLE | WS_DISABLED | BS_OWNERDRAW, 372, 172, 108, 30, st->hWnd, reinterpret_cast<HMENU>(ID_BTN_CLOSE), hInst, nullptr);
 
-  SendMessageW(st.hTitle, WM_SETFONT, reinterpret_cast<WPARAM>(st.hFontTitle), TRUE);
-  SendMessageW(st.hWelcome, WM_SETFONT, reinterpret_cast<WPARAM>(st.hFontBody), TRUE);
-  SendMessageW(st.hStatus, WM_SETFONT, reinterpret_cast<WPARAM>(st.hFontBody), TRUE);
-  SendMessageW(st.hCloseBtn, WM_SETFONT, reinterpret_cast<WPARAM>(st.hFontBody), TRUE);
+  SendMessageW(st->hTitle, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFontTitle), TRUE);
+  SendMessageW(st->hWelcome, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFontBody), TRUE);
+  SendMessageW(st->hStatus, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFontBody), TRUE);
+  SendMessageW(st->hCloseBtn, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFontBody), TRUE);
 
   RECT rc{};
-  GetWindowRect(st.hWnd, &rc);
+  GetWindowRect(st->hWnd, &rc);
   int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-  SetWindowPos(st.hWnd, nullptr, (sw - (rc.right - rc.left)) / 2, (sh - (rc.bottom - rc.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-  ShowWindow(st.hWnd, nCmdShow);
+  SetWindowPos(st->hWnd, nullptr, (sw - (rc.right - rc.left)) / 2, (sh - (rc.bottom - rc.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+  ShowWindow(st->hWnd, nCmdShow);
 
-  HANDLE hWorker = CreateThread(nullptr, 0, installerWorkerThread, &st, 0, nullptr);
+  HANDLE hWorker = CreateThread(nullptr, 0, installerWorkerThread, st, 0, nullptr);
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
+  st->httpCancel.cancel();
+  bool workerExited = (hWorker == nullptr);
   if (hWorker) {
-    WaitForSingleObject(hWorker, 2000);
+    workerExited = (WaitForSingleObject(hWorker, 15000) == WAIT_OBJECT_0);
     CloseHandle(hWorker);
   }
-  if (st.hFontTitle) DeleteObject(st.hFontTitle);
-  if (st.hFontBody) DeleteObject(st.hFontBody);
-  if (st.hBgBrush) DeleteObject(st.hBgBrush);
+  bool okResult = st->success;
+  if (st->hFontTitle) DeleteObject(st->hFontTitle);
+  if (st->hFontBody) DeleteObject(st->hFontBody);
+  if (st->hBgBrush) DeleteObject(st->hBgBrush);
   if (hAppIconBig) DestroyIcon(hAppIconBig);
   if (hAppIconSmall) DestroyIcon(hAppIconSmall);
-  return st.success ? 0 : 1;
+  g_state = nullptr;
+  if (workerExited) {
+    delete st;
+  }
+  return okResult ? 0 : 1;
 }
 

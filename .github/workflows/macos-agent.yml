@@ -8,27 +8,36 @@ on:
       - 'backend/posix-agent/**'
       - 'backend/macos-helper/**'
       - '.github/workflows/macos-agent.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'backend/posix-agent/**'
+      - 'backend/macos-helper/**'
+      - '.github/workflows/macos-agent.yml'
   release:
     types:
       - published
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos-universal:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Create staging output directory
         run: mkdir -p dist-macos
 
       - name: Compile Universal C++ POSIX Agent (arm64 + x86_64)
         run: |
-          COMMON_FLAGS="-std=c++17 -O2 -Wall -Wextra -Wno-unused-result -Ibackend/posix-agent"
+          COMMON_FLAGS="-std=c++17 -O2 -fno-vectorize -fno-slp-vectorize -mmacosx-version-min=12.0 -Wall -Wextra -Wno-unused-result -fPIE -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Ibackend/posix-agent"
           MAC_FRAMEWORKS="-framework CoreGraphics -framework CoreFoundation -framework ApplicationServices"
           clang++ $COMMON_FLAGS -arch arm64 backend/posix-agent/vitrine-posix-agent.cpp $MAC_FRAMEWORKS -o dist-macos/vitrine-agent-arm64
           clang++ $COMMON_FLAGS -arch x86_64 backend/posix-agent/vitrine-posix-agent.cpp $MAC_FRAMEWORKS -o dist-macos/vitrine-agent-x86_64
@@ -57,12 +66,24 @@ jobs:
           APPLE_SIGNING_CERT_P12: ${{ secrets.APPLE_SIGNING_CERT_P12 }}
           APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          REQUIRE_APPLE_SIGNING: ${{ vars.REQUIRE_APPLE_SIGNING }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ -n "$APPLE_SIGNING_CERT_P12" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+          set -euo pipefail
+          IS_RELEASE=0
+          if [ "$EVENT_NAME" = "release" ]; then
+            IS_RELEASE=1
+          fi
+
+          if [ -n "$APPLE_SIGNING_CERT_P12" ] || [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            if [ -z "$APPLE_SIGNING_CERT_P12" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+              echo "::error::Partial Apple Developer signing configuration detected; both APPLE_SIGNING_CERT_P12 and APPLE_SIGNING_IDENTITY must be set."
+              exit 1
+            fi
             echo "[*] Importing Apple Developer signing certificate..."
             KEYCHAIN_PATH="$RUNNER_TEMP/vitrine-signing.keychain-db"
-            KEYCHAIN_PASS="vitrine-temp-keychain"
-            echo "$APPLE_SIGNING_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            printf '%s' "$APPLE_SIGNING_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
             security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
             security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
             security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
@@ -71,19 +92,35 @@ jobs:
             security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
             codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" \
               dist-macos/vitrine-agent-macos-universal dist-macos/VitrineHelper
-            rm -f "$RUNNER_TEMP/cert.p12"
+            echo "SIGNING_MODE=Apple Developer ID (Hardened Runtime)" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "[*] No Apple Developer Developer ID secrets set; applying ad-hoc codesign signature."
+            if [ "$REQUIRE_APPLE_SIGNING" = "true" ] && [ "$IS_RELEASE" -eq 1 ]; then
+              echo "::error::REQUIRE_APPLE_SIGNING=true is set, but Apple Developer signing secrets are missing for this release."
+              exit 1
+            fi
+            echo "::warning::Apple Developer ID secrets are not configured; binaries are AD-HOC signed only."
+            echo "SIGNING_MODE=Ad-Hoc (Unsigned for Gatekeeper)" >> "$GITHUB_STEP_SUMMARY"
             codesign --force --sign - dist-macos/vitrine-agent-macos-universal dist-macos/VitrineHelper
           fi
           codesign --verify --verbose dist-macos/vitrine-agent-macos-universal dist-macos/VitrineHelper
 
-      - name: Package vitrine-macos-universal.tar.gz & Checksum
+      - name: Cleanup Temporary Signing Keychain & Certificate
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/cert.p12"
+          if [ -f "$RUNNER_TEMP/vitrine-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/vitrine-signing.keychain-db" || true
+          fi
+          security list-keychains -d user -s login.keychain-db || true
+
+      - name: Package vitrine-macos-universal.tar.gz & Checksums
         run: |
           cd dist-macos
           tar -czf vitrine-macos-universal.tar.gz vitrine-agent-macos-universal VitrineHelper
+          shasum -a 256 vitrine-macos-universal.tar.gz > vitrine-macos-universal.tar.gz.sha256
           shasum -a 256 vitrine-macos-universal.tar.gz vitrine-agent-macos-universal VitrineHelper > vitrine-macos-universal.sha256
-          ls -lh vitrine-macos-universal.tar.gz vitrine-macos-universal.sha256
+          shasum -a 256 -c vitrine-macos-universal.tar.gz.sha256
+          ls -lh vitrine-macos-universal.tar.gz vitrine-macos-universal.tar.gz.sha256 vitrine-macos-universal.sha256
 
       - name: Upload macOS Universal Workflow Artifact
         uses: actions/upload-artifact@v4
@@ -91,19 +128,45 @@ jobs:
           name: vitrine-macos-universal
           path: |
             dist-macos/vitrine-macos-universal.tar.gz
+            dist-macos/vitrine-macos-universal.tar.gz.sha256
             dist-macos/vitrine-macos-universal.sha256
             dist-macos/vitrine-agent-macos-universal
             dist-macos/VitrineHelper
           retention-days: 90
 
-      - name: Attach Universal macOS Bundle to GitHub Release (if tag/release)
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
+  publish-release-assets:
+    needs: build-macos-universal
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS Universal Workflow Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: vitrine-macos-universal
+          path: dist-macos
+
+      - name: Attach Universal macOS Bundle & Checksums to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG_NAME="${{ github.event.release.tag_name || github.ref_name }}"
-          if [ -n "$TAG_NAME" ] && gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" dist-macos/vitrine-macos-universal.tar.gz dist-macos/vitrine-macos-universal.sha256 --clobber
+          set -euo pipefail
+          TAG_NAME="${RELEASE_TAG_NAME:-$REF_NAME}"
+          if [ -z "$TAG_NAME" ]; then
+            echo "::error::Unable to resolve release tag name."
+            exit 1
+          fi
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              dist-macos/vitrine-macos-universal.tar.gz \
+              dist-macos/vitrine-macos-universal.tar.gz.sha256 \
+              dist-macos/vitrine-macos-universal.sha256 \
+              --clobber
           else
             echo "Release $TAG_NAME not created yet; workflow artifact remains downloadable."
           fi

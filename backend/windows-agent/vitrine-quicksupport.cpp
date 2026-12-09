@@ -25,6 +25,9 @@ struct QsState {
   WinThemePalette palette{};
   int progressPct = 0;
   HANDLE hJob = nullptr;
+  CRITICAL_SECTION procCs{};
+  volatile LONG cancelFlag = 0;
+  WinHttpCancelCtx httpCancel{};
   std::wstring stagingDir;
   JsonVal cfg;
   bool cleaningUp = false;
@@ -33,31 +36,54 @@ struct QsState {
 
 static QsState* g_qs = nullptr;
 
-static void launchTrackedChild(const std::wstring& exePath, const std::wstring& args, HANDLE hJob) {
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
-  si.dwFlags = STARTF_USESHOWWINDOW;
-  si.wShowWindow = SW_HIDE;
-  PROCESS_INFORMATION pi{};
-  std::wstring cmd = L"\"" + exePath + L"\"" + (args.empty() ? L"" : (L" " + args));
-  if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
-    if (hJob) AssignProcessToJobObject(hJob, pi.hProcess);
-    ResumeThread(pi.hThread);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-  }
+static bool isQsCancelled(QsState* st) {
+  return !st || InterlockedCompareExchange(&st->cancelFlag, 0, 0) != 0;
 }
 
-static void cleanupQuickSupportSession(QsState* st) {
-  if (!st || st->cleaningUp) return;
+static bool launchTrackedChild(QsState* st, const std::wstring& exePath, const std::wstring& args) {
+  if (!st) return false;
+  bool launched = false;
+  EnterCriticalSection(&st->procCs);
+  if (!st->cleaningUp && InterlockedCompareExchange(&st->cancelFlag, 0, 0) == 0 && st->hJob) {
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = L"\"" + exePath + L"\"" + (args.empty() ? L"" : (L" " + args));
+    if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
+      AssignProcessToJobObject(st->hJob, pi.hProcess);
+      ResumeThread(pi.hThread);
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+      launched = true;
+    }
+  }
+  LeaveCriticalSection(&st->procCs);
+  return launched;
+}
+
+static void requestQuickSupportStop(QsState* st) {
+  if (!st) return;
+  InterlockedExchange(&st->cancelFlag, 1);
+  st->httpCancel.cancel();
+  EnterCriticalSection(&st->procCs);
   st->cleaningUp = true;
   if (st->hJob) {
     TerminateJobObject(st->hJob, 0);
     CloseHandle(st->hJob);
     st->hJob = nullptr;
   }
+  LeaveCriticalSection(&st->procCs);
+}
+
+static void cleanupQuickSupportSession(QsState* st) {
+  if (!st) return;
+  requestQuickSupportStop(st);
   if (!st->stagingDir.empty()) {
     Sleep(250);
+    DeleteFileW(joinPath(st->stagingDir, L"agent-identity.json").c_str());
+    DeleteFileW(joinPath(st->stagingDir, L"companion-config.json").c_str());
     deleteDirectoryTreeNative(st->stagingDir, true);
   }
 }
@@ -67,12 +93,22 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
   const JsonVal& cfg = st->cfg;
 
   auto postProg = [&](int pct, const std::string& msg) {
+    if (isQsCancelled(st) || !st->hWnd || !IsWindow(st->hWnd)) return;
     auto* copy = new std::string(msg);
-    PostMessageW(st->hWnd, WM_QS_PROGRESS, static_cast<WPARAM>(pct), reinterpret_cast<LPARAM>(copy));
+    if (!PostMessageW(st->hWnd, WM_QS_PROGRESS, static_cast<WPARAM>(pct), reinterpret_cast<LPARAM>(copy))) {
+      delete copy;
+    }
   };
   auto fail = [&](const std::string& msg) -> DWORD {
-    auto* copy = new std::string(msg);
-    PostMessageW(st->hWnd, WM_QS_READY, 0, reinterpret_cast<LPARAM>(copy));
+    if (!st->stagingDir.empty()) {
+      DeleteFileW(joinPath(st->stagingDir, L"agent-identity.json").c_str());
+    }
+    if (!isQsCancelled(st) && st->hWnd && IsWindow(st->hWnd)) {
+      auto* copy = new std::string(msg);
+      if (!PostMessageW(st->hWnd, WM_QS_READY, 0, reinterpret_cast<LPARAM>(copy))) {
+        delete copy;
+      }
+    }
     return 1;
   };
 
@@ -86,6 +122,7 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
   std::string tenantId = cfg.getStr("tenantId", "quicksupport");
   bool allowSelfSigned = cfg.getBool("allowSelfSignedTls", false);
   bool strictVerify = cfg.getBool("strictAuthenticodeVerify", false);
+  bool checkRevocation = cfg.getBool("checkRevocation", false);
   while (!meshServerUrl.empty() && meshServerUrl.back() == '/') meshServerUrl.pop_back();
   while (!vitrineServerUrl.empty() && vitrineServerUrl.back() == '/') vitrineServerUrl.pop_back();
 
@@ -99,6 +136,7 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
   std::wstring wSvc = utf8ToWide(svcName);
   st->stagingDir = joinPath(localApp, wSvc + L"-QuickSupport");
   ensureDirRecursive(st->stagingDir);
+  if (isQsCancelled(st)) return 0;
 
   std::string archKey = detectWindowsArch();
   postProg(20, "Downloading verified remote support session engine (" + archKey + ")...");
@@ -109,17 +147,28 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
     std::string gid = meshGroupId;
     if (gid.rfind("mesh//", 0) == 0) gid = gid.substr(6);
     std::string dummy;
-    httpDownloadToFile(meshServerUrl + "/meshsettings?id=" + urlEncodeAscii(gid), agentMsh, allowSelfSigned, dummy, 15000);
+    httpDownloadToFile(meshServerUrl + "/meshsettings?id=" + urlEncodeAscii(gid), agentMsh, allowSelfSigned, dummy, 15000, {}, &st->httpCancel);
+  }
+  if (isQsCancelled(st)) {
+    DeleteFileW(agentMsh.c_str());
+    return 0;
   }
 
   std::string errMesh;
-  if (!httpDownloadToFile(vitrineServerUrl + "/api/agent/mesh-binary?arch=" + archKey + "&token=" + urlEncodeAscii(authToken), agentExe, allowSelfSigned, errMesh, 30000)) {
-    std::string archNum = (archKey == "arm64") ? "43" : (archKey == "x86") ? "3" : "4";
-    httpDownloadToFile(meshServerUrl + "/meshagents?id=" + archNum, agentExe, allowSelfSigned, errMesh, 30000);
+  if (!httpDownloadToFile(vitrineServerUrl + "/api/agent/mesh-binary?arch=" + archKey, agentExe, allowSelfSigned, errMesh, 30000,
+          {{"x-vitrine-enrollment-token", authToken}}, &st->httpCancel)) {
+    if (!isQsCancelled(st) && !meshServerUrl.empty()) {
+      std::string archNum = (archKey == "arm64") ? "43" : (archKey == "x86") ? "3" : "4";
+      httpDownloadToFile(meshServerUrl + "/meshagents?id=" + archNum, agentExe, allowSelfSigned, errMesh, 30000, {}, &st->httpCancel);
+    }
+  }
+  if (isQsCancelled(st)) {
+    DeleteFileW(agentExe.c_str());
+    return 0;
   }
   if (fileExists(agentExe) && strictVerify) {
     std::string sigStatus;
-    if (!verifyAuthenticodeSignature(agentExe, sigStatus)) {
+    if (!verifyAuthenticodeSignature(agentExe, sigStatus, checkRevocation)) {
       DeleteFileW(agentExe.c_str());
       return fail("Authenticode verification failed for QuickSupport relay binary: " + sigStatus);
     }
@@ -129,18 +178,39 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
   std::wstring companionExe = joinPath(st->stagingDir, L"vitrine-companion.exe");
   std::wstring trayExe = joinPath(st->stagingDir, L"vitrine-tray.exe");
   std::string errC, errT;
-  if (!httpDownloadToFile(vitrineServerUrl + "/api/agent/binary?component=companion&token=" + urlEncodeAscii(authToken), companionExe, allowSelfSigned, errC, 30000)) {
+  if (!httpDownloadToFile(vitrineServerUrl + "/api/agent/binary?component=companion", companionExe, allowSelfSigned, errC, 30000,
+          {{"x-vitrine-enrollment-token", authToken}}, &st->httpCancel)) {
+    DeleteFileW(companionExe.c_str());
+    if (isQsCancelled(st)) return 0;
     return fail("Failed to download QuickSupport companion: " + errC);
   }
-  if (!httpDownloadToFile(vitrineServerUrl + "/api/agent/binary?component=tray&token=" + urlEncodeAscii(authToken), trayExe, allowSelfSigned, errT, 30000)) {
+  if (isQsCancelled(st)) {
+    DeleteFileW(companionExe.c_str());
+    return 0;
+  }
+  if (!httpDownloadToFile(vitrineServerUrl + "/api/agent/binary?component=tray", trayExe, allowSelfSigned, errT, 30000,
+          {{"x-vitrine-enrollment-token", authToken}}, &st->httpCancel)) {
+    DeleteFileW(trayExe.c_str());
+    if (isQsCancelled(st)) return 0;
     return fail("Failed to download QuickSupport tray: " + errT);
+  }
+  if (isQsCancelled(st)) {
+    DeleteFileW(trayExe.c_str());
+    return 0;
   }
   if (strictVerify) {
     std::string cs, ts;
-    if (!verifyAuthenticodeSignature(companionExe, cs)) return fail("Strict signature check failed (companion): " + cs);
-    if (!verifyAuthenticodeSignature(trayExe, ts)) return fail("Strict signature check failed (tray): " + ts);
+    if (!verifyAuthenticodeSignature(companionExe, cs, checkRevocation)) {
+      DeleteFileW(companionExe.c_str());
+      return fail("Strict signature check failed (companion): " + cs);
+    }
+    if (!verifyAuthenticodeSignature(trayExe, ts, checkRevocation)) {
+      DeleteFileW(trayExe.c_str());
+      return fail("Strict signature check failed (tray): " + ts);
+    }
   }
 
+  if (isQsCancelled(st)) return 0;
   postProg(80, "Registering temporary support session with " + brandName + "...");
   std::string macAddr;
   std::string ipAddr = getPrimaryIpv4AndMac(macAddr);
@@ -170,7 +240,15 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
         "\"osProductType\":\"" + jsonEscape(ff.osProductType) + "\""
       "}}"
       "}";
-  HttpResponse er = httpRequest(vitrineServerUrl + "/api/agent/enroll", "POST", body, {{"Content-Type", "application/json"}}, allowSelfSigned, 15000);
+  HttpResponse er = httpRequest(
+      vitrineServerUrl + "/api/agent/enroll",
+      "POST",
+      body,
+      {{"Content-Type", "application/json"}, {"x-vitrine-enrollment-token", authToken}},
+      allowSelfSigned,
+      15000,
+      &st->httpCancel);
+  if (isQsCancelled(st)) return 0;
   JsonVal enrollJson;
   if (er.statusCode < 200 || er.statusCode >= 300 || !parseJson(er.body, enrollJson)) {
     return fail("QuickSupport session registration failed (HTTP " + fmtInt(er.statusCode) + ")");
@@ -180,23 +258,63 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
   if (agTok.empty()) agTok = enrollJson.getStr("agentAuthToken");
   if (devId.empty() || agTok.empty()) return fail("Enrollment response missing temporary session token.");
 
+  if (isQsCancelled(st)) return 0;
   std::string idOut = "{\"deviceId\":\"" + jsonEscape(devId) + "\",\"agentToken\":\"" + jsonEscape(agTok) +
       "\",\"agentAuthToken\":\"" + jsonEscape(agTok) + "\",\"vitrineServerUrl\":\"" + jsonEscape(vitrineServerUrl) +
       "\",\"tenantId\":\"" + jsonEscape(tenantId) + "\",\"serviceName\":\"" + jsonEscape(svcName) + "\"}";
-  writeTextFile(joinPath(st->stagingDir, L"agent-identity.json"), idOut);
-
-  std::string compCfgStr = "{}";
-  if (const JsonVal* cc = cfg.get("companionConfig"); cc && cc->type == JsonVal::J_OBJ) {
-    compCfgStr = serializeJson(*cc);
+  std::wstring idPath = joinPath(st->stagingDir, L"agent-identity.json");
+  if (!writeTextFileAtomic(idPath, idOut)) {
+    return fail("Failed writing temporary session identity.");
   }
-  writeTextFile(joinPath(st->stagingDir, L"companion-config.json"), compCfgStr);
 
-  if (fileExists(agentExe)) launchTrackedChild(agentExe, L"-connect", st->hJob);
-  launchTrackedChild(companionExe, L"--user-mode", st->hJob);
-  if (cfg.getBool("trayEnabled", true)) launchTrackedChild(trayExe, L"", st->hJob);
+  std::wstring trayInboxDir, trayOutboxDir;
+  ensureHardenedTrayDirs(joinPath(st->stagingDir, L"tray"), true, trayInboxDir, trayOutboxDir);
 
-  auto* okMsg = new std::string("Connected cleanly. Share session code " + authToken + " with your technician.");
-  PostMessageW(st->hWnd, WM_QS_READY, 1, reinterpret_cast<LPARAM>(okMsg));
+  JsonVal compCfgObj;
+  if (const JsonVal* cc = cfg.get("companionConfig"); cc && cc->type == JsonVal::J_OBJ) {
+    compCfgObj = *cc;
+  } else {
+    compCfgObj.type = JsonVal::J_OBJ;
+  }
+  if (!st->themeMode.empty()) {
+    JsonVal tmVal;
+    tmVal.type = JsonVal::J_STR;
+    tmVal.strVal = st->themeMode;
+    compCfgObj.setObj("ThemeMode", std::move(tmVal));
+  }
+  if (compCfgObj.getStr("ServiceName").empty()) {
+    JsonVal snVal;
+    snVal.type = JsonVal::J_STR;
+    snVal.strVal = svcName;
+    compCfgObj.setObj("ServiceName", std::move(snVal));
+  }
+  if (compCfgObj.getStr("BrandName").empty()) {
+    JsonVal bnVal;
+    bnVal.type = JsonVal::J_STR;
+    bnVal.strVal = brandName;
+    compCfgObj.setObj("BrandName", std::move(bnVal));
+  }
+  writeTextFileAtomic(joinPath(st->stagingDir, L"companion-config.json"), serializeJson(compCfgObj));
+
+  if (isQsCancelled(st)) {
+    DeleteFileW(idPath.c_str());
+    return 0;
+  }
+  if (fileExists(agentExe)) launchTrackedChild(st, agentExe, L"-connect");
+  if (!launchTrackedChild(st, companionExe, L"--user-mode")) {
+    return 0;
+  }
+  if (cfg.getBool("trayEnabled", true)) launchTrackedChild(st, trayExe, L"");
+
+  if (!isQsCancelled(st) && st->hWnd && IsWindow(st->hWnd)) {
+    std::string readyText = !sessionCode.empty()
+        ? ("Connected cleanly. Share session code " + sessionCode + " with your technician.")
+        : "Connected cleanly. Your support session is ready for your technician.";
+    auto* okMsg = new std::string(readyText);
+    if (!PostMessageW(st->hWnd, WM_QS_READY, 1, reinterpret_cast<LPARAM>(okMsg))) {
+      delete okMsg;
+    }
+  }
   return 0;
 }
 
@@ -297,12 +415,12 @@ static LRESULT CALLBACK qsWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND:
       if (LOWORD(wp) == ID_BTN_DISCONNECT) {
-        cleanupQuickSupportSession(g_qs);
+        requestQuickSupportStop(g_qs);
         DestroyWindow(hWnd);
       }
       return 0;
     case WM_CLOSE:
-      cleanupQuickSupportSession(g_qs);
+      requestQuickSupportStop(g_qs);
       DestroyWindow(hWnd);
       return 0;
     case WM_DESTROY:
@@ -314,9 +432,12 @@ static LRESULT CALLBACK qsWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
   QsState st;
+  InitializeCriticalSection(&st.procCs);
   g_qs = &st;
 
   if (!parseJson(readEmbeddedConfigJson(), st.cfg)) {
+    DeleteCriticalSection(&st.procCs);
+    g_qs = nullptr;
     MessageBoxW(nullptr, L"Invalid embedded QuickSupport configuration.", L"Vitrine QuickSupport", MB_OK | MB_ICONERROR);
     return 1;
   }
@@ -350,7 +471,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
   std::string brandName = st.cfg.getStr("brandName", "Vitrine RMM");
   std::string sessionCode = st.cfg.getStr("sessionCode");
-  if (sessionCode.empty()) sessionCode = st.cfg.getStr("enrollmentToken", "SUPPORT");
+  if (sessionCode.empty()) sessionCode = "SUPPORT";
   std::wstring wTitle = utf8ToWide(brandName + " - QuickSupport");
 
   st.hWnd = CreateWindowExW(
@@ -402,11 +523,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
-  cleanupQuickSupportSession(&st);
+  requestQuickSupportStop(&st);
   if (hWorker) {
-    WaitForSingleObject(hWorker, 2000);
+    WaitForSingleObject(hWorker, INFINITE);
     CloseHandle(hWorker);
   }
+  cleanupQuickSupportSession(&st);
+  DeleteCriticalSection(&st.procCs);
+  g_qs = nullptr;
   if (st.hFontTitle) DeleteObject(st.hFontTitle);
   if (st.hFontCode) DeleteObject(st.hFontCode);
   if (st.hFontBody) DeleteObject(st.hFontBody);

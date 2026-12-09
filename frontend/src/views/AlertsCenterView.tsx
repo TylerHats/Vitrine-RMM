@@ -26,6 +26,7 @@ import {
   testNotificationChannel
 } from '../services/api.js';
 import { canMutateFleet } from '../utils/permissions.js';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 
 interface AlertsCenterViewProps {
   tenants: Tenant[];
@@ -59,38 +60,58 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
   const [chanMinSeverity, setChanMinSeverity] = useState('warning');
   const [chanTenantId, setChanTenantId] = useState('');
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [pendingDeleteChannel, setPendingDeleteChannel] = useState<NotificationChannel | null>(null);
+  const [deletingChannel, setDeletingChannel] = useState(false);
 
   const allowMutate = canMutateFleet(currentUser);
+
+  const fetchCurrentData = useCallback(async () => {
+    const tenantFilter = selectedTenantId !== 'all' ? selectedTenantId : undefined;
+    const needsSeparateSummary = statusFilter !== 'all' || severityFilter !== 'all';
+    const [incList, summaryList, chanList] = await Promise.all([
+      fetchAlertIncidents({
+        status: statusFilter === 'all' ? undefined : statusFilter,
+        severity: severityFilter === 'all' ? undefined : severityFilter,
+        tenant_id: tenantFilter
+      }),
+      needsSeparateSummary
+        ? fetchAlertIncidents({ tenant_id: tenantFilter }).catch(() => [])
+        : Promise.resolve(null),
+      currentUser?.role !== 'client_admin'
+        ? fetchNotificationChannels().catch(() => [])
+        : Promise.resolve([])
+    ]);
+    return { incList, summaryList, chanList };
+  }, [statusFilter, severityFilter, selectedTenantId, currentUser?.role]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const tenantFilter = selectedTenantId !== 'all' ? selectedTenantId : undefined;
-      const needsSeparateSummary = statusFilter !== 'all' || severityFilter !== 'all';
-      const [incList, summaryList, chanList] = await Promise.all([
-        fetchAlertIncidents({
-          status: statusFilter === 'all' ? undefined : statusFilter,
-          severity: severityFilter === 'all' ? undefined : severityFilter,
-          tenant_id: tenantFilter
-        }),
-        needsSeparateSummary
-          ? fetchAlertIncidents({ tenant_id: tenantFilter }).catch(() => [])
-          : Promise.resolve(null),
-        currentUser?.role !== 'client_admin'
-          ? fetchNotificationChannels().catch(() => [])
-          : Promise.resolve([])
-      ]);
+      const { incList, summaryList, chanList } = await fetchCurrentData();
       setIncidents(incList);
       setAllIncidents(summaryList ?? incList);
       setChannels(chanList);
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, severityFilter, selectedTenantId, currentUser?.role]);
+  }, [fetchCurrentData]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    let cancelled = false;
+    fetchCurrentData()
+      .then(({ incList, summaryList, chanList }) => {
+        if (cancelled) return;
+        setIncidents(incList);
+        setAllIncidents(summaryList ?? incList);
+        setChannels(chanList);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchCurrentData]);
 
   const handleEvaluateConditions = async () => {
     setEvaluating(true);
@@ -101,8 +122,8 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
         `✓ Evaluated ${res.evaluatedDevices} endpoint(s) & ${res.evaluatedAppliances} appliance(s): ${res.triggeredConditions.length} active condition(s) matched.`
       );
       loadData();
-    } catch (err: any) {
-      setNotice(`Condition evaluation error: ${err.message}`);
+    } catch (err: unknown) {
+      setNotice(`Condition evaluation error: ${err instanceof Error ? err.message : 'Request failed'}`);
     } finally {
       setEvaluating(false);
     }
@@ -207,19 +228,19 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem' }}>
         <div className="glass-card" style={{ padding: '1rem 1.25rem' }}>
           <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Open Unacknowledged</div>
-          <div style={{ fontSize: '1.65rem', fontWeight: 700, color: openCount > 0 ? '#f59e0b' : '#10b981' }}>
+          <div style={{ fontSize: '1.65rem', fontWeight: 700, color: openCount > 0 ? 'var(--accent-warning)' : 'var(--accent-success)' }}>
             {openCount}
           </div>
         </div>
         <div className="glass-card" style={{ padding: '1rem 1.25rem' }}>
           <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Critical Severity Active</div>
-          <div style={{ fontSize: '1.65rem', fontWeight: 700, color: criticalCount > 0 ? '#ef4444' : '#10b981' }}>
+          <div style={{ fontSize: '1.65rem', fontWeight: 700, color: criticalCount > 0 ? 'var(--accent-danger)' : 'var(--accent-success)' }}>
             {criticalCount}
           </div>
         </div>
         <div className="glass-card" style={{ padding: '1rem 1.25rem' }}>
           <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Acknowledged / In Progress</div>
-          <div style={{ fontSize: '1.65rem', fontWeight: 700, color: '#38bdf8' }}>{ackCount}</div>
+          <div style={{ fontSize: '1.65rem', fontWeight: 700, color: 'var(--primary)' }}>{ackCount}</div>
         </div>
         <div className="glass-card" style={{ padding: '1rem 1.25rem' }}>
           <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Outbound Channels Active</div>
@@ -238,7 +259,7 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
               padding: '0.75rem 1.15rem',
               background: isAlertErr ? 'rgba(239, 68, 68, 0.12)' : 'rgba(56, 189, 248, 0.12)',
               borderColor: isAlertErr ? 'rgba(239, 68, 68, 0.35)' : 'rgba(56, 189, 248, 0.35)',
-              color: isAlertErr ? '#f87171' : 'var(--text-main)',
+              color: isAlertErr ? 'var(--accent-danger)' : 'var(--text-main)',
               fontSize: '0.82rem'
             }}
           >
@@ -349,7 +370,7 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
                           {inc.status}
                         </span>
                         {inc.assigned_to && (
-                          <div style={{ fontSize: '0.72rem', color: '#38bdf8', marginTop: '0.2rem' }}>
+                          <div style={{ fontSize: '0.72rem', color: 'var(--primary)', marginTop: '0.2rem' }}>
                             Owner: {inc.assigned_to}
                           </div>
                         )}
@@ -462,7 +483,7 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
                   <select
                     className="glass-select"
                     value={chanType}
-                    onChange={(e) => setChanType(e.target.value as any)}
+                    onChange={(e) => setChanType(e.target.value as 'slack' | 'teams' | 'discord' | 'pagerduty' | 'webhook')}
                   >
                     <option value="slack">Slack Incoming Webhook</option>
                     <option value="teams">Microsoft Teams Adaptive Card</option>
@@ -589,27 +610,9 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
                                   type="button"
                                   className="btn-glass btn-icon"
                                   title="Delete notification channel"
-                                  onClick={async () => {
-                                    if (!confirm(`Delete notification channel "${ch.name}"?`)) return;
-                                    setNotice(null);
-                                    setNoticeIsError(false);
-                                    try {
-                                      const res: any = await deleteNotificationChannel(ch.id);
-                                      if (res?.success === false) {
-                                        setNoticeIsError(true);
-                                        setNotice(res.error || `Failed to delete notification channel "${ch.name}".`);
-                                        return;
-                                      }
-                                      setNoticeIsError(false);
-                                      setNotice(`✓ Deleted notification channel "${ch.name}".`);
-                                      loadData();
-                                    } catch (err: any) {
-                                      setNoticeIsError(true);
-                                      setNotice(err?.message || `Failed to delete notification channel "${ch.name}".`);
-                                    }
-                                  }}
+                                  onClick={() => setPendingDeleteChannel(ch)}
                                 >
-                                  <Trash2 size={13} color="#ef4444" />
+                                  <Trash2 size={13} color="var(--accent-danger)" />
                                 </button>
                               </>
                             )}
@@ -624,6 +627,41 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
           </div>
         </div>
       )}
+      <ConfirmActionModal
+        isOpen={Boolean(pendingDeleteChannel)}
+        onClose={() => {
+          if (!deletingChannel) setPendingDeleteChannel(null);
+        }}
+        onConfirm={async () => {
+          if (!pendingDeleteChannel || deletingChannel) return;
+          const ch = pendingDeleteChannel;
+          setDeletingChannel(true);
+          setNotice(null);
+          setNoticeIsError(false);
+          try {
+            const res = (await deleteNotificationChannel(ch.id)) as { success?: boolean; error?: string };
+            if (res?.success === false) {
+              setNoticeIsError(true);
+              setNotice(res.error || `Failed to delete notification channel "${ch.name}".`);
+              return;
+            }
+            setNoticeIsError(false);
+            setNotice(`✓ Deleted notification channel "${ch.name}".`);
+            loadData();
+          } catch (err: unknown) {
+            setNoticeIsError(true);
+            setNotice(err instanceof Error ? err.message : `Failed to delete notification channel "${ch.name}".`);
+          } finally {
+            setDeletingChannel(false);
+            setPendingDeleteChannel(null);
+          }
+        }}
+        title="Delete Notification Channel"
+        description={`Delete notification channel "${pendingDeleteChannel?.name || ''}"? Alert webhooks targeting it will no longer fire.`}
+        confirmLabel="Delete Channel"
+        variant="danger"
+        loading={deletingChannel}
+      />
     </div>
   );
 };

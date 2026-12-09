@@ -27,22 +27,42 @@ const ROGUE_SIGNATURES: RogueSignature[] = [
   { pattern: /\btor browser\b/i, label: 'Tor Browser', category: 'unapproved_browser', riskLevel: 'high' }
 ];
 
+function buildTenantScopeSql(
+  allowedTenants: string[] | null,
+  tenantId?: string | null,
+  column = 'tenant_id'
+): { sql: string; params: any[] } {
+  if (allowedTenants !== null) {
+    if (allowedTenants.length === 0) {
+      return { sql: '1=0', params: [] };
+    }
+    if (tenantId && tenantId !== 'all') {
+      if (!allowedTenants.includes(tenantId)) return { sql: '1=0', params: [] };
+      return { sql: `${column} = ?`, params: [tenantId] };
+    }
+    return {
+      sql: `${column} IN (${allowedTenants.map(() => '?').join(',')})`,
+      params: [...allowedTenants]
+    };
+  }
+  if (tenantId && tenantId !== 'all') {
+    return { sql: `${column} = ?`, params: [tenantId] };
+  }
+  return { sql: '1=1', params: [] };
+}
+
 export function listShadowItDetections(allowedTenants: string[] | null, tenantId?: string | null) {
-  const rows = db
+  const scope = buildTenantScopeSql(allowedTenants, tenantId, 's.tenant_id');
+  return db
     .prepare(`
       SELECT s.*, d.hostname, d.os_type, d.ip_address, t.name as tenant_name
       FROM shadow_it_detections s
       LEFT JOIN devices d ON s.device_id = d.id
       LEFT JOIN tenants t ON s.tenant_id = t.id
+      WHERE ${scope.sql}
       ORDER BY CASE s.risk_level WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END ASC, s.last_seen DESC
     `)
-    .all() as any[];
-
-  return rows.filter((r) => {
-    if (allowedTenants !== null && (!r.tenant_id || !allowedTenants.includes(r.tenant_id))) return false;
-    if (tenantId && tenantId !== 'all' && r.tenant_id !== tenantId) return false;
-    return true;
-  });
+    .all(...scope.params) as any[];
 }
 
 export function scanShadowItFromInventory(allowedTenants: string[] | null, tenantId?: string | null): {
@@ -50,30 +70,53 @@ export function scanShadowItFromInventory(allowedTenants: string[] | null, tenan
   flaggedCount: number;
   detections: any[];
 } {
-  const devices = (
-    db
-      .prepare("SELECT id, tenant_id, hostname FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active'")
-      .all() as Array<{ id: string; tenant_id: string | null; hostname: string }>
-  ).filter((d) => {
-    if (allowedTenants !== null && (!d.tenant_id || !allowedTenants.includes(d.tenant_id))) return false;
-    if (tenantId && tenantId !== 'all' && d.tenant_id !== tenantId) return false;
-    return true;
-  });
+  const devScope = buildTenantScopeSql(allowedTenants, tenantId, 'tenant_id');
+  const devices = db
+    .prepare(
+      `SELECT id, tenant_id, hostname FROM devices
+       WHERE COALESCE(lifecycle_state, 'active') = 'active' AND ${devScope.sql}`
+    )
+    .all(...devScope.params) as Array<{ id: string; tenant_id: string | null; hostname: string }>;
 
-  const devIds = new Set(devices.map((d) => d.id));
+  if (devices.length === 0) {
+    return {
+      scannedDevices: 0,
+      flaggedCount: 0,
+      detections: listShadowItDetections(allowedTenants, tenantId)
+    };
+  }
+
   const devMap = new Map(devices.map((d) => [d.id, d]));
 
-  const existingRows = db.prepare('SELECT id, device_id, app_name FROM shadow_it_detections').all() as Array<{
+  const existingRows = db
+    .prepare(
+      `SELECT id, device_id, app_name, status
+       FROM shadow_it_detections
+       WHERE ${buildTenantScopeSql(allowedTenants, tenantId, 'tenant_id').sql}`
+    )
+    .all(...devScope.params) as Array<{
     id: string;
     device_id: string;
     app_name: string;
+    status: string;
   }>;
-  const existingMap = new Map<string, string>();
+  const existingMap = new Map<string, { id: string; status: string }>();
   for (const er of existingRows) {
-    existingMap.set(`${er.device_id}::${String(er.app_name || '').toLowerCase()}`, er.id);
+    existingMap.set(`${er.device_id}::${String(er.app_name || '').toLowerCase()}`, {
+      id: er.id,
+      status: er.status || 'detected'
+    });
   }
 
-  const allSw = db.prepare('SELECT device_id, name, version, publisher FROM software_inventory').all() as Array<{
+  const swScope = buildTenantScopeSql(allowedTenants, tenantId, 'd.tenant_id');
+  const allSw = db
+    .prepare(
+      `SELECT sw.device_id, sw.name, sw.version, sw.publisher
+       FROM software_inventory sw
+       JOIN devices d ON d.id = sw.device_id
+       WHERE COALESCE(d.lifecycle_state, 'active') = 'active' AND ${swScope.sql}`
+    )
+    .all(...swScope.params) as Array<{
     device_id: string;
     name: string;
     version?: string;
@@ -82,6 +125,9 @@ export function scanShadowItFromInventory(allowedTenants: string[] | null, tenan
 
   let flaggedCount = 0;
   const touchStmt = db.prepare('UPDATE shadow_it_detections SET last_seen = CURRENT_TIMESTAMP WHERE id = ?');
+  const reopenStmt = db.prepare(
+    "UPDATE shadow_it_detections SET status = 'detected', detected_path = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?"
+  );
   const insertStmt = db.prepare(`
     INSERT INTO shadow_it_detections (
       id, tenant_id, device_id, app_name, category, source, risk_level, detected_path, status
@@ -90,15 +136,22 @@ export function scanShadowItFromInventory(allowedTenants: string[] | null, tenan
 
   const scanTx = db.transaction(() => {
     for (const sw of allSw) {
-      if (!devIds.has(sw.device_id)) continue;
       const dev = devMap.get(sw.device_id);
       if (!dev) continue;
       for (const sig of ROGUE_SIGNATURES) {
         if (sig.pattern.test(sw.name || '')) {
           const k = `${dev.id}::${String(sw.name || '').toLowerCase()}`;
-          const existingId = existingMap.get(k);
-          if (existingId) {
-            touchStmt.run(existingId);
+          const existing = existingMap.get(k);
+          const detectedPath = `${sw.publisher || sig.label} (${sw.version || 'installed'})`;
+          if (existing) {
+            if (existing.status === 'remediated') {
+              // Re-flag if previously remediated software reappears in fresh inventory
+              reopenStmt.run(detectedPath, existing.id);
+              existing.status = 'detected';
+              flaggedCount++;
+            } else {
+              touchStmt.run(existing.id);
+            }
           } else {
             const newId = `shd-${crypto.randomUUID().slice(0, 8)}`;
             insertStmt.run(
@@ -108,9 +161,9 @@ export function scanShadowItFromInventory(allowedTenants: string[] | null, tenan
               sw.name,
               sig.category,
               sig.riskLevel,
-              `${sw.publisher || sig.label} (${sw.version || 'installed'})`
+              detectedPath
             );
-            existingMap.set(k, newId);
+            existingMap.set(k, { id: newId, status: 'detected' });
             flaggedCount++;
           }
           break;
@@ -127,18 +180,35 @@ export function scanShadowItFromInventory(allowedTenants: string[] | null, tenan
   };
 }
 
-export function updateShadowItStatus(id: string, status: 'detected' | 'acknowledged' | 'approved' | 'remediated') {
+export function updateShadowItStatus(
+  id: string,
+  status: 'detected' | 'acknowledged' | 'approved' | 'remediated',
+  allowedTenants: string[] | null = null
+) {
   const row = db.prepare('SELECT * FROM shadow_it_detections WHERE id = ?').get(id) as any;
   if (!row) throw new Error('Shadow IT detection not found.');
+  if (allowedTenants !== null && (!row.tenant_id || !allowedTenants.includes(row.tenant_id))) {
+    throw new Error('Forbidden: Shadow IT detection is outside your tenant scope.');
+  }
   db.prepare('UPDATE shadow_it_detections SET status = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?').run(status, id);
   return db.prepare('SELECT * FROM shadow_it_detections WHERE id = ?').get(id);
 }
 
-export async function remediateShadowItDetection(id: string, actorUsername = 'admin') {
+export async function remediateShadowItDetection(
+  id: string,
+  actorUsername = 'admin',
+  allowedTenants: string[] | null = null
+) {
   const row = db.prepare('SELECT * FROM shadow_it_detections WHERE id = ?').get(id) as any;
   if (!row) throw new Error('Shadow IT detection not found.');
+  if (allowedTenants !== null && (!row.tenant_id || !allowedTenants.includes(row.tenant_id))) {
+    throw new Error('Forbidden: Shadow IT detection is outside your tenant scope.');
+  }
   const dev = db.prepare('SELECT * FROM devices WHERE id = ?').get(row.device_id) as any;
   if (!dev) throw new Error('Target device not found.');
+  if (allowedTenants !== null && (!dev.tenant_id || !allowedTenants.includes(dev.tenant_id))) {
+    throw new Error('Forbidden: Target device is outside your tenant scope.');
+  }
   const soft = db
     .prepare('SELECT * FROM software_inventory WHERE device_id = ? AND LOWER(name) = LOWER(?) LIMIT 1')
     .get(dev.id, row.app_name) as any;

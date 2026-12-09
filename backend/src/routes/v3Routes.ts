@@ -2,7 +2,13 @@ import type { FastifyInstance } from 'fastify';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { db, APP_VERSION } from '../db/index.js';
+import { Readable } from 'stream';
+import { db, APP_VERSION, DATA_DIR_PATH } from '../db/index.js';
+import {
+  buildOtaManifestPayload,
+  queueAgentOtaUpdateForDevice,
+  resolveOtaPlatformMeta
+} from '../services/updater/agentRollout.js';
 import { verifyAuditLogChain } from '../services/audit/index.js';
 import { sendHealthDigestSummaryIfDue } from '../services/smtp/index.js';
 import {
@@ -10,7 +16,7 @@ import {
   rollbackScriptToVersion
 } from '../services/automation/customFields.js';
 import { codeSigningService } from '../services/signing/index.js';
-import { resolveCompiledPosixBinary } from '../services/agent/linuxPackageBuilder.js';
+import { resolveCompiledPosixBinaryPath } from '../services/agent/linuxPackageBuilder.js';
 import { agentSocketHub } from '../services/agent/socketHub.js';
 import { executeOnDevice } from '../services/meshcentral/index.js';
 import { quoteBashLiteral } from '../services/agent/installerGenerator.js';
@@ -26,12 +32,17 @@ import {
   addOrRemoveStartupItem,
   getDeviceFilePermissions,
   updateDeviceFilePermissions,
-  getChunkStagingDir,
-  pushFileBufferToDevice,
-  pullFileBufferFromDevice,
-  extractJsonBetweenMarkers
+  streamUploadToDevice,
+  streamDownloadFromDevice
 } from '../services/tools/deviceTools.js';
-import { computeAgentTokenHash, decryptVaultSecret, encryptVaultSecret } from '../services/vault/index.js';
+import {
+  buildSafeContentDisposition,
+  getVerifiedNonMfaUser,
+  requireStepUpMfaIfEnforced,
+  setBackgroundToolHeaders
+} from './api/middleware.js';
+import { decryptVaultSecret, encryptVaultSecret, validateOutboundHostSafety } from '../services/vault/index.js';
+import { authenticateAgentRequest } from '../services/agent/agentAuth.js';
 import {
   cancelRemoteConsentRequest,
   createRemoteConsentRequest,
@@ -73,6 +84,7 @@ import {
 } from '../services/policy/index.js';
 import {
   canUserAccessTenant,
+  checkRateLimit,
   getActorUsername,
   getAllowedTenantIds,
   hasUserPermission,
@@ -102,43 +114,35 @@ import os from 'os';
 
 const execFileAsyncV3 = promisify(execFile);
 
-function constantTimeEquals(a: string, b: string): boolean {
-  if (!a || !b) return false;
-  const ba = Buffer.from(a, 'utf8');
-  const bb = Buffer.from(b, 'utf8');
-  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+const MAX_CHUNK_PART_BYTES = Math.floor(10 * 1024 * 1024); // 10 MiB per HTTP chunk
+const MAX_CHUNK_TOTAL_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+const MAX_CHUNK_COUNT = 65_536;
+const CHUNK_STAGING_TTL_MS = 3600_000;
+const TRANSFER_STATUS_TTL_MS = 30 * 60_000;
+const MAX_TRANSFER_STATUS_ENTRIES = 1000;
+
+interface ChunkTransferStatus {
+  uploadId: string;
+  deviceId: string;
+  userId: string | null;
+  fileName: string;
+  stage: 'uploading' | 'assembling' | 'verifying' | 'pushing' | 'completed' | 'failed';
+  bytesTransferred: number;
+  totalBytes: number;
+  percent: number;
+  remotePath?: string;
+  error?: string;
+  updatedAt: number;
 }
 
-function authenticateAgentRequest(request: any): any | null {
-  const token = String(request.headers?.['x-vitrine-agent-token'] || '').trim();
-  if (!token) return null;
-  const tokHash = computeAgentTokenHash(token);
-  const direct = db
-    .prepare(
-      "SELECT id, hostname, os_type, agent_binary_variant, agent_auth_token FROM devices WHERE agent_token_hash = ? AND COALESCE(lifecycle_state, 'active') != 'archived' LIMIT 1"
-    )
-    .get(tokHash) as any;
-  if (direct) {
-    const decrypted = decryptVaultSecret(direct.agent_auth_token) || String(direct.agent_auth_token || '');
-    if (decrypted && constantTimeEquals(token, decrypted)) {
-      return direct;
-    }
+const chunkTransferStatusMap = new Map<string, ChunkTransferStatus>();
+
+function updateChunkTransferStatus(entry: ChunkTransferStatus): void {
+  if (!chunkTransferStatusMap.has(entry.uploadId) && chunkTransferStatusMap.size >= MAX_TRANSFER_STATUS_ENTRIES) {
+    const oldest = chunkTransferStatusMap.keys().next().value;
+    if (oldest !== undefined) chunkTransferStatusMap.delete(oldest);
   }
-  const legacyDevs = db
-    .prepare(
-      "SELECT id, hostname, os_type, agent_binary_variant, agent_auth_token FROM devices WHERE agent_token_hash IS NULL AND agent_auth_token IS NOT NULL AND COALESCE(lifecycle_state, 'active') != 'archived'"
-    )
-    .all() as any[];
-  for (const d of legacyDevs) {
-    const decrypted = decryptVaultSecret(d.agent_auth_token) || String(d.agent_auth_token || '');
-    if (decrypted && constantTimeEquals(token, decrypted)) {
-      try {
-        db.prepare('UPDATE devices SET agent_token_hash = ? WHERE id = ?').run(tokHash, d.id);
-      } catch {}
-      return d;
-    }
-  }
-  return null;
+  chunkTransferStatusMap.set(entry.uploadId, entry);
 }
 
 function authorizeDeviceRequest(
@@ -164,43 +168,93 @@ function authorizeDeviceRequest(
   return dev;
 }
 
-function resolveOtaPlatformBuffer(platform: string): { buffer: Buffer; signed: boolean; filename: string } | null {
-  const p = String(platform || '').toLowerCase();
-  if (p === 'windows' || p === 'win64' || p === 'windows-x86_64') {
-    const resolved = codeSigningService.getSignedOrRawTemplatePath('vitrine-companion-template.exe');
-    if (resolved && fs.existsSync(resolved.path)) {
-      return {
-        buffer: fs.readFileSync(resolved.path),
-        signed: resolved.signed,
-        filename: 'vitrine-companion.exe'
-      };
-    }
+function validateSafeUploadId(rawUploadId: string): string | null {
+  const trimmed = String(rawUploadId || '').trim();
+  const safe = trimmed.replace(/[^a-zA-Z0-9_-]/g, '');
+  return safe && safe === trimmed ? safe : null;
+}
+
+async function ensureChunkStagingDirAsync(uploadId: string): Promise<string> {
+  const safe = validateSafeUploadId(uploadId);
+  if (!safe) throw new Error('Invalid uploadId');
+  const dir = path.join(DATA_DIR_PATH, 'file-staging', safe);
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}
+
+async function getExistingChunkStagingDirAsync(uploadId: string): Promise<string | null> {
+  const safe = validateSafeUploadId(uploadId);
+  if (!safe) return null;
+  const dir = path.join(DATA_DIR_PATH, 'file-staging', safe);
+  try {
+    await fs.promises.access(path.join(dir, 'meta.json'), fs.constants.F_OK);
+    return dir;
+  } catch {
     return null;
   }
-  const map: Record<string, { target: 'linux-desktop' | 'linux-headless' | 'macos'; arch: 'amd64' | 'arm64' | 'universal'; fn: string }> = {
-    'linux-x86_64': { target: 'linux-desktop', arch: 'amd64', fn: 'vitrine-agent-linux-x86_64' },
-    'linux-arm64': { target: 'linux-desktop', arch: 'arm64', fn: 'vitrine-agent-linux-arm64' },
-    'linux-headless-x86_64': { target: 'linux-headless', arch: 'amd64', fn: 'vitrine-agent-linux-headless-x86_64' },
-    'linux-headless-arm64': { target: 'linux-headless', arch: 'arm64', fn: 'vitrine-agent-linux-headless-arm64' },
-    'macos-universal': { target: 'macos', arch: 'universal', fn: 'vitrine-agent-macos-universal' }
-  };
-  const cfg = map[p];
-  if (!cfg) return null;
-  const buf = resolveCompiledPosixBinary(cfg.target, cfg.arch);
-  if (!buf) return null;
-  return { buffer: buf, signed: false, filename: cfg.fn };
+}
+
+async function writeFileAtomic(targetPath: string, content: string | Buffer): Promise<void> {
+  const tmpPath = `${targetPath}.tmp-${crypto.randomUUID().slice(0, 8)}`;
+  await fs.promises.writeFile(tmpPath, content, { mode: 0o600 });
+  await fs.promises.rename(tmpPath, targetPath);
+}
+
+async function sweepExpiredChunkStagingDirs(): Promise<void> {
+  const now = Date.now();
+  for (const [k, st] of chunkTransferStatusMap.entries()) {
+    if (now - st.updatedAt > TRANSFER_STATUS_TTL_MS) {
+      chunkTransferStatusMap.delete(k);
+    }
+  }
+  try {
+    const stagingRoot = path.join(DATA_DIR_PATH, 'file-staging');
+    const entries = await fs.promises.readdir(stagingRoot, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const dirPath = path.join(stagingRoot, entry.name);
+      const metaPath = path.join(dirPath, 'meta.json');
+      let expired = false;
+      try {
+        const rawMeta = await fs.promises.readFile(metaPath, 'utf8');
+        const meta = JSON.parse(rawMeta);
+        expired = now - Number(meta.createdAt || 0) > CHUNK_STAGING_TTL_MS;
+      } catch {
+        try {
+          const st = await fs.promises.stat(dirPath);
+          expired = now - st.mtimeMs > CHUNK_STAGING_TTL_MS;
+        } catch {
+          expired = true;
+        }
+      }
+      if (expired) {
+        await fs.promises.rm(dirPath, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  } catch {}
 }
 
 export async function registerV3Routes(server: FastifyInstance) {
+  const chunkStagingSweepTimer = setInterval(() => {
+    void sweepExpiredChunkStagingDirs();
+  }, 10 * 60_000);
+  chunkStagingSweepTimer.unref();
+  server.addHook('onClose', (_instance, done) => {
+    clearInterval(chunkStagingSweepTimer);
+    done();
+  });
   // Cryptographic HMAC-SHA256 Audit Log Chain Verification (#28)
   server.get('/api/audit-logs/verify', async (request: any, reply: any) => {
     const user = request.auth?.user;
-    const isAdminOrAudit =
-      isSuperAdminRole(user?.role) ||
-      isTechnicianOrAbove(user?.role) ||
-      hasUserPermission(user, 'audit:export');
-    if (!isAdminOrAudit) {
-      return reply.code(403).send({ error: 'Insufficient permissions to verify audit log integrity' });
+    if (!isSuperAdminRole(user?.role) || request.auth?.isApiKey || user?.is_api_key) {
+      return reply.code(403).send({ error: 'Forbidden: MSP Super Admin privileges are required to verify the global audit log chain.' });
+    }
+    const rate = checkRateLimit(`audit-verify:${user?.id || request.ip}`, 10, 5 * 60_000);
+    if (!rate.allowed) {
+      return reply.code(429).send({
+        error: `Too many audit verification requests. Retry in ${rate.retryAfterSec}s.`,
+        retryAfterSec: rate.retryAfterSec
+      });
     }
     return {
       success: true,
@@ -250,7 +304,7 @@ export async function registerV3Routes(server: FastifyInstance) {
       return reply.code(403).send({ error: 'Only Super Administrators can roll back built-in or admin scripts.' });
     }
     if (isProtected && !request.auth?.mfaVerified) {
-      const mfaRow = (db.prepare('SELECT require_mfa_for_secrets FROM policies WHERE is_global = 1 LIMIT 1').get() || {}) as any;
+      const mfaRow = (db.prepare("SELECT require_mfa_for_secrets FROM policies WHERE tier = 'global' LIMIT 1").get() || {}) as any;
       if (Number(mfaRow.require_mfa_for_secrets ?? 1) === 1) {
         return reply.code(403).send({
           error: 'Two-factor authentication verification is required for this action.',
@@ -286,6 +340,13 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!isSuperAdminRole(user?.role) && !hasUserPermission(user, 'settings:write')) {
       return reply.code(403).send({ error: 'Administrator permission required' });
     }
+    const rate = checkRateLimit(`smtp-digest:${user?.id || request.ip}`, 10, 5 * 60_000);
+    if (!rate.allowed) {
+      return reply.code(429).send({
+        error: `Too many digest dispatch requests. Retry in ${rate.retryAfterSec}s.`,
+        retryAfterSec: rate.retryAfterSec
+      });
+    }
     const res = await sendHealthDigestSummaryIfDue(true);
     if (!res.sent) {
       return reply.code(400).send({ error: res.reason || 'Failed to send health digest' });
@@ -305,91 +366,78 @@ export async function registerV3Routes(server: FastifyInstance) {
   // Milestone 3: Agent OTA Self-Update & Re-Signing (#5)
   // ============================================================================
   server.get('/api/agent/ota-manifest', async (request: any, reply: any) => {
-    const agent = authenticateAgentRequest(request);
-    if (!agent && !request.auth?.user) {
+    const rate = checkRateLimit(`agent-ota-manifest:${request.ip}`, 60, 60_000);
+    if (!rate.allowed) {
+      return reply.code(429).send({ error: 'Too many OTA manifest requests', retryAfterSec: rate.retryAfterSec });
+    }
+    const agentAuth = authenticateAgentRequest(request, { allowTombstone: false });
+    const agent = agentAuth.valid ? agentAuth.device : null;
+    const verifiedUser = getVerifiedNonMfaUser(request);
+    if (!agent && !verifiedUser) {
       return reply.code(401).send({ error: 'Valid agent token or authenticated session required' });
     }
-    const plats = ['windows', 'linux-x86_64', 'linux-arm64', 'linux-headless-x86_64', 'linux-headless-arm64', 'macos-universal'];
-    const entries: Record<string, any> = {};
-    for (const p of plats) {
-      const resolved = resolveOtaPlatformBuffer(p);
-      if (resolved) {
-        entries[p] = {
-          size: resolved.buffer.length,
-          signed: resolved.signed,
-          sha256: crypto.createHash('sha256').update(resolved.buffer).digest('hex'),
-          url: `/api/agent/ota-binary/${p}`
-        };
-      }
+    if (!agent && verifiedUser && !hasUserPermission(verifiedUser, 'devices:manage')) {
+      return reply.code(403).send({
+        error: "Forbidden: missing required permission 'devices:manage'.",
+        requiredPermission: 'devices:manage'
+      });
     }
-    return { version: APP_VERSION, platforms: entries };
+    return buildOtaManifestPayload();
   });
 
   server.get('/api/agent/ota-binary/:platform', async (request: any, reply: any) => {
-    const agent = authenticateAgentRequest(request);
-    if (!agent && !request.auth?.user) {
+    const rate = checkRateLimit(`agent-ota-bin:${request.ip}`, 30, 60_000);
+    if (!rate.allowed) {
+      return reply.code(429).send({ error: 'Too many OTA binary download requests', retryAfterSec: rate.retryAfterSec });
+    }
+    const agentAuth = authenticateAgentRequest(request, { allowTombstone: false });
+    const agent = agentAuth.valid ? agentAuth.device : null;
+    const verifiedUser = getVerifiedNonMfaUser(request);
+    if (!agent && !verifiedUser) {
       return reply.code(401).send({ error: 'Valid agent token or authenticated session required' });
     }
+    if (!agent && verifiedUser && !hasUserPermission(verifiedUser, 'devices:manage')) {
+      return reply.code(403).send({
+        error: "Forbidden: missing required permission 'devices:manage'.",
+        requiredPermission: 'devices:manage'
+      });
+    }
     const { platform } = request.params as { platform: string };
-    const resolved = resolveOtaPlatformBuffer(platform);
-    if (!resolved) {
+    const reqQuery = (request.query || {}) as { deviceId?: string };
+    const otaOpts = agent ? { device: agent } : reqQuery.deviceId ? { deviceId: String(reqQuery.deviceId).trim() } : undefined;
+    const meta = resolveOtaPlatformMeta(platform, otaOpts);
+    if (!meta || (!meta.inlineBuffer && (!meta.filePath || !fs.existsSync(meta.filePath)))) {
       return reply.code(404).send({ error: `OTA binary unavailable for platform '${platform}'` });
     }
-    reply.header('Content-Type', 'application/octet-stream');
-    reply.header('Content-Disposition', `attachment; filename="${resolved.filename}"`);
-    reply.header('X-Vitrine-OTA-Signed', resolved.signed ? 'true' : 'false');
-    return reply.send(resolved.buffer);
+    reply.header('Content-Type', meta.contentType);
+    reply.header('Content-Length', meta.size);
+    reply.header('Content-Disposition', `attachment; filename="${meta.filename}"`);
+    reply.header('X-Vitrine-OTA-Signed', meta.signed ? 'true' : 'false');
+    if (meta.inlineBuffer) {
+      return reply.send(meta.inlineBuffer);
+    }
+    return reply.send(fs.createReadStream(meta.filePath!));
   });
 
   server.post('/api/devices/:id/ota-update', async (request: any, reply: any) => {
     const { id } = request.params as { id: string };
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
-    const osNorm = String(dev.os_type || 'windows').toLowerCase();
-    const isArm = /arm64|aarch64/i.test(String(dev.os_version || '') + String(dev.cpu_model || ''));
-    const isHeadless = String(dev.agent_binary_variant || '').includes('headless');
-    const platKey =
-      osNorm === 'windows'
-        ? 'windows'
-        : osNorm === 'macos'
-          ? 'macos-universal'
-          : isHeadless
-            ? isArm ? 'linux-headless-arm64' : 'linux-headless-x86_64'
-            : isArm ? 'linux-arm64' : 'linux-x86_64';
-
-    const resolved = resolveOtaPlatformBuffer(platKey);
-    if (!resolved) {
-      return reply.code(404).send({ error: `No compiled OTA agent template found for ${platKey}` });
+    const body = (request.body || {}) as { includeTray?: boolean; force?: boolean; allowRollback?: boolean };
+    const res = await queueAgentOtaUpdateForDevice(dev.id, {
+      actor: getActorUsername(request),
+      includeTray: body.includeTray,
+      force: body.force ?? true,
+      allowRollback: body.allowRollback
+    });
+    if (!res.success) {
+      return reply.code(res.statusCode || 400).send({ error: res.reason || 'Failed queuing OTA update' });
     }
-    const sha256 = crypto.createHash('sha256').update(resolved.buffer).digest('hex');
-    const taskId = `task-ota-${crypto.randomUUID().slice(0, 10)}`;
-    const payloadJson = JSON.stringify({
-      targetVersion: APP_VERSION,
-      platform: platKey,
-      sha256,
-      signed: resolved.signed
-    });
-    db.prepare(`
-      INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status)
-      VALUES (?, ?, ?, 'self_update', ?, 'queued')
-    `).run(taskId, dev.id, dev.tenant_id || null, payloadJson);
-
-    const liveSent = agentSocketHub.dispatchTaskIfConnected(dev.id, {
-      id: taskId,
-      task_type: 'self_update',
-      payload_json: payloadJson
-    });
-
-    db.prepare(`
-      INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, ?, ?, 'Agent OTA Self-Update Queued', ?)
-    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Dispatched OTA update v${APP_VERSION} (${platKey}, signed=${resolved.signed})`);
-
-    return { success: true, taskId, liveDispatched: liveSent, version: APP_VERSION, signed: resolved.signed, sha256 };
+    return res;
   });
 
   // ============================================================================
-  // Milestone 3: 2 MiB Reverse-Proxy-Safe Chunked File Transfer & Permissions (#15)
+  // Milestone 3: Async Streaming Chunked File Transfer (up to 2 GiB) & Range Downloads
   // ============================================================================
   server.post('/api/devices/:id/files/chunked-upload/init', async (request: any, reply: any) => {
     const { id } = request.params as { id: string };
@@ -397,26 +445,141 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!dev) return reply;
     const body = (request.body || {}) as { directory?: string; fileName?: string; totalSize?: number; totalChunks?: number; expectedSha256?: string };
     if (!body.fileName?.trim()) return reply.code(400).send({ error: 'fileName required' });
-    const totalSize = Number(body.totalSize || 0);
-    if (!Number.isFinite(totalSize) || totalSize < 0 || totalSize > 50 * 1024 * 1024) {
-      return reply.code(400).send({ error: 'File size must be <= 50 MiB' });
+    const totalSize = Number(body.totalSize ?? 0);
+    if (!Number.isFinite(totalSize) || totalSize < 0 || totalSize > MAX_CHUNK_TOTAL_BYTES) {
+      return reply.code(400).send({ error: 'File size must be <= 2 GiB' });
+    }
+    const totalChunks = Number(body.totalChunks ?? 1);
+    if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_CHUNK_COUNT) {
+      return reply.code(400).send({ error: `totalChunks must be an integer between 1 and ${MAX_CHUNK_COUNT}` });
     }
     const uploadId = `upl-${crypto.randomUUID()}`;
-    const dir = getChunkStagingDir(uploadId);
-    fs.writeFileSync(
+    const dir = await ensureChunkStagingDirAsync(uploadId);
+    const cleanFileName = path.basename(body.fileName);
+    await writeFileAtomic(
       path.join(dir, 'meta.json'),
       JSON.stringify({
         deviceId: dev.id,
         userId: request.auth?.user?.id || null,
         createdAt: Date.now(),
         directory: String(body.directory || ''),
-        fileName: path.basename(body.fileName),
+        fileName: cleanFileName,
         totalSize,
-        totalChunks: Math.max(1, Number(body.totalChunks || 1)),
-        expectedSha256: body.expectedSha256 ? String(body.expectedSha256).toLowerCase() : null
+        totalChunks,
+        expectedSha256: body.expectedSha256 ? String(body.expectedSha256).toLowerCase() : null,
+        status: 'uploading'
       })
     );
-    return { success: true, uploadId, chunkSize: 2 * 1024 * 1024 };
+    updateChunkTransferStatus({
+      uploadId,
+      deviceId: dev.id,
+      userId: request.auth?.user?.id || null,
+      fileName: cleanFileName,
+      stage: 'uploading',
+      bytesTransferred: 0,
+      totalBytes: totalSize,
+      percent: 0,
+      updatedAt: Date.now()
+    });
+    return { success: true, uploadId, chunkSize: 2 * 1024 * 1024, maxTotalBytes: MAX_CHUNK_TOTAL_BYTES };
+  });
+
+  server.get('/api/devices/:id/files/chunked-upload/status', async (request: any, reply: any) => {
+    const { id } = request.params as { id: string };
+    const dev = authorizeDeviceRequest(request, reply, id);
+    if (!dev) return reply;
+    const safeUploadId = validateSafeUploadId(String((request.query as any)?.uploadId || ''));
+    if (!safeUploadId) {
+      return reply.code(400).send({ error: 'Valid uploadId query parameter is required.' });
+    }
+    const dir = await getExistingChunkStagingDirAsync(safeUploadId);
+    if (!dir) return reply.code(404).send({ error: 'File upload session expired or missing.' });
+    const meta = JSON.parse(await fs.promises.readFile(path.join(dir, 'meta.json'), 'utf8'));
+    if (meta.deviceId !== dev.id || (meta.userId && meta.userId !== request.auth?.user?.id && !isSuperAdminRole(request.auth?.user?.role))) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    if (Date.now() - Number(meta.createdAt || 0) > CHUNK_STAGING_TTL_MS) {
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+      return reply.code(410).send({ error: 'File upload session expired.' });
+    }
+
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    const receivedSet = new Set<number>();
+    let receivedBytes = 0;
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const m = entry.name.match(/^chunk-(\d+)\.bin$/);
+      if (!m) continue;
+      const idx = Number(m[1]);
+      receivedSet.add(idx);
+      try {
+        const st = await fs.promises.stat(path.join(dir, entry.name));
+        receivedBytes += st.size;
+      } catch {}
+    }
+
+    const totalChunks = Number(meta.totalChunks || 1);
+    const receivedChunks = Array.from(receivedSet).sort((a, b) => a - b);
+    const missingChunks: number[] = [];
+    for (let i = 0; i < totalChunks; i++) {
+      if (!receivedSet.has(i)) missingChunks.push(i);
+    }
+
+    return {
+      success: true,
+      uploadId: safeUploadId,
+      deviceId: dev.id,
+      fileName: meta.fileName,
+      totalSize: Number(meta.totalSize || 0),
+      totalChunks,
+      receivedChunks,
+      missingChunks,
+      receivedBytes,
+      status: meta.status || 'uploading'
+    };
+  });
+
+  server.get('/api/devices/:id/files/transfer-status/:uploadId', async (request: any, reply: any) => {
+    const { id, uploadId } = request.params as { id: string; uploadId: string };
+    const dev = authorizeDeviceRequest(request, reply, id);
+    if (!dev) return reply;
+    const safeUploadId = validateSafeUploadId(uploadId);
+    if (!safeUploadId) {
+      return reply.code(400).send({ error: 'Invalid uploadId' });
+    }
+
+    const tracked = chunkTransferStatusMap.get(safeUploadId);
+    if (tracked) {
+      if (
+        tracked.deviceId !== dev.id ||
+        (tracked.userId && tracked.userId !== request.auth?.user?.id && !isSuperAdminRole(request.auth?.user?.role))
+      ) {
+        return reply.code(403).send({ error: 'Forbidden' });
+      }
+      return { success: true, ...tracked };
+    }
+
+    const dir = await getExistingChunkStagingDirAsync(safeUploadId);
+    if (!dir) {
+      return reply.code(404).send({ error: 'Transfer status not found or expired.' });
+    }
+    const meta = JSON.parse(await fs.promises.readFile(path.join(dir, 'meta.json'), 'utf8'));
+    if (meta.deviceId !== dev.id || (meta.userId && meta.userId !== request.auth?.user?.id && !isSuperAdminRole(request.auth?.user?.role))) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    return {
+      success: true,
+      uploadId: safeUploadId,
+      deviceId: dev.id,
+      fileName: meta.fileName,
+      stage: meta.status || 'uploading',
+      bytesTransferred: Number(meta.bytesTransferred || 0),
+      totalBytes: Number(meta.totalSize || 0),
+      percent: Number(meta.percent || 0),
+      remotePath: meta.remotePath,
+      error: meta.error,
+      updatedAt: Number(meta.updatedAt || meta.createdAt || Date.now())
+    };
   });
 
   server.post('/api/devices/:id/files/chunked-upload/chunk', async (request: any, reply: any) => {
@@ -425,21 +588,34 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!dev) return reply;
     const query = (request.query || {}) as { uploadId?: string; index?: string };
     const body = request.body as any;
-    const uploadId = String(query.uploadId || body?.uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
-    const index = parseInt(String(query.index ?? body?.index ?? '0'), 10);
-    if (!uploadId || Number.isNaN(index) || index < 0 || index > 500) {
+    const rawUploadId = String(query.uploadId || body?.uploadId || '').trim();
+    const safeUploadId = validateSafeUploadId(rawUploadId);
+    if (!safeUploadId) {
       return reply.code(400).send({ error: 'File upload session is invalid. Please retry the upload.' });
     }
-    const dir = getChunkStagingDir(uploadId);
+    const dir = await getExistingChunkStagingDirAsync(safeUploadId);
+    if (!dir) return reply.code(404).send({ error: 'File upload session expired or missing. Please retry.' });
     const metaPath = path.join(dir, 'meta.json');
-    if (!fs.existsSync(metaPath)) return reply.code(404).send({ error: 'File upload session expired or missing. Please retry.' });
-    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    const meta = JSON.parse(await fs.promises.readFile(metaPath, 'utf8'));
     if (meta.deviceId !== dev.id || (meta.userId && meta.userId !== request.auth?.user?.id && !isSuperAdminRole(request.auth?.user?.role))) {
       return reply.code(403).send({ error: 'Forbidden' });
     }
-    if (Date.now() - Number(meta.createdAt || 0) > 3600_000) {
-      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+    if (Date.now() - Number(meta.createdAt || 0) > CHUNK_STAGING_TTL_MS) {
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
       return reply.code(410).send({ error: 'File upload session expired. Please retry.' });
+    }
+    const totalChunks = Number(meta.totalChunks || 1);
+    const rawIndex = query.index !== undefined ? query.index : body?.index;
+    const index =
+      rawIndex === undefined
+        ? 0
+        : typeof rawIndex === 'number'
+          ? rawIndex
+          : typeof rawIndex === 'string' && /^\d+$/.test(rawIndex.trim())
+            ? Number(rawIndex.trim())
+            : NaN;
+    if (!Number.isInteger(index) || index < 0 || index >= totalChunks) {
+      return reply.code(400).send({ error: 'Uploaded chunk index is out of range.' });
     }
     const chunkBuf = Buffer.isBuffer(body)
       ? body
@@ -447,8 +623,36 @@ export async function registerV3Routes(server: FastifyInstance) {
         ? Buffer.from(String(body.chunkBase64), 'base64')
         : null;
     if (!chunkBuf || chunkBuf.length === 0) return reply.code(400).send({ error: 'Uploaded file chunk was empty.' });
-    fs.writeFileSync(path.join(dir, `chunk-${index}.bin`), chunkBuf);
-    return { success: true, index, receivedBytes: chunkBuf.length };
+    if (chunkBuf.length > MAX_CHUNK_PART_BYTES) {
+      return reply.code(400).send({ error: 'Uploaded file chunk exceeds 10 MiB maximum.' });
+    }
+    let cumulativeBytes = chunkBuf.length;
+    const currentChunkName = `chunk-${index}.bin`;
+    const entries = await fs.promises.readdir(dir);
+    for (const entry of entries) {
+      if (entry === currentChunkName || !/^chunk-\d+\.bin$/.test(entry)) continue;
+      try {
+        const st = await fs.promises.stat(path.join(dir, entry));
+        cumulativeBytes += st.size;
+      } catch {}
+    }
+    if (cumulativeBytes > MAX_CHUNK_TOTAL_BYTES) {
+      return reply.code(400).send({ error: 'Cumulative uploaded size exceeds 2 GiB maximum.' });
+    }
+    await writeFileAtomic(path.join(dir, currentChunkName), chunkBuf);
+    const totalBytesEst = Number(meta.totalSize || cumulativeBytes);
+    updateChunkTransferStatus({
+      uploadId: safeUploadId,
+      deviceId: dev.id,
+      userId: meta.userId ?? null,
+      fileName: meta.fileName,
+      stage: 'uploading',
+      bytesTransferred: cumulativeBytes,
+      totalBytes: totalBytesEst,
+      percent: totalBytesEst > 0 ? Math.min(99, Math.round((cumulativeBytes / totalBytesEst) * 100)) : 0,
+      updatedAt: Date.now()
+    });
+    return { success: true, index, receivedBytes: chunkBuf.length, cumulativeBytes };
   });
 
   server.post('/api/devices/:id/files/chunked-upload/finalize', async (request: any, reply: any) => {
@@ -456,39 +660,226 @@ export async function registerV3Routes(server: FastifyInstance) {
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
     const body = (request.body || {}) as { uploadId?: string };
-    const uploadId = String(body.uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
-    if (!uploadId) return reply.code(400).send({ error: 'File upload session expired or invalid. Please retry the upload.' });
-    const dir = getChunkStagingDir(uploadId);
+    const safeUploadId = validateSafeUploadId(String(body.uploadId || ''));
+    if (!safeUploadId) {
+      return reply.code(400).send({ error: 'File upload session expired or invalid. Please retry the upload.' });
+    }
+    const dir = await getExistingChunkStagingDirAsync(safeUploadId);
+    if (!dir) return reply.code(404).send({ error: 'File upload session expired or missing. Please retry.' });
     const metaPath = path.join(dir, 'meta.json');
-    if (!fs.existsSync(metaPath)) return reply.code(404).send({ error: 'File upload session expired or missing. Please retry.' });
 
-    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    const meta = JSON.parse(await fs.promises.readFile(metaPath, 'utf8'));
     if (meta.deviceId !== dev.id || (meta.userId && meta.userId !== request.auth?.user?.id && !isSuperAdminRole(request.auth?.user?.role))) {
       return reply.code(403).send({ error: 'Forbidden' });
     }
-    const parts: Buffer[] = [];
-    for (let i = 0; i < Number(meta.totalChunks || 1); i++) {
-      const p = path.join(dir, `chunk-${i}.bin`);
-      if (!fs.existsSync(p)) {
-        fs.rmSync(dir, { recursive: true, force: true });
-        return reply.code(400).send({ error: 'File upload was incomplete. Please retry the upload.' });
-      }
-      parts.push(fs.readFileSync(p));
-    }
-    const combined = Buffer.concat(parts);
-    fs.rmSync(dir, { recursive: true, force: true });
-
-    if (meta.expectedSha256) {
-      const actualSha = crypto.createHash('sha256').update(combined).digest('hex');
-      if (actualSha !== meta.expectedSha256) {
-        return reply.code(400).send({ error: 'Uploaded file failed integrity verification. Please try again.' });
-      }
+    if (Date.now() - Number(meta.createdAt || 0) > CHUNK_STAGING_TTL_MS) {
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+      return reply.code(410).send({ error: 'File upload session expired. Please retry.' });
     }
 
-    const pushRes = await pushFileBufferToDevice(dev, meta.directory, meta.fileName, combined);
+    const totalChunks = Number(meta.totalChunks || 1);
+    const assembledPath = path.join(dir, 'assembled.bin');
+    const assembledTmpPath = `${assembledPath}.tmp-${crypto.randomUUID().slice(0, 8)}`;
+
+    updateChunkTransferStatus({
+      uploadId: safeUploadId,
+      deviceId: dev.id,
+      userId: meta.userId ?? null,
+      fileName: meta.fileName,
+      stage: 'assembling',
+      bytesTransferred: 0,
+      totalBytes: Number(meta.totalSize || 0),
+      percent: 0,
+      updatedAt: Date.now()
+    });
+
+    let cumulativeBytes = 0;
+    const shaHash = crypto.createHash('sha256');
+    let assembledReady = false;
+    try {
+      const existingAssembledStat = await fs.promises.stat(assembledPath).catch(() => null);
+      if (existingAssembledStat && existingAssembledStat.isFile()) {
+        // Retry of a previously assembled upload: verify digest and size by streaming
+        cumulativeBytes = existingAssembledStat.size;
+        await new Promise<void>((resolve, reject) => {
+          const rs = fs.createReadStream(assembledPath);
+          rs.on('data', (chunk) => shaHash.update(chunk));
+          rs.on('end', resolve);
+          rs.on('error', reject);
+        });
+        assembledReady = true;
+      }
+    } catch {
+      assembledReady = false;
+    }
+
+    if (!assembledReady) {
+      const outStream = fs.createWriteStream(assembledTmpPath, { mode: 0o600 });
+      let streamWriteError: Error | null = null;
+      const onOutError = (err: Error) => {
+        streamWriteError = err;
+      };
+      outStream.on('error', onOutError);
+      try {
+        for (let i = 0; i < totalChunks; i++) {
+          if (streamWriteError) throw streamWriteError;
+          const partPath = path.join(dir, `chunk-${i}.bin`);
+          let st: fs.Stats;
+          try {
+            st = await fs.promises.stat(partPath);
+          } catch {
+            outStream.destroy();
+            await fs.promises.unlink(assembledTmpPath).catch(() => {});
+            return reply.code(400).send({ error: `File upload was incomplete (missing chunk ${i}). Resume or retry the upload.` });
+          }
+          cumulativeBytes += st.size;
+          if (cumulativeBytes > MAX_CHUNK_TOTAL_BYTES) {
+            outStream.destroy();
+            await fs.promises.unlink(assembledTmpPath).catch(() => {});
+            await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+            return reply.code(400).send({ error: 'Uploaded file exceeds 2 GiB maximum limit.' });
+          }
+          await new Promise<void>((resolve, reject) => {
+            if (streamWriteError) {
+              reject(streamWriteError);
+              return;
+            }
+            const rs = fs.createReadStream(partPath);
+            const cleanup = () => {
+              outStream.off('error', onChunkOutError);
+            };
+            const onChunkOutError = (err: Error) => {
+              cleanup();
+              rs.destroy();
+              reject(err);
+            };
+            outStream.once('error', onChunkOutError);
+            rs.on('data', (chunk) => shaHash.update(chunk));
+            rs.on('error', (err) => {
+              cleanup();
+              reject(err);
+            });
+            rs.on('end', () => {
+              cleanup();
+              resolve();
+            });
+            rs.pipe(outStream, { end: false });
+          });
+        }
+        await new Promise<void>((resolve, reject) => {
+          if (streamWriteError) {
+            reject(streamWriteError);
+            return;
+          }
+          outStream.once('error', reject);
+          outStream.once('finish', resolve);
+          outStream.end();
+        });
+        outStream.off('error', onOutError);
+        await fs.promises.rename(assembledTmpPath, assembledPath);
+      } catch (err: any) {
+        outStream.off('error', onOutError);
+        outStream.destroy();
+        await fs.promises.unlink(assembledTmpPath).catch(() => {});
+        return reply.code(500).send({ error: err?.message || 'Failed assembling uploaded file chunks.' });
+      }
+    }
+
+    const actualSha = shaHash.digest('hex');
+    if (meta.expectedSha256 && actualSha !== meta.expectedSha256) {
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+      updateChunkTransferStatus({
+        uploadId: safeUploadId,
+        deviceId: dev.id,
+        userId: meta.userId ?? null,
+        fileName: meta.fileName,
+        stage: 'failed',
+        bytesTransferred: 0,
+        totalBytes: cumulativeBytes,
+        percent: 0,
+        error: 'SHA-256 integrity verification failed',
+        updatedAt: Date.now()
+      });
+      return reply.code(400).send({ error: 'Uploaded file failed integrity verification. Please try again.' });
+    }
+
+    updateChunkTransferStatus({
+      uploadId: safeUploadId,
+      deviceId: dev.id,
+      userId: meta.userId ?? null,
+      fileName: meta.fileName,
+      stage: 'pushing',
+      bytesTransferred: 0,
+      totalBytes: cumulativeBytes,
+      percent: 0,
+      updatedAt: Date.now()
+    });
+    await writeFileAtomic(
+      metaPath,
+      JSON.stringify({ ...meta, status: 'pushing', totalSize: cumulativeBytes, sha256: actualSha, updatedAt: Date.now() })
+    ).catch(() => {});
+
+    const ac = new AbortController();
+    request.raw?.once?.('close', () => ac.abort());
+    const pushRes = await streamUploadToDevice(
+      dev,
+      meta.directory,
+      meta.fileName,
+      assembledPath,
+      cumulativeBytes,
+      actualSha,
+      (bytesSent: number, totalBytes: number) => {
+        const denom = totalBytes || cumulativeBytes || 1;
+        updateChunkTransferStatus({
+          uploadId: safeUploadId,
+          deviceId: dev.id,
+          userId: meta.userId ?? null,
+          fileName: meta.fileName,
+          stage: 'pushing',
+          bytesTransferred: bytesSent,
+          totalBytes: totalBytes || cumulativeBytes,
+          percent: Math.min(99, Math.round((bytesSent / denom) * 100)),
+          updatedAt: Date.now()
+        });
+      },
+      ac.signal
+    );
+
     if (!pushRes.success) {
-      return reply.code(502).send({ error: pushRes.error || 'Endpoint rejected uploaded file' });
+      // Keep staging dir intact so caller can retry delivery without re-uploading chunks
+      updateChunkTransferStatus({
+        uploadId: safeUploadId,
+        deviceId: dev.id,
+        userId: meta.userId ?? null,
+        fileName: meta.fileName,
+        stage: 'failed',
+        bytesTransferred: 0,
+        totalBytes: cumulativeBytes,
+        percent: 0,
+        error: pushRes.error || 'Endpoint rejected uploaded file',
+        updatedAt: Date.now()
+      });
+      await writeFileAtomic(
+        metaPath,
+        JSON.stringify({ ...meta, status: 'failed', error: pushRes.error || 'Endpoint rejected uploaded file', updatedAt: Date.now() })
+      ).catch(() => {});
+      return reply.code(502).send({ error: pushRes.error || 'Endpoint rejected uploaded file', uploadId: safeUploadId });
     }
+
+    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+    updateChunkTransferStatus({
+      uploadId: safeUploadId,
+      deviceId: dev.id,
+      userId: meta.userId ?? null,
+      fileName: meta.fileName,
+      stage: 'completed',
+      bytesTransferred: cumulativeBytes,
+      totalBytes: cumulativeBytes,
+      percent: 100,
+      remotePath: pushRes.remotePath,
+      updatedAt: Date.now()
+    });
+
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'Remote File Chunked Upload', ?)
@@ -496,9 +887,15 @@ export async function registerV3Routes(server: FastifyInstance) {
       `aud-${crypto.randomUUID()}`,
       getActorUsername(request),
       dev.id,
-      `Uploaded '${meta.fileName}' (${combined.length} bytes) to ${pushRes.remotePath}`
+      `Uploaded '${meta.fileName}' (${cumulativeBytes} bytes) to ${pushRes.remotePath}`
     );
-    return { success: true, remotePath: pushRes.remotePath, bytes: combined.length };
+    return {
+      success: true,
+      uploadId: safeUploadId,
+      remotePath: pushRes.remotePath,
+      bytes: cumulativeBytes,
+      sha256: actualSha
+    };
   });
 
   server.get('/api/devices/:id/files/chunked-download', async (request: any, reply: any) => {
@@ -508,14 +905,73 @@ export async function registerV3Routes(server: FastifyInstance) {
     const filePath = String((request.query as any)?.path || '').trim();
     if (!filePath) return reply.code(400).send({ error: 'path query parameter required' });
 
-    const pull = await pullFileBufferFromDevice(dev, filePath);
-    if (!pull.buffer) {
-      return reply.code(502).send({ error: pull.error || 'Failed retrieving file from endpoint' });
-    }
     const cleanName = path.basename(filePath).replace(/[\r\n"\\<>|?*:\0]/g, '_') || 'download.bin';
+    const ac = new AbortController();
+    request.raw?.once?.('close', () => ac.abort());
+
+    const rawRange = typeof request.headers?.range === 'string' ? request.headers.range.trim() : '';
+    let rangeSpec: { start: number; end?: number } | undefined;
+    let knownTotalSize: number | undefined;
+
+    if (rawRange) {
+      const rangeMatch = /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
+      if (!rangeMatch || (rangeMatch[1] === '' && rangeMatch[2] === '')) {
+        return reply.code(416).send({ error: 'Requested Range Not Satisfiable' });
+      }
+      if (rangeMatch[1] === '' && rangeMatch[2] !== '') {
+        const suffixLen = Number.parseInt(rangeMatch[2], 10);
+        if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+          return reply.code(416).send({ error: 'Requested Range Not Satisfiable' });
+        }
+        const probe = await streamDownloadFromDevice(dev, filePath, { offset: 0, length: 0 }, ac.signal);
+        probe.stream?.destroy();
+        if (probe.error) {
+          return reply.code(502).send({ error: probe.error });
+        }
+        knownTotalSize = Number(probe.totalSize ?? probe.size ?? 0);
+        if (knownTotalSize <= 0) {
+          reply.header('Content-Range', `bytes */${knownTotalSize}`);
+          return reply.code(416).send({ error: 'Requested Range Not Satisfiable' });
+        }
+        rangeSpec = { start: Math.max(0, knownTotalSize - suffixLen), end: knownTotalSize - 1 };
+      } else {
+        const start = Number.parseInt(rangeMatch[1], 10);
+        const end = rangeMatch[2] !== '' ? Number.parseInt(rangeMatch[2], 10) : undefined;
+        if (!Number.isFinite(start) || start < 0 || (end !== undefined && (!Number.isFinite(end) || end < start))) {
+          return reply.code(416).send({ error: 'Requested Range Not Satisfiable' });
+        }
+        rangeSpec = { start, ...(end !== undefined ? { end } : {}) };
+      }
+    }
+
+    const pulled = await streamDownloadFromDevice(dev, filePath, rangeSpec, ac.signal);
+    if (!pulled.stream || pulled.error) {
+      return reply.code(502).send({ error: pulled.error || 'Failed retrieving file from endpoint' });
+    }
+    const stream = pulled.stream;
+    const totalSize = Number(pulled.totalSize ?? knownTotalSize ?? pulled.size ?? 0);
+    const sliceLen = Number(pulled.size ?? 0);
+
+    reply.header('Accept-Ranges', 'bytes');
+    reply.header('Cache-Control', 'no-transform');
     reply.header('Content-Type', 'application/octet-stream');
-    reply.header('Content-Disposition', `attachment; filename="${cleanName}"; filename*=UTF-8''${encodeURIComponent(cleanName)}`);
-    return reply.send(pull.buffer);
+    reply.header('Content-Disposition', buildSafeContentDisposition(pulled.filename || cleanName));
+
+    if (rangeSpec) {
+      if (totalSize <= 0 || rangeSpec.start >= totalSize || sliceLen <= 0) {
+        stream.destroy();
+        reply.header('Content-Range', `bytes */${totalSize}`);
+        return reply.code(416).send({ error: 'Requested Range Not Satisfiable' });
+      }
+      const actualEnd = Math.min(totalSize - 1, rangeSpec.start + sliceLen - 1);
+      reply.code(206);
+      reply.header('Content-Range', `bytes ${rangeSpec.start}-${actualEnd}/${totalSize}`);
+      reply.header('Content-Length', sliceLen);
+      return reply.send(stream);
+    }
+
+    reply.header('Content-Length', sliceLen);
+    return reply.send(stream);
   });
 
   server.get('/api/devices/:id/files/permissions', async (request: any, reply: any) => {
@@ -552,7 +1008,9 @@ export async function registerV3Routes(server: FastifyInstance) {
     const { id } = request.params as { id: string };
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
-    return await getDeviceProcessTree(dev);
+    const items = await getDeviceProcessTree(dev);
+    setBackgroundToolHeaders(reply, dev, !Array.isArray(items) || items.length === 0);
+    return items;
   });
 
   server.post('/api/devices/:id/processes/:pid/kill-tree', async (request: any, reply: any) => {
@@ -670,11 +1128,11 @@ export async function registerV3Routes(server: FastifyInstance) {
     const { id, name } = request.params as { id: string; name: string };
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
-    const res = await deleteDeviceScheduledTask(dev, decodeURIComponent(name));
+    const res = await deleteDeviceScheduledTask(dev, name);
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'Scheduled Task Deleted', ?)
-    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Deleted scheduled task '${decodeURIComponent(name)}'`);
+    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Deleted scheduled task '${name}'`);
     return res;
   });
 
@@ -682,7 +1140,9 @@ export async function registerV3Routes(server: FastifyInstance) {
     const { id } = request.params as { id: string };
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
-    return await getDeviceStartupItems(dev);
+    const items = await getDeviceStartupItems(dev);
+    setBackgroundToolHeaders(reply, dev, !Array.isArray(items) || items.length === 0);
+    return items;
   });
 
   server.post('/api/devices/:id/startup-items', async (request: any, reply: any) => {
@@ -895,6 +1355,23 @@ export async function registerV3Routes(server: FastifyInstance) {
     }
     const eff = resolveEffectiveDevicePolicy(dev.id);
     const body = (request.body || {}) as Record<string, any>;
+    if (body.openUrlTarget !== undefined) {
+      const rawOpenUrl = String(body.openUrlTarget || '').trim();
+      if (rawOpenUrl) {
+        let validUrl = false;
+        if (/^https?:\/\//i.test(rawOpenUrl) && !/[\r\n\0]/.test(rawOpenUrl)) {
+          try {
+            const parsedOpenUrl = new URL(rawOpenUrl);
+            validUrl = parsedOpenUrl.protocol === 'http:' || parsedOpenUrl.protocol === 'https:';
+          } catch {
+            validUrl = false;
+          }
+        }
+        if (!validUrl) {
+          return reply.code(400).send({ error: 'openUrlTarget must start with http:// or https://.' });
+        }
+      }
+    }
     const cfg = parsePolicyBannerConfig(
       JSON.stringify({
         ...eff.bannerConfig,
@@ -913,6 +1390,21 @@ export async function registerV3Routes(server: FastifyInstance) {
         countdownSec: body.countdownSec ?? eff.bannerConfig.countdownSec
       })
     );
+    const trimmedOpenTarget = String(cfg.openUrlTarget || '').trim();
+    if (trimmedOpenTarget) {
+      let safeOpenTarget = '';
+      if (/^https?:\/\//i.test(trimmedOpenTarget) && !/[\r\n\0]/.test(trimmedOpenTarget)) {
+        try {
+          const parsedTarget = new URL(trimmedOpenTarget);
+          if (parsedTarget.protocol === 'http:' || parsedTarget.protocol === 'https:') {
+            safeOpenTarget = trimmedOpenTarget;
+          }
+        } catch {}
+      }
+      cfg.openUrlTarget = safeOpenTarget;
+    } else {
+      cfg.openUrlTarget = '';
+    }
     const bannerType = body.bannerType === 'reboot_prompt' ? 'reboot_prompt' : 'show_notice';
     const noticeId = `ntc-${crypto.randomUUID().slice(0, 10)}`;
     const taskId = `task-notice-${crypto.randomUUID()}`;
@@ -966,15 +1458,21 @@ export async function registerV3Routes(server: FastifyInstance) {
   });
 
   server.post('/api/agent/banner-ack', async (request: any, reply: any) => {
-    const dev = authenticateAgentRequest(request);
-    if (!dev) return reply.code(401).send({ error: 'Unauthorized agent token' });
+    const rate = checkRateLimit(`agent-banner-ack:${request.ip}`, 60, 60_000);
+    if (!rate.allowed) {
+      return reply.code(429).send({ error: 'Too many banner ack requests', retryAfterSec: rate.retryAfterSec });
+    }
     const body = (request.body || {}) as {
+      deviceId?: string;
       noticeId?: string;
       bannerType?: string;
       action?: string;
       snoozeMinutes?: number;
       acknowledgedBy?: string;
     };
+    const agentAuth = authenticateAgentRequest(request, { deviceIdHint: body.deviceId, allowTombstone: false });
+    const dev = agentAuth.valid ? agentAuth.device : null;
+    if (!dev) return reply.code(401).send({ error: 'Unauthorized agent token' });
     const noticeId = String(body.noticeId || 'manual-banner').slice(0, 64);
     const bannerType = String(body.bannerType || 'notice').slice(0, 32);
     const action = String(body.action || 'acknowledge').slice(0, 32);
@@ -1014,14 +1512,20 @@ export async function registerV3Routes(server: FastifyInstance) {
 
   // FileVault Personal Recovery Key (PRK) Escrow (macOS native agent / helper)
   server.post('/api/agent/filevault-escrow', async (request: any, reply: any) => {
-    const dev = authenticateAgentRequest(request);
-    if (!dev) return reply.code(401).send({ error: 'Unauthorized agent token' });
+    const rate = checkRateLimit(`agent-fv-escrow:${request.ip}`, 30, 60_000);
+    if (!rate.allowed) {
+      return reply.code(429).send({ error: 'Too many FileVault escrow requests', retryAfterSec: rate.retryAfterSec });
+    }
     const body = (request.body || {}) as {
+      deviceId?: string;
       personalRecoveryKey?: string;
       prk?: string;
       recoveryKey?: string;
       status?: string;
     };
+    const agentAuth = authenticateAgentRequest(request, { deviceIdHint: body.deviceId, allowTombstone: false });
+    const dev = agentAuth.valid ? agentAuth.device : null;
+    if (!dev) return reply.code(401).send({ error: 'Unauthorized agent token' });
     const prk = String(body.personalRecoveryKey || body.prk || body.recoveryKey || '').trim();
     const statusText = String(body.status || (prk ? 'FileVault Encrypted (PRK Escrowed)' : 'FileVault Active')).slice(0, 120);
 
@@ -1102,8 +1606,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     const { id } = request.params as { id: string };
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
-    const isScopedKeyOk = !request.auth?.isApiKey || (Array.isArray(request.auth?.apiKeyScopes) && request.auth.apiKeyScopes.includes('laps:reveal'));
-    if (!isScopedKeyOk || (!hasUserPermission(request.auth?.user, 'laps:reveal') && !isSuperAdminRole(request.auth?.user?.role))) {
+    if (!hasUserPermission(request.auth?.user, 'laps:reveal') && !isSuperAdminRole(request.auth?.user?.role)) {
       return reply.code(403).send({ error: 'Insufficient permission to reveal vaulted OS keys' });
     }
     if (!enforceDeviceMfa(request, reply, dev.id)) return reply;
@@ -1186,9 +1689,19 @@ export async function registerV3Routes(server: FastifyInstance) {
       .prepare("SELECT LOWER(COALESCE(NULLIF(kb_or_pkg_id, ''), kb_id)) as pkg, LOWER(COALESCE(title, '')) as title, LOWER(COALESCE(platform, 'all')) as platform, tenant_id FROM kb_blacklist")
       .all() as Array<{ pkg: string; title: string; platform: string; tenant_id: string | null }>;
 
-    const devs = body.deviceId
-      ? ([db.prepare("SELECT * FROM devices WHERE id = ? AND status = 'online'").get(body.deviceId)].filter(Boolean) as any[])
-      : (db.prepare("SELECT * FROM devices WHERE status = 'online' AND COALESCE(lifecycle_state, 'active') = 'active' LIMIT 25").all() as any[]);
+    const allowedTenants = getAllowedTenantIds(user);
+    let devs: any[] = [];
+    if (body.deviceId) {
+      devs = [db.prepare("SELECT * FROM devices WHERE id = ? AND status = 'online'").get(body.deviceId)].filter(Boolean) as any[];
+    } else if (allowedTenants === null) {
+      devs = db.prepare("SELECT * FROM devices WHERE status = 'online' AND COALESCE(lifecycle_state, 'active') = 'active' LIMIT 25").all() as any[];
+    } else if (allowedTenants.length > 0) {
+      devs = db
+        .prepare(
+          `SELECT * FROM devices WHERE status = 'online' AND COALESCE(lifecycle_state, 'active') = 'active' AND tenant_id IN (${allowedTenants.map(() => '?').join(',')}) LIMIT 25`
+        )
+        .all(...allowedTenants) as any[];
+    }
     const results: Array<{ deviceId: string; hostname: string; ok: boolean; skippedCount: number; output: string }> = [];
     const matchedRuleTokens = new Set<string>();
 
@@ -1251,6 +1764,7 @@ Write-Output "Winget summary: upgraded=$upgraded skipped_blacklisted=$skipped"
           const blRegex = blArray.map((b) => b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
           cmd = `
 OUTDATED=$(brew outdated --quiet 2>/dev/null || true)
+printf '%s\\n' "$OUTDATED" | grep -Ei '^(${blRegex})$' | while IFS= read -r sk; do [ -n "$sk" ] && echo "SKIP_BLACKLIST: $sk"; done || true
 ALLOWED=$(printf '%s\\n' "$OUTDATED" | grep -Eiv '^(${blRegex})$' || true)
 if [ -n "$ALLOWED" ]; then
   echo "$ALLOWED" | xargs brew upgrade
@@ -1268,7 +1782,9 @@ fi
           cmd = `
 if command -v apt-get >/dev/null 2>&1; then
   DEBIAN_FRONTEND=noninteractive apt-get update -qq
-  PKGS=$(apt list --upgradable 2>/dev/null | awk -F/ 'NR>1 && $1!="" {print $1}' | grep -Eiv '(${blRegex})' | tr '\\n' ' ')
+  UPG_LIST=$(apt list --upgradable 2>/dev/null | awk -F/ 'NR>1 && $1!="" {print $1}' || true)
+  printf '%s\\n' "$UPG_LIST" | grep -Ei '(${blRegex})' | while IFS= read -r sk; do [ -n "$sk" ] && echo "SKIP_BLACKLIST: $sk"; done || true
+  PKGS=$(printf '%s\\n' "$UPG_LIST" | grep -Eiv '(${blRegex})' | tr '\\n' ' ')
   if [ -n "$PKGS" ]; then
     DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y -qq $PKGS
   else
@@ -1282,12 +1798,23 @@ fi
       }
 
       const exec = await executeOnDevice(d.id, cmd, { runAs: 'system', timeoutMs: 45000 });
+      const outStr = String(exec.output || '');
+      let actualSkippedCount = outStr
+        .split(/\r?\n/)
+        .filter((line) => line.trim().startsWith('SKIP_BLACKLIST:'))
+        .length;
+      if (actualSkippedCount === 0) {
+        const summaryMatch = outStr.match(/skipped_blacklisted=(\d+)/i);
+        if (summaryMatch) {
+          actualSkippedCount = Number(summaryMatch[1]) || 0;
+        }
+      }
       results.push({
         deviceId: d.id,
         hostname: d.hostname,
         ok: Boolean(exec.live && exec.exitCode === 0),
-        skippedCount: blArray.length,
-        output: exec.output.slice(0, 600)
+        skippedCount: actualSkippedCount,
+        output: outStr.slice(0, 600)
       });
     }
 
@@ -1359,8 +1886,20 @@ fi
 
   server.get('/api/reports/qbr/schedules', async (request: any) => {
     const allowedTenants = getAllowedTenantIds(request.auth?.user);
-    const rows = db.prepare('SELECT * FROM qbr_schedules ORDER BY created_at DESC').all() as any[];
-    return rows.filter((r) => allowedTenants === null || !r.tenant_id || r.tenant_id === 'all' || allowedTenants.includes(r.tenant_id));
+    const rows = db
+      .prepare(`
+        SELECT q.*, COALESCE(t.name, CASE WHEN q.tenant_id = 'all' THEN 'All Clients' ELSE q.tenant_id END) as tenant_name
+        FROM qbr_schedules q
+        LEFT JOIN tenants t ON q.tenant_id = t.id
+        ORDER BY q.created_at DESC
+      `)
+      .all() as any[];
+    return rows.filter((r) => {
+      if (!r.tenant_id || r.tenant_id === 'all') {
+        return allowedTenants === null;
+      }
+      return allowedTenants === null || allowedTenants.includes(r.tenant_id);
+    });
   });
 
   server.post('/api/reports/qbr/schedules', async (request: any, reply: any) => {
@@ -1403,6 +1942,13 @@ fi
   server.post('/api/reports/qbr/send-now', async (request: any, reply: any) => {
     const user = request.auth?.user;
     if (!isTechnicianOrAbove(user?.role)) return reply.code(403).send({ error: 'Technician role required' });
+    const rate = checkRateLimit(`qbr-send:${user?.id || request.ip}`, 10, 5 * 60_000);
+    if (!rate.allowed) {
+      return reply.code(429).send({
+        error: `Too many QBR email requests. Retry in ${rate.retryAfterSec}s.`,
+        retryAfterSec: rate.retryAfterSec
+      });
+    }
     const body = (request.body || {}) as { tenant_id?: string; recipients?: string };
     const allowedTenants = getAllowedTenantIds(user);
     const reqTenant = body.tenant_id || 'all';
@@ -1427,12 +1973,13 @@ fi
         severity: 'Info',
         attachments: [{ filename, content: buffer, contentType: 'application/pdf' }]
       });
-      return { success: sent.dispatched, error: sent.error };
+      return { success: sent.dispatched, sentCount: sent.dispatched ? 1 : 0, error: sent.error };
     }
     if (allowedTenants !== null) {
       return reply.code(403).send({ error: 'Super Admin permission required to flush all tenant schedules.' });
     }
-    return await dispatchScheduledQbrReportsIfDue();
+    const dispatchRes = await dispatchScheduledQbrReportsIfDue();
+    return { success: true, ...dispatchRes };
   });
 
   // Modular Endpoint Backups & Auto-Restic (gated by 'backups' module in api.ts)
@@ -1591,7 +2138,25 @@ fi
     const prov = getMigrationProvider(providerId);
     if (!prov) return reply.code(404).send({ error: `Unknown migration provider '${providerId}'` });
     const b = (request.body || {}) as { deviceIds?: string[]; vitrineServerUrl?: string };
-    return await prov.deployNative(Array.isArray(b.deviceIds) ? b.deviceIds : [], b.vitrineServerUrl);
+    let safeServerUrl: string | undefined;
+    if (b.vitrineServerUrl !== undefined && String(b.vitrineServerUrl).trim() !== '') {
+      const rawUrl = String(b.vitrineServerUrl).trim();
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        return reply.code(400).send({ error: 'vitrineServerUrl must be a valid http:// or https:// URL.' });
+      }
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || /[\r\n\0'"`$\\]/.test(rawUrl)) {
+        return reply.code(400).send({ error: 'vitrineServerUrl must use http:// or https:// without invalid characters.' });
+      }
+      const safety = await validateOutboundHostSafety(parsed.origin, { allowLoopback: false, allowPrivateLan: true });
+      if (!safety.safe) {
+        return reply.code(400).send({ error: safety.reason || 'vitrineServerUrl is not permitted by outbound security policy.' });
+      }
+      safeServerUrl = parsed.origin;
+    }
+    return await prov.deployNative(Array.isArray(b.deviceIds) ? b.deviceIds : [], safeServerUrl);
   });
 
   server.post('/api/migrations/:providerId/verify', async (request: any, reply: any) => {
@@ -1619,7 +2184,10 @@ fi
   // ============================================================================
   // Milestone 9: Opt-In Intel AMT / vPro Out-of-Band Endpoints (Module-Gated)
   // ============================================================================
-  server.get('/api/amt/status', async () => {
+  server.get('/api/amt/status', async (request: any, reply: any) => {
+    if (!isTechnicianOrAbove(request.auth?.user?.role)) {
+      return reply.code(403).send({ error: 'Technician role or higher required' });
+    }
     const s = (db
       .prepare('SELECT amt_mps_fqdn, amt_mps_port, amt_mps_tls_cert_pem, amt_mps_tls_key_encrypted, amt_randomize_mebx_passwords FROM settings WHERE id = 1')
       .get() || {}) as any;
@@ -1636,8 +2204,11 @@ fi
   });
 
   server.post('/api/amt/generate-cert', async (request: any, reply: any) => {
-    if (!isSuperAdminRole(request.auth?.user?.role)) {
+    if (!isSuperAdminRole(request.auth?.user?.role) || request.auth?.isApiKey || request.auth?.user?.is_api_key) {
       return reply.code(403).send({ error: 'Super Admin role required' });
+    }
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
     }
     const b = (request.body || {}) as { commonName?: string };
     const settings = (db.prepare('SELECT amt_mps_fqdn, custom_domain FROM settings WHERE id = 1').get() || {}) as any;
@@ -1693,24 +2264,24 @@ fi
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
     if (!isTechnicianOrAbove(request.auth?.user?.role)) return reply.code(403).send({ error: 'Technician role required' });
+    if (!requireStepUpMfaIfEnforced(request, reply, dev.id)) {
+      return reply;
+    }
 
     const s = (db.prepare('SELECT amt_randomize_mebx_passwords, amt_mps_fqdn, amt_mps_port FROM settings WHERE id = 1').get() || {}) as any;
     if (Number(s.amt_randomize_mebx_passwords || 0) !== 1) {
       return reply.code(400).send({ error: 'Enable per-device randomized Intel vPro passwords in Settings first.' });
     }
 
-    const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-    const lower = 'abcdefghijkmnopqrstuvwxyz';
-    const digits = '23456789';
-    const syms = '!@#$%^&*';
-    const pick = (pool: string) => pool[crypto.randomInt(0, pool.length)];
-    const all = upper + lower + digits + syms;
-    const rawPw = [pick(upper), pick(lower), pick(digits), pick(syms), ...Array.from({ length: 14 }, () => pick(all))]
-      .sort(() => crypto.randomInt(0, 3) - 1)
-      .join('');
-
-    const encPw = encryptVaultSecret(rawPw);
-    db.prepare('UPDATE devices SET amt_mebx_password_encrypted = ? WHERE id = ?').run(encPw, dev.id);
+    const body = (request.body || {}) as { force?: boolean };
+    if ((Boolean(dev.amt_provisioned) || Boolean(dev.amt_mebx_password_encrypted)) && !body.force) {
+      return reply.code(409).send({
+        success: false,
+        alreadyProvisioned: Boolean(dev.amt_provisioned),
+        hasMebxPassword: Boolean(dev.amt_mebx_password_encrypted),
+        error: 'Device already has an Intel vPro MEBx password or active AMT provisioning. Pass force: true to overwrite.'
+      });
+    }
 
     const isWin = String(dev.os_type || '').toLowerCase() === 'windows';
     const probeCmd = isWin
@@ -1721,9 +2292,35 @@ fi
       timeoutMs: 15_000
     });
     const hwVerified = Boolean(execRes.live && execRes.exitCode === 0 && execRes.output.includes('AMT_HW_OK:'));
-    if (hwVerified) {
-      db.prepare('UPDATE devices SET amt_provisioned = 1, intel_amt_enabled = 1 WHERE id = ?').run(dev.id);
+    if (!hwVerified) {
+      return reply.code(409).send({
+        success: false,
+        hardwareDetected: false,
+        provisioned: Boolean(dev.amt_provisioned),
+        hasMebxPassword: Boolean(dev.amt_mebx_password_encrypted),
+        error: 'Endpoint offline or Intel Management Engine interface not detected; existing MEBx password and provisioning state preserved.',
+        output: execRes.output || 'Endpoint offline or Intel vPro interface not detected.'
+      });
     }
+
+    const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const lower = 'abcdefghijkmnopqrstuvwxyz';
+    const digits = '23456789';
+    const syms = '!@#$%^&*';
+    const pick = (pool: string) => pool[crypto.randomInt(0, pool.length)];
+    const all = upper + lower + digits + syms;
+    const pwChars = [pick(upper), pick(lower), pick(digits), pick(syms), ...Array.from({ length: 14 }, () => pick(all))];
+    for (let i = pwChars.length - 1; i > 0; i--) {
+      const j = crypto.randomInt(0, i + 1);
+      [pwChars[i], pwChars[j]] = [pwChars[j], pwChars[i]];
+    }
+    const rawPw = pwChars.join('');
+
+    const encPw = encryptVaultSecret(rawPw);
+    db.prepare('UPDATE devices SET amt_mebx_password_encrypted = ?, amt_supported = 1, amt_provisioned = 0 WHERE id = ?').run(
+      encPw,
+      dev.id
+    );
 
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
@@ -1732,14 +2329,16 @@ fi
       `aud-${crypto.randomUUID()}`,
       getActorUsername(request),
       dev.id,
-      `Vaulted randomized Intel vPro password for ${dev.hostname} (hardwareVerified=${hwVerified})`
+      `Vaulted randomized Intel vPro MEBx password for ${dev.hostname} (status=vaulted_pending_mebx_sync, hardwareDetected=true)`
     );
     return {
-      success: hwVerified,
+      success: true,
+      status: 'vaulted_pending_mebx_sync',
       hasMebxPassword: true,
-      provisioned: hwVerified,
-      vaultedOnly: !hwVerified,
-      output: execRes.output || 'Endpoint offline or Intel vPro interface not detected.'
+      provisioned: false,
+      vaultedOnly: true,
+      hardwareDetected: true,
+      output: execRes.output
     };
   });
 
@@ -1747,8 +2346,7 @@ fi
     const { id } = request.params as { id: string };
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
-    const isScopedKeyOk = !request.auth?.isApiKey || (Array.isArray(request.auth?.apiKeyScopes) && request.auth.apiKeyScopes.includes('laps:reveal'));
-    if (!isScopedKeyOk || (!hasUserPermission(request.auth?.user, 'laps:reveal') && !isSuperAdminRole(request.auth?.user?.role))) {
+    if (!hasUserPermission(request.auth?.user, 'laps:reveal') && !isSuperAdminRole(request.auth?.user?.role)) {
       return reply.code(403).send({ error: 'Insufficient permission to reveal Intel vPro passwords' });
     }
     if (!enforceDeviceMfa(request, reply, dev.id)) return reply;
@@ -1813,15 +2411,21 @@ fi
   });
 
   server.post('/api/agent/consent-response', async (request: any, reply: any) => {
-    const dev = authenticateAgentRequest(request);
-    if (!dev) {
-      return reply.code(401).send({ error: 'Unauthorized agent token' });
+    const rate = checkRateLimit(`agent-consent-resp:${request.ip}`, 60, 60_000);
+    if (!rate.allowed) {
+      return reply.code(429).send({ error: 'Too many consent response requests', retryAfterSec: rate.retryAfterSec });
     }
     const b = (request.body || {}) as {
+      deviceId?: string;
       requestId?: string;
       decision?: string;
       autoReason?: string | null;
     };
+    const agentAuth = authenticateAgentRequest(request, { deviceIdHint: b.deviceId, allowTombstone: false });
+    const dev = agentAuth.valid ? agentAuth.device : null;
+    if (!dev) {
+      return reply.code(401).send({ error: 'Unauthorized agent token' });
+    }
     const requestId = String(b.requestId || '').trim();
     if (!requestId) {
       return reply.code(400).send({ error: 'requestId is required' });
@@ -1843,9 +2447,15 @@ fi
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
     if (!isTechnicianOrAbove(request.auth?.user?.role)) return reply.code(403).send({ error: 'Technician role required' });
-    const b = (request.body || {}) as { action?: AmtPowerAction };
+    const b = (request.body || {}) as { action?: string };
     const validActions = new Set<AmtPowerAction>(['power_on', 'hard_off', 'graceful_off', 'hard_reset', 'power_cycle', 'boot_bios', 'boot_sol']);
-    const action = b.action && validActions.has(b.action) ? b.action : 'power_on';
+    const rawAction = String(b.action || '').trim() as AmtPowerAction;
+    if (!validActions.has(rawAction)) {
+      return reply.code(400).send({
+        error: `Invalid Intel AMT power action '${b.action ?? ''}'. Allowed actions: ${Array.from(validActions).join(', ')}.`
+      });
+    }
+    const action = rawAction;
 
     const res = await dispatchAmtPowerAction(dev.id, action);
     db.prepare(`
@@ -1854,7 +2464,4 @@ fi
     `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `${action} on ${dev.hostname}: ${res.detail}`);
     return res;
   });
-
-  // Unused helper import safeguard for future extensions
-  void extractJsonBetweenMarkers;
 }

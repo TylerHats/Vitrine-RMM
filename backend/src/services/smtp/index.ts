@@ -1,8 +1,8 @@
 import nodemailer from 'nodemailer';
-import dns from 'dns';
 import net from 'net';
 import { db, APP_VERSION } from '../../db/index.js';
 import { decryptVaultSecret, validateOutboundHostSafety } from '../vault/index.js';
+import { parseUtcSqlTimestampMs } from '../../utils/time.js';
 
 export interface SmtpConfig {
   host: string;
@@ -147,15 +147,16 @@ function validateRecipientEmail(rawTo?: string | null): { valid: boolean; cleane
 
 function formatSafeSenderHeader(rawFrom: string | undefined, fallbackBrand: string): { valid: boolean; formatted?: string; error?: string } {
   const sanitized = sanitizeHeaderValue(rawFrom || 'alerts@vitrine.local');
+  const sanitizeDisplay = (raw: string) => raw.replace(/[\r\n\0<>"]/g, '').replace(/\\/g, '').trim();
 
   const angleMatch = sanitized.match(/^(.*?)<\s*([^<>"]+)\s*>$/);
   if (angleMatch) {
-    const rawDisplay = angleMatch[1].trim().replace(/^"+|"+$/g, '').replace(/[<>"]/g, '').trim();
+    const rawDisplay = sanitizeDisplay(angleMatch[1].trim().replace(/^"+|"+$/g, ''));
     const addr = angleMatch[2].trim();
     if (!SMTP_EMAIL_REGEX.test(addr)) {
       return { valid: false, error: 'Invalid sender email address in From header.' };
     }
-    const display = rawDisplay || `${fallbackBrand} Alerts`;
+    const display = rawDisplay || sanitizeDisplay(`${fallbackBrand} Alerts`) || 'Vitrine Alerts';
     return { valid: true, formatted: `"${display}" <${addr}>` };
   }
 
@@ -163,13 +164,15 @@ function formatSafeSenderHeader(rawFrom: string | undefined, fallbackBrand: stri
   if (!SMTP_EMAIL_REGEX.test(bareAddr)) {
     return { valid: false, error: 'Invalid sender email address format.' };
   }
-  return { valid: true, formatted: `"${fallbackBrand} Alerts" <${bareAddr}>` };
+  const safeFallbackDisplay = sanitizeDisplay(`${fallbackBrand} Alerts`) || 'Vitrine Alerts';
+  return { valid: true, formatted: `"${safeFallbackDisplay}" <${bareAddr}>` };
 }
 
 type SmtpTransporter = ReturnType<typeof nodemailer.createTransport>;
 
 async function createValidatedSmtpTransport(
-  config: SmtpConfig
+  config: SmtpConfig,
+  options?: { pool?: boolean }
 ): Promise<{ ok: true; transporter: SmtpTransporter } | { ok: false; error: string }> {
   const hostCheck = validateSmtpTargetHost(config.host);
   if (!hostCheck.valid) {
@@ -183,7 +186,7 @@ async function createValidatedSmtpTransport(
   const cleanHost = config.host.trim().replace(/^\[|\]$/g, '');
   const urlHost = net.isIPv6(cleanHost) ? `[${cleanHost}]` : cleanHost;
   const dnsSafety = await validateOutboundHostSafety(`http://${urlHost}:${port}`, {
-    allowLoopback: true,
+    allowLoopback: process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true',
     allowPrivateLan: true
   });
   if (!dnsSafety.safe) {
@@ -208,6 +211,7 @@ async function createValidatedSmtpTransport(
   const trimmedUser = (config.user || '').trim();
 
   const transportOpts: any = {
+    pool: Boolean(options?.pool),
     host: pinnedIp || cleanHost,
     port,
     secure: isImplicitTls,
@@ -255,40 +259,27 @@ export async function verifySmtpConnection(
   }
 }
 
-export async function sendAlertEmail(
-  config: SmtpConfig,
+async function dispatchMailOverTransport(
+  transporter: SmtpTransporter,
+  fromFormatted: string,
+  brandName: string,
   payload: EmailPayload
 ): Promise<{ success: boolean; messageId?: string; error?: string }> {
-  let transporter: SmtpTransporter | null = null;
   try {
     const recipientCheck = validateRecipientEmail(payload.to);
     if (!recipientCheck.valid || !recipientCheck.cleaned) {
       return { success: false, error: recipientCheck.error || 'Invalid recipient email address format.' };
     }
 
-    const built = await createValidatedSmtpTransport(config);
-    if (!built.ok) {
-      return { success: false, error: built.error };
-    }
-    transporter = built.transporter;
-
-    const settings = db.prepare('SELECT brand_name FROM settings WHERE id = 1').get() as any;
-    const brandName = sanitizeHeaderValue(settings?.brand_name || 'Vitrine RMM').replace(/"/g, '');
-    const fromParsed = formatSafeSenderHeader(config.from, brandName);
-    if (!fromParsed.valid || !fromParsed.formatted) {
-      return { success: false, error: fromParsed.error || 'Invalid SMTP From address.' };
-    }
-
     const cleanTo = recipientCheck.cleaned;
     const cleanSubject = sanitizeHeaderValue(payload.subject);
-
     const html = createGlassmorphicEmailHtml(brandName, payload);
     const plainText = `${cleanSubject}\n\n${payload.bodyContent}\n\n${
       payload.targetDevice ? `Target Endpoint: ${payload.targetDevice}\n` : ''
     }-- Sent by ${brandName}`;
 
     const info = await transporter.sendMail({
-      from: fromParsed.formatted,
+      from: fromFormatted,
       to: cleanTo,
       subject: cleanSubject,
       text: plainText,
@@ -302,6 +293,39 @@ export async function sendAlertEmail(
     });
 
     return { success: true, messageId: info.messageId };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'SMTP dispatch failed' };
+  }
+}
+
+export async function sendAlertEmail(
+  config: SmtpConfig,
+  payload: EmailPayload
+): Promise<{ success: boolean; messageId?: string; error?: string }> {
+  let transporter: SmtpTransporter | null = null;
+  try {
+    const recipientCheck = validateRecipientEmail(payload.to);
+    if (!recipientCheck.valid || !recipientCheck.cleaned) {
+      return { success: false, error: recipientCheck.error || 'Invalid recipient email address format.' };
+    }
+
+    const settings = db.prepare('SELECT brand_name FROM settings WHERE id = 1').get() as any;
+    const brandName = sanitizeHeaderValue(settings?.brand_name || 'Vitrine RMM').replace(/[\\"]/g, '');
+    const fromParsed = formatSafeSenderHeader(config.from, brandName);
+    if (!fromParsed.valid || !fromParsed.formatted) {
+      return { success: false, error: fromParsed.error || 'Invalid SMTP From address.' };
+    }
+
+    const built = await createValidatedSmtpTransport(config);
+    if (!built.ok) {
+      return { success: false, error: built.error };
+    }
+    transporter = built.transporter;
+
+    return await dispatchMailOverTransport(transporter, fromParsed.formatted, brandName, {
+      ...payload,
+      to: recipientCheck.cleaned
+    });
   } catch (err: any) {
     return { success: false, error: err?.message || 'SMTP dispatch failed' };
   } finally {
@@ -373,20 +397,40 @@ export async function sendAlertEmailUsingStoredSettings(payload: {
       tls: Boolean(settings.smtp_tls ?? 1)
     };
 
+    const brandName = sanitizeHeaderValue(settings?.brand_name || 'Vitrine RMM').replace(/[\\"]/g, '');
+    const fromParsed = formatSafeSenderHeader(smtpConfig.from, brandName);
+    if (!fromParsed.valid || !fromParsed.formatted) {
+      return { dispatched: false, error: fromParsed.error || 'Invalid SMTP From address.' };
+    }
+
+    const built = await createValidatedSmtpTransport(smtpConfig, { pool: targets.length > 1 });
+    if (!built.ok) {
+      return { dispatched: false, error: built.error };
+    }
+    const transporter = built.transporter;
+
     let sentCount = 0;
     let lastError: string | undefined;
-    for (const toAddr of targets) {
-      const res = await sendAlertEmail(smtpConfig, {
-        to: toAddr,
-        subject: payload.subject,
-        headline: payload.headline,
-        bodyContent: payload.bodyContent,
-        severity: payload.severity,
-        targetDevice: payload.targetDevice,
-        attachments: payload.attachments
-      });
-      if (res.success) sentCount++;
-      else lastError = res.error;
+    try {
+      for (const toAddr of targets) {
+        const res = await dispatchMailOverTransport(transporter, fromParsed.formatted, brandName, {
+          to: toAddr,
+          subject: payload.subject,
+          headline: payload.headline,
+          bodyContent: payload.bodyContent,
+          severity: payload.severity,
+          targetDevice: payload.targetDevice,
+          attachments: payload.attachments
+        });
+        if (res.success) sentCount++;
+        else lastError = res.error;
+      }
+    } finally {
+      try {
+        transporter.close();
+      } catch {
+        // Ignore cleanup errors
+      }
     }
     return { dispatched: sentCount > 0, sentCount, error: sentCount > 0 ? undefined : lastError };
   } catch (e: any) {
@@ -408,7 +452,7 @@ export async function sendHealthDigestSummaryIfDue(force = false): Promise<{
     const schedule = String(settings.digest_schedule || 'daily').toLowerCase();
     const minGapHours = schedule === 'weekly' ? 166 : 23;
     if (!force && settings.digest_last_sent_at) {
-      const lastMs = Date.parse(settings.digest_last_sent_at);
+      const lastMs = parseUtcSqlTimestampMs(settings.digest_last_sent_at);
       if (!Number.isNaN(lastMs) && Date.now() - lastMs < minGapHours * 3600_000) {
         return { sent: false, reason: 'Digest interval not elapsed yet' };
       }
@@ -430,7 +474,7 @@ export async function sendHealthDigestSummaryIfDue(force = false): Promise<{
     const pendingReboots = (db.prepare("SELECT COUNT(*) as c FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active' AND pending_reboot = 1").get() as any)?.c || 0;
     const openCritical = (db.prepare("SELECT COUNT(*) as c FROM alert_incidents WHERE status != 'resolved' AND LOWER(severity) = 'critical'").get() as any)?.c || 0;
     const openAlerts = (db.prepare("SELECT COUNT(*) as c FROM alert_incidents WHERE status != 'resolved'").get() as any)?.c || 0;
-    const failedBackups = (db.prepare("SELECT COUNT(*) as c FROM device_backup_jobs WHERE LOWER(status) LIKE '%fail%' AND started_at >= datetime('now', '-24 hours')").get() as any)?.c || 0;
+    const failedBackups = (db.prepare("SELECT COUNT(*) as c FROM device_backup_jobs WHERE LOWER(status) LIKE '%fail%' AND datetime(COALESCE(NULLIF(NULLIF(started_at, ''), '1970-01-01T00:00:00Z'), executed_at)) >= datetime('now', '-24 hours')").get() as any)?.c || 0;
 
     const summaryBody = [
       `Fleet Summary (${schedule.toUpperCase()} Digest):`,

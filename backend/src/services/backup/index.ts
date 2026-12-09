@@ -33,6 +33,115 @@ const ALLOWED_BRANDING_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '
 const gzipAsync = util.promisify(zlib.gzip);
 const gunzipAsync = util.promisify(zlib.gunzip);
 
+function isLoopbackIntegrationAllowed(): boolean {
+  return process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true';
+}
+
+function readConfiguredEnvMasterKeyForArchive(): string {
+  const keyFilePath = process.env.VITRINE_MASTER_KEY_FILE?.trim();
+  if (keyFilePath) {
+    try {
+      if (fs.existsSync(keyFilePath)) {
+        const fileVal = fs.readFileSync(keyFilePath, 'utf8').trim();
+        if (fileVal.length >= 16) return fileVal;
+      }
+    } catch {}
+  }
+  return (
+    (process.env.VITRINE_MASTER_KEY && process.env.VITRINE_MASTER_KEY.trim()) ||
+    (process.env.LAPS_MASTER_SECRET && process.env.LAPS_MASTER_SECRET.trim()) ||
+    ''
+  );
+}
+
+function deriveArchiveVaultKeys(vaultKeyJson: string): Buffer[] {
+  const keys: Buffer[] = [];
+  try {
+    const parsedVk = JSON.parse(vaultKeyJson);
+    const masterHex = parsedVk?.masterSecretHex || parsedVk?.masterKeyHex;
+    if (typeof masterHex !== 'string' || !/^[0-9a-fA-F]{64}$/.test(masterHex)) {
+      return keys;
+    }
+    if (typeof parsedVk?.kdfSaltHex === 'string' && /^[0-9a-fA-F]+$/.test(parsedVk.kdfSaltHex) && parsedVk.kdfSaltHex.length % 2 === 0) {
+      keys.push(crypto.scryptSync(masterHex, Buffer.from(parsedVk.kdfSaltHex, 'hex'), 32));
+    }
+    const envMaster = readConfiguredEnvMasterKeyForArchive();
+    if (envMaster.length >= 16) {
+      const detSalt = crypto.createHash('sha256').update('vitrine-rmm-env-master-key-salt-v2').digest().subarray(0, 16);
+      keys.push(crypto.scryptSync(envMaster, detSalt, 32));
+      if (typeof parsedVk?.kdfSaltHex === 'string' && /^[0-9a-fA-F]+$/.test(parsedVk.kdfSaltHex) && parsedVk.kdfSaltHex.length % 2 === 0) {
+        keys.push(crypto.scryptSync(envMaster, Buffer.from(parsedVk.kdfSaltHex, 'hex'), 32));
+      }
+    }
+    keys.push(Buffer.from(masterHex, 'hex'));
+  } catch {}
+  return keys;
+}
+
+function decryptVaultValueInMemory(stored: string, candidateKeys: Buffer[]): string | null {
+  if (!stored) return null;
+  let ivHex = '';
+  let tagHex = '';
+  let cipherHex = '';
+  if (stored.startsWith('enc:v1:')) {
+    const parts = stored.split(':');
+    if (parts.length !== 5) return null;
+    [, , ivHex, tagHex, cipherHex] = parts;
+  } else {
+    const parts = stored.split(':');
+    if (
+      parts.length === 3 &&
+      /^[0-9a-fA-F]{24}$/.test(parts[0]) &&
+      /^[0-9a-fA-F]{32}$/.test(parts[1]) &&
+      /^[0-9a-fA-F]+$/.test(parts[2])
+    ) {
+      [ivHex, tagHex, cipherHex] = parts;
+    } else {
+      return null;
+    }
+  }
+  for (const key of candidateKeys) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+      decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+      return Buffer.concat([decipher.update(Buffer.from(cipherHex, 'hex')), decipher.final()]).toString('utf8');
+    } catch {}
+  }
+  return null;
+}
+
+function writeFileAtomicallySync(targetPath: string, content: string | Buffer, mode = 0o600): void {
+  const tmpPath = `${targetPath}.tmp.${crypto.randomUUID()}`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: typeof content === 'string' ? 'utf8' : undefined, mode });
+    try {
+      fs.chmodSync(tmpPath, mode);
+    } catch {}
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
+
+async function writeFileAtomicallyAsync(targetPath: string, content: string | Buffer, mode = 0o600): Promise<void> {
+  const tmpPath = `${targetPath}.tmp.${crypto.randomUUID()}`;
+  try {
+    await fs.promises.writeFile(tmpPath, content, { encoding: typeof content === 'string' ? 'utf8' : undefined, mode });
+    try {
+      await fs.promises.chmod(tmpPath, mode);
+    } catch {}
+    await fs.promises.rename(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) await fs.promises.unlink(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
+
 function resolveOffsiteRegion(configuredRegion?: string | null, endpointUrl?: string | null): string {
   const explicit = (configuredRegion || '').trim();
   if (explicit && /^[a-z0-9-]+$/i.test(explicit)) {
@@ -64,10 +173,13 @@ function decodeXmlEntities(raw: string): string {
     .replace(/&amp;/g, '&');
 }
 
-let beforeDbCloseHook: (() => void) | null = null;
-let afterDbReopenHook: (() => void) | null = null;
+let beforeDbCloseHook: (() => void | Promise<void>) | null = null;
+let afterDbReopenHook: (() => void | Promise<void>) | null = null;
 
-export function registerDatabaseSwapHooks(onBeforeClose: () => void, onAfterReopen: () => void): void {
+export function registerDatabaseSwapHooks(
+  onBeforeClose: () => void | Promise<void>,
+  onAfterReopen: () => void | Promise<void>
+): void {
   beforeDbCloseHook = onBeforeClose;
   afterDbReopenHook = onAfterReopen;
 }
@@ -303,9 +415,9 @@ async function uploadBufferToS3Compatible(params: {
       method: 'PUT',
       headers: signed.headers,
       body: params.body,
-      timeoutMs: 30000,
+      timeoutMs: 180000,
       maxBytes: 1024 * 1024,
-      safety: { allowLoopback: true, allowPrivateLan: true }
+      safety: { allowLoopback: isLoopbackIntegrationAllowed(), allowPrivateLan: true }
     });
 
     if (res.status < 200 || res.status >= 300) {
@@ -344,7 +456,23 @@ export class BackupService {
       const backupsDir = fs.realpathSync(this.getBackupsDir());
       const resolvedParent = fs.realpathSync(path.dirname(candidatePath));
       const finalPath = path.join(resolvedParent, path.basename(candidatePath));
-      return finalPath.startsWith(backupsDir + path.sep);
+      if (!finalPath.startsWith(backupsDir + path.sep)) {
+        return false;
+      }
+      let existsOrSymlink = false;
+      try {
+        fs.lstatSync(candidatePath);
+        existsOrSymlink = true;
+      } catch {
+        existsOrSymlink = false;
+      }
+      if (existsOrSymlink) {
+        const lst = fs.lstatSync(candidatePath);
+        if (lst.isSymbolicLink()) return false;
+        const resolvedFile = fs.realpathSync(candidatePath);
+        if (!resolvedFile.startsWith(backupsDir + path.sep)) return false;
+      }
+      return true;
     } catch {
       return false;
     }
@@ -383,38 +511,39 @@ export class BackupService {
     };
   }
 
-  private unpackArchiveBuffer(rawBuf: Buffer, explicitPassphrase?: string): any {
-    let gzBuf = rawBuf;
-    if (isEncryptedArchiveBuffer(rawBuf)) {
-      const pass = explicitPassphrase || this.getBackupEncryptionPassphrase();
-      if (!pass) {
-        throw new Error('Backup archive is AES-256-GCM encrypted, and no decryption passphrase is available.');
-      }
-      gzBuf = decryptBufferAesGcm(rawBuf, pass);
+  private resolveRequiredArchivePassphrase(explicitPassphrase?: string): string {
+    const pass = explicitPassphrase || this.getBackupEncryptionPassphrase();
+    if (!pass) {
+      throw new Error('Backup archive is AES-256-GCM encrypted, and no decryption passphrase is available.');
     }
+    return pass;
+  }
+
+  private unpackArchiveBuffer(rawBuf: Buffer, explicitPassphrase?: string): any {
+    const gzBuf = isEncryptedArchiveBuffer(rawBuf)
+      ? decryptBufferAesGcm(rawBuf, this.resolveRequiredArchivePassphrase(explicitPassphrase))
+      : rawBuf;
     const jsonBuf = zlib.gunzipSync(gzBuf, { maxOutputLength: MAX_GUNZIP_BYTES });
     return JSON.parse(jsonBuf.toString('utf8'));
   }
 
   private async unpackArchiveBufferAsync(rawBuf: Buffer, explicitPassphrase?: string): Promise<any> {
-    let gzBuf = rawBuf;
-    if (isEncryptedArchiveBuffer(rawBuf)) {
-      const pass = explicitPassphrase || this.getBackupEncryptionPassphrase();
-      if (!pass) {
-        throw new Error('Backup archive is AES-256-GCM encrypted, and no decryption passphrase is available.');
-      }
-      gzBuf = await decryptBufferAesGcmAsync(rawBuf, pass);
-    }
+    const gzBuf = isEncryptedArchiveBuffer(rawBuf)
+      ? await decryptBufferAesGcmAsync(rawBuf, this.resolveRequiredArchivePassphrase(explicitPassphrase))
+      : rawBuf;
     const jsonBuf = (await gunzipAsync(gzBuf, { maxOutputLength: MAX_GUNZIP_BYTES })) as Buffer;
     return JSON.parse(jsonBuf.toString('utf8'));
   }
 
-  private restoreVaultKeyFromArchive(vaultKeyJson?: string | null, forceRestore = true): boolean {
+  private restoreVaultKeyFromArchive(vaultKeyJson?: string | null, forceRestore = true, throwOnError = false): boolean {
     if (!vaultKeyJson || typeof vaultKeyJson !== 'string') return false;
     try {
       const parsedVk = JSON.parse(vaultKeyJson);
       const masterHex = parsedVk?.masterSecretHex || parsedVk?.masterKeyHex;
       if (typeof masterHex !== 'string' || !/^[0-9a-fA-F]{64}$/.test(masterHex)) {
+        if (throwOnError) {
+          throw new Error('Backup archive contains an invalid vault master key format.');
+        }
         return false;
       }
       const vkPath = path.join(DATA_DIR_PATH, '.vault-key.json');
@@ -422,26 +551,34 @@ export class BackupService {
         return false;
       }
       if (fs.existsSync(vkPath) && fs.lstatSync(vkPath).isSymbolicLink()) {
+        if (throwOnError) {
+          throw new Error('Refusing to overwrite symlinked .vault-key.json during restore.');
+        }
         return false;
       }
-      const normalizedVk = {
+      const hasValidSalt =
+        typeof parsedVk?.kdfSaltHex === 'string' &&
+        /^[0-9a-fA-F]{2,256}$/.test(parsedVk.kdfSaltHex) &&
+        parsedVk.kdfSaltHex.length % 2 === 0;
+      if (!hasValidSalt && fs.existsSync(vkPath)) {
+        // Legacy archive lacks kdfSaltHex; preserve existing .vault-key.json rather than inventing or dropping salt.
+        return false;
+      }
+      const normalizedVk: Record<string, unknown> = {
+        ...parsedVk,
         masterSecretHex: masterHex,
-        kdfSaltHex:
-          typeof parsedVk?.kdfSaltHex === 'string' && /^[0-9a-fA-F]{16,128}$/.test(parsedVk.kdfSaltHex)
-            ? parsedVk.kdfSaltHex
-            : crypto.randomBytes(16).toString('hex'),
         createdAt: parsedVk?.createdAt || new Date().toISOString()
       };
-      fs.writeFileSync(vkPath, JSON.stringify(normalizedVk, null, 2), {
-        encoding: 'utf8',
-        mode: 0o600
-      });
-      try {
-        fs.chmodSync(vkPath, 0o600);
-      } catch {}
+      if (hasValidSalt) {
+        normalizedVk.kdfSaltHex = parsedVk.kdfSaltHex;
+      } else {
+        delete normalizedVk.kdfSaltHex;
+      }
+      writeFileAtomicallySync(vkPath, JSON.stringify(normalizedVk, null, 2), 0o600);
       reloadVaultMasterKey();
       return true;
-    } catch {
+    } catch (err) {
+      if (throwOnError) throw err;
       return false;
     }
   }
@@ -530,12 +667,18 @@ export class BackupService {
     };
   }
 
+  private beginConsistentSqliteSnapshot(): string {
+    const tmpSnapshot = path.join(TMP_DIR_PATH, `vitrine-snap-${crypto.randomUUID()}.db`);
+    const escapedPath = tmpSnapshot.replace(/'/g, "''");
+    db.exec(`VACUUM INTO '${escapedPath}'`);
+    return tmpSnapshot;
+  }
+
   private createConsistentSqliteSnapshotBuffer(): Buffer {
     fs.mkdirSync(TMP_DIR_PATH, { recursive: true, mode: 0o700 });
-    const tmpSnapshot = path.join(TMP_DIR_PATH, `vitrine-snap-${crypto.randomUUID()}.db`);
+    let tmpSnapshot: string | null = null;
     try {
-      const escapedPath = tmpSnapshot.replace(/'/g, "''");
-      db.exec(`VACUUM INTO '${escapedPath}'`);
+      tmpSnapshot = this.beginConsistentSqliteSnapshot();
       try {
         fs.chmodSync(tmpSnapshot, 0o600);
       } catch {}
@@ -546,18 +689,19 @@ export class BackupService {
       } catch {}
       return fs.existsSync(DB_FILE_PATH) ? fs.readFileSync(DB_FILE_PATH) : Buffer.alloc(0);
     } finally {
-      try {
-        if (fs.existsSync(tmpSnapshot)) fs.unlinkSync(tmpSnapshot);
-      } catch {}
+      if (tmpSnapshot) {
+        try {
+          if (fs.existsSync(tmpSnapshot)) fs.unlinkSync(tmpSnapshot);
+        } catch {}
+      }
     }
   }
 
   private async createConsistentSqliteSnapshotBufferAsync(): Promise<Buffer> {
     await fs.promises.mkdir(TMP_DIR_PATH, { recursive: true, mode: 0o700 });
-    const tmpSnapshot = path.join(TMP_DIR_PATH, `vitrine-snap-${crypto.randomUUID()}.db`);
+    let tmpSnapshot: string | null = null;
     try {
-      const escapedPath = tmpSnapshot.replace(/'/g, "''");
-      db.exec(`VACUUM INTO '${escapedPath}'`);
+      tmpSnapshot = this.beginConsistentSqliteSnapshot();
       try {
         await fs.promises.chmod(tmpSnapshot, 0o600);
       } catch {}
@@ -568,9 +712,11 @@ export class BackupService {
       } catch {}
       return fs.existsSync(DB_FILE_PATH) ? await fs.promises.readFile(DB_FILE_PATH) : Buffer.alloc(0);
     } finally {
-      try {
-        if (fs.existsSync(tmpSnapshot)) await fs.promises.unlink(tmpSnapshot);
-      } catch {}
+      if (tmpSnapshot) {
+        try {
+          if (fs.existsSync(tmpSnapshot)) await fs.promises.unlink(tmpSnapshot);
+        } catch {}
+      }
     }
   }
 
@@ -578,7 +724,7 @@ export class BackupService {
     // High-volume ephemeral history tables live intact inside rawDbBase64; skip redundant double-serialization in JSON.
     const tableRows = db
       .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('system_backups', 'auth_sessions', 'telemetry_history', 'network_history', 'agent_tasks', 'script_executions', 'software_inventory')"
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('system_backups', 'auth_sessions', 'device_telemetry_history', 'network_history', 'agent_tasks', 'script_executions', 'software_inventory')"
       )
       .all() as Array<{ name: string }>;
 
@@ -591,7 +737,7 @@ export class BackupService {
     return snapshot;
   }
 
-  private prepareBackupAssembly(options?: {
+  private prepareBackupAssemblyMetadata(options?: {
     triggerType?: 'manual' | 'scheduled' | 'pre-update' | 'pre-restore';
     notes?: string;
     actorUsername?: string;
@@ -619,15 +765,110 @@ export class BackupService {
     const lapsCount = (db.prepare('SELECT COUNT(*) as c FROM laps_vault').get() as any)?.c || 0;
     const meshServersCount = (db.prepare('SELECT COUNT(*) as c FROM mesh_servers').get() as any)?.c || 0;
 
+    const primaryServer = includesMeshConfig
+      ? (db.prepare('SELECT local_config_path FROM mesh_servers WHERE local_config_path IS NOT NULL LIMIT 1').get() as
+          | { local_config_path?: string }
+          | undefined)
+      : undefined;
+
+    const encryptionRequested = Boolean(settings.backup_encryption_enabled ?? 1);
+    let encryptionPassphrase = this.getBackupEncryptionPassphrase();
+    if (encryptionRequested && !encryptionPassphrase) {
+      encryptionPassphrase = this.getOrGenerateRecoveryPassphrase(false).passphrase;
+    }
+    const actuallyEncrypted = Boolean(encryptionRequested && encryptionPassphrase);
+    const tablesSnapshot = this.snapshotAllTables();
+
+    return {
+      triggerType,
+      appVersion,
+      gitCommit,
+      dbSchemaVersion,
+      includesBranding,
+      includesMeshConfig,
+      primaryServerLocalConfigPath: primaryServer?.local_config_path,
+      backupId,
+      filename,
+      filePath,
+      actuallyEncrypted,
+      encryptionPassphrase,
+      tablesSnapshot,
+      tableCounts: {
+        tenants: tenantsCount,
+        devices: devicesCount,
+        policies: policiesCount,
+        lapsVault: lapsCount,
+        meshServers: meshServersCount
+      }
+    };
+  }
+
+  private getMeshConfigCandidates(primaryLocalConfigPath?: string): string[] {
+    return [
+      primaryLocalConfigPath && isAllowedMeshConfigPath(primaryLocalConfigPath) ? primaryLocalConfigPath : undefined,
+      '/opt/meshcentral/meshcentral-data/config.json',
+      path.resolve(process.cwd(), 'dev-meshcentral/meshcentral-data/config.json'),
+      path.resolve(process.cwd(), '../dev-meshcentral/meshcentral-data/config.json')
+    ].filter(Boolean) as string[];
+  }
+
+  private extractSafeMeshConfigIfValid(rawConfig: string): string | null {
+    try {
+      const parsedMc = JSON.parse(rawConfig);
+      if (parsedMc && typeof parsedMc === 'object' && ('settings' in parsedMc || 'domains' in parsedMc)) {
+        return rawConfig;
+      }
+    } catch {}
+    return null;
+  }
+
+  private buildArchiveJsonBuffer(
+    prep: ReturnType<BackupService['prepareBackupAssembly']>,
+    rawDbBuffer: Buffer,
+    notes?: string
+  ): Buffer {
+    const archivePayload = {
+      format: 'VITRINE_RMM_UNIFIED_BACKUP_V2',
+      manifest: {
+        backupId: prep.backupId,
+        filename: prep.filename,
+        createdAt: new Date().toISOString(),
+        triggerType: prep.triggerType,
+        appVersion: prep.appVersion,
+        gitCommit: prep.gitCommit,
+        dbSchemaVersion: prep.dbSchemaVersion,
+        includesBranding: prep.includesBranding,
+        includesMeshConfig: prep.includesMeshConfig,
+        encrypted: prep.actuallyEncrypted,
+        notes: notes || `Automated ${prep.triggerType} system snapshot`,
+        tableCounts: prep.tableCounts
+      },
+      brandingLogoBase64: prep.brandingLogoBase64,
+      brandingFiles: prep.brandingFiles,
+      meshConfigJson: prep.meshConfigJson,
+      vaultKeyJson: prep.vaultKeyJson,
+      tablesSnapshot: prep.tablesSnapshot,
+      rawDbBase64: rawDbBuffer.toString('base64')
+    };
+    return Buffer.from(JSON.stringify(archivePayload), 'utf8');
+  }
+
+  private prepareBackupAssembly(options?: {
+    triggerType?: 'manual' | 'scheduled' | 'pre-update' | 'pre-restore';
+    notes?: string;
+    actorUsername?: string;
+  }) {
+    const meta = this.prepareBackupAssemblyMetadata(options);
     let brandingLogoBase64: string | null = null;
     const brandingFiles: Record<string, string> = {};
-    if (includesBranding && fs.existsSync(BRANDING_DIR_PATH)) {
+    if (meta.includesBranding && fs.existsSync(BRANDING_DIR_PATH)) {
       for (const entry of fs.readdirSync(BRANDING_DIR_PATH)) {
         const ext = path.extname(entry).toLowerCase();
         if (!ALLOWED_BRANDING_EXTENSIONS.has(ext)) continue;
         const full = path.join(BRANDING_DIR_PATH, entry);
         try {
-          if (fs.statSync(full).isFile() && fs.statSync(full).size <= 15 * 1024 * 1024) {
+          const st = fs.statSync(full);
+          if (st.isFile() && st.size <= 15 * 1024 * 1024) {
             const rawBytes = fs.readFileSync(full);
             if (!isSafeRasterMagicBytes(rawBytes, ext)) continue;
             const b64 = rawBytes.toString('base64');
@@ -639,19 +880,8 @@ export class BackupService {
     }
 
     let meshConfigJson: string | null = null;
-    if (includesMeshConfig) {
-      const primaryServer = db
-        .prepare('SELECT local_config_path FROM mesh_servers WHERE local_config_path IS NOT NULL LIMIT 1')
-        .get() as { local_config_path?: string } | undefined;
-      const mcCandidates = [
-        primaryServer?.local_config_path && isAllowedMeshConfigPath(primaryServer.local_config_path)
-          ? primaryServer.local_config_path
-          : undefined,
-        '/opt/meshcentral/meshcentral-data/config.json',
-        path.resolve(process.cwd(), 'dev-meshcentral/meshcentral-data/config.json'),
-        path.resolve(process.cwd(), '../dev-meshcentral/meshcentral-data/config.json')
-      ].filter(Boolean) as string[];
-      const mcPath = mcCandidates.find((p) => {
+    if (meta.includesMeshConfig) {
+      const mcPath = this.getMeshConfigCandidates(meta.primaryServerLocalConfigPath).find((p) => {
         try {
           return isAllowedMeshConfigPath(p) && fs.existsSync(p) && fs.statSync(p).isFile();
         } catch {
@@ -660,55 +890,83 @@ export class BackupService {
       });
       if (mcPath) {
         try {
-          const rawConfig = fs.readFileSync(mcPath, 'utf8');
-          const parsedMc = JSON.parse(rawConfig);
-          if (parsedMc && typeof parsedMc === 'object' && ('settings' in parsedMc || 'domains' in parsedMc)) {
-            meshConfigJson = rawConfig;
-          }
+          meshConfigJson = this.extractSafeMeshConfigIfValid(fs.readFileSync(mcPath, 'utf8'));
         } catch {}
       }
     }
 
-    const encryptionRequested = Boolean(settings.backup_encryption_enabled ?? 1);
-    let encryptionPassphrase = this.getBackupEncryptionPassphrase();
-    if (encryptionRequested && !encryptionPassphrase) {
-      encryptionPassphrase = this.getOrGenerateRecoveryPassphrase(false).passphrase;
-    }
-    const actuallyEncrypted = Boolean(encryptionRequested && encryptionPassphrase);
-
     let vaultKeyJson: string | null = null;
     const vaultKeyPath = path.join(DATA_DIR_PATH, '.vault-key.json');
-    if (actuallyEncrypted && fs.existsSync(vaultKeyPath)) {
+    if (meta.actuallyEncrypted && fs.existsSync(vaultKeyPath)) {
       try {
         vaultKeyJson = fs.readFileSync(vaultKeyPath, 'utf8');
       } catch {}
     }
 
-    const tablesSnapshot = this.snapshotAllTables();
     return {
-      triggerType,
-      appVersion,
-      gitCommit,
-      dbSchemaVersion,
-      includesBranding,
-      includesMeshConfig,
-      backupId,
-      filename,
-      filePath,
-      actuallyEncrypted,
-      encryptionPassphrase,
+      ...meta,
       brandingLogoBase64,
       brandingFiles,
       meshConfigJson,
-      vaultKeyJson,
-      tablesSnapshot,
-      tableCounts: {
-        tenants: tenantsCount,
-        devices: devicesCount,
-        policies: policiesCount,
-        lapsVault: lapsCount,
-        meshServers: meshServersCount
+      vaultKeyJson
+    };
+  }
+
+  private async prepareBackupAssemblyAsync(options?: {
+    triggerType?: 'manual' | 'scheduled' | 'pre-update' | 'pre-restore';
+    notes?: string;
+    actorUsername?: string;
+  }) {
+    const meta = this.prepareBackupAssemblyMetadata(options);
+    let brandingLogoBase64: string | null = null;
+    const brandingFiles: Record<string, string> = {};
+    if (meta.includesBranding && fs.existsSync(BRANDING_DIR_PATH)) {
+      for (const entry of await fs.promises.readdir(BRANDING_DIR_PATH)) {
+        const ext = path.extname(entry).toLowerCase();
+        if (!ALLOWED_BRANDING_EXTENSIONS.has(ext)) continue;
+        const full = path.join(BRANDING_DIR_PATH, entry);
+        try {
+          const st = await fs.promises.stat(full);
+          if (st.isFile() && st.size <= 15 * 1024 * 1024) {
+            const rawBytes = await fs.promises.readFile(full);
+            if (!isSafeRasterMagicBytes(rawBytes, ext)) continue;
+            const b64 = rawBytes.toString('base64');
+            brandingFiles[entry] = b64;
+            if (entry === 'logo.png') brandingLogoBase64 = b64;
+          }
+        } catch {}
       }
+    }
+
+    let meshConfigJson: string | null = null;
+    if (meta.includesMeshConfig) {
+      for (const p of this.getMeshConfigCandidates(meta.primaryServerLocalConfigPath)) {
+        try {
+          if (isAllowedMeshConfigPath(p) && fs.existsSync(p) && (await fs.promises.stat(p)).isFile()) {
+            const extracted = this.extractSafeMeshConfigIfValid(await fs.promises.readFile(p, 'utf8'));
+            if (extracted) {
+              meshConfigJson = extracted;
+              break;
+            }
+          }
+        } catch {}
+      }
+    }
+
+    let vaultKeyJson: string | null = null;
+    const vaultKeyPath = path.join(DATA_DIR_PATH, '.vault-key.json');
+    if (meta.actuallyEncrypted && fs.existsSync(vaultKeyPath)) {
+      try {
+        vaultKeyJson = await fs.promises.readFile(vaultKeyPath, 'utf8');
+      } catch {}
+    }
+
+    return {
+      ...meta,
+      brandingLogoBase64,
+      brandingFiles,
+      meshConfigJson,
+      vaultKeyJson
     };
   }
 
@@ -778,37 +1036,13 @@ export class BackupService {
   }) {
     const prep = this.prepareBackupAssembly(options);
     const rawDbBuffer = this.createConsistentSqliteSnapshotBuffer();
-    const archivePayload = {
-      format: 'VITRINE_RMM_UNIFIED_BACKUP_V2',
-      manifest: {
-        backupId: prep.backupId,
-        filename: prep.filename,
-        createdAt: new Date().toISOString(),
-        triggerType: prep.triggerType,
-        appVersion: prep.appVersion,
-        gitCommit: prep.gitCommit,
-        dbSchemaVersion: prep.dbSchemaVersion,
-        includesBranding: prep.includesBranding,
-        includesMeshConfig: prep.includesMeshConfig,
-        encrypted: prep.actuallyEncrypted,
-        notes: options?.notes || `Automated ${prep.triggerType} system snapshot`,
-        tableCounts: prep.tableCounts
-      },
-      brandingLogoBase64: prep.brandingLogoBase64,
-      brandingFiles: prep.brandingFiles,
-      meshConfigJson: prep.meshConfigJson,
-      vaultKeyJson: prep.vaultKeyJson,
-      tablesSnapshot: prep.tablesSnapshot,
-      rawDbBase64: rawDbBuffer.toString('base64')
-    };
-
-    const jsonBuffer = Buffer.from(JSON.stringify(archivePayload), 'utf8');
+    const jsonBuffer = this.buildArchiveJsonBuffer(prep, rawDbBuffer, options?.notes);
     const compressed = zlib.gzipSync(jsonBuffer, { level: 6 });
     const finalDiskBuffer = prep.actuallyEncrypted
       ? encryptBufferAesGcm(compressed, prep.encryptionPassphrase)
       : compressed;
 
-    fs.writeFileSync(prep.filePath, finalDiskBuffer, { mode: 0o600 });
+    writeFileAtomicallySync(prep.filePath, finalDiskBuffer, 0o600);
     return this.finalizeBackupRecord(prep, finalDiskBuffer, options);
   }
 
@@ -817,39 +1051,15 @@ export class BackupService {
     notes?: string;
     actorUsername?: string;
   }) {
-    const prep = this.prepareBackupAssembly(options);
+    const prep = await this.prepareBackupAssemblyAsync(options);
     const rawDbBuffer = await this.createConsistentSqliteSnapshotBufferAsync();
-    const archivePayload = {
-      format: 'VITRINE_RMM_UNIFIED_BACKUP_V2',
-      manifest: {
-        backupId: prep.backupId,
-        filename: prep.filename,
-        createdAt: new Date().toISOString(),
-        triggerType: prep.triggerType,
-        appVersion: prep.appVersion,
-        gitCommit: prep.gitCommit,
-        dbSchemaVersion: prep.dbSchemaVersion,
-        includesBranding: prep.includesBranding,
-        includesMeshConfig: prep.includesMeshConfig,
-        encrypted: prep.actuallyEncrypted,
-        notes: options?.notes || `Automated ${prep.triggerType} system snapshot`,
-        tableCounts: prep.tableCounts
-      },
-      brandingLogoBase64: prep.brandingLogoBase64,
-      brandingFiles: prep.brandingFiles,
-      meshConfigJson: prep.meshConfigJson,
-      vaultKeyJson: prep.vaultKeyJson,
-      tablesSnapshot: prep.tablesSnapshot,
-      rawDbBase64: rawDbBuffer.toString('base64')
-    };
-
-    const jsonBuffer = Buffer.from(JSON.stringify(archivePayload), 'utf8');
+    const jsonBuffer = this.buildArchiveJsonBuffer(prep, rawDbBuffer, options?.notes);
     const compressed = (await gzipAsync(jsonBuffer, { level: 6 })) as Buffer;
     const finalDiskBuffer = prep.actuallyEncrypted
       ? await encryptBufferAesGcmAsync(compressed, prep.encryptionPassphrase)
       : compressed;
 
-    await fs.promises.writeFile(prep.filePath, finalDiskBuffer, { mode: 0o600 });
+    await writeFileAtomicallyAsync(prep.filePath, finalDiskBuffer, 0o600);
     return this.finalizeBackupRecord(prep, finalDiskBuffer, options);
   }
 
@@ -858,6 +1068,8 @@ export class BackupService {
     provider: string;
     bucket: string;
     syncedCount: number;
+    failedCount: number;
+    errors: string[];
     encryptionCipher: string;
     message: string;
   }> {
@@ -869,6 +1081,7 @@ export class BackupService {
     const accessKey = decryptVaultSecret(settings.backup_offsite_access_key);
     const secretKey = decryptVaultSecret(settings.backup_offsite_secret_key);
     const encryptionEnabled = Boolean(settings.backup_encryption_enabled ?? 1);
+    const cipherLabel = encryptionEnabled ? 'AES-256-GCM (Scrypt KDF)' : 'Unencrypted Gzip (Vault Key Redacted)';
 
     if (!endpoint || !bucket || !accessKey || !secretKey) {
       return {
@@ -876,7 +1089,9 @@ export class BackupService {
         provider,
         bucket: bucket || '(unconfigured)',
         syncedCount: 0,
-        encryptionCipher: encryptionEnabled ? 'AES-256-GCM (Scrypt KDF)' : 'Unencrypted Gzip (Vault Key Redacted)',
+        failedCount: 0,
+        errors: ['Offsite S3 vault credentials are incomplete.'],
+        encryptionCipher: cipherLabel,
         message:
           'Offsite S3 vault credentials (Endpoint URL, Bucket Name, Access Key, and Secret Key) must be configured in Settings before syncing.'
       };
@@ -894,7 +1109,9 @@ export class BackupService {
         provider,
         bucket,
         syncedCount: 0,
-        encryptionCipher: encryptionEnabled ? 'AES-256-GCM (Scrypt KDF)' : 'Unencrypted Gzip (Vault Key Redacted)',
+        failedCount: 0,
+        errors: [],
+        encryptionCipher: cipherLabel,
         message: `All local backups are already synchronized with offsite ${provider.toUpperCase()} bucket (${bucket}).`
       };
     }
@@ -903,8 +1120,11 @@ export class BackupService {
     const errors: string[] = [];
 
     for (const b of pending) {
-      if (!this.isPathInsideBackupsDir(b.file_path) || !fs.existsSync(b.file_path)) continue;
-      const diskBody = fs.readFileSync(b.file_path);
+      if (!this.isPathInsideBackupsDir(b.file_path) || !fs.existsSync(b.file_path)) {
+        errors.push(`${b.filename}: Local archive missing or outside managed backups directory.`);
+        continue;
+      }
+      const diskBody = await fs.promises.readFile(b.file_path);
       let bodyToUpload: Buffer = diskBody;
 
       // Never upload plaintext .vault-key.json to offsite S3 when archive is unencrypted / backup_encryption_enabled is disabled
@@ -947,14 +1167,19 @@ export class BackupService {
       }
     }
 
-    if (syncedCount === 0 && errors.length > 0) {
+    if (errors.length > 0) {
       return {
         success: false,
         provider,
         bucket,
-        syncedCount: 0,
-        encryptionCipher: encryptionEnabled ? 'AES-256-GCM (Scrypt KDF)' : 'Unencrypted Gzip (Vault Key Redacted)',
-        message: `Offsite sync failed: ${errors[0]}`
+        syncedCount,
+        failedCount: errors.length,
+        errors,
+        encryptionCipher: cipherLabel,
+        message:
+          syncedCount > 0
+            ? `Uploaded ${syncedCount} backup(s), but ${errors.length} failed: ${errors.slice(0, 3).join('; ')}`
+            : `Offsite sync failed: ${errors[0]}`
       };
     }
 
@@ -963,7 +1188,9 @@ export class BackupService {
       provider,
       bucket,
       syncedCount,
-      encryptionCipher: encryptionEnabled ? 'AES-256-GCM (Scrypt KDF)' : 'Unencrypted Gzip (Vault Key Redacted)',
+      failedCount: 0,
+      errors: [],
+      encryptionCipher: cipherLabel,
       message: `Uploaded ${syncedCount} backup archive(s) to offsite ${provider.toUpperCase()} bucket (${bucket}).`
     };
   }
@@ -986,46 +1213,58 @@ export class BackupService {
     }
 
     try {
-      const signed = signS3Request({
-        method: 'GET',
-        endpointUrl: endpoint,
-        bucket,
-        queryParams: { 'list-type': '2', 'max-keys': '100' },
-        accessKeyId: accessKey,
-        secretAccessKey: secretKey,
-        region
-      });
-
-      const res = await safeOutboundFetch(signed.targetUrl, {
-        method: 'GET',
-        headers: signed.headers,
-        timeoutMs: 20000,
-        maxBytes: 4 * 1024 * 1024,
-        safety: { allowLoopback: true, allowPrivateLan: true }
-      });
-
-      if (res.status < 200 || res.status >= 300) {
-        return {
-          success: false,
-          bucket,
-          objects: [],
-          error: `Offsite S3 HTTP ${res.status}: ${res.body.toString('utf8').slice(0, 200)}`
-        };
-      }
-
-      const xml = res.body.toString('utf8');
       const objects: Array<{ key: string; sizeBytes: number; lastModified: string; etag: string }> = [];
-      const contentRegex = /<Contents>([\s\S]*?)<\/Contents>/g;
-      let match: RegExpExecArray | null;
-      while ((match = contentRegex.exec(xml)) !== null) {
-        const block = match[1];
-        const key = decodeXmlEntities(block.match(/<Key>([^<]+)<\/Key>/)?.[1] || '');
-        const sizeBytes = Number(block.match(/<Size>(\d+)<\/Size>/)?.[1] || 0);
-        const lastModified = decodeXmlEntities(block.match(/<LastModified>([^<]+)<\/LastModified>/)?.[1] || '');
-        const etag = decodeXmlEntities(block.match(/<ETag>([^<]+)<\/ETag>/)?.[1] || '').replace(/"/g, '');
-        if (key) {
-          objects.push({ key, sizeBytes, lastModified, etag });
+      let continuationToken: string | null = null;
+      for (let page = 0; page < 50; page++) {
+        const queryParams: Record<string, string> = { 'list-type': '2', 'max-keys': '100' };
+        if (continuationToken) {
+          queryParams['continuation-token'] = continuationToken;
         }
+        const signed = signS3Request({
+          method: 'GET',
+          endpointUrl: endpoint,
+          bucket,
+          queryParams,
+          accessKeyId: accessKey,
+          secretAccessKey: secretKey,
+          region
+        });
+
+        const res = await safeOutboundFetch(signed.targetUrl, {
+          method: 'GET',
+          headers: signed.headers,
+          timeoutMs: 20000,
+          maxBytes: 4 * 1024 * 1024,
+          safety: { allowLoopback: isLoopbackIntegrationAllowed(), allowPrivateLan: true }
+        });
+
+        if (res.status < 200 || res.status >= 300) {
+          return {
+            success: false,
+            bucket,
+            objects: [],
+            error: `Offsite S3 HTTP ${res.status}: ${res.body.toString('utf8').slice(0, 200)}`
+          };
+        }
+
+        const xml = res.body.toString('utf8');
+        const contentRegex = /<Contents>([\s\S]*?)<\/Contents>/g;
+        let match: RegExpExecArray | null;
+        while ((match = contentRegex.exec(xml)) !== null) {
+          const block = match[1];
+          const key = decodeXmlEntities(block.match(/<Key>([^<]+)<\/Key>/)?.[1] || '');
+          const sizeBytes = Number(block.match(/<Size>(\d+)<\/Size>/)?.[1] || 0);
+          const lastModified = decodeXmlEntities(block.match(/<LastModified>([^<]+)<\/LastModified>/)?.[1] || '');
+          const etag = decodeXmlEntities(block.match(/<ETag>([^<]+)<\/ETag>/)?.[1] || '').replace(/"/g, '');
+          if (key) {
+            objects.push({ key, sizeBytes, lastModified, etag });
+          }
+        }
+
+        const isTruncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
+        const nextToken = decodeXmlEntities(xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/)?.[1] || '');
+        if (!isTruncated || !nextToken) break;
+        continuationToken = nextToken;
       }
       return { success: true, bucket, objects };
     } catch (err: any) {
@@ -1058,9 +1297,9 @@ export class BackupService {
     const res = await safeOutboundFetch(signed.targetUrl, {
       method: 'GET',
       headers: signed.headers,
-      timeoutMs: 60000,
+      timeoutMs: 180000,
       maxBytes: MAX_GUNZIP_BYTES,
-      safety: { allowLoopback: true, allowPrivateLan: true }
+      safety: { allowLoopback: isLoopbackIntegrationAllowed(), allowPrivateLan: true }
     });
 
     if (res.status < 200 || res.status >= 300) {
@@ -1082,7 +1321,7 @@ export class BackupService {
       }
     }
 
-    return this.importUploadedBackup({
+    return await this.importUploadedBackupAsync({
       filename: path.basename(objectKey),
       rawBuffer: res.body,
       passphrase,
@@ -1098,7 +1337,7 @@ export class BackupService {
       const maxStorageBytes = Math.max(64, Number(settings.backup_max_storage_mb || 2048)) * 1024 * 1024;
 
       const allBackups = db
-        .prepare('SELECT * FROM system_backups ORDER BY created_at DESC')
+        .prepare('SELECT * FROM system_backups ORDER BY created_at DESC, rowid DESC')
         .all() as Array<any>;
 
       let runningBytes = 0;
@@ -1158,19 +1397,30 @@ export class BackupService {
     };
   }
 
-  public restoreFromBackup(
+  private prepareRestoreContext(
     backupId: string,
     resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import',
-    passphraseOverride?: string,
-    actorUsername = 'admin',
-    actorSessionId?: string
-  ) {
+    passphraseOverride?: string
+  ):
+    | { ok: false; response: any }
+    | {
+        ok: true;
+        row: any;
+        parsed: any;
+        actualSchemaVersion: number;
+        actualAppVersion: string;
+        actualGitCommit: string;
+        compat: BackupCompatibilityReport;
+      } {
     const row = db.prepare('SELECT * FROM system_backups WHERE id = ?').get(backupId) as any;
     if (!row) {
-      return { success: false, error: 'Backup record not found.' };
+      return { ok: false, response: { success: false, error: 'Backup record not found.' } };
     }
     if (!this.isPathInsideBackupsDir(row.file_path) || !fs.existsSync(row.file_path)) {
-      return { success: false, error: 'Backup archive file is missing or outside the managed backups directory.' };
+      return {
+        ok: false,
+        response: { success: false, error: 'Backup archive file is missing or outside the managed backups directory.' }
+      };
     }
 
     const diskBytes = fs.readFileSync(row.file_path);
@@ -1178,20 +1428,25 @@ export class BackupService {
       const actualHash = crypto.createHash('sha256').update(diskBytes).digest('hex');
       if (actualHash !== row.sha256_hash) {
         return {
-          success: false,
-          error: 'Backup archive SHA-256 integrity check failed; file on disk does not match catalog digest.'
+          ok: false,
+          response: {
+            success: false,
+            error: 'Backup archive SHA-256 integrity check failed; file on disk does not match catalog digest.'
+          }
         };
       }
     }
 
-    // Read & verify backup archive BEFORE altering live database
     let parsed: any;
     try {
       parsed = this.unpackArchiveBuffer(diskBytes, passphraseOverride);
     } catch (err: any) {
       return {
-        success: false,
-        error: `Failed to decrypt or unpack backup archive: ${err?.message || 'Corrupted archive'}`
+        ok: false,
+        response: {
+          success: false,
+          error: `Failed to decrypt or unpack backup archive: ${err?.message || 'Corrupted archive'}`
+        }
       };
     }
 
@@ -1199,7 +1454,6 @@ export class BackupService {
     const actualAppVersion = String(parsed?.manifest?.appVersion || row.app_version || APP_VERSION);
     const actualGitCommit = String(parsed?.manifest?.gitCommit || row.git_commit || APP_INSTALLED_COMMIT);
 
-    // Update catalog metadata if this was an encrypted upload whose manifest wasn't decrypted at upload time
     if (actualSchemaVersion !== Number(row.db_schema_version)) {
       db.prepare('UPDATE system_backups SET db_schema_version = ?, app_version = ?, git_commit = ? WHERE id = ?').run(
         actualSchemaVersion,
@@ -1213,196 +1467,257 @@ export class BackupService {
 
     if (compat.requiresAdminResolution && !resolutionMode) {
       return {
-        success: false,
-        requiresResolution: true,
-        compatibility: compat,
-        message: compat.message
+        ok: false,
+        response: {
+          success: false,
+          requiresResolution: true,
+          compatibility: compat,
+          message: compat.message
+        }
       };
     }
 
     if (resolutionMode === 'upgrade_software_to_match') {
       return {
-        success: false,
-        requiresSoftwareUpgrade: true,
-        compatibility: compat,
-        message: `Please upgrade Vitrine RMM software to ${actualAppVersion} (Schema v${actualSchemaVersion}) via the Self-Updater or container pull first, then run Restore again.`
+        ok: false,
+        response: {
+          success: false,
+          requiresSoftwareUpgrade: true,
+          compatibility: compat,
+          message: `Please upgrade Vitrine RMM software to ${actualAppVersion} (Schema v${actualSchemaVersion}) via the Self-Updater or container pull first, then run Restore again.`
+        }
       };
     }
 
-    // 1. Create a pre-restore safety snapshot first
-    const safetyBackup = this.createBackup({
-      triggerType: 'pre-restore',
-      notes: `Automatic safety snapshot before restoring ${row.filename}`,
-      actorUsername
-    });
-
-    // Capture current system_backups catalog and ONLY the initiating Super Admin's active session (H-13)
-    const preservedBackups = db.prepare('SELECT * FROM system_backups').all() as any[];
-    let actorSessionRow: any = null;
-    if (actorSessionId) {
-      const hashedActor = crypto.createHash('sha256').update(actorSessionId, 'utf8').digest('hex');
-      actorSessionRow = db
-        .prepare('SELECT * FROM auth_sessions WHERE token_hash = ? OR token_hash = ? LIMIT 1')
-        .get(actorSessionId, hashedActor);
-    }
-
-    let migrationsApplied = false;
-
-    // 2A. Compatibility Safe Import (for newer-schema backups imported into current schema)
-    if (resolutionMode === 'compatibility_safe_import' && parsed.tablesSnapshot) {
-      const existingDevicesCount = (db.prepare('SELECT COUNT(*) as c FROM devices').get() as any)?.c || 0;
-      const existingLapsCount = (db.prepare('SELECT COUNT(*) as c FROM laps_vault').get() as any)?.c || 0;
-      const vkPath = path.join(DATA_DIR_PATH, '.vault-key.json');
-      const isEmptySystem = existingDevicesCount === 0 && existingLapsCount === 0;
-      let tablesToImport = parsed.tablesSnapshot as Record<string, any[]>;
-
-      if (!fs.existsSync(vkPath) || isEmptySystem) {
-        this.restoreVaultKeyFromArchive(parsed.vaultKeyJson, true);
-      } else if (parsed.vaultKeyJson && typeof parsed.vaultKeyJson === 'string') {
-        // Re-encrypt vault secrets cleanly from archive master key to active instance master key
-        const currentVkRaw = fs.readFileSync(vkPath, 'utf8');
-        const decryptedMap = new Map<string, string>();
-        try {
-          if (this.restoreVaultKeyFromArchive(parsed.vaultKeyJson, true)) {
-            for (const [tbl, rows] of Object.entries(tablesToImport)) {
-              if (!Array.isArray(rows)) continue;
-              rows.forEach((row, rIdx) => {
-                if (!row || typeof row !== 'object') return;
-                for (const [col, val] of Object.entries(row)) {
-                  if (typeof val === 'string' && val.startsWith('enc:')) {
-                    const plain = decryptVaultSecret(val);
-                    if (plain && !plain.startsWith('enc:')) {
-                      decryptedMap.set(`${tbl}:${rIdx}:${col}`, plain);
-                    }
-                  }
-                }
-              });
-            }
-          }
-        } finally {
-          fs.writeFileSync(vkPath, currentVkRaw, { encoding: 'utf8', mode: 0o600 });
-          reloadVaultMasterKey();
-        }
-        if (decryptedMap.size > 0) {
-          const cloned: Record<string, any[]> = {};
-          for (const [tbl, rows] of Object.entries(tablesToImport)) {
-            if (!Array.isArray(rows)) continue;
-            cloned[tbl] = rows.map((row, rIdx) => {
-              if (!row || typeof row !== 'object') return row;
-              const copy = { ...row };
-              for (const col of Object.keys(copy)) {
-                const plain = decryptedMap.get(`${tbl}:${rIdx}:${col}`);
-                if (plain !== undefined) {
-                  copy[col] = encryptVaultSecret(plain);
-                }
-              }
-              return copy;
-            });
-          }
-          tablesToImport = cloned;
-        }
-      }
-
-      db.pragma('foreign_keys = OFF');
-      try {
-        const importTx = db.transaction(() => {
-          for (const [tableName, rows] of Object.entries(tablesToImport)) {
-            if (!/^[a-zA-Z0-9_]+$/.test(tableName) || !Array.isArray(rows)) continue;
-            if (tableName === 'system_backups' || tableName === 'auth_sessions') continue;
-
-            const targetColsInfo = db.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{ name: string }>;
-            if (targetColsInfo.length === 0) continue;
-            const validCols = new Set(targetColsInfo.map((c) => c.name));
-
-            db.prepare(`DELETE FROM "${tableName}"`).run();
-            for (const item of rows) {
-              const cols = Object.keys(item).filter((k) => validCols.has(k));
-              if (cols.length === 0) continue;
-              const colList = cols.map((c) => `"${c}"`).join(', ');
-              const placeholders = cols.map(() => '?').join(', ');
-              db.prepare(`INSERT OR REPLACE INTO "${tableName}" (${colList}) VALUES (${placeholders})`).run(
-                ...cols.map((c) => item[c])
-              );
-            }
-          }
-        });
-        importTx();
-      } finally {
-        db.pragma('foreign_keys = ON');
-      }
-    } else if (parsed.rawDbBase64) {
-      // 2B. Full Atomic Binary SQLite Database + Vault Restoration
-      const decodedDb = Buffer.from(parsed.rawDbBase64, 'base64');
-      const sqliteHeader = decodedDb.subarray(0, 16).toString('ascii');
-      if (!sqliteHeader.startsWith('SQLite format 3')) {
+    if (resolutionMode === 'compatibility_safe_import') {
+      if (!parsed.tablesSnapshot || typeof parsed.tablesSnapshot !== 'object') {
         return {
-          success: false,
-          error: 'Backup archive contains an invalid database image.'
+          ok: false,
+          response: {
+            success: false,
+            error: 'Backup archive does not include a tablesSnapshot required for Compatibility Safe Import.'
+          }
         };
       }
+    } else if (!parsed.rawDbBase64) {
+      return {
+        ok: false,
+        response: {
+          success: false,
+          error: 'Backup archive does not contain a restorable database image.'
+        }
+      };
+    }
 
-      const tempReplacePath = `${DB_FILE_PATH}.restore-${Date.now()}.tmp`;
-      fs.writeFileSync(tempReplacePath, decodedDb, { mode: 0o600 });
+    return { ok: true, row, parsed, actualSchemaVersion, actualAppVersion, actualGitCommit, compat };
+  }
 
-      // Run PRAGMA integrity_check on the staged temp DB BEFORE swapping live vitrine.db!
+  private stageAndVerifyRestoreDbFile(rawDbBase64: string): { ok: true; tempPath: string } | { ok: false; error: string } {
+    const decodedDb = Buffer.from(rawDbBase64, 'base64');
+    const sqliteHeader = decodedDb.subarray(0, 16).toString('ascii');
+    if (!sqliteHeader.startsWith('SQLite format 3')) {
+      return { ok: false, error: 'Backup archive contains an invalid database image.' };
+    }
+
+    const tempReplacePath = `${DB_FILE_PATH}.restore-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.tmp`;
+    fs.writeFileSync(tempReplacePath, decodedDb, { mode: 0o600 });
+
+    try {
+      const SqliteCtor = db.constructor as new (filePath: string, opts?: Record<string, unknown>) => any;
+      const stagedDb = new SqliteCtor(tempReplacePath, { readonly: true, fileMustExist: true });
+      let integrityResult = '';
       try {
-        const SqliteCtor = db.constructor as new (filePath: string, opts?: Record<string, unknown>) => any;
-        const stagedDb = new SqliteCtor(tempReplacePath, { readonly: true, fileMustExist: true });
-        let integrityResult = '';
-        try {
-          const checkRow = stagedDb.prepare('PRAGMA integrity_check').get() as Record<string, unknown> | undefined;
-          integrityResult = checkRow ? String(Object.values(checkRow)[0] || '').toLowerCase() : '';
-        } finally {
-          stagedDb.close();
-        }
-        if (integrityResult !== 'ok') {
-          try {
-            if (fs.existsSync(tempReplacePath)) fs.unlinkSync(tempReplacePath);
-          } catch {}
-          return {
-            success: false,
-            error: `Backup database failed integrity check (${integrityResult || 'unknown'}); live database left untouched.`
-          };
-        }
-      } catch (integErr: any) {
+        const checkRow = stagedDb.prepare('PRAGMA integrity_check').get() as Record<string, unknown> | undefined;
+        integrityResult = checkRow ? String(Object.values(checkRow)[0] || '').toLowerCase() : '';
+      } finally {
+        stagedDb.close();
+      }
+      if (integrityResult !== 'ok') {
         try {
           if (fs.existsSync(tempReplacePath)) fs.unlinkSync(tempReplacePath);
         } catch {}
         return {
-          success: false,
-          error: `Backup database failed integrity verification: ${integErr?.message || 'corrupt database'}`
+          ok: false,
+          error: `Backup database failed integrity check (${integrityResult || 'unknown'}); live database left untouched.`
         };
       }
-
-      // Restore .vault-key.json (supporting both masterSecretHex and legacy masterKeyHex) and reload in-memory master key cache!
-      this.restoreVaultKeyFromArchive(parsed.vaultKeyJson, true);
-
-      // Pause background scheduler ticks during atomic SQLite handle swap
+      return { ok: true, tempPath: tempReplacePath };
+    } catch (integErr: any) {
       try {
-        beforeDbCloseHook?.();
+        if (fs.existsSync(tempReplacePath)) fs.unlinkSync(tempReplacePath);
       } catch {}
+      return {
+        ok: false,
+        error: `Backup database failed integrity verification: ${integErr?.message || 'corrupt database'}`
+      };
+    }
+  }
 
-      try {
-        closeDatabase();
-        for (const suffix of ['-wal', '-shm', '-journal']) {
-          const walFile = `${DB_FILE_PATH}${suffix}`;
-          if (fs.existsSync(walFile)) {
-            try {
-              fs.unlinkSync(walFile);
-            } catch {}
-          }
-        }
-        fs.renameSync(tempReplacePath, DB_FILE_PATH);
-        reopenDatabase();
-        runDatabaseMigrations();
-      } finally {
+  private cleanupWalSidecars(): void {
+    for (const suffix of ['-wal', '-shm', '-journal']) {
+      const walFile = `${DB_FILE_PATH}${suffix}`;
+      if (fs.existsSync(walFile)) {
         try {
-          afterDbReopenHook?.();
+          fs.unlinkSync(walFile);
         } catch {}
       }
+    }
+  }
+
+  private performBinaryDatabaseSwapAndRestoreVault(tempReplacePath: string, vaultKeyJson?: string | null): void {
+    const preRestoreDbBak = `${DB_FILE_PATH}.pre-restore.bak`;
+    const vkPath = path.join(DATA_DIR_PATH, '.vault-key.json');
+    const prevVkRaw =
+      fs.existsSync(vkPath) && !fs.lstatSync(vkPath).isSymbolicLink() ? fs.readFileSync(vkPath, 'utf8') : null;
+
+    let movedPrevDb = false;
+    try {
+      closeDatabase();
+      this.cleanupWalSidecars();
+      if (fs.existsSync(DB_FILE_PATH)) {
+        if (fs.existsSync(preRestoreDbBak)) {
+          try {
+            fs.unlinkSync(preRestoreDbBak);
+          } catch {}
+        }
+        fs.renameSync(DB_FILE_PATH, preRestoreDbBak);
+        movedPrevDb = true;
+      }
+      fs.renameSync(tempReplacePath, DB_FILE_PATH);
+
+      if (vaultKeyJson) {
+        this.restoreVaultKeyFromArchive(vaultKeyJson, true, true);
+      }
+
+      reopenDatabase();
+      runDatabaseMigrations();
+
+      if (movedPrevDb && fs.existsSync(preRestoreDbBak)) {
+        try {
+          fs.unlinkSync(preRestoreDbBak);
+        } catch {}
+      }
+    } catch (swapErr) {
+      if (prevVkRaw !== null) {
+        try {
+          writeFileAtomicallySync(vkPath, prevVkRaw, 0o600);
+          reloadVaultMasterKey();
+        } catch {}
+      }
+      try {
+        closeDatabase();
+        this.cleanupWalSidecars();
+        if (movedPrevDb && fs.existsSync(preRestoreDbBak)) {
+          if (fs.existsSync(DB_FILE_PATH)) {
+            try {
+              fs.unlinkSync(DB_FILE_PATH);
+            } catch {}
+          }
+          fs.renameSync(preRestoreDbBak, DB_FILE_PATH);
+        }
+        reopenDatabase();
+      } catch {}
+      throw swapErr;
+    } finally {
+      try {
+        if (fs.existsSync(tempReplacePath)) {
+          fs.unlinkSync(tempReplacePath);
+        }
+      } catch {}
+    }
+  }
+
+  private executeCompatibilitySafeImport(parsed: any): void {
+    const existingDevicesCount = (db.prepare('SELECT COUNT(*) as c FROM devices').get() as any)?.c || 0;
+    const existingLapsCount = (db.prepare('SELECT COUNT(*) as c FROM laps_vault').get() as any)?.c || 0;
+    const vkPath = path.join(DATA_DIR_PATH, '.vault-key.json');
+    const isEmptySystem = existingDevicesCount === 0 && existingLapsCount === 0;
+    let tablesToImport = parsed.tablesSnapshot as Record<string, any[]>;
+
+    if (!fs.existsSync(vkPath) || isEmptySystem) {
+      this.restoreVaultKeyFromArchive(parsed.vaultKeyJson, true);
+    } else if (parsed.vaultKeyJson && typeof parsed.vaultKeyJson === 'string') {
+      const archiveKeys = deriveArchiveVaultKeys(parsed.vaultKeyJson);
+      if (archiveKeys.length > 0) {
+        const cloned: Record<string, any[]> = {};
+        for (const [tbl, rows] of Object.entries(tablesToImport)) {
+          if (!Array.isArray(rows)) continue;
+          cloned[tbl] = rows.map((rowItem) => {
+            if (!rowItem || typeof rowItem !== 'object') return rowItem;
+            const copy = { ...rowItem };
+            for (const [col, val] of Object.entries(copy)) {
+              if (typeof val === 'string' && (val.startsWith('enc:') || /^[0-9a-fA-F]{24}:[0-9a-fA-F]{32}:[0-9a-fA-F]+$/.test(val))) {
+                const plain = decryptVaultValueInMemory(val, archiveKeys);
+                if (plain !== null && !plain.startsWith('enc:')) {
+                  copy[col] = encryptVaultSecret(plain);
+                }
+              }
+            }
+            return copy;
+          });
+        }
+        tablesToImport = cloned;
+      }
+    }
+
+    db.pragma('foreign_keys = OFF');
+    try {
+      const importTx = db.transaction(() => {
+        for (const [tableName, rows] of Object.entries(tablesToImport)) {
+          if (!/^[a-zA-Z0-9_]+$/.test(tableName) || !Array.isArray(rows)) continue;
+          if (tableName === 'system_backups' || tableName === 'auth_sessions') continue;
+
+          const targetColsInfo = db.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{ name: string }>;
+          if (targetColsInfo.length === 0) continue;
+          const validCols = new Set(targetColsInfo.map((c) => c.name));
+
+          db.prepare(`DELETE FROM "${tableName}"`).run();
+          for (const item of rows) {
+            const cols = Object.keys(item).filter((k) => validCols.has(k));
+            if (cols.length === 0) continue;
+            const colList = cols.map((c) => `"${c}"`).join(', ');
+            const placeholders = cols.map(() => '?').join(', ');
+            db.prepare(`INSERT OR REPLACE INTO "${tableName}" (${colList}) VALUES (${placeholders})`).run(
+              ...cols.map((c) => item[c])
+            );
+          }
+        }
+      });
+      importTx();
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+  }
+
+  private finalizeRestoredStateAndAssets(params: {
+    row: any;
+    parsed: any;
+    actualSchemaVersion: number;
+    compat: BackupCompatibilityReport;
+    resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import';
+    safetyBackupId: string;
+    actorUsername: string;
+    preservedBackups: any[];
+    actorSessionRow: any;
+    options?: { restoreMeshConfig?: boolean };
+  }) {
+    const {
+      row,
+      parsed,
+      actualSchemaVersion,
+      compat,
+      resolutionMode,
+      safetyBackupId,
+      actorUsername,
+      preservedBackups,
+      actorSessionRow,
+      options
+    } = params;
+    let migrationsApplied = false;
+
+    if (resolutionMode !== 'compatibility_safe_import') {
       migrationsApplied = compat.status === 'older_db_auto_migratable';
 
-      // Re-register backup catalog & ONLY the initiating Super Admin's active session (whose user_id exists in restored DB)
       const insBak = db.prepare(`
         INSERT OR REPLACE INTO system_backups (
           id, filename, file_path, size_bytes, trigger_type, app_version, git_commit,
@@ -1450,11 +1765,12 @@ export class BackupService {
       }
     }
 
-    // 2C. Restore MeshCentral config.json when present inside authorized directories
-    if (parsed.meshConfigJson && typeof parsed.meshConfigJson === 'string') {
+    const isUploadedArchive = String(row.trigger_type || '').toLowerCase() === 'uploaded';
+    const allowMeshConfigRestore = !isUploadedArchive || Boolean(options?.restoreMeshConfig === true);
+    if (allowMeshConfigRestore && parsed.meshConfigJson && typeof parsed.meshConfigJson === 'string') {
       try {
-        const parsedMc = JSON.parse(parsed.meshConfigJson);
-        if (parsedMc && typeof parsedMc === 'object' && ('settings' in parsedMc || 'domains' in parsedMc)) {
+        const validMc = this.extractSafeMeshConfigIfValid(parsed.meshConfigJson);
+        if (validMc) {
           let targetConfigPath: string | undefined;
           try {
             const srvRow = db
@@ -1472,7 +1788,7 @@ export class BackupService {
             ].find((p) => isAllowedMeshConfigPath(p));
           }
           if (targetConfigPath && fs.existsSync(targetConfigPath) && !fs.lstatSync(targetConfigPath).isSymbolicLink()) {
-            fs.writeFileSync(targetConfigPath, parsed.meshConfigJson, { encoding: 'utf8', mode: 0o600 });
+            writeFileAtomicallySync(targetConfigPath, parsed.meshConfigJson, 0o600);
           }
         }
       } catch {
@@ -1480,7 +1796,6 @@ export class BackupService {
       }
     }
 
-    // 3. Restore verified raster Branding Assets into canonical BRANDING_DIR_PATH
     try {
       if (!fs.existsSync(BRANDING_DIR_PATH)) {
         fs.mkdirSync(BRANDING_DIR_PATH, { recursive: true });
@@ -1490,7 +1805,7 @@ export class BackupService {
         const resolvedTarget = path.resolve(realBrandingDir, safeAsset);
         if (!resolvedTarget.startsWith(realBrandingDir + path.sep)) return;
         if (!fs.existsSync(resolvedTarget) || !fs.lstatSync(resolvedTarget).isSymbolicLink()) {
-          fs.writeFileSync(resolvedTarget, rawBytes, { mode: 0o644 });
+          writeFileAtomicallySync(resolvedTarget, rawBytes, 0o644);
         }
       };
 
@@ -1527,7 +1842,7 @@ export class BackupService {
     return {
       success: true,
       restoredBackup: row,
-      preRestoreSafetyBackupId: safetyBackup.id,
+      preRestoreSafetyBackupId: safetyBackupId,
       migrationsApplied,
       compatibility: compat,
       message: migrationsApplied
@@ -1538,7 +1853,121 @@ export class BackupService {
     };
   }
 
-  public importUploadedBackup(payload: {
+  private capturePreRestoreMetadata(actorSessionId?: string) {
+    const preservedBackups = db.prepare('SELECT * FROM system_backups').all() as any[];
+    let actorSessionRow: any = null;
+    if (actorSessionId) {
+      const hashedActor = crypto.createHash('sha256').update(actorSessionId, 'utf8').digest('hex');
+      actorSessionRow = db
+        .prepare('SELECT * FROM auth_sessions WHERE token_hash = ? OR token_hash = ? LIMIT 1')
+        .get(actorSessionId, hashedActor);
+    }
+    return { preservedBackups, actorSessionRow };
+  }
+
+  public restoreFromBackup(
+    backupId: string,
+    resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import',
+    passphraseOverride?: string,
+    actorUsername = 'admin',
+    actorSessionId?: string,
+    options?: { restoreMeshConfig?: boolean }
+  ) {
+    const prep = this.prepareRestoreContext(backupId, resolutionMode, passphraseOverride);
+    if (!prep.ok) return prep.response;
+
+    const safetyBackup = this.createBackup({
+      triggerType: 'pre-restore',
+      notes: `Automatic safety snapshot before restoring ${prep.row.filename}`,
+      actorUsername
+    });
+    const { preservedBackups, actorSessionRow } = this.capturePreRestoreMetadata(actorSessionId);
+
+    if (resolutionMode === 'compatibility_safe_import') {
+      this.executeCompatibilitySafeImport(prep.parsed);
+    } else {
+      const staged = this.stageAndVerifyRestoreDbFile(prep.parsed.rawDbBase64);
+      if (!staged.ok) {
+        return { success: false, error: staged.error };
+      }
+      try {
+        void beforeDbCloseHook?.();
+      } catch {}
+      try {
+        this.performBinaryDatabaseSwapAndRestoreVault(staged.tempPath, prep.parsed.vaultKeyJson);
+      } finally {
+        try {
+          void afterDbReopenHook?.();
+        } catch {}
+      }
+    }
+
+    return this.finalizeRestoredStateAndAssets({
+      row: prep.row,
+      parsed: prep.parsed,
+      actualSchemaVersion: prep.actualSchemaVersion,
+      compat: prep.compat,
+      resolutionMode,
+      safetyBackupId: safetyBackup.id,
+      actorUsername,
+      preservedBackups,
+      actorSessionRow,
+      options
+    });
+  }
+
+  public async restoreFromBackupAsync(
+    backupId: string,
+    resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import',
+    passphraseOverride?: string,
+    actorUsername = 'admin',
+    actorSessionId?: string,
+    options?: { restoreMeshConfig?: boolean }
+  ) {
+    const prep = this.prepareRestoreContext(backupId, resolutionMode, passphraseOverride);
+    if (!prep.ok) return prep.response;
+
+    const safetyBackup = await this.createBackupAsync({
+      triggerType: 'pre-restore',
+      notes: `Automatic safety snapshot before restoring ${prep.row.filename}`,
+      actorUsername
+    });
+    const { preservedBackups, actorSessionRow } = this.capturePreRestoreMetadata(actorSessionId);
+
+    if (resolutionMode === 'compatibility_safe_import') {
+      this.executeCompatibilitySafeImport(prep.parsed);
+    } else {
+      const staged = this.stageAndVerifyRestoreDbFile(prep.parsed.rawDbBase64);
+      if (!staged.ok) {
+        return { success: false, error: staged.error };
+      }
+      try {
+        await beforeDbCloseHook?.();
+      } catch {}
+      try {
+        this.performBinaryDatabaseSwapAndRestoreVault(staged.tempPath, prep.parsed.vaultKeyJson);
+      } finally {
+        try {
+          await afterDbReopenHook?.();
+        } catch {}
+      }
+    }
+
+    return this.finalizeRestoredStateAndAssets({
+      row: prep.row,
+      parsed: prep.parsed,
+      actualSchemaVersion: prep.actualSchemaVersion,
+      compat: prep.compat,
+      resolutionMode,
+      safetyBackupId: safetyBackup.id,
+      actorUsername,
+      preservedBackups,
+      actorSessionRow,
+      options
+    });
+  }
+
+  private prepareUploadedBackupRecord(payload: {
     filename: string;
     base64Data?: string;
     rawBuffer?: Buffer;
@@ -1555,7 +1984,6 @@ export class BackupService {
     if (!bufferToWrite) {
       throw new Error('A valid base64-encoded .vrmm-backup.gz file payload is required.');
     }
-
     if (bufferToWrite.length < 32) {
       throw new Error('Uploaded backup file is empty or truncated.');
     }
@@ -1565,8 +1993,64 @@ export class BackupService {
     // Prefix on-disk filename with unique backupId so uploads can NEVER overwrite existing archives!
     const uniqueDiskFilename = sanitizeBackupFilename(`${backupId}-${safeDisplayFilename}`);
     const filePath = this.resolveVerifiedBackupFilePath(uniqueDiskFilename);
-
     const encrypted = isEncryptedArchiveBuffer(bufferToWrite);
+
+    return { bufferToWrite, backupId, safeDisplayFilename, filePath, encrypted };
+  }
+
+  private finalizeUploadedBackupRecord(params: {
+    bufferToWrite: Buffer;
+    backupId: string;
+    safeDisplayFilename: string;
+    filePath: string;
+    encrypted: boolean;
+    appVersion: string;
+    gitCommit: string;
+    dbSchemaVersion: number;
+    notes?: string;
+  }) {
+    const sha256Hash = crypto.createHash('sha256').update(params.bufferToWrite).digest('hex');
+
+    db.prepare(`
+      INSERT INTO system_backups (
+        id, filename, file_path, size_bytes, trigger_type, app_version, git_commit,
+        db_schema_version, sha256_hash, includes_branding, includes_mesh_config, notes,
+        encrypted, offsite_synced, offsite_location
+      ) VALUES (?, ?, ?, ?, 'uploaded', ?, ?, ?, ?, 1, 1, ?, ?, 0, 'local-only')
+    `).run(
+      params.backupId,
+      params.safeDisplayFilename,
+      params.filePath,
+      params.bufferToWrite.length,
+      params.appVersion,
+      params.gitCommit,
+      params.dbSchemaVersion,
+      sha256Hash,
+      params.notes || 'Uploaded external backup archive',
+      params.encrypted ? 1 : 0
+    );
+
+    this.enforceRetentionPolicy();
+
+    const compat = this.inspectCompatibility(params.dbSchemaVersion, params.appVersion, params.gitCommit);
+    return {
+      success: true,
+      backupId: params.backupId,
+      filename: params.safeDisplayFilename,
+      encrypted: params.encrypted,
+      compatibility: compat
+    };
+  }
+
+  public async importUploadedBackupAsync(payload: {
+    filename: string;
+    base64Data?: string;
+    rawBuffer?: Buffer;
+    passphrase?: string;
+    notes?: string;
+    preParsedManifest?: any;
+  }) {
+    const prep = this.prepareUploadedBackupRecord(payload);
     let appVersion = APP_VERSION;
     let gitCommit = APP_INSTALLED_COMMIT;
     let dbSchemaVersion = APP_SCHEMA_VERSION;
@@ -1577,7 +2061,7 @@ export class BackupService {
       dbSchemaVersion = Number(payload.preParsedManifest.dbSchemaVersion || dbSchemaVersion);
     } else {
       try {
-        const parsed = this.unpackArchiveBuffer(bufferToWrite, payload.passphrase);
+        const parsed = await this.unpackArchiveBufferAsync(prep.bufferToWrite, payload.passphrase);
         if (parsed?.format !== 'VITRINE_RMM_UNIFIED_BACKUP_V2' || !parsed?.manifest) {
           throw new Error('Unrecognized Vitrine backup manifest format.');
         }
@@ -1585,44 +2069,63 @@ export class BackupService {
         gitCommit = String(parsed.manifest.gitCommit || gitCommit);
         dbSchemaVersion = Number(parsed.manifest.dbSchemaVersion || dbSchemaVersion);
       } catch (err: any) {
-        if (encrypted && !payload.passphrase && !this.getBackupEncryptionPassphrase()) {
-          // Still allow staging encrypted archive if passphrase will be provided at restore time
-        } else {
+        if (!(prep.encrypted && !payload.passphrase && !this.getBackupEncryptionPassphrase())) {
           throw new Error(`Invalid or corrupted backup archive: ${err?.message || 'Unable to parse manifest'}`);
         }
       }
     }
 
-    fs.writeFileSync(filePath, bufferToWrite, { mode: 0o600 });
-    const sha256Hash = crypto.createHash('sha256').update(bufferToWrite).digest('hex');
-
-    db.prepare(`
-      INSERT INTO system_backups (
-        id, filename, file_path, size_bytes, trigger_type, app_version, git_commit,
-        db_schema_version, sha256_hash, includes_branding, includes_mesh_config, notes,
-        encrypted, offsite_synced, offsite_location
-      ) VALUES (?, ?, ?, ?, 'uploaded', ?, ?, ?, ?, 1, 1, ?, ?, 0, 'local-only')
-    `).run(
-      backupId,
-      safeDisplayFilename,
-      filePath,
-      bufferToWrite.length,
+    await writeFileAtomicallyAsync(prep.filePath, prep.bufferToWrite, 0o600);
+    return this.finalizeUploadedBackupRecord({
+      ...prep,
       appVersion,
       gitCommit,
       dbSchemaVersion,
-      sha256Hash,
-      payload.notes || 'Uploaded external backup archive',
-      encrypted ? 1 : 0
-    );
+      notes: payload.notes
+    });
+  }
 
-    const compat = this.inspectCompatibility(dbSchemaVersion, appVersion, gitCommit);
-    return {
-      success: true,
-      backupId,
-      filename: safeDisplayFilename,
-      encrypted,
-      compatibility: compat
-    };
+  public importUploadedBackup(payload: {
+    filename: string;
+    base64Data?: string;
+    rawBuffer?: Buffer;
+    passphrase?: string;
+    notes?: string;
+    preParsedManifest?: any;
+  }) {
+    const prep = this.prepareUploadedBackupRecord(payload);
+    let appVersion = APP_VERSION;
+    let gitCommit = APP_INSTALLED_COMMIT;
+    let dbSchemaVersion = APP_SCHEMA_VERSION;
+
+    if (payload.preParsedManifest) {
+      appVersion = String(payload.preParsedManifest.appVersion || appVersion);
+      gitCommit = String(payload.preParsedManifest.gitCommit || gitCommit);
+      dbSchemaVersion = Number(payload.preParsedManifest.dbSchemaVersion || dbSchemaVersion);
+    } else {
+      try {
+        const parsed = this.unpackArchiveBuffer(prep.bufferToWrite, payload.passphrase);
+        if (parsed?.format !== 'VITRINE_RMM_UNIFIED_BACKUP_V2' || !parsed?.manifest) {
+          throw new Error('Unrecognized Vitrine backup manifest format.');
+        }
+        appVersion = String(parsed.manifest.appVersion || appVersion);
+        gitCommit = String(parsed.manifest.gitCommit || gitCommit);
+        dbSchemaVersion = Number(parsed.manifest.dbSchemaVersion || dbSchemaVersion);
+      } catch (err: any) {
+        if (!(prep.encrypted && !payload.passphrase && !this.getBackupEncryptionPassphrase())) {
+          throw new Error(`Invalid or corrupted backup archive: ${err?.message || 'Unable to parse manifest'}`);
+        }
+      }
+    }
+
+    writeFileAtomicallySync(prep.filePath, prep.bufferToWrite, 0o600);
+    return this.finalizeUploadedBackupRecord({
+      ...prep,
+      appVersion,
+      gitCommit,
+      dbSchemaVersion,
+      notes: payload.notes
+    });
   }
 
   public deleteBackup(id: string) {

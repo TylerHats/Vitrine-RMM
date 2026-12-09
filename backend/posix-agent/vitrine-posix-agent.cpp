@@ -105,8 +105,9 @@ bool applyInboundResponsePayload(
     bool headlessMode,
     vitrine_posix::WsClient* ws,
     uint64_t& traySeq,
-    SeenTasksCache& seenTasks) {
-  vitrine_posix::syncTrayConfigFromResp(rJson, cfg, cfgPath, headlessMode);
+    SeenTasksCache& seenTasks,
+    bool* outRestartRequested) {
+  vitrine_posix::syncTrayConfigFromResp(rJson, cfg, cfgPath, headlessMode, trayDir, srvUrl, allowSelfSigned);
 
   if (const vitrine_posix::JsonVal* chats = rJson.get("unreadChats"); chats && chats->type == vitrine_posix::JsonVal::J_ARR) {
     for (const auto& ch : chats->arrVal) {
@@ -124,11 +125,26 @@ bool applyInboundResponsePayload(
       std::string tid = t.getStr("id");
       if (seenTasks.seenOrAdd(tid)) continue;
       bool keepRunning = vitrine_posix::executeAgentTask(
-          baseDir, trayDir, slug, srvUrl, token, deviceId, allowSelfSigned, headlessMode, t, ws, traySeq);
+          baseDir, trayDir, slug, srvUrl, token, deviceId, allowSelfSigned, headlessMode, t, ws, traySeq, outRestartRequested);
       if (!keepRunning) return false;
     }
   }
   return true;
+}
+
+void performCleanExecRestart(const std::vector<std::string>& origArgs) {
+  std::string selfExe = vitrine_posix::resolveCurrentExePath();
+  if (selfExe.empty() && !origArgs.empty()) selfExe = origArgs[0];
+  if (selfExe.empty()) return;
+  std::vector<std::string> args = origArgs;
+  if (args.empty()) args.push_back(selfExe);
+  else args[0] = selfExe;
+  std::vector<char*> argvPtrs;
+  argvPtrs.reserve(args.size() + 1);
+  for (auto& a : args) argvPtrs.push_back(&a[0]);
+  argvPtrs.push_back(nullptr);
+  vitrine_posix::closeAllFdsFrom(STDERR_FILENO + 1);
+  ::execv(selfExe.c_str(), argvPtrs.data());
 }
 
 }  // namespace
@@ -137,6 +153,10 @@ int main(int argc, char* argv[]) {
   ::signal(SIGPIPE, SIG_IGN);
   ::signal(SIGINT, handleSignal);
   ::signal(SIGTERM, handleSignal);
+
+  std::vector<std::string> origArgs;
+  origArgs.reserve(static_cast<size_t>(argc));
+  for (int i = 0; i < argc; ++i) origArgs.emplace_back(argv[i]);
 
   bool headlessFlag = false;
   bool onceFlag = false;
@@ -162,7 +182,7 @@ int main(int argc, char* argv[]) {
 #endif
 
   if (printVersion) {
-    std::printf("vitrine-posix-agent 3.1.0 (%s)\n", headlessFlag ? "headless" : "desktop");
+    std::printf("vitrine-posix-agent 3.2.0 (%s)\n", headlessFlag ? "headless" : "desktop");
     return 0;
   }
 
@@ -211,10 +231,71 @@ int main(int argc, char* argv[]) {
   uint64_t checkinCount = 0;
   uint64_t traySeq = 0;
   int64_t lastOkEpoch = 0;
-  int wsBackoffSec = 5;
-  std::time_t nextWsRetryAt = 0;
+  int64_t wsBackoffMs = 5000;
+  int64_t nextWsRetryMonoMs = 0;
+  int64_t lastFlushMonoMs = 0;
   SeenTasksCache seenTasks;
   std::string lastFileVaultStatus;
+
+  bool otaWatchActive = false;
+  bool otaWatchAutoRollback = true;
+  bool otaVerifiedPendingReport = false;
+  int64_t otaWatchStartMonoMs = vitrine_posix::getMonotonicMs();
+  {
+    std::string pendingPath = baseDir + "/ota-pending.json";
+    vitrine_posix::JsonVal pj;
+    if (vitrine_posix::parseJson(vitrine_posix::readTextFile(pendingPath), pj) && pj.type == vitrine_posix::JsonVal::J_OBJ) {
+      int64_t attempts = pj.getInt("attempts", 0) + 1;
+      otaWatchAutoRollback = pj.getBool("autoRollback", true);
+      if (otaWatchAutoRollback && attempts > 3) {
+        if (vitrine_posix::performPosixOtaRollback(baseDir, "Exceeded 3 startup verification attempts after OTA update", headlessFlag)) {
+          performCleanExecRestart(origArgs);
+          return 0;
+        }
+      }
+      vitrine_posix::JsonVal av;
+      av.type = vitrine_posix::JsonVal::J_NUM;
+      av.numVal = static_cast<double>(attempts);
+      pj.setObj("attempts", std::move(av));
+      vitrine_posix::writeTextFileAtomic(pendingPath, vitrine_posix::serializeJson(pj), 0644);
+      otaWatchActive = true;
+      otaWatchStartMonoMs = vitrine_posix::getMonotonicMs();
+    }
+  }
+  vitrine_posix::ensureLinuxTrayRunning(baseDir, headlessFlag);
+
+  auto appendOtaFields = [&](std::string& jsonPayload) {
+    std::string extra;
+    vitrine_posix::JsonVal rep;
+    if (vitrine_posix::parseJson(vitrine_posix::readTextFile(baseDir + "/ota-rollback-report.json"), rep)) {
+      extra = ",\"otaStatus\":\"rolled_back\",\"otaRollbackReason\":\"" +
+              vitrine_posix::jsonEscape(rep.getStr("reason", "Endpoint watchdog triggered rollback")) + "\"";
+    } else if (otaVerifiedPendingReport) {
+      extra = ",\"otaStatus\":\"verified\"";
+    }
+    if (!extra.empty() && jsonPayload.size() > 2 && jsonPayload.back() == '}') {
+      jsonPayload.pop_back();
+      jsonPayload += extra + "}";
+    }
+  };
+
+  auto handleServerAckOta = [&](const vitrine_posix::JsonVal& ackJson) {
+    if (ackJson.getBool("success", false)) {
+      if (otaWatchActive) {
+        otaWatchActive = false;
+        otaVerifiedPendingReport = true;
+        ::unlink((baseDir + "/ota-pending.json").c_str());
+        std::string cur = vitrine_posix::resolveCurrentExePath();
+        if (!cur.empty()) ::unlink((cur + ".ota.prev").c_str());
+        ::unlink((baseDir + "/vitrine-tray.py.ota.prev").c_str());
+        ::unlink((baseDir + "/VitrineHelper.ota.prev").c_str());
+        vitrine_posix::ensureLinuxTrayRunning(baseDir, headlessFlag);
+      } else if (otaVerifiedPendingReport) {
+        otaVerifiedPendingReport = false;
+      }
+      ::unlink((baseDir + "/ota-rollback-report.json").c_str());
+    }
+  };
 
   std::string variantStr = headlessFlag ? "posix-headless" :
 #ifdef __APPLE__
@@ -224,6 +305,13 @@ int main(int argc, char* argv[]) {
 #endif
 
   while (!g_stopRequested) {
+    if (otaWatchActive && otaWatchAutoRollback && (vitrine_posix::getMonotonicMs() - otaWatchStartMonoMs >= 90000LL)) {
+      if (vitrine_posix::performPosixOtaRollback(baseDir, "Timed out after 90s waiting for control-plane check-in after OTA update", headlessFlag)) {
+        performCleanExecRestart(origArgs);
+        return 0;
+      }
+      otaWatchActive = false;
+    }
     vitrine_posix::JsonVal cfg, ident;
     vitrine_posix::parseJson(vitrine_posix::readTextFile(cfgPath), cfg);
     bool hasIdent = vitrine_posix::parseJson(vitrine_posix::readTextFile(idPath), ident);
@@ -241,17 +329,19 @@ int main(int argc, char* argv[]) {
     bool insecure = ident.getBool("insecureTls", false) || cfg.getBool("AllowSelfSignedTls", false);
 
     if (hasIdent && !srv.empty() && !tok.empty() && !devId.empty()) {
-      std::time_t nowSec = std::time(nullptr);
+      int64_t nowMonoMs = vitrine_posix::getMonotonicMs();
 
       // 1. Primary Persistent WSS / WS WebSocket Session (unless inside exponential backoff window)
-      if (!onceFlag && nowSec >= nextWsRetryAt) {
+      if (!onceFlag && nowMonoMs >= nextWsRetryMonoMs) {
         vitrine_posix::WsClient ws;
         vitrine_posix::PosixPtyManager ptyMgr;
         vitrine_posix::PosixMediaManager mediaMgr;
+        vitrine_posix::PosixAsyncDispatcher asyncMgr(&ws);
         std::string wsUrl = buildWsUrl(srv, devId, variantStr);
         if (ws.connect(wsUrl, {{"x-vitrine-agent-token", tok}}, insecure, 8000)) {
-          std::time_t sessionStart = std::time(nullptr);
-          lastOkEpoch = static_cast<int64_t>(sessionStart);
+          int64_t sessionStartMonoMs = vitrine_posix::getMonotonicMs();
+          int64_t sessionStartEpoch = static_cast<int64_t>(std::time(nullptr));
+          lastOkEpoch = sessionStartEpoch;
           vitrine_posix::writeAgentStatusFile(trayDir, true, lastOkEpoch, lastOkEpoch, sleepSec, 101, "wss");
 
           std::string osTag =
@@ -261,22 +351,45 @@ int main(int argc, char* argv[]) {
             "linux";
 #endif
           ws.sendText("{\"type\":\"hello\",\"variant\":\"" + vitrine_posix::jsonEscape(variantStr) +
-                      "\",\"osType\":\"" + osTag + "\",\"version\":\"3.1.0-posix\"}");
+                      "\",\"osType\":\"" + osTag + "\",\"version\":\"3.2.0-posix\",\"trayVersion\":\"3.2.0\",\"protocolVersion\":2,\"capabilities\":[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\"]}");
 
           bool fullInv = (checkinCount % 24 == 0);
           checkinCount++;
           vitrine_posix::tryEscrowMacOsFileVault(baseDir, srv, tok, insecure, lastFileVaultStatus);
           std::string initTel = vitrine_posix::collectTelemetryPayload(sampler, devId, fullInv, headlessFlag, false);
+          appendOtaFields(initTel);
           ws.sendText("{\"type\":\"telemetry\",\"payload\":" + initTel + "}");
-          std::time_t lastTelemetrySent = std::time(nullptr);
+          int64_t lastTelemetryMonoMs = vitrine_posix::getMonotonicMs();
 
-          while (!g_stopRequested && ws.connected) {
-            vitrine_posix::flushTrayOutbox(trayDir, srv, tok, devId, insecure, &ws, headlessFlag);
+          while (!g_stopRequested && ws.connected.load()) {
+            int64_t loopMonoMs = vitrine_posix::getMonotonicMs();
+            if (otaWatchActive && otaWatchAutoRollback && (loopMonoMs - otaWatchStartMonoMs >= 90000LL)) {
+              asyncMgr.shutdown();
+              ptyMgr.closeAll();
+              mediaMgr.stop();
+              ws.close();
+              if (vitrine_posix::performPosixOtaRollback(baseDir, "Timed out after 90s waiting for WSS check-in ack after OTA update", headlessFlag)) {
+                performCleanExecRestart(origArgs);
+                return 0;
+              }
+              otaWatchActive = false;
+            }
+            if (loopMonoMs - lastFlushMonoMs >= 1500) {
+              vitrine_posix::flushTrayOutbox(trayDir, srv, tok, devId, insecure, &ws, headlessFlag);
+              lastFlushMonoMs = loopMonoMs;
+            }
 
             std::string frameText;
-            int pr = ws.pollMessage(1000, frameText);
+            bool isBinFrame = false;
+            int pr = ws.pollMessage(1000, frameText, isBinFrame);
             if (pr < 0) break;
             if (pr > 0) {
+              if (isBinFrame) {
+                if (frameText.size() >= 18 && frameText.compare(0, 4, "VFT1") == 0) {
+                  asyncMgr.handleBinaryVftFrame(reinterpret_cast<const uint8_t*>(frameText.data()), frameText.size());
+                }
+                continue;
+              }
               vitrine_posix::JsonVal msg;
               if (vitrine_posix::parseJson(frameText, msg) && msg.type == vitrine_posix::JsonVal::J_OBJ) {
                 std::string mtype = msg.getStr("type");
@@ -286,17 +399,27 @@ int main(int argc, char* argv[]) {
                   if (const vitrine_posix::JsonVal* tv = msg.get("task"); tv && tv->type == vitrine_posix::JsonVal::J_OBJ) {
                     std::string tid = tv->getStr("id");
                     if (!seenTasks.seenOrAdd(tid)) {
+                      bool restartReq = false;
                       if (!vitrine_posix::executeAgentTask(
-                              baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, *tv, &ws, traySeq)) {
+                              baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, *tv, &ws, traySeq, &restartReq)) {
+                        asyncMgr.shutdown();
                         ptyMgr.closeAll();
                         mediaMgr.stop();
                         ws.close();
+                        if (restartReq) performCleanExecRestart(origArgs);
                         return 0;
                       }
                     }
                   }
                 } else if (mtype == "rpc_exec") {
-                  vitrine_posix::handleRpcExec(ws, msg);
+                  asyncMgr.dispatchRpcExec(msg);
+                } else if (mtype == "fs_list") {
+                  asyncMgr.dispatchFsList(msg);
+                } else if (mtype == "fs_op") {
+                  asyncMgr.dispatchFsOp(msg);
+                } else if (mtype == "ft_open_write" || mtype == "ft_open_read" || mtype == "ft_credit" ||
+                           mtype == "ft_finish" || mtype == "ft_cancel") {
+                  asyncMgr.handleFtJson(mtype, msg);
                 } else if (mtype == "pty_open") {
                   ptyMgr.open(msg.getStr("ptyId"), msg.getStr("shell", "bash"),
                               msg.getStr("runAs", "system"),
@@ -312,7 +435,9 @@ int main(int argc, char* argv[]) {
                   ptyMgr.close(msg.getStr("ptyId"));
                 } else if (mtype == "media_start") {
                   mediaMgr.start(&ws, msg);
-                } else if (mtype == "media_stop" || mtype == "media_input" || mtype == "media_clipboard" || mtype == "ghost_launch" || mtype == "set_quality") {
+                } else if (mtype == "media_stop" || mtype == "media_input" || mtype == "media_clipboard" ||
+                           mtype == "ghost_launch" || mtype == "set_quality" || mtype == "select_monitor" ||
+                           mtype == "send_combo" || mtype == "send_sas") {
                   mediaMgr.handleControl(msg, mtype);
                 } else if (mtype == "remote_consent_prompt") {
                   const vitrine_posix::JsonVal* pv = msg.get("payload");
@@ -327,56 +452,70 @@ int main(int argc, char* argv[]) {
                                            "\",\"message\":\"" + vitrine_posix::jsonEscape(cmsg) + "\"}";
                     vitrine_posix::enqueueTrayInboxItem(trayDir, ++traySeq, noteJson, headlessFlag);
                   }
+                } else if (mtype == "tray_config") {
+                  vitrine_posix::syncTrayConfigFromResp(msg, cfg, cfgPath, headlessFlag, trayDir, srv, insecure);
                 } else if (mtype == "checkin_ack") {
                   lastOkEpoch = static_cast<int64_t>(std::time(nullptr));
                   vitrine_posix::writeAgentStatusFile(trayDir, true, lastOkEpoch, lastOkEpoch, sleepSec, 200, "wss");
+                  handleServerAckOta(msg);
+                  bool restartReq = false;
                   if (!applyInboundResponsePayload(
-                          msg, cfg, cfgPath, baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, &ws, traySeq, seenTasks)) {
+                          msg, cfg, cfgPath, baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, &ws, traySeq, seenTasks, &restartReq)) {
+                    asyncMgr.shutdown();
                     ptyMgr.closeAll();
                     mediaMgr.stop();
                     ws.close();
+                    if (restartReq) performCleanExecRestart(origArgs);
                     return 0;
                   }
                 }
               }
             }
 
-            std::time_t curNow = std::time(nullptr);
-            if (curNow - lastTelemetrySent >= sleepSec) {
+            int64_t curMonoMs = vitrine_posix::getMonotonicMs();
+            if (curMonoMs - lastTelemetryMonoMs >= sleepSec * 1000LL) {
               vitrine_posix::parseJson(vitrine_posix::readTextFile(cfgPath), cfg);
               sleepSec = std::max<int64_t>(10, std::min<int64_t>(3600, cfg.getInt("TelemetryIntervalSec", 25)));
               bool doFull = (checkinCount % 24 == 0);
               checkinCount++;
               if (doFull) vitrine_posix::tryEscrowMacOsFileVault(baseDir, srv, tok, insecure, lastFileVaultStatus);
               std::string telJson = vitrine_posix::collectTelemetryPayload(sampler, devId, doFull, headlessFlag, false);
+              appendOtaFields(telJson);
               if (!ws.sendText("{\"type\":\"telemetry\",\"payload\":" + telJson + "}")) break;
-              lastTelemetrySent = curNow;
-              lastOkEpoch = static_cast<int64_t>(curNow);
+              lastTelemetryMonoMs = curMonoMs;
+              lastOkEpoch = static_cast<int64_t>(std::time(nullptr));
               vitrine_posix::writeAgentStatusFile(trayDir, true, lastOkEpoch, lastOkEpoch, sleepSec, 200, "wss");
             }
           }
 
+          asyncMgr.shutdown();
           ptyMgr.closeAll();
           mediaMgr.stop();
           ws.close();
-          if (std::time(nullptr) - sessionStart >= 15) {
-            wsBackoffSec = 5;
+          int64_t endMonoMs = vitrine_posix::getMonotonicMs();
+          if (endMonoMs - sessionStartMonoMs >= 15000LL) {
+            wsBackoffMs = 5000;
           } else {
-            wsBackoffSec = std::min(60, wsBackoffSec * 2);
+            wsBackoffMs = std::min<int64_t>(60000, wsBackoffMs * 2);
           }
-          nextWsRetryAt = std::time(nullptr) + wsBackoffSec;
+          nextWsRetryMonoMs = endMonoMs + wsBackoffMs;
         } else {
-          wsBackoffSec = std::min(60, wsBackoffSec * 2);
-          nextWsRetryAt = std::time(nullptr) + wsBackoffSec;
+          wsBackoffMs = std::min<int64_t>(60000, wsBackoffMs * 2);
+          nextWsRetryMonoMs = vitrine_posix::getMonotonicMs() + wsBackoffMs;
         }
         if (g_stopRequested) break;
       }
 
       // 2. Automatic HTTP Fallback Check-in when WSS is unavailable or disconnected
-      vitrine_posix::flushTrayOutbox(trayDir, srv, tok, devId, insecure, nullptr, headlessFlag);
+      int64_t httpFlushMonoMs = vitrine_posix::getMonotonicMs();
+      if (httpFlushMonoMs - lastFlushMonoMs >= 1500) {
+        vitrine_posix::flushTrayOutbox(trayDir, srv, tok, devId, insecure, nullptr, headlessFlag);
+        lastFlushMonoMs = httpFlushMonoMs;
+      }
       bool fullInv = (checkinCount % 24 == 0);
       checkinCount++;
       std::string metricsJson = vitrine_posix::collectTelemetryPayload(sampler, devId, fullInv, headlessFlag, false);
+      appendOtaFields(metricsJson);
       vitrine_posix::HttpResponse hresp = vitrine_posix::httpPostJson(
           srv + "/api/agent/checkin",
           metricsJson,
@@ -388,8 +527,11 @@ int main(int argc, char* argv[]) {
       if (hresp.statusCode >= 200 && hresp.statusCode < 300 && vitrine_posix::parseJson(hresp.body, rJson)) {
         lastOkEpoch = attemptEpoch;
         vitrine_posix::writeAgentStatusFile(trayDir, true, lastOkEpoch, attemptEpoch, sleepSec, hresp.statusCode, "http");
+        handleServerAckOta(rJson);
+        bool restartReq = false;
         if (!applyInboundResponsePayload(
-                rJson, cfg, cfgPath, baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, nullptr, traySeq, seenTasks)) {
+                rJson, cfg, cfgPath, baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, nullptr, traySeq, seenTasks, &restartReq)) {
+          if (restartReq) performCleanExecRestart(origArgs);
           return 0;
         }
       } else {
@@ -401,13 +543,22 @@ int main(int argc, char* argv[]) {
 
     if (onceFlag) break;
 
-    int64_t slept = 0;
-    while (slept < sleepSec && !g_stopRequested) {
-      if (hasIdent && !srv.empty() && !tok.empty() && !devId.empty()) {
+    int64_t sleepEndMonoMs = vitrine_posix::getMonotonicMs() + sleepSec * 1000LL;
+    while (!g_stopRequested) {
+    if (otaWatchActive && otaWatchAutoRollback && (vitrine_posix::getMonotonicMs() - otaWatchStartMonoMs >= 90000LL)) {
+      if (vitrine_posix::performPosixOtaRollback(baseDir, "Timed out after 90s waiting for control-plane check-in after OTA update", headlessFlag)) {
+        performCleanExecRestart(origArgs);
+        return 0;
+      }
+      otaWatchActive = false;
+    }
+      int64_t curM = vitrine_posix::getMonotonicMs();
+      if (curM >= sleepEndMonoMs) break;
+      if (hasIdent && !srv.empty() && !tok.empty() && !devId.empty() && curM - lastFlushMonoMs >= 1500) {
         vitrine_posix::flushTrayOutbox(trayDir, srv, tok, devId, insecure, nullptr, headlessFlag);
+        lastFlushMonoMs = curM;
       }
       ::sleep(2);
-      slept += 2;
     }
   }
 

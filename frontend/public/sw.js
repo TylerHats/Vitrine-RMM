@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vitrine-rmm-cache-v2.6';
+const CACHE_NAME = 'vitrine-rmm-cache-v3.2.0';
 const APP_SHELL = ['/', '/index.html'];
 const NETWORK_FIRST_ASSETS = new Set(['/manifest.webmanifest', '/logo.png']);
 
@@ -45,7 +45,9 @@ self.addEventListener('fetch', (event) => {
           }
           return res;
         })
-        .catch(() => caches.match(req))
+        .catch(() =>
+          caches.match(req).then((cached) => cached || new Response('Offline', { status: 503, statusText: 'Service Unavailable' }))
+        )
     );
     return;
   }
@@ -54,11 +56,18 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', copy));
+          const contentType = res.headers.get('content-type') || '';
+          if (res && res.ok && res.type === 'basic' && contentType.includes('text/html')) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', copy));
+          }
           return res;
         })
-        .catch(() => caches.match('/index.html'))
+        .catch(() =>
+          caches
+            .match('/index.html')
+            .then((cached) => cached || new Response('Offline — please reconnect to Vitrine RMM.', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }))
+        )
     );
     return;
   }
@@ -67,13 +76,15 @@ self.addEventListener('fetch', (event) => {
     caches.match(req).then(
       (cached) =>
         cached ||
-        fetch(req).then((res) => {
-          if (res && res.status === 200 && res.type === 'basic') {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-          }
-          return res;
-        })
+        fetch(req)
+          .then((res) => {
+            if (res && res.status === 200 && res.type === 'basic') {
+              const copy = res.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+            }
+            return res;
+          })
+          .catch(() => new Response('Offline', { status: 503, statusText: 'Service Unavailable' }))
     )
   );
 });

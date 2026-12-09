@@ -4,6 +4,7 @@ import PDFDocument from 'pdfkit';
 import crypto from 'crypto';
 import { db, BRANDING_DIR_PATH, APP_VERSION } from '../../db/index.js';
 import { sendAlertEmailUsingStoredSettings } from '../smtp/index.js';
+import { parseUtcSqlTimestampMs, formatUtcSqlTimestamp } from '../../utils/time.js';
 
 export interface QbrScopeData {
   tenantId: string;
@@ -78,26 +79,49 @@ export function gatherQbrScopeData(tenantId?: string | null, allowedTenants: str
     (db.prepare(`SELECT COUNT(*) as c FROM devices ${activeWhere} AND quarantined = 1`).get(...params) as any)?.c || 0;
 
   const patchWhere =
-    scopedIds && scopedIds.length > 0 ? `WHERE d.tenant_id IN (${scopedIds.map(() => '?').join(',')})` : '';
+    scopedIds && scopedIds.length > 0
+      ? `WHERE COALESCE(d.lifecycle_state, 'active') = 'active' AND d.tenant_id IN (${scopedIds.map(() => '?').join(',')})`
+      : "WHERE COALESCE(d.lifecycle_state, 'active') = 'active'";
   const installedPatches =
     (
       db
         .prepare(
-          `SELECT COUNT(*) as c FROM patches p JOIN devices d ON p.device_id = d.id ${patchWhere}${patchWhere ? ' AND' : 'WHERE'} (p.status = 'Approved' OR p.status = 'Installed')`
+          `SELECT COUNT(*) as c FROM patches p JOIN devices d ON p.device_id = d.id ${patchWhere} AND p.status = 'Installed'`
         )
         .get(...params) as any
     )?.c || 0;
   const totalPatches =
     (db.prepare(`SELECT COUNT(*) as c FROM patches p JOIN devices d ON p.device_id = d.id ${patchWhere}`).get(...params) as any)?.c || 0;
 
+  const now = new Date();
+  const quarterStartDate = new Date(Date.UTC(now.getUTCFullYear(), Math.floor(now.getUTCMonth() / 3) * 3, 1, 0, 0, 0));
+  const quarterStartSql = formatUtcSqlTimestamp(quarterStartDate);
+
   const remediationCount =
     scopedIds && scopedIds.length > 0
       ? (
           db
-            .prepare(`SELECT COUNT(*) as c FROM remediation_logs r JOIN devices d ON r.device_id = d.id WHERE d.tenant_id IN (${scopedIds.map(() => '?').join(',')})`)
-            .get(...scopedIds) as any
+            .prepare(
+              `SELECT COUNT(*) as c
+               FROM remediation_logs r
+               JOIN devices d ON r.device_id = d.id
+               WHERE COALESCE(d.lifecycle_state, 'active') = 'active'
+                 AND d.tenant_id IN (${scopedIds.map(() => '?').join(',')})
+                 AND datetime(r.executed_at) >= datetime(?)`
+            )
+            .get(...scopedIds, quarterStartSql) as any
         )?.c || 0
-      : (db.prepare('SELECT COUNT(*) as c FROM remediation_logs').get() as any)?.c || 0;
+      : (
+          db
+            .prepare(
+              `SELECT COUNT(*) as c
+               FROM remediation_logs r
+               JOIN devices d ON r.device_id = d.id
+               WHERE COALESCE(d.lifecycle_state, 'active') = 'active'
+                 AND datetime(r.executed_at) >= datetime(?)`
+            )
+            .get(quarterStartSql) as any
+        )?.c || 0;
 
   const ticketCount =
     scopedIds && scopedIds.length > 0
@@ -108,11 +132,23 @@ export function gatherQbrScopeData(tenantId?: string | null, allowedTenants: str
                FROM psa_tickets p
                LEFT JOIN devices d ON p.device_id = d.id
                LEFT JOIN tenants t ON LOWER(p.client_name) = LOWER(t.name)
-               WHERE COALESCE(d.tenant_id, t.id) IN (${scopedIds.map(() => '?').join(',')})`
+               WHERE COALESCE(d.tenant_id, t.id) IN (${scopedIds.map(() => '?').join(',')})
+                 AND (d.id IS NULL OR COALESCE(d.lifecycle_state, 'active') = 'active')
+                 AND datetime(p.created_at) >= datetime(?)`
             )
-            .get(...scopedIds) as any
+            .get(...scopedIds, quarterStartSql) as any
         )?.c || 0
-      : (db.prepare('SELECT COUNT(*) as c FROM psa_tickets').get() as any)?.c || 0;
+      : (
+          db
+            .prepare(
+              `SELECT COUNT(*) as c
+               FROM psa_tickets p
+               LEFT JOIN devices d ON p.device_id = d.id
+               WHERE (d.id IS NULL OR COALESCE(d.lifecycle_state, 'active') = 'active')
+                 AND datetime(p.created_at) >= datetime(?)`
+            )
+            .get(quarterStartSql) as any
+        )?.c || 0;
 
   const dActiveWhere =
     scopedIds && scopedIds.length > 0
@@ -153,7 +189,6 @@ export function gatherQbrScopeData(tenantId?: string | null, allowedTenants: str
     tenantName = 'Scoped Managed Clients';
   }
 
-  const now = new Date();
   const qtr = `Q${Math.floor(now.getUTCMonth() / 3) + 1} ${now.getUTCFullYear()}`;
   return {
     tenantId: tenantId || 'all',
@@ -282,24 +317,26 @@ export async function generateQbrPdfBuffer(params: {
     doc.moveDown(0.35);
 
     const colX = [46, 175, 315, 370, 425, 488];
-    const hdrY = doc.y;
-    doc.rect(46, hdrY, doc.page.width - 92, 20).fill('#e2e8f0');
-    doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(8);
-    doc.text('Hostname', colX[0] + 6, hdrY + 6);
-    doc.text('Operating System', colX[1], hdrY + 6);
-    doc.text('Status', colX[2], hdrY + 6);
-    doc.text('Missing Patches', colX[3], hdrY + 6);
-    doc.text('Reboot', colX[4], hdrY + 6);
-    doc.text('Warranty', colX[5], hdrY + 6);
+    const drawTableHeader = (y: number): number => {
+      doc.rect(46, y, doc.page.width - 92, 20).fill('#e2e8f0');
+      doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(8);
+      doc.text('Hostname', colX[0] + 6, y + 6);
+      doc.text('Operating System', colX[1], y + 6);
+      doc.text('Status', colX[2], y + 6);
+      doc.text('Missing Patches', colX[3], y + 6);
+      doc.text('Reboot', colX[4], y + 6);
+      doc.text('Warranty', colX[5], y + 6);
+      return y + 22;
+    };
 
-    let rowY = hdrY + 22;
+    let rowY = drawTableHeader(doc.y);
     if (data.topEndpoints.length === 0) {
       doc.fillColor('#64748b').font('Helvetica').fontSize(9).text('No active endpoints found in this scope.', 52, rowY + 6);
     } else {
-      for (const ep of data.topEndpoints.slice(0, 15)) {
+      for (const ep of data.topEndpoints) {
         if (rowY > doc.page.height - 80) {
           doc.addPage();
-          rowY = 50;
+          rowY = drawTableHeader(50);
         }
         doc.fillColor('#1e293b').font('Helvetica-Bold').fontSize(8).text(ep.hostname.slice(0, 22), colX[0] + 6, rowY + 4);
         doc.fillColor('#475569').font('Helvetica').fontSize(8).text(ep.os_version.slice(0, 24), colX[1], rowY + 4);
@@ -342,7 +379,8 @@ export async function dispatchScheduledQbrReportsIfDue(): Promise<{ sentCount: n
   let sentCount = 0;
   const now = Date.now();
   for (const sched of schedules) {
-    const lastMs = sched.last_sent_at ? new Date(sched.last_sent_at).getTime() : 0;
+    const parsedLastMs = sched.last_sent_at ? parseUtcSqlTimestampMs(sched.last_sent_at) : 0;
+    const lastMs = Number.isNaN(parsedLastMs) ? 0 : parsedLastMs;
     const minIntervalDays = sched.frequency === 'weekly' ? 7 : sched.frequency === 'quarterly' ? 89 : 29;
     if (lastMs && now - lastMs < minIntervalDays * 86400_000) continue;
     const recipients = String(sched.recipients_csv || '')
@@ -370,16 +408,39 @@ export async function dispatchScheduledQbrReportsIfDue(): Promise<{ sentCount: n
   return { sentCount };
 }
 
-export function upsertQbrSchedule(params: { tenantId?: string | null; recipientsCsv: string; frequency?: string; enabled?: boolean }) {
+export function upsertQbrSchedule(params: {
+  id?: string | null;
+  tenantId?: string | null;
+  recipientsCsv: string;
+  frequency?: string;
+  enabled?: boolean;
+}) {
   const cleanRec = String(params.recipientsCsv || '').trim();
   if (!cleanRec) throw new Error('At least one recipient email is required.');
   const freq = ['weekly', 'monthly', 'quarterly'].includes(String(params.frequency || ''))
     ? String(params.frequency)
     : 'monthly';
+  const targetTenant = params.tenantId || 'all';
+  const enabledFlag = params.enabled === false ? 0 : 1;
+
+  const existingId = params.id ? String(params.id).trim() : '';
+  if (existingId) {
+    const existing = db.prepare('SELECT id FROM qbr_schedules WHERE id = ?').get(existingId) as { id: string } | undefined;
+    if (!existing) {
+      throw new Error('QBR schedule not found.');
+    }
+    db.prepare(`
+      UPDATE qbr_schedules
+      SET tenant_id = ?, recipients_csv = ?, frequency = ?, enabled = ?
+      WHERE id = ?
+    `).run(targetTenant, cleanRec, freq, enabledFlag, existingId);
+    return db.prepare('SELECT * FROM qbr_schedules WHERE id = ?').get(existingId);
+  }
+
   const id = `qbrs-${crypto.randomUUID().slice(0, 8)}`;
   db.prepare(`
     INSERT INTO qbr_schedules (id, tenant_id, recipients_csv, frequency, enabled)
     VALUES (?, ?, ?, ?, ?)
-  `).run(id, params.tenantId || 'all', cleanRec, freq, params.enabled === false ? 0 : 1);
+  `).run(id, targetTenant, cleanRec, freq, enabledFlag);
   return db.prepare('SELECT * FROM qbr_schedules WHERE id = ?').get(id);
 }

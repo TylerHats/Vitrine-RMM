@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cpu,
   CheckCircle,
@@ -44,6 +44,17 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
   const enableLabDemo = import.meta.env.VITE_ENABLE_LAB_DEMO === 'true';
   const canMutate = canMutateFleet(currentUser);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [statusBannerIsError, setStatusBannerIsError] = useState(false);
+  const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (bannerTimerRef.current !== null) clearTimeout(bannerTimerRef.current);
+    };
+  }, []);
 
   const tenantScopedDevices = useMemo(
     () => (selectedTenantId === 'all' ? devices : devices.filter((d) => d.tenant_id === selectedTenantId)),
@@ -59,8 +70,10 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
   const onlineCount = activeDevices.filter((d) => d.status === 'online').length;
   const rebootCount = activeDevices.filter((d) => d.pending_reboot === 1).length;
   const isolatedCount = activeDevices.filter((d) => d.quarantined === 1).length;
-  const bitlockerCount = tenantScopedDevices.filter((d) => d.bitlocker_status?.includes('Encrypted')).length;
-  const wssCount = activeDevices.filter((d) => Boolean(d.ws_connected) || d.agent_transport === 'wss').length;
+  const bitlockerCount = activeDevices.filter((d) => d.bitlocker_status?.includes('Encrypted')).length;
+  const smartFailingCount = activeDevices.filter((d) => d.smart_status === 'Failing').length;
+  const smartWarningCount = activeDevices.filter((d) => d.smart_status === 'Warning').length;
+  const smartIssueCount = smartFailingCount + smartWarningCount;
 
   const osBreakdown = useMemo(() => {
     const counts = { windows: 0, linux: 0, macos: 0 };
@@ -122,17 +135,35 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
     return targetTenants.map((t) => {
       const devs = devices.filter((d) => d.tenant_id === t.id && (d.lifecycle_state || 'active') === 'active');
       const online = devs.filter((d) => d.status === 'online').length;
-      const alerts = devs.filter((d) => d.quarantined === 1 || d.pending_reboot === 1 || d.smart_status !== 'Healthy').length;
+      const alerts = devs.filter(
+        (d) => d.quarantined === 1 || d.pending_reboot === 1 || d.smart_status === 'Failing' || d.smart_status === 'Warning'
+      ).length;
       return { tenant: t, total: devs.length, online, alerts };
     });
   }, [tenants, devices, selectedTenantId]);
 
   const handleSeedDemoLab = async () => {
-    const res = await seedDemoLabData();
-    if (res.success) {
-      setStatusBanner('Evaluation lab dataset seeded. Refreshing fleet inventory...');
-      onRefreshFleet?.();
-      setTimeout(() => setStatusBanner(null), 4000);
+    setStatusBanner(null);
+    setStatusBannerIsError(false);
+    try {
+      const res = await seedDemoLabData();
+      if (res.success !== false) {
+        setStatusBannerIsError(false);
+        setStatusBanner('Evaluation lab dataset seeded. Refreshing fleet inventory...');
+        onRefreshFleet?.();
+        if (bannerTimerRef.current !== null) clearTimeout(bannerTimerRef.current);
+        bannerTimerRef.current = setTimeout(() => {
+          if (mountedRef.current) setStatusBanner(null);
+        }, 4000);
+      } else {
+        setStatusBannerIsError(true);
+        setStatusBanner('Failed to seed evaluation lab dataset.');
+      }
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setStatusBannerIsError(true);
+        setStatusBanner(err instanceof Error ? err.message : 'Failed to seed evaluation lab dataset.');
+      }
     }
   };
 
@@ -154,8 +185,15 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
       </div>
 
       {statusBanner && (
-        <div className="glass-card" style={{ padding: '0.75rem 1.25rem', color: '#34d399', borderColor: 'rgba(16, 185, 129, 0.35)' }}>
-          ✓ {statusBanner}
+        <div
+          className="glass-card"
+          style={{
+            padding: '0.75rem 1.25rem',
+            color: statusBannerIsError ? 'var(--accent-danger)' : 'var(--accent-success)',
+            borderColor: statusBannerIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'
+          }}
+        >
+          {statusBannerIsError ? '⚠ ' : '✓ '}{statusBanner}
         </div>
       )}
 
@@ -181,11 +219,11 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
         >
           <div className="metric-header">
             <span className="metric-title">ONLINE AVAILABILITY</span>
-            <div className="metric-icon-wrap" style={{ background: 'rgba(16, 185, 129, 0.1)', color: '#10b981', borderColor: 'rgba(16, 185, 129, 0.25)' }}>
+            <div className="metric-icon-wrap" style={{ background: 'rgba(16, 185, 129, 0.1)', color: 'var(--accent-success)', borderColor: 'rgba(16, 185, 129, 0.25)' }}>
               <CheckCircle size={18} />
             </div>
           </div>
-          <div className="metric-value" style={{ color: '#34d399' }}>
+          <div className="metric-value" style={{ color: 'var(--accent-success)' }}>
             {((onlineCount / (totalCount || 1)) * 100).toFixed(0)}%
           </div>
           <div className="metric-subtext">Click to view online endpoints</div>
@@ -198,11 +236,11 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
         >
           <div className="metric-header">
             <span className="metric-title">PENDING REBOOTS</span>
-            <div className="metric-icon-wrap" style={{ background: 'rgba(245, 158, 11, 0.1)', color: '#f59e0b', borderColor: 'rgba(245, 158, 11, 0.25)' }}>
+            <div className="metric-icon-wrap" style={{ background: 'rgba(245, 158, 11, 0.1)', color: 'var(--accent-warning)', borderColor: 'rgba(245, 158, 11, 0.25)' }}>
               <RotateCcw size={18} />
             </div>
           </div>
-          <div className="metric-value" style={{ color: '#fbbf24' }}>{rebootCount}</div>
+          <div className="metric-value" style={{ color: 'var(--accent-warning)' }}>{rebootCount}</div>
           <div className="metric-subtext">Endpoints awaiting restart</div>
         </div>
 
@@ -213,11 +251,11 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
         >
           <div className="metric-header">
             <span className="metric-title">CYBER ISOLATED</span>
-            <div className="metric-icon-wrap" style={{ background: 'rgba(239, 68, 68, 0.1)', color: '#ef4444', borderColor: 'rgba(239, 68, 68, 0.25)' }}>
+            <div className="metric-icon-wrap" style={{ background: 'rgba(239, 68, 68, 0.1)', color: 'var(--accent-danger)', borderColor: 'rgba(239, 68, 68, 0.25)' }}>
               <ShieldAlert size={18} />
             </div>
           </div>
-          <div className="metric-value" style={{ color: isolatedCount > 0 ? '#f87171' : 'var(--text-main)' }}>
+          <div className="metric-value" style={{ color: isolatedCount > 0 ? 'var(--accent-danger)' : 'var(--text-main)' }}>
             {isolatedCount}
           </div>
           <div className="metric-subtext">Quarantined endpoints</div>
@@ -234,8 +272,40 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
               <HardDrive size={18} />
             </div>
           </div>
-          <div className="metric-value">{bitlockerCount} / {tenantScopedDevices.length}</div>
+          <div className="metric-value">{bitlockerCount} / {totalCount}</div>
           <div className="metric-subtext">BitLocker / LUKS / FileVault</div>
+        </div>
+
+        <div
+          className="glass-card glass-card-interactive"
+          style={{ cursor: 'pointer' }}
+          onClick={() =>
+            onNavigateDevices({
+              extraFilter: { field: 'smart_status', operator: 'is_not', value: 'Healthy' }
+            })
+          }
+        >
+          <div className="metric-header">
+            <span className="metric-title">SMART DISK HEALTH</span>
+            <div
+              className="metric-icon-wrap"
+              style={{
+                background: smartFailingCount > 0 ? 'rgba(239, 68, 68, 0.1)' : smartWarningCount > 0 ? 'rgba(245, 158, 11, 0.1)' : 'rgba(16, 185, 129, 0.1)',
+                color: smartFailingCount > 0 ? 'var(--accent-danger)' : smartWarningCount > 0 ? 'var(--accent-warning)' : 'var(--accent-success)',
+                borderColor: smartFailingCount > 0 ? 'rgba(239, 68, 68, 0.25)' : smartWarningCount > 0 ? 'rgba(245, 158, 11, 0.25)' : 'rgba(16, 185, 129, 0.25)'
+              }}
+            >
+              <HardDrive size={18} />
+            </div>
+          </div>
+          <div className="metric-value" style={{ color: smartFailingCount > 0 ? 'var(--accent-danger)' : smartWarningCount > 0 ? 'var(--accent-warning)' : 'var(--accent-success)' }}>
+            {smartIssueCount === 0 ? '100%' : smartIssueCount}
+          </div>
+          <div className="metric-subtext">
+            {smartIssueCount === 0
+              ? `${totalCount} healthy active drive(s)`
+              : `${smartFailingCount} failing • ${smartWarningCount} warning`}
+          </div>
         </div>
       </div>
 
@@ -272,15 +342,15 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <h3 style={{ margin: 0, fontSize: '1.02rem', fontWeight: 600 }}>Fleet Breakdown</h3>
               <span style={{ fontSize: '0.74rem', color: 'var(--text-dim)', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
-                <Wifi size={13} color="#38bdf8" /> {onlineCount} Online / {Math.max(0, totalCount - onlineCount)} Offline
+                <Wifi size={13} color="var(--primary)" /> {onlineCount} Online / {Math.max(0, totalCount - onlineCount)} Offline
               </span>
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
               {[
-                { key: 'windows', label: 'Windows', count: osBreakdown.windows, color: '#38bdf8' },
-                { key: 'linux', label: 'Linux', count: osBreakdown.linux, color: '#34d399' },
-                { key: 'macos', label: 'macOS', count: osBreakdown.macos, color: '#c084fc' }
+                { key: 'windows', label: 'Windows', count: osBreakdown.windows, color: 'var(--primary)' },
+                { key: 'linux', label: 'Linux', count: osBreakdown.linux, color: 'var(--accent-success)' },
+                { key: 'macos', label: 'macOS', count: osBreakdown.macos, color: 'var(--secondary)' }
               ].map((os) => {
                 const pct = totalCount > 0 ? Math.round((os.count / totalCount) * 100) : 0;
                 return (
@@ -321,9 +391,9 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
                     onClick={() => onNavigateDevices({ deviceRole: role })}
                   >
                     {role.toLowerCase().includes('laptop') ? (
-                      <Laptop size={12} color="#38bdf8" />
+                      <Laptop size={12} color="var(--primary)" />
                     ) : role.toLowerCase().includes('server') || role.toLowerCase().includes('hypervisor') ? (
-                      <Server size={12} color="#a78bfa" />
+                      <Server size={12} color="var(--secondary)" />
                     ) : (
                       <Monitor size={12} />
                     )}
@@ -340,7 +410,7 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
           <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <h3 style={{ margin: 0, fontSize: '1.02rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-                <AlertTriangle size={16} color="#fbbf24" /> Attention Required
+                <AlertTriangle size={16} color="var(--accent-warning)" /> Attention Required
               </h3>
               <button
                 type="button"
@@ -353,7 +423,7 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
             </div>
 
             {attentionDevices.length === 0 ? (
-              <div style={{ padding: '2rem 1rem', textAlign: 'center', color: '#34d399', fontSize: '0.85rem' }}>
+              <div style={{ padding: '2rem 1rem', textAlign: 'center', color: 'var(--accent-success)', fontSize: '0.85rem' }}>
                 All active endpoints are online, healthy, and encrypted.
               </div>
             ) : (
@@ -369,7 +439,7 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
                       gap: '0.65rem',
                       padding: '0.55rem 0.75rem',
                       borderRadius: '8px',
-                      background: 'rgba(255, 255, 255, 0.03)',
+                      background: 'var(--surface-panel-muted)',
                       border: '1px solid var(--glass-border)',
                       cursor: 'pointer'
                     }}
@@ -425,7 +495,7 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
                     style={{
                       padding: '0.85rem 1rem',
                       borderRadius: '10px',
-                      background: 'rgba(255, 255, 255, 0.03)',
+                      background: 'var(--surface-panel-muted)',
                       border: '1px solid var(--glass-border)',
                       cursor: 'pointer',
                       display: 'flex',
@@ -435,16 +505,16 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem' }}>
                       <strong style={{ fontSize: '0.86rem' }}>{tenant.name}</strong>
-                      <span style={{ fontSize: '0.72rem', color: '#34d399', fontWeight: 600 }}>
+                      <span style={{ fontSize: '0.72rem', color: 'var(--accent-success)', fontWeight: 600 }}>
                         {online}/{total} online
                       </span>
                     </div>
                     <div style={{ height: '5px', borderRadius: '3px', background: 'rgba(148, 163, 184, 0.16)', overflow: 'hidden' }}>
-                      <div style={{ width: `${pct}%`, height: '100%', background: pct >= 80 ? '#10b981' : '#f59e0b' }} />
+                      <div style={{ width: `${pct}%`, height: '100%', background: pct >= 80 ? 'var(--accent-success)' : 'var(--accent-warning)' }} />
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.7rem', color: 'var(--text-dim)' }}>
                       <span>{tenant.sites?.length || 0} location(s)</span>
-                      <span style={{ color: alerts > 0 ? '#fbbf24' : 'var(--text-dim)' }}>
+                      <span style={{ color: alerts > 0 ? 'var(--accent-warning)' : 'var(--text-dim)' }}>
                         {alerts > 0 ? `${alerts} flagged` : 'All clear'}
                       </span>
                     </div>

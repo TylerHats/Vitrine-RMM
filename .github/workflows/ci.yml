@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend Typecheck, Tests & Native Agents
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install native Windows & POSIX agent cross-compiler toolchains
+        run: |
+          sudo apt-get update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            python3 \
+            make \
+            g++ \
+            clang \
+            lld \
+            ffmpeg \
+            g++-mingw-w64-x86-64 \
+            binutils-mingw-w64-x86-64 \
+            g++-aarch64-linux-gnu
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Typecheck backend
+        working-directory: backend
+        run: npx tsc --noEmit
+
+      - name: Compile backend & native Windows/POSIX agent templates
+        working-directory: backend
+        run: |
+          npx tsc
+          bash windows-agent/build.sh
+          bash posix-agent/build.sh
+
+      - name: Run backend test suite
+        working-directory: backend
+        run: npm test
+
+  frontend:
+    name: Frontend Typecheck, Lint & Production Build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Typecheck frontend
+        working-directory: frontend
+        run: npx tsc -b --noEmit
+
+      - name: Lint frontend
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Build frontend production bundle
+        working-directory: frontend
+        run: npm run build
+
+  shell-scripts:
+    name: Installer & Uninstaller Shell Syntax Check
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate bash syntax for install.sh, uninstall.sh, and agent build scripts
+        run: |
+          bash -n install.sh
+          bash -n uninstall.sh
+          bash -n backend/windows-agent/build.sh backend/posix-agent/build.sh

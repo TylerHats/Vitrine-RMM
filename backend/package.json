@@ -1,16 +1,17 @@
 {
   "name": "vitrine-rmm-backend",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "type": "module",
-  "description": "Backend API and MeshCentral 2 bridge for Vitrine RMM",
+  "description": "Backend control plane and native WSS agent platform for Vitrine RMM",
   "main": "dist/server.js",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.19.0"
   },
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc && bash windows-agent/build.sh && bash posix-agent/build.sh",
     "start": "node dist/server.js",
+    "test": "node --import tsx --test tests/*.test.ts",
     "seed": "node --input-type=module -e \"import('./dist/db/index.js').then(m => m.initDatabase())\""
   },
   "dependencies": {
@@ -22,11 +23,11 @@
     "nodemailer": "^10.5.0",
     "pdfkit": "^0.21.0",
     "resedit": "^3.1.1",
-    "ws": "^8.18.0"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",
-    "@types/node": "^20.17.24",
+    "@types/node": "^22.10.0",
     "@types/nodemailer": "^8.0.2",
     "@types/pdfkit": "^0.17.7",
     "@types/ws": "^8.5.14",

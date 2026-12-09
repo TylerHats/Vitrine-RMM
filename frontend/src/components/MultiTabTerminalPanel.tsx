@@ -40,12 +40,15 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
   const wsRef = useRef<WebSocket | null>(null);
   const runAsRef = useRef(tab.runAs);
   const shellRef = useRef(tab.shell);
-  runAsRef.current = tab.runAs;
-  shellRef.current = tab.shell;
+
+  useEffect(() => {
+    runAsRef.current = tab.runAs;
+    shellRef.current = tab.shell;
+  }, [tab.runAs, tab.shell]);
 
   useEffect(() => {
     if (isActive && fitRef.current) {
-      setTimeout(() => {
+      const fitTimer = setTimeout(() => {
         try {
           fitRef.current?.fit();
           xtermRef.current?.focus();
@@ -53,8 +56,11 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
           if (s && s.readyState === WebSocket.OPEN && xtermRef.current) {
             s.send(JSON.stringify({ type: 'resize', cols: xtermRef.current.cols, rows: xtermRef.current.rows }));
           }
-        } catch {}
+        } catch {
+          // Ignore fit errors while tab transitions visibility
+        }
       }, 40);
+      return () => clearTimeout(fitTimer);
     }
   }, [isActive]);
 
@@ -65,6 +71,7 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
     let cancelled = false;
     let activeSocket: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempt = 0;
 
     const term = new XTerm({
       cursorBlink: true,
@@ -84,7 +91,9 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
     term.open(container);
     try {
       fitAddon.fit();
-    } catch {}
+    } catch {
+      // Ignore initial fit errors before container layout settles
+    }
     if (isActive) term.focus();
 
     xtermRef.current = term;
@@ -104,7 +113,9 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
         if (s && s.readyState === WebSocket.OPEN) {
           s.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
         }
-      } catch {}
+      } catch {
+        // Ignore fit errors during resize
+      }
     });
     resizeObs.observe(container);
 
@@ -116,7 +127,9 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
       try {
         const tRes = await fetchWsTicket();
         if (tRes?.ticket) ticketParam = `&ticket=${encodeURIComponent(tRes.ticket)}`;
-      } catch {}
+      } catch {
+        // Proceed without ticket; server enforces authentication
+      }
       if (cancelled) return;
 
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -129,12 +142,15 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
 
       socket.onopen = () => {
         if (!cancelled) {
+          reconnectAttempt = 0;
           wsRef.current = socket;
           setWsState('connected');
           try {
             fitAddon.fit();
             socket.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-          } catch {}
+          } catch {
+            // Ignore resize sync error on initial open
+          }
           if (isActive) term.focus();
         }
       };
@@ -159,9 +175,13 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
         setWsState('disconnected');
         setTerminalMode('unconnected');
         if (ev.code !== 1000 && ev.code !== 1008) {
+          const delayMs = Math.min(30000, 1000 * Math.pow(2, reconnectAttempt));
+          reconnectAttempt += 1;
           reconnectTimer = setTimeout(() => {
-            if (!cancelled) setReconnectSeq((n) => n + 1);
-          }, 2500);
+            if (!cancelled) {
+              void connectSocket();
+            }
+          }, delayMs);
         }
       };
 
@@ -170,7 +190,7 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
       };
     };
 
-    connectSocket();
+    void connectSocket();
 
     return () => {
       cancelled = true;
@@ -181,11 +201,15 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
       if (activeSocket) {
         try {
           activeSocket.close(1000, 'Tab closed');
-        } catch {}
+        } catch {
+          // Ignore close errors during cleanup
+        }
       }
       try {
         term.dispose();
-      } catch {}
+      } catch {
+        // Ignore terminal dispose errors during cleanup
+      }
       xtermRef.current = null;
       fitRef.current = null;
     };
@@ -193,6 +217,8 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
   }, [device.id, reconnectSeq]);
 
   const switchContext = (nextRunAs: 'system' | 'user', nextShell: string) => {
+    runAsRef.current = nextRunAs;
+    shellRef.current = nextShell;
     onUpdateTab({ runAs: nextRunAs, shell: nextShell });
     setTerminalMode('connecting');
     setTerminalModeReason(null);
@@ -371,7 +397,7 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.72rem', color: 'var(--text-dim)' }}>
         <span>Connected to terminal session as {identityBadge}.</span>
         {terminalMode === 'line_fallback' && (
-          <span style={{ color: '#fbbf24' }}>Basic command mode ({terminalModeReason || 'interactive shell unavailable'})</span>
+          <span style={{ color: 'var(--accent-warning)' }}>Basic command mode ({terminalModeReason || 'interactive shell unavailable'})</span>
         )}
       </div>
     </div>
@@ -410,14 +436,12 @@ export const MultiTabTerminalPanel: React.FC<MultiTabTerminalPanelProps> = ({
   };
 
   const handleCloseTab = (tabId: string) => {
-    setTabs((prev) => {
-      if (prev.length <= 1) return prev;
-      const filtered = prev.filter((t) => t.id !== tabId);
-      if (activeId === tabId && filtered[0]) {
-        setActiveId(filtered[0].id);
-      }
-      return filtered;
-    });
+    if (tabs.length <= 1) return;
+    const filtered = tabs.filter((t) => t.id !== tabId);
+    setTabs(filtered);
+    if (activeId === tabId && filtered[0]) {
+      setActiveId(filtered[0].id);
+    }
   };
 
   return (
@@ -439,9 +463,9 @@ export const MultiTabTerminalPanel: React.FC<MultiTabTerminalPanelProps> = ({
                   cursor: 'pointer',
                   fontSize: '0.76rem',
                   fontWeight: active ? 700 : 500,
-                  background: active ? 'rgba(0, 242, 254, 0.16)' : 'rgba(255, 255, 255, 0.04)',
-                  border: `1px solid ${active ? 'rgba(0, 242, 254, 0.45)' : 'var(--glass-border)'}`,
-                  color: active ? '#7dd3fc' : 'var(--text-muted)'
+                  background: active ? 'rgba(0, 242, 254, 0.16)' : 'var(--surface-panel-muted)',
+                  border: `1px solid ${active ? 'var(--primary)' : 'var(--glass-border)'}`,
+                  color: active ? 'var(--primary)' : 'var(--text-muted)'
                 }}
               >
                 <Terminal size={12} />

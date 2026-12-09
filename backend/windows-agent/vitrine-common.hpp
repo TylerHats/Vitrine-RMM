@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,6 +42,9 @@
 #endif
 #ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
 #define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 0x00002000
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
 #endif
 
 namespace vitrine {
@@ -129,8 +133,15 @@ inline std::string fmtUint64(uint64_t v) {
 }
 
 inline std::string fmtDouble(double v) {
-  char buf[48];
-  std::snprintf(buf, sizeof(buf), "%.6g", v);
+  if (!std::isfinite(v)) return "0";
+  if (v >= -9007199254740991.0 && v <= 9007199254740991.0) {
+    int64_t iv = static_cast<int64_t>(v);
+    if (static_cast<double>(iv) == v) {
+      return fmtInt(iv);
+    }
+  }
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.15g", v);
   return std::string(buf);
 }
 
@@ -214,7 +225,7 @@ class JsonParser {
   bool parse(JsonVal& out) {
     skipWs();
     if (pos_ >= s_.size()) return false;
-    return parseValue(out);
+    return parseValue(out, 0);
   }
 
  private:
@@ -304,7 +315,8 @@ class JsonParser {
     return false;
   }
 
-  bool parseValue(JsonVal& out) {
+  bool parseValue(JsonVal& out, int depth) {
+    if (depth > 64) return false;
     skipWs();
     if (pos_ >= s_.size()) return false;
     char c = s_[pos_];
@@ -322,7 +334,7 @@ class JsonParser {
         if (pos_ >= s_.size() || s_[pos_] != ':') return false;
         pos_++;
         JsonVal val;
-        if (!parseValue(val)) return false;
+        if (!parseValue(val, depth + 1)) return false;
         out.setObj(key, std::move(val));
         skipWs();
         if (pos_ < s_.size() && s_[pos_] == ',') { pos_++; continue; }
@@ -339,7 +351,7 @@ class JsonParser {
       if (pos_ < s_.size() && s_[pos_] == ']') { pos_++; return true; }
       while (pos_ < s_.size()) {
         JsonVal elem;
-        if (!parseValue(elem)) return false;
+        if (!parseValue(elem, depth + 1)) return false;
         out.arrVal.push_back(std::move(elem));
         skipWs();
         if (pos_ < s_.size() && s_[pos_] == ',') { pos_++; continue; }
@@ -458,6 +470,23 @@ inline bool ensureDirRecursive(const std::wstring& path) {
   return dirExists(path);
 }
 
+inline std::wstring getSystemBinaryPath(const wchar_t* relPath) {
+  wchar_t sysDir[MAX_PATH]{};
+  UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
+  if (len > 0 && len < MAX_PATH) {
+    return joinPath(std::wstring(sysDir, len), relPath);
+  }
+  return std::wstring(L"C:\\Windows\\System32\\") + relPath;
+}
+
+inline HMODULE loadSystemLibrary(const wchar_t* dllName) {
+  HMODULE h = GetModuleHandleW(dllName);
+  if (!h) {
+    h = LoadLibraryExW(dllName, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  }
+  return h;
+}
+
 inline void deleteDirectoryTreeNative(const std::wstring& dirPath, bool scheduleLockedOnReboot = true) {
   if (dirPath.empty()) return;
   DWORD attr = GetFileAttributesW(dirPath.c_str());
@@ -469,6 +498,13 @@ inline void deleteDirectoryTreeNative(const std::wstring& dirPath, bool schedule
     }
     return;
   }
+  // Never recurse into a directory reparse point / junction / symlink
+  if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    if (!RemoveDirectoryW(dirPath.c_str()) && scheduleLockedOnReboot) {
+      MoveFileExW(dirPath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+    return;
+  }
   WIN32_FIND_DATAW ffd{};
   std::wstring pattern = joinPath(dirPath, L"*");
   HANDLE hFind = FindFirstFileW(pattern.c_str(), &ffd);
@@ -476,7 +512,17 @@ inline void deleteDirectoryTreeNative(const std::wstring& dirPath, bool schedule
     do {
       if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0) continue;
       std::wstring child = joinPath(dirPath, ffd.cFileName);
-      if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+      if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+          if (!RemoveDirectoryW(child.c_str()) && scheduleLockedOnReboot) {
+            MoveFileExW(child.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+          }
+        } else {
+          if (!DeleteFileW(child.c_str()) && scheduleLockedOnReboot) {
+            MoveFileExW(child.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+          }
+        }
+      } else if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         deleteDirectoryTreeNative(child, scheduleLockedOnReboot);
       } else {
         if (ffd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) {
@@ -514,26 +560,191 @@ inline std::string readTextFile(const std::wstring& path) {
   return out;
 }
 
-inline bool writeBytesFile(const std::wstring& path, const void* data, size_t len) {
-  HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+inline bool readTrayIpcFileBounded(const std::wstring& path, std::string& outRaw, DWORD maxBytes = 65536) {
+  outRaw.clear();
+  HANDLE h = CreateFileW(
+      path.c_str(),
+      GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_DELETE,
+      nullptr,
+      OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL,
+      nullptr);
   if (h == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION bhfi{};
+  LARGE_INTEGER sz{};
+  if (!GetFileInformationByHandle(h, &bhfi) ||
+      (bhfi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+      !GetFileSizeEx(h, &sz) ||
+      sz.QuadPart <= 0 ||
+      sz.QuadPart > static_cast<LONGLONG>(maxBytes)) {
+    CloseHandle(h);
+    return false;
+  }
+  outRaw.resize(static_cast<size_t>(sz.QuadPart));
+  DWORD total = 0;
+  while (total < static_cast<DWORD>(sz.QuadPart)) {
+    DWORD chunk = 0;
+    if (!ReadFile(h, &outRaw[total], static_cast<DWORD>(sz.QuadPart) - total, &chunk, nullptr) || chunk == 0) break;
+    total += chunk;
+  }
+  CloseHandle(h);
+  outRaw.resize(total);
+  return total > 0;
+}
+
+inline bool fillRandomBytes(void* buf, size_t len) {
+  if (!buf || len == 0) return false;
+  typedef LONG (WINAPI *PFN_BCryptGenRandom)(PVOID, PUCHAR, ULONG, ULONG);
+  static HMODULE s_bc = nullptr;
+  static PFN_BCryptGenRandom s_fn = nullptr;
+  static bool s_init = false;
+  if (!s_init) {
+    s_bc = loadSystemLibrary(L"bcrypt.dll");
+    if (s_bc) {
+      s_fn = reinterpret_cast<PFN_BCryptGenRandom>(
+          reinterpret_cast<void*>(GetProcAddress(s_bc, "BCryptGenRandom")));
+    }
+    s_init = true;
+  }
+  if (s_fn && s_fn(nullptr, static_cast<PUCHAR>(buf), static_cast<ULONG>(len), 0x00000002 /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */) == 0) {
+    return true;
+  }
+  static volatile LONG64 s_seq = 0;
+  LARGE_INTEGER qpc{};
+  QueryPerformanceCounter(&qpc);
+  uint64_t seed = GetTickCount64() ^
+                  static_cast<uint64_t>(qpc.QuadPart) ^
+                  (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^
+                  (static_cast<uint64_t>(GetCurrentThreadId()) << 16) ^
+                  static_cast<uint64_t>(InterlockedIncrement64(&s_seq));
+  uint8_t* out = static_cast<uint8_t*>(buf);
+  for (size_t i = 0; i < len; ++i) {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    out[i] = static_cast<uint8_t>(seed & 0xFF);
+  }
+  return true;
+}
+
+inline std::string randomHexStr(size_t numBytes = 8) {
+  std::vector<uint8_t> rnd(numBytes, 0);
+  fillRandomBytes(rnd.data(), rnd.size());
+  std::string out(numBytes * 2, '0');
+  for (size_t i = 0; i < numBytes; ++i) {
+    char pair[3]{};
+    std::snprintf(pair, sizeof(pair), "%02x", static_cast<unsigned int>(rnd[i]));
+    out[i * 2] = pair[0];
+    out[i * 2 + 1] = pair[1];
+  }
+  return out;
+}
+
+inline bool writeBytesWithHandle(HANDLE h, const void* data, size_t len) {
   size_t written = 0;
   const uint8_t* ptr = static_cast<const uint8_t*>(data);
   while (written < len) {
     DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - written, 65536));
     DWORD got = 0;
     if (!WriteFile(h, ptr + written, chunk, &got, nullptr) || got == 0) {
-      CloseHandle(h);
       return false;
     }
     written += got;
   }
-  CloseHandle(h);
   return true;
+}
+
+inline bool writeBytesFile(const std::wstring& path, const void* data, size_t len) {
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  bool ok = writeBytesWithHandle(h, data, len);
+  CloseHandle(h);
+  return ok;
 }
 
 inline bool writeTextFile(const std::wstring& path, const std::string& content) {
   return writeBytesFile(path, content.data(), content.size());
+}
+
+inline bool writeTextFileExclusive(const std::wstring& path, const std::string& content) {
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  bool ok = writeBytesWithHandle(h, content.data(), content.size());
+  CloseHandle(h);
+  if (!ok) DeleteFileW(path.c_str());
+  return ok;
+}
+
+inline bool writeTextFileAtomic(const std::wstring& path, const std::string& content) {
+  DWORD existingAttr = GetFileAttributesW(path.c_str());
+  if (existingAttr != INVALID_FILE_ATTRIBUTES && (existingAttr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return false;
+  }
+  std::wstring tmp = path + L".tmp." + utf8ToWide(fmtUint64(GetCurrentProcessId())) + L"." + utf8ToWide(randomHexStr(8));
+  HANDLE h = CreateFileW(
+      tmp.c_str(),
+      GENERIC_WRITE,
+      0,
+      nullptr,
+      CREATE_NEW,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  bool ok = writeBytesWithHandle(h, content.data(), content.size());
+  if (ok) FlushFileBuffers(h);
+  CloseHandle(h);
+  if (!ok) {
+    DeleteFileW(tmp.c_str());
+    return false;
+  }
+  if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DeleteFileW(tmp.c_str());
+    return false;
+  }
+  return true;
+}
+
+inline bool writeAdminOnlyTextFileAtomic(const std::wstring& path, const std::string& content) {
+  DWORD existingAttr = GetFileAttributesW(path.c_str());
+  if (existingAttr != INVALID_FILE_ATTRIBUTES && (existingAttr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return false;
+  }
+  PSECURITY_DESCRIPTOR pSd = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1, &pSd, nullptr) ||
+      !pSd) {
+    return false;
+  }
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = pSd;
+  sa.bInheritHandle = FALSE;
+
+  std::wstring tmp = path + L".tmp." + utf8ToWide(fmtUint64(GetCurrentProcessId())) + L"." + utf8ToWide(randomHexStr(8));
+  HANDLE h = CreateFileW(
+      tmp.c_str(),
+      GENERIC_WRITE,
+      0,
+      &sa,
+      CREATE_NEW,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr);
+  LocalFree(pSd);
+  if (h == INVALID_HANDLE_VALUE) return false;
+
+  bool ok = writeBytesWithHandle(h, content.data(), content.size());
+  if (ok) FlushFileBuffers(h);
+  CloseHandle(h);
+  if (!ok) {
+    DeleteFileW(tmp.c_str());
+    return false;
+  }
+  if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DeleteFileW(tmp.c_str());
+    return false;
+  }
+  return true;
 }
 
 inline int64_t getCurrentUnixEpochSec() {
@@ -613,22 +824,97 @@ inline ParsedUrl crackHttpUrl(const std::string& url) {
   return out;
 }
 
+struct WinHttpCancelCtx {
+  CRITICAL_SECTION cs{};
+  volatile LONG cancelled = 0;
+  volatile LONG closingReq = 0;
+  HINTERNET hReq = nullptr;
+  bool csInit = false;
+
+  WinHttpCancelCtx() {
+    InitializeCriticalSection(&cs);
+    csInit = true;
+  }
+  ~WinHttpCancelCtx() {
+    cancel();
+    if (csInit) {
+      DeleteCriticalSection(&cs);
+      csInit = false;
+    }
+  }
+  WinHttpCancelCtx(const WinHttpCancelCtx&) = delete;
+  WinHttpCancelCtx& operator=(const WinHttpCancelCtx&) = delete;
+
+  void reset() {
+    if (csInit) EnterCriticalSection(&cs);
+    InterlockedExchange(&cancelled, 0);
+    hReq = nullptr;
+    if (csInit) LeaveCriticalSection(&cs);
+  }
+
+  bool attachRequest(HINTERNET req) {
+    if (!req) return false;
+    if (csInit) EnterCriticalSection(&cs);
+    bool ok = (InterlockedCompareExchange(&cancelled, 0, 0) == 0);
+    if (ok) hReq = req;
+    if (csInit) LeaveCriticalSection(&cs);
+    return ok;
+  }
+
+  HINTERNET detachRequest() {
+    if (csInit) EnterCriticalSection(&cs);
+    HINTERNET r = hReq;
+    hReq = nullptr;
+    if (csInit) LeaveCriticalSection(&cs);
+    return r;
+  }
+
+  void waitForPendingCancelClose() {
+    while (InterlockedCompareExchange(&closingReq, 0, 0) != 0) {
+      Sleep(1);
+    }
+  }
+
+  void cancel() {
+    InterlockedExchange(&cancelled, 1);
+    HINTERNET r = nullptr;
+    if (csInit) EnterCriticalSection(&cs);
+    r = hReq;
+    hReq = nullptr;
+    if (r) InterlockedIncrement(&closingReq);
+    if (csInit) LeaveCriticalSection(&cs);
+    if (r) {
+      WinHttpCloseHandle(r);
+      InterlockedDecrement(&closingReq);
+    }
+  }
+
+  bool isCancelled() const {
+    return InterlockedCompareExchange(const_cast<LONG*>(&cancelled), 0, 0) != 0;
+  }
+};
+
 inline HttpResponse httpRequest(
     const std::string& url,
     const std::string& method,
     const std::string& body,
     const std::vector<std::pair<std::string, std::string>>& headers,
     bool allowSelfSignedTls,
-    DWORD timeoutMs = 15000) {
+    DWORD timeoutMs = 15000,
+    WinHttpCancelCtx* cancelCtx = nullptr) {
   HttpResponse resp;
+  if (cancelCtx && cancelCtx->isCancelled()) {
+    resp.error = "Request cancelled";
+    return resp;
+  }
   ParsedUrl u = crackHttpUrl(url);
   if (!u.valid) {
     resp.error = "Invalid URL: " + url;
     return resp;
   }
 
-  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.2.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.2.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!hSession) {
     resp.error = "WinHttpOpen failed";
     return resp;
@@ -665,6 +951,16 @@ inline HttpResponse httpRequest(
     hdrBlock += utf8ToWide(kv.first) + L": " + utf8ToWide(kv.second) + L"\r\n";
   }
 
+  if (cancelCtx) {
+    if (!cancelCtx->attachRequest(hReq)) {
+      WinHttpCloseHandle(hReq);
+      WinHttpCloseHandle(hConn);
+      WinHttpCloseHandle(hSession);
+      resp.error = "Request cancelled";
+      return resp;
+    }
+  }
+
   BOOL ok = WinHttpSendRequest(
       hReq,
       hdrBlock.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdrBlock.c_str(),
@@ -674,15 +970,20 @@ inline HttpResponse httpRequest(
       static_cast<DWORD>(body.size()),
       0);
 
-  if (ok && WinHttpReceiveResponse(hReq, nullptr)) {
+  if (ok && (!cancelCtx || !cancelCtx->isCancelled()) && WinHttpReceiveResponse(hReq, nullptr)) {
     DWORD code = 0, codeSz = sizeof(code);
     WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &codeSz, WINHTTP_NO_HEADER_INDEX);
     resp.statusCode = static_cast<int>(code);
 
     DWORD avail = 0;
     const size_t kMaxBytes = 64 * 1024 * 1024;
-    while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
-      if (resp.body.size() + avail > kMaxBytes) break;
+    while ((!cancelCtx || !cancelCtx->isCancelled()) && WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+      if (resp.body.size() + avail > kMaxBytes) {
+        resp.statusCode = 0;
+        resp.body.clear();
+        resp.error = "Response exceeded maximum allowed size";
+        break;
+      }
       size_t cur = resp.body.size();
       resp.body.resize(cur + avail);
       DWORD readGot = 0;
@@ -693,24 +994,49 @@ inline HttpResponse httpRequest(
       resp.body.resize(cur + readGot);
     }
   } else {
-    resp.error = "WinHttp request failed (err=" + fmtInt(GetLastError()) + ")";
+    resp.error = (cancelCtx && cancelCtx->isCancelled())
+        ? "Request cancelled"
+        : ("WinHttp request failed (err=" + fmtInt(GetLastError()) + ")");
   }
 
-  WinHttpCloseHandle(hReq);
+  if (cancelCtx) {
+    HINTERNET owned = cancelCtx->detachRequest();
+    if (owned) WinHttpCloseHandle(owned);
+    cancelCtx->waitForPendingCancelClose();
+  } else {
+    WinHttpCloseHandle(hReq);
+  }
   WinHttpCloseHandle(hConn);
   WinHttpCloseHandle(hSession);
   return resp;
 }
 
-inline bool httpDownloadToFile(const std::string& url, const std::wstring& destPath, bool allowSelfSignedTls, std::string& outErr, DWORD timeoutMs = 30000) {
-  HttpResponse res = httpRequest(url, "GET", "", {}, allowSelfSignedTls, timeoutMs);
+inline bool httpDownloadToFile(
+    const std::string& url,
+    const std::wstring& destPath,
+    bool allowSelfSignedTls,
+    std::string& outErr,
+    DWORD timeoutMs = 30000,
+    const std::vector<std::pair<std::string, std::string>>& headers = {},
+    WinHttpCancelCtx* cancelCtx = nullptr) {
+  HttpResponse res = httpRequest(url, "GET", "", headers, allowSelfSignedTls, timeoutMs, cancelCtx);
+  if (cancelCtx && cancelCtx->isCancelled()) {
+    outErr = "Download cancelled";
+    return false;
+  }
   if (res.statusCode < 200 || res.statusCode >= 300 || res.body.empty()) {
     outErr = res.error.empty() ? ("HTTP " + fmtInt(res.statusCode) + " downloading " + url) : res.error;
     return false;
   }
   std::wstring tmp = destPath + L".tmp";
   if (!writeBytesFile(tmp, res.body.data(), res.body.size())) {
+    DeleteFileW(tmp.c_str());
     outErr = "Failed to write temporary download file";
+    return false;
+  }
+  if (cancelCtx && cancelCtx->isCancelled()) {
+    DeleteFileW(tmp.c_str());
+    outErr = "Download cancelled";
     return false;
   }
   if (!MoveFileExW(tmp.c_str(), destPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
@@ -738,6 +1064,13 @@ enum VitrineWsBufferType : DWORD {
 
 class WinHttpWsClient {
  public:
+  struct WsMessage {
+    bool isBinary = false;
+    std::string data;
+  };
+
+  static constexpr size_t kMaxRxQueueSize = 4096;
+
   HINTERNET hSession = nullptr;
   HINTERNET hConn = nullptr;
   HINTERNET hWs = nullptr;
@@ -747,7 +1080,7 @@ class WinHttpWsClient {
   CRITICAL_SECTION sendCs{};
   bool csInitialized = false;
   volatile LONG closedFlag = 1;
-  std::vector<std::string> rxQueue;
+  std::deque<WsMessage> rxQueue;
 
   typedef HINTERNET(WINAPI * FnCompleteUpgrade)(HINTERNET, DWORD_PTR);
   typedef DWORD(WINAPI * FnWsSend)(HINTERNET, DWORD, PVOID, DWORD);
@@ -757,6 +1090,7 @@ class WinHttpWsClient {
   FnWsSend fnSend = nullptr;
   FnWsReceive fnReceive = nullptr;
   FnWsClose fnClose = nullptr;
+  FnWsClose fnShutdown = nullptr;
 
   WinHttpWsClient() {
     InitializeCriticalSection(&queueCs);
@@ -785,24 +1119,44 @@ class WinHttpWsClient {
   static DWORD WINAPI readerThreadProc(LPVOID param) {
     auto* self = static_cast<WinHttpWsClient*>(param);
     std::string accum;
-    std::vector<char> buf(16384);
-    while (self->isConnected()) {
+    bool inFragment = false;
+    bool msgIsBinary = false;
+    std::vector<char> buf(65536);
+    for (;;) {
+      HINTERNET wsHandle = nullptr;
+      EnterCriticalSection(&self->sendCs);
+      if (InterlockedCompareExchange(&self->closedFlag, 0, 0) == 0 && self->hWs != nullptr) {
+        wsHandle = self->hWs;
+      }
+      LeaveCriticalSection(&self->sendCs);
+      if (!wsHandle) break;
+
       DWORD bytesRead = 0;
       DWORD bufType = 0;
-      DWORD err = self->fnReceive(self->hWs, buf.data(), static_cast<DWORD>(buf.size()), &bytesRead, &bufType);
+      DWORD err = self->fnReceive(wsHandle, buf.data(), static_cast<DWORD>(buf.size()), &bytesRead, &bufType);
       if (err != ERROR_SUCCESS) break;
       if (bufType == VWS_CLOSE) break;
       if (bufType == VWS_UTF8_FRAGMENT || bufType == VWS_UTF8_MESSAGE ||
           bufType == VWS_BINARY_FRAGMENT || bufType == VWS_BINARY_MESSAGE) {
+        if (!inFragment) {
+          msgIsBinary = (bufType == VWS_BINARY_FRAGMENT || bufType == VWS_BINARY_MESSAGE);
+        }
         if (bytesRead > 0) {
-          if (accum.size() + bytesRead > 4 * 1024 * 1024) break;
+          if (accum.size() + bytesRead > 8 * 1024 * 1024) break;
           accum.append(buf.data(), bytesRead);
         }
-        if (bufType == VWS_UTF8_MESSAGE || bufType == VWS_BINARY_MESSAGE) {
+        if (bufType == VWS_UTF8_FRAGMENT || bufType == VWS_BINARY_FRAGMENT) {
+          inFragment = true;
+        } else {
           EnterCriticalSection(&self->queueCs);
-          self->rxQueue.push_back(std::move(accum));
+          if (self->rxQueue.size() >= kMaxRxQueueSize) {
+            self->rxQueue.pop_front();
+          }
+          self->rxQueue.push_back(WsMessage{msgIsBinary, std::move(accum)});
           LeaveCriticalSection(&self->queueCs);
           accum.clear();
+          inFragment = false;
+          msgIsBinary = false;
           if (self->msgEvent) SetEvent(self->msgEvent);
         }
       }
@@ -819,8 +1173,7 @@ class WinHttpWsClient {
       DWORD timeoutMs = 10000) {
     close();
 
-    HMODULE hWinHttp = GetModuleHandleW(L"winhttp.dll");
-    if (!hWinHttp) hWinHttp = LoadLibraryW(L"winhttp.dll");
+    HMODULE hWinHttp = loadSystemLibrary(L"winhttp.dll");
     if (!hWinHttp) return false;
 
     auto fnUpgrade = reinterpret_cast<FnCompleteUpgrade>(
@@ -831,6 +1184,8 @@ class WinHttpWsClient {
         reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpWebSocketReceive")));
     fnClose = reinterpret_cast<FnWsClose>(
         reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpWebSocketClose")));
+    fnShutdown = reinterpret_cast<FnWsClose>(
+        reinterpret_cast<void*>(GetProcAddress(hWinHttp, "WinHttpWebSocketShutdown")));
     if (!fnUpgrade || !fnSend || !fnReceive || !fnClose) return false;
 
     std::string httpEquiv = wsUrl;
@@ -844,7 +1199,7 @@ class WinHttpWsClient {
     if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return false;
 
-    WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, INFINITE);
+    WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, 0);
     DWORD secProto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
     WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secProto, sizeof(secProto));
 
@@ -889,7 +1244,9 @@ class WinHttpWsClient {
       return false;
     }
 
+    EnterCriticalSection(&queueCs);
     rxQueue.clear();
+    LeaveCriticalSection(&queueCs);
     if (msgEvent) ResetEvent(msgEvent);
     InterlockedExchange(&closedFlag, 0);
     hReaderThread = CreateThread(nullptr, 0, readerThreadProc, this, 0, nullptr);
@@ -901,8 +1258,12 @@ class WinHttpWsClient {
   }
 
   bool sendText(const std::string& utf8Text) {
-    if (!isConnected() || !fnSend) return false;
+    if (!fnSend) return false;
     EnterCriticalSection(&sendCs);
+    if (InterlockedCompareExchange(&closedFlag, 0, 0) != 0 || !hWs) {
+      LeaveCriticalSection(&sendCs);
+      return false;
+    }
     DWORD err = fnSend(hWs, VWS_UTF8_MESSAGE,
         utf8Text.empty() ? nullptr : const_cast<char*>(utf8Text.data()),
         static_cast<DWORD>(utf8Text.size()));
@@ -915,8 +1276,12 @@ class WinHttpWsClient {
   }
 
   bool sendBinary(const void* data, size_t len) {
-    if (!isConnected() || !fnSend) return false;
+    if (!fnSend) return false;
     EnterCriticalSection(&sendCs);
+    if (InterlockedCompareExchange(&closedFlag, 0, 0) != 0 || !hWs) {
+      LeaveCriticalSection(&sendCs);
+      return false;
+    }
     DWORD err = fnSend(hWs, VWS_BINARY_MESSAGE,
         (data && len > 0) ? const_cast<void*>(data) : nullptr,
         static_cast<DWORD>(len));
@@ -928,39 +1293,56 @@ class WinHttpWsClient {
     return true;
   }
 
-  bool popMessage(std::string& outMsg) {
+  bool popMessage(WsMessage& outMsg) {
     EnterCriticalSection(&queueCs);
     if (rxQueue.empty()) {
       LeaveCriticalSection(&queueCs);
       return false;
     }
     outMsg = std::move(rxQueue.front());
-    rxQueue.erase(rxQueue.begin());
+    rxQueue.pop_front();
     LeaveCriticalSection(&queueCs);
+    return true;
+  }
+
+  bool popMessage(std::string& outMsg) {
+    WsMessage m;
+    if (!popMessage(m)) return false;
+    outMsg = std::move(m.data);
     return true;
   }
 
   void close() {
     InterlockedExchange(&closedFlag, 1);
-    if (hWs && fnClose) {
-      EnterCriticalSection(&sendCs);
-      fnClose(hWs, 1000 /* WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS */, nullptr, 0);
-      LeaveCriticalSection(&sendCs);
-    }
+    EnterCriticalSection(&sendCs);
     if (hWs) {
-      WinHttpCloseHandle(hWs);
-      hWs = nullptr;
+      if (fnShutdown) {
+        fnShutdown(hWs, 1000 /* WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS */, nullptr, 0);
+      } else if (fnClose) {
+        fnClose(hWs, 1000, nullptr, 0);
+      }
     }
-    if (hConn) {
-      WinHttpCloseHandle(hConn);
-      hConn = nullptr;
-    }
-    if (hSession) {
-      WinHttpCloseHandle(hSession);
-      hSession = nullptr;
-    }
+    LeaveCriticalSection(&sendCs);
+
     if (hReaderThread) {
-      WaitForSingleObject(hReaderThread, 3000);
+      WaitForSingleObject(hReaderThread, 400);
+    }
+
+    EnterCriticalSection(&sendCs);
+    HINTERNET wsToClose = hWs;
+    hWs = nullptr;
+    HINTERNET connToClose = hConn;
+    hConn = nullptr;
+    HINTERNET sessToClose = hSession;
+    hSession = nullptr;
+    LeaveCriticalSection(&sendCs);
+
+    if (wsToClose) WinHttpCloseHandle(wsToClose);
+    if (connToClose) WinHttpCloseHandle(connToClose);
+    if (sessToClose) WinHttpCloseHandle(sessToClose);
+
+    if (hReaderThread) {
+      WaitForSingleObject(hReaderThread, 5000);
       CloseHandle(hReaderThread);
       hReaderThread = nullptr;
     }
@@ -970,7 +1352,7 @@ class WinHttpWsClient {
 // ============================================================================
 // Native Authenticode Verification via WinVerifyTrust (wintrust.dll)
 // ============================================================================
-inline bool verifyAuthenticodeSignature(const std::wstring& filePath, std::string& outStatusMsg) {
+inline bool verifyAuthenticodeSignature(const std::wstring& filePath, std::string& outStatusMsg, bool checkRevocation = false) {
   WINTRUST_FILE_INFO fileInfo{};
   fileInfo.cbStruct = sizeof(fileInfo);
   fileInfo.pcwszFilePath = filePath.c_str();
@@ -979,11 +1361,11 @@ inline bool verifyAuthenticodeSignature(const std::wstring& filePath, std::strin
   WINTRUST_DATA wt{};
   wt.cbStruct = sizeof(wt);
   wt.dwUIChoice = WTD_UI_NONE;
-  wt.fdwRevocationChecks = WTD_REVOKE_NONE;
+  wt.fdwRevocationChecks = checkRevocation ? WTD_REVOKE_WHOLECHAIN : WTD_REVOKE_NONE;
   wt.dwUnionChoice = WTD_CHOICE_FILE;
   wt.pFile = &fileInfo;
   wt.dwStateAction = WTD_STATEACTION_VERIFY;
-  wt.dwProvFlags = WTD_SAFER_FLAG;
+  wt.dwProvFlags = WTD_SAFER_FLAG | (checkRevocation ? WTD_REVOCATION_CHECK_CHAIN : 0);
 
   LONG st = WinVerifyTrust(nullptr, &policyGuid, &wt);
   wt.dwStateAction = WTD_STATEACTION_CLOSE;
@@ -1002,28 +1384,145 @@ inline bool verifyAuthenticodeSignature(const std::wstring& filePath, std::strin
 // ============================================================================
 // Native NTFS ACL, Process, Registry, Service & LAPS Helpers
 // ============================================================================
-inline void applySddlToPath(const std::wstring& path, const wchar_t* sddl) {
+inline std::wstring normalizeWinDosPathForCompare(const std::wstring& p) {
+  std::wstring s = p;
+  if (s.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+    s = L"\\\\" + s.substr(8);
+  } else if (s.rfind(L"\\\\?\\", 0) == 0) {
+    s = s.substr(4);
+  }
+  while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) {
+    s.pop_back();
+  }
+  return s;
+}
+
+inline bool applySddlToPath(const std::wstring& path, const wchar_t* sddl) {
+  if (path.empty() || !sddl) return false;
   PSECURITY_DESCRIPTOR pSd = nullptr;
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &pSd, nullptr) || !pSd) return;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &pSd, nullptr) || !pSd) {
+    return false;
+  }
   PACL pDacl = nullptr;
   BOOL daclPresent = FALSE;
   BOOL daclDefaulted = FALSE;
+  bool ok = false;
   if (GetSecurityDescriptorDacl(pSd, &daclPresent, &pDacl, &daclDefaulted) && daclPresent && pDacl) {
-    SetNamedSecurityInfoW(
-        const_cast<LPWSTR>(path.c_str()),
-        SE_FILE_OBJECT,
-        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-        nullptr, nullptr, pDacl, nullptr);
+    DWORD fullLen = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    std::wstring expectedPath;
+    if (fullLen > 0) {
+      std::wstring fullBuf(fullLen, L'\0');
+      DWORD gotFull = GetFullPathNameW(path.c_str(), fullLen, &fullBuf[0], nullptr);
+      if (gotFull > 0 && gotFull < fullLen) {
+        fullBuf.resize(gotFull);
+        DWORD longLen = GetLongPathNameW(fullBuf.c_str(), nullptr, 0);
+        if (longLen > 0) {
+          std::wstring longBuf(longLen, L'\0');
+          DWORD gotLong = GetLongPathNameW(fullBuf.c_str(), &longBuf[0], longLen);
+          if (gotLong > 0 && gotLong < longLen) {
+            longBuf.resize(gotLong);
+            expectedPath = normalizeWinDosPathForCompare(longBuf);
+          }
+        }
+        if (expectedPath.empty()) {
+          expectedPath = normalizeWinDosPathForCompare(fullBuf);
+        }
+      }
+    }
+
+    HANDLE hFile = CreateFileW(
+        path.c_str(),
+        WRITE_DAC | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+      BY_HANDLE_FILE_INFORMATION bhfi{};
+      bool safeTarget = GetFileInformationByHandle(hFile, &bhfi) &&
+                        (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+      if (safeTarget && !expectedPath.empty()) {
+        DWORD finalLen = GetFinalPathNameByHandleW(hFile, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (finalLen == 0) {
+          safeTarget = false;
+        } else {
+          std::wstring finalBuf(finalLen, L'\0');
+          DWORD gotFinal = GetFinalPathNameByHandleW(hFile, &finalBuf[0], finalLen, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+          if (gotFinal == 0 || gotFinal >= finalLen) {
+            safeTarget = false;
+          } else {
+            finalBuf.resize(gotFinal);
+            std::wstring finalNorm = normalizeWinDosPathForCompare(finalBuf);
+            if (_wcsicmp(finalNorm.c_str(), expectedPath.c_str()) != 0) {
+              safeTarget = false;
+            }
+          }
+        }
+      } else if (expectedPath.empty()) {
+        safeTarget = false;
+      }
+
+      if (safeTarget) {
+        DWORD res = SetSecurityInfo(
+            hFile,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, pDacl, nullptr);
+        ok = (res == ERROR_SUCCESS);
+      }
+      CloseHandle(hFile);
+    }
   }
   LocalFree(pSd);
+  return ok;
 }
 
-inline void hardenAdminOnlyAcl(const std::wstring& path) {
-  applySddlToPath(path, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+inline bool isSafeDirectoryNoReparse(const std::wstring& path) {
+  if (path.empty()) return false;
+  DWORD attrs = GetFileAttributesW(path.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES &&
+         (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+         (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
 }
 
-inline void grantUsersModifyAcl(const std::wstring& path) {
-  applySddlToPath(path, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301BF;;;BU)");
+inline bool hardenAdminOnlyAcl(const std::wstring& path) {
+  return applySddlToPath(path, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+}
+
+inline bool grantUsersReadExecAcl(const std::wstring& path) {
+  return applySddlToPath(path, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200A9;;;BU)");
+}
+
+inline bool grantUsersModifyAcl(const std::wstring& path) {
+  return applySddlToPath(path, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301BF;;;BU)");
+}
+
+inline bool ensureHardenedTrayDirs(
+    const std::wstring& trayBaseDir,
+    bool isUserLocalMode,
+    std::wstring& outInboxDir,
+    std::wstring& outOutboxDir) {
+  outInboxDir.clear();
+  outOutboxDir.clear();
+  if (trayBaseDir.empty()) return false;
+  ensureDirRecursive(trayBaseDir);
+  if (!isSafeDirectoryNoReparse(trayBaseDir)) return false;
+  if (!isUserLocalMode) {
+    grantUsersReadExecAcl(trayBaseDir);
+  }
+  std::wstring inbox = joinPath(trayBaseDir, L"inbox");
+  std::wstring outbox = joinPath(trayBaseDir, L"outbox");
+  ensureDirRecursive(inbox);
+  ensureDirRecursive(outbox);
+  if (!isSafeDirectoryNoReparse(inbox) || !isSafeDirectoryNoReparse(outbox)) return false;
+  if (!isUserLocalMode) {
+    grantUsersReadExecAcl(inbox);
+    grantUsersModifyAcl(outbox);
+  }
+  outInboxDir = std::move(inbox);
+  outOutboxDir = std::move(outbox);
+  return true;
 }
 
 inline void killProcessesByExeName(const std::wstring& exeName) {
@@ -1074,7 +1573,7 @@ inline void registerUninstallEntry(const std::wstring& keyName, const std::wstri
   };
   putSz(L"DisplayName", displayName);
   putSz(L"Publisher", publisher);
-  putSz(L"DisplayVersion", L"3.1.0");
+  putSz(L"DisplayVersion", L"3.2.0");
   putSz(L"UninstallString", uninstallCmd);
   putSz(L"QuietUninstallString", uninstallCmd);
   putSz(L"InstallLocation", installDir);
@@ -1182,26 +1681,61 @@ inline bool createOrUpdateLocalAdminAccount(const std::wstring& username, const 
     USER_INFO_1003 pwInfo{};
     pwInfo.usri1003_password = const_cast<LPWSTR>(password.c_str());
     st = NetUserSetInfo(nullptr, username.c_str(), 1003, reinterpret_cast<LPBYTE>(&pwInfo), &parmErr);
+    if (st != NERR_Success) return false;
+
+    PUSER_INFO_1 curInfo = nullptr;
+    if (NetUserGetInfo(nullptr, username.c_str(), 1, reinterpret_cast<LPBYTE*>(&curInfo)) != NERR_Success || !curInfo) {
+      return false;
+    }
+    DWORD nextFlags = (curInfo->usri1_flags & ~static_cast<DWORD>(UF_ACCOUNTDISABLE)) | UF_SCRIPT | UF_DONT_EXPIRE_PASSWD;
+    NetApiBufferFree(curInfo);
+    USER_INFO_1008 uf{};
+    uf.usri1008_flags = nextFlags;
+    st = NetUserSetInfo(nullptr, username.c_str(), 1008, reinterpret_cast<LPBYTE>(&uf), &parmErr);
   }
   if (st != NERR_Success) return false;
 
   PSID pAdminSid = nullptr;
-  if (ConvertStringSidToSidW(L"S-1-5-32-544", &pAdminSid) && pAdminSid) {
-    wchar_t grpName[256]{};
-    DWORD grpLen = 256;
-    wchar_t domName[256]{};
-    DWORD domLen = 256;
-    SID_NAME_USE snu{};
-    if (LookupAccountSidW(nullptr, pAdminSid, grpName, &grpLen, domName, &domLen, &snu)) {
-      LOCALGROUP_MEMBERS_INFO_3 mem{};
-      mem.lgrmi3_domainandname = const_cast<LPWSTR>(username.c_str());
-      NET_API_STATUS gs = NetLocalGroupAddMembers(nullptr, grpName, 3, reinterpret_cast<LPBYTE>(&mem), 1);
-      LocalFree(pAdminSid);
-      return gs == NERR_Success || gs == ERROR_MEMBER_IN_ALIAS;
-    }
-    LocalFree(pAdminSid);
+  if (!ConvertStringSidToSidW(L"S-1-5-32-544", &pAdminSid) || !pAdminSid) {
+    return false;
   }
-  return true;
+  wchar_t grpName[256]{};
+  DWORD grpLen = 256;
+  wchar_t domName[256]{};
+  DWORD domLen = 256;
+  SID_NAME_USE snu{};
+  BOOL lookupOk = LookupAccountSidW(nullptr, pAdminSid, grpName, &grpLen, domName, &domLen, &snu);
+  LocalFree(pAdminSid);
+  if (!lookupOk) return false;
+
+  LOCALGROUP_MEMBERS_INFO_3 mem{};
+  mem.lgrmi3_domainandname = const_cast<LPWSTR>(username.c_str());
+  NET_API_STATUS gs = NetLocalGroupAddMembers(nullptr, grpName, 3, reinterpret_cast<LPBYTE>(&mem), 1);
+  if (gs != NERR_Success && gs != ERROR_MEMBER_IN_ALIAS) return false;
+
+  // Verify membership in Administrators local group
+  PLOCALGROUP_USERS_INFO_0 pGroups = nullptr;
+  DWORD entriesRead = 0, totalEntries = 0;
+  NET_API_STATUS lgSt = NetUserGetLocalGroups(
+      nullptr,
+      username.c_str(),
+      0,
+      LG_INCLUDE_INDIRECT,
+      reinterpret_cast<LPBYTE*>(&pGroups),
+      MAX_PREFERRED_LENGTH,
+      &entriesRead,
+      &totalEntries);
+  bool verified = false;
+  if (lgSt == NERR_Success && pGroups) {
+    for (DWORD i = 0; i < entriesRead; ++i) {
+      if (pGroups[i].lgrui0_name && _wcsicmp(pGroups[i].lgrui0_name, grpName) == 0) {
+        verified = true;
+        break;
+      }
+    }
+    NetApiBufferFree(pGroups);
+  }
+  return verified;
 }
 
 // ============================================================================
@@ -1231,7 +1765,12 @@ struct ExecResult {
   bool launched = false;
 };
 
-inline ExecResult runProcessCapture(const std::wstring& cmdLine, bool wait = true, DWORD timeoutMs = 60000, const std::wstring& workDir = L"") {
+inline ExecResult runProcessCapture(
+    const std::wstring& cmdLine,
+    bool wait = true,
+    DWORD timeoutMs = 60000,
+    const std::wstring& workDir = L"",
+    const std::vector<std::pair<std::wstring, std::wstring>>& envOverrides = {}) {
   ExecResult r;
   SECURITY_ATTRIBUTES sa{};
   sa.nLength = sizeof(sa);
@@ -1242,6 +1781,82 @@ inline ExecResult runProcessCapture(const std::wstring& cmdLine, bool wait = tru
     return r;
   }
   if (hRead) SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+  std::wstring envBlock;
+  LPVOID pEnv = nullptr;
+  DWORD creationFlags = CREATE_NO_WINDOW;
+  if (!envOverrides.empty()) {
+    std::vector<std::wstring> drivePrefixes;
+    std::vector<std::pair<std::wstring, std::wstring>> mergedVars;
+    LPWCH baseEnv = GetEnvironmentStringsW();
+    if (baseEnv) {
+      const wchar_t* p = baseEnv;
+      while (*p) {
+        std::wstring entry(p);
+        p += entry.size() + 1;
+        size_t eq = entry.find(L'=');
+        if (eq == std::wstring::npos || eq == 0) {
+          drivePrefixes.push_back(std::move(entry));
+          continue;
+        }
+        std::wstring key = entry.substr(0, eq);
+        std::wstring val = entry.substr(eq + 1);
+        bool overridden = false;
+        for (const auto& kv : envOverrides) {
+          if (_wcsicmp(kv.first.c_str(), key.c_str()) == 0) {
+            overridden = true;
+            break;
+          }
+        }
+        if (!overridden) {
+          mergedVars.emplace_back(std::move(key), std::move(val));
+        }
+      }
+      FreeEnvironmentStringsW(baseEnv);
+    }
+    for (const auto& kv : envOverrides) {
+      if (kv.first.empty() || kv.first.find(L'=') != std::wstring::npos || kv.first.find(L'\0') != std::wstring::npos) {
+        continue;
+      }
+      bool replaced = false;
+      for (auto& existing : mergedVars) {
+        if (_wcsicmp(existing.first.c_str(), kv.first.c_str()) == 0) {
+          existing.second = kv.second;
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) {
+        mergedVars.emplace_back(kv.first, kv.second);
+      }
+    }
+    std::sort(mergedVars.begin(), mergedVars.end(),
+        [](const std::pair<std::wstring, std::wstring>& a, const std::pair<std::wstring, std::wstring>& b) {
+          return _wcsicmp(a.first.c_str(), b.first.c_str()) < 0;
+        });
+    for (const auto& d : drivePrefixes) {
+      envBlock += d;
+      envBlock.push_back(L'\0');
+    }
+    for (auto& kv : mergedVars) {
+      envBlock += kv.first + L"=" + kv.second;
+      envBlock.push_back(L'\0');
+      if (!kv.second.empty()) {
+        SecureZeroMemory(&kv.second[0], kv.second.size() * sizeof(wchar_t));
+      }
+    }
+    envBlock.push_back(L'\0');
+    pEnv = &envBlock[0];
+    creationFlags |= CREATE_UNICODE_ENVIRONMENT;
+  }
+
+  HANDLE hJob = nullptr;
+  if (wait) {
+    hJob = CreateJobObjectW(nullptr, nullptr);
+    if (hJob) {
+      creationFlags |= CREATE_SUSPENDED;
+    }
+  }
 
   STARTUPINFOW si{};
   si.cb = sizeof(si);
@@ -1255,13 +1870,23 @@ inline ExecResult runProcessCapture(const std::wstring& cmdLine, bool wait = tru
   std::wstring mutableCmd = cmdLine;
   BOOL ok = CreateProcessW(
       nullptr, &mutableCmd[0], nullptr, nullptr, wait ? TRUE : FALSE,
-      CREATE_NO_WINDOW, nullptr, workDir.empty() ? nullptr : workDir.c_str(), &si, &pi);
+      creationFlags, pEnv, workDir.empty() ? nullptr : workDir.c_str(), &si, &pi);
 
+  if (!envBlock.empty()) {
+    SecureZeroMemory(&envBlock[0], envBlock.size() * sizeof(wchar_t));
+    envBlock.clear();
+  }
   if (hWrite) CloseHandle(hWrite);
   if (!ok) {
+    if (hJob) CloseHandle(hJob);
     if (hRead) CloseHandle(hRead);
     r.exitCode = GetLastError();
     return r;
+  }
+
+  if (hJob) {
+    AssignProcessToJobObject(hJob, pi.hProcess);
+    ResumeThread(pi.hThread);
   }
 
   r.launched = true;
@@ -1272,7 +1897,7 @@ inline ExecResult runProcessCapture(const std::wstring& cmdLine, bool wait = tru
     return r;
   }
 
-  DWORD startTick = GetTickCount();
+  uint64_t startTick = GetTickCount64();
   char buf[4096];
   while (true) {
     DWORD avail = 0;
@@ -1290,8 +1915,14 @@ inline ExecResult runProcessCapture(const std::wstring& cmdLine, bool wait = tru
       }
       break;
     }
-    if (GetTickCount() - startTick > timeoutMs) {
+    if (GetTickCount64() - startTick > timeoutMs) {
+      if (hJob) {
+        TerminateJobObject(hJob, 124);
+        CloseHandle(hJob);
+        hJob = nullptr;
+      }
       TerminateProcess(pi.hProcess, 124);
+      WaitForSingleObject(pi.hProcess, 1000);
       r.output += "\n[Command timed out]";
       r.exitCode = 124;
       CloseHandle(hRead);
@@ -1301,6 +1932,7 @@ inline ExecResult runProcessCapture(const std::wstring& cmdLine, bool wait = tru
     }
   }
 
+  if (hJob) CloseHandle(hJob);
   DWORD code = 0;
   GetExitCodeProcess(pi.hProcess, &code);
   r.exitCode = code;
@@ -1688,6 +2320,18 @@ inline std::string collectInstalledSoftwareJson() {
   return out;
 }
 
+struct TelemetrySample {
+  double cpuUsage = 0.0;
+  double ramUsedGb = 0.0;
+  double ramTotalGb = 0.0;
+  double diskFreeGb = 0.0;
+  double diskTotalGb = 0.0;
+  double rxMbps = 0.0;
+  double txMbps = 0.0;
+  uint64_t uptimeSeconds = 0;
+  std::string loggedInUser;
+};
+
 struct TelemetrySampler {
   uint64_t prevIdle = 0;
   uint64_t prevKernel = 0;
@@ -1700,8 +2344,59 @@ struct TelemetrySampler {
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
   }
 
-  std::string sampleJson() {
-    double cpuUsage = 0.0;
+  static bool readIfOctets64(uint64_t& outRxSum, uint64_t& outTxSum) {
+    outRxSum = 0;
+    outTxSum = 0;
+    typedef DWORD (WINAPI *PFN_GetIfTable2)(PMIB_IF_TABLE2*);
+    typedef VOID (WINAPI *PFN_FreeMibTable)(PVOID);
+    static HMODULE s_iphlp = nullptr;
+    static PFN_GetIfTable2 s_getIfTable2 = nullptr;
+    static PFN_FreeMibTable s_freeMib = nullptr;
+    static bool s_resolved = false;
+    if (!s_resolved) {
+      s_iphlp = loadSystemLibrary(L"iphlpapi.dll");
+      if (s_iphlp) {
+        s_getIfTable2 = reinterpret_cast<PFN_GetIfTable2>(reinterpret_cast<void*>(GetProcAddress(s_iphlp, "GetIfTable2")));
+        s_freeMib = reinterpret_cast<PFN_FreeMibTable>(reinterpret_cast<void*>(GetProcAddress(s_iphlp, "FreeMibTable")));
+      }
+      s_resolved = true;
+    }
+
+    if (s_getIfTable2 && s_freeMib) {
+      PMIB_IF_TABLE2 tbl2 = nullptr;
+      if (s_getIfTable2(&tbl2) == NO_ERROR && tbl2) {
+        for (ULONG i = 0; i < tbl2->NumEntries; ++i) {
+          const MIB_IF_ROW2& row = tbl2->Table[i];
+          if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+          if (row.InterfaceAndOperStatusFlags.FilterInterface) continue;
+          if (row.OperStatus != IfOperStatusUp) continue;
+          outRxSum += row.InOctets;
+          outTxSum += row.OutOctets;
+        }
+        s_freeMib(tbl2);
+        return true;
+      }
+    }
+
+    ULONG ifSz = 0;
+    if (GetIfTable(nullptr, &ifSz, FALSE) == ERROR_INSUFFICIENT_BUFFER && ifSz > 0) {
+      std::vector<uint8_t> ifBuf(ifSz);
+      auto* tbl = reinterpret_cast<PMIB_IFTABLE>(ifBuf.data());
+      if (GetIfTable(tbl, &ifSz, FALSE) == NO_ERROR) {
+        for (DWORD i = 0; i < tbl->dwNumEntries; i++) {
+          if (tbl->table[i].dwType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+          if (tbl->table[i].dwOperStatus != IF_OPER_STATUS_OPERATIONAL) continue;
+          outRxSum += tbl->table[i].dwInOctets;
+          outTxSum += tbl->table[i].dwOutOctets;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void sample(TelemetrySample& out) {
+    out = TelemetrySample{};
     FILETIME fIdle{}, fKern{}, fUser{};
     if (GetSystemTimes(&fIdle, &fKern, &fUser)) {
       uint64_t idle = ftToU64(fIdle), kern = ftToU64(fKern), usr = ftToU64(fUser);
@@ -1709,7 +2404,7 @@ struct TelemetrySampler {
         uint64_t dTotal = (kern + usr) - (prevKernel + prevUser);
         uint64_t dIdle = idle >= prevIdle ? (idle - prevIdle) : 0;
         if (dTotal > 0 && dIdle <= dTotal) {
-          cpuUsage = std::round(((static_cast<double>(dTotal - dIdle) / static_cast<double>(dTotal)) * 100.0) * 10.0) / 10.0;
+          out.cpuUsage = std::round(((static_cast<double>(dTotal - dIdle) / static_cast<double>(dTotal)) * 100.0) * 10.0) / 10.0;
         }
       }
       prevIdle = idle; prevKernel = kern; prevUser = usr;
@@ -1717,72 +2412,64 @@ struct TelemetrySampler {
 
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
-    double ramTotalGb = 0.0, ramUsedGb = 0.0;
     if (GlobalMemoryStatusEx(&ms)) {
-      ramTotalGb = std::round((static_cast<double>(ms.ullTotalPhys) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0;
-      uint64_t used = ms.ullTotalPhys - ms.ullAvailPhys;
-      ramUsedGb = std::round((static_cast<double>(used) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0;
+      out.ramTotalGb = std::round((static_cast<double>(ms.ullTotalPhys) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0;
+      uint64_t used = ms.ullTotalPhys > ms.ullAvailPhys ? (ms.ullTotalPhys - ms.ullAvailPhys) : 0;
+      out.ramUsedGb = std::round((static_cast<double>(used) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0;
     }
 
-    double diskFreeGb = 0.0, diskTotalGb = 0.0;
     ULARGE_INTEGER freeBytes{}, totalBytes{}, availBytes{};
-    if (GetDiskFreeSpaceExW(L"C:\\", &availBytes, &totalBytes, &freeBytes)) {
-      diskTotalGb = std::round((static_cast<double>(totalBytes.QuadPart) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0;
-      diskFreeGb = std::round((static_cast<double>(availBytes.QuadPart) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0;
+    std::wstring sysDrive = getEnvVar(L"SystemDrive");
+    if (sysDrive.empty()) sysDrive = L"C:";
+    if (sysDrive.back() != L'\\') sysDrive.push_back(L'\\');
+    if (GetDiskFreeSpaceExW(sysDrive.c_str(), &availBytes, &totalBytes, &freeBytes)) {
+      out.diskTotalGb = std::round((static_cast<double>(totalBytes.QuadPart) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0;
+      out.diskFreeGb = std::round((static_cast<double>(availBytes.QuadPart) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0;
     }
 
-    double rxMbps = 0.0, txMbps = 0.0;
     uint64_t nowTick = GetTickCount64();
-    ULONG ifSz = 0;
-    if (GetIfTable(nullptr, &ifSz, FALSE) == ERROR_INSUFFICIENT_BUFFER && ifSz > 0) {
-      std::vector<uint8_t> ifBuf(ifSz);
-      auto* tbl = reinterpret_cast<PMIB_IFTABLE>(ifBuf.data());
-      if (GetIfTable(tbl, &ifSz, FALSE) == NO_ERROR) {
-        uint64_t rxSum = 0, txSum = 0;
-        for (DWORD i = 0; i < tbl->dwNumEntries; i++) {
-          if (tbl->table[i].dwType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-          if (tbl->table[i].dwOperStatus != IF_OPER_STATUS_OPERATIONAL) continue;
-          rxSum += tbl->table[i].dwInOctets;
-          txSum += tbl->table[i].dwOutOctets;
+    uint64_t rxSum = 0, txSum = 0;
+    if (readIfOctets64(rxSum, txSum)) {
+      if (prevTick != 0 && nowTick > prevTick) {
+        double dt = static_cast<double>(nowTick - prevTick) / 1000.0;
+        if (dt > 0.1) {
+          if (rxSum >= prevNetRx) out.rxMbps = std::round((((rxSum - prevNetRx) * 8.0) / (dt * 1e6)) * 100.0) / 100.0;
+          if (txSum >= prevNetTx) out.txMbps = std::round((((txSum - prevNetTx) * 8.0) / (dt * 1e6)) * 100.0) / 100.0;
         }
-        if (prevTick != 0 && nowTick > prevTick) {
-          double dt = static_cast<double>(nowTick - prevTick) / 1000.0;
-          if (dt > 0.1) {
-            if (rxSum >= prevNetRx) rxMbps = std::round((((rxSum - prevNetRx) * 8.0) / (dt * 1e6)) * 100.0) / 100.0;
-            if (txSum >= prevNetTx) txMbps = std::round((((txSum - prevNetTx) * 8.0) / (dt * 1e6)) * 100.0) / 100.0;
-          }
-        }
-        prevNetRx = rxSum; prevNetTx = txSum;
       }
+      prevNetRx = rxSum; prevNetTx = txSum;
     }
     prevTick = nowTick;
 
-    uint64_t uptimeSeconds = nowTick / 1000ULL;
-    std::string loggedInUser;
+    out.uptimeSeconds = nowTick / 1000ULL;
     DWORD sessId = WTSGetActiveConsoleSessionId();
     if (sessId != 0xFFFFFFFF) {
       LPWSTR pUser = nullptr;
       DWORD bytes = 0;
       if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sessId, WTSUserName, &pUser, &bytes) && pUser) {
-        loggedInUser = wideToUtf8(std::wstring(pUser));
+        out.loggedInUser = wideToUtf8(std::wstring(pUser));
         WTSFreeMemory(pUser);
       }
     }
+  }
 
+  std::string sampleJson() {
+    TelemetrySample s;
+    sample(s);
     SYSTEM_INFO si{};
     GetNativeSystemInfo(&si);
     std::string sn = readSmbiosSerialNumber();
 
     std::string json = "{";
-    json += "\"cpuUsage\":" + fmtDouble(cpuUsage) + ",";
-    json += "\"ramUsedGb\":" + fmtDouble(ramUsedGb) + ",";
-    json += "\"ramTotalGb\":" + fmtDouble(ramTotalGb) + ",";
-    json += "\"diskFreeGb\":" + fmtDouble(diskFreeGb) + ",";
-    json += "\"diskTotalGb\":" + fmtDouble(diskTotalGb) + ",";
-    json += "\"netRxMbps\":" + fmtDouble(rxMbps) + ",";
-    json += "\"netTxMbps\":" + fmtDouble(txMbps) + ",";
-    json += "\"uptimeSeconds\":" + fmtUint64(uptimeSeconds) + ",";
-    json += "\"loggedInUser\":\"" + jsonEscape(loggedInUser) + "\",";
+    json += "\"cpuUsage\":" + fmtDouble(s.cpuUsage) + ",";
+    json += "\"ramUsedGb\":" + fmtDouble(s.ramUsedGb) + ",";
+    json += "\"ramTotalGb\":" + fmtDouble(s.ramTotalGb) + ",";
+    json += "\"diskFreeGb\":" + fmtDouble(s.diskFreeGb) + ",";
+    json += "\"diskTotalGb\":" + fmtDouble(s.diskTotalGb) + ",";
+    json += "\"netRxMbps\":" + fmtDouble(s.rxMbps) + ",";
+    json += "\"netTxMbps\":" + fmtDouble(s.txMbps) + ",";
+    json += "\"uptimeSeconds\":" + fmtUint64(s.uptimeSeconds) + ",";
+    json += "\"loggedInUser\":\"" + jsonEscape(s.loggedInUser) + "\",";
     json += "\"hardwareDetails\":{";
     json += "\"cpu\":{\"logicalCores\":" + fmtInt(si.dwNumberOfProcessors) + "},";
     json += "\"system\":{\"serialNumber\":\"" + jsonEscape(sn) + "\"}";
@@ -2034,26 +2721,97 @@ struct WinThemePalette {
   COLORREF dangerHover = 0;
 };
 
-inline bool readWindowsSystemUsesDarkTheme() {
+inline bool readWindowsPersonalizeLightValue(const wchar_t* valueName, bool& outUsesDark) {
   HKEY hk = nullptr;
   if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, KEY_READ, &hk) == ERROR_SUCCESS) {
     DWORD val = 1;
     DWORD sz = sizeof(val);
     DWORD ty = 0;
-    LONG r = RegQueryValueExW(hk, L"AppsUseLightTheme", nullptr, &ty, reinterpret_cast<LPBYTE>(&val), &sz);
+    LONG r = RegQueryValueExW(hk, valueName, nullptr, &ty, reinterpret_cast<LPBYTE>(&val), &sz);
     RegCloseKey(hk);
     if (r == ERROR_SUCCESS && ty == REG_DWORD) {
-      return val == 0;
+      outUsesDark = (val == 0);
+      return true;
     }
   }
   return false;
 }
 
-inline bool resolveUseDarkTheme(const std::string& themeMode) {
+inline bool readWindowsSystemUsesDarkTheme() {
+  bool dark = false;
+  if (readWindowsPersonalizeLightValue(L"AppsUseLightTheme", dark)) return dark;
+  return false;
+}
+
+inline bool readWindowsTaskbarUsesDarkTheme() {
+  bool dark = false;
+  if (readWindowsPersonalizeLightValue(L"SystemUsesLightTheme", dark)) return dark;
+  if (readWindowsPersonalizeLightValue(L"AppsUseLightTheme", dark)) return dark;
+  return false;
+}
+
+inline bool resolveUseDarkTheme(const std::string& themeMode, bool systemDark) {
   std::string m = toLowerAscii(trimAscii(themeMode));
   if (m == "dark") return true;
   if (m == "light") return false;
-  return readWindowsSystemUsesDarkTheme();
+  return systemDark;
+}
+
+inline bool resolveUseDarkTheme(const std::string& themeMode) {
+  return resolveUseDarkTheme(themeMode, readWindowsSystemUsesDarkTheme());
+}
+
+inline void applyDarkMenuBarAndContextSupport(bool dark) {
+  static HMODULE s_ux = nullptr;
+  static bool s_init = false;
+  typedef int (WINAPI *PFN_SetPreferredAppMode)(int);
+  typedef void (WINAPI *PFN_FlushMenuThemes)();
+  static PFN_SetPreferredAppMode s_setMode = nullptr;
+  static PFN_FlushMenuThemes s_flushMenus = nullptr;
+  static DWORD s_buildNum = 0;
+  if (!s_init) {
+    s_ux = loadSystemLibrary(L"uxtheme.dll");
+    if (s_ux) {
+      s_setMode = reinterpret_cast<PFN_SetPreferredAppMode>(
+          reinterpret_cast<void*>(GetProcAddress(s_ux, MAKEINTRESOURCEA(135))));
+      s_flushMenus = reinterpret_cast<PFN_FlushMenuThemes>(
+          reinterpret_cast<void*>(GetProcAddress(s_ux, MAKEINTRESOURCEA(136))));
+    }
+    typedef LONG(WINAPI * RtlGetVersionFn)(OSVERSIONINFOEXW*);
+    auto fnVer = reinterpret_cast<RtlGetVersionFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")));
+    if (fnVer) {
+      OSVERSIONINFOEXW ov{};
+      ov.dwOSVersionInfoSize = sizeof(ov);
+      if (fnVer(&ov) == 0) s_buildNum = ov.dwBuildNumber;
+    }
+    s_init = true;
+  }
+  if (s_setMode) {
+    int modeVal = (s_buildNum >= 18362) ? (dark ? 2 /* ForceDark */ : 3 /* ForceLight */) : (dark ? 1 : 0);
+    s_setMode(modeVal);
+  }
+  if (s_flushMenus) {
+    s_flushMenus();
+  }
+}
+
+inline HRESULT applyControlTheme(HWND hwnd, LPCWSTR subApp) {
+  if (!hwnd || !IsWindow(hwnd)) return E_INVALIDARG;
+  static HMODULE s_ux = nullptr;
+  static bool s_init = false;
+  typedef HRESULT (WINAPI *PFN_SetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
+  static PFN_SetWindowTheme s_setTheme = nullptr;
+  if (!s_init) {
+    s_ux = loadSystemLibrary(L"uxtheme.dll");
+    if (s_ux) {
+      s_setTheme = reinterpret_cast<PFN_SetWindowTheme>(
+          reinterpret_cast<void*>(GetProcAddress(s_ux, "SetWindowTheme")));
+    }
+    s_init = true;
+  }
+  if (!s_setTheme) return E_NOTIMPL;
+  return s_setTheme(hwnd, subApp, nullptr);
 }
 
 inline bool isThemeSettingChange(LPARAM lp) {
@@ -2117,7 +2875,7 @@ inline void applyWindowTitleBarTheme(HWND hWnd, bool isDark) {
   static HMODULE s_dwm = nullptr;
   static DwmSetWindowAttributeFn s_fn = nullptr;
   if (!s_dwm) {
-    s_dwm = LoadLibraryW(L"dwmapi.dll");
+    s_dwm = loadSystemLibrary(L"dwmapi.dll");
     if (s_dwm) {
       s_fn = reinterpret_cast<DwmSetWindowAttributeFn>(reinterpret_cast<void*>(GetProcAddress(s_dwm, "DwmSetWindowAttribute")));
     }
@@ -2278,8 +3036,7 @@ inline void detectWinSessionLockState(const std::string& luser, bool& outScreenL
   DWORD consoleSess = WTSGetActiveConsoleSessionId();
   if (consoleSess != 0xFFFFFFFF) {
     typedef BOOL (WINAPI *PFN_WTSQSIW)(HANDLE, DWORD, WTS_INFO_CLASS, LPWSTR*, DWORD*);
-    HMODULE hWts = GetModuleHandleW(L"wtsapi32.dll");
-    if (!hWts) hWts = LoadLibraryW(L"wtsapi32.dll");
+    HMODULE hWts = loadSystemLibrary(L"wtsapi32.dll");
     if (hWts) {
       auto pQuery = reinterpret_cast<PFN_WTSQSIW>(reinterpret_cast<void*>(GetProcAddress(hWts, "WTSQuerySessionInformationW")));
       if (pQuery) {
@@ -2335,9 +3092,9 @@ inline std::string collectRecentWinEventAlertsJson() {
            ReadEventLogW(hLog, EVENTLOG_BACKWARDS_READ | EVENTLOG_SEQUENTIAL_READ, 0,
                          buf.data(), static_cast<DWORD>(buf.size()), &bytesRead, &minNeed)) {
       DWORD offset = 0;
-      while (offset < bytesRead && count < 15 && scanned < 200) {
+      while (offset + sizeof(EVENTLOGRECORD) <= bytesRead && count < 15 && scanned < 200) {
         auto* rec = reinterpret_cast<const EVENTLOGRECORD*>(buf.data() + offset);
-        if (rec->Length < sizeof(EVENTLOGRECORD)) break;
+        if (rec->Length < sizeof(EVENTLOGRECORD) || rec->Length > bytesRead - offset) break;
         scanned++;
         if (static_cast<time_t>(rec->TimeGenerated) < cutoffSec) {
           scanned = 9999;
@@ -2345,8 +3102,15 @@ inline std::string collectRecentWinEventAlertsJson() {
         }
         if (rec->EventType == EVENTLOG_ERROR_TYPE || rec->EventType == EVENTLOG_AUDIT_FAILURE) {
           DWORD evId = rec->EventID & 0xFFFF;
-          const wchar_t* srcW = reinterpret_cast<const wchar_t*>(reinterpret_cast<const BYTE*>(rec) + sizeof(EVENTLOGRECORD));
-          std::string srcStr = srcW ? wideToUtf8(std::wstring(srcW)) : std::string("System");
+          const BYTE* recBase = buf.data() + offset;
+          size_t availWchars = (rec->Length - sizeof(EVENTLOGRECORD)) / sizeof(wchar_t);
+          const wchar_t* srcW = reinterpret_cast<const wchar_t*>(recBase + sizeof(EVENTLOGRECORD));
+          size_t srcLen = 0;
+          while (srcLen < availWchars && srcW[srcLen] != L'\0') {
+            srcLen++;
+          }
+          std::string srcStr = (srcLen > 0) ? wideToUtf8(std::wstring(srcW, srcLen)) : std::string("System");
+          if (srcStr.empty()) srcStr = "System";
           std::string lvl = (rec->EventType == EVENTLOG_AUDIT_FAILURE) ? "AuditFailure" : "Error";
           if (count > 0) arr += ",";
           arr += "{\"log\":\"" + std::string(channelNames[ch]) + "\","
@@ -2365,19 +3129,58 @@ inline std::string collectRecentWinEventAlertsJson() {
   return arr;
 }
 
+struct CachedWinHostInfo {
+  SmbiosInfo smbios;
+  WindowsFormFactor ff;
+  std::string cpuModel;
+  uint32_t cpuMhz = 0;
+  DWORD logicalCores = 1;
+  std::string osVer;
+  std::string hostname;
+  std::string dimmsJson;
+};
+
+inline const CachedWinHostInfo& getCachedWinHostInfo() {
+  static const CachedWinHostInfo kCached = []() {
+    CachedWinHostInfo info;
+    info.smbios = readSmbiosInfo();
+    info.ff = collectWindowsFormFactor(info.smbios);
+    readCpuRegistryInfo(info.cpuModel, info.cpuMhz);
+    SYSTEM_INFO si{};
+    GetNativeSystemInfo(&si);
+    info.logicalCores = si.dwNumberOfProcessors > 0 ? si.dwNumberOfProcessors : 1;
+    info.osVer = getWindowsVersionCaption();
+    info.hostname = getHostnameStr();
+
+    std::string dimms = "[";
+    for (size_t i = 0; i < info.smbios.modules.size(); i++) {
+      const auto& m = info.smbios.modules[i];
+      if (i > 0) dimms += ",";
+      dimms += "{\"slot\":\"" + jsonEscape(m.slot) + "\","
+               "\"capacityGb\":" + fmtDouble(m.capacityGb) + ","
+               "\"speedMhz\":" + fmtInt(m.speedMhz) + ","
+               "\"manufacturer\":\"" + jsonEscape(m.manufacturer) + "\","
+               "\"partNumber\":\"" + jsonEscape(m.partNumber) + "\"}";
+    }
+    dimms += "]";
+    info.dimmsJson = std::move(dimms);
+    return info;
+  }();
+  return kCached;
+}
+
 inline std::string collectCheckinPayloadJson(const std::string& deviceId, TelemetrySampler& sampler, bool includeFullInventory = true) {
-  std::string base = sampler.sampleJson();
-  JsonVal parsed;
-  if (!parseJson(base, parsed)) return "{}";
-  double cpuUsage = parsed.get("cpuUsage") ? parsed.get("cpuUsage")->numVal : 0.0;
-  double ramUsedGb = parsed.get("ramUsedGb") ? parsed.get("ramUsedGb")->numVal : 0.0;
-  double ramTotalGb = parsed.get("ramTotalGb") ? parsed.get("ramTotalGb")->numVal : 0.0;
-  double diskFreeGb = parsed.get("diskFreeGb") ? parsed.get("diskFreeGb")->numVal : 0.0;
-  double diskTotalGb = parsed.get("diskTotalGb") ? parsed.get("diskTotalGb")->numVal : 0.0;
-  double rxMbps = parsed.get("netRxMbps") ? parsed.get("netRxMbps")->numVal : 0.0;
-  double txMbps = parsed.get("netTxMbps") ? parsed.get("netTxMbps")->numVal : 0.0;
-  uint64_t upSec = static_cast<uint64_t>(parsed.getInt("uptimeSeconds", 0));
-  std::string luser = parsed.getStr("loggedInUser", "");
+  TelemetrySample ts;
+  sampler.sample(ts);
+  double cpuUsage = ts.cpuUsage;
+  double ramUsedGb = ts.ramUsedGb;
+  double ramTotalGb = ts.ramTotalGb;
+  double diskFreeGb = ts.diskFreeGb;
+  double diskTotalGb = ts.diskTotalGb;
+  double rxMbps = ts.rxMbps;
+  double txMbps = ts.txMbps;
+  uint64_t upSec = ts.uptimeSeconds;
+  const std::string& luser = ts.loggedInUser;
 
   int ramPct = ramTotalGb > 0.0 ? static_cast<int>(std::round((ramUsedGb / ramTotalGb) * 100.0)) : 0;
   int diskPct = diskTotalGb > 0.0 ? static_cast<int>(std::round(((diskTotalGb - diskFreeGb) / diskTotalGb) * 100.0)) : 0;
@@ -2390,25 +3193,12 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
   std::string primaryIp, primaryMac;
   std::string adaptersJson = collectNetworkAdaptersJson(primaryIp, primaryMac);
 
-  SmbiosInfo smbios = readSmbiosInfo();
-  WindowsFormFactor ff = collectWindowsFormFactor(smbios);
-  std::string cpuModel;
-  uint32_t cpuMhz = 0;
-  readCpuRegistryInfo(cpuModel, cpuMhz);
-  SYSTEM_INFO si{};
-  GetNativeSystemInfo(&si);
-
-  std::string dimmsJson = "[";
-  for (size_t i = 0; i < smbios.modules.size(); i++) {
-    const auto& m = smbios.modules[i];
-    if (i > 0) dimmsJson += ",";
-    dimmsJson += "{\"slot\":\"" + jsonEscape(m.slot) + "\","
-                 "\"capacityGb\":" + fmtDouble(m.capacityGb) + ","
-                 "\"speedMhz\":" + fmtInt(m.speedMhz) + ","
-                 "\"manufacturer\":\"" + jsonEscape(m.manufacturer) + "\","
-                 "\"partNumber\":\"" + jsonEscape(m.partNumber) + "\"}";
-  }
-  dimmsJson += "]";
+  const CachedWinHostInfo& hostInfo = getCachedWinHostInfo();
+  const SmbiosInfo& smbios = hostInfo.smbios;
+  const WindowsFormFactor& ff = hostInfo.ff;
+  const std::string& cpuModel = hostInfo.cpuModel;
+  uint32_t cpuMhz = hostInfo.cpuMhz;
+  const std::string& dimmsJson = hostInfo.dimmsJson;
   std::string volumesJson = collectVolumesJson();
 
   // Native ARP neighbor table via GetIpNetTable
@@ -2442,11 +3232,13 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
   }
   arp += "]";
 
-  std::string osVer = getWindowsVersionCaption();
+  const std::string& osVer = hostInfo.osVer;
   std::string out = "{";
   out += "\"deviceId\":\"" + jsonEscape(deviceId) + "\",";
-  out += "\"companionVersion\":\"3.1.0\",";
-  out += "\"hostname\":\"" + jsonEscape(getHostnameStr()) + "\",";
+  out += "\"companionVersion\":\"3.2.0\",";
+  out += "\"trayVersion\":\"3.2.0\",";
+  out += "\"protocolVersion\":2,";
+  out += "\"hostname\":\"" + jsonEscape(hostInfo.hostname) + "\",";
   out += "\"osType\":\"windows\",";
   out += "\"osVersion\":\"" + jsonEscape(osVer) + "\",";
   out += "\"deviceRole\":\"" + jsonEscape(ff.inferredRole) + "\",";
@@ -2496,7 +3288,7 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
          "\"hypervisorVendor\":\"" + jsonEscape(ff.hypervisorVendor) + "\","
          "\"osProductType\":\"" + jsonEscape(ff.osProductType) + "\"},";
   out += "\"cpu\":{\"model\":\"" + jsonEscape(cpuModel) + "\","
-         "\"logicalCores\":" + fmtInt(si.dwNumberOfProcessors) + ","
+         "\"logicalCores\":" + fmtInt(hostInfo.logicalCores) + ","
          "\"maxClockMhz\":" + fmtInt(cpuMhz) + ","
          "\"usagePct\":" + fmtDouble(cpuUsage) + "},";
   out += "\"memory\":{\"totalGb\":" + fmtDouble(ramTotalGb) + ","
@@ -2533,8 +3325,7 @@ inline bool enableWinProcessPrivilege(HANDLE hTok, LPCWSTR privName) {
 
 inline void destroyUserEnvBlock(void* pEnv) {
   if (!pEnv) return;
-  HMODULE hUenv = GetModuleHandleW(L"userenv.dll");
-  if (!hUenv) hUenv = LoadLibraryW(L"userenv.dll");
+  HMODULE hUenv = loadSystemLibrary(L"userenv.dll");
   if (hUenv) {
     typedef BOOL (WINAPI *PFN_DestroyEnv)(LPVOID);
     auto fnDestroy = reinterpret_cast<PFN_DestroyEnv>(reinterpret_cast<void*>(GetProcAddress(hUenv, "DestroyEnvironmentBlock")));
@@ -2564,8 +3355,7 @@ inline bool acquireActiveConsoleUserPrimaryToken(
   }
 
   typedef BOOL (WINAPI *PFN_WTSQueryUserToken)(ULONG, PHANDLE);
-  HMODULE hWts = GetModuleHandleW(L"wtsapi32.dll");
-  if (!hWts) hWts = LoadLibraryW(L"wtsapi32.dll");
+  HMODULE hWts = loadSystemLibrary(L"wtsapi32.dll");
   if (!hWts) return false;
   auto fnWtsQuery = reinterpret_cast<PFN_WTSQueryUserToken>(
       reinterpret_cast<void*>(GetProcAddress(hWts, "WTSQueryUserToken")));
@@ -2595,8 +3385,7 @@ inline bool acquireActiveConsoleUserPrimaryToken(
     }
   }
 
-  HMODULE hUenv = GetModuleHandleW(L"userenv.dll");
-  if (!hUenv) hUenv = LoadLibraryW(L"userenv.dll");
+  HMODULE hUenv = loadSystemLibrary(L"userenv.dll");
   if (hUenv) {
     typedef BOOL (WINAPI *PFN_CreateEnv)(LPVOID*, HANDLE, BOOL);
     typedef BOOL (WINAPI *PFN_GetUserProf)(HANDLE, LPWSTR, LPDWORD);
@@ -2652,6 +3441,59 @@ inline bool launchProcessInActiveConsoleSession(const std::wstring& exePath) {
   destroyUserEnvBlock(pEnv);
   CloseHandle(hUserTok);
   return ok != FALSE;
+}
+
+inline bool launchTrayInUserSession(const std::wstring& trayExe, const std::wstring& workDir = L"") {
+  if (!isWinProcessElevated()) {
+    return runProcessCapture(L"\"" + trayExe + L"\"", false, 1000, workDir).launched;
+  }
+
+  HWND hShell = GetShellWindow();
+  if (hShell) {
+    DWORD shellPid = 0;
+    GetWindowThreadProcessId(hShell, &shellPid);
+    if (shellPid != 0) {
+      HANDLE hShellProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shellPid);
+      if (hShellProc) {
+        HANDLE hShellTok = nullptr;
+        if (OpenProcessToken(hShellProc, TOKEN_DUPLICATE, &hShellTok) && hShellTok) {
+          HANDLE hPrimary = nullptr;
+          if (DuplicateTokenEx(hShellTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hPrimary) && hPrimary) {
+            typedef BOOL (WINAPI *PFN_CPWTW)(HANDLE, DWORD, LPCWSTR, LPWSTR, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+            HMODULE hAdv = GetModuleHandleW(L"advapi32.dll");
+            if (!hAdv) hAdv = loadSystemLibrary(L"advapi32.dll");
+            auto pCreateWithTok = hAdv
+                ? reinterpret_cast<PFN_CPWTW>(reinterpret_cast<void*>(GetProcAddress(hAdv, "CreateProcessWithTokenW")))
+                : nullptr;
+            if (pCreateWithTok) {
+              std::wstring cmd = L"\"" + trayExe + L"\"";
+              std::vector<wchar_t> cmdMut(cmd.begin(), cmd.end());
+              cmdMut.push_back(L'\0');
+              STARTUPINFOW si{};
+              si.cb = sizeof(si);
+              si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+              PROCESS_INFORMATION pi{};
+              BOOL launched = pCreateWithTok(
+                  hPrimary, 0, nullptr, cmdMut.data(), 0, nullptr,
+                  workDir.empty() ? nullptr : workDir.c_str(), &si, &pi);
+              if (launched) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                CloseHandle(hPrimary);
+                CloseHandle(hShellTok);
+                CloseHandle(hShellProc);
+                return true;
+              }
+            }
+            CloseHandle(hPrimary);
+          }
+          CloseHandle(hShellTok);
+        }
+        CloseHandle(hShellProc);
+      }
+    }
+  }
+  return launchProcessInActiveConsoleSession(trayExe);
 }
 
 }  // namespace vitrine

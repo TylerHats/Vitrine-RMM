@@ -1,0 +1,1287 @@
+import type { FastifyInstance } from 'fastify';
+import crypto from 'crypto';
+import { db } from '../../db/index.js';
+import { meshBridge } from '../../services/meshcentral/index.js';
+import { agentSocketHub } from '../../services/agent/socketHub.js';
+import {
+  resolveEffectiveDevicePolicy,
+  resolveCacheBustedBrandingUrl,
+  sanitizeEffectivePolicyForResponse,
+  parsePolicyAlertRules,
+  parsePolicyTrayMenuItems,
+  parsePolicyBannerConfig,
+  normalizeConsentTimeoutAction,
+  evaluateFleetAlertConditions
+} from '../../services/policy/index.js';
+import {
+  encryptVaultSecret,
+  decryptVaultSecret,
+  maskSecretValue,
+  isMaskedSecret
+} from '../../services/vault/index.js';
+import {
+  checkRateLimit,
+  isSuperAdminRole,
+  canUserAccessTenant,
+  getAllowedTenantIds,
+  getActorUsername
+} from '../../services/auth/index.js';
+import {
+  safeJsonParse,
+  ensureDeviceTenantAccess,
+  requireStepUpMfaIfEnforced,
+  saveValidatedBrandingRasterImage,
+  isValidOutboundHttpUrl
+} from './middleware.js';
+
+export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void {
+  // ============================================================================
+  // Policies & 4-Tier Inheritance Hierarchy
+  // ============================================================================
+  const formatPolicyRowForResponse = (p: any) => ({
+    ...p,
+    laps_static_password: maskSecretValue(p.laps_static_password),
+    consent_skip_when_locked: Boolean(p.consent_skip_when_locked ?? 1),
+    consent_skip_roles: safeJsonParse<string[]>(p.consent_skip_roles_json, ['Server', 'Domain Controller']),
+    overrides: safeJsonParse<string[]>(p.overrides_json, []),
+    alert_rules: parsePolicyAlertRules(p.alert_rules_json, p.tier, p.target_id),
+    tray_menu_items: p.tray_menu_items_json ? parsePolicyTrayMenuItems(p.tray_menu_items_json) : null,
+    banner_config: parsePolicyBannerConfig(p.banner_config_json)
+  });
+
+  const resolvePolicyTenantId = (tier?: string | null, targetId?: string | null): string | null => {
+    if (!tier || tier === 'global' || tier === 'quicksupport') return null;
+    if (tier === 'client') return targetId || null;
+    if (tier === 'site' && targetId) {
+      const s = db.prepare('SELECT tenant_id FROM sites WHERE id = ?').get(targetId) as { tenant_id?: string } | undefined;
+      return s?.tenant_id || null;
+    }
+    if (tier === 'device' && targetId) {
+      const d = db.prepare('SELECT tenant_id FROM devices WHERE id = ?').get(targetId) as { tenant_id?: string } | undefined;
+      return d?.tenant_id || null;
+    }
+    return null;
+  };
+
+  server.get('/api/policies', async (request) => {
+    const user = request.auth?.user;
+    const rows = db
+      .prepare(
+        "SELECT * FROM policies ORDER BY CASE tier WHEN 'global' THEN 1 WHEN 'quicksupport' THEN 2 WHEN 'client' THEN 3 WHEN 'site' THEN 4 ELSE 5 END ASC"
+      )
+      .all() as any[];
+    const visible = rows.filter((p) => {
+      if (p.tier === 'global' || p.tier === 'quicksupport') return true;
+      const pTenantId = resolvePolicyTenantId(p.tier, p.target_id);
+      return pTenantId ? canUserAccessTenant(user, pTenantId) : isSuperAdminRole(user?.role);
+    });
+    return visible.map(formatPolicyRowForResponse);
+  });
+
+  const isValidTrayIconUrl = (rawUrl: string): boolean => {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) return true;
+    if (/[\x00-\x1f\x7f\\]/.test(trimmed)) return false;
+    if (trimmed.startsWith('/branding/')) {
+      if (trimmed.includes('..') || trimmed.startsWith('//')) return false;
+      try {
+        const parsed = new URL(trimmed, 'https://localhost.invalid');
+        return parsed.origin === 'https://localhost.invalid' && parsed.pathname.startsWith('/branding/');
+      } catch {
+        return false;
+      }
+    }
+    return isValidOutboundHttpUrl(trimmed);
+  };
+
+  const validatePolicyTrayUrls = (body: Record<string, any>): string | null => {
+    if (body.tray_icon_url !== undefined && String(body.tray_icon_url || '').trim() !== '') {
+      if (!isValidTrayIconUrl(String(body.tray_icon_url))) {
+        return 'Invalid tray_icon_url: must use http://, https://, or /branding/.';
+      }
+    }
+    if (body.tray_support_url !== undefined && String(body.tray_support_url || '').trim() !== '') {
+      if (!isValidOutboundHttpUrl(String(body.tray_support_url))) {
+        return 'Invalid tray_support_url: must use http:// or https://.';
+      }
+    }
+    return null;
+  };
+
+  server.post('/api/policies/evaluate-conditions', async (request, reply) => {
+    const rate = checkRateLimit(`eval-cond:${request.auth?.user?.id || request.ip}`, 10, 60_000);
+    if (!rate.allowed) {
+      return reply.status(429).send({
+        error: `Too many condition evaluation requests. Retry in ${rate.retryAfterSec}s.`,
+        retryAfterSec: rate.retryAfterSec
+      });
+    }
+    const allowedTenants = getAllowedTenantIds(request.auth?.user);
+    // Temporary signature cast until Worker 1B extends evaluateFleetAlertConditions(allowedTenants)
+    return await (evaluateFleetAlertConditions as (allowedTenants?: string[] | null) => ReturnType<typeof evaluateFleetAlertConditions>)(
+      allowedTenants
+    );
+  });
+
+  const OVERRIDABLE_POLICY_COLUMNS = [
+    'telemetry_interval_sec',
+    'require_remote_consent',
+    'consent_timeout_sec',
+    'consent_timeout_action',
+    'consent_skip_when_locked',
+    'consent_skip_roles_json',
+    'auto_lock_on_disconnect',
+    'patch_schedule',
+    'patch_reboot_enforcement',
+    'self_healing_enabled',
+    'max_snooze_hours',
+    'force_reboot_after_snooze',
+    'final_countdown_sec',
+    'laps_enabled',
+    'laps_auto_create_account',
+    'laps_account_name',
+    'laps_password_mode',
+    'laps_password_length',
+    'laps_complexity',
+    'laps_passphrase_words',
+    'laps_passphrase_separator',
+    'laps_static_password',
+    'laps_rotation_days',
+    'laps_rotate_on_access',
+    'laps_post_access_grace_hours',
+    'laps_cleanup_old_account_on_rename',
+    'laps_disable_builtin_sid500_admin',
+    'laps_offboard_explicit_device_action',
+    'laps_offboard_client_archived_action',
+    'laps_offboard_client_deleted_action',
+    'offboard_offline_auto_archive_days',
+    'require_mfa_for_secrets',
+    'telemetry_history_retention_days',
+    'hardware_audit_enabled',
+    'network_drift_detection_enabled',
+    'self_healing_max_hourly_runs',
+    'self_healing_alert_psa',
+    'psa_flap_grace_minutes',
+    'auto_patch_cve_min_cvss',
+    'patch_ring',
+    'patch_delay_days',
+    'defender_managed',
+    'bitlocker_enforced',
+    'backup_policy_id',
+    'os_patch_approval_json',
+    'third_party_patch_approval_json',
+    'required_software_json',
+    'defender_policy_json',
+    'tray_brand_name',
+    'tray_icon_url',
+    'tray_theme_mode',
+    'tray_enabled',
+    'tray_tooltip',
+    'tray_support_url',
+    'tray_support_phone',
+    'tray_support_email',
+    'tray_menu_items_json',
+    'banner_config_json',
+    'companion_auto_deploy'
+  ];
+
+  const normalizePolicyJsonField = (objVal: unknown, strVal: unknown, fallback: string): string => {
+    if (objVal !== undefined) {
+      return typeof objVal === 'string' ? objVal : JSON.stringify(objVal);
+    }
+    if (strVal !== undefined && strVal !== null) {
+      return String(strVal);
+    }
+    return fallback;
+  };
+
+  server.post('/api/policies', async (request, reply) => {
+    const body = (request.body || {}) as Record<string, any>;
+    const tier = String(body.tier || 'client').trim().toLowerCase();
+    if (!['global', 'role', 'client', 'site', 'device'].includes(tier)) {
+      return reply.status(400).send({ error: `Invalid policy tier '${tier}'.` });
+    }
+    if ((tier === 'global' || tier === 'role') && !isSuperAdminRole(request.auth?.user.role)) {
+      return reply.status(403).send({ error: 'Only MSP Super Admins can create global or role policies.' });
+    }
+    if (tier !== 'global' && tier !== 'role') {
+      const targetTenantId = resolvePolicyTenantId(tier, body.target_id);
+      if (!targetTenantId || !canUserAccessTenant(request.auth?.user, targetTenantId)) {
+        return reply.status(403).send({ error: 'Forbidden for target policy scope.' });
+      }
+    }
+
+    const weakensSecurity =
+      body.require_mfa_for_secrets === false ||
+      body.require_mfa_for_secrets === 0 ||
+      (body.laps_static_password !== undefined &&
+        !isMaskedSecret(String(body.laps_static_password)) &&
+        String(body.laps_static_password).trim() !== '') ||
+      body.laps_offboard_client_deleted_action !== undefined;
+    if (weakensSecurity && !requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
+    }
+
+    const trayUrlErr = validatePolicyTrayUrls(body);
+    if (trayUrlErr) {
+      return reply.status(400).send({ error: trayUrlErr });
+    }
+
+    const id = `pol-${crypto.randomUUID().slice(0, 8)}`;
+
+    if (body.consent_skip_roles !== undefined && body.consent_skip_roles_json === undefined) {
+      body.consent_skip_roles_json = JSON.stringify(
+        Array.isArray(body.consent_skip_roles)
+          ? body.consent_skip_roles.map((r: any) => String(r || '').trim()).filter(Boolean)
+          : safeJsonParse<string[]>(String(body.consent_skip_roles || '[]'), ['Server', 'Domain Controller'])
+      );
+    }
+    if (body.os_patch_approval !== undefined && body.os_patch_approval_json === undefined) {
+      body.os_patch_approval_json = JSON.stringify(body.os_patch_approval);
+    }
+    if (body.third_party_patch_approval !== undefined && body.third_party_patch_approval_json === undefined) {
+      body.third_party_patch_approval_json = JSON.stringify(body.third_party_patch_approval);
+    }
+    if (body.required_software !== undefined && body.required_software_json === undefined) {
+      body.required_software_json = JSON.stringify(body.required_software);
+    }
+    if (body.defender_policy !== undefined && body.defender_policy_json === undefined) {
+      body.defender_policy_json = JSON.stringify(body.defender_policy);
+    }
+    if (body.tray_menu_items !== undefined && body.tray_menu_items_json === undefined) {
+      body.tray_menu_items_json = JSON.stringify(parsePolicyTrayMenuItems(JSON.stringify(body.tray_menu_items)));
+    }
+    if (body.banner_config !== undefined && body.banner_config_json === undefined) {
+      body.banner_config_json = JSON.stringify(parsePolicyBannerConfig(JSON.stringify(body.banner_config)));
+    }
+
+    const explicitOverrides: string[] = Array.isArray(body.overrides)
+      ? body.overrides
+      : OVERRIDABLE_POLICY_COLUMNS.filter((col) => body[col] !== undefined);
+
+    const staticPass =
+      body.laps_static_password && !isMaskedSecret(String(body.laps_static_password))
+        ? encryptVaultSecret(String(body.laps_static_password))
+        : '';
+
+    const alertRulesJson =
+      body.alert_rules !== undefined
+        ? JSON.stringify(body.alert_rules)
+        : body.alert_rules_json !== undefined
+          ? body.alert_rules_json
+          : null;
+
+    const trayMenuItemsJson =
+      body.tray_menu_items_json !== undefined ? String(body.tray_menu_items_json) : null;
+
+    const bannerConfigJson =
+      body.banner_config_json !== undefined ? String(body.banner_config_json) : null;
+
+    const postDefenderVal = body.defender_managed ?? body.managed_defender_enabled;
+    const postBitlockerVal = body.bitlocker_enforced ?? body.bitlocker_enforcement;
+    const consentSkipRolesJson =
+      body.consent_skip_roles_json !== undefined
+        ? String(body.consent_skip_roles_json)
+        : '["Server","Domain Controller"]';
+
+    db.prepare(`
+      INSERT INTO policies (
+        id, name, tier, target_id, telemetry_interval_sec, require_remote_consent,
+        consent_timeout_sec, consent_timeout_action, consent_skip_when_locked, consent_skip_roles_json,
+        auto_lock_on_disconnect, patch_schedule, patch_reboot_enforcement, self_healing_enabled,
+        max_snooze_hours, force_reboot_after_snooze, final_countdown_sec,
+        laps_enabled, laps_auto_create_account, laps_account_name, laps_password_mode,
+        laps_password_length, laps_complexity, laps_passphrase_words, laps_passphrase_separator,
+        laps_static_password, laps_rotation_days, laps_rotate_on_access, laps_post_access_grace_hours,
+        laps_cleanup_old_account_on_rename, laps_disable_builtin_sid500_admin,
+        laps_offboard_explicit_device_action, laps_offboard_client_archived_action,
+        laps_offboard_client_deleted_action, offboard_offline_auto_archive_days,
+        require_mfa_for_secrets, telemetry_history_retention_days,
+        hardware_audit_enabled, network_drift_detection_enabled,
+        self_healing_max_hourly_runs, self_healing_alert_psa,
+        psa_flap_grace_minutes, auto_patch_cve_min_cvss,
+        patch_ring, patch_delay_days, defender_managed, bitlocker_enforced, backup_policy_id,
+        os_patch_approval_json, third_party_patch_approval_json, required_software_json, defender_policy_json,
+        tray_brand_name, tray_icon_url, tray_theme_mode, tray_enabled,
+        tray_tooltip, tray_support_url, tray_support_phone, tray_support_email,
+        tray_menu_items_json, banner_config_json, companion_auto_deploy,
+        overrides_json, alert_rules_json
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      )
+    `).run(
+      id,
+      body.name || 'Custom Tier Policy',
+      tier,
+      tier === 'global' ? null : body.target_id || null,
+      Number(body.telemetry_interval_sec ?? 30),
+      body.require_remote_consent !== undefined ? (body.require_remote_consent ? 1 : 0) : 1,
+      Number(body.consent_timeout_sec ?? 30),
+      normalizeConsentTimeoutAction(body.consent_timeout_action),
+      body.consent_skip_when_locked !== undefined ? (body.consent_skip_when_locked ? 1 : 0) : 1,
+      consentSkipRolesJson,
+      body.auto_lock_on_disconnect !== undefined ? (body.auto_lock_on_disconnect ? 1 : 0) : 1,
+      body.patch_schedule || 'Tuesdays @ 02:00 AM',
+      body.patch_reboot_enforcement || 'Prompt 4h, then force reboot',
+      body.self_healing_enabled !== undefined ? (body.self_healing_enabled ? 1 : 0) : 1,
+      Number(body.max_snooze_hours ?? 8),
+      body.force_reboot_after_snooze !== undefined ? (body.force_reboot_after_snooze ? 1 : 0) : 1,
+      Number(body.final_countdown_sec ?? 300),
+      body.laps_enabled !== undefined ? (body.laps_enabled ? 1 : 0) : 1,
+      body.laps_auto_create_account !== undefined ? (body.laps_auto_create_account ? 1 : 0) : 1,
+      body.laps_account_name || 'LocalAdmin',
+      body.laps_password_mode || 'random',
+      Number(body.laps_password_length ?? 20),
+      body.laps_complexity || 'alphanumeric_symbols',
+      Number(body.laps_passphrase_words ?? 5),
+      body.laps_passphrase_separator || '-',
+      staticPass,
+      Number(body.laps_rotation_days ?? 30),
+      body.laps_rotate_on_access !== undefined ? (body.laps_rotate_on_access ? 1 : 0) : 1,
+      Number(body.laps_post_access_grace_hours ?? 2),
+      body.laps_cleanup_old_account_on_rename || 'disable',
+      body.laps_disable_builtin_sid500_admin !== undefined ? (body.laps_disable_builtin_sid500_admin ? 1 : 0) : 1,
+      body.laps_offboard_explicit_device_action || 'remove_account',
+      body.laps_offboard_client_archived_action || 'keep_account_rotate_final',
+      body.laps_offboard_client_deleted_action || 'remove_account',
+      Number(body.offboard_offline_auto_archive_days ?? 14),
+      body.require_mfa_for_secrets !== undefined ? (body.require_mfa_for_secrets ? 1 : 0) : 1,
+      Number(body.telemetry_history_retention_days ?? 90),
+      body.hardware_audit_enabled !== undefined ? (body.hardware_audit_enabled ? 1 : 0) : 1,
+      body.network_drift_detection_enabled !== undefined ? (body.network_drift_detection_enabled ? 1 : 0) : 1,
+      Number(body.self_healing_max_hourly_runs ?? 3),
+      body.self_healing_alert_psa !== undefined ? (body.self_healing_alert_psa ? 1 : 0) : 1,
+      Number(body.psa_flap_grace_minutes ?? 15),
+      Number(body.auto_patch_cve_min_cvss ?? 8.0),
+      String(body.patch_ring || 'production'),
+      Number(body.patch_delay_days ?? 0),
+      postDefenderVal !== undefined ? (postDefenderVal ? 1 : 0) : 1,
+      postBitlockerVal !== undefined ? (postBitlockerVal ? 1 : 0) : 0,
+      body.backup_policy_id || null,
+      normalizePolicyJsonField(body.os_patch_approval, body.os_patch_approval_json, '{}'),
+      normalizePolicyJsonField(body.third_party_patch_approval, body.third_party_patch_approval_json, '{}'),
+      normalizePolicyJsonField(body.required_software, body.required_software_json, '[]'),
+      normalizePolicyJsonField(body.defender_policy, body.defender_policy_json, '{}'),
+      String(body.tray_brand_name || ''),
+      String(body.tray_icon_url || ''),
+      String(body.tray_theme_mode || ''),
+      body.tray_enabled !== undefined ? (body.tray_enabled ? 1 : 0) : 1,
+      String(body.tray_tooltip || ''),
+      String(body.tray_support_url || ''),
+      String(body.tray_support_phone || ''),
+      String(body.tray_support_email || ''),
+      trayMenuItemsJson,
+      bannerConfigJson,
+      body.companion_auto_deploy !== undefined ? (body.companion_auto_deploy ? 1 : 0) : 0,
+      JSON.stringify(explicitOverrides),
+      alertRulesJson
+    );
+
+    const saved = db.prepare('SELECT * FROM policies WHERE id = ?').get(id) as any;
+    const trayPushCount = agentSocketHub.broadcastTrayConfigForScope({ tier, targetId: body.target_id || null });
+    return { success: true, policy: formatPolicyRowForResponse(saved), trayPushCount };
+  });
+
+  server.delete('/api/policies/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const existing = db.prepare('SELECT tier, target_id FROM policies WHERE id = ?').get(id) as
+      | { tier?: string; target_id?: string | null }
+      | undefined;
+    if (!existing) {
+      return reply.status(404).send({ success: false, error: 'Policy not found' });
+    }
+    if (id === 'pol-global' || existing.tier === 'global') {
+      return reply.status(400).send({ success: false, error: 'Cannot delete the Global MSP Baseline policy' });
+    }
+    if (id === 'pol-quicksupport' || existing.tier === 'quicksupport') {
+      return reply.status(400).send({ success: false, error: 'Cannot delete the built-in QuickSupport branding profile' });
+    }
+    if (existing.tier === 'role') {
+      if (!isSuperAdminRole(request.auth?.user.role)) {
+        return reply.status(403).send({ success: false, error: 'Only MSP Super Admins can delete role-tier policies.' });
+      }
+    } else {
+      const existingTenant = resolvePolicyTenantId(existing.tier, existing.target_id);
+      if (existingTenant ? !canUserAccessTenant(request.auth?.user, existingTenant) : !isSuperAdminRole(request.auth?.user.role)) {
+        return reply.status(403).send({ success: false, error: 'Forbidden for target policy scope.' });
+      }
+    }
+    db.prepare('DELETE FROM policies WHERE id = ?').run(id);
+    const trayPushCount = agentSocketHub.broadcastTrayConfigForScope({
+      tier: existing.tier || 'global',
+      targetId: existing.target_id || null
+    });
+    return { success: true, trayPushCount };
+  });
+
+  server.get('/api/policies/effective/:deviceId', async (request, reply) => {
+    const { deviceId } = request.params as { deviceId: string };
+    if (!ensureDeviceTenantAccess(request, reply, deviceId).allowed) return reply;
+    return sanitizeEffectivePolicyForResponse(resolveEffectiveDevicePolicy(deviceId));
+  });
+
+  server.put('/api/policies/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = (request.body || {}) as Record<string, any>;
+    const existing = db.prepare('SELECT * FROM policies WHERE id = ?').get(id) as any;
+    if (!existing) {
+      return reply.status(404).send({ success: false, error: 'Policy not found' });
+    }
+
+    if ((existing.tier === 'global' || existing.tier === 'quicksupport' || existing.tier === 'role') && !isSuperAdminRole(request.auth?.user.role)) {
+      return reply.status(403).send({ success: false, error: 'Only MSP Super Admins can modify global, QuickSupport, or role policies.' });
+    }
+    if (existing.tier !== 'global' && existing.tier !== 'quicksupport' && existing.tier !== 'role') {
+      const existingTenant = resolvePolicyTenantId(existing.tier, existing.target_id);
+      if (existingTenant ? !canUserAccessTenant(request.auth?.user, existingTenant) : !isSuperAdminRole(request.auth?.user.role)) {
+        return reply.status(403).send({ success: false, error: 'Forbidden for target policy scope.' });
+      }
+    }
+
+    const nextTier = body.tier !== undefined ? String(body.tier).trim().toLowerCase() : String(existing.tier || 'client').toLowerCase();
+    const nextTargetId = body.target_id !== undefined ? body.target_id : existing.target_id;
+    if (!['global', 'quicksupport', 'role', 'client', 'site', 'device'].includes(nextTier)) {
+      return reply.status(400).send({ success: false, error: `Invalid policy tier '${nextTier}'.` });
+    }
+    if ((nextTier === 'global' || nextTier === 'quicksupport' || nextTier === 'role') && !isSuperAdminRole(request.auth?.user.role)) {
+      return reply.status(403).send({ success: false, error: 'Only MSP Super Admins can target global, QuickSupport, or role policy tiers.' });
+    }
+    if (nextTier !== 'global' && nextTier !== 'quicksupport' && nextTier !== 'role') {
+      const nextTenant = resolvePolicyTenantId(nextTier, nextTargetId);
+      const isUnchangedScope = nextTier === String(existing.tier || '').toLowerCase() && nextTargetId === existing.target_id;
+      if (nextTenant ? !canUserAccessTenant(request.auth?.user, nextTenant) : !(isUnchangedScope && isSuperAdminRole(request.auth?.user.role))) {
+        return reply.status(403).send({ success: false, error: 'Forbidden for target policy scope.' });
+      }
+    }
+
+    const incomingStaticPass =
+      body.laps_static_password !== undefined ? String(body.laps_static_password).trim() : '';
+    const existingPlainStaticPass = existing.laps_static_password
+      ? decryptVaultSecret(existing.laps_static_password)
+      : '';
+    const changingStaticPass =
+      body.laps_static_password !== undefined &&
+      !isMaskedSecret(incomingStaticPass) &&
+      incomingStaticPass !== '' &&
+      incomingStaticPass !== existingPlainStaticPass;
+
+    // Require Step-Up MFA before weakening MFA enforcement or changing LAPS static password / offboard rules
+    const weakensSecurity =
+      (body.require_mfa_for_secrets === false || body.require_mfa_for_secrets === 0) ||
+      changingStaticPass ||
+      body.laps_offboard_client_deleted_action !== undefined;
+    if (weakensSecurity && !requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
+    }
+
+    const trayUrlErr = validatePolicyTrayUrls(body);
+    if (trayUrlErr) {
+      return reply.status(400).send({ success: false, error: trayUrlErr });
+    }
+
+    const prevOverrides = new Set<string>(safeJsonParse<string[]>(existing.overrides_json, []));
+    const normalizedTrayMenuJson =
+      body.tray_menu_items !== undefined
+        ? body.tray_menu_items === null
+          ? null
+          : JSON.stringify(parsePolicyTrayMenuItems(JSON.stringify(body.tray_menu_items)))
+        : body.tray_menu_items_json !== undefined
+          ? body.tray_menu_items_json
+          : undefined;
+    if (normalizedTrayMenuJson !== undefined) {
+      body.tray_menu_items_json = normalizedTrayMenuJson;
+    }
+    const normalizedBannerConfigJson =
+      body.banner_config !== undefined
+        ? body.banner_config === null
+          ? null
+          : JSON.stringify(parsePolicyBannerConfig(JSON.stringify(body.banner_config)))
+        : body.banner_config_json !== undefined
+          ? body.banner_config_json
+          : undefined;
+    if (normalizedBannerConfigJson !== undefined) {
+      body.banner_config_json = normalizedBannerConfigJson;
+    }
+    if (body.consent_skip_roles !== undefined && body.consent_skip_roles_json === undefined) {
+      body.consent_skip_roles_json = JSON.stringify(
+        Array.isArray(body.consent_skip_roles)
+          ? body.consent_skip_roles.map((r: any) => String(r || '').trim()).filter(Boolean)
+          : safeJsonParse<string[]>(String(body.consent_skip_roles || '[]'), ['Server', 'Domain Controller'])
+      );
+    }
+    if (body.os_patch_approval !== undefined && body.os_patch_approval_json === undefined) {
+      body.os_patch_approval_json = JSON.stringify(body.os_patch_approval);
+    }
+    if (body.third_party_patch_approval !== undefined && body.third_party_patch_approval_json === undefined) {
+      body.third_party_patch_approval_json = JSON.stringify(body.third_party_patch_approval);
+    }
+    if (body.required_software !== undefined && body.required_software_json === undefined) {
+      body.required_software_json = JSON.stringify(body.required_software);
+    }
+    if (body.defender_policy !== undefined && body.defender_policy_json === undefined) {
+      body.defender_policy_json = JSON.stringify(body.defender_policy);
+    }
+    for (const col of OVERRIDABLE_POLICY_COLUMNS) {
+      if (body[col] !== undefined && body[col] !== existing[col]) {
+        prevOverrides.add(col);
+      }
+    }
+    const mergedOverrides = Array.isArray(body.overrides) ? body.overrides : Array.from(prevOverrides);
+
+    let staticPass = existing.laps_static_password ?? '';
+    if (body.laps_static_password !== undefined) {
+      const raw = String(body.laps_static_password);
+      if (!isMaskedSecret(raw)) {
+        staticPass = raw ? encryptVaultSecret(raw) : '';
+      }
+    }
+
+    const updated = {
+      name: body.name ?? existing.name,
+      tier: nextTier,
+      target_id: nextTier === 'global' ? null : nextTargetId,
+      telemetry_interval_sec: body.telemetry_interval_sec ?? existing.telemetry_interval_sec,
+      require_remote_consent:
+        body.require_remote_consent !== undefined ? (body.require_remote_consent ? 1 : 0) : existing.require_remote_consent,
+      consent_timeout_sec: body.consent_timeout_sec ?? existing.consent_timeout_sec,
+      consent_timeout_action: normalizeConsentTimeoutAction(body.consent_timeout_action ?? existing.consent_timeout_action),
+      consent_skip_when_locked:
+        body.consent_skip_when_locked !== undefined
+          ? (body.consent_skip_when_locked ? 1 : 0)
+          : existing.consent_skip_when_locked ?? 1,
+      consent_skip_roles_json:
+        body.consent_skip_roles_json !== undefined
+          ? String(body.consent_skip_roles_json)
+          : existing.consent_skip_roles_json ?? '["Server","Domain Controller"]',
+      auto_lock_on_disconnect:
+        body.auto_lock_on_disconnect !== undefined ? (body.auto_lock_on_disconnect ? 1 : 0) : existing.auto_lock_on_disconnect,
+      patch_schedule: body.patch_schedule ?? existing.patch_schedule,
+      patch_reboot_enforcement: body.patch_reboot_enforcement ?? existing.patch_reboot_enforcement,
+      self_healing_enabled:
+        body.self_healing_enabled !== undefined ? (body.self_healing_enabled ? 1 : 0) : existing.self_healing_enabled,
+      max_snooze_hours: body.max_snooze_hours !== undefined ? Number(body.max_snooze_hours) : existing.max_snooze_hours,
+      force_reboot_after_snooze:
+        body.force_reboot_after_snooze !== undefined
+          ? (body.force_reboot_after_snooze ? 1 : 0)
+          : existing.force_reboot_after_snooze,
+      final_countdown_sec:
+        body.final_countdown_sec !== undefined ? Number(body.final_countdown_sec) : existing.final_countdown_sec,
+      laps_enabled: body.laps_enabled !== undefined ? (body.laps_enabled ? 1 : 0) : existing.laps_enabled,
+      laps_auto_create_account:
+        body.laps_auto_create_account !== undefined
+          ? (body.laps_auto_create_account ? 1 : 0)
+          : existing.laps_auto_create_account ?? 1,
+      laps_account_name: body.laps_account_name ?? existing.laps_account_name,
+      laps_password_mode: body.laps_password_mode ?? existing.laps_password_mode ?? 'random',
+      laps_password_length:
+        body.laps_password_length !== undefined ? Number(body.laps_password_length) : existing.laps_password_length,
+      laps_complexity: body.laps_complexity ?? existing.laps_complexity,
+      laps_passphrase_words:
+        body.laps_passphrase_words !== undefined ? Number(body.laps_passphrase_words) : existing.laps_passphrase_words ?? 5,
+      laps_passphrase_separator: body.laps_passphrase_separator ?? existing.laps_passphrase_separator ?? '-',
+      laps_static_password: staticPass,
+      laps_rotation_days:
+        body.laps_rotation_days !== undefined ? Number(body.laps_rotation_days) : existing.laps_rotation_days,
+      laps_rotate_on_access:
+        body.laps_rotate_on_access !== undefined ? (body.laps_rotate_on_access ? 1 : 0) : existing.laps_rotate_on_access,
+      laps_post_access_grace_hours:
+        body.laps_post_access_grace_hours !== undefined
+          ? Number(body.laps_post_access_grace_hours)
+          : existing.laps_post_access_grace_hours,
+      laps_cleanup_old_account_on_rename:
+        body.laps_cleanup_old_account_on_rename ?? existing.laps_cleanup_old_account_on_rename ?? 'disable',
+      laps_disable_builtin_sid500_admin:
+        body.laps_disable_builtin_sid500_admin !== undefined
+          ? (body.laps_disable_builtin_sid500_admin ? 1 : 0)
+          : existing.laps_disable_builtin_sid500_admin ?? 1,
+      laps_offboard_explicit_device_action:
+        body.laps_offboard_explicit_device_action ?? existing.laps_offboard_explicit_device_action ?? 'remove_account',
+      laps_offboard_client_archived_action:
+        body.laps_offboard_client_archived_action ??
+        existing.laps_offboard_client_archived_action ??
+        'keep_account_rotate_final',
+      laps_offboard_client_deleted_action:
+        body.laps_offboard_client_deleted_action ?? existing.laps_offboard_client_deleted_action ?? 'remove_account',
+      offboard_offline_auto_archive_days:
+        body.offboard_offline_auto_archive_days !== undefined
+          ? Number(body.offboard_offline_auto_archive_days)
+          : existing.offboard_offline_auto_archive_days ?? 14,
+      require_mfa_for_secrets:
+        body.require_mfa_for_secrets !== undefined ? (body.require_mfa_for_secrets ? 1 : 0) : existing.require_mfa_for_secrets,
+      telemetry_history_retention_days:
+        body.telemetry_history_retention_days !== undefined
+          ? Number(body.telemetry_history_retention_days)
+          : existing.telemetry_history_retention_days,
+      hardware_audit_enabled:
+        body.hardware_audit_enabled !== undefined ? (body.hardware_audit_enabled ? 1 : 0) : existing.hardware_audit_enabled,
+      network_drift_detection_enabled:
+        body.network_drift_detection_enabled !== undefined
+          ? (body.network_drift_detection_enabled ? 1 : 0)
+          : existing.network_drift_detection_enabled,
+      self_healing_max_hourly_runs:
+        body.self_healing_max_hourly_runs !== undefined
+          ? Number(body.self_healing_max_hourly_runs)
+          : existing.self_healing_max_hourly_runs,
+      self_healing_alert_psa:
+        body.self_healing_alert_psa !== undefined ? (body.self_healing_alert_psa ? 1 : 0) : existing.self_healing_alert_psa,
+      psa_flap_grace_minutes:
+        body.psa_flap_grace_minutes !== undefined
+          ? Number(body.psa_flap_grace_minutes)
+          : existing.psa_flap_grace_minutes ?? 15,
+      auto_patch_cve_min_cvss:
+        body.auto_patch_cve_min_cvss !== undefined
+          ? Number(body.auto_patch_cve_min_cvss)
+          : existing.auto_patch_cve_min_cvss ?? 8.0,
+      os_patch_approval_json:
+        body.os_patch_approval_json !== undefined
+          ? String(body.os_patch_approval_json)
+          : existing.os_patch_approval_json ?? '{}',
+      third_party_patch_approval_json:
+        body.third_party_patch_approval_json !== undefined
+          ? String(body.third_party_patch_approval_json)
+          : existing.third_party_patch_approval_json ?? '{}',
+      required_software_json:
+        body.required_software_json !== undefined
+          ? String(body.required_software_json)
+          : existing.required_software_json ?? '[]',
+      defender_policy_json:
+        body.defender_policy_json !== undefined
+          ? String(body.defender_policy_json)
+          : existing.defender_policy_json ?? '{}',
+      overrides_json: JSON.stringify(mergedOverrides),
+      alert_rules_json:
+        body.alert_rules !== undefined
+          ? JSON.stringify(body.alert_rules)
+          : body.alert_rules_json !== undefined
+            ? body.alert_rules_json
+            : existing.alert_rules_json ?? null
+    };
+
+    db.prepare(`
+      UPDATE policies SET
+        name = ?, tier = ?, target_id = ?, telemetry_interval_sec = ?,
+        require_remote_consent = ?, consent_timeout_sec = ?, consent_timeout_action = ?,
+        consent_skip_when_locked = ?, consent_skip_roles_json = ?,
+        auto_lock_on_disconnect = ?, patch_schedule = ?, patch_reboot_enforcement = ?,
+        self_healing_enabled = ?, max_snooze_hours = ?, force_reboot_after_snooze = ?,
+        final_countdown_sec = ?, laps_enabled = ?, laps_auto_create_account = ?,
+        laps_account_name = ?, laps_password_mode = ?, laps_password_length = ?,
+        laps_complexity = ?, laps_passphrase_words = ?, laps_passphrase_separator = ?,
+        laps_static_password = ?, laps_rotation_days = ?, laps_rotate_on_access = ?,
+        laps_post_access_grace_hours = ?, laps_cleanup_old_account_on_rename = ?,
+        laps_disable_builtin_sid500_admin = ?, laps_offboard_explicit_device_action = ?,
+        laps_offboard_client_archived_action = ?, laps_offboard_client_deleted_action = ?,
+        offboard_offline_auto_archive_days = ?, require_mfa_for_secrets = ?,
+        telemetry_history_retention_days = ?, hardware_audit_enabled = ?,
+        network_drift_detection_enabled = ?, self_healing_max_hourly_runs = ?,
+        self_healing_alert_psa = ?, psa_flap_grace_minutes = ?, auto_patch_cve_min_cvss = ?,
+        os_patch_approval_json = ?, third_party_patch_approval_json = ?,
+        required_software_json = ?, defender_policy_json = ?,
+        overrides_json = ?, alert_rules_json = ?
+      WHERE id = ?
+    `).run(
+      updated.name,
+      updated.tier,
+      updated.target_id,
+      updated.telemetry_interval_sec,
+      updated.require_remote_consent,
+      updated.consent_timeout_sec,
+      updated.consent_timeout_action,
+      updated.consent_skip_when_locked,
+      updated.consent_skip_roles_json,
+      updated.auto_lock_on_disconnect,
+      updated.patch_schedule,
+      updated.patch_reboot_enforcement,
+      updated.self_healing_enabled,
+      updated.max_snooze_hours,
+      updated.force_reboot_after_snooze,
+      updated.final_countdown_sec,
+      updated.laps_enabled,
+      updated.laps_auto_create_account,
+      updated.laps_account_name,
+      updated.laps_password_mode,
+      updated.laps_password_length,
+      updated.laps_complexity,
+      updated.laps_passphrase_words,
+      updated.laps_passphrase_separator,
+      updated.laps_static_password,
+      updated.laps_rotation_days,
+      updated.laps_rotate_on_access,
+      updated.laps_post_access_grace_hours,
+      updated.laps_cleanup_old_account_on_rename,
+      updated.laps_disable_builtin_sid500_admin,
+      updated.laps_offboard_explicit_device_action,
+      updated.laps_offboard_client_archived_action,
+      updated.laps_offboard_client_deleted_action,
+      updated.offboard_offline_auto_archive_days,
+      updated.require_mfa_for_secrets,
+      updated.telemetry_history_retention_days,
+      updated.hardware_audit_enabled,
+      updated.network_drift_detection_enabled,
+      updated.self_healing_max_hourly_runs,
+      updated.self_healing_alert_psa,
+      updated.psa_flap_grace_minutes,
+      updated.auto_patch_cve_min_cvss,
+      updated.os_patch_approval_json,
+      updated.third_party_patch_approval_json,
+      updated.required_software_json,
+      updated.defender_policy_json,
+      updated.overrides_json,
+      updated.alert_rules_json,
+      id
+    );
+
+    const defenderVal = body.defender_managed ?? body.managed_defender_enabled;
+    const bitlockerVal = body.bitlocker_enforced ?? body.bitlocker_enforcement;
+    if (
+      body.patch_ring !== undefined ||
+      body.patch_delay_days !== undefined ||
+      defenderVal !== undefined ||
+      bitlockerVal !== undefined ||
+      body.backup_policy_id !== undefined ||
+      body.tray_brand_name !== undefined ||
+      body.tray_icon_url !== undefined ||
+      body.tray_theme_mode !== undefined ||
+      body.tray_enabled !== undefined ||
+      body.tray_tooltip !== undefined ||
+      body.tray_support_url !== undefined ||
+      body.tray_support_phone !== undefined ||
+      body.tray_support_email !== undefined ||
+      body.tray_menu_items !== undefined ||
+      body.tray_menu_items_json !== undefined ||
+      body.banner_config !== undefined ||
+      body.banner_config_json !== undefined ||
+      body.companion_auto_deploy !== undefined
+    ) {
+      db.prepare(`
+        UPDATE policies SET
+          patch_ring = COALESCE(?, patch_ring),
+          patch_delay_days = COALESCE(?, patch_delay_days),
+          defender_managed = COALESCE(?, defender_managed),
+          bitlocker_enforced = COALESCE(?, bitlocker_enforced),
+          backup_policy_id = ?,
+          tray_brand_name = COALESCE(?, tray_brand_name),
+          tray_icon_url = COALESCE(?, tray_icon_url),
+          tray_theme_mode = COALESCE(?, tray_theme_mode),
+          tray_enabled = COALESCE(?, tray_enabled),
+          tray_tooltip = COALESCE(?, tray_tooltip),
+          tray_support_url = COALESCE(?, tray_support_url),
+          tray_support_phone = COALESCE(?, tray_support_phone),
+          tray_support_email = COALESCE(?, tray_support_email),
+          tray_menu_items_json = ?,
+          banner_config_json = ?,
+          companion_auto_deploy = COALESCE(?, companion_auto_deploy)
+        WHERE id = ?
+      `).run(
+        body.patch_ring ?? null,
+        body.patch_delay_days != null ? Number(body.patch_delay_days) : null,
+        defenderVal != null ? (defenderVal ? 1 : 0) : null,
+        bitlockerVal != null ? (bitlockerVal ? 1 : 0) : null,
+        body.backup_policy_id !== undefined ? body.backup_policy_id : existing.backup_policy_id ?? null,
+        body.tray_brand_name !== undefined ? String(body.tray_brand_name) : null,
+        body.tray_icon_url !== undefined ? String(body.tray_icon_url) : null,
+        body.tray_theme_mode !== undefined ? String(body.tray_theme_mode) : null,
+        body.tray_enabled !== undefined ? (body.tray_enabled ? 1 : 0) : null,
+        body.tray_tooltip !== undefined ? String(body.tray_tooltip) : null,
+        body.tray_support_url !== undefined ? String(body.tray_support_url) : null,
+        body.tray_support_phone !== undefined ? String(body.tray_support_phone) : null,
+        body.tray_support_email !== undefined ? String(body.tray_support_email) : null,
+        body.tray_menu_items_json !== undefined ? body.tray_menu_items_json : existing.tray_menu_items_json ?? null,
+        body.banner_config_json !== undefined ? body.banner_config_json : existing.banner_config_json ?? null,
+        body.companion_auto_deploy !== undefined ? (body.companion_auto_deploy ? 1 : 0) : null,
+        id
+      );
+    }
+
+    const savedRow = db.prepare('SELECT * FROM policies WHERE id = ?').get(id) as any;
+    const trayPushCount = agentSocketHub.broadcastTrayConfigForScope({
+      tier: updated.tier,
+      targetId: updated.target_id || null
+    });
+    return {
+      success: true,
+      policy: formatPolicyRowForResponse(savedRow),
+      trayPushCount
+    };
+  });
+
+  server.post('/api/policies/:id/tray-icon', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const existing = db.prepare('SELECT * FROM policies WHERE id = ?').get(id) as any;
+    if (!existing) {
+      return reply.status(404).send({ error: 'Policy not found' });
+    }
+    if ((existing.tier === 'global' || existing.tier === 'quicksupport' || existing.tier === 'role') && !isSuperAdminRole(request.auth?.user.role)) {
+      return reply.status(403).send({ error: 'Only MSP Super Admins can modify Global, QuickSupport, or Role policy icons.' });
+    }
+    if (existing.tier !== 'global' && existing.tier !== 'quicksupport' && existing.tier !== 'role') {
+      const existingTenant = resolvePolicyTenantId(existing.tier, existing.target_id);
+      if (existingTenant ? !canUserAccessTenant(request.auth?.user, existingTenant) : !isSuperAdminRole(request.auth?.user.role)) {
+        return reply.status(403).send({ error: 'Forbidden for target policy scope.' });
+      }
+    }
+
+    const body = (request.body || {}) as { filename?: string; base64Data?: string };
+    const saved = saveValidatedBrandingRasterImage(body.base64Data, `policy-${id}`);
+    if (!saved.ok) {
+      return reply.status(saved.status).send({ error: saved.error });
+    }
+
+    const trayUrlErr = validatePolicyTrayUrls(body);
+    if (trayUrlErr) {
+      return reply.status(400).send({ success: false, error: trayUrlErr });
+    }
+
+    const prevOverrides = new Set<string>(safeJsonParse<string[]>(existing.overrides_json, []));
+    prevOverrides.add('tray_icon_url');
+    const bustedUrl = resolveCacheBustedBrandingUrl(saved.url);
+    db.prepare('UPDATE policies SET tray_icon_url = ?, overrides_json = ? WHERE id = ?').run(
+      bustedUrl,
+      JSON.stringify(Array.from(prevOverrides)),
+      id
+    );
+    const trayPushCount = agentSocketHub.broadcastTrayConfigForScope({
+      tier: existing.tier || 'global',
+      targetId: existing.target_id || null
+    });
+    return { success: true, tray_icon_url: bustedUrl, trayPushCount };
+  });
+
+  // ============================================================================
+  // Patches, OS Updates & KB Blocklist (Tenant-Scoped)
+  // ============================================================================
+  const loadBlacklistEntries = () => {
+    return db
+      .prepare("SELECT UPPER(COALESCE(NULLIF(kb_or_pkg_id, ''), kb_id)) as kb, tenant_id FROM kb_blacklist")
+      .all() as Array<{ kb: string; tenant_id: string | null }>;
+  };
+
+  const isKbBlockedForTenant = (
+    blacklist: Array<{ kb: string; tenant_id: string | null }>,
+    kbId?: string | null,
+    tenantId?: string | null
+  ): boolean => {
+    if (!kbId) return false;
+    const upper = kbId.toUpperCase();
+    return blacklist.some((b) => b.kb === upper && (b.tenant_id == null || (tenantId != null && b.tenant_id === tenantId)));
+  };
+
+  server.get('/api/patches/blacklist', async (request, reply) => {
+    const user = request.auth?.user;
+    const query = (request.query || {}) as { tenant_id?: string };
+    if (query.tenant_id && query.tenant_id !== 'all') {
+      if (!canUserAccessTenant(user, query.tenant_id)) {
+        return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
+      }
+    }
+
+    const rows = db.prepare('SELECT * FROM kb_blacklist ORDER BY created_at DESC').all() as any[];
+    return rows
+      .filter((r) => {
+        if (query.tenant_id && query.tenant_id !== 'all') {
+          return r.tenant_id == null || r.tenant_id === query.tenant_id;
+        }
+        return r.tenant_id ? canUserAccessTenant(user, r.tenant_id) : true;
+      })
+      .map((r) => ({
+        ...r,
+        kb_or_pkg_id: r.kb_or_pkg_id || r.kb_id || '',
+        kb_id: r.kb_id || r.kb_or_pkg_id || ''
+      }));
+  });
+
+  server.post('/api/patches/blacklist', async (request, reply) => {
+    const user = request.auth?.user;
+    const body = (request.body || {}) as {
+      kb_or_pkg_id?: string;
+      kb_or_package?: string;
+      kb_id?: string;
+      platform?: string;
+      title?: string;
+      reason?: string;
+      tenant_id?: string | null;
+    };
+    const kbId = String(body.kb_or_pkg_id || body.kb_or_package || body.kb_id || '').trim().toUpperCase();
+    if (!kbId || kbId.startsWith('-')) {
+      return reply.status(400).send({ error: 'Valid KB or package identifier is required.' });
+    }
+    const targetTenantId = body.tenant_id && body.tenant_id !== 'all' ? String(body.tenant_id).trim() : null;
+    if (targetTenantId ? !canUserAccessTenant(user, targetTenantId) : !isSuperAdminRole(user?.role)) {
+      return reply.status(403).send({ error: 'Forbidden for target blocklist tenant scope.' });
+    }
+
+    const id = `kbbl-${crypto.randomUUID().slice(0, 8)}`;
+    db.prepare(`
+      INSERT INTO kb_blacklist (id, kb_or_pkg_id, kb_id, platform, title, reason, tenant_id, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      kbId,
+      kbId,
+      body.platform || 'all',
+      body.title || '',
+      body.reason || 'Blocked by MSP patch policy',
+      targetTenantId,
+      getActorUsername(request)
+    );
+
+    if (targetTenantId) {
+      db.prepare(
+        "UPDATE patches SET status = 'Blocked' WHERE UPPER(kb_id) = ? AND device_id IN (SELECT id FROM devices WHERE tenant_id = ?)"
+      ).run(kbId, targetTenantId);
+    } else {
+      db.prepare("UPDATE patches SET status = 'Blocked' WHERE UPPER(kb_id) = ?").run(kbId);
+    }
+
+    const saved = db.prepare('SELECT * FROM kb_blacklist WHERE id = ?').get(id) as any;
+    return {
+      success: true,
+      entry: { ...saved, kb_or_pkg_id: saved.kb_or_pkg_id || kbId, kb_id: saved.kb_id || kbId }
+    };
+  });
+
+  server.delete('/api/patches/blacklist/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const user = request.auth?.user;
+    const row = db
+      .prepare('SELECT id, kb_or_pkg_id, kb_id, tenant_id FROM kb_blacklist WHERE id = ?')
+      .get(id) as { id: string; kb_or_pkg_id?: string; kb_id?: string; tenant_id?: string | null } | undefined;
+    if (!row) {
+      return reply.status(404).send({ error: 'Blocklist entry not found.' });
+    }
+    if (row.tenant_id ? !canUserAccessTenant(user, row.tenant_id) : !isSuperAdminRole(user?.role)) {
+      return reply.status(403).send({ error: 'Forbidden for target blocklist entry.' });
+    }
+
+    db.prepare('DELETE FROM kb_blacklist WHERE id = ?').run(id);
+    const targetKb = row.kb_or_pkg_id || row.kb_id;
+    if (targetKb) {
+      const kbUpper = targetKb.toUpperCase();
+      if (row.tenant_id) {
+        const stillBlocked = db
+          .prepare(
+            "SELECT id FROM kb_blacklist WHERE UPPER(COALESCE(NULLIF(kb_or_pkg_id, ''), kb_id)) = ? AND (tenant_id IS NULL OR tenant_id = ?) LIMIT 1"
+          )
+          .get(kbUpper, row.tenant_id);
+        if (!stillBlocked) {
+          db.prepare(
+            "UPDATE patches SET status = 'Pending' WHERE UPPER(kb_id) = ? AND status = 'Blocked' AND device_id IN (SELECT id FROM devices WHERE tenant_id = ?)"
+          ).run(kbUpper, row.tenant_id);
+        }
+      } else {
+        db.prepare(`
+          UPDATE patches SET status = 'Pending'
+          WHERE UPPER(kb_id) = ?
+            AND status = 'Blocked'
+            AND NOT EXISTS (
+              SELECT 1 FROM kb_blacklist bl
+              JOIN devices d ON patches.device_id = d.id
+              WHERE UPPER(COALESCE(NULLIF(bl.kb_or_pkg_id, ''), bl.kb_id)) = UPPER(patches.kb_id)
+                AND (bl.tenant_id IS NULL OR bl.tenant_id = d.tenant_id)
+            )
+        `).run(kbUpper);
+      }
+    }
+    return { success: true };
+  });
+
+  server.get('/api/patches', async (request) => {
+    const user = request.auth?.user;
+    const allowedTenants = getAllowedTenantIds(user);
+    if (allowedTenants !== null && allowedTenants.length === 0) {
+      return [];
+    }
+    const query = (request.query || {}) as { limit?: string; offset?: string };
+    const hasPagination = query.limit !== undefined || query.offset !== undefined;
+    const parsedLimit = hasPagination
+      ? Math.min(2000, Math.max(1, parseInt(String(query.limit || '500'), 10) || 500))
+      : null;
+    const parsedOffset = hasPagination ? Math.max(0, parseInt(String(query.offset || '0'), 10) || 0) : 0;
+    const limitClause = parsedLimit !== null ? ' LIMIT ? OFFSET ?' : '';
+    const rows = (allowedTenants !== null
+      ? db
+          .prepare(`
+            SELECT p.*, d.hostname, d.tenant_id
+            FROM patches p
+            JOIN devices d ON p.device_id = d.id
+            WHERE d.tenant_id IN (${allowedTenants.map(() => '?').join(',')})
+            ORDER BY p.release_date DESC${limitClause}
+          `)
+          .all(...(parsedLimit !== null ? [...allowedTenants, parsedLimit, parsedOffset] : allowedTenants))
+      : db
+          .prepare(`
+            SELECT p.*, d.hostname, d.tenant_id
+            FROM patches p
+            JOIN devices d ON p.device_id = d.id
+            ORDER BY p.release_date DESC${limitClause}
+          `)
+          .all(...(parsedLimit !== null ? [parsedLimit, parsedOffset] : []))) as any[];
+    return rows.filter((r) => canUserAccessTenant(user, r.tenant_id));
+  });
+
+  const dispatchPatchInstallToEndpoint = async (patch: { id: string; device_id?: string | null; kb_id?: string | null; os_type?: string | null }) => {
+    if (!patch.device_id) return null;
+    const safeKb = String(patch.kb_id || '').replace(/[^a-zA-Z0-9._+-]/g, '');
+    if (!safeKb || safeKb.startsWith('-')) {
+      return null;
+    }
+    const cmd =
+      patch.os_type === 'windows'
+        ? `if (Get-Command Install-WindowsUpdate -ErrorAction SilentlyContinue) { Install-WindowsUpdate -KBArticleID '${safeKb}' -AcceptAll -IgnoreReboot } else { UsoClient StartInstall }`
+        : patch.os_type === 'macos'
+          ? `softwareupdate -i -- '${safeKb}'`
+          : `if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y -- '${safeKb}'; elif command -v dnf >/dev/null 2>&1; then dnf update -y -- '${safeKb}'; elif command -v yum >/dev/null 2>&1; then yum update -y -- '${safeKb}'; elif command -v pacman >/dev/null 2>&1; then pacman -S --noconfirm -- '${safeKb}'; else echo 'No supported package manager found for update install' >&2; exit 127; fi`;
+    const liveResult = await meshBridge.executeCommandOnNode(patch.device_id, cmd, {
+      runAs: 'system',
+      shell: patch.os_type === 'windows' ? 'powershell' : 'bash',
+      timeoutMs: 20_000
+    });
+    if (liveResult.live && liveResult.exitCode === 0) {
+      db.prepare("UPDATE patches SET status = 'Installed' WHERE id = ?").run(patch.id);
+    }
+    return liveResult;
+  };
+
+  server.post('/api/patches/:id/approve', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const patch = db
+      .prepare('SELECT p.*, d.tenant_id, d.os_type, d.hostname FROM patches p JOIN devices d ON p.device_id = d.id WHERE p.id = ?')
+      .get(id) as any;
+    if (!patch) return reply.status(404).send({ error: 'Patch not found' });
+    if (!canUserAccessTenant(request.auth?.user, patch.tenant_id)) {
+      return reply.status(403).send({ error: 'Forbidden' });
+    }
+
+    const safeKbCheck = String(patch.kb_id || '').replace(/[^a-zA-Z0-9._+-]/g, '');
+    if (!safeKbCheck || safeKbCheck.startsWith('-') || String(patch.kb_id || '').trim().startsWith('-')) {
+      return reply.status(400).send({ error: 'Invalid KB or package identifier.' });
+    }
+
+    const blocked = db
+      .prepare("SELECT id FROM kb_blacklist WHERE UPPER(COALESCE(NULLIF(kb_or_pkg_id, ''), kb_id)) = UPPER(?) AND (tenant_id IS NULL OR tenant_id = ?) LIMIT 1")
+      .get(patch.kb_id || '', patch.tenant_id);
+    if (blocked) {
+      return reply.status(409).send({ error: `Update ${patch.kb_id} is on the KB Blocklist and cannot be approved.` });
+    }
+
+    db.prepare("UPDATE patches SET status = 'Approved' WHERE id = ?").run(id);
+    const liveResult = await dispatchPatchInstallToEndpoint(patch);
+    return { success: true, liveDispatched: Boolean(liveResult?.live) };
+  });
+
+  server.post('/api/patches/approve-bulk', async (request) => {
+    const body = (request.body || {}) as { patchIds?: string[] };
+    const ids = Array.isArray(body.patchIds) ? body.patchIds : [];
+    const blacklist = loadBlacklistEntries();
+    const stmt = db.prepare("UPDATE patches SET status = 'Approved' WHERE id = ?");
+    let approvedCount = 0;
+    let dispatchedCount = 0;
+    for (const pid of ids) {
+      const p = db
+        .prepare('SELECT p.id, p.device_id, p.kb_id, d.tenant_id, d.os_type FROM patches p JOIN devices d ON p.device_id = d.id WHERE p.id = ?')
+        .get(pid) as { id: string; device_id: string; kb_id?: string; tenant_id?: string; os_type?: string } | undefined;
+      if (!p || !canUserAccessTenant(request.auth?.user, p.tenant_id)) continue;
+      const safeKbCheck = String(p.kb_id || '').replace(/[^a-zA-Z0-9._+-]/g, '');
+      if (!safeKbCheck || safeKbCheck.startsWith('-') || String(p.kb_id || '').trim().startsWith('-')) continue;
+      if (isKbBlockedForTenant(blacklist, p.kb_id, p.tenant_id)) continue;
+      stmt.run(pid);
+      approvedCount++;
+      const dispatchRes = await dispatchPatchInstallToEndpoint(p);
+      if (dispatchRes?.live) dispatchedCount++;
+    }
+    return { success: true, approvedCount, dispatchedCount };
+  });
+
+  server.post('/api/patches/scan', async (request) => {
+    const body = (request.body || {}) as { deviceIds?: string[] };
+    const requestedIds = Array.isArray(body.deviceIds) ? body.deviceIds.filter(Boolean) : [];
+    const rawTargetDevices = (
+      requestedIds.length > 0
+        ? db
+            .prepare(
+              `SELECT id, tenant_id, hostname, os_type, status FROM devices WHERE id IN (${requestedIds.map(() => '?').join(',')}) AND COALESCE(lifecycle_state, 'active') = 'active'`
+            )
+            .all(...requestedIds)
+        : db
+            .prepare("SELECT id, tenant_id, hostname, os_type, status FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active'")
+            .all()
+    ) as any[];
+    const targetDevices = rawTargetDevices.filter((d) => canUserAccessTenant(request.auth?.user, d.tenant_id));
+    const blacklist = loadBlacklistEntries();
+
+    let dispatchedProbes = 0;
+    let discoveredCount = 0;
+
+    for (const d of targetDevices) {
+      if (d.status === 'online') {
+        const scanCmd =
+          d.os_type === 'windows'
+            ? `$s = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search("IsInstalled=0"); foreach ($u in $s.Updates) { $kb = if ($u.KBArticleIDs.Count -gt 0) { "KB" + $u.KBArticleIDs.Item(0) } else { "WU-" + $u.Identity.UpdateID.Substring(0,6) }; Write-Output "$kb|$($u.Title)|$($u.MsrcSeverity)" }`
+            : d.os_type === 'macos'
+              ? `softwareupdate -l 2>&1`
+              : `if command -v apt >/dev/null 2>&1; then apt list --upgradable 2>/dev/null | tail -n +2 | head -n 40 | awk '{print "APT|" $0}'; elif command -v dnf >/dev/null 2>&1; then dnf check-update -q 2>/dev/null | head -n 40 | awk 'NF>=2{print "RPM|" $0}'; elif command -v yum >/dev/null 2>&1; then yum check-update -q 2>/dev/null | head -n 40 | awk 'NF>=2{print "RPM|" $0}'; elif command -v pacman >/dev/null 2>&1; then pacman -Qu 2>/dev/null | head -n 40 | awk '{print "PAC|" $0}'; fi`;
+
+        const res = await meshBridge.executeCommandOnNode(d.id, scanCmd, {
+          runAs: 'system',
+          shell: d.os_type === 'windows' ? 'powershell' : 'bash',
+          timeoutMs: 12_000
+        });
+        if (res.live) {
+          dispatchedProbes++;
+          const lines = res.output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+          const upsertDiscoveredPatch = (kbId: string, title: string, category: string, severity: string, cvss: number) => {
+            if (!kbId || kbId.startsWith('-')) return;
+            const existing = db.prepare('SELECT id FROM patches WHERE device_id = ? AND kb_id = ? LIMIT 1').get(d.id, kbId);
+            if (!existing) {
+              const status = isKbBlockedForTenant(blacklist, kbId, d.tenant_id) ? 'Blocked' : 'Pending';
+              db.prepare(`
+                INSERT INTO patches (id, device_id, kb_id, title, category, severity, cvss_score, status, release_date)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, date('now'))
+              `).run(`pat-${crypto.randomUUID().slice(0, 8)}`, d.id, kbId, title, category, severity, cvss, status);
+              discoveredCount++;
+            }
+          };
+
+          if (d.os_type === 'macos') {
+            for (let idx = 0; idx < lines.length; idx++) {
+              const line = lines[idx];
+              if (line.startsWith('* Label:')) {
+                const label = line.slice('* Label:'.length).trim();
+                const nextLine = lines[idx + 1] || '';
+                const rec = /Recommended:\s*YES/i.test(nextLine);
+                upsertDiscoveredPatch(label, label, 'macOS Software Update', rec ? 'Important' : 'Moderate', rec ? 7.5 : 4.5);
+              } else if (line.startsWith('* ') && !line.startsWith('* Label:')) {
+                const pkgLabel = line.slice(2).trim();
+                if (pkgLabel && !/^no new software/i.test(pkgLabel)) {
+                  upsertDiscoveredPatch(pkgLabel, pkgLabel, 'macOS Software Update', 'Important', 7.2);
+                }
+              }
+            }
+            continue;
+          }
+
+          for (const line of lines) {
+            if (d.os_type === 'linux') {
+              if (line.startsWith('APT|') || (!line.startsWith('RPM|') && !line.startsWith('PAC|') && line.includes('/'))) {
+                const raw = line.startsWith('APT|') ? line.slice(4).trim() : line;
+                const pkgName = raw.split('/')[0].trim();
+                const verPart = raw.split(/\s+/)[1] || 'latest';
+                const isSec = raw.toLowerCase().includes('security');
+                if (!pkgName || pkgName === 'Listing...') continue;
+                upsertDiscoveredPatch(
+                  pkgName,
+                  `${pkgName} -> ${verPart}`,
+                  isSec ? 'Security Update' : 'Package Upgrade',
+                  isSec ? 'Important' : 'Moderate',
+                  isSec ? 7.5 : 4.2
+                );
+              } else if (line.startsWith('RPM|')) {
+                const parts = line.slice(4).trim().split(/\s+/);
+                const pkgName = (parts[0] || '').replace(/\.[^.]+$/, '');
+                const verPart = parts[1] || 'latest';
+                if (!pkgName || pkgName.startsWith('Obsoleting')) continue;
+                upsertDiscoveredPatch(pkgName, `${pkgName} -> ${verPart}`, 'RPM Package Upgrade', 'Moderate', 5.0);
+              } else if (line.startsWith('PAC|')) {
+                const parts = line.slice(4).trim().split(/\s+/);
+                const pkgName = parts[0] || '';
+                const verPart = parts[parts.length - 1] || 'latest';
+                if (!pkgName) continue;
+                upsertDiscoveredPatch(pkgName, `${pkgName} -> ${verPart}`, 'Package Upgrade', 'Moderate', 5.0);
+              }
+            } else if (d.os_type === 'windows' && line.includes('|')) {
+              const [kb, title, sev] = line.split('|');
+              if (!kb || !title) continue;
+              upsertDiscoveredPatch(
+                kb.trim(),
+                title.trim(),
+                'Security Update',
+                sev?.trim() || 'Important',
+                sev?.trim() === 'Critical' ? 9.1 : 7.2
+              );
+            }
+          }
+        }
+      }
+    }
+
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, action, details)
+      VALUES (?, ?, 'Fleet Patch Scan Triggered', ?)
+    `).run(
+      `aud-pscan-${crypto.randomUUID()}`,
+      getActorUsername(request),
+      `Evaluated patch catalog across ${targetDevices.length} endpoint(s) (${dispatchedProbes} live probe(s), ${discoveredCount} new update(s)).`
+    );
+
+    const visiblePatches = (
+      db
+        .prepare('SELECT p.*, d.hostname, d.tenant_id FROM patches p JOIN devices d ON p.device_id = d.id ORDER BY p.release_date DESC')
+        .all() as any[]
+    ).filter((p) => canUserAccessTenant(request.auth?.user, p.tenant_id));
+
+    return {
+      success: true,
+      scannedDevices: targetDevices.length,
+      dispatchedProbes,
+      discoveredCount,
+      patches: visiblePatches
+    };
+  });
+
+  server.post('/api/patches/:id/rollback', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const patch = db
+      .prepare('SELECT p.*, d.hostname, d.os_type, d.tenant_id FROM patches p JOIN devices d ON p.device_id = d.id WHERE p.id = ?')
+      .get(id) as any;
+    if (!patch) return reply.status(404).send({ error: 'Patch not found' });
+    if (!canUserAccessTenant(request.auth?.user, patch.tenant_id)) {
+      return reply.status(403).send({ error: 'Forbidden' });
+    }
+
+    const rawKb = String(patch.kb_id || '').trim();
+    const safeKb = rawKb.replace(/^KB/i, '').replace(/[^a-zA-Z0-9._+-]/g, '');
+    const safeLinuxPkg = rawKb.replace(/[^a-zA-Z0-9._+-]/g, '');
+    if (!safeLinuxPkg || rawKb.startsWith('-') || safeKb.startsWith('-') || safeLinuxPkg.startsWith('-')) {
+      return reply.status(400).send({ error: 'Invalid KB or package identifier for rollback.' });
+    }
+
+    const rollbackCmd =
+      patch.os_type === 'windows'
+        ? `wusa.exe /uninstall /kb:${safeKb} /quiet /norestart`
+        : patch.os_type === 'macos'
+          ? `echo "macOS system updates require APFS Time Machine / ASR snapshot rollback." >&2; exit 2`
+          : `if command -v dnf >/dev/null 2>&1; then dnf history undo last -y; elif command -v yum >/dev/null 2>&1; then yum history undo last -y; elif command -v apt-get >/dev/null 2>&1; then apt-get install -y --allow-downgrades -- '${safeLinuxPkg}'; elif command -v pacman >/dev/null 2>&1; then echo "Arch Linux requires cached package file or snapshot rollback for ${safeLinuxPkg}." >&2; exit 2; else echo "No supported package manager found." >&2; exit 127; fi`;
+    const execRes = await meshBridge.executeCommandOnNode(patch.device_id, rollbackCmd, {
+      runAs: 'system',
+      shell: patch.os_type === 'windows' ? 'powershell' : 'bash',
+      timeoutMs: 15_000
+    });
+
+    if (execRes.live && execRes.exitCode !== 0) {
+      return reply.status(502).send({
+        success: false,
+        exitCode: execRes.exitCode,
+        error: execRes.output || `Rollback failed for ${patch.kb_id || id} (exit ${execRes.exitCode}).`
+      });
+    }
+
+    db.prepare("UPDATE patches SET status = 'Rollback Pending' WHERE id = ?").run(id);
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, ?, 'Patch Rollback Initiated', ?)
+    `).run(
+      `aud-rb-${crypto.randomUUID()}`,
+      getActorUsername(request),
+      patch.device_id,
+      `Triggered rollback/uninstall for ${patch.kb_id} (${patch.title})`
+    );
+
+    return {
+      success: true,
+      liveDispatched: Boolean(execRes.live),
+      message: execRes.live
+        ? `Rollback executed on ${patch.hostname} for ${patch.kb_id || id}.`
+        : `Rollback job queued for ${patch.kb_id || id}`
+    };
+  });
+}

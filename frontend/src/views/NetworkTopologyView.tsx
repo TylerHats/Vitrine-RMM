@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Router,
   RefreshCw,
@@ -23,8 +23,9 @@ import {
   Power,
   Disc
 } from 'lucide-react';
-import { formatApplianceProtocol, formatDeviceStatus, formatOsLabel } from '../utils/displayFormatters.js';
+import { formatApplianceProtocol, formatDeviceStatus } from '../utils/displayFormatters.js';
 import { NetworkAppliance, AuthUser, TopologyLink, RelayDeviceCandidate } from '../types/index.js';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import {
   fetchTopology,
   triggerTopologyScan,
@@ -112,6 +113,57 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
   const [showSetupGuideModal, setShowSetupGuideModal] = useState(false);
   const [selectedGuideProtocol, setSelectedGuideProtocol] = useState<string>('ubiquiti_unifi_api');
 
+  const [loading, setLoading] = useState(true);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const timers = timersRef.current;
+    return () => {
+      mountedRef.current = false;
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
+
+  const scheduleTimer = useCallback((fn: () => void, ms: number) => {
+    const timer = setTimeout(() => {
+      timersRef.current.delete(timer);
+      if (mountedRef.current) fn();
+    }, ms);
+    timersRef.current.add(timer);
+  }, []);
+  const [confirmModal, setConfirmModal] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    variant: 'danger' | 'warning';
+    requireTypedText?: string;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  const deriveProtocolEndpoint = (protocol: string, ipOrHost: string): string => {
+    const host = ipOrHost.trim() || 'appliance.lan';
+    switch (protocol) {
+      case 'ubiquiti_unifi_api':
+        return `https://${host}/proxy/network/integration/v1/sites`;
+      case 'redfish_idrac_ilo_api':
+        return `https://${host}/redfish/v1/Systems/System.Embedded.1`;
+      case 'fortinet_fortios_api':
+        return `https://${host}/api/v2/monitor/system/status`;
+      case 'synology_qnap_api':
+        return `https://${host}:5001/webapi/entry.cgi?api=SYNO.Storage.CGI.Storage`;
+      case 'apc_eaton_ups_probe':
+      case 'generic_snmp_v3':
+        return `snmpv3://${host}:161`;
+      default:
+        return `https://${host}`;
+    }
+  };
+
   const VENDOR_SETUP_GUIDES: Record<
     string,
     {
@@ -127,11 +179,11 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     ubiquiti_unifi_api: {
       title: 'Ubiquiti UniFi OS (Network, Switches, U7/U6 APs & UniFi Protect NVR/Cameras)',
       vendorBadge: 'Native Vendor REST API + SNMPv3',
-      defaultEndpoint: 'https://10.200.10.2/proxy/network/integration/v1/sites',
+      defaultEndpoint: 'https://<console-ip>/proxy/network/integration/v1/sites',
       snmpLabel: 'UniFi OS Local REST API (X-API-KEY) + SNMPv3',
       supportedHardware: 'UDM-Pro / Pro Max, UCG-Ultra, Cloud Key Gen2+, USW Pro Switches, U6/U7 APs, UNVR / UNVR-Pro Protect Cameras & Door Access',
       steps: [
-        '1. Log in locally to your UniFi OS Console (e.g., https://10.200.10.2) with an Owner or Super Admin account.',
+        '1. Log in locally to your UniFi OS Console (e.g., https://<console-ip>) with an Owner or Super Admin account.',
         '2. Navigate to Control Plane (or Console Settings) → Integrations → Official UniFi Integration API.',
         '3. Click "Create New API Key", name it "Vitrine-RMM-Local-Probe", and copy the generated X-API-KEY token.',
         '4. (Optional for Layer-2 Switch Port & PoE OIDs) In UniFi Network → Settings → System → Advanced → SNMP, enable SNMPv3 and create a read-only username/passphrase.',
@@ -142,7 +194,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     redfish_idrac_ilo_api: {
       title: 'Dell iDRAC 9 / HPE iLO 5 & 6 / Supermicro BMC (DMTF Redfish REST API)',
       vendorBadge: 'DMTF Redfish v1 + IPMI 2.0',
-      defaultEndpoint: 'https://10.200.10.240/redfish/v1/Systems/System.Embedded.1',
+      defaultEndpoint: 'https://<bmc-ip>/redfish/v1/Systems/System.Embedded.1',
       snmpLabel: 'DMTF Redfish REST API v1 + IPMI / SNMPv3',
       supportedHardware: 'Dell PowerEdge (iDRAC 8/9), HPE ProLiant (iLO 5/6), Lenovo ThinkSystem XClarity, Supermicro Redfish BMC',
       steps: [
@@ -156,13 +208,13 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     fortinet_fortios_api: {
       title: 'Fortinet FortiGate / Cisco Meraki / pfSense / OPNsense Firewall APIs',
       vendorBadge: 'Native Firewall REST API + SNMPv3',
-      defaultEndpoint: 'https://10.200.10.254/api/v2/monitor/system/status',
+      defaultEndpoint: 'https://<firewall-ip>/api/v2/monitor/system/status',
       snmpLabel: 'FortiOS REST API Bearer Token + SNMPv3',
       supportedHardware: 'Fortinet FortiGate (FortiOS 7.x), Cisco Meraki MX/MS/MR, Netgate pfSense+, OPNsense, SonicWall',
       steps: [
         '1. In FortiGate GUI, go to System → Administrators → Create New → REST API Admin.',
         '2. Username: "vitrine_rmm_ro", Administrator Profile: Read-Only system/network profile.',
-        '3. Restrict Trusted Hosts to the LAN IP of your designated Vitrine Probe Server (e.g., 10.200.10.10/32) for zero-trust isolation.',
+        '3. Restrict Trusted Hosts to the LAN IP of your designated Vitrine Probe Server (e.g., <probe-ip>/32) for zero-trust isolation.',
         '4. Copy the generated API Bearer Token and paste it below to track WAN failover state, IPsec site-to-site tunnels, IPS status, and active session counts.'
       ],
       fallbackNote: 'For firewalls without a REST API, select Generic SNMPv3 + ICMP Probe to monitor IF-MIB interface throughput and WAN ping latency.'
@@ -170,7 +222,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     synology_qnap_api: {
       title: 'Synology DSM / QNAP QTS / TrueNAS SAN & NAS Storage Arrays',
       vendorBadge: 'Storage REST API + SNMPv3 Storage MIBs',
-      defaultEndpoint: 'https://192.168.40.20:5001/webapi/entry.cgi?api=SYNO.Storage.CGI.Storage',
+      defaultEndpoint: 'https://<nas-ip>:5001/webapi/entry.cgi?api=SYNO.Storage.CGI.Storage',
       snmpLabel: 'Synology DSM / TrueNAS API + SNMPv3',
       supportedHardware: 'Synology RackStation / DiskStation (DSM 7.x), QNAP Enterprise QTS/QuTS hero, TrueNAS SCALE/CORE',
       steps: [
@@ -183,7 +235,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     apc_eaton_ups_probe: {
       title: 'APC Smart-UPS (NMC3) / Eaton / CyberPower Battery & PDU Systems',
       vendorBadge: 'PowerNet MIB SNMPv3 + NMC REST Probe',
-      defaultEndpoint: 'snmpv3://10.200.10.6:161 (PowerNet-MIB .1.3.6.1.4.1.318)',
+      defaultEndpoint: 'snmpv3://<ups-ip>:161 (PowerNet-MIB .1.3.6.1.4.1.318)',
       snmpLabel: 'APC NMC3 / Eaton PowerNet SNMPv3 (AES/SHA)',
       supportedHardware: 'APC Smart-UPS with AP9630/AP9640/AP9641 NMC3, Eaton 9PX/5PX, CyberPower Switched PDUs',
       steps: [
@@ -197,7 +249,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     generic_snmp_v3: {
       title: 'Generic Network & Specialty Probes (Printers, VoIP PBX, Env Sensors, Kiosks, SSL/WAN)',
       vendorBadge: 'Universal Agent-Relayed Probe (SNMPv2c/v3 + TCP/HTTP/ICMP)',
-      defaultEndpoint: 'snmpv3://10.200.10.250:161 + icmp + tcp',
+      defaultEndpoint: 'snmpv3://<appliance-ip>:161 + icmp + tcp',
       snmpLabel: 'SNMPv3 (AES-256 / SHA-2) + ICMP / TCP Port Probe',
       supportedHardware: 'HP/Brother/Ricoh Printers (Printer-MIB), 3CX/FreePBX/Yealink VoIP, AVTECH RoomAlert / APC NetBotz Sensors, POS Kiosks, HTTPS/SSL Endpoints',
       steps: [
@@ -210,18 +262,53 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     }
   };
 
-  const loadTopology = useCallback(() => {
-    fetchTopology().then((res) => setData(res as unknown as TopologyData));
-    fetchNetworkAppliances().then(setAppliances).catch(console.error);
-    fetchRelays().then((r) => setRelayCandidates(r.candidates || [])).catch(() => {});
+  const loadTopology = useCallback(async () => {
+    setLoading(true);
+    setErrorBanner(null);
+    try {
+      const [topoRes, appRes, relayRes] = await Promise.all([
+        fetchTopology(),
+        fetchNetworkAppliances(),
+        fetchRelays().catch(() => ({ candidates: [] }))
+      ]);
+      setData(topoRes as unknown as TopologyData);
+      setAppliances(Array.isArray(appRes) ? appRes : []);
+      setRelayCandidates(Array.isArray(relayRes?.candidates) ? relayRes.candidates : []);
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to load topology and network appliances.');
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   useEffect(() => {
-    loadTopology();
-  }, [loadTopology]);
+    let active = true;
+    Promise.all([
+      fetchTopology(),
+      fetchNetworkAppliances(),
+      fetchRelays().catch(() => ({ candidates: [] }))
+    ])
+      .then(([topoRes, appRes, relayRes]) => {
+        if (!active) return;
+        setData(topoRes as unknown as TopologyData);
+        setAppliances(Array.isArray(appRes) ? appRes : []);
+        setRelayCandidates(Array.isArray(relayRes?.candidates) ? relayRes.candidates : []);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setErrorBanner(err instanceof Error ? err.message : 'Failed to load topology and network appliances.');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleWalkL2Topology = async () => {
     setWalkingL2(true);
+    setErrorBanner(null);
     try {
       const res = await walkL2Topology({
         switchIp: walkSwitchIp.trim() || undefined,
@@ -232,9 +319,9 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
         res.message ||
           `L2 Walk (${res.mode}): ${res.discoveredPorts} ports, ${res.discoveredLinks} LLDP/CDP/ARP links.`
       );
-      loadTopology();
-    } catch (err: any) {
-      setScanMsg(`Error: ${err?.message || 'L2 walk failed'}`);
+      await loadTopology();
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : 'L2 topology walk failed.');
     } finally {
       setWalkingL2(false);
     }
@@ -243,16 +330,19 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
   const handleRedfishInspect = async (app: NetworkAppliance) => {
     setRedfishBusyId(app.id);
     setExpandedRedfishId(app.id);
+    setErrorBanner(null);
     try {
       const res = await inspectNetworkApplianceRedfish(app.id);
       if (!res.success) {
-        setScanMsg(`Error: ${res.error || 'Redfish inspection failed'}`);
+        setErrorBanner(res.error || 'Redfish inspection failed');
       } else {
         setScanMsg(
           `Redfish OOB inspected ${app.name} via ${res.snapshot?.transport || 'direct'} (${res.snapshot?.powerState || 'OK'})`
         );
-        loadTopology();
+        await loadTopology();
       }
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : 'Redfish inspection failed.');
     } finally {
       setRedfishBusyId(null);
     }
@@ -263,12 +353,21 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     payload: { action: 'power' | 'boot' | 'insert_iso' | 'eject_iso'; powerOp?: string; bootTarget?: string; imageUrl?: string }
   ) => {
     setRedfishBusyId(app.id);
+    setErrorBanner(null);
     try {
       const res = await dispatchNetworkApplianceRedfishAction(app.id, payload);
-      setScanMsg(res.success ? res.detail || 'Redfish command dispatched.' : `Error: ${res.error || 'Redfish action failed'}`);
-      if (res.success && payload.action === 'power') {
-        setTimeout(() => inspectNetworkApplianceRedfish(app.id).then(loadTopology).catch(() => {}), 2500);
+      if (!res.success) {
+        setErrorBanner(res.error || 'Redfish action failed');
+      } else {
+        setScanMsg(res.detail || 'Redfish command dispatched.');
       }
+      if (res.success && payload.action === 'power') {
+        scheduleTimer(() => {
+          void inspectNetworkApplianceRedfish(app.id).then(loadTopology).catch(() => {});
+        }, 2500);
+      }
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : 'Redfish command failed.');
     } finally {
       setRedfishBusyId(null);
     }
@@ -276,11 +375,14 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
 
   const handleTriggerSweep = async () => {
     setScanning(true);
+    setErrorBanner(null);
     try {
       await triggerTopologyScan();
       setScanMsg('ARP, LLDP & SNMPv3 local agent probe sweep complete.');
-      loadTopology();
-      setTimeout(() => setScanMsg(null), 4000);
+      await loadTopology();
+      scheduleTimer(() => setScanMsg(null), 4000);
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to execute subnet sweep.');
     } finally {
       setScanning(false);
     }
@@ -288,13 +390,18 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
 
   const handlePollAppliance = async (id: string) => {
     setPollingId(id);
+    setErrorBanner(null);
     try {
       const res = await pollNetworkAppliance(id);
       if (res.success && res.appliance) {
         setAppliances((prev) => prev.map((a) => (a.id === id ? res.appliance : a)));
         setScanMsg(`SNMP Probe ${res.appliance.probe_hostname} polled ${res.appliance.name} (${res.appliance.ip_address}): RTT ${res.appliance.latency_ms} ms`);
-        setTimeout(() => setScanMsg(null), 4000);
+        scheduleTimer(() => setScanMsg(null), 4000);
+      } else {
+        setErrorBanner('Failed to poll network appliance.');
       }
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to poll network appliance.');
     } finally {
       setPollingId(null);
     }
@@ -303,59 +410,94 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
   const handleCreateAppliance = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!appName.trim() || !appIp.trim()) return;
+    setErrorBanner(null);
     const guide = VENDOR_SETUP_GUIDES[appProtocol] || VENDOR_SETUP_GUIDES.generic_snmp_v3;
-    const res = await createNetworkAppliance({
-      name: appName.trim(),
-      appliance_type: appType,
-      vendor_model: appVendor.trim() || 'Enterprise Specialty Appliance',
-      ip_address: appIp.trim(),
-      snmp_version: appSnmp || guide.snmpLabel,
-      integration_protocol: appProtocol,
-      vendor_api_endpoint: appApiEndpoint.trim() || guide.defaultEndpoint,
-      vendor_api_token: appApiToken.trim() || undefined,
-      relay_device_id: appRelayDeviceId || null,
-      redfish_enabled: appRedfishEnabled || appType === 'oob_bmc' || appProtocol === 'redfish_bmc',
-      redfish_url: appRedfishUrl.trim() || undefined,
-      redfish_username: appRedfishUser.trim() || undefined,
-      redfish_password: appRedfishPass.trim() || undefined
-    });
-    if (res.success) {
-      loadTopology();
-      setShowAddAppliance(false);
-      setAppName('');
-      setAppApiToken('');
-      setAppRelayDeviceId('');
-      setAppRedfishEnabled(false);
-      setAppRedfishUrl('');
-      setAppRedfishUser('');
-      setAppRedfishPass('');
+    const isRedfish = appRedfishEnabled || appType === 'oob_bmc' || appProtocol === 'redfish_idrac_ilo_api';
+    const cleanIp = appIp.trim();
+    try {
+      const res = await createNetworkAppliance({
+        name: appName.trim(),
+        appliance_type: appType,
+        vendor_model: appVendor.trim() || 'Enterprise Specialty Appliance',
+        ip_address: cleanIp,
+        snmp_version: appSnmp || guide.snmpLabel,
+        integration_protocol: appProtocol,
+        vendor_api_endpoint: appApiEndpoint.trim() || deriveProtocolEndpoint(appProtocol, cleanIp),
+        vendor_api_token: appApiToken.trim() || undefined,
+        relay_device_id: appRelayDeviceId || null,
+        redfish_enabled: isRedfish,
+        redfish_url: appRedfishUrl.trim() || (isRedfish ? `https://${cleanIp}` : undefined),
+        redfish_username: appRedfishUser.trim() || undefined,
+        redfish_password: appRedfishPass.trim() || undefined
+      });
+      if (res.success) {
+        await loadTopology();
+        setShowAddAppliance(false);
+        setAppName('');
+        setAppApiEndpoint('');
+        setAppApiToken('');
+        setAppRelayDeviceId('');
+        setAppRedfishEnabled(false);
+        setAppRedfishUrl('');
+        setAppRedfishUser('');
+        setAppRedfishPass('');
+      } else {
+        setErrorBanner('Failed to create specialty appliance monitor.');
+      }
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to create specialty appliance monitor.');
     }
   };
 
-  const handleDeleteAppliance = async (id: string, name: string) => {
-    if (!confirm(`Remove network appliance monitor "${name}"?`)) return;
-    const res: any = await deleteNetworkAppliance(id);
-    if (res?.success !== false) {
-      setAppliances((prev) => prev.filter((a) => a.id !== id));
-    }
+  const handleDeleteAppliance = (id: string, name: string) => {
+    setConfirmModal({
+      title: 'Remove Network Appliance Monitor',
+      description: `Remove network appliance monitor "${name}" and stop polling its telemetry?`,
+      confirmLabel: 'Remove Monitor',
+      variant: 'danger',
+      onConfirm: async () => {
+        setErrorBanner(null);
+        const res = (await deleteNetworkAppliance(id)) as { success?: boolean; error?: string };
+        if (res?.success === false) {
+          setErrorBanner(res.error || 'Failed to remove network appliance monitor.');
+          return;
+        }
+        setAppliances((prev) => prev.filter((a) => a.id !== id));
+      }
+    });
   };
 
   const handleAddPort = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newPort.trim() || !newNeighbor.trim()) return;
-    await addTopologyPort({
-      port: newPort.trim(),
-      vlan: newVlan,
-      speed: newSpeed,
-      status: 'Up',
-      lldpNeighbor: newNeighbor.trim()
-    });
-    loadTopology();
-    setShowAddPort(false);
-    setNewNeighbor('');
+    setErrorBanner(null);
+    try {
+      await addTopologyPort({
+        port: newPort.trim(),
+        vlan: newVlan,
+        speed: newSpeed,
+        status: 'Up',
+        lldpNeighbor: newNeighbor.trim()
+      });
+      await loadTopology();
+      setShowAddPort(false);
+      setNewNeighbor('');
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to map switch port.');
+    }
   };
 
-  if (!data) return <div>Loading topology &amp; SNMP mappings...</div>;
+  if (loading && !data) return <div>Loading topology &amp; SNMP mappings...</div>;
+  if (!data) {
+    return (
+      <div className="glass-card" style={{ padding: '1.5rem', color: 'var(--accent-danger)' }}>
+        <div style={{ marginBottom: '0.75rem' }}>{errorBanner || 'Unable to load topology & SNMP mappings.'}</div>
+        <button type="button" className="btn-glass btn-primary" onClick={() => void loadTopology()}>
+          <RefreshCw size={14} /> Retry
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.75rem' }} id="network-topology-view">
@@ -371,7 +513,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
         <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap' }}>
           <button
             className="btn-glass"
-            style={{ borderColor: 'rgba(56, 189, 248, 0.45)', color: '#38bdf8' }}
+            style={{ borderColor: 'rgba(56, 189, 248, 0.45)', color: 'var(--primary)' }}
             onClick={() => setShowSetupGuideModal(true)}
           >
             <BookOpen size={15} /> Vendor API &amp; Probe Setup Guide
@@ -392,14 +534,35 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
         </div>
       </div>
 
+      {errorBanner && (
+        <div
+          className="glass-card"
+          style={{
+            padding: '0.75rem 1.25rem',
+            background: 'rgba(239, 68, 68, 0.14)',
+            borderColor: 'rgba(239, 68, 68, 0.38)',
+            color: 'var(--accent-danger)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '0.75rem'
+          }}
+        >
+          <span style={{ fontSize: '0.84rem' }}>{errorBanner}</span>
+          <button type="button" className="btn-glass" style={{ padding: '0.2rem 0.55rem', fontSize: '0.74rem' }} onClick={() => setErrorBanner(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {scanMsg && (
         <div
           className="glass-card"
           style={{
             padding: '0.75rem 1.25rem',
-            background: 'rgba(0, 242, 254, 0.12)',
-            borderColor: 'rgba(0, 242, 254, 0.35)',
-            color: '#38bdf8',
+            background: 'rgba(56, 189, 248, 0.12)',
+            borderColor: 'rgba(56, 189, 248, 0.35)',
+            color: 'var(--primary)',
             fontSize: '0.85rem'
           }}
         >
@@ -465,14 +628,14 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                    <IconComp size={20} color={isWarning ? '#fbbf24' : '#38bdf8'} />
+                    <IconComp size={20} color={isWarning ? 'var(--accent-warning)' : 'var(--primary)'} />
                     <div>
                       <div style={{ fontWeight: 700, fontSize: '0.95rem', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                         <span>{app.name}</span>
                         {app.integration_protocol && app.integration_protocol !== 'generic_snmp_v3' && (
                           <span
                             className="status-pill"
-                            style={{ fontSize: '0.62rem', background: 'rgba(168, 85, 247, 0.18)', color: '#c084fc', cursor: 'pointer' }}
+                            style={{ fontSize: '0.62rem', background: 'rgba(168, 85, 247, 0.18)', color: 'var(--secondary)', cursor: 'pointer' }}
                             onClick={() => {
                               setSelectedGuideProtocol(app.integration_protocol || 'ubiquiti_unifi_api');
                               setShowSetupGuideModal(true);
@@ -505,7 +668,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                       borderRadius: '6px',
                       background: 'rgba(245, 158, 11, 0.14)',
                       border: '1px solid rgba(245, 158, 11, 0.35)',
-                      color: '#fbbf24',
+                      color: 'var(--accent-warning)',
                       fontSize: '0.74rem'
                     }}
                   >
@@ -514,7 +677,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                 )}
 
                 <div style={{ display: 'flex', gap: '0.9rem', flexWrap: 'wrap', fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-                  <span>RTT: <strong style={{ color: '#10b981' }}>{app.latency_ms} ms</strong></span>
+                  <span>RTT: <strong style={{ color: 'var(--accent-success)' }}>{app.latency_ms} ms</strong></span>
                   <span>CPU: <strong>{app.cpu_pct}%</strong></span>
                   <span>RAM: <strong>{app.memory_pct}%</strong></span>
                   <span>Uptime: <strong>{app.uptime_days}d</strong></span>
@@ -575,20 +738,20 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                     justifyContent: 'space-between',
                     alignItems: 'center',
                     paddingTop: '0.45rem',
-                    borderTop: '1px solid rgba(255, 255, 255, 0.06)',
+                    borderTop: '1px solid var(--border-color)',
                     fontSize: '0.72rem',
                     color: 'var(--text-dim)'
                   }}
                 >
                   <span>
-                    Site Relay: <strong style={{ color: '#38bdf8' }}>{app.relay_device_id ? relayCandidates.find((c) => c.id === app.relay_device_id)?.hostname || app.probe_hostname : app.probe_hostname}</strong> ({app.snmp_version.split(' ')[0]})
+                    Site Relay: <strong style={{ color: 'var(--primary)' }}>{app.relay_device_id ? relayCandidates.find((c) => c.id === app.relay_device_id)?.hostname || app.probe_hostname : app.probe_hostname}</strong> ({app.snmp_version.split(' ')[0]})
                   </span>
                   {canMutate && (
                     <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
                       {(Boolean(app.redfish_enabled) || app.appliance_type === 'oob_bmc' || (app.integration_protocol || '').includes('redfish')) && (
                         <button
                           className="btn-glass"
-                          style={{ padding: '0.2rem 0.55rem', fontSize: '0.7rem', borderColor: 'rgba(16, 185, 129, 0.4)', color: '#34d399' }}
+                          style={{ padding: '0.2rem 0.55rem', fontSize: '0.7rem', borderColor: 'rgba(16, 185, 129, 0.4)', color: 'var(--accent-success)' }}
                           onClick={() => (expandedRedfishId === app.id ? setExpandedRedfishId(null) : handleRedfishInspect(app))}
                           disabled={redfishBusyId === app.id}
                         >
@@ -616,7 +779,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                 {expandedRedfishId === app.id && (
                   <div style={{ marginTop: '0.4rem', padding: '0.7rem', borderRadius: '8px', background: 'rgba(16, 185, 129, 0.06)', border: '1px solid rgba(16, 185, 129, 0.25)', display: 'flex', flexDirection: 'column', gap: '0.5rem', fontSize: '0.74rem' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
-                      <strong style={{ color: '#34d399' }}>Redfish Out-of-Band BMC ({app.redfish_metrics?.model || 'iDRAC / iLO / Supermicro'})</strong>
+                      <strong style={{ color: 'var(--accent-success)' }}>Redfish Out-of-Band BMC ({app.redfish_metrics?.model || 'iDRAC / iLO / Supermicro'})</strong>
                       <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
                         <span className="status-pill status-online" style={{ fontSize: '0.64rem' }}>
                           Power: {app.redfish_metrics?.powerState || 'Unknown'}
@@ -638,15 +801,47 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                     {canMutate && (
                       <>
                         <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
-                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: '#34d399' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'power', powerOp: 'on' })}>Power On</button>
-                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: '#fbbf24' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'power', powerOp: 'graceful_off' })}>Graceful Shutdown</button>
-                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: '#f87171' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'power', powerOp: 'off' })}>Force Off</button>
-                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'power', powerOp: 'reset' })}>Cold Reset</button>
-                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: '#38bdf8' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'boot', bootTarget: 'pxe' })}>Boot Once: PXE</button>
-                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: '#38bdf8' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'boot', bootTarget: 'bios' })}>Boot Once: BIOS</button>
+                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: 'var(--accent-success)' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'power', powerOp: 'on' })}>Power On</button>
+                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: 'var(--accent-warning)' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'power', powerOp: 'graceful_off' })}>Graceful Shutdown</button>
+                          <button
+                            type="button"
+                            className="btn-glass"
+                            style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: 'var(--accent-danger)' }}
+                            disabled={redfishBusyId === app.id}
+                            onClick={() =>
+                              setConfirmModal({
+                                title: 'Confirm Redfish Force Off',
+                                description: `Immediately cut power (Force Off) to "${app.name}" (${app.ip_address}) via Redfish out-of-band BMC? Unsaved OS data may be lost.`,
+                                confirmLabel: 'Force Off Now',
+                                variant: 'danger',
+                                onConfirm: () => handleRedfishAction(app, { action: 'power', powerOp: 'off' })
+                              })
+                            }
+                          >
+                            Force Off
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-glass"
+                            style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem' }}
+                            disabled={redfishBusyId === app.id}
+                            onClick={() =>
+                              setConfirmModal({
+                                title: 'Confirm Redfish Cold Reset',
+                                description: `Perform an immediate hardware Cold Reset on "${app.name}" (${app.ip_address}) via Redfish out-of-band BMC?`,
+                                confirmLabel: 'Cold Reset',
+                                variant: 'warning',
+                                onConfirm: () => handleRedfishAction(app, { action: 'power', powerOp: 'reset' })
+                              })
+                            }
+                          >
+                            Cold Reset
+                          </button>
+                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: 'var(--primary)' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'boot', bootTarget: 'pxe' })}>Boot Once: PXE</button>
+                          <button type="button" className="btn-glass" style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem', color: 'var(--primary)' }} disabled={redfishBusyId === app.id} onClick={() => handleRedfishAction(app, { action: 'boot', bootTarget: 'bios' })}>Boot Once: BIOS</button>
                         </div>
                         <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', flexWrap: 'wrap' }}>
-                          <Disc size={13} color="#38bdf8" />
+                          <Disc size={13} color="var(--primary)" />
                           <input
                             type="text"
                             className="glass-input"
@@ -659,8 +854,16 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                             type="button"
                             className="btn-glass"
                             style={{ fontSize: '0.68rem', padding: '0.18rem 0.5rem' }}
-                            disabled={redfishBusyId === app.id}
-                            onClick={() => handleRedfishAction(app, { action: 'insert_iso', imageUrl: isoMountUrls[app.id] || '' })}
+                            disabled={
+                              redfishBusyId === app.id ||
+                              !(isoMountUrls[app.id] ?? app.redfish_metrics?.virtualMedia?.image ?? '').trim()
+                            }
+                            onClick={() =>
+                              handleRedfishAction(app, {
+                                action: 'insert_iso',
+                                imageUrl: (isoMountUrls[app.id] ?? app.redfish_metrics?.virtualMedia?.image ?? '').trim()
+                              })
+                            }
                           >
                             Mount ISO
                           </button>
@@ -732,7 +935,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
 
         {(data.topologyLinks || []).length > 0 && (
           <div style={{ marginBottom: '1rem' }}>
-            <h4 style={{ fontSize: '0.82rem', fontWeight: 600, color: '#38bdf8', marginBottom: '0.45rem' }}>
+            <h4 style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--primary)', marginBottom: '0.45rem' }}>
               Discovered Switch Links ({data.topologyLinks!.length})
             </h4>
             <div className="table-wrapper">
@@ -804,7 +1007,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
               <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginTop: '0.2rem' }}>Probe Host: {s.probeHost}</div>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '0.85rem', fontSize: '0.8rem' }}>
                 <span>Discovered: <strong>{s.totalDiscovered} hosts</strong></span>
-                <span style={{ color: '#fbbf24' }}>Unmanaged: <strong>{s.unmanaged} devices</strong></span>
+                <span style={{ color: 'var(--accent-warning)' }}>Unmanaged: <strong>{s.unmanaged} devices</strong></span>
               </div>
             </div>
           ))}
@@ -898,7 +1101,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                 <button
                   type="button"
                   className="btn-glass"
-                  style={{ fontSize: '0.73rem', padding: '0.3rem 0.65rem', borderColor: 'rgba(56, 189, 248, 0.45)', color: '#38bdf8' }}
+                  style={{ fontSize: '0.73rem', padding: '0.3rem 0.65rem', borderColor: 'rgba(56, 189, 248, 0.45)', color: 'var(--primary)' }}
                   onClick={() => {
                     setSelectedGuideProtocol(appProtocol);
                     setShowSetupGuideModal(true);
@@ -1030,7 +1233,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                   <input
                     type="text"
                     className="glass-input"
-                    placeholder={VENDOR_SETUP_GUIDES[appProtocol]?.defaultEndpoint || 'https://appliance.lan/api'}
+                    placeholder={deriveProtocolEndpoint(appProtocol, appIp.trim() || '<appliance-ip>')}
                     value={appApiEndpoint}
                     onChange={(e) => setAppApiEndpoint(e.target.value)}
                   />
@@ -1088,7 +1291,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                     <span>Enable Redfish OOB BMC (iDRAC / iLO / Supermicro)</span>
                   </label>
                 </div>
-                {(appRedfishEnabled || appType === 'oob_bmc' || appProtocol === 'redfish_bmc') && (
+                {(appRedfishEnabled || appType === 'oob_bmc' || appProtocol === 'redfish_idrac_ilo_api') && (
                   <>
                     <input type="text" className="glass-input" style={{ fontSize: '0.75rem' }} placeholder="Redfish URL (optional, defaults https://<ip>)" value={appRedfishUrl} onChange={(e) => setAppRedfishUrl(e.target.value)} />
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.45rem' }}>
@@ -1117,8 +1320,8 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
         <div className="modal-backdrop" onClick={() => setShowSetupGuideModal(false)}>
           <div className="glass-modal" style={{ maxWidth: '720px' }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <div className="modal-title" style={{ color: '#38bdf8' }}>
-                <BookOpen size={20} color="#38bdf8" />
+              <div className="modal-title" style={{ color: 'var(--primary)' }}>
+                <BookOpen size={20} color="var(--primary)" />
                 <span>Step-by-Step Specialty Device &amp; Vendor API Setup Walkthrough</span>
               </div>
               <button className="btn-glass btn-icon" onClick={() => setShowSetupGuideModal(false)}>
@@ -1155,7 +1358,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                       <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
                         <strong>Supported Hardware:</strong> {guide.supportedHardware}
                       </div>
-                      <div style={{ fontSize: '0.74rem', color: '#38bdf8', marginTop: '0.25rem' }}>
+                      <div style={{ fontSize: '0.74rem', color: 'var(--primary)', marginTop: '0.25rem' }}>
                         <strong>Default Endpoint Pattern:</strong> <code>{guide.defaultEndpoint}</code>
                       </div>
                     </div>
@@ -1168,7 +1371,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                             padding: '0.65rem 0.9rem',
                             borderRadius: '8px',
                             background: 'rgba(148, 163, 184, 0.08)',
-                            borderLeft: '3px solid #38bdf8',
+                            borderLeft: '3px solid var(--primary)',
                             fontSize: '0.8rem',
                             color: 'var(--text-main)',
                             lineHeight: 1.5
@@ -1180,7 +1383,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
                     </div>
 
                     <div style={{ padding: '0.7rem 0.95rem', borderRadius: '8px', background: 'rgba(16, 185, 129, 0.1)', border: '1px solid rgba(16, 185, 129, 0.3)', fontSize: '0.76rem', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
-                      <CheckCircle2 size={16} color="#34d399" style={{ flexShrink: 0 }} />
+                      <CheckCircle2 size={16} color="var(--accent-success)" style={{ flexShrink: 0 }} />
                       <span>
                         <strong>Fallback &amp; Probe Note:</strong> {guide.fallbackNote}
                       </span>
@@ -1210,6 +1413,29 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        isOpen={Boolean(confirmModal)}
+        onClose={() => {
+          if (!confirmBusy) setConfirmModal(null);
+        }}
+        onConfirm={async () => {
+          if (!confirmModal || confirmBusy) return;
+          setConfirmBusy(true);
+          try {
+            await confirmModal.onConfirm();
+          } finally {
+            setConfirmBusy(false);
+            setConfirmModal(null);
+          }
+        }}
+        title={confirmModal?.title || ''}
+        description={confirmModal?.description || ''}
+        confirmLabel={confirmModal?.confirmLabel}
+        variant={confirmModal?.variant || 'danger'}
+        requireTypedText={confirmModal?.requireTypedText}
+        loading={confirmBusy}
+      />
     </div>
   );
 };

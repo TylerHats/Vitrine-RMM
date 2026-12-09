@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { HelpCircle, Copy, Check } from 'lucide-react';
 import { copyToClipboard } from '../utils/clipboard.js';
 
@@ -8,9 +8,16 @@ const SAMPLE_SIGNER_SNIPPET = `# Minimal Python / Flask + osslsigncode Signing W
 #   POST /sign              -> multipart field "file" -> returns raw signed binary (or JSON {signed_base64})
 
 from flask import Flask, request, send_file
-import subprocess, tempfile, os
+import hmac, os, subprocess, tempfile
 
 app = Flask(__name__)
+API_KEY = os.environ.get("SIGNER_API_KEY", "")
+ALLOWED_EXTS = {'.exe', '.msi', '.dll', '.ps1', '.sh', '.pkg'}
+
+def _is_authorized():
+    auth = request.headers.get("Authorization", "")
+    token = auth[7:].strip() if auth.startswith("Bearer ") else request.headers.get("X-API-Key", "").strip()
+    return bool(API_KEY) and bool(token) and hmac.compare_digest(token.encode("utf-8"), API_KEY.encode("utf-8"))
 
 @app.get("/")
 @app.get("/health")
@@ -19,9 +26,17 @@ def health():
 
 @app.post("/sign")
 def sign():
-    f = request.files["file"]
-    with tempfile.TemporaryDirectory() as d:
-        inp = os.path.join(d, f.filename)
+    if not _is_authorized():
+        return {"error": "Unauthorized"}, 401
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return {"error": "Missing file upload"}, 400
+    _, ext = os.path.splitext(f.filename)
+    ext = ext.lower()
+    if ext not in ALLOWED_EXTS:
+        return {"error": "Unsupported file extension"}, 400
+    with tempfile.TemporaryDirectory() as tmpdir:
+        inp = os.path.join(tmpdir, "payload" + ext)
         out = inp + ".signed"
         f.save(inp)
         subprocess.run([
@@ -34,6 +49,13 @@ def sign():
 export const SigningApiGuideBox: React.FC = () => {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   return (
     <div style={{ border: '1px solid var(--glass-border)', borderRadius: '8px', background: 'rgba(148,163,184,0.04)' }}>
@@ -77,14 +99,15 @@ export const SigningApiGuideBox: React.FC = () => {
               onClick={() => {
                 copyToClipboard(SAMPLE_SIGNER_SNIPPET);
                 setCopied(true);
-                setTimeout(() => setCopied(false), 1800);
+                if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+                copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
               }}
             >
-              {copied ? <Check size={12} color="#10b981" /> : <Copy size={12} />}
+              {copied ? <Check size={12} style={{ color: 'var(--accent-success)' }} /> : <Copy size={12} />}
               <span>{copied ? 'Copied' : 'Copy Example'}</span>
             </button>
           </div>
-          <pre style={{ margin: 0, padding: '0.65rem', borderRadius: '6px', background: 'rgba(0,0,0,0.35)', fontSize: '0.7rem', color: '#cbd5e1', overflowX: 'auto' }}>
+          <pre style={{ margin: 0, padding: '0.65rem', borderRadius: '6px', background: 'var(--surface-code-bg)', border: '1px solid var(--glass-border)', fontSize: '0.7rem', color: 'var(--text-main)', overflowX: 'auto' }}>
             {SAMPLE_SIGNER_SNIPPET}
           </pre>
         </div>

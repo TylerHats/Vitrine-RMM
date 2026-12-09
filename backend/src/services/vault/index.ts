@@ -43,7 +43,7 @@ interface PersistedVaultKeyMaterial {
 }
 
 let cachedMasterKey: Buffer | null = null;
-let cachedEnvDeterministicKey: Buffer | null = null;
+let cachedEnvLegacySaltKey: Buffer | null = null;
 const DETERMINISTIC_ENV_SALT = crypto
   .createHash('sha256')
   .update('vitrine-rmm-env-master-key-salt-v2')
@@ -55,6 +55,28 @@ const LEGACY_SEED_KEY = crypto.scryptSync(
   32
 );
 
+function readConfiguredEnvMasterKey(): string {
+  const filePath = process.env.VITRINE_MASTER_KEY_FILE?.trim();
+  if (filePath) {
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`VITRINE_MASTER_KEY_FILE points to missing file: ${filePath}`);
+    }
+    const fileVal = fs.readFileSync(filePath, 'utf8').trim();
+    if (fileVal.length > 0 && fileVal.length < 16) {
+      throw new Error('VITRINE_MASTER_KEY_FILE secret must be at least 16 characters.');
+    }
+    if (fileVal.length >= 16) return fileVal;
+  }
+  const direct =
+    (process.env.VITRINE_MASTER_KEY && process.env.VITRINE_MASTER_KEY.trim()) ||
+    (process.env.LAPS_MASTER_SECRET && process.env.LAPS_MASTER_SECRET.trim()) ||
+    '';
+  if (direct.length > 0 && direct.length < 16) {
+    throw new Error('VITRINE_MASTER_KEY / LAPS_MASTER_SECRET must be at least 16 characters.');
+  }
+  return direct;
+}
+
 export function getVaultMasterKey(): Buffer {
   if (cachedMasterKey) return cachedMasterKey;
 
@@ -62,10 +84,7 @@ export function getVaultMasterKey(): Buffer {
   const keyFilePath = path.join(dataDir, '.vault-key.json');
   let material: PersistedVaultKeyMaterial | null = null;
 
-  const envMaster =
-    (process.env.VITRINE_MASTER_KEY && process.env.VITRINE_MASTER_KEY.trim()) ||
-    (process.env.LAPS_MASTER_SECRET && process.env.LAPS_MASTER_SECRET.trim()) ||
-    '';
+  const envMaster = readConfiguredEnvMasterKey();
 
   if (fs.existsSync(keyFilePath)) {
     try {
@@ -96,19 +115,39 @@ export function getVaultMasterKey(): Buffer {
   }
 
   if (envMaster.length >= 16) {
-    cachedEnvDeterministicKey = crypto.scryptSync(envMaster, DETERMINISTIC_ENV_SALT, 32);
+    // Primary key is always deterministic from VITRINE_MASTER_KEY so DR does not depend on .vault-key.json.
+    cachedMasterKey = crypto.scryptSync(envMaster, DETERMINISTIC_ENV_SALT, 32);
+    const fileSalt = Buffer.from(material.kdfSaltHex, 'hex');
+    if (fileSalt.length > 0 && !fileSalt.equals(DETERMINISTIC_ENV_SALT)) {
+      cachedEnvLegacySaltKey = crypto.scryptSync(envMaster, fileSalt, 32);
+    } else {
+      cachedEnvLegacySaltKey = null;
+    }
+    return cachedMasterKey;
   }
 
-  const rawSecret = envMaster.length >= 16 ? envMaster : material.masterSecretHex;
   const saltBuf = Buffer.from(material.kdfSaltHex, 'hex');
-  cachedMasterKey = crypto.scryptSync(rawSecret, saltBuf, 32);
+  cachedEnvLegacySaltKey = null;
+  cachedMasterKey = crypto.scryptSync(material.masterSecretHex, saltBuf, 32);
   return cachedMasterKey;
 }
 
 export function reloadVaultMasterKey(): Buffer {
   cachedMasterKey = null;
-  cachedEnvDeterministicKey = null;
+  cachedEnvLegacySaltKey = null;
   return getVaultMasterKey();
+}
+
+export function deriveVaultSubkey(info: string, length = 32): Buffer {
+  return Buffer.from(
+    crypto.hkdfSync(
+      'sha256',
+      getVaultMasterKey(),
+      Buffer.from('vitrine-vault-hkdf-v1', 'utf8'),
+      Buffer.from(info, 'utf8'),
+      length
+    )
+  );
 }
 
 function parseIpv6ToWords(ip: string): number[] | null {
@@ -208,6 +247,12 @@ export function isBlockedOutboundIp(
       return checkIpv4Octets(octets);
     }
 
+    // IPv4-translated (::ffff:0:0:0/96)
+    if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0xffff && words[5] === 0) {
+      const octets = [(words[6] >> 8) & 0xff, words[6] & 0xff, (words[7] >> 8) & 0xff, words[7] & 0xff];
+      return checkIpv4Octets(octets);
+    }
+
     // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
     if (words[0] === 0x0064 && words[1] === 0xff9b) {
       const octets = [(words[6] >> 8) & 0xff, words[6] & 0xff, (words[7] >> 8) & 0xff, words[7] & 0xff];
@@ -220,8 +265,18 @@ export function isBlockedOutboundIp(
       return checkIpv4Octets(octets);
     }
 
-    // Link-local fe80::/10 or multicast ff00::/8
-    if ((words[0] & 0xffc0) === 0xfe80 || (words[0] & 0xff00) === 0xff00) return true;
+    // Teredo tunneling 2001::/32 & Documentation 2001:db8::/32
+    if (words[0] === 0x2001 && (words[1] === 0x0000 || words[1] === 0x0db8)) {
+      return true;
+    }
+
+    // Discard-only 100::/64
+    if (words[0] === 0x0100 && words[1] === 0 && words[2] === 0 && words[3] === 0) {
+      return true;
+    }
+
+    // Link-local fe80::/10, deprecated site-local fec0::/10, or multicast ff00::/8
+    if ((words[0] & 0xffc0) === 0xfe80 || (words[0] & 0xffc0) === 0xfec0 || (words[0] & 0xff00) === 0xff00) return true;
 
     // AWS EC2 IPv6 IMDS fd00:ec2::254
     if (words[0] === 0xfd00 && words[1] === 0x0ec2) return true;
@@ -273,7 +328,7 @@ export async function validateOutboundHostSafety(
     }
   }
 
-  hostname = hostname.replace(/^\[|\]$/g, '').trim().toLowerCase();
+  hostname = hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').trim().toLowerCase();
   if (!hostname) {
     return { safe: false, reason: 'Target hostname is empty.' };
   }
@@ -337,27 +392,50 @@ export interface SafeOutboundResponse {
   json: <T = any>() => T;
 }
 
-/**
- * DNS-pinned, non-redirecting HTTP/HTTPS client that eliminates DNS-rebinding TOCTOU
- * and prevents 301/302/307/308 credential forwarding to internal metadata services.
- */
-export async function safeOutboundFetch(
-  urlStr: string,
-  options?: {
-    method?: string;
-    headers?: Record<string, string>;
-    body?: string | Buffer;
-    timeoutMs?: number;
-    maxBytes?: number;
-    rejectUnauthorized?: boolean;
-    allowSelfSigned?: boolean;
-    allowInsecureTls?: boolean;
-    expectedCertSha256?: string;
-    allowLoopback?: boolean;
-    allowPrivateLan?: boolean;
-    safety?: OutboundSafetyOptions;
+export interface SafeOutboundFetchOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | Buffer;
+  timeoutMs?: number;
+  maxBytes?: number;
+  maxRedirects?: number;
+  rejectUnauthorized?: boolean;
+  allowSelfSigned?: boolean;
+  allowInsecureTls?: boolean;
+  expectedCertSha256?: string;
+  allowLoopback?: boolean;
+  allowPrivateLan?: boolean;
+  safety?: OutboundSafetyOptions;
+}
+
+function stripCrossOriginAuthHeaders(headers: Record<string, string>): Record<string, string> {
+  const cleaned: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (lower === 'authorization' || lower === 'cookie' || lower === 'proxy-authorization') {
+      continue;
+    }
+    cleaned[k] = v;
   }
-): Promise<SafeOutboundResponse> {
+  return cleaned;
+}
+
+function stripBodyHeaders(headers: Record<string, string>): Record<string, string> {
+  const cleaned: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (lower === 'content-length' || lower === 'content-type') {
+      continue;
+    }
+    cleaned[k] = v;
+  }
+  return cleaned;
+}
+
+async function performSingleSafeOutboundRequest(
+  urlStr: string,
+  options?: SafeOutboundFetchOptions
+): Promise<{ response?: SafeOutboundResponse; redirect?: { status: number; location?: string } }> {
   const parsed = new URL(urlStr);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Unsupported HTTP protocol: ${parsed.protocol}`);
@@ -390,10 +468,10 @@ export async function safeOutboundFetch(
     }
   };
 
-  return new Promise<SafeOutboundResponse>((resolve, reject) => {
+  return new Promise<{ response?: SafeOutboundResponse; redirect?: { status: number; location?: string } }>((resolve, reject) => {
     let settled = false;
     let activeRes: http.IncomingMessage | null = null;
-    const finishResolve = (val: SafeOutboundResponse) => {
+    const finishResolve = (val: { response?: SafeOutboundResponse; redirect?: { status: number; location?: string } }) => {
       if (settled) return;
       settled = true;
       clearTimeout(hardTimer);
@@ -428,6 +506,7 @@ export async function safeOutboundFetch(
         timeout: timeoutMs,
         ...(isHttps
           ? {
+              agent: options?.expectedCertSha256 ? false : undefined,
               servername: net.isIP(parsed.hostname.replace(/^\[|\]$/g, '')) === 0 ? parsed.hostname : undefined,
               rejectUnauthorized:
                 options?.rejectUnauthorized ??
@@ -437,24 +516,12 @@ export async function safeOutboundFetch(
       },
       (res) => {
         activeRes = res;
-        if (isHttps && options?.expectedCertSha256) {
-          const tlsSock = res.socket as any;
-          const cert = tlsSock?.getPeerCertificate?.();
-          const actualFp = String(cert?.fingerprint256 || '')
-            .replace(/:/g, '')
-            .toLowerCase();
-          const expectedFp = options.expectedCertSha256.replace(/:/g, '').toLowerCase();
-          if (!actualFp || actualFp !== expectedFp) {
-            res.destroy();
-            finishReject(new Error('TLS certificate SHA-256 fingerprint mismatch'));
-            return;
-          }
-        }
-
         const status = res.statusCode || 0;
         if (status >= 300 && status < 400) {
+          const rawLoc = res.headers.location;
+          const locStr = Array.isArray(rawLoc) ? rawLoc[0] : rawLoc;
           res.resume();
-          finishReject(new Error(`Outbound HTTP redirects (${status}) are not permitted by security policy.`));
+          finishResolve({ redirect: { status, location: locStr } });
           return;
         }
 
@@ -477,13 +544,15 @@ export async function safeOutboundFetch(
         res.on('end', () => {
           const bodyBuffer = Buffer.concat(chunks);
           finishResolve({
-            ok: status >= 200 && status < 300,
-            status,
-            headers: res.headers,
-            body: bodyBuffer,
-            bodyBuffer,
-            text: () => bodyBuffer.toString('utf8'),
-            json: <T = any>() => JSON.parse(bodyBuffer.toString('utf8')) as T
+            response: {
+              ok: status >= 200 && status < 300,
+              status,
+              headers: res.headers,
+              body: bodyBuffer,
+              bodyBuffer,
+              text: () => bodyBuffer.toString('utf8'),
+              json: <T = any>() => JSON.parse(bodyBuffer.toString('utf8')) as T
+            }
           });
         });
       }
@@ -494,11 +563,119 @@ export async function safeOutboundFetch(
     });
     req.on('error', finishReject);
 
-    if (options?.body !== undefined) {
-      req.write(options.body);
+    const transmitRequest = () => {
+      if (settled) return;
+      if (options?.body !== undefined) {
+        req.write(options.body);
+      }
+      req.end();
+    };
+
+    if (isHttps && options?.expectedCertSha256) {
+      const expectedFp = options.expectedCertSha256.replace(/:/g, '').toLowerCase();
+      req.on('socket', (sock: any) => {
+        const verifyPinAndSend = () => {
+          if (settled) return;
+          try {
+            const cert = sock?.getPeerCertificate?.();
+            const actualFp = String(cert?.fingerprint256 || '')
+              .replace(/:/g, '')
+              .toLowerCase();
+            if (!actualFp || actualFp !== expectedFp) {
+              finishReject(new Error('TLS certificate SHA-256 fingerprint mismatch'));
+              return;
+            }
+          } catch (err) {
+            finishReject(err);
+            return;
+          }
+          transmitRequest();
+        };
+        if (sock && sock.connecting === false && sock.encrypted) {
+          verifyPinAndSend();
+        } else {
+          sock.once('secureConnect', verifyPinAndSend);
+        }
+      });
+    } else {
+      transmitRequest();
     }
-    req.end();
   });
+}
+
+/**
+ * DNS-pinned HTTP/HTTPS client that eliminates DNS-rebinding TOCTOU, defaults to zero
+ * redirects (fail-closed), and validates every hop through SSRF safety when `maxRedirects > 0`.
+ */
+export async function safeOutboundFetch(
+  urlStr: string,
+  options?: SafeOutboundFetchOptions
+): Promise<SafeOutboundResponse> {
+  const maxRedirects = Math.min(10, Math.max(0, Math.floor(Number(options?.maxRedirects ?? 0) || 0)));
+  let currentUrl = urlStr;
+  let currentMethod = (options?.method || 'GET').toUpperCase();
+  let currentHeaders: Record<string, string> = { ...(options?.headers || {}) };
+  let currentBody = options?.body;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const hopOpts: SafeOutboundFetchOptions = {
+      ...options,
+      method: currentMethod,
+      headers: currentHeaders,
+      body: currentBody
+    };
+    const outcome = await performSingleSafeOutboundRequest(currentUrl, hopOpts);
+    if (outcome.response) {
+      return outcome.response;
+    }
+
+    const redir = outcome.redirect;
+    if (!redir) {
+      throw new Error('Unexpected empty outbound HTTP outcome.');
+    }
+    if (maxRedirects === 0) {
+      throw new Error(`Outbound HTTP redirects (${redir.status}) are not permitted by security policy.`);
+    }
+    if (hop >= maxRedirects) {
+      throw new Error(`Outbound HTTP redirects exceeded maxRedirects (${maxRedirects}).`);
+    }
+    if (!redir.location || ![301, 302, 303, 307, 308].includes(redir.status)) {
+      throw new Error(`Outbound HTTP redirects (${redir.status}) are not permitted by security policy.`);
+    }
+
+    let nextParsed: URL;
+    try {
+      nextParsed = new URL(redir.location, currentUrl);
+    } catch {
+      throw new Error('Outbound HTTP redirect Location header is invalid.');
+    }
+    if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
+      throw new Error(`Unsupported redirect HTTP protocol: ${nextParsed.protocol}`);
+    }
+
+    const nextSafety = await validateOutboundHostSafety(nextParsed.toString(), {
+      allowLoopback: options?.allowLoopback ?? options?.safety?.allowLoopback,
+      allowPrivateLan: options?.allowPrivateLan ?? options?.safety?.allowPrivateLan
+    });
+    if (!nextSafety.safe || !nextSafety.resolvedAddresses?.length) {
+      throw new Error(nextSafety.reason || 'Redirect target is not permitted by outbound security policy.');
+    }
+
+    const prevOrigin = new URL(currentUrl).origin;
+    if (nextParsed.origin !== prevOrigin) {
+      currentHeaders = stripCrossOriginAuthHeaders(currentHeaders);
+    }
+
+    if (redir.status === 303 || ((redir.status === 301 || redir.status === 302) && currentMethod !== 'GET' && currentMethod !== 'HEAD')) {
+      currentMethod = 'GET';
+      currentBody = undefined;
+      currentHeaders = stripBodyHeaders(currentHeaders);
+    }
+
+    currentUrl = nextParsed.toString();
+  }
+
+  throw new Error(`Outbound HTTP redirects exceeded maxRedirects (${maxRedirects}).`);
 }
 
 export function isEncryptedVaultSecret(val?: string | null): boolean {
@@ -530,20 +707,20 @@ export function decryptVaultSecret(stored?: string | null): string {
     if (parts.length !== 5) return '';
     const [, , ivHex, tagHex, cipherHex] = parts;
     const primaryKey = getVaultMasterKey();
-    const candidateKeys = cachedEnvDeterministicKey ? [primaryKey, cachedEnvDeterministicKey] : [primaryKey];
+    const candidateKeys = cachedEnvLegacySaltKey ? [primaryKey, cachedEnvLegacySaltKey] : [primaryKey];
     for (const key of candidateKeys) {
       try {
         const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
         decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
         return Buffer.concat([decipher.update(Buffer.from(cipherHex, 'hex')), decipher.final()]).toString('utf8');
       } catch {
-        // Try deterministic recovery key if primary differed
+        // Try legacy .vault-key.json salt fallback if VITRINE_MASTER_KEY migrated salt
       }
     }
     return '';
   }
 
-  // Legacy LAPS format: <24hexIv>:<32hexTag>:<hexCipher>
+  // Legacy LAPS format: <24hexIv>:<32hexTag>:<hexCipher> (master key only; LEGACY_SEED_KEY removed)
   const colonParts = stored.split(':');
   if (
     colonParts.length === 3 &&
@@ -552,9 +729,11 @@ export function decryptVaultSecret(stored?: string | null): string {
     /^[0-9a-fA-F]+$/.test(colonParts[2])
   ) {
     const [ivHex, tagHex, cipherHex] = colonParts;
-    for (const candidateKey of [getVaultMasterKey(), LEGACY_SEED_KEY]) {
+    const primaryKey = getVaultMasterKey();
+    const candidateKeys = cachedEnvLegacySaltKey ? [primaryKey, cachedEnvLegacySaltKey] : [primaryKey];
+    for (const key of candidateKeys) {
       try {
-        const decipher = crypto.createDecipheriv('aes-256-gcm', candidateKey, Buffer.from(ivHex, 'hex'));
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
         decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
         return Buffer.concat([decipher.update(Buffer.from(cipherHex, 'hex')), decipher.final()]).toString('utf8');
       } catch {
@@ -566,6 +745,31 @@ export function decryptVaultSecret(stored?: string | null): string {
 
   // Legacy unencrypted value prior to vault migration
   return stored;
+}
+
+/**
+ * One-time startup helper used only by db/index.ts to re-encrypt rows sealed under the
+ * removed hardcoded legacy seed key into enc:v1: under the installation's master key.
+ */
+export function decryptLegacySeedSecretForMigration(stored?: string | null): string | null {
+  if (!stored) return null;
+  const colonParts = stored.split(':');
+  if (
+    colonParts.length === 3 &&
+    /^[0-9a-fA-F]{24}$/.test(colonParts[0]) &&
+    /^[0-9a-fA-F]{32}$/.test(colonParts[1]) &&
+    /^[0-9a-fA-F]+$/.test(colonParts[2])
+  ) {
+    const [ivHex, tagHex, cipherHex] = colonParts;
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', LEGACY_SEED_KEY, Buffer.from(ivHex, 'hex'));
+      decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+      return Buffer.concat([decipher.update(Buffer.from(cipherHex, 'hex')), decipher.final()]).toString('utf8');
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 export function maskSecretValue(stored?: string | null): string {
@@ -606,6 +810,9 @@ export async function encryptBufferAesGcmAsync(plainBuf: Buffer, passphrase: str
 
 export function decryptBufferAesGcm(encBuf: Buffer, passphrase: string): Buffer {
   if (!isEncryptedArchiveBuffer(encBuf)) {
+    if (passphrase) {
+      throw new Error('Archive is not VRMMENC1 encrypted.');
+    }
     return encBuf;
   }
   const salt = encBuf.subarray(8, 24);
@@ -620,6 +827,9 @@ export function decryptBufferAesGcm(encBuf: Buffer, passphrase: string): Buffer 
 
 export async function decryptBufferAesGcmAsync(encBuf: Buffer, passphrase: string): Promise<Buffer> {
   if (!isEncryptedArchiveBuffer(encBuf)) {
+    if (passphrase) {
+      throw new Error('Archive is not VRMMENC1 encrypted.');
+    }
     return encBuf;
   }
   const salt = encBuf.subarray(8, 24);
@@ -635,57 +845,77 @@ export async function decryptBufferAesGcmAsync(encBuf: Buffer, passphrase: strin
 // ============================================================================
 // Password Hashing (Scrypt + Constant-Time Verification)
 // ============================================================================
+const SCRYPT_V2_OPTIONS = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+
 export function hashPasswordScrypt(password: string): string {
   const salt = crypto.randomBytes(16);
-  const derived = crypto.scryptSync(password, salt, 64);
-  return `scrypt:v1:${salt.toString('hex')}:${derived.toString('hex')}`;
+  const derived = crypto.scryptSync(password, salt, 64, SCRYPT_V2_OPTIONS);
+  return `scrypt:v2:${salt.toString('hex')}:${derived.toString('hex')}`;
 }
 
 export async function hashPasswordScryptAsync(password: string): Promise<string> {
   const salt = crypto.randomBytes(16);
-  const derived = (await scryptAsync(password, salt, 64)) as Buffer;
-  return `scrypt:v1:${salt.toString('hex')}:${derived.toString('hex')}`;
+  const derived = (await new Promise<Buffer>((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, SCRYPT_V2_OPTIONS, (err, key) => {
+      if (err) reject(err);
+      else resolve(key);
+    });
+  })) as Buffer;
+  return `scrypt:v2:${salt.toString('hex')}:${derived.toString('hex')}`;
 }
 
 export function verifyPasswordScrypt(password: string, storedHash?: string | null): boolean {
   if (!password || !storedHash) return false;
-  if (storedHash.startsWith('scrypt:v1:')) {
+  if (storedHash.startsWith('scrypt:v2:') || storedHash.startsWith('scrypt:v1:')) {
     const parts = storedHash.split(':');
     if (parts.length !== 4) return false;
     const salt = Buffer.from(parts[2], 'hex');
     const expected = Buffer.from(parts[3], 'hex');
-    const actual = crypto.scryptSync(password, salt, expected.length);
+    const opts = parts[1] === 'v2' ? SCRYPT_V2_OPTIONS : undefined;
+    const actual = opts
+      ? crypto.scryptSync(password, salt, expected.length, opts)
+      : crypto.scryptSync(password, salt, expected.length);
     if (actual.length !== expected.length) return false;
     return crypto.timingSafeEqual(actual, expected);
   }
-  // Constant-time fallback only if comparing legacy unhashed temp token
-  const a = Buffer.from(password, 'utf8');
-  const b = Buffer.from(storedHash, 'utf8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  return false;
 }
 
 export async function verifyPasswordScryptAsync(password: string, storedHash?: string | null): Promise<boolean> {
   if (!password || !storedHash) return false;
-  if (storedHash.startsWith('scrypt:v1:')) {
+  if (storedHash.startsWith('scrypt:v2:') || storedHash.startsWith('scrypt:v1:')) {
     const parts = storedHash.split(':');
     if (parts.length !== 4) return false;
     const salt = Buffer.from(parts[2], 'hex');
     const expected = Buffer.from(parts[3], 'hex');
-    const actual = (await scryptAsync(password, salt, expected.length)) as Buffer;
+    const actual =
+      parts[1] === 'v2'
+        ? await new Promise<Buffer>((resolve, reject) => {
+            crypto.scrypt(password, salt, expected.length, SCRYPT_V2_OPTIONS, (err, key) => {
+              if (err) reject(err);
+              else resolve(key);
+            });
+          })
+        : ((await scryptAsync(password, salt, expected.length)) as Buffer);
     if (actual.length !== expected.length) return false;
     return crypto.timingSafeEqual(actual, expected);
   }
-  const a = Buffer.from(password, 'utf8');
-  const b = Buffer.from(storedHash, 'utf8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  return false;
 }
 
 /**
- * Deterministic keyed HMAC-SHA256 digest of a raw agent auth token for O(1) indexed DB lookup.
+ * Deterministic domain-separated HMAC-SHA256 digest of a raw agent auth token for O(1) indexed DB lookup.
  */
 export function computeAgentTokenHash(rawToken?: string | null): string {
+  const token = String(rawToken || '').trim();
+  if (!token) return '';
+  return crypto.createHmac('sha256', deriveVaultSubkey('agent-token-hash-v1')).update(token, 'utf8').digest('hex');
+}
+
+/**
+ * Legacy un-subkeyed HMAC-SHA256 digest retained solely for backward-compatible verification & lazy upgrade.
+ */
+export function computeLegacyAgentTokenHash(rawToken?: string | null): string {
   const token = String(rawToken || '').trim();
   if (!token) return '';
   return crypto.createHmac('sha256', getVaultMasterKey()).update(token, 'utf8').digest('hex');
@@ -782,25 +1012,39 @@ export function buildOtpAuthUri(accountName: string, issuer: string, secretBase3
 // ============================================================================
 // Signed Scoped Tokens (Guest Portal / Agent Callback / Short-Lived Grants)
 // ============================================================================
-export function hmacSignToken(payloadObj: Record<string, unknown>): string {
+export function hmacSignToken(payloadObj: Record<string, unknown>, subkeyPurpose = 'hmac-token-v1'): string {
   const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', getVaultMasterKey()).update(payloadB64).digest('base64url');
+  const sig = crypto.createHmac('sha256', deriveVaultSubkey(subkeyPurpose)).update(payloadB64).digest('base64url');
   return `${payloadB64}.${sig}`;
 }
 
-export function hmacVerifyToken<T = Record<string, any>>(token?: string | null): T | null {
-  if (!token || !token.includes('.')) return null;
-  const [payloadB64, sigB64] = token.split('.');
+export function hmacVerifyToken<T = Record<string, any>>(
+  token?: string | null,
+  subkeyPurpose = 'hmac-token-v1'
+): T | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
   if (!payloadB64 || !sigB64) return null;
-  const expectedSig = crypto.createHmac('sha256', getVaultMasterKey()).update(payloadB64).digest('base64url');
-  const a = Buffer.from(sigB64, 'utf8');
-  const b = Buffer.from(expectedSig, 'utf8');
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+
+  const sigBuf = Buffer.from(sigB64, 'utf8');
+  const primarySig = crypto.createHmac('sha256', deriveVaultSubkey(subkeyPurpose)).update(payloadB64).digest('base64url');
+  const primaryBuf = Buffer.from(primarySig, 'utf8');
+  let verified = sigBuf.length === primaryBuf.length && crypto.timingSafeEqual(sigBuf, primaryBuf);
+
+  if (!verified) {
+    const legacySig = crypto.createHmac('sha256', getVaultMasterKey()).update(payloadB64).digest('base64url');
+    const legacyBuf = Buffer.from(legacySig, 'utf8');
+    verified = sigBuf.length === legacyBuf.length && crypto.timingSafeEqual(sigBuf, legacyBuf);
+  }
+  if (!verified) {
     return null;
   }
+
   try {
     const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
-    if (parsed.exp && typeof parsed.exp === 'number' && Date.now() > parsed.exp) {
+    if (typeof parsed.exp === 'number' && Date.now() >= parsed.exp) {
       return null;
     }
     return parsed as T;

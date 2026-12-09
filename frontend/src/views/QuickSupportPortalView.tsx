@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ShieldCheck,
   Download,
@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { createQuickSupportSession, fetchPublicPortalConfig } from '../services/api.js';
 import { PublicPortalConfig, SigningStageReport } from '../types/index.js';
-import { sanitizeSafeUrl } from '../utils/urlSafety.js';
+import { sanitizeSafeUrl, escapeShellSingleQuote } from '../utils/urlSafety.js';
 import { copyToClipboard } from '../utils/clipboard.js';
 
 export const QuickSupportPortalView: React.FC = () => {
@@ -33,6 +33,16 @@ export const QuickSupportPortalView: React.FC = () => {
   const [preparing, setPreparing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
   const [sessionResult, setSessionResult] = useState<{
     sessionCode: string;
     downloadUrl: string;
@@ -65,17 +75,31 @@ export const QuickSupportPortalView: React.FC = () => {
     return () => media.removeEventListener('change', updateEffective);
   }, [themePref]);
 
+  const requireTechCode = Boolean(portalConfig?.quicksupport_require_tech_code);
+
+  const handlePlatformChange = (nextPlatform: 'windows' | 'macos' | 'linux') => {
+    setPlatform(nextPlatform);
+    setSessionResult(null);
+    setErrorMsg(null);
+    setCopiedCmd(false);
+  };
+
   const handleStartQuickSupport = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (requireTechCode && !sessionCodeInput.trim()) {
+      setErrorMsg('A valid technician-issued QuickSupport session code is required.');
+      return;
+    }
     setPreparing(true);
     setErrorMsg(null);
     setSessionResult(null);
 
     try {
+      const enteredCode = sessionCodeInput.trim();
       const res = await createQuickSupportSession({
         client_name: clientName.trim() || 'On-Demand Remote Support Guest',
         platform,
-        session_code: sessionCodeInput.trim() || undefined
+        session_code: enteredCode || undefined
       });
 
       if (!res.success || !res.session) {
@@ -83,15 +107,28 @@ export const QuickSupportPortalView: React.FC = () => {
         return;
       }
 
+      const appendSessionCode = (rawUrl?: string) => {
+        if (!rawUrl || !enteredCode) return rawUrl || '';
+        try {
+          const parsed = new URL(rawUrl, window.location.origin);
+          if (!parsed.searchParams.has('code') && !parsed.searchParams.has('session_code')) {
+            parsed.searchParams.set('code', enteredCode);
+          }
+          return rawUrl.startsWith('/') ? `${parsed.pathname}${parsed.search}` : parsed.href;
+        } catch {
+          return rawUrl;
+        }
+      };
+
       setSessionResult({
         sessionCode: res.session.session_code,
-        downloadUrl: res.downloadUrl,
-        deployUrl: res.deployUrl || res.downloadUrl,
+        downloadUrl: appendSessionCode(res.downloadUrl),
+        deployUrl: appendSessionCode(res.deployUrl || res.downloadUrl),
         allSigned: Boolean(res.signingPipeline?.allSigned),
         stages: res.signingPipeline?.stages || []
       });
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Network error generating QuickSupport launcher.');
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Network error generating QuickSupport launcher.');
     } finally {
       setPreparing(false);
     }
@@ -107,8 +144,9 @@ export const QuickSupportPortalView: React.FC = () => {
   const isPortalDisabled = portalConfig !== null && portalConfig.quicksupport_enabled === false;
   const safeDownloadUrl = sanitizeSafeUrl(sessionResult?.downloadUrl);
   const safeDeployUrl = sanitizeSafeUrl(sessionResult?.deployUrl || sessionResult?.downloadUrl);
-  const unixOneLiner = safeDeployUrl
-    ? `(command -v curl >/dev/null 2>&1 && curl -fsSL '${safeDeployUrl}' || wget -qO- '${safeDeployUrl}') | bash`
+  const escapedDeployUrl = safeDeployUrl ? escapeShellSingleQuote(safeDeployUrl) : '';
+  const unixOneLiner = escapedDeployUrl
+    ? `(command -v curl >/dev/null 2>&1 && curl -fsSL '${escapedDeployUrl}' || wget -qO- '${escapedDeployUrl}') | bash`
     : '';
 
   return (
@@ -223,11 +261,14 @@ export const QuickSupportPortalView: React.FC = () => {
             </div>
 
             <div>
-              <label className="form-label">6-Digit Technician Code (Optional)</label>
+              <label className="form-label">
+                {requireTechCode ? '6-Digit Technician Code (Required)' : '6-Digit Technician Code (Optional)'}
+              </label>
               <input
                 type="text"
                 className="glass-input"
-                placeholder="Optional (e.g. 849-204)"
+                placeholder={requireTechCode ? 'Required code from technician (e.g. 849-204)' : 'Optional (e.g. 849-204)'}
+                required={requireTechCode}
                 value={sessionCodeInput}
                 onChange={(e) => setSessionCodeInput(e.target.value)}
               />
@@ -246,7 +287,7 @@ export const QuickSupportPortalView: React.FC = () => {
               ).map((p) => (
                 <div
                   key={p.id}
-                  onClick={() => setPlatform(p.id)}
+                  onClick={() => handlePlatformChange(p.id)}
                   style={{
                     padding: '0.85rem',
                     borderRadius: '10px',
@@ -302,7 +343,11 @@ export const QuickSupportPortalView: React.FC = () => {
                 style={{
                   fontSize: '0.82rem',
                   fontWeight: 600,
-                  color: preparing ? accent : sessionResult?.allSigned ? '#10b981' : '#f59e0b',
+                  color: preparing
+                    ? accent
+                    : sessionResult?.allSigned
+                      ? isLight ? '#047857' : '#34d399'
+                      : isLight ? '#b45309' : '#fbbf24',
                   display: 'flex',
                   alignItems: 'center',
                   gap: '0.45rem'
@@ -327,7 +372,7 @@ export const QuickSupportPortalView: React.FC = () => {
             <button
               type="submit"
               className="btn-glass btn-primary"
-              disabled={preparing}
+              disabled={preparing || (requireTechCode && !sessionCodeInput.trim())}
               style={{ padding: '0.9rem 1.5rem', fontSize: '0.95rem', fontWeight: 700, justifyContent: 'center' }}
             >
               <Download size={18} />
@@ -349,7 +394,7 @@ export const QuickSupportPortalView: React.FC = () => {
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
                 <div>
-                  <div style={{ fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.06em', color: '#10b981', fontWeight: 700 }}>
+                  <div style={{ fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.06em', color: isLight ? '#047857' : '#34d399', fontWeight: 700 }}>
                     Active Support Session Code
                   </div>
                   <div style={{ fontSize: '2rem', fontWeight: 800, fontFamily: 'var(--font-mono)', letterSpacing: '0.08em' }}>
@@ -383,7 +428,7 @@ export const QuickSupportPortalView: React.FC = () => {
                     gap: '0.55rem'
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.78rem', fontWeight: 700, color: '#34d399' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.78rem', fontWeight: 700, color: isLight ? '#047857' : '#34d399' }}>
                     <Terminal size={14} />
                     <span>No-Install Portable Launch ({platform === 'macos' ? 'macOS' : 'Linux'} Terminal One-Liner or Script)</span>
                   </div>
@@ -402,11 +447,14 @@ export const QuickSupportPortalView: React.FC = () => {
                         onClick={async () => {
                           await copyToClipboard(unixOneLiner);
                           setCopiedCmd(true);
-                          setTimeout(() => setCopiedCmd(false), 2000);
+                          if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+                          copyTimerRef.current = setTimeout(() => {
+                            if (mountedRef.current) setCopiedCmd(false);
+                          }, 2000);
                         }}
                         title="Copy terminal command"
                       >
-                        {copiedCmd ? <Check size={15} color="#10b981" /> : <Copy size={15} />}
+                        {copiedCmd ? <Check size={15} color={isLight ? '#047857' : '#34d399'} /> : <Copy size={15} />}
                       </button>
                     </div>
                   )}
@@ -437,7 +485,7 @@ export const QuickSupportPortalView: React.FC = () => {
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-            <Lock size={14} color="#10b981" />
+            <Lock size={14} color={isLight ? '#047857' : '#34d399'} />
             <span>No Admin Password Needed</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>

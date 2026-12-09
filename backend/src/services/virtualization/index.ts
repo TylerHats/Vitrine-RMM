@@ -1,20 +1,16 @@
-import net from 'net';
 import { db } from '../../db/index.js';
 import { decryptVaultSecret, safeOutboundFetch, validateOutboundHostSafety } from '../vault/index.js';
 import { meshBridge } from '../meshcentral/index.js';
 import { quotePowerShellLiteral } from '../agent/installerGenerator.js';
-import { resolveActiveRelayForScope, executeScriptViaRelay } from '../relays/index.js';
+import { resolveActiveRelayForScope } from '../relays/index.js';
+import { executeRelayScriptNoQueue, formatUrlHost, probeTcpPort as networkProbeTcpPort } from '../network/index.js';
+import { extractJsonBetweenMarkers } from '../tools/deviceTools.js';
 
 interface RawJsonResponse {
   status: number;
   body: any;
   rawText?: string;
   viaRelayHostname?: string | null;
-}
-
-function formatHostForUrl(ipOrHost: string): string {
-  const clean = ipOrHost.trim().replace(/^\[|\]$/g, '');
-  return net.isIPv6(clean) ? `[${clean}]` : clean;
 }
 
 function parseJsonLoose(raw: string): any {
@@ -41,41 +37,97 @@ async function requestHypervisorViaRelay(
     headers?: Record<string, string>;
     body?: string;
     timeoutMs?: number;
+    allowSelfSigned?: boolean;
+    pinnedFingerprintSha256?: string | null;
   } = {}
 ): Promise<RawJsonResponse & { setCookie?: string }> {
+  const cleanPin = String(options.pinnedFingerprintSha256 || '')
+    .replace(/[^0-9a-fA-F]/g, '')
+    .toLowerCase();
   const specB64 = Buffer.from(
     JSON.stringify({
       url: urlStr,
       method: options.method || 'GET',
-      headers: { Accept: 'application/json', ...(options.headers || {}) },
-      body: options.body || ''
+      allowSelfSigned: Boolean(options.allowSelfSigned),
+      pinnedSha256: cleanPin
     }),
     'utf8'
   ).toString('base64');
 
+  const relayEnv: Record<string, string> = {
+    VITRINE_PARAM_HV_HEADERS: JSON.stringify({ Accept: 'application/json', ...(options.headers || {}) }),
+    ...(options.body ? { VITRINE_PARAM_HV_BODY: options.body } : {})
+  };
+
   const posixSh = `python3 - <<'PY'
-import base64, json, ssl, urllib.request, urllib.error
+import base64, hashlib, http.client, json, os, re, ssl, urllib.parse
 spec = json.loads(base64.b64decode("${specB64}").decode())
-ctx = ssl._create_unverified_context()
-data = spec["body"].encode("utf-8") if spec.get("body") else None
-req = urllib.request.Request(spec["url"], data=data, headers=spec.get("headers", {}), method=spec.get("method", "GET"))
+parsed = urllib.parse.urlparse(spec["url"])
+allow_self = bool(spec.get("allowSelfSigned"))
+pinned = re.sub(r"[^0-9a-f]", "", str(spec.get("pinnedSha256") or "").lower())
+ctx = ssl._create_unverified_context() if allow_self else ssl.create_default_context()
+host = parsed.hostname
+port = parsed.port or (443 if parsed.scheme == "https" else 80)
+path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+req_headers = json.loads(os.environ.get("VITRINE_PARAM_HV_HEADERS") or "{}")
+raw_body = os.environ.get("VITRINE_PARAM_HV_BODY") or ""
+body_bytes = raw_body.encode("utf-8") if raw_body else None
+conn = None
 try:
-  with urllib.request.urlopen(req, context=ctx, timeout=9) as r:
-    sc = r.headers.get("Set-Cookie", "")
-    print(json.dumps({"status": r.status, "text": r.read().decode("utf-8", "replace"), "cookie": sc}))
-except urllib.error.HTTPError as e:
-  print(json.dumps({"status": e.code, "text": e.read().decode("utf-8", "replace"), "cookie": ""}))
+  if parsed.scheme == "https":
+    conn = http.client.HTTPSConnection(host, port, context=ctx, timeout=9)
+  else:
+    conn = http.client.HTTPConnection(host, port, timeout=9)
+  conn.connect()
+  if parsed.scheme == "https" and pinned:
+    der = conn.sock.getpeercert(binary_form=True)
+    actual = hashlib.sha256(der).hexdigest().lower() if der else ""
+    if actual != pinned:
+      raise Exception(f"TLS certificate SHA-256 pinning mismatch (expected {pinned}, got {actual})")
+  conn.request(spec.get("method", "GET"), path, body=body_bytes, headers=req_headers)
+  resp = conn.getresponse()
+  raw = resp.read().decode("utf-8", "replace")
+  cookies = []
+  for k, v in resp.getheaders():
+    if k.lower() == "set-cookie":
+      cookies.append(v)
+  print(json.dumps({"status": resp.status, "text": raw, "cookie": "; ".join(cookies)}))
 except Exception as ex:
   print(json.dumps({"status": 0, "text": str(ex), "cookie": ""}))
+finally:
+  if conn:
+    try: conn.close()
+    except Exception: pass
 PY`;
   const windowsPs = `
-[System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
 $spec = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${specB64}')) | ConvertFrom-Json
+$allowSelf = [bool]$spec.allowSelfSigned
+$pinned = ([string]($spec.pinnedSha256) -replace '[^0-9a-fA-F]', '').ToLowerInvariant()
+if ($pinned -or $allowSelf) {
+  [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
+    param($sender, $cert, $chain, $sslPolicyErrors)
+    if ($pinned) {
+      if ($null -eq $cert) { return $false }
+      $sha = [System.Security.Cryptography.SHA256]::Create()
+      try {
+        $hashBytes = $sha.ComputeHash($cert.GetRawCertData())
+        $actual = ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
+        if ($actual -ne $pinned) { return $false }
+      } finally { $sha.Dispose() }
+    }
+    if (-not $allowSelf -and $sslPolicyErrors -ne [System.Net.Security.SslPolicyErrors]::None) {
+      return $false
+    }
+    return $true
+  }
+}
 $h = @{}
-$spec.headers.PSObject.Properties | ForEach-Object { $h[$_.Name] = [string]$_.Value }
+if ($env:VITRINE_PARAM_HV_HEADERS) {
+  ($env:VITRINE_PARAM_HV_HEADERS | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $h[$_.Name] = [string]$_.Value }
+}
 try {
-  $p = @{ Uri = $spec.url; Method = $spec.method; Headers = $h; TimeoutSec = 9; UseBasicParsing = $true }
-  if ($spec.body) { $p['Body'] = $spec.body }
+  $p = @{ Uri = $spec.url; Method = $spec.method; Headers = $h; TimeoutSec = 9; UseBasicParsing = $true; MaximumRedirection = 0 }
+  if ($env:VITRINE_PARAM_HV_BODY) { $p['Body'] = $env:VITRINE_PARAM_HV_BODY }
   $r = Invoke-WebRequest @p
   $ck = ($r.Headers['Set-Cookie'] -join '; ')
   @{ status = [int]$r.StatusCode; text = $r.Content; cookie = $ck } | ConvertTo-Json -Compress
@@ -85,7 +137,7 @@ try {
 }
 `;
 
-  const relayExec = await executeScriptViaRelay(relayDeviceId, { windowsPs, posixSh }, options.timeoutMs || 14000);
+  const relayExec = await executeRelayScriptNoQueue(relayDeviceId, { windowsPs, posixSh }, options.timeoutMs || 14000, relayEnv);
   const parsed = relayExec.ok ? parseJsonLoose(relayExec.output) : null;
   if (!parsed || typeof parsed.status !== 'number' || parsed.status === 0) {
     throw new Error(parsed?.text || relayExec.output || 'Relay hypervisor request failed');
@@ -117,6 +169,11 @@ async function requestHypervisorJson(
     hostRow?: any;
   } = {}
 ): Promise<RawJsonResponse & { setCookie?: string }> {
+  const safety = await validateOutboundHostSafety(urlStr, { allowLoopback: false, allowPrivateLan: true });
+  if (!safety.safe) {
+    throw new Error(safety.reason || 'Hypervisor URL blocked by outbound SSRF policy.');
+  }
+
   const hostRow = options.hostRow;
   const relay = hostRow
     ? resolveActiveRelayForScope({ tenantId: hostRow.tenant_id, explicitRelayDeviceId: hostRow.relay_device_id })
@@ -150,31 +207,44 @@ async function requestHypervisorJson(
     const rawSc = res.headers?.['set-cookie'];
     const setCookie = Array.isArray(rawSc) ? rawSc.join('; ') : String(rawSc || '');
     return { status: res.status, body: json, rawText: text, setCookie, viaRelayHostname: null };
-  } catch (err) {
-    if (relay?.online && relay.relayDeviceId) {
+  } catch (err: any) {
+    const errMsg = String(err?.message || err || '');
+    const isTlsOrSecurityError =
+      /cert|tls|ssl|pin|fingerprint|self[- ]signed|unauthorized|security policy|ssrf|not permitted/i.test(errMsg);
+    if (!isTlsOrSecurityError && relay?.online && relay.relayDeviceId) {
       return await requestHypervisorViaRelay(relay.relayDeviceId, urlStr, options);
     }
     throw err;
   }
 }
 
-function probeTcpPort(host: string, port: number, timeoutMs = 3000): Promise<boolean> {
-  return new Promise((resolve) => {
-    const cleanHost = host.trim().replace(/^\[|\]$/g, '');
-    const sock = new net.Socket();
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      sock.destroy();
-      resolve(ok);
-    };
-    sock.setTimeout(timeoutMs);
-    sock.once('connect', () => finish(true));
-    sock.once('timeout', () => finish(false));
-    sock.once('error', () => finish(false));
-    sock.connect(port, cleanHost);
-  });
+function resolveHypervisorPort(host: any): number {
+  const explicit = Number(host?.api_port);
+  if (Number.isInteger(explicit) && explicit > 0 && explicit <= 65535) {
+    return explicit;
+  }
+  const t = String(host?.host_type || '').toLowerCase();
+  if (t.includes('vmware') || t.includes('vsphere') || t.includes('esxi')) return 443;
+  if (t.includes('hyper-v') || t.includes('hyperv')) return 5986;
+  return 8006;
+}
+
+function pruneStaleVmsForHost(hostId: string, activeVmRowIds: Set<string>): void {
+  const existing = db
+    .prepare('SELECT id FROM virtualization_vms WHERE host_id = ?')
+    .all(hostId) as Array<{ id: string }>;
+  const delStmt = db.prepare('DELETE FROM virtualization_vms WHERE id = ?');
+  for (const row of existing) {
+    if (!activeVmRowIds.has(row.id)) {
+      delStmt.run(row.id);
+    }
+  }
+}
+
+function isTlsOrAuthFailureMessage(msg: string): boolean {
+  return /cert|tls|ssl|pin|fingerprint|self[- ]signed|unauthorized|forbidden|401|403|auth|credential|ssrf|security policy/i.test(
+    msg
+  );
 }
 
 function formatProxmoxTokenHeader(apiUsername?: string | null, rawToken?: string): string {
@@ -209,71 +279,85 @@ export async function syncVirtualizationHost(
   }
 
   const ipOrHost = String(host.ip_address || '').trim();
-  const port = Number(host.api_port || 8006);
+  const port = resolveHypervisorPort(host);
   const hostTypeLower = String(host.host_type || '').toLowerCase();
   const allowSelfSigned = Boolean(host.allow_self_signed ?? 0);
   const pinnedFp = host.tls_fingerprint_sha256 || null;
 
-  // 0. Microsoft Hyper-V via Linked Windows Agent (`linked_device_id`, `relay_device_id`, or online Windows Server in tenant)
+  // 0. Microsoft Hyper-V via explicitly bound Windows Agent (`linked_device_id` or `relay_device_id`)
   if (hostTypeLower.includes('hyper-v') || hostTypeLower.includes('hyperv')) {
-    const scopeRelay = resolveActiveRelayForScope({ tenantId: host.tenant_id, explicitRelayDeviceId: host.relay_device_id });
-    const relayWindowsId = scopeRelay.online && scopeRelay.osType === 'windows' ? scopeRelay.relayDeviceId : null;
-    const linkedId =
-      host.linked_device_id ||
-      relayWindowsId ||
-      (
-        db
-          .prepare(
-            "SELECT id FROM devices WHERE tenant_id = ? AND os_type = 'windows' AND status = 'online' ORDER BY last_seen DESC LIMIT 1"
-          )
-          .get(host.tenant_id || '') as { id?: string } | undefined
-      )?.id;
+    const scopeRelay = host.relay_device_id
+      ? resolveActiveRelayForScope({ tenantId: host.tenant_id, explicitRelayDeviceId: host.relay_device_id })
+      : null;
+    const relayWindowsId =
+      host.relay_device_id && scopeRelay?.online && scopeRelay.osType === 'windows' ? scopeRelay.relayDeviceId : null;
+    const linkedId: string | null = host.linked_device_id || relayWindowsId || null;
 
-    if (linkedId) {
-      const ps = `Get-VM | Select-Object @{N='Id';E={$_.VMId.ToString()}}, Name, @{N='StateStr';E={$_.State.ToString()}}, ProcessorCount, @{N='RamGb';E={[math]::Max(1,[math]::Round($_.MemoryAssigned/1GB,0))}} | ConvertTo-Json -Compress`;
-      const execRes = await meshBridge.executeCommandOnNode(linkedId, ps, { runAs: 'system', timeoutMs: 9000 });
-      if (execRes.live && execRes.exitCode === 0 && execRes.output) {
-        try {
-          const parsed = JSON.parse(execRes.output);
-          const arr = Array.isArray(parsed) ? parsed : [parsed];
-          let idx = 200;
-          for (const vm of arr) {
-            if (!vm?.Name) continue;
-            idx++;
-            const vmGuid = String(vm.Id || '').trim();
-            const safeVmSlug = (vmGuid || String(idx)).replace(/[^a-zA-Z0-9_-]/g, '');
-            const vmRowId = `vm-${host.id}-${safeVmSlug}`;
-            const storedVmid = vmGuid || String(idx);
-            const statusStr = String(vm.StateStr || '').toLowerCase() === 'running' ? 'Running' : 'Stopped';
-            db.prepare(`
-              INSERT INTO virtualization_vms (id, host_id, vmid, name, status, os, cpu, ram_gb, last_snapshot, moref_id)
-              VALUES (?, ?, ?, ?, ?, 'Hyper-V Guest', ?, ?, NULL, ?)
-              ON CONFLICT(id) DO UPDATE SET name = excluded.name, status = excluded.status, cpu = excluded.cpu, ram_gb = excluded.ram_gb, moref_id = excluded.moref_id
-            `).run(
-              vmRowId,
-              host.id,
-              storedVmid,
-              String(vm.Name),
-              statusStr,
-              Number(vm.ProcessorCount || 2),
-              Number(vm.RamGb || 4),
-              String(vm.Id || vm.Name)
-            );
-          }
-          db.prepare("UPDATE virtualization_hosts SET status = 'Online', linked_device_id = ? WHERE id = ?").run(
-            linkedId,
-            host.id
+    if (!linkedId) {
+      db.prepare("UPDATE virtualization_hosts SET status = 'Unreachable' WHERE id = ?").run(host.id);
+      return {
+        synced: false,
+        liveApiConnected: false,
+        discoveredVms: 0,
+        status: 'Unreachable',
+        message: 'Hyper-V host requires an explicit linked Windows host or bound Windows relay device.'
+      };
+    }
+
+    const ps = `Write-Output '__VITRINE_JSON__'; $vms = @(Get-VM | Select-Object @{N='Id';E={$_.VMId.ToString()}}, Name, @{N='StateStr';E={$_.State.ToString()}}, ProcessorCount, @{N='RamGb';E={[math]::Max(1,[math]::Round($_.MemoryAssigned/1GB,0))}}); ConvertTo-Json -InputObject $vms -Compress; Write-Output '__VITRINE_END__'`;
+    const execRes = await meshBridge.executeCommandOnNode(linkedId, ps, { runAs: 'system', timeoutMs: 9000, noQueue: true });
+    if (execRes.live && execRes.exitCode === 0 && execRes.output) {
+      const parsed = extractJsonBetweenMarkers(execRes.output);
+      if (parsed !== null) {
+        const arr = Array.isArray(parsed) ? parsed : [parsed];
+        const syncedIds = new Set<string>();
+        let idx = 200;
+        for (const vm of arr) {
+          if (!vm?.Name) continue;
+          idx++;
+          const vmGuid = String(vm.Id || '').trim();
+          const safeVmSlug = (vmGuid || String(idx)).replace(/[^a-zA-Z0-9_-]/g, '');
+          const vmRowId = `vm-${host.id}-${safeVmSlug}`;
+          syncedIds.add(vmRowId);
+          const storedVmid = vmGuid || String(idx);
+          const statusStr = String(vm.StateStr || '').toLowerCase() === 'running' ? 'Running' : 'Stopped';
+          db.prepare(`
+            INSERT INTO virtualization_vms (id, host_id, vmid, name, status, os, cpu, ram_gb, last_snapshot, moref_id)
+            VALUES (?, ?, ?, ?, ?, 'Hyper-V Guest', ?, ?, NULL, ?)
+            ON CONFLICT(id) DO UPDATE SET name = excluded.name, status = excluded.status, cpu = excluded.cpu, ram_gb = excluded.ram_gb, moref_id = excluded.moref_id
+          `).run(
+            vmRowId,
+            host.id,
+            storedVmid,
+            String(vm.Name),
+            statusStr,
+            Number(vm.ProcessorCount || 2),
+            Number(vm.RamGb || 4),
+            String(vm.Id || vm.Name)
           );
-          return {
-            synced: true,
-            liveApiConnected: true,
-            discoveredVms: arr.length,
-            status: 'Online',
-            message: `Synchronized ${arr.length} Hyper-V guest(s) via live PowerShell agent tunnel.`
-          };
-        } catch {}
+        }
+        pruneStaleVmsForHost(host.id, syncedIds);
+        db.prepare("UPDATE virtualization_hosts SET status = 'Online', linked_device_id = ? WHERE id = ?").run(
+          linkedId,
+          host.id
+        );
+        return {
+          synced: true,
+          liveApiConnected: true,
+          discoveredVms: syncedIds.size,
+          status: 'Online',
+          message: `Synchronized ${syncedIds.size} Hyper-V guest(s) via live PowerShell agent tunnel.`
+        };
       }
     }
+    db.prepare("UPDATE virtualization_hosts SET status = 'Unreachable' WHERE id = ?").run(host.id);
+    return {
+      synced: false,
+      liveApiConnected: false,
+      discoveredVms: 0,
+      status: 'Unreachable',
+      message: execRes.output || 'Bound Hyper-V Windows host did not return valid VM inventory.'
+    };
   }
 
   if (!ipOrHost) {
@@ -286,13 +370,12 @@ export async function syncVirtualizationHost(
     };
   }
 
-  const hostRelay = resolveActiveRelayForScope({ tenantId: host.tenant_id, explicitRelayDeviceId: host.relay_device_id });
-  const bracketedHost = formatHostForUrl(ipOrHost);
+  const bracketedHost = formatUrlHost(ipOrHost);
   const safety = await validateOutboundHostSafety(`https://${bracketedHost}:${port}`, {
     allowLoopback: false,
     allowPrivateLan: true
   });
-  if (!safety.safe && !hostRelay.online) {
+  if (!safety.safe) {
     return {
       synced: false,
       liveApiConnected: false,
@@ -325,6 +408,8 @@ export async function syncVirtualizationHost(
         let diskUsedBytes = 0;
         let diskTotalBytes = 0;
         let discoveredCount = 0;
+        const syncedVmRowIds = new Set<string>();
+        let allNodeListsOk = true;
 
         for (const node of nodes) {
           const nodeName = String(node.node || '');
@@ -350,6 +435,7 @@ export async function syncVirtualizationHost(
                 if (!Number.isFinite(vmid)) continue;
                 discoveredCount++;
                 const vmRowId = `vm-${host.id}-${vmid}`;
+                syncedVmRowIds.add(vmRowId);
                 const statusStr = String(vm.status || '').toLowerCase() === 'running' ? 'Running' : 'Stopped';
                 const ramGb = Math.max(1, Math.round(Number(vm.maxmem || 0) / 1024 ** 3));
                 const cpus = Math.max(1, Number(vm.cpus || vm.maxcpu || 2));
@@ -367,8 +453,14 @@ export async function syncVirtualizationHost(
                     node_name = excluded.node_name
                 `).run(vmRowId, host.id, vmid, vmName, statusStr, osLabel, cpus, ramGb, vmRowId, nodeName);
               }
+            } else {
+              allNodeListsOk = false;
             }
           }
+        }
+
+        if (allNodeListsOk) {
+          pruneStaleVmsForHost(host.id, syncedVmRowIds);
         }
 
         const avgCpuPct = nodes.length > 0 ? Number(((totalCpuRatio / nodes.length) * 100).toFixed(1)) : 0;
@@ -392,22 +484,34 @@ export async function syncVirtualizationHost(
           message: `Polled Proxmox VE API (${nodes.length} node(s), ${discoveredCount} guests synchronized).`
         };
       }
-    } catch (err: any) {
-      db.prepare("UPDATE virtualization_hosts SET status = 'Unreachable' WHERE id = ?").run(host.id);
+      const errStatus = nodesRes.status === 401 || nodesRes.status === 403 ? 'Degraded' : 'Unreachable';
+      db.prepare('UPDATE virtualization_hosts SET status = ? WHERE id = ?').run(errStatus, host.id);
       return {
         synced: false,
         liveApiConnected: false,
         discoveredVms: 0,
-        status: 'Unreachable',
-        message: `Proxmox VE API connection failed: ${err?.message || 'Unreachable'}`
+        status: errStatus,
+        message: `Proxmox VE API returned HTTP ${nodesRes.status || 0}; verify API token permissions.`
+      };
+    } catch (err: any) {
+      const msg = String(err?.message || 'Unreachable');
+      const errStatus = isTlsOrAuthFailureMessage(msg) ? 'Degraded' : 'Unreachable';
+      db.prepare('UPDATE virtualization_hosts SET status = ? WHERE id = ?').run(errStatus, host.id);
+      return {
+        synced: false,
+        liveApiConnected: false,
+        discoveredVms: 0,
+        status: errStatus,
+        message: `Proxmox VE API connection failed: ${msg}`
       };
     }
   }
 
   // 2. VMware vSphere REST API (/api/vcenter/vm & /api/vcenter/host)
   if ((hostTypeLower.includes('vmware') || hostTypeLower.includes('vsphere') || hostTypeLower.includes('esxi')) && decryptedSecret) {
+    const baseUrl = `https://${bracketedHost}:${port}`;
+    let createdSessionToken: string | null = null;
     try {
-      const baseUrl = `https://${bracketedHost}:${port || 443}`;
       let sessionToken = decryptedSecret;
       if (host.api_username) {
         const basic = Buffer.from(`${host.api_username}:${decryptedSecret}`, 'utf8').toString('base64');
@@ -418,17 +522,45 @@ export async function syncVirtualizationHost(
           pinnedFingerprintSha256: pinnedFp,
           hostRow: host
         });
+        if (sesRes.status === 401 || sesRes.status === 403) {
+          db.prepare("UPDATE virtualization_hosts SET status = 'Degraded' WHERE id = ?").run(host.id);
+          return {
+            synced: false,
+            liveApiConnected: false,
+            discoveredVms: 0,
+            status: 'Degraded',
+            message: `vSphere REST authentication failed (HTTP ${sesRes.status}).`
+          };
+        }
         if (sesRes.status >= 200 && sesRes.status < 300 && typeof sesRes.body === 'string') {
           sessionToken = sesRes.body;
+          createdSessionToken = sesRes.body;
         }
       }
-      const vmRes = await requestHypervisorJson(`${baseUrl}/api/vcenter/vm`, {
-        headers: { 'vmware-api-session-id': sessionToken },
-        allowSelfSigned,
-        pinnedFingerprintSha256: pinnedFp,
-        hostRow: host
-      });
+      const [vmRes, esxHostRes, dsRes] = await Promise.all([
+        requestHypervisorJson(`${baseUrl}/api/vcenter/vm`, {
+          headers: { 'vmware-api-session-id': sessionToken },
+          allowSelfSigned,
+          pinnedFingerprintSha256: pinnedFp,
+          hostRow: host
+        }),
+        requestHypervisorJson(`${baseUrl}/api/vcenter/host`, {
+          headers: { 'vmware-api-session-id': sessionToken },
+          allowSelfSigned,
+          pinnedFingerprintSha256: pinnedFp,
+          hostRow: host
+        }).catch(() => ({ status: 0, body: null })),
+        requestHypervisorJson(`${baseUrl}/api/vcenter/datastore`, {
+          headers: { 'vmware-api-session-id': sessionToken },
+          allowSelfSigned,
+          pinnedFingerprintSha256: pinnedFp,
+          hostRow: host
+        }).catch(() => ({ status: 0, body: null }))
+      ]);
+
       if (vmRes.status >= 200 && vmRes.status < 300 && Array.isArray(vmRes.body)) {
+        const syncedVmRowIds = new Set<string>();
+        let runningVmRamGb = 0;
         let idx = 100;
         for (const vm of vmRes.body) {
           idx++;
@@ -437,8 +569,10 @@ export async function syncVirtualizationHost(
           const vmid: string | number = Number.isFinite(parsedDigits) && parsedDigits > 0 ? parsedDigits : moref;
           const safeSlug = moref.replace(/[^a-zA-Z0-9_-]/g, '') || String(idx);
           const vmRowId = `vm-${host.id}-${safeSlug}`;
+          syncedVmRowIds.add(vmRowId);
           const statusStr = String(vm.power_state || '').toUpperCase() === 'POWERED_ON' ? 'Running' : 'Stopped';
           const ramGb = Math.max(1, Math.round(Number(vm.memory_size_MiB || 4096) / 1024));
+          if (statusStr === 'Running') runningVmRamGb += ramGb;
           const cpus = Math.max(1, Number(vm.cpu_count || 2));
           db.prepare(`
             INSERT INTO virtualization_vms (id, host_id, vmid, name, status, os, cpu, ram_gb, last_snapshot, moref_id)
@@ -446,20 +580,99 @@ export async function syncVirtualizationHost(
             ON CONFLICT(id) DO UPDATE SET name = excluded.name, status = excluded.status, cpu = excluded.cpu, ram_gb = excluded.ram_gb, moref_id = excluded.moref_id
           `).run(vmRowId, host.id, vmid, String(vm.name || `VM-${vmid}`), statusStr, cpus, ramGb, moref);
         }
-        db.prepare("UPDATE virtualization_hosts SET status = 'Online' WHERE id = ?").run(host.id);
+        pruneStaleVmsForHost(host.id, syncedVmRowIds);
+
+        let hostStatus: 'Online' | 'Degraded' = 'Online';
+        let cpuUsagePct: number | null = null;
+        let ramUsageGb: number | null = runningVmRamGb > 0 ? runningVmRamGb : null;
+        let ramTotalGb: number | null = null;
+        let storageTotalTb: number | null = null;
+        let storageFreeTb: number | null = null;
+
+        if (esxHostRes.status >= 200 && esxHostRes.status < 300 && Array.isArray(esxHostRes.body) && esxHostRes.body.length > 0) {
+          const connectedHosts = esxHostRes.body.filter((h: any) => String(h.connection_state || '').toUpperCase() === 'CONNECTED');
+          hostStatus = connectedHosts.length > 0 ? 'Online' : 'Degraded';
+          const cpuSamples = esxHostRes.body
+            .map((h: any) => Number(h.cpu_usage_pct))
+            .filter((v: number) => Number.isFinite(v));
+          if (cpuSamples.length > 0) {
+            cpuUsagePct = Number((cpuSamples.reduce((a: number, b: number) => a + b, 0) / cpuSamples.length).toFixed(1));
+          }
+          const totalMemMib = esxHostRes.body.reduce((acc: number, h: any) => acc + (Number(h.memory_size_MiB) || 0), 0);
+          if (totalMemMib > 0) {
+            ramTotalGb = Number((totalMemMib / 1024).toFixed(1));
+          }
+          const usedMemMib = esxHostRes.body.reduce((acc: number, h: any) => acc + (Number(h.memory_used_MiB) || 0), 0);
+          if (usedMemMib > 0) {
+            ramUsageGb = Number((usedMemMib / 1024).toFixed(1));
+          }
+        }
+
+        if (dsRes.status >= 200 && dsRes.status < 300 && Array.isArray(dsRes.body) && dsRes.body.length > 0) {
+          const totalCapBytes = dsRes.body.reduce((acc: number, d: any) => acc + (Number(d.capacity) || 0), 0);
+          const freeCapBytes = dsRes.body.reduce((acc: number, d: any) => acc + (Number(d.free_space) || 0), 0);
+          if (totalCapBytes > 0) {
+            storageTotalTb = Number((totalCapBytes / 1024 ** 4).toFixed(2));
+            storageFreeTb = Number((freeCapBytes / 1024 ** 4).toFixed(2));
+          }
+        }
+
+        db.prepare(`
+          UPDATE virtualization_hosts
+          SET status = ?,
+              cpu_usage_pct = COALESCE(?, cpu_usage_pct),
+              ram_usage_gb = COALESCE(?, ram_usage_gb),
+              ram_total_gb = COALESCE(?, ram_total_gb),
+              storage_free_tb = COALESCE(?, storage_free_tb),
+              storage_total_tb = COALESCE(?, storage_total_tb)
+          WHERE id = ?
+        `).run(hostStatus, cpuUsagePct, ramUsageGb, ramTotalGb, storageFreeTb, storageTotalTb, host.id);
+
         return {
           synced: true,
           liveApiConnected: true,
           discoveredVms: vmRes.body.length,
-          status: 'Online',
+          status: hostStatus,
           message: `Polled vSphere REST API (${vmRes.body.length} VMs synchronized).`
         };
       }
-    } catch {}
+
+      const vsErrStatus = vmRes.status === 401 || vmRes.status === 403 ? 'Degraded' : 'Unreachable';
+      db.prepare('UPDATE virtualization_hosts SET status = ? WHERE id = ?').run(vsErrStatus, host.id);
+      return {
+        synced: false,
+        liveApiConnected: false,
+        discoveredVms: 0,
+        status: vsErrStatus,
+        message: `vSphere REST API returned HTTP ${vmRes.status || 0}; verify API credentials.`
+      };
+    } catch (err: any) {
+      const msg = String(err?.message || 'Unreachable');
+      const errStatus = isTlsOrAuthFailureMessage(msg) ? 'Degraded' : 'Unreachable';
+      db.prepare('UPDATE virtualization_hosts SET status = ? WHERE id = ?').run(errStatus, host.id);
+      return {
+        synced: false,
+        liveApiConnected: false,
+        discoveredVms: 0,
+        status: errStatus,
+        message: `vSphere REST API connection failed: ${msg}`
+      };
+    } finally {
+      if (createdSessionToken) {
+        await requestHypervisorJson(`${baseUrl}/api/session`, {
+          method: 'DELETE',
+          headers: { 'vmware-api-session-id': createdSessionToken },
+          allowSelfSigned,
+          pinnedFingerprintSha256: pinnedFp,
+          hostRow: host
+        }).catch(() => {});
+      }
+    }
   }
 
   // 3. Generic TCP Reachability Fallback
-  const reachable = await probeTcpPort(ipOrHost, port);
+  const probe = safety.safe ? await networkProbeTcpPort(ipOrHost, port, 3000) : { open: false, latencyMs: 0 };
+  const reachable = probe.open;
   const nextStatus = reachable ? 'Online' : 'Unreachable';
   db.prepare('UPDATE virtualization_hosts SET status = ? WHERE id = ?').run(nextStatus, host.id);
   const existingCount = (
@@ -504,10 +717,12 @@ export async function dispatchLiveHypervisorVmAction(
     )
     .get(hostId, vmidStr, vmidStr, vmidStr, vmidNum, vmidNum) as any;
 
-  // 1. Hyper-V Live PowerShell Action via Linked Windows Agent or Windows Relay
-  const hvScopeRelay = resolveActiveRelayForScope({ tenantId: host.tenant_id, explicitRelayDeviceId: host.relay_device_id });
+  // 1. Hyper-V Live PowerShell Action via explicitly bound Windows Agent or Relay (`noQueue: true`)
+  const hvScopeRelay = host.relay_device_id
+    ? resolveActiveRelayForScope({ tenantId: host.tenant_id, explicitRelayDeviceId: host.relay_device_id })
+    : null;
   const hvTargetDevice =
-    host.linked_device_id || (hvScopeRelay.online && hvScopeRelay.osType === 'windows' ? hvScopeRelay.relayDeviceId : null);
+    host.linked_device_id || (host.relay_device_id && hvScopeRelay?.online && hvScopeRelay.osType === 'windows' ? hvScopeRelay.relayDeviceId : null);
   if ((hostTypeLower.includes('hyper-v') || hostTypeLower.includes('hyperv')) && hvTargetDevice && vmRow?.name) {
     const vmLit = quotePowerShellLiteral(vmRow.name);
     const hvCmd =
@@ -520,7 +735,8 @@ export async function dispatchLiveHypervisorVmAction(
             : `Checkpoint-VM -Name ${vmLit} -SnapshotName ('Vitrine-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))`;
     const res = await meshBridge.executeCommandOnNode(hvTargetDevice, hvCmd, {
       runAs: 'system',
-      timeoutMs: 12000
+      timeoutMs: 12000,
+      noQueue: true
     });
     if (res.live && res.exitCode === 0) {
       return { dispatchedLive: true, detail: `Executed Hyper-V '${action}' on '${vmRow.name}' via Windows agent.` };
@@ -537,17 +753,16 @@ export async function dispatchLiveHypervisorVmAction(
     return { dispatchedLive: false, detail: 'Unable to decrypt hypervisor API token — cannot execute live VM action.' };
   }
 
-  const bracketedHost = formatHostForUrl(host.ip_address);
-  const port = Number(host.api_port || 8006);
+  const bracketedHost = formatUrlHost(host.ip_address);
+  const port = resolveHypervisorPort(host);
   const allowSelfSigned = Boolean(host.allow_self_signed ?? 0);
   const pinnedFp = host.tls_fingerprint_sha256 || null;
 
-  const hostRelay = resolveActiveRelayForScope({ tenantId: host.tenant_id, explicitRelayDeviceId: host.relay_device_id });
   const safety = await validateOutboundHostSafety(`https://${bracketedHost}:${port}`, {
     allowLoopback: false,
     allowPrivateLan: true
   });
-  if (!safety.safe && !hostRelay.online) {
+  if (!safety.safe) {
     throw new Error(safety.reason || 'Hypervisor target blocked by SSRF guard.');
   }
 
@@ -613,22 +828,7 @@ export async function dispatchLiveHypervisorVmAction(
 
   // 3. VMware vSphere Live Power Actions & SOAP CreateSnapshot_Task
   if (hostTypeLower.includes('vmware') || hostTypeLower.includes('vsphere') || hostTypeLower.includes('esxi')) {
-    const baseUrl = `https://${bracketedHost}:${Number(host.api_port || 443)}`;
-    let sessionToken = decryptedSecret;
-    if (host.api_username) {
-      const basic = Buffer.from(`${host.api_username}:${decryptedSecret}`, 'utf8').toString('base64');
-      const sesRes = await requestHypervisorJson(`${baseUrl}/api/session`, {
-        method: 'POST',
-        headers: { Authorization: `Basic ${basic}` },
-        allowSelfSigned,
-        pinnedFingerprintSha256: pinnedFp,
-        hostRow: host
-      });
-      if (sesRes.status >= 200 && sesRes.status < 300 && typeof sesRes.body === 'string') {
-        sessionToken = sesRes.body;
-      }
-    }
-
+    const baseUrl = `https://${bracketedHost}:${port}`;
     const moref = vmRow?.moref_id || (vmidStr.startsWith('vm-') ? vmidStr : `vm-${vmidStr}`);
     if (action === 'snapshot') {
       const snapName = `vitrine_${new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 12)}`;
@@ -645,39 +845,84 @@ export async function dispatchLiveHypervisorVmAction(
       if (soapLogin.status < 200 || soapLogin.status >= 300 || !soapLogin.setCookie) {
         throw new Error(`vSphere SOAP Login returned HTTP ${soapLogin.status}`);
       }
-      const cookieHeader = soapLogin.setCookie.split(';')[0];
-      const snapXml = `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:urn="urn:vim25"><soapenv:Body><urn:CreateSnapshot_Task><urn:_this type="VirtualMachine">${escXml(moref)}</urn:_this><urn:name>${escXml(snapName)}</urn:name><urn:description>Created by Vitrine RMM</urn:description><urn:memory>false</urn:memory><urn:quiesce>true</urn:quiesce></urn:CreateSnapshot_Task></soapenv:Body></soapenv:Envelope>`;
-      const snapSoap = await requestHypervisorJson(`${baseUrl}/sdk`, {
+      const soapCookieMatch = soapLogin.setCookie.match(/(?:^|[;,\s])(vmware_soap_session=[^;,\r\n]+)/i);
+      const cookieHeader = soapCookieMatch ? soapCookieMatch[1] : soapLogin.setCookie.split(';')[0].trim();
+      try {
+        const snapXml = `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:urn="urn:vim25"><soapenv:Body><urn:CreateSnapshot_Task><urn:_this type="VirtualMachine">${escXml(moref)}</urn:_this><urn:name>${escXml(snapName)}</urn:name><urn:description>Created by Vitrine RMM</urn:description><urn:memory>false</urn:memory><urn:quiesce>true</urn:quiesce></urn:CreateSnapshot_Task></soapenv:Body></soapenv:Envelope>`;
+        const snapSoap = await requestHypervisorJson(`${baseUrl}/sdk`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/xml; charset=utf-8', Cookie: cookieHeader, SOAPAction: '"urn:vim25/7.0"' },
+          body: snapXml,
+          allowSelfSigned,
+          pinnedFingerprintSha256: pinnedFp,
+          hostRow: host
+        });
+        if (snapSoap.status < 200 || snapSoap.status >= 300) {
+          throw new Error(`vSphere SOAP CreateSnapshot_Task returned HTTP ${snapSoap.status}`);
+        }
+        return {
+          dispatchedLive: true,
+          detail: `Dispatched vSphere SOAP CreateSnapshot_Task '${snapName}' for '${moref}'${snapSoap.viaRelayHostname ? ` via relay '${snapSoap.viaRelayHostname}'` : ''}.`
+        };
+      } finally {
+        const logoutXml = `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:urn="urn:vim25"><soapenv:Body><urn:Logout><urn:_this type="SessionManager">SessionManager</urn:_this></urn:Logout></soapenv:Body></soapenv:Envelope>`;
+        await requestHypervisorJson(`${baseUrl}/sdk`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/xml; charset=utf-8', Cookie: cookieHeader, SOAPAction: '"urn:vim25/7.0"' },
+          body: logoutXml,
+          allowSelfSigned,
+          pinnedFingerprintSha256: pinnedFp,
+          hostRow: host
+        }).catch(() => {});
+      }
+    }
+
+    let sessionToken = decryptedSecret;
+    let createdSessionToken: string | null = null;
+    if (host.api_username) {
+      const basic = Buffer.from(`${host.api_username}:${decryptedSecret}`, 'utf8').toString('base64');
+      const sesRes = await requestHypervisorJson(`${baseUrl}/api/session`, {
         method: 'POST',
-        headers: { 'Content-Type': 'text/xml; charset=utf-8', Cookie: cookieHeader, SOAPAction: '"urn:vim25/7.0"' },
-        body: snapXml,
+        headers: { Authorization: `Basic ${basic}` },
         allowSelfSigned,
         pinnedFingerprintSha256: pinnedFp,
         hostRow: host
       });
-      if (snapSoap.status < 200 || snapSoap.status >= 300) {
-        throw new Error(`vSphere SOAP CreateSnapshot_Task returned HTTP ${snapSoap.status}`);
+      if (sesRes.status === 401 || sesRes.status === 403) {
+        throw new Error(`vSphere REST authentication failed (HTTP ${sesRes.status})`);
       }
-      return {
-        dispatchedLive: true,
-        detail: `Dispatched vSphere SOAP CreateSnapshot_Task '${snapName}' for '${moref}'${snapSoap.viaRelayHostname ? ` via relay '${snapSoap.viaRelayHostname}'` : ''}.`
-      };
-    }
-    const powerOp = action === 'reboot' ? 'reset' : action;
-    const vsRes = await requestHypervisorJson(
-      `${baseUrl}/api/vcenter/vm/${encodeURIComponent(moref)}/power?action=${powerOp}`,
-      {
-        method: 'POST',
-        headers: { 'vmware-api-session-id': sessionToken },
-        allowSelfSigned,
-        pinnedFingerprintSha256: pinnedFp,
-        hostRow: host
+      if (sesRes.status >= 200 && sesRes.status < 300 && typeof sesRes.body === 'string') {
+        sessionToken = sesRes.body;
+        createdSessionToken = sesRes.body;
       }
-    );
-    if (vsRes.status < 200 || vsRes.status >= 300) {
-      throw new Error(`vSphere power API returned HTTP ${vsRes.status}`);
     }
-    return { dispatchedLive: true, detail: `Dispatched vSphere '${powerOp}' on VM '${moref}'${vsRes.viaRelayHostname ? ` via relay '${vsRes.viaRelayHostname}'` : ''}.` };
+    try {
+      const powerOp = action === 'reboot' ? 'reset' : action;
+      const vsRes = await requestHypervisorJson(
+        `${baseUrl}/api/vcenter/vm/${encodeURIComponent(moref)}/power?action=${powerOp}`,
+        {
+          method: 'POST',
+          headers: { 'vmware-api-session-id': sessionToken },
+          allowSelfSigned,
+          pinnedFingerprintSha256: pinnedFp,
+          hostRow: host
+        }
+      );
+      if (vsRes.status < 200 || vsRes.status >= 300) {
+        throw new Error(`vSphere power API returned HTTP ${vsRes.status}`);
+      }
+      return { dispatchedLive: true, detail: `Dispatched vSphere '${powerOp}' on VM '${moref}'${vsRes.viaRelayHostname ? ` via relay '${vsRes.viaRelayHostname}'` : ''}.` };
+    } finally {
+      if (createdSessionToken) {
+        await requestHypervisorJson(`${baseUrl}/api/session`, {
+          method: 'DELETE',
+          headers: { 'vmware-api-session-id': createdSessionToken },
+          allowSelfSigned,
+          pinnedFingerprintSha256: pinnedFp,
+          hostRow: host
+        }).catch(() => {});
+      }
+    }
   }
 
   return { dispatchedLive: false, detail: `Hypervisor platform '${host.host_type}' does not have an active control connector.` };

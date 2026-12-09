@@ -5,7 +5,7 @@ import zlib from 'zlib';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
-import { DATA_DIR_PATH } from '../../db/index.js';
+import { DATA_DIR_PATH, APP_VERSION } from '../../db/index.js';
 import { safeOutboundFetch } from '../vault/index.js';
 
 const execFileAsync = promisify(execFile);
@@ -104,12 +104,27 @@ function escapeXml(val: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function verifyPackageMetadataAndPayload(pkgInfoXml: string, payloadCpio: Buffer): void {
+  if (!pkgInfoXml.includes('<pkg-info ') || !pkgInfoXml.includes('<payload ')) {
+    throw new Error('Invalid macOS PackageInfo metadata');
+  }
+  // Verify CPIO ODC magic ('070707') and TRAILER!!! marker before wrapping in XAR
+  if (payloadCpio.length < 76 || payloadCpio.subarray(0, 6).toString('ascii') !== '070707') {
+    throw new Error('Invalid macOS Payload CPIO ODC archive header');
+  }
+  if (!payloadCpio.includes(Buffer.from('TRAILER!!!\0', 'ascii'))) {
+    throw new Error('Invalid macOS Payload CPIO archive missing TRAILER!!!');
+  }
+}
+
 export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
   const payloadEntries: CpioEntry[] = [{ name: '.', content: Buffer.alloc(0), mode: 0o755, isDir: true, ino: 1 }];
   let nextIno = 2;
+  const seenDirs = new Set<string>(['.']);
   for (const dir of spec.directories) {
     const clean = dir.relativePath.replace(/^\/+|\/+$/g, '');
-    if (!clean) continue;
+    if (!clean || seenDirs.has(clean)) continue;
+    seenDirs.add(clean);
     payloadEntries.push({
       name: clean,
       content: Buffer.alloc(0),
@@ -122,6 +137,7 @@ export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
   let totalBytes = 0;
   for (const file of spec.files) {
     const clean = file.relativePath.replace(/^\/+/, '');
+    if (!clean) continue;
     totalBytes += file.content.length;
     payloadEntries.push({
       name: clean,
@@ -135,23 +151,31 @@ export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
   const payloadCpio = buildCpioOdcArchive(payloadEntries);
   const payloadGzip = zlib.gzipSync(payloadCpio, { level: 9 });
 
-  const postinstallBuf = Buffer.from(spec.postinstallScript, 'utf8');
-  const scriptsCpio = buildCpioOdcArchive([
-    { name: '.', content: Buffer.alloc(0), mode: 0o755, isDir: true, ino: 1 },
-    { name: 'postinstall', content: postinstallBuf, mode: 0o755, isDir: false, ino: 2 }
-  ]);
-  const scriptsGzip = zlib.gzipSync(scriptsCpio, { level: 9 });
+  const hasPostinstall = Boolean(spec.postinstallScript && spec.postinstallScript.trim().length > 0);
+  const postinstallBuf = hasPostinstall ? Buffer.from(spec.postinstallScript, 'utf8') : Buffer.alloc(0);
+  const scriptsCpio = hasPostinstall
+    ? buildCpioOdcArchive([
+        { name: '.', content: Buffer.alloc(0), mode: 0o755, isDir: true, ino: 1 },
+        { name: 'postinstall', content: postinstallBuf, mode: 0o755, isDir: false, ino: 2 }
+      ])
+    : Buffer.alloc(0);
+  const scriptsGzip = hasPostinstall ? zlib.gzipSync(scriptsCpio, { level: 9 }) : Buffer.alloc(0);
 
+  // Note: Apple PackageKit installs component .pkg archives natively from clean PackageInfo + gzipped
+  // ODC CPIO Payload (+ optional Scripts) without requiring a synthetic Bom (which requires Apple's
+  // mkbom/BOMTree B-tree layout and causes BOMStorageOpen errors if truncated or malformed).
   const installKBytes = Math.max(4, Math.ceil(totalBytes / 1024));
-  const pkgInfoXml = [
+  const pkgInfoLines = [
+    '<?xml version="1.0" encoding="utf-8"?>',
     `<pkg-info format-version="2" identifier="${escapeXml(spec.identifier)}" version="${escapeXml(spec.version)}" install-location="${escapeXml(spec.installLocation)}" auth="root">`,
-    `  <payload installKBytes="${installKBytes}" numberOfFiles="${payloadEntries.length}"/>`,
-    '  <scripts>',
-    '    <postinstall file="./postinstall"/>',
-    '  </scripts>',
-    '</pkg-info>',
-    ''
-  ].join('\n');
+    `  <payload installKBytes="${installKBytes}" numberOfFiles="${payloadEntries.length}"/>`
+  ];
+  if (hasPostinstall) {
+    pkgInfoLines.push('  <scripts>', '    <postinstall file="./postinstall"/>', '  </scripts>');
+  }
+  pkgInfoLines.push('</pkg-info>', '');
+  const pkgInfoXml = pkgInfoLines.join('\n');
+  verifyPackageMetadataAndPayload(pkgInfoXml, payloadCpio);
   const pkgInfoBuf = Buffer.from(pkgInfoXml, 'utf8');
 
   // Heap starts with 20-byte SHA-1 checksum of the compressed TOC at offset 0
@@ -163,7 +187,9 @@ export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
   heapCursor += payloadGzip.length;
 
   const scriptsOffset = heapCursor;
-  heapCursor += scriptsGzip.length;
+  if (hasPostinstall) {
+    heapCursor += scriptsGzip.length;
+  }
 
   const nowIso = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
   const fileEntryXml = (
@@ -174,13 +200,14 @@ export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
     size: number,
     rawSha1: string,
     archSha1: string,
-    encodingMime: string
+    encodingMime: string,
+    modeStr = '0644'
   ) =>
     [
       `  <file id="${id}">`,
       '   <type>file</type>',
       `   <name>${escapeXml(name)}</name>`,
-      '   <mode>0644</mode>',
+      `   <mode>${modeStr}</mode>`,
       '   <uid>0</uid><gid>0</gid>',
       '   <user>root</user><group>wheel</group>',
       `   <ctime>${nowIso}</ctime><mtime>${nowIso}</mtime>`,
@@ -195,6 +222,16 @@ export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
       '  </file>'
     ].join('\n');
 
+  const tocEntries = [
+    fileEntryXml(1, 'PackageInfo', pkgInfoOffset, pkgInfoBuf.length, pkgInfoBuf.length, sha1Hex(pkgInfoBuf), sha1Hex(pkgInfoBuf), 'application/octet-stream'),
+    fileEntryXml(2, 'Payload', payloadOffset, payloadGzip.length, payloadGzip.length, sha1Hex(payloadGzip), sha1Hex(payloadGzip), 'application/octet-stream')
+  ];
+  if (hasPostinstall) {
+    tocEntries.push(
+      fileEntryXml(3, 'Scripts', scriptsOffset, scriptsGzip.length, scriptsGzip.length, sha1Hex(scriptsGzip), sha1Hex(scriptsGzip), 'application/octet-stream')
+    );
+  }
+
   const tocXml = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<xar>',
@@ -204,9 +241,7 @@ export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
     '   <size>20</size>',
     '  </checksum>',
     `  <creation-time>${nowIso}</creation-time>`,
-    fileEntryXml(1, 'PackageInfo', pkgInfoOffset, pkgInfoBuf.length, pkgInfoBuf.length, sha1Hex(pkgInfoBuf), sha1Hex(pkgInfoBuf), 'application/octet-stream'),
-    fileEntryXml(2, 'Payload', payloadOffset, payloadGzip.length, payloadCpio.length, sha1Hex(payloadCpio), sha1Hex(payloadGzip), 'application/x-gzip'),
-    fileEntryXml(3, 'Scripts', scriptsOffset, scriptsGzip.length, scriptsCpio.length, sha1Hex(scriptsCpio), sha1Hex(scriptsGzip), 'application/x-gzip'),
+    ...tocEntries,
     ' </toc>',
     '</xar>',
     ''
@@ -224,19 +259,77 @@ export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
   xarHeader.writeBigUInt64BE(BigInt(tocUncompressed.length), 16);
   xarHeader.writeUInt32BE(1, 24); // XAR_CKSUM_SHA1
 
-  return Buffer.concat([xarHeader, tocCompressed, tocSha1Raw, pkgInfoBuf, payloadGzip, scriptsGzip]);
+  const parts = [xarHeader, tocCompressed, tocSha1Raw, pkgInfoBuf, payloadGzip];
+  if (hasPostinstall) parts.push(scriptsGzip);
+  return Buffer.concat(parts);
 }
 
 let lastReleaseFetchAttemptMs = 0;
+let lastReleaseFetchVersion = '';
+
+const ALLOWED_MACOS_TAR_ENTRIES = new Set(['vitrine-agent-macos-universal', 'VitrineHelper']);
+
+export function parseMacosSha256Manifest(rawText: string, expectedTarName: string): string {
+  const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const escapedTarget = expectedTarName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const lineWithNameRe = new RegExp(`^([0-9a-fA-F]{64})\\s+\\*?\\.?/?(?:.*/)?${escapedTarget}$`);
+  for (const line of lines) {
+    const m = line.match(lineWithNameRe);
+    if (m) {
+      return m[1].toLowerCase();
+    }
+  }
+  if (lines.length === 1 && /^[0-9a-fA-F]{64}$/.test(lines[0])) {
+    return lines[0].toLowerCase();
+  }
+  return '';
+}
+
+export function validateMacosTarEntries(listingStdout: string): boolean {
+  const entries = listingStdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (entries.length === 0) return false;
+  for (const entry of entries) {
+    if (entry.startsWith('/') || entry.includes('\\') || entry.includes('\0') || entry.endsWith('/')) {
+      return false;
+    }
+    const clean = entry.startsWith('./') ? entry.slice(2) : entry;
+    const segments = clean.split('/');
+    if (segments.some((s) => !s || s === '.' || s === '..')) {
+      return false;
+    }
+    if (segments.length !== 1 || !ALLOWED_MACOS_TAR_ENTRIES.has(clean)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function validateMacosVerboseTarEntries(verboseStdout: string): boolean {
+  const lines = verboseStdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return false;
+  for (const line of lines) {
+    if (!line.startsWith('-') || line.includes(' -> ') || line.includes(' link to ')) {
+      return false;
+    }
+    const parts = line.split(/\s+/);
+    const rawName = parts[parts.length - 1] || '';
+    const clean = rawName.startsWith('./') ? rawName.slice(2) : rawName;
+    if (!clean || clean.includes('/') || clean.includes('\\') || clean.includes('\0') || !ALLOWED_MACOS_TAR_ENTRIES.has(clean)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export async function resolveCompiledMacosArtifacts(): Promise<{
   agentBuffer: Buffer | null;
   helperBuffer: Buffer | null;
 }> {
+  const cacheDir = path.join(DATA_DIR_PATH, 'macos-cache');
   const candidates = [
     path.resolve(__dirname, '../../../dist/posix-agents'),
-    path.resolve(__dirname, '../../../../posix-agent/prebuilt'),
-    path.join(DATA_DIR_PATH, 'macos-cache')
+    path.resolve(__dirname, '../../../posix-agent/prebuilt'),
+    cacheDir
   ];
 
   const readPair = (): { agentBuffer: Buffer | null; helperBuffer: Buffer | null } => {
@@ -244,6 +337,11 @@ export async function resolveCompiledMacosArtifacts(): Promise<{
     let helperBuffer: Buffer | null = null;
     for (const dir of candidates) {
       try {
+        if (dir === cacheDir) {
+          const verFile = path.join(cacheDir, 'version.txt');
+          const cachedVer = fs.existsSync(verFile) ? fs.readFileSync(verFile, 'utf8').trim() : '';
+          if (cachedVer !== APP_VERSION) continue;
+        }
         const ag = path.join(dir, 'vitrine-agent-macos-universal');
         if (!agentBuffer && fs.existsSync(ag) && fs.statSync(ag).size > 4096) {
           agentBuffer = fs.readFileSync(ag);
@@ -262,17 +360,18 @@ export async function resolveCompiledMacosArtifacts(): Promise<{
     return localFound;
   }
 
-  // Throttle network fetch attempts against GitHub Releases (at most once per 6h on miss)
-  if (Date.now() - lastReleaseFetchAttemptMs < 6 * 3600_000) {
+  // Throttle network fetch attempts against GitHub Releases (at most once per 6h per APP_VERSION on miss)
+  if (lastReleaseFetchVersion === APP_VERSION && Date.now() - lastReleaseFetchAttemptMs < 6 * 3600_000) {
     return localFound;
   }
   lastReleaseFetchAttemptMs = Date.now();
+  lastReleaseFetchVersion = APP_VERSION;
 
   try {
     const fetchWithRedirects = async (initialUrl: string, maxBytes: number): Promise<Buffer | null> => {
       let cur = initialUrl;
       for (let hop = 0; hop < 5; hop++) {
-        const res = await safeOutboundFetch(cur, { timeoutMs: 25_000, maxBytes, method: 'GET' });
+        const res = await safeOutboundFetch(cur, { timeoutMs: 25_000, maxBytes, method: 'GET', maxRedirects: 5 });
         if ([301, 302, 303, 307, 308].includes(res.status)) {
           const loc = res.headers.location;
           const nextUrl = Array.isArray(loc) ? loc[0] : loc;
@@ -288,18 +387,50 @@ export async function resolveCompiledMacosArtifacts(): Promise<{
       return null;
     };
 
+    const rawRepo = (process.env.VITRINE_GITHUB_REPO || 'TylerHats/Vitrine-RMM').trim().replace(/^\/+|\/+$/g, '');
+    const githubRepo = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(rawRepo) ? rawRepo : 'TylerHats/Vitrine-RMM';
     const tarUrl =
       process.env.VITRINE_MACOS_RELEASE_URL ||
-      'https://github.com/TylerHats/Vitrine-RMM/releases/latest/download/vitrine-macos-universal.tar.gz';
-    const shaUrl = process.env.VITRINE_MACOS_SHA256_URL || `${tarUrl}.sha256`;
+      `https://github.com/${githubRepo}/releases/latest/download/vitrine-macos-universal.tar.gz`;
 
-    const [tarBuf, shaBuf] = await Promise.all([
-      fetchWithRedirects(tarUrl, 25 * 1024 * 1024),
-      fetchWithRedirects(shaUrl, 4096)
-    ]);
-    if (!tarBuf || tarBuf.length < 4096 || !shaBuf) return localFound;
+    let tarFileName = 'vitrine-macos-universal.tar.gz';
+    try {
+      const base = path.posix.basename(new URL(tarUrl).pathname);
+      if (base) tarFileName = base;
+    } catch {}
 
-    const expectedSha = shaBuf.toString('utf8').trim().split(/\s+/)[0]?.toLowerCase() || '';
+    const pinnedSha = (process.env.VITRINE_MACOS_PINNED_SHA256 || '').trim().toLowerCase();
+    if (pinnedSha && !/^[0-9a-f]{64}$/.test(pinnedSha)) {
+      return localFound;
+    }
+
+    const shaUrlCandidates: string[] = [];
+    if (!pinnedSha) {
+      if (process.env.VITRINE_MACOS_SHA256_URL) {
+        shaUrlCandidates.push(process.env.VITRINE_MACOS_SHA256_URL);
+      } else {
+        shaUrlCandidates.push(`${tarUrl}.sha256`);
+        try {
+          shaUrlCandidates.push(new URL('vitrine-macos-universal.sha256', tarUrl).toString());
+        } catch {}
+      }
+    }
+
+    const tarBuf = await fetchWithRedirects(tarUrl, 25 * 1024 * 1024);
+    if (!tarBuf || tarBuf.length < 4096) return localFound;
+
+    let expectedSha = pinnedSha;
+    if (!expectedSha) {
+      for (const candidateUrl of shaUrlCandidates) {
+        const shaBuf = await fetchWithRedirects(candidateUrl, 8192);
+        if (!shaBuf) continue;
+        const parsed = parseMacosSha256Manifest(shaBuf.toString('utf8'), tarFileName);
+        if (parsed) {
+          expectedSha = parsed;
+          break;
+        }
+      }
+    }
     if (!/^[0-9a-f]{64}$/.test(expectedSha)) return localFound;
 
     const actualSha = crypto.createHash('sha256').update(tarBuf).digest('hex').toLowerCase();
@@ -307,12 +438,23 @@ export async function resolveCompiledMacosArtifacts(): Promise<{
       return localFound;
     }
 
-    const cacheDir = path.join(DATA_DIR_PATH, 'macos-cache');
     fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     const tmpTar = path.join(cacheDir, `vitrine-macos-${crypto.randomUUID()}.tar.gz`);
     try {
       fs.writeFileSync(tmpTar, tarBuf, { mode: 0o600 });
-      await execFileAsync('tar', ['-xzf', tmpTar, '-C', cacheDir]);
+      const { stdout: tarListing } = await execFileAsync('tar', ['-tzf', tmpTar]);
+      const { stdout: tarVerbose } = await execFileAsync('tar', ['-tvzf', tmpTar]);
+      if (!validateMacosTarEntries(tarListing) || !validateMacosVerboseTarEntries(tarVerbose)) {
+        return localFound;
+      }
+      await execFileAsync('tar', ['-xzf', tmpTar, '--no-same-owner', '--no-same-permissions', '-C', cacheDir]);
+      for (const binName of ALLOWED_MACOS_TAR_ENTRIES) {
+        const binPath = path.join(cacheDir, binName);
+        if (fs.existsSync(binPath)) {
+          fs.chmodSync(binPath, 0o755);
+        }
+      }
+      fs.writeFileSync(path.join(cacheDir, 'version.txt'), APP_VERSION, { mode: 0o644 });
     } finally {
       try {
         if (fs.existsSync(tmpTar)) fs.unlinkSync(tmpTar);

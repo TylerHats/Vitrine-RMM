@@ -4,6 +4,10 @@
 #include <cstdint>
 #include <new>
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
 extern "C" int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmdShow);
 
 typedef void (__cdecl* InitFn)(void);
@@ -57,7 +61,72 @@ void operator delete[](void* p) noexcept { if (p) HeapFree(GetProcessHeap(), 0, 
 void operator delete(void* p, std::size_t) noexcept { if (p) HeapFree(GetProcessHeap(), 0, p); }
 void operator delete[](void* p, std::size_t) noexcept { if (p) HeapFree(GetProcessHeap(), 0, p); }
 
+static void* allocAlignedHeap(std::size_t n, std::align_val_t al, bool exitOnFail) {
+  if (n == 0) n = 1;
+  std::size_t align = static_cast<std::size_t>(al);
+  if (align < sizeof(void*)) align = sizeof(void*);
+  if ((align & (align - 1)) != 0) {
+    std::size_t pow2 = sizeof(void*);
+    while (pow2 < align && pow2 <= (SIZE_MAX >> 1)) pow2 <<= 1;
+    align = pow2;
+  }
+  if (n > SIZE_MAX - align - sizeof(void*)) {
+    if (exitOnFail) ExitProcess(1);
+    return nullptr;
+  }
+  void* raw = HeapAlloc(GetProcessHeap(), 0, n + align - 1 + sizeof(void*));
+  if (!raw) {
+    if (exitOnFail) ExitProcess(1);
+    return nullptr;
+  }
+  uintptr_t base = reinterpret_cast<uintptr_t>(raw) + sizeof(void*);
+  uintptr_t aligned = (base + align - 1) & ~(static_cast<uintptr_t>(align) - 1);
+  reinterpret_cast<void**>(aligned)[-1] = raw;
+  return reinterpret_cast<void*>(aligned);
+}
+static void freeAlignedHeap(void* p) noexcept {
+  if (!p) return;
+  void* raw = reinterpret_cast<void**>(p)[-1];
+  HeapFree(GetProcessHeap(), 0, raw);
+}
+void* operator new(std::size_t n, std::align_val_t al) { return allocAlignedHeap(n, al, true); }
+void* operator new[](std::size_t n, std::align_val_t al) { return allocAlignedHeap(n, al, true); }
+void* operator new(std::size_t n, std::align_val_t al, const std::nothrow_t&) noexcept { return allocAlignedHeap(n, al, false); }
+void* operator new[](std::size_t n, std::align_val_t al, const std::nothrow_t&) noexcept { return allocAlignedHeap(n, al, false); }
+void operator delete(void* p, std::align_val_t) noexcept { freeAlignedHeap(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { freeAlignedHeap(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { freeAlignedHeap(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { freeAlignedHeap(p); }
+void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept { freeAlignedHeap(p); }
+void operator delete[](void* p, std::align_val_t, const std::nothrow_t&) noexcept { freeAlignedHeap(p); }
+
 extern "C" {
+uintptr_t __stack_chk_guard = static_cast<uintptr_t>(0x595e9fbd94fda766ULL);
+__attribute__((noreturn)) void __stack_chk_fail() {
+  TerminateProcess(GetCurrentProcess(), 0xC0000409u);
+  ExitProcess(0xC0000409u);
+}
+
+__attribute__((no_stack_protector)) static void initSecurityCookie() {
+  uintptr_t g = 0;
+  HMODULE hAdv = GetModuleHandleW(L"advapi32.dll");
+  if (!hAdv) hAdv = LoadLibraryExW(L"advapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (hAdv) {
+    typedef BOOLEAN (WINAPI *PFN_RtlGenRandom)(PVOID, ULONG);
+    auto fnRand = reinterpret_cast<PFN_RtlGenRandom>(reinterpret_cast<void*>(GetProcAddress(hAdv, "SystemFunction036")));
+    if (fnRand) {
+      fnRand(&g, static_cast<ULONG>(sizeof(g)));
+    }
+  }
+  LARGE_INTEGER qpc{};
+  QueryPerformanceCounter(&qpc);
+  g ^= static_cast<uintptr_t>(qpc.QuadPart);
+  g ^= static_cast<uintptr_t>(GetTickCount64());
+  g ^= static_cast<uintptr_t>(GetCurrentProcessId()) << 16;
+  g ^= reinterpret_cast<uintptr_t>(&qpc);
+  if (g == 0) g = static_cast<uintptr_t>(0x595e9fbd94fda766ULL);
+  __stack_chk_guard = g;
+}
 // Unreachable exception landing-pad stubs for -fno-exceptions builds against prebuilt libstdc++.a;
 // operator new and std::__throw_* call ExitProcess(1) so no C++ exception is ever thrown.
 void _Unwind_Resume(void*) { ExitProcess(1); }
@@ -108,7 +177,17 @@ void __cxa_guard_abort(long long* g) { InterlockedExchange(reinterpret_cast<vola
 void __cxa_pure_virtual() { ExitProcess(1); }
 int atexit(void (__cdecl*)(void)) { return 0; }
 
-void WINAPI wWinMainCRTStartup() {
+__attribute__((no_stack_protector)) void WINAPI wWinMainCRTStartup() {
+  HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+  if (hK32) {
+    typedef BOOL (WINAPI *PFN_SetDefaultDllDirectories)(DWORD);
+    auto fnSetDllDirs = reinterpret_cast<PFN_SetDefaultDllDirectories>(
+        reinterpret_cast<void*>(GetProcAddress(hK32, "SetDefaultDllDirectories")));
+    if (fnSetDllDirs) {
+      fnSetDllDirs(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+  }
+  initSecurityCookie();
   runGlobalConstructors();
   STARTUPINFOW si{};
   si.cb = sizeof(si);

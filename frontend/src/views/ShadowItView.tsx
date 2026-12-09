@@ -8,6 +8,19 @@ import {
   remediateShadowItItem
 } from '../services/api.js';
 import { canMutateFleet } from '../utils/permissions.js';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
+
+interface ShadowItDetection {
+  id: string;
+  risk_level: string;
+  app_name: string;
+  detected_path?: string;
+  category?: string;
+  hostname?: string;
+  device_id: string;
+  tenant_name?: string;
+  status: string;
+}
 
 interface ShadowItViewProps {
   selectedTenantId?: string;
@@ -16,26 +29,42 @@ interface ShadowItViewProps {
 
 export const ShadowItView: React.FC<ShadowItViewProps> = ({ selectedTenantId = 'all', currentUser }) => {
   const canMutate = canMutateFleet(currentUser);
-  const [detections, setDetections] = useState<any[]>([]);
+  const [detections, setDetections] = useState<ShadowItDetection[]>([]);
   const [scanning, setScanning] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [noticeIsError, setNoticeIsError] = useState(false);
+  const [uninstallConfirmTarget, setUninstallConfirmTarget] = useState<ShadowItDetection | null>(null);
 
-  const load = useCallback(() => {
-    fetchShadowItDetections(selectedTenantId).then(setDetections).catch(() => {});
+  const load = useCallback(async () => {
+    try {
+      const rows = await fetchShadowItDetections(selectedTenantId);
+      setDetections(rows as unknown as ShadowItDetection[]);
+    } catch (err: unknown) {
+      setNoticeIsError(true);
+      setNotice(`Failed to load detections: ${err instanceof Error ? err.message : 'Request failed'}`);
+    }
   }, [selectedTenantId]);
 
   useEffect(() => {
-    load();
+    const timer = setTimeout(() => {
+      void load();
+    }, 0);
+    return () => clearTimeout(timer);
   }, [load]);
 
   const handleScan = async () => {
     setScanning(true);
     setNotice(null);
+    setNoticeIsError(false);
     try {
       const res = await scanShadowIt(selectedTenantId);
-      setDetections(res.detections || []);
+      setDetections((res.detections || []) as unknown as ShadowItDetection[]);
+      setNoticeIsError(false);
       setNotice(`Scanned ${res.scannedDevices} active endpoint(s) — flagged ${res.flaggedCount} new unapproved tool(s).`);
+    } catch (err: unknown) {
+      setNoticeIsError(true);
+      setNotice(`Shadow IT scan failed: ${err instanceof Error ? err.message : 'Request failed'}`);
     } finally {
       setScanning(false);
     }
@@ -60,8 +89,18 @@ export const ShadowItView: React.FC<ShadowItViewProps> = ({ selectedTenantId = '
       </div>
 
       {notice && (
-        <div className="glass-card" style={{ padding: '0.75rem 1.15rem', borderColor: 'rgba(56, 189, 248, 0.35)', color: '#38bdf8', fontSize: '0.84rem' }}>
-          ✓ {notice}
+        <div
+          className="glass-card"
+          style={{
+            padding: '0.75rem 1.15rem',
+            background: noticeIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(56, 189, 248, 0.1)',
+            borderColor: noticeIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(56, 189, 248, 0.35)',
+            color: noticeIsError ? 'var(--accent-danger)' : 'var(--primary)',
+            fontSize: '0.84rem'
+          }}
+        >
+          {noticeIsError ? '⚠ ' : '✓ '}
+          {notice}
         </div>
       )}
 
@@ -111,13 +150,18 @@ export const ShadowItView: React.FC<ShadowItViewProps> = ({ selectedTenantId = '
                           <button
                             type="button"
                             className="btn-glass"
-                            style={{ fontSize: '0.7rem', padding: '0.2rem 0.5rem', color: '#34d399' }}
+                            style={{ fontSize: '0.7rem', padding: '0.2rem 0.5rem', color: 'var(--accent-success)' }}
                             disabled={busyId === d.id}
                             onClick={async () => {
                               setBusyId(d.id);
+                              setNotice(null);
+                              setNoticeIsError(false);
                               try {
                                 await updateShadowItStatus(d.id, 'approved');
-                                load();
+                                await load();
+                              } catch (err: unknown) {
+                                setNoticeIsError(true);
+                                setNotice(`Failed to approve tool: ${err instanceof Error ? err.message : 'Request failed'}`);
                               } finally {
                                 setBusyId(null);
                               }
@@ -134,9 +178,14 @@ export const ShadowItView: React.FC<ShadowItViewProps> = ({ selectedTenantId = '
                             disabled={busyId === d.id}
                             onClick={async () => {
                               setBusyId(d.id);
+                              setNotice(null);
+                              setNoticeIsError(false);
                               try {
                                 await updateShadowItStatus(d.id, 'acknowledged');
-                                load();
+                                await load();
+                              } catch (err: unknown) {
+                                setNoticeIsError(true);
+                                setNotice(`Failed to acknowledge detection: ${err instanceof Error ? err.message : 'Request failed'}`);
                               } finally {
                                 setBusyId(null);
                               }
@@ -151,20 +200,7 @@ export const ShadowItView: React.FC<ShadowItViewProps> = ({ selectedTenantId = '
                             className="btn-glass btn-danger"
                             style={{ fontSize: '0.7rem', padding: '0.2rem 0.5rem' }}
                             disabled={busyId === d.id}
-                            onClick={async () => {
-                              setBusyId(d.id);
-                              try {
-                                const res = await remediateShadowItItem(d.id);
-                                setNotice(
-                                  res.success
-                                    ? `Dispatched silent uninstall for "${d.app_name}" on ${d.hostname || d.device_id}.`
-                                    : `Uninstall issue: ${res.error || res.output || 'Failed'}`
-                                );
-                                load();
-                              } finally {
-                                setBusyId(null);
-                              }
-                            }}
+                            onClick={() => setUninstallConfirmTarget(d)}
                           >
                             <Trash2 size={12} /> Uninstall
                           </button>
@@ -186,6 +222,40 @@ export const ShadowItView: React.FC<ShadowItViewProps> = ({ selectedTenantId = '
           </table>
         </div>
       </div>
+
+      <ConfirmActionModal
+        isOpen={Boolean(uninstallConfirmTarget)}
+        onClose={() => {
+          if (!busyId) setUninstallConfirmTarget(null);
+        }}
+        onConfirm={async () => {
+          if (!uninstallConfirmTarget || busyId) return;
+          const target = uninstallConfirmTarget;
+          setBusyId(target.id);
+          try {
+            const res = await remediateShadowItItem(target.id);
+            const ok = res.success !== false;
+            setNoticeIsError(!ok);
+            setNotice(
+              ok
+                ? `Dispatched silent uninstall for "${target.app_name}" on ${target.hostname || target.device_id}.`
+                : `Uninstall issue: ${res.error || res.output || 'Failed'}`
+            );
+            await load();
+          } catch (err: unknown) {
+            setNoticeIsError(true);
+            setNotice(`Uninstall issue: ${err instanceof Error ? err.message : 'Failed'}`);
+          } finally {
+            setBusyId(null);
+            setUninstallConfirmTarget(null);
+          }
+        }}
+        title="Confirm Silent Software Uninstall"
+        description={`Dispatch a silent uninstall command for "${uninstallConfirmTarget?.app_name || ''}" on endpoint "${uninstallConfirmTarget?.hostname || uninstallConfirmTarget?.device_id || ''}"?`}
+        confirmLabel="Uninstall Now"
+        variant="danger"
+        loading={Boolean(uninstallConfirmTarget && busyId === uninstallConfirmTarget.id)}
+      />
     </div>
   );
 };

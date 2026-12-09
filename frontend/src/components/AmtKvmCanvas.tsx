@@ -88,13 +88,12 @@ function mapDomKeyToX11Keysym(key: string): number {
 /**
  * Interactive Intel AMT Hardware KVMR (RFB 3.8/4.0) HTML5 canvas client over `/ws/amt-kvm/:deviceId`.
  */
-export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }) => {
+const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({ deviceId, hostname, onRetry }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const fbDimRef = useRef<{ w: number; h: number }>({ w: 800, h: 600 });
   const btnMaskRef = useRef<number>(0);
 
-  const [retrySeq, setRetrySeq] = useState(0);
   const [status, setStatus] = useState<{
     state: string;
     transport: string;
@@ -155,23 +154,14 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
     let ws: WebSocket | null = null;
     btnMaskRef.current = 0;
 
-    setStatus({
-      state: 'connecting',
-      transport: 'CIRA / TCP',
-      detail: `Connecting Intel AMT KVMR tunnel to ${hostname}...`,
-      w: 800,
-      h: 600,
-      frames: 0,
-      rxBytes: 0,
-      hasFramebuffer: false
-    });
-
     (async () => {
       let query = '';
       try {
         const tk = await fetchWsTicket();
         if (tk?.ticket) query = `?ticket=${encodeURIComponent(tk.ticket)}`;
-      } catch {}
+      } catch {
+        // Proceed without ticket if ticket endpoint fails; server will enforce auth
+      }
       if (cancelled) return;
 
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -461,9 +451,28 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
               const r = curRect;
               if (r.enc === -223) {
                 // DesktopSize pseudo-encoding
+                if (r.w <= 0 || r.h <= 0 || r.w > 8192 || r.h > 8192) {
+                  setStatus((p) => ({
+                    ...p,
+                    state: 'error',
+                    hasFramebuffer: false,
+                    detail: `Invalid RFB desktop size (${r.w}x${r.h}).`
+                  }));
+                  ws?.close();
+                  return;
+                }
                 ensureBacking(r.w, r.h);
                 curRect = null;
                 rectsRemaining--;
+              } else if (r.w <= 0 || r.h <= 0 || r.x + r.w > fbW || r.y + r.h > fbH) {
+                setStatus((p) => ({
+                  ...p,
+                  state: 'error',
+                  hasFramebuffer: false,
+                  detail: `Out-of-bounds RFB rectangle (${r.x},${r.y} ${r.w}x${r.h} for ${fbW}x${fbH}).`
+                }));
+                ws?.close();
+                return;
               } else if (r.enc === 0) {
                 // Raw 32-bit pixels (BGRX byte order matching our SetPixelFormat)
                 const byteNeed = r.w * r.h * 4;
@@ -605,9 +614,15 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
                 curRect = null;
                 rectsRemaining--;
               } else {
-                // Unknown encoding; bail cleanly
-                curRect = null;
-                rectsRemaining--;
+                // Disconnect on unknown encoding to prevent RFB byte stream desynchronization
+                setStatus((p) => ({
+                  ...p,
+                  state: 'error',
+                  hasFramebuffer: false,
+                  detail: `Unsupported RFB encoding (${r.enc}) — disconnected to prevent stream desync.`
+                }));
+                ws?.close();
+                return;
               }
 
               if (rectsRemaining <= 0) {
@@ -632,7 +647,9 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
                 detail: String(msg.detail || prev.detail)
               }));
             }
-          } catch {}
+          } catch {
+            // Ignore malformed JSON control frames
+          }
         } else if (ev.data instanceof ArrayBuffer) {
           const chunk = new Uint8Array(ev.data);
           rxBuf = concatU8(rxBuf, chunk);
@@ -645,7 +662,22 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
           setStatus((prev) => ({
             ...prev,
             state: 'unavailable',
+            hasFramebuffer: false,
             detail: prev.detail || 'Unable to connect to Intel vPro Hardware KVM.'
+          }));
+        }
+      };
+
+      ws.onclose = (ev) => {
+        if (!cancelled) {
+          setStatus((prev) => ({
+            ...prev,
+            state: prev.state === 'error' ? 'error' : 'disconnected',
+            hasFramebuffer: false,
+            detail:
+              prev.state === 'error'
+                ? prev.detail
+                : ev.reason || 'Intel AMT KVMR connection closed.'
           }));
         }
       };
@@ -655,9 +687,11 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
       cancelled = true;
       try {
         ws?.close();
-      } catch {}
+      } catch {
+        // Ignore WebSocket close errors on unmount
+      }
     };
-  }, [deviceId, hostname, retrySeq]);
+  }, [deviceId, hostname]);
 
   const toCanvasPoint = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -697,7 +731,7 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
           <button type="button" className="btn-glass" style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }} onClick={handleSendCtrlAltDel}>
             <ShieldAlert size={12} /> Ctrl+Alt+Del
           </button>
-          <button type="button" className="btn-glass btn-primary" style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }} onClick={() => setRetrySeq((s) => s + 1)}>
+          <button type="button" className="btn-glass btn-primary" style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }} onClick={onRetry}>
             <RefreshCw size={12} /> Reconnect
           </button>
         </div>
@@ -757,11 +791,11 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
         {!status.hasFramebuffer && (
           <div className="glass-card" style={{ maxWidth: '580px', width: '100%', padding: '1.65rem', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-              <Cpu size={24} color={status.state === 'error' || status.state === 'unavailable' ? '#f87171' : '#38bdf8'} />
+              <Cpu size={24} style={{ color: status.state === 'error' || status.state === 'unavailable' ? 'var(--accent-danger)' : 'var(--primary)' }} />
               <div>
                 <h3 style={{ margin: 0, fontSize: '1.05rem' }}>Intel vPro Hardware KVM — {hostname}</h3>
                 <div style={{ fontSize: '0.77rem', color: 'var(--text-dim)', marginTop: '0.15rem' }}>
-                  Connection: <strong>{status.transport}</strong> • Status: <strong>{status.state === 'connecting' ? 'Connecting' : status.state === 'error' || status.state === 'unavailable' ? 'Unavailable' : status.state}</strong>
+                  Connection: <strong>{status.transport}</strong> • Status: <strong>{status.state === 'connecting' ? 'Connecting' : status.state === 'disconnected' ? 'Disconnected' : status.state === 'error' || status.state === 'unavailable' ? 'Unavailable' : status.state}</strong>
                 </div>
               </div>
             </div>
@@ -769,7 +803,7 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
               {status.detail}
             </div>
             <div>
-              <button type="button" className="btn-glass btn-primary" onClick={() => setRetrySeq((s) => s + 1)}>
+              <button type="button" className="btn-glass btn-primary" onClick={onRetry}>
                 <RefreshCw size={14} /> Retry Connection
               </button>
             </div>
@@ -777,5 +811,17 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }
         )}
       </div>
     </div>
+  );
+};
+
+export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }) => {
+  const [retrySeq, setRetrySeq] = useState(0);
+  return (
+    <AmtKvmSession
+      key={`${deviceId}:${retrySeq}`}
+      deviceId={deviceId}
+      hostname={hostname}
+      onRetry={() => setRetrySeq((s) => s + 1)}
+    />
   );
 };

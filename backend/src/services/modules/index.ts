@@ -145,9 +145,10 @@ export function setEnabledModules(patch: Partial<Record<string, unknown>>): Enab
   return next;
 }
 
-export function isGlobalAdminUser(user?: { role?: string; base_tier?: string } | null): boolean {
-  const role = String(user?.role || '').toLowerCase();
-  const baseTier = String(user?.base_tier || '').toLowerCase();
+export function isGlobalAdminUser(user?: { role?: string; base_tier?: string; is_api_key?: boolean } | null): boolean {
+  if (!user || user.is_api_key) return false;
+  const role = String(user.role || '').toLowerCase();
+  const baseTier = String(user.base_tier || '').toLowerCase();
   return (
     role === 'msp_super_admin' ||
     role === 'super_admin' ||

@@ -1,0 +1,138 @@
+name: Docker Multi-Arch Release
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag override (e.g., v3.2.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOCKER_IMAGE: tylerhats/vitrine-rmm
+
+jobs:
+  build-scan-push:
+    name: Build, Trivy Scan & Push Multi-Arch Image
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve build commit & release tag
+        id: vars
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          COMMIT_SHORT="${GITHUB_SHA_VAL:0:12}"
+          TAG_RESOLVED="${INPUT_TAG:-${RELEASE_TAG:-}}"
+          if [ -z "$TAG_RESOLVED" ]; then
+            if [[ "$REF_NAME" == v* ]]; then
+              TAG_RESOLVED="$REF_NAME"
+            else
+              PKG_VER="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' package.json | head -n 1 || true)"
+              TAG_RESOLVED="${PKG_VER:+v$PKG_VER}"
+              TAG_RESOLVED="${TAG_RESOLVED:-$REF_NAME}"
+            fi
+          fi
+          echo "commit=${COMMIT_SHORT}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_RESOLVED}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local linux/amd64 image for vulnerability scan
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: vitrine-rmm:trivy-scan
+          build-args: |
+            VITRINE_GIT_COMMIT=${{ steps.vars.outputs.commit }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run Trivy vulnerability scan on built image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: 'vitrine-rmm:trivy-scan'
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Generate Docker metadata & tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.DOCKER_IMAGE }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.vars.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.vars.outputs.tag }}
+            type=raw,value=latest,enable=${{ !contains(steps.vars.outputs.tag, '-') }}
+
+      - name: Check Docker Hub credentials availability
+        id: creds
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_PASS: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "$DH_USER" ] && [ -n "$DH_PASS" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets not set in GitHub Actions; skipping CI registry push (build and Trivy scan completed)."
+          fi
+
+      - name: Log in to Docker Hub
+        if: steps.creds.outputs.available == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push multi-arch OCI image (linux/amd64, linux/arm64)
+        if: steps.creds.outputs.available == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VITRINE_GIT_COMMIT=${{ steps.vars.outputs.commit }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Sync DOCKER_README.md to Docker Hub Overview
+        if: steps.creds.outputs.available == 'true'
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ env.DOCKER_IMAGE }}
+          readme-filepath: ./DOCKER_README.md
+          short-description: "Self-hosted glassmorphic RMM with native WSS Remote Control, Ghost Sessions & zero MeshCentral."

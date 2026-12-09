@@ -1,0 +1,539 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Globe, Mail, Send, ShieldCheck, Webhook } from 'lucide-react';
+import { fetchItflowStatus, sendHealthDigestNow, testOidcDiscovery, testSmtp } from '../../services/api.js';
+import { ItflowSetupWizardModal } from '../../components/ItflowSetupWizardModal.js';
+import { getErrorMessage, isErrorMessage } from './helpers.js';
+import { SectionHeader } from './SectionHeader.js';
+import type { IntegrationsSmtpWarrantyTabProps } from './types.js';
+
+export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabProps> = ({
+  formData,
+  dirtyFields,
+  updateFormField,
+  onItflowSetupCompleted
+}) => {
+  const [showItflowWizard, setShowItflowWizard] = useState(false);
+  const [itflowSummary, setItflowSummary] = useState<{
+    enabled: boolean;
+    setupCompleted: boolean;
+    mappedCount: number;
+    totalClients: number;
+    lastSyncAt: string | null;
+  } | null>(null);
+  const [testingOidc, setTestingOidc] = useState(false);
+  const [oidcTestResult, setOidcTestResult] = useState<string | null>(null);
+  const [smtpTestResult, setSmtpTestResult] = useState<string | null>(null);
+  const [smtpTestSuccess, setSmtpTestSuccess] = useState(true);
+  const [testingSmtp, setTestingSmtp] = useState(false);
+  const [sendingDigest, setSendingDigest] = useState(false);
+  const [smtpPortDraft, setSmtpPortDraft] = useState<string | null>(null);
+
+  const refreshItflowSummary = useCallback(async () => {
+    try {
+      const status = await fetchItflowStatus();
+      const mappings = Array.isArray(status.mappings) ? status.mappings : [];
+      const mappedCount = mappings.filter((m) => Boolean(m.itflow_client_id)).length;
+      setItflowSummary({
+        enabled: Boolean(status.enabled),
+        setupCompleted: Boolean(status.setupCompleted),
+        mappedCount,
+        totalClients: mappings.length,
+        lastSyncAt: status.lastAssetSyncAt || null
+      });
+    } catch {
+      // ITFlow status summary is optional; ignore when unconfigured/offline
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void refreshItflowSummary();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [refreshItflowSummary]);
+
+  const handleItflowWizardCompleted = async () => {
+    await refreshItflowSummary();
+    if (onItflowSetupCompleted) {
+      await onItflowSetupCompleted();
+    }
+  };
+
+  const handleTestOidc = async () => {
+    setTestingOidc(true);
+    setOidcTestResult(null);
+    try {
+      const res = await testOidcDiscovery({
+        issuerUrl: formData.oidc_issuer_url,
+        clientId: formData.oidc_client_id
+      });
+      setOidcTestResult(
+        res.success
+          ? `✓ OIDC Discovery verified (${res.issuer}) — Authorization & Token endpoints active.`
+          : `OIDC Discovery failed: ${res.error || 'Verify Issuer URL and network connectivity.'}`
+      );
+    } catch (err: unknown) {
+      setOidcTestResult(`OIDC Discovery failed: ${getErrorMessage(err)}`);
+    } finally {
+      setTestingOidc(false);
+    }
+  };
+
+  const handleTestSmtp = async () => {
+    setTestingSmtp(true);
+    setSmtpTestResult(null);
+    try {
+      const res = await testSmtp({
+        host: formData.smtp_host,
+        port: Number(formData.smtp_port) || 587,
+        user: formData.smtp_user,
+        pass: formData.smtp_pass,
+        from: formData.smtp_from,
+        tls: Boolean(formData.smtp_tls)
+      });
+      setSmtpTestSuccess(Boolean(res.success));
+      setSmtpTestResult(res.message || (res.success ? 'SMTP test succeeded.' : 'Failed to test SMTP relay.'));
+    } catch (err: unknown) {
+      setSmtpTestSuccess(false);
+      setSmtpTestResult(`Failed to test SMTP relay: ${getErrorMessage(err, 'Connection error')}`);
+    } finally {
+      setTestingSmtp(false);
+    }
+  };
+
+  const handleSendDigestNow = async () => {
+    setSendingDigest(true);
+    setSmtpTestResult(null);
+    try {
+      const res = await sendHealthDigestNow();
+      setSmtpTestSuccess(Boolean(res.success));
+      setSmtpTestResult(
+        res.success
+          ? `Health Digest sent to ${res.recipients ?? 1} recipient(s).`
+          : res.error || 'Failed to send health digest.'
+      );
+    } catch (err: unknown) {
+      setSmtpTestSuccess(false);
+      setSmtpTestResult(`Failed to send health digest: ${getErrorMessage(err)}`);
+    } finally {
+      setSendingDigest(false);
+    }
+  };
+
+  return (
+    <>
+      <SectionHeader
+        title="7. Single Sign-On, PSA & Integrations"
+        subtitle="Configure Single Sign-On, external PSA ticket bridges, OEM warranty lookups, and outbound email."
+        accentColor="var(--accent-warning)"
+      />
+
+      {/* PSA Webhook & OIDC Identity Provider Integration Card */}
+      <div className="glass-card">
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.65rem', marginBottom: '1.15rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+            <Webhook size={20} color="var(--primary)" />
+            <div>
+              <h3 style={{ fontSize: '1.1rem', fontWeight: 600, margin: 0 }}>PSA Ticket Integration &amp; Single Sign-On</h3>
+              <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                Configure external ticketing dispatch (ITFlow, HaloPSA, Autotask) and OpenID Connect SSO
+              </span>
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+            {itflowSummary && (
+              <span
+                className={`status-pill ${itflowSummary.setupCompleted && itflowSummary.enabled ? 'status-online' : 'status-offline'}`}
+                style={{ fontSize: '0.7rem' }}
+                title={itflowSummary.lastSyncAt ? `Last asset sync: ${itflowSummary.lastSyncAt}` : undefined}
+              >
+                {itflowSummary.setupCompleted
+                  ? `ITFlow Connected · ${itflowSummary.mappedCount}/${itflowSummary.totalClients} Clients Mapped`
+                  : 'ITFlow Setup Incomplete'}
+              </span>
+            )}
+            <button
+              type="button"
+              className="btn-glass btn-primary"
+              style={{ fontSize: '0.78rem', padding: '0.4rem 0.85rem' }}
+              onClick={() => setShowItflowWizard(true)}
+            >
+              Launch Guided ITFlow Setup Wizard
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr 1fr', gap: '1.25rem', marginBottom: '0.75rem' }}>
+          <div className="form-group">
+            <label className="form-label">PSA / ITFlow Base URL</label>
+            <input
+              type="text"
+              className="glass-input"
+              placeholder="https://psa.msp-domain.com/api/v1"
+              value={formData.itflow_url ?? ''}
+              onChange={(e) => updateFormField('itflow_url', e.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">PSA Outbound API Key</label>
+            <input
+              type="password"
+              className="glass-input"
+              placeholder="••••••••••••••••"
+              value={formData.itflow_api_key ?? ''}
+              onChange={(e) => updateFormField('itflow_api_key', e.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">Inbound PSA Webhook Signing Secret</label>
+            <input
+              type="password"
+              className="glass-input"
+              placeholder="••••••••••••••••"
+              value={formData.psa_webhook_secret ?? ''}
+              onChange={(e) => updateFormField('psa_webhook_secret', e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div style={{ marginBottom: '1rem' }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+            <input
+              type="checkbox"
+              checked={Boolean(formData.itflow_allow_self_signed)}
+              onChange={(e) => updateFormField('itflow_allow_self_signed', e.target.checked ? 1 : 0)}
+            />
+            <span>Allow self-signed TLS certificates for internal ITFlow servers</span>
+          </label>
+        </div>
+
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.84rem', fontWeight: 600 }}>
+            <input
+              type="checkbox"
+              checked={Boolean(formData.oidc_enabled)}
+              onChange={(e) => updateFormField('oidc_enabled', e.target.checked ? 1 : 0)}
+            />
+            <span>Enable Single Sign-On (OpenID Connect) on Sign-In Screen</span>
+          </label>
+          <button
+            type="button"
+            className="btn-glass"
+            style={{ fontSize: '0.76rem', padding: '0.32rem 0.75rem' }}
+            disabled={testingOidc || !formData.oidc_issuer_url}
+            onClick={handleTestOidc}
+          >
+            <Globe size={13} /> {testingOidc ? 'Testing Discovery...' : 'Test OIDC Discovery'}
+          </button>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr 1fr', gap: '1.25rem' }}>
+          <div className="form-group">
+            <label className="form-label">OIDC Issuer URL (Authentik / Entra ID)</label>
+            <input
+              type="text"
+              className="glass-input"
+              placeholder="https://auth.msp-domain.com/application/o/vitrine/"
+              value={formData.oidc_issuer_url ?? ''}
+              onChange={(e) => updateFormField('oidc_issuer_url', e.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">OIDC Client ID</label>
+            <input
+              type="text"
+              className="glass-input"
+              value={formData.oidc_client_id ?? ''}
+              onChange={(e) => updateFormField('oidc_client_id', e.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">OIDC Client Secret</label>
+            <input
+              type="password"
+              className="glass-input"
+              placeholder="••••••••••••••••"
+              value={formData.oidc_client_secret ?? ''}
+              onChange={(e) => updateFormField('oidc_client_secret', e.target.value)}
+            />
+          </div>
+        </div>
+
+        {oidcTestResult && (
+          <div
+            style={{
+              marginTop: '0.85rem',
+              padding: '0.7rem 0.95rem',
+              borderRadius: '8px',
+              background: isErrorMessage(oidcTestResult) ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
+              border: `1px solid ${isErrorMessage(oidcTestResult) ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
+              fontSize: '0.78rem',
+              color: isErrorMessage(oidcTestResult) ? 'var(--accent-danger)' : 'var(--accent-success)'
+            }}
+          >
+            {oidcTestResult}
+          </div>
+        )}
+      </div>
+
+      {/* OEM Warranty Lookup API Keys Card */}
+      <div className="glass-card" id="oem-warranty-api-card">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.65rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+            <ShieldCheck size={20} color="var(--accent-success)" />
+            <div>
+              <h3 style={{ fontSize: '1.1rem', fontWeight: 600, margin: 0 }}>OEM Hardware Warranty Lookup APIs</h3>
+              <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                Configure vendor API credentials for automated hardware warranty verification. Unconfigured vendors preserve manual entries or report Unknown status.
+              </span>
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+            <span className={`status-pill ${formData.warranty_dell_configured ? 'status-online' : 'status-offline'}`} style={{ fontSize: '0.7rem' }}>
+              Dell: {formData.warranty_dell_configured ? 'Configured' : 'Not Configured'}
+            </span>
+            <span className={`status-pill ${formData.warranty_lenovo_configured ? 'status-online' : 'status-offline'}`} style={{ fontSize: '0.7rem' }}>
+              Lenovo: {formData.warranty_lenovo_configured ? 'Configured' : 'Not Configured'}
+            </span>
+            <span className={`status-pill ${formData.warranty_hp_configured ? 'status-online' : 'status-offline'}`} style={{ fontSize: '0.7rem' }}>
+              HP: {formData.warranty_hp_configured ? 'Configured' : 'Not Configured'}
+            </span>
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem' }}>
+          <div className="form-group">
+            <label className="form-label">Dell TechDirect Client ID</label>
+            <input
+              type="text"
+              className="glass-input"
+              placeholder="Dell TechDirect Client ID"
+              value={formData.warranty_dell_client_id ?? ''}
+              onChange={(e) => updateFormField('warranty_dell_client_id', e.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">Dell TechDirect Client Secret</label>
+            <input
+              type="password"
+              className="glass-input"
+              placeholder={formData.warranty_dell_configured ? '•••••••• (Configured)' : 'Enter Client Secret'}
+              value={formData.warranty_dell_client_secret ?? ''}
+              onChange={(e) => updateFormField('warranty_dell_client_secret', e.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">Lenovo Support API Key</label>
+            <input
+              type="password"
+              className="glass-input"
+              placeholder={formData.warranty_lenovo_configured ? '•••••••• (Configured)' : 'Enter Lenovo API Key'}
+              value={formData.warranty_lenovo_api_key ?? ''}
+              onChange={(e) => updateFormField('warranty_lenovo_api_key', e.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">HP Warranty API Key</label>
+            <input
+              type="password"
+              className="glass-input"
+              placeholder={formData.warranty_hp_configured ? '•••••••• (Configured)' : 'Enter HP API Key'}
+              value={formData.warranty_hp_api_key ?? ''}
+              onChange={(e) => updateFormField('warranty_hp_api_key', e.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">HP Warranty API Secret</label>
+            <input
+              type="password"
+              className="glass-input"
+              placeholder={formData.warranty_hp_configured ? '•••••••• (Configured)' : 'Enter HP API Secret'}
+              value={formData.warranty_hp_api_secret ?? ''}
+              onChange={(e) => updateFormField('warranty_hp_api_secret', e.target.value)}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Outbound SMTP Notifications Card */}
+      <div className="glass-card">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+            <Mail size={20} color="var(--primary)" />
+            <h3 style={{ fontSize: '1.1rem', fontWeight: 600 }}>Outbound SMTP &amp; Alert Routing</h3>
+          </div>
+          <button type="button" className="btn-glass" onClick={handleTestSmtp} disabled={testingSmtp}>
+            <Send size={14} /> {testingSmtp ? 'Testing SMTP...' : 'Send Test Dispatch'}
+          </button>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1.5fr 0.7fr 1.2fr', gap: '1.25rem' }}>
+          <div className="form-group">
+            <label className="form-label">SMTP Host</label>
+            <input
+              type="text"
+              className="glass-input"
+              placeholder="smtp.office365.com"
+              value={formData.smtp_host ?? ''}
+              onChange={(e) => updateFormField('smtp_host', e.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">Port</label>
+            <input
+              type="number"
+              min={1}
+              max={65535}
+              className="glass-input"
+              placeholder="587"
+              value={
+                dirtyFields.has('smtp_port') && smtpPortDraft !== null
+                  ? smtpPortDraft
+                  : String(formData.smtp_port ?? 587)
+              }
+              onChange={(e) => {
+                const raw = e.target.value;
+                setSmtpPortDraft(raw);
+                const trimmed = raw.trim();
+                if (trimmed === '') {
+                  updateFormField('smtp_port', 0);
+                } else {
+                  const parsed = parseInt(trimmed, 10);
+                  updateFormField('smtp_port', Number.isFinite(parsed) ? parsed : 0);
+                }
+              }}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">From Address</label>
+            <input
+              type="email"
+              className="glass-input"
+              placeholder="alerts@msp-domain.com"
+              value={formData.smtp_from ?? ''}
+              onChange={(e) => updateFormField('smtp_from', e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.25rem', marginTop: '0.85rem' }}>
+          <div className="form-group">
+            <label className="form-label">Username</label>
+            <input
+              type="text"
+              className="glass-input"
+              value={formData.smtp_user ?? ''}
+              onChange={(e) => updateFormField('smtp_user', e.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">Password (Vaulted)</label>
+            <input
+              type="password"
+              className="glass-input"
+              placeholder="••••••••••••••••"
+              value={formData.smtp_pass ?? ''}
+              onChange={(e) => updateFormField('smtp_pass', e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div style={{ marginTop: '0.75rem' }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem', cursor: 'pointer', color: 'var(--text-main)' }}>
+            <input
+              type="checkbox"
+              checked={Boolean(formData.smtp_tls)}
+              onChange={(e) => updateFormField('smtp_tls', e.target.checked ? 1 : 0)}
+            />
+            <span>Require TLS / Implicit SSL Encryption for Outbound SMTP Relay</span>
+          </label>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.25rem', marginTop: '1rem', paddingTop: '1rem', borderTop: '1px solid var(--border-color)' }}>
+          <div className="form-group">
+            <label className="form-label">High-Priority Direct Alert Recipients (Critical / Warning)</label>
+            <input
+              type="text"
+              className="glass-input"
+              placeholder="oncall@msp.com, noc-lead@msp.com"
+              value={formData.high_priority_email_recipients ?? ''}
+              onChange={(e) => updateFormField('high_priority_email_recipients', e.target.value)}
+            />
+            <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '0.25rem', display: 'block' }}>
+              Comma-separated addresses alerted immediately for Warning/Critical email rules alongside rule-specific recipients.
+            </span>
+          </div>
+
+          <div className="form-group">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
+              <label className="form-label" style={{ marginBottom: 0 }}>Fleet Health Digest Summary</label>
+              <button
+                type="button"
+                className="btn-glass"
+                style={{ fontSize: '0.72rem', padding: '0.22rem 0.55rem' }}
+                disabled={sendingDigest}
+                onClick={handleSendDigestNow}
+              >
+                <Send size={12} /> {sendingDigest ? 'Sending Digest...' : 'Send Digest Now'}
+              </button>
+            </div>
+            <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap', marginBottom: '0.45rem' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.78rem', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(formData.digest_enabled)}
+                  onChange={(e) => updateFormField('digest_enabled', e.target.checked ? 1 : 0)}
+                />
+                <span>Enable Scheduled Digest</span>
+              </label>
+              <select
+                className="glass-select"
+                style={{ width: 'auto', fontSize: '0.76rem', padding: '0.25rem 0.5rem' }}
+                value={formData.digest_schedule || 'daily'}
+                onChange={(e) => updateFormField('digest_schedule', e.target.value)}
+              >
+                <option value="daily">Daily Summary</option>
+                <option value="weekly">Weekly Summary</option>
+              </select>
+            </div>
+            <input
+              type="text"
+              className="glass-input"
+              placeholder="Digest recipients (defaults to on-call / super admin email)"
+              value={formData.digest_recipients ?? ''}
+              onChange={(e) => updateFormField('digest_recipients', e.target.value)}
+            />
+          </div>
+        </div>
+
+        {smtpTestResult && (
+          <div
+            style={{
+              background:
+                !smtpTestSuccess || isErrorMessage(smtpTestResult)
+                  ? 'rgba(239, 68, 68, 0.14)'
+                  : 'rgba(16, 185, 129, 0.12)',
+              border: `1px solid ${
+                !smtpTestSuccess || isErrorMessage(smtpTestResult)
+                  ? 'rgba(239, 68, 68, 0.35)'
+                  : 'rgba(16, 185, 129, 0.35)'
+              }`,
+              padding: '0.75rem 1rem',
+              borderRadius: '6px',
+              fontSize: '0.8rem',
+              color: !smtpTestSuccess || isErrorMessage(smtpTestResult) ? 'var(--accent-danger)' : 'var(--accent-success)'
+            }}
+          >
+            {smtpTestResult}
+          </div>
+        )}
+      </div>
+
+      <ItflowSetupWizardModal
+        isOpen={showItflowWizard}
+        onClose={() => setShowItflowWizard(false)}
+        onCompleted={handleItflowWizardCompleted}
+      />
+    </>
+  );
+};

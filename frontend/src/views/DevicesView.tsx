@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   Monitor,
   Laptop,
@@ -53,6 +53,7 @@ import {
   queryDevices,
   fetchDeviceFilterOptions
 } from '../services/api.js';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { isSuperAdmin, canMutateFleet } from '../utils/permissions.js';
 import { matchesDeviceSearch } from '../utils/deviceHelpers.js';
@@ -347,23 +348,52 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const enableLabDemo = import.meta.env.VITE_ENABLE_LAB_DEMO === 'true';
   const canMutate = canMutateFleet(currentUser);
 
-  const [localDevices, setLocalDevices] = useState<Device[]>(devices);
+  const [deviceOverrides, setDeviceOverrides] = useState<{
+    source: Device[];
+    map: Record<string, Partial<Device> | null>;
+  }>({ source: devices, map: {} });
+  const localDevices = useMemo(() => {
+    const activeMap = deviceOverrides.source === devices ? deviceOverrides.map : {};
+    if (Object.keys(activeMap).length === 0) return devices;
+    return devices
+      .filter((d) => activeMap[d.id] !== null)
+      .map((d) => (activeMap[d.id] ? { ...d, ...activeMap[d.id] } : d));
+  }, [devices, deviceOverrides]);
+  const patchLocalDevice = useCallback(
+    (deviceId: string, patch: Partial<Device> | null) => {
+      setDeviceOverrides((prev) => ({
+        source: devices,
+        map: {
+          ...(prev.source === devices ? prev.map : {}),
+          [deviceId]: patch
+        }
+      }));
+    },
+    [devices]
+  );
+
   const [serverFilteredDevices, setServerFilteredDevices] = useState<Device[] | null>(null);
   const [queryLoading, setQueryLoading] = useState(false);
 
   // Primary NinjaRMM-style filters
   const [localSearch, setLocalSearch] = useState('');
-  const [siteFilter, setSiteFilter] = useState('all');
-  const [deviceTypeFilter, setDeviceTypeFilter] = useState('all');
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [smartGroup, setSmartGroup] = useState('all');
-  const [lifecycleView, setLifecycleView] = useState<'active' | 'pending_offboard' | 'archived'>('active');
+  const [siteFilter, setSiteFilter] = useState(() => presetFilter?.siteId || 'all');
+  const [deviceTypeFilter, setDeviceTypeFilter] = useState(() => presetFilter?.deviceRole || 'all');
+  const [statusFilter, setStatusFilter] = useState(() => presetFilter?.status || 'all');
+  const [smartGroup, setSmartGroup] = useState(() => presetFilter?.smartGroup || 'all');
+  const [lifecycleView, setLifecycleView] = useState<'active' | 'pending_offboard' | 'archived'>(
+    () => presetFilter?.lifecycleView || 'active'
+  );
 
   // + More Filters searchable popover & dynamic chips
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
   const [filterSearch, setFilterSearch] = useState('');
   const [combinator, setCombinator] = useState<'AND' | 'OR'>('AND');
-  const [advancedFilters, setAdvancedFilters] = useState<DeviceFilterRule[]>([]);
+  const [advancedFilters, setAdvancedFilters] = useState<DeviceFilterRule[]>(() =>
+    presetFilter?.extraFilter
+      ? [{ ...presetFilter.extraFilter, id: `flt-init-${presetFilter.extraFilter.field}` }]
+      : []
+  );
   const [filterOptions, setFilterOptions] = useState<DeviceFilterOptions>({
     roles: [],
     osVersions: [],
@@ -379,7 +409,10 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   // Smart groups, selection & modals
   const [customGroups, setCustomGroups] = useState<SmartGroup[]>([]);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedIdsState, setSelectedIdsState] = useState<{ scopeKey: string; ids: string[] }>({
+    scopeKey: '',
+    ids: []
+  });
   const [showNewGroupModal, setShowNewGroupModal] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupLogic, setNewGroupLogic] = useState<'AND' | 'OR'>('AND');
@@ -390,40 +423,63 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const [bulkStatusMsg, setBulkStatusMsg] = useState<string | null>(null);
   const [showBreakGlassMfa, setShowBreakGlassMfa] = useState(false);
   const [breakGlassRows, setBreakGlassRows] = useState<BreakGlassRecoveryEntry[] | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    variant: 'danger' | 'warning';
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const bulkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    setLocalDevices(devices);
-  }, [devices]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (bulkTimerRef.current !== null) clearTimeout(bulkTimerRef.current);
+    };
+  }, []);
+
+  const showBulkStatus = useCallback((msg: string, ms = 5000) => {
+    setBulkStatusMsg(msg);
+    if (bulkTimerRef.current !== null) clearTimeout(bulkTimerRef.current);
+    bulkTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setBulkStatusMsg(null);
+    }, ms);
+  }, []);
 
   useEffect(() => {
     fetchSmartGroups().then(setCustomGroups).catch(() => {});
     fetchDeviceFilterOptions().then(setFilterOptions).catch(() => {});
   }, []);
 
-  // Reset site filter when client changes and current site no longer belongs
-  useEffect(() => {
-    if (selectedTenantId === 'all' || siteFilter === 'all') return;
+  // Derive effective site filter so stale site selections reset automatically when client changes
+  const effectiveSiteFilter = useMemo(() => {
+    if (selectedTenantId === 'all' || siteFilter === 'all') return siteFilter;
     const t = tenants.find((item) => item.id === selectedTenantId);
-    if (!t?.sites?.some((s) => s.id === siteFilter)) {
-      setSiteFilter('all');
-    }
+    return t?.sites?.some((s) => s.id === siteFilter) ? siteFilter : 'all';
   }, [selectedTenantId, tenants, siteFilter]);
 
   // Apply incoming dashboard preset filters
   useEffect(() => {
     if (!presetFilter) return;
-    if (presetFilter.tenantId !== undefined) onTenantChange(presetFilter.tenantId);
-    setSiteFilter(presetFilter.siteId || 'all');
-    setDeviceTypeFilter(presetFilter.deviceRole || 'all');
-    setStatusFilter(presetFilter.status || 'all');
-    setSmartGroup(presetFilter.smartGroup || 'all');
-    setLifecycleView(presetFilter.lifecycleView || 'active');
-    setAdvancedFilters(
-      presetFilter.extraFilter
-        ? [{ ...presetFilter.extraFilter, id: `flt-${Date.now()}` }]
-        : []
-    );
-    onConsumePreset?.();
+    const timer = setTimeout(() => {
+      if (presetFilter.tenantId !== undefined) onTenantChange(presetFilter.tenantId);
+      setSiteFilter(presetFilter.siteId || 'all');
+      setDeviceTypeFilter(presetFilter.deviceRole || 'all');
+      setStatusFilter(presetFilter.status || 'all');
+      setSmartGroup(presetFilter.smartGroup || 'all');
+      setLifecycleView(presetFilter.lifecycleView || 'active');
+      setAdvancedFilters(
+        presetFilter.extraFilter
+          ? [{ ...presetFilter.extraFilter, id: `flt-${Date.now()}` }]
+          : []
+      );
+      onConsumePreset?.();
+    }, 0);
+    return () => clearTimeout(timer);
   }, [presetFilter, onTenantChange, onConsumePreset]);
 
   // Close + More Filters popover on outside click
@@ -476,16 +532,13 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   // Sync with server-side /api/devices/query whenever advanced server-evaluated filters are active
   useEffect(() => {
-    if (!requiresServerQuery) {
-      setServerFilteredDevices(null);
-      return;
-    }
+    if (!requiresServerQuery) return;
     let cancelled = false;
-    setQueryLoading(true);
     const timer = setTimeout(() => {
+      setQueryLoading(true);
       queryDevices({
         tenantId: selectedTenantId,
-        siteId: siteFilter,
+        siteId: effectiveSiteFilter,
         deviceRole: deviceTypeFilter,
         status: statusFilter,
         lifecycleState: lifecycleView,
@@ -517,7 +570,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   }, [
     requiresServerQuery,
     selectedTenantId,
-    siteFilter,
+    effectiveSiteFilter,
     deviceTypeFilter,
     statusFilter,
     lifecycleView,
@@ -530,40 +583,41 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     devices
   ]);
 
-  const evaluateCustomGroupRule = (d: Device, rule: SmartGroupRule): boolean => {
-    const op = String(rule.operator || rule.op || 'eq');
-    const mappedOp: DeviceFilterOperator =
-      op === '=' || op === 'eq'
-        ? 'is'
-        : op === '!=' || op === 'neq'
-        ? 'is_not'
-        : op === '>'
-        ? 'gt'
-        : op === '>='
-        ? 'gte'
-        : op === '<'
-        ? 'lt'
-        : op === '<='
-        ? 'lte'
-        : (op as DeviceFilterOperator);
-    return evalLocalScalarRule((d as any)[rule.field], mappedOp, String(rule.value ?? ''));
-  };
-
-  const evaluateCustomGroup = (d: Device, grp: SmartGroup): boolean => {
+  const evaluateCustomGroup = useCallback((d: Device, grp: SmartGroup): boolean => {
     if (Array.isArray(grp.matchedDeviceIds)) {
       return grp.matchedDeviceIds.includes(d.id);
     }
+    const evaluateRule = (rule: SmartGroupRule): boolean => {
+      const op = String(rule.operator || rule.op || 'eq');
+      const mappedOp: DeviceFilterOperator =
+        op === '=' || op === 'eq'
+          ? 'is'
+          : op === '!=' || op === 'neq'
+          ? 'is_not'
+          : op === '>'
+          ? 'gt'
+          : op === '>='
+          ? 'gte'
+          : op === '<'
+          ? 'lt'
+          : op === '<='
+          ? 'lte'
+          : (op as DeviceFilterOperator);
+      return evalLocalScalarRule((d as unknown as Record<string, unknown>)[rule.field], mappedOp, String(rule.value ?? ''));
+    };
     try {
       const parsed = JSON.parse(grp.criteria_json || '');
       if (parsed && Array.isArray(parsed.rules)) {
         const logic = parsed.logic === 'OR' || parsed.combinator === 'OR' ? 'OR' : 'AND';
         return logic === 'OR'
-          ? parsed.rules.some((rl: SmartGroupRule) => evaluateCustomGroupRule(d, rl))
-          : parsed.rules.every((rl: SmartGroupRule) => evaluateCustomGroupRule(d, rl));
+          ? parsed.rules.some((rl: SmartGroupRule) => evaluateRule(rl))
+          : parsed.rules.every((rl: SmartGroupRule) => evaluateRule(rl));
       }
-    } catch {}
+    } catch {
+      // Ignore malformed custom smart-group JSON criteria
+    }
     return true;
-  };
+  }, []);
 
   const filteredDevices = useMemo(() => {
     if (requiresServerQuery && serverFilteredDevices) {
@@ -574,7 +628,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       const state = d.lifecycle_state || 'active';
       if (state !== lifecycleView) return false;
       if (selectedTenantId !== 'all' && d.tenant_id !== selectedTenantId) return false;
-      if (siteFilter !== 'all' && d.site_id !== siteFilter) return false;
+      if (effectiveSiteFilter !== 'all' && d.site_id !== effectiveSiteFilter) return false;
 
       if (deviceTypeFilter !== 'all') {
         if (String(d.device_role || '').toLowerCase() !== deviceTypeFilter.toLowerCase()) return false;
@@ -617,7 +671,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           if (rule.field === 'tags') {
             return evalLocalScalarRule(d.tags_json || '[]', rule.operator, rule.value);
           }
-          return evalLocalScalarRule((d as any)[rule.field], rule.operator, rule.value);
+          return evalLocalScalarRule((d as unknown as Record<string, unknown>)[rule.field], rule.operator, rule.value);
         };
         const matchesAdv =
           combinator === 'OR' ? advancedFilters.some(checkFilter) : advancedFilters.every(checkFilter);
@@ -634,25 +688,37 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     localDevices,
     lifecycleView,
     selectedTenantId,
-    siteFilter,
+    effectiveSiteFilter,
     deviceTypeFilter,
     statusFilter,
     combinedSearch,
     smartGroup,
     customGroups,
+    evaluateCustomGroup,
     advancedFilters,
     combinator,
     sortBy,
     sortDir
   ]);
 
-  useEffect(() => {
-    setSelectedIds([]);
-  }, [selectedTenantId, siteFilter, deviceTypeFilter, statusFilter, lifecycleView, smartGroup, combinedSearch]);
+  const selectionScopeKey = `${selectedTenantId}|${effectiveSiteFilter}|${deviceTypeFilter}|${statusFilter}|${lifecycleView}|${smartGroup}|${combinedSearch}`;
 
-  useEffect(() => {
-    setSelectedIds((prev) => prev.filter((id) => devices.some((d) => d.id === id)));
-  }, [devices]);
+  const selectedIds = useMemo(() => {
+    if (selectedIdsState.scopeKey !== selectionScopeKey) return [];
+    const deviceIdSet = new Set(devices.map((d) => d.id));
+    return selectedIdsState.ids.filter((id) => deviceIdSet.has(id));
+  }, [selectedIdsState, selectionScopeKey, devices]);
+
+  const setSelectedIds = useCallback(
+    (updater: string[] | ((prev: string[]) => string[])) => {
+      setSelectedIdsState((prevState) => {
+        const base = prevState.scopeKey === selectionScopeKey ? prevState.ids : [];
+        const next = typeof updater === 'function' ? updater(base) : updater;
+        return { scopeKey: selectionScopeKey, ids: next };
+      });
+    },
+    [selectionScopeKey]
+  );
 
   const tenantScopedDevices =
     selectedTenantId === 'all' ? localDevices : localDevices.filter((d) => d.tenant_id === selectedTenantId);
@@ -778,7 +844,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   const hasAnyActiveFilter =
     selectedTenantId !== 'all' ||
-    siteFilter !== 'all' ||
+    effectiveSiteFilter !== 'all' ||
     deviceTypeFilter !== 'all' ||
     statusFilter !== 'all' ||
     smartGroup !== 'all' ||
@@ -787,43 +853,57 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   // Action handlers
   const handleForceArchive = async (d: Device) => {
-    const res = await forceArchiveDevice(d.id);
-    if (res.success) {
-      setLocalDevices((prev) =>
-        prev.map((item) => (item.id === d.id ? { ...item, lifecycle_state: 'archived', status: 'offline' } : item))
-      );
-      setBulkStatusMsg(res.message);
-      setTimeout(() => setBulkStatusMsg(null), 5000);
+    try {
+      const res = await forceArchiveDevice(d.id);
+      if (res.success !== false) {
+        patchLocalDevice(d.id, { lifecycle_state: 'archived', status: 'offline' });
+        showBulkStatus(res.message || `Archived ${d.hostname}.`, 5000);
+      } else {
+        showBulkStatus(`Cannot archive ${d.hostname}: ${'error' in res && typeof res.error === 'string' ? res.error : 'Request rejected'}`);
+      }
+    } catch (err: unknown) {
+      showBulkStatus(`Failed to archive ${d.hostname}: ${err instanceof Error ? err.message : 'Request failed'}`);
     }
   };
 
   const handleSimulateWakeCheckIn = async (d: Device) => {
-    const res = await simulateDeviceCheckin(d.id);
-    if (res.success) {
-      if (res.actionTaken === 'resurrected_from_archive') {
-        setLocalDevices((prev) =>
-          prev.map((item) => (item.id === d.id ? { ...item, lifecycle_state: 'active', status: 'online' } : item))
-        );
-      } else if (res.actionTaken === 'queued_offboard_completed_to_archive' || res.actionTaken === 'quiet_offboard_executed') {
-        setLocalDevices((prev) =>
-          prev.map((item) => (item.id === d.id ? { ...item, lifecycle_state: 'archived', status: 'offline' } : item))
-        );
+    try {
+      const res = await simulateDeviceCheckin(d.id);
+      if (res.success !== false) {
+        if (res.actionTaken === 'resurrected_from_archive') {
+          patchLocalDevice(d.id, { lifecycle_state: 'active', status: 'online' });
+        } else if (res.actionTaken === 'queued_offboard_completed_to_archive' || res.actionTaken === 'quiet_offboard_executed') {
+          patchLocalDevice(d.id, { lifecycle_state: 'archived', status: 'offline' });
+        }
+        showBulkStatus(`${d.hostname}: ${res.message}`, 6500);
+      } else {
+        showBulkStatus(`Failed to simulate wake for ${d.hostname}: ${'error' in res && typeof res.error === 'string' ? res.error : 'Request rejected'}`);
       }
-      setBulkStatusMsg(`${d.hostname}: ${res.message}`);
-      setTimeout(() => setBulkStatusMsg(null), 6500);
+    } catch (err: unknown) {
+      showBulkStatus(`Failed to simulate wake for ${d.hostname}: ${err instanceof Error ? err.message : 'Request failed'}`);
     }
   };
 
-  const handlePurgeArchived = async (d: Device) => {
-    if (!confirm(`Permanently purge ${d.hostname} from the Data Archive Vault? Its BitLocker recovery key and LAPS password history will be irreversibly deleted.`)) {
-      return;
-    }
-    const res = await purgeArchivedDevice(d.id);
-    if (res.success) {
-      setLocalDevices((prev) => prev.filter((item) => item.id !== d.id));
-      setBulkStatusMsg(`Permanently purged ${d.hostname} from the Data Archive Vault.`);
-      setTimeout(() => setBulkStatusMsg(null), 5000);
-    }
+  const handlePurgeArchived = (d: Device) => {
+    setPendingConfirm({
+      title: `Permanently Purge "${d.hostname}"`,
+      description: `Permanently purge ${d.hostname} from the Data Archive Vault? Its BitLocker recovery key and LAPS password history will be irreversibly deleted.`,
+      confirmLabel: 'Purge Permanently',
+      variant: 'danger',
+      onConfirm: async () => {
+        try {
+          const res = await purgeArchivedDevice(d.id);
+          if (res.success !== false) {
+            patchLocalDevice(d.id, null);
+            showBulkStatus(`Permanently purged ${d.hostname} from the Data Archive Vault.`, 5000);
+          } else {
+            showBulkStatus(`Failed to purge ${d.hostname}: ${'error' in res && typeof res.error === 'string' ? res.error : 'Request rejected'}`);
+          }
+        } catch (err: unknown) {
+          showBulkStatus(`Failed to purge ${d.hostname}: ${err instanceof Error ? err.message : 'Request failed'}`);
+        }
+      }
+    });
   };
 
   const handleBreakGlassExportSuccess = async () => {
@@ -932,19 +1012,32 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   };
 
   const handleBulkPatchScan = async () => {
-    const res = await scanPatches(selectedIds.length > 0 ? selectedIds : undefined);
-    setBulkStatusMsg(
-      `Patch scan completed across ${selectedIds.length || filteredDevices.length} endpoints (${res.patches?.length || 0} updates indexed).`
-    );
-    setTimeout(() => setBulkStatusMsg(null), 4000);
+    try {
+      const res = await scanPatches(selectedIds.length > 0 ? selectedIds : undefined);
+      if (res.success === false) {
+        showBulkStatus(`Failed patch scan: ${res.error || 'Request rejected'}`);
+        return;
+      }
+      showBulkStatus(
+        `Patch scan completed across ${selectedIds.length || filteredDevices.length} endpoints (${res.patches?.length || 0} updates indexed).`,
+        4000
+      );
+    } catch (err: unknown) {
+      showBulkStatus(`Failed patch scan: ${err instanceof Error ? err.message : 'Request failed'}`);
+    }
   };
 
   const handleSeedDemoLab = async () => {
-    const res = await seedDemoLabData();
-    if (res.success) {
-      setBulkStatusMsg('Evaluation lab dataset seeded. Refreshing fleet inventory...');
-      onRefreshFleet?.();
-      setTimeout(() => setBulkStatusMsg(null), 4000);
+    try {
+      const res = await seedDemoLabData();
+      if (res.success !== false) {
+        showBulkStatus('Evaluation lab dataset seeded. Refreshing fleet inventory...', 4000);
+        onRefreshFleet?.();
+      } else {
+        showBulkStatus(`Failed to seed evaluation lab: ${'error' in res && typeof res.error === 'string' ? res.error : 'Request rejected'}`);
+      }
+    } catch (err: unknown) {
+      showBulkStatus(`Failed to seed evaluation lab: ${err instanceof Error ? err.message : 'Request failed'}`);
     }
   };
 
@@ -962,50 +1055,84 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       }))
     });
     const summaryStr = newGroupRules.map((r) => `${r.field} ${r.op} ${r.value}`).join(` ${newGroupLogic} `);
-    const res = await createSmartGroup({
-      name: newGroupName.trim(),
-      criteria_json: criteriaPayload,
-      description: newGroupDesc.trim() || `Dynamic query: ${summaryStr}`
+    try {
+      const res = await createSmartGroup({
+        name: newGroupName.trim(),
+        criteria_json: criteriaPayload,
+        description: newGroupDesc.trim() || `Dynamic query: ${summaryStr}`
+      });
+      if (res.success !== false && res.id) {
+        const updated = await fetchSmartGroups();
+        setCustomGroups(updated);
+        setSmartGroup(res.id);
+        setShowNewGroupModal(false);
+        setNewGroupName('');
+        setNewGroupDesc('');
+        setNewGroupRules([{ field: 'cpu_usage', op: '>', value: '70' }]);
+      } else {
+        showBulkStatus(`Failed to save smart group: ${'error' in res && typeof res.error === 'string' ? res.error : 'Request rejected'}`);
+      }
+    } catch (err: unknown) {
+      showBulkStatus(`Failed to save smart group: ${err instanceof Error ? err.message : 'Request failed'}`);
+    }
+  };
+
+  const handleOffboardCurrentClient = () => {
+    if (selectedTenantId === 'all') return;
+    setPendingConfirm({
+      title: 'Archive Client Organization',
+      description: 'Archive this client organization and queue clean offboarding across its endpoints?',
+      confirmLabel: 'Archive Client',
+      variant: 'warning',
+      onConfirm: async () => {
+        try {
+          const res = await offboardTenant(selectedTenantId, { mode: 'archive_client', reason: 'Client archived by Super Admin' });
+          if (res.success !== false) {
+            showBulkStatus(res.message || 'Client organization archived.');
+            onRefreshFleet?.();
+          } else {
+            showBulkStatus(`Cannot archive client: ${res.error || 'Request rejected'}`);
+          }
+        } catch (err: unknown) {
+          showBulkStatus(`Failed to archive client: ${err instanceof Error ? err.message : 'Request failed'}`);
+        }
+      }
     });
-    if (res.success && res.id) {
-      const updated = await fetchSmartGroups();
-      setCustomGroups(updated);
-      setSmartGroup(res.id);
-      setShowNewGroupModal(false);
-      setNewGroupName('');
-      setNewGroupDesc('');
-      setNewGroupRules([{ field: 'cpu_usage', op: '>', value: '70' }]);
-    }
   };
 
-  const handleOffboardCurrentClient = async () => {
+  const handleDeleteEmptyClient = () => {
     if (selectedTenantId === 'all') return;
-    if (!confirm('Archive this client organization and queue clean offboarding across its endpoints?')) return;
-    const res = await offboardTenant(selectedTenantId, { mode: 'archive_client', reason: 'Client archived by Super Admin' });
-    if (res.success) {
-      setBulkStatusMsg(res.message);
-      onRefreshFleet?.();
-    }
-  };
-
-  const handleDeleteEmptyClient = async () => {
-    if (selectedTenantId === 'all') return;
-    if (!confirm('Delete this client organization? (Active/archived devices must be offboarded or purged first.)')) return;
-    const res = await deleteTenant(selectedTenantId);
-    if (res.success) {
-      setBulkStatusMsg('Client organization removed.');
-      onTenantChange('all');
-      onRefreshFleet?.();
-    } else {
-      setBulkStatusMsg(res.error || 'Cannot delete client while endpoints remain attached.');
-    }
+    setPendingConfirm({
+      title: 'Delete Client Organization',
+      description: 'Delete this client organization? (Active/archived devices must be offboarded or purged first.)',
+      confirmLabel: 'Delete Client',
+      variant: 'danger',
+      onConfirm: async () => {
+        try {
+          const res = await deleteTenant(selectedTenantId);
+          if (res.success !== false) {
+            showBulkStatus('Client organization removed.');
+            onTenantChange('all');
+            onRefreshFleet?.();
+          } else {
+            showBulkStatus(res.error || 'Cannot delete client while endpoints remain attached.');
+          }
+        } catch (err: unknown) {
+          showBulkStatus(`Failed to delete client: ${err instanceof Error ? err.message : 'Request failed'}`);
+        }
+      }
+    });
   };
 
   const handleDeleteCustomGroup = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    await deleteSmartGroup(id);
-    setCustomGroups((prev) => prev.filter((g) => g.id !== id));
-    if (smartGroup === id) setSmartGroup('all');
+    try {
+      await deleteSmartGroup(id);
+      setCustomGroups((prev) => prev.filter((g) => g.id !== id));
+      if (smartGroup === id) setSmartGroup('all');
+    } catch (err: unknown) {
+      showBulkStatus(`Failed to delete smart group: ${err instanceof Error ? err.message : 'Request failed'}`);
+    }
   };
 
   const filteredFieldDefsForPopover = useMemo(() => {
@@ -1063,7 +1190,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           {isSuperAdmin(currentUser) && (
             <button
               className="btn-glass"
-              style={{ fontSize: '0.78rem', padding: '0.4rem 0.85rem', borderColor: 'rgba(245, 158, 11, 0.45)', color: '#fbbf24' }}
+              style={{ fontSize: '0.78rem', padding: '0.4rem 0.85rem', borderColor: 'rgba(245, 158, 11, 0.45)', color: 'var(--accent-warning)' }}
               onClick={() => setShowBreakGlassMfa(true)}
               title="Export an encrypted offline recovery bundle containing current and previous local admin passwords and BitLocker keys (MFA required)"
             >
@@ -1096,7 +1223,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             fontSize: '0.78rem',
             padding: '0.32rem 0.8rem',
             borderColor: pendingOffboardCount > 0 ? 'rgba(245, 158, 11, 0.45)' : undefined,
-            color: lifecycleView === 'pending_offboard' ? '#fff' : pendingOffboardCount > 0 ? '#fbbf24' : undefined
+            color: lifecycleView === 'pending_offboard' ? undefined : pendingOffboardCount > 0 ? 'var(--accent-warning)' : undefined
           }}
           onClick={() => setLifecycleView('pending_offboard')}
         >
@@ -1153,7 +1280,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <select
               className="glass-select"
               style={{ fontSize: '0.8rem' }}
-              value={siteFilter}
+              value={effectiveSiteFilter}
               onChange={(e) => setSiteFilter(e.target.value)}
               disabled={availableLocations.length === 0}
               id="devices-filter-location"
@@ -1229,9 +1356,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   gap: '0.6rem',
                   padding: '0.85rem',
                   zIndex: 80,
-                  background: 'var(--surface-elevated, #0f172a)',
+                  background: 'var(--surface-elevated)',
                   border: '1px solid var(--primary)',
-                  boxShadow: '0 20px 45px rgba(0, 0, 0, 0.55)'
+                  boxShadow: '0 20px 45px rgba(15, 23, 42, 0.3)'
                 }}
                 id="devices-more-filters-popover"
               >
@@ -1315,8 +1442,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                     gap: '0.35rem',
                     padding: '0.25rem 0.45rem',
                     borderRadius: '8px',
-                    background: 'rgba(0, 242, 254, 0.08)',
-                    border: '1px solid rgba(0, 242, 254, 0.28)',
+                    background: 'rgba(56, 189, 248, 0.1)',
+                    border: '1px solid rgba(56, 189, 248, 0.3)',
                     fontSize: '0.75rem'
                   }}
                 >
@@ -1491,7 +1618,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 padding: '0.75rem 1.25rem',
                 background: isBulkErr ? 'rgba(239, 68, 68, 0.12)' : 'rgba(16, 185, 129, 0.12)',
                 borderColor: isBulkErr ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)',
-                color: isBulkErr ? '#fca5a5' : '#34d399',
+                color: isBulkErr ? 'var(--accent-danger)' : 'var(--accent-success)',
                 fontSize: '0.85rem',
                 fontWeight: 500
               }}
@@ -1521,7 +1648,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             </h3>
             <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
               Showing {filteredDevices.length} endpoint{filteredDevices.length === 1 ? '' : 's'}
-              {queryLoading ? ' • Querying inventory...' : ''}
+              {requiresServerQuery && queryLoading ? ' • Querying inventory...' : ''}
               {selectedIds.length > 0 && ` • ${selectedIds.length} selected`}
             </span>
           </div>
@@ -1678,10 +1805,10 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
                         {(() => {
                           const r = (d.device_role || '').toLowerCase();
-                          if (r.includes('laptop')) return <Laptop size={12} color="#38bdf8" />;
+                          if (r.includes('laptop')) return <Laptop size={12} color="var(--primary)" />;
                           if (r.includes('server') || r.includes('hypervisor') || r.includes('controller'))
-                            return <Server size={12} color="#a78bfa" />;
-                          if (r.includes('virtual')) return <Cpu size={12} color="#34d399" />;
+                            return <Server size={12} color="var(--secondary)" />;
+                          if (r.includes('virtual')) return <Cpu size={12} color="var(--accent-success)" />;
                           return <Monitor size={12} color="var(--text-dim)" />;
                         })()}
                         {d.device_role}
@@ -1737,7 +1864,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                           style={{
                             width: `${Math.min(100, d.cpu_usage)}%`,
                             height: '100%',
-                            background: d.cpu_usage > 80 ? '#ef4444' : 'var(--primary)'
+                            background: d.cpu_usage > 80 ? 'var(--accent-danger)' : 'var(--primary)'
                           }}
                         />
                       </div>
@@ -1749,7 +1876,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       <span
                         style={{
                           fontSize: '0.74rem',
-                          color: d.edr_status === 'Active' || d.edr_status === 'Healthy' ? '#10b981' : '#f59e0b',
+                          color: d.edr_status === 'Active' || d.edr_status === 'Healthy' ? 'var(--accent-success)' : 'var(--accent-warning)',
                           display: 'flex',
                           alignItems: 'center',
                           gap: '0.3rem'
@@ -1760,7 +1887,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                           ? d.edr_name || 'EDR Active'
                           : d.edr_status || 'Unmonitored'}
                       </span>
-                      <span style={{ fontSize: '0.69rem', color: d.has_bitlocker_key || d.bitlocker_status?.includes('Encrypted') ? '#38bdf8' : '#f59e0b' }}>
+                      <span style={{ fontSize: '0.69rem', color: d.has_bitlocker_key || d.bitlocker_status?.includes('Encrypted') ? 'var(--primary)' : 'var(--accent-warning)' }}>
                         🔒 {d.has_bitlocker_key || d.bitlocker_status?.includes('Encrypted') ? 'Encrypted' : 'Unencrypted'}
                       </span>
                     </div>
@@ -1776,7 +1903,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         {d.lifecycle_state === 'pending_offboard' && (
                           <button
                             className="btn-glass"
-                            style={{ padding: '0.25rem 0.55rem', fontSize: '0.72rem', borderColor: 'rgba(245, 158, 11, 0.45)', color: '#fbbf24' }}
+                            style={{ padding: '0.25rem 0.55rem', fontSize: '0.72rem', borderColor: 'rgba(245, 158, 11, 0.45)', color: 'var(--accent-warning)' }}
                             title="Force move this offline pending-offboard endpoint directly into the Data Archive Vault now"
                             onClick={() => handleForceArchive(d)}
                           >
@@ -1787,7 +1914,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         {enableLabDemo && (d.lifecycle_state === 'pending_offboard' || d.lifecycle_state === 'archived') && (
                           <button
                             className="btn-glass"
-                            style={{ padding: '0.25rem 0.55rem', fontSize: '0.72rem', borderColor: 'rgba(56, 189, 248, 0.45)', color: '#38bdf8' }}
+                            style={{ padding: '0.25rem 0.55rem', fontSize: '0.72rem', borderColor: 'rgba(56, 189, 248, 0.45)', color: 'var(--primary)' }}
                             title="Lab demo: simulate this endpoint checking back in"
                             onClick={() => handleSimulateWakeCheckIn(d)}
                           >
@@ -1801,7 +1928,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                             title="Explicitly & permanently purge this archived endpoint (deletes preserved BitLocker & LAPS keys)"
                             onClick={() => handlePurgeArchived(d)}
                           >
-                            <Trash2 size={14} color="#ef4444" />
+                            <Trash2 size={14} color="var(--accent-danger)" />
                           </button>
                         )}
 
@@ -1813,7 +1940,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                               onClick={() => onOpenRemote(d, false)}
                               id={`btn-remote-${d.id}`}
                             >
-                              <Monitor size={15} color="#00f2fe" />
+                              <Monitor size={15} color="var(--primary)" />
                             </button>
 
                             <button
@@ -1822,7 +1949,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                               onClick={() => onOpenRemote(d, true)}
                               id={`btn-ghost-${d.id}`}
                             >
-                              <EyeOff size={15} color="#c084fc" />
+                              <EyeOff size={15} color="var(--secondary)" />
                             </button>
 
                             <button
@@ -1842,7 +1969,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                           onClick={() => onOpenLaps(d)}
                           id={`btn-laps-${d.id}`}
                         >
-                          <KeyRound size={15} color="#fbbf24" />
+                          <KeyRound size={15} color="var(--accent-warning)" />
                         </button>
 
                         {(!d.lifecycle_state || d.lifecycle_state === 'active') && (
@@ -1852,7 +1979,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                             onClick={() => onOpenQuarantine(d)}
                             id={`btn-quarantine-${d.id}`}
                           >
-                            <ShieldAlert size={15} color={d.quarantined ? '#ef4444' : '#94a3b8'} />
+                            <ShieldAlert size={15} color={d.quarantined ? 'var(--accent-danger)' : 'var(--text-dim)'} />
                           </button>
                         )}
                       </div>
@@ -1974,7 +2101,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       value={rule.op}
                       onChange={(e) => {
                         const copy = [...newGroupRules];
-                        copy[rIdx] = { ...copy[rIdx], op: e.target.value as any };
+                        copy[rIdx] = { ...copy[rIdx], op: e.target.value as NonNullable<SmartGroupRule['op']> };
                         setNewGroupRules(copy);
                       }}
                     >
@@ -2004,7 +2131,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         className="btn-glass btn-icon"
                         onClick={() => setNewGroupRules(newGroupRules.filter((_, idx) => idx !== rIdx))}
                       >
-                        <Trash2 size={12} color="#ef4444" />
+                        <Trash2 size={12} color="var(--accent-danger)" />
                       </button>
                     )}
                   </div>
@@ -2060,8 +2187,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         <div className="modal-backdrop" onClick={() => setBreakGlassRows(null)}>
           <div className="glass-modal" style={{ maxWidth: '940px' }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <div className="modal-title" style={{ color: '#fbbf24' }}>
-                <FileSpreadsheet size={20} color="#fbbf24" />
+              <div className="modal-title" style={{ color: 'var(--accent-warning)' }}>
+                <FileSpreadsheet size={20} color="var(--accent-warning)" />
                 <span>Emergency Recovery Sheet (Local Admin &amp; BitLocker Keys)</span>
               </div>
               <button className="btn-glass btn-icon" onClick={() => setBreakGlassRows(null)}>
@@ -2100,12 +2227,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         <td style={{ fontSize: '0.78rem' }}>
                           <code>{r.lapsAccountName}</code>
                           {r.previousLapsAccountName && r.previousLapsAccountName !== r.lapsAccountName && (
-                            <div style={{ fontSize: '0.68rem', color: '#38bdf8' }}>Prev: {r.previousLapsAccountName}</div>
+                            <div style={{ fontSize: '0.68rem', color: 'var(--primary)' }}>Prev: {r.previousLapsAccountName}</div>
                           )}
                         </td>
-                        <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.76rem', color: '#34d399' }}>{r.currentLapsPassword}</td>
+                        <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.76rem', color: 'var(--accent-success)' }}>{r.currentLapsPassword}</td>
                         <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.74rem', color: 'var(--text-muted)' }}>{r.previousLapsPassword || '—'}</td>
-                        <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.74rem', color: '#38bdf8' }}>{r.bitlockerRecoveryKey}</td>
+                        <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.74rem', color: 'var(--primary)' }}>{r.bitlockerRecoveryKey}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -2123,6 +2250,29 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           </div>
         </div>
       )}
+      <ConfirmActionModal
+        isOpen={Boolean(pendingConfirm)}
+        onClose={() => {
+          if (!confirmBusy) setPendingConfirm(null);
+        }}
+        onConfirm={async () => {
+          if (!pendingConfirm || confirmBusy) return;
+          setConfirmBusy(true);
+          try {
+            await pendingConfirm.onConfirm();
+          } finally {
+            if (mountedRef.current) {
+              setConfirmBusy(false);
+              setPendingConfirm(null);
+            }
+          }
+        }}
+        title={pendingConfirm?.title || ''}
+        description={pendingConfirm?.description || ''}
+        confirmLabel={pendingConfirm?.confirmLabel || 'Confirm'}
+        variant={pendingConfirm?.variant || 'danger'}
+        loading={confirmBusy}
+      />
     </div>
   );
 };

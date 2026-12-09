@@ -193,6 +193,7 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
     installer_service_name: settings.installer_service_name || 'VitrineAgent',
     quicksupport_custom_domain: settings.quicksupport_custom_domain ?? '',
     quicksupport_url_path: settings.quicksupport_url_path || '/remote',
+    smtp_tls: settings.smtp_tls ?? 1,
     tls_mode: settings.tls_mode || 'reverse_proxy',
     reverse_proxy_type: settings.reverse_proxy_type || 'nginx',
     code_signing_auth_mode: settings.code_signing_auth_mode || 'none',
@@ -210,11 +211,22 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [showSaveMfa, setShowSaveMfa] = useState(false);
-  const [pendingMfaAction, setPendingMfaAction] = useState<'save' | 'local_cfg'>('save');
+  const [pendingMfaAction, setPendingMfaAction] = useState<'save' | 'local_cfg' | 'live_sign'>('save');
   const [codeSigningManuallyToggled, setCodeSigningManuallyToggled] = useState(false);
   const [oidcManuallyToggled, setOidcManuallyToggled] = useState(false);
   const [guideOpenForStep, setGuideOpenForStep] = useState<number | null>(null);
   const [copiedProxyConfig, setCopiedProxyConfig] = useState(false);
+  const cliCopyTimerRef = useRef<number | null>(null);
+  const proxyCopyTimerRef = useRef<number | null>(null);
+  const backupCopyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (cliCopyTimerRef.current !== null) clearTimeout(cliCopyTimerRef.current);
+      if (proxyCopyTimerRef.current !== null) clearTimeout(proxyCopyTimerRef.current);
+      if (backupCopyTimerRef.current !== null) clearTimeout(backupCopyTimerRef.current);
+    };
+  }, []);
 
   // Step 1: Brand / Default Companion Tray Icon Upload State
   const logoInputRef = useRef<HTMLInputElement | null>(null);
@@ -246,9 +258,9 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
         setLogoUploadError(true);
         setLogoUploadMsg(res.error || 'Failed to upload custom icon.');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setLogoUploadError(true);
-      setLogoUploadMsg(err?.message || 'Failed to upload custom icon.');
+      setLogoUploadMsg(err instanceof Error ? err.message : 'Failed to upload custom icon.');
     } finally {
       setUploadingLogo(false);
     }
@@ -392,9 +404,9 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
       setAutoTokenMsg(
         `✓ Created Login Token "${res.tokenName || 'Vitrine RMM'}" and populated the Token Username & Password fields above.`
       );
-    } catch (err: any) {
+    } catch (err: unknown) {
       setAutoTokenIsError(true);
-      setAutoTokenMsg(err?.message || 'Failed to contact MeshCentral server.');
+      setAutoTokenMsg(err instanceof Error ? err.message : 'Failed to contact MeshCentral server.');
     } finally {
       setGeneratingToken(false);
     }
@@ -424,9 +436,9 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
         `✓ Updated ${res.configPath} (backup: ${res.backupPath}). ${res.restartHint || ''}`
       );
       fetchLocalMeshCentralStatus().then(setLocalMesh).catch(() => {});
-    } catch (err: any) {
+    } catch (err: unknown) {
       setLocalCfgIsError(true);
-      setLocalCfgMsg(err?.message || 'Failed to update local config.json.');
+      setLocalCfgMsg(err instanceof Error ? err.message : 'Failed to update local config.json.');
     } finally {
       setApplyingLocalCfg(false);
     }
@@ -476,9 +488,9 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
           res.error || 'Unable to reveal the backup recovery passphrase. Please try again.'
         );
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setBackupKeyError(
-        err?.message || 'Unable to reach Vitrine server to reveal the backup recovery passphrase.'
+        err instanceof Error ? err.message : 'Unable to reach Vitrine server to reveal the backup recovery passphrase.'
       );
     } finally {
       setRevealingBackupKey(false);
@@ -515,7 +527,8 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
         allowSelfSigned: Boolean(formData.meshcentral_allow_self_signed)
       });
       setDiscoveryResult(res);
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
       setDiscoveryResult({
         success: false,
         reachable: false,
@@ -523,8 +536,8 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
         meshVersion: '',
         coexistenceSafe: false,
         tlsVerified: false,
-        summary: err?.message || 'MeshCentral discovery request failed.',
-        error: err?.message || 'Unable to connect to MeshCentral server.',
+        summary: msg || 'MeshCentral discovery request failed.',
+        error: msg || 'Unable to connect to MeshCentral server.',
         discoveredGroups: [],
         discoveredAgents: [],
         serverUrl: formData.meshcentral_url || ''
@@ -554,9 +567,9 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
         setImportIsError(true);
         setImportSummary('Unable to import: check MeshCentral URL & API token.');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setImportIsError(true);
-      setImportSummary(err?.message || 'Unable to import from MeshCentral.');
+      setImportSummary(err instanceof Error ? err.message : 'Unable to import from MeshCentral.');
     } finally {
       setImportingMesh(false);
     }
@@ -578,9 +591,9 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
         setSignerIsError(true);
         setSignerResult(`Signing endpoint check failed: ${res.error || res.hsmStatus || 'Unreachable'}`);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setSignerIsError(true);
-      setSignerResult(`Signing endpoint check failed: ${err?.message || 'Unreachable'}`);
+      setSignerResult(`Signing endpoint check failed: ${err instanceof Error ? err.message : 'Unreachable'}`);
     } finally {
       setTestingSigner(false);
     }
@@ -591,7 +604,7 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
     setSignerResult(null);
     setSignerIsError(false);
     try {
-      await updateSettings({
+      const saveCfg = await updateSettings({
         code_signing_enabled: formData.code_signing_enabled ?? 1,
         code_signing_url: formData.code_signing_url,
         code_signing_api_key: formData.code_signing_api_key,
@@ -600,6 +613,16 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
         code_signing_timeout_ms: formData.code_signing_timeout_ms,
         code_signing_allow_self_signed: formData.code_signing_allow_self_signed
       });
+      if (saveCfg.mfaRequired) {
+        setPendingMfaAction('live_sign');
+        setShowSaveMfa(true);
+        return;
+      }
+      if (!saveCfg.success) {
+        setSignerIsError(true);
+        setSignerResult(saveCfg.error || 'Failed to save code-signing settings before live sign probe.');
+        return;
+      }
       const res = await runLiveTestSign();
       if (res.success) {
         setSignerIsError(false);
@@ -608,9 +631,9 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
         setSignerIsError(true);
         setSignerResult(res.error || res.detail || 'Live sign probe failed.');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setSignerIsError(true);
-      setSignerResult(err?.message || 'Live sign probe failed.');
+      setSignerResult(err instanceof Error ? err.message : 'Live sign probe failed.');
     } finally {
       setLiveTestingSign(false);
     }
@@ -634,9 +657,11 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
     setSmtpTestResult(null);
     setSmtpTestIsError(false);
     try {
+      const useTls = Boolean(formData.smtp_tls ?? true);
       const res = await testSmtp({
         host,
         port: Number(formData.smtp_port) || 587,
+        tls: useTls,
         user: formData.smtp_user || '',
         pass: formData.smtp_pass || '',
         from: formData.smtp_from || 'alerts@vitrine.local',
@@ -651,9 +676,9 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
               : `Test email dispatched to ${recipient}.`
             : res.error || 'SMTP test failed.')
       );
-    } catch (err: any) {
+    } catch (err: unknown) {
       setSmtpTestIsError(true);
-      setSmtpTestResult(`SMTP test failed: ${err?.message || 'Connection error'}`);
+      setSmtpTestResult(`SMTP test failed: ${err instanceof Error ? err.message : 'Connection error'}`);
     } finally {
       setSmtpTestingMode(null);
     }
@@ -739,6 +764,7 @@ ingress:
         is_onboarded: 1
       });
       if (res.mfaRequired) {
+        setPendingMfaAction('save');
         setShowSaveMfa(true);
         return;
       }
@@ -754,12 +780,26 @@ ingress:
       }
       onSaved(res.settings);
       onClose();
-    } catch (err: any) {
-      setSaveError(err?.message || 'Failed to save initial setup configuration.');
+    } catch (err: unknown) {
+      setSaveError(err instanceof Error ? err.message : 'Failed to save initial setup configuration.');
     } finally {
       setSaving(false);
     }
   };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (showSaveMfa || cropLogoFile) return;
+      if (guideOpenForStep !== null) {
+        setGuideOpenForStep(null);
+        return;
+      }
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [guideOpenForStep, showSaveMfa, cropLogoFile, onClose]);
 
   const steps = [
     { num: 1, title: 'Brand & Appearance', icon: Palette },
@@ -772,11 +812,17 @@ ingress:
 
   return (
     <div className="modal-backdrop" id="onboarding-wizard-modal" style={{ zIndex: 1100 }}>
-      <div className="glass-modal glass-modal-lg" style={{ maxWidth: '940px' }}>
+      <div
+        className="glass-modal glass-modal-lg"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Initial Setup Wizard"
+        style={{ maxWidth: '940px' }}
+      >
         {/* Header */}
         <div className="modal-header">
           <div className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-            <Sparkles size={20} style={{ color: '#00f2fe' }} />
+            <Sparkles size={20} style={{ color: 'var(--primary)' }} />
             <span>Initial Setup Wizard</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -789,21 +835,21 @@ ingress:
                 display: 'flex',
                 alignItems: 'center',
                 gap: '0.35rem',
-                borderColor: 'rgba(0, 242, 254, 0.45)',
-                color: '#00f2fe'
+                borderColor: 'var(--primary)',
+                color: 'var(--primary)'
               }}
             >
               <HelpCircle size={14} />
               <span>Step {step} Setup Guide</span>
             </button>
-            <button className="btn-glass btn-icon" onClick={onClose} id="close-wizard-btn">
+            <button type="button" className="btn-glass btn-icon" onClick={onClose} id="close-wizard-btn" aria-label="Close setup wizard">
               <X size={18} />
             </button>
           </div>
         </div>
 
         {/* Wizard Step Progress */}
-        <div style={{ display: 'flex', borderBottom: '1px solid var(--glass-border)', background: 'rgba(0, 0, 0, 0.18)', overflowX: 'auto' }}>
+        <div style={{ display: 'flex', borderBottom: '1px solid var(--glass-border)', background: 'var(--surface-panel-muted)', overflowX: 'auto' }}>
           {steps.map((s) => {
             const Icon = s.icon;
             const isCurrent = step === s.num;
@@ -835,8 +881,9 @@ ingress:
                     width: '20px',
                     height: '20px',
                     borderRadius: '50%',
-                    background: isCompleted ? '#10b981' : isCurrent ? 'var(--primary)' : 'rgba(255, 255, 255, 0.15)',
-                    color: '#000',
+                    background: isCompleted ? 'var(--accent-success)' : isCurrent ? 'var(--primary)' : 'var(--surface-panel-muted)',
+                    border: !isCompleted && !isCurrent ? '1px solid var(--glass-border)' : 'none',
+                    color: isCompleted || isCurrent ? '#ffffff' : 'var(--text-main)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
@@ -987,7 +1034,7 @@ ingress:
                     <img
                       src={formData.brand_logo_url}
                       alt="Brand Logo"
-                      style={{ height: '38px', width: '38px', borderRadius: '8px', objectFit: 'contain', background: 'rgba(0,0,0,0.35)', padding: '3px' }}
+                      style={{ height: '38px', width: '38px', borderRadius: '8px', objectFit: 'contain', background: 'var(--surface-panel-muted)', border: '1px solid var(--glass-border)', padding: '3px' }}
                     />
                   ) : (
                     <div
@@ -1012,7 +1059,7 @@ ingress:
                       Used across the Web UI, agent installer GUI, and endpoint system tray (can be overridden per Client, Site, or Role in Policies).
                     </div>
                     {logoUploadMsg && (
-                      <div style={{ fontSize: '0.73rem', marginTop: '0.25rem', color: logoUploadError ? '#f87171' : '#34d399' }}>
+                      <div style={{ fontSize: '0.73rem', marginTop: '0.25rem', color: logoUploadError ? 'var(--accent-danger)' : 'var(--accent-success)' }}>
                         {logoUploadMsg}
                       </div>
                     )}
@@ -1045,7 +1092,7 @@ ingress:
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
               <div style={{ background: 'rgba(16, 185, 129, 0.1)', border: '1px solid rgba(16, 185, 129, 0.3)', padding: '0.75rem 1rem', borderRadius: '8px', fontSize: '0.78rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
                 <div>
-                  <strong style={{ color: '#34d399' }}>✓ Standalone Mode Ready:</strong>{' '}
+                  <strong style={{ color: 'var(--accent-success)' }}>✓ Standalone Mode Ready:</strong>{' '}
                   Legacy MeshCentral import is optional. Skip this step unless migrating existing MeshCentral devices.
                 </div>
                 <button
@@ -1059,7 +1106,7 @@ ingress:
               </div>
               {localMesh?.detected ? (
                 <div style={{ background: 'rgba(56, 189, 248, 0.08)', border: '1px solid rgba(56, 189, 248, 0.28)', padding: '0.75rem 1rem', borderRadius: '8px', fontSize: '0.78rem' }}>
-                  <strong style={{ color: '#38bdf8' }}>Optional Local MeshCentral Installation Detected ({localMesh.serviceName || localMesh.installDir}):</strong>{' '}
+                  <strong style={{ color: 'var(--primary)' }}>Optional Local MeshCentral Installation Detected ({localMesh.serviceName || localMesh.installDir}):</strong>{' '}
                   Connect below if you want to import devices or transition endpoints later.
                 </div>
               ) : (
@@ -1140,7 +1187,7 @@ ingress:
                     background: 'none',
                     border: 'none',
                     padding: 0,
-                    color: '#38bdf8',
+                    color: 'var(--primary)',
                     cursor: 'pointer',
                     textDecoration: 'underline',
                     fontSize: '0.74rem'
@@ -1163,7 +1210,7 @@ ingress:
               {/* 3-Option MeshCentral Login Token Helper */}
               <div
                 style={{
-                  background: 'rgba(15, 23, 42, 0.45)',
+                  background: 'var(--surface-panel-muted)',
                   border: '1px solid var(--glass-border)',
                   borderRadius: '10px',
                   padding: '0.85rem 1rem',
@@ -1173,7 +1220,7 @@ ingress:
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#e2e8f0', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                     <KeyRound size={14} color="var(--primary)" />
                     <span>How to Get a 2FA-Safe MeshCentral Login Token</span>
                   </div>
@@ -1236,7 +1283,7 @@ ingress:
                       <div className="form-group">
                         <label
                           className="form-label"
-                          style={{ fontSize: '0.72rem', color: autoMs2TotpRequired ? '#fbbf24' : undefined }}
+                          style={{ fontSize: '0.72rem', color: autoMs2TotpRequired ? 'var(--accent-warning)' : undefined }}
                         >
                           {autoMs2TotpRequired ? '2FA TOTP Required' : '2FA Code (if enabled)'}
                         </label>
@@ -1246,7 +1293,7 @@ ingress:
                           placeholder="123456"
                           value={autoMs2Totp}
                           onChange={(e) => setAutoMs2Totp(e.target.value)}
-                          style={autoMs2TotpRequired ? { borderColor: '#f59e0b' } : undefined}
+                          style={autoMs2TotpRequired ? { borderColor: 'var(--accent-warning)' } : undefined}
                         />
                       </div>
                       <button
@@ -1261,7 +1308,7 @@ ingress:
                       </button>
                     </div>
                     {autoTokenMsg && (
-                      <div style={{ fontSize: '0.76rem', color: autoTokenIsError ? '#f87171' : '#34d399', fontWeight: 600 }}>
+                      <div style={{ fontSize: '0.76rem', color: autoTokenIsError ? 'var(--accent-danger)' : 'var(--accent-success)', fontWeight: 600 }}>
                         {autoTokenMsg}
                       </div>
                     )}
@@ -1270,7 +1317,7 @@ ingress:
 
                 {tokenGuideTab === 'cli' && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                    <div style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
+                    <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
                       Run on your MeshCentral 2 server (omit <code>--token 123456</code> if 2FA is disabled on that account):
                     </div>
                     {(() => {
@@ -1286,9 +1333,9 @@ ingress:
                               margin: 0,
                               padding: '0.65rem 0.75rem',
                               borderRadius: '8px',
-                              background: 'rgba(2, 6, 23, 0.72)',
-                              border: '1px solid rgba(148, 163, 184, 0.2)',
-                              color: '#e2e8f0',
+                              background: 'var(--surface-code-bg)',
+                              border: '1px solid var(--glass-border)',
+                              color: 'var(--text-main)',
                               fontSize: '0.72rem',
                               overflowX: 'auto',
                               whiteSpace: 'pre-wrap'
@@ -1303,7 +1350,8 @@ ingress:
                             onClick={async () => {
                               await copyToClipboard(cliCmd);
                               setCopiedCliCmd(true);
-                              setTimeout(() => setCopiedCliCmd(false), 2000);
+                              if (cliCopyTimerRef.current !== null) clearTimeout(cliCopyTimerRef.current);
+                              cliCopyTimerRef.current = window.setTimeout(() => setCopiedCliCmd(false), 2000);
                             }}
                           >
                             {copiedCliCmd ? <Check size={12} /> : <Copy size={12} />}
@@ -1367,14 +1415,14 @@ ingress:
                           <span>{applyingLocalCfg ? 'Backing up & Saving...' : 'Backup & Apply to Local config.json'}</span>
                         </button>
                         {localCfgMsg && (
-                          <span style={{ fontSize: '0.74rem', color: localCfgIsError ? '#f87171' : '#34d399', fontWeight: 600 }}>
+                          <span style={{ fontSize: '0.74rem', color: localCfgIsError ? 'var(--accent-danger)' : 'var(--accent-success)', fontWeight: 600 }}>
                             {localCfgMsg}
                           </span>
                         )}
                       </div>
                     </>
                   ) : (
-                    <div style={{ fontSize: '0.73rem', color: '#fbbf24' }}>
+                    <div style={{ fontSize: '0.73rem', color: 'var(--accent-warning)' }}>
                       {!localMesh.configWritable
                         ? 'Local config.json is not writable by the Vitrine service user; add "allowFraming": true under "settings" manually if needed.'
                         : 'Local config.json contains comments/JSONC syntax; edit manually under "settings" to preserve comments.'}
@@ -1394,7 +1442,7 @@ ingress:
                     alignItems: 'center',
                     gap: '0.6rem',
                     fontSize: '0.82rem',
-                    color: '#f87171'
+                    color: 'var(--accent-danger)'
                   }}
                 >
                   <AlertCircle size={16} style={{ flexShrink: 0 }} />
@@ -1405,8 +1453,8 @@ ingress:
               {discoveryResult && discoveryResult.reachable && discoveryResult.authenticated !== false && (
                 <div
                   style={{
-                    background: 'rgba(0, 0, 0, 0.28)',
-                    border: '1px solid rgba(0, 242, 254, 0.3)',
+                    background: 'var(--surface-panel-muted)',
+                    border: '1px solid var(--glass-border)',
                     borderRadius: '10px',
                     padding: '1rem',
                     display: 'flex',
@@ -1414,7 +1462,7 @@ ingress:
                     gap: '0.85rem'
                   }}
                 >
-                  <div style={{ fontSize: '0.82rem', color: '#7dd3fc', fontWeight: 600 }}>
+                  <div style={{ fontSize: '0.82rem', color: 'var(--primary)', fontWeight: 600 }}>
                     ✓ {discoveryResult.summary}
                   </div>
 
@@ -1484,7 +1532,7 @@ ingress:
                       <span>{importingMesh ? 'Importing Endpoints...' : 'Execute MeshCentral Import & Save Queue Preferences'}</span>
                     </button>
                     {importSummary && (
-                      <span style={{ fontSize: '0.76rem', color: importIsError ? '#f87171' : '#34d399', fontWeight: 600 }}>
+                      <span style={{ fontSize: '0.76rem', color: importIsError ? 'var(--accent-danger)' : 'var(--accent-success)', fontWeight: 600 }}>
                         {importSummary}
                       </span>
                     )}
@@ -1534,7 +1582,12 @@ ingress:
                   <select
                     className="glass-select"
                     value={formData.code_signing_auth_mode || 'none'}
-                    onChange={(e) => setFormData({ ...formData, code_signing_auth_mode: e.target.value as any })}
+                    onChange={(e) =>
+                      setFormData({
+                        ...formData,
+                        code_signing_auth_mode: e.target.value as 'none' | 'bearer' | 'x_api_key' | 'custom_header'
+                      })
+                    }
                   >
                     <option value="none">None (Trusted LAN)</option>
                     <option value="bearer">Bearer Token</option>
@@ -1656,7 +1709,7 @@ ingress:
                     padding: '0.75rem 1rem',
                     borderRadius: '8px',
                     fontSize: '0.8rem',
-                    color: signerIsError ? '#f87171' : '#34d399'
+                    color: signerIsError ? 'var(--accent-danger)' : 'var(--accent-success)'
                   }}
                 >
                   {signerIsError ? '⚠ ' : '✓ '}
@@ -1746,17 +1799,18 @@ ingress:
                       const ok = await copyToClipboard(getGeneratedProxyConfig());
                       if (ok) {
                         setCopiedProxyConfig(true);
-                        setTimeout(() => setCopiedProxyConfig(false), 2000);
+                        if (proxyCopyTimerRef.current !== null) clearTimeout(proxyCopyTimerRef.current);
+                        proxyCopyTimerRef.current = window.setTimeout(() => setCopiedProxyConfig(false), 2000);
                       }
                     }}
                   >
-                    {copiedProxyConfig ? <Check size={12} color="#10b981" /> : <Copy size={12} />}
+                    {copiedProxyConfig ? <Check size={12} style={{ color: 'var(--accent-success)' }} /> : <Copy size={12} />}
                     <span>{copiedProxyConfig ? 'Copied!' : 'Copy Config'}</span>
                   </button>
                 </div>
                 <pre
                   style={{
-                    background: 'rgba(0,0,0,0.45)',
+                    background: 'var(--surface-code-bg)',
                     border: '1px solid var(--glass-border)',
                     borderRadius: '8px',
                     padding: '0.75rem',
@@ -1833,6 +1887,15 @@ ingress:
                   />
                 </div>
               </div>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.8rem', cursor: 'pointer', color: 'var(--text-main)' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(formData.smtp_tls ?? true)}
+                  onChange={(e) => setFormData({ ...formData, smtp_tls: e.target.checked ? 1 : 0 })}
+                />
+                <span>Use TLS / STARTTLS encryption for outbound SMTP alert relay</span>
+              </label>
 
               <div
                 style={{
@@ -1923,7 +1986,7 @@ ingress:
                       border: `1px solid ${
                         smtpTestIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'
                       }`,
-                      color: smtpTestIsError ? '#f87171' : '#34d399'
+                      color: smtpTestIsError ? 'var(--accent-danger)' : 'var(--accent-success)'
                     }}
                   >
                     {smtpTestIsError ? (
@@ -2006,9 +2069,9 @@ ingress:
                           ? `✓ OIDC Discovery verified (${res.issuer}) — Auth endpoint ready.`
                           : `OIDC check failed: ${res.error || 'Unable to fetch .well-known/openid-configuration'}`
                       );
-                    } catch (err: any) {
+                    } catch (err: unknown) {
                       setOidcIsError(true);
-                      setOidcTestMsg(`OIDC check failed: ${err?.message || 'Unable to reach OIDC issuer'}`);
+                      setOidcTestMsg(`OIDC check failed: ${err instanceof Error ? err.message : 'Unable to reach OIDC issuer'}`);
                     } finally {
                       setTestingOidc(false);
                     }
@@ -2075,7 +2138,7 @@ ingress:
                     borderRadius: '8px',
                     background: oidcIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
                     border: `1px solid ${oidcIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
-                    color: oidcIsError ? '#f87171' : '#34d399',
+                    color: oidcIsError ? 'var(--accent-danger)' : 'var(--accent-success)',
                     fontSize: '0.78rem'
                   }}
                 >
@@ -2096,7 +2159,7 @@ ingress:
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem', fontWeight: 700, color: '#fbbf24' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem', fontWeight: 700, color: 'var(--accent-warning)' }}>
                     <AlertTriangle size={16} />
                     <span>IMPORTANT: Escrow Your Backup Encryption Passphrase Offline</span>
                   </div>
@@ -2105,7 +2168,7 @@ ingress:
                       type="button"
                       id="oobe-reveal-backup-key-btn"
                       className="btn-glass"
-                      style={{ fontSize: '0.74rem', padding: '0.28rem 0.65rem', borderColor: 'rgba(245, 158, 11, 0.45)', color: '#fbbf24' }}
+                      style={{ fontSize: '0.74rem', padding: '0.28rem 0.65rem', borderColor: 'rgba(245, 158, 11, 0.45)', color: 'var(--accent-warning)' }}
                       disabled={revealingBackupKey}
                       onClick={handleRevealWizardBackupKey}
                     >
@@ -2129,7 +2192,7 @@ ingress:
                       borderRadius: '6px',
                       background: 'rgba(239, 68, 68, 0.14)',
                       border: '1px solid rgba(239, 68, 68, 0.35)',
-                      color: '#f87171',
+                      color: 'var(--accent-danger)',
                       fontSize: '0.76rem'
                     }}
                   >
@@ -2149,7 +2212,7 @@ ingress:
                       borderRadius: '6px',
                       background: 'rgba(16, 185, 129, 0.12)',
                       border: '1px solid rgba(16, 185, 129, 0.35)',
-                      color: '#34d399',
+                      color: 'var(--accent-success)',
                       fontSize: '0.76rem'
                     }}
                   >
@@ -2175,11 +2238,12 @@ ingress:
                         const ok = await copyToClipboard(revealedWizardBackupKey);
                         if (ok) {
                           setCopiedWizardBackupKey(true);
-                          setTimeout(() => setCopiedWizardBackupKey(false), 2000);
+                          if (backupCopyTimerRef.current !== null) clearTimeout(backupCopyTimerRef.current);
+                          backupCopyTimerRef.current = window.setTimeout(() => setCopiedWizardBackupKey(false), 2000);
                         }
                       }}
                     >
-                      {copiedWizardBackupKey ? <Check size={13} color="#10b981" /> : <Copy size={13} />}
+                      {copiedWizardBackupKey ? <Check size={13} style={{ color: 'var(--accent-success)' }} /> : <Copy size={13} />}
                       <span>{copiedWizardBackupKey ? 'Copied' : 'Copy'}</span>
                     </button>
                     <button
@@ -2230,9 +2294,9 @@ ingress:
                         } else {
                           setBackupKeyError(res.error || 'Failed to mark backup recovery key as escrowed.');
                         }
-                      } catch (err: any) {
+                      } catch (err: unknown) {
                         setBackupKeyError(
-                          err?.message || 'Unable to reach Vitrine server while acknowledging backup key.'
+                          err instanceof Error ? err.message : 'Unable to reach Vitrine server while acknowledging backup key.'
                         );
                       } finally {
                         setAcknowledgingBackupKey(false);
@@ -2290,7 +2354,7 @@ ingress:
                   </div>
                 </div>
 
-                <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem', cursor: 'pointer', color: '#34d399', fontWeight: 600 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem', cursor: 'pointer', color: 'var(--accent-success)', fontWeight: 600 }}>
                   <input
                     type="checkbox"
                     checked={createInitialBackup}
@@ -2313,7 +2377,7 @@ ingress:
                 borderRadius: '8px',
                 background: 'rgba(239, 68, 68, 0.14)',
                 border: '1px solid rgba(239, 68, 68, 0.35)',
-                color: '#f87171',
+                color: 'var(--accent-danger)',
                 fontSize: '0.82rem'
               }}
             >
@@ -2361,20 +2425,23 @@ ingress:
       {guideOpenForStep !== null && STEP_GUIDES[guideOpenForStep] && (
         <div
           className="modal-backdrop"
-          style={{ zIndex: 1200, background: 'rgba(0, 0, 0, 0.78)' }}
+          style={{ zIndex: 1200 }}
           onClick={() => setGuideOpenForStep(null)}
         >
           <div
             className="glass-modal glass-modal-md"
+            role="dialog"
+            aria-modal="true"
+            aria-label={STEP_GUIDES[guideOpenForStep].title}
             style={{ maxWidth: '680px' }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-header">
               <div className="modal-title">
-                <HelpCircle size={20} color="#00f2fe" />
+                <HelpCircle size={20} style={{ color: 'var(--primary)' }} />
                 <span>{STEP_GUIDES[guideOpenForStep].title}</span>
               </div>
-              <button className="btn-glass btn-icon" onClick={() => setGuideOpenForStep(null)}>
+              <button type="button" className="btn-glass btn-icon" onClick={() => setGuideOpenForStep(null)} aria-label="Close step guide">
                 <X size={18} />
               </button>
             </div>
@@ -2393,7 +2460,7 @@ ingress:
                 </div>
                 <pre
                   style={{
-                    background: 'rgba(0,0,0,0.55)',
+                    background: 'var(--surface-code-bg)',
                     border: '1px solid var(--glass-border)',
                     borderRadius: '8px',
                     padding: '0.85rem',
@@ -2440,11 +2507,19 @@ ingress:
           setPendingMfaAction('save');
           if (action === 'local_cfg') {
             handleApplyLocalConfig();
+          } else if (action === 'live_sign') {
+            handleWizardLiveTestSign();
           } else {
             handleSave();
           }
         }}
-        title={pendingMfaAction === 'local_cfg' ? 'Verify Identity: Update Local MeshCentral Configuration' : 'Verify Identity: Complete Guided Setup'}
+        title={
+          pendingMfaAction === 'local_cfg'
+            ? 'Verify Identity: Update Local MeshCentral Configuration'
+            : pendingMfaAction === 'live_sign'
+              ? 'Verify Identity: Save & Run Live Code-Signing Probe'
+              : 'Verify Identity: Complete Guided Setup'
+        }
         description="Enter your 6-digit authenticator code or recovery code to authorize this configuration update."
         secretType="system_settings"
       />

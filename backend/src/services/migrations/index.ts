@@ -54,7 +54,7 @@ const meshCentralMigrationProvider: MigrationProvider = {
 
     const rows = db.prepare(sql).all(...params) as any[];
     return rows.map((row) => {
-      const wsLive = agentSocketHub.isConnected(row.id) || Boolean(row.ws_connected);
+      const wsLive = agentSocketHub.isConnected(row.id);
       const meshNode = row.mesh_node_id ? String(row.mesh_node_id).trim() : '';
       const hasLegacyAgent = Boolean(meshNode && !meshNode.startsWith('native-migrated-'));
       let stage: MigrationScanItem['stage'] = 'migrated_clean';
@@ -177,27 +177,34 @@ const meshCentralMigrationProvider: MigrationProvider = {
       let cmd = '';
       if (osType === 'windows') {
         const svcNames = ['Mesh Agent', 'MeshAgent'];
+        const winDirs = ['C:\\Program Files\\Mesh Agent', 'C:\\Program Files (x86)\\Mesh Agent'];
         cmd = [
           `$ErrorActionPreference = 'SilentlyContinue'`,
-          `if (Test-Path 'C:\\Program Files\\Mesh Agent\\MeshAgent.exe') { Start-Process -FilePath 'C:\\Program Files\\Mesh Agent\\MeshAgent.exe' -ArgumentList '-fulluninstall' -Wait -WindowStyle Hidden }`,
+          ...winDirs.map((dir) => {
+            const exePath = `${dir}\\MeshAgent.exe`;
+            return `if (Test-Path ${quotePowerShellLiteral(exePath)}) { Start-Process -FilePath ${quotePowerShellLiteral(exePath)} -ArgumentList '-fulluninstall' -Wait -WindowStyle Hidden }`;
+          }),
           ...svcNames.map((n) => `Stop-Service -Name ${quotePowerShellLiteral(n)} -Force; sc.exe delete ${quotePowerShellLiteral(n)} | Out-Null`),
-          `Remove-Item -LiteralPath 'C:\\Program Files\\Mesh Agent' -Recurse -Force -ErrorAction SilentlyContinue`,
-          `Write-Output 'MESHAGENT_REMOVED'`
+          ...winDirs.map((dir) => `Remove-Item -LiteralPath ${quotePowerShellLiteral(dir)} -Recurse -Force -ErrorAction SilentlyContinue`),
+          `$stillExists = (Test-Path 'C:\\Program Files\\Mesh Agent\\MeshAgent.exe') -or (Test-Path 'C:\\Program Files (x86)\\Mesh Agent\\MeshAgent.exe') -or [bool](Get-Service -Name 'Mesh Agent','MeshAgent' -ErrorAction SilentlyContinue)`,
+          `if (-not $stillExists) { Write-Output 'MESHAGENT_REMOVED' } else { Write-Error 'MeshAgent binary or service still present'; exit 1 }`
         ].join('; ');
       } else if (osType === 'macos') {
         cmd = [
           `launchctl bootout system/meshagent 2>/dev/null || launchctl unload -w /Library/LaunchDaemons/meshagent.plist 2>/dev/null || true`,
-          `/usr/local/mesh_services/meshagent/meshagent -fulluninstall 2>/dev/null || true`,
-          `rm -rf /usr/local/mesh_services/meshagent /Library/LaunchDaemons/meshagent.plist`,
-          `echo MESHAGENT_REMOVED`
+          `[ -x /usr/local/mesh_services/meshagent/meshagent ] && /usr/local/mesh_services/meshagent/meshagent -fulluninstall 2>/dev/null || true`,
+          `[ -x /opt/meshagent/meshagent ] && /opt/meshagent/meshagent -fulluninstall 2>/dev/null || true`,
+          `rm -rf /usr/local/mesh_services/meshagent /opt/meshagent /Library/LaunchDaemons/meshagent.plist`,
+          `if [ ! -e /usr/local/mesh_services/meshagent/meshagent ] && [ ! -e /opt/meshagent/meshagent ] && [ ! -e /Library/LaunchDaemons/meshagent.plist ]; then echo MESHAGENT_REMOVED; else echo MESHAGENT_STILL_PRESENT >&2; exit 1; fi`
         ].join('; ');
       } else {
         cmd = [
           `systemctl disable --now meshagent 2>/dev/null || true`,
-          `/usr/local/mesh_services/meshagent/meshagent -fulluninstall 2>/dev/null || true`,
+          `[ -x /usr/local/mesh_services/meshagent/meshagent ] && /usr/local/mesh_services/meshagent/meshagent -fulluninstall 2>/dev/null || true`,
+          `[ -x /opt/meshagent/meshagent ] && /opt/meshagent/meshagent -fulluninstall 2>/dev/null || true`,
           `rm -rf /usr/local/mesh_services/meshagent /etc/systemd/system/meshagent.service ${quoteBashLiteral('/opt/meshagent')}`,
           `systemctl daemon-reload 2>/dev/null || true`,
-          `echo MESHAGENT_REMOVED`
+          `if [ ! -e /usr/local/mesh_services/meshagent/meshagent ] && [ ! -e /etc/systemd/system/meshagent.service ] && [ ! -e /opt/meshagent/meshagent ]; then echo MESHAGENT_REMOVED; else echo MESHAGENT_STILL_PRESENT >&2; exit 1; fi`
         ].join('; ');
       }
 
@@ -207,7 +214,7 @@ const meshCentralMigrationProvider: MigrationProvider = {
         timeoutMs: 20_000
       });
 
-      const ok = Boolean(rpcRes && rpcRes.live && rpcRes.output.includes('MESHAGENT_REMOVED'));
+      const ok = Boolean(rpcRes && rpcRes.live && rpcRes.exitCode === 0 && rpcRes.output.includes('MESHAGENT_REMOVED'));
       if (ok) {
         try {
           db.prepare(

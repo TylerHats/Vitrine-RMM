@@ -1,13 +1,22 @@
 import crypto from 'crypto';
 import net from 'net';
 import fs from 'fs';
-import { db, APP_VERSION } from '../../db/index.js';
+import path from 'path';
+import { db, APP_VERSION, DATA_DIR_PATH } from '../../db/index.js';
 import { encryptVaultSecret, decryptVaultSecret } from '../vault/index.js';
 import { codeSigningService } from '../signing/index.js';
 import { handleAgentCheckInOrWake } from '../offboarding/index.js';
-import { resolveEffectiveDevicePolicy } from '../policy/index.js';
+import { buildEffectiveTrayConfigForDevice, type EffectiveTrayConfigPayload } from '../policy/index.js';
 import { recordDeviceTelemetrySample } from '../telemetry/index.js';
 import { ingestScriptCustomFieldsFromOutput } from '../automation/customFields.js';
+import {
+  clearOtaPlatformCache,
+  compareSemver,
+  isArm64Architecture,
+  isWithinMaintenanceWindow,
+  resolveEffectiveAgentUpdatePolicy,
+  resolveOtaPlatformMeta
+} from '../updater/agentRollout.js';
 
 export interface AgentCheckinPayload {
   deviceId?: string;
@@ -57,6 +66,10 @@ export interface AgentCheckinPayload {
   networkMbps?: number;
   hardwareDetails?: Record<string, any>;
   companionVersion?: string;
+  trayVersion?: string;
+  protocolVersion?: number;
+  otaStatus?: string;
+  otaRollbackReason?: string;
   agentVariant?: string;
   ipAddress?: string;
   publicIp?: string;
@@ -146,6 +159,11 @@ export function resolvePublicIpForDevice(
 
 const otaBinarySha256Cache = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
 
+export function invalidateOtaShaCache(): void {
+  otaBinarySha256Cache.clear();
+  clearOtaPlatformCache();
+}
+
 function getCachedFileSha256(filePath: string): string {
   const st = fs.statSync(filePath);
   const cached = otaBinarySha256Cache.get(filePath);
@@ -157,34 +175,76 @@ function getCachedFileSha256(filePath: string): string {
   return sha256;
 }
 
+export function hydrateTaskPayloadForDispatch(
+  taskType: string,
+  rawPayload: Record<string, any> | string | null | undefined,
+  isSigningEnabled: boolean
+): { payload: Record<string, any>; payload_json: string } {
+  const base =
+    typeof rawPayload === 'string'
+      ? safeJsonParse<Record<string, any>>(rawPayload, {})
+      : rawPayload && typeof rawPayload === 'object'
+        ? { ...rawPayload }
+        : {};
+
+  if (typeof base.resticPasswordEncrypted === 'string' && base.resticPasswordEncrypted) {
+    const decryptedPass = decryptVaultSecret(base.resticPasswordEncrypted);
+    delete base.resticPasswordEncrypted;
+    if (decryptedPass) {
+      base.env = { ...(base.env || {}), VITRINE_PARAM_RESTIC_PASSWORD: decryptedPass };
+    }
+  }
+
+  if (base.encryptedEnv) {
+    const decryptedEnv: Record<string, string> = {};
+    if (typeof base.encryptedEnv === 'string') {
+      const jsonStr = decryptVaultSecret(base.encryptedEnv);
+      const parsed = safeJsonParse<Record<string, any>>(jsonStr, {});
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v !== undefined && v !== null) decryptedEnv[k] = String(v);
+      }
+    } else if (typeof base.encryptedEnv === 'object' && !Array.isArray(base.encryptedEnv)) {
+      for (const [k, v] of Object.entries(base.encryptedEnv)) {
+        if (typeof v === 'string' && v) {
+          const dec = decryptVaultSecret(v);
+          if (dec) decryptedEnv[k] = dec;
+        }
+      }
+    }
+    delete base.encryptedEnv;
+    if (Object.keys(decryptedEnv).length > 0) {
+      base.env = { ...(base.env || {}), ...decryptedEnv };
+    }
+  }
+
+  if (
+    !isSigningEnabled &&
+    !base.executionPolicy &&
+    ['script', 'run_script', 'patch_scan', 'patch_install', 'software_deploy', 'backup_job'].includes(
+      String(taskType || '')
+    )
+  ) {
+    base.executionPolicy = 'Bypass';
+  }
+
+  return {
+    payload: base,
+    payload_json: JSON.stringify(base)
+  };
+}
+
 export function buildPendingTasksPayload(
   pendingTasks: any[],
   isSigningEnabled: boolean
 ): Array<{ id: string; type: string; task_type: string; payload: Record<string, any>; payload_json: string }> {
   return pendingTasks.map((t) => {
-    const payload = safeJsonParse<Record<string, any>>(t.payload_json, {});
-    if (typeof payload.resticPasswordEncrypted === 'string' && payload.resticPasswordEncrypted) {
-      const decryptedPass = decryptVaultSecret(payload.resticPasswordEncrypted);
-      delete payload.resticPasswordEncrypted;
-      if (decryptedPass) {
-        payload.env = { ...(payload.env || {}), VITRINE_PARAM_RESTIC_PASSWORD: decryptedPass };
-      }
-    }
-    if (
-      !isSigningEnabled &&
-      !payload.executionPolicy &&
-      ['script', 'run_script', 'patch_scan', 'patch_install', 'software_deploy', 'backup_job'].includes(
-        String(t.task_type || '')
-      )
-    ) {
-      payload.executionPolicy = 'Bypass';
-    }
+    const hydrated = hydrateTaskPayloadForDispatch(t.task_type, t.payload_json, isSigningEnabled);
     return {
       id: t.id,
       type: t.task_type,
       task_type: t.task_type,
-      payload,
-      payload_json: JSON.stringify(payload)
+      payload: hydrated.payload,
+      payload_json: hydrated.payload_json
     };
   });
 }
@@ -203,8 +263,9 @@ export function processAgentCheckin(
   const reqIp = normalizeIpAddress(remoteIp);
   const reqIsLoopback = isLoopbackIp(reqIp);
   const rawIp = body.ipAddress != null ? normalizeIpAddress(body.ipAddress) : '';
-  const reportedIsLoopback = isLoopbackIp(rawIp);
-  const safeCheckinIp = rawIp && (!reportedIsLoopback || reqIsLoopback) ? rawIp : null;
+  const isValidIp = Boolean(rawIp && net.isIP(rawIp) !== 0);
+  const reportedIsLoopback = isValidIp ? isLoopbackIp(rawIp) : false;
+  const safeCheckinIp = isValidIp && (!reportedIsLoopback || reqIsLoopback) ? rawIp : null;
   const resolvedPublicIp = resolvePublicIpForDevice(body.publicIp, remoteIp, dev.public_ip);
 
   const effRamTotal =
@@ -259,6 +320,21 @@ export function processAgentCheckin(
       : null;
   const resolvedMac = String(body.macAddress || hwNet?.primaryMac || '').trim();
   const resolvedVariant = body.agentVariant ? String(body.agentVariant).trim().slice(0, 48) : null;
+  const resolvedProtocolVersion =
+    body.protocolVersion != null && Number.isInteger(Number(body.protocolVersion)) && Number(body.protocolVersion) >= 1
+      ? Math.min(99, Number(body.protocolVersion))
+      : null;
+  const resolvedTrayVersion =
+    typeof body.trayVersion === 'string' && body.trayVersion.trim() ? body.trayVersion.trim().slice(0, 32) : null;
+  const rawOtaStatus = typeof body.otaStatus === 'string' ? body.otaStatus.trim().toLowerCase() : '';
+  const validOtaStatus =
+    rawOtaStatus === 'verified' || rawOtaStatus === 'rolled_back' || rawOtaStatus === 'failed' ? rawOtaStatus : null;
+  const rawOtaError =
+    validOtaStatus === 'rolled_back' || validOtaStatus === 'failed'
+      ? String(body.otaRollbackReason || 'Endpoint watchdog triggered automatic rollback').trim().slice(0, 500)
+      : validOtaStatus === 'verified'
+        ? ''
+        : null;
 
   let pendingTasks: any[] = [];
   let unreadChats: any[] = [];
@@ -293,7 +369,10 @@ export function processAgentCheckin(
         at_login_screen = COALESCE(?, at_login_screen),
         agent_privilege_mode = COALESCE(?, agent_privilege_mode),
         mdm_compliance_status = COALESCE(NULLIF(?, ''), mdm_compliance_status),
-        mdm_provider = COALESCE(NULLIF(?, ''), mdm_provider),
+        mdm_provider = CASE
+          WHEN ? = 0 THEN ''
+          ELSE COALESCE(NULLIF(?, ''), mdm_provider)
+        END,
         event_log_alerts_json = COALESCE(?, event_log_alerts_json),
         reboot_required = COALESCE(?, reboot_required),
         pending_reboot = COALESCE(?, pending_reboot),
@@ -311,10 +390,17 @@ export function processAgentCheckin(
         agent_transport = ?,
         ws_connected = ?,
         agent_binary_variant = COALESCE(NULLIF(?, ''), agent_binary_variant),
+        agent_protocol_version = COALESCE(?, agent_protocol_version),
+        tray_version = COALESCE(NULLIF(?, ''), tray_version),
+        last_ota_status = COALESCE(?, last_ota_status),
+        last_ota_at = CASE WHEN ? IS NOT NULL THEN CURRENT_TIMESTAMP ELSE last_ota_at END,
+        last_ota_error = CASE WHEN ? = 'verified' THEN NULL WHEN ? IS NOT NULL THEN ? ELSE last_ota_error END,
         last_seen = CURRENT_TIMESTAMP
       WHERE id = ?
     `).run(
-      body.companionVersion || '3.1.0',
+      body.companionVersion && String(body.companionVersion).trim()
+        ? String(body.companionVersion).trim().slice(0, 32)
+        : null,
       body.osVersion ?? null,
       body.osBuild ?? '',
       safeCheckinIp,
@@ -339,7 +425,8 @@ export function processAgentCheckin(
       typeof body.atLoginScreen === 'boolean' ? (body.atLoginScreen ? 1 : 0) : null,
       typeof body.isElevated === 'boolean' ? (body.isElevated ? 'admin' : 'standard') : null,
       typeof body.mdmEnrolled === 'boolean' ? (body.mdmEnrolled ? 'Compliant / Enrolled' : 'Unmanaged') : '',
-      body.mdmProvider ? String(body.mdmProvider).slice(0, 64) : '',
+      body.mdmEnrolled === false ? 0 : 1,
+      body.mdmEnrolled === false ? '' : body.mdmProvider ? String(body.mdmProvider).slice(0, 64) : '',
       Array.isArray(body.eventLogAlerts) ? JSON.stringify(body.eventLogAlerts.slice(-50)) : null,
       rebootInt,
       rebootInt,
@@ -354,8 +441,31 @@ export function processAgentCheckin(
       transport,
       transport === 'wss' ? 1 : 0,
       resolvedVariant || '',
+      resolvedProtocolVersion,
+      resolvedTrayVersion || '',
+      validOtaStatus,
+      validOtaStatus,
+      validOtaStatus,
+      validOtaStatus,
+      rawOtaError,
       dev.id
     );
+
+    if (validOtaStatus === 'rolled_back' || validOtaStatus === 'verified') {
+      try {
+        db.prepare(
+          `INSERT INTO audit_logs (id, username, device_id, action, details)
+           VALUES (?, 'agent-watchdog', ?, ?, ?)`
+        ).run(
+          `aud-ota-${crypto.randomUUID().slice(0, 8)}`,
+          dev.id,
+          validOtaStatus === 'verified' ? 'Agent OTA Update Verified' : 'Agent OTA Rolled Back Automatically',
+          validOtaStatus === 'verified'
+            ? `Endpoint '${dev.hostname || dev.id}' checked in cleanly after OTA update (agent v${body.companionVersion || 'unknown'}).`
+            : `Endpoint '${dev.hostname || dev.id}' automatically rolled back OTA update: ${rawOtaError || 'handshake timeout'}.`
+        );
+      } catch {}
+    }
 
     const parsedNetRx =
       body.netRxMbps != null && Number.isFinite(Number(body.netRxMbps))
@@ -408,7 +518,7 @@ export function processAgentCheckin(
       }
     }
 
-    if (Array.isArray(body.installedSoftware) && body.installedSoftware.length > 0) {
+    if (Array.isArray(body.installedSoftware)) {
       const upsertSw = db.prepare(`
         INSERT INTO software_inventory (id, device_id, name, version, publisher, package_manager, uninstall_command, install_date)
         VALUES (?, ?, ?, ?, ?, ?, ?, date('now'))
@@ -418,14 +528,18 @@ export function processAgentCheckin(
           package_manager = COALESCE(NULLIF(excluded.package_manager, ''), software_inventory.package_manager),
           uninstall_command = COALESCE(NULLIF(excluded.uninstall_command, ''), software_inventory.uninstall_command)
       `);
+      const reportedNames: string[] = [];
       for (const sw of body.installedSoftware.slice(0, 300)) {
-        if (!sw.name) continue;
+        if (!sw?.name) continue;
         const cleanName = String(sw.name).trim().slice(0, 180);
         if (!cleanName) continue;
+        reportedNames.push(cleanName);
         const rawUninst = sw.uninstallCommand ? String(sw.uninstallCommand).trim().slice(0, 500) : '';
-        // Strip untrusted HKCU or shell-metacharacter uninstall strings at ingestion (C9)
+        // Strip untrusted HKCU, quotes, grouping, or shell/PowerShell metacharacter uninstall strings at ingestion (C9)
         const safeUninst =
-          !rawUninst || /hkcu|\\users\\|[&|;`$><\r\n%]/i.test(rawUninst) ? '' : rawUninst;
+          !rawUninst || /hkcu|\\users\\|[&|;`$><\r\n%'"(){}\u2018\u2019\u201A\u201B\u201C\u201D\0^@#!\[\]]/i.test(rawUninst)
+            ? ''
+            : rawUninst;
         upsertSw.run(
           `sw-${crypto.randomUUID().slice(0, 8)}`,
           dev.id,
@@ -435,6 +549,16 @@ export function processAgentCheckin(
           String(sw.packageManager || '').slice(0, 24),
           safeUninst
         );
+      }
+
+      const uniqueNames = Array.from(new Set(reportedNames));
+      if (uniqueNames.length > 0) {
+        const placeholders = uniqueNames.map(() => '?').join(', ');
+        db.prepare(
+          `DELETE FROM software_inventory WHERE device_id = ? AND name COLLATE NOCASE NOT IN (${placeholders})`
+        ).run(dev.id, ...uniqueNames);
+      } else {
+        db.prepare('DELETE FROM software_inventory WHERE device_id = ?').run(dev.id);
       }
     }
 
@@ -467,67 +591,118 @@ export function processAgentCheckin(
       `)
       .all(dev.id) as any[];
     if (unreadChats.length > 0) {
-      db.prepare("UPDATE chat_messages SET read_status = 1 WHERE device_id = ? AND sender_role = 'technician'").run(dev.id);
+      const chatIds = unreadChats.map((c) => c.id).filter(Boolean);
+      if (chatIds.length > 0) {
+        const placeholders = chatIds.map(() => '?').join(', ');
+        db.prepare(`UPDATE chat_messages SET read_status = 1 WHERE id IN (${placeholders})`).run(...chatIds);
+      }
     }
   });
   checkinTx();
 
   const lifecycle = handleAgentCheckInOrWake(dev.id, 'wake_checkin');
 
-  let trayConfig: Record<string, unknown> | null = null;
+  let trayConfig: EffectiveTrayConfigPayload | null = null;
   try {
-    const effPolicy = resolveEffectiveDevicePolicy(dev.id);
-    trayConfig = {
-      brandName: effPolicy.trayBrandName,
-      iconUrl: effPolicy.trayIconUrl,
-      themeMode: effPolicy.trayThemeMode,
-      enabled: effPolicy.trayEnabled,
-      tooltip: effPolicy.trayTooltip,
-      supportUrl: effPolicy.traySupportUrl,
-      supportPhone: effPolicy.traySupportPhone,
-      supportEmail: effPolicy.traySupportEmail,
-      menuItems: effPolicy.trayMenuItems
-    };
+    trayConfig = buildEffectiveTrayConfigForDevice(dev.id);
   } catch {
     trayConfig = null;
   }
 
   const signingRow =
-    ((db.prepare('SELECT code_signing_enabled FROM settings WHERE id = 1').get() || {}) as {
+    ((db.prepare('SELECT code_signing_enabled, code_signing_strict_verify FROM settings WHERE id = 1').get() || {}) as {
       code_signing_enabled?: number;
+      code_signing_strict_verify?: number;
     });
   const isSigningEnabled = Boolean(signingRow?.code_signing_enabled);
+  const strictVerify = isSigningEnabled && Boolean(signingRow?.code_signing_strict_verify ?? 1);
 
   // Advertise OTA update if the enrolled native agent's reported version is older than server APP_VERSION
+  // and policy permits automated OTA updates
   const reportedVer = String(body.companionVersion || '').replace(/^v/i, '').replace(/-.*$/, '').trim();
+  const targetVerClean = APP_VERSION.replace(/^v/i, '').replace(/-.*$/, '').trim();
   let otaUpdate: { available: boolean; targetVersion: string; sha256?: string; signed?: boolean } | null = null;
-  if (reportedVer && reportedVer !== APP_VERSION && /^\d+\.\d+\.\d+/.test(reportedVer)) {
-    const osNorm = String(dev.os_type || '').toLowerCase();
-    const tplName =
-      osNorm === 'windows'
-        ? 'vitrine-companion-template.exe'
-        : null;
-    if (tplName) {
-      const resolvedTpl = codeSigningService.getSignedOrRawTemplatePath(tplName);
-      if (resolvedTpl && fs.existsSync(resolvedTpl.path)) {
-        try {
-          const sha256 = getCachedFileSha256(resolvedTpl.path);
-          otaUpdate = {
-            available: true,
-            targetVersion: APP_VERSION,
-            sha256,
-            signed: resolvedTpl.signed
-          };
-        } catch {}
+  if (reportedVer && /^\d+\.\d+\.\d+/.test(reportedVer) && compareSemver(reportedVer, targetVerClean) < 0) {
+    let policyPermitsOta = true;
+    try {
+      const updatePolicy = resolveEffectiveAgentUpdatePolicy(dev);
+      if (updatePolicy.mode === 'manual_only' || updatePolicy.mode === 'pinned') {
+        policyPermitsOta = false;
+      } else if (updatePolicy.mode === 'scheduled_window' && !isWithinMaintenanceWindow(updatePolicy)) {
+        policyPermitsOta = false;
       }
-    } else if (osNorm === 'linux') {
-      otaUpdate = { available: true, targetVersion: APP_VERSION };
+    } catch {
+      policyPermitsOta = true;
+    }
+
+    if (policyPermitsOta) {
+      const osNorm = String(dev.os_type || '').toLowerCase();
+      if (osNorm === 'windows') {
+        const winMeta = resolveOtaPlatformMeta('windows', { device: dev });
+        if (winMeta && (!strictVerify || winMeta.signed)) {
+          try {
+            const sha256 = winMeta.filePath && fs.existsSync(winMeta.filePath)
+              ? getCachedFileSha256(winMeta.filePath)
+              : winMeta.sha256;
+            otaUpdate = {
+              available: true,
+              targetVersion: APP_VERSION,
+              sha256,
+              signed: winMeta.signed
+            };
+          } catch {}
+        }
+      } else if (osNorm === 'macos') {
+        const macMeta = resolveOtaPlatformMeta('macos-universal');
+        if (macMeta) {
+          try {
+            const sha256 = macMeta.filePath && fs.existsSync(macMeta.filePath)
+              ? getCachedFileSha256(macMeta.filePath)
+              : macMeta.sha256;
+            otaUpdate = {
+              available: true,
+              targetVersion: APP_VERSION,
+              sha256,
+              signed: macMeta.signed
+            };
+          } catch {}
+        }
+      } else if (osNorm === 'linux') {
+        const isArm = isArm64Architecture(
+          `${String(dev.os_version || '')} ${String(dev.cpu_model || '')} ${String(body.osVersion || '')} ${String(body.agentVariant || '')}`
+        );
+        const isHeadless = String(dev.agent_binary_variant || body.agentVariant || '').includes('headless');
+        const linuxPlat = isHeadless
+          ? isArm
+            ? 'linux-headless-arm64'
+            : 'linux-headless-x86_64'
+          : isArm
+            ? 'linux-arm64'
+            : 'linux-x86_64';
+        const linuxMeta = resolveOtaPlatformMeta(linuxPlat);
+        if (linuxMeta) {
+          try {
+            const sha256 = linuxMeta.filePath && fs.existsSync(linuxMeta.filePath)
+              ? getCachedFileSha256(linuxMeta.filePath)
+              : linuxMeta.sha256;
+            otaUpdate = {
+              available: true,
+              targetVersion: APP_VERSION,
+              sha256,
+              signed: linuxMeta.signed
+            };
+          } catch {}
+        }
+      }
     }
   }
 
   return {
     success: true,
     deviceId: dev.id,
+    serverVersion: APP_VERSION,
+    protocolVersion: 2,
+    supportedProtocolVersions: [1, 2],
     lifecycle,
     trayConfig,
     tasks: buildPendingTasksPayload(pendingTasks, isSigningEnabled),
@@ -537,11 +712,108 @@ export function processAgentCheckin(
   };
 }
 
+function redactBackupTargetSecrets(
+  text: string,
+  payload: Record<string, any>,
+  taskType?: string,
+  deviceTenantId?: string | null
+): string {
+  if (!text) return text;
+  const secrets = new Set<string>();
+  const isBackupTask = taskType === 'backup_job' || Boolean(payload.backupJobId || payload.jobId);
+  if (isBackupTask) {
+    try {
+      const rows = (deviceTenantId
+        ? db
+            .prepare(
+              'SELECT secret_encrypted, restic_password_encrypted FROM backup_storage_targets WHERE tenant_id IS NULL OR tenant_id = ?'
+            )
+            .all(deviceTenantId)
+        : db
+            .prepare('SELECT secret_encrypted, restic_password_encrypted FROM backup_storage_targets WHERE tenant_id IS NULL')
+            .all()) as Array<{ secret_encrypted?: string; restic_password_encrypted?: string }>;
+      for (const r of rows) {
+        for (const enc of [r.secret_encrypted, r.restic_password_encrypted]) {
+          if (enc) {
+            const plain = decryptVaultSecret(enc);
+            if (plain && plain.length >= 8) secrets.add(plain);
+          }
+        }
+      }
+    } catch {}
+  }
+  if (typeof payload.resticPasswordEncrypted === 'string' && payload.resticPasswordEncrypted) {
+    const plain = decryptVaultSecret(payload.resticPasswordEncrypted);
+    if (plain && plain.length >= 8) secrets.add(plain);
+  }
+  if (payload.encryptedEnv && typeof payload.encryptedEnv === 'object' && !Array.isArray(payload.encryptedEnv)) {
+    for (const [k, v] of Object.entries(payload.encryptedEnv)) {
+      if (typeof v === 'string' && v && /(PASS|SECRET|TOKEN|KEY|PW)/i.test(k)) {
+        const plain = decryptVaultSecret(v);
+        if (plain && plain.length >= 8) secrets.add(plain);
+      }
+    }
+  }
+  let out = text;
+  for (const s of secrets) {
+    out = out.split(s).join('[REDACTED]');
+  }
+  return out;
+}
+
+function parseResticSummaryOutput(stdout: string): {
+  bytesProcessed: number | null;
+  snapshotId: string | null;
+} {
+  let bytesProcessed: number | null = null;
+  let snapshotId: string | null = null;
+  const candidates = stdout.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('{'));
+  if (stdout.trim().startsWith('{')) candidates.push(stdout.trim());
+
+  for (const line of candidates) {
+    try {
+      const obj = JSON.parse(line);
+      if (!obj || typeof obj !== 'object') continue;
+      if (typeof obj.snapshot_id === 'string' && obj.snapshot_id.trim()) {
+        snapshotId = obj.snapshot_id.trim().slice(0, 64);
+      }
+      const rawBytes =
+        typeof obj.total_bytes_processed === 'number'
+          ? obj.total_bytes_processed
+          : typeof obj.original_size === 'number'
+            ? obj.original_size
+            : null;
+      if (rawBytes !== null && Number.isFinite(rawBytes) && rawBytes >= 0) {
+        bytesProcessed = Math.round(rawBytes);
+      }
+    } catch {
+      // Ignore non-JSON lines in restic output
+    }
+  }
+
+  if (bytesProcessed === null) {
+    const bytesMatch = stdout.trim().match(/(\d+)\s*$/);
+    if (bytesMatch) {
+      bytesProcessed = Number(bytesMatch[1]);
+    }
+  }
+  return { bytesProcessed, snapshotId };
+}
+
 export function processAgentTaskResult(task: any, body: AgentTaskResultPayload) {
+  const payload = safeJsonParse<Record<string, any>>(task.payload_json, {});
   const exitCode = Number(body.exitCode ?? 0);
   const finalStatus = body.status || (exitCode === 0 ? 'completed' : 'failed');
-  const stdout = String(body.stdout ?? body.output ?? '');
-  const stderr = String(body.stderr || '');
+  let deviceTenantId: string | null = task.tenant_id || null;
+  if (!deviceTenantId && task.device_id) {
+    try {
+      deviceTenantId =
+        ((db.prepare('SELECT tenant_id FROM devices WHERE id = ?').get(task.device_id) as { tenant_id?: string | null } | undefined)
+          ?.tenant_id) ?? null;
+    } catch {}
+  }
+  const stdout = redactBackupTargetSecrets(String(body.stdout ?? body.output ?? ''), payload, task.task_type, deviceTenantId);
+  const stderr = redactBackupTargetSecrets(String(body.stderr || ''), payload, task.task_type, deviceTenantId);
 
   db.prepare(`
     UPDATE agent_tasks
@@ -561,7 +833,6 @@ export function processAgentTaskResult(task: any, body: AgentTaskResultPayload) 
     task.id
   );
 
-  const payload = safeJsonParse<Record<string, any>>(task.payload_json, {});
   if (payload.executionId) {
     db.prepare(`
       UPDATE script_executions
@@ -614,16 +885,48 @@ export function processAgentTaskResult(task: any, body: AgentTaskResultPayload) 
   const backupJobId = payload.backupJobId || payload.jobId;
   if (backupJobId) {
     const combinedOut = [stdout, stderr].filter(Boolean).join('\n');
-    const bytesMatch = stdout.trim().match(/(\d+)\s*$/);
-    const parsedBytes = bytesMatch ? Number(bytesMatch[1]) : null;
+    const resticParsed = parseResticSummaryOutput(stdout);
+    const parsedBytes = resticParsed.bytesProcessed;
+    const computedSizeGb =
+      parsedBytes !== null && parsedBytes > 0 ? Number((parsedBytes / (1024 * 1024 * 1024)).toFixed(4)) : null;
     db.prepare(`
       UPDATE device_backup_jobs
       SET status = ?,
           bytes_processed = COALESCE(?, bytes_processed),
+          size_gb = COALESCE(?, size_gb),
+          snapshot_id = COALESCE(NULLIF(?, ''), snapshot_id),
           output = ?,
           completed_at = CURRENT_TIMESTAMP
       WHERE id = ?
-    `).run(exitCode === 0 ? 'completed' : 'failed', parsedBytes, combinedOut, backupJobId);
+    `).run(
+      exitCode === 0 ? 'completed' : 'failed',
+      parsedBytes,
+      computedSizeGb,
+      resticParsed.snapshotId || '',
+      combinedOut,
+      backupJobId
+    );
+  }
+
+  if (task.task_type === 'self_update' && task.device_id) {
+    if (finalStatus === 'completed' && exitCode === 0) {
+      db.prepare(`
+        UPDATE devices
+        SET last_ota_status = 'verified',
+            last_ota_at = CURRENT_TIMESTAMP,
+            last_ota_error = NULL
+        WHERE id = ?
+      `).run(task.device_id);
+    } else {
+      const otaError = (stderr || stdout || 'Agent OTA self-update failed').trim().slice(0, 500);
+      db.prepare(`
+        UPDATE devices
+        SET last_ota_status = 'failed',
+            last_ota_at = CURRENT_TIMESTAMP,
+            last_ota_error = ?
+        WHERE id = ?
+      `).run(otaError, task.device_id);
+    }
   }
 
   return { success: true, taskId: task.id, status: finalStatus };

@@ -15,12 +15,17 @@ dist-ssr/
 
 # Environment & credentials
 .env
+.env.*
 .env.local
 .env.*.local
 *.pem
 *.key
+*.crt
+*.p12
+*.pfx
 .vault-key.json
 certs/
+secrets/
 
 # Database files
 data/
@@ -35,11 +40,14 @@ data/
 .vite/
 .turbo/
 .eslintcache
+dist-macos/
+backend/windows-agent/vitrine-default.ico
 
 # Backups & temporary archives
 backups/
 scratch/
 *.bak
+vitrine-rmm-final-backup-*.tar.gz
 
 # IDE & Operating System
 .DS_Store

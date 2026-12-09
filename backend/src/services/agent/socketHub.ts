@@ -1,24 +1,109 @@
 import crypto from 'crypto';
+import { Readable } from 'stream';
 import type { FastifyRequest } from 'fastify';
-import { db } from '../../db/index.js';
+import { db, APP_VERSION } from '../../db/index.js';
 import { decryptVaultSecret, computeAgentTokenHash } from '../vault/index.js';
-import { processAgentCheckin, processAgentTaskResult } from './checkinProcessor.js';
+import {
+  processAgentCheckin,
+  processAgentTaskResult,
+  hydrateTaskPayloadForDispatch
+} from './checkinProcessor.js';
+import { buildEffectiveTrayConfigForDevice } from '../policy/index.js';
 import { mediaHub } from '../media/mediaHub.js';
 import { registerConsentPromptSender, recordAgentConsentResponse } from '../consent/index.js';
+
+const MAX_INCOMING_MEDIA_FRAME_BYTES = 4 * 1024 * 1024;
+const MAX_VFT_FRAME_BYTES = 2 * 1024 * 1024;
+const VFT_MIN_CHUNK_BYTES = 128 * 1024;
+const VFT_DEFAULT_CHUNK_BYTES = 256 * 1024;
+const VFT_MAX_CHUNK_BYTES = 256 * 1024;
+const VFT_FLAG_EOF = 0x01;
+const WSS_CHECKIN_WINDOW_MS = 60_000;
+const WSS_CHECKIN_MAX_PER_WINDOW = 12;
+const WSS_CHAT_WINDOW_MS = 60_000;
+const WSS_CHAT_MAX_PER_WINDOW = 30;
+
+export interface NativeFileItem {
+  name: string;
+  path: string;
+  size: number;
+  isDirectory: boolean;
+  modified: string;
+  permissions: string;
+}
+
+export class VftTransferError extends Error {
+  public readonly fallbackEligible: boolean;
+  constructor(message: string, fallbackEligible = false) {
+    super(message);
+    this.name = 'VftTransferError';
+    this.fallbackEligible = fallbackEligible;
+  }
+}
 
 interface ConnectedAgentSession {
   socket: any;
   deviceId: string;
   tenantId: string;
+  osType: string;
   variant: string;
+  companionVersion: string;
+  protocolVersion: number;
+  capabilities: Set<string>;
   connectedAt: number;
   lastPongAt: number;
+  cleaned: boolean;
+  cleanup?: () => void;
 }
 
 interface PendingRpcWaiter {
   deviceId: string;
   resolve: (res: { live: boolean; exitCode: number; output: string } | null) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+interface PendingFsWaiter {
+  deviceId: string;
+  kind: 'fs_list' | 'fs_op';
+  resolve: (res: any) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface ActiveUploadTransfer {
+  transferId: string;
+  deviceId: string;
+  chunkSize: number;
+  chunkCredits: number;
+  byteCredits: number;
+  hasByteCreditMode: boolean;
+  opened: boolean;
+  abortedOrErrored: Error | null;
+  onAck?: (msg: any) => void;
+  onAckReject?: (err: Error) => void;
+  onCreditWake?: () => void;
+  onComplete?: (msg: any) => void;
+  onCompleteReject?: (err: Error) => void;
+}
+
+interface ActiveDownloadTransfer {
+  transferId: string;
+  deviceId: string;
+  stream: Readable;
+  expectedOffset: bigint;
+  expectedSeq: number;
+  receivedBytes: number;
+  expectedSize: number | null;
+  rangeLength?: number;
+  expectedSha256?: string;
+  hash: crypto.Hash;
+  uncreditedChunks: number;
+  uncreditedBytes: number;
+  pausedByConsumer: boolean;
+  finished: boolean;
+  metaReceived: boolean;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  onMeta?: (meta: { size: number; totalSize: number; sha256?: string }) => void;
+  onMetaReject?: (err: Error) => void;
 }
 
 interface ActivePtyWaiter {
@@ -37,19 +122,91 @@ function constantTimeEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-class AgentSocketHub {
+function parseSemverTuple(raw?: string | null): [number, number, number] | null {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/^v/i, '')
+    .replace(/-.*$/, '');
+  const m = cleaned.match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function isVersionAtLeast(raw: string | null | undefined, minMaj: number, minMin: number, minPatch: number): boolean {
+  const t = parseSemverTuple(raw);
+  if (!t) return false;
+  if (t[0] !== minMaj) return t[0] > minMaj;
+  if (t[1] !== minMin) return t[1] > minMin;
+  return t[2] >= minPatch;
+}
+
+/**
+ * Encodes a binary VFT1 file-transfer frame:
+ * [4B "VFT1"][1B flags][1B tidLen][tidLen B transferId][4B seq uint32 BE][8B offset uint64 BE][raw payload]
+ */
+function encodeVftFrame(transferId: string, flags: number, seq: number, offset: bigint, payload: Buffer): Buffer {
+  const tidBuf = Buffer.from(transferId, 'utf8');
+  if (tidBuf.length === 0 || tidBuf.length > 128) {
+    throw new Error('Invalid VFT1 transferId length');
+  }
+  const out = Buffer.allocUnsafe(18 + tidBuf.length + payload.length);
+  out[0] = 0x56; // V
+  out[1] = 0x46; // F
+  out[2] = 0x54; // T
+  out[3] = 0x31; // 1
+  out[4] = flags & 0xff;
+  out[5] = tidBuf.length;
+  tidBuf.copy(out, 6);
+  out.writeUInt32BE(seq >>> 0, 6 + tidBuf.length);
+  out.writeBigUInt64BE(offset, 10 + tidBuf.length);
+  if (payload.length > 0) {
+    payload.copy(out, 18 + tidBuf.length);
+  }
+  return out;
+}
+
+export class AgentSocketHub {
   private sessions = new Map<string, ConnectedAgentSession>();
   private pendingRpc = new Map<string, PendingRpcWaiter>();
+  private pendingFs = new Map<string, PendingFsWaiter>();
+  private activeUploads = new Map<string, ActiveUploadTransfer>();
+  private activeDownloads = new Map<string, ActiveDownloadTransfer>();
   private activePtys = new Map<string, ActivePtyWaiter>();
+  private wssCheckinRate = new Map<string, { windowStart: number; count: number }>();
+  private wssChatRate = new Map<string, { windowStart: number; count: number }>();
   private heartbeatTimer: ReturnType<typeof setInterval>;
+
+  private isWindowRateLimited(
+    rateMap: Map<string, { windowStart: number; count: number }>,
+    deviceId: string,
+    windowMs: number,
+    maxPerWindow: number
+  ): boolean {
+    const now = Date.now();
+    if (rateMap.size > 4096) {
+      for (const [k, v] of rateMap.entries()) {
+        if (now - v.windowStart > windowMs) {
+          rateMap.delete(k);
+        }
+      }
+    }
+    const existing = rateMap.get(deviceId);
+    if (!existing || now - existing.windowStart > windowMs) {
+      rateMap.set(deviceId, { windowStart: now, count: 1 });
+      return false;
+    }
+    existing.count += 1;
+    return existing.count > maxPerWindow;
+  }
 
   constructor() {
     mediaHub.registerCommandSender((deviceId, payload) => this.sendMediaCommand(deviceId, payload));
     registerConsentPromptSender((deviceId, payload) => this.sendConsentPrompt(deviceId, payload));
     this.heartbeatTimer = setInterval(() => {
       const now = Date.now();
-      for (const session of this.sessions.values()) {
+      for (const session of Array.from(this.sessions.values())) {
         if (now - session.lastPongAt > 70_000 || session.socket.readyState !== 1) {
+          this.cleanupSession(session, 'Heartbeat timeout', false);
           try {
             session.socket.terminate ? session.socket.terminate() : session.socket.close(4000, 'Heartbeat timeout');
           } catch {}
@@ -62,6 +219,75 @@ class AgentSocketHub {
       }
     }, 25_000);
     if (typeof this.heartbeatTimer.unref === 'function') this.heartbeatTimer.unref();
+  }
+
+  private cleanupSession(session: ConnectedAgentSession, reason: string, isReplacement: boolean): void {
+    if (session.cleaned) return;
+    session.cleaned = true;
+
+    const devId = session.deviceId;
+    if (this.sessions.get(devId) === session) {
+      this.sessions.delete(devId);
+    }
+
+    for (const [ptyId, pw] of this.activePtys.entries()) {
+      if (pw.deviceId === devId) {
+        this.activePtys.delete(ptyId);
+        try {
+          pw.onExit?.(reason);
+        } catch {}
+      }
+    }
+
+    try {
+      mediaHub.handleAgentDisconnect(devId);
+    } catch {}
+
+    if (!isReplacement) {
+      try {
+        db.prepare('UPDATE devices SET ws_connected = 0 WHERE id = ?').run(devId);
+      } catch {}
+    }
+
+    for (const [reqId, w] of this.pendingRpc.entries()) {
+      if (w.deviceId === devId) {
+        clearTimeout(w.timer);
+        this.pendingRpc.delete(reqId);
+        w.resolve(null);
+      }
+    }
+
+    for (const [reqId, fw] of this.pendingFs.entries()) {
+      if (fw.deviceId === devId) {
+        clearTimeout(fw.timer);
+        this.pendingFs.delete(reqId);
+        fw.resolve({ supported: false, ok: false, entries: null, error: reason });
+      }
+    }
+
+    for (const [tid, up] of this.activeUploads.entries()) {
+      if (up.deviceId === devId) {
+        this.activeUploads.delete(tid);
+        const err = new VftTransferError(reason, !up.opened);
+        up.abortedOrErrored = err;
+        up.onAckReject?.(err);
+        up.onCompleteReject?.(err);
+        up.onCreditWake?.();
+      }
+    }
+
+    for (const [tid, dl] of this.activeDownloads.entries()) {
+      if (dl.deviceId === devId) {
+        this.activeDownloads.delete(tid);
+        if (dl.idleTimer) clearTimeout(dl.idleTimer);
+        const err = new VftTransferError(reason, !dl.metaReceived);
+        dl.onMetaReject?.(err);
+        if (!dl.finished) {
+          dl.finished = true;
+          dl.stream.destroy(err);
+        }
+      }
+    }
   }
 
   public sendMediaCommand(deviceId: string, payload: Record<string, any>): boolean {
@@ -85,6 +311,15 @@ class AgentSocketHub {
     return Boolean(sess && sess.socket && sess.socket.readyState === 1);
   }
 
+  public isNativeVftCapable(deviceId: string): boolean {
+    const sess = this.sessions.get(deviceId);
+    if (!sess || !sess.socket || sess.socket.readyState !== 1) return false;
+    const variantLower = sess.variant.toLowerCase();
+    if (variantLower.includes('python')) return false;
+    if (sess.capabilities.has('vft1') || sess.protocolVersion >= 3) return true;
+    return isVersionAtLeast(sess.companionVersion, 3, 2, 0);
+  }
+
   private resolveClientIp(req: FastifyRequest): string {
     if (process.env.VITRINE_TRUST_PROXY === 'true') {
       const xff = req.headers['x-forwarded-for'];
@@ -105,7 +340,7 @@ class AgentSocketHub {
     if (!token) return null;
 
     const AUTH_DEV_COLS =
-      'id, tenant_id, agent_auth_token, agent_token_hash, agent_binary_variant, quarantined, lifecycle_state, status, os_type, hostname, device_role, site_id';
+      'id, tenant_id, agent_auth_token, agent_token_hash, agent_binary_variant, companion_version, agent_protocol_version, quarantined, lifecycle_state, status, os_type, hostname, device_role, site_id';
 
     if (deviceIdHint) {
       const candidate = db
@@ -158,9 +393,17 @@ class AgentSocketHub {
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
     try {
       const tomb = db
-        .prepare('SELECT laps_account_name, laps_action FROM deleted_tenant_device_tombstones WHERE agent_token_hash = ? LIMIT 1')
-        .get(tokenHash) as { laps_account_name?: string; laps_action?: string } | undefined;
-      if (tomb) {
+        .prepare(
+          'SELECT laps_account_name, laps_action, agent_token_hash FROM deleted_tenant_device_tombstones WHERE agent_token_hash = ? OR agent_token_hash = ? LIMIT 1'
+        )
+        .get(tokenHash, tokenHmac || tokenHash) as
+        | { laps_account_name?: string; laps_action?: string; agent_token_hash?: string }
+        | undefined;
+      if (
+        tomb?.agent_token_hash &&
+        (constantTimeEquals(tokenHash, String(tomb.agent_token_hash)) ||
+          (tokenHmac ? constantTimeEquals(tokenHmac, String(tomb.agent_token_hash)) : false))
+      ) {
         return {
           kind: 'tombstone',
           lapsAccountName: tomb.laps_account_name,
@@ -200,19 +443,248 @@ class AgentSocketHub {
         )
         .all(deviceId) as any[];
       if (unreadChats.length > 0) {
+        const sentIds: string[] = [];
         for (const ch of unreadChats) {
-          this.sendJson(sess.socket, {
+          const ok = this.sendJson(sess.socket, {
             type: 'chat',
             id: ch.id,
             sender: ch.sender || 'IT Support',
             message: ch.message || ''
           });
+          if (ok && ch.id) {
+            sentIds.push(ch.id);
+          }
         }
-        db.prepare(
-          "UPDATE chat_messages SET read_status = 1 WHERE device_id = ? AND sender_role = 'technician' AND read_status = 0"
-        ).run(deviceId);
+        if (sentIds.length > 0) {
+          const placeholders = sentIds.map(() => '?').join(', ');
+          db.prepare(`UPDATE chat_messages SET read_status = 1 WHERE id IN (${placeholders})`).run(...sentIds);
+        }
       }
     } catch {}
+  }
+
+  private handleInboundVftFrame(
+    deviceId: string,
+    transferId: string,
+    flags: number,
+    seq: number,
+    offset: bigint,
+    payload: Buffer
+  ): void {
+    const dl = this.activeDownloads.get(transferId);
+    if (!dl || dl.deviceId !== deviceId || dl.finished) return;
+
+    if (payload.length > MAX_VFT_FRAME_BYTES) {
+      this.failDownloadTransfer(transferId, new VftTransferError('VFT1 frame exceeds maximum size', false));
+      return;
+    }
+    if (offset !== dl.expectedOffset || seq !== dl.expectedSeq) {
+      this.failDownloadTransfer(
+        transferId,
+        new VftTransferError(
+          `Out-of-order VFT1 frame (expected seq=${dl.expectedSeq} offset=${dl.expectedOffset}, got seq=${seq} offset=${offset})`,
+          false
+        )
+      );
+      return;
+    }
+
+    this.refreshDownloadIdleTimer(dl);
+    dl.expectedSeq += 1;
+
+    if (payload.length > 0) {
+      dl.hash.update(payload);
+      dl.expectedOffset += BigInt(payload.length);
+      dl.receivedBytes += payload.length;
+      dl.uncreditedChunks += 1;
+      dl.uncreditedBytes += payload.length;
+      const wantMore = dl.stream.push(payload);
+      if (wantMore) {
+        if (dl.uncreditedBytes >= VFT_DEFAULT_CHUNK_BYTES || dl.uncreditedChunks >= 2) {
+          this.sendDownloadCreditReplenish(dl);
+        }
+      } else {
+        dl.pausedByConsumer = true;
+      }
+    }
+
+    if ((flags & VFT_FLAG_EOF) !== 0) {
+      this.completeDownloadTransfer(transferId);
+    }
+  }
+
+  private sendDownloadCreditReplenish(dl: ActiveDownloadTransfer): void {
+    if (dl.finished || (dl.uncreditedChunks === 0 && dl.uncreditedBytes === 0)) return;
+    const sess = this.sessions.get(dl.deviceId);
+    if (!sess || sess.socket.readyState !== 1) return;
+    const chunks = dl.uncreditedChunks;
+    const bytes = dl.uncreditedBytes;
+    dl.uncreditedChunks = 0;
+    dl.uncreditedBytes = 0;
+    dl.pausedByConsumer = false;
+    this.sendJson(sess.socket, {
+      type: 'ft_credit',
+      transferId: dl.transferId,
+      credits: Math.max(1, chunks),
+      creditBytes: bytes
+    });
+  }
+
+  private refreshDownloadIdleTimer(dl: ActiveDownloadTransfer): void {
+    if (dl.idleTimer) clearTimeout(dl.idleTimer);
+    dl.idleTimer = setTimeout(() => {
+      if (!dl.finished) {
+        this.failDownloadTransfer(dl.transferId, new VftTransferError('VFT1 download stream timed out', !dl.metaReceived));
+      }
+    }, 45_000);
+    if (typeof dl.idleTimer.unref === 'function') dl.idleTimer.unref();
+  }
+
+  private failDownloadTransfer(transferId: string, err: Error): void {
+    const dl = this.activeDownloads.get(transferId);
+    if (!dl) return;
+    this.activeDownloads.delete(transferId);
+    if (dl.idleTimer) {
+      clearTimeout(dl.idleTimer);
+      dl.idleTimer = null;
+    }
+    dl.onMetaReject?.(err);
+    if (!dl.finished) {
+      dl.finished = true;
+      dl.stream.destroy(err);
+    }
+  }
+
+  private completeDownloadTransfer(transferId: string, msgSha256?: string): void {
+    const dl = this.activeDownloads.get(transferId);
+    if (!dl || dl.finished) return;
+    this.activeDownloads.delete(transferId);
+    if (dl.idleTimer) {
+      clearTimeout(dl.idleTimer);
+      dl.idleTimer = null;
+    }
+
+    const computedSha = dl.hash.digest('hex');
+    const targetSha = (msgSha256 || dl.expectedSha256 || '').toLowerCase();
+    if (targetSha && computedSha !== targetSha) {
+      dl.finished = true;
+      dl.stream.destroy(new VftTransferError(`VFT1 download SHA-256 mismatch (expected ${targetSha}, got ${computedSha})`, false));
+      return;
+    }
+
+    if (dl.expectedSize !== null && dl.rangeLength === undefined && dl.receivedBytes !== dl.expectedSize) {
+      dl.finished = true;
+      dl.stream.destroy(
+        new VftTransferError(`VFT1 download truncated (${dl.receivedBytes} of ${dl.expectedSize} bytes received)`, false)
+      );
+      return;
+    }
+
+    dl.finished = true;
+    dl.stream.push(null);
+  }
+
+  private handleFtJsonMessage(devId: string, msgType: string, msg: any): void {
+    const transferId = String(msg.transferId || msg.tid || '').trim();
+    if (!transferId) return;
+
+    if (msgType === 'ft_ack') {
+      const up = this.activeUploads.get(transferId);
+      if (!up || up.deviceId !== devId) return;
+      if (msg.ok === false || msg.error) {
+        const errMsg = String(msg.error || 'Agent rejected file write');
+        const fallback = /unsupported|unknown|not supported/i.test(errMsg);
+        const err = new VftTransferError(errMsg, fallback);
+        up.abortedOrErrored = err;
+        up.onAckReject?.(err);
+        return;
+      }
+      if (typeof msg.chunkSize === 'number' && Number.isFinite(msg.chunkSize)) {
+        up.chunkSize = Math.max(VFT_MIN_CHUNK_BYTES, Math.min(VFT_MAX_CHUNK_BYTES, Math.floor(msg.chunkSize)));
+      }
+      if (typeof msg.creditBytes === 'number' && Number.isFinite(msg.creditBytes)) {
+        up.hasByteCreditMode = true;
+        up.byteCredits += Math.max(0, Math.floor(msg.creditBytes));
+      } else if (typeof msg.credits === 'number' && Number.isFinite(msg.credits)) {
+        up.chunkCredits += Math.max(0, Math.floor(msg.credits));
+      } else if (typeof msg.creditChunks === 'number' && Number.isFinite(msg.creditChunks)) {
+        up.chunkCredits += Math.max(0, Math.floor(msg.creditChunks));
+      } else {
+        up.chunkCredits = 4;
+      }
+      up.opened = true;
+      up.onAck?.(msg);
+      return;
+    }
+
+    if (msgType === 'ft_credit') {
+      const up = this.activeUploads.get(transferId);
+      if (!up || up.deviceId !== devId) return;
+      if (typeof msg.creditBytes === 'number' && Number.isFinite(msg.creditBytes) && msg.creditBytes > 0) {
+        up.hasByteCreditMode = true;
+        up.byteCredits += Math.floor(msg.creditBytes);
+      }
+      const addChunks = Number(msg.credits ?? msg.creditChunks ?? msg.grant ?? 0);
+      if (Number.isFinite(addChunks) && addChunks > 0) {
+        up.chunkCredits += Math.floor(addChunks);
+      }
+      up.onCreditWake?.();
+      return;
+    }
+
+    if (msgType === 'ft_meta') {
+      const dl = this.activeDownloads.get(transferId);
+      if (!dl || dl.deviceId !== devId) return;
+      if (msg.ok === false || msg.error) {
+        const errMsg = String(msg.error || 'Remote file unreadable');
+        const fallback = /unsupported|unknown|not supported/i.test(errMsg);
+        this.failDownloadTransfer(transferId, new VftTransferError(errMsg, fallback));
+        return;
+      }
+      dl.metaReceived = true;
+      dl.expectedSize = Number.isFinite(Number(msg.size)) ? Number(msg.size) : null;
+      const totalSize = Number.isFinite(Number(msg.totalSize)) ? Number(msg.totalSize) : (dl.expectedSize ?? 0);
+      dl.expectedSha256 = typeof msg.sha256 === 'string' && msg.sha256 ? msg.sha256.trim().toLowerCase() : undefined;
+      this.refreshDownloadIdleTimer(dl);
+      dl.onMeta?.({
+        size: dl.expectedSize ?? 0,
+        totalSize,
+        sha256: dl.expectedSha256
+      });
+      return;
+    }
+
+    if (msgType === 'ft_complete') {
+      const up = this.activeUploads.get(transferId);
+      if (up && up.deviceId === devId) {
+        up.onComplete?.(msg);
+        return;
+      }
+      const dl = this.activeDownloads.get(transferId);
+      if (dl && dl.deviceId === devId) {
+        const msgSha = typeof msg.sha256 === 'string' && msg.sha256 ? msg.sha256.trim().toLowerCase() : undefined;
+        this.completeDownloadTransfer(transferId, msgSha);
+      }
+      return;
+    }
+
+    if (msgType === 'ft_error') {
+      const errMsg = String(msg.error || msg.message || 'File transfer error on agent');
+      const isUnsupported = /unsupported|unknown|not supported/i.test(errMsg);
+      const up = this.activeUploads.get(transferId);
+      if (up && up.deviceId === devId) {
+        const err = new VftTransferError(errMsg, !up.opened && isUnsupported);
+        up.abortedOrErrored = err;
+        up.onAckReject?.(err);
+        up.onCompleteReject?.(err);
+        up.onCreditWake?.();
+        return;
+      }
+      const dl = this.activeDownloads.get(transferId);
+      if (dl && dl.deviceId === devId) {
+        this.failDownloadTransfer(transferId, new VftTransferError(errMsg, !dl.metaReceived && isUnsupported));
+      }
+    }
   }
 
   public handleConnection(socket: any, req: FastifyRequest): void {
@@ -243,17 +715,19 @@ class AgentSocketHub {
           }
         }
       });
-      setTimeout(() => {
+      const tombTimer = setTimeout(() => {
         try {
           socket.close(4010, 'Decommissioned');
         } catch {}
       }, 1500);
+      if (typeof tombTimer.unref === 'function') tombTimer.unref();
       return;
     }
 
     const dev = auth.device;
     const prev = this.sessions.get(dev.id);
     if (prev) {
+      this.cleanupSession(prev, 'Replaced by newer agent session', true);
       try {
         prev.socket.close(4001, 'Replaced by newer agent session');
       } catch {}
@@ -266,11 +740,18 @@ class AgentSocketHub {
       socket,
       deviceId: dev.id,
       tenantId: dev.tenant_id,
+      osType: String(dev.os_type || 'windows').toLowerCase(),
       variant,
+      companionVersion: String(dev.companion_version || '').trim(),
+      protocolVersion: Number(dev.agent_protocol_version || 2),
+      capabilities: new Set<string>(),
       connectedAt: Date.now(),
-      lastPongAt: Date.now()
+      lastPongAt: Date.now(),
+      cleaned: false
     };
 
+    const cleanup = () => this.cleanupSession(session, 'Agent WebSocket disconnected', false);
+    session.cleanup = cleanup;
     this.sessions.set(dev.id, session);
 
     try {
@@ -310,8 +791,30 @@ class AgentSocketHub {
               const width = buf.readUInt16BE(5 + sidLen);
               const height = buf.readUInt16BE(7 + sidLen);
               const jpegBuf = buf.subarray(9 + sidLen);
-              mediaHub.handleAgentFrame(sessionId, width, height, jpegBuf);
+              if (jpegBuf.length > 0 && jpegBuf.length <= MAX_INCOMING_MEDIA_FRAME_BYTES) {
+                mediaHub.handleAgentFrame(sessionId, width, height, jpegBuf);
+              }
             }
+          }
+          return;
+        }
+        if (
+          (isBinary || buf) &&
+          buf &&
+          buf.length >= 18 &&
+          buf[0] === 0x56 &&
+          buf[1] === 0x46 &&
+          buf[2] === 0x54 &&
+          buf[3] === 0x31
+        ) {
+          const flags = buf[4];
+          const tidLen = buf[5];
+          if (tidLen > 0 && tidLen <= 128 && 18 + tidLen <= buf.length) {
+            const transferId = buf.subarray(6, 6 + tidLen).toString('utf8');
+            const seq = buf.readUInt32BE(6 + tidLen);
+            const offset = buf.readBigUInt64BE(10 + tidLen);
+            const payload = buf.subarray(18 + tidLen);
+            this.handleInboundVftFrame(dev.id, transferId, flags, seq, offset, payload);
           }
           return;
         }
@@ -328,15 +831,22 @@ class AgentSocketHub {
           const sessionId = String(msg.sessionId || '').trim();
           const jpegB64 = String(msg.jpegB64 || '');
           const msess = sessionId ? mediaHub.getSession(sessionId) : null;
-          if (msess && msess.deviceId === dev.id && jpegB64) {
+          if (
+            msess &&
+            msess.deviceId === dev.id &&
+            jpegB64 &&
+            jpegB64.length <= Math.ceil((MAX_INCOMING_MEDIA_FRAME_BYTES * 4) / 3) + 4
+          ) {
             try {
               const jpegBuf = Buffer.from(jpegB64, 'base64');
-              mediaHub.handleAgentFrame(
-                sessionId,
-                Number(msg.width || 1280),
-                Number(msg.height || 720),
-                jpegBuf
-              );
+              if (jpegBuf.length > 0 && jpegBuf.length <= MAX_INCOMING_MEDIA_FRAME_BYTES) {
+                mediaHub.handleAgentFrame(
+                  sessionId,
+                  Number(msg.width || 1280),
+                  Number(msg.height || 720),
+                  jpegBuf
+                );
+              }
             } catch {}
           }
           return;
@@ -347,6 +857,52 @@ class AgentSocketHub {
           const msess = sessionId ? mediaHub.getSession(sessionId) : null;
           if (msess && msess.deviceId === dev.id) {
             mediaHub.handleAgentStatus(sessionId, msg);
+          }
+          return;
+        }
+
+        if (
+          msgType === 'ft_ack' ||
+          msgType === 'ft_credit' ||
+          msgType === 'ft_meta' ||
+          msgType === 'ft_complete' ||
+          msgType === 'ft_error'
+        ) {
+          this.handleFtJsonMessage(dev.id, msgType, msg);
+          return;
+        }
+
+        if (msgType === 'fs_list_res') {
+          const reqId = String(msg.reqId || msg.requestId || '').trim();
+          const fw = this.pendingFs.get(reqId);
+          if (fw && fw.deviceId === dev.id && fw.kind === 'fs_list') {
+            clearTimeout(fw.timer);
+            this.pendingFs.delete(reqId);
+            const errStr = msg.error ? String(msg.error) : undefined;
+            const unsupported = Boolean(errStr && /unsupported|unknown|not supported/i.test(errStr));
+            fw.resolve({
+              supported: !unsupported,
+              entries: msg.ok !== false && !errStr && Array.isArray(msg.entries) ? msg.entries : null,
+              error: errStr
+            });
+          }
+          return;
+        }
+
+        if (msgType === 'fs_op_res') {
+          const reqId = String(msg.reqId || msg.requestId || '').trim();
+          const fw = this.pendingFs.get(reqId);
+          if (fw && fw.deviceId === dev.id && fw.kind === 'fs_op') {
+            clearTimeout(fw.timer);
+            this.pendingFs.delete(reqId);
+            const errStr = msg.error ? String(msg.error) : undefined;
+            const unsupported = Boolean(errStr && /unsupported|unknown|not supported/i.test(errStr));
+            fw.resolve({
+              supported: !unsupported,
+              ok: Boolean(msg.ok) && !errStr,
+              stat: msg.stat,
+              error: errStr
+            });
           }
           return;
         }
@@ -373,19 +929,61 @@ class AgentSocketHub {
 
         if (msgType === 'hello') {
           const nextVariant = String(msg.variant || msg.agentVariant || '').trim();
+          const protoNum = Number(msg.protocolVersion);
+          const nextProto = Number.isInteger(protoNum) && protoNum >= 1 ? Math.min(99, protoNum) : null;
+          const nextTrayVer =
+            typeof msg.trayVersion === 'string' && msg.trayVersion.trim()
+              ? msg.trayVersion.trim().slice(0, 32)
+              : null;
+          const nextCompVer =
+            typeof msg.version === 'string' && msg.version.trim()
+              ? msg.version.trim().slice(0, 32)
+              : null;
           if (nextVariant) {
             session.variant = nextVariant;
-            try {
-              db.prepare('UPDATE devices SET agent_binary_variant = ?, last_seen = CURRENT_TIMESTAMP WHERE id = ?').run(
-                nextVariant,
-                dev.id
-              );
-            } catch {}
           }
+          if (nextCompVer) {
+            session.companionVersion = nextCompVer;
+          }
+          if (nextProto !== null) {
+            session.protocolVersion = nextProto;
+          }
+          if (typeof msg.osType === 'string' && msg.osType.trim()) {
+            session.osType = msg.osType.trim().toLowerCase();
+          }
+          if (Array.isArray(msg.capabilities)) {
+            for (const c of msg.capabilities) {
+              if (typeof c === 'string' && c.trim()) {
+                session.capabilities.add(c.trim().toLowerCase());
+              }
+            }
+          }
+          try {
+            db.prepare(
+              `UPDATE devices
+               SET agent_binary_variant = COALESCE(NULLIF(?, ''), agent_binary_variant),
+                   agent_protocol_version = COALESCE(?, agent_protocol_version),
+                   tray_version = COALESCE(?, tray_version),
+                   companion_version = COALESCE(?, companion_version),
+                   last_seen = CURRENT_TIMESTAMP
+               WHERE id = ?`
+            ).run(nextVariant, nextProto, nextTrayVer, nextCompVer, dev.id);
+          } catch {}
+          // Immediately push the latest resolved tray branding/menu config upon WSS connect
+          this.pushTrayConfigIfConnected(dev.id);
           return;
         }
 
         if (msgType === 'telemetry' || msgType === 'checkin') {
+          if (this.isWindowRateLimited(this.wssCheckinRate, dev.id, WSS_CHECKIN_WINDOW_MS, WSS_CHECKIN_MAX_PER_WINDOW)) {
+            this.sendJson(socket, {
+              type: 'checkin_ack',
+              success: false,
+              rateLimited: true,
+              error: 'WSS checkin rate limit exceeded'
+            });
+            return;
+          }
           const freshDev = db.prepare('SELECT * FROM devices WHERE id = ?').get(dev.id) as any;
           if (!freshDev) return;
           const payload = (msg.payload && typeof msg.payload === 'object' ? msg.payload : msg) as any;
@@ -406,7 +1004,7 @@ class AgentSocketHub {
             const taskRow = db
               .prepare('SELECT * FROM agent_tasks WHERE id = ? AND device_id = ?')
               .get(taskId, dev.id) as any;
-            if (taskRow) {
+            if (taskRow && (taskRow.status === 'queued' || taskRow.status === 'dispatched')) {
               processAgentTaskResult(taskRow, {
                 exitCode: Number(msg.exitCode ?? 0),
                 stdout: typeof msg.stdout === 'string' ? msg.stdout : '',
@@ -419,7 +1017,7 @@ class AgentSocketHub {
         }
 
         if (msgType === 'rpc_response') {
-          const reqId = String(msg.reqId || '').trim();
+          const reqId = String(msg.reqId || msg.requestId || '').trim();
           const waiter = this.pendingRpc.get(reqId);
           if (waiter && waiter.deviceId === dev.id) {
             clearTimeout(waiter.timer);
@@ -475,42 +1073,37 @@ class AgentSocketHub {
         }
 
         if (msgType === 'chat') {
+          if (this.isWindowRateLimited(this.wssChatRate, dev.id, WSS_CHAT_WINDOW_MS, WSS_CHAT_MAX_PER_WINDOW)) {
+            this.sendJson(socket, {
+              type: 'chat_ack',
+              success: false,
+              rateLimited: true,
+              error: 'WSS chat rate limit exceeded'
+            });
+            return;
+          }
           const text = String(msg.message || '').trim().slice(0, 2000);
           const sender = String(msg.sender || 'Desktop User').trim().slice(0, 64) || 'Desktop User';
           if (text) {
             try {
               db.prepare(
                 `INSERT INTO chat_messages (id, device_id, sender, sender_role, message, read_status)
-                 VALUES (?, ?, ?, 'end_user', ?, 1)`
+                 VALUES (?, ?, ?, 'end_user', ?, 0)`
               ).run(`chat-${crypto.randomUUID().slice(0, 8)}`, dev.id, sender, text);
+              db.prepare(
+                `INSERT INTO notifications (id, tenant_id, type, title, message, severity, is_read)
+                 VALUES (?, ?, 'endpoint_chat', ?, ?, 'info', 0)`
+              ).run(
+                `notif-chat-${crypto.randomUUID().slice(0, 8)}`,
+                dev.tenant_id || null,
+                `End-User Chat from ${dev.hostname || dev.id}`,
+                text.slice(0, 200)
+              );
             } catch {}
           }
           return;
         }
       });
-
-      const cleanup = () => {
-        for (const [ptyId, pw] of this.activePtys.entries()) {
-          if (pw.deviceId === dev.id) {
-            this.activePtys.delete(ptyId);
-            pw.onExit?.('Agent WebSocket disconnected');
-          }
-        }
-        if (this.sessions.get(dev.id) === session) {
-          this.sessions.delete(dev.id);
-          mediaHub.handleAgentDisconnect(dev.id);
-          try {
-            db.prepare('UPDATE devices SET ws_connected = 0 WHERE id = ?').run(dev.id);
-          } catch {}
-        }
-        for (const [reqId, w] of this.pendingRpc.entries()) {
-          if (w.deviceId === dev.id) {
-            clearTimeout(w.timer);
-            this.pendingRpc.delete(reqId);
-            w.resolve(null);
-          }
-        }
-      };
 
       socket.on('close', cleanup);
       socket.on('error', cleanup);
@@ -519,10 +1112,445 @@ class AgentSocketHub {
     this.sendJson(socket, {
       type: 'welcome',
       deviceId: dev.id,
+      serverVersion: APP_VERSION,
+      protocolVersion: 2,
+      supportedProtocolVersions: [1, 2],
+      minSupportedAgentVersion: '2.4.0',
       serverTime: new Date().toISOString(),
       heartbeatSec: 25
     });
     this.flushPendingForDevice(dev.id);
+  }
+
+  public async streamUploadFileToAgent(
+    deviceId: string,
+    remotePath: string,
+    stream: NodeJS.ReadableStream,
+    totalSize: number,
+    expectedSha256?: string,
+    onProgress?: (bytesSent: number, totalBytes: number) => void,
+    signal?: AbortSignal
+  ): Promise<{ bytesWritten: number; sha256: string }> {
+    const sess = this.sessions.get(deviceId);
+    if (!sess || !this.isNativeVftCapable(deviceId)) {
+      throw new VftTransferError('Native VFT1 agent session is unavailable', true);
+    }
+    if (signal?.aborted) {
+      throw new VftTransferError('File upload aborted', false);
+    }
+
+    const transferId = `ftu-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const normalizedExpectedSha = expectedSha256 ? expectedSha256.trim().toLowerCase() : undefined;
+    const state: ActiveUploadTransfer = {
+      transferId,
+      deviceId,
+      chunkSize: VFT_DEFAULT_CHUNK_BYTES,
+      chunkCredits: 0,
+      byteCredits: 0,
+      hasByteCreditMode: false,
+      opened: false,
+      abortedOrErrored: null
+    };
+    this.activeUploads.set(transferId, state);
+
+    const onAbort = () => {
+      const err = new VftTransferError('File upload aborted', false);
+      state.abortedOrErrored = err;
+      this.sendJson(sess.socket, { type: 'ft_cancel', transferId });
+      state.onAckReject?.(err);
+      state.onCompleteReject?.(err);
+      state.onCreditWake?.();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const ackPromise = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new VftTransferError('Timed out waiting for VFT1 ft_ack handshake', true));
+        }, 5000);
+        if (typeof timer.unref === 'function') timer.unref();
+        state.onAck = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        state.onAckReject = (err) => {
+          clearTimeout(timer);
+          reject(err);
+        };
+      });
+
+      const openSent = this.sendJson(sess.socket, {
+        type: 'ft_open_write',
+        transferId,
+        path: remotePath,
+        size: totalSize,
+        totalSize,
+        sha256: normalizedExpectedSha,
+        chunkSize: VFT_DEFAULT_CHUNK_BYTES
+      });
+      if (!openSent) {
+        throw new VftTransferError('Failed sending VFT1 ft_open_write', true);
+      }
+
+      await ackPromise;
+
+      const waitForSendSlot = async (neededBytes: number) => {
+        while (true) {
+          if (state.abortedOrErrored) throw state.abortedOrErrored;
+          if (signal?.aborted) throw new VftTransferError('File upload aborted', false);
+          if (this.sessions.get(deviceId) !== sess || sess.socket.readyState !== 1) {
+            throw new VftTransferError('Agent WebSocket disconnected during upload', false);
+          }
+          const hasCredit = state.hasByteCreditMode ? state.byteCredits >= neededBytes : state.chunkCredits > 0;
+          const wsBuffered = Number(sess.socket.bufferedAmount || 0);
+          if (hasCredit && wsBuffered <= 4 * 1024 * 1024) {
+            return;
+          }
+          await new Promise<void>((resolve, reject) => {
+            const waitMs = hasCredit ? 50 : 45_000;
+            const t = setTimeout(() => {
+              state.onCreditWake = undefined;
+              if (hasCredit) resolve();
+              else reject(new VftTransferError('Timed out waiting for VFT1 ft_credit', false));
+            }, waitMs);
+            if (typeof t.unref === 'function') t.unref();
+            state.onCreditWake = () => {
+              clearTimeout(t);
+              state.onCreditWake = undefined;
+              resolve();
+            };
+          });
+        }
+      };
+
+      const hash = crypto.createHash('sha256');
+      let seq = 0;
+      let offset = 0n;
+      let bytesSent = 0;
+      let pending: Buffer = Buffer.alloc(0);
+
+      const sendChunk = async (framePayload: Buffer) => {
+        await waitForSendSlot(framePayload.length);
+        if (state.hasByteCreditMode) {
+          state.byteCredits -= framePayload.length;
+        } else {
+          state.chunkCredits -= 1;
+        }
+        const frame = encodeVftFrame(transferId, 0, seq, offset, framePayload);
+        try {
+          sess.socket.send(frame, { binary: true });
+        } catch (sendErr: any) {
+          throw new VftTransferError(sendErr?.message || 'Failed sending VFT1 frame', false);
+        }
+        hash.update(framePayload);
+        seq += 1;
+        offset += BigInt(framePayload.length);
+        bytesSent += framePayload.length;
+        onProgress?.(bytesSent, totalSize);
+      };
+
+      for await (const rawPart of stream as AsyncIterable<Buffer | string>) {
+        if (state.abortedOrErrored) throw state.abortedOrErrored;
+        const part = Buffer.isBuffer(rawPart) ? rawPart : Buffer.from(rawPart);
+        if (part.length === 0) continue;
+        pending = pending.length === 0 ? part : Buffer.concat([pending, part]);
+        while (pending.length >= state.chunkSize) {
+          const slice = pending.subarray(0, state.chunkSize);
+          pending = pending.subarray(state.chunkSize);
+          await sendChunk(slice);
+        }
+      }
+      if (pending.length > 0) {
+        await sendChunk(pending);
+      }
+
+      const actualSha = hash.digest('hex');
+      if (normalizedExpectedSha && actualSha !== normalizedExpectedSha) {
+        this.sendJson(sess.socket, { type: 'ft_cancel', transferId });
+        throw new VftTransferError(
+          `Upload stream SHA-256 mismatch (expected ${normalizedExpectedSha}, got ${actualSha})`,
+          false
+        );
+      }
+
+      const completePromise = new Promise<any>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new VftTransferError('Timed out waiting for VFT1 ft_complete', false));
+        }, 30_000);
+        if (typeof timer.unref === 'function') timer.unref();
+        state.onComplete = (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        };
+        state.onCompleteReject = (err) => {
+          clearTimeout(timer);
+          reject(err);
+        };
+      });
+
+      const finishSent = this.sendJson(sess.socket, {
+        type: 'ft_finish',
+        transferId,
+        totalBytes: bytesSent,
+        totalChunks: seq,
+        sha256: actualSha
+      });
+      if (!finishSent) {
+        throw new VftTransferError('Failed sending VFT1 ft_finish', false);
+      }
+
+      const completeMsg = await completePromise;
+      if (completeMsg?.ok === false) {
+        throw new VftTransferError(String(completeMsg?.error || 'Agent rejected finalized file'), false);
+      }
+      if (completeMsg?.bytesWritten !== undefined && Number(completeMsg.bytesWritten) !== bytesSent) {
+        throw new VftTransferError(
+          `Agent wrote ${completeMsg.bytesWritten} bytes (expected ${bytesSent})`,
+          false
+        );
+      }
+      const remoteSha =
+        typeof completeMsg?.sha256 === 'string' && completeMsg.sha256
+          ? completeMsg.sha256.trim().toLowerCase()
+          : '';
+      if (remoteSha && remoteSha !== actualSha) {
+        throw new VftTransferError(
+          `Remote SHA-256 verification failed (expected ${actualSha}, got ${remoteSha})`,
+          false
+        );
+      }
+      if (normalizedExpectedSha && !remoteSha && completeMsg?.verified === false) {
+        throw new VftTransferError('Remote SHA-256 verification failed on agent', false);
+      }
+
+      return { bytesWritten: bytesSent, sha256: remoteSha || actualSha };
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      this.activeUploads.delete(transferId);
+    }
+  }
+
+  public async streamDownloadFileFromAgent(
+    deviceId: string,
+    remotePath: string,
+    offset?: number,
+    length?: number,
+    signal?: AbortSignal
+  ): Promise<{ size: number; totalSize: number; sha256?: string; stream: Readable }> {
+    const sess = this.sessions.get(deviceId);
+    if (!sess || !this.isNativeVftCapable(deviceId)) {
+      throw new VftTransferError('Native VFT1 agent session is unavailable', true);
+    }
+    if (signal?.aborted) {
+      throw new VftTransferError('File download aborted', false);
+    }
+
+    const transferId = `ftd-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const dl: ActiveDownloadTransfer = {
+      transferId,
+      deviceId,
+      stream: null as unknown as Readable,
+      expectedOffset: BigInt(offset && offset > 0 ? Math.floor(offset) : 0),
+      expectedSeq: 0,
+      receivedBytes: 0,
+      expectedSize: null,
+      rangeLength: length !== undefined ? Math.max(0, Math.floor(length)) : undefined,
+      hash: crypto.createHash('sha256'),
+      uncreditedChunks: 0,
+      uncreditedBytes: 0,
+      pausedByConsumer: false,
+      finished: false,
+      metaReceived: false,
+      idleTimer: null
+    };
+
+    const stream = new Readable({
+      highWaterMark: 1024 * 1024,
+      read: () => {
+        if (dl.pausedByConsumer || dl.uncreditedBytes >= VFT_DEFAULT_CHUNK_BYTES || dl.uncreditedChunks >= 2) {
+          this.sendDownloadCreditReplenish(dl);
+        }
+      },
+      destroy: (err, cb) => {
+        if (!dl.finished) {
+          dl.finished = true;
+          this.activeDownloads.delete(transferId);
+          if (dl.idleTimer) {
+            clearTimeout(dl.idleTimer);
+            dl.idleTimer = null;
+          }
+          const activeSess = this.sessions.get(deviceId);
+          if (activeSess && activeSess.socket.readyState === 1) {
+            this.sendJson(activeSess.socket, { type: 'ft_cancel', transferId });
+          }
+        }
+        cb(err);
+      }
+    });
+    dl.stream = stream;
+    this.activeDownloads.set(transferId, dl);
+
+    const onAbort = () => {
+      this.failDownloadTransfer(transferId, new VftTransferError('File download aborted', false));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    stream.once('close', () => signal?.removeEventListener('abort', onAbort));
+
+    const metaPromise = new Promise<{ size: number; totalSize: number; sha256?: string }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.failDownloadTransfer(transferId, new VftTransferError('Timed out waiting for VFT1 ft_meta', true));
+      }, 5000);
+      if (typeof timer.unref === 'function') timer.unref();
+      dl.onMeta = (meta) => {
+        clearTimeout(timer);
+        resolve(meta);
+      };
+      dl.onMetaReject = (err) => {
+        clearTimeout(timer);
+        reject(err);
+      };
+    });
+
+    const sent = this.sendJson(sess.socket, {
+      type: 'ft_open_read',
+      transferId,
+      path: remotePath,
+      ...(offset !== undefined ? { offset: Math.max(0, Math.floor(offset)) } : {}),
+      ...(length !== undefined ? { length: Math.max(0, Math.floor(length)) } : {}),
+      initialCredits: 8
+    });
+    if (!sent) {
+      this.failDownloadTransfer(transferId, new VftTransferError('Failed sending VFT1 ft_open_read', true));
+      throw new VftTransferError('Failed sending VFT1 ft_open_read', true);
+    }
+
+    const meta = await metaPromise;
+    if (meta.size > 0 && !dl.finished) {
+      this.sendJson(sess.socket, {
+        type: 'ft_credit',
+        transferId,
+        credits: 8,
+        creditBytes: 2 * 1024 * 1024
+      });
+    }
+    return { size: meta.size, totalSize: meta.totalSize, sha256: meta.sha256, stream };
+  }
+
+  public async listDirectoryNative(
+    deviceId: string,
+    dirPath: string,
+    timeoutMs = 4000
+  ): Promise<{ supported: boolean; entries: NativeFileItem[] | null; error?: string }> {
+    const sess = this.sessions.get(deviceId);
+    if (!sess || !this.isNativeVftCapable(deviceId)) {
+      return { supported: false, entries: null };
+    }
+    const reqId = `fsl-${crypto.randomUUID()}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingFs.delete(reqId);
+        resolve({ supported: false, entries: null, error: 'Native directory listing timed out' });
+      }, Math.max(500, Math.min(15_000, timeoutMs)));
+      if (typeof timer.unref === 'function') timer.unref();
+
+      this.pendingFs.set(reqId, { deviceId, kind: 'fs_list', resolve, timer });
+      const sent = this.sendJson(sess.socket, {
+        type: 'fs_list',
+        reqId,
+        requestId: reqId,
+        path: dirPath
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingFs.delete(reqId);
+        resolve({ supported: false, entries: null });
+      }
+    });
+  }
+
+  public async fileOpNative(
+    deviceId: string,
+    op: 'mkdir' | 'delete' | 'stat',
+    targetPath: string,
+    timeoutMs = 4000
+  ): Promise<{ supported: boolean; ok: boolean; stat?: any; error?: string }> {
+    const sess = this.sessions.get(deviceId);
+    if (!sess || !this.isNativeVftCapable(deviceId)) {
+      return { supported: false, ok: false };
+    }
+    const reqId = `fso-${crypto.randomUUID()}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingFs.delete(reqId);
+        resolve({ supported: false, ok: false, error: 'Native file operation timed out' });
+      }, Math.max(500, Math.min(15_000, timeoutMs)));
+      if (typeof timer.unref === 'function') timer.unref();
+
+      this.pendingFs.set(reqId, { deviceId, kind: 'fs_op', resolve, timer });
+      const sent = this.sendJson(sess.socket, {
+        type: 'fs_op',
+        reqId,
+        requestId: reqId,
+        op,
+        path: targetPath
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingFs.delete(reqId);
+        resolve({ supported: false, ok: false });
+      }
+    });
+  }
+
+  public pushTrayConfigIfConnected(deviceId: string): boolean {
+    const sess = this.sessions.get(deviceId);
+    if (!sess || sess.socket.readyState !== 1) return false;
+    try {
+      const trayConfig = buildEffectiveTrayConfigForDevice(deviceId);
+      return this.sendJson(sess.socket, {
+        type: 'tray_config',
+        trayConfig
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  public broadcastTrayConfigForScope(scope: {
+    tier: 'global' | 'client' | 'site' | 'device' | 'role' | 'quicksupport' | 'all' | string;
+    targetId?: string | null;
+  }): number {
+    if (this.sessions.size === 0) return 0;
+    const tier = String(scope.tier || 'global').toLowerCase();
+    const targetId = String(scope.targetId || '').trim();
+    const targetLower = targetId.toLowerCase();
+    let pushed = 0;
+
+    for (const [devId, sess] of this.sessions.entries()) {
+      if (sess.socket.readyState !== 1) continue;
+      if (tier === 'device') {
+        if (!targetId || devId !== targetId) continue;
+      } else if (tier === 'client') {
+        if (targetId && sess.tenantId !== targetId) continue;
+      } else if (tier === 'site' || tier === 'role' || tier === 'quicksupport') {
+        const row = db
+          .prepare('SELECT tenant_id, site_id, device_role, device_scope FROM devices WHERE id = ?')
+          .get(devId) as
+          | { tenant_id?: string | null; site_id?: string | null; device_role?: string | null; device_scope?: string | null }
+          | undefined;
+        if (!row) continue;
+        if (tier === 'site' && targetId && row.site_id !== targetId) continue;
+        if (tier === 'quicksupport' && row.device_scope !== 'quicksupport' && row.tenant_id !== 't-quicksupport') continue;
+        if (tier === 'role' && targetLower) {
+          const rLow = String(row.device_role || '').toLowerCase();
+          if (rLow !== targetLower && !rLow.includes(targetLower)) continue;
+        }
+      }
+      if (this.pushTrayConfigIfConnected(devId)) {
+        pushed++;
+      }
+    }
+    return pushed;
   }
 
   public dispatchTaskIfConnected(
@@ -532,22 +1560,29 @@ class AgentSocketHub {
     const sess = this.sessions.get(deviceId);
     if (!sess || sess.socket.readyState !== 1) return false;
 
-    let payload = task.payload;
-    if (!payload && task.payload_json) {
-      try {
-        payload = JSON.parse(task.payload_json);
-      } catch {
-        payload = {};
-      }
+    let claimed = false;
+    try {
+      const res = db
+        .prepare("UPDATE agent_tasks SET status = 'dispatched', dispatched_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'queued'")
+        .run(task.id);
+      claimed = res.changes > 0;
+    } catch {
+      return false;
     }
-    if (payload && typeof payload === 'object' && typeof payload.resticPasswordEncrypted === 'string' && payload.resticPasswordEncrypted) {
-      payload = { ...payload };
-      const decryptedPass = decryptVaultSecret(payload.resticPasswordEncrypted);
-      delete payload.resticPasswordEncrypted;
-      if (decryptedPass) {
-        payload.env = { ...(payload.env || {}), VITRINE_PARAM_RESTIC_PASSWORD: decryptedPass };
-      }
+    if (!claimed) {
+      return false;
     }
+
+    let isSigningEnabled = false;
+    try {
+      const signingRow = (db.prepare('SELECT code_signing_enabled FROM settings WHERE id = 1').get() || {}) as {
+        code_signing_enabled?: number;
+      };
+      isSigningEnabled = Boolean(signingRow?.code_signing_enabled);
+    } catch {}
+
+    const rawInput = task.payload !== undefined ? task.payload : task.payload_json;
+    const hydrated = hydrateTaskPayloadForDispatch(task.task_type, rawInput, isSigningEnabled);
 
     const sent = this.sendJson(sess.socket, {
       type: 'task',
@@ -555,12 +1590,13 @@ class AgentSocketHub {
         id: task.id,
         type: task.task_type,
         task_type: task.task_type,
-        payload: payload || {}
+        payload: hydrated.payload,
+        payload_json: hydrated.payload_json
       }
     });
-    if (sent) {
+    if (!sent) {
       try {
-        db.prepare("UPDATE agent_tasks SET status = 'dispatched', dispatched_at = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('queued', 'pending')").run(
+        db.prepare("UPDATE agent_tasks SET status = 'queued', dispatched_at = NULL WHERE id = ? AND status = 'dispatched'").run(
           task.id
         );
       } catch {}
@@ -584,29 +1620,63 @@ class AgentSocketHub {
 
   public executeRpcCommand(
     deviceId: string,
-    opts: { command: string; shell?: string; timeoutMs?: number }
+    opts: { command: string; shell?: string; runAs?: 'system' | 'user'; timeoutMs?: number; env?: Record<string, string> }
+  ): Promise<{ live: boolean; exitCode: number; output: string } | null>;
+  public executeRpcCommand(
+    deviceId: string,
+    command: string,
+    timeoutMs?: number,
+    env?: Record<string, string>
+  ): Promise<{ live: boolean; exitCode: number; output: string } | null>;
+  public executeRpcCommand(
+    deviceId: string,
+    commandOrOpts:
+      | string
+      | { command: string; shell?: string; runAs?: 'system' | 'user'; timeoutMs?: number; env?: Record<string, string> },
+    timeoutMsArg?: number,
+    envArg?: Record<string, string>
   ): Promise<{ live: boolean; exitCode: number; output: string } | null> {
     const sess = this.sessions.get(deviceId);
     if (!sess || sess.socket.readyState !== 1) {
       return Promise.resolve(null);
     }
 
+    const opts =
+      typeof commandOrOpts === 'string'
+        ? { command: commandOrOpts, timeoutMs: timeoutMsArg, env: envArg }
+        : commandOrOpts;
+
     const reqId = `rpc-${crypto.randomUUID()}`;
     const timeoutMs = Math.max(2000, Math.min(180_000, opts.timeoutMs || 15_000));
+
+    let cleanEnv: Record<string, string> | undefined;
+    if (opts.env && typeof opts.env === 'object') {
+      const entries = Object.entries(opts.env).filter(
+        ([k, v]) => /^[A-Za-z_][A-Za-z0-9_]{0,80}$/.test(k) && v !== undefined && v !== null
+      );
+      if (entries.length > 0) {
+        cleanEnv = Object.fromEntries(entries.map(([k, v]) => [k, String(v)]));
+      }
+    }
 
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(reqId);
         resolve(null);
       }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
 
       this.pendingRpc.set(reqId, { deviceId, resolve, timer });
       const sent = this.sendJson(sess.socket, {
         type: 'rpc_exec',
         reqId,
+        requestId: reqId,
         command: opts.command,
-        shell: opts.shell || 'bash',
-        timeoutSec: Math.ceil(timeoutMs / 1000)
+        shell: opts.shell || (sess.osType === 'windows' ? 'powershell' : 'bash'),
+        runAs: opts.runAs || 'system',
+        timeoutSec: Math.ceil(timeoutMs / 1000),
+        timeoutMs,
+        ...(cleanEnv ? { env: cleanEnv } : {})
       });
       if (!sent) {
         clearTimeout(timer);
@@ -688,19 +1758,39 @@ class AgentSocketHub {
 
   public shutdown(): void {
     clearInterval(this.heartbeatTimer);
-    for (const [devId, sess] of this.sessions.entries()) {
+    for (const sess of Array.from(this.sessions.values())) {
+      this.cleanupSession(sess, 'Server shutting down', false);
       try {
         sess.socket.close(1001, 'Server shutting down');
       } catch {}
-      try {
-        db.prepare('UPDATE devices SET ws_connected = 0 WHERE id = ?').run(devId);
-      } catch {}
     }
     this.sessions.clear();
+    for (const [ptyId, pw] of this.activePtys.entries()) {
+      this.activePtys.delete(ptyId);
+      try {
+        pw.onExit?.('Server shutting down');
+      } catch {}
+    }
     for (const [reqId, w] of this.pendingRpc.entries()) {
       clearTimeout(w.timer);
       this.pendingRpc.delete(reqId);
       w.resolve(null);
+    }
+    for (const [reqId, fw] of this.pendingFs.entries()) {
+      clearTimeout(fw.timer);
+      this.pendingFs.delete(reqId);
+      fw.resolve({ supported: false, ok: false, entries: null, error: 'Server shutting down' });
+    }
+    for (const [tid, up] of this.activeUploads.entries()) {
+      this.activeUploads.delete(tid);
+      const err = new VftTransferError('Server shutting down', false);
+      up.abortedOrErrored = err;
+      up.onAckReject?.(err);
+      up.onCompleteReject?.(err);
+      up.onCreditWake?.();
+    }
+    for (const [tid] of this.activeDownloads.entries()) {
+      this.failDownloadTransfer(tid, new VftTransferError('Server shutting down', false));
     }
   }
 }

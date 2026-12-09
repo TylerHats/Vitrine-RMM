@@ -113,10 +113,10 @@ function crc32(buf: Buffer): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-export function resolveCompiledPosixBinary(
+export function resolveCompiledPosixBinaryPath(
   target: 'linux-desktop' | 'linux-headless' | 'macos',
   arch: 'amd64' | 'arm64' | 'universal' = 'amd64'
-): Buffer | null {
+): string | null {
   const archSuffix = target === 'macos' ? 'universal' : arch === 'arm64' ? 'arm64' : 'x86_64';
   const filename =
     target === 'macos'
@@ -131,7 +131,14 @@ export function resolveCompiledPosixBinary(
     path.resolve(process.cwd(), 'dist/posix-agents', filename),
     path.resolve(process.cwd(), 'backend/dist/posix-agents', filename)
   ];
-  const found = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+  return candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile()) || null;
+}
+
+export function resolveCompiledPosixBinary(
+  target: 'linux-desktop' | 'linux-headless' | 'macos',
+  arch: 'amd64' | 'arm64' | 'universal' = 'amd64'
+): Buffer | null {
+  const found = resolveCompiledPosixBinaryPath(target, arch);
   if (!found) return null;
   try {
     return fs.readFileSync(found);
@@ -148,6 +155,94 @@ export function buildLinuxInstallConfirmPy(): string {
     'BASE_DIR = os.path.dirname(os.path.abspath(__file__))',
     'CONFIRM_PATH = os.path.join(BASE_DIR, "install-confirm.json")',
     'ICON_PATH = os.path.join(BASE_DIR, "brand-icon.png")',
+    '',
+        'def read_system_prefers_dark():',
+    '    try:',
+    '        import gi',
+    '        gi.require_version("Gio", "2.0")',
+    '        from gi.repository import Gio, GLib',
+    '        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)',
+    '        res = bus.call_sync(',
+    '            "org.freedesktop.portal.Desktop",',
+    '            "/org/freedesktop/portal/desktop",',
+    '            "org.freedesktop.portal.Settings",',
+    '            "Read",',
+    '            GLib.Variant("(ss)", ("org.freedesktop.appearance", "color-scheme")),',
+    '            GLib.VariantType("(v)"),',
+    '            Gio.DBusCallFlags.NONE,',
+    '            800,',
+    '            None,',
+    '        )',
+    '        val = res.get_child_value(0).get_variant().get_uint32()',
+    '        if val == 1:',
+    '            return True',
+    '        if val == 2:',
+    '            return False',
+    '    except Exception:',
+    '        pass',
+    '    try:',
+    '        import gi',
+    '        gi.require_version("Gio", "2.0")',
+    '        from gi.repository import Gio',
+    '        src = Gio.SettingsSchemaSource.get_default()',
+    '        schema = src.lookup("org.gnome.desktop.interface", True) if src else None',
+    '        if schema is not None:',
+    '            gs = Gio.Settings.new_full(schema, None, None)',
+    '            cs = (gs.get_string("color-scheme") or "").lower()',
+    '            if "prefer-dark" in cs:',
+    '                return True',
+    '            if "prefer-light" in cs:',
+    '                return False',
+    '            gt = (gs.get_string("gtk-theme") or "").lower()',
+    '            if "dark" in gt:',
+    '                return True',
+    '    except Exception:',
+    '        pass',
+    '    kde_cfg = os.path.expanduser("~/.config/kdeglobals")',
+    '    if os.path.exists(kde_cfg):',
+    '        try:',
+    '            section = ""',
+    '            color_scheme = ""',
+    '            win_bg = None',
+    '            with open(kde_cfg, "r", encoding="utf-8", errors="ignore") as f:',
+    '                for raw_line in f:',
+    '                    line = raw_line.strip()',
+    '                    if not line or line.startswith("#") or line.startswith(";"):',
+    '                        continue',
+    '                    if line.startswith("[") and line.endswith("]"):',
+    '                        section = line[1:-1].strip()',
+    '                        continue',
+    '                    if "=" not in line:',
+    '                        continue',
+    '                    k, v = [p.strip() for p in line.split("=", 1)]',
+    '                    if section == "General" and k == "ColorScheme":',
+    '                        color_scheme = v.lower()',
+    '                    elif section == "Colors:Window" and k == "BackgroundNormal":',
+    '                        rgb = [int(x) for x in v.split(",")[:3] if x.strip().isdigit()]',
+    '                        if len(rgb) == 3:',
+    '                            win_bg = rgb',
+    '            if color_scheme:',
+    '                if "breezelight" in color_scheme or ("light" in color_scheme and "dark" not in color_scheme):',
+    '                    return False',
+    '                if "dark" in color_scheme:',
+    '                    return True',
+    '            if win_bg is not None:',
+    '                lum = 0.2126 * win_bg[0] + 0.7152 * win_bg[1] + 0.0722 * win_bg[2]',
+    '                return lum < 128',
+    '        except Exception:',
+    '            pass',
+    '    gtk_ini = os.path.expanduser("~/.config/gtk-3.0/settings.ini")',
+    '    if os.path.exists(gtk_ini):',
+    '        try:',
+    '            with open(gtk_ini, "r", encoding="utf-8", errors="ignore") as f:',
+    '                for raw_line in f:',
+    '                    line = raw_line.strip().lower()',
+    '                    if line.startswith("gtk-application-prefer-dark-theme"):',
+    '                        val = line.split("=", 1)[-1].strip()',
+    '                        return val in ("1", "true", "yes")',
+    '        except Exception:',
+    '            pass',
+    '    return False',
     '',
     'def load_info():',
     '    try:',
@@ -177,14 +272,15 @@ export function buildLinuxInstallConfirmPy(): string {
     '        import gi',
     '        gi.require_version("Gtk", "3.0")',
     '        from gi.repository import Gtk, Gdk, GdkPixbuf, GLib',
-    '        dark = theme == "dark"',
-    '        if theme == "system" and shutil.which("gsettings"):',
-    '            try:',
-    '                cs = subprocess.check_output(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], text=True, timeout=1.5).lower()',
-    '                if "prefer-dark" in cs:',
-    '                    dark = True',
-    '            except Exception:',
-    '                pass',
+    '        if theme == "dark":',
+    '            dark = True',
+    '        elif theme == "light":',
+    '            dark = False',
+    '        else:',
+    '            dark = read_system_prefers_dark()',
+    '        gtk_settings = Gtk.Settings.get_default()',
+    '        if gtk_settings is not None:',
+    '            gtk_settings.set_property("gtk-application-prefer-dark-theme", bool(dark))',
     '        css = Gtk.CssProvider()',
     '        bg = "#0F172A" if dark else "#F8FAFC"',
     '        surf = "#1E293B" if dark else "#FFFFFF"',
@@ -253,7 +349,7 @@ export function buildLinuxInstallConfirmPy(): string {
     '        pass',
     '    full_msg = f"{brand} Agent Installed\\n\\n{msg}\\n\\n{detail_txt}"',
     '    if shutil.which("zenity"):',
-    '        subprocess.Popen(["zenity", "--info", "--title", f"{brand} — Installation Complete", "--text", full_msg, "--width=380"])',
+    '        subprocess.Popen(["zenity", "--info", "--no-markup", "--title", f"{brand} — Installation Complete", "--text", full_msg, "--width=380"])',
     '    elif shutil.which("kdialog"):',
     '        subprocess.Popen(["kdialog", "--title", f"{brand} — Installation Complete", "--msgbox", full_msg])',
     '    return 0',
@@ -271,21 +367,36 @@ function writeTarOctal(buf: Buffer, offset: number, width: number, val: number):
   buf.write(str.slice(0, width), offset, 'ascii');
 }
 
+function splitTarPath(fullPath: string): { prefix: Buffer; name: Buffer } {
+  const fullBuf = Buffer.from(fullPath, 'utf8');
+  if (fullBuf.length <= 100) {
+    return { prefix: Buffer.alloc(0), name: fullBuf };
+  }
+  let searchEnd = fullPath.length - 1;
+  while (searchEnd > 0) {
+    const splitIdx = fullPath.lastIndexOf('/', searchEnd);
+    if (splitIdx <= 0) break;
+    const prefixPart = fullPath.slice(0, splitIdx);
+    const namePart = fullPath.slice(splitIdx + 1);
+    const prefixBytes = Buffer.byteLength(prefixPart, 'utf8');
+    const nameBytes = Buffer.byteLength(namePart, 'utf8');
+    if (prefixBytes <= 155 && nameBytes > 0 && nameBytes <= 100) {
+      return {
+        prefix: Buffer.from(prefixPart, 'utf8'),
+        name: Buffer.from(namePart, 'utf8')
+      };
+    }
+    searchEnd = splitIdx - 1;
+  }
+  throw new Error(`Tar entry path exceeds USTAR prefix/name byte limits: ${fullPath}`);
+}
+
 function buildTarHeader(name: string, mode: number, size: number, typeflag: '0' | '5', mtime: number): Buffer {
   const hdr = Buffer.alloc(512, 0);
-  const nameBuf = Buffer.from(name, 'utf8');
-  if (nameBuf.length <= 100) {
-    nameBuf.copy(hdr, 0);
-  } else {
-    // Split into prefix (155) and name (100) at '/'
-    const clean = name;
-    const splitIdx = clean.lastIndexOf('/', 154);
-    if (splitIdx > 0 && clean.length - splitIdx - 1 <= 100) {
-      hdr.write(clean.slice(0, splitIdx), 345, 155, 'utf8');
-      hdr.write(clean.slice(splitIdx + 1), 0, 100, 'utf8');
-    } else {
-      nameBuf.copy(hdr, 0, 0, 100);
-    }
+  const { prefix, name: nameBuf } = splitTarPath(name);
+  nameBuf.copy(hdr, 0, 0, Math.min(100, nameBuf.length));
+  if (prefix.length > 0) {
+    prefix.copy(hdr, 345, 0, Math.min(155, prefix.length));
   }
   writeTarOctal(hdr, 100, 8, mode & 0o7777);
   writeTarOctal(hdr, 108, 8, 0);
@@ -351,18 +462,33 @@ export function buildDebianPackage(spec: LinuxPackageSpec): Buffer {
   const installedBytes = spec.files.reduce((acc, f) => acc + f.content.length, 0);
   const installedKb = Math.max(64, Math.ceil(installedBytes / 1024));
 
+  const cleanControlField = (val: string) => String(val || '').replace(/[\r\n]+/g, ' ').trim();
+  const cleanPkgName = cleanControlField(spec.packageName);
+  const cleanVersion = cleanControlField(spec.version);
+  const cleanMaintainer = cleanControlField(spec.maintainer || 'Vitrine RMM <support@vitrine.local>');
+  const cleanUrl = spec.url ? cleanControlField(spec.url) : '';
+  const cleanSummary = cleanControlField(spec.summary);
+  const cleanDescription = String(spec.description || '')
+    .replace(/\r?\n/g, '\n ')
+    .replace(/\n $/gm, '\n .');
+
+  const hasNativeBinary = spec.files.some(
+    (f) => path.posix.basename(f.path) === 'vitrine-agent' && f.content.length > 1024
+  );
+
   const controlText = [
-    `Package: ${spec.packageName}`,
-    `Version: ${spec.version}`,
+    `Package: ${cleanPkgName}`,
+    `Version: ${cleanVersion}`,
     `Section: admin`,
     `Priority: optional`,
     `Architecture: ${debArch}`,
     `Installed-Size: ${installedKb}`,
-    `Depends: python3, systemd | bash`,
-    `Maintainer: ${spec.maintainer || 'Vitrine RMM <support@vitrine.local>'}`,
-    ...(spec.url ? [`Homepage: ${spec.url}`] : []),
-    `Description: ${spec.summary}`,
-    ` ${spec.description.replace(/\r?\n/g, '\n ')}`
+    hasNativeBinary ? `Depends: systemd | bash` : `Depends: python3, systemd | bash`,
+    ...(hasNativeBinary ? [`Recommends: python3`] : []),
+    `Maintainer: ${cleanMaintainer}`,
+    ...(cleanUrl ? [`Homepage: ${cleanUrl}`] : []),
+    `Description: ${cleanSummary}`,
+    ` ${cleanDescription}`
   ].join('\n') + '\n';
 
   const controlTarGz = buildUstarTarGz(
@@ -508,66 +634,88 @@ function buildCpioNewcEntry(relPath: string, mode: number, mtime: number, inode:
   return Buffer.concat([hdrPlusName, namePad, content, filePad]);
 }
 
+function compareAsciiByteOrder(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function buildRpmPackage(spec: LinuxPackageSpec): Buffer {
   const mtime = Math.floor(Date.now() / 1000);
   const rpmArch = spec.arch === 'arm64' ? 'aarch64' : 'x86_64';
   const rpmArchNum = spec.arch === 'arm64' ? 19 : 1;
   const release = spec.release || '1';
-  const nevra = `${spec.packageName}-${spec.version}-${release}.${rpmArch}`;
+  const rpmVersion = String(spec.version || '1.0.0').replace(/[\r\n\s]+/g, '').replace(/-/g, '~') || '1.0.0';
+  const nevra = `${spec.packageName}-${rpmVersion}-${release}.${rpmArch}`;
 
-  // Build CPIO payload (directories + files + TRAILER!!!)
+  // Combine directories and files into a unified list sorted in strict ASCII byte order
+  const entryMap = new Map<string, { absPath: string; mode: number; isDir: boolean; content: Buffer }>();
+  for (const d of spec.directories) {
+    const absPath = (d.path.startsWith('/') ? d.path : `/${d.path}`).replace(/\/+$/, '') || '/';
+    if (absPath === '/') continue;
+    entryMap.set(absPath, { absPath, mode: d.mode, isDir: true, content: Buffer.alloc(0) });
+  }
+  for (const f of spec.files) {
+    const absPath = f.path.startsWith('/') ? f.path : `/${f.path}`;
+    if (absPath === '/') continue;
+    entryMap.set(absPath, { absPath, mode: f.mode, isDir: false, content: f.content });
+  }
+  const allEntries = Array.from(entryMap.values()).sort((a, b) => compareAsciiByteOrder(a.absPath, b.absPath));
+
+  const dirSet = new Set<string>();
+  for (const ent of allEntries) {
+    const lastSlash = ent.absPath.lastIndexOf('/');
+    const dirPart = lastSlash <= 0 ? '/' : `${ent.absPath.slice(0, lastSlash)}/`;
+    dirSet.add(dirPart);
+  }
+  const dirnames = Array.from(dirSet).sort(compareAsciiByteOrder);
+  const dirnamesMap = new Map<string, number>();
+  dirnames.forEach((d, idx) => dirnamesMap.set(d, idx));
+
   const cpioParts: Buffer[] = [];
   let inode = 1;
-
-  const dirnamesMap = new Map<string, number>();
-  const dirnames: string[] = [];
-  const getDirIdx = (dirWithSlash: string) => {
-    const existing = dirnamesMap.get(dirWithSlash);
-    if (existing !== undefined) return existing;
-    const idx = dirnames.length;
-    dirnames.push(dirWithSlash);
-    dirnamesMap.set(dirWithSlash, idx);
-    return idx;
-  };
 
   const basenames: string[] = [];
   const dirindexes: number[] = [];
   const filesizes: number[] = [];
+  const filestates: number[] = [];
   const filemodes: number[] = [];
   const filerdevs: number[] = [];
   const filemtimes: number[] = [];
   const filedigests: string[] = [];
   const filelinktos: string[] = [];
   const fileflags: number[] = [];
+  const fileverifyflags: number[] = [];
+  const filedevices: number[] = [];
+  const fileinodes: number[] = [];
   const fileusernames: string[] = [];
   const filegroupnames: string[] = [];
 
-  for (const d of spec.directories) {
-    const absPath = d.path.startsWith('/') ? d.path : `/${d.path}`;
-    cpioParts.push(buildCpioNewcEntry(absPath, d.mode, mtime, inode++, Buffer.alloc(0), true));
-  }
-
   let totalFileBytes = 0;
-  const sortedFiles = [...spec.files].sort((a, b) => a.path.localeCompare(b.path));
-  for (const f of sortedFiles) {
-    const absPath = f.path.startsWith('/') ? f.path : `/${f.path}`;
-    const lastSlash = absPath.lastIndexOf('/');
-    const dirPart = lastSlash <= 0 ? '/' : `${absPath.slice(0, lastSlash)}/`;
-    const basePart = absPath.slice(lastSlash + 1);
-    const sha256 = crypto.createHash('sha256').update(f.content).digest('hex');
+  for (const ent of allEntries) {
+    const lastSlash = ent.absPath.lastIndexOf('/');
+    const dirPart = lastSlash <= 0 ? '/' : `${ent.absPath.slice(0, lastSlash)}/`;
+    const basePart = ent.absPath.slice(lastSlash + 1);
+    const curInode = inode++;
 
-    cpioParts.push(buildCpioNewcEntry(absPath, f.mode, mtime, inode++, f.content, false));
+    cpioParts.push(buildCpioNewcEntry(ent.absPath, ent.mode, mtime, curInode, ent.content, ent.isDir));
 
-    totalFileBytes += f.content.length;
+    if (!ent.isDir) {
+      totalFileBytes += ent.content.length;
+    }
+    const sha256 = ent.isDir ? '' : crypto.createHash('sha256').update(ent.content).digest('hex');
+
     basenames.push(basePart);
-    dirindexes.push(getDirIdx(dirPart));
-    filesizes.push(f.content.length);
-    filemodes.push(0o100000 | (f.mode & 0o7777));
+    dirindexes.push(dirnamesMap.get(dirPart) ?? 0);
+    filesizes.push(ent.isDir ? 0 : ent.content.length);
+    filestates.push(0); // RPMFILE_STATE_NORMAL
+    filemodes.push((ent.isDir ? 0o040000 : 0o100000) | (ent.mode & 0o7777));
     filerdevs.push(0);
     filemtimes.push(mtime);
     filedigests.push(sha256);
     filelinktos.push('');
     fileflags.push(0);
+    fileverifyflags.push(ent.isDir ? 0 : 0xffffffff);
+    filedevices.push(1);
+    fileinodes.push(curInode);
     fileusernames.push('root');
     filegroupnames.push('root');
   }
@@ -590,10 +738,12 @@ export function buildRpmPackage(spec: LinuxPackageSpec): Buffer {
   const cpioRaw = Buffer.concat(cpioParts);
   const payloadGz = zlib.gzipSync(cpioRaw, { level: 9 });
 
+  // RPMSENSE_RPMLIB | RPMSENSE_LESS | RPMSENSE_EQUAL = 0x0100000a
+  const rpmLibFlags = 0x0100000a;
   const mainHeaderTags: RpmHeaderTag[] = [
     { tag: 100, type: 8, value: ['C'] }, // HEADERI18NTABLE
     { tag: 1000, type: 6, value: spec.packageName },
-    { tag: 1001, type: 6, value: spec.version },
+    { tag: 1001, type: 6, value: rpmVersion },
     { tag: 1002, type: 6, value: release },
     { tag: 1004, type: 9, value: spec.summary },
     { tag: 1005, type: 9, value: spec.description },
@@ -607,26 +757,37 @@ export function buildRpmPackage(spec: LinuxPackageSpec): Buffer {
     { tag: 1024, type: 6, value: spec.postinst },
     { tag: 1025, type: 6, value: spec.prerm },
     { tag: 1026, type: 6, value: spec.postrm },
-    { tag: 1028, type: 4, value: filesizes },
-    { tag: 1030, type: 3, value: filemodes },
-    { tag: 1033, type: 3, value: filerdevs },
-    { tag: 1034, type: 4, value: filemtimes },
-    { tag: 1035, type: 8, value: filedigests },
-    { tag: 1036, type: 8, value: filelinktos },
-    { tag: 1037, type: 4, value: fileflags },
-    { tag: 1039, type: 8, value: fileusernames },
-    { tag: 1040, type: 8, value: filegroupnames },
+    { tag: 1048, type: 4, value: [rpmLibFlags, rpmLibFlags, rpmLibFlags] }, // REQUIREFLAGS
+    { tag: 1049, type: 8, value: ['rpmlib(CompressedFileNames)', 'rpmlib(FileDigests)', 'rpmlib(PayloadFilesHavePrefix)'] }, // REQUIRENAME
+    { tag: 1050, type: 8, value: ['3.0.4-1', '4.6.0-1', '4.0-1'] }, // REQUIREVERSION
     { tag: 1086, type: 6, value: '/bin/sh' },
     { tag: 1087, type: 6, value: '/bin/sh' },
     { tag: 1088, type: 6, value: '/bin/sh' },
-    { tag: 1116, type: 4, value: dirindexes },
-    { tag: 1117, type: 8, value: basenames },
-    { tag: 1118, type: 8, value: dirnames },
     { tag: 1124, type: 6, value: 'cpio' },
     { tag: 1125, type: 6, value: 'gzip' },
     { tag: 1126, type: 6, value: '9' },
     { tag: 5011, type: 4, value: 8 } // RPMTAG_FILEDIGESTALGO = SHA256 (8)
   ];
+  if (allEntries.length > 0) {
+    mainHeaderTags.push(
+      { tag: 1028, type: 4, value: filesizes },
+      { tag: 1029, type: 2, value: filestates },
+      { tag: 1030, type: 3, value: filemodes },
+      { tag: 1033, type: 3, value: filerdevs },
+      { tag: 1034, type: 4, value: filemtimes },
+      { tag: 1035, type: 8, value: filedigests },
+      { tag: 1036, type: 8, value: filelinktos },
+      { tag: 1037, type: 4, value: fileflags },
+      { tag: 1039, type: 8, value: fileusernames },
+      { tag: 1040, type: 8, value: filegroupnames },
+      { tag: 1045, type: 4, value: fileverifyflags },
+      { tag: 1095, type: 4, value: filedevices },
+      { tag: 1096, type: 4, value: fileinodes },
+      { tag: 1116, type: 4, value: dirindexes },
+      { tag: 1117, type: 8, value: basenames },
+      { tag: 1118, type: 8, value: dirnames }
+    );
+  }
   if (spec.url) {
     mainHeaderTags.push({ tag: 1020, type: 6, value: spec.url });
   }
@@ -635,11 +796,13 @@ export function buildRpmPackage(spec: LinuxPackageSpec): Buffer {
   const headerAndPayload = Buffer.concat([mainHeaderBuf, payloadGz]);
 
   const headerSha1 = crypto.createHash('sha1').update(mainHeaderBuf).digest('hex');
+  const headerSha256 = crypto.createHash('sha256').update(mainHeaderBuf).digest('hex');
   const fullMd5 = crypto.createHash('md5').update(headerAndPayload).digest();
 
   const sigHeaderBuf = encodeRpmHeader(
     [
       { tag: 269, type: 6, value: headerSha1 }, // RPMSIGTAG_SHA1
+      { tag: 273, type: 6, value: headerSha256 }, // RPMSIGTAG_SHA256 (FIPS/RHEL 8+/Fedora compatible)
       { tag: 1000, type: 4, value: headerAndPayload.length }, // RPMSIGTAG_SIZE
       { tag: 1004, type: 7, value: fullMd5 }, // RPMSIGTAG_MD5
       { tag: 1007, type: 4, value: cpioRaw.length } // RPMSIGTAG_PAYLOADSIZE

@@ -61,22 +61,32 @@ static std::string getConfiguredServiceName(const std::wstring& selfDir) {
   return "VitrineAgent";
 }
 
-static std::wstring getTrayDataDir(const std::wstring& selfDir, const std::string& svcName) {
-  std::wstring localApp = getEnvVar(L"LOCALAPPDATA");
+struct HardenedTrayPaths {
+  std::wstring baseDir;
+  std::wstring inboxDir;
+  std::wstring outboxDir;
   bool isQs = false;
+};
+
+static HardenedTrayPaths getTrayDataDirs(const std::wstring& selfDir, const std::string& svcName) {
+  HardenedTrayPaths out;
+  std::wstring localApp = getEnvVar(L"LOCALAPPDATA");
   if (!localApp.empty() && selfDir.size() >= localApp.size()) {
-    isQs = (_wcsnicmp(selfDir.c_str(), localApp.c_str(), localApp.size()) == 0);
+    out.isQs = (_wcsnicmp(selfDir.c_str(), localApp.c_str(), localApp.size()) == 0);
   }
-  std::wstring dir;
-  if (isQs) {
-    dir = joinPath(selfDir, L"tray");
+  if (out.isQs) {
+    out.baseDir = joinPath(selfDir, L"tray");
   } else {
     std::wstring progData = getEnvVar(L"ProgramData");
     if (progData.empty()) progData = L"C:\\ProgramData";
-    dir = joinPath(joinPath(progData, utf8ToWide(svcName)), L"tray");
+    out.baseDir = joinPath(joinPath(progData, utf8ToWide(svcName)), L"tray");
   }
-  ensureDirRecursive(dir);
-  return dir;
+  if (!ensureHardenedTrayDirs(out.baseDir, out.isQs, out.inboxDir, out.outboxDir)) {
+    out.baseDir.clear();
+    out.inboxDir.clear();
+    out.outboxDir.clear();
+  }
+  return out;
 }
 
 static void performSelfUninstall(const std::wstring& selfDir, const std::string& defaultSvc, const JsonVal* payload, bool companionOnlyForced) {
@@ -196,7 +206,7 @@ static void postTaskResult(
     const std::string& stderrStr,
     const std::string& backupJobId,
     bool allowSelfSigned) {
-  std::string url = serverUrl + "/api/agent/tasks/" + taskId + "/result";
+  std::string url = serverUrl + "/api/agent/tasks/" + urlEncodeAscii(taskId) + "/result";
   std::string body = "{\"deviceId\":\"" + jsonEscape(deviceId) + "\","
       "\"exitCode\":" + fmtInt(exitCode) + ","
       "\"stdout\":\"" + jsonEscape(stdoutStr) + "\","
@@ -208,12 +218,15 @@ static void postTaskResult(
       allowSelfSigned, 15000);
 }
 
-static void enqueueTrayInboxItem(const std::wstring& trayDir, uint64_t seq, const std::string& jsonPayload) {
+static bool isSafeTrayDir(const std::wstring& trayDir) {
+  return isSafeDirectoryNoReparse(trayDir);
+}
+
+static void enqueueTrayInboxItem(const std::wstring& inboxDir, uint64_t seq, const std::string& jsonPayload) {
+  if (!isSafeTrayDir(inboxDir)) return;
   std::wstring name = L"inbox-" + utf8ToWide(fmtUint64(GetTickCount64())) + L"-" + utf8ToWide(fmtUint64(seq)) + L".json";
-  std::wstring tmpPath = joinPath(trayDir, name + L".tmp");
-  std::wstring finalPath = joinPath(trayDir, name);
-  writeTextFile(tmpPath, jsonPayload);
-  MoveFileExW(tmpPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+  std::wstring finalPath = joinPath(inboxDir, name);
+  writeTextFileAtomic(finalPath, jsonPayload);
 }
 
 static void sendConsentResponseDual(
@@ -266,7 +279,7 @@ static bool isWinTrayRunningInSession(DWORD sessId) {
 }
 
 static void handleRemoteConsentPrompt(
-    const std::wstring& trayDir,
+    const HardenedTrayPaths& trayPaths,
     const std::string& serverUrl,
     const std::string& token,
     const std::string& deviceId,
@@ -302,16 +315,31 @@ static void handleRemoteConsentPrompt(
     return;
   }
   std::string wrap = "{\"type\":\"remote_consent_prompt\",\"payload\":" + serializeJson(pObj) + "}";
-  enqueueTrayInboxItem(trayDir, ++traySeq, wrap);
+  enqueueTrayInboxItem(trayPaths.inboxDir, ++traySeq, wrap);
 }
 
-static void flushTrayOutbox(const std::wstring& trayDir, const std::string& serverUrl, const std::string& token, const std::string& deviceId, bool allowSelfSigned, WinHttpWsClient* ws = nullptr) {
-  std::wstring outboxPath = joinPath(trayDir, L"tray-outbox.json");
+static bool isSafeInboxFilename(const std::string& name) {
+  if (name.rfind("inbox-", 0) != 0 || name.size() > 80) return false;
+  for (char c : name) {
+    unsigned char uc = static_cast<unsigned char>(c);
+    if (!(std::isalnum(uc) || c == '-' || c == '.')) return false;
+  }
+  return name.find("..") == std::string::npos &&
+         name.size() > 5 &&
+         name.compare(name.size() - 5, 5, ".json") == 0;
+}
+
+static void flushTrayOutbox(const HardenedTrayPaths& trayPaths, const std::string& serverUrl, const std::string& token, const std::string& deviceId, bool allowSelfSigned, WinHttpWsClient* ws = nullptr) {
+  if (!isSafeTrayDir(trayPaths.outboxDir)) return;
+  const std::wstring& outboxDir = trayPaths.outboxDir;
+
+  std::wstring outboxPath = joinPath(outboxDir, L"tray-outbox.json");
   if (fileExists(outboxPath)) {
-    std::string raw = readTextFile(outboxPath);
+    std::string raw;
+    bool readOk = readTrayIpcFileBounded(outboxPath, raw);
     DeleteFileW(outboxPath.c_str());
     JsonVal j;
-    if (!raw.empty() && parseJson(raw, j)) {
+    if (readOk && parseJson(raw, j) && j.type == JsonVal::J_OBJ) {
       std::string msg = j.getStr("message");
       std::string sender = j.getStr("sender", "Desktop User");
       if (!msg.empty()) {
@@ -323,58 +351,109 @@ static void flushTrayOutbox(const std::wstring& trayDir, const std::string& serv
     }
   }
 
-  std::wstring ackPath = joinPath(trayDir, L"banner-ack-outbox.json");
+  std::wstring ackPath = joinPath(outboxDir, L"banner-ack-outbox.json");
   if (fileExists(ackPath)) {
-    std::string raw = readTextFile(ackPath);
+    std::string raw;
+    bool readOk = readTrayIpcFileBounded(ackPath, raw);
     DeleteFileW(ackPath.c_str());
     JsonVal bj;
-    if (!raw.empty() && parseJson(raw, bj)) {
-      httpRequest(serverUrl + "/api/agent/banner-ack", "POST", raw,
+    if (readOk && parseJson(raw, bj) && bj.type == JsonVal::J_OBJ) {
+      JsonVal devVal;
+      devVal.type = JsonVal::J_STR;
+      devVal.strVal = deviceId;
+      bj.setObj("deviceId", std::move(devVal));
+      httpRequest(serverUrl + "/api/agent/banner-ack", "POST", serializeJson(bj),
           {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", token}},
           allowSelfSigned, 10000);
     }
   }
 
   WIN32_FIND_DATAW fd{};
-  std::wstring globPat = joinPath(trayDir, L"consent-ack-*.json");
+  std::wstring globPat = joinPath(outboxDir, L"consent-ack-*.json");
   HANDLE hFind = FindFirstFileW(globPat.c_str(), &fd);
   if (hFind != INVALID_HANDLE_VALUE) {
+    DWORD consoleSess = WTSGetActiveConsoleSessionId();
+    bool sessionReady = (consoleSess != 0xFFFFFFFF) && isWinTrayRunningInSession(consoleSess);
     do {
-      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-      std::wstring fp = joinPath(trayDir, fd.cFileName);
-      std::string raw = readTextFile(fp);
+      if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+      std::wstring fp = joinPath(outboxDir, fd.cFileName);
+      std::string raw;
+      bool readOk = readTrayIpcFileBounded(fp, raw);
       DeleteFileW(fp.c_str());
+      if (!sessionReady || !readOk) continue;
       JsonVal cj;
-      if (!raw.empty() && parseJson(raw, cj)) {
+      if (parseJson(raw, cj) && cj.type == JsonVal::J_OBJ) {
         std::string reqId = cj.getStr("requestId");
         std::string dec = cj.getStr("decision");
         std::string autoR = cj.getStr("autoReason");
-        if (!reqId.empty() && !dec.empty()) {
+        if (!reqId.empty() && (dec == "approved" || dec == "denied")) {
           sendConsentResponseDual(serverUrl, token, deviceId, reqId, dec, autoR, allowSelfSigned, ws);
         }
       }
     } while (FindNextFileW(hFind, &fd));
     FindClose(hFind);
   }
+
+  // Delete consumed inbox files acknowledged by tray via outbox\ack-*
+  WIN32_FIND_DATAW afd{};
+  HANDLE hAckFind = FindFirstFileW(joinPath(outboxDir, L"ack-inbox-*").c_str(), &afd);
+  if (hAckFind != INVALID_HANDLE_VALUE) {
+    do {
+      if (afd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+      std::wstring afp = joinPath(outboxDir, afd.cFileName);
+      std::string raw;
+      bool ok = readTrayIpcFileBounded(afp, raw, 4096);
+      DeleteFileW(afp.c_str());
+      JsonVal aj;
+      if (ok && parseJson(raw, aj) && aj.type == JsonVal::J_OBJ) {
+        std::string fname = aj.getStr("file");
+        if (isSafeInboxFilename(fname) && isSafeTrayDir(trayPaths.inboxDir)) {
+          DeleteFileW(joinPath(trayPaths.inboxDir, utf8ToWide(fname)).c_str());
+        }
+      }
+    } while (FindNextFileW(hAckFind, &afd));
+    FindClose(hAckFind);
+  }
+
+  // Sweep stale inbox files older than 300s
+  if (isSafeTrayDir(trayPaths.inboxDir)) {
+    FILETIME ftNow{};
+    GetSystemTimeAsFileTime(&ftNow);
+    ULARGE_INTEGER uiNow{};
+    uiNow.LowPart = ftNow.dwLowDateTime;
+    uiNow.HighPart = ftNow.dwHighDateTime;
+    WIN32_FIND_DATAW ifd{};
+    HANDLE hIn = FindFirstFileW(joinPath(trayPaths.inboxDir, L"inbox-*.json").c_str(), &ifd);
+    if (hIn != INVALID_HANDLE_VALUE) {
+      do {
+        if (ifd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        ULARGE_INTEGER uiWrite{};
+        uiWrite.LowPart = ifd.ftLastWriteTime.dwLowDateTime;
+        uiWrite.HighPart = ifd.ftLastWriteTime.dwHighDateTime;
+        if (uiNow.QuadPart > uiWrite.QuadPart &&
+            (uiNow.QuadPart - uiWrite.QuadPart) > 300ULL * 10000000ULL) {
+          DeleteFileW(joinPath(trayPaths.inboxDir, ifd.cFileName).c_str());
+        }
+      } while (FindNextFileW(hIn, &ifd));
+      FindClose(hIn);
+    }
+  }
 }
 
 static void writeAgentStatusFile(
-    const std::wstring& trayDir,
+    const std::wstring& inboxDir,
     bool online,
     int64_t lastOkEpoch,
     int64_t lastAttemptEpoch,
     int64_t intervalSec,
     int httpStatus) {
+  if (!isSafeTrayDir(inboxDir)) return;
   std::string body = "{\"online\":" + std::string(online ? "true" : "false") +
       ",\"lastCheckinEpoch\":" + fmtInt(lastOkEpoch) +
       ",\"lastAttemptEpoch\":" + fmtInt(lastAttemptEpoch) +
       ",\"intervalSec\":" + fmtInt(intervalSec) +
       ",\"httpStatus\":" + fmtInt(httpStatus) + "}";
-  std::wstring tmpPath = joinPath(trayDir, L"agent-status.json.tmp");
-  std::wstring finalPath = joinPath(trayDir, L"agent-status.json");
-  if (writeTextFile(tmpPath, body)) {
-    MoveFileExW(tmpPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING);
-  }
+  writeTextFileAtomic(joinPath(inboxDir, L"agent-status.json"), body);
 }
 
 static std::string buildWsUrlWin(const std::string& srvUrl, const std::string& devId) {
@@ -421,49 +500,128 @@ static void sendTaskResultDual(
   postTaskResult(serverUrl, token, deviceId, taskId, exitCode, stdoutStr, stderrStr, backupJobId, allowSelfSigned);
 }
 
+static void secureZeroString(std::string& s) {
+  if (!s.empty()) {
+    SecureZeroMemory(&s[0], s.size());
+    s.clear();
+  }
+}
+
+static void secureZeroWString(std::wstring& s) {
+  if (!s.empty()) {
+    SecureZeroMemory(&s[0], s.size() * sizeof(wchar_t));
+    s.clear();
+  }
+}
+
+static std::string sanitizePackageId(const std::string& raw, size_t maxLen = 128) {
+  std::string out;
+  for (char c : raw) {
+    unsigned char uc = static_cast<unsigned char>(c);
+    if (std::isalnum(uc) || c == '.' || c == '_' || c == '+' || c == '-') {
+      out.push_back(c);
+      if (out.size() >= maxLen) break;
+    }
+  }
+  if (out.empty() || out[0] == '-' || out[0] == '.' || out.back() == '.' || out.find("..") != std::string::npos) {
+    return "";
+  }
+  return out;
+}
+
 static ExecResult runWindowsScriptObject(
     const std::wstring& selfDir,
     const std::string& safeTaskId,
     const JsonVal& pObj,
     const std::string& body) {
+  (void)safeTaskId;
   std::string lang = pObj.getStr("language");
   std::string sh = pObj.getStr("shell");
   bool isPy = (sh == "python" || lang == "python");
   bool isCmd = (sh == "cmd" || lang == "cmd" || sh == "batch" || lang == "batch");
 
-  std::wstring tmpDir = getEnvVar(L"TEMP");
-  if (tmpDir.empty()) tmpDir = selfDir;
-  std::wstring tmpFile = joinPath(tmpDir, L"vitrine-task-" + utf8ToWide(safeTaskId) + (isPy ? L".py" : isCmd ? L".bat" : L".ps1"));
+  std::wstring workDir = joinPath(selfDir, L"work");
+  if (!ensureDirRecursive(workDir)) {
+    ExecResult fail{};
+    fail.exitCode = ERROR_ACCESS_DENIED;
+    fail.output = "Failed to prepare work directory";
+    return fail;
+  }
+  DWORD wdAttr = GetFileAttributesW(workDir.c_str());
+  if (wdAttr == INVALID_FILE_ATTRIBUTES ||
+      (wdAttr & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (wdAttr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+      (isWinProcessElevated() && !hardenAdminOnlyAcl(workDir))) {
+    ExecResult fail{};
+    fail.exitCode = ERROR_ACCESS_DENIED;
+    fail.output = "Work directory security verification failed";
+    return fail;
+  }
 
-  std::vector<std::wstring> setVars;
+  uint8_t rnd[16]{};
+  if (BCryptGenRandom(nullptr, rnd, sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+    ExecResult fail{};
+    fail.exitCode = ERROR_GEN_FAILURE;
+    fail.output = "CSPRNG failure staging task script";
+    return fail;
+  }
+  char rndHex[33]{};
+  for (size_t i = 0; i < sizeof(rnd); ++i) {
+    std::snprintf(rndHex + i * 2, 3, "%02x", static_cast<unsigned int>(rnd[i]));
+  }
+  std::wstring tmpFile = joinPath(
+      workDir,
+      L"vt-" + utf8ToWide(std::string(rndHex)) + (isPy ? L".py" : isCmd ? L".bat" : L".ps1"));
+
+  std::vector<std::pair<std::wstring, std::wstring>> envOverrides;
   if (const JsonVal* envObj = pObj.get("env")) {
     if (envObj->type == JsonVal::J_OBJ) {
       for (const auto& kv : envObj->objVal) {
-        if (kv.first.rfind("VITRINE_PARAM_", 0) == 0 && kv.second.type == JsonVal::J_STR) {
-          std::wstring wk = utf8ToWide(kv.first);
-          SetEnvironmentVariableW(wk.c_str(), utf8ToWide(kv.second.strVal).c_str());
-          setVars.push_back(wk);
+        if (kv.first.empty() || kv.first.size() > 128) continue;
+        bool validName = ((kv.first[0] >= 'a' && kv.first[0] <= 'z') ||
+                          (kv.first[0] >= 'A' && kv.first[0] <= 'Z') ||
+                          kv.first[0] == '_');
+        for (size_t i = 1; i < kv.first.size() && validName; ++i) {
+          char c = kv.first[i];
+          if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
+            validName = false;
+          }
+        }
+        if (!validName) continue;
+        if (kv.second.type == JsonVal::J_STR) {
+          envOverrides.emplace_back(utf8ToWide(kv.first), utf8ToWide(kv.second.strVal));
+        } else if (kv.second.type == JsonVal::J_NUM) {
+          envOverrides.emplace_back(utf8ToWide(kv.first), utf8ToWide(fmtDouble(kv.second.numVal)));
+        } else if (kv.second.type == JsonVal::J_BOOL) {
+          envOverrides.emplace_back(utf8ToWide(kv.first), kv.second.boolVal ? L"1" : L"0");
         }
       }
     }
   }
 
-  writeTextFile(tmpFile, body);
-  DWORD tOutMs = static_cast<DWORD>(std::max<int64_t>(5000, std::min<int64_t>(1800000, pObj.getInt("timeoutSec", 180) * 1000)));
+  if (!writeTextFileExclusive(tmpFile, body)) {
+    for (auto& kv : envOverrides) secureZeroWString(kv.second);
+    ExecResult fail{};
+    fail.exitCode = ERROR_ACCESS_DENIED;
+    fail.output = "Failed staging task script";
+    return fail;
+  }
+
+  int64_t rawTmoMs = pObj.getInt("timeoutMs", 0);
+  if (rawTmoMs <= 0) rawTmoMs = pObj.getInt("timeoutSec", 180) * 1000;
+  DWORD tOutMs = static_cast<DWORD>(std::max<int64_t>(2000, std::min<int64_t>(1800000, rawTmoMs)));
   ExecResult er{};
   if (isPy) {
-    er = runProcessCapture(L"python.exe \"" + tmpFile + L"\"", true, tOutMs);
-    if (!er.launched) er = runProcessCapture(L"python3.exe \"" + tmpFile + L"\"", true, tOutMs);
-    if (!er.launched) er = runProcessCapture(L"py.exe -3 \"" + tmpFile + L"\"", true, tOutMs);
+    er = runProcessCapture(L"python.exe \"" + tmpFile + L"\"", true, tOutMs, L"", envOverrides);
+    if (!er.launched) er = runProcessCapture(L"python3.exe \"" + tmpFile + L"\"", true, tOutMs, L"", envOverrides);
+    if (!er.launched) er = runProcessCapture(L"py.exe -3 \"" + tmpFile + L"\"", true, tOutMs, L"", envOverrides);
   } else if (isCmd) {
-    er = runProcessCapture(L"cmd.exe /d /c \"" + tmpFile + L"\"", true, tOutMs);
+    std::wstring cmdExe = getSystemBinaryPath(L"cmd.exe");
+    if (cmdExe.empty()) cmdExe = L"cmd.exe";
+    er = runProcessCapture(L"\"" + cmdExe + L"\" /d /c \"\"" + tmpFile + L"\"\"", true, tOutMs, L"", envOverrides);
   } else {
-    wchar_t sysDir[MAX_PATH]{};
-    UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
-    std::wstring psExe = (sysLen > 0 && sysLen < MAX_PATH)
-        ? joinPath(std::wstring(sysDir, sysLen), L"WindowsPowerShell\\v1.0\\powershell.exe")
-        : L"powershell.exe";
-    if (!fileExists(psExe)) psExe = L"powershell.exe";
+    std::wstring psExe = getSystemBinaryPath(L"WindowsPowerShell\\v1.0\\powershell.exe");
+    if (psExe.empty() || !fileExists(psExe)) psExe = L"powershell.exe";
 
     std::string execPol = pObj.getStr("executionPolicy");
     bool allowExplicitBypass = execPol.size() == 6 &&
@@ -475,84 +633,239 @@ static ExecResult runWindowsScriptObject(
       wExecPol = utf8ToWide(execPol);
     }
     std::wstring cmd = L"\"" + psExe + L"\" -NoProfile -NonInteractive -ExecutionPolicy " + wExecPol + L" -File \"" + tmpFile + L"\"";
-    er = runProcessCapture(cmd, true, tOutMs);
+    er = runProcessCapture(cmd, true, tOutMs, L"", envOverrides);
   }
+  for (auto& kv : envOverrides) secureZeroWString(kv.second);
   DeleteFileW(tmpFile.c_str());
-  for (const auto& wk : setVars) SetEnvironmentVariableW(wk.c_str(), nullptr);
   return er;
 }
 
-static bool performWindowsOtaUpdate(
+static bool computeSha256HexWin(const std::string& data, std::string& outHex) {
+  BCRYPT_ALG_HANDLE hAlg = nullptr;
+  BCRYPT_HASH_HANDLE hHash = nullptr;
+  BYTE hash[32]{};
+  bool hashOk = false;
+  if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+    if (BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) == 0) {
+      if (BCryptHashData(hHash, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())), static_cast<ULONG>(data.size()), 0) == 0 &&
+          BCryptFinishHash(hHash, hash, sizeof(hash), 0) == 0) {
+        hashOk = true;
+      }
+      BCryptDestroyHash(hHash);
+    }
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+  }
+  if (!hashOk) return false;
+  char hex[65]{};
+  for (int i = 0; i < 32; i++) std::snprintf(hex + i * 2, 3, "%02x", hash[i]);
+  outHex = hex;
+  return true;
+}
+
+static bool stageAndVerifyWinOtaBinary(
     const std::string& srvUrl,
     const std::string& tok,
+    const std::string& relOrUrl,
     const std::string& expectedSha256,
-    const std::string& svcName,
+    const std::wstring& destTempPath,
+    bool allowSelfSigned,
     bool requireSigned,
+    bool checkRevocation,
+    std::string& outErr) {
+  std::string pathPart = relOrUrl.empty() ? "/api/agent/ota-binary/windows" : relOrUrl;
+  std::string pathLow = toLowerAscii(pathPart);
+  if (pathPart.rfind("/api/agent/ota-binary/", 0) != 0 ||
+      pathPart.find("..") != std::string::npos ||
+      pathLow.find("%2e") != std::string::npos ||
+      pathPart.find('\\') != std::string::npos ||
+      pathPart.find('\r') != std::string::npos ||
+      pathPart.find('\n') != std::string::npos ||
+      pathPart.find('\0') != std::string::npos) {
+    outErr = "Disallowed OTA binary URL path";
+    return false;
+  }
+  HttpResponse res = httpRequest(srvUrl + pathPart, "GET", "",
+      {{"x-vitrine-agent-token", tok}}, allowSelfSigned, 45000);
+  if (res.statusCode < 200 || res.statusCode >= 300 || res.body.size() < 4096) {
+    outErr = "OTA download failed (HTTP " + fmtInt(res.statusCode) + ")";
+    return false;
+  }
+  if (expectedSha256.size() != 64) {
+    outErr = "OTA SHA-256 checksum is required for fail-closed verification";
+    return false;
+  }
+  std::string actualHex;
+  if (!computeSha256HexWin(res.body, actualHex) || toLowerAscii(actualHex) != toLowerAscii(expectedSha256)) {
+    outErr = "OTA SHA-256 verification failed";
+    return false;
+  }
+  HANDLE hf = CreateFileW(destTempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (hf == INVALID_HANDLE_VALUE) { outErr = "Failed creating temp OTA file"; return false; }
+  DWORD wr = 0;
+  BOOL wrote = WriteFile(hf, res.body.data(), static_cast<DWORD>(res.body.size()), &wr, nullptr);
+  CloseHandle(hf);
+  if (!wrote || wr != res.body.size()) { DeleteFileW(destTempPath.c_str()); outErr = "Short write"; return false; }
+  if (requireSigned) {
+    std::string sigMsg;
+    if (!verifyAuthenticodeSignature(destTempPath, sigMsg, checkRevocation)) {
+      DeleteFileW(destTempPath.c_str());
+      outErr = "OTA Authenticode verification failed: " + sigMsg;
+      return false;
+    }
+  }
+  return true;
+}
+
+static void triggerWindowsServiceRestart(const std::string& svcName) {
+  std::wstring fullSvc = utf8ToWide(svcName) + L"-Companion";
+  std::wstring psExe = getSystemBinaryPath(L"WindowsPowerShell\\v1.0\\powershell.exe");
+  if (psExe.empty() || !fileExists(psExe)) psExe = L"powershell.exe";
+  std::wstring scExe = getSystemBinaryPath(L"sc.exe");
+  if (scExe.empty()) scExe = L"sc.exe";
+  std::wstring pingExe = getSystemBinaryPath(L"ping.exe");
+  if (pingExe.empty()) pingExe = L"ping.exe";
+
+  std::wstring restartCmd = L"\"" + psExe + L"\" -NoProfile -NonInteractive -Command \""
+      L"& '" + scExe + L"' stop '" + fullSvc + L"' | Out-Null; "
+      L"for($i=0;$i -lt 15;$i++){ "
+      L"$q = (& '" + scExe + L"' query '" + fullSvc + L"' 2>&1 | Out-String); "
+      L"if($q -match 'STOPPED'){ break }; "
+      L"& '" + pingExe + L"' -n 2 127.0.0.1 | Out-Null }; "
+      L"& '" + scExe + L"' start '" + fullSvc + L"'\"";
+  runProcessCapture(restartCmd, false, 1000);
+}
+
+static void performWindowsOtaRollback(
+    const std::wstring& selfDir,
+    const std::string& svcName,
+    const std::string& reason) {
+  wchar_t exeBuf[MAX_PATH]{};
+  DWORD len = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+  if (len == 0 || len >= MAX_PATH) return;
+  std::wstring curExe(exeBuf, len);
+  std::wstring prevExe = curExe + L".ota.prev";
+  std::wstring badExe = curExe + L".ota.failed";
+  std::wstring trayExe = joinPath(selfDir, L"vitrine-tray.exe");
+  std::wstring trayPrev = trayExe + L".ota.prev";
+  std::wstring pendingPath = joinPath(selfDir, L"ota-pending.json");
+  std::wstring reportPath = joinPath(selfDir, L"ota-rollback-report.json");
+
+  if (!fileExists(prevExe)) {
+    DeleteFileW(pendingPath.c_str());
+    return;
+  }
+
+  DeleteFileW(badExe.c_str());
+  if (MoveFileExW(curExe.c_str(), badExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!MoveFileExW(prevExe.c_str(), curExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+      MoveFileExW(badExe.c_str(), curExe.c_str(), MOVEFILE_REPLACE_EXISTING);
+      return;
+    }
+    DeleteFileW(badExe.c_str());
+  }
+
+  if (fileExists(trayPrev)) {
+    killProcessesByExeName(L"vitrine-tray.exe");
+    Sleep(350);
+    MoveFileExW(trayPrev.c_str(), trayExe.c_str(), MOVEFILE_REPLACE_EXISTING);
+    launchProcessInActiveConsoleSession(trayExe);
+  }
+
+  writeTextFileAtomic(reportPath,
+      "{\"status\":\"rolled_back\",\"reason\":\"" + jsonEscape(reason) + "\"}");
+  DeleteFileW(pendingPath.c_str());
+  triggerWindowsServiceRestart(svcName);
+}
+
+static void appendOtaStatusFields(
+    std::string& payloadJson,
+    bool otaVerifiedPendingReport,
+    const std::wstring& selfDir) {
+  std::wstring reportPath = joinPath(selfDir, L"ota-rollback-report.json");
+  std::string extra;
+  JsonVal rep;
+  if (parseJson(readTextFile(reportPath), rep)) {
+    extra = ",\"otaStatus\":\"rolled_back\",\"otaRollbackReason\":\"" +
+            jsonEscape(rep.getStr("reason", "Endpoint watchdog triggered rollback")) + "\"";
+  } else if (otaVerifiedPendingReport) {
+    extra = ",\"otaStatus\":\"verified\"";
+  }
+  if (!extra.empty() && payloadJson.size() > 2 && payloadJson.back() == '}') {
+    payloadJson.pop_back();
+    payloadJson += extra + "}";
+  }
+}
+
+static bool performWindowsOtaUpdate(
+    const std::wstring& selfDir,
+    const std::string& srvUrl,
+    const std::string& tok,
+    const JsonVal& pObj,
+    const std::string& svcName,
+    bool allowSelfSigned,
     std::string& outErr) {
   wchar_t exeBuf[MAX_PATH]{};
   DWORD len = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
   if (len == 0 || len >= MAX_PATH) { outErr = "Cannot resolve executable path"; return false; }
   std::wstring curExe(exeBuf, len);
   std::wstring newExe = curExe + L".ota.new";
-  std::wstring oldExe = curExe + L".ota.old";
+  std::wstring prevExe = curExe + L".ota.prev";
+  std::wstring pendingPath = joinPath(selfDir, L"ota-pending.json");
 
-  HttpResponse res = httpRequest(srvUrl + "/api/agent/ota-binary/windows", "GET", "",
-      {{"x-vitrine-agent-token", tok}}, false, 45000);
-  if (res.statusCode < 200 || res.statusCode >= 300 || res.body.size() < 8192) {
-    outErr = "OTA download failed (HTTP " + fmtInt(res.statusCode) + ")";
+  std::string compUrl = pObj.getStr("url", "/api/agent/ota-binary/windows");
+  std::string compSha = pObj.getStr("sha256");
+  bool compSigned = pObj.getBool("signed", false);
+  bool checkRev = pObj.getBool("checkRevocation", false);
+  bool autoRb = pObj.getBool("autoRollback", true);
+  std::string targetVer = pObj.getStr("targetVersion", "3.2.0");
+
+  if (!stageAndVerifyWinOtaBinary(srvUrl, tok, compUrl, compSha, newExe, allowSelfSigned, compSigned, checkRev, outErr)) {
     return false;
   }
-  HANDLE hf = CreateFileW(newExe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (hf == INVALID_HANDLE_VALUE) { outErr = "Failed creating temp OTA file"; return false; }
-  DWORD wr = 0;
-  BOOL wrote = WriteFile(hf, res.body.data(), static_cast<DWORD>(res.body.size()), &wr, nullptr);
-  CloseHandle(hf);
-  if (!wrote || wr != res.body.size()) { DeleteFileW(newExe.c_str()); outErr = "Short write"; return false; }
 
-  if (expectedSha256.size() != 64) {
-    DeleteFileW(newExe.c_str());
-    outErr = "OTA SHA-256 checksum is required for fail-closed verification";
-    return false;
-  }
-  {
-    BCRYPT_ALG_HANDLE hAlg = nullptr;
-    BCRYPT_HASH_HANDLE hHash = nullptr;
-    BYTE hash[32]{};
-    bool hashOk = false;
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
-      if (BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) == 0) {
-        if (BCryptHashData(hHash, reinterpret_cast<PUCHAR>(const_cast<char*>(res.body.data())), static_cast<ULONG>(res.body.size()), 0) == 0 &&
-            BCryptFinishHash(hHash, hash, sizeof(hash), 0) == 0) {
-          hashOk = true;
-        }
-        BCryptDestroyHash(hHash);
+  // Optional Tray OTA binary update (staged with rollback copy)
+  bool hasTrayPrev = false;
+  std::string trayUrl = pObj.getStr("trayUrl");
+  std::string traySha = pObj.getStr("traySha256");
+  bool updateTray = pObj.getBool("updateTray", !trayUrl.empty() && !traySha.empty());
+  if (updateTray && !trayUrl.empty() && traySha.size() == 64) {
+    std::wstring trayExe = joinPath(selfDir, L"vitrine-tray.exe");
+    std::wstring trayNew = trayExe + L".ota.new";
+    std::wstring trayPrev = trayExe + L".ota.prev";
+    std::string tErr;
+    bool traySigned = pObj.getBool("traySigned", compSigned);
+    if (stageAndVerifyWinOtaBinary(srvUrl, tok, trayUrl, traySha, trayNew, allowSelfSigned, traySigned, checkRev, tErr)) {
+      DeleteFileW(trayPrev.c_str());
+      if (fileExists(trayExe)) {
+        CopyFileW(trayExe.c_str(), trayPrev.c_str(), FALSE);
+        hasTrayPrev = fileExists(trayPrev);
       }
-      BCryptCloseAlgorithmProvider(hAlg, 0);
-    }
-    if (!hashOk) {
-      DeleteFileW(newExe.c_str());
-      outErr = "Failed computing OTA SHA-256 hash";
-      return false;
-    }
-    char hex[65]{};
-    for (int i = 0; i < 32; i++) std::snprintf(hex + i * 2, 3, "%02x", hash[i]);
-    if (toLowerAscii(std::string(hex)) != toLowerAscii(expectedSha256)) {
-      DeleteFileW(newExe.c_str());
-      outErr = "OTA SHA-256 verification failed";
-      return false;
-    }
-  }
-  if (requireSigned) {
-    std::string sigMsg;
-    if (!verifyAuthenticodeSignature(newExe, sigMsg)) {
-      DeleteFileW(newExe.c_str());
-      outErr = "OTA Authenticode verification failed: " + sigMsg;
-      return false;
+      killProcessesByExeName(L"vitrine-tray.exe");
+      Sleep(350);
+      if (MoveFileExW(trayNew.c_str(), trayExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        launchProcessInActiveConsoleSession(trayExe);
+      } else {
+        DeleteFileW(trayNew.c_str());
+        if (hasTrayPrev) {
+          MoveFileExW(trayPrev.c_str(), trayExe.c_str(), MOVEFILE_REPLACE_EXISTING);
+          launchProcessInActiveConsoleSession(trayExe);
+          hasTrayPrev = false;
+        }
+      }
     }
   }
 
+  // Keep verified copy of running binary as .ota.prev before atomic swap
+  DeleteFileW(prevExe.c_str());
+  if (!CopyFileW(curExe.c_str(), prevExe.c_str(), FALSE)) {
+    DeleteFileW(newExe.c_str());
+    outErr = "Cannot save companion rollback snapshot";
+    return false;
+  }
+  std::wstring oldExe = curExe + L".ota.old";
   DeleteFileW(oldExe.c_str());
   if (!MoveFileExW(curExe.c_str(), oldExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    DeleteFileW(prevExe.c_str());
     DeleteFileW(newExe.c_str());
     outErr = "Cannot rename running companion binary";
     return false;
@@ -562,16 +875,116 @@ static bool performWindowsOtaUpdate(
     outErr = "Cannot swap new companion binary into place";
     return false;
   }
-  std::wstring fullSvc = utf8ToWide(svcName) + L"-Companion";
-  std::wstring restartCmd = L"cmd.exe /c ping -n 2 127.0.0.1 >nul & sc stop \"" + fullSvc + L"\" & sc start \"" + fullSvc + L"\"";
-  runProcessCapture(restartCmd, false, 1000);
+  DeleteFileW(oldExe.c_str());
+
+  std::string pendJson = "{\"previousVersion\":\"3.2.0\",\"targetVersion\":\"" + jsonEscape(targetVer) +
+      "\",\"attempts\":0,\"hasTrayPrev\":" + std::string(hasTrayPrev ? "true" : "false") +
+      ",\"autoRollback\":" + std::string(autoRb ? "true" : "false") + "}";
+  writeTextFileAtomic(pendingPath, pendJson);
+
+  triggerWindowsServiceRestart(svcName);
+  return true;
+}
+
+static bool promoteAndInstallPermanentService(
+    const std::wstring& srcDir,
+    const std::wstring& srcCompExe,
+    const std::string& svcName,
+    std::string& outErr) {
+  if (!isWinProcessElevated() || srcCompExe.empty()) {
+    outErr = "Administrative privileges required to promote permanent service";
+    return false;
+  }
+  std::string cleanSvc = sanitizeIdentifier(svcName, "VitrineAgent", 40);
+  std::wstring wSvc = utf8ToWide(cleanSvc);
+  std::wstring fullSvcName = wSvc + L"-Companion";
+
+  std::wstring progFiles = getEnvVar(L"ProgramFiles");
+  if (progFiles.empty()) progFiles = L"C:\\Program Files";
+  std::wstring targetDir = joinPath(progFiles, wSvc);
+
+  if (!ensureDirRecursive(targetDir) || !isSafeDirectoryNoReparse(targetDir)) {
+    outErr = "Failed preparing Program Files installation directory";
+    return false;
+  }
+  if (!hardenAdminOnlyAcl(targetDir)) {
+    outErr = "Failed applying hardened ACL to Program Files installation directory";
+    return false;
+  }
+
+  std::wstring targetCompExe = joinPath(targetDir, L"vitrine-companion.exe");
+  std::wstring targetTrayExe = joinPath(targetDir, L"vitrine-tray.exe");
+  std::wstring srcNorm = normalizeWinDosPathForCompare(srcDir);
+  std::wstring dstNorm = normalizeWinDosPathForCompare(targetDir);
+
+  if (_wcsicmp(srcNorm.c_str(), dstNorm.c_str()) != 0) {
+    stopAndDeleteServiceNative(fullSvcName);
+    if (!CopyFileW(srcCompExe.c_str(), targetCompExe.c_str(), FALSE)) {
+      outErr = "Failed copying companion executable to Program Files (err=" + fmtInt(GetLastError()) + ")";
+      return false;
+    }
+    hardenAdminOnlyAcl(targetCompExe);
+
+    std::wstring srcTrayExe = joinPath(srcDir, L"vitrine-tray.exe");
+    if (fileExists(srcTrayExe)) {
+      killProcessesByExeName(L"vitrine-tray.exe");
+      Sleep(250);
+      if (CopyFileW(srcTrayExe.c_str(), targetTrayExe.c_str(), FALSE)) {
+        grantUsersReadExecAcl(targetTrayExe);
+      }
+    }
+
+    std::string idRaw = readTextFile(joinPath(srcDir, L"agent-identity.json"));
+    if (!idRaw.empty()) {
+      if (!writeAdminOnlyTextFileAtomic(joinPath(targetDir, L"agent-identity.json"), idRaw)) {
+        outErr = "Failed writing hardened agent-identity.json in Program Files";
+        return false;
+      }
+    }
+
+    std::string cfgRaw = readTextFile(joinPath(srcDir, L"companion-config.json"));
+    if (cfgRaw.empty()) cfgRaw = "{}";
+    std::wstring dstCfgPath = joinPath(targetDir, L"companion-config.json");
+    if (writeTextFileAtomic(dstCfgPath, cfgRaw)) {
+      grantUsersReadExecAcl(dstCfgPath);
+    }
+  } else {
+    hardenAdminOnlyAcl(targetCompExe);
+  }
+
+  std::wstring progData = getEnvVar(L"ProgramData");
+  if (progData.empty()) progData = L"C:\\ProgramData";
+  std::wstring trayBase = joinPath(joinPath(progData, wSvc), L"tray");
+  std::wstring dummyIn, dummyOut;
+  ensureHardenedTrayDirs(trayBase, false, dummyIn, dummyOut);
+
+  if (!installAndStartServiceNative(
+          fullSvcName,
+          fullSvcName,
+          L"Vitrine RMM endpoint companion service",
+          targetCompExe,
+          outErr)) {
+    return false;
+  }
+
+  if (fileExists(targetTrayExe)) {
+    setRegistryRunValue(wSvc + L"-Tray", L"\"" + targetTrayExe + L"\"");
+    launchTrayInUserSession(targetTrayExe, targetDir);
+  }
+  registerUninstallEntry(
+      wSvc,
+      wSvc + L" Endpoint Agent",
+      wSvc,
+      L"\"" + targetCompExe + L"\" --uninstall",
+      targetDir,
+      targetCompExe);
   return true;
 }
 
 static bool executeSingleAgentTask(
     const std::wstring& selfDir,
     const std::string& svcName,
-    const std::wstring& trayDir,
+    const HardenedTrayPaths& trayPaths,
     const std::string& srv,
     const std::string& tok,
     const std::string& devId,
@@ -594,11 +1007,11 @@ static bool executeSingleAgentTask(
   }
 
   if (ttype == "tray_notify" || ttype == "show_notice" || ttype == "reboot_prompt") {
-    enqueueTrayInboxItem(trayDir, ++traySeq, serializeJson(t));
+    enqueueTrayInboxItem(trayPaths.inboxDir, ++traySeq, serializeJson(t));
     sendTaskResultDual(srv, tok, devId, taskId, 0, "Delivered to user tray", "", "", allowSelfSigned, ws);
     return true;
   } else if (ttype == "remote_consent_prompt") {
-    handleRemoteConsentPrompt(trayDir, srv, tok, devId, allowSelfSigned, pObj, traySeq, ws);
+    handleRemoteConsentPrompt(trayPaths, srv, tok, devId, allowSelfSigned, pObj, traySeq, ws);
     sendTaskResultDual(srv, tok, devId, taskId, 0, "Consent prompt dispatched", "", "", allowSelfSigned, ws);
     return true;
   } else if (ttype == "wol_relay") {
@@ -613,10 +1026,11 @@ static bool executeSingleAgentTask(
     std::string elevAction = pObj.getStr("elevationAction", "elevate_session");
     std::string admUser = pObj.getStr("adminUsername");
     std::string admPass = pObj.getStr("adminPassword");
+    bool isPromote = (elevAction == "promote_permanent_service");
 
     wchar_t exePath[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    std::wstring wParams = (elevAction == "promote_permanent_service") ? L"--install-service" : L"--user-mode";
+    std::wstring wParams = isPromote ? L"--install-service" : L"--user-mode";
 
     if (credSrc == "end_user_uac") {
       SHELLEXECUTEINFOW sei{};
@@ -627,56 +1041,148 @@ static bool executeSingleAgentTask(
       sei.lpParameters = wParams.c_str();
       sei.nShow = SW_HIDE;
       if (ShellExecuteExW(&sei)) {
-        if (sei.hProcess) CloseHandle(sei.hProcess);
+        secureZeroString(admPass);
+        if (isPromote && sei.hProcess) {
+          DWORD wr = WaitForSingleObject(sei.hProcess, 30000);
+          DWORD exitCode = 1;
+          if (wr == WAIT_OBJECT_0 && GetExitCodeProcess(sei.hProcess, &exitCode)) {
+            CloseHandle(sei.hProcess);
+            if (exitCode == 0) {
+              sendTaskResultDual(srv, tok, devId, taskId, 0, "PROMOTED_PERMANENT_SERVICE:UAC", "", "", allowSelfSigned, ws);
+            } else {
+              sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Permanent service promotion failed (exit " + fmtInt(exitCode) + ")", "", allowSelfSigned, ws);
+            }
+            return true;
+          }
+          CloseHandle(sei.hProcess);
+        } else if (sei.hProcess) {
+          CloseHandle(sei.hProcess);
+        }
         sendTaskResultDual(srv, tok, devId, taskId, 0, "UAC_PROMPT_DISPATCHED", "", "", allowSelfSigned, ws);
       } else {
         DWORD err = GetLastError();
+        secureZeroString(admPass);
         sendTaskResultDual(srv, tok, devId, taskId, 1, "", "UAC prompt rejected or failed (Win32 " + fmtInt(static_cast<int>(err)) + ")", "", allowSelfSigned, ws);
       }
       return true;
     }
 
     if (isWinProcessElevated()) {
-      sendTaskResultDual(srv, tok, devId, taskId, 0, "ELEVATED_CONTEXT_READY:" + admUser, "", "", allowSelfSigned, ws);
+      secureZeroString(admPass);
+      if (isPromote) {
+        std::string promErr;
+        if (promoteAndInstallPermanentService(selfDir, exePath, svcName, promErr)) {
+          sendTaskResultDual(srv, tok, devId, taskId, 0, "ELEVATED_CONTEXT_READY:" + admUser, "", "", allowSelfSigned, ws);
+        } else {
+          sendTaskResultDual(srv, tok, devId, taskId, 1, "", promErr, "", allowSelfSigned, ws);
+        }
+      } else {
+        sendTaskResultDual(srv, tok, devId, taskId, 0, "ELEVATED_CONTEXT_READY:" + admUser, "", "", allowSelfSigned, ws);
+      }
       return true;
     }
 
     typedef BOOL (WINAPI *PFN_CPWL)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPCWSTR, LPWSTR, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
     HMODULE hAdv = GetModuleHandleW(L"advapi32.dll");
-    if (!hAdv) hAdv = LoadLibraryW(L"advapi32.dll");
+    if (!hAdv) hAdv = loadSystemLibrary(L"advapi32.dll");
     auto pCreateWithLogon = hAdv ? reinterpret_cast<PFN_CPWL>(reinterpret_cast<void*>(GetProcAddress(hAdv, "CreateProcessWithLogonW"))) : nullptr;
     if (pCreateWithLogon && !admUser.empty() && !admPass.empty()) {
       std::wstring wUser = utf8ToWide(admUser);
       std::wstring wDomain = L".";
+      bool useDomainPtr = true;
       size_t sl = wUser.find(L'\\');
       if (sl != std::wstring::npos) {
         wDomain = wUser.substr(0, sl);
         wUser = wUser.substr(sl + 1);
+      } else if (wUser.find(L'@') != std::wstring::npos) {
+        useDomainPtr = false;
       }
       std::wstring wPass = utf8ToWide(admPass);
-      std::wstring cmdLine = L"\"" + std::wstring(exePath) + L"\" " + wParams;
-      std::vector<wchar_t> cmdMut(cmdLine.begin(), cmdLine.end());
-      cmdMut.push_back(L'\0');
-      STARTUPINFOW si{};
-      si.cb = sizeof(si);
-      si.dwFlags = STARTF_USESHOWWINDOW;
-      si.wShowWindow = SW_HIDE;
-      PROCESS_INFORMATION pi{};
-      if (pCreateWithLogon(wUser.c_str(), wDomain.c_str(), wPass.c_str(), 1 /* LOGON_WITH_PROFILE */, nullptr, cmdMut.data(), CREATE_NO_WINDOW, nullptr, selfDir.c_str(), &si, &pi)) {
+      secureZeroString(admPass);
+
+      wchar_t sysDirBuf[MAX_PATH]{};
+      UINT sysLen = GetSystemDirectoryW(sysDirBuf, MAX_PATH);
+      std::wstring safeCwd = (sysLen > 0 && sysLen < MAX_PATH) ? std::wstring(sysDirBuf, sysLen) : L"C:\\Windows\\System32";
+
+      auto runWithCreds = [&](const std::wstring& args, bool waitExit, DWORD waitMs, DWORD& outExitCode, DWORD& outWin32Err) -> bool {
+        std::wstring cmdLine = L"\"" + std::wstring(exePath) + L"\" " + args;
+        std::vector<wchar_t> cmdMut(cmdLine.begin(), cmdLine.end());
+        cmdMut.push_back(L'\0');
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        BOOL ok = pCreateWithLogon(
+            wUser.c_str(), useDomainPtr ? wDomain.c_str() : nullptr, wPass.c_str(),
+            1 /* LOGON_WITH_PROFILE */, nullptr, cmdMut.data(), CREATE_NO_WINDOW,
+            nullptr, safeCwd.c_str(), &si, &pi);
+        if (!ok && GetLastError() == ERROR_ACCESS_DENIED) {
+          ok = pCreateWithLogon(
+              wUser.c_str(), useDomainPtr ? wDomain.c_str() : nullptr, wPass.c_str(),
+              0, nullptr, cmdMut.data(), CREATE_NO_WINDOW,
+              nullptr, safeCwd.c_str(), &si, &pi);
+        }
+        if (!ok) {
+          outWin32Err = GetLastError();
+          return false;
+        }
         CloseHandle(pi.hThread);
+        if (waitExit) {
+          DWORD wr = WaitForSingleObject(pi.hProcess, waitMs);
+          if (wr == WAIT_OBJECT_0) {
+            GetExitCodeProcess(pi.hProcess, &outExitCode);
+          } else {
+            outExitCode = 124;
+          }
+        }
         CloseHandle(pi.hProcess);
+        return true;
+      };
+
+      DWORD childCode = 0, winErr = 0;
+      if (isPromote) {
+        bool launched = runWithCreds(L"--install-service", true, 30000, childCode, winErr);
+        secureZeroWString(wPass);
+        if (!launched) {
+          sendTaskResultDual(srv, tok, devId, taskId, 1, "", "CreateProcessWithLogonW failed (Win32 " + fmtInt(static_cast<int>(winErr)) + ")", "", allowSelfSigned, ws);
+        } else if (childCode == 0) {
+          sendTaskResultDual(srv, tok, devId, taskId, 0, "ELEVATED_CONTEXT_READY:" + admUser, "", "", allowSelfSigned, ws);
+        } else if (childCode == ERROR_ELEVATION_REQUIRED) {
+          sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Credential logon succeeded for " + admUser + ", but Windows UAC issued a filtered non-elevated token (ERROR_ELEVATION_REQUIRED)", "", allowSelfSigned, ws);
+        } else {
+          sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Permanent service promotion exited with code " + fmtInt(static_cast<int>(childCode)), "", allowSelfSigned, ws);
+        }
+        return true;
+      }
+
+      // Probe UAC token elevation first before spawning persistent user-mode worker
+      bool probeOk = runWithCreds(L"--check-elevation", true, 15000, childCode, winErr);
+      if (!probeOk) {
+        secureZeroWString(wPass);
+        sendTaskResultDual(srv, tok, devId, taskId, 1, "", "CreateProcessWithLogonW failed (Win32 " + fmtInt(static_cast<int>(winErr)) + ")", "", allowSelfSigned, ws);
+        return true;
+      }
+      if (childCode != 0) {
+        secureZeroWString(wPass);
+        sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Credential logon succeeded for " + admUser + ", but Windows UAC issued a filtered non-elevated token (ERROR_ELEVATION_REQUIRED)", "", allowSelfSigned, ws);
+        return true;
+      }
+      bool okCp = runWithCreds(L"--user-mode", false, 0, childCode, winErr);
+      secureZeroWString(wPass);
+      if (okCp) {
         sendTaskResultDual(srv, tok, devId, taskId, 0, "ELEVATED_CONTEXT_READY:" + admUser, "", "", allowSelfSigned, ws);
       } else {
-        DWORD err = GetLastError();
-        sendTaskResultDual(srv, tok, devId, taskId, 1, "", "CreateProcessWithLogonW failed (Win32 " + fmtInt(static_cast<int>(err)) + ")", "", allowSelfSigned, ws);
+        sendTaskResultDual(srv, tok, devId, taskId, 1, "", "CreateProcessWithLogonW failed (Win32 " + fmtInt(static_cast<int>(winErr)) + ")", "", allowSelfSigned, ws);
       }
       return true;
     }
+    secureZeroString(admPass);
     sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Missing credentials for elevation", "", allowSelfSigned, ws);
     return true;
   } else if (ttype == "self_update") {
     std::string uErr;
-    bool ok = performWindowsOtaUpdate(srv, tok, pObj.getStr("sha256"), svcName, pObj.getBool("signed", false), uErr);
+    bool ok = performWindowsOtaUpdate(selfDir, srv, tok, pObj, svcName, allowSelfSigned, uErr);
     sendTaskResultDual(srv, tok, devId, taskId, ok ? 0 : 1,
         ok ? ("OTA update staged (" + pObj.getStr("targetVersion", "latest") + "); restarting service") : "",
         uErr, "", allowSelfSigned, ws);
@@ -690,7 +1196,7 @@ static bool executeSingleAgentTask(
     std::string body = pObj.getStr("code");
     if (body.empty()) body = pObj.getStr("command");
     if (body.empty() && ttype == "software_deploy") {
-      std::string pkgId = sanitizeIdentifier(pObj.getStr("packageId"), "", 128);
+      std::string pkgId = sanitizePackageId(pObj.getStr("packageId"), 128);
       if (!pkgId.empty()) body = "winget install --id " + pkgId + " --silent --accept-package-agreements --accept-source-agreements";
     }
     if (body.empty() && ttype == "backup_job") {
@@ -714,7 +1220,7 @@ static bool applyCheckinResponsePayload(
     const std::wstring& cfgPath,
     const std::wstring& selfDir,
     const std::string& svcName,
-    const std::wstring& trayDir,
+    const HardenedTrayPaths& trayPaths,
     const std::string& srv,
     const std::string& tok,
     const std::string& devId,
@@ -723,11 +1229,20 @@ static bool applyCheckinResponsePayload(
     std::vector<std::string>& seenTaskIds,
     WinHttpWsClient* ws) {
   const JsonVal* tc = rJson.get("trayConfig");
-  if (tc && tc->type == JsonVal::J_OBJ && cfg.type == JsonVal::J_OBJ) {
-    JsonVal nextCfg = cfg;
+  if (tc && tc->type == JsonVal::J_OBJ) {
+    JsonVal nextCfg = (cfg.type == JsonVal::J_OBJ) ? cfg : JsonVal{};
+    nextCfg.type = JsonVal::J_OBJ;
     if (!tc->getStr("brandName").empty()) {
       JsonVal bn; bn.type = JsonVal::J_STR; bn.strVal = tc->getStr("brandName");
       nextCfg.setObj("BrandName", std::move(bn));
+    }
+    if (nextCfg.getStr("ServiceName").empty() && !svcName.empty()) {
+      JsonVal sn; sn.type = JsonVal::J_STR; sn.strVal = svcName;
+      nextCfg.setObj("ServiceName", std::move(sn));
+    }
+    if (nextCfg.getStr("VitrineServerUrl").empty() && !srv.empty()) {
+      JsonVal su; su.type = JsonVal::J_STR; su.strVal = srv;
+      nextCfg.setObj("VitrineServerUrl", std::move(su));
     }
     if (const JsonVal* v = tc->get("iconUrl")) nextCfg.setObj("IconUrl", *v);
     if (const JsonVal* v = tc->get("themeMode")) nextCfg.setObj("ThemeMode", *v);
@@ -739,7 +1254,8 @@ static bool applyCheckinResponsePayload(
     if (const JsonVal* v = tc->get("menuItems")) nextCfg.setObj("MenuItems", *v);
     std::string nextStr = serializeJson(nextCfg);
     if (trimAscii(nextStr) != trimAscii(readTextFile(cfgPath))) {
-      writeTextFile(cfgPath, nextStr);
+      writeTextFileAtomic(cfgPath, nextStr);
+      if (!trayPaths.isQs) grantUsersReadExecAcl(cfgPath);
       cfg = std::move(nextCfg);
     }
   }
@@ -751,7 +1267,7 @@ static bool applyCheckinResponsePayload(
       std::string msg = ch.getStr("message");
       if (msg.empty()) continue;
       std::string noteJson = "{\"title\":\"" + jsonEscape("Message from " + sender) + "\",\"message\":\"" + jsonEscape(msg) + "\"}";
-      enqueueTrayInboxItem(trayDir, ++traySeq, noteJson);
+      enqueueTrayInboxItem(trayPaths.inboxDir, ++traySeq, noteJson);
     }
   }
 
@@ -760,7 +1276,7 @@ static bool applyCheckinResponsePayload(
     for (const auto& t : tasks->arrVal) {
       std::string tid = t.getStr("id");
       if (hasSeenOrAddTaskId(seenTaskIds, tid)) continue;
-      if (!executeSingleAgentTask(selfDir, svcName, trayDir, srv, tok, devId, allowSelfSigned, t, traySeq, ws)) {
+      if (!executeSingleAgentTask(selfDir, svcName, trayPaths, srv, tok, devId, allowSelfSigned, t, traySeq, ws)) {
         return false;
       }
     }
@@ -770,6 +1286,7 @@ static bool applyCheckinResponsePayload(
 
 static void handleRpcExecWin(WinHttpWsClient& ws, const std::wstring& selfDir, const JsonVal& msg) {
   std::string reqId = msg.getStr("reqId");
+  if (reqId.empty()) reqId = msg.getStr("requestId");
   std::string cmd = msg.getStr("command");
   if (reqId.empty()) return;
   ExecResult er = runWindowsScriptObject(selfDir, sanitizeIdentifier(reqId, "rpc", 48), msg, cmd.empty() ? "Write-Output ok" : cmd);
@@ -780,6 +1297,1009 @@ static void handleRpcExecWin(WinHttpWsClient& ws, const std::wstring& selfDir, c
   ws.sendText(resp);
 }
 
+static std::string formatFileTimeLocal(const FILETIME& ft) {
+  FILETIME localFt{};
+  SYSTEMTIME st{};
+  if (FileTimeToLocalFileTime(&ft, &localFt) && FileTimeToSystemTime(&localFt, &st)) {
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u",
+        static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth),
+        static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
+        static_cast<unsigned>(st.wMinute));
+    return std::string(buf);
+  }
+  return "";
+}
+
+static std::string formatWinAttrMode(DWORD attrs) {
+  std::string p(6, '-');
+  if (attrs & FILE_ATTRIBUTE_DIRECTORY) p[0] = 'd';
+  if (attrs & FILE_ATTRIBUTE_ARCHIVE) p[1] = 'a';
+  if (attrs & FILE_ATTRIBUTE_READONLY) p[2] = 'r';
+  if (attrs & FILE_ATTRIBUTE_HIDDEN) p[3] = 'h';
+  if (attrs & FILE_ATTRIBUTE_SYSTEM) p[4] = 's';
+  if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) p[5] = 'l';
+  return p;
+}
+
+static std::wstring normalizeWinFsPath(const std::string& rawUtf8) {
+  std::string s = trimAscii(rawUtf8);
+  if (s.empty() || s == "/") {
+    std::wstring sysDrive = getEnvVar(L"SystemDrive");
+    if (sysDrive.empty()) sysDrive = L"C:";
+    if (sysDrive.back() != L'\\') sysDrive.push_back(L'\\');
+    return sysDrive;
+  }
+  for (char& c : s) {
+    if (c == '/') c = '\\';
+  }
+  if (s.size() == 2 && s[1] == ':') s.push_back('\\');
+  return utf8ToWide(s);
+}
+
+static bool isProtectedWinSystemPath(const std::wstring& wPath) {
+  std::wstring norm = normalizeWinDosPathForCompare(wPath);
+  while (norm.size() > 3 && norm.back() == L'\\') norm.pop_back();
+  if (norm.empty()) return true;
+  if (norm.size() <= 3 && norm[1] == L':') return true;
+  std::string low = toLowerAscii(wideToUtf8(norm));
+  if (low.size() >= 3 && low[1] == ':' && low[2] == '\\') {
+    std::string tail = low.substr(3);
+    if (tail == "windows" || tail == "windows\\system32" || tail == "windows\\syswow64" ||
+        tail == "program files" || tail == "program files (x86)" ||
+        tail == "users" || tail == "programdata") {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool deletePathVerifyNative(const std::wstring& targetPath, std::string& outErr) {
+  DWORD attr = GetFileAttributesW(targetPath.c_str());
+  if (attr == INVALID_FILE_ATTRIBUTES) {
+    DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+    outErr = "Cannot inspect path (Win32 " + fmtInt(err) + ")";
+    return false;
+  }
+  deleteDirectoryTreeNative(targetPath, false);
+  if (GetFileAttributesW(targetPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    outErr = "Failed deleting path (Win32 " + fmtInt(GetLastError()) + ")";
+    return false;
+  }
+  return true;
+}
+
+static void handleFsListWin(WinHttpWsClient& ws, const JsonVal& msg) {
+  std::string reqId = msg.getStr("reqId");
+  if (reqId.empty()) reqId = msg.getStr("requestId");
+  if (reqId.empty()) return;
+
+  std::wstring wDir = normalizeWinFsPath(msg.getStr("path", "C:\\"));
+  if (!dirExists(wDir)) {
+    ws.sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) +
+        "\",\"ok\":false,\"error\":\"Directory does not exist or is inaccessible\"}");
+    return;
+  }
+  std::wstring pattern = (wDir.back() == L'\\' || wDir.back() == L'/') ? (wDir + L"*") : (wDir + L"\\*");
+  WIN32_FIND_DATAW ffd{};
+  HANDLE hFind = FindFirstFileW(pattern.c_str(), &ffd);
+  if (hFind == INVALID_HANDLE_VALUE) {
+    DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES) {
+      ws.sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) + "\",\"ok\":true,\"entries\":[]}");
+      return;
+    }
+    ws.sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) +
+        "\",\"ok\":false,\"error\":\"Failed listing directory (Win32 " + fmtInt(err) + ")\"}");
+    return;
+  }
+
+  std::string entriesJson = "[";
+  bool first = true;
+  do {
+    if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0) continue;
+    std::wstring childW = joinPath(wDir, ffd.cFileName);
+    bool isDir = (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    uint64_t sz = isDir ? 0ULL : ((static_cast<uint64_t>(ffd.nFileSizeHigh) << 32) | ffd.nFileSizeLow);
+    std::string mod = formatFileTimeLocal(ffd.ftLastWriteTime);
+    std::string perms = formatWinAttrMode(ffd.dwFileAttributes);
+    if (!first) entriesJson += ",";
+    first = false;
+    entriesJson += "{\"name\":\"" + jsonEscape(wideToUtf8(ffd.cFileName)) + "\","
+                   "\"path\":\"" + jsonEscape(wideToUtf8(childW)) + "\","
+                   "\"size\":" + fmtUint64(sz) + ","
+                   "\"isDirectory\":" + std::string(isDir ? "true" : "false") + ","
+                   "\"modified\":\"" + jsonEscape(mod) + "\","
+                   "\"permissions\":\"" + jsonEscape(perms) + "\"}";
+  } while (FindNextFileW(hFind, &ffd));
+  FindClose(hFind);
+  entriesJson += "]";
+
+  ws.sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) +
+      "\",\"ok\":true,\"entries\":" + entriesJson + "}");
+}
+
+static void handleFsOpWin(WinHttpWsClient& ws, const JsonVal& msg) {
+  std::string reqId = msg.getStr("reqId");
+  if (reqId.empty()) reqId = msg.getStr("requestId");
+  if (reqId.empty()) return;
+
+  std::string op = toLowerAscii(msg.getStr("op"));
+  std::string rawPath = msg.getStr("path");
+  std::wstring wPath = normalizeWinFsPath(rawPath);
+  if (rawPath.empty()) {
+    ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+        "\",\"ok\":false,\"error\":\"Path is required\"}");
+    return;
+  }
+
+  if (op == "mkdir") {
+    bool ok = ensureDirRecursive(wPath) && dirExists(wPath);
+    ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+        "\",\"ok\":" + std::string(ok ? "true" : "false") +
+        (ok ? "" : ",\"error\":\"Failed creating directory\"") + "}");
+    return;
+  }
+  if (op == "delete") {
+    if (isProtectedWinSystemPath(wPath)) {
+      ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+          "\",\"ok\":false,\"error\":\"Refusing to delete protected system path\"}");
+      return;
+    }
+    std::string delErr;
+    bool ok = deletePathVerifyNative(wPath, delErr);
+    ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+        "\",\"ok\":" + std::string(ok ? "true" : "false") +
+        (ok ? "" : (",\"error\":\"" + jsonEscape(delErr) + "\"")) + "}");
+    return;
+  }
+  if (op == "stat") {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(wPath.c_str(), GetFileExInfoStandard, &fad)) {
+      ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+          "\",\"ok\":false,\"error\":\"Path not found\"}");
+      return;
+    }
+    bool isDir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    uint64_t sz = isDir ? 0ULL : ((static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow);
+    std::string mod = formatFileTimeLocal(fad.ftLastWriteTime);
+    std::string perms = formatWinAttrMode(fad.dwFileAttributes);
+    ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+        "\",\"ok\":true,\"stat\":{\"path\":\"" + jsonEscape(wideToUtf8(wPath)) +
+        "\",\"size\":" + fmtUint64(sz) +
+        ",\"isDirectory\":" + std::string(isDir ? "true" : "false") +
+        ",\"modified\":\"" + jsonEscape(mod) +
+        "\",\"permissions\":\"" + jsonEscape(perms) + "\"}}");
+    return;
+  }
+  ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+      "\",\"ok\":false,\"error\":\"Unsupported fs_op operation\"}");
+}
+
+// ============================================================================
+// Bounded Asynchronous RPC / FS Worker Pool (Never blocks main WS heartbeat loop)
+// ============================================================================
+class WinAsyncRpcRunner {
+ public:
+  static constexpr size_t kNumWorkers = 4;
+  static constexpr size_t kMaxQueueSize = 64;
+
+  WinHttpWsClient* ws = nullptr;
+  std::wstring selfDir;
+  CRITICAL_SECTION qCs{};
+  HANDLE workSem = nullptr;
+  HANDLE stopEvent = nullptr;
+  volatile LONG stopFlag = 0;
+  std::deque<JsonVal> queue;
+  std::vector<HANDLE> threads;
+  bool initOk = false;
+
+  WinAsyncRpcRunner(WinHttpWsClient* wsPtr, const std::wstring& dir) : ws(wsPtr), selfDir(dir) {
+    InitializeCriticalSection(&qCs);
+    workSem = CreateSemaphoreW(nullptr, 0, static_cast<LONG>(kMaxQueueSize + 16), nullptr);
+    stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    initOk = true;
+    for (size_t i = 0; i < kNumWorkers; ++i) {
+      HANDLE h = CreateThread(nullptr, 0, workerProc, this, 0, nullptr);
+      if (h) threads.push_back(h);
+    }
+  }
+
+  ~WinAsyncRpcRunner() {
+    stop();
+    if (workSem) CloseHandle(workSem);
+    if (stopEvent) CloseHandle(stopEvent);
+    if (initOk) DeleteCriticalSection(&qCs);
+  }
+
+  bool enqueue(JsonVal msg) {
+    if (InterlockedCompareExchange(&stopFlag, 0, 0) != 0) return false;
+    EnterCriticalSection(&qCs);
+    if (queue.size() >= kMaxQueueSize) {
+      LeaveCriticalSection(&qCs);
+      return false;
+    }
+    queue.push_back(std::move(msg));
+    LeaveCriticalSection(&qCs);
+    ReleaseSemaphore(workSem, 1, nullptr);
+    return true;
+  }
+
+  void stop() {
+    if (InterlockedExchange(&stopFlag, 1) == 1) return;
+    if (stopEvent) SetEvent(stopEvent);
+    if (workSem && !threads.empty()) {
+      ReleaseSemaphore(workSem, static_cast<LONG>(threads.size()), nullptr);
+    }
+    if (!threads.empty()) {
+      WaitForMultipleObjects(static_cast<DWORD>(threads.size()), threads.data(), TRUE, 5000);
+      for (HANDLE h : threads) CloseHandle(h);
+      threads.clear();
+    }
+  }
+
+ private:
+  static DWORD WINAPI workerProc(LPVOID param) {
+    auto* self = static_cast<WinAsyncRpcRunner*>(param);
+    HANDLE waits[2] = {self->stopEvent, self->workSem};
+    for (;;) {
+      DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+      if (wr == WAIT_OBJECT_0 || InterlockedCompareExchange(&self->stopFlag, 0, 0) != 0) break;
+      JsonVal msg;
+      bool has = false;
+      EnterCriticalSection(&self->qCs);
+      if (!self->queue.empty()) {
+        msg = std::move(self->queue.front());
+        self->queue.pop_front();
+        has = true;
+      }
+      LeaveCriticalSection(&self->qCs);
+      if (!has) continue;
+      std::string mtype = msg.getStr("type");
+      if (mtype == "rpc_exec") {
+        handleRpcExecWin(*self->ws, self->selfDir, msg);
+      } else if (mtype == "fs_list") {
+        handleFsListWin(*self->ws, msg);
+      } else if (mtype == "fs_op") {
+        handleFsOpWin(*self->ws, msg);
+      }
+    }
+    return 0;
+  }
+};
+
+// ============================================================================
+// Native VFT1 Streaming Binary File Transfer Engine (BCrypt SHA-256 + Backpressure)
+// ============================================================================
+class WinVftManager {
+ public:
+  static constexpr uint32_t kVftDefaultChunk = 256 * 1024;
+  static constexpr size_t kMaxConcurrentTransfers = 8;
+  static constexpr size_t kMaxUploadQueueChunks = 32;
+
+  struct UploadChunk {
+    uint8_t flags = 0;
+    uint32_t seq = 0;
+    uint64_t offset = 0;
+    std::string payload;
+  };
+
+  struct UploadSession {
+    WinVftManager* mgr = nullptr;
+    std::string transferId;
+    std::wstring targetPath;
+    std::wstring partPath;
+    std::string expectedSha256;
+    uint32_t chunkSize = kVftDefaultChunk;
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    CRITICAL_SECTION qCs{};
+    HANDLE qEvent = nullptr;
+    HANDLE hThread = nullptr;
+    std::deque<UploadChunk> chunks;
+    bool finishReceived = false;
+    bool hasFinishTotalBytes = false;
+    uint64_t finishTotalBytes = 0;
+    bool hasFinishTotalChunks = false;
+    uint32_t finishTotalChunks = 0;
+    std::string finishSha256;
+    volatile LONG cancelled = 0;
+  };
+
+  struct DownloadSession {
+    WinVftManager* mgr = nullptr;
+    std::string transferId;
+    std::wstring targetPath;
+    uint64_t reqOffset = 0;
+    bool hasReqLength = false;
+    uint64_t reqLength = 0;
+    CRITICAL_SECTION crCs{};
+    HANDLE crEvent = nullptr;
+    HANDLE hThread = nullptr;
+    uint64_t creditBytes = 0;
+    uint64_t creditChunks = 0;
+    bool byteCreditMode = false;
+    volatile LONG cancelled = 0;
+  };
+
+  WinHttpWsClient* ws = nullptr;
+  CRITICAL_SECTION mapCs{};
+  volatile LONG stopFlag = 0;
+  std::vector<UploadSession*> uploads;
+  std::vector<DownloadSession*> downloads;
+
+  explicit WinVftManager(WinHttpWsClient* wsPtr) : ws(wsPtr) {
+    InitializeCriticalSection(&mapCs);
+  }
+
+  ~WinVftManager() {
+    stopAll();
+    DeleteCriticalSection(&mapCs);
+  }
+
+  void sendFtError(const std::string& transferId, const std::string& errMsg) {
+    if (!ws || !ws->isConnected()) return;
+    ws->sendText("{\"type\":\"ft_error\",\"transferId\":\"" + jsonEscape(transferId) +
+        "\",\"error\":\"" + jsonEscape(errMsg) + "\"}");
+  }
+
+  static uint32_t readU32BE(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+  }
+
+  static uint64_t readU64BE(const uint8_t* p) {
+    return (static_cast<uint64_t>(p[0]) << 56) |
+           (static_cast<uint64_t>(p[1]) << 48) |
+           (static_cast<uint64_t>(p[2]) << 40) |
+           (static_cast<uint64_t>(p[3]) << 32) |
+           (static_cast<uint64_t>(p[4]) << 24) |
+           (static_cast<uint64_t>(p[5]) << 16) |
+           (static_cast<uint64_t>(p[6]) << 8) |
+           static_cast<uint64_t>(p[7]);
+  }
+
+  static std::vector<uint8_t> encodeVftFrame(
+      const std::string& transferId,
+      uint8_t flags,
+      uint32_t seq,
+      uint64_t offset,
+      const uint8_t* payload,
+      size_t payloadLen) {
+    uint8_t tidLen = static_cast<uint8_t>(std::min<size_t>(128, transferId.size()));
+    std::vector<uint8_t> out(18 + tidLen + payloadLen);
+    out[0] = 'V'; out[1] = 'F'; out[2] = 'T'; out[3] = '1';
+    out[4] = flags;
+    out[5] = tidLen;
+    std::memcpy(&out[6], transferId.data(), tidLen);
+    size_t pos = 6 + tidLen;
+    out[pos + 0] = static_cast<uint8_t>((seq >> 24) & 0xFF);
+    out[pos + 1] = static_cast<uint8_t>((seq >> 16) & 0xFF);
+    out[pos + 2] = static_cast<uint8_t>((seq >> 8) & 0xFF);
+    out[pos + 3] = static_cast<uint8_t>(seq & 0xFF);
+    out[pos + 4] = static_cast<uint8_t>((offset >> 56) & 0xFF);
+    out[pos + 5] = static_cast<uint8_t>((offset >> 48) & 0xFF);
+    out[pos + 6] = static_cast<uint8_t>((offset >> 40) & 0xFF);
+    out[pos + 7] = static_cast<uint8_t>((offset >> 32) & 0xFF);
+    out[pos + 8] = static_cast<uint8_t>((offset >> 24) & 0xFF);
+    out[pos + 9] = static_cast<uint8_t>((offset >> 16) & 0xFF);
+    out[pos + 10] = static_cast<uint8_t>((offset >> 8) & 0xFF);
+    out[pos + 11] = static_cast<uint8_t>(offset & 0xFF);
+    if (payloadLen > 0 && payload) {
+      std::memcpy(&out[18 + tidLen], payload, payloadLen);
+    }
+    return out;
+  }
+
+  static bool finishSha256Hex(BCRYPT_ALG_HANDLE& hAlg, BCRYPT_HASH_HANDLE& hHash, std::string& outHex) {
+    BYTE digest[32]{};
+    bool ok = (hHash && BCryptFinishHash(hHash, digest, sizeof(digest), 0) == 0);
+    if (hHash) { BCryptDestroyHash(hHash); hHash = nullptr; }
+    if (hAlg) { BCryptCloseAlgorithmProvider(hAlg, 0); hAlg = nullptr; }
+    if (!ok) return false;
+    char hex[65]{};
+    for (int i = 0; i < 32; ++i) std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    outHex = hex;
+    return true;
+  }
+
+  void handleOpenWrite(const JsonVal& msg) {
+    std::string tid = trimAscii(msg.getStr("transferId"));
+    if (tid.empty()) tid = trimAscii(msg.getStr("tid"));
+    std::string rawPath = msg.getStr("path");
+    if (tid.empty() || tid.size() > 128 || rawPath.empty()) {
+      if (!tid.empty()) sendFtError(tid, "Invalid ft_open_write parameters");
+      return;
+    }
+
+    reapFinished();
+    EnterCriticalSection(&mapCs);
+    if (uploads.size() >= kMaxConcurrentTransfers) {
+      LeaveCriticalSection(&mapCs);
+      sendFtError(tid, "Too many concurrent VFT1 uploads");
+      return;
+    }
+    for (auto* u : uploads) {
+      if (u->transferId == tid) {
+        LeaveCriticalSection(&mapCs);
+        sendFtError(tid, "Duplicate VFT1 upload transferId");
+        return;
+      }
+    }
+
+    auto* up = new UploadSession();
+    up->mgr = this;
+    up->transferId = tid;
+    up->targetPath = normalizeWinFsPath(rawPath);
+    up->expectedSha256 = toLowerAscii(trimAscii(msg.getStr("sha256")));
+    int64_t reqChunk = msg.getInt("chunkSize", kVftDefaultChunk);
+    up->chunkSize = static_cast<uint32_t>(std::max<int64_t>(128 * 1024, std::min<int64_t>(kVftDefaultChunk, reqChunk)));
+    InitializeCriticalSection(&up->qCs);
+    up->qEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    uploads.push_back(up);
+    LeaveCriticalSection(&mapCs);
+
+    up->hThread = CreateThread(nullptr, 0, uploadWorkerProc, up, 0, nullptr);
+    if (!up->hThread) {
+      EnterCriticalSection(&mapCs);
+      for (size_t i = 0; i < uploads.size(); ++i) {
+        if (uploads[i] == up) { uploads.erase(uploads.begin() + i); break; }
+      }
+      LeaveCriticalSection(&mapCs);
+      CloseHandle(up->qEvent);
+      DeleteCriticalSection(&up->qCs);
+      delete up;
+      sendFtError(tid, "Failed starting upload worker thread");
+    }
+  }
+
+  void handleInboundVftFrame(const std::string& raw) {
+    if (raw.size() < 18 || std::memcmp(raw.data(), "VFT1", 4) != 0) return;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(raw.data());
+    uint8_t flags = p[4];
+    uint8_t tidLen = p[5];
+    if (tidLen == 0 || tidLen > 128 || static_cast<size_t>(18 + tidLen) > raw.size()) return;
+    std::string tid(raw.data() + 6, tidLen);
+    uint32_t seq = readU32BE(p + 6 + tidLen);
+    uint64_t offset = readU64BE(p + 10 + tidLen);
+    std::string payload = raw.substr(18 + tidLen);
+
+    EnterCriticalSection(&mapCs);
+    UploadSession* target = nullptr;
+    for (auto* u : uploads) {
+      if (u->transferId == tid) { target = u; break; }
+    }
+    if (target) {
+      EnterCriticalSection(&target->qCs);
+      if (target->chunks.size() < kMaxUploadQueueChunks) {
+        target->chunks.push_back(UploadChunk{flags, seq, offset, std::move(payload)});
+        SetEvent(target->qEvent);
+      } else {
+        InterlockedExchange(&target->cancelled, 1);
+        SetEvent(target->qEvent);
+      }
+      LeaveCriticalSection(&target->qCs);
+    }
+    LeaveCriticalSection(&mapCs);
+  }
+
+  void handleFinish(const JsonVal& msg) {
+    std::string tid = trimAscii(msg.getStr("transferId"));
+    if (tid.empty()) tid = trimAscii(msg.getStr("tid"));
+    if (tid.empty()) return;
+    EnterCriticalSection(&mapCs);
+    for (auto* u : uploads) {
+      if (u->transferId == tid) {
+        EnterCriticalSection(&u->qCs);
+        u->finishReceived = true;
+        if (const JsonVal* tb = msg.get("totalBytes"); tb && tb->type == JsonVal::J_NUM) {
+          u->hasFinishTotalBytes = true;
+          u->finishTotalBytes = static_cast<uint64_t>(tb->numVal);
+        }
+        if (const JsonVal* tc = msg.get("totalChunks"); tc && tc->type == JsonVal::J_NUM) {
+          u->hasFinishTotalChunks = true;
+          u->finishTotalChunks = static_cast<uint32_t>(tc->numVal);
+        }
+        u->finishSha256 = toLowerAscii(trimAscii(msg.getStr("sha256")));
+        LeaveCriticalSection(&u->qCs);
+        SetEvent(u->qEvent);
+        break;
+      }
+    }
+    LeaveCriticalSection(&mapCs);
+  }
+
+  void handleOpenRead(const JsonVal& msg) {
+    std::string tid = trimAscii(msg.getStr("transferId"));
+    if (tid.empty()) tid = trimAscii(msg.getStr("tid"));
+    std::string rawPath = msg.getStr("path");
+    if (tid.empty() || tid.size() > 128 || rawPath.empty()) {
+      if (!tid.empty()) sendFtError(tid, "Invalid ft_open_read parameters");
+      return;
+    }
+
+    reapFinished();
+    EnterCriticalSection(&mapCs);
+    if (downloads.size() >= kMaxConcurrentTransfers) {
+      LeaveCriticalSection(&mapCs);
+      sendFtError(tid, "Too many concurrent VFT1 downloads");
+      return;
+    }
+    for (auto* d : downloads) {
+      if (d->transferId == tid) {
+        LeaveCriticalSection(&mapCs);
+        sendFtError(tid, "Duplicate VFT1 download transferId");
+        return;
+      }
+    }
+    auto* dl = new DownloadSession();
+    dl->mgr = this;
+    dl->transferId = tid;
+    dl->targetPath = normalizeWinFsPath(rawPath);
+    if (const JsonVal* ov = msg.get("offset"); ov && ov->type == JsonVal::J_NUM && ov->numVal > 0) {
+      dl->reqOffset = static_cast<uint64_t>(ov->numVal);
+    }
+    if (const JsonVal* lv = msg.get("length"); lv && lv->type == JsonVal::J_NUM && lv->numVal >= 0) {
+      dl->hasReqLength = true;
+      dl->reqLength = static_cast<uint64_t>(lv->numVal);
+    }
+    InitializeCriticalSection(&dl->crCs);
+    dl->crEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    downloads.push_back(dl);
+    LeaveCriticalSection(&mapCs);
+
+    dl->hThread = CreateThread(nullptr, 0, downloadWorkerProc, dl, 0, nullptr);
+    if (!dl->hThread) {
+      EnterCriticalSection(&mapCs);
+      for (size_t i = 0; i < downloads.size(); ++i) {
+        if (downloads[i] == dl) { downloads.erase(downloads.begin() + i); break; }
+      }
+      LeaveCriticalSection(&mapCs);
+      CloseHandle(dl->crEvent);
+      DeleteCriticalSection(&dl->crCs);
+      delete dl;
+      sendFtError(tid, "Failed starting download worker thread");
+    }
+  }
+
+  void handleCredit(const JsonVal& msg) {
+    std::string tid = trimAscii(msg.getStr("transferId"));
+    if (tid.empty()) tid = trimAscii(msg.getStr("tid"));
+    if (tid.empty()) return;
+    int64_t addBytes = msg.getInt("creditBytes", 0);
+    int64_t addChunks = msg.getInt("credits", msg.getInt("creditChunks", msg.getInt("grant", 0)));
+    EnterCriticalSection(&mapCs);
+    for (auto* d : downloads) {
+      if (d->transferId == tid) {
+        EnterCriticalSection(&d->crCs);
+        if (addBytes > 0) {
+          d->byteCreditMode = true;
+          d->creditBytes += static_cast<uint64_t>(addBytes);
+        }
+        if (addChunks > 0) {
+          d->creditChunks += static_cast<uint64_t>(addChunks);
+        }
+        LeaveCriticalSection(&d->crCs);
+        SetEvent(d->crEvent);
+        break;
+      }
+    }
+    LeaveCriticalSection(&mapCs);
+  }
+
+  void handleCancel(const JsonVal& msg) {
+    std::string tid = trimAscii(msg.getStr("transferId"));
+    if (tid.empty()) tid = trimAscii(msg.getStr("tid"));
+    if (tid.empty()) return;
+    EnterCriticalSection(&mapCs);
+    for (auto* u : uploads) {
+      if (u->transferId == tid) {
+        InterlockedExchange(&u->cancelled, 1);
+        SetEvent(u->qEvent);
+      }
+    }
+    for (auto* d : downloads) {
+      if (d->transferId == tid) {
+        InterlockedExchange(&d->cancelled, 1);
+        SetEvent(d->crEvent);
+      }
+    }
+    LeaveCriticalSection(&mapCs);
+  }
+
+  void reapFinished() {
+    EnterCriticalSection(&mapCs);
+    for (size_t i = 0; i < uploads.size();) {
+      UploadSession* u = uploads[i];
+      if (u->hThread && WaitForSingleObject(u->hThread, 0) == WAIT_OBJECT_0) {
+        CloseHandle(u->hThread);
+        CloseHandle(u->qEvent);
+        DeleteCriticalSection(&u->qCs);
+        delete u;
+        uploads.erase(uploads.begin() + i);
+      } else {
+        ++i;
+      }
+    }
+    for (size_t i = 0; i < downloads.size();) {
+      DownloadSession* d = downloads[i];
+      if (d->hThread && WaitForSingleObject(d->hThread, 0) == WAIT_OBJECT_0) {
+        CloseHandle(d->hThread);
+        CloseHandle(d->crEvent);
+        DeleteCriticalSection(&d->crCs);
+        delete d;
+        downloads.erase(downloads.begin() + i);
+      } else {
+        ++i;
+      }
+    }
+    LeaveCriticalSection(&mapCs);
+  }
+
+  void stopAll() {
+    InterlockedExchange(&stopFlag, 1);
+    std::vector<HANDLE> waitHandles;
+    EnterCriticalSection(&mapCs);
+    for (auto* u : uploads) {
+      InterlockedExchange(&u->cancelled, 1);
+      SetEvent(u->qEvent);
+      if (u->hThread) waitHandles.push_back(u->hThread);
+    }
+    for (auto* d : downloads) {
+      InterlockedExchange(&d->cancelled, 1);
+      SetEvent(d->crEvent);
+      if (d->hThread) waitHandles.push_back(d->hThread);
+    }
+    LeaveCriticalSection(&mapCs);
+    if (!waitHandles.empty()) {
+      WaitForMultipleObjects(static_cast<DWORD>(waitHandles.size()), waitHandles.data(), TRUE, 10000);
+    }
+    EnterCriticalSection(&mapCs);
+    for (auto* u : uploads) {
+      if (u->hThread) CloseHandle(u->hThread);
+      CloseHandle(u->qEvent);
+      DeleteCriticalSection(&u->qCs);
+      delete u;
+    }
+    uploads.clear();
+    for (auto* d : downloads) {
+      if (d->hThread) CloseHandle(d->hThread);
+      CloseHandle(d->crEvent);
+      DeleteCriticalSection(&d->crCs);
+      delete d;
+    }
+    downloads.clear();
+    LeaveCriticalSection(&mapCs);
+  }
+
+ private:
+  static DWORD WINAPI uploadWorkerProc(LPVOID param) {
+    auto* up = static_cast<UploadSession*>(param);
+    WinVftManager* mgr = up->mgr;
+
+    auto cleanupPart = [&]() {
+      if (up->hHash) { BCryptDestroyHash(up->hHash); up->hHash = nullptr; }
+      if (up->hAlg) { BCryptCloseAlgorithmProvider(up->hAlg, 0); up->hAlg = nullptr; }
+      if (up->hFile != INVALID_HANDLE_VALUE) { CloseHandle(up->hFile); up->hFile = INVALID_HANDLE_VALUE; }
+      if (!up->partPath.empty()) DeleteFileW(up->partPath.c_str());
+    };
+
+    DWORD tAttr = GetFileAttributesW(up->targetPath.c_str());
+    if (tAttr != INVALID_FILE_ATTRIBUTES &&
+        ((tAttr & FILE_ATTRIBUTE_DIRECTORY) != 0 || (tAttr & FILE_ATTRIBUTE_REPARSE_POINT) != 0)) {
+      mgr->sendFtError(up->transferId, "Target path is a directory or reparse point");
+      return 1;
+    }
+    size_t slashPos = up->targetPath.find_last_of(L"\\/");
+    if (slashPos != std::wstring::npos && slashPos > 2) {
+      ensureDirRecursive(up->targetPath.substr(0, slashPos));
+    }
+
+    up->partPath = up->targetPath + L".vitrine-" + utf8ToWide(randomHexStr(6)) + L".part";
+    up->hFile = CreateFileW(
+        up->partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (up->hFile == INVALID_HANDLE_VALUE) {
+      mgr->sendFtError(up->transferId, "Failed creating staging part file (Win32 " + fmtInt(GetLastError()) + ")");
+      return 1;
+    }
+
+    if (BCryptOpenAlgorithmProvider(&up->hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0 ||
+        BCryptCreateHash(up->hAlg, &up->hHash, nullptr, 0, nullptr, 0, 0) != 0) {
+      cleanupPart();
+      mgr->sendFtError(up->transferId, "Failed initializing SHA-256 hash provider");
+      return 1;
+    }
+
+    if (!mgr->ws || !mgr->ws->sendText(
+            "{\"type\":\"ft_ack\",\"transferId\":\"" + jsonEscape(up->transferId) +
+            "\",\"ok\":true,\"chunkSize\":" + fmtInt(up->chunkSize) +
+            ",\"credits\":8,\"creditBytes\":" + fmtUint64(8ULL * up->chunkSize) + "}")) {
+      cleanupPart();
+      return 1;
+    }
+
+    uint32_t expectedSeq = 0;
+    uint64_t expectedOffset = 0;
+    uint64_t bytesWritten = 0;
+    uint32_t uncreditedChunks = 0;
+    uint64_t uncreditedBytes = 0;
+
+    for (;;) {
+      if (InterlockedCompareExchange(&up->cancelled, 0, 0) != 0 ||
+          InterlockedCompareExchange(&mgr->stopFlag, 0, 0) != 0 ||
+          !mgr->ws || !mgr->ws->isConnected()) {
+        cleanupPart();
+        return 1;
+      }
+
+      std::deque<UploadChunk> batch;
+      bool doneFinish = false;
+      uint64_t finBytes = 0;
+      uint32_t finChunks = 0;
+      bool hasFinBytes = false;
+      bool hasFinChunks = false;
+      std::string finSha;
+
+      EnterCriticalSection(&up->qCs);
+      batch.swap(up->chunks);
+      if (batch.empty() && up->finishReceived) {
+        doneFinish = true;
+        hasFinBytes = up->hasFinishTotalBytes;
+        finBytes = up->finishTotalBytes;
+        hasFinChunks = up->hasFinishTotalChunks;
+        finChunks = up->finishTotalChunks;
+        finSha = up->finishSha256;
+      }
+      LeaveCriticalSection(&up->qCs);
+
+      if (batch.empty() && !doneFinish) {
+        DWORD wr = WaitForSingleObject(up->qEvent, 45000);
+        if (wr == WAIT_TIMEOUT) {
+          cleanupPart();
+          mgr->sendFtError(up->transferId, "VFT1 upload timed out waiting for data");
+          return 1;
+        }
+        continue;
+      }
+
+      for (const auto& ch : batch) {
+        if (ch.seq != expectedSeq || ch.offset != expectedOffset) {
+          cleanupPart();
+          mgr->sendFtError(up->transferId, "Out-of-order VFT1 upload chunk");
+          return 1;
+        }
+        if (!ch.payload.empty()) {
+          if (!writeBytesWithHandle(up->hFile, ch.payload.data(), ch.payload.size())) {
+            cleanupPart();
+            mgr->sendFtError(up->transferId, "Disk write error during VFT1 upload (Win32 " + fmtInt(GetLastError()) + ")");
+            return 1;
+          }
+          if (BCryptHashData(up->hHash, reinterpret_cast<PUCHAR>(const_cast<char*>(ch.payload.data())),
+                  static_cast<ULONG>(ch.payload.size()), 0) != 0) {
+            cleanupPart();
+            mgr->sendFtError(up->transferId, "SHA-256 hash update failed during VFT1 upload");
+            return 1;
+          }
+          bytesWritten += ch.payload.size();
+          expectedOffset += ch.payload.size();
+          uncreditedBytes += ch.payload.size();
+        }
+        expectedSeq += 1;
+        uncreditedChunks += 1;
+      }
+
+      if (uncreditedChunks >= 2 || uncreditedBytes >= 512 * 1024) {
+        mgr->ws->sendText(
+            "{\"type\":\"ft_credit\",\"transferId\":\"" + jsonEscape(up->transferId) +
+            "\",\"credits\":" + fmtInt(uncreditedChunks) +
+            ",\"creditBytes\":" + fmtUint64(uncreditedBytes) + "}");
+        uncreditedChunks = 0;
+        uncreditedBytes = 0;
+      }
+
+      if (doneFinish) {
+        if ((hasFinBytes && finBytes != bytesWritten) || (hasFinChunks && finChunks != expectedSeq)) {
+          cleanupPart();
+          mgr->sendFtError(up->transferId, "VFT1 upload byte/chunk count mismatch on ft_finish");
+          return 1;
+        }
+        std::string actualSha;
+        if (!finishSha256Hex(up->hAlg, up->hHash, actualSha)) {
+          cleanupPart();
+          mgr->sendFtError(up->transferId, "Failed finalizing VFT1 upload SHA-256");
+          return 1;
+        }
+        if ((!up->expectedSha256.empty() && actualSha != up->expectedSha256) ||
+            (!finSha.empty() && actualSha != finSha)) {
+          cleanupPart();
+          mgr->sendFtError(up->transferId, "VFT1 upload SHA-256 mismatch");
+          return 1;
+        }
+        FlushFileBuffers(up->hFile);
+        CloseHandle(up->hFile);
+        up->hFile = INVALID_HANDLE_VALUE;
+        if (!MoveFileExW(up->partPath.c_str(), up->targetPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+          DWORD mErr = GetLastError();
+          DeleteFileW(up->partPath.c_str());
+          mgr->sendFtError(up->transferId, "Failed replacing destination file (Win32 " + fmtInt(mErr) + ")");
+          return 1;
+        }
+        mgr->ws->sendText(
+            "{\"type\":\"ft_complete\",\"transferId\":\"" + jsonEscape(up->transferId) +
+            "\",\"ok\":true,\"bytesWritten\":" + fmtUint64(bytesWritten) +
+            ",\"sha256\":\"" + actualSha + "\",\"verified\":true}");
+        return 0;
+      }
+    }
+  }
+
+  static DWORD WINAPI downloadWorkerProc(LPVOID param) {
+    auto* dl = static_cast<DownloadSession*>(param);
+    WinVftManager* mgr = dl->mgr;
+
+    HANDLE hFile = CreateFileW(
+        dl->targetPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+      mgr->sendFtError(dl->transferId, "Cannot open remote file for reading (Win32 " + fmtInt(GetLastError()) + ")");
+      return 1;
+    }
+
+    BY_HANDLE_FILE_INFORMATION bhfi{};
+    LARGE_INTEGER fileSz{};
+    if (!GetFileInformationByHandle(hFile, &bhfi) ||
+        (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        !GetFileSizeEx(hFile, &fileSz) ||
+        fileSz.QuadPart < 0) {
+      CloseHandle(hFile);
+      mgr->sendFtError(dl->transferId, "Target path is not a readable regular file");
+      return 1;
+    }
+
+    uint64_t totalSize = static_cast<uint64_t>(fileSz.QuadPart);
+    uint64_t startOff = std::min(totalSize, dl->reqOffset);
+    uint64_t maxAvail = totalSize - startOff;
+    uint64_t sliceSize = dl->hasReqLength ? std::min(maxAvail, dl->reqLength) : maxAvail;
+
+    if (startOff > 0) {
+      LARGE_INTEGER li{};
+      li.QuadPart = static_cast<LONGLONG>(startOff);
+      if (!SetFilePointerEx(hFile, li, nullptr, FILE_BEGIN)) {
+        CloseHandle(hFile);
+        mgr->sendFtError(dl->transferId, "Failed seeking file offset");
+        return 1;
+      }
+    }
+
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0 ||
+        BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) != 0) {
+      if (hHash) BCryptDestroyHash(hHash);
+      if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+      CloseHandle(hFile);
+      mgr->sendFtError(dl->transferId, "Failed initializing SHA-256 hash provider");
+      return 1;
+    }
+
+    if (!mgr->ws || !mgr->ws->sendText(
+            "{\"type\":\"ft_meta\",\"transferId\":\"" + jsonEscape(dl->transferId) +
+            "\",\"ok\":true,\"size\":" + fmtUint64(sliceSize) +
+            ",\"totalSize\":" + fmtUint64(totalSize) +
+            ",\"chunkSize\":" + fmtInt(kVftDefaultChunk) + "}")) {
+      if (hHash) BCryptDestroyHash(hHash);
+      if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+      CloseHandle(hFile);
+      return 1;
+    }
+
+    if (sliceSize == 0) {
+      CloseHandle(hFile);
+      std::string emptySha;
+      finishSha256Hex(hAlg, hHash, emptySha);
+      mgr->ws->sendText(
+          "{\"type\":\"ft_complete\",\"transferId\":\"" + jsonEscape(dl->transferId) +
+          "\",\"ok\":true,\"totalBytes\":0,\"sha256\":\"" + emptySha + "\"}");
+      std::vector<uint8_t> eofFrame = encodeVftFrame(dl->transferId, 0x01, 0, startOff, nullptr, 0);
+      mgr->ws->sendBinary(eofFrame.data(), eofFrame.size());
+      return 0;
+    }
+
+    std::vector<uint8_t> readBuf(kVftDefaultChunk);
+    uint32_t seq = 0;
+    uint64_t curOffset = startOff;
+    uint64_t sentBytes = 0;
+
+    while (sentBytes < sliceSize) {
+      if (InterlockedCompareExchange(&dl->cancelled, 0, 0) != 0 ||
+          InterlockedCompareExchange(&mgr->stopFlag, 0, 0) != 0 ||
+          !mgr->ws || !mgr->ws->isConnected()) {
+        if (hHash) BCryptDestroyHash(hHash);
+        if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+        CloseHandle(hFile);
+        return 1;
+      }
+
+      uint64_t grantBytes = 0;
+      EnterCriticalSection(&dl->crCs);
+      if (dl->byteCreditMode) {
+        if (dl->creditBytes > 0) {
+          grantBytes = std::min<uint64_t>(dl->creditBytes, kVftDefaultChunk);
+        }
+      } else if (dl->creditChunks > 0) {
+        grantBytes = kVftDefaultChunk;
+      }
+      LeaveCriticalSection(&dl->crCs);
+
+      if (grantBytes == 0) {
+        DWORD wr = WaitForSingleObject(dl->crEvent, 45000);
+        if (wr == WAIT_TIMEOUT) {
+          if (hHash) BCryptDestroyHash(hHash);
+          if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+          CloseHandle(hFile);
+          mgr->sendFtError(dl->transferId, "VFT1 download timed out waiting for ft_credit");
+          return 1;
+        }
+        continue;
+      }
+
+      DWORD toRead = static_cast<DWORD>(std::min<uint64_t>(sliceSize - sentBytes, grantBytes));
+      DWORD got = 0;
+      if (!ReadFile(hFile, readBuf.data(), toRead, &got, nullptr) || got == 0) {
+        if (hHash) BCryptDestroyHash(hHash);
+        if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+        CloseHandle(hFile);
+        mgr->sendFtError(dl->transferId, "Unexpected read failure during VFT1 download");
+        return 1;
+      }
+
+      if (BCryptHashData(hHash, readBuf.data(), got, 0) != 0) {
+        if (hHash) BCryptDestroyHash(hHash);
+        if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+        CloseHandle(hFile);
+        mgr->sendFtError(dl->transferId, "SHA-256 hash update failed during VFT1 download");
+        return 1;
+      }
+
+      EnterCriticalSection(&dl->crCs);
+      if (dl->byteCreditMode) {
+        dl->creditBytes = (dl->creditBytes >= got) ? (dl->creditBytes - got) : 0;
+      } else if (dl->creditChunks > 0) {
+        dl->creditChunks -= 1;
+      }
+      LeaveCriticalSection(&dl->crCs);
+
+      std::vector<uint8_t> frame = encodeVftFrame(dl->transferId, 0, seq, curOffset, readBuf.data(), got);
+      if (!mgr->ws->sendBinary(frame.data(), frame.size())) {
+        if (hHash) BCryptDestroyHash(hHash);
+        if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+        CloseHandle(hFile);
+        return 1;
+      }
+      seq += 1;
+      curOffset += got;
+      sentBytes += got;
+    }
+
+    CloseHandle(hFile);
+    std::string finalSha;
+    if (!finishSha256Hex(hAlg, hHash, finalSha)) {
+      mgr->sendFtError(dl->transferId, "Failed finalizing VFT1 download SHA-256");
+      return 1;
+    }
+    mgr->ws->sendText(
+        "{\"type\":\"ft_complete\",\"transferId\":\"" + jsonEscape(dl->transferId) +
+        "\",\"ok\":true,\"totalBytes\":" + fmtUint64(sentBytes) +
+        ",\"sha256\":\"" + finalSha + "\"}");
+    return 0;
+  }
+};
+
 static void runWorkerLoop() {
   std::wstring selfDir = getSelfDir();
   TelemetrySampler sampler;
@@ -789,27 +2309,85 @@ static void runWorkerLoop() {
   uint64_t traySeq = 0;
   int64_t sleepSec = 25;
   int64_t lastOkEpoch = 0;
-  std::wstring lastTrayDir;
+  std::wstring lastTrayInboxDir;
   int64_t lastIntervalSec = 25;
-  int64_t wsBackoffSec = 5;
-  int64_t nextWsRetryEpoch = 0;
+  uint64_t wsBackoffMs = 5000;
+  uint64_t nextWsRetryMs = 0;
+  uint64_t lastFlushMs = 0;
   std::vector<std::string> seenTaskIds;
+
+  bool otaWatchActive = false;
+  bool otaWatchAutoRollback = true;
+  bool otaVerifiedPendingReport = false;
+  uint64_t otaWatchStartMs = GetTickCount64();
+  {
+    std::wstring pendingPath = joinPath(selfDir, L"ota-pending.json");
+    JsonVal pj;
+    if (parseJson(readTextFile(pendingPath), pj) && pj.type == JsonVal::J_OBJ) {
+      int64_t attempts = pj.getInt("attempts", 0) + 1;
+      otaWatchAutoRollback = pj.getBool("autoRollback", true);
+      if (otaWatchAutoRollback && attempts > 3) {
+        performWindowsOtaRollback(selfDir, getConfiguredServiceName(selfDir), "Exceeded 3 startup verification attempts after OTA update");
+        return;
+      }
+      JsonVal attVal;
+      attVal.type = JsonVal::J_NUM;
+      attVal.numVal = static_cast<double>(attempts);
+      pj.setObj("attempts", std::move(attVal));
+      writeTextFileAtomic(pendingPath, serializeJson(pj));
+      otaWatchActive = true;
+      otaWatchStartMs = GetTickCount64();
+    }
+  }
+
+  auto markOtaHandshakeVerified = [&]() {
+    if (otaWatchActive) {
+      otaWatchActive = false;
+      otaVerifiedPendingReport = true;
+      DeleteFileW(joinPath(selfDir, L"ota-pending.json").c_str());
+      wchar_t exeBuf[MAX_PATH]{};
+      DWORD len = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+      if (len > 0 && len < MAX_PATH) {
+        DeleteFileW((std::wstring(exeBuf, len) + L".ota.prev").c_str());
+      }
+      DeleteFileW(joinPath(selfDir, L"vitrine-tray.exe.ota.prev").c_str());
+    }
+  };
+
+  auto handleServerAckOta = [&](const JsonVal& ackJson) {
+    if (ackJson.getBool("success", false)) {
+      if (otaWatchActive) {
+        markOtaHandshakeVerified();
+      } else if (otaVerifiedPendingReport) {
+        otaVerifiedPendingReport = false;
+      }
+      DeleteFileW(joinPath(selfDir, L"ota-rollback-report.json").c_str());
+    }
+  };
 
   while (true) {
     if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) break;
+    if (otaWatchActive && otaWatchAutoRollback && (GetTickCount64() - otaWatchStartMs >= 90000ULL)) {
+      performWindowsOtaRollback(selfDir, getConfiguredServiceName(selfDir), "Timed out after 90s waiting for control-plane check-in after OTA update");
+      return;
+    }
 
     std::wstring cfgPath = joinPath(selfDir, L"companion-config.json");
     std::wstring idPath = joinPath(selfDir, L"agent-identity.json");
     JsonVal cfg;
     bool hasCfg = parseJson(readTextFile(cfgPath), cfg);
+    if (!hasCfg || cfg.type != JsonVal::J_OBJ) {
+      cfg = JsonVal{};
+      cfg.type = JsonVal::J_OBJ;
+    }
     bool allowSelfSigned = hasCfg ? cfg.getBool("AllowSelfSignedTls", false) : false;
     if (hasCfg) {
       int64_t iv = cfg.getInt("TelemetryIntervalSec", 25);
       sleepSec = std::max<int64_t>(10, std::min<int64_t>(3600, iv));
     }
     std::string svcName = getConfiguredServiceName(selfDir);
-    std::wstring trayDir = getTrayDataDir(selfDir, svcName);
-    lastTrayDir = trayDir;
+    HardenedTrayPaths trayPaths = getTrayDataDirs(selfDir, svcName);
+    lastTrayInboxDir = trayPaths.inboxDir;
     lastIntervalSec = sleepSec;
 
     JsonVal id;
@@ -821,41 +2399,66 @@ static void runWorkerLoop() {
       while (!srv.empty() && srv.back() == '/') srv.pop_back();
 
       if (!tok.empty() && !srv.empty() && !devId.empty()) {
+        uint64_t nowMs = GetTickCount64();
         int64_t nowEpoch = getCurrentUnixEpochSec();
 
         // 1. Primary Persistent WinHTTP WSS WebSocket Session
-        if (nowEpoch >= nextWsRetryEpoch) {
+        if (nowMs >= nextWsRetryMs) {
           WinHttpWsClient ws;
           WinPtyManager ptyMgr;
           WinMediaSessionManager mediaMgr;
+          WinAsyncRpcRunner rpcRunner(&ws, selfDir);
+          WinVftManager vftMgr(&ws);
           std::string wsUrl = buildWsUrlWin(srv, devId);
           if (ws.connect(wsUrl, {{"x-vitrine-agent-token", tok}}, allowSelfSigned, 10000)) {
+            uint64_t sessStartMs = GetTickCount64();
             int64_t sessStart = getCurrentUnixEpochSec();
             lastOkEpoch = sessStart;
-            writeAgentStatusFile(trayDir, true, lastOkEpoch, sessStart, sleepSec, 101);
-            ws.sendText("{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":\"windows\",\"version\":\"3.1.0\"}");
+            writeAgentStatusFile(trayPaths.inboxDir, true, lastOkEpoch, sessStart, sleepSec, 101);
+            ws.sendText("{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":\"windows\",\"version\":\"3.2.0\",\"trayVersion\":\"3.2.0\",\"protocolVersion\":3,\"capabilities\":[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\"]}");
 
             bool fullInv = (checkinCount % 24 == 0);
             checkinCount++;
             std::string initTel = collectCheckinPayloadJson(devId, sampler, fullInv);
+            appendOtaStatusFields(initTel, otaVerifiedPendingReport, selfDir);
             ws.sendText("{\"type\":\"telemetry\",\"payload\":" + initTel + "}");
-            int64_t lastSentEpoch = getCurrentUnixEpochSec();
+            uint64_t lastSentMs = GetTickCount64();
 
             while (ws.isConnected()) {
               if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) break;
-              flushTrayOutbox(trayDir, srv, tok, devId, allowSelfSigned, &ws);
+              if (otaWatchActive && otaWatchAutoRollback && (GetTickCount64() - otaWatchStartMs >= 90000ULL)) {
+                rpcRunner.stop();
+                vftMgr.stopAll();
+                ptyMgr.closeAll();
+                mediaMgr.stop();
+                ws.close();
+                performWindowsOtaRollback(selfDir, svcName, "Timed out after 90s waiting for control-plane check-in over WSS");
+                return;
+              }
+              uint64_t loopMs = GetTickCount64();
+              if (loopMs - lastFlushMs >= 1500) {
+                flushTrayOutbox(trayPaths, srv, tok, devId, allowSelfSigned, &ws);
+                vftMgr.reapFinished();
+                lastFlushMs = loopMs;
+              }
 
-              std::string inbound;
-              while (ws.popMessage(inbound)) {
+              WinHttpWsClient::WsMessage wsMsg;
+              while (ws.popMessage(wsMsg)) {
+                if (wsMsg.isBinary) {
+                  vftMgr.handleInboundVftFrame(wsMsg.data);
+                  continue;
+                }
                 JsonVal msg;
-                if (parseJson(inbound, msg) && msg.type == JsonVal::J_OBJ) {
+                if (parseJson(wsMsg.data, msg) && msg.type == JsonVal::J_OBJ) {
                   std::string mtype = msg.getStr("type");
                   if (mtype == "ping") {
                     ws.sendText("{\"type\":\"pong\"}");
                   } else if (mtype == "task") {
                     if (const JsonVal* tv = msg.get("task"); tv && tv->type == JsonVal::J_OBJ) {
                       if (!hasSeenOrAddTaskId(seenTaskIds, tv->getStr("id"))) {
-                        if (!executeSingleAgentTask(selfDir, svcName, trayDir, srv, tok, devId, allowSelfSigned, *tv, traySeq, &ws)) {
+                        if (!executeSingleAgentTask(selfDir, svcName, trayPaths, srv, tok, devId, allowSelfSigned, *tv, traySeq, &ws)) {
+                          rpcRunner.stop();
+                          vftMgr.stopAll();
                           ptyMgr.closeAll();
                           mediaMgr.stop();
                           ws.close();
@@ -863,8 +2466,33 @@ static void runWorkerLoop() {
                         }
                       }
                     }
-                  } else if (mtype == "rpc_exec") {
-                    handleRpcExecWin(ws, selfDir, msg);
+                  } else if (mtype == "rpc_exec" || mtype == "fs_list" || mtype == "fs_op") {
+                    if (!rpcRunner.enqueue(std::move(msg))) {
+                      std::string reqId = msg.getStr("reqId");
+                      if (reqId.empty()) reqId = msg.getStr("requestId");
+                      if (!reqId.empty()) {
+                        if (mtype == "rpc_exec") {
+                          ws.sendText("{\"type\":\"rpc_response\",\"reqId\":\"" + jsonEscape(reqId) +
+                              "\",\"exitCode\":1,\"stdout\":\"\",\"stderr\":\"Agent worker queue full\"}");
+                        } else if (mtype == "fs_list") {
+                          ws.sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) +
+                              "\",\"ok\":false,\"error\":\"Agent worker queue full\"}");
+                        } else {
+                          ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+                              "\",\"ok\":false,\"error\":\"Agent worker queue full\"}");
+                        }
+                      }
+                    }
+                  } else if (mtype == "ft_open_write") {
+                    vftMgr.handleOpenWrite(msg);
+                  } else if (mtype == "ft_finish") {
+                    vftMgr.handleFinish(msg);
+                  } else if (mtype == "ft_open_read") {
+                    vftMgr.handleOpenRead(msg);
+                  } else if (mtype == "ft_credit") {
+                    vftMgr.handleCredit(msg);
+                  } else if (mtype == "ft_cancel") {
+                    vftMgr.handleCancel(msg);
                   } else if (mtype == "pty_open") {
                     ptyMgr.open(msg.getStr("ptyId"), msg.getStr("shell", "powershell"),
                                 msg.getStr("runAs", "system"),
@@ -880,24 +2508,49 @@ static void runWorkerLoop() {
                     ptyMgr.close(msg.getStr("ptyId"));
                   } else if (mtype == "media_start") {
                     mediaMgr.start(&ws, msg);
-                  } else if (mtype == "media_stop" || mtype == "media_input" || mtype == "ghost_launch" || mtype == "send_sas" || mtype == "set_quality") {
+                  } else if (mtype == "media_clipboard") {
+                    if (mediaMgr.isActive()) {
+                      mediaMgr.handleControlMessage(msg, mtype);
+                    } else {
+                      std::string clipTxt = msg.getStr("text");
+                      if (clipTxt.empty()) clipTxt = msg.getStr("content");
+                      if (!clipTxt.empty() && clipTxt.size() <= 65536) {
+                        enqueueTrayInboxItem(trayPaths.inboxDir, ++traySeq, "{\"type\":\"clipboard_set\",\"text\":\"" + jsonEscape(clipTxt) + "\"}");
+                      }
+                    }
+                  } else if (mtype == "media_stop" || mtype == "media_input" || mtype == "ghost_launch" ||
+                             mtype == "send_sas" || mtype == "send_combo" || mtype == "select_monitor" ||
+                             mtype == "set_quality") {
                     mediaMgr.handleControlMessage(msg, mtype);
                   } else if (mtype == "remote_consent_prompt") {
                     const JsonVal* pv = msg.get("payload");
                     JsonVal pObj = (pv && pv->type == JsonVal::J_OBJ) ? *pv : msg;
-                    handleRemoteConsentPrompt(trayDir, srv, tok, devId, allowSelfSigned, pObj, traySeq, &ws);
+                    handleRemoteConsentPrompt(trayPaths, srv, tok, devId, allowSelfSigned, pObj, traySeq, &ws);
                   } else if (mtype == "chat") {
                     std::string cmsg = msg.getStr("message");
                     if (!cmsg.empty()) {
                       std::string sender = msg.getStr("sender", "IT Support");
                       std::string noteJson = "{\"title\":\"" + jsonEscape("Message from " + sender) + "\",\"message\":\"" + jsonEscape(cmsg) + "\"}";
-                      enqueueTrayInboxItem(trayDir, ++traySeq, noteJson);
+                      enqueueTrayInboxItem(trayPaths.inboxDir, ++traySeq, noteJson);
+                    }
+                  } else if (mtype == "tray_config") {
+                    if (!applyCheckinResponsePayload(
+                            msg, cfg, cfgPath, selfDir, svcName, trayPaths, srv, tok, devId, allowSelfSigned, traySeq, seenTaskIds, &ws)) {
+                      rpcRunner.stop();
+                      vftMgr.stopAll();
+                      ptyMgr.closeAll();
+                      mediaMgr.stop();
+                      ws.close();
+                      return;
                     }
                   } else if (mtype == "checkin_ack") {
                     lastOkEpoch = getCurrentUnixEpochSec();
-                    writeAgentStatusFile(trayDir, true, lastOkEpoch, lastOkEpoch, sleepSec, 200);
+                    writeAgentStatusFile(trayPaths.inboxDir, true, lastOkEpoch, lastOkEpoch, sleepSec, 200);
+                    handleServerAckOta(msg);
                     if (!applyCheckinResponsePayload(
-                            msg, cfg, cfgPath, selfDir, svcName, trayDir, srv, tok, devId, allowSelfSigned, traySeq, seenTaskIds, &ws)) {
+                            msg, cfg, cfgPath, selfDir, svcName, trayPaths, srv, tok, devId, allowSelfSigned, traySeq, seenTaskIds, &ws)) {
+                      rpcRunner.stop();
+                      vftMgr.stopAll();
                       ptyMgr.closeAll();
                       mediaMgr.stop();
                       ws.close();
@@ -907,18 +2560,22 @@ static void runWorkerLoop() {
                 }
               }
 
-              int64_t curEp = getCurrentUnixEpochSec();
-              if (curEp - lastSentEpoch >= sleepSec) {
-                if (parseJson(readTextFile(cfgPath), cfg)) {
+              uint64_t curMs = GetTickCount64();
+              if (curMs - lastSentMs >= static_cast<uint64_t>(sleepSec) * 1000ULL) {
+                JsonVal freshCfg;
+                if (parseJson(readTextFile(cfgPath), freshCfg) && freshCfg.type == JsonVal::J_OBJ) {
+                  cfg = std::move(freshCfg);
                   sleepSec = std::max<int64_t>(10, std::min<int64_t>(3600, cfg.getInt("TelemetryIntervalSec", 25)));
                 }
                 bool doFull = (checkinCount % 24 == 0);
                 checkinCount++;
                 std::string payload = collectCheckinPayloadJson(devId, sampler, doFull);
+                appendOtaStatusFields(payload, otaVerifiedPendingReport, selfDir);
                 if (!ws.sendText("{\"type\":\"telemetry\",\"payload\":" + payload + "}")) break;
-                lastSentEpoch = curEp;
+                lastSentMs = curMs;
+                int64_t curEp = getCurrentUnixEpochSec();
                 lastOkEpoch = curEp;
-                writeAgentStatusFile(trayDir, true, lastOkEpoch, curEp, sleepSec, 200);
+                writeAgentStatusFile(trayPaths.inboxDir, true, lastOkEpoch, curEp, sleepSec, 200);
               }
 
               if (g_stopEvent && ws.msgEvent) {
@@ -931,28 +2588,35 @@ static void runWorkerLoop() {
               }
             }
 
+            rpcRunner.stop();
+            vftMgr.stopAll();
             ptyMgr.closeAll();
             mediaMgr.stop();
             ws.close();
-            if (getCurrentUnixEpochSec() - sessStart >= 15) {
-              wsBackoffSec = 5;
+            if (GetTickCount64() - sessStartMs >= 15000ULL) {
+              wsBackoffMs = 5000;
             } else {
-              wsBackoffSec = std::min<int64_t>(60, wsBackoffSec * 2);
+              wsBackoffMs = std::min<uint64_t>(60000ULL, wsBackoffMs * 2);
             }
-            nextWsRetryEpoch = getCurrentUnixEpochSec() + wsBackoffSec;
+            nextWsRetryMs = GetTickCount64() + wsBackoffMs;
           } else {
-            wsBackoffSec = std::min<int64_t>(60, wsBackoffSec * 2);
-            nextWsRetryEpoch = getCurrentUnixEpochSec() + wsBackoffSec;
+            wsBackoffMs = std::min<uint64_t>(60000ULL, wsBackoffMs * 2);
+            nextWsRetryMs = GetTickCount64() + wsBackoffMs;
           }
           if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) break;
         }
 
         // 2. Automatic HTTP Fallback Check-in
-        flushTrayOutbox(trayDir, srv, tok, devId, allowSelfSigned);
+        uint64_t nowHttpMs = GetTickCount64();
+        if (nowHttpMs - lastFlushMs >= 1500) {
+          flushTrayOutbox(trayPaths, srv, tok, devId, allowSelfSigned);
+          lastFlushMs = nowHttpMs;
+        }
 
         bool includeFullInventory = (checkinCount % 24 == 0);
         checkinCount++;
         std::string payload = collectCheckinPayloadJson(devId, sampler, includeFullInventory);
+        appendOtaStatusFields(payload, otaVerifiedPendingReport, selfDir);
         HttpResponse resp = httpRequest(
             srv + "/api/agent/checkin",
             "POST",
@@ -965,19 +2629,20 @@ static void runWorkerLoop() {
         JsonVal rJson;
         if (resp.statusCode >= 200 && resp.statusCode < 300 && parseJson(resp.body, rJson)) {
           lastOkEpoch = nowEpoch;
-          writeAgentStatusFile(trayDir, true, lastOkEpoch, nowEpoch, sleepSec, resp.statusCode);
+          writeAgentStatusFile(trayPaths.inboxDir, true, lastOkEpoch, nowEpoch, sleepSec, resp.statusCode);
+          handleServerAckOta(rJson);
           if (!applyCheckinResponsePayload(
-                  rJson, cfg, cfgPath, selfDir, svcName, trayDir, srv, tok, devId, allowSelfSigned, traySeq, seenTaskIds, nullptr)) {
+                  rJson, cfg, cfgPath, selfDir, svcName, trayPaths, srv, tok, devId, allowSelfSigned, traySeq, seenTaskIds, nullptr)) {
             return;
           }
         } else {
-          writeAgentStatusFile(trayDir, false, lastOkEpoch, nowEpoch, sleepSec, resp.statusCode);
+          writeAgentStatusFile(trayPaths.inboxDir, false, lastOkEpoch, nowEpoch, sleepSec, resp.statusCode);
         }
       } else {
-        writeAgentStatusFile(trayDir, false, lastOkEpoch, getCurrentUnixEpochSec(), sleepSec, 0);
+        writeAgentStatusFile(trayPaths.inboxDir, false, lastOkEpoch, getCurrentUnixEpochSec(), sleepSec, 0);
       }
     } else {
-      writeAgentStatusFile(trayDir, false, lastOkEpoch, getCurrentUnixEpochSec(), sleepSec, 0);
+      writeAgentStatusFile(trayPaths.inboxDir, false, lastOkEpoch, getCurrentUnixEpochSec(), sleepSec, 0);
     }
 
     DWORD waitMs = static_cast<DWORD>(sleepSec * 1000);
@@ -987,8 +2652,8 @@ static void runWorkerLoop() {
       Sleep(waitMs);
     }
   }
-  if (!lastTrayDir.empty()) {
-    writeAgentStatusFile(lastTrayDir, false, lastOkEpoch, getCurrentUnixEpochSec(), lastIntervalSec, 0);
+  if (!lastTrayInboxDir.empty()) {
+    writeAgentStatusFile(lastTrayInboxDir, false, lastOkEpoch, getCurrentUnixEpochSec(), lastIntervalSec, 0);
   }
 }
 
@@ -1012,26 +2677,51 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     int fps = atoi(wideToUtf8(argv[5]).c_str());
     int maxW = atoi(wideToUtf8(argv[6]).c_str());
     int qual = atoi(wideToUtf8(argv[7]).c_str());
+    int monIdx = (argc >= 9) ? atoi(wideToUtf8(argv[8]).c_str()) : 0;
     LocalFree(argv);
-    return WinMediaSessionManager::runAsSessionHelper(pipeName, sid, modeStr, fps, maxW, qual);
+    return WinMediaSessionManager::runAsSessionHelper(pipeName, sid, modeStr, fps, maxW, qual, monIdx);
   }
   bool userMode = false;
+  bool installService = false;
+  bool checkElevation = false;
   bool uninstallAll = false;
   bool uninstallCompOnly = false;
   for (int i = 1; i < argc; i++) {
     if (_wcsicmp(argv[i], L"--user-mode") == 0) userMode = true;
+    else if (_wcsicmp(argv[i], L"--install-service") == 0) installService = true;
+    else if (_wcsicmp(argv[i], L"--check-elevation") == 0) checkElevation = true;
     else if (_wcsicmp(argv[i], L"--uninstall") == 0) uninstallAll = true;
     else if (_wcsicmp(argv[i], L"--remove-companion-only") == 0) uninstallCompOnly = true;
   }
   if (argv) LocalFree(argv);
 
+  if (checkElevation) {
+    return isWinProcessElevated() ? 0 : ERROR_ELEVATION_REQUIRED;
+  }
+
+  wchar_t curExeBuf[MAX_PATH]{};
+  DWORD curExeLen = GetModuleFileNameW(nullptr, curExeBuf, MAX_PATH);
+  std::wstring curExePath = (curExeLen > 0 && curExeLen < MAX_PATH) ? std::wstring(curExeBuf, curExeLen) : L"";
+  if (!curExePath.empty()) {
+    DeleteFileW((curExePath + L".ota.old").c_str());
+  }
+
   std::wstring selfDir = getSelfDir();
   std::string svcStr = getConfiguredServiceName(selfDir);
-  setGlobalServiceName(utf8ToWide(svcStr));
+  std::wstring wSvc = utf8ToWide(svcStr);
+  setGlobalServiceName(wSvc);
 
   if (uninstallAll || uninstallCompOnly) {
     performSelfUninstall(selfDir, svcStr, nullptr, uninstallCompOnly);
     return 0;
+  }
+
+  std::wstring fullSvcName = wSvc + L"-Companion";
+  if (installService) {
+    if (!isWinProcessElevated() || curExePath.empty()) return ERROR_ELEVATION_REQUIRED;
+    std::string svcErr;
+    bool ok = promoteAndInstallPermanentService(selfDir, curExePath, svcStr, svcErr);
+    return ok ? 0 : 1;
   }
 
   if (userMode) {
@@ -1039,7 +2729,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     return 0;
   }
 
-  std::wstring fullSvcName = utf8ToWide(svcStr) + L"-Companion";
   setGlobalServiceName(fullSvcName);
   SERVICE_TABLE_ENTRYW table[] = {
     { g_serviceName, serviceMain },

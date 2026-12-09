@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { executeOnDevice } from '../meshcentral/index.js';
+import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGenerator.js';
 import { encryptVaultSecret } from '../vault/index.js';
 import { extractJsonBetweenMarkers } from './deviceTools.js';
 import { resolveEffectiveDevicePolicy } from '../policy/index.js';
@@ -142,7 +143,7 @@ $regPaths = @(
   'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
 )
 foreach ($rp in $regPaths) {
-  Get-ItemProperty $rp -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } | Select-Object -First 140 | ForEach-Object {
+  Get-ItemProperty $rp -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } | ForEach-Object {
     $u = if ($_.QuietUninstallString) { [string]$_.QuietUninstallString } elseif ($_.UninstallString) { [string]$_.UninstallString } else { '' }
     $pm = if ($u -match 'msiexec') { 'msi' } else { 'win32' }
     $pkgs += @{
@@ -161,12 +162,58 @@ Write-Output '__VITRINE_END__'
 `
     : isMac
       ? `python3 - <<'PY'
-import json, subprocess, os
+import json, subprocess, os, re
 out = {"osProductKey": "", "smart": [], "drivers": [], "rebootReasons": [], "avProducts": [], "packages": []}
+def map_smart_status(val):
+  s = str(val or "").strip().lower()
+  if not s:
+    return "Unknown"
+  if any(k in s for k in ("fail", "warn", "error", "crit", "unhealth")):
+    return "Warning"
+  if "verified" in s or s in ("ok", "healthy", "passed"):
+    return "Healthy"
+  if "not supported" in s:
+    return "Not Supported"
+  return "Unknown"
 try:
   sp = subprocess.check_output(["system_profiler", "SPSerialATADataType", "SPNVMeDataType", "-json"], stderr=subprocess.DEVNULL, text=True)
-  out["smart"].append({"model": "Apple Storage", "health": "Healthy", "raw": sp[:300]})
+  sp_json = json.loads(sp)
+  def walk_sp(node):
+    if isinstance(node, list):
+      for item in node: walk_sp(item)
+    elif isinstance(node, dict):
+      if any(k in node for k in ("smart_status", "device_model", "bsd_name")):
+        model = node.get("device_model") or node.get("_name") or node.get("bsd_name")
+        if model and ("smart_status" in node or "size_in_bytes" in node or "bsd_name" in node):
+          size_b = node.get("size_in_bytes")
+          out["smart"].append({
+            "model": str(model).strip(),
+            "mediaType": "nvme" if "nvme" in str(node.get("device_protocol", "")).lower() or "ssd" in str(node.get("medium_type", "")).lower() else "disk",
+            "health": map_smart_status(node.get("smart_status")),
+            "sizeGb": round(float(size_b) / (1024**3), 1) if isinstance(size_b, (int, float)) else None,
+            "smartRaw": str(node.get("smart_status") or "")
+          })
+      for v in node.values():
+        if isinstance(v, (dict, list)): walk_sp(v)
+  walk_sp(sp_json)
 except Exception: pass
+if not out["smart"]:
+  try:
+    du = subprocess.check_output(["diskutil", "info", "-all"], stderr=subprocess.DEVNULL, text=True)
+    for block in du.split("**********"):
+      if "Whole:" in block and "Yes" in block:
+        m_mod = re.search(r"Device / Media Name:\\s*(.+)", block)
+        m_smt = re.search(r"SMART Status:\\s*(.+)", block)
+        m_sz = re.search(r"Disk Size:.*?\\((\\d+)\\s+Bytes\\)", block)
+        if m_mod or m_smt:
+          raw_smt = m_smt.group(1).strip() if m_smt else ""
+          out["smart"].append({
+            "model": m_mod.group(1).strip() if m_mod else "Apple Disk",
+            "health": map_smart_status(raw_smt),
+            "sizeGb": round(int(m_sz.group(1)) / (1024**3), 1) if m_sz else None,
+            "smartRaw": raw_smt
+          })
+  except Exception: pass
 try:
   out["osProductKey"] = subprocess.check_output(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], stderr=subprocess.DEVNULL, text=True).split('IOPlatformUUID" = "')[1].split('"')[0]
 except Exception: pass
@@ -179,11 +226,11 @@ except Exception: pass
 try:
   if os.path.exists("/opt/homebrew/bin/brew") or os.path.exists("/usr/local/bin/brew"):
     bw = subprocess.check_output(["brew", "list", "--versions"], stderr=subprocess.DEVNULL, text=True)
-    for l in bw.splitlines()[:120]:
+    for l in bw.splitlines():
       p = l.split()
       if p: out["packages"].append({"name": p[0], "version": p[1] if len(p)>1 else "", "publisher": "Homebrew", "packageManager": "brew", "uninstallCommand": f"brew uninstall {p[0]}"})
   if os.path.exists("/Applications"):
-    for app_name in sorted(os.listdir("/Applications"))[:120]:
+    for app_name in sorted(os.listdir("/Applications")):
       if app_name.endswith(".app"):
         out["packages"].append({"name": app_name[:-4], "version": "", "publisher": "macOS Application", "packageManager": "app", "uninstallCommand": ""})
 except Exception: pass
@@ -204,29 +251,69 @@ if os.path.exists("/var/run/reboot-required"):
   out["rebootReasons"].append("/var/run/reboot-required flagged by package manager")
 if shutil.which("smartctl"):
   try:
-    devs = subprocess.check_output(["smartctl", "--scan-open"], stderr=subprocess.DEVNULL, text=True)
-    for l in devs.splitlines()[:6]:
-      dev = l.split()[0]
-      sj = subprocess.check_output(["smartctl", "-j", "-a", dev], stderr=subprocess.DEVNULL, text=True)
-      d = json.loads(sj)
+    scan_res = subprocess.run(["smartctl", "--scan-open"], capture_output=True, text=True)
+    devs = scan_res.stdout or ""
+    for l in devs.splitlines()[:8]:
+      ls = l.strip()
+      if not ls or ls.startswith("#"): continue
+      dev = ls.split()[0]
+      try:
+        sres = subprocess.run(["smartctl", "-j", "-a", dev], capture_output=True, text=True)
+        if not sres.stdout or not sres.stdout.strip(): continue
+        d = json.loads(sres.stdout)
+        passed = d.get("smart_status", {}).get("passed")
+        crit_warn = d.get("nvme_smart_health_information_log", {}).get("critical_warning") or 0
+        if passed is None and not d.get("model_name") and (sres.returncode & 0x03) != 0:
+          continue
+        if passed is False or (sres.returncode & 0x08) != 0 or (isinstance(crit_warn, (int, float)) and crit_warn > 0):
+          health = "Warning"
+        elif passed is True:
+          health = "Healthy"
+        else:
+          health = "Unknown"
+        out["smart"].append({
+          "model": d.get("model_name") or dev,
+          "mediaType": d.get("device", {}).get("type", "disk"),
+          "health": health,
+          "temperatureC": d.get("temperature", {}).get("current"),
+          "powerOnHours": d.get("power_on_time", {}).get("hours"),
+          "wearPct": d.get("nvme_smart_health_information_log", {}).get("percentage_used")
+        })
+      except Exception: continue
+  except Exception: pass
+if not out["smart"] and shutil.which("lsblk"):
+  try:
+    lb = subprocess.check_output(["lsblk", "-d", "-b", "-J", "-o", "NAME,MODEL,TRAN,SIZE,STATE,ROTA"], stderr=subprocess.DEVNULL, text=True)
+    for bd in json.loads(lb).get("blockdevices", []):
+      name = str(bd.get("name") or "")
+      if not name or name.startswith(("loop", "ram", "sr", "dm-")): continue
+      state = str(bd.get("state") or "").strip().lower()
+      health = "Warning" if state in ("offline", "failed", "faulty", "dead", "blocked") else "Unknown"
+      tran = str(bd.get("tran") or "").lower()
+      sz = bd.get("size")
       out["smart"].append({
-        "model": d.get("model_name") or dev,
-        "mediaType": d.get("device", {}).get("type", "disk"),
-        "health": "Healthy" if d.get("smart_status", {}).get("passed", True) else "Warning",
-        "temperatureC": d.get("temperature", {}).get("current"),
-        "powerOnHours": d.get("power_on_time", {}).get("hours"),
-        "wearPct": d.get("nvme_smart_health_information_log", {}).get("percentage_used")
+        "model": str(bd.get("model") or name).strip(),
+        "mediaType": tran or ("disk" if bd.get("rota") else "ssd"),
+        "health": health,
+        "sizeGb": round(float(sz) / (1024**3), 1) if isinstance(sz, (int, float)) else None,
+        "state": state or None
       })
   except Exception: pass
 if not out["smart"]:
   for blk in os.listdir("/sys/block") if os.path.exists("/sys/block") else []:
     if blk.startswith(("sd", "nvme", "vd")):
       m = ""
+      state = ""
       mp = f"/sys/block/{blk}/device/model"
+      sp = f"/sys/block/{blk}/device/state"
       if os.path.exists(mp):
         try: m = open(mp).read().strip()
         except Exception: pass
-      out["smart"].append({"model": m or blk, "mediaType": "nvme" if "nvme" in blk else "disk", "health": "Healthy"})
+      if os.path.exists(sp):
+        try: state = open(sp).read().strip().lower()
+        except Exception: pass
+      health = "Warning" if state in ("offline", "failed", "faulty", "dead", "blocked") else "Unknown"
+      out["smart"].append({"model": m or blk, "mediaType": "nvme" if "nvme" in blk else "disk", "health": health})
 if shutil.which("lspci"):
   try:
     lp = subprocess.check_output(["lspci", "-k"], stderr=subprocess.DEVNULL, text=True)
@@ -242,33 +329,33 @@ for svc, nm in [("mdatp","Microsoft Defender"),("falcon-sensor","CrowdStrike Fal
 if shutil.which("dpkg-query"):
   try:
     dq = subprocess.check_output(["dpkg-query", "-W", "-f=\${Package}\\t\${Version}\\t\${Maintainer}\\n"], stderr=subprocess.DEVNULL, text=True)
-    for l in dq.splitlines()[:200]:
+    for l in dq.splitlines()[:2000]:
       c = l.split("\\t")
       if len(c) >= 2: out["packages"].append({"name": c[0], "version": c[1], "publisher": c[2] if len(c)>2 else "apt", "packageManager": "apt", "uninstallCommand": f"DEBIAN_FRONTEND=noninteractive apt-get remove -y {c[0]}"})
   except Exception: pass
 elif shutil.which("rpm"):
   try:
     rq = subprocess.check_output(["rpm", "-qa", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{VENDOR}\\n"], stderr=subprocess.DEVNULL, text=True)
-    for l in rq.splitlines()[:200]:
+    for l in rq.splitlines()[:2000]:
       c = l.split("\\t")
       if len(c) >= 2: out["packages"].append({"name": c[0], "version": c[1], "publisher": c[2] if len(c)>2 else "dnf", "packageManager": "dnf", "uninstallCommand": f"dnf remove -y {c[0]}"})
   except Exception: pass
 elif shutil.which("pacman"):
   try:
     pq = subprocess.check_output(["pacman", "-Q"], stderr=subprocess.DEVNULL, text=True)
-    for l in pq.splitlines()[:200]:
+    for l in pq.splitlines()[:2000]:
       c = l.split()
       if len(c) >= 2: out["packages"].append({"name": c[0], "version": c[1], "publisher": "Arch", "packageManager": "pacman", "uninstallCommand": f"pacman -R --noconfirm {c[0]}"})
   except Exception: pass
 if shutil.which("snap"):
   try:
-    for l in subprocess.check_output(["snap", "list"], stderr=subprocess.DEVNULL, text=True).splitlines()[1:40]:
+    for l in subprocess.check_output(["snap", "list"], stderr=subprocess.DEVNULL, text=True).splitlines()[1:200]:
       c = l.split()
       if len(c) >= 2: out["packages"].append({"name": c[0], "version": c[1], "publisher": "Snapcraft", "packageManager": "snap", "uninstallCommand": f"snap remove {c[0]}"})
   except Exception: pass
 if shutil.which("flatpak"):
   try:
-    for l in subprocess.check_output(["flatpak", "list", "--app", "--columns=application,version"], stderr=subprocess.DEVNULL, text=True).splitlines()[:40]:
+    for l in subprocess.check_output(["flatpak", "list", "--app", "--columns=application,version"], stderr=subprocess.DEVNULL, text=True).splitlines()[:200]:
       c = l.split("\\t")
       if len(c) >= 1 and c[0]: out["packages"].append({"name": c[0], "version": c[1] if len(c)>1 else "", "publisher": "Flatpak", "packageManager": "flatpak", "uninstallCommand": f"flatpak uninstall -y {c[0]}"})
   except Exception: pass
@@ -310,28 +397,37 @@ PY`;
   const reasonsArr = Array.isArray(parsed.rebootReasons) ? parsed.rebootReasons.map(String) : [];
   const pkgArr = Array.isArray(parsed.packages) ? parsed.packages : [];
 
-  const smartHealth = smartArr.some((s: any) => /warn|fail|unhealth|crit/i.test(String(s.health || '')))
-    ? 'Warning'
-    : 'Healthy';
+  const smartHealth: string | null =
+    smartArr.length === 0
+      ? null
+      : smartArr.some((s: any) => /warn|fail|unhealth|crit|degrad|offline/i.test(String(s.health || '')))
+        ? 'Warning'
+        : smartArr.some((s: any) => /healthy|verified|passed|ok/i.test(String(s.health || '')))
+          ? 'Healthy'
+          : null;
+
+  const smartJson = smartArr.length > 0 ? JSON.stringify(smartArr.slice(0, 24)) : null;
 
   db.prepare(`
     UPDATE devices SET
       os_product_key_encrypted = COALESCE(?, os_product_key_encrypted),
-      smart_details_json = ?,
-      smart_status = ?,
+      smart_details_json = COALESCE(?, smart_details_json),
+      smart_status = COALESCE(?, smart_status),
       oem_drivers_json = ?,
       av_products_json = ?,
       pending_reboot_reasons_json = ?,
-      pending_reboot = CASE WHEN ? > 0 THEN 1 ELSE pending_reboot END,
-      reboot_required = CASE WHEN ? > 0 THEN 1 ELSE reboot_required END
+      pending_reboot = CASE WHEN ? > 0 THEN 1 ELSE 0 END,
+      reboot_required = CASE WHEN ? > 0 THEN 1 ELSE 0 END,
+      pending_reboot_since = CASE WHEN ? > 0 THEN COALESCE(pending_reboot_since, CURRENT_TIMESTAMP) ELSE NULL END
     WHERE id = ?
   `).run(
     encKey,
-    JSON.stringify(smartArr.slice(0, 24)),
+    smartJson,
     smartHealth,
     JSON.stringify(drvArr.slice(0, 80)),
     JSON.stringify(avArr.slice(0, 20)),
     JSON.stringify(reasonsArr),
+    reasonsArr.length,
     reasonsArr.length,
     reasonsArr.length,
     dev.id
@@ -340,31 +436,47 @@ PY`;
   let packagesUpdated = 0;
   if (pkgArr.length > 0) {
     const tx = db.transaction((items: any[]) => {
-      for (const pkg of items.slice(0, 250)) {
+      const existingRows = db
+        .prepare('SELECT id, LOWER(name) as lname FROM software_inventory WHERE device_id = ?')
+        .all(dev.id) as Array<{ id: string; lname: string }>;
+      const existingByName = new Map<string, string>();
+      for (const r of existingRows) {
+        if (!existingByName.has(r.lname)) existingByName.set(r.lname, r.id);
+      }
+      const updateStmt = db.prepare(
+        'UPDATE software_inventory SET version = ?, publisher = ?, package_manager = ?, uninstall_command = ? WHERE id = ?'
+      );
+      const insertStmt = db.prepare(`
+        INSERT INTO software_inventory (id, device_id, name, version, publisher, package_manager, uninstall_command, install_date)
+        VALUES (?, ?, ?, ?, ?, ?, ?, date('now'))
+      `);
+      const seenNames = new Set<string>();
+
+      for (const pkg of items) {
         const name = String(pkg.name || '').trim().slice(0, 180);
         if (!name) continue;
+        const lname = name.toLowerCase();
+        if (seenNames.has(lname)) continue;
+        seenNames.add(lname);
+
         const ver = String(pkg.version || 'unknown').slice(0, 80);
         const pub = String(pkg.publisher || 'Installed Package').slice(0, 120);
         const pm = String(pkg.packageManager || '').slice(0, 24);
         const unCmd = String(pkg.uninstallCommand || '').slice(0, 500);
-        const existing = db
-          .prepare('SELECT id FROM software_inventory WHERE device_id = ? AND LOWER(name) = LOWER(?) LIMIT 1')
-          .get(dev.id, name) as { id: string } | undefined;
-        if (existing) {
-          db.prepare('UPDATE software_inventory SET version = ?, publisher = ?, package_manager = ?, uninstall_command = ? WHERE id = ?').run(
-            ver,
-            pub,
-            pm,
-            unCmd,
-            existing.id
-          );
+        const existingId = existingByName.get(lname);
+        if (existingId) {
+          updateStmt.run(ver, pub, pm, unCmd, existingId);
         } else {
-          db.prepare(`
-            INSERT INTO software_inventory (id, device_id, name, version, publisher, package_manager, uninstall_command, install_date)
-            VALUES (?, ?, ?, ?, ?, ?, ?, date('now'))
-          `).run(`sw-${crypto.randomUUID().slice(0, 8)}`, dev.id, name, ver, pub, pm, unCmd);
+          insertStmt.run(`sw-${crypto.randomUUID().slice(0, 8)}`, dev.id, name, ver, pub, pm, unCmd);
         }
         packagesUpdated++;
+      }
+
+      const deleteStmt = db.prepare('DELETE FROM software_inventory WHERE id = ?');
+      for (const r of existingRows) {
+        if (!seenNames.has(r.lname) || r.id !== existingByName.get(r.lname)) {
+          deleteStmt.run(r.id);
+        }
       }
     });
     tx(pkgArr);
@@ -392,19 +504,36 @@ export async function uninstallDeviceSoftwarePackage(dev: any, softRow: any, act
   if (isWin) {
     const msiGuid = storedCmd.match(/\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}/)?.[0];
     if (msiGuid) {
-      cmd = `Start-Process msiexec.exe -ArgumentList '/x', '${msiGuid}', '/qn', '/norestart' -Wait -PassThru | ForEach-Object { exit $_.ExitCode }`;
+      cmd = `Start-Process msiexec.exe -ArgumentList '/x', ${quotePowerShellLiteral(msiGuid)}, '/qn', '/norestart' -Wait -PassThru | ForEach-Object { exit $_.ExitCode }`;
     } else {
-      const exeOnly = storedCmd.replace(/^"([^"]+)".*$/, '$1').split(/\s+/)[0].trim();
+      const quotedMatch = storedCmd.match(/^"([^"]+)"/);
+      const exeOnly = (
+        quotedMatch
+          ? quotedMatch[1]
+          : (storedCmd.match(/^([a-zA-Z]:\\.+?\.exe)(?=\s|$)/i)?.[1] || storedCmd.split(/\s+/)[0])
+      ).trim();
+      const exeBase = exeOnly.split('\\').pop() || '';
+      const isLolBin = /^(cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|certutil|forfiles|conhost|wmic|bitsadmin)(\.exe)?$/i.test(exeBase);
       const isTrustedSystemExe =
         exeOnly.length > 0 &&
-        !/[&|;`$><^\r\n%'"]/.test(exeOnly) &&
-        !/^(cmd|cmd\.exe|powershell|powershell\.exe|pwsh|pwsh\.exe|wscript|cscript|mshta)$/i.test(exeOnly.split('\\').pop() || '') &&
-        /^[a-zA-Z]:\\(?:Program Files(?: \(x86\))?|ProgramData|Windows)\\.+\.exe$/i.test(exeOnly);
+        !exeOnly.includes('..') &&
+        !/[&|;`$><^\r\n%'"\u2018\u2019\u201A\u201B]/.test(exeOnly) &&
+        !isLolBin &&
+        /^[a-zA-Z]:\\(?:Program Files(?: \(x86\))?|Windows)\\.+\.exe$/i.test(exeOnly);
 
+      if (!safePkg && !isTrustedSystemExe) {
+        return { success: false, dispatchedLive: false, exitCode: 1, output: 'Invalid Windows package identifier.' };
+      }
+
+      const wingetPart = safePkg
+        ? `winget uninstall --name ${quotePowerShellLiteral(safePkg)} --silent --accept-source-agreements`
+        : '';
       if (isTrustedSystemExe) {
-        cmd = `winget uninstall --name '${safePkg.replace(/'/g, "''")}' --silent --accept-source-agreements; if ($LASTEXITCODE -ne 0 -and (Test-Path -LiteralPath '${exeOnly.replace(/'/g, "''")}')) { Start-Process -FilePath '${exeOnly.replace(/'/g, "''")}' -ArgumentList '/S' -Wait -PassThru | ForEach-Object { exit $_.ExitCode } }`;
+        const qExe = quotePowerShellLiteral(exeOnly);
+        const execFallback = `if (${wingetPart ? '$LASTEXITCODE -ne 0 -and ' : ''}(Test-Path -LiteralPath ${qExe})) { $sig = Get-AuthenticodeSignature -LiteralPath ${qExe} -ErrorAction SilentlyContinue; if ($sig -and $sig.Status -eq 'Valid') { Start-Process -FilePath ${qExe} -ArgumentList '/S' -Wait -PassThru | ForEach-Object { exit $_.ExitCode } } else { Write-Error 'Refusing unsigned or invalid uninstaller binary'; exit 1 } }`;
+        cmd = wingetPart ? `${wingetPart}; ${execFallback}` : execFallback;
       } else {
-        cmd = `winget uninstall --name '${safePkg.replace(/'/g, "''")}' --silent --accept-source-agreements`;
+        cmd = wingetPart;
       }
     }
   } else {
@@ -412,12 +541,13 @@ export async function uninstallDeviceSoftwarePackage(dev: any, softRow: any, act
     if (!cleanPosixPkg || cleanPosixPkg.startsWith('-')) {
       return { success: false, dispatchedLive: false, exitCode: 1, output: 'Invalid POSIX package identifier.' };
     }
-    if (pm === 'snap') cmd = `snap remove '${cleanPosixPkg}'`;
-    else if (pm === 'flatpak') cmd = `flatpak uninstall -y '${cleanPosixPkg}'`;
-    else if (pm === 'brew') cmd = `brew uninstall '${cleanPosixPkg}'`;
-    else if (pm === 'dnf') cmd = `dnf remove -y -- '${cleanPosixPkg}'`;
-    else if (pm === 'pacman') cmd = `pacman -R --noconfirm -- '${cleanPosixPkg}'`;
-    else cmd = `DEBIAN_FRONTEND=noninteractive apt-get remove -y -- '${cleanPosixPkg}' 2>/dev/null || dnf remove -y -- '${cleanPosixPkg}'`;
+    const qPkg = quoteBashLiteral(cleanPosixPkg);
+    if (pm === 'snap') cmd = `snap remove -- ${qPkg}`;
+    else if (pm === 'flatpak') cmd = `flatpak uninstall -y -- ${qPkg}`;
+    else if (pm === 'brew') cmd = `brew uninstall -- ${qPkg}`;
+    else if (pm === 'dnf') cmd = `dnf remove -y -- ${qPkg}`;
+    else if (pm === 'pacman') cmd = `pacman -R --noconfirm -- ${qPkg}`;
+    else cmd = `DEBIAN_FRONTEND=noninteractive apt-get remove -y -- ${qPkg} 2>/dev/null || dnf remove -y -- ${qPkg}`;
   }
 
   const execRes = await executeOnDevice(dev.id, cmd, { runAs: 'system', timeoutMs: 45000 });
@@ -426,7 +556,9 @@ export async function uninstallDeviceSoftwarePackage(dev: any, softRow: any, act
     if (softRow.id) {
       db.prepare('DELETE FROM software_inventory WHERE id = ?').run(softRow.id);
     }
-    db.prepare("DELETE FROM shadow_it_detections WHERE device_id = ? AND LOWER(app_name) = LOWER(?)").run(dev.id, pkgName);
+    db.prepare(
+      "UPDATE shadow_it_detections SET status = 'remediated', last_seen = CURRENT_TIMESTAMP WHERE device_id = ? AND LOWER(app_name) = LOWER(?)"
+    ).run(dev.id, pkgName);
   }
   db.prepare(`
     INSERT INTO audit_logs (id, username, device_id, action, details)
@@ -465,22 +597,35 @@ export async function enforceWindowsDefenderPolicy(dev: any, customPrefs?: Recor
     ? merged.exclusionPaths
         .map((p: any) => String(p).replace(/[\r\n\0]/g, '').trim())
         .filter(Boolean)
-        .map((p: string) => `'${p.replace(/'/g, "''")}'`)
+        .map((p: string) => quotePowerShellLiteral(p))
         .join(', ')
     : '';
-  const asrIds = Array.isArray(merged.asrRuleIds)
-    ? merged.asrRuleIds.map((id: any) => `'${String(id).replace(/[^a-fA-F0-9-]/g, '')}'`).filter((s: string) => s.length > 2).join(', ')
-    : '';
+  const cleanAsrIds = Array.isArray(merged.asrRuleIds)
+    ? merged.asrRuleIds
+        .map((id: any) => String(id).replace(/[^a-fA-F0-9-]/g, ''))
+        .filter((s: string) => s.length > 2)
+    : [];
+  const asrIds = cleanAsrIds.map((id: string) => quotePowerShellLiteral(id)).join(', ');
+  const asrActions = cleanAsrIds.map(() => `'Enabled'`).join(', ');
 
   const ps = `
 Set-MpPreference -DisableRealtimeMonitoring ${rtDisabled} -PUAProtection ${pua} -MAPSReporting ${maps} -SubmitSamplesConsent SendSafeSamples -DisableBehaviorMonitoring $false -DisableIOAVProtection $false
-${exclusions ? `Set-MpPreference -ExclusionPath @(${exclusions})` : ''}
-${asrIds ? `Set-MpPreference -AttackSurfaceReductionRules_Ids @(${asrIds}) -AttackSurfaceReductionRules_Actions Enabled` : ''}
+${exclusions ? `Add-MpPreference -ExclusionPath @(${exclusions})` : ''}
+${cleanAsrIds.length ? `Set-MpPreference -AttackSurfaceReductionRules_Ids @(${asrIds}) -AttackSurfaceReductionRules_Actions @(${asrActions})` : ''}
 Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, BehaviorMonitorEnabled, AntivirusSignatureVersion, AMRunningMode | ConvertTo-Json -Compress
 `;
   const res = await executeOnDevice(dev.id, ps, { runAs: 'system', timeoutMs: 25000 });
   if (res.live && res.exitCode === 0) {
-    db.prepare("UPDATE devices SET edr_status = 'Active & Policy Enforced' WHERE id = ?").run(dev.id);
+    let realtimeActive = merged.disableRealtime !== true;
+    try {
+      const lastLine = String(res.output || '').trim().split(/\r?\n/).pop() || '{}';
+      const parsedStatus = JSON.parse(lastLine);
+      if (typeof parsedStatus?.RealTimeProtectionEnabled === 'boolean') {
+        realtimeActive = parsedStatus.RealTimeProtectionEnabled;
+      }
+    } catch {}
+    const edrState = realtimeActive ? 'Active & Policy Enforced' : 'Realtime Protection Disabled';
+    db.prepare('UPDATE devices SET edr_status = ? WHERE id = ?').run(edrState, dev.id);
   }
   db.prepare(`
     INSERT INTO audit_logs (id, username, device_id, action, details)

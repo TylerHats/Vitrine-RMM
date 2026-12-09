@@ -4,6 +4,7 @@ import { db } from '../../db/index.js';
 import {
   encryptVaultSecret,
   decryptVaultSecret,
+  deriveVaultSubkey,
   hashPasswordScrypt,
   hashPasswordScryptAsync,
   verifyPasswordScrypt,
@@ -51,6 +52,7 @@ export interface AuthContext {
   authSource: 'cookie' | 'bearer' | 'api_key' | 'ws_ticket';
   mfaVerified: boolean;
   mfaVerifiedUntil: string | null;
+  mfaEnrollmentOnly?: boolean;
   isApiKey?: boolean;
 }
 
@@ -69,9 +71,25 @@ interface RateBucket {
   windowMs: number;
 }
 
+const MAX_RATE_BUCKETS = 10_000;
+const MAX_USED_NONCES = 20_000;
+const MAX_API_KEY_FLUSH_CACHE = 5_000;
 const rateBuckets = new Map<string, RateBucket>();
 const usedWsNonces = new Map<string, number>();
 const usedLoginMfaNonces = new Map<string, number>();
+const apiKeyLastUsedFlushMs = new Map<string, number>();
+
+function recordNonceWithCap(map: Map<string, number>, nonce: string, expiresAtMs: number, nowMs: number): void {
+  for (const [n, exp] of map.entries()) {
+    if (exp <= nowMs) map.delete(n);
+  }
+  while (map.size >= MAX_USED_NONCES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(nonce, expiresAtMs);
+}
 
 // Monotonic epoch incremented on session/user/role revocation so active WebSockets
 // can re-validate immediately without hitting SQLite on every terminal frame.
@@ -99,6 +117,9 @@ setInterval(() => {
   }
   for (const [n, exp] of usedLoginMfaNonces.entries()) {
     if (exp <= now) usedLoginMfaNonces.delete(n);
+  }
+  for (const [kId, ts] of apiKeyLastUsedFlushMs.entries()) {
+    if (now - ts >= 5 * 60_000) apiKeyLastUsedFlushMs.delete(kId);
   }
   try {
     db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ?').run(new Date(now).toISOString());
@@ -129,14 +150,18 @@ export function checkRateLimit(
   existing.push(now);
   rateBuckets.set(bucketKey, { timestamps: existing, windowMs });
 
-  // Periodic cleanup honoring each bucket's own windowMs so short-window routes
-  // never prematurely prune 5m/10m login or MFA lockout buckets.
+  // Periodic cleanup honoring each bucket's own windowMs + hard cap eviction
   if (rateBuckets.size > 4000) {
     for (const [k, b] of rateBuckets.entries()) {
       const bCutoff = now - b.windowMs;
       const pruned = b.timestamps.filter((ts) => ts > bCutoff);
       if (pruned.length === 0) rateBuckets.delete(k);
       else rateBuckets.set(k, { timestamps: pruned, windowMs: b.windowMs });
+    }
+    while (rateBuckets.size > MAX_RATE_BUCKETS) {
+      const oldestKey = rateBuckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      rateBuckets.delete(oldestKey);
     }
   }
 
@@ -409,6 +434,11 @@ export function hasConfiguredAdminUser(): boolean {
   return row.c > 0;
 }
 
+function hashRecoveryCodeHmac(code: string): string {
+  const key = deriveVaultSubkey('recovery-code-hmac-v2');
+  return `hmac:${crypto.createHmac('sha256', key).update(code, 'utf8').digest('hex')}`;
+}
+
 export function generateOneTimeRecoveryCodes(count = 8): {
   plaintextCodes: string[];
   hashedCodes: string[];
@@ -416,11 +446,15 @@ export function generateOneTimeRecoveryCodes(count = 8): {
   const plaintextCodes: string[] = [];
   const hashedCodes: string[] = [];
   for (let i = 0; i < count; i++) {
-    const partA = crypto.randomBytes(2).toString('hex').toUpperCase();
-    const partB = crypto.randomBytes(2).toString('hex').toUpperCase();
-    const code = `${partA}-${partB}`;
+    const segs = [
+      crypto.randomBytes(2).toString('hex').toUpperCase(),
+      crypto.randomBytes(2).toString('hex').toUpperCase(),
+      crypto.randomBytes(2).toString('hex').toUpperCase(),
+      crypto.randomBytes(2).toString('hex').toUpperCase()
+    ];
+    const code = segs.join('-');
     plaintextCodes.push(code);
-    hashedCodes.push(crypto.createHash('sha256').update(code).digest('hex'));
+    hashedCodes.push(hashRecoveryCodeHmac(code));
   }
   return { plaintextCodes, hashedCodes };
 }
@@ -761,12 +795,14 @@ export function hydrateUserRow(row: any): AuthenticatedUser {
 
 export function issueEphemeralWsTicket(params: {
   userId?: string;
+  sessionTokenHash?: string;
   grantId?: string;
 }): string {
   const nonce = crypto.randomBytes(12).toString('hex');
   return hmacSignToken({
     scope: 'ws_ticket',
     userId: params.userId || null,
+    sessionTokenHash: params.sessionTokenHash || null,
     grantId: params.grantId || null,
     nonce,
     exp: Date.now() + 45_000
@@ -775,6 +811,7 @@ export function issueEphemeralWsTicket(params: {
 
 function verifyWsTicketPayload(ticket?: string | null): {
   userId?: string | null;
+  sessionTokenHash?: string | null;
   grantId?: string | null;
   nonce: string;
   exp?: number;
@@ -782,6 +819,7 @@ function verifyWsTicketPayload(ticket?: string | null): {
   const payload = hmacVerifyToken<{
     scope?: string;
     userId?: string | null;
+    sessionTokenHash?: string | null;
     grantId?: string | null;
     nonce?: string;
     exp?: number;
@@ -789,6 +827,7 @@ function verifyWsTicketPayload(ticket?: string | null): {
   if (!payload || payload.scope !== 'ws_ticket' || !payload.nonce) return null;
   return {
     userId: payload.userId,
+    sessionTokenHash: payload.sessionTokenHash,
     grantId: payload.grantId,
     nonce: payload.nonce,
     exp: payload.exp
@@ -797,6 +836,7 @@ function verifyWsTicketPayload(ticket?: string | null): {
 
 export function consumeEphemeralWsTicket(ticket?: string | null): {
   userId?: string | null;
+  sessionTokenHash?: string | null;
   grantId?: string | null;
 } | null {
   const payload = verifyWsTicketPayload(ticket);
@@ -807,17 +847,16 @@ export function consumeEphemeralWsTicket(ticket?: string | null): {
     if (exp <= now) usedWsNonces.delete(n);
   }
   if (usedWsNonces.has(payload.nonce)) return null;
-  usedWsNonces.set(payload.nonce, payload.exp || now + 45_000);
+  recordNonceWithCap(usedWsNonces, payload.nonce, payload.exp || now + 45_000, now);
 
-  return { userId: payload.userId, grantId: payload.grantId };
+  return { userId: payload.userId, sessionTokenHash: payload.sessionTokenHash, grantId: payload.grantId };
 }
 
-/**
- * Resolves a user from a WS ticket ONLY when `userId` is present.
- * Guest tickets (`!payload.userId`) return `null` WITHOUT consuming the nonce
- * so `consumeEphemeralWsTicket` can validate and consume it once in `server.ts`.
- */
-export function extractUserFromWsTicket(ticket?: string | null): AuthenticatedUser | null {
+export function extractWsTicketAuth(ticket?: string | null): {
+  user: AuthenticatedUser;
+  sessionTokenHash: string;
+  mfaEnrollmentOnly: boolean;
+} | null {
   const payload = verifyWsTicketPayload(ticket);
   if (!payload || !payload.userId) return null;
 
@@ -827,12 +866,46 @@ export function extractUserFromWsTicket(ticket?: string | null): AuthenticatedUs
   }
   if (usedWsNonces.has(payload.nonce)) return null;
 
+  // Bind WS ticket to originating active session (or verify at least one active session if legacy ticket)
+  let resolvedTokenHash = '';
+  if (payload.sessionTokenHash) {
+    const sess = db
+      .prepare('SELECT token_hash, expires_at FROM auth_sessions WHERE token_hash = ? AND user_id = ? LIMIT 1')
+      .get(payload.sessionTokenHash, payload.userId) as { token_hash: string; expires_at?: string } | undefined;
+    if (!sess?.expires_at || new Date(sess.expires_at).getTime() <= now) {
+      return null;
+    }
+    resolvedTokenHash = sess.token_hash;
+  } else {
+    const anySess = db
+      .prepare('SELECT token_hash, expires_at FROM auth_sessions WHERE user_id = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1')
+      .get(payload.userId, new Date(now).toISOString()) as { token_hash: string; expires_at?: string } | undefined;
+    if (!anySess) {
+      return null;
+    }
+    resolvedTokenHash = anySess.token_hash;
+  }
+
   const uRow = db.prepare('SELECT * FROM users WHERE id = ?').get(payload.userId) as any;
   if (!uRow) return null;
 
-  usedWsNonces.set(payload.nonce, payload.exp || now + 45_000);
-  return hydrateUserRow(uRow);
+  recordNonceWithCap(usedWsNonces, payload.nonce, payload.exp || now + 45_000, now);
+  const user = hydrateUserRow(uRow);
+  return {
+    user,
+    sessionTokenHash: resolvedTokenHash,
+    mfaEnrollmentOnly: Boolean(uRow.totp_enabled && !uRow.totp_confirmed_at)
+  };
 }
+
+/**
+ * Resolves a user from a WS ticket ONLY when `userId` is present and active session exists.
+ */
+export function extractUserFromWsTicket(ticket?: string | null): AuthenticatedUser | null {
+  return extractWsTicketAuth(ticket)?.user || null;
+}
+
+const READ_ONLY_API_SCOPES = new Set(['devices:read', 'alerts:read', 'docs:read', 'audit:export']);
 
 export function issuePublicApiKey(params: {
   name: string;
@@ -853,10 +926,14 @@ export function issuePublicApiKey(params: {
       : null;
 
   const normalizedScopes = normalizePermissionScopes(params.scopes);
+  const effectiveScopes = normalizedScopes.length > 0 ? normalizedScopes : ['devices:read'];
+  const allReadOnly = effectiveScopes.every((s) => READ_ONLY_API_SCOPES.has(s));
   const cleanRole = ALLOWED_USER_ROLES.has(String(params.role || '').trim().toLowerCase())
     ? String(params.role).trim().toLowerCase()
     : params.tenantId
     ? 'client_admin'
+    : allReadOnly
+    ? 'auditor'
     : 'technician';
   const boundedRole = params.tenantId && isSuperAdminRole(cleanRole) ? 'technician' : cleanRole;
 
@@ -869,7 +946,7 @@ export function issuePublicApiKey(params: {
     boundedRole,
     keyPrefix,
     keyHash,
-    JSON.stringify(normalizedScopes.length > 0 ? normalizedScopes : ['devices:read']),
+    JSON.stringify(effectiveScopes),
     params.tenantId || null,
     params.createdBy,
     expiresAt
@@ -899,10 +976,43 @@ export function listScopedApiKeys() {
   }));
 }
 
+function hydrateApiKeyUser(keyRow: any): AuthenticatedUser {
+  let scopes: string[] = ['devices:read'];
+  try {
+    scopes = JSON.parse(keyRow.scopes_json || '[]');
+  } catch {
+    scopes = ['devices:read'];
+  }
+  const mappedPerms = normalizePermissionScopes(scopes);
+  const effectivePerms = mappedPerms.length > 0 ? mappedPerms : ['devices:read'];
+  const allReadOnly = effectivePerms.every((s) => READ_ONLY_API_SCOPES.has(s));
+  const rawKeyRole = String(keyRow.role || '').trim().toLowerCase();
+  const validRole = ALLOWED_USER_ROLES.has(rawKeyRole)
+    ? rawKeyRole
+    : keyRow.tenant_id
+    ? 'client_admin'
+    : allReadOnly
+    ? 'auditor'
+    : 'technician';
+  const effectiveRole = keyRow.tenant_id && isSuperAdminRole(validRole) ? 'technician' : validRole;
+  return {
+    id: keyRow.id,
+    username: `apikey:${keyRow.name}`,
+    email: '',
+    role: effectiveRole,
+    tenant_id: keyRow.tenant_id || null,
+    totp_enabled: false,
+    permissions: effectivePerms,
+    allowed_tenant_ids: keyRow.tenant_id ? [keyRow.tenant_id] : [],
+    is_api_key: true
+  };
+}
+
 export function revokeScopedApiKey(id: string): boolean {
   const res = db
     .prepare('UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP WHERE id = ?')
     .run(id);
+  if (res.changes > 0) bumpAuthEpoch();
   return res.changes > 0;
 }
 
@@ -928,35 +1038,24 @@ export function extractAuthContext(req: FastifyRequest): AuthContext | null {
       if (keyRow.expires_at && new Date(keyRow.expires_at).getTime() <= Date.now()) {
         return null;
       }
-      db.prepare('UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?').run(keyRow.id);
-      let scopes: string[] = ['devices:read'];
-      try {
-        scopes = JSON.parse(keyRow.scopes_json || '[]');
-      } catch {
-        scopes = ['devices:read'];
+      const nowMs = Date.now();
+      const lastFlush = apiKeyLastUsedFlushMs.get(keyRow.id) || 0;
+      if (nowMs - lastFlush >= 60_000) {
+        if (!apiKeyLastUsedFlushMs.has(keyRow.id) && apiKeyLastUsedFlushMs.size >= MAX_API_KEY_FLUSH_CACHE) {
+          for (const [kId, ts] of apiKeyLastUsedFlushMs.entries()) {
+            if (nowMs - ts >= 60_000) apiKeyLastUsedFlushMs.delete(kId);
+          }
+          while (apiKeyLastUsedFlushMs.size >= MAX_API_KEY_FLUSH_CACHE) {
+            const oldest = apiKeyLastUsedFlushMs.keys().next().value;
+            if (oldest === undefined) break;
+            apiKeyLastUsedFlushMs.delete(oldest);
+          }
+        }
+        apiKeyLastUsedFlushMs.set(keyRow.id, nowMs);
+        db.prepare('UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?').run(keyRow.id);
       }
-      const mappedPerms = normalizePermissionScopes(scopes);
-      const rawKeyRole = String(keyRow.role || '').trim().toLowerCase();
-      const validRole = ALLOWED_USER_ROLES.has(rawKeyRole)
-        ? rawKeyRole
-        : keyRow.tenant_id
-        ? 'client_admin'
-        : 'technician';
-      // Tenant-scoped API keys can never escalate to global super_admin tier
-      const effectiveRole = keyRow.tenant_id && isSuperAdminRole(validRole) ? 'technician' : validRole;
-
       return {
-        user: {
-          id: keyRow.id,
-          username: `apikey:${keyRow.name}`,
-          email: '',
-          role: effectiveRole,
-          tenant_id: keyRow.tenant_id || null,
-          totp_enabled: false,
-          permissions: mappedPerms.length > 0 ? mappedPerms : ['devices:read'],
-          allowed_tenant_ids: keyRow.tenant_id ? [keyRow.tenant_id] : [],
-          is_api_key: true
-        },
+        user: hydrateApiKeyUser(keyRow),
         tokenHash: keyHash,
         rawToken: candidateApiKey,
         authSource: 'api_key',
@@ -994,22 +1093,19 @@ export function extractAuthContext(req: FastifyRequest): AuthContext | null {
   if (!rawToken && req.url?.startsWith('/ws/')) {
     const q = (req.query || {}) as Record<string, string>;
     if (q.ticket) {
-      const wsUser = extractUserFromWsTicket(q.ticket);
-      if (wsUser) {
+      const wsAuth = extractWsTicketAuth(q.ticket);
+      if (wsAuth) {
         return {
-          user: wsUser,
-          tokenHash: `ws-ticket-${wsUser.id}`,
+          user: wsAuth.user,
+          tokenHash: wsAuth.sessionTokenHash,
           rawToken: '',
           authSource: 'ws_ticket',
           mfaVerified: false,
           mfaVerifiedUntil: null,
+          mfaEnrollmentOnly: wsAuth.mfaEnrollmentOnly,
           isApiKey: false
         };
       }
-    }
-    if (q.token) {
-      rawToken = q.token;
-      authSource = 'bearer';
     }
   }
 
@@ -1046,6 +1142,7 @@ export function extractAuthContext(req: FastifyRequest): AuthContext | null {
   const mfaVerified = Boolean(
     row.mfa_verified_until && new Date(row.mfa_verified_until).getTime() > Date.now()
   );
+  const mfaEnrollmentOnly = Boolean(row.totp_enabled && !row.totp_confirmed_at);
 
   return {
     user: hydrateUserRow(row),
@@ -1054,6 +1151,7 @@ export function extractAuthContext(req: FastifyRequest): AuthContext | null {
     authSource,
     mfaVerified,
     mfaVerifiedUntil: row.mfa_verified_until || null,
+    mfaEnrollmentOnly,
     isApiKey: false
   };
 }
@@ -1069,7 +1167,8 @@ export function isSessionTokenActive(tokenHash?: string | null): AuthenticatedUs
       return null;
     }
     const uRow = db.prepare('SELECT * FROM users WHERE id = ?').get(uid) as any;
-    return uRow ? hydrateUserRow(uRow) : null;
+    if (!uRow || (uRow.totp_enabled && !uRow.totp_confirmed_at)) return null;
+    return hydrateUserRow(uRow);
   }
   const row = db
     .prepare(`
@@ -1087,34 +1186,13 @@ export function isSessionTokenActive(tokenHash?: string | null): AuthenticatedUs
       .get(tokenHash) as any;
     if (!keyRow) return null;
     if (keyRow.expires_at && new Date(keyRow.expires_at).getTime() <= Date.now()) return null;
-    let scopes: string[] = ['devices:read'];
-    try {
-      scopes = JSON.parse(keyRow.scopes_json || '[]');
-    } catch {
-      scopes = ['devices:read'];
-    }
-    const mappedPerms = normalizePermissionScopes(scopes);
-    const rawKeyRole = String(keyRow.role || '').trim().toLowerCase();
-    const validRole = ALLOWED_USER_ROLES.has(rawKeyRole)
-      ? rawKeyRole
-      : keyRow.tenant_id
-      ? 'client_admin'
-      : 'technician';
-    const effectiveRole = keyRow.tenant_id && isSuperAdminRole(validRole) ? 'technician' : validRole;
-    return {
-      id: keyRow.id,
-      username: `apikey:${keyRow.name}`,
-      email: '',
-      role: effectiveRole,
-      tenant_id: keyRow.tenant_id || null,
-      totp_enabled: false,
-      permissions: mappedPerms.length > 0 ? mappedPerms : ['devices:read'],
-      allowed_tenant_ids: keyRow.tenant_id ? [keyRow.tenant_id] : [],
-      is_api_key: true
-    };
+    return hydrateApiKeyUser(keyRow);
   }
   if (!row.expires_at || new Date(row.expires_at).getTime() <= Date.now()) {
     db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(tokenHash);
+    return null;
+  }
+  if (row.totp_enabled && !row.totp_confirmed_at) {
     return null;
   }
   return hydrateUserRow(row);
@@ -1218,19 +1296,24 @@ function verifyUserMfaCodeAtomic(
       };
     }
 
-    // 2. Check one-time XXXX-XXXX recovery codes (atomic single-use consumption)
+    // 2. Check one-time recovery codes (64-bit HMAC-SHA256 + legacy SHA-256 fallback)
     if (userRow.recovery_codes_json) {
       try {
         const storedHashes: string[] = JSON.parse(userRow.recovery_codes_json);
+        const rawNoHyphen = cleaned.replace(/-/g, '');
         const normalizedRecovery = cleaned.includes('-')
           ? cleaned
-          : cleaned.length === 8
-          ? `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`
+          : rawNoHyphen.length === 16
+          ? `${rawNoHyphen.slice(0, 4)}-${rawNoHyphen.slice(4, 8)}-${rawNoHyphen.slice(8, 12)}-${rawNoHyphen.slice(12, 16)}`
+          : rawNoHyphen.length === 8
+          ? `${rawNoHyphen.slice(0, 4)}-${rawNoHyphen.slice(4)}`
           : cleaned;
-        const candidateHash = sha256Hex(normalizedRecovery);
+        const candidateHmac = hashRecoveryCodeHmac(normalizedRecovery);
+        const candidateLegacySha = sha256Hex(normalizedRecovery);
         const matchIdx = storedHashes.findIndex((h) => {
+          const target = h.startsWith('hmac:') ? candidateHmac : candidateLegacySha;
           const a = Buffer.from(h, 'utf8');
-          const b = Buffer.from(candidateHash, 'utf8');
+          const b = Buffer.from(target, 'utf8');
           return a.length === b.length && crypto.timingSafeEqual(a, b);
         });
 
@@ -1319,7 +1402,7 @@ export function verifyPendingMfaLoginChallenge(
     return { success: false, error: verified.error || 'Invalid MFA verification code.' };
   }
 
-  usedLoginMfaNonces.set(payload.nonce, payload.exp || now + 5 * 60_000);
+  recordNonceWithCap(usedLoginMfaNonces, payload.nonce, payload.exp || now + 5 * 60_000, now);
   const userRow = db
     .prepare(
       'SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id FROM users WHERE id = ?'

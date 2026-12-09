@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ShieldCheck,
   Lock,
@@ -17,7 +17,6 @@ import {
   setupInitialSuperAdmin,
   loginWithPassword,
   verifyLoginMfa,
-  getLocalQrSvgUrl,
   verifyMfa,
   fetchMfaEnrollment
 } from '../services/api.js';
@@ -68,14 +67,26 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const ssoErr = params.get('sso_error');
+    if (!ssoErr) return null;
+    const normalized = ssoErr.trim().toLowerCase();
+    return SSO_ERROR_MESSAGES[normalized] || ssoErr.trim().slice(0, 300) || SSO_ERROR_MESSAGES.sso_failed;
+  });
+  const copySecretTimerRef = useRef<number | null>(null);
+  const copyCodesTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copySecretTimerRef.current !== null) clearTimeout(copySecretTimerRef.current);
+      if (copyCodesTimerRef.current !== null) clearTimeout(copyCodesTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const ssoErr = params.get('sso_error');
-    if (ssoErr) {
-      const normalized = ssoErr.trim().toLowerCase();
-      setError(SSO_ERROR_MESSAGES[normalized] || SSO_ERROR_MESSAGES.sso_failed);
+    if (params.has('sso_error')) {
       params.delete('sso_error');
       const cleanQuery = params.toString();
       const nextUrl = `${window.location.pathname}${cleanQuery ? `?${cleanQuery}` : ''}${window.location.hash}`;
@@ -124,8 +135,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
         remainingRecoveryCodes: details.remainingRecoveryCodes,
         resumed: true
       });
-    } catch (err: any) {
-      setPendingMfaLoadError(err?.message || 'Unable to load pending MFA enrollment details.');
+    } catch (err: unknown) {
+      setPendingMfaLoadError(err instanceof Error ? err.message : 'Unable to load pending MFA enrollment details.');
     } finally {
       setLoadingPendingMfa(false);
     }
@@ -151,9 +162,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
           remainingRecoveryCodes: details.remainingRecoveryCodes,
           resumed: true
         });
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (cancelled) return;
-        setPendingMfaLoadError(err?.message || 'Unable to load pending MFA enrollment details.');
+        setPendingMfaLoadError(err instanceof Error ? err.message : 'Unable to load pending MFA enrollment details.');
       } finally {
         if (!cancelled) {
           setLoadingPendingMfa(false);
@@ -204,8 +215,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
         qrSvg: res.qrSvg || undefined,
         recoveryCodes: res.recoveryCodes || []
       });
-    } catch (err: any) {
-      setError(err?.message || 'Unable to reach Vitrine authentication service.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Unable to reach Vitrine authentication service.');
     } finally {
       setLoading(false);
     }
@@ -234,8 +245,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
           res.error || 'Invalid 6-digit authenticator code. Please check your authenticator app and try again.'
         );
       }
-    } catch (err: any) {
-      setMfaVerifyError(err?.message || 'Failed to verify authenticator code. Please try again.');
+    } catch (err: unknown) {
+      setMfaVerifyError(err instanceof Error ? err.message : 'Failed to verify authenticator code. Please try again.');
     } finally {
       setMfaVerifying(false);
     }
@@ -273,8 +284,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
         return;
       }
       onAuthenticated(res.user, !authStatus.isOnboarded && checkIsSuperAdmin(res.user) && res.user.totp_confirmed !== false);
-    } catch (err: any) {
-      setError(err?.message || 'Authentication request failed.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Authentication request failed.');
     } finally {
       setLoading(false);
     }
@@ -300,8 +311,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
       setLoginMfaChallenge(null);
       setLoginMfaCode('');
       onAuthenticated(res.user, !authStatus.isOnboarded && checkIsSuperAdmin(res.user) && res.user.totp_confirmed !== false);
-    } catch (err: any) {
-      setLoginMfaError(err?.message || 'Unable to verify MFA code.');
+    } catch (err: unknown) {
+      setLoginMfaError(err instanceof Error ? err.message : 'Unable to verify MFA code.');
     } finally {
       setLoginMfaSubmitting(false);
     }
@@ -358,7 +369,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             </p>
           ) : (
             <>
-              <p style={{ fontSize: '0.84rem', color: '#f87171', marginBottom: '1rem' }}>
+              <p style={{ fontSize: '0.84rem', color: 'var(--accent-danger)', marginBottom: '1rem' }}>
                 {pendingMfaLoadError || 'Failed to load pending MFA enrollment details.'}
               </p>
               <div style={{ display: 'flex', gap: '0.6rem', justifyContent: 'center' }}>
@@ -422,7 +433,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             <div style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--primary)', marginBottom: '0.5rem' }}>
               Scan QR Code or Enter Setup Key in Your Authenticator App (1Password, Bitwarden, Authy, Google or Microsoft Authenticator)
             </div>
-            {provisionedMfa.otpAuthUri && (
+            {provisionedMfa.qrSvg && (
               <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '0.75rem' }}>
                 <div
                   style={{
@@ -434,11 +445,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   }}
                 >
                   <img
-                    src={
-                      provisionedMfa.qrSvg
-                        ? `data:image/svg+xml;utf8,${encodeURIComponent(provisionedMfa.qrSvg)}`
-                        : getLocalQrSvgUrl(provisionedMfa.otpAuthUri)
-                    }
+                    src={`data:image/svg+xml;utf8,${encodeURIComponent(provisionedMfa.qrSvg)}`}
                     alt="Two-Factor Authenticator QR Code"
                     style={{ width: 168, height: 168, display: 'block' }}
                   />
@@ -460,11 +467,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   const ok = await copyToClipboard(provisionedMfa.totpSecret);
                   if (ok) {
                     setCopiedSecret(true);
-                    setTimeout(() => setCopiedSecret(false), 2000);
+                    if (copySecretTimerRef.current !== null) clearTimeout(copySecretTimerRef.current);
+                    copySecretTimerRef.current = window.setTimeout(() => setCopiedSecret(false), 2000);
                   }
                 }}
               >
-                {copiedSecret ? <CheckCircle size={15} color="#10b981" /> : <Copy size={15} />}
+                {copiedSecret ? <CheckCircle size={15} style={{ color: 'var(--accent-success)' }} /> : <Copy size={15} />}
                 <span>{copiedSecret ? 'Copied' : 'Copy'}</span>
               </button>
             </div>
@@ -494,11 +502,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
                         const ok = await copyToClipboard(provisionedMfa.recoveryCodes.join('\n'));
                         if (ok) {
                           setCopiedCodes(true);
-                          setTimeout(() => setCopiedCodes(false), 2000);
+                          if (copyCodesTimerRef.current !== null) clearTimeout(copyCodesTimerRef.current);
+                          copyCodesTimerRef.current = window.setTimeout(() => setCopiedCodes(false), 2000);
                         }
                       }}
                     >
-                      {copiedCodes ? <CheckCircle size={13} color="#10b981" /> : <Copy size={13} />}
+                      {copiedCodes ? <CheckCircle size={13} style={{ color: 'var(--accent-success)' }} /> : <Copy size={13} />}
                       <span>{copiedCodes ? 'Copied' : 'Copy All'}</span>
                     </button>
                     <button
@@ -606,7 +615,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   gap: '0.55rem',
                   background: 'rgba(239, 68, 68, 0.14)',
                   border: '1px solid rgba(239, 68, 68, 0.35)',
-                  color: '#f87171',
+                  color: 'var(--accent-danger)',
                   padding: '0.7rem 0.9rem',
                   borderRadius: '8px',
                   fontSize: '0.8rem',
@@ -716,7 +725,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   gap: '0.55rem',
                   background: 'rgba(239, 68, 68, 0.14)',
                   border: '1px solid rgba(239, 68, 68, 0.35)',
-                  color: '#f87171',
+                  color: 'var(--accent-danger)',
                   padding: '0.7rem 0.9rem',
                   borderRadius: '8px',
                   fontSize: '0.8rem',
@@ -790,7 +799,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
               gap: '0.55rem',
               background: 'rgba(239, 68, 68, 0.14)',
               border: '1px solid rgba(239, 68, 68, 0.35)',
-              color: '#f87171',
+              color: 'var(--accent-danger)',
               padding: '0.7rem 0.9rem',
               borderRadius: '8px',
               fontSize: '0.8rem',

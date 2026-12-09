@@ -6,7 +6,6 @@ import {
   RefreshCw,
   ArrowRight,
   ArrowLeft,
-  Link2,
   PlusCircle,
   Ban,
   Sparkles,
@@ -56,13 +55,36 @@ interface DraftTenantAssignment {
   };
 }
 
-export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
-  isOpen,
+interface ItflowApplySummary {
+  mappingResult?: {
+    linkedTenants?: number;
+    createdClients?: number;
+    assetsMovedDeletedOld?: number;
+    [key: string]: unknown;
+  };
+  syncResult?: {
+    created?: number;
+    updated?: number;
+    skipped?: number;
+    failed?: number;
+    [key: string]: unknown;
+  };
+}
+
+function normalizeApiKeyInput(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('••') || /^\*+$/.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+const ItflowSetupWizardDialog: React.FC<Omit<ItflowSetupWizardModalProps, 'isOpen'>> = ({
   onClose,
   onCompleted
 }) => {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
-  const [loadingInit, setLoadingInit] = useState(false);
+  const [loadingInit, setLoadingInit] = useState(true);
 
   // Step 1: Credentials
   const [url, setUrl] = useState('');
@@ -98,30 +120,29 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
   const [syncIntervalMin, setSyncIntervalMin] = useState(60);
   const [applying, setApplying] = useState(false);
   const [applyError, setApplyError] = useState<string | null>(null);
-  const [finalSummary, setFinalSummary] = useState<any>(null);
+  const [finalSummary, setFinalSummary] = useState<ItflowApplySummary | null>(null);
 
   useEffect(() => {
-    if (!isOpen) return;
-    setStep(1);
-    setFinalSummary(null);
-    setApplyError(null);
-    setDiscoverError(null);
-    setTestResult(null);
-    setReviewedConfirmed(false);
-    setLoadingInit(true);
+    let active = true;
     fetchItflowStatus()
       .then((st) => {
+        if (!active) return;
         setUrl(st.url || '');
         setHasSavedKey(Boolean(st.hasApiKey));
         setAllowSelfSigned(Boolean(st.allowSelfSigned));
         setSyncIntervalMin(Number(st.syncIntervalMin || 60));
         if (st.options) setOptions((prev) => ({ ...prev, ...st.options }));
       })
-      .catch(() => {})
-      .finally(() => setLoadingInit(false));
-  }, [isOpen]);
-
-  if (!isOpen) return null;
+      .catch(() => {
+        // Leave initial blank form if saved config cannot be loaded
+      })
+      .finally(() => {
+        if (active) setLoadingInit(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleTestConnection = async () => {
     setTestingConn(true);
@@ -129,12 +150,12 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
     try {
       const res = await testItflowConnection({
         url: url.trim(),
-        apiKey: apiKey.trim() || undefined,
+        apiKey: normalizeApiKeyInput(apiKey),
         allowSelfSigned
       });
       setTestResult({ ok: Boolean(res.ok), message: res.message, apiBase: res.apiBase });
-    } catch (err: any) {
-      setTestResult({ ok: false, message: err?.message || 'Connection test failed.' });
+    } catch (err: unknown) {
+      setTestResult({ ok: false, message: err instanceof Error ? err.message : 'Connection test failed.' });
     } finally {
       setTestingConn(false);
     }
@@ -147,7 +168,7 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
     try {
       const res = await discoverItflowClients({
         url: url.trim(),
-        apiKey: apiKey.trim() || undefined,
+        apiKey: normalizeApiKeyInput(apiKey),
         allowSelfSigned
       });
       if (!res.success) {
@@ -210,8 +231,8 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
       }
       setDrafts(nextDrafts);
       setStep(2);
-    } catch (err: any) {
-      setDiscoverError(err?.message || 'Unable to scan ITFlow clients.');
+    } catch (err: unknown) {
+      setDiscoverError(err instanceof Error ? err.message : 'Unable to scan ITFlow clients.');
     } finally {
       setDiscovering(false);
     }
@@ -246,10 +267,12 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
   const handleSaveAndSync = async () => {
     setApplying(true);
     setApplyError(null);
+    const cleanedApiKey = normalizeApiKeyInput(apiKey);
     try {
       await saveItflowConfig({
         url: url.trim(),
-        apiKey: apiKey.trim() || undefined,
+        ...(cleanedApiKey ? { apiKey: cleanedApiKey } : {}),
+        allowSelfSigned,
         enabled: true,
         setupCompleted: true,
         syncIntervalMin,
@@ -281,7 +304,7 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
       const res = await applyItflowMappings({
         assignments,
         url: url.trim(),
-        apiKey: apiKey.trim() || undefined,
+        ...(cleanedApiKey ? { apiKey: cleanedApiKey } : {}),
         allowSelfSigned,
         markSetupCompleted: true,
         triggerInitialSync: true
@@ -290,10 +313,10 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
         setApplyError(res.error || 'Failed applying ITFlow setup.');
         return;
       }
-      setFinalSummary(res);
+      setFinalSummary(res as ItflowApplySummary);
       if (onCompleted) onCompleted();
-    } catch (err: any) {
-      setApplyError(err?.message || 'Error applying ITFlow integration setup.');
+    } catch (err: unknown) {
+      setApplyError(err instanceof Error ? err.message : 'Error applying ITFlow integration setup.');
     } finally {
       setApplying(false);
     }
@@ -307,10 +330,21 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
   const createCount = Object.values(drafts).filter((d) => d.action === 'create_new').length;
   const disableCount = Object.values(drafts).filter((d) => d.action === 'disable').length;
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
   return (
     <div className="modal-overlay" onClick={onClose}>
       <div
         className="glass-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="ITFlow Guided Integration Setup"
         style={{ maxWidth: '920px', width: '95vw', maxHeight: '90vh', overflowY: 'auto', padding: '1.5rem' }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -325,7 +359,7 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
               Guided connection setup, client mapping review, ticket rules, and automated asset synchronization
             </p>
           </div>
-          <button type="button" className="btn-glass btn-icon" onClick={onClose}>
+          <button type="button" className="btn-glass btn-icon" onClick={onClose} aria-label="Close ITFlow setup wizard">
             <X size={17} />
           </button>
         </div>
@@ -358,7 +392,7 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
                       ? 'rgba(16, 185, 129, 0.35)'
                       : 'var(--glass-border)'
                 }`,
-                color: step > s.num ? '#34d399' : step === s.num ? 'var(--primary)' : 'var(--text-muted)'
+                color: step > s.num ? 'var(--accent-success)' : step === s.num ? 'var(--primary)' : 'var(--text-muted)'
               }}
             >
               {s.title}
@@ -402,7 +436,7 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
                   <div className="form-group" style={{ margin: 0 }}>
                     <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
                       <KeyRound size={13} />
-                      <span>ITFlow API Key {hasSavedKey && <span style={{ color: '#34d399', fontSize: '0.7rem' }}>(Vaulted Key Stored)</span>}</span>
+                      <span>ITFlow API Key {hasSavedKey && <span style={{ color: 'var(--accent-success)', fontSize: '0.7rem' }}>(Vaulted Key Stored)</span>}</span>
                     </label>
                     <input
                       type="password"
@@ -434,7 +468,7 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
                     <span>{testingConn ? 'Testing ITFlow API...' : 'Test Connection'}</span>
                   </button>
                   {testResult && (
-                    <span style={{ fontSize: '0.8rem', color: testResult.ok ? '#34d399' : '#f87171', fontWeight: 600 }}>
+                    <span style={{ fontSize: '0.8rem', color: testResult.ok ? 'var(--accent-success)' : 'var(--accent-danger)', fontWeight: 600 }}>
                       {testResult.ok ? '✓ ' : '✕ '}
                       {testResult.message}
                     </span>
@@ -442,7 +476,7 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
                 </div>
 
                 {discoverError && (
-                  <div style={{ padding: '0.75rem', borderRadius: '8px', background: 'rgba(239,68,68,0.12)', color: '#fca5a5', fontSize: '0.8rem' }}>
+                  <div style={{ padding: '0.75rem', borderRadius: '8px', background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.35)', color: 'var(--accent-danger)', fontSize: '0.8rem' }}>
                     {discoverError}
                   </div>
                 )}
@@ -490,9 +524,9 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
                     style={{ maxWidth: '280px' }}
                   />
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'flex', gap: '0.8rem' }}>
-                    <span style={{ color: '#34d399' }}>Link: {linkCount}</span>
-                    <span style={{ color: '#38bdf8' }}>Create New: {createCount}</span>
-                    <span style={{ color: '#94a3b8' }}>Disabled: {disableCount}</span>
+                    <span style={{ color: 'var(--accent-success)' }}>Link: {linkCount}</span>
+                    <span style={{ color: 'var(--primary)' }}>Create New: {createCount}</span>
+                    <span style={{ color: 'var(--text-muted)' }}>Disabled: {disableCount}</span>
                   </div>
                 </div>
 
@@ -507,7 +541,7 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
                       <div
                         key={s.tenant_id}
                         style={{
-                          background: 'rgba(15, 23, 42, 0.5)',
+                          background: 'var(--surface-panel-muted)',
                           border: `1px solid ${needsRemapDecision ? 'rgba(245, 158, 11, 0.5)' : 'var(--glass-border)'}`,
                           borderRadius: '10px',
                           padding: '0.85rem 1rem',
@@ -583,13 +617,13 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
                               </select>
                             )}
                             {d.action === 'create_new' && (
-                              <div style={{ fontSize: '0.74rem', color: '#38bdf8', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                              <div style={{ fontSize: '0.74rem', color: 'var(--primary)', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
                                 <PlusCircle size={14} />
                                 <span>Will create populated ITFlow client below</span>
                               </div>
                             )}
                             {d.action === 'disable' && (
-                              <div style={{ fontSize: '0.74rem', color: '#94a3b8', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                              <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
                                 <Ban size={14} />
                                 <span>Assets &amp; tickets for this client will not auto-sync</span>
                               </div>
@@ -773,7 +807,7 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
                               gap: '0.4rem'
                             }}
                           >
-                            <div style={{ fontWeight: 700, color: '#fbbf24', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                            <div style={{ fontWeight: 700, color: 'var(--accent-warning)', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
                               <AlertTriangle size={14} />
                               <span>
                                 Destination Changed ({s.existing_mapping?.synced_asset_count} Existing Synced Asset(s) in{' '}
@@ -945,20 +979,20 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.75rem' }}>
                   <div className="glass-card" style={{ padding: '0.85rem' }}>
                     <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>LINKED CLIENTS</div>
-                    <div style={{ fontSize: '1.5rem', fontWeight: 700, color: '#34d399' }}>{linkCount}</div>
+                    <div style={{ fontSize: '1.5rem', fontWeight: 700, color: 'var(--accent-success)' }}>{linkCount}</div>
                   </div>
                   <div className="glass-card" style={{ padding: '0.85rem' }}>
                     <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>NEW CLIENTS TO CREATE</div>
-                    <div style={{ fontSize: '1.5rem', fontWeight: 700, color: '#38bdf8' }}>{createCount}</div>
+                    <div style={{ fontSize: '1.5rem', fontWeight: 700, color: 'var(--primary)' }}>{createCount}</div>
                   </div>
                   <div className="glass-card" style={{ padding: '0.85rem' }}>
                     <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>SYNC DISABLED</div>
-                    <div style={{ fontSize: '1.5rem', fontWeight: 700, color: '#94a3b8' }}>{disableCount}</div>
+                    <div style={{ fontSize: '1.5rem', fontWeight: 700, color: 'var(--text-muted)' }}>{disableCount}</div>
                   </div>
                 </div>
 
                 {applyError && (
-                  <div style={{ padding: '0.8rem', borderRadius: '8px', background: 'rgba(239,68,68,0.12)', color: '#fca5a5', fontSize: '0.82rem' }}>
+                  <div style={{ padding: '0.8rem', borderRadius: '8px', background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.35)', color: 'var(--accent-danger)', fontSize: '0.82rem' }}>
                     {applyError}
                   </div>
                 )}
@@ -976,7 +1010,7 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
                       gap: '0.35rem'
                     }}
                   >
-                    <div style={{ fontWeight: 700, color: '#34d399', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <div style={{ fontWeight: 700, color: 'var(--accent-success)', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                       <CheckCircle2 size={16} />
                       <span>ITFlow Setup Completed &amp; Initial Sync Executed</span>
                     </div>
@@ -1018,5 +1052,10 @@ export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({
       </div>
     </div>
   );
+};
+
+export const ItflowSetupWizardModal: React.FC<ItflowSetupWizardModalProps> = ({ isOpen, ...rest }) => {
+  if (!isOpen) return null;
+  return <ItflowSetupWizardDialog {...rest} />;
 };
 

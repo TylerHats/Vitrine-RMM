@@ -4,14 +4,17 @@ import fs from 'fs';
 import path from 'path';
 import { db, PACKAGES_DIR_PATH } from '../db/index.js';
 import {
-  computeAgentTokenHash,
+  deriveVaultSubkey,
   encryptVaultSecret,
   decryptVaultSecret,
+  isEncryptedVaultSecret,
   maskSecretValue,
   isMaskedSecret,
   validateOutboundHostSafety,
   safeOutboundFetch
 } from '../services/vault/index.js';
+import { getVerifiedNonMfaUser } from './api/middleware.js';
+import { authenticateAgentRequest, constantTimeTokenEquals } from '../services/agent/agentAuth.js';
 import {
   checkRateLimit,
   isSuperAdminRole,
@@ -53,14 +56,6 @@ import {
 import { backupService } from '../services/backup/index.js';
 import { recordDeviceTelemetrySample } from '../services/telemetry/index.js';
 
-function constantTimeEquals(a: string, b: string): boolean {
-  if (!a || !b) return false;
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
   try {
@@ -68,6 +63,23 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function isValidSoftwareInstallerUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) return false;
+  if (/^\/api\/software-packages\/[a-zA-Z0-9._/-]+$/.test(trimmed)) {
+    return !trimmed.includes('..');
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 function quotePosixLiteral(val: string): string {
@@ -84,8 +96,9 @@ function buildSafeAttachmentDisposition(rawFilename: string): string {
 }
 
 function resolveSafeParityBaseUrl(request: FastifyRequest): string {
-  if (process.env.VITRINE_PUBLIC_URL && process.env.VITRINE_PUBLIC_URL.trim()) {
-    return process.env.VITRINE_PUBLIC_URL.trim().replace(/\/+$/, '');
+  const configuredPublicUrl = (process.env.VITRINE_PUBLIC_URL || process.env.PUBLIC_URL || '').trim();
+  if (configuredPublicUrl) {
+    return configuredPublicUrl.replace(/\/+$/, '');
   }
   const settings = (db.prepare('SELECT custom_domain FROM settings WHERE id = 1').get() || {}) as {
     custom_domain?: string;
@@ -112,19 +125,8 @@ function resolveSafeParityBaseUrl(request: FastifyRequest): string {
   return `${proto}://${safeHost}`;
 }
 
-const EPHEMERAL_PKG_SIGNING_FALLBACK = crypto.randomBytes(32).toString('hex');
-
-function getPackageDownloadSigningKey(): string {
-  try {
-    const row = db.prepare('SELECT agent_enrollment_secret FROM settings WHERE id = 1').get() as
-      | { agent_enrollment_secret?: string }
-      | undefined;
-    if (row?.agent_enrollment_secret) {
-      const dec = decryptVaultSecret(row.agent_enrollment_secret);
-      if (dec) return dec;
-    }
-  } catch {}
-  return process.env.VITRINE_HMAC_SECRET || process.env.VITRINE_MASTER_KEY || EPHEMERAL_PKG_SIGNING_FALLBACK;
+function getPackageDownloadSigningKey(): Buffer {
+  return deriveVaultSubkey('pkg-download-hmac-v1');
 }
 
 function createSignedPackageDownloadUrl(baseUrl: string, rawPath: string, pkgId: string, devId: string): string {
@@ -147,7 +149,7 @@ function verifyPackageDownloadSignature(pkgId: string, devId?: string, expStr?: 
     .createHmac('sha256', getPackageDownloadSigningKey())
     .update(`${pkgId}:${devId}:${exp}`)
     .digest('hex');
-  return constantTimeEquals(String(sig).trim(), expectedSig);
+  return constantTimeTokenEquals(String(sig).trim(), expectedSig);
 }
 
 function requireParityStepUpMfa(req: FastifyRequest, reply: FastifyReply): boolean {
@@ -166,81 +168,6 @@ function requireParityStepUpMfa(req: FastifyRequest, reply: FastifyReply): boole
   return true;
 }
 
-function authenticateAgentRequest(
-  request: FastifyRequest,
-  deviceIdHint?: string,
-  hostnameHint?: string
-): { valid: boolean; device: any | null; tombstoned?: any | null } {
-  const providedToken = String(request.headers['x-vitrine-agent-token'] || '').trim();
-  if (!providedToken) return { valid: false, device: null };
-  const tokHash = computeAgentTokenHash(providedToken);
-
-  const direct = db
-    .prepare("SELECT * FROM devices WHERE agent_token_hash = ? AND COALESCE(lifecycle_state, 'active') != 'archived' LIMIT 1")
-    .get(tokHash) as any;
-  if (direct?.agent_auth_token) {
-    const deviceToken = decryptVaultSecret(direct.agent_auth_token);
-    if (deviceToken && constantTimeEquals(providedToken, deviceToken)) {
-      return { valid: true, device: direct };
-    }
-  }
-
-  if (deviceIdHint) {
-    const candidate = db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceIdHint) as any;
-    if (candidate?.agent_auth_token) {
-      const deviceToken = decryptVaultSecret(candidate.agent_auth_token);
-      if (deviceToken && constantTimeEquals(providedToken, deviceToken)) {
-        if (!candidate.agent_token_hash) {
-          try { db.prepare('UPDATE devices SET agent_token_hash = ? WHERE id = ?').run(tokHash, candidate.id); } catch {}
-        }
-        return { valid: true, device: candidate };
-      }
-    }
-  } else if (hostnameHint) {
-    const candidates = db
-      .prepare('SELECT * FROM devices WHERE LOWER(hostname) = LOWER(?)')
-      .all(hostnameHint) as any[];
-    for (const candidate of candidates) {
-      if (!candidate.agent_auth_token) continue;
-      const deviceToken = decryptVaultSecret(candidate.agent_auth_token);
-      if (deviceToken && constantTimeEquals(providedToken, deviceToken)) {
-        if (!candidate.agent_token_hash) {
-          try { db.prepare('UPDATE devices SET agent_token_hash = ? WHERE id = ?').run(tokHash, candidate.id); } catch {}
-        }
-        return { valid: true, device: candidate };
-      }
-    }
-  } else {
-    const legacyDevices = db
-      .prepare("SELECT * FROM devices WHERE agent_token_hash IS NULL AND agent_auth_token IS NOT NULL AND agent_auth_token != ''")
-      .all() as any[];
-    for (const candidate of legacyDevices) {
-      const deviceToken = decryptVaultSecret(candidate.agent_auth_token);
-      if (deviceToken && constantTimeEquals(providedToken, deviceToken)) {
-        try { db.prepare('UPDATE devices SET agent_token_hash = ? WHERE id = ?').run(tokHash, candidate.id); } catch {}
-        return { valid: true, device: candidate };
-      }
-    }
-  }
-
-  // Check tombstones for deleted-tenant devices so stranded companions receive a clean self-uninstall task
-  try {
-    const tokenHash = crypto.createHash('sha256').update(providedToken).digest('hex');
-    const tombstone = db
-      .prepare(
-        'SELECT * FROM deleted_tenant_device_tombstones WHERE agent_token_hash = ? OR (device_id = ? AND agent_token_hash IS NOT NULL) LIMIT 1'
-      )
-      .get(tokenHash, deviceIdHint || '') as any;
-    if (tombstone && tombstone.agent_token_hash && constantTimeEquals(tokenHash, String(tombstone.agent_token_hash))) {
-      return { valid: true, device: null, tombstoned: tombstone };
-    }
-  } catch {
-    // Ignore if column not yet migrated
-  }
-
-  return { valid: false, device: null };
-}
-
 export async function registerParityRoutes(server: FastifyInstance): Promise<void> {
   // ============================================================================
   // 1. Companion Agent Telemetry Check-In & Asynchronous Task Queue
@@ -253,7 +180,11 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
 
     const body = (request.body || {}) as AgentCheckinPayload;
 
-    const auth = authenticateAgentRequest(request, body.deviceId, body.hostname);
+    const auth = authenticateAgentRequest(request, {
+      deviceIdHint: body.deviceId,
+      hostnameHint: body.hostname,
+      allowTombstone: true
+    });
     if (!auth.valid) {
       return reply.status(401).send({ error: 'Invalid or unrecognized x-vitrine-agent-token' });
     }
@@ -300,9 +231,13 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       return reply.status(404).send({ error: 'Agent task not found' });
     }
 
-    const auth = authenticateAgentRequest(request, task.device_id);
-    if (!auth.valid) {
-      return reply.status(401).send({ error: 'Invalid x-vitrine-agent-token' });
+    const auth = authenticateAgentRequest(request, {
+      deviceIdHint: task.device_id,
+      requireDeviceIdMatch: true,
+      allowTombstone: false
+    });
+    if (!auth.valid || !auth.device || auth.device.id !== task.device_id) {
+      return reply.status(403).send({ error: 'Invalid or unauthorized x-vitrine-agent-token for task' });
     }
 
     const body = (request.body || {}) as AgentTaskResultPayload;
@@ -316,7 +251,10 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       return reply.status(429).send({ error: 'Too many chat messages', retryAfterSec: rate.retryAfterSec });
     }
     const body = (request.body || {}) as { deviceId?: string; sender?: string; message?: string };
-    const auth = authenticateAgentRequest(request, body.deviceId);
+    const auth = authenticateAgentRequest(request, {
+      deviceIdHint: body.deviceId,
+      allowTombstone: false
+    });
     if (!auth.valid || !auth.device) {
       return reply.status(401).send({ error: 'Invalid x-vitrine-agent-token' });
     }
@@ -396,28 +334,127 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     return { tenantId: cleanExplicit };
   };
 
+  const isSecretAutomationParam = (key: string, parametersSchemaJson?: string | null): boolean => {
+    const schema = safeJsonParse<Array<{ name?: string; type?: string }>>(parametersSchemaJson, []);
+    const matched = schema.find((d) => String(d?.name || '').toLowerCase() === key.toLowerCase());
+    if (matched?.type === 'secret') return true;
+    return false;
+  };
+
+  const encryptAutomationParams = (
+    rawParams: Record<string, unknown> | undefined,
+    parametersSchemaJson?: string | null,
+    existingStoredParams?: Record<string, unknown>
+  ): Record<string, string> => {
+    const out: Record<string, string> = {};
+    if (!rawParams || typeof rawParams !== 'object') return out;
+    for (const [k, v] of Object.entries(rawParams)) {
+      const strVal = String(v ?? '');
+      if (isSecretAutomationParam(k, parametersSchemaJson)) {
+        if (isMaskedSecret(strVal) && existingStoredParams && existingStoredParams[k] !== undefined) {
+          out[k] = String(existingStoredParams[k]);
+        } else if (strVal.trim() !== '') {
+          out[k] = encryptVaultSecret(strVal);
+        } else {
+          out[k] = '';
+        }
+      } else {
+        out[k] = strVal;
+      }
+    }
+    return out;
+  };
+
+  const maskAutomationParams = (
+    rawParamsJson?: string | null,
+    parametersSchemaJson?: string | null
+  ): Record<string, string> => {
+    const parsed = safeJsonParse<Record<string, unknown>>(rawParamsJson, {});
+    const masked: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const strVal = String(v ?? '');
+      if (isSecretAutomationParam(k, parametersSchemaJson) || isEncryptedVaultSecret(strVal)) {
+        masked[k] = strVal ? maskSecretValue(strVal) || '••••••••••••' : '';
+      } else {
+        masked[k] = strVal;
+      }
+    }
+    return masked;
+  };
+
   server.get('/api/automations', async (request) => {
     const user = request.auth?.user;
     const isGlobalUser = getAllowedTenantIds(user) === null;
     const rows = db
       .prepare(`
-        SELECT a.*, s.name as script_name, s.language as script_language
+        SELECT a.*, s.name as script_name, s.language as script_language, s.parameters_schema_json
         FROM scheduled_automations a
         LEFT JOIN scripts s ON a.script_id = s.id
         ORDER BY a.created_at DESC
       `)
       .all() as any[];
 
+    const loadTenantMap = (table: 'sites' | 'smart_groups' | 'devices', ids: string[]): Map<string, string | null> => {
+      const map = new Map<string, string | null>();
+      if (ids.length === 0) return map;
+      const placeholders = ids.map(() => '?').join(', ');
+      const items = db.prepare(`SELECT id, tenant_id FROM ${table} WHERE id IN (${placeholders})`).all(...ids) as Array<{
+        id: string;
+        tenant_id?: string | null;
+      }>;
+      for (const item of items) {
+        map.set(item.id, item.tenant_id || null);
+      }
+      return map;
+    };
+
+    const siteIds = Array.from(
+      new Set(
+        rows
+          .filter((r) => String(r.target_type || '').trim().toLowerCase() === 'site' && r.target_id)
+          .map((r) => String(r.target_id))
+      )
+    );
+    const smartGroupIds = Array.from(
+      new Set(
+        rows
+          .filter((r) => String(r.target_type || '').trim().toLowerCase() === 'smart_group' && r.target_id)
+          .map((r) => String(r.target_id))
+      )
+    );
+    const deviceIds = Array.from(
+      new Set(
+        rows
+          .filter((r) => String(r.target_type || '').trim().toLowerCase() === 'device' && r.target_id)
+          .map((r) => String(r.target_id))
+      )
+    );
+
+    const siteTenantMap = loadTenantMap('sites', siteIds);
+    const smartGroupTenantMap = loadTenantMap('smart_groups', smartGroupIds);
+    const deviceTenantMap = loadTenantMap('devices', deviceIds);
+
+    const resolveRowScopeTenant = (r: any): string | null => {
+      const cleanExplicit = r.tenant_id && r.tenant_id !== 'all' ? String(r.tenant_id) : null;
+      const normType = String(r.target_type || 'all').trim().toLowerCase();
+      const targetId = r.target_id ? String(r.target_id) : null;
+      if (normType === 'tenant') return targetId || cleanExplicit;
+      if (normType === 'site') return targetId ? (siteTenantMap.get(targetId) ?? null) : null;
+      if (normType === 'smart_group') return targetId ? (smartGroupTenantMap.get(targetId) ?? null) : null;
+      if (normType === 'device') return targetId ? (deviceTenantMap.get(targetId) ?? null) : null;
+      return cleanExplicit;
+    };
+
     return rows
       .filter((r) => {
-        const scope = resolveAutomationTargetScope(r.tenant_id, r.target_type, r.target_id);
-        return scope.tenantId ? canUserAccessTenant(user, scope.tenantId) : isGlobalUser;
+        const tenantId = resolveRowScopeTenant(r);
+        return tenantId ? canUserAccessTenant(user, tenantId) : isGlobalUser;
       })
-      .map((r) => ({
+      .map(({ parameters_schema_json, ...r }) => ({
         ...r,
         enabled: Boolean(r.enabled),
         missed_run_catchup: Boolean(r.missed_run_catchup),
-        params: safeJsonParse<Record<string, string>>(r.params_json, {})
+        params: maskAutomationParams(r.params_json, parameters_schema_json)
       }));
   });
 
@@ -462,9 +499,21 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
     }
 
+    if (body.run_as !== undefined && body.run_as !== 'system' && body.run_as !== 'user') {
+      return reply.status(400).send({ error: "Invalid run_as value. Must be 'system' or 'user'." });
+    }
+    const runAs: 'system' | 'user' = body.run_as === 'user' ? 'user' : 'system';
+    if (runAs !== 'user' && !hasUserPermission(user, 'remote:elevate')) {
+      return reply.status(403).send({
+        error: "Forbidden: missing required permission 'remote:elevate' to schedule SYSTEM automations.",
+        requiredPermission: 'remote:elevate'
+      });
+    }
+
     const cronExpr = String(body.cron_expr || '0 3 * * *').trim();
     const id = `auto-${crypto.randomUUID().slice(0, 8)}`;
     const nextRun = computeNextCronRunIso(cronExpr);
+    const encryptedParamsJson = JSON.stringify(encryptAutomationParams(body.params, scriptRow.parameters_schema_json));
 
     db.prepare(`
       INSERT INTO scheduled_automations (
@@ -481,9 +530,9 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       body.target_id || null,
       cronExpr,
       cronExpr,
-      body.run_as === 'user' ? 'user' : 'system',
-      JSON.stringify(body.params || {}),
-      JSON.stringify(body.params || {}),
+      runAs,
+      encryptedParamsJson,
+      encryptedParamsJson,
       body.missed_run_catchup !== false ? 1 : 0,
       body.enabled !== false ? 1 : 0,
       nextRun,
@@ -495,9 +544,13 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       VALUES (?, ?, 'Scheduled Automation Created', ?)
     `).run(`aud-auto-${crypto.randomUUID()}`, getActorUsername(request), `Created cron schedule '${body.name}' (${cronExpr})`);
 
+    const createdAuto = db.prepare('SELECT * FROM scheduled_automations WHERE id = ?').get(id) as any;
     return {
       success: true,
-      automation: db.prepare('SELECT * FROM scheduled_automations WHERE id = ?').get(id)
+      automation: {
+        ...createdAuto,
+        params: maskAutomationParams(createdAuto?.params_json, scriptRow.parameters_schema_json)
+      }
     };
   });
 
@@ -546,8 +599,23 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
     }
 
+    if (body.run_as !== undefined && body.run_as !== 'system' && body.run_as !== 'user') {
+      return reply.status(400).send({ error: "Invalid run_as value. Must be 'system' or 'user'." });
+    }
+    const effectiveRunAs = body.run_as !== undefined ? body.run_as : existing.run_as || 'system';
+    if (effectiveRunAs !== 'user' && !hasUserPermission(user, 'remote:elevate')) {
+      return reply.status(403).send({
+        error: "Forbidden: missing required permission 'remote:elevate' to schedule SYSTEM automations.",
+        requiredPermission: 'remote:elevate'
+      });
+    }
+
     const nextCron = body.cron_expr ? String(body.cron_expr).trim() : existing.cron_expr || existing.cron_expression;
     const nextRun = body.cron_expr ? computeNextCronRunIso(nextCron) : existing.next_run_at;
+    const existingParams = safeJsonParse<Record<string, unknown>>(existing.params_json, {});
+    const nextParamsJson = body.params
+      ? JSON.stringify(encryptAutomationParams(body.params, nextScript.parameters_schema_json, existingParams))
+      : null;
 
     db.prepare(`
       UPDATE scheduled_automations SET
@@ -576,17 +644,21 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       nextCron,
       nextCron,
       body.run_as ?? null,
-      body.params ? JSON.stringify(body.params) : null,
-      body.params ? JSON.stringify(body.params) : null,
+      nextParamsJson,
+      nextParamsJson,
       body.missed_run_catchup != null ? (body.missed_run_catchup ? 1 : 0) : null,
       body.enabled != null ? (body.enabled ? 1 : 0) : null,
       nextRun,
       id
     );
 
+    const updatedAuto = db.prepare('SELECT * FROM scheduled_automations WHERE id = ?').get(id) as any;
     return {
       success: true,
-      automation: db.prepare('SELECT * FROM scheduled_automations WHERE id = ?').get(id)
+      automation: {
+        ...updatedAuto,
+        params: maskAutomationParams(updatedAuto?.params_json, nextScript.parameters_schema_json)
+      }
     };
   });
 
@@ -627,6 +699,13 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     const scope = resolveAutomationTargetScope(existing.tenant_id, existing.target_type, existing.target_id);
     if (scope.tenantId ? !canUserAccessTenant(user, scope.tenantId) : !isGlobalUser) {
       return reply.status(403).send({ success: false, error: 'Forbidden' });
+    }
+    if ((existing.run_as || 'system') !== 'user' && !hasUserPermission(user, 'remote:elevate')) {
+      return reply.status(403).send({
+        success: false,
+        error: "Forbidden: missing required permission 'remote:elevate' to run SYSTEM automations.",
+        requiredPermission: 'remote:elevate'
+      });
     }
     try {
       const res = await runScheduledAutomationNow(id, getActorUsername(request));
@@ -688,9 +767,23 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     }
 
     const id = `pkg-${crypto.randomUUID().slice(0, 8)}`;
-    let installerUrl = body.installer_url || '';
-    if (!installerUrl && ['msi', 'exe', 'pkg', 'msi_url'].includes(pkgMgr) && /^https?:\/\//i.test(String(body.package_identifier || ''))) {
-      installerUrl = String(body.package_identifier).trim();
+    const rawProvidedUrl = String(body.installer_url || (body as any).download_url || '').trim();
+    if (rawProvidedUrl && !isValidSoftwareInstallerUrl(rawProvidedUrl)) {
+      return reply.status(400).send({
+        error: 'Invalid installer_url / download_url. Only http://, https://, or /api/software-packages/ URLs are permitted.'
+      });
+    }
+    let installerUrl = rawProvidedUrl;
+    if (!installerUrl && ['msi', 'exe', 'pkg', 'msi_url', 'deb_upload'].includes(pkgMgr) && body.package_identifier) {
+      const ident = String(body.package_identifier).trim();
+      if (ident.includes('://')) {
+        if (!isValidSoftwareInstallerUrl(ident)) {
+          return reply.status(400).send({
+            error: 'Invalid installer URL in package_identifier. Only http:// or https:// URLs are permitted.'
+          });
+        }
+        installerUrl = ident;
+      }
     }
     let localFilePath = '';
     let sha256 = body.sha256_hash || '';
@@ -740,11 +833,19 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
   });
 
   server.get('/api/software-packages/:id/download', async (request, reply) => {
+    const rate = checkRateLimit(`pkg-dl:${request.ip}`, 60, 60_000);
+    if (!rate.allowed) {
+      return reply.status(429).send({ error: 'Too many package download requests', retryAfterSec: rate.retryAfterSec });
+    }
     const { id } = request.params as { id: string };
     const query = (request.query || {}) as { sig?: string; exp?: string; devId?: string };
-    const userAuthed = Boolean(request.auth && hasUserPermission(request.auth.user, 'devices:read'));
+    const verifiedUser = getVerifiedNonMfaUser(request);
+    const userAuthed = Boolean(verifiedUser && hasUserPermission(verifiedUser, 'devices:read'));
     const signedValid = verifyPackageDownloadSignature(id, query.devId, query.exp, query.sig);
-    const agentAuth = userAuthed || signedValid ? null : authenticateAgentRequest(request, query.devId);
+    const agentAuth =
+      userAuthed || signedValid
+        ? null
+        : authenticateAgentRequest(request, { deviceIdHint: query.devId, allowTombstone: false });
     const agentAuthed = Boolean(agentAuth?.valid);
     if (!userAuthed && !signedValid && !agentAuthed) {
       return reply.status(401).send({ error: 'Authentication or valid signed download token required to download software package.' });
@@ -755,7 +856,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       return reply.status(404).send({ error: 'Uploaded software package artifact not found.' });
     }
     if (pkg.tenant_id) {
-      if (userAuthed && !canUserAccessTenant(request.auth?.user, pkg.tenant_id)) {
+      if (userAuthed && !canUserAccessTenant(verifiedUser, pkg.tenant_id)) {
         return reply.status(403).send({ error: 'Forbidden' });
       }
       if (agentAuthed && agentAuth?.device?.tenant_id !== pkg.tenant_id) {
@@ -818,20 +919,31 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
         .prepare('SELECT * FROM software_deployments WHERE device_id = ? ORDER BY created_at DESC LIMIT 50')
         .all(query.device_id);
     }
-    const rows = db
-      .prepare(`
-        SELECT sd.*, d.tenant_id as device_tenant_id
-        FROM software_deployments sd
-        LEFT JOIN devices d ON sd.device_id = d.id
-        ORDER BY sd.created_at DESC
-        LIMIT 200
-      `)
-      .all() as any[];
-    const isGlobalUser = getAllowedTenantIds(request.auth?.user) === null;
-    return rows
-      .filter((r) => (r.device_tenant_id ? canUserAccessTenant(request.auth?.user, r.device_tenant_id) : isGlobalUser))
-      .slice(0, 100)
-      .map(({ device_tenant_id: _unused, ...rest }) => rest);
+    const allowedTenants = getAllowedTenantIds(request.auth?.user);
+    if (allowedTenants !== null && allowedTenants.length === 0) {
+      return [];
+    }
+    const rows = (allowedTenants === null
+      ? db
+          .prepare(`
+            SELECT sd.*, d.tenant_id as device_tenant_id
+            FROM software_deployments sd
+            LEFT JOIN devices d ON sd.device_id = d.id
+            ORDER BY sd.created_at DESC
+            LIMIT 100
+          `)
+          .all()
+      : db
+          .prepare(`
+            SELECT sd.*, d.tenant_id as device_tenant_id
+            FROM software_deployments sd
+            LEFT JOIN devices d ON sd.device_id = d.id
+            WHERE d.tenant_id IN (${allowedTenants.map(() => '?').join(',')})
+            ORDER BY sd.created_at DESC
+            LIMIT 100
+          `)
+          .all(...allowedTenants)) as any[];
+    return rows.map(({ device_tenant_id: _unused, ...rest }) => rest);
   });
 
   server.post('/api/software-packages/:id/deploy', async (request, reply) => {
@@ -922,7 +1034,21 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     const baseControlUrl = resolveSafeParityBaseUrl(request);
     const rawInstallerUrl =
       String(pkg.installer_url || pkg.download_url || '').trim() ||
-      (/^https?:\/\//i.test(rawIdentifier) ? rawIdentifier : '');
+      (rawIdentifier.includes('://') ? rawIdentifier : '');
+    if (rawInstallerUrl && !isValidSoftwareInstallerUrl(rawInstallerUrl)) {
+      return reply.status(400).send({
+        error: 'Software package installer_url / download_url is invalid. Only http://, https://, or /api/software-packages/ URLs are permitted.'
+      });
+    }
+    if (['msi_url', 'msi', 'exe', 'pkg', 'deb_upload'].includes(pkgMgr) && (action === 'uninstall' || !rawInstallerUrl)) {
+      const rawFallbackCmd = action === 'uninstall' ? String(pkg.uninstall_args || '') : String(pkg.install_args || '');
+      if (!rawFallbackCmd.trim()) {
+        return reply.status(400).send({ error: `No executable command or installer URL configured for '${pkg.name}'.` });
+      }
+      if (!hasUserPermission(user, 'scripts:run') && !isSuperAdminRole(user?.role)) {
+        return reply.status(403).send({ error: 'Script execution permission is required to execute raw install/uninstall commands.' });
+      }
+    }
     const expectedSha256 = String(pkg.sha256_hash || '').trim().toLowerCase();
     const results: any[] = [];
 
@@ -977,6 +1103,9 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
           : '';
         cmd = `set -e; TMP_DEB="/tmp/vitrine-${pkg.id}-$$.deb"; curl -fsSL ${shUrl} -o "$TMP_DEB"; ${shaCheck}DEBIAN_FRONTEND=noninteractive dpkg -i "$TMP_DEB" || DEBIAN_FRONTEND=noninteractive apt-get install -f -y; rm -f "$TMP_DEB"`;
       } else {
+        if (!hasUserPermission(user, 'scripts:run') && !isSuperAdminRole(user?.role)) {
+          return reply.status(403).send({ error: 'Script execution permission is required to execute custom install/uninstall commands.' });
+        }
         cmd = action === 'uninstall' ? String(pkg.uninstall_args || '') : String(pkg.install_args || '');
       }
 
@@ -1010,9 +1139,10 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
         if (existingQueued) {
           const parsedPayload = safeJsonParse<Record<string, any>>(existingQueued.payload_json, {});
           parsedPayload.deploymentId = depId;
-          db.prepare('UPDATE agent_tasks SET payload_json = ? WHERE id = ?').run(
+          db.prepare('UPDATE agent_tasks SET payload_json = ? WHERE id = ? AND device_id = ?').run(
             JSON.stringify(parsedPayload),
-            existingQueued.id
+            existingQueued.id,
+            dev.id
           );
         }
       } else if (!execRes.live && dev.companion_installed) {
@@ -1164,7 +1294,15 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     `).run(id);
     const ticketRef = inc.psa_ticket_id || inc.psa_ticket_number;
     if (ticketRef) {
-      db.prepare("UPDATE psa_tickets SET status = 'Resolved' WHERE id = ? OR ticket_number = ?").run(ticketRef, ticketRef);
+      if (inc.tenant_id) {
+        db.prepare(
+          "UPDATE psa_tickets SET status = 'Resolved' WHERE (id = ? OR ticket_number = ?) AND tenant_id = ?"
+        ).run(ticketRef, ticketRef, inc.tenant_id);
+      } else {
+        db.prepare(
+          "UPDATE psa_tickets SET status = 'Resolved' WHERE (id = ? OR ticket_number = ?) AND tenant_id IS NULL"
+        ).run(ticketRef, ticketRef);
+      }
     }
     return { success: true };
   });
@@ -1510,6 +1648,18 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     if (nextTenantId ? !canUserAccessTenant(user, nextTenantId) : !isGlobalUser) {
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
     }
+    if (body.linked_script_id) {
+      const linkedScript = db.prepare('SELECT id, tenant_id FROM scripts WHERE id = ?').get(body.linked_script_id) as any;
+      if (!linkedScript) {
+        return reply.status(404).send({ error: 'Linked script not found.' });
+      }
+      if (linkedScript.tenant_id && linkedScript.tenant_id !== 'all' && !canUserAccessTenant(user, linkedScript.tenant_id)) {
+        return reply.status(403).send({ error: 'Linked script belongs to another client.' });
+      }
+      if (nextTenantId && linkedScript.tenant_id && linkedScript.tenant_id !== 'all' && linkedScript.tenant_id !== nextTenantId) {
+        return reply.status(403).send({ error: 'Linked script belongs to a different client than this article.' });
+      }
+    }
 
     const encSecrets =
       body.secrets !== undefined
@@ -1630,6 +1780,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
 
   const resolveTicketTenantId = (tkt: any): string | null => {
     if (!tkt) return null;
+    if (tkt.tenant_id) return String(tkt.tenant_id);
     if (tkt.device_id) {
       const dev = db.prepare('SELECT tenant_id FROM devices WHERE id = ?').get(tkt.device_id) as
         | { tenant_id?: string }
@@ -1793,7 +1944,14 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       work_type?: string;
       notes?: string;
     };
-    const mins = Math.max(1, Number(body.minutes_spent || 15));
+    const rawMins = body.minutes_spent;
+    if (typeof rawMins === 'boolean' || rawMins === null || rawMins === undefined || String(rawMins).trim() === '') {
+      return reply.status(400).send({ error: 'minutes_spent must be a finite integer between 1 and 10080.' });
+    }
+    const mins = Number(rawMins);
+    if (!Number.isFinite(mins) || !Number.isInteger(mins) || mins < 1 || mins > 10080) {
+      return reply.status(400).send({ error: 'minutes_spent must be a finite integer between 1 and 10080.' });
+    }
     const entryId = `time-${crypto.randomUUID().slice(0, 8)}`;
 
     db.prepare(`
@@ -1858,9 +2016,22 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     }
 
     const body = (request.body || {}) as {
-      action?: 'av_quick_scan' | 'av_full_scan' | 'av_update_signatures' | 'enable_disk_encryption' | 'enable_encryption' | 'verify_encryption';
+      action?: string;
     };
-    const act = body.action || 'av_quick_scan';
+    const ALLOWED_SECURITY_ACTIONS = new Set([
+      'av_quick_scan',
+      'av_full_scan',
+      'av_update_signatures',
+      'enable_disk_encryption',
+      'enable_encryption',
+      'verify_encryption'
+    ]);
+    const act = String(body.action || '').trim();
+    if (!ALLOWED_SECURITY_ACTIONS.has(act)) {
+      return reply.status(400).send({
+        error: `Invalid security action '${act}'. Allowed actions: ${Array.from(ALLOWED_SECURITY_ACTIONS).join(', ')}.`
+      });
+    }
     let cmd = '';
     const shell = dev.os_type === 'windows' ? 'powershell' : 'bash';
 
@@ -2087,19 +2258,31 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
         .prepare('SELECT * FROM device_backup_jobs WHERE device_id = ? ORDER BY started_at DESC LIMIT 50')
         .all(query.device_id);
     }
-    const rows = db
-      .prepare(`
-        SELECT bj.*, d.tenant_id as device_tenant_id
-        FROM device_backup_jobs bj
-        LEFT JOIN devices d ON bj.device_id = d.id
-        ORDER BY bj.started_at DESC
-        LIMIT 200
-      `)
-      .all() as any[];
-    return rows
-      .filter((r) => (r.device_tenant_id ? canUserAccessTenant(user, r.device_tenant_id) : getAllowedTenantIds(user) === null))
-      .slice(0, 100)
-      .map(({ device_tenant_id: _unused, ...rest }) => rest);
+    const allowedTenants = getAllowedTenantIds(user);
+    if (allowedTenants !== null && allowedTenants.length === 0) {
+      return [];
+    }
+    const rows = (allowedTenants === null
+      ? db
+          .prepare(`
+            SELECT bj.*, d.tenant_id as device_tenant_id
+            FROM device_backup_jobs bj
+            LEFT JOIN devices d ON bj.device_id = d.id
+            ORDER BY bj.started_at DESC
+            LIMIT 100
+          `)
+          .all()
+      : db
+          .prepare(`
+            SELECT bj.*, d.tenant_id as device_tenant_id
+            FROM device_backup_jobs bj
+            LEFT JOIN devices d ON bj.device_id = d.id
+            WHERE d.tenant_id IN (${allowedTenants.map(() => '?').join(',')})
+            ORDER BY bj.started_at DESC
+            LIMIT 100
+          `)
+          .all(...allowedTenants)) as any[];
+    return rows.map(({ device_tenant_id: _unused, ...rest }) => rest);
   });
 
   const handleRunDeviceBackup = async (request: FastifyRequest, reply: FastifyReply) => {
@@ -2159,7 +2342,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
         dev.id,
         dev.hostname,
         engine,
-        null,
+        '',
         errorMessage
       );
       return reply.status(422).send({
@@ -2221,7 +2404,8 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       runAs: 'system',
       shell,
       env: liveEnv,
-      timeoutMs: 30_000
+      timeoutMs: 30_000,
+      noQueue: true
     });
 
     const sanitizedOutput = repoPass ? String(execRes.output || '').split(repoPass).join('***') : String(execRes.output || '');
@@ -2263,20 +2447,21 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
           delete parsedPayload.env.VITRINE_PARAM_RESTIC_PASSWORD;
         }
         if (encTaskPass) parsedPayload.resticPasswordEncrypted = encTaskPass;
-        db.prepare('UPDATE agent_tasks SET payload_json = ? WHERE id = ?').run(
+        db.prepare('UPDATE agent_tasks SET payload_json = ? WHERE id = ? AND device_id = ?').run(
           JSON.stringify(parsedPayload),
-          existingQueued.id
+          existingQueued.id,
+          dev.id
         );
       }
     } else if (!execRes.live && dev.companion_installed) {
       const taskId = `task-${crypto.randomUUID().slice(0, 10)}`;
-      const taskObj: Record<string, any> = { backupJobId: jobId, language: shell, shell, code: cmd, runAs: 'system' };
+      const taskObj: Record<string, any> = { backupJobId: jobId, language: shell, shell, code: cmd, env: {}, runAs: 'system' };
       if (encTaskPass) taskObj.resticPasswordEncrypted = encTaskPass;
       const payloadStr = JSON.stringify(taskObj);
       db.prepare(`
-        INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status)
-        VALUES (?, ?, 'script', ?, 'queued')
-      `).run(taskId, dev.id, payloadStr);
+        INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status)
+        VALUES (?, ?, ?, 'script', ?, 'queued')
+      `).run(taskId, dev.id, dev.tenant_id || null, payloadStr);
       agentSocketHub.dispatchTaskIfConnected(dev.id, { id: taskId, task_type: 'script', payload_json: payloadStr });
     }
 
@@ -2284,7 +2469,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       db.prepare('UPDATE backup_policies SET last_run_at = CURRENT_TIMESTAMP WHERE id = ?').run(bpol.id);
     }
 
-    const snapshotId = status === 'failed' ? null : snapMatch ? snapMatch[1] : null;
+    const snapshotId = status === 'failed' ? '' : snapMatch ? snapMatch[1] : '';
     db.prepare(`
       INSERT INTO device_backup_jobs (
         id, policy_id, device_id, hostname, engine, status, snapshot_id, bytes_processed, output, started_at, completed_at
@@ -2363,17 +2548,24 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       ? body.allowed_tenant_ids.map((t) => String(t).trim()).filter(Boolean)
       : [];
     const id = `role-${crypto.randomUUID().slice(0, 8)}`;
-    db.prepare(`
-      INSERT INTO custom_roles (id, name, description, base_tier, permissions_json, allowed_tenant_ids_json, is_system)
-      VALUES (?, ?, ?, ?, ?, ?, 0)
-    `).run(
-      id,
-      body.name.trim(),
-      body.description || '',
-      validTier,
-      JSON.stringify(normalizedPerms),
-      JSON.stringify(allowedTenants)
-    );
+    try {
+      db.prepare(`
+        INSERT INTO custom_roles (id, name, description, base_tier, permissions_json, allowed_tenant_ids_json, is_system)
+        VALUES (?, ?, ?, ?, ?, ?, 0)
+      `).run(
+        id,
+        body.name.trim(),
+        body.description || '',
+        validTier,
+        JSON.stringify(normalizedPerms),
+        JSON.stringify(allowedTenants)
+      );
+    } catch (err: any) {
+      if (err?.code === 'SQLITE_CONSTRAINT_UNIQUE' || String(err?.message || '').includes('UNIQUE')) {
+        return reply.status(409).send({ error: `A custom role named '${body.name.trim()}' already exists.` });
+      }
+      throw err;
+    }
     return {
       success: true,
       role: formatRoleRow(db.prepare('SELECT * FROM custom_roles WHERE id = ?').get(id))
@@ -2402,12 +2594,19 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     }
 
     if (isProtectedSuperAdminRole) {
-      db.prepare(`
-        UPDATE custom_roles SET
-          name = COALESCE(?, name),
-          description = COALESCE(?, description)
-        WHERE id = ?
-      `).run(nextName, body.description ?? null, id);
+      try {
+        db.prepare(`
+          UPDATE custom_roles SET
+            name = COALESCE(?, name),
+            description = COALESCE(?, description)
+          WHERE id = ?
+        `).run(nextName, body.description ?? null, id);
+      } catch (err: any) {
+        if (err?.code === 'SQLITE_CONSTRAINT_UNIQUE' || String(err?.message || '').includes('UNIQUE')) {
+          return reply.status(409).send({ error: `A custom role named '${nextName}' already exists.` });
+        }
+        throw err;
+      }
 
       return {
         success: true,
@@ -2430,22 +2629,29 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       ? body.allowed_tenant_ids.map((t) => String(t).trim()).filter(Boolean)
       : null;
 
-    db.prepare(`
-      UPDATE custom_roles SET
-        name = COALESCE(?, name),
-        description = COALESCE(?, description),
-        base_tier = COALESCE(?, base_tier),
-        permissions_json = COALESCE(?, permissions_json),
-        allowed_tenant_ids_json = COALESCE(?, allowed_tenant_ids_json)
-      WHERE id = ?
-    `).run(
-      nextName,
-      body.description ?? null,
-      validTier,
-      validPerms ? JSON.stringify(validPerms) : null,
-      allowedTenants ? JSON.stringify(allowedTenants) : null,
-      id
-    );
+    try {
+      db.prepare(`
+        UPDATE custom_roles SET
+          name = COALESCE(?, name),
+          description = COALESCE(?, description),
+          base_tier = COALESCE(?, base_tier),
+          permissions_json = COALESCE(?, permissions_json),
+          allowed_tenant_ids_json = COALESCE(?, allowed_tenant_ids_json)
+        WHERE id = ?
+      `).run(
+        nextName,
+        body.description ?? null,
+        validTier,
+        validPerms ? JSON.stringify(validPerms) : null,
+        allowedTenants ? JSON.stringify(allowedTenants) : null,
+        id
+      );
+    } catch (err: any) {
+      if (err?.code === 'SQLITE_CONSTRAINT_UNIQUE' || String(err?.message || '').includes('UNIQUE')) {
+        return reply.status(409).send({ error: `A custom role named '${nextName}' already exists.` });
+      }
+      throw err;
+    }
     bumpAuthEpoch();
 
     return {
@@ -2483,6 +2689,9 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       expiresInDays?: number | null;
     };
     if (!body.name?.trim()) return reply.status(400).send({ error: 'API key label is required.' });
+    if (body.role && isSuperAdminRole(String(body.role).trim().toLowerCase()) && !isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.status(403).send({ error: 'Only MSP Super Administrators can issue Super Admin API keys.' });
+    }
 
     const normalizedScopes = normalizePermissionScopes(
       Array.isArray(body.scopes) && body.scopes.length > 0 ? body.scopes : ['devices:read', 'alerts:triage']
@@ -2490,7 +2699,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
 
     const created = createScopedApiKey({
       name: body.name,
-      role: body.role || 'technician',
+      role: body.role,
       scopes: normalizedScopes.length > 0 ? normalizedScopes : ['devices:read', 'alerts:triage'],
       tenantId: body.tenant_id || null,
       expiresInDays: body.expiresInDays ?? 90,

@@ -20,18 +20,29 @@ export interface ConsentPolicyEvaluation {
   policyName: string;
 }
 
-export type ConsentRequestStatus = 'pending' | 'approved' | 'denied' | 'timed_out' | 'auto_skipped';
+export type ConsentRequestStatus = 'pending' | 'approved' | 'denied' | 'timed_out' | 'auto_skipped' | 'consumed';
 
-let consentPromptSender: ((deviceId: string, payload: Record<string, any>) => boolean) | null = null;
-const consumedConsentIds = new Map<string, number>();
+type ConsentPromptSenderFn = (deviceId: string, payload: Record<string, any>) => boolean;
+
+function getConsentPromptSender(): ConsentPromptSenderFn | null {
+  return ((globalThis as Record<symbol, unknown>)[Symbol.for('vitrine.consentPromptSender')] as ConsentPromptSenderFn | null) ?? null;
+}
 
 export function registerConsentPromptSender(
   fn: (deviceId: string, payload: Record<string, any>) => boolean
 ): void {
-  consentPromptSender = fn;
+  (globalThis as Record<symbol, unknown>)[Symbol.for('vitrine.consentPromptSender')] = fn;
 }
 
-function isLoginOrLockedUser(loggedInUser?: string | null, hardwareDetailsJson?: string | null): boolean {
+function isLoginOrLockedUser(
+  loggedInUser?: string | null,
+  hardwareDetailsJson?: string | null,
+  screenLockedFlag?: number | null,
+  atLoginScreenFlag?: number | null
+): boolean {
+  if (Number(screenLockedFlag) === 1 || Number(atLoginScreenFlag) === 1) {
+    return true;
+  }
   if (hardwareDetailsJson) {
     try {
       const hw = JSON.parse(hardwareDetailsJson);
@@ -49,8 +60,9 @@ function isLoginOrLockedUser(loggedInUser?: string | null, hardwareDetailsJson?:
     }
   }
   const cleanUser = String(loggedInUser || '').trim();
-  if (!cleanUser) return true;
-  return /^(none|n\/a|unknown|locked|loginwindow|_windowserver|gdm|lightdm|sddm|system|nt authority\\system)$/i.test(
+  // Fail-closed: blank/unreported logged_in_user is NOT assumed locked; only explicit lock/greeter signals qualify.
+  if (!cleanUser) return false;
+  return /^(none|locked|loginwindow|_windowserver|gdm|lightdm|sddm|system|nt authority\\system)$/i.test(
     cleanUser
   );
 }
@@ -80,13 +92,15 @@ export function resolveDeviceRemoteConsentPolicy(
   mode: ConsentSessionMode = 'screen'
 ): ConsentPolicyEvaluation {
   const dev = db
-    .prepare('SELECT id, device_role, logged_in_user, hardware_details_json FROM devices WHERE id = ?')
+    .prepare('SELECT id, device_role, logged_in_user, hardware_details_json, screen_locked, at_login_screen FROM devices WHERE id = ?')
     .get(deviceId) as
     | {
         id: string;
         device_role?: string | null;
         logged_in_user?: string | null;
         hardware_details_json?: string | null;
+        screen_locked?: number | null;
+        at_login_screen?: number | null;
       }
     | undefined;
 
@@ -124,7 +138,7 @@ export function resolveDeviceRemoteConsentPolicy(
     return { ...base, required: false, skippedReason: 'device_role_exempt', matchedRole: role };
   }
 
-  if (skipWhenLocked && isLoginOrLockedUser(dev.logged_in_user, dev.hardware_details_json)) {
+  if (skipWhenLocked && isLoginOrLockedUser(dev.logged_in_user, dev.hardware_details_json, dev.screen_locked, dev.at_login_screen)) {
     return { ...base, required: false, skippedReason: 'login_screen_or_locked' };
   }
 
@@ -217,7 +231,8 @@ export function createRemoteConsentRequest(params: {
     skipWhenLocked: evaluation.skipWhenLocked
   };
 
-  const deliveredViaWss = consentPromptSender ? consentPromptSender(params.deviceId, promptPayload) : false;
+  const promptSender = getConsentPromptSender();
+  const deliveredViaWss = promptSender ? promptSender(params.deviceId, promptPayload) : false;
 
   if (!deliveredViaWss) {
     // Queue task fallback so HTTP check-in agents also receive the prompt
@@ -395,7 +410,8 @@ export function cancelRemoteConsentRequest(deviceId: string, requestId: string, 
 export function verifyApprovedConsentForMediaStart(
   deviceId: string,
   mode: ConsentSessionMode,
-  consentRequestId?: string | null
+  consentRequestId?: string | null,
+  actorUsername?: string | null
 ): { allowed: boolean; error?: string; skippedReason?: string } {
   const evaluation = resolveDeviceRemoteConsentPolicy(deviceId, mode);
   if (!evaluation.required) {
@@ -410,18 +426,31 @@ export function verifyApprovedConsentForMediaStart(
     };
   }
 
-  const now = Date.now();
-  for (const [k, exp] of consumedConsentIds.entries()) {
-    if (exp <= now) consumedConsentIds.delete(k);
-  }
-  if (consumedConsentIds.has(reqId)) {
-    return { allowed: false, error: 'Consent approval token has already been used.' };
-  }
-
+  // Trigger timeout transition if pending & expired before atomic check
   const status = getRemoteConsentRequestStatus(deviceId, reqId);
   if (!status) {
     return { allowed: false, error: 'Consent request record not found for this device.' };
   }
+
+  const rawRow = db
+    .prepare('SELECT id, requested_by, session_mode, status, consumed_at FROM remote_consent_requests WHERE id = ? AND device_id = ?')
+    .get(reqId, deviceId) as
+    | { id: string; requested_by: string; session_mode: string; status: string; consumed_at?: string | null }
+    | undefined;
+
+  if (!rawRow) {
+    return { allowed: false, error: 'Consent request record not found for this device.' };
+  }
+  if (rawRow.status === 'consumed' || rawRow.consumed_at) {
+    return { allowed: false, error: 'Consent approval token has already been used.' };
+  }
+  if (actorUsername && rawRow.requested_by !== actorUsername) {
+    return { allowed: false, error: 'Consent approval token belongs to a different technician session.' };
+  }
+  if (rawRow.session_mode && rawRow.session_mode !== mode && !(rawRow.session_mode === 'interactive' && mode === 'screen')) {
+    return { allowed: false, error: 'Consent approval token does not match the requested session mode.' };
+  }
+
   if (!status.approved) {
     return {
       allowed: false,
@@ -434,11 +463,23 @@ export function verifyApprovedConsentForMediaStart(
     };
   }
 
+  const now = Date.now();
   const resolvedMs = status.respondedAt ? new Date(status.respondedAt).getTime() : now;
   if (!Number.isFinite(resolvedMs) || now - resolvedMs > 180_000) {
     return { allowed: false, error: 'Consent approval expired. Please request consent again.' };
   }
 
-  consumedConsentIds.set(reqId, now + 5 * 60_000);
+  const consumeRes = db
+    .prepare(
+      `UPDATE remote_consent_requests
+       SET status = 'consumed', consumed_at = ?, consumed_by = ?
+       WHERE id = ? AND device_id = ? AND status IN ('approved', 'auto_skipped') AND consumed_at IS NULL`
+    )
+    .run(new Date(now).toISOString(), actorUsername || rawRow.requested_by || 'technician', reqId, deviceId);
+
+  if (consumeRes.changes === 0) {
+    return { allowed: false, error: 'Consent approval token has already been used.' };
+  }
+
   return { allowed: true };
 }

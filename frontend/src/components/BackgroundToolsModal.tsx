@@ -21,10 +21,12 @@ import {
   Search,
   Shield,
   Plus,
-  Rocket
+  Rocket,
+  Check
 } from 'lucide-react';
 import { Device, ProcessItem, ProcessTreeItem, ServiceItem, EventLogItem, StartupItem } from '../types/index.js';
 import { MultiTabTerminalPanel } from './MultiTabTerminalPanel.js';
+import { ConfirmActionModal } from './ConfirmActionModal.js';
 import {
   fetchProcesses,
   fetchProcessTree,
@@ -48,7 +50,9 @@ import {
   fetchFiles,
   manageRemoteFile,
   uploadFileChunked,
-  getChunkedFileDownloadUrl,
+  downloadFileChunked,
+  ChunkedUploadProgress,
+  ChunkedDownloadProgress,
   fetchFilePermissions,
   updateFilePermissions,
   fetchEventLogs
@@ -59,6 +63,53 @@ interface BackgroundToolsModalProps {
   initialTab?: string;
   isStandalonePopout?: boolean;
   onClose: () => void;
+}
+
+interface FilePermissionEntry {
+  identity: string;
+  rights: string;
+  access: string;
+}
+
+interface FilePermissionsData {
+  modeOctal?: string;
+  owner?: string;
+  group?: string;
+  permissionsText?: string;
+  raw?: string;
+  error?: string;
+  entries?: FilePermissionEntry[];
+}
+
+function getErrMsg(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}
+
+const MAX_CHUNKED_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB backend limit
+
+function formatBytesCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatUploadStageLabel(stage: ChunkedUploadProgress['stage']): string {
+  switch (stage) {
+    case 'hashing':
+      return 'Computing SHA-256';
+    case 'uploading':
+      return 'Stage 1: Uploading chunks';
+    case 'assembling':
+      return 'Stage 2: Assembling archive';
+    case 'pushing':
+      return 'Stage 2: Streaming to endpoint';
+    case 'completed':
+      return 'Verified & delivered';
+    case 'failed':
+      return 'Transfer failed';
+  }
 }
 
 export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
@@ -76,12 +127,12 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
   const [procTree, setProcTree] = useState<ProcessTreeItem[]>([]);
   const [procTreeMode, setProcTreeMode] = useState(false);
   const [procFilter, setProcFilter] = useState('');
-  const [loadingProcs, setLoadingProcs] = useState(false);
+  const [loadingProcs, setLoadingProcs] = useState(initialTab === 'processes');
 
   // Services state (+ Startup Type)
   const [services, setServices] = useState<ServiceItem[]>([]);
   const [svcFilter, setSvcFilter] = useState('');
-  const [loadingSvcs, setLoadingSvcs] = useState(false);
+  const [loadingSvcs, setLoadingSvcs] = useState(initialTab === 'services');
 
   // Registry / sysctl / plist state (+ Recursive Search & All Types #12)
   const [regPath, setRegPath] = useState(
@@ -92,7 +143,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
         : 'kernel.'
   );
   const [regData, setRegData] = useState<{ subkeys: string[]; values: Array<{ path: string; name: string; type: string; value: string }> }>({ subkeys: [], values: [] });
-  const [loadingReg, setLoadingReg] = useState(false);
+  const [loadingReg, setLoadingReg] = useState(initialTab === 'registry');
   const [newRegName, setNewRegName] = useState('');
   const [newRegType, setNewRegType] = useState('REG_SZ');
   const [newRegVal, setNewRegVal] = useState('');
@@ -102,7 +153,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
 
   // Scheduled Tasks state (+ Rich Create/Edit Modal #13)
   const [tasks, setTasks] = useState<Array<{ name: string; path: string; state: string; lastRunTime: string; nextRunTime: string; lastResult: string }>>([]);
-  const [loadingTasks, setLoadingTasks] = useState(false);
+  const [loadingTasks, setLoadingTasks] = useState(initialTab === 'tasks');
   const [showTaskModal, setShowTaskModal] = useState(false);
   const [taskDraft, setTaskDraft] = useState({
     name: '',
@@ -120,32 +171,95 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
 
   // Startup Programs state (#13)
   const [startupItems, setStartupItems] = useState<StartupItem[]>([]);
-  const [loadingStartup, setLoadingStartup] = useState(false);
+  const [loadingStartup, setLoadingStartup] = useState(initialTab === 'startup');
   const [newStartupName, setNewStartupName] = useState('');
   const [newStartupCmd, setNewStartupCmd] = useState('');
   const [newStartupLoc, setNewStartupLoc] = useState('HKLM Run');
 
-  // Files state (+ 2 MiB Chunked Upload Progress & ACL/chmod Permissions #15)
+  // Files state (+ 2 MiB Chunked Upload/Download Progress & ACL/chmod Permissions #15)
   const [currentPath, setCurrentPath] = useState(osType === 'windows' ? 'C:\\' : '/');
   const [files, setFiles] = useState<Array<{ name: string; path: string; size: number; isDirectory: boolean; modified: string; permissions: string }>>([]);
-  const [loadingFiles, setLoadingFiles] = useState(false);
+  const [loadingFiles, setLoadingFiles] = useState(initialTab === 'files');
   const [newFolderName, setNewFolderName] = useState('');
-  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [uploadStatus, setUploadStatus] = useState<ChunkedUploadProgress | null>(null);
+  const [uploadSummary, setUploadSummary] = useState<{
+    fileName: string;
+    remotePath?: string;
+    sha256?: string;
+    sha256Verified?: boolean;
+  } | null>(null);
+  const [downloadStatus, setDownloadStatus] = useState<(ChunkedDownloadProgress & { fileName: string }) | null>(null);
   const [permModalPath, setPermModalPath] = useState<string | null>(null);
-  const [permData, setPermData] = useState<any>(null);
+  const [permData, setPermData] = useState<FilePermissionsData | null>(null);
   const [permOctal, setPermOctal] = useState('644');
   const [permOwner, setPermOwner] = useState('');
   const [permWinIdentity, setPermWinIdentity] = useState('BUILTIN\\Administrators');
   const [permWinRights, setPermWinRights] = useState('FullControl');
   const [savingPerms, setSavingPerms] = useState(false);
 
+  // Confirm modal state (replaces window.confirm)
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    action: () => Promise<void>;
+  } | null>(null);
+  const [confirmLoading, setConfirmLoading] = useState(false);
+
   // Event Viewer state
   const [eventLogs, setEventLogs] = useState<EventLogItem[]>([]);
   const [eventChannel, setEventChannel] = useState('All');
   const [eventLevel, setEventLevel] = useState('all');
   const [eventFilter, setEventFilter] = useState('');
-  const [loadingEvents, setLoadingEvents] = useState(false);
+  const [loadingEvents, setLoadingEvents] = useState(initialTab === 'events');
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
+
+  const regPathRef = useRef(regPath);
+  const currentPathRef = useRef(currentPath);
+  const eventChannelRef = useRef(eventChannel);
+  const eventLevelRef = useRef(eventLevel);
+
+  useEffect(() => {
+    regPathRef.current = regPath;
+    currentPathRef.current = currentPath;
+    eventChannelRef.current = eventChannel;
+    eventLevelRef.current = eventLevel;
+  }, [regPath, currentPath, eventChannel, eventLevel]);
+
+  const requestConfirm = (title: string, description: string, confirmLabel: string, action: () => Promise<void>) => {
+    setConfirmState({ title, description, confirmLabel, action });
+  };
+
+  useEffect(() => {
+    return () => {
+      uploadAbortRef.current?.abort();
+      downloadAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isStandalonePopout) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const target = e.target as HTMLElement | null;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (target?.closest?.('.xterm') || activeEl?.closest?.('.xterm')) return;
+      if (confirmState) return;
+      if (permModalPath) {
+        setPermModalPath(null);
+        return;
+      }
+      if (showTaskModal) {
+        setShowTaskModal(false);
+        return;
+      }
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isStandalonePopout, confirmState, permModalPath, showTaskModal, onClose]);
 
   // Load processes (flat + tree)
   const loadProcesses = async () => {
@@ -159,10 +273,10 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
         const data = await fetchProcesses(device.id);
         setProcesses(Array.isArray(data) ? data : []);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setProcesses([]);
       setProcTree([]);
-      setToolError(err?.message || 'Failed to query remote processes.');
+      setToolError(getErrMsg(err, 'Failed to query remote processes.'));
     } finally {
       setLoadingProcs(false);
     }
@@ -174,9 +288,9 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     try {
       const items = await fetchDeviceStartupItems(device.id);
       setStartupItems(Array.isArray(items) ? items : []);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setStartupItems([]);
-      setToolError(err?.message || 'Failed to load startup programs.');
+      setToolError(getErrMsg(err, 'Failed to load startup programs.'));
     } finally {
       setLoadingStartup(false);
     }
@@ -189,9 +303,9 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     try {
       const data = await fetchServices(device.id);
       setServices(Array.isArray(data) ? data : []);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setServices([]);
-      setToolError(err?.message || 'Failed to query remote services.');
+      setToolError(getErrMsg(err, 'Failed to query remote services.'));
     } finally {
       setLoadingSvcs(false);
     }
@@ -208,9 +322,9 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
         values: Array.isArray(data?.values) ? data.values : []
       });
       setRegPath(path);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setRegData({ subkeys: [], values: [] });
-      setToolError(err?.message || 'Failed to read remote registry/configuration path.');
+      setToolError(getErrMsg(err, 'Failed to read remote registry/configuration path.'));
     } finally {
       setLoadingReg(false);
     }
@@ -223,9 +337,9 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     try {
       const data = await fetchScheduledTasks(device.id);
       setTasks(Array.isArray(data) ? data : []);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setTasks([]);
-      setToolError(err?.message || 'Failed to load scheduled tasks.');
+      setToolError(getErrMsg(err, 'Failed to load scheduled tasks.'));
     } finally {
       setLoadingTasks(false);
     }
@@ -239,9 +353,9 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
       const data = await fetchFiles(device.id, path);
       setFiles(Array.isArray(data) ? data : []);
       setCurrentPath(path);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setFiles([]);
-      setToolError(err?.message || 'Failed to list remote directory.');
+      setToolError(getErrMsg(err, 'Failed to list remote directory.'));
     } finally {
       setLoadingFiles(false);
     }
@@ -254,9 +368,9 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     try {
       const data = await fetchEventLogs(device.id, channel, level, 100);
       setEventLogs(Array.isArray(data) ? data : []);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setEventLogs([]);
-      setToolError(err?.message || 'Failed to load endpoint event logs.');
+      setToolError(getErrMsg(err, 'Failed to load endpoint event logs.'));
     } finally {
       setLoadingEvents(false);
     }
@@ -281,42 +395,153 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     }
   };
 
-  useEffect(() => {
+  const selectTab = (tab: string) => {
+    setActiveTab(tab);
     setToolError(null);
-    if (activeTab === 'processes') loadProcesses();
-    if (activeTab === 'services') loadServices();
-    if (activeTab === 'registry') loadRegistry(regPath);
-    if (activeTab === 'tasks') loadTasks();
-    if (activeTab === 'startup') loadStartupItems();
-    if (activeTab === 'files') loadFiles(currentPath);
-    if (activeTab === 'events') loadEvents(eventChannel, eventLevel);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab]);
+    if (tab === 'processes') setLoadingProcs(true);
+    if (tab === 'services') setLoadingSvcs(true);
+    if (tab === 'registry') setLoadingReg(true);
+    if (tab === 'tasks') setLoadingTasks(true);
+    if (tab === 'startup') setLoadingStartup(true);
+    if (tab === 'files') setLoadingFiles(true);
+    if (tab === 'events') setLoadingEvents(true);
+  };
 
   useEffect(() => {
-    if (activeTab === 'processes') loadProcesses();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [procTreeMode]);
+    if (activeTab === 'terminal' || activeTab === 'processes') return;
+    let active = true;
+    (async () => {
+      if (activeTab === 'services') {
+        try {
+          const data = await fetchServices(device.id);
+          if (active) setServices(Array.isArray(data) ? data : []);
+        } catch (err: unknown) {
+          if (active) {
+            setServices([]);
+            setToolError(getErrMsg(err, 'Failed to query remote services.'));
+          }
+        } finally {
+          if (active) setLoadingSvcs(false);
+        }
+      } else if (activeTab === 'registry') {
+        try {
+          const data = await fetchRegistry(device.id, regPathRef.current);
+          if (active) {
+            setRegData({
+              subkeys: Array.isArray(data?.subkeys) ? data.subkeys : [],
+              values: Array.isArray(data?.values) ? data.values : []
+            });
+          }
+        } catch (err: unknown) {
+          if (active) {
+            setRegData({ subkeys: [], values: [] });
+            setToolError(getErrMsg(err, 'Failed to read remote registry/configuration path.'));
+          }
+        } finally {
+          if (active) setLoadingReg(false);
+        }
+      } else if (activeTab === 'tasks') {
+        try {
+          const data = await fetchScheduledTasks(device.id);
+          if (active) setTasks(Array.isArray(data) ? data : []);
+        } catch (err: unknown) {
+          if (active) {
+            setTasks([]);
+            setToolError(getErrMsg(err, 'Failed to load scheduled tasks.'));
+          }
+        } finally {
+          if (active) setLoadingTasks(false);
+        }
+      } else if (activeTab === 'startup') {
+        try {
+          const items = await fetchDeviceStartupItems(device.id);
+          if (active) setStartupItems(Array.isArray(items) ? items : []);
+        } catch (err: unknown) {
+          if (active) {
+            setStartupItems([]);
+            setToolError(getErrMsg(err, 'Failed to load startup programs.'));
+          }
+        } finally {
+          if (active) setLoadingStartup(false);
+        }
+      } else if (activeTab === 'files') {
+        try {
+          const data = await fetchFiles(device.id, currentPathRef.current);
+          if (active) setFiles(Array.isArray(data) ? data : []);
+        } catch (err: unknown) {
+          if (active) {
+            setFiles([]);
+            setToolError(getErrMsg(err, 'Failed to list remote directory.'));
+          }
+        } finally {
+          if (active) setLoadingFiles(false);
+        }
+      } else if (activeTab === 'events') {
+        try {
+          const data = await fetchEventLogs(device.id, eventChannelRef.current, eventLevelRef.current, 100);
+          if (active) setEventLogs(Array.isArray(data) ? data : []);
+        } catch (err: unknown) {
+          if (active) {
+            setEventLogs([]);
+            setToolError(getErrMsg(err, 'Failed to load endpoint event logs.'));
+          }
+        } finally {
+          if (active) setLoadingEvents(false);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [activeTab, device.id]);
+
+  useEffect(() => {
+    if (activeTab !== 'processes') return;
+    let active = true;
+    (async () => {
+      try {
+        if (procTreeMode) {
+          const treeData = await fetchProcessTree(device.id);
+          if (active) setProcTree(Array.isArray(treeData) ? treeData : []);
+        } else {
+          const data = await fetchProcesses(device.id);
+          if (active) setProcesses(Array.isArray(data) ? data : []);
+        }
+      } catch (err: unknown) {
+        if (active) {
+          setProcesses([]);
+          setProcTree([]);
+          setToolError(getErrMsg(err, 'Failed to query remote processes.'));
+        }
+      } finally {
+        if (active) setLoadingProcs(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [activeTab, procTreeMode, device.id]);
 
   const identityBadge =
     osType === 'windows'
       ? 'NT AUTHORITY\\SYSTEM'
       : 'root (System)';
 
-  const handleKillProcess = async (pid: number, tree = false) => {
-    if (confirm(`Are you sure you want to silently terminate ${tree ? 'process tree rooted at ' : ''}PID ${pid}?`)) {
-      setToolError(null);
-      try {
+  const handleKillProcess = (pid: number, tree = false) => {
+    requestConfirm(
+      tree ? `Terminate Process Tree (${pid})` : `Terminate Process (${pid})`,
+      `Are you sure you want to silently terminate ${tree ? 'process tree rooted at ' : ''}PID ${pid} on ${device.hostname}?`,
+      tree ? 'Terminate Tree' : 'Terminate PID',
+      async () => {
+        setToolError(null);
         const res = tree ? await killProcessTree(device.id, pid) : await killProcess(device.id, pid);
         if (!res.success) {
           setToolError(res.error || `Failed to terminate PID ${pid}.`);
           return;
         }
         await loadProcesses();
-      } catch (err: any) {
-        setToolError(err?.message || `Failed to terminate PID ${pid}.`);
       }
-    }
+    );
   };
 
   const handleManageService = async (name: string, action: 'start' | 'stop' | 'restart') => {
@@ -328,8 +553,8 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
         return;
       }
       await loadServices();
-    } catch (err: any) {
-      setToolError(err?.message || `Failed to ${action} service ${name}.`);
+    } catch (err: unknown) {
+      setToolError(getErrMsg(err, `Failed to ${action} service ${name}.`));
     }
   };
 
@@ -342,36 +567,105 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
         return;
       }
       await loadServices();
-    } catch (err: any) {
-      setToolError(err?.message || `Failed to change startup type for ${name}.`);
+    } catch (err: unknown) {
+      setToolError(getErrMsg(err, `Failed to change startup type for ${name}.`));
     }
   };
 
-  const handleDownloadFile = (filePath: string) => {
-    window.open(getChunkedFileDownloadUrl(device.id, filePath), '_blank', 'noopener,noreferrer');
+  const handleDownloadFile = async (filePath: string) => {
+    const fileName = filePath.replace(/\\/g, '/').split('/').filter(Boolean).pop() || 'download.bin';
+    downloadAbortRef.current?.abort();
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
+    setToolError(null);
+    setDownloadStatus({ fileName, bytesReceived: 0, totalBytes: 0, percent: null });
+
+    try {
+      const res = await downloadFileChunked(device.id, filePath, {
+        signal: controller.signal,
+        onProgress: (p) => setDownloadStatus({ ...p, fileName })
+      });
+      if (!res.success || !res.blob) {
+        setToolError(res.error || `Failed to download ${fileName}.`);
+        return;
+      }
+      const objectUrl = URL.createObjectURL(res.blob);
+      try {
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = res.fileName || fileName;
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      }
+    } catch (err: unknown) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        setToolError(getErrMsg(err, `Failed to download ${fileName}.`));
+      }
+    } finally {
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null;
+      }
+      setDownloadStatus(null);
+    }
   };
 
   const handleUploadFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 50 * 1024 * 1024) {
-      setToolError('File exceeds the 50 MiB chunked transfer limit.');
+    if (file.size === 0) {
+      setToolError('Cannot upload an empty (0-byte) file via chunked transfer.');
       if (fileUploadInputRef.current) fileUploadInputRef.current.value = '';
       return;
     }
+    if (file.size > MAX_CHUNKED_UPLOAD_BYTES) {
+      setToolError('File exceeds the 2 GiB chunked transfer limit.');
+      if (fileUploadInputRef.current) fileUploadInputRef.current.value = '';
+      return;
+    }
+
+    uploadAbortRef.current?.abort();
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     setToolError(null);
-    setUploadProgress(5);
+    setUploadSummary(null);
+    setUploadStatus({
+      stage: 'hashing',
+      percent: 0,
+      bytesTransferred: 0,
+      totalBytes: file.size
+    });
+
     try {
-      const res = await uploadFileChunked(device.id, currentPath, file, (pct) => setUploadProgress(pct));
+      const res = await uploadFileChunked(device.id, currentPath, file, {
+        signal: controller.signal,
+        onStageProgress: setUploadStatus
+      });
       if (res.success) {
+        setUploadSummary({
+          fileName: file.name,
+          remotePath: res.remotePath,
+          sha256: res.sha256,
+          sha256Verified: res.sha256Verified
+        });
         await loadFiles(currentPath);
       } else {
         setToolError(res.error || 'Failed to upload file chunks.');
       }
-    } catch (err: any) {
-      setToolError(err?.message || 'Failed to upload file chunks.');
+    } catch (err: unknown) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        setToolError(`Upload cancelled for ${file.name}.`);
+      } else {
+        setToolError(getErrMsg(err, 'Failed to upload file chunks.'));
+      }
     } finally {
-      setUploadProgress(null);
+      if (uploadAbortRef.current === controller) {
+        uploadAbortRef.current = null;
+      }
+      setUploadStatus(null);
       if (fileUploadInputRef.current) fileUploadInputRef.current.value = '';
     }
   };
@@ -380,12 +674,12 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     setPermModalPath(targetPath);
     setPermData(null);
     try {
-      const p = await fetchFilePermissions(device.id, targetPath);
+      const p = (await fetchFilePermissions(device.id, targetPath)) as FilePermissionsData;
       setPermData(p);
       if (p?.modeOctal) setPermOctal(String(p.modeOctal));
       if (p?.owner) setPermOwner(p.group ? `${p.owner}:${p.group}` : p.owner);
-    } catch (err: any) {
-      setToolError(err?.message || 'Failed to inspect permissions.');
+    } catch (err: unknown) {
+      setToolError(getErrMsg(err, 'Failed to inspect permissions.'));
     }
   };
 
@@ -400,8 +694,8 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     try {
       const res = await searchDeviceRegistry(device.id, regPath, regSearchQuery.trim());
       setRegSearchMatches(Array.isArray(res?.matches) ? res.matches : []);
-    } catch (err: any) {
-      setToolError(err?.message || 'Registry / OS config search failed.');
+    } catch (err: unknown) {
+      setToolError(getErrMsg(err, 'Registry / OS config search failed.'));
     } finally {
       setSearchingReg(false);
     }
@@ -425,22 +719,27 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
       } else {
         setToolError(res.error || 'Failed to set registry/OS config value.');
       }
-    } catch (err: any) {
-      setToolError(err?.message || 'Failed to set registry/OS config value.');
+    } catch (err: unknown) {
+      setToolError(getErrMsg(err, 'Failed to set registry/OS config value.'));
     }
   };
 
   const handleDeleteRegValue = async (name: string) => {
     setToolError(null);
     try {
-      const res = await deleteRegistryValue(device.id, regPath, name);
+      const res = (await deleteRegistryValue(device.id, regPath, name)) as {
+        success: boolean;
+        subkeys: string[];
+        values: Array<{ path: string; name: string; type: string; value: string }>;
+        error?: string;
+      };
       if (res.success) {
         setRegData({ subkeys: res.subkeys, values: res.values });
       } else {
-        setToolError((res as any).error || 'Failed to delete registry value.');
+        setToolError(res.error || 'Failed to delete registry value.');
       }
-    } catch (err: any) {
-      setToolError(err?.message || 'Failed to delete registry value.');
+    } catch (err: unknown) {
+      setToolError(getErrMsg(err, 'Failed to delete registry value.'));
     }
   };
 
@@ -455,37 +754,43 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
       } else {
         setToolError(res.error || 'Failed to create folder.');
       }
-    } catch (err: any) {
-      setToolError(err?.message || 'Failed to create folder.');
+    } catch (err: unknown) {
+      setToolError(getErrMsg(err, 'Failed to create folder.'));
     }
   };
 
-  const handleDeleteFile = async (name: string) => {
-    if (!confirm(`Delete ${name} from ${currentPath}?`)) return;
-    setToolError(null);
-    try {
-      const res = await manageRemoteFile(device.id, { path: currentPath, action: 'delete', name });
-      if (res.success) {
-        setFiles(res.files);
-      } else {
-        setToolError(res.error || 'Failed to delete remote file.');
+  const handleDeleteFile = (name: string) => {
+    requestConfirm(
+      'Delete Remote Item',
+      `Delete "${name}" from ${currentPath}? This operation cannot be undone.`,
+      'Delete',
+      async () => {
+        setToolError(null);
+        const res = await manageRemoteFile(device.id, { path: currentPath, action: 'delete', name });
+        if (res.success) {
+          setFiles(res.files);
+        } else {
+          setToolError(res.error || 'Failed to delete remote file.');
+        }
       }
-    } catch (err: any) {
-      setToolError(err?.message || 'Failed to delete remote file.');
-    }
+    );
   };
 
   const handleTaskAction = async (name: string, action: 'run' | 'enable' | 'disable') => {
     setToolError(null);
     try {
-      const res = await manageScheduledTask(device.id, name, action);
+      const res = (await manageScheduledTask(device.id, name, action)) as {
+        success: boolean;
+        tasks: Array<{ name: string; path: string; state: string; lastRunTime: string; nextRunTime: string; lastResult: string }>;
+        error?: string;
+      };
       if (res.success) {
         setTasks(res.tasks);
       } else {
-        setToolError((res as any).error || `Failed to ${action} task ${name}.`);
+        setToolError(res.error || `Failed to ${action} task ${name}.`);
       }
-    } catch (err: any) {
-      setToolError(err?.message || `Failed to ${action} task ${name}.`);
+    } catch (err: unknown) {
+      setToolError(getErrMsg(err, `Failed to ${action} task ${name}.`));
     }
   };
 
@@ -501,6 +806,9 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     >
       <div
         className="glass-modal glass-modal-lg"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Background Tools — ${device.hostname}`}
         style={
           isStandalonePopout
             ? { width: '100vw', height: '100vh', maxWidth: '100vw', maxHeight: '100vh', borderRadius: 0 }
@@ -510,7 +818,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
         {/* Header */}
         <div className="modal-header">
           <div className="modal-title">
-            <Terminal size={20} style={{ color: '#00f2fe' }} />
+            <Terminal size={20} style={{ color: 'var(--primary)' }} />
             <span>Silent Background Management Suite — {device.hostname}</span>
             <span className="status-pill status-online" style={{ fontSize: '0.72rem' }}>
               {identityBadge}
@@ -532,11 +840,11 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
         </div>
 
         {/* Tab navigation (OS-Adaptive Titles for Windows, Linux, and macOS) */}
-        <div style={{ padding: '0 1.5rem', background: 'rgba(0, 0, 0, 0.2)' }}>
+        <div style={{ padding: '0 1.5rem', background: 'var(--surface-panel-muted)' }}>
           <div className="tab-list" style={{ marginBottom: 0 }}>
             <button
               className={`tab-btn ${activeTab === 'terminal' ? 'active' : ''}`}
-              onClick={() => setActiveTab('terminal')}
+              onClick={() => selectTab('terminal')}
               id="tab-btn-terminal"
             >
               <Terminal size={16} />
@@ -544,7 +852,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
             </button>
             <button
               className={`tab-btn ${activeTab === 'processes' ? 'active' : ''}`}
-              onClick={() => setActiveTab('processes')}
+              onClick={() => selectTab('processes')}
               id="tab-btn-processes"
             >
               <Cpu size={16} />
@@ -552,7 +860,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
             </button>
             <button
               className={`tab-btn ${activeTab === 'services' ? 'active' : ''}`}
-              onClick={() => setActiveTab('services')}
+              onClick={() => selectTab('services')}
               id="tab-btn-services"
             >
               <Layers size={16} />
@@ -566,7 +874,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
             </button>
             <button
               className={`tab-btn ${activeTab === 'events' ? 'active' : ''}`}
-              onClick={() => setActiveTab('events')}
+              onClick={() => selectTab('events')}
               id="tab-btn-events"
             >
               <FileText size={16} />
@@ -580,7 +888,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
             </button>
             <button
               className={`tab-btn ${activeTab === 'registry' ? 'active' : ''}`}
-              onClick={() => setActiveTab('registry')}
+              onClick={() => selectTab('registry')}
               id="tab-btn-registry"
             >
               <FileCode size={16} />
@@ -594,7 +902,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
             </button>
             <button
               className={`tab-btn ${activeTab === 'files' ? 'active' : ''}`}
-              onClick={() => setActiveTab('files')}
+              onClick={() => selectTab('files')}
               id="tab-btn-files"
             >
               <FolderTree size={16} />
@@ -602,7 +910,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
             </button>
             <button
               className={`tab-btn ${activeTab === 'tasks' ? 'active' : ''}`}
-              onClick={() => setActiveTab('tasks')}
+              onClick={() => selectTab('tasks')}
               id="tab-btn-tasks"
             >
               <Calendar size={16} />
@@ -616,7 +924,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
             </button>
             <button
               className={`tab-btn ${activeTab === 'startup' ? 'active' : ''}`}
-              onClick={() => setActiveTab('startup')}
+              onClick={() => selectTab('startup')}
               id="tab-btn-startup"
             >
               <Rocket size={16} />
@@ -635,7 +943,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                 borderRadius: '8px',
                 background: 'rgba(239, 68, 68, 0.14)',
                 border: '1px solid rgba(239, 68, 68, 0.35)',
-                color: '#f87171',
+                color: 'var(--accent-danger)',
                 fontSize: '0.8rem',
                 display: 'flex',
                 alignItems: 'center',
@@ -680,7 +988,11 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                   <button
                     type="button"
                     className={`btn-glass ${procTreeMode ? 'btn-primary' : ''}`}
-                    onClick={() => setProcTreeMode(!procTreeMode)}
+                    onClick={() => {
+                      setLoadingProcs(true);
+                      setToolError(null);
+                      setProcTreeMode((prev) => !prev);
+                    }}
                     title="Toggle Parent-Child Process Tree View with Command Lines"
                   >
                     <FolderTree size={14} /> {procTreeMode ? 'Tree View Active' : 'Tree View'}
@@ -753,7 +1065,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                                 <span style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>({p.ppid})</span>
                               </td>
                               <td style={{ paddingLeft: `${0.75 + depth * 1.1}rem` }}>
-                                {depth > 0 && <span style={{ color: '#38bdf8', marginRight: '0.3rem' }}>└─</span>}
+                                {depth > 0 && <span style={{ color: 'var(--primary)', marginRight: '0.3rem' }}>└─</span>}
                                 {p.name}
                               </td>
                               <td><span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{p.user}</span></td>
@@ -1089,11 +1401,19 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                   <button
                     type="button"
                     className="btn-glass btn-danger"
-                    onClick={async () => {
-                      if (!confirm(`Recursively delete registry key "${regPath}"?`)) return;
-                      const res = await deleteRegistryKey(device.id, regPath);
-                      if (!res.success) setToolError(res.error || 'Failed deleting key');
-                      else loadRegistry(regPath.replace(/\\[^\\]+$/, ''));
+                    onClick={() => {
+                      const targetKeyPath = regPath;
+                      requestConfirm(
+                        'Delete Registry Key',
+                        `Recursively delete registry key "${targetKeyPath}"?`,
+                        'Delete Key',
+                        async () => {
+                          setToolError(null);
+                          const res = await deleteRegistryKey(device.id, targetKeyPath);
+                          if (!res.success) setToolError(res.error || 'Failed deleting key');
+                          else loadRegistry(targetKeyPath.replace(/\\[^\\]+$/, ''));
+                        }
+                      );
                     }}
                     title="Delete currently selected registry subkey"
                   >
@@ -1328,14 +1648,131 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                 <button
                   className="btn-glass btn-primary"
                   onClick={() => fileUploadInputRef.current?.click()}
-                  disabled={uploadProgress !== null}
+                  disabled={uploadStatus !== null}
                 >
-                  <Upload size={14} /> {uploadProgress !== null ? `Uploading ${uploadProgress}%...` : 'Upload (2 MiB Chunked)'}
+                  <Upload size={14} />{' '}
+                  {uploadStatus !== null
+                    ? `${formatUploadStageLabel(uploadStatus.stage)} (${uploadStatus.percent}%)`
+                    : 'Upload (2 MiB Chunked, up to 2 GiB)'}
                 </button>
               </div>
-              {uploadProgress !== null && (
-                <div style={{ width: '100%', height: '6px', background: 'rgba(255,255,255,0.08)', borderRadius: '4px', overflow: 'hidden' }}>
-                  <div style={{ width: `${uploadProgress}%`, height: '100%', background: 'linear-gradient(90deg, #00f2fe, #4facfe)', transition: 'width 0.15s ease' }} />
+
+              {uploadStatus !== null && (
+                <div
+                  style={{
+                    padding: '0.65rem 0.85rem',
+                    borderRadius: '8px',
+                    background: 'var(--surface-panel-muted)',
+                    border: '1px solid var(--border-color)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.45rem'
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.78rem', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <span>
+                      <strong>{formatUploadStageLabel(uploadStatus.stage)}</strong> — {uploadStatus.percent}% (
+                      {formatBytesCompact(uploadStatus.bytesTransferred)} / {formatBytesCompact(uploadStatus.totalBytes)})
+                      {uploadStatus.speedBps ? ` • ${(uploadStatus.speedBps / (1024 * 1024)).toFixed(2)} MB/s` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-glass btn-danger"
+                      style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                      onClick={() => uploadAbortRef.current?.abort()}
+                    >
+                      Cancel Upload
+                    </button>
+                  </div>
+                  <div style={{ width: '100%', height: '6px', background: 'var(--border-color)', borderRadius: '4px', overflow: 'hidden' }}>
+                    <div
+                      style={{
+                        width: `${Math.min(100, Math.max(2, uploadStatus.percent))}%`,
+                        height: '100%',
+                        background: 'linear-gradient(90deg, var(--primary), var(--secondary))',
+                        transition: 'width 0.15s ease'
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {uploadSummary && uploadStatus === null && (
+                <div
+                  style={{
+                    padding: '0.55rem 0.85rem',
+                    borderRadius: '8px',
+                    background: 'rgba(16, 185, 129, 0.1)',
+                    border: '1px solid rgba(16, 185, 129, 0.35)',
+                    color: 'var(--accent-success)',
+                    fontSize: '0.78rem',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '0.75rem',
+                    flexWrap: 'wrap'
+                  }}
+                >
+                  <span style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <Check size={14} />
+                    <span>
+                      Uploaded <strong>{uploadSummary.fileName}</strong>
+                      {uploadSummary.remotePath ? ` → ${uploadSummary.remotePath}` : ''}
+                      {uploadSummary.sha256Verified && ' • SHA-256 Verified'}
+                      {uploadSummary.sha256 ? ` (${uploadSummary.sha256.slice(0, 12)}…)` : ''}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-glass btn-icon"
+                    style={{ padding: '0.15rem' }}
+                    onClick={() => setUploadSummary(null)}
+                    aria-label="Dismiss upload summary"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              )}
+
+              {downloadStatus && (
+                <div
+                  style={{
+                    padding: '0.65rem 0.85rem',
+                    borderRadius: '8px',
+                    background: 'var(--surface-panel-muted)',
+                    border: '1px solid var(--border-color)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.4rem'
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.78rem', gap: '0.5rem' }}>
+                    <span>
+                      Downloading <strong>{downloadStatus.fileName}</strong> —{' '}
+                      {formatBytesCompact(downloadStatus.bytesReceived)}
+                      {downloadStatus.totalBytes > 0 ? ` / ${formatBytesCompact(downloadStatus.totalBytes)}` : ''}
+                      {downloadStatus.percent !== null ? ` (${downloadStatus.percent}%)` : ''}
+                      {downloadStatus.speedBps ? ` • ${(downloadStatus.speedBps / (1024 * 1024)).toFixed(2)} MB/s` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-glass btn-danger"
+                      style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                      onClick={() => downloadAbortRef.current?.abort()}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  <div style={{ width: '100%', height: '5px', background: 'var(--border-color)', borderRadius: '4px', overflow: 'hidden' }}>
+                    <div
+                      style={{
+                        width: `${downloadStatus.percent !== null ? Math.min(100, Math.max(4, downloadStatus.percent)) : 45}%`,
+                        height: '100%',
+                        background: 'var(--primary)',
+                        transition: 'width 0.15s ease'
+                      }}
+                    />
+                  </div>
                 </div>
               )}
 
@@ -1366,7 +1803,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                     ) : files.map((f, i) => (
                       <tr key={i}>
                         <td style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                          {f.isDirectory ? <Folder size={16} color="#00f2fe" /> : <File size={16} color="#94a3b8" />}
+                          {f.isDirectory ? <Folder size={16} style={{ color: 'var(--primary)' }} /> : <File size={16} style={{ color: 'var(--text-muted)' }} />}
                           <span
                             style={{ cursor: f.isDirectory ? 'pointer' : 'default', fontWeight: f.isDirectory ? 600 : 400 }}
                             onClick={() => f.isDirectory && loadFiles(f.path)}
@@ -1511,10 +1948,18 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                               type="button"
                               className="btn-glass btn-danger"
                               style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                              onClick={async () => {
-                                if (!confirm(`Delete scheduled task "${t.name}"?`)) return;
-                                await deleteDeviceScheduledTask(device.id, t.name);
-                                await loadTasks();
+                              onClick={() => {
+                                requestConfirm(
+                                  'Delete Scheduled Task',
+                                  `Delete scheduled task "${t.name}" on ${device.hostname}?`,
+                                  'Delete Task',
+                                  async () => {
+                                    setToolError(null);
+                                    const res = await deleteDeviceScheduledTask(device.id, t.name);
+                                    if (!res.success) setToolError(res.error || `Failed to delete task ${t.name}.`);
+                                    await loadTasks();
+                                  }
+                                );
                               }}
                             >
                               <Trash2 size={11} /> Delete
@@ -1607,11 +2052,18 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                             type="button"
                             className="btn-glass btn-danger"
                             style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                            onClick={async () => {
-                              if (!confirm(`Remove startup entry "${it.name}"?`)) return;
-                              const res = await removeDeviceStartupItem(device.id, { name: it.name, registryPath: it.registryPath });
-                              if (!res.success) setToolError(res.error || 'Failed to remove startup item');
-                              else await loadStartupItems();
+                            onClick={() => {
+                              requestConfirm(
+                                'Remove Startup Entry',
+                                `Remove startup entry "${it.name}" from ${device.hostname}?`,
+                                'Remove',
+                                async () => {
+                                  setToolError(null);
+                                  const res = await removeDeviceStartupItem(device.id, { name: it.name, registryPath: it.registryPath });
+                                  if (!res.success) setToolError(res.error || 'Failed to remove startup item');
+                                  else await loadStartupItems();
+                                }
+                              );
                             }}
                           >
                             <Trash2 size={11} /> Remove
@@ -1631,7 +2083,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
               <div className="glass-modal" style={{ maxWidth: '560px', padding: '1.4rem' }} onClick={(e) => e.stopPropagation()}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.85rem' }}>
                   <h4 style={{ margin: 0, fontSize: '1rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-                    <Shield size={16} color="#00f2fe" /> File Permissions — {permModalPath}
+                    <Shield size={16} style={{ color: 'var(--primary)' }} /> File Permissions — {permModalPath}
                   </h4>
                   <button type="button" className="btn-glass btn-icon" onClick={() => setPermModalPath(null)}><X size={15} /></button>
                 </div>
@@ -1641,8 +2093,8 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
                     <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>Owner: <strong>{permData.owner}</strong></div>
                     <div style={{ maxHeight: '180px', overflowY: 'auto', fontSize: '0.75rem', border: '1px solid var(--border-color)', borderRadius: '6px', padding: '0.5rem' }}>
-                      {(permData.entries || []).map((en: any, i: number) => (
-                        <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '0.2rem 0', borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                      {(permData.entries || []).map((en: FilePermissionEntry, i: number) => (
+                        <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '0.2rem 0', borderBottom: '1px solid var(--border-color)' }}>
                           <span>{en.identity}</span>
                           <code>{en.rights} ({en.access})</code>
                         </div>
@@ -1661,13 +2113,28 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                         disabled={savingPerms}
                         onClick={async () => {
                           setSavingPerms(true);
-                          await updateFilePermissions(device.id, { path: permModalPath, mode: 'grant', identity: permWinIdentity, rights: permWinRights });
-                          setSavingPerms(false);
-                          await handleOpenPermissions(permModalPath);
-                          await loadFiles(currentPath);
+                          setToolError(null);
+                          try {
+                            const res = await updateFilePermissions(device.id, {
+                              path: permModalPath,
+                              mode: 'grant',
+                              identity: permWinIdentity,
+                              rights: permWinRights
+                            });
+                            if (!res.success) {
+                              setToolError(res.error || 'Failed to grant Windows ACL permissions.');
+                              return;
+                            }
+                            await handleOpenPermissions(permModalPath);
+                            await loadFiles(currentPath);
+                          } catch (err: unknown) {
+                            setToolError(getErrMsg(err, 'Failed to grant Windows ACL permissions.'));
+                          } finally {
+                            setSavingPerms(false);
+                          }
                         }}
                       >
-                        Grant ACL
+                        {savingPerms ? 'Saving...' : 'Grant ACL'}
                       </button>
                     </div>
                   </div>
@@ -1685,13 +2152,27 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                         disabled={savingPerms}
                         onClick={async () => {
                           setSavingPerms(true);
-                          await updateFilePermissions(device.id, { path: permModalPath, modeOctal: permOctal, owner: permOwner });
-                          setSavingPerms(false);
-                          await handleOpenPermissions(permModalPath);
-                          await loadFiles(currentPath);
+                          setToolError(null);
+                          try {
+                            const res = await updateFilePermissions(device.id, {
+                              path: permModalPath,
+                              modeOctal: permOctal,
+                              owner: permOwner
+                            });
+                            if (!res.success) {
+                              setToolError(res.error || 'Failed to update file permissions.');
+                              return;
+                            }
+                            await handleOpenPermissions(permModalPath);
+                            await loadFiles(currentPath);
+                          } catch (err: unknown) {
+                            setToolError(getErrMsg(err, 'Failed to update file permissions.'));
+                          } finally {
+                            setSavingPerms(false);
+                          }
                         }}
                       >
-                        Apply chmod/chown
+                        {savingPerms ? 'Applying...' : 'Apply chmod/chown'}
                       </button>
                     </div>
                   </div>
@@ -1825,6 +2306,29 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
           )}
         </div>
       </div>
+
+      <ConfirmActionModal
+        isOpen={Boolean(confirmState)}
+        onClose={() => !confirmLoading && setConfirmState(null)}
+        onConfirm={async () => {
+          if (!confirmState) return;
+          setConfirmLoading(true);
+          try {
+            await confirmState.action();
+            setConfirmState(null);
+          } catch (err: unknown) {
+            setToolError(getErrMsg(err, 'Action failed.'));
+            setConfirmState(null);
+          } finally {
+            setConfirmLoading(false);
+          }
+        }}
+        title={confirmState?.title || 'Confirm Action'}
+        description={confirmState?.description || ''}
+        confirmLabel={confirmState?.confirmLabel || 'Confirm'}
+        variant="danger"
+        loading={confirmLoading}
+      />
     </div>
   );
 };

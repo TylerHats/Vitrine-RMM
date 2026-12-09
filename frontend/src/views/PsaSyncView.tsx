@@ -44,6 +44,7 @@ import {
   AuthUser
 } from '../types/index.js';
 import { canMutateFleet, isSuperAdmin as checkIsSuperAdmin } from '../utils/permissions.js';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import { ItflowSetupWizardModal } from '../components/ItflowSetupWizardModal.js';
 
 interface PsaTicket {
@@ -72,14 +73,17 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
   const isSuperAdmin = Boolean(currentUser && checkIsSuperAdmin(currentUser));
   const [activeTab, setActiveTab] = useState<'tickets' | 'itflow' | 'connectors'>('tickets');
   const [tickets, setTickets] = useState<PsaTicket[]>([]);
-  const [tenants, setTenants] = useState<Tenant[]>(propTenants || []);
-  const [devices, setDevices] = useState<Device[]>(propDevices || []);
+  const [fetchedTenants, setFetchedTenants] = useState<Tenant[]>([]);
+  const [fetchedDevices, setFetchedDevices] = useState<Device[]>([]);
+  const tenants = propTenants ?? fetchedTenants;
+  const devices = propDevices ?? fetchedDevices;
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newDescription, setNewDescription] = useState('');
   const [newClient, setNewClient] = useState('');
   const [newDeviceId, setNewDeviceId] = useState('');
   const [newPriority, setNewPriority] = useState('High');
+  const effectiveNewClient = newClient || tenants[0]?.name || '';
 
   // Edit Ticket & Notes modal state
   const [editingTicket, setEditingTicket] = useState<PsaTicket | null>(null);
@@ -93,12 +97,23 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
   const [noteMinutes, setNoteMinutes] = useState(0);
   const [savingTicket, setSavingTicket] = useState(false);
 
+  type ItflowStatusData = Awaited<ReturnType<typeof fetchItflowStatus>>;
+  type ItflowMappingRow = ItflowStatusData['mappings'][number];
+
   // ITFlow guided setup & live client mapping state
   const [showItflowWizard, setShowItflowWizard] = useState(false);
-  const [itflowStatus, setItflowStatus] = useState<any>(null);
+  const [itflowStatus, setItflowStatus] = useState<ItflowStatusData | null>(null);
   const [itflowClients, setItflowClients] = useState<ItflowClientRecord[]>([]);
   const [syncingAssets, setSyncingAssets] = useState(false);
   const [pullingTickets, setPullingTickets] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    variant: 'danger' | 'warning';
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [remapModal, setRemapModal] = useState<{
     tenantId: string;
     tenantName: string;
@@ -167,25 +182,33 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
       loadIntegrations();
       loadItflowState();
     }
-    if (!propTenants) {
-      fetchTenants()
-        .then((t) => {
-          setTenants(t);
-          if (t[0]) setNewClient((prev) => prev || t[0].name);
-        })
-        .catch(() => {});
-    } else {
-      setTenants(propTenants);
-      if (propTenants[0]) setNewClient((prev) => prev || propTenants[0].name);
-    }
-    if (!propDevices) {
-      fetchDevices()
-        .then(setDevices)
-        .catch(() => {});
-    } else {
-      setDevices(propDevices);
-    }
-  }, [loadTickets, loadIntegrations, isSuperAdmin, propTenants, propDevices]);
+  }, [loadTickets, loadIntegrations, loadItflowState, isSuperAdmin]);
+
+  useEffect(() => {
+    if (propTenants) return;
+    let active = true;
+    fetchTenants()
+      .then((t) => {
+        if (active) setFetchedTenants(t);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [propTenants]);
+
+  useEffect(() => {
+    if (propDevices) return;
+    let active = true;
+    fetchDevices()
+      .then((d) => {
+        if (active) setFetchedDevices(d);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [propDevices]);
 
   const resolveDeviceLabel = (deviceId?: string) => {
     if (!deviceId) return 'System Fleet';
@@ -199,7 +222,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
     await createPsaTicket({
       title: newTitle.trim(),
       description: newDescription.trim() || undefined,
-      client_name: newClient.trim() || 'General MSP Service Desk',
+      client_name: effectiveNewClient.trim() || 'General MSP Service Desk',
       device_id: newDeviceId.trim() || undefined,
       priority: newPriority
     });
@@ -306,7 +329,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
   };
 
   const handleSelectTenantMappingChange = async (
-    m: any,
+    m: ItflowMappingRow,
     nextAction: 'link' | 'create_new' | 'disable',
     nextClientId: number | null
   ) => {
@@ -420,68 +443,92 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
     }
   };
 
-  const handleDeleteTimeEntry = async (entryId: string) => {
+  const handleDeleteTimeEntry = (entryId: string) => {
     if (!selectedTicketForTime) return;
-    if (!confirm('Delete this logged time entry?')) return;
-    try {
-      const res: any = await deleteTicketTimeEntry(entryId);
-      if (res?.success === false) {
-        setConnectorNotice(`⚠ Failed to delete time entry: ${res.error || 'Request rejected'}`);
-        return;
+    setPendingConfirm({
+      title: 'Delete Logged Time Entry',
+      description: 'Delete this logged time entry? Billing totals will be recalculated accordingly.',
+      confirmLabel: 'Delete Entry',
+      variant: 'danger',
+      onConfirm: async () => {
+        try {
+          const res = (await deleteTicketTimeEntry(entryId)) as { success?: boolean; error?: string };
+          if (res?.success === false) {
+            setConnectorNotice(`⚠ Failed to delete time entry: ${res.error || 'Request rejected'}`);
+            return;
+          }
+          setTimeEntries((prev) => prev.filter((item) => item.id !== entryId));
+        } catch (err: unknown) {
+          setConnectorNotice(`⚠ Failed to delete time entry: ${err instanceof Error ? err.message : 'Network error'}`);
+        }
       }
-      setTimeEntries((prev) => prev.filter((item) => item.id !== entryId));
-    } catch (err: any) {
-      setConnectorNotice(`⚠ Failed to delete time entry: ${err?.message || 'Network error'}`);
-    }
+    });
   };
 
   const handleCreateConnector = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!connName.trim() || !connBaseUrl.trim()) return;
-    const res = await createPsaIntegration({
-      name: connName.trim(),
-      provider: connProvider,
-      base_url: connBaseUrl.trim(),
-      api_key: connApiKey.trim() || undefined,
-      client_id: connClientId.trim() || undefined,
-      enabled: true,
-      auto_sync_tickets: true,
-      auto_close_on_resolve: connAutoClose
-    });
-    if (res.success) {
-      loadIntegrations();
-      setShowAddConnector(false);
-      setConnName('');
-      setConnBaseUrl('');
-      setConnApiKey('');
-      setConnClientId('');
-      setConnectorNotice(`PSA connector "${connName.trim()}" saved securely.`);
+    try {
+      const res = await createPsaIntegration({
+        name: connName.trim(),
+        provider: connProvider,
+        base_url: connBaseUrl.trim(),
+        api_key: connApiKey.trim() || undefined,
+        client_id: connClientId.trim() || undefined,
+        enabled: true,
+        auto_sync_tickets: true,
+        auto_close_on_resolve: connAutoClose
+      });
+      if (res.success !== false) {
+        loadIntegrations();
+        setShowAddConnector(false);
+        setConnName('');
+        setConnBaseUrl('');
+        setConnApiKey('');
+        setConnClientId('');
+        setConnectorNotice(`PSA connector "${connName.trim()}" saved securely.`);
+      } else {
+        setConnectorNotice(`⚠ Failed to save PSA connector: ${'error' in res && typeof res.error === 'string' ? res.error : 'Request rejected'}`);
+      }
+    } catch (err: unknown) {
+      setConnectorNotice(`⚠ Failed to save PSA connector: ${err instanceof Error ? err.message : 'Network error'}`);
     }
   };
 
   const handleTestConnector = async (id: string) => {
-    const res = await testPsaIntegration(id);
-    setConnectorNotice(
-      res.success
-        ? `✓ Connector verified (${res.status || 200}): ${res.message || 'Endpoint reachable'}`
-        : `⚠ Connector test failed: ${res.error || res.message || 'Unreachable'}`
-    );
-    loadIntegrations();
+    try {
+      const res = await testPsaIntegration(id);
+      setConnectorNotice(
+        res.success
+          ? `✓ Connector verified (${res.status || 200}): ${res.message || 'Endpoint reachable'}`
+          : `⚠ Connector test failed: ${res.error || res.message || 'Unreachable'}`
+      );
+      loadIntegrations();
+    } catch (err: unknown) {
+      setConnectorNotice(`⚠ Connector test failed: ${err instanceof Error ? err.message : 'Unreachable'}`);
+    }
   };
 
-  const handleDeleteConnector = async (id: string) => {
-    if (!confirm('Delete this PSA connector integration?')) return;
-    try {
-      const res: any = await deletePsaIntegration(id);
-      if (res?.success === false) {
-        setConnectorNotice(`⚠ Failed to delete PSA connector: ${res.error || 'Request rejected'}`);
-        return;
+  const handleDeleteConnector = (id: string) => {
+    setPendingConfirm({
+      title: 'Delete PSA Connector',
+      description: 'Delete this PSA connector integration? Automated ticket sync and alert dispatch via this connector will stop.',
+      confirmLabel: 'Delete Connector',
+      variant: 'danger',
+      onConfirm: async () => {
+        try {
+          const res = (await deletePsaIntegration(id)) as { success?: boolean; error?: string };
+          if (res?.success === false) {
+            setConnectorNotice(`⚠ Failed to delete PSA connector: ${res.error || 'Request rejected'}`);
+            return;
+          }
+          setConnectorNotice('PSA connector deleted.');
+          loadIntegrations();
+        } catch (err: unknown) {
+          setConnectorNotice(`⚠ Failed to delete PSA connector: ${err instanceof Error ? err.message : 'Network error'}`);
+        }
       }
-      setConnectorNotice('PSA connector deleted.');
-      loadIntegrations();
-    } catch (err: any) {
-      setConnectorNotice(`⚠ Failed to delete PSA connector: ${err?.message || 'Network error'}`);
-    }
+    });
   };
 
   return (
@@ -509,7 +556,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
               className={`btn-glass ${activeTab === 'itflow' ? 'btn-primary' : ''}`}
               onClick={() => setActiveTab('itflow')}
             >
-              <Sparkles size={14} /> ITFlow Sync ({itflowStatus?.mappings?.filter((m: any) => m.sync_enabled).length || 0})
+              <Sparkles size={14} /> ITFlow Sync ({itflowStatus?.mappings?.filter((m) => m.sync_enabled).length || 0})
             </button>
           )}
           {isSuperAdmin && (
@@ -560,7 +607,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
 
         <div className="glass-card">
           <div className="metric-title">RESOLVED TICKETS</div>
-          <div className="metric-value" style={{ color: '#34d399' }}>
+          <div className="metric-value" style={{ color: 'var(--accent-success)' }}>
             {tickets.filter((t) => t.status === 'Resolved').length}
           </div>
           <div className="metric-subtext">Closed manually or via condition auto-resolution</div>
@@ -568,7 +615,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
 
         <div className="glass-card">
           <div className="metric-title">OPEN TICKETS</div>
-          <div className="metric-value" style={{ color: '#38bdf8' }}>
+          <div className="metric-value" style={{ color: 'var(--primary)' }}>
             {tickets.filter((t) => t.status !== 'Resolved').length}
           </div>
           <div className="metric-subtext">Awaiting technician triage or completion</div>
@@ -584,7 +631,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
               padding: '0.75rem 1.15rem',
               fontSize: '0.82rem',
               background: isConnErr ? 'rgba(239, 68, 68, 0.12)' : 'rgba(14, 165, 233, 0.1)',
-              color: isConnErr ? '#ef4444' : '#0284c7',
+              color: isConnErr ? 'var(--accent-danger)' : 'var(--primary)',
               borderColor: isConnErr ? 'rgba(239, 68, 68, 0.35)' : 'rgba(14, 165, 233, 0.35)'
             }}
           >
@@ -614,7 +661,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                     <td>
                       <strong>{t.ticket_number}</strong>
                       {t.external_provider === 'itflow' && t.external_ticket_id && (
-                        <div style={{ fontSize: '0.67rem', color: '#38bdf8', marginTop: '0.15rem' }}>
+                        <div style={{ fontSize: '0.67rem', color: 'var(--primary)', marginTop: '0.15rem' }}>
                           ITFlow #{t.external_ticket_id}
                         </div>
                       )}
@@ -742,11 +789,11 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                   </tr>
                 </thead>
                 <tbody>
-                  {(itflowStatus?.mappings || []).map((m: any) => (
+                  {(itflowStatus?.mappings || []).map((m) => (
                     <tr key={m.tenant_id}>
                       <td><strong>{m.tenant_name}</strong></td>
                       <td style={{ fontSize: '0.8rem' }}>
-                        {m.device_count} devices / <span style={{ color: '#34d399' }}>{m.synced_asset_count} synced</span>
+                        {m.device_count} devices / <span style={{ color: 'var(--accent-success)' }}>{m.synced_asset_count} synced</span>
                       </td>
                       <td>
                         <select
@@ -837,7 +884,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                     </td>
                     <td><code>{c.base_url}</code></td>
                     <td>
-                      <span style={{ color: c.has_api_key || Boolean(c.api_key) ? '#34d399' : '#94a3b8', fontSize: '0.78rem' }}>
+                      <span style={{ color: c.has_api_key || Boolean(c.api_key) ? 'var(--accent-success)' : 'var(--text-dim)', fontSize: '0.78rem' }}>
                         {c.has_api_key || Boolean(c.api_key) ? 'Credentials Stored' : 'No Authentication'}
                       </span>
                     </td>
@@ -859,7 +906,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                             onClick={() => handleDeleteConnector(c.id)}
                             title="Delete PSA Connector"
                           >
-                            <Trash2 size={13} color="#ef4444" />
+                            <Trash2 size={13} color="var(--accent-danger)" />
                           </button>
                         </div>
                       ) : (
@@ -922,7 +969,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                   Client Tenant
                 </label>
                 {tenants.length > 0 ? (
-                  <select className="glass-select" value={newClient} onChange={(e) => setNewClient(e.target.value)}>
+                  <select className="glass-select" value={effectiveNewClient} onChange={(e) => setNewClient(e.target.value)}>
                     {tenants.map((ten) => (
                       <option key={ten.id} value={ten.name}>
                         {ten.name}
@@ -934,7 +981,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                     type="text"
                     className="glass-input"
                     placeholder="Client Organization Name"
-                    value={newClient}
+                    value={effectiveNewClient}
                     onChange={(e) => setNewClient(e.target.value)}
                   />
                 )}
@@ -1017,7 +1064,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                   <label style={{ fontSize: '0.78rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
                     PSA Platform
                   </label>
-                  <select className="glass-select" value={connProvider} onChange={(e) => setConnProvider(e.target.value as any)}>
+                  <select className="glass-select" value={connProvider} onChange={(e) => setConnProvider(e.target.value as PsaIntegration['provider'])}>
                     <option value="halopsa">HaloPSA</option>
                     <option value="connectwise">ConnectWise Manage</option>
                     <option value="autotask">Datto Autotask PSA</option>
@@ -1159,15 +1206,15 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                       alignItems: 'center',
                       padding: '0.6rem 0.85rem',
                       borderRadius: '8px',
-                      background: 'rgba(255, 255, 255, 0.03)',
+                      background: 'var(--surface-panel-muted)',
                       border: '1px solid var(--glass-border)',
                       fontSize: '0.78rem'
                     }}
                   >
                     <div>
                       <div>
-                        <strong>{te.technician}</strong> • <span style={{ color: '#38bdf8' }}>{te.minutes_spent ?? te.minutes}m</span>{' '}
-                        <span style={{ color: te.billable ? '#34d399' : '#94a3b8' }}>
+                        <strong>{te.technician}</strong> • <span style={{ color: 'var(--primary)' }}>{te.minutes_spent ?? te.minutes}m</span>{' '}
+                        <span style={{ color: te.billable ? 'var(--accent-success)' : 'var(--text-dim)' }}>
                           ({te.billable ? 'Billable' : 'Non-Billable'})
                         </span>
                       </div>
@@ -1175,7 +1222,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                     </div>
                     {canMutate && (
                       <button className="btn-glass btn-icon" onClick={() => handleDeleteTimeEntry(te.id)}>
-                        <Trash2 size={12} color="#ef4444" />
+                        <Trash2 size={12} color="var(--accent-danger)" />
                       </button>
                     )}
                   </div>
@@ -1196,7 +1243,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                   {editingTicket.ticket_number} — Edit Ticket &amp; Notes
                 </h3>
                 {editingTicket.external_provider === 'itflow' && editingTicket.external_ticket_id && (
-                  <span style={{ fontSize: '0.74rem', color: '#38bdf8' }}>
+                  <span style={{ fontSize: '0.74rem', color: 'var(--primary)' }}>
                     Linked to ITFlow Ticket #{editingTicket.external_ticket_id}
                   </span>
                 )}
@@ -1269,7 +1316,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                       style={{
                         padding: '0.6rem 0.8rem',
                         borderRadius: '8px',
-                        background: 'rgba(255,255,255,0.03)',
+                        background: 'var(--surface-panel-muted)',
                         border: '1px solid var(--glass-border)',
                         fontSize: '0.78rem'
                       }}
@@ -1279,10 +1326,10 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                           <strong>{n.author}</strong> •{' '}
                           <span className="status-pill status-online" style={{ fontSize: '0.64rem' }}>{n.note_type}</span>
                           {n.time_worked_sec > 0 && (
-                            <span style={{ color: '#38bdf8', marginLeft: '0.4rem' }}>{Math.round(n.time_worked_sec / 60)}m</span>
+                            <span style={{ color: 'var(--primary)', marginLeft: '0.4rem' }}>{Math.round(n.time_worked_sec / 60)}m</span>
                           )}
                         </span>
-                        <span style={{ fontSize: '0.68rem', color: n.synced_external ? '#34d399' : 'var(--text-dim)' }}>
+                        <span style={{ fontSize: '0.68rem', color: n.synced_external ? 'var(--accent-success)' : 'var(--text-dim)' }}>
                           {n.synced_external ? 'Synced to ITFlow' : 'Local Only'}
                         </span>
                       </div>
@@ -1341,7 +1388,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
           <div className="glass-modal" style={{ maxWidth: '540px', padding: '1.5rem' }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.85rem' }}>
               <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                <AlertTriangle size={17} color="#fbbf24" />
+                <AlertTriangle size={17} color="var(--accent-warning)" />
                 <span>Confirm ITFlow Client Change — {remapModal.tenantName}</span>
               </h3>
               <button className="btn-glass btn-icon" onClick={() => setRemapModal(null)}>
@@ -1453,6 +1500,28 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
           loadItflowState();
           loadTickets();
         }}
+      />
+
+      <ConfirmActionModal
+        isOpen={Boolean(pendingConfirm)}
+        onClose={() => {
+          if (!confirmBusy) setPendingConfirm(null);
+        }}
+        onConfirm={async () => {
+          if (!pendingConfirm || confirmBusy) return;
+          setConfirmBusy(true);
+          try {
+            await pendingConfirm.onConfirm();
+          } finally {
+            setConfirmBusy(false);
+            setPendingConfirm(null);
+          }
+        }}
+        title={pendingConfirm?.title || ''}
+        description={pendingConfirm?.description || ''}
+        confirmLabel={pendingConfirm?.confirmLabel || 'Confirm'}
+        variant={pendingConfirm?.variant || 'danger'}
+        loading={confirmBusy}
       />
     </div>
   );

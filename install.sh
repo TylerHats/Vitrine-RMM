@@ -6,10 +6,50 @@ set -euo pipefail
 PROJ_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$PROJ_ROOT"
 
+NON_INTERACTIVE=0
+FORCE_SYSTEMD=-1
+
+usage() {
+    cat <<'EOF'
+Vitrine RMM Installation & Upgrade Script
+
+Usage:
+  ./install.sh [OPTIONS]
+
+Options:
+  --systemd              Configure, enable, and start vitrine-rmm.service automatically
+  --no-systemd           Skip systemd service configuration
+  --non-interactive      Run without interactive prompts (restarts systemd if already configured)
+  -h, --help             Show this help message
+
+Environment Overrides:
+  PORT=<port>                  TCP listen port (default: preserve existing/.env or scan 8080..8090)
+  VITRINE_SERVICE_USER=<user>  Dedicated locked system user for systemd (default: vitrine)
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --systemd) FORCE_SYSTEMD=1 ;;
+        --no-systemd) FORCE_SYSTEMD=0 ;;
+        --non-interactive) NON_INTERACTIVE=1 ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
 TMP_UNIT=""
 cleanup_tmp_unit() {
     if [ -n "${TMP_UNIT:-}" ] && [ -f "$TMP_UNIT" ]; then
-        rm -f "$TMP_UNIT" || true
+        rm -f -- "$TMP_UNIT" || true
     fi
 }
 trap cleanup_tmp_unit EXIT
@@ -17,24 +57,43 @@ trap cleanup_tmp_unit EXIT
 run_priv() {
     if [ "$(id -u)" -eq 0 ]; then
         "$@"
-    else
+    elif command -v sudo &> /dev/null; then
         sudo "$@"
+    else
+        echo "Error: root privileges or 'sudo' are required to execute: $*" >&2
+        exit 1
     fi
 }
 
-# 1. Check Node.js version (Node.js 20+ required for Fastify 5 & better-sqlite3) and npm
+APT_UPDATED=0
+run_apt_update_once() {
+    if [ "$APT_UPDATED" -eq 0 ]; then
+        run_priv env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        APT_UPDATED=1
+    fi
+}
+
+apt_install_pkgs() {
+    run_apt_update_once
+    run_priv env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
+}
+
+# 1. Check Node.js version (>=20.19.0 required by Vite 7 / Fastify 5 / better-sqlite3; 22 LTS recommended) and npm
 if ! command -v node &> /dev/null; then
-    echo "Error: node is not installed. Please install Node.js 20 LTS or higher."
+    echo "Error: node is not installed. Please install Node.js 20.19+ (22 LTS recommended)." >&2
     exit 1
 fi
 if ! command -v npm &> /dev/null; then
-    echo "Error: npm is not installed. Please install npm alongside Node.js 20 LTS or higher."
+    echo "Error: npm is not installed. Please install npm alongside Node.js 20.19+ (22 LTS recommended)." >&2
     exit 1
 fi
 
-NODE_VER="$(node -v | sed 's/^v//' | cut -d'.' -f1)"
-if ! [[ "$NODE_VER" =~ ^[0-9]+$ ]] || [ "$NODE_VER" -lt 20 ]; then
-    echo "Error: Node.js version must be 20+ (20/22 LTS recommended). Detected: $(node -v)"
+NODE_RAW_VER="$(node -v | sed 's/^v//')"
+NODE_MAJOR="$(printf '%s' "$NODE_RAW_VER" | cut -d'.' -f1)"
+NODE_MINOR="$(printf '%s' "$NODE_RAW_VER" | cut -d'.' -f2)"
+if ! [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || ! [[ "$NODE_MINOR" =~ ^[0-9]+$ ]] || \
+   [ "$NODE_MAJOR" -lt 20 ] || { [ "$NODE_MAJOR" -eq 20 ] && [ "$NODE_MINOR" -lt 19 ]; }; then
+    echo "Error: Node.js version must be >= 20.19.0 (Node 22 LTS recommended). Detected: $(node -v)" >&2
     exit 1
 fi
 
@@ -43,13 +102,105 @@ CURR_GROUP="$(id -gn "$CURR_USER" 2>/dev/null || id -gn)"
 
 run_as_owner() {
     if [ "$(id -u)" -eq 0 ] && [ "$CURR_USER" != "root" ]; then
-        sudo -u "$CURR_USER" -H env "PATH=$PATH" "$@"
+        if command -v sudo &> /dev/null; then
+            sudo -u "$CURR_USER" -H env "PATH=$PATH" "$@"
+        else
+            su -s /bin/sh "$CURR_USER" -c 'PATH="$1"; export PATH; shift; exec "$@"' _ "$PATH" "$@"
+        fi
     else
         "$@"
     fi
 }
 
-APP_VERSION="$(node -p "try { require('./package.json').version || require('./backend/package.json').version } catch { '3.1.0' }" 2>/dev/null || echo "3.1.0")"
+can_traverse_parent() {
+    local dir="$1"
+    while [ -n "$dir" ] && [ "$dir" != "/" ]; do
+        if [ -e "$dir" ]; then
+            [ -x "$dir" ] && return 0 || return 1
+        fi
+        dir="$(dirname -- "$dir")"
+    done
+    return 0
+}
+
+is_nearest_ancestor_writable() {
+    local dir="$1"
+    while [ -n "$dir" ] && [ "$dir" != "/" ]; do
+        if [ -e "$dir" ]; then
+            [ -w "$dir" ] && [ -x "$dir" ] && return 0 || return 1
+        fi
+        dir="$(dirname -- "$dir")"
+    done
+    [ -w "/" ] && [ -x "/" ]
+}
+
+path_check_priv() {
+    local op="$1"
+    local p="$2"
+    if test "$op" "$p" 2>/dev/null; then
+        return 0
+    fi
+    if can_traverse_parent "$(dirname -- "$p")"; then
+        return 1
+    fi
+    run_priv test "$op" "$p" 2>/dev/null
+}
+
+path_needs_priv() {
+    local p="$1"
+    if path_check_priv -e "$p"; then
+        [ ! -w "$p" ] || [ ! -x "$p" ] || [ ! -O "$p" ]
+    else
+        ! is_nearest_ancestor_writable "$(dirname -- "$p")"
+    fi
+}
+
+stat_owner_group() {
+    local p="$1"
+    path_check_priv -d "$p" || return 0
+    if can_traverse_parent "$(dirname -- "$p")"; then
+        stat -c '%U:%G' "$p" 2>/dev/null || true
+    else
+        run_priv stat -c '%U:%G' "$p" 2>/dev/null || true
+    fi
+}
+
+ENV_FILE_PATH="$PROJ_ROOT/.env"
+read_env_key() {
+    local key="$1"
+    local env_file="$ENV_FILE_PATH"
+    path_check_priv -f "$env_file" || return 0
+    local sed_expr="s/^[[:space:]]*${key}=[[:space:]]*[\"']\\{0,1\\}\\([^\"'#]*\\)[\"']\\{0,1\\}[[:space:]]*\$/\\1/p"
+    if [ -r "$env_file" ]; then
+        sed -n "$sed_expr" "$env_file" | tail -n 1 | sed 's/[[:space:]]*$//'
+    else
+        run_priv sed -n "$sed_expr" "$env_file" | tail -n 1 | sed 's/[[:space:]]*$//'
+    fi
+}
+
+ensure_data_subdirs() {
+    local target_data="$1"
+    local priv_prefix="${2:-}"
+    local dirs=(
+        "$target_data"
+        "$target_data/backups"
+        "$target_data/packages"
+        "$target_data/signed-agents"
+        "$target_data/signing-staging"
+        "$target_data/recordings"
+        "$target_data/macos-cache"
+        "$target_data/tmp"
+    )
+    if [ -n "$priv_prefix" ]; then
+        "$priv_prefix" mkdir -p "${dirs[@]}"
+        "$priv_prefix" chmod 700 "${dirs[@]}"
+    else
+        mkdir -p "${dirs[@]}"
+        chmod 700 "${dirs[@]}"
+    fi
+}
+
+APP_VERSION="$(node -p "try { require('./package.json').version || require('./backend/package.json').version } catch { '3.2.0' }" 2>/dev/null || echo "3.2.0")"
 
 LOCAL_MS2_FOUND=0
 LOCAL_MS2_DIR=""
@@ -135,9 +286,9 @@ echo "             Vitrine RMM Installation Script              "
 echo "=========================================================="
 echo "Modern, Glassmorphic Self-Hosted RMM (v${APP_VERSION})"
 if [ "$LOCAL_MS2_FOUND" -eq 1 ]; then
-    echo "Powered by MeshCentral 2 Remote Engine (Co-Existence Safe)"
+    echo "Powered by Native WSS & Optional MeshCentral 2 Bridge (Co-Existence Safe)"
 else
-    echo "Powered by MeshCentral 2 Remote Engine"
+    echo "Native WSS Fleet Orchestration Engine (Zero MeshCentral Required)"
 fi
 echo "=========================================================="
 echo "--> Node.js $(node -v) and npm $(npm -v) detected."
@@ -192,20 +343,31 @@ is_port_owned_by_vitrine() {
 }
 
 EXISTING_VITRINE_PORT=""
-if [ -f /etc/systemd/system/vitrine-rmm.service ]; then
+ENV_PORT="$(read_env_key "PORT" || true)"
+if [ -n "$ENV_PORT" ] && validate_port_int "$ENV_PORT"; then
+    EXISTING_VITRINE_PORT="$ENV_PORT"
+elif [ -f /etc/systemd/system/vitrine-rmm.service ]; then
     EXISTING_VITRINE_PORT="$(sed -n 's/^Environment="PORT=\([0-9][0-9]*\)"/\1/p' /etc/systemd/system/vitrine-rmm.service | head -n 1 || true)"
-fi
-if [ -z "$EXISTING_VITRINE_PORT" ] && [ -f "$PROJ_ROOT/.env" ]; then
-    EXISTING_VITRINE_PORT="$(sed -n 's/^[[:space:]]*PORT=[[:space:]]*"\{0,1\}\([0-9][0-9]*\)"\{0,1\}[[:space:]]*$/\1/p' "$PROJ_ROOT/.env" | head -n 1 || true)"
 fi
 if [ -n "$EXISTING_VITRINE_PORT" ] && ! validate_port_int "$EXISTING_VITRINE_PORT"; then
     EXISTING_VITRINE_PORT=""
 fi
 
+ENV_DATA_DIR="$(read_env_key "DATA_DIR" || true)"
+ENV_BRAND_DIR="$(read_env_key "BRANDING_DIR" || true)"
+if [ -z "$ENV_DATA_DIR" ] && [ -f /etc/systemd/system/vitrine-rmm.service ]; then
+    ENV_DATA_DIR="$(sed -n 's/^Environment="DATA_DIR=\(.*\)"/\1/p' /etc/systemd/system/vitrine-rmm.service | head -n 1 || true)"
+fi
+if [ -z "$ENV_BRAND_DIR" ] && [ -f /etc/systemd/system/vitrine-rmm.service ]; then
+    ENV_BRAND_DIR="$(sed -n 's/^Environment="BRANDING_DIR=\(.*\)"/\1/p' /etc/systemd/system/vitrine-rmm.service | head -n 1 || true)"
+fi
+DATA_PATH="${DATA_DIR:-${ENV_DATA_DIR:-$PROJ_ROOT/data}}"
+BRAND_PATH="${BRANDING_DIR:-${ENV_BRAND_DIR:-$PROJ_ROOT/branding}}"
+
 DEFAULT_PORT=""
 if [ -n "${PORT:-}" ]; then
     if ! validate_port_int "$PORT"; then
-        echo "Error: Invalid PORT='${PORT}'. PORT must be an integer between 1 and 65535."
+        echo "Error: Invalid PORT='${PORT}'. PORT must be an integer between 1 and 65535." >&2
         exit 1
     fi
     DEFAULT_PORT="$PORT"
@@ -245,7 +407,7 @@ if [ -z "$DEFAULT_PORT" ]; then
 fi
 
 if [ -z "$DEFAULT_PORT" ]; then
-    echo "Error: All candidate ports 8080..8090 are currently in use. Set PORT=<free_port> and re-run install.sh."
+    echo "Error: All candidate ports 8080..8090 are currently in use. Set PORT=<free_port> and re-run install.sh." >&2
     exit 1
 fi
 
@@ -259,14 +421,25 @@ install_pkg_deps() {
     fi
 }
 
+# 4. System Prerequisites & Native Compiler Toolchains
+if ! command -v python3 &> /dev/null || ! command -v make &> /dev/null || ! command -v g++ &> /dev/null; then
+    if command -v apt-get &> /dev/null; then
+        echo "--> Installing core native build tools (python3, make, g++)..."
+        apt_install_pkgs python3 make g++
+    else
+        echo "Error: Missing required build prerequisites (python3, make, g++)." >&2
+        echo "Install them via your distribution package manager (e.g., dnf install python3 make gcc-c++, or pacman -S python make gcc) and re-run ./install.sh." >&2
+        exit 1
+    fi
+fi
+
 # Ensure runtime media & TLS tools (ffmpeg, openssl, ca-certificates) are installed for WebM session recording and TLS cert generation
-if ! command -v ffmpeg &> /dev/null || ! command -v openssl &> /dev/null; then
+if ! command -v ffmpeg &> /dev/null || ! command -v openssl &> /dev/null || [ ! -d /etc/ssl/certs ]; then
     if command -v apt-get &> /dev/null; then
         echo "--> Installing runtime media & TLS prerequisites (ffmpeg, openssl, ca-certificates)..."
-        run_priv apt-get update -qq
-        run_priv apt-get install -y --no-install-recommends ffmpeg openssl ca-certificates || true
+        apt_install_pkgs ffmpeg openssl ca-certificates || true
     elif command -v dnf &> /dev/null; then
-        echo "    [!] Warning: Please ensure 'ffmpeg' and 'openssl' are installed (e.g., sudo dnf install -y ffmpeg openssl) for WebM recordings & TLS certs."
+        echo "    [!] Warning: Please ensure 'ffmpeg', 'openssl', and 'ca-certificates' are installed (e.g., sudo dnf install -y ffmpeg openssl ca-certificates) for WebM recordings & TLS certs."
     else
         echo "    [!] Warning: 'ffmpeg' or 'openssl' not found on PATH; server-side .webm recording & cert generation require them."
     fi
@@ -275,11 +448,17 @@ fi
 if ! command -v x86_64-w64-mingw32-g++ &> /dev/null || ! command -v x86_64-w64-mingw32-windres &> /dev/null || ! command -v clang++ &> /dev/null || ! command -v ld.lld &> /dev/null; then
     if command -v apt-get &> /dev/null; then
         echo "--> Installing Windows PE cross-compiler toolchain (mingw-w64, clang, lld)..."
-        run_priv apt-get update -qq
-        run_priv apt-get install -y --no-install-recommends g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64
-        run_priv apt-get install -y --no-install-recommends clang lld || echo "    [!] Warning: clang/lld unavailable on this apt suite; falling back to g++ PE pipeline."
+        apt_install_pkgs g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+        apt_install_pkgs clang lld || echo "    [!] Warning: clang/lld unavailable on this apt suite; falling back to g++ PE pipeline."
     else
-        echo "    [!] Warning: x86_64-w64-mingw32-g++ / windres / clang++ / ld.lld not found; native Windows PE (.exe) template build requires mingw-w64 (and clang + lld for 6-section UCRT PEs)."
+        if ! command -v x86_64-w64-mingw32-g++ &> /dev/null || ! command -v x86_64-w64-mingw32-windres &> /dev/null; then
+            echo "Error: Missing MinGW-w64 cross-compiler prerequisites (x86_64-w64-mingw32-g++ and x86_64-w64-mingw32-windres)." >&2
+            echo "On non-Debian distributions, install mingw-w64 + clang + lld before running ./install.sh:" >&2
+            echo "  - Fedora/RHEL: sudo dnf install -y mingw64-gcc-c++ mingw64-binutils clang lld" >&2
+            echo "  - Arch Linux:  sudo pacman -S --needed mingw-w64-gcc clang lld" >&2
+            exit 1
+        fi
+        echo "    [!] Warning: clang++ / ld.lld not found; falling back to mingw-w64 g++ PE pipeline."
     fi
 fi
 
@@ -288,14 +467,35 @@ if command -v apt-get &> /dev/null; then
     HOST_MACHINE="$(uname -m 2>/dev/null || echo unknown)"
     if [ "$HOST_MACHINE" = "x86_64" ] && ! command -v aarch64-linux-gnu-g++ &> /dev/null; then
         echo "--> Installing Linux ARM64 POSIX cross-compiler (g++-aarch64-linux-gnu)..."
-        run_priv apt-get install -y --no-install-recommends g++-aarch64-linux-gnu || true
+        apt_install_pkgs g++-aarch64-linux-gnu || true
     elif [ "$HOST_MACHINE" = "aarch64" ] || [ "$HOST_MACHINE" = "arm64" ]; then
         if ! command -v x86_64-linux-gnu-g++ &> /dev/null; then
             echo "--> Installing Linux x86_64 POSIX cross-compiler (g++-x86-64-linux-gnu)..."
-            run_priv apt-get install -y --no-install-recommends g++-x86-64-linux-gnu || true
+            apt_install_pkgs g++-x86-64-linux-gnu || true
         fi
     fi
 fi
+
+# 5. Stop running vitrine-rmm.service cleanly before modifying node_modules/ or dist/ during upgrades
+WAS_RUNNING_SYSTEMD=0
+EXISTING_SYSTEMD_UNIT=0
+if command -v systemctl &> /dev/null; then
+    [ -f /etc/systemd/system/vitrine-rmm.service ] && EXISTING_SYSTEMD_UNIT=1
+    if systemctl is-active --quiet vitrine-rmm.service 2>/dev/null; then
+        WAS_RUNNING_SYSTEMD=1
+        echo "--> Stopping active vitrine-rmm.service cleanly before updating build artifacts..."
+        run_priv systemctl stop vitrine-rmm.service
+    fi
+fi
+
+# Ensure existing build directories are writable by builder user (e.g., upgrading after prior systemd run)
+for build_dir in "$PROJ_ROOT/backend/node_modules" "$PROJ_ROOT/backend/dist" "$PROJ_ROOT/frontend/node_modules" "$PROJ_ROOT/frontend/dist"; do
+    if [ -d "$build_dir" ] && [ ! -w "$build_dir" ] && [ "$(id -u)" -ne 0 ]; then
+        run_priv chown -R "$CURR_USER:$CURR_GROUP" "$build_dir"
+    elif [ -d "$build_dir" ] && [ "$(id -u)" -eq 0 ] && [ "$CURR_USER" != "root" ]; then
+        chown -R "$CURR_USER:$CURR_GROUP" "$build_dir"
+    fi
+done
 
 echo "--> Installing Backend dependencies..."
 install_pkg_deps "$PROJ_ROOT/backend"
@@ -307,67 +507,153 @@ echo "--> Building Production Frontend Assets (Vite)..."
 cd "$PROJ_ROOT/frontend"
 run_as_owner npm run build
 
-echo "--> Building Production Backend Service (TypeScript)..."
+echo "--> Building Production Backend Service (TypeScript & Native Agents)..."
 cd "$PROJ_ROOT/backend"
 run_as_owner npm run build
 
 cd "$PROJ_ROOT"
 
-# 4. Ensure persistent isolated directories exist with hardened permissions
-mkdir -p \
-    "$PROJ_ROOT/data" \
-    "$PROJ_ROOT/data/backups" \
-    "$PROJ_ROOT/data/packages" \
-    "$PROJ_ROOT/data/signed-agents" \
-    "$PROJ_ROOT/data/signing-staging" \
-    "$PROJ_ROOT/data/recordings" \
-    "$PROJ_ROOT/data/macos-cache" \
-    "$PROJ_ROOT/branding"
-chmod 700 \
-    "$PROJ_ROOT/data" \
-    "$PROJ_ROOT/data/backups" \
-    "$PROJ_ROOT/data/packages" \
-    "$PROJ_ROOT/data/signed-agents" \
-    "$PROJ_ROOT/data/signing-staging" \
-    "$PROJ_ROOT/data/recordings" \
-    "$PROJ_ROOT/data/macos-cache"
-chmod 755 "$PROJ_ROOT/branding"
+# 6. Ensure persistent isolated directories exist with hardened permissions
+EXISTING_DATA_OWNER="$(stat_owner_group "$DATA_PATH")"
+EXISTING_BRAND_OWNER="$(stat_owner_group "$BRAND_PATH")"
+
+DATA_NEEDS_PRIV=0
+if path_needs_priv "$DATA_PATH"; then
+    DATA_NEEDS_PRIV=1
+fi
+
+BRAND_NEEDS_PRIV=0
+if path_needs_priv "$BRAND_PATH"; then
+    BRAND_NEEDS_PRIV=1
+fi
+
+if [ "$DATA_NEEDS_PRIV" -eq 1 ]; then
+    ensure_data_subdirs "$DATA_PATH" run_priv
+else
+    ensure_data_subdirs "$DATA_PATH"
+fi
+
+if [ "$BRAND_NEEDS_PRIV" -eq 1 ]; then
+    run_priv mkdir -p "$BRAND_PATH"
+    run_priv chmod 755 "$BRAND_PATH"
+else
+    mkdir -p "$BRAND_PATH"
+    chmod 755 "$BRAND_PATH"
+fi
 
 # Record current git commit SHA and version metadata for the Self-Updater before final ownership alignment
 GIT_COMMIT=$(git -c safe.directory="$PROJ_ROOT" rev-parse --short HEAD 2>/dev/null || echo "release-build")
-node -e "const fs=require('fs');fs.writeFileSync(process.argv[1],JSON.stringify({version:process.argv[2],commit:process.argv[3],installedAt:new Date().toISOString()}));" \
-    "$PROJ_ROOT/data/install-meta.json" "$APP_VERSION" "$GIT_COMMIT"
+NODE_BIN="$(command -v node)"
+META_PATH="$DATA_PATH/install-meta.json"
+META_SCRIPT='const fs=require("fs");fs.writeFileSync(process.argv[1],JSON.stringify({version:process.argv[2],commit:process.argv[3],installedAt:new Date().toISOString()}),{mode:0o600});'
+if [ "$DATA_NEEDS_PRIV" -eq 0 ] && [ -w "$DATA_PATH" ] && { [ ! -e "$META_PATH" ] || { [ -w "$META_PATH" ] && [ -O "$META_PATH" ]; }; }; then
+    "$NODE_BIN" -e "$META_SCRIPT" "$META_PATH" "$APP_VERSION" "$GIT_COMMIT"
+    chmod 600 "$META_PATH"
+else
+    run_priv "$NODE_BIN" -e "$META_SCRIPT" "$META_PATH" "$APP_VERSION" "$GIT_COMMIT"
+    run_priv chmod 600 "$META_PATH"
+fi
 
-if [ "$(id -u)" -eq 0 ] && [ "$CURR_USER" != "root" ]; then
-    chown -R "$CURR_USER:$CURR_GROUP" \
-        "$PROJ_ROOT/data" \
-        "$PROJ_ROOT/branding" \
-        "$PROJ_ROOT/backend/dist" \
-        "$PROJ_ROOT/backend/node_modules" \
-        "$PROJ_ROOT/frontend/dist" \
-        "$PROJ_ROOT/frontend/node_modules"
+CURRENT_UID_GID="$(id -un):$(id -gn)"
+if [ -n "$EXISTING_DATA_OWNER" ] && [ "$EXISTING_DATA_OWNER" != "$CURRENT_UID_GID" ]; then
+    run_priv chown -R "$EXISTING_DATA_OWNER" "$DATA_PATH"
+fi
+if [ -n "$EXISTING_BRAND_OWNER" ] && [ "$EXISTING_BRAND_OWNER" != "$CURRENT_UID_GID" ]; then
+    run_priv chown -R "$EXISTING_BRAND_OWNER" "$BRAND_PATH"
 fi
 
 echo "--> Vitrine RMM v${APP_VERSION} compilation completed successfully!"
 
-# 5. Systemd Service Creation Option (Strictly isolated to vitrine-rmm.service)
+# 7. Systemd Service Creation Option (Strictly isolated to vitrine-rmm.service)
 SETUP_SERVICE="n"
-if [ -t 0 ]; then
+if [ "$FORCE_SYSTEMD" -eq 1 ]; then
+    SETUP_SERVICE="y"
+elif [ "$FORCE_SYSTEMD" -eq 0 ]; then
+    SETUP_SERVICE="n"
+elif [ "$NON_INTERACTIVE" -eq 1 ]; then
+    if [ "$WAS_RUNNING_SYSTEMD" -eq 1 ] || [ "$EXISTING_SYSTEMD_UNIT" -eq 1 ]; then
+        SETUP_SERVICE="y"
+    else
+        SETUP_SERVICE="n"
+    fi
+elif [ -t 0 ]; then
     echo ""
-    read -p "Would you like to configure Vitrine RMM as a systemd background service on port ${DEFAULT_PORT}? (y/n): " -n 1 -r
+    read -p "Would you like to configure Vitrine RMM as a sandboxed systemd service on port ${DEFAULT_PORT}? (y/n): " -n 1 -r
     echo ""
     SETUP_SERVICE="$REPLY"
 fi
 
 if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]]; then
+    if ! command -v systemctl &> /dev/null; then
+        echo "Error: systemctl not found on this host; cannot configure systemd service." >&2
+        exit 1
+    fi
+
+    SERVICE_USER="${VITRINE_SERVICE_USER:-vitrine}"
+    if ! [[ "$SERVICE_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || [ "$SERVICE_USER" = "root" ]; then
+        echo "Error: VITRINE_SERVICE_USER='${SERVICE_USER}' must be a valid non-root system account name." >&2
+        exit 1
+    fi
+
+    if ! id "$SERVICE_USER" &> /dev/null; then
+        NOLOGIN_SHELL="$(command -v nologin || echo /usr/sbin/nologin)"
+        [ -x "$NOLOGIN_SHELL" ] || NOLOGIN_SHELL="/bin/false"
+        echo "--> Creating dedicated locked system user '${SERVICE_USER}'..."
+        if command -v useradd &> /dev/null; then
+            if getent group "$SERVICE_USER" >/dev/null 2>&1; then
+                run_priv useradd --system --no-create-home --home-dir "$PROJ_ROOT" --shell "$NOLOGIN_SHELL" -g "$SERVICE_USER" "$SERVICE_USER"
+            else
+                run_priv useradd --system --no-create-home --home-dir "$PROJ_ROOT" --shell "$NOLOGIN_SHELL" --user-group "$SERVICE_USER"
+            fi
+        elif command -v adduser &> /dev/null; then
+            run_priv adduser --system --group --no-create-home --home "$PROJ_ROOT" --shell "$NOLOGIN_SHELL" "$SERVICE_USER"
+        else
+            echo "Error: Neither useradd nor adduser is available to create '${SERVICE_USER}'." >&2
+            exit 1
+        fi
+        run_priv usermod -L "$SERVICE_USER" 2>/dev/null || true
+    fi
+    SERVICE_GROUP="$(id -gn "$SERVICE_USER")"
+
     NODE_PATH="$(command -v node)"
     NODE_BIN_DIR="$(dirname "$NODE_PATH")"
     SERVER_PATH="$PROJ_ROOT/backend/dist/server.js"
     WORK_DIR="$PROJ_ROOT/backend"
-    DATA_PATH="$PROJ_ROOT/data"
-    BRAND_PATH="$PROJ_ROOT/branding"
-    ENV_FILE_PATH="$PROJ_ROOT/.env"
-    TMP_UNIT="$PROJ_ROOT/data/vitrine-rmm.service.tmp.$$"
+
+    # Ensure persistent data/branding & .env are owned by dedicated service user with strict modes
+    ensure_data_subdirs "$DATA_PATH" run_priv
+    run_priv mkdir -p "$BRAND_PATH"
+    run_priv chmod 755 "$BRAND_PATH"
+    run_priv chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "$DATA_PATH" "$BRAND_PATH"
+    if [ "$DATA_PATH" != "$PROJ_ROOT/data" ] && path_check_priv -d "$PROJ_ROOT/data"; then
+        ensure_data_subdirs "$PROJ_ROOT/data" run_priv
+        run_priv chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "$PROJ_ROOT/data"
+    fi
+    if [ "$BRAND_PATH" != "$PROJ_ROOT/branding" ] && path_check_priv -d "$PROJ_ROOT/branding"; then
+        run_priv chmod 755 "$PROJ_ROOT/branding"
+        run_priv chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "$PROJ_ROOT/branding"
+    fi
+    if path_check_priv -f "$ENV_FILE_PATH"; then
+        run_priv chmod 0600 "$ENV_FILE_PATH"
+        run_priv chown "${SERVICE_USER}:${SERVICE_GROUP}" "$ENV_FILE_PATH"
+    fi
+
+    # Ensure compiled app files are readable by service user without granting write access
+    run_priv chmod -R a+rX \
+        "$PROJ_ROOT/backend/dist" \
+        "$PROJ_ROOT/backend/node_modules" \
+        "$PROJ_ROOT/frontend/dist" \
+        "$PROJ_ROOT/frontend/node_modules"
+    run_priv chmod a+r "$PROJ_ROOT/package.json" "$PROJ_ROOT/backend/package.json" 2>/dev/null || true
+
+    # Verify parent directory traversal permission for dedicated service user
+    if ! run_priv su -s /bin/sh "$SERVICE_USER" -c 'test -r "$1"' _ "$SERVER_PATH" 2>/dev/null; then
+        echo "Error: System user '${SERVICE_USER}' cannot read '${SERVER_PATH}' (likely blocked by 0700 permissions on a parent directory such as /root or \$HOME)." >&2
+        echo "Move Vitrine RMM to /opt/vitrine-rmm or grant traverse permission (e.g., chmod o+x on parent directories)." >&2
+        exit 1
+    fi
+
+    TMP_UNIT="$(mktemp "${TMPDIR:-/tmp}/vitrine-rmm.service.XXXXXX")"
 
     # Systemd specifier/quoting helpers:
     # - WorkingDirectory= and EnvironmentFile= take unquoted paths (with '%' escaped as '%%').
@@ -393,28 +679,76 @@ if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]]; then
         SERVICE_DESC="Vitrine RMM Fleet Orchestration Engine (Isolated from MeshCentral)"
     fi
 
-    echo "--> Generating isolated vitrine-rmm.service unit..."
+    CAP_DIRECTIVES=""
+    if [ "$DEFAULT_PORT" -lt 1024 ]; then
+        CAP_DIRECTIVES=$'AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE'
+    else
+        CAP_DIRECTIVES="CapabilityBoundingSet="
+    fi
+
+    RW_PATHS="$(quote_systemd_arg "$DATA_PATH") $(quote_systemd_arg "$BRAND_PATH")"
+    if [ "$DATA_PATH" != "$PROJ_ROOT/data" ] && path_check_priv -d "$PROJ_ROOT/data"; then
+        RW_PATHS="${RW_PATHS} $(quote_systemd_arg "$PROJ_ROOT/data")"
+    fi
+    if [ "$BRAND_PATH" != "$PROJ_ROOT/branding" ] && path_check_priv -d "$PROJ_ROOT/branding"; then
+        RW_PATHS="${RW_PATHS} $(quote_systemd_arg "$PROJ_ROOT/branding")"
+    fi
+
+    ENV_DISABLE_SELF_PULL="$(read_env_key "VITRINE_DISABLE_GIT_SELF_PULL" || true)"
+    ENV_ENABLE_SELF_PULL="$(read_env_key "VITRINE_ENABLE_GIT_SELF_PULL" || true)"
+    ENV_ALLOW_IN_PLACE="$(read_env_key "VITRINE_ALLOW_IN_PLACE_UPDATE" || true)"
+    EFF_DISABLE_SELF_PULL="${VITRINE_DISABLE_GIT_SELF_PULL:-${ENV_DISABLE_SELF_PULL:-}}"
+    EFF_ENABLE_SELF_PULL="${VITRINE_ENABLE_GIT_SELF_PULL:-${ENV_ENABLE_SELF_PULL:-}}"
+    EFF_ALLOW_IN_PLACE="${VITRINE_ALLOW_IN_PLACE_UPDATE:-${ENV_ALLOW_IN_PLACE:-}}"
+
+    if [ -n "$EFF_DISABLE_SELF_PULL" ]; then
+        GIT_SELF_PULL_DIRECTIVE="Environment=\"VITRINE_DISABLE_GIT_SELF_PULL=$(esc_systemd_quoted "$EFF_DISABLE_SELF_PULL")\""
+    elif [ "$EFF_ENABLE_SELF_PULL" = "true" ] || [ "$EFF_ALLOW_IN_PLACE" = "true" ]; then
+        GIT_SELF_PULL_DIRECTIVE='Environment="VITRINE_DISABLE_GIT_SELF_PULL=false"'
+    else
+        GIT_SELF_PULL_DIRECTIVE='Environment="VITRINE_DISABLE_GIT_SELF_PULL=true"'
+    fi
+    if [ "$EFF_ALLOW_IN_PLACE" = "true" ]; then
+        GIT_SELF_PULL_DIRECTIVE="${GIT_SELF_PULL_DIRECTIVE}"$'\n''Environment="VITRINE_ALLOW_IN_PLACE_UPDATE=true"'
+    fi
+
+    echo "--> Generating sandboxed vitrine-rmm.service unit (User=${SERVICE_USER})..."
     cat <<EOF > "$TMP_UNIT"
 [Unit]
 Description=$SERVICE_DESC
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-User=$CURR_USER
-Group=$CURR_GROUP
+User=$SERVICE_USER
+Group=$SERVICE_GROUP
 WorkingDirectory=$(esc_systemd_raw "$WORK_DIR")
 Environment="NODE_ENV=production"
-Environment="PORT=$DEFAULT_PORT"
 Environment="DATA_DIR=$(esc_systemd_quoted "$DATA_PATH")"
 Environment="BRANDING_DIR=$(esc_systemd_quoted "$BRAND_PATH")"
 Environment="PATH=$(esc_systemd_quoted "${NODE_BIN_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")"
+Environment="PORT=$DEFAULT_PORT"
+$GIT_SELF_PULL_DIRECTIVE
 EnvironmentFile=-$(esc_systemd_raw "$ENV_FILE_PATH")
 ExecStart=$(quote_systemd_arg "$NODE_PATH") $(quote_systemd_arg "$SERVER_PATH")
 Restart=always
 RestartSec=5
 StandardOutput=journal
 StandardError=journal
+$CAP_DIRECTIVES
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=$RW_PATHS
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
@@ -422,7 +756,7 @@ EOF
 
     echo "--> Installing service unit to systemd..."
     run_priv install -m 0644 "$TMP_UNIT" /etc/systemd/system/vitrine-rmm.service
-    rm -f "$TMP_UNIT"
+    rm -f -- "$TMP_UNIT"
     TMP_UNIT=""
     run_priv systemctl daemon-reload
     run_priv systemctl enable vitrine-rmm.service
@@ -439,12 +773,25 @@ EOF
     done
 
     if [ "$HEALTH_OK" -ne 1 ] || ! run_priv systemctl is-active --quiet vitrine-rmm.service; then
-        echo "Error: vitrine-rmm.service failed health verification on port ${DEFAULT_PORT}. Check logs with: journalctl -u vitrine-rmm.service -n 50 --no-pager"
+        echo "Error: vitrine-rmm.service failed health verification on port ${DEFAULT_PORT}. Check logs with: journalctl -u vitrine-rmm.service -n 50 --no-pager" >&2
         exit 1
     fi
 
-    echo "--> Vitrine RMM systemd service is active, healthy, and enabled on boot!"
+    echo "--> Vitrine RMM systemd service is active, healthy, and enabled on boot (User=${SERVICE_USER})!"
 else
+    if [ "$(id -u)" -eq 0 ] && [ "$CURR_USER" != "root" ]; then
+        if [ -z "$EXISTING_DATA_OWNER" ] || [ "$EXISTING_DATA_OWNER" = "root:root" ] || [ "$EXISTING_DATA_OWNER" = "${CURR_USER}:${CURR_GROUP}" ]; then
+            chown -R "$CURR_USER:$CURR_GROUP" "$DATA_PATH"
+        fi
+        if [ -z "$EXISTING_BRAND_OWNER" ] || [ "$EXISTING_BRAND_OWNER" = "root:root" ] || [ "$EXISTING_BRAND_OWNER" = "${CURR_USER}:${CURR_GROUP}" ]; then
+            chown -R "$CURR_USER:$CURR_GROUP" "$BRAND_PATH"
+        fi
+        chown -R "$CURR_USER:$CURR_GROUP" \
+            "$PROJ_ROOT/backend/dist" \
+            "$PROJ_ROOT/backend/node_modules" \
+            "$PROJ_ROOT/frontend/dist" \
+            "$PROJ_ROOT/frontend/node_modules"
+    fi
     echo "--> Skipping systemd service setup."
 fi
 

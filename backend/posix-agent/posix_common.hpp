@@ -1,12 +1,16 @@
 #pragma once
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cctype>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,6 +20,9 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -27,7 +34,164 @@
 #include <string>
 #include <vector>
 
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#include <crt_externs.h>
+#endif
+
 namespace vitrine_posix {
+
+inline char** getPosixEnviron() {
+#ifdef __APPLE__
+  char*** p = _NSGetEnviron();
+  return p ? *p : nullptr;
+#else
+  return ::environ;
+#endif
+}
+
+inline void buildMergedEnv(
+    const std::map<std::string, std::string>& overrides,
+    std::vector<std::string>& outStorage,
+    std::vector<char*>& outEnvp,
+    const std::vector<std::string>& unsetKeys = {}) {
+  outStorage.clear();
+  outEnvp.clear();
+  char** env = getPosixEnviron();
+  if (env) {
+    for (int i = 0; env[i]; ++i) {
+      std::string entry(env[i]);
+      size_t eq = entry.find('=');
+      if (eq == std::string::npos || eq == 0) continue;
+      std::string key = entry.substr(0, eq);
+      if (overrides.find(key) != overrides.end()) continue;
+      bool shouldUnset = false;
+      for (const auto& uk : unsetKeys) {
+        if (uk == key) { shouldUnset = true; break; }
+      }
+      if (shouldUnset) continue;
+      outStorage.push_back(std::move(entry));
+    }
+  }
+  for (const auto& kv : overrides) {
+    outStorage.push_back(kv.first + "=" + kv.second);
+  }
+  outEnvp.reserve(outStorage.size() + 1);
+  for (auto& s : outStorage) {
+    outEnvp.push_back(&s[0]);
+  }
+  outEnvp.push_back(nullptr);
+}
+
+inline std::string fmtDoublePosix(double v) {
+  if (!std::isfinite(v)) return "0";
+  if (v >= -9007199254740991.0 && v <= 9007199254740991.0) {
+    int64_t iv = static_cast<int64_t>(v);
+    if (static_cast<double>(iv) == v) {
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(iv));
+      return std::string(buf);
+    }
+  }
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.15g", v);
+  return std::string(buf);
+}
+
+inline int64_t getMonotonicMs() {
+  struct timespec ts{};
+  if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec / 1000000LL);
+  }
+  return static_cast<int64_t>(std::time(nullptr)) * 1000LL;
+}
+
+inline void setFdCloexec(int fd) {
+  if (fd >= 0) {
+    int flags = ::fcntl(fd, F_GETFD, 0);
+    if (flags >= 0) ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+  }
+}
+
+inline void closeAllFdsFrom(int minFd) {
+#if defined(__linux__) && defined(SYS_close_range)
+  if (::syscall(SYS_close_range, static_cast<unsigned int>(minFd), ~0U, 0U) == 0) {
+    return;
+  }
+#endif
+  long maxFd = ::sysconf(_SC_OPEN_MAX);
+  if (maxFd <= minFd) maxFd = 1024;
+  if (maxFd > 65536) maxFd = 65536;
+  for (int fd = minFd; fd < static_cast<int>(maxFd); ++fd) {
+    ::close(fd);
+  }
+}
+
+inline bool fillCsprngBytes(uint8_t* dst, size_t len) {
+  if (!dst || len == 0) return false;
+#ifdef __APPLE__
+  ::arc4random_buf(dst, len);
+  return true;
+#else
+  int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  size_t off = 0;
+  while (off < len) {
+    ssize_t r = ::read(fd, dst + off, len - off);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      return false;
+    }
+    if (r == 0) {
+      ::close(fd);
+      return false;
+    }
+    off += static_cast<size_t>(r);
+  }
+  ::close(fd);
+  return true;
+#endif
+}
+
+inline void sha1DigestFallback(const uint8_t* data, size_t len, uint8_t out[20]) {
+  auto rol = [](uint32_t v, int bits) -> uint32_t { return (v << bits) | (v >> (32 - bits)); };
+  uint32_t h0 = 0x67452301u, h1 = 0xEFCDAB89u, h2 = 0x98BADCFEu, h3 = 0x10325476u, h4 = 0xC3D2E1F0u;
+  std::vector<uint8_t> msg(data, data + len);
+  uint64_t bitLen = static_cast<uint64_t>(len) * 8ULL;
+  msg.push_back(0x80);
+  while ((msg.size() % 64) != 56) msg.push_back(0x00);
+  for (int s = 56; s >= 0; s -= 8) msg.push_back(static_cast<uint8_t>((bitLen >> s) & 0xFF));
+
+  for (size_t off = 0; off < msg.size(); off += 64) {
+    uint32_t w[80]{};
+    for (int i = 0; i < 16; ++i) {
+      w[i] = (static_cast<uint32_t>(msg[off + i * 4]) << 24) |
+             (static_cast<uint32_t>(msg[off + i * 4 + 1]) << 16) |
+             (static_cast<uint32_t>(msg[off + i * 4 + 2]) << 8) |
+             static_cast<uint32_t>(msg[off + i * 4 + 3]);
+    }
+    for (int i = 16; i < 80; ++i) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (int i = 0; i < 80; ++i) {
+      uint32_t f = 0, k = 0;
+      if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+      else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+      uint32_t temp = rol(a, 5) + f + e + k + w[i];
+      e = d; d = c; c = rol(b, 30); b = a; a = temp;
+    }
+    h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+  }
+  uint32_t hs[5] = {h0, h1, h2, h3, h4};
+  for (int i = 0; i < 5; ++i) {
+    out[i * 4 + 0] = static_cast<uint8_t>((hs[i] >> 24) & 0xFF);
+    out[i * 4 + 1] = static_cast<uint8_t>((hs[i] >> 16) & 0xFF);
+    out[i * 4 + 2] = static_cast<uint8_t>((hs[i] >> 8) & 0xFF);
+    out[i * 4 + 3] = static_cast<uint8_t>(hs[i] & 0xFF);
+  }
+}
 
 inline std::string trimStr(const std::string& s) {
   size_t a = 0;
@@ -102,9 +266,7 @@ struct JsonVal {
     if (!v) return def;
     if (v->type == J_STR) return v->strVal;
     if (v->type == J_NUM) {
-      std::ostringstream oss;
-      oss << v->numVal;
-      return oss.str();
+      return fmtDoublePosix(v->numVal);
     }
     if (v->type == J_BOOL) return v->boolVal ? "true" : "false";
     return def;
@@ -152,9 +314,7 @@ inline std::string serializeJson(const JsonVal& v) {
     case JsonVal::J_NULL: return "null";
     case JsonVal::J_BOOL: return v.boolVal ? "true" : "false";
     case JsonVal::J_NUM: {
-      std::ostringstream oss;
-      oss << v.numVal;
-      return oss.str();
+      return fmtDoublePosix(v.numVal);
     }
     case JsonVal::J_STR: return "\"" + jsonEscape(v.strVal) + "\"";
     case JsonVal::J_ARR: {
@@ -217,25 +377,52 @@ class JsonParser {
           case 'r': out.push_back('\r'); break;
           case 't': out.push_back('\t'); break;
           case 'u': {
-            if (pos_ + 4 > s_.size()) return false;
+            auto parseHex4 = [&](unsigned int& val) -> bool {
+              if (pos_ + 4 > s_.size()) return false;
+              val = 0;
+              for (int i = 0; i < 4; i++) {
+                char h = s_[pos_++];
+                val <<= 4;
+                if (h >= '0' && h <= '9') val |= static_cast<unsigned int>(h - '0');
+                else if (h >= 'a' && h <= 'f') val |= static_cast<unsigned int>(10 + h - 'a');
+                else if (h >= 'A' && h <= 'F') val |= static_cast<unsigned int>(10 + h - 'A');
+                else return false;
+              }
+              return true;
+            };
             unsigned int cp = 0;
-            for (int i = 0; i < 4; i++) {
-              char h = s_[pos_++];
-              cp <<= 4;
-              if (h >= '0' && h <= '9') cp |= (h - '0');
-              else if (h >= 'a' && h <= 'f') cp |= (10 + h - 'a');
-              else if (h >= 'A' && h <= 'F') cp |= (10 + h - 'A');
-              else return false;
+            if (!parseHex4(cp)) return false;
+            if (cp >= 0xD800u && cp <= 0xDBFFu) {
+              if (pos_ + 2 <= s_.size() && s_[pos_] == '\\' && s_[pos_ + 1] == 'u') {
+                size_t saved = pos_;
+                pos_ += 2;
+                unsigned int lo = 0;
+                if (parseHex4(lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                  cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                } else {
+                  pos_ = saved;
+                  cp = 0xFFFDu;
+                }
+              } else {
+                cp = 0xFFFDu;
+              }
+            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+              cp = 0xFFFDu;
             }
-            if (cp < 0x80) {
+            if (cp < 0x80u) {
               out.push_back(static_cast<char>(cp));
-            } else if (cp < 0x800) {
-              out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else if (cp < 0x800u) {
+              out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+              out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            } else if (cp < 0x10000u) {
+              out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+              out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+              out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
             } else {
-              out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-              out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+              out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+              out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+              out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+              out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
             }
             break;
           }
@@ -249,7 +436,7 @@ class JsonParser {
   }
 
   bool parseValue(JsonVal& out, int depth) {
-    if (depth > 32) return false;
+    if (depth > 64) return false;
     skipWs();
     if (pos_ >= s_.size()) return false;
     char c = s_[pos_];
@@ -343,9 +530,22 @@ inline std::string readTextFile(const std::string& path) {
 }
 
 inline bool writeTextFileAtomic(const std::string& path, const std::string& content, mode_t mode = 0644) {
-  std::string tmp = path + ".tmp." + std::to_string(::getpid());
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
+  static std::atomic<uint64_t> tmpSeq{0};
+  int fd = -1;
+  std::string tmp;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    uint64_t seq = tmpSeq.fetch_add(1, std::memory_order_relaxed);
+    tmp = path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(seq);
+    int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    fd = ::open(tmp.c_str(), flags, mode);
+    if (fd >= 0) break;
+    if (errno != EEXIST) return false;
+  }
   if (fd < 0) return false;
+  setFdCloexec(fd);
   size_t off = 0;
   while (off < content.size()) {
     ssize_t w = ::write(fd, content.data() + off, content.size() - off);
@@ -364,6 +564,25 @@ inline bool writeTextFileAtomic(const std::string& path, const std::string& cont
     return false;
   }
   return true;
+}
+
+inline void removeTreeNoFollow(const std::string& path) {
+  struct stat st{};
+  if (::lstat(path.c_str(), &st) != 0) return;
+  if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+    ::unlink(path.c_str());
+    return;
+  }
+  DIR* d = ::opendir(path.c_str());
+  if (d) {
+    struct dirent* ent = nullptr;
+    while ((ent = ::readdir(d)) != nullptr) {
+      if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+      removeTreeNoFollow(path + "/" + ent->d_name);
+    }
+    ::closedir(d);
+  }
+  ::rmdir(path.c_str());
 }
 
 inline void ensureDir(const std::string& dirPath, mode_t mode = 0755) {
@@ -466,6 +685,56 @@ inline ParsedUrl parseUrl(const std::string& rawUrl) {
   return res;
 }
 
+inline bool isTrustedRootLibPath(const std::string& path, int depth = 0) {
+  if (depth > 4 || path.empty() || path[0] != '/') return false;
+  struct stat lst{};
+  if (::lstat(path.c_str(), &lst) != 0) {
+#ifdef __APPLE__
+    if (path.rfind("/usr/lib/", 0) == 0 || path.rfind("/System/Library/", 0) == 0) {
+      struct stat rootUsr{};
+      return ::stat("/usr/lib", &rootUsr) == 0 && rootUsr.st_uid == 0 && (rootUsr.st_mode & 022) == 0;
+    }
+#endif
+    return false;
+  }
+  if (lst.st_uid != 0) return false;
+  if (!S_ISLNK(lst.st_mode) && (lst.st_mode & 022) != 0) return false;
+
+  for (size_t pos = 1; pos < path.size(); ++pos) {
+    if (path[pos] == '/') {
+      std::string dir = path.substr(0, pos);
+      struct stat dst{};
+      if (::lstat(dir.c_str(), &dst) != 0 || dst.st_uid != 0) return false;
+      if (!S_ISLNK(dst.st_mode)) {
+        if ((dst.st_mode & 022) != 0) return false;
+      } else {
+        struct stat rdst{};
+        if (::stat(dir.c_str(), &rdst) != 0 || rdst.st_uid != 0 || (rdst.st_mode & 022) != 0) return false;
+      }
+    }
+  }
+
+  struct stat fst{};
+  if (::stat(path.c_str(), &fst) != 0 || fst.st_uid != 0 || (fst.st_mode & 022) != 0) {
+    return false;
+  }
+
+  char realBuf[PATH_MAX]{};
+  if (::realpath(path.c_str(), realBuf) && path != realBuf) {
+    return isTrustedRootLibPath(std::string(realBuf), depth + 1);
+  }
+  return true;
+}
+
+inline std::string formatHttpHostHeader(const ParsedUrl& u) {
+  std::string h = (u.host.find(':') != std::string::npos) ? ("[" + u.host + "]") : u.host;
+  bool defaultPort = (u.useTls && u.port == 443) || (!u.useTls && u.port == 80);
+  if (!defaultPort) {
+    h += ":" + std::to_string(u.port);
+  }
+  return h;
+}
+
 class OpenSslLoader {
  public:
   using FnTlsClientMethod = const void* (*)();
@@ -473,16 +742,31 @@ class OpenSslLoader {
   using FnCtxFree = void (*)(void*);
   using FnCtxSetVerify = void (*)(void*, int, void*);
   using FnCtxSetDefPaths = int (*)(void*);
+  using FnCtxCtrl = long (*)(void*, int, long, void*);
   using FnSslNew = void* (*)(void*);
   using FnSslFree = void (*)(void*);
   using FnSslSetFd = int (*)(void*, int);
   using FnSslCtrl = long (*)(void*, int, long, void*);
   using FnSslSet1Host = int (*)(void*, const char*);
+  using FnSslGet0Param = void* (*)(void*);
+  using FnVerifyParamSetIpAsc = int (*)(void*, const char*);
+  using FnVerifyParamSetHost = int (*)(void*, const char*, size_t);
   using FnSslConnect = int (*)(void*);
   using FnSslRead = int (*)(void*, void*, int);
   using FnSslWrite = int (*)(void*, const void*, int);
   using FnSslShutdown = int (*)(void*);
   using FnSslPending = int (*)(const void*);
+  using FnSslGetError = int (*)(const void*, int);
+  using FnSslGetVerifyResult = long (*)(const void*);
+  using FnSslGetPeerCert = void* (*)(const void*);
+  using FnX509Free = void (*)(void*);
+  using FnEvpMd = const void* (*)();
+  using FnEvpDigest = int (*)(const void*, size_t, unsigned char*, unsigned int*, const void*, void*);
+  using FnMdCtxNew = void* (*)();
+  using FnMdCtxFree = void (*)(void*);
+  using FnDigestInitEx = int (*)(void*, const void*, void*);
+  using FnDigestUpdate = int (*)(void*, const void*, size_t);
+  using FnDigestFinalEx = int (*)(void*, unsigned char*, unsigned int*);
 
   bool loaded = false;
   FnTlsClientMethod TLS_client_method = nullptr;
@@ -490,16 +774,32 @@ class OpenSslLoader {
   FnCtxFree SSL_CTX_free = nullptr;
   FnCtxSetVerify SSL_CTX_set_verify = nullptr;
   FnCtxSetDefPaths SSL_CTX_set_default_verify_paths = nullptr;
+  FnCtxCtrl SSL_CTX_ctrl = nullptr;
   FnSslNew SSL_new = nullptr;
   FnSslFree SSL_free = nullptr;
   FnSslSetFd SSL_set_fd = nullptr;
   FnSslCtrl SSL_ctrl = nullptr;
   FnSslSet1Host SSL_set1_host = nullptr;
+  FnSslGet0Param SSL_get0_param = nullptr;
+  FnVerifyParamSetIpAsc X509_VERIFY_PARAM_set1_ip_asc = nullptr;
+  FnVerifyParamSetHost X509_VERIFY_PARAM_set1_host = nullptr;
   FnSslConnect SSL_connect = nullptr;
   FnSslRead SSL_read = nullptr;
   FnSslWrite SSL_write = nullptr;
   FnSslShutdown SSL_shutdown = nullptr;
   FnSslPending SSL_pending = nullptr;
+  FnSslGetError SSL_get_error = nullptr;
+  FnSslGetVerifyResult SSL_get_verify_result = nullptr;
+  FnSslGetPeerCert SSL_get_peer_cert = nullptr;
+  FnX509Free X509_free = nullptr;
+  FnEvpMd EVP_sha1 = nullptr;
+  FnEvpMd EVP_sha256 = nullptr;
+  FnEvpDigest EVP_Digest = nullptr;
+  FnMdCtxNew EVP_MD_CTX_new = nullptr;
+  FnMdCtxFree EVP_MD_CTX_free = nullptr;
+  FnDigestInitEx EVP_DigestInit_ex = nullptr;
+  FnDigestUpdate EVP_DigestUpdate = nullptr;
+  FnDigestFinalEx EVP_DigestFinal_ex = nullptr;
 
   static OpenSslLoader& instance() {
     static OpenSslLoader inst;
@@ -507,33 +807,99 @@ class OpenSslLoader {
   }
 
  private:
+  static bool verifyLoadedSymOrigin(void* handle, const char* symName) {
+    void* sym = ::dlsym(handle, symName);
+    if (!sym) return false;
+    Dl_info dli{};
+    if (::dladdr(sym, &dli) == 0 || !dli.dli_fname) return false;
+    return isTrustedRootLibPath(dli.dli_fname);
+  }
+
   OpenSslLoader() {
-    const char* cryptoLibs[] = {
+    void* cryptoHandle = nullptr;
+    void* sslHandle = nullptr;
+
 #ifdef __APPLE__
-      "libcrypto.dylib", "libcrypto.3.dylib", "/opt/homebrew/opt/openssl@3/lib/libcrypto.dylib", "/usr/local/opt/openssl/lib/libcrypto.dylib",
+    // Never dlopen unversioned libcrypto.dylib / libssl.dylib on macOS 11+ (dyld aborts).
+    struct DylibPair {
+      const char* crypto;
+      const char* ssl;
+    };
+    const DylibPair applePairs[] = {
+      {"/usr/lib/libcrypto.55.dylib", "/usr/lib/libssl.56.dylib"},
+      {"/usr/lib/libcrypto.53.dylib", "/usr/lib/libssl.55.dylib"},
+      {"/usr/lib/libcrypto.52.dylib", "/usr/lib/libssl.55.dylib"},
+      {"/usr/lib/libcrypto.50.dylib", "/usr/lib/libssl.52.dylib"},
+      {"/usr/lib/libcrypto.48.dylib", "/usr/lib/libssl.50.dylib"},
+      {"/usr/lib/libcrypto.46.dylib", "/usr/lib/libssl.48.dylib"},
+      {"/usr/lib/libcrypto.44.dylib", "/usr/lib/libssl.46.dylib"},
+      {"/usr/lib/libcrypto.42.dylib", "/usr/lib/libssl.44.dylib"},
+      {nullptr, nullptr}
+    };
+    for (int i = 0; applePairs[i].crypto && applePairs[i].ssl; i++) {
+      if (!isTrustedRootLibPath(applePairs[i].crypto) || !isTrustedRootLibPath(applePairs[i].ssl)) {
+        continue;
+      }
+      void* ch = ::dlopen(applePairs[i].crypto, RTLD_LAZY | RTLD_GLOBAL);
+      if (!ch) continue;
+      if (!verifyLoadedSymOrigin(ch, "EVP_Digest")) {
+        ::dlclose(ch);
+        continue;
+      }
+      void* sh = ::dlopen(applePairs[i].ssl, RTLD_LAZY | RTLD_LOCAL);
+      if (!sh) {
+        ::dlclose(ch);
+        continue;
+      }
+      const char* probeSym = ::dlsym(sh, "TLS_client_method") ? "TLS_client_method" : "SSLv23_client_method";
+      if (!verifyLoadedSymOrigin(sh, probeSym)) {
+        ::dlclose(sh);
+        ::dlclose(ch);
+        continue;
+      }
+      cryptoHandle = ch;
+      sslHandle = sh;
+      break;
+    }
 #else
+    const char* cryptoLibs[] = {
       "libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so",
-#endif
       nullptr
     };
     const char* sslLibs[] = {
-#ifdef __APPLE__
-      "libssl.dylib", "libssl.3.dylib", "/opt/homebrew/opt/openssl@3/lib/libssl.dylib", "/usr/local/opt/openssl/lib/libssl.dylib",
-#else
       "libssl.so.3", "libssl.so.1.1", "libssl.so",
-#endif
       nullptr
     };
 
     for (int i = 0; cryptoLibs[i]; i++) {
-      if (::dlopen(cryptoLibs[i], RTLD_LAZY | RTLD_GLOBAL)) break;
+      if (std::strchr(cryptoLibs[i], '/') && !isTrustedRootLibPath(cryptoLibs[i])) continue;
+      void* h = ::dlopen(cryptoLibs[i], RTLD_LAZY | RTLD_GLOBAL);
+      if (h) {
+        if (verifyLoadedSymOrigin(h, "EVP_Digest")) {
+          cryptoHandle = h;
+          break;
+        }
+        ::dlclose(h);
+      }
     }
-    void* sslHandle = nullptr;
+
     for (int i = 0; sslLibs[i]; i++) {
-      sslHandle = ::dlopen(sslLibs[i], RTLD_LAZY | RTLD_LOCAL);
-      if (sslHandle) break;
+      if (std::strchr(sslLibs[i], '/') && !isTrustedRootLibPath(sslLibs[i])) continue;
+      void* h = ::dlopen(sslLibs[i], RTLD_LAZY | RTLD_LOCAL);
+      if (h) {
+        const char* probeSym = ::dlsym(h, "TLS_client_method") ? "TLS_client_method" : "SSLv23_client_method";
+        if (verifyLoadedSymOrigin(h, probeSym)) {
+          sslHandle = h;
+          break;
+        }
+        ::dlclose(h);
+      }
     }
-    if (!sslHandle) return;
+#endif
+    if (!sslHandle) {
+      if (cryptoHandle) ::dlclose(cryptoHandle);
+      return;
+    }
 
     TLS_client_method = reinterpret_cast<FnTlsClientMethod>(::dlsym(sslHandle, "TLS_client_method"));
     if (!TLS_client_method) {
@@ -543,44 +909,270 @@ class OpenSslLoader {
     SSL_CTX_free = reinterpret_cast<FnCtxFree>(::dlsym(sslHandle, "SSL_CTX_free"));
     SSL_CTX_set_verify = reinterpret_cast<FnCtxSetVerify>(::dlsym(sslHandle, "SSL_CTX_set_verify"));
     SSL_CTX_set_default_verify_paths = reinterpret_cast<FnCtxSetDefPaths>(::dlsym(sslHandle, "SSL_CTX_set_default_verify_paths"));
+    SSL_CTX_ctrl = reinterpret_cast<FnCtxCtrl>(::dlsym(sslHandle, "SSL_CTX_ctrl"));
     SSL_new = reinterpret_cast<FnSslNew>(::dlsym(sslHandle, "SSL_new"));
     SSL_free = reinterpret_cast<FnSslFree>(::dlsym(sslHandle, "SSL_free"));
     SSL_set_fd = reinterpret_cast<FnSslSetFd>(::dlsym(sslHandle, "SSL_set_fd"));
     SSL_ctrl = reinterpret_cast<FnSslCtrl>(::dlsym(sslHandle, "SSL_ctrl"));
     SSL_set1_host = reinterpret_cast<FnSslSet1Host>(::dlsym(sslHandle, "SSL_set1_host"));
+    SSL_get0_param = reinterpret_cast<FnSslGet0Param>(::dlsym(sslHandle, "SSL_get0_param"));
     SSL_connect = reinterpret_cast<FnSslConnect>(::dlsym(sslHandle, "SSL_connect"));
     SSL_read = reinterpret_cast<FnSslRead>(::dlsym(sslHandle, "SSL_read"));
     SSL_write = reinterpret_cast<FnSslWrite>(::dlsym(sslHandle, "SSL_write"));
     SSL_shutdown = reinterpret_cast<FnSslShutdown>(::dlsym(sslHandle, "SSL_shutdown"));
     SSL_pending = reinterpret_cast<FnSslPending>(::dlsym(sslHandle, "SSL_pending"));
+    SSL_get_error = reinterpret_cast<FnSslGetError>(::dlsym(sslHandle, "SSL_get_error"));
+    SSL_get_verify_result = reinterpret_cast<FnSslGetVerifyResult>(::dlsym(sslHandle, "SSL_get_verify_result"));
+    SSL_get_peer_cert = reinterpret_cast<FnSslGetPeerCert>(::dlsym(sslHandle, "SSL_get1_peer_certificate"));
+    if (!SSL_get_peer_cert) {
+      SSL_get_peer_cert = reinterpret_cast<FnSslGetPeerCert>(::dlsym(sslHandle, "SSL_get_peer_certificate"));
+    }
+
+    void* cSrc = cryptoHandle ? cryptoHandle : sslHandle;
+    X509_VERIFY_PARAM_set1_ip_asc = reinterpret_cast<FnVerifyParamSetIpAsc>(::dlsym(cSrc, "X509_VERIFY_PARAM_set1_ip_asc"));
+    if (!X509_VERIFY_PARAM_set1_ip_asc) {
+      X509_VERIFY_PARAM_set1_ip_asc = reinterpret_cast<FnVerifyParamSetIpAsc>(::dlsym(sslHandle, "X509_VERIFY_PARAM_set1_ip_asc"));
+    }
+    X509_VERIFY_PARAM_set1_host = reinterpret_cast<FnVerifyParamSetHost>(::dlsym(cSrc, "X509_VERIFY_PARAM_set1_host"));
+    if (!X509_VERIFY_PARAM_set1_host) {
+      X509_VERIFY_PARAM_set1_host = reinterpret_cast<FnVerifyParamSetHost>(::dlsym(sslHandle, "X509_VERIFY_PARAM_set1_host"));
+    }
+    X509_free = reinterpret_cast<FnX509Free>(::dlsym(cSrc, "X509_free"));
+    if (!X509_free) X509_free = reinterpret_cast<FnX509Free>(::dlsym(sslHandle, "X509_free"));
+    EVP_sha1 = reinterpret_cast<FnEvpMd>(::dlsym(cSrc, "EVP_sha1"));
+    EVP_sha256 = reinterpret_cast<FnEvpMd>(::dlsym(cSrc, "EVP_sha256"));
+    EVP_Digest = reinterpret_cast<FnEvpDigest>(::dlsym(cSrc, "EVP_Digest"));
+    EVP_MD_CTX_new = reinterpret_cast<FnMdCtxNew>(::dlsym(cSrc, "EVP_MD_CTX_new"));
+    if (!EVP_MD_CTX_new) EVP_MD_CTX_new = reinterpret_cast<FnMdCtxNew>(::dlsym(cSrc, "EVP_MD_CTX_create"));
+    EVP_MD_CTX_free = reinterpret_cast<FnMdCtxFree>(::dlsym(cSrc, "EVP_MD_CTX_free"));
+    if (!EVP_MD_CTX_free) EVP_MD_CTX_free = reinterpret_cast<FnMdCtxFree>(::dlsym(cSrc, "EVP_MD_CTX_destroy"));
+    EVP_DigestInit_ex = reinterpret_cast<FnDigestInitEx>(::dlsym(cSrc, "EVP_DigestInit_ex"));
+    EVP_DigestUpdate = reinterpret_cast<FnDigestUpdate>(::dlsym(cSrc, "EVP_DigestUpdate"));
+    EVP_DigestFinal_ex = reinterpret_cast<FnDigestFinalEx>(::dlsym(cSrc, "EVP_DigestFinal_ex"));
 
     loaded = TLS_client_method && SSL_CTX_new && SSL_CTX_free && SSL_new && SSL_free && SSL_set_fd &&
              SSL_connect && SSL_read && SSL_write;
   }
 };
 
+class Sha256Hasher {
+ public:
+  Sha256Hasher() { reset(); }
+  ~Sha256Hasher() { releaseEvp(); }
+  Sha256Hasher(const Sha256Hasher&) = delete;
+  Sha256Hasher& operator=(const Sha256Hasher&) = delete;
+
+  void reset() {
+    releaseEvp();
+    finalized_ = false;
+#ifdef __APPLE__
+    ::CC_SHA256_Init(&ccCtx_);
+    useFallback_ = false;
+#else
+    auto& ossl = OpenSslLoader::instance();
+    if (ossl.EVP_MD_CTX_new && ossl.EVP_MD_CTX_free && ossl.EVP_DigestInit_ex &&
+        ossl.EVP_DigestUpdate && ossl.EVP_DigestFinal_ex && ossl.EVP_sha256) {
+      const void* md = ossl.EVP_sha256();
+      void* ctx = md ? ossl.EVP_MD_CTX_new() : nullptr;
+      if (ctx && ossl.EVP_DigestInit_ex(ctx, md, nullptr) == 1) {
+        evpCtx_ = ctx;
+        useFallback_ = false;
+        return;
+      }
+      if (ctx) ossl.EVP_MD_CTX_free(ctx);
+    }
+    useFallback_ = true;
+    fbInit();
+#endif
+  }
+
+  void update(const uint8_t* data, size_t len) {
+    if (!data || len == 0 || finalized_) return;
+#ifdef __APPLE__
+    size_t off = 0;
+    while (off < len) {
+      CC_LONG chunk = static_cast<CC_LONG>(std::min<size_t>(len - off, 0x40000000u));
+      ::CC_SHA256_Update(&ccCtx_, data + off, chunk);
+      off += chunk;
+    }
+#else
+    if (!useFallback_ && evpCtx_) {
+      OpenSslLoader::instance().EVP_DigestUpdate(evpCtx_, data, len);
+    } else {
+      fbUpdate(data, len);
+    }
+#endif
+  }
+
+  std::string finalHex() {
+    uint8_t digest[32]{};
+    if (!finalized_) {
+      finalized_ = true;
+#ifdef __APPLE__
+      ::CC_SHA256_Final(digest, &ccCtx_);
+#else
+      if (!useFallback_ && evpCtx_) {
+        unsigned int hlen = 0;
+        OpenSslLoader::instance().EVP_DigestFinal_ex(evpCtx_, digest, &hlen);
+      } else {
+        fbFinal(digest);
+      }
+#endif
+      std::memcpy(cachedDigest_, digest, 32);
+    } else {
+      std::memcpy(digest, cachedDigest_, 32);
+    }
+    static const char* kHex = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (int i = 0; i < 32; ++i) {
+      out.push_back(kHex[(digest[i] >> 4) & 0xF]);
+      out.push_back(kHex[digest[i] & 0xF]);
+    }
+    return out;
+  }
+
+ private:
+  void releaseEvp() {
+#ifndef __APPLE__
+    if (evpCtx_) {
+      auto& ossl = OpenSslLoader::instance();
+      if (ossl.EVP_MD_CTX_free) ossl.EVP_MD_CTX_free(evpCtx_);
+      evpCtx_ = nullptr;
+    }
+#endif
+  }
+
+#ifdef __APPLE__
+  CC_SHA256_CTX ccCtx_{};
+#else
+  void* evpCtx_ = nullptr;
+  uint32_t fbState_[8]{};
+  uint64_t fbBits_ = 0;
+  uint8_t fbBuf_[64]{};
+  size_t fbBufLen_ = 0;
+
+  static inline uint32_t rotr32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+  void fbInit() {
+    static const uint32_t kIv[8] = {
+      0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    std::memcpy(fbState_, kIv, sizeof(fbState_));
+    fbBits_ = 0;
+    fbBufLen_ = 0;
+  }
+
+  void fbTransform(const uint8_t block[64]) {
+    static const uint32_t kK[64] = {
+      0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+      0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+      0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+      0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+      0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+      0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+      0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+      0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t w[64]{};
+    for (int i = 0; i < 16; ++i) {
+      w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+             (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+             (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+             static_cast<uint32_t>(block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+      uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = fbState_[0], b = fbState_[1], c = fbState_[2], d = fbState_[3];
+    uint32_t e = fbState_[4], f = fbState_[5], g = fbState_[6], h = fbState_[7];
+    for (int i = 0; i < 64; ++i) {
+      uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      uint32_t ch = (e & f) ^ ((~e) & g);
+      uint32_t t1 = h + S1 + ch + kK[i] + w[i];
+      uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      uint32_t t2 = S0 + maj;
+      h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    }
+    fbState_[0] += a; fbState_[1] += b; fbState_[2] += c; fbState_[3] += d;
+    fbState_[4] += e; fbState_[5] += f; fbState_[6] += g; fbState_[7] += h;
+  }
+
+  void fbUpdate(const uint8_t* data, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+      fbBuf_[fbBufLen_++] = data[i];
+      if (fbBufLen_ == 64) {
+        fbTransform(fbBuf_);
+        fbBits_ += 512;
+        fbBufLen_ = 0;
+      }
+    }
+  }
+
+  void fbFinal(uint8_t out[32]) {
+    fbBits_ += static_cast<uint64_t>(fbBufLen_) * 8ULL;
+    fbBuf_[fbBufLen_++] = 0x80;
+    if (fbBufLen_ > 56) {
+      while (fbBufLen_ < 64) fbBuf_[fbBufLen_++] = 0x00;
+      fbTransform(fbBuf_);
+      fbBufLen_ = 0;
+    }
+    while (fbBufLen_ < 56) fbBuf_[fbBufLen_++] = 0x00;
+    for (int s = 56; s >= 0; s -= 8) {
+      fbBuf_[fbBufLen_++] = static_cast<uint8_t>((fbBits_ >> s) & 0xFF);
+    }
+    fbTransform(fbBuf_);
+    for (int i = 0; i < 8; ++i) {
+      out[i * 4 + 0] = static_cast<uint8_t>((fbState_[i] >> 24) & 0xFF);
+      out[i * 4 + 1] = static_cast<uint8_t>((fbState_[i] >> 16) & 0xFF);
+      out[i * 4 + 2] = static_cast<uint8_t>((fbState_[i] >> 8) & 0xFF);
+      out[i * 4 + 3] = static_cast<uint8_t>(fbState_[i] & 0xFF);
+    }
+  }
+#endif
+
+  bool useFallback_ = false;
+  bool finalized_ = false;
+  uint8_t cachedDigest_[32]{};
+};
+
+inline bool sha256DigestHex(const uint8_t* data, size_t len, std::string& outHex) {
+  Sha256Hasher h;
+  h.update(data, len);
+  outHex = h.finalHex();
+  return outHex.size() == 64;
+}
+
 class SocketStream {
  public:
-  int fd = -1;
+  std::atomic<int> fd{-1};
   void* ctx = nullptr;
   void* ssl = nullptr;
+  mutable std::mutex sslMtx;
 
   ~SocketStream() { close(); }
 
   void close() {
-    auto& ossl = OpenSslLoader::instance();
-    if (ssl && ossl.loaded) {
-      if (ossl.SSL_shutdown) ossl.SSL_shutdown(ssl);
-      ossl.SSL_free(ssl);
-      ssl = nullptr;
+    std::lock_guard<std::mutex> lk(sslMtx);
+    if (ssl || ctx) {
+      auto& ossl = OpenSslLoader::instance();
+      if (ssl && ossl.loaded) {
+        if (ossl.SSL_shutdown) ossl.SSL_shutdown(ssl);
+        ossl.SSL_free(ssl);
+        ssl = nullptr;
+      }
+      if (ctx && ossl.loaded) {
+        ossl.SSL_CTX_free(ctx);
+        ctx = nullptr;
+      }
     }
-    if (ctx && ossl.loaded) {
-      ossl.SSL_CTX_free(ctx);
-      ctx = nullptr;
-    }
-    if (fd >= 0) {
-      ::close(fd);
-      fd = -1;
+    int curFd = fd.exchange(-1);
+    if (curFd >= 0) {
+      ::close(curFd);
     }
   }
 
@@ -597,10 +1189,16 @@ class SocketStream {
 
     int connectedFd = -1;
     for (struct addrinfo* p = res; p; p = p->ai_next) {
-      int s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+      int sockType = p->ai_socktype;
+#ifdef SOCK_CLOEXEC
+      sockType |= SOCK_CLOEXEC;
+#endif
+      int s = ::socket(p->ai_family, sockType, p->ai_protocol);
       if (s < 0) continue;
+      setFdCloexec(s);
 
       int flags = ::fcntl(s, F_GETFL, 0);
+      if (flags < 0) flags = 0;
       ::fcntl(s, F_SETFL, flags | O_NONBLOCK);
       int rc = ::connect(s, p->ai_addr, p->ai_addrlen);
       if (rc != 0 && errno != EINPROGRESS) {
@@ -617,18 +1215,14 @@ class SocketStream {
           continue;
         }
       }
-      ::fcntl(s, F_SETFL, flags & ~O_NONBLOCK);
       int one = 1;
       ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-      struct timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
-      ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-      ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
       connectedFd = s;
       break;
     }
     ::freeaddrinfo(res);
     if (connectedFd < 0) return false;
-    fd = connectedFd;
+    fd.store(connectedFd);
 
     if (useTls) {
       auto& ossl = OpenSslLoader::instance();
@@ -636,67 +1230,232 @@ class SocketStream {
         close();
         return false;
       }
-      ctx = ossl.SSL_CTX_new(ossl.TLS_client_method());
-      if (!ctx) {
+      void* newCtx = ossl.SSL_CTX_new(ossl.TLS_client_method());
+      if (!newCtx) {
         close();
         return false;
       }
-      if (!allowSelfSigned && ossl.SSL_CTX_set_default_verify_paths && ossl.SSL_CTX_set_verify) {
-        ossl.SSL_CTX_set_default_verify_paths(ctx);
-        ossl.SSL_CTX_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, nullptr);
+      if (ossl.SSL_CTX_ctrl) {
+        ossl.SSL_CTX_ctrl(newCtx, 123 /* SSL_CTRL_SET_MIN_PROTO_VERSION */, 0x0303 /* TLS1_2_VERSION */, nullptr);
+        ossl.SSL_CTX_ctrl(newCtx, 33 /* SSL_CTRL_MODE */, 0x1L | 0x2L /* SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER */, nullptr);
+      }
+
+      if (!allowSelfSigned) {
+        if (!ossl.SSL_CTX_set_verify || !ossl.SSL_CTX_set_default_verify_paths ||
+            !ossl.SSL_get_verify_result || !ossl.SSL_get_peer_cert || !ossl.X509_free) {
+          ossl.SSL_CTX_free(newCtx);
+          close();
+          return false;
+        }
+        if (ossl.SSL_CTX_set_default_verify_paths(newCtx) != 1) {
+          ossl.SSL_CTX_free(newCtx);
+          close();
+          return false;
+        }
+        ossl.SSL_CTX_set_verify(newCtx, 1 /* SSL_VERIFY_PEER */, nullptr);
       } else if (ossl.SSL_CTX_set_verify) {
-        ossl.SSL_CTX_set_verify(ctx, 0 /* SSL_VERIFY_NONE */, nullptr);
+        ossl.SSL_CTX_set_verify(newCtx, 0 /* SSL_VERIFY_NONE */, nullptr);
       }
-      ssl = ossl.SSL_new(ctx);
-      if (!ssl) {
+
+      void* newSsl = ossl.SSL_new(newCtx);
+      if (!newSsl) {
+        ossl.SSL_CTX_free(newCtx);
         close();
         return false;
       }
-      ossl.SSL_set_fd(ssl, fd);
-      if (ossl.SSL_ctrl) {
+      {
+        std::lock_guard<std::mutex> lk(sslMtx);
+        ctx = newCtx;
+        ssl = newSsl;
+        ossl.SSL_set_fd(ssl, connectedFd);
+      }
+
+      struct in_addr ipv4{};
+      struct in6_addr ipv6{};
+      bool isIpLit = (::inet_pton(AF_INET, host.c_str(), &ipv4) == 1) ||
+                     (::inet_pton(AF_INET6, host.c_str(), &ipv6) == 1);
+      if (!isIpLit && ossl.SSL_ctrl) {
+        std::lock_guard<std::mutex> lk(sslMtx);
         ossl.SSL_ctrl(ssl, 55 /* SSL_CTRL_SET_TLSEXT_HOSTNAME */, 0, const_cast<char*>(host.c_str()));
       }
-      if (!allowSelfSigned && ossl.SSL_set1_host) {
-        ossl.SSL_set1_host(ssl, host.c_str());
+      if (!allowSelfSigned) {
+        std::lock_guard<std::mutex> lk(sslMtx);
+        if (isIpLit) {
+          if (!ossl.SSL_get0_param || !ossl.X509_VERIFY_PARAM_set1_ip_asc) {
+            // Release lock before close()
+          } else {
+            void* vparam = ossl.SSL_get0_param(ssl);
+            if (!vparam || ossl.X509_VERIFY_PARAM_set1_ip_asc(vparam, host.c_str()) != 1) {
+              vparam = nullptr;
+            }
+            if (vparam) goto verify_configured;
+          }
+        } else if (ossl.SSL_set1_host && ossl.SSL_set1_host(ssl, host.c_str()) == 1) {
+          goto verify_configured;
+        } else if (ossl.SSL_get0_param && ossl.X509_VERIFY_PARAM_set1_host) {
+          void* vparam = ossl.SSL_get0_param(ssl);
+          if (vparam && ossl.X509_VERIFY_PARAM_set1_host(vparam, host.c_str(), host.size()) == 1) {
+            goto verify_configured;
+          }
+        }
       }
-      if (ossl.SSL_connect(ssl) != 1) {
+      if (!allowSelfSigned) {
         close();
         return false;
       }
+
+verify_configured:
+      int64_t deadline = getMonotonicMs() + timeoutMs;
+      while (true) {
+        int rc = 0;
+        int err = 0;
+        bool missingSsl = false;
+        {
+          std::lock_guard<std::mutex> lk(sslMtx);
+          if (!ssl) {
+            missingSsl = true;
+          } else {
+            rc = ossl.SSL_connect(ssl);
+            if (rc != 1 && ossl.SSL_get_error) err = ossl.SSL_get_error(ssl, rc);
+          }
+        }
+        if (missingSsl) { close(); return false; }
+        if (rc == 1) break;
+        if (err != 2 /* SSL_ERROR_WANT_READ */ && err != 3 /* SSL_ERROR_WANT_WRITE */) {
+          close();
+          return false;
+        }
+        int64_t rem = deadline - getMonotonicMs();
+        if (rem <= 0) {
+          close();
+          return false;
+        }
+        struct pollfd pfd{connectedFd, static_cast<short>(err == 3 ? POLLOUT : POLLIN), 0};
+        int pr = ::poll(&pfd, 1, static_cast<int>(rem));
+        if (pr <= 0) {
+          close();
+          return false;
+        }
+      }
+
+      if (!allowSelfSigned) {
+        std::lock_guard<std::mutex> lk(sslMtx);
+        if (!ssl || ossl.SSL_get_verify_result(ssl) != 0) {
+          // Unlock before calling close()
+        } else {
+          void* peerCert = ossl.SSL_get_peer_cert(ssl);
+          if (peerCert) {
+            ossl.X509_free(peerCert);
+            return true;
+          }
+        }
+        // fall through to close()
+      } else {
+        return true;
+      }
+      close();
+      return false;
     }
     return true;
   }
 
-  bool sendAll(const void* buf, size_t len) {
+  bool sendAll(const void* buf, size_t len, int timeoutMs = 10000) {
     const uint8_t* ptr = static_cast<const uint8_t*>(buf);
     size_t off = 0;
-    auto& ossl = OpenSslLoader::instance();
+    int64_t deadline = getMonotonicMs() + timeoutMs;
     while (off < len) {
-      ssize_t w = ssl ? ossl.SSL_write(ssl, ptr + off, static_cast<int>(len - off))
-                      : ::send(fd, ptr + off, len - off, 0);
-      if (w <= 0) return false;
-      off += static_cast<size_t>(w);
+      int curFd = -1;
+      ssize_t w = 0;
+      bool usedSsl = false;
+      int sslErr = 0;
+      int savedErrno = 0;
+      {
+        std::lock_guard<std::mutex> lk(sslMtx);
+        curFd = fd.load();
+        if (curFd < 0) return false;
+        if (ssl) {
+          usedSsl = true;
+          auto& ossl = OpenSslLoader::instance();
+          w = ossl.SSL_write(ssl, ptr + off, static_cast<int>(len - off));
+          if (w <= 0 && ossl.SSL_get_error) {
+            sslErr = ossl.SSL_get_error(ssl, static_cast<int>(w));
+          }
+        } else {
+#ifdef MSG_NOSIGNAL
+          w = ::send(curFd, ptr + off, len - off, MSG_NOSIGNAL);
+#else
+          w = ::send(curFd, ptr + off, len - off, 0);
+#endif
+          savedErrno = errno;
+        }
+      }
+      if (w > 0) {
+        off += static_cast<size_t>(w);
+        continue;
+      }
+      short waitEv = 0;
+      if (usedSsl) {
+        if (sslErr == 3 /* SSL_ERROR_WANT_WRITE */) waitEv = POLLOUT;
+        else if (sslErr == 2 /* SSL_ERROR_WANT_READ */) waitEv = POLLIN;
+        else return false;
+      } else {
+        if (savedErrno == EINTR) continue;
+        if (savedErrno == EAGAIN || savedErrno == EWOULDBLOCK) waitEv = POLLOUT;
+        else return false;
+      }
+      int64_t rem = deadline - getMonotonicMs();
+      if (rem <= 0) return false;
+      struct pollfd pfd{curFd, waitEv, 0};
+      int pr = ::poll(&pfd, 1, static_cast<int>(rem));
+      if (pr < 0 && errno == EINTR) continue;
+      if (pr <= 0) return false;
     }
     return true;
   }
 
   bool hasBufferedTlsData() const {
+    std::lock_guard<std::mutex> lk(sslMtx);
+    if (!ssl) return false;
     auto& ossl = OpenSslLoader::instance();
-    return ssl && ossl.SSL_pending && ossl.SSL_pending(ssl) > 0;
+    return ossl.SSL_pending && ossl.SSL_pending(ssl) > 0;
   }
 
   int waitReadable(int timeoutMs) const {
     if (hasBufferedTlsData()) return 1;
-    struct pollfd pfd{fd, POLLIN, 0};
+    int curFd = fd.load();
+    if (curFd < 0) return -1;
+    struct pollfd pfd{curFd, POLLIN, 0};
     int r = ::poll(&pfd, 1, timeoutMs);
     if (r < 0) return (errno == EINTR) ? 0 : -1;
     if (r == 0) return 0;
-    return (pfd.revents & (POLLIN | POLLHUP | POLLERR)) ? 1 : 0;
+    return (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) ? 1 : 0;
   }
 
-  ssize_t recvSome(void* buf, size_t cap) {
-    auto& ossl = OpenSslLoader::instance();
-    return ssl ? ossl.SSL_read(ssl, buf, static_cast<int>(cap)) : ::recv(fd, buf, cap, 0);
+  ssize_t recvSome(void* buf, size_t cap, bool* outWouldBlock = nullptr) {
+    if (outWouldBlock) *outWouldBlock = false;
+    std::lock_guard<std::mutex> lk(sslMtx);
+    int curFd = fd.load();
+    if (curFd < 0) return -1;
+    if (ssl) {
+      auto& ossl = OpenSslLoader::instance();
+      int r = ossl.SSL_read(ssl, buf, static_cast<int>(cap));
+      if (r > 0) return r;
+      int err = ossl.SSL_get_error ? ossl.SSL_get_error(ssl, r) : 0;
+      if (err == 2 /* SSL_ERROR_WANT_READ */ || err == 3 /* SSL_ERROR_WANT_WRITE */) {
+        if (outWouldBlock) *outWouldBlock = true;
+        return 0;
+      }
+      return (r == 0 || err == 6 /* SSL_ERROR_ZERO_RETURN */) ? 0 : -1;
+    }
+    ssize_t r = ::recv(curFd, buf, cap, 0);
+    if (r < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        if (outWouldBlock) *outWouldBlock = true;
+        return 0;
+      }
+      return -1;
+    }
+    return r;
   }
 };
 
@@ -704,6 +1463,80 @@ struct HttpResponse {
   int statusCode = 0;
   std::string body;
 };
+
+inline HttpResponse readHttpResponseNonBlocking(SocketStream& sock, size_t maxBytes, int timeoutMs) {
+  HttpResponse resp;
+  std::string raw;
+  char buf[8192];
+  int64_t deadline = getMonotonicMs() + timeoutMs;
+  bool eof = false;
+  while (raw.size() < maxBytes) {
+    int64_t rem = deadline - getMonotonicMs();
+    if (rem <= 0) return resp;
+    int wr = sock.waitReadable(static_cast<int>(rem));
+    if (wr <= 0) return resp;
+    bool wouldBlock = false;
+    size_t want = std::min<size_t>(sizeof(buf), maxBytes - raw.size());
+    ssize_t n = sock.recvSome(buf, want, &wouldBlock);
+    if (n > 0) {
+      raw.append(buf, static_cast<size_t>(n));
+      continue;
+    }
+    if (n == 0 && wouldBlock) continue;
+    if (n < 0) return resp;
+    eof = true;
+    break;
+  }
+  if (!eof) {
+    // Check whether more bytes remain past maxBytes; fail closed on truncation
+    bool wouldBlock = false;
+    char extra = 0;
+    ssize_t chk = sock.recvSome(&extra, 1, &wouldBlock);
+    if (chk > 0 || wouldBlock) return resp;
+  }
+
+  size_t hdrEnd = raw.find("\r\n\r\n");
+  if (hdrEnd == std::string::npos) return resp;
+  std::string hdrs = raw.substr(0, hdrEnd);
+  std::string body = raw.substr(hdrEnd + 4);
+
+  size_t lineEnd = hdrs.find("\r\n");
+  std::string statusLine = (lineEnd == std::string::npos) ? hdrs : hdrs.substr(0, lineEnd);
+  size_t sp1 = statusLine.find(' ');
+  int parsedStatus = (sp1 != std::string::npos) ? std::atoi(statusLine.c_str() + sp1 + 1) : 0;
+
+  std::string loHdrs = toLowerAscii(hdrs);
+  if (loHdrs.find("transfer-encoding: chunked") != std::string::npos) {
+    std::string decoded;
+    size_t p = 0;
+    bool sawZeroChunk = false;
+    while (p < body.size()) {
+      size_t crlf = body.find("\r\n", p);
+      if (crlf == std::string::npos) return resp;
+      size_t chunkSz = static_cast<size_t>(std::strtoul(body.substr(p, crlf - p).c_str(), nullptr, 16));
+      p = crlf + 2;
+      if (chunkSz == 0) {
+        sawZeroChunk = true;
+        break;
+      }
+      if (p + chunkSz > body.size()) return resp;
+      decoded.append(body, p, chunkSz);
+      p += chunkSz + 2;
+    }
+    if (!sawZeroChunk) return resp;
+    resp.body = std::move(decoded);
+  } else {
+    size_t clPos = loHdrs.find("\r\ncontent-length:");
+    if (clPos != std::string::npos) {
+      size_t expectedLen = static_cast<size_t>(std::strtoull(loHdrs.c_str() + clPos + 17, nullptr, 10));
+      if (body.size() < expectedLen) return resp;
+      if (body.size() > expectedLen) body.resize(expectedLen);
+    }
+    resp.body = std::move(body);
+  }
+  resp.statusCode = parsedStatus;
+  return resp;
+}
 
 inline HttpResponse httpGetBinary(
     const std::string& urlStr,
@@ -721,7 +1554,7 @@ inline HttpResponse httpGetBinary(
 
   std::ostringstream req;
   req << "GET " << u.path << " HTTP/1.1\r\n"
-      << "Host: " << u.host << ":" << u.port << "\r\n"
+      << "Host: " << formatHttpHostHeader(u) << "\r\n"
       << "User-Agent: VitrinePosixAgent/3.0\r\n"
       << "Connection: close\r\n";
   for (const auto& kv : extraHeaders) {
@@ -729,46 +1562,11 @@ inline HttpResponse httpGetBinary(
   }
   req << "\r\n";
   std::string rawReq = req.str();
-  if (!sock.sendAll(rawReq.data(), rawReq.size())) {
+  if (!sock.sendAll(rawReq.data(), rawReq.size(), timeoutMs)) {
     return resp;
   }
 
-  std::string raw;
-  char buf[8192];
-  while (raw.size() < 64 * 1024 * 1024) {
-    ssize_t n = sock.recvSome(buf, sizeof(buf));
-    if (n <= 0) break;
-    raw.append(buf, static_cast<size_t>(n));
-  }
-
-  size_t hdrEnd = raw.find("\r\n\r\n");
-  if (hdrEnd == std::string::npos) return resp;
-  std::string hdrs = raw.substr(0, hdrEnd);
-  std::string body = raw.substr(hdrEnd + 4);
-
-  size_t lineEnd = hdrs.find("\r\n");
-  std::string statusLine = (lineEnd == std::string::npos) ? hdrs : hdrs.substr(0, lineEnd);
-  size_t sp1 = statusLine.find(' ');
-  if (sp1 != std::string::npos) {
-    resp.statusCode = std::atoi(statusLine.c_str() + sp1 + 1);
-  }
-  if (toLowerAscii(hdrs).find("transfer-encoding: chunked") != std::string::npos) {
-    std::string decoded;
-    size_t p = 0;
-    while (p < body.size()) {
-      size_t crlf = body.find("\r\n", p);
-      if (crlf == std::string::npos) break;
-      size_t chunkSz = static_cast<size_t>(std::strtoul(body.substr(p, crlf - p).c_str(), nullptr, 16));
-      p = crlf + 2;
-      if (chunkSz == 0 || p + chunkSz > body.size()) break;
-      decoded.append(body, p, chunkSz);
-      p += chunkSz + 2;
-    }
-    resp.body = std::move(decoded);
-  } else {
-    resp.body = std::move(body);
-  }
-  return resp;
+  return readHttpResponseNonBlocking(sock, 64 * 1024 * 1024, timeoutMs);
 }
 
 inline HttpResponse httpPostJson(
@@ -788,7 +1586,7 @@ inline HttpResponse httpPostJson(
 
   std::ostringstream req;
   req << "POST " << u.path << " HTTP/1.1\r\n"
-      << "Host: " << u.host << ":" << u.port << "\r\n"
+      << "Host: " << formatHttpHostHeader(u) << "\r\n"
       << "User-Agent: VitrinePosixAgent/3.0\r\n"
       << "Connection: close\r\n"
       << "Content-Type: application/json\r\n"
@@ -798,63 +1596,30 @@ inline HttpResponse httpPostJson(
   }
   req << "\r\n" << jsonBody;
   std::string rawReq = req.str();
-  if (!sock.sendAll(rawReq.data(), rawReq.size())) {
+  if (!sock.sendAll(rawReq.data(), rawReq.size(), timeoutMs)) {
     return resp;
   }
 
-  std::string raw;
-  char buf[4096];
-  while (raw.size() < 4 * 1024 * 1024) {
-    ssize_t n = sock.recvSome(buf, sizeof(buf));
-    if (n <= 0) break;
-    raw.append(buf, static_cast<size_t>(n));
-  }
-
-  size_t hdrEnd = raw.find("\r\n\r\n");
-  if (hdrEnd == std::string::npos) return resp;
-  std::string hdrs = raw.substr(0, hdrEnd);
-  std::string body = raw.substr(hdrEnd + 4);
-
-  size_t lineEnd = hdrs.find("\r\n");
-  std::string statusLine = (lineEnd == std::string::npos) ? hdrs : hdrs.substr(0, lineEnd);
-  size_t sp1 = statusLine.find(' ');
-  if (sp1 != std::string::npos) {
-    resp.statusCode = std::atoi(statusLine.c_str() + sp1 + 1);
-  }
-
-  if (toLowerAscii(hdrs).find("transfer-encoding: chunked") != std::string::npos) {
-    std::string decoded;
-    size_t p = 0;
-    while (p < body.size()) {
-      size_t crlf = body.find("\r\n", p);
-      if (crlf == std::string::npos) break;
-      size_t chunkSz = static_cast<size_t>(std::strtoul(body.substr(p, crlf - p).c_str(), nullptr, 16));
-      p = crlf + 2;
-      if (chunkSz == 0 || p + chunkSz > body.size()) break;
-      decoded.append(body, p, chunkSz);
-      p += chunkSz + 2;
-    }
-    resp.body = std::move(decoded);
-  } else {
-    resp.body = std::move(body);
-  }
-  return resp;
+  return readHttpResponseNonBlocking(sock, 4 * 1024 * 1024, timeoutMs);
 }
 
 class WsClient {
  public:
   SocketStream stream;
   std::string rxBuf;
+  std::string assembled;
+  int assembledOpcode = 0;
   std::mutex sendMtx;
-  bool connected = false;
+  std::atomic<bool> connected{false};
 
   void close() {
-    if (connected) {
+    if (connected.exchange(false)) {
       sendFrame(0x8, "\x03\xe8");
-      connected = false;
     }
     stream.close();
     rxBuf.clear();
+    assembled.clear();
+    assembledOpcode = 0;
   }
 
   bool connect(
@@ -870,20 +1635,16 @@ class WsClient {
       return false;
     }
 
-    uint8_t nonce[16];
-    int urnd = ::open("/dev/urandom", O_RDONLY);
-    if (urnd >= 0) {
-      ssize_t r = ::read(urnd, nonce, sizeof(nonce));
-      (void)r;
-      ::close(urnd);
-    } else {
-      for (int i = 0; i < 16; i++) nonce[i] = static_cast<uint8_t>(std::time(nullptr) + i * 37);
+    uint8_t nonce[16]{};
+    if (!fillCsprngBytes(nonce, sizeof(nonce))) {
+      close();
+      return false;
     }
     std::string wsKey = base64Encode(nonce, sizeof(nonce));
 
     std::ostringstream req;
     req << "GET " << u.path << " HTTP/1.1\r\n"
-        << "Host: " << u.host << ":" << u.port << "\r\n"
+        << "Host: " << formatHttpHostHeader(u) << "\r\n"
         << "Upgrade: websocket\r\n"
         << "Connection: Upgrade\r\n"
         << "Sec-WebSocket-Key: " << wsKey << "\r\n"
@@ -894,20 +1655,28 @@ class WsClient {
     req << "\r\n";
 
     std::string rawReq = req.str();
-    if (!stream.sendAll(rawReq.data(), rawReq.size())) {
+    if (!stream.sendAll(rawReq.data(), rawReq.size(), timeoutMs)) {
       close();
       return false;
     }
 
     char tmp[2048];
     size_t hdrEnd = std::string::npos;
+    int64_t deadline = getMonotonicMs() + timeoutMs;
     while (rxBuf.size() < 32768) {
-      int wr = stream.waitReadable(timeoutMs);
+      int64_t rem = deadline - getMonotonicMs();
+      if (rem <= 0) {
+        close();
+        return false;
+      }
+      int wr = stream.waitReadable(static_cast<int>(rem));
       if (wr <= 0) {
         close();
         return false;
       }
-      ssize_t n = stream.recvSome(tmp, sizeof(tmp));
+      bool wouldBlock = false;
+      ssize_t n = stream.recvSome(tmp, sizeof(tmp), &wouldBlock);
+      if (n == 0 && wouldBlock) continue;
       if (n <= 0) {
         close();
         return false;
@@ -923,22 +1692,65 @@ class WsClient {
 
     std::string hdrs = rxBuf.substr(0, hdrEnd);
     rxBuf.erase(0, hdrEnd + 4);
-    if (hdrs.find("101") == std::string::npos) {
+
+    size_t firstCr = hdrs.find("\r\n");
+    std::string statusLine = (firstCr == std::string::npos) ? hdrs : hdrs.substr(0, firstCr);
+    if (statusLine.rfind("HTTP/1.1 101", 0) != 0) {
       close();
       return false;
     }
-    connected = true;
+
+    // Verify Sec-WebSocket-Accept = Base64(SHA-1(wsKey + magic))
+    std::string acceptSrc = wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    uint8_t digest[20]{};
+#ifdef __APPLE__
+    CC_SHA1(acceptSrc.data(), static_cast<CC_LONG>(acceptSrc.size()), digest);
+#else
+    auto& ossl = OpenSslLoader::instance();
+    if (ossl.EVP_Digest && ossl.EVP_sha1) {
+      const void* md = ossl.EVP_sha1();
+      unsigned int dlen = 0;
+      if (!md || ossl.EVP_Digest(acceptSrc.data(), acceptSrc.size(), digest, &dlen, md, nullptr) != 1 || dlen != 20) {
+        sha1DigestFallback(reinterpret_cast<const uint8_t*>(acceptSrc.data()), acceptSrc.size(), digest);
+      }
+    } else {
+      sha1DigestFallback(reinterpret_cast<const uint8_t*>(acceptSrc.data()), acceptSrc.size(), digest);
+    }
+#endif
+    std::string expectedAccept = base64Encode(digest, 20);
+
+    std::string gotAccept;
+    size_t pos = (firstCr == std::string::npos) ? hdrs.size() : (firstCr + 2);
+    while (pos < hdrs.size()) {
+      size_t nl = hdrs.find("\r\n", pos);
+      std::string line = (nl == std::string::npos) ? hdrs.substr(pos) : hdrs.substr(pos, nl - pos);
+      size_t col = line.find(':');
+      if (col != std::string::npos) {
+        std::string k = toLowerAscii(trimStr(line.substr(0, col)));
+        if (k == "sec-websocket-accept") {
+          gotAccept = trimStr(line.substr(col + 1));
+          break;
+        }
+      }
+      if (nl == std::string::npos) break;
+      pos = nl + 2;
+    }
+    if (gotAccept != expectedAccept) {
+      close();
+      return false;
+    }
+
+    connected.store(true);
     return true;
   }
 
-  bool sendFrame(uint8_t opcode, const std::string& payload) {
+  bool sendFrame(uint8_t opcode, const uint8_t* data, size_t plen) {
     std::lock_guard<std::mutex> lk(sendMtx);
-    if (stream.fd < 0) return false;
+    if (stream.fd.load() < 0) return false;
     std::vector<uint8_t> frame;
-    frame.reserve(payload.size() + 16);
+    frame.reserve(plen + 16);
     frame.push_back(static_cast<uint8_t>(0x80 | (opcode & 0x0F)));
 
-    size_t plen = payload.size();
     if (plen <= 125) {
       frame.push_back(static_cast<uint8_t>(0x80 | plen));
     } else if (plen <= 65535) {
@@ -952,35 +1764,42 @@ class WsClient {
       }
     }
 
-    uint8_t mask[4] = {0x3A, 0x71, 0xC9, 0x54};
-    uint32_t rnd = static_cast<uint32_t>(std::time(nullptr)) ^ static_cast<uint32_t>(::getpid());
-    mask[0] ^= static_cast<uint8_t>(rnd & 0xFF);
-    mask[1] ^= static_cast<uint8_t>((rnd >> 8) & 0xFF);
+    uint8_t mask[4]{};
+    if (!fillCsprngBytes(mask, sizeof(mask))) {
+      return false;
+    }
     frame.insert(frame.end(), mask, mask + 4);
 
-    for (size_t i = 0; i < plen; i++) {
-      frame.push_back(static_cast<uint8_t>(payload[i]) ^ mask[i & 3]);
+    if (data && plen > 0) {
+      size_t baseOff = frame.size();
+      frame.resize(baseOff + plen);
+      for (size_t i = 0; i < plen; i++) {
+        frame[baseOff + i] = data[i] ^ mask[i & 3];
+      }
     }
     return stream.sendAll(frame.data(), frame.size());
   }
 
+  bool sendFrame(uint8_t opcode, const std::string& payload) {
+    return sendFrame(opcode, reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+  }
+
   bool sendText(const std::string& text) {
-    return connected && sendFrame(0x1, text);
+    return connected.load() && sendFrame(0x1, text);
   }
 
   bool sendBinary(const uint8_t* data, size_t len) {
-    if (!connected || !data || len == 0) return false;
-    return sendFrame(0x2, std::string(reinterpret_cast<const char*>(data), len));
+    if (!connected.load() || !data || len == 0) return false;
+    return sendFrame(0x2, data, len);
   }
 
   // Returns 1 if message decoded, 0 on timeout, -1 on close/error
-  int pollMessage(int timeoutMs, std::string& outText) {
-    outText.clear();
-    if (!connected) return -1;
+  int pollMessage(int timeoutMs, std::string& outPayload, bool& outIsBinary) {
+    outPayload.clear();
+    outIsBinary = false;
+    if (!connected.load()) return -1;
 
-    std::string assembled;
-    int assembledOpcode = 0;
-
+    int64_t deadline = getMonotonicMs() + timeoutMs;
     while (true) {
       while (rxBuf.size() >= 2) {
         const uint8_t b0 = static_cast<uint8_t>(rxBuf[0]);
@@ -1020,7 +1839,7 @@ class WsClient {
         rxBuf.erase(0, hdrLen + static_cast<size_t>(plen));
 
         if (opcode == 0x8) {
-          connected = false;
+          connected.store(false);
           stream.close();
           return -1;
         }
@@ -1035,15 +1854,24 @@ class WsClient {
           assembledOpcode = opcode;
           assembled = std::move(payload);
         } else {
+          if (assembled.size() + payload.size() > 4 * 1024 * 1024) {
+            close();
+            return -1;
+          }
           assembled += payload;
         }
         if (fin && (assembledOpcode == 0x1 || assembledOpcode == 0x2)) {
-          outText = std::move(assembled);
+          outIsBinary = (assembledOpcode == 0x2);
+          outPayload = std::move(assembled);
+          assembled.clear();
+          assembledOpcode = 0;
           return 1;
         }
       }
 
-      int wr = stream.waitReadable(timeoutMs);
+      int64_t rem = deadline - getMonotonicMs();
+      if (rem < 0) rem = 0;
+      int wr = stream.waitReadable(static_cast<int>(rem));
       if (wr < 0) {
         close();
         return -1;
@@ -1052,13 +1880,27 @@ class WsClient {
         return 0;
       }
       char tmp[8192];
-      ssize_t n = stream.recvSome(tmp, sizeof(tmp));
+      bool wouldBlock = false;
+      ssize_t n = stream.recvSome(tmp, sizeof(tmp), &wouldBlock);
+      if (n == 0 && wouldBlock) {
+        if (getMonotonicMs() >= deadline) return 0;
+        continue;
+      }
       if (n <= 0) {
+        close();
+        return -1;
+      }
+      if (rxBuf.size() + static_cast<size_t>(n) > 8 * 1024 * 1024) {
         close();
         return -1;
       }
       rxBuf.append(tmp, static_cast<size_t>(n));
     }
+  }
+
+  int pollMessage(int timeoutMs, std::string& outText) {
+    bool isBin = false;
+    return pollMessage(timeoutMs, outText, isBin);
   }
 };
 

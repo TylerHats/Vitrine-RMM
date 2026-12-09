@@ -37,21 +37,101 @@ function isPlaceholderSerial(raw?: string | null): boolean {
   );
 }
 
-function detectOemVendor(manufacturer: string, biosVersion: string): 'dell' | 'lenovo' | 'hp' | 'apple' | 'other' {
-  const combined = `${manufacturer} ${biosVersion}`.toLowerCase();
-  if (combined.includes('dell')) return 'dell';
-  if (combined.includes('lenovo') || combined.includes('thinkpad') || combined.includes('thinkcentre')) return 'lenovo';
+function detectOemVendor(
+  manufacturer: string,
+  biosVersion: string,
+  model = ''
+): 'dell' | 'lenovo' | 'hp' | 'apple' | 'other' {
+  const combined = `${manufacturer} ${biosVersion} ${model}`.toLowerCase();
+  if (
+    combined.includes('dell') ||
+    /\b(latitude|optiplex|precision|poweredge|inspiron|vostro|xps)\b/.test(combined)
+  ) {
+    return 'dell';
+  }
+  if (
+    combined.includes('lenovo') ||
+    /\b(thinkpad|thinkcentre|thinkstation|thinksystem|ideapad|legion)\b/.test(combined)
+  ) {
+    return 'lenovo';
+  }
   if (
     combined.includes('hewlett') ||
     combined.includes('hp inc') ||
     /\bhp\b/.test(combined) ||
-    combined.includes('elitebook') ||
-    combined.includes('probook')
+    /\b(elitebook|probook|prodesk|elitedesk|zbook|proliant|pavilion|envy)\b/.test(combined)
   ) {
     return 'hp';
   }
-  if (combined.includes('apple') || combined.includes('macbook') || combined.includes('imac')) return 'apple';
+  if (
+    combined.includes('apple') ||
+    /\b(macbook|macbookpro|macbookair|imac|mac mini|mac studio|mac pro|xserve)\b/.test(combined) ||
+    /\bmac(1[3-9]|[2-9]\d),\d+\b/.test(combined)
+  ) {
+    return 'apple';
+  }
   return 'other';
+}
+
+const MAX_OAUTH_TOKEN_CACHE = 32;
+const oemOAuthTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
+
+function getOAuthCacheKey(vendor: 'dell' | 'hp', clientId: string, clientSecret: string): string {
+  return crypto.createHash('sha256').update(`${vendor}:${clientId}:${clientSecret}`).digest('hex');
+}
+
+function getCachedOAuthToken(cacheKey: string): string | null {
+  const cached = oemOAuthTokenCache.get(cacheKey);
+  if (cached && cached.expiresAtMs > Date.now() + 10_000) {
+    return cached.token;
+  }
+  if (cached) oemOAuthTokenCache.delete(cacheKey);
+  return null;
+}
+
+function setCachedOAuthToken(cacheKey: string, token: string, expiresInSec?: number | string): void {
+  const now = Date.now();
+  for (const [k, entry] of oemOAuthTokenCache.entries()) {
+    if (entry.expiresAtMs <= now) oemOAuthTokenCache.delete(k);
+  }
+  if (oemOAuthTokenCache.has(cacheKey)) {
+    oemOAuthTokenCache.delete(cacheKey);
+  }
+  while (oemOAuthTokenCache.size >= MAX_OAUTH_TOKEN_CACHE) {
+    const oldestKey = oemOAuthTokenCache.keys().next().value;
+    if (!oldestKey) break;
+    oemOAuthTokenCache.delete(oldestKey);
+  }
+  const ttlSec = Math.max(30, Number(expiresInSec || 3600) - 60);
+  oemOAuthTokenCache.set(cacheKey, {
+    token,
+    expiresAtMs: now + ttlSec * 1000
+  });
+}
+
+async function withOAuthTokenRetry<T extends { status: number }>(
+  cacheKey: string,
+  fetchToken: () => Promise<{ accessToken: string; expiresIn?: number | string }>,
+  requestWithToken: (accessToken: string) => Promise<T>
+): Promise<{ response: T; accessToken: string }> {
+  let token = getCachedOAuthToken(cacheKey);
+  const usedCached = Boolean(token);
+  if (!token) {
+    const fresh = await fetchToken();
+    token = fresh.accessToken;
+    setCachedOAuthToken(cacheKey, token, fresh.expiresIn);
+  }
+  let response = await requestWithToken(token);
+  if (response.status === 401) {
+    oemOAuthTokenCache.delete(cacheKey);
+    if (usedCached) {
+      const fresh = await fetchToken();
+      token = fresh.accessToken;
+      setCachedOAuthToken(cacheKey, token, fresh.expiresIn);
+      response = await requestWithToken(token);
+    }
+  }
+  return { response, accessToken: token };
 }
 
 function normalizeIsoDate(raw?: string | null): string | null {
@@ -105,37 +185,46 @@ async function queryDellWarrantyApi(
   clientId: string,
   clientSecret: string
 ): Promise<OemLookupResult> {
-  const body = new URLSearchParams({
-    grant_type: 'client_credentials',
-    client_id: clientId,
-    client_secret: clientSecret
-  }).toString();
+  const cacheKey = getOAuthCacheKey('dell', clientId, clientSecret);
+  const fetchDellToken = async () => {
+    const body = new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_id: clientId,
+      client_secret: clientSecret
+    }).toString();
 
-  const tokenRes = await safeOutboundFetch('https://apigtwb2c.us.dell.com/auth/oauth/v2/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-    body,
-    timeoutMs: 10_000,
-    allowLoopback: false,
-    allowPrivateLan: false
-  });
-  if (!tokenRes.ok) {
-    throw new Error(`Dell authentication failed (HTTP ${tokenRes.status}).`);
-  }
-  const tokenData = tokenRes.json<{ access_token?: string }>();
-  if (!tokenData?.access_token) {
-    throw new Error('Dell API did not return an access token.');
-  }
-
-  const assetRes = await safeOutboundFetch(
-    `https://apigtwb2c.us.dell.com/PROD/sbil/eapi/v5/asset-entitlements?servicetags=${encodeURIComponent(serial)}`,
-    {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${tokenData.access_token}`, Accept: 'application/json' },
-      timeoutMs: 12_000,
+    const tokenRes = await safeOutboundFetch('https://apigtwb2c.us.dell.com/auth/oauth/v2/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body,
+      timeoutMs: 10_000,
       allowLoopback: false,
       allowPrivateLan: false
+    });
+    if (!tokenRes.ok) {
+      throw new Error(`Dell authentication failed (HTTP ${tokenRes.status}).`);
     }
+    const tokenData = tokenRes.json<{ access_token?: string; expires_in?: number | string }>();
+    if (!tokenData?.access_token) {
+      throw new Error('Dell API did not return an access token.');
+    }
+    return { accessToken: tokenData.access_token, expiresIn: tokenData.expires_in };
+  };
+
+  const { response: assetRes } = await withOAuthTokenRetry(
+    cacheKey,
+    fetchDellToken,
+    (token) =>
+      safeOutboundFetch(
+        `https://apigtwb2c.us.dell.com/PROD/sbil/eapi/v5/asset-entitlements?servicetags=${encodeURIComponent(serial)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+          timeoutMs: 12_000,
+          allowLoopback: false,
+          allowPrivateLan: false
+        }
+      )
   );
   if (!assetRes.ok) {
     throw new Error(`Dell warranty query returned HTTP ${assetRes.status}.`);
@@ -254,39 +343,48 @@ async function queryHpWarrantyApi(
   apiKey: string,
   apiSecret: string
 ): Promise<OemLookupResult> {
-  const basicAuth = Buffer.from(`${apiKey}:${apiSecret}`, 'utf8').toString('base64');
-  const tokenRes = await safeOutboundFetch('https://warranty.api.hp.com/oauth/v1/token', {
-    method: 'POST',
-    headers: {
-      Authorization: `Basic ${basicAuth}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Accept: 'application/json'
-    },
-    body: 'grant_type=client_credentials',
-    timeoutMs: 10_000,
-    allowLoopback: false,
-    allowPrivateLan: false
-  });
-  if (!tokenRes.ok) {
-    throw new Error(`HP authentication failed (HTTP ${tokenRes.status}).`);
-  }
-  const tokenData = tokenRes.json<{ access_token?: string }>();
-  if (!tokenData?.access_token) {
-    throw new Error('HP API did not return an access token.');
-  }
+  const cacheKey = getOAuthCacheKey('hp', apiKey, apiSecret);
+  const fetchHpToken = async () => {
+    const basicAuth = Buffer.from(`${apiKey}:${apiSecret}`, 'utf8').toString('base64');
+    const tokenRes = await safeOutboundFetch('https://warranty.api.hp.com/oauth/v1/token', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${basicAuth}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json'
+      },
+      body: 'grant_type=client_credentials',
+      timeoutMs: 10_000,
+      allowLoopback: false,
+      allowPrivateLan: false
+    });
+    if (!tokenRes.ok) {
+      throw new Error(`HP authentication failed (HTTP ${tokenRes.status}).`);
+    }
+    const tokenData = tokenRes.json<{ access_token?: string; expires_in?: number | string }>();
+    if (!tokenData?.access_token) {
+      throw new Error('HP API did not return an access token.');
+    }
+    return { accessToken: tokenData.access_token, expiresIn: tokenData.expires_in };
+  };
 
-  const jobRes = await safeOutboundFetch('https://warranty.api.hp.com/productwarranty/v2/jobs', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${tokenData.access_token}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json'
-    },
-    body: JSON.stringify([{ sn: serial }]),
-    timeoutMs: 12_000,
-    allowLoopback: false,
-    allowPrivateLan: false
-  });
+  const { response: jobRes, accessToken } = await withOAuthTokenRetry(
+    cacheKey,
+    fetchHpToken,
+    (token) =>
+      safeOutboundFetch('https://warranty.api.hp.com/productwarranty/v2/jobs', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        },
+        body: JSON.stringify([{ sn: serial }]),
+        timeoutMs: 12_000,
+        allowLoopback: false,
+        allowPrivateLan: false
+      })
+  );
   if (!jobRes.ok) {
     throw new Error(`HP warranty query returned HTTP ${jobRes.status}.`);
   }
@@ -294,20 +392,50 @@ async function queryHpWarrantyApi(
   let offers: any[] = Array.isArray(jobData?.offers) ? jobData.offers : [];
 
   if (offers.length === 0 && jobData?.jobId) {
-    const resultRes = await safeOutboundFetch(
-      `https://warranty.api.hp.com/productwarranty/v2/jobs/${encodeURIComponent(String(jobData.jobId))}/results`,
-      {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${tokenData.access_token}`, Accept: 'application/json' },
-        timeoutMs: 12_000,
-        allowLoopback: false,
-        allowPrivateLan: false
+    const jobIdStr = encodeURIComponent(String(jobData.jobId));
+    // Poll async HP job status/results with bounded retries before yielding empty result
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 650));
       }
-    );
-    if (resultRes.ok) {
-      const resJson = resultRes.json<any>();
-      const firstItem = Array.isArray(resJson) ? resJson[0] : resJson;
-      offers = Array.isArray(firstItem?.offers) ? firstItem.offers : [];
+      const statusRes = await safeOutboundFetch(
+        `https://warranty.api.hp.com/productwarranty/v2/jobs/${jobIdStr}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+          timeoutMs: 10_000,
+          allowLoopback: false,
+          allowPrivateLan: false
+        }
+      ).catch(() => null);
+      const statusJson = statusRes?.ok ? statusRes.json<any>() : null;
+      const jobState = String(statusJson?.status || statusJson?.jobStatus || '').toLowerCase();
+      if (jobState === 'failed' || jobState === 'error') {
+        break;
+      }
+      if (!jobState || jobState === 'completed' || jobState === 'done' || attempt === 3) {
+        const resultRes = await safeOutboundFetch(
+          `https://warranty.api.hp.com/productwarranty/v2/jobs/${jobIdStr}/results`,
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+            timeoutMs: 12_000,
+            allowLoopback: false,
+            allowPrivateLan: false
+          }
+        );
+        if (resultRes.status === 202) {
+          continue;
+        }
+        if (resultRes.ok) {
+          const resJson = resultRes.json<any>();
+          const firstItem = Array.isArray(resJson) ? resJson[0] : resJson;
+          offers = Array.isArray(firstItem?.offers) ? firstItem.offers : [];
+          if (offers.length > 0 || jobState === 'completed' || jobState === 'done') {
+            break;
+          }
+        }
+      }
     }
   }
 
@@ -412,7 +540,7 @@ export async function lookupDeviceWarranty(
 }> {
   const dev = db
     .prepare(
-      `SELECT id, hostname, manufacturer, bios_version, serial_number, os_type,
+      `SELECT id, hostname, manufacturer, model, bios_version, serial_number, os_type,
               warranty_expiration, warranty_purchase_date, warranty_status, warranty_source, warranty_notes
        FROM devices WHERE id = ?`
     )
@@ -424,7 +552,8 @@ export async function lookupDeviceWarranty(
 
   const rawMfg = String(dev.manufacturer || '').trim();
   const biosHint = String(dev.bios_version || '').trim();
-  const vendor = detectOemVendor(rawMfg, biosHint);
+  const modelHint = String(dev.model || '').trim();
+  const vendor = detectOemVendor(rawMfg, biosHint, modelHint);
   const displayMfg =
     rawMfg ||
     (vendor === 'dell'
@@ -516,33 +645,38 @@ export async function lookupDeviceWarranty(
     }
   }
 
-  // Fallback: preserve manual entry if one already exists; otherwise mark Unknown without fabricating dates
-  const existingManual =
-    dev.warranty_source === 'manual' && (dev.warranty_expiration || dev.warranty_purchase_date);
+  // Fallback: preserve manual OR previously verified OEM warranty dates when lookup temporarily misses or API is unconfigured
+  const existingSource = String(dev.warranty_source || '').trim().toLowerCase();
+  const hasVerifiedPriorRecord =
+    ['manual', 'dell_api', 'lenovo_api', 'hp_api'].includes(existingSource) &&
+    Boolean(dev.warranty_expiration || dev.warranty_purchase_date);
 
-  if (existingManual) {
-    const manualStatus = computeWarrantyStatus(dev.warranty_expiration);
-    const existingRow = db.prepare('SELECT service_level FROM oem_warranties WHERE device_id = ?').get(deviceId) as
-      | { service_level?: string }
+  if (hasVerifiedPriorRecord) {
+    const preservedStatus = computeWarrantyStatus(dev.warranty_expiration);
+    const existingRow = db.prepare('SELECT service_level, manufacturer FROM oem_warranties WHERE device_id = ?').get(deviceId) as
+      | { service_level?: string; manufacturer?: string }
       | undefined;
+    const preservedSource = dev.warranty_source || existingSource;
     persistWarrantyRecord({
       deviceId,
       serial: hasValidSerial ? serial : 'Unreported',
-      manufacturer: displayMfg,
+      manufacturer: existingRow?.manufacturer || displayMfg,
       purchaseDate: dev.warranty_purchase_date || null,
       warrantyExpiry: dev.warranty_expiration || null,
-      serviceLevel: existingRow?.service_level || 'Manual Warranty Record',
-      status: manualStatus,
-      source: 'manual'
+      serviceLevel:
+        existingRow?.service_level ||
+        (preservedSource === 'manual' ? 'Manual Warranty Record' : 'Verified OEM Warranty Record'),
+      status: preservedStatus,
+      source: preservedSource
     });
     return {
       success: true,
       configured: isVendorConfigured,
-      status: manualStatus,
-      source: 'manual',
+      status: preservedStatus,
+      source: preservedSource,
       message: isVendorConfigured
-        ? 'No vendor warranty record matched; retained manual entry.'
-        : 'Vendor API credentials not configured; retained manual warranty entry.',
+        ? 'No updated vendor warranty record matched; retained existing verified warranty record.'
+        : 'Vendor API credentials not configured; retained existing verified warranty record.',
       warranty: getDeviceWarrantyRecord(deviceId)
     };
   }

@@ -50,3 +50,18 @@ export function sanitizeSafeUrl(
     return null;
   }
 }
+
+/**
+ * Sanitize an untrusted URL strictly requiring explicit `http://` or `https://`
+ * (rejecting relative paths, `javascript:`, `data:`, and malformed URLs).
+ */
+export function sanitizeHttpUrl(rawUrl?: string | null): string | null {
+  return sanitizeSafeUrl(rawUrl, false);
+}
+
+/**
+ * Safely escape a literal value for inclusion inside POSIX single-quoted shell arguments.
+ */
+export function escapeShellSingleQuote(val: string): string {
+  return String(val).replace(/'/g, "'\\''");
+}

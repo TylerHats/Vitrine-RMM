@@ -13,6 +13,9 @@ export default defineConfig({
           if (id.includes('node_modules/lucide-react')) {
             return 'icons-vendor';
           }
+          if (id.includes('node_modules/@xterm') || id.includes('node_modules/xterm')) {
+            return 'xterm-vendor';
+          }
           return undefined;
         }
       }

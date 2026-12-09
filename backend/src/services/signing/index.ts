@@ -17,6 +17,200 @@ export interface SigningResult {
   durationMs?: number;
 }
 
+const RFC7230_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9a-zA-Z]+$/;
+const FORBIDDEN_CUSTOM_HEADERS = new Set([
+  'host',
+  'content-type',
+  'content-length',
+  'authorization',
+  'transfer-encoding',
+  'connection'
+]);
+
+export function validateCustomHeaderName(name: string): boolean {
+  const trimmed = String(name || '').trim();
+  return (
+    trimmed.length > 0 &&
+    RFC7230_TOKEN_RE.test(trimmed) &&
+    !FORBIDDEN_CUSTOM_HEADERS.has(trimmed.toLowerCase())
+  );
+}
+
+function isLoopbackIntegrationAllowed(): boolean {
+  return process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true';
+}
+
+interface PeSecurityLayout {
+  eLfanew: number;
+  numSections: number;
+  sizeOfOptionalHeader: number;
+  optOffset: number;
+  magic: number;
+  checksumOffset: number;
+  secDirOffset: number;
+  sectionTableOffset: number;
+  sectionTableEnd: number;
+  certOffset: number;
+  certSize: number;
+}
+
+function parsePeSecurityLayout(buf: Buffer): { ok: true; layout: PeSecurityLayout } | { ok: false; reason: string } {
+  if (buf.length < 64 || buf[0] !== 0x4d || buf[1] !== 0x5a) {
+    return { ok: false, reason: 'Missing MZ DOS header signature.' };
+  }
+  const eLfanew = buf.readUInt32LE(0x3c);
+  if (eLfanew < 0x40 || eLfanew + 24 > buf.length) {
+    return { ok: false, reason: 'Invalid PE e_lfanew offset.' };
+  }
+  if (buf[eLfanew] !== 0x50 || buf[eLfanew + 1] !== 0x45 || buf[eLfanew + 2] !== 0x00 || buf[eLfanew + 3] !== 0x00) {
+    return { ok: false, reason: 'Missing PE\\0\\0 signature.' };
+  }
+  const numSections = buf.readUInt16LE(eLfanew + 6);
+  const sizeOfOptionalHeader = buf.readUInt16LE(eLfanew + 20);
+  const optOffset = eLfanew + 24;
+  if (sizeOfOptionalHeader < 96 || optOffset + sizeOfOptionalHeader > buf.length) {
+    return { ok: false, reason: 'Truncated or invalid PE Optional Header.' };
+  }
+  const magic = buf.readUInt16LE(optOffset);
+  let numRvaOffset: number;
+  let dataDirStart: number;
+  if (magic === 0x10b) {
+    numRvaOffset = optOffset + 92;
+    dataDirStart = optOffset + 96;
+  } else if (magic === 0x20b) {
+    numRvaOffset = optOffset + 108;
+    dataDirStart = optOffset + 112;
+  } else {
+    return { ok: false, reason: `Unsupported PE Optional Header magic (0x${magic.toString(16)}).` };
+  }
+  if (numRvaOffset + 4 > optOffset + sizeOfOptionalHeader) {
+    return { ok: false, reason: 'PE Optional Header missing NumberOfRvaAndSizes.' };
+  }
+  const numDataDirs = buf.readUInt32LE(numRvaOffset);
+  const secDirOffset = dataDirStart + 4 * 8; // IMAGE_DIRECTORY_ENTRY_SECURITY
+  if (numDataDirs <= 4 || secDirOffset + 8 > optOffset + sizeOfOptionalHeader || secDirOffset + 8 > buf.length) {
+    return { ok: false, reason: 'Signed PE binary is missing Security DataDirectory entry.' };
+  }
+  const sectionTableOffset = optOffset + sizeOfOptionalHeader;
+  const sectionTableEnd = sectionTableOffset + numSections * 40;
+  if (sectionTableEnd > buf.length) {
+    return { ok: false, reason: 'Truncated PE section header table.' };
+  }
+  const certOffset = buf.readUInt32LE(secDirOffset);
+  const certSize = buf.readUInt32LE(secDirOffset + 4);
+  return {
+    ok: true,
+    layout: {
+      eLfanew,
+      numSections,
+      sizeOfOptionalHeader,
+      optOffset,
+      magic,
+      checksumOffset: optOffset + 64,
+      secDirOffset,
+      sectionTableOffset,
+      sectionTableEnd,
+      certOffset,
+      certSize
+    }
+  };
+}
+
+function computeNormalizedPeCoreDigest(
+  buf: Buffer,
+  coreLength: number,
+  checksumOffset: number,
+  secDirOffset: number
+): Buffer {
+  const ranges = [
+    { start: checksumOffset, end: checksumOffset + 4 },
+    { start: secDirOffset, end: secDirOffset + 8 }
+  ].sort((a, b) => a.start - b.start);
+
+  const hash = crypto.createHash('sha256');
+  let cursor = 0;
+  for (const r of ranges) {
+    if (r.start > cursor) {
+      hash.update(buf.subarray(cursor, r.start));
+    }
+    hash.update(Buffer.alloc(r.end - r.start));
+    cursor = r.end;
+  }
+  if (cursor < coreLength) {
+    hash.update(buf.subarray(cursor, coreLength));
+  }
+  return hash.digest();
+}
+
+function verifySignedPeAuthenticode(buf: Buffer, originalBuf?: Buffer): { valid: boolean; reason?: string } {
+  const signedParsed = parsePeSecurityLayout(buf);
+  if (!signedParsed.ok) {
+    return { valid: false, reason: signedParsed.reason };
+  }
+  const s = signedParsed.layout;
+  if (
+    s.certOffset === 0 ||
+    s.certSize < 8 ||
+    s.certOffset < s.sectionTableEnd ||
+    s.certOffset > buf.length ||
+    s.certSize > buf.length - s.certOffset
+  ) {
+    return { valid: false, reason: 'Signed PE binary has empty or out-of-bounds Authenticode Certificate Table.' };
+  }
+  const dwCertLen = buf.readUInt32LE(s.certOffset);
+  if (dwCertLen < 8 || dwCertLen > s.certSize) {
+    return { valid: false, reason: 'Signed PE binary has invalid WIN_CERTIFICATE length header.' };
+  }
+  const trailing = buf.subarray(s.certOffset + s.certSize);
+  if (trailing.length > 7 || trailing.some((b) => b !== 0)) {
+    return { valid: false, reason: 'Signed PE binary contains unexpected trailing data after Certificate Table.' };
+  }
+
+  if (originalBuf) {
+    const origParsed = parsePeSecurityLayout(originalBuf);
+    if (!origParsed.ok) {
+      return { valid: false, reason: `Original PE payload failed validation: ${origParsed.reason}` };
+    }
+    const o = origParsed.layout;
+    if (
+      o.eLfanew !== s.eLfanew ||
+      o.magic !== s.magic ||
+      o.sizeOfOptionalHeader !== s.sizeOfOptionalHeader ||
+      o.numSections !== s.numSections
+    ) {
+      return { valid: false, reason: 'Signed PE headers/sections do not match original unsigned binary.' };
+    }
+    const origCoreLen =
+      o.certOffset > 0 && o.certOffset <= originalBuf.length && o.certSize <= originalBuf.length - o.certOffset
+        ? o.certOffset
+        : originalBuf.length;
+    if (s.certOffset < origCoreLen || s.certOffset - origCoreLen > 7) {
+      return { valid: false, reason: 'Signed PE payload length diverges from original unsigned binary.' };
+    }
+    const alignPad = buf.subarray(origCoreLen, s.certOffset);
+    if (alignPad.some((b) => b !== 0)) {
+      return { valid: false, reason: 'Signed PE contains non-zero pre-certificate alignment padding.' };
+    }
+    if (
+      !buf
+        .subarray(s.sectionTableOffset, s.sectionTableEnd)
+        .equals(originalBuf.subarray(o.sectionTableOffset, o.sectionTableEnd))
+    ) {
+      return { valid: false, reason: 'Signed PE section table was altered by signing server.' };
+    }
+    const origDigest = computeNormalizedPeCoreDigest(originalBuf, origCoreLen, o.checksumOffset, o.secDirOffset);
+    const signedDigest = computeNormalizedPeCoreDigest(buf, origCoreLen, s.checksumOffset, s.secDirOffset);
+    if (!crypto.timingSafeEqual(origDigest, signedDigest)) {
+      return {
+        valid: false,
+        reason: 'Signed PE binary hash failed integrity verification against unsigned original payload.'
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
 function normalizePs1ScriptContent(raw: string): string {
   return raw
     .replace(/^\uFEFF/, '')
@@ -41,13 +235,15 @@ export function validateSigningEndpointUrl(rawUrl: string): { valid: boolean; no
   }
   const host = parsed.hostname.toLowerCase();
   const cleanHost = host.replace(/^\[|\]$/g, '');
+  const allowLoopback = isLoopbackIntegrationAllowed();
   if (
     cleanHost === '169.254.169.254' ||
     cleanHost.startsWith('169.254.') ||
     cleanHost === 'metadata.google.internal' ||
     cleanHost === '100.100.100.200' ||
+    (!allowLoopback && (cleanHost === 'localhost' || cleanHost.endsWith('.localhost'))) ||
     (net.isIP(cleanHost) !== 0 &&
-      isBlockedOutboundIp(cleanHost, { allowLoopback: true, allowPrivateLan: true }))
+      isBlockedOutboundIp(cleanHost, { allowLoopback, allowPrivateLan: true }))
   ) {
     return { valid: false, error: 'Cloud metadata / link-local endpoints are blocked.' };
   }
@@ -111,7 +307,12 @@ export class CodeSigningService {
       rawMode === 'none' || rawMode === 'x_api_key' || rawMode === 'custom_header' || rawMode === 'bearer'
         ? rawMode
         : 'bearer';
-    const customHeader = String(row?.code_signing_custom_header || 'X-API-Key').replace(/[\r\n:]+/g, '').trim() || 'X-API-Key';
+    const rawCustomHeader = String(row?.code_signing_custom_header ?? '').trim();
+    const customHeader = rawCustomHeader
+      ? validateCustomHeaderName(rawCustomHeader)
+        ? rawCustomHeader
+        : ''
+      : 'X-API-Key';
     const timeoutRaw = Number(row?.code_signing_timeout_ms);
     const timeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw >= 3000 ? Math.min(180000, timeoutRaw) : 30000;
     const allowSelfSigned = Boolean(row?.code_signing_allow_self_signed);
@@ -131,7 +332,12 @@ export class CodeSigningService {
   ): Record<string, string> {
     if (!includeKey || !cfg.apiKey || cfg.authMode === 'none') return {};
     if (cfg.authMode === 'x_api_key') return { 'X-API-Key': cfg.apiKey };
-    if (cfg.authMode === 'custom_header') return { [cfg.customHeader]: cfg.apiKey };
+    if (cfg.authMode === 'custom_header') {
+      if (!validateCustomHeaderName(cfg.customHeader)) {
+        throw new Error('Invalid custom signing auth header name (RFC 7230 token required; reserved headers forbidden).');
+      }
+      return { [cfg.customHeader]: cfg.apiKey };
+    }
     return { Authorization: `Bearer ${cfg.apiKey}` };
   }
 
@@ -177,16 +383,16 @@ export class CodeSigningService {
         shouldSendStoredKey = false;
       }
     }
-    const authHeaders = this.buildAuthHeaders(cfg, shouldSendStoredKey);
-
     try {
+      const authHeaders = this.buildAuthHeaders(cfg, shouldSendStoredKey);
       const healthBase = check.normalizedUrl.replace(/\/sign$/i, '');
+      const allowLoopback = isLoopbackIntegrationAllowed();
       let res = await safeOutboundFetch(`${healthBase}/health`, {
         method: 'GET',
         headers: authHeaders,
         timeoutMs: Math.min(8000, cfg.timeoutMs),
         allowSelfSigned: cfg.allowSelfSigned,
-        safety: { allowLoopback: true, allowPrivateLan: true }
+        safety: { allowLoopback, allowPrivateLan: true }
       });
 
       if (res.status === 404 || res.status === 405) {
@@ -195,7 +401,7 @@ export class CodeSigningService {
           headers: authHeaders,
           timeoutMs: Math.min(8000, cfg.timeoutMs),
           allowSelfSigned: cfg.allowSelfSigned,
-          safety: { allowLoopback: true, allowPrivateLan: true }
+          safety: { allowLoopback, allowPrivateLan: true }
         });
       }
 
@@ -280,6 +486,7 @@ export class CodeSigningService {
         ? urlCheck.normalizedUrl
         : `${urlCheck.normalizedUrl}/sign`;
 
+      const allowLoopback = isLoopbackIntegrationAllowed();
       const res = await safeOutboundFetch(signTargetUrl, {
         method: 'POST',
         headers: reqHeaders,
@@ -287,7 +494,7 @@ export class CodeSigningService {
         timeoutMs: cfg.timeoutMs,
         maxBytes: 64 * 1024 * 1024,
         allowSelfSigned: cfg.allowSelfSigned,
-        safety: { allowLoopback: true, allowPrivateLan: true }
+        safety: { allowLoopback, allowPrivateLan: true }
       });
 
       if (res.status < 200 || res.status >= 300) {
@@ -334,11 +541,12 @@ export class CodeSigningService {
             signedBuffer = Buffer.from(inlineB64.trim(), 'base64');
           } else {
             const baseRoot = urlCheck.normalizedUrl.replace(/\/sign$/i, '');
+            const baseRootWithSlash = baseRoot.endsWith('/') ? baseRoot : `${baseRoot}/`;
             let downloadUrl = '';
             const rawDl = parsedJson.download_url || parsedJson.signed_url;
             if (typeof rawDl === 'string' && rawDl.trim()) {
               try {
-                const resolved = new URL(rawDl.trim(), baseRoot);
+                const resolved = new URL(rawDl.trim(), baseRootWithSlash);
                 if (resolved.origin === new URL(urlCheck.normalizedUrl).origin) {
                   downloadUrl = resolved.toString();
                 }
@@ -363,7 +571,7 @@ export class CodeSigningService {
               timeoutMs: cfg.timeoutMs,
               allowSelfSigned: cfg.allowSelfSigned,
               maxBytes: 64 * 1024 * 1024,
-              safety: { allowLoopback: true, allowPrivateLan: true }
+              safety: { allowLoopback, allowPrivateLan: true }
             });
             if (dlRes.status < 200 || dlRes.status >= 300 || !dlRes.body || dlRes.body.length === 0) {
               return {
@@ -379,7 +587,18 @@ export class CodeSigningService {
       }
 
       const parsedPath = path.parse(filePath);
-      if (parsedPath.ext.toLowerCase() === '.ps1') {
+      const extLower = parsedPath.ext.toLowerCase();
+      if (extLower === '.exe') {
+        const peCheck = verifySignedPeAuthenticode(signedBuffer, fileData);
+        if (!peCheck.valid) {
+          return {
+            success: false,
+            error: `Signed executable verification failed: ${peCheck.reason}`,
+            filename: safeFilename,
+            durationMs: Date.now() - start
+          };
+        }
+      } else if (extLower === '.ps1') {
         const decodePsBuffer = (buf: Buffer): string =>
           buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe
             ? buf.subarray(2).toString('utf16le')
@@ -387,8 +606,8 @@ export class CodeSigningService {
         const signedText = decodePsBuffer(signedBuffer);
         const sigBeginMarker = '# SIG # Begin signature block';
         const sigEndMarker = '# SIG # End signature block';
-        const sigIdx = signedText.indexOf(sigBeginMarker);
-        const sigEndIdx = signedText.indexOf(sigEndMarker);
+        const sigIdx = signedText.lastIndexOf(sigBeginMarker);
+        const sigEndIdx = signedText.lastIndexOf(sigEndMarker);
         if (sigIdx < 0 || sigEndIdx <= sigIdx) {
           return {
             success: false,
@@ -458,7 +677,8 @@ export class CodeSigningService {
     let signedPathToClean: string | undefined;
 
     try {
-      fs.writeFileSync(tmpFile, psCode, { encoding: 'utf8', mode: 0o600 });
+      const contentWithBom = psCode.startsWith('\uFEFF') ? psCode : `\uFEFF${psCode}`;
+      fs.writeFileSync(tmpFile, contentWithBom, { encoding: 'utf8', mode: 0o600 });
       const signRes = await this.signFile(tmpFile);
       signedPathToClean = signRes.signedFilePath;
 
@@ -472,14 +692,29 @@ export class CodeSigningService {
 
       const signedBytes = fs.readFileSync(signRes.signedFilePath);
       const b64 = signedBytes.toString('base64');
+      const execPolicy = effectiveStrict ? 'AllSigned' : 'RemoteSigned';
       const verifyCheck = effectiveStrict
         ? `$__vSig = Get-AuthenticodeSignature -FilePath $tmp -ErrorAction SilentlyContinue; if ($null -eq $__vSig -or $__vSig.Status -ne 'Valid') { throw "Authenticode signature verification failed (Status: $($__vSig.Status))" }; `
         : '';
 
+      const stageSetup = [
+        `$__curId = [Security.Principal.WindowsIdentity]::GetCurrent()`,
+        `$__isSys = ($__curId.User.Value -eq 'S-1-5-18')`,
+        `$__stageDir = if ($__isSys) { Join-Path $env:ProgramData 'VitrineAgent\\staging' } else { Join-Path $env:LOCALAPPDATA 'VitrineAgent\\staging' }`,
+        `if (-not (Test-Path -LiteralPath $__stageDir)) { New-Item -ItemType Directory -Path $__stageDir -Force | Out-Null }`,
+        `$__acl = New-Object System.Security.AccessControl.DirectorySecurity`,
+        `$__acl.SetAccessRuleProtection($true, $false)`,
+        `$__sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')`,
+        `$__acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($__sysSid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))`,
+        `if (-not $__isSys) { $__acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($__curId.User, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))) }`,
+        `(Get-Item -LiteralPath $__stageDir).SetAccessControl($__acl)`,
+        `$tmp = Join-Path $__stageDir ('vitrine-signed-' + [guid]::NewGuid().ToString('N') + '.ps1')`
+      ].join('; ');
+
       const wrapperCommand = [
-        `$tmp = Join-Path $env:TEMP ('vitrine-signed-' + [guid]::NewGuid().ToString('N') + '.ps1')`,
+        stageSetup,
         `$__vExit = 0`,
-        `try { [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String('${b64}')); ${verifyCheck}& powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $tmp; $__vExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 } } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }`,
+        `try { [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String('${b64}')); ${verifyCheck}& powershell.exe -NoProfile -ExecutionPolicy ${execPolicy} -File $tmp; $__vExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 } } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }`,
         `$global:LASTEXITCODE = $__vExit`
       ].join('; ');
 
@@ -563,14 +798,67 @@ export class CodeSigningService {
     return dir;
   }
 
+  public clearSignedTemplateCache(): void {
+    const cacheDir = path.join(DATA_DIR_PATH, 'signed-agent-templates');
+    try {
+      if (fs.existsSync(cacheDir)) {
+        for (const entry of fs.readdirSync(cacheDir)) {
+          const full = path.join(cacheDir, entry);
+          try {
+            const lst = fs.lstatSync(full);
+            if (!lst.isSymbolicLink() && lst.isFile()) {
+              fs.unlinkSync(full);
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+    try {
+      db.prepare("UPDATE settings SET last_signed_app_version = '' WHERE id = 1").run();
+    } catch {}
+  }
+
   public getSignedOrRawTemplatePath(filename: string): { path: string; signed: boolean } | null {
     const safeName = path.basename(filename);
-    const signedCandidate = path.join(this.getSignedTemplatesCacheDir(), safeName);
-    if (fs.existsSync(signedCandidate)) {
-      return { path: signedCandidate, signed: true };
-    }
     const rawCandidate = path.join(this.getRawWindowsAgentsDir(), safeName);
-    if (fs.existsSync(rawCandidate)) {
+    const hasRaw = fs.existsSync(rawCandidate) && fs.statSync(rawCandidate).isFile();
+
+    let settings: {
+      code_signing_enabled?: number;
+      code_signing_sign_agents?: number;
+      last_signed_app_version?: string;
+    } = {};
+    try {
+      settings =
+        (db
+          .prepare(
+            'SELECT code_signing_enabled, code_signing_sign_agents, last_signed_app_version FROM settings WHERE id = 1'
+          )
+          .get() as any) || {};
+    } catch {
+      settings = {};
+    }
+
+    const cacheEligible =
+      Number(settings.code_signing_enabled) === 1 &&
+      settings.code_signing_sign_agents !== 0 &&
+      settings.last_signed_app_version === APP_VERSION;
+
+    if (cacheEligible) {
+      const signedCandidate = path.join(this.getSignedTemplatesCacheDir(), safeName);
+      try {
+        if (fs.existsSync(signedCandidate) && !fs.lstatSync(signedCandidate).isSymbolicLink()) {
+          const signedStat = fs.statSync(signedCandidate);
+          if (signedStat.isFile() && signedStat.size > 0) {
+            if (!hasRaw || signedStat.mtimeMs >= fs.statSync(rawCandidate).mtimeMs) {
+              return { path: signedCandidate, signed: true };
+            }
+          }
+        }
+      } catch {}
+    }
+
+    if (hasRaw) {
       return { path: rawCandidate, signed: false };
     }
     return null;
@@ -594,12 +882,14 @@ export class CodeSigningService {
       return { ran: false, signedCount: 0, failedCount: 0, version: APP_VERSION };
     }
 
+    if (!settings.code_signing_enabled || !settings.code_signing_url) {
+      return { ran: false, signedCount: 0, failedCount: 0, version: APP_VERSION };
+    }
+
     if (
       !force &&
-      (!settings.code_signing_enabled ||
-        !settings.code_signing_sign_agents ||
+      (!settings.code_signing_sign_agents ||
         settings.code_signing_auto_resign_on_update === 0 ||
-        !settings.code_signing_url ||
         settings.last_signed_app_version === APP_VERSION)
     ) {
       return { ran: false, signedCount: 0, failedCount: 0, version: APP_VERSION };
@@ -620,14 +910,18 @@ export class CodeSigningService {
     for (const f of exeFiles) {
       const srcPath = path.join(rawDir, f);
       const stagedPath = path.join(stagingDir, `resign-${crypto.randomUUID().slice(0, 8)}-${f}`);
+      const tmpCachePath = path.join(cacheDir, `.${f}.tmp.${crypto.randomUUID()}`);
+      let signedFileToClean: string | undefined;
       try {
         fs.copyFileSync(srcPath, stagedPath);
         const res = await this.signFile(stagedPath);
+        signedFileToClean = res.signedFilePath;
         if (res.success && res.signedFilePath && fs.existsSync(res.signedFilePath)) {
-          fs.copyFileSync(res.signedFilePath, path.join(cacheDir, f));
+          fs.copyFileSync(res.signedFilePath, tmpCachePath);
           try {
-            fs.unlinkSync(res.signedFilePath);
+            fs.chmodSync(tmpCachePath, 0o600);
           } catch {}
+          fs.renameSync(tmpCachePath, path.join(cacheDir, f));
           signedCount++;
         } else {
           failedCount++;
@@ -635,6 +929,12 @@ export class CodeSigningService {
       } catch {
         failedCount++;
       } finally {
+        try {
+          if (fs.existsSync(tmpCachePath)) fs.unlinkSync(tmpCachePath);
+        } catch {}
+        try {
+          if (signedFileToClean && fs.existsSync(signedFileToClean)) fs.unlinkSync(signedFileToClean);
+        } catch {}
         try {
           if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath);
         } catch {}

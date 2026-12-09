@@ -1,12 +1,14 @@
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { executeOnDevice } from '../meshcentral/index.js';
+import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGenerator.js';
 import { extractJsonBetweenMarkers } from './deviceTools.js';
 
 export type OemPlatformKind = 'dell' | 'lenovo' | 'hp' | 'lvfs' | 'generic';
 
 export interface OemDriverUpdateItem {
   id: string;
+  appstreamId?: string;
   name: string;
   version: string;
   currentVersion?: string;
@@ -30,13 +32,13 @@ export function detectOemPlatform(device: any): OemPlatformKind {
   const os = String(device?.os_type || '').toLowerCase();
   const hint = `${device?.manufacturer || ''} ${device?.model || ''} ${device?.bios_version || ''}`.toLowerCase();
   if (os === 'windows') {
-    if (hint.includes('dell') || hint.includes('latitude') || hint.includes('optiplex') || hint.includes('precision') || hint.includes('poweredge')) {
+    if (/\b(dell|latitude|optiplex|precision|poweredge)\b/.test(hint)) {
       return 'dell';
     }
-    if (hint.includes('lenovo') || hint.includes('thinkpad') || hint.includes('thinkcentre') || hint.includes('thinkstation')) {
+    if (/\b(lenovo|thinkpad|thinkcentre|thinkstation)\b/.test(hint)) {
       return 'lenovo';
     }
-    if (hint.includes('hp') || hint.includes('hewlett') || hint.includes('prodesk') || hint.includes('elitebook') || hint.includes('zbook') || hint.includes('proliant')) {
+    if (/\bhp\b/.test(hint) || /\bhewlett(?:-|\s+)?packard\b/.test(hint) || /\b(prodesk|elitebook|elitedesk|zbook|probook|proliant)\b/.test(hint)) {
       return 'hp';
     }
     return 'generic';
@@ -81,10 +83,18 @@ export function getStoredOemUpdates(device: any): {
 
 function sanitizeUpdateIds(ids: string[] | undefined): string[] {
   if (!Array.isArray(ids)) return [];
-  return ids
-    .map((s) => String(s || '').trim().replace(/[^a-zA-Z0-9._:-]/g, ''))
-    .filter(Boolean)
-    .slice(0, 50);
+  const out: string[] = [];
+  for (const raw of ids) {
+    const s = String(raw || '').trim();
+    if (!s || s.includes('..') || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(s)) {
+      continue;
+    }
+    if (!out.includes(s)) {
+      out.push(s);
+    }
+    if (out.length >= 50) break;
+  }
+  return out;
 }
 
 export async function scanOemDriverUpdates(
@@ -127,34 +137,37 @@ $res = @{ platform='dell'; toolName='Dell Command | Update (dcu-cli)'; installed
 if (-not $dcu) {
   $res.message = 'dcu-cli.exe not installed. Re-scan with Auto-Install Vendor CLI checked or deploy Dell Command | Update.'
 } else {
-  $repDir = "$env:TEMP\\vitrine-dcu-report"
+  $repDir = Join-Path $env:TEMP ("vitrine-dcu-" + [guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Force -Path $repDir | Out-Null
-  $null = & $dcu /scan -report=$repDir -silent 2>&1 | Out-String
-  $xmlFile = Join-Path $repDir 'DCUApplicableUpdates.xml'
-  if (Test-Path $xmlFile) {
-    try {
-      [xml]$doc = Get-Content $xmlFile -Raw
-      $items = @($doc.updates.update)
-      $res.updates = @($items | Where-Object { $_ } | ForEach-Object {
-        @{
-          id = [string]($_.release)
-          name = [string]($_.name)
-          version = [string]($_.version)
-          category = [string]($_.category)
-          urgency = [string]($_.urgency)
-          releaseDate = [string]($_.date)
-          rebootRequired = ([string]$_.rebootRequired -eq 'true')
-          vendor = 'Dell'
-        }
-      })
-      $res.message = "Dell Command Update found $($res.updates.Count) applicable update(s)."
-    } catch {
-      $res.message = 'Dell scan ran cleanly with 0 XML updates.'
+  try {
+    $null = & $dcu /scan -report=$repDir -silent 2>&1 | Out-String
+    $xmlFile = Join-Path $repDir 'DCUApplicableUpdates.xml'
+    if (Test-Path $xmlFile) {
+      try {
+        [xml]$doc = Get-Content $xmlFile -Raw
+        $items = @($doc.updates.update)
+        $res.updates = @($items | Where-Object { $_ } | ForEach-Object {
+          @{
+            id = [string]($_.release)
+            name = [string]($_.name)
+            version = [string]($_.version)
+            category = [string]($_.category)
+            urgency = [string]($_.urgency)
+            releaseDate = [string]($_.date)
+            rebootRequired = ([string]$_.rebootRequired -eq 'true')
+            vendor = 'Dell'
+          }
+        })
+        $res.message = "Dell Command Update found $($res.updates.Count) applicable update(s)."
+      } catch {
+        $res.message = 'Dell scan ran cleanly with 0 XML updates.'
+      }
+    } else {
+      $res.message = 'Dell system drivers and firmware are up to date (0 applicable updates).'
     }
-  } else {
-    $res.message = 'Dell system drivers and firmware are up to date (0 applicable updates).'
+  } finally {
+    Remove-Item -Recurse -Force $repDir -ErrorAction SilentlyContinue
   }
-  Remove-Item -Recurse -Force $repDir -ErrorAction SilentlyContinue
 }
 Write-Output "---VITRINE_JSON_START---"
 Write-Output ($res | ConvertTo-Json -Depth 5 -Compress)
@@ -205,29 +218,32 @@ if (-not $cmsl -and -not $hpia ${autoInstall ? " -and $true" : " -and $false"}) 
 }
 $res = @{ platform='hp'; toolName='HP Image Assistant / HPCMSL'; installed=[bool]($hpia -or $cmsl); message=''; updates=@() }
 if ($hpia) {
-  $outDir = "$env:TEMP\\vitrine-hpia"
+  $outDir = Join-Path $env:TEMP ("vitrine-hpia-" + [guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-  & $hpia /Operation:Analyze /Action:List /Selection:All /Silent /ReportFolder:$outDir 2>$null | Out-Null
-  $jFile = Get-ChildItem -Path $outDir -Filter '*.json' | Select-Object -First 1
-  if ($jFile) {
-    $parsed = Get-Content $jFile.FullName -Raw | ConvertFrom-Json
-    $recs = @($parsed.HPIA.Recommendations)
-    $res.updates = @($recs | ForEach-Object {
-      @{
-        id = [string]$_.SoftPaqID
-        name = [string]$_.Name
-        version = [string]$_.TargetVersion
-        currentVersion = [string]$_.ReferenceVersion
-        category = [string]$_.Category
-        urgency = [string]$_.Severity
-        releaseDate = ''
-        rebootRequired = [bool]($_.RebootRequired)
-        vendor = 'HP'
-      }
-    })
+  try {
+    & $hpia /Operation:Analyze /Action:List /Selection:All /Silent /ReportFolder:$outDir 2>$null | Out-Null
+    $jFile = Get-ChildItem -Path $outDir -Filter '*.json' | Select-Object -First 1
+    if ($jFile) {
+      $parsed = Get-Content $jFile.FullName -Raw | ConvertFrom-Json
+      $recs = @($parsed.HPIA.Recommendations)
+      $res.updates = @($recs | ForEach-Object {
+        @{
+          id = [string]$_.SoftPaqID
+          name = [string]$_.Name
+          version = [string]$_.TargetVersion
+          currentVersion = [string]$_.ReferenceVersion
+          category = [string]$_.Category
+          urgency = [string]$_.Severity
+          releaseDate = ''
+          rebootRequired = [bool]($_.RebootRequired)
+          vendor = 'HP'
+        }
+      })
+    }
+    $res.message = "HP Image Assistant found $($res.updates.Count) recommendation(s)."
+  } finally {
+    Remove-Item -Recurse -Force $outDir -ErrorAction SilentlyContinue
   }
-  $res.message = "HP Image Assistant found $($res.updates.Count) recommendation(s)."
-  Remove-Item -Recurse -Force $outDir -ErrorAction SilentlyContinue
 } elseif ($cmsl) {
   Import-Module HPCMSL -ErrorAction SilentlyContinue
   $sp = @(Get-SoftpaqList -ErrorAction SilentlyContinue | Select-Object -First 30)
@@ -273,9 +289,12 @@ else:
         if raw.startswith("{"):
             data = json.loads(raw)
             for dev in data.get("Devices", []):
+                dev_id = str(dev.get("DeviceId") or "").strip()
                 for rel in dev.get("Releases", []):
+                    appstream_id = str(rel.get("AppstreamId") or "").strip()
                     out["updates"].append({
-                        "id": str(rel.get("AppstreamId") or rel.get("Version") or dev.get("Name")),
+                        "id": dev_id or appstream_id or str(rel.get("Version") or dev.get("Name")),
+                        "appstreamId": appstream_id,
                         "name": f"{dev.get('Name', 'Device Firmware')} ({rel.get('Summary', 'Update')})",
                         "version": str(rel.get("Version") or ""),
                         "currentVersion": str(dev.get("Version") or ""),
@@ -349,10 +368,20 @@ export async function applyOemDriverUpdates(
   output: string;
 }> {
   const platform = detectOemPlatform(device);
+  const rawIds = Array.isArray(options?.updateIds) ? options.updateIds : [];
   const cleanIds = sanitizeUpdateIds(options?.updateIds);
   const includeBios = Boolean(options?.includeBios);
   const autoReboot = Boolean(options?.autoReboot);
   const autoInstall = Boolean(options?.autoInstallTool);
+
+  if (rawIds.length > 0 && cleanIds.length === 0) {
+    return {
+      success: false,
+      platform,
+      appliedIds: [],
+      output: 'No valid update IDs provided.'
+    };
+  }
 
   if (platform === 'generic') {
     return {
@@ -369,6 +398,10 @@ export async function applyOemDriverUpdates(
   if (platform === 'dell') {
     const rebootFlag = autoReboot ? '-reboot=enable' : '-reboot=disable';
     const typeFilter = includeBios ? 'driver,firmware,bios,application' : 'driver,application';
+    const dcuApplyArgs =
+      cleanIds.length > 0
+        ? `-updatePackage=${quotePowerShellLiteral(cleanIds.join(','))} ${rebootFlag} -silent`
+        : `-updateType=${typeFilter} ${rebootFlag} -silent`;
     script = `
 $ErrorActionPreference = 'Stop'
 $dcu = @('C:\\Program Files\\Dell\\CommandUpdate\\dcu-cli.exe', 'C:\\Program Files (x86)\\Dell\\CommandUpdate\\dcu-cli.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -377,18 +410,32 @@ if (-not $dcu ${autoInstall ? " -and $true" : " -and $false"}) {
   $dcu = @('C:\\Program Files\\Dell\\CommandUpdate\\dcu-cli.exe', 'C:\\Program Files (x86)\\Dell\\CommandUpdate\\dcu-cli.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
 if (-not $dcu) { throw 'Dell Command | Update (dcu-cli.exe) is not installed on this endpoint.' }
-& $dcu /applyUpdates -updateType=${typeFilter} ${rebootFlag} -silent
+& $dcu /applyUpdates ${dcuApplyArgs}
 `;
   } else if (platform === 'lenovo') {
-    const idList = cleanIds.map((x) => `'${x}'`).join(',');
+    const idList = cleanIds.map((x) => quotePowerShellLiteral(x)).join(',');
     script = `
 $ErrorActionPreference = 'Stop'
+$mod = Get-Module -ListAvailable -Name LSUClient | Select-Object -First 1
+if (-not $mod ${autoInstall ? " -and $true" : " -and $false"}) {
+  Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force 2>$null | Out-Null
+  Install-Module -Name LSUClient -Force -Scope AllUsers -ErrorAction SilentlyContinue | Out-Null
+  $mod = Get-Module -ListAvailable -Name LSUClient | Select-Object -First 1
+}
+if (-not $mod) { throw 'PowerShell LSUClient module is not installed on this endpoint.' }
 Import-Module LSUClient
 $updates = @(Get-LSUpdate | Where-Object { $_.IsApplicable ${includeBios ? '' : "-and $_.Category -ne 'BIOS'"} })
 ${cleanIds.length > 0 ? `$wanted = @(${idList}); $updates = @($updates | Where-Object { $wanted -contains $_.ID })` : ''}
-if ($updates.Count -eq 0) { Write-Output 'No matching applicable Lenovo updates.'; exit 0 }
+if ($updates.Count -eq 0) {
+  Write-Error 'No matching applicable Lenovo updates found.'
+  exit 1
+}
 $updates | Save-LSUpdate -Verbose:$false
 $updates | Install-LSUpdate -Verbose:$false
+$needsReboot = [bool]($updates | Where-Object { $_.RebootType -and $_.RebootType -ne 0 } | Select-Object -First 1)
+if (${autoReboot ? '$true' : '$false'} -and $needsReboot) {
+  & shutdown.exe /r /t 60 /c 'Vitrine RMM: Rebooting to complete Lenovo OEM updates'
+}
 Write-Output "Applied $($updates.Count) Lenovo update(s)."
 `;
   } else if (platform === 'hp') {
@@ -400,23 +447,31 @@ $hpia = @('C:\\Program Files\\HP\\HPIA\\HPImageAssistant.exe', 'C:\\SWSetup\\HPI
 if ($hpia) {
   & $hpia /Operation:Analyze /Action:Install /Selection:All /Category:${categories} /Silent ${autoReboot ? '' : '/NoReboot'}
 } else {
-  Import-Module HPCMSL
-  Write-Output 'Select explicit HP SoftPaq IDs or install HPImageAssistant.exe for full automatic driver/firmware installation.'
+  Write-Error 'Select explicit HP SoftPaq IDs or install HPImageAssistant.exe for full automatic driver/firmware installation.'
+  exit 1
 }
 `;
     } else {
       script = `
 $ErrorActionPreference = 'Stop'
-$hpia = @('C:\\Program Files\\HP\\HPIA\\HPImageAssistant.exe', 'C:\\SWSetup\\HPImageAssistant\\HPImageAssistant.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
-if (Get-Module -ListAvailable -Name HPCMSL) {
+$cmsl = Get-Module -ListAvailable -Name HPCMSL | Select-Object -First 1
+if (-not $cmsl ${autoInstall ? " -and $true" : " -and $false"}) {
+  Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force 2>$null | Out-Null
+  Install-Module -Name HPCMSL -Force -Scope AllUsers -AcceptLicense -ErrorAction SilentlyContinue | Out-Null
+  $cmsl = Get-Module -ListAvailable -Name HPCMSL | Select-Object -First 1
+}
+if ($cmsl) {
   Import-Module HPCMSL
-  ${cleanIds.length > 0
-    ? cleanIds.map((sp) => `Get-Softpaq '${sp}' -SaveAs "$env:TEMP\\${sp}.exe" -Overwrite; Get-Softpaq '${sp}' -Action Install -Silent`).join('\n  ')
-    : "Write-Output 'Select explicit HP SoftPaq IDs or install HPImageAssistant.exe for full automatic driver/firmware installation.'"}
-} elseif ($hpia) {
-  & $hpia /Operation:Analyze /Action:Install /Selection:All /Category:${categories} /Silent ${autoReboot ? '' : '/NoReboot'}
+  $installedCount = 0
+  ${cleanIds
+    .map(
+      (sp) =>
+        `Get-Softpaq ${quotePowerShellLiteral(sp)} -Action Install -Silent; $installedCount++`
+    )
+    .join('\n  ')}
+  if ($installedCount -eq 0) { Write-Error 'No HP SoftPaq updates installed.'; exit 1 }
 } else {
-  throw 'Neither HPCMSL module nor HPImageAssistant.exe is installed on this endpoint.'
+  throw 'HPCMSL module is required to install targeted HP SoftPaq IDs; refusing to run HPImageAssistant /Selection:All when explicit updateIds were specified.'
 }
 `;
     }
@@ -424,7 +479,7 @@ if (Get-Module -ListAvailable -Name HPCMSL) {
     language = 'bash';
     const targetedLvfsCmd =
       cleanIds.length > 0
-        ? cleanIds.map((id) => `fwupdmgr update '${id}' -y --no-reboot-check`).join('\n')
+        ? cleanIds.map((id) => `fwupdmgr update -y --no-reboot-check -- ${quoteBashLiteral(id)}`).join('\n')
         : 'fwupdmgr update -y --no-reboot-check';
     script = `
 set -e

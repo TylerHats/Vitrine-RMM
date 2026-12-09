@@ -1,14 +1,17 @@
 import WebSocket from 'ws';
 import crypto from 'crypto';
+import dns from 'dns';
 import fs from 'fs';
 import net from 'net';
 import os from 'os';
 import path from 'path';
+import { Readable } from 'stream';
 import { execFile } from 'child_process';
 import { fileURLToPath } from 'url';
 import { db } from '../../db/index.js';
 import {
   decryptVaultSecret,
+  encryptVaultSecret,
   isBlockedOutboundIp,
   safeOutboundFetch,
   validateOutboundHostSafety
@@ -166,6 +169,25 @@ const PROTECTED_UNIX_PATHS = new Set([
   '/Users'
 ]);
 
+const PROTECTED_UNIX_PATHS_LOWER = new Set(Array.from(PROTECTED_UNIX_PATHS).map((p) => p.toLowerCase()));
+
+function buildPinnedWsLookup(resolvedAddresses?: string[]) {
+  if (!resolvedAddresses || resolvedAddresses.length === 0) return undefined;
+  const pinnedIp = resolvedAddresses[0];
+  const pinnedFamily = net.isIP(pinnedIp) === 6 ? 6 : 4;
+  return (
+    _host: string,
+    lookupOpts: dns.LookupOptions,
+    cb: (err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void
+  ) => {
+    if (lookupOpts && lookupOpts.all) {
+      cb(null, [{ address: pinnedIp, family: pinnedFamily }]);
+    } else {
+      cb(null, pinnedIp, pinnedFamily);
+    }
+  };
+}
+
 const PROTECTED_WINDOWS_PATHS = new Set([
   'c:',
   'c:\\',
@@ -177,6 +199,10 @@ const PROTECTED_WINDOWS_PATHS = new Set([
   'c:\\users'
 ]);
 
+function isLoopbackIntegrationAllowed(): boolean {
+  return process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true';
+}
+
 function isLoopbackExactHostname(rawUrl: string): boolean {
   try {
     const h = new URL(rawUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
@@ -184,6 +210,22 @@ function isLoopbackExactHostname(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+function shouldAllowInsecureMeshTls(allowSelfSigned: boolean | undefined, rawUrl: string): boolean {
+  return Boolean(
+    allowSelfSigned ||
+      process.env.MESHCENTRAL_ALLOW_SELF_SIGNED === 'true' ||
+      (isLoopbackIntegrationAllowed() &&
+        process.env.MESHCENTRAL_ALLOW_LOOPBACK_SELF_SIGNED === 'true' &&
+        isLoopbackExactHostname(rawUrl))
+  );
+}
+
+function isGenuineMeshNodeId(meshNodeId: string, nodeServerMap: Map<string, string>): boolean {
+  if (!meshNodeId) return false;
+  if (nodeServerMap.has(meshNodeId)) return true;
+  return !meshNodeId.startsWith('node//dev-') && !meshNodeId.startsWith('native-migrated-');
 }
 
 function validateMeshServerUrl(rawUrl: string): {
@@ -204,7 +246,7 @@ function validateMeshServerUrl(rawUrl: string): {
       host === 'metadata.google.internal' ||
       host === '100.100.100.200' ||
       host.startsWith('fe80:') ||
-      (net.isIP(host) !== 0 && isBlockedOutboundIp(host, { allowLoopback: true, allowPrivateLan: true }))
+      (net.isIP(host) !== 0 && isBlockedOutboundIp(host, { allowLoopback: isLoopbackIntegrationAllowed(), allowPrivateLan: true }))
     ) {
       return { ok: false, error: 'Link-local and cloud metadata addresses are blocked.' };
     }
@@ -284,7 +326,7 @@ function normalizeWindowsRegistryLiteralPath(regPath: string): string {
   throw new Error('Registry path must begin with HKLM\\, HKCU\\, HKU\\, HKCR\\, or HKCC\\.');
 }
 
-function canonicalizeRemotePath(rawDir: string, osType: 'windows' | 'linux' | 'macos'): string {
+export function canonicalizeRemotePath(rawDir: string, osType: 'windows' | 'linux' | 'macos'): string {
   const trimmed = String(rawDir || '').trim().replace(/\0/g, '');
   if (osType === 'windows') {
     const winInput = !trimmed || trimmed === '/' ? 'C:\\' : trimmed.replace(/\//g, '\\');
@@ -303,16 +345,20 @@ function canonicalizeRemotePath(rawDir: string, osType: 'windows' | 'linux' | 'm
 }
 
 class BoundedTtlCache<V> {
-  private map = new Map<string, { value: V; expiresAt: number }>();
+  private map = new Map<string, { value: V; expiresAt: number; bytes: number }>();
+  private totalBytes = 0;
   constructor(
     private readonly maxEntries = 200,
-    private readonly ttlMs = 15000
+    private readonly ttlMs = 15000,
+    private readonly maxTotalBytes = Infinity,
+    private readonly sizeEstimator?: (value: V) => number
   ) {}
 
   get(key: string): V | undefined {
     const entry = this.map.get(key);
     if (!entry) return undefined;
     if (Date.now() > entry.expiresAt) {
+      this.totalBytes = Math.max(0, this.totalBytes - entry.bytes);
       this.map.delete(key);
       return undefined;
     }
@@ -320,15 +366,45 @@ class BoundedTtlCache<V> {
   }
 
   set(key: string, value: V, customTtlMs?: number): void {
-    if (this.map.size >= this.maxEntries && !this.map.has(key)) {
-      const oldestKey = this.map.keys().next().value;
-      if (oldestKey !== undefined) this.map.delete(oldestKey);
+    const entryBytes = this.sizeEstimator ? Math.max(0, this.sizeEstimator(value)) : 0;
+    if (Number.isFinite(this.maxTotalBytes) && entryBytes > this.maxTotalBytes) {
+      return;
     }
-    this.map.set(key, { value, expiresAt: Date.now() + (customTtlMs ?? this.ttlMs) });
+    const existing = this.map.get(key);
+    if (existing) {
+      this.totalBytes = Math.max(0, this.totalBytes - existing.bytes);
+      this.map.delete(key);
+    }
+    while (
+      (this.map.size >= this.maxEntries ||
+        (Number.isFinite(this.maxTotalBytes) && this.totalBytes + entryBytes > this.maxTotalBytes)) &&
+      this.map.size > 0
+    ) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) break;
+      const old = this.map.get(oldestKey);
+      if (old) this.totalBytes = Math.max(0, this.totalBytes - old.bytes);
+      this.map.delete(oldestKey);
+    }
+    this.totalBytes += entryBytes;
+    this.map.set(key, { value, expiresAt: Date.now() + (customTtlMs ?? this.ttlMs), bytes: entryBytes });
   }
 
   delete(key: string): void {
-    this.map.delete(key);
+    const existing = this.map.get(key);
+    if (existing) {
+      this.totalBytes = Math.max(0, this.totalBytes - existing.bytes);
+      this.map.delete(key);
+    }
+  }
+
+  deleteByPrefix(prefix: string): void {
+    for (const [k, v] of this.map.entries()) {
+      if (k.startsWith(prefix)) {
+        this.totalBytes = Math.max(0, this.totalBytes - v.bytes);
+        this.map.delete(k);
+      }
+    }
   }
 }
 
@@ -337,6 +413,7 @@ interface FederatedSocketEntry {
   serverUrl: string;
   ws: WebSocket | null;
   connected: boolean;
+  allowSelfSigned: boolean;
   reconnectAttempts: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -800,7 +877,36 @@ export class MeshCentralBridge {
   private nodeExecQueues = new Map<string, Promise<void>>();
   private enrichingNodes = new Set<string>();
   private liveTelemetryInFlight = new Map<string, Promise<{ sampled: boolean; sample?: any; reason?: string }>>();
+  private toolErrorsByDevice = new Map<string, string | null>();
   public lastToolError: string | null = null;
+
+  public getToolError(deviceId?: string): string | null {
+    if (deviceId) {
+      return this.toolErrorsByDevice.get(deviceId) ?? null;
+    }
+    return this.lastToolError;
+  }
+
+  private setToolError(deviceId: string, err: string | null): void {
+    this.lastToolError = err;
+    if (this.toolErrorsByDevice.size > 1024) {
+      this.toolErrorsByDevice.clear();
+    }
+    this.toolErrorsByDevice.set(deviceId, err);
+  }
+
+  private attachToolError<T extends object>(value: T, deviceId: string): T & { toolError?: string | null } {
+    const err = this.toolErrorsByDevice.get(deviceId) ?? null;
+    try {
+      Object.defineProperty(value, 'toolError', {
+        value: err,
+        enumerable: false,
+        configurable: true,
+        writable: true
+      });
+    } catch {}
+    return value as T & { toolError?: string | null };
+  }
 
   // Bounded TTL caches storing ONLY real endpoint query responses
   private processCache = new BoundedTtlCache<ProcessItem[]>(150, 10000);
@@ -808,7 +914,12 @@ export class MeshCentralBridge {
   private registryCache = new BoundedTtlCache<{ subkeys: string[]; values: RegistryEntry[] }>(200, 20000);
   private taskCache = new BoundedTtlCache<ScheduledTaskItem[]>(150, 20000);
   private fileCache = new BoundedTtlCache<FileItem[]>(250, 12000);
-  private fileContentCache = new BoundedTtlCache<Buffer>(50, 120000);
+  private fileContentCache = new BoundedTtlCache<Buffer>(32, 120000, 32 * 1024 * 1024, (buf) => buf.length);
+
+  public invalidateFileCache(deviceId: string): void {
+    this.fileCache.deleteByPrefix(`${deviceId}::`);
+    this.fileContentCache.deleteByPrefix(`${deviceId}::`);
+  }
 
   constructor() {
     this.checkConfig();
@@ -852,6 +963,53 @@ export class MeshCentralBridge {
       }
     }
     this.federatedPool.clear();
+    this.nodeServerMap.clear();
+
+    for (const w of this.pendingCmdWaiters.values()) {
+      clearTimeout(w.timer);
+      try {
+        w.resolve(null);
+      } catch {}
+    }
+    this.pendingCmdWaiters.clear();
+
+    for (const w of this.pendingControlWaiters.values()) {
+      clearTimeout(w.timer);
+      try {
+        w.resolve(null);
+      } catch {}
+    }
+    this.pendingControlWaiters.clear();
+
+    for (const list of this.pendingAuthCookieWaiters.values()) {
+      for (const w of list) {
+        clearTimeout(w.timer);
+        try {
+          w.resolve(null);
+        } catch {}
+      }
+    }
+    this.pendingAuthCookieWaiters.clear();
+
+    for (const list of this.pendingSysInfoWaiters.values()) {
+      for (const w of list) {
+        clearTimeout(w.timer);
+        try {
+          w.resolve(null);
+        } catch {}
+      }
+    }
+    this.pendingSysInfoWaiters.clear();
+
+    for (const list of this.pendingNetInfoWaiters.values()) {
+      for (const w of list) {
+        clearTimeout(w.timer);
+        try {
+          w.resolve(null);
+        } catch {}
+      }
+    }
+    this.pendingNetInfoWaiters.clear();
   }
 
   private resolveConnectWaiters(ok: boolean) {
@@ -874,6 +1032,7 @@ export class MeshCentralBridge {
         if (idx >= 0) this.connectWaiters.splice(idx, 1);
         resolve(this.isConnected || Array.from(this.federatedPool.values()).some((f) => f.connected));
       }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
       this.connectWaiters.push({ resolve, timer });
     });
   }
@@ -896,7 +1055,7 @@ export class MeshCentralBridge {
         if (primary?.url && primary?.api_token) {
           serverUrl = String(primary.url).trim();
           apiToken = decryptVaultSecret(primary.api_token);
-          primaryAllowSelfSigned = primaryAllowSelfSigned || Boolean(primary.allow_self_signed);
+          primaryAllowSelfSigned = primary.allow_self_signed != null ? Boolean(primary.allow_self_signed) : primaryAllowSelfSigned;
         }
       }
 
@@ -925,7 +1084,7 @@ export class MeshCentralBridge {
           srv.id,
           srvUrl,
           srvToken,
-          Boolean(srv.allow_self_signed || settings.meshcentral_allow_self_signed)
+          Boolean(srv.allow_self_signed)
         );
       }
     } catch (e: any) {
@@ -994,7 +1153,7 @@ export class MeshCentralBridge {
                       amt_version = CASE WHEN ? != '' THEN ? ELSE amt_version END,
                       edr_name = CASE WHEN ? != '' THEN ? ELSE edr_name END,
                       edr_status = CASE WHEN ? != '' THEN ? ELSE edr_status END,
-                      pending_reboot = ?,
+                      pending_reboot = CASE WHEN ? = 1 THEN 1 ELSE pending_reboot END,
                       logged_in_user = CASE WHEN ? != '' THEN ? ELSE logged_in_user END,
                       last_seen = CASE WHEN ? = 'online' THEN ? ELSE last_seen END
                   WHERE id = ?
@@ -1248,6 +1407,7 @@ export class MeshCentralBridge {
         this.initLiveConnection(serverUrl, apiToken, allowSelfSigned);
       }
     }, delayMs);
+    if (typeof this.reconnectTimer.unref === 'function') this.reconnectTimer.unref();
   }
 
   private initLiveConnection(serverUrl: string, apiToken: string, allowSelfSigned = false) {
@@ -1264,7 +1424,7 @@ export class MeshCentralBridge {
 
     void (async () => {
       const dnsSafety = await validateOutboundHostSafety(normalizedUrl, {
-        allowLoopback: true,
+        allowLoopback: isLoopbackIntegrationAllowed(),
         allowPrivateLan: true
       });
       if (epoch !== this.configEpoch || !this.isConfigured) return;
@@ -1278,13 +1438,11 @@ export class MeshCentralBridge {
       try {
         const { wsUrl, headers } = buildMeshWsAuthParams(normalizedUrl, apiToken, check.loginKey);
 
-        const allowInsecure =
-          allowSelfSigned ||
-          process.env.MESHCENTRAL_ALLOW_SELF_SIGNED === 'true' ||
-          isLoopbackExactHostname(normalizedUrl);
+        const allowInsecure = shouldAllowInsecureMeshTls(allowSelfSigned, normalizedUrl);
 
         const ws = new WebSocket(wsUrl, {
           headers,
+          lookup: buildPinnedWsLookup(dnsSafety.resolvedAddresses) as any,
           rejectUnauthorized: !allowInsecure,
           handshakeTimeout: 5000
         });
@@ -1292,17 +1450,19 @@ export class MeshCentralBridge {
 
         ws.on('open', () => {
           if (this.meshWs !== ws) return;
+          (ws as any)._socket?.unref?.();
           this.isConnected = true;
           this.reconnectAttempts = 0;
           this.lastConnectionError = null;
           try {
             ws.send(JSON.stringify({ action: 'nodes' }));
           } catch {}
-          setTimeout(() => {
+          const openAckTimer = setTimeout(() => {
             if (this.meshWs === ws && this.isConnected) {
               this.resolveConnectWaiters(true);
             }
           }, 150);
+          if (typeof openAckTimer.unref === 'function') openAckTimer.unref();
           console.log(`[MeshCentralBridge] Connected to live MeshCentral server (${normalizedUrl})`);
         });
 
@@ -1341,15 +1501,17 @@ export class MeshCentralBridge {
       serverUrl: normalizedUrl,
       ws: null,
       connected: false,
+      allowSelfSigned,
       reconnectAttempts: 0,
       reconnectTimer: null
     };
     entry.serverUrl = normalizedUrl;
+    entry.allowSelfSigned = allowSelfSigned;
     this.federatedPool.set(serverId, entry);
 
     void (async () => {
       const dnsSafety = await validateOutboundHostSafety(normalizedUrl, {
-        allowLoopback: true,
+        allowLoopback: isLoopbackIntegrationAllowed(),
         allowPrivateLan: true
       });
       if (epoch !== this.configEpoch || !this.federatedPool.has(serverId)) return;
@@ -1359,20 +1521,19 @@ export class MeshCentralBridge {
       }
 
       const { wsUrl, headers } = buildMeshWsAuthParams(normalizedUrl, apiToken, check.loginKey);
-      const allowInsecure =
-        allowSelfSigned ||
-        process.env.MESHCENTRAL_ALLOW_SELF_SIGNED === 'true' ||
-        isLoopbackExactHostname(normalizedUrl);
+      const allowInsecure = shouldAllowInsecureMeshTls(allowSelfSigned, normalizedUrl);
 
       try {
         const ws = new WebSocket(wsUrl, {
           headers,
+          lookup: buildPinnedWsLookup(dnsSafety.resolvedAddresses) as any,
           rejectUnauthorized: !allowInsecure,
           handshakeTimeout: 5000
         });
         entry.ws = ws;
 
         ws.on('open', () => {
+          (ws as any)._socket?.unref?.();
           entry.connected = true;
           entry.reconnectAttempts = 0;
           try {
@@ -1395,8 +1556,10 @@ export class MeshCentralBridge {
           if (!this.federatedPool.has(serverId)) return;
           const delay = Math.min(30000, 3000 * Math.pow(2, Math.min(4, entry.reconnectAttempts++)));
           entry.reconnectTimer = setTimeout(() => {
+            entry.reconnectTimer = null;
             this.initFederatedSocket(serverId, serverUrl, apiToken, allowSelfSigned);
           }, delay);
+          if (typeof entry.reconnectTimer.unref === 'function') entry.reconnectTimer.unref();
         });
       } catch {}
     })();
@@ -1419,10 +1582,12 @@ export class MeshCentralBridge {
       if (ownerId && ownerId !== 'primary') {
         const fed = this.federatedPool.get(ownerId);
         if (fed?.ws && fed.ws.readyState === WebSocket.OPEN) {
-          let srvAllow = settingsAllow;
+          let srvAllow = fed.allowSelfSigned;
           try {
             const row = db.prepare('SELECT allow_self_signed FROM mesh_servers WHERE id = ?').get(ownerId) as any;
-            srvAllow = Boolean(row?.allow_self_signed || settingsAllow);
+            if (row && row.allow_self_signed != null) {
+              srvAllow = Boolean(row.allow_self_signed);
+            }
           } catch {}
           return { sock: fed.ws, serverUrl: fed.serverUrl, serverId: ownerId, allowSelfSigned: srvAllow };
         }
@@ -1433,7 +1598,7 @@ export class MeshCentralBridge {
     }
     for (const [fedId, fed] of this.federatedPool) {
       if (fed.ws && fed.ws.readyState === WebSocket.OPEN) {
-        return { sock: fed.ws, serverUrl: fed.serverUrl, serverId: fedId, allowSelfSigned: settingsAllow };
+        return { sock: fed.ws, serverUrl: fed.serverUrl, serverId: fedId, allowSelfSigned: fed.allowSelfSigned };
       }
     }
     return { sock: null, serverUrl: this.connectedServerUrl, serverId: 'primary', allowSelfSigned: settingsAllow };
@@ -1644,6 +1809,22 @@ export class MeshCentralBridge {
   }
 
   private execLocalBash(command: string, envVars?: Record<string, string>, timeoutMs = 8000): Promise<{ exitCode: number; output: string }> {
+    const cleanEnv: Record<string, string> = {};
+    for (const key of ['PATH', 'HOME', 'LANG', 'TERM', 'LC_ALL', 'USER', 'LOGNAME']) {
+      if (typeof process.env[key] === 'string') {
+        cleanEnv[key] = process.env[key] as string;
+      }
+    }
+    if (!cleanEnv.PATH) {
+      cleanEnv.PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+    }
+    if (envVars) {
+      for (const [k, v] of Object.entries(envVars)) {
+        if (/^VITRINE_PARAM_[A-Z0-9_]{1,64}$/.test(k) && v !== undefined && v !== null) {
+          cleanEnv[k] = String(v);
+        }
+      }
+    }
     return new Promise((resolve) => {
       execFile(
         '/bin/bash',
@@ -1651,7 +1832,7 @@ export class MeshCentralBridge {
         {
           timeout: timeoutMs,
           maxBuffer: 2 * 1024 * 1024,
-          env: { ...process.env, ...(envVars || {}) }
+          env: cleanEnv
         },
         (err, stdout, stderr) => {
           const combined = `${stdout || ''}${stderr ? (stdout ? '\n' : '') + stderr : ''}`.trimEnd();
@@ -1764,11 +1945,15 @@ export class MeshCentralBridge {
 
     // Build shell-appropriate environment variable assignments (zero code interpolation!)
     let envPrefix = '';
+    const filteredEnv: Record<string, string> = {};
     const batchEnvLines: string[] = [];
     if (options?.env && Object.keys(options.env).length > 0) {
-      const validEnvEntries = Object.entries(options.env).filter(([k]) =>
-        /^(VITRINE_PARAM_[A-Z0-9_]{1,64}|VITRINE_ELEV_(USER|PASS))$/.test(k)
+      const validEnvEntries = Object.entries(options.env).filter(
+        ([k, v]) => /^(VITRINE_PARAM_[A-Z0-9_]{1,64}|VITRINE_ELEV_(USER|PASS))$/.test(k) && v !== undefined && v !== null
       );
+      for (const [k, v] of validEnvEntries) {
+        filteredEnv[k] = String(v);
+      }
       if (validEnvEntries.length > 0) {
         if (osType === 'windows' && shell === 'batch') {
           for (const [k, v] of validEnvEntries) {
@@ -1791,11 +1976,15 @@ export class MeshCentralBridge {
     }
 
     // 1. Primary Native Transport: Persistent Vitrine Agent WebSocket Hub (WSS direct RPC without MeshCentral dependency)
+    const transportShell = shell === 'python' ? (osType === 'windows' ? 'powershell' : 'bash') : shell;
     if (agentSocketHub.isConnected(dev.id)) {
+      const hasFilteredEnv = Object.keys(filteredEnv).length > 0;
       const wsRes = await agentSocketHub.executeRpcCommand(dev.id, {
-        command: `${envPrefix}${execCommand}`,
-        shell,
-        timeoutMs
+        command: execCommand,
+        shell: transportShell,
+        runAs,
+        timeoutMs,
+        ...(hasFilteredEnv ? { env: filteredEnv } : {})
       });
       if (wsRes !== null) {
         return wsRes;
@@ -1803,7 +1992,7 @@ export class MeshCentralBridge {
     }
 
     // 1b. Legacy Fallback: MeshCentral 2 `/control.ashx` (`runcommands` serialized per-node via `enqueueNodeCommand`)
-    const isGenuineMeshNode = !meshNodeId.startsWith('node//dev-') || this.nodeServerMap.has(meshNodeId);
+    const isGenuineMeshNode = isGenuineMeshNodeId(meshNodeId, this.nodeServerMap);
     const sock = isGenuineMeshNode ? this.getOpenSocketForNode(meshNodeId) : null;
     if (sock && sock.readyState === WebSocket.OPEN && dev.mesh_node_id && isGenuineMeshNode) {
       const runLiveOnce = async () =>
@@ -1909,12 +2098,21 @@ export class MeshCentralBridge {
     // 3. Enrolled Remote Vitrine Companion Agent Queue (`agent_tasks`)
     if (dev.agent_auth_token && !options?.noQueue) {
       const taskId = `task-cmd-${crypto.randomUUID()}`;
+      const encryptedEnv: Record<string, string> = {};
+      if (options?.env) {
+        for (const [k, v] of Object.entries(options.env)) {
+          if (v !== undefined && v !== null) {
+            encryptedEnv[k] = encryptVaultSecret(String(v));
+          }
+        }
+      }
       const taskPayloadJson = JSON.stringify({
         executionId: options?.executionId || undefined,
         language: shell,
         shell,
         code: command,
-        env: options?.env || {},
+        env: {},
+        ...(Object.keys(encryptedEnv).length > 0 ? { encryptedEnv } : {}),
         runAs,
         timeoutSec: Math.ceil(timeoutMs / 1000)
       });
@@ -2001,7 +2199,7 @@ export class MeshCentralBridge {
     }
 
     const meshNodeId = dev.mesh_node_id || dev.id;
-    const isGenuineMeshNode = !meshNodeId.startsWith('node//dev-') || this.nodeServerMap.has(meshNodeId);
+    const isGenuineMeshNode = isGenuineMeshNodeId(meshNodeId, this.nodeServerMap);
     if (!isGenuineMeshNode || !dev.mesh_node_id) {
       return null;
     }
@@ -2047,12 +2245,17 @@ export class MeshCentralBridge {
             : 6
         : 1;
     const tunnelId = crypto.randomBytes(6).toString('hex');
-    const allowInsecure =
-      allowSelfSigned ||
-      process.env.MESHCENTRAL_ALLOW_SELF_SIGNED === 'true' ||
-      isLoopbackExactHostname(serverUrl);
+    const allowInsecure = shouldAllowInsecureMeshTls(allowSelfSigned, serverUrl);
     const wsOrigin = serverUrl.replace(/^http/i, 'ws').replace(/\/$/, '');
     const relayUrl = `${wsOrigin}/meshrelay.ashx?browser=1&p=${protocol}&nodeid=${encodeURIComponent(meshNodeId)}&id=${tunnelId}&auth=${encodeURIComponent(cookiePair.cookie)}`;
+    const relayDnsSafety = await validateOutboundHostSafety(serverUrl, {
+      allowLoopback: isLoopbackIntegrationAllowed(),
+      allowPrivateLan: true
+    });
+    if (!relayDnsSafety.safe) {
+      opts.onError?.(relayDnsSafety.reason || 'MeshCentral relay host blocked by outbound safety policy.');
+      return null;
+    }
 
     // Instruct MeshCentral agent to join the rendezvous tunnel on `meshrelay.ashx`
     try {
@@ -2075,6 +2278,7 @@ export class MeshCentralBridge {
       let resolvedHandle = false;
       let closed = false;
       const relayWs = new WebSocket(relayUrl, {
+        lookup: buildPinnedWsLookup(relayDnsSafety.resolvedAddresses) as any,
         rejectUnauthorized: !allowInsecure,
         handshakeTimeout: 8000
       });
@@ -2938,16 +3142,20 @@ VITRINE_PY`;
     actorUsername = 'admin'
   ): Promise<{ dispatched: boolean; success: boolean; live: boolean; output: string }> {
     const osType = this.getDeviceOs(deviceId);
+    const winLockCmd =
+      `$sid = (Add-Type -MemberDefinition '[DllImport("kernel32.dll")]public static extern uint WTSGetActiveConsoleSessionId();[DllImport("wtsapi32.dll",SetLastError=true)]public static extern bool WTSDisconnectSession(IntPtr hServer,int SessionId,bool bWait);' -Name 'WtsLock' -Namespace 'Win32' -PassThru)::WTSGetActiveConsoleSessionId(); ` +
+      `if ($sid -ne [uint32]::MaxValue -and [Win32.WtsLock]::WTSDisconnectSession([IntPtr]::Zero, [int]$sid, $false)) { Write-Output ('SESSION_LOCKED:' + $sid) } ` +
+      `else { & rundll32.exe user32.dll,LockWorkStation; Write-Output 'WORKSTATION_LOCK_DISPATCHED' }`;
     const lockCmd =
       osType === 'windows'
-        ? `rundll32.exe user32.dll,LockWorkStation`
+        ? winLockCmd
         : osType === 'macos'
           ? `"/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession" -suspend 2>/dev/null || pmset displaysleepnow`
           : `loginctl lock-sessions 2>/dev/null || xdg-screensaver lock 2>/dev/null || gnome-screensaver-command -l 2>/dev/null || true`;
 
     const res = await this.executeCommandOnNode(deviceId, lockCmd, {
-      runAs: osType === 'windows' ? 'user' : 'system',
-      timeoutMs: 8000
+      runAs: 'system',
+      timeoutMs: 12000
     });
     const ok = (res.live && res.exitCode === 0) || Boolean(res.queued);
 
@@ -2988,11 +3196,11 @@ VITRINE_PY`;
     let script = '';
     if (osType === 'windows') {
       const accLit = quotePowerShellLiteral(opts.accountName);
-      const passLit = quotePowerShellLiteral(opts.password);
       const lines: string[] = [
         `$ErrorActionPreference = 'Stop'`,
         `$Acc = ${accLit}`,
-        `$Sec = ConvertTo-SecureString ${passLit} -AsPlainText -Force`,
+        `if ([string]::IsNullOrEmpty($env:VITRINE_PARAM_LAPS_PW)) { throw 'Missing VITRINE_PARAM_LAPS_PW environment secret.' }`,
+        `$Sec = ConvertTo-SecureString $env:VITRINE_PARAM_LAPS_PW -AsPlainText -Force`,
         `$Existing = Get-LocalUser -Name $Acc -ErrorAction SilentlyContinue`,
         opts.autoCreateAccount
           ? `if ($Existing) { Set-LocalUser -Name $Acc -Password $Sec; Enable-LocalUser -Name $Acc } else { New-LocalUser -Name $Acc -Password $Sec -PasswordNeverExpires:$false -Description 'Managed by Vitrine RMM LAPS' | Out-Null; Add-LocalGroupMember -Group 'Administrators' -Member $Acc -ErrorAction SilentlyContinue }`
@@ -3020,7 +3228,6 @@ VITRINE_PY`;
       }
       script = lines.join('; ');
     } else if (osType === 'macos') {
-      const passB64 = Buffer.from(opts.password, 'utf8').toString('base64');
       const prevAcc =
         opts.previousAccountName &&
         opts.previousAccountName !== opts.accountName &&
@@ -3028,11 +3235,13 @@ VITRINE_PY`;
           ? opts.previousAccountName
           : '';
       const cleanupAction = opts.cleanupOldAccountAction || 'keep';
-      // Pass password securely via PTY / stdin inside python3 so it NEVER appears in process argv (M-8)
+      // Pass password securely via environment variable + PTY/stdin inside python3 so it NEVER appears in script body or argv
       script = `python3 - ${quoteBashLiteral(opts.accountName)} ${opts.autoCreateAccount ? '1' : '0'} ${quoteBashLiteral(prevAcc)} ${quoteBashLiteral(cleanupAction)} <<'PYMACLAPS'
-import base64, os, pty, select, subprocess, sys, time
+import os, pty, select, subprocess, sys, time
 acc, auto_create, prev_acc, cleanup_act = sys.argv[1], sys.argv[2] == "1", sys.argv[3], sys.argv[4]
-pw = base64.b64decode("${passB64}").decode("utf-8")
+pw = os.environ.get("VITRINE_PARAM_LAPS_PW", "")
+if not pw:
+    raise SystemExit(1)
 exists = subprocess.run(["id", "-u", acc], capture_output=True).returncode == 0
 if not exists:
     if not auto_create:
@@ -3075,7 +3284,6 @@ print("LAPS_ROTATE_OK")
 PYMACLAPS`;
     } else {
       const accBash = quoteBashLiteral(opts.accountName);
-      const passB64 = Buffer.from(`${opts.accountName}:${opts.password}\n`, 'utf8').toString('base64');
       let cleanupCmd = '';
       if (
         opts.previousAccountName &&
@@ -3089,13 +3297,14 @@ PYMACLAPS`;
           cleanupCmd = ` && (usermod -L -s /usr/sbin/nologin ${prevBash} 2>/dev/null || usermod -L ${prevBash} 2>/dev/null || true)`;
         }
       }
-      script = `(id -u ${accBash} >/dev/null 2>&1 || (${opts.autoCreateAccount ? `useradd -m -s /bin/bash ${accBash} && (usermod -aG sudo ${accBash} 2>/dev/null || usermod -aG wheel ${accBash} 2>/dev/null || true)` : 'exit 2'})) && printf '%s' '${passB64}' | base64 -d | chpasswd${cleanupCmd} && echo "LAPS_ROTATE_OK"`;
+      script = `[ -n "$VITRINE_PARAM_LAPS_PW" ] || { echo "Missing VITRINE_PARAM_LAPS_PW" >&2; exit 1; } && (id -u ${accBash} >/dev/null 2>&1 || (${opts.autoCreateAccount ? `useradd -m -s /bin/bash ${accBash} && (usermod -aG sudo ${accBash} 2>/dev/null || usermod -aG wheel ${accBash} 2>/dev/null || true)` : 'exit 2'})) && printf '%s:%s\\n' ${accBash} "$VITRINE_PARAM_LAPS_PW" | chpasswd${cleanupCmd} && echo "LAPS_ROTATE_OK"`;
     }
 
     const res = await this.executeCommandOnNode(deviceId, script, {
       runAs: 'system',
       timeoutMs: 15000,
-      noQueue: true
+      noQueue: true,
+      env: { VITRINE_PARAM_LAPS_PW: opts.password }
     });
     const verifiedLive = res.live && res.exitCode === 0 && res.output.includes('LAPS_ROTATE_OK');
     if (!verifiedLive && res.taskId) {
@@ -3137,13 +3346,11 @@ PYMACLAPS`;
     return this.dispatchRawNodeOffboard(meshNodeId, opts.lapsAccountName, opts.lapsAction, osType, deviceId);
   }
 
-  public dispatchRawNodeOffboard(
-    meshNodeId: string,
+  private buildOffboardCommand(
     lapsAccountName: string,
     lapsAction: string,
-    osType: 'windows' | 'linux' | 'macos' = 'windows',
-    deviceId?: string
-  ): boolean {
+    osType: 'windows' | 'linux' | 'macos'
+  ): { safeAcc: string; safeServiceName: string; targetCmd: string } {
     const safeAcc = SAFE_ACCOUNT_NAME_REGEX.test(lapsAccountName) ? lapsAccountName : 'LocalAdmin';
     let safeServiceName = 'VitrineAgent';
     try {
@@ -3168,7 +3375,6 @@ PYMACLAPS`;
       const svcPatternLit = quotePowerShellLiteral(`${safeServiceName}*`);
       const svcDirLit = quotePowerShellLiteral(`C:\\Program Files\\${safeServiceName}`);
       const svcAgentExeLit = quotePowerShellLiteral(`C:\\Program Files\\${safeServiceName}\\${safeServiceName}.exe`);
-      // Safety net: on non-domain workgroup hosts, re-enable built-in SID-500 Administrator BEFORE removing LAPS account so endpoint is never locked out!
       const sid500Guard =
         lapsAction === 'remove_account' || lapsAction === 'disable_account'
           ? `if (-not (Get-CimInstance Win32_ComputerSystem).PartOfDomain) { $s500 = Get-LocalUser | Where-Object { $_.SID.Value -like '*-500' }; if ($s500) { Enable-LocalUser -Name $s500.Name -ErrorAction SilentlyContinue } }`
@@ -3179,6 +3385,19 @@ PYMACLAPS`;
           : lapsAction === 'disable_account'
             ? `${sid500Guard}; Disable-LocalUser -Name ${accLit} -ErrorAction SilentlyContinue`
             : `# Preserving ${safeAcc}`;
+      const detachedWinPs = [
+        `$ErrorActionPreference = 'SilentlyContinue'`,
+        `Start-Sleep -Seconds 2`,
+        `Stop-Service -Name ${svcPatternLit} -Force -ErrorAction SilentlyContinue`,
+        `Stop-Service -Name 'VitrineAgent*' -Force -ErrorAction SilentlyContinue`,
+        `if (Test-Path -LiteralPath ${svcAgentExeLit}) { Start-Process -FilePath ${svcAgentExeLit} -ArgumentList '-fulluninstall' -Wait -WindowStyle Hidden }`,
+        `if (Test-Path 'C:\\Program Files\\Mesh Agent\\MeshAgent.exe') { Start-Process -FilePath 'C:\\Program Files\\Mesh Agent\\MeshAgent.exe' -ArgumentList '-fulluninstall' -Wait -WindowStyle Hidden }`,
+        `if (Test-Path 'C:\\Program Files (x86)\\Mesh Agent\\MeshAgent.exe') { Start-Process -FilePath 'C:\\Program Files (x86)\\Mesh Agent\\MeshAgent.exe' -ArgumentList '-fulluninstall' -Wait -WindowStyle Hidden }`,
+        `Stop-Service -Name 'Mesh Agent','MeshAgent' -Force -ErrorAction SilentlyContinue`,
+        `sc.exe delete 'Mesh Agent' | Out-Null; sc.exe delete 'MeshAgent' | Out-Null`,
+        `Remove-Item -LiteralPath ${svcDirLit},'C:\\Program Files\\Mesh Agent','C:\\Program Files (x86)\\Mesh Agent' -Recurse -Force -ErrorAction SilentlyContinue`
+      ].join('; ');
+      const detachedWinB64 = Buffer.from(detachedWinPs, 'utf16le').toString('base64');
       targetCmd = [
         `$ErrorActionPreference = 'SilentlyContinue'`,
         `Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' -Name ${trayKeyLit} -ErrorAction SilentlyContinue`,
@@ -3186,11 +3405,7 @@ PYMACLAPS`;
         `Unregister-ScheduledTask -TaskName ${taskLit} -Confirm:$false -ErrorAction SilentlyContinue`,
         `Unregister-ScheduledTask -TaskName '*Vitrine*' -Confirm:$false -ErrorAction SilentlyContinue`,
         lapsCmd,
-        `Stop-Service -Name ${svcPatternLit} -Force -ErrorAction SilentlyContinue`,
-        `Stop-Service -Name 'VitrineAgent*' -Force -ErrorAction SilentlyContinue`,
-        `if (Test-Path -LiteralPath ${svcAgentExeLit}) { Start-Process -FilePath ${svcAgentExeLit} -ArgumentList '-fulluninstall' -WindowStyle Hidden }`,
-        `if (Test-Path 'C:\\Program Files\\Mesh Agent\\MeshAgent.exe') { Start-Process -FilePath 'C:\\Program Files\\Mesh Agent\\MeshAgent.exe' -ArgumentList '-fulluninstall' -WindowStyle Hidden }`,
-        `Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-Command', "Start-Sleep -Seconds 3; Remove-Item -LiteralPath ${svcDirLit} -Recurse -Force -ErrorAction SilentlyContinue") -WindowStyle Hidden`
+        `Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', '${detachedWinB64}') -WindowStyle Hidden`
       ].join('; ');
     } else {
       const accBash = quoteBashLiteral(safeAcc);
@@ -3204,16 +3419,34 @@ PYMACLAPS`;
           : lapsAction === 'disable_account'
             ? `usermod -L ${accBash} 2>/dev/null || pwpolicy -u ${accBash} -disableuser 2>/dev/null || true`
             : `:`;
-      targetCmd = [
-        lapsSh,
-        `systemctl disable --now ${svcUnit} vitrineagent-companion.service 2>/dev/null || true`,
-        `rm -f /etc/systemd/system/${svcUnit} /etc/systemd/system/vitrineagent-companion.service`,
+      const detachedPosixSh = [
+        `sleep 2`,
+        `systemctl disable --now ${svcUnit} vitrineagent-companion.service meshagent.service 2>/dev/null || true`,
+        `rm -f /etc/systemd/system/${svcUnit} /etc/systemd/system/vitrineagent-companion.service /etc/systemd/system/meshagent.service`,
         `launchctl bootout system ${plistLabel} 2>/dev/null || launchctl unload -w ${plistLabel} 2>/dev/null || true`,
-        `launchctl bootout system /Library/LaunchDaemons/com.vitrineagent.companion.plist 2>/dev/null || true`,
-        `rm -f ${plistLabel} /Library/LaunchDaemons/com.vitrineagent.companion.plist`,
-        `rm -rf ${optDir} /opt/vitrineagent ${macDir} '/Library/Application Support/vitrineagent'`
+        `launchctl bootout system /Library/LaunchDaemons/com.vitrineagent.companion.plist 2>/dev/null || launchctl unload -w /Library/LaunchDaemons/com.vitrineagent.companion.plist 2>/dev/null || true`,
+        `launchctl bootout system /Library/LaunchDaemons/meshagent.plist 2>/dev/null || launchctl unload -w /Library/LaunchDaemons/meshagent.plist 2>/dev/null || true`,
+        `/usr/local/mesh_services/meshagent/meshagent -fulluninstall 2>/dev/null || true`,
+        `/opt/meshagent/meshagent -fulluninstall 2>/dev/null || true`,
+        `rm -f ${plistLabel} /Library/LaunchDaemons/com.vitrineagent.companion.plist /Library/LaunchDaemons/meshagent.plist`,
+        `rm -rf ${optDir} /opt/vitrineagent ${macDir} '/Library/Application Support/vitrineagent' /usr/local/mesh_services/meshagent /opt/meshagent`,
+        `systemctl daemon-reload 2>/dev/null || true`
       ].join('; ');
+      const detachedPosixB64 = Buffer.from(detachedPosixSh, 'utf8').toString('base64');
+      targetCmd = `${lapsSh}; nohup sh -c 'printf "%s" ${quoteBashLiteral(detachedPosixB64)} | { base64 -d 2>/dev/null || base64 -D; } | sh' >/dev/null 2>&1 &`;
     }
+
+    return { safeAcc, safeServiceName, targetCmd };
+  }
+
+  public dispatchRawNodeOffboard(
+    meshNodeId: string,
+    lapsAccountName: string,
+    lapsAction: string,
+    osType: 'windows' | 'linux' | 'macos' = 'windows',
+    deviceId?: string
+  ): boolean {
+    const { safeAcc, safeServiceName, targetCmd } = this.buildOffboardCommand(lapsAccountName, lapsAction, osType);
 
     if (deviceId) {
       try {
@@ -3261,11 +3494,11 @@ PYMACLAPS`;
   public async getProcesses(deviceId: string): Promise<ProcessItem[]> {
     const cached = this.processCache.get(deviceId);
     if (cached) return cached;
-    this.lastToolError = null;
+    this.setToolError(deviceId, null);
 
     const osType = this.getDeviceOs(deviceId);
     if (osType === 'windows') {
-      const ps = `Write-Output "__VJ_START__"; Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 60 Id, ProcessName, @{N='CpuSec';E={[math]::Round($_.CPU,1)}}, @{N='MemMb';E={[math]::Round($_.WorkingSet64/1MB,1)}}, @{N='Threads';E={$_.Threads.Count}} | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
+      const ps = `Write-Output "__VJ_START__"; Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 250 Id, ProcessName, @{N='CpuSec';E={[math]::Round($_.CPU,1)}}, @{N='MemMb';E={[math]::Round($_.WorkingSet64/1MB,1)}}, @{N='Threads';E={$_.Threads.Count}} | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
@@ -3282,32 +3515,32 @@ PYMACLAPS`;
               threads: Number(p.Threads || 1)
             }));
           this.processCache.set(deviceId, items);
-          return items;
+          return this.attachToolError(items, deviceId);
         } catch (err: any) {
-          this.lastToolError = `Failed to parse live process output: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse live process output: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to live process query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to live process query.');
       }
     } else {
-      const cmd = `echo "__VJ_START__"; if command -v python3 >/dev/null 2>&1; then python3 -c 'import subprocess,json; out=subprocess.check_output(["ps","-eo","pid,user,pcpu,rss,comm"],text=True); rows=[]; [rows.append({"pid":int(p[0]),"user":p[1],"cpu":float(p[2]),"memoryMb":round(int(p[3])/1024.0,1),"threads":1,"name":p[4]}) for line in out.splitlines()[1:] for p in [line.split(None,4)] if len(p)==5 and p[0].isdigit()]; rows.sort(key=lambda x:x["memoryMb"],reverse=True); print(json.dumps(rows[:60]))'; else ps -eo pid,user,pcpu,rss,comm | tail -n +2 | head -n 60 | awk '{printf "%s{\\"pid\\":%s,\\"user\\":\\"%s\\",\\"cpu\\":%s,\\"memoryMb\\":%.1f,\\"threads\\":1,\\"name\\":\\"%s\\"}", (NR>1?",":""), $1, $2, $3, $4/1024.0, $5}' | awk 'BEGIN{printf "["} {print} END{print "]"}'; fi; echo "__VJ_END__"`;
+      const cmd = `echo "__VJ_START__"; if command -v python3 >/dev/null 2>&1; then python3 -c 'import subprocess,json; out=subprocess.check_output(["ps","-axo","pid,user,pcpu,rss,comm"],text=True); rows=[]; [rows.append({"pid":int(p[0]),"user":p[1],"cpu":float(p[2]),"memoryMb":round(int(p[3])/1024.0,1),"threads":1,"name":p[4]}) for line in out.splitlines()[1:] for p in [line.split(None,4)] if len(p)==5 and p[0].isdigit()]; rows.sort(key=lambda x:x["memoryMb"],reverse=True); print(json.dumps(rows[:250]))'; else ps -axo pid,user,pcpu,rss,comm | tail -n +2 | head -n 250 | awk '{u=$2; name=$5; for(i=6;i<=NF;i++) name=name" "$i; gsub(/\\\\/,"\\\\\\\\",u); gsub(/"/,"\\\\\"",u); gsub(/\\\\/,"\\\\\\\\",name); gsub(/"/,"\\\\\"",name); printf "%s{\\"pid\\":%s,\\"user\\":\\"%s\\",\\"cpu\\":%s,\\"memoryMb\\":%.1f,\\"threads\\":1,\\"name\\":\\"%s\\"}", (NR>1?",":""), $1, u, $3, $4/1024.0, name}' | awk 'BEGIN{printf "["} {print} END{print "]"}'; fi; echo "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as ProcessItem[];
           if (Array.isArray(items)) {
             this.processCache.set(deviceId, items);
-            return items;
+            return this.attachToolError(items, deviceId);
           }
         } catch (err: any) {
-          this.lastToolError = `Failed to parse live process output: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse live process output: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to live process query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to live process query.');
       }
     }
 
-    return [];
+    return this.attachToolError([] as ProcessItem[], deviceId);
   }
 
   public async killProcess(deviceId: string, pid: number, actorUsername = 'admin'): Promise<boolean> {
@@ -3338,11 +3571,11 @@ PYMACLAPS`;
   public async getServices(deviceId: string): Promise<ServiceItem[]> {
     const cached = this.serviceCache.get(deviceId);
     if (cached) return cached;
-    this.lastToolError = null;
+    this.setToolError(deviceId, null);
 
     const osType = this.getDeviceOs(deviceId);
     if (osType === 'windows') {
-      const ps = `Write-Output "__VJ_START__"; Get-Service | Select-Object -First 80 Name, DisplayName, @{N='StatusStr';E={$_.Status.ToString()}}, @{N='StartStr';E={$_.StartType.ToString()}} | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
+      const ps = `Write-Output "__VJ_START__"; Get-Service | Sort-Object @{E={if($_.Status -eq 'Running'){0}else{1}}}, Name | Select-Object -First 400 Name, DisplayName, @{N='StatusStr';E={$_.Status.ToString()}}, @{N='StartStr';E={$_.StartType.ToString()}} | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
@@ -3355,48 +3588,48 @@ PYMACLAPS`;
             startType: s.StartStr === 'Automatic' ? 'Automatic' : s.StartStr === 'Disabled' ? 'Disabled' : 'Manual'
           }));
           this.serviceCache.set(deviceId, items);
-          return items;
+          return this.attachToolError(items, deviceId);
         } catch (err: any) {
-          this.lastToolError = `Failed to parse live service output: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse live service output: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to live service query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to live service query.');
       }
     } else if (osType === 'linux') {
-      const cmd = `echo "__VJ_START__"; if command -v python3 >/dev/null 2>&1; then python3 -c 'import subprocess,json; out=subprocess.check_output(["systemctl","list-units","--type=service","--all","--no-pager","--no-legend"],text=True); items=[]; [items.append({"name":p[0],"displayName":p[4] if len(p)>4 else p[0],"status":"Running" if p[2]=="active" and p[3]=="running" else "Stopped","startType":"Automatic"}) for l in out.splitlines() for p in [l.lstrip("● ").split(None,4)] if len(p)>=4 and p[0].endswith(".service")]; print(json.dumps(items[:80]))'; else systemctl list-units --type=service --all --no-pager --no-legend | head -n 80 | awk '{st=($3=="active"&&$4=="running")?"Running":"Stopped"; gsub(/"/,"",$0); printf "%s{\\"name\\":\\"%s\\",\\"displayName\\":\\"%s\\",\\"status\\":\\"%s\\",\\"startType\\":\\"Automatic\\"}", (NR>1?",":""), $1, $1, st}' | awk 'BEGIN{printf "["} {print} END{print "]"}'; fi; echo "__VJ_END__"`;
+      const cmd = `echo "__VJ_START__"; if command -v python3 >/dev/null 2>&1; then python3 -c 'import subprocess,json; out=subprocess.check_output(["systemctl","list-units","--type=service","--all","--no-pager","--no-legend"],text=True); items=[]; [items.append({"name":p[0],"displayName":p[4] if len(p)>4 else p[0],"status":"Running" if p[2]=="active" and p[3]=="running" else "Stopped","startType":"Automatic"}) for l in out.splitlines() for p in [l.lstrip("● ").split(None,4)] if len(p)>=4 and p[0].endswith(".service")]; items.sort(key=lambda x:(0 if x["status"]=="Running" else 1, x["name"])); print(json.dumps(items[:400]))'; else systemctl list-units --type=service --all --no-pager --no-legend | head -n 400 | awk '{st=($3=="active"&&$4=="running")?"Running":"Stopped"; gsub(/"/,"",$0); printf "%s{\\"name\\":\\"%s\\",\\"displayName\\":\\"%s\\",\\"status\\":\\"%s\\",\\"startType\\":\\"Automatic\\"}", (NR>1?",":""), $1, $1, st}' | awk 'BEGIN{printf "["} {print} END{print "]"}'; fi; echo "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as ServiceItem[];
           if (Array.isArray(items)) {
             this.serviceCache.set(deviceId, items);
-            return items;
+            return this.attachToolError(items, deviceId);
           }
         } catch (err: any) {
-          this.lastToolError = `Failed to parse live Linux service output: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse live Linux service output: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to live service query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to live service query.');
       }
     } else {
-      const py = `echo "__VJ_START__"; python3 -c 'import subprocess,json; out=subprocess.check_output(["launchctl","list"],text=True); items=[]; [items.append({"name":p[2],"displayName":p[2],"status":"Running" if p[0]!="-" else "Stopped","startType":"Automatic"}) for l in out.splitlines()[1:81] for p in [l.split(None,2)] if len(p)==3]; print(json.dumps(items))'; echo "__VJ_END__"`;
+      const py = `echo "__VJ_START__"; python3 -c 'import subprocess,json; out=subprocess.check_output(["launchctl","list"],text=True); items=[]; [items.append({"name":p[2],"displayName":p[2],"status":"Running" if p[0]!="-" else "Stopped","startType":"Automatic"}) for l in out.splitlines()[1:] for p in [l.split(None,2)] if len(p)==3]; items.sort(key=lambda x:(0 if x["status"]=="Running" else 1, x["name"])); print(json.dumps(items[:400]))'; echo "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as ServiceItem[];
           if (Array.isArray(items)) {
             this.serviceCache.set(deviceId, items);
-            return items;
+            return this.attachToolError(items, deviceId);
           }
         } catch (err: any) {
-          this.lastToolError = `Failed to parse live macOS service output: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse live macOS service output: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to live service query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to live service query.');
       }
     }
 
-    return [];
+    return this.attachToolError([] as ServiceItem[], deviceId);
   }
 
   public async manageService(
@@ -3416,9 +3649,13 @@ PYMACLAPS`;
     const psVerb = action === 'start' ? 'Start-Service' : action === 'stop' ? 'Stop-Service' : 'Restart-Service';
     const nativeCmd =
       osType === 'windows'
-        ? `${psVerb} -Name ${quotePowerShellLiteral(serviceName)} -Force`
+        ? action === 'start'
+          ? `${psVerb} -Name ${quotePowerShellLiteral(serviceName)}`
+          : `${psVerb} -Name ${quotePowerShellLiteral(serviceName)} -Force`
         : osType === 'macos'
-          ? `launchctl ${action === 'restart' ? 'kickstart -k' : action} ${quoteBashLiteral(`system/${serviceName}`)}`
+          ? action === 'restart'
+            ? `launchctl kickstart -k ${quoteBashLiteral(`system/${serviceName}`)}`
+            : `launchctl ${action} ${quoteBashLiteral(serviceName)}`
           : `systemctl ${action} ${quoteBashLiteral(serviceName)}`;
 
     const res = await this.executeCommandOnNode(deviceId, nativeCmd, { runAs: 'system', timeoutMs: 8000 });
@@ -3434,8 +3671,8 @@ PYMACLAPS`;
   // ============================================================================
   // Live Remote Registry / sysctl / plist Browser
   // ============================================================================
-  public async getRegistryKeys(regPath: string, deviceId = 'default'): Promise<{ subkeys: string[]; values: RegistryEntry[] }> {
-    this.lastToolError = null;
+  public async getRegistryKeys(regPath: string, deviceId = 'default'): Promise<{ subkeys: string[]; values: RegistryEntry[]; toolError?: string | null }> {
+    this.setToolError(deviceId, null);
     const osType = this.getDeviceOs(deviceId);
     const normalizedPath =
       regPath ||
@@ -3460,12 +3697,12 @@ PYMACLAPS`;
             values: Array.isArray(parsed.values) ? parsed.values : []
           };
           this.registryCache.set(cacheKey, result);
-          return result;
+          return this.attachToolError(result, deviceId);
         } catch (err: any) {
-          this.lastToolError = `Failed to parse live registry output: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse live registry output: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to live registry query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to live registry query.');
       }
     } else if (osType === 'linux') {
       const sysctlPrefix = normalizedPath
@@ -3478,12 +3715,12 @@ PYMACLAPS`;
         try {
           const parsed = JSON.parse(extractDelimitedJson(res.output));
           this.registryCache.set(cacheKey, parsed);
-          return parsed;
+          return this.attachToolError(parsed, deviceId);
         } catch (err: any) {
-          this.lastToolError = `Failed to parse live sysctl output: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse live sysctl output: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to live sysctl query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to live sysctl query.');
       }
     } else if (osType === 'macos') {
       const domainArg = normalizedPath.replace(/[^a-zA-Z0-9._/-]/g, '') || 'NSGlobalDomain';
@@ -3493,16 +3730,16 @@ PYMACLAPS`;
         try {
           const parsed = JSON.parse(extractDelimitedJson(res.output));
           this.registryCache.set(cacheKey, parsed);
-          return parsed;
+          return this.attachToolError(parsed, deviceId);
         } catch (err: any) {
-          this.lastToolError = `Failed to parse macOS plist defaults: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse macOS plist defaults: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to macOS defaults query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to macOS defaults query.');
       }
     }
 
-    return { subkeys: [], values: [] };
+    return this.attachToolError({ subkeys: [], values: [] }, deviceId);
   }
 
   public async setRegistryValue(
@@ -3609,7 +3846,7 @@ PYMACLAPS`;
   public async getScheduledTasks(deviceId: string): Promise<ScheduledTaskItem[]> {
     const cached = this.taskCache.get(deviceId);
     if (cached) return cached;
-    this.lastToolError = null;
+    this.setToolError(deviceId, null);
 
     const osType = this.getDeviceOs(deviceId);
     if (osType === 'windows') {
@@ -3628,28 +3865,37 @@ PYMACLAPS`;
             lastResult: '0x0'
           }));
           this.taskCache.set(deviceId, items);
-          return items;
+          return this.attachToolError(items, deviceId);
         } catch (err: any) {
-          this.lastToolError = `Failed to parse live scheduled tasks: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse live scheduled tasks: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to live scheduled tasks query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to live scheduled tasks query.');
       }
     } else if (osType === 'linux') {
-      const py = `echo "__VJ_START__"; python3 -c 'import subprocess,json; out=subprocess.check_output(["systemctl","list-timers","--all","--no-pager","--no-legend"],text=True); items=[]; [items.append({"name":p[-2],"path":"/lib/systemd/system/"+p[-2],"state":"Ready","lastRunTime":"Active","nextRunTime":p[0]+" "+p[1],"lastResult":"0"}) for l in out.splitlines() for p in [l.split()] if len(p)>=4 and ".timer" in l]; print(json.dumps(items[:60]))'; echo "__VJ_END__"`;
+      const py = `echo "__VJ_START__"; python3 -c 'import subprocess,json; out=subprocess.check_output(["systemctl","list-timers","--all","--no-pager","--no-legend"],text=True); items=[];
+for l in out.splitlines():
+    p=l.split()
+    idx=next((i for i,t in enumerate(p) if t.endswith(".timer")), -1)
+    if idx < 0: continue
+    unit=p[idx]
+    act=p[idx+1] if idx+1 < len(p) else unit
+    nxt="n/a" if p[0] in ("-","n/a") else " ".join(p[:min(3,idx)])
+    items.append({"name":unit,"path":"/lib/systemd/system/"+unit,"state":"Ready","lastRunTime":act,"nextRunTime":nxt,"lastResult":"0"})
+print(json.dumps(items[:60]))'; echo "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as ScheduledTaskItem[];
           if (Array.isArray(items)) {
             this.taskCache.set(deviceId, items);
-            return items;
+            return this.attachToolError(items, deviceId);
           }
         } catch (err: any) {
-          this.lastToolError = `Failed to parse Linux systemd timers: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse Linux systemd timers: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to live timer query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to live timer query.');
       }
     } else if (osType === 'macos') {
       const py = `echo "__VJ_START__"; python3 -c 'import subprocess,json; out=subprocess.check_output(["launchctl","list"],text=True); items=[]; [items.append({"name":p[2],"path":"/Library/LaunchDaemons/"+p[2]+".plist","state":"Running" if p[0]!="-" else "Ready","lastRunTime":"launchd","nextRunTime":"OnDemand","lastResult":p[1]}) for l in out.splitlines()[1:61] for p in [l.split(None,2)] if len(p)==3]; print(json.dumps(items))'; echo "__VJ_END__"`;
@@ -3659,17 +3905,17 @@ PYMACLAPS`;
           const items = JSON.parse(extractDelimitedJson(res.output)) as ScheduledTaskItem[];
           if (Array.isArray(items)) {
             this.taskCache.set(deviceId, items);
-            return items;
+            return this.attachToolError(items, deviceId);
           }
         } catch (err: any) {
-          this.lastToolError = `Failed to parse macOS launchctl jobs: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse macOS launchctl jobs: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to live launchd query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to live launchd query.');
       }
     }
 
-    return [];
+    return this.attachToolError([] as ScheduledTaskItem[], deviceId);
   }
 
   public async manageScheduledTask(
@@ -3681,33 +3927,47 @@ PYMACLAPS`;
     if (!['run', 'enable', 'disable'].includes(action)) {
       throw new Error('Invalid scheduled task action.');
     }
+    const cleanTaskName = String(taskName || '').trim();
+    if (!cleanTaskName || cleanTaskName.startsWith('-') || /[\r\n\0]/.test(cleanTaskName)) {
+      throw new Error('Invalid scheduled task name.');
+    }
     const osType = this.getDeviceOs(deviceId);
+    let execRes: { live: boolean; exitCode: number; output: string };
     if (osType === 'windows') {
       const verb =
         action === 'run' ? 'Start-ScheduledTask' : action === 'enable' ? 'Enable-ScheduledTask' : 'Disable-ScheduledTask';
-      await this.executeCommandOnNode(
+      execRes = await this.executeCommandOnNode(
         deviceId,
-        `${verb} -TaskName ${quotePowerShellLiteral(taskName)} -ErrorAction SilentlyContinue`,
+        `${verb} -TaskName ${quotePowerShellLiteral(cleanTaskName)} -ErrorAction Stop`,
         { runAs: 'system', timeoutMs: 7000 }
       );
-    } else if (osType === 'linux' && SERVICE_NAME_REGEX.test(taskName)) {
-      const cmd =
-        action === 'run'
-          ? `systemctl start ${quoteBashLiteral(taskName.replace(/\.timer$/, '.service'))}`
-          : `systemctl ${action} ${quoteBashLiteral(taskName)}`;
-      await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 7000 });
-    } else if (osType === 'macos' && SERVICE_NAME_REGEX.test(taskName)) {
-      const targetDomain = quoteBashLiteral(`system/${taskName}`);
-      const cmd =
-        action === 'run' ? `launchctl kickstart -k ${targetDomain}` : `launchctl ${action} ${targetDomain}`;
-      await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 7000 });
+    } else {
+      if (!SERVICE_NAME_REGEX.test(cleanTaskName)) {
+        throw new Error('Invalid scheduled task name for POSIX endpoint.');
+      }
+      if (osType === 'linux') {
+        const cmd =
+          action === 'run'
+            ? `systemctl start ${quoteBashLiteral(cleanTaskName.replace(/\.timer$/, '.service'))}`
+            : `systemctl ${action} ${quoteBashLiteral(cleanTaskName)}`;
+        execRes = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 7000 });
+      } else {
+        const targetDomain = quoteBashLiteral(`system/${cleanTaskName}`);
+        const cmd =
+          action === 'run' ? `launchctl kickstart -k ${targetDomain}` : `launchctl ${action} ${targetDomain}`;
+        execRes = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 7000 });
+      }
+    }
+
+    if (!execRes.live || execRes.exitCode !== 0) {
+      throw new Error(execRes.output || `Failed to ${action} scheduled task "${cleanTaskName}".`);
     }
 
     this.taskCache.delete(deviceId);
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'Scheduled Task Action', ?)
-    `).run(`aud-tsk-${crypto.randomUUID()}`, actorUsername, deviceId, `Executed '${action}' on scheduled task "${taskName}"`);
+    `).run(`aud-tsk-${crypto.randomUUID()}`, actorUsername, deviceId, `Executed '${action}' on scheduled task "${cleanTaskName}"`);
     return this.getScheduledTasks(deviceId);
   }
 
@@ -3715,22 +3975,36 @@ PYMACLAPS`;
   // Live Remote File Manager (Upload, Download, Mkdir, Safe Delete)
   // ============================================================================
   public async getDirectoryListing(deviceId: string, dirPath: string): Promise<FileItem[]> {
-    this.lastToolError = null;
+    this.setToolError(deviceId, null);
     const osType = this.getDeviceOs(deviceId);
     const normalizedDir = canonicalizeRemotePath(dirPath, osType);
     const cacheKey = `${deviceId}::${normalizedDir}`;
     const cached = this.fileCache.get(cacheKey);
     if (cached) return cached;
 
+    if (agentSocketHub.isNativeVftCapable(deviceId)) {
+      const nativeRes = await agentSocketHub.listDirectoryNative(deviceId, normalizedDir);
+      if (nativeRes.supported) {
+        if (nativeRes.entries !== null) {
+          this.fileCache.set(cacheKey, nativeRes.entries);
+          return this.attachToolError(nativeRes.entries, deviceId);
+        }
+        if (nativeRes.error) {
+          this.setToolError(deviceId, nativeRes.error);
+          return this.attachToolError([] as FileItem[], deviceId);
+        }
+      }
+    }
+
     if (osType === 'windows') {
       const ps = `Write-Output "__VJ_START__"; Get-ChildItem -LiteralPath ${quotePowerShellLiteral(normalizedDir)} -Force -ErrorAction Stop | Select-Object -First 150 Name, FullName, @{N='Size';E={if ($_.PSIsContainer) {0} else {[long]$_.Length}}}, PSIsContainer, @{N='Mod';E={$_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')}}, Mode | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const rawJson = extractDelimitedJson(res.output);
           if (!rawJson || rawJson === '__VJ_START__\n__VJ_END__') {
             this.fileCache.set(cacheKey, []);
-            return [];
+            return this.attachToolError([] as FileItem[], deviceId);
           }
           const parsed = JSON.parse(rawJson);
           const arr = Array.isArray(parsed) ? parsed : [parsed];
@@ -3745,32 +4019,32 @@ PYMACLAPS`;
               permissions: String(f.Mode || '-rw-r--r--')
             }));
           this.fileCache.set(cacheKey, items);
-          return items;
+          return this.attachToolError(items, deviceId);
         } catch (err: any) {
-          this.lastToolError = `Failed to parse Windows directory listing: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse Windows directory listing: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || `Unable to list directory '${normalizedDir}' on endpoint.`;
+        this.setToolError(deviceId, res.output || `Unable to list directory '${normalizedDir}' on endpoint.`);
       }
     } else {
-      const py = `echo "__VJ_START__"; if command -v python3 >/dev/null 2>&1; then python3 - ${quoteBashLiteral(normalizedDir)} <<'PY'\nimport os, stat, time, json, sys\np = sys.argv[1]\nout = []\nfor entry in sorted(os.scandir(p), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))[:150]:\n    st = entry.stat(follow_symlinks=False)\n    out.append({\n        "name": entry.name,\n        "path": os.path.join(p, entry.name),\n        "size": 0 if stat.S_ISDIR(st.st_mode) else st.st_size,\n        "isDirectory": stat.S_ISDIR(st.st_mode),\n        "modified": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)),\n        "permissions": stat.filemode(st.st_mode)\n    })\nprint(json.dumps(out))\nPY\nelse ls -la ${quoteBashLiteral(normalizedDir)} | tail -n +2 | head -n 150 | awk -v dir=${quoteBashLiteral(normalizedDir)} '{name=$NF; isd=(substr($1,1,1)=="d")?"true":"false"; printf "%s{\\"name\\":\\"%s\\",\\"path\\":\\"%s/%s\\",\\"size\\":%s,\\"isDirectory\\":%s,\\"modified\\":\\"%s %s\\",\\"permissions\\":\\"%s\\"}", (NR>1?",":""), name, dir, name, $5, isd, $6, $7, $1}' | awk 'BEGIN{printf "["} {print} END{print "]"}'; fi; echo "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000 });
+      const py = `echo "__VJ_START__"; if command -v python3 >/dev/null 2>&1; then python3 - ${quoteBashLiteral(normalizedDir)} <<'PY'\nimport os, stat, time, json, sys\np = sys.argv[1]\nout = []\nfor entry in sorted(os.scandir(p), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))[:150]:\n    st = entry.stat(follow_symlinks=False)\n    out.append({\n        "name": entry.name,\n        "path": os.path.join(p, entry.name),\n        "size": 0 if stat.S_ISDIR(st.st_mode) else st.st_size,\n        "isDirectory": stat.S_ISDIR(st.st_mode),\n        "modified": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)),\n        "permissions": stat.filemode(st.st_mode)\n    })\nprint(json.dumps(out))\nPY\nelse ls -la ${quoteBashLiteral(normalizedDir)} | tail -n +2 | head -n 150 | awk -v dir=${quoteBashLiteral(normalizedDir)} '{if (NF<9) next; perms=$1; sz=$5; m=$6; d=$7; line=$0; for(i=1;i<=8;i++){sub(/^[ \\t]*[^ \\t]+[ \\t]+/,"",line)}; name=line; if(name=="."||name=="..") next; isd=(substr(perms,1,1)=="d")?"true":"false"; cdir=(dir=="/"?"":dir); full=cdir"/"name; gsub(/\\\\/,"\\\\\\\\",name); gsub(/"/,"\\\\\"",name); gsub(/\\\\/,"\\\\\\\\",full); gsub(/"/,"\\\\\"",full); printf "%s{\\"name\\":\\"%s\\",\\"path\\":\\"%s\\",\\"size\\":%s,\\"isDirectory\\":%s,\\"modified\\":\\"%s %s\\",\\"permissions\\":\\"%s\\"}", (printed++>0?",":""), name, full, sz, isd, m, d, perms}' | awk 'BEGIN{printf "["} {print} END{print "]"}'; fi; echo "__VJ_END__"`;
+      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as FileItem[];
           if (Array.isArray(items)) {
             this.fileCache.set(cacheKey, items);
-            return items;
+            return this.attachToolError(items, deviceId);
           }
         } catch (err: any) {
-          this.lastToolError = `Failed to parse directory listing: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse directory listing: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || `Unable to list directory '${normalizedDir}' on endpoint.`;
+        this.setToolError(deviceId, res.output || `Unable to list directory '${normalizedDir}' on endpoint.`);
       }
     }
 
-    return [];
+    return this.attachToolError([] as FileItem[], deviceId);
   }
 
   public async manageFile(
@@ -3798,30 +4072,59 @@ PYMACLAPS`;
           throw new Error(`Refusing to delete protected operating system root path: ${fullPath}`);
         }
       } else {
-        if (PROTECTED_UNIX_PATHS.has(fullPath.replace(/\/+$/, '') || '/')) {
+        const cleanCheck = fullPath.replace(/\/+$/, '') || '/';
+        const isProtected =
+          osType === 'macos'
+            ? PROTECTED_UNIX_PATHS_LOWER.has(cleanCheck.toLowerCase())
+            : PROTECTED_UNIX_PATHS.has(cleanCheck);
+        if (isProtected) {
           throw new Error(`Refusing to delete protected operating system root path: ${fullPath}`);
         }
       }
       this.fileContentCache.delete(`${deviceId}::${fullPath}`);
-      const delCmd =
-        osType === 'windows'
-          ? `Remove-Item -LiteralPath ${quotePowerShellLiteral(fullPath)} -Recurse -Force -ErrorAction Stop`
-          : `rm -rf -- ${quoteBashLiteral(fullPath)}`;
-      const res = await this.executeCommandOnNode(deviceId, delCmd, { runAs: 'system', timeoutMs: 8000 });
-      if (!res.live || res.exitCode !== 0) {
-        throw new Error(res.output || `Failed to delete '${fullPath}' on endpoint.`);
+      let handledNative = false;
+      if (agentSocketHub.isNativeVftCapable(deviceId)) {
+        const nativeOp = await agentSocketHub.fileOpNative(deviceId, 'delete', fullPath);
+        if (nativeOp.supported) {
+          if (!nativeOp.ok) {
+            throw new Error(nativeOp.error || `Failed to delete '${fullPath}' on endpoint.`);
+          }
+          handledNative = true;
+        }
+      }
+      if (!handledNative) {
+        const delCmd =
+          osType === 'windows'
+            ? `Remove-Item -LiteralPath ${quotePowerShellLiteral(fullPath)} -Recurse -Force -ErrorAction Stop`
+            : `rm -rf -- ${quoteBashLiteral(fullPath)}`;
+        const res = await this.executeCommandOnNode(deviceId, delCmd, { runAs: 'system', timeoutMs: 8000, noQueue: true });
+        if (!res.live || res.exitCode !== 0) {
+          throw new Error(res.output || `Failed to delete '${fullPath}' on endpoint.`);
+        }
       }
     } else if (action === 'mkdir') {
-      const mkdirCmd =
-        osType === 'windows'
-          ? `New-Item -ItemType Directory -Path ${quotePowerShellLiteral(fullPath)} -Force -ErrorAction Stop | Out-Null`
-          : `mkdir -p -- ${quoteBashLiteral(fullPath)}`;
-      const res = await this.executeCommandOnNode(deviceId, mkdirCmd, { runAs: 'system', timeoutMs: 7000 });
-      if (!res.live || res.exitCode !== 0) {
-        throw new Error(res.output || `Failed to create directory '${fullPath}' on endpoint.`);
+      let handledNative = false;
+      if (agentSocketHub.isNativeVftCapable(deviceId)) {
+        const nativeOp = await agentSocketHub.fileOpNative(deviceId, 'mkdir', fullPath);
+        if (nativeOp.supported) {
+          if (!nativeOp.ok) {
+            throw new Error(nativeOp.error || `Failed to create directory '${fullPath}' on endpoint.`);
+          }
+          handledNative = true;
+        }
+      }
+      if (!handledNative) {
+        const mkdirCmd =
+          osType === 'windows'
+            ? `New-Item -ItemType Directory -Path ${quotePowerShellLiteral(fullPath)} -Force -ErrorAction Stop | Out-Null`
+            : `mkdir -p -- ${quoteBashLiteral(fullPath)}`;
+        const res = await this.executeCommandOnNode(deviceId, mkdirCmd, { runAs: 'system', timeoutMs: 7000, noQueue: true });
+        if (!res.live || res.exitCode !== 0) {
+          throw new Error(res.output || `Failed to create directory '${fullPath}' on endpoint.`);
+        }
       }
     } else if (action === 'upload') {
-      if (!contentBase64) {
+      if (contentBase64 === undefined || contentBase64 === null) {
         throw new Error('Missing base64 file content for upload.');
       }
       const cleanB64 = contentBase64.includes(',') ? contentBase64.split(',').pop()! : contentBase64;
@@ -3829,77 +4132,105 @@ PYMACLAPS`;
       if (buf.length > 10 * 1024 * 1024) {
         throw new Error('Remote file upload exceeds 10 MB inline transfer limit.');
       }
-      const b64Safe = buf.toString('base64');
-      const chunkLimit = osType === 'windows' ? 16384 : 49152;
-      if (b64Safe.length <= chunkLimit) {
-        const uploadCmd =
-          osType === 'windows'
-            ? `[IO.File]::WriteAllBytes(${quotePowerShellLiteral(fullPath)}, [Convert]::FromBase64String('${b64Safe}'))`
-            : `base64 -d <<'VITRINE_B64' > ${quoteBashLiteral(fullPath)}\n${b64Safe}\nVITRINE_B64`;
-        const res = await this.executeCommandOnNode(deviceId, uploadCmd, { runAs: 'system', timeoutMs: 12000 });
-        if (!res.live || res.exitCode !== 0) {
-          throw new Error(res.output || `Failed to upload '${fullPath}' to endpoint.`);
-        }
-      } else {
-        const stageToken = crypto.randomBytes(6).toString('hex');
-        if (osType === 'windows') {
-          const tmpB64Path = `${fullPath}.vitrine-${stageToken}.b64`;
-          const tmpLit = quotePowerShellLiteral(tmpB64Path);
-          const targetLit = quotePowerShellLiteral(fullPath);
-          try {
-            for (let i = 0; i < b64Safe.length; i += chunkLimit) {
-              const part = b64Safe.slice(i, i + chunkLimit);
-              const cmd =
-                i === 0
-                  ? `[IO.File]::WriteAllText(${tmpLit}, '${part}')`
-                  : `[IO.File]::AppendAllText(${tmpLit}, '${part}')`;
-              const chunkRes = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 12000 });
-              if (!chunkRes.live || chunkRes.exitCode !== 0) {
-                throw new Error(chunkRes.output || `Chunked upload failed at offset ${i}.`);
-              }
-            }
-            const finCmd = `[IO.File]::WriteAllBytes(${targetLit}, [Convert]::FromBase64String([IO.File]::ReadAllText(${tmpLit})))`;
-            const finRes = await this.executeCommandOnNode(deviceId, finCmd, { runAs: 'system', timeoutMs: 15000 });
-            if (!finRes.live || finRes.exitCode !== 0) {
-              throw new Error(finRes.output || `Failed to finalize uploaded file '${fullPath}'.`);
-            }
-          } finally {
-            await this.executeCommandOnNode(
-              deviceId,
-              `Remove-Item -LiteralPath ${tmpLit} -Force -ErrorAction SilentlyContinue`,
-              { runAs: 'system', timeoutMs: 5000 }
-            ).catch(() => {});
-          }
-        } else {
-          const tmpB64Path = `/tmp/.vitrine-up-${stageToken}.b64`;
-          const tmpQ = quoteBashLiteral(tmpB64Path);
-          const targetQ = quoteBashLiteral(fullPath);
-          try {
-            for (let i = 0; i < b64Safe.length; i += chunkLimit) {
-              const part = b64Safe.slice(i, i + chunkLimit);
-              const redir = i === 0 ? '>' : '>>';
-              const cmd = `cat <<'VITRINE_B64' ${redir} ${tmpQ}\n${part}\nVITRINE_B64`;
-              const chunkRes = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 12000 });
-              if (!chunkRes.live || chunkRes.exitCode !== 0) {
-                throw new Error(chunkRes.output || `Chunked upload failed at offset ${i}.`);
-              }
-            }
-            const finRes = await this.executeCommandOnNode(
-              deviceId,
-              `base64 -d ${tmpQ} > ${targetQ}`,
-              { runAs: 'system', timeoutMs: 15000 }
-            );
-            if (!finRes.live || finRes.exitCode !== 0) {
-              throw new Error(finRes.output || `Failed to decode uploaded file '${fullPath}'.`);
-            }
-          } finally {
-            await this.executeCommandOnNode(deviceId, `rm -f -- ${tmpQ}`, { runAs: 'system', timeoutMs: 5000 }).catch(
-              () => {}
-            );
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      let uploadedViaVft = false;
+      if (agentSocketHub.isNativeVftCapable(deviceId)) {
+        try {
+          await agentSocketHub.streamUploadFileToAgent(deviceId, fullPath, Readable.from(buf), buf.length, sha256);
+          uploadedViaVft = true;
+        } catch (err: any) {
+          if (!err?.fallbackEligible) {
+            throw err;
           }
         }
       }
-      this.fileContentCache.set(`${deviceId}::${fullPath}`, buf);
+      if (!uploadedViaVft) {
+        const b64Safe = buf.toString('base64');
+        const chunkLimit = osType === 'windows' ? 16384 : 49152;
+        if (b64Safe.length <= chunkLimit) {
+          const uploadCmd =
+            osType === 'windows'
+              ? `[IO.File]::WriteAllBytes(${quotePowerShellLiteral(fullPath)}, [Convert]::FromBase64String('${b64Safe}'))`
+              : `{ base64 -d 2>/dev/null || base64 -D; } <<'VITRINE_B64' > ${quoteBashLiteral(fullPath)}\n${b64Safe}\nVITRINE_B64`;
+          const res = await this.executeCommandOnNode(deviceId, uploadCmd, { runAs: 'system', timeoutMs: 12000, noQueue: true });
+          if (!res.live || res.exitCode !== 0) {
+            throw new Error(res.output || `Failed to upload '${fullPath}' to endpoint.`);
+          }
+        } else {
+          const stageToken = crypto.randomBytes(6).toString('hex');
+          if (osType === 'windows') {
+            const tmpB64Path = `${fullPath}.vitrine-${stageToken}.b64`;
+            const tmpLit = quotePowerShellLiteral(tmpB64Path);
+            const targetLit = quotePowerShellLiteral(fullPath);
+            try {
+              for (let i = 0; i < b64Safe.length; i += chunkLimit) {
+                const part = b64Safe.slice(i, i + chunkLimit);
+                const cmd =
+                  i === 0
+                    ? `[IO.File]::WriteAllText(${tmpLit}, '${part}')`
+                    : `[IO.File]::AppendAllText(${tmpLit}, '${part}')`;
+                const chunkRes = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 12000, noQueue: true });
+                if (!chunkRes.live || chunkRes.exitCode !== 0) {
+                  throw new Error(chunkRes.output || `Chunked upload failed at offset ${i}.`);
+                }
+              }
+              const finCmd = `[IO.File]::WriteAllBytes(${targetLit}, [Convert]::FromBase64String([IO.File]::ReadAllText(${tmpLit})))`;
+              const finRes = await this.executeCommandOnNode(deviceId, finCmd, { runAs: 'system', timeoutMs: 15000, noQueue: true });
+              if (!finRes.live || finRes.exitCode !== 0) {
+                throw new Error(finRes.output || `Failed to finalize uploaded file '${fullPath}'.`);
+              }
+            } finally {
+              await this.executeCommandOnNode(
+                deviceId,
+                `Remove-Item -LiteralPath ${tmpLit} -Force -ErrorAction SilentlyContinue`,
+                { runAs: 'system', timeoutMs: 5000, noQueue: true }
+              ).catch(() => {});
+            }
+          } else {
+            const mkRes = await this.executeCommandOnNode(
+              deviceId,
+              'umask 077 && mktemp -d /tmp/.vitrine-up-XXXXXX',
+              { runAs: 'system', timeoutMs: 7000, noQueue: true }
+            );
+            const stageDir = String(mkRes.output || '').trim().split(/\r?\n/).pop()?.trim() || '';
+            if (!mkRes.live || mkRes.exitCode !== 0 || !stageDir.startsWith('/tmp/.vitrine-up-') || /[\s'"`$;&|<>\\]/.test(stageDir)) {
+              throw new Error(mkRes.output || 'Failed to allocate private staging directory for upload.');
+            }
+            const stageDirQ = quoteBashLiteral(stageDir);
+            const tmpB64Path = `${stageDir}/payload.b64`;
+            const tmpQ = quoteBashLiteral(tmpB64Path);
+            const targetQ = quoteBashLiteral(fullPath);
+            try {
+              for (let i = 0; i < b64Safe.length; i += chunkLimit) {
+                const part = b64Safe.slice(i, i + chunkLimit);
+                const redir = i === 0 ? '>' : '>>';
+                const cmd = `umask 077 && cat <<'VITRINE_B64' ${redir} ${tmpQ}\n${part}\nVITRINE_B64`;
+                const chunkRes = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 12000, noQueue: true });
+                if (!chunkRes.live || chunkRes.exitCode !== 0) {
+                  throw new Error(chunkRes.output || `Chunked upload failed at offset ${i}.`);
+                }
+              }
+              const finRes = await this.executeCommandOnNode(
+                deviceId,
+                `{ base64 -d ${tmpQ} 2>/dev/null || base64 -D ${tmpQ}; } > ${targetQ}`,
+                { runAs: 'system', timeoutMs: 15000, noQueue: true }
+              );
+              if (!finRes.live || finRes.exitCode !== 0) {
+                throw new Error(finRes.output || `Failed to decode uploaded file '${fullPath}'.`);
+              }
+            } finally {
+              await this.executeCommandOnNode(deviceId, `rm -rf -- ${stageDirQ}`, { runAs: 'system', timeoutMs: 5000, noQueue: true }).catch(
+                () => {}
+              );
+            }
+          }
+        }
+      }
+      if (buf.length <= 4 * 1024 * 1024) {
+        this.fileContentCache.set(`${deviceId}::${fullPath}`, buf);
+      } else {
+        this.fileContentCache.delete(`${deviceId}::${fullPath}`);
+      }
     }
 
     this.fileCache.delete(`${deviceId}::${normalizedDir}`);
@@ -3923,21 +4254,58 @@ PYMACLAPS`;
     const cacheKey = `${deviceId}::${cleanPath}`;
 
     let buf = this.fileContentCache.get(cacheKey);
+    if (!buf && agentSocketHub.isNativeVftCapable(deviceId)) {
+      try {
+        const dl = await agentSocketHub.streamDownloadFileFromAgent(deviceId, cleanPath);
+        if (dl.size > 10 * 1024 * 1024) {
+          dl.stream.destroy();
+          throw new Error('File exceeds 10MB download limit');
+        }
+        const chunks: Buffer[] = [];
+        let seenBytes = 0;
+        for await (const chunk of dl.stream) {
+          const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          seenBytes += b.length;
+          if (seenBytes > 10 * 1024 * 1024) {
+            dl.stream.destroy();
+            throw new Error('File exceeds 10MB download limit');
+          }
+          chunks.push(b);
+        }
+        buf = Buffer.concat(chunks);
+      } catch (err: any) {
+        if (!err?.fallbackEligible) {
+          throw err;
+        }
+      }
+    }
+
     if (!buf) {
       const q = quoteBashLiteral(cleanPath);
       const readCmd =
         osType === 'windows'
-          ? `$item = Get-Item -LiteralPath ${quotePowerShellLiteral(cleanPath)} -Force -ErrorAction Stop; if ($item.PSIsContainer) { throw 'Path is a directory' }; if ($item.Length -gt 10485760) { throw 'File exceeds 10MB download limit' }; [Convert]::ToBase64String([IO.File]::ReadAllBytes($item.FullName))`
-          : `test -f ${q} && [ "$(wc -c < ${q})" -le 10485760 ] && { base64 -w 0 ${q} 2>/dev/null || base64 ${q}; }`;
-      const res = await this.executeCommandOnNode(deviceId, readCmd, { runAs: 'system', timeoutMs: 12000 });
-      const cleaned = String(res.output || '').replace(/\s+/g, '');
-      if (!res.live || res.exitCode !== 0 || !cleaned || !/^[A-Za-z0-9+/=]+$/.test(cleaned)) {
+          ? `$item = Get-Item -LiteralPath ${quotePowerShellLiteral(cleanPath)} -Force -ErrorAction Stop; if ($item.PSIsContainer) { throw 'Path is a directory' }; if ($item.Length -gt 10485760) { throw 'File exceeds 10MB download limit' }; Write-Output 'VITRINE_B64_START'; if ($item.Length -gt 0) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($item.FullName)) }; Write-Output 'VITRINE_B64_END'`
+          : `test -f ${q} && [ ! -d ${q} ] && __vsz=$(wc -c < ${q} | tr -d ' ') && [ "$__vsz" -le 10485760 ] && { echo 'VITRINE_B64_START'; if [ "$__vsz" -gt 0 ]; then base64 -w 0 ${q} 2>/dev/null || base64 ${q} | tr -d '\\n'; echo ''; fi; echo 'VITRINE_B64_END'; }`;
+      const res = await this.executeCommandOnNode(deviceId, readCmd, { runAs: 'system', timeoutMs: 12000, noQueue: true });
+      const rawOut = String(res.output || '');
+      const sTag = 'VITRINE_B64_START';
+      const eTag = 'VITRINE_B64_END';
+      const sIdx = rawOut.indexOf(sTag);
+      const eIdx = sIdx >= 0 ? rawOut.indexOf(eTag, sIdx + sTag.length) : -1;
+      if (!res.live || res.exitCode !== 0 || sIdx < 0 || eIdx < 0) {
         throw new Error(
           res.output ||
-            `Unable to stream remote file '${cleanPath}' — endpoint offline, file missing/unreadable, empty, or exceeds 10 MB limit.`
+            `Unable to stream remote file '${cleanPath}' — endpoint offline, file missing/unreadable, or exceeds 10 MB limit.`
         );
       }
-      buf = Buffer.from(cleaned, 'base64');
+      const cleaned = rawOut.slice(sIdx + sTag.length, eIdx).replace(/\s+/g, '');
+      if (cleaned.length > 0 && !/^[A-Za-z0-9+/=]+$/.test(cleaned)) {
+        throw new Error(`Invalid base64 payload received while downloading '${cleanPath}'.`);
+      }
+      buf = cleaned.length === 0 ? Buffer.alloc(0) : Buffer.from(cleaned, 'base64');
+    }
+
+    if (buf.length <= 4 * 1024 * 1024) {
       this.fileContentCache.set(cacheKey, buf);
     }
 
@@ -3956,19 +4324,33 @@ PYMACLAPS`;
   // ============================================================================
   // Endpoint Network Quarantine (Genuine Host Firewall Isolation)
   // ============================================================================
-  public toggleQuarantine(deviceId: string, quarantine: boolean, actorUsername = 'admin'): boolean {
+  public async toggleQuarantine(
+    deviceId: string,
+    quarantine: boolean,
+    actorUsername = 'admin'
+  ): Promise<{ success: boolean; enforced: boolean; queued?: boolean; detail: string }> {
     const dev = db.prepare('SELECT id, status, os_type FROM devices WHERE id = ?').get(deviceId) as any;
-    if (!dev) return false;
+    if (!dev) {
+      return { success: false, enforced: false, detail: 'Device not found' };
+    }
 
     const nextStatus = quarantine ? 'isolated' : dev.status === 'isolated' ? 'online' : dev.status || 'offline';
-    db.prepare('UPDATE devices SET quarantined = ?, status = ? WHERE id = ?').run(
-      quarantine ? 1 : 0,
-      nextStatus,
-      deviceId
-    );
 
     const osType = this.getDeviceOs(deviceId);
-    const settings = (db.prepare('SELECT custom_domain, meshcentral_url FROM settings WHERE id = 1').get() || {}) as any;
+    const settings = (db
+      .prepare('SELECT custom_domain, meshcentral_url, installer_service_name, brand_name FROM settings WHERE id = 1')
+      .get() || {}) as any;
+
+    let safeServiceName = 'VitrineAgent';
+    try {
+      const rawSvc =
+        settings.installer_service_name ||
+        (settings.brand_name ? String(settings.brand_name).replace(/[^a-zA-Z0-9]/g, '') + 'Agent' : '');
+      const cleaned = String(rawSvc || '')
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 40);
+      if (cleaned) safeServiceName = cleaned;
+    } catch {}
 
     const rawCandidateUrls: Array<string | null | undefined> = [
       this.connectedServerUrl,
@@ -4005,12 +4387,9 @@ PYMACLAPS`;
     }
 
     const endpointList = Array.from(mgmtEndpoints.values());
+    let cmd = '';
 
     if (osType === 'windows') {
-      // On Windows Firewall, Explicit Block rules override Allow rules!
-      // Proper isolation sets Profile DefaultOutboundAction=Block + DefaultInboundAction=Block
-      // and adds explicit Allow rules ONLY for DNS, DHCP, MeshAgent/VitrineAgent binaries, AND
-      // outbound TCP to management endpoints:ports (so powershell.exe Companion & custom ports stay reachable)!
       const mgmtPsRules = endpointList.map((ep, idx) => {
         if (ep.ipFamily !== 0) {
           return `New-NetFirewallRule -DisplayName 'VitrineQuar-Mgmt-${idx}' -Group 'VitrineQuarantine' -Direction Outbound -Protocol TCP -RemoteAddress ${quotePowerShellLiteral(ep.hostname)} -RemotePort ${ep.port} -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null`;
@@ -4019,18 +4398,32 @@ PYMACLAPS`;
         return `try { $mIps = @([System.Net.Dns]::GetHostAddresses(${hostLit}) | ForEach-Object { $_.IPAddressToString } | Select-Object -Unique); if ($mIps.Count -gt 0) { New-NetFirewallRule -DisplayName 'VitrineQuar-Mgmt-${idx}' -Group 'VitrineQuarantine' -Direction Outbound -Protocol TCP -RemoteAddress $mIps -RemotePort ${ep.port} -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null } } catch {}`;
       });
 
-      const cmd = quarantine
+      const candidateExePaths = [
+        `C:\\Program Files\\${safeServiceName}\\${safeServiceName}.exe`,
+        `C:\\Program Files\\${safeServiceName}\\vitrine-agent.exe`,
+        `C:\\Program Files\\${safeServiceName}\\vitrine-companion.exe`,
+        `C:\\Program Files\\VitrineAgent\\VitrineAgent.exe`,
+        `C:\\Program Files\\VitrineAgent\\vitrine-agent.exe`,
+        `C:\\Program Files\\VitrineAgent\\vitrine-companion.exe`,
+        `C:\\Program Files\\Mesh Agent\\MeshAgent.exe`
+      ];
+      const staticExeLitList = candidateExePaths.map((p) => quotePowerShellLiteral(p)).join(', ');
+      const svcWildcardLit = quotePowerShellLiteral(`${safeServiceName}*`);
+
+      cmd = quarantine
         ? [
+            `$__vFwDir = Join-Path $env:ProgramData 'VitrineRMM'; New-Item -ItemType Directory -Path $__vFwDir -Force | Out-Null; $__vFwBak = Join-Path $__vFwDir 'quarantine-fw-backup.json'; if (-not (Test-Path -LiteralPath $__vFwBak)) { Get-NetFirewallProfile -Profile Domain,Public,Private | Select-Object Name, @{N='Enabled';E={[string]$_.Enabled}}, @{N='DefaultInboundAction';E={[string]$_.DefaultInboundAction}}, @{N='DefaultOutboundAction';E={[string]$_.DefaultOutboundAction}} | ConvertTo-Json -Compress | Set-Content -LiteralPath $__vFwBak -Encoding UTF8 -Force }`,
             `Remove-NetFirewallRule -Group 'VitrineQuarantine' -ErrorAction SilentlyContinue`,
             `New-NetFirewallRule -DisplayName 'VitrineQuar-DNS-UDP' -Group 'VitrineQuarantine' -Direction Outbound -Protocol UDP -RemotePort 53 -Action Allow -Profile Any | Out-Null`,
             `New-NetFirewallRule -DisplayName 'VitrineQuar-DNS-TCP' -Group 'VitrineQuarantine' -Direction Outbound -Protocol TCP -RemotePort 53 -Action Allow -Profile Any | Out-Null`,
             `New-NetFirewallRule -DisplayName 'VitrineQuar-DHCP' -Group 'VitrineQuarantine' -Direction Outbound -Protocol UDP -LocalPort 68 -RemotePort 67 -Action Allow -Profile Any | Out-Null`,
-            `Get-Process -Name 'MeshAgent*','VitrineAgent*' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -Unique | Where-Object { $_ } | ForEach-Object { New-NetFirewallRule -DisplayName "VitrineAllow-$((Split-Path $_ -Leaf))" -Group 'VitrineQuarantine' -Direction Outbound -Program $_ -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null }`,
+            `$procExes = @(Get-Process -Name 'MeshAgent*','VitrineAgent*','vitrine-agent*','vitrine-companion*',${svcWildcardLit} -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -Unique | Where-Object { $_ })`,
+            `$diskExes = @(${staticExeLitList} | Where-Object { Test-Path -LiteralPath $_ })`,
+            `@($procExes + $diskExes | Select-Object -Unique) | ForEach-Object { New-NetFirewallRule -DisplayName "VitrineAllow-$((Split-Path $_ -Leaf))" -Group 'VitrineQuarantine' -Direction Outbound -Program $_ -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null }`,
             ...mgmtPsRules,
-            `Set-NetFirewallProfile -Profile Domain,Public,Private -DefaultInboundAction Block -DefaultOutboundAction Block`
+            `Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Block`
           ].join('; ')
-        : `Set-NetFirewallProfile -Profile Domain,Public,Private -DefaultInboundAction Block -DefaultOutboundAction Allow; Remove-NetFirewallRule -Group 'VitrineQuarantine' -ErrorAction SilentlyContinue`;
-      void this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 8000 });
+        : `$__vFwBak = Join-Path $env:ProgramData 'VitrineRMM\\quarantine-fw-backup.json'; if (Test-Path -LiteralPath $__vFwBak) { try { $__saved = Get-Content -LiteralPath $__vFwBak -Raw | ConvertFrom-Json; foreach ($p in @($__saved)) { $en = if ($p.Enabled -eq 'False' -or $p.Enabled -eq '0') { 'False' } else { 'True' }; $inAct = if ($p.DefaultInboundAction -in @('Allow','Block','NotConfigured')) { $p.DefaultInboundAction } else { 'Block' }; $outAct = if ($p.DefaultOutboundAction -in @('Allow','Block','NotConfigured')) { $p.DefaultOutboundAction } else { 'Allow' }; Set-NetFirewallProfile -Name $p.Name -Enabled $en -DefaultInboundAction $inAct -DefaultOutboundAction $outAct -ErrorAction SilentlyContinue }; Remove-Item -LiteralPath $__vFwBak -Force -ErrorAction SilentlyContinue } catch { Set-NetFirewallProfile -Profile Domain,Public,Private -DefaultOutboundAction Allow } } else { Set-NetFirewallProfile -Profile Domain,Public,Private -DefaultOutboundAction Allow }; Remove-NetFirewallRule -Group 'VitrineQuarantine' -ErrorAction SilentlyContinue`;
     } else if (osType === 'linux') {
       const v4EndpointStmts: string[] = [];
       const v6EndpointStmts: string[] = [];
@@ -4056,55 +4449,169 @@ PYMACLAPS`;
         }
       }
 
-      const ip6ApplyBlock = [
-        `if command -v ip6tables >/dev/null 2>&1; then`,
-        `ip6tables -N VITRINE_QUAR 2>/dev/null || ip6tables -F VITRINE_QUAR;`,
-        `ip6tables -A VITRINE_QUAR -i lo -j ACCEPT;`,
-        `ip6tables -A VITRINE_QUAR -o lo -j ACCEPT;`,
-        `ip6tables -A VITRINE_QUAR -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT;`,
-        `ip6tables -A VITRINE_QUAR -p udp --dport 53 -j ACCEPT;`,
-        `ip6tables -A VITRINE_QUAR -p tcp --dport 53 -j ACCEPT;`,
-        `ip6tables -A VITRINE_QUAR -p ipv6-icmp -j ACCEPT;`,
-        ...(v6EndpointStmts.length > 0 ? [`${v6EndpointStmts.join('; ')};`] : []),
-        `ip6tables -A VITRINE_QUAR -j DROP;`,
-        `ip6tables -C OUTPUT -j VITRINE_QUAR 2>/dev/null || ip6tables -I OUTPUT 1 -j VITRINE_QUAR;`,
-        `ip6tables -C INPUT -j VITRINE_QUAR 2>/dev/null || ip6tables -I INPUT 1 -j VITRINE_QUAR;`,
-        `fi`
-      ].join(' ');
-
-      const cmd = quarantine
-        ? [
-            `iptables -N VITRINE_QUAR 2>/dev/null || iptables -F VITRINE_QUAR`,
-            `iptables -A VITRINE_QUAR -i lo -j ACCEPT`,
-            `iptables -A VITRINE_QUAR -o lo -j ACCEPT`,
-            `iptables -A VITRINE_QUAR -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT`,
-            `iptables -A VITRINE_QUAR -p udp --dport 53 -j ACCEPT`,
-            `iptables -A VITRINE_QUAR -p tcp --dport 53 -j ACCEPT`,
-            `iptables -A VITRINE_QUAR -p udp --sport 68 --dport 67 -j ACCEPT`,
-            ...v4EndpointStmts,
-            `iptables -A VITRINE_QUAR -j DROP`,
-            `iptables -C OUTPUT -j VITRINE_QUAR 2>/dev/null || iptables -I OUTPUT 1 -j VITRINE_QUAR`,
-            `iptables -C INPUT -j VITRINE_QUAR 2>/dev/null || iptables -I INPUT 1 -j VITRINE_QUAR`,
-            ip6ApplyBlock
-          ].join('; ')
-        : [
-            `while iptables -D OUTPUT -j VITRINE_QUAR 2>/dev/null; do :; done`,
-            `while iptables -D INPUT -j VITRINE_QUAR 2>/dev/null; do :; done`,
-            `iptables -F VITRINE_QUAR 2>/dev/null || true`,
-            `iptables -X VITRINE_QUAR 2>/dev/null || true`,
-            `if command -v ip6tables >/dev/null 2>&1; then while ip6tables -D OUTPUT -j VITRINE_QUAR 2>/dev/null; do :; done; while ip6tables -D INPUT -j VITRINE_QUAR 2>/dev/null; do :; done; ip6tables -F VITRINE_QUAR 2>/dev/null || true; ip6tables -X VITRINE_QUAR 2>/dev/null || true; fi`
-          ].join('; ');
-      void this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 8000 });
+      if (quarantine) {
+        const applyScriptLines = [
+          '#!/usr/bin/env bash',
+          'set -e',
+          'NS4="$(awk \'/^nameserver[ \\t]+([0-9]{1,3}\\.){3}[0-9]{1,3}$/ {print $2}\' /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null | sort -u || true)"',
+          'NS6="$(awk \'/^nameserver[ \\t]+[0-9a-fA-F:]+$/ && $2 ~ /:/ {print $2}\' /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null | sort -u || true)"',
+          'iptables -N VITRINE_QUAR 2>/dev/null || iptables -F VITRINE_QUAR',
+          'iptables -A VITRINE_QUAR -i lo -j ACCEPT',
+          'iptables -A VITRINE_QUAR -o lo -j ACCEPT',
+          'iptables -A VITRINE_QUAR -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT',
+          'for ns in $NS4; do iptables -A VITRINE_QUAR -p udp -d "$ns" --dport 53 -j ACCEPT; iptables -A VITRINE_QUAR -p tcp -d "$ns" --dport 53 -j ACCEPT; done',
+          'iptables -A VITRINE_QUAR -p udp --sport 68 --dport 67 -j ACCEPT',
+          'iptables -A VITRINE_QUAR -p udp --sport 67 --dport 68 -j ACCEPT',
+          ...v4EndpointStmts,
+          'iptables -A VITRINE_QUAR -j DROP',
+          'iptables -C OUTPUT -j VITRINE_QUAR 2>/dev/null || iptables -I OUTPUT 1 -j VITRINE_QUAR',
+          'iptables -C INPUT -j VITRINE_QUAR 2>/dev/null || iptables -I INPUT 1 -j VITRINE_QUAR',
+          'if command -v ip6tables >/dev/null 2>&1; then',
+          '  ip6tables -N VITRINE_QUAR 2>/dev/null || ip6tables -F VITRINE_QUAR',
+          '  ip6tables -A VITRINE_QUAR -i lo -j ACCEPT',
+          '  ip6tables -A VITRINE_QUAR -o lo -j ACCEPT',
+          '  ip6tables -A VITRINE_QUAR -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT',
+          '  for ns6 in $NS6; do ip6tables -A VITRINE_QUAR -p udp -d "$ns6" --dport 53 -j ACCEPT; ip6tables -A VITRINE_QUAR -p tcp -d "$ns6" --dport 53 -j ACCEPT; done',
+          '  ip6tables -A VITRINE_QUAR -p udp --sport 546 --dport 547 -j ACCEPT',
+          '  ip6tables -A VITRINE_QUAR -p udp --sport 547 --dport 546 -j ACCEPT',
+          '  ip6tables -A VITRINE_QUAR -p ipv6-icmp -j ACCEPT',
+          ...v6EndpointStmts,
+          '  ip6tables -A VITRINE_QUAR -j DROP',
+          '  ip6tables -C OUTPUT -j VITRINE_QUAR 2>/dev/null || ip6tables -I OUTPUT 1 -j VITRINE_QUAR',
+          '  ip6tables -C INPUT -j VITRINE_QUAR 2>/dev/null || ip6tables -I INPUT 1 -j VITRINE_QUAR',
+          'fi',
+          'iptables -L VITRINE_QUAR -n >/dev/null 2>&1'
+        ];
+        const scriptB64 = Buffer.from(applyScriptLines.join('\n') + '\n', 'utf8').toString('base64');
+        const unitLines = [
+          '[Unit]',
+          'Description=Vitrine RMM Host Network Quarantine Persistence',
+          'After=network-online.target systemd-resolved.service',
+          'Wants=network-online.target',
+          '',
+          '[Service]',
+          'Type=oneshot',
+          'RemainAfterExit=yes',
+          'ExecStart=/etc/vitrine-quarantine.sh',
+          '',
+          '[Install]',
+          'WantedBy=multi-user.target'
+        ];
+        const unitB64 = Buffer.from(unitLines.join('\n') + '\n', 'utf8').toString('base64');
+        cmd = [
+          `umask 077`,
+          `printf '%s' '${scriptB64}' | base64 -d > /etc/vitrine-quarantine.sh`,
+          `chmod 700 /etc/vitrine-quarantine.sh`,
+          `/etc/vitrine-quarantine.sh`,
+          `if [ -d /etc/systemd/system ]; then printf '%s' '${unitB64}' | base64 -d > /etc/systemd/system/vitrine-quarantine.service && chmod 644 /etc/systemd/system/vitrine-quarantine.service && systemctl daemon-reload 2>/dev/null || true; systemctl enable vitrine-quarantine.service 2>/dev/null || true; fi`
+        ].join(' && ');
+      } else {
+        cmd = [
+          `if command -v systemctl >/dev/null 2>&1; then systemctl disable vitrine-quarantine.service 2>/dev/null || true; fi`,
+          `rm -f /etc/systemd/system/vitrine-quarantine.service /etc/vitrine-quarantine.sh`,
+          `if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload 2>/dev/null || true; fi`,
+          `while iptables -D OUTPUT -j VITRINE_QUAR 2>/dev/null; do :; done`,
+          `while iptables -D INPUT -j VITRINE_QUAR 2>/dev/null; do :; done`,
+          `iptables -F VITRINE_QUAR 2>/dev/null || true`,
+          `iptables -X VITRINE_QUAR 2>/dev/null || true`,
+          `if command -v ip6tables >/dev/null 2>&1; then while ip6tables -D OUTPUT -j VITRINE_QUAR 2>/dev/null; do :; done; while ip6tables -D INPUT -j VITRINE_QUAR 2>/dev/null; do :; done; ip6tables -F VITRINE_QUAR 2>/dev/null || true; ip6tables -X VITRINE_QUAR 2>/dev/null || true; fi`
+        ].join('; ');
+      }
     } else {
       const endpointsJsonB64 = Buffer.from(
         JSON.stringify(endpointList.map((e) => ({ h: e.hostname, p: e.port }))),
         'utf8'
       ).toString('base64');
-      const cmd = quarantine
-        ? `python3 -c 'import base64,json,socket,subprocess; eps=json.loads(base64.b64decode("${endpointsJsonB64}").decode()); rules=["pass quick on lo0 all","pass out quick proto { tcp, udp } to any port 53","pass out quick proto udp from port 68 to any port 67"]; seen=set()\nfor e in eps:\n  try:\n    for info in socket.getaddrinfo(e["h"], e["p"], 0, socket.SOCK_STREAM):\n      ip=info[4][0].split("%")[0]; key=(ip,int(e["p"]))\n      if key not in seen:\n        seen.add(key); rules.append(f"pass out quick proto tcp to {ip} port {int(e[\\"p\\"])}")\n  except Exception: pass\nrules.append("block drop all"); subprocess.run(["pfctl","-a","com.vitrine.quarantine","-f","-"],input="\\n".join(rules)+"\\n",text=True,stderr=subprocess.DEVNULL); subprocess.run(["pfctl","-e"],stderr=subprocess.DEVNULL)' 2>/dev/null || true`
-        : `pfctl -a com.vitrine.quarantine -F all 2>/dev/null || true`;
-      void this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 8000 });
+      if (quarantine) {
+        const macPy = [
+          'import base64, ipaddress, json, os, re, socket, subprocess, sys',
+          `eps = json.loads(base64.b64decode("${endpointsJsonB64}").decode("utf-8"))`,
+          'nameservers = set()',
+          'try:',
+          '    with open("/etc/resolv.conf", "r", encoding="utf-8", errors="ignore") as f:',
+          '        for ln in f:',
+          '            parts = ln.strip().split()',
+          '            if len(parts) >= 2 and parts[0] == "nameserver":',
+          '                try: nameservers.add(str(ipaddress.ip_address(parts[1])))',
+          '                except Exception: pass',
+          'except Exception: pass',
+          'try:',
+          '    sc = subprocess.check_output(["scutil", "--dns"], text=True, stderr=subprocess.DEVNULL)',
+          '    for m in re.findall(r"nameserver\\[\\d+\\]\\s*:\\s*([^\\s]+)", sc):',
+          '        try: nameservers.add(str(ipaddress.ip_address(m)))',
+          '        except Exception: pass',
+          'except Exception: pass',
+          'rules = ["pass quick on lo0 all", "pass out quick proto udp from any port 68 to any port 67"]',
+          'for ns in sorted(nameservers):',
+          '    rules.append(f"pass out quick proto {{ tcp, udp }} to {ns} port 53")',
+          'seen = set()',
+          'for e in eps:',
+          '    try:',
+          '        for info in socket.getaddrinfo(e["h"], e["p"], 0, socket.SOCK_STREAM):',
+          '            ip = info[4][0].split("%")[0]',
+          '            key = (ip, int(e["p"]))',
+          '            if key not in seen:',
+          '                seen.add(key)',
+          '                rules.append(f"pass out quick proto tcp to {ip} port {int(e[\'p\'])}")',
+          '    except Exception: pass',
+          'rules.append("block drop quick all")',
+          'os.makedirs("/etc/pf.anchors", exist_ok=True)',
+          'anchor_path = "/etc/pf.anchors/com.vitrine.quarantine"',
+          'with open(anchor_path, "w", encoding="utf-8") as af:',
+          '    af.write("\\n".join(rules) + "\\n")',
+          'os.chmod(anchor_path, 0o644)',
+          'base_pf = ""',
+          'if os.path.exists("/etc/pf.conf"):',
+          '    with open("/etc/pf.conf", "r", encoding="utf-8", errors="ignore") as bf:',
+          '        base_pf = bf.read()',
+          'filtered_lines = [ln for ln in base_pf.splitlines() if "com.vitrine.quarantine" not in ln]',
+          'out_lines = []',
+          'inserted_anchor = False',
+          'for ln in filtered_lines:',
+          '    if not inserted_anchor and ln.strip().startswith("anchor "):',
+          '        out_lines.append(\'anchor "com.vitrine.quarantine"\')',
+          '        inserted_anchor = True',
+          '    out_lines.append(ln)',
+          'if not inserted_anchor:',
+          '    out_lines.append(\'anchor "com.vitrine.quarantine"\')',
+          'out_lines.append(\'load anchor "com.vitrine.quarantine" from "/etc/pf.anchors/com.vitrine.quarantine"\')',
+          'conf_path = "/etc/pf.vitrine-quarantine.conf"',
+          'with open(conf_path, "w", encoding="utf-8") as cf:',
+          '    cf.write("\\n".join(out_lines) + "\\n")',
+          'os.chmod(conf_path, 0o644)',
+          'subprocess.run(["pfctl", "-f", conf_path], check=True, capture_output=True, text=True)',
+          'subprocess.run(["pfctl", "-e"], capture_output=True, text=True)',
+          'info_res = subprocess.run(["pfctl", "-s", "info"], check=True, capture_output=True, text=True)',
+          'if "Status: Enabled" not in info_res.stdout:',
+          '    raise SystemExit("pfctl failed to enable")',
+          'rules_res = subprocess.run(["pfctl", "-a", "com.vitrine.quarantine", "-s", "rules"], check=True, capture_output=True, text=True)',
+          'if "block drop" not in rules_res.stdout:',
+          '    raise SystemExit("pfctl quarantine anchor verification failed")',
+          'print("PF_QUARANTINE_ACTIVE")'
+        ].join('\n');
+        const macPyB64 = Buffer.from(macPy, 'utf8').toString('base64');
+        cmd = `{ base64 -d 2>/dev/null || base64 -D; } <<'VITRINE_PF' | python3 -\n${macPyB64}\nVITRINE_PF`;
+      } else {
+        cmd = `pfctl -a com.vitrine.quarantine -F all 2>/dev/null || true; pfctl -f /etc/pf.conf 2>/dev/null || true; rm -f /etc/pf.anchors/com.vitrine.quarantine /etc/pf.vitrine-quarantine.conf`;
+      }
     }
+
+    const execRes = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 12000 });
+    const enforced = Boolean(execRes && execRes.live && execRes.exitCode === 0);
+    if (enforced) {
+      db.prepare('UPDATE devices SET quarantined = ?, status = ? WHERE id = ?').run(
+        quarantine ? 1 : 0,
+        nextStatus,
+        deviceId
+      );
+    }
+    const detail = enforced
+      ? quarantine
+        ? `Host firewall quarantine enforced and verified (${osType}).`
+        : `Host firewall quarantine rules removed (${osType}).`
+      : execRes?.queued
+        ? `Quarantine command queued for next check-in; DB status left unchanged until verified (${osType}).`
+        : execRes?.output || `Failed to enforce firewall quarantine on ${osType} endpoint.`;
 
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
@@ -4114,19 +4621,22 @@ PYMACLAPS`;
       actorUsername,
       deviceId,
       quarantine ? 'Cyber Isolation Engaged' : 'Cyber Isolation Revoked',
-      quarantine
-        ? 'Applied host firewall quarantine blocking non-RMM lateral/internet traffic while preserving MeshCentral & Vitrine management tunnel.'
-        : 'Removed VitrineQuarantine host firewall rules and restored normal network routing.'
+      `${quarantine ? 'Engaged' : 'Revoked'} host firewall quarantine (${enforced ? 'verified live' : execRes?.queued ? 'queued offline' : 'enforcement failed: ' + detail}).`
     );
 
-    return true;
+    return {
+      success: enforced,
+      enforced,
+      queued: Boolean(execRes?.queued),
+      detail
+    };
   }
 
   // ============================================================================
   // Live Remote Event Viewer / journald / Unified Logs
   // ============================================================================
   public async getEventLogs(deviceId: string, channel = 'All', level = 'all', limit = 50): Promise<EventLogItem[]> {
-    this.lastToolError = null;
+    this.setToolError(deviceId, null);
     const safeLimit = Math.max(1, Math.min(200, Number(limit || 50)));
     const osType = this.getDeviceOs(deviceId);
 
@@ -4154,14 +4664,15 @@ PYMACLAPS`;
             channel: String(e.LogName || logName),
             message: String(e.Message || '').slice(0, 500)
           }));
-          return level && level !== 'all'
+          const filtered = level && level !== 'all'
             ? items.filter((i) => i.level.toLowerCase() === level.toLowerCase())
             : items;
+          return this.attachToolError(filtered, deviceId);
         } catch (err: any) {
-          this.lastToolError = `Failed to parse live Windows event logs: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse live Windows event logs: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to live Windows event log query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to live Windows event log query.');
       }
     } else if (osType === 'linux') {
       const py = `echo "__VJ_START__"; python3 -c 'import subprocess,json,datetime; out=subprocess.check_output(["journalctl","-n","${safeLimit}","-o","json","--no-pager"],text=True); items=[]; \nfor idx,l in enumerate(out.splitlines()):\n  try:\n    j=json.loads(l); p=int(j.get("PRIORITY",6)); lvl="Critical" if p<=2 else "Error" if p==3 else "Warning" if p==4 else "Information"; ts=int(j.get("__REALTIME_TIMESTAMP",0))/1e6; iso=datetime.datetime.fromtimestamp(ts,datetime.timezone.utc).isoformat() if ts else ""; items.append({"id":idx+1,"timeGenerated":iso,"source":j.get("SYSLOG_IDENTIFIER") or j.get("_COMM") or "kernel","eventId":int(j.get("_PID",0) or 0),"level":lvl,"channel":"journald","message":str(j.get("MESSAGE",""))[:500]})\n  except Exception: pass\nprint(json.dumps(items))'; echo "__VJ_END__"`;
@@ -4170,15 +4681,16 @@ PYMACLAPS`;
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as EventLogItem[];
           if (Array.isArray(items)) {
-            return level && level !== 'all'
+            const filtered = level && level !== 'all'
               ? items.filter((i) => i.level.toLowerCase() === level.toLowerCase())
               : items;
+            return this.attachToolError(filtered, deviceId);
           }
         } catch (err: any) {
-          this.lastToolError = `Failed to parse Linux journald output: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse Linux journald output: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to live journalctl query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to live journalctl query.');
       }
     } else if (osType === 'macos') {
       const py = `echo "__VJ_START__"; python3 -c 'import subprocess,json; out=subprocess.check_output(["log","show","--style","compact","--last","30m"],text=True,stderr=subprocess.DEVNULL); lines=[l for l in out.splitlines() if l and not l.startswith("Timestamp")][-${safeLimit}:]; items=[]\nfor idx,l in enumerate(lines):\n  parts=l.split(None,4)\n  if len(parts)<5: continue\n  ts=parts[0]+"T"+parts[1]; ty=parts[2]; proc=parts[3]; msg=parts[4]\n  lvl="Critical" if ty=="F" else "Error" if ty=="E" else "Warning" if ty in ("W","A") else "Information"\n  items.append({"id":idx+1,"timeGenerated":ts,"source":proc.split("[")[0],"eventId":0,"level":lvl,"channel":"unified-log","message":msg[:500]})\nprint(json.dumps(items))'; echo "__VJ_END__"`;
@@ -4187,19 +4699,20 @@ PYMACLAPS`;
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as EventLogItem[];
           if (Array.isArray(items)) {
-            return level && level !== 'all'
+            const filtered = level && level !== 'all'
               ? items.filter((i) => i.level.toLowerCase() === level.toLowerCase())
               : items;
+            return this.attachToolError(filtered, deviceId);
           }
         } catch (err: any) {
-          this.lastToolError = `Failed to parse macOS unified logs: ${err?.message || 'invalid JSON'}`;
+          this.setToolError(deviceId, `Failed to parse macOS unified logs: ${err?.message || 'invalid JSON'}`);
         }
       } else if (!res.live || res.exitCode !== 0) {
-        this.lastToolError = res.output || 'Endpoint did not respond to live unified log query.';
+        this.setToolError(deviceId, res.output || 'Endpoint did not respond to live unified log query.');
       }
     }
 
-    return [];
+    return this.attachToolError([] as EventLogItem[], deviceId);
   }
 
   // ============================================================================
@@ -4227,7 +4740,10 @@ PYMACLAPS`;
     }
 
     const normalizedUrl = urlCheck.normalized;
-    const dnsSafety = await validateOutboundHostSafety(normalizedUrl, { allowLoopback: true, allowPrivateLan: true });
+    const dnsSafety = await validateOutboundHostSafety(normalizedUrl, {
+      allowLoopback: isLoopbackIntegrationAllowed(),
+      allowPrivateLan: true
+    });
     if (!dnsSafety.safe) {
       return {
         reachable: false,
@@ -4254,10 +4770,7 @@ PYMACLAPS`;
           error?: string;
         }>((resolve) => {
           const { wsUrl, headers } = buildMeshWsAuthParams(normalizedUrl, cleanToken, urlCheck.loginKey);
-          const allowInsecure =
-            Boolean(params.allowSelfSigned) ||
-            process.env.MESHCENTRAL_ALLOW_SELF_SIGNED === 'true' ||
-            isLoopbackExactHostname(normalizedUrl);
+          const allowInsecure = shouldAllowInsecureMeshTls(Boolean(params.allowSelfSigned), normalizedUrl);
 
           let settled = false;
           const meshes: MeshGroup[] = [];
@@ -4278,6 +4791,7 @@ PYMACLAPS`;
 
           const ws = new WebSocket(wsUrl, {
             headers,
+            lookup: buildPinnedWsLookup(dnsSafety.resolvedAddresses) as any,
             rejectUnauthorized: !allowInsecure,
             handshakeTimeout: 4000
           });
@@ -4294,7 +4808,12 @@ PYMACLAPS`;
             }
             try {
               ws.removeAllListeners();
-              ws.close();
+              ws.on('error', () => {});
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.close();
+              } else if (ws.readyState === WebSocket.CONNECTING) {
+                ws.terminate();
+              }
             } catch {}
             resolve({ ok, meshes, nodes, error });
           };
@@ -4436,14 +4955,11 @@ PYMACLAPS`;
     let httpReachable = false;
     let httpError = '';
     try {
-      const allowInsecure =
-        Boolean(params.allowSelfSigned) ||
-        process.env.MESHCENTRAL_ALLOW_SELF_SIGNED === 'true' ||
-        isLoopbackExactHostname(normalizedUrl);
+      const allowInsecure = shouldAllowInsecureMeshTls(Boolean(params.allowSelfSigned), normalizedUrl);
       const rootRes = await safeOutboundFetch(normalizedUrl, {
         timeoutMs: 3500,
         allowInsecureTls: allowInsecure,
-        safety: { allowLoopback: true, allowPrivateLan: true }
+        safety: { allowLoopback: isLoopbackIntegrationAllowed(), allowPrivateLan: true }
       });
       httpReachable = rootRes.status > 0 && rootRes.status < 500;
     } catch (err: any) {
@@ -4472,27 +4988,31 @@ PYMACLAPS`;
           const dataDir = resolvedCfg.endsWith('.json') ? path.dirname(resolvedCfg) : resolvedCfg;
           const nedbPath = path.join(dataDir, 'meshcentral.db');
           if (fs.existsSync(nedbPath)) {
-            const stat = fs.statSync(nedbPath);
-            if (stat.isFile() && stat.size <= 50 * 1024 * 1024) {
+            const stat = fs.lstatSync(nedbPath);
+            if (!stat.isSymbolicLink() && stat.isFile() && stat.size <= 50 * 1024 * 1024) {
               const lines = fs.readFileSync(nedbPath, 'utf8').split(/\r?\n/);
-              const groups: MeshGroup[] = [];
-              const agents: DiscoveredMeshAgent[] = [];
               const meshMap = new Map<string, MeshGroup>();
+              const agentMap = new Map<string, DiscoveredMeshAgent>();
 
               for (const line of lines) {
                 if (!line.trim()) continue;
                 try {
                   const rec = JSON.parse(line);
-                  if (rec.type === 'mesh' && rec._id && !rec.$$deleted) {
-                    const g: MeshGroup = {
-                      meshid: String(rec._id),
-                      name: String(rec.name || rec._id),
+                  if (!rec || !rec._id) continue;
+                  const recId = String(rec._id);
+                  if (rec.$$deleted) {
+                    meshMap.delete(recId);
+                    agentMap.delete(recId);
+                    continue;
+                  }
+                  if (rec.type === 'mesh') {
+                    meshMap.set(recId, {
+                      meshid: recId,
+                      name: String(rec.name || recId),
                       desc: String(rec.desc || ''),
                       deviceCount: 0
-                    };
-                    meshMap.set(g.meshid, g);
-                    groups.push(g);
-                  } else if (rec.type === 'node' && rec._id && !rec.$$deleted) {
+                    });
+                  } else if (rec.type === 'node') {
                     const osDesc = String(rec.osdesc || 'Windows');
                     const lower = osDesc.toLowerCase();
                     const osType: 'windows' | 'linux' | 'macos' =
@@ -4501,11 +5021,11 @@ PYMACLAPS`;
                         : lower.includes('linux')
                           ? 'linux'
                           : 'windows';
-                    agents.push({
-                      nodeId: String(rec._id),
+                    agentMap.set(recId, {
+                      nodeId: recId,
                       hostname: String(rec.name || rec.rname || 'endpoint'),
                       meshId: String(rec.meshid || ''),
-                      meshName: meshMap.get(String(rec.meshid || ''))?.name || 'Mesh Group',
+                      meshName: '',
                       osDesc,
                       osType,
                       ipAddress: String(rec.ip || ''),
@@ -4514,6 +5034,12 @@ PYMACLAPS`;
                   }
                 } catch {}
               }
+
+              const groups = Array.from(meshMap.values());
+              const agents = Array.from(agentMap.values()).map((a) => ({
+                ...a,
+                meshName: meshMap.get(a.meshId)?.name || 'Mesh Group'
+              }));
 
               for (const g of groups) {
                 g.deviceCount = agents.filter((a) => a.meshId === g.meshid).length;
@@ -4599,7 +5125,7 @@ PYMACLAPS`;
           url: s.url,
           token: tok,
           localPath: s.local_config_path || undefined,
-          allowSelfSigned: s.allow_self_signed != null ? Boolean(s.allow_self_signed) : Boolean(settings.meshcentral_allow_self_signed)
+          allowSelfSigned: Boolean(s.allow_self_signed)
         });
       }
     }
@@ -4681,11 +5207,36 @@ PYMACLAPS`;
       const ownerTenant = tenantByMeshId.get(ag.meshId);
       const targetTenantId = ownerTenant?.id || existingTenants[0]?.id || 't-default';
 
-      const existingDev = db
-        .prepare(
-          'SELECT id, quarantined, device_role, device_role_manual, os_version, manufacturer, model, bios_version, hardware_details_json FROM devices WHERE mesh_node_id = ? OR (tenant_id = ? AND LOWER(hostname) = LOWER(?))'
-        )
-        .get(ag.nodeId, targetTenantId, ag.hostname) as any;
+      const DEV_SYNC_COLS =
+        'id, quarantined, device_role, device_role_manual, os_version, manufacturer, model, bios_version, hardware_details_json';
+      let existingDev = db
+        .prepare(`SELECT ${DEV_SYNC_COLS} FROM devices WHERE mesh_node_id = ? LIMIT 1`)
+        .get(ag.nodeId) as any;
+
+      const cleanSerial = String(ag.serialNumber || '').trim();
+      const isUsefulSerial =
+        cleanSerial.length >= 3 &&
+        !/^(default string|to be filled by o\.e\.m\.|none|n\/a|unknown|0+|system serial number)$/i.test(cleanSerial);
+      if (!existingDev && isUsefulSerial) {
+        existingDev = db
+          .prepare(`SELECT ${DEV_SYNC_COLS} FROM devices WHERE tenant_id = ? AND LOWER(serial_number) = LOWER(?) LIMIT 1`)
+          .get(targetTenantId, cleanSerial) as any;
+      }
+
+      const cleanMac = String(ag.macAddress || '').trim();
+      const isUsefulMac =
+        cleanMac.length >= 11 && !/^(00[:-]){5}00$/i.test(cleanMac);
+      if (!existingDev && isUsefulMac) {
+        existingDev = db
+          .prepare(`SELECT ${DEV_SYNC_COLS} FROM devices WHERE tenant_id = ? AND LOWER(mac_address) = LOWER(?) LIMIT 1`)
+          .get(targetTenantId, cleanMac) as any;
+      }
+
+      if (!existingDev && ag.hostname) {
+        existingDev = db
+          .prepare(`SELECT ${DEV_SYNC_COLS} FROM devices WHERE tenant_id = ? AND LOWER(hostname) = LOWER(?) LIMIT 1`)
+          .get(targetTenantId, ag.hostname) as any;
+      }
 
       const nextStatus = ag.online ? 'online' : 'offline';
       const nextHardwareDetailsJson = ag.hardwareDetails
@@ -4889,7 +5440,7 @@ PYMACLAPS`;
   ): Promise<{ affectedDevices: number; action: string }> {
     const tenant = db.prepare('SELECT id, name, slug, mesh_group_id FROM tenants WHERE id = ?').get(tenantId) as any;
     const devices = db
-      .prepare('SELECT id, mesh_node_id, hostname, os_type, agent_auth_token FROM devices WHERE tenant_id = ?')
+      .prepare('SELECT id, mesh_node_id, hostname, os_type, status, lifecycle_state, agent_auth_token FROM devices WHERE tenant_id = ?')
       .all(tenantId) as any[];
     const affectedDevices = devices.length;
 
@@ -4901,6 +5452,7 @@ PYMACLAPS`;
         `).run(tenant.id, tenant.name, tenant.slug || tenant.id, tenant.mesh_group_id || null);
       }
 
+      const onlineDispatches: Array<Promise<unknown>> = [];
       for (const d of devices) {
         const vaultRow = db
           .prepare('SELECT account_name FROM laps_vault WHERE device_id = ?')
@@ -4908,12 +5460,13 @@ PYMACLAPS`;
         const lapsAccount = vaultRow?.account_name || 'LocalAdmin';
         const rawTok = d.agent_auth_token ? decryptVaultSecret(String(d.agent_auth_token)) : '';
         const tokenHash = rawTok ? crypto.createHash('sha256').update(rawTok).digest('hex') : null;
+        const isOnline = d.lifecycle_state !== 'archived' && (d.status === 'online' || d.status === 'isolated');
 
         try {
           db.prepare(`
             INSERT OR REPLACE INTO deleted_tenant_device_tombstones (
-              device_id, mesh_node_id, hostname, tenant_id, tenant_name, laps_action, laps_account_name, os_type, agent_token_hash
-            ) VALUES (?, ?, ?, ?, ?, 'remove_account', ?, ?, ?)
+              device_id, mesh_node_id, hostname, tenant_id, tenant_name, laps_action, laps_account_name, os_type, quiet_offboarded_at, agent_token_hash
+            ) VALUES (?, ?, ?, ?, ?, 'remove_account', ?, ?, ?, ?)
           `).run(
             d.id,
             d.mesh_node_id || null,
@@ -4922,6 +5475,7 @@ PYMACLAPS`;
             tenant?.name || 'Removed Client',
             lapsAccount,
             d.os_type || 'windows',
+            isOnline ? new Date().toISOString() : null,
             tokenHash
           );
         } catch {
@@ -4940,15 +5494,29 @@ PYMACLAPS`;
           );
         }
 
-        this.dispatchAgentOffboard(d.id, {
-          lapsAccountName: lapsAccount,
-          lapsAction: 'remove_account'
-        });
+        // Only dispatch live commands for currently online endpoints; offline endpoints receive
+        // `self_uninstall` via deleted_tenant_device_tombstones on reconnect (so ON DELETE CASCADE won't wipe queued tasks).
+        if (isOnline) {
+          const osType = d.os_type === 'linux' || d.os_type === 'macos' ? d.os_type : 'windows';
+          const { targetCmd } = this.buildOffboardCommand(lapsAccount, 'remove_account', osType);
+          onlineDispatches.push(
+            this.executeCommandOnNode(d.id, targetCmd, { runAs: 'system', timeoutMs: 3000, noQueue: true }).catch(() => null)
+          );
+        }
 
         db.prepare(`
           INSERT INTO audit_logs (id, username, device_id, action, details)
           VALUES (?, ?, ?, 'Agent De-provisioned', 'Client removal triggered silent uninstallation of Vitrine and MeshCentral agent')
         `).run(`aud-uninst-${crypto.randomUUID()}`, actorUsername, d.id);
+      }
+      if (onlineDispatches.length > 0) {
+        await Promise.race([
+          Promise.allSettled(onlineDispatches),
+          new Promise<void>((r) => {
+            const t = setTimeout(r, 3000);
+            if (typeof t.unref === 'function') t.unref();
+          })
+        ]);
       }
       db.prepare('DELETE FROM devices WHERE tenant_id = ?').run(tenantId);
     } else {
@@ -5230,7 +5798,7 @@ export async function generateMeshLoginToken(params: {
 
   const normalizedUrl = urlCheck.normalized;
   const dnsSafety = await validateOutboundHostSafety(normalizedUrl, {
-    allowLoopback: true,
+    allowLoopback: isLoopbackIntegrationAllowed(),
     allowPrivateLan: true
   });
   if (!dnsSafety.safe) {
@@ -5254,10 +5822,7 @@ export async function generateMeshLoginToken(params: {
 
   const baseWs = normalizedUrl.replace(/^http/i, 'ws');
   const wsUrl = `${baseWs}/control.ashx${urlCheck.loginKey ? `?key=${encodeURIComponent(urlCheck.loginKey)}` : ''}`;
-  const allowInsecure =
-    Boolean(params.allowSelfSigned) ||
-    process.env.MESHCENTRAL_ALLOW_SELF_SIGNED === 'true' ||
-    isLoopbackExactHostname(normalizedUrl);
+  const allowInsecure = shouldAllowInsecureMeshTls(Boolean(params.allowSelfSigned), normalizedUrl);
   const desiredTokenName = String(params.tokenName || 'Vitrine RMM').trim().slice(0, 64) || 'Vitrine RMM';
 
   return await new Promise((resolve) => {
@@ -5265,6 +5830,7 @@ export async function generateMeshLoginToken(params: {
     let timer: ReturnType<typeof setTimeout> | null = null;
     const ws = new WebSocket(wsUrl, {
       headers: { 'x-meshauth': authParts.join(',') },
+      lookup: buildPinnedWsLookup(dnsSafety.resolvedAddresses) as any,
       rejectUnauthorized: !allowInsecure,
       handshakeTimeout: 5000
     });
@@ -5283,7 +5849,12 @@ export async function generateMeshLoginToken(params: {
       if (timer) clearTimeout(timer);
       try {
         ws.removeAllListeners();
-        ws.close();
+        ws.on('error', () => {});
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        } else if (ws.readyState === WebSocket.CONNECTING) {
+          ws.terminate();
+        }
       } catch {}
       resolve(res);
     };
@@ -5447,10 +6018,19 @@ export function applyLocalMeshCentralConfig(options: {
       cfg.settings.disableAgentUpdate = true;
     }
 
-    fs.writeFileSync(configPath, JSON.stringify(cfg, null, 2) + '\n', { encoding: 'utf8', mode });
+    const tmpConfigPath = `${configPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
     try {
-      fs.chmodSync(configPath, mode);
-    } catch {}
+      fs.writeFileSync(tmpConfigPath, JSON.stringify(cfg, null, 2) + '\n', { encoding: 'utf8', mode });
+      try {
+        fs.chmodSync(tmpConfigPath, mode);
+      } catch {}
+      fs.renameSync(tmpConfigPath, configPath);
+    } catch (writeErr) {
+      try {
+        if (fs.existsSync(tmpConfigPath)) fs.unlinkSync(tmpConfigPath);
+      } catch {}
+      throw writeErr;
+    }
 
     return {
       success: true,

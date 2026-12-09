@@ -3,15 +3,79 @@ import net from 'net';
 import os from 'os';
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
+import { executeOnDevice } from '../meshcentral/index.js';
+import { quotePowerShellLiteral } from '../agent/installerGenerator.js';
 import { agentSocketHub } from '../agent/socketHub.js';
-import { resolveActiveRelayForScope, executeScriptViaRelay } from '../relays/index.js';
+import { resolveActiveRelayForScope } from '../relays/index.js';
 import {
   decryptVaultSecret,
   encryptVaultSecret,
   isBlockedOutboundIp,
+  isMaskedSecret,
   safeOutboundFetch,
   validateOutboundHostSafety
 } from '../vault/index.js';
+
+export function formatUrlHost(host: string): string {
+  const clean = String(host || '').trim().replace(/^\[|\]$/g, '');
+  return net.isIPv6(clean) ? `[${clean}]` : clean;
+}
+
+export function parseIpv4CidrHosts(
+  cidr: string,
+  opts: { maxHosts?: number; minPrefix?: number; defaultPrefix?: number } = {}
+): string[] {
+  const maxHosts = opts.maxHosts ?? 254;
+  const minPrefix = opts.minPrefix ?? 24;
+  const defaultPrefix = opts.defaultPrefix ?? 24;
+  const [ipPart, maskStr] = String(cidr || '').trim().split('/');
+  if (!net.isIPv4(ipPart)) return [];
+  const rawMask = maskStr !== undefined && maskStr !== '' ? Number(maskStr) : defaultPrefix;
+  if (!Number.isInteger(rawMask) || rawMask < minPrefix || rawMask > 32) return [];
+  const octets = ipPart.split('.').map(Number);
+  const ipNum = ((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
+  const hostBits = 32 - rawMask;
+  const totalAddrs = 1 << hostBits;
+  const netBase = hostBits === 0 ? ipNum : (ipNum & (~((1 << hostBits) - 1) >>> 0)) >>> 0;
+  const ips: string[] = [];
+  for (let i = 0; i < totalAddrs && ips.length < maxHosts; i++) {
+    if (totalAddrs > 2 && (i === 0 || i === totalAddrs - 1)) continue;
+    const n = (netBase + i) >>> 0;
+    const ip = `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
+    if (!isBlockedOutboundIp(ip, { allowLoopback: false, allowPrivateLan: true })) {
+      ips.push(ip);
+    }
+  }
+  return ips;
+}
+
+export async function executeRelayScriptNoQueue(
+  relayDeviceId: string,
+  commands: { windowsPs: string; posixSh: string },
+  timeoutMs = 20000,
+  env?: Record<string, string>
+): Promise<{
+  ok: boolean;
+  output: string;
+  exitCode: number | null;
+  transport: string;
+  relayHostname: string;
+}> {
+  const dev = db.prepare('SELECT id, hostname, os_type, status FROM devices WHERE id = ?').get(relayDeviceId) as any;
+  if (!dev) {
+    return { ok: false, output: 'Relay device not found.', exitCode: -1, transport: 'none', relayHostname: relayDeviceId };
+  }
+  const isWin = String(dev.os_type || '').toLowerCase() === 'windows';
+  const script = isWin ? commands.windowsPs : commands.posixSh;
+  const res = await executeOnDevice(relayDeviceId, script, { runAs: 'system', timeoutMs, noQueue: true, env });
+  return {
+    ok: Boolean(res.live && (res.exitCode === 0 || res.exitCode === undefined)),
+    output: String(res.output || ''),
+    exitCode: typeof res.exitCode === 'number' ? res.exitCode : null,
+    transport: agentSocketHub.isConnected(relayDeviceId) ? 'wss' : 'meshcentral',
+    relayHostname: dev.hostname || relayDeviceId
+  };
+}
 
 // ============================================================================
 // Pure-TypeScript BER / ASN.1 SNMPv1 / SNMPv2c / SNMPv3 UDP Client
@@ -98,11 +162,12 @@ export function encodeBerOid(oid: string): Buffer {
 interface BerElement {
   tag: number;
   value: Buffer;
+  valueOffset: number;
   nextOffset: number;
 }
 
 function readBerElement(buf: Buffer, offset = 0): BerElement {
-  if (offset >= buf.length) throw new Error('Unexpected EOF reading BER tag');
+  if (offset < 0 || offset >= buf.length) throw new Error('Unexpected EOF reading BER tag');
   const tag = buf[offset++];
   if (offset >= buf.length) throw new Error('Unexpected EOF reading BER length');
   let len = buf[offset++];
@@ -113,20 +178,27 @@ function readBerElement(buf: Buffer, offset = 0): BerElement {
     }
     len = 0;
     for (let i = 0; i < numOctets; i++) {
-      len = (len << 8) | buf[offset++];
+      len = len * 256 + buf[offset++];
     }
   }
-  if (offset + len > buf.length) throw new Error('Truncated BER value');
+  if (len < 0 || len > buf.length - offset) throw new Error('Truncated BER value');
+  const valueOffset = offset;
   const value = buf.subarray(offset, offset + len);
-  return { tag, value, nextOffset: offset + len };
+  return { tag, value, valueOffset, nextOffset: offset + len };
 }
 
-function decodeBerChildren(buf: Buffer): BerElement[] {
+function decodeBerChildren(buf: Buffer, baseOffset = 0): BerElement[] {
   const items: BerElement[] = [];
   let off = 0;
   while (off < buf.length) {
     const el = readBerElement(buf, off);
-    items.push(el);
+    if (el.nextOffset <= off) throw new Error('BER element did not advance offset');
+    items.push({
+      tag: el.tag,
+      value: el.value,
+      valueOffset: baseOffset + el.valueOffset,
+      nextOffset: el.nextOffset
+    });
     off = el.nextOffset;
   }
   return items;
@@ -245,10 +317,16 @@ export async function snmpWalk(
   const visited = new Set<string>();
 
   if (options.version === '3') {
+    let discoveryState: SnmpV3DiscoveryState | undefined;
+    try {
+      discoveryState = await discoverSnmpV3Engine(options);
+    } catch {
+      return results;
+    }
     for (let i = 0; i < maxEntries; i++) {
       let resp: Record<string, string | number | null> = {};
       try {
-        resp = await sendSnmpV3Request(options, 0xa1, [cursor]);
+        resp = await sendSnmpV3Request(options, 0xa1, [cursor], discoveryState);
       } catch {
         break;
       }
@@ -269,11 +347,12 @@ export async function snmpWalk(
   const community = options.community || 'public';
 
   for (let i = 0; i < maxEntries; i++) {
-    const pkt = buildSnmpGetNextPacket(community, cursor, undefined, ver);
+    const reqId = crypto.randomInt(10000, 0x7fffffff);
+    const pkt = buildSnmpGetNextPacket(community, cursor, reqId, ver);
     let resp: Record<string, string | number | null> = {};
     try {
       const raw = await sendUdpDatagram(options.host, port, pkt, timeoutMs);
-      resp = parseSnmpGetResponse(raw);
+      resp = parseSnmpGetResponse(raw, { expectedRequestId: reqId });
     } catch {
       break;
     }
@@ -295,60 +374,130 @@ export interface SnmpV3DecryptContext {
   privProtocol?: 'none' | 'DES' | 'AES' | 'AES-128';
   privKey?: string;
   authAlgo?: 'md5' | 'sha' | 'sha256';
+  authKey?: string;
+  expectedMsgId?: number;
+  expectedRequestId?: number;
 }
 
 export function parseSnmpGetResponse(packet: Buffer, v3Ctx?: SnmpV3DecryptContext): Record<string, string | number | null> {
   const root = readBerElement(packet, 0);
   if (root.tag !== 0x30) throw new Error('Invalid SNMP outer SEQUENCE');
-  const top = decodeBerChildren(root.value);
+  const top = decodeBerChildren(root.value, root.valueOffset);
+  if (top.length < 3) throw new Error('Malformed SNMP message structure');
   const version = decodeBerInt(top[0].value);
 
   let pduEl: BerElement | undefined;
   if (version === 0 || version === 1) {
     pduEl = top[2];
   } else if (version === 3 && top.length >= 4) {
-    if (top[3].tag === 0x30) {
-      const scoped = decodeBerChildren(top[3].value);
-      pduEl = scoped[2];
-    } else if (top[3].tag === 0x04 && v3Ctx?.privKey && v3Ctx.privProtocol && v3Ctx.privProtocol !== 'none') {
-      try {
-        const usmInner = readBerElement(top[2].value, 0);
-        const usmParts = decodeBerChildren(usmInner.value);
-        const engId = usmParts[0]?.value || Buffer.alloc(0);
-        const engBoots = decodeBerInt(usmParts[1]?.value || Buffer.alloc(0));
-        const engTime = decodeBerInt(usmParts[2]?.value || Buffer.alloc(0));
-        const privParams = usmParts[5]?.value || Buffer.alloc(0);
-        const kulPriv = localizeSnmpV3AuthKey(v3Ctx.privKey, engId, v3Ctx.authAlgo || 'sha');
-        if (privParams.length >= 8 && (v3Ctx.privProtocol === 'AES' || v3Ctx.privProtocol === 'AES-128')) {
-          const iv = Buffer.allocUnsafe(16);
-          iv.writeUInt32BE(engBoots >>> 0, 0);
-          iv.writeUInt32BE(engTime >>> 0, 4);
-          privParams.subarray(0, 8).copy(iv, 8);
-          const decipher = crypto.createDecipheriv('aes-128-cfb', kulPriv.subarray(0, 16), iv);
-          const plainScoped = Buffer.concat([decipher.update(top[3].value), decipher.final()]);
-          const scopedEl = readBerElement(plainScoped, 0);
-          if (scopedEl.tag === 0x30) {
-            const scoped = decodeBerChildren(scopedEl.value);
-            pduEl = scoped[2];
-          }
-        }
-      } catch {
-        return {};
+    const globalParts = decodeBerChildren(top[1].value, top[1].valueOffset);
+    if (globalParts.length < 3) throw new Error('Malformed SNMPv3 global data');
+    const respMsgId = decodeBerInt(globalParts[0].value);
+    if (v3Ctx?.expectedMsgId !== undefined && respMsgId !== v3Ctx.expectedMsgId) {
+      throw new Error(`SNMPv3 msgID mismatch (expected ${v3Ctx.expectedMsgId}, got ${respMsgId})`);
+    }
+    const respMsgFlags = globalParts[2].value[0] ?? 0;
+    if (v3Ctx?.authKey && (respMsgFlags & 0x01) === 0) {
+      throw new Error('SNMPv3 response missing required authFlag in msgFlags');
+    }
+    if (v3Ctx?.privKey && v3Ctx.privProtocol && v3Ctx.privProtocol !== 'none') {
+      if ((respMsgFlags & 0x02) === 0) {
+        throw new Error('SNMPv3 response missing required privFlag in msgFlags');
       }
+      if (top[3].tag !== 0x04) {
+        throw new Error('SNMPv3 response scopedPDU is not encrypted despite authPriv configuration');
+      }
+    }
+
+    const usmInner = readBerElement(top[2].value, 0);
+    if (usmInner.tag !== 0x30) throw new Error('Malformed SNMPv3 USM security parameters');
+    const usmParts = decodeBerChildren(usmInner.value, top[2].valueOffset + usmInner.valueOffset);
+    if (usmParts.length < 6) throw new Error('Incomplete SNMPv3 USM security parameters');
+
+    const engId = usmParts[0].value || Buffer.alloc(0);
+    const engBoots = decodeBerInt(usmParts[1].value || Buffer.alloc(0));
+    const engTime = decodeBerInt(usmParts[2].value || Buffer.alloc(0));
+    const rxMacEl = usmParts[4];
+    const privParams = usmParts[5].value || Buffer.alloc(0);
+
+    if (v3Ctx?.authKey) {
+      const algo = v3Ctx.authAlgo || 'sha';
+      const macLen = algo === 'sha256' ? 24 : 12;
+      if (rxMacEl.value.length !== macLen) {
+        throw new Error(`SNMPv3 authentication parameter length mismatch (expected ${macLen}, got ${rxMacEl.value.length})`);
+      }
+      const zeroedPacket = Buffer.from(packet);
+      zeroedPacket.fill(0, rxMacEl.valueOffset, rxMacEl.valueOffset + rxMacEl.value.length);
+      const kul = localizeSnmpV3AuthKey(v3Ctx.authKey, engId, algo);
+      const hmacAlgo = algo === 'md5' ? 'md5' : algo === 'sha256' ? 'sha256' : 'sha1';
+      const expectedMac = crypto.createHmac(hmacAlgo, kul).update(zeroedPacket).digest().subarray(0, macLen);
+      if (!crypto.timingSafeEqual(rxMacEl.value, expectedMac)) {
+        throw new Error('SNMPv3 USM authentication MAC verification failed');
+      }
+    }
+
+    if (top[3].tag === 0x30) {
+      const scoped = decodeBerChildren(top[3].value, top[3].valueOffset);
+      pduEl = scoped[2];
+    } else if (top[3].tag === 0x04) {
+      if (!v3Ctx?.privKey || !v3Ctx.privProtocol || v3Ctx.privProtocol === 'none') {
+        throw new Error('SNMPv3 response is encrypted but no privacy key/protocol was configured');
+      }
+      const kulPriv = localizeSnmpV3AuthKey(v3Ctx.privKey, engId, v3Ctx.authAlgo || 'sha');
+      let plainScoped: Buffer;
+      if (v3Ctx.privProtocol === 'DES') {
+        if (privParams.length < 8) {
+          throw new Error('SNMPv3 DES privacy parameters too short');
+        }
+        const iv = Buffer.allocUnsafe(8);
+        for (let i = 0; i < 8; i++) iv[i] = kulPriv[8 + i] ^ privParams[i];
+        try {
+          const decipher = crypto.createDecipheriv('des-cbc', kulPriv.subarray(0, 8), iv);
+          decipher.setAutoPadding(false);
+          plainScoped = Buffer.concat([decipher.update(top[3].value), decipher.final()]);
+        } catch (err: any) {
+          throw new Error(`SNMPv3 DES decryption failed: ${err?.message || 'OpenSSL DES unavailable; configure AES-128'}`);
+        }
+      } else {
+        if (privParams.length < 8) {
+          throw new Error('SNMPv3 AES privacy parameters too short');
+        }
+        const iv = Buffer.allocUnsafe(16);
+        iv.writeUInt32BE(engBoots >>> 0, 0);
+        iv.writeUInt32BE(engTime >>> 0, 4);
+        privParams.subarray(0, 8).copy(iv, 8);
+        const decipher = crypto.createDecipheriv('aes-128-cfb', kulPriv.subarray(0, 16), iv);
+        plainScoped = Buffer.concat([decipher.update(top[3].value), decipher.final()]);
+      }
+      const scopedEl = readBerElement(plainScoped, 0);
+      if (scopedEl.tag !== 0x30) {
+        throw new Error('SNMPv3 decrypted scopedPDU is not a valid BER SEQUENCE');
+      }
+      const scoped = decodeBerChildren(scopedEl.value, scopedEl.valueOffset);
+      pduEl = scoped[2];
     }
   }
 
   if (!pduEl || (pduEl.tag !== 0xa2 && pduEl.tag !== 0xa8)) {
-    return {};
+    throw new Error('Missing or unexpected SNMP response PDU');
   }
 
-  const pduItems = decodeBerChildren(pduEl.value);
-  if (pduItems.length < 4) return {};
-  const varbindList = decodeBerChildren(pduItems[3].value);
+  const pduItems = decodeBerChildren(pduEl.value, pduEl.valueOffset);
+  if (pduItems.length < 4) throw new Error('Malformed SNMP PDU items');
+  const respReqId = decodeBerInt(pduItems[0].value);
+  if (v3Ctx?.expectedRequestId !== undefined && respReqId !== v3Ctx.expectedRequestId) {
+    throw new Error(`SNMP response request-id mismatch (expected ${v3Ctx.expectedRequestId}, got ${respReqId})`);
+  }
+  const errorStatus = decodeBerInt(pduItems[1].value);
+  if (errorStatus !== 0) {
+    const errorIndex = decodeBerInt(pduItems[2].value);
+    throw new Error(`SNMP PDU returned error-status=${errorStatus} (error-index=${errorIndex})`);
+  }
+  const varbindList = decodeBerChildren(pduItems[3].value, pduItems[3].valueOffset);
   const results: Record<string, string | number | null> = {};
   for (const vb of varbindList) {
     if (vb.tag !== 0x30) continue;
-    const pair = decodeBerChildren(vb.value);
+    const pair = decodeBerChildren(vb.value, vb.valueOffset);
     if (pair.length >= 2 && pair[0].tag === 0x06) {
       const oid = decodeBerOid(pair[0].value);
       results[oid] = decodeSnmpValue(pair[1]);
@@ -357,11 +506,18 @@ export function parseSnmpGetResponse(packet: Buffer, v3Ctx?: SnmpV3DecryptContex
   return results;
 }
 
-// RFC 3414 Password-to-Key localization for SNMPv3 USM
+const snmpV3KeyCache = new Map<string, Buffer>();
+
+// RFC 3414 Password-to-Key localization for SNMPv3 USM (cached per engineId/password/algo)
 function localizeSnmpV3AuthKey(password: string, engineId: Buffer, algo: 'md5' | 'sha' | 'sha256'): Buffer {
-  const hashAlgo = algo === 'md5' ? 'md5' : algo === 'sha256' ? 'sha256' : 'sha1';
   const pwBuf = Buffer.from(password, 'utf8');
   if (pwBuf.length === 0) throw new Error('SNMPv3 auth passphrase required');
+  const pwDigest = crypto.createHash('sha256').update(pwBuf).digest('hex');
+  const cacheKey = `${algo}:${engineId.toString('hex')}:${pwDigest}`;
+  const cached = snmpV3KeyCache.get(cacheKey);
+  if (cached) return cached;
+
+  const hashAlgo = algo === 'md5' ? 'md5' : algo === 'sha256' ? 'sha256' : 'sha1';
   const h1 = crypto.createHash(hashAlgo);
   let count = 0;
   const target = 1048576; // 1 MiB per RFC 3414 A.2
@@ -374,12 +530,33 @@ function localizeSnmpV3AuthKey(password: string, engineId: Buffer, algo: 'md5' |
     count += 64;
   }
   const ku = h1.digest();
-  return crypto.createHash(hashAlgo).update(Buffer.concat([ku, engineId, ku])).digest();
+  const localized = crypto.createHash(hashAlgo).update(Buffer.concat([ku, engineId, ku])).digest();
+  if (snmpV3KeyCache.size >= 512) {
+    const firstKey = snmpV3KeyCache.keys().next().value;
+    if (firstKey !== undefined) snmpV3KeyCache.delete(firstKey);
+  }
+  snmpV3KeyCache.set(cacheKey, localized);
+  return localized;
 }
 
-function sendUdpDatagram(host: string, port: number, payload: Buffer, timeoutMs = 2500): Promise<Buffer> {
+function normalizeUdpIp(addr: string): string {
+  const s = String(addr || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  return s.startsWith('::ffff:') && net.isIPv4(s.slice(7)) ? s.slice(7) : s;
+}
+
+async function sendUdpDatagram(host: string, port: number, payload: Buffer, timeoutMs = 2500): Promise<Buffer> {
+  const safety = await validateOutboundHostSafety(String(host || '').trim(), {
+    allowLoopback: false,
+    allowPrivateLan: true
+  });
+  if (!safety.safe || !safety.resolvedAddresses || safety.resolvedAddresses.length === 0) {
+    throw new Error(safety.reason || `SNMP target '${host}' blocked by outbound SSRF policy`);
+  }
+  const targetIp = safety.resolvedAddresses[0];
+  const expectedIp = normalizeUdpIp(targetIp);
+
   return new Promise((resolve, reject) => {
-    const socketType = net.isIPv6(host) ? 'udp6' : 'udp4';
+    const socketType = net.isIPv6(targetIp) ? 'udp6' : 'udp4';
     const sock = dgram.createSocket(socketType);
     let settled = false;
 
@@ -404,18 +581,20 @@ function sendUdpDatagram(host: string, port: number, payload: Buffer, timeoutMs 
       }
     });
 
-    sock.once('message', (msg) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        try {
-          sock.close();
-        } catch {}
-        resolve(msg);
+    sock.on('message', (msg, rinfo) => {
+      if (settled) return;
+      if (normalizeUdpIp(rinfo.address) !== expectedIp) {
+        return;
       }
+      settled = true;
+      clearTimeout(timer);
+      try {
+        sock.close();
+      } catch {}
+      resolve(msg);
     });
 
-    sock.send(payload, port, host, (err) => {
+    sock.send(payload, port, targetIp, (err) => {
       if (err && !settled) {
         settled = true;
         clearTimeout(timer);
@@ -441,11 +620,14 @@ export interface SnmpQueryOptions {
   timeoutMs?: number;
 }
 
-async function sendSnmpV3Request(
-  options: SnmpQueryOptions,
-  pduTag: number,
-  oids: string[]
-): Promise<Record<string, string | number | null>> {
+interface SnmpV3DiscoveryState {
+  engineId: Buffer;
+  engineBoots: number;
+  engineTime: number;
+  nextMsgId: number;
+}
+
+async function discoverSnmpV3Engine(options: SnmpQueryOptions): Promise<SnmpV3DiscoveryState> {
   const port = options.port || 161;
   const timeoutMs = options.timeoutMs || 2500;
   const msgId1 = crypto.randomInt(1000, 0x3fffffff);
@@ -487,7 +669,7 @@ async function sendSnmpV3Request(
   if (outerEl.tag !== 0x30) {
     throw new Error('Malformed SNMPv3 discovery packet outer envelope');
   }
-  const discRoot = decodeBerChildren(outerEl.value);
+  const discRoot = decodeBerChildren(outerEl.value, outerEl.valueOffset);
   if (discRoot.length < 3) {
     throw new Error('Malformed SNMPv3 discovery response: missing USM security parameters');
   }
@@ -499,11 +681,25 @@ async function sendSnmpV3Request(
   if (usmReport.length < 3) {
     throw new Error('Malformed SNMPv3 USM discovery report: missing engineId/boots/time');
   }
-  const engineId = usmReport[0].value || Buffer.alloc(0);
-  const engineBoots = decodeBerInt(usmReport[1].value || Buffer.alloc(0));
-  const engineTime = decodeBerInt(usmReport[2].value || Buffer.alloc(0));
+  return {
+    engineId: usmReport[0].value || Buffer.alloc(0),
+    engineBoots: decodeBerInt(usmReport[1].value || Buffer.alloc(0)),
+    engineTime: decodeBerInt(usmReport[2].value || Buffer.alloc(0)),
+    nextMsgId: msgId1 + 1
+  };
+}
 
-  const msgId2 = msgId1 + 1;
+async function sendSnmpV3Request(
+  options: SnmpQueryOptions,
+  pduTag: number,
+  oids: string[],
+  discoveryState?: SnmpV3DiscoveryState
+): Promise<Record<string, string | number | null>> {
+  const port = options.port || 161;
+  const timeoutMs = options.timeoutMs || 2500;
+  const disc = discoveryState ?? (await discoverSnmpV3Engine(options));
+  const { engineId, engineBoots, engineTime } = disc;
+  const msgId2 = disc.nextMsgId++;
   const username = options.v3Username || 'snmpuser';
   const hasAuth = Boolean(options.v3AuthKey && options.v3AuthProtocol && options.v3AuthProtocol !== 'none');
   const hasPriv = Boolean(hasAuth && options.v3PrivKey && options.v3PrivProtocol && options.v3PrivProtocol !== 'none');
@@ -588,7 +784,14 @@ async function sendSnmpV3Request(
   }
 
   const finalResp = await sendUdpDatagram(options.host, port, wholeMsg, timeoutMs);
-  return parseSnmpGetResponse(finalResp, hasPriv ? { privProtocol: options.v3PrivProtocol, privKey: options.v3PrivKey, authAlgo: algo } : undefined);
+  return parseSnmpGetResponse(finalResp, {
+    authAlgo: algo,
+    authKey: hasAuth ? options.v3AuthKey : undefined,
+    privProtocol: hasPriv ? options.v3PrivProtocol : undefined,
+    privKey: hasPriv ? options.v3PrivKey : undefined,
+    expectedMsgId: msgId2,
+    expectedRequestId: msgId2
+  });
 }
 
 export async function snmpGet(options: SnmpQueryOptions, oids: string[]): Promise<Record<string, string | number | null>> {
@@ -597,9 +800,10 @@ export async function snmpGet(options: SnmpQueryOptions, oids: string[]): Promis
   const ver = options.version || '2c';
 
   if (ver === '1' || ver === '2c') {
-    const pkt = buildSnmpV2cGetPacket(options.community || 'public', oids, undefined, ver === '1' ? 0 : 1);
+    const reqId = crypto.randomInt(10000, 0x7fffffff);
+    const pkt = buildSnmpV2cGetPacket(options.community || 'public', oids, reqId, ver === '1' ? 0 : 1);
     const resp = await sendUdpDatagram(options.host, port, pkt, timeoutMs);
-    return parseSnmpGetResponse(resp);
+    return parseSnmpGetResponse(resp, { expectedRequestId: reqId });
   }
 
   return sendSnmpV3Request(options, 0xa0, oids);
@@ -673,10 +877,16 @@ export async function sendWakeOnLanMagicPacket(params: {
       try {
         sock.setBroadcast(true);
       } catch {}
-      let pending = 0;
+      let pending = broadcastTargets.length * 2;
+      if (pending === 0) {
+        try {
+          sock.close();
+        } catch {}
+        resolve();
+        return;
+      }
       for (const bcast of broadcastTargets) {
         for (const port of [9, 7]) {
-          pending++;
           sock.send(magicPacket, 0, magicPacket.length, port, bcast, () => {
             pending--;
             if (pending <= 0) {
@@ -687,12 +897,6 @@ export async function sendWakeOnLanMagicPacket(params: {
             }
           });
         }
-      }
-      if (pending === 0) {
-        try {
-          sock.close();
-        } catch {}
-        resolve();
       }
     });
   });
@@ -747,7 +951,20 @@ export async function sendWakeOnLanMagicPacket(params: {
 // Live TCP Port Probe & Vendor Network Appliance Polling Engine
 // ============================================================================
 
-export function probeTcpPort(host: string, port: number, timeoutMs = 1500): Promise<{ open: boolean; latencyMs: number }> {
+export async function probeTcpPort(host: string, port: number, timeoutMs = 1500): Promise<{ open: boolean; latencyMs: number }> {
+  const cleanHost = String(host || '').trim().replace(/^\[|\]$/g, '');
+  let pinnedIp = cleanHost;
+  if (net.isIP(cleanHost) !== 0) {
+    if (isBlockedOutboundIp(cleanHost, { allowLoopback: false, allowPrivateLan: true })) {
+      return { open: false, latencyMs: 1 };
+    }
+  } else {
+    const safety = await validateOutboundHostSafety(cleanHost, { allowLoopback: false, allowPrivateLan: true });
+    if (!safety.safe || !safety.resolvedAddresses || safety.resolvedAddresses.length === 0) {
+      return { open: false, latencyMs: 1 };
+    }
+    pinnedIp = safety.resolvedAddresses[0];
+  }
   return new Promise((resolve) => {
     const start = Date.now();
     const sock = new net.Socket();
@@ -762,7 +979,7 @@ export function probeTcpPort(host: string, port: number, timeoutMs = 1500): Prom
     sock.once('connect', () => finish(true));
     sock.once('timeout', () => finish(false));
     sock.once('error', () => finish(false));
-    sock.connect(port, host);
+    sock.connect(port, pinnedIp);
   });
 }
 
@@ -772,15 +989,21 @@ export class NetworkDiscoveryService {
     const hasApiToken = Boolean(clean.vendor_api_token_encrypted || clean.api_token_encrypted);
     const hasSnmpCommunity = Boolean(clean.snmp_community_encrypted);
     const hasSnmpV3AuthKey = Boolean(clean.snmp_v3_auth_key_encrypted);
+    const hasSnmpV3PrivKey = Boolean(clean.snmp_v3_priv_key_encrypted);
+    const hasRedfishPassword = Boolean(clean.redfish_password_encrypted);
     delete clean.vendor_api_token_encrypted;
     delete clean.api_token_encrypted;
     delete clean.snmp_community_encrypted;
     delete clean.snmp_v3_auth_key_encrypted;
+    delete clean.snmp_v3_priv_key_encrypted;
+    delete clean.redfish_password_encrypted;
     return {
       ...clean,
       hasApiToken,
       hasSnmpCommunity,
-      hasSnmpV3AuthKey
+      hasSnmpV3AuthKey,
+      hasSnmpV3PrivKey,
+      hasRedfishPassword
     };
   }
 
@@ -791,22 +1014,24 @@ export class NetworkDiscoveryService {
     }
 
     const host = String(row.ip_address || '').trim();
-    if (!host) {
-      throw new Error('Appliance IP/hostname is empty.');
+    const isIpHost = net.isIP(host) !== 0;
+    const isRfc1123Host = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(host);
+    if (!host || (!isIpHost && !isRfc1123Host)) {
+      throw new Error('Appliance IP/hostname is invalid.');
     }
 
     const hostSafety = await validateOutboundHostSafety(host, {
       allowLoopback: false,
       allowPrivateLan: true
     });
+    if (!hostSafety.safe) {
+      throw new Error(hostSafety.reason || `Target appliance host '${host}' is blocked by outbound SSRF policy.`);
+    }
     const scopeRelay = resolveActiveRelayForScope({
       tenantId: row.tenant_id,
       siteId: row.site_id,
       explicitRelayDeviceId: row.relay_device_id || row.probe_device_id
     });
-    if (!hostSafety.safe && !scopeRelay.online) {
-      throw new Error(hostSafety.reason || `Target appliance host '${host}' is blocked by outbound SSRF policy.`);
-    }
 
     let existingMetrics: Record<string, any> = {};
     try {
@@ -865,14 +1090,14 @@ sys_name = None
 if shutil.which("snmpget") and spec.get("version") in ("1", "2c"):
   ver = "-v1" if spec.get("version") == "1" else "-v2c"
   try:
-    out = subprocess.check_output(["snmpget", ver, "-c", spec.get("community","public"), "-Oqv", "-t", "2", "-r", "1", f"{h}:{spec.get('port',161)}", "1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.5.0"], stderr=subprocess.DEVNULL, text=True).splitlines()
+    out = subprocess.check_output(["snmpget", ver, "-c", spec.get("community","public"), "-Oqv", "-t", "2", "-r", "1", "--", f"{h}:{spec.get('port',161)}", "1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.5.0"], stderr=subprocess.DEVNULL, text=True).splitlines()
     if len(out) >= 1: sys_descr = out[0].strip().strip('"')
     if len(out) >= 2: sys_name = out[1].strip().strip('"')
   except Exception: pass
 print(json.dumps({"reachable": bool(open_ports or sys_descr), "latencyMs": lat, "openPorts": open_ports, "sysDescr": sys_descr, "sysName": sys_name}))
 PY`;
         const windowsPs = `
-$h = '${host.replace(/'/g, "''")}'
+$h = ${quotePowerShellLiteral(host)}
 $open = @()
 $lat = $null
 foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
@@ -888,7 +1113,7 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
 }
 @{ reachable = ($open.Count -gt 0); latencyMs = $lat; openPorts = $open } | ConvertTo-Json -Compress
 `;
-        const relayPoll = await executeScriptViaRelay(scopeRelay.relayDeviceId, { windowsPs, posixSh }, 15000);
+        const relayPoll = await executeRelayScriptNoQueue(scopeRelay.relayDeviceId, { windowsPs, posixSh }, 15000);
         if (relayPoll.ok && relayPoll.output) {
           const line = relayPoll.output.trim().split(/\r?\n/).reverse().find((l) => l.startsWith('{'));
           if (line) {
@@ -906,7 +1131,7 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
       } catch {}
     }
 
-    if (!reachable && hostSafety.safe) {
+    if (!reachable && hostSafety.safe && !row.relay_device_id && !(scopeRelay.online && scopeRelay.relayDeviceId)) {
       try {
         const snmpStart = Date.now();
         const snmpRes = await snmpGet(
@@ -961,6 +1186,7 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
     const vendorLower = `${row.manufacturer || row.vendor || ''} ${row.vendor_model || ''} ${row.appliance_type || ''} ${row.model || ''}`.toLowerCase();
     const apiSecret = decryptVaultSecret(row.vendor_api_token_encrypted || row.api_token_encrypted) || '';
     const allowInsecureTls = Boolean(row.allow_self_signed ?? 0);
+    const urlHost = formatUrlHost(host);
 
     if (vendorLower.includes('idrac') || vendorLower.includes('ilo') || vendorLower.includes('redfish') || vendorLower.includes('bmc')) {
       try {
@@ -970,7 +1196,7 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
             ? `Basic ${Buffer.from(apiSecret, 'utf8').toString('base64')}`
             : `Bearer ${apiSecret}`;
         }
-        const rf = await safeOutboundFetch(`https://${host}/redfish/v1/Systems`, {
+        const rf = await safeOutboundFetch(`https://${urlHost}/redfish/v1/Systems`, {
           headers,
           timeoutMs: 4000,
           allowInsecureTls,
@@ -980,8 +1206,14 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
           reachable = true;
           const body = JSON.parse(rf.body.toString('utf8'));
           const firstMember = body?.Members?.[0]?.['@odata.id'];
-          if (firstMember && typeof firstMember === 'string' && firstMember.startsWith('/redfish/')) {
-            const sysDetail = await safeOutboundFetch(`https://${host}${firstMember}`, {
+          if (
+            firstMember &&
+            typeof firstMember === 'string' &&
+            !firstMember.includes('..') &&
+            !firstMember.includes('@') &&
+            /^\/redfish\/v1\/[a-zA-Z0-9._~/-]+$/.test(firstMember)
+          ) {
+            const sysDetail = await safeOutboundFetch(`https://${urlHost}${firstMember}`, {
               headers,
               timeoutMs: 4000,
               allowInsecureTls,
@@ -1001,7 +1233,7 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
       try {
         const headers: Record<string, string> = { Accept: 'application/json' };
         if (apiSecret) headers.Authorization = `Bearer ${apiSecret}`;
-        const fg = await safeOutboundFetch(`https://${host}/api/v2/monitor/system/status`, {
+        const fg = await safeOutboundFetch(`https://${urlHost}/api/v2/monitor/system/status`, {
           headers,
           timeoutMs: 4000,
           allowInsecureTls,
@@ -1017,7 +1249,7 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
     } else if (vendorLower.includes('synology')) {
       try {
         const dsm = await safeOutboundFetch(
-          `https://${host}:5001/webapi/query.cgi?api=SYNO.API.Info&version=1&method=query&query=SYNO.API.Auth,SYNO.Core.System`,
+          `https://${urlHost}:5001/webapi/query.cgi?api=SYNO.API.Info&version=1&method=query&query=SYNO.API.Auth,SYNO.Core.System`,
           {
             timeoutMs: 3500,
             allowInsecureTls,
@@ -1031,7 +1263,7 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
       } catch {}
     } else if (vendorLower.includes('unifi') || vendorLower.includes('ubiquiti')) {
       try {
-        const uf = await safeOutboundFetch(`https://${host}:8443/status`, {
+        const uf = await safeOutboundFetch(`https://${urlHost}:8443/status`, {
           timeoutMs: 3500,
           allowInsecureTls,
           safety: { allowLoopback: false, allowPrivateLan: true }
@@ -1045,7 +1277,7 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
     }
 
     // 3. Fallback TCP reachability probe on common management ports (443, 80, 22, 9100, 8443)
-    if (!reachable) {
+    if (!reachable && hostSafety.safe && !row.relay_device_id && !(scopeRelay.online && scopeRelay.relayDeviceId)) {
       const commonPorts = [443, 80, 22, 8443, 5001, 9100];
       const probes = await Promise.all(commonPorts.map((p) => probeTcpPort(host, p, 1200)));
       const openIdx = probes.findIndex((p) => p.open);
@@ -1080,12 +1312,12 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
     `).run(
       newStatus,
       firmwareVersion,
-      uptimeHours ?? 0,
-      uptimeHours != null ? Number((uptimeHours / 24).toFixed(2)) : 0,
-      latencyMs ?? 0,
-      cpuUsage ?? 0,
-      cpuUsage ?? 0,
-      temperatureC ?? 0,
+      uptimeHours ?? row.uptime_hours ?? null,
+      uptimeHours != null ? Number((uptimeHours / 24).toFixed(2)) : row.uptime_days ?? null,
+      reachable ? latencyMs : row.latency_ms ?? null,
+      cpuUsage ?? row.cpu_usage ?? null,
+      cpuUsage ?? row.cpu_pct ?? null,
+      temperatureC ?? row.temperature_c ?? null,
       JSON.stringify(vendorTelemetry),
       nowIso,
       applianceId
@@ -1095,7 +1327,7 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
     return {
       ...this.formatApplianceRow(updated),
       status: newStatus,
-      latencyMs: latencyMs ?? 0
+      latencyMs: reachable ? latencyMs : null
     };
   }
 
@@ -1108,6 +1340,8 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
       snmpV3Username?: string;
       snmpV3AuthProtocol?: 'none' | 'MD5' | 'SHA' | 'SHA-256';
       snmpV3AuthKey?: string;
+      snmpV3PrivProtocol?: 'none' | 'DES' | 'AES' | 'AES-128';
+      snmpV3PrivKey?: string;
       apiToken?: string;
     }
   ) {
@@ -1124,7 +1358,7 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
       sets.push('snmp_port = ?');
       vals.push(Math.max(1, Math.min(65535, Number(creds.snmpPort))));
     }
-    if (creds.snmpCommunity !== undefined && creds.snmpCommunity !== '••••••••') {
+    if (creds.snmpCommunity !== undefined && creds.snmpCommunity !== '••••••••' && !isMaskedSecret(creds.snmpCommunity)) {
       sets.push('snmp_community_encrypted = ?');
       vals.push(creds.snmpCommunity ? encryptVaultSecret(creds.snmpCommunity) : null);
     }
@@ -1137,11 +1371,31 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
       sets.push(`${authProtoCol} = ?`);
       vals.push(creds.snmpV3AuthProtocol);
     }
-    if (creds.snmpV3AuthKey !== undefined && creds.snmpV3AuthKey !== '••••••••') {
+    if (creds.snmpV3AuthKey !== undefined && creds.snmpV3AuthKey !== '••••••••' && !isMaskedSecret(creds.snmpV3AuthKey)) {
       sets.push('snmp_v3_auth_key_encrypted = ?');
       vals.push(creds.snmpV3AuthKey ? encryptVaultSecret(creds.snmpV3AuthKey) : null);
     }
-    if (creds.apiToken !== undefined && creds.apiToken !== '••••••••') {
+    if (creds.snmpV3PrivProtocol !== undefined) {
+      const privProtoCol = tableCols.has('snmp_v3_priv_proto')
+        ? 'snmp_v3_priv_proto'
+        : tableCols.has('snmp_v3_priv_protocol')
+          ? 'snmp_v3_priv_protocol'
+          : null;
+      if (privProtoCol) {
+        sets.push(`${privProtoCol} = ?`);
+        vals.push(creds.snmpV3PrivProtocol);
+      }
+    }
+    if (
+      creds.snmpV3PrivKey !== undefined &&
+      creds.snmpV3PrivKey !== '••••••••' &&
+      !isMaskedSecret(creds.snmpV3PrivKey) &&
+      tableCols.has('snmp_v3_priv_key_encrypted')
+    ) {
+      sets.push('snmp_v3_priv_key_encrypted = ?');
+      vals.push(creds.snmpV3PrivKey ? encryptVaultSecret(creds.snmpV3PrivKey) : null);
+    }
+    if (creds.apiToken !== undefined && creds.apiToken !== '••••••••' && !isMaskedSecret(creds.apiToken)) {
       const tokenCol = tableCols.has('vendor_api_token_encrypted') ? 'vendor_api_token_encrypted' : 'api_token_encrypted';
       sets.push(`${tokenCol} = ?`);
       vals.push(creds.apiToken ? encryptVaultSecret(creds.apiToken) : null);
@@ -1183,21 +1437,7 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
       throw new Error('Subnet discovery supports /24 through /32 IPv4 ranges.');
     }
 
-    const octets = baseIp.split('.').map(Number);
-    const baseNum = ((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
-    const hostBits = 32 - prefix;
-    const totalAddrs = 1 << hostBits;
-    const netBase = hostBits === 0 ? baseNum : (baseNum & (~((1 << hostBits) - 1) >>> 0)) >>> 0;
-
-    const candidateIps: string[] = [];
-    for (let i = 0; i < totalAddrs; i++) {
-      if (totalAddrs > 2 && (i === 0 || i === totalAddrs - 1)) continue;
-      const n = (netBase + i) >>> 0;
-      const ip = `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
-      if (!isBlockedOutboundIp(ip, { allowLoopback: false, allowPrivateLan: true })) {
-        candidateIps.push(ip);
-      }
-    }
+    const candidateIps = parseIpv4CidrHosts(cidrClean, { maxHosts: 256, minPrefix: 24, defaultPrefix: 32 });
 
     if (candidateIps.length === 0) {
       throw new Error('Target subnet contains only loopback, link-local, or reserved addresses blocked by SSRF policy.');

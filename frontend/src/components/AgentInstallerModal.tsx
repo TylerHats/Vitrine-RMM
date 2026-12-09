@@ -67,6 +67,15 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   const requireTicket = Boolean(settings?.installer_require_ticket) && mode === 'permanent';
@@ -93,6 +102,7 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
         platform,
         device_role: deviceRole,
         mode,
+        quicksupport_url_path: settings?.quicksupport_url_path || undefined,
         ticket_number: ticketNumber.trim() || undefined,
         technician: currentUser?.username || undefined,
         ...(platform === 'linux' && mode === 'permanent'
@@ -110,8 +120,8 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
       }
 
       setResult(res);
-    } catch (err: any) {
-      setError(err?.message || 'Communication error with installer provisioning & signing engine.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Communication error with installer provisioning & signing engine.');
     } finally {
       setGenerating(false);
     }
@@ -132,8 +142,15 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
   const availableSites = selectedTenantObj?.sites || [];
 
   return (
-    <div className="modal-backdrop" id="installer-modal" style={{ zIndex: 1050 }}>
-      <div className="glass-modal glass-modal-md" style={{ maxWidth: '720px' }}>
+    <div className="modal-backdrop" id="installer-modal" style={{ zIndex: 1050 }} onClick={onClose}>
+      <div
+        className="glass-modal glass-modal-md"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Download Agent Installer"
+        style={{ maxWidth: '720px' }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <div className="modal-title">
             <Download size={20} style={{ color: 'var(--primary)' }} />
@@ -154,7 +171,7 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
                 <span>Open Client QuickSupport Portal</span>
               </button>
             )}
-            <button className="btn-glass btn-icon" onClick={onClose}>
+            <button type="button" className="btn-glass btn-icon" onClick={onClose} aria-label="Close installer modal">
               <X size={18} />
             </button>
           </div>
@@ -163,7 +180,7 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
         <form onSubmit={handleGenerate}>
           <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
             {error && (
-              <div style={{ background: 'rgba(239, 68, 68, 0.15)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '0.75rem 1rem', borderRadius: '8px', color: '#f87171', fontSize: '0.8rem' }}>
+              <div style={{ background: 'rgba(239, 68, 68, 0.15)', border: '1px solid rgba(239, 68, 68, 0.3)', padding: '0.75rem 1rem', borderRadius: '8px', color: 'var(--accent-danger)', fontSize: '0.8rem' }}>
                 {error}
               </div>
             )}
@@ -485,11 +502,11 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
               <div className="form-group">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
                   <label className="form-label" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                    <Ticket size={14} color="#f59e0b" />
+                    <Ticket size={14} style={{ color: 'var(--accent-warning)' }} />
                     <span>Support Ticket #</span>
                   </label>
                   {requireTicket ? (
-                    <span style={{ fontSize: '0.7rem', color: '#f87171', fontWeight: 600 }}>Strictly Required</span>
+                    <span style={{ fontSize: '0.7rem', color: 'var(--accent-danger)', fontWeight: 600 }}>Strictly Required</span>
                   ) : (
                     <span style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>Optional Audit Tracking</span>
                   )}
@@ -539,8 +556,8 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
                       color: generating
                         ? 'var(--primary)'
                         : result?.signingPipeline?.allSigned
-                          ? '#34d399'
-                          : '#fbbf24'
+                          ? 'var(--accent-success)'
+                          : 'var(--accent-warning)'
                     }}
                   >
                     <Shield size={16} />
@@ -564,7 +581,7 @@ export const AgentInstallerModal: React.FC<AgentInstallerModalProps> = ({
                         const isOk = st.status === 'signed' || st.status === 'verified';
                         const isWarn = st.status === 'bypassed';
                         const marker = isOk ? '✓' : isWarn ? '○' : '✕';
-                        const markerColor = isOk ? '#34d399' : isWarn ? '#fbbf24' : '#f87171';
+                        const markerColor = isOk ? 'var(--accent-success)' : isWarn ? 'var(--accent-warning)' : 'var(--accent-danger)';
                         return (
                           <div key={st.stepNumber || idx} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem' }}>
                             <span>

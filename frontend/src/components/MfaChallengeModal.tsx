@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ShieldCheck, Lock, AlertCircle, X, Check } from 'lucide-react';
 import { verifyMfa } from '../services/api.js';
 
@@ -12,8 +12,7 @@ interface MfaChallengeModalProps {
   deviceId?: string;
 }
 
-export const MfaChallengeModal: React.FC<MfaChallengeModalProps> = ({
-  isOpen,
+const MfaChallengeModalDialog: React.FC<Omit<MfaChallengeModalProps, 'isOpen'>> = ({
   onClose,
   onSuccess,
   title = 'Verify Your Identity',
@@ -26,14 +25,15 @@ export const MfaChallengeModal: React.FC<MfaChallengeModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!isOpen) {
-      setCode('');
-      setError(null);
-      setLoading(false);
-    }
-  }, [isOpen]);
-
-  if (!isOpen) return null;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !loading) {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [loading, onClose]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -62,14 +62,21 @@ export const MfaChallengeModal: React.FC<MfaChallengeModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" id="mfa-challenge-modal" style={{ zIndex: 9999 }}>
-      <div className="glass-modal glass-modal-sm" style={{ border: '1px solid rgba(0, 242, 254, 0.3)' }}>
+    <div className="modal-backdrop" id="mfa-challenge-modal" style={{ zIndex: 9999 }} onClick={() => !loading && onClose()}>
+      <div
+        className="glass-modal glass-modal-sm"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        style={{ border: '1px solid var(--primary)' }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <div className="modal-title">
             <Lock size={20} style={{ color: 'var(--primary)' }} />
             <span>{title}</span>
           </div>
-          <button type="button" className="btn-glass btn-icon" onClick={onClose} id="close-mfa-btn">
+          <button type="button" className="btn-glass btn-icon" onClick={onClose} id="close-mfa-btn" disabled={loading} aria-label="Close MFA challenge">
             <X size={18} />
           </button>
         </div>
@@ -114,7 +121,7 @@ export const MfaChallengeModal: React.FC<MfaChallengeModalProps> = ({
                   padding: '0.65rem 0.85rem',
                   borderRadius: '6px',
                   fontSize: '0.78rem',
-                  color: '#f87171'
+                  color: 'var(--accent-danger)'
                 }}
               >
                 <AlertCircle size={16} />
@@ -172,4 +179,9 @@ export const MfaChallengeModal: React.FC<MfaChallengeModalProps> = ({
       </div>
     </div>
   );
+};
+
+export const MfaChallengeModal: React.FC<MfaChallengeModalProps> = ({ isOpen, ...rest }) => {
+  if (!isOpen) return null;
+  return <MfaChallengeModalDialog {...rest} />;
 };

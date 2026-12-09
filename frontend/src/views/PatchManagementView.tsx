@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   CheckCircle2,
   Play,
@@ -14,6 +14,7 @@ import {
   Cpu,
   RefreshCw
 } from 'lucide-react';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import {
   Patch,
   Settings,
@@ -47,7 +48,7 @@ import {
   applyDeviceOemDriverUpdates,
   type OemDriverUpdatesResponse
 } from '../services/api.js';
-import { canMutateFleet, isSuperAdmin } from '../utils/permissions.js';
+import { canMutateFleet, hasPermission, isSuperAdmin } from '../utils/permissions.js';
 
 interface PatchManagementViewProps {
   settings?: Settings | null;
@@ -61,6 +62,8 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
   currentUser
 }) => {
   const canMutate = canMutateFleet(currentUser);
+  const canApprovePatches = hasPermission(currentUser, 'patches:approve');
+  const canDeploySoftware = hasPermission(currentUser, 'software:deploy') || canMutate;
   const isSuper = isSuperAdmin(currentUser);
   const [activeTab, setActiveTab] = useState<'patches' | 'catalog' | 'blacklist' | 'oem'>('patches');
   const [autoPatching, setAutoPatching] = useState(false);
@@ -72,12 +75,14 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
   const [oemBusy, setOemBusy] = useState(false);
   const [patches, setPatches] = useState<Patch[]>([]);
   const [filterCategory, setFilterCategory] = useState('all');
-  const [autoApproveThirdParty, setAutoApproveThirdParty] = useState(
-    settings?.patch_auto_approve_third_party !== undefined ? Boolean(settings.patch_auto_approve_third_party) : true
-  );
-  const [canaryDelayDays, setCanaryDelayDays] = useState(
-    settings?.patch_canary_delay_days !== undefined ? Number(settings.patch_canary_delay_days) : 3
-  );
+  const [autoApproveOverride, setAutoApproveOverride] = useState<boolean | null>(null);
+  const [canaryDelayOverride, setCanaryDelayOverride] = useState<number | null>(null);
+  const autoApproveThirdParty =
+    autoApproveOverride ??
+    (settings?.patch_auto_approve_third_party !== undefined ? Boolean(settings.patch_auto_approve_third_party) : true);
+  const canaryDelayDays =
+    canaryDelayOverride ??
+    (settings?.patch_canary_delay_days !== undefined ? Number(settings.patch_canary_delay_days) : 3);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
 
   // Software Package Catalog & Deployments
@@ -101,15 +106,24 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
   const [blockKbId, setBlockKbId] = useState('');
   const [blockReason, setBlockReason] = useState('');
   const [blockTenantId, setBlockTenantId] = useState('');
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    variant: 'danger' | 'warning';
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmLoading, setConfirmLoading] = useState(false);
+  const actionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    if (settings?.patch_auto_approve_third_party !== undefined) {
-      setAutoApproveThirdParty(Boolean(settings.patch_auto_approve_third_party));
-    }
-    if (settings?.patch_canary_delay_days !== undefined) {
-      setCanaryDelayDays(Number(settings.patch_canary_delay_days));
-    }
-  }, [settings?.patch_auto_approve_third_party, settings?.patch_canary_delay_days]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (actionTimerRef.current !== null) clearTimeout(actionTimerRef.current);
+    };
+  }, []);
 
   const loadAll = useCallback(() => {
     fetchPatches().then(setPatches).catch(() => {});
@@ -132,74 +146,106 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
     loadAll();
   }, [loadAll]);
 
-  const showNotification = (msg: string) => {
+  const showNotification = useCallback((msg: string) => {
     setActionMessage(msg);
-    setTimeout(() => setActionMessage(null), 4500);
-  };
+    if (actionTimerRef.current !== null) clearTimeout(actionTimerRef.current);
+    actionTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setActionMessage(null);
+    }, 4500);
+  }, []);
 
   const handleApprove = async (id: string) => {
-    const res = await approvePatch(id);
-    if (!res.success) {
-      showNotification(`Error approving patch ${id}: ${res.error || 'Request rejected'}`);
-      return;
+    try {
+      const res = await approvePatch(id);
+      if (res.success === false) {
+        showNotification(`⚠ Error approving patch ${id}: ${res.error || 'Request rejected'}`);
+        return;
+      }
+      setPatches((prev) => prev.map((p) => (p.id === id ? { ...p, status: 'Approved' } : p)));
+      showNotification(`Patch ${id} approved for the next scheduled maintenance window.`);
+    } catch (err: unknown) {
+      showNotification(`⚠ Error approving patch ${id}: ${err instanceof Error ? err.message : 'Request failed'}`);
     }
-    setPatches(patches.map((p) => (p.id === id ? { ...p, status: 'Approved' } : p)));
-    showNotification(`Patch ${id} approved for the next scheduled maintenance window.`);
   };
 
   const handleBulkApprovePending = async () => {
     const pendingIds = filteredPatches.filter((p) => p.status === 'Pending').map((p) => p.id);
     if (pendingIds.length === 0) return;
-    const res = await approvePatchesBulk(pendingIds);
-    if (!res.success) {
-      showNotification(`Error approving patches: ${res.error || 'Request rejected'}`);
-      return;
+    try {
+      const res = await approvePatchesBulk(pendingIds);
+      if (res.success === false) {
+        showNotification(`⚠ Error approving patches: ${res.error || 'Request rejected'}`);
+        return;
+      }
+      loadAll();
+      showNotification(`Approved ${res.approvedCount} pending updates for staged deployment.`);
+    } catch (err: unknown) {
+      showNotification(`⚠ Error approving patches: ${err instanceof Error ? err.message : 'Request failed'}`);
     }
-    loadAll();
-    showNotification(`Approved ${res.approvedCount} pending updates for staged deployment.`);
   };
 
   const handleFleetScan = async () => {
-    const res = await scanPatches();
-    if (!res.success) {
-      showNotification(`Error running patch scan: ${res.error || 'Request rejected'}`);
-      return;
+    try {
+      const res = await scanPatches();
+      if (res.success === false) {
+        showNotification(`⚠ Error running patch scan: ${res.error || 'Request rejected'}`);
+        return;
+      }
+      loadAll();
+      showNotification(`Triggered fleet patch scan across all active endpoints (${res.patches?.length || 0} updates indexed).`);
+    } catch (err: unknown) {
+      showNotification(`⚠ Error running patch scan: ${err instanceof Error ? err.message : 'Request failed'}`);
     }
-    loadAll();
-    showNotification(`Triggered fleet patch scan across all active endpoints (${res.patches?.length || 0} updates indexed).`);
   };
 
-  const handleRollback = async (id: string, kbId: string) => {
-    if (!confirm(`Are you sure you want to uninstall and roll back ${kbId}?`)) return;
-    const res = await rollbackPatch(id);
-    if (res.success) {
-      setPatches(patches.map((p) => (p.id === id ? { ...p, status: 'Rolled Back' } : p)));
-      showNotification(`Rollback initiated for ${kbId}: ${res.message}`);
-    } else {
-      showNotification(`Error rolling back ${kbId}: ${res.error || 'Request rejected'}`);
-    }
+  const handleRollback = (id: string, kbId: string) => {
+    setPendingConfirm({
+      title: `Roll Back Patch ${kbId}`,
+      description: `Are you sure you want to uninstall and roll back ${kbId}? Affected endpoints may require a reboot.`,
+      confirmLabel: 'Roll Back Patch',
+      variant: 'warning',
+      onConfirm: async () => {
+        try {
+          const res = await rollbackPatch(id);
+          if (res.success !== false) {
+            setPatches((prev) => prev.map((p) => (p.id === id ? { ...p, status: 'Rolled Back' } : p)));
+            showNotification(`Rollback initiated for ${kbId}: ${res.message || 'Queued'}`);
+          } else {
+            showNotification(`⚠ Error rolling back ${kbId}: ${res.error || 'Request rejected'}`);
+          }
+        } catch (err: unknown) {
+          showNotification(`⚠ Error rolling back ${kbId}: ${err instanceof Error ? err.message : 'Request failed'}`);
+        }
+      }
+    });
   };
 
   const handleCreatePackage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pkgName.trim() || !pkgIdentifier.trim()) return;
-    const res = await createSoftwarePackage({
-      name: pkgName.trim(),
-      vendor: pkgVendor.trim() || 'Enterprise Catalog',
-      version: pkgVersion.trim() || 'latest',
-      os_type: pkgOs,
-      package_manager: pkgManager,
-      package_identifier: pkgIdentifier.trim(),
-      install_args: pkgInstallArgs.trim(),
-      sha256_hash: pkgSha256.trim() || undefined
-    });
-    if (res.success) {
-      setShowAddPkgModal(false);
-      setPkgName('');
-      setPkgIdentifier('');
-      setPkgSha256('');
-      loadAll();
-      showNotification(`Added "${pkgName.trim()}" to Software Deployment Catalog.`);
+    try {
+      const res = await createSoftwarePackage({
+        name: pkgName.trim(),
+        vendor: pkgVendor.trim() || 'Enterprise Catalog',
+        version: pkgVersion.trim() || 'latest',
+        os_type: pkgOs,
+        package_manager: pkgManager,
+        package_identifier: pkgIdentifier.trim(),
+        install_args: pkgInstallArgs.trim(),
+        sha256_hash: pkgSha256.trim() || undefined
+      });
+      if (res.success !== false) {
+        setShowAddPkgModal(false);
+        setPkgName('');
+        setPkgIdentifier('');
+        setPkgSha256('');
+        loadAll();
+        showNotification(`Added "${pkgName.trim()}" to Software Deployment Catalog.`);
+      } else {
+        showNotification(`⚠ Failed to create software package: ${'error' in res && typeof res.error === 'string' ? res.error : 'Request rejected'}`);
+      }
+    } catch (err: unknown) {
+      showNotification(`⚠ Failed to create software package: ${err instanceof Error ? err.message : 'Request failed'}`);
     }
   };
 
@@ -208,86 +254,103 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
       showNotification('⚠ Select at least one target endpoint above to deploy software.');
       return;
     }
-    const res = await deploySoftwarePackage(pkg.id, { deviceIds: selectedDeployDevices, action });
-    if (res.success) {
-      loadAll();
-      showNotification(`Dispatched ${action.toUpperCase()} of "${pkg.name}" across ${res.deployedCount ?? selectedDeployDevices.length} endpoint(s).`);
-    } else {
-      showNotification(`Error dispatching ${action} of "${pkg.name}": ${(res as any).error || 'Request rejected'}`);
+    try {
+      const res = await deploySoftwarePackage(pkg.id, { deviceIds: selectedDeployDevices, action });
+      if (res.success !== false) {
+        loadAll();
+        showNotification(`Dispatched ${action.toUpperCase()} of "${pkg.name}" across ${res.deployedCount ?? selectedDeployDevices.length} endpoint(s).`);
+      } else {
+        const errMsg = 'error' in res && typeof res.error === 'string' ? res.error : 'Request rejected';
+        showNotification(`⚠ Error dispatching ${action} of "${pkg.name}": ${errMsg}`);
+      }
+    } catch (err: unknown) {
+      showNotification(`⚠ Error dispatching ${action} of "${pkg.name}": ${err instanceof Error ? err.message : 'Request failed'}`);
     }
   };
 
   const handleAddBlacklist = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!blockKbId.trim()) return;
-    const res = await addPatchBlacklist({
-      kb_or_pkg_id: blockKbId.trim(),
-      reason: blockReason.trim() || 'Blocked by MSP patch governance',
-      tenant_id: blockTenantId || null
-    });
-    if (res.success) {
-      setBlockKbId('');
-      setBlockReason('');
-      loadAll();
-      showNotification(`Blocked update "${blockKbId.trim()}" from automated approval & deployment.`);
+    try {
+      const res = await addPatchBlacklist({
+        kb_or_pkg_id: blockKbId.trim(),
+        reason: blockReason.trim() || 'Blocked by MSP patch governance',
+        tenant_id: blockTenantId || null
+      });
+      if (res.success !== false) {
+        setBlockKbId('');
+        setBlockReason('');
+        loadAll();
+        showNotification(`Blocked update "${blockKbId.trim()}" from automated approval & deployment.`);
+      } else {
+        showNotification(`⚠ Failed to add blocklist entry: ${'error' in res && typeof res.error === 'string' ? res.error : 'Request rejected'}`);
+      }
+    } catch (err: unknown) {
+      showNotification(`⚠ Failed to add blocklist entry: ${err instanceof Error ? err.message : 'Request failed'}`);
     }
   };
 
   const filteredPatches = patches.filter((p) => {
+    const category = p.category || '';
     if (filterCategory === 'all') return true;
     if (filterCategory === 'os') {
       return (
-        p.category.includes('Security') ||
-        p.category.includes('Critical') ||
-        p.category.includes('Rollup') ||
-        p.category.includes('Driver') ||
-        p.category.includes('OS')
+        category.includes('Security') ||
+        category.includes('Critical') ||
+        category.includes('Rollup') ||
+        category.includes('Driver') ||
+        category.includes('OS')
       );
     }
     if (filterCategory === 'third_party') {
-      return p.category.includes('Winget') || p.category.includes('Third-Party') || p.category.includes('Choco');
+      return category.includes('Winget') || category.includes('Third-Party') || category.includes('Choco');
     }
     return true;
   });
 
   const handleToggleAutoApprove = async (checked: boolean) => {
     if (!isSuper) return;
-    setAutoApproveThirdParty(checked);
+    setAutoApproveOverride(checked);
     try {
       const res = await updateSettings({ patch_auto_approve_third_party: checked ? 1 : 0 });
       if (res.success && res.settings) {
         onSettingsUpdated?.(res.settings);
+        if (onSettingsUpdated) setAutoApproveOverride(null);
       } else if (!res.success) {
+        setAutoApproveOverride(null);
         setActionMessage(`⚠️ Failed to save auto-approve setting: ${res.error || 'Unknown error'}`);
       }
     } catch (err: unknown) {
+      setAutoApproveOverride(null);
       setActionMessage(`⚠️ Failed to save auto-approve setting: ${err instanceof Error ? err.message : 'Request failed'}`);
     }
   };
 
   const handleCanaryChange = async (days: number) => {
     if (!isSuper) return;
-    setCanaryDelayDays(days);
+    setCanaryDelayOverride(days);
     try {
       const res = await updateSettings({ patch_canary_delay_days: days });
       if (res.success && res.settings) {
         onSettingsUpdated?.(res.settings);
+        if (onSettingsUpdated) setCanaryDelayOverride(null);
       } else if (!res.success) {
+        setCanaryDelayOverride(null);
         setActionMessage(`⚠️ Failed to save canary delay setting: ${res.error || 'Unknown error'}`);
       }
     } catch (err: unknown) {
+      setCanaryDelayOverride(null);
       setActionMessage(`⚠️ Failed to save canary delay setting: ${err instanceof Error ? err.message : 'Request failed'}`);
     }
   };
 
   const pendingCount = filteredPatches.filter((p) => p.status === 'Pending').length;
 
-  const getCvssBadgeColor = (score?: number) => {
-    if (!score) return '#94a3b8';
-    if (score >= 9.0) return '#ef4444';
-    if (score >= 7.0) return '#f97316';
-    if (score >= 4.0) return '#eab308';
-    return '#10b981';
+  const getCvssBadgeStyle = (score?: number): { color: string; border: string; bg: string } => {
+    if (!score) return { color: 'var(--text-muted)', border: 'var(--glass-border)', bg: 'var(--surface-panel-muted)' };
+    if (score >= 9.0) return { color: 'var(--accent-danger)', border: 'rgba(239, 68, 68, 0.35)', bg: 'rgba(239, 68, 68, 0.14)' };
+    if (score >= 4.0) return { color: 'var(--accent-warning)', border: 'rgba(245, 158, 11, 0.35)', bg: 'rgba(245, 158, 11, 0.14)' };
+    return { color: 'var(--accent-success)', border: 'rgba(16, 185, 129, 0.35)', bg: 'rgba(16, 185, 129, 0.14)' };
   };
 
   return (
@@ -331,11 +394,11 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
           >
             <Cpu size={14} /> OEM Drivers &amp; Firmware
           </button>
-          {canMutate && activeTab === 'patches' && (
+          {canApprovePatches && activeTab === 'patches' && (
             <>
               {pendingCount > 0 && (
                 <button className="btn-glass" onClick={handleBulkApprovePending}>
-                  <CheckCircle2 size={15} color="#10b981" /> Approve Pending ({pendingCount})
+                  <CheckCircle2 size={15} color="var(--accent-success)" /> Approve Pending ({pendingCount})
                 </button>
               )}
               <button
@@ -346,23 +409,25 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                   try {
                     const res = await triggerThirdPartyAutoPatch();
                     showNotification(
-                      res.success
+                      res.success !== false
                         ? `Dispatched 3rd-party updates to ${res.processed} online endpoint(s) (${res.blacklistedExcluded} blocklist entry/entries respected).`
                         : `⚠ ${res.error || '3rd-party auto-patch failed'}`
                     );
+                  } catch (err: unknown) {
+                    showNotification(`⚠ 3rd-party auto-patch failed: ${err instanceof Error ? err.message : 'Request failed'}`);
                   } finally {
                     setAutoPatching(false);
                   }
                 }}
               >
-                <Sparkles size={15} color="#38bdf8" /> {autoPatching ? 'Patching...' : 'Auto-Patch 3rd-Party'}
+                <Sparkles size={15} color="var(--primary)" /> {autoPatching ? 'Patching...' : 'Auto-Patch 3rd-Party'}
               </button>
               <button className="btn-glass btn-primary" onClick={handleFleetScan}>
                 <Play size={15} /> Trigger Fleet Scan
               </button>
             </>
           )}
-          {canMutate && activeTab === 'catalog' && (
+          {canDeploySoftware && activeTab === 'catalog' && (
             <button className="btn-glass btn-primary" onClick={() => setShowAddPkgModal(true)}>
               <Plus size={15} /> Add Software Package
             </button>
@@ -375,11 +440,11 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
         return (
           <div
             style={{
-              background: isPatchErr ? 'rgba(239, 68, 68, 0.14)' : 'rgba(0, 242, 254, 0.12)',
-              border: `1px solid ${isPatchErr ? 'rgba(239, 68, 68, 0.35)' : 'rgba(0, 242, 254, 0.35)'}`,
+              background: isPatchErr ? 'rgba(239, 68, 68, 0.14)' : 'rgba(56, 189, 248, 0.12)',
+              border: `1px solid ${isPatchErr ? 'rgba(239, 68, 68, 0.35)' : 'rgba(56, 189, 248, 0.35)'}`,
               padding: '0.75rem 1.25rem',
               borderRadius: '8px',
-              color: isPatchErr ? '#f87171' : 'var(--primary)',
+              color: isPatchErr ? 'var(--accent-danger)' : 'var(--primary)',
               fontSize: '0.85rem'
             }}
           >
@@ -390,7 +455,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
 
       {activeTab === 'patches' && (
         <>
-          <div className="glass-card" style={{ padding: '1.25rem 1.5rem', background: 'rgba(255, 255, 255, 0.02)' }}>
+          <div className="glass-card" style={{ padding: '1.25rem 1.5rem', background: 'var(--surface-panel-muted)' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '1rem' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
                 <Sparkles size={20} color="var(--primary)" />
@@ -480,21 +545,24 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                             <span style={{ fontSize: '0.72rem', fontFamily: 'monospace', color: '#93c5fd' }}>
                               {p.cve_id}
                             </span>
-                            {p.cvss_score && (
-                              <span
-                                style={{
-                                  fontSize: '0.65rem',
-                                  fontWeight: 700,
-                                  padding: '1px 5px',
-                                  borderRadius: '4px',
-                                  background: 'rgba(0, 0, 0, 0.4)',
-                                  color: getCvssBadgeColor(p.cvss_score),
-                                  border: `1px solid ${getCvssBadgeColor(p.cvss_score)}44`
-                                }}
-                              >
-                                {p.cvss_score.toFixed(1)}
-                              </span>
-                            )}
+                            {p.cvss_score && (() => {
+                              const badge = getCvssBadgeStyle(p.cvss_score);
+                              return (
+                                <span
+                                  style={{
+                                    fontSize: '0.65rem',
+                                    fontWeight: 700,
+                                    padding: '1px 5px',
+                                    borderRadius: '4px',
+                                    background: badge.bg,
+                                    color: badge.color,
+                                    border: `1px solid ${badge.border}`
+                                  }}
+                                >
+                                  {p.cvss_score.toFixed(1)}
+                                </span>
+                              );
+                            })()}
                           </div>
                         ) : (
                           <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>—</span>
@@ -524,7 +592,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                       </td>
                       <td style={{ textAlign: 'right' }}>
                         <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'flex-end', alignItems: 'center' }}>
-                          {p.status === 'Pending' && canMutate && (
+                          {p.status === 'Pending' && canApprovePatches && (
                             <button
                               className="btn-glass btn-primary"
                               style={{ padding: '0.25rem 0.65rem', fontSize: '0.75rem' }}
@@ -533,21 +601,21 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                               <CheckCircle2 size={13} /> Approve
                             </button>
                           )}
-                          {p.status === 'Pending' && !canMutate && (
+                          {p.status === 'Pending' && !canApprovePatches && (
                             <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>Awaiting Approval</span>
                           )}
                           {p.status === 'Approved' && (
-                            <span style={{ fontSize: '0.75rem', color: '#10b981', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                            <span style={{ fontSize: '0.75rem', color: 'var(--accent-success)', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
                               <Clock size={13} /> Staged for Window
                             </span>
                           )}
                           {p.status === 'Installed' && (
                             <>
-                              <span style={{ fontSize: '0.75rem', color: '#38bdf8' }}>✓ Up to date</span>
-                              {canMutate && (
+                              <span style={{ fontSize: '0.75rem', color: 'var(--primary)' }}>✓ Up to date</span>
+                              {canApprovePatches && (
                                 <button
                                   className="btn-glass"
-                                  style={{ padding: '0.25rem 0.5rem', fontSize: '0.72rem', color: '#f43f5e' }}
+                                  style={{ padding: '0.25rem 0.5rem', fontSize: '0.72rem', color: 'var(--accent-danger)' }}
                                   onClick={() => handleRollback(p.id, p.kb_id)}
                                 >
                                   <Undo2 size={12} /> Rollback
@@ -556,7 +624,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                             </>
                           )}
                           {p.status === 'Rolled Back' && (
-                            <span style={{ fontSize: '0.72rem', color: '#f87171' }}>Rolled Back</span>
+                            <span style={{ fontSize: '0.72rem', color: 'var(--accent-danger)' }}>Rolled Back</span>
                           )}
                         </div>
                       </td>
@@ -605,8 +673,8 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                       gap: '0.4rem',
                       padding: '0.35rem 0.65rem',
                       borderRadius: '6px',
-                      background: checked ? 'rgba(0, 242, 254, 0.12)' : 'rgba(255,255,255,0.03)',
-                      border: `1px solid ${checked ? 'rgba(0, 242, 254, 0.35)' : 'var(--glass-border)'}`,
+                      background: checked ? 'var(--glass-bg-active)' : 'var(--surface-panel-muted)',
+                      border: `1px solid ${checked ? 'var(--primary)' : 'var(--glass-border)'}`,
                       fontSize: '0.78rem',
                       cursor: 'pointer'
                     }}
@@ -658,7 +726,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                         <code>{pkg.install_args || '—'}</code>
                       </td>
                       <td style={{ textAlign: 'right' }}>
-                        {canMutate ? (
+                        {canDeploySoftware ? (
                           <div style={{ display: 'inline-flex', gap: '0.35rem' }}>
                             <button
                               className="btn-glass btn-primary"
@@ -676,13 +744,30 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                             </button>
                             <button
                               className="btn-glass btn-icon"
-                              onClick={async () => {
-                                await deleteSoftwarePackage(pkg.id);
-                                loadAll();
-                              }}
+                              onClick={() =>
+                                setPendingConfirm({
+                                  title: `Remove "${pkg.name}" from Catalog`,
+                                  description: `Remove software package "${pkg.name}" from the deployment catalog? Existing scheduled references may fail.`,
+                                  confirmLabel: 'Remove Package',
+                                  variant: 'danger',
+                                  onConfirm: async () => {
+                                    try {
+                                      const res = (await deleteSoftwarePackage(pkg.id)) as { success?: boolean; error?: string };
+                                      if (res?.success === false) {
+                                        showNotification(`⚠ Failed to remove package: ${res.error || 'Request rejected'}`);
+                                        return;
+                                      }
+                                      showNotification(`Removed "${pkg.name}" from Software Deployment Catalog.`);
+                                      loadAll();
+                                    } catch (err: unknown) {
+                                      showNotification(`⚠ Failed to remove package: ${err instanceof Error ? err.message : 'Request failed'}`);
+                                    }
+                                  }
+                                })
+                              }
                               title="Remove from Catalog"
                             >
-                              <Trash2 size={13} color="#ef4444" />
+                              <Trash2 size={13} color="var(--accent-danger)" />
                             </button>
                           </div>
                         ) : (
@@ -710,7 +795,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                       justifyContent: 'space-between',
                       padding: '0.5rem 0.75rem',
                       borderRadius: '6px',
-                      background: 'rgba(255,255,255,0.03)',
+                      background: 'var(--surface-panel-muted)',
                       fontSize: '0.76rem'
                     }}
                   >
@@ -718,7 +803,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                       <strong>{dep.package_name || dep.package_id}</strong> ({dep.action.toUpperCase()}) &rarr;{' '}
                       <code>{dep.hostname || dep.device_id}</code>
                     </span>
-                    <span style={{ color: dep.status === 'completed' ? '#34d399' : '#fbbf24' }}>
+                    <span style={{ color: dep.status === 'completed' ? 'var(--accent-success)' : 'var(--accent-warning)' }}>
                       {dep.status} • {dep.created_at ? new Date(dep.created_at).toLocaleTimeString() : ''}
                     </span>
                   </div>
@@ -731,7 +816,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
 
       {activeTab === 'blacklist' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-          {canMutate && (
+          {canApprovePatches && (
             <form onSubmit={handleAddBlacklist} className="glass-card" style={{ display: 'grid', gridTemplateColumns: '1fr 1.5fr 1fr auto', gap: '0.75rem', alignItems: 'end' }}>
               <div>
                 <label style={{ fontSize: '0.76rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
@@ -795,16 +880,33 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                       <td>{b.reason}</td>
                       <td style={{ fontSize: '0.76rem', color: 'var(--text-dim)' }}>{b.created_by}</td>
                       <td style={{ textAlign: 'right' }}>
-                        {canMutate ? (
+                        {canApprovePatches ? (
                           <button
                             className="btn-glass btn-icon"
-                            onClick={async () => {
-                              await removePatchBlacklist(b.id);
-                              loadAll();
-                            }}
+                            onClick={() =>
+                              setPendingConfirm({
+                                title: `Unblock "${b.kb_or_pkg_id || b.kb_id}"`,
+                                description: `Remove "${b.kb_or_pkg_id || b.kb_id}" from the patch governance blocklist?`,
+                                confirmLabel: 'Unblock Update',
+                                variant: 'warning',
+                                onConfirm: async () => {
+                                  try {
+                                    const res = (await removePatchBlacklist(b.id)) as { success?: boolean; error?: string };
+                                    if (res?.success === false) {
+                                      showNotification(`⚠ Failed to remove blocklist entry: ${res.error || 'Request rejected'}`);
+                                      return;
+                                    }
+                                    showNotification(`Unblocked "${b.kb_or_pkg_id || b.kb_id}".`);
+                                    loadAll();
+                                  } catch (err: unknown) {
+                                    showNotification(`⚠ Failed to remove blocklist entry: ${err instanceof Error ? err.message : 'Request failed'}`);
+                                  }
+                                }
+                              })
+                            }
                             title="Unblock Update"
                           >
-                            <Trash2 size={13} color="#ef4444" />
+                            <Trash2 size={13} color="var(--accent-danger)" />
                           </button>
                         ) : (
                           <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>—</span>
@@ -862,7 +964,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                 <input type="checkbox" checked={oemIncludeBios} onChange={(e) => setOemIncludeBios(e.target.checked)} />
                 Include BIOS
               </label>
-              {canMutate && (
+              {canApprovePatches && (
                 <button
                   type="button"
                   className="btn-glass btn-primary"
@@ -871,9 +973,17 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                     setOemBusy(true);
                     try {
                       const res = await scanDeviceOemDriverUpdates(selectedOemDeviceId, { autoInstallTool: oemAutoInstallTool });
+                      const updates = Array.isArray(res?.updates) ? res.updates : [];
                       setOemScanRes(res);
-                      setOemSelectedIds((res.updates || []).map((u) => u.id));
-                      showNotification(res.toolStatus?.message || `Completed ${res.platform.toUpperCase()} OEM scan.`);
+                      setOemSelectedIds(updates.map((u) => u.id));
+                      const platformLabel = (res?.platform || 'oem').toUpperCase();
+                      const resError = res && 'error' in res && typeof res.error === 'string' ? res.error : '';
+                      showNotification(
+                        res?.toolStatus?.message ||
+                          (res?.success === false ? `⚠ ${resError || 'OEM scan failed'}` : `Completed ${platformLabel} OEM scan.`)
+                      );
+                    } catch (err: unknown) {
+                      showNotification(`⚠ OEM scan error: ${err instanceof Error ? err.message : 'Request failed'}`);
                     } finally {
                       setOemBusy(false);
                     }
@@ -882,11 +992,11 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                   <RefreshCw size={14} className={oemBusy ? 'spin' : ''} /> {oemBusy ? 'Scanning...' : 'Scan OEM Updates'}
                 </button>
               )}
-              {canMutate && (oemScanRes?.updates?.length || 0) > 0 && (
+              {canApprovePatches && (Array.isArray(oemScanRes?.updates) ? oemScanRes.updates.length : 0) > 0 && (
                 <button
                   type="button"
                   className="btn-glass"
-                  style={{ color: '#34d399' }}
+                  style={{ color: 'var(--accent-success)' }}
                   disabled={oemBusy || oemSelectedIds.length === 0}
                   onClick={async () => {
                     setOemBusy(true);
@@ -896,11 +1006,14 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                         includeBios: oemIncludeBios,
                         autoInstallTool: oemAutoInstallTool
                       });
+                      const platformLabel = (res?.platform || 'oem').toUpperCase();
                       showNotification(
-                        res.success
-                          ? `Applied ${oemSelectedIds.length} ${res.platform.toUpperCase()} OEM update(s).`
-                          : `⚠ OEM install error: ${res.error || res.output}`
+                        res?.success
+                          ? `Applied ${oemSelectedIds.length} ${platformLabel} OEM update(s).`
+                          : `⚠ OEM install error: ${res?.error || res?.output || 'Request rejected'}`
                       );
+                    } catch (err: unknown) {
+                      showNotification(`⚠ OEM install error: ${err instanceof Error ? err.message : 'Request failed'}`);
                     } finally {
                       setOemBusy(false);
                     }
@@ -915,12 +1028,15 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
           {oemScanRes && (
             <div style={{ fontSize: '0.78rem', padding: '0.65rem 0.9rem', borderRadius: '8px', background: 'rgba(148,163,184,0.06)', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
               <span>
-                Provider: <strong>{oemScanRes.toolStatus.toolName}</strong> ({oemScanRes.platform.toUpperCase()}) • Tool Detected:{' '}
-                <strong style={{ color: oemScanRes.toolStatus.installed ? '#34d399' : '#fbbf24' }}>
-                  {oemScanRes.toolStatus.installed ? 'Yes' : 'No'}
+                Provider: <strong>{oemScanRes.toolStatus?.toolName || 'OEM Provider'}</strong> ({(oemScanRes.platform || 'unknown').toUpperCase()}) • Tool Detected:{' '}
+                <strong style={{ color: oemScanRes.toolStatus?.installed ? 'var(--accent-success)' : 'var(--accent-warning)' }}>
+                  {oemScanRes.toolStatus?.installed ? 'Yes' : 'No'}
                 </strong>
               </span>
-              <span style={{ color: 'var(--text-dim)' }}>{oemScanRes.toolStatus.message}</span>
+              <span style={{ color: 'var(--text-dim)' }}>
+                {oemScanRes.toolStatus?.message ||
+                  ('error' in oemScanRes && typeof oemScanRes.error === 'string' ? oemScanRes.error : '')}
+              </span>
             </div>
           )}
 
@@ -938,7 +1054,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {(oemScanRes?.updates || []).map((u) => {
+                {(Array.isArray(oemScanRes?.updates) ? oemScanRes.updates : []).map((u) => {
                   const checked = oemSelectedIds.includes(u.id);
                   return (
                     <tr key={u.id}>
@@ -962,7 +1078,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                     </tr>
                   );
                 })}
-                {(oemScanRes?.updates || []).length === 0 && (
+                {(Array.isArray(oemScanRes?.updates) ? oemScanRes.updates.length : 0) === 0 && (
                   <tr>
                     <td colSpan={7} style={{ textAlign: 'center', padding: '1.75rem', color: 'var(--text-muted)' }}>
                       Select an endpoint and click <strong>Scan OEM Updates</strong> to inspect Dell Command | Update, Lenovo LSUClient, HP Image Assistant, or Linux fwupd updates.
@@ -1005,7 +1121,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                   <label style={{ fontSize: '0.76rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
                     Target OS
                   </label>
-                  <select className="glass-select" value={pkgOs} onChange={(e) => setPkgOs(e.target.value as any)}>
+                  <select className="glass-select" value={pkgOs} onChange={(e) => setPkgOs(e.target.value as SoftwarePackage['os_type'])}>
                     <option value="windows">Windows</option>
                     <option value="linux">Linux</option>
                     <option value="macos">macOS</option>
@@ -1016,7 +1132,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                   <label style={{ fontSize: '0.76rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
                     Installer Engine
                   </label>
-                  <select className="glass-select" value={pkgManager} onChange={(e) => setPkgManager(e.target.value as any)}>
+                  <select className="glass-select" value={pkgManager} onChange={(e) => setPkgManager(e.target.value as SoftwarePackage['package_manager'])}>
                     <option value="winget">Winget</option>
                     <option value="choco">Chocolatey</option>
                     <option value="msi">Custom MSI URL</option>
@@ -1073,6 +1189,29 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
           </div>
         </div>
       )}
+      <ConfirmActionModal
+        isOpen={Boolean(pendingConfirm)}
+        onClose={() => {
+          if (!confirmLoading) setPendingConfirm(null);
+        }}
+        onConfirm={async () => {
+          if (!pendingConfirm || confirmLoading) return;
+          setConfirmLoading(true);
+          try {
+            await pendingConfirm.onConfirm();
+          } finally {
+            if (mountedRef.current) {
+              setConfirmLoading(false);
+              setPendingConfirm(null);
+            }
+          }
+        }}
+        title={pendingConfirm?.title || ''}
+        description={pendingConfirm?.description || ''}
+        confirmLabel={pendingConfirm?.confirmLabel || 'Confirm'}
+        variant={pendingConfirm?.variant || 'danger'}
+        loading={confirmLoading}
+      />
     </div>
   );
 };

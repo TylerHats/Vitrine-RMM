@@ -5,12 +5,14 @@ import { db, RECORDINGS_DIR_PATH } from '../../db/index.js';
 import { rotateLapsPasswordVerifiedAsync } from '../laps/index.js';
 import { sweepPendingOffboards } from '../offboarding/index.js';
 import { backupService, registerDatabaseSwapHooks } from '../backup/index.js';
+import { buildScheduledResticBackupCommand } from '../backup/endpointBackups.js';
 import {
   evaluateFleetAlertConditions,
   isEntityInMaintenanceSuppression,
-  resolveEffectiveDevicePolicy
+  resolveEffectiveDevicePolicy,
+  syncTicketWithExternalPsas
 } from '../policy/index.js';
-import { executeScheduledAutomationNow, matchesCronExpression } from '../automation/index.js';
+import { computeNextCronRunIso, executeScheduledAutomationNow, matchesCronExpression } from '../automation/index.js';
 import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGenerator.js';
 import { agentSocketHub } from '../agent/socketHub.js';
 import { meshBridge } from '../meshcentral/index.js';
@@ -19,7 +21,9 @@ import { decryptVaultSecret, encryptVaultSecret } from '../vault/index.js';
 import { codeSigningService } from '../signing/index.js';
 import { sendHealthDigestSummaryIfDue } from '../smtp/index.js';
 import { dispatchScheduledQbrReportsIfDue } from '../reports/qbrPdf.js';
+import { evaluateScheduledAgentUpdates } from '../updater/agentRollout.js';
 import { addItflowTicketNote, getItflowRuntimeConfig, pullItflowTicketUpdates, syncAllItflowAssets } from '../itflow/index.js';
+import { parseUtcSqlTimestampMs } from '../../utils/time.js';
 
 let fastTimer: ReturnType<typeof setInterval> | null = null;
 let conditionTimer: ReturnType<typeof setInterval> | null = null;
@@ -27,15 +31,31 @@ let tickInProgress = false;
 let conditionTickInProgress = false;
 let itflowAssetSyncInProgress = false;
 let itflowTicketPullInProgress = false;
+let telemetrySampleInProgress = false;
+let scheduledBackupInProgress = false;
+const inFlightAutomationIds = new Set<string>();
 let lastItflowTicketPullAtMs = 0;
 let lastHourlyTelemetryPruneMs = 0;
 let lastDailyOpsPruneMs = 0;
 let schedulerPausedForDbSwap = false;
 
-// Ensure atomic SQLite restores pause background ticks cleanly
+// Ensure atomic SQLite restores pause background ticks and drain active ticks cleanly
 registerDatabaseSwapHooks(
-  () => {
+  async () => {
     schedulerPausedForDbSwap = true;
+    const deadline = Date.now() + 10_000;
+    while (
+      Date.now() < deadline &&
+      (tickInProgress ||
+        conditionTickInProgress ||
+        scheduledBackupInProgress ||
+        telemetrySampleInProgress ||
+        itflowAssetSyncInProgress ||
+        itflowTicketPullInProgress ||
+        inFlightAutomationIds.size > 0)
+    ) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
   },
   () => {
     schedulerPausedForDbSwap = false;
@@ -71,34 +91,66 @@ function parseSafePathsArray(
   return fallbackDefaults;
 }
 
+function parseSafeExcludeGlobs(rawJson: string | null | undefined, fallbackDefaults: string[] = []): string[] {
+  try {
+    const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+    if (Array.isArray(parsed)) {
+      const valid = parsed
+        .filter(
+          (p): p is string =>
+            typeof p === 'string' &&
+            p.trim().length > 0 &&
+            !/[\0\r\n]/.test(p) &&
+            !p.trim().startsWith('-')
+        )
+        .map((p) => p.trim())
+        .slice(0, 100);
+      return valid;
+    }
+  } catch {}
+  return fallbackDefaults;
+}
+
 function buildBackupJobCommand(
-  osType: string | undefined,
+  device: { id: string; tenant_id?: string | null; hostname?: string | null; os_type?: string | null },
   engineRaw: string | undefined,
   targetRepoRaw: string | undefined,
   includePathsJson: string | undefined,
   jobId: string,
   excludePathsJson?: string | null,
-  hasResticPassword = false
-): { code: string; shell: 'powershell' | 'bash'; includePaths: string[]; excludePaths: string[] } {
-  const isWindows = String(osType || '').toLowerCase() === 'windows';
+  hasResticPassword = false,
+  retentionDays = 7
+): {
+  code: string;
+  shell: 'powershell' | 'bash';
+  includePaths: string[];
+  excludePaths: string[];
+  encryptedEnv?: Record<string, string>;
+} {
+  const isWindows = String(device.os_type || '').toLowerCase() === 'windows';
   const engine = String(engineRaw || 'restic').toLowerCase();
   const targetRepo = String(targetRepoRaw || '').trim();
   const includePaths = parseSafePathsArray(includePathsJson, isWindows, isWindows ? ['C:\\Users'] : ['/etc', '/home']);
-  const excludePaths = parseSafePathsArray(excludePathsJson, isWindows, []);
+  const excludePaths = parseSafeExcludeGlobs(excludePathsJson, []);
   const safeJobSlug = jobId.replace(/[^a-zA-Z0-9_-]/g, '');
 
+  if (engine === 'restic') {
+    const resticCmd = buildScheduledResticBackupCommand({
+      device,
+      targetRepoRaw: targetRepo,
+      includePaths,
+      excludePaths,
+      retentionDays,
+      hasPolicyPassword: hasResticPassword
+    });
+    return {
+      ...resticCmd,
+      includePaths,
+      excludePaths
+    };
+  }
+
   if (isWindows) {
-    const psResticEnv = hasResticPassword
-      ? 'if ($env:VITRINE_PARAM_RESTIC_PASSWORD) { $env:RESTIC_PASSWORD = $env:VITRINE_PARAM_RESTIC_PASSWORD }; '
-      : '';
-    if (engine === 'restic' && targetRepo) {
-      const quotedRepo = quotePowerShellLiteral(targetRepo);
-      const quotedPaths = includePaths.map((p) => quotePowerShellLiteral(p)).join(', ');
-      const exArgs = excludePaths.map((p) => `'--exclude', ${quotePowerShellLiteral(p)}`).join(', ');
-      const exDecl = exArgs ? `$exArgs = @(${exArgs}); ` : '$exArgs = @(); ';
-      const code = `${psResticEnv}$repo = ${quotedRepo}; $paths = @(${quotedPaths}); ${exDecl}if (Get-Command restic -ErrorAction SilentlyContinue) { & restic -r $repo backup @paths @exArgs } else { vssadmin list shadows }`;
-      return { code, shell: 'powershell', includePaths, excludePaths };
-    }
     if (engine === 'vss' || !targetRepo) {
       return {
         code: `vssadmin list shadows`,
@@ -117,25 +169,9 @@ function buildBackupJobCommand(
     };
   }
 
-  // POSIX (Linux / macOS)
+  // POSIX (Linux / macOS) fallback tar archive
   const quotedPaths = includePaths.map((p) => quoteBashLiteral(p)).join(' ');
   const tarExcludeArgs = excludePaths.map((p) => `--exclude=${quoteBashLiteral(p)}`).join(' ');
-  const resticExcludeArgs = excludePaths.map((p) => `--exclude=${quoteBashLiteral(p)}`).join(' ');
-  const bashResticEnv = hasResticPassword
-    ? 'if [ -n "${VITRINE_PARAM_RESTIC_PASSWORD:-}" ]; then export RESTIC_PASSWORD="$VITRINE_PARAM_RESTIC_PASSWORD"; fi; '
-    : '';
-
-  if (engine === 'restic' && targetRepo) {
-    const quotedRepo = quoteBashLiteral(targetRepo);
-    const resticExPart = resticExcludeArgs ? ` ${resticExcludeArgs}` : '';
-    return {
-      code: `${bashResticEnv}if ! command -v restic >/dev/null 2>&1; then echo "Restic CLI is not installed on this endpoint." >&2; exit 1; fi; restic -r ${quotedRepo} backup${resticExPart} -- ${quotedPaths}`,
-      shell: 'bash',
-      includePaths,
-      excludePaths
-    };
-  }
-
   const archiveDest = targetRepo
     ? quoteBashLiteral(`${targetRepo.replace(/\/+$/, '')}/vitrine-snap-${safeJobSlug}.tar.gz`)
     : quoteBashLiteral(`/tmp/vitrine-snap-${safeJobSlug}.tar.gz`);
@@ -149,13 +185,16 @@ function buildBackupJobCommand(
   };
 }
 
-export async function runMaintenanceAndLifecycleTick(): Promise<{
+export async function runMaintenanceAndLifecycleTick(options?: {
+  nonBlockingBackground?: boolean;
+}): Promise<{
   expiredMaintenanceCleared: number;
   lapsEvaluated: number;
   autoArchivedOffboards: number;
   scheduledBackupCreated: boolean;
   automationsTriggered: number;
 }> {
+  const nonBlocking = Boolean(options?.nonBlockingBackground);
   if (schedulerPausedForDbSwap) {
     return {
       expiredMaintenanceCleared: 0,
@@ -239,14 +278,11 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
           LIMIT 5
         `)
         .all() as Array<{ id: string }>;
-      if (pendingCompanions.length > 0) {
-        const { meshBridge } = await import('../meshcentral/index.js');
-        if (meshBridge.getStatus().connected) {
-          for (const dev of pendingCompanions) {
-            try {
-              await meshBridge.deployCompanionOverMesh(dev.id);
-            } catch {}
-          }
+      if (pendingCompanions.length > 0 && meshBridge.getStatus().connected) {
+        for (const dev of pendingCompanions) {
+          try {
+            await meshBridge.deployCompanionOverMesh(dev.id);
+          } catch {}
         }
       }
     }
@@ -274,26 +310,30 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
     } catch {}
     const cutoffIso = new Date(Date.now() - retentionDays * 86400 * 1000).toISOString();
     const expiredRecs = db
-      .prepare('SELECT id, video_path FROM session_recordings WHERE datetime(created_at) <= datetime(?)')
-      .all(cutoffIso) as Array<{ id: string; video_path?: string | null }>;
+      .prepare('SELECT id, video_path, file_path FROM session_recordings WHERE datetime(created_at) <= datetime(?)')
+      .all(cutoffIso) as Array<{ id: string; video_path?: string | null; file_path?: string | null }>;
 
     const realRecordingsRoot = fs.existsSync(RECORDINGS_DIR_PATH) ? fs.realpathSync(RECORDINGS_DIR_PATH) : null;
+    const unlinkRecordingFileSafely = (candidatePath: string | null | undefined) => {
+      if (!candidatePath || !realRecordingsRoot || !fs.existsSync(candidatePath)) return;
+      try {
+        const rawStat = fs.lstatSync(candidatePath);
+        if (rawStat.isSymbolicLink()) return;
+        const resolved = fs.realpathSync(candidatePath);
+        if (
+          resolved.startsWith(realRecordingsRoot + path.sep) &&
+          !fs.lstatSync(resolved).isSymbolicLink() &&
+          fs.statSync(resolved).isFile()
+        ) {
+          fs.unlinkSync(resolved);
+        }
+      } catch {}
+    };
 
     for (const rec of expiredRecs) {
-      if (rec.video_path && realRecordingsRoot && fs.existsSync(rec.video_path)) {
-        try {
-          const rawStat = fs.lstatSync(rec.video_path);
-          if (!rawStat.isSymbolicLink()) {
-            const resolved = fs.realpathSync(rec.video_path);
-            if (
-              resolved.startsWith(realRecordingsRoot + path.sep) &&
-              !fs.lstatSync(resolved).isSymbolicLink() &&
-              fs.statSync(resolved).isFile()
-            ) {
-              fs.unlinkSync(resolved);
-            }
-          }
-        } catch {}
+      const uniquePaths = new Set([rec.video_path, rec.file_path].filter(Boolean));
+      for (const recPath of uniquePaths) {
+        unlinkRecordingFileSafely(recPath);
       }
       db.prepare('DELETE FROM session_recordings WHERE id = ?').run(rec.id);
     }
@@ -320,7 +360,7 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
   // 4b. Lightweight background live telemetry sampling for online managed devices
   // so RAM/CPU/Disk/Net usage & history charts remain accurate even without companion check-ins
   try {
-    if (meshBridge.getStatus().connected) {
+    if (meshBridge.getStatus().connected && !telemetrySampleInProgress) {
       const twoMinAgoIso = new Date(Date.now() - 2 * 60_000).toISOString();
       const staleOnline = db
         .prepare(`
@@ -338,10 +378,20 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
         `)
         .all(twoMinAgoIso) as Array<{ id: string }>;
 
-      for (const dev of staleOnline) {
-        try {
-          await meshBridge.sampleLiveTelemetry(dev.id);
-        } catch {}
+      if (staleOnline.length > 0) {
+        const runTelemetrySample = async () => {
+          telemetrySampleInProgress = true;
+          try {
+            await Promise.allSettled(staleOnline.map((dev) => meshBridge.sampleLiveTelemetry(dev.id)));
+          } finally {
+            telemetrySampleInProgress = false;
+          }
+        };
+        if (nonBlocking) {
+          void runTelemetrySample();
+        } else {
+          await runTelemetrySample();
+        }
       }
     }
   } catch {}
@@ -350,16 +400,22 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
   try {
     const itfCfg = getItflowRuntimeConfig();
     if (itfCfg.enabled && itfCfg.apiBase && itfCfg.apiKey && !itflowAssetSyncInProgress) {
-      const rawTs = itfCfg.lastAssetSyncAt ? String(itfCfg.lastAssetSyncAt) : '';
-      const normTs = rawTs ? (rawTs.includes('T') ? rawTs : `${rawTs.replace(' ', 'T')}Z`) : '';
-      const lastMs = normTs ? new Date(normTs).getTime() : 0;
+      const lastMs = itfCfg.lastAssetSyncAt ? parseUtcSqlTimestampMs(String(itfCfg.lastAssetSyncAt)) : 0;
       const intervalMs = Math.max(5, Number(itfCfg.syncIntervalMin || 60)) * 60_000;
       if (!lastMs || Number.isNaN(lastMs) || Date.now() - lastMs >= intervalMs) {
         itflowAssetSyncInProgress = true;
-        try {
-          await syncAllItflowAssets({ force: false });
-        } finally {
-          itflowAssetSyncInProgress = false;
+        const runAssetSync = async () => {
+          try {
+            await syncAllItflowAssets({ force: false });
+          } catch {
+          } finally {
+            itflowAssetSyncInProgress = false;
+          }
+        };
+        if (nonBlocking) {
+          void runAssetSync();
+        } else {
+          await runAssetSync();
         }
       }
     }
@@ -377,10 +433,18 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
     ) {
       itflowTicketPullInProgress = true;
       lastItflowTicketPullAtMs = Date.now();
-      try {
-        await pullItflowTicketUpdates();
-      } finally {
-        itflowTicketPullInProgress = false;
+      const runTicketPull = async () => {
+        try {
+          await pullItflowTicketUpdates();
+        } catch {
+        } finally {
+          itflowTicketPullInProgress = false;
+        }
+      };
+      if (nonBlocking) {
+        void runTicketPull();
+      } else {
+        await runTicketPull();
       }
     }
   } catch {}
@@ -388,7 +452,7 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
   // 5. Drift-Free Scheduled Backup Execution & Offsite Sync
   try {
     const settings = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as any;
-    if (settings.is_onboarded && settings.backup_schedule_enabled) {
+    if (settings.is_onboarded && settings.backup_schedule_enabled && !scheduledBackupInProgress) {
       const freq: string = settings.backup_schedule_frequency || 'daily';
       const targetTime: string = settings.backup_schedule_time || '02:00';
       const [targetH, targetM] = targetTime.split(':').map((n: string) => parseInt(n, 10) || 0);
@@ -396,8 +460,9 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
       const lastRow = db
         .prepare("SELECT created_at FROM system_backups WHERE trigger_type = 'scheduled' ORDER BY created_at DESC LIMIT 1")
         .get() as { created_at?: string } | undefined;
-      const lastDateObj = lastRow?.created_at ? new Date(String(lastRow.created_at).replace(' ', 'T')) : null;
-      const lastMs = lastDateObj && !Number.isNaN(lastDateObj.getTime()) ? lastDateObj.getTime() : 0;
+      const lastMsRaw = lastRow?.created_at ? parseUtcSqlTimestampMs(lastRow.created_at) : NaN;
+      const lastMs = Number.isFinite(lastMsRaw) ? lastMsRaw : 0;
+      const lastDateObj = lastMs > 0 ? new Date(lastMs) : null;
 
       const todayTarget = new Date(now);
       todayTarget.setHours(targetH, targetM, 0, 0);
@@ -418,55 +483,141 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
       }
 
       if (shouldRunBackup) {
-        await backupService.createBackupAsync({
-          triggerType: 'scheduled',
-          notes: `Automated ${freq} scheduled backup`
-        });
-        scheduledBackupCreated = true;
-
-        if (settings.backup_offsite_enabled) {
-          await backupService.syncAllToOffsiteVault(false);
+        scheduledBackupInProgress = true;
+        const runScheduledBackup = async () => {
+          try {
+            await backupService.createBackupAsync({
+              triggerType: 'scheduled',
+              notes: `Automated ${freq} scheduled backup`
+            });
+            scheduledBackupCreated = true;
+            if (settings.backup_offsite_enabled) {
+              const syncRes = await backupService.syncAllToOffsiteVault(false);
+              if (syncRes && !syncRes.success && syncRes.errors?.length) {
+                console.error('[Scheduler] Scheduled offsite backup sync errors:', syncRes.errors.join('; '));
+              }
+            }
+          } catch (err) {
+            console.error('[Scheduler] Scheduled system backup failed:', err);
+          } finally {
+            scheduledBackupInProgress = false;
+          }
+        };
+        if (nonBlocking) {
+          scheduledBackupCreated = true;
+          void runScheduledBackup();
+        } else {
+          await runScheduledBackup();
         }
       }
     }
-  } catch {}
+  } catch (err) {
+    console.error('[Scheduler] Scheduled system backup sweep error:', err);
+  }
 
-  // 6. Execute Scheduled Cron Automations (`scheduled_automations`)
+  // 6. Execute Scheduled Cron Automations (`scheduled_automations`) with `next_run_at` tracking & missed-minute catchup
   try {
     const automations = db
       .prepare('SELECT * FROM scheduled_automations WHERE enabled = 1')
       .all() as Array<any>;
 
+    const pendingExecs: Promise<void>[] = [];
     for (const auto of automations) {
-      // Prevent firing twice within the same minute
+      if (inFlightAutomationIds.has(auto.id)) continue;
+
       if (auto.last_run_at) {
-        const lastRunMs = new Date(String(auto.last_run_at).replace(' ', 'T')).getTime();
+        const lastRunMs = parseUtcSqlTimestampMs(auto.last_run_at);
         if (!Number.isNaN(lastRunMs) && Date.now() - lastRunMs < 55_000) continue;
       }
 
       if (auto.schedule_type === 'once') {
-        const runAtMs = auto.next_run_at ? new Date(auto.next_run_at).getTime() : 0;
+        const runAtMs = auto.next_run_at ? parseUtcSqlTimestampMs(auto.next_run_at) : 0;
         if (runAtMs > 0 && Date.now() >= runAtMs && !auto.last_run_at) {
-          await executeScheduledAutomationNow(auto.id, 'scheduler');
-          db.prepare('UPDATE scheduled_automations SET enabled = 0 WHERE id = ?').run(auto.id);
+          db.prepare('UPDATE scheduled_automations SET enabled = 0, last_run_at = ? WHERE id = ?').run(nowIso, auto.id);
           automationsTriggered++;
+          inFlightAutomationIds.add(auto.id);
+          const p = executeScheduledAutomationNow(auto.id, 'scheduler')
+            .then(() => undefined)
+            .catch(() => undefined)
+            .finally(() => {
+              inFlightAutomationIds.delete(auto.id);
+            });
+          if (nonBlocking) void p;
+          else pendingExecs.push(p);
         }
-      } else if (matchesCronExpression(auto.cron_expression || '0 3 * * *', now)) {
-        await executeScheduledAutomationNow(auto.id, 'scheduler');
-        automationsTriggered++;
+        continue;
       }
+
+      const cronExpr = auto.cron_expression || auto.cron_expr || '0 3 * * *';
+      const nextRunMs = auto.next_run_at ? parseUtcSqlTimestampMs(auto.next_run_at) : NaN;
+      let isDue = false;
+      if (Number.isFinite(nextRunMs)) {
+        if (now.getTime() >= nextRunMs) {
+          const missedByMs = now.getTime() - nextRunMs;
+          const allowCatchup = auto.missed_run_catchup !== 0;
+          if (!allowCatchup && missedByMs > 120_000) {
+            db.prepare('UPDATE scheduled_automations SET next_run_at = ? WHERE id = ?').run(
+              computeNextCronRunIso(cronExpr, now),
+              auto.id
+            );
+            continue;
+          }
+          isDue = true;
+        }
+      } else {
+        if (matchesCronExpression(cronExpr, now)) {
+          isDue = true;
+        } else {
+          db.prepare('UPDATE scheduled_automations SET next_run_at = ? WHERE id = ?').run(
+            computeNextCronRunIso(cronExpr, now),
+            auto.id
+          );
+        }
+      }
+
+      if (isDue) {
+        const nextIso = computeNextCronRunIso(cronExpr, now);
+        db.prepare('UPDATE scheduled_automations SET last_run_at = ?, next_run_at = ? WHERE id = ?').run(
+          nowIso,
+          nextIso,
+          auto.id
+        );
+        automationsTriggered++;
+        inFlightAutomationIds.add(auto.id);
+        const p = executeScheduledAutomationNow(auto.id, 'scheduler')
+          .then(() => undefined)
+          .catch(() => undefined)
+          .finally(() => {
+            inFlightAutomationIds.delete(auto.id);
+          });
+        if (nonBlocking) void p;
+        else pendingExecs.push(p);
+      }
+    }
+    if (!nonBlocking && pendingExecs.length > 0) {
+      await Promise.allSettled(pendingExecs);
     }
   } catch {}
 
-  // 7. Execute Scheduled Endpoint Backup Policies (`backup_policies`)
+  // 7. Execute Scheduled Endpoint Backup Policies (`backup_policies`) with cron catchup
   try {
     const bPolicies = db.prepare('SELECT * FROM backup_policies WHERE enabled = 1').all() as Array<any>;
     for (const bp of bPolicies) {
+      const cronExpr = bp.schedule_cron || '0 1 * * *';
+      let isPolicyDue = false;
       if (bp.last_run_at) {
-        const lastRunMs = new Date(String(bp.last_run_at).replace(' ', 'T')).getTime();
-        if (!Number.isNaN(lastRunMs) && Date.now() - lastRunMs < 55_000) continue;
+        const lastRunMs = parseUtcSqlTimestampMs(bp.last_run_at);
+        if (!Number.isNaN(lastRunMs)) {
+          if (Date.now() - lastRunMs < 55_000) continue;
+          const nextDueMs = Date.parse(computeNextCronRunIso(cronExpr, new Date(lastRunMs)));
+          isPolicyDue = Number.isFinite(nextDueMs) ? now.getTime() >= nextDueMs : matchesCronExpression(cronExpr, now);
+        } else {
+          isPolicyDue = matchesCronExpression(cronExpr, now);
+        }
+      } else {
+        isPolicyDue = matchesCronExpression(cronExpr, now);
       }
-      if (!matchesCronExpression(bp.schedule_cron || '0 1 * * *', now)) continue;
+      if (!isPolicyDue) continue;
 
       try {
         db.prepare('UPDATE backup_policies SET last_run_at = ? WHERE id = ?').run(nowIso, bp.id);
@@ -490,59 +641,77 @@ export async function runMaintenanceAndLifecycleTick(): Promise<{
         bp.password_encrypted ||
         '';
       const resticPassword = rawResticPass ? decryptVaultSecret(rawResticPass) : '';
+      const policyRepo = bp.target_repo || bp.repository_url || '';
 
       for (const dev of onlineDevs) {
-        const eff = resolveEffectiveDevicePolicy(dev.id);
-        if (eff.backupPolicyId && eff.backupPolicyId !== bp.id) continue;
-        const jobId = `bjob-${crypto.randomUUID()}`;
-        const built = buildBackupJobCommand(
-          dev.os_type,
-          bp.engine,
-          bp.target_repo,
-          bp.include_paths_json,
-          jobId,
-          bp.exclude_paths_json,
-          Boolean(resticPassword)
-        );
-
-        db.prepare(`
-          INSERT INTO device_backup_jobs (id, device_id, policy_id, engine, status, details, started_at, executed_at, hostname)
-          VALUES (?, ?, ?, ?, 'Queued', ?, ?, ?, ?)
-        `).run(jobId, dev.id, bp.id, bp.engine || 'restic', `Scheduled backup policy: ${bp.name || bp.id}`, nowIso, nowIso, dev.hostname || dev.id);
-
-        // Store encrypted secret reference inside agent_tasks; unwrap ONLY at live dispatch time (H9)
-        const taskPayload = JSON.stringify({
-          backupJobId: jobId,
-          jobId,
-          engine: bp.engine || 'restic',
-          targetRepo: bp.target_repo || '',
-          includePaths: built.includePaths,
-          excludePaths: built.excludePaths,
-          ...(resticPassword ? { resticPasswordEncrypted: encryptVaultSecret(resticPassword) } : {}),
-          shell: built.shell,
-          language: built.shell,
-          code: built.code
-        });
-        const taskId = `task-bak-${crypto.randomUUID()}`;
         try {
+          const eff = resolveEffectiveDevicePolicy(dev.id);
+          if (eff.backupPolicyId !== bp.id) continue;
+          const jobId = `bjob-${crypto.randomUUID()}`;
+          const built = buildBackupJobCommand(
+            dev,
+            bp.engine,
+            policyRepo,
+            bp.include_paths_json,
+            jobId,
+            bp.exclude_paths_json,
+            Boolean(resticPassword),
+            Number(bp.retention_days || 7)
+          );
+
           db.prepare(`
-            INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status)
-            VALUES (?, ?, ?, 'backup_job', ?, 'queued')
-          `).run(taskId, dev.id, dev.tenant_id, taskPayload);
-        } catch {
-          db.prepare(`
-            INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status)
-            VALUES (?, ?, 'backup_job', ?, 'queued')
-          `).run(taskId, dev.id, taskPayload);
+            INSERT INTO device_backup_jobs (id, device_id, policy_id, engine, status, details, started_at, executed_at, hostname)
+            VALUES (?, ?, ?, ?, 'Queued', ?, ?, ?, ?)
+          `).run(
+            jobId,
+            dev.id,
+            bp.id,
+            bp.engine || 'restic',
+            `Scheduled backup policy: ${bp.name || bp.id}`,
+            nowIso,
+            nowIso,
+            dev.hostname || dev.id
+          );
+
+          // Store encrypted secret reference inside agent_tasks; unwrap ONLY at live dispatch time (H9)
+          const taskPayload = JSON.stringify({
+            backupJobId: jobId,
+            jobId,
+            engine: bp.engine || 'restic',
+            targetRepo: policyRepo,
+            includePaths: built.includePaths,
+            excludePaths: built.excludePaths,
+            ...(resticPassword ? { resticPasswordEncrypted: encryptVaultSecret(resticPassword) } : {}),
+            ...(built.encryptedEnv ? { encryptedEnv: built.encryptedEnv } : {}),
+            shell: built.shell,
+            language: built.shell,
+            code: built.code
+          });
+          const taskId = `task-bak-${crypto.randomUUID()}`;
+          try {
+            db.prepare(`
+              INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status)
+              VALUES (?, ?, ?, 'backup_job', ?, 'queued')
+            `).run(taskId, dev.id, dev.tenant_id, taskPayload);
+          } catch {
+            db.prepare(`
+              INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status)
+              VALUES (?, ?, 'backup_job', ?, 'queued')
+            `).run(taskId, dev.id, taskPayload);
+          }
+          agentSocketHub.dispatchTaskIfConnected(dev.id, {
+            id: taskId,
+            task_type: 'backup_job',
+            payload_json: taskPayload
+          });
+        } catch (devErr) {
+          console.error(`[Scheduler] Failed scheduling backup policy ${bp.id} for device ${dev.id}:`, devErr);
         }
-        agentSocketHub.dispatchTaskIfConnected(dev.id, {
-          id: taskId,
-          task_type: 'backup_job',
-          payload_json: taskPayload
-        });
       }
     }
-  } catch {}
+  } catch (err) {
+    console.error('[Scheduler] Scheduled backup policies sweep failed:', err);
+  }
 
   return {
     expiredMaintenanceCleared,
@@ -578,6 +747,16 @@ export async function runSelfHealingWatchdogSweep(): Promise<void> {
         "SELECT id, hostname, tenant_id, os_type, maintenance_until, disk_total_gb, disk_free_gb, cpu_usage, ram_total_gb, ram_used_gb FROM devices WHERE status = 'online' AND COALESCE(lifecycle_state, 'active') = 'active'"
       )
       .all() as any[];
+
+    const deviceServicesCache = new Map<string, ReturnType<typeof meshBridge.getServices>>();
+    const getCachedServicesForSweep = (deviceId: string) => {
+      let cached = deviceServicesCache.get(deviceId);
+      if (!cached) {
+        cached = meshBridge.getServices(deviceId);
+        deviceServicesCache.set(deviceId, cached);
+      }
+      return cached;
+    };
 
     const evalDeviceForMonitor = async (mon: any, scriptRow: any, dev: any) => {
       const condType = String(mon.condition_type || '').toLowerCase();
@@ -638,7 +817,7 @@ export async function runSelfHealingWatchdogSweep(): Promise<void> {
       };
 
       if (condType === 'service_stopped' && condValStr) {
-        const svcs = await meshBridge.getServices(dev.id);
+        const svcs = await getCachedServicesForSweep(dev.id);
         const match = svcs.find((s) => s.name.toLowerCase() === condValStr.toLowerCase());
         if (match && match.status === 'Stopped') {
           triggered = true;
@@ -655,13 +834,19 @@ export async function runSelfHealingWatchdogSweep(): Promise<void> {
               if (remRes.output) logs.push(remRes.output.slice(0, 600));
             }
             await new Promise((r) => setTimeout(r, verifyWaitMs));
+            deviceServicesCache.delete(dev.id);
             const recheckSvcs = await meshBridge.getServices(dev.id);
             const afterMatch = recheckSvcs.find((s) => s.name.toLowerCase() === condValStr.toLowerCase());
-            if (!afterMatch || afterMatch.status !== 'Stopped') {
+            if (afterMatch && afterMatch.status === 'Running') {
               verifiedRunning = true;
               logs.push(`Post-remediation verification passed after ${Math.round(verifyWaitMs / 1000)}s: '${match.name}' is Running.`);
               break;
             }
+            logs.push(
+              afterMatch
+                ? `Post-remediation verification failed: '${match.name}' status is '${afterMatch.status}'.`
+                : `Post-remediation verification failed: '${match.name}' was not present in service list.`
+            );
           }
           remOutput = logs.join('\n');
           if (!verifiedRunning) remStatus = 'Failed';
@@ -728,7 +913,7 @@ export async function runSelfHealingWatchdogSweep(): Promise<void> {
               localTicketId: openTkt.id,
               author: 'Vitrine Self-Healing Watchdog',
               body: `[Self-Healing ${remStatus}] Monitor '${mon.name || condType}':\n${remOutput.slice(0, 1500)}`,
-              noteType: 'Internal'
+              source: 'condition'
             });
           }
         } catch {}
@@ -743,6 +928,40 @@ export async function runSelfHealingWatchdogSweep(): Promise<void> {
               `Self-Healing Remediation Failed: ${mon.name || condType} on ${dev.hostname || dev.id}`,
               remOutput.slice(0, 500) || 'Watchdog remediation returned a failure status.'
             );
+          } catch {}
+        }
+        if (remStatus === 'Failed' && eff.selfHealingAlertPsa) {
+          try {
+            const ticketTitle = `[Self-Healing Failed] ${dev.hostname || dev.id}: ${mon.name || condType}`;
+            const existingTkt = db
+              .prepare(
+                "SELECT id FROM psa_tickets WHERE device_id = ? AND status NOT IN ('Resolved', 'Closed') AND title = ? LIMIT 1"
+              )
+              .get(dev.id, ticketTitle) as { id?: string } | undefined;
+            if (!existingTkt) {
+              const tktId = `tkt-sh-${crypto.randomUUID()}`;
+              const tktNum = `INC-${crypto.randomInt(10000, 99999)}`;
+              const tenantRow = dev.tenant_id
+                ? (db.prepare('SELECT name FROM tenants WHERE id = ?').get(dev.tenant_id) as { name?: string } | undefined)
+                : undefined;
+              const clientName = tenantRow?.name || 'Global MSP';
+              const detailText = remOutput.slice(0, 2000) || `Watchdog monitor '${mon.name || condType}' failed remediation on ${dev.hostname || dev.id}.`;
+              db.prepare(`
+                INSERT INTO psa_tickets (id, ticket_number, title, description, client_name, device_id, status, priority)
+                VALUES (?, ?, ?, ?, ?, ?, 'Open', 'High')
+              `).run(tktId, tktNum, ticketTitle, detailText, clientName, dev.id);
+              await syncTicketWithExternalPsas({
+                localTicketId: tktId,
+                ticketNumber: tktNum,
+                title: ticketTitle,
+                clientName,
+                priority: 'High',
+                details: detailText,
+                deviceId: dev.id,
+                tenantId: dev.tenant_id || null,
+                source: 'condition'
+              }).catch(() => {});
+            }
           } catch {}
         }
       }
@@ -772,7 +991,7 @@ export function startScheduler(): void {
     if (tickInProgress || schedulerPausedForDbSwap) return;
     tickInProgress = true;
     try {
-      await runMaintenanceAndLifecycleTick();
+      await runMaintenanceAndLifecycleTick({ nonBlockingBackground: true });
     } catch {
       // Never crash daemon on background tick error
     } finally {
@@ -790,10 +1009,31 @@ export function startScheduler(): void {
         | { is_onboarded?: number }
         | undefined;
       if (settings?.is_onboarded) {
-        await runSelfHealingWatchdogSweep();
-        await evaluateFleetAlertConditions();
-        await sendHealthDigestSummaryIfDue();
-        await dispatchScheduledQbrReportsIfDue();
+        try {
+          await runSelfHealingWatchdogSweep();
+        } catch (err) {
+          console.error('[Scheduler] Self-healing watchdog sweep failed:', err);
+        }
+        try {
+          await evaluateFleetAlertConditions();
+        } catch (err) {
+          console.error('[Scheduler] Fleet alert condition evaluation failed:', err);
+        }
+        try {
+          await sendHealthDigestSummaryIfDue();
+        } catch (err) {
+          console.error('[Scheduler] Health digest summary dispatch failed:', err);
+        }
+        try {
+          await dispatchScheduledQbrReportsIfDue();
+        } catch (err) {
+          console.error('[Scheduler] Scheduled QBR dispatch failed:', err);
+        }
+        try {
+          await evaluateScheduledAgentUpdates();
+        } catch (err) {
+          console.error('[Scheduler] Scheduled agent OTA sweep failed:', err);
+        }
       }
     } catch {
       // Ignore

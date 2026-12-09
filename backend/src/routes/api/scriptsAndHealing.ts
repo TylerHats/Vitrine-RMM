@@ -1,0 +1,972 @@
+import type { FastifyInstance } from 'fastify';
+import crypto from 'crypto';
+import { db } from '../../db/index.js';
+import { meshBridge } from '../../services/meshcentral/index.js';
+import { resolveEffectiveDevicePolicy } from '../../services/policy/index.js';
+import {
+  ensureInitialScriptVersion,
+  recordScriptVersion,
+  ingestScriptCustomFieldsFromOutput
+} from '../../services/automation/customFields.js';
+import { agentSocketHub } from '../../services/agent/socketHub.js';
+import { codeSigningService } from '../../services/signing/index.js';
+import {
+  evaluateSmartGroupDevices,
+  buildSafeScriptEnvParams,
+  resolveVitrineScriptEnvTokens
+} from '../../services/automation/index.js';
+import {
+  isSuperAdminRole,
+  canUserAccessTenant,
+  getAllowedTenantIds,
+  canUserRunScriptRole,
+  getActorUsername,
+  hasUserPermission
+} from '../../services/auth/index.js';
+import {
+  safeJsonParse,
+  ensureDeviceTenantAccess,
+  requireStepUpMfaIfEnforced
+} from './middleware.js';
+
+export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
+  // ============================================================================
+  // Centralized Scripting Library & Execution Ledger (Typed Params, Zero Injection)
+  // ============================================================================
+  const formatScriptRow = (s: any) => ({
+    ...s,
+    parameters_schema: safeJsonParse<any[]>(s.parameters_schema_json, [])
+  });
+
+  const resolveScriptParametersSchemaJson = (body: Record<string, any>): string | null => {
+    const raw = body.parameters_schema !== undefined ? body.parameters_schema : body.parameters_schema_json;
+    if (raw === undefined) return null;
+    if (Array.isArray(raw)) return JSON.stringify(raw);
+    if (typeof raw === 'string') {
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? JSON.stringify(parsed) : '[]';
+      } catch {
+        return '[]';
+      }
+    }
+    return '[]';
+  };
+
+  server.get('/api/scripts', async (request, reply) => {
+    const user = request.auth?.user;
+    const { tenantId } = (request.query || {}) as { tenantId?: string };
+    if (tenantId && tenantId !== 'all' && !canUserAccessTenant(user, tenantId)) {
+      return reply.status(403).send({ error: 'Forbidden' });
+    }
+    const rows = (
+      tenantId && tenantId !== 'all'
+        ? db
+            .prepare(
+              "SELECT * FROM scripts WHERE tenant_id IS NULL OR tenant_id = 'all' OR tenant_id = ? ORDER BY is_builtin DESC, name ASC"
+            )
+            .all(tenantId)
+        : db.prepare('SELECT * FROM scripts ORDER BY is_builtin DESC, name ASC').all()
+    ) as any[];
+    return rows
+      .filter((s) => !s.tenant_id || s.tenant_id === 'all' || canUserAccessTenant(user, s.tenant_id))
+      .map(formatScriptRow);
+  });
+
+  server.get('/api/scripts/executions', async (request, reply) => {
+    const query = (request.query || {}) as { deviceId?: string; scriptId?: string; script_id?: string };
+    const deviceId = query.deviceId;
+    const scriptId = query.scriptId || query.script_id;
+    const user = request.auth?.user;
+    const isGlobalUser = getAllowedTenantIds(user) === null;
+
+    if (deviceId) {
+      if (!ensureDeviceTenantAccess(request, reply, deviceId).allowed) return reply;
+      if (scriptId) {
+        return db
+          .prepare('SELECT * FROM script_executions WHERE device_id = ? AND script_id = ? ORDER BY executed_at DESC LIMIT 50')
+          .all(deviceId, scriptId);
+      }
+      return db
+        .prepare('SELECT * FROM script_executions WHERE device_id = ? ORDER BY executed_at DESC LIMIT 50')
+        .all(deviceId);
+    }
+
+    const allowedTenants = getAllowedTenantIds(user);
+    if (allowedTenants !== null && allowedTenants.length === 0) {
+      return [];
+    }
+
+    if (allowedTenants === null) {
+      return (scriptId
+        ? db
+            .prepare(`
+              SELECT se.*, d.tenant_id
+              FROM script_executions se
+              LEFT JOIN devices d ON se.device_id = d.id
+              WHERE se.script_id = ?
+              ORDER BY se.executed_at DESC
+              LIMIT 100
+            `)
+            .all(scriptId)
+        : db
+            .prepare(`
+              SELECT se.*, d.tenant_id
+              FROM script_executions se
+              LEFT JOIN devices d ON se.device_id = d.id
+              ORDER BY se.executed_at DESC
+              LIMIT 100
+            `)
+            .all()) as any[];
+    }
+
+    const tenantPh = allowedTenants.map(() => '?').join(',');
+    return (scriptId
+      ? db
+          .prepare(`
+            SELECT se.*, d.tenant_id
+            FROM script_executions se
+            LEFT JOIN devices d ON se.device_id = d.id
+            WHERE se.script_id = ? AND d.tenant_id IN (${tenantPh})
+            ORDER BY se.executed_at DESC
+            LIMIT 100
+          `)
+          .all(scriptId, ...allowedTenants)
+      : db
+          .prepare(`
+            SELECT se.*, d.tenant_id
+            FROM script_executions se
+            LEFT JOIN devices d ON se.device_id = d.id
+            WHERE d.tenant_id IN (${tenantPh})
+            ORDER BY se.executed_at DESC
+            LIMIT 100
+          `)
+          .all(...allowedTenants)) as any[];
+  });
+
+  server.post('/api/scripts', async (request, reply) => {
+    const body = (request.body || {}) as any;
+    const user = request.auth?.user;
+    if (!body.name?.trim() || !body.code?.trim()) {
+      return reply.status(400).send({ error: 'Script name and code are required.' });
+    }
+    if (body.required_role !== undefined && !isSuperAdminRole(user?.role)) {
+      if (String(body.required_role).trim().toLowerCase() !== 'technician') {
+        return reply.status(403).send({ error: 'Only Super Administrators can set the required role for scripts.' });
+      }
+    }
+
+    const tenantId = body.tenant_id && body.tenant_id !== 'all' ? String(body.tenant_id) : null;
+    if (tenantId && !canUserAccessTenant(user, tenantId)) {
+      return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
+    }
+    if (!tenantId && getAllowedTenantIds(user) !== null) {
+      return reply.status(403).send({ error: 'Scoped accounts cannot create global (all-tenant) scripts.' });
+    }
+
+    const id = `scr-custom-${crypto.randomUUID().slice(0, 8)}`;
+    const paramsSchemaJson = resolveScriptParametersSchemaJson(body) ?? '[]';
+
+    db.prepare(`
+      INSERT INTO scripts (
+        id, name, description, language, code, category, enabled, required_role, is_builtin, tenant_id,
+        parameters_schema_json, custom_field_key, custom_field_mode, custom_field_pattern
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      body.name.trim(),
+      body.description || '',
+      body.language || 'powershell',
+      body.code,
+      body.category || 'Maintenance',
+      body.enabled != null ? (body.enabled ? 1 : 0) : 1,
+      isSuperAdminRole(user?.role) ? body.required_role || 'technician' : 'technician',
+      tenantId,
+      paramsSchemaJson,
+      body.custom_field_key ? String(body.custom_field_key).trim() : '',
+      body.custom_field_mode ? String(body.custom_field_mode).trim() : 'markers',
+      body.custom_field_pattern ? String(body.custom_field_pattern) : ''
+    );
+    recordScriptVersion({
+      scriptId: id,
+      name: body.name.trim(),
+      language: body.language || 'powershell',
+      code: body.code,
+      changeNote: body.change_note || 'Initial version',
+      createdBy: getActorUsername(request)
+    });
+    return { success: true, id, script: formatScriptRow(db.prepare('SELECT * FROM scripts WHERE id = ?').get(id)) };
+  });
+
+  server.put('/api/scripts/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const existing = db.prepare('SELECT * FROM scripts WHERE id = ?').get(id) as any;
+    if (!existing) return reply.status(404).send({ error: 'Script not found' });
+    const user = request.auth?.user;
+    if (!canUserRunScriptRole(user?.role || '', existing.required_role)) {
+      return reply.status(403).send({ error: 'Insufficient privileges to modify this script.' });
+    }
+    const existingTenantId = existing.tenant_id && existing.tenant_id !== 'all' ? existing.tenant_id : null;
+    if (!existingTenantId && !isSuperAdminRole(user?.role)) {
+      return reply.status(403).send({ error: 'Only MSP Super Admins may modify global scripts.' });
+    }
+    if (existingTenantId && !canUserAccessTenant(user, existingTenantId)) {
+      return reply.status(403).send({ error: 'Forbidden for target script tenant.' });
+    }
+
+    const body = (request.body || {}) as any;
+    if (
+      body.required_role !== undefined &&
+      String(body.required_role).trim().toLowerCase() !== String(existing.required_role || 'technician').toLowerCase() &&
+      !isSuperAdminRole(user?.role)
+    ) {
+      return reply.status(403).send({ error: 'Only Super Administrators can change the required role for scripts.' });
+    }
+
+    const nextTenantId =
+      body.tenant_id !== undefined
+        ? body.tenant_id && body.tenant_id !== 'all'
+          ? String(body.tenant_id)
+          : null
+        : existingTenantId;
+    if (!nextTenantId && !isSuperAdminRole(user?.role)) {
+      return reply.status(403).send({ error: 'Only MSP Super Admins may scope scripts globally.' });
+    }
+    if (nextTenantId && !canUserAccessTenant(user, nextTenantId)) {
+      return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
+    }
+
+    if (existing.is_builtin && body.code !== undefined && body.code !== existing.code) {
+      if (!isSuperAdminRole(user?.role)) {
+        return reply.status(403).send({ error: 'Only MSP Super Admins may modify built-in baseline scripts.' });
+      }
+      if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+        return reply;
+      }
+    }
+
+    const nextSchemaJson = resolveScriptParametersSchemaJson(body);
+    ensureInitialScriptVersion(existing);
+
+    db.prepare(`
+      UPDATE scripts SET
+        name = COALESCE(?, name),
+        description = COALESCE(?, description),
+        language = COALESCE(?, language),
+        code = COALESCE(?, code),
+        category = COALESCE(?, category),
+        enabled = COALESCE(?, enabled),
+        required_role = COALESCE(?, required_role),
+        tenant_id = ?,
+        parameters_schema_json = COALESCE(?, parameters_schema_json),
+        custom_field_key = COALESCE(?, custom_field_key),
+        custom_field_mode = COALESCE(?, custom_field_mode),
+        custom_field_pattern = COALESCE(?, custom_field_pattern),
+        updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(
+      body.name ?? null,
+      body.description ?? null,
+      body.language ?? null,
+      body.code ?? null,
+      body.category ?? null,
+      body.enabled != null ? (body.enabled ? 1 : 0) : null,
+      isSuperAdminRole(user?.role) ? body.required_role ?? null : null,
+      nextTenantId,
+      nextSchemaJson,
+      body.custom_field_key !== undefined ? String(body.custom_field_key || '').trim() : null,
+      body.custom_field_mode !== undefined ? String(body.custom_field_mode || 'markers').trim() : null,
+      body.custom_field_pattern !== undefined ? String(body.custom_field_pattern || '') : null,
+      id
+    );
+    const updatedRow = db.prepare('SELECT * FROM scripts WHERE id = ?').get(id) as any;
+    if (
+      (body.code !== undefined && body.code !== existing.code) ||
+      (body.language !== undefined && body.language !== existing.language) ||
+      (body.name !== undefined && body.name !== existing.name)
+    ) {
+      recordScriptVersion({
+        scriptId: id,
+        name: updatedRow?.name || existing.name,
+        language: updatedRow?.language || existing.language,
+        code: updatedRow?.code || existing.code,
+        changeNote: body.change_note || 'Script updated',
+        createdBy: getActorUsername(request)
+      });
+    }
+    return { success: true, script: formatScriptRow(updatedRow) };
+  });
+
+  server.delete('/api/scripts/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const existing = db.prepare('SELECT * FROM scripts WHERE id = ?').get(id) as any;
+    if (!existing) return reply.status(404).send({ error: 'Script not found' });
+    const user = request.auth?.user;
+    if (!canUserRunScriptRole(user?.role || '', existing.required_role)) {
+      return reply.status(403).send({ error: 'Insufficient privileges to delete this script.' });
+    }
+    const existingTenantId = existing.tenant_id && existing.tenant_id !== 'all' ? existing.tenant_id : null;
+    if (!existingTenantId && !isSuperAdminRole(user?.role)) {
+      return reply.status(403).send({ error: 'Only MSP Super Admins may delete global scripts.' });
+    }
+    if (existingTenantId && !canUserAccessTenant(user, existingTenantId)) {
+      return reply.status(403).send({ error: 'Forbidden' });
+    }
+    if (existing.is_builtin) {
+      return reply.status(400).send({ error: 'Built-in baseline scripts cannot be deleted (disable instead).' });
+    }
+    db.prepare('DELETE FROM scripts WHERE id = ? AND is_builtin = 0').run(id);
+    return { success: true };
+  });
+
+  server.post('/api/scripts/:id/run', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = (request.body || {}) as {
+      deviceId?: string;
+      deviceIds?: string[];
+      smartGroupId?: string;
+      params?: Record<string, string>;
+      runAs?: 'system' | 'user';
+    };
+    const user = request.auth?.user;
+    const script = db.prepare('SELECT * FROM scripts WHERE id = ?').get(id) as any;
+    if (!script) return reply.status(404).send({ error: 'Script not found' });
+    if (!script.enabled) {
+      return reply.status(400).send({ error: `Script "${script.name}" is currently disabled.` });
+    }
+    if (!canUserRunScriptRole(user?.role || '', script.required_role)) {
+      return reply.status(403).send({
+        error: `Forbidden: Script "${script.name}" requires elevated administrator permissions.`
+      });
+    }
+    if (script.tenant_id && script.tenant_id !== 'all' && !canUserAccessTenant(user, script.tenant_id)) {
+      return reply.status(403).send({ error: 'Forbidden: script belongs to another client tenant.' });
+    }
+
+    const explicitDeviceIds = Array.from(
+      new Set([
+        ...(Array.isArray(body.deviceIds) ? body.deviceIds.map((d) => String(d || '').trim()).filter(Boolean) : []),
+        ...(typeof body.deviceId === 'string' && body.deviceId.trim() ? [body.deviceId.trim()] : [])
+      ])
+    );
+    for (const reqDevId of explicitDeviceIds) {
+      const devCheck = db.prepare('SELECT id, tenant_id FROM devices WHERE id = ?').get(reqDevId) as
+        | { id: string; tenant_id: string }
+        | undefined;
+      if (devCheck && !canUserAccessTenant(user, devCheck.tenant_id)) {
+        return reply.status(403).send({ error: 'Forbidden: target endpoint is outside your tenant scope.' });
+      }
+    }
+
+    let targetDeviceIds = [...explicitDeviceIds];
+    if (body.smartGroupId) {
+      const sg = db.prepare('SELECT * FROM smart_groups WHERE id = ?').get(body.smartGroupId) as any;
+      if (!sg) {
+        return reply.status(404).send({ error: 'Smart group not found.' });
+      }
+      if (sg.tenant_id ? !canUserAccessTenant(user, sg.tenant_id) : getAllowedTenantIds(user) !== null) {
+        return reply.status(403).send({ error: 'Forbidden: smart group is outside your tenant scope.' });
+      }
+      const matched = evaluateSmartGroupDevices(sg.criteria_json, sg.tenant_id).filter((m) =>
+        canUserAccessTenant(user, m.tenant_id)
+      );
+      targetDeviceIds = Array.from(new Set([...targetDeviceIds, ...matched.map((m) => m.id)]));
+    }
+    if (targetDeviceIds.length === 0) {
+      return reply.status(400).send({ error: 'Select at least one target device or group.' });
+    }
+
+    const runAs: 'system' | 'user' = body.runAs === 'user' ? 'user' : 'system';
+    if (runAs !== 'user' && !hasUserPermission(user, 'remote:elevate')) {
+      return reply.status(403).send({
+        error: "Forbidden: missing required permission 'remote:elevate' to execute scripts as SYSTEM / root.",
+        requiredPermission: 'remote:elevate'
+      });
+    }
+    const runtimeParams = body.params && typeof body.params === 'object' ? body.params : {};
+    const actor = getActorUsername(request);
+    const outputs: string[] = [];
+    let dispatchedCount = 0;
+
+    const signingSettings = (db
+      .prepare('SELECT code_signing_enabled, code_signing_sign_scripts, code_signing_strict_verify FROM settings WHERE id = 1')
+      .get() || {}) as {
+      code_signing_enabled?: number;
+      code_signing_sign_scripts?: number;
+      code_signing_strict_verify?: number;
+    };
+
+    const insertExec = db.prepare(`
+      INSERT INTO script_executions (
+        id, script_id, script_name, device_id, hostname, run_as, params_json, status, exit_code, output, stdout, stderr, duration_ms, triggered_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertAudit = db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, ?, 'Script Executed', ?)
+    `);
+
+    for (const devId of targetDeviceIds) {
+      const dev = db.prepare('SELECT * FROM devices WHERE id = ?').get(devId) as any;
+      if (!dev || !canUserAccessTenant(user, dev.tenant_id)) continue;
+
+      const shellLang: 'powershell' | 'bash' | 'python' | 'batch' =
+        script.language === 'bash'
+          ? 'bash'
+          : script.language === 'python'
+            ? 'python'
+            : script.language === 'batch' || script.language === 'cmd'
+              ? 'batch'
+              : 'powershell';
+
+      // Bind parameters strictly via VITRINE_PARAM_* environment variables (NEVER string-substitute raw user text into code!)
+      const rawEnvVars = buildSafeScriptEnvParams(script.parameters_schema_json, {
+        ...runtimeParams,
+        HOSTNAME: dev.hostname,
+        IP_ADDRESS: dev.ip_address,
+        DEVICE_ID: dev.id,
+        TENANT_ID: dev.tenant_id
+      });
+      const customFieldRows = db
+        .prepare(`
+          SELECT d.key, d.field_type, v.value
+          FROM custom_field_definitions d
+          JOIN custom_field_values v ON d.id = v.field_id
+          WHERE v.entity_id = ? AND d.field_type != 'secret' AND (d.tenant_id IS NULL OR d.tenant_id = ?)
+        `)
+        .all(dev.id, dev.tenant_id) as Array<{ key: string; value?: string | null }>;
+      const customFieldsMap: Record<string, string> = {};
+      for (const cf of customFieldRows) {
+        if (cf.key) customFieldsMap[cf.key] = String(cf.value ?? '');
+      }
+      const envVars = resolveVitrineScriptEnvTokens(rawEnvVars, {
+        id: dev.id,
+        hostname: dev.hostname,
+        tenant_id: dev.tenant_id,
+        customFields: customFieldsMap
+      });
+      const secretParamKeys = new Set<string>();
+      for (const def of safeJsonParse<Array<{ name?: string; type?: string }>>(script.parameters_schema_json, [])) {
+        if (def?.name && (def.type === 'secret' || /pass|secret|token|key|pwd/i.test(def.name))) {
+          secretParamKeys.add(def.name.toLowerCase());
+        }
+      }
+      const redactedRuntimeParams: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(runtimeParams)) {
+        if (secretParamKeys.has(pk.toLowerCase()) || /pass|secret|token|key|pwd/i.test(pk)) {
+          redactedRuntimeParams[pk] = pv ? '••••••••' : '';
+        } else {
+          redactedRuntimeParams[pk] = pv;
+        }
+      }
+      const safeRenderedCode = String(script.code || '');
+
+      let bridgeCommand = safeRenderedCode;
+      let companionTaskCode = safeRenderedCode;
+      let bridgeShell: 'powershell' | 'bash' | 'batch' =
+        shellLang === 'bash' ? 'bash' : shellLang === 'batch' ? 'batch' : 'powershell';
+
+      if (shellLang === 'python') {
+        const b64Py = Buffer.from(safeRenderedCode, 'utf8').toString('base64');
+        if (dev.os_type === 'windows') {
+          bridgeShell = 'powershell';
+          bridgeCommand = `$pyCode = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64Py}')); if (Get-Command py -ErrorAction SilentlyContinue) { $pyCode | py -3 - } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { $pyCode | python3 - } else { $pyCode | python - }`;
+        } else {
+          bridgeShell = 'bash';
+          bridgeCommand = `if command -v python3 >/dev/null 2>&1; then printf '%s' '${b64Py}' | (base64 -d 2>/dev/null || base64 -D) | python3 -; else printf '%s' '${b64Py}' | (base64 -d 2>/dev/null || base64 -D) | python -; fi`;
+        }
+      } else if (
+        dev.os_type === 'windows' &&
+        shellLang === 'powershell' &&
+        signingSettings.code_signing_enabled &&
+        signingSettings.code_signing_sign_scripts
+      ) {
+        const signedWrap = await codeSigningService.wrapPowerShellExecutionIfSigningEnabled(
+          safeRenderedCode,
+          Boolean(signingSettings.code_signing_strict_verify)
+        );
+        if (signedWrap.error && signingSettings.code_signing_strict_verify) {
+          return reply.status(502).send({
+            success: false,
+            error: `Code signing policy blocked unsigned PowerShell execution: ${signedWrap.error}`
+          });
+        }
+        bridgeCommand = signedWrap.command;
+        if (signedWrap.signed) {
+          companionTaskCode = signedWrap.command;
+        }
+      }
+
+      const execId = `exec-${crypto.randomUUID().slice(0, 8)}`;
+      const startMs = Date.now();
+      const execRes = await meshBridge.executeCommandOnNode(dev.id, bridgeCommand, {
+        runAs,
+        shell: bridgeShell,
+        timeoutMs: 12_000,
+        env: envVars,
+        executionId: execId
+      });
+      const durationMs = Date.now() - startMs;
+
+      const isQueuedCompanion = Boolean(execRes.queued || execRes.output.startsWith('[Vitrine Companion Queue]'));
+      let statusLabel = isQueuedCompanion
+        ? 'Queued (Companion)'
+        : execRes.exitCode === 0
+          ? execRes.live
+            ? 'Completed (Live)'
+            : 'Queued'
+          : 'Failed';
+
+      if (!execRes.live && !isQueuedCompanion && dev.companion_installed) {
+        const taskId = `task-${crypto.randomUUID().slice(0, 10)}`;
+        const payloadStr = JSON.stringify({
+          scriptId: script.id,
+          executionId: execId,
+          language: shellLang,
+          shell: shellLang,
+          code: companionTaskCode,
+          env: envVars,
+          runAs
+        });
+        db.prepare(`
+          INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status)
+          VALUES (?, ?, 'script', ?, 'queued')
+        `).run(taskId, dev.id, payloadStr);
+        agentSocketHub.dispatchTaskIfConnected(dev.id, { id: taskId, task_type: 'script', payload_json: payloadStr });
+        statusLabel = 'Queued (Companion)';
+      }
+
+      insertExec.run(
+        execId,
+        script.id,
+        script.name,
+        dev.id,
+        dev.hostname,
+        runAs,
+        JSON.stringify(redactedRuntimeParams),
+        statusLabel,
+        execRes.live ? (execRes.exitCode ?? 0) : -1,
+        execRes.output,
+        execRes.live && execRes.exitCode === 0 ? execRes.output : '',
+        execRes.live && execRes.exitCode !== 0 ? execRes.output : '',
+        durationMs,
+        actor
+      );
+      insertAudit.run(
+        `aud-scr-${crypto.randomUUID()}`,
+        actor,
+        dev.id,
+        `Executed "${script.name}" as ${runAs.toUpperCase()} (${statusLabel})`
+      );
+
+      if (execRes.live && execRes.exitCode === 0 && execRes.output) {
+        ingestScriptCustomFieldsFromOutput(dev.id, execRes.output, script);
+      }
+
+      outputs.push(`[${dev.hostname}] ${execRes.output}`);
+      dispatchedCount++;
+    }
+
+    return {
+      success: true,
+      dispatchedCount,
+      executionId: `batch-${crypto.randomUUID().slice(0, 8)}`,
+      output: outputs.join('\n') || `No eligible online devices matched.`
+    };
+  });
+
+  // ============================================================================
+  // Self-Healing Watchdogs & Auto-Remediation (Policy, Cooldown & Maintenance Aware)
+  // ============================================================================
+  server.get('/api/self-healing', async (request) => {
+    const user = request.auth?.user;
+    const isGlobalUser = getAllowedTenantIds(user) === null;
+    const rows = db.prepare('SELECT * FROM self_healing_monitors ORDER BY id ASC').all() as any[];
+    return rows.filter((m) => (m.tenant_id ? canUserAccessTenant(user, m.tenant_id) : isGlobalUser));
+  });
+
+  const queryScopedRemediationLogs = (user: any): any[] => {
+    const allowedTenants = getAllowedTenantIds(user);
+    if (allowedTenants !== null && allowedTenants.length === 0) {
+      return [];
+    }
+    if (allowedTenants === null) {
+      return db
+        .prepare(`
+          SELECT r.*, d.tenant_id
+          FROM remediation_logs r
+          LEFT JOIN devices d ON r.device_id = d.id
+          ORDER BY r.executed_at DESC
+          LIMIT 50
+        `)
+        .all() as any[];
+    }
+    const tenantPh = allowedTenants.map(() => '?').join(',');
+    return db
+      .prepare(`
+        SELECT r.*, d.tenant_id
+        FROM remediation_logs r
+        LEFT JOIN devices d ON r.device_id = d.id
+        WHERE d.tenant_id IN (${tenantPh})
+        ORDER BY r.executed_at DESC
+        LIMIT 50
+      `)
+      .all(...allowedTenants) as any[];
+  };
+
+  server.get('/api/self-healing/logs', async (request) => {
+    return queryScopedRemediationLogs(request.auth?.user);
+  });
+
+  const normalizeSelfHealingConditionType = (raw?: string | null): string => {
+    const val = String(raw || 'service_stopped').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    if (val.includes('service')) return 'service_stopped';
+    if (val.includes('disk')) return 'disk_space_low';
+    if (val.includes('cpu')) return 'cpu_high';
+    if (val.includes('ram') || val.includes('mem')) return 'ram_high';
+    return val || 'service_stopped';
+  };
+
+  server.post('/api/self-healing', async (request, reply) => {
+    const user = request.auth?.user;
+    const body = (request.body || {}) as {
+      name?: string;
+      condition_type?: string;
+      condition_value?: string;
+      remediation_script_id?: string;
+      cooldown_min?: number;
+      max_retries?: number;
+      verify_after_sec?: number;
+      alert_on_failure?: boolean;
+      tenant_id?: string | null;
+    };
+    if (!body.name?.trim()) return reply.status(400).send({ error: 'Watchdog monitor name is required.' });
+    const scriptId = body.remediation_script_id || 'scr-1';
+    const remScript = db.prepare('SELECT * FROM scripts WHERE id = ?').get(scriptId) as any;
+    if (!remScript) return reply.status(404).send({ error: 'Remediation script not found.' });
+    if (!canUserRunScriptRole(user?.role || '', remScript.required_role)) {
+      return reply.status(403).send({
+        error: `Forbidden: remediation script "${remScript.name}" requires role '${remScript.required_role}'.`
+      });
+    }
+    if (remScript.tenant_id && remScript.tenant_id !== 'all' && !canUserAccessTenant(user, remScript.tenant_id)) {
+      return reply.status(403).send({ error: 'Forbidden: remediation script is outside your tenant scope.' });
+    }
+    const targetTenantId = body.tenant_id && body.tenant_id !== 'all' ? String(body.tenant_id) : null;
+    if (targetTenantId ? !canUserAccessTenant(user, targetTenantId) : getAllowedTenantIds(user) !== null) {
+      return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
+    }
+    const id = `mon-${crypto.randomUUID().slice(0, 8)}`;
+    const maxRetries = Math.max(1, Math.min(5, Number(body.max_retries ?? 2) || 2));
+    const verifyAfterSec = Math.max(2, Math.min(60, Number(body.verify_after_sec ?? 15) || 15));
+    db.prepare(`
+      INSERT INTO self_healing_monitors (id, name, condition_type, condition_value, remediation_script_id, cooldown_min, max_retries, verify_after_sec, alert_on_failure, tenant_id, enabled)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+    `).run(
+      id,
+      body.name.trim(),
+      normalizeSelfHealingConditionType(body.condition_type),
+      body.condition_value || 'Spooler',
+      scriptId,
+      Math.max(1, Number(body.cooldown_min || 15)),
+      maxRetries,
+      verifyAfterSec,
+      body.alert_on_failure !== false ? 1 : 0,
+      targetTenantId
+    );
+    return { success: true, monitor: db.prepare('SELECT * FROM self_healing_monitors WHERE id = ?').get(id) };
+  });
+
+  server.put('/api/self-healing/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const existing = db.prepare('SELECT * FROM self_healing_monitors WHERE id = ?').get(id) as any;
+    if (!existing) return reply.status(404).send({ error: 'Watchdog monitor not found.' });
+    const user = request.auth?.user;
+    if (existing.tenant_id ? !canUserAccessTenant(user, existing.tenant_id) : getAllowedTenantIds(user) !== null) {
+      return reply.status(403).send({ error: 'Forbidden' });
+    }
+    const existingScript = db.prepare('SELECT * FROM scripts WHERE id = ?').get(existing.remediation_script_id) as any;
+    if (existingScript && !canUserRunScriptRole(user?.role || '', existingScript.required_role)) {
+      return reply.status(403).send({ error: 'Insufficient privileges to modify watchdog using a restricted script.' });
+    }
+
+    const body = (request.body || {}) as {
+      enabled?: boolean | number;
+      cooldown_min?: number;
+      max_retries?: number;
+      verify_after_sec?: number;
+      condition_type?: string;
+      condition_value?: string;
+      alert_on_failure?: boolean;
+      name?: string;
+      remediation_script_id?: string;
+      tenant_id?: string | null;
+    };
+    if (body.remediation_script_id) {
+      const nextScript = db.prepare('SELECT * FROM scripts WHERE id = ?').get(body.remediation_script_id) as any;
+      if (!nextScript) return reply.status(404).send({ error: 'Remediation script not found.' });
+      if (!canUserRunScriptRole(user?.role || '', nextScript.required_role)) {
+        return reply.status(403).send({
+          error: `Forbidden: remediation script "${nextScript.name}" requires role '${nextScript.required_role}'.`
+        });
+      }
+      if (nextScript.tenant_id && nextScript.tenant_id !== 'all' && !canUserAccessTenant(user, nextScript.tenant_id)) {
+        return reply.status(403).send({ error: 'Forbidden: remediation script is outside your tenant scope.' });
+      }
+    }
+    const nextTenantId =
+      body.tenant_id !== undefined
+        ? body.tenant_id && body.tenant_id !== 'all'
+          ? String(body.tenant_id)
+          : null
+        : existing.tenant_id ?? null;
+    if (nextTenantId ? !canUserAccessTenant(user, nextTenantId) : getAllowedTenantIds(user) !== null) {
+      return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
+    }
+
+    db.prepare(`
+      UPDATE self_healing_monitors SET
+        enabled = COALESCE(?, enabled),
+        cooldown_min = COALESCE(?, cooldown_min),
+        max_retries = COALESCE(?, max_retries),
+        verify_after_sec = COALESCE(?, verify_after_sec),
+        condition_type = COALESCE(?, condition_type),
+        condition_value = COALESCE(?, condition_value),
+        alert_on_failure = COALESCE(?, alert_on_failure),
+        name = COALESCE(?, name),
+        remediation_script_id = COALESCE(?, remediation_script_id),
+        tenant_id = ?
+      WHERE id = ?
+    `).run(
+      body.enabled !== undefined ? (body.enabled ? 1 : 0) : null,
+      body.cooldown_min != null ? Math.max(1, Number(body.cooldown_min)) : null,
+      body.max_retries != null ? Math.max(1, Math.min(5, Number(body.max_retries) || 2)) : null,
+      body.verify_after_sec != null ? Math.max(2, Math.min(60, Number(body.verify_after_sec) || 15)) : null,
+      body.condition_type !== undefined ? normalizeSelfHealingConditionType(body.condition_type) : null,
+      body.condition_value ?? null,
+      body.alert_on_failure !== undefined ? (body.alert_on_failure ? 1 : 0) : null,
+      body.name ?? null,
+      body.remediation_script_id ?? null,
+      nextTenantId,
+      id
+    );
+    return { success: true, monitor: db.prepare('SELECT * FROM self_healing_monitors WHERE id = ?').get(id) };
+  });
+
+  server.delete('/api/self-healing/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const existing = db.prepare('SELECT * FROM self_healing_monitors WHERE id = ?').get(id) as any;
+    if (!existing) return reply.status(404).send({ error: 'Watchdog monitor not found.' });
+    const user = request.auth?.user;
+    if (existing.tenant_id ? !canUserAccessTenant(user, existing.tenant_id) : getAllowedTenantIds(user) !== null) {
+      return reply.status(403).send({ error: 'Forbidden' });
+    }
+    const existingScript = db.prepare('SELECT * FROM scripts WHERE id = ?').get(existing.remediation_script_id) as any;
+    if (existingScript && !canUserRunScriptRole(user?.role || '', existingScript.required_role)) {
+      return reply.status(403).send({ error: 'Insufficient privileges to delete watchdog using a restricted script.' });
+    }
+    db.prepare('DELETE FROM self_healing_monitors WHERE id = ?').run(id);
+    return { success: true };
+  });
+
+  server.post('/api/self-healing/evaluate', async (request) => {
+    const user = request.auth?.user;
+    const isGlobalUser = getAllowedTenantIds(user) === null;
+    const monitors = (db.prepare('SELECT * FROM self_healing_monitors WHERE enabled = 1').all() as any[]).filter((m) =>
+      m.tenant_id ? canUserAccessTenant(user, m.tenant_id) : isGlobalUser
+    );
+    const devices = (
+      db
+        .prepare(
+          "SELECT d.*, t.name as tenant_name FROM devices d LEFT JOIN tenants t ON d.tenant_id = t.id WHERE d.status = 'online' AND COALESCE(d.lifecycle_state, 'active') = 'active'"
+        )
+        .all() as any[]
+    ).filter((d) => canUserAccessTenant(user, d.tenant_id));
+    const signingSettings = (db
+      .prepare('SELECT code_signing_enabled, code_signing_sign_scripts, code_signing_strict_verify FROM settings WHERE id = 1')
+      .get() || {}) as {
+      code_signing_enabled?: number;
+      code_signing_sign_scripts?: number;
+      code_signing_strict_verify?: number;
+    };
+
+    const triggered: any[] = [];
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const oneHourAgoIso = new Date(nowMs - 3600_000).toISOString();
+
+    for (const dev of devices) {
+      if (dev.maintenance_until && new Date(dev.maintenance_until).getTime() > nowMs) {
+        continue;
+      }
+      const activeMw = db
+        .prepare(
+          'SELECT id FROM maintenance_windows WHERE (device_id = ? OR tenant_id = ?) AND is_active = 1 AND start_time <= ? AND end_time >= ? LIMIT 1'
+        )
+        .get(dev.id, dev.tenant_id, nowIso, nowIso);
+      if (activeMw) {
+        continue;
+      }
+
+      const policy = resolveEffectiveDevicePolicy(dev.id);
+      if (!policy.selfHealingEnabled) continue;
+
+      const hourlyRuns = (
+        db
+          .prepare('SELECT COUNT(*) as c FROM remediation_logs WHERE device_id = ? AND executed_at >= ?')
+          .get(dev.id, oneHourAgoIso) as { c: number }
+      ).c;
+      if (hourlyRuns >= (policy.selfHealingMaxHourlyRuns || 3)) {
+        continue;
+      }
+
+      for (const mon of monitors) {
+        if (mon.tenant_id && mon.tenant_id !== dev.tenant_id) continue;
+        const scriptCheck = db.prepare('SELECT * FROM scripts WHERE id = ?').get(mon.remediation_script_id) as any;
+        if (scriptCheck && !canUserRunScriptRole(user?.role || '', scriptCheck.required_role)) continue;
+        if (scriptCheck?.tenant_id && scriptCheck.tenant_id !== 'all' && !canUserAccessTenant(user, scriptCheck.tenant_id)) {
+          continue;
+        }
+
+        const cooldownCutoffIso = new Date(nowMs - Math.max(1, Number(mon.cooldown_min || 15)) * 60_000).toISOString();
+        const recentRun = db
+          .prepare('SELECT id FROM remediation_logs WHERE monitor_id = ? AND device_id = ? AND executed_at >= ? LIMIT 1')
+          .get(mon.id, dev.id, cooldownCutoffIso);
+        if (recentRun) continue;
+
+        let matchedReason: string | null = null;
+        let serviceRestartOk = true;
+
+        if (mon.condition_type === 'disk_space_low') {
+          const total = Number(dev.disk_total_gb || 0);
+          const freePct = total > 0 ? (Number(dev.disk_free_gb || 0) / total) * 100 : 100;
+          if (freePct < Number(mon.condition_value || 10)) {
+            matchedReason = `Free disk space ${freePct.toFixed(1)}% < ${mon.condition_value}% threshold`;
+          }
+        } else if (mon.condition_type === 'cpu_high') {
+          if (Number(dev.cpu_usage || 0) >= Number(mon.condition_value || 85)) {
+            matchedReason = `CPU load ${dev.cpu_usage}% >= ${mon.condition_value}% threshold`;
+          }
+        } else if (mon.condition_type === 'ram_high') {
+          const totalRam = Number(dev.ram_total_gb || 0);
+          const ramPct = totalRam > 0 ? (Number(dev.ram_used_gb || 0) / totalRam) * 100 : 0;
+          if (ramPct >= Number(mon.condition_value || 90)) {
+            matchedReason = `Memory usage ${ramPct.toFixed(1)}% >= ${mon.condition_value}% threshold`;
+          }
+        } else if (mon.condition_type === 'service_stopped') {
+          const svcs = await meshBridge.getServices(dev.id);
+          const targetSvc = svcs.find((s) => s.name.toLowerCase() === String(mon.condition_value || '').toLowerCase());
+          if (targetSvc && targetSvc.status === 'Stopped') {
+            serviceRestartOk = await meshBridge.manageService(dev.id, targetSvc.name, 'start', 'watchdog');
+            matchedReason = serviceRestartOk
+              ? `Service '${targetSvc.name}' was Stopped — restart command dispatched`
+              : `Service '${targetSvc.name}' was Stopped — restart failed`;
+          }
+        }
+
+        if (matchedReason) {
+          const scriptRow = db.prepare('SELECT * FROM scripts WHERE id = ?').get(mon.remediation_script_id) as any;
+          let runOutput = matchedReason;
+          let remediationOk = serviceRestartOk;
+          if (scriptRow?.code) {
+            let runCmd = String(scriptRow.code);
+            let runShell: 'powershell' | 'bash' | 'batch' =
+              scriptRow.language === 'bash'
+                ? 'bash'
+                : scriptRow.language === 'batch' || scriptRow.language === 'cmd'
+                  ? 'batch'
+                  : dev.os_type === 'windows'
+                    ? 'powershell'
+                    : 'bash';
+            let blockedBySigning = false;
+
+            if (scriptRow.language === 'python') {
+              const b64Py = Buffer.from(runCmd, 'utf8').toString('base64');
+              if (dev.os_type === 'windows') {
+                runShell = 'powershell';
+                runCmd = `$pyCode = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64Py}')); if (Get-Command py -ErrorAction SilentlyContinue) { $pyCode | py -3 - } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { $pyCode | python3 - } else { $pyCode | python - }`;
+              } else {
+                runShell = 'bash';
+                runCmd = `if command -v python3 >/dev/null 2>&1; then printf '%s' '${b64Py}' | (base64 -d 2>/dev/null || base64 -D) | python3 -; else printf '%s' '${b64Py}' | (base64 -d 2>/dev/null || base64 -D) | python -; fi`;
+              }
+            } else if (
+              dev.os_type === 'windows' &&
+              runShell === 'powershell' &&
+              signingSettings.code_signing_enabled &&
+              signingSettings.code_signing_sign_scripts
+            ) {
+              const signedWrap = await codeSigningService.wrapPowerShellExecutionIfSigningEnabled(
+                runCmd,
+                Boolean(signingSettings.code_signing_strict_verify)
+              );
+              if (signedWrap.error && signingSettings.code_signing_strict_verify) {
+                blockedBySigning = true;
+                remediationOk = false;
+                runOutput = `${matchedReason}. Code signing policy blocked unsigned PowerShell remediation "${scriptRow.name}": ${signedWrap.error}`;
+              } else {
+                runCmd = signedWrap.command;
+              }
+            }
+
+            if (!blockedBySigning) {
+              const execRes = await meshBridge.executeCommandOnNode(dev.id, runCmd, {
+                runAs: 'system',
+                shell: runShell,
+                timeoutMs: 8000
+              });
+              remediationOk = remediationOk && execRes.exitCode === 0;
+              runOutput = `${matchedReason}. Dispatched runbook "${scriptRow.name}": ${execRes.output}`;
+            }
+          }
+
+          const logId = `rem-${crypto.randomUUID().slice(0, 8)}`;
+          const executedAt = new Date().toISOString();
+          const remStatus = remediationOk ? 'Success' : 'Failed';
+          db.prepare(`
+            INSERT INTO remediation_logs (id, monitor_id, monitor_name, device_id, hostname, script_id, status, output, executed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            logId,
+            mon.id,
+            mon.name,
+            dev.id,
+            dev.hostname,
+            mon.remediation_script_id,
+            remStatus,
+            runOutput,
+            executedAt
+          );
+
+          if (policy.selfHealingAlertPsa && Boolean(mon.alert_on_failure) && !remediationOk) {
+            const tktNum = `SH-${crypto.randomInt(1000, 9999)}`;
+            db.prepare(`
+              INSERT INTO psa_tickets (id, ticket_number, title, client_name, tenant_id, device_id, status, priority)
+              VALUES (?, ?, ?, ?, ?, ?, 'Open', ?)
+            `).run(
+              `tkt-sh-${crypto.randomUUID().slice(0, 8)}`,
+              tktNum,
+              `[Self-Healing ${remStatus}] ${mon.name} on ${dev.hostname}`,
+              dev.tenant_name || 'Managed Client',
+              dev.tenant_id || null,
+              dev.id,
+              remediationOk ? 'Medium' : 'High'
+            );
+          }
+
+          triggered.push({ id: logId, monitor_name: mon.name, hostname: dev.hostname, status: remStatus, output: runOutput });
+        }
+      }
+    }
+
+    const scopedLogs = queryScopedRemediationLogs(user);
+
+    return {
+      success: true,
+      evaluatedMonitors: monitors.length,
+      evaluatedDevices: devices.length,
+      remediationsTriggered: triggered.length,
+      logs: scopedLogs
+    };
+  });
+}

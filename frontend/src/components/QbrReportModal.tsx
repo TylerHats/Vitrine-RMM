@@ -13,6 +13,7 @@ import { sanitizeSafeUrl } from '../utils/urlSafety.js';
 
 interface QbrReportData {
   tenantName?: string;
+  tenant_name?: string;
   quarter: string;
   reportDate: string;
   fleetHealthScore: number;
@@ -24,6 +25,13 @@ interface QbrReportData {
   quarantinedEndpoints: number;
   remediationsAutomated: number;
   ticketsSynchronized: number;
+}
+
+interface QbrScheduleItem {
+  id: string;
+  frequency: string;
+  tenant_name?: string;
+  recipients_csv: string;
 }
 
 interface QbrReportModalProps {
@@ -41,26 +49,36 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
 }) => {
   const [selectedTenantId, setSelectedTenantId] = useState(initialTenantId);
   const [data, setData] = useState<QbrReportData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [settledTenantId, setSettledTenantId] = useState<string | null>(null);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [showEmailPanel, setShowEmailPanel] = useState(false);
-  const [schedules, setSchedules] = useState<any[]>([]);
+  const [schedules, setSchedules] = useState<QbrScheduleItem[]>([]);
   const [recipientsCsv, setRecipientsCsv] = useState('');
   const [frequency, setFrequency] = useState<'weekly' | 'monthly' | 'quarterly'>('monthly');
   const [sendingEmail, setSendingEmail] = useState(false);
   const [savingSchedule, setSavingSchedule] = useState(false);
   const [qbrNotice, setQbrNotice] = useState<string | null>(null);
+  const loading = settledTenantId !== selectedTenantId;
 
   useEffect(() => {
-    setLoading(true);
+    let active = true;
     fetchQbrReport(selectedTenantId)
-      .then((res) => setData(res as unknown as QbrReportData))
-      .finally(() => setLoading(false));
+      .then((res) => {
+        if (active) setData(res as unknown as QbrReportData);
+      })
+      .finally(() => {
+        if (active) setSettledTenantId(selectedTenantId);
+      });
+    return () => {
+      active = false;
+    };
   }, [selectedTenantId]);
 
   useEffect(() => {
     if (!showEmailPanel) return;
-    fetchQbrSchedules().then(setSchedules).catch(() => setSchedules([]));
+    fetchQbrSchedules()
+      .then((rows) => setSchedules(rows as unknown as QbrScheduleItem[]))
+      .catch(() => setSchedules([]));
   }, [showEmailPanel]);
 
   const handlePrint = () => {
@@ -83,8 +101,8 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
       a.click();
       a.remove();
       URL.revokeObjectURL(objUrl);
-    } catch (err: any) {
-      setQbrNotice(`⚠ PDF generation failed: ${err?.message || 'Unknown error'}`);
+    } catch (err: unknown) {
+      setQbrNotice(`⚠ PDF generation failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
     } finally {
       setDownloadingPdf(false);
     }
@@ -99,11 +117,15 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
         tenant_id: selectedTenantId === 'all' ? undefined : selectedTenantId,
         recipients: recipientsCsv.trim()
       });
-      setQbrNotice(
-        res.success
-          ? `✓ Branded QBR PDF emailed to ${res.sentCount || 1} recipient(s).`
-          : `⚠ ${res.error || 'Failed to email QBR PDF.'}`
-      );
+      if (!res.success) {
+        setQbrNotice(`⚠ ${res.error || 'Failed to email QBR PDF.'}`);
+      } else if (res.sentCount === 0) {
+        setQbrNotice('⚠ No valid recipient email addresses accepted — verify SMTP recipients.');
+      } else {
+        setQbrNotice(`✓ Branded QBR PDF emailed to ${res.sentCount ?? 1} recipient(s).`);
+      }
+    } catch (err: unknown) {
+      setQbrNotice(`⚠ ${err instanceof Error ? err.message : 'Failed to email QBR PDF.'}`);
     } finally {
       setSendingEmail(false);
     }
@@ -122,18 +144,37 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
       if (res.success) {
         setQbrNotice(`✓ Scheduled ${frequency} QBR PDF delivery.`);
         const updated = await fetchQbrSchedules().catch(() => []);
-        setSchedules(updated);
+        setSchedules(updated as unknown as QbrScheduleItem[]);
       } else {
         setQbrNotice(`⚠ ${res.error || 'Failed to save schedule.'}`);
       }
+    } catch (err: unknown) {
+      setQbrNotice(`⚠ ${err instanceof Error ? err.message : 'Failed to save schedule.'}`);
     } finally {
       setSavingSchedule(false);
     }
   };
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  const resolvedTenantLabel = data?.tenantName || data?.tenant_name || 'All Managed Clients';
+
   return (
-    <div className="modal-backdrop" id="qbr-modal">
-      <div className="glass-modal glass-modal-lg" style={{ maxHeight: '92vh' }}>
+    <div className="modal-backdrop" id="qbr-modal" onClick={onClose}>
+      <div
+        className="glass-modal glass-modal-lg"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Executive Fleet Health and QBR Report Generator"
+        style={{ maxHeight: '92vh' }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header" style={{ gap: '0.75rem', alignItems: 'center' }}>
           <div className="modal-title" style={{ minWidth: 0, flex: '1 1 220px' }}>
             <FileText size={20} style={{ color: 'var(--primary)', flexShrink: 0 }} />
@@ -173,7 +214,7 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
         </div>
 
         {showEmailPanel && (
-          <div className="no-print" style={{ padding: '1rem 2rem', borderBottom: '1px solid var(--glass-border)', background: 'rgba(15, 23, 42, 0.35)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+          <div className="no-print" style={{ padding: '1rem 2rem', borderBottom: '1px solid var(--glass-border)', background: 'var(--surface-panel-muted)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', alignItems: 'end' }}>
               <div style={{ flex: 2, minWidth: '220px' }}>
                 <label className="form-label">Recipient Email(s) (comma-separated)</label>
@@ -187,7 +228,7 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
               </div>
               <div style={{ minWidth: '130px' }}>
                 <label className="form-label">Schedule Cadence</label>
-                <select className="glass-select" value={frequency} onChange={(e) => setFrequency(e.target.value as any)}>
+                <select className="glass-select" value={frequency} onChange={(e) => setFrequency(e.target.value as 'weekly' | 'monthly' | 'quarterly')}>
                   <option value="weekly">Weekly</option>
                   <option value="monthly">Monthly</option>
                   <option value="quarterly">Quarterly</option>
@@ -201,23 +242,32 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
               </button>
             </div>
             {qbrNotice && (
-              <div style={{ fontSize: '0.78rem', color: qbrNotice.startsWith('✓') ? '#34d399' : '#fca5a5' }}>
+              <div style={{ fontSize: '0.78rem', color: qbrNotice.startsWith('✓') ? 'var(--accent-success)' : 'var(--accent-danger)' }}>
                 {qbrNotice}
               </div>
             )}
             {schedules.length > 0 && (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
                 {schedules.map((sch) => (
-                  <span key={sch.id} className="status-pill" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.72rem', background: 'rgba(56,189,248,0.12)', border: '1px solid rgba(56,189,248,0.3)', color: '#38bdf8' }}>
+                  <span key={sch.id} className="status-pill" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.72rem', background: 'rgba(56,189,248,0.12)', border: '1px solid rgba(56,189,248,0.3)', color: 'var(--primary)' }}>
                     <strong>{String(sch.frequency).toUpperCase()}</strong> • {sch.tenant_name || 'All Clients'} → {sch.recipients_csv}
                     <button
                       type="button"
                       onClick={async () => {
-                        await deleteQbrSchedule(sch.id);
-                        setSchedules((prev) => prev.filter((x) => x.id !== sch.id));
+                        try {
+                          const res = await deleteQbrSchedule(sch.id);
+                          if (res?.success === false) {
+                            setQbrNotice('⚠ Failed to delete QBR schedule.');
+                            return;
+                          }
+                          setSchedules((prev) => prev.filter((x) => x.id !== sch.id));
+                        } catch (err: unknown) {
+                          setQbrNotice(`⚠ ${err instanceof Error ? err.message : 'Failed to delete schedule.'}`);
+                        }
                       }}
-                      style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer', padding: 0, display: 'inline-flex' }}
+                      style={{ background: 'none', border: 'none', color: 'var(--accent-danger)', cursor: 'pointer', padding: 0, display: 'inline-flex' }}
                       title="Delete schedule"
+                      aria-label="Delete QBR schedule"
                     >
                       <Trash2 size={12} />
                     </button>
@@ -241,7 +291,7 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
                       Quarterly Executive Business Review
                     </h2>
                     <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-                      Scope: <strong>{data.tenantName || 'All Managed Clients'}</strong> ({data.totalManagedEndpoints} Managed Endpoint{data.totalManagedEndpoints === 1 ? '' : 's'})
+                      Scope: <strong>{resolvedTenantLabel}</strong> ({data.totalManagedEndpoints} Managed Endpoint{data.totalManagedEndpoints === 1 ? '' : 's'})
                     </span>
                   </div>
                 </div>
@@ -274,7 +324,7 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
                 <div style={{ width: '1px', height: '60px', background: 'var(--glass-border)' }} />
                 <div>
                   <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginBottom: '0.35rem' }}>ENDPOINT AVAILABILITY</div>
-                  <div style={{ fontSize: '2rem', fontWeight: 700, color: '#34d399' }}>{data.endpointAvailability}</div>
+                  <div style={{ fontSize: '2rem', fontWeight: 700, color: 'var(--accent-success)' }}>{data.endpointAvailability}</div>
                 </div>
                 <div style={{ width: '1px', height: '60px', background: 'var(--glass-border)' }} />
                 <div>
@@ -286,10 +336,10 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
               <div className="grid-3" style={{ gap: '1.25rem' }}>
                 <div className="glass-card" style={{ padding: '1.25rem' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.65rem' }}>
-                    <Shield size={18} color="#10b981" />
+                    <Shield size={18} style={{ color: 'var(--accent-success)' }} />
                     <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>Disk Encryption (BitLocker)</span>
                   </div>
-                  <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#10b981' }}>{data.encryptionCompliance}</div>
+                  <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--accent-success)' }}>{data.encryptionCompliance}</div>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginTop: '0.25rem' }}>
                     Key escrow encrypted in Vitrine vault
                   </div>
@@ -308,10 +358,10 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
 
                 <div className="glass-card" style={{ padding: '1.25rem' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.65rem' }}>
-                    <AlertTriangle size={18} color="#fbbf24" />
+                    <AlertTriangle size={18} style={{ color: 'var(--accent-warning)' }} />
                     <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>Automated Remediations</span>
                   </div>
-                  <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#fbbf24' }}>{data.remediationsAutomated}</div>
+                  <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--accent-warning)' }}>{data.remediationsAutomated}</div>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginTop: '0.25rem' }}>
                     {data.ticketsSynchronized} support ticket{data.ticketsSynchronized === 1 ? '' : 's'} synchronized
                   </div>
@@ -322,10 +372,10 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
                 <h3 style={{ fontSize: '1rem', fontWeight: 600, marginBottom: '0.75rem' }}>Executive Summary &amp; Live Fleet Posture</h3>
                 <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', lineHeight: 1.6 }}>
                   {data.totalManagedEndpoints === 0 ? (
-                    <>No active endpoints are currently enrolled under <strong>{data.tenantName || 'All Managed Clients'}</strong>. Deploy endpoint agents to begin tracking live compliance metrics.</>
+                    <>No active endpoints are currently enrolled under <strong>{resolvedTenantLabel}</strong>. Deploy endpoint agents to begin tracking live compliance metrics.</>
                   ) : (
                     <>
-                      During <strong>{data.quarter}</strong>, <strong>{data.tenantName || 'the managed fleet'}</strong> ({data.totalManagedEndpoints} active endpoint{data.totalManagedEndpoints === 1 ? '' : 's'}) achieved a composite health index of <strong>{data.fleetHealthScore}/100</strong> with <strong>{data.endpointAvailability}</strong> live connectivity and <strong>{data.patchCompliance}</strong> OS/application patch compliance. Disk encryption coverage stands at <strong>{data.encryptionCompliance}</strong> with recovery keys stored securely in the encrypted recovery vault, endpoint protection is active across <strong>{data.edrProtectionRate}</strong> of endpoints, and automated monitoring executed <strong>{data.remediationsAutomated}</strong> remediation runbook{data.remediationsAutomated === 1 ? '' : 's'}.
+                      During <strong>{data.quarter}</strong>, <strong>{data.tenantName || data.tenant_name || 'the managed fleet'}</strong> ({data.totalManagedEndpoints} active endpoint{data.totalManagedEndpoints === 1 ? '' : 's'}) achieved a composite health index of <strong>{data.fleetHealthScore}/100</strong> with <strong>{data.endpointAvailability}</strong> live connectivity and <strong>{data.patchCompliance}</strong> OS/application patch compliance. Disk encryption coverage stands at <strong>{data.encryptionCompliance}</strong> with recovery keys stored securely in the encrypted recovery vault, endpoint protection is active across <strong>{data.edrProtectionRate}</strong> of endpoints, and automated monitoring executed <strong>{data.remediationsAutomated}</strong> remediation runbook{data.remediationsAutomated === 1 ? '' : 's'}.
                     </>
                   )}
                 </p>

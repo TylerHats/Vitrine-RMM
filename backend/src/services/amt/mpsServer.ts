@@ -1,6 +1,7 @@
 import tls from 'tls';
 import net from 'net';
 import crypto from 'crypto';
+import stream from 'stream';
 import { EventEmitter } from 'events';
 import { db } from '../../db/index.js';
 import { decryptVaultSecret, validateOutboundHostSafety } from '../vault/index.js';
@@ -13,6 +14,10 @@ const APF_USERAUTH_REQUEST = 50;
 const APF_USERAUTH_FAILURE = 51;
 const APF_USERAUTH_SUCCESS = 52;
 const MAX_CIRA_RX_BUF = 1024 * 1024; // 1 MiB CIRA frame buffer cap
+const MAX_CONCURRENT_CIRA_SESSIONS = 256;
+const AUTH_FAILURE_WINDOW_MS = 5 * 60 * 1000;
+const AUTH_FAILURE_MAX_ATTEMPTS = 10;
+const AUTH_FAILURE_BLOCK_MS = 5 * 60 * 1000;
 
 function timingSafeStrEq(a: string, b: string): boolean {
   if (!a || !b) return false;
@@ -27,20 +32,46 @@ const APF_CHANNEL_OPEN_CONFIRMATION = 91;
 const APF_CHANNEL_OPEN_FAILURE = 92;
 const APF_CHANNEL_WINDOW_ADJUST = 93;
 const APF_CHANNEL_DATA = 94;
+const APF_CHANNEL_EOF = 96;
 const APF_CHANNEL_CLOSE = 97;
 const APF_PROTOCOLVERSION = 192;
+const APF_KEEPALIVE_REQUEST = 208;
+const APF_KEEPALIVE_REPLY = 209;
+const APF_KEEPALIVE_OPTIONS = 210;
 
 export class CiraChannel extends EventEmitter {
   public readonly senderChannel: number;
   public recipientChannel = 0;
   public windowSize = 32768;
   public closed = false;
+  public paused = false;
+  public pendingWindowAdjustBytes = 0;
   private socket: tls.TLSSocket;
 
   constructor(senderChannel: number, socket: tls.TLSSocket) {
     super();
     this.senderChannel = senderChannel;
     this.socket = socket;
+  }
+
+  public pauseFlow(): void {
+    this.paused = true;
+  }
+
+  public resumeFlow(): void {
+    if (!this.paused) return;
+    this.paused = false;
+    if (this.pendingWindowAdjustBytes > 0 && !this.closed && !this.socket.destroyed) {
+      const bytes = this.pendingWindowAdjustBytes;
+      this.pendingWindowAdjustBytes = 0;
+      const winAdj = Buffer.allocUnsafe(9);
+      winAdj[0] = APF_CHANNEL_WINDOW_ADJUST;
+      winAdj.writeUInt32BE(this.recipientChannel, 1);
+      winAdj.writeUInt32BE(bytes, 5);
+      try {
+        this.socket.write(winAdj);
+      } catch {}
+    }
   }
 
   public writeData(data: Buffer): boolean {
@@ -56,6 +87,7 @@ export class CiraChannel extends EventEmitter {
   public close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.pendingWindowAdjustBytes = 0;
     if (!this.socket.destroyed) {
       const pkt = Buffer.allocUnsafe(5);
       pkt[0] = APF_CHANNEL_CLOSE;
@@ -103,10 +135,44 @@ class IntelAmtMpsServer {
   private server: tls.Server | null = null;
   private sessions = new Map<string, CiraSession>();
   private deviceToSessionKey = new Map<string, string>();
+  private authFailuresByIp = new Map<string, { count: number; windowStart: number; blockedUntil: number }>();
   private listenPort = 0;
   private lastError: string | null = null;
 
-  public start(port: number, certPem: string, keyPem: string): { running: boolean; port: number; error?: string } {
+  private isIpAuthBlocked(ip: string): boolean {
+    if (!ip) return false;
+    const rec = this.authFailuresByIp.get(ip);
+    if (!rec) return false;
+    const now = Date.now();
+    if (rec.blockedUntil > now) return true;
+    if (now - rec.windowStart > AUTH_FAILURE_WINDOW_MS && rec.blockedUntil <= now) {
+      this.authFailuresByIp.delete(ip);
+    }
+    return false;
+  }
+
+  private recordAuthFailure(ip: string): void {
+    if (!ip) return;
+    const now = Date.now();
+    if (this.authFailuresByIp.size > 1024) {
+      for (const [k, v] of this.authFailuresByIp.entries()) {
+        if (v.blockedUntil <= now && now - v.windowStart > AUTH_FAILURE_WINDOW_MS) {
+          this.authFailuresByIp.delete(k);
+        }
+      }
+    }
+    const existing = this.authFailuresByIp.get(ip);
+    if (!existing || now - existing.windowStart > AUTH_FAILURE_WINDOW_MS) {
+      this.authFailuresByIp.set(ip, { count: 1, windowStart: now, blockedUntil: 0 });
+      return;
+    }
+    existing.count += 1;
+    if (existing.count >= AUTH_FAILURE_MAX_ATTEMPTS) {
+      existing.blockedUntil = now + AUTH_FAILURE_BLOCK_MS;
+    }
+  }
+
+  public async start(port: number, certPem: string, keyPem: string): Promise<{ running: boolean; port: number; error?: string }> {
     this.stop();
     this.lastError = null;
     try {
@@ -121,17 +187,45 @@ class IntelAmtMpsServer {
         (socket) => this.handleCiraSocket(socket)
       );
 
-      srv.on('error', (err) => {
-        this.lastError = err?.message || 'MPS TLS error';
-      });
+      return await new Promise((resolve) => {
+        let settled = false;
+        const onStartupError = (err: Error) => {
+          this.lastError = err?.message || 'MPS TLS error';
+          if (!settled) {
+            settled = true;
+            try {
+              srv.close();
+            } catch {}
+            if (this.server === srv) {
+              this.server = null;
+            }
+            this.listenPort = 0;
+            resolve({ running: false, port: 0, error: this.lastError || undefined });
+          }
+        };
 
-      srv.listen(port, '0.0.0.0', () => {
-        this.listenPort = port;
-      });
+        srv.on('error', onStartupError);
+        this.server = srv;
 
-      this.server = srv;
-      this.listenPort = port;
-      return { running: true, port };
+        srv.listen(port, '0.0.0.0', () => {
+          if (settled) return;
+          settled = true;
+          const addr = srv.address();
+          const boundPort = addr && typeof addr === 'object' ? addr.port : port;
+          this.listenPort = boundPort;
+          srv.removeListener('error', onStartupError);
+          srv.on('error', (err) => {
+            this.lastError = err?.message || 'MPS TLS error';
+          });
+          srv.on('close', () => {
+            if (this.server === srv) {
+              this.server = null;
+              this.listenPort = 0;
+            }
+          });
+          resolve({ running: true, port: boundPort });
+        });
+      });
     } catch (err: any) {
       this.lastError = err?.message || 'Failed to start MPS server';
       this.server = null;
@@ -142,11 +236,13 @@ class IntelAmtMpsServer {
 
   public stop(): void {
     for (const s of this.sessions.values()) {
-      for (const ch of s.channels.values()) ch.close();
+      for (const ch of Array.from(s.channels.values())) ch.close();
+      s.channels.clear();
       for (const po of s.pendingOpens.values()) {
         clearTimeout(po.timer);
         po.resolve(null);
       }
+      s.pendingOpens.clear();
       try {
         s.socket.destroy();
       } catch {}
@@ -162,7 +258,7 @@ class IntelAmtMpsServer {
     this.listenPort = 0;
   }
 
-  public syncFromDatabase(): { running: boolean; port: number; error?: string } {
+  public async syncFromDatabase(): Promise<{ running: boolean; port: number; error?: string }> {
     try {
       const row = db.prepare('SELECT * FROM settings WHERE id = 1').get() as any;
       if (!row) {
@@ -189,7 +285,7 @@ class IntelAmtMpsServer {
         return { running: false, port: 0, error: 'Missing MPS prerequisites' };
       }
 
-      return this.start(port, certPem, keyPem);
+      return await this.start(port, certPem, keyPem);
     } catch (err: any) {
       return { running: false, port: 0, error: err?.message || 'Failed syncing MPS state' };
     }
@@ -203,7 +299,7 @@ class IntelAmtMpsServer {
     connectedDevices: Array<{ deviceId: string | null; uuid: string | null; remoteIp: string; connectedAt: string }>;
   } {
     return {
-      running: Boolean(this.server),
+      running: Boolean(this.server && this.server.listening),
       port: this.listenPort,
       connectedClients: this.sessions.size,
       lastError: this.lastError,
@@ -253,6 +349,7 @@ class IntelAmtMpsServer {
         sess.pendingOpens.delete(senderChannel);
         resolve(null);
       }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
       sess.pendingOpens.set(senderChannel, { resolve, timer });
       try {
         sess.socket.write(pkt);
@@ -265,8 +362,15 @@ class IntelAmtMpsServer {
   }
 
   private handleCiraSocket(socket: tls.TLSSocket): void {
-    const key = crypto.randomUUID();
     const remoteIp = String(socket.remoteAddress || '').replace(/^::ffff:/, '');
+    if (this.sessions.size >= MAX_CONCURRENT_CIRA_SESSIONS || this.isIpAuthBlocked(remoteIp)) {
+      try {
+        socket.destroy();
+      } catch {}
+      return;
+    }
+
+    const key = crypto.randomUUID();
     const sess: CiraSession = {
       socket,
       uuid: null,
@@ -317,11 +421,13 @@ class IntelAmtMpsServer {
           db.prepare('UPDATE devices SET intel_amt_reachable = 0 WHERE id = ?').run(sess.deviceId);
         } catch {}
       }
-      for (const ch of sess.channels.values()) ch.close();
+      for (const ch of Array.from(sess.channels.values())) ch.close();
+      sess.channels.clear();
       for (const po of sess.pendingOpens.values()) {
         clearTimeout(po.timer);
         po.resolve(null);
       }
+      sess.pendingOpens.clear();
     };
 
     socket.on('close', cleanup);
@@ -384,34 +490,22 @@ class IntelAmtMpsServer {
           consumed = pw.nextOffset;
         }
 
-        // Authenticate against device MEBx secret or MPS enrollment secret BEFORE binding session (C2)
+        // Authenticate strictly against per-device MEBx secret (never fall back to global enrollment secret)
         let authOk = false;
-        if (method.value === 'password' && presentedPass) {
-          if (sess.candidateDeviceId) {
-            const devSec = db
-              .prepare('SELECT amt_mebx_password_encrypted FROM devices WHERE id = ?')
-              .get(sess.candidateDeviceId) as { amt_mebx_password_encrypted?: string } | undefined;
-            const mebxPlain = devSec?.amt_mebx_password_encrypted
-              ? decryptVaultSecret(devSec.amt_mebx_password_encrypted)
-              : '';
-            if (mebxPlain && timingSafeStrEq(presentedPass, mebxPlain)) {
-              authOk = true;
-            }
-          }
-          if (!authOk) {
-            const settingsRow = db
-              .prepare('SELECT agent_enrollment_secret FROM settings WHERE id = 1')
-              .get() as { agent_enrollment_secret?: string } | undefined;
-            const enrollSecret = settingsRow?.agent_enrollment_secret
-              ? decryptVaultSecret(settingsRow.agent_enrollment_secret)
-              : '';
-            if (enrollSecret && timingSafeStrEq(presentedPass, enrollSecret)) {
-              authOk = true;
-            }
+        if (method.value === 'password' && presentedPass && sess.candidateDeviceId && !this.isIpAuthBlocked(sess.remoteIp)) {
+          const devSec = db
+            .prepare('SELECT amt_mebx_password_encrypted FROM devices WHERE id = ?')
+            .get(sess.candidateDeviceId) as { amt_mebx_password_encrypted?: string } | undefined;
+          const mebxPlain = devSec?.amt_mebx_password_encrypted
+            ? decryptVaultSecret(devSec.amt_mebx_password_encrypted)
+            : '';
+          if (mebxPlain && timingSafeStrEq(presentedPass, mebxPlain)) {
+            authOk = true;
           }
         }
 
         if (!authOk) {
+          this.recordAuthFailure(sess.remoteIp);
           const mBytes = Buffer.from('password', 'ascii');
           const failPkt = Buffer.allocUnsafe(6 + mBytes.length);
           failPkt[0] = APF_USERAUTH_FAILURE;
@@ -425,19 +519,36 @@ class IntelAmtMpsServer {
           return;
         }
 
+        this.authFailuresByIp.delete(sess.remoteIp);
+
         sess.authenticated = true;
         if (sess.candidateDeviceId) {
           const existingKey = this.deviceToSessionKey.get(sess.candidateDeviceId);
-          if (!existingKey || !this.sessions.has(existingKey) || existingKey === sessionKey) {
-            sess.deviceId = sess.candidateDeviceId;
-            this.deviceToSessionKey.set(sess.candidateDeviceId, sessionKey);
-            try {
-              db.prepare('UPDATE devices SET intel_amt_reachable = 1, amt_provisioned = 1, amt_uuid = COALESCE(amt_uuid, ?) WHERE id = ?').run(
-                sess.uuid ? sess.uuid.toLowerCase() : null,
-                sess.candidateDeviceId
-              );
-            } catch {}
+          if (existingKey && existingKey !== sessionKey) {
+            const oldSess = this.sessions.get(existingKey);
+            this.sessions.delete(existingKey);
+            if (oldSess) {
+              oldSess.deviceId = null;
+              for (const ch of Array.from(oldSess.channels.values())) ch.close();
+              oldSess.channels.clear();
+              for (const po of oldSess.pendingOpens.values()) {
+                clearTimeout(po.timer);
+                po.resolve(null);
+              }
+              oldSess.pendingOpens.clear();
+              try {
+                oldSess.socket.destroy();
+              } catch {}
+            }
           }
+          sess.deviceId = sess.candidateDeviceId;
+          this.deviceToSessionKey.set(sess.candidateDeviceId, sessionKey);
+          try {
+            db.prepare('UPDATE devices SET intel_amt_reachable = 1, amt_provisioned = 1, amt_uuid = COALESCE(amt_uuid, ?) WHERE id = ?').run(
+              sess.uuid ? sess.uuid.toLowerCase() : null,
+              sess.candidateDeviceId
+            );
+          } catch {}
         }
         sess.socket.write(Buffer.from([APF_USERAUTH_SUCCESS]));
       } else if (cmd === APF_GLOBAL_REQUEST) {
@@ -464,7 +575,32 @@ class IntelAmtMpsServer {
           sess.socket.write(Buffer.from([APF_REQUEST_SUCCESS, 0, 0, 0, 0]));
         }
         consumed = p;
+      } else if (cmd === APF_CHANNEL_OPEN) {
+        if (!sess.authenticated) {
+          sess.socket.destroy();
+          return;
+        }
+        const chanType = readU32String(sess.rxBuf, 1);
+        if (!chanType || chanType.nextOffset + 12 > sess.rxBuf.length) return;
+        const peerChan = sess.rxBuf.readUInt32BE(chanType.nextOffset);
+        const addr = readU32String(sess.rxBuf, chanType.nextOffset + 12);
+        if (!addr || addr.nextOffset + 4 > sess.rxBuf.length) return;
+        const origAddr = readU32String(sess.rxBuf, addr.nextOffset + 4);
+        if (!origAddr || origAddr.nextOffset + 4 > sess.rxBuf.length) return;
+        // Control plane does not accept inbound tunnel opens from AMT; reply with ADMINISTRATIVELY_PROHIBITED (1)
+        const fail = Buffer.alloc(17, 0);
+        fail[0] = APF_CHANNEL_OPEN_FAILURE;
+        fail.writeUInt32BE(peerChan, 1);
+        fail.writeUInt32BE(1, 5);
+        try {
+          sess.socket.write(fail);
+        } catch {}
+        consumed = origAddr.nextOffset + 4;
       } else if (cmd === APF_CHANNEL_OPEN_CONFIRMATION) {
+        if (!sess.authenticated) {
+          sess.socket.destroy();
+          return;
+        }
         if (sess.rxBuf.length < 17) return;
         const recChan = sess.rxBuf.readUInt32BE(1);
         const sendChan = sess.rxBuf.readUInt32BE(5);
@@ -474,34 +610,82 @@ class IntelAmtMpsServer {
           sess.pendingOpens.delete(recChan);
           const ch = new CiraChannel(recChan, sess.socket);
           ch.recipientChannel = sendChan;
+          ch.once('close', () => {
+            sess.channels.delete(recChan);
+          });
           sess.channels.set(recChan, ch);
           po.resolve(ch);
         }
         consumed = 17;
       } else if (cmd === APF_CHANNEL_OPEN_FAILURE) {
+        if (!sess.authenticated) {
+          sess.socket.destroy();
+          return;
+        }
         if (sess.rxBuf.length < 9) return;
         const recChan = sess.rxBuf.readUInt32BE(1);
+        const desc = readU32String(sess.rxBuf, 9);
+        if (!desc) return;
+        const lang = readU32String(sess.rxBuf, desc.nextOffset);
+        if (!lang) return;
         const po = sess.pendingOpens.get(recChan);
         if (po) {
           clearTimeout(po.timer);
           sess.pendingOpens.delete(recChan);
           po.resolve(null);
         }
-        const desc = readU32String(sess.rxBuf, 13);
-        consumed = desc ? desc.nextOffset + 4 : 9;
+        consumed = lang.nextOffset;
       } else if (cmd === APF_CHANNEL_WINDOW_ADJUST) {
+        if (!sess.authenticated) {
+          sess.socket.destroy();
+          return;
+        }
         if (sess.rxBuf.length < 9) return;
+        const recChan = sess.rxBuf.readUInt32BE(1);
+        const bytesToAdd = sess.rxBuf.readUInt32BE(5);
+        const ch = sess.channels.get(recChan);
+        if (ch) ch.windowSize += bytesToAdd;
         consumed = 9;
       } else if (cmd === APF_CHANNEL_DATA) {
+        if (!sess.authenticated) {
+          sess.socket.destroy();
+          return;
+        }
         if (sess.rxBuf.length < 9) return;
         const recChan = sess.rxBuf.readUInt32BE(1);
         const dataLen = sess.rxBuf.readUInt32BE(5);
         if (sess.rxBuf.length < 9 + dataLen) return;
         const data = sess.rxBuf.subarray(9, 9 + dataLen);
         const ch = sess.channels.get(recChan);
-        if (ch) ch.emit('data', data);
+        if (ch) {
+          ch.emit('data', data);
+          if (dataLen > 0 && !ch.closed && !sess.socket.destroyed) {
+            if (ch.paused) {
+              ch.pendingWindowAdjustBytes += dataLen;
+            } else {
+              const winAdj = Buffer.allocUnsafe(9);
+              winAdj[0] = APF_CHANNEL_WINDOW_ADJUST;
+              winAdj.writeUInt32BE(ch.recipientChannel, 1);
+              winAdj.writeUInt32BE(dataLen, 5);
+              try {
+                sess.socket.write(winAdj);
+              } catch {}
+            }
+          }
+        }
         consumed = 9 + dataLen;
+      } else if (cmd === APF_CHANNEL_EOF) {
+        if (!sess.authenticated) {
+          sess.socket.destroy();
+          return;
+        }
+        if (sess.rxBuf.length < 5) return;
+        consumed = 5;
       } else if (cmd === APF_CHANNEL_CLOSE) {
+        if (!sess.authenticated) {
+          sess.socket.destroy();
+          return;
+        }
         if (sess.rxBuf.length < 5) return;
         const recChan = sess.rxBuf.readUInt32BE(1);
         const ch = sess.channels.get(recChan);
@@ -510,6 +694,32 @@ class IntelAmtMpsServer {
           ch.close();
         }
         consumed = 5;
+      } else if (cmd === APF_KEEPALIVE_REQUEST) {
+        if (!sess.authenticated) {
+          sess.socket.destroy();
+          return;
+        }
+        if (sess.rxBuf.length < 5) return;
+        const reply = Buffer.from(sess.rxBuf.subarray(0, 5));
+        reply[0] = APF_KEEPALIVE_REPLY;
+        try {
+          sess.socket.write(reply);
+        } catch {}
+        consumed = 5;
+      } else if (cmd === APF_KEEPALIVE_REPLY) {
+        if (!sess.authenticated) {
+          sess.socket.destroy();
+          return;
+        }
+        if (sess.rxBuf.length < 5) return;
+        consumed = 5;
+      } else if (cmd === APF_KEEPALIVE_OPTIONS) {
+        if (!sess.authenticated) {
+          sess.socket.destroy();
+          return;
+        }
+        if (sess.rxBuf.length < 9) return;
+        consumed = 9;
       } else if (cmd === APF_DISCONNECT) {
         sess.rxBuf = Buffer.alloc(0);
         sess.socket.destroy();
@@ -528,57 +738,159 @@ class IntelAmtMpsServer {
 
 export const amtMpsServer = new IntelAmtMpsServer();
 
-export async function connectAmtPort(deviceId: string, ipAddress: string | null | undefined, port: number): Promise<{
+export async function connectAmtPort(
+  deviceId: string,
+  ipAddress: string | null | undefined,
+  port: number,
+  opts?: { useTls?: boolean; rejectUnauthorized?: boolean }
+): Promise<{
   kind: 'cira' | 'tcp';
   write: (data: Buffer) => boolean;
   onData: (cb: (chunk: Buffer) => void) => void;
   onClose: (cb: () => void) => void;
+  pause: () => void;
+  resume: () => void;
   close: () => void;
 } | null> {
+  const useTls = Boolean(opts?.useTls || port === 16993 || port === 16995);
+  const rejectUnauthorized = opts?.rejectUnauthorized ?? (process.env.VITRINE_AMT_TLS_REJECT_UNAUTHORIZED === 'true');
+
   if (amtMpsServer.isDeviceConnected(deviceId)) {
     const ch = await amtMpsServer.openCiraChannel(deviceId, port);
     if (ch) {
-      return {
-        kind: 'cira',
-        write: (d) => ch.writeData(d),
-        onData: (cb) => ch.on('data', cb),
-        onClose: (cb) => ch.on('close', cb),
-        close: () => ch.close()
-      };
+      if (!useTls) {
+        return {
+          kind: 'cira',
+          write: (d) => ch.writeData(d),
+          onData: (cb) => ch.on('data', cb),
+          onClose: (cb) => ch.on('close', cb),
+          pause: () => ch.pauseFlow(),
+          resume: () => ch.resumeFlow(),
+          close: () => ch.close()
+        };
+      }
+      const duplex = new stream.Duplex({
+        read() {},
+        write(chunk, _enc, cb) {
+          const ok = ch.writeData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          cb(ok ? null : new Error('CIRA channel closed'));
+        },
+        destroy(_err, cb) {
+          ch.close();
+          cb(null);
+        }
+      });
+      duplex.on('error', () => {
+        ch.close();
+      });
+      ch.on('data', (d: Buffer) => duplex.push(d));
+      ch.on('close', () => duplex.push(null));
+
+      return new Promise((resolve) => {
+        let settled = false;
+        const tlsSock = tls.connect({ socket: duplex, rejectUnauthorized });
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            tlsSock.destroy();
+            ch.close();
+            resolve(null);
+          }
+        }, 3500);
+        if (typeof timer.unref === 'function') timer.unref();
+        tlsSock.on('error', () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            ch.close();
+            resolve(null);
+          } else {
+            tlsSock.destroy();
+            ch.close();
+          }
+        });
+        tlsSock.once('secureConnect', () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({
+            kind: 'cira',
+            write: (d) => tlsSock.write(d),
+            onData: (cb) => tlsSock.on('data', cb),
+            onClose: (cb) => tlsSock.on('close', cb),
+            pause: () => {
+              ch.pauseFlow();
+              tlsSock.pause();
+            },
+            resume: () => {
+              tlsSock.resume();
+              ch.resumeFlow();
+            },
+            close: () => {
+              tlsSock.destroy();
+              ch.close();
+            }
+          });
+        });
+      });
     }
   }
 
-  const host = String(ipAddress || '').trim();
+  const host = String(ipAddress || '').trim().replace(/^\[|\]$/g, '');
   if (!host) return null;
 
+  const urlHost = net.isIP(host) === 6 ? `[${host}]` : host;
   // Enforce SSRF validation before dialing direct LAN AMT IP (H5)
-  const safety = await validateOutboundHostSafety(`https://${host}:${port}`, {
+  const safety = await validateOutboundHostSafety(`https://${urlHost}:${port}`, {
     allowLoopback: process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true',
     allowPrivateLan: true
   });
-  if (!safety.safe) {
+  if (!safety.safe || !safety.resolvedAddresses?.length) {
     return null;
   }
 
+  const pinnedHost = safety.resolvedAddresses[0];
+
   return new Promise((resolve) => {
-    const sock = net.createConnection({ host, port });
+    let settled = false;
+    const sock = useTls
+      ? tls.connect({
+          host: pinnedHost,
+          port,
+          servername: net.isIP(host) === 0 ? host : undefined,
+          rejectUnauthorized
+        })
+      : net.createConnection({ host: pinnedHost, port });
     const timer = setTimeout(() => {
-      sock.destroy();
-      resolve(null);
+      if (!settled) {
+        settled = true;
+        sock.destroy();
+        resolve(null);
+      }
     }, 3500);
-    sock.once('connect', () => {
+    if (typeof timer.unref === 'function') timer.unref();
+    sock.on('error', () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(null);
+      } else {
+        sock.destroy();
+      }
+    });
+    sock.once(useTls ? 'secureConnect' : 'connect', () => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       resolve({
         kind: 'tcp',
         write: (d) => sock.write(d),
         onData: (cb) => sock.on('data', cb),
         onClose: (cb) => sock.on('close', cb),
+        pause: () => sock.pause(),
+        resume: () => sock.resume(),
         close: () => sock.destroy()
       });
-    });
-    sock.once('error', () => {
-      clearTimeout(timer);
-      resolve(null);
     });
   });
 }

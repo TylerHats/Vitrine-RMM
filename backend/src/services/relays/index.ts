@@ -1,7 +1,6 @@
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { agentSocketHub } from '../agent/socketHub.js';
-import { executeOnDevice } from '../meshcentral/index.js';
 
 export interface RelayScopeBinding {
   scopeType: 'tenant' | 'site';
@@ -130,6 +129,8 @@ export function resolveActiveRelayForScope(params: {
 }): ResolvedRelayCandidate {
   const candidates: Array<{ id: string; slot: ResolvedRelayCandidate['slot'] }> = [];
 
+  let effectiveTenantId = params.tenantId || null;
+
   if (params.explicitRelayDeviceId) {
     candidates.push({ id: params.explicitRelayDeviceId, slot: 'explicit' });
   }
@@ -143,14 +144,14 @@ export function resolveActiveRelayForScope(params: {
     if (site?.fallback_relay_device_id) {
       candidates.push({ id: site.fallback_relay_device_id, slot: 'site_fallback' });
     }
-    if (!params.tenantId && site?.tenant_id) {
-      params.tenantId = site.tenant_id;
+    if (!effectiveTenantId && site?.tenant_id) {
+      effectiveTenantId = site.tenant_id;
     }
   }
-  if (params.tenantId) {
+  if (effectiveTenantId) {
     const tenant = db
       .prepare('SELECT primary_relay_device_id, fallback_relay_device_id FROM tenants WHERE id = ?')
-      .get(params.tenantId) as any;
+      .get(effectiveTenantId) as any;
     if (tenant?.primary_relay_device_id) {
       candidates.push({ id: tenant.primary_relay_device_id, slot: 'tenant_primary' });
     }
@@ -172,7 +173,7 @@ export function resolveActiveRelayForScope(params: {
       offlineRelays.push({ id: cand.id, hostname: dev?.hostname || cand.id, slot: cand.slot });
       continue;
     }
-    if (params.tenantId && dev.tenant_id && dev.tenant_id !== params.tenantId) {
+    if (effectiveTenantId && dev.tenant_id !== effectiveTenantId) {
       continue; // Enforce tenant isolation across explicit/site/tenant relay bindings (C5)
     }
     const wsConnected = agentSocketHub.isConnected(dev.id);
@@ -395,32 +396,5 @@ export function listRelayConfiguration(allowedTenants: string[] | null) {
       };
     }),
     candidates: devices.map((d) => devMap.get(d.id))
-  };
-}
-
-export async function executeScriptViaRelay(
-  relayDeviceId: string,
-  commands: { windowsPs: string; posixSh: string },
-  timeoutMs = 20000
-): Promise<{
-  ok: boolean;
-  output: string;
-  exitCode: number | null;
-  transport: string;
-  relayHostname: string;
-}> {
-  const dev = db.prepare('SELECT id, hostname, os_type, status FROM devices WHERE id = ?').get(relayDeviceId) as any;
-  if (!dev) {
-    return { ok: false, output: 'Relay device not found.', exitCode: -1, transport: 'none', relayHostname: relayDeviceId };
-  }
-  const isWin = String(dev.os_type || '').toLowerCase() === 'windows';
-  const script = isWin ? commands.windowsPs : commands.posixSh;
-  const res = await executeOnDevice(relayDeviceId, script, { runAs: 'system', timeoutMs });
-  return {
-    ok: Boolean(res.live && (res.exitCode === 0 || res.exitCode === undefined)),
-    output: String(res.output || ''),
-    exitCode: typeof res.exitCode === 'number' ? res.exitCode : null,
-    transport: agentSocketHub.isConnected(relayDeviceId) ? 'wss' : 'meshcentral',
-    relayHostname: dev.hostname || relayDeviceId
   };
 }

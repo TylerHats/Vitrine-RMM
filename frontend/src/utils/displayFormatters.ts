@@ -189,8 +189,12 @@ export function formatQuickSupportStatus(status?: string | null): string {
   const norm = String(status || '').trim().toLowerCase();
   if (norm === 'waiting' || norm === 'pending') return 'Waiting';
   if (norm === 'connected') return 'Connected';
-  if (norm === 'promoted_permanent') return 'Promoted to Managed Agent';
+  if (norm === 'active') return 'Active';
+  if (norm === 'elevated') return 'Elevated';
+  if (norm === 'promoted_permanent' || norm === 'installed_permanent') return 'Promoted to Managed Agent';
+  if (norm === 'ended') return 'Ended';
   if (norm === 'expired') return 'Expired';
+  if (norm === 'closed') return 'Closed';
   return formatTitleCaseEnum(status, 'Waiting');
 }
 
@@ -207,10 +211,14 @@ export function formatFieldType(fieldType?: string | null): string {
   const norm = String(fieldType || '').trim().toLowerCase();
   if (norm === 'secret') return 'Encrypted Secret';
   if (norm === 'url') return 'URL';
-  if (norm === 'boolean') return 'Yes / No';
+  if (norm === 'boolean' || norm === 'checkbox') return 'Yes / No';
   if (norm === 'number') return 'Number';
-  if (norm === 'select') return 'Dropdown';
-  return 'Text';
+  if (norm === 'select' || norm === 'dropdown') return 'Dropdown';
+  if (norm === 'multiselect') return 'Multi-Select';
+  if (norm === 'date') return 'Date';
+  if (norm === 'ip') return 'IP Address';
+  if (norm === 'text' || !norm) return 'Text';
+  return formatTitleCaseEnum(fieldType, 'Text');
 }
 
 export function formatConsentSkipReason(reason?: string | null): string {

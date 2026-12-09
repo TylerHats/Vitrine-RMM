@@ -2,6 +2,9 @@ import { Device } from '../types/index.js';
 
 const NON_INTEL_CPU_RE = /\b(amd|ryzen|epyc|threadripper|athlon|apple|arm|aarch64|qualcomm|snapdragon)\b/i;
 
+type DeviceWithTags = Device & { tags?: string[] | string };
+type DeviceWithQuickSupport = Partial<Device> & { quicksupport_session?: boolean | number };
+
 export function matchesDeviceSearch(
   device: Device,
   rawQuery: string,
@@ -10,6 +13,7 @@ export function matchesDeviceSearch(
   const q = rawQuery.trim().toLowerCase();
   if (!q) return true;
 
+  const taggedDevice = device as DeviceWithTags;
   const fields: Array<string | null | undefined> = [
     device.hostname,
     device.ip_address,
@@ -26,10 +30,10 @@ export function matchesDeviceSearch(
     device.bios_version,
     extra?.tenantName,
     extra?.siteName,
-    ...(Array.isArray((device as any).tags)
-      ? (device as any).tags
-      : typeof (device as any).tags === 'string'
-        ? [(device as any).tags]
+    ...(Array.isArray(taggedDevice.tags)
+      ? taggedDevice.tags
+      : typeof taggedDevice.tags === 'string'
+        ? [taggedDevice.tags]
         : [])
   ];
 
@@ -44,9 +48,9 @@ export function isIntelAmtEligible(device: Partial<Device> | null | undefined): 
   return Boolean(device.amt_supported || device.intel_amt_enabled || device.amt_provisioned);
 }
 
-export function isTemporaryOrNonServiceAgent(device: Partial<Device> | null | undefined): boolean {
+export function isTemporaryOrNonServiceAgent(device: DeviceWithQuickSupport | null | undefined): boolean {
   if (!device) return false;
-  if ((device as any).quicksupport_session) return true;
+  if (device.quicksupport_session) return true;
   const mode = device.agent_privilege_mode || device.agent_privilege_level;
   return mode === 'standard_user' || mode === 'elevated_admin';
 }

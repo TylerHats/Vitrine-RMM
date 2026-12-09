@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   X,
   Shield,
@@ -24,10 +24,26 @@ interface GuestAccessModalProps {
 export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onClose }) => {
   const [activeTab, setActiveTab] = useState<'list' | 'create'>('list');
   const [grants, setGrants] = useState<GuestAccessGrant[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; isError?: boolean } | null>(null);
   const [pendingRevokeId, setPendingRevokeId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   // Form state
   const [vendorName, setVendorName] = useState('');
@@ -52,22 +68,39 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
     portalUrl: string;
   } | null>(null);
 
-  const loadGrants = async () => {
+  const loadGrants = useCallback(async () => {
     setLoading(true);
     try {
       const data = await fetchGuestGrants();
       if (Array.isArray(data)) {
         setGrants(data);
+        setNowMs(Date.now());
       }
     } catch (err) {
       console.error('Failed to load guest grants:', err);
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    loadGrants();
+    let active = true;
+    fetchGuestGrants()
+      .then((data) => {
+        if (active && Array.isArray(data)) {
+          setGrants(data);
+          setNowMs(Date.now());
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to load guest grants:', err);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleDeviceToggle = (devId: string) => {
@@ -146,7 +179,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
   const handleRevoke = async (id: string) => {
     setNotice(null);
     try {
-      const res: any = await revokeGuestGrant(id);
+      const res = (await revokeGuestGrant(id)) as { success: boolean; error?: string };
       if (res?.success === false) {
         setNotice({ text: `Failed to revoke grant: ${res.error || 'Unknown error'}`, isError: true });
         return;
@@ -162,12 +195,20 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
   const copyToClipboard = (text: string, id: string) => {
     copyTextToClipboard(text);
     setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2500);
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 2500);
   };
 
   return (
-    <div className="modal-backdrop">
-      <div className="glass-modal" style={{ maxWidth: '850px', width: '95%' }}>
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        className="glass-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Vendor and Guest Session Access"
+        style={{ maxWidth: '850px', width: '95%' }}
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
@@ -181,7 +222,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                color: '#c084fc'
+                color: 'var(--secondary)'
               }}
             >
               <UserCheck size={20} />
@@ -193,7 +234,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
               </p>
             </div>
           </div>
-          <button className="btn-glass btn-icon" onClick={onClose} id="btn-close-guest-modal">
+          <button type="button" className="btn-glass btn-icon" onClick={onClose} id="btn-close-guest-modal" aria-label="Close guest access modal">
             <X size={18} />
           </button>
         </div>
@@ -210,7 +251,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
               fontWeight: 600
             }}
           >
-            Active Vendor Passes ({grants.filter(g => g.status === 'active' && new Date(g.expires_at).getTime() > Date.now()).length})
+            Active Vendor Passes ({grants.filter(g => g.status === 'active' && new Date(g.expires_at).getTime() > nowMs).length})
           </button>
           <button
             className={`btn-glass ${activeTab === 'create' ? 'btn-primary' : ''}`}
@@ -237,7 +278,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                 fontSize: '0.8rem',
                 background: notice.isError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
                 border: `1px solid ${notice.isError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
-                color: notice.isError ? '#f87171' : '#34d399',
+                color: notice.isError ? 'var(--accent-danger)' : 'var(--accent-success)',
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
@@ -278,7 +319,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                   {grants.map((grant) => {
-                    const isExpired = new Date(grant.expires_at).getTime() < Date.now();
+                    const isExpired = new Date(grant.expires_at).getTime() < nowMs;
                     const isRevoked = grant.status === 'revoked';
                     const isActive = !isExpired && !isRevoked;
                     const deviceIds = parseGrantDeviceIds(grant as GuestAccessGrant & { device_ids_json?: string });
@@ -358,7 +399,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                               style={{ fontSize: '0.8rem', padding: '0.35rem 0.65rem' }}
                               onClick={() => copyToClipboard(`${window.location.origin}/guest/${grant.id}`, `link-${grant.id}`)}
                             >
-                              {copiedId === `link-${grant.id}` ? <CheckCircle2 size={14} color="#34d399" /> : <Copy size={14} />}
+                              {copiedId === `link-${grant.id}` ? <CheckCircle2 size={14} style={{ color: 'var(--accent-success)' }} /> : <Copy size={14} />}
                               <span>{copiedId === `link-${grant.id}` ? 'Copied' : 'Copy Link'}</span>
                             </button>
                             <a
@@ -375,10 +416,10 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                         </div>
 
                         {/* Grant Details Bar */}
-                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.75rem', fontSize: '0.8rem', background: 'rgba(0, 0, 0, 0.2)', padding: '0.75rem', borderRadius: '6px' }}>
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.75rem', fontSize: '0.8rem', background: 'var(--surface-panel-muted)', border: '1px solid var(--glass-border)', padding: '0.75rem', borderRadius: '6px' }}>
                           <div>
                             <div style={{ color: 'var(--text-muted)' }}>Temporary Username</div>
-                            <div style={{ fontWeight: 600, fontFamily: 'monospace', color: '#818cf8' }}>{grant.temp_username}</div>
+                            <div style={{ fontWeight: 600, fontFamily: 'monospace', color: 'var(--primary)' }}>{grant.temp_username}</div>
                           </div>
                           <div>
                             <div style={{ color: 'var(--text-muted)' }}>Assigned Endpoints</div>
@@ -388,7 +429,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                           </div>
                           <div>
                             <div style={{ color: 'var(--text-muted)' }}>Expires At</div>
-                            <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.35rem', color: isActive ? '#f59e0b' : 'var(--text-muted)' }}>
+                            <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.35rem', color: isActive ? 'var(--accent-warning)' : 'var(--text-muted)' }}>
                               <Clock size={14} /> {new Date(grant.expires_at).toLocaleString()}
                             </div>
                           </div>
@@ -400,32 +441,32 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                             Allowed Tools:
                           </span>
                           {grant.can_remote_screen ? (
-                            <span style={{ background: 'rgba(59, 130, 246, 0.15)', color: '#60a5fa', padding: '0.15rem 0.5rem', borderRadius: '4px' }}>
+                            <span style={{ background: 'rgba(59, 130, 246, 0.15)', color: 'var(--primary)', padding: '0.15rem 0.5rem', borderRadius: '4px' }}>
                               Interactive Screen
                             </span>
                           ) : null}
                           {grant.can_ghost_session ? (
-                            <span style={{ background: 'rgba(168, 85, 247, 0.15)', color: '#c084fc', padding: '0.15rem 0.5rem', borderRadius: '4px' }}>
+                            <span style={{ background: 'rgba(168, 85, 247, 0.15)', color: 'var(--secondary)', padding: '0.15rem 0.5rem', borderRadius: '4px' }}>
                               Ghost Desktop
                             </span>
                           ) : null}
                           {grant.can_view_telemetry ? (
-                            <span style={{ background: 'rgba(16, 185, 129, 0.15)', color: '#34d399', padding: '0.15rem 0.5rem', borderRadius: '4px' }}>
+                            <span style={{ background: 'rgba(16, 185, 129, 0.15)', color: 'var(--accent-success)', padding: '0.15rem 0.5rem', borderRadius: '4px' }}>
                               Live Telemetry
                             </span>
                           ) : null}
                           {grant.can_view_hardware ? (
-                            <span style={{ background: 'rgba(234, 179, 8, 0.15)', color: '#facc15', padding: '0.15rem 0.5rem', borderRadius: '4px' }}>
+                            <span style={{ background: 'rgba(234, 179, 8, 0.15)', color: 'var(--accent-warning)', padding: '0.15rem 0.5rem', borderRadius: '4px' }}>
                               Hardware Specs
                             </span>
                           ) : null}
                           {grant.can_view_custom_fields ? (
-                            <span style={{ background: 'rgba(99, 102, 241, 0.15)', color: '#818cf8', padding: '0.15rem 0.5rem', borderRadius: '4px' }}>
+                            <span style={{ background: 'rgba(99, 102, 241, 0.15)', color: 'var(--secondary)', padding: '0.15rem 0.5rem', borderRadius: '4px' }}>
                               Custom Attributes
                             </span>
                           ) : null}
                           {grant.can_run_scripts ? (
-                            <span style={{ background: 'rgba(239, 68, 68, 0.15)', color: '#f87171', padding: '0.15rem 0.5rem', borderRadius: '4px' }}>
+                            <span style={{ background: 'rgba(239, 68, 68, 0.15)', color: 'var(--accent-danger)', padding: '0.15rem 0.5rem', borderRadius: '4px' }}>
                               Script Execution
                             </span>
                           ) : null}
@@ -555,7 +596,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                       checked={canRunScripts}
                       onChange={(e) => setCanRunScripts(e.target.checked)}
                     />
-                    <span style={{ color: canRunScripts ? '#f87171' : 'inherit' }}>
+                    <span style={{ color: canRunScripts ? 'var(--accent-danger)' : 'inherit' }}>
                       Diagnostic Script Execution (High Privilege)
                     </span>
                   </label>
@@ -585,7 +626,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                     border: '1px solid var(--glass-border)',
                     borderRadius: '8px',
                     padding: '0.5rem',
-                    background: 'rgba(0, 0, 0, 0.2)',
+                    background: 'var(--surface-panel-muted)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: '0.35rem'
@@ -643,9 +684,9 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                   gap: '0.75rem'
                 }}
               >
-                <CheckCircle2 size={24} color="#34d399" style={{ flexShrink: 0, marginTop: '2px' }} />
+                <CheckCircle2 size={24} style={{ color: 'var(--accent-success)', flexShrink: 0, marginTop: '2px' }} />
                 <div>
-                  <h4 style={{ margin: 0, fontSize: '1.05rem', color: '#34d399', fontWeight: 600 }}>
+                  <h4 style={{ margin: 0, fontSize: '1.05rem', color: 'var(--accent-success)', fontWeight: 600 }}>
                     Vendor Pass Successfully Generated!
                   </h4>
                   <p style={{ margin: '0.25rem 0 0', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
@@ -671,7 +712,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                     className="btn-glass"
                     onClick={() => copyToClipboard(createdResult.portalUrl, 'magic-link')}
                   >
-                    {copiedId === 'magic-link' ? <CheckCircle2 size={16} color="#34d399" /> : <Copy size={16} />}
+                    {copiedId === 'magic-link' ? <CheckCircle2 size={16} style={{ color: 'var(--accent-success)' }} /> : <Copy size={16} />}
                     <span>{copiedId === 'magic-link' ? 'Copied' : 'Copy'}</span>
                   </button>
                 </div>
@@ -679,16 +720,16 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
 
               {/* Temporary Credentials */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
-                <div style={{ background: 'rgba(0, 0, 0, 0.25)', padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
+                <div style={{ background: 'var(--surface-panel-muted)', padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Temporary Username</div>
-                  <div style={{ fontSize: '1rem', fontFamily: 'monospace', fontWeight: 600, color: '#818cf8', marginTop: '0.25rem' }}>
+                  <div style={{ fontSize: '1rem', fontFamily: 'monospace', fontWeight: 600, color: 'var(--primary)', marginTop: '0.25rem' }}>
                     {createdResult.tempUsername}
                   </div>
                 </div>
 
-                <div style={{ background: 'rgba(0, 0, 0, 0.25)', padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
+                <div style={{ background: 'var(--surface-panel-muted)', padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Temporary Password</div>
-                  <div style={{ fontSize: '1rem', fontFamily: 'monospace', fontWeight: 600, color: '#facc15', marginTop: '0.25rem' }}>
+                  <div style={{ fontSize: '1rem', fontFamily: 'monospace', fontWeight: 600, color: 'var(--accent-warning)', marginTop: '0.25rem' }}>
                     {createdResult.tempPassword}
                   </div>
                 </div>
@@ -702,7 +743,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                     copyToClipboard(text, 'full-creds');
                   }}
                 >
-                  {copiedId === 'full-creds' ? <CheckCircle2 size={16} color="#34d399" /> : <Copy size={16} />}
+                  {copiedId === 'full-creds' ? <CheckCircle2 size={16} style={{ color: 'var(--accent-success)' }} /> : <Copy size={16} />}
                   <span>{copiedId === 'full-creds' ? 'Copied Full Summary' : 'Copy All Details'}</span>
                 </button>
                 <button

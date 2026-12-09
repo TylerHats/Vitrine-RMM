@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Play, Zap, Clock, Ticket, Plus, Trash2, RefreshCw, X } from 'lucide-react';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import { SelfHealingMonitor, RemediationLog, ScriptItem, AuthUser } from '../types/index.js';
 import {
   fetchSelfHealing,
@@ -26,71 +27,145 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [statusIsError, setStatusIsError] = useState(false);
   const [evaluating, setEvaluating] = useState(false);
+  const [pendingDeleteMonitor, setPendingDeleteMonitor] = useState<SelfHealingMonitor | null>(null);
+  const [deletingMonitor, setDeletingMonitor] = useState(false);
+  const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (statusTimerRef.current !== null) clearTimeout(statusTimerRef.current);
+    };
+  }, []);
 
   // Create Monitor Modal
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newName, setNewName] = useState('');
   const [newConditionType, setNewConditionType] = useState('Service Stopped');
   const [newConditionValue, setNewConditionValue] = useState('Spooler (Print Spooler)');
-  const [newScriptId, setNewScriptId] = useState('scr-1');
+  const [newScriptId, setNewScriptId] = useState('');
   const [newCooldown, setNewCooldown] = useState(15);
 
-  const loadAll = useCallback(() => {
-    fetchSelfHealing().then(setMonitors).catch(() => {});
-    fetchRemediationLogs().then(setLogs).catch(() => {});
-    fetchScripts().then(setScripts).catch(() => {});
-    fetchPolicies()
-      .then((pols) => {
-        const globalPol = pols.find((p) => p.tier === 'global');
-        if (globalPol?.self_healing_max_hourly_runs != null) {
-          setMaxHourlyRuns(Number(globalPol.self_healing_max_hourly_runs) || 3);
-        }
-      })
-      .catch(() => {});
+  const effectiveScriptId = scripts.some((s) => s.id === newScriptId) ? newScriptId : scripts[0]?.id || '';
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [mList, lList, sList, pols] = await Promise.all([
+        fetchSelfHealing(),
+        fetchRemediationLogs(),
+        fetchScripts(),
+        fetchPolicies()
+      ]);
+      if (!mountedRef.current) return;
+      setMonitors(mList);
+      setLogs(lList);
+      setScripts(sList);
+      const globalPol = pols.find((p) => p.tier === 'global');
+      if (globalPol?.self_healing_max_hourly_runs != null) {
+        setMaxHourlyRuns(Number(globalPol.self_healing_max_hourly_runs) || 3);
+      }
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setStatusIsError(true);
+        setStatusMessage(
+          `Failed to load self-healing data: ${err instanceof Error ? err.message : 'Request failed'}`
+        );
+      }
+    }
   }, []);
 
   useEffect(() => {
-    loadAll();
+    const timer = setTimeout(() => {
+      void loadAll();
+    }, 0);
+    return () => clearTimeout(timer);
   }, [loadAll]);
+
+  const scheduleStatusClear = useCallback(() => {
+    if (statusTimerRef.current !== null) clearTimeout(statusTimerRef.current);
+    statusTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) {
+        setStatusMessage(null);
+        setStatusIsError(false);
+      }
+    }, 5000);
+  }, []);
 
   const handleEvaluateNow = async () => {
     setEvaluating(true);
+    setStatusIsError(false);
+    setStatusMessage(null);
     try {
       const res = await evaluateSelfHealingMonitors();
+      if (!mountedRef.current) return;
+      setStatusIsError(false);
       setStatusMessage(
         `Evaluated ${res.evaluatedMonitors} monitors across ${res.evaluatedDevices} devices: ${res.remediationsTriggered} remediations executed.`
       );
-      loadAll();
-      setTimeout(() => setStatusMessage(null), 5000);
+      await loadAll();
+      scheduleStatusClear();
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setStatusIsError(true);
+        setStatusMessage(
+          err instanceof Error ? err.message : 'Failed to evaluate self-healing monitors.'
+        );
+      }
     } finally {
-      setEvaluating(false);
+      if (mountedRef.current) setEvaluating(false);
     }
   };
 
   const handleCreateMonitor = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim()) return;
-    await createSelfHealingMonitor({
-      name: newName.trim(),
-      condition_type: newConditionType,
-      condition_value: newConditionValue.trim(),
-      remediation_script_id: newScriptId,
-      cooldown_min: newCooldown
-    });
-    loadAll();
-    setShowCreateModal(false);
-    setNewName('');
+    if (!newName.trim() || !effectiveScriptId) return;
+    setStatusIsError(false);
+    setStatusMessage(null);
+    try {
+      await createSelfHealingMonitor({
+        name: newName.trim(),
+        condition_type: newConditionType,
+        condition_value: newConditionValue.trim(),
+        remediation_script_id: effectiveScriptId,
+        cooldown_min: newCooldown
+      });
+      setStatusIsError(false);
+      setStatusMessage(`Watchdog monitor "${newName.trim()}" created.`);
+      await loadAll();
+      setShowCreateModal(false);
+      setNewName('');
+      scheduleStatusClear();
+    } catch (err: unknown) {
+      setStatusIsError(true);
+      setStatusMessage(
+        err instanceof Error ? err.message : 'Failed to create watchdog monitor.'
+      );
+    }
   };
 
   const handleToggleMonitor = async (m: SelfHealingMonitor) => {
-    await updateSelfHealingMonitor(m.id, { enabled: m.enabled ? 0 : 1 });
-    loadAll();
+    setStatusIsError(false);
+    setStatusMessage(null);
+    try {
+      await updateSelfHealingMonitor(m.id, { enabled: m.enabled ? 0 : 1 });
+      await loadAll();
+    } catch (err: unknown) {
+      setStatusIsError(true);
+      setStatusMessage(
+        err instanceof Error ? err.message : 'Failed to toggle watchdog monitor.'
+      );
+    }
   };
 
-  const handleDeleteMonitor = async (id: string) => {
-    if (!confirm('Delete this self-healing watchdog monitor?')) return;
+  const executeDeleteMonitor = async () => {
+    if (!pendingDeleteMonitor) return;
+    setDeletingMonitor(true);
+    setStatusIsError(false);
+    setStatusMessage(null);
     try {
-      const res: any = await deleteSelfHealingMonitor(id);
+      const res = (await deleteSelfHealingMonitor(pendingDeleteMonitor.id)) as { success?: boolean; error?: string };
       if (res?.success === false) {
         setStatusIsError(true);
         setStatusMessage(res.error || 'Failed to delete watchdog monitor.');
@@ -98,10 +173,14 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
       }
       setStatusIsError(false);
       setStatusMessage('Watchdog monitor deleted.');
-      loadAll();
-    } catch (err: any) {
+      await loadAll();
+      scheduleStatusClear();
+    } catch (err: unknown) {
       setStatusIsError(true);
-      setStatusMessage(err?.message || 'Failed to delete watchdog monitor.');
+      setStatusMessage(err instanceof Error ? err.message : 'Failed to delete watchdog monitor.');
+    } finally {
+      setDeletingMonitor(false);
+      setPendingDeleteMonitor(null);
     }
   };
 
@@ -138,7 +217,7 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
             padding: '0.75rem 1.25rem',
             background: statusIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
             borderColor: statusIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)',
-            color: statusIsError ? '#f87171' : '#34d399',
+            color: statusIsError ? 'var(--accent-danger)' : 'var(--accent-success)',
             fontSize: '0.85rem'
           }}
         >
@@ -157,7 +236,7 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
 
         <div className="glass-card">
           <div className="metric-title">RECORDED REMEDIATIONS</div>
-          <div className="metric-value" style={{ color: '#34d399' }}>{logs.length}</div>
+          <div className="metric-value" style={{ color: 'var(--accent-success)' }}>{logs.length}</div>
           <div className="metric-subtext">Issues resolved automatically</div>
         </div>
 
@@ -200,7 +279,7 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
             <span><strong>Maintenance Mode Suppression:</strong> Auto-remediations silently muted during scheduled maintenance.</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-            <Ticket size={15} color="#34d399" />
+            <Ticket size={15} color="var(--accent-success)" />
             <span><strong>Automated PSA Ticketing:</strong> Immediate dispatch with execution transcript upon circuit breaker trip.</span>
           </div>
         </div>
@@ -254,9 +333,9 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
                       <button
                         className="btn-glass btn-icon"
                         title="Delete Watchdog Monitor"
-                        onClick={() => handleDeleteMonitor(m.id)}
+                        onClick={() => setPendingDeleteMonitor(m)}
                       >
-                        <Trash2 size={14} color="#ef4444" />
+                        <Trash2 size={14} color="var(--accent-danger)" />
                       </button>
                     ) : (
                       <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>—</span>
@@ -371,9 +450,10 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
                   </label>
                   <select
                     className="glass-select"
-                    value={newScriptId}
+                    value={effectiveScriptId}
                     onChange={(e) => setNewScriptId(e.target.value)}
                   >
+                    {scripts.length === 0 && <option value="">No scripts available</option>}
                     {scripts.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name} ({s.language})
@@ -399,7 +479,7 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
                 <button type="button" className="btn-glass" onClick={() => setShowCreateModal(false)}>
                   Cancel
                 </button>
-                <button type="submit" className="btn-glass btn-primary">
+                <button type="submit" className="btn-glass btn-primary" disabled={!effectiveScriptId}>
                   Create Watchdog
                 </button>
               </div>
@@ -407,6 +487,19 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        isOpen={Boolean(pendingDeleteMonitor)}
+        onClose={() => {
+          if (!deletingMonitor) setPendingDeleteMonitor(null);
+        }}
+        onConfirm={executeDeleteMonitor}
+        title="Delete Self-Healing Watchdog Monitor"
+        description={`Delete watchdog monitor "${pendingDeleteMonitor?.name || ''}"? Automated remediation for this condition will stop immediately.`}
+        confirmLabel="Delete Monitor"
+        variant="danger"
+        loading={deletingMonitor}
+      />
     </div>
   );
 };

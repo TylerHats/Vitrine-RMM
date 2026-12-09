@@ -6,6 +6,8 @@
 using namespace vitrine;
 
 #define WM_TRAY_CALLBACK (WM_APP + 1)
+#define WM_TRAY_ICON_READY (WM_APP + 2)
+#define WM_TRAY_SHOW_BALLOON (WM_APP + 3)
 #define ID_TRAY_TIMER 1001
 #define ID_MENU_BASE 2000
 #define ID_CHAT_EDIT 3001
@@ -51,6 +53,27 @@ struct ActivePopupMenuItem {
   bool isSeparator = false;
 };
 
+struct TrayBalloonMsg {
+  std::string title;
+  std::string text;
+};
+
+struct TrayBgJob {
+  HANDLE hThread = nullptr;
+  WinHttpCancelCtx cancelCtx{};
+  HWND hMainWnd = nullptr;
+  std::wstring selfDir;
+  std::wstring outboxDir;
+  std::string brandName;
+  bool allowSelfSigned = false;
+  bool isChat = true;
+  std::string userMsg;
+  std::string noticeId;
+  std::string bannerType;
+  std::string action;
+  int snoozeMinutes = 0;
+};
+
 struct TrayState {
   HINSTANCE hInst = nullptr;
   HWND hMainWnd = nullptr;
@@ -58,6 +81,7 @@ struct TrayState {
   UINT wmTaskbarCreated = 0;
   HICON currentIcon = nullptr;
   FILETIME cfgMtime{};
+  DWORD cfgSize = 0;
   std::string brandName = "Vitrine RMM";
   std::string serviceName = "VitrineAgent";
   std::string themeMode = "system";
@@ -73,7 +97,14 @@ struct TrayState {
   bool allowSelfSigned = false;
   std::vector<TrayMenuEntry> menuItems;
   std::vector<ActivePopupMenuItem> activePopupItems;
+  std::vector<std::wstring> seenInboxFiles;
+  bool seenInboxLoaded = false;
+  std::string lastLegacyInboxHash;
   std::string loadedIconUrl;
+  std::string pendingIconUrl;
+  HANDLE hIconThread = nullptr;
+  WinHttpCancelCtx iconCancel{};
+  std::vector<TrayBgJob*> bgJobs;
   ULONG_PTR gdiplusToken = 0;
 };
 
@@ -85,18 +116,43 @@ static bool isQuickSupportUserModeDir(const std::wstring& selfDir) {
       _wcsnicmp(selfDir.c_str(), localApp.c_str(), localApp.size()) == 0;
 }
 
-static std::wstring getTrayDataDir(const std::wstring& selfDir) {
-  std::wstring dir;
+static std::wstring getTrayBaseDir(const std::wstring& selfDir) {
   if (isQuickSupportUserModeDir(selfDir)) {
-    dir = joinPath(selfDir, L"tray");
-  } else {
-    std::wstring progData = getEnvVar(L"ProgramData");
-    if (progData.empty()) progData = L"C:\\ProgramData";
-    std::string svcName = g_tray ? g_tray->serviceName : "VitrineAgent";
-    dir = joinPath(joinPath(progData, utf8ToWide(svcName)), L"tray");
+    return joinPath(selfDir, L"tray");
   }
-  ensureDirRecursive(dir);
-  return dir;
+  std::wstring progData = getEnvVar(L"ProgramData");
+  if (progData.empty()) progData = L"C:\\ProgramData";
+  std::string svcName = g_tray ? g_tray->serviceName : "VitrineAgent";
+  return joinPath(joinPath(progData, utf8ToWide(svcName)), L"tray");
+}
+
+static std::wstring getTrayInboxDir(const std::wstring& selfDir) {
+  std::wstring base = getTrayBaseDir(selfDir);
+  std::wstring inbox = joinPath(base, L"inbox");
+  if (isQuickSupportUserModeDir(selfDir)) {
+    ensureDirRecursive(inbox);
+  }
+  return inbox;
+}
+
+static std::wstring getTrayOutboxDir(const std::wstring& selfDir) {
+  std::wstring base = getTrayBaseDir(selfDir);
+  std::wstring outbox = joinPath(base, L"outbox");
+  if (isQuickSupportUserModeDir(selfDir)) {
+    ensureDirRecursive(outbox);
+  }
+  return outbox;
+}
+
+static std::wstring getUserTrayCacheDir() {
+  std::wstring localApp = getEnvVar(L"LOCALAPPDATA");
+  if (!localApp.empty()) {
+    std::string svcName = g_tray ? g_tray->serviceName : "VitrineAgent";
+    std::wstring dir = joinPath(localApp, L"VitrineTray-" + utf8ToWide(svcName));
+    ensureDirRecursive(dir);
+    return dir;
+  }
+  return L"";
 }
 
 static bool isCompanionServiceRunning(const std::string& svcName, bool& outServiceFound) {
@@ -128,7 +184,14 @@ static AgentStatusSnapshot queryAgentStatus(const std::wstring& selfDir) {
   }
 
   JsonVal stJson;
-  bool hasStatusFile = parseJson(readTextFile(joinPath(getTrayDataDir(selfDir), L"agent-status.json")), stJson);
+  std::wstring inboxDir = getTrayInboxDir(selfDir);
+  bool hasStatusFile = false;
+  {
+    std::string rawSt;
+    if (isSafeDirectoryNoReparse(inboxDir) && readTrayIpcFileBounded(joinPath(inboxDir, L"agent-status.json"), rawSt)) {
+      hasStatusFile = parseJson(rawSt, stJson);
+    }
+  }
   if (hasStatusFile) {
     snap.lastCheckinEpoch = stJson.getInt("lastCheckinEpoch", 0);
   }
@@ -185,11 +248,51 @@ static void copyUtf8ToClipboard(HWND owner, const std::string& text) {
       if (p) {
         std::memcpy(p, wText.c_str(), (wText.size() + 1) * sizeof(wchar_t));
         GlobalUnlock(hMem);
-        SetClipboardData(CF_UNICODETEXT, hMem);
+        if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+          GlobalFree(hMem);
+        }
+      } else {
+        GlobalFree(hMem);
       }
     }
     CloseClipboard();
   }
+}
+
+struct TrayIconDlTask {
+  HWND hWnd = nullptr;
+  std::wstring cachePath;
+  std::string fullUrl;
+  std::string iconUrl;
+  bool allowSelfSigned = false;
+  WinHttpCancelCtx* cancelCtx = nullptr;
+};
+
+struct TrayIconDlResult {
+  std::wstring cachePath;
+  std::string iconUrl;
+  bool ok = false;
+};
+
+static DWORD WINAPI trayIconDownloadThreadProc(LPVOID param) {
+  auto* task = reinterpret_cast<TrayIconDlTask*>(param);
+  if (!task) return 0;
+  std::string dlErr;
+  std::wstring tmpPath = task->cachePath + L".tmp";
+  bool ok = httpDownloadToFile(
+      task->fullUrl, tmpPath, task->allowSelfSigned, dlErr, 10000, {}, task->cancelCtx);
+  if (ok && (!task->cancelCtx || !task->cancelCtx->isCancelled())) {
+    ok = (MoveFileExW(tmpPath.c_str(), task->cachePath.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE);
+  } else {
+    DeleteFileW(tmpPath.c_str());
+    ok = false;
+  }
+  auto* res = new TrayIconDlResult{task->cachePath, task->iconUrl, ok};
+  if (!task->hWnd || !PostMessageW(task->hWnd, WM_TRAY_ICON_READY, ok ? 1 : 0, reinterpret_cast<LPARAM>(res))) {
+    delete res;
+  }
+  delete task;
+  return 0;
 }
 
 static HFONT createUiFont(int heightPx, int weight = FW_NORMAL) {
@@ -201,8 +304,17 @@ static HFONT createUiFont(int heightPx, int weight = FW_NORMAL) {
   return CreateFontIndirectW(&ncm.lfMessageFont);
 }
 
-static void refreshThemePalette(bool& outDark, WinThemePalette& outPal, HBRUSH& hBgBrush, HBRUSH* hAuxBrush = nullptr, bool auxIsSurface = false) {
+static void refreshThemePalette(bool& outDark, WinThemePalette& outPal, HBRUSH& hBgBrush, HBRUSH* hAuxBrush = nullptr, bool auxIsSurface = false, HBRUSH* hInputBrush = nullptr, const std::string& themeOverride = "") {
   std::string tm = g_tray ? g_tray->themeMode : "system";
+  std::string ov;
+  for (char ch : themeOverride) {
+    if (!std::isspace(static_cast<unsigned char>(ch))) {
+      ov.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+  }
+  if (ov == "dark" || ov == "light" || ov == "system") {
+    tm = ov;
+  }
   outDark = resolveUseDarkTheme(tm);
   outPal = getWinThemePalette(outDark);
   if (hBgBrush) DeleteObject(hBgBrush);
@@ -210,6 +322,10 @@ static void refreshThemePalette(bool& outDark, WinThemePalette& outPal, HBRUSH& 
   if (hAuxBrush) {
     if (*hAuxBrush) DeleteObject(*hAuxBrush);
     *hAuxBrush = CreateSolidBrush(auxIsSurface ? outPal.surface : outPal.inputBg);
+  }
+  if (hInputBrush) {
+    if (*hInputBrush) DeleteObject(*hInputBrush);
+    *hInputBrush = CreateSolidBrush(outPal.inputBg);
   }
 }
 
@@ -267,21 +383,47 @@ static void applyTrayConfig(bool forceAddIcon) {
     std::string iconUrl = cfg.getStr("IconUrl");
     std::string embIconUrl = cfg.getStr("EmbeddedIconUrl");
     std::string srvUrl = cfg.getStr("VitrineServerUrl");
-    if (!iconUrl.empty() && iconUrl != embIconUrl && !srvUrl.empty()) {
+    bool shouldDownloadIcon =
+        !iconUrl.empty() &&
+        !srvUrl.empty() &&
+        (iconUrl != embIconUrl || iconUrl.find("?v=") != std::string::npos);
+    if (shouldDownloadIcon) {
       if (iconUrl == g_tray->loadedIconUrl && g_tray->currentIcon) {
         nextIcon = g_tray->currentIcon;
       } else {
-        std::string fullUrl = iconUrl;
-        if (fullUrl.rfind("http://", 0) != 0 && fullUrl.rfind("https://", 0) != 0) {
-          while (!srvUrl.empty() && srvUrl.back() == '/') srvUrl.pop_back();
-          while (!fullUrl.empty() && fullUrl.front() == '/') fullUrl.erase(fullUrl.begin());
-          fullUrl = srvUrl + "/" + fullUrl;
-        }
-        std::wstring cachePath = joinPath(getTrayDataDir(selfDir), L"tray-icon.img");
-        std::string dlErr;
-        if (httpDownloadToFile(fullUrl, cachePath, g_tray->allowSelfSigned, dlErr, 10000)) {
+        std::wstring cacheDir = getUserTrayCacheDir();
+        std::wstring cachePath = !cacheDir.empty()
+            ? joinPath(cacheDir, L"tray-icon.img")
+            : joinPath(getTrayOutboxDir(selfDir), L"tray-icon.img");
+        if (fileExists(cachePath) && iconUrl == g_tray->loadedIconUrl) {
           nextIcon = loadCustomIconFromFile(cachePath, cxSm, cySm);
-          if (nextIcon) g_tray->loadedIconUrl = iconUrl;
+        }
+        if (iconUrl != g_tray->pendingIconUrl) {
+          std::string fullUrl = iconUrl;
+          if (fullUrl.rfind("http://", 0) != 0 && fullUrl.rfind("https://", 0) != 0) {
+            while (!srvUrl.empty() && srvUrl.back() == '/') srvUrl.pop_back();
+            while (!fullUrl.empty() && fullUrl.front() == '/') fullUrl.erase(fullUrl.begin());
+            fullUrl = srvUrl + "/" + fullUrl;
+          }
+          if (g_tray->hIconThread) {
+            if (WaitForSingleObject(g_tray->hIconThread, 0) == WAIT_OBJECT_0) {
+              CloseHandle(g_tray->hIconThread);
+              g_tray->hIconThread = nullptr;
+            }
+          }
+          if (!g_tray->hIconThread && g_tray->hMainWnd) {
+            g_tray->pendingIconUrl = iconUrl;
+            g_tray->iconCancel.reset();
+            auto* dlTask = new TrayIconDlTask{
+                g_tray->hMainWnd, cachePath, fullUrl, iconUrl, g_tray->allowSelfSigned, &g_tray->iconCancel};
+            HANDLE hThr = CreateThread(nullptr, 0, trayIconDownloadThreadProc, dlTask, 0, nullptr);
+            if (hThr) {
+              g_tray->hIconThread = hThr;
+            } else {
+              g_tray->pendingIconUrl.clear();
+              delete dlTask;
+            }
+          }
         }
       }
     } else if (!iconUrl.empty() && iconUrl == embIconUrl) {
@@ -329,37 +471,116 @@ static void showBalloon(const std::string& title, const std::string& text) {
   Shell_NotifyIconW(NIM_MODIFY, &b);
 }
 
-static void submitSupportChatMessage(const std::string& userMsg) {
-  if (!g_tray || trimAscii(userMsg).empty()) return;
-  std::wstring selfDir = getSelfDir();
+static void reapFinishedBgJobs() {
+  if (!g_tray) return;
+  for (size_t i = 0; i < g_tray->bgJobs.size();) {
+    TrayBgJob* job = g_tray->bgJobs[i];
+    if (job && job->hThread && WaitForSingleObject(job->hThread, 0) == WAIT_OBJECT_0) {
+      CloseHandle(job->hThread);
+      delete job;
+      g_tray->bgJobs.erase(g_tray->bgJobs.begin() + i);
+    } else {
+      ++i;
+    }
+  }
+}
+
+static void postBalloonFromWorker(HWND hMainWnd, const std::string& title, const std::string& text) {
+  if (!hMainWnd || !IsWindow(hMainWnd)) return;
+  auto* msg = new TrayBalloonMsg{title, text};
+  if (!PostMessageW(hMainWnd, WM_TRAY_SHOW_BALLOON, 0, reinterpret_cast<LPARAM>(msg))) {
+    delete msg;
+  }
+}
+
+static DWORD WINAPI bgHttpJobThreadProc(LPVOID param) {
+  auto* job = reinterpret_cast<TrayBgJob*>(param);
+  if (!job) return 0;
+
+  if (job->isChat) {
+    std::string userName = wideToUtf8(getEnvVar(L"USERNAME"));
+    if (userName.empty()) userName = "Desktop User";
+    JsonVal id;
+    if (parseJson(readTextFile(joinPath(job->selfDir, L"agent-identity.json")), id)) {
+      std::string tok = id.getStr("agentToken");
+      if (tok.empty()) tok = id.getStr("agentAuthToken");
+      std::string srv = id.getStr("vitrineServerUrl");
+      std::string devId = id.getStr("deviceId");
+      if (!tok.empty() && !srv.empty() && !devId.empty()) {
+        while (!srv.empty() && srv.back() == '/') srv.pop_back();
+        std::string body = "{\"deviceId\":\"" + jsonEscape(devId) + "\",\"sender\":\"" + jsonEscape(userName) +
+            "\",\"message\":\"" + jsonEscape(job->userMsg) + "\"}";
+        HttpResponse r = httpRequest(srv + "/api/agent/chat", "POST", body,
+            {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", tok}},
+            job->allowSelfSigned, 10000, &job->cancelCtx);
+        if (r.statusCode >= 200 && r.statusCode < 300) {
+          postBalloonFromWorker(job->hMainWnd, job->brandName, "Your message has been sent to IT Support.");
+          return 0;
+        }
+      }
+    }
+    if (!job->cancelCtx.isCancelled() && isSafeDirectoryNoReparse(job->outboxDir)) {
+      std::wstring outPath = joinPath(job->outboxDir, L"tray-outbox.json");
+      std::string body = "{\"sender\":\"" + jsonEscape(userName) + "\",\"message\":\"" + jsonEscape(job->userMsg) + "\"}";
+      writeTextFileAtomic(outPath, body);
+      postBalloonFromWorker(job->hMainWnd, job->brandName, "Your message has been queued for IT Support.");
+    }
+    return 0;
+  }
+
   std::string userName = wideToUtf8(getEnvVar(L"USERNAME"));
   if (userName.empty()) userName = "Desktop User";
+  std::string body = "{\"noticeId\":\"" + jsonEscape(job->noticeId) + "\",\"bannerType\":\"" + jsonEscape(job->bannerType) +
+      "\",\"action\":\"" + jsonEscape(job->action) + "\",\"snoozeMinutes\":" + fmtInt(job->snoozeMinutes) +
+      ",\"acknowledgedBy\":\"" + jsonEscape(userName) + "\"}";
 
   JsonVal id;
-  if (parseJson(readTextFile(joinPath(selfDir, L"agent-identity.json")), id)) {
+  if (parseJson(readTextFile(joinPath(job->selfDir, L"agent-identity.json")), id)) {
     std::string tok = id.getStr("agentToken");
     if (tok.empty()) tok = id.getStr("agentAuthToken");
     std::string srv = id.getStr("vitrineServerUrl");
-    std::string devId = id.getStr("deviceId");
-    if (!tok.empty() && !srv.empty() && !devId.empty()) {
-      while (!srv.empty() && srv.back() == '/') srv.pop_back();
-      std::string body = "{\"deviceId\":\"" + jsonEscape(devId) + "\",\"sender\":\"" + jsonEscape(userName) + "\",\"message\":\"" + jsonEscape(userMsg) + "\"}";
-      HttpResponse r = httpRequest(srv + "/api/agent/chat", "POST", body,
-          {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", tok}}, g_tray->allowSelfSigned, 10000);
-      if (r.statusCode >= 200 && r.statusCode < 300) {
-        showBalloon(g_tray->brandName, "Your message has been sent to IT Support.");
-        return;
-      }
+    while (!srv.empty() && srv.back() == '/') srv.pop_back();
+    if (!tok.empty() && !srv.empty()) {
+      HttpResponse r = httpRequest(srv + "/api/agent/banner-ack", "POST", body,
+          {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", tok}},
+          job->allowSelfSigned, 8000, &job->cancelCtx);
+      if (r.statusCode >= 200 && r.statusCode < 300) return 0;
     }
   }
+  if (!job->cancelCtx.isCancelled() && isSafeDirectoryNoReparse(job->outboxDir)) {
+    std::wstring outPath = joinPath(job->outboxDir, L"banner-ack-outbox.json");
+    writeTextFileAtomic(outPath, body);
+  }
+  return 0;
+}
 
-  std::wstring trayDir = getTrayDataDir(selfDir);
-  std::wstring tmpPath = joinPath(trayDir, L"tray-outbox.json.tmp");
-  std::wstring outPath = joinPath(trayDir, L"tray-outbox.json");
-  std::string body = "{\"sender\":\"" + jsonEscape(userName) + "\",\"message\":\"" + jsonEscape(userMsg) + "\"}";
-  writeTextFile(tmpPath, body);
-  MoveFileExW(tmpPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING);
-  showBalloon(g_tray->brandName, "Your message has been queued for IT Support.");
+static void submitSupportChatMessage(const std::string& userMsg) {
+  if (!g_tray || trimAscii(userMsg).empty()) return;
+  reapFinishedBgJobs();
+  std::wstring selfDir = getSelfDir();
+  std::wstring outboxDir = getTrayOutboxDir(selfDir);
+  auto* job = new TrayBgJob();
+  job->hMainWnd = g_tray->hMainWnd;
+  job->selfDir = selfDir;
+  job->outboxDir = outboxDir;
+  job->brandName = g_tray->brandName;
+  job->allowSelfSigned = g_tray->allowSelfSigned;
+  job->isChat = true;
+  job->userMsg = userMsg;
+  HANDLE hThr = CreateThread(nullptr, 0, bgHttpJobThreadProc, job, 0, nullptr);
+  if (hThr) {
+    job->hThread = hThr;
+    g_tray->bgJobs.push_back(job);
+  } else {
+    delete job;
+    if (isSafeDirectoryNoReparse(outboxDir)) {
+      std::string userName = wideToUtf8(getEnvVar(L"USERNAME"));
+      if (userName.empty()) userName = "Desktop User";
+      std::string body = "{\"sender\":\"" + jsonEscape(userName) + "\",\"message\":\"" + jsonEscape(userMsg) + "\"}";
+      writeTextFileAtomic(joinPath(outboxDir, L"tray-outbox.json"), body);
+      showBalloon(g_tray->brandName, "Your message has been queued for IT Support.");
+    }
+  }
 }
 
 // ============================================================================
@@ -448,7 +669,9 @@ static LRESULT CALLBACK chatDlgProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETTINGCHANGE: {
       if (st && isThemeSettingChange(lp)) {
         refreshThemePalette(st->isDark, st->pal, st->hBgBrush, &st->hEditBrush);
+        applyDarkMenuBarAndContextSupport(st->isDark);
         applyWindowTitleBarTheme(hWnd, st->isDark);
+        if (st->hEdit) applyControlTheme(st->hEdit, st->isDark ? L"DarkMode_Explorer" : L"Explorer");
         InvalidateRect(hWnd, nullptr, TRUE);
         if (st->hLbl) InvalidateRect(st->hLbl, nullptr, TRUE);
         if (st->hEdit) InvalidateRect(st->hEdit, nullptr, TRUE);
@@ -469,7 +692,7 @@ static LRESULT CALLBACK chatDlgProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         st->done = true;
         DestroyWindow(hWnd);
-      } else if (cmdId == ID_CHAT_CANCEL && st) {
+      } else if ((cmdId == ID_CHAT_CANCEL || cmdId == IDCANCEL) && st) {
         st->done = true;
         DestroyWindow(hWnd);
       }
@@ -500,6 +723,7 @@ static void openSupportChatModal() {
 
   ChatDialogState state;
   refreshThemePalette(state.isDark, state.pal, state.hBgBrush, &state.hEditBrush);
+  applyDarkMenuBarAndContextSupport(state.isDark);
   std::wstring title = utf8ToWide(g_tray->brandName + " - Message IT Support");
   HWND hDlg = CreateWindowExW(
       WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
@@ -524,6 +748,7 @@ static void openSupportChatModal() {
   state.hEdit = CreateWindowExW(0, L"EDIT", L"",
       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
       18, 42, 396, 92, hDlg, reinterpret_cast<HMENU>(ID_CHAT_EDIT), g_tray->hInst, nullptr);
+  applyControlTheme(state.hEdit, state.isDark ? L"DarkMode_Explorer" : L"Explorer");
   state.hCancel = CreateWindowW(L"BUTTON", L"Cancel",
       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
       154, 148, 88, 30, hDlg, reinterpret_cast<HMENU>(ID_CHAT_CANCEL), g_tray->hInst, nullptr);
@@ -546,8 +771,10 @@ static void openSupportChatModal() {
 
   MSG m{};
   while (!state.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
-    TranslateMessage(&m);
-    DispatchMessageW(&m);
+    if (!IsDialogMessageW(hDlg, &m)) {
+      TranslateMessage(&m);
+      DispatchMessageW(&m);
+    }
   }
   if (state.hFont) DeleteObject(state.hFont);
   if (state.hBgBrush) DeleteObject(state.hBgBrush);
@@ -805,7 +1032,9 @@ static void openThemedInfoModal(
 
   if (isRebootPrompt) {
     if (state.restartTriggered) {
-      runProcessCapture(L"shutdown.exe /r /t 5 /c \"Restart approved via IT Support prompt\"", false);
+      std::wstring sdExe = getSystemBinaryPath(L"shutdown.exe");
+      if (sdExe.empty()) sdExe = L"shutdown.exe";
+      runProcessCapture(L"\"" + sdExe + L"\" /r /t 5 /c \"Restart approved via IT Support prompt\"", false);
     } else {
       showBalloon(g_tray->brandName, "Restart snoozed. Save your work before your IT reboot window closes.");
     }
@@ -857,31 +1086,35 @@ static void reportBannerAckToServer(
     const std::string& action,
     int snoozeMinutes) {
   if (!g_tray) return;
+  reapFinishedBgJobs();
   std::wstring selfDir = getSelfDir();
-  std::string userName = wideToUtf8(getEnvVar(L"USERNAME"));
-  if (userName.empty()) userName = "Desktop User";
-  std::string body = "{\"noticeId\":\"" + jsonEscape(noticeId) + "\",\"bannerType\":\"" + jsonEscape(bannerType) +
-      "\",\"action\":\"" + jsonEscape(action) + "\",\"snoozeMinutes\":" + fmtInt(snoozeMinutes) +
-      ",\"acknowledgedBy\":\"" + jsonEscape(userName) + "\"}";
-
-  JsonVal id;
-  if (parseJson(readTextFile(joinPath(selfDir, L"agent-identity.json")), id)) {
-    std::string tok = id.getStr("agentToken");
-    if (tok.empty()) tok = id.getStr("agentAuthToken");
-    std::string srv = id.getStr("vitrineServerUrl");
-    while (!srv.empty() && srv.back() == '/') srv.pop_back();
-    if (!tok.empty() && !srv.empty()) {
-      HttpResponse r = httpRequest(srv + "/api/agent/banner-ack", "POST", body,
-          {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", tok}}, g_tray->allowSelfSigned, 8000);
-      if (r.statusCode >= 200 && r.statusCode < 300) return;
+  std::wstring outboxDir = getTrayOutboxDir(selfDir);
+  auto* job = new TrayBgJob();
+  job->hMainWnd = g_tray->hMainWnd;
+  job->selfDir = selfDir;
+  job->outboxDir = outboxDir;
+  job->brandName = g_tray->brandName;
+  job->allowSelfSigned = g_tray->allowSelfSigned;
+  job->isChat = false;
+  job->noticeId = noticeId;
+  job->bannerType = bannerType;
+  job->action = action;
+  job->snoozeMinutes = snoozeMinutes;
+  HANDLE hThr = CreateThread(nullptr, 0, bgHttpJobThreadProc, job, 0, nullptr);
+  if (hThr) {
+    job->hThread = hThr;
+    g_tray->bgJobs.push_back(job);
+  } else {
+    delete job;
+    if (isSafeDirectoryNoReparse(outboxDir)) {
+      std::string userName = wideToUtf8(getEnvVar(L"USERNAME"));
+      if (userName.empty()) userName = "Desktop User";
+      std::string body = "{\"noticeId\":\"" + jsonEscape(noticeId) + "\",\"bannerType\":\"" + jsonEscape(bannerType) +
+          "\",\"action\":\"" + jsonEscape(action) + "\",\"snoozeMinutes\":" + fmtInt(snoozeMinutes) +
+          ",\"acknowledgedBy\":\"" + jsonEscape(userName) + "\"}";
+      writeTextFileAtomic(joinPath(outboxDir, L"banner-ack-outbox.json"), body);
     }
   }
-
-  std::wstring trayDir = getTrayDataDir(selfDir);
-  std::wstring tmpPath = joinPath(trayDir, L"banner-ack-outbox.json.tmp");
-  std::wstring outPath = joinPath(trayDir, L"banner-ack-outbox.json");
-  writeTextFile(tmpPath, body);
-  MoveFileExW(tmpPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING);
 }
 
 struct InteractiveBannerState {
@@ -900,11 +1133,16 @@ struct InteractiveBannerState {
   HFONT hSubFont = nullptr;
   HBRUSH hBgBrush = nullptr;
   HBRUSH hSurfaceBrush = nullptr;
+  HBRUSH hInputBrush = nullptr;
   WinThemePalette pal{};
+  std::string themeModeOverride;
+  std::string accentColorStr;
   COLORREF accentRgb = RGB(56, 189, 248);
   bool isDark = false;
   bool isReboot = false;
+  bool allowDismiss = true;
   bool done = false;
+  int footerHeight = 88;
   int remainingSec = 0;
   std::string openUrl;
   std::string chosenAction = "dismiss";
@@ -912,12 +1150,83 @@ struct InteractiveBannerState {
   std::vector<int> snoozeOptions;
 };
 
-static COLORREF parseHexRgb(const std::string& hex, COLORREF fallbackRgb) {
-  if (hex.size() != 7 || hex[0] != '#') return fallbackRgb;
+static bool parseHexRgbStrict(const std::string& hex, COLORREF& outRgb) {
+  if (hex.size() != 7 || hex[0] != '#') return false;
   char* endp = nullptr;
   unsigned long val = strtoul(hex.c_str() + 1, &endp, 16);
-  if (!endp || *endp != '\0') return fallbackRgb;
-  return RGB((val >> 16) & 0xff, (val >> 8) & 0xff, val & 0xff);
+  if (!endp || *endp != '\0') return false;
+  outRgb = RGB((val >> 16) & 0xff, (val >> 8) & 0xff, val & 0xff);
+  return true;
+}
+
+static double fastSqrtApprox(double x) {
+  if (x <= 0.0) return 0.0;
+  double g = (x > 1.0) ? x : 1.0;
+  for (int i = 0; i < 8; ++i) {
+    g = 0.5 * (g + x / g);
+  }
+  return g;
+}
+
+static double relativeLuminanceRgb(COLORREF c) {
+  auto chan = [](double u) {
+    u /= 255.0;
+    if (u <= 0.03928) return u / 12.92;
+    double t = (u + 0.055) / 1.055;
+    double sq = t * t;
+    double s1 = fastSqrtApprox(t);
+    double s2 = fastSqrtApprox(s1);
+    return 0.6 * (sq * s1) + 0.4 * (sq * s2);
+  };
+  return 0.2126 * chan(GetRValue(c)) + 0.7152 * chan(GetGValue(c)) + 0.0722 * chan(GetBValue(c));
+}
+
+static double contrastRatioRgb(COLORREF a, COLORREF b) {
+  double la = relativeLuminanceRgb(a);
+  double lb = relativeLuminanceRgb(b);
+  double hi = std::max(la, lb);
+  double lo = std::min(la, lb);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+static COLORREF resolveContrastSafeAccent(const std::string& hexOverride, bool isReboot, bool isDark, const WinThemePalette& pal) {
+  COLORREF parsed = 0;
+  if (parseHexRgbStrict(hexOverride, parsed)) {
+    if (contrastRatioRgb(parsed, pal.bg) >= 4.2) {
+      return parsed;
+    }
+    int r = GetRValue(parsed);
+    int g = GetGValue(parsed);
+    int b = GetBValue(parsed);
+    for (int step = 0; step < 12; ++step) {
+      if (!isDark) {
+        r = (r * 80) / 100;
+        g = (g * 80) / 100;
+        b = (b * 80) / 100;
+      } else {
+        r = r + ((255 - r) * 20) / 100;
+        g = g + ((255 - g) * 20) / 100;
+        b = b + ((255 - b) * 20) / 100;
+      }
+      COLORREF cand = RGB(std::max(0, std::min(255, r)), std::max(0, std::min(255, g)), std::max(0, std::min(255, b)));
+      if (contrastRatioRgb(cand, pal.bg) >= 4.2) return cand;
+    }
+    return isDark ? RGB(56, 189, 248) : RGB(2, 132, 199);
+  }
+  if (isReboot) {
+    return isDark ? RGB(248, 113, 113) : RGB(220, 38, 38);
+  }
+  return isDark ? RGB(56, 189, 248) : RGB(2, 132, 199);
+}
+
+static void applyComboBoxDarkTheme(HWND hCombo, bool isDark) {
+  if (!hCombo || !IsWindow(hCombo)) return;
+  applyControlTheme(hCombo, isDark ? L"DarkMode_CFD" : L"Explorer");
+  COMBOBOXINFO cbi{};
+  cbi.cbSize = sizeof(cbi);
+  if (GetComboBoxInfo(hCombo, &cbi) && cbi.hwndList && IsWindow(cbi.hwndList)) {
+    applyControlTheme(cbi.hwndList, isDark ? L"DarkMode_Explorer" : L"Explorer");
+  }
 }
 
 static LRESULT CALLBACK interactiveBannerProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -947,7 +1256,7 @@ static LRESULT CALLBACK interactiveBannerProc(HWND hWnd, UINT msg, WPARAM wp, LP
         HBRUSH aBr = CreateSolidBrush(st->accentRgb);
         FillRect(hdc, &accentBar, aBr);
         DeleteObject(aBr);
-        RECT card{16, 62, rc.right - 16, rc.bottom - 88};
+        RECT card{16, 62, rc.right - 16, rc.bottom - st->footerHeight};
         HBRUSH sBr = CreateSolidBrush(st->pal.surface);
         HPEN pen = CreatePen(PS_SOLID, 1, st->pal.border);
         HGDIOBJ oldBr = SelectObject(hdc, sBr);
@@ -966,6 +1275,12 @@ static LRESULT CALLBACK interactiveBannerProc(HWND hWnd, UINT msg, WPARAM wp, LP
       if (st) {
         HDC hdc = reinterpret_cast<HDC>(wp);
         HWND ctl = reinterpret_cast<HWND>(lp);
+        if (ctl == st->hCombo && st->hInputBrush) {
+          SetBkMode(hdc, OPAQUE);
+          SetBkColor(hdc, st->pal.inputBg);
+          SetTextColor(hdc, st->pal.text);
+          return reinterpret_cast<LRESULT>(st->hInputBrush);
+        }
         if (ctl == st->hBody && st->hSurfaceBrush) {
           SetBkMode(hdc, OPAQUE);
           SetBkColor(hdc, st->pal.surface);
@@ -979,6 +1294,25 @@ static LRESULT CALLBACK interactiveBannerProc(HWND hWnd, UINT msg, WPARAM wp, LP
       }
       break;
     }
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLOREDIT: {
+      if (st) {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        SetBkMode(hdc, OPAQUE);
+        SetBkColor(hdc, st->pal.inputBg);
+        SetTextColor(hdc, st->pal.text);
+        return reinterpret_cast<LRESULT>(st->hInputBrush ? st->hInputBrush : st->hSurfaceBrush);
+      }
+      break;
+    }
+    case WM_MEASUREITEM: {
+      auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
+      if (mis && mis->CtlType == ODT_COMBOBOX) {
+        mis->itemHeight = 22;
+        return TRUE;
+      }
+      break;
+    }
     case WM_DRAWITEM: {
       if (st) {
         auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
@@ -988,8 +1322,51 @@ static LRESULT CALLBACK interactiveBannerProc(HWND hWnd, UINT msg, WPARAM wp, LP
           drawThemedButton(dis, st->pal, primary, danger);
           return TRUE;
         }
+        if (dis && dis->CtlType == ODT_COMBOBOX) {
+          HDC hdc = dis->hDC;
+          RECT rc = dis->rcItem;
+          bool isComboBoxFace = (dis->itemState & ODS_COMBOBOXEDIT) != 0;
+          bool selected = ((dis->itemState & ODS_SELECTED) != 0) && !isComboBoxFace;
+          bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+          HBRUSH br = CreateSolidBrush(selected ? st->pal.menuHover : st->pal.inputBg);
+          FillRect(hdc, &rc, br);
+          DeleteObject(br);
+          if (dis->itemID != static_cast<UINT>(-1)) {
+            LRESULT len = SendMessageW(dis->hwndItem, CB_GETLBTEXTLEN, dis->itemID, 0);
+            if (len > 0 && len < 256) {
+              std::wstring txt(static_cast<size_t>(len) + 1, L'\0');
+              SendMessageW(dis->hwndItem, CB_GETLBTEXT, dis->itemID, reinterpret_cast<LPARAM>(&txt[0]));
+              txt.resize(static_cast<size_t>(len));
+              SetBkMode(hdc, TRANSPARENT);
+              SetTextColor(hdc, disabled ? st->pal.muted : st->pal.text);
+              RECT tr = rc;
+              tr.left += 6;
+              tr.right -= 4;
+              DrawTextW(hdc, txt.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+          }
+          if ((dis->itemState & ODS_FOCUS) && !(dis->itemState & ODS_NOFOCUSRECT)) {
+            DrawFocusRect(hdc, &rc);
+          }
+          return TRUE;
+        }
       }
       break;
+    }
+    case WM_SETTINGCHANGE: {
+      if (st && isThemeSettingChange(lp)) {
+        refreshThemePalette(st->isDark, st->pal, st->hBgBrush, &st->hSurfaceBrush, true, &st->hInputBrush, st->themeModeOverride);
+        st->accentRgb = resolveContrastSafeAccent(st->accentColorStr, st->isReboot, st->isDark, st->pal);
+        applyDarkMenuBarAndContextSupport(st->isDark);
+        applyWindowTitleBarTheme(hWnd, st->isDark);
+        applyComboBoxDarkTheme(st->hCombo, st->isDark);
+        InvalidateRect(hWnd, nullptr, TRUE);
+        HWND ctls[] = {st->hHeader, st->hHeading, st->hBody, st->hCountdown, st->hOpenUrl, st->hCombo, st->hSnoozeBtn, st->hRebootNow, st->hAck, st->hDismiss};
+        for (HWND c : ctls) {
+          if (c && IsWindow(c)) InvalidateRect(c, nullptr, TRUE);
+        }
+      }
+      return 0;
     }
     case WM_TIMER: {
       if (st && wp == ID_BANNER_TIMER && st->remainingSec > 0) {
@@ -1021,7 +1398,7 @@ static LRESULT CALLBACK interactiveBannerProc(HWND hWnd, UINT msg, WPARAM wp, LP
         st->chosenAction = "acknowledge";
         st->done = true;
         DestroyWindow(hWnd);
-      } else if (cmdId == ID_BANNER_DISMISS) {
+      } else if (cmdId == ID_BANNER_DISMISS || (cmdId == IDCANCEL && st->allowDismiss)) {
         st->chosenAction = "dismiss";
         st->done = true;
         DestroyWindow(hWnd);
@@ -1044,6 +1421,7 @@ static LRESULT CALLBACK interactiveBannerProc(HWND hWnd, UINT msg, WPARAM wp, LP
     }
     case WM_CLOSE:
       if (st) {
+        if (!st->allowDismiss && st->isReboot) return 0;
         st->chosenAction = "dismiss";
         st->done = true;
       }
@@ -1078,10 +1456,12 @@ static void openInteractiveBannerModal(const JsonVal& p, const std::string& ttyp
   if (bodyRaw.empty()) bodyRaw = p.getStr("body", "Important IT support notification.");
   std::string openUrlLabel = p.getStr("openUrlLabel", "Open Details");
   std::string openUrlTarget = p.getStr("openUrlTarget");
+  bool hasOpenUrl = (!openUrlTarget.empty() && (openUrlTarget.rfind("http://", 0) == 0 || openUrlTarget.rfind("https://", 0) == 0));
   bool allowAck = p.getBool("allowAcknowledge", true);
   bool allowDismiss = p.getBool("allowDismiss", true);
   bool allowSnooze = p.getBool("allowSnooze", true);
   bool allowRebootNow = p.getBool("allowRebootNow", true);
+  bool hasRebootNow = (isReboot && allowRebootNow);
   int countdownSec = static_cast<int>(p.getInt("countdownSec", isReboot ? 300 : 0));
 
   std::vector<int> snoozeMins;
@@ -1106,17 +1486,42 @@ static void openInteractiveBannerModal(const JsonVal& p, const std::string& ttyp
       winBody.push_back(bodyRaw[i]);
     }
   }
+
+  const int openUrlW = 112;
+  const int comboW = 94;
+  const int snoozeBtnW = 78;
+  const int rebootW = 108;
+  const int ackW = 104;
+  const int dismissW = 80;
+
+  int visibleGroups = (hasOpenUrl ? 1 : 0) + (allowSnooze ? 1 : 0) + (hasRebootNow ? 1 : 0) + (allowAck ? 1 : 0) + (allowDismiss ? 1 : 0);
+  int leftW = (hasOpenUrl ? openUrlW : 0) + (hasOpenUrl && allowSnooze ? 8 : 0) + (allowSnooze ? (comboW + 6 + snoozeBtnW) : 0);
+  int rightW = 0;
+  int rightCnt = 0;
+  if (hasRebootNow) { rightW += rebootW; rightCnt++; }
+  if (allowAck) { rightW += ackW; rightCnt++; }
+  if (allowDismiss) { rightW += dismissW; rightCnt++; }
+  if (rightCnt > 1) rightW += (rightCnt - 1) * 8;
+
+  int winW = 560;
+  bool useTwoRows = (visibleGroups > 3) || (leftW > 0 && rightW > 0 && (leftW + rightW + 16 > winW - 48));
+
   int bodyH = std::max(88, std::min(220, lines * 20 + 24));
-  int winW = 520;
-  int winH = bodyH + 205;
+  int footerH = useTwoRows ? (countdownSec > 0 ? 124 : 96) : 88;
+  int winH = bodyH + (useTwoRows ? (countdownSec > 0 ? 242 : 214) : 205);
 
   InteractiveBannerState state;
   state.isReboot = isReboot;
+  state.allowDismiss = allowDismiss;
   state.remainingSec = countdownSec;
   state.openUrl = openUrlTarget;
   state.snoozeOptions = snoozeMins;
-  state.accentRgb = parseHexRgb(p.getStr("accentColor"), isReboot ? RGB(239, 68, 68) : RGB(56, 189, 248));
-  refreshThemePalette(state.isDark, state.pal, state.hBgBrush, &state.hSurfaceBrush, true);
+  state.footerHeight = footerH;
+  state.themeModeOverride = p.getStr("themeMode");
+  state.accentColorStr = p.getStr("accentColor");
+  refreshThemePalette(state.isDark, state.pal, state.hBgBrush, &state.hSurfaceBrush, true, &state.hInputBrush, state.themeModeOverride);
+  state.accentRgb = resolveContrastSafeAccent(state.accentColorStr, isReboot, state.isDark, state.pal);
+  applyDarkMenuBarAndContextSupport(state.isDark);
 
   std::string cap = g_tray->brandName + " - " + hdrLabel;
   HWND hDlg = CreateWindowExW(
@@ -1129,6 +1534,7 @@ static void openInteractiveBannerModal(const JsonVal& p, const std::string& ttyp
   if (!hDlg) {
     if (state.hBgBrush) DeleteObject(state.hBgBrush);
     if (state.hSurfaceBrush) DeleteObject(state.hSurfaceBrush);
+    if (state.hInputBrush) DeleteObject(state.hInputBrush);
     g_tray->modalOpen = false;
     return;
   }
@@ -1147,52 +1553,55 @@ static void openInteractiveBannerModal(const JsonVal& p, const std::string& ttyp
   state.hHeading = CreateWindowW(L"STATIC", utf8ToWide(heading).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
       16, 32, cw - 32, 24, hDlg, nullptr, g_tray->hInst, nullptr);
   state.hBody = CreateWindowW(L"STATIC", utf8ToWide(winBody).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
-      28, 72, cw - 56, ch - 172, hDlg, reinterpret_cast<HMENU>(ID_INFO_BODY), g_tray->hInst, nullptr);
+      28, 72, cw - 56, std::max(40, ch - 82 - state.footerHeight), hDlg, reinterpret_cast<HMENU>(ID_INFO_BODY), g_tray->hInst, nullptr);
 
   if (countdownSec > 0) {
     std::string initTimer = "Scheduled countdown: " + fmtInt(countdownSec / 60) + "m " + fmtInt(countdownSec % 60) + "s";
+    int countdownY = useTwoRows ? (ch - 114) : (ch - 80);
     state.hCountdown = CreateWindowW(L"STATIC", utf8ToWide(initTimer).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
-        16, ch - 80, 220, 18, hDlg, nullptr, g_tray->hInst, nullptr);
+        16, countdownY, cw - 32, 18, hDlg, nullptr, g_tray->hInst, nullptr);
     SetTimer(hDlg, ID_BANNER_TIMER, 1000, nullptr);
   }
 
   int bx = 16;
-  int rowY = ch - 46;
-  if (!openUrlTarget.empty() && (openUrlTarget.rfind("http://", 0) == 0 || openUrlTarget.rfind("https://", 0) == 0)) {
+  int leftRowY = useTwoRows ? (ch - 86) : (ch - 46);
+  int rightRowY = ch - 46;
+  if (hasOpenUrl) {
     state.hOpenUrl = CreateWindowW(L"BUTTON", utf8ToWide(openUrlLabel).c_str(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, bx, rowY, 102, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_OPEN_URL), g_tray->hInst, nullptr);
-    bx += 108;
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, bx, leftRowY, openUrlW, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_OPEN_URL), g_tray->hInst, nullptr);
+    bx += openUrlW + 8;
   }
   if (allowSnooze) {
-    state.hCombo = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        bx, rowY + 3, 90, 140, hDlg, reinterpret_cast<HMENU>(ID_BANNER_SNOOZE_COMBO), g_tray->hInst, nullptr);
+    state.hCombo = CreateWindowW(L"COMBOBOX", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
+        bx, leftRowY + 1, comboW, 160, hDlg, reinterpret_cast<HMENU>(ID_BANNER_SNOOZE_COMBO), g_tray->hInst, nullptr);
+    applyComboBoxDarkTheme(state.hCombo, state.isDark);
     for (int m : snoozeMins) {
       std::string lbl = (m >= 60 && m % 60 == 0) ? (fmtInt(m / 60) + " hr") : (fmtInt(m) + " min");
       SendMessageW(state.hCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(utf8ToWide(lbl).c_str()));
     }
     SendMessageW(state.hCombo, CB_SETCURSEL, 0, 0);
-    bx += 96;
+    bx += comboW + 6;
     state.hSnoozeBtn = CreateWindowW(L"BUTTON", L"Snooze", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        bx, rowY, 74, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_SNOOZE_BTN), g_tray->hInst, nullptr);
-    bx += 80;
+        bx, leftRowY, snoozeBtnW, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_SNOOZE_BTN), g_tray->hInst, nullptr);
   }
   int rx = cw - 16;
-  if (isReboot && allowRebootNow) {
-    rx -= 106;
+  if (hasRebootNow) {
+    rx -= rebootW;
     state.hRebootNow = CreateWindowW(L"BUTTON", L"Reboot Now", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        rx, rowY, 106, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_REBOOT_NOW), g_tray->hInst, nullptr);
+        rx, rightRowY, rebootW, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_REBOOT_NOW), g_tray->hInst, nullptr);
     rx -= 8;
   }
   if (allowAck) {
-    rx -= 96;
+    rx -= ackW;
     state.hAck = CreateWindowW(L"BUTTON", L"Acknowledge", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
-        rx, rowY, 96, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_ACK), g_tray->hInst, nullptr);
+        rx, rightRowY, ackW, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_ACK), g_tray->hInst, nullptr);
     rx -= 8;
   }
   if (allowDismiss) {
-    rx -= 74;
+    rx -= dismissW;
     state.hDismiss = CreateWindowW(L"BUTTON", L"Dismiss", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        rx, rowY, 74, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_DISMISS), g_tray->hInst, nullptr);
+        rx, rightRowY, dismissW, 30, hDlg, reinterpret_cast<HMENU>(ID_BANNER_DISMISS), g_tray->hInst, nullptr);
   }
 
   SendMessageW(state.hHeader, WM_SETFONT, reinterpret_cast<WPARAM>(state.hSubFont), TRUE);
@@ -1227,11 +1636,14 @@ static void openInteractiveBannerModal(const JsonVal& p, const std::string& ttyp
   if (state.hSubFont) DeleteObject(state.hSubFont);
   if (state.hBgBrush) DeleteObject(state.hBgBrush);
   if (state.hSurfaceBrush) DeleteObject(state.hSurfaceBrush);
+  if (state.hInputBrush) DeleteObject(state.hInputBrush);
   g_tray->modalOpen = false;
 
   reportBannerAckToServer(noticeId, bannerType, state.chosenAction, state.chosenSnoozeMin);
   if (isReboot && state.chosenAction == "reboot_now") {
-    runProcessCapture(L"shutdown.exe /r /t 5 /c \"Restart approved via IT Support prompt\"", false);
+    std::wstring sdExe = getSystemBinaryPath(L"shutdown.exe");
+    if (sdExe.empty()) sdExe = L"shutdown.exe";
+    runProcessCapture(L"\"" + sdExe + L"\" /r /t 5 /c \"Restart approved via IT Support prompt\"", false);
   } else if (state.chosenAction == "snooze") {
     showBalloon(g_tray->brandName, "Notice snoozed for " + fmtInt(state.chosenSnoozeMin) + " minutes.");
   }
@@ -1330,6 +1742,19 @@ static LRESULT CALLBACK remoteConsentProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM
       }
       break;
     }
+    case WM_SETTINGCHANGE: {
+      if (st && isThemeSettingChange(lp)) {
+        refreshThemePalette(st->isDark, st->pal, st->hBgBrush, &st->hSurfaceBrush, true);
+        st->accentRgb = resolveContrastSafeAccent("", false, st->isDark, st->pal);
+        applyWindowTitleBarTheme(hWnd, st->isDark);
+        InvalidateRect(hWnd, nullptr, TRUE);
+        HWND ctls[] = {st->hHeader, st->hHeading, st->hBody, st->hCountdown, st->hAllow, st->hDeny};
+        for (HWND c : ctls) {
+          if (c && IsWindow(c)) InvalidateRect(c, nullptr, TRUE);
+        }
+      }
+      return 0;
+    }
     case WM_TIMER: {
       if (st && wp == ID_CONSENT_TIMER && st->remainingSec > 0) {
         st->remainingSec--;
@@ -1358,7 +1783,7 @@ static LRESULT CALLBACK remoteConsentProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM
         st->done = true;
         DestroyWindow(hWnd);
         return 0;
-      } else if (cmdId == ID_CONSENT_DENY) {
+      } else if (cmdId == ID_CONSENT_DENY || cmdId == IDCANCEL) {
         st->decision = "denied";
         st->autoReason.clear();
         st->done = true;
@@ -1380,9 +1805,8 @@ static LRESULT CALLBACK remoteConsentProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM
 }
 
 static void openRemoteConsentModal(const JsonVal& p) {
-  static bool consentModalOpen = false;
-  if (!g_tray || consentModalOpen) return;
-  consentModalOpen = true;
+  if (!g_tray || g_tray->modalOpen) return;
+  g_tray->modalOpen = true;
 
   static bool consentReg = false;
   if (!consentReg) {
@@ -1409,8 +1833,8 @@ static void openRemoteConsentModal(const JsonVal& p) {
   RemoteConsentState state;
   state.remainingSec = timeoutSec;
   state.timeoutAction = timeoutAct;
-  state.accentRgb = RGB(56, 189, 248);
   refreshThemePalette(state.isDark, state.pal, state.hBgBrush, &state.hSurfaceBrush, true);
+  state.accentRgb = resolveContrastSafeAccent("", false, state.isDark, state.pal);
 
   std::string cap = g_tray->brandName + " - Remote Access Consent";
   HWND hDlg = CreateWindowExW(
@@ -1423,7 +1847,7 @@ static void openRemoteConsentModal(const JsonVal& p) {
   if (!hDlg) {
     if (state.hBgBrush) DeleteObject(state.hBgBrush);
     if (state.hSurfaceBrush) DeleteObject(state.hSurfaceBrush);
-    consentModalOpen = false;
+    g_tray->modalOpen = false;
     return;
   }
   applyWindowTitleBarTheme(hDlg, state.isDark);
@@ -1487,7 +1911,7 @@ static void openRemoteConsentModal(const JsonVal& p) {
   if (state.hSubFont) DeleteObject(state.hSubFont);
   if (state.hBgBrush) DeleteObject(state.hBgBrush);
   if (state.hSurfaceBrush) DeleteObject(state.hSurfaceBrush);
-  consentModalOpen = false;
+  g_tray->modalOpen = false;
 
   if (!reqId.empty()) {
     std::string ackJson = "{\"requestId\":\"" + jsonEscape(reqId) +
@@ -1496,18 +1920,95 @@ static void openRemoteConsentModal(const JsonVal& p) {
       ackJson += ",\"autoReason\":\"" + jsonEscape(state.autoReason) + "\"";
     }
     ackJson += "}";
-    std::wstring trayDir = getTrayDataDir(getSelfDir());
-    std::wstring tmpPath = joinPath(trayDir, L"consent-ack-" + utf8ToWide(safeReqId) + L".json.tmp");
-    std::wstring outPath = joinPath(trayDir, L"consent-ack-" + utf8ToWide(safeReqId) + L".json");
-    writeTextFile(tmpPath, ackJson);
-    MoveFileExW(tmpPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+    std::wstring outboxDir = getTrayOutboxDir(getSelfDir());
+    if (isSafeDirectoryNoReparse(outboxDir)) {
+      std::wstring outPath = joinPath(outboxDir, L"consent-ack-" + utf8ToWide(safeReqId) + L".json");
+      writeTextFileAtomic(outPath, ackJson);
+    }
   }
 }
 
-static void processTrayInboxFile(const std::wstring& filePath) {
-  std::string raw = readTextFile(filePath);
-  DeleteFileW(filePath.c_str());
-  if (raw.empty()) return;
+static void loadSeenInboxFiles() {
+  if (!g_tray || g_tray->seenInboxLoaded) return;
+  g_tray->seenInboxLoaded = true;
+  std::wstring cacheDir = getUserTrayCacheDir();
+  if (cacheDir.empty()) return;
+  std::string raw = readTextFile(joinPath(cacheDir, L"seen-inbox.txt"));
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    size_t nl = raw.find('\n', pos);
+    if (nl == std::string::npos) nl = raw.size();
+    std::string line = trimAscii(raw.substr(pos, nl - pos));
+    if (!line.empty()) g_tray->seenInboxFiles.push_back(utf8ToWide(line));
+    pos = nl + 1;
+  }
+  if (g_tray->seenInboxFiles.size() > 256) {
+    g_tray->seenInboxFiles.erase(g_tray->seenInboxFiles.begin(), g_tray->seenInboxFiles.end() - 256);
+  }
+}
+
+static bool hasSeenInboxFile(const std::wstring& fileName) {
+  if (!g_tray) return false;
+  loadSeenInboxFiles();
+  for (const auto& s : g_tray->seenInboxFiles) {
+    if (_wcsicmp(s.c_str(), fileName.c_str()) == 0) return true;
+  }
+  return false;
+}
+
+static void markInboxFileSeen(const std::wstring& fileName) {
+  if (!g_tray || fileName.empty()) return;
+  loadSeenInboxFiles();
+  for (const auto& s : g_tray->seenInboxFiles) {
+    if (_wcsicmp(s.c_str(), fileName.c_str()) == 0) return;
+  }
+  g_tray->seenInboxFiles.push_back(fileName);
+  if (g_tray->seenInboxFiles.size() > 256) {
+    g_tray->seenInboxFiles.erase(g_tray->seenInboxFiles.begin(), g_tray->seenInboxFiles.end() - 256);
+  }
+  std::wstring cacheDir = getUserTrayCacheDir();
+  if (!cacheDir.empty()) {
+    std::string joined;
+    for (const auto& s : g_tray->seenInboxFiles) {
+      joined += wideToUtf8(s) + "\n";
+    }
+    writeTextFileAtomic(joinPath(cacheDir, L"seen-inbox.txt"), joined);
+  }
+}
+
+static void processTrayInboxFile(const std::wstring& filePath, const std::wstring& selfDir) {
+  size_t sep = filePath.find_last_of(L"\\/");
+  std::wstring fileName = (sep == std::wstring::npos) ? filePath : filePath.substr(sep + 1);
+  bool isLegacy = (_wcsicmp(fileName.c_str(), L"tray-inbox.json") == 0);
+  if (!isLegacy && hasSeenInboxFile(fileName)) {
+    return;
+  }
+
+  std::string raw;
+  bool readOk = readTrayIpcFileBounded(filePath, raw);
+  if (!readOk || raw.empty()) {
+    DeleteFileW(filePath.c_str());
+    return;
+  }
+  if (isLegacy && g_tray && raw == g_tray->lastLegacyInboxHash) {
+    return;
+  }
+  if (isLegacy && g_tray) {
+    g_tray->lastLegacyInboxHash = raw;
+  } else {
+    markInboxFileSeen(fileName);
+  }
+
+  if (!DeleteFileW(filePath.c_str())) {
+    std::wstring outboxDir = getTrayOutboxDir(selfDir);
+    if (!isLegacy && isSafeDirectoryNoReparse(outboxDir)) {
+      std::string ackName = sanitizeIdentifier(wideToUtf8(fileName), "inbox", 80);
+      writeTextFileAtomic(
+          joinPath(outboxDir, L"ack-" + utf8ToWide(ackName)),
+          "{\"file\":\"" + jsonEscape(wideToUtf8(fileName)) + "\"}");
+    }
+  }
+
   JsonVal m;
   if (!parseJson(raw, m)) return;
   if (const JsonVal* msgs = m.get("messages"); msgs && msgs->type == JsonVal::J_ARR) {
@@ -1525,6 +2026,14 @@ static void processTrayInboxFile(const std::wstring& filePath) {
   else if (!m.getStr("payload_json").empty()) parseJson(m.getStr("payload_json"), p);
   else p = m;
 
+  if (ttype == "clipboard_set") {
+    std::string clipTxt = p.getStr("text");
+    if (clipTxt.empty()) clipTxt = p.getStr("content");
+    if (!clipTxt.empty() && g_tray) {
+      copyUtf8ToClipboard(g_tray->hMainWnd, clipTxt);
+    }
+    return;
+  }
   std::string title = p.getStr("title", "IT Support");
   std::string msg = p.getStr("message", "IT Support Notification");
   if (ttype == "show_notice" || ttype == "reboot_prompt") {
@@ -1547,6 +2056,7 @@ static LRESULT CALLBACK mainWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETTINGCHANGE: {
       if (g_tray && isThemeSettingChange(lp)) {
         g_tray->useDarkTheme = resolveUseDarkTheme(g_tray->themeMode);
+        g_tray->popupDark = resolveUseDarkTheme(g_tray->themeMode, readWindowsTaskbarUsesDarkTheme());
       }
       return 0;
     }
@@ -1668,7 +2178,8 @@ static LRESULT CALLBACK mainWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TRAY_CALLBACK: {
       if (g_tray && (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU || LOWORD(lp) == WM_LBUTTONUP)) {
         g_tray->useDarkTheme = resolveUseDarkTheme(g_tray->themeMode);
-        g_tray->popupDark = g_tray->useDarkTheme;
+        g_tray->popupDark = resolveUseDarkTheme(g_tray->themeMode, readWindowsTaskbarUsesDarkTheme());
+        applyDarkMenuBarAndContextSupport(g_tray->popupDark);
         WinThemePalette pal = getWinThemePalette(g_tray->popupDark);
 
         g_tray->activePopupItems.clear();
@@ -1718,42 +2229,104 @@ static LRESULT CALLBACK mainWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return 0;
     }
+    case WM_TRAY_ICON_READY: {
+      auto* res = reinterpret_cast<TrayIconDlResult*>(lp);
+      if (g_tray && g_tray->hIconThread) {
+        if (WaitForSingleObject(g_tray->hIconThread, 50) == WAIT_OBJECT_0) {
+          CloseHandle(g_tray->hIconThread);
+          g_tray->hIconThread = nullptr;
+        }
+      }
+      if (res) {
+        if (g_tray && !res->ok && g_tray->pendingIconUrl == res->iconUrl) {
+          g_tray->pendingIconUrl.clear();
+        }
+        if (g_tray && res->ok) {
+          int cxSm = GetSystemMetrics(SM_CXSMICON);
+          int cySm = GetSystemMetrics(SM_CYSMICON);
+          if (cxSm <= 0) cxSm = 16;
+          if (cySm <= 0) cySm = 16;
+          HICON nextIcon = loadCustomIconFromFile(res->cachePath, cxSm, cySm);
+          if (nextIcon) {
+            if (g_tray->currentIcon && g_tray->currentIcon != nextIcon) {
+              DestroyIcon(g_tray->currentIcon);
+            }
+            g_tray->currentIcon = nextIcon;
+            g_tray->loadedIconUrl = res->iconUrl;
+            g_tray->nid.hIcon = nextIcon;
+            if (g_tray->trayEnabled) {
+              if (!Shell_NotifyIconW(NIM_MODIFY, &g_tray->nid)) {
+                Shell_NotifyIconW(NIM_ADD, &g_tray->nid);
+              }
+            }
+          }
+        }
+        delete res;
+      }
+      return 0;
+    }
+    case WM_TRAY_SHOW_BALLOON: {
+      auto* bm = reinterpret_cast<TrayBalloonMsg*>(lp);
+      if (bm) {
+        showBalloon(bm->title, bm->text);
+        delete bm;
+      }
+      return 0;
+    }
     case WM_TIMER: {
       if (wp == ID_TRAY_TIMER && g_tray) {
+        reapFinishedBgJobs();
         std::wstring selfDir = getSelfDir();
         std::wstring cfgPath = joinPath(selfDir, L"companion-config.json");
         WIN32_FILE_ATTRIBUTE_DATA fad{};
         if (GetFileAttributesExW(cfgPath.c_str(), GetFileExInfoStandard, &fad)) {
-          if (CompareFileTime(&fad.ftLastWriteTime, &g_tray->cfgMtime) != 0) {
+          if (CompareFileTime(&fad.ftLastWriteTime, &g_tray->cfgMtime) != 0 || fad.nFileSizeLow != g_tray->cfgSize) {
             g_tray->cfgMtime = fad.ftLastWriteTime;
+            g_tray->cfgSize = fad.nFileSizeLow;
             applyTrayConfig(false);
           }
         }
-        std::wstring trayDir = getTrayDataDir(selfDir);
-        std::wstring legacyInboxPath = joinPath(trayDir, L"tray-inbox.json");
+        if (g_tray->modalOpen) {
+          return 0;
+        }
+        std::wstring inboxDir = getTrayInboxDir(selfDir);
+        if (!isSafeDirectoryNoReparse(inboxDir)) {
+          return 0;
+        }
+        std::wstring legacyInboxPath = joinPath(inboxDir, L"tray-inbox.json");
         if (fileExists(legacyInboxPath)) {
-          processTrayInboxFile(legacyInboxPath);
+          processTrayInboxFile(legacyInboxPath, selfDir);
+        }
+        if (g_tray->modalOpen) {
+          return 0;
         }
         WIN32_FIND_DATAW ffd{};
-        HANDLE hFind = FindFirstFileW(joinPath(trayDir, L"inbox-*.json").c_str(), &ffd);
+        HANDLE hFind = FindFirstFileW(joinPath(inboxDir, L"inbox-*.json").c_str(), &ffd);
         if (hFind != INVALID_HANDLE_VALUE) {
           std::vector<std::wstring> files;
           do {
-            if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-              files.push_back(joinPath(trayDir, ffd.cFileName));
+            if (!(ffd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+              files.push_back(joinPath(inboxDir, ffd.cFileName));
             }
           } while (FindNextFileW(hFind, &ffd));
           FindClose(hFind);
           std::sort(files.begin(), files.end());
           for (const auto& fp : files) {
-            processTrayInboxFile(fp);
+            if (g_tray->modalOpen) break;
+            processTrayInboxFile(fp, selfDir);
           }
         }
       }
       return 0;
     }
     case WM_DESTROY:
-      if (g_tray) Shell_NotifyIconW(NIM_DELETE, &g_tray->nid);
+      if (g_tray) {
+        g_tray->iconCancel.cancel();
+        for (TrayBgJob* job : g_tray->bgJobs) {
+          if (job) job->cancelCtx.cancel();
+        }
+        Shell_NotifyIconW(NIM_DELETE, &g_tray->nid);
+      }
       PostQuitMessage(0);
       return 0;
   }
@@ -1791,6 +2364,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   WIN32_FILE_ATTRIBUTE_DATA fad{};
   if (GetFileAttributesExW(joinPath(selfDir, L"companion-config.json").c_str(), GetFileExInfoStandard, &fad)) {
     st.cfgMtime = fad.ftLastWriteTime;
+    st.cfgSize = fad.nFileSizeLow;
   }
   applyTrayConfig(true);
   SetTimer(st.hMainWnd, ID_TRAY_TIMER, 1500, nullptr);
@@ -1801,6 +2375,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     DispatchMessageW(&msg);
   }
 
+  st.iconCancel.cancel();
+  if (st.hIconThread) {
+    WaitForSingleObject(st.hIconThread, 5000);
+    CloseHandle(st.hIconThread);
+    st.hIconThread = nullptr;
+  }
+  for (TrayBgJob* job : st.bgJobs) {
+    if (!job) continue;
+    job->cancelCtx.cancel();
+    if (job->hThread) {
+      WaitForSingleObject(job->hThread, 3000);
+      CloseHandle(job->hThread);
+    }
+    delete job;
+  }
+  st.bgJobs.clear();
   if (st.currentIcon) DestroyIcon(st.currentIcon);
   if (st.gdiplusToken) Gdiplus::GdiplusShutdown(st.gdiplusToken);
   if (hMutex) CloseHandle(hMutex);

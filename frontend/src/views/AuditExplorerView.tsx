@@ -41,8 +41,18 @@ export const AuditExplorerView: React.FC = () => {
   }, [search, username, action, limit]);
 
   useEffect(() => {
-    runVerifyChain();
-  }, [runVerifyChain]);
+    let cancelled = false;
+    verifyAuditLogChain()
+      .then((res) => {
+        if (!cancelled) setVerifyRes(res);
+      })
+      .catch(() => {
+        if (!cancelled) setVerifyRes(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -79,7 +89,7 @@ export const AuditExplorerView: React.FC = () => {
             style={{
               fontSize: '0.78rem',
               borderColor: verifyRes ? (verifyRes.valid ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.45)') : undefined,
-              color: verifyRes ? (verifyRes.valid ? '#34d399' : '#f87171') : undefined
+              color: verifyRes ? (verifyRes.valid ? 'var(--accent-success)' : 'var(--accent-danger)') : undefined
             }}
             title={verifyRes?.headHash ? `Signature: ${verifyRes.headHash}` : 'Verify audit log integrity'}
           >

@@ -4,6 +4,7 @@ import { resolveEffectiveDevicePolicy } from '../policy/index.js';
 import { encryptVaultSecret, decryptVaultSecret } from '../vault/index.js';
 import { meshBridge } from '../meshcentral/index.js';
 import { agentSocketHub } from '../agent/socketHub.js';
+import { parseUtcSqlTimestampMs } from '../../utils/time.js';
 
 // High-entropy unambiguous passphrase dictionary (512 distinct roots x 2 forms = >9 bits/word)
 const BASE_WORDS = [
@@ -59,7 +60,7 @@ const BASE_WORDS = [
   'Longbow', 'Lookout', 'Lotus', 'Lumen', 'Lunar', 'Lupine', 'Lustre', 'Lynx',
   'Macaw', 'Machete', 'Maestro', 'Magenta', 'Magma', 'Magnesia', 'Magnet', 'Magnolia',
   'Mahogany', 'Majesty', 'Malachite', 'Mallard', 'Mammoth', 'Mandarin', 'Mandolin', 'Manganese',
-  'Manifold', 'Mantis', 'Mantle', 'maple', 'Marathon', 'Marble', 'Marigold', 'Mariner',
+  'Manifold', 'Mantis', 'Mantle', 'Maple', 'Marathon', 'Marble', 'Marigold', 'Mariner',
   'Marlin', 'Marmot', 'Marquee', 'Marshal', 'Mastiff', 'Matrix', 'Maverick', 'Meadow',
   'Medallion', 'Mega', 'Melon', 'Memento', 'Mercury', 'Meridian', 'Merlin', 'Mesa',
   'Meteor', 'Mica', 'Micro', 'Midway', 'Millennium', 'Minaret', 'Mineral', 'Minerva',
@@ -115,7 +116,7 @@ const MASK = '••••••••••••••••';
 export function getLapsCredential(
   deviceId: string,
   reveal = false,
-  options?: { actorUsername?: string; skipAccessExpiryMutation?: boolean }
+  options?: { actorUsername?: string; skipAccessExpiryMutation?: boolean; suppressAuditLog?: boolean }
 ): LapsCredential | null {
   const deviceExists = db.prepare('SELECT id, status, lifecycle_state FROM devices WHERE id = ?').get(deviceId) as
     | { id: string; status?: string; lifecycle_state?: string }
@@ -143,7 +144,7 @@ export function getLapsCredential(
       cleanupOldAccountAction: unprovisionedPolicy?.lapsCleanupOldAccountOnRename || 'disable',
       expiresAt: '',
       lastRotated: '',
-      autoRotateScheduled: Boolean(unprovisionedPolicy?.lapsAutoRotateDays),
+      autoRotateScheduled: Boolean((unprovisionedPolicy?.lapsRotationDays ?? 0) > 0 && unprovisionedPolicy?.lapsPasswordMode !== 'static'),
       rotationPendingOnline: false,
       pendingRotationReason:
         deviceExists.status === 'online'
@@ -162,14 +163,17 @@ export function getLapsCredential(
 
   let decryptedPassword = '';
   let decryptedPreviousPassword = '';
-  let autoRotateScheduled = false;
+  let autoRotateScheduled = Boolean((policy?.lapsRotationDays ?? 0) > 0 && policy?.lapsPasswordMode !== 'static');
 
   if (reveal) {
     decryptedPassword = decryptVaultSecret(row.encrypted_password);
     decryptedPreviousPassword = decryptVaultSecret(row.previous_encrypted_password);
 
+    let graceNote = options?.skipAccessExpiryMutation
+      ? 'Post-access expiry mutation bypassed for non-disruptive read.'
+      : 'Post-access auto-rotation disabled by policy.';
+
     if (!options?.skipAccessExpiryMutation) {
-      let graceNote = 'Post-access auto-rotation disabled by policy.';
       if (
         policy &&
         policy.lapsRotateOnAccess &&
@@ -178,17 +182,18 @@ export function getLapsCredential(
       ) {
         const graceHours = Math.max(1, Number(policy.lapsPostAccessGraceHours || 2));
         const candidateMs = Date.now() + graceHours * 3600 * 1000;
-        const currentMs = row.expires_at ? new Date(row.expires_at).getTime() : candidateMs;
-        // Never extend an already-sooner expiry window!
-        const effectiveMs = Number.isNaN(currentMs) ? candidateMs : Math.min(currentMs, candidateMs);
+        const parsedCurrentMs = row.expires_at ? parseUtcSqlTimestampMs(row.expires_at) : NaN;
+        const effectiveMs = Number.isNaN(parsedCurrentMs) ? candidateMs : Math.min(parsedCurrentMs, candidateMs);
         const newExpiry = new Date(effectiveMs).toISOString();
         db.prepare('UPDATE laps_vault SET expires_at = ? WHERE device_id = ?').run(newExpiry, deviceId);
         row.expires_at = newExpiry;
         autoRotateScheduled = true;
         graceNote = `Auto-rotation grace window armed (${graceHours}h max, expires ${newExpiry}).`;
       }
+    }
 
-      // UNCONDITIONALLY record LAPS Ephemeral Access audit log whenever a plaintext secret is revealed!
+    if (!options?.suppressAuditLog) {
+      // Unconditionally record LAPS Ephemeral Access whenever plaintext credentials are revealed
       db.prepare(`
         INSERT INTO audit_logs (id, username, device_id, action, details)
         VALUES (?, ?, ?, 'LAPS Ephemeral Access', ?)
@@ -201,11 +206,12 @@ export function getLapsCredential(
     }
   }
 
+  const parsedExpiresMs = row.expires_at ? parseUtcSqlTimestampMs(row.expires_at) : NaN;
   const isExpiredWhileOffline =
     deviceExists.status !== 'online' &&
     deviceExists.lifecycle_state === 'active' &&
-    row.expires_at &&
-    new Date(row.expires_at).getTime() <= Date.now();
+    !Number.isNaN(parsedExpiresMs) &&
+    parsedExpiresMs <= Date.now();
 
   const rotationPendingOnline = Boolean(row.rotation_pending_online || isExpiredWhileOffline);
   const pendingReason =
@@ -345,7 +351,29 @@ function generateNewLapsSecret(policy: any, accountName?: string): string {
   throw new Error('Unable to generate compliant LAPS password that excludes account name.');
 }
 
+const lapsRotationLocks = new Map<string, Promise<unknown>>();
+
 export async function rotateLapsPasswordVerifiedAsync(
+  deviceId: string,
+  options?: {
+    reveal?: boolean;
+    actorUsername?: string;
+    forceFinalArchiveSnapshot?: boolean;
+  }
+): Promise<LapsCredential> {
+  const prev = lapsRotationLocks.get(deviceId) || Promise.resolve();
+  const next = prev.catch(() => {}).then(() => _rotateLapsPasswordVerifiedInner(deviceId, options));
+  lapsRotationLocks.set(deviceId, next);
+  try {
+    return await next;
+  } finally {
+    if (lapsRotationLocks.get(deviceId) === next) {
+      lapsRotationLocks.delete(deviceId);
+    }
+  }
+}
+
+async function _rotateLapsPasswordVerifiedInner(
   deviceId: string,
   options?: {
     reveal?: boolean;
@@ -387,7 +415,7 @@ export async function rotateLapsPasswordVerifiedAsync(
     cleanupOldAccountAction: cleanupAction,
     expiresAt: '',
     lastRotated: '',
-    autoRotateScheduled: Boolean(policy?.lapsAutoRotateDays),
+    autoRotateScheduled: Boolean((policy?.lapsRotationDays ?? 0) > 0 && policy?.lapsPasswordMode !== 'static'),
     rotationPendingOnline: rotationStatus === 'deferred_until_online',
     pendingRotationReason: reason,
     error: reason,
@@ -398,13 +426,16 @@ export async function rotateLapsPasswordVerifiedAsync(
   });
 
   if (device.status !== 'online') {
-    if (!existingRow && !options?.forceFinalArchiveSnapshot) {
+    if (!existingRow) {
       return buildUnprovisionedResult(
         'deferred_until_online',
         `Device ${device.hostname} is offline. Bring it online before provisioning LAPS so Vitrine can create/update '${accountName}' and verify the password on the endpoint.`
       );
     }
-    return rotateLapsPassword(deviceId, options);
+    return {
+      ...rotateLapsPassword(deviceId, options),
+      verifiedOnEndpoint: false
+    };
   }
 
   const candidatePass = generateNewLapsSecret(policy, accountName);
@@ -576,7 +607,7 @@ export function rotateLapsPassword(
   }
 
   // SAFETY GUARDRAIL #2: If device is OFFLINE, NEVER overwrite an existing vaulted password in Vitrine!
-  if (!isPreVerified && existingRow && device.status !== 'online' && !options?.forceFinalArchiveSnapshot) {
+  if (!isPreVerified && existingRow && device.status !== 'online') {
     const deferReason = `Deferred until ${device.hostname} returns online: Current vaulted password ('${existingRow.account_name}') is preserved in Vitrine so technicians are never locked out while the machine is offline.`;
     db.prepare(`
       UPDATE laps_vault
@@ -611,6 +642,7 @@ export function rotateLapsPassword(
       rotationPendingOnline: true,
       pendingRotationReason: deferReason,
       pendingAccountName: accountName !== existingRow.account_name ? accountName : null,
+      verifiedOnEndpoint: false,
       rotationStatus: 'deferred_until_online'
     };
   }
@@ -659,13 +691,14 @@ export function rotateLapsPassword(
         rotationPendingOnline: true,
         pendingRotationReason: deferReason,
         pendingAccountName: accountName !== existingRow.account_name ? accountName : null,
+        verifiedOnEndpoint: false,
         rotationStatus: 'deferred_until_online'
       };
     }
   }
 
   // Initial seed when offline or without live tunnel push: mark rotation_pending_online = 1
-  const pendingOnlineFlag = !pushedSynchronously && !options?.forceFinalArchiveSnapshot ? 1 : 0;
+  const pendingOnlineFlag = !pushedSynchronously ? 1 : 0;
   const pendingOnlineReason = pendingOnlineFlag
     ? `Initial LAPS credential seeded while ${device.hostname} has no verified live tunnel; queued for push upon online check-in.`
     : null;
@@ -746,10 +779,11 @@ export function rotateLapsPassword(
     cleanupOldAccountAction: cleanupAction,
     expiresAt,
     lastRotated: now,
-    autoRotateScheduled: false,
+    autoRotateScheduled: Boolean(rotationDays > 0 && passwordMode !== 'static'),
     rotationPendingOnline: Boolean(pendingOnlineFlag),
     pendingRotationReason: pendingOnlineReason,
     pendingAccountName: pendingOnlineFlag ? accountName : null,
+    verifiedOnEndpoint: Boolean(pushedSynchronously),
     rotationStatus: pendingOnlineFlag ? 'deferred_until_online' : 'rotated_live'
   };
 }
@@ -801,11 +835,38 @@ export function exportLapsBreakGlassSheet(
   sql += ' ORDER BY d.lifecycle_state ASC, t.name ASC, d.hostname ASC';
 
   const devices = db.prepare(sql).all(...params) as any[];
+  const vaultMap = new Map<string, any>();
+  for (const v of db.prepare('SELECT * FROM laps_vault').all() as any[]) {
+    vaultMap.set(v.device_id, v);
+  }
+  const siteAccountCache = new Map<string, { accountName: string; sid500Disabled: boolean }>();
+
   const entries: BreakGlassRecoveryEntry[] = devices.map((d) => {
-    const cred = getLapsCredential(d.id, true, {
-      actorUsername,
-      skipAccessExpiryMutation: true
-    });
+    const vaultRow = vaultMap.get(d.id);
+    let fallbackAccount = 'LocalAdmin';
+    let fallbackSid500 = true;
+    if (!vaultRow) {
+      const cacheKey = `${d.tenant_id || ''}:${d.site_id || ''}:${String(d.device_role || '').toLowerCase()}`;
+      let cached = siteAccountCache.get(cacheKey);
+      if (!cached) {
+        let pol: any = null;
+        try {
+          pol = resolveEffectiveDevicePolicy(d.id);
+        } catch {}
+        cached = {
+          accountName: sanitizeLapsAccountName(pol?.lapsAccountName || 'LocalAdmin'),
+          sid500Disabled: pol?.lapsDisableBuiltinSid500Admin !== false
+        };
+        siteAccountCache.set(cacheKey, cached);
+      }
+      fallbackAccount = cached.accountName;
+      fallbackSid500 = cached.sid500Disabled;
+    }
+
+    const currentPass = vaultRow ? decryptVaultSecret(vaultRow.encrypted_password) : '';
+    const prevPass = vaultRow?.previous_encrypted_password
+      ? decryptVaultSecret(vaultRow.previous_encrypted_password)
+      : '';
     const decryptedBitlocker = decryptVaultSecret(d.bitlocker_key);
     return {
       deviceId: d.id,
@@ -815,14 +876,14 @@ export function exportLapsBreakGlassSheet(
       lifecycleState: d.lifecycle_state || 'active',
       serialNumber: d.serial_number || 'N/A',
       osVersion: d.os_version,
-      lapsAccountName: cred?.accountName || 'LocalAdmin',
-      currentLapsPassword: cred?.password || 'N/A',
-      previousLapsAccountName: cred?.previousAccountName || null,
-      previousLapsPassword: cred?.previousPassword || null,
+      lapsAccountName: vaultRow?.account_name || fallbackAccount,
+      currentLapsPassword: currentPass || 'N/A',
+      previousLapsAccountName: vaultRow?.previous_account_name || null,
+      previousLapsPassword: prevPass || null,
       bitlockerRecoveryKey: decryptedBitlocker || 'Not Escrowed',
       bitlockerStatus: d.bitlocker_status || 'Unknown',
-      sid500BuiltinDisabled: Boolean(cred?.sid500BuiltinDisabled ?? true),
-      lastRotated: cred?.lastRotated || d.last_seen,
+      sid500BuiltinDisabled: vaultRow ? Boolean(vaultRow.sid500_builtin_disabled ?? 1) : fallbackSid500,
+      lastRotated: vaultRow?.last_rotated || d.last_seen,
       offboardedAt: d.offboarded_at || null
     };
   });

@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { db, DATA_DIR_PATH } from '../../db/index.js';
+import { db, DATA_DIR_PATH, APP_VERSION } from '../../db/index.js';
 import { CodeSigningService } from '../signing/index.js';
 import { safeOutboundFetch } from '../vault/index.js';
 import {
@@ -216,13 +216,18 @@ export class InstallerGeneratorService {
       } catch {}
     }
 
-    const rawStagePath = path.join(signedCacheDir, `meshagent-${arch}-${sha16}.exe`);
+    const rawStagePath = path.join(signedCacheDir, `meshagent-${arch}-${sha16}-${crypto.randomUUID()}.exe`);
+    let signedPathToClean: string | undefined;
     try {
       fs.writeFileSync(rawStagePath, res.body, { mode: 0o600 });
       const signRes = await this.signer.signFile(rawStagePath);
+      signedPathToClean = signRes.signedFilePath;
       if (signRes.success && signRes.signedFilePath && fs.existsSync(signRes.signedFilePath)) {
         const signedBuf = fs.readFileSync(signRes.signedFilePath);
         const signedSha = crypto.createHash('sha256').update(signedBuf).digest('hex');
+        const tmpCachePath = `${cachedSignedPath}.tmp.${crypto.randomUUID()}`;
+        fs.writeFileSync(tmpCachePath, signedBuf, { mode: 0o600 });
+        fs.renameSync(tmpCachePath, cachedSignedPath);
         const metaPayload = JSON.stringify(
           {
             arch,
@@ -253,6 +258,16 @@ export class InstallerGeneratorService {
     } finally {
       try {
         if (fs.existsSync(rawStagePath)) fs.unlinkSync(rawStagePath);
+      } catch {}
+      try {
+        if (
+          signedPathToClean &&
+          signedPathToClean !== rawStagePath &&
+          signedPathToClean !== cachedSignedPath &&
+          fs.existsSync(signedPathToClean)
+        ) {
+          fs.unlinkSync(signedPathToClean);
+        }
       } catch {}
     }
   }
@@ -287,10 +302,14 @@ export class InstallerGeneratorService {
     const brandName = sanitizeSingleLine(settings.brand_name, 'Vitrine RMM', 64);
     const primaryColor = sanitizeHexColor(settings.primary_color);
 
-    const meshServerUrl = sanitizeServerUrl(
-      meshServerRow?.url || settings.meshcentral_url || options.serverUrl,
-      'https://127.0.0.1:4430'
+    const hasActiveMesh = Boolean(
+      (meshServerRow?.url && String(meshServerRow.url).trim()) ||
+        (settings.meshcentral_connected && String(settings.meshcentral_url || '').trim()) ||
+        (String(settings.meshcentral_api_token || '').trim() && String(settings.meshcentral_url || '').trim())
     );
+    const meshServerUrl = hasActiveMesh
+      ? sanitizeServerUrl(meshServerRow?.url || settings.meshcentral_url, '')
+      : '';
     const customDomainUrl = settings.custom_domain
       ? settings.custom_domain.startsWith('http')
         ? settings.custom_domain
@@ -523,13 +542,18 @@ export class InstallerGeneratorService {
       } catch {}
     }
 
-    const rawStagePath = path.join(signedCacheDir, `vitrine-${component}-${sha16}.exe`);
+    const rawStagePath = path.join(signedCacheDir, `vitrine-${component}-${sha16}-${crypto.randomUUID()}.exe`);
+    let signedPathToClean: string | undefined;
     try {
       fs.writeFileSync(rawStagePath, stampedBuf, { mode: 0o600 });
       const signRes = await this.signer.signFile(rawStagePath);
+      signedPathToClean = signRes.signedFilePath;
       if (signRes.success && signRes.signedFilePath && fs.existsSync(signRes.signedFilePath)) {
         const signedBuf = fs.readFileSync(signRes.signedFilePath);
         const signedSha = crypto.createHash('sha256').update(signedBuf).digest('hex');
+        const tmpCachePath = `${cachedSignedPath}.tmp.${crypto.randomUUID()}`;
+        fs.writeFileSync(tmpCachePath, signedBuf, { mode: 0o600 });
+        fs.renameSync(tmpCachePath, cachedSignedPath);
         const metaPayload = JSON.stringify(
           {
             component,
@@ -554,6 +578,16 @@ export class InstallerGeneratorService {
     } finally {
       try {
         if (fs.existsSync(rawStagePath)) fs.unlinkSync(rawStagePath);
+      } catch {}
+      try {
+        if (
+          signedPathToClean &&
+          signedPathToClean !== rawStagePath &&
+          signedPathToClean !== cachedSignedPath &&
+          fs.existsSync(signedPathToClean)
+        ) {
+          fs.unlinkSync(signedPathToClean);
+        }
       } catch {}
     }
   }
@@ -719,7 +753,7 @@ export class InstallerGeneratorService {
       installerHash = companionHash;
     } else {
       const macSrc = this.generateMacInstaller({
-        brandName: ctx.brandName,
+        brandName: ctx.resolvedTrayBrand || ctx.brandName,
         primaryColor: ctx.primaryColor,
         meshServerUrl: ctx.meshServerUrl,
         vitrineServerUrl: ctx.vitrineServerUrl,
@@ -727,7 +761,14 @@ export class InstallerGeneratorService {
         enrollmentToken: ctx.enrollmentToken,
         tenantId: ctx.tenantId,
         serviceName: ctx.serviceName,
-        trayThemeMode: ctx.trayThemeMode,
+        trayThemeMode: ctx.resolvedTrayTheme,
+        trayEnabled: ctx.resolvedTrayEnabled,
+        trayTooltip: ctx.resolvedTrayTooltip,
+        trayIconUrl: ctx.resolvedTrayIconUrl,
+        traySupportUrl: ctx.resolvedTraySupportUrl,
+        traySupportPhone: ctx.resolvedTraySupportPhone,
+        traySupportEmail: ctx.resolvedTraySupportEmail,
+        trayMenuItems: ctx.resolvedMenuItems,
         isQuickSupport: ctx.isQuickSupport,
         lapsAutoCreate: ctx.lapsAutoCreate,
         lapsAccountName: ctx.lapsAccountName,
@@ -807,7 +848,7 @@ export class InstallerGeneratorService {
         customIconBuffer: spec.customIcon
       });
 
-      if (settings.code_signing_enabled && settings.code_signing_sign_agents && settings.code_signing_url) {
+      if (settings.code_signing_enabled && (settings.code_signing_sign_agents ?? 1) && settings.code_signing_url) {
         const stagingDir = path.join(DATA_DIR_PATH, 'signing-staging');
         if (!fs.existsSync(stagingDir)) {
           fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
@@ -910,7 +951,7 @@ export class InstallerGeneratorService {
       };
     } else {
       const script = this.generateMacInstaller({
-        brandName: ctx.brandName,
+        brandName: ctx.resolvedTrayBrand || ctx.brandName,
         primaryColor: ctx.primaryColor,
         meshServerUrl: ctx.meshServerUrl,
         vitrineServerUrl: ctx.vitrineServerUrl,
@@ -918,7 +959,14 @@ export class InstallerGeneratorService {
         enrollmentToken: ctx.enrollmentToken,
         tenantId: ctx.tenantId,
         serviceName: ctx.serviceName,
-        trayThemeMode: ctx.trayThemeMode,
+        trayThemeMode: ctx.resolvedTrayTheme,
+        trayEnabled: ctx.resolvedTrayEnabled,
+        trayTooltip: ctx.resolvedTrayTooltip,
+        trayIconUrl: ctx.resolvedTrayIconUrl,
+        traySupportUrl: ctx.resolvedTraySupportUrl,
+        traySupportPhone: ctx.resolvedTraySupportPhone,
+        traySupportEmail: ctx.resolvedTraySupportEmail,
+        trayMenuItems: ctx.resolvedMenuItems,
         isQuickSupport: ctx.isQuickSupport,
         lapsAutoCreate: ctx.lapsAutoCreate,
         lapsAccountName: ctx.lapsAccountName,
@@ -959,12 +1007,26 @@ export class InstallerGeneratorService {
           '#!/usr/bin/env bash',
           'set -e',
           `INSTALL_DIR="/${installDirRel}"`,
+          'mkdir -p /var/log',
           `if [ -x "$INSTALL_DIR/install-${slug}-mac.sh" ]; then`,
-          `  bash "$INSTALL_DIR/install-${slug}-mac.sh" >/tmp/${slug}-pkg-install.log 2>&1 || true`,
+          `  bash "$INSTALL_DIR/install-${slug}-mac.sh" >"/var/log/${slug}-pkg-install.log" 2>&1`,
+          `  rm -f "$INSTALL_DIR/install-${slug}-mac.sh"`,
           'fi',
+          'chmod 755 "$INSTALL_DIR"',
+          'mkdir -p "$INSTALL_DIR/tray/inbox" "$INSTALL_DIR/tray/outbox"',
+          'chown root:wheel "$INSTALL_DIR/tray" "$INSTALL_DIR/tray/inbox" 2>/dev/null || true',
+          'chmod 755 "$INSTALL_DIR/tray" "$INSTALL_DIR/tray/inbox"',
+          'if [ -f "$INSTALL_DIR/agent-identity.json" ]; then chmod 600 "$INSTALL_DIR/agent-identity.json"; fi',
           'CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"',
-          'if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ -x "$INSTALL_DIR/VitrineHelper" ]; then',
-          '  USER_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"',
+          'if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then',
+          '  chown "$CONSOLE_USER" "$INSTALL_DIR/tray/outbox" 2>/dev/null || true',
+          '  chmod 700 "$INSTALL_DIR/tray/outbox"',
+          'else',
+          '  chown root:wheel "$INSTALL_DIR/tray/outbox" 2>/dev/null || true',
+          '  chmod 700 "$INSTALL_DIR/tray/outbox"',
+          'fi',
+          'if [ -x "$INSTALL_DIR/VitrineHelper" ]; then',
+          '  mkdir -p /Library/LaunchAgents',
           `  PLIST="/Library/LaunchAgents/com.${slug}.helper.plist"`,
           '  cat > "$PLIST" <<EOF',
           '<?xml version="1.0" encoding="UTF-8"?>',
@@ -981,7 +1043,15 @@ export class InstallerGeneratorService {
           '</dict></plist>',
           'EOF',
           '  chmod 644 "$PLIST"',
-          '  if [ -n "$USER_UID" ]; then launchctl bootstrap "gui/$USER_UID" "$PLIST" 2>/dev/null || true; fi',
+          '  chown root:wheel "$PLIST" 2>/dev/null || true',
+          '  if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then',
+          '    USER_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"',
+          '    if [ -n "$USER_UID" ]; then',
+          `      launchctl bootout "gui/$USER_UID/com.${slug}.helper" 2>/dev/null || true`,
+          '      launchctl bootstrap "gui/$USER_UID" "$PLIST" 2>/dev/null || true',
+          `      launchctl kickstart -k "gui/$USER_UID/com.${slug}.helper" 2>/dev/null || true`,
+          '    fi',
+          '  fi',
           'fi',
           'exit 0',
           ''
@@ -989,12 +1059,12 @@ export class InstallerGeneratorService {
 
         const pkgBuf = buildMacosComponentPkg({
           identifier: `com.${slug}.agent`,
-          version: '3.1.0',
+          version: APP_VERSION,
           installLocation: '/',
           directories: [
             { relativePath: 'Library', mode: 0o755 },
             { relativePath: 'Library/Application Support', mode: 0o755 },
-            { relativePath: installDirRel, mode: 0o700 }
+            { relativePath: installDirRel, mode: 0o755 }
           ],
           files: pkgFiles,
           postinstallScript: postinstall
@@ -1098,7 +1168,7 @@ export class InstallerGeneratorService {
             telemetryIntervalSec
           })
         : this.generateMacInstaller({
-            brandName,
+            brandName: eff?.trayBrandName || brandName,
             primaryColor: sanitizeHexColor(settings.primary_color),
             meshServerUrl: vitrineServerUrl,
             vitrineServerUrl,
@@ -1107,6 +1177,13 @@ export class InstallerGeneratorService {
             tenantId,
             serviceName,
             trayThemeMode: eff?.trayThemeMode || 'system',
+            trayEnabled: eff?.trayEnabled !== false,
+            trayTooltip: eff?.trayTooltip || '',
+            trayIconUrl: eff?.trayIconUrl || settings.brand_logo_url || '',
+            traySupportUrl: eff?.traySupportUrl || '',
+            traySupportPhone: eff?.traySupportPhone || '',
+            traySupportEmail: eff?.traySupportEmail || '',
+            trayMenuItems: eff?.trayMenuItems || getDefaultTrayMenuItems(),
             isQuickSupport: false,
             lapsAutoCreate: 0,
             lapsAccountName: 'LocalAdmin',
@@ -1188,6 +1265,7 @@ export class InstallerGeneratorService {
       `ExecStart=${execStartLine}`,
       'Restart=always',
       'RestartSec=10',
+      'KillMode=process',
       '',
       '[Install]',
       'WantedBy=multi-user.target',
@@ -1248,7 +1326,7 @@ export class InstallerGeneratorService {
     }
 
     const postinst = [
-      '#!/usr/bin/env bash',
+      '#!/bin/sh',
       'set -e',
       `SLUG=${quoteBashLiteral(slug)}`,
       `INSTALL_DIR=${quoteBashLiteral(installDir)}`,
@@ -1267,10 +1345,44 @@ export class InstallerGeneratorService {
       `HEADLESS=${quoteBashLiteral(isHeadless ? '1' : '0')}`,
       `INSECURE_FLAG=${quoteBashLiteral(ctx.allowSelfSignedTls ? '--insecure' : '')}`,
       `TARGET_DEV_ID=${quoteBashLiteral(ctx.targetDeviceId || '')}`,
+      `AGENT_VARIANT=${quoteBashLiteral(isHeadless ? 'posix-headless' : 'posix-desktop')}`,
+      '',
+      'json_esc_sh() {',
+      '  printf "%s" "$1" | tr "\\r\\n\\t" "   " | sed \'s/\\\\/\\\\\\\\/g; s/"/\\\\"/g\'',
+      '}',
+      'json_str_field() {',
+      '  printf "%s" "$1" | sed -n "s/.*\\"$2\\"[[:space:]]*:[[:space:]]*\\"\\([^\\"]*\\)\\".*/\\1/p" | head -n 1',
+      '}',
+      '',
+      'GUI_USER="${SUDO_USER:-}"',
+      'if [ "$HEADLESS" = "0" ]; then',
+      '  if [ -z "$GUI_USER" ] || [ "$GUI_USER" = "root" ]; then',
+      '    GUI_USER="$(loginctl list-sessions --no-legend 2>/dev/null | awk \'$3 != "" && $3 != "root" && $3 != "gdm" && $3 != "lightdm" && $3 != "sddm" {print $3; exit}\' || true)"',
+      '  fi',
+      '  if [ -z "$GUI_USER" ] || [ "$GUI_USER" = "root" ]; then',
+      '    for sock in /run/user/*/wayland-[0-9]* /run/user/*/bus; do',
+      '      if [ -S "$sock" ]; then',
+      '        CAND_UID="$(basename "$(dirname "$sock")")"',
+      '        CAND_USER="$(id -nu "$CAND_UID" 2>/dev/null || true)"',
+      '        if [ -n "$CAND_USER" ] && [ "$CAND_USER" != "root" ] && [ "$CAND_USER" != "gdm" ] && [ "$CAND_USER" != "lightdm" ] && [ "$CAND_USER" != "sddm" ]; then GUI_USER="$CAND_USER"; break; fi',
+      '      fi',
+      '    done',
+      '  fi',
+      '  if [ -z "$GUI_USER" ] || [ "$GUI_USER" = "root" ]; then',
+      '    RAW_WHO="$(who 2>/dev/null | awk \'{print $1; exit}\' || true)"',
+      '    case "$RAW_WHO" in ""|root|gdm|lightdm|sddm) ;; [0-9]*) GUI_USER="$(id -nu "$RAW_WHO" 2>/dev/null || true)" ;; *) GUI_USER="$RAW_WHO" ;; esac',
+      '  fi',
+      'fi',
       '',
       'mkdir -p "$INSTALL_DIR" "/var/lib/$SLUG" "$TRAY_DIR/inbox" "$TRAY_DIR/outbox"',
+      'chown root:root "$TRAY_DIR" "$TRAY_DIR/inbox" 2>/dev/null || true',
       'chmod 755 "$INSTALL_DIR" "/var/lib/$SLUG" "$TRAY_DIR" "$TRAY_DIR/inbox"',
-      'chmod 1777 "$TRAY_DIR/outbox"',
+      'if [ -n "$GUI_USER" ] && [ "$GUI_USER" != "root" ] && id "$GUI_USER" >/dev/null 2>&1; then',
+      '  chown "$GUI_USER" "$TRAY_DIR/outbox" 2>/dev/null || true',
+      'else',
+      '  chown root:root "$TRAY_DIR/outbox" 2>/dev/null || true',
+      'fi',
+      'chmod 700 "$TRAY_DIR/outbox"',
       'if [ "$HEADLESS" = "0" ] && [ -f "$INSTALL_DIR/brand-icon.png" ]; then',
       '  cp "$INSTALL_DIR/brand-icon.png" "$TRAY_DIR/tray-icon.png" 2>/dev/null || true',
       '  chmod 644 "$TRAY_DIR/tray-icon.png" 2>/dev/null || true',
@@ -1302,20 +1414,25 @@ export class InstallerGeneratorService {
       '  fi',
       'fi',
       '',
-      '# Enroll with Vitrine Control Plane',
+      '# Enroll with Vitrine Control Plane (skip if valid agent-identity.json already exists on upgrade)',
       'HOSTNAME_VAL="$(hostname)"',
       'IP_ADDR="$(hostname -I 2>/dev/null | awk \'{print $1}\' || echo 127.0.0.1)"',
       'MAC_ADDR="$(ip link show 2>/dev/null | awk \'/link\\/ether/ {print $2; exit}\' || echo "")"',
-      'if [ -x "$INSTALL_DIR/vitrine-agent" ]; then',
-      '  HW_ENROLL_JSON="$("$INSTALL_DIR/vitrine-agent" --print-enroll-hw 2>/dev/null || echo \'{}\')"',
-      'else',
-      '  HW_ENROLL_JSON="$(python3 "$INSTALL_DIR/vitrine-companion.py" --print-enroll-hw 2>/dev/null || echo \'{}\')"',
-      'fi',
       'ENROLLED_OK="0"',
-      'ENROLL_JSON="$(python3 -c \'import json,sys; hw=json.loads(sys.argv[9]) if sys.argv[9].strip().startswith("{") else {}; d={"token":sys.argv[1],"enrollmentToken":sys.argv[1],"tenantId":sys.argv[2],"hostname":sys.argv[3],"osType":"linux","ipAddress":sys.argv[4] or "127.0.0.1","macAddress":sys.argv[5] or "","deviceId":sys.argv[6] or None,"trayThemeMode":sys.argv[7] or "system","agentVariant":sys.argv[8]}; d.update(hw); print(json.dumps(d))\' "$TOKEN" "$TENANT_ID" "$HOSTNAME_VAL" "$IP_ADDR" "$MAC_ADDR" "$TARGET_DEV_ID" "$THEME_MODE" ' + quoteBashLiteral(isHeadless ? 'posix-headless' : 'posix-desktop') + ' "$HW_ENROLL_JSON")"',
-      'ENROLL_RESP="$(python3 -c \'import ssl,sys,urllib.request; ctx=ssl._create_unverified_context() if sys.argv[3]=="--insecure" else ssl.create_default_context(); req=urllib.request.Request(sys.argv[1],data=sys.argv[2].encode("utf-8"),method="POST",headers={"Content-Type":"application/json"}); sys.stdout.write(urllib.request.urlopen(req,timeout=20,context=ctx).read().decode("utf-8"))\' "$VITRINE_URL/api/agent/enroll" "$ENROLL_JSON" "$INSECURE_FLAG" 2>/dev/null || true)"',
-      'if [ -n "$ENROLL_RESP" ]; then',
-      '  if python3 - "$ENROLL_RESP" "$VITRINE_URL" "$TENANT_ID" "$INSTALL_DIR/agent-identity.json" "$INSECURE_FLAG" "$SLUG" <<\'PYEOF\'',
+      'if [ -s "$INSTALL_DIR/agent-identity.json" ] && grep -Eq \'"(agentToken|agentAuthToken)"[[:space:]]*:[[:space:]]*"[^"]+"\' "$INSTALL_DIR/agent-identity.json" 2>/dev/null; then',
+      '  ENROLLED_OK="1"',
+      'else',
+      '  HW_ENROLL_JSON="{}"',
+      '  if [ -x "$INSTALL_DIR/vitrine-agent" ]; then',
+      '    HW_ENROLL_JSON="$("$INSTALL_DIR/vitrine-agent" --print-enroll-hw 2>/dev/null || echo \'{}\')"',
+      '  elif command -v python3 >/dev/null 2>&1 && [ -f "$INSTALL_DIR/vitrine-companion.py" ]; then',
+      '    HW_ENROLL_JSON="$(python3 "$INSTALL_DIR/vitrine-companion.py" --print-enroll-hw 2>/dev/null || echo \'{}\')"',
+      '  fi',
+      '  if command -v python3 >/dev/null 2>&1; then',
+      '    ENROLL_JSON="$(python3 -c \'import json,sys; hw=json.loads(sys.argv[9]) if sys.argv[9].strip().startswith("{") else {}; d={"token":sys.argv[1],"enrollmentToken":sys.argv[1],"tenantId":sys.argv[2],"hostname":sys.argv[3],"osType":"linux","ipAddress":sys.argv[4] or "127.0.0.1","macAddress":sys.argv[5] or "","deviceId":sys.argv[6] or None,"trayThemeMode":sys.argv[7] or "system","agentVariant":sys.argv[8]}; d.update(hw); print(json.dumps(d))\' "$TOKEN" "$TENANT_ID" "$HOSTNAME_VAL" "$IP_ADDR" "$MAC_ADDR" "$TARGET_DEV_ID" "$THEME_MODE" "$AGENT_VARIANT" "$HW_ENROLL_JSON")"',
+      '    ENROLL_RESP="$(python3 -c \'import ssl,sys,urllib.request; ctx=ssl._create_unverified_context() if sys.argv[3]=="--insecure" else ssl.create_default_context(); req=urllib.request.Request(sys.argv[1],data=sys.argv[2].encode("utf-8"),method="POST",headers={"Content-Type":"application/json"}); sys.stdout.write(urllib.request.urlopen(req,timeout=20,context=ctx).read().decode("utf-8"))\' "$VITRINE_URL/api/agent/enroll" "$ENROLL_JSON" "$INSECURE_FLAG" 2>/dev/null || true)"',
+      '    if [ -n "$ENROLL_RESP" ]; then',
+      '      if python3 - "$ENROLL_RESP" "$VITRINE_URL" "$TENANT_ID" "$INSTALL_DIR/agent-identity.json" "$INSECURE_FLAG" "$SLUG" <<\'PYEOF\'',
       'import json, os, sys',
       'resp = json.loads(sys.argv[1])',
       'tok = resp.get("agentToken") or resp.get("agentAuthToken")',
@@ -1326,7 +1443,33 @@ export class InstallerGeneratorService {
       '    sys.exit(0)',
       'sys.exit(1)',
       'PYEOF',
-      '  then ENROLLED_OK="1"; fi',
+      '      then ENROLLED_OK="1"; fi',
+      '    fi',
+      '  else',
+      '    E_DEV_JSON="null"',
+      '    if [ -n "$TARGET_DEV_ID" ]; then E_DEV_JSON="\\"$(json_esc_sh "$TARGET_DEV_ID")\\""; fi',
+      '    E_BASE=$(printf \'{"token":"%s","enrollmentToken":"%s","tenantId":"%s","hostname":"%s","osType":"linux","ipAddress":"%s","macAddress":"%s","deviceId":%s,"trayThemeMode":"%s","agentVariant":"%s"\' "$(json_esc_sh "$TOKEN")" "$(json_esc_sh "$TOKEN")" "$(json_esc_sh "$TENANT_ID")" "$(json_esc_sh "$HOSTNAME_VAL")" "$(json_esc_sh "${IP_ADDR:-127.0.0.1}")" "$(json_esc_sh "$MAC_ADDR")" "$E_DEV_JSON" "$(json_esc_sh "${THEME_MODE:-system}")" "$(json_esc_sh "$AGENT_VARIANT")")',
+      '    HW_INNER="$(printf "%s" "$HW_ENROLL_JSON" | tr -d "\\r\\n" | sed -n \'s/^[[:space:]]*{\\(.*\\)}[[:space:]]*$/\\1/p\')"',
+      '    if [ -n "$HW_INNER" ]; then ENROLL_JSON="${E_BASE},${HW_INNER}}"; else ENROLL_JSON="${E_BASE}}"; fi',
+      '    ENROLL_RESP=""',
+      '    if command -v curl >/dev/null 2>&1; then',
+      '      if [ -n "$INSECURE_FLAG" ]; then ENROLL_RESP="$(curl --insecure -fsSL --max-time 20 -X POST -H "Content-Type: application/json" -d "$ENROLL_JSON" "$VITRINE_URL/api/agent/enroll" 2>/dev/null || true)"; else ENROLL_RESP="$(curl -fsSL --max-time 20 -X POST -H "Content-Type: application/json" -d "$ENROLL_JSON" "$VITRINE_URL/api/agent/enroll" 2>/dev/null || true)"; fi',
+      '    elif command -v wget >/dev/null 2>&1; then',
+      '      if [ -n "$INSECURE_FLAG" ]; then ENROLL_RESP="$(wget --no-check-certificate -qO- --timeout=20 --header="Content-Type: application/json" --post-data="$ENROLL_JSON" "$VITRINE_URL/api/agent/enroll" 2>/dev/null || true)"; else ENROLL_RESP="$(wget -qO- --timeout=20 --header="Content-Type: application/json" --post-data="$ENROLL_JSON" "$VITRINE_URL/api/agent/enroll" 2>/dev/null || true)"; fi',
+      '    fi',
+      '    if [ -n "$ENROLL_RESP" ]; then',
+      '      R_TOK="$(json_str_field "$ENROLL_RESP" "agentToken")"',
+      '      [ -z "$R_TOK" ] && R_TOK="$(json_str_field "$ENROLL_RESP" "agentAuthToken")"',
+      '      R_DEV="$(json_str_field "$ENROLL_RESP" "deviceId")"',
+      '      if [ -n "$R_TOK" ] && [ -n "$R_DEV" ]; then',
+      '        INSEC_JSON="false"; [ "$INSECURE_FLAG" = "--insecure" ] && INSEC_JSON="true"',
+      '        TMP_ID="$INSTALL_DIR/agent-identity.json.tmp.$$"',
+      '        (umask 077 && printf \'{"deviceId":"%s","agentToken":"%s","agentAuthToken":"%s","vitrineServerUrl":"%s","tenantId":"%s","insecureTls":%s,"serviceSlug":"%s"}\' "$(json_esc_sh "$R_DEV")" "$(json_esc_sh "$R_TOK")" "$(json_esc_sh "$R_TOK")" "$(json_esc_sh "$VITRINE_URL")" "$(json_esc_sh "$TENANT_ID")" "$INSEC_JSON" "$(json_esc_sh "$SLUG")" > "$TMP_ID")',
+      '        chmod 600 "$TMP_ID" && mv -f "$TMP_ID" "$INSTALL_DIR/agent-identity.json"',
+      '        ENROLLED_OK="1"',
+      '      fi',
+      '    fi',
+      '  fi',
       'fi',
       'rm -f "$INSTALL_DIR/install-bootstrap.json"',
       '',
@@ -1352,45 +1495,39 @@ export class InstallerGeneratorService {
       'fi',
       '',
       'if [ "$HEADLESS" = "0" ]; then',
-      '  python3 - "$INSTALL_DIR/install-confirm.json" "$BRAND_NAME" "$TENANT_NAME" "$HOSTNAME_VAL" "$ENROLLED_OK" "$THEME_MODE" <<\'PYCONF\'',
+      '  if command -v python3 >/dev/null 2>&1; then',
+      '    python3 - "$INSTALL_DIR/install-confirm.json" "$BRAND_NAME" "$TENANT_NAME" "$HOSTNAME_VAL" "$ENROLLED_OK" "$THEME_MODE" <<\'PYCONF\'',
       'import json, os, sys',
       'with open(sys.argv[1], "w", encoding="utf-8") as f:',
       '    json.dump({"brandName": sys.argv[2], "tenantName": sys.argv[3], "hostname": sys.argv[4], "enrolled": sys.argv[5] == "1", "themeMode": sys.argv[6]}, f)',
       'os.chmod(sys.argv[1], 0o644)',
       'PYCONF',
-      '  GUI_USER="${SUDO_USER:-}"',
-      '  if [ -z "$GUI_USER" ] || [ "$GUI_USER" = "root" ]; then',
-      '    GUI_USER="$(loginctl list-sessions --no-legend 2>/dev/null | awk \'$3 != "" && $3 != "root" && $3 != "gdm" && $3 != "lightdm" && $3 != "sddm" {print $3; exit}\' || true)"',
-      '  fi',
-      '  if [ -z "$GUI_USER" ] || [ "$GUI_USER" = "root" ]; then',
-      '    for sock in /run/user/*/wayland-[0-9]* /run/user/*/bus; do',
-      '      if [ -S "$sock" ]; then',
-      '        CAND_UID="$(basename "$(dirname "$sock")")"',
-      '        CAND_USER="$(id -nu "$CAND_UID" 2>/dev/null || true)"',
-      '        if [ -n "$CAND_USER" ] && [ "$CAND_USER" != "root" ] && [ "$CAND_USER" != "gdm" ] && [ "$CAND_USER" != "lightdm" ]; then GUI_USER="$CAND_USER"; break; fi',
-      '      fi',
-      '    done',
-      '  fi',
-      '  if [ -z "$GUI_USER" ] || [ "$GUI_USER" = "root" ]; then',
-      '    RAW_WHO="$(who | awk \'{print $1; exit}\' || true)"',
-      '    case "$RAW_WHO" in [0-9]*) GUI_USER="$(id -nu "$RAW_WHO" 2>/dev/null || true)";; *) GUI_USER="$RAW_WHO";; esac',
+      '  else',
+      '    CONF_ENROLLED="false"; [ "$ENROLLED_OK" = "1" ] && CONF_ENROLLED="true"',
+      '    printf \'{"brandName":"%s","tenantName":"%s","hostname":"%s","enrolled":%s,"themeMode":"%s"}\' "$(json_esc_sh "$BRAND_NAME")" "$(json_esc_sh "$TENANT_NAME")" "$(json_esc_sh "$HOSTNAME_VAL")" "$CONF_ENROLLED" "$(json_esc_sh "$THEME_MODE")" > "$INSTALL_DIR/install-confirm.json"',
+      '    chmod 644 "$INSTALL_DIR/install-confirm.json"',
       '  fi',
       '  if [ -n "$GUI_USER" ] && [ "$GUI_USER" != "root" ] && id "$GUI_USER" >/dev/null 2>&1; then',
       '    GUI_UID="$(id -u "$GUI_USER")"',
       '    GUI_RT="/run/user/$GUI_UID"',
       '    if [ -d "$GUI_RT" ]; then',
-      '      GUI_DISP=""; GUI_WL=""',
+      '      GUI_DISP=""; GUI_WL=""; GUI_BUS=""',
       '      for s in "$GUI_RT"/wayland-[0-9]*; do [ -S "$s" ] && GUI_WL="$(basename "$s")" && break; done',
       '      if [ -n "${DISPLAY:-}" ]; then GUI_DISP="$DISPLAY"; elif [ -S /tmp/.X11-unix/X0 ]; then GUI_DISP=":0"; elif [ -S /tmp/.X11-unix/X1 ]; then GUI_DISP=":1"; fi',
+      '      [ -S "$GUI_RT/bus" ] && GUI_BUS="unix:path=$GUI_RT/bus"',
       '      if [ -n "$GUI_DISP" ] || [ -n "$GUI_WL" ]; then',
-      '        GUI_CMD=(env "XDG_RUNTIME_DIR=$GUI_RT")',
-      '        [ -n "$GUI_DISP" ] && GUI_CMD+=("DISPLAY=$GUI_DISP")',
-      '        [ -n "$GUI_WL" ] && GUI_CMD+=("WAYLAND_DISPLAY=$GUI_WL")',
-      '        [ -S "$GUI_RT/bus" ] && GUI_CMD+=("DBUS_SESSION_BUS_ADDRESS=unix:path=$GUI_RT/bus")',
-      '        nohup su -s /bin/sh "$GUI_USER" -c "${GUI_CMD[*]} python3 ${INSTALL_DIR}/vitrine-install-confirm.py >/dev/null 2>&1 &" >/dev/null 2>&1 || true',
-      '        if [ "$TRAY_ENABLED" = "1" ]; then',
-      '          pkill -f "${INSTALL_DIR}/vitrine-tray.py" >/dev/null 2>&1 || true',
-      '          nohup su -s /bin/sh "$GUI_USER" -c "${GUI_CMD[*]} python3 ${INSTALL_DIR}/vitrine-tray.py >/dev/null 2>&1 &" >/dev/null 2>&1 || true',
+      '        if [ "$TRAY_ENABLED" = "1" ]; then pkill -f "${INSTALL_DIR}/vitrine-tray.py" >/dev/null 2>&1 || true; fi',
+      '        if command -v python3 >/dev/null 2>&1; then',
+      '          RUN_CONFIRM=""',
+      '          [ -f "$INSTALL_DIR/vitrine-install-confirm.py" ] && RUN_CONFIRM="1"',
+      '          su -s /bin/sh "$GUI_USER" -c \'',
+      '            export XDG_RUNTIME_DIR="$1"',
+      '            [ -n "$2" ] && export DISPLAY="$2"',
+      '            [ -n "$3" ] && export WAYLAND_DISPLAY="$3"',
+      '            [ -n "$4" ] && export DBUS_SESSION_BUS_ADDRESS="$4"',
+      '            [ -n "$5" ] && nohup python3 "$6/vitrine-install-confirm.py" >/dev/null 2>&1 &',
+      '            [ "$7" = "1" ] && [ -f "$6/vitrine-tray.py" ] && nohup python3 "$6/vitrine-tray.py" >/dev/null 2>&1 &',
+      '          \' sh "$GUI_RT" "$GUI_DISP" "$GUI_WL" "$GUI_BUS" "$RUN_CONFIRM" "$INSTALL_DIR" "$TRAY_ENABLED" >/dev/null 2>&1 || true',
       '        fi',
       '      fi',
       '    fi',
@@ -1401,7 +1538,7 @@ export class InstallerGeneratorService {
     ].join('\n');
 
     const prerm = [
-      '#!/usr/bin/env bash',
+      '#!/bin/sh',
       `SLUG=${quoteBashLiteral(slug)}`,
       `INSTALL_DIR=${quoteBashLiteral(installDir)}`,
       'if [ "${1:-}" = "remove" ] || [ "${1:-}" = "0" ]; then',
@@ -1416,7 +1553,7 @@ export class InstallerGeneratorService {
     ].join('\n');
 
     const postrm = [
-      '#!/usr/bin/env bash',
+      '#!/bin/sh',
       `SLUG=${quoteBashLiteral(slug)}`,
       `INSTALL_DIR=${quoteBashLiteral(installDir)}`,
       'if [ "${1:-}" = "purge" ] || [ "${1:-}" = "remove" ] || [ "${1:-}" = "0" ]; then',
@@ -1439,7 +1576,7 @@ export class InstallerGeneratorService {
       format,
       arch,
       packageName: pkgName,
-      version: '3.1.0',
+      version: APP_VERSION,
       release: '1',
       summary: `${cleanBrand} Endpoint Management & Support Agent`,
       description: `Managed endpoint telemetry, automation, and remote support agent for ${cleanBrand}${ctx.tenantName ? ` (${ctx.tenantName})` : ''}.`,
@@ -1557,39 +1694,84 @@ export class InstallerGeneratorService {
       'http_get_file() {',
       '  if command -v curl >/dev/null 2>&1; then',
       '    if [ -n "$CURL_TLS_FLAG" ]; then curl --insecure -fsSL "$1" -o "$2"; else curl -fsSL "$1" -o "$2"; fi',
-      '  else',
+      '  elif command -v wget >/dev/null 2>&1; then',
+      '    if [ -n "$CURL_TLS_FLAG" ]; then wget --no-check-certificate -qO "$2" "$1"; else wget -qO "$2" "$1"; fi',
+      '  elif command -v python3 >/dev/null 2>&1; then',
       '    python3 -c \'import ssl,sys,urllib.request; ctx=ssl._create_unverified_context() if sys.argv[3]=="--insecure" else ssl.create_default_context(); r=urllib.request.urlopen(urllib.request.Request(sys.argv[1],method="GET"),timeout=30,context=ctx); open(sys.argv[2],"wb").write(r.read())\' "$1" "$2" "$CURL_TLS_FLAG"',
+      '  else',
+      '    return 1',
       '  fi',
       '}',
       'http_post_json() {',
       '  if command -v curl >/dev/null 2>&1; then',
       '    if [ -n "$CURL_TLS_FLAG" ]; then curl --insecure -fsSL -X POST "$1" -H "Content-Type: application/json" -d "$2"; else curl -fsSL -X POST "$1" -H "Content-Type: application/json" -d "$2"; fi',
-      '  else',
+      '  elif command -v wget >/dev/null 2>&1; then',
+      '    if [ -n "$CURL_TLS_FLAG" ]; then wget --no-check-certificate -qO- --header="Content-Type: application/json" --post-data="$2" "$1"; else wget -qO- --header="Content-Type: application/json" --post-data="$2" "$1"; fi',
+      '  elif command -v python3 >/dev/null 2>&1; then',
       '    python3 -c \'import ssl,sys,urllib.request; ctx=ssl._create_unverified_context() if sys.argv[3]=="--insecure" else ssl.create_default_context(); req=urllib.request.Request(sys.argv[1],data=sys.argv[2].encode("utf-8"),method="POST",headers={"Content-Type":"application/json"}); sys.stdout.write(urllib.request.urlopen(req,timeout=30,context=ctx).read().decode("utf-8"))\' "$1" "$2" "$CURL_TLS_FLAG"',
+      '  else',
+      '    return 1',
       '  fi',
       '}',
+      'json_esc_sh() {',
+      '  printf "%s" "$1" | tr "\\r\\n\\t" "   " | sed \'s/\\\\/\\\\\\\\/g; s/"/\\\\"/g\'',
+      '}',
+      'json_str_field() {',
+      '  printf "%s" "$1" | sed -n "s/.*\\"$2\\"[[:space:]]*:[[:space:]]*\\"\\([^\\"]*\\)\\".*/\\1/p" | head -n 1',
+      '}',
       '',
+      ...(vars.isQuickSupport
+        ? []
+        : [
+            'GUI_USER="${SUDO_USER:-}"',
+            ...(isHeadless
+              ? []
+              : [
+                  'if [ -z "$GUI_USER" ] || [ "$GUI_USER" = "root" ]; then',
+                  '  GUI_USER="$(loginctl list-sessions --no-legend 2>/dev/null | awk \'$3 != "" && $3 != "root" && $3 != "gdm" && $3 != "lightdm" && $3 != "sddm" {print $3; exit}\' || true)"',
+                  'fi',
+                  'if [ -z "$GUI_USER" ] || [ "$GUI_USER" = "root" ]; then',
+                  '  for sock in /run/user/*/wayland-[0-9]* /run/user/*/bus; do',
+                  '    if [ -S "$sock" ]; then',
+                  '      CAND_UID="$(basename "$(dirname "$sock")")"',
+                  '      CAND_USER="$(id -nu "$CAND_UID" 2>/dev/null || true)"',
+                  '      if [ -n "$CAND_USER" ] && [ "$CAND_USER" != "root" ] && [ "$CAND_USER" != "gdm" ] && [ "$CAND_USER" != "lightdm" ] && [ "$CAND_USER" != "sddm" ]; then GUI_USER="$CAND_USER"; break; fi',
+                  '    fi',
+                  '  done',
+                  'fi',
+                  'if [ -z "$GUI_USER" ] || [ "$GUI_USER" = "root" ]; then',
+                  '  RAW_WHO="$(who 2>/dev/null | awk \'{print $1; exit}\' || true)"',
+                  '  case "$RAW_WHO" in ""|root|gdm|lightdm|sddm) ;; [0-9]*) GUI_USER="$(id -nu "$RAW_WHO" 2>/dev/null || true)" ;; *) GUI_USER="$RAW_WHO" ;; esac',
+                  'fi'
+                ])
+          ]),
       vars.isQuickSupport ? 'umask 077' : 'umask 022',
       'mkdir -p "$INSTALL_DIR" "$TRAY_DIR/inbox" "$TRAY_DIR/outbox"',
       ...(vars.isQuickSupport
         ? ['chmod 700 "$INSTALL_DIR" "$TRAY_DIR" "$TRAY_DIR/inbox" "$TRAY_DIR/outbox"']
         : [
+            'chown root:root "$TRAY_DIR" "$TRAY_DIR/inbox" 2>/dev/null || true',
             'chmod 755 "$INSTALL_DIR" "/var/lib/${SERVICE_NAME}" "$TRAY_DIR" "$TRAY_DIR/inbox"',
-            'chmod 1777 "$TRAY_DIR/outbox"'
+            'if [ -n "$GUI_USER" ] && [ "$GUI_USER" != "root" ] && id "$GUI_USER" >/dev/null 2>&1; then',
+            '  chown "$GUI_USER" "$TRAY_DIR/outbox" 2>/dev/null || true',
+            'else',
+            '  chown root:root "$TRAY_DIR/outbox" 2>/dev/null || true',
+            'fi',
+            'chmod 700 "$TRAY_DIR/outbox"'
           ]),
       '',
       'ARCH="$(uname -m)"',
       'MESH_TYPE=6',
       'if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then MESH_TYPE=25; fi',
       '',
-      'if [ -n "$MESH_GROUP_ID" ]; then',
+      'if [ -n "$MESH_SERVER_URL" ] && [ -n "$MESH_GROUP_ID" ]; then',
       '  http_get_file "$MESH_SERVER_URL/meshsettings?id=$MESH_GROUP_ID" "$INSTALL_DIR/meshagent.msh" || true',
       'fi',
       '',
       ...(vars.skipMeshAgentDownload
         ? ['# Companion-only deployment over live MeshCentral tunnel (leaving existing MeshAgent untouched)']
         : [
-            'if http_get_file "$MESH_SERVER_URL/meshagents?id=$MESH_TYPE" "$INSTALL_DIR/meshagent" 2>/dev/null; then',
+            'if [ -n "$MESH_SERVER_URL" ] && http_get_file "$MESH_SERVER_URL/meshagents?id=$MESH_TYPE" "$INSTALL_DIR/meshagent" 2>/dev/null; then',
             '  if [ -s "$INSTALL_DIR/meshagent" ]; then',
             '    chmod 755 "$INSTALL_DIR/meshagent"',
             ...(vars.isQuickSupport
@@ -1687,20 +1869,24 @@ export class InstallerGeneratorService {
                 ]),
             ''
           ]),
-      '# Enroll with VitrineRMM Control Plane (including full hardware/role telemetry)',
+      '# Enroll with VitrineRMM Control Plane (including full hardware/role telemetry; skip on upgrade if enrolled)',
       'HOSTNAME_VAL="$(hostname)"',
-      'IP_ADDR="$(hostname -I 2>/dev/null | awk \'{print $1}\')"',
-      'MAC_ADDR="$(ip link show 2>/dev/null | awk \'/link\\/ether/ {print $2; exit}\')"',
-      'if [ "$USE_NATIVE_BIN" = "1" ]; then',
-      '  HW_ENROLL_JSON="$("$INSTALL_DIR/vitrine-agent" --print-enroll-hw 2>/dev/null || echo \'{}\')"',
-      'else',
-      '  HW_ENROLL_JSON="$(python3 "$INSTALL_DIR/vitrine-companion.py" --print-enroll-hw 2>/dev/null || echo \'{}\')"',
-      'fi',
-      '',
+      'IP_ADDR="$(hostname -I 2>/dev/null | awk \'{print $1}\' || true)"',
+      'MAC_ADDR="$(ip link show 2>/dev/null | awk \'/link\\/ether/ {print $2; exit}\' || true)"',
       'ENROLLED_OK="0"',
-      'ENROLL_JSON="$(python3 -c \'import json,sys; hw=json.loads(sys.argv[9]) if sys.argv[9].strip().startswith("{") else {}; d={"token":sys.argv[1],"enrollmentToken":sys.argv[1],"tenantId":sys.argv[2],"hostname":sys.argv[3],"osType":"linux","ipAddress":sys.argv[4] or "127.0.0.1","macAddress":sys.argv[5] or "","deviceId":sys.argv[6] or None,"trayThemeMode":sys.argv[7] or "system","agentVariant":sys.argv[8]}; d.update(hw); print(json.dumps(d))\' "$ENROLLMENT_TOKEN" "$TENANT_ID" "$HOSTNAME_VAL" "$IP_ADDR" "$MAC_ADDR" ' + quoteBashLiteral(vars.targetDeviceId || '') + ' "$TRAY_THEME" ' + quoteBashLiteral(agentVariantLabel) + ' "$HW_ENROLL_JSON")"',
-      'if ENROLL_RESP="$(http_post_json "$VITRINE_SERVER_URL/api/agent/enroll" "$ENROLL_JSON" 2>/dev/null)"; then',
-      '  if python3 - "$ENROLL_RESP" "$VITRINE_SERVER_URL" "$TENANT_ID" "$INSTALL_DIR/agent-identity.json" "$CURL_TLS_FLAG" "$SERVICE_NAME" <<\'PYEOF\'',
+      'if [ -s "$INSTALL_DIR/agent-identity.json" ] && grep -Eq \'"(agentToken|agentAuthToken)"[[:space:]]*:[[:space:]]*"[^"]+"\' "$INSTALL_DIR/agent-identity.json" 2>/dev/null; then',
+      '  ENROLLED_OK="1"',
+      'else',
+      '  HW_ENROLL_JSON="{}"',
+      '  if [ "$USE_NATIVE_BIN" = "1" ]; then',
+      '    HW_ENROLL_JSON="$("$INSTALL_DIR/vitrine-agent" --print-enroll-hw 2>/dev/null || echo \'{}\')"',
+      '  elif command -v python3 >/dev/null 2>&1; then',
+      '    HW_ENROLL_JSON="$(python3 "$INSTALL_DIR/vitrine-companion.py" --print-enroll-hw 2>/dev/null || echo \'{}\')"',
+      '  fi',
+      '  if command -v python3 >/dev/null 2>&1; then',
+      '    ENROLL_JSON="$(python3 -c \'import json,sys; hw=json.loads(sys.argv[9]) if sys.argv[9].strip().startswith("{") else {}; d={"token":sys.argv[1],"enrollmentToken":sys.argv[1],"tenantId":sys.argv[2],"hostname":sys.argv[3],"osType":"linux","ipAddress":sys.argv[4] or "127.0.0.1","macAddress":sys.argv[5] or "","deviceId":sys.argv[6] or None,"trayThemeMode":sys.argv[7] or "system","agentVariant":sys.argv[8]}; d.update(hw); print(json.dumps(d))\' "$ENROLLMENT_TOKEN" "$TENANT_ID" "$HOSTNAME_VAL" "$IP_ADDR" "$MAC_ADDR" ' + quoteBashLiteral(vars.targetDeviceId || '') + ' "$TRAY_THEME" ' + quoteBashLiteral(agentVariantLabel) + ' "$HW_ENROLL_JSON")"',
+      '    if ENROLL_RESP="$(http_post_json "$VITRINE_SERVER_URL/api/agent/enroll" "$ENROLL_JSON" 2>/dev/null)"; then',
+      '      if python3 - "$ENROLL_RESP" "$VITRINE_SERVER_URL" "$TENANT_ID" "$INSTALL_DIR/agent-identity.json" "$CURL_TLS_FLAG" "$SERVICE_NAME" <<\'PYEOF\'',
       'import json, os, sys',
       'resp = json.loads(sys.argv[1])',
       'tok = resp.get("agentToken") or resp.get("agentAuthToken")',
@@ -1720,7 +1906,29 @@ export class InstallerGeneratorService {
       '    sys.exit(0)',
       'sys.exit(1)',
       'PYEOF',
-      '  then ENROLLED_OK="1"; fi',
+      '      then ENROLLED_OK="1"; fi',
+      '    fi',
+      '  else',
+      `    TARGET_DEV_VAL=${quoteBashLiteral(vars.targetDeviceId || '')}`,
+      `    AGENT_VAR_VAL=${quoteBashLiteral(agentVariantLabel)}`,
+      '    E_DEV_JSON="null"',
+      '    if [ -n "$TARGET_DEV_VAL" ]; then E_DEV_JSON="\\"$(json_esc_sh "$TARGET_DEV_VAL")\\""; fi',
+      '    E_BASE=$(printf \'{"token":"%s","enrollmentToken":"%s","tenantId":"%s","hostname":"%s","osType":"linux","ipAddress":"%s","macAddress":"%s","deviceId":%s,"trayThemeMode":"%s","agentVariant":"%s"\' "$(json_esc_sh "$ENROLLMENT_TOKEN")" "$(json_esc_sh "$ENROLLMENT_TOKEN")" "$(json_esc_sh "$TENANT_ID")" "$(json_esc_sh "$HOSTNAME_VAL")" "$(json_esc_sh "${IP_ADDR:-127.0.0.1}")" "$(json_esc_sh "$MAC_ADDR")" "$E_DEV_JSON" "$(json_esc_sh "${TRAY_THEME:-system}")" "$(json_esc_sh "$AGENT_VAR_VAL")")',
+      '    HW_INNER="$(printf "%s" "$HW_ENROLL_JSON" | tr -d "\\r\\n" | sed -n \'s/^[[:space:]]*{\\(.*\\)}[[:space:]]*$/\\1/p\')"',
+      '    if [ -n "$HW_INNER" ]; then ENROLL_JSON="${E_BASE},${HW_INNER}}"; else ENROLL_JSON="${E_BASE}}"; fi',
+      '    if ENROLL_RESP="$(http_post_json "$VITRINE_SERVER_URL/api/agent/enroll" "$ENROLL_JSON" 2>/dev/null)" && [ -n "$ENROLL_RESP" ]; then',
+      '      R_TOK="$(json_str_field "$ENROLL_RESP" "agentToken")"',
+      '      [ -z "$R_TOK" ] && R_TOK="$(json_str_field "$ENROLL_RESP" "agentAuthToken")"',
+      '      R_DEV="$(json_str_field "$ENROLL_RESP" "deviceId")"',
+      '      if [ -n "$R_TOK" ] && [ -n "$R_DEV" ]; then',
+      '        INSEC_JSON="false"; [ "$CURL_TLS_FLAG" = "--insecure" ] && INSEC_JSON="true"',
+      '        TMP_ID="$INSTALL_DIR/agent-identity.json.tmp.$$"',
+      '        (umask 077 && printf \'{"deviceId":"%s","agentToken":"%s","agentAuthToken":"%s","vitrineServerUrl":"%s","tenantId":"%s","insecureTls":%s,"serviceSlug":"%s"}\' "$(json_esc_sh "$R_DEV")" "$(json_esc_sh "$R_TOK")" "$(json_esc_sh "$R_TOK")" "$(json_esc_sh "$VITRINE_SERVER_URL")" "$(json_esc_sh "$TENANT_ID")" "$INSEC_JSON" "$(json_esc_sh "$SERVICE_NAME")" > "$TMP_ID")',
+      '        chmod 600 "$TMP_ID" && mv -f "$TMP_ID" "$INSTALL_DIR/agent-identity.json"',
+      '        ENROLLED_OK="1"',
+      '      fi',
+      '    fi',
+      '  fi',
       'fi',
       '',
       ...(vars.isQuickSupport
@@ -1730,7 +1938,7 @@ export class InstallerGeneratorService {
             'else',
             '  nohup python3 "$INSTALL_DIR/vitrine-companion.py" >/dev/null 2>&1 &',
             'fi',
-            'if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then',
+            'if { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; } && command -v python3 >/dev/null 2>&1; then',
             '  nohup python3 "$INSTALL_DIR/vitrine-tray.py" --quicksupport --code "${SESSION_CODE:-$ENROLLMENT_TOKEN}" >/dev/null 2>&1 &',
             'fi'
           ]
@@ -1739,29 +1947,25 @@ export class InstallerGeneratorService {
             'if [ "$USE_NATIVE_BIN" = "1" ]; then',
             `  EXEC_START="\${INSTALL_DIR}/vitrine-agent${isHeadless ? ' --headless' : ''}"`,
             'fi',
+            'UNIT_DESC="$(printf "%s Endpoint Telemetry & Task Companion" "$SAFE_UNIT_BRAND" | tr "\\r\\n" "  ")"',
+            'UNIT_EXEC="$(printf "%s" "$EXEC_START" | tr -d "\\r\\n")"',
             'if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then',
             '  UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}-companion.service"',
-            '  cat > "$UNIT_PATH" <<\'EOF\'',
+            '  cat > "$UNIT_PATH" <<EOF',
             '[Unit]',
-            'Description=__VITRINE_DESC__',
+            'Description=${UNIT_DESC}',
             'After=network-online.target',
             '',
             '[Service]',
             'Type=simple',
-            'ExecStart=__VITRINE_EXEC__',
+            'ExecStart=${UNIT_EXEC}',
             'Restart=always',
             'RestartSec=10',
+            'KillMode=process',
             '',
             '[Install]',
             'WantedBy=multi-user.target',
             'EOF',
-            '  python3 - "$UNIT_PATH" "$SAFE_UNIT_BRAND Endpoint Telemetry & Task Companion" "$EXEC_START" <<\'PYUNIT\'',
-            'import sys',
-            'p, desc, exec_p = sys.argv[1], sys.argv[2].replace("\\n", " ").replace("\\r", " "), sys.argv[3].replace("\\n", "").replace("\\r", "")',
-            'with open(p, "r") as f: data = f.read()',
-            'data = data.replace("__VITRINE_DESC__", desc).replace("__VITRINE_EXEC__", exec_p)',
-            'with open(p, "w") as f: f.write(data)',
-            'PYUNIT',
             '  chmod 644 "$UNIT_PATH"',
             '  systemctl daemon-reload || true',
             '  (systemctl enable "${SERVICE_NAME}-companion.service" && systemctl restart "${SERVICE_NAME}-companion.service") || nohup $EXEC_START >/dev/null 2>&1 &',
@@ -1788,47 +1992,39 @@ export class InstallerGeneratorService {
                   '  fi',
                   'fi',
                   'if [ -f "$TRAY_DIR/tray-icon.png" ]; then cp "$TRAY_DIR/tray-icon.png" "$INSTALL_DIR/brand-icon.png" 2>/dev/null || true; fi',
-                  'python3 - "$INSTALL_DIR/install-confirm.json" "$BRAND_NAME" ' + quoteBashLiteral(vars.tenantName || '') + ' "$HOSTNAME_VAL" "$ENROLLED_OK" "$TRAY_THEME" <<\'PYCONFJSON\'',
+                  'if command -v python3 >/dev/null 2>&1; then',
+                  '  python3 - "$INSTALL_DIR/install-confirm.json" "$BRAND_NAME" ' + quoteBashLiteral(vars.tenantName || '') + ' "$HOSTNAME_VAL" "$ENROLLED_OK" "$TRAY_THEME" <<\'PYCONFJSON\'',
                   'import json, os, sys',
                   'with open(sys.argv[1], "w", encoding="utf-8") as f:',
                   '    json.dump({"brandName": sys.argv[2], "tenantName": sys.argv[3], "hostname": sys.argv[4], "enrolled": sys.argv[5] == "1", "themeMode": sys.argv[6]}, f)',
                   'os.chmod(sys.argv[1], 0o644)',
                   'PYCONFJSON',
+                  'else',
+                  '  CONF_ENROLLED="false"; [ "$ENROLLED_OK" = "1" ] && CONF_ENROLLED="true"',
+                  '  printf \'{"brandName":"%s","tenantName":"%s","hostname":"%s","enrolled":%s,"themeMode":"%s"}\' "$(json_esc_sh "$BRAND_NAME")" "$(json_esc_sh ' + quoteBashLiteral(vars.tenantName || '') + ')" "$(json_esc_sh "$HOSTNAME_VAL")" "$CONF_ENROLLED" "$(json_esc_sh "$TRAY_THEME")" > "$INSTALL_DIR/install-confirm.json"',
+                  '  chmod 644 "$INSTALL_DIR/install-confirm.json"',
+                  'fi',
                   'pkill -f "${INSTALL_DIR}/vitrine-tray.py" >/dev/null 2>&1 || true',
-                  'GUI_USER="${SUDO_USER:-}"',
-                  'if [ -z "$GUI_USER" ] || [ "$GUI_USER" = "root" ]; then',
-                  '  GUI_USER="$(loginctl list-sessions --no-legend 2>/dev/null | awk \'$3 != "" && $3 != "root" && $3 != "gdm" && $3 != "lightdm" && $3 != "sddm" {print $3; exit}\' || true)"',
-                  'fi',
-                  'if [ -z "$GUI_USER" ] || [ "$GUI_USER" = "root" ]; then',
-                  '  for sock in /run/user/*/wayland-[0-9]* /run/user/*/bus; do',
-                  '    if [ -S "$sock" ]; then',
-                  '      CAND_UID="$(basename "$(dirname "$sock")")"',
-                  '      CAND_USER="$(id -nu "$CAND_UID" 2>/dev/null || true)"',
-                  '      if [ -n "$CAND_USER" ] && [ "$CAND_USER" != "root" ] && [ "$CAND_USER" != "gdm" ] && [ "$CAND_USER" != "lightdm" ]; then GUI_USER="$CAND_USER"; break; fi',
-                  '    fi',
-                  '  done',
-                  'fi',
-                  'if [ -z "$GUI_USER" ] || [ "$GUI_USER" = "root" ]; then',
-                  '  RAW_WHO="$(who | awk \'{print $1; exit}\' || true)"',
-                  '  case "$RAW_WHO" in [0-9]*) GUI_USER="$(id -nu "$RAW_WHO" 2>/dev/null || true)";; *) GUI_USER="$RAW_WHO";; esac',
-                  'fi',
-                  'if [ -n "$GUI_USER" ] && [ "$GUI_USER" != "root" ] && id "$GUI_USER" >/dev/null 2>&1; then',
+                  'if [ -n "$GUI_USER" ] && [ "$GUI_USER" != "root" ] && id "$GUI_USER" >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then',
                   '  GUI_UID="$(id -u "$GUI_USER")"',
                   '  GUI_RT="/run/user/$GUI_UID"',
                   '  if [ -d "$GUI_RT" ]; then',
                   '    GUI_DISP=""',
                   '    GUI_WL=""',
+                  '    GUI_BUS=""',
                   '    for s in "$GUI_RT"/wayland-[0-9]*; do [ -S "$s" ] && GUI_WL="$(basename "$s")" && break; done',
                   '    if [ -n "${DISPLAY:-}" ]; then GUI_DISP="$DISPLAY"; elif [ -S /tmp/.X11-unix/X0 ]; then GUI_DISP=":0"; elif [ -S /tmp/.X11-unix/X1 ]; then GUI_DISP=":1"; fi',
+                  '    [ -S "$GUI_RT/bus" ] && GUI_BUS="unix:path=$GUI_RT/bus"',
                   '    if [ -n "$GUI_DISP" ] || [ -n "$GUI_WL" ]; then',
-                  '      GUI_CMD=(env "XDG_RUNTIME_DIR=$GUI_RT")',
-                  '      [ -n "$GUI_DISP" ] && GUI_CMD+=("DISPLAY=$GUI_DISP")',
-                  '      [ -n "$GUI_WL" ] && GUI_CMD+=("WAYLAND_DISPLAY=$GUI_WL")',
-                  '      [ -S "$GUI_RT/bus" ] && GUI_CMD+=("DBUS_SESSION_BUS_ADDRESS=unix:path=$GUI_RT/bus")',
-                  '      nohup su -s /bin/sh "$GUI_USER" -c "${GUI_CMD[*]} python3 ${INSTALL_DIR}/vitrine-install-confirm.py >/dev/null 2>&1 &" >/dev/null 2>&1 || true',
-                  '      if [ "$TRAY_ENABLED" = "1" ]; then',
-                  '        nohup su -s /bin/sh "$GUI_USER" -c "${GUI_CMD[*]} python3 ${INSTALL_DIR}/vitrine-tray.py >/dev/null 2>&1 &" >/dev/null 2>&1 || true',
-                  '      fi',
+                  '      RUN_CONFIRM=""; [ -f "$INSTALL_DIR/vitrine-install-confirm.py" ] && RUN_CONFIRM="1"',
+                  '      su -s /bin/sh "$GUI_USER" -c \'',
+                  '        export XDG_RUNTIME_DIR="$1"',
+                  '        [ -n "$2" ] && export DISPLAY="$2"',
+                  '        [ -n "$3" ] && export WAYLAND_DISPLAY="$3"',
+                  '        [ -n "$4" ] && export DBUS_SESSION_BUS_ADDRESS="$4"',
+                  '        [ -n "$5" ] && nohup python3 "$6/vitrine-install-confirm.py" >/dev/null 2>&1 &',
+                  '        [ "$7" = "1" ] && [ -f "$6/vitrine-tray.py" ] && nohup python3 "$6/vitrine-tray.py" >/dev/null 2>&1 &',
+                  '      \' sh "$GUI_RT" "$GUI_DISP" "$GUI_WL" "$GUI_BUS" "$RUN_CONFIRM" "$INSTALL_DIR" "$TRAY_ENABLED" >/dev/null 2>&1 || true',
                   '    fi',
                   '  fi',
                   'fi'
@@ -1851,6 +2047,13 @@ export class InstallerGeneratorService {
     tenantId: string;
     serviceName: string;
     trayThemeMode: 'system' | 'dark' | 'light';
+    trayEnabled?: boolean;
+    trayTooltip?: string;
+    trayIconUrl?: string;
+    traySupportUrl?: string;
+    traySupportPhone?: string;
+    traySupportEmail?: string;
+    trayMenuItems?: TrayMenuItem[];
     isQuickSupport: boolean;
     lapsAutoCreate?: number;
     lapsAccountName?: string;
@@ -1865,6 +2068,32 @@ export class InstallerGeneratorService {
     const safeService = vars.serviceName.toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'vitrineagent';
     const plistLabel = `com.${safeService}.companion`;
     const sleepSec = Math.max(10, Math.min(3600, Math.round(Number(vars.telemetryIntervalSec || 25))));
+    const macConfigJson = JSON.stringify({
+      BrandName: cleanBrand,
+      brandName: cleanBrand,
+      ServiceName: safeService,
+      serviceSlug: safeService,
+      VitrineServerUrl: vars.vitrineServerUrl,
+      TelemetryIntervalSec: sleepSec,
+      AllowSelfSignedTls: Boolean(vars.allowSelfSignedTls),
+      IconUrl: vars.trayIconUrl || '',
+      iconUrl: vars.trayIconUrl || '',
+      ThemeMode: vars.trayThemeMode || 'system',
+      themeMode: vars.trayThemeMode || 'system',
+      TrayEnabled: vars.trayEnabled !== false,
+      enabled: vars.trayEnabled !== false,
+      Tooltip: vars.trayTooltip || `${cleanBrand} Support`,
+      trayTooltip: vars.trayTooltip || `${cleanBrand} Support`,
+      SupportUrl: vars.traySupportUrl || '',
+      supportUrl: vars.traySupportUrl || '',
+      SupportPhone: vars.traySupportPhone || '',
+      supportPhone: vars.traySupportPhone || '',
+      SupportEmail: vars.traySupportEmail || '',
+      supportEmail: vars.traySupportEmail || '',
+      MenuItems: vars.trayMenuItems || getDefaultTrayMenuItems(),
+      menuItems: vars.trayMenuItems || getDefaultTrayMenuItems(),
+      isQuickSupport: Boolean(vars.isQuickSupport)
+    });
 
     const lines = [
       '#!/usr/bin/env bash',
@@ -1890,6 +2119,7 @@ export class InstallerGeneratorService {
       `ENROLLMENT_TOKEN=${quoteBashLiteral(vars.enrollmentToken)}`,
       `TENANT_ID=${quoteBashLiteral(vars.tenantId)}`,
       `TRAY_THEME=${quoteBashLiteral(vars.trayThemeMode)}`,
+      `TRAY_ICON_URL=${quoteBashLiteral(vars.trayIconUrl || '')}`,
       `SERVICE_SLUG=${quoteBashLiteral(safeService)}`,
       `PLIST_LABEL=${quoteBashLiteral(plistLabel)}`,
       `LAPS_AUTO_CREATE=${quoteBashLiteral(String(vars.lapsAutoCreate ?? 1))}`,
@@ -1900,20 +2130,58 @@ export class InstallerGeneratorService {
         : 'INSTALL_DIR="/Library/Application Support/${SERVICE_SLUG}"',
       '',
       'umask 077',
-      'mkdir -p "$INSTALL_DIR"',
-      'chmod 700 "$INSTALL_DIR"',
+      'mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/tray/inbox" "$INSTALL_DIR/tray/outbox"',
+      ...(vars.isQuickSupport
+        ? ['chmod 700 "$INSTALL_DIR" "$INSTALL_DIR/tray" "$INSTALL_DIR/tray/inbox" "$INSTALL_DIR/tray/outbox"']
+        : [
+            'chmod 755 "$INSTALL_DIR" "$INSTALL_DIR/tray" "$INSTALL_DIR/tray/inbox"',
+            'chown root:wheel "$INSTALL_DIR/tray" "$INSTALL_DIR/tray/inbox" 2>/dev/null || true',
+            'CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"',
+            'if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then',
+            '  chown "$CONSOLE_USER" "$INSTALL_DIR/tray/outbox" 2>/dev/null || true',
+            'else',
+            '  chown root:wheel "$INSTALL_DIR/tray/outbox" 2>/dev/null || true',
+            'fi',
+            'chmod 700 "$INSTALL_DIR/tray/outbox"'
+          ]),
+      '',
+      '# Write initial Companion & Tray policy configuration before helper startup',
+      "cat > \"$INSTALL_DIR/companion-config.json\" <<'VITRINE_MAC_CFG_EOF'",
+      macConfigJson,
+      'VITRINE_MAC_CFG_EOF',
+      "cat > \"$INSTALL_DIR/tray/tray-config.json\" <<'VITRINE_MAC_TRAY_EOF'",
+      macConfigJson,
+      'VITRINE_MAC_TRAY_EOF',
+      vars.isQuickSupport
+        ? 'chmod 600 "$INSTALL_DIR/companion-config.json" "$INSTALL_DIR/tray/tray-config.json"'
+        : 'chmod 644 "$INSTALL_DIR/companion-config.json" "$INSTALL_DIR/tray/tray-config.json"',
+      '',
+      'if [ -n "$TRAY_ICON_URL" ]; then',
+      '  ICON_DL="$TRAY_ICON_URL"',
+      '  case "$ICON_DL" in',
+      '    http://*|https://*) ;;',
+      '    /*) ICON_DL="${VITRINE_SERVER_URL%/}$ICON_DL" ;;',
+      '    *) ICON_DL="${VITRINE_SERVER_URL%/}/$ICON_DL" ;;',
+      '  esac',
+      `  if curl ${curlTlsFlag}-fsSL --max-time 15 "$ICON_DL" -o "$INSTALL_DIR/tray/tray-icon.png" 2>/dev/null && [ -s "$INSTALL_DIR/tray/tray-icon.png" ]; then`,
+      '    chmod 644 "$INSTALL_DIR/tray/tray-icon.png" 2>/dev/null || true',
+      '  else',
+      '    rm -f "$INSTALL_DIR/tray/tray-icon.png"',
+      '  fi',
+      'fi',
+      '',
       'ARCH="$(uname -m)"',
       'MESH_TYPE=16',
       'if [ "$ARCH" = "arm64" ]; then MESH_TYPE=29; fi',
       '',
-      'if [ -n "$MESH_GROUP_ID" ]; then',
+      'if [ -n "$MESH_SERVER_URL" ] && [ -n "$MESH_GROUP_ID" ]; then',
       `  curl ${curlTlsFlag}-fsSL "$MESH_SERVER_URL/meshsettings?id=$MESH_GROUP_ID" -o "$INSTALL_DIR/meshagent.msh" || true`,
       'fi',
       '',
       ...(vars.skipMeshAgentDownload
         ? ['# Companion-only deployment over live MeshCentral tunnel (leaving existing MeshAgent untouched)']
         : [
-            `if curl ${curlTlsFlag}-fsSL "$MESH_SERVER_URL/meshagents?id=$MESH_TYPE" -o "$INSTALL_DIR/meshagent"; then`,
+            `if [ -n "$MESH_SERVER_URL" ] && curl ${curlTlsFlag}-fsSL "$MESH_SERVER_URL/meshagents?id=$MESH_TYPE" -o "$INSTALL_DIR/meshagent"; then`,
             '  if [ -s "$INSTALL_DIR/meshagent" ]; then',
             '    chmod 755 "$INSTALL_DIR/meshagent"',
             ...(vars.isQuickSupport
@@ -1939,13 +2207,21 @@ export class InstallerGeneratorService {
       '',
       '# Attempt native universal macOS C++ binary first (supports WSS + HTTP fallback), retaining Python companion fallback',
       'USE_NATIVE_BIN=0',
-      'BIN_DL_URL="$VITRINE_SERVER_URL/api/agent/binary?component=macos&arch=universal&token=$ENROLLMENT_TOKEN"',
-      `if curl \${curlTlsFlag}-fsSL "$BIN_DL_URL" -o "$INSTALL_DIR/vitrine-agent" 2>/dev/null && [ -s "$INSTALL_DIR/vitrine-agent" ]; then`,
+      'if [ -s "$INSTALL_DIR/vitrine-agent" ]; then',
       '  chmod 755 "$INSTALL_DIR/vitrine-agent"',
       '  if "$INSTALL_DIR/vitrine-agent" --version >/dev/null 2>&1; then',
       '    USE_NATIVE_BIN=1',
-      '  else',
-      '    rm -f "$INSTALL_DIR/vitrine-agent"',
+      '  fi',
+      'fi',
+      'if [ "$USE_NATIVE_BIN" = "0" ]; then',
+      '  BIN_DL_URL="$VITRINE_SERVER_URL/api/agent/binary?component=macos&arch=universal&token=$ENROLLMENT_TOKEN"',
+      `  if curl ${curlTlsFlag}-fsSL "$BIN_DL_URL" -o "$INSTALL_DIR/vitrine-agent" 2>/dev/null && [ -s "$INSTALL_DIR/vitrine-agent" ]; then`,
+      '    chmod 755 "$INSTALL_DIR/vitrine-agent"',
+      '    if "$INSTALL_DIR/vitrine-agent" --version >/dev/null 2>&1; then',
+      '      USE_NATIVE_BIN=1',
+      '    else',
+      '      rm -f "$INSTALL_DIR/vitrine-agent"',
+      '    fi',
       '  fi',
       'fi',
       '',
@@ -1958,9 +2234,10 @@ export class InstallerGeneratorService {
       'if [ "$USE_NATIVE_BIN" = "1" ]; then',
       '  HW_ENROLL_JSON="$("$INSTALL_DIR/vitrine-agent" --print-enroll-hw 2>/dev/null || echo \'{}\')"',
       'fi',
-      'ENROLL_JSON="$(python3 -c \'import json,sys; hw=json.loads(sys.argv[8]) if sys.argv[8].strip().startswith("{") else {}; d={"token":sys.argv[1],"enrollmentToken":sys.argv[1],"tenantId":sys.argv[2],"hostname":sys.argv[3],"osType":"macos","osVersion":sys.argv[4],"ipAddress":sys.argv[5] or "127.0.0.1","macAddress":sys.argv[6] or "","deviceId":sys.argv[7] or None,"agentVariant":sys.argv[9]}; d.update(hw); print(json.dumps(d))\' "$ENROLLMENT_TOKEN" "$TENANT_ID" "$HOSTNAME_VAL" "$OS_VER" "$IP_ADDR" "$MAC_ADDR" ' + quoteBashLiteral(vars.targetDeviceId || '') + ' "$HW_ENROLL_JSON" "$( [ "$USE_NATIVE_BIN" = "1" ] && echo "macos-native" || echo "macos-python" )")"',
-      `if ENROLL_RESP="$(curl ${curlTlsFlag}-fsSL -X POST "$VITRINE_SERVER_URL/api/agent/enroll" -H "Content-Type: application/json" -d "$ENROLL_JSON" 2>/dev/null)"; then`,
-      '  python3 - "$ENROLL_RESP" "$VITRINE_SERVER_URL" "$TENANT_ID" "$INSTALL_DIR/agent-identity.json" "$CURL_TLS_FLAG" "$SERVICE_SLUG" <<\'PYEOF\'',
+      'if ! { [ -s "$INSTALL_DIR/agent-identity.json" ] && grep -Eq \'"(agentToken|agentAuthToken)"[[:space:]]*:[[:space:]]*"[^"]+"\' "$INSTALL_DIR/agent-identity.json" 2>/dev/null; }; then',
+      '  ENROLL_JSON="$(python3 -c \'import json,sys; hw=json.loads(sys.argv[8]) if sys.argv[8].strip().startswith("{") else {}; d={"token":sys.argv[1],"enrollmentToken":sys.argv[1],"tenantId":sys.argv[2],"hostname":sys.argv[3],"osType":"macos","osVersion":sys.argv[4],"ipAddress":sys.argv[5] or "127.0.0.1","macAddress":sys.argv[6] or "","deviceId":sys.argv[7] or None,"trayThemeMode":sys.argv[10] or "system","agentVariant":sys.argv[9]}; d.update(hw); print(json.dumps(d))\' "$ENROLLMENT_TOKEN" "$TENANT_ID" "$HOSTNAME_VAL" "$OS_VER" "$IP_ADDR" "$MAC_ADDR" ' + quoteBashLiteral(vars.targetDeviceId || '') + ' "$HW_ENROLL_JSON" "$( [ "$USE_NATIVE_BIN" = "1" ] && echo "macos-native" || echo "macos-python" )" "$TRAY_THEME")"',
+      `  if ENROLL_RESP="$(curl ${curlTlsFlag}-fsSL -X POST "$VITRINE_SERVER_URL/api/agent/enroll" -H "Content-Type: application/json" -d "$ENROLL_JSON" 2>/dev/null)"; then`,
+      '    python3 - "$ENROLL_RESP" "$VITRINE_SERVER_URL" "$TENANT_ID" "$INSTALL_DIR/agent-identity.json" "$CURL_TLS_FLAG" "$SERVICE_SLUG" <<\'PYEOF\'',
       'import json, os, sys',
       'r = json.loads(sys.argv[1])',
       'tok = r.get("agentToken") or r.get("agentAuthToken")',
@@ -1977,17 +2254,37 @@ export class InstallerGeneratorService {
       '            "serviceSlug": sys.argv[6]',
       '        }, f)',
       'PYEOF',
+      '  fi',
       'fi',
       '',
       '# Write Python3 macOS Companion Worker (Telemetry, Unified Task Runner, WoL Relay & Self-Uninstall)',
       'cat > "$INSTALL_DIR/vitrine-companion.py" <<\'PYMAC\'',
       '#!/usr/bin/env python3',
-      'import getpass, hashlib, json, os, platform, re, shutil, socket, ssl, subprocess, sys, time, urllib.parse, urllib.request',
+      'import getpass, hashlib, json, os, platform, pwd, re, shlex, shutil, socket, ssl, subprocess, sys, time, urllib.parse, urllib.request',
       '',
       'BASE_DIR = os.path.dirname(os.path.abspath(__file__))',
       'ID_PATH = os.path.join(BASE_DIR, "agent-identity.json")',
       'PARAM_KEY_RE = re.compile(r"^VITRINE_PARAM_[A-Z0-9_]+$")',
       'SAFE_ACC_RE = re.compile(r"^[a-zA-Z0-9._-]{1,20}$")',
+      '',
+      'def get_console_user_uid():',
+      '    try:',
+      '        p_who = subprocess.run(["stat", "-f", "%Su", "/dev/console"], capture_output=True, text=True, timeout=3)',
+      '        console_u = (p_who.stdout or "").strip()',
+      '        if console_u and console_u not in ("root", "loginwindow"):',
+      '            return console_u, pwd.getpwnam(console_u).pw_uid',
+      '    except Exception:',
+      '        pass',
+      '    return "", None',
+      '',
+      'def run_osascript_console(osa_args, timeout=10):',
+      '    cmd = ["osascript"] + osa_args',
+      '    if os.geteuid() == 0:',
+      '        _u, console_uid = get_console_user_uid()',
+      '        if console_uid is None:',
+      '            raise RuntimeError("No active non-root console GUI session")',
+      '        cmd = ["launchctl", "asuser", str(console_uid), "osascript"] + osa_args',
+      '    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)',
       '',
       'def post_json(url, payload, token, insecure=False):',
       '    data = json.dumps(payload).encode("utf-8")',
@@ -2119,6 +2416,7 @@ export class InstallerGeneratorService {
       '        "hostname": socket.gethostname(),',
       '        "osType": "macos",',
       '        "osVersion": os_ver,',
+      `        "companionVersion": "${APP_VERSION}-python",`,
       '        "cpuUsage": cpu_pct,',
       '        "ramUsage": ram_pct,',
       '        "ramUsedGb": ram_used_gb,',
@@ -2171,10 +2469,20 @@ export class InstallerGeneratorService {
       '                subprocess.run(["pwpolicy", "-u", acc, "-disableuser"], capture_output=True)',
       '        slug = re.sub(r"[^a-z0-9_-]", "", str(payload.get("serviceName") or ident.get("serviceSlug") or "vitrineagent").lower()) or "vitrineagent"',
       '        plist_path = f"/Library/LaunchDaemons/com.{slug}.companion.plist"',
+      '        helper_plist = f"/Library/LaunchAgents/com.{slug}.helper.plist"',
       '        if not payload.get("preserveMeshAgent"):',
       '            mesh_bin = os.path.join(BASE_DIR, "meshagent")',
       '            if os.path.exists(mesh_bin):',
       '                subprocess.run([mesh_bin, "-uninstall"], capture_output=True)',
+      '        _cu, c_uid = get_console_user_uid()',
+      '        if c_uid is not None:',
+      '            subprocess.run(["launchctl", "bootout", f"gui/{c_uid}/com.{slug}.helper"], capture_output=True)',
+      '        subprocess.run(["pkill", "-x", "VitrineHelper"], capture_output=True)',
+      '        if os.path.exists(helper_plist):',
+      '            try:',
+      '                os.remove(helper_plist)',
+      '            except Exception:',
+      '                pass',
       '        subprocess.run(["launchctl", "bootout", "system", plist_path], capture_output=True)',
       '        try:',
       '            if os.path.exists(plist_path):',
@@ -2214,34 +2522,76 @@ export class InstallerGeneratorService {
       '        elif ttype in ("tray_notify", "reboot_prompt", "show_notice"):',
       '            title = str(payload.get("title") or "IT Support")',
       '            msg = str(payload.get("message") or "")',
-      '            subprocess.run(["osascript", "-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)", "-e", "end run", msg, title], capture_output=True, timeout=5)',
+      '            try:',
+      '                run_osascript_console(["-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)", "-e", "end run", msg, title], timeout=5)',
+      '            except Exception:',
+      '                pass',
       '            stdout_str = "Notification delivered"',
       '        elif ttype == "elevate_session":',
       '            stdout_str = "Companion service running under elevated LaunchDaemon context."',
       '        elif ttype == "self_update":',
       '            expected_sha = str(payload.get("sha256") or "").strip().lower()',
       '            dl_url = str(payload.get("downloadUrl") or payload.get("url") or "").strip()',
-      '            if len(expected_sha) != 64 or not dl_url:',
+      '            if dl_url.startswith("/") and server_url:',
+      '                dl_url = server_url.rstrip("/") + dl_url',
+      '            srv_parsed = urllib.parse.urlparse(server_url)',
+      '            dl_parsed = urllib.parse.urlparse(dl_url)',
+      '            same_origin = (',
+      '                dl_parsed.scheme in ("http", "https")',
+      '                and dl_parsed.scheme == srv_parsed.scheme',
+      '                and dl_parsed.netloc == srv_parsed.netloc',
+      '                and ".." not in dl_parsed.path.split("/")',
+      '            )',
+      '            if len(expected_sha) != 64 or not re.fullmatch(r"[0-9a-f]{64}", expected_sha) or not dl_url or not same_origin:',
       '                exit_code = 1',
-      '                stderr_str = "OTA update requires valid downloadUrl and 64-hex sha256."',
+      '                stderr_str = "OTA update requires same-origin downloadUrl and valid 64-hex sha256."',
       '            else:',
+      '                class _NoRedirect(urllib.request.HTTPRedirectHandler):',
+      '                    def redirect_request(self, req, fp, code, msg, headers, newurl):',
+      '                        return None',
       '                req_u = urllib.request.Request(dl_url, method="GET")',
       '                req_u.add_header("x-vitrine-agent-token", token)',
       '                ctx_u = ssl._create_unverified_context() if insecure else ssl.create_default_context()',
-      '                with urllib.request.urlopen(req_u, timeout=60, context=ctx_u) as r_u:',
+      '                opener_u = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx_u), _NoRedirect())',
+      '                with opener_u.open(req_u, timeout=60) as r_u:',
       '                    raw_u = r_u.read(64 * 1024 * 1024)',
       '                actual_sha = hashlib.sha256(raw_u).hexdigest().lower()',
+      '                macho_magics = (b"\\xfe\\xed\\xfa\\xce", b"\\xce\\xfa\\xed\\xfe", b"\\xfe\\xed\\xfa\\xcf", b"\\xcf\\xfa\\xed\\xfe", b"\\xca\\xfe\\xba\\xbe", b"\\xbe\\xba\\xfe\\xca")',
       '                if actual_sha != expected_sha:',
       '                    exit_code = 1',
       '                    stderr_str = f"OTA SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"',
+      '                elif len(raw_u) < 4096 or raw_u[:4] not in macho_magics:',
+      '                    exit_code = 1',
+      '                    stderr_str = "OTA payload is not a valid macOS Mach-O executable."',
       '                else:',
       '                    target_bin = os.path.join(BASE_DIR, "vitrine-agent")',
       '                    tmp_bin = target_bin + ".ota.tmp"',
       '                    fd_u = os.open(tmp_bin, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)',
       '                    with os.fdopen(fd_u, "wb") as f_u:',
       '                        f_u.write(raw_u)',
+      '                    os.chmod(tmp_bin, 0o755)',
       '                    os.replace(tmp_bin, target_bin)',
-      '                    stdout_str = f"Verified OTA payload ({actual_sha[:12]})"',
+      '                    slug = re.sub(r"[^a-z0-9_-]", "", str(ident.get("serviceSlug") or "vitrineagent").lower()) or "vitrineagent"',
+      '                    plist_path = f"/Library/LaunchDaemons/com.{slug}.companion.plist"',
+      '                    plist_xml = (',
+      '                        \'<?xml version="1.0" encoding="UTF-8"?>\\n\'',
+      '                        \'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\\n\'',
+      '                        \'<plist version="1.0"><dict>\\n\'',
+      '                        f"  <key>Label</key><string>com.{slug}.companion</string>\\n"',
+      '                        f"  <key>ProgramArguments</key><array><string>{target_bin}</string></array>\\n"',
+      '                        \'  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\\n\'',
+      '                        f"  <key>StandardOutPath</key><string>/var/log/{slug}-companion.log</string>\\n"',
+      '                        f"  <key>StandardErrorPath</key><string>/var/log/{slug}-companion.err.log</string>\\n"',
+      '                        \'</dict></plist>\\n\'',
+      '                    )',
+      '                    if os.geteuid() == 0 and os.path.isdir("/Library/LaunchDaemons"):',
+      '                        with open(plist_path + ".tmp", "w", encoding="utf-8") as pf:',
+      '                            pf.write(plist_xml)',
+      '                        os.chmod(plist_path + ".tmp", 0o644)',
+      '                        os.replace(plist_path + ".tmp", plist_path)',
+      '                        q_plist = shlex.quote(plist_path)',
+      '                        subprocess.Popen(["/bin/sh", "-c", f"sleep 1; launchctl bootout system {q_plist} 2>/dev/null || true; launchctl bootstrap system {q_plist} 2>/dev/null || launchctl kickstart -k system/com.{slug}.companion 2>/dev/null || true"])',
+      '                    stdout_str = f"Verified OTA payload ({actual_sha[:12]}), restarting into native binary"',
       '        elif ttype == "remote_consent_prompt":',
       '            req_id = str(payload.get("requestId") or "").strip()',
       '            req_by = str(payload.get("requestedBy") or payload.get("technician") or "Administrator").strip()',
@@ -2251,9 +2601,8 @@ export class InstallerGeneratorService {
       '            skip_locked = bool(payload.get("skipWhenLocked", True))',
       '            is_locked = False',
       '            try:',
-      '                p_who = subprocess.run(["stat", "-f", "%Su", "/dev/console"], capture_output=True, text=True, timeout=3)',
-      '                console_u = (p_who.stdout or "").strip()',
-      '                if not console_u or console_u == "root" or console_u == "loginwindow":',
+      '                console_u, _console_uid = get_console_user_uid()',
+      '                if not console_u:',
       '                    is_locked = True',
       '                else:',
       '                    p_cg = subprocess.run([sys.executable, "-c", "import Quartz; d=Quartz.CGSessionCopyCurrentDictionary() or {}; print(1 if d.get(\\"CGSSessionScreenIsLocked\\") else 0)"], capture_output=True, text=True, timeout=3)',
@@ -2269,12 +2618,12 @@ export class InstallerGeneratorService {
       '            else:',
       '                prompt_txt = f"{req_by} is requesting remote desktop access to this Mac.\\n\\nReason: {reason}\\n\\nDo you allow this session?"',
       '                try:',
-      '                    p_osa = subprocess.run([',
-      '                        "osascript", "-e", "on run argv",',
+      '                    p_osa = run_osascript_console([',
+      '                        "-e", "on run argv",',
       '                        "-e", f"display dialog (item 1 of argv) buttons {{\\"Deny\\", \\"Allow\\"}} default button \\"Deny\\" with title (item 2 of argv) giving up after {t_sec}",',
       '                        "-e", "end run",',
       '                        prompt_txt, "Remote Support Consent"',
-      '                    ], capture_output=True, text=True, timeout=t_sec + 5)',
+      '                    ], timeout=t_sec + 5)',
       '                    osa_out = (p_osa.stdout or "").strip()',
       '                    if "gave up:true" in osa_out:',
       '                        decision = "approved" if t_act == "allow" else "denied"',
@@ -2397,7 +2746,36 @@ export class InstallerGeneratorService {
             'chmod 644 "$PLIST_PATH"',
             'chown root:wheel "$PLIST_PATH" 2>/dev/null || true',
             'launchctl bootout system "$PLIST_PATH" 2>/dev/null || true',
-            'launchctl bootstrap system "$PLIST_PATH" 2>/dev/null || launchctl load -w "$PLIST_PATH" 2>/dev/null || nohup python3 "$INSTALL_DIR/vitrine-companion.py" >/dev/null 2>&1 &'
+            'launchctl bootstrap system "$PLIST_PATH" 2>/dev/null || launchctl load -w "$PLIST_PATH" 2>/dev/null || nohup python3 "$INSTALL_DIR/vitrine-companion.py" >/dev/null 2>&1 &',
+            'if [ -x "$INSTALL_DIR/VitrineHelper" ]; then',
+            '  mkdir -p /Library/LaunchAgents',
+            `  H_PLIST="/Library/LaunchAgents/com.${safeService}.helper.plist"`,
+            '  cat > "$H_PLIST" <<HEOF',
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+            '<plist version="1.0"><dict>',
+            `  <key>Label</key><string>com.${safeService}.helper</string>`,
+            '  <key>ProgramArguments</key><array>',
+            '    <string>${INSTALL_DIR}/VitrineHelper</string>',
+            '    <string>--base-dir</string>',
+            '    <string>${INSTALL_DIR}</string>',
+            '  </array>',
+            '  <key>RunAtLoad</key><true/>',
+            '  <key>KeepAlive</key><true/>',
+            '</dict></plist>',
+            'HEOF',
+            '  chmod 644 "$H_PLIST"',
+            '  chown root:wheel "$H_PLIST" 2>/dev/null || true',
+            '  C_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"',
+            '  if [ -n "$C_USER" ] && [ "$C_USER" != "root" ] && [ "$C_USER" != "loginwindow" ]; then',
+            '    C_UID="$(id -u "$C_USER" 2>/dev/null || true)"',
+            '    if [ -n "$C_UID" ]; then',
+            `      launchctl bootout "gui/$C_UID/com.${safeService}.helper" 2>/dev/null || true`,
+            '      launchctl bootstrap "gui/$C_UID" "$H_PLIST" 2>/dev/null || true',
+            `      launchctl kickstart -k "gui/$C_UID/com.${safeService}.helper" 2>/dev/null || true`,
+            '    fi',
+            '  fi',
+            'fi'
           ]),
       '',
       'printf "[OK] %s macOS deployment completed.\\n" "$BRAND_NAME"'

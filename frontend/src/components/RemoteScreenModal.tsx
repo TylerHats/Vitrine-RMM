@@ -1,9 +1,10 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Monitor,
   X,
   Lock,
   Shield,
+  Eye,
   EyeOff,
   CircleDot,
   Cpu,
@@ -11,9 +12,18 @@ import {
   KeyRound,
   RefreshCw,
   AlertTriangle,
-  Video,
   Terminal,
-  Play
+  Play,
+  Sliders,
+  Keyboard,
+  ClipboardPaste,
+  Maximize2,
+  Minimize2,
+  Pause,
+  Square,
+  ChevronDown,
+  Copy,
+  Check
 } from 'lucide-react';
 import { Device, RemoteSessionDescriptor } from '../types/index.js';
 import {
@@ -25,12 +35,16 @@ import {
   negotiateRemoteSession,
   elevateRemoteAgent,
   startGuestPortalRemoteSession,
-  saveRecording,
+  requestGuestRemoteConsent,
+  pollGuestRemoteConsent,
+  controlRemoteRecording,
   lockDeviceScreen,
   bypassRemoteConsent,
   fetchWsTicket,
+  fetchGuestWsTicket,
   stopNativeRemoteSession
 } from '../services/api.js';
+import { copyToClipboard } from '../utils/clipboard.js';
 import { MfaChallengeModal } from './MfaChallengeModal.js';
 import { AmtKvmCanvas } from './AmtKvmCanvas.js';
 import { AmtSolTerminal } from './AmtSolTerminal.js';
@@ -47,6 +61,7 @@ import {
 interface RemoteScreenModalProps {
   device: Device;
   isGhostSession?: boolean;
+  isViewOnly?: boolean;
   isStandalonePopout?: boolean;
   guestGrantId?: string;
   guestPermissions?: {
@@ -59,6 +74,7 @@ interface RemoteScreenModalProps {
 export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   device,
   isGhostSession = false,
+  isViewOnly = false,
   isStandalonePopout = false,
   guestGrantId,
   guestPermissions,
@@ -69,13 +85,13 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const showElevateButton = isTemporaryOrNonServiceAgent(device);
   const canUseKvm = !isGuestPortal || !guestPermissions || guestPermissions.canRemoteScreen !== false;
   const canUseGhost = !isGuestPortal || !guestPermissions || Boolean(guestPermissions.canGhostSession);
-  const [sessionMode, setSessionMode] = useState<'kvm' | 'ghost' | 'amt_kvm' | 'amt_sol'>(
-    isGhostSession && canUseGhost ? 'ghost' : canUseKvm ? 'kvm' : 'ghost'
+  const [sessionMode, setSessionMode] = useState<'kvm' | 'view_only' | 'ghost' | 'amt_kvm' | 'amt_sol'>(
+    isGhostSession && canUseGhost ? 'ghost' : isViewOnly && canUseKvm ? 'view_only' : canUseKvm ? 'kvm' : 'ghost'
   );
   const [sessionDescriptor, setSessionDescriptor] = useState<RemoteSessionDescriptor | null>(null);
-  const [sessionLoading, setSessionLoading] = useState(true);
+  const [settledNegotiationKey, setSettledNegotiationKey] = useState<string | null>(null);
   const [sessionRetrySeq, setSessionRetrySeq] = useState(0);
-  const [consentGranted, setConsentGranted] = useState(false);
+  const [consentGranted, setConsentGranted] = useState(() => Boolean(guestGrantId));
   const [consentCountdown, setConsentCountdown] = useState(30);
   const [consentTimeoutAction, setConsentTimeoutAction] = useState<'allow' | 'deny'>('deny');
   const [consentTimedOut, setConsentTimedOut] = useState(false);
@@ -83,21 +99,35 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [consentStatusDetail, setConsentStatusDetail] = useState<string | null>(null);
   const [consentRequestId, setConsentRequestId] = useState<string | null>(null);
   const [adminConsentBypassed, setAdminConsentBypassed] = useState(false);
-  const [consentConfigLoaded, setConsentConfigLoaded] = useState(false);
+  const [consentConfigLoaded, setConsentConfigLoaded] = useState(() => Boolean(guestGrantId));
   const [consentBypassReason, setConsentBypassReason] = useState<string | null>(null);
   const [consentRetrySeq, setConsentRetrySeq] = useState(0);
   const [bypassingConsent, setBypassingConsent] = useState(false);
   const [consentError, setConsentError] = useState<string | null>(null);
   const [autoLockOnDisconnect, setAutoLockOnDisconnect] = useState(true);
-  const [isRecording, setIsRecording] = useState(true);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [stealthForTechs, setStealthForTechs] = useState(false);
-  const [videoCapturing, setVideoCapturing] = useState(false);
+  const [policyVisualIndicator, setPolicyVisualIndicator] = useState(true);
+  const [recState, setRecState] = useState<{
+    enabled: boolean;
+    paused: boolean;
+    recordingId: string | null;
+    saved: boolean;
+  }>({ enabled: false, paused: false, recordingId: null, saved: false });
+  const [recActionPending, setRecActionPending] = useState(false);
   const [closingAndSaving, setClosingAndSaving] = useState(false);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const recordedChunksRef = useRef<Blob[]>([]);
+  const [recordingSaveError, setRecordingSaveError] = useState<string | null>(null);
   const savedRecordingRef = useRef(false);
+  const consentOutcomeRef = useRef<'pending' | 'approved' | 'denied' | 'timed_out'>(
+    guestGrantId ? 'approved' : 'pending'
+  );
+  const [guestConsentState, setGuestConsentState] = useState<{
+    status: 'idle' | 'pending' | 'approved' | 'denied' | 'timed_out';
+    requestId: string | null;
+    countdown: number;
+    timeoutAction: 'allow' | 'deny';
+    detail: string | null;
+  }>({ status: 'idle', requestId: null, countdown: 30, timeoutAction: 'deny', detail: null });
 
   // Tech-Side Remote Self-Elevation state
   const [showElevateModal, setShowElevateModal] = useState(false);
@@ -110,85 +140,256 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [elevateIsError, setElevateIsError] = useState(false);
   const [elevateMfaOpen, setElevateMfaOpen] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [statusBannerIsError, setStatusBannerIsError] = useState(false);
   const [agentPrivilegeLevel, setAgentPrivilegeLevel] = useState<string>(device.agent_privilege_mode || 'system_service');
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const viewerStageRef = useRef<HTMLDivElement | null>(null);
   const mediaWsRef = useRef<WebSocket | null>(null);
   const frameDimRef = useRef<{ w: number; h: number }>({ w: 1280, h: 720 });
   const lastMoveAtRef = useRef<number>(0);
-  const [nativeWsState, setNativeWsState] = useState<'connecting' | 'live' | 'error' | 'closed'>('connecting');
-  const [nativeStatusMsg, setNativeStatusMsg] = useState<string>('');
-  const [frameStats, setFrameStats] = useState<{ w: number; h: number; frames: number }>({ w: 1280, h: 720, frames: 0 });
+  const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [nativeStreamState, setNativeStreamState] = useState<{
+    key: string;
+    wsState: 'connecting' | 'live' | 'error' | 'closed';
+    statusMsg: string;
+    w: number;
+    h: number;
+    frames: number;
+  }>({ key: '', wsState: 'connecting', statusMsg: '', w: 1280, h: 720, frames: 0 });
   const [ghostCmdInput, setGhostCmdInput] = useState<string>('');
+  const [techViewOnly, setTechViewOnly] = useState<boolean>(isViewOnly);
+  const [scaleMode, setScaleMode] = useState<'fit' | 'actual'>('fit');
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [qualityMaxWidth, setQualityMaxWidth] = useState<3840 | 1920 | 1280>(3840);
+  const [qualityLevel, setQualityLevel] = useState<number>(80);
+  const [qualityFps, setQualityFps] = useState<number>(15);
+  const [displays, setDisplays] = useState<Array<{ index: number; name?: string; width?: number; height?: number; primary?: boolean }>>([]);
+  const [activeMonitorIndex, setActiveMonitorIndex] = useState<number>(0);
+  const [openPopover, setOpenPopover] = useState<'quality' | 'keys' | 'autotype' | 'ghost_apps' | null>(null);
+  const [autotypeText, setAutotypeText] = useState('');
+  const [autotypeError, setAutotypeError] = useState<string | null>(null);
+  const [remoteClipboardText, setRemoteClipboardText] = useState<string | null>(null);
+  const [copiedRemoteClip, setCopiedRemoteClip] = useState(false);
+  const [lockingScreen, setLockingScreen] = useState(false);
 
-  const showTransientBanner = (msg: string) => {
+  const initialQualityRef = useRef({ maxWidth: 3840, quality: 80, fps: 15 });
+  const clipCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    initialQualityRef.current = { maxWidth: qualityMaxWidth, quality: qualityLevel, fps: qualityFps };
+  }, [qualityMaxWidth, qualityLevel, qualityFps]);
+
+  const showTransientBanner = useCallback((msg: string, isError = false) => {
     setStatusBanner(msg);
-    setTimeout(() => setStatusBanner(null), 4000);
-  };
+    setStatusBannerIsError(isError);
+    if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+    bannerTimerRef.current = setTimeout(() => {
+      setStatusBanner(null);
+      setStatusBannerIsError(false);
+    }, 4500);
+  }, []);
 
   useEffect(() => {
-    if ((sessionMode === 'amt_kvm' || sessionMode === 'amt_sol') && !amtEligible) {
-      setSessionMode(canUseKvm ? 'kvm' : 'ghost');
-    }
-  }, [amtEligible, canUseKvm, sessionMode]);
+    return () => {
+      if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+      if (recFallbackTimerRef.current) clearTimeout(recFallbackTimerRef.current);
+      if (clipCopyTimerRef.current) clearTimeout(clipCopyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const activeMode: 'kvm' | 'view_only' | 'ghost' | 'amt_kvm' | 'amt_sol' =
+    (sessionMode === 'amt_kvm' || sessionMode === 'amt_sol') && !amtEligible
+      ? canUseKvm
+        ? 'kvm'
+        : 'ghost'
+      : sessionMode;
+  const isReadOnlyMode = activeMode === 'view_only' || techViewOnly;
+
+  // Ghost Sessions and Out-of-Band Intel vPro KVM/Serial never prompt the signed-in user
+  const bypassesUserPrompt =
+    Boolean(guestGrantId) ||
+    activeMode === 'ghost' ||
+    activeMode === 'amt_kvm' ||
+    activeMode === 'amt_sol';
+
+  const guestConsentBlocked =
+    Boolean(guestGrantId) &&
+    (guestConsentState.status === 'pending' ||
+      guestConsentState.status === 'denied' ||
+      guestConsentState.status === 'timed_out');
+
+  const effectiveConsentConfigLoaded = Boolean(guestGrantId) || consentConfigLoaded;
+  const effectiveConsentGranted = bypassesUserPrompt ? !guestConsentBlocked : consentGranted;
+  const effectiveConsentTimedOut = guestGrantId
+    ? guestConsentState.status === 'timed_out'
+    : !bypassesUserPrompt && consentTimedOut;
+  const effectiveConsentDenied = guestGrantId
+    ? guestConsentState.status === 'denied'
+    : !bypassesUserPrompt && consentDenied;
+  const activeConsentCountdown = guestGrantId ? guestConsentState.countdown : consentCountdown;
+  const activeConsentTimeoutAction = guestGrantId ? guestConsentState.timeoutAction : consentTimeoutAction;
+  const activeConsentStatusDetail = guestGrantId ? guestConsentState.detail : consentStatusDetail;
 
   // Negotiate live session only once consent requirement is resolved or exempt (Ghost Session / Intel vPro / Guest Portal)
-  const modeRequiresConsentPrompt = !guestGrantId && sessionMode === 'kvm';
-  const readyToNegotiateSession = !modeRequiresConsentPrompt || (consentConfigLoaded && (consentGranted || adminConsentBypassed));
+  const modeRequiresConsentPrompt = !guestGrantId && activeMode === 'kvm';
+  const readyToNegotiateSession = guestGrantId
+    ? !guestConsentBlocked
+    : !modeRequiresConsentPrompt || (effectiveConsentConfigLoaded && (effectiveConsentGranted || adminConsentBypassed));
+  const guestApprovedReqId = guestGrantId && guestConsentState.status === 'approved' ? guestConsentState.requestId || '' : '';
+  const negotiationKey = `${device.id}:${guestGrantId || ''}:${activeMode}:${sessionRetrySeq}:${consentRequestId || ''}:${guestApprovedReqId}:${adminConsentBypassed ? '1' : '0'}:${consentBypassReason || ''}`;
+  const sessionLoading = readyToNegotiateSession && settledNegotiationKey !== negotiationKey;
 
   useEffect(() => {
-    if (!readyToNegotiateSession) {
-      setSessionLoading(false);
-      return;
-    }
+    if (!readyToNegotiateSession) return;
     let active = true;
-    setSessionLoading(true);
+
     if (guestGrantId) {
+      type GuestRemoteSessionResponse = Awaited<ReturnType<typeof startGuestPortalRemoteSession>> & {
+        session?: { meshRelayUrl?: string | null };
+      };
+      const guestReqMode = activeMode === 'ghost' ? 'ghost' : activeMode === 'view_only' ? 'view_only' : 'interactive';
       startGuestPortalRemoteSession(
         guestGrantId,
         device.id,
-        sessionMode === 'ghost' ? 'ghost' : 'interactive'
+        guestReqMode,
+        guestApprovedReqId || undefined
       )
-        .then((res) => {
+        .then(async (rawRes) => {
           if (!active) return;
+          const res = rawRes as GuestRemoteSessionResponse;
           if (res?.success) {
-            const relayUrl = (res as any).session?.meshRelayUrl || res.meshRelayUrl || null;
-            const mediaPath = (res as any).mediaWsPath || null;
-            const resTransport = (res as any).transport;
+            const relayUrl = res.session?.meshRelayUrl || res.meshRelayUrl || null;
+            const mediaPath = res.mediaWsPath || null;
+            const resTransport = res.transport;
             setSessionDescriptor({
               success: true,
               sessionId: res.sessionId || `guest-${Date.now()}`,
               deviceId: device.id,
               hostname: device.hostname,
               osType: device.os_type,
-              mode: sessionMode,
+              mode: activeMode === 'view_only' ? 'kvm' : activeMode,
               monitor: 1,
               displayDriver: resTransport === 'native_wss' ? 'Direct Remote Stream' : relayUrl ? 'Remote Bridge' : 'Guest Remote Session',
               sessionIsolation:
-                sessionMode === 'ghost'
+                activeMode === 'ghost'
                   ? 'Scoped Vendor Ghost Session'
-                  : 'Scoped Vendor Interactive Session',
+                  : activeMode === 'view_only'
+                    ? 'Scoped Vendor View-Only Session'
+                    : 'Scoped Vendor Interactive Session',
               audioPipeline: 'Low-Latency Audio',
-              resolution: '1920x1080',
+              resolution: 'Native',
               transport: resTransport,
-              nativeWssConnected: Boolean((res as any).nativeWssConnected),
+              nativeWssConnected: Boolean(res.nativeWssConnected),
               mediaWsPath: mediaPath,
               meshRelayUrl: relayUrl,
               meshBridgeConnected: Boolean(relayUrl),
-              userInterference: sessionMode === 'ghost' ? 'None (Ghost Session)' : 'Shared Console'
+              userInterference:
+                activeMode === 'ghost' ? 'None (Ghost Session)' : activeMode === 'view_only' ? 'View Only' : 'Shared Console'
             });
+            consentOutcomeRef.current = 'approved';
             setConsentGranted(true);
+          } else if (res?.consentRequired && guestConsentState.status !== 'approved') {
+            setGuestConsentState({
+              status: 'pending',
+              requestId: null,
+              countdown: typeof res.timeoutSec === 'number' ? res.timeoutSec : 30,
+              timeoutAction: res.timeoutAction === 'allow' ? 'allow' : 'deny',
+              detail: null
+            });
+            try {
+              const reqConsent = await requestGuestRemoteConsent(
+                guestGrantId,
+                device.id,
+                guestReqMode,
+                'Vendor remote support session'
+              );
+              if (!active) return;
+              if (!reqConsent.success && reqConsent.error) {
+                setConsentError(reqConsent.error);
+                setGuestConsentState((prev) => ({ ...prev, status: 'denied', detail: reqConsent.error || null }));
+                return;
+              }
+              if (!reqConsent.required || reqConsent.status === 'approved' || reqConsent.status === 'auto_skipped') {
+                setGuestConsentState({
+                  status: 'approved',
+                  requestId: reqConsent.requestId,
+                  countdown: 0,
+                  timeoutAction: reqConsent.timeoutAction || 'deny',
+                  detail: null
+                });
+                return;
+              }
+              setGuestConsentState({
+                status: 'pending',
+                requestId: reqConsent.requestId,
+                countdown: typeof reqConsent.timeoutSec === 'number' ? reqConsent.timeoutSec : 30,
+                timeoutAction: reqConsent.timeoutAction || 'deny',
+                detail: null
+              });
+            } catch (err: unknown) {
+              if (!active) return;
+              setConsentError(err instanceof Error ? err.message : 'Unable to request end-user consent.');
+            }
+          } else {
+            setSessionDescriptor({
+              success: false,
+              sessionId: '',
+              deviceId: device.id,
+              hostname: device.hostname,
+              osType: device.os_type,
+              mode: activeMode === 'view_only' ? 'kvm' : activeMode,
+              monitor: 1,
+              displayDriver: 'Guest Remote Session',
+              sessionIsolation: 'Scoped Vendor Session',
+              audioPipeline: 'Low-Latency Audio',
+              resolution: 'Native',
+              consentRequired: Boolean(res?.consentRequired),
+              meshRelayError:
+                res?.consentRequired
+                  ? res.error || 'End-user consent is required by device policy before starting this guest session.'
+                  : res?.error || 'Unable to start guest remote session.',
+              userInterference:
+                activeMode === 'ghost' ? 'None (Ghost Session)' : activeMode === 'view_only' ? 'View Only' : 'Shared Console'
+            });
           }
         })
-        .catch(() => {})
+        .catch((err: unknown) => {
+          if (!active) return;
+          setSessionDescriptor({
+            success: false,
+            sessionId: '',
+            deviceId: device.id,
+            hostname: device.hostname,
+            osType: device.os_type,
+            mode: activeMode === 'view_only' ? 'kvm' : activeMode,
+            monitor: 1,
+            displayDriver: 'Guest Remote Session',
+            sessionIsolation: 'Scoped Vendor Session',
+            audioPipeline: 'Low-Latency Audio',
+            resolution: '1920x1080',
+            meshRelayError: err instanceof Error ? err.message : 'Unable to start guest remote session.',
+            userInterference:
+              activeMode === 'ghost' ? 'None (Ghost Session)' : activeMode === 'view_only' ? 'View Only' : 'Shared Console'
+          });
+        })
         .finally(() => {
-          if (active) setSessionLoading(false);
+          if (active) setSettledNegotiationKey(negotiationKey);
         });
       return () => {
         active = false;
       };
     }
 
-    negotiateRemoteSession(device.id, sessionMode, 1, {
+    const reqMode: 'kvm' | 'ghost' | 'amt_kvm' | 'amt_sol' = activeMode === 'view_only' ? 'kvm' : activeMode;
+    negotiateRemoteSession(device.id, reqMode, 1, {
       consentRequestId: consentRequestId || undefined,
       adminBypassConsent: adminConsentBypassed || undefined,
       bypassReason: consentBypassReason || undefined
@@ -196,14 +397,42 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       .then((desc) => {
         if (!active) return;
         setSessionDescriptor(desc);
+        setRecordSeconds(0);
+        setRecState({
+          enabled: Boolean(desc.recordingEnabled),
+          paused: Boolean(desc.recordingPaused),
+          recordingId: desc.recordingId || null,
+          saved: false
+        });
+        if (desc.stealthForTechs) {
+          setStealthForTechs(true);
+        }
         if (desc.consentRequired && !desc.success) {
+          consentOutcomeRef.current = 'pending';
           setConsentGranted(false);
           setConsentRetrySeq((s) => s + 1);
         }
       })
-      .catch(() => {})
+      .catch((err: unknown) => {
+        if (!active) return;
+        setSessionDescriptor({
+          success: false,
+          sessionId: '',
+          deviceId: device.id,
+          hostname: device.hostname,
+          osType: device.os_type,
+          mode: reqMode,
+          monitor: 1,
+          displayDriver: 'Remote Desktop',
+          sessionIsolation: 'Shared Console Session',
+          audioPipeline: 'Low-Latency Audio',
+          resolution: '1920x1080',
+          meshRelayError: err instanceof Error ? err.message : 'Failed to negotiate remote session.',
+          userInterference: reqMode === 'ghost' ? 'None (Ghost Session)' : 'Interactive'
+        });
+      })
       .finally(() => {
-        if (active) setSessionLoading(false);
+        if (active) setSettledNegotiationKey(negotiationKey);
       });
 
     return () => {
@@ -214,35 +443,112 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     device.hostname,
     device.os_type,
     guestGrantId,
-    sessionMode,
+    activeMode,
     sessionRetrySeq,
     readyToNegotiateSession,
     consentRequestId,
+    guestApprovedReqId,
+    guestConsentState.status,
     adminConsentBypassed,
-    consentBypassReason
+    consentBypassReason,
+    negotiationKey
   ]);
+
+  // Guest portal consent polling loop when device policy requires end-user approval
+  useEffect(() => {
+    if (!guestGrantId || guestConsentState.status !== 'pending' || !guestConsentState.requestId) {
+      return;
+    }
+    let cancelled = false;
+    const reqId = guestConsentState.requestId;
+    const tickTimer = setInterval(() => {
+      setGuestConsentState((prev) => ({ ...prev, countdown: Math.max(0, prev.countdown - 1) }));
+    }, 1000);
+    const pollTimer = setInterval(async () => {
+      try {
+        const st = await pollGuestRemoteConsent(guestGrantId, reqId);
+        if (cancelled) return;
+        const remaining = typeof st.remainingSeconds === 'number' ? st.remainingSeconds : st.remainingSec;
+        if (st.status === 'approved' || st.status === 'auto_skipped') {
+          clearInterval(pollTimer);
+          clearInterval(tickTimer);
+          setGuestConsentState({
+            status: 'approved',
+            requestId: reqId,
+            countdown: 0,
+            timeoutAction: st.timeoutAction || 'deny',
+            detail: st.decisionReason || null
+          });
+        } else if (st.status === 'denied') {
+          clearInterval(pollTimer);
+          clearInterval(tickTimer);
+          setGuestConsentState({
+            status: 'denied',
+            requestId: reqId,
+            countdown: 0,
+            timeoutAction: st.timeoutAction || 'deny',
+            detail: st.decisionReason || 'End user declined remote access.'
+          });
+        } else if (st.status === 'timed_out') {
+          clearInterval(pollTimer);
+          clearInterval(tickTimer);
+          if (st.timeoutAction === 'allow') {
+            setGuestConsentState({
+              status: 'approved',
+              requestId: reqId,
+              countdown: 0,
+              timeoutAction: 'allow',
+              detail: null
+            });
+          } else {
+            setGuestConsentState({
+              status: 'timed_out',
+              requestId: reqId,
+              countdown: 0,
+              timeoutAction: 'deny',
+              detail: 'End-user consent timed out.'
+            });
+          }
+        } else if (typeof remaining === 'number') {
+          setGuestConsentState((prev) => ({ ...prev, countdown: remaining }));
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(pollTimer);
+      clearInterval(tickTimer);
+    };
+  }, [guestGrantId, guestConsentState.status, guestConsentState.requestId]);
 
   // Load stealth settings & policy consent configuration
   useEffect(() => {
     if (guestGrantId) {
-      setConsentGranted(true);
-      setConsentConfigLoaded(true);
       return;
     }
     fetchSettings()
       .then((s) => {
         setStealthForTechs(Boolean(s.session_recording_stealth_for_techs));
+        if (s.session_recording_visual_indicator !== undefined) {
+          setPolicyVisualIndicator(Boolean(s.session_recording_visual_indicator));
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        // Use default recording visibility if settings fetch fails
+      });
     fetchDeviceConsentStatus(device.id)
       .then((cs) => {
         if (cs) {
           setAutoLockOnDisconnect(Boolean(cs.autoLockOnDisconnect));
-          const rawAction = String((cs as any).consent_timeout_action || cs.timeoutAction || 'deny').toLowerCase();
+          const csRecord = cs as typeof cs & { consent_timeout_action?: string };
+          const rawAction = String(csRecord.consent_timeout_action || cs.timeoutAction || 'deny').toLowerCase();
           const normalizedAction: 'allow' | 'deny' =
             rawAction === 'allow' || rawAction === 'autoconnect' || rawAction === 'auto_connect' ? 'allow' : 'deny';
           setConsentTimeoutAction(normalizedAction);
           if (!cs.requireConsent || cs.bypassedDueToLockScreen || cs.bypassedByRole) {
+            consentOutcomeRef.current = 'approved';
             setConsentGranted(true);
             if (cs.skippedReason) {
               setConsentBypassReason(formatConsentSkipReason(cs.skippedReason));
@@ -258,178 +564,135 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           }
         }
       })
-      .catch(() => {})
+      .catch(() => {
+        // Proceed with conservative default consent settings if fetch fails
+      })
       .finally(() => setConsentConfigLoaded(true));
   }, [device.id, guestGrantId]);
 
   // Timer for active server-side recording
   useEffect(() => {
-    if (!isRecording) return;
+    if (!recState.enabled || recState.paused) return;
     const interval = setInterval(() => {
       setRecordSeconds((s) => s + 1);
     }, 1000);
     return () => clearInterval(interval);
-  }, [isRecording]);
+  }, [recState.enabled, recState.paused]);
 
-  useEffect(() => {
-    return () => {
-      try {
-        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-          mediaRecorderRef.current.stop();
-        }
-      } catch {
-        // Ignore recorder cleanup failure
-      }
-      try {
-        mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
-      } catch {
-        // Ignore stream track cleanup failure
-      }
-    };
-  }, []);
-
-  const handleToggleVideoCapture = async () => {
-    if (videoCapturing) {
-      try {
-        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-          mediaRecorderRef.current.stop();
-        }
-      } catch {
-        // Ignore recorder stop error
-      }
-      try {
-        mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
-      } catch {
-        // Ignore stream track stop error
-      }
-      setVideoCapturing(false);
-      showTransientBanner('Video capture stopped. Recording will save when session closes.');
-      return;
-    }
-    if (!navigator.mediaDevices?.getDisplayMedia || typeof MediaRecorder === 'undefined') {
-      showTransientBanner('Browser screen capture API is unavailable in this environment.');
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-      recordedChunksRef.current = [];
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-        ? 'video/webm;codecs=vp9'
-        : 'video/webm';
-      const recorder = new MediaRecorder(stream, { mimeType });
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
-      };
-      stream.getVideoTracks().forEach((track) => {
-        track.onended = () => setVideoCapturing(false);
-      });
-      recorder.start(1000);
-      mediaStreamRef.current = stream;
-      mediaRecorderRef.current = recorder;
-      setVideoCapturing(true);
-      showTransientBanner('Capturing session video — it will save to Session Recordings on close.');
-    } catch {
-      showTransientBanner('Screen capture permission cancelled.');
-    }
-  };
-
-  const handleClose = async () => {
+  const handleClose = useCallback(async () => {
     if (closingAndSaving) return;
-    if (consentRequestId && !consentGranted) {
+    if (consentRequestId && !effectiveConsentGranted && consentOutcomeRef.current === 'pending') {
       cancelRemoteConsentRequest(device.id, consentRequestId).catch(() => {});
     }
     setClosingAndSaving(true);
+    setRecordingSaveError(null);
+    let saveFailed = false;
     try {
-      let videoBase64: string | undefined;
-      let mimeType: string | undefined;
-
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-        const rec = mediaRecorderRef.current;
-        await new Promise<void>((resolve) => {
-          const fallbackTimer = setTimeout(resolve, 800);
-          rec.onstop = () => {
-            clearTimeout(fallbackTimer);
-            resolve();
-          };
-          try {
-            rec.stop();
-          } catch {
-            clearTimeout(fallbackTimer);
-            resolve();
-          }
-        });
-      }
-      try {
-        mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
-      } catch {
-        // Ignore stream track stop error
-      }
-
-      if (recordedChunksRef.current.length > 0) {
-        const blob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
-        if (blob.size > 0 && blob.size <= 35 * 1024 * 1024) {
-          mimeType = 'video/webm';
-          videoBase64 = await new Promise<string>((resolve) => {
-            const reader = new FileReader();
-            reader.onloadend = () => resolve(String(reader.result || ''));
-            reader.readAsDataURL(blob);
-          });
-        }
-      }
-
       if (sessionDescriptor?.transport === 'native_wss' && sessionDescriptor.sessionId && !isGuestPortal) {
-        const stopRes = await stopNativeRemoteSession(sessionDescriptor.sessionId).catch(() => ({ saved: false }));
+        const stopRes = await stopNativeRemoteSession(sessionDescriptor.sessionId).catch(() => ({
+          success: false,
+          saved: false
+        }));
         if (stopRes?.saved) {
           savedRecordingRef.current = true;
+        } else if (stopRes && stopRes.success === false && recState.enabled) {
+          saveFailed = true;
+          setRecordingSaveError('Failed to finalize server-side session recording. Retry or discard.');
         }
       }
 
-      if (
-        !savedRecordingRef.current &&
-        !isGuestPortal &&
-        consentGranted &&
-        (sessionDescriptor?.recordingEnabled || Boolean(videoBase64)) &&
-        (recordSeconds >= 1 || Boolean(videoBase64))
-      ) {
-        savedRecordingRef.current = true;
-        await saveRecording({
-          device_id: device.id,
-          duration_sec: Math.max(1, recordSeconds),
-          is_ghost_session: sessionMode === 'ghost',
-          ...(videoBase64 ? { video_base64: videoBase64, mime_type: mimeType } : {})
-        }).catch(() => {});
-      }
-
-      if (autoLockOnDisconnect && !isGuestPortal && consentGranted) {
+      if (!saveFailed && autoLockOnDisconnect && !isGuestPortal && effectiveConsentGranted) {
         await lockDeviceScreen(device.id).catch(() => {});
       }
     } finally {
       setClosingAndSaving(false);
-      onClose();
+      if (!saveFailed) {
+        onClose();
+      }
     }
-  };
+  }, [
+    closingAndSaving,
+    consentRequestId,
+    effectiveConsentGranted,
+    device.id,
+    sessionDescriptor?.transport,
+    sessionDescriptor?.sessionId,
+    isGuestPortal,
+    recState.enabled,
+    autoLockOnDisconnect,
+    onClose
+  ]);
 
-  // Ghost Sessions and Out-of-Band Intel vPro KVM/Serial never prompt the signed-in user
-  const bypassesUserPrompt =
-    Boolean(guestGrantId) ||
-    sessionMode === 'ghost' ||
-    sessionMode === 'amt_kvm' ||
-    sessionMode === 'amt_sol';
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (openPopover) {
+        setOpenPopover(null);
+        return;
+      }
+      if (showElevateModal) {
+        setShowElevateModal(false);
+        return;
+      }
+      const activeEl = document.activeElement;
+      if (activeEl && (activeEl === canvasRef.current || activeEl.closest('.xterm'))) {
+        return;
+      }
+      void handleClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [openPopover, showElevateModal, handleClose]);
+
+  // Register popout window cleanup so WebSocket and session locks release cleanly on window close
+  useEffect(() => {
+    if (!isStandalonePopout) return;
+    const handleBeforeUnload = () => {
+      const ws = mediaWsRef.current;
+      if (ws) {
+        try {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'media_stop' }));
+          }
+          ws.close();
+        } catch {
+          // Ignore WebSocket close error during page unload
+        }
+        mediaWsRef.current = null;
+      }
+      if (consentRequestId && consentOutcomeRef.current === 'pending') {
+        void cancelRemoteConsentRequest(device.id, consentRequestId).catch(() => {});
+      }
+      if (sessionDescriptor?.transport === 'native_wss' && sessionDescriptor.sessionId && !isGuestPortal) {
+        void stopNativeRemoteSession(sessionDescriptor.sessionId).catch(() => {});
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [
+    isStandalonePopout,
+    device.id,
+    isGuestPortal,
+    consentRequestId,
+    sessionDescriptor?.transport,
+    sessionDescriptor?.sessionId
+  ]);
 
   // Two-way endpoint consent prompt dispatch + polling loop
   useEffect(() => {
     if (bypassesUserPrompt) {
-      setConsentTimedOut(false);
-      setConsentDenied(false);
-      setConsentGranted(true);
+      consentOutcomeRef.current = 'approved';
       return;
     }
-    if (!consentConfigLoaded || consentGranted || adminConsentBypassed || consentTimedOut || consentDenied) return;
+    if (!effectiveConsentConfigLoaded || effectiveConsentGranted || adminConsentBypassed || effectiveConsentTimedOut || effectiveConsentDenied) {
+      return;
+    }
 
     let cancelled = false;
     let activeReqId: string | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let tickTimer: ReturnType<typeof setInterval> | null = null;
+    consentOutcomeRef.current = 'pending';
 
     (async () => {
       try {
@@ -445,6 +708,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         if (reqRes.timeoutAction) setConsentTimeoutAction(reqRes.timeoutAction);
 
         if (!reqRes.required || reqRes.status === 'approved' || reqRes.status === 'auto_skipped') {
+          consentOutcomeRef.current = 'approved';
           if (reqRes.skippedReason) {
             setConsentBypassReason(formatConsentSkipReason(reqRes.skippedReason));
           }
@@ -465,11 +729,13 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               setConsentCountdown(st.remainingSeconds);
             }
             if (st.status === 'approved' || st.status === 'auto_skipped') {
+              consentOutcomeRef.current = 'approved';
               if (pollTimer) clearInterval(pollTimer);
               if (tickTimer) clearInterval(tickTimer);
               if (st.decisionReason) setConsentBypassReason(st.decisionReason);
               setConsentGranted(true);
             } else if (st.status === 'denied') {
+              consentOutcomeRef.current = 'denied';
               if (pollTimer) clearInterval(pollTimer);
               if (tickTimer) clearInterval(tickTimer);
               setConsentStatusDetail(st.decisionReason || 'End user declined remote access.');
@@ -478,15 +744,21 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               if (pollTimer) clearInterval(pollTimer);
               if (tickTimer) clearInterval(tickTimer);
               if (st.timeoutAction === 'allow') {
+                consentOutcomeRef.current = 'approved';
                 setConsentGranted(true);
               } else {
+                consentOutcomeRef.current = 'timed_out';
                 setConsentTimedOut(true);
               }
             }
-          } catch {}
+          } catch {
+            // Ignore transient poll errors; next interval retries
+          }
         }, 1000);
-      } catch (err: any) {
-        if (!cancelled) setConsentError(err?.message || 'Unable to reach endpoint for consent verification.');
+      } catch (err: unknown) {
+        if (!cancelled) {
+          setConsentError(err instanceof Error ? err.message : 'Unable to reach endpoint for consent verification.');
+        }
       }
     })();
 
@@ -494,36 +766,177 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       cancelled = true;
       if (pollTimer) clearInterval(pollTimer);
       if (tickTimer) clearInterval(tickTimer);
-      if (activeReqId) {
+      if (activeReqId && consentOutcomeRef.current === 'pending') {
         cancelRemoteConsentRequest(device.id, activeReqId).catch(() => {});
       }
     };
   }, [
     device.id,
     bypassesUserPrompt,
-    consentConfigLoaded,
-    consentGranted,
+    effectiveConsentConfigLoaded,
+    effectiveConsentGranted,
     adminConsentBypassed,
-    consentTimedOut,
-    consentDenied,
+    effectiveConsentTimedOut,
+    effectiveConsentDenied,
     consentRetrySeq
   ]);
 
-  const handleToggleRecording = () => {
-    const next = !isRecording;
-    setIsRecording(next);
-    const rec = mediaRecorderRef.current;
-    if (rec) {
-      try {
-        if (!next && rec.state === 'recording') {
-          rec.pause();
-        } else if (next && rec.state === 'paused') {
-          rec.resume();
+  const effectiveStealthForTechs = stealthForTechs || Boolean(sessionDescriptor?.stealthForTechs);
+  const showVisualRecBadge = Boolean(sessionDescriptor?.visualIndicator ?? policyVisualIndicator);
+
+  const applyRecordingSnapshot = useCallback(
+    (snap: {
+      recordingEnabled?: boolean;
+      recordingActive?: boolean;
+      recordingPaused?: boolean;
+      recordingId?: string | null;
+      recordingSaved?: boolean;
+      saved?: boolean;
+    }) => {
+      const enabled = Boolean(snap.recordingEnabled ?? snap.recordingActive);
+      const paused = Boolean(snap.recordingPaused);
+      const recId = snap.recordingId ? String(snap.recordingId) : null;
+      const saved = Boolean(snap.recordingSaved ?? snap.saved);
+      setRecState({ enabled, paused, recordingId: recId, saved });
+      setRecActionPending(false);
+      if (!enabled && saved && recId) {
+        showTransientBanner(`Server-side session recording saved (${recId}).`);
+      }
+    },
+    [showTransientBanner]
+  );
+
+  const handleRecordingAction = async (action: 'start' | 'pause' | 'resume' | 'stop') => {
+    if (effectiveStealthForTechs || isGuestPortal || recActionPending) return;
+    if (!sessionDescriptor?.sessionId) return;
+    if (action === 'start') {
+      setRecordSeconds(0);
+    }
+    setRecActionPending(true);
+    if (recFallbackTimerRef.current) {
+      clearTimeout(recFallbackTimerRef.current);
+      recFallbackTimerRef.current = null;
+    }
+
+    const ws = mediaWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      const wsType =
+        action === 'start'
+          ? 'start_recording'
+          : action === 'pause'
+            ? 'pause_recording'
+            : action === 'resume'
+              ? 'resume_recording'
+              : 'stop_recording';
+      ws.send(JSON.stringify({ type: wsType }));
+      const targetSessionId = sessionDescriptor.sessionId;
+      recFallbackTimerRef.current = setTimeout(async () => {
+        recFallbackTimerRef.current = null;
+        try {
+          const res = await controlRemoteRecording(targetSessionId, action);
+          if (res.success) {
+            applyRecordingSnapshot(res);
+          } else {
+            setRecActionPending(false);
+            if (res.error) showTransientBanner(res.error, true);
+          }
+        } catch (err: unknown) {
+          setRecActionPending(false);
+          showTransientBanner(err instanceof Error ? err.message : 'Recording command failed.', true);
         }
+      }, 650);
+      return;
+    }
+
+    try {
+      const res = await controlRemoteRecording(sessionDescriptor.sessionId, action);
+      if (res.success) {
+        applyRecordingSnapshot(res);
+      } else {
+        setRecActionPending(false);
+        showTransientBanner(res.error || 'Failed to update session recording state.', true);
+      }
+    } catch (err: unknown) {
+      setRecActionPending(false);
+      showTransientBanner(err instanceof Error ? err.message : 'Failed to update session recording state.', true);
+    }
+  };
+
+  const handleLockEndpointScreen = async () => {
+    if (isGuestPortal || lockingScreen) return;
+    setLockingScreen(true);
+    try {
+      const res = await lockDeviceScreen(device.id);
+      if (res.success) {
+        showTransientBanner(`Lock screen command sent to ${device.hostname}.`);
+      } else {
+        showTransientBanner(res.error || 'Failed to lock endpoint screen.', true);
+      }
+    } catch (err: unknown) {
+      showTransientBanner(err instanceof Error ? err.message : 'Failed to lock endpoint screen.', true);
+    } finally {
+      setLockingScreen(false);
+    }
+  };
+
+  const handleToggleFullscreen = async () => {
+    const el = viewerStageRef.current;
+    if (!el) return;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await el.requestFullscreen();
+      }
+    } catch {
+      showTransientBanner('Browser fullscreen mode was blocked or is unsupported.', true);
+    }
+  };
+
+  const handleOpenAutotypePopover = async () => {
+    if (openPopover === 'autotype') {
+      setOpenPopover(null);
+      return;
+    }
+    setOpenPopover('autotype');
+    setAutotypeError(null);
+    if (navigator.clipboard?.readText) {
+      try {
+        const clip = await navigator.clipboard.readText();
+        if (clip) setAutotypeText(clip);
       } catch {
-        // MediaRecorder pause/resume unsupported in current browser
+        setAutotypeError('Clipboard read blocked by browser — paste or type text below.');
       }
     }
+  };
+
+  const handleReadClipboardIntoAutotype = async () => {
+    setAutotypeError(null);
+    if (!navigator.clipboard?.readText) {
+      setAutotypeError('Clipboard read API is unavailable in this browser context; paste manually below.');
+      return;
+    }
+    try {
+      const clip = await navigator.clipboard.readText();
+      setAutotypeText(clip);
+      if (!clip) {
+        setAutotypeError('Browser clipboard is currently empty.');
+      }
+    } catch {
+      setAutotypeError('Browser blocked clipboard permission; paste text manually into the box below.');
+    }
+  };
+
+  const handleSendQualityPreset = (nextMaxWidth: 3840 | 1920 | 1280, nextQuality: number, nextFps: number) => {
+    setQualityMaxWidth(nextMaxWidth);
+    setQualityLevel(nextQuality);
+    setQualityFps(nextFps);
+    sendMediaControl({
+      type: 'set_quality',
+      maxWidth: nextMaxWidth,
+      quality: nextQuality,
+      fps: nextFps
+    });
   };
 
   const handleBypassConsent = async () => {
@@ -532,6 +945,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     try {
       const res = await bypassRemoteConsent(device.id);
       if (res.success) {
+        consentOutcomeRef.current = 'approved';
         setAdminConsentBypassed(true);
         setConsentDenied(false);
         setConsentTimedOut(false);
@@ -541,8 +955,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       } else {
         setConsentError(res.error || 'Failed to bypass remote user consent.');
       }
-    } catch (e: any) {
-      setConsentError(e?.message || 'Failed to bypass remote user consent.');
+    } catch (e: unknown) {
+      setConsentError(e instanceof Error ? e.message : 'Failed to bypass remote user consent.');
     } finally {
       setBypassingConsent(false);
     }
@@ -570,57 +984,97 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         setElevateIsError(true);
         setElevateSuccessMsg(res.error || 'Remote elevation failed');
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       setElevateIsError(true);
-      setElevateSuccessMsg(e?.message || 'Remote elevation failed');
+      setElevateSuccessMsg(e instanceof Error ? e.message : 'Remote elevation failed');
     } finally {
       setElevating(false);
     }
   };
 
-  const safeMeshRelayUrl = sanitizeSafeUrl(sessionDescriptor?.meshRelayUrl, false);
+  const safeMeshRelayUrl = (() => {
+    const sanitized = sanitizeSafeUrl(sessionDescriptor?.meshRelayUrl, true);
+    if (!sanitized) return null;
+    try {
+      const parsed = new URL(sanitized, window.location.origin);
+      if (parsed.origin !== window.location.origin) {
+        return null;
+      }
+      return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    } catch {
+      return null;
+    }
+  })();
   const safeServerUrl = sanitizeSafeUrl(sessionDescriptor?.serverUrl, false);
   const isNativeWss =
     sessionDescriptor?.transport === 'native_wss' &&
     Boolean(sessionDescriptor?.mediaWsPath) &&
-    sessionMode !== 'amt_kvm' &&
-    sessionMode !== 'amt_sol';
-  const liveStreamActive = isNativeWss || sessionMode === 'amt_kvm' || sessionMode === 'amt_sol' || Boolean(safeMeshRelayUrl);
+    activeMode !== 'amt_kvm' &&
+    activeMode !== 'amt_sol';
+  const liveStreamActive = isNativeWss || activeMode === 'amt_kvm' || activeMode === 'amt_sol' || Boolean(safeMeshRelayUrl);
 
-  const sendMediaControl = (payload: Record<string, any>) => {
+  const sendMediaControl = useCallback((payload: Record<string, unknown>) => {
     const ws = mediaWsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(payload));
     }
-  };
+  }, []);
+
+  const currentMediaKey = `${sessionDescriptor?.mediaWsPath || ''}:${sessionRetrySeq}:${isGuestPortal ? guestGrantId || '' : 'tech'}`;
+  const nativeWsState = nativeStreamState.key === currentMediaKey ? nativeStreamState.wsState : 'connecting';
+  const nativeStatusMsg = nativeStreamState.key === currentMediaKey ? nativeStreamState.statusMsg : '';
+  const frameStats =
+    nativeStreamState.key === currentMediaKey
+      ? { w: nativeStreamState.w, h: nativeStreamState.h, frames: nativeStreamState.frames }
+      : { w: 1280, h: 720, frames: 0 };
 
   useEffect(() => {
-    if (!isNativeWss || !consentGranted || !sessionDescriptor?.mediaWsPath) return;
+    if (!isNativeWss || !effectiveConsentGranted || !sessionDescriptor?.mediaWsPath) return;
     let cancelled = false;
     let ws: WebSocket | null = null;
-
-    setNativeWsState('connecting');
-    setNativeStatusMsg('');
-    setFrameStats({ w: 1280, h: 720, frames: 0 });
+    const mediaPath = sessionDescriptor.mediaWsPath;
+    const streamKey = `${mediaPath}:${sessionRetrySeq}:${isGuestPortal ? guestGrantId || '' : 'tech'}`;
 
     (async () => {
       let query = '';
-      if (!isGuestPortal) {
-        try {
-          const tk = await fetchWsTicket();
-          if (tk?.ticket) query = `?ticket=${encodeURIComponent(tk.ticket)}`;
-        } catch {
-          // Cookie auth fallback
+      try {
+        const tk = isGuestPortal && guestGrantId ? await fetchGuestWsTicket(guestGrantId) : await fetchWsTicket();
+        if (tk?.ticket) {
+          const sep = mediaPath.includes('?') ? '&' : '?';
+          query = `${sep}ticket=${encodeURIComponent(tk.ticket)}`;
         }
+      } catch {
+        // Fallback to session cookie auth if ticket fetch fails
       }
       if (cancelled) return;
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${wsProto}//${window.location.host}${sessionDescriptor.mediaWsPath}${query}`);
+      ws = new WebSocket(`${wsProto}//${window.location.host}${mediaPath}${query}`);
       ws.binaryType = 'arraybuffer';
       mediaWsRef.current = ws;
 
       ws.onopen = () => {
-        if (!cancelled) setNativeWsState('live');
+        if (!cancelled) {
+          setNativeStreamState({
+            key: streamKey,
+            wsState: 'live',
+            statusMsg: '',
+            w: 1280,
+            h: 720,
+            frames: 0
+          });
+          try {
+            ws?.send(
+              JSON.stringify({
+                type: 'set_quality',
+                maxWidth: initialQualityRef.current.maxWidth,
+                quality: initialQualityRef.current.quality,
+                fps: initialQualityRef.current.fps
+              })
+            );
+          } catch {
+            // Ignore initial quality control error
+          }
+        }
       };
 
       ws.onmessage = async (ev) => {
@@ -628,19 +1082,77 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         if (typeof ev.data === 'string') {
           try {
             const msg = JSON.parse(ev.data);
-            if (msg.type === 'media_status' || msg.type === 'media_info') {
-              if (msg.detail) setNativeStatusMsg(String(msg.detail));
-              else if (msg.statusMessage) setNativeStatusMsg(String(msg.statusMessage));
-              if (msg.state === 'error' || msg.state === 'unavailable') {
-                setNativeWsState('error');
-              } else if (msg.state === 'active') {
-                setNativeWsState('live');
+            if (msg.type === 'recording_status') {
+              if (recFallbackTimerRef.current) {
+                clearTimeout(recFallbackTimerRef.current);
+                recFallbackTimerRef.current = null;
               }
-            } else if (msg.type === 'media_closed') {
-              setNativeWsState('closed');
-              if (msg.reason) setNativeStatusMsg(String(msg.reason));
+              applyRecordingSnapshot(msg);
+              return;
             }
-          } catch {}
+            if (msg.type === 'media_clipboard' && typeof msg.text === 'string' && msg.text.length > 0) {
+              setRemoteClipboardText(msg.text);
+              if (navigator.clipboard?.writeText) {
+                navigator.clipboard.writeText(msg.text).catch(() => {});
+              }
+              showTransientBanner('Received clipboard content from remote endpoint.');
+              return;
+            }
+            if (msg.type === 'media_status' || msg.type === 'media_info') {
+              const nextMsg = msg.detail ? String(msg.detail) : msg.statusMessage ? String(msg.statusMessage) : undefined;
+              const infoW = Number(msg.width) > 0 ? Number(msg.width) : undefined;
+              const infoH = Number(msg.height) > 0 ? Number(msg.height) : undefined;
+              if (infoW && infoH) {
+                frameDimRef.current = { w: infoW, h: infoH };
+              }
+              if (Array.isArray(msg.displays)) {
+                setDisplays(msg.displays);
+              }
+              if (Number.isInteger(msg.activeMonitorIndex)) {
+                setActiveMonitorIndex(Number(msg.activeMonitorIndex));
+              }
+              if (msg.type === 'media_info' && msg.recordingEnabled !== undefined) {
+                setRecState({
+                  enabled: Boolean(msg.recordingEnabled),
+                  paused: Boolean(msg.recordingPaused),
+                  recordingId: msg.recordingId ? String(msg.recordingId) : null,
+                  saved: false
+                });
+              }
+              setNativeStreamState((prev) => {
+                const base =
+                  prev.key === streamKey
+                    ? prev
+                    : { key: streamKey, wsState: 'connecting' as const, statusMsg: '', w: 1280, h: 720, frames: 0 };
+                return {
+                  ...base,
+                  w: infoW || base.w,
+                  h: infoH || base.h,
+                  statusMsg: nextMsg !== undefined ? nextMsg : base.statusMsg,
+                  wsState:
+                    msg.state === 'error' || msg.state === 'unavailable'
+                      ? 'error'
+                      : msg.state === 'active'
+                        ? 'live'
+                        : base.wsState
+                };
+              });
+            } else if (msg.type === 'media_closed') {
+              setNativeStreamState((prev) => {
+                const base =
+                  prev.key === streamKey
+                    ? prev
+                    : { key: streamKey, wsState: 'closed' as const, statusMsg: '', w: 1280, h: 720, frames: 0 };
+                return {
+                  ...base,
+                  wsState: 'closed',
+                  statusMsg: msg.reason ? String(msg.reason) : base.statusMsg
+                };
+              });
+            }
+          } catch {
+            // Ignore malformed JSON control frames
+          }
           return;
         }
 
@@ -651,8 +1163,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           frameDimRef.current = { w, h };
           const jpegSlice = view.subarray(4);
           const blob = new Blob([jpegSlice], { type: 'image/jpeg' });
+          let bmp: ImageBitmap | null = null;
           try {
-            const bmp = await createImageBitmap(blob);
+            bmp = await createImageBitmap(blob);
+            if (cancelled) return;
             const canvas = canvasRef.current;
             if (canvas) {
               if (canvas.width !== w || canvas.height !== h) {
@@ -662,19 +1176,47 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               const ctx = canvas.getContext('2d');
               if (ctx) ctx.drawImage(bmp, 0, 0, w, h);
             }
-            bmp.close();
-            setNativeWsState('live');
-            setFrameStats((prev) => (prev.w === w && prev.h === h ? prev : { w, h, frames: prev.frames + 1 }));
-          } catch {}
+            setNativeStreamState((prev) => {
+              const base =
+                prev.key === streamKey
+                  ? prev
+                  : { key: streamKey, wsState: 'live' as const, statusMsg: '', w: 1280, h: 720, frames: 0 };
+              return {
+                ...base,
+                wsState: 'live',
+                w,
+                h,
+                frames: base.w === w && base.h === h ? base.frames : base.frames + 1
+              };
+            });
+          } catch {
+            // Ignore corrupt or cancelled frame decode errors
+          } finally {
+            bmp?.close();
+          }
         }
       };
 
       ws.onerror = () => {
-        if (!cancelled) setNativeWsState('error');
+        if (!cancelled) {
+          setNativeStreamState((prev) => {
+            const base =
+              prev.key === streamKey
+                ? prev
+                : { key: streamKey, wsState: 'error' as const, statusMsg: '', w: 1280, h: 720, frames: 0 };
+            return { ...base, wsState: 'error' };
+          });
+        }
       };
       ws.onclose = () => {
         if (!cancelled && mediaWsRef.current === ws) {
-          setNativeWsState('closed');
+          setNativeStreamState((prev) => {
+            const base =
+              prev.key === streamKey
+                ? prev
+                : { key: streamKey, wsState: 'closed' as const, statusMsg: '', w: 1280, h: 720, frames: 0 };
+            return { ...base, wsState: 'closed' };
+          });
         }
       };
     })();
@@ -688,10 +1230,21 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             ws.send(JSON.stringify({ type: 'media_stop' }));
           }
           ws.close();
-        } catch {}
+        } catch {
+          // Ignore WebSocket cleanup errors on close
+        }
       }
     };
-  }, [isNativeWss, consentGranted, sessionDescriptor?.mediaWsPath, isGuestPortal]);
+  }, [
+    isNativeWss,
+    effectiveConsentGranted,
+    sessionDescriptor?.mediaWsPath,
+    isGuestPortal,
+    guestGrantId,
+    sessionRetrySeq,
+    applyRecordingSnapshot,
+    showTransientBanner
+  ]);
 
   const mapCanvasCoords = (e: React.MouseEvent<HTMLCanvasElement>): { x: number; y: number } => {
     const canvas = canvasRef.current;
@@ -717,6 +1270,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     >
       <div
         className="glass-modal glass-modal-lg"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Remote session for ${device.hostname}`}
         style={
           isStandalonePopout
             ? { width: '100vw', height: '100vh', maxWidth: '100vw', maxHeight: '100vh', borderRadius: 0 }
@@ -724,56 +1280,87 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         }
       >
         {/* Modal Header */}
-        <div className="modal-header" style={{ padding: '0.85rem 1.5rem' }}>
-          <div className="modal-title" style={{ fontSize: '1.02rem', gap: '0.6rem', flexWrap: 'wrap' }}>
-            {sessionMode === 'ghost' ? (
+        <div className="modal-header" style={{ padding: '0.75rem 1.25rem', gap: '0.75rem', flexWrap: 'wrap' }}>
+          <div className="modal-title" style={{ fontSize: '1rem', gap: '0.55rem', flexWrap: 'wrap' }}>
+            {activeMode === 'ghost' ? (
               <>
-                <EyeOff size={18} style={{ color: '#a855f7' }} />
+                <EyeOff size={18} style={{ color: 'var(--secondary)' }} />
                 <span>Ghost Session — {device.hostname}</span>
-                <span className="status-pill status-isolated" style={{ background: 'rgba(168, 85, 247, 0.15)', color: '#c084fc', border: '1px solid rgba(168, 85, 247, 0.3)' }}>
+                <span
+                  className="status-pill"
+                  style={{
+                    background: 'rgba(168, 85, 247, 0.14)',
+                    color: 'var(--secondary)',
+                    border: '1px solid rgba(168, 85, 247, 0.35)'
+                  }}
+                >
                   Ghost Session (User Undisturbed)
                 </span>
               </>
-            ) : sessionMode === 'amt_kvm' ? (
+            ) : activeMode === 'amt_kvm' ? (
               <>
-                <Cpu size={18} style={{ color: '#3b82f6' }} />
+                <Cpu size={18} style={{ color: 'var(--accent-info)' }} />
                 <span>Intel vPro Hardware KVM — {device.hostname}</span>
-                <span className="status-pill status-online" style={{ background: 'rgba(59, 130, 246, 0.18)', color: '#60a5fa' }}>
-                  Hardware KVM (Out-of-Band)
-                </span>
+                <span className="status-pill status-info">Hardware KVM (Out-of-Band)</span>
               </>
-            ) : sessionMode === 'amt_sol' ? (
+            ) : activeMode === 'amt_sol' ? (
               <>
-                <Terminal size={18} style={{ color: '#38bdf8' }} />
+                <Terminal size={18} style={{ color: 'var(--primary)' }} />
                 <span>Intel vPro Serial Console — {device.hostname}</span>
-                <span className="status-pill status-online" style={{ background: 'rgba(56, 189, 248, 0.18)', color: '#38bdf8' }}>
-                  Serial BIOS Console
-                </span>
+                <span className="status-pill status-info">Serial BIOS Console</span>
+              </>
+            ) : isReadOnlyMode ? (
+              <>
+                <Eye size={18} style={{ color: 'var(--accent-warning)' }} />
+                <span>View-Only Screen Share — {device.hostname}</span>
+                <span className="status-pill status-reboot">View Only</span>
               </>
             ) : (
               <>
-                <Monitor size={18} style={{ color: '#00f2fe' }} />
+                <Monitor size={18} style={{ color: 'var(--primary)' }} />
                 <span>Interactive Screen Control — {device.hostname}</span>
                 <span className="status-pill status-online">Remote Desktop</span>
               </>
             )}
 
             {/* Mode Switcher */}
-            <div style={{ display: 'flex', background: 'rgba(0, 0, 0, 0.35)', borderRadius: '6px', padding: '2px', marginLeft: '0.5rem' }}>
+            <div
+              style={{
+                display: 'flex',
+                background: 'var(--surface-panel-muted)',
+                border: '1px solid var(--glass-border)',
+                borderRadius: '6px',
+                padding: '2px',
+                marginLeft: '0.35rem',
+                gap: '2px'
+              }}
+            >
               {canUseKvm && (
-                <button
-                  type="button"
-                  className={`btn-glass ${sessionMode === 'kvm' ? 'btn-primary' : ''}`}
-                  style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
-                  onClick={() => setSessionMode('kvm')}
-                >
-                  Remote Desktop
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className={`btn-glass ${activeMode === 'kvm' ? 'btn-primary' : ''}`}
+                    style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                    onClick={() => setSessionMode('kvm')}
+                  >
+                    Remote Desktop
+                  </button>
+                  {isGuestPortal && (
+                    <button
+                      type="button"
+                      className={`btn-glass ${activeMode === 'view_only' ? 'btn-primary' : ''}`}
+                      style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                      onClick={() => setSessionMode('view_only')}
+                    >
+                      View Only
+                    </button>
+                  )}
+                </>
               )}
               {canUseGhost && (
                 <button
                   type="button"
-                  className={`btn-glass ${sessionMode === 'ghost' ? 'btn-primary' : ''}`}
+                  className={`btn-glass ${activeMode === 'ghost' ? 'btn-primary' : ''}`}
                   style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
                   onClick={() => setSessionMode('ghost')}
                   title="Open an isolated Ghost Session without interfering with the signed-in user"
@@ -785,7 +1372,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 <>
                   <button
                     type="button"
-                    className={`btn-glass ${sessionMode === 'amt_kvm' ? 'btn-primary' : ''}`}
+                    className={`btn-glass ${activeMode === 'amt_kvm' ? 'btn-primary' : ''}`}
                     style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
                     onClick={() => setSessionMode('amt_kvm')}
                     title="Connect to hardware KVM (BIOS / pre-boot access)"
@@ -794,7 +1381,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    className={`btn-glass ${sessionMode === 'amt_sol' ? 'btn-primary' : ''}`}
+                    className={`btn-glass ${activeMode === 'amt_sol' ? 'btn-primary' : ''}`}
                     style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
                     onClick={() => setSessionMode('amt_sol')}
                     title="Out-of-Band Intel vPro Serial Console"
@@ -806,61 +1393,88 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-            {/* Server-Side Session Recording Indicator (Shown only if NOT in Admin Stealth Mode or Guest Portal) */}
-            {!stealthForTechs && !isGuestPortal && sessionDescriptor?.recordingEnabled && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                {isRecording ? (
-                  <button
-                    type="button"
-                    onClick={handleToggleRecording}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+            {/* Server-Side Session Recording Controls (Available to techs whenever NOT in Stealth Mode, even if global auto-rec is OFF) */}
+            {!effectiveStealthForTechs && !isGuestPortal && isNativeWss && effectiveConsentGranted && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                {showVisualRecBadge && recState.enabled && (
+                  <span
+                    className="status-pill"
                     style={{
-                      display: 'flex',
+                      display: 'inline-flex',
                       alignItems: 'center',
-                      gap: '0.35rem',
-                      padding: '0.25rem 0.6rem',
+                      gap: '0.3rem',
+                      padding: '0.2rem 0.55rem',
                       borderRadius: '20px',
-                      background: 'rgba(239, 68, 68, 0.15)',
-                      border: '1px solid rgba(239, 68, 68, 0.4)',
-                      color: '#f87171',
-                      fontSize: '0.72rem',
-                      fontWeight: 700,
-                      cursor: 'pointer'
+                      background: recState.paused ? 'rgba(245, 158, 11, 0.16)' : 'rgba(239, 68, 68, 0.16)',
+                      border: `1px solid ${recState.paused ? 'rgba(245, 158, 11, 0.42)' : 'rgba(239, 68, 68, 0.42)'}`,
+                      color: recState.paused ? 'var(--accent-warning)' : 'var(--accent-danger)',
+                      fontSize: '0.7rem',
+                      fontWeight: 700
                     }}
-                    title="Compliance session recording active (Click to pause timer & capture)"
+                    title={recState.paused ? 'Server-side recording paused' : 'Server-side compliance recording active'}
                   >
-                    <CircleDot size={12} className="animate-pulse" color="#ef4444" />
+                    <CircleDot size={11} className={recState.paused ? undefined : 'animate-pulse'} />
                     <span>
-                      REC {Math.floor(recordSeconds / 60).toString().padStart(2, '0')}:
+                      {recState.paused ? 'REC PAUSED' : 'REC'}{' '}
+                      {Math.floor(recordSeconds / 60).toString().padStart(2, '0')}:
                       {(recordSeconds % 60).toString().padStart(2, '0')}
                     </span>
-                  </button>
-                ) : (
+                  </span>
+                )}
+
+                {!recState.enabled ? (
                   <button
                     type="button"
-                    onClick={handleToggleRecording}
                     className="btn-glass"
-                    style={{ fontSize: '0.72rem', color: 'var(--text-dim)', padding: '0.2rem 0.55rem' }}
-                    title="Resume recording timer & capture"
+                    style={{
+                      padding: '0.24rem 0.55rem',
+                      fontSize: '0.72rem',
+                      borderColor: 'rgba(239, 68, 68, 0.35)',
+                      color: 'var(--accent-danger)'
+                    }}
+                    disabled={recActionPending}
+                    onClick={() => handleRecordingAction('start')}
+                    id="remote-start-rec-btn"
+                    title="Start server-side session recording (ffmpeg)"
                   >
-                    Resume REC
+                    <CircleDot size={12} />
+                    <span>Start REC</span>
                   </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-glass"
+                      style={{ padding: '0.24rem 0.5rem', fontSize: '0.72rem' }}
+                      disabled={recActionPending}
+                      onClick={() => handleRecordingAction(recState.paused ? 'resume' : 'pause')}
+                      id="remote-pause-rec-btn"
+                      title={recState.paused ? 'Resume server-side recording' : 'Pause server-side recording'}
+                    >
+                      {recState.paused ? <Play size={11} /> : <Pause size={11} />}
+                      <span>{recState.paused ? 'Resume' : 'Pause'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-glass btn-danger"
+                      style={{ padding: '0.24rem 0.5rem', fontSize: '0.72rem' }}
+                      disabled={recActionPending}
+                      onClick={() => handleRecordingAction('stop')}
+                      id="remote-stop-rec-btn"
+                      title="Stop and save server-side recording"
+                    >
+                      <Square size={11} />
+                      <span>Stop REC</span>
+                    </button>
+                  </>
                 )}
-                <button
-                  type="button"
-                  onClick={handleToggleVideoCapture}
-                  className="btn-glass"
-                  style={{
-                    fontSize: '0.72rem',
-                    padding: '0.22rem 0.55rem',
-                    borderColor: videoCapturing ? 'rgba(192, 132, 252, 0.55)' : undefined,
-                    color: videoCapturing ? '#d8b4fe' : undefined
-                  }}
-                  title="Capture browser tab as playable WebM video saved to Session Recordings"
-                >
-                  <Video size={12} />
-                  <span>{videoCapturing ? 'Stop Video' : 'Capture Video'}</span>
-                </button>
+
+                {!recState.enabled && recState.saved && recState.recordingId && (
+                  <span className="status-pill status-online" style={{ fontSize: '0.68rem' }}>
+                    Saved ({recState.recordingId})
+                  </span>
+                )}
               </div>
             )}
 
@@ -868,9 +1482,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               <button
                 type="button"
                 className="btn-glass"
-                style={{ padding: '0.3rem 0.6rem', fontSize: '0.73rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}
+                style={{ padding: '0.28rem 0.55rem', fontSize: '0.72rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
                 onClick={() => {
-                  const popType = sessionMode === 'ghost' ? 'ghost' : 'remote';
+                  const popType = activeMode === 'ghost' ? 'ghost' : 'remote';
                   window.open(`/popout/${popType}/${encodeURIComponent(device.id)}`, '_blank', 'noopener,noreferrer,width=1360,height=860');
                 }}
                 title="Open remote control window in a dedicated browser pop-out window"
@@ -884,30 +1498,31 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               <button
                 type="button"
                 className="btn-glass btn-primary"
-                style={{ padding: '0.3rem 0.65rem', fontSize: '0.74rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}
+                style={{ padding: '0.28rem 0.6rem', fontSize: '0.72rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
                 onClick={() => window.open(safeMeshRelayUrl, '_blank', 'noopener,noreferrer')}
                 title="Open live MeshCentral session stream in a full browser tab"
               >
                 <ExternalLink size={13} />
-                <span>Open Live Stream in New Tab</span>
+                <span>Open Live Stream</span>
               </button>
             )}
 
             {!isGuestPortal && showElevateButton && agentPrivilegeLevel !== 'system_service' && (
               <button
+                type="button"
                 className="btn-glass"
                 style={{
-                  padding: '0.35rem 0.65rem',
-                  fontSize: '0.75rem',
+                  padding: '0.28rem 0.55rem',
+                  fontSize: '0.72rem',
                   background: showElevateModal ? 'rgba(245, 158, 11, 0.22)' : 'rgba(245, 158, 11, 0.1)',
                   borderColor: 'rgba(245, 158, 11, 0.45)',
-                  color: '#fbbf24'
+                  color: 'var(--accent-warning)'
                 }}
                 onClick={() => setShowElevateModal(!showElevateModal)}
                 title="Elevate session privileges"
               >
                 <KeyRound size={13} />
-                <span>Elevate Session ({formatPrivilegeLevel(agentPrivilegeLevel)})</span>
+                <span>Elevate ({formatPrivilegeLevel(agentPrivilegeLevel)})</span>
               </button>
             )}
 
@@ -916,10 +1531,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 type="button"
                 className="btn-glass"
                 style={{
-                  padding: '0.3rem 0.6rem',
-                  fontSize: '0.73rem',
+                  padding: '0.28rem 0.55rem',
+                  fontSize: '0.72rem',
                   borderColor: autoLockOnDisconnect ? 'rgba(16, 185, 129, 0.45)' : undefined,
-                  color: autoLockOnDisconnect ? '#10b981' : 'var(--text-muted)'
+                  color: autoLockOnDisconnect ? 'var(--accent-success)' : 'var(--text-muted)'
                 }}
                 onClick={() => setAutoLockOnDisconnect(!autoLockOnDisconnect)}
                 title={
@@ -928,8 +1543,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     : 'Auto-Lock on Disconnect is disabled'
                 }
               >
-                <Lock size={13} color={autoLockOnDisconnect ? '#10b981' : '#94a3b8'} />
-                <span>Auto-Lock on Disconnect</span>
+                <Lock size={13} />
+                <span>Auto-Lock</span>
               </button>
             )}
 
@@ -948,61 +1563,128 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         </div>
 
         {statusBanner && (
-          <div style={{ padding: '0.5rem 1.5rem', background: 'rgba(16, 185, 119, 0.14)', borderBottom: '1px solid rgba(16, 185, 129, 0.35)', color: '#34d399', fontSize: '0.8rem' }}>
-            ✓ {statusBanner}
+          <div
+            style={{
+              padding: '0.45rem 1.25rem',
+              background: statusBannerIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.14)',
+              borderBottom: `1px solid ${statusBannerIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
+              color: statusBannerIsError ? 'var(--accent-danger)' : 'var(--accent-success)',
+              fontSize: '0.78rem'
+            }}
+          >
+            {statusBannerIsError ? '⚠ ' : '✓ '}
+            {statusBanner}
           </div>
         )}
-        {consentGranted && consentBypassReason && (
-          <div style={{ padding: '0.4rem 1.5rem', background: 'rgba(6, 182, 212, 0.1)', borderBottom: '1px solid rgba(6, 182, 212, 0.25)', color: '#38bdf8', fontSize: '0.76rem' }}>
+        {effectiveConsentGranted && consentBypassReason && (
+          <div
+            style={{
+              padding: '0.4rem 1.25rem',
+              background: 'rgba(59, 130, 246, 0.1)',
+              borderBottom: '1px solid rgba(59, 130, 246, 0.25)',
+              color: 'var(--primary)',
+              fontSize: '0.76rem'
+            }}
+          >
             🔓 {consentBypassReason}
           </div>
         )}
 
-        {/* Consent Warning Banner */}
-        {!consentGranted && (
+        {recordingSaveError && (
           <div
             style={{
-              padding: '0.75rem 1.5rem',
-              background: consentTimedOut || consentDenied ? 'rgba(239, 68, 68, 0.16)' : 'rgba(245, 158, 11, 0.15)',
-              borderBottom: `1px solid ${consentTimedOut || consentDenied ? 'rgba(239, 68, 68, 0.4)' : 'rgba(245, 158, 11, 0.3)'}`,
+              padding: '0.6rem 1.25rem',
+              background: 'rgba(239, 68, 68, 0.16)',
+              borderBottom: '1px solid rgba(239, 68, 68, 0.4)',
+              color: 'var(--accent-danger)',
+              fontSize: '0.8rem',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: '0.75rem',
-              color: consentTimedOut || consentDenied ? '#f87171' : '#fbbf24',
-              fontSize: '0.85rem'
+              flexWrap: 'wrap'
+            }}
+          >
+            <span>{recordingSaveError}</span>
+            <div style={{ display: 'flex', gap: '0.5rem' }}>
+              <button
+                type="button"
+                className="btn-glass"
+                style={{ padding: '0.2rem 0.65rem', fontSize: '0.74rem' }}
+                disabled={closingAndSaving}
+                onClick={handleClose}
+              >
+                Retry &amp; Close
+              </button>
+              <button
+                type="button"
+                className="btn-glass btn-danger"
+                style={{ padding: '0.2rem 0.65rem', fontSize: '0.74rem' }}
+                disabled={closingAndSaving}
+                onClick={onClose}
+              >
+                Discard &amp; Close
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Consent Warning Banner */}
+        {!effectiveConsentGranted && (
+          <div
+            style={{
+              padding: '0.7rem 1.25rem',
+              background: effectiveConsentTimedOut || effectiveConsentDenied ? 'rgba(239, 68, 68, 0.16)' : 'rgba(245, 158, 11, 0.15)',
+              borderBottom: `1px solid ${effectiveConsentTimedOut || effectiveConsentDenied ? 'rgba(239, 68, 68, 0.4)' : 'rgba(245, 158, 11, 0.3)'}`,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.75rem',
+              color: effectiveConsentTimedOut || effectiveConsentDenied ? 'var(--accent-danger)' : 'var(--accent-warning)',
+              fontSize: '0.82rem'
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
               <Shield size={18} />
-              {consentDenied ? (
+              {effectiveConsentDenied ? (
                 <span>
-                  <strong>End user declined remote access:</strong> {consentStatusDetail || 'The remote user clicked Deny on the consent prompt.'}
+                  <strong>End user declined remote access:</strong> {activeConsentStatusDetail || 'The remote user clicked Deny on the consent prompt.'}
                 </span>
-              ) : consentTimedOut ? (
+              ) : effectiveConsentTimedOut ? (
                 <span>
                   <strong>End-user consent timed out (Denied by policy):</strong> The remote user did not approve screen sharing within the policy window.
                 </span>
               ) : (
                 <span>
-                  <strong>User Consent Required:</strong> Prompting end user on {device.hostname} ({consentCountdown}s remaining — timeout action:{' '}
-                  <strong>{consentTimeoutAction === 'allow' ? 'Auto-Allow' : 'Deny Session'}</strong>).
+                  <strong>User Consent Required:</strong> Prompting end user on {device.hostname} ({activeConsentCountdown}s remaining — timeout action:{' '}
+                  <strong>{activeConsentTimeoutAction === 'allow' ? 'Auto-Allow' : 'Deny Session'}</strong>).
                 </span>
               )}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              {(consentTimedOut || consentDenied) && (
+              {(effectiveConsentTimedOut || effectiveConsentDenied) && (
                 <>
                   <button
                     type="button"
                     className="btn-glass"
                     style={{ padding: '0.25rem 0.75rem', fontSize: '0.75rem' }}
                     onClick={() => {
-                      setConsentTimedOut(false);
-                      setConsentDenied(false);
-                      setConsentStatusDetail(null);
-                      setConsentCountdown(30);
-                      setConsentRetrySeq((s) => s + 1);
+                      if (guestGrantId) {
+                        setGuestConsentState({
+                          status: 'idle',
+                          requestId: null,
+                          countdown: 30,
+                          timeoutAction: 'deny',
+                          detail: null
+                        });
+                        setSessionRetrySeq((s) => s + 1);
+                      } else {
+                        setConsentTimedOut(false);
+                        setConsentDenied(false);
+                        setConsentStatusDetail(null);
+                        setConsentCountdown(30);
+                        setConsentRetrySeq((s) => s + 1);
+                      }
                     }}
                   >
                     Retry Prompt
@@ -1017,11 +1699,18 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   </button>
                 </>
               )}
-              {!isGuestPortal && !consentTimedOut && !consentDenied && (
+              {!isGuestPortal && !effectiveConsentTimedOut && !effectiveConsentDenied && (
                 <button
                   type="button"
                   className="btn-glass"
-                  style={{ padding: '0.25rem 0.75rem', fontSize: '0.75rem', background: '#f59e0b', color: '#000', fontWeight: 600 }}
+                  style={{
+                    padding: '0.25rem 0.75rem',
+                    fontSize: '0.75rem',
+                    background: 'rgba(245, 158, 11, 0.22)',
+                    borderColor: 'rgba(245, 158, 11, 0.5)',
+                    color: 'var(--accent-warning)',
+                    fontWeight: 700
+                  }}
                   disabled={bypassingConsent}
                   onClick={handleBypassConsent}
                 >
@@ -1032,58 +1721,433 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           </div>
         )}
 
-        {consentError && !consentGranted && (
-          <div style={{ padding: '0.5rem 1.5rem', background: 'rgba(239, 68, 68, 0.14)', borderBottom: '1px solid rgba(239, 68, 68, 0.35)', color: '#f87171', fontSize: '0.8rem' }}>
+        {consentError && !effectiveConsentGranted && (
+          <div style={{ padding: '0.5rem 1.25rem', background: 'rgba(239, 68, 68, 0.14)', borderBottom: '1px solid rgba(239, 68, 68, 0.35)', color: 'var(--accent-danger)', fontSize: '0.8rem' }}>
             {consentError}
           </div>
         )}
 
         {/* Live Native WSS Canvas, Intel AMT KVM Tunnel or MeshCentral Fallback Iframe */}
-        <div style={{ flex: 1, position: 'relative', background: '#070b14', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-          {sessionMode === 'amt_kvm' ? (
+        <div
+          ref={viewerStageRef}
+          style={{ flex: 1, position: 'relative', background: '#070b14', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+        >
+          {activeMode === 'amt_kvm' ? (
             <AmtKvmCanvas deviceId={device.id} hostname={device.hostname} />
-          ) : sessionMode === 'amt_sol' ? (
+          ) : activeMode === 'amt_sol' ? (
             <AmtSolTerminal deviceId={device.id} hostname={device.hostname} />
-          ) : isNativeWss && consentGranted ? (
+          ) : isNativeWss && effectiveConsentGranted ? (
             <>
+              {/* Grouped Remote Session Control Toolbar (Theme-Aware & Organized at 1280px–1440px) */}
               <div
                 style={{
-                  padding: '0.4rem 1rem',
-                  background: 'rgba(15, 23, 42, 0.94)',
-                  borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
+                  padding: '0.4rem 0.85rem',
+                  background: 'var(--surface-elevated)',
+                  borderBottom: '1px solid var(--glass-border)',
                   fontSize: '0.73rem',
-                  color: 'var(--text-dim)',
+                  color: 'var(--text-muted)',
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
-                  gap: '0.75rem',
-                  flexWrap: 'wrap'
+                  gap: '0.5rem',
+                  flexWrap: 'wrap',
+                  position: 'relative',
+                  zIndex: 30
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                   <span className={`status-pill ${nativeWsState === 'live' ? 'status-online' : 'status-reboot'}`} style={{ fontSize: '0.68rem' }}>
                     {nativeWsState === 'live' ? 'Live' : nativeWsState === 'connecting' ? 'Connecting' : 'Disconnected'}
                   </span>
-                  <span>
-                    {nativeStatusMsg || sessionDescriptor?.displayDriver || 'Connected'} ({frameStats.w}×{frameStats.h})
+                  <span style={{ color: 'var(--text-main)', fontWeight: 500 }}>
+                    {nativeStatusMsg || sessionDescriptor?.displayDriver || 'Connected'}
                   </span>
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.7rem', color: 'var(--text-dim)' }}>
+                    {frameStats.w}×{frameStats.h}
+                  </span>
+
+                  {/* Multi-Monitor Selector (Gracefully degrades if 0 or 1 display) */}
+                  {displays.length > 1 ? (
+                    <select
+                      className="glass-select"
+                      aria-label="Select Remote Monitor"
+                      value={activeMonitorIndex}
+                      onChange={(e) => {
+                        const idx = Number(e.target.value);
+                        setActiveMonitorIndex(idx);
+                        sendMediaControl({ type: 'select_monitor', monitorIndex: idx });
+                      }}
+                      style={{ width: 'auto', padding: '0.16rem 0.45rem', fontSize: '0.71rem' }}
+                      id="remote-monitor-select"
+                    >
+                      {displays.map((d) => (
+                        <option key={d.index} value={d.index}>
+                          {d.name || `Display ${d.index + 1}`}
+                          {d.width && d.height ? ` (${d.width}×${d.height})` : ''}
+                          {d.primary ? ' ★' : ''}
+                        </option>
+                      ))}
+                      <option value={-1}>All Displays</option>
+                    </select>
+                  ) : displays.length === 1 ? (
+                    <span className="status-pill status-offline" style={{ fontSize: '0.67rem' }}>
+                      {displays[0].name || 'Display 1'}
+                    </span>
+                  ) : null}
+
+                  {/* View Only Toggle */}
+                  {activeMode !== 'view_only' && (
+                    <button
+                      type="button"
+                      className={`btn-glass ${techViewOnly ? 'btn-primary' : ''}`}
+                      style={{ padding: '0.2rem 0.5rem', fontSize: '0.71rem' }}
+                      onClick={() => {
+                        const next = !techViewOnly;
+                        setTechViewOnly(next);
+                        sendMediaControl({ type: 'set_view_only', viewOnly: next });
+                        showTransientBanner(next ? 'View-Only mode enabled — mouse & keyboard input paused.' : 'Interactive control resumed.');
+                      }}
+                      id="remote-view-only-btn"
+                      title="Pause local mouse/keyboard transmission to prevent accidental input"
+                    >
+                      {techViewOnly ? <EyeOff size={12} /> : <Eye size={12} />}
+                      <span>{techViewOnly ? 'View Only (Paused)' : 'View Only'}</span>
+                    </button>
+                  )}
                 </div>
-                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
-                  {device.os_type === 'windows' && sessionMode !== 'ghost' && (
+
+                <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  {/* Display / Quality Popover */}
+                  <div style={{ position: 'relative' }}>
+                    <button
+                      type="button"
+                      className={`btn-glass ${openPopover === 'quality' ? 'btn-primary' : ''}`}
+                      style={{ padding: '0.22rem 0.52rem', fontSize: '0.71rem' }}
+                      onClick={() => setOpenPopover(openPopover === 'quality' ? null : 'quality')}
+                      id="remote-quality-btn"
+                    >
+                      <Sliders size={12} />
+                      <span>Display / Quality</span>
+                      <ChevronDown size={11} />
+                    </button>
+                    {openPopover === 'quality' && (
+                      <div
+                        style={{
+                          position: 'absolute',
+                          top: 'calc(100% + 6px)',
+                          right: 0,
+                          width: '275px',
+                          background: 'var(--surface-elevated)',
+                          border: '1px solid var(--glass-border-highlight)',
+                          borderRadius: '10px',
+                          padding: '0.85rem',
+                          boxShadow: 'var(--glass-shadow)',
+                          zIndex: 60,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '0.65rem'
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <strong style={{ fontSize: '0.78rem', color: 'var(--text-main)' }}>Stream Display &amp; Quality</strong>
+                          <button type="button" className="btn-glass btn-icon" style={{ padding: '2px' }} onClick={() => setOpenPopover(null)}>
+                            <X size={13} />
+                          </button>
+                        </div>
+                        <div>
+                          <label className="form-label" style={{ fontSize: '0.68rem', marginBottom: '0.2rem' }}>Resolution Ceiling</label>
+                          <select
+                            className="glass-select"
+                            style={{ padding: '0.3rem 0.5rem', fontSize: '0.75rem' }}
+                            value={qualityMaxWidth}
+                            onChange={(e) => handleSendQualityPreset(Number(e.target.value) as 3840 | 1920 | 1280, qualityLevel, qualityFps)}
+                          >
+                            <option value={3840}>Native (up to 4K / 3840px)</option>
+                            <option value={1920}>1080p Full HD (1920px)</option>
+                            <option value={1280}>720p Compact (1280px)</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="form-label" style={{ fontSize: '0.68rem', marginBottom: '0.2rem' }}>Image Quality</label>
+                          <select
+                            className="glass-select"
+                            style={{ padding: '0.3rem 0.5rem', fontSize: '0.75rem' }}
+                            value={qualityLevel}
+                            onChange={(e) => handleSendQualityPreset(qualityMaxWidth, Number(e.target.value), qualityFps)}
+                          >
+                            <option value={90}>High Sharpness (90)</option>
+                            <option value={80}>Crisp Native (80)</option>
+                            <option value={75}>Balanced (75)</option>
+                            <option value={55}>Fast / Low Bandwidth (55)</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="form-label" style={{ fontSize: '0.68rem', marginBottom: '0.2rem' }}>Frame Rate (FPS)</label>
+                          <select
+                            className="glass-select"
+                            style={{ padding: '0.3rem 0.5rem', fontSize: '0.75rem' }}
+                            value={qualityFps}
+                            onChange={(e) => handleSendQualityPreset(qualityMaxWidth, qualityLevel, Number(e.target.value))}
+                          >
+                            <option value={30}>30 FPS (Max Smoothness)</option>
+                            <option value={15}>15 FPS (Standard)</option>
+                            <option value={8}>8 FPS (Conserve CPU/BW)</option>
+                            <option value={4}>4 FPS (Low Bandwidth)</option>
+                          </select>
+                        </div>
+                        <div style={{ display: 'flex', gap: '0.35rem' }}>
+                          <button
+                            type="button"
+                            className={`btn-glass ${scaleMode === 'fit' ? 'btn-primary' : ''}`}
+                            style={{ flex: 1, fontSize: '0.71rem', padding: '0.3rem' }}
+                            onClick={() => setScaleMode('fit')}
+                          >
+                            Fit Screen
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn-glass ${scaleMode === 'actual' ? 'btn-primary' : ''}`}
+                            style={{ flex: 1, fontSize: '0.71rem', padding: '0.3rem' }}
+                            onClick={() => setScaleMode('actual')}
+                          >
+                            1:1 Pixels
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Special Keys Menu (Blocked for guests & view-only) */}
+                  {!isGuestPortal && !isReadOnlyMode && (
+                    <div style={{ position: 'relative' }}>
+                      <button
+                        type="button"
+                        className={`btn-glass ${openPopover === 'keys' ? 'btn-primary' : ''}`}
+                        style={{ padding: '0.22rem 0.52rem', fontSize: '0.71rem' }}
+                        onClick={() => setOpenPopover(openPopover === 'keys' ? null : 'keys')}
+                        id="remote-keys-btn"
+                      >
+                        <Keyboard size={12} />
+                        <span>Keys</span>
+                        <ChevronDown size={11} />
+                      </button>
+                      {openPopover === 'keys' && (
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: 'calc(100% + 6px)',
+                            right: 0,
+                            width: '220px',
+                            background: 'var(--surface-elevated)',
+                            border: '1px solid var(--glass-border-highlight)',
+                            borderRadius: '10px',
+                            padding: '0.45rem',
+                            boxShadow: 'var(--glass-shadow)',
+                            zIndex: 60,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '0.25rem'
+                          }}
+                        >
+                          {([
+                            {
+                              label: 'Ctrl + Alt + Del',
+                              payload:
+                                device.os_type === 'windows'
+                                  ? { type: 'send_sas' }
+                                  : { type: 'send_combo', combo: 'ctrl_alt_del' }
+                            },
+                            { label: 'Win / Super', payload: { type: 'send_combo', combo: 'win' } },
+                            { label: 'Alt + Tab', payload: { type: 'send_combo', combo: 'alt_tab' } },
+                            { label: 'Alt + F4', payload: { type: 'send_combo', combo: 'alt_f4' } },
+                            { label: 'Ctrl + Shift + Esc', payload: { type: 'send_combo', combo: 'ctrl_shift_esc' } },
+                            { label: 'Ctrl + Alt + Backspace', payload: { type: 'send_combo', combo: 'ctrl_alt_backspace' } },
+                            { label: 'Print Screen', payload: { type: 'send_combo', combo: 'print_screen' } }
+                          ] as Array<{ label: string; payload: Record<string, unknown> }>).map((k) => (
+                            <button
+                              key={k.label}
+                              type="button"
+                              className="btn-glass"
+                              style={{ justifyContent: 'flex-start', padding: '0.32rem 0.55rem', fontSize: '0.73rem' }}
+                              onClick={() => {
+                                sendMediaControl(k.payload);
+                                setOpenPopover(null);
+                                showTransientBanner(`Sent ${k.label} to ${device.hostname}.`);
+                              }}
+                            >
+                              {k.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Autotype & Clipboard Popover */}
+                  {!isReadOnlyMode && (
+                    <div style={{ position: 'relative' }}>
+                      <button
+                        type="button"
+                        className={`btn-glass ${openPopover === 'autotype' ? 'btn-primary' : ''}`}
+                        style={{ padding: '0.22rem 0.52rem', fontSize: '0.71rem' }}
+                        onClick={handleOpenAutotypePopover}
+                        id="remote-autotype-btn"
+                      >
+                        <ClipboardPaste size={12} />
+                        <span>Autotype</span>
+                      </button>
+                      {openPopover === 'autotype' && (
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: 'calc(100% + 6px)',
+                            right: 0,
+                            width: '320px',
+                            background: 'var(--surface-elevated)',
+                            border: '1px solid var(--glass-border-highlight)',
+                            borderRadius: '10px',
+                            padding: '0.85rem',
+                            boxShadow: 'var(--glass-shadow)',
+                            zIndex: 60,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '0.55rem'
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                            <strong style={{ fontSize: '0.78rem', color: 'var(--text-main)' }}>Autotype &amp; Clipboard Sync</strong>
+                            <button type="button" className="btn-glass btn-icon" style={{ padding: '2px' }} onClick={() => setOpenPopover(null)}>
+                              <X size={13} />
+                            </button>
+                          </div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                            <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
+                              Types keystrokes directly (works in UAC &amp; login screens)
+                            </span>
+                            <button
+                              type="button"
+                              className="btn-glass"
+                              style={{ padding: '0.18rem 0.45rem', fontSize: '0.69rem' }}
+                              onClick={handleReadClipboardIntoAutotype}
+                            >
+                              Read Clipboard
+                            </button>
+                          </div>
+                          {autotypeError && (
+                            <div style={{ fontSize: '0.7rem', color: 'var(--accent-warning)' }}>{autotypeError}</div>
+                          )}
+                          <textarea
+                            className="glass-textarea"
+                            rows={3}
+                            placeholder="Paste password, script snippet, or text..."
+                            value={autotypeText}
+                            onChange={(e) => setAutotypeText(e.target.value)}
+                            style={{ fontSize: '0.76rem', fontFamily: 'var(--font-mono)', padding: '0.45rem' }}
+                            id="remote-autotype-textarea"
+                          />
+                          <div style={{ display: 'flex', gap: '0.4rem' }}>
+                            <button
+                              type="button"
+                              className="btn-glass btn-primary"
+                              style={{ flex: 1, fontSize: '0.72rem', padding: '0.35rem' }}
+                              disabled={!autotypeText}
+                              onClick={() => {
+                                sendMediaControl({ type: 'media_input', event: 'text_input', text: autotypeText });
+                                setOpenPopover(null);
+                                showTransientBanner(`Autotyped ${autotypeText.length} character(s) into session.`);
+                              }}
+                              id="remote-type-into-session-btn"
+                            >
+                              Type Into Session
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-glass"
+                              style={{ flex: 1, fontSize: '0.72rem', padding: '0.35rem' }}
+                              disabled={!autotypeText}
+                              onClick={() => {
+                                sendMediaControl({ type: 'media_clipboard', text: autotypeText });
+                                setOpenPopover(null);
+                                showTransientBanner('Sent text to remote endpoint clipboard.');
+                              }}
+                              id="remote-send-clipboard-btn"
+                            >
+                              Send Clipboard
+                            </button>
+                          </div>
+                          {remoteClipboardText && (
+                            <div
+                              style={{
+                                marginTop: '0.2rem',
+                                padding: '0.45rem',
+                                borderRadius: '6px',
+                                background: 'var(--surface-panel-muted)',
+                                border: '1px solid var(--glass-border)',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '0.3rem'
+                              }}
+                            >
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <span style={{ fontSize: '0.68rem', color: 'var(--text-dim)', fontWeight: 600 }}>Remote Clipboard</span>
+                                <button
+                                  type="button"
+                                  className="btn-glass"
+                                  style={{ padding: '0.15rem 0.4rem', fontSize: '0.68rem' }}
+                                  onClick={async () => {
+                                    await copyToClipboard(remoteClipboardText);
+                                    setCopiedRemoteClip(true);
+                                    if (clipCopyTimerRef.current) clearTimeout(clipCopyTimerRef.current);
+                                    clipCopyTimerRef.current = setTimeout(() => setCopiedRemoteClip(false), 2000);
+                                  }}
+                                >
+                                  {copiedRemoteClip ? <Check size={11} /> : <Copy size={11} />}
+                                  <span>{copiedRemoteClip ? 'Copied' : 'Copy'}</span>
+                                </button>
+                              </div>
+                              <div style={{ fontSize: '0.71rem', fontFamily: 'var(--font-mono)', maxHeight: '52px', overflowY: 'auto', wordBreak: 'break-word', color: 'var(--text-main)' }}>
+                                {remoteClipboardText}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Lock Screen Button */}
+                  {!isGuestPortal && (
                     <button
                       type="button"
                       className="btn-glass"
-                      style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }}
-                      onClick={() => sendMediaControl({ type: 'send_sas' })}
-                      title="Send Ctrl+Alt+Del to remote desktop"
+                      style={{ padding: '0.22rem 0.52rem', fontSize: '0.71rem' }}
+                      disabled={lockingScreen}
+                      onClick={handleLockEndpointScreen}
+                      id="remote-lock-screen-btn"
+                      title="Immediately lock endpoint workstation screen"
                     >
-                      Ctrl+Alt+Del
+                      <Lock size={12} />
+                      <span>{lockingScreen ? 'Locking...' : 'Lock Screen'}</span>
                     </button>
                   )}
+
+                  {/* Fullscreen Toggle */}
                   <button
                     type="button"
                     className="btn-glass"
-                    style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }}
+                    style={{ padding: '0.22rem 0.5rem', fontSize: '0.71rem' }}
+                    onClick={handleToggleFullscreen}
+                    id="remote-fullscreen-btn"
+                    title={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                  >
+                    {isFullscreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+                    <span>{isFullscreen ? 'Exit Full' : 'Fullscreen'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn-glass"
+                    style={{ padding: '0.22rem 0.5rem', fontSize: '0.71rem' }}
                     onClick={() => setSessionRetrySeq((s) => s + 1)}
                   >
                     <RefreshCw size={11} /> Reconnect
@@ -1091,48 +2155,108 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 </div>
               </div>
 
-              {sessionMode === 'ghost' && (
+              {activeMode === 'ghost' && !isGuestPortal && (
                 <div
                   style={{
-                    padding: '0.4rem 1rem',
-                    background: 'rgba(88, 28, 135, 0.2)',
-                    borderBottom: '1px solid rgba(168, 85, 247, 0.25)',
+                    padding: '0.38rem 0.85rem',
+                    background: 'var(--surface-panel-muted)',
+                    borderBottom: '1px solid rgba(168, 85, 247, 0.28)',
                     display: 'flex',
                     alignItems: 'center',
-                    gap: '0.5rem',
+                    gap: '0.4rem',
                     flexWrap: 'wrap',
-                    fontSize: '0.73rem'
+                    fontSize: '0.72rem',
+                    position: 'relative',
+                    zIndex: 25
                   }}
                 >
-                  <strong style={{ color: '#c084fc', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
-                    <Terminal size={13} /> Ghost App Launcher:
+                  <strong style={{ color: 'var(--secondary)', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                    <Terminal size={13} /> Ghost Launcher:
                   </strong>
                   {(device.os_type === 'windows'
                     ? [
                         { label: 'CMD', cmd: 'cmd.exe' },
                         { label: 'PowerShell', cmd: 'powershell.exe' },
-                        { label: 'TaskMgr', cmd: 'taskmgr.exe' },
-                        { label: 'RegEdit', cmd: 'regedit.exe' }
+                        { label: 'Task Mgr', cmd: 'taskmgr.exe' },
+                        { label: 'Explorer', cmd: 'explorer.exe' },
+                        { label: 'Services', cmd: 'services.msc' }
                       ]
                     : [
                         { label: 'Terminal', cmd: 'terminal' },
-                        { label: 'htop', cmd: 'htop' }
+                        { label: 'File Manager', cmd: 'file-manager' },
+                        { label: 'Settings', cmd: 'settings' }
                       ]
                   ).map((preset) => (
                     <button
                       key={preset.cmd}
                       type="button"
                       className="btn-glass"
-                      style={{ padding: '0.18rem 0.5rem', fontSize: '0.7rem' }}
+                      style={{ padding: '0.18rem 0.48rem', fontSize: '0.7rem' }}
+                      disabled={isReadOnlyMode}
                       onClick={() => sendMediaControl({ type: 'ghost_launch', command: preset.cmd })}
                     >
                       <Play size={10} /> {preset.label}
                     </button>
                   ))}
+
+                  {device.os_type === 'windows' && (
+                    <div style={{ position: 'relative' }}>
+                      <button
+                        type="button"
+                        className={`btn-glass ${openPopover === 'ghost_apps' ? 'btn-primary' : ''}`}
+                        style={{ padding: '0.18rem 0.48rem', fontSize: '0.7rem' }}
+                        disabled={isReadOnlyMode}
+                        onClick={() => setOpenPopover(openPopover === 'ghost_apps' ? null : 'ghost_apps')}
+                      >
+                        <span>More Tools</span>
+                        <ChevronDown size={10} />
+                      </button>
+                      {openPopover === 'ghost_apps' && (
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: 'calc(100% + 5px)',
+                            left: 0,
+                            width: '210px',
+                            background: 'var(--surface-elevated)',
+                            border: '1px solid var(--glass-border-highlight)',
+                            borderRadius: '8px',
+                            padding: '0.4rem',
+                            boxShadow: 'var(--glass-shadow)',
+                            zIndex: 60,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '0.25rem'
+                          }}
+                        >
+                          {[
+                            { label: 'Control Panel', cmd: 'control.exe' },
+                            { label: 'Programs & Features', cmd: 'appwiz.cpl' },
+                            { label: 'Regedit', cmd: 'regedit.exe' },
+                            { label: 'Device Manager', cmd: 'devmgmt.msc' }
+                          ].map((extra) => (
+                            <button
+                              key={extra.cmd}
+                              type="button"
+                              className="btn-glass"
+                              style={{ justifyContent: 'flex-start', padding: '0.28rem 0.5rem', fontSize: '0.72rem' }}
+                              onClick={() => {
+                                sendMediaControl({ type: 'ghost_launch', command: extra.cmd });
+                                setOpenPopover(null);
+                              }}
+                            >
+                              <Play size={10} /> {extra.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
-                      if (!ghostCmdInput.trim()) return;
+                      if (!ghostCmdInput.trim() || isReadOnlyMode) return;
                       sendMediaControl({ type: 'ghost_launch', command: ghostCmdInput.trim() });
                       setGhostCmdInput('');
                     }}
@@ -1141,12 +2265,13 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     <input
                       type="text"
                       className="glass-input"
-                      placeholder="Custom GUI/CLI executable..."
+                      placeholder={device.os_type === 'windows' ? 'msiexec /i ... or C:\\...exe' : '/usr/bin/... or command'}
                       value={ghostCmdInput}
+                      disabled={isReadOnlyMode}
                       onChange={(e) => setGhostCmdInput(e.target.value)}
-                      style={{ width: '190px', padding: '0.18rem 0.5rem', fontSize: '0.72rem' }}
+                      style={{ width: '210px', padding: '0.18rem 0.5rem', fontSize: '0.72rem' }}
                     />
-                    <button type="submit" className="btn-glass btn-primary" style={{ padding: '0.18rem 0.55rem', fontSize: '0.7rem' }}>
+                    <button type="submit" disabled={isReadOnlyMode} className="btn-glass btn-primary" style={{ padding: '0.18rem 0.55rem', fontSize: '0.7rem' }}>
                       Launch
                     </button>
                   </form>
@@ -1157,8 +2282,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 style={{
                   flex: 1,
                   display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
+                  alignItems: scaleMode === 'fit' ? 'center' : 'flex-start',
+                  justifyContent: scaleMode === 'fit' ? 'center' : 'flex-start',
                   overflow: 'auto',
                   background: '#050811',
                   padding: '0.5rem'
@@ -1169,15 +2294,16 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   tabIndex={0}
                   id="vitrine-native-media-canvas"
                   style={{
-                    maxWidth: '100%',
-                    maxHeight: '100%',
-                    objectFit: 'contain',
+                    ...(scaleMode === 'fit'
+                      ? { maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' as const }
+                      : { width: `${frameStats.w}px`, height: `${frameStats.h}px`, maxWidth: 'none', maxHeight: 'none', flexShrink: 0 }),
                     borderRadius: '6px',
                     boxShadow: '0 8px 32px rgba(0, 0, 0, 0.7)',
                     outline: 'none',
-                    cursor: 'crosshair'
+                    cursor: isReadOnlyMode ? 'default' : 'crosshair'
                   }}
                   onMouseMove={(e) => {
+                    if (isReadOnlyMode) return;
                     const now = Date.now();
                     if (now - lastMoveAtRef.current < 30) return;
                     lastMoveAtRef.current = now;
@@ -1185,55 +2311,65 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     sendMediaControl({ type: 'media_input', event: 'mouse_move', x, y });
                   }}
                   onMouseDown={(e) => {
+                    if (isReadOnlyMode) return;
+                    setOpenPopover(null);
                     canvasRef.current?.focus();
                     const { x, y } = mapCanvasCoords(e);
                     const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
                     sendMediaControl({ type: 'media_input', event: 'mouse_down', x, y, button });
                   }}
                   onMouseUp={(e) => {
+                    if (isReadOnlyMode) return;
                     const { x, y } = mapCanvasCoords(e);
                     const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
                     sendMediaControl({ type: 'media_input', event: 'mouse_up', x, y, button });
                   }}
                   onContextMenu={(e) => e.preventDefault()}
                   onWheel={(e) => {
+                    if (isReadOnlyMode) return;
                     const { x, y } = mapCanvasCoords(e);
                     sendMediaControl({ type: 'media_input', event: 'mouse_wheel', x, y, deltaY: Math.round(e.deltaY) });
                   }}
                   onKeyDown={(e) => {
+                    if (isReadOnlyMode) return;
                     e.preventDefault();
                     sendMediaControl({
                       type: 'media_input',
                       event: 'key_down',
                       key: e.key,
+                      code: e.code,
                       keyCode: e.keyCode,
                       ctrl: e.ctrlKey,
                       alt: e.altKey,
-                      shift: e.shiftKey
+                      shift: e.shiftKey,
+                      meta: e.metaKey
                     });
                   }}
                   onKeyUp={(e) => {
+                    if (isReadOnlyMode) return;
                     e.preventDefault();
                     sendMediaControl({
                       type: 'media_input',
                       event: 'key_up',
                       key: e.key,
+                      code: e.code,
                       keyCode: e.keyCode,
                       ctrl: e.ctrlKey,
                       alt: e.altKey,
-                      shift: e.shiftKey
+                      shift: e.shiftKey,
+                      meta: e.metaKey
                     });
                   }}
                 />
               </div>
             </>
-          ) : liveStreamActive && consentGranted && safeMeshRelayUrl ? (
+          ) : liveStreamActive && effectiveConsentGranted && safeMeshRelayUrl ? (
             <>
               <div
                 style={{
                   padding: '0.35rem 1rem',
-                  background: 'rgba(15, 23, 42, 0.9)',
-                  borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
+                  background: 'var(--surface-elevated)',
+                  borderBottom: '1px solid var(--glass-border)',
                   fontSize: '0.73rem',
                   color: 'var(--text-dim)',
                   display: 'flex',
@@ -1263,10 +2399,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 style={{ flex: 1, width: '100%', height: '100%', border: 'none' }}
               />
             </>
-          ) : liveStreamActive && !consentGranted ? (
-            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem' }}>
+          ) : liveStreamActive && !effectiveConsentGranted ? (
+            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem', background: 'var(--surface-base)' }}>
               <div className="glass-card" style={{ maxWidth: '520px', textAlign: 'center', padding: '2rem' }}>
-                <Shield size={32} color="#fbbf24" style={{ marginBottom: '0.75rem' }} />
+                <Shield size={32} color="var(--accent-warning)" style={{ marginBottom: '0.75rem' }} />
                 <h3 style={{ margin: '0 0 0.5rem' }}>Waiting for User Privacy Consent</h3>
                 <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', margin: 0 }}>
                   Live video relay for {device.hostname} is ready and will mount as soon as consent is approved or bypassed.
@@ -1274,10 +2410,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               </div>
             </div>
           ) : (
-            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem' }}>
+            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem', background: 'var(--surface-base)' }}>
               <div className="glass-card" style={{ maxWidth: '600px', width: '100%', padding: '1.75rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                  <AlertTriangle size={24} color="#fbbf24" />
+                  <AlertTriangle size={24} color="var(--accent-warning)" />
                   <div>
                     <h3 style={{ margin: 0, fontSize: '1.08rem' }}>
                       {sessionLoading
@@ -1289,7 +2425,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                       {Boolean(safeServerUrl) && (
                         <>
                           {' '}• Remote Bridge:{' '}
-                          <strong style={{ color: sessionDescriptor?.meshBridgeConnected ? '#34d399' : '#f87171' }}>
+                          <strong style={{ color: sessionDescriptor?.meshBridgeConnected ? 'var(--accent-success)' : 'var(--accent-danger)' }}>
                             {sessionDescriptor?.meshBridgeConnected ? 'Connected' : 'Disconnected'}
                           </strong>
                         </>
@@ -1298,14 +2434,14 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   </div>
                 </div>
 
-                <div style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.25)', borderRadius: '8px', padding: '0.85rem 1rem', fontSize: '0.8rem', color: '#fca5a5', lineHeight: 1.5 }}>
+                <div style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.25)', borderRadius: '8px', padding: '0.85rem 1rem', fontSize: '0.8rem', color: 'var(--accent-danger)', lineHeight: 1.5 }}>
                   {sessionDescriptor?.meshRelayError ||
                     (device.status !== 'online'
                       ? `${device.hostname} is currently ${formatDeviceStatus(device.status).toLowerCase()}. Bring the endpoint online (or use Wake-on-LAN / Power Control) before starting a remote session.`
                       : `Unable to establish a live remote session with ${device.hostname}. Ensure the endpoint is online and the agent service is running.`)}
                 </div>
 
-                {sessionMode === 'ghost' && (
+                {activeMode === 'ghost' && (
                   <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>
                     Note: Ghost Session mode runs in an isolated background session so the signed-in user is never interrupted.
                   </div>
@@ -1344,20 +2480,20 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 top: '16px',
                 right: '16px',
                 width: 'min(410px, 92vw)',
-                background: 'rgba(15, 23, 42, 0.97)',
+                background: 'var(--surface-elevated)',
                 border: '1px solid rgba(245, 158, 11, 0.45)',
                 borderRadius: '12px',
                 padding: '1.15rem',
                 zIndex: 50,
-                boxShadow: '0 20px 45px rgba(0, 0, 0, 0.7)'
+                boxShadow: 'var(--glass-shadow)'
               }}
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', color: '#fbbf24', fontWeight: 700, fontSize: '0.9rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', color: 'var(--accent-warning)', fontWeight: 700, fontSize: '0.9rem' }}>
                   <KeyRound size={16} />
                   <span>Elevate Remote Session</span>
                 </div>
-                <button className="btn-glass btn-icon" style={{ padding: '0.2rem' }} onClick={() => setShowElevateModal(false)}>
+                <button type="button" className="btn-glass btn-icon" style={{ padding: '0.2rem' }} onClick={() => setShowElevateModal(false)}>
                   <X size={14} />
                 </button>
               </div>
@@ -1372,7 +2508,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     className="form-select"
                     style={{ fontSize: '0.78rem', padding: '0.4rem' }}
                     value={elevateSource}
-                    onChange={(e) => setElevateSource(e.target.value as any)}
+                    onChange={(e) => setElevateSource(e.target.value as 'laps' | 'custom_admin' | 'end_user_uac')}
                   >
                     <option value="laps">Use Stored Local Admin (LAPS: {device.laps_account || 'LocalAdmin'})</option>
                     <option value="custom_admin">Enter Custom Administrator Credentials</option>
@@ -1412,7 +2548,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     className="form-select"
                     style={{ fontSize: '0.78rem', padding: '0.4rem' }}
                     value={elevateTargetAction}
-                    onChange={(e) => setElevateTargetAction(e.target.value as any)}
+                    onChange={(e) => setElevateTargetAction(e.target.value as 'elevate_temp_session' | 'promote_permanent_service')}
                   >
                     <option value="elevate_temp_session">Elevate Temporary Session Only (Auto-removes on disconnect)</option>
                     <option value="promote_permanent_service">Promote &amp; Install Permanent Signed RMM Service</option>
@@ -1438,7 +2574,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                       background: elevateIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.14)',
                       border: `1px solid ${elevateIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
                       fontSize: '0.74rem',
-                      color: elevateIsError ? '#f87171' : '#a7f3d0'
+                      color: elevateIsError ? 'var(--accent-danger)' : 'var(--accent-success)'
                     }}
                   >
                     {elevateIsError ? '⚠ ' : '✓ '}
@@ -1452,7 +2588,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           {/* Honest Session & Relay Status Bar */}
           <div
             style={{
-              background: 'rgba(15, 23, 42, 0.94)',
+              background: 'var(--surface-elevated)',
               borderTop: '1px solid var(--glass-border)',
               padding: '6px 16px',
               fontSize: '0.72rem',
@@ -1465,17 +2601,17 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             }}
           >
             <div style={{ display: 'flex', gap: '14px', alignItems: 'center', flexWrap: 'wrap' }}>
-              <span>OS: <strong style={{ color: '#38bdf8' }}>{formatOsLabel(device.os_type)}</strong></span>
-              <span>Mode: <strong>{formatRemoteModeLabel(sessionMode)}</strong></span>
-              <span>Isolation: <strong style={{ color: sessionMode === 'ghost' ? '#c084fc' : '#10b981' }}>{sessionDescriptor?.sessionIsolation || 'Active'}</strong></span>
+              <span>OS: <strong style={{ color: 'var(--primary)' }}>{formatOsLabel(device.os_type)}</strong></span>
+              <span>Mode: <strong>{formatRemoteModeLabel(isReadOnlyMode && activeMode === 'kvm' ? 'view_only' : activeMode)}</strong></span>
+              <span>Isolation: <strong style={{ color: activeMode === 'ghost' ? 'var(--secondary)' : 'var(--accent-success)' }}>{sessionDescriptor?.sessionIsolation || 'Active'}</strong></span>
             </div>
             <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
               <span>
                 Connection:{' '}
-                <strong style={{ color: liveStreamActive ? '#10b981' : '#fbbf24' }}>
-                  {sessionMode === 'amt_kvm'
+                <strong style={{ color: liveStreamActive ? 'var(--accent-success)' : 'var(--accent-warning)' }}>
+                  {activeMode === 'amt_kvm'
                     ? 'Intel vPro Hardware KVM'
-                    : sessionMode === 'amt_sol'
+                    : activeMode === 'amt_sol'
                       ? 'Intel vPro Serial Console'
                       : isNativeWss
                         ? 'Direct Connection'
@@ -1487,7 +2623,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               {Boolean(safeServerUrl) && (
                 <span>
                   Remote Bridge:{' '}
-                  <strong style={{ color: sessionDescriptor?.meshBridgeConnected ? '#10b981' : '#f87171' }}>
+                  <strong style={{ color: sessionDescriptor?.meshBridgeConnected ? 'var(--accent-success)' : 'var(--accent-danger)' }}>
                     {sessionDescriptor?.meshBridgeConnected ? 'Connected' : 'Disconnected'}
                   </strong>
                 </span>

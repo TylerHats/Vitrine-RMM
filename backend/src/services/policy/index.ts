@@ -1,14 +1,21 @@
 import crypto from 'crypto';
-import { db } from '../../db/index.js';
+import fs from 'fs';
+import path from 'path';
+import { db, BRANDING_DIR_PATH } from '../../db/index.js';
 import { maskSecretValue, decryptVaultSecret, safeOutboundFetch } from '../vault/index.js';
 import { sendAlertEmailUsingStoredSettings, parseRecipientList } from '../smtp/index.js';
 import { getDeviceRelayAssignments, resolveActiveRelayForScope } from '../relays/index.js';
+import { formatUtcSqlTimestamp, parseUtcSqlTimestampMs } from '../../utils/time.js';
 import {
   getItflowRuntimeConfig,
   createItflowTicket,
   updateItflowTicket,
   addItflowTicketNote
 } from '../itflow/index.js';
+
+function isLoopbackIntegrationAllowed(): boolean {
+  return process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true';
+}
 
 export function normalizeConsentTimeoutAction(raw?: string | null): 'allow' | 'deny' {
   const val = String(raw || '').trim().toLowerCase();
@@ -380,6 +387,43 @@ export function getDefaultTrayMenuItems(): TrayMenuItem[] {
   ];
 }
 
+const LEGACY_TRAY_ACTION_MAP: Record<string, TrayMenuItem['type']> = {
+  open_url: 'open_url',
+  open_support_ticket: 'message_support',
+  request_remote_help: 'message_support',
+  show_device_info: 'endpoint_status',
+  copy_hostname: 'copy_hostname_ip',
+  custom_message: 'custom_info'
+};
+
+function sanitizeHttpOrHttpsUrl(raw: unknown, maxLen = 500): string {
+  const trimmed = String(raw ?? '').trim().slice(0, maxLen);
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString().slice(0, maxLen);
+    }
+  } catch {}
+  return '';
+}
+
+function resolveRolePolicyFromDb(deviceRole: string): any | undefined {
+  return db
+    .prepare(
+      `SELECT * FROM policies
+       WHERE tier = 'role'
+         AND COALESCE(target_id, '') != ''
+         AND (
+           LOWER(?) = LOWER(target_id)
+           OR LOWER(?) LIKE '%' || REPLACE(REPLACE(REPLACE(LOWER(target_id), '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\'
+         )
+       ORDER BY CASE WHEN LOWER(target_id) = LOWER(?) THEN 0 ELSE 1 END, LENGTH(target_id) DESC
+       LIMIT 1`
+    )
+    .get(deviceRole, deviceRole, deviceRole) as any;
+}
+
 export function parsePolicyTrayMenuItems(rawJson?: string | null): TrayMenuItem[] {
   const defaults = getDefaultTrayMenuItems();
   if (!rawJson) return defaults;
@@ -390,7 +434,10 @@ export function parsePolicyTrayMenuItems(rawJson?: string | null): TrayMenuItem[
     for (let i = 0; i < parsed.length; i++) {
       const item = parsed[i];
       if (!item || typeof item !== 'object') continue;
-      const itemType = VALID_TRAY_ITEM_TYPES.has(item.type) ? (item.type as TrayMenuItem['type']) : 'custom_info';
+      const rawType = typeof item.type === 'string' ? item.type : LEGACY_TRAY_ACTION_MAP[String(item.action || '')];
+      const itemType = VALID_TRAY_ITEM_TYPES.has(rawType as TrayMenuItem['type'])
+        ? (rawType as TrayMenuItem['type'])
+        : 'custom_info';
       const label =
         itemType === 'separator'
           ? '---'
@@ -402,8 +449,18 @@ export function parsePolicyTrayMenuItems(rawJson?: string | null): TrayMenuItem[
         type: itemType,
         enabled: item.enabled !== false
       };
-      if (item.target != null && String(item.target).trim()) {
-        cleanItem.target = String(item.target).trim().slice(0, 500);
+      if (itemType === 'open_url') {
+        const safeUrl = sanitizeHttpOrHttpsUrl(item.target, 500);
+        if (!safeUrl) continue;
+        cleanItem.target = safeUrl;
+      } else if (item.target != null && String(item.target).trim()) {
+        const rawTarget = String(item.target).trim().slice(0, 500);
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawTarget)) {
+          const safeUrl = sanitizeHttpOrHttpsUrl(rawTarget, 500);
+          if (safeUrl) cleanItem.target = safeUrl;
+        } else {
+          cleanItem.target = rawTarget;
+        }
       }
       cleaned.push(cleanItem);
     }
@@ -466,7 +523,7 @@ export function parsePolicyBannerConfig(rawJson?: string | null): BannerConfig {
         ? (parsed.themeMode as BannerConfig['themeMode'])
         : 'inherit',
       openUrlLabel: String(parsed.openUrlLabel ?? DEFAULT_BANNER_CONFIG.openUrlLabel).slice(0, 60),
-      openUrlTarget: String(parsed.openUrlTarget ?? '').slice(0, 500),
+      openUrlTarget: sanitizeHttpOrHttpsUrl(parsed.openUrlTarget, 500),
       allowAcknowledge: parsed.allowAcknowledge !== false,
       allowDismiss: parsed.allowDismiss !== false,
       allowSnooze: parsed.allowSnooze !== false,
@@ -566,14 +623,22 @@ export function sanitizeEffectivePolicyForResponse(eff: EffectiveDevicePolicy): 
   return copy;
 }
 
-function buildBaseEffectivePolicy(label: string, targetId: string | null): {
+function buildBaseEffectivePolicy(
+  label: string,
+  targetId: string | null,
+  preloaded?: { globalRow?: any; settingsRow?: { brand_name?: string; brand_logo_url?: string; tray_theme_mode?: string } }
+): {
   effective: EffectiveDevicePolicy;
   globalRow: any;
 } {
-  const globalRow = db.prepare("SELECT * FROM policies WHERE tier = 'global' LIMIT 1").get() as any;
-  const settingsRow = (db
-    .prepare('SELECT brand_name, brand_logo_url, tray_theme_mode FROM settings WHERE id = 1')
-    .get() || {}) as { brand_name?: string; brand_logo_url?: string; tray_theme_mode?: string };
+  const globalRow = preloaded?.globalRow ?? (db.prepare("SELECT * FROM policies WHERE tier = 'global' LIMIT 1").get() as any);
+  const settingsRow =
+    preloaded?.settingsRow ??
+    ((db.prepare('SELECT brand_name, brand_logo_url, tray_theme_mode FROM settings WHERE id = 1').get() || {}) as {
+      brand_name?: string;
+      brand_logo_url?: string;
+      tray_theme_mode?: string;
+    });
   const baseTrayTheme =
     globalRow?.tray_theme_mode === 'light' || globalRow?.tray_theme_mode === 'dark' || globalRow?.tray_theme_mode === 'system'
       ? globalRow.tray_theme_mode
@@ -655,15 +720,23 @@ function resolveLapsTemplateAccount(
   effective: EffectiveDevicePolicy,
   tenantId?: string | null,
   siteId?: string | null,
-  deviceRole?: string | null
+  deviceRole?: string | null,
+  preloaded?: {
+    tenantsById?: Map<string, { name?: string; slug?: string }>;
+    sitesById?: Map<string, { name?: string }>;
+  }
 ): void {
   const tenantRow = tenantId
-    ? (db.prepare('SELECT name, slug FROM tenants WHERE id = ?').get(tenantId) as
-        | { name?: string; slug?: string }
-        | undefined)
+    ? preloaded?.tenantsById
+      ? preloaded.tenantsById.get(tenantId)
+      : (db.prepare('SELECT name, slug FROM tenants WHERE id = ?').get(tenantId) as
+          | { name?: string; slug?: string }
+          | undefined)
     : undefined;
   const siteRow = siteId
-    ? (db.prepare('SELECT name FROM sites WHERE id = ?').get(siteId) as { name?: string } | undefined)
+    ? preloaded?.sitesById
+      ? preloaded.sitesById.get(siteId)
+      : (db.prepare('SELECT name FROM sites WHERE id = ?').get(siteId) as { name?: string } | undefined)
     : undefined;
   const clientSlugClean = (tenantRow?.slug || tenantRow?.name || 'Client').replace(/[^a-zA-Z0-9]/g, '').slice(0, 10);
   const siteSlugClean = (siteRow?.name || 'Site').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
@@ -677,6 +750,23 @@ function resolveLapsTemplateAccount(
       .replace(/\{Role\}/gi, roleClean)
       .replace(/[^a-zA-Z0-9._-]/g, '')
       .slice(0, 20) || 'LocalAdmin';
+}
+
+function matchRolePolicyFromList(rolePolicies: any[], deviceRole: string): any | undefined {
+  const roleLower = deviceRole.toLowerCase();
+  const candidates = rolePolicies.filter((p) => {
+    const tid = String(p.target_id || '').trim().toLowerCase();
+    return tid !== '' && (roleLower === tid || roleLower.includes(tid));
+  });
+  candidates.sort((a, b) => {
+    const aTid = String(a.target_id || '').trim().toLowerCase();
+    const bTid = String(b.target_id || '').trim().toLowerCase();
+    const aExact = aTid === roleLower ? 0 : 1;
+    const bExact = bTid === roleLower ? 0 : 1;
+    if (aExact !== bExact) return aExact - bExact;
+    return bTid.length - aTid.length;
+  });
+  return candidates[0];
 }
 
 export function resolveEffectiveDevicePolicy(deviceId: string): EffectiveDevicePolicy {
@@ -722,11 +812,7 @@ export function resolveEffectiveDevicePolicy(deviceId: string): EffectiveDeviceP
 
   // 4. Role Tier Override
   if (device.device_role) {
-    const rolePolicy = db
-      .prepare(
-        "SELECT * FROM policies WHERE tier = 'role' AND (LOWER(?) = LOWER(target_id) OR LOWER(?) LIKE '%' || LOWER(target_id) || '%') LIMIT 1"
-      )
-      .get(device.device_role, device.device_role) as any;
+    const rolePolicy = resolveRolePolicyFromDb(String(device.device_role));
     if (rolePolicy) {
       applyOverrides(effective, rolePolicy, globalRow);
       effective.inheritanceChain.push({ tier: 'role', name: rolePolicy.name });
@@ -735,6 +821,63 @@ export function resolveEffectiveDevicePolicy(deviceId: string): EffectiveDeviceP
 
   resolveLapsTemplateAccount(effective, device.tenant_id, device.site_id, device.device_role);
   return effective;
+}
+
+const brandingHashCache = new Map<string, { mtimeMs: number; size: number; hash12: string }>();
+
+/**
+ * Computes a deterministic cache-busted URL (`/branding/file.png?v=<sha256_12>`) for local branding assets
+ * so web UI browsers and Windows/Linux/macOS desktop trays immediately invalidate stale cached icons
+ * whenever an icon file is replaced or a policy overrides `tray_icon_url`.
+ */
+export function resolveCacheBustedBrandingUrl(rawUrl?: string | null): string {
+  const raw = String(rawUrl || '').trim();
+  if (!raw) return '';
+  if (!raw.startsWith('/branding/')) return raw;
+  const basePath = raw.split('?')[0];
+  const rel = basePath.slice('/branding/'.length).replace(/[^a-zA-Z0-9._-]/g, '');
+  if (!rel) return basePath;
+  const targetPath = path.join(BRANDING_DIR_PATH, rel);
+  try {
+    const st = fs.statSync(targetPath);
+    if (!st.isFile()) return basePath;
+    const cached = brandingHashCache.get(targetPath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return `${basePath}?v=${cached.hash12}`;
+    }
+    const hash12 = crypto.createHash('sha256').update(fs.readFileSync(targetPath)).digest('hex').slice(0, 12);
+    brandingHashCache.set(targetPath, { mtimeMs: st.mtimeMs, size: st.size, hash12 });
+    return `${basePath}?v=${hash12}`;
+  } catch {
+    return basePath;
+  }
+}
+
+export interface EffectiveTrayConfigPayload {
+  brandName: string;
+  iconUrl: string;
+  themeMode: 'system' | 'dark' | 'light';
+  enabled: boolean;
+  tooltip: string;
+  supportUrl: string;
+  supportPhone: string;
+  supportEmail: string;
+  menuItems: TrayMenuItem[];
+}
+
+export function buildEffectiveTrayConfigForDevice(deviceId: string): EffectiveTrayConfigPayload {
+  const effPolicy = resolveEffectiveDevicePolicy(deviceId);
+  return {
+    brandName: effPolicy.trayBrandName,
+    iconUrl: resolveCacheBustedBrandingUrl(effPolicy.trayIconUrl),
+    themeMode: effPolicy.trayThemeMode,
+    enabled: effPolicy.trayEnabled,
+    tooltip: effPolicy.trayTooltip,
+    supportUrl: effPolicy.traySupportUrl,
+    supportPhone: effPolicy.traySupportPhone,
+    supportEmail: effPolicy.traySupportEmail,
+    menuItems: effPolicy.trayMenuItems
+  };
 }
 
 export function resolvePolicyForInstallerScope(scope: {
@@ -793,11 +936,7 @@ export function resolvePolicyForInstallerScope(scope: {
       }
     }
     if (scope.deviceRole) {
-      const rolePolicy = db
-        .prepare(
-          "SELECT * FROM policies WHERE tier = 'role' AND (LOWER(?) = LOWER(target_id) OR LOWER(?) LIKE '%' || LOWER(target_id) || '%') LIMIT 1"
-        )
-        .get(scope.deviceRole, scope.deviceRole) as any;
+      const rolePolicy = resolveRolePolicyFromDb(String(scope.deviceRole));
       if (rolePolicy) {
         applyOverrides(effective, rolePolicy, globalRow);
         effective.inheritanceChain.push({ tier: 'role', name: rolePolicy.name });
@@ -883,8 +1022,14 @@ function applyOverrides(target: EffectiveDevicePolicy, source: any, _globalRow?:
   }
 
   const shouldApply = (col: string): boolean => {
+    if (explicitKeys) {
+      if (!explicitKeys.has(col)) return false;
+      if (source[col] == null) {
+        return col === 'backup_policy_id' || col === 'tray_menu_items_json' || col === 'banner_config_json';
+      }
+      return true;
+    }
     if (source[col] == null) return false;
-    if (explicitKeys) return explicitKeys.has(col);
     return source[col] !== SQLITE_POLICY_DEFAULTS[col];
   };
 
@@ -910,9 +1055,14 @@ function applyOverrides(target: EffectiveDevicePolicy, source: any, _globalRow?:
   if (shouldApply('laps_complexity')) target.lapsComplexity = source.laps_complexity;
   if (shouldApply('laps_passphrase_words')) target.lapsPassphraseWords = Number(source.laps_passphrase_words);
   if (shouldApply('laps_passphrase_separator')) target.lapsPassphraseSeparator = source.laps_passphrase_separator;
-  if (shouldApply('laps_static_password') && source.laps_static_password !== '') {
-    target.lapsStaticPasswordRaw = source.laps_static_password;
-    target.lapsStaticPassword = maskSecretValue(source.laps_static_password);
+  if (shouldApply('laps_static_password')) {
+    if (source.laps_static_password) {
+      target.lapsStaticPasswordRaw = source.laps_static_password;
+      target.lapsStaticPassword = maskSecretValue(source.laps_static_password);
+    } else if (explicitKeys?.has('laps_static_password')) {
+      target.lapsStaticPasswordRaw = '';
+      target.lapsStaticPassword = '';
+    }
   }
   if (shouldApply('laps_rotation_days')) target.lapsRotationDays = Number(source.laps_rotation_days);
   if (shouldApply('laps_rotate_on_access')) target.lapsRotateOnAccess = Boolean(source.laps_rotate_on_access);
@@ -954,7 +1104,7 @@ function applyOverrides(target: EffectiveDevicePolicy, source: any, _globalRow?:
   const applyNonEmptyStringOverride = (col: string, setter: (v: string) => void) => {
     if (!shouldApply(col)) return;
     const val = String(source[col] ?? '').trim();
-    if (val || (explicitKeys && explicitKeys.has(col) && source[col] !== '')) {
+    if (val || (explicitKeys && explicitKeys.has(col))) {
       setter(val);
     }
   };
@@ -983,10 +1133,10 @@ function applyOverrides(target: EffectiveDevicePolicy, source: any, _globalRow?:
   applyNonEmptyStringOverride('tray_support_email', (v) => {
     target.traySupportEmail = v;
   });
-  if (source.tray_menu_items_json && (shouldApply('tray_menu_items_json') || source.tray_menu_items_json !== null)) {
+  if (shouldApply('tray_menu_items_json')) {
     target.trayMenuItems = parsePolicyTrayMenuItems(source.tray_menu_items_json);
   }
-  if (source.banner_config_json && (shouldApply('banner_config_json') || source.banner_config_json !== null)) {
+  if (shouldApply('banner_config_json')) {
     target.bannerConfig = parsePolicyBannerConfig(source.banner_config_json);
   }
   if (shouldApply('companion_auto_deploy')) target.companionAutoDeploy = Boolean(source.companion_auto_deploy);
@@ -997,10 +1147,7 @@ function applyOverrides(target: EffectiveDevicePolicy, source: any, _globalRow?:
 }
 
 function parseSqlTimestampMs(raw?: string | null): number {
-  if (!raw) return NaN;
-  const str = String(raw).trim();
-  const normalized = str.includes('T') ? str : str.replace(' ', 'T') + (str.endsWith('Z') ? '' : 'Z');
-  return new Date(normalized).getTime();
+  return parseUtcSqlTimestampMs(raw);
 }
 
 function escapeSqlLikePrefix(input: string): string {
@@ -1063,7 +1210,7 @@ export async function dispatchAlertToNotificationChannels(alert: {
     const minRank = sevRank[minSevKey] || 2;
     const alertSevKey = String(alert.severity || 'warning').trim().toLowerCase() as 'info' | 'warning' | 'critical';
     const alertRank = sevRank[alertSevKey] || 2;
-    if (alert.eventAction !== 'resolve' && alertRank < minRank) continue;
+    if (alertRank < minRank) continue;
 
     if (ch.events_json) {
       try {
@@ -1157,10 +1304,11 @@ export async function dispatchAlertToNotificationChannels(alert: {
         ]
       };
     } else if (type === 'pagerduty') {
+      const dedupTenant = alert.tenantId ? String(alert.tenantId).trim() : 'global';
       bodyObj = {
         routing_key: routingKey || secret || targetUrl,
         event_action: alert.eventAction === 'resolve' ? 'resolve' : 'trigger',
-        dedup_key: `vitrine-${alert.conditionId}-${alert.entityName}`,
+        dedup_key: `vitrine-${dedupTenant}-${alert.conditionId}-${alert.entityName}`.slice(0, 255),
         payload: {
           summary: `${titleText} — ${alert.detail}`.slice(0, 1000),
           source: alert.entityName,
@@ -1249,15 +1397,18 @@ export async function syncTicketWithExternalPsas(ticket: {
   details?: string;
   deviceId?: string | null;
   tenantId?: string | null;
+  source?: 'condition' | 'manual' | 'watchdog';
 }): Promise<void> {
   const detailsText =
     ticket.details ||
     `Created automatically by Vitrine RMM Condition Engine (${ticket.ticketNumber}) for client ${ticket.clientName}.`;
 
-  // 1. Unified ITFlow Service Connector (client/asset-linked) or fallback legacy ITFlow settings connector
+  // 1. Unified ITFlow Service Connector (never invoke legacy ITFlow endpoint when itflowCfg.enabled === false)
   const itflowCfg = getItflowRuntimeConfig();
+  const shouldSyncConditionTicketToItflow =
+    itflowCfg.enabled && (ticket.source !== 'condition' || itflowCfg.options.syncTicketsOnConditions);
   let handledByUnifiedItflow = false;
-  if (itflowCfg.enabled && ticket.localTicketId) {
+  if (shouldSyncConditionTicketToItflow && ticket.localTicketId) {
     try {
       const existingTkt = db
         .prepare('SELECT external_provider, external_ticket_id FROM psa_tickets WHERE id = ?')
@@ -1272,12 +1423,13 @@ export async function syncTicketWithExternalPsas(ticket: {
           clientName: ticket.clientName,
           subject: ticket.title,
           details: detailsText,
-          priority: ticket.priority
+          priority: ticket.priority,
+          source: ticket.source
         });
         if (res.ok) handledByUnifiedItflow = true;
       }
     } catch {}
-  } else {
+  } else if (shouldSyncConditionTicketToItflow) {
     try {
       const settings = db.prepare('SELECT itflow_url, itflow_api_key FROM settings WHERE id = 1').get() as any;
       const apiKey = decryptVaultSecret(settings?.itflow_api_key);
@@ -1292,7 +1444,7 @@ export async function syncTicketWithExternalPsas(ticket: {
             ticket_details: detailsText
           }),
           timeoutMs: 5000,
-          safety: { allowLoopback: true, allowPrivateLan: true }
+          safety: { allowLoopback: isLoopbackIntegrationAllowed(), allowPrivateLan: true }
         });
       }
     } catch {}
@@ -1365,7 +1517,7 @@ export async function syncTicketWithExternalPsas(ticket: {
         headers,
         body: JSON.stringify(payload),
         timeoutMs: 6000,
-        safety: { allowLoopback: true, allowPrivateLan: true }
+        safety: { allowLoopback: isLoopbackIntegrationAllowed(), allowPrivateLan: true }
       });
       const rawText = typeof res.text === 'function' ? res.text() : String(res.text || '');
       let parsedResp: any = null;
@@ -1458,7 +1610,8 @@ export async function resolveTicketAcrossExternalPsas(
       author: 'Vitrine Condition Engine',
       body: resolutionNote,
       noteType,
-      status: 'Resolved'
+      status: 'Resolved',
+      source: 'condition'
     }).catch(() => {});
     await updateItflowTicket(tkt.id, { status: 'Resolved' }).catch(() => {});
   }
@@ -1525,13 +1678,13 @@ export async function resolveTicketAcrossExternalPsas(
         headers,
         body: JSON.stringify(payload),
         timeoutMs: 6000,
-        safety: { allowLoopback: true, allowPrivateLan: true }
+        safety: { allowLoopback: isLoopbackIntegrationAllowed(), allowPrivateLan: true }
       });
     } catch {}
   }
 }
 
-export async function evaluateFleetAlertConditions(): Promise<{
+export async function evaluateFleetAlertConditions(allowedTenants?: string[] | null): Promise<{
   success: boolean;
   evaluatedDevices: number;
   evaluatedAppliances: number;
@@ -1549,14 +1702,28 @@ export async function evaluateFleetAlertConditions(): Promise<{
   emailsDispatched: number;
   psaTicketsCreated: number;
 }> {
-  const activeDevices = db
+  const allowedTenantSet = Array.isArray(allowedTenants) ? new Set(allowedTenants) : null;
+  let hasLastNotifiedAtCol = false;
+  try {
+    const incCols = db.prepare('PRAGMA table_info(alert_incidents)').all() as Array<{ name: string }>;
+    hasLastNotifiedAtCol = incCols.some((c) => c.name === 'last_notified_at');
+  } catch {}
+
+  const allActiveDevices = db
     .prepare(
       "SELECT d.id, d.hostname, d.tenant_id, d.site_id, d.device_role, d.status, d.last_seen, d.maintenance_until, d.disk_total_gb, d.disk_free_gb, d.smart_status, d.cpu_usage, d.ram_total_gb, d.ram_used_gb, d.edr_status, d.edr_name, d.bitlocker_status, d.pending_reboot, d.reboot_required, d.pending_reboot_since, d.enrolled_at, d.created_at, d.warranty_expiration, d.event_log_alerts_json, t.name as tenant_name FROM devices d LEFT JOIN tenants t ON d.tenant_id = t.id WHERE COALESCE(d.lifecycle_state, 'active') = 'active'"
     )
     .all() as any[];
-  const appliances = db
+  const allAppliances = db
     .prepare('SELECT a.*, t.name as tenant_name FROM network_appliances a LEFT JOIN tenants t ON a.tenant_id = t.id')
     .all() as any[];
+
+  const activeDevices = allowedTenantSet
+    ? allActiveDevices.filter((d) => d.tenant_id && allowedTenantSet.has(d.tenant_id))
+    : allActiveDevices;
+  const appliances = allowedTenantSet
+    ? allAppliances.filter((a) => a.tenant_id && allowedTenantSet.has(a.tenant_id))
+    : allAppliances;
 
   // Preload alert sweep state once to avoid N+1 queries inside device loops
   const sweepNowIso = new Date().toISOString();
@@ -1656,15 +1823,115 @@ export async function evaluateFleetAlertConditions(): Promise<{
   } catch {}
 
   const recentLapsByDevice = new Map<string, { username?: string }>();
+  let recentGlobalBreakGlass: { username?: string } | null = null;
   try {
-    const recentCutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+    const cutoffMs = Date.now() - 15 * 60 * 1000;
+    const recentCutoffSql = formatUtcSqlTimestamp(new Date(cutoffMs));
     const lapsRows = db
-      .prepare("SELECT device_id, username FROM audit_logs WHERE action = 'LAPS Ephemeral Access' AND timestamp >= ? ORDER BY timestamp DESC")
-      .all(recentCutoff) as Array<{ device_id?: string; username?: string }>;
+      .prepare(
+        "SELECT device_id, username, action, timestamp FROM audit_logs WHERE action IN ('LAPS Ephemeral Access', 'Emergency Break-Glass Vault Export') AND timestamp >= ? ORDER BY timestamp DESC"
+      )
+      .all(recentCutoffSql) as Array<{ device_id?: string | null; username?: string; action?: string; timestamp?: string }>;
     for (const lr of lapsRows) {
-      if (lr.device_id && !recentLapsByDevice.has(lr.device_id)) recentLapsByDevice.set(lr.device_id, lr);
+      const tsMs = parseUtcSqlTimestampMs(lr.timestamp);
+      if (!Number.isNaN(tsMs) && tsMs < cutoffMs) continue;
+      if (lr.device_id) {
+        if (!recentLapsByDevice.has(lr.device_id)) recentLapsByDevice.set(lr.device_id, lr);
+      } else if (lr.action === 'Emergency Break-Glass Vault Export' && !recentGlobalBreakGlass) {
+        recentGlobalBreakGlass = lr;
+      }
     }
   } catch {}
+
+  // Preload policies, settings, tenants, sites, and custom field definitions/values once to eliminate N+1 queries inside loops
+  const allPolicies = db.prepare('SELECT * FROM policies').all() as any[];
+  const globalPol = allPolicies.find((p) => p.tier === 'global') || null;
+  const qsPol = allPolicies.find((p) => p.tier === 'quicksupport' || p.id === 'pol-quicksupport') || null;
+  const clientPolByTarget = new Map<string, any>();
+  const sitePolByTarget = new Map<string, any>();
+  const rolePolicies: any[] = [];
+  for (const p of allPolicies) {
+    if (p.tier === 'client' && p.target_id) clientPolByTarget.set(p.target_id, p);
+    else if (p.tier === 'site' && p.target_id) sitePolByTarget.set(p.target_id, p);
+    else if (p.tier === 'role') rolePolicies.push(p);
+  }
+
+  const settingsPreload = (db
+    .prepare('SELECT brand_name, brand_logo_url, tray_theme_mode, high_priority_email_recipients FROM settings WHERE id = 1')
+    .get() || {}) as {
+    brand_name?: string;
+    brand_logo_url?: string;
+    tray_theme_mode?: string;
+    high_priority_email_recipients?: string;
+  };
+
+  const tenantsById = new Map<string, { id: string; name?: string; slug?: string }>();
+  try {
+    for (const t of db.prepare('SELECT id, name, slug FROM tenants').all() as any[]) {
+      tenantsById.set(t.id, t);
+    }
+  } catch {}
+
+  const sitesById = new Map<string, { id: string; name?: string }>();
+  try {
+    for (const s of db.prepare('SELECT id, name FROM sites').all() as any[]) {
+      sitesById.set(s.id, s);
+    }
+  } catch {}
+
+  const cfDefByLowerKey = new Map<string, { id: string; label?: string }>();
+  try {
+    const cfDefs = db
+      .prepare("SELECT id, key, label FROM custom_field_definitions WHERE COALESCE(field_type, 'text') != 'secret'")
+      .all() as Array<{ id: string; key: string; label?: string }>;
+    for (const def of cfDefs) {
+      if (def.key) cfDefByLowerKey.set(def.key.toLowerCase(), { id: def.id, label: def.label });
+    }
+  } catch {}
+
+  const cfValuesByEntityField = new Map<string, string>();
+  try {
+    const cfVals = db
+      .prepare('SELECT field_id, entity_id, value FROM custom_field_values')
+      .all() as Array<{ field_id: string; entity_id: string; value?: string | null }>;
+    for (const v of cfVals) {
+      cfValuesByEntityField.set(`${v.entity_id}:${v.field_id}`, String(v.value ?? ''));
+    }
+  } catch {}
+
+  const resolveEffectivePolicyFromMaps = (d: any): EffectiveDevicePolicy => {
+    const { effective, globalRow } = buildBaseEffectivePolicy('Effective Policy for ' + d.hostname, d.id, {
+      globalRow: globalPol,
+      settingsRow: settingsPreload
+    });
+    if (String(d.device_role || '').toLowerCase() === 'quicksupport' && qsPol) {
+      applyOverrides(effective, qsPol, globalRow);
+      effective.inheritanceChain.push({ tier: 'quicksupport', name: qsPol.name });
+    }
+    if (d.tenant_id) {
+      const clientPolicy = clientPolByTarget.get(d.tenant_id);
+      if (clientPolicy) {
+        applyOverrides(effective, clientPolicy, globalRow);
+        effective.inheritanceChain.push({ tier: 'client', name: clientPolicy.name });
+      }
+    }
+    if (d.site_id) {
+      const sitePolicy = sitePolByTarget.get(d.site_id);
+      if (sitePolicy) {
+        applyOverrides(effective, sitePolicy, globalRow);
+        effective.inheritanceChain.push({ tier: 'site', name: sitePolicy.name });
+      }
+    }
+    if (d.device_role) {
+      const rolePolicy = matchRolePolicyFromList(rolePolicies, String(d.device_role));
+      if (rolePolicy) {
+        applyOverrides(effective, rolePolicy, globalRow);
+        effective.inheritanceChain.push({ tier: 'role', name: rolePolicy.name });
+      }
+    }
+    resolveLapsTemplateAccount(effective, d.tenant_id, d.site_id, d.device_role, { tenantsById, sitesById });
+    return effective;
+  };
 
   const triggeredConditions: Array<{
     entityName: string;
@@ -1702,9 +1969,11 @@ export async function evaluateFleetAlertConditions(): Promise<{
     const openInc = hasOpenInc
       ? (db
           .prepare(
-            "SELECT id FROM alert_incidents WHERE condition_id = ? AND ((? = 0 AND device_id = ?) OR (? = 1 AND appliance_id = ?)) AND status != 'resolved' LIMIT 1"
+            "SELECT id, psa_ticket_id FROM alert_incidents WHERE condition_id = ? AND ((? = 0 AND device_id = ?) OR (? = 1 AND appliance_id = ?)) AND status != 'resolved' LIMIT 1"
           )
-          .get(rule.conditionId, isAppliance ? 1 : 0, entityId, isAppliance ? 1 : 0, entityId) as { id?: string } | undefined)
+          .get(rule.conditionId, isAppliance ? 1 : 0, entityId, isAppliance ? 1 : 0, entityId) as
+          | { id?: string; psa_ticket_id?: string | null }
+          | undefined)
       : undefined;
 
     if (openInc?.id) {
@@ -1725,8 +1994,21 @@ export async function evaluateFleetAlertConditions(): Promise<{
       });
     }
 
-    // 2. Scoped PSA ticket auto-resolution (strictly scoped by device_id or client_name + escaped LIKE!)
+    // 2. Scoped PSA ticket auto-resolution: resolve linked `alert_incidents.psa_ticket_id` first, then title-prefix fallback
     if (!rule.autoResolveTicket) return;
+    const resolvedTicketIds = new Set<string>();
+    if (openInc?.psa_ticket_id) {
+      const directTicketRes = db
+        .prepare(
+          "UPDATE psa_tickets SET status = 'Resolved', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status NOT IN ('Resolved', 'Closed')"
+        )
+        .run(openInc.psa_ticket_id);
+      if (directTicketRes.changes > 0) {
+        autoResolvedTickets += directTicketRes.changes;
+        resolvedTicketIds.add(openInc.psa_ticket_id);
+      }
+    }
+
     const escapedPrefix = escapeSqlLikePrefix(`[${rule.label}] ${entityName}:`);
     const openTicketsToResolve = (isAppliance
       ? db
@@ -1758,12 +2040,16 @@ export async function evaluateFleetAlertConditions(): Promise<{
     if (res.changes > 0) {
       autoResolvedTickets += res.changes;
       for (const tkt of openTicketsToResolve) {
-        await resolveTicketAcrossExternalPsas(
-          tkt.id,
-          `Condition cleared automatically on endpoint telemetry recovery (${rule.label} on ${entityName}).`,
-          rule.psaNoteType === 'Public' ? 'Public' : 'Internal'
-        ).catch(() => {});
+        resolvedTicketIds.add(tkt.id);
       }
+    }
+
+    for (const tktId of resolvedTicketIds) {
+      await resolveTicketAcrossExternalPsas(
+        tktId,
+        `Condition cleared automatically on endpoint telemetry recovery (${rule.label} on ${entityName}).`,
+        rule.psaNoteType === 'Public' ? 'Public' : 'Internal'
+      ).catch(() => {});
     }
   };
 
@@ -1787,6 +2073,14 @@ export async function evaluateFleetAlertConditions(): Promise<{
         : ((db.prepare('SELECT tenant_id FROM devices WHERE id = ?').get(entityId) as any)?.tenant_id ?? null);
 
     const nowIso = new Date().toISOString();
+    const parseIncSnapshot = (rawJson?: string | null): Record<string, any> => {
+      try {
+        const parsed = rawJson ? JSON.parse(rawJson) : null;
+        return parsed && typeof parsed === 'object' ? parsed : {};
+      } catch {
+        return {};
+      }
+    };
 
     // Upsert stateful alert_incidents record (respecting snoozed & acknowledged states!)
     const existingInc = db
@@ -1798,6 +2092,32 @@ export async function evaluateFleetAlertConditions(): Promise<{
     let incidentId = existingInc?.id as string | undefined;
     let suppressedBySnoozeOrAck = false;
 
+    const graceMs = Math.max(1, flapGraceMinutes) * 60 * 1000;
+    let prevNotifiedIso: string | null = null;
+    if (existingInc) {
+      const snap = parseIncSnapshot(existingInc.metric_snapshot_json);
+      prevNotifiedIso = existingInc.last_notified_at || snap.last_notified_at || existingInc.first_seen_at || null;
+    } else {
+      // Check recent resolved incidents for true flap suppression when alerts resolve & rapidly re-open
+      const recentResolved = db
+        .prepare(
+          "SELECT * FROM alert_incidents WHERE condition_id = ? AND ((? = 0 AND device_id = ?) OR (? = 1 AND appliance_id = ?)) AND status = 'resolved' ORDER BY COALESCE(resolved_at, last_seen_at) DESC LIMIT 1"
+        )
+        .get(rule.conditionId, isAppliance ? 1 : 0, entityId, isAppliance ? 1 : 0, entityId) as any;
+      if (recentResolved) {
+        const snap = parseIncSnapshot(recentResolved.metric_snapshot_json);
+        prevNotifiedIso =
+          recentResolved.last_notified_at ||
+          snap.last_notified_at ||
+          recentResolved.resolved_at ||
+          recentResolved.last_seen_at ||
+          null;
+      }
+    }
+
+    const prevNotifiedMs = prevNotifiedIso ? parseSqlTimestampMs(prevNotifiedIso) : NaN;
+    const isDeduplicated = Boolean(!Number.isNaN(prevNotifiedMs) && Date.now() - prevNotifiedMs < graceMs);
+
     if (existingInc) {
       if (existingInc.status === 'snoozed' && existingInc.snoozed_until && parseSqlTimestampMs(existingInc.snoozed_until) > Date.now()) {
         suppressedBySnoozeOrAck = true;
@@ -1807,40 +2127,73 @@ export async function evaluateFleetAlertConditions(): Promise<{
       if (existingInc.status === 'acknowledged') {
         suppressedBySnoozeOrAck = true;
       }
-      db.prepare(`
-        UPDATE alert_incidents
-        SET detail = ?, severity = ?, last_seen_at = ?, occurrence_count = COALESCE(occurrence_count, 1) + 1
-        WHERE id = ?
-      `).run(detail, rule.severity, nowIso, existingInc.id);
+      const nextSnap = parseIncSnapshot(existingInc.metric_snapshot_json);
+      if (!suppressedBySnoozeOrAck && !isDeduplicated) {
+        nextSnap.last_notified_at = nowIso;
+      }
+      if (hasLastNotifiedAtCol && !suppressedBySnoozeOrAck && !isDeduplicated) {
+        db.prepare(`
+          UPDATE alert_incidents
+          SET detail = ?, severity = ?, last_seen_at = ?, last_notified_at = ?, metric_snapshot_json = ?, occurrence_count = COALESCE(occurrence_count, 1) + 1
+          WHERE id = ?
+        `).run(detail, rule.severity, nowIso, nowIso, JSON.stringify(nextSnap), existingInc.id);
+      } else {
+        db.prepare(`
+          UPDATE alert_incidents
+          SET detail = ?, severity = ?, last_seen_at = ?, metric_snapshot_json = ?, occurrence_count = COALESCE(occurrence_count, 1) + 1
+          WHERE id = ?
+        `).run(detail, rule.severity, nowIso, JSON.stringify(nextSnap), existingInc.id);
+      }
     } else {
       incidentId = `inc-${crypto.randomUUID()}`;
-      db.prepare(`
-        INSERT INTO alert_incidents (
-          id, tenant_id, device_id, appliance_id, entity_name, condition_id, title, detail, severity, status, first_seen_at, last_seen_at, occurrence_count
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 1)
-      `).run(
-        incidentId,
-        resolvedTenantId,
-        isAppliance ? null : entityId,
-        isAppliance ? entityId : null,
-        entityName,
-        rule.conditionId,
-        `${rule.label}: ${entityName}`,
-        detail,
-        rule.severity,
-        nowIso,
-        nowIso
-      );
+      const initSnap = isDeduplicated ? (prevNotifiedIso ? { last_notified_at: prevNotifiedIso } : {}) : { last_notified_at: nowIso };
+      const initNotifiedVal = isDeduplicated ? prevNotifiedIso : nowIso;
+      if (hasLastNotifiedAtCol) {
+        db.prepare(`
+          INSERT INTO alert_incidents (
+            id, tenant_id, device_id, appliance_id, entity_name, condition_id, title, detail, severity, status, metric_snapshot_json, first_seen_at, last_seen_at, last_notified_at, occurrence_count
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 1)
+        `).run(
+          incidentId,
+          resolvedTenantId,
+          isAppliance ? null : entityId,
+          isAppliance ? entityId : null,
+          entityName,
+          rule.conditionId,
+          `${rule.label}: ${entityName}`,
+          detail,
+          rule.severity,
+          JSON.stringify(initSnap),
+          nowIso,
+          nowIso,
+          initNotifiedVal
+        );
+      } else {
+        db.prepare(`
+          INSERT INTO alert_incidents (
+            id, tenant_id, device_id, appliance_id, entity_name, condition_id, title, detail, severity, status, metric_snapshot_json, first_seen_at, last_seen_at, occurrence_count
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, 1)
+        `).run(
+          incidentId,
+          resolvedTenantId,
+          isAppliance ? null : entityId,
+          isAppliance ? entityId : null,
+          entityName,
+          rule.conditionId,
+          `${rule.label}: ${entityName}`,
+          detail,
+          rule.severity,
+          JSON.stringify(initSnap),
+          nowIso,
+          nowIso
+        );
+      }
     }
 
     if (suppressedBySnoozeOrAck) {
       return;
     }
 
-    // Deduplicate alerts via `alert_incidents` (not UI `notifications`!) within flapGraceMinutes
-    const graceMs = Math.max(1, flapGraceMinutes) * 60 * 1000;
-    const prevSeenMs = existingInc ? parseSqlTimestampMs(existingInc.last_seen_at) : NaN;
-    const isDeduplicated = Boolean(existingInc && !Number.isNaN(prevSeenMs) && Date.now() - prevSeenMs < graceMs);
     const expectedTitlePrefix = `[${rule.severity.toUpperCase()}] ${rule.label}: ${entityName}`;
 
     const channels: string[] = [];
@@ -1879,12 +2232,7 @@ export async function evaluateFleetAlertConditions(): Promise<{
         } catch {}
       }
       if (rule.severity === 'critical' || rule.severity === 'warning') {
-        try {
-          const hpRow = db.prepare('SELECT high_priority_email_recipients FROM settings WHERE id = 1').get() as
-            | { high_priority_email_recipients?: string }
-            | undefined;
-          directTargets.push(...parseRecipientList(hpRow?.high_priority_email_recipients));
-        } catch {}
+        directTargets.push(...parseRecipientList(settingsPreload.high_priority_email_recipients));
       }
       const uniqueExplicit = Array.from(new Set(directTargets));
       const emailRes = await sendAlertEmailUsingStoredSettings({
@@ -1922,12 +2270,12 @@ export async function evaluateFleetAlertConditions(): Promise<{
       const existingOpenTicket = isAppliance
         ? (db
             .prepare(
-              "SELECT id FROM psa_tickets WHERE status != 'Resolved' AND client_name = ? AND title LIKE ? ESCAPE '\\' LIMIT 1"
+              "SELECT id FROM psa_tickets WHERE status NOT IN ('Resolved', 'Closed') AND client_name = ? AND title LIKE ? ESCAPE '\\' LIMIT 1"
             )
             .get(clientName || 'Global MSP', `${escapedPrefix}%`) as { id?: string } | undefined)
         : (db
             .prepare(
-              "SELECT id FROM psa_tickets WHERE status != 'Resolved' AND device_id = ? AND title LIKE ? ESCAPE '\\' LIMIT 1"
+              "SELECT id FROM psa_tickets WHERE status NOT IN ('Resolved', 'Closed') AND device_id = ? AND title LIKE ? ESCAPE '\\' LIMIT 1"
             )
             .get(entityId, `${escapedPrefix}%`) as { id?: string } | undefined);
 
@@ -1964,14 +2312,16 @@ export async function evaluateFleetAlertConditions(): Promise<{
           clientName: clientName || 'Global MSP',
           priority,
           deviceId: isAppliance ? null : entityId,
-          tenantId: resolvedTenantId
+          tenantId: resolvedTenantId,
+          source: 'condition'
         });
       } else if (!isDeduplicated && rule.psaNoteOnUpdate !== false && existingOpenTicket?.id) {
         await addItflowTicketNote({
           localTicketId: existingOpenTicket.id,
           author: 'Vitrine Condition Engine',
           body: `[Condition Active Update — ${rule.label}] ${detail}`,
-          noteType: rule.psaNoteType === 'Public' ? 'Public' : 'Internal'
+          noteType: rule.psaNoteType === 'Public' || rule.psaNoteType === 'Internal' ? rule.psaNoteType : undefined,
+          source: 'condition'
         }).catch(() => {});
       }
     }
@@ -1998,12 +2348,7 @@ export async function evaluateFleetAlertConditions(): Promise<{
       continue;
     }
 
-    let eff: EffectiveDevicePolicy;
-    try {
-      eff = resolveEffectiveDevicePolicy(d.id);
-    } catch {
-      continue;
-    }
+    const eff = resolveEffectivePolicyFromMaps(d);
 
     const clientLabel = d.tenant_name || 'Unassigned Client';
     const graceMin = eff.psaFlapGraceMinutes || 15;
@@ -2055,13 +2400,17 @@ export async function evaluateFleetAlertConditions(): Promise<{
     // 3. SMART Disk Health
     const smartRule = findRule('smart_disk_health');
     if (smartRule && smartRule.enabled) {
-      if (d.smart_status && d.smart_status !== 'Healthy') {
+      const smartNorm = String(d.smart_status || '').trim();
+      const smartDegraded =
+        smartNorm !== '' &&
+        !/^(?:healthy|ok|passed|good|unknown|not supported|unsupported|n\/a|unavailable)$/i.test(smartNorm);
+      if (smartDegraded) {
         await dispatchConditionAlert(
           d.id,
           d.hostname,
           clientLabel,
           smartRule,
-          `SMART disk telemetry reported status: ${d.smart_status}`,
+          `SMART disk telemetry reported status: ${smartNorm}`,
           graceMin,
           d.tenant_id
         );
@@ -2092,19 +2441,21 @@ export async function evaluateFleetAlertConditions(): Promise<{
     // 5. EDR / Antivirus Missing, Tampered, or Disabled
     const edrRule = findRule('edr_av_inactive');
     if (edrRule && edrRule.enabled) {
+      const edrStatusStr = String(d.edr_status || '').trim();
+      const isKnownEdr = edrStatusStr !== '' && !/^(?:unknown|n\/a|unavailable)$/i.test(edrStatusStr);
       const edrBad =
-        !d.edr_status || /disabled|inactive|tamper|missing|stopped|unprotected|outdated/i.test(d.edr_status);
-      if (edrBad && d.edr_status !== 'Unknown') {
+        isKnownEdr && /disabled|inactive|tamper|missing|stopped|unprotected|outdated|not installed/i.test(edrStatusStr);
+      if (edrBad) {
         await dispatchConditionAlert(
           d.id,
           d.hostname,
           clientLabel,
           edrRule,
-          `EDR/AV sensor (${d.edr_name || 'Endpoint Protection'}) status: '${d.edr_status}'`,
+          `EDR/AV sensor (${d.edr_name || 'Endpoint Protection'}) status: '${edrStatusStr}'`,
           graceMin,
           d.tenant_id
         );
-      } else if (!edrBad) {
+      } else if (isKnownEdr && !edrBad) {
         await autoResolveConditionState(d.id, d.hostname, clientLabel, edrRule, false, d.tenant_id);
       }
     }
@@ -2112,11 +2463,11 @@ export async function evaluateFleetAlertConditions(): Promise<{
     // 6. BitLocker / Disk Encryption Unencrypted
     const bitRule = findRule('bitlocker_unencrypted');
     if (bitRule && bitRule.enabled) {
-      const unencrypted =
-        d.bitlocker_status &&
-        d.bitlocker_status !== 'Unknown' &&
-        (!/encrypted|protectionon|active|on/i.test(d.bitlocker_status) ||
-          /unencrypted|suspended|decrypted|off/i.test(d.bitlocker_status));
+      const bitStatus = String(d.bitlocker_status || '').trim();
+      const isKnownBitlocker = bitStatus !== '' && !/^unknown$/i.test(bitStatus);
+      const hasNegBitlocker = /\b(not encrypted|unencrypted|none|off|disabled|suspended|decrypted|protectionoff)\b/i.test(bitStatus);
+      const hasPosBitlocker = /\b(encrypted|protectionon|active|on|fullyencrypted)\b/i.test(bitStatus);
+      const unencrypted = isKnownBitlocker && (hasNegBitlocker || !hasPosBitlocker);
       if (unencrypted) {
         await dispatchConditionAlert(
           d.id,
@@ -2127,11 +2478,7 @@ export async function evaluateFleetAlertConditions(): Promise<{
           graceMin,
           d.tenant_id
         );
-      } else if (
-        d.bitlocker_status &&
-        /encrypted|on|active|protectionon/i.test(d.bitlocker_status) &&
-        !/unencrypted|suspended|decrypted|off/i.test(d.bitlocker_status)
-      ) {
+      } else if (isKnownBitlocker && !hasNegBitlocker && hasPosBitlocker) {
         await autoResolveConditionState(d.id, d.hostname, clientLabel, bitRule, false, d.tenant_id);
       }
     }
@@ -2221,21 +2568,24 @@ export async function evaluateFleetAlertConditions(): Promise<{
       const war = warrantyByDevice.get(d.id);
       const expDateStr = war?.warranty_expiration || d.warranty_expiration;
       if (expDateStr) {
-        const daysLeft = (new Date(expDateStr).getTime() - Date.now()) / (1000 * 86400);
-        if (daysLeft <= warRule.thresholdValue) {
-          await dispatchConditionAlert(
-            d.id,
-            d.hostname,
-            clientLabel,
-            warRule,
-            daysLeft < 0
-              ? `OEM warranty expired ${Math.abs(Math.round(daysLeft))} days ago (${expDateStr})`
-              : `OEM warranty expires in ${Math.round(daysLeft)} days (${expDateStr})`,
-            graceMin,
-            d.tenant_id
-          );
-        } else {
-          await autoResolveConditionState(d.id, d.hostname, clientLabel, warRule, false, d.tenant_id);
+        const expMs = parseUtcSqlTimestampMs(expDateStr);
+        if (Number.isFinite(expMs)) {
+          const daysLeft = (expMs - Date.now()) / (1000 * 86400);
+          if (daysLeft <= warRule.thresholdValue) {
+            await dispatchConditionAlert(
+              d.id,
+              d.hostname,
+              clientLabel,
+              warRule,
+              daysLeft < 0
+                ? `OEM warranty expired ${Math.abs(Math.round(daysLeft))} days ago (${expDateStr})`
+                : `OEM warranty expires in ${Math.round(daysLeft)} days (${expDateStr})`,
+              graceMin,
+              d.tenant_id
+            );
+          } else {
+            await autoResolveConditionState(d.id, d.hostname, clientLabel, warRule, false, d.tenant_id);
+          }
         }
       }
     }
@@ -2313,17 +2663,9 @@ export async function evaluateFleetAlertConditions(): Promise<{
     );
     for (const cfRule of cfRules) {
       const cfKey = String(cfRule.customFieldKey || '').trim();
-      const row = db
-        .prepare(`
-          SELECT v.value, d.label
-          FROM custom_field_definitions d
-          LEFT JOIN custom_field_values v ON v.field_id = d.id AND v.entity_id = ?
-          WHERE LOWER(d.key) = LOWER(?)
-          LIMIT 1
-        `)
-        .get(d.id, cfKey) as { value?: string | null; label?: string } | undefined;
-      if (!row) continue;
-      const actual = String(row.value ?? '').trim();
+      const def = cfDefByLowerKey.get(cfKey.toLowerCase());
+      if (!def) continue;
+      const actual = String(cfValuesByEntityField.get(`${d.id}:${def.id}`) ?? '').trim();
       const target = String(cfRule.customFieldTargetValue ?? '').trim();
       const op = cfRule.customFieldOperator || 'eq';
       let hit = false;
@@ -2332,8 +2674,13 @@ export async function evaluateFleetAlertConditions(): Promise<{
       else if (op === 'eq') hit = actual.toLowerCase() === target.toLowerCase();
       else if (op === 'neq') hit = actual.toLowerCase() !== target.toLowerCase();
       else if (op === 'contains') hit = actual.toLowerCase().includes(target.toLowerCase());
-      else if (op === 'gt') hit = Number(actual) > Number(target);
-      else if (op === 'lt') hit = Number(actual) < Number(target);
+      else if (op === 'gt' || op === 'lt') {
+        if (actual !== '' && target !== '') {
+          const aNum = Number(actual);
+          const tNum = Number(target);
+          hit = Number.isFinite(aNum) && Number.isFinite(tNum) && (op === 'gt' ? aNum > tNum : aNum < tNum);
+        }
+      }
 
       if (hit) {
         await dispatchConditionAlert(
@@ -2341,7 +2688,7 @@ export async function evaluateFleetAlertConditions(): Promise<{
           d.hostname,
           clientLabel,
           cfRule,
-          `Custom field '${row.label || cfKey}' matched condition (${op} '${target}'): actual='${actual || '(empty)'}'`,
+          `Custom field '${def.label || cfKey}' matched condition (${op} '${target}'): actual='${actual || '(empty)'}'`,
           graceMin,
           d.tenant_id
         );
@@ -2378,26 +2725,40 @@ export async function evaluateFleetAlertConditions(): Promise<{
   }
 
   // 13. Evaluate Specialty & Network Appliances (cascading Global -> Client -> Site rules)
-  const globalPol = db.prepare("SELECT * FROM policies WHERE tier = 'global' LIMIT 1").get() as any;
   const baseAppRules = parsePolicyAlertRules(globalPol?.alert_rules_json, 'global', null);
 
+  if (allowedTenantSet === null) {
+    const globalLapsRule = baseAppRules.find((r) => r.conditionId === 'laps_secret_access');
+    if (globalLapsRule && globalLapsRule.enabled) {
+      if (recentGlobalBreakGlass) {
+        await dispatchConditionAlert(
+          'global-break-glass',
+          'LAPS & BitLocker Vault',
+          'Global MSP',
+          globalLapsRule,
+          `Emergency Break-Glass Vault Export triggered by '${recentGlobalBreakGlass.username || 'admin'}'`,
+          globalPol?.psa_flap_grace_minutes || 15,
+          null
+        );
+      } else {
+        await autoResolveConditionState('global-break-glass', 'LAPS & BitLocker Vault', 'Global MSP', globalLapsRule, false, null);
+      }
+    }
+  }
+
   for (const app of appliances) {
-    if (isEntityInMaintenanceSuppression(null, app.tenant_id, null)) {
+    if (globalMaintenanceSuppressed || (app.tenant_id && suppressedTenantIds.has(app.tenant_id))) {
       suppressedByMaintenance++;
       continue;
     }
 
     let rules = baseAppRules;
     if (app.tenant_id) {
-      const cPol = db
-        .prepare("SELECT alert_rules_json FROM policies WHERE tier = 'client' AND target_id = ?")
-        .get(app.tenant_id) as any;
+      const cPol = clientPolByTarget.get(app.tenant_id);
       if (cPol?.alert_rules_json) rules = mergeAlertRules(rules, cPol.alert_rules_json);
     }
     if (app.site_id) {
-      const sPol = db
-        .prepare("SELECT alert_rules_json FROM policies WHERE tier = 'site' AND target_id = ?")
-        .get(app.site_id) as any;
+      const sPol = sitePolByTarget.get(app.site_id);
       if (sPol?.alert_rules_json) rules = mergeAlertRules(rules, sPol.alert_rules_json);
     }
 

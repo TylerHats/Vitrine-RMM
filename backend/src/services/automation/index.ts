@@ -1,8 +1,9 @@
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { meshBridge } from '../meshcentral/index.js';
-import { decryptVaultSecret } from '../vault/index.js';
+import { decryptVaultSecret, MASKED_SECRET } from '../vault/index.js';
 import { codeSigningService } from '../signing/index.js';
+import { parseUtcSqlTimestampMs } from '../../utils/time.js';
 import { ingestScriptCustomFieldsFromOutput } from './customFields.js';
 
 const ALLOWED_SMART_GROUP_COLUMNS = new Set([
@@ -139,25 +140,39 @@ function compareScalarValue(actual: any, op: string, targetVal: any): boolean {
   }
 }
 
-export function evaluateDeviceAgainstRule(device: any, rule: SmartGroupRule): boolean {
+export interface SmartGroupEvalCache {
+  softwareByDevice: Map<string, Array<{ name: string; version?: string; publisher?: string }>>;
+  cfDefByKey: Map<string, { id: string; field_type: string }>;
+  cfValuesByDeviceField: Map<string, string>;
+  globalMaintenanceActive: boolean;
+  maintTenantIds: Set<string>;
+  maintDeviceIds: Set<string>;
+}
+
+export function evaluateDeviceAgainstRule(
+  device: any,
+  rule: SmartGroupRule,
+  preloaded?: SmartGroupEvalCache
+): boolean {
   const field = String(rule.field || '').trim();
   const op = String(rule.operator || (rule as any).op || 'eq').trim();
   const targetVal = rule.value;
 
   if (field === 'installed_software') {
     const swTerm = String(targetVal ?? '').trim().toLowerCase();
+    const rows = preloaded
+      ? preloaded.softwareByDevice.get(device.id) || []
+      : (db
+          .prepare('SELECT name, version, publisher FROM software_inventory WHERE device_id = ?')
+          .all(device.id) as Array<{ name: string; version?: string; publisher?: string }>);
+
     if (op === 'is_empty') {
-      const hasAny = db.prepare('SELECT 1 FROM software_inventory WHERE device_id = ? LIMIT 1').get(device.id);
-      return !hasAny;
+      return rows.length === 0;
     }
     if (op === 'is_not_empty') {
-      const hasAny = db.prepare('SELECT 1 FROM software_inventory WHERE device_id = ? LIMIT 1').get(device.id);
-      return Boolean(hasAny);
+      return rows.length > 0;
     }
-    if (!swTerm) return true;
-    const rows = db
-      .prepare('SELECT name, version, publisher FROM software_inventory WHERE device_id = ?')
-      .all(device.id) as Array<{ name: string; version?: string; publisher?: string }>;
+    if (!swTerm) return false;
     const matches = rows.some((sw) => {
       const nameL = String(sw.name || '').toLowerCase();
       const fullL = `${nameL} ${String(sw.version || '').toLowerCase()} ${String(sw.publisher || '').toLowerCase()}`.trim();
@@ -176,14 +191,20 @@ export function evaluateDeviceAgainstRule(device: any, rule: SmartGroupRule): bo
   if (field.startsWith('custom_field:')) {
     const cfKey = field.slice('custom_field:'.length).trim();
     if (!cfKey) return false;
-    const def = db
-      .prepare("SELECT id, field_type FROM custom_field_definitions WHERE key = ? AND field_type != 'secret' LIMIT 1")
-      .get(cfKey) as { id: string; field_type: string } | undefined;
-    if (!def) return false;
-    const valRow = db
-      .prepare('SELECT value FROM custom_field_values WHERE field_id = ? AND entity_id = ? LIMIT 1')
-      .get(def.id, device.id) as { value?: string | null } | undefined;
-    return compareScalarValue(valRow?.value ?? '', op, targetVal);
+    const def = preloaded
+      ? preloaded.cfDefByKey.get(cfKey.toLowerCase())
+      : (db
+          .prepare("SELECT id, field_type FROM custom_field_definitions WHERE LOWER(key) = LOWER(?) AND field_type != 'secret' LIMIT 1")
+          .get(cfKey) as { id: string; field_type: string } | undefined);
+    if (!def || def.field_type === 'secret') return false;
+    const val = preloaded
+      ? preloaded.cfValuesByDeviceField.get(`${device.id}:${def.id}`) ?? ''
+      : ((
+          db
+            .prepare('SELECT value FROM custom_field_values WHERE field_id = ? AND entity_id = ? LIMIT 1')
+            .get(def.id, device.id) as { value?: string | null } | undefined
+        )?.value ?? '');
+    return compareScalarValue(val, op, targetVal);
   }
 
   let actual: any;
@@ -198,15 +219,25 @@ export function evaluateDeviceAgainstRule(device: any, rule: SmartGroupRule): bo
       actual = String(device.tags_json || '[]');
       break;
     case 'maintenance_active': {
-      const nowIso = new Date().toISOString();
-      const hasUntil = Boolean(device.maintenance_until && String(device.maintenance_until) > nowIso);
-      const hasWin = Boolean(
-        db
-          .prepare(
-            'SELECT 1 FROM maintenance_windows WHERE (device_id = ? OR tenant_id = ?) AND is_active = 1 AND start_time <= ? AND end_time >= ? LIMIT 1'
-          )
-          .get(device.id, device.tenant_id, nowIso, nowIso)
-      );
+      const nowMs = Date.now();
+      const untilMs = device.maintenance_until ? parseUtcSqlTimestampMs(device.maintenance_until) : NaN;
+      const hasUntil = Boolean(!Number.isNaN(untilMs) && untilMs > nowMs);
+      let hasWin = false;
+      if (preloaded) {
+        hasWin =
+          preloaded.globalMaintenanceActive ||
+          preloaded.maintDeviceIds.has(device.id) ||
+          Boolean(device.tenant_id && preloaded.maintTenantIds.has(device.tenant_id));
+      } else {
+        const nowIso = new Date(nowMs).toISOString();
+        hasWin = Boolean(
+          db
+            .prepare(
+              'SELECT 1 FROM maintenance_windows WHERE (device_id = ? OR tenant_id = ? OR (device_id IS NULL AND tenant_id IS NULL)) AND is_active = 1 AND datetime(start_time) <= datetime(?) AND datetime(end_time) >= datetime(?) LIMIT 1'
+            )
+            .get(device.id, device.tenant_id, nowIso, nowIso)
+        );
+      }
       actual = hasUntil || hasWin ? '1' : '0';
       break;
     }
@@ -260,19 +291,119 @@ export function parseSmartGroupRuleSet(rawRulesJson?: string | null): SmartGroup
 export function evaluateSmartGroupDevices(rawRulesJson?: string | null, scopedTenantId?: string | null): any[] {
   let sql = "SELECT * FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active'";
   const params: any[] = [];
-  if (scopedTenantId && scopedTenantId !== 'all') {
+  const hasTenantScope = Boolean(scopedTenantId && scopedTenantId !== 'all');
+  if (hasTenantScope) {
     sql += ' AND tenant_id = ?';
     params.push(scopedTenantId);
   }
   const candidates = db.prepare(sql).all(...params) as any[];
+  if (candidates.length === 0) return [];
   const ruleSet = parseSmartGroupRuleSet(rawRulesJson);
   if (ruleSet.rules.length === 0) return candidates;
 
+  const needsSoftware = ruleSet.rules.some((r) => r.field === 'installed_software');
+  const needsCustomFields = ruleSet.rules.some((r) => String(r.field || '').startsWith('custom_field:'));
+  const needsMaintenance = ruleSet.rules.some((r) => r.field === 'maintenance_active');
+
+  const cache: SmartGroupEvalCache = {
+    softwareByDevice: new Map(),
+    cfDefByKey: new Map(),
+    cfValuesByDeviceField: new Map(),
+    globalMaintenanceActive: false,
+    maintTenantIds: new Set(),
+    maintDeviceIds: new Set()
+  };
+
+  if (needsSoftware) {
+    const swRows = (hasTenantScope
+      ? db
+          .prepare(
+            `SELECT sw.device_id, sw.name, sw.version, sw.publisher
+             FROM software_inventory sw
+             JOIN devices d ON d.id = sw.device_id
+             WHERE COALESCE(d.lifecycle_state, 'active') = 'active' AND d.tenant_id = ?`
+          )
+          .all(scopedTenantId)
+      : db
+          .prepare(
+            `SELECT sw.device_id, sw.name, sw.version, sw.publisher
+             FROM software_inventory sw
+             JOIN devices d ON d.id = sw.device_id
+             WHERE COALESCE(d.lifecycle_state, 'active') = 'active'`
+          )
+          .all()) as Array<{ device_id: string; name: string; version?: string; publisher?: string }>;
+    for (const sw of swRows) {
+      let arr = cache.softwareByDevice.get(sw.device_id);
+      if (!arr) {
+        arr = [];
+        cache.softwareByDevice.set(sw.device_id, arr);
+      }
+      arr.push(sw);
+    }
+  }
+
+  if (needsCustomFields) {
+    const defs = (hasTenantScope
+      ? db
+          .prepare(
+            "SELECT id, key, field_type FROM custom_field_definitions WHERE COALESCE(field_type, 'text') != 'secret' AND (tenant_id IS NULL OR tenant_id = ?)"
+          )
+          .all(scopedTenantId)
+      : db
+          .prepare("SELECT id, key, field_type FROM custom_field_definitions WHERE COALESCE(field_type, 'text') != 'secret'")
+          .all()) as Array<{ id: string; key: string; field_type: string }>;
+    for (const def of defs) {
+      if (def.key) cache.cfDefByKey.set(def.key.toLowerCase(), { id: def.id, field_type: def.field_type });
+    }
+    const vals = (hasTenantScope
+      ? db
+          .prepare(
+            `SELECT v.field_id, v.entity_id, v.value
+             FROM custom_field_values v
+             JOIN devices d ON d.id = v.entity_id
+             WHERE COALESCE(d.lifecycle_state, 'active') = 'active' AND d.tenant_id = ?`
+          )
+          .all(scopedTenantId)
+      : db
+          .prepare(
+            `SELECT v.field_id, v.entity_id, v.value
+             FROM custom_field_values v
+             JOIN devices d ON d.id = v.entity_id
+             WHERE COALESCE(d.lifecycle_state, 'active') = 'active'`
+          )
+          .all()) as Array<{ field_id: string; entity_id: string; value?: string | null }>;
+    for (const v of vals) {
+      cache.cfValuesByDeviceField.set(`${v.entity_id}:${v.field_id}`, String(v.value ?? ''));
+    }
+  }
+
+  if (needsMaintenance) {
+    const nowIso = new Date().toISOString();
+    try {
+      const wins = (hasTenantScope
+        ? db
+            .prepare(
+              'SELECT device_id, tenant_id FROM maintenance_windows WHERE is_active = 1 AND (tenant_id IS NULL OR tenant_id = ?) AND datetime(start_time) <= datetime(?) AND datetime(end_time) >= datetime(?)'
+            )
+            .all(scopedTenantId, nowIso, nowIso)
+        : db
+            .prepare(
+              'SELECT device_id, tenant_id FROM maintenance_windows WHERE is_active = 1 AND datetime(start_time) <= datetime(?) AND datetime(end_time) >= datetime(?)'
+            )
+            .all(nowIso, nowIso)) as Array<{ device_id?: string | null; tenant_id?: string | null }>;
+      for (const w of wins) {
+        if (w.device_id) cache.maintDeviceIds.add(w.device_id);
+        else if (w.tenant_id) cache.maintTenantIds.add(w.tenant_id);
+        else cache.globalMaintenanceActive = true;
+      }
+    } catch {}
+  }
+
   return candidates.filter((dev) => {
     if (ruleSet.combinator === 'OR') {
-      return ruleSet.rules.some((r) => evaluateDeviceAgainstRule(dev, r));
+      return ruleSet.rules.some((r) => evaluateDeviceAgainstRule(dev, r, cache));
     }
-    return ruleSet.rules.every((r) => evaluateDeviceAgainstRule(dev, r));
+    return ruleSet.rules.every((r) => evaluateDeviceAgainstRule(dev, r, cache));
   });
 }
 
@@ -291,7 +422,8 @@ export interface ScriptParameterDef {
  */
 export function buildSafeScriptEnvParams(
   parametersSchemaJson?: string | null,
-  providedValues?: Record<string, unknown> | null
+  providedValues?: Record<string, unknown> | null,
+  opts?: { allowEncryptedStorage?: boolean }
 ): Record<string, string> {
   const env: Record<string, string> = {};
   const input = providedValues && typeof providedValues === 'object' ? providedValues : {};
@@ -335,7 +467,12 @@ export function buildSafeScriptEnvParams(
       env[`VITRINE_PARAM_${cleanKey}`] = s;
     } else if (def.type === 'secret') {
       const strVal = String(rawVal);
-      env[`VITRINE_PARAM_${cleanKey}`] = strVal.startsWith('enc:') ? decryptVaultSecret(strVal) : strVal;
+      // Never decrypt arbitrary caller-supplied `enc:` blobs (prevents decryption oracle);
+      // only decrypt DB-stored scheduled automation parameters when explicitly opted in.
+      env[`VITRINE_PARAM_${cleanKey}`] =
+        opts?.allowEncryptedStorage === true && strVal.startsWith('enc:')
+          ? decryptVaultSecret(strVal)
+          : strVal.slice(0, 4096);
     } else {
       env[`VITRINE_PARAM_${cleanKey}`] = String(rawVal).slice(0, 4096);
     }
@@ -375,10 +512,10 @@ export function resolveVitrineScriptEnvTokens(
       continue;
     }
     let resolved = val
-      .replace(/\$vitrine\.device\.hostname\b/gi, String(deviceContext.hostname || ''))
-      .replace(/\$vitrine\.device\.id\b/gi, String(deviceContext.id || ''))
-      .replace(/\$vitrine\.device\.client_id\b/gi, String(deviceContext.tenant_id || ''))
-      .replace(/\$vitrine\.device\.tenant_id\b/gi, String(deviceContext.tenant_id || ''));
+      .replace(/\$vitrine\.device\.hostname\b/gi, () => String(deviceContext.hostname || ''))
+      .replace(/\$vitrine\.device\.id\b/gi, () => String(deviceContext.id || ''))
+      .replace(/\$vitrine\.device\.client_id\b/gi, () => String(deviceContext.tenant_id || ''))
+      .replace(/\$vitrine\.device\.tenant_id\b/gi, () => String(deviceContext.tenant_id || ''));
     if (deviceContext.customFields) {
       resolved = resolved.replace(/\$vitrine\.custom\.([a-zA-Z0-9_-]+)/gi, (_m, key) => {
         const cfKey = String(key || '').toLowerCase();
@@ -396,22 +533,47 @@ export function resolveVitrineScriptEnvTokens(
 function matchesCronField(fieldExpr: string, value: number, min: number, max: number): boolean {
   const expr = fieldExpr.trim();
   if (expr === '*') return true;
+  const maxAllowed = max === 6 ? 7 : max;
 
   for (const part of expr.split(',')) {
     const trimmed = part.trim();
     if (!trimmed) continue;
-    if (trimmed.startsWith('*/')) {
-      const step = parseInt(trimmed.slice(2), 10);
-      if (step > 0 && (value - min) % step === 0) return true;
-    } else if (trimmed.includes('-')) {
+    if (trimmed.includes('/')) {
       const [rangePart, stepPart] = trimmed.split('/');
-      const [startStr, endStr] = rangePart.split('-');
+      const step = parseInt(stepPart, 10);
+      if (!Number.isInteger(step) || step <= 0) continue;
+      let start = min;
+      let end = max;
+      if (rangePart === '*') {
+        start = min;
+        end = max;
+      } else if (rangePart.includes('-')) {
+        const [startStr, endStr] = rangePart.split('-');
+        start = parseInt(startStr, 10);
+        end = parseInt(endStr, 10);
+      } else {
+        start = parseInt(rangePart, 10);
+        end = max;
+      }
+      if (!Number.isInteger(start) || !Number.isInteger(end)) continue;
+      const clampedStart = Math.max(min, start);
+      const clampedEnd = Math.min(maxAllowed, end);
+      for (let v = clampedStart; v <= clampedEnd; v += step) {
+        if (v === value || (max === 6 && v === 7 && value === 0)) return true;
+      }
+    } else if (trimmed.includes('-')) {
+      const [startStr, endStr] = trimmed.split('-');
       const start = parseInt(startStr, 10);
       const end = parseInt(endStr, 10);
-      const step = stepPart ? parseInt(stepPart, 10) : 1;
-      if (value >= start && value <= end && (value - start) % Math.max(1, step) === 0) return true;
+      if (!Number.isInteger(start) || !Number.isInteger(end)) continue;
+      const clampedStart = Math.max(min, start);
+      const clampedEnd = Math.min(maxAllowed, end);
+      for (let v = clampedStart; v <= clampedEnd; v++) {
+        if (v === value || (max === 6 && v === 7 && value === 0)) return true;
+      }
     } else {
       const exact = parseInt(trimmed, 10);
+      if (!Number.isInteger(exact)) continue;
       if (exact === value || (max === 6 && exact === 7 && value === 0)) return true;
     }
   }
@@ -424,25 +586,77 @@ export function matchesCronExpression(cronExpr: string, date = new Date()): bool
     .split(/\s+/);
   if (fields.length !== 5) return false;
   const [minF, hourF, domF, monF, dowF] = fields;
-  return (
-    matchesCronField(minF, date.getMinutes(), 0, 59) &&
-    matchesCronField(hourF, date.getHours(), 0, 23) &&
-    matchesCronField(domF, date.getDate(), 1, 31) &&
-    matchesCronField(monF, date.getMonth() + 1, 1, 12) &&
-    matchesCronField(dowF, date.getDay(), 0, 6)
-  );
+  const minMatch = matchesCronField(minF, date.getMinutes(), 0, 59);
+  const hourMatch = matchesCronField(hourF, date.getHours(), 0, 23);
+  const monMatch = matchesCronField(monF, date.getMonth() + 1, 1, 12);
+  if (!minMatch || !hourMatch || !monMatch) return false;
+  const domWildcard = domF.trim() === '*';
+  const dowWildcard = dowF.trim() === '*';
+  const domMatch = matchesCronField(domF, date.getDate(), 1, 31);
+  const dowMatch = matchesCronField(dowF, date.getDay(), 0, 6);
+  return domWildcard || dowWildcard ? domMatch && dowMatch : domMatch || dowMatch;
 }
 
 export function computeNextCronRunIso(cronExpr: string, fromDate = new Date()): string {
+  const fields = String(cronExpr || '')
+    .trim()
+    .split(/\s+/);
+  if (fields.length !== 5) {
+    return new Date(fromDate.getTime() + 3600_000).toISOString();
+  }
+  const [minF, hourF, domF, monF, dowF] = fields;
+  const domWildcard = domF.trim() === '*';
+  const dowWildcard = dowF.trim() === '*';
+
   const probe = new Date(fromDate.getTime());
   probe.setSeconds(0, 0);
-  for (let i = 1; i <= 60 * 24 * 32; i++) {
-    const candidate = new Date(probe.getTime() + i * 60_000);
-    if (matchesCronExpression(cronExpr, candidate)) {
-      return candidate.toISOString();
+  probe.setMinutes(probe.getMinutes() + 1);
+
+  for (let dayOffset = 0; dayOffset <= 1465; dayOffset++) {
+    const dayDate = new Date(probe.getFullYear(), probe.getMonth(), probe.getDate() + dayOffset, 0, 0, 0, 0);
+    if (!matchesCronField(monF, dayDate.getMonth() + 1, 1, 12)) continue;
+    const domMatch = matchesCronField(domF, dayDate.getDate(), 1, 31);
+    const dowMatch = matchesCronField(dowF, dayDate.getDay(), 0, 6);
+    const dayMatch = domWildcard || dowWildcard ? domMatch && dowMatch : domMatch || dowMatch;
+    if (!dayMatch) continue;
+
+    const startHour = dayOffset === 0 ? probe.getHours() : 0;
+    for (let h = startHour; h <= 23; h++) {
+      if (!matchesCronField(hourF, h, 0, 23)) continue;
+      const startMin = dayOffset === 0 && h === probe.getHours() ? probe.getMinutes() : 0;
+      for (let m = startMin; m <= 59; m++) {
+        if (!matchesCronField(minF, m, 0, 59)) continue;
+        const cand = new Date(dayDate.getFullYear(), dayDate.getMonth(), dayDate.getDate(), h, m, 0, 0);
+        if (cand.getHours() === h && cand.getMinutes() === m) {
+          return cand.toISOString();
+        }
+      }
     }
   }
   return new Date(fromDate.getTime() + 3600_000).toISOString();
+}
+
+function redactSecretParamsForExecutionLog(
+  parametersSchemaJson?: string | null,
+  providedValues?: Record<string, unknown> | null
+): Record<string, unknown> {
+  const input = providedValues && typeof providedValues === 'object' ? { ...providedValues } : {};
+  let schema: ScriptParameterDef[] = [];
+  if (parametersSchemaJson) {
+    try {
+      const parsed = JSON.parse(parametersSchemaJson);
+      if (Array.isArray(parsed)) schema = parsed;
+    } catch {}
+  }
+  const secretNames = new Set(
+    schema.filter((d) => d?.type === 'secret' && d?.name).map((d) => String(d.name).toLowerCase())
+  );
+  for (const key of Object.keys(input)) {
+    if (secretNames.has(key.toLowerCase())) {
+      input[key] = MASKED_SECRET;
+    }
+  }
+  return input;
 }
 
 export async function executeScheduledAutomationNow(
@@ -461,42 +675,68 @@ export async function executeScheduledAutomationNow(
   const script = db.prepare('SELECT * FROM scripts WHERE id = ?').get(auto.script_id) as any;
   if (!script) throw new Error('Linked script no longer exists.');
 
+  const targetType = String(auto.target_type || '').trim();
+  const targetId = auto.target_id ? String(auto.target_id).trim() : '';
+
   let targetDevices: any[] = [];
-  if (auto.target_type === 'tenant' && auto.target_id) {
+  if (targetType === 'all') {
+    targetDevices = evaluateSmartGroupDevices(null, auto.tenant_id || null);
+  } else if (targetType === 'tenant') {
+    if (!targetId) throw new Error("Scheduled automation target_type='tenant' requires a target_id.");
     targetDevices = db
       .prepare("SELECT * FROM devices WHERE tenant_id = ? AND COALESCE(lifecycle_state, 'active') = 'active'")
-      .all(auto.target_id) as any[];
-  } else if (auto.target_type === 'site' && auto.target_id) {
+      .all(targetId) as any[];
+  } else if (targetType === 'site') {
+    if (!targetId) throw new Error("Scheduled automation target_type='site' requires a target_id.");
     targetDevices = db
       .prepare("SELECT * FROM devices WHERE site_id = ? AND COALESCE(lifecycle_state, 'active') = 'active'")
-      .all(auto.target_id) as any[];
-  } else if (auto.target_type === 'device' && auto.target_id) {
+      .all(targetId) as any[];
+  } else if (targetType === 'device') {
+    if (!targetId) throw new Error("Scheduled automation target_type='device' requires a target_id.");
     targetDevices = db
       .prepare("SELECT * FROM devices WHERE id = ? AND COALESCE(lifecycle_state, 'active') = 'active'")
-      .all(auto.target_id) as any[];
-  } else if (auto.target_type === 'smart_group' && auto.target_id) {
-    const sg = db.prepare('SELECT * FROM smart_groups WHERE id = ?').get(auto.target_id) as any;
-    if (sg) {
-      targetDevices = evaluateSmartGroupDevices(sg.criteria_json, auto.tenant_id || sg.tenant_id || null);
+      .all(targetId) as any[];
+  } else if (targetType === 'smart_group') {
+    if (!targetId) throw new Error("Scheduled automation target_type='smart_group' requires a target_id.");
+    const sg = db.prepare('SELECT * FROM smart_groups WHERE id = ?').get(targetId) as any;
+    if (!sg) throw new Error(`Target smart group '${targetId}' was not found.`);
+    const effectiveTenantScope =
+      !auto.tenant_id || auto.tenant_id === 'all'
+        ? sg.tenant_id && sg.tenant_id !== 'all'
+          ? sg.tenant_id
+          : null
+        : auto.tenant_id;
+    if (
+      auto.tenant_id &&
+      auto.tenant_id !== 'all' &&
+      sg.tenant_id &&
+      sg.tenant_id !== 'all' &&
+      auto.tenant_id !== sg.tenant_id
+    ) {
+      targetDevices = [];
+    } else {
+      targetDevices = evaluateSmartGroupDevices(sg.criteria_json, effectiveTenantScope);
     }
-  } else if (auto.target_type === 'device_list' && auto.target_id) {
+  } else if (targetType === 'device_list') {
+    if (!targetId) throw new Error("Scheduled automation target_type='device_list' requires a target_id.");
     let ids: string[] = [];
     try {
-      ids = JSON.parse(auto.target_id);
+      ids = JSON.parse(targetId);
     } catch {
-      ids = String(auto.target_id)
+      ids = targetId
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
     }
-    if (ids.length > 0) {
-      const ph = ids.map(() => '?').join(',');
-      targetDevices = db
-        .prepare(`SELECT * FROM devices WHERE id IN (${ph}) AND COALESCE(lifecycle_state, 'active') = 'active'`)
-        .all(...ids) as any[];
+    if (ids.length === 0) {
+      throw new Error("Scheduled automation target_type='device_list' resolved to an empty list.");
     }
+    const ph = ids.map(() => '?').join(',');
+    targetDevices = db
+      .prepare(`SELECT * FROM devices WHERE id IN (${ph}) AND COALESCE(lifecycle_state, 'active') = 'active'`)
+      .all(...ids) as any[];
   } else {
-    targetDevices = evaluateSmartGroupDevices(null, auto.tenant_id || null);
+    throw new Error(`Invalid or unsupported scheduled automation target_type '${targetType || 'empty'}'.`);
   }
 
   if (auto.tenant_id && auto.tenant_id !== 'all') {
@@ -508,7 +748,42 @@ export async function executeScheduledAutomationNow(
     const rawParams = auto.params_json && auto.params_json !== '{}' ? auto.params_json : auto.parameters_json;
     parsedParams = rawParams ? JSON.parse(rawParams) : {};
   } catch {}
-  const envParams = buildSafeScriptEnvParams(script.parameters_schema_json, parsedParams);
+  const envParams = buildSafeScriptEnvParams(script.parameters_schema_json, parsedParams, {
+    allowEncryptedStorage: true
+  });
+  const redactedParamsJson = JSON.stringify(redactSecretParamsForExecutionLog(script.parameters_schema_json, parsedParams));
+
+  // Preload non-secret device custom fields scoped to target devices for $vitrine.custom.<key> token resolution
+  const deviceCfMaps = new Map<string, Record<string, string>>();
+  if (targetDevices.length > 0) {
+    try {
+      const targetIds = Array.from(new Set(targetDevices.map((d) => String(d.id || '')).filter(Boolean)));
+      for (let i = 0; i < targetIds.length; i += 400) {
+        const chunk = targetIds.slice(i, i + 400);
+        const ph = chunk.map(() => '?').join(',');
+        const cfRows = db
+          .prepare(`
+            SELECT v.entity_id, d.key, v.value
+            FROM custom_field_values v
+            JOIN custom_field_definitions d ON d.id = v.field_id
+            JOIN devices dev ON dev.id = v.entity_id
+            WHERE v.entity_id IN (${ph})
+              AND COALESCE(d.field_type, 'text') != 'secret'
+              AND d.scope = 'device'
+              AND (d.tenant_id IS NULL OR d.tenant_id = dev.tenant_id)
+          `)
+          .all(...chunk) as Array<{ entity_id: string; key: string; value?: string | null }>;
+        for (const r of cfRows) {
+          let m = deviceCfMaps.get(r.entity_id);
+          if (!m) {
+            m = {};
+            deviceCfMaps.set(r.entity_id, m);
+          }
+          m[r.key] = String(r.value ?? '');
+        }
+      }
+    } catch {}
+  }
 
   let succeededCount = 0;
   let failedCount = 0;
@@ -522,7 +797,13 @@ export async function executeScheduledAutomationNow(
           ? 'batch'
           : 'bash';
 
-  for (const dev of targetDevices) {
+  const insertExecStmt = db.prepare(`
+    INSERT INTO script_executions (
+      id, script_id, script_name, device_id, hostname, triggered_by, run_as, params_json, status, exit_code, output, stdout, stderr, duration_ms
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const runOnDevice = async (dev: any) => {
     const startMs = Date.now();
     const execId = `exec-${crypto.randomUUID()}`;
     const isWin = String(dev.os_type || '').toLowerCase() === 'windows';
@@ -532,11 +813,7 @@ export async function executeScheduledAutomationNow(
       const wrapped = await codeSigningService.wrapPowerShellExecutionIfSigningEnabled(codeToRun);
       if (wrapped.error && !wrapped.command) {
         failedCount++;
-        db.prepare(`
-          INSERT INTO script_executions (
-            id, script_id, script_name, device_id, hostname, triggered_by, run_as, params_json, status, exit_code, output, stdout, stderr, duration_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Failed', 1, ?, '', ?, ?)
-        `).run(
+        insertExecStmt.run(
           execId,
           script.id,
           script.name,
@@ -544,21 +821,31 @@ export async function executeScheduledAutomationNow(
           dev.hostname,
           actorUsername,
           auto.run_as || 'system',
-          JSON.stringify(parsedParams),
+          redactedParamsJson,
+          'Failed',
+          1,
           wrapped.error,
+          '',
           wrapped.error,
           Math.max(1, Date.now() - startMs)
         );
-        continue;
+        return;
       }
       codeToRun = wrapped.command;
     }
+
+    const resolvedEnv = resolveVitrineScriptEnvTokens(envParams, {
+      id: dev.id,
+      hostname: dev.hostname,
+      tenant_id: dev.tenant_id,
+      customFields: deviceCfMaps.get(dev.id)
+    });
 
     const res = await meshBridge.executeCommandOnNode(dev.id, codeToRun, {
       runAs: auto.run_as === 'user' ? 'user' : 'system',
       shell: scriptLang,
       timeoutMs: Math.max(5000, Number(script.timeout_sec || 120) * 1000),
-      env: envParams
+      env: resolvedEnv
     });
     const durationMs = Math.max(1, Date.now() - startMs);
     const queued = Boolean(!res.live && (res.queued || res.output.startsWith('[Vitrine Companion Queue]')));
@@ -573,11 +860,7 @@ export async function executeScheduledAutomationNow(
     }
     const execStatus = res.live ? (res.exitCode === 0 ? 'Completed' : 'Failed') : queued ? 'Queued' : 'Failed';
 
-    db.prepare(`
-      INSERT INTO script_executions (
-        id, script_id, script_name, device_id, hostname, triggered_by, run_as, params_json, status, exit_code, output, stdout, stderr, duration_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    insertExecStmt.run(
       execId,
       script.id,
       script.name,
@@ -585,7 +868,7 @@ export async function executeScheduledAutomationNow(
       dev.hostname,
       actorUsername,
       auto.run_as || 'system',
-      JSON.stringify(parsedParams),
+      redactedParamsJson,
       execStatus,
       res.live ? res.exitCode : -1,
       res.output || '',
@@ -593,6 +876,12 @@ export async function executeScheduledAutomationNow(
       ok ? '' : res.output,
       durationMs
     );
+  };
+
+  const CONCURRENCY = 10;
+  for (let i = 0; i < targetDevices.length; i += CONCURRENCY) {
+    const batch = targetDevices.slice(i, i + CONCURRENCY);
+    await Promise.all(batch.map((dev) => runOnDevice(dev)));
   }
 
   const overallStatus =

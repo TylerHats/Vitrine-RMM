@@ -79,6 +79,7 @@ export interface Device {
   offboard_laps_action_taken?: 'remove_account' | 'disable_account' | 'keep_account_rotate_final' | 'keep_account_as_is' | null;
   resurrected_at?: string | null;
   resurrect_count?: number;
+  device_scope?: string;
   itflow?: DeviceItflowStatus;
 }
 
@@ -105,6 +106,7 @@ export interface Tenant {
   archived_at?: string | null;
   offboard_reason?: string | null;
   offline_auto_archive_days?: number;
+  is_system_sandbox?: number | boolean;
   sites?: Site[];
 }
 
@@ -140,16 +142,19 @@ export interface ConditionAlertRule {
   directEmailUserIds?: string[];
 }
 
+export type TrayMenuItemType =
+  | 'message_support'
+  | 'open_url'
+  | 'endpoint_status'
+  | 'copy_hostname_ip'
+  | 'custom_info'
+  | 'separator';
+
 export interface TrayMenuItem {
   id: string;
   label: string;
-  action:
-    | 'open_url'
-    | 'open_support_ticket'
-    | 'show_device_info'
-    | 'request_remote_help'
-    | 'copy_hostname'
-    | 'custom_message';
+  type: TrayMenuItemType;
+  action?: string;
   target?: string;
   enabled?: boolean;
 }
@@ -236,6 +241,49 @@ export interface Policy {
   banner_config?: BannerConfig | null;
   banner_config_json?: string | null;
   companion_auto_deploy?: number | boolean | null;
+}
+
+export interface EffectivePolicy {
+  inheritanceChain: Array<{ tier: string; name: string }>;
+  telemetryIntervalSec: number;
+  requireRemoteConsent: boolean;
+  consentTimeoutSec: number;
+  consentTimeoutAction?: 'allow' | 'deny';
+  consentSkipWhenLocked?: boolean;
+  consentSkipRoles?: string[];
+  autoLockOnDisconnect: boolean;
+  bitlockerEnforcement?: boolean;
+  patchSchedule: string;
+  patchRebootEnforcement?: string;
+  maxSnoozeHours?: number;
+  forceRebootAfterSnooze?: boolean;
+  finalCountdownSec?: number;
+  lapsAccountName?: string;
+  lapsAutoCreateAccount?: boolean;
+  lapsPasswordMode?: 'random' | 'passphrase' | 'static';
+  lapsRotationDays?: number;
+  lapsCleanupOldAccountOnRename?: 'disable' | 'delete' | 'keep';
+  lapsDisableBuiltinSid500Admin?: boolean;
+  lapsOffboardExplicitDeviceAction?: string;
+  lapsOffboardClientArchivedAction?: string;
+  lapsOffboardClientDeletedAction?: string;
+  offboardOfflineAutoArchiveDays?: number;
+  patchRing?: 'canary' | 'pilot' | 'production';
+  patchDelayDays?: number;
+  managedDefenderEnabled?: boolean;
+  backupPolicyId?: string | null;
+  alertRules?: ConditionAlertRule[];
+  trayBrandName?: string;
+  trayIconUrl?: string;
+  trayThemeMode?: 'system' | 'dark' | 'light';
+  trayEnabled?: boolean;
+  trayTooltip?: string;
+  traySupportUrl?: string;
+  traySupportPhone?: string;
+  traySupportEmail?: string;
+  trayMenuItems?: TrayMenuItem[];
+  companionAutoDeploy?: boolean;
+  [key: string]: unknown;
 }
 
 export interface Patch {
@@ -495,6 +543,7 @@ export interface Settings {
   quicksupport_enabled?: number | boolean;
   quicksupport_custom_domain?: string;
   quicksupport_url_path?: string;
+  quicksupport_require_tech_code?: number | boolean;
   tls_mode?: 'reverse_proxy' | 'letsencrypt' | 'self_signed';
   reverse_proxy_type?: 'nginx' | 'npm' | 'caddy' | 'traefik' | 'cloudflare';
   letsencrypt_email?: string;
@@ -504,6 +553,7 @@ export interface Settings {
   db_schema_version?: number;
   update_auto_backup?: number | boolean;
   update_auto_rollback?: number | boolean;
+  update_auto_push_agents?: number | boolean;
   update_notify_webui?: number | boolean;
   update_notify_email?: number | boolean;
   update_create_psa_ticket?: number | boolean;
@@ -531,6 +581,8 @@ export interface Settings {
   itflow_last_asset_sync_summary?: string | null;
   itflow_config_json?: string;
 }
+
+export type SystemSettings = Settings;
 
 export interface AppNotification {
   id: string;
@@ -759,7 +811,17 @@ export interface NetworkAppliance {
   redfish_url?: string;
   redfish_username?: string;
   has_redfish_password?: boolean;
-  redfish_metrics?: Record<string, any>;
+  redfish_metrics?: {
+    model?: string;
+    powerState?: string;
+    inspectedAt?: string;
+    biosVersion?: string;
+    cpuCount?: number | string;
+    memoryGib?: number | string;
+    serialNumber?: string;
+    virtualMedia?: { image?: string; inserted?: boolean };
+    [key: string]: unknown;
+  };
 }
 
 export interface TopologyLink {
@@ -904,10 +966,15 @@ export interface RemoteSessionDescriptor {
   meshRelayError?: string | null;
   serverUrl?: string | null;
   recordingEnabled?: boolean;
+  recordingPaused?: boolean;
+  recordingId?: string | null;
   visualIndicator?: boolean;
+  stealthForTechs?: boolean;
   consentRequired?: boolean;
   timeoutSec?: number;
   timeoutAction?: 'allow' | 'deny' | string;
+  displays?: Array<{ index: number; name?: string; width?: number; height?: number; primary?: boolean }>;
+  activeMonitorIndex?: number;
   userInterference: string;
 }
 
@@ -993,8 +1060,18 @@ export interface QuickSupportSession {
   client_name: string;
   tenant_id?: string;
   mesh_server_id?: string;
-  status: 'waiting' | 'connected' | 'elevated' | 'installed_permanent' | 'expired';
-  privilege_level: 'standard_user' | 'elevated_admin' | 'system_service';
+  status:
+    | 'waiting'
+    | 'pending'
+    | 'connected'
+    | 'active'
+    | 'elevated'
+    | 'promoted_permanent'
+    | 'installed_permanent'
+    | 'ended'
+    | 'expired'
+    | 'closed';
+  privilege_level: 'standard_user' | 'elevated_admin' | 'system_service' | 'uac_pending' | 'elevation_pending' | 'pending_offline';
   platform: 'windows' | 'linux' | 'macos';
   hostname?: string;
   username?: string;
@@ -1060,11 +1137,71 @@ export interface BreakGlassRecoveryEntry {
   offboardedAt: string | null;
 }
 
+export interface AgentUpdatePolicy {
+  id: string;
+  scope_tier: 'global' | 'client' | 'site' | 'device';
+  target_id: string | null;
+  target_name?: string | null;
+  mode: 'auto_immediate' | 'scheduled_window' | 'manual_only' | 'pinned';
+  update_tray: boolean;
+  auto_rollback: boolean;
+  allow_newer_agents: boolean;
+  pinned_version: string | null;
+  window_days: string[];
+  window_start_utc: string;
+  window_end_utc: string;
+  updated_at?: string;
+}
+
+export interface AgentFleetUpdateItem {
+  id: string;
+  hostname: string;
+  tenant_id: string | null;
+  tenant_name: string;
+  site_id: string | null;
+  site_name: string | null;
+  os_type: string;
+  status: string;
+  ws_connected: boolean;
+  companion_installed: boolean;
+  agent_version: string | null;
+  tray_version: string | null;
+  protocol_version: number;
+  agent_binary_variant: string | null;
+  compatibility: 'up_to_date' | 'update_available' | 'forward_compat' | 'legacy_compat' | 'unsupported' | 'unknown';
+  compatible: boolean;
+  update_eligible: boolean;
+  artifact_available: boolean;
+  effective_policy: AgentUpdatePolicy;
+  last_ota_status: string | null;
+  last_ota_at: string | null;
+  last_ota_error: string | null;
+  last_seen: string | null;
+}
+
 export interface UpdaterStatus {
   channel: 'stable' | 'alpha';
   deploymentMode?: 'docker' | 'bare_metal';
   upstreamSource?: string;
   dockerPullInstructions?: string | null;
+  dockerImageRef?: string;
+  stableMatchesAlpha?: boolean;
+  canRollback?: boolean;
+  lastCompletedUpdate?: {
+    id: string;
+    from_version: string;
+    to_version: string;
+    from_commit: string;
+    to_commit: string;
+    backup_id?: string | null;
+    executed_at: string;
+  } | null;
+  serverCompatibility?: {
+    serverVersion: string;
+    protocolVersion: number;
+    supportedProtocolVersions: number[];
+    minSupportedAgentVersion: string;
+  };
   installedVersion: string;
   installedCommit: string;
   installedSchemaVersion: number;
@@ -1075,6 +1212,7 @@ export interface UpdaterStatus {
     version: string;
     tag: string;
     commitSha: string;
+    dockerTag?: string;
     publishedAt: string;
     schemaVersion: number;
     title: string;
@@ -1091,6 +1229,7 @@ export interface UpdaterStatus {
     version: string;
     tag: string;
     commitSha: string;
+    dockerTag?: string;
     publishedAt: string;
     schemaVersion: number;
     title: string;
@@ -1115,6 +1254,7 @@ export interface UpdaterStatus {
   preferences: {
     autoBackup: boolean;
     autoRollback: boolean;
+    autoPushAgents?: boolean;
     notifyWebUi: boolean;
     notifyEmail: boolean;
     createPsaTicket: boolean;
@@ -1179,6 +1319,7 @@ export interface PublicPortalConfig {
   quicksupport_brand_name?: string;
   quicksupport_icon_url?: string;
   quicksupport_theme_mode?: 'system' | 'dark' | 'light';
+  quicksupport_require_tech_code?: boolean;
   code_signing_enabled: boolean;
   enabled_modules?: Record<string, boolean>;
 }

@@ -68,11 +68,11 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
   const [activeRemote, setActiveRemote] = useState<{
     open: boolean;
     device: Device | null;
-    isGhost: boolean;
+    mode: 'interactive' | 'view_only' | 'ghost';
   }>({
     open: false,
     device: null,
-    isGhost: false
+    mode: 'interactive'
   });
 
   const loadScopedPortalPayload = useCallback(async () => {
@@ -102,7 +102,10 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
     }
 
     if (res.grant.permissions?.can_view_custom_fields) {
-      const cfMap: Record<string, any[]> = {};
+      const cfMap: Record<
+        string,
+        Array<{ field_id: string; key: string; label: string; category: string; value: string }>
+      > = {};
       for (const dev of loadedDevices) {
         try {
           cfMap[dev.id] = await fetchGuestPortalCustomFields(grantId, dev.id);
@@ -143,12 +146,14 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
     initialize();
   }, [grantId, loadScopedPortalPayload]);
 
+  const countdownTargetIso = grant?.expires_at || meta?.expires_at || '';
+  const hasActiveGrant = Boolean(grant);
+
   useEffect(() => {
-    const expIso = grant?.expires_at || meta?.expires_at;
-    if (!expIso) return;
+    if (!countdownTargetIso) return;
 
     const updateTimer = () => {
-      const diff = new Date(expIso).getTime() - Date.now();
+      const diff = new Date(countdownTargetIso).getTime() - Date.now();
       if (diff <= 0) {
         setTimeRemaining('00:00:00 (Expired)');
         setIsExpired(true);
@@ -167,22 +172,22 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
     updateTimer();
     const interval = setInterval(updateTimer, 1000);
     return () => clearInterval(interval);
-  }, [grant, meta]);
+  }, [countdownTargetIso]);
 
   useEffect(() => {
-    if (!grant || authRequired || isExpired || error) return;
+    if (!hasActiveGrant || authRequired || isExpired || error) return;
     const pollInterval = setInterval(async () => {
       try {
         const res = await fetchGuestPortal(grantId);
         if (res.authRequired) {
-          setActiveRemote({ open: false, device: null, isGhost: false });
+          setActiveRemote({ open: false, device: null, mode: 'interactive' });
           setGrant(null);
           setDevices([]);
           setAuthRequired(true);
           return;
         }
         if (!res.success || !res.grant) {
-          setActiveRemote({ open: false, device: null, isGhost: false });
+          setActiveRemote({ open: false, device: null, mode: 'interactive' });
           setIsExpired(true);
           setError(res.error || 'This temporary vendor access grant has expired or been revoked.');
           return;
@@ -195,7 +200,7 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
     }, 20000);
 
     return () => clearInterval(pollInterval);
-  }, [grant, authRequired, isExpired, error, grantId]);
+  }, [hasActiveGrant, authRequired, isExpired, error, grantId]);
 
   const handleVerifyVendorCreds = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -209,8 +214,8 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
       } else {
         setCredError(res.error || 'Invalid temporary vendor credentials.');
       }
-    } catch (err: any) {
-      setCredError(err?.message || 'Authentication failed.');
+    } catch (err: unknown) {
+      setCredError(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
       setAuthSubmitting(false);
     }
@@ -281,7 +286,7 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
               alignItems: 'center',
               justifyContent: 'center',
               margin: '0 auto 1.5rem',
-              color: '#ef4444'
+              color: 'var(--accent-danger)'
             }}
           >
             <Lock size={28} />
@@ -438,7 +443,7 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', background: 'rgba(245, 158, 11, 0.1)', border: '1px solid rgba(245, 158, 11, 0.3)', padding: '0.65rem 1.25rem', borderRadius: '12px' }}>
-              <Clock size={20} color="#f59e0b" />
+              <Clock size={20} color="var(--accent-warning)" />
               <div>
                 <div style={{ fontSize: '0.7rem', color: 'var(--accent-warning)', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700 }}>
                   Time Remaining
@@ -558,13 +563,35 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
 
                     <div style={{ display: 'flex', gap: '0.5rem', marginTop: 'auto', paddingTop: '0.5rem', flexWrap: 'wrap' }}>
                       {perms.can_remote_screen && (
-                        <button className="btn-glass btn-primary" style={{ flex: 1, padding: '0.6rem', fontSize: '0.82rem', justifyContent: 'center' }} disabled={!isOnline} onClick={() => setActiveRemote({ open: true, device, isGhost: false })}>
-                          <Monitor size={15} />
-                          <span>Remote Control</span>
-                        </button>
+                        <>
+                          <button
+                            className="btn-glass btn-primary"
+                            style={{ flex: 1, padding: '0.6rem', fontSize: '0.82rem', justifyContent: 'center' }}
+                            disabled={!isOnline}
+                            onClick={() => setActiveRemote({ open: true, device, mode: 'interactive' })}
+                          >
+                            <Monitor size={15} />
+                            <span>Remote Control</span>
+                          </button>
+                          <button
+                            className="btn-glass"
+                            style={{ flex: 1, padding: '0.6rem', fontSize: '0.82rem', justifyContent: 'center' }}
+                            disabled={!isOnline}
+                            onClick={() => setActiveRemote({ open: true, device, mode: 'view_only' })}
+                            title="Observe screen in read-only mode without sending keyboard or mouse input"
+                          >
+                            <Monitor size={15} />
+                            <span>View Only</span>
+                          </button>
+                        </>
                       )}
                       {perms.can_ghost_session && (
-                        <button className="btn-glass" style={{ flex: 1, padding: '0.6rem', fontSize: '0.82rem', justifyContent: 'center', borderColor: 'rgba(168, 85, 247, 0.4)', color: 'var(--secondary)' }} disabled={!isOnline} onClick={() => setActiveRemote({ open: true, device, isGhost: true })}>
+                        <button
+                          className="btn-glass"
+                          style={{ flex: 1, padding: '0.6rem', fontSize: '0.82rem', justifyContent: 'center', borderColor: 'rgba(168, 85, 247, 0.4)', color: 'var(--secondary)' }}
+                          disabled={!isOnline}
+                          onClick={() => setActiveRemote({ open: true, device, mode: 'ghost' })}
+                        >
                           <Activity size={15} />
                           <span>Ghost Session</span>
                         </button>
@@ -587,13 +614,14 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
       {activeRemote.open && activeRemote.device && (
         <RemoteScreenModal
           device={activeRemote.device}
-          isGhostSession={activeRemote.isGhost}
+          isGhostSession={activeRemote.mode === 'ghost'}
+          isViewOnly={activeRemote.mode === 'view_only'}
           guestGrantId={grantId}
           guestPermissions={{
             canRemoteScreen: Boolean(perms.can_remote_screen),
             canGhostSession: Boolean(perms.can_ghost_session)
           }}
-          onClose={() => setActiveRemote({ open: false, device: null, isGhost: false })}
+          onClose={() => setActiveRemote({ open: false, device: null, mode: 'interactive' })}
         />
       )}
     </div>

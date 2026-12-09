@@ -17,12 +17,14 @@ interface PendingPkceState {
   nonce: string;
   codeVerifier: string;
   redirectUri: string;
+  ip: string;
   createdAtMs: number;
 }
 
 const PKCE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const JWKS_CACHE_TTL_MS = 15 * 60 * 1000;
 const MAX_PENDING_OIDC_STATES = 1000;
+const MAX_PENDING_OIDC_PER_IP = 25;
 const MAX_JWKS_CACHE_ENTRIES = 50;
 const pendingStates = new Map<string, PendingPkceState>();
 const jwksCache = new Map<string, { keys: any[]; fetchedAtMs: number }>();
@@ -33,11 +35,6 @@ function prunePendingStates(): void {
     if (v.createdAtMs < cutoff) {
       pendingStates.delete(k);
     }
-  }
-  while (pendingStates.size >= MAX_PENDING_OIDC_STATES) {
-    const oldest = pendingStates.keys().next().value;
-    if (oldest === undefined) break;
-    pendingStates.delete(oldest);
   }
 }
 
@@ -77,6 +74,12 @@ export function resolveRequestOrigin(req: FastifyRequest): string {
     if (/^[a-zA-Z0-9.:[\]-]+$/.test(cleanHost)) {
       return `https://${cleanHost}`;
     }
+  }
+
+  const publicEnv = (process.env.VITRINE_PUBLIC_URL || '').trim();
+  if (publicEnv && /^https?:\/\//i.test(publicEnv)) {
+    const parsed = new URL(publicEnv);
+    return `${parsed.protocol}//${parsed.host}`;
   }
 
   const trustProxy = process.env.VITRINE_TRUST_PROXY === 'true';
@@ -378,6 +381,20 @@ export async function testOidcDiscoveryConfig(override?: {
 
 export async function createOidcAuthorizationRedirect(req: FastifyRequest): Promise<string> {
   prunePendingStates();
+  const clientIp = String(req.ip || 'unknown');
+  let ipActive = 0;
+  for (const st of pendingStates.values()) {
+    if (st.ip === clientIp) ipActive++;
+  }
+  if (ipActive >= MAX_PENDING_OIDC_PER_IP) {
+    throw new Error('Too many pending SSO login requests. Please wait a moment and try again.');
+  }
+  while (pendingStates.size >= MAX_PENDING_OIDC_STATES) {
+    const oldestKey = pendingStates.keys().next().value;
+    if (oldestKey === undefined) break;
+    pendingStates.delete(oldestKey);
+  }
+
   const cfg = getStoredOidcSettings();
   if (!cfg.enabled) {
     throw new Error('Enterprise SSO (OIDC) is not configured.');
@@ -395,6 +412,7 @@ export async function createOidcAuthorizationRedirect(req: FastifyRequest): Prom
     nonce,
     codeVerifier,
     redirectUri,
+    ip: clientIp,
     createdAtMs: Date.now()
   });
 
@@ -474,7 +492,7 @@ export async function completeOidcCallback(params: {
   }
 
   // Cryptographically verify id_token signature & mandatory OIDC claims
-  let claims = await verifyOidcIdToken({
+  const idClaims = await verifyOidcIdToken({
     idToken: tokenData.id_token,
     jwksUri: meta.jwks_uri,
     expectedIssuer: meta.issuer,
@@ -482,6 +500,7 @@ export async function completeOidcCallback(params: {
     expectedNonce: pending.nonce
   });
 
+  let userinfoClaims: Record<string, any> | null = null;
   if (tokenData.access_token && meta.userinfo_endpoint) {
     try {
       const uiRes = await safeOutboundFetch(meta.userinfo_endpoint, {
@@ -491,10 +510,10 @@ export async function completeOidcCallback(params: {
       });
       if (uiRes.ok) {
         const uiJson = uiRes.json<Record<string, any>>();
-        if (uiJson.sub && uiJson.sub !== claims.sub) {
+        if (uiJson.sub && uiJson.sub !== idClaims.sub) {
           throw new Error('OIDC userinfo subject mismatch.');
         }
-        claims = { ...uiJson, ...claims };
+        userinfoClaims = uiJson;
       }
     } catch (uiErr: any) {
       if (uiErr?.message?.includes('mismatch')) throw uiErr;
@@ -502,9 +521,16 @@ export async function completeOidcCallback(params: {
   }
 
   const issuer = String(meta.issuer).replace(/\/+$/, '');
-  const subject = String(claims.sub);
-  const email = String(claims.email || '').trim().toLowerCase();
-  const emailVerified = claims.email_verified === true || claims.email_verified === 'true';
+  const subject = String(idClaims.sub);
+
+  // Evaluate (email, email_verified) atomically from the same source rather than merging across sources.
+  const idEmail = String(idClaims.email || '').trim().toLowerCase();
+  const idEmailVerified = idClaims.email_verified === true || idClaims.email_verified === 'true';
+  const uiEmail = String(userinfoClaims?.email || '').trim().toLowerCase();
+  const uiEmailVerified = userinfoClaims?.email_verified === true || userinfoClaims?.email_verified === 'true';
+
+  const email = idEmail || uiEmail;
+  const emailVerified = idEmail ? idEmailVerified : uiEmail ? uiEmailVerified : false;
 
   // 1. Primary lookup: immutable (oidc_issuer, oidc_sub) binding
   let existing = db

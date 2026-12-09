@@ -1,16 +1,22 @@
 services:
   vitrine-rmm:
     # build: .
-    image: tylerhats/vitrine-rmm:latest
+    # Pinned to v3.2.0 for reproducible deployments; switch to :latest if tracking rolling stable releases.
+    image: tylerhats/vitrine-rmm:3.2.0
     container_name: vitrine-rmm
     ports:
-      - "8080:8080"
+      # Bound to localhost by default for reverse-proxy deployments (Nginx, Caddy, Traefik, Cloudflare Tunnel).
+      # Change to "8080:8080" ONLY if exposing directly on a LAN/WAN interface without a local reverse proxy.
+      - "127.0.0.1:8080:8080"
       # Optional: expose 4433 ONLY if enabling opt-in Intel vPro / AMT CIRA MPS (`Settings -> Feature Modules`)
       # - "4433:4433"
     volumes:
       # Named volumes are populated from the image with `node:node` ownership so `USER node` never hits EACCES
       - vitrine_data:/app/data
       - vitrine_branding:/app/branding
+    # Optional Docker Secrets mount for file-based master vault key (recommended over plain env vars):
+    # secrets:
+    #   - vitrine_master_key
     environment:
       - PORT=8080
       - DATA_DIR=/app/data
@@ -20,8 +26,19 @@ services:
       # Production reverse-proxy & secret-management options:
       # - VITRINE_TRUST_PROXY=true
       # - VITRINE_PUBLIC_URL=https://rmm.example.com
+      # - VITRINE_MASTER_KEY_FILE=/run/secrets/vitrine_master_key
       # - VITRINE_MASTER_KEY=your_64_char_hex_master_key
       # - VITRINE_ALLOW_PRIVATE_OIDC=true
+      # - VITRINE_MACOS_PINNED_SHA256=optional_64_char_hex_sha256_for_macos_bundle
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    pids_limit: 256
+    mem_limit: 2g
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 8080) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 30s
@@ -36,9 +53,11 @@ services:
   # - MeshCentral serves a self-signed TLS certificate inside the isolated Docker network by default;
   #   enable "Allow Self-Signed TLS" in Vitrine Settings/Wizard (or set MESHCENTRAL_ALLOW_SELF_SIGNED=true).
   # - For external agents/browsers reaching the host, set MESHCENTRAL_HOSTNAME to your public FQDN/IP (host port 4430 -> container 443).
-  # - Security reminder: once you finish creating your MeshCentral admin account, set MESHCENTRAL_ALLOW_NEW_ACCOUNTS=false
-  #   and re-run `docker compose --profile full-stack up -d` to disable public account registration.
+  # - Security reminder: public account registration defaults to false (MESHCENTRAL_ALLOW_NEW_ACCOUNTS=false).
+  #   Temporarily run `MESHCENTRAL_ALLOW_NEW_ACCOUNTS=true docker compose --profile full-stack up -d` during initial MeshCentral admin creation,
+  #   then recreate without it to keep registration closed.
   meshcentral:
+    # Note: Pin a specific release tag (e.g., ghcr.io/ylianst/meshcentral:1.1.33) in production for reproducible upgrades.
     image: ghcr.io/ylianst/meshcentral:latest
     container_name: vitrine-meshcentral
     restart: unless-stopped
@@ -49,12 +68,32 @@ services:
       - HOSTNAME=${MESHCENTRAL_HOSTNAME:-meshcentral}
       - REVERSE_PROXY=${MESHCENTRAL_REVERSE_PROXY:-false}
       - ALLOW_FRAMING=true
-      - ALLOW_NEW_ACCOUNTS=${MESHCENTRAL_ALLOW_NEW_ACCOUNTS:-true}
+      - ALLOW_NEW_ACCOUNTS=${MESHCENTRAL_ALLOW_NEW_ACCOUNTS:-false}
     volumes:
       - meshcentral_data:/opt/meshcentral/meshcentral-data
       - meshcentral_files:/opt/meshcentral/meshcentral-files
+    cap_drop:
+      - ALL
+    cap_add:
+      # Required inside container to bind MeshCentral's HTTPS listener on privileged port 443
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "node", "-e", "const net=require('net');const s=net.connect(443,'127.0.0.1',()=>{s.end();process.exit(0);});s.on('error',()=>process.exit(1));setTimeout(()=>process.exit(1),3000);"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     profiles:
       - full-stack
+
+# Example Docker Secrets definition for VITRINE_MASTER_KEY_FILE:
+# secrets:
+#   vitrine_master_key:
+#     file: ./secrets/vitrine_master_key.txt
 
 volumes:
   vitrine_data:

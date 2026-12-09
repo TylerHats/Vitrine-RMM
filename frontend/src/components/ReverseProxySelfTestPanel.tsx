@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { RefreshCw, CheckCircle2, AlertTriangle, AlertCircle, Copy, Check } from 'lucide-react';
 import { testProxyTlsSetup } from '../services/api.js';
 import { copyToClipboard } from '../utils/clipboard.js';
@@ -60,6 +60,13 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
   const [deepTimeout, setDeepTimeout] = useState(false);
   const [largeUpload, setLargeUpload] = useState(false);
   const [copiedFix, setCopiedFix] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const runFullSuite = async () => {
     setRunning(true);
@@ -77,17 +84,18 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
           quicksupport_custom_domain: quickSupportDomain
         });
         for (const c of res.checks || []) {
+          const st = String(c.status);
           results.push({
             name: c.name,
-            status: (c.status as any) === 'fail' ? 'fail' : (c.status as any) === 'warn' ? 'warn' : 'pass',
+            status: st === 'fail' ? 'fail' : st === 'warn' ? 'warn' : 'pass',
             detail: c.detail
           });
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         results.push({
           name: 'Forwarded Headers & Origin Probe',
           status: 'fail',
-          detail: err?.message || 'Failed to inspect HTTP proxy headers.'
+          detail: err instanceof Error ? err.message : 'Failed to inspect HTTP proxy headers.'
         });
       }
 
@@ -101,7 +109,9 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
           settled = true;
           try {
             ws.close();
-          } catch {}
+          } catch {
+            // Ignore WebSocket close errors after settling
+          }
           resolve(check);
         };
         const timer = window.setTimeout(() => {
@@ -188,11 +198,11 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
             detail: `Uploaded ${uploadMb} MB in ${durSec.toFixed(2)}s (${mbps} MB/s) without HTTP 413 body limit truncation.`
           });
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         results.push({
           name: `Proxy Upload Size & Speed (${uploadMb} MB Binary)`,
           status: 'fail',
-          detail: err?.message || 'Binary upload probe aborted across proxy.'
+          detail: err instanceof Error ? err.message : 'Binary upload probe aborted across proxy.'
         });
       }
 
@@ -208,11 +218,11 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
           status: dlRes.ok && ab.byteLength === 5 * 1024 * 1024 ? 'pass' : 'warn',
           detail: `Streamed ${(ab.byteLength / (1024 * 1024)).toFixed(1)} MB in ${durSec.toFixed(2)}s (${mbps} MB/s).`
         });
-      } catch (err: any) {
+      } catch (err: unknown) {
         results.push({
           name: 'Unbuffered Streaming Download (5 MB)',
           status: 'fail',
-          detail: err?.message || 'Streaming download probe failed.'
+          detail: err instanceof Error ? err.message : 'Streaming download probe failed.'
         });
       }
 
@@ -249,11 +259,11 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
             detail: `Stream dropped at ~${lastSec}s before ${holdSec}s completion (likely default 60s proxy_read_timeout). Raise timeout to 3600s.`
           });
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         results.push({
           name: `Proxy Long-Lived Stream Timeout (${holdSec}s Hold)`,
           status: 'fail',
-          detail: err?.message || `Proxy dropped idle/streaming connection during ${holdSec}s probe.`
+          detail: err instanceof Error ? err.message : `Proxy dropped idle/streaming connection during ${holdSec}s probe.`
         });
       }
     } finally {
@@ -319,11 +329,11 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
               }}
             >
               {c.status === 'pass' ? (
-                <CheckCircle2 size={15} color="#10b981" style={{ flexShrink: 0 }} />
+                <CheckCircle2 size={15} style={{ color: 'var(--accent-success)', flexShrink: 0 }} />
               ) : c.status === 'warn' ? (
-                <AlertTriangle size={15} color="#f59e0b" style={{ flexShrink: 0 }} />
+                <AlertTriangle size={15} style={{ color: 'var(--accent-warning)', flexShrink: 0 }} />
               ) : (
-                <AlertCircle size={15} color="#ef4444" style={{ flexShrink: 0 }} />
+                <AlertCircle size={15} style={{ color: 'var(--accent-danger)', flexShrink: 0 }} />
               )}
               <div>
                 <strong>{c.name}:</strong> {c.detail}
@@ -334,9 +344,9 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
       )}
 
       {(hasIssues || checks.length > 0) && (
-        <div style={{ background: 'rgba(0,0,0,0.32)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '0.75rem' }}>
+        <div style={{ background: 'var(--surface-code-bg)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '0.75rem' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
-            <span style={{ fontSize: '0.74rem', fontWeight: 600, color: hasIssues ? '#fbbf24' : 'var(--text-dim)' }}>
+            <span style={{ fontSize: '0.74rem', fontWeight: 600, color: hasIssues ? 'var(--accent-warning)' : 'var(--text-dim)' }}>
               {snippetInfo.title}
             </span>
             <button
@@ -346,14 +356,15 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
               onClick={() => {
                 copyToClipboard(snippetInfo.snippet);
                 setCopiedFix(true);
-                setTimeout(() => setCopiedFix(false), 2000);
+                if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+                copyTimerRef.current = window.setTimeout(() => setCopiedFix(false), 2000);
               }}
             >
-              {copiedFix ? <Check size={12} color="#10b981" /> : <Copy size={12} />}
+              {copiedFix ? <Check size={12} style={{ color: 'var(--accent-success)' }} /> : <Copy size={12} />}
               <span>{copiedFix ? 'Copied' : 'Copy Snippet'}</span>
             </button>
           </div>
-          <pre style={{ margin: 0, fontSize: '0.71rem', color: '#cbd5e1', whiteSpace: 'pre-wrap', overflowX: 'auto' }}>
+          <pre style={{ margin: 0, fontSize: '0.71rem', color: 'var(--text-main)', whiteSpace: 'pre-wrap', overflowX: 'auto' }}>
             {snippetInfo.snippet}
           </pre>
         </div>

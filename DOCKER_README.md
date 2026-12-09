@@ -1,16 +1,16 @@
-# Vitrine RMM — Official Multi-Arch Docker Image (`v3.1.0`)
+# Vitrine RMM — Official Multi-Arch Docker Image (`v3.2.0`)
 
-Vitrine RMM is a modern, glassmorphic, self-hosted Remote Monitoring and Management (RMM) platform built for zero-trust MSP governance, native **WSS (`/ws/agent` & `/ws/media`) Remote Control & Ghost Sessions** with server-side `ffmpeg` WebM recording, OpenID Connect (`OIDC` + `S256 PKCE`) SSO, native 6-section UCRT Windows PE, C++17 POSIX Linux (`.deb`/`.rpm`/`.sh`), and macOS Universal (`.pkg`) agents — with **zero MeshCentral dependency**.
+Vitrine RMM is a modern, glassmorphic, self-hosted Remote Monitoring and Management (RMM) platform built for zero-trust MSP governance, native **WSS (`/ws/agent` & `/ws/media`) Remote Control & Interactive Ghost Hidden GUI Sessions** with resolution-safe server-side `ffmpeg` WebM recording, Fast Reliable **`VFT1` Binary File Transfers (up to `2 GiB`)**, GNOME & KDE Plasma Wayland ScreenCast + X11/`Xrandr` + `Xvfb`/`dbus-daemon` support, Cross-OS Light/Dark **Theme Parity**, OpenID Connect (`OIDC` + `S256 PKCE`) SSO, native 6-section UCRT Windows PE, C++17 POSIX Linux (`.deb`/`.rpm`/`.sh`), and macOS Universal (`.pkg` + `VitrineHelper` LaunchAgent) agents — with **zero MeshCentral dependency**.
 
 ---
 
-## 🏗️ Supported Architectures (`linux/amd64` & `linux/arm64`)
+## 🏗️ Supported Architectures & Image Hardening (`linux/amd64` & `linux/arm64`)
 
-Both `tylerhats/vitrine-rmm:latest` and `tylerhats/vitrine-rmm:3.1.0` are published as **multi-architecture OCI manifests** supporting:
+Both `tylerhats/vitrine-rmm:3.2.0` and `tylerhats/vitrine-rmm:latest` are published as **multi-architecture OCI manifests** supporting:
 *   **`linux/amd64`** — Intel / AMD `x86_64` bare-metal servers, Proxmox VMs, and cloud instances.
 *   **`linux/arm64`** — ARM64 servers, AWS Graviton, Oracle Ampere, Apple Silicon Docker hosts, and Raspberry Pi 5 appliances.
 
-Both architecture images pre-compile all **5 native 64-bit Windows PE executable templates** (`vitrine-installer-template.exe`, `vitrine-companion-setup-template.exe`, `vitrine-quicksupport-template.exe`, `vitrine-companion-template.exe`, and `vitrine-tray-template.exe`) via **Clang + LLD + MinGW-w64 UCRT** AND pre-compile all **4 unified C++17 Linux native agents** (`vitrine-agent-linux-x86_64`, `vitrine-agent-linux-headless-x86_64`, `vitrine-agent-linux-arm64`, and `vitrine-agent-linux-headless-arm64`) — plus bundle **`ffmpeg`**, **`openssl`**, and **`ca-certificates`** in the minimal runtime stage for automatic server-side VP8 `.webm` session recording and TLS cert generation. *(Universal macOS binaries built by GitHub Actions are cached automatically into `/app/data/macos-cache` for Linux-native `.pkg` packaging.)*
+Both architecture images are built on **`node:22-bookworm-slim`**, run under **`tini` (`/usr/bin/tini`)** as PID 1, bundle a slim multi-arch static **`ffmpeg`** binary (`mwader/static-ffmpeg:9.1`) alongside **`openssl`** and **`ca-certificates`**, pre-compile all **5 native 64-bit Windows PE executable templates** (`vitrine-installer-template.exe`, `vitrine-companion-setup-template.exe`, `vitrine-quicksupport-template.exe`, `vitrine-companion-template.exe`, and `vitrine-tray-template.exe`) via **Clang + LLD + MinGW-w64 UCRT**, and pre-compile all **4 unified C++17 Linux native agents** (`vitrine-agent-linux-x86_64`, `vitrine-agent-linux-headless-x86_64`, `vitrine-agent-linux-arm64`, and `vitrine-agent-linux-headless-arm64`). *(Universal macOS binaries built by GitHub Actions are cached automatically into `/app/data/macos-cache` for Linux-native `.pkg` packaging.)*
 
 Docker automatically pulls the native image matching your host CPU architecture.
 
@@ -18,34 +18,47 @@ Docker automatically pulls the native image matching your host CPU architecture.
 
 ## ⚡ Quickstart (`docker-compose.yml`)
 
-Use Docker named volumes (`vitrine_data` and `vitrine_branding`) so Docker initializes `/app/data` and `/app/branding` with `node:node` (`1000:1000`) ownership automatically:
+Use Docker named volumes (`vitrine_data` and `vitrine_branding`) so Docker initializes `/app/data` and `/app/branding` with `node:node` (`1000:1000`) ownership automatically. The default `docker-compose.yml` pins **`tylerhats/vitrine-rmm:3.2.0`**, binds **`127.0.0.1:8080:8080`** for reverse-proxy termination, runs `/usr/bin/tini --` as PID 1 from the image entrypoint, and applies strict runtime hardening (`cap_drop: [ALL]`, `no-new-privileges:true`, `read_only: true`, `tmpfs: [/tmp]`, `pids_limit: 256`, `mem_limit: 2g`):
 
 ```yaml
 services:
   vitrine-rmm:
-    image: tylerhats/vitrine-rmm:latest
+    # Pinned to v3.2.0 for reproducible deployments; switch to :latest if tracking rolling stable releases.
+    image: tylerhats/vitrine-rmm:3.2.0
     container_name: vitrine-rmm
     ports:
-      - "8080:8080"
-      # Optional: add this mapping to the repo's default docker-compose.yml ONLY if enabling opt-in Intel vPro / AMT CIRA MPS
+      # Bound to localhost by default for reverse-proxy deployments (Nginx, Caddy, Traefik, Cloudflare Tunnel).
+      # Change to "8080:8080" ONLY if exposing directly on a LAN/WAN interface without a local reverse proxy.
+      - "127.0.0.1:8080:8080"
+      # Optional: expose 4433 ONLY if enabling opt-in Intel vPro / AMT CIRA MPS (`Settings -> Feature Modules`)
       # - "4433:4433"
     volumes:
-      # Named volumes are populated from the image with `node:node` ownership so `USER node` never hits EACCES
       - vitrine_data:/app/data
       - vitrine_branding:/app/branding
+    # Optional Docker Secrets mount for file-based master vault key:
+    # secrets:
+    #   - vitrine_master_key
     environment:
       - PORT=8080
       - DATA_DIR=/app/data
       - BRANDING_DIR=/app/branding
       - NODE_ENV=production
       - VITRINE_DOCKER=true
-      # Enable VITRINE_TRUST_PROXY=true ONLY when running behind a trusted reverse proxy (Caddy/Nginx/Traefik/Cloudflare Tunnel)
       # - VITRINE_TRUST_PROXY=true
       # - VITRINE_PUBLIC_URL=https://rmm.example.com
-      # Optional: supply an explicit 64-hex-char (32-byte) master vault key via secret manager
-      # (LAPS_MASTER_SECRET is also supported as an alias)
-      # - VITRINE_MASTER_KEY=your_64_char_hex_key
+      # - VITRINE_MASTER_KEY_FILE=/run/secrets/vitrine_master_key
+      # - VITRINE_MASTER_KEY=your_64_char_hex_master_key
       # - VITRINE_ALLOW_PRIVATE_OIDC=true
+      # - VITRINE_MACOS_PINNED_SHA256=optional_64_char_hex_sha256_for_macos_bundle
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    pids_limit: 256
+    mem_limit: 2g
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 8080) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 30s
@@ -62,9 +75,19 @@ volumes:
 ### Using Host Bind Mounts Instead of Named Volumes
 If you prefer host bind mounts (`./data:/app/data` and `./branding:/app/branding`), **pre-create both directories and assign UID/GID `1000:1000`** before starting the container so unprivileged `USER node` never encounters `EACCES`:
 ```bash
-mkdir -p data branding
+mkdir -p data/tmp branding
 sudo chown -R 1000:1000 data branding
+sudo chmod 700 data data/tmp
 ```
+
+### Using Docker Secrets (`VITRINE_MASTER_KEY_FILE`)
+Instead of passing a plaintext secret via `VITRINE_MASTER_KEY`, generate a 32-byte (64-hex-char) key file and mount it as a Docker Secret:
+```bash
+mkdir -p secrets && chmod 700 secrets
+openssl rand -hex 32 > secrets/vitrine_master_key.txt
+chmod 400 secrets/vitrine_master_key.txt
+```
+Uncomment `secrets:` and `- VITRINE_MASTER_KEY_FILE=/run/secrets/vitrine_master_key` in `docker-compose.yml`.
 
 ### Launch the Container
 ```bash
@@ -72,27 +95,31 @@ docker compose up -d
 ```
 
 ### Optional Legacy MeshCentral 2 Migration Profile (`--profile full-stack`)
-Vitrine RMM `v3.1.0` runs **100% natively without MeshCentral 2**. If you are migrating an existing fleet via the built-in **Agent Migration Hub** or want an isolated co-located MeshCentral container, launch the optional `full-stack` profile:
+Vitrine RMM `v3.2.0` runs **100% natively without MeshCentral 2**. If you are migrating an existing fleet via the built-in **Agent Migration Hub** or want an isolated co-located MeshCentral container, launch the optional `full-stack` profile:
 ```bash
+# Public registration is disabled by default (MESHCENTRAL_ALLOW_NEW_ACCOUNTS=false).
+# Pass MESHCENTRAL_ALLOW_NEW_ACCOUNTS=true ONLY for first-time MeshCentral admin creation:
+MESHCENTRAL_HOSTNAME=mesh.example.com MESHCENTRAL_ALLOW_NEW_ACCOUNTS=true docker compose --profile full-stack up -d
+
+# After creating your MeshCentral admin & Login Token, recreate to lock registration down:
 MESHCENTRAL_HOSTNAME=mesh.example.com docker compose --profile full-stack up -d
 ```
 *   **Container-to-Container URL**: Inside Vitrine's **Settings -> Code Signing, Proxy & Remote Engine** (or **Agent Migrations**), connect using `https://meshcentral:443`.
 *   **Self-Signed TLS**: Enable **Allow Self-Signed TLS** in Vitrine (or set `MESHCENTRAL_ALLOW_SELF_SIGNED=true`).
-*   **Post-Setup Lockdown**: Once your MeshCentral administrator account is created and a Login Token is generated, set `MESHCENTRAL_ALLOW_NEW_ACCOUNTS=false` and recreate the `meshcentral` container to close public registration.
 
 ### First-Run Bootstrap & MeshCentral-Free OOBE
-Open `http://localhost:8080` in your browser:
-1. **Initial MSP Super Admin & Mandatory TOTP Verification**: Create your Super Admin account, scan the generated QR code (or save the Base32 secret and 8 single-use recovery codes), and verify a 6-digit TOTP code before unlocking the Setup Wizard.
+Open `http://localhost:8080` (or your HTTPS reverse proxy URL) in your browser:
+1. **Initial MSP Super Admin & Mandatory TOTP Verification**: Create your Super Admin account, scan the generated QR code (or save the Base32 secret and 8 single-use `hmac:`-sealed recovery codes), and verify a 6-digit TOTP code before unlocking the Setup Wizard.
 2. **Self-Contained Setup Wizard**: Configure white-label branding & QuickSupport (`/remote`), run the built-in **Reverse Proxy Self-Test Suite** (testing WSS upgrades, 5 MB/25 MB uploads, streaming downloads & read timeouts), configure optional EV Code Signing (`POST /sign` with `None` / `Bearer` / `X-API-Key` / custom headers), SMTP, OIDC SSO, and toggle **Feature Modules** (`Settings -> Feature Modules`).
 
 ---
 
-## 🏷️ Image Tags & Updating
+## 🏷️ Image Tags, Channels & Agent Rollout Engine
 
-*   `tylerhats/vitrine-rmm:latest` — Latest stable multi-arch production release (`v3.1.0`, `linux/amd64` + `linux/arm64`).
-*   `tylerhats/vitrine-rmm:3.1.0` — Pinned version tag for reproducible deployments (`linux/amd64` + `linux/arm64`).
+*   `tylerhats/vitrine-rmm:3.2.0` — Pinned multi-arch production release (`v3.2.0`, `linux/amd64` + `linux/arm64`, Schema `v21`) used by default in `docker-compose.yml`.
+*   `tylerhats/vitrine-rmm:latest` — Rolling latest stable multi-arch production release (`linux/amd64` + `linux/arm64`).
 
-Because containers are immutable, Vitrine RMM detects `VITRINE_DOCKER=true` in **Settings -> Updates & System Backups** and surfaces update availability alongside exact upgrade commands:
+Inside **Settings -> Updates & System Backups**, Vitrine detects `VITRINE_DOCKER=true`, tracks both the **Stable Channel** (named GitHub Releases paired with versioned Docker Hub tags and exact git commit parity) and **Alpha Channel** (`main` commits), creates automatic pre-upgrade encrypted backups (`.vrmm-backup.gz`), supports **Pre-DB Boot Watchdog Rollback** + **Hierarchical Endpoint Agent Rollout Policies** (`Device > Site > Client > Global` with version pinning, Wire Protocol `v1`/`v2` compatibility, and `.ota.prev` rollback), and surfaces exact upgrade commands:
 
 ```bash
 docker compose pull
@@ -107,14 +134,17 @@ docker compose up -d
 | :--- | :--- | :--- |
 | `PORT` | `8080` | HTTP/WebSocket listen port for Fastify control plane (`/api/*`, `/ws/agent`, `/ws/media/:sessionId`, `/ws/terminal`, `/ws/telemetry`, `/ws/proxy-selftest`, `/ws/amt-kvm/:deviceId`, `/ws/amt-sol/:deviceId`). |
 | `HOST` | `0.0.0.0` | Network bind address inside the container. |
-| `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (`v20`), vault key, backups, WebM recordings, packages, signed agents, and macOS cache. |
-| `BRANDING_DIR` | `/app/branding` | Persistent storage for custom white-label logos (`logo.png` seeded on first boot if empty). |
+| `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (Schema `v21`), vault key, backups, WebM recordings, packages, signed agents, macOS cache, and `tmp/`. |
+| `BRANDING_DIR` | `/app/branding` | Persistent storage for custom white-label logos (`logo.png` seeded on first boot from `/app/branding-defaults/logo.png` if empty). |
 | `NODE_ENV` | `production` | Runtime mode (`production` disables cross-port dev CORS and enforces production OIDC HTTPS checks). |
 | `VITRINE_DOCKER` | `true` | Enables container-mode detection in System Updates (prevents in-place git self-pull inside immutable images). |
+| `VITRINE_GIT_COMMIT` | `v3.2.0` | Build-time commit/tag identifier displayed in Settings -> Updates & System Backups. |
 | `VITRINE_TRUST_PROXY` | `false` | Set `true` **only** behind a trusted reverse proxy (`Nginx`, `Caddy`, `Traefik`, `Cloudflare Tunnel`) to honor `X-Forwarded-*` headers. |
 | `VITRINE_PUBLIC_URL` *(alias `PUBLIC_URL`)* | *(unset)* | Explicit external base URL (e.g., `https://rmm.example.com`) used when generating agent enrollment & callback links. |
 | `VITRINE_ALLOWED_ORIGINS` | *(unset)* | Comma-separated extra CORS/WebSocket `Origin` allowlist entries beyond same-host and configured `custom_domain`. |
+| `VITRINE_MASTER_KEY_FILE` | *(unset)* | Path to a file (e.g., Docker Secret `/run/secrets/vitrine_master_key`) containing the master vault key (min 16 chars; 64-hex-char 32-byte recommended). Takes precedence over `VITRINE_MASTER_KEY` and `.vault-key.json`. |
 | `VITRINE_MASTER_KEY` / `LAPS_MASTER_SECRET` | *(auto `.vault-key.json`)* | Optional explicit master key (min 16 chars; 64-hex-char 32-byte recommended) overriding `.vault-key.json`. |
+| `VITRINE_HMAC_SECRET` | *(derived from vault key)* | Optional explicit HMAC signing secret for ephemeral signed package URLs (defaults to `VITRINE_MASTER_KEY` / ephemeral secret). |
 | `VITRINE_ALLOW_PRIVATE_OIDC` *(alias `ALLOW_LOCAL_OIDC`)* | `false` | Set `true` to allow OIDC discovery/token/JWKS endpoints on RFC1918/ULA private LAN addresses (HTTPS still required in production). |
 | `VITRINE_ALLOW_LOOPBACK_INTEGRATIONS` | `false` | Allow loopback (`127.0.0.1` / `localhost`) URLs for co-located integration targets during local testing. |
 | `FORCE_SECURE_COOKIE` | `false` | Forces `Secure` flag on `vitrine_session` cookies regardless of TLS termination headers. |
@@ -124,10 +154,17 @@ docker compose up -d
 | `CODE_SIGNING_API_KEY` | *(unset)* | Default signing API credential if configured via environment rather than Settings. |
 | `VITRINE_GITHUB_REPO` | `TylerHats/Vitrine-RMM` | GitHub `owner/repo` slug queried by the System Updates catalog checker and macOS universal release asset sync. |
 | `VITRINE_MACOS_RELEASE_URL` | *(unset)* | Optional custom HTTP/HTTPS URL override for downloading `vitrine-macos-universal.tar.gz` (useful for air-gapped or self-hosted mirrors). |
-| `VITRINE_ENABLE_GIT_SELF_PULL` / `VITRINE_DISABLE_GIT_SELF_PULL` | *(unset)* | Explicit overrides controlling bare-metal git self-updater pulls outside Docker deployments. |
+| `VITRINE_MACOS_SHA256_URL` | `${VITRINE_MACOS_RELEASE_URL}.sha256` | Optional custom HTTP/HTTPS URL override for downloading the macOS bundle checksum file (`vitrine-macos-universal.tar.gz.sha256`). |
+| `VITRINE_MACOS_PINNED_SHA256` | *(unset)* | Optional pinned 64-hex SHA-256 checksum enforced when fetching `vitrine-macos-universal.tar.gz` for Linux-hosted macOS `.pkg` generation. |
+| `VITRINE_ENABLE_GIT_SELF_PULL` / `VITRINE_DISABLE_GIT_SELF_PULL` | *(unset in Docker; `DISABLE=true` on systemd)* | Explicit overrides controlling bare-metal git self-updater pulls outside Docker deployments (`install.sh` sets `VITRINE_DISABLE_GIT_SELF_PULL=true` by default under `ProtectSystem=strict`). |
+| `VITRINE_AMT_TLS` / `VITRINE_AMT_TLS_REJECT_UNAUTHORIZED` | *(unset / `true`)* | Optional Intel AMT TLS overrides for CIRA MPS / WS-MAN TLS verification. |
+| `VITRINE_SKIP_AGENT_COMPILE` | `false` | Optional build-time toggle skipping native agent compilation during backend builds. |
+| `SEED_DEMO_DATA` | `false` | Non-production helper: when `true` on an empty database, seeds demo tenants/devices. Never enable in production. |
+| `ENABLE_LAB_DEMO` | `false` | Non-production helper: enables lab/demo routes (`404`/`403` disabled in production by default). |
+| `VITRINE_ALLOW_LOCAL_SELF_EXEC` | `false` | Enables local self-execution bridge paths for testing only. Keep `false` in production. |
 
 ### Exposed Ports
-*   **`8080/tcp`**: Primary HTTP & WebSocket control plane (place behind TLS reverse proxy for HTTPS & WSS).
+*   **`8080/tcp`**: Primary HTTP & WebSocket control plane (bound to `127.0.0.1:8080:8080` by default in `docker-compose.yml`; place behind a TLS reverse proxy for HTTPS & WSS).
 *   **`4433/tcp`**: Optional Intel vPro / AMT CIRA MPS TLS listener (active **only** when the `intel_amt` module is explicitly enabled & configured with TLS certificates for CIRA MPS, WS-MAN power control including `boot_sol`, native RFB 3.8/4.0 `<canvas>` KVMR on `/ws/amt-kvm/:deviceId`, and `@xterm/xterm` Serial-Over-LAN on `/ws/amt-sol/:deviceId`).
 
 ---
@@ -135,15 +172,16 @@ docker compose up -d
 ## 📁 Persistent Volumes & Disaster Recovery (`/app/data` & `/app/branding`)
 
 *   `/app/data` (`chmod 700` inside container):
-    *   `vitrine.db`: SQLite WAL database (Schema `v20`) with HMAC-SHA256 hash-chained audit logs.
-    *   `.vault-key.json`: Auto-generated instance master secret & KDF salt (`0600` permissions, unless overridden by `VITRINE_MASTER_KEY` / `LAPS_MASTER_SECRET`).
+    *   `vitrine.db`: SQLite WAL database (Schema **`v21`**) with `v2:` canonical HMAC-SHA256 hash-chained audit logs.
+    *   `.vault-key.json`: Auto-generated instance master secret & KDF salt (`0600` permissions, unless overridden by `VITRINE_MASTER_KEY_FILE`, `VITRINE_MASTER_KEY`, or `LAPS_MASTER_SECRET`).
     *   `backups/`: Scheduled, manual, and pre-upgrade AES-256-GCM `.vrmm-backup.gz` (`VRMMENC1`) archives.
     *   `recordings/`: Server-side `ffmpeg` VP8 `.webm` remote & Ghost session recordings with SHA-256 verification.
     *   `packages/`: Uploaded MSI/DEB/binary software packages served to endpoints.
     *   `signed-agents/`: Authenticode verification metadata, auto re-signed OTA binaries, and cached signed executables (`0700`).
     *   `signing-staging/`: Temporary `0700` staging directory used during Authenticode script/executable signing.
     *   `macos-cache/`: Cached universal macOS agent + `VitrineHelper` tarballs synced from GitHub Releases for `.pkg` building (`0700`).
-*   `/app/branding`: Stores custom uploaded white-label logos (`logo.png`). On first boot with an empty volume/bind-mount, the container automatically seeds the default Vitrine logo from `/app/branding-defaults/logo.png`.
+    *   `tmp/`: Isolated `0700` scratch directory used for atomic database backup snapshots cleanly within the container's read-only root filesystem.
+*   `/app/branding`: Stores custom uploaded white-label logos (`logo.png`). On first boot with an empty volume or bind mount, the container automatically seeds the default Vitrine logo from `/app/branding-defaults/logo.png`.
 
 > **Important**: Store your **Backup Encryption Recovery Key** offline in your password vault! Super Admins can reveal, copy, or download a `.txt` escrow copy at any time via **Settings -> Updates & System Backups -> Reveal / Export Recovery Key (MFA)**.
 
@@ -153,4 +191,4 @@ docker compose up -d
 
 *   [**GitHub Repository**](https://github.com/TylerHats/Vitrine-RMM)
 *   [**Vitrine RMM GitHub Wiki**](https://github.com/TylerHats/Vitrine-RMM/wiki)
-*   **License**: GNU General Public License v3.0 (GPL-3.0)
+*   **License**: GNU General Public License v3.0 (`GPL-3.0-only`)

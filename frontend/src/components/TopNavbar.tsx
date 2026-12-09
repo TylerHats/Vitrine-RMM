@@ -20,15 +20,17 @@ import {
   Server,
   Ticket,
   BookOpen,
-  Building2
+  Building2,
+  MapPin
 } from 'lucide-react';
-import { Tenant, AppNotification, Device, AuthUser, GlobalSearchHit, GlobalSearchResponse } from '../types/index.js';
+import { Tenant, AppNotification, Device, AuthUser, GlobalSearchHit, GlobalSearchResponse, DevicesPresetFilter } from '../types/index.js';
 import { formatDeviceStatus } from '../utils/displayFormatters.js';
 import {
   fetchNotifications,
   markNotificationRead,
   executeNotificationAction,
-  executeDeepGlobalSearch
+  executeDeepGlobalSearch,
+  fetchDevice
 } from '../services/api.js';
 import { canMutateFleet } from '../utils/permissions.js';
 import { DEFAULT_ENABLED_MODULES, type EnabledModulesMap } from '../utils/modules.js';
@@ -47,6 +49,7 @@ interface TopNavbarProps {
   devices?: Device[];
   onSelectDevice?: (device: Device) => void;
   onSelectView?: (view: string) => void;
+  onNavigateDevices?: (preset?: DevicesPresetFilter) => void;
   currentUser?: AuthUser | null;
   meshConnected?: boolean;
   onLogout?: () => void;
@@ -77,6 +80,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
   devices = [],
   onSelectDevice,
   onSelectView,
+  onNavigateDevices,
   currentUser,
   meshConnected = false,
   onLogout,
@@ -93,7 +97,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
   } | null>(null);
   const [searchFocused, setSearchFocused] = useState(false);
   const [remoteSearchResult, setRemoteSearchResult] = useState<GlobalSearchResponse | null>(null);
-  const [searchingServer, setSearchingServer] = useState(false);
+  const [settledSearchKey, setSettledSearchKey] = useState<string | null>(null);
   const notifRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const searchWrapperRef = useRef<HTMLDivElement>(null);
@@ -113,9 +117,25 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
   };
 
   useEffect(() => {
-    loadNotifications();
-    const interval = setInterval(loadNotifications, 30000);
-    return () => clearInterval(interval);
+    let active = true;
+    const poll = async () => {
+      try {
+        const data = await fetchNotifications();
+        if (active && Array.isArray(data)) {
+          setNotifications(data);
+        }
+      } catch {
+        // Non-fatal during polling
+      }
+    };
+    void poll();
+    const interval = setInterval(() => {
+      void poll();
+    }, 30000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
   }, []);
 
   useEffect(() => {
@@ -167,39 +187,38 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
         return;
       }
       await loadNotifications();
-    } catch (err: any) {
-      setNotifError(err?.message || 'Failed to execute notification action.');
+    } catch (err: unknown) {
+      setNotifError(err instanceof Error ? err.message : 'Failed to execute notification action.');
     } finally {
       setActingId(null);
     }
   };
 
   const tenantNameById = new Map(tenants.map((t) => [t.id, t.name]));
+  const trimmedSearchQuery = searchQuery.trim();
+  const activeSearchKey = `${trimmedSearchQuery}:${selectedTenantId}`;
+  const searchingServer = Boolean(trimmedSearchQuery) && settledSearchKey !== activeSearchKey;
 
   useEffect(() => {
-    const trimmed = searchQuery.trim();
-    if (!trimmed) {
-      setRemoteSearchResult(null);
-      setSearchingServer(false);
+    if (!trimmedSearchQuery) {
       return;
     }
     let cancelled = false;
-    setSearchingServer(true);
     const timer = window.setTimeout(async () => {
       try {
-        const res = await executeDeepGlobalSearch(trimmed, selectedTenantId, 40);
+        const res = await executeDeepGlobalSearch(trimmedSearchQuery, selectedTenantId, 40);
         if (!cancelled) setRemoteSearchResult(res);
       } catch {
         if (!cancelled) setRemoteSearchResult(null);
       } finally {
-        if (!cancelled) setSearchingServer(false);
+        if (!cancelled) setSettledSearchKey(activeSearchKey);
       }
     }, 150);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [searchQuery, selectedTenantId]);
+  }, [trimmedSearchQuery, selectedTenantId, activeSearchKey]);
 
   const computeLocalSearchHits = (): { exact: GlobalSearchHit[]; similar: GlobalSearchHit[] } => {
     const q = searchQuery.trim().toLowerCase();
@@ -216,7 +235,13 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
         { field: 'Private IP', val: d.ip_address },
         { field: 'Public IP', val: d.public_ip },
         { field: 'MAC Address', val: d.mac_address },
-        { field: 'Tags', val: Array.isArray((d as any).tags) ? (d as any).tags.join(', ') : (d as any).tags },
+        {
+          field: 'Tags',
+          val: (() => {
+            const tags = (d as Device & { tags?: string[] | string }).tags;
+            return Array.isArray(tags) ? tags.join(', ') : tags;
+          })()
+        },
         { field: 'Model', val: d.model },
         { field: 'Manufacturer', val: d.manufacturer },
         { field: 'OS Version', val: d.os_version },
@@ -260,25 +285,52 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
     return { exact, similar };
   };
 
-  const serverReady = remoteSearchResult && remoteSearchResult.query.toLowerCase() === searchQuery.trim().toLowerCase();
+  const serverReady =
+    Boolean(trimmedSearchQuery) &&
+    remoteSearchResult &&
+    remoteSearchResult.query.toLowerCase() === trimmedSearchQuery.toLowerCase();
   const localFallback = computeLocalSearchHits();
   const exactHits = serverReady ? remoteSearchResult!.exactMatches : localFallback.exact;
   const similarHits = serverReady ? remoteSearchResult!.similarMatches : localFallback.similar;
 
-  const handleSelectSearchHit = (hit: GlobalSearchHit) => {
+  const handleSelectSearchHit = async (hit: GlobalSearchHit) => {
     setSearchFocused(false);
     if (hit.kind === 'device') {
       const existing = devices.find((d) => d.id === hit.id);
       if (existing && onSelectDevice) {
         onSelectDevice(existing);
       } else if (onSelectDevice) {
-        onSelectDevice({ id: hit.id, hostname: hit.title, tenant_id: hit.tenant_id || '', status: (hit.status as any) || 'online' } as Device);
+        try {
+          const fullDevice = await fetchDevice(hit.id);
+          onSelectDevice(fullDevice);
+        } catch {
+          onSelectDevice({
+            id: hit.id,
+            hostname: hit.title,
+            tenant_id: hit.tenant_id || '',
+            status: (hit.status as Device['status']) || 'online'
+          } as Device);
+        }
+      }
+      return;
+    }
+    if (hit.kind === 'site') {
+      if (hit.tenant_id) onTenantChange(hit.tenant_id);
+      if (onNavigateDevices) {
+        onNavigateDevices({ tenantId: hit.tenant_id, siteId: hit.id });
+      } else {
+        onSearchChange(hit.title);
+        onSelectView?.('devices');
       }
       return;
     }
     if (hit.kind === 'tenant') {
       onTenantChange(hit.id);
-      onSelectView?.('devices');
+      if (onNavigateDevices) {
+        onNavigateDevices({ tenantId: hit.id });
+      } else {
+        onSelectView?.('devices');
+      }
       return;
     }
     if (hit.kind === 'appliance') onSelectView?.('topology');
@@ -288,12 +340,13 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
   };
 
   const renderHitIcon = (kind: GlobalSearchHit['kind']) => {
-    if (kind === 'tenant') return <Building2 size={14} color="#38bdf8" />;
-    if (kind === 'appliance') return <Network size={14} color="#a78bfa" />;
-    if (kind === 'vm') return <Server size={14} color="#10b981" />;
-    if (kind === 'ticket') return <Ticket size={14} color="#f59e0b" />;
-    if (kind === 'doc') return <BookOpen size={14} color="#38bdf8" />;
-    return <Monitor size={14} color="var(--primary)" />;
+    if (kind === 'tenant') return <Building2 size={14} style={{ color: 'var(--primary)' }} />;
+    if (kind === 'site') return <MapPin size={14} style={{ color: 'var(--primary)' }} />;
+    if (kind === 'appliance') return <Network size={14} style={{ color: 'var(--secondary)' }} />;
+    if (kind === 'vm') return <Server size={14} style={{ color: 'var(--accent-success)' }} />;
+    if (kind === 'ticket') return <Ticket size={14} style={{ color: 'var(--accent-warning)' }} />;
+    if (kind === 'doc') return <BookOpen size={14} style={{ color: 'var(--primary)' }} />;
+    return <Monitor size={14} style={{ color: 'var(--primary)' }} />;
   };
 
   const renderHitRow = (hit: GlobalSearchHit) => (
@@ -326,7 +379,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
                 padding: '0.1rem 0.4rem',
                 borderRadius: '4px',
                 background: hit.matchType === 'exact' ? 'rgba(16, 185, 129, 0.16)' : 'rgba(56, 189, 248, 0.14)',
-                color: hit.matchType === 'exact' ? '#34d399' : '#7dd3fc',
+                color: hit.matchType === 'exact' ? 'var(--accent-success)' : 'var(--primary)',
                 border: `1px solid ${hit.matchType === 'exact' ? 'rgba(16, 185, 129, 0.3)' : 'rgba(56, 189, 248, 0.28)'}`
               }}
             >
@@ -434,7 +487,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
                 <>
                   {exactHits.length > 0 && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
-                      <div style={{ fontSize: '0.66rem', fontWeight: 700, color: '#34d399', padding: '0.15rem 0.45rem', textTransform: 'uppercase' }}>
+                      <div style={{ fontSize: '0.66rem', fontWeight: 700, color: 'var(--accent-success)', padding: '0.15rem 0.45rem', textTransform: 'uppercase' }}>
                         Exact Matches ({exactHits.length})
                       </div>
                       {exactHits.slice(0, 12).map(renderHitRow)}
@@ -443,7 +496,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
 
                   {similarHits.length > 0 && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', marginTop: exactHits.length > 0 ? '0.25rem' : 0 }}>
-                      <div style={{ fontSize: '0.66rem', fontWeight: 700, color: '#7dd3fc', padding: '0.15rem 0.45rem', textTransform: 'uppercase' }}>
+                      <div style={{ fontSize: '0.66rem', fontWeight: 700, color: 'var(--primary)', padding: '0.15rem 0.45rem', textTransform: 'uppercase' }}>
                         Similar &amp; Partial Matches ({similarHits.length})
                       </div>
                       {similarHits.slice(0, 20).map(renderHitRow)}
@@ -665,7 +718,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
                       borderRadius: '8px',
                       background: 'rgba(239, 68, 68, 0.15)',
                       border: '1px solid rgba(239, 68, 68, 0.35)',
-                      color: '#f87171',
+                      color: 'var(--accent-danger)',
                       fontSize: '0.76rem'
                     }}
                   >
@@ -699,10 +752,10 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
                       notif.severity === 'error' ||
                       notif.severity === 'critical';
                     const severityColor = isDanger
-                      ? '#ef4444'
+                      ? 'var(--accent-danger)'
                       : notif.severity === 'warning'
-                        ? '#f59e0b'
-                        : '#38bdf8';
+                        ? 'var(--accent-warning)'
+                        : 'var(--primary)';
 
                     return (
                       <div

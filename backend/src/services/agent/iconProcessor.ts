@@ -121,6 +121,11 @@ function readSampleValue(scanline: Uint8Array, x: number, sampleOffset: number, 
   return (scanline[byteIdx] >> shift) & mask;
 }
 
+function readSampleValue16(scanline: Uint8Array, x: number, sampleOffset: number, samplesPerPixel: number): number {
+  const byteIdx = (x * samplesPerPixel + sampleOffset) * 2;
+  return (scanline[byteIdx] << 8) | scanline[byteIdx + 1];
+}
+
 function scaleLowBitSample(val: number, bitDepth: number): number {
   if (bitDepth === 8) return val;
   if (bitDepth === 1) return val ? 255 : 0;
@@ -230,10 +235,10 @@ export function decodePngToRgba(buf: Buffer): RgbaImage {
   const raw = zlib.inflateSync(compressed, { maxOutputLength: MAX_RGBA_BYTES * 2 });
   const rgba = new Uint8Array(width * height * 4);
 
-  const grayTrns = colorType === 0 && trns && trns.length >= 2 ? (bitDepth === 16 ? trns[0] : trns.readUInt16BE(0)) : -1;
-  const rgbTrnsR = colorType === 2 && trns && trns.length >= 6 ? (bitDepth === 16 ? trns[0] : trns.readUInt16BE(0)) : -1;
-  const rgbTrnsG = colorType === 2 && trns && trns.length >= 6 ? (bitDepth === 16 ? trns[2] : trns.readUInt16BE(2)) : -1;
-  const rgbTrnsB = colorType === 2 && trns && trns.length >= 6 ? (bitDepth === 16 ? trns[4] : trns.readUInt16BE(4)) : -1;
+  const grayTrns = colorType === 0 && trns && trns.length >= 2 ? trns.readUInt16BE(0) : -1;
+  const rgbTrnsR = colorType === 2 && trns && trns.length >= 6 ? trns.readUInt16BE(0) : -1;
+  const rgbTrnsG = colorType === 2 && trns && trns.length >= 6 ? trns.readUInt16BE(2) : -1;
+  const rgbTrnsB = colorType === 2 && trns && trns.length >= 6 ? trns.readUInt16BE(4) : -1;
 
   const writePixel = (x: number, y: number, scanline: Uint8Array, sx: number) => {
     const outIdx = (y * width + x) * 4;
@@ -243,13 +248,13 @@ export function decodePngToRgba(buf: Buffer): RgbaImage {
       rgba[outIdx + 2] = readSampleValue(scanline, sx, 2, 4, bitDepth);
       rgba[outIdx + 3] = readSampleValue(scanline, sx, 3, 4, bitDepth);
     } else if (colorType === 2) {
-      const r = readSampleValue(scanline, sx, 0, 3, bitDepth);
-      const g = readSampleValue(scanline, sx, 1, 3, bitDepth);
-      const b = readSampleValue(scanline, sx, 2, 3, bitDepth);
-      rgba[outIdx] = r;
-      rgba[outIdx + 1] = g;
-      rgba[outIdx + 2] = b;
-      rgba[outIdx + 3] = rgbTrnsR >= 0 && r === rgbTrnsR && g === rgbTrnsG && b === rgbTrnsB ? 0 : 255;
+      const rVal = bitDepth === 16 ? readSampleValue16(scanline, sx, 0, 3) : readSampleValue(scanline, sx, 0, 3, bitDepth);
+      const gVal = bitDepth === 16 ? readSampleValue16(scanline, sx, 1, 3) : readSampleValue(scanline, sx, 1, 3, bitDepth);
+      const bVal = bitDepth === 16 ? readSampleValue16(scanline, sx, 2, 3) : readSampleValue(scanline, sx, 2, 3, bitDepth);
+      rgba[outIdx] = bitDepth === 16 ? rVal >> 8 : rVal;
+      rgba[outIdx + 1] = bitDepth === 16 ? gVal >> 8 : gVal;
+      rgba[outIdx + 2] = bitDepth === 16 ? bVal >> 8 : bVal;
+      rgba[outIdx + 3] = rgbTrnsR >= 0 && rVal === rgbTrnsR && gVal === rgbTrnsG && bVal === rgbTrnsB ? 0 : 255;
     } else if (colorType === 3 && palette) {
       const idx = readSampleValue(scanline, sx, 0, 1, bitDepth);
       const pOff = idx * 3;
@@ -267,8 +272,8 @@ export function decodePngToRgba(buf: Buffer): RgbaImage {
       rgba[outIdx + 2] = g;
       rgba[outIdx + 3] = a;
     } else if (colorType === 0) {
-      const rawVal = readSampleValue(scanline, sx, 0, 1, bitDepth);
-      const g = scaleLowBitSample(rawVal, bitDepth);
+      const rawVal = bitDepth === 16 ? readSampleValue16(scanline, sx, 0, 1) : readSampleValue(scanline, sx, 0, 1, bitDepth);
+      const g = bitDepth === 16 ? rawVal >> 8 : scaleLowBitSample(rawVal, bitDepth);
       rgba[outIdx] = g;
       rgba[outIdx + 1] = g;
       rgba[outIdx + 2] = g;

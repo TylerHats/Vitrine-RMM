@@ -1,6 +1,8 @@
 import crypto from 'crypto';
+import vm from 'vm';
 import { db } from '../../db/index.js';
-import { encryptVaultSecret } from '../vault/index.js';
+
+const BLOCKED_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export interface ScriptCustomFieldExtractionConfig {
   custom_field_key?: string | null;
@@ -29,26 +31,15 @@ function upsertDeviceCustomFieldValue(deviceId: string, rawKey: string, rawValue
   const key = sanitizeFieldKey(rawKey);
   if (!key || !deviceId) return null;
 
-  let def = db
-    .prepare('SELECT id, key, label, field_type FROM custom_field_definitions WHERE LOWER(key) = LOWER(?) LIMIT 1')
-    .get(key) as { id: string; key: string; label: string; field_type: string } | undefined;
+  const def = db
+    .prepare('SELECT id, key, label, field_type, scope FROM custom_field_definitions WHERE LOWER(key) = LOWER(?) LIMIT 1')
+    .get(key) as { id: string; key: string; label: string; field_type: string; scope?: string } | undefined;
 
-  if (!def) {
-    const defId = `cf-${crypto.randomUUID()}`;
-    const label = key
-      .split('_')
-      .filter(Boolean)
-      .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
-      .join(' ') || key;
-    db.prepare(`
-      INSERT OR IGNORE INTO custom_field_definitions (id, key, label, category, field_type, scope, description)
-      VALUES (?, ?, ?, 'Script Automation', 'text', 'device', 'Auto-created from script custom field ingestion')
-    `).run(defId, key, label);
-    def = db
-      .prepare('SELECT id, key, label, field_type FROM custom_field_definitions WHERE LOWER(key) = LOWER(?) LIMIT 1')
-      .get(key) as { id: string; key: string; label: string; field_type: string } | undefined;
-  }
+  // Disallow auto-creating arbitrary custom_field_definitions from untrusted script stdout,
+  // disallow writing to non-device scopes, and never overwrite secret fields from stdout.
   if (!def) return null;
+  if (def.scope && def.scope !== 'device') return null;
+  if (def.field_type === 'secret') return null;
 
   const stringVal =
     typeof rawValue === 'string'
@@ -58,25 +49,24 @@ function upsertDeviceCustomFieldValue(deviceId: string, rawKey: string, rawValue
         : JSON.stringify(rawValue);
 
   const boundedVal = stringVal.slice(0, 8192);
-  const storedVal = def.field_type === 'secret' ? encryptVaultSecret(boundedVal) : boundedVal;
 
   const existing = db
     .prepare('SELECT id FROM custom_field_values WHERE field_id = ? AND entity_id = ?')
     .get(def.id, deviceId) as { id: string } | undefined;
 
   if (existing) {
-    db.prepare('UPDATE custom_field_values SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(storedVal, existing.id);
+    db.prepare('UPDATE custom_field_values SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(boundedVal, existing.id);
   } else {
     db.prepare(`
       INSERT INTO custom_field_values (id, field_id, entity_id, value, updated_at)
       VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-    `).run(`cfv-${crypto.randomUUID()}`, def.id, deviceId, storedVal);
+    `).run(`cfv-${crypto.randomUUID()}`, def.id, deviceId, boundedVal);
   }
 
   return {
     key: def.key,
     label: def.label,
-    value: def.field_type === 'secret' ? '[Encrypted]' : boundedVal
+    value: boundedVal
   };
 }
 
@@ -98,60 +88,58 @@ export function ingestScriptCustomFieldsFromOutput(
   if (!deviceId || !output.trim()) return [];
 
   const updates: IngestedCustomFieldUpdate[] = [];
-  const lines = output.split(/\r?\n/);
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-
-    const markerMatch = trimmed.match(/^(?:VITRINE_CF_SET|CF_SET):([a-zA-Z0-9_.-]+)=(.*)$/);
-    if (markerMatch) {
-      const updated = upsertDeviceCustomFieldValue(deviceId, markerMatch[1], markerMatch[2]);
-      if (updated) updates.push({ ...updated, source: 'marker' });
-      continue;
-    }
-
-    const jsonMarker = trimmed.match(/^(?:VITRINE_CF_JSON|CF_JSON):(\{.*\})$/);
-    if (jsonMarker) {
-      try {
-        const parsed = JSON.parse(jsonMarker[1]);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          for (const [k, v] of Object.entries(parsed)) {
-            const updated = upsertDeviceCustomFieldValue(deviceId, k, v);
-            if (updated) updates.push({ ...updated, source: 'json' });
-          }
-        }
-      } catch {
-        // Ignore malformed inline JSON lines
-      }
-    }
-  }
-
   const mode = String(config?.custom_field_mode || 'markers').toLowerCase();
   const targetKey = String(config?.custom_field_key || '').trim();
   const pattern = String(config?.custom_field_pattern || '').trim();
 
-  if (mode === 'raw' && targetKey) {
+  if (mode === 'markers') {
+    const lines = output.split(/\r?\n/);
+    for (const line of lines) {
+      if (updates.length >= 50) break;
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+
+      const markerMatch = trimmed.match(/^(?:VITRINE_CF_SET|CF_SET):([a-zA-Z0-9_.-]+)=(.*)$/);
+      if (markerMatch) {
+        const updated = upsertDeviceCustomFieldValue(deviceId, markerMatch[1], markerMatch[2]);
+        if (updated) updates.push({ ...updated, source: 'marker' });
+        continue;
+      }
+
+      const jsonMarker = trimmed.match(/^(?:VITRINE_CF_JSON|CF_JSON):(\{.*\})$/);
+      if (jsonMarker) {
+        try {
+          const parsed = JSON.parse(jsonMarker[1]);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const [k, v] of Object.entries(parsed)) {
+              if (BLOCKED_JSON_KEYS.has(k)) continue;
+              const updated = upsertDeviceCustomFieldValue(deviceId, k, v);
+              if (updated) updates.push({ ...updated, source: 'json' });
+              if (updates.length >= 50) break;
+            }
+          }
+        } catch {
+          // Ignore malformed inline JSON lines
+        }
+      }
+    }
+  } else if (mode === 'raw' && targetKey) {
     const updated = upsertDeviceCustomFieldValue(deviceId, targetKey, output.trim());
     if (updated) updates.push({ ...updated, source: 'raw' });
   } else if (mode === 'regex' && targetKey && pattern) {
-    // ReDoS protection: bound pattern complexity and target slice length
-    const looksUnsafeReDos =
-      pattern.length > 200 ||
-      /\((?:[^()\\]|\\.)*[+*?][^)]*\)\s*[+*{]/.test(pattern) ||
-      /([+*?])\s*\1/.test(pattern) ||
-      /(\[[^\]]+\])\s*[+*]\s*\1/.test(pattern);
-    if (!looksUnsafeReDos) {
+    if (pattern.length <= 500) {
       try {
-        const re = new RegExp(pattern, 'm');
-        const m = output.slice(0, 65_536).match(re);
-        if (m) {
-          const extracted = m[1] !== undefined ? m[1] : m[0];
-          const updated = upsertDeviceCustomFieldValue(deviceId, targetKey, extracted);
+        const extracted = vm.runInNewContext(
+          '(function(p, s){ var m = new RegExp(p, "m").exec(s); return m ? (m[1] !== undefined ? m[1] : m[0]) : null; })(pattern, input)',
+          { pattern, input: output.slice(0, 65_536) },
+          { timeout: 50 }
+        );
+        if (extracted !== null && extracted !== undefined) {
+          const updated = upsertDeviceCustomFieldValue(deviceId, targetKey, String(extracted));
           if (updated) updates.push({ ...updated, source: 'regex' });
         }
       } catch {
-        // Ignore invalid user regex without breaking execution
+        // Ignore invalid or timed-out regex without breaking execution
       }
     }
   } else if (mode === 'json') {
@@ -166,11 +154,16 @@ export function ingestScriptCustomFieldsFromOutput(
             const pathParts = pattern.split('.').filter(Boolean);
             let cur: any = parsed;
             for (const part of pathParts) {
-              if (cur && typeof cur === 'object' && part in cur) cur = cur[part];
-              else {
+              if (
+                BLOCKED_JSON_KEYS.has(part) ||
+                !cur ||
+                typeof cur !== 'object' ||
+                !Object.prototype.hasOwnProperty.call(cur, part)
+              ) {
                 cur = undefined;
                 break;
               }
+              cur = cur[part];
             }
             if (cur !== undefined) {
               const updated = upsertDeviceCustomFieldValue(deviceId, targetKey, cur);
@@ -178,8 +171,10 @@ export function ingestScriptCustomFieldsFromOutput(
             }
           } else {
             for (const [k, v] of Object.entries(parsed)) {
+              if (BLOCKED_JSON_KEYS.has(k)) continue;
               const updated = upsertDeviceCustomFieldValue(deviceId, k, v);
               if (updated) updates.push({ ...updated, source: 'json' });
+              if (updates.length >= 50) break;
             }
           }
         }

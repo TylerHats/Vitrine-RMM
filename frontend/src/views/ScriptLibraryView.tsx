@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Play,
   CheckCircle2,
@@ -52,6 +52,7 @@ import {
 } from '../services/api.js';
 import { canMutateFleet } from '../utils/permissions.js';
 import { copyToClipboard } from '../utils/clipboard.js';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 
 interface ScriptLibraryViewProps {
@@ -64,6 +65,20 @@ interface ScriptExecutionResponse {
   executionId: string;
   dispatchedCount: number;
   message?: string;
+}
+
+type CustomFieldExtractMode = 'markers' | 'json' | 'regex' | 'raw';
+
+interface ScriptExecutionRecord {
+  id: string;
+  hostname?: string;
+  device_id?: string;
+  run_as?: string;
+  triggered_by?: string;
+  status?: string;
+  exit_code?: number;
+  executed_at?: string;
+  output_log?: string;
 }
 
 export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, currentUser }) => {
@@ -90,8 +105,27 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
   const [showAddModal, setShowAddModal] = useState(false);
 
   // Script Execution History Drawer
-  const [executions, setExecutions] = useState<Array<Record<string, any>>>([]);
+  const [executions, setExecutions] = useState<ScriptExecutionRecord[]>([]);
   const [loadingExecutions, setLoadingExecutions] = useState(false);
+  const selectedScriptRef = useRef<ScriptItem | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const [confirmModal, setConfirmModal] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    variant: 'danger' | 'warning';
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   // New script form state (+ Typed Parameters Schema Builder)
   const [newScriptName, setNewScriptName] = useState('');
@@ -150,7 +184,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
     setLoadingExecutions(true);
     try {
       const list = await fetchScriptExecutions(scriptId);
-      setExecutions(list);
+      setExecutions(list as unknown as ScriptExecutionRecord[]);
     } catch {
       setExecutions([]);
     } finally {
@@ -162,49 +196,90 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
     fetchAutomations().then(setAutomations).catch(() => {});
   }, []);
 
-  const loadScripts = useCallback(async (tenantIdArg?: string) => {
-    const tid = tenantIdArg !== undefined ? tenantIdArg : tenantFilter;
-    const arg = (tid === 'all' || tid === 'global') ? undefined : tid;
-    const data = await fetchScripts(arg);
-    setScripts(data);
-    if (data[0]) {
-      setSchedScriptId((prev) => prev || data[0].id);
-    }
-    setSelectedScript((prev) => {
-      if (!prev && data.length > 0) return data[0];
-      if (prev) return data.find((s) => s.id === prev.id) || prev;
-      return null;
-    });
-  }, [tenantFilter]);
-
-  useEffect(() => {
-    fetchTenants().then(setTenants).catch(console.error);
-    fetchSmartGroups().then(setSmartGroups).catch(() => {});
-    fetchCustomFields().then(setCustomFields).catch(() => {});
-    loadScripts();
-    loadAutomations();
-  }, [loadScripts, loadAutomations]);
-
-  useEffect(() => {
+  const applySelectedScript = useCallback((script: ScriptItem | null) => {
+    selectedScriptRef.current = script;
+    setSelectedScript(script);
     setEditingCode(false);
-    setEditedCodeBuffer(selectedScript?.code || '');
-    setEditCfKey(selectedScript?.custom_field_key || '');
-    setEditCfMode(((selectedScript?.custom_field_mode as any) || 'markers'));
-    setEditCfPattern(selectedScript?.custom_field_pattern || '');
+    setEditedCodeBuffer(script?.code || '');
+    setEditCfKey(script?.custom_field_key || '');
+    setEditCfMode(
+      script?.custom_field_mode === 'json' ||
+      script?.custom_field_mode === 'regex' ||
+      script?.custom_field_mode === 'raw'
+        ? script.custom_field_mode
+        : 'markers'
+    );
+    setEditCfPattern(script?.custom_field_pattern || '');
     setChangeNoteBuffer('');
-    if (!selectedScript) {
+    if (!script) {
       setTypedParamValues({});
+      setExecutions([]);
       return;
     }
-    const defs = parseParamSchema(selectedScript);
+    const defs = parseParamSchema(script);
     const defaults: Record<string, string> = {};
     defs.forEach((d) => {
       const defaultVal = d.default ?? d.defaultValue;
       if (defaultVal !== undefined) defaults[d.name] = String(defaultVal);
     });
     setTypedParamValues(defaults);
-    loadExecutions(selectedScript.id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const applyScriptsList = useCallback((data: ScriptItem[]) => {
+    setScripts(data);
+    if (data[0]) {
+      setSchedScriptId((prev) => prev || data[0].id);
+    }
+    const prev = selectedScriptRef.current;
+    const next = !prev && data.length > 0 ? data[0] : prev ? data.find((s) => s.id === prev.id) || prev : null;
+    if (next?.id !== prev?.id || (next && prev && next.code !== prev.code)) {
+      applySelectedScript(next);
+    } else {
+      selectedScriptRef.current = next;
+      setSelectedScript(next);
+    }
+  }, [applySelectedScript]);
+
+  const loadScripts = useCallback(async (tenantIdArg?: string) => {
+    const tid = tenantIdArg !== undefined ? tenantIdArg : tenantFilter;
+    const arg = (tid === 'all' || tid === 'global') ? undefined : tid;
+    const data = await fetchScripts(arg);
+    applyScriptsList(data);
+  }, [tenantFilter, applyScriptsList]);
+
+  useEffect(() => {
+    fetchTenants().then(setTenants).catch(console.error);
+    fetchSmartGroups().then(setSmartGroups).catch(() => {});
+    fetchCustomFields().then(setCustomFields).catch(() => {});
+    fetchAutomations().then(setAutomations).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const arg = tenantFilter === 'all' || tenantFilter === 'global' ? undefined : tenantFilter;
+    fetchScripts(arg)
+      .then((data) => {
+        if (!cancelled) applyScriptsList(data);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [tenantFilter, applyScriptsList]);
+
+  useEffect(() => {
+    if (!selectedScript?.id) return;
+    let cancelled = false;
+    fetchScriptExecutions(selectedScript.id)
+      .then((list) => {
+        if (!cancelled) setExecutions(list as unknown as ScriptExecutionRecord[]);
+      })
+      .catch(() => {
+        if (!cancelled) setExecutions([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedScript?.id]);
 
   const handleOpenVersionHistory = async (scriptId: string) => {
@@ -222,21 +297,36 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
     }
   };
 
-  const handleRollbackVersion = async (v: ScriptVersionItem) => {
+  const handleRollbackVersion = (v: ScriptVersionItem) => {
     if (!selectedScript) return;
-    if (!confirm(`Restore "${selectedScript.name}" back to v${v.version_number}?`)) return;
-    setRollingBackId(v.id);
-    try {
-      const res = await rollbackScriptVersion(selectedScript.id, v.id);
-      if (res.success && res.script) {
-        setVersionsModalOpen(false);
-        setNoticeIsError(false);
-        setNotice(`✓ Rolled back "${selectedScript.name}" to v${res.restoredFromVersion} (recorded as v${res.newVersion}).`);
-        await loadScripts();
+    const scriptId = selectedScript.id;
+    const scriptName = selectedScript.name;
+    setConfirmModal({
+      title: `Restore Script Version v${v.version_number}`,
+      description: `Restore "${scriptName}" back to v${v.version_number}?`,
+      confirmLabel: `Restore v${v.version_number}`,
+      variant: 'warning',
+      onConfirm: async () => {
+        setRollingBackId(v.id);
+        try {
+          const res = await rollbackScriptVersion(scriptId, v.id);
+          if (res.success && res.script) {
+            setVersionsModalOpen(false);
+            setNoticeIsError(false);
+            setNotice(`✓ Rolled back "${scriptName}" to v${res.restoredFromVersion} (recorded as v${res.newVersion}).`);
+            await loadScripts();
+          } else {
+            setNoticeIsError(true);
+            setNotice(res.error || 'Failed to restore script version.');
+          }
+        } catch (err: unknown) {
+          setNoticeIsError(true);
+          setNotice(err instanceof Error ? err.message : 'Failed to restore script version.');
+        } finally {
+          setRollingBackId(null);
+        }
       }
-    } finally {
-      setRollingBackId(null);
-    }
+    });
   };
 
   const handleSaveEditedCode = async () => {
@@ -250,7 +340,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
         custom_field_mode: editCfMode,
         custom_field_pattern: editCfPattern,
         change_note: changeNoteBuffer.trim() || undefined
-      } as any);
+      } as Partial<ScriptItem> & { change_note?: string });
       if (res.mfaRequired) {
         setShowSaveCodeMfa(true);
         return;
@@ -264,23 +354,38 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
       setNoticeIsError(false);
       setNotice(`✓ Saved updated code & version snapshot for "${selectedScript.name}".`);
       await loadScripts();
-    } catch (err: any) {
+    } catch (err: unknown) {
       setNoticeIsError(true);
-      setNotice(err?.message || 'Failed to save script code.');
+      setNotice(err instanceof Error ? err.message : 'Failed to save script code.');
     }
   };
 
-  const handleDeleteSelectedScript = async () => {
+  const handleDeleteSelectedScript = () => {
     if (!selectedScript || selectedScript.is_builtin) return;
-    if (!confirm(`Delete custom script "${selectedScript.name}"?`)) return;
-    const res = await deleteScript(selectedScript.id);
-    if (res.success) {
-      setSelectedScript(null);
-      await loadScripts();
-    } else {
-      setNoticeIsError(true);
-      setNotice(res.error || 'Failed to delete script.');
-    }
+    const targetScript = selectedScript;
+    setConfirmModal({
+      title: `Delete Script "${targetScript.name}"`,
+      description: `Delete custom script "${targetScript.name}"? Scheduled automations referencing it may stop running.`,
+      confirmLabel: 'Delete Script',
+      variant: 'danger',
+      onConfirm: async () => {
+        try {
+          const res = await deleteScript(targetScript.id);
+          if (res.success !== false) {
+            applySelectedScript(null);
+            setNoticeIsError(false);
+            setNotice(`✓ Deleted custom script "${targetScript.name}".`);
+            await loadScripts();
+          } else {
+            setNoticeIsError(true);
+            setNotice(res.error || 'Failed to delete script.');
+          }
+        } catch (err: unknown) {
+          setNoticeIsError(true);
+          setNotice(err instanceof Error ? err.message : 'Failed to delete script.');
+        }
+      }
+    });
   };
 
   const handleCopyCode = async () => {
@@ -288,7 +393,10 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
       const ok = await copyToClipboard(selectedScript.code);
       if (ok) {
         setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
+        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => {
+          if (mountedRef.current) setCopied(false);
+        }, 2000);
       }
     }
   };
@@ -311,11 +419,15 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
       }
       setScripts((prev) => prev.map((s) => (s.id === script.id ? { ...s, enabled: newStatus } : s)));
       if (selectedScript?.id === script.id) {
-        setSelectedScript((prev) => (prev ? { ...prev, enabled: newStatus } : null));
+        setSelectedScript((prev) => {
+          const updated = prev ? { ...prev, enabled: newStatus } : null;
+          selectedScriptRef.current = updated;
+          return updated;
+        });
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setNoticeIsError(true);
-      setNotice(err?.message || 'Failed to update script enabled status.');
+      setNotice(err instanceof Error ? err.message : 'Failed to update script enabled status.');
     }
   };
 
@@ -341,7 +453,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
         custom_field_key: newCfKey.trim() || undefined,
         custom_field_mode: newCfMode,
         custom_field_pattern: newCfPattern || undefined
-      } as any);
+      } as Partial<ScriptItem>);
       if (res.success) {
         setShowAddModal(false);
         setNewScriptName('');
@@ -359,9 +471,9 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
         setNoticeIsError(true);
         setNotice(res.error || 'Failed to create script.');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setNoticeIsError(true);
-      setNotice(err?.message || 'Failed to create script.');
+      setNotice(err instanceof Error ? err.message : 'Failed to create script.');
     } finally {
       setSavingNewScript(false);
     }
@@ -398,9 +510,9 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
         setRunResult(res as ScriptExecutionResponse);
       }
       await loadExecutions(selectedScript.id);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setNoticeIsError(true);
-      setNotice(err?.message || 'Script execution dispatch failed.');
+      setNotice(err instanceof Error ? err.message : 'Script execution dispatch failed.');
     } finally {
       setRunning(false);
     }
@@ -410,7 +522,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
     e.preventDefault();
     if (!schedName.trim() || !schedScriptId || !schedCron.trim()) return;
     try {
-      const res: any = await createAutomation({
+      const res = (await createAutomation({
         name: schedName.trim(),
         script_id: schedScriptId,
         target_type: schedTargetType,
@@ -418,7 +530,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
         cron_expr: schedCron.trim(),
         run_as: schedRunAs,
         enabled: true
-      });
+      })) as { success?: boolean; error?: string };
       if (res.success) {
         setShowCreateScheduleModal(false);
         setSchedName('');
@@ -429,9 +541,9 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
         setSchedNoticeIsError(true);
         setSchedNotice(res.error || 'Failed to create scheduled automation.');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setSchedNoticeIsError(true);
-      setSchedNotice(err?.message || 'Failed to create scheduled automation.');
+      setSchedNotice(err instanceof Error ? err.message : 'Failed to create scheduled automation.');
     }
   };
 
@@ -445,28 +557,35 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
           : `⚠ Automation error: ${res.error || 'Failed'}`
       );
       loadAutomations();
-    } catch (err: any) {
+    } catch (err: unknown) {
       setSchedNoticeIsError(true);
-      setSchedNotice(err?.message || 'Failed to execute scheduled automation.');
+      setSchedNotice(err instanceof Error ? err.message : 'Failed to execute scheduled automation.');
     }
   };
 
-  const handleDeleteAutomation = async (id: string) => {
-    if (!confirm('Delete this scheduled automation?')) return;
-    try {
-      const res: any = await deleteAutomation(id);
-      if (res?.success === false) {
-        setSchedNoticeIsError(true);
-        setSchedNotice(res.error || 'Failed to delete scheduled automation.');
-        return;
+  const handleDeleteAutomation = (id: string) => {
+    setConfirmModal({
+      title: 'Delete Scheduled Automation',
+      description: 'Delete this scheduled automation? Future recurring runs will stop immediately.',
+      confirmLabel: 'Delete Schedule',
+      variant: 'danger',
+      onConfirm: async () => {
+        try {
+          const res = (await deleteAutomation(id)) as { success?: boolean; error?: string };
+          if (res?.success === false) {
+            setSchedNoticeIsError(true);
+            setSchedNotice(res.error || 'Failed to delete scheduled automation.');
+            return;
+          }
+          setSchedNoticeIsError(false);
+          setSchedNotice('Scheduled automation removed.');
+          loadAutomations();
+        } catch (err: unknown) {
+          setSchedNoticeIsError(true);
+          setSchedNotice(err instanceof Error ? err.message : 'Failed to delete scheduled automation.');
+        }
       }
-      setSchedNoticeIsError(false);
-      setSchedNotice('Scheduled automation removed.');
-      loadAutomations();
-    } catch (err: any) {
-      setSchedNoticeIsError(true);
-      setSchedNotice(err?.message || 'Failed to delete scheduled automation.');
-    }
+    });
   };
 
   const toggleDeviceSelection = (id: string) => {
@@ -548,7 +667,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
             fontSize: '0.82rem',
             background: noticeIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
             borderColor: noticeIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)',
-            color: noticeIsError ? '#f87171' : '#34d399',
+            color: noticeIsError ? 'var(--accent-danger)' : 'var(--accent-success)',
             display: 'flex',
             alignItems: 'center',
             gap: '0.55rem'
@@ -569,7 +688,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                 fontSize: '0.82rem',
                 background: schedNoticeIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
                 borderColor: schedNoticeIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)',
-                color: schedNoticeIsError ? '#f87171' : '#34d399',
+                color: schedNoticeIsError ? 'var(--accent-danger)' : 'var(--accent-success)',
                 display: 'flex',
                 alignItems: 'center',
                 gap: '0.55rem'
@@ -623,7 +742,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                               onClick={() => handleDeleteAutomation(auto.id)}
                               title="Delete Schedule"
                             >
-                              <Trash2 size={13} color="#ef4444" />
+                              <Trash2 size={13} color="var(--accent-danger)" />
                             </button>
                           </div>
                         ) : (
@@ -683,16 +802,13 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Building size={14} color="#f59e0b" />
+              <Building size={14} color="var(--accent-warning)" />
               <span style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dim)' }}>Client Scope:</span>
               <select
                 className="glass-select"
                 style={{ padding: '0.35rem 0.65rem', fontSize: '0.8rem' }}
                 value={tenantFilter}
-                onChange={(e) => {
-                  setTenantFilter(e.target.value);
-                  loadScripts(e.target.value);
-                }}
+                onChange={(e) => setTenantFilter(e.target.value)}
               >
                 <option value="all">All Scopes (Global + Clients)</option>
                 <option value="global">Global Only</option>
@@ -716,19 +832,22 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                 const isSelected = selectedScript?.id === s.id;
                 const isEnabled = (s.enabled ?? 1) !== 0;
 
-                const roleBadgeColor =
-                  s.required_role === 'admin' ? '#ef4444' :
-                  s.required_role === 'readonly' ? '#10b981' : '#38bdf8';
+                const roleBadgeStyle =
+                  s.required_role === 'admin'
+                    ? { bg: 'rgba(239, 68, 68, 0.14)', color: 'var(--accent-danger)', border: 'rgba(239, 68, 68, 0.35)' }
+                    : s.required_role === 'readonly'
+                      ? { bg: 'rgba(16, 185, 129, 0.14)', color: 'var(--accent-success)', border: 'rgba(16, 185, 129, 0.35)' }
+                      : { bg: 'rgba(56, 189, 248, 0.14)', color: 'var(--primary)', border: 'rgba(56, 189, 248, 0.35)' };
 
                 return (
                   <div
                     key={s.id}
-                    onClick={() => { setSelectedScript(s); setRunResult(null); }}
+                    onClick={() => { applySelectedScript(s); setRunResult(null); }}
                     style={{
                       padding: '0.75rem 1rem',
                       borderRadius: '8px',
-                      background: isSelected ? 'rgba(0, 242, 254, 0.12)' : 'rgba(255, 255, 255, 0.03)',
-                      border: `1px solid ${isSelected ? 'rgba(0, 242, 254, 0.35)' : 'rgba(255, 255, 255, 0.06)'}`,
+                      background: isSelected ? 'var(--glass-bg-active)' : 'var(--surface-panel-muted)',
+                      border: `1px solid ${isSelected ? 'var(--primary)' : 'var(--glass-border)'}`,
                       cursor: 'pointer',
                       opacity: isEnabled ? 1 : 0.6,
                       transition: 'all 0.15s'
@@ -750,7 +869,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                             background: 'none',
                             border: 'none',
                             cursor: 'pointer',
-                            color: isEnabled ? '#10b981' : '#64748b',
+                            color: isEnabled ? 'var(--accent-success)' : 'var(--text-dim)',
                             padding: 0
                           }}
                         >
@@ -769,7 +888,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                           padding: '0.1rem 0.4rem',
                           borderRadius: '4px',
                           background: s.tenant_id ? 'rgba(245, 158, 11, 0.15)' : 'rgba(56, 189, 248, 0.15)',
-                          color: s.tenant_id ? '#fbbf24' : '#38bdf8',
+                          color: s.tenant_id ? 'var(--accent-warning)' : 'var(--primary)',
                           border: `1px solid ${s.tenant_id ? 'rgba(245, 158, 11, 0.3)' : 'rgba(56, 189, 248, 0.3)'}`,
                           fontWeight: 600
                         }}
@@ -781,16 +900,16 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                           fontSize: '0.62rem',
                           padding: '0.1rem 0.4rem',
                           borderRadius: '4px',
-                          background: `${roleBadgeColor}20`,
-                          color: roleBadgeColor,
-                          border: `1px solid ${roleBadgeColor}40`,
+                          background: roleBadgeStyle.bg,
+                          color: roleBadgeStyle.color,
+                          border: `1px solid ${roleBadgeStyle.border}`,
                           fontWeight: 600
                         }}
                       >
                         {s.required_role ? s.required_role.toUpperCase() : 'TECH'}
                       </span>
                       {!isEnabled && (
-                        <span style={{ fontSize: '0.62rem', color: '#f87171', marginLeft: 'auto', fontWeight: 600 }}>
+                        <span style={{ fontSize: '0.62rem', color: 'var(--accent-danger)', marginLeft: 'auto', fontWeight: 600 }}>
                           DISABLED
                         </span>
                       )}
@@ -808,11 +927,11 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
                       <h3 style={{ fontSize: '1.2rem', fontWeight: 600, margin: 0 }}>{selectedScript.name}</h3>
                       {(selectedScript.enabled ?? 1) === 0 ? (
-                        <span style={{ fontSize: '0.7rem', padding: '0.2rem 0.6rem', borderRadius: '4px', background: 'rgba(239, 68, 68, 0.2)', color: '#f87171', border: '1px solid rgba(239, 68, 68, 0.4)' }}>
+                        <span style={{ fontSize: '0.7rem', padding: '0.2rem 0.6rem', borderRadius: '4px', background: 'rgba(239, 68, 68, 0.2)', color: 'var(--accent-danger)', border: '1px solid rgba(239, 68, 68, 0.4)' }}>
                           Disabled
                         </span>
                       ) : (
-                        <span style={{ fontSize: '0.7rem', padding: '0.2rem 0.6rem', borderRadius: '4px', background: 'rgba(16, 185, 129, 0.2)', color: '#34d399', border: '1px solid rgba(16, 185, 129, 0.4)' }}>
+                        <span style={{ fontSize: '0.7rem', padding: '0.2rem 0.6rem', borderRadius: '4px', background: 'rgba(16, 185, 129, 0.2)', color: 'var(--accent-success)', border: '1px solid rgba(16, 185, 129, 0.4)' }}>
                           Active
                         </span>
                       )}
@@ -831,7 +950,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                           onClick={(e) => handleToggleEnabled(selectedScript, e)}
                           title={(selectedScript.enabled ?? 1) !== 0 ? 'Disable Script' : 'Enable Script'}
                         >
-                          {(selectedScript.enabled ?? 1) !== 0 ? <ToggleRight size={16} color="#10b981" /> : <ToggleLeft size={16} color="#64748b" />}
+                          {(selectedScript.enabled ?? 1) !== 0 ? <ToggleRight size={16} color="var(--accent-success)" /> : <ToggleLeft size={16} color="var(--text-dim)" />}
                           <span>{(selectedScript.enabled ?? 1) !== 0 ? 'Enabled' : 'Disabled'}</span>
                         </button>
                         <button
@@ -863,13 +982,13 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                         )}
                         {!selectedScript.is_builtin && (
                           <button className="btn-glass btn-icon" title="Delete Custom Script" onClick={handleDeleteSelectedScript}>
-                            <Trash2 size={14} color="#ef4444" />
+                            <Trash2 size={14} color="var(--accent-danger)" />
                           </button>
                         )}
                       </>
                     )}
                     <button className="btn-glass" onClick={handleCopyCode}>
-                      {copied ? <Check size={14} color="#10b981" /> : <Copy size={14} />}
+                      {copied ? <Check size={14} color="var(--accent-success)" /> : <Copy size={14} />}
                       <span>{copied ? 'Copied' : 'Copy'}</span>
                     </button>
                     {canMutate && (
@@ -910,7 +1029,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                         className="glass-select"
                         style={{ fontSize: '0.74rem' }}
                         value={editCfMode}
-                        onChange={(e) => setEditCfMode(e.target.value as any)}
+                        onChange={(e) => setEditCfMode(e.target.value as CustomFieldExtractMode)}
                       >
                         <option value="markers">Structured Field Output</option>
                         <option value="raw">Save Output to Field</option>
@@ -936,7 +1055,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                     </div>
                   </div>
                 ) : (
-                  <div className="terminal-window" style={{ height: '210px', color: '#7dd3fc', overflowY: 'auto' }}>
+                  <div className="terminal-window" style={{ height: '210px', overflowY: 'auto' }}>
                     {selectedScript.code}
                   </div>
                 )}
@@ -944,7 +1063,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                 {/* Script Parameters Form (if defined on script) */}
                 {activeParamDefs.length > 0 && (
                   <div style={{ background: 'rgba(56, 189, 248, 0.05)', border: '1px solid rgba(56, 189, 248, 0.25)', borderRadius: '8px', padding: '0.85rem' }}>
-                    <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#38bdf8', marginBottom: '0.55rem' }}>
+                    <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--primary)', marginBottom: '0.55rem' }}>
                       Script Input Parameters
                     </div>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem' }}>
@@ -990,7 +1109,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                 )}
 
                 {/* Execution Context & Parameters Bar */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 220px', gap: '1rem', background: 'rgba(255, 255, 255, 0.02)', padding: '0.85rem', borderRadius: '8px', border: '1px solid var(--glass-border)' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 220px', gap: '1rem', background: 'var(--surface-panel-muted)', padding: '0.85rem', borderRadius: '8px', border: '1px solid var(--glass-border)' }}>
                   <div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
                       <label style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-dim)' }}>
@@ -1109,8 +1228,8 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                             alignItems: 'center',
                             gap: '0.5rem',
                             padding: '0.5rem 0.75rem',
-                            background: isChecked ? 'rgba(0, 242, 254, 0.1)' : 'rgba(0, 0, 0, 0.2)',
-                            border: `1px solid ${isChecked ? 'rgba(0, 242, 254, 0.3)' : 'var(--glass-border)'}`,
+                            background: isChecked ? 'var(--glass-bg-active)' : 'var(--surface-panel-muted)',
+                            border: `1px solid ${isChecked ? 'var(--primary)' : 'var(--glass-border)'}`,
                             borderRadius: '6px',
                             cursor: 'pointer',
                             fontSize: '0.8rem'
@@ -1132,8 +1251,8 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                 {/* Mass Run Output Banner */}
                 {runResult && (
                   <div style={{ background: 'rgba(16, 185, 129, 0.12)', border: '1px solid rgba(16, 185, 129, 0.3)', padding: '0.85rem 1.25rem', borderRadius: '8px', display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                    <CheckCircle2 size={18} color="#10b981" />
-                    <div style={{ fontSize: '0.82rem', color: '#34d399' }}>
+                    <CheckCircle2 size={18} color="var(--accent-success)" />
+                    <div style={{ fontSize: '0.82rem', color: 'var(--accent-success)' }}>
                       Execution Dispatched: Script executed across <strong>{runResult.dispatchedCount} endpoints</strong> under <strong>{runAsContext.toUpperCase()}</strong> authority. Execution ID: <code>{runResult.executionId}</code>.
                     </div>
                   </div>
@@ -1166,7 +1285,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                           style={{
                             padding: '0.6rem 0.85rem',
                             borderRadius: '8px',
-                            background: 'rgba(0, 0, 0, 0.28)',
+                            background: 'var(--surface-panel-muted)',
                             border: '1px solid var(--glass-border)',
                             fontSize: '0.76rem'
                           }}
@@ -1175,12 +1294,12 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                             <span>
                               <strong>{ex.hostname || ex.device_id}</strong> • <code>{(ex.run_as || 'system').toUpperCase()}</code> • by {ex.triggered_by || 'Admin'}
                             </span>
-                            <span style={{ color: ex.status === 'completed' || ex.exit_code === 0 ? '#34d399' : '#fbbf24' }}>
+                            <span style={{ color: ex.status === 'completed' || ex.exit_code === 0 ? 'var(--accent-success)' : 'var(--accent-warning)' }}>
                               {ex.status || 'completed'} (exit {ex.exit_code ?? 0}) • {ex.executed_at ? new Date(ex.executed_at).toLocaleTimeString() : ''}
                             </span>
                           </div>
                           {ex.output_log && (
-                            <pre style={{ margin: 0, fontFamily: 'var(--font-mono)', fontSize: '0.72rem', color: '#cbd5e1', whiteSpace: 'pre-wrap' }}>
+                            <pre style={{ margin: 0, fontFamily: 'var(--font-mono)', fontSize: '0.72rem', color: 'var(--text-main)', whiteSpace: 'pre-wrap' }}>
                               {ex.output_log}
                             </pre>
                           )}
@@ -1222,8 +1341,8 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
               flexDirection: 'column',
               gap: '1.1rem',
               padding: '1.75rem',
-              border: '1px solid rgba(255, 255, 255, 0.15)',
-              boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.7)'
+              border: '1px solid var(--glass-border)',
+              boxShadow: '0 25px 50px -12px rgba(15, 23, 42, 0.35)'
             }}
             onClick={(e) => e.stopPropagation()}
           >
@@ -1325,9 +1444,9 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
               </div>
 
               {/* Typed Parameter Schema Builder */}
-              <div style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '0.8rem' }}>
+              <div style={{ background: 'var(--surface-panel-muted)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '0.8rem' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
-                  <span style={{ fontSize: '0.78rem', fontWeight: 600, color: '#38bdf8' }}>
+                  <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--primary)' }}>
                     Typed Runtime Variables (Optional)
                   </span>
                   <button
@@ -1374,7 +1493,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                       value={pd.type}
                       onChange={(e) => {
                         const copy = [...newParamDefs];
-                        copy[idx] = { ...copy[idx], type: e.target.value as any };
+                        copy[idx] = { ...copy[idx], type: e.target.value as NonNullable<ScriptParameterDef['type']> };
                         setNewParamDefs(copy);
                       }}
                     >
@@ -1399,7 +1518,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                       className="btn-glass btn-icon"
                       onClick={() => setNewParamDefs(newParamDefs.filter((_, i) => i !== idx))}
                     >
-                      <Trash2 size={12} color="#ef4444" />
+                      <Trash2 size={12} color="var(--accent-danger)" />
                     </button>
                   </div>
                 ))}
@@ -1447,7 +1566,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                   className="glass-select"
                   style={{ fontSize: '0.76rem' }}
                   value={newCfMode}
-                  onChange={(e) => setNewCfMode(e.target.value as any)}
+                  onChange={(e) => setNewCfMode(e.target.value as CustomFieldExtractMode)}
                 >
                   <option value="markers">Inline Markers (VITRINE_CF_SET)</option>
                   <option value="raw">Raw Output → Key</option>
@@ -1543,7 +1662,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                   <label style={{ fontSize: '0.78rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
                     Run As Context
                   </label>
-                  <select className="glass-select" value={schedRunAs} onChange={(e) => setSchedRunAs(e.target.value as any)}>
+                  <select className="glass-select" value={schedRunAs} onChange={(e) => setSchedRunAs(e.target.value as 'system' | 'user')}>
                     <option value="system">SYSTEM / root</option>
                     <option value="user">Interactive User</option>
                   </select>
@@ -1558,7 +1677,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                     className="glass-select"
                     value={schedTargetType}
                     onChange={(e) => {
-                      const tt = e.target.value as any;
+                      const tt = e.target.value as ScheduledAutomation['target_type'];
                       setSchedTargetType(tt);
                       if (tt === 'tenant') setSchedTargetId(tenants[0]?.id || '');
                       else if (tt === 'smart_group') setSchedTargetId(smartGroups[0]?.id || '');
@@ -1604,7 +1723,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
               <div>
                 <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                  <History size={18} color="#38bdf8" /> Script Version History — {selectedScript.name}
+                  <History size={18} color="var(--primary)" /> Script Version History — {selectedScript.name}
                 </h3>
                 <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
                   Review historical snapshots and restore any previous version with one click.
@@ -1635,7 +1754,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                         }}
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <strong style={{ fontSize: '0.82rem', color: '#38bdf8' }}>v{v.version_number}</strong>
+                          <strong style={{ fontSize: '0.82rem', color: 'var(--primary)' }}>v{v.version_number}</strong>
                           <span style={{ fontSize: '0.68rem', color: 'var(--text-dim)' }}>
                             {new Date(v.created_at).toLocaleDateString()}
                           </span>
@@ -1671,7 +1790,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                       </div>
                       <pre
                         className="terminal-window"
-                        style={{ margin: 0, maxHeight: '42vh', overflow: 'auto', fontSize: '0.76rem', color: '#7dd3fc', whiteSpace: 'pre-wrap' }}
+                        style={{ margin: 0, maxHeight: '42vh', overflow: 'auto', fontSize: '0.76rem', whiteSpace: 'pre-wrap' }}
                       >
                         {selectedCompareVersion.code}
                       </pre>
@@ -1683,6 +1802,30 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        isOpen={Boolean(confirmModal)}
+        onClose={() => {
+          if (!confirmBusy) setConfirmModal(null);
+        }}
+        onConfirm={async () => {
+          if (!confirmModal || confirmBusy) return;
+          setConfirmBusy(true);
+          try {
+            await confirmModal.onConfirm();
+          } finally {
+            if (mountedRef.current) {
+              setConfirmBusy(false);
+              setConfirmModal(null);
+            }
+          }
+        }}
+        title={confirmModal?.title || ''}
+        description={confirmModal?.description || ''}
+        confirmLabel={confirmModal?.confirmLabel || 'Confirm'}
+        variant={confirmModal?.variant || 'danger'}
+        loading={confirmBusy}
+      />
 
       <MfaChallengeModal
         isOpen={showSaveCodeMfa}

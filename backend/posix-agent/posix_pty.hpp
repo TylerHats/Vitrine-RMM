@@ -24,7 +24,27 @@ inline std::string detectActiveConsoleUserForPty() {
   return u;
 #else
   std::string u = trimStr(runSimpleCmd(
-    "(loginctl list-sessions --no-legend 2>/dev/null | awk '$3 != \"\" && $3 != \"root\" && $3 != \"gdm\" && $3 != \"lightdm\" && $3 != \"sddm\" {print $3; exit}'; "
+    "(for sid in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do "
+    "uname=''; sclass=''; sstate=''; sact=''; stype=''; "
+    "for kv in $(loginctl show-session \"$sid\" -p Name -p Class -p State -p Active -p Type 2>/dev/null); do "
+    "case \"$kv\" in "
+    "Name=*) uname=${kv#Name=};; Class=*) sclass=${kv#Class=};; "
+    "State=*) sstate=${kv#State=};; Active=*) sact=${kv#Active=};; Type=*) stype=${kv#Type=};; "
+    "esac; done; "
+    "if [ \"$sclass\" = \"user\" ] && { [ \"$sstate\" = \"active\" ] || [ \"$sact\" = \"yes\" ]; } && "
+    "{ [ \"$stype\" = \"wayland\" ] || [ \"$stype\" = \"x11\" ]; } && "
+    "[ -n \"$uname\" ] && [ \"$uname\" != \"root\" ] && [ \"$uname\" != \"gdm\" ] && [ \"$uname\" != \"lightdm\" ] && [ \"$uname\" != \"sddm\" ]; then "
+    "printf '%s\\n' \"$uname\"; exit 0; fi; done; "
+    "for sid in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do "
+    "uname=''; sclass=''; sstate=''; sact=''; "
+    "for kv in $(loginctl show-session \"$sid\" -p Name -p Class -p State -p Active 2>/dev/null); do "
+    "case \"$kv\" in "
+    "Name=*) uname=${kv#Name=};; Class=*) sclass=${kv#Class=};; "
+    "State=*) sstate=${kv#State=};; Active=*) sact=${kv#Active=};; "
+    "esac; done; "
+    "if [ \"$sclass\" = \"user\" ] && { [ \"$sstate\" = \"active\" ] || [ \"$sact\" = \"yes\" ]; } && "
+    "[ -n \"$uname\" ] && [ \"$uname\" != \"root\" ] && [ \"$uname\" != \"gdm\" ] && [ \"$uname\" != \"lightdm\" ] && [ \"$uname\" != \"sddm\" ]; then "
+    "printf '%s\\n' \"$uname\"; exit 0; fi; done; "
     "who 2>/dev/null | awk '$1 != \"\" && $1 != \"root\" {print $1; exit}') | head -n1"));
   return u;
 #endif
@@ -73,13 +93,13 @@ struct PosixPtySession {
   std::mutex* sendMtx = nullptr;
   pthread_t readerThread{};
   bool hasThread = false;
-  volatile bool closed = false;
+  std::atomic<bool> closed{false};
 };
 
 inline void posixPtySendSafe(PosixPtySession* s, const std::string& json) {
-  if (!s || !s->ws || s->closed) return;
+  if (!s || !s->ws || s->closed.load()) return;
   if (s->sendMtx) s->sendMtx->lock();
-  if (s->ws->connected) {
+  if (s->ws->connected.load()) {
     s->ws->sendText(json);
   }
   if (s->sendMtx) s->sendMtx->unlock();
@@ -89,7 +109,7 @@ inline void* posixPtyReaderProc(void* arg) {
   auto* s = reinterpret_cast<PosixPtySession*>(arg);
   if (!s) return nullptr;
   uint8_t buf[4096];
-  while (!s->closed && s->masterFd >= 0) {
+  while (!s->closed.load() && s->masterFd >= 0) {
     struct pollfd pfd{};
     pfd.fd = s->masterFd;
     pfd.events = POLLIN;
@@ -109,6 +129,7 @@ inline void* posixPtyReaderProc(void* arg) {
     }
     if (pfd.revents & POLLIN) {
       ssize_t n = ::read(s->masterFd, buf, sizeof(buf));
+      if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
       if (n <= 0) break;
       std::string b64 = base64Encode(buf, static_cast<size_t>(n));
       posixPtySendSafe(s, "{\"type\":\"pty_output\",\"ptyId\":\"" + jsonEscape(s->ptyId) + "\",\"dataB64\":\"" + b64 + "\"}");
@@ -154,12 +175,19 @@ class PosixPtyManager {
       dropPrivs = true;
     }
 
-    int mfd = ::posix_openpt(O_RDWR | O_NOCTTY);
+    int ptFlags = O_RDWR | O_NOCTTY;
+#ifdef O_CLOEXEC
+    ptFlags |= O_CLOEXEC;
+#endif
+    int mfd = ::posix_openpt(ptFlags);
     if (mfd < 0) return;
+    setFdCloexec(mfd);
     if (::grantpt(mfd) != 0 || ::unlockpt(mfd) != 0) {
       ::close(mfd);
       return;
     }
+    int mfl = ::fcntl(mfd, F_GETFL, 0);
+    if (mfl >= 0) ::fcntl(mfd, F_SETFL, mfl | O_NONBLOCK);
     char slaveName[128] = {0};
 #ifdef __APPLE__
     if (::ptsname_r(mfd, slaveName, sizeof(slaveName)) != 0) {
@@ -182,6 +210,34 @@ class PosixPtyManager {
     wsz.ws_row = static_cast<unsigned short>(std::max(10, std::min(200, rows)));
     ::ioctl(mfd, TIOCSWINSZ, &wsz);
 
+    // Prepare child shell binary, args, and environment strictly BEFORE fork()
+    std::string shBin = "/bin/bash";
+    if (shell == "zsh" && ::access("/bin/zsh", X_OK) == 0) shBin = "/bin/zsh";
+    else if (shell == "sh" || ::access("/bin/bash", X_OK) != 0) shBin = "/bin/sh";
+
+    std::map<std::string, std::string> envOverrides;
+    envOverrides["TERM"] = "xterm-256color";
+    if (dropPrivs) {
+      envOverrides["HOME"] = targetHome;
+      envOverrides["USER"] = targetUser;
+      envOverrides["LOGNAME"] = targetUser;
+#ifndef __APPLE__
+      std::string xdgDir = "/run/user/" + std::to_string(static_cast<unsigned long>(targetUid));
+      struct stat stRun{};
+      if (::stat(xdgDir.c_str(), &stRun) == 0 && S_ISDIR(stRun.st_mode)) {
+        envOverrides["XDG_RUNTIME_DIR"] = xdgDir;
+        std::string dbusSock = xdgDir + "/bus";
+        if (::access(dbusSock.c_str(), R_OK) == 0) {
+          envOverrides["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + dbusSock;
+        }
+      }
+#endif
+    }
+    std::vector<std::string> childEnvStorage;
+    std::vector<char*> childEnvp;
+    buildMergedEnv(envOverrides, childEnvStorage, childEnvp);
+    const char* childArgv[] = {shBin.c_str(), "-i", nullptr};
+
     pid_t pid = ::fork();
     if (pid < 0) {
       ::close(mfd);
@@ -190,45 +246,32 @@ class PosixPtyManager {
     if (pid == 0) {
       ::close(mfd);
       ::setsid();
-      int sfd = ::open(slaveName, O_RDWR);
+      int sfdFlags = O_RDWR;
+#ifdef O_CLOEXEC
+      sfdFlags |= O_CLOEXEC;
+#endif
+      int sfd = ::open(slaveName, sfdFlags);
       if (sfd < 0) ::_exit(126);
+      setFdCloexec(sfd);
 #ifdef TIOCSCTTY
       ::ioctl(sfd, TIOCSCTTY, 0);
 #endif
       ::dup2(sfd, STDIN_FILENO);
       ::dup2(sfd, STDOUT_FILENO);
       ::dup2(sfd, STDERR_FILENO);
-      if (sfd > STDERR_FILENO) ::close(sfd);
+      closeAllFdsFrom(STDERR_FILENO + 1);
 
       if (dropPrivs) {
-        ::initgroups(targetUser.c_str(), targetGid);
+        if (::initgroups(targetUser.c_str(), targetGid) != 0) {
+          ::_exit(126);
+        }
         if (::setgid(targetGid) != 0 || ::setuid(targetUid) != 0) {
           ::_exit(126);
         }
-        ::setenv("HOME", targetHome.c_str(), 1);
-        ::setenv("USER", targetUser.c_str(), 1);
-        ::setenv("LOGNAME", targetUser.c_str(), 1);
-#ifndef __APPLE__
-        std::string xdgDir = "/run/user/" + std::to_string(static_cast<unsigned long>(targetUid));
-        struct stat stRun{};
-        if (::stat(xdgDir.c_str(), &stRun) == 0 && S_ISDIR(stRun.st_mode)) {
-          ::setenv("XDG_RUNTIME_DIR", xdgDir.c_str(), 1);
-          std::string dbusSock = xdgDir + "/bus";
-          if (::access(dbusSock.c_str(), R_OK) == 0) {
-            std::string busUri = "unix:path=" + dbusSock;
-            ::setenv("DBUS_SESSION_BUS_ADDRESS", busUri.c_str(), 1);
-          }
-        }
-#endif
         (void)::chdir(targetHome.c_str());
       }
 
-      ::setenv("TERM", "xterm-256color", 1);
-      std::string shBin = "/bin/bash";
-      if (shell == "zsh" && ::access("/bin/zsh", X_OK) == 0) shBin = "/bin/zsh";
-      else if (shell == "sh" || ::access("/bin/bash", X_OK) != 0) shBin = "/bin/sh";
-      const char* argv[] = {shBin.c_str(), "-i", nullptr};
-      ::execv(shBin.c_str(), const_cast<char* const*>(argv));
+      ::execve(shBin.c_str(), const_cast<char* const*>(childArgv), childEnvp.data());
       ::_exit(127);
     }
 
@@ -256,10 +299,22 @@ class PosixPtyManager {
     for (auto* s : sessions_) {
       if (s->ptyId == ptyId && s->masterFd >= 0) {
         size_t off = 0;
+        int64_t deadline = getMonotonicMs() + 2000;
         while (off < raw.size()) {
           ssize_t n = ::write(s->masterFd, raw.data() + off, raw.size() - off);
-          if (n <= 0) break;
-          off += static_cast<size_t>(n);
+          if (n > 0) {
+            off += static_cast<size_t>(n);
+            continue;
+          }
+          if (n < 0 && errno == EINTR) continue;
+          if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int64_t rem = deadline - getMonotonicMs();
+            if (rem <= 0) break;
+            struct pollfd pfd{s->masterFd, POLLOUT, 0};
+            if (::poll(&pfd, 1, static_cast<int>(rem)) <= 0) break;
+            continue;
+          }
+          break;
         }
         break;
       }
@@ -298,18 +353,25 @@ class PosixPtyManager {
  private:
   void destroySession(PosixPtySession* s) {
     if (!s) return;
-    s->closed = true;
-    if (s->masterFd >= 0) { ::close(s->masterFd); s->masterFd = -1; }
+    s->closed.store(true);
     if (s->pid > 0) {
+      ::kill(-s->pid, SIGHUP);
       ::kill(s->pid, SIGHUP);
+      ::kill(-s->pid, SIGKILL);
       ::kill(s->pid, SIGKILL);
-      int st = 0;
-      ::waitpid(s->pid, &st, WNOHANG);
-      s->pid = -1;
     }
     if (s->hasThread) {
       ::pthread_join(s->readerThread, nullptr);
       s->hasThread = false;
+    }
+    if (s->masterFd >= 0) {
+      ::close(s->masterFd);
+      s->masterFd = -1;
+    }
+    if (s->pid > 0) {
+      int st = 0;
+      while (::waitpid(s->pid, &st, 0) < 0 && errno == EINTR) {}
+      s->pid = -1;
     }
     delete s;
   }

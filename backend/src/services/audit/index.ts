@@ -19,18 +19,35 @@ function getAuditHmacKey(): Buffer {
   return key;
 }
 
-export function computeAuditRowHash(params: {
-  seqNum: number;
-  prevHash: string;
-  id: string;
-  timestamp: string;
-  username: string;
-  deviceId: string | null;
-  action: string;
-  details: string;
-}): string {
-  const payload = [
-    String(params.seqNum),
+export function computeAuditRowHash(
+  params: {
+    seqNum: number;
+    prevHash: string;
+    id: string;
+    timestamp: string;
+    username: string;
+    deviceId: string | null;
+    action: string;
+    details: string;
+  },
+  version: 'v1' | 'v2' = 'v2'
+): string {
+  if (version === 'v1') {
+    const legacyPayload = [
+      String(params.seqNum),
+      params.prevHash,
+      params.id,
+      params.timestamp,
+      params.username,
+      params.deviceId || '',
+      params.action,
+      params.details
+    ].join('|');
+    return crypto.createHmac('sha256', getAuditHmacKey()).update(legacyPayload, 'utf8').digest('hex');
+  }
+  // Canonical JSON framing prevents delimiter collision when details/username contain `|`.
+  const canonicalPayload = JSON.stringify([
+    params.seqNum,
     params.prevHash,
     params.id,
     params.timestamp,
@@ -38,8 +55,13 @@ export function computeAuditRowHash(params: {
     params.deviceId || '',
     params.action,
     params.details
-  ].join('|');
-  return crypto.createHmac('sha256', getAuditHmacKey()).update(payload, 'utf8').digest('hex');
+  ]);
+  return `v2:${crypto.createHmac('sha256', getAuditHmacKey()).update(canonicalPayload, 'utf8').digest('hex')}`;
+}
+
+function isSealedAuditHash(hash?: string | null): boolean {
+  const h = String(hash || '');
+  return h.startsWith('v2:') || /^[0-9a-f]{64}$/i.test(h);
 }
 
 export function sealAuditRowByRowId(rowid: number | bigint): void {
@@ -49,7 +71,7 @@ export function sealAuditRowByRowId(rowid: number | bigint): void {
   const row = handle
     .prepare('SELECT rowid, id, username, device_id, action, details, timestamp, row_hash FROM audit_logs WHERE rowid = ?')
     .get(rowid) as any;
-  if (!row || (row.row_hash && String(row.row_hash).length === 64)) return;
+  if (!row || isSealedAuditHash(row.row_hash)) return;
 
   const prevRow = handle
     .prepare("SELECT COALESCE(seq_num, 0) as seq_num, row_hash FROM audit_logs WHERE row_hash IS NOT NULL AND row_hash != '' ORDER BY seq_num DESC, rowid DESC LIMIT 1")
@@ -58,16 +80,19 @@ export function sealAuditRowByRowId(rowid: number | bigint): void {
   const seqNum = (prevRow?.seq_num || 0) + 1;
   const prevHash = prevRow?.row_hash || GENESIS_PREV_HASH;
   const ts = String(row.timestamp || new Date().toISOString());
-  const rowHash = computeAuditRowHash({
-    seqNum,
-    prevHash,
-    id: String(row.id),
-    timestamp: ts,
-    username: String(row.username || ''),
-    deviceId: row.device_id ? String(row.device_id) : null,
-    action: String(row.action || ''),
-    details: String(row.details || '')
-  });
+  const rowHash = computeAuditRowHash(
+    {
+      seqNum,
+      prevHash,
+      id: String(row.id),
+      timestamp: ts,
+      username: String(row.username || ''),
+      deviceId: row.device_id ? String(row.device_id) : null,
+      action: String(row.action || ''),
+      details: String(row.details || '')
+    },
+    'v2'
+  );
 
   handle.prepare('UPDATE audit_logs SET seq_num = ?, prev_hash = ?, row_hash = ? WHERE rowid = ?').run(
     seqNum,
@@ -88,7 +113,7 @@ export function backfillAuditLogChain(): number {
       sealAuditRowByRowId(r.rowid);
     }
   });
-  tx();
+  tx.immediate();
   return unsealed.length;
 }
 
@@ -128,18 +153,23 @@ export function verifyAuditLogChain(): {
       };
     }
 
-    const expectedHash = computeAuditRowHash({
-      seqNum: actualSeq,
-      prevHash: String(r.prev_hash),
-      id: String(r.id),
-      timestamp: String(r.timestamp),
-      username: String(r.username),
-      deviceId: r.device_id ? String(r.device_id) : null,
-      action: String(r.action),
-      details: String(r.details)
-    });
+    const rowHashStr = String(r.row_hash);
+    const hashVersion: 'v1' | 'v2' = rowHashStr.startsWith('v2:') ? 'v2' : 'v1';
+    const expectedHash = computeAuditRowHash(
+      {
+        seqNum: actualSeq,
+        prevHash: String(r.prev_hash),
+        id: String(r.id),
+        timestamp: String(r.timestamp),
+        username: String(r.username),
+        deviceId: r.device_id ? String(r.device_id) : null,
+        action: String(r.action),
+        details: String(r.details)
+      },
+      hashVersion
+    );
 
-    const aBuf = Buffer.from(String(r.row_hash), 'utf8');
+    const aBuf = Buffer.from(rowHashStr, 'utf8');
     const bBuf = Buffer.from(expectedHash, 'utf8');
     if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
       return {
@@ -174,7 +204,8 @@ export function verifyAuditLogChain(): {
 registerAuditRowSealer((rowid) => {
   try {
     sealAuditRowByRowId(rowid);
-  } catch {
-    // Non-fatal fallback
+  } catch (err: any) {
+    console.error('[audit] Failed to seal audit log row:', rowid, err?.message || err);
+    throw err;
   }
 });

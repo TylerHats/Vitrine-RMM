@@ -120,7 +120,12 @@ if [ "$USE_LLVM_UCRT" -eq 1 ]; then
     -D__USE_MINGW_ANSI_STDIO=0
     -Wall
     -Wextra
+    -Wformat
+    -Wformat-security
     -Wno-unused-parameter
+    -fstack-protector-strong
+    -ftrivial-auto-var-init=zero
+    -fno-strict-overflow
     -nostdlib
     -Wl,--subsystem,windows
     -Wl,-e,wWinMainCRTStartup

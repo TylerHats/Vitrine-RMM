@@ -9,13 +9,22 @@ import {
   APP_VERSION,
   APP_SCHEMA_VERSION,
   APP_INSTALLED_COMMIT,
+  DATA_DIR_PATH,
   runDatabaseMigrations,
   isRunningInDocker
 } from '../../db/index.js';
 import { backupService } from '../backup/index.js';
 import { installerGenerator } from '../agent/installerGenerator.js';
+import { codeSigningService } from '../signing/index.js';
 import { sendAlertEmailUsingStoredSettings } from '../smtp/index.js';
 import { safeOutboundFetch } from '../vault/index.js';
+import {
+  clearOtaPlatformCache,
+  compareSemver,
+  pushAgentUpdatesForScope,
+  resolveOtaPlatformMeta
+} from './agentRollout.js';
+import { invalidateOtaShaCache } from '../agent/checkinProcessor.js';
 
 const execFileAsync = util.promisify(execFile);
 
@@ -34,25 +43,20 @@ export interface ReleaseInfo {
   version: string;
   tag: string;
   commitSha: string;
+  dockerTag?: string;
   publishedAt: string;
   schemaVersion: number;
   title: string;
   releaseNotes: string;
 }
 
-const GITHUB_REPO = process.env.VITRINE_GITHUB_REPO || 'TylerHats/Vitrine-RMM';
+const RAW_GITHUB_REPO = String(process.env.VITRINE_GITHUB_REPO || 'TylerHats/Vitrine-RMM').trim();
+const GITHUB_REPO =
+  /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(RAW_GITHUB_REPO) && !RAW_GITHUB_REPO.includes('..')
+    ? RAW_GITHUB_REPO
+    : 'TylerHats/Vitrine-RMM';
 
 export { isRunningInDocker };
-
-function compareSemver(a: string, b: string): number {
-  const cleanA = String(a || '0.0.0').replace(/^v/i, '').split('-')[0].split('.').map((n) => parseInt(n, 10) || 0);
-  const cleanB = String(b || '0.0.0').replace(/^v/i, '').split('-')[0].split('.').map((n) => parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) {
-    const diff = (cleanA[i] || 0) - (cleanB[i] || 0);
-    if (diff !== 0) return diff > 0 ? 1 : -1;
-  }
-  return 0;
-}
 
 // Baseline release metadata used before/without GitHub API connectivity
 function buildBaselineCommits(): CommitInfo[] {
@@ -68,7 +72,7 @@ function buildBaselineCommits(): CommitInfo[] {
       sha: APP_INSTALLED_COMMIT,
       date: new Date().toISOString(),
       author: 'Vitrine Release Channel',
-      message: `Vitrine RMM v${APP_VERSION} — OEM warranty integrations, two-way remote consent, platform performance & security hardening`,
+      message: `Vitrine RMM v${APP_VERSION} — Native Remote Control & Theme Parity, Fast VFT1 Transfers, Dual-Channel Updater & Platform Hardening`,
       schemaVersion: APP_SCHEMA_VERSION
     }
   ];
@@ -129,13 +133,14 @@ const BASELINE_STABLE_RELEASES: ReleaseInfo[] = [
     version: APP_VERSION,
     tag: `v${APP_VERSION}`,
     commitSha: APP_INSTALLED_COMMIT,
+    dockerTag: `tylerhats/vitrine-rmm:${APP_VERSION}`,
     publishedAt: new Date().toISOString(),
     schemaVersion: APP_SCHEMA_VERSION,
-    title: `Vitrine RMM v${APP_VERSION} — OEM Warranty Connectors, Two-Way Remote Consent & Product Polish`,
+    title: `Vitrine RMM v${APP_VERSION} — Native Remote Control & Theme Parity, Fast VFT1 Transfers, Dual-Channel Updater & Platform Hardening`,
     releaseNotes: `### Highlights in v${APP_VERSION} (Stable Release)
-- **Standalone Operation & Native Remote Control**: Attended sessions, isolated Ghost Sessions, and automated session recording across Windows, Linux, and macOS endpoints.
-- **Two-Way Remote Consent & OEM Warranty Integrations**: Real endpoint Allow/Deny approval dialogs with role/lock-screen bypass policies, plus Dell, Lenovo, and HP warranty connectors with manual override support.
-- **Security, Scalability & Product Polish**: Enterprise-grade RBAC isolation, indexed high-scale fleet telemetry, response compression, and refined administrative workflows.`
+- **Native Remote Control & Cross-OS Theme Parity**: WinUI3/HKL Autotype, multi-monitor & Session-0 SendSAS, GNOME/KDE Wayland ScreenCast + PipeWire capture, OS Dark/Light detection with Admin Policy override across Windows/Linux/macOS, interactive Ghost GUI sessions, and async-race-free server-side VP8 .webm recording.
+- **Fast VFT1 Transfers, Dual-Channel Updater & Rollout Policies**: 256 KiB WSS binary file transfers (up to 2 GiB) with HTTP Range downloads, Stable/Alpha commit parity with Pre-DB boot watchdog rollback, hierarchical agent rollout policies, and branded Windows PE SHA-256 parity.
+- **Enterprise Hardening & Modular Vault**: VITRINE_MASTER_KEY_FILE Docker Secrets, HKDF vault subkeys, v2: canonical HMAC audit logs, 22-permission RBAC, Restic restore path hardening, and 40 regression tests.`
   }
 ];
 
@@ -144,12 +149,12 @@ export class SystemUpdaterService {
   private cachedReleases: ReleaseInfo[] = [...BASELINE_STABLE_RELEASES];
   private lastUpstreamFetchMs = 0;
   private upstreamSource: 'github_live' | 'local_git' = 'local_git';
+  private operationInProgress = false;
 
   public async refreshUpstreamCatalog(force = false): Promise<void> {
     if (!force && Date.now() - this.lastUpstreamFetchMs < 15 * 60_000) {
       return;
     }
-    this.lastUpstreamFetchMs = Date.now();
 
     try {
       const headers: Record<string, string> = {
@@ -157,16 +162,38 @@ export class SystemUpdaterService {
         'User-Agent': `Vitrine-RMM/${APP_VERSION}`
       };
 
-      const [relRes, comRes] = await Promise.allSettled([
-        safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=10`, {
+      const [relRes, comRes, tagRes] = await Promise.allSettled([
+        safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=30`, {
           headers,
           timeoutMs: 4500
         }),
-        safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/commits?sha=main&per_page=15`, {
+        safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/commits?sha=main&per_page=30`, {
+          headers,
+          timeoutMs: 4500
+        }),
+        safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/tags?per_page=30`, {
           headers,
           timeoutMs: 4500
         })
       ]);
+
+      let fetchedOk = false;
+      const tagCommitMap = new Map<string, string>();
+      if (tagRes.status === 'fulfilled' && tagRes.value.ok) {
+        try {
+          const tagsJson = JSON.parse(tagRes.value.body.toString('utf8')) as any[];
+          if (Array.isArray(tagsJson)) {
+            for (const t of tagsJson) {
+              const tName = String(t?.name || '').trim();
+              const tSha = String(t?.commit?.sha || '').trim().slice(0, 7).toLowerCase();
+              if (tName && /^[0-9a-f]{7}$/i.test(tSha)) {
+                tagCommitMap.set(tName, tSha);
+                tagCommitMap.set(tName.toLowerCase(), tSha);
+              }
+            }
+          }
+        } catch {}
+      }
 
       if (comRes.status === 'fulfilled' && comRes.value.ok) {
         const comJson = JSON.parse(comRes.value.body.toString('utf8')) as any[];
@@ -183,6 +210,7 @@ export class SystemUpdaterService {
               schemaVersion: APP_SCHEMA_VERSION
             }));
           this.upstreamSource = 'github_live';
+          fetchedOk = true;
         }
       }
 
@@ -192,10 +220,8 @@ export class SystemUpdaterService {
           const stableOnly = relJson.filter((r) => !r.draft && !r.prerelease);
           if (stableOnly.length > 0) {
             this.cachedReleases = stableOnly
-              .slice()
-              .reverse()
               .map((r: any) => {
-                const tag = String(r.tag_name || 'v3.0.0').trim();
+                const tag = String(r.tag_name || 'v3.2.0').trim();
                 const ver = tag.replace(/^v/i, '');
                 const rawTargetCommitish = String(r.target_commitish || '').trim();
                 const isHexCommitSha = /^[0-9a-f]{7,40}$/i.test(rawTargetCommitish);
@@ -205,25 +231,37 @@ export class SystemUpdaterService {
                     c.message.includes(`v${ver}`) ||
                     (isHexCommitSha && c.sha.toLowerCase() === rawTargetCommitish.slice(0, 7).toLowerCase())
                 );
-                const resolvedCommitSha = isHexCommitSha
-                  ? rawTargetCommitish.slice(0, 7)
-                  : matchedFromCommits?.sha || tag;
+                const resolvedCommitSha =
+                  tagCommitMap.get(tag) ||
+                  tagCommitMap.get(tag.toLowerCase()) ||
+                  (isHexCommitSha ? rawTargetCommitish.slice(0, 7) : matchedFromCommits?.sha || tag);
                 return {
                   version: ver,
                   tag,
                   commitSha: resolvedCommitSha,
+                  dockerTag: `tylerhats/vitrine-rmm:${ver}`,
                   publishedAt: String(r.published_at || new Date().toISOString()),
                   schemaVersion: APP_SCHEMA_VERSION,
                   title: String(r.name || `Vitrine RMM ${tag}`),
                   releaseNotes: String(r.body || '')
                 };
+              })
+              .sort((a, b) => {
+                const cmp = compareSemver(a.version, b.version);
+                if (cmp !== 0) return cmp;
+                return Date.parse(a.publishedAt) - Date.parse(b.publishedAt);
               });
             this.upstreamSource = 'github_live';
+            fetchedOk = true;
           }
         }
       }
+
+      if (fetchedOk) {
+        this.lastUpstreamFetchMs = Date.now();
+      }
     } catch {
-      // Offline or rate-limited: retain baseline catalog
+      // Offline or rate-limited: retain baseline catalog without advancing fetch cooldown
     }
   }
 
@@ -257,22 +295,49 @@ export class SystemUpdaterService {
         schemaVersion: APP_SCHEMA_VERSION
       };
 
-    const currentIdx = this.findCommitIndex(installedCommit);
-    const latestStableIdx = this.findCommitIndex(latestStable.commitSha);
+    const latestStableCommitShort = String(latestStable.commitSha || '').slice(0, 7).toLowerCase();
+    const latestAlphaShaShort = String(latestAlpha.sha || '').slice(0, 7).toLowerCase();
+    const matchesLatestStableVersion = installedVersion === latestStable.version;
+    const isTagForLatestStable =
+      matchesLatestStableVersion &&
+      (installedCommit.toLowerCase() === String(latestStable.tag || '').toLowerCase() ||
+        installedCommit.toLowerCase() === `v${installedVersion}`.toLowerCase());
+    const normalizedInstalledCommit =
+      isTagForLatestStable && /^[0-9a-f]{7,}$/i.test(latestStableCommitShort)
+        ? latestStableCommitShort
+        : /^[0-9a-f]{7,}$/i.test(installedCommit)
+          ? installedCommit.slice(0, 7).toLowerCase()
+          : installedCommit.toLowerCase();
+
+    const stableMatchesAlpha = Boolean(
+      latestStableCommitShort &&
+        latestAlphaShaShort &&
+        latestStableCommitShort === latestAlphaShaShort &&
+        !/^v\d+\./i.test(latestStableCommitShort)
+    );
+
+    const currentIdx = this.findCommitIndex(normalizedInstalledCommit);
+    const latestStableIdx = this.findCommitIndex(latestStableCommitShort);
     const latestAlphaIdx = this.cachedCommits.length - 1;
 
-    const pendingAlphaCommits =
-      currentIdx >= 0
+    const alphaAlreadyMatchesLatest = Boolean(
+      latestAlphaShaShort && normalizedInstalledCommit && normalizedInstalledCommit === latestAlphaShaShort
+    );
+    const pendingAlphaCommits = alphaAlreadyMatchesLatest
+      ? []
+      : currentIdx >= 0
         ? this.cachedCommits.slice(currentIdx + 1).reverse()
-        : installedCommit.slice(0, 7) === latestAlpha.sha.slice(0, 7)
-          ? []
-          : this.cachedCommits.slice(-3).reverse();
+        : this.cachedCommits.slice(-3).reverse();
 
-    // Determine Alpha -> Stable eligibility safely even if commit SHAs came from a tag
+    // Determine Alpha -> Stable eligibility safely even if commit SHAs came from a tag or fell off the recent commit list
     const isInstalledAlphaBuild = installedVersion.includes('-alpha');
     let canSwitchAlphaToStable = true;
     if (channel === 'alpha' || isInstalledAlphaBuild) {
-      if (currentIdx >= 0 && latestStableIdx >= 0) {
+      if (stableMatchesAlpha && alphaAlreadyMatchesLatest) {
+        canSwitchAlphaToStable = true;
+      } else if (compareSemver(installedVersion, latestStable.version) < 0) {
+        canSwitchAlphaToStable = true;
+      } else if (currentIdx >= 0 && latestStableIdx >= 0) {
         canSwitchAlphaToStable = currentIdx <= latestStableIdx;
       } else {
         canSwitchAlphaToStable = compareSemver(installedVersion, latestStable.version) <= 0 && !isInstalledAlphaBuild;
@@ -287,15 +352,31 @@ export class SystemUpdaterService {
     if (channel === 'stable') {
       updateAvailable = compareSemver(installedVersion, latestStable.version) < 0;
     } else {
-      if (currentIdx >= 0) {
+      if (alphaAlreadyMatchesLatest) {
+        updateAvailable = false;
+      } else if (currentIdx >= 0) {
         updateAvailable = currentIdx < latestAlphaIdx;
       } else {
-        updateAvailable = installedCommit.slice(0, 7).toLowerCase() !== latestAlpha.sha.slice(0, 7).toLowerCase();
+        updateAvailable = normalizedInstalledCommit !== latestAlphaShaShort;
       }
     }
 
     const history = db.prepare('SELECT * FROM system_updates ORDER BY executed_at DESC LIMIT 20').all();
+    const lastCompletedUpdate = db
+      .prepare(
+        "SELECT id, from_version, to_version, from_commit, to_commit, backup_id, executed_at FROM system_updates WHERE status = 'completed' ORDER BY executed_at DESC LIMIT 1"
+      )
+      .get() as any;
+    const canRollback = Boolean(
+      deploymentMode === 'bare_metal' &&
+        lastCompletedUpdate &&
+        (lastCompletedUpdate.from_commit || lastCompletedUpdate.backup_id)
+    );
     const dbNewerThanSoftware = installedSchemaVersion > APP_SCHEMA_VERSION;
+    const dockerImageRef =
+      channel === 'alpha'
+        ? 'tylerhats/vitrine-rmm:alpha'
+        : latestStable.dockerTag || `tylerhats/vitrine-rmm:${latestStable.version}`;
 
     return {
       channel,
@@ -305,13 +386,26 @@ export class SystemUpdaterService {
         deploymentMode === 'docker'
           ? 'docker compose pull && docker compose up -d'
           : null,
+      dockerImageRef,
+      stableMatchesAlpha,
+      canRollback,
+      lastCompletedUpdate: lastCompletedUpdate || null,
+      serverCompatibility: {
+        serverVersion: APP_VERSION,
+        protocolVersion: 2,
+        supportedProtocolVersions: [1, 2],
+        minSupportedAgentVersion: '2.4.0'
+      },
       installedVersion,
       installedCommit,
       installedSchemaVersion,
       targetSoftwareSchemaVersion: APP_SCHEMA_VERSION,
       dbNewerThanSoftware,
       updateAvailable,
-      latestStable,
+      latestStable: {
+        ...latestStable,
+        dockerTag: latestStable.dockerTag || `tylerhats/vitrine-rmm:${latestStable.version}`
+      },
       latestAlpha,
       stableReleases: [...this.cachedReleases].reverse(),
       pendingAlphaCommits,
@@ -321,6 +415,7 @@ export class SystemUpdaterService {
       preferences: {
         autoBackup: Boolean(settings.update_auto_backup ?? 1),
         autoRollback: Boolean(settings.update_auto_rollback ?? 1),
+        autoPushAgents: Boolean(settings.update_auto_push_agents ?? 1),
         notifyWebUi: Boolean(settings.update_notify_webui ?? 1),
         notifyEmail: Boolean(settings.update_notify_email ?? 1),
         createPsaTicket: Boolean(settings.update_create_psa_ticket ?? 1)
@@ -417,21 +512,275 @@ export class SystemUpdaterService {
     };
   }
 
+  private getWatchdogFilePath(): string {
+    return path.join(DATA_DIR_PATH, 'pending-update-watchdog.json');
+  }
+
+  private getWatchdogFileCandidates(): string[] {
+    return [this.getWatchdogFilePath(), path.join(DATA_DIR_PATH, '.boot-watchdog.json')];
+  }
+
+  private findActiveWatchdogFile(): string | null {
+    for (const p of this.getWatchdogFileCandidates()) {
+      try {
+        if (fs.existsSync(p) && !fs.lstatSync(p).isSymbolicLink()) return p;
+      } catch {}
+    }
+    return null;
+  }
+
+  private removeWatchdogFiles(): void {
+    for (const p of this.getWatchdogFileCandidates()) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {}
+    }
+  }
+
+  private resolveAutoRollbackFlag(parsed: any): boolean {
+    if (typeof parsed?.autoRollback === 'boolean') {
+      return parsed.autoRollback;
+    }
+    try {
+      const settings = (db.prepare('SELECT update_auto_rollback FROM settings WHERE id = 1').get() || {}) as {
+        update_auto_rollback?: number;
+      };
+      return settings.update_auto_rollback !== 0;
+    } catch {
+      return true;
+    }
+  }
+
+  public async checkPendingBootWatchdogBeforeDb(): Promise<{
+    active: boolean;
+    shouldRollback: boolean;
+    rolledBack: boolean;
+    restartScheduled?: boolean;
+    data?: {
+      updateId?: string;
+      fromCommit?: string;
+      toCommit?: string;
+      fromVersion?: string;
+      toVersion?: string;
+      backupId?: string | null;
+      bootAttempts?: number;
+    };
+  }> {
+    const wfPath = this.findActiveWatchdogFile();
+    if (!wfPath) return { active: false, shouldRollback: false, rolledBack: false };
+    let parsed: any;
+    try {
+      parsed = JSON.parse(fs.readFileSync(wfPath, 'utf8'));
+    } catch {
+      return { active: false, shouldRollback: false, rolledBack: false };
+    }
+
+    const attempts = Number(parsed?.bootAttempts || 0) + 1;
+    parsed.bootAttempts = attempts;
+    parsed.preDbCheckedPid = process.pid;
+    try {
+      const tmpPath = `${wfPath}.tmp.${crypto.randomUUID()}`;
+      fs.writeFileSync(tmpPath, JSON.stringify(parsed, null, 2), { mode: 0o600 });
+      fs.renameSync(tmpPath, wfPath);
+    } catch {
+      try {
+        fs.writeFileSync(wfPath, JSON.stringify(parsed, null, 2), { mode: 0o600 });
+      } catch {}
+    }
+
+    const autoRollback = this.resolveAutoRollbackFlag(parsed);
+    const shouldRollback = autoRollback && attempts >= 2;
+    if (!shouldRollback) {
+      return { active: true, shouldRollback: false, rolledBack: false, data: parsed };
+    }
+
+    let rolledBack = false;
+    let restartScheduled = false;
+    try {
+      const rbRes = await this.executeRollback({
+        backupId: parsed?.backupId || undefined,
+        targetCommit: parsed?.fromCommit,
+        actorUsername: 'watchdog'
+      });
+      rolledBack = Boolean(rbRes?.success);
+      restartScheduled = Boolean(rbRes?.restartScheduled);
+    } catch (err: any) {
+      console.error('[Vitrine RMM] Pre-DB boot watchdog rollback failed:', err?.message || err);
+    }
+
+    return {
+      active: true,
+      shouldRollback: true,
+      rolledBack,
+      restartScheduled,
+      data: parsed
+    };
+  }
+
+  public recordBootAttemptFromWatchdog(): {
+    active: boolean;
+    shouldRollback: boolean;
+    data?: {
+      updateId?: string;
+      fromCommit?: string;
+      toCommit?: string;
+      fromVersion?: string;
+      toVersion?: string;
+      backupId?: string | null;
+      bootAttempts?: number;
+    };
+  } {
+    const wfPath = this.findActiveWatchdogFile();
+    if (!wfPath) return { active: false, shouldRollback: false };
+    try {
+      const parsed = JSON.parse(fs.readFileSync(wfPath, 'utf8'));
+      let attempts = Number(parsed?.bootAttempts || 0);
+      if (parsed?.preDbCheckedPid !== process.pid) {
+        attempts += 1;
+        parsed.bootAttempts = attempts;
+        fs.writeFileSync(wfPath, JSON.stringify(parsed, null, 2), { mode: 0o600 });
+      }
+      const autoRollback = this.resolveAutoRollbackFlag(parsed);
+      return {
+        active: true,
+        shouldRollback: autoRollback && attempts >= 2,
+        data: parsed
+      };
+    } catch {
+      return { active: false, shouldRollback: false };
+    }
+  }
+
+  public markPostRestartHealthy(): void {
+    const wfPath = this.findActiveWatchdogFile();
+    if (wfPath) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(wfPath, 'utf8'));
+        this.removeWatchdogFiles();
+        db.prepare(`
+          INSERT INTO audit_logs (id, username, device_id, action, details)
+          VALUES (?, 'watchdog', NULL, 'Post-Update Health Check Verified', ?)
+        `).run(
+          `aud-wd-${crypto.randomUUID()}`,
+          `Update ${parsed?.toVersion || APP_VERSION} (${parsed?.toCommit || APP_INSTALLED_COMMIT}) booted cleanly and passed health watchdog.`
+        );
+      } catch {}
+      try {
+        const settings = (db.prepare('SELECT update_auto_push_agents FROM settings WHERE id = 1').get() || {}) as {
+          update_auto_push_agents?: number;
+        };
+        if (settings.update_auto_push_agents !== 0) {
+          void pushAgentUpdatesForScope({ scopeTier: 'all', onlyAutoImmediate: true, actor: 'post-update-rollout' });
+        }
+      } catch {}
+    }
+  }
+
+  public async rebuildAndResignAgentArtifacts(actorUsername = 'admin') {
+    const repoCandidates = [path.resolve(__dirname, '../../..'), path.resolve(__dirname, '../../../..')];
+    const repoRoot = repoCandidates.find((r) => fs.existsSync(path.join(r, 'backend', 'windows-agent', 'build.sh'))) || null;
+    let builtWindows = false;
+    let builtPosix = false;
+    const warnings: string[] = [];
+
+    if (repoRoot && process.env.VITRINE_SKIP_AGENT_COMPILE !== 'true') {
+      const backendDir = path.join(repoRoot, 'backend');
+      try {
+        await execFileAsync('bash', ['windows-agent/build.sh'], { cwd: backendDir, timeout: 180_000 });
+        builtWindows = true;
+      } catch (e: any) {
+        warnings.push(`Windows agent template compile skipped/failed: ${e?.message || 'compiler unavailable'}`);
+      }
+      try {
+        await execFileAsync('bash', ['posix-agent/build.sh'], { cwd: backendDir, timeout: 180_000 });
+        builtPosix = true;
+      } catch (e: any) {
+        warnings.push(`POSIX agent compile skipped/failed: ${e?.message || 'compiler unavailable'}`);
+      }
+    }
+
+    codeSigningService.clearSignedTemplateCache();
+    const resignRes = await codeSigningService.autoResignTemplatesOnVersionUpdate(true);
+    clearOtaPlatformCache();
+    invalidateOtaShaCache();
+
+    const platforms = [
+      'windows',
+      'windows-tray',
+      'linux-x86_64',
+      'linux-arm64',
+      'linux-headless-x86_64',
+      'linux-headless-arm64',
+      'linux-tray',
+      'macos-universal',
+      'macos-helper'
+    ];
+    const availablePlatforms: Record<string, { size: number; signed: boolean; sha256: string }> = {};
+    for (const p of platforms) {
+      const meta = resolveOtaPlatformMeta(p);
+      if (meta) {
+        availablePlatforms[p] = { size: meta.size, signed: meta.signed, sha256: meta.sha256 };
+      }
+    }
+
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, NULL, 'Agent Artifacts Rebuilt & Re-Signed', ?)
+    `).run(
+      `aud-resign-${crypto.randomUUID()}`,
+      actorUsername,
+      `Re-signed ${resignRes.signedCount} Windows templates (${resignRes.failedCount} failed); ${Object.keys(availablePlatforms).length} OTA platforms ready.`
+    );
+
+    return {
+      success: true,
+      version: APP_VERSION,
+      builtWindows,
+      builtPosix,
+      resignedTemplates: resignRes.signedCount,
+      resignFailedCount: resignRes.failedCount,
+      warnings,
+      availablePlatforms
+    };
+  }
+
   private async installAndBuildPackages(repoRoot: string): Promise<void> {
     const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    const buildEnv = { ...process.env, NODE_ENV: 'development' };
     for (const pkgDir of ['frontend', 'backend']) {
       const hasLockfile = fs.existsSync(path.join(repoRoot, pkgDir, 'package-lock.json'));
       const installArgs = hasLockfile
-        ? ['ci', '--no-audit', '--no-fund', '--prefix', pkgDir]
-        : ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', pkgDir];
+        ? ['ci', '--include=dev', '--no-audit', '--no-fund', '--prefix', pkgDir]
+        : ['install', '--include=dev', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', pkgDir];
       await execFileAsync(npmBin, installArgs, {
         cwd: repoRoot,
+        env: buildEnv,
         timeout: 180000
       });
       await execFileAsync(npmBin, ['run', 'build', '--prefix', pkgDir], {
         cwd: repoRoot,
+        env: buildEnv,
         timeout: 180000
       });
+    }
+  }
+
+  private findBareMetalRepoRoot(): string | null {
+    const repoCandidates = [path.resolve(__dirname, '../../..'), path.resolve(__dirname, '../../../..')];
+    return repoCandidates.find((r) => fs.existsSync(path.join(r, '.git'))) || null;
+  }
+
+  private checkRepoWritable(repoRoot: string): { writable: boolean; reason?: string } {
+    try {
+      fs.accessSync(repoRoot, fs.constants.W_OK);
+      fs.accessSync(path.join(repoRoot, '.git'), fs.constants.W_OK);
+      return { writable: true };
+    } catch {
+      return {
+        writable: false,
+        reason:
+          'Installation directory is read-only (systemd ProtectSystem=strict or file permissions). Run `sudo ./install.sh` from the host shell to upgrade or roll back this bare-metal installation.'
+      };
     }
   }
 
@@ -440,337 +789,603 @@ export class SystemUpdaterService {
     targetCommit?: string;
     actorUsername?: string;
   }) {
-    const actor = options?.actorUsername || 'admin';
-    const deploymentMode: 'docker' | 'bare_metal' = isRunningInDocker() ? 'docker' : 'bare_metal';
-    if (deploymentMode === 'docker') {
-      throw new Error('Containerized deployments must roll back by pulling the desired image tag (`docker compose up -d`).');
+    if (this.operationInProgress) {
+      throw new Error('Another system update or rollback operation is already in progress.');
     }
-
-    const repoCandidates = [path.resolve(__dirname, '../../..'), path.resolve(__dirname, '../../../..')];
-    const repoRoot = repoCandidates.find((r) => fs.existsSync(path.join(r, '.git'))) || null;
-    if (!repoRoot) {
-      throw new Error('Source repository was not found; installation rollback cannot run.');
-    }
-
-    const lastCompleted = db
-      .prepare("SELECT * FROM system_updates WHERE status = 'completed' ORDER BY executed_at DESC LIMIT 1")
-      .get() as any;
-    const rollbackRef = (options?.targetCommit || lastCompleted?.from_commit || '').trim();
-    const rollbackBackupId = options?.backupId || lastCompleted?.backup_id || null;
-
-    if (rollbackRef) {
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(rollbackRef) || rollbackRef.includes('..')) {
-        throw new Error(`Invalid rollback reference '${rollbackRef}'.`);
-      }
-      const { stdout: resolvedRaw } = await execFileAsync(
-        'git',
-        ['rev-parse', '--verify', '--', `${rollbackRef}^{commit}`],
-        {
-          cwd: repoRoot,
-          encoding: 'utf8',
-          timeout: 10000
-        }
-      );
-      await execFileAsync('git', ['reset', '--hard', resolvedRaw.trim()], {
-        cwd: repoRoot,
-        timeout: 30000
-      });
-      await this.installAndBuildPackages(repoRoot);
-    }
-
-    let dbRestored = false;
-    if (rollbackBackupId) {
-      const res = backupService.restoreFromBackup(rollbackBackupId, 'auto_migrate', undefined, actor);
-      dbRestored = Boolean(res.success);
-    }
-
-    db.prepare(`
-      INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, ?, NULL, 'System Rollback Executed', ?)
-    `).run(
-      `aud-rb-${crypto.randomUUID()}`,
-      actor,
-      `Rolled back installation to '${rollbackRef || 'unchanged'}' (Backup restored: ${dbRestored ? rollbackBackupId : 'none'}).`
-    );
-
-    return {
-      success: true,
-      rolledBackToCommit: rollbackRef || null,
-      backupRestored: dbRestored,
-      backupId: rollbackBackupId,
-      status: this.getStatus()
-    };
-  }
-
-  public async executeUpdate(options?: { actorUsername?: string }) {
-    await this.refreshUpstreamCatalog(true);
-    const status = this.getStatus();
-    const settings = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as any;
-    const actor = options?.actorUsername || 'admin';
-
-    const fromVersion = status.installedVersion;
-    const fromCommit = status.installedCommit;
-    const targetVersion =
-      status.channel === 'stable'
-        ? status.latestStable.version
-        : `${status.latestStable.version}-alpha.${status.latestAlpha.sha}`;
-    let recordedCommit =
-      status.channel === 'stable' ? status.latestStable.commitSha : status.latestAlpha.sha;
-    const targetNotes =
-      status.channel === 'stable'
-        ? status.latestStable.releaseNotes
-        : status.pendingAlphaCommits.map((c) => `[${c.sha}] ${c.message}`).join('\n') || status.latestAlpha.message;
-
-    // 1. Pre-Update Automatic Snapshot
-    let preUpdateBackupId: string | null = null;
-    if (settings.update_auto_backup) {
-      const bak = await backupService.createBackupAsync({
-        triggerType: 'pre-update',
-        notes: `Automatic pre-update snapshot before upgrading ${fromVersion} (${fromCommit}) -> ${targetVersion} (${recordedCommit})`
-      });
-      preUpdateBackupId = bak.id;
-    }
-
-    // 2. Containerized Docker Guard: Never mutate immutable container filesystem in-place!
-    if (status.deploymentMode === 'docker') {
-      runDatabaseMigrations();
-      return {
-        success: false,
-        dockerManaged: true,
-        rolledBack: false,
-        preUpdateBackupId,
-        instructions:
-          'This Vitrine RMM instance is running inside a container. A pre-upgrade backup snapshot has been saved to your persistent backups directory. To complete the upgrade, run `docker compose pull && docker compose up -d` on your host.',
-        error:
-          'Containerized deployment detected: pull the updated container image on the host (`docker compose pull && docker compose up -d`). Pre-upgrade backup created.',
-        status: this.getStatus()
-      };
-    }
-
-    // 3. Bare-Metal Execution with Real Git Fetch + Build + Automatic Rollback on Any Error
-    const repoCandidates = [path.resolve(__dirname, '../../..'), path.resolve(__dirname, '../../../..')];
-    const repoRoot = repoCandidates.find((r) => fs.existsSync(path.join(r, '.git'))) || null;
-    let preHeadSha: string | null = null;
-    let gitUpdated = false;
-
+    this.operationInProgress = true;
     try {
-      const gitSelfPullDisabled = process.env.VITRINE_DISABLE_GIT_SELF_PULL === 'true';
-      const explicitGitSelfPull = process.env.VITRINE_ENABLE_GIT_SELF_PULL === 'true';
+      const actor = options?.actorUsername || 'admin';
+      const deploymentMode: 'docker' | 'bare_metal' = isRunningInDocker() ? 'docker' : 'bare_metal';
+      if (deploymentMode === 'docker') {
+        throw new Error('Containerized deployments must roll back by pulling the desired image tag (`docker compose up -d`).');
+      }
 
+      const repoRoot = this.findBareMetalRepoRoot();
       if (!repoRoot) {
-        throw new Error(
-          'Source repository was not found on disk. Self-update requires a standard installation with git metadata.'
-        );
-      }
-      if (gitSelfPullDisabled) {
-        throw new Error('Self-update is disabled by environment configuration.');
+        throw new Error('Source repository was not found; installation rollback cannot run. Run `./install.sh` on the host.');
       }
 
-      const { stdout: dirtyRaw } = await execFileAsync('git', ['status', '--porcelain'], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-        timeout: 15000
-      });
+      let lastCompleted: any = null;
+      let currentChannel = 'stable';
+      let currentVersion = APP_VERSION;
+      let currentCommit = APP_INSTALLED_COMMIT;
+      try {
+        lastCompleted = db
+          .prepare("SELECT * FROM system_updates WHERE status = 'completed' ORDER BY executed_at DESC LIMIT 1")
+          .get() as any;
+        const sRow = (db.prepare('SELECT update_channel, installed_version, installed_commit FROM settings WHERE id = 1').get() || {}) as any;
+        if (sRow?.update_channel) currentChannel = sRow.update_channel;
+        if (sRow?.installed_version) currentVersion = sRow.installed_version;
+        if (sRow?.installed_commit) currentCommit = sRow.installed_commit;
+      } catch {}
 
-      if (dirtyRaw.trim()) {
-        throw new Error(
-          'Local installation has uncommitted modifications. Commit or stash local changes before running self-update.'
-        );
-      }
+      const rollbackRef = (options?.targetCommit || lastCompleted?.from_commit || '').trim();
+      const rollbackBackupId = options?.backupId || lastCompleted?.backup_id || null;
 
-      const { stdout: preHeadRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-        timeout: 10000
-      });
-      preHeadSha = preHeadRaw.trim();
-
-      const rawTag = String(status.latestStable.tag || `v${status.latestStable.version}`).trim();
-      const rawRef = status.channel === 'stable' ? `refs/tags/${rawTag}` : 'origin/main';
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(rawRef) || rawRef.includes('..')) {
-        throw new Error(`Invalid target release reference '${rawRef}'.`);
-      }
-
-      await execFileAsync('git', ['fetch', '--tags', '--force', 'origin'], {
-        cwd: repoRoot,
-        timeout: 60000
-      });
-
-      if (status.channel === 'stable') {
-        const { stdout: tagCommitRaw } = await execFileAsync('git', ['rev-parse', '--verify', '--', `${rawRef}^{commit}`], {
+      let codeRolledBack = false;
+      let preRollbackSha = currentCommit;
+      if (rollbackRef) {
+        if (process.env.VITRINE_DISABLE_GIT_SELF_PULL === 'true') {
+          throw new Error('Git self-pull/rollback is disabled (VITRINE_DISABLE_GIT_SELF_PULL=true). Run `./install.sh` on the host.');
+        }
+        const writeCheck = this.checkRepoWritable(repoRoot);
+        if (!writeCheck.writable) {
+          throw new Error(writeCheck.reason);
+        }
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(rollbackRef) || rollbackRef.includes('..')) {
+          throw new Error(`Invalid rollback reference '${rollbackRef}'.`);
+        }
+        const { stdout: curHeadRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
           cwd: repoRoot,
           encoding: 'utf8',
           timeout: 10000
         });
-        await execFileAsync('git', ['checkout', tagCommitRaw.trim()], {
+        preRollbackSha = curHeadRaw.trim();
+        const { stdout: resolvedRaw } = await execFileAsync(
+          'git',
+          ['rev-parse', '--verify', '--', `${rollbackRef}^{commit}`],
+          {
+            cwd: repoRoot,
+            encoding: 'utf8',
+            timeout: 10000
+          }
+        );
+        const resolvedCommit = resolvedRaw.trim();
+        const { stdout: dirtyRaw } = await execFileAsync('git', ['status', '--porcelain'], {
           cwd: repoRoot,
-          timeout: 30000
+          encoding: 'utf8',
+          timeout: 10000
         });
-      } else {
-        await execFileAsync('git', ['merge', '--ff-only', rawRef], {
-          cwd: repoRoot,
-          timeout: 30000
-        });
-      }
-
-      const { stdout: postHeadRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-        timeout: 10000
-      });
-      const postHeadSha = postHeadRaw.trim();
-
-      if (postHeadSha) {
-        recordedCommit = postHeadSha.slice(0, 7);
-      }
-
-      if (postHeadSha !== preHeadSha || explicitGitSelfPull) {
-        gitUpdated = postHeadSha !== preHeadSha;
-        await this.installAndBuildPackages(repoRoot);
-      }
-
-      // Re-verify code signing pipeline and re-sign MS2 binaries only when signing is enabled
-      const signingPipe = await installerGenerator.runSigningPipeline({
-        os: 'windows',
-        mode: 'permanent'
-      });
-      let ms2AgentsResigned = false;
-      if (settings.code_signing_enabled && (settings.code_signing_sign_ms2_binary ?? 1) && settings.code_signing_url) {
-        try {
-          const binRes = await installerGenerator.getOrBuildSignedMeshBinary(
-            'x64',
-            Boolean(settings.meshcentral_allow_self_signed)
-          );
-          ms2AgentsResigned = Boolean(binRes?.signed);
-        } catch {
-          ms2AgentsResigned = Boolean(
-            signingPipe.stages?.some((s) => s.stepNumber === 1 && s.status === 'signed')
-          );
+        if (resolvedCommit !== preRollbackSha || dirtyRaw.trim().length > 0) {
+          await execFileAsync('git', ['reset', '--hard', resolvedCommit], {
+            cwd: repoRoot,
+            timeout: 30000
+          });
+          await this.installAndBuildPackages(repoRoot);
+          codeRolledBack = true;
         }
       }
 
-      // Apply forward database migrations and record updated target
-      runDatabaseMigrations();
-      db.prepare(`
-        UPDATE settings SET
-          installed_version = ?,
-          installed_commit = ?,
-          db_schema_version = ?
-        WHERE id = 1
-      `).run(targetVersion, recordedCommit, APP_SCHEMA_VERSION);
+      codeSigningService.clearSignedTemplateCache();
+      clearOtaPlatformCache();
+      invalidateOtaShaCache();
 
-      const updateId = `upd-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
-      db.prepare(`
-        INSERT INTO system_updates (
-          id, channel, from_version, to_version, from_commit, to_commit, status, backup_id, release_notes
-        ) VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?)
-      `).run(
-        updateId,
-        status.channel,
-        fromVersion,
-        targetVersion,
-        fromCommit,
-        recordedCommit,
-        preUpdateBackupId,
-        targetNotes
+      let dbRestored = false;
+      if (rollbackBackupId) {
+        const res = await backupService.restoreFromBackupAsync(rollbackBackupId, 'auto_migrate', undefined, actor);
+        dbRestored = Boolean(res.success);
+      }
+
+      try {
+        db.prepare(`
+          INSERT INTO system_updates (
+            id, channel, from_version, to_version, from_commit, to_commit, status, backup_id, error_log, release_notes
+          ) VALUES (?, ?, ?, ?, ?, ?, 'rolled_back', ?, ?, ?)
+        `).run(
+          `rb-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          lastCompleted?.channel || currentChannel,
+          currentVersion,
+          lastCompleted?.from_version || APP_VERSION,
+          preRollbackSha.slice(0, 7),
+          (rollbackRef || currentCommit).slice(0, 7),
+          rollbackBackupId,
+          actor === 'watchdog' ? 'Boot watchdog triggered automatic rollback' : 'Operator initiated rollback',
+          `Rolled back to '${rollbackRef || 'unchanged'}' (DB backup restored: ${dbRestored ? rollbackBackupId : 'none'})`
+        );
+      } catch {}
+
+      try {
+        db.prepare(`
+          INSERT INTO audit_logs (id, username, device_id, action, details)
+          VALUES (?, ?, NULL, 'System Rollback Executed', ?)
+        `).run(
+          `aud-rb-${crypto.randomUUID()}`,
+          actor,
+          `Rolled back installation to '${rollbackRef || 'unchanged'}' (Backup restored: ${dbRestored ? rollbackBackupId : 'none'}).`
+        );
+      } catch {}
+
+      const restartScheduled = Boolean(
+        codeRolledBack && (process.env.INVOCATION_ID || process.env.VITRINE_ENABLE_GIT_SELF_PULL === 'true')
       );
-
-      db.prepare(`
-        INSERT INTO audit_logs (id, username, device_id, action, details)
-        VALUES (?, ?, NULL, 'System Self-Update Completed', ?)
-      `).run(
-        `aud-upd-${crypto.randomUUID()}`,
-        actor,
-        `Updated on ${status.channel.toUpperCase()} channel: ${fromVersion} (${fromCommit}) -> ${targetVersion} (${recordedCommit}). Pre-update backup: ${preUpdateBackupId || 'none'}.`
-      );
-
-      // If running under systemd and git compiled new server artifacts, schedule clean service restart after HTTP reply flushes
-      const restartScheduled = Boolean(gitUpdated && (process.env.INVOCATION_ID || explicitGitSelfPull));
+      this.removeWatchdogFiles();
       if (restartScheduled) {
         setTimeout(() => {
           process.exit(0);
         }, 1500).unref();
       }
 
+      let latestStatus: any = null;
+      try {
+        latestStatus = this.getStatus();
+      } catch {}
+
       return {
         success: true,
-        rolledBack: false,
-        gitUpdated,
+        rolledBackToCommit: rollbackRef || null,
+        backupRestored: dbRestored,
+        backupId: rollbackBackupId,
         restartScheduled,
-        fromVersion,
-        toVersion: targetVersion,
-        fromCommit,
-        toCommit: recordedCommit,
-        preUpdateBackupId,
-        ms2AgentsResigned,
-        status: this.getStatus()
+        status: latestStatus
       };
-    } catch (err: any) {
-      const errorTrace = err?.stderr?.toString?.()?.slice(0, 400) || err?.message || 'Unexpected error during bare-metal update pipeline';
-      let rolledBack = false;
+    } finally {
+      this.operationInProgress = false;
+    }
+  }
 
-      if (settings.update_auto_rollback) {
-        // 1. Revert git working tree, restore previous node_modules, & recompile previous working build if git HEAD was captured
-        if (repoRoot && preHeadSha) {
-          try {
-            await execFileAsync('git', ['reset', '--hard', preHeadSha], {
+  public async executeUpdate(options?: { actorUsername?: string }) {
+    if (this.operationInProgress) {
+      throw new Error('Another system update or rollback operation is already in progress.');
+    }
+    this.operationInProgress = true;
+    try {
+      await this.refreshUpstreamCatalog(true);
+      const status = this.getStatus();
+      const settings = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as any;
+      const actor = options?.actorUsername || 'admin';
+
+      const fromVersion = status.installedVersion;
+      const fromCommit = status.installedCommit;
+      const targetVersion =
+        status.channel === 'stable'
+          ? status.latestStable.version
+          : `${status.latestStable.version}-alpha.${status.latestAlpha.sha}`;
+      let recordedCommit =
+        status.channel === 'stable' ? status.latestStable.commitSha : status.latestAlpha.sha;
+      const targetNotes =
+        status.channel === 'stable'
+          ? status.latestStable.releaseNotes
+          : status.pendingAlphaCommits.map((c) => `[${c.sha}] ${c.message}`).join('\n') || status.latestAlpha.message;
+
+      // 1. Containerized Docker Guard: Never mutate immutable container filesystem in-place!
+      if (status.deploymentMode === 'docker') {
+        let preUpdateBackupId: string | null = null;
+        if (settings.update_auto_backup) {
+          const bak = await backupService.createBackupAsync({
+            triggerType: 'pre-update',
+            notes: `Automatic pre-update snapshot before upgrading ${fromVersion} (${fromCommit}) -> ${targetVersion} (${recordedCommit})`
+          });
+          preUpdateBackupId = bak.id;
+        }
+        runDatabaseMigrations();
+        return {
+          success: false,
+          dockerManaged: true,
+          rolledBack: false,
+          preUpdateBackupId,
+          instructions:
+            'This Vitrine RMM instance is running inside a container. A pre-upgrade backup snapshot has been saved to your persistent backups directory. To complete the upgrade, run `docker compose pull && docker compose up -d` on your host.',
+          error:
+            'Containerized deployment detected: pull the updated container image on the host (`docker compose pull && docker compose up -d`). Pre-upgrade backup created.',
+          status: this.getStatus()
+        };
+      }
+
+      // 2. Bare-Metal Pre-Flight Checks (before backup, git mutation, or npm rebuild)
+      const gitSelfPullDisabled = process.env.VITRINE_DISABLE_GIT_SELF_PULL === 'true';
+      const explicitGitSelfPull = process.env.VITRINE_ENABLE_GIT_SELF_PULL === 'true';
+      const repoRoot = this.findBareMetalRepoRoot();
+
+      if (gitSelfPullDisabled) {
+        const msg =
+          'Self-update via in-app git pull is disabled (VITRINE_DISABLE_GIT_SELF_PULL=true). Run `./install.sh` from the host shell to upgrade.';
+        return {
+          success: false,
+          rolledBack: false,
+          restartScheduled: false,
+          selfPullDisabled: true,
+          instructions: 'Run `./install.sh` from the host shell to upgrade this bare-metal Vitrine RMM server.',
+          error: msg,
+          errorLog: msg,
+          status
+        };
+      }
+
+      if (!repoRoot) {
+        const msg =
+          'Source repository was not found on disk. Self-update requires a git installation or running `./install.sh` on the host.';
+        return {
+          success: false,
+          rolledBack: false,
+          restartScheduled: false,
+          instructions: 'Run `./install.sh` from the host shell to upgrade this bare-metal Vitrine RMM server.',
+          error: msg,
+          errorLog: msg,
+          status
+        };
+      }
+
+      const writeCheck = this.checkRepoWritable(repoRoot);
+      if (!writeCheck.writable) {
+        return {
+          success: false,
+          rolledBack: false,
+          restartScheduled: false,
+          readOnlyFilesystem: true,
+          instructions: 'Run `sudo ./install.sh` from the host shell to upgrade this systemd-hardened bare-metal installation.',
+          error: writeCheck.reason,
+          errorLog: writeCheck.reason,
+          status
+        };
+      }
+
+      let preUpdateBackupId: string | null = null;
+      let preHeadSha: string | null = null;
+      let preSymRef: string | null = null;
+      let gitWorkingTreeChanged = false;
+      let buildStarted = false;
+      let dbChanged = false;
+
+      try {
+        const { stdout: dirtyRaw } = await execFileAsync('git', ['status', '--porcelain'], {
+          cwd: repoRoot,
+          encoding: 'utf8',
+          timeout: 15000
+        });
+
+        if (dirtyRaw.trim()) {
+          throw new Error(
+            'Local installation has uncommitted modifications. Commit or stash local changes before running self-update.'
+          );
+        }
+
+        const { stdout: preHeadRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+          cwd: repoRoot,
+          encoding: 'utf8',
+          timeout: 10000
+        });
+        preHeadSha = preHeadRaw.trim();
+
+        try {
+          const { stdout: symRaw } = await execFileAsync('git', ['symbolic-ref', '-q', 'HEAD'], {
+            cwd: repoRoot,
+            encoding: 'utf8',
+            timeout: 5000
+          });
+          preSymRef = symRaw.trim() || null;
+        } catch {
+          preSymRef = null;
+        }
+
+        const rawTag = String(status.latestStable.tag || `v${status.latestStable.version}`).trim();
+        const rawRef = status.channel === 'stable' ? `refs/tags/${rawTag}` : 'origin/main';
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(rawRef) || rawRef.includes('..')) {
+          throw new Error(`Invalid target release reference '${rawRef}'.`);
+        }
+
+        // Pre-Update Automatic Snapshot (only after pre-flight checks succeed)
+        if (settings.update_auto_backup) {
+          const bak = await backupService.createBackupAsync({
+            triggerType: 'pre-update',
+            notes: `Automatic pre-update snapshot before upgrading ${fromVersion} (${fromCommit}) -> ${targetVersion} (${recordedCommit})`
+          });
+          preUpdateBackupId = bak.id;
+        }
+
+        await execFileAsync('git', ['fetch', '--tags', '--force', 'origin'], {
+          cwd: repoRoot,
+          timeout: 60000
+        });
+
+        let gitUpdated = false;
+        if (status.channel === 'stable') {
+          const { stdout: tagCommitRaw } = await execFileAsync('git', ['rev-parse', '--verify', '--', `${rawRef}^{commit}`], {
+            cwd: repoRoot,
+            encoding: 'utf8',
+            timeout: 10000
+          });
+          const targetSha = tagCommitRaw.trim();
+          if (targetSha !== preHeadSha) {
+            gitWorkingTreeChanged = true;
+            await execFileAsync('git', ['checkout', targetSha], {
               cwd: repoRoot,
               timeout: 30000
             });
-            await this.installAndBuildPackages(repoRoot);
-            rolledBack = true;
-          } catch {
-            // Continue to DB snapshot restore
+          }
+        } else {
+          if (preSymRef !== 'refs/heads/main') {
+            // Detached HEAD or non-main branch (e.g. Stable tag -> Alpha): attach main cleanly to origin/main
+            gitWorkingTreeChanged = true;
+            await execFileAsync('git', ['checkout', '-B', 'main', rawRef], {
+              cwd: repoRoot,
+              timeout: 30000
+            });
+          } else {
+            const { stdout: targetMainRaw } = await execFileAsync('git', ['rev-parse', '--verify', '--', `${rawRef}^{commit}`], {
+              cwd: repoRoot,
+              encoding: 'utf8',
+              timeout: 10000
+            });
+            if (targetMainRaw.trim() !== preHeadSha) {
+              gitWorkingTreeChanged = true;
+              await execFileAsync('git', ['merge', '--ff-only', rawRef], {
+                cwd: repoRoot,
+                timeout: 30000
+              });
+            }
           }
         }
 
-        // 2. Restore pre-update atomic SQLite + Vault snapshot
-        if (preUpdateBackupId) {
+        const { stdout: postHeadRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+          cwd: repoRoot,
+          encoding: 'utf8',
+          timeout: 10000
+        });
+        const postHeadSha = postHeadRaw.trim();
+
+        if (postHeadSha) {
+          recordedCommit = postHeadSha.slice(0, 7);
+        }
+
+        gitUpdated = postHeadSha !== preHeadSha;
+        if (gitUpdated || explicitGitSelfPull) {
+          buildStarted = true;
+          await this.installAndBuildPackages(repoRoot);
+        }
+
+        codeSigningService.clearSignedTemplateCache();
+        clearOtaPlatformCache();
+        invalidateOtaShaCache();
+
+        // Re-verify code signing pipeline, re-sign all 5 Windows PE templates + clear OTA caches
+        const signingPipe = await installerGenerator.runSigningPipeline({
+          os: 'windows',
+          mode: 'permanent'
+        });
+        const templateResign = await codeSigningService.autoResignTemplatesOnVersionUpdate(true);
+        clearOtaPlatformCache();
+        invalidateOtaShaCache();
+        let ms2AgentsResigned = Boolean(templateResign.signedCount > 0 && templateResign.failedCount === 0);
+        if (settings.code_signing_enabled && (settings.code_signing_sign_ms2_binary ?? 1) && settings.code_signing_url) {
           try {
-            const rbRes = backupService.restoreFromBackup(preUpdateBackupId, 'auto_migrate', undefined, actor);
-            rolledBack = Boolean(rbRes.success);
+            const binRes = await installerGenerator.getOrBuildSignedMeshBinary(
+              'x64',
+              Boolean(settings.meshcentral_allow_self_signed)
+            );
+            ms2AgentsResigned = ms2AgentsResigned || Boolean(binRes?.signed);
           } catch {
-            rolledBack = false;
+            ms2AgentsResigned =
+              ms2AgentsResigned ||
+              Boolean(signingPipe.stages?.some((s) => s.stepNumber === 1 && s.status === 'signed'));
           }
         }
+
+        const restartScheduled = Boolean(gitUpdated && (process.env.INVOCATION_ID || explicitGitSelfPull));
+
+        dbChanged = true;
+        // When restarting under systemd with newly built code, let the freshly booted process execute new schema migrations
+        if (!restartScheduled) {
+          runDatabaseMigrations();
+        }
+        db.prepare(`
+          UPDATE settings SET
+            installed_version = ?,
+            installed_commit = ?,
+            db_schema_version = CASE WHEN ? = 1 THEN db_schema_version ELSE ? END
+          WHERE id = 1
+        `).run(targetVersion, recordedCommit, restartScheduled ? 1 : 0, APP_SCHEMA_VERSION);
+
+        const updateId = `upd-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+        db.prepare(`
+          INSERT INTO system_updates (
+            id, channel, from_version, to_version, from_commit, to_commit, status, backup_id, release_notes
+          ) VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?)
+        `).run(
+          updateId,
+          status.channel,
+          fromVersion,
+          targetVersion,
+          fromCommit,
+          recordedCommit,
+          preUpdateBackupId,
+          targetNotes
+        );
+
+        db.prepare(`
+          INSERT INTO audit_logs (id, username, device_id, action, details)
+          VALUES (?, ?, NULL, 'System Self-Update Completed', ?)
+        `).run(
+          `aud-upd-${crypto.randomUUID()}`,
+          actor,
+          `Updated on ${status.channel.toUpperCase()} channel: ${fromVersion} (${fromCommit}) -> ${targetVersion} (${recordedCommit}). Pre-update backup: ${preUpdateBackupId || 'none'}.`
+        );
+
+        let agentRolloutSummary: { queuedCount: number; liveDispatchedCount: number } | null = null;
+        if (restartScheduled) {
+          try {
+            this.removeWatchdogFiles();
+            fs.writeFileSync(
+              this.getWatchdogFilePath(),
+              JSON.stringify(
+                {
+                  updateId,
+                  fromVersion,
+                  fromCommit: preHeadSha || fromCommit,
+                  toVersion: targetVersion,
+                  toCommit: recordedCommit,
+                  backupId: preUpdateBackupId,
+                  autoRollback: settings.update_auto_rollback !== 0,
+                  createdAt: new Date().toISOString(),
+                  bootAttempts: 0
+                },
+                null,
+                2
+              ),
+              { mode: 0o600 }
+            );
+          } catch {}
+          setTimeout(() => {
+            process.exit(0);
+          }, 1500).unref();
+        } else if (settings.update_auto_push_agents !== 0) {
+          const rollout = await pushAgentUpdatesForScope({
+            scopeTier: 'all',
+            onlyAutoImmediate: true,
+            actor
+          });
+          agentRolloutSummary = {
+            queuedCount: rollout.queuedCount,
+            liveDispatchedCount: rollout.liveDispatchedCount
+          };
+        }
+
+        return {
+          success: true,
+          rolledBack: false,
+          gitUpdated,
+          restartScheduled,
+          fromVersion,
+          toVersion: targetVersion,
+          fromCommit,
+          toCommit: recordedCommit,
+          preUpdateBackupId,
+          ms2AgentsResigned,
+          templatesResignedCount: templateResign.signedCount,
+          agentRolloutSummary,
+          status: this.getStatus()
+        };
+      } catch (err: any) {
+        const errorTrace = err?.stderr?.toString?.()?.slice(0, 400) || err?.message || 'Unexpected error during bare-metal update pipeline';
+
+        let actualTreeChanged = false;
+        if (gitWorkingTreeChanged && preHeadSha) {
+          try {
+            const { stdout: curHeadRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+              cwd: repoRoot,
+              encoding: 'utf8',
+              timeout: 5000
+            });
+            const { stdout: dirtyNow } = await execFileAsync('git', ['status', '--porcelain'], {
+              cwd: repoRoot,
+              encoding: 'utf8',
+              timeout: 5000
+            });
+            actualTreeChanged = curHeadRaw.trim() !== preHeadSha || dirtyNow.trim().length > 0 || buildStarted;
+          } catch {
+            actualTreeChanged = true;
+          }
+        }
+
+        const needsGitRollback = Boolean(actualTreeChanged && preHeadSha);
+        const needsDbRollback = Boolean(dbChanged && preUpdateBackupId);
+        let gitRolledBack = !needsGitRollback;
+        let dbRolledBack = !needsDbRollback;
+
+        if (settings.update_auto_rollback && (needsGitRollback || needsDbRollback)) {
+          if (needsGitRollback && preHeadSha) {
+            try {
+              if (preSymRef === 'refs/heads/main') {
+                await execFileAsync('git', ['checkout', '-B', 'main', preHeadSha], {
+                  cwd: repoRoot,
+                  timeout: 30000
+                });
+              } else {
+                await execFileAsync('git', ['reset', '--hard', preHeadSha], {
+                  cwd: repoRoot,
+                  timeout: 30000
+                });
+              }
+              await this.installAndBuildPackages(repoRoot);
+              codeSigningService.clearSignedTemplateCache();
+              clearOtaPlatformCache();
+              invalidateOtaShaCache();
+              gitRolledBack = true;
+            } catch {
+              gitRolledBack = false;
+            }
+          }
+
+          if (needsDbRollback && preUpdateBackupId) {
+            try {
+              const rbRes = await backupService.restoreFromBackupAsync(preUpdateBackupId, 'auto_migrate', undefined, actor);
+              dbRolledBack = Boolean(rbRes.success);
+            } catch {
+              dbRolledBack = false;
+            }
+          }
+        } else {
+          gitRolledBack = false;
+          dbRolledBack = false;
+        }
+
+        const rolledBack = Boolean(settings.update_auto_rollback) && (needsGitRollback || needsDbRollback) && gitRolledBack && dbRolledBack;
+        const restartScheduled = Boolean(
+          needsGitRollback &&
+            gitRolledBack &&
+            (process.env.INVOCATION_ID || process.env.VITRINE_ENABLE_GIT_SELF_PULL === 'true')
+        );
+
+        const updateId = `upd-fail-${Date.now()}`;
+        db.prepare(`
+          INSERT INTO system_updates (
+            id, channel, from_version, to_version, from_commit, to_commit, status, backup_id, error_log, release_notes
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          updateId,
+          status.channel,
+          fromVersion,
+          targetVersion,
+          fromCommit,
+          recordedCommit,
+          rolledBack ? 'rolled_back' : 'failed',
+          preUpdateBackupId,
+          errorTrace,
+          targetNotes
+        );
+
+        db.prepare(`
+          INSERT INTO notifications (id, type, title, message, severity, is_read)
+          VALUES (?, 'update_rollback', ?, ?, 'critical', 0)
+        `).run(
+          `notif-rb-${crypto.randomUUID()}`,
+          rolledBack ? 'Update Failed — Automatic Rollback Succeeded' : 'Update Failed',
+          `${errorTrace}${rolledBack ? ` System automatically rolled back to pre-update state (${preUpdateBackupId || preHeadSha}).` : ''}`
+        );
+
+        if (restartScheduled) {
+          setTimeout(() => {
+            process.exit(0);
+          }, 1500).unref();
+        }
+
+        return {
+          success: false,
+          rolledBack,
+          restartScheduled,
+          preUpdateBackupId,
+          error: errorTrace,
+          errorLog: errorTrace,
+          status: this.getStatus()
+        };
       }
-
-      const updateId = `upd-fail-${Date.now()}`;
-      db.prepare(`
-        INSERT INTO system_updates (
-          id, channel, from_version, to_version, from_commit, to_commit, status, backup_id, error_log, release_notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        updateId,
-        status.channel,
-        fromVersion,
-        targetVersion,
-        fromCommit,
-        recordedCommit,
-        rolledBack ? 'rolled_back' : 'failed',
-        preUpdateBackupId,
-        errorTrace,
-        targetNotes
-      );
-
-      db.prepare(`
-        INSERT INTO notifications (id, type, title, message, severity, is_read)
-        VALUES (?, 'update_rollback', ?, ?, 'critical', 0)
-      `).run(
-        `notif-rb-${crypto.randomUUID()}`,
-        rolledBack ? 'Update Failed — Automatic Rollback Succeeded' : 'Update Failed',
-        `${errorTrace}${rolledBack ? ` System database automatically restored to pre-update snapshot ${preUpdateBackupId}.` : ''}`
-      );
-
-      return {
-        success: false,
-        rolledBack,
-        preUpdateBackupId,
-        errorLog: errorTrace,
-        status: this.getStatus()
-      };
+    } finally {
+      this.operationInProgress = false;
     }
   }
 }
 
 export const systemUpdaterService = new SystemUpdaterService();
+
+export async function checkPendingBootWatchdogBeforeDb() {
+  return systemUpdaterService.checkPendingBootWatchdogBeforeDb();
+}

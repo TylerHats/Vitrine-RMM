@@ -32,6 +32,9 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
 
     let cancelled = false;
     let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempt = 0;
+
     const term = new XTerm({
       cursorBlink: true,
       fontSize: 13,
@@ -49,35 +52,48 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
     term.open(container);
     try {
       fitAddon.fit();
-    } catch {}
+    } catch {
+      // Ignore fit timing errors while container mounts
+    }
     termRef.current = term;
 
     term.writeln(`\x1b[36m[Serial Console]\x1b[0m Connecting to ${hostname}...`);
 
     const onDataDisp = term.onData((data) => {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'data', data }));
+      const activeWs = wsRef.current;
+      if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+        activeWs.send(JSON.stringify({ type: 'data', data }));
       }
     });
 
     const ro = new ResizeObserver(() => {
       try {
         fitAddon.fit();
-      } catch {}
+      } catch {
+        // Ignore fit errors during resize transitions
+      }
     });
     ro.observe(container);
 
-    (async () => {
+    const connectSol = async () => {
       let query = '';
       try {
         const tk = await fetchWsTicket();
         if (tk?.ticket) query = `?ticket=${encodeURIComponent(tk.ticket)}`;
-      } catch {}
+      } catch {
+        // Continue without ticket if fetch fails; server handles auth enforcement
+      }
       if (cancelled) return;
 
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${wsProto}//${window.location.host}/ws/amt-sol/${encodeURIComponent(deviceId)}${query}`);
       wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (!cancelled) {
+          reconnectAttempt = 0;
+        }
+      };
 
       ws.onmessage = (ev) => {
         if (cancelled) return;
@@ -89,6 +105,9 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
             } else if (msg.type === 'amt_status') {
               const st = String(msg.state || 'info');
               const dt = String(msg.detail || '');
+              if (st === 'connected') {
+                reconnectAttempt = 0;
+              }
               setSolStatus({
                 state: st,
                 transport: msg.transport ? String(msg.transport).toUpperCase() : 'Out-of-Band',
@@ -99,7 +118,9 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
                 term.writeln(`\r\n\x1b[${color}m[Serial Console]\x1b[0m ${dt}`);
               }
             }
-          } catch {}
+          } catch {
+            // Ignore malformed JSON frames
+          }
         }
       };
 
@@ -108,22 +129,56 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
           setSolStatus((prev) => ({
             ...prev,
             state: 'unavailable',
-            detail: prev.detail || 'Serial console connection closed.'
+            detail: prev.detail || 'Serial console connection error.'
           }));
         }
       };
-    })();
+
+      ws.onclose = (ev) => {
+        if (cancelled) return;
+        wsRef.current = null;
+        if (ev.code === 1000 || ev.code === 1008) {
+          setSolStatus((prev) => ({
+            ...prev,
+            state: 'disconnected',
+            detail: ev.reason || 'Serial console connection closed.'
+          }));
+          return;
+        }
+        const delayMs = Math.min(30000, 1000 * Math.pow(2, reconnectAttempt));
+        reconnectAttempt += 1;
+        setSolStatus((prev) => ({
+          ...prev,
+          state: 'disconnected',
+          detail: `Serial console disconnected. Reconnecting in ${Math.round(delayMs / 1000)}s...`
+        }));
+        reconnectTimer = setTimeout(() => {
+          if (!cancelled) {
+            setSolStatus((prev) => ({ ...prev, state: 'connecting' }));
+            void connectSol();
+          }
+        }, delayMs);
+      };
+    };
+
+    void connectSol();
 
     return () => {
       cancelled = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       onDataDisp.dispose();
       ro.disconnect();
+      wsRef.current = null;
       try {
-        ws?.close();
-      } catch {}
+        ws?.close(1000, 'SOL terminal closed');
+      } catch {
+        // Ignore close errors during unmount
+      }
       try {
         term.dispose();
-      } catch {}
+      } catch {
+        // Ignore terminal disposal errors
+      }
     };
   }, [deviceId, hostname, retrySeq]);
 

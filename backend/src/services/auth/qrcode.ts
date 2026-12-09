@@ -1,5 +1,5 @@
 /**
- * Self-contained ISO/IEC 18004 QR Code SVG generator (Byte mode, ECC Level L, Versions 1..10).
+ * Self-contained ISO/IEC 18004 QR Code SVG generator (Byte mode, ECC Level L, Versions 1..15).
  * Generates scannable TOTP enrollment QR codes locally in memory so TOTP secrets are never
  * leaked to third-party QR rendering APIs.
  */
@@ -15,7 +15,7 @@ interface QrVersionSpec {
   alignmentCenters: number[];
 }
 
-// ISO/IEC 18004 Table 7 & Table 9 (ECC Level L, Versions 1..10 — supports up to 271 UTF-8 bytes)
+// ISO/IEC 18004 Table 7 & Table 9 (ECC Level L, Versions 1..15 — supports up to 520 UTF-8 bytes)
 const QR_VERSIONS_L: QrVersionSpec[] = [
   { version: 1, totalCodewords: 26, ecCodewordsPerBlock: 7, numBlocksGroup1: 1, dataCodewordsGroup1: 19, numBlocksGroup2: 0, dataCodewordsGroup2: 0, alignmentCenters: [] },
   { version: 2, totalCodewords: 44, ecCodewordsPerBlock: 10, numBlocksGroup1: 1, dataCodewordsGroup1: 34, numBlocksGroup2: 0, dataCodewordsGroup2: 0, alignmentCenters: [6, 18] },
@@ -105,7 +105,7 @@ function computeBchVersionInfo(version: number): number {
   return (version << 12) | rem;
 }
 
-export function generateQrCodeSvg(text: string, marginModules = 2): string {
+export function generateQrCodeSvg(text: string, marginModules = 4): string {
   const payload = Buffer.from(text, 'utf8');
   const spec = QR_VERSIONS_L.find((s) => {
     const totalDataBytes =

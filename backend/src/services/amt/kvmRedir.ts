@@ -42,19 +42,6 @@ function parseLenPrefixed(buf: Buffer, offset: number): { value: string; next: n
   };
 }
 
-function buildAuthBasicPacket(username: string, password: string): Buffer {
-  const payload = Buffer.concat([buildLenPrefixed(username), buildLenPrefixed(password)]);
-  const pkt = Buffer.allocUnsafe(9 + payload.length);
-  pkt[0] = REDIR_AUTH_SESSION;
-  pkt[1] = 0x00;
-  pkt[2] = 0x00;
-  pkt[3] = 0x00;
-  pkt[4] = 0x01; // Basic auth
-  pkt.writeUInt32LE(payload.length, 5);
-  payload.copy(pkt, 9);
-  return pkt;
-}
-
 function buildAuthDigestProbePacket(): Buffer {
   const pkt = Buffer.alloc(9, 0);
   pkt[0] = REDIR_AUTH_SESSION;
@@ -127,11 +114,12 @@ function buildSolDataPacket(textOrBuf: Buffer): Buffer {
   return pkt;
 }
 
-function buildSolBreakPacket(): Buffer {
-  // Send serial break signal via AMT SOL ControlsToHost (0x29)
+function buildSolBreakPacket(assertBreak = true): Buffer {
+  // Send serial break signal via AMT SOL ControlsToHost (0x29):
+  // Control bits (uint32 LE at offset 4): RTS=0x01, DTR=0x02, BREAK=0x04
   const pkt = Buffer.alloc(9, 0);
   pkt[0] = SOL_CONTROLS_FROM_HOST;
-  pkt[4] = 0x02; // Break assert control bit
+  pkt.writeUInt32LE(assertBreak ? 0x04 : 0x00, 4);
   return pkt;
 }
 
@@ -144,7 +132,8 @@ interface NegotiatedConn {
 async function openAmtDeviceConn(
   socket: any,
   deviceId: string,
-  label: string
+  label: string,
+  isAborted: () => boolean
 ): Promise<NegotiatedConn | null> {
   const dev = db
     .prepare('SELECT id, hostname, ip_address, amt_mebx_password_encrypted FROM devices WHERE id = ?')
@@ -162,27 +151,47 @@ async function openAmtDeviceConn(
     ? decryptVaultSecret(dev.amt_mebx_password_encrypted) || ''
     : '';
 
+  const preferTls = process.env.VITRINE_AMT_TLS === 'true';
+  const candidatePorts = preferTls ? [16995, 16994] : [16994, 16995];
+
   try {
     socket.send(
       JSON.stringify({
         type: 'amt_status',
         state: 'connecting',
-        detail: `Connecting Intel AMT ${label} tunnel for ${dev.hostname} (port 16994)...`
+        detail: `Connecting Intel AMT ${label} tunnel for ${dev.hostname} (port ${candidatePorts[0]})...`
       })
     );
   } catch {}
 
-  const conn = await connectAmtPort(dev.id, dev.ip_address, 16994);
+  let conn: NonNullable<Awaited<ReturnType<typeof connectAmtPort>>> | null = null;
+  for (const redirPort of candidatePorts) {
+    if (isAborted() || socket.readyState >= 2) {
+      return null;
+    }
+    const attempt = await connectAmtPort(dev.id, dev.ip_address, redirPort, { useTls: redirPort === 16995 });
+    if (attempt) {
+      if (isAborted() || socket.readyState >= 2) {
+        attempt.close();
+        return null;
+      }
+      conn = attempt;
+      break;
+    }
+  }
+
   if (!conn) {
     try {
-      socket.send(
-        JSON.stringify({
-          type: 'amt_status',
-          state: 'unavailable',
-          detail: `Unable to reach Intel vPro hardware on ${dev.hostname}. Verify out-of-band management is provisioned and enabled.`
-        })
-      );
-      socket.close(1011, 'AMT unreachable');
+      if (socket.readyState === 1) {
+        socket.send(
+          JSON.stringify({
+            type: 'amt_status',
+            state: 'unavailable',
+            detail: `Unable to reach Intel vPro hardware on ${dev.hostname}. Verify out-of-band management is provisioned and enabled.`
+          })
+        );
+        socket.close(1011, 'AMT unreachable');
+      }
     } catch {}
     return null;
   }
@@ -191,13 +200,31 @@ async function openAmtDeviceConn(
 }
 
 /**
- * Bridges Intel AMT KVM Redirection (port 16994 via CIRA or direct TCP)
+ * Bridges Intel AMT KVM Redirection (port 16994/16995 via CIRA or direct TCP)
  * through full Intel AMT StartSession/DigestAuth negotiation into raw RFB
  * framebuffer traffic over `/ws/amt-kvm/:deviceId`.
  */
 export async function handleAmtKvmWebSocket(socket: any, deviceId: string): Promise<void> {
-  const opened = await openAmtDeviceConn(socket, deviceId, 'KVMR');
+  let wsClosed = socket.readyState >= 2;
+  const earlyAbort = () => {
+    wsClosed = true;
+  };
+  socket.on('close', earlyAbort);
+  socket.on('error', earlyAbort);
+  if (wsClosed) {
+    socket.removeListener?.('close', earlyAbort);
+    socket.removeListener?.('error', earlyAbort);
+    return;
+  }
+
+  const opened = await openAmtDeviceConn(socket, deviceId, 'KVMR', () => wsClosed);
+  socket.removeListener?.('close', earlyAbort);
+  socket.removeListener?.('error', earlyAbort);
   if (!opened) return;
+  if (wsClosed || socket.readyState >= 2) {
+    opened.conn.close();
+    return;
+  }
 
   const { mebxPassword, conn } = opened;
   type KvmPhase = 'wait_start_reply' | 'wait_auth_challenge' | 'wait_auth_result' | 'rfb_live';
@@ -227,14 +254,49 @@ export async function handleAmtKvmWebSocket(socket: any, deviceId: string): Prom
     return;
   }
 
+  let backpressurePaused = false;
+  let drainPollTimer: ReturnType<typeof setInterval> | null = null;
+
+  const clearDrainPoll = () => {
+    if (drainPollTimer) {
+      clearInterval(drainPollTimer);
+      drainPollTimer = null;
+    }
+    if (backpressurePaused) {
+      backpressurePaused = false;
+      conn.resume();
+    }
+  };
+
+  const applyWsBackpressureIfNeeded = () => {
+    if (typeof socket.bufferedAmount !== 'number' || socket.bufferedAmount <= MAX_WS_BUFFERED_BYTES) {
+      return;
+    }
+    if (!backpressurePaused) {
+      backpressurePaused = true;
+      conn.pause();
+    }
+    if (!drainPollTimer) {
+      drainPollTimer = setInterval(() => {
+        if (socket.readyState !== 1) {
+          clearDrainPoll();
+          return;
+        }
+        const buffered = typeof socket.bufferedAmount === 'number' ? socket.bufferedAmount : 0;
+        if (buffered <= MAX_WS_BUFFERED_BYTES / 2) {
+          clearDrainPoll();
+        }
+      }, 25);
+      if (typeof drainPollTimer.unref === 'function') drainPollTimer.unref();
+    }
+  };
+
   conn.onData((chunk) => {
     if (phase === 'rfb_live') {
       if (socket.readyState === 1) {
-        if (typeof socket.bufferedAmount === 'number' && socket.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
-          return;
-        }
         try {
           socket.send(chunk, { binary: true });
+          applyWsBackpressureIfNeeded();
         } catch {}
       }
       return;
@@ -322,6 +384,7 @@ export async function handleAmtKvmWebSocket(socket: any, deviceId: string): Prom
   });
 
   conn.onClose(() => {
+    clearDrainPoll();
     try {
       if (socket.readyState === 1) {
         socket.send(JSON.stringify({ type: 'amt_status', state: 'closed', detail: 'AMT KVM tunnel closed by endpoint' }));
@@ -331,7 +394,7 @@ export async function handleAmtKvmWebSocket(socket: any, deviceId: string): Prom
   });
 
   socket.on('message', (raw: Buffer | string, isBinary?: boolean) => {
-    if (isBinary || Buffer.isBuffer(raw)) {
+    if (isBinary) {
       if (phase === 'rfb_live') {
         const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
         conn.write(buf);
@@ -351,6 +414,7 @@ export async function handleAmtKvmWebSocket(socket: any, deviceId: string): Prom
   });
 
   const cleanup = () => {
+    clearDrainPoll();
     try {
       conn.write(Buffer.from([REDIR_END_SESSION, 0, 0, 0]));
     } catch {}
@@ -361,12 +425,30 @@ export async function handleAmtKvmWebSocket(socket: any, deviceId: string): Prom
 }
 
 /**
- * Bridges Intel AMT Serial-Over-LAN ("SOL ", port 16994 via CIRA or direct TCP)
+ * Bridges Intel AMT Serial-Over-LAN ("SOL ", port 16994/16995 via CIRA or direct TCP)
  * into `@xterm/xterm` JSON frames over `/ws/amt-sol/:deviceId`.
  */
 export async function handleAmtSolWebSocket(socket: any, deviceId: string): Promise<void> {
-  const opened = await openAmtDeviceConn(socket, deviceId, 'SOL');
+  let wsClosed = socket.readyState >= 2;
+  const earlyAbort = () => {
+    wsClosed = true;
+  };
+  socket.on('close', earlyAbort);
+  socket.on('error', earlyAbort);
+  if (wsClosed) {
+    socket.removeListener?.('close', earlyAbort);
+    socket.removeListener?.('error', earlyAbort);
+    return;
+  }
+
+  const opened = await openAmtDeviceConn(socket, deviceId, 'SOL', () => wsClosed);
+  socket.removeListener?.('close', earlyAbort);
+  socket.removeListener?.('error', earlyAbort);
   if (!opened) return;
+  if (wsClosed || socket.readyState >= 2) {
+    opened.conn.close();
+    return;
+  }
 
   const { mebxPassword, conn } = opened;
   type SolPhase = 'wait_start_reply' | 'wait_auth_challenge' | 'wait_auth_result' | 'wait_sol_start_reply' | 'sol_live';
@@ -502,7 +584,15 @@ export async function handleAmtSolWebSocket(socket: any, deviceId: string): Prom
     }
   });
 
+  let solBreakReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+  let solClosed = false;
+
   conn.onClose(() => {
+    solClosed = true;
+    if (solBreakReleaseTimer) {
+      clearTimeout(solBreakReleaseTimer);
+      solBreakReleaseTimer = null;
+    }
     try {
       if (socket.readyState === 1) {
         socket.send(JSON.stringify({ type: 'amt_status', state: 'closed', detail: 'AMT SOL console closed by endpoint' }));
@@ -519,15 +609,30 @@ export async function handleAmtSolWebSocket(socket: any, deviceId: string): Prom
       if (msg?.type === 'data' && typeof msg.data === 'string' && msg.data.length > 0) {
         conn.write(buildSolDataPacket(Buffer.from(msg.data, 'utf8')));
       } else if (msg?.type === 'break') {
-        conn.write(buildSolBreakPacket());
+        conn.write(buildSolBreakPacket(true));
+        if (solBreakReleaseTimer) clearTimeout(solBreakReleaseTimer);
+        solBreakReleaseTimer = setTimeout(() => {
+          solBreakReleaseTimer = null;
+          if (!solClosed) {
+            try {
+              conn.write(buildSolBreakPacket(false));
+            } catch {}
+          }
+        }, 200);
+        if (typeof solBreakReleaseTimer.unref === 'function') solBreakReleaseTimer.unref();
       } else if (msg?.type === 'ctrl_alt_del') {
-        // Common ANSI ESC sequence or Ctrl+Alt+Del notification over serial BIOS
-        conn.write(buildSolDataPacket(Buffer.from('\x1b[3~', 'utf8')));
+        // VT100+ / Intel AMT BIOS SOL Ctrl+Alt+Del reboot sequence: ESC R ESC r ESC R
+        conn.write(buildSolDataPacket(Buffer.from([0x1b, 0x52, 0x1b, 0x72, 0x1b, 0x52])));
       }
     } catch {}
   });
 
   const cleanup = () => {
+    solClosed = true;
+    if (solBreakReleaseTimer) {
+      clearTimeout(solBreakReleaseTimer);
+      solBreakReleaseTimer = null;
+    }
     try {
       conn.write(Buffer.from([SOL_END, 0, 0, 0, 0, 0, 0, 0]));
     } catch {}

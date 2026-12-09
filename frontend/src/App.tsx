@@ -5,6 +5,7 @@ import { TopNavbar } from './components/TopNavbar.js';
 import { LoginView } from './components/LoginView.js';
 import { FleetDashboard } from './views/FleetDashboard.js';
 import { MfaChallengeModal } from './components/MfaChallengeModal.js';
+import { ErrorBoundary } from './components/ErrorBoundary.js';
 import { isSuperAdmin as checkIsSuperAdmin, canMutateFleet } from './utils/permissions.js';
 import { sanitizeSafeUrl } from './utils/urlSafety.js';
 import { formatOsLabel, formatPrivilegeLevel, formatQuickSupportStatus } from './utils/displayFormatters.js';
@@ -97,6 +98,7 @@ import {
   fetchPublicPortalConfig,
   logoutSession,
   fetchDevices,
+  fetchDevice,
   fetchTenants,
   fetchSettings,
   fetchUpdaterStatus,
@@ -149,13 +151,13 @@ function clampPrimaryForTheme(rawColor: string, effectiveTheme: 'dark' | 'light'
   const trimmed = rawColor.trim();
   if (!trimmed) return null;
   if (effectiveTheme === 'dark') return trimmed;
-  if (trimmed.toLowerCase() === '#00f2fe') return '#0284c7';
+  if (trimmed.toLowerCase() === '#00f2fe') return '#0369a1';
   const rgb = parseHexRgb(trimmed);
-  if (!rgb) return '#0284c7';
-  if (relativeLuminance(rgb) <= 0.185) return trimmed;
+  if (!rgb) return '#0369a1';
+  if (relativeLuminance(rgb) <= 0.16) return trimmed;
   let [r, g, b] = rgb;
-  if (Math.max(r, g, b) - Math.min(r, g, b) < 18) return '#0284c7';
-  for (let i = 0; i < 12 && relativeLuminance([r, g, b]) > 0.185; i++) {
+  if (Math.max(r, g, b) - Math.min(r, g, b) < 18) return '#0369a1';
+  for (let i = 0; i < 12 && relativeLuminance([r, g, b]) > 0.16; i++) {
     r = Math.max(0, Math.round(r * 0.82));
     g = Math.max(0, Math.round(g * 0.82));
     b = Math.max(0, Math.round(b * 0.82));
@@ -169,9 +171,11 @@ function resolveEffectiveTheme(
   settingsMode?: string | null,
   publicMode?: string | null
 ): 'dark' | 'light' {
-  const mode = themeOverride || settingsMode || publicMode || 'system';
-  if (mode === 'light') return 'light';
-  if (mode === 'dark') return 'dark';
+  const adminPolicyMode = settingsMode || publicMode || 'system';
+  if (adminPolicyMode === 'light') return 'light';
+  if (adminPolicyMode === 'dark') return 'dark';
+  if (themeOverride === 'light') return 'light';
+  if (themeOverride === 'dark') return 'dark';
   return typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: light)').matches
     ? 'light'
     : 'dark';
@@ -243,12 +247,15 @@ export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
 
   const [devices, setDevices] = useState<Device[]>([]);
+  const [devicesLoaded, setDevicesLoaded] = useState(false);
+  const [popoutFallbackDevice, setPopoutFallbackDevice] = useState<Device | null>(null);
   const [tenants, setTenants] = useState<Tenant[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
 
   const [selectedTenantId, setSelectedTenantId] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [selectedDeviceFallback, setSelectedDeviceFallback] = useState<Device | null>(null);
   const [deviceDetailReturnView, setDeviceDetailReturnView] = useState<'dashboard' | 'devices'>('devices');
   const [devicesPresetFilter, setDevicesPresetFilter] = useState<DevicesPresetFilter | null>(null);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
@@ -340,13 +347,32 @@ export function App() {
         window.location.hostname.toLowerCase() === publicConfig.quicksupport_custom_domain.toLowerCase()
     );
 
+  // Dedicated Standalone Pop-Out Windows (/popout/terminal/:id, /popout/remote/:id, /popout/ghost/:id)
+  const popoutMatch =
+    typeof window !== 'undefined' && locationTick >= 0
+      ? window.location.pathname.match(/^\/popout\/(terminal|remote|ghost)\/([^/]+)$/)
+      : null;
+  let popoutDeviceId: string | null = null;
+  let popoutInvalidId = false;
+  if (popoutMatch) {
+    try {
+      popoutDeviceId = decodeURIComponent(popoutMatch[2]);
+    } catch {
+      popoutInvalidId = true;
+    }
+  }
+  const popoutMode = popoutMatch ? (popoutMatch[1] as 'terminal' | 'remote' | 'ghost') : null;
+
   const purgeSensitiveSessionState = useCallback(() => {
     setCurrentUser(null);
     setDevices([]);
+    setDevicesLoaded(false);
+    setPopoutFallbackDevice(null);
     setTenants([]);
     setSettings(null);
     setUpdaterStatus(null);
     setSelectedDeviceId(null);
+    setSelectedDeviceFallback(null);
     setSelectedTenantId('all');
     setSearchQuery('');
     setCurrentView('dashboard');
@@ -388,8 +414,6 @@ export function App() {
       ]);
       if (pub) {
         setPublicConfig(pub);
-        const effTheme = resolveEffectiveTheme(themeOverride, null, pub.theme_mode);
-        applyVisualSettings(pub, effTheme);
       }
       const authTyped = auth as { oidcEnabled?: boolean; isOnboarded?: boolean; enabled_modules?: Record<string, boolean> };
       setAuthMeta({
@@ -402,16 +426,18 @@ export function App() {
     } finally {
       setAuthChecked(true);
     }
-  }, [themeOverride]);
+  }, []);
 
   useEffect(() => {
-    refreshAuthAndPublic();
+    void refreshAuthAndPublic();
+    let mfaTimer: ReturnType<typeof setTimeout> | null = null;
     const onAuthExpired = () => {
       purgeSensitiveSessionState();
     };
     const onMfaRequired = (e: Event) => {
       const detail = (e as CustomEvent)?.detail;
-      setTimeout(() => {
+      if (mfaTimer) clearTimeout(mfaTimer);
+      mfaTimer = setTimeout(() => {
         if (!document.getElementById('mfa-challenge-modal')) {
           setGlobalMfaModal({
             open: true,
@@ -423,6 +449,7 @@ export function App() {
     window.addEventListener('vitrine:auth-expired', onAuthExpired);
     window.addEventListener('vitrine:mfa-required', onMfaRequired);
     return () => {
+      if (mfaTimer) clearTimeout(mfaTimer);
       window.removeEventListener('vitrine:auth-expired', onAuthExpired);
       window.removeEventListener('vitrine:mfa-required', onMfaRequired);
     };
@@ -469,8 +496,6 @@ export function App() {
       setTenants(tens);
       if (sets) {
         setSettings(sets);
-        const effTheme = resolveEffectiveTheme(themeOverride, sets.theme_mode, publicConfig?.theme_mode);
-        applyVisualSettings(sets, effTheme);
         if (
           !hasAutoCheckedOobe &&
           checkIsSuperAdmin(currentUser) &&
@@ -484,62 +509,80 @@ export function App() {
       if (upd) setUpdaterStatus(upd);
     } catch (err) {
       console.error('Error loading fleet data:', err);
+    } finally {
+      setDevicesLoaded(true);
     }
-  }, [guestGrantId, isQuickSupportRoute, currentUser, needsInitialMfaConfirm, hasAutoCheckedOobe, themeOverride, publicConfig?.theme_mode]);
+  }, [guestGrantId, isQuickSupportRoute, currentUser, needsInitialMfaConfirm, hasAutoCheckedOobe]);
 
   useEffect(() => {
-    loadData();
     if (!currentUser || needsInitialMfaConfirm || guestGrantId || isQuickSupportRoute) return;
-    const interval = setInterval(loadData, 15000);
-    return () => clearInterval(interval);
-  }, [loadData, currentUser, needsInitialMfaConfirm, guestGrantId, isQuickSupportRoute]);
+    let cancelled = false;
+    const initLoad = async () => {
+      if (popoutMode) {
+        try {
+          if (popoutDeviceId) {
+            const [dev, sets] = await Promise.all([
+              fetchDevice(popoutDeviceId).catch(() => null),
+              fetchSettings().catch(() => null)
+            ]);
+            if (!cancelled) {
+              if (dev) setPopoutFallbackDevice(dev);
+              if (sets) setSettings(sets);
+            }
+          }
+        } finally {
+          if (!cancelled) setDevicesLoaded(true);
+        }
+        return;
+      }
+      await loadData();
+    };
+    void initLoad();
+    if (popoutMode) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const interval = setInterval(() => {
+      if (!document.hidden) {
+        void loadData();
+      }
+    }, 15000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        void loadData();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [loadData, currentUser, needsInitialMfaConfirm, guestGrantId, isQuickSupportRoute, popoutMode, popoutDeviceId]);
 
-  const activeDeviceForDetail = selectedDeviceId ? devices.find((d) => d.id === selectedDeviceId) || null : null;
+  const activeDeviceForDetail = selectedDeviceId
+    ? devices.find((d) => d.id === selectedDeviceId) ||
+      (selectedDeviceFallback?.id === selectedDeviceId ? selectedDeviceFallback : null)
+    : null;
   const enabledModules: EnabledModulesMap = resolveEnabledModules(
     settings?.enabled_modules || authMeta.enabledModules || publicConfig?.enabled_modules
   );
-
-  useEffect(() => {
-    if (!authChecked || !currentUser) return;
-    const viewModuleMap: Record<string, keyof EnabledModulesMap> = {
-      documentation: 'documentation',
-      topology: 'network_topology',
-      virtualization: 'virtualization',
-      backups: 'backups',
-      'shadow-it': 'shadow_it',
-      psa: 'psa_ticketing'
-    };
-    const modKey = viewModuleMap[currentView];
-    if (modKey && !enabledModules[modKey]) {
-      setCurrentView('dashboard');
-    }
-  }, [
-    authChecked,
-    currentUser,
-    currentView,
-    enabledModules.documentation,
-    enabledModules.network_topology,
-    enabledModules.virtualization,
-    enabledModules.backups,
-    enabledModules.shadow_it,
-    enabledModules.psa_ticketing
-  ]);
-
-  useEffect(() => {
-    if (!authChecked || !currentUser || needsInitialMfaConfirm || guestGrantId || isQuickSupportRoute) return;
-    if (currentView === 'device-detail' && !activeDeviceForDetail) {
-      setSelectedDeviceId(null);
-      setCurrentView('dashboard');
-    }
-  }, [
-    authChecked,
-    currentUser,
-    needsInitialMfaConfirm,
-    guestGrantId,
-    isQuickSupportRoute,
-    currentView,
-    activeDeviceForDetail
-  ]);
+  const viewModuleMap: Record<string, keyof EnabledModulesMap> = {
+    documentation: 'documentation',
+    topology: 'network_topology',
+    virtualization: 'virtualization',
+    backups: 'backups',
+    'shadow-it': 'shadow_it',
+    psa: 'psa_ticketing'
+  };
+  const activeModKey = viewModuleMap[currentView];
+  const effectiveView =
+    authChecked &&
+    currentUser &&
+    ((activeModKey && !enabledModules[activeModKey]) || (currentView === 'device-detail' && !activeDeviceForDetail))
+      ? 'dashboard'
+      : currentView;
   const loadQuickSupportQueue = async () => {
     try {
       const list = await fetchQuickSupportSessions();
@@ -615,29 +658,33 @@ export function App() {
 
   if (guestGrantId) {
     return (
-      <Suspense
-        fallback={
-          <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--surface-base)', color: 'var(--text-main)' }}>
-            Loading Guest Portal...
-          </div>
-        }
-      >
-        <GuestPortalView grantId={guestGrantId} />
-      </Suspense>
+      <ErrorBoundary fallbackTitle="Guest Portal Error">
+        <Suspense
+          fallback={
+            <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--surface-base)', color: 'var(--text-main)' }}>
+              Loading Guest Portal...
+            </div>
+          }
+        >
+          <GuestPortalView grantId={guestGrantId} />
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
   if (isQuickSupportRoute) {
     return (
-      <Suspense
-        fallback={
-          <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--surface-base)', color: 'var(--text-main)' }}>
-            Loading QuickSupport Portal...
-          </div>
-        }
-      >
-        <QuickSupportPortalView />
-      </Suspense>
+      <ErrorBoundary fallbackTitle="QuickSupport Portal Error">
+        <Suspense
+          fallback={
+            <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--surface-base)', color: 'var(--text-main)' }}>
+              Loading QuickSupport Portal...
+            </div>
+          }
+        >
+          <QuickSupportPortalView />
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
@@ -713,6 +760,7 @@ export function App() {
   const handleDeviceSelect = (dev: Device) => {
     setDeviceDetailReturnView(currentView === 'dashboard' ? 'dashboard' : 'devices');
     setSelectedDeviceId(dev.id);
+    setSelectedDeviceFallback(dev);
     setCurrentView('device-detail');
   };
 
@@ -743,7 +791,19 @@ export function App() {
 
   const handleSettingsUpdated = (s: Settings) => {
     setSettings(s);
-    const effTheme = resolveEffectiveTheme(themeOverride, s.theme_mode, publicConfig?.theme_mode);
+    const nextOverride =
+      s.theme_mode === 'dark' || s.theme_mode === 'light' ? null : themeOverride;
+    if (s.theme_mode === 'dark' || s.theme_mode === 'light') {
+      setThemeOverride(null);
+      try {
+        localStorage.removeItem('vitrine_theme_override');
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    const effTheme = resolveEffectiveTheme(nextOverride, s.theme_mode, publicConfig?.theme_mode);
+    setTheme(effTheme);
+    document.documentElement.setAttribute('data-theme', effTheme);
     applyVisualSettings(s, effTheme);
     setPublicConfig((prev) => ({
       brand_name: s.brand_name || prev?.brand_name || 'Vitrine RMM',
@@ -757,32 +817,44 @@ export function App() {
           : (prev?.quicksupport_enabled ?? true),
       quicksupport_url_path: s.quicksupport_url_path || prev?.quicksupport_url_path || '/remote',
       quicksupport_custom_domain: s.quicksupport_custom_domain ?? prev?.quicksupport_custom_domain ?? '',
-      code_signing_enabled: Boolean(s.code_signing_enabled)
+      quicksupport_require_tech_code:
+        s.quicksupport_require_tech_code !== undefined
+          ? Boolean(s.quicksupport_require_tech_code)
+          : prev?.quicksupport_require_tech_code,
+      quicksupport_brand_name: s.brand_name || prev?.quicksupport_brand_name,
+      quicksupport_icon_url: s.brand_logo_url || prev?.quicksupport_icon_url,
+      quicksupport_theme_mode: (s.tray_theme_mode || s.theme_mode || prev?.quicksupport_theme_mode) as
+        | 'system'
+        | 'dark'
+        | 'light'
+        | undefined,
+      code_signing_enabled: Boolean(s.code_signing_enabled),
+      enabled_modules: s.enabled_modules || prev?.enabled_modules
     }));
     const hasOidcConfig = Boolean(String(s.oidc_issuer_url || '').trim() && String(s.oidc_client_id || '').trim());
     setAuthMeta((prev) => ({
       ...prev,
       isOnboarded: Boolean(s.is_onboarded || s.oobe_completed || prev.isOnboarded),
-      oidcEnabled: Boolean(hasOidcConfig && Boolean(s.oidc_enabled))
+      oidcEnabled: Boolean(hasOidcConfig && Boolean(s.oidc_enabled)),
+      enabledModules: s.enabled_modules || prev.enabledModules
     }));
     void refreshAuthAndPublic();
     loadData();
   };
 
-  // Dedicated Standalone Pop-Out Windows (/popout/terminal/:id, /popout/remote/:id, /popout/ghost/:id) (#14)
-  const popoutMatch =
-    typeof window !== 'undefined'
-      ? window.location.pathname.match(/^\/popout\/(terminal|remote|ghost)\/([^/]+)$/)
-      : null;
-  if (popoutMatch && currentUser) {
-    const popMode = popoutMatch[1] as 'terminal' | 'remote' | 'ghost';
-    const popDeviceId = decodeURIComponent(popoutMatch[2]);
-    const popDevice = devices.find((d) => d.id === popDeviceId);
-    if (!popDevice) {
+  if (popoutMode && currentUser) {
+    const popDevice =
+      (popoutDeviceId ? devices.find((d) => d.id === popoutDeviceId) || popoutFallbackDevice : null) || null;
+    if (popoutInvalidId || !popDevice) {
+      const showNotFound = popoutInvalidId || devicesLoaded;
       return (
         <div className="app-shell" data-theme={theme} style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100vh', flexDirection: 'column', gap: '1rem' }}>
-          <div style={{ color: 'var(--text-main)', fontSize: '1.1rem', fontWeight: 600 }}>
-            Loading endpoint session ({popDeviceId})...
+          <div style={{ color: showNotFound ? 'var(--accent-danger)' : 'var(--text-main)', fontSize: '1.1rem', fontWeight: 600 }}>
+            {popoutInvalidId
+              ? 'Invalid popout session URL.'
+              : showNotFound
+                ? `Endpoint "${popoutDeviceId || 'unknown'}" not found or archived.`
+                : `Loading endpoint session (${popoutDeviceId})...`}
           </div>
           <button type="button" className="btn-glass" onClick={() => window.close()}>
             Close Window
@@ -792,23 +864,25 @@ export function App() {
     }
     return (
       <div className="app-shell" data-theme={theme}>
-        <Suspense fallback={null}>
-          {popMode === 'terminal' ? (
-            <BackgroundToolsModal
-              device={popDevice}
-              initialTab="terminal"
-              isStandalonePopout
-              onClose={() => window.close()}
-            />
-          ) : (
-            <RemoteScreenModal
-              device={popDevice}
-              isGhostSession={popMode === 'ghost'}
-              isStandalonePopout
-              onClose={() => window.close()}
-            />
-          )}
-        </Suspense>
+        <ErrorBoundary fallbackTitle="Standalone Session Error">
+          <Suspense fallback={null}>
+            {popoutMode === 'terminal' ? (
+              <BackgroundToolsModal
+                device={popDevice}
+                initialTab="terminal"
+                isStandalonePopout
+                onClose={() => window.close()}
+              />
+            ) : (
+              <RemoteScreenModal
+                device={popDevice}
+                isGhostSession={popoutMode === 'ghost'}
+                isStandalonePopout
+                onClose={() => window.close()}
+              />
+            )}
+          </Suspense>
+        </ErrorBoundary>
       </div>
     );
   }
@@ -816,7 +890,7 @@ export function App() {
   return (
     <div className={`app-shell ${forceDesktopView ? 'force-desktop-view' : ''}`} data-theme={theme}>
       <Sidebar
-        currentView={currentView}
+        currentView={effectiveView}
         onSelectView={(v) => {
           setCurrentView(v);
           setSelectedDeviceId(null);
@@ -853,6 +927,7 @@ export function App() {
             setCurrentView(v);
             setSelectedDeviceId(null);
           }}
+          onNavigateDevices={handleNavigateToDevices}
           currentUser={currentUser}
           meshConnected={Boolean(settings?.meshcentral_connected)}
           onLogout={handleLogout}
@@ -917,7 +992,7 @@ export function App() {
               </div>
             )}
 
-          {currentView === 'dashboard' && (
+          {effectiveView === 'dashboard' && (
             <FleetDashboard
               devices={devices}
               tenants={tenants}
@@ -931,125 +1006,128 @@ export function App() {
             />
           )}
 
-          <Suspense
-            fallback={
-              <div className="glass-card" style={{ padding: '2.5rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.88rem' }}>
-                Loading module...
-              </div>
-            }
-          >
-            {currentView === 'devices' && (
-              <DevicesView
-                devices={devices}
-                tenants={tenants}
-                searchQuery={searchQuery}
-                selectedTenantId={selectedTenantId}
-                onTenantChange={setSelectedTenantId}
-                presetFilter={devicesPresetFilter}
-                onConsumePreset={() => setDevicesPresetFilter(null)}
-                onOpenRemote={(device, isGhost) => setRemoteModal({ open: true, device, isGhost })}
-                onOpenBgTools={(device, initialTab) =>
-                  setBgToolsModal({ open: true, device, initialTab: initialTab || 'terminal' })
-                }
-                onOpenLaps={(device) => setLapsModal({ open: true, device })}
-                onOpenQuarantine={(device) => setQuarantineModal({ open: true, device })}
-                onSelectDevice={handleDeviceSelect}
-                onOpenInstaller={() => setInstallerModalOpen(true)}
-                onOpenOnboarding={() => setOnboardingOpen(true)}
-                onRefreshFleet={loadData}
-                currentUser={currentUser}
-              />
-            )}
+          <ErrorBoundary fallbackTitle="Module Rendering Error" onReset={() => setCurrentView('dashboard')}>
+            <Suspense
+              fallback={
+                <div className="glass-card" style={{ padding: '2.5rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.88rem' }}>
+                  Loading module...
+                </div>
+              }
+            >
+              {effectiveView === 'devices' && (
+                <DevicesView
+                  devices={devices}
+                  tenants={tenants}
+                  searchQuery={searchQuery}
+                  selectedTenantId={selectedTenantId}
+                  onTenantChange={setSelectedTenantId}
+                  presetFilter={devicesPresetFilter}
+                  onConsumePreset={() => setDevicesPresetFilter(null)}
+                  onOpenRemote={(device, isGhost) => setRemoteModal({ open: true, device, isGhost })}
+                  onOpenBgTools={(device, initialTab) =>
+                    setBgToolsModal({ open: true, device, initialTab: initialTab || 'terminal' })
+                  }
+                  onOpenLaps={(device) => setLapsModal({ open: true, device })}
+                  onOpenQuarantine={(device) => setQuarantineModal({ open: true, device })}
+                  onSelectDevice={handleDeviceSelect}
+                  onOpenInstaller={() => setInstallerModalOpen(true)}
+                  onOpenOnboarding={() => setOnboardingOpen(true)}
+                  onRefreshFleet={loadData}
+                  currentUser={currentUser}
+                />
+              )}
 
-            {currentView === 'device-detail' && activeDeviceForDetail && (
-              <DeviceDetailView
-                device={activeDeviceForDetail}
-                onBack={() => setCurrentView(deviceDetailReturnView)}
-                onOpenRemote={(device, isGhost) => setRemoteModal({ open: true, device, isGhost })}
-                onOpenBgTools={(device, initialTab) =>
-                  setBgToolsModal({ open: true, device, initialTab: initialTab || 'terminal' })
-                }
-                onOpenLaps={(device) => setLapsModal({ open: true, device })}
-                onOpenQuarantine={(device) => setQuarantineModal({ open: true, device })}
-                currentUser={currentUser}
-                settings={settings}
-                enabledModules={enabledModules}
-                onRefreshFleet={loadData}
-              />
-            )}
+              {effectiveView === 'device-detail' && activeDeviceForDetail && (
+                <DeviceDetailView
+                  device={activeDeviceForDetail}
+                  onBack={() => setCurrentView(deviceDetailReturnView)}
+                  onOpenRemote={(device, isGhost) => setRemoteModal({ open: true, device, isGhost })}
+                  onOpenBgTools={(device, initialTab) =>
+                    setBgToolsModal({ open: true, device, initialTab: initialTab || 'terminal' })
+                  }
+                  onOpenLaps={(device) => setLapsModal({ open: true, device })}
+                  onOpenQuarantine={(device) => setQuarantineModal({ open: true, device })}
+                  currentUser={currentUser}
+                  settings={settings}
+                  enabledModules={enabledModules}
+                  onRefreshFleet={loadData}
+                />
+              )}
 
-            {currentView === 'alerts' && (
-              <AlertsCenterView
-                tenants={tenants}
-                selectedTenantId={selectedTenantId}
-                currentUser={currentUser}
-              />
-            )}
-            {currentView === 'documentation' && enabledModules.documentation && (
-              <DocumentationView
-                tenants={tenants}
-                devices={devices}
-                selectedTenantId={selectedTenantId}
-                currentUser={currentUser}
-              />
-            )}
-            {currentView === 'audit' && currentUser.role !== 'client_admin' && <AuditExplorerView />}
-            {currentView === 'policies' && currentUser.role !== 'client_admin' && (
-              <PoliciesView devices={devices} tenants={tenants} currentUser={currentUser} enabledModules={enabledModules} />
-            )}
-            {currentView === 'patching' && (
-              <PatchManagementView
-                settings={settings}
-                onSettingsUpdated={handleSettingsUpdated}
-                currentUser={currentUser}
-              />
-            )}
-            {currentView === 'scripts' && currentUser.role !== 'client_admin' && (
-              <ScriptLibraryView devices={devices} currentUser={currentUser} />
-            )}
-            {currentView === 'self-healing' && currentUser.role !== 'client_admin' && (
-              <SelfHealingView currentUser={currentUser} />
-            )}
-            {currentView === 'topology' && enabledModules.network_topology && currentUser.role !== 'client_admin' && (
-              <NetworkTopologyView currentUser={currentUser} />
-            )}
-            {currentView === 'virtualization' && enabledModules.virtualization && currentUser.role !== 'client_admin' && (
-              <VirtualizationView currentUser={currentUser} />
-            )}
-            {currentView === 'recordings' && currentUser.role !== 'client_admin' && (
-              <SessionRecordingsView
-                tenants={tenants}
-                devices={devices}
-                selectedTenantId={selectedTenantId}
-                currentUser={currentUser}
-                onSelectDevice={handleDeviceSelect}
-              />
-            )}
-            {currentView === 'psa' && enabledModules.psa_ticketing && currentUser.role !== 'client_admin' && (
-              <PsaSyncView tenants={tenants} devices={devices} currentUser={currentUser} />
-            )}
-            {currentView === 'backups' && enabledModules.backups && currentUser.role !== 'client_admin' && (
-              <BackupsView devices={devices} selectedTenantId={selectedTenantId} currentUser={currentUser} />
-            )}
-            {currentView === 'shadow-it' && enabledModules.shadow_it && currentUser.role !== 'client_admin' && (
-              <ShadowItView selectedTenantId={selectedTenantId} currentUser={currentUser} />
-            )}
-            {currentView === 'migrations' && checkIsSuperAdmin(currentUser) && (
-              <MigrationsHubView tenants={tenants} selectedTenantId={selectedTenantId} currentUser={currentUser} />
-            )}
-            {currentView === 'settings' && checkIsSuperAdmin(currentUser) && (
-              <SettingsView
-                settings={settings || ({} as Settings)}
-                onUpdated={handleSettingsUpdated}
-                onOpenWizard={() => setOnboardingOpen(true)}
-                tenants={tenants}
-              />
-            )}
-          </Suspense>
+              {effectiveView === 'alerts' && (
+                <AlertsCenterView
+                  tenants={tenants}
+                  selectedTenantId={selectedTenantId}
+                  currentUser={currentUser}
+                />
+              )}
+              {effectiveView === 'documentation' && enabledModules.documentation && (
+                <DocumentationView
+                  tenants={tenants}
+                  devices={devices}
+                  selectedTenantId={selectedTenantId}
+                  currentUser={currentUser}
+                />
+              )}
+              {effectiveView === 'audit' && currentUser.role !== 'client_admin' && <AuditExplorerView />}
+              {effectiveView === 'policies' && currentUser.role !== 'client_admin' && (
+                <PoliciesView devices={devices} tenants={tenants} currentUser={currentUser} enabledModules={enabledModules} />
+              )}
+              {effectiveView === 'patching' && (
+                <PatchManagementView
+                  settings={settings}
+                  onSettingsUpdated={handleSettingsUpdated}
+                  currentUser={currentUser}
+                />
+              )}
+              {effectiveView === 'scripts' && currentUser.role !== 'client_admin' && (
+                <ScriptLibraryView devices={devices} currentUser={currentUser} />
+              )}
+              {effectiveView === 'self-healing' && currentUser.role !== 'client_admin' && (
+                <SelfHealingView currentUser={currentUser} />
+              )}
+              {effectiveView === 'topology' && enabledModules.network_topology && currentUser.role !== 'client_admin' && (
+                <NetworkTopologyView currentUser={currentUser} />
+              )}
+              {effectiveView === 'virtualization' && enabledModules.virtualization && currentUser.role !== 'client_admin' && (
+                <VirtualizationView currentUser={currentUser} />
+              )}
+              {effectiveView === 'recordings' && currentUser.role !== 'client_admin' && (
+                <SessionRecordingsView
+                  tenants={tenants}
+                  devices={devices}
+                  selectedTenantId={selectedTenantId}
+                  currentUser={currentUser}
+                  onSelectDevice={handleDeviceSelect}
+                />
+              )}
+              {effectiveView === 'psa' && enabledModules.psa_ticketing && currentUser.role !== 'client_admin' && (
+                <PsaSyncView tenants={tenants} devices={devices} currentUser={currentUser} />
+              )}
+              {effectiveView === 'backups' && enabledModules.backups && currentUser.role !== 'client_admin' && (
+                <BackupsView devices={devices} selectedTenantId={selectedTenantId} currentUser={currentUser} />
+              )}
+              {effectiveView === 'shadow-it' && enabledModules.shadow_it && currentUser.role !== 'client_admin' && (
+                <ShadowItView selectedTenantId={selectedTenantId} currentUser={currentUser} />
+              )}
+              {effectiveView === 'migrations' && checkIsSuperAdmin(currentUser) && (
+                <MigrationsHubView tenants={tenants} selectedTenantId={selectedTenantId} currentUser={currentUser} />
+              )}
+              {effectiveView === 'settings' && checkIsSuperAdmin(currentUser) && (
+                <SettingsView
+                  settings={settings || ({} as Settings)}
+                  onUpdated={handleSettingsUpdated}
+                  onOpenWizard={() => setOnboardingOpen(true)}
+                  tenants={tenants}
+                />
+              )}
+            </Suspense>
+          </ErrorBoundary>
         </main>
       </div>
 
-      <Suspense fallback={null}>
+      <ErrorBoundary fallbackTitle="Modal Error">
+        <Suspense fallback={null}>
         {remoteModal.open && remoteModal.device && (
           <RemoteScreenModal
             device={devices.find((d) => d.id === remoteModal.device!.id) || remoteModal.device}
@@ -1120,11 +1198,26 @@ export function App() {
             onClose={() => setGuestAccessModalOpen(false)}
           />
         )}
-      </Suspense>
+        </Suspense>
+      </ErrorBoundary>
 
       {quickSupportQueueOpen && (
-        <div className="modal-backdrop" style={{ zIndex: 1050 }}>
-          <div className="glass-modal glass-modal-md" style={{ maxWidth: '720px' }}>
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 1050 }}
+          onClick={() => setQuickSupportQueueOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setQuickSupportQueueOpen(false);
+          }}
+        >
+          <div
+            className="glass-modal glass-modal-md"
+            role="dialog"
+            aria-modal="true"
+            aria-label="QuickSupport Sessions"
+            style={{ maxWidth: '720px' }}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="modal-header">
               <div className="modal-title">
                 <Sparkles size={18} style={{ color: 'var(--primary)' }} />
@@ -1150,7 +1243,7 @@ export function App() {
                     borderRadius: '8px',
                     background: qsMessageIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.14)',
                     border: `1px solid ${qsMessageIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
-                    color: qsMessageIsError ? '#f87171' : '#34d399',
+                    color: qsMessageIsError ? 'var(--accent-danger)' : 'var(--accent-success)',
                     fontSize: '0.8rem'
                   }}
                 >
@@ -1316,8 +1409,21 @@ export function App() {
       />
 
       {mobileSearchOpen && (
-        <div className="modal-backdrop" onClick={() => setMobileSearchOpen(false)}>
-          <div className="glass-modal" style={{ maxWidth: '460px', padding: '1rem' }} onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop"
+          onClick={() => setMobileSearchOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setMobileSearchOpen(false);
+          }}
+        >
+          <div
+            className="glass-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Search Fleet"
+            style={{ maxWidth: '460px', padding: '1rem' }}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
               <Search size={16} color="var(--primary)" />
               <input
@@ -1355,7 +1461,7 @@ export function App() {
         <nav className="mobile-bottom-nav no-print" id="mobile-bottom-nav" aria-label="Mobile Quick Navigation">
           <button
             type="button"
-            className={`mobile-bottom-item ${currentView === 'devices' || currentView === 'device-detail' ? 'active' : ''}`}
+            className={`mobile-bottom-item ${effectiveView === 'devices' || effectiveView === 'device-detail' ? 'active' : ''}`}
             onClick={() => {
               setSelectedDeviceId(null);
               setCurrentView('devices');
@@ -1366,7 +1472,7 @@ export function App() {
           </button>
           <button
             type="button"
-            className={`mobile-bottom-item ${currentView === 'alerts' ? 'active' : ''}`}
+            className={`mobile-bottom-item ${effectiveView === 'alerts' ? 'active' : ''}`}
             onClick={() => {
               setSelectedDeviceId(null);
               setCurrentView('alerts');
@@ -1393,7 +1499,7 @@ export function App() {
           {enabledModules.psa_ticketing && currentUser.role !== 'client_admin' && (
             <button
               type="button"
-              className={`mobile-bottom-item ${currentView === 'psa' ? 'active' : ''}`}
+              className={`mobile-bottom-item ${effectiveView === 'psa' ? 'active' : ''}`}
               onClick={() => {
                 setSelectedDeviceId(null);
                 setCurrentView('psa');

@@ -93,10 +93,6 @@ export function isReadOnlyUser(user?: AuthUser | { role?: string | null } | null
 export function hasPermission(user: AuthUser | null | undefined, permission: string): boolean {
   if (!user) return false;
   if (isSuperAdmin(user)) return true;
-  if (isReadOnlyUser(user)) {
-    const role = String(user.role || '').toLowerCase();
-    return permission === 'devices:read' || (role === 'auditor' && permission === 'audit:export');
-  }
   const perms = user.permissions;
   if (Array.isArray(perms)) {
     if (perms.includes('*') || perms.includes(permission)) return true;
@@ -106,15 +102,19 @@ export function hasPermission(user: AuthUser | null | undefined, permission: str
     if (permission === 'scripts:run' && perms.includes('scripts:write')) return true;
     return false;
   }
+  if (isReadOnlyUser(user)) {
+    const role = String(user.role || '').toLowerCase();
+    return permission === 'devices:read' || (role === 'auditor' && permission === 'audit:export');
+  }
   return isTechnicianOrAbove(user);
 }
 
 export function canMutateFleet(user?: AuthUser | null): boolean {
   if (!user) return false;
-  if (isReadOnlyUser(user)) return false;
   if (isSuperAdmin(user)) return true;
   if (Array.isArray(user.permissions)) {
     return user.permissions.includes('*') || user.permissions.some((perm) => MUTATION_PERMISSIONS.has(perm));
   }
+  if (isReadOnlyUser(user)) return false;
   return isTechnicianOrAbove(user);
 }

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { ArrowRight, Sliders, Edit3, X, Clock, KeyRound, ShieldCheck, Database, Zap, Plus, Trash2, Bell, AlertCircle, Upload, Monitor } from 'lucide-react';
-import { Policy, Device, Tenant, ConditionAlertRule, BackupPolicy, AuthUser, TrayMenuItem, BannerConfig, RbacUser, CustomFieldDefinition } from '../types/index.js';
+import { Policy, Device, Tenant, ConditionAlertRule, BackupPolicy, AuthUser, TrayMenuItem, TrayMenuItemType, BannerConfig, RbacUser, CustomFieldDefinition } from '../types/index.js';
 import {
   fetchPolicies,
   updatePolicy,
@@ -13,9 +13,11 @@ import {
   fetchUsers,
   fetchCustomFields
 } from '../services/api.js';
-import { canMutateFleet } from '../utils/permissions.js';
+import { hasPermission } from '../utils/permissions.js';
+import { sanitizeSafeUrl, sanitizeHttpUrl } from '../utils/urlSafety.js';
 import { formatPolicyTier, formatLapsOffboardAction } from '../utils/displayFormatters.js';
 import { DEFAULT_ENABLED_MODULES, type EnabledModulesMap } from '../utils/modules.js';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { IconCropModal } from '../components/IconCropModal.js';
 
@@ -74,26 +76,77 @@ interface EffectivePolicy {
 }
 
 const DEFAULT_TRAY_MENU_ITEMS: TrayMenuItem[] = [
-  { id: 'tray-support', label: 'Open Support Portal', action: 'open_url', target: '', enabled: true },
-  { id: 'tray-info', label: 'Show Device Info', action: 'show_device_info', target: '', enabled: true },
-  { id: 'tray-help', label: 'Request Remote Help', action: 'request_remote_help', target: '', enabled: true },
-  { id: 'tray-copy', label: 'Copy Hostname & IP', action: 'copy_hostname', target: '', enabled: true }
+  { id: 'msg-support', label: 'Message IT Support', type: 'message_support', target: '', enabled: true },
+  { id: 'tray-support', label: 'Open Support Portal', type: 'open_url', target: '', enabled: true },
+  { id: 'copy-info', label: 'Copy Device Name & IP', type: 'copy_hostname_ip', target: '', enabled: true },
+  { id: 'sep-1', label: '---', type: 'separator', enabled: true },
+  { id: 'status', label: 'Endpoint Status', type: 'endpoint_status', target: '', enabled: true }
 ];
+
+const VALID_TRAY_ITEM_TYPES = new Set<TrayMenuItemType>([
+  'message_support',
+  'open_url',
+  'endpoint_status',
+  'copy_hostname_ip',
+  'custom_info',
+  'separator'
+]);
+
+const LEGACY_TRAY_ACTION_MAP: Record<string, TrayMenuItemType> = {
+  open_url: 'open_url',
+  open_support_ticket: 'message_support',
+  request_remote_help: 'message_support',
+  show_device_info: 'endpoint_status',
+  copy_hostname: 'copy_hostname_ip',
+  custom_message: 'custom_info'
+};
+
+function normalizeTrayMenuItem(raw: Partial<TrayMenuItem> & { action?: string }, idx: number): TrayMenuItem {
+  const mappedType =
+    typeof raw.type === 'string' && VALID_TRAY_ITEM_TYPES.has(raw.type as TrayMenuItemType)
+      ? (raw.type as TrayMenuItemType)
+      : LEGACY_TRAY_ACTION_MAP[String(raw.action || '')] || 'custom_info';
+  return {
+    id: String(raw.id || `tray-item-${idx + 1}`),
+    label: mappedType === 'separator' ? '---' : String(raw.label || ''),
+    type: mappedType,
+    ...(raw.target !== undefined ? { target: raw.target } : {}),
+    enabled: raw.enabled !== false
+  };
+}
 
 function parseTrayMenuItemsFromPolicy(p: Policy | null): TrayMenuItem[] | null {
   if (!p) return null;
   if (Array.isArray(p.tray_menu_items)) {
-    return p.tray_menu_items.map((item) => ({ ...item }));
+    return p.tray_menu_items.map((item, idx) => normalizeTrayMenuItem(item, idx));
   }
   if (typeof p.tray_menu_items_json === 'string' && p.tray_menu_items_json.trim() !== '') {
     try {
       const parsed = JSON.parse(p.tray_menu_items_json);
-      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((item): item is Partial<TrayMenuItem> & { action?: string } => Boolean(item && typeof item === 'object'))
+          .map((item, idx) => normalizeTrayMenuItem(item, idx));
+      }
     } catch {
       // Fall back when tray menu JSON is invalid
     }
   }
   return null;
+}
+
+function parseDirectEmailsCsv(raw: string): string[] {
+  return raw
+    .split(/[,;\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function parseSnoozeCsv(raw: string): number[] {
+  return raw
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n >= 5);
 }
 
 export const PoliciesView: React.FC<PoliciesViewProps> = ({
@@ -102,7 +155,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   currentUser,
   enabledModules = DEFAULT_ENABLED_MODULES
 }) => {
-  const canMutate = canMutateFleet(currentUser);
+  const canWritePolicies = hasPermission(currentUser, 'policies:write');
   const trayIconInputRef = useRef<HTMLInputElement | null>(null);
   const [cropPolicyIconFile, setCropPolicyIconFile] = useState<File | null>(null);
   const [uploadingTrayIcon, setUploadingTrayIcon] = useState(false);
@@ -114,6 +167,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(devices[0]?.id || '');
   const [effectivePolicy, setEffectivePolicy] = useState<EffectivePolicy | null>(null);
   const [editingPolicy, setEditingPolicy] = useState<Policy | null>(null);
+  const [directEmailDrafts, setDirectEmailDrafts] = useState<Record<string, string>>({});
+  const [snoozeCsvDraft, setSnoozeCsvDraft] = useState<string | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [policyError, setPolicyError] = useState<string | null>(null);
   const [listNotice, setListNotice] = useState<{ text: string; isError?: boolean } | null>(null);
@@ -165,7 +220,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
     items.push({
       id: `tray-${Date.now()}`,
       label: 'Custom Support Link',
-      action: 'open_url',
+      type: 'open_url',
       target: editingPolicy.tray_support_url || '',
       enabled: true
     });
@@ -232,8 +287,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
       } else {
         setTrayIconStatus(res.error || 'Failed to upload custom icon.');
       }
-    } catch (err: any) {
-      setTrayIconStatus(err?.message || 'Failed to upload custom icon.');
+    } catch (err: unknown) {
+      setTrayIconStatus(err instanceof Error ? err.message : 'Failed to upload custom icon.');
     } finally {
       setUploadingTrayIcon(false);
     }
@@ -243,12 +298,30 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newPolicyName, setNewPolicyName] = useState('');
   const [newPolicyTier, setNewPolicyTier] = useState<'client' | 'site' | 'role'>('client');
-  const [newPolicyTargetId, setNewPolicyTargetId] = useState(tenants[0]?.id || 'ten-1');
+  const [newPolicyTargetId, setNewPolicyTargetId] = useState(tenants[0]?.id || '');
+  const [pendingDeletePolicy, setPendingDeletePolicy] = useState<Policy | null>(null);
+  const [deletingPolicy, setDeletingPolicy] = useState(false);
   const [newPolicyTelemetry, setNewPolicyTelemetry] = useState(15);
   const [newPolicyPatchSchedule, setNewPolicyPatchSchedule] = useState('Sat 03:00 AM');
   const [newPolicyTrayEnabled, setNewPolicyTrayEnabled] = useState(true);
   const [newPolicyAutoDeployCompanion, setNewPolicyAutoDeployCompanion] = useState(true);
   const [newPolicyTrayBrandName, setNewPolicyTrayBrandName] = useState('');
+
+  const allSites = tenants.flatMap((t) => t.sites || []);
+  const effectiveNewPolicyTargetId =
+    newPolicyTier === 'client'
+      ? tenants.some((t) => t.id === newPolicyTargetId)
+        ? newPolicyTargetId
+        : tenants[0]?.id || ''
+      : newPolicyTier === 'site'
+        ? allSites.some((s) => s.id === newPolicyTargetId)
+          ? newPolicyTargetId
+          : allSites[0]?.id || ''
+        : newPolicyTargetId;
+
+  const effectiveSelectedDeviceId = devices.some((d) => d.id === selectedDeviceId)
+    ? selectedDeviceId
+    : devices[0]?.id || '';
 
   const loadPolicies = useCallback(() => {
     fetchPolicies().then(setPolicies).catch(() => {});
@@ -261,31 +334,28 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
     loadPolicies();
   }, [loadPolicies]);
 
-  useEffect(() => {
-    if (!selectedDeviceId && devices[0]?.id) {
-      setSelectedDeviceId(devices[0].id);
-    }
-  }, [devices, selectedDeviceId]);
-
   const loadEffective = useCallback(() => {
-    if (!selectedDeviceId) return;
-    fetchEffectiveDevicePolicy(selectedDeviceId)
+    if (!effectiveSelectedDeviceId) return;
+    fetchEffectiveDevicePolicy(effectiveSelectedDeviceId)
       .then((res) => setEffectivePolicy(res as EffectivePolicy))
       .catch(() => {});
-  }, [selectedDeviceId]);
+  }, [effectiveSelectedDeviceId]);
 
   useEffect(() => {
     loadEffective();
   }, [loadEffective]);
 
   const performCreatePolicy = async () => {
-    if (!newPolicyName.trim()) return;
+    if (!newPolicyName.trim() || !effectiveNewPolicyTargetId.trim()) {
+      setCreatePolicyError('Policy name and a valid scope target are required.');
+      return;
+    }
     setCreatePolicyError(null);
     try {
       const res = await createPolicy({
         name: newPolicyName.trim(),
         tier: newPolicyTier,
-        target_id: newPolicyTargetId,
+        target_id: effectiveNewPolicyTargetId.trim(),
         telemetry_interval_sec: newPolicyTelemetry,
         patch_schedule: newPolicyPatchSchedule,
         tray_enabled: newPolicyTrayEnabled ? 1 : 0,
@@ -305,8 +375,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
       } else {
         setCreatePolicyError(res.error || 'Failed to create policy.');
       }
-    } catch (err: any) {
-      setCreatePolicyError(err?.message || 'Failed to create policy.');
+    } catch (err: unknown) {
+      setCreatePolicyError(err instanceof Error ? err.message : 'Failed to create policy.');
     }
   };
 
@@ -315,11 +385,12 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
     await performCreatePolicy();
   };
 
-  const handleDeletePolicy = async (id: string) => {
-    if (!confirm('Delete this tier policy? Endpoints inheriting it will revert to parent policy tiers.')) return;
+  const executeDeletePolicy = async () => {
+    if (!pendingDeletePolicy) return;
+    setDeletingPolicy(true);
     setListNotice(null);
     try {
-      const res = await deletePolicy(id);
+      const res = await deletePolicy(pendingDeletePolicy.id);
       if (!res.success) {
         setListNotice({ text: res.error || 'Failed to delete policy.', isError: true });
         return;
@@ -327,23 +398,91 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
       setListNotice({ text: 'Tier policy deleted.' });
       loadPolicies();
       loadEffective();
-    } catch (err: any) {
-      setListNotice({ text: err?.message || 'Failed to delete policy.', isError: true });
+    } catch (err: unknown) {
+      setListNotice({ text: err instanceof Error ? err.message : 'Failed to delete policy.', isError: true });
+    } finally {
+      setDeletingPolicy(false);
+      setPendingDeletePolicy(null);
     }
   };
 
   const performSavePolicy = async () => {
     if (!editingPolicy) return;
-    setSavingPolicy(true);
     setPolicyError(null);
+
+    // Commit any pending CSV draft inputs before validation & save
+    const committedAlertRules = Array.isArray(editingPolicy.alert_rules)
+      ? editingPolicy.alert_rules.map((rule, idx) => {
+          const draftKey = rule.conditionId || String(idx);
+          const draftRaw = directEmailDrafts[draftKey];
+          if (draftRaw !== undefined) {
+            return { ...rule, directEmailRecipients: parseDirectEmailsCsv(draftRaw) };
+          }
+          return rule;
+        })
+      : editingPolicy.alert_rules;
+
+    let committedBannerCfg = editingPolicy.banner_config;
+    if (snoozeCsvDraft !== null) {
+      const nums = parseSnoozeCsv(snoozeCsvDraft);
+      if (nums.length > 0) {
+        committedBannerCfg = { ...getEditingBannerCfg(editingPolicy), snoozeIntervalsMin: nums };
+      }
+    }
+
+    // Validate & sanitize URLs before saving
+    const rawIconUrl = String(editingPolicy.tray_icon_url || '').trim();
+    const safeIconUrl = rawIconUrl ? sanitizeSafeUrl(rawIconUrl, true) : '';
+    if (rawIconUrl && !safeIconUrl) {
+      setPolicyError('Tray Icon URL must be a valid http(s) URL or relative path.');
+      return;
+    }
+
+    const rawSupportUrl = String(editingPolicy.tray_support_url || '').trim();
+    const safeSupportUrl = rawSupportUrl ? sanitizeHttpUrl(rawSupportUrl) : '';
+    if (rawSupportUrl && !safeSupportUrl) {
+      setPolicyError('Support Portal URL must be a valid http:// or https:// URL.');
+      return;
+    }
+
     const isGlobal = editingPolicy.tier === 'global';
     const parsedTrayItems = parseTrayMenuItemsFromPolicy(editingPolicy);
-    const trayItemsToSave =
+    const rawTrayItemsToSave =
       Array.isArray(editingPolicy.tray_menu_items)
         ? editingPolicy.tray_menu_items
         : isGlobal
           ? parsedTrayItems ?? DEFAULT_TRAY_MENU_ITEMS.map((item) => ({ ...item }))
           : parsedTrayItems ?? undefined;
+
+    let trayItemsToSave = rawTrayItemsToSave;
+    if (Array.isArray(rawTrayItemsToSave)) {
+      const sanitizedItems: TrayMenuItem[] = [];
+      for (let i = 0; i < rawTrayItemsToSave.length; i++) {
+        const normalized = normalizeTrayMenuItem(rawTrayItemsToSave[i], i);
+        if (normalized.type === 'open_url' && String(normalized.target || '').trim() !== '') {
+          const safeTarget = sanitizeHttpUrl(normalized.target);
+          if (!safeTarget) {
+            setPolicyError(`Tray menu item "${normalized.label || normalized.id}" has an invalid action URL. Use http:// or https://.`);
+            return;
+          }
+          sanitizedItems.push({ ...normalized, target: safeTarget });
+        } else {
+          sanitizedItems.push(normalized);
+        }
+      }
+      trayItemsToSave = sanitizedItems;
+    }
+
+    if (committedBannerCfg && String(committedBannerCfg.openUrlTarget || '').trim() !== '') {
+      const safeBannerTarget = sanitizeHttpUrl(committedBannerCfg.openUrlTarget);
+      if (!safeBannerTarget) {
+        setPolicyError('Banner Action URL must be a valid http:// or https:// URL.');
+        return;
+      }
+      committedBannerCfg = { ...committedBannerCfg, openUrlTarget: safeBannerTarget };
+    }
+
+    setSavingPolicy(true);
 
     try {
       const origPolicy = policies.find((p) => p.id === editingPolicy.id);
@@ -351,6 +490,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         Array.isArray(editingPolicy.overrides) ? editingPolicy.overrides : (origPolicy?.overrides || [])
       );
       if (!isGlobal && origPolicy) {
+        const editRec = editingPolicy as unknown as Record<string, unknown>;
+        const origRec = origPolicy as unknown as Record<string, unknown>;
         const trackCols = [
           'telemetry_interval_sec',
           'patch_schedule',
@@ -397,7 +538,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
           'companion_auto_deploy'
         ] as const;
         for (const col of trackCols) {
-          if ((editingPolicy as any)[col] !== undefined && (editingPolicy as any)[col] !== (origPolicy as any)[col]) {
+          if (editRec[col] !== undefined && editRec[col] !== origRec[col]) {
             ovSet.add(col);
           }
         }
@@ -410,7 +551,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
           'auto_lock_on_disconnect'
         ] as const;
         for (const col of inheritConsentCols) {
-          if ((editingPolicy as any)[col] === undefined || (editingPolicy as any)[col] === null) {
+          if (editRec[col] === undefined || editRec[col] === null) {
             ovSet.delete(col);
           } else {
             ovSet.add(col);
@@ -473,9 +614,9 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         network_drift_detection_enabled: editingPolicy.network_drift_detection_enabled,
         self_healing_max_hourly_runs: editingPolicy.self_healing_max_hourly_runs,
         self_healing_alert_psa: editingPolicy.self_healing_alert_psa,
-        alert_rules: editingPolicy.alert_rules,
+        alert_rules: committedAlertRules,
         tray_brand_name: editingPolicy.tray_brand_name ?? undefined,
-        tray_icon_url: editingPolicy.tray_icon_url ?? undefined,
+        tray_icon_url: editingPolicy.tray_icon_url !== undefined ? safeIconUrl || '' : undefined,
         tray_theme_mode: editingPolicy.tray_theme_mode ?? undefined,
         tray_enabled:
           editingPolicy.tray_enabled === undefined || editingPolicy.tray_enabled === null
@@ -484,11 +625,11 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
               ? 1
               : 0,
         tray_tooltip: editingPolicy.tray_tooltip ?? undefined,
-        tray_support_url: editingPolicy.tray_support_url ?? undefined,
+        tray_support_url: editingPolicy.tray_support_url !== undefined ? safeSupportUrl || '' : undefined,
         tray_support_phone: editingPolicy.tray_support_phone ?? undefined,
         tray_support_email: editingPolicy.tray_support_email ?? undefined,
         tray_menu_items: trayItemsToSave,
-        banner_config: editingPolicy.banner_config ?? undefined,
+        banner_config: committedBannerCfg ?? undefined,
         companion_auto_deploy:
           editingPolicy.companion_auto_deploy === undefined || editingPolicy.companion_auto_deploy === null
             ? undefined
@@ -507,8 +648,10 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
       loadPolicies();
       loadEffective();
       setEditingPolicy(null);
-    } catch (err: any) {
-      setPolicyError(err?.message || 'Failed to update policy.');
+      setDirectEmailDrafts({});
+      setSnoozeCsvDraft(null);
+    } catch (err: unknown) {
+      setPolicyError(err instanceof Error ? err.message : 'Failed to update policy.');
     } finally {
       setSavingPolicy(false);
     }
@@ -530,11 +673,11 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
             Hierarchical policies cascading from Global &rarr; Client &rarr; Site &rarr; Device Role for patching, reboot notifications, security, and remote access
           </span>
         </div>
-        {canMutate && (
+        {canWritePolicies && (
           <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap' }}>
             <button
               className="btn-glass"
-              style={{ borderColor: 'rgba(56, 189, 248, 0.45)', color: '#38bdf8' }}
+              style={{ borderColor: 'rgba(56, 189, 248, 0.45)', color: 'var(--primary)' }}
               disabled={evaluatingConditions}
               onClick={handleEvaluateConditionsNow}
             >
@@ -561,7 +704,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
             padding: '0.8rem 1.25rem',
             background: 'rgba(56, 189, 248, 0.12)',
             borderColor: 'rgba(56, 189, 248, 0.35)',
-            color: '#7dd3fc',
+            color: 'var(--primary)',
             fontSize: '0.84rem'
           }}
         >
@@ -585,13 +728,13 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
           </div>
           <ArrowRight size={20} color="var(--primary)" />
           <div style={{ textAlign: 'center' }}>
-            <div className="status-pill status-isolated" style={{ fontSize: '0.78rem', marginBottom: '0.5rem', background: 'rgba(59, 130, 246, 0.15)', color: '#60a5fa' }}>Tier 3: Site</div>
+            <div className="status-pill status-isolated" style={{ fontSize: '0.78rem', marginBottom: '0.5rem', background: 'rgba(59, 130, 246, 0.15)', color: 'var(--accent-info)' }}>Tier 3: Site</div>
             <div style={{ fontWeight: 600 }}>Branch / Subnet Rules</div>
             <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>Overrides Client tier</div>
           </div>
           <ArrowRight size={20} color="var(--primary)" />
           <div style={{ textAlign: 'center' }}>
-            <div className="status-pill status-isolated" style={{ fontSize: '0.78rem', marginBottom: '0.5rem', background: 'rgba(168, 85, 247, 0.15)', color: '#c084fc' }}>Tier 4: Role</div>
+            <div className="status-pill status-isolated" style={{ fontSize: '0.78rem', marginBottom: '0.5rem', background: 'rgba(168, 85, 247, 0.15)', color: 'var(--secondary)' }}>Tier 4: Role</div>
             <div style={{ fontWeight: 600 }}>Device Role (DC/Server/POS)</div>
             <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>Highest precedence</div>
           </div>
@@ -626,7 +769,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                         style={{
                           fontSize: '0.7rem',
                           background: p.tier === 'quicksupport' ? 'rgba(16, 185, 129, 0.16)' : undefined,
-                          color: p.tier === 'quicksupport' ? '#34d399' : undefined
+                          color: p.tier === 'quicksupport' ? 'var(--accent-success)' : undefined
                         }}
                       >
                         {formatPolicyTier(p.tier)}
@@ -641,7 +784,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     </td>
                     <td>
                       {p.force_reboot_after_snooze ? (
-                        <span style={{ fontSize: '0.72rem', padding: '0.15rem 0.45rem', borderRadius: '4px', background: 'rgba(239, 68, 68, 0.2)', color: '#f87171' }}>
+                        <span style={{ fontSize: '0.72rem', padding: '0.15rem 0.45rem', borderRadius: '4px', background: 'rgba(239, 68, 68, 0.2)', color: 'var(--accent-danger)' }}>
                           {p.final_countdown_sec ?? 300}s Timer
                         </span>
                       ) : (
@@ -649,12 +792,14 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                       )}
                     </td>
                     <td>
-                      {canMutate ? (
+                      {canWritePolicies ? (
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
                           <button
                             className="btn-glass"
                             onClick={() => {
                               setPolicyError(null);
+                              setDirectEmailDrafts({});
+                              setSnoozeCsvDraft(null);
                               const ov = new Set(p.overrides || []);
                               setEditingPolicy(
                                 p.tier === 'global'
@@ -681,9 +826,9 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                               className="btn-glass btn-icon"
                               title="Delete Tier Policy"
                               style={{ padding: '0.2rem 0.4rem' }}
-                              onClick={() => handleDeletePolicy(p.id)}
+                              onClick={() => setPendingDeletePolicy(p)}
                             >
-                              <Trash2 size={12} color="#ef4444" />
+                              <Trash2 size={12} color="var(--accent-danger)" />
                             </button>
                           )}
                         </div>
@@ -705,7 +850,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 fontSize: '0.8rem',
                 background: listNotice.isError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
                 border: `1px solid ${listNotice.isError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
-                color: listNotice.isError ? '#f87171' : '#34d399'
+                color: listNotice.isError ? 'var(--accent-danger)' : 'var(--accent-success)'
               }}
             >
               {listNotice.text}
@@ -723,7 +868,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
             <select
               className="glass-select"
               style={{ width: '200px' }}
-              value={selectedDeviceId}
+              value={effectiveSelectedDeviceId}
               onChange={(e) => setSelectedDeviceId(e.target.value)}
               disabled={devices.length === 0}
             >
@@ -771,7 +916,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
 
                 <div className="glass-card" style={{ padding: '0.85rem' }}>
                   <div style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>Remote Consent Rule</div>
-                  <div style={{ fontWeight: 600, fontSize: '1.05rem', color: effectivePolicy.requireRemoteConsent ? '#fbbf24' : '#10b981' }}>
+                  <div style={{ fontWeight: 600, fontSize: '1.05rem', color: effectivePolicy.requireRemoteConsent ? 'var(--accent-warning)' : 'var(--accent-success)' }}>
                     {effectivePolicy.requireRemoteConsent
                       ? `Prompt (${effectivePolicy.consentTimeoutSec}s -> ${effectivePolicy.consentTimeoutAction === 'allow' ? 'Auto-Allow' : 'Deny'})`
                       : 'Instant Connect'}
@@ -797,7 +942,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
 
                 <div className="glass-card" style={{ padding: '0.85rem' }}>
                   <div style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>Forced Reboot Banner</div>
-                  <div style={{ fontWeight: 600, fontSize: '1.05rem', color: effectivePolicy.forceRebootAfterSnooze ? '#f87171' : '#64748b' }}>
+                  <div style={{ fontWeight: 600, fontSize: '1.05rem', color: effectivePolicy.forceRebootAfterSnooze ? 'var(--accent-danger)' : 'var(--text-dim)' }}>
                     {effectivePolicy.forceRebootAfterSnooze ? `Active (${effectivePolicy.finalCountdownSec ?? 300}s timer)` : 'Disabled'}
                   </div>
                 </div>
@@ -805,7 +950,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 <div className="glass-card" style={{ padding: '0.85rem', gridColumn: 'span 2' }}>
                   <div style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>Patch Ring &amp; Reboot Enforcement Rule</div>
                   <div style={{ fontWeight: 600, fontSize: '0.92rem', marginTop: '0.15rem' }}>
-                    Ring: <span style={{ color: '#38bdf8' }}>{(effectivePolicy.patchRing || 'production').toUpperCase()}</span>{' '}
+                    Ring: <span style={{ color: 'var(--primary)' }}>{(effectivePolicy.patchRing || 'production').toUpperCase()}</span>{' '}
                     ({effectivePolicy.patchDelayDays ?? 0}d delay) • {effectivePolicy.patchRebootEnforcement || 'Standard Window'}
                   </div>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
@@ -815,11 +960,11 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 </div>
 
                 <div className="glass-card" style={{ padding: '0.85rem', gridColumn: 'span 2', borderColor: 'rgba(245, 158, 11, 0.3)' }}>
-                  <div style={{ color: '#fbbf24', fontSize: '0.75rem', fontWeight: 600 }}>Resolved Local Admin (LAPS) &amp; Offboarding Rules</div>
+                  <div style={{ color: 'var(--accent-warning)', fontSize: '0.75rem', fontWeight: 600 }}>Resolved Local Admin (LAPS) &amp; Offboarding Rules</div>
                   <div style={{ fontWeight: 600, fontSize: '0.86rem', marginTop: '0.2rem' }}>
                     Account: <code>{effectivePolicy.lapsAccountName || 'VitrineAdmin'}</code> • Mode:{' '}
-                    <span style={{ color: '#38bdf8' }}>{(effectivePolicy.lapsPasswordMode || 'random').toUpperCase()}</span> •{' '}
-                    Built-in Admin Hardening: <span style={{ color: effectivePolicy.lapsDisableBuiltinSid500Admin !== false ? '#10b981' : '#94a3b8' }}>
+                    <span style={{ color: 'var(--primary)' }}>{(effectivePolicy.lapsPasswordMode || 'random').toUpperCase()}</span> •{' '}
+                    Built-in Admin Hardening: <span style={{ color: effectivePolicy.lapsDisableBuiltinSid500Admin !== false ? 'var(--accent-success)' : 'var(--text-muted)' }}>
                       {effectivePolicy.lapsDisableBuiltinSid500Admin !== false ? 'Disabled' : 'Unchanged'}
                     </span>
                   </div>
@@ -834,9 +979,9 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 <div className="glass-card" style={{ padding: '0.85rem', gridColumn: 'span 2', borderColor: 'rgba(0, 242, 254, 0.3)' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
                     <div>
-                      <div style={{ color: '#00f2fe', fontSize: '0.75rem', fontWeight: 600 }}>Resolved Endpoint Companion &amp; Tray Branding</div>
+                      <div style={{ color: 'var(--primary)', fontSize: '0.75rem', fontWeight: 600 }}>Resolved Endpoint Companion &amp; Tray Branding</div>
                       <div style={{ fontWeight: 600, fontSize: '0.86rem', marginTop: '0.2rem' }}>
-                        Tray UI: <span style={{ color: effectivePolicy.trayEnabled !== false ? '#10b981' : '#94a3b8' }}>
+                        Tray UI: <span style={{ color: effectivePolicy.trayEnabled !== false ? 'var(--accent-success)' : 'var(--text-muted)' }}>
                           {effectivePolicy.trayEnabled !== false ? 'Visible' : 'Hidden (Service Only)'}
                         </span> • Brand Label: <code>{effectivePolicy.trayBrandName || 'Vitrine RMM'}</code> • Auto-Deploy:{' '}
                         <strong>{effectivePolicy.companionAutoDeploy !== false ? 'Enabled' : 'Manual'}</strong>
@@ -847,19 +992,22 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                         {effectivePolicy.traySupportUrl ? `• Portal: ${effectivePolicy.traySupportUrl}` : ''}
                       </div>
                     </div>
-                    {effectivePolicy.trayIconUrl && (
-                      <img
-                        src={effectivePolicy.trayIconUrl}
-                        alt="Effective Tray Icon"
-                        style={{ height: '32px', width: '32px', borderRadius: '6px', objectFit: 'contain', background: 'rgba(0,0,0,0.35)', padding: '2px' }}
-                      />
-                    )}
+                    {(() => {
+                      const safeEffIcon = sanitizeSafeUrl(effectivePolicy.trayIconUrl, true);
+                      return safeEffIcon ? (
+                        <img
+                          src={safeEffIcon}
+                          alt="Effective Tray Icon"
+                          style={{ height: '32px', width: '32px', borderRadius: '6px', objectFit: 'contain', background: 'var(--surface-panel)', padding: '2px' }}
+                        />
+                      ) : null;
+                    })()}
                   </div>
                 </div>
 
                 {effectivePolicy.alertRules && effectivePolicy.alertRules.length > 0 && (
                   <div className="glass-card" style={{ padding: '0.85rem', gridColumn: 'span 2', borderColor: 'rgba(56, 189, 248, 0.3)' }}>
-                    <div style={{ color: '#38bdf8', fontSize: '0.75rem', fontWeight: 600, marginBottom: '0.45rem' }}>
+                    <div style={{ color: 'var(--primary)', fontSize: '0.75rem', fontWeight: 600, marginBottom: '0.45rem' }}>
                       Resolved 4-Tier Condition &amp; State Notification Routing ({effectivePolicy.alertRules.filter((r) => r.enabled).length} Active Watchdogs)
                     </div>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', maxHeight: '175px', overflowY: 'auto' }}>
@@ -875,13 +1023,13 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                               fontSize: '0.74rem',
                               padding: '0.3rem 0.5rem',
                               borderRadius: '6px',
-                              background: 'rgba(255, 255, 255, 0.03)'
+                              background: 'var(--surface-panel-muted)'
                             }}
                           >
                             <span>
                               <strong>{r.label}</strong>{' '}
                               {r.thresholdUnit !== 'state' && (
-                                <code style={{ color: '#fbbf24' }}>
+                                <code style={{ color: 'var(--accent-warning)' }}>
                                   ({r.thresholdValue} {r.thresholdUnit})
                                 </code>
                               )}
@@ -942,10 +1090,9 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     onChange={(e) => {
                       const tier = e.target.value as 'client' | 'site' | 'role';
                       setNewPolicyTier(tier);
-                      if (tier === 'client') setNewPolicyTargetId(tenants[0]?.id || 'ten-1');
+                      if (tier === 'client') setNewPolicyTargetId(tenants[0]?.id || '');
                       else if (tier === 'site') {
-                        const firstSite = tenants.flatMap((t) => t.sites || [])[0];
-                        setNewPolicyTargetId(firstSite?.id || 'site-1');
+                        setNewPolicyTargetId(allSites[0]?.id || '');
                       } else setNewPolicyTargetId('Workstation');
                     }}
                   >
@@ -962,22 +1109,30 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   {newPolicyTier === 'client' ? (
                     <select
                       className="glass-select"
-                      value={newPolicyTargetId}
+                      value={effectiveNewPolicyTargetId}
                       onChange={(e) => setNewPolicyTargetId(e.target.value)}
                     >
-                      {tenants.map((t) => (
-                        <option key={t.id} value={t.id}>{t.name}</option>
-                      ))}
+                      {tenants.length === 0 ? (
+                        <option value="">No client organizations available</option>
+                      ) : (
+                        tenants.map((t) => (
+                          <option key={t.id} value={t.id}>{t.name}</option>
+                        ))
+                      )}
                     </select>
                   ) : newPolicyTier === 'site' ? (
                     <select
                       className="glass-select"
-                      value={newPolicyTargetId}
+                      value={effectiveNewPolicyTargetId}
                       onChange={(e) => setNewPolicyTargetId(e.target.value)}
                     >
-                      {tenants.flatMap((t) => t.sites || []).map((s) => (
-                        <option key={s.id} value={s.id}>{s.name} ({s.subnet})</option>
-                      ))}
+                      {allSites.length === 0 ? (
+                        <option value="">No sites available</option>
+                      ) : (
+                        allSites.map((s) => (
+                          <option key={s.id} value={s.id}>{s.name} ({s.subnet})</option>
+                        ))
+                      )}
                     </select>
                   ) : (
                     <input
@@ -1018,8 +1173,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 </div>
               </div>
 
-              <div style={{ background: 'rgba(0, 242, 254, 0.04)', border: '1px solid rgba(0, 242, 254, 0.22)', borderRadius: '8px', padding: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
-                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#00f2fe' }}>
+              <div style={{ background: 'rgba(56, 189, 248, 0.06)', border: '1px solid rgba(56, 189, 248, 0.25)', borderRadius: '8px', padding: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--primary)' }}>
                   Companion Agent &amp; System Tray Defaults
                 </div>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.78rem', cursor: 'pointer' }}>
@@ -1062,7 +1217,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     borderRadius: '8px',
                     background: 'rgba(239, 68, 68, 0.14)',
                     border: '1px solid rgba(239, 68, 68, 0.35)',
-                    color: '#f87171',
+                    color: 'var(--accent-danger)',
                     fontSize: '0.78rem'
                   }}
                 >
@@ -1075,7 +1230,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 <button type="button" className="btn-glass" onClick={() => setShowCreateModal(false)}>
                   Cancel
                 </button>
-                <button type="submit" className="btn-glass btn-primary">
+                <button type="submit" className="btn-glass btn-primary" disabled={!effectiveNewPolicyTargetId.trim()}>
                   Create Policy
                 </button>
               </div>
@@ -1104,15 +1259,15 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
             className="glass-card"
             style={{
               width: '100%',
-              maxWidth: '620px',
+              maxWidth: '780px',
               maxHeight: '90vh',
               overflowY: 'auto',
               display: 'flex',
               flexDirection: 'column',
               gap: '1.25rem',
               padding: '1.75rem',
-              border: '1px solid rgba(255, 255, 255, 0.15)',
-              boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.7)'
+              border: '1px solid var(--glass-border)',
+              boxShadow: '0 25px 50px -12px rgba(15, 23, 42, 0.35)'
             }}
             onClick={(e) => e.stopPropagation()}
           >
@@ -1175,7 +1330,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
 
               {/* NinjaOne Parity: Patch Deployment Rings, Managed Endpoint Security & Backup Bindings */}
               <div style={{ background: 'rgba(56, 189, 248, 0.05)', border: '1px solid rgba(56, 189, 248, 0.22)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-                <div style={{ fontWeight: 600, fontSize: '0.9rem', color: '#38bdf8' }}>
+                <div style={{ fontWeight: 600, fontSize: '0.9rem', color: 'var(--primary)' }}>
                   Patch Ring Rollout, Endpoint Security &amp; Backup Bindings
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.85rem' }}>
@@ -1186,7 +1341,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     <select
                       className="glass-select"
                       value={editingPolicy.patch_ring || 'production'}
-                      onChange={(e) => setEditingPolicy({ ...editingPolicy, patch_ring: e.target.value as any })}
+                      onChange={(e) => setEditingPolicy({ ...editingPolicy, patch_ring: e.target.value as Policy['patch_ring'] })}
                     >
                       <option value="canary">Ring 0 — Canary / Internal IT (0d delay)</option>
                       <option value="pilot">Ring 1 — Pilot Champions</option>
@@ -1484,7 +1639,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                                         cursor: 'pointer',
                                         background: checked ? 'rgba(56, 189, 248, 0.16)' : 'rgba(148, 163, 184, 0.08)',
                                         border: `1px solid ${checked ? 'rgba(56, 189, 248, 0.45)' : 'var(--glass-border)'}`,
-                                        color: checked ? '#7dd3fc' : 'var(--text-muted)'
+                                        color: checked ? 'var(--primary)' : 'var(--text-muted)'
                                       }}
                                     >
                                       <input
@@ -1608,7 +1763,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
               {/* LAPS & Local Administrator Governance */}
               <div style={{ background: 'var(--surface-panel)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-                  <KeyRound size={16} color="#fbbf24" />
+                  <KeyRound size={16} color="var(--accent-warning)" />
                   <span style={{ fontWeight: 600, fontSize: '0.9rem', color: 'var(--text-main)' }}>
                     Automated Local Administrator (LAPS) Vault &amp; Endpoint Account Governance
                   </span>
@@ -1804,8 +1959,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 </div>
 
                 {/* Old Account Cleanup on Username Rename + 4-Tier Offboarding Local Admin Governance */}
-                <div style={{ marginTop: '0.5rem', paddingTop: '0.75rem', borderTop: '1px solid rgba(255, 255, 255, 0.08)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                  <div style={{ fontSize: '0.82rem', fontWeight: 700, color: '#fbbf24' }}>
+                <div style={{ marginTop: '0.5rem', paddingTop: '0.75rem', borderTop: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                  <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--accent-warning)' }}>
                     Account Rename Cleanup &amp; 4-Tier Offboarding Local Admin Rules
                   </div>
 
@@ -1817,7 +1972,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                       <select
                         className="glass-select"
                         value={editingPolicy.laps_cleanup_old_account_on_rename || 'disable'}
-                        onChange={(e) => setEditingPolicy({ ...editingPolicy, laps_cleanup_old_account_on_rename: e.target.value as any })}
+                        onChange={(e) => setEditingPolicy({ ...editingPolicy, laps_cleanup_old_account_on_rename: e.target.value as Policy['laps_cleanup_old_account_on_rename'] })}
                       >
                         <option value="disable">Disable Old Managed Account (Safe Default)</option>
                         <option value="delete">Delete Old Managed Account Completely</option>
@@ -1852,7 +2007,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                         className="glass-select"
                         style={{ fontSize: '0.76rem' }}
                         value={editingPolicy.laps_offboard_explicit_device_action || 'remove_account'}
-                        onChange={(e) => setEditingPolicy({ ...editingPolicy, laps_offboard_explicit_device_action: e.target.value as any })}
+                        onChange={(e) => setEditingPolicy({ ...editingPolicy, laps_offboard_explicit_device_action: e.target.value as Policy['laps_offboard_explicit_device_action'] })}
                       >
                         <option value="remove_account">Remove Local Admin Account</option>
                         <option value="disable_account">Disable Local Admin Account</option>
@@ -1869,7 +2024,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                         className="glass-select"
                         style={{ fontSize: '0.76rem' }}
                         value={editingPolicy.laps_offboard_client_archived_action || 'keep_account_rotate_final'}
-                        onChange={(e) => setEditingPolicy({ ...editingPolicy, laps_offboard_client_archived_action: e.target.value as any })}
+                        onChange={(e) => setEditingPolicy({ ...editingPolicy, laps_offboard_client_archived_action: e.target.value as Policy['laps_offboard_client_archived_action'] })}
                       >
                         <option value="keep_account_rotate_final">Keep Account &amp; Rotate Final Password</option>
                         <option value="remove_account">Remove Local Admin Account</option>
@@ -1886,7 +2041,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                         className="glass-select"
                         style={{ fontSize: '0.76rem' }}
                         value={editingPolicy.laps_offboard_client_deleted_action || 'remove_account'}
-                        onChange={(e) => setEditingPolicy({ ...editingPolicy, laps_offboard_client_deleted_action: e.target.value as any })}
+                        onChange={(e) => setEditingPolicy({ ...editingPolicy, laps_offboard_client_deleted_action: e.target.value as Policy['laps_offboard_client_deleted_action'] })}
                       >
                         <option value="remove_account">Remove Local Admin Account</option>
                         <option value="disable_account">Disable Local Admin Account</option>
@@ -1901,7 +2056,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
               {/* Security Verification */}
               <div style={{ background: 'var(--surface-panel)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-                  <ShieldCheck size={16} color="#34d399" />
+                  <ShieldCheck size={16} color="var(--accent-success)" />
                   <span style={{ fontWeight: 600, fontSize: '0.9rem', color: 'var(--text-main)' }}>
                     Sensitive Data Protection
                   </span>
@@ -1920,7 +2075,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
               {/* Telemetry & Audit Retention */}
               <div style={{ background: 'var(--surface-panel)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-                  <Database size={16} color="#38bdf8" />
+                  <Database size={16} color="var(--primary)" />
                   <span style={{ fontWeight: 600, fontSize: '0.9rem', color: 'var(--text-main)' }}>
                     Telemetry History Retention &amp; Hardware/Network Watchdogs
                   </span>
@@ -2009,7 +2164,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     </span>
                   </div>
                   <span style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>
-                    Delivered automatically on companion install &amp; next agent check-in
+                    Pushed live over WSS (or next check-in) • Manage agent version rollouts in Settings → Updates &amp; System Backups
                   </span>
                 </div>
 
@@ -2052,7 +2207,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     <select
                       className="glass-select"
                       value={editingPolicy.tray_theme_mode || 'inherit'}
-                      onChange={(e) => setEditingPolicy({ ...editingPolicy, tray_theme_mode: e.target.value as any })}
+                      onChange={(e) => setEditingPolicy({ ...editingPolicy, tray_theme_mode: e.target.value as Policy['tray_theme_mode'] })}
                     >
                       <option value="inherit">Inherit Parent / Global Theme</option>
                       <option value="system">Follow Operating System Theme</option>
@@ -2063,22 +2218,25 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 </div>
 
                 {/* Custom Tray Icon Upload */}
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.85rem', padding: '0.65rem 0.85rem', background: 'rgba(255,255,255,0.03)', borderRadius: '6px', border: '1px solid var(--glass-border)', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.85rem', padding: '0.65rem 0.85rem', background: 'var(--surface-panel-muted)', borderRadius: '6px', border: '1px solid var(--glass-border)', flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                    {editingPolicy.tray_icon_url ? (
-                      <img
-                        src={editingPolicy.tray_icon_url}
-                        alt="Tray Icon"
-                        style={{ height: '32px', width: '32px', borderRadius: '6px', objectFit: 'contain', background: 'rgba(0,0,0,0.4)', padding: '2px' }}
-                      />
-                    ) : (
-                      <div style={{ height: '32px', width: '32px', borderRadius: '6px', background: 'rgba(255,255,255,0.06)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.65rem', color: 'var(--text-dim)' }}>
-                        Auto
-                      </div>
-                    )}
+                    {(() => {
+                      const safeEditIcon = sanitizeSafeUrl(editingPolicy.tray_icon_url, true);
+                      return safeEditIcon ? (
+                        <img
+                          src={safeEditIcon}
+                          alt="Tray Icon"
+                          style={{ height: '32px', width: '32px', borderRadius: '6px', objectFit: 'contain', background: 'var(--surface-panel)', padding: '2px' }}
+                        />
+                      ) : (
+                        <div style={{ height: '32px', width: '32px', borderRadius: '6px', background: 'var(--surface-panel)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.65rem', color: 'var(--text-dim)' }}>
+                          Auto
+                        </div>
+                      );
+                    })()}
                     <div>
                       <div style={{ fontSize: '0.78rem', fontWeight: 600 }}>Custom Tier EXE &amp; Tray Icon (PNG / JPEG / WebP / ICO)</div>
-                      <div style={{ fontSize: '0.71rem', color: trayIconStatus ? '#34d399' : 'var(--text-dim)' }}>
+                      <div style={{ fontSize: '0.71rem', color: trayIconStatus ? 'var(--accent-success)' : 'var(--text-dim)' }}>
                         {trayIconStatus || (editingPolicy.tray_icon_url ? `Embedded in EXEs & Tray: ${editingPolicy.tray_icon_url}` : 'Inheriting global or parent tier logo')}
                       </div>
                     </div>
@@ -2165,7 +2323,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 </div>
 
                 {/* Interactive Popup Menu Builder + Live Taskbar Tray Preview */}
-                <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '0.75rem', display: 'grid', gridTemplateColumns: 'minmax(0, 1.35fr) minmax(260px, 0.9fr)', gap: '1rem', alignItems: 'start' }}>
+                <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: '0.75rem', display: 'grid', gridTemplateColumns: 'minmax(0, 1.35fr) minmax(260px, 0.9fr)', gap: '1rem', alignItems: 'start' }}>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-main)' }}>
@@ -2190,7 +2348,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                           gap: '0.4rem',
                           padding: '0.55rem',
                           borderRadius: '6px',
-                          background: 'rgba(255,255,255,0.03)',
+                          background: 'var(--surface-panel-muted)',
                           border: '1px solid var(--border-color)'
                         }}
                       >
@@ -2219,34 +2377,36 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                             <Trash2 size={12} />
                           </button>
                         </div>
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr', gap: '0.45rem' }}>
+                        <div style={{ display: 'grid', gridTemplateColumns: item.type === 'separator' ? '1fr' : '1.05fr 1.15fr', gap: '0.45rem' }}>
                           <select
                             className="glass-select"
                             style={{ width: '100%', minWidth: 0, padding: '0.32rem 0.5rem', fontSize: '0.74rem' }}
-                            value={item.action}
-                            onChange={(e) => handleUpdateTrayMenuItem(idx, { action: e.target.value as TrayMenuItem['action'] })}
+                            value={item.type}
+                            onChange={(e) => handleUpdateTrayMenuItem(idx, { type: e.target.value as TrayMenuItemType })}
                           >
-                            <option value="open_url">Open Support URL</option>
-                            <option value="open_support_ticket">Open Ticket Form</option>
-                            <option value="show_device_info">Show Device Info</option>
-                            <option value="request_remote_help">Request Remote Help</option>
-                            <option value="copy_hostname">Copy Hostname &amp; IP</option>
-                            <option value="custom_message">Show Notice Message</option>
+                            <option value="message_support">Message IT Support</option>
+                            <option value="open_url">Open URL / Portal</option>
+                            <option value="endpoint_status">Show Endpoint Status</option>
+                            <option value="copy_hostname_ip">Copy Device Name &amp; IP</option>
+                            <option value="custom_info">Custom Info / Notice</option>
+                            <option value="separator">Divider Separator (---)</option>
                           </select>
-                          <input
-                            type="text"
-                            className="glass-input"
-                            style={{ width: '100%', minWidth: 0, padding: '0.32rem 0.5rem', fontSize: '0.74rem' }}
-                            placeholder={
-                              item.action === 'open_url'
-                                ? 'https://... (or Support URL)'
-                                : item.action === 'custom_message'
-                                  ? 'Popup notice text...'
-                                  : 'Optional target / email'
-                            }
-                            value={item.target || ''}
-                            onChange={(e) => handleUpdateTrayMenuItem(idx, { target: e.target.value })}
-                          />
+                          {item.type !== 'separator' && (
+                            <input
+                              type="text"
+                              className="glass-input"
+                              style={{ width: '100%', minWidth: 0, padding: '0.32rem 0.5rem', fontSize: '0.74rem' }}
+                              placeholder={
+                                item.type === 'open_url'
+                                  ? 'https://... (or Support URL)'
+                                  : item.type === 'custom_info'
+                                    ? 'Notice text / subtitle...'
+                                    : 'Optional note or email'
+                              }
+                              value={item.target || ''}
+                              onChange={(e) => handleUpdateTrayMenuItem(idx, { target: e.target.value })}
+                            />
+                          )}
                         </div>
                       </div>
                     ))}
@@ -2272,13 +2432,16 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                         </div>
                         <div style={{ borderRadius: '8px', background: cardCol, border: `1px solid ${brdCol}`, boxShadow: '0 10px 25px rgba(0,0,0,0.28)', overflow: 'hidden', color: txtCol }}>
                           <div style={{ padding: '0.55rem 0.7rem', borderBottom: `1px solid ${brdCol}`, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                            {editingPolicy.tray_icon_url ? (
-                              <img src={editingPolicy.tray_icon_url} alt="Brand" style={{ width: 20, height: 20, borderRadius: 4, objectFit: 'contain' }} />
-                            ) : (
-                              <div style={{ width: 20, height: 20, borderRadius: 4, background: 'linear-gradient(135deg,#00f2fe,#4facfe)', color: '#0f172a', fontWeight: 800, fontSize: '0.72rem', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                                {brandLabel.slice(0, 1).toUpperCase()}
-                              </div>
-                            )}
+                            {(() => {
+                              const safePreviewIcon = sanitizeSafeUrl(editingPolicy.tray_icon_url, true);
+                              return safePreviewIcon ? (
+                                <img src={safePreviewIcon} alt="Brand" style={{ width: 20, height: 20, borderRadius: 4, objectFit: 'contain' }} />
+                              ) : (
+                                <div style={{ width: 20, height: 20, borderRadius: 4, background: 'linear-gradient(135deg,#00f2fe,#4facfe)', color: '#0f172a', fontWeight: 800, fontSize: '0.72rem', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                                  {brandLabel.slice(0, 1).toUpperCase()}
+                                </div>
+                              );
+                            })()}
                             <div style={{ minWidth: 0 }}>
                               <div style={{ fontSize: '0.76rem', fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{brandLabel}</div>
                               <div style={{ fontSize: '0.64rem', color: mutCol, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -2293,24 +2456,28 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                             </div>
                           )}
                           <div style={{ padding: '0.25rem 0', display: 'flex', flexDirection: 'column' }}>
-                            {visibleItems.map((it, i) => (
-                              <button
-                                key={it.id || i}
-                                type="button"
-                                onClick={() => setTrayPreviewToast(`Clicked "${it.label || it.action}" (${it.action})`)}
-                                style={{
-                                  textAlign: 'left',
-                                  background: 'transparent',
-                                  border: 'none',
-                                  color: txtCol,
-                                  padding: '0.35rem 0.75rem',
-                                  fontSize: '0.73rem',
-                                  cursor: 'pointer'
-                                }}
-                              >
-                                {it.label || it.action}
-                              </button>
-                            ))}
+                            {visibleItems.map((it, i) =>
+                              it.type === 'separator' ? (
+                                <div key={it.id || i} style={{ margin: '0.25rem 0.5rem', borderTop: `1px solid ${brdCol}` }} />
+                              ) : (
+                                <button
+                                  key={it.id || i}
+                                  type="button"
+                                  onClick={() => setTrayPreviewToast(`Clicked "${it.label || it.type}" (${it.type})`)}
+                                  style={{
+                                    textAlign: 'left',
+                                    background: 'transparent',
+                                    border: 'none',
+                                    color: txtCol,
+                                    padding: '0.35rem 0.75rem',
+                                    fontSize: '0.73rem',
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  {it.label || it.type}
+                                </button>
+                              )
+                            )}
                             {visibleItems.length === 0 && (
                               <div style={{ padding: '0.45rem 0.75rem', fontSize: '0.7rem', color: mutCol }}>No enabled menu items</div>
                             )}
@@ -2328,7 +2495,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
               {/* Visual Dynamic Notice & Reboot Banner Editor */}
               {(() => {
                 const bCfg = getEditingBannerCfg(editingPolicy);
-                const snoozeText = bCfg.snoozeIntervalsMin.join(', ');
+                const snoozeText = snoozeCsvDraft ?? bCfg.snoozeIntervalsMin.join(', ');
                 const isDarkBanner = bCfg.themeMode !== 'light';
                 return (
                   <div style={{ background: 'rgba(139, 92, 246, 0.05)', border: '1px solid rgba(139, 92, 246, 0.28)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
@@ -2384,7 +2551,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                             className="glass-select"
                             style={{ fontSize: '0.74rem', flex: 1, minWidth: 0 }}
                             value={bCfg.themeMode}
-                            onChange={(e) => handleUpdateBannerCfg({ themeMode: e.target.value as any })}
+                            onChange={(e) => handleUpdateBannerCfg({ themeMode: e.target.value as BannerConfig['themeMode'] })}
                           >
                             <option value="inherit">Inherit Theme</option>
                             <option value="dark">Dark Mode</option>
@@ -2434,12 +2601,13 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                               className="glass-input"
                               style={{ fontSize: '0.74rem' }}
                               value={snoozeText}
-                              onChange={(e) => {
-                                const nums = e.target.value
-                                  .split(',')
-                                  .map((s) => Number(s.trim()))
-                                  .filter((n) => Number.isFinite(n) && n >= 5);
-                                if (nums.length > 0) handleUpdateBannerCfg({ snoozeIntervalsMin: nums });
+                              onChange={(e) => setSnoozeCsvDraft(e.target.value)}
+                              onBlur={() => {
+                                if (snoozeCsvDraft !== null) {
+                                  const nums = parseSnoozeCsv(snoozeCsvDraft);
+                                  if (nums.length > 0) handleUpdateBannerCfg({ snoozeIntervalsMin: nums });
+                                  setSnoozeCsvDraft(null);
+                                }
                               }}
                             />
                           </div>
@@ -2512,7 +2680,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                           )}
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem', paddingTop: '0.3rem' }}>
                             <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center', flexWrap: 'wrap' }}>
-                              {bCfg.openUrlTarget.trim() !== '' && (
+                              {Boolean(sanitizeHttpUrl(bCfg.openUrlTarget)) && (
                                 <span style={{ padding: '0.25rem 0.55rem', borderRadius: '5px', fontSize: '0.7rem', border: `1px solid ${bCfg.accentColor}`, color: bCfg.accentColor }}>
                                   {bCfg.openUrlLabel || 'Open URL'}
                                 </span>
@@ -2560,7 +2728,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 <div style={{ background: 'rgba(56, 189, 248, 0.04)', border: '1px solid rgba(56, 189, 248, 0.25)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-                      <Bell size={16} color="#38bdf8" />
+                      <Bell size={16} color="var(--primary)" />
                       <span style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-main)' }}>
                         Per-Tier Condition &amp; State Notification Matrix ({editingPolicy.tier.toUpperCase()} Level)
                       </span>
@@ -2611,13 +2779,13 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                                   className="glass-select"
                                   style={{ width: 'auto', padding: '0.2rem 0.45rem', fontSize: '0.73rem' }}
                                   value={rule.thresholdUnit}
-                                  onChange={(e) => handleUpdateAlertRule(idx, { thresholdUnit: e.target.value as any })}
+                                  onChange={(e) => handleUpdateAlertRule(idx, { thresholdUnit: e.target.value as ConditionAlertRule['thresholdUnit'] })}
                                 >
                                   <option value="days">Days Offline</option>
                                   <option value="hours">Hours Offline</option>
                                 </select>
                               ) : (
-                                <span style={{ fontSize: '0.72rem', color: '#38bdf8' }}>{rule.thresholdUnit}</span>
+                                <span style={{ fontSize: '0.72rem', color: 'var(--primary)' }}>{rule.thresholdUnit}</span>
                               )}
                             </div>
                           )}
@@ -2647,7 +2815,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                                 checked={rule.createPsaTicket}
                                 onChange={(e) => handleUpdateAlertRule(idx, { createPsaTicket: e.target.checked })}
                               />
-                              <span style={{ color: rule.createPsaTicket ? '#fbbf24' : undefined }}>Create Support Ticket</span>
+                              <span style={{ color: rule.createPsaTicket ? 'var(--accent-warning)' : undefined }}>Create Support Ticket</span>
                             </label>
                             <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
                               <input
@@ -2682,7 +2850,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                               className="glass-select"
                               style={{ width: 'auto', padding: '0.15rem 0.45rem', fontSize: '0.7rem' }}
                               value={rule.severity}
-                              onChange={(e) => handleUpdateAlertRule(idx, { severity: e.target.value as any })}
+                              onChange={(e) => handleUpdateAlertRule(idx, { severity: e.target.value as ConditionAlertRule['severity'] })}
                             >
                               <option value="info">Severity: Info</option>
                               <option value="warning">Severity: Warning</option>
@@ -2698,15 +2866,23 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                               className="glass-input"
                               style={{ padding: '0.25rem 0.45rem', fontSize: '0.71rem' }}
                               placeholder="Direct email recipients (comma-separated, optional)"
-                              value={(rule.directEmailRecipients || []).join(', ')}
-                              onChange={(e) =>
-                                handleUpdateAlertRule(idx, {
-                                  directEmailRecipients: e.target.value
-                                    .split(/[,;\s]+/)
-                                    .map((s) => s.trim())
-                                    .filter(Boolean)
-                                })
-                              }
+                              value={directEmailDrafts[rule.conditionId || String(idx)] ?? (rule.directEmailRecipients || []).join(', ')}
+                              onChange={(e) => {
+                                const key = rule.conditionId || String(idx);
+                                setDirectEmailDrafts((prev) => ({ ...prev, [key]: e.target.value }));
+                              }}
+                              onBlur={() => {
+                                const key = rule.conditionId || String(idx);
+                                const raw = directEmailDrafts[key];
+                                if (raw !== undefined) {
+                                  handleUpdateAlertRule(idx, { directEmailRecipients: parseDirectEmailsCsv(raw) });
+                                  setDirectEmailDrafts((prev) => {
+                                    const next = { ...prev };
+                                    delete next[key];
+                                    return next;
+                                  });
+                                }
+                              }}
                             />
                             <select
                               className="glass-select"
@@ -2800,7 +2976,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                               className="glass-select"
                               style={{ padding: '0.25rem 0.45rem', fontSize: '0.71rem' }}
                               value={rule.customFieldOperator ?? 'eq'}
-                              onChange={(e) => handleUpdateAlertRule(idx, { customFieldOperator: e.target.value as any })}
+                              onChange={(e) => handleUpdateAlertRule(idx, { customFieldOperator: e.target.value as ConditionAlertRule['customFieldOperator'] })}
                             >
                               <option value="eq">Equals</option>
                               <option value="neq">Not Equals</option>
@@ -2836,7 +3012,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     borderRadius: '8px',
                     background: 'rgba(239, 68, 68, 0.14)',
                     border: '1px solid rgba(239, 68, 68, 0.35)',
-                    color: '#f87171',
+                    color: 'var(--accent-danger)',
                     fontSize: '0.82rem'
                   }}
                 >
@@ -2881,6 +3057,19 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         title="Verify Identity: Security Policy Changes"
         description="Enter your 6-digit authenticator code or a recovery code to update security and local administrator policies."
         secretType="policy_governance"
+      />
+
+      <ConfirmActionModal
+        isOpen={Boolean(pendingDeletePolicy)}
+        onClose={() => {
+          if (!deletingPolicy) setPendingDeletePolicy(null);
+        }}
+        onConfirm={executeDeletePolicy}
+        title={`Delete Tier Policy "${pendingDeletePolicy?.name || ''}"`}
+        description="Delete this tier policy? Endpoints inheriting it will revert to parent policy tiers."
+        confirmLabel="Delete Policy"
+        variant="danger"
+        loading={deletingPolicy}
       />
 
       <IconCropModal

@@ -9,6 +9,33 @@ import {
   uninstallLegacyMigrationAgents
 } from '../services/api.js';
 import { formatMigrationStage, formatOsLabel } from '../utils/displayFormatters.js';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
+
+interface MigrationProviderItem {
+  id: string;
+  name?: string;
+  description?: string;
+}
+
+interface MigrationEndpointItem {
+  deviceId: string;
+  hostname: string;
+  ipAddress?: string | null;
+  tenantName?: string | null;
+  osType?: string | null;
+  agentTransport?: string | null;
+  nativeWssConnected?: boolean;
+  stage: string;
+}
+
+interface MigrationStepResult {
+  hostname: string;
+  dispatched?: boolean;
+  message?: string;
+  verified?: boolean;
+  detail?: string;
+  removed?: boolean;
+}
 
 interface MigrationsHubViewProps {
   tenants: Tenant[];
@@ -17,38 +44,71 @@ interface MigrationsHubViewProps {
 }
 
 export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTenantId = 'all' }) => {
-  const [providers, setProviders] = useState<any[]>([]);
+  const [providers, setProviders] = useState<MigrationProviderItem[]>([]);
+  const [providersLoaded, setProvidersLoaded] = useState(false);
   const [providerId, setProviderId] = useState('meshcentral2');
-  const [items, setItems] = useState<any[]>([]);
+  const [items, setItems] = useState<MigrationEndpointItem[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
   const [resultsLog, setResultsLog] = useState<string[]>([]);
   const [serverOverrideUrl, setServerOverrideUrl] = useState('');
 
   const handleScan = useCallback(async (pid = providerId) => {
+    if (!pid) return;
     setBusyAction('scan');
     try {
       const list = await scanMigrationProvider(pid, selectedTenantId);
-      setItems(list);
+      setItems(list as unknown as MigrationEndpointItem[]);
+    } catch (err: unknown) {
+      setResultsLog((prev) => [
+        `⚠ Migration scan failed: ${err instanceof Error ? err.message : 'Request failed'}`,
+        ...prev
+      ]);
     } finally {
       setBusyAction(null);
     }
   }, [providerId, selectedTenantId]);
 
   useEffect(() => {
+    let cancelled = false;
     fetchMigrationProviders()
       .then((list) => {
-        setProviders(list);
-        if (list.length > 0 && !list.some((p: any) => p.id === providerId)) {
-          setProviderId(list[0].id);
+        if (cancelled) return;
+        const typedList = list as MigrationProviderItem[];
+        setProviders(typedList);
+        if (typedList.length > 0) {
+          setProviderId((prev) => (typedList.some((p) => p.id === prev) ? prev : typedList[0].id));
         }
+        setProvidersLoaded(true);
       })
-      .catch(() => {});
-  }, [providerId]);
+      .catch(() => {
+        if (!cancelled) setProvidersLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
-    void handleScan(providerId);
-  }, [providerId, handleScan]);
+    if (!providersLoaded || !providerId) return;
+    let cancelled = false;
+    scanMigrationProvider(providerId, selectedTenantId)
+      .then((list) => {
+        if (!cancelled) setItems(list as unknown as MigrationEndpointItem[]);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setResultsLog((prev) => [
+            `⚠ Migration scan failed: ${err instanceof Error ? err.message : 'Request failed'}`,
+            ...prev
+          ]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [providersLoaded, providerId, selectedTenantId]);
 
   const toggleId = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -59,28 +119,39 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
     setSelectedIds(items.filter((i) => allowed.includes(i.stage)).map((i) => i.deviceId));
   };
 
-  const runStep = async (action: 'deploy' | 'verify' | 'uninstall') => {
+  const executeStep = async (action: 'deploy' | 'verify' | 'uninstall') => {
     if (selectedIds.length === 0) return;
-    if (action === 'uninstall' && !confirm(`Remove the legacy remote access agent on ${selectedIds.length} endpoint(s)? Only endpoints verified online with the native Vitrine agent will proceed.`)) {
-      return;
-    }
     setBusyAction(action);
     try {
-      let res: any[] = [];
+      let res: MigrationStepResult[] = [];
       if (action === 'deploy') {
-        res = await deployMigrationNativeAgents(providerId, selectedIds, serverOverrideUrl.trim() || undefined);
-        setResultsLog(res.map((r) => `${r.hostname}: ${r.dispatched ? '✓' : '⚠'} ${r.message}`));
+        res = (await deployMigrationNativeAgents(providerId, selectedIds, serverOverrideUrl.trim() || undefined)) as unknown as MigrationStepResult[];
+        setResultsLog(res.map((r) => `${r.hostname}: ${r.dispatched ? '✓' : '⚠'} ${r.message || ''}`));
       } else if (action === 'verify') {
-        res = await verifyMigrationHealth(providerId, selectedIds);
-        setResultsLog(res.map((r) => `${r.hostname}: ${r.verified ? '✓ HEALTHY' : '⚠ FAILED'} — ${r.detail}`));
+        res = (await verifyMigrationHealth(providerId, selectedIds)) as unknown as MigrationStepResult[];
+        setResultsLog(res.map((r) => `${r.hostname}: ${r.verified ? '✓ HEALTHY' : '⚠ FAILED'} — ${r.detail || ''}`));
       } else {
-        res = await uninstallLegacyMigrationAgents(providerId, selectedIds);
-        setResultsLog(res.map((r) => `${r.hostname}: ${r.removed ? '✓ UNINSTALLED' : '⚠ SKIPPED'} — ${r.detail}`));
+        res = (await uninstallLegacyMigrationAgents(providerId, selectedIds)) as unknown as MigrationStepResult[];
+        setResultsLog(res.map((r) => `${r.hostname}: ${r.removed ? '✓ UNINSTALLED' : '⚠ SKIPPED'} — ${r.detail || ''}`));
       }
       await handleScan(providerId);
+    } catch (err: unknown) {
+      setResultsLog((prev) => [
+        `⚠ Migration action failed: ${err instanceof Error ? err.message : 'Request failed'}`,
+        ...prev
+      ]);
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const runStep = async (action: 'deploy' | 'verify' | 'uninstall') => {
+    if (selectedIds.length === 0) return;
+    if (action === 'uninstall') {
+      setConfirmUninstallOpen(true);
+      return;
+    }
+    await executeStep(action);
   };
 
   const activeProvider = providers.find((p) => p.id === providerId);
@@ -123,15 +194,15 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
       <div className="grid-3" style={{ gap: '1rem' }}>
         <div className="glass-card" style={{ padding: '1rem', cursor: 'pointer' }} onClick={() => selectByStage('legacy_only')}>
           <div style={{ fontSize: '0.74rem', color: 'var(--text-dim)' }}>LEGACY AGENT ONLY (READY TO DEPLOY)</div>
-          <div style={{ fontSize: '1.8rem', fontWeight: 700, color: '#fbbf24' }}>{legacyCount}</div>
+          <div style={{ fontSize: '1.8rem', fontWeight: 700, color: 'var(--accent-warning)' }}>{legacyCount}</div>
         </div>
         <div className="glass-card" style={{ padding: '1rem', cursor: 'pointer' }} onClick={() => selectByStage(['dual_stack_unverified', 'native_verified', 'native_offline'])}>
           <div style={{ fontSize: '0.74rem', color: 'var(--text-dim)' }}>TRANSITIONING (DUAL AGENT){offlineCount > 0 ? ` • ${offlineCount} Offline` : ''}</div>
-          <div style={{ fontSize: '1.8rem', fontWeight: 700, color: '#38bdf8' }}>{dualCount}</div>
+          <div style={{ fontSize: '1.8rem', fontWeight: 700, color: 'var(--primary)' }}>{dualCount}</div>
         </div>
         <div className="glass-card" style={{ padding: '1rem', cursor: 'pointer' }} onClick={() => selectByStage('migrated_clean')}>
           <div style={{ fontSize: '0.74rem', color: 'var(--text-dim)' }}>VITRINE NATIVE MIGRATED</div>
-          <div style={{ fontSize: '1.8rem', fontWeight: 700, color: '#34d399' }}>{cleanCount}</div>
+          <div style={{ fontSize: '1.8rem', fontWeight: 700, color: 'var(--accent-success)' }}>{cleanCount}</div>
         </div>
       </div>
 
@@ -174,7 +245,7 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
           <div style={{ fontSize: '0.8rem', fontWeight: 600, marginBottom: '0.4rem' }}>Migration Batch Results</div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.76rem', fontFamily: 'var(--font-mono)' }}>
             {resultsLog.map((line, idx) => (
-              <div key={idx} style={{ color: line.includes('✓') ? '#34d399' : '#fca5a5' }}>
+              <div key={idx} style={{ color: line.includes('✓') ? 'var(--accent-success)' : 'var(--accent-danger)' }}>
                 {line}
               </div>
             ))}
@@ -257,6 +328,21 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
           </table>
         </div>
       </div>
+      <ConfirmActionModal
+        isOpen={confirmUninstallOpen}
+        onClose={() => {
+          if (busyAction !== 'uninstall') setConfirmUninstallOpen(false);
+        }}
+        onConfirm={async () => {
+          await executeStep('uninstall');
+          setConfirmUninstallOpen(false);
+        }}
+        title="Uninstall Legacy Remote Agent"
+        description={`Remove the legacy remote access agent on ${selectedIds.length} endpoint(s)? Only endpoints verified online with the native Vitrine agent will proceed.`}
+        confirmLabel="Uninstall Legacy Agent"
+        variant="danger"
+        loading={busyAction === 'uninstall'}
+      />
     </div>
   );
 };

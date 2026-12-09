@@ -78,6 +78,7 @@ struct WinPtySession {
   HANDLE hPipeOutRead = nullptr;
   HANDLE hProcess = nullptr;
   HANDLE hThread = nullptr;
+  HANDLE hJob = nullptr;
   HANDLE hReaderThread = nullptr;
   volatile LONG closed = 0;
   PFN_ResizePseudoConsole fnResize = nullptr;
@@ -87,7 +88,7 @@ struct WinPtySession {
 inline void winPtySendTextSafe(WinPtySession* s, const std::string& jsonPayload) {
   if (!s || !s->ws || InterlockedCompareExchange(&s->closed, 0, 0) != 0) return;
   if (s->sendLock) EnterCriticalSection(s->sendLock);
-  if (s->ws->isConnected()) {
+  if (InterlockedCompareExchange(&s->closed, 0, 0) == 0 && s->ws && s->ws->isConnected()) {
     s->ws->sendText(jsonPayload);
   }
   if (s->sendLock) LeaveCriticalSection(s->sendLock);
@@ -96,10 +97,11 @@ inline void winPtySendTextSafe(WinPtySession* s, const std::string& jsonPayload)
 inline DWORD WINAPI winPtyReaderProc(LPVOID param) {
   auto* s = reinterpret_cast<WinPtySession*>(param);
   if (!s) return 0;
+  HANDLE hRd = s->hPipeOutRead;
   char buf[4096];
   DWORD bytesRead = 0;
-  while (InterlockedCompareExchange(&s->closed, 0, 0) == 0 && s->hPipeOutRead) {
-    BOOL ok = ReadFile(s->hPipeOutRead, buf, sizeof(buf), &bytesRead, nullptr);
+  while (InterlockedCompareExchange(&s->closed, 0, 0) == 0 && hRd) {
+    BOOL ok = ReadFile(hRd, buf, sizeof(buf), &bytesRead, nullptr);
     if (!ok || bytesRead == 0) break;
     std::string b64 = winBase64Encode(reinterpret_cast<const uint8_t*>(buf), bytesRead);
     winPtySendTextSafe(
@@ -107,18 +109,24 @@ inline DWORD WINAPI winPtyReaderProc(LPVOID param) {
         "{\"type\":\"pty_output\",\"ptyId\":\"" + jsonEscape(s->ptyId) +
         "\",\"dataB64\":\"" + b64 + "\"}");
   }
-  winPtySendTextSafe(
-      s,
-      "{\"type\":\"pty_exit\",\"ptyId\":\"" + jsonEscape(s->ptyId) +
-      "\",\"reason\":\"Shell process ended\"}");
+  if (InterlockedCompareExchange(&s->closed, 0, 0) == 0) {
+    winPtySendTextSafe(
+        s,
+        "{\"type\":\"pty_exit\",\"ptyId\":\"" + jsonEscape(s->ptyId) +
+        "\",\"reason\":\"Shell process ended\"}");
+  }
   return 0;
 }
 
 class WinPtyManager {
  public:
-  WinPtyManager() { InitializeCriticalSection(&sendLock_); }
+  WinPtyManager() {
+    InitializeCriticalSection(&sendLock_);
+    InitializeCriticalSection(&sessLock_);
+  }
   ~WinPtyManager() {
     closeAll();
+    DeleteCriticalSection(&sessLock_);
     DeleteCriticalSection(&sendLock_);
   }
 
@@ -138,7 +146,11 @@ class WinPtyManager {
     auto fnClose = hK32 ? reinterpret_cast<PFN_ClosePseudoConsole>(reinterpret_cast<void*>(GetProcAddress(hK32, "ClosePseudoConsole"))) : nullptr;
 
     bool isCmd = (shell == "cmd" || shell == "batch");
-    std::wstring cmdLine = isCmd ? L"cmd.exe /k" : L"powershell.exe -NoLogo -NoExit";
+    std::wstring cmdExe = getSystemBinaryPath(L"cmd.exe");
+    std::wstring psExe = getSystemBinaryPath(L"WindowsPowerShell\\v1.0\\powershell.exe");
+    std::wstring cmdLine = isCmd
+        ? (L"\"" + cmdExe + L"\" /k")
+        : (L"\"" + psExe + L"\" -NoLogo -NoExit");
 
     bool wantUser = (toLowerAscii(runAs) == "user");
     DWORD curSess = 0;
@@ -175,15 +187,36 @@ class WinPtyManager {
     sess->fnResize = fnResize;
     sess->fnClose = fnClose;
 
+    sess->hJob = CreateJobObjectW(nullptr, nullptr);
+    if (sess->hJob) {
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+      jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      SetInformationJobObject(sess->hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+    }
+
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
     PSECURITY_DESCRIPTOR pPipeSd = nullptr;
-    if (useUserToken && !userSidStr.empty()) {
-      std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + userSidStr + L")";
-      if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &pPipeSd, nullptr) && pPipeSd) {
-        sa.lpSecurityDescriptor = pPipeSd;
+    if (useUserToken) {
+      if (userSidStr.empty()) {
+        if (sess->hJob) CloseHandle(sess->hJob);
+        destroyUserEnvBlock(pUserEnv);
+        if (hUserTok) CloseHandle(hUserTok);
+        delete sess;
+        sendDirectPtyErrAndExit("\r\n[Vitrine PTY] Unable to resolve desktop user SID.\r\n");
+        return;
       }
+      std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + userSidStr + L")";
+      if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &pPipeSd, nullptr) || !pPipeSd) {
+        if (sess->hJob) CloseHandle(sess->hJob);
+        destroyUserEnvBlock(pUserEnv);
+        if (hUserTok) CloseHandle(hUserTok);
+        delete sess;
+        sendDirectPtyErrAndExit("\r\n[Vitrine PTY] Failed constructing secure pipe ACL.\r\n");
+        return;
+      }
+      sa.lpSecurityDescriptor = pPipeSd;
     }
 
     HANDLE hPipeInRead = nullptr;
@@ -192,8 +225,10 @@ class WinPtyManager {
 
     bool conptyOk = false;
     if (fnCreate && fnResize && fnClose) {
-      if (CreatePipe(&hPipeInRead, &sess->hPipeInWrite, nullptr, 0) &&
-          CreatePipe(&sess->hPipeOutRead, &hPipeOutWrite, nullptr, 0)) {
+      if (CreatePipe(&hPipeInRead, &sess->hPipeInWrite, useUserToken ? &sa : nullptr, 0) &&
+          CreatePipe(&sess->hPipeOutRead, &hPipeOutWrite, useUserToken ? &sa : nullptr, 0)) {
+        SetHandleInformation(sess->hPipeInWrite, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(sess->hPipeOutRead, HANDLE_FLAG_INHERIT, 0);
         COORD sz{static_cast<SHORT>(std::max(20, std::min(400, cols))),
                 static_cast<SHORT>(std::max(10, std::min(200, rows)))};
         if (SUCCEEDED(fnCreate(sz, hPipeInRead, hPipeOutWrite, 0, &sess->hPC))) {
@@ -215,13 +250,16 @@ class WinPtyManager {
             std::vector<wchar_t> cmdMut(cmdLine.begin(), cmdLine.end());
             cmdMut.push_back(L'\0');
             PROCESS_INFORMATION pi{};
-            DWORD cFlags = EXTENDED_STARTUPINFO_PRESENT | (pUserEnv || !useUserToken ? CREATE_UNICODE_ENVIRONMENT : 0);
+            DWORD cFlags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED |
+                           (pUserEnv || !useUserToken ? CREATE_UNICODE_ENVIRONMENT : 0);
             BOOL ok = useUserToken
                 ? CreateProcessAsUserW(hUserTok, nullptr, cmdMut.data(), nullptr, nullptr, FALSE,
                                        cFlags, pUserEnv, cwdPtr, &siEx.StartupInfo, &pi)
                 : CreateProcessW(nullptr, cmdMut.data(), nullptr, nullptr, FALSE,
                                  cFlags, nullptr, nullptr, &siEx.StartupInfo, &pi);
             if (ok) {
+              if (sess->hJob) AssignProcessToJobObject(sess->hJob, pi.hProcess);
+              ResumeThread(pi.hThread);
               sess->hProcess = pi.hProcess;
               sess->hThread = pi.hThread;
               conptyOk = true;
@@ -246,6 +284,7 @@ class WinPtyManager {
         if (hInR) CloseHandle(hInR);
         if (hOutW) CloseHandle(hOutW);
         if (pPipeSd) LocalFree(pPipeSd);
+        if (sess->hJob) CloseHandle(sess->hJob);
         destroyUserEnvBlock(pUserEnv);
         if (hUserTok) CloseHandle(hUserTok);
         delete sess;
@@ -262,15 +301,17 @@ class WinPtyManager {
       si.hStdOutput = hOutW;
       si.hStdError = hOutW;
       PROCESS_INFORMATION pi{};
-      std::wstring pipeCmdLine = isCmd ? L"cmd.exe /k" : L"powershell.exe -NoLogo -NoExit -Command -";
+      std::wstring pipeCmdLine = isCmd
+          ? (L"\"" + cmdExe + L"\" /k")
+          : (L"\"" + psExe + L"\" -NoLogo -NoExit -Command -");
       std::vector<wchar_t> cmdMut(pipeCmdLine.begin(), pipeCmdLine.end());
       cmdMut.push_back(L'\0');
-      DWORD pipeFlags = CREATE_NO_WINDOW | (pUserEnv ? CREATE_UNICODE_ENVIRONMENT : 0);
+      DWORD pipeFlags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (pUserEnv ? CREATE_UNICODE_ENVIRONMENT : 0);
       BOOL created = useUserToken
           ? CreateProcessAsUserW(hUserTok, nullptr, cmdMut.data(), nullptr, nullptr, TRUE,
                                  pipeFlags, pUserEnv, cwdPtr, &si, &pi)
           : CreateProcessW(nullptr, cmdMut.data(), nullptr, nullptr, TRUE,
-                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+                           CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
       CloseHandle(hInR);
       CloseHandle(hOutW);
       if (!created) {
@@ -278,12 +319,15 @@ class WinPtyManager {
         CloseHandle(sess->hPipeInWrite);
         CloseHandle(sess->hPipeOutRead);
         if (pPipeSd) LocalFree(pPipeSd);
+        if (sess->hJob) CloseHandle(sess->hJob);
         destroyUserEnvBlock(pUserEnv);
         if (hUserTok) CloseHandle(hUserTok);
         delete sess;
         sendDirectPtyErrAndExit("\r\n[Vitrine PTY] Failed spawning shell process (err=" + fmtInt(static_cast<int64_t>(errCode)) + ").\r\n");
         return;
       }
+      if (sess->hJob) AssignProcessToJobObject(sess->hJob, pi.hProcess);
+      ResumeThread(pi.hThread);
       sess->hProcess = pi.hProcess;
       sess->hThread = pi.hThread;
     }
@@ -292,7 +336,9 @@ class WinPtyManager {
     destroyUserEnvBlock(pUserEnv);
     if (hUserTok) CloseHandle(hUserTok);
 
+    EnterCriticalSection(&sessLock_);
     sessions_.push_back(sess);
+    LeaveCriticalSection(&sessLock_);
     winPtySendTextSafe(
         sess,
         "{\"type\":\"pty_ready\",\"ptyId\":\"" + jsonEscape(ptyId) +
@@ -303,8 +349,9 @@ class WinPtyManager {
   void writeInput(const std::string& ptyId, const std::string& dataB64) {
     std::string raw = winBase64DecodeStr(dataB64);
     if (raw.empty()) return;
+    EnterCriticalSection(&sessLock_);
     for (auto* s : sessions_) {
-      if (s->ptyId == ptyId && s->hPipeInWrite) {
+      if (s->ptyId == ptyId && s->hPipeInWrite && InterlockedCompareExchange(&s->closed, 0, 0) == 0) {
         std::string sendBuf;
         const std::string* pBuf = &raw;
         if (!s->hPC && raw.find('\r') != std::string::npos) {
@@ -324,34 +371,44 @@ class WinPtyManager {
         break;
       }
     }
+    LeaveCriticalSection(&sessLock_);
   }
 
   void resize(const std::string& ptyId, int cols, int rows) {
+    EnterCriticalSection(&sessLock_);
     for (auto* s : sessions_) {
-      if (s->ptyId == ptyId && s->hPC && s->fnResize) {
+      if (s->ptyId == ptyId && s->hPC && s->fnResize && InterlockedCompareExchange(&s->closed, 0, 0) == 0) {
         COORD sz{static_cast<SHORT>(std::max(20, std::min(400, cols))),
                 static_cast<SHORT>(std::max(10, std::min(200, rows)))};
         s->fnResize(s->hPC, sz);
         break;
       }
     }
+    LeaveCriticalSection(&sessLock_);
   }
 
   void close(const std::string& ptyId) {
+    WinPtySession* target = nullptr;
+    EnterCriticalSection(&sessLock_);
     for (size_t i = 0; i < sessions_.size(); i++) {
       if (sessions_[i]->ptyId == ptyId) {
-        destroySession(sessions_[i]);
+        target = sessions_[i];
         sessions_.erase(sessions_.begin() + i);
         break;
       }
     }
+    LeaveCriticalSection(&sessLock_);
+    if (target) destroySession(target);
   }
 
   void closeAll() {
-    for (auto* s : sessions_) {
+    std::vector<WinPtySession*> toClose;
+    EnterCriticalSection(&sessLock_);
+    toClose.swap(sessions_);
+    LeaveCriticalSection(&sessLock_);
+    for (auto* s : toClose) {
       destroySession(s);
     }
-    sessions_.clear();
   }
 
  private:
@@ -359,6 +416,11 @@ class WinPtyManager {
     if (!s) return;
     InterlockedExchange(&s->closed, 1);
     if (s->hPipeInWrite) { CloseHandle(s->hPipeInWrite); s->hPipeInWrite = nullptr; }
+    if (s->hJob) {
+      TerminateJobObject(s->hJob, 0);
+      CloseHandle(s->hJob);
+      s->hJob = nullptr;
+    }
     if (s->hProcess) {
       TerminateProcess(s->hProcess, 0);
       WaitForSingleObject(s->hProcess, 1000);
@@ -374,25 +436,32 @@ class WinPtyManager {
       auto fnCancel = hK32
           ? reinterpret_cast<PFN_CancelSyncIo>(reinterpret_cast<void*>(GetProcAddress(hK32, "CancelSynchronousIo")))
           : nullptr;
-      for (int attempt = 0; attempt < 10; attempt++) {
+      for (int attempt = 0; attempt < 15; attempt++) {
         if (WaitForSingleObject(s->hReaderThread, 200) == WAIT_OBJECT_0) {
           readerExited = true;
           break;
         }
         if (fnCancel) fnCancel(s->hReaderThread);
       }
+      if (!readerExited && s->hPipeOutRead) {
+        CloseHandle(s->hPipeOutRead);
+        s->hPipeOutRead = nullptr;
+        if (fnCancel) fnCancel(s->hReaderThread);
+        readerExited = (WaitForSingleObject(s->hReaderThread, 5000) == WAIT_OBJECT_0);
+      }
       CloseHandle(s->hReaderThread);
       s->hReaderThread = nullptr;
     }
     if (s->hProcess) { CloseHandle(s->hProcess); s->hProcess = nullptr; }
     if (s->hThread) { CloseHandle(s->hThread); s->hThread = nullptr; }
+    if (s->hPipeOutRead) { CloseHandle(s->hPipeOutRead); s->hPipeOutRead = nullptr; }
     if (readerExited) {
-      if (s->hPipeOutRead) { CloseHandle(s->hPipeOutRead); s->hPipeOutRead = nullptr; }
       delete s;
     }
   }
 
   CRITICAL_SECTION sendLock_{};
+  CRITICAL_SECTION sessLock_{};
   std::vector<WinPtySession*> sessions_;
 };
 

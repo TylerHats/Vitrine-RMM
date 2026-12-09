@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { HardDrive, Plus, Trash2, Play, RotateCcw, FolderArchive } from 'lucide-react';
 import { AuthUser, Device } from '../types/index.js';
 import {
@@ -11,6 +11,39 @@ import {
   restoreDeviceResticSnapshot
 } from '../services/api.js';
 import { canMutateFleet } from '../utils/permissions.js';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
+
+interface BackupStorageTarget {
+  id: string;
+  name: string;
+  target_type: 'local' | 'smb' | 'nfs' | 's3' | 'rest' | string;
+  endpoint_or_path?: string;
+  bucket_or_share?: string;
+  retention_daily?: number;
+  retention_weekly?: number;
+}
+
+interface ResticSnapshotItem {
+  id: string;
+  short_id?: string;
+  hostname?: string;
+  time?: string;
+  paths?: string[];
+}
+
+function normalizeResticRestorePath(rawPath: string, osType?: Device['os_type']): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    return osType === 'windows' ? 'C:\\VitrineRestore' : '/tmp/vitrine-restore';
+  }
+  if (/^[a-zA-Z]:/.test(trimmed) || /^\\\\/.test(trimmed)) {
+    return trimmed;
+  }
+  if (osType !== 'windows' && !trimmed.startsWith('/')) {
+    return `/${trimmed}`;
+  }
+  return trimmed;
+}
 
 interface BackupsViewProps {
   devices: Device[];
@@ -20,7 +53,7 @@ interface BackupsViewProps {
 
 export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenantId = 'all', currentUser }) => {
   const canMutate = canMutateFleet(currentUser);
-  const [targets, setTargets] = useState<any[]>([]);
+  const [targets, setTargets] = useState<BackupStorageTarget[]>([]);
   const [name, setName] = useState('');
   const [targetType, setTargetType] = useState<'local' | 'smb' | 'nfs' | 's3' | 'rest'>('s3');
   const [endpointOrPath, setEndpointOrPath] = useState('');
@@ -31,28 +64,59 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const [selectedTargetId, setSelectedTargetId] = useState('');
-  const [snapshots, setSnapshots] = useState<any[]>([]);
-  const [restorePath, setRestorePath] = useState('/tmp/vitrine-restore');
+  const [snapshots, setSnapshots] = useState<ResticSnapshotItem[]>([]);
+  const [restorePathOverride, setRestorePathOverride] = useState<string | null>(null);
   const [browsingSnapshotId, setBrowsingSnapshotId] = useState<string | null>(null);
   const [snapshotFiles, setSnapshotFiles] = useState<Array<{ path: string; name: string; type: string; size?: number }>>([]);
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
   const [fileFilter, setFileFilter] = useState('');
   const [busy, setBusy] = useState(false);
+  const [deleteTargetConfirm, setDeleteTargetConfirm] = useState<BackupStorageTarget | null>(null);
+  const [deletingTarget, setDeletingTarget] = useState(false);
 
-  const load = useCallback(() => {
-    fetchBackupStorageTargets(selectedTenantId)
-      .then((list) => {
-        setTargets(list);
-        if (list.length > 0 && !selectedTargetId) setSelectedTargetId(list[0].id);
-      })
-      .catch(() => {});
-  }, [selectedTenantId, selectedTargetId]);
+  const scopedOnlineDevices = useMemo(
+    () =>
+      devices.filter(
+        (d) =>
+          d.status === 'online' &&
+          (d.lifecycle_state || 'active') !== 'archived' &&
+          (selectedTenantId === 'all' || d.tenant_id === selectedTenantId)
+      ),
+    [devices, selectedTenantId]
+  );
+
+  const effectiveDeviceId = scopedOnlineDevices.some((d) => d.id === selectedDeviceId)
+    ? selectedDeviceId
+    : scopedOnlineDevices[0]?.id || '';
+  const selectedDevice = scopedOnlineDevices.find((d) => d.id === effectiveDeviceId) || null;
+  const effectiveTargetId = targets.some((t) => t.id === selectedTargetId)
+    ? selectedTargetId
+    : targets[0]?.id || '';
+  const defaultRestorePath = selectedDevice?.os_type === 'windows' ? 'C:\\VitrineRestore' : '/tmp/vitrine-restore';
+  const restorePath = restorePathOverride ?? defaultRestorePath;
+
+  const load = useCallback(async () => {
+    try {
+      const list = await fetchBackupStorageTargets(selectedTenantId);
+      setTargets(list as unknown as BackupStorageTarget[]);
+    } catch {
+      // Non-fatal
+    }
+  }, [selectedTenantId]);
 
   useEffect(() => {
-    load();
-    const online = devices.find((d) => d.status === 'online');
-    if (online && !selectedDeviceId) setSelectedDeviceId(online.id);
-  }, [load, devices, selectedDeviceId]);
+    let active = true;
+    fetchBackupStorageTargets(selectedTenantId)
+      .then((list) => {
+        if (active) setTargets(list as unknown as BackupStorageTarget[]);
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedTenantId]);
 
   const handleAddTarget = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -97,7 +161,7 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
           style={{
             padding: '0.75rem 1.15rem',
             borderColor: notice.startsWith('Error') ? 'rgba(239,68,68,0.4)' : 'rgba(16,185,129,0.4)',
-            color: notice.startsWith('Error') ? '#fca5a5' : '#34d399',
+            color: notice.startsWith('Error') ? 'var(--accent-danger)' : 'var(--accent-success)',
             fontSize: '0.84rem'
           }}
         >
@@ -117,7 +181,11 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
             </div>
             <div>
               <label className="form-label">Storage Provider</label>
-              <select className="glass-select" value={targetType} onChange={(e) => setTargetType(e.target.value as any)}>
+              <select
+                className="glass-select"
+                value={targetType}
+                onChange={(e) => setTargetType(e.target.value as 'local' | 'smb' | 'nfs' | 's3' | 'rest')}
+              >
                 <option value="s3">S3 / Backblaze / MinIO</option>
                 <option value="rest">Append-Only Backup Server</option>
                 <option value="smb">SMB / CIFS Network Share</option>
@@ -193,7 +261,7 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
                       <button
                         type="button"
                         className="btn-glass btn-danger btn-icon"
-                        onClick={() => deleteBackupStorageTarget(t.id).then(load)}
+                        onClick={() => setDeleteTargetConfirm(t)}
                       >
                         <Trash2 size={13} />
                       </button>
@@ -219,12 +287,20 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
           On-Demand Snapshot &amp; Restore Console
         </h3>
         <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', alignItems: 'center' }}>
-          <select className="glass-select" style={{ flex: 1, minWidth: '180px' }} value={selectedDeviceId} onChange={(e) => setSelectedDeviceId(e.target.value)}>
-            {devices.filter((d) => d.status === 'online').map((d) => (
+          <select
+            className="glass-select"
+            style={{ flex: 1, minWidth: '180px' }}
+            value={effectiveDeviceId}
+            onChange={(e) => {
+              setSelectedDeviceId(e.target.value);
+              setRestorePathOverride(null);
+            }}
+          >
+            {scopedOnlineDevices.map((d) => (
               <option key={d.id} value={d.id}>{d.hostname} ({d.os_type})</option>
             ))}
           </select>
-          <select className="glass-select" style={{ flex: 1, minWidth: '180px' }} value={selectedTargetId} onChange={(e) => setSelectedTargetId(e.target.value)}>
+          <select className="glass-select" style={{ flex: 1, minWidth: '180px' }} value={effectiveTargetId} onChange={(e) => setSelectedTargetId(e.target.value)}>
             {targets.map((t) => (
               <option key={t.id} value={t.id}>{t.name} ({t.target_type})</option>
             ))}
@@ -234,11 +310,11 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
               <button
                 type="button"
                 className="btn-glass btn-primary"
-                disabled={busy || !selectedDeviceId || !selectedTargetId}
+                disabled={busy || !effectiveDeviceId || !effectiveTargetId}
                 onClick={async () => {
                   setBusy(true);
                   try {
-                    const res = await runDeviceResticBackup(selectedDeviceId, { targetId: selectedTargetId });
+                    const res = await runDeviceResticBackup(effectiveDeviceId, { targetId: effectiveTargetId });
                     setNotice(res.success ? `Backup ${res.status}: ${res.output?.slice(0, 120) || 'OK'}` : `Error: ${res.error || 'Backup failed'}`);
                   } finally {
                     setBusy(false);
@@ -250,12 +326,12 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
               <button
                 type="button"
                 className="btn-glass"
-                disabled={busy || !selectedDeviceId || !selectedTargetId}
+                disabled={busy || !effectiveDeviceId || !effectiveTargetId}
                 onClick={async () => {
                   setBusy(true);
                   try {
-                    const res = await fetchDeviceResticSnapshots(selectedDeviceId, selectedTargetId);
-                    setSnapshots(res.snapshots || []);
+                    const res = await fetchDeviceResticSnapshots(effectiveDeviceId, effectiveTargetId);
+                    setSnapshots((res.snapshots || []) as unknown as ResticSnapshotItem[]);
                     setNotice(`Loaded ${res.snapshots?.length || 0} snapshot(s).`);
                   } finally {
                     setBusy(false);
@@ -271,7 +347,12 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
             <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
               <span style={{ fontSize: '0.76rem', color: 'var(--text-dim)' }}>Restore destination path:</span>
-              <input className="glass-input" style={{ maxWidth: '280px', fontSize: '0.78rem' }} value={restorePath} onChange={(e) => setRestorePath(e.target.value)} />
+              <input
+                className="glass-input"
+                style={{ maxWidth: '280px', fontSize: '0.78rem' }}
+                value={restorePath}
+                onChange={(e) => setRestorePathOverride(e.target.value)}
+              />
             </div>
             {snapshots.map((s) => (
               <div key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.55rem 0.75rem', borderRadius: '6px', background: 'rgba(148,163,184,0.06)', fontSize: '0.78rem' }}>
@@ -291,7 +372,7 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
                         setBrowsingSnapshotId(s.short_id || s.id);
                         setSelectedFiles([]);
                         try {
-                          const fRes = await fetchDeviceResticSnapshotFiles(selectedDeviceId, s.short_id || s.id, selectedTargetId);
+                          const fRes = await fetchDeviceResticSnapshotFiles(effectiveDeviceId, s.short_id || s.id, effectiveTargetId);
                           setSnapshotFiles(fRes.files || []);
                           setNotice(`Indexed ${fRes.files?.length || 0} item(s) in snapshot ${s.short_id || s.id}.`);
                         } finally {
@@ -307,14 +388,15 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
                       style={{ fontSize: '0.72rem' }}
                       disabled={busy}
                       onClick={async () => {
+                        const normalizedTarget = normalizeResticRestorePath(restorePath, selectedDevice?.os_type);
                         setBusy(true);
                         try {
-                          const r = await restoreDeviceResticSnapshot(selectedDeviceId, {
-                            targetId: selectedTargetId,
+                          const r = await restoreDeviceResticSnapshot(effectiveDeviceId, {
+                            targetId: effectiveTargetId,
                             snapshotId: s.id,
-                            restorePath
+                            restorePath: normalizedTarget
                           });
-                          setNotice(r.success ? `✓ Snapshot restored to ${restorePath}` : `Error: ${r.error || 'Restore failed'}`);
+                          setNotice(r.success ? `✓ Snapshot restored to ${normalizedTarget}` : `Error: ${r.error || 'Restore failed'}`);
                         } finally {
                           setBusy(false);
                         }
@@ -327,7 +409,7 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
               </div>
             ))}
             {browsingSnapshotId && (
-              <div style={{ marginTop: '0.5rem', padding: '0.75rem', borderRadius: '8px', background: 'rgba(15, 23, 42, 0.55)', border: '1px solid var(--glass-border)', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              <div style={{ marginTop: '0.5rem', padding: '0.75rem', borderRadius: '8px', background: 'var(--surface-panel-muted)', border: '1px solid var(--glass-border)', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
                   <strong style={{ fontSize: '0.82rem' }}>
                     Granular File Browser — Snapshot <code>{browsingSnapshotId}</code>
@@ -346,15 +428,16 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
                       style={{ fontSize: '0.72rem', padding: '0.22rem 0.6rem' }}
                       disabled={busy || selectedFiles.length === 0}
                       onClick={async () => {
+                        const normalizedTarget = normalizeResticRestorePath(restorePath, selectedDevice?.os_type);
                         setBusy(true);
                         try {
-                          const r = await restoreDeviceResticSnapshot(selectedDeviceId, {
-                            targetId: selectedTargetId,
+                          const r = await restoreDeviceResticSnapshot(effectiveDeviceId, {
+                            targetId: effectiveTargetId,
                             snapshotId: browsingSnapshotId,
-                            restorePath,
+                            restorePath: normalizedTarget,
                             includePaths: selectedFiles
                           });
-                          setNotice(r.success ? `✓ Restored ${selectedFiles.length} item(s) to ${restorePath}` : `Error: ${r.error || 'Restore failed'}`);
+                          setNotice(r.success ? `✓ Restored ${selectedFiles.length} item(s) to ${normalizedTarget}` : `Error: ${r.error || 'Restore failed'}`);
                         } finally {
                           setBusy(false);
                         }
@@ -397,6 +480,32 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
           </div>
         )}
       </div>
+
+      <ConfirmActionModal
+        isOpen={Boolean(deleteTargetConfirm)}
+        onClose={() => {
+          if (!deletingTarget) setDeleteTargetConfirm(null);
+        }}
+        onConfirm={async () => {
+          if (!deleteTargetConfirm || deletingTarget) return;
+          setDeletingTarget(true);
+          try {
+            await deleteBackupStorageTarget(deleteTargetConfirm.id);
+            setNotice(`Removed backup storage target "${deleteTargetConfirm.name}".`);
+            await load();
+          } catch (err: unknown) {
+            setNotice(`Error: ${err instanceof Error ? err.message : 'Unable to delete backup target.'}`);
+          } finally {
+            setDeletingTarget(false);
+            setDeleteTargetConfirm(null);
+          }
+        }}
+        title="Delete Backup Storage Target"
+        description={`Remove backup storage target "${deleteTargetConfirm?.name || ''}" from Vitrine RMM? Existing snapshots in the remote repository are preserved, but endpoints can no longer back up to this target.`}
+        confirmLabel="Delete Target"
+        variant="danger"
+        loading={deletingTarget}
+      />
     </div>
   );
 };

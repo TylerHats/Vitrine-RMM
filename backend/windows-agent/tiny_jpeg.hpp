@@ -275,6 +275,25 @@ inline void writeDht(std::vector<uint8_t>& out, uint8_t info, const uint8_t* bit
   for (int i = 0; i < numVals; ++i) out.push_back(vals[i]);
 }
 
+struct StaticHuffTables {
+  HuffCode dcY[256]{};
+  HuffCode acY[256]{};
+  HuffCode dcUV[256]{};
+  HuffCode acUV[256]{};
+
+  StaticHuffTables() {
+    buildHuffTable(kDcLumBits, kDcLumVals, 12, dcY);
+    buildHuffTable(kAcLumBits, kAcLumVals, 162, acY);
+    buildHuffTable(kDcChrBits, kDcChrVals, 12, dcUV);
+    buildHuffTable(kAcChrBits, kAcChrVals, 162, acUV);
+  }
+};
+
+inline const StaticHuffTables& getStaticHuffTables() {
+  static const StaticHuffTables kTables;
+  return kTables;
+}
+
 inline bool encodePixelBufferToJpeg(
     const uint8_t* pixels,
     int width,
@@ -285,9 +304,20 @@ inline bool encodePixelBufferToJpeg(
     bool flipVertical,
     int quality,
     std::vector<uint8_t>& out) {
-  if (!pixels || width <= 0 || height <= 0 || bytesPerPixel < 3) return false;
+  if (!pixels || width <= 0 || height <= 0 || width > 65535 || height > 65535 ||
+      bytesPerPixel < 3 || bytesPerPixel > 8 || strideBytes <= 0) {
+    return false;
+  }
+  const uint64_t minStride = static_cast<uint64_t>(width) * static_cast<uint64_t>(bytesPerPixel);
+  if (static_cast<uint64_t>(strideBytes) < minStride) {
+    return false;
+  }
+  const uint64_t maxSpan = static_cast<uint64_t>(height - 1) * static_cast<uint64_t>(strideBytes) + minStride;
+  if (maxSpan > 512ULL * 1024ULL * 1024ULL) {
+    return false;
+  }
   out.clear();
-  out.reserve(static_cast<size_t>(width * height / 6 + 1024));
+  out.reserve(static_cast<size_t>((static_cast<uint64_t>(width) * static_cast<uint64_t>(height)) / 6ULL + 1024ULL));
 
   int q = quality < 1 ? 1 : (quality > 100 ? 100 : quality);
   int scale = (q < 50) ? (5000 / q) : (200 - q * 2);
@@ -354,11 +384,7 @@ inline bool encodePixelBufferToJpeg(
   const uint8_t sos[] = { 0,12,3,1,0x00,2,0x11,3,0x11,0,63,0 };
   out.insert(out.end(), sos, sos + sizeof(sos));
 
-  HuffCode dcY[256], acY[256], dcUV[256], acUV[256];
-  buildHuffTable(kDcLumBits, kDcLumVals, 12, dcY);
-  buildHuffTable(kAcLumBits, kAcLumVals, 162, acY);
-  buildHuffTable(kDcChrBits, kDcChrVals, 12, dcUV);
-  buildHuffTable(kAcChrBits, kAcChrVals, 162, acUV);
+  const StaticHuffTables& huff = getStaticHuffTables();
 
   BitWriter bw(out);
   int prevY = 0, prevCb = 0, prevCr = 0;
@@ -370,11 +396,11 @@ inline bool encodePixelBufferToJpeg(
         int py = by + row;
         if (py >= height) py = height - 1;
         int srcY = flipVertical ? (height - 1 - py) : py;
-        const uint8_t* line = pixels + srcY * strideBytes;
+        const uint8_t* line = pixels + static_cast<size_t>(srcY) * static_cast<size_t>(strideBytes);
         for (int col = 0; col < 8; ++col) {
           int px = bx + col;
           if (px >= width) px = width - 1;
-          const uint8_t* pix = line + px * bytesPerPixel;
+          const uint8_t* pix = line + static_cast<size_t>(px) * static_cast<size_t>(bytesPerPixel);
           uint8_t r = isBgr ? pix[2] : pix[0];
           uint8_t g = pix[1];
           uint8_t b = isBgr ? pix[0] : pix[2];
@@ -384,9 +410,9 @@ inline bool encodePixelBufferToJpeg(
           crBlk[idx] = (0.5f * r - 0.41869f * g - 0.08131f * b);
         }
       }
-      prevY = encodeDU(bw, yBlk, fdtblY, prevY, dcY, acY);
-      prevCb = encodeDU(bw, cbBlk, fdtblUV, prevCb, dcUV, acUV);
-      prevCr = encodeDU(bw, crBlk, fdtblUV, prevCr, dcUV, acUV);
+      prevY = encodeDU(bw, yBlk, fdtblY, prevY, huff.dcY, huff.acY);
+      prevCb = encodeDU(bw, cbBlk, fdtblUV, prevCb, huff.dcUV, huff.acUV);
+      prevCr = encodeDU(bw, crBlk, fdtblUV, prevCr, huff.dcUV, huff.acUV);
     }
   }
 

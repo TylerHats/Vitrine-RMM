@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Server, Play, Square, RotateCcw, Camera, Plus, Trash2, X, RefreshCw } from 'lucide-react';
 import {
   fetchVirtualization,
@@ -11,6 +11,7 @@ import {
 } from '../services/api.js';
 import { AuthUser, RelayDeviceCandidate } from '../types/index.js';
 import { canMutateFleet } from '../utils/permissions.js';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 
 interface GuestVm {
   vmid: number | string;
@@ -62,8 +63,21 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
   const [newRelayDeviceId, setNewRelayDeviceId] = useState('');
   const [relayCandidates, setRelayCandidates] = useState<RelayDeviceCandidate[]>([]);
 
+  const actionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const [pendingDeleteHost, setPendingDeleteHost] = useState<{ id: string; name: string } | null>(null);
+  const [deletingHost, setDeletingHost] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (actionTimerRef.current !== null) clearTimeout(actionTimerRef.current);
+    };
+  }, []);
+
   const loadHosts = useCallback(() => {
-    fetchVirtualization().then((res) => setHosts(res as unknown as HypervisorHost[]));
+    fetchVirtualization().then((res) => setHosts(res as unknown as HypervisorHost[])).catch(() => {});
     fetchRelays().then((r) => setRelayCandidates(r.candidates || [])).catch(() => {});
   }, []);
 
@@ -74,15 +88,19 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
   const handleVmPower = async (hostId: string, vmid: number | string, action: 'start' | 'stop' | 'reboot' | 'snapshot') => {
     try {
       const res = await manageVmPower(hostId, vmid, action);
-      if (res.success) {
+      if (res.success !== false) {
         setActionMsg(`Dispatched ${action.toUpperCase()} command to VM #${vmid} on ${hostId}.`);
         loadHosts();
-        setTimeout(() => setActionMsg(null), 4000);
+        if (actionTimerRef.current !== null) clearTimeout(actionTimerRef.current);
+        actionTimerRef.current = setTimeout(() => {
+          if (mountedRef.current) setActionMsg(null);
+        }, 4000);
       } else {
-        setActionMsg(`Hypervisor error: ${(res as any).error || 'Command rejected'}`);
+        const errMsg = 'error' in res && typeof res.error === 'string' ? res.error : 'Command rejected';
+        setActionMsg(`Hypervisor error: ${errMsg}`);
       }
-    } catch (err: any) {
-      setActionMsg(`Hypervisor error: ${err?.message || 'Command failed'}`);
+    } catch (err: unknown) {
+      setActionMsg(`Hypervisor error: ${err instanceof Error ? err.message : 'Command failed'}`);
     }
   };
 
@@ -105,35 +123,44 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
   const handleAddHost = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newHostName.trim()) return;
-    await addVirtualizationHost({
-      name: newHostName.trim(),
-      hostType: newHostType,
-      ipAddress: newIpAddress.trim() || undefined,
-      apiPort: newApiPort,
-      apiUsername: newApiUsername.trim() || undefined,
-      apiToken: newApiToken.trim() || undefined,
-      relayDeviceId: newRelayDeviceId || null
-    });
-    loadHosts();
-    setShowAddHost(false);
-    setNewHostName('');
-    setNewIpAddress('');
-    setNewApiToken('');
-    setNewRelayDeviceId('');
+    try {
+      await addVirtualizationHost({
+        name: newHostName.trim(),
+        hostType: newHostType,
+        ipAddress: newIpAddress.trim() || undefined,
+        apiPort: newApiPort,
+        apiUsername: newApiUsername.trim() || undefined,
+        apiToken: newApiToken.trim() || undefined,
+        relayDeviceId: newRelayDeviceId || null
+      });
+      loadHosts();
+      setShowAddHost(false);
+      setNewHostName('');
+      setNewIpAddress('');
+      setNewApiToken('');
+      setNewRelayDeviceId('');
+    } catch (err: unknown) {
+      setActionMsg(`Hypervisor error: ${err instanceof Error ? err.message : 'Unable to add host'}`);
+    }
   };
 
-  const handleDeleteHost = async (id: string, name: string) => {
-    if (!confirm(`Remove hypervisor host "${name}" from Vitrine monitoring?`)) return;
+  const executeDeleteHost = async () => {
+    if (!pendingDeleteHost) return;
+    const { id, name } = pendingDeleteHost;
+    setDeletingHost(true);
     try {
-      const res: any = await deleteVirtualizationHost(id);
+      const res = (await deleteVirtualizationHost(id)) as { success?: boolean; error?: string };
       if (res?.success === false) {
         setActionMsg(`Hypervisor error: ${res.error || 'Unable to remove host'}`);
         return;
       }
       setActionMsg(`Removed hypervisor host "${name}".`);
       loadHosts();
-    } catch (err: any) {
-      setActionMsg(`Hypervisor error: ${err?.message || 'Unable to remove host'}`);
+    } catch (err: unknown) {
+      setActionMsg(`Hypervisor error: ${err instanceof Error ? err.message : 'Unable to remove host'}`);
+    } finally {
+      setDeletingHost(false);
+      setPendingDeleteHost(null);
     }
   };
 
@@ -164,7 +191,7 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
               padding: '0.75rem 1.25rem',
               background: isVirtErr ? 'rgba(239, 68, 68, 0.12)' : 'rgba(16, 185, 129, 0.12)',
               borderColor: isVirtErr ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)',
-              color: isVirtErr ? '#fca5a5' : '#34d399',
+              color: isVirtErr ? 'var(--accent-danger)' : 'var(--accent-success)',
               fontSize: '0.85rem'
             }}
           >
@@ -239,9 +266,9 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
                     <button
                       className="btn-glass btn-icon"
                       title="Remove Hypervisor Host"
-                      onClick={() => handleDeleteHost(h.id, h.name)}
+                      onClick={() => setPendingDeleteHost({ id: h.id, name: h.name })}
                     >
-                      <Trash2 size={14} color="#ef4444" />
+                      <Trash2 size={14} color="var(--accent-danger)" />
                     </button>
                   </>
                 )}
@@ -259,7 +286,7 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
               </div>
               <div className="glass-card" style={{ padding: '0.85rem' }}>
                 <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>STORAGE POOL FREE</div>
-                <div style={{ fontSize: '1.3rem', fontWeight: 700, color: '#34d399' }}>{h.storageFreeTb} TB / {h.storageTotalTb} TB</div>
+                <div style={{ fontSize: '1.3rem', fontWeight: 700, color: 'var(--accent-success)' }}>{h.storageFreeTb} TB / {h.storageTotalTb} TB</div>
               </div>
             </div>
 
@@ -296,18 +323,18 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
                             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.35rem' }}>
                               {vm.status !== 'Running' ? (
                                 <button className="btn-glass btn-icon" title="Start VM" onClick={() => handleVmPower(h.id, vm.vmid, 'start')}>
-                                  <Play size={13} color="#10b981" />
+                                  <Play size={13} color="var(--accent-success)" />
                                 </button>
                               ) : (
                                 <button className="btn-glass btn-icon" title="Stop VM" onClick={() => handleVmPower(h.id, vm.vmid, 'stop')}>
-                                  <Square size={13} color="#ef4444" />
+                                  <Square size={13} color="var(--accent-danger)" />
                                 </button>
                               )}
                               <button className="btn-glass btn-icon" title="Reboot VM" onClick={() => handleVmPower(h.id, vm.vmid, 'reboot')}>
-                                <RotateCcw size={13} color="#fbbf24" />
+                                <RotateCcw size={13} color="var(--accent-warning)" />
                               </button>
                               <button className="btn-glass btn-icon" title="Take Snapshot" onClick={() => handleVmPower(h.id, vm.vmid, 'snapshot')}>
-                                <Camera size={13} color="#38bdf8" />
+                                <Camera size={13} color="var(--primary)" />
                               </button>
                             </div>
                           ) : (
@@ -439,6 +466,18 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
           </div>
         </div>
       )}
+      <ConfirmActionModal
+        isOpen={Boolean(pendingDeleteHost)}
+        onClose={() => {
+          if (!deletingHost) setPendingDeleteHost(null);
+        }}
+        onConfirm={executeDeleteHost}
+        title="Remove Hypervisor Host"
+        description={`Remove hypervisor host "${pendingDeleteHost?.name || ''}" from Vitrine monitoring?`}
+        confirmLabel="Remove Host"
+        variant="danger"
+        loading={deletingHost}
+      />
     </div>
   );
 };

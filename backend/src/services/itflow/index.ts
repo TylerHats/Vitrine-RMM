@@ -95,6 +95,19 @@ export const DEFAULT_ITFLOW_CONFIG_OPTIONS: ItflowConfigOptions = {
   includeHardwareInNotes: true
 };
 
+function extractItflowInsertId(res: any, ...extraKeys: string[]): number {
+  const firstData = Array.isArray(res?.data) ? res.data[0] : res?.data;
+  const candidates: unknown[] = [res?.insert_id, res?.data?.insert_id, firstData?.insert_id];
+  for (const key of extraKeys) {
+    candidates.push(res?.[key], res?.data?.[key], firstData?.[key]);
+  }
+  for (const raw of candidates) {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 0;
+}
+
 export function normalizeItflowApiBase(rawUrl: string): string {
   const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
   if (!trimmed) return '';
@@ -117,7 +130,7 @@ export function getItflowRuntimeConfig(overrideCreds?: {
     .prepare(
       `SELECT itflow_url, itflow_api_key, itflow_enabled, itflow_setup_completed,
               itflow_sync_interval_min, itflow_last_asset_sync_at, itflow_last_asset_sync_summary,
-              itflow_config_json, meshcentral_allow_self_signed, custom_domain
+              itflow_config_json, itflow_allow_self_signed, meshcentral_allow_self_signed, custom_domain
        FROM settings WHERE id = 1`
     )
     .get() || {}) as any;
@@ -415,7 +428,7 @@ export async function discoverItflowClientsAndSuggestMappings(overrideCreds?: {
   const tenants = db
     .prepare(
       `SELECT t.id, t.name, t.contact_email,
-              (SELECT COUNT(*) FROM devices d WHERE d.tenant_id = t.id AND COALESCE(d.status, 'online') != 'archived') as device_count
+              (SELECT COUNT(*) FROM devices d WHERE d.tenant_id = t.id AND COALESCE(d.lifecycle_state, 'active') = 'active') as device_count
        FROM tenants t
        ORDER BY t.name ASC`
     )
@@ -592,7 +605,7 @@ export async function applyItflowMappings(
         overrideCreds
       );
 
-      const newClientId = Number(createClientRes?.insert_id || createClientRes?.data?.insert_id || createClientRes?.client_id || 0);
+      const newClientId = extractItflowInsertId(createClientRes, 'client_id');
       if (!newClientId) {
         throw new Error(`ITFlow did not return an insert_id when creating client '${clientName}'.`);
       }
@@ -639,7 +652,7 @@ export async function applyItflowMappings(
             },
             overrideCreds
           );
-          const createdLocId = Number(locRes?.insert_id || locRes?.location_id || 0);
+          const createdLocId = extractItflowInsertId(locRes, 'location_id');
           if (createdLocId > 0) {
             targetDefaultLocId = createdLocId;
             locationsCreated++;
@@ -678,8 +691,8 @@ export async function applyItflowMappings(
       .all(item.tenantId) as Array<{ device_id: string; itflow_client_id: number; itflow_asset_id: number }>;
 
     const clientChanged = priorLinks.some((l) => l.itflow_client_id !== targetClientId);
-    if (priorLinks.length > 0 && (clientChanged || (item.action === 'disable' && item.onExistingAssets === 'move'))) {
-      const strategy = item.onExistingAssets || 'duplicate';
+    const strategy = item.onExistingAssets || 'duplicate';
+    if (priorLinks.length > 0 && (clientChanged || (item.action === 'disable' && strategy !== 'keep'))) {
       if (strategy === 'move') {
         for (const lnk of priorLinks) {
           try {
@@ -689,12 +702,16 @@ export async function applyItflowMappings(
               { asset_id: lnk.itflow_asset_id, client_id: lnk.itflow_client_id },
               overrideCreds
             );
+            db.prepare('DELETE FROM itflow_asset_links WHERE device_id = ?').run(lnk.device_id);
             assetsMovedDeletedOld++;
           } catch (err: any) {
+            // Preserve local link record when remote asset deletion fails
             warnings.push(`Failed removing old ITFlow asset #${lnk.itflow_asset_id} during move: ${err?.message}`);
           }
-          db.prepare('DELETE FROM itflow_asset_links WHERE device_id = ?').run(lnk.device_id);
         }
+      } else if (strategy === 'keep') {
+        // Keep existing ITFlow assets and preserve local links untouched
+        assetsDuplicatedKeptOld += priorLinks.length;
       } else {
         assetsDuplicatedKeptOld += priorLinks.length;
         db.prepare('DELETE FROM itflow_asset_links WHERE device_id IN (SELECT id FROM devices WHERE tenant_id = ?)').run(
@@ -734,7 +751,7 @@ export async function applyItflowMappings(
               },
               overrideCreds
             );
-            const newLocId = Number(locRes?.insert_id || locRes?.location_id || 0);
+            const newLocId = extractItflowInsertId(locRes, 'location_id');
             if (newLocId > 0) {
               locId = newLocId;
               locName = sm.createLocationName.trim();
@@ -867,7 +884,13 @@ export function buildItflowAssetPayload(device: any, cfg: ReturnType<typeof getI
     asset_mac: String(device.mac_address || ''),
     asset_uri: deepLink,
     asset_location_id: locationId || 0,
-    asset_status: device.status === 'decommissioned' || device.status === 'archived' ? 'Retired' : 'Deployed',
+    asset_status:
+      device.lifecycle_state === 'archived' ||
+      device.lifecycle_state === 'pending_offboard' ||
+      device.status === 'decommissioned' ||
+      device.status === 'archived'
+        ? 'Retired'
+        : 'Deployed',
     asset_description: descParts.join(' | ').slice(0, 500),
     asset_warranty_expire: cfMap.get('warranty_expire') || cfMap.get('warranty_expiration') || '',
     asset_purchase_date: cfMap.get('purchase_date') || '',
@@ -898,6 +921,9 @@ export async function syncDeviceAssetToItflow(
     .get(deviceId) as any;
   if (!device) {
     return { ok: false, action: 'failed', error: 'Device not found' };
+  }
+  if (!options?.force && device.lifecycle_state && device.lifecycle_state !== 'active') {
+    return { ok: true, action: 'skipped', error: 'Device is archived or pending offboard.' };
   }
 
   const mapping = db
@@ -952,7 +978,7 @@ export async function syncDeviceAssetToItflow(
       ...(cfg.options.includeHardwareInNotes ? { asset_notes: _vitrineNotesBlock } : {})
     };
     const createRes = await itflowApiCall<any>('POST', 'assets/create.php', createPayload);
-    const newAssetId = Number(createRes?.insert_id || createRes?.data?.insert_id || createRes?.asset_id || 0);
+    const newAssetId = extractItflowInsertId(createRes, 'asset_id');
     if (!newAssetId) {
       throw new Error('ITFlow assets/create.php did not return insert_id');
     }
@@ -998,7 +1024,7 @@ export async function syncAllItflowAssets(options?: { force?: boolean; tenantId?
        FROM devices d
        JOIN itflow_tenant_mappings m ON m.tenant_id = d.tenant_id
        WHERE m.sync_enabled = 1 AND m.itflow_client_id IS NOT NULL
-         AND COALESCE(d.status, 'online') != 'archived'
+         AND COALESCE(d.lifecycle_state, 'active') = 'active'
          ${options?.tenantId ? 'AND d.tenant_id = ?' : ''}`
     )
     .all(...(options?.tenantId ? [options.tenantId] : [])) as Array<{ id: string; hostname: string }>;
@@ -1009,16 +1035,22 @@ export async function syncAllItflowAssets(options?: { force?: boolean; tenantId?
   let failed = 0;
   const errors: Array<{ deviceId: string; hostname: string; error: string }> = [];
 
-  for (const dev of devices) {
-    const r = await syncDeviceAssetToItflow(dev.id, { force: options?.force });
-    if (r.action === 'created') created++;
-    else if (r.action === 'updated') updated++;
-    else if (r.action === 'skipped') skipped++;
-    else {
-      failed++;
-      if (r.error) errors.push({ deviceId: dev.id, hostname: dev.hostname, error: r.error });
+  const concurrency = 5;
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, devices.length) }, async () => {
+    while (cursor < devices.length) {
+      const dev = devices[cursor++];
+      const r = await syncDeviceAssetToItflow(dev.id, { force: options?.force });
+      if (r.action === 'created') created++;
+      else if (r.action === 'updated') updated++;
+      else if (r.action === 'skipped') skipped++;
+      else {
+        failed++;
+        if (r.error) errors.push({ deviceId: dev.id, hostname: dev.hostname, error: r.error });
+      }
     }
-  }
+  });
+  await Promise.all(workers);
 
   const summary = `Checked ${devices.length} endpoint(s): ${created} created, ${updated} updated, ${skipped} unchanged, ${failed} failed`;
   db.prepare(
@@ -1061,9 +1093,9 @@ export function resolveItflowClientIdForTicket(params: {
 }
 
 function mapPriorityToItflow(p?: string): string {
-  const s = String(p || 'Medium').toLowerCase();
-  if (s === 'high' || s === 'critical' || s === 'urgent') return 'High';
-  if (s === 'low' || s === 'info') return 'Low';
+  const s = String(p || 'Medium').toLowerCase().trim();
+  if (s === 'high' || s === 'critical' || s === 'urgent' || s === 'emergency' || s === 'fatal') return 'High';
+  if (s === 'low' || s === 'info' || s === 'informational' || s === 'notice') return 'Low';
   return 'Medium';
 }
 
@@ -1083,10 +1115,15 @@ export async function createItflowTicket(params: {
   subject: string;
   details: string;
   priority?: string;
+  severity?: string;
+  source?: 'condition' | 'manual' | 'watchdog';
 }): Promise<{ ok: boolean; externalTicketId?: string; externalClientId?: number; externalAssetId?: number; error?: string }> {
   const cfg = getItflowRuntimeConfig();
   if (!cfg.enabled || !cfg.apiBase || !cfg.apiKey) {
     return { ok: false, error: 'ITFlow not enabled' };
+  }
+  if (params.source === 'condition' && !cfg.options.syncTicketsOnConditions) {
+    return { ok: false, error: 'ITFlow condition ticket sync is disabled by configuration' };
   }
 
   const clientId = resolveItflowClientIdForTicket({
@@ -1114,11 +1151,12 @@ export async function createItflowTicket(params: {
     const res = await itflowApiCall<any>('POST', 'tickets/create.php', {
       ticket_subject: params.subject,
       ticket_details: params.details,
-      ticket_priority: mapPriorityToItflow(params.priority),
+      ticket_priority: mapPriorityToItflow(params.priority ?? params.severity),
       ticket_client_id: clientId,
       ...(assetId ? { ticket_asset_id: assetId } : {})
     });
-    const externalTicketId = String(res?.insert_id || res?.data?.insert_id || res?.ticket_id || '').trim();
+    const externalTicketIdNum = extractItflowInsertId(res, 'ticket_id');
+    const externalTicketId = externalTicketIdNum > 0 ? String(externalTicketIdNum) : '';
     if (!externalTicketId) {
       throw new Error('ITFlow tickets/create.php did not return ticket insert_id');
     }
@@ -1151,6 +1189,11 @@ export async function updateItflowTicket(
     return { ok: false, error: 'Ticket is not linked to ITFlow' };
   }
 
+  const isResolvedOrClosed = /^(resolved|closed|completed)$/i.test(String(patch.status || '').trim());
+  if (isResolvedOrClosed && !cfg.options.autoResolveClosedTickets) {
+    return { ok: true };
+  }
+
   try {
     await itflowApiCall('POST', 'tickets/update.php', {
       ticket_id: Number(ticket.external_ticket_id),
@@ -1180,9 +1223,17 @@ export async function addItflowTicketNote(params: {
   noteType?: 'Internal' | 'Public';
   timeWorkedSec?: number;
   status?: string;
+  source?: 'condition' | 'manual' | 'watchdog';
 }): Promise<{ ok: boolean; noteId: string; syncedExternal: boolean; externalReplyId?: string; error?: string }> {
+  const cfg = getItflowRuntimeConfig();
   const noteId = `note-${crypto.randomUUID().slice(0, 8)}`;
-  const noteType: 'Internal' | 'Public' = params.noteType === 'Public' ? 'Public' : 'Internal';
+  const configuredDefaultNoteType: 'Internal' | 'Public' =
+    cfg.options.defaultNoteType === 'Public' ? 'Public' : 'Internal';
+  const noteType: 'Internal' | 'Public' = params.noteType
+    ? params.noteType === 'Public'
+      ? 'Public'
+      : 'Internal'
+    : configuredDefaultNoteType;
   const workedSec = Math.max(0, Math.round(Number(params.timeWorkedSec || 0)));
 
   db.prepare(
@@ -1190,21 +1241,27 @@ export async function addItflowTicketNote(params: {
      VALUES (?, ?, ?, ?, ?, ?, 0)`
   ).run(noteId, params.localTicketId, params.author || 'system', noteType, params.body, workedSec);
 
-  const cfg = getItflowRuntimeConfig();
   const ticket = db.prepare('SELECT * FROM psa_tickets WHERE id = ?').get(params.localTicketId) as any;
   if (!cfg.enabled || !cfg.apiBase || !cfg.apiKey || !ticket || ticket.external_provider !== 'itflow' || !ticket.external_ticket_id) {
     return { ok: true, noteId, syncedExternal: false };
   }
+  if (params.source === 'condition' && !cfg.options.createNotesOnConditions) {
+    return { ok: true, noteId, syncedExternal: false };
+  }
+
+  const isStatusClosing = /^(resolved|closed|completed)$/i.test(String(params.status || '').trim());
+  const shouldSyncStatus = Boolean(params.status) && (!isStatusClosing || cfg.options.autoResolveClosedTickets);
 
   try {
     const replyRes = await itflowApiCall<any>('POST', 'ticket_replies/create.php', {
       ticket_id: Number(ticket.external_ticket_id),
       ticket_reply: params.body,
       ticket_reply_type: noteType,
-      ticket_reply_time_worked: formatSecondsAsHhMmSs(workedSec),
-      ...(params.status ? { ticket_status: mapStatusToItflowCode(params.status) } : {})
+      ...(cfg.options.syncTimeEntries ? { ticket_reply_time_worked: formatSecondsAsHhMmSs(workedSec) } : {}),
+      ...(shouldSyncStatus ? { ticket_status: mapStatusToItflowCode(params.status) } : {})
     });
-    const extReplyId = replyRes?.insert_id ? String(replyRes.insert_id) : undefined;
+    const extReplyIdNum = extractItflowInsertId(replyRes, 'ticket_reply_id', 'reply_id');
+    const extReplyId = extReplyIdNum > 0 ? String(extReplyIdNum) : undefined;
     db.prepare('UPDATE psa_ticket_notes SET synced_external = 1, external_reply_id = ? WHERE id = ?').run(extReplyId || null, noteId);
     db.prepare('UPDATE psa_tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(params.localTicketId);
     return { ok: true, noteId, syncedExternal: true, externalReplyId: extReplyId };
@@ -1320,7 +1377,11 @@ export async function pullItflowTicketUpdates(options?: { localTicketId?: string
 
       if (remote) {
         const nextStatus = mapItflowStatusToVitrine(remote.ticket_status_name ?? remote.ticket_status ?? tk.status);
-        const nextPriority = mapPriorityToItflow(remote.ticket_priority ?? tk.priority);
+        const mappedRemotePriority = mapPriorityToItflow(remote.ticket_priority ?? tk.priority);
+        const nextPriority =
+          tk.priority && mapPriorityToItflow(tk.priority) === mappedRemotePriority
+            ? tk.priority
+            : mappedRemotePriority;
         const nextSubject = String(remote.ticket_subject || tk.title || '').trim() || tk.title;
 
         if (nextStatus !== tk.status || nextPriority !== tk.priority || nextSubject !== tk.title) {

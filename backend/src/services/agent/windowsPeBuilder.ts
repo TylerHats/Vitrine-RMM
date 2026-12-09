@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import * as ResEdit from 'resedit';
-import { BRANDING_DIR_PATH, db } from '../../db/index.js';
+import { APP_VERSION, BRANDING_DIR_PATH, db } from '../../db/index.js';
 import { imageBufferToMultiSizeIco, sanitizeAndSquareBrandingPng } from './iconProcessor.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -52,7 +52,8 @@ export function resolveBrandingIconBuffer(iconUrl?: string): Buffer | null {
     const candidates: string[] = [];
 
     if (candidateUrl.startsWith('/branding/')) {
-      const rel = candidateUrl.slice('/branding/'.length).replace(/[^a-zA-Z0-9._-]/g, '');
+      const cleanRel = candidateUrl.slice('/branding/'.length).split('?')[0];
+      const rel = cleanRel.replace(/[^a-zA-Z0-9._-]/g, '');
       if (rel) candidates.push(path.join(BRANDING_DIR_PATH, rel));
     }
     candidates.push(
@@ -86,7 +87,8 @@ export function resolveBrandingPngBuffer(iconUrl?: string, targetSize = 128): Bu
     const candidates: string[] = [];
 
     if (candidateUrl.startsWith('/branding/')) {
-      const rel = candidateUrl.slice('/branding/'.length).replace(/[^a-zA-Z0-9._-]/g, '');
+      const cleanRel = candidateUrl.slice('/branding/'.length).split('?')[0];
+      const rel = cleanRel.replace(/[^a-zA-Z0-9._-]/g, '');
       if (rel) candidates.push(path.join(BRANDING_DIR_PATH, rel));
     }
     candidates.push(
@@ -123,9 +125,9 @@ export function buildStampedWindowsPe(
   }
 
   // Stamp branded VS_VERSION_INFO properties
-  const versionStr = options.fileVersion || '3.0.0.0';
+  const versionStr = options.fileVersion || APP_VERSION;
   const verParts = versionStr.split('.').map((n) => Math.max(0, Math.min(65535, Number.parseInt(n, 10) || 0)));
-  const vMajor = verParts[0] ?? 3;
+  const vMajor = verParts[0] ?? 0;
   const vMinor = verParts[1] ?? 0;
   const vMicro = verParts[2] ?? 0;
   const vRev = verParts[3] ?? 0;

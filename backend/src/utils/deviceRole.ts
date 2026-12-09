@@ -172,8 +172,6 @@ export function detectVirtualMachine(signals: DeviceRoleSignals): boolean {
     combinedDmi.includes('virtualmac') ||
     combinedDmi.includes('parallels') ||
     combinedDmi.includes('bochs') ||
-    combinedDmi.includes('seabios') ||
-    combinedDmi.includes('ovmf') ||
     combinedDmi.includes('kubevirt') ||
     combinedDmi.includes('proxmox') ||
     combinedDmi.includes('ovirt') ||
@@ -269,12 +267,36 @@ export function inferDeviceRole(signals: DeviceRoleSignals): string | null {
     return 'Server';
   }
 
-  // Physical macOS models
+  // Physical macOS models (including Apple Silicon Mac13,x / Mac14,x / Mac15,x / Mac16,x)
   if (osType === 'macos' || mfg.includes('apple')) {
     if (mdl.includes('macbook')) return 'Laptop';
     if (mdl.includes('xserve')) return 'Server';
-    if (mdl.includes('imac') || mdl.includes('macmini') || mdl.includes('mac mini') || mdl.includes('macstudio') || mdl.includes('mac studio') || mdl.includes('macpro') || mdl.includes('mac pro')) {
+    if (
+      mdl.includes('imac') ||
+      mdl.includes('macmini') ||
+      mdl.includes('mac mini') ||
+      mdl.includes('macstudio') ||
+      mdl.includes('mac studio') ||
+      mdl.includes('macpro') ||
+      mdl.includes('mac pro')
+    ) {
       return 'Desktop';
+    }
+    if (/^mac(1[3-9]|[2-9]\d),\d+$/i.test(mdl)) {
+      const appleDesktopIds = new Set([
+        'mac13,1', 'mac13,2',
+        'mac14,3', 'mac14,8', 'mac14,12', 'mac14,13', 'mac14,14',
+        'mac15,4', 'mac15,5', 'mac15,14',
+        'mac16,2', 'mac16,3', 'mac16,10', 'mac16,11'
+      ]);
+      const appleLaptopIds = new Set([
+        'mac14,2', 'mac14,5', 'mac14,6', 'mac14,7', 'mac14,9', 'mac14,10', 'mac14,15',
+        'mac15,3', 'mac15,6', 'mac15,7', 'mac15,8', 'mac15,9', 'mac15,10', 'mac15,11', 'mac15,12', 'mac15,13',
+        'mac16,1', 'mac16,5', 'mac16,6', 'mac16,7', 'mac16,8', 'mac16,12', 'mac16,13'
+      ]);
+      if (appleDesktopIds.has(mdl)) return 'Desktop';
+      if (appleLaptopIds.has(mdl) || signals.hasBattery === true) return 'Laptop';
+      if (signals.hasBattery === false) return 'Desktop';
     }
   }
 
@@ -288,25 +310,26 @@ export function inferDeviceRole(signals: DeviceRoleSignals): string | null {
     return 'Desktop';
   }
 
-  // Explicit desktop model guard when chassis is unknown, then battery check
+  // Evaluate mobile battery & laptop model signatures BEFORE desktop model keywords
+  // (e.g. "HP ZBook Fury Mobile Workstation" contains "workstation" but is a Laptop)
+  if (signals.hasBattery === true) {
+    return 'Laptop';
+  }
+
+  const knownLaptopModel =
+    /\b(macbook|thinkpad|latitude|elitebook|probook|zbook|mobile workstation|inspiron 1\d|vostro 1\d|ideapad|yoga|legion|spectre|envy|pavilion|surface laptop|surface book|surface pro|zenbook|vivobook|toughbook|lg gram|razer blade|chromebook)\b/.test(
+      combinedMdl
+    );
+  if (knownLaptopModel) {
+    return 'Laptop';
+  }
+
   const knownDesktopModel =
     /\b(optiplex|thinkcentre|thinkstation|prodesk|elitedesk|precision tower|workstation|mac mini|mac studio|mac pro|imac|nuc)\b/.test(
       combinedMdl
     );
   if (knownDesktopModel) {
     return 'Desktop';
-  }
-
-  if (signals.hasBattery === true) {
-    return 'Laptop';
-  }
-
-  const knownLaptopModel =
-    /\b(macbook|thinkpad|latitude|elitebook|probook|zbook|inspiron 1\d|vostro 1\d|ideapad|yoga|legion|spectre|envy|pavilion|surface laptop|surface book|surface pro|zenbook|vivobook|toughbook|lg gram|razer blade|chromebook)\b/.test(
-      combinedMdl
-    );
-  if (knownLaptopModel) {
-    return 'Laptop';
   }
 
   if (signals.hasBattery === false && (mfg || mdl || prodType === 'workstation')) {

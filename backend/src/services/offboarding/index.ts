@@ -5,6 +5,9 @@ import { rotateLapsPasswordVerifiedAsync } from '../laps/index.js';
 import { meshBridge } from '../meshcentral/index.js';
 import { decryptVaultSecret } from '../vault/index.js';
 import { assertDeviceNotActiveRelay } from '../relays/index.js';
+import { parseUtcSqlTimestampMs } from '../../utils/time.js';
+
+const inFlightOffboardDeviceIds = new Set<string>();
 
 function normalizeEndpointOs(rawOs?: string | null): 'windows' | 'linux' | 'macos' {
   const lower = String(rawOs || 'windows').trim().toLowerCase();
@@ -113,7 +116,8 @@ export function sweepPendingOffboards(): { autoArchivedCount: number } {
       // Default 14 days
     }
 
-    const queuedMs = dev.offboard_queued_at ? new Date(dev.offboard_queued_at).getTime() : nowMs;
+    const parsedQueuedMs = dev.offboard_queued_at ? parseUtcSqlTimestampMs(dev.offboard_queued_at) : nowMs;
+    const queuedMs = Number.isNaN(parsedQueuedMs) ? nowMs : parsedQueuedMs;
     const elapsedDays = (nowMs - queuedMs) / (1000 * 60 * 60 * 24);
     if (elapsedDays >= maxDays) {
       db.prepare(`
@@ -140,8 +144,12 @@ export function initiateDeviceOffboard(
     forceImmediateArchive?: boolean;
     actorUsername?: string;
     _preRotatedFinalLaps?: boolean;
+    _skipInFlightLock?: boolean;
   } = {}
 ): DeviceOffboardResult {
+  if (!options._skipInFlightLock && inFlightOffboardDeviceIds.has(deviceId)) {
+    throw new Error(`Offboarding is already in progress for device ${deviceId}`);
+  }
   const device = db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceId) as any;
   if (!device) {
     throw new Error(`Device ${deviceId} not found`);
@@ -174,10 +182,12 @@ export function initiateDeviceOffboard(
       resolvedLapsAction === 'keep_account_rotate_final' && !options._preRotatedFinalLaps;
 
     if (needsDeferredFinalLaps) {
-      // Keep device active/online until live LAPS rotation finishes, THEN dispatch self-uninstall and archive!
+      inFlightOffboardDeviceIds.add(deviceId);
+      // Keep device active/online until live LAPS rotation finishes & verifies, THEN dispatch self-uninstall and archive!
       db.prepare(`
         UPDATE devices
-        SET offboard_queued_at = CURRENT_TIMESTAMP,
+        SET lifecycle_state = 'pending_offboard',
+            offboard_queued_at = CURRENT_TIMESTAMP,
             offboard_reason = ?,
             offboard_trigger_source = ?,
             offboard_laps_action_taken = ?
@@ -189,28 +199,41 @@ export function initiateDeviceOffboard(
         actorUsername: actor
       });
       void verifiedRotPromise
-        .catch(() => {})
-        .finally(() => {
+        .then((rotRes) => {
+          if (!rotRes?.verifiedOnEndpoint) {
+            db.prepare(`
+              UPDATE devices
+              SET lifecycle_state = 'pending_offboard',
+                  offboard_reason = ?
+              WHERE id = ?
+            `).run(
+              `${reason} [Paused offboard: final LAPS verification failed (${rotRes?.error || 'unverified'})]`,
+              deviceId
+            );
+            return;
+          }
           meshBridge.dispatchAgentOffboard(deviceId, {
             lapsAccountName: policy.lapsAccountName,
             lapsAction: resolvedLapsAction
           });
-          try {
-            db.prepare(`
-              UPDATE devices
-              SET lifecycle_state = 'archived',
-                  status = 'offline',
-                  companion_installed = 0,
-                  offboarded_at = CURRENT_TIMESTAMP,
-                  offboard_reason = ?,
-                  offboard_trigger_source = ?,
-                  offboard_laps_action_taken = ?
-              WHERE id = ?
-            `).run(reason, triggerSource, resolvedLapsAction, deviceId);
-          } catch {}
+          db.prepare(`
+            UPDATE devices
+            SET lifecycle_state = 'archived',
+                status = 'offline',
+                companion_installed = 0,
+                offboarded_at = CURRENT_TIMESTAMP,
+                offboard_reason = ?,
+                offboard_trigger_source = ?,
+                offboard_laps_action_taken = ?
+            WHERE id = ?
+          `).run(reason, triggerSource, resolvedLapsAction, deviceId);
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlightOffboardDeviceIds.delete(deviceId);
         });
       stepsExecuted.push(
-        `Rotated managed local admin (${policy.lapsAccountName}) to a verified final break-glass password and sealed it in the Archive Vault.`
+        `Queued verified final password rotation for managed local admin (${policy.lapsAccountName}); uninstall & archive will commit only upon endpoint verification.`
       );
     } else {
       // Dispatch actual OS cleanup & agent self-uninstall via MeshCentral tunnel / Companion
@@ -241,11 +264,14 @@ export function initiateDeviceOffboard(
         `Retained managed local admin account '${policy.lapsAccountName}' on ${device.hostname} per ${triggerSource} policy.`
       );
     }
-    stepsExecuted.push(
-      `Dispatched clean uninstall of Vitrine Companion Service, System Tray HUD, and MeshCentral Agent on ${device.hostname}.`
-    );
-
-    if (!needsDeferredFinalLaps) {
+    if (needsDeferredFinalLaps) {
+      stepsExecuted.push(
+        `Pending verified final password rotation for managed local admin (${policy.lapsAccountName}); uninstall & archive will commit only upon endpoint verification.`
+      );
+    } else {
+      stepsExecuted.push(
+        `Dispatched clean uninstall of Vitrine Companion Service, System Tray HUD, and MeshCentral Agent on ${device.hostname}.`
+      );
       db.prepare(`
         UPDATE devices
         SET lifecycle_state = 'archived',
@@ -261,12 +287,15 @@ export function initiateDeviceOffboard(
 
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, ?, ?, 'Device Offboarded to Archive', ?)
+      VALUES (?, ?, ?, ?, ?)
     `).run(
       `aud-off-${crypto.randomUUID()}`,
       actor,
       deviceId,
-      `Cleanly offboarded online endpoint ${device.hostname}. Local Admin (${policy.lapsAccountName}) action: ${resolvedLapsAction}. BitLocker & LAPS keys preserved in Archive Vault.`
+      needsDeferredFinalLaps ? 'Device Offboard Queued (Pending Final LAPS)' : 'Device Offboarded to Archive',
+      needsDeferredFinalLaps
+        ? `Queued offboarding for online endpoint ${device.hostname} in pending_offboard while verified final LAPS rotation (${policy.lapsAccountName}) executes before uninstall.`
+        : `Cleanly offboarded online endpoint ${device.hostname}. Local Admin (${policy.lapsAccountName}) action: ${resolvedLapsAction}. BitLocker & LAPS keys preserved in Archive Vault.`
     );
 
     return {
@@ -274,7 +303,7 @@ export function initiateDeviceOffboard(
       deviceId,
       hostname: device.hostname,
       previousState: device.lifecycle_state || 'active',
-      newLifecycleState: 'archived',
+      newLifecycleState: needsDeferredFinalLaps ? 'pending_offboard' : 'archived',
       wasOnline: true,
       triggerSource,
       lapsAccountName: policy.lapsAccountName,
@@ -286,7 +315,9 @@ export function initiateDeviceOffboard(
         hardwareHistoryPreserved: true
       },
       stepsExecuted,
-      message: `${device.hostname} was online: policies reverted, local admin rule (${resolvedLapsAction}) executed, agent uninstalled cleanly, and record moved to Archive Vault with BitLocker & LAPS keys preserved.`
+      message: needsDeferredFinalLaps
+        ? `${device.hostname} is online: transitioned to pending_offboard while verified final LAPS rotation runs before agent uninstall and Archive Vault transition.`
+        : `${device.hostname} was online: policies reverted, local admin rule (${resolvedLapsAction}) executed, agent uninstalled cleanly, and record moved to Archive Vault with BitLocker & LAPS keys preserved.`
     };
   }
 
@@ -404,41 +435,91 @@ export async function initiateDeviceOffboardAsync(
     actorUsername?: string;
   } = {}
 ): Promise<DeviceOffboardResult> {
-  const device = db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceId) as any;
-  if (!device) {
-    throw new Error(`Device ${deviceId} not found`);
+  if (inFlightOffboardDeviceIds.has(deviceId)) {
+    throw new Error(`Offboarding is already in progress for device ${deviceId}`);
   }
-  const triggerSource = options.triggerSource || 'explicit_device';
-  if (triggerSource === 'explicit_device') {
-    assertDeviceNotActiveRelay(deviceId);
-  }
-  const actor = options.actorUsername || 'admin';
-  const policy = resolveEffectiveDevicePolicy(deviceId);
-  let resolvedLapsAction: LapsOffboardAction = policy.lapsOffboardExplicitDeviceAction || 'remove_account';
-  if (triggerSource === 'client_archived') {
-    resolvedLapsAction = policy.lapsOffboardClientArchivedAction || 'keep_account_rotate_final';
-  } else if (triggerSource === 'client_deleted') {
-    resolvedLapsAction = policy.lapsOffboardClientDeletedAction || 'remove_account';
-  }
-  if (options.overrideLapsAction) {
-    resolvedLapsAction = options.overrideLapsAction;
-  }
+  inFlightOffboardDeviceIds.add(deviceId);
+  try {
+    const device = db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceId) as any;
+    if (!device) {
+      throw new Error(`Device ${deviceId} not found`);
+    }
+    const triggerSource = options.triggerSource || 'explicit_device';
+    if (triggerSource === 'explicit_device') {
+      assertDeviceNotActiveRelay(deviceId);
+    }
+    const actor = options.actorUsername || 'admin';
+    const policy = resolveEffectiveDevicePolicy(deviceId);
+    let resolvedLapsAction: LapsOffboardAction = policy.lapsOffboardExplicitDeviceAction || 'remove_account';
+    if (triggerSource === 'client_archived') {
+      resolvedLapsAction = policy.lapsOffboardClientArchivedAction || 'keep_account_rotate_final';
+    } else if (triggerSource === 'client_deleted') {
+      resolvedLapsAction = policy.lapsOffboardClientDeletedAction || 'remove_account';
+    }
+    if (options.overrideLapsAction) {
+      resolvedLapsAction = options.overrideLapsAction;
+    }
 
-  if (device.status === 'online' && resolvedLapsAction === 'keep_account_rotate_final') {
-    try {
-      await rotateLapsPasswordVerifiedAsync(deviceId, {
-        forceFinalArchiveSnapshot: true,
-        actorUsername: actor
+    if (device.status === 'online' && resolvedLapsAction === 'keep_account_rotate_final') {
+      let verifiedOk = false;
+      let verifyErr = 'Final LAPS rotation was not verified by the endpoint.';
+      try {
+        const rotRes = await rotateLapsPasswordVerifiedAsync(deviceId, {
+          forceFinalArchiveSnapshot: true,
+          actorUsername: actor
+        });
+        verifiedOk = Boolean(rotRes?.verifiedOnEndpoint);
+        if (!verifiedOk && rotRes?.error) {
+          verifyErr = rotRes.error;
+        }
+      } catch (err: any) {
+        verifyErr = err?.message || verifyErr;
+      }
+      if (!verifiedOk) {
+        const reason = options.reason || 'Standard administrative offboarding';
+        db.prepare(`
+          UPDATE devices
+          SET lifecycle_state = 'pending_offboard',
+              offboard_queued_at = CURRENT_TIMESTAMP,
+              offboard_reason = ?,
+              offboard_trigger_source = ?,
+              offboard_laps_action_taken = ?
+          WHERE id = ?
+        `).run(`${reason} [Paused offboard: ${verifyErr}]`, triggerSource, resolvedLapsAction, deviceId);
+        return {
+          success: false,
+          deviceId,
+          hostname: device.hostname,
+          previousState: device.lifecycle_state || 'active',
+          newLifecycleState: 'pending_offboard',
+          wasOnline: true,
+          triggerSource,
+          lapsAccountName: policy.lapsAccountName,
+          lapsActionTaken: resolvedLapsAction,
+          autoArchiveAfterDays: policy.offboardOfflineAutoArchiveDays || 14,
+          preservedData: {
+            bitlockerKeyPreserved: Boolean(device.bitlocker_key),
+            lapsHistoryPreserved: true,
+            hardwareHistoryPreserved: true
+          },
+          stepsExecuted: [
+            `Blocked uninstall & archival on ${device.hostname} because final LAPS rotation failed endpoint verification (${verifyErr}).`
+          ],
+          message: `Offboarding paused in Pending Offboard for ${device.hostname}: final LAPS rotation did not verify on the endpoint (${verifyErr}).`
+        };
+      }
+      // Final LAPS password was verified & committed; dispatch offboard preserving resolvedLapsAction
+      return initiateDeviceOffboard(deviceId, {
+        ...options,
+        _preRotatedFinalLaps: true,
+        _skipInFlightLock: true
       });
-    } catch {}
-    // Final LAPS password was already verified & committed; dispatch offboard preserving resolvedLapsAction
-    return initiateDeviceOffboard(deviceId, {
-      ...options,
-      _preRotatedFinalLaps: true
-    });
-  }
+    }
 
-  return initiateDeviceOffboard(deviceId, options);
+    return initiateDeviceOffboard(deviceId, { ...options, _skipInFlightLock: true });
+  } finally {
+    inFlightOffboardDeviceIds.delete(deviceId);
+  }
 }
 
 export function offboardClientTenant(
@@ -450,6 +531,7 @@ export function offboardClientTenant(
     forceArchiveOfflineDevices?: boolean;
     actorUsername?: string;
     _preRotatedDeviceIds?: Set<string>;
+    _deferFinalDeleteToCaller?: Promise<unknown>[];
   }
 ): {
   success: boolean;
@@ -503,10 +585,11 @@ export function offboardClientTenant(
             forceFinalArchiveSnapshot: true,
             actorUsername: actor
           })
-            .catch(() => {})
-            .finally(() => {
+            .then((rotRes) => {
+              if (!rotRes?.verifiedOnEndpoint) return;
               meshBridge.dispatchRawNodeOffboard(rawNodeTarget, lapsAccount, devLapsAction, devOsType, dev.id);
-            });
+            })
+            .catch(() => {});
           pendingFinalRotations.push(rotTask);
         } else {
           meshBridge.dispatchAgentOffboard(dev.id, {
@@ -543,7 +626,9 @@ export function offboardClientTenant(
       }
     }
 
-    if (pendingFinalRotations.length > 0) {
+    if (options._deferFinalDeleteToCaller) {
+      options._deferFinalDeleteToCaller.push(...pendingFinalRotations);
+    } else if (pendingFinalRotations.length > 0) {
       void Promise.allSettled(pendingFinalRotations).finally(() => {
         try {
           db.prepare('DELETE FROM tenants WHERE id = ?').run(tenantId);
@@ -645,19 +730,30 @@ export async function offboardClientTenantAsync(
         : pol?.lapsOffboardClientArchivedAction || 'keep_account_rotate_final');
     if (resolvedAction === 'keep_account_rotate_final') {
       try {
-        await rotateLapsPasswordVerifiedAsync(dev.id, {
+        const rotRes = await rotateLapsPasswordVerifiedAsync(dev.id, {
           forceFinalArchiveSnapshot: true,
           actorUsername: actor
         });
-        preRotatedIds.add(dev.id);
+        if (rotRes?.verifiedOnEndpoint) {
+          preRotatedIds.add(dev.id);
+        }
       } catch {}
     }
   }
-  return offboardClientTenant(tenantId, {
+  const deferredTasks: Promise<unknown>[] = [];
+  const result = offboardClientTenant(tenantId, {
     ...options,
     overrideLapsAction: options.overrideLapsAction,
-    _preRotatedDeviceIds: preRotatedIds
+    _preRotatedDeviceIds: preRotatedIds,
+    _deferFinalDeleteToCaller: deferredTasks
   });
+  if (options.mode === 'delete_client_permanently') {
+    if (deferredTasks.length > 0) {
+      await Promise.allSettled(deferredTasks);
+    }
+    db.prepare('DELETE FROM tenants WHERE id = ?').run(tenantId);
+  }
+  return result;
 }
 
 export function reactivateArchivedClient(tenantId: string): { success: boolean; message: string } {
@@ -755,28 +851,35 @@ export function handleAgentCheckInOrWake(
     const lapsAction: LapsOffboardAction = devTombstone.laps_action || 'remove_account';
     const lapsAccountName = devTombstone.laps_account_name || 'LocalAdmin';
     const tombstoneOs = normalizeEndpointOs(devTombstone.os_type);
-    meshBridge.dispatchRawNodeOffboard(
-      devTombstone.mesh_node_id || devTombstone.device_id,
-      lapsAccountName,
-      lapsAction,
-      tombstoneOs,
-      devTombstone.device_id
-    );
+    const quietAtMs = devTombstone.quiet_offboarded_at
+      ? parseUtcSqlTimestampMs(String(devTombstone.quiet_offboarded_at))
+      : Number.NaN;
+    const recentlyDispatched = !Number.isNaN(quietAtMs) && Date.now() - quietAtMs < 30_000;
 
-    db.prepare(`
-      UPDATE deleted_tenant_device_tombstones
-      SET quiet_offboarded_at = CURRENT_TIMESTAMP
-      WHERE device_id = ?
-    `).run(devTombstone.device_id);
+    if (!recentlyDispatched) {
+      meshBridge.dispatchRawNodeOffboard(
+        devTombstone.mesh_node_id || devTombstone.device_id,
+        lapsAccountName,
+        lapsAction,
+        tombstoneOs,
+        devTombstone.device_id
+      );
 
-    db.prepare(`
-      INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, 'system', ?, 'Quiet Offboard Dispatched (Deleted Client Record)', ?)
-    `).run(
-      `aud-qoff-tomb-${crypto.randomUUID()}`,
-      devTombstone.device_id,
-      `Endpoint ${devTombstone.hostname} woke up after permanent deletion of client '${devTombstone.tenant_name}'. Dispatched quiet self-uninstall & local admin rule (${lapsAction}).`
-    );
+      db.prepare(`
+        UPDATE deleted_tenant_device_tombstones
+        SET quiet_offboarded_at = CURRENT_TIMESTAMP
+        WHERE device_id = ?
+      `).run(devTombstone.device_id);
+
+      db.prepare(`
+        INSERT INTO audit_logs (id, username, device_id, action, details)
+        VALUES (?, 'system', ?, 'Quiet Offboard Dispatched (Deleted Client Record)', ?)
+      `).run(
+        `aud-qoff-tomb-${crypto.randomUUID()}`,
+        devTombstone.device_id,
+        `Endpoint ${devTombstone.hostname} woke up after permanent deletion of client '${devTombstone.tenant_name}'. Dispatched quiet self-uninstall & local admin rule (${lapsAction}).`
+      );
+    }
 
     return {
       success: true,
@@ -837,14 +940,15 @@ export function handleAgentCheckInOrWake(
         actorUsername: 'system'
       });
       void rotTask
-        .catch(() => {})
-        .finally(() => {
+        .then((rotRes) => {
+          if (!rotRes?.verifiedOnEndpoint) return;
           meshBridge.dispatchAgentOffboard(deviceId, {
             lapsAccountName: targetLapsAccount,
             lapsAction
           });
           finalizeArchiveDb();
-        });
+        })
+        .catch(() => {});
     } else {
       meshBridge.dispatchAgentOffboard(deviceId, {
         lapsAccountName: targetLapsAccount,
@@ -880,6 +984,17 @@ export function handleAgentCheckInOrWake(
     db.prepare("UPDATE devices SET status = 'online', last_seen = CURRENT_TIMESTAMP WHERE id = ?").run(deviceId);
     const lapsAction: LapsOffboardAction =
       device.offboard_laps_action_taken || policy?.lapsOffboardExplicitDeviceAction || 'remove_account';
+    if (inFlightOffboardDeviceIds.has(deviceId)) {
+      return {
+        success: true,
+        deviceId,
+        hostname: device.hostname,
+        actionTaken: 'queued_offboard_completed_to_archive',
+        newLifecycleState: 'pending_offboard',
+        lapsActionExecuted: lapsAction,
+        message: `${device.hostname} offboarding is already in progress; awaiting verified completion.`
+      };
+    }
     const res = initiateDeviceOffboard(deviceId, {
       reason: device.offboard_reason || 'Completed queued offboarding upon endpoint online check-in',
       triggerSource: device.offboard_trigger_source || 'explicit_device',
@@ -892,9 +1007,11 @@ export function handleAgentCheckInOrWake(
       deviceId,
       hostname: device.hostname,
       actionTaken: 'queued_offboard_completed_to_archive',
-      newLifecycleState: 'archived',
+      newLifecycleState: res.newLifecycleState,
       lapsActionExecuted: res.lapsActionTaken,
-      message: `${device.hostname} checked in while Pending Offboard: queued online cleanup executed (Local Admin: ${res.lapsActionTaken}), agent uninstalled, and device moved to Archive Vault.`
+      message: res.newLifecycleState === 'pending_offboard'
+        ? `${device.hostname} checked in while Pending Offboard: queued final verified LAPS rotation (${res.lapsActionTaken}) before agent uninstall & Archive Vault transition.`
+        : `${device.hostname} checked in while Pending Offboard: queued online cleanup executed (Local Admin: ${res.lapsActionTaken}), agent uninstalled, and device moved to Archive Vault.`
     };
   }
 
@@ -902,7 +1019,7 @@ export function handleAgentCheckInOrWake(
   // Guard against trailing heartbeats arriving within 90s of an active offboard!
   if (device.lifecycle_state === 'archived') {
     if (triggerType === 'wake_checkin' && device.offboarded_at) {
-      const offboardMs = new Date(String(device.offboarded_at).replace(' ', 'T') + (String(device.offboarded_at).includes('Z') ? '' : 'Z')).getTime();
+      const offboardMs = parseUtcSqlTimestampMs(String(device.offboarded_at));
       if (!Number.isNaN(offboardMs) && Date.now() - offboardMs < 90000) {
         return {
           success: true,
@@ -914,7 +1031,7 @@ export function handleAgentCheckInOrWake(
         };
       }
     }
-    db.prepare(`
+    const resurrectUpdate = db.prepare(`
       UPDATE devices
       SET lifecycle_state = 'active',
           status = 'online',
@@ -922,8 +1039,20 @@ export function handleAgentCheckInOrWake(
           resurrected_at = CURRENT_TIMESTAMP,
           resurrect_count = COALESCE(resurrect_count, 0) + 1,
           last_seen = CURRENT_TIMESTAMP
-      WHERE id = ?
+      WHERE id = ? AND lifecycle_state = 'archived'
     `).run(deviceId);
+
+    if (resurrectUpdate.changes === 0) {
+      db.prepare("UPDATE devices SET status = 'online', last_seen = CURRENT_TIMESTAMP WHERE id = ?").run(deviceId);
+      return {
+        success: true,
+        deviceId,
+        hostname: device.hostname,
+        actionTaken: 'normal_heartbeat',
+        newLifecycleState: 'active',
+        message: `${device.hostname} duplicate check-in handled after concurrent resurrection.`
+      };
+    }
 
     void rotateLapsPasswordVerifiedAsync(deviceId, { actorUsername: 'system' }).catch(() => {});
 
@@ -955,7 +1084,7 @@ export function handleAgentCheckInOrWake(
   if (
     lapsRow &&
     (lapsRow.rotation_pending_online === 1 ||
-      (lapsRow.expires_at && new Date(lapsRow.expires_at).getTime() <= Date.now()))
+      (lapsRow.expires_at && parseUtcSqlTimestampMs(lapsRow.expires_at) <= Date.now()))
   ) {
     void rotateLapsPasswordVerifiedAsync(deviceId, { actorUsername: 'system' }).catch(() => {});
     deferredRotatedNote = ` Deferred LAPS rotation for '${lapsRow.account_name}' was triggered via verified live agent delivery.`;

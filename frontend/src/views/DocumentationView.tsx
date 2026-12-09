@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   BookOpen,
   Plus,
@@ -28,10 +28,11 @@ import {
   fetchScripts,
   runScript
 } from '../services/api.js';
-import { canMutateFleet, hasPermission, isTechnicianOrAbove } from '../utils/permissions.js';
+import { hasPermission, isTechnicianOrAbove } from '../utils/permissions.js';
 import { copyToClipboard } from '../utils/clipboard.js';
 import { sanitizeSafeUrl } from '../utils/urlSafety.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 
 function renderInlineMarkdown(text: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
@@ -220,7 +221,10 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
   const [scripts, setScripts] = useState<ScriptItem[]>([]);
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
   const [searchText, setSearchText] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
+  const [deleteTargetArticle, setDeleteTargetArticle] = useState<DocumentationArticle | null>(null);
+  const [deletingArticle, setDeletingArticle] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [creatingNew, setCreatingNew] = useState(false);
 
@@ -236,6 +240,16 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
   const [secretsModified, setSecretsModified] = useState(false);
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, Array<{ label: string; value: string }>>>({});
   const [copiedSecretIdx, setCopiedSecretIdx] = useState<number | null>(null);
+  const copySecretTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copySecretTimerRef.current !== null) clearTimeout(copySecretTimerRef.current);
+    };
+  }, []);
   const [mfaPending, setMfaPending] = useState<{
     mode: 'reveal_reader' | 'unlock_editor' | 'save_article';
     articleId?: string;
@@ -246,16 +260,23 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeIsError, setNoticeIsError] = useState(false);
 
-  const allowEdit = hasPermission(currentUser, 'docs:write') || canMutateFleet(currentUser);
+  const allowEdit = hasPermission(currentUser, 'docs:write');
   const canRunScripts = hasPermission(currentUser, 'scripts:run');
   const canRevealVault = isTechnicianOrAbove(currentUser);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(searchText);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchText]);
 
   const loadDocs = useCallback(async () => {
     const [docs, scList] = await Promise.all([
       fetchDocumentation({
         tenant_id: selectedTenantId !== 'all' ? selectedTenantId : undefined,
         category: categoryFilter !== 'all' ? categoryFilter : undefined,
-        search: searchText.trim() || undefined
+        search: debouncedSearch.trim() || undefined
       }),
       currentUser?.role !== 'client_admin' ? fetchScripts().catch(() => []) : Promise.resolve([])
     ]);
@@ -264,18 +285,48 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
     setSelectedArticleId((prev) =>
       prev && docs.some((d) => d.id === prev) ? prev : (docs[0]?.id ?? null)
     );
-  }, [selectedTenantId, categoryFilter, searchText, currentUser?.role]);
+  }, [selectedTenantId, categoryFilter, debouncedSearch, currentUser?.role]);
 
   useEffect(() => {
-    loadDocs();
-  }, [loadDocs]);
+    let active = true;
+    Promise.all([
+      fetchDocumentation({
+        tenant_id: selectedTenantId !== 'all' ? selectedTenantId : undefined,
+        category: categoryFilter !== 'all' ? categoryFilter : undefined,
+        search: debouncedSearch.trim() || undefined
+      }),
+      currentUser?.role !== 'client_admin' ? fetchScripts().catch(() => []) : Promise.resolve([])
+    ])
+      .then(([docs, scList]) => {
+        if (!active) return;
+        setArticles(docs);
+        setScripts(scList);
+        setSelectedArticleId((prev) =>
+          prev && docs.some((d) => d.id === prev) ? prev : (docs[0]?.id ?? null)
+        );
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedTenantId, categoryFilter, debouncedSearch, currentUser?.role]);
 
   const activeArticle = articles.find((a) => a.id === selectedArticleId) || null;
   const isVaultLockedInEditor = Boolean(
     !creatingNew && activeArticle && activeArticle.has_encrypted_secrets && !revealedSecrets[activeArticle.id]
   );
 
+  const clearTransientSecrets = () => {
+    setRevealedSecrets({});
+    setCopiedSecretIdx(null);
+    setSecretsDraft([]);
+    setSecretsModified(false);
+  };
+
   const startNewArticle = () => {
+    clearTransientSecrets();
     setCreatingNew(true);
     setIsEditing(true);
     setTitle('');
@@ -284,8 +335,6 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
     setTagsInput('');
     setIsPinned(false);
     setLinkedScriptId('');
-    setSecretsDraft([]);
-    setSecretsModified(false);
     setContentMarkdown(
       '# Standard Operating Procedure\n\n## Overview\nDocument architecture, escalation contacts, and verification steps here.\n\n## Remediation Steps\n1. Verify endpoint telemetry.\n2. Run linked automation script if applicable.'
     );
@@ -325,9 +374,9 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
         setNoticeIsError(true);
         setNotice(res.error || 'Failed to decrypt runbook vault credentials.');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setNoticeIsError(true);
-      setNotice(err?.message || 'Failed to decrypt runbook vault credentials.');
+      setNotice(err instanceof Error ? err.message : 'Failed to decrypt runbook vault credentials.');
     }
   };
 
@@ -376,7 +425,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
         setNotice(`Failed to save article: ${res.error || 'Unknown error'}`);
       }
     } else if (activeArticle) {
-      const updates: Record<string, any> = {
+      const updates: Record<string, unknown> = {
         title: title.trim(),
         category,
         tenant_id: docTenantId || null,
@@ -462,7 +511,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
             padding: '0.75rem 1.15rem',
             background: noticeIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
             borderColor: noticeIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)',
-            color: noticeIsError ? '#f87171' : '#34d399',
+            color: noticeIsError ? 'var(--accent-danger)' : 'var(--accent-success)',
             display: 'flex',
             alignItems: 'center',
             gap: '0.55rem',
@@ -516,6 +565,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                     key={art.id}
                     type="button"
                     onClick={() => {
+                      clearTransientSecrets();
                       setCreatingNew(false);
                       setIsEditing(false);
                       setSelectedArticleId(art.id);
@@ -525,14 +575,14 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                       padding: '0.7rem 0.85rem',
                       borderRadius: '8px',
                       border: `1px solid ${selected ? 'var(--primary)' : 'var(--glass-border)'}`,
-                      background: selected ? 'rgba(0, 242, 254, 0.1)' : 'rgba(148, 163, 184, 0.05)',
+                      background: selected ? 'var(--glass-bg-active)' : 'var(--surface-panel-muted)',
                       color: 'var(--text-main)',
                       cursor: 'pointer'
                     }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem' }}>
                       <strong style={{ fontSize: '0.84rem' }}>{art.title}</strong>
-                      {Boolean(art.is_pinned) && <Pin size={13} color="#fbbf24" />}
+                      {Boolean(art.is_pinned) && <Pin size={13} color="var(--accent-warning)" />}
                     </div>
                     <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
                       {art.category} • {art.tenant_name || 'Global MSP'}
@@ -556,6 +606,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                   type="button"
                   className="btn-glass btn-icon"
                   onClick={() => {
+                    clearTransientSecrets();
                     setIsEditing(false);
                     setCreatingNew(false);
                   }}
@@ -654,7 +705,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
                   <span style={{ fontSize: '0.8rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                    <Lock size={14} color="#fbbf24" /> Encrypted Credentials (Two-Factor Protected)
+                    <Lock size={14} color="var(--accent-warning)" /> Encrypted Credentials (Two-Factor Protected)
                   </span>
                   {!isVaultLockedInEditor && (
                     <button
@@ -691,7 +742,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                     <button
                       type="button"
                       className="btn-glass"
-                      style={{ fontSize: '0.75rem', borderColor: 'rgba(251, 191, 36, 0.45)', color: '#fbbf24' }}
+                      style={{ fontSize: '0.75rem', borderColor: 'rgba(251, 191, 36, 0.45)', color: 'var(--accent-warning)' }}
                       onClick={() => performRevealSecrets(activeArticle.id, true)}
                     >
                       <Unlock size={13} /> Unlock Secrets to Edit
@@ -732,7 +783,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                           setSecretsModified(true);
                         }}
                       >
-                        <Trash2 size={13} color="#ef4444" />
+                        <Trash2 size={13} color="var(--accent-danger)" />
                       </button>
                     </div>
                   ))
@@ -747,6 +798,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                   type="button"
                   className="btn-glass"
                   onClick={() => {
+                    clearTransientSecrets();
                     setIsEditing(false);
                     setCreatingNew(false);
                   }}
@@ -783,7 +835,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                             padding: '0.12rem 0.5rem',
                             borderRadius: '999px',
                             background: 'rgba(56, 189, 248, 0.12)',
-                            color: '#38bdf8'
+                            color: 'var(--primary)'
                           }}
                         >
                           #{t}
@@ -801,26 +853,9 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                     <button
                       type="button"
                       className="btn-glass btn-icon"
-                      onClick={async () => {
-                        if (!confirm(`Delete documentation article "${activeArticle.title}"?`)) return;
-                        try {
-                          const res: any = await deleteDocumentationArticle(activeArticle.id);
-                          if (res?.success === false) {
-                            setNoticeIsError(true);
-                            setNotice(res.error || 'Failed to delete documentation article.');
-                            return;
-                          }
-                          setNoticeIsError(false);
-                          setNotice(`Deleted runbook "${activeArticle.title}".`);
-                          setSelectedArticleId(null);
-                          loadDocs();
-                        } catch (err: any) {
-                          setNoticeIsError(true);
-                          setNotice(err?.message || 'Failed to delete documentation article.');
-                        }
-                      }}
+                      onClick={() => setDeleteTargetArticle(activeArticle)}
                     >
-                      <Trash2 size={14} color="#ef4444" />
+                      <Trash2 size={14} color="var(--accent-danger)" />
                     </button>
                   </div>
                 )}
@@ -841,7 +876,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem' }}>
-                    <Code2 size={16} color="#34d399" />
+                    <Code2 size={16} color="var(--accent-success)" />
                     <span>
                       Linked Executable Runbook:{' '}
                       <strong>{activeArticle.linked_script_name || activeArticle.linked_script_id}</strong>
@@ -894,7 +929,7 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
                     <span style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.82rem', fontWeight: 600 }}>
-                      <Lock size={15} color="#fbbf24" /> Encrypted Runbook Credentials Attached
+                      <Lock size={15} color="var(--accent-warning)" /> Encrypted Runbook Credentials Attached
                     </span>
                     {canRevealVault ? (
                       revealedSecrets[activeArticle.id] ? (
@@ -958,11 +993,14 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
                                 const ok = await copyToClipboard(sec.value);
                                 if (ok) {
                                   setCopiedSecretIdx(idx);
-                                  setTimeout(() => setCopiedSecretIdx(null), 1800);
+                                  if (copySecretTimerRef.current !== null) clearTimeout(copySecretTimerRef.current);
+                                  copySecretTimerRef.current = setTimeout(() => {
+                                    if (mountedRef.current) setCopiedSecretIdx(null);
+                                  }, 1800);
                                 }
                               }}
                             >
-                              {copiedSecretIdx === idx ? <Check size={12} color="#10b981" /> : <Copy size={12} />}
+                              {copiedSecretIdx === idx ? <Check size={12} color="var(--accent-success)" /> : <Copy size={12} />}
                             </button>
                           </div>
                         </div>
@@ -1001,6 +1039,44 @@ export const DocumentationView: React.FC<DocumentationViewProps> = ({
         title="Verify Identity: Protected Documentation Credentials"
         description="Enter your 6-digit authenticator code or recovery code to view or modify protected credentials."
         secretType="documentation_vault"
+      />
+
+      <ConfirmActionModal
+        isOpen={Boolean(deleteTargetArticle)}
+        onClose={() => {
+          if (!deletingArticle) setDeleteTargetArticle(null);
+        }}
+        onConfirm={async () => {
+          if (!deleteTargetArticle || deletingArticle) return;
+          setDeletingArticle(true);
+          try {
+            const res = (await deleteDocumentationArticle(deleteTargetArticle.id)) as {
+              success?: boolean;
+              error?: string;
+            };
+            if (res?.success === false) {
+              setNoticeIsError(true);
+              setNotice(res.error || 'Failed to delete documentation article.');
+              return;
+            }
+            clearTransientSecrets();
+            setNoticeIsError(false);
+            setNotice(`Deleted runbook "${deleteTargetArticle.title}".`);
+            setSelectedArticleId(null);
+            await loadDocs();
+          } catch (err: unknown) {
+            setNoticeIsError(true);
+            setNotice(err instanceof Error ? err.message : 'Failed to delete documentation article.');
+          } finally {
+            setDeletingArticle(false);
+            setDeleteTargetArticle(null);
+          }
+        }}
+        title="Delete Documentation Runbook"
+        description={`Permanently delete documentation article "${deleteTargetArticle?.title || ''}" and any attached encrypted runbook credentials?`}
+        confirmLabel="Delete Runbook"
+        variant="danger"
+        loading={deletingArticle}
       />
     </div>
   );
