@@ -1,4 +1,4 @@
-# Multi-stage Docker build for Vitrine RMM v3.2.0 (linux/amd64 & linux/arm64)
+# Multi-stage Docker build for Vitrine RMM v3.3.0 (linux/amd64 & linux/arm64)
 # Stage 1: Build Frontend and Backend (with native better-sqlite3 & C++17 agent toolchains)
 FROM node:22-bookworm-slim AS builder
 
@@ -41,7 +41,7 @@ LABEL org.opencontainers.image.title="Vitrine RMM" \
       org.opencontainers.image.description="Modern, glassmorphic self-hosted RMM with native WSS Remote Control, Ghost Sessions, and zero MeshCentral dependency." \
       org.opencontainers.image.source="https://github.com/TylerHats/Vitrine-RMM" \
       org.opencontainers.image.licenses="GPL-3.0-only" \
-      org.opencontainers.image.version="3.2.0"
+      org.opencontainers.image.version="3.3.0"
 
 WORKDIR /app
 
@@ -63,7 +63,7 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
 # Slim static multi-arch ffmpeg binary (linux/amd64 & linux/arm64) for native WSS .webm session recording
 COPY --from=mwader/static-ffmpeg:9.1 /ffmpeg /usr/local/bin/ffmpeg
 
-ARG VITRINE_GIT_COMMIT=v3.2.0
+ARG VITRINE_GIT_COMMIT=v3.3.0
 ENV NODE_ENV=production
 ENV PORT=8080
 ENV DATA_DIR=/app/data
@@ -78,7 +78,7 @@ COPY --from=builder /app/backend/dist ./dist
 COPY --from=builder /app/frontend/dist ./frontend/dist
 COPY --from=builder /app/branding ./branding-defaults
 
-RUN node -e "const fs = require('fs'); const pkg = require('./package.json'); fs.writeFileSync('/app/install-meta.json', JSON.stringify({ version: pkg.version || '3.2.0', commit: process.env.VITRINE_GIT_COMMIT || 'v' + (pkg.version || '3.2.0'), channel: 'docker', builtAt: new Date().toISOString() }, null, 2));" && \
+RUN node -e "const fs = require('fs'); const pkg = require('./package.json'); fs.writeFileSync('/app/install-meta.json', JSON.stringify({ version: pkg.version || '3.3.0', commit: process.env.VITRINE_GIT_COMMIT || 'v' + (pkg.version || '3.3.0'), channel: 'docker', builtAt: new Date().toISOString() }, null, 2));" && \
     chmod 644 /app/install-meta.json
 
 RUN mkdir -p \

@@ -14,6 +14,8 @@ import {
 } from '../../services/modules/index.js';
 import { executeGlobalSearch } from '../../services/search/index.js';
 import {
+  MASKED_SECRET,
+  deriveVaultSubkey,
   encryptVaultSecret,
   decryptVaultSecret,
   isMaskedSecret,
@@ -21,6 +23,19 @@ import {
   generateRandomBase32,
   validateOutboundHostSafety
 } from '../../services/vault/index.js';
+import {
+  anchorAuditChainTip,
+  getSiemAnchorStatus,
+  listAuditChainAnchors,
+  testSiemDelivery
+} from '../../services/audit/index.js';
+import {
+  assertUserChangePreservesApprovalQuorum,
+  canonicalPayloadHash,
+  evaluateOrConsumeApproval,
+  registerApprovalExecutor,
+  type EvaluateApprovalResult
+} from '../../services/approvals/index.js';
 import { generateQrCodeSvg } from '../../services/auth/qrcode.js';
 import {
   isSuperAdminRole,
@@ -44,13 +59,220 @@ import {
   invalidateSecurityHeaderCaches
 } from './middleware.js';
 
+const ALLOWED_SIEM_FORMATS = new Set(['json', 'cef', 'splunk_hec']);
+
+const pendingUserCreateCredentials = new Map<
+  string,
+  { passwordHash: string; totpSecret: string; hashedCodesJson: string; expiresAt: number }
+>();
+const pendingUserElevatePasswords = new Map<string, { passwordHash: string; expiresAt: number }>();
+
+function pruneEphemeralUserStashes(): void {
+  const now = Date.now();
+  for (const [k, v] of pendingUserCreateCredentials.entries()) {
+    if (v.expiresAt <= now) pendingUserCreateCredentials.delete(k);
+  }
+  for (const [k, v] of pendingUserElevatePasswords.entries()) {
+    if (v.expiresAt <= now) pendingUserElevatePasswords.delete(k);
+  }
+}
+
+function sanitizeSettingsWithSiemAndAnchors(row: any): any {
+  const sanitized = sanitizeSettingsRowForResponse(row);
+  if (!sanitized) return sanitized;
+  const siemAuthPlain = row?.siem_auth_header_encrypted ? decryptVaultSecret(row.siem_auth_header_encrypted) : '';
+  const anchorAuthPlain = row?.audit_anchor_auth_encrypted ? decryptVaultSecret(row.audit_anchor_auth_encrypted) : '';
+  delete sanitized.siem_auth_header_encrypted;
+  delete sanitized.audit_anchor_auth_encrypted;
+  sanitized.siem_auth_header_configured = Boolean(siemAuthPlain);
+  sanitized.audit_anchor_auth_configured = Boolean(anchorAuthPlain);
+  sanitized.siem_auth_header = siemAuthPlain ? MASKED_SECRET : '';
+  sanitized.audit_anchor_auth = anchorAuthPlain ? MASKED_SECRET : '';
+  sanitized.siem_enabled = Boolean(row?.siem_enabled);
+  sanitized.siem_allow_self_signed = Boolean(row?.siem_allow_self_signed);
+  sanitized.audit_anchor_enabled = Boolean(row?.audit_anchor_enabled);
+  return sanitized;
+}
+
+function sendApprovalBlockedResponse(reply: FastifyReply, evalRes: EvaluateApprovalResult, pendingMessage: string) {
+  if (evalRes.approvalRequired) {
+    return reply.status(202).send({
+      success: false,
+      approvalRequired: true,
+      approvalRequest: evalRes.request,
+      message: pendingMessage
+    });
+  }
+  return reply.status(evalRes.errorStatus || 403).send({
+    success: false,
+    error: evalRes.errorMessage || 'Dual-Control approval check failed.'
+  });
+}
+
 export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
+  const insertElevatedUserRecord = (params: {
+    username: string;
+    email: string;
+    role: string;
+    customRoleId: string | null;
+    tenantId: string | null;
+    passwordHash: string;
+    totpSecret: string;
+    hashedCodesJson: string;
+    actorUsername: string;
+    auditSuffix?: string;
+  }) => {
+    const id = `u-${crypto.randomUUID().slice(0, 8)}`;
+    db.prepare(`
+      INSERT INTO users (id, username, email, role, custom_role_id, tenant_id, password_hash, totp_secret, totp_enabled, recovery_codes_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `).run(
+      id,
+      params.username,
+      params.email,
+      params.role,
+      params.customRoleId,
+      params.tenantId,
+      params.passwordHash,
+      params.totpSecret,
+      params.hashedCodesJson
+    );
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, NULL, 'RBAC User Created', ?)
+    `).run(
+      `aud-usr-${crypto.randomUUID()}`,
+      params.actorUsername,
+      `Created user '${params.username}' (${params.role})${params.auditSuffix ? ` ${params.auditSuffix}` : ''}`
+    );
+    return db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+  };
+
+  const applyUserUpdateRecord = (params: {
+    id: string;
+    existing: any;
+    nextRole: string;
+    nextCustomRoleId: string | null;
+    nextEmail: string | null;
+    emailChanged: boolean;
+    nextTenantId: string | null;
+    nextPassHash: string | null;
+    actorUsername: string;
+    auditSuffix?: string;
+  }) => {
+    db.prepare(`
+      UPDATE users
+      SET role = ?,
+          custom_role_id = ?,
+          email = COALESCE(?, email),
+          oidc_issuer = CASE WHEN ? = 1 THEN NULL ELSE oidc_issuer END,
+          oidc_sub = CASE WHEN ? = 1 THEN NULL ELSE oidc_sub END,
+          tenant_id = ?,
+          password_hash = COALESCE(?, password_hash),
+          password_changed_at = CASE WHEN ? IS NOT NULL THEN CURRENT_TIMESTAMP ELSE password_changed_at END
+      WHERE id = ?
+    `).run(
+      params.nextRole,
+      params.nextCustomRoleId,
+      params.nextEmail,
+      params.emailChanged ? 1 : 0,
+      params.emailChanged ? 1 : 0,
+      params.nextTenantId,
+      params.nextPassHash,
+      params.nextPassHash,
+      params.id
+    );
+
+    if (
+      params.nextPassHash ||
+      params.nextRole !== params.existing.role ||
+      params.nextTenantId !== (params.existing.tenant_id ?? null) ||
+      params.nextCustomRoleId !== (params.existing.custom_role_id ?? null) ||
+      params.emailChanged
+    ) {
+      revokeUserSessions(params.id);
+      bumpAuthEpoch();
+    }
+
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, action, details)
+      VALUES (?, ?, 'RBAC User Updated', ?)
+    `).run(
+      `aud-uedit-${crypto.randomUUID()}`,
+      params.actorUsername,
+      `Updated user '${params.existing.username}' (${params.nextRole})${params.auditSuffix ? ` ${params.auditSuffix}` : ''}`
+    );
+
+    return db.prepare('SELECT * FROM users WHERE id = ?').get(params.id);
+  };
+
+  registerApprovalExecutor('user_role_elevation', async (reqRow, ctx) => {
+    const payload = reqRow.payload || {};
+    const shaKey = String(reqRow.payload_sha256 || '');
+    const requesterName = String(reqRow.requester_username || ctx.approverUsername || 'super_admin');
+
+    if (payload.kind === 'create_super_admin') {
+      const stashed = pendingUserCreateCredentials.get(shaKey);
+      pendingUserCreateCredentials.delete(shaKey);
+      const passwordHash = stashed?.passwordHash || (typeof payload.passwordHash === 'string' ? payload.passwordHash : '');
+      if (!passwordHash || !payload.username || !payload.email || !payload.role) {
+        throw new Error('Pending Super Admin user creation credentials are missing or expired.');
+      }
+      const totpSecret = stashed?.totpSecret || encryptVaultSecret(generateRandomBase32(20));
+      const hashedCodesJson = stashed?.hashedCodesJson || JSON.stringify(generateOneTimeRecoveryCodes(8).hashedCodes);
+      const created = insertElevatedUserRecord({
+        username: String(payload.username),
+        email: String(payload.email),
+        role: String(payload.role),
+        customRoleId: payload.custom_role_id || null,
+        tenantId: null,
+        passwordHash,
+        totpSecret,
+        hashedCodesJson,
+        actorUsername: requesterName,
+        auditSuffix: `(Dual-Control approved by ${ctx.approverUsername})`
+      });
+      return { success: true, user: sanitizeUserRowForResponse(created) };
+    }
+
+    if (payload.kind === 'elevate_super_admin' && payload.userId) {
+      const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(String(payload.userId)) as any;
+      if (!existing) {
+        throw new Error('Target user for role elevation no longer exists.');
+      }
+      const nextRole = normalizeAndValidateRole(String(payload.role));
+      const quorumCheck = assertUserChangePreservesApprovalQuorum(existing.id, nextRole, false);
+      if (!quorumCheck.allowed) {
+        const err = new Error(quorumCheck.reason || 'Quorum check failed.') as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+      const stashedPwd = pendingUserElevatePasswords.get(shaKey);
+      pendingUserElevatePasswords.delete(shaKey);
+      const updated = applyUserUpdateRecord({
+        id: existing.id,
+        existing,
+        nextRole,
+        nextCustomRoleId: payload.custom_role_id ?? null,
+        nextEmail: payload.email ?? null,
+        emailChanged: Boolean(payload.emailChanged),
+        nextTenantId: isSuperAdminRole(nextRole) ? null : payload.tenant_id ?? null,
+        nextPassHash: stashedPwd?.passwordHash || null,
+        actorUsername: requesterName,
+        auditSuffix: `(Dual-Control approved by ${ctx.approverUsername})`
+      });
+      return { success: true, user: sanitizeUserRowForResponse(updated) };
+    }
+
+    throw new Error('Invalid user_role_elevation approval payload.');
+  });
+
   // ============================================================================
   // Settings, Custom Branding Logo Upload & Opt-In Lab Demo Dataset
   // ============================================================================
   server.get('/api/settings', async () => {
     const row = db.prepare('SELECT * FROM settings WHERE id = 1').get() as any;
-    return sanitizeSettingsRowForResponse(row);
+    return sanitizeSettingsWithSiemAndAnchors(row);
   });
 
   // ============================================================================
@@ -162,8 +384,27 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         field: 'oidc_issuer_url',
         label: 'OIDC Issuer URL',
         allowLoopback: process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true'
+      },
+      {
+        field: 'siem_endpoint_url',
+        label: 'SIEM Endpoint URL',
+        allowLoopback: process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true'
+      },
+      {
+        field: 'audit_anchor_url',
+        label: 'Audit Anchor URL',
+        allowLoopback: process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true'
       }
     ];
+
+    if (body.siem_format !== undefined && body.siem_format !== null && String(body.siem_format).trim() !== '') {
+      const normalizedSiemFormat = String(body.siem_format).trim().toLowerCase();
+      if (!ALLOWED_SIEM_FORMATS.has(normalizedSiemFormat)) {
+        return reply.status(400).send({
+          error: "Invalid siem_format: must be one of 'json', 'cef', or 'splunk_hec'."
+        });
+      }
+    }
 
     for (const cfg of outboundUrlFields) {
       if (body[cfg.field] !== undefined && String(body[cfg.field] || '').trim() !== '') {
@@ -285,6 +526,15 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         hasAliasSecretChanged(['warranty_hp_api_key', 'hp_warranty_api_key'], 'warranty_hp_api_key_encrypted') ||
         hasAliasSecretChanged(['warranty_hp_api_secret', 'hp_warranty_api_secret'], 'warranty_hp_api_secret_encrypted') ||
         hasBoolSettingChanged('quicksupport_require_tech_code') ||
+        hasBoolSettingChanged('siem_enabled') ||
+        hasPlainSettingChanged('siem_endpoint_url') ||
+        hasAliasSecretChanged(['siem_auth_header', 'siem_auth_header_encrypted'], 'siem_auth_header_encrypted') ||
+        hasPlainSettingChanged('siem_format') ||
+        hasBoolSettingChanged('siem_allow_self_signed') ||
+        hasBoolSettingChanged('audit_anchor_enabled') ||
+        hasPlainSettingChanged('audit_anchor_url') ||
+        hasAliasSecretChanged(['audit_anchor_auth', 'audit_anchor_auth_encrypted'], 'audit_anchor_auth_encrypted') ||
+        hasNumSettingChanged('audit_anchor_interval_min') ||
         (body.backup_encryption_enabled !== undefined &&
           Boolean(body.backup_encryption_enabled) === false &&
           Boolean(current.backup_encryption_enabled)));
@@ -501,6 +751,15 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         warranty_lenovo_api_key_encrypted = COALESCE(?, warranty_lenovo_api_key_encrypted),
         warranty_hp_api_key_encrypted = COALESCE(?, warranty_hp_api_key_encrypted),
         warranty_hp_api_secret_encrypted = COALESCE(?, warranty_hp_api_secret_encrypted),
+        siem_enabled = COALESCE(?, siem_enabled),
+        siem_endpoint_url = COALESCE(?, siem_endpoint_url),
+        siem_auth_header_encrypted = COALESCE(?, siem_auth_header_encrypted),
+        siem_format = COALESCE(?, siem_format),
+        siem_allow_self_signed = COALESCE(?, siem_allow_self_signed),
+        audit_anchor_enabled = COALESCE(?, audit_anchor_enabled),
+        audit_anchor_url = COALESCE(?, audit_anchor_url),
+        audit_anchor_auth_encrypted = COALESCE(?, audit_anchor_auth_encrypted),
+        audit_anchor_interval_min = COALESCE(?, audit_anchor_interval_min),
         updated_at = CURRENT_TIMESTAMP
       WHERE id = 1
     `).run(
@@ -624,7 +883,20 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       resolveAliasSecretUpdate('warranty_dell_client_secret', 'warranty_dell_client_secret_encrypted'),
       resolveAliasSecretUpdate('warranty_lenovo_api_key', 'warranty_lenovo_api_key_encrypted'),
       resolveAliasSecretUpdate('warranty_hp_api_key', 'warranty_hp_api_key_encrypted'),
-      resolveAliasSecretUpdate('warranty_hp_api_secret', 'warranty_hp_api_secret_encrypted')
+      resolveAliasSecretUpdate('warranty_hp_api_secret', 'warranty_hp_api_secret_encrypted'),
+      body.siem_enabled != null ? (body.siem_enabled ? 1 : 0) : null,
+      body.siem_endpoint_url !== undefined ? String(body.siem_endpoint_url || '').trim() : null,
+      resolveAliasSecretUpdate('siem_auth_header', 'siem_auth_header_encrypted'),
+      body.siem_format !== undefined && String(body.siem_format || '').trim() !== ''
+        ? String(body.siem_format).trim().toLowerCase()
+        : null,
+      body.siem_allow_self_signed != null ? (body.siem_allow_self_signed ? 1 : 0) : null,
+      body.audit_anchor_enabled != null ? (body.audit_anchor_enabled ? 1 : 0) : null,
+      body.audit_anchor_url !== undefined ? String(body.audit_anchor_url || '').trim() : null,
+      resolveAliasSecretUpdate('audit_anchor_auth', 'audit_anchor_auth_encrypted'),
+      body.audit_anchor_interval_min != null && Number.isFinite(Number(body.audit_anchor_interval_min))
+        ? Math.max(5, Math.min(10080, Math.floor(Number(body.audit_anchor_interval_min))))
+        : null
     );
 
     amtMpsServer.syncFromDatabase();
@@ -702,10 +974,113 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     ) {
       agentSocketHub.broadcastTrayConfigForScope({ tier: 'global' });
     }
-    return { success: true, settings: sanitizeSettingsRowForResponse(updated) };
+    return { success: true, settings: sanitizeSettingsWithSiemAndAnchors(updated) };
   };
   server.post('/api/settings', handleSaveSettings);
   server.put('/api/settings', handleSaveSettings);
+
+  server.post('/api/settings/siem/test', async (request, reply) => {
+    const user = request.auth?.user;
+    if (!isSuperAdminRole(user?.role) || request.auth?.isApiKey || user?.is_api_key) {
+      return reply.status(403).send({
+        success: false,
+        error: 'Forbidden: MSP Super Admin privileges are required to test SIEM delivery.'
+      });
+    }
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
+    }
+
+    const body = (request.body || {}) as Record<string, any>;
+    const rawEndpoint = body.endpointUrl ?? body.siem_endpoint_url;
+    const rawAuth = body.authHeader ?? body.siem_auth_header;
+    const rawFormat = body.format ?? body.siem_format;
+    const rawAllowSelfSigned = body.allowSelfSigned ?? body.siem_allow_self_signed;
+
+    if (rawEndpoint !== undefined && String(rawEndpoint || '').trim() !== '') {
+      const cleanUrl = String(rawEndpoint).trim();
+      if (!isValidOutboundHttpUrl(cleanUrl)) {
+        return reply.status(400).send({ success: false, error: 'Invalid SIEM Endpoint URL: must use http:// or https://.' });
+      }
+      const safety = await validateOutboundHostSafety(cleanUrl, {
+        allowLoopback: process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true',
+        allowPrivateLan: true
+      });
+      if (!safety.safe) {
+        return reply.status(400).send({
+          success: false,
+          error: safety.reason || 'SIEM Endpoint URL is not permitted by outbound security policy.'
+        });
+      }
+    }
+
+    if (rawFormat !== undefined && String(rawFormat || '').trim() !== '') {
+      const fmt = String(rawFormat).trim().toLowerCase();
+      if (!ALLOWED_SIEM_FORMATS.has(fmt)) {
+        return reply.status(400).send({
+          success: false,
+          error: "Invalid SIEM format: must be one of 'json', 'cef', or 'splunk_hec'."
+        });
+      }
+    }
+
+    const startedAt = Date.now();
+    const resolvedFmt =
+      rawFormat !== undefined && String(rawFormat || '').trim() !== ''
+        ? String(rawFormat).trim().toLowerCase()
+        : undefined;
+    const res = await testSiemDelivery({
+      endpointUrl: rawEndpoint !== undefined ? String(rawEndpoint || '').trim() : undefined,
+      authHeader:
+        rawAuth !== undefined && !isMaskedSecret(String(rawAuth || '').trim())
+          ? String(rawAuth || '').trim()
+          : undefined,
+      format: resolvedFmt,
+      allowSelfSigned: rawAllowSelfSigned !== undefined ? Boolean(rawAllowSelfSigned) : undefined
+    });
+    const latencyMs = Date.now() - startedAt;
+    return {
+      ...res,
+      statusCode: res.status,
+      latencyMs,
+      format: resolvedFmt || getSiemAnchorStatus().siemFormat,
+      message: res.success
+        ? `SIEM test event delivered${res.status ? ` (HTTP ${res.status})` : ''} in ${latencyMs}ms.`
+        : res.error || 'SIEM delivery test failed.',
+      timestamp: new Date().toISOString()
+    };
+  });
+
+  server.get('/api/audit/anchors', async (request) => {
+    const query = (request.query || {}) as { limit?: string };
+    const limit = query.limit ? Number(query.limit) : 50;
+    const anchors = listAuditChainAnchors(limit);
+    return {
+      success: true,
+      ...getSiemAnchorStatus(),
+      anchors,
+      latest: anchors[0] ?? null
+    };
+  });
+
+  server.post('/api/audit/anchor-now', async (request, reply) => {
+    const user = request.auth?.user;
+    if (!isSuperAdminRole(user?.role) || request.auth?.isApiKey || user?.is_api_key) {
+      return reply.status(403).send({
+        success: false,
+        error: 'Forbidden: MSP Super Admin privileges are required to anchor the audit log chain.'
+      });
+    }
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
+    }
+
+    const res = await anchorAuditChainTip(getActorUsername(request), 'manual');
+    if (!res.success && !res.anchor) {
+      return reply.status(400).send(res);
+    }
+    return res;
+  });
 
   server.post('/api/settings/logo', async (request, reply) => {
     const body = (request.body || {}) as { filename?: string; base64Data?: string };
@@ -757,6 +1132,8 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       role?: string;
       custom_role_id?: string | null;
       tenant_id?: string | null;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
     };
     const username = String(body.username || '').trim();
     const email = String(body.email || '').trim().toLowerCase();
@@ -780,45 +1157,84 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       return reply.status(400).send({ error: 'Client Admin accounts must be scoped to a specific Client tenant.' });
     }
 
-    const id = `u-${crypto.randomUUID().slice(0, 8)}`;
+    const existingUserDup = db
+      .prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) LIMIT 1')
+      .get(username, email);
+    if (existingUserDup) {
+      return reply.status(409).send({ error: 'Username or email already exists.' });
+    }
+
     const passwordHash = await hashPasswordScryptAsync(body.password);
     const rawBase32 = generateRandomBase32(20);
     const totpSecret = encryptVaultSecret(rawBase32);
     const { plaintextCodes, hashedCodes } = generateOneTimeRecoveryCodes(8);
+    const hashedCodesJson = JSON.stringify(hashedCodes);
 
-    try {
-      db.prepare(`
-        INSERT INTO users (id, username, email, role, custom_role_id, tenant_id, password_hash, totp_secret, totp_enabled, recovery_codes_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-      `).run(
-        id,
+    let approvalRes: EvaluateApprovalResult | null = null;
+    if (isSuperAdminRole(role)) {
+      pruneEphemeralUserStashes();
+      const payloadForHash = {
+        kind: 'create_super_admin',
         username,
         email,
         role,
-        body.custom_role_id || null,
-        isSuperAdminRole(role) ? null : cleanTenantId || null,
+        custom_role_id: body.custom_role_id || null,
+        tenant_id: null,
+        passwordCommitment: crypto
+          .createHmac('sha256', deriveVaultSubkey('approval-user-payload-v1'))
+          .update(body.password, 'utf8')
+          .digest('hex')
+      };
+      const { sha256 } = canonicalPayloadHash(payloadForHash);
+      pendingUserCreateCredentials.set(sha256, {
         passwordHash,
         totpSecret,
-        JSON.stringify(hashedCodes)
-      );
+        hashedCodesJson,
+        expiresAt: Date.now() + 24 * 60 * 60_000
+      });
+
+      approvalRes = evaluateOrConsumeApproval({
+        actionKey: 'user_role_elevation',
+        actorUser: request.auth?.user,
+        targetSummary: `Create Super Admin account '${username}' (${role})`,
+        payloadForHash,
+        approvalRequestId: body.approvalRequestId || null,
+        soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+        mfaVerified: Boolean(request.auth?.mfaVerified)
+      });
+      if (!approvalRes.approved) {
+        return sendApprovalBlockedResponse(
+          reply,
+          approvalRes,
+          `Dual-Control approval required to create Super Admin '${username}' (request ${approvalRes.request?.id}).`
+        );
+      }
+      pendingUserCreateCredentials.delete(sha256);
+    }
+
+    let created: any;
+    try {
+      created = insertElevatedUserRecord({
+        username,
+        email,
+        role,
+        customRoleId: body.custom_role_id || null,
+        tenantId: isSuperAdminRole(role) ? null : cleanTenantId || null,
+        passwordHash,
+        totpSecret,
+        hashedCodesJson,
+        actorUsername: getActorUsername(request)
+      });
     } catch (err: any) {
       return reply.status(409).send({ error: `Username or email already exists: ${err?.message || ''}` });
     }
 
-    db.prepare(`
-      INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, ?, NULL, 'RBAC User Created', ?)
-    `).run(
-      `aud-usr-${crypto.randomUUID()}`,
-      getActorUsername(request),
-      `Created user '${username}' (${role})`
-    );
-
-    const created = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
     return {
       success: true,
       user: sanitizeUserRowForResponse(created),
-      recoveryCodes: plaintextCodes
+      recoveryCodes: plaintextCodes,
+      ...(approvalRes?.usedBreakGlass ? { usedBreakGlass: true } : {}),
+      ...(approvalRes?.consumedRequestId ? { consumedRequestId: approvalRes.consumedRequestId } : {})
     };
   });
 
@@ -833,6 +1249,8 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       tenant_id?: string | null;
       password?: string;
       email?: string;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
     };
     const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as any;
     if (!existing) return reply.status(404).send({ error: 'User not found' });
@@ -850,6 +1268,15 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
           error: err?.message || 'Invalid user role selected.'
         });
       }
+    }
+
+    const quorumCheck = assertUserChangePreservesApprovalQuorum(
+      id,
+      body.role !== undefined ? nextRole : existing.role,
+      false
+    );
+    if (!quorumCheck.allowed) {
+      return reply.status(409).send({ error: quorumCheck.reason, conflicts: quorumCheck.conflicts });
     }
 
     if (isSuperAdminRole(existing.role) && !isSuperAdminRole(nextRole)) {
@@ -885,53 +1312,77 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     const nextPassHash =
       body.password && body.password.length >= 10 ? await hashPasswordScryptAsync(body.password) : null;
 
+    let approvalRes: EvaluateApprovalResult | null = null;
+    if (!isSuperAdminRole(existing.role) && isSuperAdminRole(nextRole)) {
+      pruneEphemeralUserStashes();
+      const payloadForHash = {
+        kind: 'elevate_super_admin',
+        userId: id,
+        username: existing.username,
+        fromRole: existing.role,
+        role: nextRole,
+        custom_role_id: nextCustomRoleId,
+        tenant_id: nextTenantId,
+        email: nextEmail,
+        emailChanged,
+        ...(body.password
+          ? {
+              passwordCommitment: crypto
+                .createHmac('sha256', deriveVaultSubkey('approval-user-payload-v1'))
+                .update(body.password, 'utf8')
+                .digest('hex')
+            }
+          : {})
+      };
+      const { sha256 } = canonicalPayloadHash(payloadForHash);
+      if (nextPassHash) {
+        pendingUserElevatePasswords.set(sha256, {
+          passwordHash: nextPassHash,
+          expiresAt: Date.now() + 24 * 60 * 60_000
+        });
+      }
+
+      approvalRes = evaluateOrConsumeApproval({
+        actionKey: 'user_role_elevation',
+        actorUser: request.auth?.user,
+        targetSummary: `Elevate user '${existing.username}' (${existing.role} -> ${nextRole})`,
+        payloadForHash,
+        approvalRequestId: body.approvalRequestId || null,
+        soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+        mfaVerified: Boolean(request.auth?.mfaVerified)
+      });
+      if (!approvalRes.approved) {
+        return sendApprovalBlockedResponse(
+          reply,
+          approvalRes,
+          `Dual-Control approval required to elevate '${existing.username}' to ${nextRole} (request ${approvalRes.request?.id}).`
+        );
+      }
+      pendingUserElevatePasswords.delete(sha256);
+    }
+
+    let updated: any;
     try {
-      db.prepare(`
-        UPDATE users
-        SET role = ?,
-            custom_role_id = ?,
-            email = COALESCE(?, email),
-            oidc_issuer = CASE WHEN ? = 1 THEN NULL ELSE oidc_issuer END,
-            oidc_sub = CASE WHEN ? = 1 THEN NULL ELSE oidc_sub END,
-            tenant_id = ?,
-            password_hash = COALESCE(?, password_hash),
-            password_changed_at = CASE WHEN ? IS NOT NULL THEN CURRENT_TIMESTAMP ELSE password_changed_at END
-        WHERE id = ?
-      `).run(
+      updated = applyUserUpdateRecord({
+        id,
+        existing,
         nextRole,
         nextCustomRoleId,
         nextEmail,
-        emailChanged ? 1 : 0,
-        emailChanged ? 1 : 0,
+        emailChanged,
         nextTenantId,
         nextPassHash,
-        nextPassHash,
-        id
-      );
+        actorUsername: getActorUsername(request)
+      });
     } catch (err: any) {
       return reply.status(409).send({ error: `Username or email already exists: ${err?.message || ''}` });
     }
 
-    // Revoke active sessions immediately if password, role, custom role, email, or tenant scope changed
-    if (
-      nextPassHash ||
-      nextRole !== existing.role ||
-      nextTenantId !== (existing.tenant_id ?? null) ||
-      nextCustomRoleId !== (existing.custom_role_id ?? null) ||
-      emailChanged
-    ) {
-      revokeUserSessions(id);
-      bumpAuthEpoch();
-    }
-
-    db.prepare(`
-      INSERT INTO audit_logs (id, username, action, details)
-      VALUES (?, ?, 'RBAC User Updated', ?)
-    `).run(`aud-uedit-${crypto.randomUUID()}`, getActorUsername(request), `Updated user '${existing.username}' (${nextRole})`);
-
     return {
       success: true,
-      user: sanitizeUserRowForResponse(db.prepare('SELECT * FROM users WHERE id = ?').get(id))
+      user: sanitizeUserRowForResponse(updated),
+      ...(approvalRes?.usedBreakGlass ? { usedBreakGlass: true } : {}),
+      ...(approvalRes?.consumedRequestId ? { consumedRequestId: approvalRes.consumedRequestId } : {})
     };
   });
 
@@ -971,6 +1422,11 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     }
     const target = db.prepare('SELECT id, username, role FROM users WHERE id = ?').get(id) as any;
     if (!target) return reply.status(404).send({ error: 'User not found' });
+
+    const quorumCheck = assertUserChangePreservesApprovalQuorum(id, null, true);
+    if (!quorumCheck.allowed) {
+      return reply.status(409).send({ error: quorumCheck.reason, conflicts: quorumCheck.conflicts });
+    }
 
     if (isSuperAdminRole(target.role)) {
       const adminCount = (

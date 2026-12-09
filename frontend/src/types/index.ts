@@ -311,6 +311,8 @@ export interface ScriptParameterDef {
   options?: string[];
 }
 
+export type ApprovalMode = 'none' | 'single_super_admin' | 'multi_admin' | 'multi_super_admin';
+
 export interface ScriptItem {
   id: string;
   name: string;
@@ -332,7 +334,11 @@ export interface ScriptItem {
   custom_field_key?: string | null;
   custom_field_mode?: 'markers' | 'json' | 'regex' | 'raw' | string;
   custom_field_pattern?: string | null;
+  approval_mode?: 'inherit' | ApprovalMode;
+  approval_required_count?: number;
 }
+
+export type Script = ScriptItem;
 
 export interface ScriptVersionItem {
   id: string;
@@ -355,6 +361,77 @@ export interface AuditVerifyResult {
   brokenId: string | null;
   reason?: string;
   verifiedAt: string;
+}
+
+export interface AuditChainAnchor {
+  id: string;
+  seq_num: number;
+  head_hash: string;
+  total_rows: number;
+  destination: string;
+  status: 'anchored' | 'succeeded' | 'failed' | 'pending' | string;
+  receipt_json?: string | null;
+  error_message?: string | null;
+  created_by: string;
+  created_at: string;
+}
+
+export interface ApprovalRule {
+  action_key: string;
+  label: string;
+  description: string;
+  category: 'admin_action' | 'super_admin_only' | string;
+  enabled: number | boolean;
+  approval_mode: ApprovalMode;
+  required_approvals: number;
+  expiry_minutes: number;
+  min_target_count: number;
+  updated_by?: string | null;
+  updated_at?: string;
+}
+
+export interface ApprovalPeerCounts {
+  activeSuperAdmins: number;
+  activeAdminsAndSuperAdmins?: number;
+  activeAdmins?: number;
+  totalEligibleAdmins?: number;
+}
+
+export interface ApprovalVote {
+  userId?: string;
+  user_id?: string;
+  username: string;
+  role?: string;
+  decision?: 'approve' | 'reject' | string;
+  comment?: string | null;
+  decidedAt?: string;
+  votedAt?: string;
+  voted_at?: string;
+  approved_at?: string;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  action_key: string;
+  action_label?: string;
+  script_id?: string | null;
+  target_summary: string;
+  payload_json?: string;
+  payload_sha256?: string;
+  approval_mode: ApprovalMode | string;
+  required_approvals: number;
+  requester_user_id: string;
+  requester_username: string;
+  requester_role: string;
+  tenant_id?: string | null;
+  status: 'pending' | 'approved' | 'rejected' | 'executed' | 'expired' | 'cancelled' | 'failed' | string;
+  approvals?: ApprovalVote[];
+  approvals_json?: string;
+  rejections?: ApprovalVote[];
+  execution_result_json?: string | null;
+  expires_at: string;
+  created_at: string;
+  executed_at?: string | null;
 }
 
 export interface ProcessTreeItem {
@@ -580,6 +657,21 @@ export interface Settings {
   itflow_last_asset_sync_at?: string | null;
   itflow_last_asset_sync_summary?: string | null;
   itflow_config_json?: string;
+  siem_enabled?: number | boolean;
+  siem_endpoint_url?: string;
+  siem_auth_header?: string;
+  siem_auth_header_configured?: boolean;
+  siem_format?: 'json' | 'cef' | 'splunk_hec';
+  siem_allow_self_signed?: number | boolean;
+  audit_anchor_enabled?: number | boolean;
+  audit_anchor_url?: string;
+  audit_anchor_auth?: string;
+  audit_anchor_auth_configured?: boolean;
+  audit_anchor_interval_min?: number;
+  last_audit_anchor_at?: string | null;
+  last_audit_anchor_hash?: string | null;
+  last_audit_anchor_seq?: number | null;
+  last_audit_anchor_status?: string | null;
 }
 
 export type SystemSettings = Settings;

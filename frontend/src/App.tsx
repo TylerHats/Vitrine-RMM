@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
+import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import { Sparkles, X, ShieldCheck, RefreshCw, Monitor, BellRing, Search, Ticket, Maximize2, Smartphone } from 'lucide-react';
 import { Sidebar } from './components/Sidebar.js';
 import { TopNavbar } from './components/TopNavbar.js';
@@ -216,6 +216,14 @@ function applyVisualSettings(
   }
 }
 
+function serializeSignature(value: unknown): string | null {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return null;
+  }
+}
+
 export function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authMeta, setAuthMeta] = useState<{
@@ -251,6 +259,17 @@ export function App() {
   const [popoutFallbackDevice, setPopoutFallbackDevice] = useState<Device | null>(null);
   const [tenants, setTenants] = useState<Tenant[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const fleetSignatureRef = useRef<{
+    devices: string | null;
+    tenants: string | null;
+    settings: string | null;
+    updater: string | null;
+  }>({
+    devices: null,
+    tenants: null,
+    settings: null,
+    updater: null
+  });
 
   const [selectedTenantId, setSelectedTenantId] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -371,6 +390,12 @@ export function App() {
     setTenants([]);
     setSettings(null);
     setUpdaterStatus(null);
+    fleetSignatureRef.current = {
+      devices: null,
+      tenants: null,
+      settings: null,
+      updater: null
+    };
     setSelectedDeviceId(null);
     setSelectedDeviceFallback(null);
     setSelectedTenantId('all');
@@ -483,7 +508,7 @@ export function App() {
     currentUser && currentUser.totp_enabled && currentUser.totp_confirmed === false
   );
 
-  const loadData = useCallback(async () => {
+  const loadFleetData = useCallback(async (isBackgroundRefresh = false) => {
     if (guestGrantId || isQuickSupportRoute || !currentUser || needsInitialMfaConfirm) return;
     try {
       const [devs, tens, sets, upd] = await Promise.all([
@@ -492,10 +517,22 @@ export function App() {
         fetchSettings().catch(() => null),
         checkIsSuperAdmin(currentUser) ? fetchUpdaterStatus().catch(() => null) : Promise.resolve(null)
       ]);
-      setDevices(devs);
-      setTenants(tens);
+      const nextDevicesSig = serializeSignature(devs);
+      if (!isBackgroundRefresh || nextDevicesSig === null || fleetSignatureRef.current.devices !== nextDevicesSig) {
+        fleetSignatureRef.current.devices = nextDevicesSig;
+        setDevices(devs);
+      }
+      const nextTenantsSig = serializeSignature(tens);
+      if (!isBackgroundRefresh || nextTenantsSig === null || fleetSignatureRef.current.tenants !== nextTenantsSig) {
+        fleetSignatureRef.current.tenants = nextTenantsSig;
+        setTenants(tens);
+      }
       if (sets) {
-        setSettings(sets);
+        const nextSettingsSig = serializeSignature(sets);
+        if (!isBackgroundRefresh || nextSettingsSig === null || fleetSignatureRef.current.settings !== nextSettingsSig) {
+          fleetSignatureRef.current.settings = nextSettingsSig;
+          setSettings(sets);
+        }
         if (
           !hasAutoCheckedOobe &&
           checkIsSuperAdmin(currentUser) &&
@@ -506,13 +543,21 @@ export function App() {
           setHasAutoCheckedOobe(true);
         }
       }
-      if (upd) setUpdaterStatus(upd);
+      if (upd) {
+        const nextUpdaterSig = serializeSignature(upd);
+        if (!isBackgroundRefresh || nextUpdaterSig === null || fleetSignatureRef.current.updater !== nextUpdaterSig) {
+          fleetSignatureRef.current.updater = nextUpdaterSig;
+          setUpdaterStatus(upd);
+        }
+      }
     } catch (err) {
       console.error('Error loading fleet data:', err);
     } finally {
-      setDevicesLoaded(true);
+      setDevicesLoaded((prev) => (prev ? prev : true));
     }
   }, [guestGrantId, isQuickSupportRoute, currentUser, needsInitialMfaConfirm, hasAutoCheckedOobe]);
+
+  const loadData = useCallback(() => loadFleetData(false), [loadFleetData]);
 
   useEffect(() => {
     if (!currentUser || needsInitialMfaConfirm || guestGrantId || isQuickSupportRoute) return;
@@ -545,12 +590,12 @@ export function App() {
     }
     const interval = setInterval(() => {
       if (!document.hidden) {
-        void loadData();
+        void loadFleetData(true);
       }
     }, 15000);
     const onVisibilityChange = () => {
       if (!document.hidden) {
-        void loadData();
+        void loadFleetData(true);
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -559,7 +604,7 @@ export function App() {
       clearInterval(interval);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [loadData, currentUser, needsInitialMfaConfirm, guestGrantId, isQuickSupportRoute, popoutMode, popoutDeviceId]);
+  }, [loadData, loadFleetData, currentUser, needsInitialMfaConfirm, guestGrantId, isQuickSupportRoute, popoutMode, popoutDeviceId]);
 
   const activeDeviceForDetail = selectedDeviceId
     ? devices.find((d) => d.id === selectedDeviceId) ||

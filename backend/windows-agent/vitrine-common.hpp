@@ -916,8 +916,8 @@ inline HttpResponse httpRequest(
     return resp;
   }
 
-  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.2.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.2.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.3.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.3.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!hSession) {
     resp.error = "WinHttpOpen failed";
     return resp;
@@ -1489,6 +1489,14 @@ inline bool isSafeDirectoryNoReparse(const std::wstring& path) {
          (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
 }
 
+inline bool isSafeWinSidString(const std::wstring& sid) {
+  if (sid.size() < 5 || sid[0] != L'S' || sid[1] != L'-') return false;
+  for (wchar_t ch : sid) {
+    if (!((ch >= L'0' && ch <= L'9') || ch == L'S' || ch == L'-')) return false;
+  }
+  return true;
+}
+
 inline bool hardenAdminOnlyAcl(const std::wstring& path) {
   return applySddlToPath(path, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
 }
@@ -1499,6 +1507,13 @@ inline bool grantUsersReadExecAcl(const std::wstring& path) {
 
 inline bool grantUsersModifyAcl(const std::wstring& path) {
   return applySddlToPath(path, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301BF;;;BU)");
+}
+
+inline bool grantUserSidReadExecAcl(const std::wstring& path, const std::wstring& userSidStr) {
+  if (!isSafeWinSidString(userSidStr)) return false;
+  // Protected DACL: SYSTEM & Administrators Full Control (FA), target userSidStr Read+Execute only (0x1200A9 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
+  std::wstring sddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200A9;;;" + userSidStr + L")";
+  return applySddlToPath(path, sddl.c_str());
 }
 
 inline bool ensureHardenedTrayDirs(
@@ -1576,7 +1591,7 @@ inline void registerUninstallEntry(const std::wstring& keyName, const std::wstri
   };
   putSz(L"DisplayName", displayName);
   putSz(L"Publisher", publisher);
-  putSz(L"DisplayVersion", L"3.2.0");
+  putSz(L"DisplayVersion", L"3.3.0");
   putSz(L"UninstallString", uninstallCmd);
   putSz(L"QuietUninstallString", uninstallCmd);
   putSz(L"InstallLocation", installDir);
@@ -1768,6 +1783,175 @@ struct ExecResult {
   bool launched = false;
 };
 
+/**
+ * Merges base double-NUL-terminated Unicode environment strings with envOverrides
+ * into a sorted double-NUL-terminated block suitable for CreateProcessW/CreateProcessAsUserW.
+ */
+inline void buildMergedEnvBlock(
+    const wchar_t* baseEnv,
+    const std::vector<std::pair<std::wstring, std::wstring>>& envOverrides,
+    std::wstring& outEnvBlock) {
+  outEnvBlock.clear();
+  std::vector<std::wstring> drivePrefixes;
+  std::vector<std::pair<std::wstring, std::wstring>> mergedVars;
+  if (baseEnv) {
+    const wchar_t* p = baseEnv;
+    while (*p) {
+      std::wstring entry(p);
+      p += entry.size() + 1;
+      size_t eq = entry.find(L'=');
+      if (eq == std::wstring::npos || eq == 0) {
+        drivePrefixes.push_back(std::move(entry));
+        continue;
+      }
+      std::wstring key = entry.substr(0, eq);
+      std::wstring val = entry.substr(eq + 1);
+      bool overridden = false;
+      for (const auto& kv : envOverrides) {
+        if (_wcsicmp(kv.first.c_str(), key.c_str()) == 0) {
+          overridden = true;
+          break;
+        }
+      }
+      if (!overridden) {
+        mergedVars.emplace_back(std::move(key), std::move(val));
+      }
+    }
+  }
+  for (const auto& kv : envOverrides) {
+    if (kv.first.empty() || kv.first.find(L'=') != std::wstring::npos || kv.first.find(L'\0') != std::wstring::npos) {
+      continue;
+    }
+    bool replaced = false;
+    for (auto& existing : mergedVars) {
+      if (_wcsicmp(existing.first.c_str(), kv.first.c_str()) == 0) {
+        existing.second = kv.second;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      mergedVars.emplace_back(kv.first, kv.second);
+    }
+  }
+  std::sort(mergedVars.begin(), mergedVars.end(),
+      [](const std::pair<std::wstring, std::wstring>& a, const std::pair<std::wstring, std::wstring>& b) {
+        return _wcsicmp(a.first.c_str(), b.first.c_str()) < 0;
+      });
+  for (const auto& d : drivePrefixes) {
+    outEnvBlock += d;
+    outEnvBlock.push_back(L'\0');
+  }
+  for (auto& kv : mergedVars) {
+    outEnvBlock += kv.first + L"=" + kv.second;
+    outEnvBlock.push_back(L'\0');
+    if (!kv.second.empty()) {
+      SecureZeroMemory(&kv.second[0], kv.second.size() * sizeof(wchar_t));
+    }
+  }
+  outEnvBlock.push_back(L'\0');
+  if (outEnvBlock.size() < 2) {
+    outEnvBlock.push_back(L'\0');
+  }
+}
+
+/**
+ * Resolves an executable filename against the PATH variable inside a double-NUL-terminated
+ * Unicode environment block (e.g., a target user's CreateEnvironmentBlock output).
+ */
+inline std::wstring resolveExeInEnvBlockPath(const void* pEnvBlock, const wchar_t* exeName) {
+  if (!pEnvBlock || !exeName || !*exeName) return L"";
+  const wchar_t* p = static_cast<const wchar_t*>(pEnvBlock);
+  std::wstring pathVal;
+  while (*p) {
+    std::wstring entry(p);
+    p += entry.size() + 1;
+    if (entry.size() > 5 && _wcsnicmp(entry.c_str(), L"PATH=", 5) == 0) {
+      pathVal = entry.substr(5);
+      break;
+    }
+  }
+  if (pathVal.empty()) return L"";
+  size_t start = 0;
+  while (start <= pathVal.size()) {
+    size_t semi = pathVal.find(L';', start);
+    std::wstring dir = (semi == std::wstring::npos)
+        ? pathVal.substr(start)
+        : pathVal.substr(start, semi - start);
+    while (!dir.empty() && (dir.front() == L' ' || dir.front() == L'"')) dir.erase(dir.begin());
+    while (!dir.empty() && (dir.back() == L' ' || dir.back() == L'"')) dir.pop_back();
+    if (!dir.empty() && dir != L".") {
+      std::wstring cand = joinPath(dir, exeName);
+      if (fileExists(cand)) return cand;
+    }
+    if (semi == std::wstring::npos) break;
+    start = semi + 1;
+  }
+  return L"";
+}
+
+/**
+ * Assigns a suspended child process to an optional Job Object, resumes it,
+ * drains its redirected output pipe up to timeoutMs, and closes all process/pipe/job handles.
+ */
+inline void waitAndCaptureProcess(
+    PROCESS_INFORMATION& pi,
+    HANDLE hJob,
+    HANDLE hRead,
+    DWORD timeoutMs,
+    ExecResult& r) {
+  if (hJob) {
+    AssignProcessToJobObject(hJob, pi.hProcess);
+    ResumeThread(pi.hThread);
+  }
+
+  r.launched = true;
+  uint64_t startTick = GetTickCount64();
+  char buf[4096];
+  auto drainPipe = [&](DWORD maxReads) {
+    DWORD avail = 0;
+    DWORD reads = 0;
+    while (reads < maxReads && PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+      DWORD got = 0;
+      if (!ReadFile(hRead, buf, sizeof(buf), &got, nullptr) || got == 0) break;
+      if (r.output.size() < 512 * 1024) r.output.append(buf, got);
+      ++reads;
+    }
+  };
+
+  while (true) {
+    drainPipe(64);
+    DWORD waitRes = WaitForSingleObject(pi.hProcess, 50);
+    if (waitRes == WAIT_OBJECT_0) {
+      drainPipe(0xFFFFFFFFu);
+      break;
+    }
+    if (GetTickCount64() - startTick > timeoutMs) {
+      if (hJob) {
+        TerminateJobObject(hJob, 124);
+        CloseHandle(hJob);
+        hJob = nullptr;
+      }
+      TerminateProcess(pi.hProcess, 124);
+      WaitForSingleObject(pi.hProcess, 1000);
+      r.output += "\n[Command timed out]";
+      r.exitCode = 124;
+      CloseHandle(hRead);
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+      return;
+    }
+  }
+
+  if (hJob) CloseHandle(hJob);
+  DWORD code = 0;
+  GetExitCodeProcess(pi.hProcess, &code);
+  r.exitCode = code;
+  CloseHandle(hRead);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+}
+
 inline ExecResult runProcessCapture(
     const std::wstring& cmdLine,
     bool wait = true,
@@ -1789,66 +1973,9 @@ inline ExecResult runProcessCapture(
   LPVOID pEnv = nullptr;
   DWORD creationFlags = CREATE_NO_WINDOW;
   if (!envOverrides.empty()) {
-    std::vector<std::wstring> drivePrefixes;
-    std::vector<std::pair<std::wstring, std::wstring>> mergedVars;
     LPWCH baseEnv = GetEnvironmentStringsW();
-    if (baseEnv) {
-      const wchar_t* p = baseEnv;
-      while (*p) {
-        std::wstring entry(p);
-        p += entry.size() + 1;
-        size_t eq = entry.find(L'=');
-        if (eq == std::wstring::npos || eq == 0) {
-          drivePrefixes.push_back(std::move(entry));
-          continue;
-        }
-        std::wstring key = entry.substr(0, eq);
-        std::wstring val = entry.substr(eq + 1);
-        bool overridden = false;
-        for (const auto& kv : envOverrides) {
-          if (_wcsicmp(kv.first.c_str(), key.c_str()) == 0) {
-            overridden = true;
-            break;
-          }
-        }
-        if (!overridden) {
-          mergedVars.emplace_back(std::move(key), std::move(val));
-        }
-      }
-      FreeEnvironmentStringsW(baseEnv);
-    }
-    for (const auto& kv : envOverrides) {
-      if (kv.first.empty() || kv.first.find(L'=') != std::wstring::npos || kv.first.find(L'\0') != std::wstring::npos) {
-        continue;
-      }
-      bool replaced = false;
-      for (auto& existing : mergedVars) {
-        if (_wcsicmp(existing.first.c_str(), kv.first.c_str()) == 0) {
-          existing.second = kv.second;
-          replaced = true;
-          break;
-        }
-      }
-      if (!replaced) {
-        mergedVars.emplace_back(kv.first, kv.second);
-      }
-    }
-    std::sort(mergedVars.begin(), mergedVars.end(),
-        [](const std::pair<std::wstring, std::wstring>& a, const std::pair<std::wstring, std::wstring>& b) {
-          return _wcsicmp(a.first.c_str(), b.first.c_str()) < 0;
-        });
-    for (const auto& d : drivePrefixes) {
-      envBlock += d;
-      envBlock.push_back(L'\0');
-    }
-    for (auto& kv : mergedVars) {
-      envBlock += kv.first + L"=" + kv.second;
-      envBlock.push_back(L'\0');
-      if (!kv.second.empty()) {
-        SecureZeroMemory(&kv.second[0], kv.second.size() * sizeof(wchar_t));
-      }
-    }
-    envBlock.push_back(L'\0');
+    buildMergedEnvBlock(baseEnv, envOverrides, envBlock);
+    if (baseEnv) FreeEnvironmentStringsW(baseEnv);
     pEnv = &envBlock[0];
     creationFlags |= CREATE_UNICODE_ENVIRONMENT;
   }
@@ -1887,61 +2014,128 @@ inline ExecResult runProcessCapture(
     return r;
   }
 
-  if (hJob) {
-    AssignProcessToJobObject(hJob, pi.hProcess);
-    ResumeThread(pi.hThread);
-  }
-
-  r.launched = true;
   if (!wait) {
+    r.launched = true;
     r.exitCode = 0;
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return r;
   }
 
-  uint64_t startTick = GetTickCount64();
-  char buf[4096];
-  while (true) {
-    DWORD avail = 0;
-    while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-      DWORD got = 0;
-      if (!ReadFile(hRead, buf, sizeof(buf), &got, nullptr) || got == 0) break;
-      if (r.output.size() < 512 * 1024) r.output.append(buf, got);
-    }
-    DWORD waitRes = WaitForSingleObject(pi.hProcess, 50);
-    if (waitRes == WAIT_OBJECT_0) {
-      while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-        DWORD got = 0;
-        if (!ReadFile(hRead, buf, sizeof(buf), &got, nullptr) || got == 0) break;
-        if (r.output.size() < 512 * 1024) r.output.append(buf, got);
-      }
-      break;
-    }
-    if (GetTickCount64() - startTick > timeoutMs) {
-      if (hJob) {
-        TerminateJobObject(hJob, 124);
-        CloseHandle(hJob);
-        hJob = nullptr;
-      }
-      TerminateProcess(pi.hProcess, 124);
-      WaitForSingleObject(pi.hProcess, 1000);
-      r.output += "\n[Command timed out]";
-      r.exitCode = 124;
-      CloseHandle(hRead);
-      CloseHandle(pi.hThread);
-      CloseHandle(pi.hProcess);
-      return r;
+  waitAndCaptureProcess(pi, hJob, hRead, timeoutMs, r);
+  return r;
+}
+
+/**
+ * Spawns a headless command under an acquired non-elevated user primary token with
+ * an isolated user environment block, SID-restricted redirected output pipe, and
+ * JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE enforcement.
+ */
+inline ExecResult runProcessAsUserCapture(
+    HANDLE hUserTok,
+    const std::wstring& userSidStr,
+    void* pUserEnv,
+    const std::wstring& workDir,
+    const std::wstring& cmdLine,
+    DWORD timeoutMs = 60000,
+    const std::vector<std::pair<std::wstring, std::wstring>>& envOverrides = {}) {
+  ExecResult r;
+  if (!hUserTok || !isSafeWinSidString(userSidStr) || cmdLine.empty()) {
+    r.exitCode = ERROR_ACCESS_DENIED;
+    r.output = "Invalid non-elevated user token context";
+    return r;
+  }
+
+  std::wstring pipeSddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + userSidStr + L")";
+  PSECURITY_DESCRIPTOR pPipeSd = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          pipeSddl.c_str(), SDDL_REVISION_1, &pPipeSd, nullptr) ||
+      !pPipeSd) {
+    r.exitCode = ERROR_ACCESS_DENIED;
+    r.output = "Failed constructing secure user pipe ACL";
+    return r;
+  }
+
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = pPipeSd;
+  sa.bInheritHandle = TRUE;
+
+  HANDLE hRead = nullptr, hWrite = nullptr;
+  if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
+    DWORD err = GetLastError();
+    LocalFree(pPipeSd);
+    r.exitCode = err ? err : ERROR_GEN_FAILURE;
+    return r;
+  }
+  LocalFree(pPipeSd);
+  pPipeSd = nullptr;
+  SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+  std::wstring envBlock;
+  LPVOID pEnv = pUserEnv;
+  if (!envOverrides.empty()) {
+    buildMergedEnvBlock(static_cast<const wchar_t*>(pUserEnv), envOverrides, envBlock);
+    pEnv = &envBlock[0];
+  } else if (!pEnv) {
+    // Never pass nullptr to CreateProcessAsUserW, which would inherit LocalSystem's environment
+    envBlock.assign(2, L'\0');
+    pEnv = &envBlock[0];
+  }
+
+  HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+  if (hJob) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+      CloseHandle(hJob);
+      hJob = nullptr;
     }
   }
 
-  if (hJob) CloseHandle(hJob);
-  DWORD code = 0;
-  GetExitCodeProcess(pi.hProcess, &code);
-  r.exitCode = code;
-  CloseHandle(hRead);
-  CloseHandle(pi.hThread);
-  CloseHandle(pi.hProcess);
+  DWORD creationFlags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+  if (hJob) creationFlags |= CREATE_SUSPENDED;
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+  si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+  si.wShowWindow = SW_HIDE;
+  si.hStdOutput = hWrite;
+  si.hStdError = hWrite;
+  si.hStdInput = nullptr;
+
+  PROCESS_INFORMATION pi{};
+  std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
+  mutableCmd.push_back(L'\0');
+
+  BOOL ok = CreateProcessAsUserW(
+      hUserTok,
+      nullptr,
+      mutableCmd.data(),
+      nullptr,
+      nullptr,
+      TRUE,
+      creationFlags,
+      pEnv,
+      workDir.empty() ? nullptr : workDir.c_str(),
+      &si,
+      &pi);
+
+  if (!envBlock.empty()) {
+    SecureZeroMemory(&envBlock[0], envBlock.size() * sizeof(wchar_t));
+    envBlock.clear();
+  }
+  CloseHandle(hWrite);
+  if (!ok) {
+    DWORD err = GetLastError();
+    if (hJob) CloseHandle(hJob);
+    CloseHandle(hRead);
+    r.exitCode = err ? err : ERROR_GEN_FAILURE;
+    return r;
+  }
+
+  waitAndCaptureProcess(pi, hJob, hRead, timeoutMs, r);
   return r;
 }
 
@@ -3238,8 +3432,8 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
   const std::string& osVer = hostInfo.osVer;
   std::string out = "{";
   out += "\"deviceId\":\"" + jsonEscape(deviceId) + "\",";
-  out += "\"companionVersion\":\"3.2.0\",";
-  out += "\"trayVersion\":\"3.2.0\",";
+  out += "\"companionVersion\":\"3.3.0\",";
+  out += "\"trayVersion\":\"3.3.0\",";
   out += "\"protocolVersion\":2,";
   out += "\"hostname\":\"" + jsonEscape(hostInfo.hostname) + "\",";
   out += "\"osType\":\"windows\",";

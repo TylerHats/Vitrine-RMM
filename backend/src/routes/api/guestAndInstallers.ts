@@ -579,6 +579,8 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
         deviceId,
         mode: mediaMode,
         technician: authz.grant.temp_username,
+        ownerUserId: authz.authMethod === 'guest_token' ? null : request.auth?.user?.id || null,
+        guestGrantId: authz.grant.id,
         recordingEnabled: true
       });
       db.prepare(`
@@ -1325,9 +1327,14 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
 
     const rawComp = String(query.component || '').trim().toLowerCase();
     const resolvedComponent = rawComp || 'companion';
-    if (!isTechAuth && resolvedToken?.isQuickSupportSession && resolvedComponent !== 'tray' && resolvedComponent !== 'quicksupport') {
+    const quickSupportAllowedComponents = new Set(['companion', 'tray', 'quicksupport']);
+    if (
+      !isTechAuth &&
+      resolvedToken?.isQuickSupportSession &&
+      !quickSupportAllowedComponents.has(resolvedComponent)
+    ) {
       return reply.status(403).send({
-        error: 'QuickSupport tokens may only download tray or quicksupport payloads.'
+        error: 'QuickSupport tokens may only download companion, tray, or quicksupport payloads.'
       });
     }
 

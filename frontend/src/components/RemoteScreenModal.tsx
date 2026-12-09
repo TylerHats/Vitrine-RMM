@@ -146,6 +146,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const viewerStageRef = useRef<HTMLDivElement | null>(null);
   const mediaWsRef = useRef<WebSocket | null>(null);
   const frameDimRef = useRef<{ w: number; h: number }>({ w: 1280, h: 720 });
+  const nativeFramesRef = useRef<number>(0);
   const lastMoveAtRef = useRef<number>(0);
   const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1011,6 +1012,15 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     Boolean(sessionDescriptor?.mediaWsPath) &&
     activeMode !== 'amt_kvm' &&
     activeMode !== 'amt_sol';
+  const amtToken = (() => {
+    if (activeMode !== 'amt_kvm' && activeMode !== 'amt_sol') return null;
+    if (sessionDescriptor?.mode !== activeMode && sessionDescriptor?.transport !== activeMode) return null;
+    const mediaPath = sessionDescriptor?.mediaWsPath;
+    if (!mediaPath) return null;
+    const queryIdx = mediaPath.indexOf('?');
+    if (queryIdx === -1) return null;
+    return new URLSearchParams(mediaPath.slice(queryIdx + 1)).get('amtToken') || null;
+  })();
   const liveStreamActive = isNativeWss || activeMode === 'amt_kvm' || activeMode === 'amt_sol' || Boolean(safeMeshRelayUrl);
 
   const sendMediaControl = useCallback((payload: Record<string, unknown>) => {
@@ -1034,6 +1044,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     let ws: WebSocket | null = null;
     const mediaPath = sessionDescriptor.mediaWsPath;
     const streamKey = `${mediaPath}:${sessionRetrySeq}:${isGuestPortal ? guestGrantId || '' : 'tech'}`;
+    nativeFramesRef.current = 0;
 
     (async () => {
       let query = '';
@@ -1054,6 +1065,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
 
       ws.onopen = () => {
         if (!cancelled) {
+          nativeFramesRef.current = 0;
           setNativeStreamState({
             key: streamKey,
             wsState: 'live',
@@ -1176,7 +1188,18 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               const ctx = canvas.getContext('2d');
               if (ctx) ctx.drawImage(bmp, 0, 0, w, h);
             }
+            nativeFramesRef.current += 1;
+            const frameCount = nativeFramesRef.current;
             setNativeStreamState((prev) => {
+              if (
+                prev.key === streamKey &&
+                prev.wsState === 'live' &&
+                prev.w === w &&
+                prev.h === h &&
+                prev.frames > 0
+              ) {
+                return prev;
+              }
               const base =
                 prev.key === streamKey
                   ? prev
@@ -1186,7 +1209,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 wsState: 'live',
                 w,
                 h,
-                frames: base.w === w && base.h === h ? base.frames : base.frames + 1
+                frames: frameCount
               };
             });
           } catch {
@@ -1733,9 +1756,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           style={{ flex: 1, position: 'relative', background: '#070b14', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
         >
           {activeMode === 'amt_kvm' ? (
-            <AmtKvmCanvas deviceId={device.id} hostname={device.hostname} />
+            <AmtKvmCanvas deviceId={device.id} hostname={device.hostname} amtToken={amtToken} />
           ) : activeMode === 'amt_sol' ? (
-            <AmtSolTerminal deviceId={device.id} hostname={device.hostname} />
+            <AmtSolTerminal deviceId={device.id} hostname={device.hostname} amtToken={amtToken} />
           ) : isNativeWss && effectiveConsentGranted ? (
             <>
               {/* Grouped Remote Session Control Toolbar (Theme-Aware & Organized at 1280px–1440px) */}

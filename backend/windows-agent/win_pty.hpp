@@ -152,9 +152,11 @@ class WinPtyManager {
         ? (L"\"" + cmdExe + L"\" /k")
         : (L"\"" + psExe + L"\" -NoLogo -NoExit");
 
-    bool wantUser = (toLowerAscii(runAs) == "user");
+    bool wantUser = (toLowerAscii(trimAscii(runAs)) == "user");
     DWORD curSess = 0;
-    ProcessIdToSessionId(GetCurrentProcessId(), &curSess);
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &curSess)) {
+      curSess = 0;
+    }
     HANDLE hUserTok = nullptr;
     std::wstring userCwd;
     void* pUserEnv = nullptr;
@@ -172,7 +174,7 @@ class WinPtyManager {
       LeaveCriticalSection(&sendLock_);
     };
 
-    if (wantUser && curSess == 0) {
+    if (wantUser && (isWinProcessElevated() || curSess == 0)) {
       if (!acquireActiveConsoleUserPrimaryToken(hUserTok, userCwd, pUserEnv, userSidStr)) {
         sendDirectPtyErrAndExit("\r\n[Vitrine PTY] No active desktop user session is logged on for User-context terminal.\r\n");
         return;
@@ -199,7 +201,7 @@ class WinPtyManager {
     sa.bInheritHandle = TRUE;
     PSECURITY_DESCRIPTOR pPipeSd = nullptr;
     if (useUserToken) {
-      if (userSidStr.empty()) {
+      if (userSidStr.empty() || !isSafeWinSidString(userSidStr)) {
         if (sess->hJob) CloseHandle(sess->hJob);
         destroyUserEnvBlock(pUserEnv);
         if (hUserTok) CloseHandle(hUserTok);
@@ -288,6 +290,7 @@ class WinPtyManager {
         destroyUserEnvBlock(pUserEnv);
         if (hUserTok) CloseHandle(hUserTok);
         delete sess;
+        sendDirectPtyErrAndExit("\r\n[Vitrine PTY] Failed allocating PTY pipes.\r\n");
         return;
       }
       SetHandleInformation(sess->hPipeInWrite, HANDLE_FLAG_INHERIT, 0);

@@ -23,6 +23,7 @@ import { sendHealthDigestSummaryIfDue } from '../smtp/index.js';
 import { dispatchScheduledQbrReportsIfDue } from '../reports/qbrPdf.js';
 import { evaluateScheduledAgentUpdates } from '../updater/agentRollout.js';
 import { addItflowTicketNote, getItflowRuntimeConfig, pullItflowTicketUpdates, syncAllItflowAssets } from '../itflow/index.js';
+import { anchorAuditChainTip } from '../audit/index.js';
 import { parseUtcSqlTimestampMs } from '../../utils/time.js';
 
 let fastTimer: ReturnType<typeof setInterval> | null = null;
@@ -31,6 +32,7 @@ let tickInProgress = false;
 let conditionTickInProgress = false;
 let itflowAssetSyncInProgress = false;
 let itflowTicketPullInProgress = false;
+let auditAnchorInProgress = false;
 let telemetrySampleInProgress = false;
 let scheduledBackupInProgress = false;
 const inFlightAutomationIds = new Set<string>();
@@ -52,6 +54,7 @@ registerDatabaseSwapHooks(
         telemetrySampleInProgress ||
         itflowAssetSyncInProgress ||
         itflowTicketPullInProgress ||
+        auditAnchorInProgress ||
         inFlightAutomationIds.size > 0)
     ) {
       await new Promise((r) => setTimeout(r, 50));
@@ -445,6 +448,51 @@ export async function runMaintenanceAndLifecycleTick(options?: {
         void runTicketPull();
       } else {
         await runTicketPull();
+      }
+    }
+  } catch {}
+
+  // 4e. Periodic External Audit Chain Anchoring
+  try {
+    const anchorCfg = db
+      .prepare(
+        'SELECT audit_anchor_enabled, audit_anchor_url, siem_endpoint_url, audit_anchor_interval_min, last_audit_anchor_at FROM settings WHERE id = 1'
+      )
+      .get() as
+      | {
+          audit_anchor_enabled?: number;
+          audit_anchor_url?: string;
+          siem_endpoint_url?: string;
+          audit_anchor_interval_min?: number;
+          last_audit_anchor_at?: string | null;
+        }
+      | undefined;
+
+    if (
+      anchorCfg &&
+      Number(anchorCfg.audit_anchor_enabled || 0) === 1 &&
+      (String(anchorCfg.audit_anchor_url || '').trim() || String(anchorCfg.siem_endpoint_url || '').trim()) &&
+      !auditAnchorInProgress
+    ) {
+      const intervalMin = Math.max(5, Math.min(10080, Number(anchorCfg.audit_anchor_interval_min || 60)));
+      const lastAnchorMs = anchorCfg.last_audit_anchor_at
+        ? parseUtcSqlTimestampMs(String(anchorCfg.last_audit_anchor_at))
+        : 0;
+      if (!lastAnchorMs || Number.isNaN(lastAnchorMs) || Date.now() - lastAnchorMs >= intervalMin * 60_000) {
+        auditAnchorInProgress = true;
+        const runAuditAnchor = async () => {
+          try {
+            await anchorAuditChainTip('system:scheduler', 'scheduled');
+          } catch {
+          } finally {
+            auditAnchorInProgress = false;
+          }
+        };
+        if (nonBlocking) {
+          void runAuditAnchor();
+        } else {
+          await runAuditAnchor();
+        }
       }
     }
   } catch {}

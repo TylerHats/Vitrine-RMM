@@ -1,4 +1,4 @@
-import { db } from '../../db/index.js';
+import { db, isDevicesFtsAvailable } from '../../db/index.js';
 import { isModuleEnabled } from '../modules/index.js';
 
 export type SearchMatchType = 'exact' | 'prefix' | 'contains' | 'fuzzy';
@@ -127,6 +127,16 @@ function buildSearchLikePatterns(qLower: string): string[] {
     add(qLower.slice(step * 2, step * 2 + 2));
   }
   return out;
+}
+
+function buildDevicesFtsMatchQuery(qRaw: string): string | null {
+  const parts = String(qRaw || '')
+    .trim()
+    .split(/\s+/)
+    .map((tok) => tok.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9._:/-]+$/g, ''))
+    .filter((tok) => tok.length >= 2 && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,63}$/.test(tok));
+  if (parts.length === 0) return null;
+  return parts.map((t) => `"${t}"*`).join(' ');
 }
 
 function buildLikeOrClause(expr: string, patterns: string[]): { sql: string; params: string[] } {
@@ -390,7 +400,36 @@ export function executeGlobalSearch(params: {
     }
   };
 
-  collectDevices(devLike.sql, devLike.params);
+  let ftsMatchedIds: string[] = [];
+  if (isDevicesFtsAvailable()) {
+    const ftsExpr = buildDevicesFtsMatchQuery(qRaw);
+    if (ftsExpr) {
+      try {
+        ftsMatchedIds = runTenantScopedQuery('d.tenant_id', (scope) =>
+          db
+            .prepare(
+              `SELECT f.device_id
+               FROM devices_fts f
+               JOIN devices d ON d.id = f.device_id
+               WHERE COALESCE(d.lifecycle_state, 'active') != 'archived'
+                 AND ${scope.sql}
+                 AND devices_fts MATCH ?`
+            )
+            .all(...scope.params, ftsExpr) as Array<{ device_id: string }>
+        ).map((r) => r.device_id);
+      } catch {
+        ftsMatchedIds = [];
+      }
+    }
+  }
+
+  if (ftsMatchedIds.length > 0) {
+    for (const chunk of chunkValues(ftsMatchedIds)) {
+      collectDevices(`d.id IN (${chunk.map(() => '?').join(',')})`, chunk);
+    }
+  } else {
+    collectDevices(devLike.sql, devLike.params);
+  }
   for (const chunk of chunkValues(preMatchedDevIds)) {
     collectDevices(`d.id IN (${chunk.map(() => '?').join(',')})`, chunk);
   }

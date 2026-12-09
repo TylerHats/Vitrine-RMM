@@ -12,14 +12,14 @@ import {
   type WindowsTemplateName
 } from './windowsPeBuilder.js';
 import {
-  buildDebianPackage,
-  buildRpmPackage,
+  buildLinuxDebPackageAsync,
+  buildLinuxRpmPackageAsync,
   buildDefaultBrandPng,
   buildLinuxInstallConfirmPy,
   resolveCompiledPosixBinary
 } from './linuxPackageBuilder.js';
 import {
-  buildMacosComponentPkg,
+  buildMacosPkgAsync,
   resolveCompiledMacosArtifacts,
   type MacosPackageFile
 } from './macosPackageBuilder.js';
@@ -902,7 +902,7 @@ export class InstallerGeneratorService {
       const pkgArch: 'amd64' | 'arm64' = options.arch === 'arm64' ? 'arm64' : 'amd64';
 
       if (!ctx.isQuickSupport && !ctx.isCompanionOnly && (linuxFormat === 'deb' || linuxFormat === 'rpm')) {
-        const pkgBuf = this.buildLinuxPackageInstaller(linuxFormat, pkgArch, linuxVariant, ctx);
+        const pkgBuf = await this.buildLinuxPackageInstaller(linuxFormat, pkgArch, linuxVariant, ctx);
         return {
           filename: `install-${ctx.serviceName.toLowerCase()}-${pkgArch}.${linuxFormat}`,
           contentType:
@@ -1057,7 +1057,7 @@ export class InstallerGeneratorService {
           ''
         ].join('\n');
 
-        const pkgBuf = buildMacosComponentPkg({
+        const pkgBuf = await buildMacosPkgAsync({
           identifier: `com.${slug}.agent`,
           version: APP_VERSION,
           installLocation: '/',
@@ -1195,12 +1195,12 @@ export class InstallerGeneratorService {
     return `${full}\necho "COMPANION_DEPLOY_OK"`;
   }
 
-  private buildLinuxPackageInstaller(
+  private async buildLinuxPackageInstaller(
     format: 'deb' | 'rpm',
     arch: 'amd64' | 'arm64',
     variant: 'desktop' | 'headless',
     ctx: ReturnType<InstallerGeneratorService['resolveInstallerContext']>
-  ): Buffer {
+  ): Promise<Buffer> {
     const cleanBrand = sanitizeSingleLine(ctx.resolvedTrayBrand || ctx.brandName, 'Vitrine RMM', 64);
     const slug = sanitizeIdentifier(ctx.serviceName, 'vitrineagent', 36).toLowerCase().replace(/[^a-z0-9-]/g, '') || 'vitrineagent';
     const pkgName = `${slug}-agent`;
@@ -1589,7 +1589,7 @@ export class InstallerGeneratorService {
       postrm
     };
 
-    return format === 'deb' ? buildDebianPackage(pkgSpec) : buildRpmPackage(pkgSpec);
+    return format === 'deb' ? buildLinuxDebPackageAsync(pkgSpec) : buildLinuxRpmPackageAsync(pkgSpec);
   }
 
   private generateLinuxInstaller(vars: {
@@ -1837,7 +1837,19 @@ export class InstallerGeneratorService {
       'BIN_ARCH="amd64"',
       'if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then BIN_ARCH="arm64"; fi',
       `BIN_DL_URL="$VITRINE_SERVER_URL/api/agent/binary?component=${binComponent}&arch=$BIN_ARCH&token=$ENROLLMENT_TOKEN"`,
-      'if http_get_file "$BIN_DL_URL" "$INSTALL_DIR/vitrine-agent" 2>/dev/null && [ -s "$INSTALL_DIR/vitrine-agent" ]; then',
+      'TMP_AGENT="$INSTALL_DIR/vitrine-agent.new.$$"',
+      'if http_get_file "$BIN_DL_URL" "$TMP_AGENT" 2>/dev/null && [ -s "$TMP_AGENT" ]; then',
+      '  chmod 755 "$TMP_AGENT"',
+      '  if "$TMP_AGENT" --version >/dev/null 2>&1; then',
+      '    mv -f "$TMP_AGENT" "$INSTALL_DIR/vitrine-agent"',
+      '    USE_NATIVE_BIN=1',
+      '  else',
+      '    rm -f "$TMP_AGENT"',
+      '  fi',
+      'else',
+      '  rm -f "$TMP_AGENT"',
+      'fi',
+      'if [ "$USE_NATIVE_BIN" = "0" ] && [ -s "$INSTALL_DIR/vitrine-agent" ]; then',
       '  chmod 755 "$INSTALL_DIR/vitrine-agent"',
       '  if "$INSTALL_DIR/vitrine-agent" --version >/dev/null 2>&1; then',
       '    USE_NATIVE_BIN=1',
@@ -2207,21 +2219,23 @@ export class InstallerGeneratorService {
       '',
       '# Attempt native universal macOS C++ binary first (supports WSS + HTTP fallback), retaining Python companion fallback',
       'USE_NATIVE_BIN=0',
-      'if [ -s "$INSTALL_DIR/vitrine-agent" ]; then',
+      'BIN_DL_URL="$VITRINE_SERVER_URL/api/agent/binary?component=macos&arch=universal&token=$ENROLLMENT_TOKEN"',
+      'TMP_AGENT="$INSTALL_DIR/vitrine-agent.new.$$"',
+      `if curl ${curlTlsFlag}-fsSL "$BIN_DL_URL" -o "$TMP_AGENT" 2>/dev/null && [ -s "$TMP_AGENT" ]; then`,
+      '  chmod 755 "$TMP_AGENT"',
+      '  if "$TMP_AGENT" --version >/dev/null 2>&1; then',
+      '    mv -f "$TMP_AGENT" "$INSTALL_DIR/vitrine-agent"',
+      '    USE_NATIVE_BIN=1',
+      '  else',
+      '    rm -f "$TMP_AGENT"',
+      '  fi',
+      'else',
+      '  rm -f "$TMP_AGENT"',
+      'fi',
+      'if [ "$USE_NATIVE_BIN" = "0" ] && [ -s "$INSTALL_DIR/vitrine-agent" ]; then',
       '  chmod 755 "$INSTALL_DIR/vitrine-agent"',
       '  if "$INSTALL_DIR/vitrine-agent" --version >/dev/null 2>&1; then',
       '    USE_NATIVE_BIN=1',
-      '  fi',
-      'fi',
-      'if [ "$USE_NATIVE_BIN" = "0" ]; then',
-      '  BIN_DL_URL="$VITRINE_SERVER_URL/api/agent/binary?component=macos&arch=universal&token=$ENROLLMENT_TOKEN"',
-      `  if curl ${curlTlsFlag}-fsSL "$BIN_DL_URL" -o "$INSTALL_DIR/vitrine-agent" 2>/dev/null && [ -s "$INSTALL_DIR/vitrine-agent" ]; then`,
-      '    chmod 755 "$INSTALL_DIR/vitrine-agent"',
-      '    if "$INSTALL_DIR/vitrine-agent" --version >/dev/null 2>&1; then',
-      '      USE_NATIVE_BIN=1',
-      '    else',
-      '      rm -f "$INSTALL_DIR/vitrine-agent"',
-      '    fi',
       '  fi',
       'fi',
       '',

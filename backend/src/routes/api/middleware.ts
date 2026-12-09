@@ -21,7 +21,8 @@ import {
   isTechnicianOrAbove,
   canUserAccessTenant,
   hasUserPermission,
-  extractAuthContext
+  extractAuthContext,
+  getCachedSettingsRow
 } from '../../services/auth/index.js';
 import { getWarrantyApiConfigurationSummary } from '../../services/warranty/index.js';
 
@@ -84,7 +85,7 @@ export function resolvePublicBaseUrl(request: FastifyRequest, settings?: { custo
 }
 
 export function resolveServerBaseOrigin(request: FastifyRequest): string | undefined {
-  const row = db.prepare('SELECT custom_domain FROM settings WHERE id = 1').get() as { custom_domain?: string } | undefined;
+  const row = getCachedSettingsRow<{ custom_domain?: string }>();
   const customDom = String(row?.custom_domain || '').trim();
   if (customDom) {
     return customDom.startsWith('http') ? customDom : `https://${customDom}`;

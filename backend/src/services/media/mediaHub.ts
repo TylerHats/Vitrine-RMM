@@ -19,6 +19,8 @@ export interface ActiveMediaSession {
   deviceId: string;
   mode: MediaSessionMode;
   technician: string;
+  ownerUserId?: string | null;
+  guestGrantId?: string | null;
   startedAt: number;
   lastFrameAt: number;
   width: number;
@@ -242,6 +244,8 @@ class MediaRelayHub {
     deviceId: string;
     mode: MediaSessionMode;
     technician: string;
+    ownerUserId?: string | null;
+    guestGrantId?: string | null;
     recordingEnabled: boolean;
     fps?: number;
     maxWidth?: number;
@@ -266,6 +270,8 @@ class MediaRelayHub {
       deviceId: opts.deviceId,
       mode: opts.mode,
       technician: initialActor,
+      ownerUserId: opts.ownerUserId ?? null,
+      guestGrantId: opts.guestGrantId ?? null,
       startedAt: Date.now(),
       lastFrameAt: 0,
       width: 0,
@@ -381,9 +387,12 @@ class MediaRelayHub {
         }
       });
 
-      proc.on('exit', () => {
+      proc.on('exit', (code, signal) => {
         if (sess.ffmpegProc === proc) {
           sess.ffmpegProc = null;
+        }
+        if (sess.recordingEnabled && !sess.closing && ((code !== null && code !== 0) || signal)) {
+          sess.ffmpegFailed = true;
         }
       });
 
@@ -1015,6 +1024,12 @@ class MediaRelayHub {
   }
 
   public async shutdown(): Promise<void> {
+    for (const sess of this.sessions.values()) {
+      if (sess.idleCloseTimer) {
+        clearTimeout(sess.idleCloseTimer);
+        sess.idleCloseTimer = undefined;
+      }
+    }
     const closingAll = Array.from(this.sessions.keys()).map((sid) =>
       this.closeMediaSession(sid, 'Server shutting down').catch(() => ({ saved: false }))
     );

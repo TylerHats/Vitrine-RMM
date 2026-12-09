@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import type { FastifyRequest, FastifyReply } from 'fastify';
-import { db } from '../../db/index.js';
+import { db, getDbMetadataGeneration } from '../../db/index.js';
 import {
   encryptVaultSecret,
   decryptVaultSecret,
@@ -101,6 +101,117 @@ export function getAuthEpoch(): number {
 
 export function bumpAuthEpoch(): void {
   authRevocationEpoch++;
+}
+
+function getMetadataCacheEpochKey(): string {
+  return `${authRevocationEpoch}:${getDbMetadataGeneration()}`;
+}
+
+let cachedSettingsEpochKey = '';
+let cachedSettingsRow: Record<string, any> | null = null;
+
+/**
+ * Return an epoch-cached snapshot of the `settings` singleton row, automatically
+ * invalidated on any DB write touching `settings`, `reopenDatabase()`, or `bumpAuthEpoch()`.
+ */
+export function getCachedSettingsRow<T = Record<string, any>>(): T {
+  const epochKey = getMetadataCacheEpochKey();
+  if (cachedSettingsEpochKey === epochKey && cachedSettingsRow) {
+    return { ...cachedSettingsRow } as T;
+  }
+  try {
+    const row = db.prepare('SELECT * FROM settings WHERE id = 1').get() as Record<string, any> | undefined;
+    if (row) {
+      cachedSettingsRow = row;
+      cachedSettingsEpochKey = epochKey;
+      return { ...row } as T;
+    }
+  } catch {
+    // Ignore missing settings table/columns during initial bootstrap
+  }
+  return {} as T;
+}
+
+interface CachedCustomRoleEntry {
+  id: string;
+  name: string;
+  base_tier: string;
+  permissions: string[] | null;
+  allowed_tenant_ids: string[];
+  is_system: number;
+}
+
+let cachedCustomRolesEpochKey = '';
+let cachedCustomRolesById: Map<string, CachedCustomRoleEntry> | null = null;
+let cachedSystemRolesByTier: Map<string, CachedCustomRoleEntry> | null = null;
+
+function getCachedCustomRoles(): {
+  byId: Map<string, CachedCustomRoleEntry>;
+  systemByTier: Map<string, CachedCustomRoleEntry>;
+} {
+  const epochKey = getMetadataCacheEpochKey();
+  if (cachedCustomRolesEpochKey === epochKey && cachedCustomRolesById && cachedSystemRolesByTier) {
+    return { byId: cachedCustomRolesById, systemByTier: cachedSystemRolesByTier };
+  }
+  const byId = new Map<string, CachedCustomRoleEntry>();
+  const systemByTier = new Map<string, CachedCustomRoleEntry>();
+  try {
+    const rows = db
+      .prepare(
+        `SELECT id, name, base_tier, permissions_json, allowed_tenant_ids_json, is_system
+         FROM custom_roles
+         ORDER BY CASE id
+           WHEN 'role-senior-tech' THEN 0
+           WHEN 'role-security-auditor' THEN 0
+           WHEN 'role-client-admin' THEN 0
+           ELSE 1
+         END, rowid ASC`
+      )
+      .all() as Array<{
+        id: string;
+        name: string;
+        base_tier?: string;
+        permissions_json?: string | null;
+        allowed_tenant_ids_json?: string | null;
+        is_system?: number;
+      }>;
+    for (const r of rows) {
+      let perms: string[] | null = null;
+      let tenants: string[] = [];
+      try {
+        if (r.permissions_json) {
+          const parsed = JSON.parse(r.permissions_json);
+          if (Array.isArray(parsed)) perms = parsed;
+        }
+      } catch {}
+      try {
+        if (r.allowed_tenant_ids_json) {
+          const parsed = JSON.parse(r.allowed_tenant_ids_json);
+          if (Array.isArray(parsed)) tenants = parsed;
+        }
+      } catch {}
+      const entry: CachedCustomRoleEntry = {
+        id: r.id,
+        name: r.name,
+        base_tier: String(r.base_tier || '').trim().toLowerCase(),
+        permissions: perms,
+        allowed_tenant_ids: tenants,
+        is_system: Number(r.is_system || 0)
+      };
+      byId.set(r.id, entry);
+      if (entry.is_system === 1 && entry.base_tier && !systemByTier.has(entry.base_tier)) {
+        systemByTier.set(entry.base_tier, entry);
+      }
+    }
+    if (rows.length > 0) {
+      cachedCustomRolesById = byId;
+      cachedCustomRolesEpochKey = epochKey;
+      cachedSystemRolesByTier = systemByTier;
+    }
+  } catch {
+    // Ignore missing custom_roles table during bootstrap
+  }
+  return { byId, systemByTier };
 }
 
 // Background sweep so expired nonces, idle rate buckets, and stale sessions are reclaimed
@@ -487,7 +598,7 @@ export async function setupInitialSuperAdmin(params: {
     throw new Error('Administrator password must be at least 10 characters.');
   }
 
-  const settings = (db.prepare('SELECT brand_name FROM settings WHERE id = 1').get() || {}) as { brand_name?: string };
+  const settings = getCachedSettingsRow<{ brand_name?: string }>();
   const issuer = settings.brand_name || 'Vitrine RMM';
   const totpSecret = generateRandomBase32(20);
   const otpAuthUri = buildOtpAuthUri(username, issuer, totpSecret);
@@ -560,7 +671,7 @@ function sha256Hex(val: string): string {
 
 export function getConfiguredSessionTtlMs(): { ttlMs: number; isIdleTimeout: boolean } {
   try {
-    const row = db.prepare('SELECT * FROM settings WHERE id = 1').get() as Record<string, any> | undefined;
+    const row = getCachedSettingsRow<Record<string, any>>();
     const rawIdle = row?.session_idle_timeout_min;
     const rawAbs = row?.session_timeout_min;
     const chosen =
@@ -739,42 +850,16 @@ export function hydrateUserRow(row: any): AuthenticatedUser {
   const normalizedRole = String(row.role || '').trim().toLowerCase();
 
   if (row.custom_role_id) {
-    try {
-      const cr = db
-        .prepare('SELECT name, base_tier, permissions_json, allowed_tenant_ids_json FROM custom_roles WHERE id = ?')
-        .get(row.custom_role_id) as any;
-      if (cr) {
-        customRoleName = cr.name;
-        if (cr.permissions_json) customPerms = JSON.parse(cr.permissions_json);
-        if (cr.allowed_tenant_ids_json) allowedTenants = JSON.parse(cr.allowed_tenant_ids_json);
-      }
-    } catch {
-      // Ignore missing custom_roles table during bootstrap
+    const cr = getCachedCustomRoles().byId.get(row.custom_role_id);
+    if (cr) {
+      customRoleName = cr.name;
+      if (cr.permissions) customPerms = [...cr.permissions];
+      if (cr.allowed_tenant_ids.length > 0) allowedTenants = [...cr.allowed_tenant_ids];
     }
   } else if (!isSuperAdminRole(row.role) && normalizedRole !== 'client_admin') {
-    try {
-      const builtInRole = db
-        .prepare(`
-          SELECT permissions_json
-          FROM custom_roles
-          WHERE is_system = 1 AND base_tier = ?
-          ORDER BY CASE id
-            WHEN 'role-senior-tech' THEN 0
-            WHEN 'role-security-auditor' THEN 0
-            WHEN 'role-client-admin' THEN 0
-            ELSE 1
-          END, rowid ASC
-          LIMIT 1
-        `)
-        .get(normalizedRole) as { permissions_json?: string } | undefined;
-      if (builtInRole?.permissions_json) {
-        const parsed = JSON.parse(builtInRole.permissions_json);
-        if (Array.isArray(parsed)) {
-          customPerms = parsed;
-        }
-      }
-    } catch {
-      // Ignore during bootstrap
+    const builtInRole = getCachedCustomRoles().systemByTier.get(normalizedRole);
+    if (builtInRole?.permissions) {
+      customPerms = [...builtInRole.permissions];
     }
   }
 
@@ -1455,7 +1540,7 @@ export function getOrEnrollUserMfaDetails(
     .get(userId) as any;
   if (!userRow) throw new Error('User not found');
 
-  const settings = (db.prepare('SELECT brand_name FROM settings WHERE id = 1').get() || {}) as any;
+  const settings = getCachedSettingsRow<{ brand_name?: string }>();
   let secret = decryptVaultSecret(userRow.totp_secret);
   let newPlainRecoveryCodes: string[] | undefined;
 
@@ -1533,4 +1618,100 @@ export function verifyGuestPortalRequest(req: FastifyRequest, expectedGrantId: s
   if (!raw) return false;
   const payload = hmacVerifyToken<{ scope?: string; grantId?: string }>(raw);
   return Boolean(payload && payload.scope === 'guest_portal' && payload.grantId === expectedGrantId);
+}
+
+// ============================================================================
+// Single-Use Intel AMT WebSocket Authorization Tokens (Consent-Gated)
+// ============================================================================
+export type AmtWsMode = 'amt_kvm' | 'amt_sol';
+
+interface AmtWsTokenRecord {
+  deviceId: string;
+  userId: string;
+  mode: AmtWsMode;
+  expiresAt: number;
+}
+
+const AMT_WS_TOKEN_TTL_MS = 2 * 60 * 1000;
+const MAX_AMT_WS_TOKENS = 5_000;
+const amtTokensMap = new Map<string, AmtWsTokenRecord>();
+
+function pruneAmtTokensMap(nowMs: number): void {
+  for (const [k, rec] of amtTokensMap.entries()) {
+    if (rec.expiresAt <= nowMs) amtTokensMap.delete(k);
+  }
+  while (amtTokensMap.size >= MAX_AMT_WS_TOKENS) {
+    const oldest = amtTokensMap.keys().next().value;
+    if (oldest === undefined) break;
+    amtTokensMap.delete(oldest);
+  }
+}
+
+/**
+ * Mint a single-use, 2-minute TTL authorization token binding an AMT KVM/SOL WebSocket
+ * upgrade to the exact device, AMT mode, and authenticated user that passed consent gating.
+ */
+export function issueAmtWsToken(params: {
+  deviceId: string;
+  userId: string;
+  mode: AmtWsMode;
+}): string {
+  const now = Date.now();
+  pruneAmtTokensMap(now);
+  const jti = crypto.randomBytes(16).toString('hex');
+  const expiresAt = now + AMT_WS_TOKEN_TTL_MS;
+  amtTokensMap.set(jti, {
+    deviceId: params.deviceId,
+    userId: params.userId,
+    mode: params.mode,
+    expiresAt
+  });
+  return hmacSignToken({
+    scope: 'amt_ws',
+    jti,
+    deviceId: params.deviceId,
+    userId: params.userId,
+    mode: params.mode,
+    exp: expiresAt
+  });
+}
+
+/**
+ * Verify and consume a single-use AMT WebSocket authorization token.
+ */
+export function consumeAmtWsToken(
+  token: string,
+  deviceId: string,
+  mode: AmtWsMode,
+  userId: string
+): boolean {
+  if (!token || !deviceId || !userId) return false;
+  const payload = hmacVerifyToken<{
+    scope?: string;
+    jti?: string;
+    deviceId?: string;
+    userId?: string;
+    mode?: string;
+  }>(token);
+  if (
+    !payload ||
+    payload.scope !== 'amt_ws' ||
+    !payload.jti ||
+    payload.deviceId !== deviceId ||
+    payload.mode !== mode ||
+    payload.userId !== userId
+  ) {
+    return false;
+  }
+  const now = Date.now();
+  pruneAmtTokensMap(now);
+  const record = amtTokensMap.get(payload.jti);
+  if (!record) return false;
+  amtTokensMap.delete(payload.jti);
+  return (
+    record.expiresAt > now &&
+    record.deviceId === deviceId &&
+    record.mode === mode &&
+    record.userId === userId
+  );
 }

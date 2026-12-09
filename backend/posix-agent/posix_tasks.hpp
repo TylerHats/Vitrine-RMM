@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -314,32 +315,62 @@ inline std::string getTrayDir(const JsonVal& cfg, const JsonVal& ident, const st
   return "/var/lib/" + getServiceSlug(cfg, ident) + "/tray";
 }
 
+inline int openVerifiedDirFd(const std::string& dirPath, struct stat* outSt = nullptr) {
+  if (dirPath.empty()) return -1;
+  int flags = O_RDONLY | O_NOFOLLOW;
+#ifdef O_DIRECTORY
+  flags |= O_DIRECTORY;
+#endif
+#ifdef O_CLOEXEC
+  flags |= O_CLOEXEC;
+#endif
+  int fd = ::open(dirPath.c_str(), flags);
+  if (fd < 0) return -1;
+  setFdCloexec(fd);
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    ::close(fd);
+    return -1;
+  }
+  if (outSt) *outSt = st;
+  return fd;
+}
+
 inline bool ensureRootOwnedInboxDir(const std::string& inboxDir, bool isQuickSupport) {
   ensureDir(inboxDir, isQuickSupport ? 0700 : 0755);
   struct stat st{};
-  if (::lstat(inboxDir.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return false;
+  int fd = openVerifiedDirFd(inboxDir, &st);
+  if (fd < 0) return false;
   if (isQuickSupport) {
-    ::chmod(inboxDir.c_str(), 0700);
-    return true;
+    bool ok = (::fchmod(fd, 0700) == 0);
+    ::close(fd);
+    return ok;
   }
+  bool ok = true;
   if (::geteuid() == 0) {
-    if (st.st_uid != 0) (void)::chown(inboxDir.c_str(), 0, 0);
-    ::chmod(inboxDir.c_str(), 0755);
+    if (st.st_uid != 0 || st.st_gid != 0) {
+      if (::fchown(fd, 0, 0) != 0) ok = false;
+    }
+    if (::fchmod(fd, 0755) != 0) ok = false;
   }
-  return true;
+  ::close(fd);
+  return ok;
 }
 
 inline bool ensureUserOwnedOutboxDir(const std::string& outboxDir, bool isQuickSupport, const PosixGuiSession* guiSess) {
   ensureDir(outboxDir, 0700);
   struct stat st{};
-  if (::lstat(outboxDir.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return false;
+  int fd = openVerifiedDirFd(outboxDir, &st);
+  if (fd < 0) return false;
+  bool ok = true;
   if (!isQuickSupport && ::geteuid() == 0 && guiSess && guiSess->uid != 0) {
     if (st.st_uid != guiSess->uid || st.st_gid != guiSess->gid) {
-      (void)::chown(outboxDir.c_str(), guiSess->uid, guiSess->gid);
+      if (::fchown(fd, guiSess->uid, guiSess->gid) != 0) ok = false;
     }
   }
-  ::chmod(outboxDir.c_str(), 0700);
-  return true;
+  if (::fchmod(fd, 0700) != 0) ok = false;
+  ::close(fd);
+  return ok;
 }
 
 inline void writeAgentStatusFile(
@@ -1497,7 +1528,7 @@ inline bool performPosixOtaUpdate(
   std::string relUrl = payload.getStr("url", "/api/agent/ota-binary/" + plat);
   std::string expectedSha256 = payload.getStr("sha256");
   bool autoRb = payload.getBool("autoRollback", true);
-  std::string targetVer = payload.getStr("targetVersion", "3.2.0");
+  std::string targetVer = payload.getStr("targetVersion", "3.3.0");
 
   std::string binBody;
   if (!fetchAndVerifyPosixOtaFile(srvUrl, token, relUrl, expectedSha256, 4096, allowSelfSigned, binBody, outErr)) {
@@ -1552,7 +1583,7 @@ inline bool performPosixOtaUpdate(
   }
 
   writeTextFileAtomic(baseDir + "/ota-pending.json",
-      "{\"previousVersion\":\"3.2.0-posix\",\"targetVersion\":\"" + jsonEscape(targetVer) +
+      "{\"previousVersion\":\"3.3.0-posix\",\"targetVersion\":\"" + jsonEscape(targetVer) +
           "\",\"attempts\":0,\"hasTrayPrev\":" + std::string(hasTrayPrev ? "true" : "false") +
           ",\"autoRollback\":" + std::string(autoRb ? "true" : "false") + "}",
       0644);
@@ -2168,6 +2199,62 @@ inline bool isProtectedFsDeletePath(const std::string& p) {
   return false;
 }
 
+inline std::map<std::string, std::string> extractSafeRpcEnv(const JsonVal& msg) {
+  std::map<std::string, std::string> rpcEnv;
+  if (const JsonVal* envObj = msg.get("env"); envObj && envObj->type == JsonVal::J_OBJ) {
+    for (const auto& kv : envObj->objVal) {
+      if (isSafeRpcEnvKey(kv.first)) {
+        rpcEnv[kv.first] = (kv.second.type == JsonVal::J_STR) ? kv.second.strVal : serializeJson(kv.second);
+      }
+    }
+  }
+  return rpcEnv;
+}
+
+inline void executeRpcCommand(
+    const std::string& cmd,
+    const std::string& sh,
+    const std::string& runAs,
+    const std::map<std::string, std::string>& rpcEnv,
+    int timeoutSec,
+    int& outExitCode,
+    std::string& outStdout,
+    std::string& outStderr,
+    const std::atomic<bool>* cancelFlag = nullptr) {
+  outExitCode = 1;
+  outStdout.clear();
+  outStderr.clear();
+  if (cmd.empty()) {
+    outStderr = "Empty RPC command";
+    return;
+  }
+  if (runAs == "user" && ::geteuid() == 0) {
+    PosixGuiSession guiSess;
+    if (!resolveActiveGuiSession(guiSess)) {
+      outStderr = "No active non-root GUI user session for runAs=user";
+      return;
+    }
+    runCommandWithTimeout(cmd, sh, rpcEnv, timeoutSec, outExitCode, outStdout, outStderr, true, cancelFlag, &guiSess);
+    return;
+  }
+  runCommandWithTimeout(cmd, sh, rpcEnv, timeoutSec, outExitCode, outStdout, outStderr, true, cancelFlag, nullptr);
+}
+
+inline std::string buildRpcResponseJson(
+    const std::string& reqId,
+    int ec,
+    const std::string& so,
+    const std::string& se) {
+  std::ostringstream resp;
+  resp << "{\"type\":\"rpc_response\""
+       << ",\"reqId\":\"" << jsonEscape(reqId) << "\""
+       << ",\"requestId\":\"" << jsonEscape(reqId) << "\""
+       << ",\"exitCode\":" << ec
+       << ",\"stdout\":\"" << jsonEscape(so) << "\""
+       << ",\"stderr\":\"" << jsonEscape(se) << "\"}";
+  return resp.str();
+}
+
 class PosixAsyncDispatcher {
  public:
   explicit PosixAsyncDispatcher(WsClient* ws) : ws_(ws) {}
@@ -2216,40 +2303,15 @@ class PosixAsyncDispatcher {
     }
     if (reqId.empty()) return;
 
-    std::map<std::string, std::string> rpcEnv;
-    if (const JsonVal* envObj = msg.get("env"); envObj && envObj->type == JsonVal::J_OBJ) {
-      for (const auto& kv : envObj->objVal) {
-        if (isSafeRpcEnvKey(kv.first)) {
-          rpcEnv[kv.first] = (kv.second.type == JsonVal::J_STR) ? kv.second.strVal : serializeJson(kv.second);
-        }
-      }
-    }
+    std::map<std::string, std::string> rpcEnv = extractSafeRpcEnv(msg);
 
     spawnWorker([this, reqId, cmd, sh, runAs, timeoutSec, rpcEnv]() {
       int ec = 1;
       std::string so, se;
-      if (cmd.empty()) {
-        se = "Empty RPC command";
-      } else if (runAs == "user" && ::geteuid() == 0) {
-        PosixGuiSession guiSess;
-        if (!resolveActiveGuiSession(guiSess)) {
-          se = "No active non-root GUI user session for runAs=user";
-        } else {
-          runCommandWithTimeout(cmd, sh, rpcEnv, timeoutSec, ec, so, se, true, &stopping_, &guiSess);
-        }
-      } else {
-        runCommandWithTimeout(cmd, sh, rpcEnv, timeoutSec, ec, so, se, true, &stopping_, nullptr);
-      }
+      executeRpcCommand(cmd, sh, runAs, rpcEnv, timeoutSec, ec, so, se, &stopping_);
 
       if (stopping_.load() || !ws_ || !ws_->connected.load()) return;
-      std::ostringstream resp;
-      resp << "{\"type\":\"rpc_response\""
-           << ",\"reqId\":\"" << jsonEscape(reqId) << "\""
-           << ",\"requestId\":\"" << jsonEscape(reqId) << "\""
-           << ",\"exitCode\":" << ec
-           << ",\"stdout\":\"" << jsonEscape(so) << "\""
-           << ",\"stderr\":\"" << jsonEscape(se) << "\"}";
-      ws_->sendText(resp.str());
+      ws_->sendText(buildRpcResponseJson(reqId, ec, so, se));
     });
   }
 
@@ -2974,34 +3036,21 @@ inline void handleRpcExec(WsClient& ws, const JsonVal& msg) {
   if (reqId.empty()) reqId = msg.getStr("requestId");
   std::string cmd = msg.getStr("command");
   std::string sh = msg.getStr("shell", "bash");
-  int timeoutSec = static_cast<int>(msg.getInt("timeoutSec", 20));
+  std::string runAs = toLowerAscii(trimStr(msg.getStr("runAs", "system")));
+  int timeoutSec = static_cast<int>(msg.getInt("timeoutSec", 0));
+  if (timeoutSec <= 0) {
+    int64_t tMs = msg.getInt("timeoutMs", 20000);
+    timeoutSec = static_cast<int>(std::max<int64_t>(2, (tMs + 999) / 1000));
+  }
   if (reqId.empty()) return;
 
-  std::map<std::string, std::string> rpcEnv;
-  if (const JsonVal* envObj = msg.get("env"); envObj && envObj->type == JsonVal::J_OBJ) {
-    for (const auto& kv : envObj->objVal) {
-      if (isSafeRpcEnvKey(kv.first)) {
-        rpcEnv[kv.first] = (kv.second.type == JsonVal::J_STR) ? kv.second.strVal : serializeJson(kv.second);
-      }
-    }
-  }
+  std::map<std::string, std::string> rpcEnv = extractSafeRpcEnv(msg);
 
   int ec = 1;
   std::string so, se;
-  if (!cmd.empty()) {
-    runCommandWithTimeout(cmd, sh, rpcEnv, timeoutSec, ec, so, se, true);
-  } else {
-    se = "Empty RPC command";
-  }
+  executeRpcCommand(cmd, sh, runAs, rpcEnv, timeoutSec, ec, so, se);
 
-  std::ostringstream resp;
-  resp << "{\"type\":\"rpc_response\""
-       << ",\"reqId\":\"" << jsonEscape(reqId) << "\""
-       << ",\"requestId\":\"" << jsonEscape(reqId) << "\""
-       << ",\"exitCode\":" << ec
-       << ",\"stdout\":\"" << jsonEscape(so) << "\""
-       << ",\"stderr\":\"" << jsonEscape(se) << "\"}";
-  ws.sendText(resp.str());
+  ws.sendText(buildRpcResponseJson(reqId, ec, so, se));
 }
 
 }  // namespace vitrine_posix

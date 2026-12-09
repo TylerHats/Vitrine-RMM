@@ -1,5 +1,6 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { db } from '../../db/index.js';
+import { db, getDbMetadataGeneration } from '../../db/index.js';
+import { getAuthEpoch } from '../auth/index.js';
 
 export type FeatureModuleKey =
   | 'backups'
@@ -116,12 +117,28 @@ export function parseEnabledModules(raw?: string | Record<string, unknown> | nul
   return result;
 }
 
+let cachedModulesEpochKey = '';
+let cachedModulesSnapshot: EnabledModulesMap | null = null;
+
+/**
+ * Return parsed feature module flags cached by `${getAuthEpoch()}:${getDbMetadataGeneration()}`.
+ */
 export function getEnabledModules(): EnabledModulesMap {
+  const epochKey = `${getAuthEpoch()}:${getDbMetadataGeneration()}`;
+  if (cachedModulesEpochKey === epochKey && cachedModulesSnapshot) {
+    return { ...cachedModulesSnapshot };
+  }
   try {
     const row = db.prepare('SELECT enabled_modules_json FROM settings WHERE id = 1').get() as
       | { enabled_modules_json?: string | null }
       | undefined;
-    return parseEnabledModules(row?.enabled_modules_json);
+    if (row) {
+      const parsed = parseEnabledModules(row.enabled_modules_json);
+      cachedModulesSnapshot = parsed;
+      cachedModulesEpochKey = epochKey;
+      return { ...parsed };
+    }
+    return { ...DEFAULT_ENABLED_MODULES };
   } catch {
     return { ...DEFAULT_ENABLED_MODULES };
   }

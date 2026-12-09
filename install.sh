@@ -200,7 +200,7 @@ ensure_data_subdirs() {
     fi
 }
 
-APP_VERSION="$(node -p "try { require('./package.json').version || require('./backend/package.json').version } catch { '3.2.0' }" 2>/dev/null || echo "3.2.0")"
+APP_VERSION="$(node -p "try { require('./package.json').version || require('./backend/package.json').version } catch { '3.3.0' }" 2>/dev/null || echo "3.3.0")"
 
 LOCAL_MS2_FOUND=0
 LOCAL_MS2_DIR=""

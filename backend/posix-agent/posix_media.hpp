@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <dirent.h>
 #include <fcntl.h>
 #include <mutex>
@@ -375,9 +376,12 @@ class PosixMediaManager {
   };
   std::vector<InboundEv> inputEvents;
 
+  PosixMediaManager() = default;
   ~PosixMediaManager() {
     stop();
   }
+  PosixMediaManager(const PosixMediaManager&) = delete;
+  PosixMediaManager& operator=(const PosixMediaManager&) = delete;
 
   void sendStatus(
       const std::string& sid,
@@ -386,7 +390,7 @@ class PosixMediaManager {
       const std::string& ghostDisp = "",
       const std::string& displaysJson = "",
       int activeMonitorIdx = -2) {
-    if (!wsPtr || !wsPtr->connected) return;
+    if (!wsPtr || !wsPtr->connected.load()) return;
     std::string j = "{\"type\":\"media_status\",\"sessionId\":\"" + jsonEscape(sid) +
         "\",\"state\":\"" + jsonEscape(state) + "\",\"detail\":\"" + jsonEscape(detail) + "\"";
     if (!ghostDisp.empty()) j += ",\"ghostDesktop\":\"" + jsonEscape(ghostDisp) + "\"";
@@ -398,9 +402,11 @@ class PosixMediaManager {
 
   void start(WsClient* ws, const JsonVal& msg) {
     stop();
+    if (!ws) return;
+    std::string sid = msg.getStr("sessionId");
+    if (sid.empty()) return;
     wsPtr = ws;
-    sessionId = msg.getStr("sessionId");
-    if (sessionId.empty()) return;
+    sessionId = std::move(sid);
 
     mode = msg.getStr("mode", "interactive");
     targetFps.store(static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(24, msg.getInt("fps", 12)))));
@@ -417,17 +423,18 @@ class PosixMediaManager {
       pendingInitialGhostApp = (mode == "ghost");
     }
 
-    stopReq = false;
+    stopReq.store(false);
     worker = std::thread(&PosixMediaManager::runLoop, this);
   }
 
   void stop() {
-    stopReq = true;
+    stopReq.store(true);
     if (worker.joinable()) {
       worker.join();
     }
     cleanupGhostProcesses();
     sessionId.clear();
+    wsPtr = nullptr;
   }
 
   void handleControl(const JsonVal& msg, const std::string& mtype) {
@@ -440,7 +447,7 @@ class PosixMediaManager {
       std::string cmd = trimStr(msg.getStr("command"));
       if (cmd.empty()) cmd = trimStr(msg.getStr("app", "terminal"));
       std::lock_guard<std::mutex> lk(queueMtx);
-      pendingLaunches.push_back(cmd);
+      if (pendingLaunches.size() < 64) pendingLaunches.push_back(cmd);
       return;
     }
     if (mtype == "set_quality") {
@@ -527,19 +534,43 @@ class PosixMediaManager {
   }
 
   static bool writeFdAll(int fd, const char* buf, size_t len) {
+    if (fd < 0) return false;
     size_t off = 0;
     while (off < len) {
       ssize_t w = ::write(fd, buf + off, len - off);
       if (w > 0) {
         off += static_cast<size_t>(w);
-      } else if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+      } else if (w < 0 && errno == EINTR) {
+        continue;
+      } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
         struct pollfd pfd{fd, POLLOUT, 0};
-        if (::poll(&pfd, 1, 500) <= 0) return false;
+        int pr = 0;
+        do {
+          pr = ::poll(&pfd, 1, 500);
+        } while (pr < 0 && errno == EINTR);
+        if (pr <= 0) return false;
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) return false;
+        if ((pfd.revents & POLLHUP) != 0 && (pfd.revents & POLLOUT) == 0) return false;
       } else {
         return false;
       }
     }
     return true;
+  }
+
+  static void waitOrKillChild(pid_t pid, int graceMs, bool killGroup = false) {
+    if (pid <= 0) return;
+    int iters = std::max(1, graceMs / 25);
+    for (int i = 0; i < iters; ++i) {
+      int st = 0;
+      pid_t r = ::waitpid(pid, &st, WNOHANG);
+      if (r == pid || r < 0) return;
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    if (killGroup) ::kill(-pid, SIGKILL);
+    ::kill(pid, SIGKILL);
+    int st = 0;
+    while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
   }
 
   static void terminateProcessGroup(pid_t pid, bool waitReap) {
@@ -556,7 +587,7 @@ class PosixMediaManager {
     ::kill(pid, SIGKILL);
     if (waitReap) {
       int st = 0;
-      ::waitpid(pid, &st, 0);
+      while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     } else {
       int st = 0;
       ::waitpid(pid, &st, WNOHANG);
@@ -576,20 +607,22 @@ class PosixMediaManager {
     if (const char* home = ::getenv("HOME"); home && home[0] == '/') {
       candidates.push_back(std::string(home) + "/.local/state/vitrine-agent");
     }
+    int openFlags = O_RDONLY | O_NOFOLLOW;
+#ifdef O_DIRECTORY
+    openFlags |= O_DIRECTORY;
+#endif
+#ifdef O_CLOEXEC
+    openFlags |= O_CLOEXEC;
+#endif
     for (const auto& dir : candidates) {
-      if (::mkdir(dir.c_str(), 0700) == 0) {
-        struct stat st{};
-        if (::lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && st.st_uid == myUid) {
-          ::chmod(dir.c_str(), 0700);
-          return dir;
-        }
-      } else if (errno == EEXIST) {
-        struct stat st{};
-        if (::lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && st.st_uid == myUid) {
-          ::chmod(dir.c_str(), 0700);
-          return dir;
-        }
-      }
+      if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) continue;
+      int fd = ::open(dir.c_str(), openFlags);
+      if (fd < 0) continue;
+      setFdCloexec(fd);
+      struct stat st{};
+      bool ok = (::fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == myUid && ::fchmod(fd, 0700) == 0);
+      ::close(fd);
+      if (ok) return dir;
     }
     return "";
   }
@@ -949,9 +982,9 @@ finally:
   }
 
   void sendEncodedFrame(const std::string& sid, const uint8_t* bgra, int w, int h, int stride) {
-    if (!wsPtr || !wsPtr->connected || sid.empty()) return;
+    if (!wsPtr || !wsPtr->connected.load() || sid.empty()) return;
     std::vector<uint8_t> jpeg;
-    if (!vitrine_posix_jpeg::encodePixelBufferToJpeg(bgra, w, h, stride, 4, true, quality, jpeg)) return;
+    if (!vitrine_posix_jpeg::encodePixelBufferToJpeg(bgra, w, h, stride, 4, true, quality.load(), jpeg)) return;
 
     uint8_t sidLen = static_cast<uint8_t>(std::min<size_t>(200, sid.size()));
     std::vector<uint8_t> pkt;
@@ -968,7 +1001,7 @@ finally:
   }
 
   void sendJpegPkt(const std::string& sid, const uint8_t* jpegData, size_t jpegLen, int w, int h) {
-    if (!wsPtr || !wsPtr->connected || !jpegData || jpegLen == 0) return;
+    if (!wsPtr || !wsPtr->connected.load() || !jpegData || jpegLen == 0) return;
     uint8_t sidLen = static_cast<uint8_t>(std::min<size_t>(200, sid.size()));
     std::vector<uint8_t> pkt;
     pkt.reserve(9 + sidLen + jpegLen);
@@ -1216,8 +1249,7 @@ finally:
             off += static_cast<size_t>(w);
           }
           ::close(pfd[1]);
-          int st = 0;
-          while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+          waitOrKillChild(pid, 1500, false);
         } else {
           ::close(pfd[1]);
         }
@@ -1527,8 +1559,7 @@ finally:
         res.append(buf, static_cast<size_t>(n));
       }
       ::close(pfd[0]);
-      int wst = 0;
-      while (::waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
+      waitOrKillChild(pid, 500, false);
     } else {
       ::close(pfd[0]);
       return "";
@@ -2200,6 +2231,8 @@ finally:
 
     int fl = ::fcntl(fromChild[0], F_GETFL, 0);
     if (fl >= 0) ::fcntl(fromChild[0], F_SETFL, fl | O_NONBLOCK);
+    int tfl = ::fcntl(toChild[1], F_GETFL, 0);
+    if (tfl >= 0) ::fcntl(toChild[1], F_SETFL, tfl | O_NONBLOCK);
 
     int lastSentFps = curFps;
     int lastSentMaxW = curMaxW;
@@ -2211,7 +2244,7 @@ finally:
     bool childEnded = false;
     uint8_t tmp[65536];
 
-    while (!stopReq && wsPtr && wsPtr->connected && !childEnded) {
+    while (!stopReq.load() && wsPtr && wsPtr->connected.load() && !childEnded) {
       int nFps = targetFps.load();
       int nMaxW = maxWidth.load();
       int nQual = quality.load();
@@ -2257,17 +2290,22 @@ finally:
         while (true) {
           ssize_t n = ::read(fromChild[0], tmp, sizeof(tmp));
           if (n > 0) {
+            if (rxBuf.size() + static_cast<size_t>(n) > 16u * 1024u * 1024u) {
+              childEnded = true;
+              break;
+            }
             rxBuf.insert(rxBuf.end(), tmp, tmp + n);
           } else if (n == 0) {
             childEnded = true;
             break;
           } else {
+            if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             childEnded = true;
             break;
           }
         }
-      } else if (pr > 0 && (pfd.revents & POLLERR)) {
+      } else if (pr > 0 && (pfd.revents & (POLLERR | POLLNVAL))) {
         childEnded = true;
       }
 
@@ -2684,9 +2722,7 @@ finally:
 
       if (masterFd >= 0) ::close(masterFd);
       if (ptyPid > 0) {
-        ::kill(ptyPid, SIGKILL);
-        int st = 0;
-        ::waitpid(ptyPid, &st, WNOHANG);
+        terminateProcessGroup(ptyPid, true);
       }
       return;
     }
@@ -2760,11 +2796,26 @@ finally:
         pfd.events = POLLIN;
         int pr = ::poll(&pfd, 1, 20);
         if (pr > 0) {
+          bool streamEof = false;
           if (pfd.revents & POLLIN) {
             uint8_t tmp[65536];
-            ssize_t n;
-            while ((n = ::read(streamFd, tmp, sizeof(tmp))) > 0) {
-              rxStream.insert(rxStream.end(), tmp, tmp + n);
+            while (true) {
+              ssize_t n = ::read(streamFd, tmp, sizeof(tmp));
+              if (n > 0) {
+                if (rxStream.size() + static_cast<size_t>(n) > 32u * 1024u * 1024u) {
+                  streamEof = true;
+                  break;
+                }
+                rxStream.insert(rxStream.end(), tmp, tmp + n);
+              } else if (n == 0) {
+                streamEof = true;
+                break;
+              } else {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                streamEof = true;
+                break;
+              }
             }
             while (rxStream.size() >= 4) {
               uint32_t flen = (static_cast<uint32_t>(rxStream[0]) << 24) |
@@ -2773,6 +2824,7 @@ finally:
                               static_cast<uint32_t>(rxStream[3]);
               if (flen == 0 || flen > 16u * 1024u * 1024u) {
                 rxStream.clear();
+                streamEof = true;
                 break;
               }
               if (rxStream.size() < 4u + flen) break;
@@ -2783,10 +2835,10 @@ finally:
               }
               sendJpegPkt(sid, rxStream.data() + 4, flen, lastFrameW, lastFrameH);
               gotFirstFrame = true;
-              rxStream.erase(rxStream.begin(), rxStream.begin() + 4u + flen);
+              rxStream.erase(rxStream.begin(), rxStream.begin() + static_cast<std::ptrdiff_t>(4u + flen));
             }
           }
-          if (pfd.revents & (POLLHUP | POLLERR)) break;
+          if (streamEof || (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) break;
         }
 
         if (!gotFirstFrame &&
@@ -2949,9 +3001,8 @@ finally:
             scPipe[0], false, 4500, "macOS interactive ScreenCaptureKit + CGEventPost stream active");
         ::close(scPipe[0]);
         ::kill(helperPid, SIGTERM);
-        int st = 0;
-        ::waitpid(helperPid, &st, 0);
-        if (stopReq || !wsPtr || !wsPtr->connected) return;
+        waitOrKillChild(helperPid, 400, false);
+        if (stopReq.load() || !wsPtr || !wsPtr->connected.load()) return;
         if (gotFirstFrame) continue;  // restarted due to live quality/monitor change
         break;
       } else {
@@ -3022,8 +3073,25 @@ finally:
         int capRc = 1;
         if (capPid > 0) {
           int st = 0;
-          while (::waitpid(capPid, &st, 0) < 0 && errno == EINTR) {}
-          if (WIFEXITED(st)) capRc = WEXITSTATUS(st);
+          bool done = false;
+          for (int wi = 0; wi < 200; ++wi) {
+            pid_t r = ::waitpid(capPid, &st, WNOHANG);
+            if (r == capPid) {
+              if (WIFEXITED(st)) capRc = WEXITSTATUS(st);
+              done = true;
+              break;
+            }
+            if (r < 0 && errno != EINTR) {
+              done = true;
+              break;
+            }
+            if (stopReq.load()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+          }
+          if (!done) {
+            ::kill(capPid, SIGTERM);
+            waitOrKillChild(capPid, 200, false);
+          }
         }
         if (capRc == 0 && fileExists(tmpJpg)) {
           std::ifstream ifs(tmpJpg, std::ios::binary);
@@ -3528,38 +3596,40 @@ finally:
 
       VitrineXImage* img = x11PodGetImage(&xfns, disp, rootWin, srcX, srcY, static_cast<unsigned int>(srcW), static_cast<unsigned int>(srcH), &x11IoDisconnected);
       if (img) {
-        if (img->data && img->bits_per_pixel >= 24) {
+        if (img->data && img->bits_per_pixel >= 24 && img->width > 0 && img->height > 0) {
           int bpp = img->bits_per_pixel / 8;
-          int64_t nowMs = getMonotonicMs();
-          if (outW == srcW && outH == srcH && bpp == 4) {
-            size_t totalBytes = static_cast<size_t>(outH) * static_cast<size_t>(img->bytes_per_line);
-            uint64_t fHash = computeFrameFnv1aSample(reinterpret_cast<const uint8_t*>(img->data), totalBytes);
-            if (fHash != lastX11Hash || (nowMs - lastX11SentMs) >= 4000) {
-              sendEncodedFrame(sid, reinterpret_cast<const uint8_t*>(img->data), outW, outH, img->bytes_per_line);
-              lastX11Hash = fHash;
-              lastX11SentMs = nowMs;
-            }
-          } else {
-            downscaleBuf.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u);
-            const uint8_t* srcPtr = reinterpret_cast<const uint8_t*>(img->data);
-            for (int y = 0; y < outH; ++y) {
-              int sy = (y * srcH) / outH;
-              const uint8_t* srcRow = srcPtr + static_cast<size_t>(sy) * static_cast<size_t>(img->bytes_per_line);
-              uint8_t* dstRow = downscaleBuf.data() + static_cast<size_t>(y) * static_cast<size_t>(outW) * 4u;
-              for (int x = 0; x < outW; ++x) {
-                int sx = (x * srcW) / outW;
-                const uint8_t* sp = srcRow + static_cast<size_t>(sx) * static_cast<size_t>(bpp);
-                dstRow[x * 4 + 0] = sp[0];
-                dstRow[x * 4 + 1] = sp[1];
-                dstRow[x * 4 + 2] = sp[2];
-                dstRow[x * 4 + 3] = 255;
+          if (img->bytes_per_line >= img->width * bpp) {
+            int64_t nowMs = getMonotonicMs();
+            if (outW == img->width && outH == img->height && bpp == 4) {
+              size_t totalBytes = static_cast<size_t>(outH) * static_cast<size_t>(img->bytes_per_line);
+              uint64_t fHash = computeFrameFnv1aSample(reinterpret_cast<const uint8_t*>(img->data), totalBytes);
+              if (fHash != lastX11Hash || (nowMs - lastX11SentMs) >= 4000) {
+                sendEncodedFrame(sid, reinterpret_cast<const uint8_t*>(img->data), outW, outH, img->bytes_per_line);
+                lastX11Hash = fHash;
+                lastX11SentMs = nowMs;
               }
-            }
-            uint64_t fHash = computeFrameFnv1aSample(downscaleBuf.data(), downscaleBuf.size());
-            if (fHash != lastX11Hash || (nowMs - lastX11SentMs) >= 4000) {
-              sendEncodedFrame(sid, downscaleBuf.data(), outW, outH, outW * 4);
-              lastX11Hash = fHash;
-              lastX11SentMs = nowMs;
+            } else {
+              downscaleBuf.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u);
+              const uint8_t* srcPtr = reinterpret_cast<const uint8_t*>(img->data);
+              for (int y = 0; y < outH; ++y) {
+                int sy = std::min(img->height - 1, (y * img->height) / outH);
+                const uint8_t* srcRow = srcPtr + static_cast<size_t>(sy) * static_cast<size_t>(img->bytes_per_line);
+                uint8_t* dstRow = downscaleBuf.data() + static_cast<size_t>(y) * static_cast<size_t>(outW) * 4u;
+                for (int x = 0; x < outW; ++x) {
+                  int sx = std::min(img->width - 1, (x * img->width) / outW);
+                  const uint8_t* sp = srcRow + static_cast<size_t>(sx) * static_cast<size_t>(bpp);
+                  dstRow[x * 4 + 0] = sp[0];
+                  dstRow[x * 4 + 1] = sp[1];
+                  dstRow[x * 4 + 2] = sp[2];
+                  dstRow[x * 4 + 3] = 255;
+                }
+              }
+              uint64_t fHash = computeFrameFnv1aSample(downscaleBuf.data(), downscaleBuf.size());
+              if (fHash != lastX11Hash || (nowMs - lastX11SentMs) >= 4000) {
+                sendEncodedFrame(sid, downscaleBuf.data(), outW, outH, outW * 4);
+                lastX11Hash = fHash;
+                lastX11SentMs = nowMs;
+              }
             }
           }
         }

@@ -9,6 +9,8 @@ import { DATA_DIR_PATH, APP_VERSION } from '../../db/index.js';
 import { safeOutboundFetch } from '../vault/index.js';
 
 const execFileAsync = promisify(execFile);
+const gzipAsync = promisify(zlib.gzip);
+const deflateAsync = promisify(zlib.deflate);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -117,7 +119,12 @@ function verifyPackageMetadataAndPayload(pkgInfoXml: string, payloadCpio: Buffer
   }
 }
 
-export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
+function prepareMacosComponentPkgInputs(spec: MacosPackageSpec): {
+  payloadCpio: Buffer;
+  scriptsCpio: Buffer;
+  hasPostinstall: boolean;
+  pkgInfoBuf: Buffer;
+} {
   const payloadEntries: CpioEntry[] = [{ name: '.', content: Buffer.alloc(0), mode: 0o755, isDir: true, ino: 1 }];
   let nextIno = 2;
   const seenDirs = new Set<string>(['.']);
@@ -149,7 +156,6 @@ export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
   }
 
   const payloadCpio = buildCpioOdcArchive(payloadEntries);
-  const payloadGzip = zlib.gzipSync(payloadCpio, { level: 9 });
 
   const hasPostinstall = Boolean(spec.postinstallScript && spec.postinstallScript.trim().length > 0);
   const postinstallBuf = hasPostinstall ? Buffer.from(spec.postinstallScript, 'utf8') : Buffer.alloc(0);
@@ -159,7 +165,6 @@ export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
         { name: 'postinstall', content: postinstallBuf, mode: 0o755, isDir: false, ino: 2 }
       ])
     : Buffer.alloc(0);
-  const scriptsGzip = hasPostinstall ? zlib.gzipSync(scriptsCpio, { level: 9 }) : Buffer.alloc(0);
 
   // Note: Apple PackageKit installs component .pkg archives natively from clean PackageInfo + gzipped
   // ODC CPIO Payload (+ optional Scripts) without requiring a synthetic Bom (which requires Apple's
@@ -178,6 +183,15 @@ export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
   verifyPackageMetadataAndPayload(pkgInfoXml, payloadCpio);
   const pkgInfoBuf = Buffer.from(pkgInfoXml, 'utf8');
 
+  return { payloadCpio, scriptsCpio, hasPostinstall, pkgInfoBuf };
+}
+
+function buildMacosTocUncompressed(
+  pkgInfoBuf: Buffer,
+  payloadGzip: Buffer,
+  scriptsGzip: Buffer,
+  hasPostinstall: boolean
+): Buffer {
   // Heap starts with 20-byte SHA-1 checksum of the compressed TOC at offset 0
   let heapCursor = 20;
   const pkgInfoOffset = heapCursor;
@@ -247,8 +261,17 @@ export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
     ''
   ].join('\n');
 
-  const tocUncompressed = Buffer.from(tocXml, 'utf8');
-  const tocCompressed = zlib.deflateSync(tocUncompressed, { level: 9 });
+  return Buffer.from(tocXml, 'utf8');
+}
+
+function assembleMacosXar(
+  tocUncompressed: Buffer,
+  tocCompressed: Buffer,
+  pkgInfoBuf: Buffer,
+  payloadGzip: Buffer,
+  scriptsGzip: Buffer,
+  hasPostinstall: boolean
+): Buffer {
   const tocSha1Raw = crypto.createHash('sha1').update(tocCompressed).digest(); // 20 bytes
 
   const xarHeader = Buffer.alloc(28);
@@ -263,6 +286,32 @@ export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
   if (hasPostinstall) parts.push(scriptsGzip);
   return Buffer.concat(parts);
 }
+
+export function buildMacosComponentPkg(spec: MacosPackageSpec): Buffer {
+  const { payloadCpio, scriptsCpio, hasPostinstall, pkgInfoBuf } = prepareMacosComponentPkgInputs(spec);
+  const payloadGzip = zlib.gzipSync(payloadCpio, { level: 9 });
+  const scriptsGzip = hasPostinstall ? zlib.gzipSync(scriptsCpio, { level: 9 }) : Buffer.alloc(0);
+  const tocUncompressed = buildMacosTocUncompressed(pkgInfoBuf, payloadGzip, scriptsGzip, hasPostinstall);
+  const tocCompressed = zlib.deflateSync(tocUncompressed, { level: 9 });
+  return assembleMacosXar(tocUncompressed, tocCompressed, pkgInfoBuf, payloadGzip, scriptsGzip, hasPostinstall);
+}
+
+/**
+ * Non-blocking async variant of `buildMacosComponentPkg` using `zlib.gzip` / `zlib.deflate` at level 6.
+ */
+export async function buildMacosComponentPkgAsync(spec: MacosPackageSpec): Promise<Buffer> {
+  const { payloadCpio, scriptsCpio, hasPostinstall, pkgInfoBuf } = prepareMacosComponentPkgInputs(spec);
+  const [payloadGzip, scriptsGzip] = await Promise.all([
+    gzipAsync(payloadCpio, { level: 6 }),
+    hasPostinstall ? gzipAsync(scriptsCpio, { level: 6 }) : Promise.resolve(Buffer.alloc(0))
+  ]);
+  const tocUncompressed = buildMacosTocUncompressed(pkgInfoBuf, payloadGzip, scriptsGzip, hasPostinstall);
+  const tocCompressed = await deflateAsync(tocUncompressed, { level: 6 });
+  return assembleMacosXar(tocUncompressed, tocCompressed, pkgInfoBuf, payloadGzip, scriptsGzip, hasPostinstall);
+}
+
+export const buildMacosPkg = buildMacosComponentPkg;
+export const buildMacosPkgAsync = buildMacosComponentPkgAsync;
 
 let lastReleaseFetchAttemptMs = 0;
 let lastReleaseFetchVersion = '';

@@ -5,6 +5,8 @@ import http from 'http';
 import https from 'https';
 import net from 'net';
 import path from 'path';
+import { Transform } from 'stream';
+import { pipeline } from 'stream/promises';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 
@@ -840,6 +842,409 @@ export async function decryptBufferAesGcmAsync(encBuf: Buffer, passphrase: strin
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
+// ============================================================================
+// Streaming Chunked Archive Encryption (VRMMENC2 — AES-256-GCM + Scrypt KDF)
+// Header (41B): "VRMMENC2" (8B) | salt (16B) | baseNonce (12B) | flags=0x01 (1B) | chunkSizeBE (4B)
+// Frame: chunkIndexBE (4B) | isFinal (1B) | ciphertextLenBE (4B) | authTag (16B) | ciphertext
+// ============================================================================
+export const VRMMENC2_MAGIC = Buffer.from('VRMMENC2', 'ascii');
+export const VRMMENC2_HEADER_BYTES = 41;
+export const VRMMENC2_DEFAULT_CHUNK_SIZE = 65536;
+const VRMMENC2_VERSION_FLAG = 0x01;
+const VRMMENC2_MAX_CHUNK_SIZE = 4 * 1024 * 1024;
+const VRMMENC2_FRAME_HEADER_BYTES = 25;
+
+export function isStreamingEncryptedArchiveBuffer(buf: Buffer): boolean {
+  return Buffer.isBuffer(buf) && buf.length >= 8 && buf.subarray(0, 8).equals(VRMMENC2_MAGIC);
+}
+
+function deriveVrmmenc2ChunkNonce(baseNonce: Buffer, chunkIndex: number): Buffer {
+  const nonce = Buffer.from(baseNonce);
+  const idxBuf = Buffer.allocUnsafe(8);
+  idxBuf.writeBigUInt64BE(BigInt(chunkIndex), 0);
+  for (let j = 0; j < 8; j++) {
+    nonce[4 + j] ^= idxBuf[j];
+  }
+  return nonce;
+}
+
+function buildVrmmenc2ChunkAad(chunkIndex: number, isFinal: boolean): Buffer {
+  const aad = Buffer.allocUnsafe(17);
+  VRMMENC2_MAGIC.copy(aad, 0);
+  aad.writeBigUInt64BE(BigInt(chunkIndex), 8);
+  aad[16] = isFinal ? 1 : 0;
+  return aad;
+}
+
+function parseVrmmenc2Header(headerBuf: Buffer): { salt: Buffer; baseNonce: Buffer; chunkSize: number } {
+  if (headerBuf.length < VRMMENC2_HEADER_BYTES || !headerBuf.subarray(0, 8).equals(VRMMENC2_MAGIC)) {
+    throw new Error('Archive is not VRMMENC2 encrypted.');
+  }
+  const salt = Buffer.from(headerBuf.subarray(8, 24));
+  const baseNonce = Buffer.from(headerBuf.subarray(24, 36));
+  const flags = headerBuf[36];
+  if (flags !== VRMMENC2_VERSION_FLAG) {
+    throw new Error(`Unsupported VRMMENC2 version/flags byte: 0x${flags.toString(16)}`);
+  }
+  const chunkSize = headerBuf.readUInt32BE(37);
+  if (chunkSize < 1 || chunkSize > VRMMENC2_MAX_CHUNK_SIZE) {
+    throw new Error(`Invalid VRMMENC2 chunk size: ${chunkSize}`);
+  }
+  return { salt, baseNonce, chunkSize };
+}
+
+function encryptVrmmenc2Frame(
+  key: Buffer,
+  baseNonce: Buffer,
+  chunkIndex: number,
+  isFinal: boolean,
+  plaintext: Buffer
+): Buffer {
+  if (chunkIndex < 0 || chunkIndex > 0xffffffff) {
+    throw new Error('VRMMENC2 chunk index overflow.');
+  }
+  const nonce = deriveVrmmenc2ChunkNonce(baseNonce, chunkIndex);
+  const aad = buildVrmmenc2ChunkAad(chunkIndex, isFinal);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce);
+  cipher.setAAD(aad);
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+
+  const frameHeader = Buffer.allocUnsafe(VRMMENC2_FRAME_HEADER_BYTES);
+  frameHeader.writeUInt32BE(chunkIndex, 0);
+  frameHeader[4] = isFinal ? 1 : 0;
+  frameHeader.writeUInt32BE(ciphertext.length, 5);
+  tag.copy(frameHeader, 9);
+  return Buffer.concat([frameHeader, ciphertext]);
+}
+
+function decryptVrmmenc2Frame(
+  key: Buffer,
+  baseNonce: Buffer,
+  expectedChunkIndex: number,
+  chunkIndex: number,
+  isFinalByte: number,
+  authTag: Buffer,
+  ciphertext: Buffer
+): { plaintext: Buffer; isFinal: boolean } {
+  if (chunkIndex !== expectedChunkIndex) {
+    throw new Error(`VRMMENC2 chunk index mismatch: expected ${expectedChunkIndex}, got ${chunkIndex}.`);
+  }
+  if (isFinalByte !== 0 && isFinalByte !== 1) {
+    throw new Error(`VRMMENC2 invalid frame terminator flag: ${isFinalByte}.`);
+  }
+  const isFinal = isFinalByte === 1;
+  const nonce = deriveVrmmenc2ChunkNonce(baseNonce, chunkIndex);
+  const aad = buildVrmmenc2ChunkAad(chunkIndex, isFinal);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+  decipher.setAAD(aad);
+  decipher.setAuthTag(authTag);
+  const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return { plaintext, isFinal };
+}
+
+/**
+ * Creates a streaming Transform that encrypts plaintext into VRMMENC2 chunked AEAD frames.
+ */
+export function createStreamingEncryptStream(
+  passphrase: string,
+  chunkSize = VRMMENC2_DEFAULT_CHUNK_SIZE
+): Transform {
+  if (!passphrase || typeof passphrase !== 'string') {
+    throw new Error('Passphrase is required for VRMMENC2 encryption.');
+  }
+  if (!Number.isInteger(chunkSize) || chunkSize < 1024 || chunkSize > VRMMENC2_MAX_CHUNK_SIZE) {
+    throw new Error(`Invalid VRMMENC2 chunkSize: ${chunkSize}`);
+  }
+
+  const salt = crypto.randomBytes(16);
+  const baseNonce = crypto.randomBytes(12);
+  const headerBuf = Buffer.allocUnsafe(VRMMENC2_HEADER_BYTES);
+  VRMMENC2_MAGIC.copy(headerBuf, 0);
+  salt.copy(headerBuf, 8);
+  baseNonce.copy(headerBuf, 24);
+  headerBuf[36] = VRMMENC2_VERSION_FLAG;
+  headerBuf.writeUInt32BE(chunkSize, 37);
+
+  let keyPromise: Promise<Buffer> | null = null;
+  const getKey = (): Promise<Buffer> => {
+    if (!keyPromise) {
+      keyPromise = scryptAsync(passphrase, salt, 32) as Promise<Buffer>;
+    }
+    return keyPromise;
+  };
+
+  let headerPushed = false;
+  let pending = Buffer.alloc(0);
+  let chunkIndex = 0;
+
+  return new Transform({
+    async transform(chunk, _encoding, callback) {
+      try {
+        const chunkBuf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (chunkBuf.length === 0) {
+          callback();
+          return;
+        }
+        pending = pending.length === 0 ? chunkBuf : Buffer.concat([pending, chunkBuf]);
+        const key = await getKey();
+        if (!headerPushed) {
+          this.push(headerBuf);
+          headerPushed = true;
+        }
+        while (pending.length > chunkSize) {
+          const slice = pending.subarray(0, chunkSize);
+          this.push(encryptVrmmenc2Frame(key, baseNonce, chunkIndex++, false, slice));
+          pending = pending.subarray(chunkSize);
+        }
+        pending = pending.length > 0 ? Buffer.from(pending) : Buffer.alloc(0);
+        callback();
+      } catch (err: any) {
+        callback(err instanceof Error ? err : new Error(String(err)));
+      }
+    },
+    async flush(callback) {
+      try {
+        const key = await getKey();
+        if (!headerPushed) {
+          this.push(headerBuf);
+          headerPushed = true;
+        }
+        while (pending.length > chunkSize) {
+          const slice = pending.subarray(0, chunkSize);
+          this.push(encryptVrmmenc2Frame(key, baseNonce, chunkIndex++, false, slice));
+          pending = pending.subarray(chunkSize);
+        }
+        this.push(encryptVrmmenc2Frame(key, baseNonce, chunkIndex++, true, pending));
+        pending = Buffer.alloc(0);
+        callback();
+      } catch (err: any) {
+        callback(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  });
+}
+
+/**
+ * Creates a fail-closed streaming Transform that decrypts VRMMENC2 chunked AEAD frames.
+ */
+export function createStreamingDecryptStream(passphrase: string): Transform {
+  let pending: Buffer = Buffer.alloc(0);
+  let headerParsed = false;
+  let derivedKey: Buffer | null = null;
+  let baseNonce: Buffer = Buffer.alloc(12);
+  let headerChunkSize = VRMMENC2_DEFAULT_CHUNK_SIZE;
+  let expectedChunkIndex = 0;
+  let seenFinalFrame = false;
+
+  const processAvailable = async (stream: Transform) => {
+    if (!passphrase || typeof passphrase !== 'string') {
+      throw new Error('Passphrase is required for VRMMENC2 decryption.');
+    }
+
+    if (!headerParsed) {
+      if (pending.length < VRMMENC2_HEADER_BYTES) {
+        return;
+      }
+      const parsedHeader = parseVrmmenc2Header(pending);
+      baseNonce = parsedHeader.baseNonce;
+      headerChunkSize = parsedHeader.chunkSize;
+      pending = pending.subarray(VRMMENC2_HEADER_BYTES);
+      headerParsed = true;
+      derivedKey = (await scryptAsync(passphrase, parsedHeader.salt, 32)) as Buffer;
+    }
+
+    while (true) {
+      if (seenFinalFrame) {
+        if (pending.length > 0) {
+          throw new Error('VRMMENC2 stream contains unexpected trailing bytes after final frame.');
+        }
+        break;
+      }
+      if (pending.length < VRMMENC2_FRAME_HEADER_BYTES) {
+        break;
+      }
+      const chunkIndex = pending.readUInt32BE(0);
+      const isFinalByte = pending[4];
+      const ciphertextLen = pending.readUInt32BE(5);
+      if (chunkIndex !== expectedChunkIndex) {
+        throw new Error(`VRMMENC2 chunk index mismatch: expected ${expectedChunkIndex}, got ${chunkIndex}.`);
+      }
+      if (isFinalByte !== 0 && isFinalByte !== 1) {
+        throw new Error(`VRMMENC2 invalid frame terminator flag: ${isFinalByte}.`);
+      }
+      if (ciphertextLen > headerChunkSize) {
+        throw new Error(`VRMMENC2 frame size (${ciphertextLen}) exceeds header chunkSize (${headerChunkSize}).`);
+      }
+      const totalFrameBytes = VRMMENC2_FRAME_HEADER_BYTES + ciphertextLen;
+      if (pending.length < totalFrameBytes) {
+        break;
+      }
+
+      const authTag = pending.subarray(9, 25);
+      const ciphertext = pending.subarray(25, totalFrameBytes);
+      const { plaintext, isFinal } = decryptVrmmenc2Frame(
+        derivedKey!,
+        baseNonce,
+        expectedChunkIndex,
+        chunkIndex,
+        isFinalByte,
+        authTag,
+        ciphertext
+      );
+      if (plaintext.length > 0) {
+        stream.push(plaintext);
+      }
+      expectedChunkIndex++;
+      if (isFinal) {
+        seenFinalFrame = true;
+      }
+      pending = pending.subarray(totalFrameBytes);
+    }
+
+    pending = pending.length > 0 ? Buffer.from(pending) : Buffer.alloc(0);
+  };
+
+  return new Transform({
+    async transform(chunk, _encoding, callback) {
+      try {
+        const chunkBuf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (chunkBuf.length === 0) {
+          callback();
+          return;
+        }
+        pending = pending.length === 0 ? chunkBuf : Buffer.concat([pending, chunkBuf]);
+        await processAvailable(this);
+        callback();
+      } catch (err: any) {
+        callback(err instanceof Error ? err : new Error(String(err)));
+      }
+    },
+    async flush(callback) {
+      try {
+        await processAvailable(this);
+        if (!headerParsed) {
+          throw new Error('Truncated VRMMENC2 stream: missing archive header.');
+        }
+        if (pending.length > 0) {
+          throw new Error('Truncated VRMMENC2 stream: incomplete frame at end of stream.');
+        }
+        if (!seenFinalFrame) {
+          throw new Error('Truncated VRMMENC2 stream: missing final end-of-stream frame.');
+        }
+        callback();
+      } catch (err: any) {
+        callback(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  });
+}
+
+/**
+ * Synchronous buffer decryptor for VRMMENC2 archives, enforcing chunk sequence & final frame checks.
+ */
+export function decryptBufferVrmmenc2(encBuf: Buffer, passphrase: string): Buffer {
+  if (!passphrase || typeof passphrase !== 'string') {
+    throw new Error('Passphrase is required for VRMMENC2 decryption.');
+  }
+  const { salt, baseNonce, chunkSize } = parseVrmmenc2Header(encBuf);
+  const key = crypto.scryptSync(passphrase, salt, 32);
+
+  let offset = VRMMENC2_HEADER_BYTES;
+  let expectedChunkIndex = 0;
+  let seenFinalFrame = false;
+  const parts: Buffer[] = [];
+
+  while (offset < encBuf.length) {
+    if (seenFinalFrame) {
+      throw new Error('VRMMENC2 archive contains unexpected trailing bytes after final frame.');
+    }
+    if (encBuf.length - offset < VRMMENC2_FRAME_HEADER_BYTES) {
+      throw new Error('Truncated VRMMENC2 archive frame header.');
+    }
+    const chunkIndex = encBuf.readUInt32BE(offset);
+    const isFinalByte = encBuf[offset + 4];
+    const ciphertextLen = encBuf.readUInt32BE(offset + 5);
+    if (ciphertextLen > chunkSize) {
+      throw new Error(`VRMMENC2 frame size (${ciphertextLen}) exceeds header chunkSize (${chunkSize}).`);
+    }
+    const totalFrameBytes = VRMMENC2_FRAME_HEADER_BYTES + ciphertextLen;
+    if (encBuf.length - offset < totalFrameBytes) {
+      throw new Error('Truncated VRMMENC2 archive frame payload.');
+    }
+    const authTag = encBuf.subarray(offset + 9, offset + 25);
+    const ciphertext = encBuf.subarray(offset + 25, offset + totalFrameBytes);
+    const { plaintext, isFinal } = decryptVrmmenc2Frame(
+      key,
+      baseNonce,
+      expectedChunkIndex,
+      chunkIndex,
+      isFinalByte,
+      authTag,
+      ciphertext
+    );
+    if (plaintext.length > 0) {
+      parts.push(plaintext);
+    }
+    expectedChunkIndex++;
+    if (isFinal) {
+      seenFinalFrame = true;
+    }
+    offset += totalFrameBytes;
+  }
+
+  if (!seenFinalFrame) {
+    throw new Error('Truncated VRMMENC2 archive: missing final end-of-stream frame.');
+  }
+  return Buffer.concat(parts);
+}
+
+/**
+ * Encrypts a file on disk to `outPath` using streaming VRMMENC2 AEAD with atomic rename.
+ */
+export async function encryptFileStreaming(inPath: string, outPath: string, passphrase: string): Promise<void> {
+  const tmpOutPath = `${outPath}.tmp.${crypto.randomUUID()}`;
+  try {
+    await pipeline(
+      fs.createReadStream(inPath),
+      createStreamingEncryptStream(passphrase),
+      fs.createWriteStream(tmpOutPath, { mode: 0o600 })
+    );
+    try {
+      await fs.promises.chmod(tmpOutPath, 0o600);
+    } catch {}
+    await fs.promises.rename(tmpOutPath, outPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpOutPath)) await fs.promises.unlink(tmpOutPath);
+    } catch {}
+    throw err;
+  }
+}
+
+/**
+ * Decrypts a VRMMENC2 file on disk to `outPath` using streaming AEAD with atomic rename.
+ */
+export async function decryptFileStreaming(inPath: string, outPath: string, passphrase: string): Promise<void> {
+  const tmpOutPath = `${outPath}.tmp.${crypto.randomUUID()}`;
+  try {
+    await pipeline(
+      fs.createReadStream(inPath),
+      createStreamingDecryptStream(passphrase),
+      fs.createWriteStream(tmpOutPath, { mode: 0o600 })
+    );
+    try {
+      await fs.promises.chmod(tmpOutPath, 0o600);
+    } catch {}
+    await fs.promises.rename(tmpOutPath, outPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpOutPath)) await fs.promises.unlink(tmpOutPath);
+    } catch {}
+    throw err;
+  }
 }
 
 // ============================================================================

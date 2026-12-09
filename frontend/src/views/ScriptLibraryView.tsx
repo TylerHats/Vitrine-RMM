@@ -20,9 +20,13 @@ import {
   RefreshCw,
   AlertCircle,
   History,
-  RotateCcw
+  RotateCcw,
+  Lock,
+  ShieldCheck
 } from 'lucide-react';
 import {
+  ApprovalMode,
+  ApprovalRequest,
   ScriptItem,
   ScriptParameterDef,
   ScriptVersionItem,
@@ -81,8 +85,41 @@ interface ScriptExecutionRecord {
   output_log?: string;
 }
 
+type ScriptApprovalMode = 'inherit' | ApprovalMode;
+
+const SCRIPT_APPROVAL_MODE_OPTIONS: Array<{ value: ScriptApprovalMode; label: string }> = [
+  { value: 'inherit', label: 'Inherit Global Policy' },
+  { value: 'none', label: 'No Approval' },
+  { value: 'single_super_admin', label: 'Single Super Admin' },
+  { value: 'multi_admin', label: 'Multiple Admins' },
+  { value: 'multi_super_admin', label: 'Multiple Super Admins' }
+];
+
+const SCRIPT_APPROVAL_MODE_LABELS: Record<string, string> = {
+  inherit: 'Inherit Global Policy',
+  none: 'No Approval',
+  single_super_admin: 'Single Super Admin',
+  multi_admin: 'Multiple Admins',
+  multi_super_admin: 'Multiple Super Admins'
+};
+
+function normalizeScriptApprovalMode(raw?: string | null): ScriptApprovalMode {
+  if (
+    raw === 'none' ||
+    raw === 'single_super_admin' ||
+    raw === 'multi_admin' ||
+    raw === 'multi_super_admin'
+  ) {
+    return raw;
+  }
+  return 'inherit';
+}
+
 export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, currentUser }) => {
   const canMutate = canMutateFleet(currentUser);
+  const normalizedUserRole = String(currentUser?.role || '').trim().toLowerCase();
+  const isStrictSuperAdmin =
+    normalizedUserRole === 'msp_super_admin' || normalizedUserRole === 'super_admin';
   const [activeTab, setActiveTab] = useState<'library' | 'schedules'>('library');
   const [scripts, setScripts] = useState<ScriptItem[]>([]);
   const [tenants, setTenants] = useState<Tenant[]>([]);
@@ -93,9 +130,14 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
   const [copied, setCopied] = useState(false);
   const [running, setRunning] = useState(false);
   const [runResult, setRunResult] = useState<ScriptExecutionResponse | null>(null);
+  const [pendingApprovalNotice, setPendingApprovalNotice] = useState<{
+    request?: ApprovalRequest;
+    message?: string;
+  } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeIsError, setNoticeIsError] = useState(false);
   const [showSaveCodeMfa, setShowSaveCodeMfa] = useState(false);
+  const [showPolicyMfa, setShowPolicyMfa] = useState(false);
   const [scriptParams, setScriptParams] = useState('');
   const [typedParamValues, setTypedParamValues] = useState<Record<string, string>>({});
   const [runAsContext, setRunAsContext] = useState<'system' | 'user'>('system');
@@ -136,10 +178,15 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
   const [newScriptTenantId, setNewScriptTenantId] = useState('');
   const [newScriptCode, setNewScriptCode] = useState('');
   const [newScriptEnabled, setNewScriptEnabled] = useState(true);
+  const [newApprovalMode, setNewApprovalMode] = useState<ScriptApprovalMode>('inherit');
+  const [newApprovalRequiredCount, setNewApprovalRequiredCount] = useState(1);
   const [newParamDefs, setNewParamDefs] = useState<ScriptParameterDef[]>([]);
   const [savingNewScript, setSavingNewScript] = useState(false);
   const [editingCode, setEditingCode] = useState(false);
   const [editedCodeBuffer, setEditedCodeBuffer] = useState('');
+  const [editApprovalMode, setEditApprovalMode] = useState<ScriptApprovalMode>('inherit');
+  const [editApprovalRequiredCount, setEditApprovalRequiredCount] = useState(1);
+  const [savingApprovalPolicy, setSavingApprovalPolicy] = useState(false);
   const [customFields, setCustomFields] = useState<CustomFieldDefinition[]>([]);
   const [newCfKey, setNewCfKey] = useState('');
   const [newCfMode, setNewCfMode] = useState<'markers' | 'json' | 'regex' | 'raw'>('markers');
@@ -201,6 +248,9 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
     setSelectedScript(script);
     setEditingCode(false);
     setEditedCodeBuffer(script?.code || '');
+    setPendingApprovalNotice(null);
+    setEditApprovalMode(normalizeScriptApprovalMode(script?.approval_mode));
+    setEditApprovalRequiredCount(Math.max(1, Number(script?.approval_required_count) || 1));
     setEditCfKey(script?.custom_field_key || '');
     setEditCfMode(
       script?.custom_field_mode === 'json' ||
@@ -232,7 +282,14 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
     }
     const prev = selectedScriptRef.current;
     const next = !prev && data.length > 0 ? data[0] : prev ? data.find((s) => s.id === prev.id) || prev : null;
-    if (next?.id !== prev?.id || (next && prev && next.code !== prev.code)) {
+    if (
+      next?.id !== prev?.id ||
+      (next &&
+        prev &&
+        (next.code !== prev.code ||
+          next.approval_mode !== prev.approval_mode ||
+          next.approval_required_count !== prev.approval_required_count))
+    ) {
       applySelectedScript(next);
     } else {
       selectedScriptRef.current = next;
@@ -334,15 +391,31 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
     setNotice(null);
     setNoticeIsError(false);
     try {
-      const res = await updateScript(selectedScript.id, {
+      const payload: Partial<ScriptItem> & { change_note?: string } = {
         code: editedCodeBuffer,
         custom_field_key: editCfKey.trim(),
         custom_field_mode: editCfMode,
         custom_field_pattern: editCfPattern,
         change_note: changeNoteBuffer.trim() || undefined
-      } as Partial<ScriptItem> & { change_note?: string });
+      };
+      if (isStrictSuperAdmin) {
+        payload.approval_mode = editApprovalMode;
+        payload.approval_required_count =
+          editApprovalMode === 'multi_admin' || editApprovalMode === 'multi_super_admin'
+            ? Math.max(1, editApprovalRequiredCount)
+            : 1;
+      }
+      const res = await updateScript(selectedScript.id, payload);
       if (res.mfaRequired) {
         setShowSaveCodeMfa(true);
+        return;
+      }
+      if (res.approvalRequired) {
+        setPendingApprovalNotice({ request: res.approvalRequest, message: res.message });
+        setNoticeIsError(false);
+        setNotice(
+          `Dual-Control Approval Required: Policy/script update queued as Request ${res.approvalRequest?.id || 'pending'}.`
+        );
         return;
       }
       if (!res.success) {
@@ -357,6 +430,50 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
     } catch (err: unknown) {
       setNoticeIsError(true);
       setNotice(err instanceof Error ? err.message : 'Failed to save script code.');
+    }
+  };
+
+  const handleSaveApprovalPolicy = async () => {
+    if (!selectedScript || !isStrictSuperAdmin) return;
+    setSavingApprovalPolicy(true);
+    setNotice(null);
+    setNoticeIsError(false);
+    try {
+      const requiredCount =
+        editApprovalMode === 'multi_admin' || editApprovalMode === 'multi_super_admin'
+          ? Math.max(1, editApprovalRequiredCount)
+          : 1;
+      const res = await updateScript(selectedScript.id, {
+        approval_mode: editApprovalMode,
+        approval_required_count: requiredCount
+      });
+      if (res.mfaRequired) {
+        setShowPolicyMfa(true);
+        return;
+      }
+      if (res.approvalRequired) {
+        setPendingApprovalNotice({ request: res.approvalRequest, message: res.message });
+        setNoticeIsError(false);
+        setNotice(
+          `Dual-Control Approval Required: Approval policy change queued as Request ${res.approvalRequest?.id || 'pending'} (${SCRIPT_APPROVAL_MODE_LABELS[res.approvalRequest?.approval_mode || ''] || res.approvalRequest?.approval_mode || 'Dual-Control'}).`
+        );
+        return;
+      }
+      if (!res.success) {
+        setNoticeIsError(true);
+        setNotice(res.error || 'Failed to update script approval policy.');
+        return;
+      }
+      setNoticeIsError(false);
+      setNotice(
+        `✓ Updated Dual-Control approval policy for "${selectedScript.name}" to ${SCRIPT_APPROVAL_MODE_LABELS[editApprovalMode]}.`
+      );
+      await loadScripts();
+    } catch (err: unknown) {
+      setNoticeIsError(true);
+      setNotice(err instanceof Error ? err.message : 'Failed to update script approval policy.');
+    } finally {
+      setSavingApprovalPolicy(false);
     }
   };
 
@@ -439,7 +556,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
     setNoticeIsError(false);
     try {
       const cleanParams = newParamDefs.filter((p) => p.name.trim());
-      const res = await createScript({
+      const createPayload: Partial<ScriptItem> = {
         name: newScriptName.trim(),
         description: newScriptDesc.trim(),
         category: newScriptCategory,
@@ -453,7 +570,15 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
         custom_field_key: newCfKey.trim() || undefined,
         custom_field_mode: newCfMode,
         custom_field_pattern: newCfPattern || undefined
-      } as Partial<ScriptItem>);
+      };
+      if (isStrictSuperAdmin) {
+        createPayload.approval_mode = newApprovalMode;
+        createPayload.approval_required_count =
+          newApprovalMode === 'multi_admin' || newApprovalMode === 'multi_super_admin'
+            ? Math.max(1, newApprovalRequiredCount)
+            : 1;
+      }
+      const res = await createScript(createPayload);
       if (res.success) {
         setShowAddModal(false);
         setNewScriptName('');
@@ -463,6 +588,8 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
         setNewCfKey('');
         setNewCfMode('markers');
         setNewCfPattern('');
+        setNewApprovalMode('inherit');
+        setNewApprovalRequiredCount(1);
         setNewParamDefs([]);
         setNoticeIsError(false);
         setNotice(`Script "${newScriptName.trim()}" added to library.`);
@@ -495,6 +622,8 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
     setRunning(true);
     setNotice(null);
     setNoticeIsError(false);
+    setRunResult(null);
+    setPendingApprovalNotice(null);
     try {
       const mergedParams: Record<string, string> = { ...typedParamValues };
       if (scriptParams.trim()) mergedParams.args = scriptParams.trim();
@@ -503,11 +632,31 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
         runAs: runAsContext,
         smartGroupId: runSmartGroupId || undefined
       });
+      if (res.approvalRequired) {
+        setPendingApprovalNotice({
+          request: res.approvalRequest,
+          message: res.message
+        });
+        setNoticeIsError(false);
+        const modeLabel =
+          SCRIPT_APPROVAL_MODE_LABELS[res.approvalRequest?.approval_mode || ''] ||
+          res.approvalRequest?.approval_mode ||
+          'Dual-Control Approval';
+        setNotice(
+          `Dual-Control Approval Required: Queued Request ${res.approvalRequest?.id || 'pending'} (${modeLabel}).`
+        );
+        return;
+      }
       if (!res.success) {
         setNoticeIsError(true);
         setNotice(res.error || 'Script execution dispatch failed.');
       } else {
-        setRunResult(res as ScriptExecutionResponse);
+        setRunResult({
+          success: true,
+          executionId: res.executionId || '',
+          dispatchedCount: res.dispatchedCount ?? 0,
+          message: res.message
+        });
       }
       await loadExecutions(selectedScript.id);
     } catch (err: unknown) {
@@ -1060,6 +1209,105 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                   </div>
                 )}
 
+                {/* Per-Script Dual-Control Approval Policy */}
+                <div
+                  id="script-approval-policy-bar"
+                  style={{
+                    background: 'var(--surface-panel-muted)',
+                    border: '1px solid var(--glass-border)',
+                    borderRadius: '8px',
+                    padding: '0.85rem',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: '0.85rem'
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                    <ShieldCheck size={16} color="var(--primary)" />
+                    <div>
+                      <div style={{ fontSize: '0.78rem', fontWeight: 600 }}>
+                        Per-Script Dual-Control Approval Policy
+                      </div>
+                      <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
+                        Override the global script execution approval policy for this script
+                      </div>
+                    </div>
+                    {!isStrictSuperAdmin && (
+                      <span
+                        className="status-pill status-offline"
+                        style={{ fontSize: '0.66rem', padding: '0.15rem 0.5rem', marginLeft: '0.35rem' }}
+                        title="Only MSP Super Admins can modify per-script approval policies"
+                      >
+                        <Lock size={10} /> Locked (Super Admin Only)
+                      </span>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
+                    <select
+                      className="glass-select"
+                      style={{ width: 'auto', fontSize: '0.76rem', padding: '0.35rem 0.65rem' }}
+                      disabled={!isStrictSuperAdmin}
+                      value={editApprovalMode}
+                      aria-label="Script Approval Policy"
+                      id="select-script-approval-policy"
+                      onChange={(e) => {
+                        const mode = e.target.value as ScriptApprovalMode;
+                        setEditApprovalMode(mode);
+                        if (mode === 'multi_admin' || mode === 'multi_super_admin') {
+                          setEditApprovalRequiredCount((prev) => Math.max(1, prev));
+                        } else {
+                          setEditApprovalRequiredCount(1);
+                        }
+                      }}
+                    >
+                      {SCRIPT_APPROVAL_MODE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                      <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>Required Approvers:</span>
+                      <input
+                        type="number"
+                        className="glass-input"
+                        style={{ width: '64px', fontSize: '0.76rem', padding: '0.32rem 0.5rem' }}
+                        min={1}
+                        max={20}
+                        disabled={
+                          !isStrictSuperAdmin ||
+                          (editApprovalMode !== 'multi_admin' && editApprovalMode !== 'multi_super_admin')
+                        }
+                        value={editApprovalRequiredCount}
+                        aria-label="Required Approvers"
+                        id="input-script-required-approvers"
+                        onChange={(e) =>
+                          setEditApprovalRequiredCount(
+                            Math.max(1, Math.min(20, Number(e.target.value) || 1))
+                          )
+                        }
+                      />
+                    </div>
+
+                    {isStrictSuperAdmin && (
+                      <button
+                        type="button"
+                        className="btn-glass btn-primary"
+                        style={{ fontSize: '0.74rem', padding: '0.35rem 0.75rem' }}
+                        disabled={savingApprovalPolicy}
+                        onClick={() => void handleSaveApprovalPolicy()}
+                        id="btn-save-script-approval-policy"
+                      >
+                        <Check size={13} /> {savingApprovalPolicy ? 'Saving...' : 'Save Policy'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
                 {/* Script Parameters Form (if defined on script) */}
                 {activeParamDefs.length > 0 && (
                   <div style={{ background: 'rgba(56, 189, 248, 0.05)', border: '1px solid rgba(56, 189, 248, 0.25)', borderRadius: '8px', padding: '0.85rem' }}>
@@ -1247,6 +1495,54 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                     })}
                   </div>
                 </div>
+
+                {/* Dual-Control Approval Queued Banner (HTTP 202) */}
+                {pendingApprovalNotice && (
+                  <div
+                    id="script-approval-required-banner"
+                    style={{
+                      background: 'rgba(245, 158, 11, 0.14)',
+                      border: '1px solid rgba(245, 158, 11, 0.42)',
+                      padding: '0.9rem 1.15rem',
+                      borderRadius: '8px',
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: '0.75rem'
+                    }}
+                  >
+                    <Clock size={18} color="var(--accent-warning)" style={{ flexShrink: 0, marginTop: '0.12rem' }} />
+                    <div style={{ fontSize: '0.8rem', color: 'var(--text-main)', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                      <strong style={{ color: 'var(--accent-warning)' }}>
+                        Dual-Control Peer Approval Required — Execution Queued
+                      </strong>
+                      <div>
+                        {pendingApprovalNotice.message ||
+                          'This script execution requires peer approval before dispatching to endpoints.'}
+                      </div>
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'flex', gap: '0.85rem', flexWrap: 'wrap' }}>
+                        {pendingApprovalNotice.request?.id && (
+                          <span>
+                            Request ID: <code style={{ color: 'var(--primary)', fontWeight: 700 }}>{pendingApprovalNotice.request.id}</code>
+                          </span>
+                        )}
+                        {pendingApprovalNotice.request?.approval_mode && (
+                          <span>
+                            Required Mode:{' '}
+                            <strong>
+                              {SCRIPT_APPROVAL_MODE_LABELS[pendingApprovalNotice.request.approval_mode] ||
+                                pendingApprovalNotice.request.approval_mode}
+                            </strong>
+                          </span>
+                        )}
+                        {pendingApprovalNotice.request?.required_approvals !== undefined && (
+                          <span>
+                            Required Approvers: <strong>{pendingApprovalNotice.request.required_approvals}</strong>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* Mass Run Output Banner */}
                 {runResult && (
@@ -1440,6 +1736,61 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                     <option value="admin">MSP Super Admin Only</option>
                     <option value="readonly">Read-Only (Audit / Inspect)</option>
                   </select>
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.6fr', gap: '1rem', alignItems: 'end' }}>
+                <div>
+                  <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dim)', display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.35rem' }}>
+                    <span>Approval Policy</span>
+                    {!isStrictSuperAdmin && (
+                      <span className="status-pill status-offline" style={{ fontSize: '0.62rem', padding: '0.08rem 0.4rem' }}>
+                        <Lock size={9} /> Super Admin Only
+                      </span>
+                    )}
+                  </label>
+                  <select
+                    className="glass-select"
+                    disabled={!isStrictSuperAdmin}
+                    value={newApprovalMode}
+                    onChange={(e) => {
+                      const mode = e.target.value as ScriptApprovalMode;
+                      setNewApprovalMode(mode);
+                      if (mode === 'multi_admin' || mode === 'multi_super_admin') {
+                        setNewApprovalRequiredCount((prev) => Math.max(1, prev));
+                      } else {
+                        setNewApprovalRequiredCount(1);
+                      }
+                    }}
+                  >
+                    {SCRIPT_APPROVAL_MODE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dim)', display: 'block', marginBottom: '0.35rem' }}>
+                    Required Approvers
+                  </label>
+                  <input
+                    type="number"
+                    className="glass-input"
+                    min={1}
+                    max={20}
+                    disabled={
+                      !isStrictSuperAdmin ||
+                      (newApprovalMode !== 'multi_admin' && newApprovalMode !== 'multi_super_admin')
+                    }
+                    value={newApprovalRequiredCount}
+                    onChange={(e) =>
+                      setNewApprovalRequiredCount(
+                        Math.max(1, Math.min(20, Number(e.target.value) || 1))
+                      )
+                    }
+                  />
                 </div>
               </div>
 
@@ -1837,6 +2188,18 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
         title="Verify Identity: Edit Protected Script"
         description="Enter your 6-digit authenticator code or recovery code to authorize modifying protected automation script code."
         secretType="script_library_write"
+      />
+
+      <MfaChallengeModal
+        isOpen={showPolicyMfa}
+        onClose={() => setShowPolicyMfa(false)}
+        onSuccess={() => {
+          setShowPolicyMfa(false);
+          void handleSaveApprovalPolicy();
+        }}
+        title="Verify Identity: Update Script Approval Policy"
+        description="Enter your 6-digit authenticator code or recovery code to authorize updating Dual-Control approval rules."
+        secretType="script_approval_policy"
       />
     </div>
   );

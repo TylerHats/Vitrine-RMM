@@ -42,6 +42,12 @@ import {
   getActorUsername
 } from '../../services/auth/index.js';
 import {
+  canonicalPayloadHash,
+  evaluateOrConsumeApproval,
+  registerApprovalExecutor,
+  type EvaluateApprovalResult
+} from '../../services/approvals/index.js';
+import {
   buildSafeContentDisposition,
   resolveSafeRequestOriginParts,
   resolveServerBaseOrigin,
@@ -52,7 +58,94 @@ import {
   requireStepUpMfaIfEnforced
 } from './middleware.js';
 
+const ephemeralBackupRestorePassphrases = new Map<string, { passphrase: string; expiresAt: number }>();
+
+function storeEphemeralRestorePassphrase(payloadSha256: string, passphrase?: string): void {
+  const now = Date.now();
+  for (const [k, v] of ephemeralBackupRestorePassphrases.entries()) {
+    if (v.expiresAt <= now) ephemeralBackupRestorePassphrases.delete(k);
+  }
+  if (passphrase) {
+    ephemeralBackupRestorePassphrases.set(payloadSha256, {
+      passphrase,
+      expiresAt: now + 24 * 60 * 60_000
+    });
+  }
+}
+
+function consumeEphemeralRestorePassphrase(payloadSha256: string): string | undefined {
+  const entry = ephemeralBackupRestorePassphrases.get(payloadSha256);
+  ephemeralBackupRestorePassphrases.delete(payloadSha256);
+  if (!entry || entry.expiresAt <= Date.now()) return undefined;
+  return entry.passphrase;
+}
+
+function sendApprovalBlockedResponse(reply: FastifyReply, evalRes: EvaluateApprovalResult, pendingMessage: string) {
+  if (evalRes.approvalRequired) {
+    return reply.status(202).send({
+      success: false,
+      approvalRequired: true,
+      approvalRequest: evalRes.request,
+      message: pendingMessage
+    });
+  }
+  return reply.status(evalRes.errorStatus || 403).send({
+    success: false,
+    error: evalRes.errorMessage || 'Dual-Control approval check failed.'
+  });
+}
+
 export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
+  registerApprovalExecutor('backup_restore', async (reqRow) => {
+    const payload = reqRow.payload || {};
+    if (!payload.backupId) {
+      throw new Error('Invalid backup_restore approval payload.');
+    }
+    const passphrase =
+      payload.passphraseDigest && reqRow.payload_sha256
+        ? consumeEphemeralRestorePassphrase(String(reqRow.payload_sha256))
+        : undefined;
+    const res = backupService.restoreFromBackup(
+      String(payload.backupId),
+      payload.resolutionMode || undefined,
+      passphrase,
+      String(reqRow.requester_username || 'super_admin')
+    );
+    if (!res.success && !res.requiresResolution && !res.requiresSoftwareUpgrade) {
+      throw new Error(res.error || 'Backup restore failed.');
+    }
+    return res;
+  });
+
+  registerApprovalExecutor('device_offboard', async (reqRow) => {
+    const payload = reqRow.payload || {};
+    const actorUsername = String(reqRow.requester_username || 'super_admin');
+    if (payload.kind === 'tenant_offboard' && payload.tenantId) {
+      return await offboardClientTenantAsync(String(payload.tenantId), {
+        mode: payload.mode || 'archive_client',
+        reason: payload.reason || undefined,
+        overrideLapsAction: payload.overrideLapsAction || undefined,
+        forceArchiveOfflineDevices: Boolean(payload.forceArchiveOfflineDevices),
+        actorUsername
+      });
+    }
+    if (payload.kind === 'device_offboard' && payload.deviceId) {
+      return await initiateDeviceOffboardAsync(String(payload.deviceId), {
+        reason: payload.reason || undefined,
+        triggerSource: 'explicit_device',
+        overrideLapsAction: payload.overrideLapsAction || undefined,
+        forceImmediateArchive: Boolean(payload.forceImmediateArchive),
+        actorUsername
+      });
+    }
+    throw new Error('Invalid device_offboard approval payload.');
+  });
+
+  registerApprovalExecutor('updater_apply', async (reqRow) => {
+    return await systemUpdaterService.executeUpdate({
+      actorUsername: String(reqRow.requester_username || 'super_admin')
+    });
+  });
   const requirePostOobeStepUpMfa = (request: FastifyRequest, reply: FastifyReply): boolean => {
     const settings = (db.prepare('SELECT is_onboarded, oobe_completed FROM settings WHERE id = 1').get() || {}) as any;
     if (Boolean(settings.is_onboarded || settings.oobe_completed)) {
@@ -924,18 +1017,63 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
     const body = (request.body || {}) as {
       resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import';
       passphrase?: string;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
     };
+    const backupRow = db.prepare('SELECT id, filename FROM system_backups WHERE id = ?').get(id) as
+      | { id: string; filename?: string }
+      | undefined;
+    if (!backupRow) {
+      return reply.status(400).send({ success: false, error: 'Backup record not found.' });
+    }
+
+    const passphraseDigest = body.passphrase
+      ? crypto.createHash('sha256').update(body.passphrase, 'utf8').digest('hex')
+      : null;
+    const payloadForHash = {
+      kind: 'backup_restore',
+      backupId: id,
+      resolutionMode: body.resolutionMode || null,
+      passphraseDigest
+    };
+    const { sha256 } = canonicalPayloadHash(payloadForHash);
+    if (body.passphrase) {
+      storeEphemeralRestorePassphrase(sha256, body.passphrase);
+    }
+
+    const approvalRes = evaluateOrConsumeApproval({
+      actionKey: 'backup_restore',
+      actorUser: request.auth?.user,
+      targetSummary: `Restore system backup '${backupRow.filename || id}'`,
+      payloadForHash,
+      approvalRequestId: body.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (!approvalRes.approved) {
+      return sendApprovalBlockedResponse(
+        reply,
+        approvalRes,
+        `Dual-Control approval required to restore backup '${backupRow.filename || id}' (request ${approvalRes.request?.id}).`
+      );
+    }
+
+    const effectivePassphrase = body.passphrase || consumeEphemeralRestorePassphrase(sha256);
     const res = backupService.restoreFromBackup(
       id,
       body.resolutionMode,
-      body.passphrase,
+      effectivePassphrase,
       getActorUsername(request),
       (request.auth as any)?.sessionId || request.auth?.tokenHash
     );
     if (!res.success && !res.requiresResolution && !res.requiresSoftwareUpgrade) {
       return reply.status(400).send(res);
     }
-    return res;
+    return {
+      ...res,
+      ...(approvalRes.usedBreakGlass ? { usedBreakGlass: true } : {}),
+      ...(approvalRes.consumedRequestId ? { consumedRequestId: approvalRes.consumedRequestId } : {})
+    };
   });
 
   server.delete('/api/backups/:id', async (request, reply) => {
@@ -1006,9 +1144,34 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
     if (!requireStepUpMfaIfEnforced(request, reply, null)) {
       return reply;
     }
-    return await systemUpdaterService.executeUpdate({
+    const body = (request.body || {}) as {
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
+    };
+    const approvalRes = evaluateOrConsumeApproval({
+      actionKey: 'updater_apply',
+      actorUser: request.auth?.user,
+      targetSummary: 'Apply control-plane server self-update',
+      payloadForHash: { kind: 'updater_apply' },
+      approvalRequestId: body.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (!approvalRes.approved) {
+      return sendApprovalBlockedResponse(
+        reply,
+        approvalRes,
+        `Dual-Control approval required to apply server update (request ${approvalRes.request?.id}).`
+      );
+    }
+    const res = await systemUpdaterService.executeUpdate({
       actorUsername: getActorUsername(request)
     });
+    return {
+      ...res,
+      ...(approvalRes.usedBreakGlass ? { usedBreakGlass: true } : {}),
+      ...(approvalRes.consumedRequestId ? { consumedRequestId: approvalRes.consumedRequestId } : {})
+    };
   });
 
   server.post('/api/updater/notify', async () => {
@@ -1100,20 +1263,53 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
   // ============================================================================
   server.post('/api/devices/:id/offboard', async (request, reply) => {
     const { id } = request.params as { id: string };
-    if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed) return reply;
     const body = (request.body || {}) as {
       reason?: string;
       overrideLapsAction?: 'remove_account' | 'disable_account' | 'keep_account_rotate_final' | 'keep_account_as_is';
       forceImmediateArchive?: boolean;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
     };
     try {
-      return await initiateDeviceOffboardAsync(id, {
+      assertDeviceNotActiveRelay(id);
+      const approvalRes = evaluateOrConsumeApproval({
+        actionKey: 'device_offboard',
+        actorUser: request.auth?.user,
+        targetSummary: `Offboard endpoint '${access.device?.hostname || id}' (${id})`,
+        payloadForHash: {
+          kind: 'device_offboard',
+          deviceId: id,
+          reason: body.reason || null,
+          overrideLapsAction: body.overrideLapsAction || null,
+          forceImmediateArchive: Boolean(body.forceImmediateArchive)
+        },
+        tenantId: access.device?.tenant_id || null,
+        approvalRequestId: body.approvalRequestId || null,
+        soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+        mfaVerified: Boolean(request.auth?.mfaVerified)
+      });
+      if (!approvalRes.approved) {
+        return sendApprovalBlockedResponse(
+          reply,
+          approvalRes,
+          `Dual-Control approval required to offboard endpoint '${access.device?.hostname || id}' (request ${approvalRes.request?.id}).`
+        );
+      }
+
+      const res = await initiateDeviceOffboardAsync(id, {
         reason: body.reason,
         triggerSource: 'explicit_device',
         overrideLapsAction: body.overrideLapsAction,
         forceImmediateArchive: body.forceImmediateArchive,
         actorUsername: getActorUsername(request)
       });
+      return {
+        ...res,
+        ...(approvalRes.usedBreakGlass ? { usedBreakGlass: true } : {}),
+        ...(approvalRes.consumedRequestId ? { consumedRequestId: approvalRes.consumedRequestId } : {})
+      };
     } catch (err: any) {
       if (err?.statusCode === 409 || err?.code === 'RELAY_ASSIGNED_BLOCK') {
         return reply.status(409).send({
@@ -1264,15 +1460,54 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       reason?: string;
       overrideLapsAction?: 'remove_account' | 'disable_account' | 'keep_account_rotate_final' | 'keep_account_as_is';
       forceArchiveOfflineDevices?: boolean;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
     };
     try {
-      return await offboardClientTenantAsync(id, {
-        mode: body.mode || 'archive_client',
+      const tenantRow = db.prepare('SELECT id, name FROM tenants WHERE id = ?').get(id) as
+        | { id: string; name?: string }
+        | undefined;
+      if (!tenantRow) {
+        return reply.status(400).send({ success: false, error: `Client tenant '${id}' not found.` });
+      }
+      const mode = body.mode || 'archive_client';
+      const approvalRes = evaluateOrConsumeApproval({
+        actionKey: 'device_offboard',
+        actorUser: request.auth?.user,
+        targetSummary: `Offboard client tenant '${tenantRow.name || id}' (${mode})`,
+        payloadForHash: {
+          kind: 'tenant_offboard',
+          tenantId: id,
+          mode,
+          reason: body.reason || null,
+          overrideLapsAction: body.overrideLapsAction || null,
+          forceArchiveOfflineDevices: Boolean(body.forceArchiveOfflineDevices)
+        },
+        tenantId: id,
+        approvalRequestId: body.approvalRequestId || null,
+        soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+        mfaVerified: Boolean(request.auth?.mfaVerified)
+      });
+      if (!approvalRes.approved) {
+        return sendApprovalBlockedResponse(
+          reply,
+          approvalRes,
+          `Dual-Control approval required to offboard client tenant '${tenantRow.name || id}' (request ${approvalRes.request?.id}).`
+        );
+      }
+
+      const res = await offboardClientTenantAsync(id, {
+        mode,
         reason: body.reason,
         overrideLapsAction: body.overrideLapsAction,
         forceArchiveOfflineDevices: body.forceArchiveOfflineDevices,
         actorUsername: getActorUsername(request)
       });
+      return {
+        ...res,
+        ...(approvalRes.usedBreakGlass ? { usedBreakGlass: true } : {}),
+        ...(approvalRes.consumedRequestId ? { consumedRequestId: approvalRes.consumedRequestId } : {})
+      };
     } catch (err: any) {
       return reply.status(400).send({ success: false, error: err?.message || 'Client offboard failed' });
     }

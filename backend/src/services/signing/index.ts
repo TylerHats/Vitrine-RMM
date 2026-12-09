@@ -2,6 +2,7 @@ import fs from 'fs';
 import net from 'net';
 import path from 'path';
 import crypto from 'crypto';
+import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { db, DATA_DIR_PATH, APP_VERSION } from '../../db/index.js';
 import { decryptVaultSecret, isBlockedOutboundIp, safeOutboundFetch } from '../vault/index.js';
@@ -142,7 +143,9 @@ function computeNormalizedPeCoreDigest(
   return hash.digest();
 }
 
-function verifySignedPeAuthenticode(buf: Buffer, originalBuf?: Buffer): { valid: boolean; reason?: string } {
+const SPC_INDIRECT_DATA_OID = Buffer.from([0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x04]);
+
+export function verifySignedPeAuthenticode(buf: Buffer, originalBuf?: Buffer): { valid: boolean; reason?: string } {
   const signedParsed = parsePeSecurityLayout(buf);
   if (!signedParsed.ok) {
     return { valid: false, reason: signedParsed.reason };
@@ -161,9 +164,69 @@ function verifySignedPeAuthenticode(buf: Buffer, originalBuf?: Buffer): { valid:
   if (dwCertLen < 8 || dwCertLen > s.certSize) {
     return { valid: false, reason: 'Signed PE binary has invalid WIN_CERTIFICATE length header.' };
   }
+  const wRevision = buf.readUInt16LE(s.certOffset + 4);
+  const wCertificateType = buf.readUInt16LE(s.certOffset + 6);
+  if (wRevision !== 0x0200 || wCertificateType !== 0x0002) {
+    return {
+      valid: false,
+      reason: `Signed PE binary has invalid WIN_CERTIFICATE header (wRevision=0x${wRevision.toString(16)}, wCertificateType=0x${wCertificateType.toString(16)}).`
+    };
+  }
   const trailing = buf.subarray(s.certOffset + s.certSize);
   if (trailing.length > 7 || trailing.some((b) => b !== 0)) {
     return { valid: false, reason: 'Signed PE binary contains unexpected trailing data after Certificate Table.' };
+  }
+  const pkcs7Slice = buf.subarray(s.certOffset + 8, s.certOffset + dwCertLen);
+  if (pkcs7Slice.length === 0 || !pkcs7Slice.includes(SPC_INDIRECT_DATA_OID)) {
+    return {
+      valid: false,
+      reason: 'Signed PE Authenticode PKCS#7 blob is missing SpcIndirectDataContent OID.'
+    };
+  }
+
+  let pemText: string | null = null;
+  try {
+    pemText = execFileSync('openssl', ['pkcs7', '-inform', 'DER', '-print_certs'], {
+      input: pkcs7Slice,
+      timeout: 3000,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') {
+      return {
+        valid: false,
+        reason: 'Signed PE Authenticode PKCS#7 blob failed OpenSSL DER certificate extraction.'
+      };
+    }
+  }
+
+  if (pemText !== null) {
+    const pemBlocks = pemText.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || [];
+    if (pemBlocks.length === 0) {
+      return { valid: false, reason: 'Signed PE Authenticode PKCS#7 signature contains no X.509 certificates.' };
+    }
+    const parsedCerts: crypto.X509Certificate[] = [];
+    for (const pem of pemBlocks) {
+      try {
+        parsedCerts.push(new crypto.X509Certificate(pem));
+      } catch {
+        return { valid: false, reason: 'Signed PE Authenticode PKCS#7 contains a malformed X.509 certificate.' };
+      }
+    }
+    const leafCerts = parsedCerts.filter((c) => !c.ca);
+    const certsToCheck = leafCerts.length > 0 ? leafCerts : parsedCerts;
+    const nowMs = Date.now();
+    for (const cert of certsToCheck) {
+      const validFromMs = cert.validFromDate ? cert.validFromDate.getTime() : Date.parse(cert.validFrom);
+      const validToMs = cert.validToDate ? cert.validToDate.getTime() : Date.parse(cert.validTo);
+      if (!Number.isFinite(validFromMs) || !Number.isFinite(validToMs) || nowMs < validFromMs || nowMs > validToMs) {
+        return {
+          valid: false,
+          reason: `Signed PE Authenticode signing certificate is expired or not yet valid (${cert.subject || 'unknown subject'}).`
+        };
+      }
+    }
   }
 
   if (originalBuf) {

@@ -1,12 +1,12 @@
-# Vitrine RMM — Official Multi-Arch Docker Image (`v3.2.0`)
+# Vitrine RMM — Official Multi-Arch Docker Image (`v3.3.0`)
 
-Vitrine RMM is a modern, glassmorphic, self-hosted Remote Monitoring and Management (RMM) platform built for zero-trust MSP governance, native **WSS (`/ws/agent` & `/ws/media`) Remote Control & Interactive Ghost Hidden GUI Sessions** with resolution-safe server-side `ffmpeg` WebM recording, Fast Reliable **`VFT1` Binary File Transfers (up to `2 GiB`)**, GNOME & KDE Plasma Wayland ScreenCast + X11/`Xrandr` + `Xvfb`/`dbus-daemon` support, Cross-OS Light/Dark **Theme Parity**, OpenID Connect (`OIDC` + `S256 PKCE`) SSO, native 6-section UCRT Windows PE, C++17 POSIX Linux (`.deb`/`.rpm`/`.sh`), and macOS Universal (`.pkg` + `VitrineHelper` LaunchAgent) agents — with **zero MeshCentral dependency**.
+Vitrine RMM is a modern, glassmorphic, self-hosted Remote Monitoring and Management (RMM) platform built for zero-trust MSP governance, **Super-Admin-Configurable Dual-Control Approval Workflows**, **WORM SIEM Streaming & External Audit Chain Anchoring**, **Streaming V3 Backups (`VRMMENC2`)**, native **WSS (`/ws/agent` & `/ws/media`) Remote Control & Interactive Ghost Hidden GUI Sessions** with server-side `ffmpeg` WebM recording, Fast Reliable **`VFT1` Binary File Transfers (up to `2 GiB`)**, GNOME & KDE Plasma Wayland ScreenCast + X11/`Xrandr` + `Xvfb`/`dbus-daemon` support, Cross-OS Light/Dark **Theme Parity**, OpenID Connect (`OIDC` + `S256 PKCE`) SSO, native 6-section UCRT Windows PE, C++17 POSIX Linux (`.deb`/`.rpm`/`.sh`), and macOS Universal (`.pkg` + `VitrineHelper` LaunchAgent) agents — with **zero MeshCentral dependency**.
 
 ---
 
 ## 🏗️ Supported Architectures & Image Hardening (`linux/amd64` & `linux/arm64`)
 
-Both `tylerhats/vitrine-rmm:3.2.0` and `tylerhats/vitrine-rmm:latest` are published as **multi-architecture OCI manifests** supporting:
+Both `tylerhats/vitrine-rmm:3.3.0` (`:3.3`) and `tylerhats/vitrine-rmm:latest` are published as **multi-architecture OCI manifests** supporting:
 *   **`linux/amd64`** — Intel / AMD `x86_64` bare-metal servers, Proxmox VMs, and cloud instances.
 *   **`linux/arm64`** — ARM64 servers, AWS Graviton, Oracle Ampere, Apple Silicon Docker hosts, and Raspberry Pi 5 appliances.
 
@@ -18,13 +18,13 @@ Docker automatically pulls the native image matching your host CPU architecture.
 
 ## ⚡ Quickstart (`docker-compose.yml`)
 
-Use Docker named volumes (`vitrine_data` and `vitrine_branding`) so Docker initializes `/app/data` and `/app/branding` with `node:node` (`1000:1000`) ownership automatically. The default `docker-compose.yml` pins **`tylerhats/vitrine-rmm:3.2.0`**, binds **`127.0.0.1:8080:8080`** for reverse-proxy termination, runs `/usr/bin/tini --` as PID 1 from the image entrypoint, and applies strict runtime hardening (`cap_drop: [ALL]`, `no-new-privileges:true`, `read_only: true`, `tmpfs: [/tmp]`, `pids_limit: 256`, `mem_limit: 2g`):
+Use Docker named volumes (`vitrine_data` and `vitrine_branding`) so Docker initializes `/app/data` and `/app/branding` with `node:node` (`1000:1000`) ownership automatically. The default `docker-compose.yml` pins **`tylerhats/vitrine-rmm:3.3.0`**, binds **`127.0.0.1:8080:8080`** for reverse-proxy termination, runs `/usr/bin/tini --` as PID 1 from the image entrypoint, and applies strict runtime hardening (`cap_drop: [ALL]`, `no-new-privileges:true`, `read_only: true`, `tmpfs: [/tmp]`, `pids_limit: 256`, `mem_limit: 2g`):
 
 ```yaml
 services:
   vitrine-rmm:
-    # Pinned to v3.2.0 for reproducible deployments; switch to :latest if tracking rolling stable releases.
-    image: tylerhats/vitrine-rmm:3.2.0
+    # Pinned to v3.3.0 for reproducible deployments; switch to :latest if tracking rolling stable releases.
+    image: tylerhats/vitrine-rmm:3.3.0
     container_name: vitrine-rmm
     ports:
       # Bound to localhost by default for reverse-proxy deployments (Nginx, Caddy, Traefik, Cloudflare Tunnel).
@@ -95,7 +95,7 @@ docker compose up -d
 ```
 
 ### Optional Legacy MeshCentral 2 Migration Profile (`--profile full-stack`)
-Vitrine RMM `v3.2.0` runs **100% natively without MeshCentral 2**. If you are migrating an existing fleet via the built-in **Agent Migration Hub** or want an isolated co-located MeshCentral container, launch the optional `full-stack` profile:
+Vitrine RMM `v3.3.0` runs **100% natively without MeshCentral 2**. If you are migrating an existing fleet via the built-in **Agent Migration Hub** or want an isolated co-located MeshCentral container, launch the optional `full-stack` profile:
 ```bash
 # Public registration is disabled by default (MESHCENTRAL_ALLOW_NEW_ACCOUNTS=false).
 # Pass MESHCENTRAL_ALLOW_NEW_ACCOUNTS=true ONLY for first-time MeshCentral admin creation:
@@ -116,7 +116,7 @@ Open `http://localhost:8080` (or your HTTPS reverse proxy URL) in your browser:
 
 ## 🏷️ Image Tags, Channels & Agent Rollout Engine
 
-*   `tylerhats/vitrine-rmm:3.2.0` — Pinned multi-arch production release (`v3.2.0`, `linux/amd64` + `linux/arm64`, Schema `v21`) used by default in `docker-compose.yml`.
+*   `tylerhats/vitrine-rmm:3.3.0` (`:3.3`) — Pinned multi-arch production release (`v3.3.0`, `linux/amd64` + `linux/arm64`, Schema `v22`) used by default in `docker-compose.yml`.
 *   `tylerhats/vitrine-rmm:latest` — Rolling latest stable multi-arch production release (`linux/amd64` + `linux/arm64`).
 
 Inside **Settings -> Updates & System Backups**, Vitrine detects `VITRINE_DOCKER=true`, tracks both the **Stable Channel** (named GitHub Releases paired with versioned Docker Hub tags and exact git commit parity) and **Alpha Channel** (`main` commits), creates automatic pre-upgrade encrypted backups (`.vrmm-backup.gz`), supports **Pre-DB Boot Watchdog Rollback** + **Hierarchical Endpoint Agent Rollout Policies** (`Device > Site > Client > Global` with version pinning, Wire Protocol `v1`/`v2` compatibility, and `.ota.prev` rollback), and surfaces exact upgrade commands:
@@ -134,11 +134,11 @@ docker compose up -d
 | :--- | :--- | :--- |
 | `PORT` | `8080` | HTTP/WebSocket listen port for Fastify control plane (`/api/*`, `/ws/agent`, `/ws/media/:sessionId`, `/ws/terminal`, `/ws/telemetry`, `/ws/proxy-selftest`, `/ws/amt-kvm/:deviceId`, `/ws/amt-sol/:deviceId`). |
 | `HOST` | `0.0.0.0` | Network bind address inside the container. |
-| `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (Schema `v21`), vault key, backups, WebM recordings, packages, signed agents, macOS cache, and `tmp/`. |
+| `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (Schema `v22` + FTS5), vault key, streaming V3/V1 backups, WebM recordings, packages, signed agents, macOS cache, and `tmp/`. |
 | `BRANDING_DIR` | `/app/branding` | Persistent storage for custom white-label logos (`logo.png` seeded on first boot from `/app/branding-defaults/logo.png` if empty). |
 | `NODE_ENV` | `production` | Runtime mode (`production` disables cross-port dev CORS and enforces production OIDC HTTPS checks). |
 | `VITRINE_DOCKER` | `true` | Enables container-mode detection in System Updates (prevents in-place git self-pull inside immutable images). |
-| `VITRINE_GIT_COMMIT` | `v3.2.0` | Build-time commit/tag identifier displayed in Settings -> Updates & System Backups. |
+| `VITRINE_GIT_COMMIT` | `v3.3.0` | Build-time commit/tag identifier displayed in Settings -> Updates & System Backups. |
 | `VITRINE_TRUST_PROXY` | `false` | Set `true` **only** behind a trusted reverse proxy (`Nginx`, `Caddy`, `Traefik`, `Cloudflare Tunnel`) to honor `X-Forwarded-*` headers. |
 | `VITRINE_PUBLIC_URL` *(alias `PUBLIC_URL`)* | *(unset)* | Explicit external base URL (e.g., `https://rmm.example.com`) used when generating agent enrollment & callback links. |
 | `VITRINE_ALLOWED_ORIGINS` | *(unset)* | Comma-separated extra CORS/WebSocket `Origin` allowlist entries beyond same-host and configured `custom_domain`. |
@@ -172,9 +172,9 @@ docker compose up -d
 ## 📁 Persistent Volumes & Disaster Recovery (`/app/data` & `/app/branding`)
 
 *   `/app/data` (`chmod 700` inside container):
-    *   `vitrine.db`: SQLite WAL database (Schema **`v21`**) with `v2:` canonical HMAC-SHA256 hash-chained audit logs.
+    *   `vitrine.db`: SQLite WAL database (Schema **`v22`** + `devices_fts`) with `v2:` canonical HMAC-SHA256 hash-chained audit logs and `audit_chain_anchors`.
     *   `.vault-key.json`: Auto-generated instance master secret & KDF salt (`0600` permissions, unless overridden by `VITRINE_MASTER_KEY_FILE`, `VITRINE_MASTER_KEY`, or `LAPS_MASTER_SECRET`).
-    *   `backups/`: Scheduled, manual, and pre-upgrade AES-256-GCM `.vrmm-backup.gz` (`VRMMENC1`) archives.
+    *   `backups/`: Scheduled, manual, and pre-upgrade Streaming V3 AES-256-GCM `.vrmm-backup.gz` (`VRMMENC2`, backward-compatible with `VRMMENC1`) archives.
     *   `recordings/`: Server-side `ffmpeg` VP8 `.webm` remote & Ghost session recordings with SHA-256 verification.
     *   `packages/`: Uploaded MSI/DEB/binary software packages served to endpoints.
     *   `signed-agents/`: Authenticode verification metadata, auto re-signed OTA binaries, and cached signed executables (`0700`).

@@ -8,13 +8,14 @@ import { dispatchDeviceAmtPower, fetchWsTicket } from '../services/api.js';
 interface AmtSolTerminalProps {
   deviceId: string;
   hostname: string;
+  amtToken?: string | null;
 }
 
 /**
  * Hardware Serial-Over-LAN (SOL) terminal bridged via `/ws/amt-sol/:deviceId`
  * to `@xterm/xterm` for BIOS Setup, EFI shells, and headless serial recovery.
  */
-export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostname }) => {
+export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostname, amtToken }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const termRef = useRef<XTerm | null>(null);
@@ -34,6 +35,12 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectAttempt = 0;
+
+    setSolStatus({
+      state: 'connecting',
+      transport: 'CIRA / TCP',
+      detail: `Opening Intel AMT Serial-Over-LAN session for ${hostname}...`
+    });
 
     const term = new XTerm({
       cursorBlink: true,
@@ -76,15 +83,19 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
     ro.observe(container);
 
     const connectSol = async () => {
-      let query = '';
+      const queryParts: string[] = [];
       try {
         const tk = await fetchWsTicket();
-        if (tk?.ticket) query = `?ticket=${encodeURIComponent(tk.ticket)}`;
+        if (tk?.ticket) queryParts.push(`ticket=${encodeURIComponent(tk.ticket)}`);
       } catch {
         // Continue without ticket if fetch fails; server handles auth enforcement
       }
+      if (amtToken) {
+        queryParts.push(`amtToken=${encodeURIComponent(amtToken)}`);
+      }
       if (cancelled) return;
 
+      const query = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${wsProto}//${window.location.host}/ws/amt-sol/${encodeURIComponent(deviceId)}${query}`);
       wsRef.current = ws;
@@ -180,7 +191,7 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
         // Ignore terminal disposal errors
       }
     };
-  }, [deviceId, hostname, retrySeq]);
+  }, [deviceId, hostname, retrySeq, amtToken]);
 
   const handleSendBreak = () => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {

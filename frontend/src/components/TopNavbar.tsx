@@ -21,7 +21,8 @@ import {
   Ticket,
   BookOpen,
   Building2,
-  MapPin
+  MapPin,
+  ShieldAlert
 } from 'lucide-react';
 import { Tenant, AppNotification, Device, AuthUser, GlobalSearchHit, GlobalSearchResponse, DevicesPresetFilter } from '../types/index.js';
 import { formatDeviceStatus } from '../utils/displayFormatters.js';
@@ -30,9 +31,10 @@ import {
   markNotificationRead,
   executeNotificationAction,
   executeDeepGlobalSearch,
-  fetchDevice
+  fetchDevice,
+  fetchApprovalRequests
 } from '../services/api.js';
-import { canMutateFleet } from '../utils/permissions.js';
+import { canMutateFleet, isSuperAdmin } from '../utils/permissions.js';
 import { DEFAULT_ENABLED_MODULES, type EnabledModulesMap } from '../utils/modules.js';
 import { MfaChallengeModal } from './MfaChallengeModal.js';
 
@@ -98,12 +100,15 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
   const [searchFocused, setSearchFocused] = useState(false);
   const [remoteSearchResult, setRemoteSearchResult] = useState<GlobalSearchResponse | null>(null);
   const [settledSearchKey, setSettledSearchKey] = useState<string | null>(null);
+  const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
   const notifRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const searchWrapperRef = useRef<HTMLDivElement>(null);
 
   const isClientAdmin = currentUser?.role === 'client_admin';
   const canMutate = canMutateFleet(currentUser);
+  const isEligibleApprover = isSuperAdmin(currentUser);
+  const visiblePendingApprovalsCount = isEligibleApprover ? pendingApprovalsCount : 0;
 
   const loadNotifications = async () => {
     try {
@@ -120,9 +125,15 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
     let active = true;
     const poll = async () => {
       try {
-        const data = await fetchNotifications();
+        const [data, approvalsRes] = await Promise.all([
+          fetchNotifications().catch(() => null),
+          isEligibleApprover ? fetchApprovalRequests('pending').catch(() => null) : Promise.resolve(null)
+        ]);
         if (active && Array.isArray(data)) {
           setNotifications(data);
+        }
+        if (active && approvalsRes) {
+          setPendingApprovalsCount(approvalsRes.canApprove === false ? 0 : approvalsRes.pendingCount);
         }
       } catch {
         // Non-fatal during polling
@@ -136,7 +147,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
       active = false;
       clearInterval(interval);
     };
-  }, []);
+  }, [isEligibleApprover]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -601,6 +612,28 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
               </button>
             )}
           </>
+        )}
+
+        {visiblePendingApprovalsCount > 0 && (
+          <button
+            type="button"
+            id="btn-pending-approvals"
+            className="status-pill status-reboot"
+            onClick={() => onSelectView?.('settings')}
+            title={`${visiblePendingApprovalsCount} pending Dual-Control approval request${visiblePendingApprovalsCount === 1 ? '' : 's'} — click to review in Settings → MFA & API Keys`}
+            style={{
+              cursor: 'pointer',
+              fontSize: '0.73rem',
+              padding: '0.32rem 0.68rem',
+              gap: '0.35rem',
+              whiteSpace: 'nowrap'
+            }}
+          >
+            <ShieldAlert size={13} />
+            <span>
+              {visiblePendingApprovalsCount} Pending Approval{visiblePendingApprovalsCount === 1 ? '' : 's'}
+            </span>
+          </button>
         )}
 
         {/* Notification Bell */}

@@ -1,14 +1,21 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Check, Copy, KeyRound, Lock, Plus, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Anchor, Check, Copy, KeyRound, Lock, Plus, Radio, RefreshCw, Send, Trash2 } from 'lucide-react';
+import type { AuditChainAnchor, Settings } from '../../types/index.js';
 import {
   createScopedApiKey,
+  fetchAuditAnchors,
+  fetchSettings,
   regenerateMfaRecoveryCodes,
   revokeScopedApiKey,
+  testSiemDelivery,
+  triggerAuditChainAnchor,
+  updateSettings,
   verifyMfa
 } from '../../services/api.js';
 import { copyToClipboard } from '../../utils/clipboard.js';
 import { ALL_GRANULAR_PERMISSIONS } from '../../utils/permissions.js';
-import { extractApiError, getErrorMessage, isErrorMessage } from './helpers.js';
+import { DualControlSection } from './DualControlSection.js';
+import { extractApiError, formatSafeLocaleDate, getErrorMessage, isErrorMessage } from './helpers.js';
 import { SectionHeader } from './SectionHeader.js';
 import type { SecurityMfaApiTabProps } from './types.js';
 
@@ -35,15 +42,85 @@ export const SecurityMfaApiTab: React.FC<SecurityMfaApiTabProps> = ({
   const [copiedApiKey, setCopiedApiKey] = useState(false);
   const [apiKeyNotice, setApiKeyNotice] = useState<string | null>(null);
 
+  // WORM SIEM Streaming & External Audit Chain Anchoring
+  const [siemEnabled, setSiemEnabled] = useState(false);
+  const [siemFormat, setSiemFormat] = useState<'json' | 'cef' | 'splunk_hec'>('json');
+  const [siemEndpointUrl, setSiemEndpointUrl] = useState('');
+  const [siemAuthHeader, setSiemAuthHeader] = useState('');
+  const [siemAuthConfigured, setSiemAuthConfigured] = useState(false);
+  const [clearSiemAuth, setClearSiemAuth] = useState(false);
+  const [siemAllowSelfSigned, setSiemAllowSelfSigned] = useState(false);
+  const [auditAnchorEnabled, setAuditAnchorEnabled] = useState(false);
+  const [auditAnchorUrl, setAuditAnchorUrl] = useState('');
+  const [auditAnchorAuth, setAuditAnchorAuth] = useState('');
+  const [auditAnchorAuthConfigured, setAuditAnchorAuthConfigured] = useState(false);
+  const [clearAnchorAuth, setClearAnchorAuth] = useState(false);
+  const [auditAnchorIntervalMin, setAuditAnchorIntervalMin] = useState(60);
+  const [lastAnchorMeta, setLastAnchorMeta] = useState<{
+    at: string | null;
+    hash: string | null;
+    seq: number | null;
+    status: string | null;
+  }>({ at: null, hash: null, seq: null, status: null });
+  const [anchors, setAnchors] = useState<AuditChainAnchor[]>([]);
+  const [savingSiemAnchor, setSavingSiemAnchor] = useState(false);
+  const [testingSiem, setTestingSiem] = useState(false);
+  const [anchoringNow, setAnchoringNow] = useState(false);
+  const [siemAnchorNotice, setSiemAnchorNotice] = useState<string | null>(null);
+  const [siemAnchorNoticeIsError, setSiemAnchorNoticeIsError] = useState(false);
+
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const applySettingsSnapshot = useCallback((s: Settings) => {
+    setSiemEnabled(Boolean(s.siem_enabled));
+    setSiemFormat(
+      s.siem_format === 'cef' || s.siem_format === 'splunk_hec' ? s.siem_format : 'json'
+    );
+    setSiemEndpointUrl(s.siem_endpoint_url || '');
+    setSiemAuthConfigured(
+      Boolean(s.siem_auth_header_configured || (s.siem_auth_header && String(s.siem_auth_header).trim() !== ''))
+    );
+    setSiemAllowSelfSigned(Boolean(s.siem_allow_self_signed));
+    setAuditAnchorEnabled(Boolean(s.audit_anchor_enabled));
+    setAuditAnchorUrl(s.audit_anchor_url || '');
+    setAuditAnchorAuthConfigured(
+      Boolean(s.audit_anchor_auth_configured || (s.audit_anchor_auth && String(s.audit_anchor_auth).trim() !== ''))
+    );
+    setAuditAnchorIntervalMin(Math.max(5, Number(s.audit_anchor_interval_min) || 60));
+    setLastAnchorMeta({
+      at: s.last_audit_anchor_at || null,
+      hash: s.last_audit_anchor_hash || null,
+      seq: s.last_audit_anchor_seq ?? null,
+      status: s.last_audit_anchor_status || null
+    });
+  }, []);
+
+  const refreshSiemAndAnchors = useCallback(async () => {
+    const [settingsRes, anchorsRes] = await Promise.all([
+      fetchSettings().catch(() => null),
+      fetchAuditAnchors(15).catch(() => ({ anchors: [] as AuditChainAnchor[], latest: null }))
+    ]);
+    if (settingsRes) applySettingsSnapshot(settingsRes);
+    setAnchors(anchorsRes.anchors);
+  }, [applySettingsSnapshot]);
+
   useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      fetchSettings().catch(() => null),
+      fetchAuditAnchors(15).catch(() => ({ anchors: [] as AuditChainAnchor[], latest: null }))
+    ]).then(([settingsRes, anchorsRes]) => {
+      if (cancelled) return;
+      if (settingsRes) applySettingsSnapshot(settingsRes);
+      setAnchors(anchorsRes.anchors);
+    });
     return () => {
+      cancelled = true;
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
       }
     };
-  }, []);
+  }, [applySettingsSnapshot]);
 
   const handleConfirmMfaEnrollment = async () => {
     if (!confirmTotpCode.trim()) return;
@@ -119,8 +196,132 @@ export const SecurityMfaApiTab: React.FC<SecurityMfaApiTabProps> = ({
     }
   };
 
+  const handleSaveSiemAnchor = async () => {
+    setSavingSiemAnchor(true);
+    setSiemAnchorNotice(null);
+    setSiemAnchorNoticeIsError(false);
+    try {
+      const payload: Partial<Settings> = {
+        siem_enabled: siemEnabled ? 1 : 0,
+        siem_format: siemFormat,
+        siem_endpoint_url: siemEndpointUrl.trim(),
+        siem_allow_self_signed: siemAllowSelfSigned ? 1 : 0,
+        audit_anchor_enabled: auditAnchorEnabled ? 1 : 0,
+        audit_anchor_url: auditAnchorUrl.trim(),
+        audit_anchor_interval_min: Math.max(5, Math.min(10080, Number(auditAnchorIntervalMin) || 60))
+      };
+      if (clearSiemAuth) {
+        payload.siem_auth_header = '';
+      } else if (siemAuthHeader.trim()) {
+        payload.siem_auth_header = siemAuthHeader.trim();
+      }
+      if (clearAnchorAuth) {
+        payload.audit_anchor_auth = '';
+      } else if (auditAnchorAuth.trim()) {
+        payload.audit_anchor_auth = auditAnchorAuth.trim();
+      }
+
+      const res = await updateSettings(payload);
+      if (res.mfaRequired) {
+        requestMfaRetry({
+          title: 'Step-Up MFA: Save WORM SIEM & Audit Anchor Settings',
+          secretType: 'siem_audit_anchor_settings',
+          onVerified: () => handleSaveSiemAnchor()
+        });
+        return;
+      }
+      if (!res.success) {
+        setSiemAnchorNoticeIsError(true);
+        setSiemAnchorNotice(res.error || 'Failed to save SIEM & Audit Anchor settings.');
+        return;
+      }
+      if (res.settings) applySettingsSnapshot(res.settings);
+      setSiemAuthHeader('');
+      setAuditAnchorAuth('');
+      setClearSiemAuth(false);
+      setClearAnchorAuth(false);
+      setSiemAnchorNoticeIsError(false);
+      setSiemAnchorNotice('✓ Saved WORM SIEM Streaming & External Audit Chain Anchor configuration.');
+    } catch (err: unknown) {
+      setSiemAnchorNoticeIsError(true);
+      setSiemAnchorNotice(`Failed to save SIEM & Audit Anchor settings: ${getErrorMessage(err)}`);
+    } finally {
+      setSavingSiemAnchor(false);
+    }
+  };
+
+  const handleTestSiem = async () => {
+    setTestingSiem(true);
+    setSiemAnchorNotice(null);
+    setSiemAnchorNoticeIsError(false);
+    try {
+      const res = await testSiemDelivery();
+      if (res.mfaRequired) {
+        requestMfaRetry({
+          title: 'Step-Up MFA: Test WORM SIEM Delivery',
+          secretType: 'siem_test',
+          onVerified: () => handleTestSiem()
+        });
+        return;
+      }
+      if (!res.success) {
+        setSiemAnchorNoticeIsError(true);
+        setSiemAnchorNotice(res.error || res.message || 'SIEM delivery test failed.');
+        return;
+      }
+      setSiemAnchorNoticeIsError(false);
+      setSiemAnchorNotice(
+        res.message ||
+          `✓ SIEM test event delivered${res.statusCode ? ` (HTTP ${res.statusCode})` : ''}${res.latencyMs ? ` in ${res.latencyMs}ms` : ''}.`
+      );
+    } catch (err: unknown) {
+      setSiemAnchorNoticeIsError(true);
+      setSiemAnchorNotice(`SIEM delivery test failed: ${getErrorMessage(err)}`);
+    } finally {
+      setTestingSiem(false);
+    }
+  };
+
+  const handleAnchorNow = async () => {
+    setAnchoringNow(true);
+    setSiemAnchorNotice(null);
+    setSiemAnchorNoticeIsError(false);
+    try {
+      const res = await triggerAuditChainAnchor();
+      if (res.mfaRequired) {
+        requestMfaRetry({
+          title: 'Step-Up MFA: Anchor Audit Chain Tip',
+          secretType: 'audit_chain_anchor',
+          onVerified: () => handleAnchorNow()
+        });
+        return;
+      }
+      if (!res.success) {
+        setSiemAnchorNoticeIsError(true);
+        setSiemAnchorNotice(res.error || res.message || 'Audit chain anchor failed.');
+        return;
+      }
+      await refreshSiemAndAnchors();
+      setSiemAnchorNoticeIsError(false);
+      setSiemAnchorNotice(
+        res.message ||
+          `✓ Anchored audit chain tip at sequence #${res.anchor?.seq_num ?? '?'} (${res.anchor?.head_hash ? `${res.anchor.head_hash.slice(0, 14)}...` : 'sealed'}).`
+      );
+    } catch (err: unknown) {
+      setSiemAnchorNoticeIsError(true);
+      setSiemAnchorNotice(`Audit chain anchor failed: ${getErrorMessage(err)}`);
+    } finally {
+      setAnchoringNow(false);
+    }
+  };
+
   const inlineQrSvg = (mfaInfo?.qrSvg || mfaInfo?.qrCodeSvg || '').trim();
   const hasSafeInlineSvg = inlineQrSvg.startsWith('<svg');
+  const latestAnchor = anchors[0] || null;
+  const effectiveLastSeq = lastAnchorMeta.seq ?? latestAnchor?.seq_num ?? null;
+  const effectiveLastHash = lastAnchorMeta.hash ?? latestAnchor?.head_hash ?? null;
+  const effectiveLastStatus = lastAnchorMeta.status ?? latestAnchor?.status ?? null;
+  const effectiveLastAt = lastAnchorMeta.at ?? latestAnchor?.created_at ?? null;
 
   return (
     <>
@@ -419,6 +620,398 @@ export const SecurityMfaApiTab: React.FC<SecurityMfaApiTabProps> = ({
                 )}
               </div>
             ))}
+          </div>
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem', marginTop: '1.5rem' }}>
+        <DualControlSection requestMfaRetry={requestMfaRetry} requestConfirm={requestConfirm} />
+
+        {/* WORM SIEM Streaming & External Audit Chain Anchoring */}
+        <div className="glass-card" id="siem-audit-anchor-card" style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.85rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+              <Radio size={20} color="var(--primary)" />
+              <div>
+                <h3 style={{ fontSize: '1.08rem', fontWeight: 600, margin: 0 }}>
+                  WORM SIEM Streaming &amp; External Audit Chain Anchoring
+                </h3>
+                <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                  Stream append-only audit events to an external SIEM collector and anchor cryptographic audit chain tips to an immutable witness
+                </span>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+              <span
+                className={`status-pill ${siemEnabled ? 'status-online' : 'status-offline'}`}
+                style={{ fontSize: '0.7rem' }}
+              >
+                SIEM: {siemEnabled ? `Active (${siemFormat.toUpperCase()})` : 'Disabled'}
+              </span>
+              <span
+                className={`status-pill ${
+                  effectiveLastStatus === 'anchored' || effectiveLastStatus === 'succeeded' || effectiveLastStatus === 'success'
+                    ? 'status-online'
+                    : effectiveLastStatus === 'failed' || effectiveLastStatus === 'error'
+                      ? 'status-critical'
+                      : 'status-offline'
+                }`}
+                style={{ fontSize: '0.7rem' }}
+                title={effectiveLastHash ? `Head Hash: ${effectiveLastHash}` : undefined}
+              >
+                <Anchor size={11} />
+                {effectiveLastSeq !== null
+                  ? `Anchor #${effectiveLastSeq} (${effectiveLastStatus || 'recorded'})`
+                  : 'No Anchor Receipt Yet'}
+              </span>
+            </div>
+          </div>
+
+          {siemAnchorNotice && (
+            <div
+              style={{
+                fontSize: '0.78rem',
+                color: siemAnchorNoticeIsError || isErrorMessage(siemAnchorNotice) ? 'var(--accent-danger)' : 'var(--accent-success)',
+                padding: '0.6rem 0.85rem',
+                borderRadius: '8px',
+                background:
+                  siemAnchorNoticeIsError || isErrorMessage(siemAnchorNotice)
+                    ? 'rgba(239, 68, 68, 0.14)'
+                    : 'rgba(16, 185, 129, 0.12)',
+                border: `1px solid ${
+                  siemAnchorNoticeIsError || isErrorMessage(siemAnchorNotice)
+                    ? 'rgba(239, 68, 68, 0.35)'
+                    : 'rgba(16, 185, 129, 0.35)'
+                }`
+              }}
+            >
+              {siemAnchorNotice}
+            </div>
+          )}
+
+          <div className="grid-2" style={{ gap: '1.25rem' }}>
+            {/* SIEM Streaming Config */}
+            <div
+              style={{
+                padding: '1rem',
+                borderRadius: '10px',
+                background: 'var(--surface-panel-muted)',
+                border: '1px solid var(--glass-border)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.8rem'
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.84rem', fontWeight: 600 }}>
+                  <input
+                    type="checkbox"
+                    checked={siemEnabled}
+                    onChange={(e) => setSiemEnabled(e.target.checked)}
+                    id="chk-siem-enabled"
+                  />
+                  <span>Enable WORM SIEM Streaming</span>
+                </label>
+                <button
+                  type="button"
+                  className="btn-glass"
+                  style={{ fontSize: '0.73rem', padding: '0.28rem 0.65rem' }}
+                  disabled={testingSiem || !siemEndpointUrl.trim()}
+                  onClick={() => void handleTestSiem()}
+                  id="btn-test-siem"
+                >
+                  <Send size={12} /> {testingSiem ? 'Testing SIEM...' : 'Test SIEM'}
+                </button>
+              </div>
+
+              <div className="grid-2" style={{ gap: '0.75rem' }}>
+                <div>
+                  <label className="form-label" style={{ fontSize: '0.72rem' }}>SIEM Format</label>
+                  <select
+                    className="glass-select"
+                    style={{ fontSize: '0.78rem' }}
+                    value={siemFormat}
+                    onChange={(e) => setSiemFormat(e.target.value as 'json' | 'cef' | 'splunk_hec')}
+                    id="select-siem-format"
+                  >
+                    <option value="json">JSON (Structured Webhook)</option>
+                    <option value="cef">CEF (Common Event Format)</option>
+                    <option value="splunk_hec">Splunk HEC</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="form-label" style={{ fontSize: '0.72rem' }}>SIEM Endpoint URL</label>
+                  <input
+                    type="url"
+                    className="glass-input"
+                    style={{ fontSize: '0.78rem' }}
+                    placeholder="https://siem.example.com:8088/services/collector"
+                    value={siemEndpointUrl}
+                    onChange={(e) => setSiemEndpointUrl(e.target.value)}
+                    id="input-siem-endpoint-url"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem', gap: '0.5rem' }}>
+                  <label className="form-label" style={{ fontSize: '0.72rem', margin: 0 }}>
+                    Encrypted Auth Header (Authorization)
+                  </label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <span
+                      className={`status-pill ${siemAuthConfigured && !clearSiemAuth ? 'status-online' : 'status-offline'}`}
+                      style={{ fontSize: '0.64rem', padding: '0.1rem 0.45rem' }}
+                    >
+                      {clearSiemAuth
+                        ? 'Will Clear on Save'
+                        : siemAuthConfigured
+                          ? 'Configured'
+                          : 'Not Configured'}
+                    </span>
+                    {siemAuthConfigured && !clearSiemAuth && (
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{ fontSize: '0.66rem', padding: '0.12rem 0.4rem' }}
+                        onClick={() => {
+                          setClearSiemAuth(true);
+                          setSiemAuthHeader('');
+                        }}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <input
+                  type="password"
+                  className="glass-input"
+                  style={{ fontSize: '0.78rem' }}
+                  placeholder={siemAuthConfigured && !clearSiemAuth ? '•••••••••••• (leave blank to preserve saved secret)' : 'Bearer <token> or Splunk <hec-token>'}
+                  value={siemAuthHeader}
+                  onChange={(e) => {
+                    setClearSiemAuth(false);
+                    setSiemAuthHeader(e.target.value);
+                  }}
+                  id="input-siem-auth-header"
+                />
+              </div>
+
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.77rem', color: 'var(--text-muted)' }}>
+                <input
+                  type="checkbox"
+                  checked={siemAllowSelfSigned}
+                  onChange={(e) => setSiemAllowSelfSigned(e.target.checked)}
+                  id="chk-siem-self-signed"
+                />
+                <span>Allow self-signed TLS certificates for internal SIEM / Anchor endpoints</span>
+              </label>
+            </div>
+
+            {/* External Audit Chain Anchoring Config */}
+            <div
+              style={{
+                padding: '1rem',
+                borderRadius: '10px',
+                background: 'var(--surface-panel-muted)',
+                border: '1px solid var(--glass-border)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.8rem'
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.84rem', fontWeight: 600 }}>
+                  <input
+                    type="checkbox"
+                    checked={auditAnchorEnabled}
+                    onChange={(e) => setAuditAnchorEnabled(e.target.checked)}
+                    id="chk-audit-anchor-enabled"
+                  />
+                  <span>Enable External Audit Chain Anchoring</span>
+                </label>
+                <button
+                  type="button"
+                  className="btn-glass"
+                  style={{ fontSize: '0.73rem', padding: '0.28rem 0.65rem' }}
+                  disabled={anchoringNow}
+                  onClick={() => void handleAnchorNow()}
+                  id="btn-anchor-chain-now"
+                >
+                  <Anchor size={12} /> {anchoringNow ? 'Anchoring...' : 'Anchor Chain Tip Now'}
+                </button>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1.5fr 0.7fr', gap: '0.75rem' }}>
+                <div>
+                  <label className="form-label" style={{ fontSize: '0.72rem' }}>Anchor Webhook / Witness URL</label>
+                  <input
+                    type="url"
+                    className="glass-input"
+                    style={{ fontSize: '0.78rem' }}
+                    placeholder="https://witness.example.com/api/v1/anchors"
+                    value={auditAnchorUrl}
+                    onChange={(e) => setAuditAnchorUrl(e.target.value)}
+                    id="input-audit-anchor-url"
+                  />
+                </div>
+                <div>
+                  <label className="form-label" style={{ fontSize: '0.72rem' }}>Interval (min)</label>
+                  <input
+                    type="number"
+                    className="glass-input"
+                    style={{ fontSize: '0.78rem' }}
+                    min={5}
+                    max={10080}
+                    value={auditAnchorIntervalMin}
+                    onChange={(e) => setAuditAnchorIntervalMin(Math.max(5, Number(e.target.value) || 60))}
+                    id="input-audit-anchor-interval"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem', gap: '0.5rem' }}>
+                  <label className="form-label" style={{ fontSize: '0.72rem', margin: 0 }}>
+                    Anchor Auth Header (Optional)
+                  </label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <span
+                      className={`status-pill ${auditAnchorAuthConfigured && !clearAnchorAuth ? 'status-online' : 'status-offline'}`}
+                      style={{ fontSize: '0.64rem', padding: '0.1rem 0.45rem' }}
+                    >
+                      {clearAnchorAuth
+                        ? 'Will Clear on Save'
+                        : auditAnchorAuthConfigured
+                          ? 'Configured'
+                          : 'Not Configured'}
+                    </span>
+                    {auditAnchorAuthConfigured && !clearAnchorAuth && (
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{ fontSize: '0.66rem', padding: '0.12rem 0.4rem' }}
+                        onClick={() => {
+                          setClearAnchorAuth(true);
+                          setAuditAnchorAuth('');
+                        }}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <input
+                  type="password"
+                  className="glass-input"
+                  style={{ fontSize: '0.78rem' }}
+                  placeholder={auditAnchorAuthConfigured && !clearAnchorAuth ? '•••••••••••• (leave blank to preserve saved secret)' : 'Bearer <anchor-token>'}
+                  value={auditAnchorAuth}
+                  onChange={(e) => {
+                    setClearAnchorAuth(false);
+                    setAuditAnchorAuth(e.target.value);
+                  }}
+                  id="input-audit-anchor-auth"
+                />
+              </div>
+
+              <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <span>
+                  Last Anchor:{' '}
+                  <strong>{effectiveLastAt ? formatSafeLocaleDate(effectiveLastAt) : 'Never'}</strong>
+                  {effectiveLastHash ? (
+                    <>
+                      {' '}• Hash: <code>{effectiveLastHash.slice(0, 14)}…</code>
+                    </>
+                  ) : null}
+                </span>
+                <button
+                  type="button"
+                  className="btn-glass btn-primary"
+                  style={{ fontSize: '0.75rem', padding: '0.35rem 0.85rem' }}
+                  disabled={savingSiemAnchor}
+                  onClick={() => void handleSaveSiemAnchor()}
+                  id="btn-save-siem-anchor"
+                >
+                  <Check size={13} /> {savingSiemAnchor ? 'Saving...' : 'Save SIEM & Anchor Settings'}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Latest Anchor Receipts Table */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-dim)' }}>
+                RECENT EXTERNAL AUDIT CHAIN ANCHOR RECEIPTS ({anchors.length})
+              </span>
+              <button
+                type="button"
+                className="btn-glass"
+                style={{ fontSize: '0.7rem', padding: '0.2rem 0.55rem' }}
+                onClick={() => void refreshSiemAndAnchors()}
+              >
+                <RefreshCw size={11} /> Refresh Receipts
+              </button>
+            </div>
+            <div className="table-wrapper">
+              <table className="glass-table glass-table-compact">
+                <thead>
+                  <tr>
+                    <th>Seq #</th>
+                    <th>Head Hash</th>
+                    <th>Rows</th>
+                    <th>Destination</th>
+                    <th>Status</th>
+                    <th>Actor</th>
+                    <th>Anchored At</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {anchors.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} style={{ textAlign: 'center', padding: '1rem', color: 'var(--text-dim)' }}>
+                        No external audit chain anchors recorded yet. Click &ldquo;Anchor Chain Tip Now&rdquo; to publish a signed chain tip receipt.
+                      </td>
+                    </tr>
+                  ) : (
+                    anchors.slice(0, 8).map((a) => {
+                      const ok = a.status === 'anchored' || a.status === 'succeeded' || a.status === 'success';
+                      const failed = a.status === 'failed' || a.status === 'error';
+                      return (
+                        <tr key={a.id}>
+                          <td><strong>#{a.seq_num}</strong></td>
+                          <td>
+                            <code title={a.head_hash} style={{ fontSize: '0.72rem', color: 'var(--primary)' }}>
+                              {a.head_hash ? `${a.head_hash.slice(0, 16)}…` : '—'}
+                            </code>
+                          </td>
+                          <td>{a.total_rows}</td>
+                          <td style={{ fontSize: '0.74rem', maxWidth: '220px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={a.destination}>
+                            {a.destination || 'Local Witness'}
+                          </td>
+                          <td>
+                            <span
+                              className={`status-pill ${ok ? 'status-online' : failed ? 'status-critical' : 'status-offline'}`}
+                              style={{ fontSize: '0.65rem', padding: '0.1rem 0.45rem' }}
+                              title={a.error_message || undefined}
+                            >
+                              {a.status}
+                            </span>
+                          </td>
+                          <td style={{ fontSize: '0.74rem' }}>{a.created_by}</td>
+                          <td style={{ fontSize: '0.73rem', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                            {formatSafeLocaleDate(a.created_at)}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       </div>

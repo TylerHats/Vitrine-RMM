@@ -1,7 +1,16 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { ScrollText, Search, Download, RefreshCw, ShieldCheck, AlertTriangle } from 'lucide-react';
-import { AuditLogRecord, AuditVerifyResult } from '../types/index.js';
-import { fetchAuditLogs, getAuditExportUrl, verifyAuditLogChain } from '../services/api.js';
+import { ScrollText, Search, Download, RefreshCw, ShieldCheck, AlertTriangle, Anchor } from 'lucide-react';
+import { AuditChainAnchor, AuditLogRecord, AuditVerifyResult } from '../types/index.js';
+import {
+  fetchAuditAnchors,
+  fetchAuditLogs,
+  fetchAuthStatus,
+  getAuditExportUrl,
+  triggerAuditChainAnchor,
+  verifyAuditLogChain
+} from '../services/api.js';
+import { hasPermission, isSuperAdmin } from '../utils/permissions.js';
+import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 
 export const AuditExplorerView: React.FC = () => {
   const [logs, setLogs] = useState<AuditLogRecord[]>([]);
@@ -12,18 +21,60 @@ export const AuditExplorerView: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [verifyRes, setVerifyRes] = useState<AuditVerifyResult | null>(null);
   const [verifying, setVerifying] = useState(false);
+  const [latestAnchor, setLatestAnchor] = useState<AuditChainAnchor | null>(null);
+  const [canAnchor, setCanAnchor] = useState(false);
+  const [anchoring, setAnchoring] = useState(false);
+  const [anchorNotice, setAnchorNotice] = useState<string | null>(null);
+  const [anchorNoticeIsError, setAnchorNoticeIsError] = useState(false);
+  const [showAnchorMfa, setShowAnchorMfa] = useState(false);
 
   const runVerifyChain = useCallback(async () => {
     setVerifying(true);
     try {
-      const res = await verifyAuditLogChain();
+      const [res, anchorsRes] = await Promise.all([
+        verifyAuditLogChain().catch(() => null),
+        fetchAuditAnchors(5).catch(() => ({ anchors: [] as AuditChainAnchor[], latest: null }))
+      ]);
       setVerifyRes(res);
-    } catch {
-      setVerifyRes(null);
+      setLatestAnchor(anchorsRes.latest);
     } finally {
       setVerifying(false);
     }
   }, []);
+
+  const handleAnchorNow = async () => {
+    setAnchoring(true);
+    setAnchorNotice(null);
+    setAnchorNoticeIsError(false);
+    try {
+      const res = await triggerAuditChainAnchor();
+      if (res.mfaRequired) {
+        setShowAnchorMfa(true);
+        return;
+      }
+      if (!res.success) {
+        setAnchorNoticeIsError(true);
+        setAnchorNotice(res.error || res.message || 'Failed to anchor audit chain tip.');
+        return;
+      }
+      const [anchorsRes, verify] = await Promise.all([
+        fetchAuditAnchors(5).catch(() => ({ anchors: [] as AuditChainAnchor[], latest: res.anchor || null })),
+        verifyAuditLogChain().catch(() => null)
+      ]);
+      setLatestAnchor(anchorsRes.latest || res.anchor || null);
+      if (verify) setVerifyRes(verify);
+      setAnchorNoticeIsError(false);
+      setAnchorNotice(
+        res.message ||
+          `✓ Anchored chain tip at sequence #${res.anchor?.seq_num ?? '?'} (${res.anchor?.head_hash ? `${res.anchor.head_hash.slice(0, 14)}…` : 'sealed'}).`
+      );
+    } catch (err: unknown) {
+      setAnchorNoticeIsError(true);
+      setAnchorNotice(err instanceof Error ? err.message : 'Failed to anchor audit chain tip.');
+    } finally {
+      setAnchoring(false);
+    }
+  };
 
   const loadLogs = useCallback(async () => {
     setLoading(true);
@@ -42,13 +93,18 @@ export const AuditExplorerView: React.FC = () => {
 
   useEffect(() => {
     let cancelled = false;
-    verifyAuditLogChain()
-      .then((res) => {
-        if (!cancelled) setVerifyRes(res);
-      })
-      .catch(() => {
-        if (!cancelled) setVerifyRes(null);
-      });
+    Promise.all([
+      verifyAuditLogChain().catch(() => null),
+      fetchAuditAnchors(5).catch(() => ({ anchors: [] as AuditChainAnchor[], latest: null })),
+      fetchAuthStatus().catch(() => null)
+    ]).then(([verifyData, anchorsData, authData]) => {
+      if (cancelled) return;
+      setVerifyRes(verifyData);
+      setLatestAnchor(anchorsData.latest);
+      if (authData?.user) {
+        setCanAnchor(isSuperAdmin(authData.user) || hasPermission(authData.user, 'settings:write'));
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -80,6 +136,47 @@ export const AuditExplorerView: React.FC = () => {
         </div>
 
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+          <span
+            id="audit-latest-anchor-pill"
+            className={`status-pill ${
+              latestAnchor
+                ? latestAnchor.status === 'anchored' ||
+                  latestAnchor.status === 'succeeded' ||
+                  latestAnchor.status === 'success'
+                  ? 'status-online'
+                  : latestAnchor.status === 'failed' || latestAnchor.status === 'error'
+                    ? 'status-critical'
+                    : 'status-info'
+                : 'status-offline'
+            }`}
+            style={{ fontSize: '0.74rem', padding: '0.35rem 0.72rem' }}
+            title={
+              latestAnchor
+                ? `Anchor Seq #${latestAnchor.seq_num} • Hash: ${latestAnchor.head_hash} • Status: ${latestAnchor.status} • ${new Date(latestAnchor.created_at).toLocaleString()}`
+                : 'No external audit chain anchor recorded yet'
+            }
+          >
+            <Anchor size={13} />
+            <span>
+              {latestAnchor
+                ? `Anchor #${latestAnchor.seq_num} · ${latestAnchor.head_hash ? `${latestAnchor.head_hash.slice(0, 10)}…` : 'sealed'} (${latestAnchor.status})`
+                : 'No External Anchor'}
+            </span>
+          </span>
+          {canAnchor && (
+            <button
+              type="button"
+              className="btn-glass"
+              onClick={() => void handleAnchorNow()}
+              disabled={anchoring}
+              id="btn-anchor-audit-now"
+              style={{ fontSize: '0.78rem' }}
+              title="Publish current audit log chain tip to external anchor destination"
+            >
+              <Anchor size={14} />
+              <span>{anchoring ? 'Anchoring Tip...' : 'Anchor Chain Tip Now'}</span>
+            </button>
+          )}
           <button
             type="button"
             className="btn-glass"
@@ -124,6 +221,21 @@ export const AuditExplorerView: React.FC = () => {
           </a>
         </div>
       </div>
+
+      {anchorNotice && (
+        <div
+          className="glass-card"
+          style={{
+            padding: '0.75rem 1.15rem',
+            fontSize: '0.8rem',
+            background: anchorNoticeIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
+            borderColor: anchorNoticeIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)',
+            color: anchorNoticeIsError ? 'var(--accent-danger)' : 'var(--accent-success)'
+          }}
+        >
+          {anchorNotice}
+        </div>
+      )}
 
       <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
         <div style={{ display: 'grid', gridTemplateColumns: '1.6fr 1fr 1fr auto auto', gap: '0.75rem', alignItems: 'center' }}>
@@ -215,6 +327,18 @@ export const AuditExplorerView: React.FC = () => {
           </table>
         </div>
       </div>
+
+      <MfaChallengeModal
+        isOpen={showAnchorMfa}
+        onClose={() => setShowAnchorMfa(false)}
+        onSuccess={() => {
+          setShowAnchorMfa(false);
+          void handleAnchorNow();
+        }}
+        title="Verify Identity: Anchor Audit Chain Tip"
+        description="Enter your 6-digit authenticator code or recovery code to publish a signed audit log chain tip anchor."
+        secretType="audit_chain_anchor"
+      />
     </div>
   );
 };

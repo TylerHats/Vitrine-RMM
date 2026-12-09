@@ -221,7 +221,7 @@ export class SystemUpdaterService {
           if (stableOnly.length > 0) {
             this.cachedReleases = stableOnly
               .map((r: any) => {
-                const tag = String(r.tag_name || 'v3.2.0').trim();
+                const tag = String(r.tag_name || 'v3.3.0').trim();
                 const ver = tag.replace(/^v/i, '');
                 const rawTargetCommitish = String(r.target_commitish || '').trim();
                 const isHexCommitSha = /^[0-9a-f]{7,40}$/i.test(rawTargetCommitish);

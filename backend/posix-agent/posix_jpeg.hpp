@@ -330,7 +330,7 @@ inline bool encodePixelBufferToJpeg(
   out.push_back(static_cast<uint8_t>(width >> 8));
   out.push_back(static_cast<uint8_t>(width & 0xFF));
   out.push_back(3);
-  out.push_back(1); out.push_back(0x11); out.push_back(0);
+  out.push_back(1); out.push_back(0x22); out.push_back(0);
   out.push_back(2); out.push_back(0x11); out.push_back(1);
   out.push_back(3); out.push_back(0x11); out.push_back(1);
 
@@ -347,28 +347,49 @@ inline bool encodePixelBufferToJpeg(
 
   BitWriter bw(out);
   int prevY = 0, prevCb = 0, prevCr = 0;
-  float yBlk[64], cbBlk[64], crBlk[64];
+  float yBlks[4][64];
+  float cbBlk[64], crBlk[64];
+  uint16_t rSum[64], gSum[64], bSum[64];
 
-  for (int by = 0; by < height; by += 8) {
-    for (int bx = 0; bx < width; bx += 8) {
-      for (int row = 0; row < 8; ++row) {
-        int py = by + row;
+  for (int by = 0; by < height; by += 16) {
+    for (int bx = 0; bx < width; bx += 16) {
+      std::memset(rSum, 0, sizeof(rSum));
+      std::memset(gSum, 0, sizeof(gSum));
+      std::memset(bSum, 0, sizeof(bSum));
+
+      for (int ry = 0; ry < 16; ++ry) {
+        int py = by + ry;
         if (py >= height) py = height - 1;
         const uint8_t* line = pixels + static_cast<size_t>(py) * static_cast<size_t>(strideBytes);
-        for (int col = 0; col < 8; ++col) {
-          int px = bx + col;
+        const int blkRowBase = (ry >= 8) ? 2 : 0;
+        const int yRowOff = (ry & 7) << 3;
+        const int cRowOff = (ry >> 1) << 3;
+        for (int rx = 0; rx < 16; ++rx) {
+          int px = bx + rx;
           if (px >= width) px = width - 1;
           const uint8_t* pix = line + static_cast<size_t>(px) * static_cast<size_t>(bytesPerPixel);
           uint8_t r = isBgr ? pix[2] : pix[0];
           uint8_t g = pix[1];
           uint8_t b = isBgr ? pix[0] : pix[2];
-          int idx = (row << 3) + col;
-          yBlk[idx] = (0.299f * r + 0.587f * g + 0.114f * b) - 128.0f;
-          cbBlk[idx] = (-0.16874f * r - 0.33126f * g + 0.5f * b);
-          crBlk[idx] = (0.5f * r - 0.41869f * g - 0.08131f * b);
+          int blkIdx = blkRowBase + (rx >= 8 ? 1 : 0);
+          yBlks[blkIdx][yRowOff + (rx & 7)] = (0.299f * r + 0.587f * g + 0.114f * b) - 128.0f;
+          int cIdx = cRowOff + (rx >> 1);
+          rSum[cIdx] += r;
+          gSum[cIdx] += g;
+          bSum[cIdx] += b;
         }
       }
-      prevY = encodeDU(bw, yBlk, fdtblY, prevY, ht.dcY, ht.acY);
+
+      for (int blk = 0; blk < 4; ++blk) {
+        prevY = encodeDU(bw, yBlks[blk], fdtblY, prevY, ht.dcY, ht.acY);
+      }
+      for (int i = 0; i < 64; ++i) {
+        float rAvg = static_cast<float>(rSum[i]) * 0.25f;
+        float gAvg = static_cast<float>(gSum[i]) * 0.25f;
+        float bAvg = static_cast<float>(bSum[i]) * 0.25f;
+        cbBlk[i] = -0.16874f * rAvg - 0.33126f * gAvg + 0.5f * bAvg;
+        crBlk[i] = 0.5f * rAvg - 0.41869f * gAvg - 0.08131f * bAvg;
+      }
       prevCb = encodeDU(bw, cbBlk, fdtblUV, prevCb, ht.dcUV, ht.acUV);
       prevCr = encodeDU(bw, crBlk, fdtblUV, prevCr, ht.dcUV, ht.acUV);
     }

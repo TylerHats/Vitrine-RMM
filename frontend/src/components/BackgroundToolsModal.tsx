@@ -119,6 +119,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
   onClose
 }) => {
   const [activeTab, setActiveTab] = useState(initialTab);
+  const [terminalVisited, setTerminalVisited] = useState(initialTab === 'terminal');
   const osType = device.os_type || 'windows';
   const [toolError, setToolError] = useState<string | null>(null);
 
@@ -397,6 +398,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
 
   const selectTab = (tab: string) => {
     setActiveTab(tab);
+    if (tab === 'terminal') setTerminalVisited(true);
     setToolError(null);
     if (tab === 'processes') setLoadingProcs(true);
     if (tab === 'services') setLoadingSvcs(true);
@@ -934,7 +936,13 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
         </div>
 
         {/* Modal Body */}
-        <div className="modal-body" style={{ padding: '1.25rem' }}>
+        <div
+          className="modal-body"
+          style={{
+            padding: '1.25rem',
+            ...(activeTab === 'terminal' ? { display: 'flex', flexDirection: 'column', minHeight: 0 } : {})
+          }}
+        >
           {toolError && (
             <div
               style={{
@@ -948,7 +956,8 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
-                gap: '0.75rem'
+                gap: '0.75rem',
+                flexShrink: 0
               }}
             >
               <span>⚠ {toolError}</span>
@@ -964,12 +973,22 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
           )}
 
           {/* TAB 1: MULTI-TAB PTY TERMINAL */}
-          {activeTab === 'terminal' && (
-            <MultiTabTerminalPanel
-              device={device}
-              identityBadge={identityBadge}
-              isStandalonePopout={isStandalonePopout}
-            />
+          {terminalVisited && (
+            <div
+              style={{
+                display: activeTab === 'terminal' ? 'flex' : 'none',
+                flexDirection: 'column',
+                flex: 1,
+                minHeight: 0
+              }}
+            >
+              <MultiTabTerminalPanel
+                device={device}
+                identityBadge={identityBadge}
+                isStandalonePopout={isStandalonePopout}
+                isVisible={activeTab === 'terminal'}
+              />
+            </div>
           )}
 
           {/* TAB 2: PROCESSES (+ PROCESS TREE) */}

@@ -107,8 +107,8 @@ export const RECORDINGS_DIR_PATH = RECORDINGS_DIR;
 export const PACKAGES_DIR_PATH = PACKAGES_DIR;
 export const TMP_DIR_PATH = TMP_DIR;
 export const DB_FILE_PATH = DB_PATH;
-export const APP_VERSION = '3.2.0';
-export const APP_SCHEMA_VERSION = 21;
+export const APP_VERSION = '3.3.0';
+export const APP_SCHEMA_VERSION = 22;
 export const QUICKSUPPORT_SANDBOX_TENANT_ID = 't-quicksupport';
 
 function detectInstalledCommit(): string {
@@ -185,6 +185,15 @@ function openConfiguredDatabase(filePath: string): Database.Database {
 
 let activeDb: Database.Database = openConfiguredDatabase(DB_PATH);
 let auditRowSealerFn: ((rowid: number | bigint) => void) | null = null;
+let dbMetadataGeneration = 1;
+
+export function getDbMetadataGeneration(): number {
+  return dbMetadataGeneration;
+}
+
+export function bumpDbMetadataGeneration(): void {
+  dbMetadataGeneration++;
+}
 
 export function registerAuditRowSealer(fn: (rowid: number | bigint) => void): void {
   auditRowSealerFn = fn;
@@ -195,17 +204,22 @@ export const db: Database.Database = new Proxy({} as Database.Database, {
     if (prop === 'prepare') {
       return (sql: string) => {
         const stmt = activeDb.prepare(sql);
-        if (auditRowSealerFn && /^\s*INSERT\b[\s\S]*?\bINTO\s+audit_logs\b/i.test(sql)) {
+        const touchesCachedMeta = /^\s*(INSERT|UPDATE|DELETE|REPLACE)\b[\s\S]*?\b(settings|custom_roles)\b/i.test(sql);
+        const sealsAudit = Boolean(auditRowSealerFn && /^\s*INSERT\b[\s\S]*?\bINTO\s+audit_logs\b/i.test(sql));
+        if (sealsAudit || touchesCachedMeta) {
           const origRun = stmt.run.bind(stmt);
           (stmt as any).run = (...args: any[]) => {
             const runAndSeal = () => {
               const info = origRun(...args);
-              if (info && info.changes > 0 && info.lastInsertRowid != null) {
+              if (touchesCachedMeta) {
+                dbMetadataGeneration++;
+              }
+              if (sealsAudit && info && info.changes > 0 && info.lastInsertRowid != null) {
                 auditRowSealerFn?.(info.lastInsertRowid);
               }
               return info;
             };
-            if (!activeDb.inTransaction) {
+            if (sealsAudit && !activeDb.inTransaction) {
               return activeDb.transaction(runAndSeal).immediate();
             }
             return runAndSeal();
@@ -245,6 +259,7 @@ export function closeDatabase(): void {
 export function reopenDatabase(): Database.Database {
   closeDatabase();
   activeDb = openConfiguredDatabase(DB_PATH);
+  dbMetadataGeneration++;
   return activeDb;
 }
 
@@ -758,9 +773,9 @@ export function initDatabase() {
       file_path TEXT NOT NULL,
       size_bytes INTEGER NOT NULL DEFAULT 0,
       trigger_type TEXT NOT NULL DEFAULT 'manual',
-      app_version TEXT NOT NULL DEFAULT '3.2.0',
-      git_commit TEXT NOT NULL DEFAULT 'v3.2.0',
-      db_schema_version INTEGER NOT NULL DEFAULT 21,
+      app_version TEXT NOT NULL DEFAULT '3.3.0',
+      git_commit TEXT NOT NULL DEFAULT 'v3.3.0',
+      db_schema_version INTEGER NOT NULL DEFAULT 22,
       sha256_hash TEXT NOT NULL,
       includes_branding INTEGER NOT NULL DEFAULT 1,
       includes_mesh_config INTEGER NOT NULL DEFAULT 1,
@@ -1194,6 +1209,107 @@ export function ensureDefaultClientTenant(): string {
   return 'default';
 }
 
+let devicesFtsAvailable = false;
+
+export function isDevicesFtsAvailable(): boolean {
+  return devicesFtsAvailable;
+}
+
+export function syncDeviceFtsIndex(deviceId?: string): void {
+  if (!devicesFtsAvailable) return;
+  try {
+    if (deviceId) {
+      db.prepare('DELETE FROM devices_fts WHERE device_id = ?').run(deviceId);
+      db.prepare(`
+        INSERT INTO devices_fts (
+          device_id, hostname, ip_address, public_ip, mac_address, serial_number,
+          manufacturer, model, os_version, logged_in_user, tags_json
+        )
+        SELECT id, COALESCE(hostname,''), COALESCE(ip_address,''), COALESCE(public_ip,''),
+               COALESCE(mac_address,''), COALESCE(serial_number,''), COALESCE(manufacturer,''),
+               COALESCE(model,''), COALESCE(os_version,''), COALESCE(logged_in_user,''), COALESCE(tags_json,'')
+        FROM devices WHERE id = ?
+      `).run(deviceId);
+      return;
+    }
+    const tx = db.transaction(() => {
+      db.exec('DELETE FROM devices_fts');
+      db.exec(`
+        INSERT INTO devices_fts (
+          device_id, hostname, ip_address, public_ip, mac_address, serial_number,
+          manufacturer, model, os_version, logged_in_user, tags_json
+        )
+        SELECT id, COALESCE(hostname,''), COALESCE(ip_address,''), COALESCE(public_ip,''),
+               COALESCE(mac_address,''), COALESCE(serial_number,''), COALESCE(manufacturer,''),
+               COALESCE(model,''), COALESCE(os_version,''), COALESCE(logged_in_user,''), COALESCE(tags_json,'')
+        FROM devices
+      `);
+    });
+    tx();
+  } catch {
+    // Non-fatal if FTS table unavailable
+  }
+}
+
+function initDevicesFtsSchema(): void {
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS devices_fts USING fts5(
+        device_id UNINDEXED,
+        hostname,
+        ip_address,
+        public_ip,
+        mac_address,
+        serial_number,
+        manufacturer,
+        model,
+        os_version,
+        logged_in_user,
+        tags_json,
+        tokenize="unicode61 tokenchars '-.:_/'"
+      );
+
+      CREATE TRIGGER IF NOT EXISTS devices_fts_ai AFTER INSERT ON devices BEGIN
+        INSERT INTO devices_fts (
+          device_id, hostname, ip_address, public_ip, mac_address, serial_number,
+          manufacturer, model, os_version, logged_in_user, tags_json
+        ) VALUES (
+          NEW.id, COALESCE(NEW.hostname,''), COALESCE(NEW.ip_address,''), COALESCE(NEW.public_ip,''),
+          COALESCE(NEW.mac_address,''), COALESCE(NEW.serial_number,''), COALESCE(NEW.manufacturer,''),
+          COALESCE(NEW.model,''), COALESCE(NEW.os_version,''), COALESCE(NEW.logged_in_user,''), COALESCE(NEW.tags_json,'')
+        );
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS devices_fts_ad AFTER DELETE ON devices BEGIN
+        DELETE FROM devices_fts WHERE device_id = OLD.id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS devices_fts_au AFTER UPDATE OF
+        hostname, ip_address, public_ip, mac_address, serial_number,
+        manufacturer, model, os_version, logged_in_user, tags_json
+      ON devices BEGIN
+        DELETE FROM devices_fts WHERE device_id = OLD.id;
+        INSERT INTO devices_fts (
+          device_id, hostname, ip_address, public_ip, mac_address, serial_number,
+          manufacturer, model, os_version, logged_in_user, tags_json
+        ) VALUES (
+          NEW.id, COALESCE(NEW.hostname,''), COALESCE(NEW.ip_address,''), COALESCE(NEW.public_ip,''),
+          COALESCE(NEW.mac_address,''), COALESCE(NEW.serial_number,''), COALESCE(NEW.manufacturer,''),
+          COALESCE(NEW.model,''), COALESCE(NEW.os_version,''), COALESCE(NEW.logged_in_user,''), COALESCE(NEW.tags_json,'')
+        );
+      END;
+    `);
+    devicesFtsAvailable = true;
+    const ftsCount = (db.prepare('SELECT COUNT(*) as c FROM devices_fts').get() as { c: number })?.c || 0;
+    const devCount = (db.prepare('SELECT COUNT(*) as c FROM devices').get() as { c: number })?.c || 0;
+    if (ftsCount === 0 && devCount > 0) {
+      syncDeviceFtsIndex();
+    }
+  } catch {
+    devicesFtsAvailable = false;
+  }
+}
+
 export function runDatabaseMigrations() {
   const safeAddColumn = (table: string, columnDef: string) => {
     try {
@@ -1283,7 +1399,7 @@ export function runDatabaseMigrations() {
   safeAddColumn('psa_integrations', 'auto_close_on_resolve INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('devices', "last_backup_status TEXT NOT NULL DEFAULT 'Unconfigured'");
   safeAddColumn('devices', 'last_backup_at TEXT');
-  safeAddColumn('devices', "companion_version TEXT NOT NULL DEFAULT '3.2.0'");
+  safeAddColumn('devices', "companion_version TEXT NOT NULL DEFAULT '3.3.0'");
   safeAddColumn('devices', 'logged_in_user TEXT');
   safeAddColumn('devices', 'reboot_required INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', 'uptime_seconds INTEGER NOT NULL DEFAULT 0');
@@ -1418,9 +1534,9 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', "reverse_proxy_type TEXT NOT NULL DEFAULT 'nginx'");
   safeAddColumn('settings', "letsencrypt_email TEXT NOT NULL DEFAULT ''");
   safeAddColumn('settings', "update_channel TEXT NOT NULL DEFAULT 'stable'");
-  safeAddColumn('settings', "installed_version TEXT NOT NULL DEFAULT '3.2.0'");
-  safeAddColumn('settings', "installed_commit TEXT NOT NULL DEFAULT 'v3.2.0'");
-  safeAddColumn('settings', 'db_schema_version INTEGER NOT NULL DEFAULT 21');
+  safeAddColumn('settings', "installed_version TEXT NOT NULL DEFAULT '3.3.0'");
+  safeAddColumn('settings', "installed_commit TEXT NOT NULL DEFAULT 'v3.3.0'");
+  safeAddColumn('settings', 'db_schema_version INTEGER NOT NULL DEFAULT 22');
   safeAddColumn('settings', 'update_auto_backup INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'update_auto_rollback INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'update_notify_webui INTEGER NOT NULL DEFAULT 1');
@@ -1778,6 +1894,144 @@ export function runDatabaseMigrations() {
     );
   `);
 
+  // v3.2.1 Schema v22: Subnet tenant scope, Script/Rule Dual-Control approvals, External SIEM & Audit Anchoring, FTS5 Search
+  safeAddColumn('topology_subnets', 'tenant_id TEXT');
+  safeAddColumn('scripts', "approval_mode TEXT NOT NULL DEFAULT 'inherit'");
+  safeAddColumn('scripts', 'approval_required_count INTEGER NOT NULL DEFAULT 1');
+
+  safeAddColumn('settings', 'siem_enabled INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('settings', "siem_endpoint_url TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('settings', 'siem_auth_header_encrypted TEXT');
+  safeAddColumn('settings', "siem_format TEXT NOT NULL DEFAULT 'json'");
+  safeAddColumn('settings', 'siem_allow_self_signed INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('settings', 'audit_anchor_enabled INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('settings', "audit_anchor_url TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('settings', 'audit_anchor_auth_encrypted TEXT');
+  safeAddColumn('settings', 'audit_anchor_interval_min INTEGER NOT NULL DEFAULT 60');
+  safeAddColumn('settings', 'last_audit_anchor_at TEXT');
+  safeAddColumn('settings', 'last_audit_anchor_hash TEXT');
+  safeAddColumn('settings', 'last_audit_anchor_seq INTEGER');
+  safeAddColumn('settings', 'last_audit_anchor_status TEXT');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS audit_chain_anchors (
+      id TEXT PRIMARY KEY,
+      seq_num INTEGER NOT NULL,
+      head_hash TEXT NOT NULL,
+      total_rows INTEGER NOT NULL,
+      destination TEXT NOT NULL,
+      status TEXT NOT NULL,
+      receipt_json TEXT,
+      error_message TEXT,
+      created_by TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS approval_rules (
+      action_key TEXT PRIMARY KEY,
+      label TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'admin_action',
+      enabled INTEGER NOT NULL DEFAULT 0,
+      approval_mode TEXT NOT NULL DEFAULT 'none',
+      required_approvals INTEGER NOT NULL DEFAULT 1,
+      expiry_minutes INTEGER NOT NULL DEFAULT 60,
+      min_target_count INTEGER NOT NULL DEFAULT 1,
+      updated_by TEXT,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS approval_requests (
+      id TEXT PRIMARY KEY,
+      action_key TEXT NOT NULL,
+      script_id TEXT,
+      target_summary TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      payload_sha256 TEXT NOT NULL,
+      approval_mode TEXT NOT NULL,
+      required_approvals INTEGER NOT NULL,
+      requester_user_id TEXT NOT NULL,
+      requester_username TEXT NOT NULL,
+      requester_role TEXT NOT NULL,
+      tenant_id TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      approvals_json TEXT NOT NULL DEFAULT '[]',
+      execution_result_json TEXT,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      executed_at TEXT
+    );
+  `);
+
+  const defaultApprovalRules: Array<[string, string, string, string, number]> = [
+    [
+      'bulk_script_run',
+      'Bulk Script Execution',
+      'Require peer approval when dispatching a script across multiple devices or smart groups.',
+      'admin_action',
+      2
+    ],
+    [
+      'script_run_default',
+      'Default Script Execution',
+      'Fallback approval policy for individual script executions when a script inherits global policy.',
+      'admin_action',
+      1
+    ],
+    [
+      'laps_reveal_export',
+      'Break-Glass LAPS & Recovery Key Reveal',
+      'Require peer approval before decrypting and viewing local admin passwords or BitLocker recovery keys.',
+      'admin_action',
+      1
+    ],
+    [
+      'device_offboard',
+      'Device & Client Offboarding',
+      'Require peer approval before offboarding, archiving, or deleting endpoints or client tenants.',
+      'admin_action',
+      1
+    ],
+    [
+      'backup_restore',
+      'System Database & Vault Restore',
+      'Super-Admin-only action: require multiple Super Admins before overwriting the live SQLite database and vault key.',
+      'super_admin_only',
+      1
+    ],
+    [
+      'dual_control_config',
+      'Dual-Control Policy Changes',
+      'Super-Admin-only action: require multiple Super Admins to modify Dual-Control approval rules or weaken script policies.',
+      'super_admin_only',
+      1
+    ],
+    [
+      'updater_apply',
+      'System Self-Update & Channel Apply',
+      'Super-Admin-only action: require multiple Super Admins before applying control-plane server updates.',
+      'super_admin_only',
+      1
+    ],
+    [
+      'user_role_elevation',
+      'Super Admin Creation & Role Elevation',
+      'Super-Admin-only action: require multiple Super Admins before creating or promoting an MSP Super Admin account.',
+      'super_admin_only',
+      1
+    ]
+  ];
+  const insertDefaultRule = db.prepare(`
+    INSERT OR IGNORE INTO approval_rules (
+      action_key, label, description, category, enabled, approval_mode, required_approvals, expiry_minutes, min_target_count
+    ) VALUES (?, ?, ?, ?, 0, 'none', 1, 60, ?)
+  `);
+  for (const [k, label, desc, cat, minCount] of defaultApprovalRules) {
+    insertDefaultRule.run(k, label, desc, cat, minCount);
+  }
+
+  initDevicesFtsSchema();
+
   // Deduplicate custom_field_values & software_inventory before enforcing UNIQUE constraints
   try {
     db.exec(`
@@ -1847,6 +2101,9 @@ export function runDatabaseMigrations() {
     'CREATE INDEX IF NOT EXISTS idx_soft_inv_lower_name ON software_inventory(LOWER(name))',
     'CREATE INDEX IF NOT EXISTS idx_net_app_tenant_ip ON network_appliances(tenant_id, ip_address)',
     'CREATE INDEX IF NOT EXISTS idx_topology_ports_tenant ON topology_ports(tenant_id)',
+    'CREATE INDEX IF NOT EXISTS idx_topology_subnets_tenant ON topology_subnets(tenant_id)',
+    'CREATE INDEX IF NOT EXISTS idx_approval_requests_status ON approval_requests(status, action_key, created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_audit_chain_anchors_created ON audit_chain_anchors(created_at DESC)',
     'CREATE INDEX IF NOT EXISTS idx_device_notes_device_id ON device_notes(device_id)',
     'CREATE INDEX IF NOT EXISTS idx_agent_update_policies_scope ON agent_update_policies(scope_tier, target_id)'
   ];
@@ -1898,7 +2155,9 @@ function migrateSecretsAndRuntimeMetadata() {
       'warranty_dell_client_secret_encrypted',
       'warranty_lenovo_api_key_encrypted',
       'warranty_hp_api_key_encrypted',
-      'warranty_hp_api_secret_encrypted'
+      'warranty_hp_api_secret_encrypted',
+      'siem_auth_header_encrypted',
+      'audit_anchor_auth_encrypted'
     ];
 
     for (const col of secretColumns) {

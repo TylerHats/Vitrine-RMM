@@ -2,7 +2,10 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+
+const gzipAsync = promisify(zlib.gzip);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -417,10 +420,9 @@ function buildTarHeader(name: string, mode: number, size: number, typeflag: '0' 
   return hdr;
 }
 
-function buildUstarTarGz(
-  entries: Array<{ name: string; mode: number; content?: Buffer; isDir?: boolean }>,
-  mtime: number
-): Buffer {
+type UstarEntry = { name: string; mode: number; content?: Buffer; isDir?: boolean };
+
+function buildUstarTarBuffer(entries: UstarEntry[], mtime: number): Buffer {
   const blocks: Buffer[] = [];
   for (const e of entries) {
     const cleanName = e.name.startsWith('./') ? e.name : `./${e.name.replace(/^\/+/, '')}`;
@@ -438,7 +440,15 @@ function buildUstarTarGz(
     }
   }
   blocks.push(Buffer.alloc(1024, 0)); // EOF marker
-  return zlib.gzipSync(Buffer.concat(blocks), { level: 9 });
+  return Buffer.concat(blocks);
+}
+
+function buildUstarTarGz(entries: UstarEntry[], mtime: number): Buffer {
+  return zlib.gzipSync(buildUstarTarBuffer(entries, mtime), { level: 9 });
+}
+
+async function buildUstarTarGzAsync(entries: UstarEntry[], mtime: number): Promise<Buffer> {
+  return gzipAsync(buildUstarTarBuffer(entries, mtime), { level: 6 });
 }
 
 function buildArMember(name: string, data: Buffer, mtime: number): Buffer {
@@ -456,7 +466,11 @@ function buildArMember(name: string, data: Buffer, mtime: number): Buffer {
   return Buffer.concat([hdr, data, pad]);
 }
 
-export function buildDebianPackage(spec: LinuxPackageSpec): Buffer {
+function prepareDebianPackageEntries(spec: LinuxPackageSpec): {
+  mtime: number;
+  controlEntries: UstarEntry[];
+  dataEntries: UstarEntry[];
+} {
   const mtime = Math.floor(Date.now() / 1000);
   const debArch = spec.arch === 'arm64' ? 'arm64' : 'amd64';
   const installedBytes = spec.files.reduce((acc, f) => acc + f.content.length, 0);
@@ -491,25 +505,25 @@ export function buildDebianPackage(spec: LinuxPackageSpec): Buffer {
     ` ${cleanDescription}`
   ].join('\n') + '\n';
 
-  const controlTarGz = buildUstarTarGz(
-    [
-      { name: 'control', mode: 0o644, content: Buffer.from(controlText, 'utf8') },
-      { name: 'postinst', mode: 0o755, content: Buffer.from(spec.postinst, 'utf8') },
-      { name: 'prerm', mode: 0o755, content: Buffer.from(spec.prerm, 'utf8') },
-      { name: 'postrm', mode: 0o755, content: Buffer.from(spec.postrm, 'utf8') }
-    ],
-    mtime
-  );
+  const controlEntries: UstarEntry[] = [
+    { name: 'control', mode: 0o644, content: Buffer.from(controlText, 'utf8') },
+    { name: 'postinst', mode: 0o755, content: Buffer.from(spec.postinst, 'utf8') },
+    { name: 'prerm', mode: 0o755, content: Buffer.from(spec.prerm, 'utf8') },
+    { name: 'postrm', mode: 0o755, content: Buffer.from(spec.postrm, 'utf8') }
+  ];
 
-  const dataEntries: Array<{ name: string; mode: number; content?: Buffer; isDir?: boolean }> = [];
+  const dataEntries: UstarEntry[] = [];
   for (const dir of spec.directories) {
     dataEntries.push({ name: dir.path.replace(/^\/+/, ''), mode: dir.mode, isDir: true });
   }
   for (const file of spec.files) {
     dataEntries.push({ name: file.path.replace(/^\/+/, ''), mode: file.mode, content: file.content });
   }
-  const dataTarGz = buildUstarTarGz(dataEntries, mtime);
 
+  return { mtime, controlEntries, dataEntries };
+}
+
+function assembleDebianPackage(mtime: number, controlTarGz: Buffer, dataTarGz: Buffer): Buffer {
   return Buffer.concat([
     Buffer.from('!<arch>\n', 'ascii'),
     buildArMember('debian-binary', Buffer.from('2.0\n', 'ascii'), mtime),
@@ -517,6 +531,30 @@ export function buildDebianPackage(spec: LinuxPackageSpec): Buffer {
     buildArMember('data.tar.gz', dataTarGz, mtime)
   ]);
 }
+
+export function buildDebianPackage(spec: LinuxPackageSpec): Buffer {
+  const { mtime, controlEntries, dataEntries } = prepareDebianPackageEntries(spec);
+  return assembleDebianPackage(
+    mtime,
+    buildUstarTarGz(controlEntries, mtime),
+    buildUstarTarGz(dataEntries, mtime)
+  );
+}
+
+/**
+ * Non-blocking async variant of `buildDebianPackage` using `zlib.gzip` at level 6.
+ */
+export async function buildDebianPackageAsync(spec: LinuxPackageSpec): Promise<Buffer> {
+  const { mtime, controlEntries, dataEntries } = prepareDebianPackageEntries(spec);
+  const [controlTarGz, dataTarGz] = await Promise.all([
+    buildUstarTarGzAsync(controlEntries, mtime),
+    buildUstarTarGzAsync(dataEntries, mtime)
+  ]);
+  return assembleDebianPackage(mtime, controlTarGz, dataTarGz);
+}
+
+export const buildLinuxDebPackage = buildDebianPackage;
+export const buildLinuxDebPackageAsync = buildDebianPackageAsync;
 
 // ============================================================================
 // Pure-Node RPM v3.0 (.rpm) Builder (Lead + Signature Header + Main Header + Gzipped newc CPIO)
@@ -638,7 +676,12 @@ function compareAsciiByteOrder(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-export function buildRpmPackage(spec: LinuxPackageSpec): Buffer {
+function prepareRpmPackageInputs(spec: LinuxPackageSpec): {
+  cpioRaw: Buffer;
+  mainHeaderBuf: Buffer;
+  rpmArchNum: number;
+  nevra: string;
+} {
   const mtime = Math.floor(Date.now() / 1000);
   const rpmArch = spec.arch === 'arm64' ? 'aarch64' : 'x86_64';
   const rpmArchNum = spec.arch === 'arm64' ? 19 : 1;
@@ -736,7 +779,6 @@ export function buildRpmPackage(spec: LinuxPackageSpec): Buffer {
   cpioParts.push(tRem === 0 ? trailerEntry : Buffer.concat([trailerEntry, Buffer.alloc(4 - tRem, 0)]));
 
   const cpioRaw = Buffer.concat(cpioParts);
-  const payloadGz = zlib.gzipSync(cpioRaw, { level: 9 });
 
   // RPMSENSE_RPMLIB | RPMSENSE_LESS | RPMSENSE_EQUAL = 0x0100000a
   const rpmLibFlags = 0x0100000a;
@@ -792,7 +834,21 @@ export function buildRpmPackage(spec: LinuxPackageSpec): Buffer {
     mainHeaderTags.push({ tag: 1020, type: 6, value: spec.url });
   }
 
-  const mainHeaderBuf = encodeRpmHeader(mainHeaderTags, false);
+  return {
+    cpioRaw,
+    mainHeaderBuf: encodeRpmHeader(mainHeaderTags, false),
+    rpmArchNum,
+    nevra
+  };
+}
+
+function finalizeRpmPackage(
+  mainHeaderBuf: Buffer,
+  cpioRaw: Buffer,
+  payloadGz: Buffer,
+  rpmArchNum: number,
+  nevra: string
+): Buffer {
   const headerAndPayload = Buffer.concat([mainHeaderBuf, payloadGz]);
 
   const headerSha1 = crypto.createHash('sha1').update(mainHeaderBuf).digest('hex');
@@ -826,4 +882,22 @@ export function buildRpmPackage(spec: LinuxPackageSpec): Buffer {
 
   return Buffer.concat([lead, sigHeaderBuf, headerAndPayload]);
 }
+
+export function buildRpmPackage(spec: LinuxPackageSpec): Buffer {
+  const { cpioRaw, mainHeaderBuf, rpmArchNum, nevra } = prepareRpmPackageInputs(spec);
+  const payloadGz = zlib.gzipSync(cpioRaw, { level: 9 });
+  return finalizeRpmPackage(mainHeaderBuf, cpioRaw, payloadGz, rpmArchNum, nevra);
+}
+
+/**
+ * Non-blocking async variant of `buildRpmPackage` using `zlib.gzip` at level 6.
+ */
+export async function buildRpmPackageAsync(spec: LinuxPackageSpec): Promise<Buffer> {
+  const { cpioRaw, mainHeaderBuf, rpmArchNum, nevra } = prepareRpmPackageInputs(spec);
+  const payloadGz = await gzipAsync(cpioRaw, { level: 6 });
+  return finalizeRpmPackage(mainHeaderBuf, cpioRaw, payloadGz, rpmArchNum, nevra);
+}
+
+export const buildLinuxRpmPackage = buildRpmPackage;
+export const buildLinuxRpmPackageAsync = buildRpmPackageAsync;
 

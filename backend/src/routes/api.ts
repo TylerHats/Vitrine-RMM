@@ -11,6 +11,7 @@ import { registerScriptsAndHealingRoutes } from './api/scriptsAndHealing.js';
 import { registerIntegrationsAndInfraRoutes } from './api/integrationsAndInfra.js';
 import { registerGuestAndInstallersRoutes } from './api/guestAndInstallers.js';
 import { registerMeshAndBackupsRoutes } from './api/meshAndBackups.js';
+import { registerApprovalRoutes } from './api/approvalsRoutes.js';
 
 export async function registerApiRoutes(server: FastifyInstance): Promise<void> {
   // Attach the global auth, RBAC, MFA, module-gate, and CSRF hook directly on the root Fastify
@@ -27,6 +28,7 @@ export async function registerApiRoutes(server: FastifyInstance): Promise<void> 
   registerIntegrationsAndInfraRoutes(server);
   registerGuestAndInstallersRoutes(server);
   registerMeshAndBackupsRoutes(server);
+  registerApprovalRoutes(server);
 
   // Register NinjaOne Feature Parity Routes & V3 Routes on the same unencapsulated instance
   await registerParityRoutes(server);

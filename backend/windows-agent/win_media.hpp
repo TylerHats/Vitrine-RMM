@@ -41,11 +41,13 @@ class WinMediaSessionManager {
   WinHttpWsClient* wsPtr = nullptr;
   CRITICAL_SECTION cs{};
   CRITICAL_SECTION pipeWriteCs{};
+  CRITICAL_SECTION proxyCs{};
   bool csInit = false;
   HANDLE hThread = nullptr;
   HANDLE hStopEvent = nullptr;
   volatile LONG stopFlag = 0;
   volatile LONG pipeClosedFlag = 0;
+  volatile LONG forceKeyFrame = 0;
 
   bool isSessionProxy = false;
   HANDLE hPipeUp = INVALID_HANDLE_VALUE;
@@ -105,9 +107,13 @@ class WinMediaSessionManager {
   WinMediaSessionManager() {
     InitializeCriticalSection(&cs);
     InitializeCriticalSection(&pipeWriteCs);
+    InitializeCriticalSection(&proxyCs);
     hStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     csInit = true;
   }
+
+  WinMediaSessionManager(const WinMediaSessionManager&) = delete;
+  WinMediaSessionManager& operator=(const WinMediaSessionManager&) = delete;
 
   ~WinMediaSessionManager() {
     stop();
@@ -116,6 +122,7 @@ class WinMediaSessionManager {
       hStopEvent = nullptr;
     }
     if (csInit) {
+      DeleteCriticalSection(&proxyCs);
       DeleteCriticalSection(&pipeWriteCs);
       DeleteCriticalSection(&cs);
       csInit = false;
@@ -158,55 +165,141 @@ class WinMediaSessionManager {
     CloseClipboard();
   }
 
-  static bool pipeWriteAll(HANDLE h, const void* data, DWORD len) {
+  static bool pipeWriteAll(HANDLE h, HANDLE stopEv, const void* data, DWORD len, DWORD timeoutMs = 1500) {
+    if (h == INVALID_HANDLE_VALUE) return false;
+    if (len == 0) return true;
+    HANDLE hEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hEv) return false;
     const uint8_t* ptr = static_cast<const uint8_t*>(data);
     DWORD sent = 0;
     while (sent < len) {
+      if (stopEv && WaitForSingleObject(stopEv, 0) == WAIT_OBJECT_0) {
+        CloseHandle(hEv);
+        return false;
+      }
+      ResetEvent(hEv);
+      OVERLAPPED ov{};
+      ov.hEvent = hEv;
       DWORD chunk = 0;
-      if (!WriteFile(h, ptr + sent, len - sent, &chunk, nullptr) || chunk == 0) {
+      BOOL ok = WriteFile(h, ptr + sent, len - sent, &chunk, &ov);
+      if (!ok) {
+        DWORD err = GetLastError();
+        if (err != ERROR_IO_PENDING) {
+          CloseHandle(hEv);
+          return false;
+        }
+        DWORD wr = WAIT_FAILED;
+        if (stopEv) {
+          HANDLE waits[2] = {stopEv, hEv};
+          wr = WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
+          if (wr != WAIT_OBJECT_0 + 1) {
+            CancelIo(h);
+            DWORD dummy = 0;
+            GetOverlappedResult(h, &ov, &dummy, TRUE);
+            CloseHandle(hEv);
+            return false;
+          }
+        } else {
+          wr = WaitForSingleObject(hEv, timeoutMs);
+          if (wr != WAIT_OBJECT_0) {
+            CancelIo(h);
+            DWORD dummy = 0;
+            GetOverlappedResult(h, &ov, &dummy, TRUE);
+            CloseHandle(hEv);
+            return false;
+          }
+        }
+        if (!GetOverlappedResult(h, &ov, &chunk, TRUE)) {
+          CloseHandle(hEv);
+          return false;
+        }
+      }
+      if (chunk == 0) {
+        CloseHandle(hEv);
         return false;
       }
       sent += chunk;
     }
+    CloseHandle(hEv);
     return true;
   }
 
-  static bool pipeReadAll(HANDLE h, void* data, DWORD len) {
+  static bool pipeReadAll(HANDLE h, HANDLE stopEv, HANDLE ioEv, void* data, DWORD len) {
+    if (h == INVALID_HANDLE_VALUE || !ioEv) return false;
     uint8_t* ptr = static_cast<uint8_t*>(data);
     DWORD recvd = 0;
     while (recvd < len) {
+      if (stopEv && WaitForSingleObject(stopEv, 0) == WAIT_OBJECT_0) return false;
+      ResetEvent(ioEv);
+      OVERLAPPED ov{};
+      ov.hEvent = ioEv;
       DWORD chunk = 0;
-      if (!ReadFile(h, ptr + recvd, len - recvd, &chunk, nullptr) || chunk == 0) {
-        return false;
+      BOOL ok = ReadFile(h, ptr + recvd, len - recvd, &chunk, &ov);
+      if (!ok) {
+        DWORD err = GetLastError();
+        if (err != ERROR_IO_PENDING) return false;
+        if (stopEv) {
+          HANDLE waits[2] = {stopEv, ioEv};
+          DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+          if (wr != WAIT_OBJECT_0 + 1) {
+            CancelIo(h);
+            DWORD dummy = 0;
+            GetOverlappedResult(h, &ov, &dummy, TRUE);
+            return false;
+          }
+        } else {
+          if (WaitForSingleObject(ioEv, INFINITE) != WAIT_OBJECT_0) {
+            CancelIo(h);
+            DWORD dummy = 0;
+            GetOverlappedResult(h, &ov, &dummy, TRUE);
+            return false;
+          }
+        }
+        if (!GetOverlappedResult(h, &ov, &chunk, TRUE)) return false;
       }
+      if (chunk == 0) return false;
       recvd += chunk;
     }
     return true;
   }
 
-  bool pipeSendPacket(HANDLE& h, uint8_t pktType, const void* data, uint32_t len) {
-    uint8_t hdr[5];
-    hdr[0] = pktType;
-    hdr[1] = static_cast<uint8_t>(len & 0xFF);
-    hdr[2] = static_cast<uint8_t>((len >> 8) & 0xFF);
-    hdr[3] = static_cast<uint8_t>((len >> 16) & 0xFF);
-    hdr[4] = static_cast<uint8_t>((len >> 24) & 0xFF);
+  bool pipeSendPacket(
+      HANDLE& h,
+      uint8_t pktType,
+      const void* data,
+      uint32_t len,
+      DWORD timeoutMs = 1500,
+      bool abortOnStop = true) {
+    if (len > 16u * 1024u * 1024u) return false;
+    uint8_t stackBuf[512];
+    std::vector<uint8_t> heapBuf;
+    uint8_t* framePtr = stackBuf;
+    const size_t totalLen = 5u + static_cast<size_t>(len);
+    if (totalLen > sizeof(stackBuf)) {
+      heapBuf.resize(totalLen);
+      framePtr = heapBuf.data();
+    }
+    framePtr[0] = pktType;
+    framePtr[1] = static_cast<uint8_t>(len & 0xFF);
+    framePtr[2] = static_cast<uint8_t>((len >> 8) & 0xFF);
+    framePtr[3] = static_cast<uint8_t>((len >> 16) & 0xFF);
+    framePtr[4] = static_cast<uint8_t>((len >> 24) & 0xFF);
+    if (len > 0 && data) {
+      std::memcpy(framePtr + 5, data, len);
+    }
     EnterCriticalSection(&pipeWriteCs);
     bool ok = false;
     if (h != INVALID_HANDLE_VALUE) {
-      ok = pipeWriteAll(h, hdr, 5);
-      if (ok && len > 0 && data) {
-        ok = pipeWriteAll(h, data, len);
-      }
+      ok = pipeWriteAll(h, abortOnStop ? hStopEvent : nullptr, framePtr, static_cast<DWORD>(totalLen), timeoutMs);
     }
     LeaveCriticalSection(&pipeWriteCs);
     return ok;
   }
 
-  static bool pipeRecvPacket(HANDLE h, uint8_t& pktType, std::vector<uint8_t>& payload) {
+  static bool pipeRecvPacket(HANDLE h, HANDLE stopEv, HANDLE ioEv, uint8_t& pktType, std::vector<uint8_t>& payload) {
     if (h == INVALID_HANDLE_VALUE) return false;
     uint8_t hdr[5]{};
-    if (!pipeReadAll(h, hdr, 5)) return false;
+    if (!pipeReadAll(h, stopEv, ioEv, hdr, 5)) return false;
     pktType = hdr[0];
     uint32_t len = static_cast<uint32_t>(hdr[1]) |
                    (static_cast<uint32_t>(hdr[2]) << 8) |
@@ -215,9 +308,54 @@ class WinMediaSessionManager {
     if (len > 16u * 1024u * 1024u) return false;
     payload.resize(len);
     if (len > 0) {
-      if (!pipeReadAll(h, payload.data(), len)) return false;
+      if (!pipeReadAll(h, stopEv, ioEv, payload.data(), len)) return false;
     }
     return true;
+  }
+
+  static bool connectNamedPipeInterruptible(HANDLE hPipe, HANDLE stopEv, HANDLE hHelperProc, DWORD timeoutMs = 5000) {
+    if (hPipe == INVALID_HANDLE_VALUE) return false;
+    HANDLE hEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hEv) return false;
+    OVERLAPPED ov{};
+    ov.hEvent = hEv;
+    BOOL ok = ConnectNamedPipe(hPipe, &ov);
+    if (ok) {
+      CloseHandle(hEv);
+      return true;
+    }
+    DWORD err = GetLastError();
+    if (err == ERROR_PIPE_CONNECTED) {
+      CloseHandle(hEv);
+      return true;
+    }
+    if (err != ERROR_IO_PENDING) {
+      CloseHandle(hEv);
+      return false;
+    }
+    HANDLE waits[3]{};
+    DWORD count = 0;
+    DWORD evIndex = 0;
+    if (stopEv) {
+      waits[count++] = stopEv;
+    }
+    evIndex = count;
+    waits[count++] = hEv;
+    if (hHelperProc) {
+      waits[count++] = hHelperProc;
+    }
+    DWORD wr = WaitForMultipleObjects(count, waits, FALSE, timeoutMs);
+    if (wr == WAIT_OBJECT_0 + evIndex) {
+      DWORD dummy = 0;
+      BOOL res = GetOverlappedResult(hPipe, &ov, &dummy, TRUE);
+      CloseHandle(hEv);
+      return res != FALSE;
+    }
+    CancelIo(hPipe);
+    DWORD dummy = 0;
+    GetOverlappedResult(hPipe, &ov, &dummy, TRUE);
+    CloseHandle(hEv);
+    return false;
   }
 
   static void enablePrivilege(HANDLE hTok, LPCWSTR privName) {
@@ -388,6 +526,7 @@ class WinMediaSessionManager {
 
     InterlockedExchange(&stopFlag, 0);
     InterlockedExchange(&pipeClosedFlag, 0);
+    InterlockedExchange(&forceKeyFrame, 0);
     if (hStopEvent) ResetEvent(hStopEvent);
 
     DWORD mySess = 0;
@@ -400,6 +539,35 @@ class WinMediaSessionManager {
       enableDpiAwareness();
       hThread = CreateThread(nullptr, 0, workerProc, this, 0, nullptr);
     }
+    if (!hThread) {
+      std::string failedSid = activeSessionId;
+      isSessionProxy = false;
+      activeSessionId.clear();
+      postStatus(failedSid, "error", "Failed spawning media capture thread");
+    }
+  }
+
+  void cleanupSessionProxyResources() {
+    EnterCriticalSection(&proxyCs);
+    HANDLE hProc = hHelperProc;
+    hHelperProc = nullptr;
+    HANDLE hJob = hHelperJob;
+    hHelperJob = nullptr;
+    closePipeHandleSafe(hPipeDn, true);
+    closePipeHandleSafe(hPipeUp, true);
+    LeaveCriticalSection(&proxyCs);
+
+    if (hProc) {
+      if (WaitForSingleObject(hProc, 200) == WAIT_TIMEOUT) {
+        if (hJob) TerminateJobObject(hJob, 0);
+        TerminateProcess(hProc, 0);
+      }
+      CloseHandle(hProc);
+    }
+    if (hJob) {
+      TerminateJobObject(hJob, 0);
+      CloseHandle(hJob);
+    }
   }
 
   void stop() {
@@ -408,46 +576,59 @@ class WinMediaSessionManager {
 
     if (isSessionProxy) {
       const std::string stopJson = "{\"type\":\"media_stop\"}";
-      pipeSendPacket(hPipeDn, 3, stopJson.data(), static_cast<uint32_t>(stopJson.size()));
+      pipeSendPacket(hPipeDn, 3, stopJson.data(), static_cast<uint32_t>(stopJson.size()), 300, false);
 
+      HANDLE hProcDup = nullptr;
+      HANDLE hJobDup = nullptr;
+      EnterCriticalSection(&proxyCs);
       if (hHelperProc) {
-        if (WaitForSingleObject(hHelperProc, 600) == WAIT_TIMEOUT) {
-          if (hHelperJob) TerminateJobObject(hHelperJob, 0);
-          TerminateProcess(hHelperProc, 0);
-        }
-        CloseHandle(hHelperProc);
-        hHelperProc = nullptr;
+        DuplicateHandle(GetCurrentProcess(), hHelperProc, GetCurrentProcess(), &hProcDup,
+            SYNCHRONIZE | PROCESS_TERMINATE, FALSE, 0);
       }
       if (hHelperJob) {
-        TerminateJobObject(hHelperJob, 0);
-        CloseHandle(hHelperJob);
-        hHelperJob = nullptr;
+        DuplicateHandle(GetCurrentProcess(), hHelperJob, GetCurrentProcess(), &hJobDup,
+            JOB_OBJECT_TERMINATE, FALSE, 0);
       }
-      if (hThread) {
-        typedef BOOL (WINAPI *PFN_CancelSyncIo)(HANDLE);
-        HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
-        auto fnCancel = hK32
-            ? reinterpret_cast<PFN_CancelSyncIo>(reinterpret_cast<void*>(GetProcAddress(hK32, "CancelSynchronousIo")))
-            : nullptr;
-        for (int attempt = 0; attempt < 15; ++attempt) {
-          if (WaitForSingleObject(hThread, 200) == WAIT_OBJECT_0) break;
-          if (fnCancel) fnCancel(hThread);
+      LeaveCriticalSection(&proxyCs);
+
+      if (hProcDup) {
+        if (WaitForSingleObject(hProcDup, 600) == WAIT_TIMEOUT) {
+          if (hJobDup) TerminateJobObject(hJobDup, 0);
+          TerminateProcess(hProcDup, 0);
         }
+        CloseHandle(hProcDup);
+      }
+      if (hJobDup) {
+        TerminateJobObject(hJobDup, 0);
+        CloseHandle(hJobDup);
+      }
+
+      if (hThread) {
+        WaitForSingleObject(hThread, INFINITE);
         CloseHandle(hThread);
         hThread = nullptr;
       }
-      closePipeHandleSafe(hPipeDn, true);
-      closePipeHandleSafe(hPipeUp, true);
+      cleanupSessionProxyResources();
       isSessionProxy = false;
     } else {
       if (hThread) {
-        WaitForSingleObject(hThread, 5000);
+        if (WaitForSingleObject(hThread, 3000) == WAIT_TIMEOUT) {
+          // Force-terminate Ghost children if PrintWindow/SendMessageTimeout on Ghost desktop is hung
+          EnterCriticalSection(&cs);
+          if (hGhostJob) TerminateJobObject(hGhostJob, 0);
+          for (auto& ch : ghostChildren) {
+            if (ch.hProc) TerminateProcess(ch.hProc, 0);
+          }
+          LeaveCriticalSection(&cs);
+          WaitForSingleObject(hThread, INFINITE);
+        }
         CloseHandle(hThread);
         hThread = nullptr;
       }
       cleanupGhostDesktop();
     }
     activeSessionId.clear();
+    wsPtr = nullptr;
   }
 
   void handleControlMessage(const JsonVal& msg, const std::string& mtype) {
@@ -498,7 +679,12 @@ class WinMediaSessionManager {
     }
 
     if (mtype == "media_stop") {
-      InterlockedExchange(&stopFlag, 1);
+      if (hDirectPipeUp == INVALID_HANDLE_VALUE) {
+        stop();
+      } else {
+        InterlockedExchange(&stopFlag, 1);
+        if (hStopEvent) SetEvent(hStopEvent);
+      }
       return;
     }
     if (mtype == "ghost_launch") {
@@ -519,14 +705,14 @@ class WinMediaSessionManager {
       InterlockedExchange(&jpegQuality, static_cast<LONG>(std::max(30, std::min(95, q))));
       InterlockedExchange(&targetFps, static_cast<LONG>(std::max(2, std::min(24, fps))));
       InterlockedExchange(&targetMaxWidth, static_cast<LONG>(std::max(640, std::min(3840, mw))));
-      lastFrameHash = 0;
+      InterlockedExchange(&forceKeyFrame, 1);
       return;
     }
     if (mtype == "select_monitor") {
       int monIdx = static_cast<int>(std::max<int64_t>(-1, std::min<int64_t>(32, msg.getInt("monitorIndex", 0))));
       InterlockedExchange(&activeMonitorIndex, static_cast<LONG>(monIdx));
       InterlockedExchange(&monitorStatusDirty, 1);
-      lastFrameHash = 0;
+      InterlockedExchange(&forceKeyFrame, 1);
       return;
     }
     if (mtype == "send_combo") {
@@ -611,23 +797,36 @@ class WinMediaSessionManager {
   }
 
  private:
+  void sleepInterruptible(DWORD ms) const {
+    if (hStopEvent) {
+      WaitForSingleObject(hStopEvent, ms);
+    } else {
+      Sleep(ms);
+    }
+  }
+
   void cleanupGhostDesktop() {
     ghostFocusHwnd = nullptr;
     ghostActiveTopHwnd = nullptr;
     ghostDragging = false;
     ghostDragHwnd = nullptr;
-    if (hGhostJob) {
-      TerminateJobObject(hGhostJob, 0);
-      CloseHandle(hGhostJob);
-      hGhostJob = nullptr;
+    EnterCriticalSection(&cs);
+    HANDLE jobToClose = hGhostJob;
+    hGhostJob = nullptr;
+    std::vector<GhostChildInfo> childrenToClose;
+    childrenToClose.swap(ghostChildren);
+    LeaveCriticalSection(&cs);
+
+    if (jobToClose) {
+      TerminateJobObject(jobToClose, 0);
+      CloseHandle(jobToClose);
     }
-    for (auto& ch : ghostChildren) {
+    for (auto& ch : childrenToClose) {
       if (ch.hProc) {
         TerminateProcess(ch.hProc, 0);
         CloseHandle(ch.hProc);
       }
     }
-    ghostChildren.clear();
     if (hGhostDesk) {
       CloseDesktop(hGhostDesk);
       hGhostDesk = nullptr;
@@ -732,8 +931,11 @@ class WinMediaSessionManager {
   }
 
   void launchGhostApp(const std::string& cmd) {
-    if (ghostDeskFullName.empty()) return;
+    if (ghostDeskFullName.empty() || InterlockedCompareExchange(&stopFlag, 0, 0) != 0) return;
+    EnterCriticalSection(&cs);
     if (!hGhostJob) hGhostJob = createKillOnCloseJob();
+    HANDLE jobHandle = hGhostJob;
+    LeaveCriticalSection(&cs);
     std::wstring wCmd = sanitizeGhostAppCmd(cmd);
     if (wCmd.empty()) return;
     std::vector<wchar_t> cmdBuf(wCmd.begin(), wCmd.end());
@@ -750,13 +952,21 @@ class WinMediaSessionManager {
     si.wShowWindow = SW_SHOWNORMAL;
     PROCESS_INFORMATION pi{};
     if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE | CREATE_SUSPENDED, nullptr, sysDirStr.c_str(), &si, &pi)) {
-      if (hGhostJob) AssignProcessToJobObject(hGhostJob, pi.hProcess);
+      if (InterlockedCompareExchange(&stopFlag, 0, 0) != 0) {
+        TerminateProcess(pi.hProcess, 0);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return;
+      }
+      if (jobHandle) AssignProcessToJobObject(jobHandle, pi.hProcess);
       ResumeThread(pi.hThread);
       CloseHandle(pi.hThread);
       GhostChildInfo info;
       info.pid = pi.dwProcessId;
       info.hProc = pi.hProcess;
+      EnterCriticalSection(&cs);
       ghostChildren.push_back(info);
+      LeaveCriticalSection(&cs);
     }
   }
 
@@ -1003,17 +1213,17 @@ class WinMediaSessionManager {
         if (ch == L'\r') {
           if (i + 1 < w.size() && w[i + 1] == L'\n') ++i;
           sendInteractiveVkTap(VK_RETURN);
-          Sleep(10);
+          sleepInterruptible(10);
           continue;
         }
         if (ch == L'\n') {
           sendInteractiveVkTap(VK_RETURN);
-          Sleep(10);
+          sleepInterruptible(10);
           continue;
         }
         if (ch == L'\t') {
           sendInteractiveVkTap(VK_TAB);
-          Sleep(4);
+          sleepInterruptible(4);
           continue;
         }
         SHORT vks = VkKeyScanExW(ch, hkl);
@@ -1057,7 +1267,7 @@ class WinMediaSessionManager {
                 ++n;
               }
               SendInput(n, seq, sizeof(INPUT));
-              Sleep(w.size() > 512 ? 1 : 2);
+              sleepInterruptible(w.size() > 512 ? 1 : 2);
               continue;
             }
           }
@@ -1070,7 +1280,7 @@ class WinMediaSessionManager {
         inps[1].ki.wScan = ch;
         inps[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
         SendInput(2, inps, sizeof(INPUT));
-        Sleep(12);
+        sleepInterruptible(12);
       }
       return;
     }
@@ -1300,6 +1510,7 @@ class WinMediaSessionManager {
       std::wstring w = utf8ToWide(ev.text);
       bool multilineEdit = isGhostMultilineEditControl(kTarget);
       for (size_t i = 0; i < w.size(); ++i) {
+        if (InterlockedCompareExchange(&stopFlag, 0, 0) != 0) break;
         wchar_t ch = w[i];
         if (ch == L'\r' || ch == L'\n') {
           if (ch == L'\r' && i + 1 < w.size() && w[i + 1] == L'\n') ++i;
@@ -1386,7 +1597,9 @@ class WinMediaSessionManager {
 
     uint64_t nowTick = GetTickCount64();
     uint64_t frameHash = hashBgraFrameFast(bgra, w, h, stride);
-    if (frameHash != 0 &&
+    bool forceKey = (InterlockedExchange(&forceKeyFrame, 0) != 0);
+    if (!forceKey &&
+        frameHash != 0 &&
         frameHash == lastFrameHash &&
         w == lastHashW &&
         h == lastHashH &&
@@ -1735,7 +1948,7 @@ class WinMediaSessionManager {
       uint64_t frameMs = static_cast<uint64_t>(1000 / std::max(2, fps));
       uint64_t elapsed = GetTickCount64() - loopStart;
       DWORD waitMs = (elapsed < frameMs) ? static_cast<DWORD>(frameMs - elapsed) : 10;
-      Sleep(waitMs);
+      sleepInterruptible(waitMs);
     }
 
     if (hPrevDesk) CloseDesktop(hPrevDesk);
@@ -1760,6 +1973,7 @@ class WinMediaSessionManager {
   }
 
   void runSessionProxyLoop() {
+    if (InterlockedCompareExchange(&stopFlag, 0, 0) != 0) return;
     DWORD targetSess = findTargetInteractiveSessionId();
     uint64_t pipeRand = 0;
     if (!fillRandomBytes(&pipeRand, sizeof(pipeRand))) {
@@ -1784,18 +1998,18 @@ class WinMediaSessionManager {
     }
     pipeSa.lpSecurityDescriptor = pPipeSd;
 
-    hPipeUp = CreateNamedPipeW(
+    HANDLE newPipeUp = CreateNamedPipeW(
         pipeUpName.c_str(),
-        PIPE_ACCESS_INBOUND,
+        PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         1,
         256 * 1024,
         4 * 1024 * 1024,
         5000,
         &pipeSa);
-    hPipeDn = CreateNamedPipeW(
+    HANDLE newPipeDn = CreateNamedPipeW(
         pipeDnName.c_str(),
-        PIPE_ACCESS_OUTBOUND,
+        PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         1,
         256 * 1024,
@@ -1803,12 +2017,26 @@ class WinMediaSessionManager {
         5000,
         &pipeSa);
     LocalFree(pPipeSd);
-    if (hPipeUp == INVALID_HANDLE_VALUE || hPipeDn == INVALID_HANDLE_VALUE) {
+    if (newPipeUp == INVALID_HANDLE_VALUE || newPipeDn == INVALID_HANDLE_VALUE) {
       postStatus(activeSessionId, "error", "Failed to create Session 0->1 unidirectional media IPC pipes");
-      closePipeHandleSafe(hPipeUp, false);
-      closePipeHandleSafe(hPipeDn, false);
+      if (newPipeUp != INVALID_HANDLE_VALUE) CloseHandle(newPipeUp);
+      if (newPipeDn != INVALID_HANDLE_VALUE) CloseHandle(newPipeDn);
       return;
     }
+
+    EnterCriticalSection(&proxyCs);
+    EnterCriticalSection(&pipeWriteCs);
+    if (InterlockedCompareExchange(&stopFlag, 0, 0) != 0) {
+      LeaveCriticalSection(&pipeWriteCs);
+      LeaveCriticalSection(&proxyCs);
+      CloseHandle(newPipeUp);
+      CloseHandle(newPipeDn);
+      return;
+    }
+    hPipeUp = newPipeUp;
+    hPipeDn = newPipeDn;
+    LeaveCriticalSection(&pipeWriteCs);
+    LeaveCriticalSection(&proxyCs);
 
     HANDLE hSelfTok = nullptr, hDupTok = nullptr;
     if (OpenProcessToken(GetCurrentProcess(), MAXIMUM_ALLOWED, &hSelfTok)) {
@@ -1824,12 +2052,14 @@ class WinMediaSessionManager {
     }
     if (!hDupTok) {
       postStatus(activeSessionId, "error", "Failed to duplicate LocalSystem token for active console session");
-      closePipeHandleSafe(hPipeUp, false);
-      closePipeHandleSafe(hPipeDn, false);
+      cleanupSessionProxyResources();
       return;
     }
 
-    hHelperJob = createKillOnCloseJob();
+    HANDLE newJob = createKillOnCloseJob();
+    EnterCriticalSection(&proxyCs);
+    hHelperJob = newJob;
+    LeaveCriticalSection(&proxyCs);
 
     wchar_t exeBuf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
@@ -1865,57 +2095,83 @@ class WinMediaSessionManager {
 
     if (!launched) {
       postStatus(activeSessionId, "error", "CreateProcessAsUserW failed launching session media helper (err=" + fmtInt(static_cast<int64_t>(GetLastError())) + ")");
-      if (hHelperJob) { CloseHandle(hHelperJob); hHelperJob = nullptr; }
-      closePipeHandleSafe(hPipeUp, false);
-      closePipeHandleSafe(hPipeDn, false);
+      cleanupSessionProxyResources();
       return;
     }
+
+    DWORD helperPid = pi.dwProcessId;
+    HANDLE hProcForWait = nullptr;
+    EnterCriticalSection(&proxyCs);
+    if (InterlockedCompareExchange(&stopFlag, 0, 0) != 0) {
+      LeaveCriticalSection(&proxyCs);
+      TerminateProcess(pi.hProcess, 0);
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+      cleanupSessionProxyResources();
+      return;
+    }
+    hHelperProc = pi.hProcess;
     if (hHelperJob) AssignProcessToJobObject(hHelperJob, pi.hProcess);
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
-    hHelperProc = pi.hProcess;
+    DuplicateHandle(GetCurrentProcess(), hHelperProc, GetCurrentProcess(), &hProcForWait, SYNCHRONIZE, FALSE, 0);
+    LeaveCriticalSection(&proxyCs);
 
-    if ((!ConnectNamedPipe(hPipeUp, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) ||
-        (!ConnectNamedPipe(hPipeDn, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED)) {
+    bool pipesConnected =
+        connectNamedPipeInterruptible(newPipeUp, hStopEvent, hProcForWait, 5000) &&
+        connectNamedPipeInterruptible(newPipeDn, hStopEvent, hProcForWait, 5000);
+    if (hProcForWait) CloseHandle(hProcForWait);
+    if (!pipesConnected) {
       if (InterlockedCompareExchange(&stopFlag, 0, 0) == 0) {
         postStatus(activeSessionId, "error", "Session media helper failed to connect unidirectional IPC pipes");
       }
+      cleanupSessionProxyResources();
       return;
     }
 
     ULONG clientPidUp = 0;
     ULONG clientPidDn = 0;
-    if (!GetNamedPipeClientProcessId(hPipeUp, &clientPidUp) ||
-        !GetNamedPipeClientProcessId(hPipeDn, &clientPidDn) ||
-        clientPidUp != pi.dwProcessId ||
-        clientPidDn != pi.dwProcessId) {
+    if (!GetNamedPipeClientProcessId(newPipeUp, &clientPidUp) ||
+        !GetNamedPipeClientProcessId(newPipeDn, &clientPidDn) ||
+        clientPidUp != helperPid ||
+        clientPidDn != helperPid) {
       postStatus(activeSessionId, "error", "Session media helper client process identity verification failed");
-      if (hHelperProc) {
-        TerminateProcess(hHelperProc, 1);
-      }
+      cleanupSessionProxyResources();
       return;
     }
 
+    HANDLE hIoEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     uint8_t pktType = 0;
     std::vector<uint8_t> payload;
-    while (InterlockedCompareExchange(&stopFlag, 0, 0) == 0 && wsPtr && wsPtr->isConnected()) {
-      if (!pipeRecvPacket(hPipeUp, pktType, payload)) break;
+    while (hIoEv && InterlockedCompareExchange(&stopFlag, 0, 0) == 0 && wsPtr && wsPtr->isConnected()) {
+      if (!pipeRecvPacket(newPipeUp, hStopEvent, hIoEv, pktType, payload)) break;
+      if (InterlockedCompareExchange(&stopFlag, 0, 0) != 0) break;
       if (pktType == 1 && !payload.empty()) {
         wsPtr->sendBinary(payload.data(), payload.size());
       } else if (pktType == 2 && !payload.empty()) {
         wsPtr->sendText(std::string(payload.begin(), payload.end()));
       }
     }
+    if (hIoEv) CloseHandle(hIoEv);
+    cleanupSessionProxyResources();
   }
 
   static DWORD WINAPI helperReaderThreadProc(LPVOID param) {
     auto* mgr = static_cast<WinMediaSessionManager*>(param);
+    HANDLE hIoEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hIoEv) {
+      InterlockedExchange(&mgr->pipeClosedFlag, 1);
+      InterlockedExchange(&mgr->stopFlag, 1);
+      if (mgr->hStopEvent) SetEvent(mgr->hStopEvent);
+      return 0;
+    }
     uint8_t pktType = 0;
     std::vector<uint8_t> payload;
     while (InterlockedCompareExchange(&mgr->stopFlag, 0, 0) == 0 && mgr->hDirectPipeDn != INVALID_HANDLE_VALUE) {
-      if (!pipeRecvPacket(mgr->hDirectPipeDn, pktType, payload)) {
+      if (!pipeRecvPacket(mgr->hDirectPipeDn, mgr->hStopEvent, hIoEv, pktType, payload)) {
         InterlockedExchange(&mgr->pipeClosedFlag, 1);
         InterlockedExchange(&mgr->stopFlag, 1);
+        if (mgr->hStopEvent) SetEvent(mgr->hStopEvent);
         break;
       }
       if (pktType == 3 && !payload.empty()) {
@@ -1926,6 +2182,7 @@ class WinMediaSessionManager {
         }
       }
     }
+    CloseHandle(hIoEv);
     return 0;
   }
 
@@ -1953,10 +2210,10 @@ class WinMediaSessionManager {
 
     for (int i = 0; i < 30; ++i) {
       if (mgr.hDirectPipeUp == INVALID_HANDLE_VALUE) {
-        mgr.hDirectPipeUp = CreateFileW(pipeUpName.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        mgr.hDirectPipeUp = CreateFileW(pipeUpName.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
       }
       if (mgr.hDirectPipeDn == INVALID_HANDLE_VALUE) {
-        mgr.hDirectPipeDn = CreateFileW(pipeDnName.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        mgr.hDirectPipeDn = CreateFileW(pipeDnName.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
       }
       if (mgr.hDirectPipeUp != INVALID_HANDLE_VALUE && mgr.hDirectPipeDn != INVALID_HANDLE_VALUE) break;
       Sleep(100);
@@ -1971,26 +2228,15 @@ class WinMediaSessionManager {
     mgr.runCaptureLoop();
 
     InterlockedExchange(&mgr.stopFlag, 1);
+    if (mgr.hStopEvent) SetEvent(mgr.hStopEvent);
+    mgr.closePipeHandleSafe(mgr.hDirectPipeUp, false);
     mgr.cleanupGhostDesktop();
     if (hReader) {
-      typedef BOOL (WINAPI *PFN_CancelSyncIo)(HANDLE);
-      HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
-      auto fnCancel = hK32
-          ? reinterpret_cast<PFN_CancelSyncIo>(reinterpret_cast<void*>(GetProcAddress(hK32, "CancelSynchronousIo")))
-          : nullptr;
-      for (int attempt = 0; attempt < 15; ++attempt) {
-        if (WaitForSingleObject(hReader, 150) == WAIT_OBJECT_0) break;
-        if (fnCancel) fnCancel(hReader);
-      }
+      WaitForSingleObject(hReader, INFINITE);
+      CloseHandle(hReader);
+      hReader = nullptr;
     }
-    if (hReader && WaitForSingleObject(hReader, 0) != WAIT_OBJECT_0) {
-      mgr.closePipeHandleSafe(mgr.hDirectPipeDn, false);
-      WaitForSingleObject(hReader, 3000);
-    } else {
-      mgr.closePipeHandleSafe(mgr.hDirectPipeDn, false);
-    }
-    if (hReader) CloseHandle(hReader);
-    mgr.closePipeHandleSafe(mgr.hDirectPipeUp, false);
+    mgr.closePipeHandleSafe(mgr.hDirectPipeDn, false);
     return 0;
   }
 

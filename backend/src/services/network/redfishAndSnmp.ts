@@ -37,6 +37,71 @@ function normalizeMac(raw?: string | number | null): string {
   return hex.match(/.{2}/g)!.join(':');
 }
 
+const RELAY_PYTHON_SSRF_GUARD = `
+import ipaddress as _ipaddr, socket as _sock
+def _vitrine_is_blocked_ip(raw_ip):
+  ip_clean = str(raw_ip or "").split("%")[0].strip("[]")
+  addr = _ipaddr.ip_address(ip_clean)
+  if isinstance(addr, _ipaddr.IPv6Address) and addr.ipv4_mapped:
+    addr = addr.ipv4_mapped
+  if addr.is_loopback or addr.is_unspecified or addr.is_link_local:
+    return True
+  if isinstance(addr, _ipaddr.IPv4Address) and (addr in _ipaddr.ip_network("0.0.0.0/8") or addr == _ipaddr.ip_address("100.100.100.200")):
+    return True
+  return False
+def _vitrine_resolve_and_verify_host(host, port):
+  h = str(host or "").strip("[]").rstrip(".")
+  hl = h.lower()
+  if not h or hl in ("localhost", "metadata.google.internal", "metadata") or hl.endswith(".localhost"):
+    raise ValueError(f"Relay SSRF guard blocked hostname '{h}'")
+  infos = _sock.getaddrinfo(h, port, type=_sock.SOCK_STREAM)
+  if not infos:
+    raise ValueError(f"Relay DNS resolution returned no addresses for '{h}'")
+  for item in infos:
+    ip_cand = item[4][0]
+    if _vitrine_is_blocked_ip(ip_cand):
+      raise ValueError(f"Relay SSRF guard blocked resolved IP '{ip_cand}' for '{h}'")
+  return h, infos
+`.trim();
+
+const RELAY_POWERSHELL_SSRF_GUARD = `
+function Test-BlockedRelayIp([System.Net.IPAddress]$ip) {
+  if ($null -eq $ip) { return $true }
+  if ($ip.IsIPv4MappedToIPv6) { $ip = $ip.MapToIPv4() }
+  if ($ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+    $b = $ip.GetAddressBytes()
+    if ($b[0] -eq 127 -or $b[0] -eq 0) { return $true }
+    if ($b[0] -eq 169 -and $b[1] -eq 254) { return $true }
+    if ($b[0] -eq 100 -and $b[1] -eq 100 -and $b[2] -eq 100 -and $b[3] -eq 200) { return $true }
+    return $false
+  }
+  if ($ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+    $b = $ip.GetAddressBytes()
+    $allZero = ($b | Where-Object { $_ -ne 0 }).Count -eq 0
+    if ([System.Net.IPAddress]::IsLoopback($ip) -or $ip.Equals([System.Net.IPAddress]::IPv6Any) -or $allZero) { return $true }
+    if ($ip.IsIPv6LinkLocal -or ($b[0] -eq 0xfe -and ($b[1] -band 0xc0) -eq 0x80)) { return $true }
+    return $false
+  }
+  return $true
+}
+function Assert-SafeRelayTargetHost([string]$targetHost) {
+  $h = ([string]$targetHost).Trim('[', ']').TrimEnd('.')
+  if (-not $h -or $h -ieq 'localhost' -or $h -like '*.localhost' -or $h -ieq 'metadata.google.internal' -or $h -ieq 'metadata') {
+    throw "Relay SSRF guard blocked hostname '$h'"
+  }
+  $parsedIp = $null
+  $resolvedIps = if ([System.Net.IPAddress]::TryParse($h, [ref]$parsedIp)) { @($parsedIp) } else { [System.Net.Dns]::GetHostAddresses($h) }
+  if (-not $resolvedIps -or $resolvedIps.Count -eq 0) {
+    throw "Relay DNS resolution returned no addresses for '$h'"
+  }
+  foreach ($rip in $resolvedIps) {
+    if (Test-BlockedRelayIp $rip) {
+      throw "Relay SSRF guard blocked resolved IP '$($rip.IPAddressToString)' for '$h'"
+    }
+  }
+}
+`.trim();
+
 function extractFirstJsonObjectOrArray(rawText: string): any {
   const txt = String(rawText || '').trim();
   if (!txt) return null;
@@ -367,6 +432,7 @@ export async function walkL2Topology(params: {
     ).toString('base64');
     const posixSh = `python3 - <<'PY'
 import base64, json, re, shutil, subprocess
+${RELAY_PYTHON_SSRF_GUARD}
 spec = json.loads(base64.b64decode("${snmpSpecB64}").decode())
 links = []
 # 1. ARP neighbors from relay host
@@ -382,7 +448,14 @@ sw = str(spec.get("sw") or "").strip()
 comm = str(spec.get("comm") or "public").strip() or "public"
 ver_flag = "-v1" if spec.get("ver") == "-v1" else "-v2c"
 snmpwalk_bin = shutil.which("snmpwalk")
-if sw and not sw.startswith("-") and not comm.startswith("-") and snmpwalk_bin:
+sw_safe = False
+if sw and not sw.startswith("-"):
+  try:
+    _vitrine_resolve_and_verify_host(sw, 161)
+    sw_safe = True
+  except Exception:
+    sw_safe = False
+if sw_safe and not comm.startswith("-") and snmpwalk_bin:
   def walk(oid):
     try:
       out = subprocess.check_output([snmpwalk_bin, ver_flag, "-c", comm, "-On", "-t", "2", "-r", "1", "--", sw, oid], stderr=subprocess.DEVNULL, text=True)
@@ -713,19 +786,29 @@ async function redfishRequest(params: {
       'utf8'
     ).toString('base64');
     const posixSh = `python3 - <<'PY'
-import base64, json, os, ssl, urllib.request, urllib.error
+import base64, json, os, socket, ssl, urllib.parse, urllib.request, urllib.error
+${RELAY_PYTHON_SSRF_GUARD}
 spec = json.loads(base64.b64decode("${reqSpecB64}").decode())
 class NoRedirect(urllib.request.HTTPRedirectHandler):
   def redirect_request(self, req, fp, code, msg, headers, newurl):
     raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
-ctx = ssl._create_unverified_context() if spec.get("allowInsecure") else ssl.create_default_context()
-opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), NoRedirect())
-headers = {"Accept": "application/json", "Content-Type": "application/json"}
-auth_hdr = os.environ.get("VITRINE_PARAM_RF_AUTH", "")
-if auth_hdr: headers["Authorization"] = auth_hdr
-data = spec["body"].encode("utf-8") if spec.get("body") else None
-req = urllib.request.Request(spec["url"], data=data, headers=headers, method=spec["method"])
 try:
+  parsed_url = urllib.parse.urlparse(spec["url"])
+  target_port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+  target_host, resolved_infos = _vitrine_resolve_and_verify_host(parsed_url.hostname or "", target_port)
+  orig_getaddrinfo = socket.getaddrinfo
+  def pinned_getaddrinfo(host, port, *args, **kwargs):
+    if str(host or "").strip("[]").rstrip(".").lower() == target_host.lower() and int(port or target_port) == int(target_port):
+      return resolved_infos
+    return orig_getaddrinfo(host, port, *args, **kwargs)
+  socket.getaddrinfo = pinned_getaddrinfo
+  ctx = ssl._create_unverified_context() if spec.get("allowInsecure") else ssl.create_default_context()
+  opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), NoRedirect())
+  headers = {"Accept": "application/json", "Content-Type": "application/json"}
+  auth_hdr = os.environ.get("VITRINE_PARAM_RF_AUTH", "")
+  if auth_hdr: headers["Authorization"] = auth_hdr
+  data = spec["body"].encode("utf-8") if spec.get("body") else None
+  req = urllib.request.Request(spec["url"], data=data, headers=headers, method=spec["method"])
   with opener.open(req, timeout=8) as r:
     print(json.dumps({"status": r.status, "text": r.read().decode("utf-8", "replace")}))
 except urllib.error.HTTPError as e:
@@ -736,9 +819,12 @@ PY`;
     const windowsPs = `
 $spec = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${reqSpecB64}')) | ConvertFrom-Json
 if ($spec.allowInsecure) { [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true } }
+${RELAY_POWERSHELL_SSRF_GUARD}
 $h = @{ 'Accept' = 'application/json'; 'Content-Type' = 'application/json' }
 if ($env:VITRINE_PARAM_RF_AUTH) { $h['Authorization'] = $env:VITRINE_PARAM_RF_AUTH }
 try {
+  $targetUri = [Uri]$spec.url
+  Assert-SafeRelayTargetHost $targetUri.DnsSafeHost
   $params = @{ Uri = $spec.url; Method = $spec.method; Headers = $h; TimeoutSec = 8; UseBasicParsing = $true; MaximumRedirection = 0 }
   if ($spec.body) { $params['Body'] = $spec.body }
   $resp = Invoke-WebRequest @params

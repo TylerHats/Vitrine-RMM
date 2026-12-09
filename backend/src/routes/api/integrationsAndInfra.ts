@@ -986,14 +986,20 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
         : allowedTenants.length === 0
           ? []
           : (() => {
-              const allowedSubnets = new Set(
+              const allowedSiteSubnets = new Set(
                 (
                   db
                     .prepare(`SELECT subnet FROM sites WHERE tenant_id IN (${allowedTenants.map(() => '?').join(',')})`)
                     .all(...allowedTenants) as Array<{ subnet?: string }>
-                ).map((s) => s.subnet)
+                )
+                  .map((s) => s.subnet)
+                  .filter(Boolean)
               );
-              return subnetRowsRaw.filter((s) => allowedSubnets.has(s.subnet));
+              return subnetRowsRaw.filter((s) =>
+                s.tenant_id
+                  ? allowedTenants.includes(s.tenant_id)
+                  : Boolean(s.subnet && allowedSiteSubnets.has(s.subnet))
+              );
             })();
     const firstSwitch = portRows[0];
 
@@ -1048,32 +1054,43 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
       subnet?: string;
       probeHost?: string;
       snmpCommunity?: string;
+      tenantId?: string;
       tenant_id?: string;
       site_id?: string;
       relay_device_id?: string;
+      relayDeviceId?: string;
     };
     const allowedTenants = getAllowedTenantIds(user);
-    const fallbackTenant =
-      allowedTenants && allowedTenants.length > 0
-        ? allowedTenants[0]
-        : (db.prepare('SELECT id FROM tenants ORDER BY created_at ASC LIMIT 1').get() as { id?: string } | undefined)?.id ||
-          'default';
-    const targetTenantId = body.tenant_id || fallbackTenant;
+    const requestedTenantId = String(body.tenantId || body.tenant_id || '').trim() || null;
+    const effectiveRelayId = String(body.relay_device_id || body.relayDeviceId || '').trim() || null;
+    let relayTenantId: string | null = null;
+    if (effectiveRelayId) {
+      const relayRow = db
+        .prepare('SELECT tenant_id FROM devices WHERE id = ?')
+        .get(effectiveRelayId) as { tenant_id?: string | null } | undefined;
+      relayTenantId = relayRow?.tenant_id || null;
+    }
+    const targetTenantId: string | null =
+      requestedTenantId || relayTenantId || (allowedTenants && allowedTenants.length > 0 ? allowedTenants[0] : null);
     if (!canUserAccessTenant(user, targetTenantId)) {
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
     }
-    const relayAuth = validateRelayDeviceTenantAccess(body.relay_device_id, targetTenantId, user);
+    const relayAuth = validateRelayDeviceTenantAccess(effectiveRelayId, targetTenantId, user);
     if (!relayAuth.ok) {
       return reply.status(relayAuth.status).send({ error: relayAuth.error });
     }
+    const scanTenantId =
+      targetTenantId ||
+      (db.prepare('SELECT id FROM tenants ORDER BY created_at ASC LIMIT 1').get() as { id?: string } | undefined)?.id ||
+      'default';
     let discoveredHosts: any[] = [];
     let scanMeta: { mode?: string; relayHostname?: string | null; failoverUsed?: boolean } = {};
     if (body.subnet) {
       try {
         const scanRes = await scanSubnetViaRelayOrDirect({
-          tenantId: targetTenantId,
+          tenantId: scanTenantId,
           siteId: body.site_id || null,
-          relayDeviceId: body.relay_device_id || null,
+          relayDeviceId: effectiveRelayId,
           cidr: body.subnet,
           community: body.snmpCommunity || 'public',
           autoRegister: true
@@ -1084,23 +1101,26 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
           relayHostname: scanRes.relayHostname,
           failoverUsed: scanRes.failoverUsed
         };
+        const cleanSubnet = body.subnet.trim();
         const existingSubnet = db
-          .prepare('SELECT id FROM topology_subnets WHERE subnet = ? LIMIT 1')
-          .get(body.subnet.trim()) as { id: string } | undefined;
+          .prepare("SELECT id FROM topology_subnets WHERE subnet = ? AND COALESCE(tenant_id, '') = COALESCE(?, '') LIMIT 1")
+          .get(cleanSubnet, targetTenantId) as { id: string } | undefined;
         const unmanagedCount = discoveredHosts.filter((h: any) => !h.managed && !h.matchedDeviceId).length;
         const probeHostLabel = scanMeta.relayHostname || body.probeHost || 'Direct Server';
         if (existingSubnet) {
           db.prepare(
-            'UPDATE topology_subnets SET probe_host = ?, total_discovered = ?, unmanaged = ?, last_scanned = CURRENT_TIMESTAMP WHERE id = ?'
-          ).run(probeHostLabel, discoveredHosts.length, unmanagedCount, existingSubnet.id);
+            'UPDATE topology_subnets SET tenant_id = COALESCE(tenant_id, ?), probe_host = ?, total_discovered = ?, unmanaged = ?, last_scanned = CURRENT_TIMESTAMP WHERE id = ?'
+          ).run(targetTenantId, probeHostLabel, discoveredHosts.length, unmanagedCount, existingSubnet.id);
         } else {
           db.prepare(
-            'INSERT INTO topology_subnets (id, subnet, probe_host, total_discovered, unmanaged, last_scanned) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)'
-          ).run(`ts-${crypto.randomUUID().slice(0, 8)}`, body.subnet.trim(), probeHostLabel, discoveredHosts.length, unmanagedCount);
+            'INSERT INTO topology_subnets (id, tenant_id, subnet, probe_host, total_discovered, unmanaged, last_scanned) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)'
+          ).run(`ts-${crypto.randomUUID().slice(0, 8)}`, targetTenantId, cleanSubnet, probeHostLabel, discoveredHosts.length, unmanagedCount);
         }
       } catch (err: any) {
         return reply.status(400).send({ error: err?.message || 'Invalid subnet CIDR' });
       }
+    } else if (targetTenantId) {
+      db.prepare('UPDATE topology_subnets SET last_scanned = CURRENT_TIMESTAMP WHERE tenant_id = ?').run(targetTenantId);
     } else if (allowedTenants === null) {
       db.prepare('UPDATE topology_subnets SET last_scanned = CURRENT_TIMESTAMP').run();
     }
@@ -1131,14 +1151,18 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
       speed?: string;
       status?: string;
       lldpNeighbor?: string;
+      tenantId?: string;
+      tenant_id?: string;
     };
     if (!body.port) return reply.status(400).send({ error: 'Port identifier is required.' });
+    const targetTenantId = String(body.tenantId || body.tenant_id || '').trim() || null;
     const id = `tp-${crypto.randomUUID().slice(0, 6)}`;
     db.prepare(`
-      INSERT INTO topology_ports (id, switch_name, switch_ip, port, vlan, status, speed, lldp_neighbor)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO topology_ports (id, tenant_id, switch_name, switch_ip, port, vlan, status, speed, lldp_neighbor)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
+      targetTenantId,
       body.switchName || 'Managed Core Switch',
       body.switchIp || '10.0.0.1',
       body.port,

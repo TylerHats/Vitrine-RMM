@@ -3,8 +3,11 @@ import path from 'path';
 import util from 'util';
 import zlib from 'zlib';
 import crypto from 'crypto';
+import { PassThrough, Readable, Transform, Writable } from 'stream';
+import { pipeline } from 'stream/promises';
 import {
   db,
+  getRawDatabaseHandle,
   DATA_DIR_PATH,
   TMP_DIR_PATH,
   BRANDING_DIR_PATH,
@@ -14,7 +17,8 @@ import {
   APP_INSTALLED_COMMIT,
   closeDatabase,
   reopenDatabase,
-  runDatabaseMigrations
+  runDatabaseMigrations,
+  syncDeviceFtsIndex
 } from '../../db/index.js';
 import {
   encryptVaultSecret,
@@ -24,6 +28,10 @@ import {
   decryptBufferAesGcm,
   decryptBufferAesGcmAsync,
   isEncryptedArchiveBuffer,
+  isStreamingEncryptedArchiveBuffer,
+  createStreamingEncryptStream,
+  createStreamingDecryptStream,
+  decryptBufferVrmmenc2,
   reloadVaultMasterKey,
   safeOutboundFetch
 } from '../vault/index.js';
@@ -241,17 +249,22 @@ function isAllowedMeshConfigPath(candidatePath?: string | null): boolean {
 }
 
 export interface BackupManifest {
+  format?: string;
+  formatVersion?: number;
   backupId: string;
   filename: string;
   createdAt: string;
   triggerType: 'manual' | 'scheduled' | 'pre-update' | 'pre-restore' | 'uploaded';
   appVersion: string;
   gitCommit: string;
+  schemaVersion?: number;
   dbSchemaVersion: number;
   includesBranding: boolean;
   includesMeshConfig: boolean;
   encrypted: boolean;
   notes?: string;
+  deviceCount?: number;
+  tables?: Record<string, number>;
   tableCounts: {
     tenants: number;
     devices: number;
@@ -260,6 +273,699 @@ export interface BackupManifest {
     meshServers: number;
   };
   sha256Hash: string;
+}
+
+// ============================================================================
+// Dependency-Free Streaming USTAR/PAX Tar Writer & Hardened Extractor
+// ============================================================================
+const TAR_BLOCK_SIZE = 512;
+const MAX_TAR_ENTRIES = 10_000;
+const MAX_TAR_METADATA_ENTRY_BYTES = 16 * 1024 * 1024;
+const MAX_TAR_PAX_BYTES = 64 * 1024;
+const TAR_ZERO_TRAILER = Buffer.alloc(TAR_BLOCK_SIZE * 2);
+
+function isGzipMagicBuffer(buf: Buffer): boolean {
+  return Buffer.isBuffer(buf) && buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+}
+
+function validateSafeTarEntryPath(rawName: string): string {
+  if (typeof rawName !== 'string' || !rawName) {
+    throw new Error('Tar archive contains an empty entry path.');
+  }
+  if (/[\x00-\x1f\x7f\\]/.test(rawName)) {
+    throw new Error(`Tar entry path contains unsafe control or backslash characters: ${rawName}`);
+  }
+  if (rawName.startsWith('/') || /^[a-zA-Z]:/.test(rawName)) {
+    throw new Error(`Tar entry path must be relative: ${rawName}`);
+  }
+  let clean = rawName.replace(/\/+$/, '');
+  if (clean.startsWith('./')) {
+    clean = clean.slice(2);
+  }
+  if (!clean || clean === '.' || clean === '..') {
+    throw new Error(`Tar entry path is invalid: ${rawName}`);
+  }
+  const parts = clean.split('/');
+  for (const seg of parts) {
+    if (!seg || seg === '.' || seg === '..') {
+      throw new Error(`Tar entry path traversal rejected: ${rawName}`);
+    }
+  }
+  return parts.join('/');
+}
+
+function computeUstarHeaderChecksum(block: Buffer): number {
+  let sum = 0;
+  for (let i = 0; i < TAR_BLOCK_SIZE; i++) {
+    sum += i >= 148 && i < 156 ? 0x20 : block[i];
+  }
+  return sum;
+}
+
+function writeOctalField(block: Buffer, offset: number, length: number, value: number): void {
+  const digits = length - 1;
+  const octal = Math.max(0, Math.floor(value)).toString(8).padStart(digits, '0');
+  if (octal.length > digits) {
+    throw new Error(`Tar numeric field overflow (${value}) for ${length}-byte octal slot.`);
+  }
+  block.write(octal, offset, digits, 'ascii');
+  block[offset + digits] = 0;
+}
+
+function formatPaxRecord(key: string, value: string): Buffer {
+  const body = ` ${key}=${value}\n`;
+  const bodyBytes = Buffer.byteLength(body, 'utf8');
+  let totalLen = bodyBytes + 1;
+  while (true) {
+    const nextLen = String(totalLen).length + bodyBytes;
+    if (nextLen === totalLen) break;
+    totalLen = nextLen;
+  }
+  return Buffer.from(`${totalLen}${body}`, 'utf8');
+}
+
+function buildSingleUstarBlock(params: {
+  name: string;
+  prefix?: string;
+  size: number;
+  mode: number;
+  typeflag: '0' | '5' | 'x';
+  mtimeSec: number;
+}): Buffer {
+  const block = Buffer.alloc(TAR_BLOCK_SIZE, 0);
+  const nameBuf = Buffer.from(params.name, 'utf8');
+  if (nameBuf.length > 100) {
+    throw new Error(`USTAR name exceeds 100 bytes: ${params.name}`);
+  }
+  nameBuf.copy(block, 0);
+
+  if (params.prefix) {
+    const prefixBuf = Buffer.from(params.prefix, 'utf8');
+    if (prefixBuf.length > 155) {
+      throw new Error(`USTAR prefix exceeds 155 bytes: ${params.prefix}`);
+    }
+    prefixBuf.copy(block, 345);
+  }
+
+  writeOctalField(block, 100, 8, params.mode);
+  writeOctalField(block, 108, 8, 0);
+  writeOctalField(block, 116, 8, 0);
+  writeOctalField(block, 124, 12, params.size);
+  writeOctalField(block, 136, 12, params.mtimeSec);
+  block.fill(0x20, 148, 156);
+  block[156] = params.typeflag.charCodeAt(0);
+  block.write('ustar\0', 257, 6, 'ascii');
+  block.write('00', 263, 2, 'ascii');
+  writeOctalField(block, 329, 8, 0);
+  writeOctalField(block, 337, 8, 0);
+
+  const checksum = computeUstarHeaderChecksum(block);
+  const chkStr = checksum.toString(8).padStart(6, '0');
+  block.write(chkStr, 148, 6, 'ascii');
+  block[154] = 0;
+  block[155] = 0x20;
+  return block;
+}
+
+function splitUstarPath(entryPath: string): { prefix: string; name: string } | null {
+  const fullBytes = Buffer.byteLength(entryPath, 'utf8');
+  if (fullBytes <= 100) {
+    return { prefix: '', name: entryPath };
+  }
+  if (fullBytes > 256) return null;
+  let idx = entryPath.indexOf('/');
+  while (idx !== -1) {
+    const prefix = entryPath.slice(0, idx);
+    const name = entryPath.slice(idx + 1);
+    if (prefix && name && Buffer.byteLength(prefix, 'utf8') <= 155 && Buffer.byteLength(name, 'utf8') <= 100) {
+      return { prefix, name };
+    }
+    idx = entryPath.indexOf('/', idx + 1);
+  }
+  return null;
+}
+
+function encodeUstarEntryBlocks(entryPath: string, size: number, mode: number, mtimeSec: number): Buffer[] {
+  const safePath = validateSafeTarEntryPath(entryPath);
+  const blocks: Buffer[] = [];
+  const split = splitUstarPath(safePath);
+  const needsPaxForSize = size > 0o77777777777;
+  const needsPaxForPath = !split;
+
+  if (needsPaxForPath || needsPaxForSize) {
+    const paxParts: Buffer[] = [];
+    if (needsPaxForPath) paxParts.push(formatPaxRecord('path', safePath));
+    if (needsPaxForSize) paxParts.push(formatPaxRecord('size', String(size)));
+    const paxData = Buffer.concat(paxParts);
+    const paxPlaceholder = `PaxHeader/${path.posix.basename(safePath).slice(0, 60)}`;
+    blocks.push(
+      buildSingleUstarBlock({
+        name: paxPlaceholder,
+        size: paxData.length,
+        mode: 0o644,
+        typeflag: 'x',
+        mtimeSec
+      })
+    );
+    blocks.push(paxData);
+    const paxPad = (TAR_BLOCK_SIZE - (paxData.length % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+    if (paxPad > 0) blocks.push(Buffer.alloc(paxPad, 0));
+  }
+
+  const headerName = split ? split.name : safePath.slice(-100);
+  const headerPrefix = split ? split.prefix : '';
+  blocks.push(
+    buildSingleUstarBlock({
+      name: headerName,
+      prefix: headerPrefix,
+      size: needsPaxForSize ? 0 : size,
+      mode,
+      typeflag: '0',
+      mtimeSec
+    })
+  );
+  return blocks;
+}
+
+function parseTarNumber(buf: Buffer): number {
+  if (buf.length > 0 && (buf[0] & 0x80) !== 0) {
+    let val = buf[0] & 0x7f;
+    for (let i = 1; i < buf.length; i++) {
+      val = val * 256 + buf[i];
+    }
+    return val;
+  }
+  const raw = buf.toString('ascii').replace(/\0.*$/, '').trim();
+  if (!raw) return 0;
+  if (!/^[0-7]+$/.test(raw)) {
+    throw new Error(`Invalid octal field in tar header: '${raw}'`);
+  }
+  return parseInt(raw, 8);
+}
+
+function parsePaxRecords(paxBuf: Buffer): { path?: string; size?: number } {
+  const txt = paxBuf.toString('utf8');
+  let offset = 0;
+  const result: { path?: string; size?: number } = {};
+  while (offset < paxBuf.length) {
+    const lineEnd = paxBuf.indexOf(0x0a, offset);
+    if (lineEnd === -1) {
+      throw new Error('Malformed PAX extended header record.');
+    }
+    const lineBuf = paxBuf.subarray(offset, lineEnd + 1);
+    const spaceIdx = lineBuf.indexOf(0x20);
+    if (spaceIdx <= 0) {
+      throw new Error('Malformed PAX extended header length prefix.');
+    }
+    const declaredLen = parseInt(lineBuf.subarray(0, spaceIdx).toString('ascii'), 10);
+    if (!Number.isFinite(declaredLen) || declaredLen !== lineBuf.length) {
+      // Allow multi-byte length check against paxBuf directly
+      if (!Number.isFinite(declaredLen) || declaredLen <= spaceIdx + 2 || offset + declaredLen > paxBuf.length) {
+        throw new Error(`Invalid PAX record length in tar header (${txt.slice(0, 64)}).`);
+      }
+      const recordStr = paxBuf.subarray(offset + spaceIdx + 1, offset + declaredLen - 1).toString('utf8');
+      const eqIdx = recordStr.indexOf('=');
+      if (eqIdx > 0) {
+        const k = recordStr.slice(0, eqIdx);
+        const v = recordStr.slice(eqIdx + 1);
+        if (k === 'linkpath') {
+          throw new Error('Tar archive PAX linkpath override is prohibited.');
+        }
+        if (k === 'path') result.path = validateSafeTarEntryPath(v);
+        if (k === 'size') {
+          const parsedSize = Number(v);
+          if (!Number.isSafeInteger(parsedSize) || parsedSize < 0) {
+            throw new Error(`Invalid PAX entry size: ${v}`);
+          }
+          result.size = parsedSize;
+        }
+      }
+      offset += declaredLen;
+      continue;
+    }
+    const recordStr = lineBuf.subarray(spaceIdx + 1, lineBuf.length - 1).toString('utf8');
+    const eqIdx = recordStr.indexOf('=');
+    if (eqIdx > 0) {
+      const k = recordStr.slice(0, eqIdx);
+      const v = recordStr.slice(eqIdx + 1);
+      if (k === 'linkpath') {
+        throw new Error('Tar archive PAX linkpath override is prohibited.');
+      }
+      if (k === 'path') result.path = validateSafeTarEntryPath(v);
+      if (k === 'size') {
+        const parsedSize = Number(v);
+        if (!Number.isSafeInteger(parsedSize) || parsedSize < 0) {
+          throw new Error(`Invalid PAX entry size: ${v}`);
+        }
+        result.size = parsedSize;
+      }
+    }
+    offset += lineBuf.length;
+  }
+  return result;
+}
+
+interface ParsedUstarHeader {
+  isZero: boolean;
+  typeflag: string;
+  entryPath: string;
+  size: number;
+}
+
+function parseUstarHeader(block: Buffer, paxOverride: { path?: string; size?: number } | null): ParsedUstarHeader {
+  let allZero = true;
+  for (let i = 0; i < TAR_BLOCK_SIZE; i++) {
+    if (block[i] !== 0) {
+      allZero = false;
+      break;
+    }
+  }
+  if (allZero) {
+    return { isZero: true, typeflag: '', entryPath: '', size: 0 };
+  }
+
+  const expectedChk = parseTarNumber(block.subarray(148, 156));
+  const actualChk = computeUstarHeaderChecksum(block);
+  if (expectedChk !== actualChk) {
+    throw new Error('Invalid USTAR tar header checksum.');
+  }
+
+  const rawType = block[156] === 0 ? '0' : String.fromCharCode(block[156]);
+  if (rawType === '1' || rawType === '2') {
+    throw new Error(`Tar entry type '${rawType}' (symlink/hardlink) is prohibited.`);
+  }
+  if (rawType !== '0' && rawType !== '5' && rawType !== 'x' && rawType !== 'g') {
+    throw new Error(`Unsupported tar entry type '${rawType}'.`);
+  }
+
+  const size = paxOverride?.size !== undefined ? paxOverride.size : parseTarNumber(block.subarray(124, 136));
+  if (!Number.isSafeInteger(size) || size < 0) {
+    throw new Error('Invalid tar entry size.');
+  }
+
+  if (rawType === 'x' || rawType === 'g') {
+    if (size > MAX_TAR_PAX_BYTES) {
+      throw new Error('PAX extended header exceeds allowed size.');
+    }
+    return { isZero: false, typeflag: rawType, entryPath: '', size };
+  }
+
+  const nameRaw = block.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+  const prefixRaw = block.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+  const combinedRaw = prefixRaw ? `${prefixRaw}/${nameRaw}` : nameRaw;
+  const entryPath = paxOverride?.path ? validateSafeTarEntryPath(paxOverride.path) : validateSafeTarEntryPath(combinedRaw);
+
+  return { isZero: false, typeflag: rawType, entryPath, size };
+}
+
+async function writeStreamWithBackpressure(writable: NodeJS.WritableStream, chunk: Buffer): Promise<void> {
+  if (chunk.length === 0) return;
+  if (!writable.write(chunk)) {
+    await new Promise<void>((resolve, reject) => {
+      const onDrain = () => {
+        cleanup();
+        resolve();
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onClose = () => {
+        cleanup();
+        reject(new Error('Target tar stream closed prematurely.'));
+      };
+      const cleanup = () => {
+        writable.off('drain', onDrain);
+        writable.off('error', onError);
+        writable.off('close', onClose);
+      };
+      writable.once('drain', onDrain);
+      writable.once('error', onError);
+      writable.once('close', onClose);
+    });
+  }
+}
+
+interface TarStreamEntryInput {
+  entryPath: string;
+  mode?: number;
+  buffer?: Buffer;
+  filePath?: string;
+  size?: number;
+}
+
+async function writeTarArchiveToStream(targetStream: PassThrough, entries: TarStreamEntryInput[]): Promise<void> {
+  const mtimeSec = Math.floor(Date.now() / 1000);
+  try {
+    for (const entry of entries) {
+      const mode = entry.mode ?? 0o600;
+      if (entry.buffer !== undefined) {
+        const headerBlocks = encodeUstarEntryBlocks(entry.entryPath, entry.buffer.length, mode, mtimeSec);
+        for (const hb of headerBlocks) {
+          await writeStreamWithBackpressure(targetStream, hb);
+        }
+        await writeStreamWithBackpressure(targetStream, entry.buffer);
+        const pad = (TAR_BLOCK_SIZE - (entry.buffer.length % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+        if (pad > 0) {
+          await writeStreamWithBackpressure(targetStream, Buffer.alloc(pad, 0));
+        }
+      } else if (entry.filePath) {
+        const st = await fs.promises.stat(entry.filePath);
+        const expectedSize = entry.size ?? st.size;
+        const headerBlocks = encodeUstarEntryBlocks(entry.entryPath, expectedSize, mode, mtimeSec);
+        for (const hb of headerBlocks) {
+          await writeStreamWithBackpressure(targetStream, hb);
+        }
+        let written = 0;
+        const rs = fs.createReadStream(entry.filePath, { highWaterMark: 65536 });
+        for await (const chunk of rs) {
+          const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          written += bufChunk.length;
+          if (written > expectedSize) {
+            throw new Error(`Tar entry '${entry.entryPath}' grew while streaming.`);
+          }
+          await writeStreamWithBackpressure(targetStream, bufChunk);
+        }
+        if (written !== expectedSize) {
+          throw new Error(`Tar entry '${entry.entryPath}' size mismatch (${written} !== ${expectedSize}).`);
+        }
+        const pad = (TAR_BLOCK_SIZE - (expectedSize % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+        if (pad > 0) {
+          await writeStreamWithBackpressure(targetStream, Buffer.alloc(pad, 0));
+        }
+      }
+    }
+    await writeStreamWithBackpressure(targetStream, TAR_ZERO_TRAILER);
+    targetStream.end();
+  } catch (err) {
+    targetStream.destroy(err instanceof Error ? err : new Error(String(err)));
+    throw err;
+  }
+}
+
+function assertNoSymlinkInRelativeChain(realRoot: string, relPath: string): string {
+  const parts = relPath.split('/');
+  let cur = realRoot;
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i]);
+    if (fs.existsSync(cur)) {
+      if (fs.lstatSync(cur).isSymbolicLink()) {
+        throw new Error(`Refusing symlinked restore path: ${relPath}`);
+      }
+    }
+  }
+  const resolved = path.resolve(realRoot, relPath);
+  if (!resolved.startsWith(realRoot + path.sep)) {
+    throw new Error(`Resolved tar path escapes restore sandbox: ${relPath}`);
+  }
+  return resolved;
+}
+
+function createTarDirectoryExtractStream(
+  destDir: string,
+  options?: { inspectOnly?: boolean; collectManifest?: boolean }
+): {
+  stream: Writable;
+  getResult: () => { entries: string[]; manifestJsonText: string | null };
+} {
+  const inspectOnly = Boolean(options?.inspectOnly);
+  const collectManifest = options?.collectManifest !== false;
+  const realDestDir = inspectOnly ? '' : fs.realpathSync(destDir);
+  const entries: string[] = [];
+  let manifestChunks: Buffer[] = [];
+  let manifestSize = 0;
+  let manifestJsonText: string | null = null;
+  let capturingManifest = false;
+
+  let mode: 'header' | 'pax' | 'file' | 'padding' | 'eof' = 'header';
+  let headerBuf: Buffer = Buffer.alloc(0);
+  let paxOverride: { path?: string; size?: number } | null = null;
+  let paxChunks: Buffer[] = [];
+  let paxRemaining = 0;
+  let paxType: 'x' | 'g' = 'x';
+  let fileRemaining = 0;
+  let paddingRemaining = 0;
+  let currentFileHandle: fs.promises.FileHandle | null = null;
+  let entryCount = 0;
+
+  const closeCurrentHandle = async () => {
+    if (currentFileHandle) {
+      const fh = currentFileHandle;
+      currentFileHandle = null;
+      await fh.close();
+    }
+  };
+
+  const processChunk = async (chunkBuf: Buffer) => {
+    let pos = 0;
+    while (pos < chunkBuf.length) {
+      if (mode === 'eof') {
+        pos = chunkBuf.length;
+        break;
+      }
+
+      if (mode === 'header') {
+        const needed = TAR_BLOCK_SIZE - headerBuf.length;
+        const take = Math.min(needed, chunkBuf.length - pos);
+        const slice = chunkBuf.subarray(pos, pos + take);
+        headerBuf = headerBuf.length === 0 ? slice : Buffer.concat([headerBuf, slice]);
+        pos += take;
+        if (headerBuf.length < TAR_BLOCK_SIZE) {
+          continue;
+        }
+        const block = headerBuf;
+        headerBuf = Buffer.alloc(0);
+
+        const parsed = parseUstarHeader(block, paxOverride);
+        paxOverride = null;
+
+        if (parsed.isZero) {
+          mode = 'eof';
+          continue;
+        }
+
+        entryCount++;
+        if (entryCount > MAX_TAR_ENTRIES) {
+          throw new Error(`Tar archive exceeds maximum entry limit (${MAX_TAR_ENTRIES}).`);
+        }
+
+        if (parsed.typeflag === 'x' || parsed.typeflag === 'g') {
+          paxType = parsed.typeflag as 'x' | 'g';
+          paxChunks = [];
+          paxRemaining = parsed.size;
+          paddingRemaining = (TAR_BLOCK_SIZE - (parsed.size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+          mode = paxRemaining > 0 ? 'pax' : paddingRemaining > 0 ? 'padding' : 'header';
+          continue;
+        }
+
+        if (parsed.typeflag === '5') {
+          if (!inspectOnly) {
+            const targetDir = assertNoSymlinkInRelativeChain(realDestDir, parsed.entryPath);
+            await fs.promises.mkdir(targetDir, { recursive: true, mode: 0o700 });
+          }
+          entries.push(parsed.entryPath);
+          mode = 'header';
+          continue;
+        }
+
+        // Regular file
+        entries.push(parsed.entryPath);
+        capturingManifest = collectManifest && parsed.entryPath === 'manifest.json';
+        if (capturingManifest && parsed.size > MAX_TAR_METADATA_ENTRY_BYTES) {
+          throw new Error('Tar manifest.json exceeds allowed metadata size.');
+        }
+
+        if (!inspectOnly) {
+          const targetPath = assertNoSymlinkInRelativeChain(realDestDir, parsed.entryPath);
+          await fs.promises.mkdir(path.dirname(targetPath), { recursive: true, mode: 0o700 });
+          currentFileHandle = await fs.promises.open(targetPath, 'w', 0o600);
+        }
+
+        fileRemaining = parsed.size;
+        paddingRemaining = (TAR_BLOCK_SIZE - (parsed.size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+        if (fileRemaining === 0) {
+          if (capturingManifest) {
+            manifestJsonText = Buffer.concat(manifestChunks).toString('utf8');
+            manifestChunks = [];
+            capturingManifest = false;
+          }
+          await closeCurrentHandle();
+          mode = paddingRemaining > 0 ? 'padding' : 'header';
+        } else {
+          mode = 'file';
+        }
+        continue;
+      }
+
+      if (mode === 'pax') {
+        const take = Math.min(paxRemaining, chunkBuf.length - pos);
+        paxChunks.push(Buffer.from(chunkBuf.subarray(pos, pos + take)));
+        pos += take;
+        paxRemaining -= take;
+        if (paxRemaining === 0) {
+          const paxBuf = Buffer.concat(paxChunks);
+          paxChunks = [];
+          const parsedPax = parsePaxRecords(paxBuf);
+          if (paxType === 'x') {
+            paxOverride = parsedPax;
+          }
+          mode = paddingRemaining > 0 ? 'padding' : 'header';
+        }
+        continue;
+      }
+
+      if (mode === 'file') {
+        const take = Math.min(fileRemaining, chunkBuf.length - pos);
+        const slice = chunkBuf.subarray(pos, pos + take);
+        pos += take;
+        fileRemaining -= take;
+        if (capturingManifest) {
+          manifestSize += slice.length;
+          if (manifestSize > MAX_TAR_METADATA_ENTRY_BYTES) {
+            throw new Error('Tar manifest.json exceeds allowed metadata size.');
+          }
+          manifestChunks.push(Buffer.from(slice));
+        }
+        if (currentFileHandle && slice.length > 0) {
+          await currentFileHandle.write(slice);
+        }
+        if (fileRemaining === 0) {
+          if (capturingManifest) {
+            manifestJsonText = Buffer.concat(manifestChunks).toString('utf8');
+            manifestChunks = [];
+            capturingManifest = false;
+          }
+          await closeCurrentHandle();
+          mode = paddingRemaining > 0 ? 'padding' : 'header';
+        }
+        continue;
+      }
+
+      if (mode === 'padding') {
+        const take = Math.min(paddingRemaining, chunkBuf.length - pos);
+        pos += take;
+        paddingRemaining -= take;
+        if (paddingRemaining === 0) {
+          mode = 'header';
+        }
+      }
+    }
+    if (headerBuf.length > 0 && headerBuf.length < TAR_BLOCK_SIZE) {
+      headerBuf = Buffer.from(headerBuf);
+    }
+  };
+
+  const stream = new Writable({
+    async write(chunk, _encoding, callback) {
+      try {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        await processChunk(buf);
+        callback();
+      } catch (err: any) {
+        try {
+          await closeCurrentHandle();
+        } catch {}
+        callback(err instanceof Error ? err : new Error(String(err)));
+      }
+    },
+    async final(callback) {
+      try {
+        await closeCurrentHandle();
+        if (mode === 'file' || mode === 'pax' || mode === 'padding' || (mode === 'header' && headerBuf.length > 0)) {
+          throw new Error('Truncated V3 tar backup archive.');
+        }
+        callback();
+      } catch (err: any) {
+        callback(err instanceof Error ? err : new Error(String(err)));
+      }
+    },
+    destroy(err, callback) {
+      void closeCurrentHandle()
+        .catch(() => {})
+        .finally(() => callback(err));
+    }
+  });
+
+  return {
+    stream,
+    getResult: () => ({ entries, manifestJsonText })
+  };
+}
+
+function extractTarBufferSync(
+  tarBuf: Buffer,
+  destDir: string | null,
+  options?: { inspectOnly?: boolean; collectManifest?: boolean }
+): { entries: string[]; manifestJsonText: string | null } {
+  const inspectOnly = Boolean(options?.inspectOnly) || !destDir;
+  const collectManifest = options?.collectManifest !== false;
+  const realDestDir = inspectOnly ? '' : fs.realpathSync(destDir!);
+  const entries: string[] = [];
+  let manifestJsonText: string | null = null;
+  let offset = 0;
+  let paxOverride: { path?: string; size?: number } | null = null;
+  let entryCount = 0;
+
+  while (offset < tarBuf.length) {
+    if (tarBuf.length - offset < TAR_BLOCK_SIZE) {
+      throw new Error('Truncated V3 tar archive header.');
+    }
+    const block = tarBuf.subarray(offset, offset + TAR_BLOCK_SIZE);
+    offset += TAR_BLOCK_SIZE;
+
+    const parsed = parseUstarHeader(block, paxOverride);
+    paxOverride = null;
+
+    if (parsed.isZero) {
+      break;
+    }
+
+    entryCount++;
+    if (entryCount > MAX_TAR_ENTRIES) {
+      throw new Error(`Tar archive exceeds maximum entry limit (${MAX_TAR_ENTRIES}).`);
+    }
+
+    const pad = (TAR_BLOCK_SIZE - (parsed.size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+    if (tarBuf.length - offset < parsed.size + pad) {
+      throw new Error(`Truncated V3 tar entry payload (${parsed.entryPath || parsed.typeflag}).`);
+    }
+
+    if (parsed.typeflag === 'x' || parsed.typeflag === 'g') {
+      const paxSlice = tarBuf.subarray(offset, offset + parsed.size);
+      const parsedPax = parsePaxRecords(paxSlice);
+      if (parsed.typeflag === 'x') paxOverride = parsedPax;
+      offset += parsed.size + pad;
+      continue;
+    }
+
+    if (parsed.typeflag === '5') {
+      if (!inspectOnly) {
+        const targetDir = assertNoSymlinkInRelativeChain(realDestDir, parsed.entryPath);
+        fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+      }
+      entries.push(parsed.entryPath);
+      continue;
+    }
+
+    const payload = tarBuf.subarray(offset, offset + parsed.size);
+    offset += parsed.size + pad;
+    entries.push(parsed.entryPath);
+
+    if (collectManifest && parsed.entryPath === 'manifest.json') {
+      if (payload.length > MAX_TAR_METADATA_ENTRY_BYTES) {
+        throw new Error('Tar manifest.json exceeds allowed metadata size.');
+      }
+      manifestJsonText = payload.toString('utf8');
+    }
+
+    if (!inspectOnly) {
+      const targetPath = assertNoSymlinkInRelativeChain(realDestDir, parsed.entryPath);
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(targetPath, payload, { mode: 0o600 });
+    }
+  }
+
+  return { entries, manifestJsonText };
 }
 
 export interface BackupCompatibilityReport {
@@ -520,19 +1226,435 @@ export class BackupService {
   }
 
   private unpackArchiveBuffer(rawBuf: Buffer, explicitPassphrase?: string): any {
-    const gzBuf = isEncryptedArchiveBuffer(rawBuf)
+    const afterEnc = isStreamingEncryptedArchiveBuffer(rawBuf)
+      ? decryptBufferVrmmenc2(rawBuf, this.resolveRequiredArchivePassphrase(explicitPassphrase))
+      : isEncryptedArchiveBuffer(rawBuf)
       ? decryptBufferAesGcm(rawBuf, this.resolveRequiredArchivePassphrase(explicitPassphrase))
       : rawBuf;
-    const jsonBuf = zlib.gunzipSync(gzBuf, { maxOutputLength: MAX_GUNZIP_BYTES });
+    const jsonBuf = zlib.gunzipSync(afterEnc, { maxOutputLength: MAX_GUNZIP_BYTES });
     return JSON.parse(jsonBuf.toString('utf8'));
   }
 
   private async unpackArchiveBufferAsync(rawBuf: Buffer, explicitPassphrase?: string): Promise<any> {
-    const gzBuf = isEncryptedArchiveBuffer(rawBuf)
-      ? await decryptBufferAesGcmAsync(rawBuf, this.resolveRequiredArchivePassphrase(explicitPassphrase))
+    const extracted = await this.inspectOrExtractArchiveAsync(
+      { buffer: rawBuf },
+      { passphrase: explicitPassphrase, inspectOnly: true }
+    );
+    if (extracted.kind === 'v2_json') {
+      return extracted.parsed;
+    }
+    return {
+      format: 'VITRINE_RMM_UNIFIED_BACKUP_V3',
+      formatVersion: 3,
+      manifest: extracted.manifest
+    };
+  }
+
+  private async computeFileSha256HexAsync(filePath: string): Promise<string> {
+    const hash = crypto.createHash('sha256');
+    const rs = fs.createReadStream(filePath, { highWaterMark: 65536 });
+    for await (const chunk of rs) {
+      hash.update(chunk);
+    }
+    return hash.digest('hex');
+  }
+
+  private async readFilePrefixAsync(filePath: string, byteCount: number): Promise<Buffer> {
+    const fh = await fs.promises.open(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(byteCount);
+      const { bytesRead } = await fh.read(buf, 0, byteCount, 0);
+      return buf.subarray(0, bytesRead);
+    } finally {
+      await fh.close();
+    }
+  }
+
+  private parseAndValidateV3Manifest(manifestJsonText: string | null): BackupManifest {
+    if (!manifestJsonText) {
+      throw new Error('V3 backup archive is missing manifest.json.');
+    }
+    let parsed: any;
+    try {
+      parsed = JSON.parse(manifestJsonText);
+    } catch {
+      throw new Error('V3 backup archive contains malformed manifest.json.');
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error('V3 backup archive manifest.json is invalid.');
+    }
+    const formatVer = Number(parsed.formatVersion ?? (parsed.format === 'VITRINE_RMM_UNIFIED_BACKUP_V3' ? 3 : 0));
+    if (formatVer !== 3 && parsed.format !== 'VITRINE_RMM_UNIFIED_BACKUP_V3') {
+      throw new Error('Unrecognized V3 backup manifest formatVersion.');
+    }
+    const schemaVer = Number(parsed.dbSchemaVersion ?? parsed.schemaVersion ?? APP_SCHEMA_VERSION);
+    return {
+      ...parsed,
+      format: 'VITRINE_RMM_UNIFIED_BACKUP_V3',
+      formatVersion: 3,
+      schemaVersion: schemaVer,
+      dbSchemaVersion: schemaVer,
+      appVersion: String(parsed.appVersion || APP_VERSION),
+      gitCommit: String(parsed.gitCommit || APP_INSTALLED_COMMIT)
+    } as BackupManifest;
+  }
+
+  private async inspectOrExtractArchiveAsync(
+    source: { filePath?: string; buffer?: Buffer },
+    options?: { passphrase?: string; inspectOnly?: boolean }
+  ): Promise<
+    | {
+        kind: 'v2_json';
+        parsed: any;
+        cleanup: () => Promise<void>;
+      }
+    | {
+        kind: 'v3_tar';
+        manifest: BackupManifest;
+        entries: string[];
+        restoreWorkDir: string | null;
+        extractedDbPath: string | null;
+        vaultKeyJson: string | null;
+        meshConfigJson: string | null;
+        brandingDirPath: string | null;
+        cleanup: () => Promise<void>;
+      }
+  > {
+    const inspectOnly = Boolean(options?.inspectOnly);
+    const headerPrefix = source.filePath
+      ? await this.readFilePrefixAsync(source.filePath, 64)
+      : source.buffer!.subarray(0, 64);
+
+    if (
+      isEncryptedArchiveBuffer(headerPrefix) ||
+      (headerPrefix.length >= 8 && headerPrefix.subarray(0, 8).toString('ascii') === 'VRMMENC1')
+    ) {
+      const rawBuf = source.filePath ? await fs.promises.readFile(source.filePath) : source.buffer!;
+      const gzBuf = await decryptBufferAesGcmAsync(rawBuf, this.resolveRequiredArchivePassphrase(options?.passphrase));
+      const jsonBuf = (await gunzipAsync(gzBuf, { maxOutputLength: MAX_GUNZIP_BYTES })) as Buffer;
+      return {
+        kind: 'v2_json',
+        parsed: JSON.parse(jsonBuf.toString('utf8')),
+        cleanup: async () => {}
+      };
+    }
+
+    const isVrmmenc2 = isStreamingEncryptedArchiveBuffer(headerPrefix);
+    if (!isVrmmenc2 && !isGzipMagicBuffer(headerPrefix)) {
+      throw new Error('Unrecognized Vitrine backup archive header magic.');
+    }
+
+    const passphrase = isVrmmenc2 ? this.resolveRequiredArchivePassphrase(options?.passphrase) : '';
+    let restoreWorkDir: string | null = null;
+    if (!inspectOnly) {
+      await fs.promises.mkdir(TMP_DIR_PATH, { recursive: true, mode: 0o700 });
+      restoreWorkDir = await fs.promises.mkdtemp(path.join(TMP_DIR_PATH, 'vitrine-restore-'));
+      try {
+        await fs.promises.chmod(restoreWorkDir, 0o700);
+      } catch {}
+    }
+
+    const cleanup = async () => {
+      if (restoreWorkDir) {
+        const dirToRemove = restoreWorkDir;
+        restoreWorkDir = null;
+        try {
+          await fs.promises.rm(dirToRemove, { recursive: true, force: true });
+        } catch {}
+      }
+    };
+
+    try {
+      const sourceStream: Readable = source.filePath
+        ? fs.createReadStream(source.filePath, { highWaterMark: 65536 })
+        : Readable.from(source.buffer!);
+
+      const decryptLayer: Transform = isVrmmenc2
+        ? createStreamingDecryptStream(passphrase)
+        : new PassThrough();
+      const gunzipLayer = zlib.createGunzip({ chunkSize: 65536 });
+
+      let detectedKind: 'json' | 'tar' | null = null;
+      let peekBuf: Buffer = Buffer.alloc(0);
+      let jsonChunks: Buffer[] = [];
+      let jsonSize = 0;
+      let tarExtractor: ReturnType<typeof createTarDirectoryExtractStream> | null = null;
+      let tarStreamError: Error | null = null;
+
+      const routeToTar = async (initialBytes: Buffer) => {
+        tarExtractor = createTarDirectoryExtractStream(restoreWorkDir || '', {
+          inspectOnly,
+          collectManifest: true
+        });
+        tarExtractor.stream.on('error', (err) => {
+          if (!tarStreamError) tarStreamError = err instanceof Error ? err : new Error(String(err));
+        });
+        await writeStreamWithBackpressure(tarExtractor.stream, initialBytes);
+        if (tarStreamError) throw tarStreamError;
+      };
+
+      const finishTar = async () => {
+        if (!tarExtractor) return;
+        if (tarStreamError) throw tarStreamError;
+        await new Promise<void>((resolve, reject) => {
+          if (tarStreamError) {
+            reject(tarStreamError);
+            return;
+          }
+          const s = tarExtractor!.stream;
+          const onErr = (err: Error) => {
+            cleanupListeners();
+            reject(err);
+          };
+          const onFinish = () => {
+            cleanupListeners();
+            if (tarStreamError) reject(tarStreamError);
+            else resolve();
+          };
+          const cleanupListeners = () => {
+            s.off('error', onErr);
+            s.off('finish', onFinish);
+          };
+          s.once('error', onErr);
+          s.once('finish', onFinish);
+          s.end();
+        });
+      };
+
+      const routerWritable = new Writable({
+        async write(chunk, _encoding, callback) {
+          try {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (!detectedKind) {
+              peekBuf = peekBuf.length === 0 ? buf : Buffer.concat([peekBuf, buf]);
+              const trimmedLeading = peekBuf.toString('utf8', 0, Math.min(peekBuf.length, 64)).trimStart();
+              if (trimmedLeading.startsWith('{')) {
+                detectedKind = 'json';
+                jsonSize += peekBuf.length;
+                if (jsonSize > MAX_GUNZIP_BYTES) {
+                  throw new Error('Backup JSON payload exceeds maximum permitted size.');
+                }
+                jsonChunks.push(Buffer.from(peekBuf));
+                peekBuf = Buffer.alloc(0);
+              } else if (peekBuf.length >= TAR_BLOCK_SIZE) {
+                detectedKind = 'tar';
+                const initBuf = peekBuf;
+                peekBuf = Buffer.alloc(0);
+                await routeToTar(initBuf);
+              }
+              callback();
+              return;
+            }
+
+            if (detectedKind === 'json') {
+              jsonSize += buf.length;
+              if (jsonSize > MAX_GUNZIP_BYTES) {
+                throw new Error('Backup JSON payload exceeds maximum permitted size.');
+              }
+              jsonChunks.push(Buffer.from(buf));
+            } else if (tarExtractor) {
+              if (tarStreamError) throw tarStreamError;
+              await writeStreamWithBackpressure(tarExtractor.stream, buf);
+              if (tarStreamError) throw tarStreamError;
+            }
+            callback();
+          } catch (err: any) {
+            callback(err instanceof Error ? err : new Error(String(err)));
+          }
+        },
+        async final(callback) {
+          try {
+            if (!detectedKind && peekBuf.length > 0) {
+              const trimmedLeading = peekBuf.toString('utf8').trimStart();
+              if (trimmedLeading.startsWith('{')) {
+                detectedKind = 'json';
+                jsonChunks.push(peekBuf);
+                peekBuf = Buffer.alloc(0);
+              } else {
+                throw new Error('Unrecognized or truncated Vitrine backup archive.');
+              }
+            }
+            if (detectedKind === 'tar') {
+              await finishTar();
+            }
+            callback();
+          } catch (err: any) {
+            callback(err instanceof Error ? err : new Error(String(err)));
+          }
+        },
+        destroy(err, callback) {
+          if (tarExtractor) {
+            tarExtractor.stream.destroy();
+          }
+          callback(err);
+        }
+      });
+
+      await pipeline(sourceStream, decryptLayer, gunzipLayer, routerWritable);
+      if (tarStreamError) throw tarStreamError;
+
+      if (detectedKind === 'json') {
+        const parsed = JSON.parse(Buffer.concat(jsonChunks).toString('utf8'));
+        await cleanup();
+        return { kind: 'v2_json', parsed, cleanup: async () => {} };
+      }
+
+      if (detectedKind !== 'tar' || !tarExtractor) {
+        throw new Error('Empty or unrecognized backup archive.');
+      }
+
+      const tarResult = (tarExtractor as ReturnType<typeof createTarDirectoryExtractStream>).getResult();
+      const manifest = this.parseAndValidateV3Manifest(tarResult.manifestJsonText);
+
+      if (inspectOnly) {
+        return {
+          kind: 'v3_tar',
+          manifest,
+          entries: tarResult.entries,
+          restoreWorkDir: null,
+          extractedDbPath: null,
+          vaultKeyJson: null,
+          meshConfigJson: null,
+          brandingDirPath: null,
+          cleanup: async () => {}
+        };
+      }
+
+      const extractedDbPath = path.join(restoreWorkDir!, 'vitrine.db');
+      const vaultKeyFile = path.join(restoreWorkDir!, '.vault-key.json');
+      const meshConfigFile = path.join(restoreWorkDir!, 'mesh-config.json');
+      const brandingDirExtracted = path.join(restoreWorkDir!, 'branding');
+
+      const vaultKeyJson =
+        fs.existsSync(vaultKeyFile) && !fs.lstatSync(vaultKeyFile).isSymbolicLink()
+          ? await fs.promises.readFile(vaultKeyFile, 'utf8')
+          : null;
+      const meshConfigJson =
+        fs.existsSync(meshConfigFile) && !fs.lstatSync(meshConfigFile).isSymbolicLink()
+          ? await fs.promises.readFile(meshConfigFile, 'utf8')
+          : null;
+
+      return {
+        kind: 'v3_tar',
+        manifest,
+        entries: tarResult.entries,
+        restoreWorkDir,
+        extractedDbPath: fs.existsSync(extractedDbPath) ? extractedDbPath : null,
+        vaultKeyJson,
+        meshConfigJson,
+        brandingDirPath: fs.existsSync(brandingDirExtracted) ? brandingDirExtracted : null,
+        cleanup
+      };
+    } catch (err) {
+      await cleanup();
+      throw err;
+    }
+  }
+
+  private unpackOrExtractArchiveSync(
+    rawBuf: Buffer,
+    explicitPassphrase?: string,
+    options?: { inspectOnly?: boolean }
+  ):
+    | { kind: 'v2_json'; parsed: any; cleanup: () => void }
+    | {
+        kind: 'v3_tar';
+        manifest: BackupManifest;
+        entries: string[];
+        restoreWorkDir: string | null;
+        extractedDbPath: string | null;
+        vaultKeyJson: string | null;
+        meshConfigJson: string | null;
+        brandingDirPath: string | null;
+        cleanup: () => void;
+      } {
+    const inspectOnly = Boolean(options?.inspectOnly);
+    const afterEnc = isStreamingEncryptedArchiveBuffer(rawBuf)
+      ? decryptBufferVrmmenc2(rawBuf, this.resolveRequiredArchivePassphrase(explicitPassphrase))
+      : isEncryptedArchiveBuffer(rawBuf)
+      ? decryptBufferAesGcm(rawBuf, this.resolveRequiredArchivePassphrase(explicitPassphrase))
       : rawBuf;
-    const jsonBuf = (await gunzipAsync(gzBuf, { maxOutputLength: MAX_GUNZIP_BYTES })) as Buffer;
-    return JSON.parse(jsonBuf.toString('utf8'));
+
+    if (!isGzipMagicBuffer(afterEnc)) {
+      throw new Error('Backup archive is not a valid gzip stream.');
+    }
+
+    const decompressed = zlib.gunzipSync(afterEnc, {
+      maxOutputLength: inspectOnly ? MAX_GUNZIP_BYTES : 2 * 1024 * 1024 * 1024
+    });
+
+    const trimmedHead = decompressed.toString('utf8', 0, Math.min(decompressed.length, 64)).trimStart();
+    if (trimmedHead.startsWith('{')) {
+      return {
+        kind: 'v2_json',
+        parsed: JSON.parse(decompressed.toString('utf8')),
+        cleanup: () => {}
+      };
+    }
+
+    let restoreWorkDir: string | null = null;
+    if (!inspectOnly) {
+      fs.mkdirSync(TMP_DIR_PATH, { recursive: true, mode: 0o700 });
+      restoreWorkDir = fs.mkdtempSync(path.join(TMP_DIR_PATH, 'vitrine-restore-'));
+      try {
+        fs.chmodSync(restoreWorkDir, 0o700);
+      } catch {}
+    }
+    const cleanup = () => {
+      if (restoreWorkDir) {
+        const dirToRemove = restoreWorkDir;
+        restoreWorkDir = null;
+        try {
+          fs.rmSync(dirToRemove, { recursive: true, force: true });
+        } catch {}
+      }
+    };
+
+    try {
+      const tarRes = extractTarBufferSync(decompressed, restoreWorkDir, {
+        inspectOnly,
+        collectManifest: true
+      });
+      const manifest = this.parseAndValidateV3Manifest(tarRes.manifestJsonText);
+      if (inspectOnly) {
+        return {
+          kind: 'v3_tar',
+          manifest,
+          entries: tarRes.entries,
+          restoreWorkDir: null,
+          extractedDbPath: null,
+          vaultKeyJson: null,
+          meshConfigJson: null,
+          brandingDirPath: null,
+          cleanup: () => {}
+        };
+      }
+      const extractedDbPath = path.join(restoreWorkDir!, 'vitrine.db');
+      const vaultKeyFile = path.join(restoreWorkDir!, '.vault-key.json');
+      const meshConfigFile = path.join(restoreWorkDir!, 'mesh-config.json');
+      const brandingDirExtracted = path.join(restoreWorkDir!, 'branding');
+
+      return {
+        kind: 'v3_tar',
+        manifest,
+        entries: tarRes.entries,
+        restoreWorkDir,
+        extractedDbPath: fs.existsSync(extractedDbPath) ? extractedDbPath : null,
+        vaultKeyJson:
+          fs.existsSync(vaultKeyFile) && !fs.lstatSync(vaultKeyFile).isSymbolicLink()
+            ? fs.readFileSync(vaultKeyFile, 'utf8')
+            : null,
+        meshConfigJson:
+          fs.existsSync(meshConfigFile) && !fs.lstatSync(meshConfigFile).isSymbolicLink()
+            ? fs.readFileSync(meshConfigFile, 'utf8')
+            : null,
+        brandingDirPath: fs.existsSync(brandingDirExtracted) ? brandingDirExtracted : null,
+        cleanup
+      };
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
   }
 
   private restoreVaultKeyFromArchive(vaultKeyJson?: string | null, forceRestore = true, throwOnError = false): boolean {
@@ -574,7 +1696,23 @@ export class BackupService {
       } else {
         delete normalizedVk.kdfSaltHex;
       }
-      writeFileAtomicallySync(vkPath, JSON.stringify(normalizedVk, null, 2), 0o600);
+      const serializedVk = JSON.stringify(normalizedVk, null, 2);
+      if (fs.existsSync(vkPath)) {
+        try {
+          const existingRaw = fs.readFileSync(vkPath, 'utf8');
+          if (existingRaw === serializedVk) {
+            return false;
+          }
+          const existingParsed = JSON.parse(existingRaw);
+          if (
+            (existingParsed?.masterSecretHex || existingParsed?.masterKeyHex) === masterHex &&
+            (existingParsed?.kdfSaltHex || undefined) === (normalizedVk.kdfSaltHex || undefined)
+          ) {
+            return false;
+          }
+        } catch {}
+      }
+      writeFileAtomicallySync(vkPath, serializedVk, 0o600);
       reloadVaultMasterKey();
       return true;
     } catch (err) {
@@ -724,7 +1862,7 @@ export class BackupService {
     // High-volume ephemeral history tables live intact inside rawDbBase64; skip redundant double-serialization in JSON.
     const tableRows = db
       .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('system_backups', 'auth_sessions', 'device_telemetry_history', 'network_history', 'agent_tasks', 'script_executions', 'software_inventory')"
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'devices_fts%' AND COALESCE(sql, '') NOT LIKE 'CREATE VIRTUAL TABLE%' AND name NOT IN ('system_backups', 'auth_sessions', 'device_telemetry_history', 'network_history', 'agent_tasks', 'script_executions', 'software_inventory')"
       )
       .all() as Array<{ name: string }>;
 
@@ -741,6 +1879,7 @@ export class BackupService {
     triggerType?: 'manual' | 'scheduled' | 'pre-update' | 'pre-restore';
     notes?: string;
     actorUsername?: string;
+    skipTablesSnapshot?: boolean;
   }) {
     const triggerType = options?.triggerType || 'manual';
     const settings = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as any;
@@ -777,7 +1916,7 @@ export class BackupService {
       encryptionPassphrase = this.getOrGenerateRecoveryPassphrase(false).passphrase;
     }
     const actuallyEncrypted = Boolean(encryptionRequested && encryptionPassphrase);
-    const tablesSnapshot = this.snapshotAllTables();
+    const tablesSnapshot = options?.skipTablesSnapshot ? {} : this.snapshotAllTables();
 
     return {
       triggerType,
@@ -970,14 +2109,12 @@ export class BackupService {
     };
   }
 
-  private finalizeBackupRecord(
-    prep: ReturnType<BackupService['prepareBackupAssembly']>,
-    finalDiskBuffer: Buffer,
-    options?: { notes?: string }
+  private finalizeBackupRecordFromDigest(
+    prep: ReturnType<BackupService['prepareBackupAssemblyMetadata']>,
+    sizeBytes: number,
+    sha256Hash: string,
+    options?: { notes?: string; formatVersion?: number }
   ) {
-    const sha256Hash = crypto.createHash('sha256').update(finalDiskBuffer).digest('hex');
-    const sizeBytes = finalDiskBuffer.length;
-
     db.prepare(`
       INSERT INTO system_backups (
         id, filename, file_path, size_bytes, trigger_type, app_version, git_commit,
@@ -1016,6 +2153,7 @@ export class BackupService {
       git_commit: prep.gitCommit,
       dbSchemaVersion: prep.dbSchemaVersion,
       db_schema_version: prep.dbSchemaVersion,
+      formatVersion: options?.formatVersion ?? 2,
       sha256Hash,
       sha256_hash: sha256Hash,
       includesBranding: prep.includesBranding,
@@ -1027,6 +2165,19 @@ export class BackupService {
       createdAt: createdAtIso,
       created_at: createdAtIso
     };
+  }
+
+  private finalizeBackupRecord(
+    prep: ReturnType<BackupService['prepareBackupAssembly']>,
+    finalDiskBuffer: Buffer,
+    options?: { notes?: string }
+  ) {
+    const sha256Hash = crypto.createHash('sha256').update(finalDiskBuffer).digest('hex');
+    const sizeBytes = finalDiskBuffer.length;
+    return this.finalizeBackupRecordFromDigest(prep, sizeBytes, sha256Hash, {
+      notes: options?.notes,
+      formatVersion: 2
+    });
   }
 
   public createBackup(options?: {
@@ -1046,21 +2197,172 @@ export class BackupService {
     return this.finalizeBackupRecord(prep, finalDiskBuffer, options);
   }
 
+  /**
+   * Creates a streaming V3 backup archive (USTAR tar -> gzip -> VRMMENC2 AEAD) without
+   * loading the SQLite database or backup archive into JS memory.
+   */
+  public async createBackupStreamed(options?: {
+    triggerType?: 'manual' | 'scheduled' | 'pre-update' | 'pre-restore';
+    notes?: string;
+    actorUsername?: string;
+  }) {
+    const prep = this.prepareBackupAssemblyMetadata({
+      ...options,
+      skipTablesSnapshot: true
+    });
+    await fs.promises.mkdir(TMP_DIR_PATH, { recursive: true, mode: 0o700 });
+    const tempDbPath = path.join(TMP_DIR_PATH, `vitrine-v3-snap-${crypto.randomUUID()}.db`);
+    const tmpArchivePath = `${prep.filePath}.tmp.${crypto.randomUUID()}`;
+
+    try {
+      const rawDb = getRawDatabaseHandle();
+      if (typeof (db as any).backup === 'function') {
+        await (db as any).backup(tempDbPath);
+      } else if (rawDb && typeof rawDb.backup === 'function') {
+        await rawDb.backup(tempDbPath);
+      } else {
+        const escapedPath = tempDbPath.replace(/'/g, "''");
+        db.exec(`VACUUM INTO '${escapedPath}'`);
+      }
+      try {
+        await fs.promises.chmod(tempDbPath, 0o600);
+      } catch {}
+
+      const createdAt = new Date().toISOString();
+      const manifestPayload = {
+        format: 'VITRINE_RMM_UNIFIED_BACKUP_V3',
+        formatVersion: 3,
+        backupId: prep.backupId,
+        filename: prep.filename,
+        createdAt,
+        triggerType: prep.triggerType,
+        appVersion: prep.appVersion,
+        gitCommit: prep.gitCommit,
+        schemaVersion: prep.dbSchemaVersion,
+        dbSchemaVersion: prep.dbSchemaVersion,
+        includesBranding: prep.includesBranding,
+        includesMeshConfig: prep.includesMeshConfig,
+        encrypted: prep.actuallyEncrypted,
+        notes: options?.notes || `Automated ${prep.triggerType} system snapshot`,
+        deviceCount: prep.tableCounts.devices,
+        tables: prep.tableCounts,
+        tableCounts: prep.tableCounts
+      };
+
+      const tarEntries: TarStreamEntryInput[] = [
+        {
+          entryPath: 'manifest.json',
+          mode: 0o600,
+          buffer: Buffer.from(JSON.stringify(manifestPayload, null, 2), 'utf8')
+        },
+        {
+          entryPath: 'vitrine.db',
+          mode: 0o600,
+          filePath: tempDbPath
+        }
+      ];
+
+      const vaultKeyPath = path.join(DATA_DIR_PATH, '.vault-key.json');
+      if (prep.actuallyEncrypted && fs.existsSync(vaultKeyPath) && !fs.lstatSync(vaultKeyPath).isSymbolicLink()) {
+        tarEntries.push({
+          entryPath: '.vault-key.json',
+          mode: 0o600,
+          filePath: vaultKeyPath
+        });
+      }
+
+      if (prep.includesMeshConfig) {
+        for (const p of this.getMeshConfigCandidates(prep.primaryServerLocalConfigPath)) {
+          try {
+            if (isAllowedMeshConfigPath(p) && fs.existsSync(p) && (await fs.promises.stat(p)).isFile()) {
+              const extracted = this.extractSafeMeshConfigIfValid(await fs.promises.readFile(p, 'utf8'));
+              if (extracted) {
+                tarEntries.push({
+                  entryPath: 'mesh-config.json',
+                  mode: 0o600,
+                  buffer: Buffer.from(extracted, 'utf8')
+                });
+                break;
+              }
+            }
+          } catch {}
+        }
+      }
+
+      if (prep.includesBranding && fs.existsSync(BRANDING_DIR_PATH)) {
+        for (const entry of await fs.promises.readdir(BRANDING_DIR_PATH)) {
+          const ext = path.extname(entry).toLowerCase();
+          if (!ALLOWED_BRANDING_EXTENSIONS.has(ext)) continue;
+          const safeAsset = path.basename(entry).replace(/[^a-zA-Z0-9._-]/g, '_');
+          if (!safeAsset) continue;
+          const full = path.join(BRANDING_DIR_PATH, entry);
+          try {
+            const lst = await fs.promises.lstat(full);
+            if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 15 * 1024 * 1024) continue;
+            const headBuf = await this.readFilePrefixAsync(full, 12);
+            if (!isSafeRasterMagicBytes(headBuf, ext)) continue;
+            tarEntries.push({
+              entryPath: `branding/${safeAsset}`,
+              mode: 0o644,
+              filePath: full,
+              size: lst.size
+            });
+          } catch {}
+        }
+      }
+
+      const tarStream = new PassThrough({ highWaterMark: 65536 });
+      const gzipStream = zlib.createGzip({ level: 6, chunkSize: 65536 });
+      const encryptLayer: Transform = prep.actuallyEncrypted
+        ? createStreamingEncryptStream(prep.encryptionPassphrase)
+        : new PassThrough();
+
+      const hasher = crypto.createHash('sha256');
+      let sizeBytes = 0;
+      const digestTransform = new Transform({
+        transform(chunk, _encoding, callback) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          sizeBytes += buf.length;
+          hasher.update(buf);
+          callback(null, buf);
+        }
+      });
+
+      const writeStream = fs.createWriteStream(tmpArchivePath, { mode: 0o600 });
+
+      await Promise.all([
+        writeTarArchiveToStream(tarStream, tarEntries),
+        pipeline(tarStream, gzipStream, encryptLayer, digestTransform, writeStream)
+      ]);
+
+      try {
+        await fs.promises.chmod(tmpArchivePath, 0o600);
+      } catch {}
+      await fs.promises.rename(tmpArchivePath, prep.filePath);
+
+      const sha256Hash = hasher.digest('hex');
+      return this.finalizeBackupRecordFromDigest(prep, sizeBytes, sha256Hash, {
+        notes: options?.notes,
+        formatVersion: 3
+      });
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpArchivePath)) await fs.promises.unlink(tmpArchivePath);
+      } catch {}
+      throw err;
+    } finally {
+      try {
+        if (fs.existsSync(tempDbPath)) await fs.promises.unlink(tempDbPath);
+      } catch {}
+    }
+  }
+
   public async createBackupAsync(options?: {
     triggerType?: 'manual' | 'scheduled' | 'pre-update' | 'pre-restore';
     notes?: string;
     actorUsername?: string;
   }) {
-    const prep = await this.prepareBackupAssemblyAsync(options);
-    const rawDbBuffer = await this.createConsistentSqliteSnapshotBufferAsync();
-    const jsonBuffer = this.buildArchiveJsonBuffer(prep, rawDbBuffer, options?.notes);
-    const compressed = (await gzipAsync(jsonBuffer, { level: 6 })) as Buffer;
-    const finalDiskBuffer = prep.actuallyEncrypted
-      ? await encryptBufferAesGcmAsync(compressed, prep.encryptionPassphrase)
-      : compressed;
-
-    await writeFileAtomicallyAsync(prep.filePath, finalDiskBuffer, 0o600);
-    return this.finalizeBackupRecord(prep, finalDiskBuffer, options);
+    return await this.createBackupStreamed(options);
   }
 
   public async syncAllToOffsiteVault(forceAll = false): Promise<{
@@ -1124,26 +2426,30 @@ export class BackupService {
         errors.push(`${b.filename}: Local archive missing or outside managed backups directory.`);
         continue;
       }
+      const diskPrefix = await this.readFilePrefixAsync(b.file_path, 64);
+      const isEncryptedFile = isEncryptedArchiveBuffer(diskPrefix) || isStreamingEncryptedArchiveBuffer(diskPrefix);
       const diskBody = await fs.promises.readFile(b.file_path);
       let bodyToUpload: Buffer = diskBody;
 
       // Never upload plaintext .vault-key.json to offsite S3 when archive is unencrypted / backup_encryption_enabled is disabled
-      if (!isEncryptedArchiveBuffer(diskBody) || !encryptionEnabled) {
-        if (!isEncryptedArchiveBuffer(diskBody)) {
-          try {
-            const decompressed = (await gunzipAsync(diskBody, { maxOutputLength: MAX_GUNZIP_BYTES })) as Buffer;
-            const parsedArchive = JSON.parse(decompressed.toString('utf8'));
-            if (parsedArchive && parsedArchive.vaultKeyJson) {
-              parsedArchive.vaultKeyJson = null;
-              delete parsedArchive.vaultKeyJson;
-              bodyToUpload = (await gzipAsync(Buffer.from(JSON.stringify(parsedArchive), 'utf8'))) as Buffer;
+      if (!isEncryptedFile) {
+        try {
+          const inspected = await this.inspectOrExtractArchiveAsync({ buffer: diskBody }, { inspectOnly: true });
+          if (inspected.kind === 'v2_json') {
+            if (inspected.parsed && inspected.parsed.vaultKeyJson) {
+              inspected.parsed.vaultKeyJson = null;
+              delete inspected.parsed.vaultKeyJson;
+              bodyToUpload = (await gzipAsync(Buffer.from(JSON.stringify(inspected.parsed), 'utf8'))) as Buffer;
             }
-          } catch (stripErr: any) {
-            errors.push(
-              `${b.filename}: Refused to upload unencrypted archive because vault key redaction failed (${stripErr?.message || 'corrupt gzip'}).`
-            );
+          } else if (inspected.entries.includes('.vault-key.json')) {
+            errors.push(`${b.filename}: Refused to upload unencrypted V3 archive containing .vault-key.json.`);
             continue;
           }
+        } catch (stripErr: any) {
+          errors.push(
+            `${b.filename}: Refused to upload unencrypted archive because vault key redaction failed (${stripErr?.message || 'corrupt gzip'}).`
+          );
+          continue;
         }
       }
 
@@ -1308,10 +2614,12 @@ export class BackupService {
 
     // Validate archive asynchronously before persisting to local catalog
     let preParsedManifest: any = null;
-    const encrypted = isEncryptedArchiveBuffer(res.body);
+    const encrypted = isEncryptedArchiveBuffer(res.body) || isStreamingEncryptedArchiveBuffer(res.body);
     try {
       const parsed = await this.unpackArchiveBufferAsync(res.body, passphrase);
-      if (parsed?.format !== 'VITRINE_RMM_UNIFIED_BACKUP_V2' || !parsed?.manifest) {
+      const isV2 = parsed?.format === 'VITRINE_RMM_UNIFIED_BACKUP_V2';
+      const isV3 = parsed?.format === 'VITRINE_RMM_UNIFIED_BACKUP_V3' || Number(parsed?.formatVersion) === 3;
+      if ((!isV2 && !isV3) || !parsed?.manifest) {
         throw new Error('Unrecognized Vitrine backup manifest format.');
       }
       preParsedManifest = parsed.manifest;
@@ -1397,119 +2705,68 @@ export class BackupService {
     };
   }
 
-  private prepareRestoreContext(
-    backupId: string,
-    resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import',
-    passphraseOverride?: string
-  ):
-    | { ok: false; response: any }
-    | {
-        ok: true;
-        row: any;
-        parsed: any;
-        actualSchemaVersion: number;
-        actualAppVersion: string;
-        actualGitCommit: string;
-        compat: BackupCompatibilityReport;
-      } {
-    const row = db.prepare('SELECT * FROM system_backups WHERE id = ?').get(backupId) as any;
-    if (!row) {
-      return { ok: false, response: { success: false, error: 'Backup record not found.' } };
-    }
-    if (!this.isPathInsideBackupsDir(row.file_path) || !fs.existsSync(row.file_path)) {
-      return {
-        ok: false,
-        response: { success: false, error: 'Backup archive file is missing or outside the managed backups directory.' }
-      };
-    }
-
-    const diskBytes = fs.readFileSync(row.file_path);
-    if (row.sha256_hash) {
-      const actualHash = crypto.createHash('sha256').update(diskBytes).digest('hex');
-      if (actualHash !== row.sha256_hash) {
-        return {
-          ok: false,
-          response: {
-            success: false,
-            error: 'Backup archive SHA-256 integrity check failed; file on disk does not match catalog digest.'
-          }
-        };
-      }
-    }
-
-    let parsed: any;
+  private moveFileSyncWithExdevFallback(srcPath: string, dstPath: string): void {
     try {
-      parsed = this.unpackArchiveBuffer(diskBytes, passphraseOverride);
+      fs.renameSync(srcPath, dstPath);
     } catch (err: any) {
-      return {
-        ok: false,
-        response: {
-          success: false,
-          error: `Failed to decrypt or unpack backup archive: ${err?.message || 'Corrupted archive'}`
+      if (err?.code !== 'EXDEV') throw err;
+      const tmpInTargetDir = `${dstPath}.move-${crypto.randomUUID()}`;
+      try {
+        fs.copyFileSync(srcPath, tmpInTargetDir);
+        try {
+          fs.chmodSync(tmpInTargetDir, 0o600);
+        } catch {}
+        fs.renameSync(tmpInTargetDir, dstPath);
+        try {
+          fs.unlinkSync(srcPath);
+        } catch {}
+      } catch (copyErr) {
+        try {
+          if (fs.existsSync(tmpInTargetDir)) fs.unlinkSync(tmpInTargetDir);
+        } catch {}
+        throw copyErr;
+      }
+    }
+  }
+
+  private verifySqliteFileIntegrity(
+    dbPath: string,
+    mode: 'quick_check' | 'integrity_check' = 'quick_check'
+  ): { ok: true } | { ok: false; error: string } {
+    try {
+      const fd = fs.openSync(dbPath, 'r');
+      const header = Buffer.alloc(16);
+      try {
+        const bytesRead = fs.readSync(fd, header, 0, 16, 0);
+        if (bytesRead < 16 || !header.subarray(0, 16).toString('ascii').startsWith('SQLite format 3')) {
+          return { ok: false, error: 'Backup archive contains an invalid database image.' };
         }
-      };
-    }
+      } finally {
+        fs.closeSync(fd);
+      }
 
-    const actualSchemaVersion = Number(parsed?.manifest?.dbSchemaVersion || row.db_schema_version || APP_SCHEMA_VERSION);
-    const actualAppVersion = String(parsed?.manifest?.appVersion || row.app_version || APP_VERSION);
-    const actualGitCommit = String(parsed?.manifest?.gitCommit || row.git_commit || APP_INSTALLED_COMMIT);
-
-    if (actualSchemaVersion !== Number(row.db_schema_version)) {
-      db.prepare('UPDATE system_backups SET db_schema_version = ?, app_version = ?, git_commit = ? WHERE id = ?').run(
-        actualSchemaVersion,
-        actualAppVersion,
-        actualGitCommit,
-        row.id
-      );
-    }
-
-    const compat = this.inspectCompatibility(actualSchemaVersion, actualAppVersion, actualGitCommit);
-
-    if (compat.requiresAdminResolution && !resolutionMode) {
-      return {
-        ok: false,
-        response: {
-          success: false,
-          requiresResolution: true,
-          compatibility: compat,
-          message: compat.message
-        }
-      };
-    }
-
-    if (resolutionMode === 'upgrade_software_to_match') {
-      return {
-        ok: false,
-        response: {
-          success: false,
-          requiresSoftwareUpgrade: true,
-          compatibility: compat,
-          message: `Please upgrade Vitrine RMM software to ${actualAppVersion} (Schema v${actualSchemaVersion}) via the Self-Updater or container pull first, then run Restore again.`
-        }
-      };
-    }
-
-    if (resolutionMode === 'compatibility_safe_import') {
-      if (!parsed.tablesSnapshot || typeof parsed.tablesSnapshot !== 'object') {
+      const SqliteCtor = db.constructor as new (filePath: string, opts?: Record<string, unknown>) => any;
+      const stagedDb = new SqliteCtor(dbPath, { readonly: true, fileMustExist: true });
+      let integrityResult = '';
+      try {
+        const checkRow = stagedDb.prepare(`PRAGMA ${mode}`).get() as Record<string, unknown> | undefined;
+        integrityResult = checkRow ? String(Object.values(checkRow)[0] || '').toLowerCase() : '';
+      } finally {
+        stagedDb.close();
+      }
+      if (integrityResult !== 'ok') {
         return {
           ok: false,
-          response: {
-            success: false,
-            error: 'Backup archive does not include a tablesSnapshot required for Compatibility Safe Import.'
-          }
+          error: `Backup database failed integrity check (${integrityResult || 'unknown'}); live database left untouched.`
         };
       }
-    } else if (!parsed.rawDbBase64) {
+      return { ok: true };
+    } catch (integErr: any) {
       return {
         ok: false,
-        response: {
-          success: false,
-          error: 'Backup archive does not contain a restorable database image.'
-        }
+        error: `Backup database failed integrity verification: ${integErr?.message || 'corrupt database'}`
       };
     }
-
-    return { ok: true, row, parsed, actualSchemaVersion, actualAppVersion, actualGitCommit, compat };
   }
 
   private stageAndVerifyRestoreDbFile(rawDbBase64: string): { ok: true; tempPath: string } | { ok: false; error: string } {
@@ -1522,35 +2779,14 @@ export class BackupService {
     const tempReplacePath = `${DB_FILE_PATH}.restore-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.tmp`;
     fs.writeFileSync(tempReplacePath, decodedDb, { mode: 0o600 });
 
-    try {
-      const SqliteCtor = db.constructor as new (filePath: string, opts?: Record<string, unknown>) => any;
-      const stagedDb = new SqliteCtor(tempReplacePath, { readonly: true, fileMustExist: true });
-      let integrityResult = '';
-      try {
-        const checkRow = stagedDb.prepare('PRAGMA integrity_check').get() as Record<string, unknown> | undefined;
-        integrityResult = checkRow ? String(Object.values(checkRow)[0] || '').toLowerCase() : '';
-      } finally {
-        stagedDb.close();
-      }
-      if (integrityResult !== 'ok') {
-        try {
-          if (fs.existsSync(tempReplacePath)) fs.unlinkSync(tempReplacePath);
-        } catch {}
-        return {
-          ok: false,
-          error: `Backup database failed integrity check (${integrityResult || 'unknown'}); live database left untouched.`
-        };
-      }
-      return { ok: true, tempPath: tempReplacePath };
-    } catch (integErr: any) {
+    const verified = this.verifySqliteFileIntegrity(tempReplacePath, 'integrity_check');
+    if (!verified.ok) {
       try {
         if (fs.existsSync(tempReplacePath)) fs.unlinkSync(tempReplacePath);
       } catch {}
-      return {
-        ok: false,
-        error: `Backup database failed integrity verification: ${integErr?.message || 'corrupt database'}`
-      };
+      return verified;
     }
+    return { ok: true, tempPath: tempReplacePath };
   }
 
   private cleanupWalSidecars(): void {
@@ -1583,11 +2819,12 @@ export class BackupService {
         fs.renameSync(DB_FILE_PATH, preRestoreDbBak);
         movedPrevDb = true;
       }
-      fs.renameSync(tempReplacePath, DB_FILE_PATH);
+      this.moveFileSyncWithExdevFallback(tempReplacePath, DB_FILE_PATH);
 
       if (vaultKeyJson) {
         this.restoreVaultKeyFromArchive(vaultKeyJson, true, true);
       }
+      reloadVaultMasterKey();
 
       reopenDatabase();
       runDatabaseMigrations();
@@ -1627,12 +2864,44 @@ export class BackupService {
     }
   }
 
-  private executeCompatibilitySafeImport(parsed: any): void {
+  private readTablesSnapshotFromSqliteFile(dbPath: string): Record<string, any[]> {
+    const SqliteCtor = db.constructor as new (filePath: string, opts?: Record<string, unknown>) => any;
+    const srcDb = new SqliteCtor(dbPath, { readonly: true, fileMustExist: true });
+    try {
+      const tableRows = srcDb
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'devices_fts%' AND COALESCE(sql, '') NOT LIKE 'CREATE VIRTUAL TABLE%' AND name NOT IN ('system_backups', 'auth_sessions', 'device_telemetry_history', 'network_history', 'agent_tasks', 'script_executions', 'software_inventory')"
+        )
+        .all() as Array<{ name: string }>;
+      const snapshot: Record<string, any[]> = {};
+      for (const { name } of tableRows) {
+        if (/^[a-zA-Z0-9_]+$/.test(name)) {
+          snapshot[name] = srcDb.prepare(`SELECT * FROM "${name}"`).all();
+        }
+      }
+      return snapshot;
+    } finally {
+      srcDb.close();
+    }
+  }
+
+  private executeCompatibilitySafeImport(parsed: {
+    tablesSnapshot?: Record<string, any[]>;
+    extractedDbPath?: string | null;
+    vaultKeyJson?: string | null;
+  }): void {
     const existingDevicesCount = (db.prepare('SELECT COUNT(*) as c FROM devices').get() as any)?.c || 0;
     const existingLapsCount = (db.prepare('SELECT COUNT(*) as c FROM laps_vault').get() as any)?.c || 0;
     const vkPath = path.join(DATA_DIR_PATH, '.vault-key.json');
     const isEmptySystem = existingDevicesCount === 0 && existingLapsCount === 0;
-    let tablesToImport = parsed.tablesSnapshot as Record<string, any[]>;
+
+    let tablesToImport = (
+      parsed.tablesSnapshot && typeof parsed.tablesSnapshot === 'object'
+        ? parsed.tablesSnapshot
+        : parsed.extractedDbPath
+        ? this.readTablesSnapshotFromSqliteFile(parsed.extractedDbPath)
+        : {}
+    ) as Record<string, any[]>;
 
     if (!fs.existsSync(vkPath) || isEmptySystem) {
       this.restoreVaultKeyFromArchive(parsed.vaultKeyJson, true);
@@ -1665,7 +2934,14 @@ export class BackupService {
       const importTx = db.transaction(() => {
         for (const [tableName, rows] of Object.entries(tablesToImport)) {
           if (!/^[a-zA-Z0-9_]+$/.test(tableName) || !Array.isArray(rows)) continue;
-          if (tableName === 'system_backups' || tableName === 'auth_sessions') continue;
+          if (
+            tableName === 'system_backups' ||
+            tableName === 'auth_sessions' ||
+            tableName === 'devices_fts' ||
+            tableName.startsWith('devices_fts_')
+          ) {
+            continue;
+          }
 
           const targetColsInfo = db.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{ name: string }>;
           if (targetColsInfo.length === 0) continue;
@@ -1684,6 +2960,7 @@ export class BackupService {
         }
       });
       importTx();
+      syncDeviceFtsIndex();
     } finally {
       db.pragma('foreign_keys = ON');
     }
@@ -1695,7 +2972,7 @@ export class BackupService {
     actualSchemaVersion: number;
     compat: BackupCompatibilityReport;
     resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import';
-    safetyBackupId: string;
+    safetyBackupId: string | null;
     actorUsername: string;
     preservedBackups: any[];
     actorSessionRow: any;
@@ -1809,7 +3086,20 @@ export class BackupService {
         }
       };
 
-      if (parsed.brandingFiles && typeof parsed.brandingFiles === 'object') {
+      if (parsed.brandingDirPath && fs.existsSync(parsed.brandingDirPath)) {
+        for (const entry of fs.readdirSync(parsed.brandingDirPath)) {
+          const safeAsset = path.basename(entry).replace(/[^a-zA-Z0-9._-]/g, '_');
+          const ext = path.extname(safeAsset).toLowerCase();
+          if (!safeAsset || !ALLOWED_BRANDING_EXTENSIONS.has(ext)) continue;
+          const srcAsset = path.join(parsed.brandingDirPath, entry);
+          const lst = fs.lstatSync(srcAsset);
+          if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 15 * 1024 * 1024) continue;
+          const rawImg = fs.readFileSync(srcAsset);
+          if (isSafeRasterMagicBytes(rawImg, ext)) {
+            writeSafeBrandingAsset(safeAsset, rawImg);
+          }
+        }
+      } else if (parsed.brandingFiles && typeof parsed.brandingFiles === 'object') {
         for (const [name, b64] of Object.entries(parsed.brandingFiles as Record<string, string>)) {
           const safeAsset = path.basename(name).replace(/[^a-zA-Z0-9._-]/g, '_');
           const ext = path.extname(safeAsset).toLowerCase();
@@ -1865,6 +3155,81 @@ export class BackupService {
     return { preservedBackups, actorSessionRow };
   }
 
+  private evaluateRestoreArchiveCompatibility(params: {
+    manifest: any;
+    row: any;
+    resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import';
+    hasDatabasePayload: boolean;
+    hasCompatibilityImportPayload: boolean;
+  }):
+    | { ok: false; response: any }
+    | { ok: true; actualSchemaVersion: number; actualAppVersion: string; actualGitCommit: string; compat: BackupCompatibilityReport } {
+    const actualSchemaVersion = Number(
+      params.manifest?.dbSchemaVersion ?? params.manifest?.schemaVersion ?? params.row?.db_schema_version ?? APP_SCHEMA_VERSION
+    );
+    const actualAppVersion = String(params.manifest?.appVersion || params.row?.app_version || APP_VERSION);
+    const actualGitCommit = String(params.manifest?.gitCommit || params.row?.git_commit || APP_INSTALLED_COMMIT);
+
+    if (params.row?.id && actualSchemaVersion !== Number(params.row.db_schema_version)) {
+      try {
+        db.prepare('UPDATE system_backups SET db_schema_version = ?, app_version = ?, git_commit = ? WHERE id = ?').run(
+          actualSchemaVersion,
+          actualAppVersion,
+          actualGitCommit,
+          params.row.id
+        );
+      } catch {}
+    }
+
+    const compat = this.inspectCompatibility(actualSchemaVersion, actualAppVersion, actualGitCommit);
+
+    if (compat.requiresAdminResolution && !params.resolutionMode) {
+      return {
+        ok: false,
+        response: {
+          success: false,
+          requiresResolution: true,
+          compatibility: compat,
+          message: compat.message
+        }
+      };
+    }
+
+    if (params.resolutionMode === 'upgrade_software_to_match') {
+      return {
+        ok: false,
+        response: {
+          success: false,
+          requiresSoftwareUpgrade: true,
+          compatibility: compat,
+          message: `Please upgrade Vitrine RMM software to ${actualAppVersion} (Schema v${actualSchemaVersion}) via the Self-Updater or container pull first, then run Restore again.`
+        }
+      };
+    }
+
+    if (params.resolutionMode === 'compatibility_safe_import') {
+      if (!params.hasCompatibilityImportPayload) {
+        return {
+          ok: false,
+          response: {
+            success: false,
+            error: 'Backup archive does not include a tablesSnapshot or SQLite image required for Compatibility Safe Import.'
+          }
+        };
+      }
+    } else if (!params.hasDatabasePayload) {
+      return {
+        ok: false,
+        response: {
+          success: false,
+          error: 'Backup archive does not contain a restorable database image.'
+        }
+      };
+    }
+
+    return { ok: true, actualSchemaVersion, actualAppVersion, actualGitCommit, compat };
+  }
+
   public restoreFromBackup(
     backupId: string,
     resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import',
@@ -1873,47 +3238,288 @@ export class BackupService {
     actorSessionId?: string,
     options?: { restoreMeshConfig?: boolean }
   ) {
-    const prep = this.prepareRestoreContext(backupId, resolutionMode, passphraseOverride);
-    if (!prep.ok) return prep.response;
+    const row = db.prepare('SELECT * FROM system_backups WHERE id = ?').get(backupId) as any;
+    if (!row) {
+      return { success: false, error: 'Backup record not found.' };
+    }
+    if (!this.isPathInsideBackupsDir(row.file_path) || !fs.existsSync(row.file_path)) {
+      return {
+        success: false,
+        error: 'Backup archive file is missing or outside the managed backups directory.'
+      };
+    }
 
-    const safetyBackup = this.createBackup({
-      triggerType: 'pre-restore',
-      notes: `Automatic safety snapshot before restoring ${prep.row.filename}`,
-      actorUsername
-    });
-    const { preservedBackups, actorSessionRow } = this.capturePreRestoreMetadata(actorSessionId);
-
-    if (resolutionMode === 'compatibility_safe_import') {
-      this.executeCompatibilitySafeImport(prep.parsed);
-    } else {
-      const staged = this.stageAndVerifyRestoreDbFile(prep.parsed.rawDbBase64);
-      if (!staged.ok) {
-        return { success: false, error: staged.error };
-      }
-      try {
-        void beforeDbCloseHook?.();
-      } catch {}
-      try {
-        this.performBinaryDatabaseSwapAndRestoreVault(staged.tempPath, prep.parsed.vaultKeyJson);
-      } finally {
-        try {
-          void afterDbReopenHook?.();
-        } catch {}
+    const diskBytes = fs.readFileSync(row.file_path);
+    if (row.sha256_hash) {
+      const actualHash = crypto.createHash('sha256').update(diskBytes).digest('hex');
+      if (actualHash !== row.sha256_hash) {
+        return {
+          success: false,
+          error: 'Backup archive SHA-256 integrity check failed; file on disk does not match catalog digest.'
+        };
       }
     }
 
-    return this.finalizeRestoredStateAndAssets({
-      row: prep.row,
-      parsed: prep.parsed,
-      actualSchemaVersion: prep.actualSchemaVersion,
-      compat: prep.compat,
-      resolutionMode,
-      safetyBackupId: safetyBackup.id,
-      actorUsername,
-      preservedBackups,
-      actorSessionRow,
-      options
-    });
+    let extracted: ReturnType<BackupService['unpackOrExtractArchiveSync']>;
+    try {
+      extracted = this.unpackOrExtractArchiveSync(diskBytes, passphraseOverride);
+    } catch (err: any) {
+      return {
+        success: false,
+        error: `Failed to decrypt or unpack backup archive: ${err?.message || 'Corrupted archive'}`
+      };
+    }
+
+    try {
+      if (extracted.kind === 'v2_json') {
+        const parsed = extracted.parsed;
+        const evalRes = this.evaluateRestoreArchiveCompatibility({
+          manifest: parsed?.manifest,
+          row,
+          resolutionMode,
+          hasDatabasePayload: Boolean(parsed?.rawDbBase64),
+          hasCompatibilityImportPayload: Boolean(parsed?.tablesSnapshot && typeof parsed.tablesSnapshot === 'object')
+        });
+        if (!evalRes.ok) return evalRes.response;
+
+        const safetyBackup = this.createBackup({
+          triggerType: 'pre-restore',
+          notes: `Automatic safety snapshot before restoring ${row.filename}`,
+          actorUsername
+        });
+        const { preservedBackups, actorSessionRow } = this.capturePreRestoreMetadata(actorSessionId);
+
+        if (resolutionMode === 'compatibility_safe_import') {
+          this.executeCompatibilitySafeImport(parsed);
+        } else {
+          const staged = this.stageAndVerifyRestoreDbFile(parsed.rawDbBase64);
+          if (!staged.ok) {
+            return { success: false, error: staged.error };
+          }
+          try {
+            void beforeDbCloseHook?.();
+          } catch {}
+          try {
+            this.performBinaryDatabaseSwapAndRestoreVault(staged.tempPath, parsed.vaultKeyJson);
+          } finally {
+            try {
+              void afterDbReopenHook?.();
+            } catch {}
+          }
+        }
+
+        return this.finalizeRestoredStateAndAssets({
+          row,
+          parsed,
+          actualSchemaVersion: evalRes.actualSchemaVersion,
+          compat: evalRes.compat,
+          resolutionMode,
+          safetyBackupId: safetyBackup.id,
+          actorUsername,
+          preservedBackups,
+          actorSessionRow,
+          options
+        });
+      }
+
+      // V3 Tar Archive Restore (Sync)
+      const evalRes = this.evaluateRestoreArchiveCompatibility({
+        manifest: extracted.manifest,
+        row,
+        resolutionMode,
+        hasDatabasePayload: Boolean(extracted.extractedDbPath),
+        hasCompatibilityImportPayload: Boolean(extracted.extractedDbPath)
+      });
+      if (!evalRes.ok) return evalRes.response;
+
+      const dbCheck = this.verifySqliteFileIntegrity(extracted.extractedDbPath!, 'quick_check');
+      if (!dbCheck.ok) {
+        return { success: false, error: dbCheck.error };
+      }
+
+      const safetyBackup = this.createBackup({
+        triggerType: 'pre-restore',
+        notes: `Automatic safety snapshot before restoring ${row.filename}`,
+        actorUsername
+      });
+      const { preservedBackups, actorSessionRow } = this.capturePreRestoreMetadata(actorSessionId);
+
+      if (resolutionMode === 'compatibility_safe_import') {
+        this.executeCompatibilitySafeImport({
+          extractedDbPath: extracted.extractedDbPath,
+          vaultKeyJson: extracted.vaultKeyJson
+        });
+      } else {
+        try {
+          void beforeDbCloseHook?.();
+        } catch {}
+        try {
+          this.performBinaryDatabaseSwapAndRestoreVault(extracted.extractedDbPath!, extracted.vaultKeyJson);
+        } finally {
+          try {
+            void afterDbReopenHook?.();
+          } catch {}
+        }
+      }
+
+      return this.finalizeRestoredStateAndAssets({
+        row,
+        parsed: {
+          meshConfigJson: extracted.meshConfigJson,
+          brandingDirPath: extracted.brandingDirPath
+        },
+        actualSchemaVersion: evalRes.actualSchemaVersion,
+        compat: evalRes.compat,
+        resolutionMode,
+        safetyBackupId: safetyBackup.id,
+        actorUsername,
+        preservedBackups,
+        actorSessionRow,
+        options
+      });
+    } finally {
+      extracted.cleanup();
+    }
+  }
+
+  private async executeRestoreFromSourceAsync(
+    source: { filePath?: string; buffer?: Buffer },
+    row: any,
+    options?: {
+      resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import';
+      passphrase?: string;
+      actorUsername?: string;
+      actorSessionId?: string;
+      restoreMeshConfig?: boolean;
+      skipPreRestoreSafetyBackup?: boolean;
+    }
+  ) {
+    const resolutionMode = options?.resolutionMode;
+    const actorUsername = options?.actorUsername || 'admin';
+    let extracted: Awaited<ReturnType<BackupService['inspectOrExtractArchiveAsync']>>;
+    try {
+      extracted = await this.inspectOrExtractArchiveAsync(source, { passphrase: options?.passphrase });
+    } catch (err: any) {
+      return {
+        success: false,
+        error: `Failed to decrypt or unpack backup archive: ${err?.message || 'Corrupted archive'}`
+      };
+    }
+
+    try {
+      if (extracted.kind === 'v2_json') {
+        const parsed = extracted.parsed;
+        const evalRes = this.evaluateRestoreArchiveCompatibility({
+          manifest: parsed?.manifest,
+          row,
+          resolutionMode,
+          hasDatabasePayload: Boolean(parsed?.rawDbBase64),
+          hasCompatibilityImportPayload: Boolean(parsed?.tablesSnapshot && typeof parsed.tablesSnapshot === 'object')
+        });
+        if (!evalRes.ok) return evalRes.response;
+
+        const safetyBackup = options?.skipPreRestoreSafetyBackup
+          ? null
+          : await this.createBackupAsync({
+              triggerType: 'pre-restore',
+              notes: `Automatic safety snapshot before restoring ${row.filename}`,
+              actorUsername
+            });
+        const { preservedBackups, actorSessionRow } = this.capturePreRestoreMetadata(options?.actorSessionId);
+
+        if (resolutionMode === 'compatibility_safe_import') {
+          this.executeCompatibilitySafeImport(parsed);
+        } else {
+          const staged = this.stageAndVerifyRestoreDbFile(parsed.rawDbBase64);
+          if (!staged.ok) {
+            return { success: false, error: staged.error };
+          }
+          try {
+            await beforeDbCloseHook?.();
+          } catch {}
+          try {
+            this.performBinaryDatabaseSwapAndRestoreVault(staged.tempPath, parsed.vaultKeyJson);
+          } finally {
+            try {
+              await afterDbReopenHook?.();
+            } catch {}
+          }
+        }
+
+        return this.finalizeRestoredStateAndAssets({
+          row,
+          parsed,
+          actualSchemaVersion: evalRes.actualSchemaVersion,
+          compat: evalRes.compat,
+          resolutionMode,
+          safetyBackupId: safetyBackup?.id || null,
+          actorUsername,
+          preservedBackups,
+          actorSessionRow,
+          options: { restoreMeshConfig: options?.restoreMeshConfig }
+        });
+      }
+
+      // V3 Streaming Tar Archive Restore
+      const evalRes = this.evaluateRestoreArchiveCompatibility({
+        manifest: extracted.manifest,
+        row,
+        resolutionMode,
+        hasDatabasePayload: Boolean(extracted.extractedDbPath),
+        hasCompatibilityImportPayload: Boolean(extracted.extractedDbPath)
+      });
+      if (!evalRes.ok) return evalRes.response;
+
+      const dbCheck = this.verifySqliteFileIntegrity(extracted.extractedDbPath!, 'quick_check');
+      if (!dbCheck.ok) {
+        return { success: false, error: dbCheck.error };
+      }
+
+      const safetyBackup = options?.skipPreRestoreSafetyBackup
+        ? null
+        : await this.createBackupAsync({
+            triggerType: 'pre-restore',
+            notes: `Automatic safety snapshot before restoring ${row.filename}`,
+            actorUsername
+          });
+      const { preservedBackups, actorSessionRow } = this.capturePreRestoreMetadata(options?.actorSessionId);
+
+      if (resolutionMode === 'compatibility_safe_import') {
+        this.executeCompatibilitySafeImport({
+          extractedDbPath: extracted.extractedDbPath,
+          vaultKeyJson: extracted.vaultKeyJson
+        });
+      } else {
+        try {
+          await beforeDbCloseHook?.();
+        } catch {}
+        try {
+          this.performBinaryDatabaseSwapAndRestoreVault(extracted.extractedDbPath!, extracted.vaultKeyJson);
+        } finally {
+          try {
+            await afterDbReopenHook?.();
+          } catch {}
+        }
+      }
+
+      return this.finalizeRestoredStateAndAssets({
+        row,
+        parsed: {
+          meshConfigJson: extracted.meshConfigJson,
+          brandingDirPath: extracted.brandingDirPath
+        },
+        actualSchemaVersion: evalRes.actualSchemaVersion,
+        compat: evalRes.compat,
+        resolutionMode,
+        safetyBackupId: safetyBackup?.id || null,
+        actorUsername,
+        preservedBackups,
+        actorSessionRow,
+        options: { restoreMeshConfig: options?.restoreMeshConfig }
+      });
+    } finally {
+      await extracted.cleanup();
+    }
   }
 
   public async restoreFromBackupAsync(
@@ -1924,47 +3530,98 @@ export class BackupService {
     actorSessionId?: string,
     options?: { restoreMeshConfig?: boolean }
   ) {
-    const prep = this.prepareRestoreContext(backupId, resolutionMode, passphraseOverride);
-    if (!prep.ok) return prep.response;
+    const row = db.prepare('SELECT * FROM system_backups WHERE id = ?').get(backupId) as any;
+    if (!row) {
+      return { success: false, error: 'Backup record not found.' };
+    }
+    if (!this.isPathInsideBackupsDir(row.file_path) || !fs.existsSync(row.file_path)) {
+      return {
+        success: false,
+        error: 'Backup archive file is missing or outside the managed backups directory.'
+      };
+    }
 
-    const safetyBackup = await this.createBackupAsync({
-      triggerType: 'pre-restore',
-      notes: `Automatic safety snapshot before restoring ${prep.row.filename}`,
-      actorUsername
-    });
-    const { preservedBackups, actorSessionRow } = this.capturePreRestoreMetadata(actorSessionId);
-
-    if (resolutionMode === 'compatibility_safe_import') {
-      this.executeCompatibilitySafeImport(prep.parsed);
-    } else {
-      const staged = this.stageAndVerifyRestoreDbFile(prep.parsed.rawDbBase64);
-      if (!staged.ok) {
-        return { success: false, error: staged.error };
-      }
-      try {
-        await beforeDbCloseHook?.();
-      } catch {}
-      try {
-        this.performBinaryDatabaseSwapAndRestoreVault(staged.tempPath, prep.parsed.vaultKeyJson);
-      } finally {
-        try {
-          await afterDbReopenHook?.();
-        } catch {}
+    if (row.sha256_hash) {
+      const actualHash = await this.computeFileSha256HexAsync(row.file_path);
+      if (actualHash !== row.sha256_hash) {
+        return {
+          success: false,
+          error: 'Backup archive SHA-256 integrity check failed; file on disk does not match catalog digest.'
+        };
       }
     }
 
-    return this.finalizeRestoredStateAndAssets({
-      row: prep.row,
-      parsed: prep.parsed,
-      actualSchemaVersion: prep.actualSchemaVersion,
-      compat: prep.compat,
+    return await this.executeRestoreFromSourceAsync({ filePath: row.file_path }, row, {
       resolutionMode,
-      safetyBackupId: safetyBackup.id,
+      passphrase: passphraseOverride,
       actorUsername,
-      preservedBackups,
-      actorSessionRow,
-      options
+      actorSessionId,
+      restoreMeshConfig: options?.restoreMeshConfig
     });
+  }
+
+  public async restoreBackup(
+    backupId: string,
+    resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import',
+    passphraseOverride?: string,
+    actorUsername = 'admin',
+    actorSessionId?: string,
+    options?: { restoreMeshConfig?: boolean }
+  ) {
+    return await this.restoreFromBackupAsync(
+      backupId,
+      resolutionMode,
+      passphraseOverride,
+      actorUsername,
+      actorSessionId,
+      options
+    );
+  }
+
+  public async restoreBackupFromFile(
+    filePath: string,
+    options?: {
+      resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import';
+      passphrase?: string;
+      actorUsername?: string;
+      actorSessionId?: string;
+      restoreMeshConfig?: boolean;
+      skipPreRestoreSafetyBackup?: boolean;
+    }
+  ) {
+    if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      return { success: false, error: 'Backup archive file does not exist.' };
+    }
+    const row = {
+      id: `file-${Date.now()}`,
+      filename: path.basename(filePath),
+      file_path: filePath,
+      trigger_type: 'uploaded'
+    };
+    return await this.executeRestoreFromSourceAsync({ filePath }, row, options);
+  }
+
+  public async restoreBackupFromBuffer(
+    rawBuffer: Buffer,
+    options?: {
+      filename?: string;
+      resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import';
+      passphrase?: string;
+      actorUsername?: string;
+      actorSessionId?: string;
+      restoreMeshConfig?: boolean;
+      skipPreRestoreSafetyBackup?: boolean;
+    }
+  ) {
+    if (!Buffer.isBuffer(rawBuffer) || rawBuffer.length < 32) {
+      return { success: false, error: 'Backup archive buffer is empty or truncated.' };
+    }
+    const row = {
+      id: `buf-${Date.now()}`,
+      filename: sanitizeBackupFilename(options?.filename || `buffer-restore-${Date.now()}.vrmm-backup.gz`),
+      trigger_type: 'uploaded'
+    };
+    return await this.executeRestoreFromSourceAsync({ buffer: rawBuffer }, row, options);
   }
 
   private prepareUploadedBackupRecord(payload: {
@@ -1993,7 +3650,7 @@ export class BackupService {
     // Prefix on-disk filename with unique backupId so uploads can NEVER overwrite existing archives!
     const uniqueDiskFilename = sanitizeBackupFilename(`${backupId}-${safeDisplayFilename}`);
     const filePath = this.resolveVerifiedBackupFilePath(uniqueDiskFilename);
-    const encrypted = isEncryptedArchiveBuffer(bufferToWrite);
+    const encrypted = isEncryptedArchiveBuffer(bufferToWrite) || isStreamingEncryptedArchiveBuffer(bufferToWrite);
 
     return { bufferToWrite, backupId, safeDisplayFilename, filePath, encrypted };
   }
@@ -2042,6 +3699,22 @@ export class BackupService {
     };
   }
 
+  private extractManifestFieldsFromParsedArchive(
+    parsed: any,
+    defaults: { appVersion: string; gitCommit: string; dbSchemaVersion: number }
+  ) {
+    const isV2 = parsed?.format === 'VITRINE_RMM_UNIFIED_BACKUP_V2';
+    const isV3 = parsed?.format === 'VITRINE_RMM_UNIFIED_BACKUP_V3' || Number(parsed?.formatVersion) === 3;
+    if ((!isV2 && !isV3) || !parsed?.manifest) {
+      throw new Error('Unrecognized Vitrine backup manifest format.');
+    }
+    return {
+      appVersion: String(parsed.manifest.appVersion || defaults.appVersion),
+      gitCommit: String(parsed.manifest.gitCommit || defaults.gitCommit),
+      dbSchemaVersion: Number(parsed.manifest.dbSchemaVersion ?? parsed.manifest.schemaVersion ?? defaults.dbSchemaVersion)
+    };
+  }
+
   public async importUploadedBackupAsync(payload: {
     filename: string;
     base64Data?: string;
@@ -2058,16 +3731,20 @@ export class BackupService {
     if (payload.preParsedManifest) {
       appVersion = String(payload.preParsedManifest.appVersion || appVersion);
       gitCommit = String(payload.preParsedManifest.gitCommit || gitCommit);
-      dbSchemaVersion = Number(payload.preParsedManifest.dbSchemaVersion || dbSchemaVersion);
+      dbSchemaVersion = Number(
+        payload.preParsedManifest.dbSchemaVersion ?? payload.preParsedManifest.schemaVersion ?? dbSchemaVersion
+      );
     } else {
       try {
         const parsed = await this.unpackArchiveBufferAsync(prep.bufferToWrite, payload.passphrase);
-        if (parsed?.format !== 'VITRINE_RMM_UNIFIED_BACKUP_V2' || !parsed?.manifest) {
-          throw new Error('Unrecognized Vitrine backup manifest format.');
-        }
-        appVersion = String(parsed.manifest.appVersion || appVersion);
-        gitCommit = String(parsed.manifest.gitCommit || gitCommit);
-        dbSchemaVersion = Number(parsed.manifest.dbSchemaVersion || dbSchemaVersion);
+        const extractedMeta = this.extractManifestFieldsFromParsedArchive(parsed, {
+          appVersion,
+          gitCommit,
+          dbSchemaVersion
+        });
+        appVersion = extractedMeta.appVersion;
+        gitCommit = extractedMeta.gitCommit;
+        dbSchemaVersion = extractedMeta.dbSchemaVersion;
       } catch (err: any) {
         if (!(prep.encrypted && !payload.passphrase && !this.getBackupEncryptionPassphrase())) {
           throw new Error(`Invalid or corrupted backup archive: ${err?.message || 'Unable to parse manifest'}`);
@@ -2101,16 +3778,24 @@ export class BackupService {
     if (payload.preParsedManifest) {
       appVersion = String(payload.preParsedManifest.appVersion || appVersion);
       gitCommit = String(payload.preParsedManifest.gitCommit || gitCommit);
-      dbSchemaVersion = Number(payload.preParsedManifest.dbSchemaVersion || dbSchemaVersion);
+      dbSchemaVersion = Number(
+        payload.preParsedManifest.dbSchemaVersion ?? payload.preParsedManifest.schemaVersion ?? dbSchemaVersion
+      );
     } else {
       try {
-        const parsed = this.unpackArchiveBuffer(prep.bufferToWrite, payload.passphrase);
-        if (parsed?.format !== 'VITRINE_RMM_UNIFIED_BACKUP_V2' || !parsed?.manifest) {
-          throw new Error('Unrecognized Vitrine backup manifest format.');
-        }
-        appVersion = String(parsed.manifest.appVersion || appVersion);
-        gitCommit = String(parsed.manifest.gitCommit || gitCommit);
-        dbSchemaVersion = Number(parsed.manifest.dbSchemaVersion || dbSchemaVersion);
+        const inspected = this.unpackOrExtractArchiveSync(prep.bufferToWrite, payload.passphrase, { inspectOnly: true });
+        const parsed =
+          inspected.kind === 'v2_json'
+            ? inspected.parsed
+            : { format: 'VITRINE_RMM_UNIFIED_BACKUP_V3', formatVersion: 3, manifest: inspected.manifest };
+        const extractedMeta = this.extractManifestFieldsFromParsedArchive(parsed, {
+          appVersion,
+          gitCommit,
+          dbSchemaVersion
+        });
+        appVersion = extractedMeta.appVersion;
+        gitCommit = extractedMeta.gitCommit;
+        dbSchemaVersion = extractedMeta.dbSchemaVersion;
       } catch (err: any) {
         if (!(prep.encrypted && !payload.passphrase && !this.getBackupEncryptionPassphrase())) {
           throw new Error(`Invalid or corrupted backup archive: ${err?.message || 'Unable to parse manifest'}`);

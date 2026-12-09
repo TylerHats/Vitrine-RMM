@@ -537,22 +537,66 @@ static ExecResult runWindowsScriptObject(
   (void)safeTaskId;
   std::string lang = pObj.getStr("language");
   std::string sh = pObj.getStr("shell");
+  std::string runAs = toLowerAscii(trimAscii(pObj.getStr("runAs", "system")));
   bool isPy = (sh == "python" || lang == "python");
   bool isCmd = (sh == "cmd" || lang == "cmd" || sh == "batch" || lang == "batch");
 
-  std::wstring workDir = joinPath(selfDir, L"work");
+  DWORD curSess = 0;
+  if (!ProcessIdToSessionId(GetCurrentProcessId(), &curSess)) {
+    curSess = 0;
+  }
+  bool needUserToken = (runAs == "user" && (isWinProcessElevated() || curSess == 0));
+
+  HANDLE hUserTok = nullptr;
+  std::wstring userCwd;
+  void* pUserEnv = nullptr;
+  std::wstring userSidStr;
+  std::vector<std::pair<std::wstring, std::wstring>> envOverrides;
+  std::wstring stagedTmpFile;
+
+  struct ScopedUserExecCtx {
+    HANDLE& hTok;
+    void*& pEnv;
+    std::vector<std::pair<std::wstring, std::wstring>>& envOvr;
+    std::wstring& tmpPath;
+    ~ScopedUserExecCtx() {
+      for (auto& kv : envOvr) secureZeroWString(kv.second);
+      if (!tmpPath.empty()) DeleteFileW(tmpPath.c_str());
+      destroyUserEnvBlock(pEnv);
+      pEnv = nullptr;
+      if (hTok) {
+        CloseHandle(hTok);
+        hTok = nullptr;
+      }
+    }
+  } ctx{hUserTok, pUserEnv, envOverrides, stagedTmpFile};
+
+  if (needUserToken) {
+    if (!acquireActiveConsoleUserPrimaryToken(hUserTok, userCwd, pUserEnv, userSidStr) ||
+        userSidStr.empty() ||
+        !isSafeWinSidString(userSidStr) ||
+        _wcsicmp(userSidStr.c_str(), L"S-1-5-18") == 0) {
+      ExecResult fail{};
+      fail.launched = false;
+      fail.exitCode = ERROR_ACCESS_DENIED;
+      fail.output = "No active non-elevated desktop user session available for runAs=user";
+      return fail;
+    }
+  }
+
+  std::wstring workDir = joinPath(selfDir, needUserToken ? L"work-user" : L"work");
   if (!ensureDirRecursive(workDir)) {
     ExecResult fail{};
+    fail.launched = false;
     fail.exitCode = ERROR_ACCESS_DENIED;
     fail.output = "Failed to prepare work directory";
     return fail;
   }
-  DWORD wdAttr = GetFileAttributesW(workDir.c_str());
-  if (wdAttr == INVALID_FILE_ATTRIBUTES ||
-      (wdAttr & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
-      (wdAttr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-      (isWinProcessElevated() && !hardenAdminOnlyAcl(workDir))) {
+  if (!isSafeDirectoryNoReparse(workDir) ||
+      (needUserToken ? !grantUserSidReadExecAcl(workDir, userSidStr)
+                     : (isWinProcessElevated() && !hardenAdminOnlyAcl(workDir)))) {
     ExecResult fail{};
+    fail.launched = false;
     fail.exitCode = ERROR_ACCESS_DENIED;
     fail.output = "Work directory security verification failed";
     return fail;
@@ -561,6 +605,7 @@ static ExecResult runWindowsScriptObject(
   uint8_t rnd[16]{};
   if (BCryptGenRandom(nullptr, rnd, sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
     ExecResult fail{};
+    fail.launched = false;
     fail.exitCode = ERROR_GEN_FAILURE;
     fail.output = "CSPRNG failure staging task script";
     return fail;
@@ -573,7 +618,6 @@ static ExecResult runWindowsScriptObject(
       workDir,
       L"vt-" + utf8ToWide(std::string(rndHex)) + (isPy ? L".py" : isCmd ? L".bat" : L".ps1"));
 
-  std::vector<std::pair<std::wstring, std::wstring>> envOverrides;
   if (const JsonVal* envObj = pObj.get("env")) {
     if (envObj->type == JsonVal::J_OBJ) {
       for (const auto& kv : envObj->objVal) {
@@ -600,25 +644,52 @@ static ExecResult runWindowsScriptObject(
   }
 
   if (!writeTextFileExclusive(tmpFile, body)) {
-    for (auto& kv : envOverrides) secureZeroWString(kv.second);
     ExecResult fail{};
+    fail.launched = false;
     fail.exitCode = ERROR_ACCESS_DENIED;
     fail.output = "Failed staging task script";
     return fail;
   }
+  stagedTmpFile = tmpFile;
 
   int64_t rawTmoMs = pObj.getInt("timeoutMs", 0);
   if (rawTmoMs <= 0) rawTmoMs = pObj.getInt("timeoutSec", 180) * 1000;
   DWORD tOutMs = static_cast<DWORD>(std::max<int64_t>(2000, std::min<int64_t>(1800000, rawTmoMs)));
+
+  auto execScriptCmd = [&](const std::wstring& cmdLine) -> ExecResult {
+    if (needUserToken) {
+      std::wstring safeCwd = (!userCwd.empty() && isSafeDirectoryNoReparse(userCwd)) ? userCwd : L"";
+      return runProcessAsUserCapture(hUserTok, userSidStr, pUserEnv, safeCwd, cmdLine, tOutMs, envOverrides);
+    }
+    return runProcessCapture(cmdLine, true, tOutMs, L"", envOverrides);
+  };
+
   ExecResult er{};
   if (isPy) {
-    er = runProcessCapture(L"python.exe \"" + tmpFile + L"\"", true, tOutMs, L"", envOverrides);
-    if (!er.launched) er = runProcessCapture(L"python3.exe \"" + tmpFile + L"\"", true, tOutMs, L"", envOverrides);
-    if (!er.launched) er = runProcessCapture(L"py.exe -3 \"" + tmpFile + L"\"", true, tOutMs, L"", envOverrides);
+    auto buildPyCmd = [&](const wchar_t* exeName, const wchar_t* extraArg) -> std::wstring {
+      std::wstring exe = exeName;
+      if (needUserToken) {
+        std::wstring resolved = resolveExeInEnvBlockPath(pUserEnv, exeName);
+        if (!resolved.empty()) {
+          exe = L"\"" + resolved + L"\"";
+        } else if (_wcsicmp(exeName, L"py.exe") == 0) {
+          wchar_t winDir[MAX_PATH]{};
+          UINT wLen = GetWindowsDirectoryW(winDir, MAX_PATH);
+          if (wLen > 0 && wLen < MAX_PATH) {
+            std::wstring pyLauncher = joinPath(std::wstring(winDir, wLen), L"py.exe");
+            if (fileExists(pyLauncher)) exe = L"\"" + pyLauncher + L"\"";
+          }
+        }
+      }
+      return exe + (extraArg && *extraArg ? (std::wstring(L" ") + extraArg) : L"") + L" \"" + tmpFile + L"\"";
+    };
+    er = execScriptCmd(buildPyCmd(L"python.exe", L""));
+    if (!er.launched) er = execScriptCmd(buildPyCmd(L"python3.exe", L""));
+    if (!er.launched) er = execScriptCmd(buildPyCmd(L"py.exe", L"-3"));
   } else if (isCmd) {
     std::wstring cmdExe = getSystemBinaryPath(L"cmd.exe");
     if (cmdExe.empty()) cmdExe = L"cmd.exe";
-    er = runProcessCapture(L"\"" + cmdExe + L"\" /d /c \"\"" + tmpFile + L"\"\"", true, tOutMs, L"", envOverrides);
+    er = execScriptCmd(L"\"" + cmdExe + L"\" /d /c \"\"" + tmpFile + L"\"\"");
   } else {
     std::wstring psExe = getSystemBinaryPath(L"WindowsPowerShell\\v1.0\\powershell.exe");
     if (psExe.empty() || !fileExists(psExe)) psExe = L"powershell.exe";
@@ -633,10 +704,8 @@ static ExecResult runWindowsScriptObject(
       wExecPol = utf8ToWide(execPol);
     }
     std::wstring cmd = L"\"" + psExe + L"\" -NoProfile -NonInteractive -ExecutionPolicy " + wExecPol + L" -File \"" + tmpFile + L"\"";
-    er = runProcessCapture(cmd, true, tOutMs, L"", envOverrides);
+    er = execScriptCmd(cmd);
   }
-  for (auto& kv : envOverrides) secureZeroWString(kv.second);
-  DeleteFileW(tmpFile.c_str());
   return er;
 }
 
@@ -817,7 +886,7 @@ static bool performWindowsOtaUpdate(
   bool compSigned = pObj.getBool("signed", false);
   bool checkRev = pObj.getBool("checkRevocation", false);
   bool autoRb = pObj.getBool("autoRollback", true);
-  std::string targetVer = pObj.getStr("targetVersion", "3.2.0");
+  std::string targetVer = pObj.getStr("targetVersion", "3.3.0");
 
   if (!stageAndVerifyWinOtaBinary(srvUrl, tok, compUrl, compSha, newExe, allowSelfSigned, compSigned, checkRev, outErr)) {
     return false;
@@ -877,7 +946,7 @@ static bool performWindowsOtaUpdate(
   }
   DeleteFileW(oldExe.c_str());
 
-  std::string pendJson = "{\"previousVersion\":\"3.2.0\",\"targetVersion\":\"" + jsonEscape(targetVer) +
+  std::string pendJson = "{\"previousVersion\":\"3.3.0\",\"targetVersion\":\"" + jsonEscape(targetVer) +
       "\",\"attempts\":0,\"hasTrayPrev\":" + std::string(hasTrayPrev ? "true" : "false") +
       ",\"autoRollback\":" + std::string(autoRb ? "true" : "false") + "}";
   writeTextFileAtomic(pendingPath, pendJson);
@@ -1208,7 +1277,8 @@ static bool executeSingleAgentTask(
 
     ExecResult er = runWindowsScriptObject(selfDir, safeTaskId, pObj, body);
     sendTaskResultDual(srv, tok, devId, taskId, static_cast<int>(er.exitCode),
-        er.output, er.launched ? "" : "Failed to launch script runtime",
+        er.launched ? er.output : "",
+        er.launched ? "" : (er.output.empty() ? "Failed to launch script runtime" : er.output),
         pObj.getStr("backupJobId"), allowSelfSigned, ws);
   }
   return true;
@@ -1288,12 +1358,15 @@ static void handleRpcExecWin(WinHttpWsClient& ws, const std::wstring& selfDir, c
   std::string reqId = msg.getStr("reqId");
   if (reqId.empty()) reqId = msg.getStr("requestId");
   std::string cmd = msg.getStr("command");
+  if (cmd.empty()) cmd = msg.getStr("code");
   if (reqId.empty()) return;
   ExecResult er = runWindowsScriptObject(selfDir, sanitizeIdentifier(reqId, "rpc", 48), msg, cmd.empty() ? "Write-Output ok" : cmd);
+  std::string stdoutStr = er.launched ? er.output : "";
+  std::string stderrStr = er.launched ? "" : (er.output.empty() ? "Failed to launch script runtime" : er.output);
   std::string resp = "{\"type\":\"rpc_response\",\"reqId\":\"" + jsonEscape(reqId) + "\","
       "\"exitCode\":" + fmtInt(static_cast<int>(er.exitCode)) + ","
-      "\"stdout\":\"" + jsonEscape(er.output) + "\","
-      "\"stderr\":\"" + jsonEscape(er.launched ? "" : "Failed to launch script runtime") + "\"}";
+      "\"stdout\":\"" + jsonEscape(stdoutStr) + "\","
+      "\"stderr\":\"" + jsonEscape(stderrStr) + "\"}";
   ws.sendText(resp);
 }
 
@@ -2415,7 +2488,7 @@ static void runWorkerLoop() {
             int64_t sessStart = getCurrentUnixEpochSec();
             lastOkEpoch = sessStart;
             writeAgentStatusFile(trayPaths.inboxDir, true, lastOkEpoch, sessStart, sleepSec, 101);
-            ws.sendText("{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":\"windows\",\"version\":\"3.2.0\",\"trayVersion\":\"3.2.0\",\"protocolVersion\":3,\"capabilities\":[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\"]}");
+            ws.sendText("{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":\"windows\",\"version\":\"3.3.0\",\"trayVersion\":\"3.3.0\",\"protocolVersion\":3,\"capabilities\":[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\"]}");
 
             bool fullInv = (checkinCount % 24 == 0);
             checkinCount++;

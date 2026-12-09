@@ -14,7 +14,12 @@ import type {
   NotificationChannel,
   CustomRole,
   ScopedApiKey,
-  GlobalSearchResponse
+  GlobalSearchResponse,
+  ApprovalRule,
+  ApprovalPeerCounts,
+  ApprovalRequest,
+  AuditChainAnchor,
+  ScriptItem
 } from '../../types/index.js';
 import { API_BASE, requestJson } from './client.js';
 
@@ -797,6 +802,254 @@ export async function sendHealthDigestNow(): Promise<{
   return requestJson('/smtp/digest-now', {
     method: 'POST',
     body: '{}',
+    returnErrorPayload: true
+  });
+}
+
+// ============================================================================
+// Dual-Control Approvals, WORM SIEM & External Audit Chain Anchoring
+// ============================================================================
+
+export async function fetchApprovalRules(): Promise<{
+  success?: boolean;
+  rules: ApprovalRule[];
+  peerCounts: ApprovalPeerCounts;
+  canConfigure: boolean;
+}> {
+  const res = await requestJson<{
+    success?: boolean;
+    rules?: ApprovalRule[];
+    peerCounts?: ApprovalPeerCounts;
+    canConfigure?: boolean;
+  }>('/approvals/rules');
+  return {
+    success: res.success,
+    rules: Array.isArray(res?.rules) ? res.rules : [],
+    peerCounts: res?.peerCounts || { activeSuperAdmins: 0, activeAdminsAndSuperAdmins: 0 },
+    canConfigure: Boolean(res?.canConfigure)
+  };
+}
+
+export async function updateApprovalRule(
+  actionKey: string,
+  payload: Partial<ApprovalRule> & {
+    approvalRequestId?: string;
+    soloSuperAdminBreakGlass?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  rule?: ApprovalRule;
+  approvalRequired?: boolean;
+  approvalRequest?: ApprovalRequest;
+  mfaRequired?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  return requestJson(`/approvals/rules/${encodeURIComponent(actionKey)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchApprovalRequests(status?: string): Promise<{
+  requests: ApprovalRequest[];
+  pendingCount: number;
+  canApprove?: boolean;
+}> {
+  const qs = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
+  const res = await requestJson<
+    | ApprovalRequest[]
+    | {
+        requests?: ApprovalRequest[];
+        pendingCount?: number;
+        canApprove?: boolean;
+      }
+  >(`/approvals/requests${qs}`);
+  if (Array.isArray(res)) {
+    return {
+      requests: res,
+      pendingCount: res.filter((r) => r.status === 'pending').length
+    };
+  }
+  const list = Array.isArray(res?.requests) ? res.requests : [];
+  return {
+    requests: list,
+    pendingCount:
+      typeof res?.pendingCount === 'number'
+        ? res.pendingCount
+        : list.filter((r) => r.status === 'pending').length,
+    canApprove: res?.canApprove
+  };
+}
+
+export async function voteApprovalRequest(
+  id: string,
+  decision: 'approve' | 'reject',
+  comment?: string
+): Promise<{
+  success: boolean;
+  request?: ApprovalRequest;
+  executed?: boolean;
+  executionResult?: unknown;
+  mfaRequired?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  return requestJson(`/approvals/requests/${encodeURIComponent(id)}/vote`, {
+    method: 'POST',
+    body: JSON.stringify({
+      decision,
+      ...(comment && comment.trim() ? { comment: comment.trim() } : {})
+    }),
+    returnErrorPayload: true
+  });
+}
+
+export async function cancelApprovalRequest(id: string): Promise<{
+  success: boolean;
+  request?: ApprovalRequest;
+  message?: string;
+  error?: string;
+}> {
+  return requestJson(`/approvals/requests/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST',
+    body: '{}',
+    returnErrorPayload: true
+  });
+}
+
+export async function testSiemDelivery(payload?: Partial<Settings>): Promise<{
+  success: boolean;
+  statusCode?: number;
+  latencyMs?: number;
+  format?: string;
+  message?: string;
+  mfaRequired?: boolean;
+  error?: string;
+}> {
+  return requestJson('/settings/siem/test', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchAuditAnchors(limit = 20): Promise<{
+  anchors: AuditChainAnchor[];
+  latest: AuditChainAnchor | null;
+  enabled?: boolean;
+}> {
+  const res = await requestJson<
+    | AuditChainAnchor[]
+    | {
+        anchors?: AuditChainAnchor[];
+        latest?: AuditChainAnchor | null;
+        enabled?: boolean;
+      }
+  >(`/audit/anchors?limit=${encodeURIComponent(String(limit))}`);
+  if (Array.isArray(res)) {
+    return {
+      anchors: res,
+      latest: res[0] ?? null
+    };
+  }
+  const anchors = Array.isArray(res?.anchors) ? res.anchors : [];
+  return {
+    anchors,
+    latest: res?.latest ?? anchors[0] ?? null,
+    enabled: res?.enabled
+  };
+}
+
+export async function triggerAuditChainAnchor(): Promise<{
+  success: boolean;
+  anchor?: AuditChainAnchor;
+  mfaRequired?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  return requestJson('/audit/anchor-now', {
+    method: 'POST',
+    body: '{}',
+    returnErrorPayload: true
+  });
+}
+
+export async function createScript(
+  script: Partial<ScriptItem> & { change_note?: string }
+): Promise<{
+  success: boolean;
+  id: string;
+  script?: ScriptItem;
+  approvalRequired?: boolean;
+  approvalRequest?: ApprovalRequest;
+  mfaRequired?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  return requestJson('/scripts', {
+    method: 'POST',
+    body: JSON.stringify(script),
+    returnErrorPayload: true
+  });
+}
+
+export async function updateScript(
+  id: string,
+  updates: Partial<ScriptItem> & {
+    change_note?: string;
+    approvalRequestId?: string;
+    soloSuperAdminBreakGlass?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  script?: ScriptItem;
+  approvalRequired?: boolean;
+  approvalRequest?: ApprovalRequest;
+  mfaRequired?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  return requestJson(`/scripts/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(updates),
+    returnErrorPayload: true
+  });
+}
+
+export async function runScript(
+  scriptId: string,
+  deviceIds: string[],
+  options?: {
+    params?: Record<string, string>;
+    runAs?: 'system' | 'user';
+    smartGroupId?: string;
+    approvalRequestId?: string;
+    soloSuperAdminBreakGlass?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  dispatchedCount: number;
+  executionId: string;
+  output?: string;
+  results?: Array<{ deviceId: string; hostname: string; status: string; output: string }>;
+  approvalRequired?: boolean;
+  approvalRequest?: ApprovalRequest;
+  message?: string;
+  mfaRequired?: boolean;
+  error?: string;
+}> {
+  return requestJson(`/scripts/${encodeURIComponent(scriptId)}/run`, {
+    method: 'POST',
+    body: JSON.stringify({
+      deviceIds,
+      params: options?.params,
+      runAs: options?.runAs,
+      ...(options?.smartGroupId ? { smartGroupId: options.smartGroupId } : {}),
+      ...(options?.approvalRequestId ? { approvalRequestId: options.approvalRequestId } : {}),
+      ...(options?.soloSuperAdminBreakGlass ? { soloSuperAdminBreakGlass: true } : {})
+    }),
     returnErrorPayload: true
   });
 }

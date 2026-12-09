@@ -1,10 +1,11 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { db, RECORDINGS_DIR_PATH } from '../../db/index.js';
 import { meshBridge } from '../../services/meshcentral/index.js';
 import { getLapsCredential, rotateLapsPasswordVerifiedAsync } from '../../services/laps/index.js';
+import { evaluateOrConsumeApproval, type EvaluateApprovalResult } from '../../services/approvals/index.js';
 import { resolveEffectiveDevicePolicy, sanitizeEffectivePolicyForResponse } from '../../services/policy/index.js';
 import { quotePowerShellLiteral } from '../../services/agent/installerGenerator.js';
 import { agentSocketHub } from '../../services/agent/socketHub.js';
@@ -18,7 +19,8 @@ import {
   evaluateSmartGroupDevices,
   evaluateDeviceAgainstRule,
   parseSmartGroupRuleSet,
-  type SmartGroupRule
+  type SmartGroupRule,
+  type SmartGroupEvalCache
 } from '../../services/automation/index.js';
 import { queryDeviceTelemetryHistory } from '../../services/telemetry/index.js';
 import {
@@ -34,8 +36,12 @@ import {
   canUserAccessTenant,
   getAllowedTenantIds,
   hasUserPermission,
-  getActorUsername
+  getActorUsername,
+  issueAmtWsToken,
+  consumeAmtWsToken
 } from '../../services/auth/index.js';
+
+export { consumeAmtWsToken };
 import {
   getDeviceWarrantyRecord,
   lookupDeviceWarranty,
@@ -77,7 +83,15 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
 
   const listScopedDevicesWithMetrics = (
     user: any,
-    opts?: { tenantFilter?: string | null; limit?: number; offset?: number }
+    opts?: {
+      tenantFilter?: string | null;
+      lifecycleFilter?: string | null;
+      siteFilter?: string | null;
+      roleFilter?: string | null;
+      statusFilter?: string | null;
+      limit?: number;
+      offset?: number;
+    }
   ): any[] => {
     const allowedTenants = getAllowedTenantIds(user);
     if (allowedTenants !== null && allowedTenants.length === 0) {
@@ -126,6 +140,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       ) sc ON sc.device_id = d.id
     `;
 
+    const nowIso = new Date().toISOString();
     const whereClauses: string[] = [];
     const sqlParams: any[] = [];
     if (allowedTenants !== null) {
@@ -135,6 +150,32 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (opts?.tenantFilter) {
       whereClauses.push('d.tenant_id = ?');
       sqlParams.push(opts.tenantFilter);
+    }
+    if (opts?.lifecycleFilter) {
+      whereClauses.push("COALESCE(d.lifecycle_state, 'active') = ?");
+      sqlParams.push(opts.lifecycleFilter);
+    }
+    if (opts?.siteFilter) {
+      whereClauses.push('d.site_id = ?');
+      sqlParams.push(opts.siteFilter);
+    }
+    if (opts?.roleFilter) {
+      whereClauses.push("LOWER(COALESCE(d.device_role, '')) = ?");
+      sqlParams.push(opts.roleFilter);
+    }
+    if (opts?.statusFilter) {
+      if (opts.statusFilter === 'online') {
+        whereClauses.push("d.status = 'online' AND COALESCE(d.quarantined, 0) = 0");
+      } else if (opts.statusFilter === 'offline') {
+        whereClauses.push("d.status = 'offline'");
+      } else if (opts.statusFilter === 'isolated') {
+        whereClauses.push('COALESCE(d.quarantined, 0) = 1');
+      } else if (opts.statusFilter === 'reboot_pending') {
+        whereClauses.push('COALESCE(d.pending_reboot, 0) = 1');
+      } else if (opts.statusFilter === 'maintenance') {
+        whereClauses.push('d.maintenance_until IS NOT NULL AND d.maintenance_until > ?');
+        sqlParams.push(nowIso);
+      }
     }
     const whereSql = whereClauses.length > 0 ? ` WHERE ${whereClauses.join(' AND ')}` : '';
     const limitSql =
@@ -149,13 +190,98 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       .prepare(`${baseSelect}${whereSql} ORDER BY d.hostname ASC${limitSql}`)
       .all(...sqlParams) as any[];
 
-    const nowIso = new Date().toISOString();
     return rows.map((d) => {
       const sanitized = sanitizeDeviceRowForResponse(d);
       sanitized.maintenance_active = Boolean(d.maintenance_until && String(d.maintenance_until) > nowIso);
       return sanitized;
     });
   };
+
+  function buildSmartGroupEvalCache(rules: SmartGroupRule[], tenantFilter?: string | null): SmartGroupEvalCache | undefined {
+    if (rules.length === 0) return undefined;
+    const cache: SmartGroupEvalCache = {
+      softwareByDevice: new Map(),
+      cfDefByKey: new Map(),
+      cfValuesByDeviceField: new Map(),
+      globalMaintenanceActive: false,
+      maintTenantIds: new Set(),
+      maintDeviceIds: new Set()
+    };
+
+    const needsSoftware = rules.some((r) => r.field === 'installed_software');
+    const needsCustomFields = rules.some((r) => String(r.field || '').startsWith('custom_field:'));
+    const needsMaintenance = rules.some((r) => r.field === 'maintenance_active');
+
+    if (needsSoftware) {
+      const swRows = (tenantFilter
+        ? db
+            .prepare(
+              'SELECT sw.device_id, sw.name, sw.version, sw.publisher FROM software_inventory sw JOIN devices d ON d.id = sw.device_id WHERE d.tenant_id = ?'
+            )
+            .all(tenantFilter)
+        : db.prepare('SELECT device_id, name, version, publisher FROM software_inventory').all()) as Array<{
+        device_id: string;
+        name: string;
+        version?: string;
+        publisher?: string;
+      }>;
+      for (const sw of swRows) {
+        let arr = cache.softwareByDevice.get(sw.device_id);
+        if (!arr) {
+          arr = [];
+          cache.softwareByDevice.set(sw.device_id, arr);
+        }
+        arr.push(sw);
+      }
+    }
+
+    if (needsCustomFields) {
+      const defs = db
+        .prepare("SELECT id, key, field_type FROM custom_field_definitions WHERE COALESCE(field_type, 'text') != 'secret'")
+        .all() as Array<{ id: string; key: string; field_type: string }>;
+      for (const def of defs) {
+        if (def.key) cache.cfDefByKey.set(def.key.toLowerCase(), { id: def.id, field_type: def.field_type });
+      }
+      const vals = (tenantFilter
+        ? db
+            .prepare(
+              'SELECT v.field_id, v.entity_id, v.value FROM custom_field_values v JOIN devices d ON d.id = v.entity_id WHERE d.tenant_id = ?'
+            )
+            .all(tenantFilter)
+        : db.prepare('SELECT field_id, entity_id, value FROM custom_field_values').all()) as Array<{
+        field_id: string;
+        entity_id: string;
+        value?: string | null;
+      }>;
+      for (const v of vals) {
+        cache.cfValuesByDeviceField.set(`${v.entity_id}:${v.field_id}`, String(v.value ?? ''));
+      }
+    }
+
+    if (needsMaintenance) {
+      const nowIso = new Date().toISOString();
+      try {
+        const wins = (tenantFilter
+          ? db
+              .prepare(
+                'SELECT device_id, tenant_id FROM maintenance_windows WHERE is_active = 1 AND (tenant_id IS NULL OR tenant_id = ?) AND datetime(start_time) <= datetime(?) AND datetime(end_time) >= datetime(?)'
+              )
+              .all(tenantFilter, nowIso, nowIso)
+          : db
+              .prepare(
+                'SELECT device_id, tenant_id FROM maintenance_windows WHERE is_active = 1 AND datetime(start_time) <= datetime(?) AND datetime(end_time) >= datetime(?)'
+              )
+              .all(nowIso, nowIso)) as Array<{ device_id?: string | null; tenant_id?: string | null }>;
+        for (const w of wins) {
+          if (w.device_id) cache.maintDeviceIds.add(w.device_id);
+          else if (w.tenant_id) cache.maintTenantIds.add(w.tenant_id);
+          else cache.globalMaintenanceActive = true;
+        }
+      } catch {}
+    }
+
+    return cache;
+  }
 
   function ipToSortableTuple(ip: string | null | undefined): string {
     const clean = String(ip || '').trim();
@@ -332,11 +458,17 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     };
 
     const tenantFilter = body.tenantId && body.tenantId !== 'all' ? body.tenantId : null;
-    const allDevices = listScopedDevicesWithMetrics(user, { tenantFilter });
     const lifecycleFilter = body.lifecycleState && body.lifecycleState !== 'all' ? body.lifecycleState : null;
     const siteFilter = body.siteId && body.siteId !== 'all' ? body.siteId : null;
     const roleFilter = body.deviceRole && body.deviceRole !== 'all' ? body.deviceRole.toLowerCase() : null;
     const statusFilter = body.status && body.status !== 'all' ? body.status.toLowerCase() : null;
+    const allDevices = listScopedDevicesWithMetrics(user, {
+      tenantFilter,
+      lifecycleFilter,
+      siteFilter,
+      roleFilter,
+      statusFilter
+    });
     const searchQ = String(body.search || '').trim().toLowerCase();
 
     let customGroupRow: any = null;
@@ -344,8 +476,13 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       customGroupRow = db.prepare('SELECT * FROM smart_groups WHERE id = ?').get(body.smartGroupId) as any;
     }
 
+    const customRuleSet = customGroupRow ? parseSmartGroupRuleSet(customGroupRow.criteria_json) : null;
     const advancedRules = Array.isArray(body.filters) ? body.filters.filter((r) => r && r.field) : [];
     const comb = String(body.combinator || 'AND').toUpperCase() === 'OR' ? 'OR' : 'AND';
+    const evalCache = buildSmartGroupEvalCache(
+      [...(customRuleSet?.rules || []), ...advancedRules],
+      tenantFilter
+    );
 
     const filtered = allDevices.filter((d) => {
       const state = d.lifecycle_state || 'active';
@@ -397,23 +534,20 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
         else if (body.smartGroupId === 'servers') {
           const r = String(d.device_role || '').toLowerCase();
           if (!r.includes('server') && !r.includes('controller') && !r.includes('hypervisor')) return false;
-        } else if (customGroupRow) {
-          const ruleSet = parseSmartGroupRuleSet(customGroupRow.criteria_json);
-          if (ruleSet.rules.length > 0) {
-            const ok =
-              ruleSet.combinator === 'OR'
-                ? ruleSet.rules.some((rl) => evaluateDeviceAgainstRule(d, rl))
-                : ruleSet.rules.every((rl) => evaluateDeviceAgainstRule(d, rl));
-            if (!ok) return false;
-          }
+        } else if (customRuleSet && customRuleSet.rules.length > 0) {
+          const ok =
+            customRuleSet.combinator === 'OR'
+              ? customRuleSet.rules.some((rl) => evaluateDeviceAgainstRule(d, rl, evalCache))
+              : customRuleSet.rules.every((rl) => evaluateDeviceAgainstRule(d, rl, evalCache));
+          if (!ok) return false;
         }
       }
 
       if (advancedRules.length > 0) {
         const matchesAdv =
           comb === 'OR'
-            ? advancedRules.some((rl) => evaluateDeviceAgainstRule(d, rl))
-            : advancedRules.every((rl) => evaluateDeviceAgainstRule(d, rl));
+            ? advancedRules.some((rl) => evaluateDeviceAgainstRule(d, rl, evalCache))
+            : advancedRules.every((rl) => evaluateDeviceAgainstRule(d, rl, evalCache));
         if (!matchesAdv) return false;
       }
 
@@ -656,6 +790,51 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     };
   });
 
+  async function enforceLapsDualControlApproval(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    dev: { id: string; hostname?: string | null; tenant_id?: string | null },
+    kind: 'laps' | 'bitlocker'
+  ): Promise<boolean> {
+    const query = (request.query || {}) as {
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: string;
+    };
+    const targetSummary =
+      kind === 'bitlocker'
+        ? `Reveal disk encryption recovery key on ${dev.hostname || dev.id}`
+        : `Reveal LAPS password on ${dev.hostname || dev.id}`;
+    const res: EvaluateApprovalResult = evaluateOrConsumeApproval({
+      actionKey: 'laps_reveal_export',
+      actorUser: request.auth?.user,
+      targetSummary,
+      payloadForHash: { deviceId: dev.id, kind },
+      tenantId: dev.tenant_id ?? null,
+      approvalRequestId: query.approvalRequestId,
+      soloSuperAdminBreakGlass: query.soloSuperAdminBreakGlass === 'true',
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (res.approvalRequired) {
+      reply.status(202).send({
+        approvalRequired: true,
+        approvalRequest: res.approvalRequest ?? res.request,
+        message: res.message
+      });
+      return false;
+    }
+    if (!res.approved) {
+      reply.status(res.statusCode || res.status || res.errorStatus || 403).send({
+        error:
+          res.error ||
+          res.errorMessage ||
+          res.message ||
+          'Dual-Control approval is required before revealing credentials.'
+      });
+      return false;
+    }
+    return true;
+  }
+
   // Dedicated Step-Up MFA Gated BitLocker / LUKS / FileVault Escrow Reveal Endpoint
   server.get('/api/devices/:id/bitlocker', async (request, reply) => {
     const { id } = request.params as { id: string };
@@ -666,6 +845,9 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!access.allowed || !access.device) return reply;
 
     if (!requireStepUpMfaIfEnforced(request, reply, id)) {
+      return reply;
+    }
+    if (!(await enforceLapsDualControlApproval(request, reply, access.device, 'bitlocker'))) {
       return reply;
     }
 
@@ -980,12 +1162,16 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     return { success: true, quarantined };
   });
 
-  // LAPS Vault (MFA-Gated on Reveal)
+  // LAPS Vault (MFA-Gated & Dual-Control Gated on Reveal)
   server.get('/api/devices/:id/laps', async (request, reply) => {
     const { id } = request.params as { id: string };
     const access = ensureDeviceTenantAccess(request, reply, id);
-    if (!access.allowed) return reply;
-    const query = (request.query || {}) as { reveal?: string };
+    if (!access.allowed || !access.device) return reply;
+    const query = (request.query || {}) as {
+      reveal?: string;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: string;
+    };
     const reveal = String(query.reveal || '').trim().toLowerCase() === 'true';
 
     if (reveal) {
@@ -996,6 +1182,9 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
         });
       }
       if (!requireStepUpMfaIfEnforced(request, reply, id)) {
+        return reply;
+      }
+      if (!(await enforceLapsDualControlApproval(request, reply, access.device, 'laps'))) {
         return reply;
       }
       db.prepare(`
@@ -1808,6 +1997,50 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       });
     }
     const settings = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as any;
+    const actor = getActorUsername(request);
+
+    const enforceRemoteConsentGate = (
+      consentMode: 'screen' | 'ghost'
+    ): { ok: true; requireConsent: boolean } | { ok: false } => {
+      const consentPolicy = resolveDeviceRemoteConsentPolicy(id, consentMode);
+      let requireConsent = consentPolicy.required;
+      if (requireConsent) {
+        if (body.adminBypassConsent === true) {
+          if (!isSuperAdminRole(request.auth?.user.role) && !hasUserPermission(request.auth?.user, 'remote:unattended')) {
+            reply.status(403).send({
+              success: false,
+              error: "Forbidden: missing required permission 'remote:unattended' to bypass remote consent.",
+              requiredPermission: 'remote:unattended'
+            });
+            return { ok: false };
+          }
+          requireConsent = false;
+          const reason = String(body.bypassReason || 'Unattended administrative override').trim().slice(0, 240);
+          db.prepare(`
+            INSERT INTO audit_logs (id, username, device_id, action, details)
+            VALUES (?, ?, ?, 'Remote Consent Bypassed', ?)
+          `).run(
+            `aud-cbyp-${crypto.randomUUID()}`,
+            actor,
+            id,
+            `Operator '${actor}' bypassed interactive consent on ${dev.hostname}: ${reason}`
+          );
+        } else {
+          const consentCheck = verifyApprovedConsentForMediaStart(id, consentMode, body.consentRequestId, actor);
+          if (!consentCheck.allowed) {
+            reply.status(403).send({
+              success: false,
+              consentRequired: true,
+              timeoutSec: consentPolicy.timeoutSec,
+              timeoutAction: consentPolicy.timeoutAction,
+              error: consentCheck.error || 'User consent is required before starting this remote session.'
+            });
+            return { ok: false };
+          }
+        }
+      }
+      return { ok: true, requireConsent };
+    };
 
     if (mode === 'amt_kvm' || mode === 'amt_sol') {
       if (!requireModuleEnabled('intel_amt', request, reply)) {
@@ -1826,14 +2059,24 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
                 : 'Intel vPro has not been detected or provisioned on this endpoint.'
         });
       }
+      const amtConsent = enforceRemoteConsentGate('screen');
+      if (!amtConsent.ok) {
+        return reply;
+      }
       const amtSessionId = `rsess-amt-${crypto.randomUUID().slice(0, 8)}`;
-      const amtWsPath = mode === 'amt_sol' ? `/ws/amt-sol/${id}` : `/ws/amt-kvm/${id}`;
+      const amtWsToken = issueAmtWsToken({
+        deviceId: id,
+        userId: request.auth?.user?.id || actor,
+        mode
+      });
+      const amtBasePath = mode === 'amt_sol' ? `/ws/amt-sol/${id}` : `/ws/amt-kvm/${id}`;
+      const amtWsPath = `${amtBasePath}?amtToken=${encodeURIComponent(amtWsToken)}`;
       db.prepare(`
         INSERT INTO audit_logs (id, username, device_id, action, details)
         VALUES (?, ?, ?, 'Intel vPro Out-of-Band Session Initiated', ?)
       `).run(
         `aud-amt-${crypto.randomUUID()}`,
-        getActorUsername(request),
+        actor,
         id,
         `Opened ${mode === 'amt_sol' ? 'Intel vPro Serial Console' : 'Intel vPro KVM'} session (${amtSessionId}) for ${dev.hostname}`
       );
@@ -1860,43 +2103,11 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     }
 
     const consentMode: 'screen' | 'ghost' = mode === 'ghost' ? 'ghost' : 'screen';
-    const consentPolicy = resolveDeviceRemoteConsentPolicy(id, consentMode);
-    let requireConsent = consentPolicy.required;
-    const actor = getActorUsername(request);
-
-    if (requireConsent) {
-      if (body.adminBypassConsent === true) {
-        if (!isSuperAdminRole(request.auth?.user.role) && !hasUserPermission(request.auth?.user, 'remote:unattended')) {
-          return reply.status(403).send({
-            success: false,
-            error: "Forbidden: missing required permission 'remote:unattended' to bypass remote consent.",
-            requiredPermission: 'remote:unattended'
-          });
-        }
-        requireConsent = false;
-        const reason = String(body.bypassReason || 'Unattended administrative override').trim().slice(0, 240);
-        db.prepare(`
-          INSERT INTO audit_logs (id, username, device_id, action, details)
-          VALUES (?, ?, ?, 'Remote Consent Bypassed', ?)
-        `).run(
-          `aud-cbyp-${crypto.randomUUID()}`,
-          actor,
-          id,
-          `Operator '${actor}' bypassed interactive consent on ${dev.hostname}: ${reason}`
-        );
-      } else {
-        const consentCheck = verifyApprovedConsentForMediaStart(id, consentMode, body.consentRequestId, actor);
-        if (!consentCheck.allowed) {
-          return reply.status(403).send({
-            success: false,
-            consentRequired: true,
-            timeoutSec: consentPolicy.timeoutSec,
-            timeoutAction: consentPolicy.timeoutAction,
-            error: consentCheck.error || 'User consent is required before starting this remote session.'
-          });
-        }
-      }
+    const consentResult = enforceRemoteConsentGate(consentMode);
+    if (!consentResult.ok) {
+      return reply;
     }
+    const requireConsent = consentResult.requireConsent;
 
     const nativeWssConnected = agentSocketHub.isConnected(id);
     if (nativeWssConnected) {
@@ -1907,6 +2118,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
         deviceId: id,
         mode: mediaMode,
         technician: actor,
+        ownerUserId: request.auth?.user?.id || null,
         recordingEnabled: Boolean(settings.session_recording_enabled)
       });
 

@@ -5,6 +5,7 @@ import { fetchWsTicket } from '../services/api.js';
 interface AmtKvmCanvasProps {
   deviceId: string;
   hostname: string;
+  amtToken?: string | null;
 }
 
 type RfbPhase =
@@ -88,7 +89,12 @@ function mapDomKeyToX11Keysym(key: string): number {
 /**
  * Interactive Intel AMT Hardware KVMR (RFB 3.8/4.0) HTML5 canvas client over `/ws/amt-kvm/:deviceId`.
  */
-const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({ deviceId, hostname, onRetry }) => {
+const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({
+  deviceId,
+  hostname,
+  amtToken,
+  onRetry
+}) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const fbDimRef = useRef<{ w: number; h: number }>({ w: 800, h: 600 });
@@ -155,15 +161,19 @@ const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({ 
     btnMaskRef.current = 0;
 
     (async () => {
-      let query = '';
+      const queryParts: string[] = [];
       try {
         const tk = await fetchWsTicket();
-        if (tk?.ticket) query = `?ticket=${encodeURIComponent(tk.ticket)}`;
+        if (tk?.ticket) queryParts.push(`ticket=${encodeURIComponent(tk.ticket)}`);
       } catch {
         // Proceed without ticket if ticket endpoint fails; server will enforce auth
       }
+      if (amtToken) {
+        queryParts.push(`amtToken=${encodeURIComponent(amtToken)}`);
+      }
       if (cancelled) return;
 
+      const query = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${wsProto}//${window.location.host}/ws/amt-kvm/${encodeURIComponent(deviceId)}${query}`);
       ws.binaryType = 'arraybuffer';
@@ -691,7 +701,7 @@ const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({ 
         // Ignore WebSocket close errors on unmount
       }
     };
-  }, [deviceId, hostname]);
+  }, [deviceId, hostname, amtToken]);
 
   const toCanvasPoint = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -814,13 +824,14 @@ const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({ 
   );
 };
 
-export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname }) => {
+export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname, amtToken }) => {
   const [retrySeq, setRetrySeq] = useState(0);
   return (
     <AmtKvmSession
-      key={`${deviceId}:${retrySeq}`}
+      key={`${deviceId}:${retrySeq}:${amtToken || ''}`}
       deviceId={deviceId}
       hostname={hostname}
+      amtToken={amtToken}
       onRetry={() => setRetrySeq((s) => s + 1)}
     />
   );

@@ -21,22 +21,433 @@ import {
   getAllowedTenantIds,
   canUserRunScriptRole,
   getActorUsername,
-  hasUserPermission
+  hasUserPermission,
+  hydrateUserRow
 } from '../../services/auth/index.js';
+import {
+  evaluateOrConsumeApproval,
+  isScriptApprovalChangeWeakening,
+  isSuperAdminHumanUser,
+  registerApprovalExecutor,
+  resolveEffectiveScriptApprovalPolicy,
+  SCRIPT_APPROVAL_MODES,
+  validateApprovalRulePolicy,
+  type ApprovalMode,
+  type ScriptApprovalMode
+} from '../../services/approvals/index.js';
 import {
   safeJsonParse,
   ensureDeviceTenantAccess,
   requireStepUpMfaIfEnforced
 } from './middleware.js';
 
+function formatScriptRow(s: any) {
+  return {
+    ...s,
+    parameters_schema: safeJsonParse<any[]>(s.parameters_schema_json, [])
+  };
+}
+
+function insertScriptRecord(fields: {
+  id?: string;
+  name: string;
+  description: string;
+  language: string;
+  code: string;
+  category: string;
+  enabled: number;
+  required_role: string;
+  tenant_id: string | null;
+  parameters_schema_json: string;
+  custom_field_key: string;
+  custom_field_mode: string;
+  custom_field_pattern: string;
+  approval_mode: ScriptApprovalMode;
+  approval_required_count: number;
+  change_note?: string;
+}, actorUsername: string) {
+  const id = fields.id || `scr-custom-${crypto.randomUUID().slice(0, 8)}`;
+  db.prepare(`
+    INSERT INTO scripts (
+      id, name, description, language, code, category, enabled, required_role, is_builtin, tenant_id,
+      parameters_schema_json, custom_field_key, custom_field_mode, custom_field_pattern,
+      approval_mode, approval_required_count
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    fields.name,
+    fields.description,
+    fields.language,
+    fields.code,
+    fields.category,
+    fields.enabled,
+    fields.required_role,
+    fields.tenant_id,
+    fields.parameters_schema_json,
+    fields.custom_field_key,
+    fields.custom_field_mode,
+    fields.custom_field_pattern,
+    fields.approval_mode,
+    fields.approval_required_count
+  );
+  recordScriptVersion({
+    scriptId: id,
+    name: fields.name,
+    language: fields.language,
+    code: fields.code,
+    changeNote: fields.change_note || 'Initial version',
+    createdBy: actorUsername
+  });
+  return { success: true, id, script: formatScriptRow(db.prepare('SELECT * FROM scripts WHERE id = ?').get(id)) };
+}
+
+function updateScriptRecord(existing: any, fields: {
+  name: string | null;
+  description: string | null;
+  language: string | null;
+  code: string | null;
+  category: string | null;
+  enabled: number | null;
+  required_role: string | null;
+  tenant_id: string | null;
+  parameters_schema_json: string | null;
+  custom_field_key: string | null;
+  custom_field_mode: string | null;
+  custom_field_pattern: string | null;
+  approval_mode: ScriptApprovalMode | null;
+  approval_required_count: number | null;
+  change_note?: string;
+}, actorUsername: string) {
+  ensureInitialScriptVersion(existing);
+
+  db.prepare(`
+    UPDATE scripts SET
+      name = COALESCE(?, name),
+      description = COALESCE(?, description),
+      language = COALESCE(?, language),
+      code = COALESCE(?, code),
+      category = COALESCE(?, category),
+      enabled = COALESCE(?, enabled),
+      required_role = COALESCE(?, required_role),
+      tenant_id = ?,
+      parameters_schema_json = COALESCE(?, parameters_schema_json),
+      custom_field_key = COALESCE(?, custom_field_key),
+      custom_field_mode = COALESCE(?, custom_field_mode),
+      custom_field_pattern = COALESCE(?, custom_field_pattern),
+      approval_mode = COALESCE(?, approval_mode),
+      approval_required_count = COALESCE(?, approval_required_count),
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(
+    fields.name,
+    fields.description,
+    fields.language,
+    fields.code,
+    fields.category,
+    fields.enabled,
+    fields.required_role,
+    fields.tenant_id,
+    fields.parameters_schema_json,
+    fields.custom_field_key,
+    fields.custom_field_mode,
+    fields.custom_field_pattern,
+    fields.approval_mode,
+    fields.approval_required_count,
+    existing.id
+  );
+
+  const updatedRow = db.prepare('SELECT * FROM scripts WHERE id = ?').get(existing.id) as any;
+  if (
+    (fields.code !== null && fields.code !== existing.code) ||
+    (fields.language !== null && fields.language !== existing.language) ||
+    (fields.name !== null && fields.name !== existing.name)
+  ) {
+    recordScriptVersion({
+      scriptId: existing.id,
+      name: updatedRow?.name || existing.name,
+      language: updatedRow?.language || existing.language,
+      code: updatedRow?.code || existing.code,
+      changeNote: fields.change_note || 'Script updated',
+      createdBy: actorUsername
+    });
+  }
+  return { success: true, script: formatScriptRow(updatedRow) };
+}
+
+/**
+ * Applies an approved Dual-Control script creation or policy-weakening update payload.
+ */
+export function applyApprovedScriptPolicyPayload(payload: any, actorUsername: string): any {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Invalid dual-control script payload.');
+  }
+  if (payload.kind === 'script_policy_create') {
+    return insertScriptRecord(payload.fields, actorUsername);
+  }
+  if (payload.kind === 'script_policy_update') {
+    const existing = db.prepare('SELECT * FROM scripts WHERE id = ?').get(payload.scriptId) as any;
+    if (!existing) {
+      throw new Error(`Script '${payload.scriptId}' not found.`);
+    }
+    return updateScriptRecord(existing, payload.fields, actorUsername);
+  }
+  throw new Error(`Unsupported script dual-control payload kind '${payload.kind}'.`);
+}
+
+/**
+ * Dispatches a script across target device IDs and records execution and audit logs.
+ * Shared by both direct script runs and approved Dual-Control script executions.
+ */
+export async function executeScriptOnTargetDevices(params: {
+  script: any;
+  targetDeviceIds: string[];
+  runAs: 'system' | 'user';
+  runtimeParams: Record<string, string>;
+  actorUsername: string;
+  actingUser?: any;
+}): Promise<
+  | { ok: true; success: true; dispatchedCount: number; executionId: string; output: string }
+  | { ok: false; status: number; error: string }
+> {
+  const { script, targetDeviceIds, runAs, runtimeParams, actorUsername, actingUser } = params;
+  const outputs: string[] = [];
+  let dispatchedCount = 0;
+
+  const signingSettings = (db
+    .prepare('SELECT code_signing_enabled, code_signing_sign_scripts, code_signing_strict_verify FROM settings WHERE id = 1')
+    .get() || {}) as {
+    code_signing_enabled?: number;
+    code_signing_sign_scripts?: number;
+    code_signing_strict_verify?: number;
+  };
+
+  const insertExec = db.prepare(`
+    INSERT INTO script_executions (
+      id, script_id, script_name, device_id, hostname, run_as, params_json, status, exit_code, output, stdout, stderr, duration_ms, triggered_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const insertAudit = db.prepare(`
+    INSERT INTO audit_logs (id, username, device_id, action, details)
+    VALUES (?, ?, ?, 'Script Executed', ?)
+  `);
+
+  for (const devId of targetDeviceIds) {
+    const dev = db.prepare('SELECT * FROM devices WHERE id = ?').get(devId) as any;
+    if (!dev) continue;
+    if (actingUser && !canUserAccessTenant(actingUser, dev.tenant_id)) continue;
+
+    const shellLang: 'powershell' | 'bash' | 'python' | 'batch' =
+      script.language === 'bash'
+        ? 'bash'
+        : script.language === 'python'
+          ? 'python'
+          : script.language === 'batch' || script.language === 'cmd'
+            ? 'batch'
+            : 'powershell';
+
+    // Bind parameters strictly via VITRINE_PARAM_* environment variables (NEVER string-substitute raw user text into code!)
+    const rawEnvVars = buildSafeScriptEnvParams(script.parameters_schema_json, {
+      ...runtimeParams,
+      HOSTNAME: dev.hostname,
+      IP_ADDRESS: dev.ip_address,
+      DEVICE_ID: dev.id,
+      TENANT_ID: dev.tenant_id
+    });
+    const customFieldRows = db
+      .prepare(`
+        SELECT d.key, d.field_type, v.value
+        FROM custom_field_definitions d
+        JOIN custom_field_values v ON d.id = v.field_id
+        WHERE v.entity_id = ? AND d.field_type != 'secret' AND (d.tenant_id IS NULL OR d.tenant_id = ?)
+      `)
+      .all(dev.id, dev.tenant_id) as Array<{ key: string; value?: string | null }>;
+    const customFieldsMap: Record<string, string> = {};
+    for (const cf of customFieldRows) {
+      if (cf.key) customFieldsMap[cf.key] = String(cf.value ?? '');
+    }
+    const envVars = resolveVitrineScriptEnvTokens(rawEnvVars, {
+      id: dev.id,
+      hostname: dev.hostname,
+      tenant_id: dev.tenant_id,
+      customFields: customFieldsMap
+    });
+    const secretParamKeys = new Set<string>();
+    for (const def of safeJsonParse<Array<{ name?: string; type?: string }>>(script.parameters_schema_json, [])) {
+      if (def?.name && (def.type === 'secret' || /pass|secret|token|key|pwd/i.test(def.name))) {
+        secretParamKeys.add(def.name.toLowerCase());
+      }
+    }
+    const redactedRuntimeParams: Record<string, unknown> = {};
+    for (const [pk, pv] of Object.entries(runtimeParams)) {
+      if (secretParamKeys.has(pk.toLowerCase()) || /pass|secret|token|key|pwd/i.test(pk)) {
+        redactedRuntimeParams[pk] = pv ? '••••••••' : '';
+      } else {
+        redactedRuntimeParams[pk] = pv;
+      }
+    }
+    const safeRenderedCode = String(script.code || '');
+
+    let bridgeCommand = safeRenderedCode;
+    let companionTaskCode = safeRenderedCode;
+    let bridgeShell: 'powershell' | 'bash' | 'batch' =
+      shellLang === 'bash' ? 'bash' : shellLang === 'batch' ? 'batch' : 'powershell';
+
+    if (shellLang === 'python') {
+      const b64Py = Buffer.from(safeRenderedCode, 'utf8').toString('base64');
+      if (dev.os_type === 'windows') {
+        bridgeShell = 'powershell';
+        bridgeCommand = `$pyCode = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64Py}')); if (Get-Command py -ErrorAction SilentlyContinue) { $pyCode | py -3 - } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { $pyCode | python3 - } else { $pyCode | python - }`;
+      } else {
+        bridgeShell = 'bash';
+        bridgeCommand = `if command -v python3 >/dev/null 2>&1; then printf '%s' '${b64Py}' | (base64 -d 2>/dev/null || base64 -D) | python3 -; else printf '%s' '${b64Py}' | (base64 -d 2>/dev/null || base64 -D) | python -; fi`;
+      }
+    } else if (
+      dev.os_type === 'windows' &&
+      shellLang === 'powershell' &&
+      signingSettings.code_signing_enabled &&
+      signingSettings.code_signing_sign_scripts
+    ) {
+      const signedWrap = await codeSigningService.wrapPowerShellExecutionIfSigningEnabled(
+        safeRenderedCode,
+        Boolean(signingSettings.code_signing_strict_verify)
+      );
+      if (signedWrap.error && signingSettings.code_signing_strict_verify) {
+        return {
+          ok: false,
+          status: 502,
+          error: `Code signing policy blocked unsigned PowerShell execution: ${signedWrap.error}`
+        };
+      }
+      bridgeCommand = signedWrap.command;
+      if (signedWrap.signed) {
+        companionTaskCode = signedWrap.command;
+      }
+    }
+
+    const execId = `exec-${crypto.randomUUID().slice(0, 8)}`;
+    const startMs = Date.now();
+    const execRes = await meshBridge.executeCommandOnNode(dev.id, bridgeCommand, {
+      runAs,
+      shell: bridgeShell,
+      timeoutMs: 12_000,
+      env: envVars,
+      executionId: execId
+    });
+    const durationMs = Date.now() - startMs;
+
+    const isQueuedCompanion = Boolean(execRes.queued || execRes.output.startsWith('[Vitrine Companion Queue]'));
+    let statusLabel = isQueuedCompanion
+      ? 'Queued (Companion)'
+      : execRes.exitCode === 0
+        ? execRes.live
+          ? 'Completed (Live)'
+          : 'Queued'
+        : 'Failed';
+
+    if (!execRes.live && !isQueuedCompanion && dev.companion_installed) {
+      const taskId = `task-${crypto.randomUUID().slice(0, 10)}`;
+      const payloadStr = JSON.stringify({
+        scriptId: script.id,
+        executionId: execId,
+        language: shellLang,
+        shell: shellLang,
+        code: companionTaskCode,
+        env: envVars,
+        runAs
+      });
+      db.prepare(`
+        INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status)
+        VALUES (?, ?, 'script', ?, 'queued')
+      `).run(taskId, dev.id, payloadStr);
+      agentSocketHub.dispatchTaskIfConnected(dev.id, { id: taskId, task_type: 'script', payload_json: payloadStr });
+      statusLabel = 'Queued (Companion)';
+    }
+
+    insertExec.run(
+      execId,
+      script.id,
+      script.name,
+      dev.id,
+      dev.hostname,
+      runAs,
+      JSON.stringify(redactedRuntimeParams),
+      statusLabel,
+      execRes.live ? (execRes.exitCode ?? 0) : -1,
+      execRes.output,
+      execRes.live && execRes.exitCode === 0 ? execRes.output : '',
+      execRes.live && execRes.exitCode !== 0 ? execRes.output : '',
+      durationMs,
+      actorUsername
+    );
+    insertAudit.run(
+      `aud-scr-${crypto.randomUUID()}`,
+      actorUsername,
+      dev.id,
+      `Executed "${script.name}" as ${runAs.toUpperCase()} (${statusLabel})`
+    );
+
+    if (execRes.live && execRes.exitCode === 0 && execRes.output) {
+      ingestScriptCustomFieldsFromOutput(dev.id, execRes.output, script);
+    }
+
+    outputs.push(`[${dev.hostname}] ${execRes.output}`);
+    dispatchedCount++;
+  }
+
+  return {
+    ok: true,
+    success: true,
+    dispatchedCount,
+    executionId: `batch-${crypto.randomUUID().slice(0, 8)}`,
+    output: outputs.join('\n') || 'No eligible online devices matched.'
+  };
+}
+
 export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
   // ============================================================================
   // Centralized Scripting Library & Execution Ledger (Typed Params, Zero Injection)
   // ============================================================================
-  const formatScriptRow = (s: any) => ({
-    ...s,
-    parameters_schema: safeJsonParse<any[]>(s.parameters_schema_json, [])
-  });
+  const runApprovedScriptExecutor = async (reqRow: any) => {
+    const payload = reqRow.payload || safeJsonParse<any>(reqRow.payload_json, null);
+    if (!payload?.scriptId || !Array.isArray(payload.deviceIds)) {
+      throw new Error('Invalid approved script execution payload.');
+    }
+    const script = db.prepare('SELECT * FROM scripts WHERE id = ?').get(payload.scriptId) as any;
+    if (!script) {
+      throw new Error('Target script no longer exists.');
+    }
+    if (!script.enabled) {
+      throw new Error(`Script "${script.name}" is currently disabled.`);
+    }
+    const requesterRow = db.prepare('SELECT * FROM users WHERE id = ?').get(reqRow.requester_user_id) as any;
+    const actingUser = requesterRow ? hydrateUserRow(requesterRow) : undefined;
+    if (actingUser && !canUserRunScriptRole(actingUser.role || '', script.required_role)) {
+      throw new Error(`Requester lacks permission to run script "${script.name}".`);
+    }
+    const res = await executeScriptOnTargetDevices({
+      script,
+      targetDeviceIds: payload.deviceIds,
+      runAs: payload.runAs === 'user' ? 'user' : 'system',
+      runtimeParams: payload.params && typeof payload.params === 'object' ? payload.params : {},
+      actorUsername: String(reqRow.requester_username || 'system'),
+      actingUser
+    });
+    if (!res.ok) {
+      const err = new Error(res.error) as Error & { statusCode?: number };
+      err.statusCode = res.status;
+      throw err;
+    }
+    return {
+      success: true,
+      dispatchedCount: res.dispatchedCount,
+      executionId: res.executionId,
+      output: res.output
+    };
+  };
+
+  registerApprovalExecutor('bulk_script_run', runApprovedScriptExecutor);
+  registerApprovalExecutor('script_run_default', runApprovedScriptExecutor);
 
   const resolveScriptParametersSchemaJson = (body: Record<string, any>): string | null => {
     const raw = body.parameters_schema !== undefined ? body.parameters_schema : body.parameters_schema_json;
@@ -164,39 +575,92 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
       return reply.status(403).send({ error: 'Scoped accounts cannot create global (all-tenant) scripts.' });
     }
 
-    const id = `scr-custom-${crypto.randomUUID().slice(0, 8)}`;
-    const paramsSchemaJson = resolveScriptParametersSchemaJson(body) ?? '[]';
+    const isHumanSuperAdmin = Boolean(isSuperAdminHumanUser(user) && !request.auth?.isApiKey);
+    const nextApprovalMode = (
+      body.approval_mode !== undefined ? String(body.approval_mode).trim().toLowerCase() : 'inherit'
+    ) as ScriptApprovalMode;
+    if (!SCRIPT_APPROVAL_MODES.has(nextApprovalMode)) {
+      return reply.status(400).send({
+        error: "Invalid approval_mode. Allowed values: 'inherit', 'none', 'single_super_admin', 'multi_admin', 'multi_super_admin'."
+      });
+    }
+    const nextApprovalCount =
+      body.approval_required_count !== undefined ? Number(body.approval_required_count) : 1;
+    if (!Number.isInteger(nextApprovalCount) || nextApprovalCount < 1 || nextApprovalCount > 20) {
+      return reply.status(400).send({ error: 'approval_required_count must be an integer between 1 and 20.' });
+    }
+    if ((nextApprovalMode !== 'inherit' || nextApprovalCount !== 1) && !isHumanSuperAdmin) {
+      return reply.status(403).send({
+        error: 'Only MSP Super Admins (human session) may set non-default script approval policies.'
+      });
+    }
+    if (nextApprovalMode !== 'inherit' && nextApprovalMode !== 'none') {
+      const policyValidation = validateApprovalRulePolicy({
+        actionKey: 'script_run_default',
+        category: 'admin_action',
+        enabled: true,
+        approvalMode: nextApprovalMode as ApprovalMode,
+        requiredApprovals: nextApprovalCount
+      });
+      if (!policyValidation.ok) {
+        return reply.status(policyValidation.status || 400).send({ error: policyValidation.error });
+      }
+    }
 
-    db.prepare(`
-      INSERT INTO scripts (
-        id, name, description, language, code, category, enabled, required_role, is_builtin, tenant_id,
-        parameters_schema_json, custom_field_key, custom_field_mode, custom_field_pattern
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      body.name.trim(),
-      body.description || '',
-      body.language || 'powershell',
-      body.code,
-      body.category || 'Maintenance',
-      body.enabled != null ? (body.enabled ? 1 : 0) : 1,
-      isSuperAdminRole(user?.role) ? body.required_role || 'technician' : 'technician',
-      tenantId,
-      paramsSchemaJson,
-      body.custom_field_key ? String(body.custom_field_key).trim() : '',
-      body.custom_field_mode ? String(body.custom_field_mode).trim() : 'markers',
-      body.custom_field_pattern ? String(body.custom_field_pattern) : ''
-    );
-    recordScriptVersion({
-      scriptId: id,
+    const paramsSchemaJson = resolveScriptParametersSchemaJson(body) ?? '[]';
+    const fields = {
       name: body.name.trim(),
+      description: body.description || '',
       language: body.language || 'powershell',
       code: body.code,
-      changeNote: body.change_note || 'Initial version',
-      createdBy: getActorUsername(request)
-    });
-    return { success: true, id, script: formatScriptRow(db.prepare('SELECT * FROM scripts WHERE id = ?').get(id)) };
+      category: body.category || 'Maintenance',
+      enabled: body.enabled != null ? (body.enabled ? 1 : 0) : 1,
+      required_role: isSuperAdminRole(user?.role) ? body.required_role || 'technician' : 'technician',
+      tenant_id: tenantId,
+      parameters_schema_json: paramsSchemaJson,
+      custom_field_key: body.custom_field_key ? String(body.custom_field_key).trim() : '',
+      custom_field_mode: body.custom_field_mode ? String(body.custom_field_mode).trim() : 'markers',
+      custom_field_pattern: body.custom_field_pattern ? String(body.custom_field_pattern) : '',
+      approval_mode: nextApprovalMode,
+      approval_required_count: nextApprovalCount,
+      change_note: body.change_note || 'Initial version'
+    };
+
+    if (
+      isScriptApprovalChangeWeakening({
+        prevMode: null,
+        prevCount: null,
+        nextMode: nextApprovalMode,
+        nextCount: nextApprovalCount
+      })
+    ) {
+      const evalRes = evaluateOrConsumeApproval({
+        actionKey: 'dual_control_config',
+        actorUser: user,
+        targetSummary: `Create script '${fields.name}' with weakened approval policy (${nextApprovalMode})`,
+        payloadForHash: { kind: 'script_policy_create', fields },
+        tenantId,
+        approvalRequestId: body.approvalRequestId || null,
+        soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+        mfaVerified: Boolean(request.auth?.mfaVerified)
+      });
+      if (!evalRes.approved) {
+        if (evalRes.approvalRequired) {
+          return reply.status(202).send({
+            success: false,
+            approvalRequired: true,
+            approvalRequest: evalRes.request,
+            message: `Dual-Control approval required before weakening script approval policy below global defaults (request ${evalRes.request?.id}).`
+          });
+        }
+        return reply.status(evalRes.errorStatus || 403).send({
+          success: false,
+          error: evalRes.errorMessage || 'Dual-Control approval check failed.'
+        });
+      }
+    }
+
+    return insertScriptRecord(fields, getActorUsername(request));
   });
 
   server.put('/api/scripts/:id', async (request, reply) => {
@@ -237,6 +701,44 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
     }
 
+    const isHumanSuperAdmin = Boolean(isSuperAdminHumanUser(user) && !request.auth?.isApiKey);
+    const prevApprovalMode = String(existing.approval_mode || 'inherit').trim().toLowerCase() as ScriptApprovalMode;
+    const prevApprovalCount = Math.max(1, Number(existing.approval_required_count ?? 1) || 1);
+    const nextApprovalMode = (
+      body.approval_mode !== undefined ? String(body.approval_mode).trim().toLowerCase() : prevApprovalMode
+    ) as ScriptApprovalMode;
+    if (!SCRIPT_APPROVAL_MODES.has(nextApprovalMode)) {
+      return reply.status(400).send({
+        error: "Invalid approval_mode. Allowed values: 'inherit', 'none', 'single_super_admin', 'multi_admin', 'multi_super_admin'."
+      });
+    }
+    const nextApprovalCount =
+      body.approval_required_count !== undefined ? Number(body.approval_required_count) : prevApprovalCount;
+    if (!Number.isInteger(nextApprovalCount) || nextApprovalCount < 1 || nextApprovalCount > 20) {
+      return reply.status(400).send({ error: 'approval_required_count must be an integer between 1 and 20.' });
+    }
+    if ((nextApprovalMode !== prevApprovalMode || nextApprovalCount !== prevApprovalCount) && !isHumanSuperAdmin) {
+      return reply.status(403).send({
+        error: 'Only MSP Super Admins (human session) may modify script approval policies.'
+      });
+    }
+    if (
+      (nextApprovalMode !== prevApprovalMode || nextApprovalCount !== prevApprovalCount) &&
+      nextApprovalMode !== 'inherit' &&
+      nextApprovalMode !== 'none'
+    ) {
+      const policyValidation = validateApprovalRulePolicy({
+        actionKey: 'script_run_default',
+        category: 'admin_action',
+        enabled: true,
+        approvalMode: nextApprovalMode as ApprovalMode,
+        requiredApprovals: nextApprovalCount
+      });
+      if (!policyValidation.ok) {
+        return reply.status(policyValidation.status || 400).send({ error: policyValidation.error });
+      }
+    }
+
     if (existing.is_builtin && body.code !== undefined && body.code !== existing.code) {
       if (!isSuperAdminRole(user?.role)) {
         return reply.status(403).send({ error: 'Only MSP Super Admins may modify built-in baseline scripts.' });
@@ -247,55 +749,61 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
     }
 
     const nextSchemaJson = resolveScriptParametersSchemaJson(body);
-    ensureInitialScriptVersion(existing);
+    const updateFields = {
+      name: body.name ?? null,
+      description: body.description ?? null,
+      language: body.language ?? null,
+      code: body.code ?? null,
+      category: body.category ?? null,
+      enabled: body.enabled != null ? (body.enabled ? 1 : 0) : null,
+      required_role: isSuperAdminRole(user?.role) ? body.required_role ?? null : null,
+      tenant_id: nextTenantId,
+      parameters_schema_json: nextSchemaJson,
+      custom_field_key: body.custom_field_key !== undefined ? String(body.custom_field_key || '').trim() : null,
+      custom_field_mode: body.custom_field_mode !== undefined ? String(body.custom_field_mode || 'markers').trim() : null,
+      custom_field_pattern: body.custom_field_pattern !== undefined ? String(body.custom_field_pattern || '') : null,
+      approval_mode: body.approval_mode !== undefined ? nextApprovalMode : null,
+      approval_required_count: body.approval_required_count !== undefined ? nextApprovalCount : null,
+      change_note: body.change_note || 'Script updated'
+    };
 
-    db.prepare(`
-      UPDATE scripts SET
-        name = COALESCE(?, name),
-        description = COALESCE(?, description),
-        language = COALESCE(?, language),
-        code = COALESCE(?, code),
-        category = COALESCE(?, category),
-        enabled = COALESCE(?, enabled),
-        required_role = COALESCE(?, required_role),
-        tenant_id = ?,
-        parameters_schema_json = COALESCE(?, parameters_schema_json),
-        custom_field_key = COALESCE(?, custom_field_key),
-        custom_field_mode = COALESCE(?, custom_field_mode),
-        custom_field_pattern = COALESCE(?, custom_field_pattern),
-        updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(
-      body.name ?? null,
-      body.description ?? null,
-      body.language ?? null,
-      body.code ?? null,
-      body.category ?? null,
-      body.enabled != null ? (body.enabled ? 1 : 0) : null,
-      isSuperAdminRole(user?.role) ? body.required_role ?? null : null,
-      nextTenantId,
-      nextSchemaJson,
-      body.custom_field_key !== undefined ? String(body.custom_field_key || '').trim() : null,
-      body.custom_field_mode !== undefined ? String(body.custom_field_mode || 'markers').trim() : null,
-      body.custom_field_pattern !== undefined ? String(body.custom_field_pattern || '') : null,
-      id
-    );
-    const updatedRow = db.prepare('SELECT * FROM scripts WHERE id = ?').get(id) as any;
     if (
-      (body.code !== undefined && body.code !== existing.code) ||
-      (body.language !== undefined && body.language !== existing.language) ||
-      (body.name !== undefined && body.name !== existing.name)
+      (nextApprovalMode !== prevApprovalMode || nextApprovalCount !== prevApprovalCount) &&
+      isScriptApprovalChangeWeakening({
+        prevMode: prevApprovalMode,
+        prevCount: prevApprovalCount,
+        nextMode: nextApprovalMode,
+        nextCount: nextApprovalCount
+      })
     ) {
-      recordScriptVersion({
+      const evalRes = evaluateOrConsumeApproval({
+        actionKey: 'dual_control_config',
+        actorUser: user,
         scriptId: id,
-        name: updatedRow?.name || existing.name,
-        language: updatedRow?.language || existing.language,
-        code: updatedRow?.code || existing.code,
-        changeNote: body.change_note || 'Script updated',
-        createdBy: getActorUsername(request)
+        targetSummary: `Weaken approval policy on script '${existing.name}' (${prevApprovalMode}/${prevApprovalCount} -> ${nextApprovalMode}/${nextApprovalCount})`,
+        payloadForHash: { kind: 'script_policy_update', scriptId: id, fields: updateFields },
+        tenantId: nextTenantId,
+        approvalRequestId: body.approvalRequestId || null,
+        soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+        mfaVerified: Boolean(request.auth?.mfaVerified)
       });
+      if (!evalRes.approved) {
+        if (evalRes.approvalRequired) {
+          return reply.status(202).send({
+            success: false,
+            approvalRequired: true,
+            approvalRequest: evalRes.request,
+            message: `Dual-Control approval required before weakening script approval policy (request ${evalRes.request?.id}).`
+          });
+        }
+        return reply.status(evalRes.errorStatus || 403).send({
+          success: false,
+          error: evalRes.errorMessage || 'Dual-Control approval check failed.'
+        });
+      }
     }
-    return { success: true, script: formatScriptRow(updatedRow) };
+
+    return updateScriptRecord(existing, updateFields, getActorUsername(request));
   });
 
   server.delete('/api/scripts/:id', async (request, reply) => {
@@ -328,6 +836,8 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
       smartGroupId?: string;
       params?: Record<string, string>;
       runAs?: 'system' | 'user';
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
     };
     const user = request.auth?.user;
     const script = db.prepare('SELECT * FROM scripts WHERE id = ?').get(id) as any;
@@ -350,12 +860,16 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
         ...(typeof body.deviceId === 'string' && body.deviceId.trim() ? [body.deviceId.trim()] : [])
       ])
     );
+    const resolvedTenants = new Set<string>();
     for (const reqDevId of explicitDeviceIds) {
       const devCheck = db.prepare('SELECT id, tenant_id FROM devices WHERE id = ?').get(reqDevId) as
         | { id: string; tenant_id: string }
         | undefined;
-      if (devCheck && !canUserAccessTenant(user, devCheck.tenant_id)) {
-        return reply.status(403).send({ error: 'Forbidden: target endpoint is outside your tenant scope.' });
+      if (devCheck) {
+        if (!canUserAccessTenant(user, devCheck.tenant_id)) {
+          return reply.status(403).send({ error: 'Forbidden: target endpoint is outside your tenant scope.' });
+        }
+        if (devCheck.tenant_id) resolvedTenants.add(devCheck.tenant_id);
       }
     }
 
@@ -371,6 +885,9 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
       const matched = evaluateSmartGroupDevices(sg.criteria_json, sg.tenant_id).filter((m) =>
         canUserAccessTenant(user, m.tenant_id)
       );
+      for (const m of matched) {
+        if (m.tenant_id) resolvedTenants.add(m.tenant_id);
+      }
       targetDeviceIds = Array.from(new Set([...targetDeviceIds, ...matched.map((m) => m.id)]));
     }
     if (targetDeviceIds.length === 0) {
@@ -385,194 +902,73 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
       });
     }
     const runtimeParams = body.params && typeof body.params === 'object' ? body.params : {};
-    const actor = getActorUsername(request);
-    const outputs: string[] = [];
-    let dispatchedCount = 0;
+    const sortedDeviceIds = [...targetDeviceIds].sort();
+    const effectivePolicy = resolveEffectiveScriptApprovalPolicy(script, sortedDeviceIds.length);
+    const singleTenantId =
+      resolvedTenants.size === 1
+        ? Array.from(resolvedTenants)[0]
+        : script.tenant_id && script.tenant_id !== 'all'
+          ? script.tenant_id
+          : null;
 
-    const signingSettings = (db
-      .prepare('SELECT code_signing_enabled, code_signing_sign_scripts, code_signing_strict_verify FROM settings WHERE id = 1')
-      .get() || {}) as {
-      code_signing_enabled?: number;
-      code_signing_sign_scripts?: number;
-      code_signing_strict_verify?: number;
-    };
-
-    const insertExec = db.prepare(`
-      INSERT INTO script_executions (
-        id, script_id, script_name, device_id, hostname, run_as, params_json, status, exit_code, output, stdout, stderr, duration_ms, triggered_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    const insertAudit = db.prepare(`
-      INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, ?, ?, 'Script Executed', ?)
-    `);
-
-    for (const devId of targetDeviceIds) {
-      const dev = db.prepare('SELECT * FROM devices WHERE id = ?').get(devId) as any;
-      if (!dev || !canUserAccessTenant(user, dev.tenant_id)) continue;
-
-      const shellLang: 'powershell' | 'bash' | 'python' | 'batch' =
-        script.language === 'bash'
-          ? 'bash'
-          : script.language === 'python'
-            ? 'python'
-            : script.language === 'batch' || script.language === 'cmd'
-              ? 'batch'
-              : 'powershell';
-
-      // Bind parameters strictly via VITRINE_PARAM_* environment variables (NEVER string-substitute raw user text into code!)
-      const rawEnvVars = buildSafeScriptEnvParams(script.parameters_schema_json, {
-        ...runtimeParams,
-        HOSTNAME: dev.hostname,
-        IP_ADDRESS: dev.ip_address,
-        DEVICE_ID: dev.id,
-        TENANT_ID: dev.tenant_id
-      });
-      const customFieldRows = db
-        .prepare(`
-          SELECT d.key, d.field_type, v.value
-          FROM custom_field_definitions d
-          JOIN custom_field_values v ON d.id = v.field_id
-          WHERE v.entity_id = ? AND d.field_type != 'secret' AND (d.tenant_id IS NULL OR d.tenant_id = ?)
-        `)
-        .all(dev.id, dev.tenant_id) as Array<{ key: string; value?: string | null }>;
-      const customFieldsMap: Record<string, string> = {};
-      for (const cf of customFieldRows) {
-        if (cf.key) customFieldsMap[cf.key] = String(cf.value ?? '');
-      }
-      const envVars = resolveVitrineScriptEnvTokens(rawEnvVars, {
-        id: dev.id,
-        hostname: dev.hostname,
-        tenant_id: dev.tenant_id,
-        customFields: customFieldsMap
-      });
-      const secretParamKeys = new Set<string>();
-      for (const def of safeJsonParse<Array<{ name?: string; type?: string }>>(script.parameters_schema_json, [])) {
-        if (def?.name && (def.type === 'secret' || /pass|secret|token|key|pwd/i.test(def.name))) {
-          secretParamKeys.add(def.name.toLowerCase());
-        }
-      }
-      const redactedRuntimeParams: Record<string, unknown> = {};
-      for (const [pk, pv] of Object.entries(runtimeParams)) {
-        if (secretParamKeys.has(pk.toLowerCase()) || /pass|secret|token|key|pwd/i.test(pk)) {
-          redactedRuntimeParams[pk] = pv ? '••••••••' : '';
-        } else {
-          redactedRuntimeParams[pk] = pv;
-        }
-      }
-      const safeRenderedCode = String(script.code || '');
-
-      let bridgeCommand = safeRenderedCode;
-      let companionTaskCode = safeRenderedCode;
-      let bridgeShell: 'powershell' | 'bash' | 'batch' =
-        shellLang === 'bash' ? 'bash' : shellLang === 'batch' ? 'batch' : 'powershell';
-
-      if (shellLang === 'python') {
-        const b64Py = Buffer.from(safeRenderedCode, 'utf8').toString('base64');
-        if (dev.os_type === 'windows') {
-          bridgeShell = 'powershell';
-          bridgeCommand = `$pyCode = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64Py}')); if (Get-Command py -ErrorAction SilentlyContinue) { $pyCode | py -3 - } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { $pyCode | python3 - } else { $pyCode | python - }`;
-        } else {
-          bridgeShell = 'bash';
-          bridgeCommand = `if command -v python3 >/dev/null 2>&1; then printf '%s' '${b64Py}' | (base64 -d 2>/dev/null || base64 -D) | python3 -; else printf '%s' '${b64Py}' | (base64 -d 2>/dev/null || base64 -D) | python -; fi`;
-        }
-      } else if (
-        dev.os_type === 'windows' &&
-        shellLang === 'powershell' &&
-        signingSettings.code_signing_enabled &&
-        signingSettings.code_signing_sign_scripts
-      ) {
-        const signedWrap = await codeSigningService.wrapPowerShellExecutionIfSigningEnabled(
-          safeRenderedCode,
-          Boolean(signingSettings.code_signing_strict_verify)
-        );
-        if (signedWrap.error && signingSettings.code_signing_strict_verify) {
-          return reply.status(502).send({
-            success: false,
-            error: `Code signing policy blocked unsigned PowerShell execution: ${signedWrap.error}`
-          });
-        }
-        bridgeCommand = signedWrap.command;
-        if (signedWrap.signed) {
-          companionTaskCode = signedWrap.command;
-        }
-      }
-
-      const execId = `exec-${crypto.randomUUID().slice(0, 8)}`;
-      const startMs = Date.now();
-      const execRes = await meshBridge.executeCommandOnNode(dev.id, bridgeCommand, {
+    const approvalResult = evaluateOrConsumeApproval({
+      actionKey: effectivePolicy.actionKey,
+      actorUser: user,
+      targetCount: sortedDeviceIds.length,
+      scriptId: script.id,
+      scriptApprovalMode: script.approval_mode,
+      scriptApprovalCount: script.approval_required_count,
+      targetSummary: `Run script "${script.name}" on ${sortedDeviceIds.length} device(s)`,
+      payloadForHash: {
+        scriptId: script.id,
+        deviceIds: sortedDeviceIds,
+        smartGroupId: body.smartGroupId || null,
         runAs,
-        shell: bridgeShell,
-        timeoutMs: 12_000,
-        env: envVars,
-        executionId: execId
-      });
-      const durationMs = Date.now() - startMs;
+        params: runtimeParams
+      },
+      tenantId: singleTenantId,
+      approvalRequestId: body.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
 
-      const isQueuedCompanion = Boolean(execRes.queued || execRes.output.startsWith('[Vitrine Companion Queue]'));
-      let statusLabel = isQueuedCompanion
-        ? 'Queued (Companion)'
-        : execRes.exitCode === 0
-          ? execRes.live
-            ? 'Completed (Live)'
-            : 'Queued'
-          : 'Failed';
-
-      if (!execRes.live && !isQueuedCompanion && dev.companion_installed) {
-        const taskId = `task-${crypto.randomUUID().slice(0, 10)}`;
-        const payloadStr = JSON.stringify({
-          scriptId: script.id,
-          executionId: execId,
-          language: shellLang,
-          shell: shellLang,
-          code: companionTaskCode,
-          env: envVars,
-          runAs
+    if (!approvalResult.approved) {
+      if (approvalResult.approvalRequired) {
+        return reply.status(202).send({
+          success: false,
+          approvalRequired: true,
+          approvalRequest: approvalResult.request,
+          message: `Dual-Control approval required to execute "${script.name}" on ${sortedDeviceIds.length} endpoint(s) (request ${approvalResult.request?.id}).`
         });
-        db.prepare(`
-          INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status)
-          VALUES (?, ?, 'script', ?, 'queued')
-        `).run(taskId, dev.id, payloadStr);
-        agentSocketHub.dispatchTaskIfConnected(dev.id, { id: taskId, task_type: 'script', payload_json: payloadStr });
-        statusLabel = 'Queued (Companion)';
       }
+      return reply.status(approvalResult.errorStatus || 403).send({
+        success: false,
+        error: approvalResult.errorMessage || 'Dual-Control approval check failed.'
+      });
+    }
 
-      insertExec.run(
-        execId,
-        script.id,
-        script.name,
-        dev.id,
-        dev.hostname,
-        runAs,
-        JSON.stringify(redactedRuntimeParams),
-        statusLabel,
-        execRes.live ? (execRes.exitCode ?? 0) : -1,
-        execRes.output,
-        execRes.live && execRes.exitCode === 0 ? execRes.output : '',
-        execRes.live && execRes.exitCode !== 0 ? execRes.output : '',
-        durationMs,
-        actor
-      );
-      insertAudit.run(
-        `aud-scr-${crypto.randomUUID()}`,
-        actor,
-        dev.id,
-        `Executed "${script.name}" as ${runAs.toUpperCase()} (${statusLabel})`
-      );
-
-      if (execRes.live && execRes.exitCode === 0 && execRes.output) {
-        ingestScriptCustomFieldsFromOutput(dev.id, execRes.output, script);
-      }
-
-      outputs.push(`[${dev.hostname}] ${execRes.output}`);
-      dispatchedCount++;
+    const execRes = await executeScriptOnTargetDevices({
+      script,
+      targetDeviceIds: sortedDeviceIds,
+      runAs,
+      runtimeParams,
+      actorUsername: getActorUsername(request),
+      actingUser: user
+    });
+    if (!execRes.ok) {
+      return reply.status(execRes.status).send({
+        success: false,
+        error: execRes.error
+      });
     }
 
     return {
       success: true,
-      dispatchedCount,
-      executionId: `batch-${crypto.randomUUID().slice(0, 8)}`,
-      output: outputs.join('\n') || `No eligible online devices matched.`
+      dispatchedCount: execRes.dispatchedCount,
+      executionId: execRes.executionId,
+      output: execRes.output,
+      ...(approvalResult.usedBreakGlass ? { usedBreakGlass: true } : {}),
+      ...(approvalResult.consumedRequestId ? { consumedRequestId: approvalResult.consumedRequestId } : {})
     };
   });
 

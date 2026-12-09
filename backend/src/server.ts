@@ -25,8 +25,11 @@ import {
   canUserAccessTenant,
   hasUserPermission,
   consumeEphemeralWsTicket,
-  extractWsTicketAuth
+  extractWsTicketAuth,
+  consumeAmtWsToken,
+  type AmtWsMode
 } from './services/auth/index.js';
+import { resolveDeviceRemoteConsentPolicy } from './services/consent/index.js';
 import { meshBridge } from './services/meshcentral/index.js';
 import { agentSocketHub } from './services/agent/socketHub.js';
 import { mediaHub } from './services/media/mediaHub.js';
@@ -1432,12 +1435,25 @@ async function startServer() {
       const dev = db
         .prepare('SELECT tenant_id, device_scope FROM devices WHERE id = ?')
         .get(sess.deviceId) as { tenant_id?: string | null; device_scope?: string | null } | undefined;
+      const ownerAllowed =
+        isSuperAdminRole(authedUser.role) || !sess.ownerUserId || sess.ownerUserId === authedUser.id;
       if (
         !dev ||
         !isTechnicianOrAbove(authedUser.role) ||
         !hasUserPermission(authedUser, 'remote:connect') ||
         !canUserAccessTenant(authedUser, resolveEffectiveDeviceTenantId(dev)) ||
+        !ownerAllowed ||
         (sess.mode === 'ghost' && !isSuperAdminRole(authedUser.role) && !hasUserPermission(authedUser, 'remote:unattended'))
+      ) {
+        try {
+          socket.close(1008, 'Forbidden');
+        } catch {}
+        return;
+      }
+    } else if (authorizedGuest) {
+      if (
+        (sess.guestGrantId && sess.guestGrantId !== authorizedGuestGrantId) ||
+        (!sess.guestGrantId && sess.ownerUserId)
       ) {
         try {
           socket.close(1008, 'Forbidden');
@@ -1482,12 +1498,18 @@ async function startServer() {
             Boolean(liveUser) &&
             !isSuperAdminRole(liveUser!.role) &&
             !hasUserPermission(liveUser!, 'remote:unattended');
+          const ownerStillAllowed =
+            Boolean(liveUser) &&
+            (isSuperAdminRole(liveUser!.role) ||
+              !activeSession.ownerUserId ||
+              activeSession.ownerUserId === liveUser!.id);
           if (
             !liveUser ||
             !dev ||
             !isTechnicianOrAbove(liveUser.role) ||
             !hasUserPermission(liveUser, 'remote:connect') ||
             !canUserAccessTenant(liveUser, resolveEffectiveDeviceTenantId(dev)) ||
+            !ownerStillAllowed ||
             ghostDenied
           ) {
             socket.close(1008, 'Session expired or revoked');
@@ -1563,7 +1585,11 @@ async function startServer() {
   // ============================================================================
   // Intel AMT / vPro Hardware KVM & Serial-Over-LAN Bridges (/ws/amt-kvm, /ws/amt-sol)
   // ============================================================================
-  const authorizeAmtWs = (rawSocket: any, req: any): { socket: any; deviceId: string; sessionTokenHash: string } | null => {
+  const authorizeAmtWs = (
+    rawSocket: any,
+    req: any,
+    mode: AmtWsMode
+  ): { socket: any; deviceId: string; sessionTokenHash: string } | null => {
     const socket = (rawSocket as any).socket || rawSocket;
     if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, req.headers.host, resolveExpectedCorsProto(req))) {
       try {
@@ -1607,6 +1633,30 @@ async function startServer() {
       } catch {}
       return null;
     }
+
+    const amtToken = String(query.amtToken || '').trim();
+    if (amtToken) {
+      if (!consumeAmtWsToken(amtToken, deviceId, mode, authedUser.id)) {
+        try {
+          socket.close(1008, 'Invalid or expired AMT session authorization token');
+        } catch {}
+        return null;
+      }
+    } else {
+      let consentRequired = true;
+      try {
+        consentRequired = resolveDeviceRemoteConsentPolicy(deviceId, 'screen').required;
+      } catch {
+        consentRequired = true;
+      }
+      if (consentRequired) {
+        try {
+          socket.close(1008, 'Remote user consent is required before connecting to Intel AMT');
+        } catch {}
+        return null;
+      }
+    }
+
     return {
       socket,
       deviceId,
@@ -1639,14 +1689,14 @@ async function startServer() {
   };
 
   server.get('/ws/amt-kvm/:deviceId', { websocket: true }, (rawSocket, req) => {
-    const ctx = authorizeAmtWs(rawSocket, req);
+    const ctx = authorizeAmtWs(rawSocket, req, 'amt_kvm');
     if (!ctx) return;
     attachAmtSessionWatchdog(ctx.socket, ctx.deviceId, ctx.sessionTokenHash);
     void handleAmtKvmWebSocket(ctx.socket, ctx.deviceId);
   });
 
   server.get('/ws/amt-sol/:deviceId', { websocket: true }, (rawSocket, req) => {
-    const ctx = authorizeAmtWs(rawSocket, req);
+    const ctx = authorizeAmtWs(rawSocket, req, 'amt_sol');
     if (!ctx) return;
     attachAmtSessionWatchdog(ctx.socket, ctx.deviceId, ctx.sessionTokenHash);
     void handleAmtSolWebSocket(ctx.socket, ctx.deviceId);

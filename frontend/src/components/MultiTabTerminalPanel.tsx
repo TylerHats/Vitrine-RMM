@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Terminal, Plus, X, ExternalLink } from 'lucide-react';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -19,6 +19,7 @@ interface SingleTerminalPaneProps {
   isActive: boolean;
   identityBadge: string;
   onUpdateTab: (patch: Partial<TerminalTabDef>) => void;
+  onRegisterFit: (tabId: string, fn: (() => void) | null) => void;
 }
 
 const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
@@ -26,7 +27,8 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
   tab,
   isActive,
   identityBadge,
-  onUpdateTab
+  onUpdateTab,
+  onRegisterFit
 }) => {
   const osType = device.os_type || 'windows';
   const [wsState, setWsState] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
@@ -46,23 +48,35 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
     shellRef.current = tab.shell;
   }, [tab.runAs, tab.shell]);
 
+  const fitTerminal = useCallback(() => {
+    const container = containerRef.current;
+    if (!container || container.clientWidth === 0 || container.clientHeight === 0) return;
+    if (!fitRef.current) return;
+    try {
+      fitRef.current.fit();
+      xtermRef.current?.focus();
+      const s = wsRef.current;
+      if (s && s.readyState === WebSocket.OPEN && xtermRef.current) {
+        s.send(JSON.stringify({ type: 'resize', cols: xtermRef.current.cols, rows: xtermRef.current.rows }));
+      }
+    } catch {
+      // Ignore fit errors while tab transitions visibility
+    }
+  }, []);
+
+  useEffect(() => {
+    onRegisterFit(tab.id, fitTerminal);
+    return () => onRegisterFit(tab.id, null);
+  }, [tab.id, fitTerminal, onRegisterFit]);
+
   useEffect(() => {
     if (isActive && fitRef.current) {
       const fitTimer = setTimeout(() => {
-        try {
-          fitRef.current?.fit();
-          xtermRef.current?.focus();
-          const s = wsRef.current;
-          if (s && s.readyState === WebSocket.OPEN && xtermRef.current) {
-            s.send(JSON.stringify({ type: 'resize', cols: xtermRef.current.cols, rows: xtermRef.current.rows }));
-          }
-        } catch {
-          // Ignore fit errors while tab transitions visibility
-        }
+        fitTerminal();
       }, 40);
       return () => clearTimeout(fitTimer);
     }
-  }, [isActive]);
+  }, [isActive, fitTerminal]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -107,6 +121,7 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
     });
 
     const resizeObs = new ResizeObserver(() => {
+      if (container.clientWidth === 0 || container.clientHeight === 0) return;
       try {
         fitAddon.fit();
         const s = wsRef.current;
@@ -408,12 +423,14 @@ interface MultiTabTerminalPanelProps {
   device: Device;
   identityBadge: string;
   isStandalonePopout?: boolean;
+  isVisible?: boolean;
 }
 
 export const MultiTabTerminalPanel: React.FC<MultiTabTerminalPanelProps> = ({
   device,
   identityBadge,
-  isStandalonePopout = false
+  isStandalonePopout = false,
+  isVisible = true
 }) => {
   const osType = device.os_type || 'windows';
   const defaultShell = osType === 'macos' ? 'zsh' : osType === 'linux' ? 'bash' : 'powershell';
@@ -422,6 +439,29 @@ export const MultiTabTerminalPanel: React.FC<MultiTabTerminalPanelProps> = ({
   ]);
   const [activeId, setActiveId] = useState('tab-1');
   const nextCounterRef = useRef(2);
+  const fitHandlersRef = useRef<Record<string, () => void>>({});
+  const wasVisibleRef = useRef(isVisible);
+
+  const handleRegisterFit = useCallback((tabId: string, fn: (() => void) | null) => {
+    if (fn) {
+      fitHandlersRef.current[tabId] = fn;
+    } else {
+      delete fitHandlersRef.current[tabId];
+    }
+  }, []);
+
+  const fitActiveTerminal = useCallback(() => {
+    fitHandlersRef.current[activeId]?.();
+  }, [activeId]);
+
+  useEffect(() => {
+    const wasVisible = wasVisibleRef.current;
+    wasVisibleRef.current = isVisible;
+    if (!wasVisible && isVisible) {
+      const rafId = requestAnimationFrame(() => fitActiveTerminal());
+      return () => cancelAnimationFrame(rafId);
+    }
+  }, [isVisible, fitActiveTerminal]);
 
   const handleAddTab = () => {
     const n = nextCounterRef.current++;
@@ -518,6 +558,7 @@ export const MultiTabTerminalPanel: React.FC<MultiTabTerminalPanelProps> = ({
           isActive={t.id === activeId}
           identityBadge={identityBadge}
           onUpdateTab={(patch) => setTabs((prev) => prev.map((item) => (item.id === t.id ? { ...item, ...patch } : item)))}
+          onRegisterFit={handleRegisterFit}
         />
       ))}
     </div>
