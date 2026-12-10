@@ -803,6 +803,29 @@ export function getRequiredRoutePermission(
   return null;
 }
 
+/**
+ * Returns the request path decoded the way the router decodes it (each segment
+ * percent-decoded, duplicate slashes collapsed), or null when the path is
+ * malformed or a segment decodes to a separator / NUL byte.
+ */
+export function canonicalizeRequestPath(rawUrl: string): string | null {
+  const rawPath = String(rawUrl || '/').split(/[?#]/)[0] || '/';
+  const segments = rawPath.split('/');
+  const decoded: string[] = [];
+  for (const seg of segments) {
+    let d: string;
+    try {
+      d = decodeURIComponent(seg);
+    } catch {
+      return null;
+    }
+    if (d.includes('/') || d.includes('\\') || d.includes('\0')) return null;
+    decoded.push(d);
+  }
+  const joined = decoded.join('/').replace(/\/+/g, '/');
+  return joined.startsWith('/') ? joined : '/' + joined;
+}
+
 const ALLOWED_MFA_ENROLLMENT_PATHS = new Set([
   '/api/auth/status',
   '/api/auth/mfa-setup',
@@ -823,14 +846,17 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
     }
 
     const rawUrl = request.raw.url || request.url || '/';
-    let pathname = '/';
     let parsedSearchParams: URLSearchParams | null = null;
     try {
-      const parsed = new URL(rawUrl, 'http://localhost');
-      pathname = parsed.pathname.replace(/\/+/g, '/');
-      parsedSearchParams = parsed.searchParams;
+      parsedSearchParams = new URL(rawUrl, 'http://localhost').searchParams;
     } catch {
-      pathname = rawUrl.split('?')[0].replace(/\/+/g, '/');
+      parsedSearchParams = null;
+    }
+    // Authorize against the same decoded path the router matches on, so that
+    // percent-encoded spellings (e.g. /api/%75sers) can't skip the checks below.
+    const pathname = canonicalizeRequestPath(rawUrl);
+    if (pathname === null) {
+      return reply.status(400).send({ error: 'Malformed request path.' });
     }
 
     if (!pathname.startsWith('/api/') && pathname !== '/api') {
