@@ -1077,7 +1077,9 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
     const isSafeClientAdminDeviceSubroute =
       /^\/api\/devices\/[^/]+$/.test(pathname) ||
       (/^\/api\/devices\/[^/]+\/(software|warranty|hardware-history|network-history|custom-fields)$/.test(pathname) &&
-        !isRevealQueryTrue(parsedSearchParams, rawUrl));
+        !isRevealQueryTrue(parsedSearchParams, rawUrl)) ||
+      // Read-only CVE status for the device's software (tenant scope is enforced by the route).
+      /^\/api\/devices\/[^/]+\/software\/cve-status$/.test(pathname);
     const isAllowedForClientAdmin =
       pathname.startsWith('/api/auth/') ||
       (request.method === 'POST' && /^\/api\/notifications\/[^/]+\/read$/.test(pathname)) ||

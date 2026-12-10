@@ -1915,6 +1915,7 @@ export function runDatabaseMigrations() {
   safeAddColumn('software_inventory', 'cve_checked_at TEXT');
   safeAddColumn('software_inventory', 'cve_ecosystem TEXT');
   safeAddColumn('software_inventory', 'cve_details_json TEXT');
+  safeAddColumn('settings', 'osv_checks_enabled INTEGER NOT NULL DEFAULT 1');
   db.exec(`
     CREATE TABLE IF NOT EXISTS osv_query_cache (
       cache_key TEXT PRIMARY KEY,
@@ -2526,8 +2527,8 @@ $keys | ConvertTo-Json -Compress`,
     },
     {
       id: 'scr-4',
-      name: 'Cyber Isolation: Emergency Network Quarantine',
-      description: 'Applies strict Windows Defender Firewall default-deny policy while preserving explicit Allow rules for RMM & MeshAgent.',
+      name: 'Emergency: isolate device from the network',
+      description: 'Blocks all inbound and outbound traffic with Windows Firewall, except DNS and the connection back to this RMM server and MeshAgent.',
       language: 'powershell',
       code: `New-NetFirewallRule -DisplayName "VITRINE_QUARANTINE_ALLOW_AGENT" -Direction Outbound -Action Allow -Program "$env:ProgramFiles\\Mesh Agent\\MeshAgent.exe" -Profile Any -ErrorAction SilentlyContinue
 New-NetFirewallRule -DisplayName "VITRINE_QUARANTINE_ALLOW_DNS" -Direction Outbound -Action Allow -Protocol UDP -RemotePort 53 -Profile Any -ErrorAction SilentlyContinue
@@ -2653,6 +2654,12 @@ df -h /`,
   for (const s of builtinScripts) {
     insertScript.run(s.id, s.name, s.description, s.language, s.code, s.category, s.required_role);
   }
+  db.prepare(
+    "UPDATE scripts SET name = ?, description = ? WHERE id = 'scr-4' AND is_builtin = 1 AND name = 'Cyber Isolation: Emergency Network Quarantine'"
+  ).run(
+    'Emergency: isolate device from the network',
+    'Blocks all inbound and outbound traffic with Windows Firewall, except DNS and the connection back to this RMM server and MeshAgent.'
+  );
 
   // 3. Default Self-Healing Watchdog Rules
   const monCount = (db.prepare('SELECT COUNT(*) as c FROM self_healing_monitors').get() as { c: number }).c;
@@ -2661,9 +2668,13 @@ df -h /`,
       INSERT OR IGNORE INTO self_healing_monitors (id, name, condition_type, condition_value, remediation_script_id, cooldown_min, alert_on_failure, enabled)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    insMon.run('mon-1', 'Print Spooler Hung Watchdog', 'service_stopped', 'Spooler', 'scr-1', 15, 1, 1);
-    insMon.run('mon-2', 'Low Disk Space Auto-Cleanup (<10%)', 'disk_space_low', '10', 'scr-disk-cleanup', 60, 1, 1);
+    // Shipped as switched-off examples so a new install never runs remediation nobody asked for.
+    insMon.run('mon-1', 'Example: restart Print Spooler when it stops', 'service_stopped', 'Spooler', 'scr-1', 15, 1, 0);
+    insMon.run('mon-2', 'Example: clean up disk when free space is below 10%', 'disk_space_low', '10', 'scr-disk-cleanup', 60, 1, 0);
   }
+  // Older installs: relabel the seeded watchdogs as examples only if nobody renamed them (enabled state is left alone).
+  db.prepare("UPDATE self_healing_monitors SET name = 'Example: restart Print Spooler when it stops' WHERE id = 'mon-1' AND name = 'Print Spooler Hung Watchdog'").run();
+  db.prepare("UPDATE self_healing_monitors SET name = 'Example: clean up disk when free space is below 10%' WHERE id = 'mon-2' AND name = 'Low Disk Space Auto-Cleanup (<10%)'").run();
 
   // 4. Standard Custom Field Schema Definitions (No fake values)
   const cfCount = (db.prepare('SELECT COUNT(*) as c FROM custom_field_definitions').get() as { c: number }).c;

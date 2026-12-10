@@ -87,7 +87,7 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
   if (!cveStatus) {
     cveSummary = 'Vulnerability status unavailable.';
   } else if (!cveStatus.enabled) {
-    cveSummary = 'CVE checks are turned off on this server.';
+    cveSummary = (cveStatus as { disabledReason?: string | null }).disabledReason || 'CVE checks are turned off.';
   } else if (!cveStatus.supported) {
     cveSummary = cveStatus.reason || 'Packages on this system are not checked for CVEs.';
   } else if (cveStatus.running || cveStatus.queued) {
