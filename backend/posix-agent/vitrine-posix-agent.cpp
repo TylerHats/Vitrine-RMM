@@ -5,6 +5,7 @@
 #include "posix_media.hpp"
 
 #include <deque>
+#include <random>
 #include <libgen.h>
 #include <limits.h>
 #include <signal.h>
@@ -147,6 +148,42 @@ void performCleanExecRestart(const std::vector<std::string>& origArgs) {
   ::execv(selfExe.c_str(), argvPtrs.data());
 }
 
+// Reconnect jitter: spread out reconnect attempts across the fleet so agents do not all
+// retry in lockstep after server maintenance. Applies about +/-20% random jitter to a base
+// delay, limiting the absolute shift to maxAbsShiftMs (0 = no limit). The result never drops
+// below 1000 ms. When maxMs > 0 the result is also capped at maxMs (used for the WS backoff,
+// capped at 72000 ms so no agent ever waits much longer than the existing 60 s cap).
+// The RNG is a std::mt19937 seeded once from OS entropy (/dev/urandom or arc4random) mixed
+// with the current time and pid, so agents started together still get different sequences.
+std::mt19937& reconnectJitterRng() {
+  static std::mt19937 rng = [] {
+    uint8_t entropy[8] = {0};
+    vitrine_posix::fillCsprngBytes(entropy, sizeof(entropy));
+    uint64_t e = 0;
+    for (size_t i = 0; i < sizeof(entropy); ++i) e = (e << 8) | entropy[i];
+    const uint64_t nowSec = static_cast<uint64_t>(std::time(nullptr));
+    std::seed_seq seq{
+        static_cast<uint32_t>(e),
+        static_cast<uint32_t>(e >> 32),
+        static_cast<uint32_t>(nowSec),
+        static_cast<uint32_t>(nowSec >> 32),
+        static_cast<uint32_t>(::getpid())};
+    return std::mt19937(seq);
+  }();
+  return rng;
+}
+
+int64_t jitterReconnectDelayMs(int64_t baseMs, int64_t maxAbsShiftMs = 0, int64_t maxMs = 0) {
+  if (baseMs <= 0) return baseMs;
+  int64_t shift = baseMs / 5;  // 20% of the base delay
+  if (maxAbsShiftMs > 0 && shift > maxAbsShiftMs) shift = maxAbsShiftMs;
+  std::uniform_int_distribution<int64_t> dist(-shift, shift);
+  int64_t jittered = baseMs + dist(reconnectJitterRng());
+  if (jittered < 1000) jittered = 1000;
+  if (maxMs > 0 && jittered > maxMs) jittered = maxMs;
+  return jittered;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -234,6 +271,7 @@ int main(int argc, char* argv[]) {
   int64_t wsBackoffMs = 5000;
   int64_t nextWsRetryMonoMs = 0;
   int64_t lastFlushMonoMs = 0;
+  bool httpCheckinFailed = false;
   SeenTasksCache seenTasks;
   std::string lastFileVaultStatus;
 
@@ -328,6 +366,7 @@ int main(int argc, char* argv[]) {
     std::string devId = ident.getStr("deviceId");
     bool insecure = ident.getBool("insecureTls", false) || cfg.getBool("AllowSelfSignedTls", false);
 
+    httpCheckinFailed = false;
     if (hasIdent && !srv.empty() && !tok.empty() && !devId.empty()) {
       int64_t nowMonoMs = vitrine_posix::getMonotonicMs();
 
@@ -498,10 +537,11 @@ int main(int argc, char* argv[]) {
           } else {
             wsBackoffMs = std::min<int64_t>(60000, wsBackoffMs * 2);
           }
-          nextWsRetryMonoMs = endMonoMs + wsBackoffMs;
+          // Jitter only the scheduled delay; the stored wsBackoffMs keeps doubling as before.
+          nextWsRetryMonoMs = endMonoMs + jitterReconnectDelayMs(wsBackoffMs, 0, 72000);
         } else {
           wsBackoffMs = std::min<int64_t>(60000, wsBackoffMs * 2);
-          nextWsRetryMonoMs = vitrine_posix::getMonotonicMs() + wsBackoffMs;
+          nextWsRetryMonoMs = vitrine_posix::getMonotonicMs() + jitterReconnectDelayMs(wsBackoffMs, 0, 72000);
         }
         if (g_stopRequested) break;
       }
@@ -535,15 +575,24 @@ int main(int argc, char* argv[]) {
           return 0;
         }
       } else {
+        httpCheckinFailed = true;
         vitrine_posix::writeAgentStatusFile(trayDir, false, lastOkEpoch, attemptEpoch, sleepSec, hresp.statusCode, "http");
       }
     } else {
+      httpCheckinFailed = true;
       vitrine_posix::writeAgentStatusFile(trayDir, false, lastOkEpoch, static_cast<int64_t>(std::time(nullptr)), sleepSec, 0, "offline");
     }
 
     if (onceFlag) break;
 
-    int64_t sleepEndMonoMs = vitrine_posix::getMonotonicMs() + sleepSec * 1000LL;
+    int64_t loopSleepMs = sleepSec * 1000LL;
+    if (httpCheckinFailed) {
+      // After a failed HTTP check-in (non-2xx / unreachable / not enrolled), jitter the wait
+      // before the next attempt by +/-20%, with the shift capped at 15 s so long telemetry
+      // intervals are not stretched noticeably. Successful check-ins keep the normal interval.
+      loopSleepMs = jitterReconnectDelayMs(loopSleepMs, 15000);
+    }
+    int64_t sleepEndMonoMs = vitrine_posix::getMonotonicMs() + loopSleepMs;
     while (!g_stopRequested) {
     if (otaWatchActive && otaWatchAutoRollback && (vitrine_posix::getMonotonicMs() - otaWatchStartMonoMs >= 90000LL)) {
       if (vitrine_posix::performPosixOtaRollback(baseDir, "Timed out after 90s waiting for control-plane check-in after OTA update", headlessFlag)) {

@@ -2,6 +2,7 @@
 #include "win_pty.hpp"
 #include "win_media.hpp"
 #include <bcrypt.h>
+#include <random>
 
 using namespace vitrine;
 
@@ -2373,6 +2374,42 @@ class WinVftManager {
   }
 };
 
+// Reconnect jitter: spread out reconnect attempts across the fleet so agents do not all
+// retry in lockstep after server maintenance. Applies about +/-20% random jitter to a base
+// delay, limiting the absolute shift to maxAbsShiftMs (0 = no limit). The result never drops
+// below 1000 ms. When maxMs > 0 the result is also capped at maxMs (used for the WS backoff,
+// capped at 72000 ms so no agent ever waits much longer than the existing 60 s cap).
+// The RNG is a std::mt19937 seeded once from OS entropy (BCryptGenRandom) mixed with the
+// current time and pid, so agents started together still get different sequences.
+static std::mt19937& reconnectJitterRng() {
+  static std::mt19937 rng = [] {
+    uint8_t entropy[8] = {0};
+    fillRandomBytes(entropy, sizeof(entropy));
+    uint64_t e = 0;
+    for (size_t i = 0; i < sizeof(entropy); ++i) e = (e << 8) | entropy[i];
+    const uint64_t nowSec = static_cast<uint64_t>(::time(nullptr));
+    std::seed_seq seq{
+        static_cast<uint32_t>(e),
+        static_cast<uint32_t>(e >> 32),
+        static_cast<uint32_t>(nowSec),
+        static_cast<uint32_t>(nowSec >> 32),
+        static_cast<uint32_t>(GetCurrentProcessId())};
+    return std::mt19937(seq);
+  }();
+  return rng;
+}
+
+static uint64_t jitterReconnectDelayMs(uint64_t baseMs, uint64_t maxAbsShiftMs = 0, uint64_t maxMs = 0) {
+  if (baseMs == 0) return baseMs;
+  uint64_t shift = baseMs / 5;  // 20% of the base delay
+  if (maxAbsShiftMs > 0 && shift > maxAbsShiftMs) shift = maxAbsShiftMs;
+  std::uniform_int_distribution<uint64_t> dist(0, shift * 2);
+  uint64_t jittered = baseMs - shift + dist(reconnectJitterRng());
+  if (jittered < 1000) jittered = 1000;
+  if (maxMs > 0 && jittered > maxMs) jittered = maxMs;
+  return jittered;
+}
+
 static void runWorkerLoop() {
   std::wstring selfDir = getSelfDir();
   TelemetrySampler sampler;
@@ -2387,6 +2424,7 @@ static void runWorkerLoop() {
   uint64_t wsBackoffMs = 5000;
   uint64_t nextWsRetryMs = 0;
   uint64_t lastFlushMs = 0;
+  bool httpCheckinFailed = false;
   std::vector<std::string> seenTaskIds;
 
   bool otaWatchActive = false;
@@ -2463,6 +2501,7 @@ static void runWorkerLoop() {
     lastTrayInboxDir = trayPaths.inboxDir;
     lastIntervalSec = sleepSec;
 
+    httpCheckinFailed = false;
     JsonVal id;
     if (parseJson(readTextFile(idPath), id)) {
       std::string tok = id.getStr("agentToken");
@@ -2671,10 +2710,11 @@ static void runWorkerLoop() {
             } else {
               wsBackoffMs = std::min<uint64_t>(60000ULL, wsBackoffMs * 2);
             }
-            nextWsRetryMs = GetTickCount64() + wsBackoffMs;
+            // Jitter only the scheduled delay; the stored wsBackoffMs keeps doubling as before.
+            nextWsRetryMs = GetTickCount64() + jitterReconnectDelayMs(wsBackoffMs, 0, 72000ULL);
           } else {
             wsBackoffMs = std::min<uint64_t>(60000ULL, wsBackoffMs * 2);
-            nextWsRetryMs = GetTickCount64() + wsBackoffMs;
+            nextWsRetryMs = GetTickCount64() + jitterReconnectDelayMs(wsBackoffMs, 0, 72000ULL);
           }
           if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) break;
         }
@@ -2709,16 +2749,26 @@ static void runWorkerLoop() {
             return;
           }
         } else {
+          httpCheckinFailed = true;
           writeAgentStatusFile(trayPaths.inboxDir, false, lastOkEpoch, nowEpoch, sleepSec, resp.statusCode);
         }
       } else {
+        httpCheckinFailed = true;
         writeAgentStatusFile(trayPaths.inboxDir, false, lastOkEpoch, getCurrentUnixEpochSec(), sleepSec, 0);
       }
     } else {
+      httpCheckinFailed = true;
       writeAgentStatusFile(trayPaths.inboxDir, false, lastOkEpoch, getCurrentUnixEpochSec(), sleepSec, 0);
     }
 
-    DWORD waitMs = static_cast<DWORD>(sleepSec * 1000);
+    uint64_t loopSleepMs = static_cast<uint64_t>(sleepSec) * 1000ULL;
+    if (httpCheckinFailed) {
+      // After a failed HTTP check-in (non-2xx / unreachable / not enrolled), jitter the wait
+      // before the next attempt by +/-20%, with the shift capped at 15 s so long telemetry
+      // intervals are not stretched noticeably. Successful check-ins keep the normal interval.
+      loopSleepMs = jitterReconnectDelayMs(loopSleepMs, 15000ULL);
+    }
+    DWORD waitMs = static_cast<DWORD>(loopSleepMs);
     if (g_stopEvent) {
       if (WaitForSingleObject(g_stopEvent, waitMs) == WAIT_OBJECT_0) break;
     } else {
