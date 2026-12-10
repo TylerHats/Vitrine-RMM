@@ -1697,8 +1697,12 @@ export class InstallerGeneratorService {
       `TRAY_THEME=${quoteBashLiteral(vars.trayThemeMode)}`,
       `TRAY_ICON_URL=${quoteBashLiteral(vars.trayIconUrl || '')}`,
       `SESSION_CODE=${quoteBashLiteral(vars.sessionCode || '')}`,
-      `LAPS_AUTO_CREATE=${quoteBashLiteral(vars.isQuickSupport ? '0' : String(vars.lapsAutoCreate))}`,
-      `LAPS_USER=${quoteBashLiteral(sanitizeIdentifier(vars.lapsAccountName, 'LocalAdmin', 20))}`,
+      ...(vars.isQuickSupport
+        ? []
+        : [
+            `LAPS_AUTO_CREATE=${quoteBashLiteral(vars.isQuickSupport ? '0' : String(vars.lapsAutoCreate))}`,
+            `LAPS_USER=${quoteBashLiteral(sanitizeIdentifier(vars.lapsAccountName, 'LocalAdmin', 20))}`
+          ]),
       `CURL_TLS_FLAG=${quoteBashLiteral(vars.allowSelfSignedTls ? '--insecure' : '')}`,
       vars.isQuickSupport
         ? 'INSTALL_DIR="$HOME/.local/share/${SERVICE_NAME}-quicksupport"'
@@ -1804,26 +1808,31 @@ export class InstallerGeneratorService {
             'fi'
           ]),
       '',
-      '# Provision Managed Local Admin Account (Debian sudo vs RHEL/Arch wheel)',
-      'if [ "${EUID:-$(id -u)}" -eq 0 ] && [ "$LAPS_AUTO_CREATE" = "1" ]; then',
-      '  if ! id "$LAPS_USER" >/dev/null 2>&1; then',
-      '    # useradd (shadow) on most distros, busybox adduser on Alpine',
-      '    if command -v useradd >/dev/null 2>&1; then useradd -m -s "$(command -v bash || echo /bin/sh)" "$LAPS_USER"; elif command -v adduser >/dev/null 2>&1; then adduser -D -s "$(command -v bash || echo /bin/sh)" "$LAPS_USER"; else echo "[!] No useradd/adduser found; skipping the managed local admin account." >&2; fi || true',
-      '    INIT_PASS="$(head -c 24 /dev/urandom | base64 | tr -dc "A-Za-z0-9" | head -c 24)!9vR"',
-      '    if id "$LAPS_USER" >/dev/null 2>&1; then printf "%s:%s\\n" "$LAPS_USER" "$INIT_PASS" | chpasswd 2>/dev/null || true; fi',
-      '    if getent group sudo >/dev/null 2>&1 || grep -q "^sudo:" /etc/group 2>/dev/null; then ADMIN_GRP=sudo; elif getent group wheel >/dev/null 2>&1 || grep -q "^wheel:" /etc/group 2>/dev/null; then ADMIN_GRP=wheel; else ADMIN_GRP=""; fi',
-      '    if [ -n "$ADMIN_GRP" ] && id "$LAPS_USER" >/dev/null 2>&1; then',
-      '      if command -v usermod >/dev/null 2>&1; then usermod -aG "$ADMIN_GRP" "$LAPS_USER" 2>/dev/null || true; else addgroup "$LAPS_USER" "$ADMIN_GRP" 2>/dev/null || true; fi',
-      '    fi',
-      '    if [ -d /etc/sudoers.d ]; then',
-      '      printf "%s ALL=(ALL:ALL) ALL\\n" "$LAPS_USER" > "/etc/sudoers.d/90-vitrine-laps"',
-      '      chmod 0440 "/etc/sudoers.d/90-vitrine-laps"',
-      '      if command -v visudo >/dev/null 2>&1 && ! visudo -cf "/etc/sudoers.d/90-vitrine-laps" >/dev/null 2>&1; then',
-      '        rm -f "/etc/sudoers.d/90-vitrine-laps"',
-      '      fi',
-      '    fi',
-      '  fi',
-      'fi',
+      // QuickSupport never creates or changes local accounts, so the LAPS block is left out entirely.
+      ...(vars.isQuickSupport
+        ? []
+        : [
+          '# Provision Managed Local Admin Account (Debian sudo vs RHEL/Arch wheel)',
+          'if [ "${EUID:-$(id -u)}" -eq 0 ] && [ "$LAPS_AUTO_CREATE" = "1" ]; then',
+          '  if ! id "$LAPS_USER" >/dev/null 2>&1; then',
+          '    # useradd (shadow) on most distros, busybox adduser on Alpine',
+          '    if command -v useradd >/dev/null 2>&1; then useradd -m -s "$(command -v bash || echo /bin/sh)" "$LAPS_USER"; elif command -v adduser >/dev/null 2>&1; then adduser -D -s "$(command -v bash || echo /bin/sh)" "$LAPS_USER"; else echo "[!] No useradd/adduser found; skipping the managed local admin account." >&2; fi || true',
+          '    INIT_PASS="$(head -c 24 /dev/urandom | base64 | tr -dc "A-Za-z0-9" | head -c 24)!9vR"',
+          '    if id "$LAPS_USER" >/dev/null 2>&1; then printf "%s:%s\\n" "$LAPS_USER" "$INIT_PASS" | chpasswd 2>/dev/null || true; fi',
+          '    if getent group sudo >/dev/null 2>&1 || grep -q "^sudo:" /etc/group 2>/dev/null; then ADMIN_GRP=sudo; elif getent group wheel >/dev/null 2>&1 || grep -q "^wheel:" /etc/group 2>/dev/null; then ADMIN_GRP=wheel; else ADMIN_GRP=""; fi',
+          '    if [ -n "$ADMIN_GRP" ] && id "$LAPS_USER" >/dev/null 2>&1; then',
+          '      if command -v usermod >/dev/null 2>&1; then usermod -aG "$ADMIN_GRP" "$LAPS_USER" 2>/dev/null || true; else addgroup "$LAPS_USER" "$ADMIN_GRP" 2>/dev/null || true; fi',
+          '    fi',
+          '    if [ -d /etc/sudoers.d ]; then',
+          '      printf "%s ALL=(ALL:ALL) ALL\\n" "$LAPS_USER" > "/etc/sudoers.d/90-vitrine-laps"',
+          '      chmod 0440 "/etc/sudoers.d/90-vitrine-laps"',
+          '      if command -v visudo >/dev/null 2>&1 && ! visudo -cf "/etc/sudoers.d/90-vitrine-laps" >/dev/null 2>&1; then',
+          '        rm -f "/etc/sudoers.d/90-vitrine-laps"',
+          '      fi',
+          '    fi',
+          '  fi',
+          'fi'
+          ]),
       '',
       '# Write Tray/Companion Policy Configuration',
       "cat > \"$INSTALL_DIR/companion-config.json\" <<'VITRINE_CFG_EOF'",
@@ -2206,8 +2215,12 @@ export class InstallerGeneratorService {
       `TRAY_ICON_URL=${quoteBashLiteral(vars.trayIconUrl || '')}`,
       `SERVICE_SLUG=${quoteBashLiteral(safeService)}`,
       `PLIST_LABEL=${quoteBashLiteral(plistLabel)}`,
-      `LAPS_AUTO_CREATE=${quoteBashLiteral(vars.isQuickSupport ? '0' : String(vars.lapsAutoCreate ?? 1))}`,
-      `LAPS_USER=${quoteBashLiteral(sanitizeIdentifier(vars.lapsAccountName, 'LocalAdmin', 20))}`,
+      ...(vars.isQuickSupport
+        ? []
+        : [
+            `LAPS_AUTO_CREATE=${quoteBashLiteral(vars.isQuickSupport ? '0' : String(vars.lapsAutoCreate ?? 1))}`,
+            `LAPS_USER=${quoteBashLiteral(sanitizeIdentifier(vars.lapsAccountName, 'LocalAdmin', 20))}`
+          ]),
       `CURL_TLS_FLAG=${quoteBashLiteral(vars.allowSelfSignedTls ? '--insecure' : '')}`,
       vars.isQuickSupport
         ? 'INSTALL_DIR="$HOME/Library/Application Support/${SERVICE_SLUG}-quicksupport"'
@@ -2282,12 +2295,17 @@ export class InstallerGeneratorService {
             'fi'
           ]),
       '',
-      'if [ "${EUID:-$(id -u)}" -eq 0 ] && [ "$LAPS_AUTO_CREATE" = "1" ]; then',
-      '  if ! id "$LAPS_USER" >/dev/null 2>&1; then',
-      '    INIT_PASS="$(head -c 24 /dev/urandom | base64 | tr -dc "A-Za-z0-9" | head -c 24)!9vR"',
-      '    sysadminctl -addUser "$LAPS_USER" -fullName "$BRAND_NAME Managed Admin" -password "$INIT_PASS" -admin 2>/dev/null || true',
-      '  fi',
-      'fi',
+      // QuickSupport never creates or changes local accounts, so the LAPS block is left out entirely.
+      ...(vars.isQuickSupport
+        ? []
+        : [
+          'if [ "${EUID:-$(id -u)}" -eq 0 ] && [ "$LAPS_AUTO_CREATE" = "1" ]; then',
+          '  if ! id "$LAPS_USER" >/dev/null 2>&1; then',
+          '    INIT_PASS="$(head -c 24 /dev/urandom | base64 | tr -dc "A-Za-z0-9" | head -c 24)!9vR"',
+          '    sysadminctl -addUser "$LAPS_USER" -fullName "$BRAND_NAME Managed Admin" -password "$INIT_PASS" -admin 2>/dev/null || true',
+          '  fi',
+          'fi'
+          ]),
       '',
       '# Attempt native universal macOS C++ binary first (supports WSS + HTTP fallback), retaining Python companion fallback',
       'USE_NATIVE_BIN=0',

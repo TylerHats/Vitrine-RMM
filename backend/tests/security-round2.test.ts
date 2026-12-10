@@ -42,7 +42,8 @@ test('QuickSupport scripts never create a local admin account, even when run as 
       sessionCode: '123-456-789',
       vitrineServerUrl: 'https://rmm.example.test'
     } as any);
-    assert.match(String(qs.content), /^LAPS_AUTO_CREATE='0'$/m, `${osName} QuickSupport must not auto-create accounts`);
+    assert.doesNotMatch(String(qs.content), /^LAPS_(AUTO_CREATE|USER)=/m, `${osName} QuickSupport must not auto-create accounts`);
+    assert.doesNotMatch(String(qs.content), /Provision Managed Local Admin Account|useradd -m -s|sysadminctl -addUser "\$LAPS_USER"/, `${osName} QuickSupport must not contain account-creation code`);
   }
 });
 
