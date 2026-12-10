@@ -1859,6 +1859,7 @@ export function runDatabaseMigrations() {
   safeAddColumn('devices', 'warranty_notes TEXT');
   safeAddColumn('devices', 'warranty_checked_at TEXT');
   safeAddColumn('quicksupport_sessions', 'device_id TEXT');
+  safeAddColumn('quicksupport_sessions', 'created_by TEXT');
   safeAddColumn('settings', 'itflow_allow_self_signed INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('settings', "warranty_dell_client_id TEXT NOT NULL DEFAULT ''");
   safeAddColumn('settings', 'warranty_dell_client_secret_encrypted TEXT');
@@ -1896,7 +1897,7 @@ export function runDatabaseMigrations() {
   // v3.2.0 Schema v21: Scripts/Tasks columns, QuickSupport tenant isolation, Consent single-use & Token hashing
   safeAddColumn('scripts', 'updated_at TEXT');
   safeAddColumn('agent_tasks', 'created_by TEXT');
-  safeAddColumn('settings', 'quicksupport_require_tech_code INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('settings', 'quicksupport_require_tech_code INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'update_auto_push_agents INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('devices', "device_scope TEXT NOT NULL DEFAULT 'standard'");
   safeAddColumn('devices', 'agent_protocol_version INTEGER NOT NULL DEFAULT 1');

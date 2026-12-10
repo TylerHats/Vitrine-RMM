@@ -1496,24 +1496,13 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
     }
 
     const verifiedUser = getVerifiedNonMfaUser(request);
-    if (settings.quicksupport_require_tech_code) {
-      if (!verifiedUser) {
-        return reply.status(401).send({
-          error: 'Technician authentication is required to create a QuickSupport session.',
-          code: 'TECH_AUTH_REQUIRED'
-        });
-      }
-      if (
-        request.auth?.isApiKey ||
-        verifiedUser.is_api_key ||
-        !isTechnicianOrAbove(verifiedUser.role) ||
-        !hasUserPermission(verifiedUser, 'remote:connect')
-      ) {
-        return reply.status(403).send({
-          error: 'Technician session with remote:connect permission is required to generate QuickSupport codes.'
-        });
-      }
-    }
+    const isTechnicianCaller = Boolean(
+      verifiedUser &&
+        !request.auth?.isApiKey &&
+        !verifiedUser.is_api_key &&
+        isTechnicianOrAbove(verifiedUser.role) &&
+        hasUserPermission(verifiedUser, 'remote:connect')
+    );
 
     const body = (request.body || {}) as {
       client_name?: string;
@@ -1522,15 +1511,61 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
       hostname?: string;
       username?: string;
       tenant_id?: string | null;
+      session_code?: string;
     };
+
+    const normalizePlatform = (raw?: string): 'windows' | 'linux' | 'darwin' =>
+      raw === 'linux' ? 'linux' : raw === 'darwin' || raw === 'macos' ? 'darwin' : 'windows';
+
+    // Client side of a technician-started session: the visitor must enter the code the
+    // technician gave them before any download is prepared.
+    if (settings.quicksupport_require_tech_code && !isTechnicianCaller) {
+      const enteredCode = String(body.session_code || '')
+        .replace(/[^0-9]/g, '')
+        .replace(/^(\d{3})(\d{3})(\d{3})$/, '$1-$2-$3');
+      if (!enteredCode) {
+        return reply.status(401).send({
+          error: 'Enter the support code your technician gave you.',
+          code: 'TECH_CODE_REQUIRED'
+        });
+      }
+      const techSession = db
+        .prepare(
+          "SELECT * FROM quicksupport_sessions WHERE session_code = ? AND created_by IS NOT NULL AND status = 'waiting' AND julianday(expires_at) > julianday('now')"
+        )
+        .get(enteredCode) as any;
+      if (!techSession) {
+        return reply.status(403).send({
+          error: "That support code isn't valid or has expired. Ask your technician for a new one.",
+          code: 'TECH_CODE_INVALID'
+        });
+      }
+      const redeemPlatform = normalizePlatform(body.platform || body.os);
+      const redeemPipeline = await installerGenerator.runSigningPipeline({
+        os: redeemPlatform,
+        tenantId: techSession.tenant_id,
+        mode: 'quicksupport',
+        sessionCode: techSession.session_code
+      });
+      const redeemName = String(body.client_name || '').trim().slice(0, 80);
+      db.prepare(
+        "UPDATE quicksupport_sessions SET platform = ?, code_signed = ?, client_name = COALESCE(NULLIF(?, ''), client_name) WHERE id = ?"
+      ).run(redeemPlatform, redeemPipeline.allSigned ? 1 : 0, redeemName, techSession.id);
+      const redeemBaseUrl = resolvePublicBaseUrl(request, settings);
+      return {
+        success: true,
+        session: db.prepare('SELECT * FROM quicksupport_sessions WHERE id = ?').get(techSession.id),
+        downloadUrl: `/api/agent/download?token=${encodeURIComponent(techSession.session_code)}&os=${redeemPlatform}`,
+        deployUrl: `${redeemBaseUrl}/api/agent/deploy?token=${encodeURIComponent(techSession.session_code)}&os=${redeemPlatform}`,
+        signingPipeline: redeemPipeline
+      };
+    }
 
     if (body.tenant_id && (!verifiedUser || !canUserAccessTenant(verifiedUser, body.tenant_id))) {
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
     }
 
-    const rawOs = body.platform || body.os || 'windows';
-    const platform: 'windows' | 'linux' | 'darwin' =
-      rawOs === 'linux' ? 'linux' : rawOs === 'darwin' || rawOs === 'macos' ? 'darwin' : 'windows';
+    const platform = normalizePlatform(body.platform || body.os || 'windows');
     const clientName = String(body.client_name || 'On-Demand Support Guest').trim().slice(0, 80);
     const sessionCode = `${crypto.randomInt(100, 1000)}-${crypto.randomInt(100, 1000)}-${crypto.randomInt(100, 1000)}`;
     const id = `qs-${crypto.randomUUID().slice(0, 8)}`;
@@ -1551,8 +1586,8 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
     db.prepare(`
       INSERT INTO quicksupport_sessions (
         id, session_code, client_name, tenant_id, status, privilege_level,
-        platform, hostname, username, code_signed, expires_at
-      ) VALUES (?, ?, ?, ?, 'waiting', 'standard_user', ?, ?, ?, ?, ?)
+        platform, hostname, username, code_signed, expires_at, created_by
+      ) VALUES (?, ?, ?, ?, 'waiting', 'standard_user', ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       sessionCode,
@@ -1562,7 +1597,8 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
       body.hostname || null,
       body.username || null,
       signingPipeline.allSigned ? 1 : 0,
-      expiresAt
+      expiresAt,
+      isTechnicianCaller && verifiedUser ? verifiedUser.username : null
     );
 
     const qsBaseUrl = resolvePublicBaseUrl(request, settings);

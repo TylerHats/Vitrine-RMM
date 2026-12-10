@@ -103,6 +103,7 @@ import {
   fetchSettings,
   fetchUpdaterStatus,
   fetchQuickSupportSessions,
+  createQuickSupportSession,
   elevateRemoteAgent
 } from './services/api.js';
 import {
@@ -634,6 +635,30 @@ export function App() {
       setQsSessions(list);
     } catch {
       setQsSessions([]);
+    }
+  };
+
+  const [qsStarting, setQsStarting] = useState(false);
+  const handleStartTechQuickSupport = async () => {
+    setQsStarting(true);
+    setQsMessage(null);
+    setQsMessageIsError(false);
+    try {
+      const res = await createQuickSupportSession({ client_name: 'Waiting for client' });
+      if (!res.success || !res.session) {
+        setQsMessageIsError(true);
+        setQsMessage(res.error || 'Could not start a QuickSupport session.');
+        return;
+      }
+      setQsMessage(
+        `Session code ${res.session.session_code}. Ask the client to open ${window.location.origin}${configuredQsPath} and enter this code. It expires in 2 hours.`
+      );
+      await loadQuickSupportQueue();
+    } catch (err: unknown) {
+      setQsMessageIsError(true);
+      setQsMessage(err instanceof Error ? err.message : 'Could not start a QuickSupport session.');
+    } finally {
+      setQsStarting(false);
     }
   };
 
@@ -1383,10 +1408,22 @@ export function App() {
                 </div>
               )}
 
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '0.75rem' }}>
+                <button
+                  type="button"
+                  className="btn-glass btn-primary"
+                  disabled={qsStarting}
+                  onClick={() => void handleStartTechQuickSupport()}
+                  id="qs-start-session-btn"
+                >
+                  {qsStarting ? 'Starting…' : 'Start a session'}
+                </button>
+              </div>
+
               {qsSessions.length === 0 ? (
                 <div style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
-                  No active QuickSupport sessions waiting in queue. Direct clients to{' '}
-                  <code>{window.location.origin}{configuredQsPath}</code> to start an on-demand support session.
+                  No QuickSupport sessions are waiting. Select Start a session to get a code, then have the client
+                  enter it at <code>{window.location.origin}{configuredQsPath}</code>.
                 </div>
               ) : (
                 qsSessions.map((qs) => (

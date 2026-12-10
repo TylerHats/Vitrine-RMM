@@ -16,6 +16,17 @@ import { PublicPortalConfig, SigningStageReport } from '../types/index.js';
 import { sanitizeSafeUrl, escapeShellSingleQuote } from '../utils/urlSafety.js';
 import { copyToClipboard } from '../utils/clipboard.js';
 
+function detectVisitorPlatform(): 'windows' | 'macos' | 'linux' | null {
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const hint = String(nav.userAgentData?.platform || '').toLowerCase();
+  const ua = String(navigator.userAgent || '').toLowerCase();
+  if (/android|iphone|ipad|ipod|cros/.test(ua)) return null;
+  if (hint.includes('windows') || ua.includes('windows nt')) return 'windows';
+  if (hint.includes('mac') || ua.includes('macintosh') || ua.includes('mac os x')) return 'macos';
+  if (hint.includes('linux') || /linux|x11/.test(ua)) return 'linux';
+  return null;
+}
+
 export const QuickSupportPortalView: React.FC = () => {
   const [portalConfig, setPortalConfig] = useState<PublicPortalConfig | null>(null);
   const [themePref, setThemePref] = useState<'system' | 'dark' | 'light'>('system');
@@ -23,12 +34,10 @@ export const QuickSupportPortalView: React.FC = () => {
 
   const [clientName, setClientName] = useState('');
   const [sessionCodeInput, setSessionCodeInput] = useState('');
-  const [platform, setPlatform] = useState<'windows' | 'macos' | 'linux'>(() => {
-    const ua = navigator.userAgent.toLowerCase();
-    if (ua.includes('mac')) return 'macos';
-    if (ua.includes('linux') && !ua.includes('android')) return 'linux';
-    return 'windows';
-  });
+  // Detected desktop OS, or null when the browser doesn't clearly say (then all three are offered).
+  const [detectedPlatform] = useState<'windows' | 'macos' | 'linux' | null>(() => detectVisitorPlatform());
+  const [showAllPlatforms, setShowAllPlatforms] = useState(false);
+  const [platform, setPlatform] = useState<'windows' | 'macos' | 'linux'>(() => detectVisitorPlatform() || 'windows');
 
   const [preparing, setPreparing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -87,7 +96,7 @@ export const QuickSupportPortalView: React.FC = () => {
   const handleStartQuickSupport = async (e: React.FormEvent) => {
     e.preventDefault();
     if (requireTechCode && !sessionCodeInput.trim()) {
-      setErrorMsg('A valid technician-issued QuickSupport session code is required.');
+      setErrorMsg('Enter the support code your technician gave you.');
       return;
     }
     setPreparing(true);
@@ -262,7 +271,7 @@ export const QuickSupportPortalView: React.FC = () => {
 
             <div>
               <label className="form-label">
-                {requireTechCode ? 'Technician Code (Required)' : 'Technician Code (Optional)'}
+                {requireTechCode ? 'Support Code from Your Technician' : 'Support Code (Optional)'}
               </label>
               <input
                 type="text"
@@ -276,15 +285,25 @@ export const QuickSupportPortalView: React.FC = () => {
           </div>
 
           <div>
-            <label className="form-label">Operating System (Auto-Detected)</label>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.75rem' }}>
+            <label className="form-label">
+              {detectedPlatform && !showAllPlatforms ? 'Your Computer' : 'Choose Your Computer'}
+            </label>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: detectedPlatform && !showAllPlatforms ? '1fr' : 'repeat(3, 1fr)',
+                gap: '0.75rem'
+              }}
+            >
               {(
                 [
                   { id: 'windows', label: 'Windows 10 / 11', sub: 'Windows App (.exe)' },
                   { id: 'macos', label: 'macOS', sub: 'macOS Quick Support (.sh)' },
                   { id: 'linux', label: 'Linux', sub: 'Linux Support Client (.sh)' }
                 ] as const
-              ).map((p) => (
+              )
+                .filter((p) => showAllPlatforms || !detectedPlatform || p.id === detectedPlatform)
+                .map((p) => (
                 <div
                   key={p.id}
                   onClick={() => handlePlatformChange(p.id)}
@@ -302,6 +321,23 @@ export const QuickSupportPortalView: React.FC = () => {
                 </div>
               ))}
             </div>
+            {detectedPlatform && !showAllPlatforms && (
+              <button
+                type="button"
+                onClick={() => setShowAllPlatforms(true)}
+                style={{
+                  marginTop: '0.5rem',
+                  background: 'none',
+                  border: 'none',
+                  padding: 0,
+                  color: accent,
+                  fontSize: '0.78rem',
+                  cursor: 'pointer'
+                }}
+              >
+                Using a different computer? Show all downloads
+              </button>
+            )}
           </div>
 
           {errorMsg && (

@@ -283,7 +283,7 @@ test('4. QuickSupport isolates endpoints into sandbox tenant t-quicksupport and 
     payload: { client_name: 'Blocked Guest', platform: 'linux' }
   });
   assert.equal(anonBlockedRes.statusCode, 401);
-  assert.equal(anonBlockedRes.json().code, 'TECH_AUTH_REQUIRED');
+  assert.equal(anonBlockedRes.json().code, 'TECH_CODE_REQUIRED');
 
   const techAllowedRes = await app.inject({
     method: 'POST',
@@ -292,6 +292,32 @@ test('4. QuickSupport isolates endpoints into sandbox tenant t-quicksupport and 
     payload: { client_name: 'Tech-Assisted Guest', platform: 'linux' }
   });
   assert.equal(techAllowedRes.statusCode, 200);
+  const techCode = String((techAllowedRes.json() as any).session?.session_code || '');
+  assert.match(techCode, /^\d{3}-\d{3}-\d{3}$/);
+
+  // Visitor needs the technician's code; wrong or self-service codes are refused
+  const wrongCodeRes = await app.inject({
+    method: 'POST',
+    url: '/api/quicksupport/sessions',
+    payload: { client_name: 'Guest', platform: 'windows', session_code: '000-000-000' }
+  });
+  assert.equal(wrongCodeRes.statusCode, 403);
+  const selfServiceCodeRes = await app.inject({
+    method: 'POST',
+    url: '/api/quicksupport/sessions',
+    payload: { client_name: 'Guest', platform: 'windows', session_code: qsCode }
+  });
+  assert.equal(selfServiceCodeRes.statusCode, 403);
+  const redeemRes = await app.inject({
+    method: 'POST',
+    url: '/api/quicksupport/sessions',
+    payload: { client_name: 'Jane', platform: 'macos', session_code: techCode.replace(/-/g, ' ') }
+  });
+  assert.equal(redeemRes.statusCode, 200);
+  const redeemed = redeemRes.json() as any;
+  assert.equal(redeemed.session.session_code, techCode);
+  assert.equal(redeemed.session.platform, 'darwin');
+  assert.match(redeemed.downloadUrl, /os=darwin/);
 });
 
 test('5. Multi-use enrollment token rejects hijacking an existing active device (409)', async () => {
