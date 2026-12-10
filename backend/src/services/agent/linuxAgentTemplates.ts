@@ -2054,7 +2054,7 @@ export function buildLinuxTrayPy(): string {
     '        pb = Gtk.ProgressBar()',
     '        pb.set_fraction(1.0)',
     '        outer.pack_start(pb, False, False, 0)',
-    '        l3 = Gtk.Label(label=f"Connected cleanly. Share session code {code_val} with your technician.", xalign=0)',
+    '        l3 = Gtk.Label(label="You\'re connected. Read this code to your technician: " + str(code_val), xalign=0)',
     '        l3.get_style_context().add_class("vitrine-muted")',
     '        outer.pack_start(l3, False, False, 0)',
     '        brow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)',
