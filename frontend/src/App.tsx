@@ -120,6 +120,7 @@ import {
 import './styles/theme.css';
 import './styles/components.css';
 import { resolveEnabledModules, type EnabledModulesMap } from './utils/modules.js';
+import { SetPasswordFromLinkView, ForgotPasswordView, getPasswordLinkTokenFromUrl } from './components/PasswordLinkView.js';
 
 function parseHexRgb(hex: string): [number, number, number] | null {
   const clean = hex.trim().replace(/^#/, '');
@@ -238,6 +239,8 @@ export function App() {
     isOnboarded: true
   });
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [passwordLink, setPasswordLink] = useState(() => getPasswordLinkTokenFromUrl());
+  const [showForgotPassword, setShowForgotPassword] = useState(false);
   const [publicConfig, setPublicConfig] = useState<PublicPortalConfig | null>(null);
   const [globalMfaModal, setGlobalMfaModal] = useState<{ open: boolean; secretType: string }>({
     open: false,
@@ -773,7 +776,13 @@ export function App() {
 
   const handleLogout = async () => {
     try {
-      await logoutSession();
+      const res = (await logoutSession()) as { success: boolean; endSessionUrl?: string | null };
+      // SSO sign-outs continue at the identity provider so its session ends too.
+      if (res?.endSessionUrl && /^https?:\/\//i.test(res.endSessionUrl)) {
+        purgeSensitiveSessionState();
+        window.location.assign(res.endSessionUrl);
+        return;
+      }
     } catch {
       // Ignore network errors during logout cleanup
     } finally {
@@ -782,9 +791,24 @@ export function App() {
     }
   };
 
+  if (!currentUser && passwordLink) {
+    return (
+      <SetPasswordFromLinkView
+        token={passwordLink.token}
+        kind={passwordLink.kind}
+        brandName={publicConfig?.brand_name || 'Vitrine RMM'}
+        onDone={() => setPasswordLink(null)}
+      />
+    );
+  }
+  if (!currentUser && showForgotPassword) {
+    return <ForgotPasswordView onBack={() => setShowForgotPassword(false)} />;
+  }
+
   if (!currentUser || needsInitialMfaConfirm) {
     return (
       <LoginView
+        onForgotPassword={() => setShowForgotPassword(true)}
         authStatus={{
           initialized: authMeta.initialized,
           authenticated: Boolean(currentUser),

@@ -1917,6 +1917,29 @@ export function runDatabaseMigrations() {
   safeAddColumn('software_inventory', 'cve_ecosystem TEXT');
   safeAddColumn('software_inventory', 'cve_details_json TEXT');
   safeAddColumn('settings', 'osv_checks_enabled INTEGER NOT NULL DEFAULT 1');
+  // SSO: how a session signed in (password or oidc) and the id_token kept for RP-initiated logout.
+  safeAddColumn('auth_sessions', "auth_method TEXT NOT NULL DEFAULT 'password'");
+  safeAddColumn('auth_sessions', 'oidc_id_token TEXT');
+  // SSO: map IdP groups/claims to Vitrine roles.
+  safeAddColumn('settings', 'oidc_role_mapping_enabled INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('settings', 'oidc_role_mapping_json TEXT');
+  safeAddColumn('settings', "oidc_role_mapping_no_match TEXT NOT NULL DEFAULT 'keep'");
+  safeAddColumn('settings', 'oidc_rp_logout_enabled INTEGER NOT NULL DEFAULT 1');
+  // One-time links for password reset and user invites (only a SHA-256 of the token is stored).
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_email_tokens (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      purpose TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_by TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_email_tokens_user ON user_email_tokens(user_id, purpose);
+  `);
   db.exec(`
     CREATE TABLE IF NOT EXISTS osv_query_cache (
       cache_key TEXT PRIMARY KEY,

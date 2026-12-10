@@ -7,8 +7,50 @@ import { resolveCacheBustedBrandingUrl } from '../../services/policy/index.js';
 import {
   createOidcAuthorizationRedirect,
   completeOidcCallback,
-  testOidcDiscoveryConfig
+  testOidcDiscoveryConfig,
+  completeOidcCallbackDetailed,
+  buildOidcEndSessionUrl,
+  resolveRequestOrigin,
+  OIDC_STEPUP_WINDOW_MS
 } from '../../services/auth/oidc.js';
+import { encryptVaultSecret, decryptVaultSecret } from '../../services/vault/index.js';
+import {
+  notifyAccountEvent,
+  createEmailToken,
+  peekEmailToken,
+  consumeEmailToken,
+  sendPasswordResetEmail
+} from '../../services/email/accountEmails.js';
+import { hashPasswordScryptAsync } from '../../services/vault/index.js';
+
+/**
+ * Links in emails must use the server's configured address (Settings custom domain or
+ * VITRINE_PUBLIC_URL), never the Host header of an anonymous request, so nobody can make
+ * Vitrine email a reset link that points at their own site.
+ */
+function getConfiguredPublicOrigin(): string | null {
+  const row = (db.prepare('SELECT custom_domain FROM settings WHERE id = 1').get() || {}) as { custom_domain?: string };
+  const dom = String(row.custom_domain || '').trim();
+  if (dom) {
+    try {
+      if (/^https?:\/\//i.test(dom)) {
+        const u = new URL(dom);
+        return `${u.protocol}//${u.host}`;
+      }
+      const host = dom.split('/')[0].trim();
+      if (/^[a-zA-Z0-9.:[\]-]+$/.test(host)) return `https://${host}`;
+    } catch {}
+  }
+  const env = String(process.env.VITRINE_PUBLIC_URL || '').trim();
+  if (/^https?:\/\//i.test(env)) {
+    try {
+      const u = new URL(env);
+      return `${u.protocol}//${u.host}`;
+    } catch {}
+  }
+  return null;
+}
+
 import { generateQrCodeSvg } from '../../services/auth/qrcode.js';
 import {
   checkRateLimit,
@@ -30,9 +72,17 @@ import {
   listActiveSessions,
   revokeSessionByPrefix,
   issueEphemeralWsTicket,
-  bumpAuthEpoch
+  bumpAuthEpoch,
+  revokeUserSessions
 } from '../../services/auth/index.js';
 import { constantTimeEquals } from './middleware.js';
+
+/** Only same-site relative paths are allowed as a return target. */
+function sanitizeReturnPath(raw?: string | null): string {
+  const v = String(raw || '/').trim();
+  if (!v.startsWith('/') || v.startsWith('//') || v.startsWith('/\\') || /[\r\n]/.test(v) || v.length > 500) return '/';
+  return v;
+}
 
 export function registerAuthRoutes(server: FastifyInstance): void {
   // ============================================================================
@@ -53,6 +103,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       user: request.auth?.user || null,
       mfaVerified: Boolean(request.auth?.mfaVerified),
       mfaVerifiedUntil: request.auth?.mfaVerifiedUntil || null,
+      authMethod: request.auth ? request.auth.authMethod || 'password' : null,
       isOnboarded: Boolean(settings.is_onboarded || settings.oobe_completed),
       oidcEnabled: Boolean(hasOidcConfig && (settings.oidc_enabled ?? 1)),
       enabled_modules: parseEnabledModules(settings.enabled_modules_json),
@@ -120,14 +171,156 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       );
     }
     try {
-      const user = await completeOidcCallback({ code: query.code, state: query.state });
-      const session = createUserSession(user.id, request.ip, request.headers['user-agent']);
+      const result = await completeOidcCallbackDetailed({ code: query.code, state: query.state });
+      if (result.mode === 'stepup') {
+        // The step-up must land in the same browser session that asked for it.
+        const current = extractAuthContext(request);
+        if (!current || !result.sessionTokenHash || current.tokenHash !== result.sessionTokenHash) {
+          return reply.redirect(`/?sso_error=${encodeURIComponent('Your Vitrine session changed while confirming. Please try again.')}`);
+        }
+        const until = new Date(Date.now() + OIDC_STEPUP_WINDOW_MS).toISOString();
+        db.prepare('UPDATE auth_sessions SET mfa_verified_until = ?, oidc_id_token = ? WHERE token_hash = ?').run(
+          until,
+          encryptVaultSecret(result.idToken),
+          current.tokenHash
+        );
+        const back = sanitizeReturnPath(result.returnTo);
+        return reply.redirect(`${back}${back.includes('?') ? '&' : '?'}sso_stepup=done`);
+      }
+      const user = result.user;
+      // A sign-in that the provider reports as fresh (auth_time within 2 minutes) unlocks
+      // sensitive actions briefly, like a password + TOTP sign-in does. A reused provider
+      // session does not, and the user is sent back to the provider when they need it.
+      const session = createUserSession(user.id, request.ip, request.headers['user-agent'], {
+        authMethod: 'oidc',
+        oidcIdToken: result.idToken,
+        mfaVerified: result.freshAuth,
+        mfaVerifiedTtlMs: OIDC_STEPUP_WINDOW_MS
+      });
       setSessionCookie(reply, request, session.rawToken);
+      void notifyAccountEvent(user.id, result.firstLink ? 'sso_linked' : 'none', { ip: request.ip });
+      if (result.roleChange) {
+        void notifyAccountEvent(user.id, 'role_changed', {
+          ip: request.ip,
+          fromRole: result.roleChange.fromRole,
+          toRole: result.roleChange.toRole,
+          via: `your sign-in provider group (${result.roleChange.rule})`
+        });
+      }
       return reply.redirect('/');
     } catch (err: any) {
       return reply.redirect(
         `/?sso_error=${encodeURIComponent(err?.message || 'Enterprise SSO authentication failed.')}`
       );
+    }
+  });
+
+  // ---- Password reset (public) ----
+  const GENERIC_RESET_REPLY = {
+    success: true,
+    message: 'If an account with that email exists, we sent a link to reset the password. Check your inbox (and spam folder).'
+  };
+  server.post('/api/auth/password-reset/request', async (request, reply) => {
+    const body = (request.body || {}) as { email?: string };
+    const email = String(body.email || '').trim().toLowerCase();
+    const ipRate = checkRateLimit(`pwreset-ip:${request.ip}`, 5, 15 * 60_000);
+    if (!ipRate.allowed) {
+      return reply.status(429).send({ success: false, error: `Too many reset requests. Try again in ${ipRate.retryAfterSec}s.` });
+    }
+    if (!email || !email.includes('@') || email.length > 254) {
+      return reply.status(400).send({ success: false, error: 'Enter the email address on your account.' });
+    }
+    const emailRate = checkRateLimit(`pwreset-email:${email}`, 3, 60 * 60_000);
+    if (!emailRate.allowed) return GENERIC_RESET_REPLY;
+    const user = db
+      .prepare("SELECT id, username, email, oidc_sub FROM users WHERE email != '' AND LOWER(email) = ? LIMIT 1")
+      .get(email) as any;
+    const origin = getConfiguredPublicOrigin();
+    if (user && origin) {
+      const { token } = createEmailToken(user.id, 'reset');
+      const res = await sendPasswordResetEmail(user, origin, token);
+      db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'Password Reset Requested', ?)`).run(
+        `aud-pwreq-${crypto.randomUUID()}`,
+        user.username,
+        `Reset link ${res.dispatched ? 'emailed' : `not sent (${res.error || 'SMTP not configured'})`} after a request from IP ${request.ip}.`
+      );
+    } else if (user && !origin) {
+      db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'Password Reset Requested', ?)`).run(
+        `aud-pwreq-${crypto.randomUUID()}`,
+        user.username,
+        'Reset link not sent: set the server address (Settings custom domain or VITRINE_PUBLIC_URL) so email links point to the right place.'
+      );
+    }
+    // Same answer whether or not the account exists, so the form cannot be used to find accounts.
+    return GENERIC_RESET_REPLY;
+  });
+
+  server.get('/api/auth/password-reset/check', async (request) => {
+    const q = (request.query || {}) as { token?: string };
+    const t = peekEmailToken(String(q.token || ''));
+    return t ? { valid: true, purpose: t.purpose, username: t.username } : { valid: false };
+  });
+
+  server.post('/api/auth/password-reset/complete', async (request, reply) => {
+    const rate = checkRateLimit(`pwreset-complete:${request.ip}`, 10, 15 * 60_000);
+    if (!rate.allowed) {
+      return reply.status(429).send({ success: false, error: `Too many attempts. Try again in ${rate.retryAfterSec}s.` });
+    }
+    const body = (request.body || {}) as { token?: string; password?: string };
+    const password = String(body.password || '');
+    if (password.length < 10) {
+      return reply.status(400).send({ success: false, error: 'The password must be at least 10 characters.' });
+    }
+    if (password.length > 256) {
+      return reply.status(400).send({ success: false, error: 'The password is too long.' });
+    }
+    const used = consumeEmailToken(String(body.token || ''));
+    if (!used) {
+      return reply.status(400).send({ success: false, error: 'This link is invalid, was already used, or has expired. Ask for a new one.' });
+    }
+    const hash = await hashPasswordScryptAsync(password);
+    db.prepare('UPDATE users SET password_hash = ?, password_changed_at = ? WHERE id = ?').run(hash, new Date().toISOString(), used.userId);
+    revokeUserSessions(used.userId);
+    bumpAuthEpoch();
+    const u = db.prepare('SELECT username FROM users WHERE id = ?').get(used.userId) as any;
+    db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, ?, ?)`).run(
+      `aud-pwset-${crypto.randomUUID()}`,
+      u?.username || used.userId,
+      used.purpose === 'invite' ? 'Invite Accepted' : 'Password Reset Completed',
+      `Password set with a one-time email link from IP ${request.ip}. Other sessions were signed out.`
+    );
+    if (used.purpose === 'reset') void notifyAccountEvent(used.userId, 'password_reset_done', { ip: request.ip });
+    return { success: true, message: 'Your password is set. You can sign in now.' };
+  });
+
+  // Live re-authentication with the identity provider before a sensitive action (SSO sessions).
+  server.get('/api/auth/oidc/step-up', async (request, reply) => {
+    const auth = request.auth;
+    if (!auth || auth.authMethod !== 'oidc') {
+      return reply.redirect(`/?sso_error=${encodeURIComponent('Confirming with your sign-in provider is only for accounts signed in with SSO.')}`);
+    }
+    const rate = checkRateLimit(`oidc-stepup:${auth.user.id}`, 10, 5 * 60_000);
+    if (!rate.allowed) {
+      return reply.redirect(`/?sso_error=${encodeURIComponent('Too many confirmation attempts. Please wait a few minutes.')}`);
+    }
+    const q = (request.query || {}) as { returnTo?: string };
+    try {
+      const redirectUrl = await createOidcAuthorizationRedirect(request, {
+        sessionTokenHash: auth.tokenHash,
+        userId: auth.user.id,
+        returnTo: sanitizeReturnPath(q.returnTo)
+      });
+      const stateParam = new URL(redirectUrl).searchParams.get('state') || '';
+      const isSecure =
+        request.protocol === 'https' ||
+        (process.env.VITRINE_TRUST_PROXY === 'true' && request.headers['x-forwarded-proto'] === 'https') ||
+        process.env.FORCE_SECURE_COOKIE === 'true';
+      const cookieParts = [`vitrine_oidc_state=${encodeURIComponent(stateParam)}`, 'Path=/api/auth/oidc', 'HttpOnly', 'SameSite=Lax', 'Max-Age=600'];
+      if (isSecure) cookieParts.push('Secure');
+      reply.header('Set-Cookie', cookieParts.join('; '));
+      return reply.redirect(redirectUrl);
+    } catch (err: any) {
+      return reply.redirect(`/?sso_error=${encodeURIComponent(err?.message || 'Could not start the confirmation with your sign-in provider.')}`);
     }
   });
 
@@ -311,6 +504,16 @@ export function registerAuthRoutes(server: FastifyInstance): void {
         });
       }
     }
+    let endSessionUrl: string | null = null;
+    if (auth && auth.authMethod === 'oidc') {
+      try {
+        const row = db.prepare('SELECT oidc_id_token FROM auth_sessions WHERE token_hash = ?').get(auth.tokenHash) as any;
+        const idToken = decryptVaultSecret(row?.oidc_id_token);
+        if (idToken) {
+          endSessionUrl = await buildOidcEndSessionUrl(idToken, `${resolveRequestOrigin(request)}/?signed_out=1`);
+        }
+      } catch {}
+    }
     if (auth) {
       db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(auth.tokenHash);
       bumpAuthEpoch();
@@ -320,7 +523,9 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       `).run(`aud-logout-${crypto.randomUUID()}`, auth.user.username);
     }
     clearSessionCookie(reply);
-    return { success: true };
+    // For SSO sessions the browser should continue to the provider's logout page, which ends
+    // the provider session too and then returns to Vitrine's sign-in page.
+    return { success: true, endSessionUrl };
   });
 
   const handleMfaSetupGet = async (request: any, reply: any) => {
@@ -405,6 +610,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       INSERT INTO audit_logs (id, username, action, details)
       VALUES (?, ?, 'MFA Recovery Codes Regenerated', 'Generated 8 new single-use recovery codes (previous codes invalidated)')
     `).run(`aud-mfa-rec-${crypto.randomUUID()}`, request.auth.user.username);
+    void notifyAccountEvent(request.auth.user.id, 'recovery_codes_regenerated', { ip: request.ip });
     return { success: true, recoveryCodes: plaintextCodes };
   };
   server.post('/api/auth/mfa-setup/regenerate-recovery', handleRegenerateRecovery);
@@ -428,14 +634,24 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       deviceId?: string;
       totpOnly?: boolean;
     };
+    if (request.auth.authMethod === 'oidc') {
+      return reply.status(409).send({
+        success: false,
+        code: 'SSO_STEPUP_REQUIRED',
+        ssoStepUp: true,
+        error: 'You signed in with SSO, so confirm with your sign-in provider instead of a Vitrine code.'
+      });
+    }
     const totpOnly =
       Boolean(request.auth.mfaEnrollmentOnly) ||
       Boolean(body.totpOnly) ||
       body.secretType === 'initial_admin_mfa_enrollment' ||
       body.secretType === 'mfa_enrollment_confirm';
+    const wasEnrollment = Boolean(request.auth.mfaEnrollmentOnly);
     const verification = verifySessionStepUpMfa(request.auth, body.code || '', { totpOnly });
 
     if (verification.success) {
+      if (wasEnrollment) void notifyAccountEvent(request.auth.user.id, 'mfa_enrolled', { ip: request.ip });
       const auditDetail =
         body.secretType === 'initial_admin_mfa_enrollment'
           ? 'Initial Super Admin TOTP authenticator enrollment verified via RFC 6238 TOTP'

@@ -222,6 +222,7 @@ export async function createUser(data: {
   username: string;
   email: string;
   password?: string;
+  sendInvite?: boolean;
   role: string;
   custom_role_id?: string | null;
   tenant_id?: string | null;

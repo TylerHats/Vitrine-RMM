@@ -115,6 +115,34 @@ function sendApprovalBlockedResponse(reply: FastifyReply, evalRes: EvaluateAppro
   });
 }
 
+import {
+  notifyAccountEvent,
+  createEmailToken,
+  sendInviteEmail
+} from '../../services/email/accountEmails.js';
+import {
+  getOidcRoleMappingConfig,
+  validateOidcRoleMappingRules,
+  OIDC_MAPPABLE_ROLES,
+  resolveRequestOrigin as resolveOidcRequestOrigin
+} from '../../services/auth/oidc.js';
+
+async function sendUserInvite(request: any, userId: string): Promise<{ sent: boolean; error?: string }> {
+  const u = db.prepare('SELECT id, username, email, role, tenant_id FROM users WHERE id = ?').get(userId) as any;
+  if (!u) return { sent: false, error: 'User not found' };
+  const actor = String(request.auth?.user?.username || 'An administrator');
+  const { token } = createEmailToken(u.id, 'invite', actor);
+  // Admin-initiated, so the request origin is acceptable when no custom domain is set.
+  const origin = resolveOidcRequestOrigin(request);
+  const res = await sendInviteEmail(u, origin, token, actor);
+  db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'User Invite Sent', ?)`).run(
+    `aud-invite-${crypto.randomUUID()}`,
+    actor,
+    `Invite for '${u.username}' ${res.dispatched ? 'emailed' : `not sent (${res.error || 'unknown'})`}.`
+  );
+  return { sent: res.dispatched, error: res.dispatched ? undefined : res.error };
+}
+
 export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
   const insertElevatedUserRecord = (params: {
     username: string;
@@ -995,6 +1023,42 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     explanation:
       'When on, the server sends the names and versions of installed Linux packages to OSV.dev (a free vulnerability database run by Google) to look up known CVEs. Device names, IP addresses and client details are not sent.'
   });
+  // SSO group / claim -> role mapping (Settings > SSO)
+  server.get('/api/settings/sso-role-mapping', async () => {
+    const cfg = getOidcRoleMappingConfig();
+    const rp = db.prepare('SELECT oidc_rp_logout_enabled FROM settings WHERE id = 1').get() as any;
+    return { ...cfg, rpLogoutEnabled: rp?.oidc_rp_logout_enabled !== 0, mappableRoles: Array.from(OIDC_MAPPABLE_ROLES) };
+  });
+
+  server.put('/api/settings/sso-role-mapping', async (request, reply) => {
+    if (request.auth?.isApiKey || !isSuperAdminRole(String(request.auth?.user?.role || ''))) {
+      return reply.status(403).send({ error: 'Only super admins can change SSO role mapping.' });
+    }
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
+    }
+    const body = (request.body || {}) as { enabled?: boolean; rules?: unknown; noMatch?: string; rpLogoutEnabled?: boolean };
+    const current = getOidcRoleMappingConfig();
+    let rules = current.rules;
+    if (body.rules !== undefined) {
+      const v = validateOidcRoleMappingRules(body.rules);
+      if (v.error) return reply.status(400).send({ error: v.error });
+      rules = v.rules;
+    }
+    const enabled = body.enabled !== undefined ? Boolean(body.enabled) : current.enabled;
+    const noMatch = body.noMatch === 'deny' ? 'deny' : body.noMatch === 'keep' ? 'keep' : current.noMatch;
+    db.prepare(
+      'UPDATE settings SET oidc_role_mapping_enabled = ?, oidc_role_mapping_json = ?, oidc_role_mapping_no_match = ?, oidc_rp_logout_enabled = COALESCE(?, oidc_rp_logout_enabled) WHERE id = 1'
+    ).run(enabled ? 1 : 0, JSON.stringify(rules), noMatch, body.rpLogoutEnabled === undefined ? null : body.rpLogoutEnabled ? 1 : 0);
+    db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'SSO Role Mapping Updated', ?)`).run(
+      `aud-ssomap-${crypto.randomUUID()}`,
+      getActorUsername(request),
+      `Mapping ${enabled ? 'on' : 'off'}, ${rules.length} rule(s), no match: ${noMatch}.`
+    );
+    const rp = db.prepare('SELECT oidc_rp_logout_enabled FROM settings WHERE id = 1').get() as any;
+    return { success: true, ...getOidcRoleMappingConfig(), rpLogoutEnabled: rp?.oidc_rp_logout_enabled !== 0, mappableRoles: Array.from(OIDC_MAPPABLE_ROLES) };
+  });
+
   server.get('/api/settings/vulnerability-checks', async () => osvSettingPayload());
   server.put('/api/settings/vulnerability-checks', async (request, reply) => {
     const user = request.auth?.user;
@@ -1167,7 +1231,14 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       tenant_id?: string | null;
       approvalRequestId?: string;
       soloSuperAdminBreakGlass?: boolean;
+      /** Email the person a one-time link to set their own password instead of giving them one. */
+      sendInvite?: boolean;
     };
+    const sendInvite = Boolean(body.sendInvite);
+    if (sendInvite && !body.password) {
+      // Unusable random password until the invite link is used.
+      body.password = crypto.randomBytes(32).toString('base64url');
+    }
     const username = String(body.username || '').trim();
     const email = String(body.email || '').trim().toLowerCase();
     let role: string;
@@ -1262,9 +1333,15 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       return reply.status(409).send({ error: `Username or email already exists: ${err?.message || ''}` });
     }
 
+    let invite: { sent: boolean; error?: string } | undefined;
+    if (sendInvite && created?.id) {
+      invite = await sendUserInvite(request, created.id);
+    }
+
     return {
       success: true,
       user: sanitizeUserRowForResponse(created),
+      ...(invite ? { invite } : {}),
       recoveryCodes: plaintextCodes,
       ...(approvalRes?.usedBreakGlass ? { usedBreakGlass: true } : {}),
       ...(approvalRes?.consumedRequestId ? { consumedRequestId: approvalRes.consumedRequestId } : {})
@@ -1411,12 +1488,40 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       return reply.status(409).send({ error: `Username or email already exists: ${err?.message || ''}` });
     }
 
+    const actor = getActorUsername(request);
+    const selfChange = request.auth?.user.id === id;
+    if (nextPassHash) void notifyAccountEvent(id, 'password_changed', { by: selfChange ? undefined : actor, ip: request.ip });
+    if (emailChanged) {
+      void notifyAccountEvent(id, 'email_changed', { by: actor, oldEmail: existing.email, newEmail: nextEmail || undefined });
+    }
+    if (nextRole !== existing.role || (nextTenantId || null) !== (existing.tenant_id || null)) {
+      void notifyAccountEvent(id, 'role_changed', {
+        by: actor,
+        fromRole: existing.role,
+        toRole: nextRole,
+        fromTenant: existing.tenant_id || null,
+        toTenant: nextTenantId || null
+      });
+    }
+
     return {
       success: true,
       user: sanitizeUserRowForResponse(updated),
       ...(approvalRes?.usedBreakGlass ? { usedBreakGlass: true } : {}),
       ...(approvalRes?.consumedRequestId ? { consumedRequestId: approvalRes.consumedRequestId } : {})
     };
+  });
+
+  server.post('/api/users/:id/send-invite', async (request, reply) => {
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
+    }
+    const { id } = request.params as { id: string };
+    const existing = db.prepare('SELECT id FROM users WHERE id = ?').get(id) as any;
+    if (!existing) return reply.status(404).send({ error: 'User not found' });
+    const invite = await sendUserInvite(request, id);
+    if (!invite.sent) return reply.status(502).send({ success: false, error: invite.error || 'The invite email could not be sent.' });
+    return { success: true, invite };
   });
 
   server.post('/api/users/:id/reset-mfa', async (request, reply) => {
@@ -1435,6 +1540,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       INSERT INTO audit_logs (id, username, action, details)
       VALUES (?, ?, 'User MFA Reset by Admin', ?)
     `).run(`aud-mfar-${crypto.randomUUID()}`, getActorUsername(request), `Reset TOTP & recovery codes for '${existing.username}'`);
+    void notifyAccountEvent(id, 'mfa_reset', { by: getActorUsername(request) });
 
     return {
       success: true,
@@ -1474,6 +1580,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
 
     db.prepare('DELETE FROM auth_sessions WHERE user_id = ?').run(id);
     bumpAuthEpoch();
+    await notifyAccountEvent(id, 'account_removed', { by: getActorUsername(request) });
     db.prepare('DELETE FROM users WHERE id = ?').run(id);
     db.prepare(`
       INSERT INTO audit_logs (id, username, action, details)

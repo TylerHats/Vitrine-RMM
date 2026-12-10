@@ -114,8 +114,9 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
       setUserNotice('Error: Name and email address are required.');
       return;
     }
-    if (newUserPassword.length < 10) {
-      setUserNotice('Error: Initial password must be at least 10 characters.');
+    const sendInvite = newUserPassword.length === 0;
+    if (!sendInvite && newUserPassword.length < 10) {
+      setUserNotice('Error: Initial password must be at least 10 characters (or leave it empty to email an invite).');
       return;
     }
     if (newUserRole === 'client_admin' && !effectiveNewUserTenantId) {
@@ -127,7 +128,7 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
       const res = await createUser({
         username: newUserName.trim(),
         email: newUserEmail.trim(),
-        password: newUserPassword,
+        ...(sendInvite ? { sendInvite: true } : { password: newUserPassword }),
         role: newUserRole,
         custom_role_id: newUserCustomRoleId || null,
         tenant_id: newUserRole === 'client_admin' ? effectiveNewUserTenantId : null
@@ -145,8 +146,13 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
         setNewUserName('');
         setNewUserPassword('');
         setNewUserCustomRoleId('');
+        const invite = (res as { invite?: { sent: boolean; error?: string } }).invite;
         setUserNotice(
-          res.recoveryCodes?.length
+          invite
+            ? invite.sent
+              ? `✓ Created ${res.user.email} and emailed an invite to set their password.`
+              : `Created ${res.user.email}, but the invite email was not sent (${invite.error || 'check SMTP settings'}).`
+            : res.recoveryCodes?.length
             ? `✓ Created ${res.user.email} (${res.user.role}). Initial MFA Recovery Codes: ${res.recoveryCodes.join(', ')}`
             : `✓ Created ${res.user.email} (${res.user.role}).`
         );
@@ -546,7 +552,7 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
               type="password"
               className="glass-input"
               style={{ fontSize: '0.78rem' }}
-              placeholder="Password (10+ chars)"
+              placeholder="Password (10+ chars), or leave empty to email an invite"
               value={newUserPassword}
               onChange={(e) => setNewUserPassword(e.target.value)}
             />

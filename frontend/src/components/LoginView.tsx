@@ -49,6 +49,7 @@ interface LoginViewProps {
   onOpenQuickSupport?: () => void;
   pendingMfaUser?: AuthUser | null;
   onSignOutPendingMfa?: () => Promise<void> | void;
+  onForgotPassword?: () => void;
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({
@@ -56,7 +57,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
   onAuthenticated,
   onOpenQuickSupport,
   pendingMfaUser,
-  onSignOutPendingMfa
+  onSignOutPendingMfa,
+  onForgotPassword
 }) => {
   const isFirstSetup = !authStatus.initialized;
   const brandName = authStatus.branding?.brand_name || 'Vitrine RMM';
@@ -956,6 +958,14 @@ export const LoginView: React.FC<LoginViewProps> = ({
             </>
           )}
         </form>
+
+        {onForgotPassword && !isFirstSetup && !pendingMfaUser && (
+          <div style={{ textAlign: 'center', marginTop: '0.75rem' }}>
+            <button type="button" className="btn-link" id="forgot-password-link" onClick={onForgotPassword} style={{ background: 'none', border: 'none', color: 'var(--primary)', cursor: 'pointer', fontSize: '0.82rem' }}>
+              Forgot your password?
+            </button>
+          </div>
+        )}
 
         {onOpenQuickSupport && (
           <div
