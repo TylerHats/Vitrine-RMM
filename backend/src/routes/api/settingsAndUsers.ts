@@ -389,7 +389,9 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       {
         field: 'oidc_issuer_url',
         label: 'OIDC Issuer URL',
-        allowLoopback: process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true'
+        // Same switch the OIDC client honours at login time (services/auth/oidc.ts allowLocalOidc).
+        allowLoopback:
+          process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true' || process.env.ALLOW_LOCAL_OIDC === 'true'
       },
       {
         field: 'siem_endpoint_url',
