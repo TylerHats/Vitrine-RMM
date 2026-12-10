@@ -79,7 +79,9 @@ COPY --from=builder /app/frontend/dist ./frontend/dist
 COPY --from=builder /app/branding ./branding-defaults
 
 RUN node -e "const fs = require('fs'); const pkg = require('./package.json'); fs.writeFileSync('/app/install-meta.json', JSON.stringify({ version: pkg.version || '3.3.0', commit: process.env.VITRINE_GIT_COMMIT || 'v' + (pkg.version || '3.3.0'), channel: 'docker', builtAt: new Date().toISOString() }, null, 2));" && \
-    chmod 644 /app/install-meta.json
+    chmod 644 /app/install-meta.json && \
+    printf '#!/bin/sh\ncd /app && exec node dist/cli/setupCode.js "$@"\n' > /usr/local/bin/vitrine-setup-code && \
+    chmod 755 /usr/local/bin/vitrine-setup-code
 
 RUN mkdir -p \
         /app/data \

@@ -1,3 +1,4 @@
+import { trimChars, trimEndChars } from '../../utils/safeTrim.js';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -150,7 +151,7 @@ function normalizeWinRegRootForPs(rawPath: string): string {
     .replace(/^HKEY_USERS\\?/i, 'HKEY_USERS\\')
     .replace(/^HKCC(?:(?::)?\\|:?$)/i, 'HKEY_CURRENT_CONFIG\\')
     .replace(/^HKEY_CURRENT_CONFIG\\?/i, 'HKEY_CURRENT_CONFIG\\');
-  return p.replace(/\\+$/, '');
+  return trimEndChars(p, '\\');
 }
 
 function validateAndConvertRegistryPsDrive(rawPath: string): string | null {
@@ -411,7 +412,7 @@ Write-Output 'TASK_SAVED'
     return { success: res.live && res.exitCode === 0, output: res.output };
   }
 
-  const slug = taskName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+  const slug = trimChars(taskName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-'), '-').slice(0, 64);
   if (!slug || !/^[a-z0-9][a-z0-9_-]*$/.test(slug)) {
     return { success: false, error: 'Task name must contain alphanumeric characters' };
   }
@@ -467,7 +468,7 @@ export async function deleteDeviceScheduledTask(device: any, taskName: string) {
     const res = await executeOnDevice(device.id, ps, { shell: 'powershell', timeoutMs: 12_000 });
     return { success: res.live && res.exitCode === 0, output: res.output };
   }
-  const slug = cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+  const slug = trimChars(cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-'), '-').slice(0, 64);
   if (!slug || !/^[a-z0-9][a-z0-9_-]*$/.test(slug)) {
     return { success: false, error: 'Invalid scheduled task identifier' };
   }
@@ -582,7 +583,7 @@ export async function addOrRemoveStartupItem(
   }
 
   if (action === 'add') {
-    const slug = cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+    const slug = trimChars(cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-'), '-').slice(0, 64);
     if (!slug) return { success: false, error: 'Invalid startup entry name' };
     const safeExec = String(body.command || '').replace(/[\r\n\0]/g, ' ').trim();
     if (!safeExec) return { success: false, error: 'Command required' };

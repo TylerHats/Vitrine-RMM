@@ -24,6 +24,7 @@ import {
   inferDeviceRole,
   shouldAutoUpdateDeviceRole
 } from '../../utils/deviceRole.js';
+import { trimEndChars } from '../../utils/safeTrim.js';
 
 export interface ProcessItem {
   pid: number;
@@ -4078,11 +4079,11 @@ print(json.dumps(items[:60]))'; echo "__VJ_END__"`;
 
     if (action === 'delete') {
       if (osType === 'windows') {
-        if (PROTECTED_WINDOWS_PATHS.has(fullPath.toLowerCase().replace(/\\+$/, ''))) {
+        if (PROTECTED_WINDOWS_PATHS.has(trimEndChars(fullPath.toLowerCase(), '\\'))) {
           throw new Error(`Refusing to delete protected operating system root path: ${fullPath}`);
         }
       } else {
-        const cleanCheck = fullPath.replace(/\/+$/, '') || '/';
+        const cleanCheck = trimEndChars(fullPath, '/') || '/';
         const isProtected =
           osType === 'macos'
             ? PROTECTED_UNIX_PATHS_LOWER.has(cleanCheck.toLowerCase())

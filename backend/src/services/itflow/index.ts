@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { decryptVaultSecret, safeOutboundFetch } from '../vault/index.js';
+import { trimEndChars } from '../../utils/safeTrim.js';
 
 export interface ItflowConfigOptions {
   syncTicketsOnConditions: boolean;
@@ -109,10 +110,13 @@ function extractItflowInsertId(res: any, ...extraKeys: string[]): number {
 }
 
 export function normalizeItflowApiBase(rawUrl: string): string {
-  const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
+  const trimmed = trimEndChars(String(rawUrl || '').trim(), '/');
   if (!trimmed) return '';
-  const phpMatch = trimmed.match(/^(https?:\/\/.+?\/api\/v1)\/.*\.php/i);
-  if (phpMatch) return phpMatch[1];
+  const schemeMatch = /^https?:\/\//i.exec(trimmed);
+  if (schemeMatch) {
+    const apiIdx = trimmed.toLowerCase().indexOf('/api/v1/', schemeMatch[0].length + 1);
+    if (apiIdx !== -1 && /\.php/i.test(trimmed.slice(apiIdx + 8))) return trimmed.slice(0, apiIdx + 7);
+  }
   if (/\/api\/v1$/i.test(trimmed)) return trimmed;
   return `${trimmed}/api/v1`;
 }

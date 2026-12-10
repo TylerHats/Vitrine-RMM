@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { verifySetupCode, clearSetupCode } from '../../services/auth/setupCode.js';
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { parseEnabledModules } from '../../services/modules/index.js';
@@ -144,13 +145,22 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       return reply.status(409).send({ error: 'Initial administrator is already configured. Please sign in.' });
     }
 
-    const body = (request.body || {}) as { username?: string; email?: string; password?: string };
+    const body = (request.body || {}) as { username?: string; email?: string; password?: string; setupCode?: string };
+    if (!verifySetupCode(body.setupCode)) {
+      return reply.status(403).send({
+        success: false,
+        code: 'SETUP_CODE_REQUIRED',
+        error:
+          'Enter the setup code shown in the server console or container log. You can make a new one with the vitrine-setup-code command.'
+      });
+    }
     try {
       const created = await setupInitialSuperAdmin({
         username: body.username || '',
         email: body.email || '',
         password: body.password || ''
       });
+      clearSetupCode();
       const session = createUserSession(created.user.id, request.ip, request.headers['user-agent']);
       setSessionCookie(reply, request, session.rawToken);
 

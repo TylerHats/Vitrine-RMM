@@ -187,6 +187,16 @@ function parseIpv6ToWords(ip: string): number[] | null {
 export interface OutboundSafetyOptions {
   allowLoopback?: boolean;
   allowPrivateLan?: boolean;
+  /**
+   * Allow 198.18.0.0/15. Some egress proxies and resolvers answer with "fake IPs" from this benchmarking
+   * range. Only for operator-fixed endpoints (never a user-supplied URL), and only when the operator sets
+   * VITRINE_OUTBOUND_ALLOW_FAKE_IP_RANGE=true.
+   */
+  allowFakeIpRange?: boolean;
+}
+
+export function isFakeIpRangeAllowedByOperator(): boolean {
+  return String(process.env.VITRINE_OUTBOUND_ALLOW_FAKE_IP_RANGE || '').trim().toLowerCase() === 'true';
 }
 
 export function isBlockedOutboundIp(
@@ -199,6 +209,7 @@ export function isBlockedOutboundIp(
       : allowLoopbackOrOptions;
   const allowLoopback = Boolean(opts.allowLoopback);
   const allowPrivateLan = Boolean(opts.allowPrivateLan);
+  const allowFakeIpRange = Boolean(opts.allowFakeIpRange);
 
   const ip = (ipRaw || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!ip) return true;
@@ -220,7 +231,7 @@ export function isBlockedOutboundIp(
     }
     // Special-purpose IETF / TEST-NET / Benchmarking ranges
     if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
-    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 198 && (b === 18 || b === 19)) return !allowFakeIpRange;
     if (a === 198 && b === 51 && c === 100) return true;
     if (a === 203 && b === 0 && c === 113) return true;
     // Multicast / broadcast 224.0.0.0+
@@ -300,7 +311,7 @@ export async function validateOutboundHostSafety(
 ): Promise<{ safe: boolean; reason?: string; resolvedAddresses?: string[]; hostname?: string }> {
   const allowLoopback = Boolean(options?.allowLoopback);
   const allowPrivateLan = Boolean(options?.allowPrivateLan);
-  const safetyOpts: OutboundSafetyOptions = { allowLoopback, allowPrivateLan };
+  const safetyOpts: OutboundSafetyOptions = { allowLoopback, allowPrivateLan, allowFakeIpRange: Boolean(options?.allowFakeIpRange) };
 
   const trimmed = (rawUrlOrHost || '').trim();
   if (!trimmed) {
@@ -407,6 +418,7 @@ export interface SafeOutboundFetchOptions {
   expectedCertSha256?: string;
   allowLoopback?: boolean;
   allowPrivateLan?: boolean;
+  allowFakeIpRange?: boolean;
   safety?: OutboundSafetyOptions;
 }
 
@@ -445,7 +457,8 @@ async function performSingleSafeOutboundRequest(
 
   const safety = await validateOutboundHostSafety(urlStr, {
     allowLoopback: options?.allowLoopback ?? options?.safety?.allowLoopback,
-    allowPrivateLan: options?.allowPrivateLan ?? options?.safety?.allowPrivateLan
+    allowPrivateLan: options?.allowPrivateLan ?? options?.safety?.allowPrivateLan,
+    allowFakeIpRange: options?.allowFakeIpRange ?? options?.safety?.allowFakeIpRange
   });
   if (!safety.safe || !safety.resolvedAddresses?.length) {
     throw new Error(safety.reason || 'This address is not permitted by outbound security policy.');
@@ -657,7 +670,8 @@ export async function safeOutboundFetch(
 
     const nextSafety = await validateOutboundHostSafety(nextParsed.toString(), {
       allowLoopback: options?.allowLoopback ?? options?.safety?.allowLoopback,
-      allowPrivateLan: options?.allowPrivateLan ?? options?.safety?.allowPrivateLan
+      allowPrivateLan: options?.allowPrivateLan ?? options?.safety?.allowPrivateLan,
+      allowFakeIpRange: options?.allowFakeIpRange ?? options?.safety?.allowFakeIpRange
     });
     if (!nextSafety.safe || !nextSafety.resolvedAddresses?.length) {
       throw new Error(nextSafety.reason || 'Redirect target is not permitted by outbound security policy.');

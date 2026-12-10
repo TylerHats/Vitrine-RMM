@@ -4,6 +4,7 @@ import { db } from '../../db/index.js';
 import { decryptVaultSecret, encryptVaultSecret } from '../vault/index.js';
 import { executeOnDevice } from '../meshcentral/index.js';
 import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGenerator.js';
+import { trimEndChars } from '../../utils/safeTrim.js';
 
 export type ResticTargetType = 'local' | 'smb' | 'nfs' | 's3' | 'rest';
 
@@ -916,7 +917,7 @@ function assertSafeRestoreTargetPath(rPath: string, isWin: boolean): void {
     if (slashNorm.split('\\').includes('..')) {
       throw new Error('Windows restorePath cannot contain traversal segments.');
     }
-    const winNorm = path.win32.normalize(slashNorm).replace(/\\+$/, '');
+    const winNorm = trimEndChars(path.win32.normalize(slashNorm), '\\');
     if (!/^[a-zA-Z]:\\[^\\]/.test(winNorm)) {
       throw new Error('Refusing to restore directly onto a Windows drive root.');
     }
@@ -934,7 +935,7 @@ function assertSafeRestoreTargetPath(rPath: string, isWin: boolean): void {
     throw new Error('POSIX restorePath must be an absolute path without traversal.');
   }
   const collapsed = rPath.replace(/\/+/g, '/');
-  const clean = path.posix.normalize(collapsed).replace(/\/+$/, '') || '/';
+  const clean = trimEndChars(path.posix.normalize(collapsed), '/') || '/';
   const lowerClean = clean.toLowerCase();
   const blockedExact = new Set([
     '/',

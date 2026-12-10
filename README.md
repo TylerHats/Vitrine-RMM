@@ -141,6 +141,10 @@ cd Vitrine-RMM
 
 ### 4. First-Run Bootstrap & MeshCentral-Free OOBE
 Open `http://localhost:8080/` (or your reverse-proxy HTTPS URL) in your browser:
+
+> **One-time setup code.** Creating the first administrator needs a setup code that the server makes on its first start. `install.sh` shows it in its final summary, and Docker prints it in the container log on every start until setup is done (`docker logs <container>`). To show it again or make a new one: `sudo vitrine-setup-code show|regenerate` on a bare-metal install, or `docker exec <container> vitrine-setup-code show|regenerate` in Docker. The code stops working once the first administrator exists. To pin a code yourself (for automation), set `VITRINE_SETUP_CODE`.
+>
+> **Outbound checks behind a "fake IP" proxy.** CVE lookups (OSV.dev) go through the same outbound safety guard as everything else, so DNS answers in special ranges are refused. If your egress proxy hands out addresses from `198.18.0.0/15`, set `VITRINE_OUTBOUND_ALLOW_FAKE_IP_RANGE=true`. This only applies to operator-fixed endpoints such as OSV, never to URLs that users enter.
 1. **Create Your Initial MSP Super Admin & Verify TOTP**: Fresh installs start clean (zero hardcoded/demo credentials) and guide you through enrolling RFC 6238 TOTP MFA + saving 8 single-use emergency recovery codes (`hmac:` sealed).
 2. **Guided Setup Wizard (Zero MeshCentral Required)**:
    * **White-Label Branding & Icon Cropper**: Upload and crop custom logos/icons, configure adaptive Light/Dark/System themes, and customize QuickSupport (`/remote`) profiles.

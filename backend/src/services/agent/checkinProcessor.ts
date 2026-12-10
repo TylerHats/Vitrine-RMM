@@ -18,6 +18,7 @@ import {
   resolveEffectiveAgentUpdatePolicy,
   resolveOtaPlatformMeta
 } from '../updater/agentRollout.js';
+import { cutAtFirst, trailingDigits } from '../../utils/safeTrim.js';
 
 export interface AgentCheckinPayload {
   deviceId?: string;
@@ -654,8 +655,8 @@ export function processAgentCheckin(
 
   // Advertise OTA update if the enrolled native agent's reported version is older than server APP_VERSION
   // and policy permits automated OTA updates
-  const reportedVer = String(body.companionVersion || '').replace(/^v/i, '').replace(/-.*$/, '').trim();
-  const targetVerClean = APP_VERSION.replace(/^v/i, '').replace(/-.*$/, '').trim();
+  const reportedVer = cutAtFirst(String(body.companionVersion || '').replace(/^v/i, ''), '-').trim();
+  const targetVerClean = cutAtFirst(APP_VERSION.replace(/^v/i, ''), '-').trim();
   let otaUpdate: { available: boolean; targetVersion: string; sha256?: string; signed?: boolean } | null = null;
   if (reportedVer && /^\d+\.\d+\.\d+/.test(reportedVer) && compareSemver(reportedVer, targetVerClean) < 0) {
     let policyPermitsOta = true;
@@ -827,9 +828,9 @@ function parseResticSummaryOutput(stdout: string): {
   }
 
   if (bytesProcessed === null) {
-    const bytesMatch = stdout.trim().match(/(\d+)\s*$/);
-    if (bytesMatch) {
-      bytesProcessed = Number(bytesMatch[1]);
+    const bytesDigits = trailingDigits(stdout);
+    if (bytesDigits) {
+      bytesProcessed = Number(bytesDigits);
     }
   }
   return { bytesProcessed, snapshotId };

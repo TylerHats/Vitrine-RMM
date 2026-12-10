@@ -1,4 +1,5 @@
 import Fastify from 'fastify';
+import { ensureSetupCode, renderSetupCodeBanner, clearSetupCode } from './services/auth/setupCode.js';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
 import compress from '@fastify/compress';
@@ -27,7 +28,8 @@ import {
   consumeEphemeralWsTicket,
   extractWsTicketAuth,
   consumeAmtWsToken,
-  type AmtWsMode
+  type AmtWsMode,
+  hasConfiguredAdminUser
 } from './services/auth/index.js';
 import { resolveDeviceRemoteConsentPolicy } from './services/consent/index.js';
 import { meshBridge } from './services/meshcentral/index.js';
@@ -1822,6 +1824,17 @@ async function startServer() {
     await server.listen({ port: PORT, host: HOST });
     systemUpdaterService.markPostRestartHealthy();
     console.log(`\n🔮 Vitrine RMM v${APP_VERSION} control plane listening on http://${HOST}:${PORT}`);
+    try {
+      if (!hasConfiguredAdminUser()) {
+        const setupCode = ensureSetupCode();
+        const publicUrl = process.env.VITRINE_PUBLIC_URL || `http://<this-server>:${PORT}`;
+        console.log(renderSetupCodeBanner(setupCode, publicUrl));
+      } else {
+        clearSetupCode();
+      }
+    } catch (setupErr) {
+      console.error('[Vitrine RMM] Could not prepare the first-run setup code:', setupErr);
+    }
   } catch (err) {
     server.log.error(err);
     const bootAttempts = Number(bootWatchdog.data?.bootAttempts || 0);

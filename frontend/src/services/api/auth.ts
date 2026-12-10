@@ -14,6 +14,7 @@ export async function setupInitialSuperAdmin(data: {
   username: string;
   email: string;
   password: string;
+  setupCode: string;
 }): Promise<{
   success: boolean;
   user?: AuthUser;

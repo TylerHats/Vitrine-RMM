@@ -360,7 +360,8 @@ export class InstallerGeneratorService {
     const forceRebootEnabled = effectivePolicy.forceRebootAfterSnooze ? 1 : 0;
     const finalCountdownSec = Math.max(30, Math.min(3600, Number(effectivePolicy.finalCountdownSec ?? 300)));
     const telemetryIntervalSec = Math.max(10, Math.min(3600, Number(effectivePolicy.telemetryIntervalSec ?? 30)));
-    const lapsAutoCreate = effectivePolicy.lapsAutoCreateAccount !== false ? 1 : 0;
+    // QuickSupport never creates or changes local accounts, even when the client runs it elevated.
+    const lapsAutoCreate = !isQuickSupport && effectivePolicy.lapsAutoCreateAccount !== false ? 1 : 0;
     const lapsAccountName = sanitizeIdentifier(effectivePolicy.lapsAccountName, 'LocalAdmin', 20);
     const strictVerify = Boolean(settings.code_signing_enabled && (settings.code_signing_strict_verify ?? 1));
     const allowSelfSignedTls = Boolean(
@@ -487,7 +488,7 @@ export class InstallerGeneratorService {
         companionOnly: ctx.isCompanionOnly,
         strictAuthenticodeVerify: ctx.strictVerify,
         allowSelfSignedTls: ctx.allowSelfSignedTls,
-        lapsAutoCreate: ctx.lapsAutoCreate === 1,
+        lapsAutoCreate: !ctx.isQuickSupport && ctx.lapsAutoCreate === 1,
         lapsAccountName: ctx.lapsAccountName,
         trayEnabled: ctx.resolvedTrayEnabled !== false,
         companionConfig
@@ -1696,7 +1697,7 @@ export class InstallerGeneratorService {
       `TRAY_THEME=${quoteBashLiteral(vars.trayThemeMode)}`,
       `TRAY_ICON_URL=${quoteBashLiteral(vars.trayIconUrl || '')}`,
       `SESSION_CODE=${quoteBashLiteral(vars.sessionCode || '')}`,
-      `LAPS_AUTO_CREATE=${quoteBashLiteral(String(vars.lapsAutoCreate))}`,
+      `LAPS_AUTO_CREATE=${quoteBashLiteral(vars.isQuickSupport ? '0' : String(vars.lapsAutoCreate))}`,
       `LAPS_USER=${quoteBashLiteral(sanitizeIdentifier(vars.lapsAccountName, 'LocalAdmin', 20))}`,
       `CURL_TLS_FLAG=${quoteBashLiteral(vars.allowSelfSignedTls ? '--insecure' : '')}`,
       vars.isQuickSupport
@@ -2205,7 +2206,7 @@ export class InstallerGeneratorService {
       `TRAY_ICON_URL=${quoteBashLiteral(vars.trayIconUrl || '')}`,
       `SERVICE_SLUG=${quoteBashLiteral(safeService)}`,
       `PLIST_LABEL=${quoteBashLiteral(plistLabel)}`,
-      `LAPS_AUTO_CREATE=${quoteBashLiteral(String(vars.lapsAutoCreate ?? 1))}`,
+      `LAPS_AUTO_CREATE=${quoteBashLiteral(vars.isQuickSupport ? '0' : String(vars.lapsAutoCreate ?? 1))}`,
       `LAPS_USER=${quoteBashLiteral(sanitizeIdentifier(vars.lapsAccountName, 'LocalAdmin', 20))}`,
       `CURL_TLS_FLAG=${quoteBashLiteral(vars.allowSelfSignedTls ? '--insecure' : '')}`,
       vars.isQuickSupport

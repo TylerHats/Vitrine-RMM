@@ -1,3 +1,4 @@
+import { trimEndChars } from '../../utils/safeTrim.js';
 import crypto from 'crypto';
 import net from 'net';
 import os from 'os';
@@ -1103,7 +1104,7 @@ export async function dispatchRedfishAction(
   try {
     storedSnapshot = JSON.parse(row.redfish_metrics_json || '{}');
   } catch {}
-  const sysPath = String(params.systemPath || storedSnapshot.systemId || '/redfish/v1/Systems/System.Embedded.1').replace(/\/+$/, '');
+  const sysPath = trimEndChars(String(params.systemPath || storedSnapshot.systemId || '/redfish/v1/Systems/System.Embedded.1'), '/');
   const sysUrl = validateRedfishOdataPath(cfg.baseUrl, sysPath, 'Redfish systemPath');
 
   if (action === 'power') {

@@ -3,6 +3,7 @@ import net from 'net';
 import { db, APP_VERSION } from '../../db/index.js';
 import { decryptVaultSecret, validateOutboundHostSafety } from '../vault/index.js';
 import { parseUtcSqlTimestampMs } from '../../utils/time.js';
+import { trimChars } from '../../utils/safeTrim.js';
 
 export interface SmtpConfig {
   host: string;
@@ -149,10 +150,12 @@ function formatSafeSenderHeader(rawFrom: string | undefined, fallbackBrand: stri
   const sanitized = sanitizeHeaderValue(rawFrom || 'alerts@vitrine.local');
   const sanitizeDisplay = (raw: string) => raw.replace(/[\r\n\0<>"]/g, '').replace(/\\/g, '').trim();
 
-  const angleMatch = sanitized.match(/^(.*?)<\s*([^<>"]+)\s*>$/);
-  if (angleMatch) {
-    const rawDisplay = sanitizeDisplay(angleMatch[1].trim().replace(/^"+|"+$/g, ''));
-    const addr = angleMatch[2].trim();
+  // "Display <addr>": split on the last '<' (linear, no backtracking regex).
+  const ltIdx = sanitized.endsWith('>') ? sanitized.lastIndexOf('<') : -1;
+  const angleInner = ltIdx >= 0 ? sanitized.slice(ltIdx + 1, -1).trim() : '';
+  if (angleInner && !/[<>"]/.test(angleInner)) {
+    const rawDisplay = sanitizeDisplay(trimChars(sanitized.slice(0, ltIdx).trim(), '"'));
+    const addr = angleInner;
     if (!SMTP_EMAIL_REGEX.test(addr)) {
       return { valid: false, error: 'Invalid sender email address in From header.' };
     }
@@ -160,7 +163,7 @@ function formatSafeSenderHeader(rawFrom: string | undefined, fallbackBrand: stri
     return { valid: true, formatted: `"${display}" <${addr}>` };
   }
 
-  const bareAddr = sanitized.replace(/^"+|"+$/g, '').trim();
+  const bareAddr = trimChars(sanitized, '"').trim();
   if (!SMTP_EMAIL_REGEX.test(bareAddr)) {
     return { valid: false, error: 'Invalid sender email address format.' };
   }

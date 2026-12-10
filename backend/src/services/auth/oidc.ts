@@ -3,6 +3,7 @@ import type { FastifyRequest } from 'fastify';
 import { db } from '../../db/index.js';
 import { decryptVaultSecret, safeOutboundFetch, validateOutboundHostSafety } from '../vault/index.js';
 import { AuthenticatedUser, hydrateUserRow } from './index.js';
+import { trimEndChars } from '../../utils/safeTrim.js';
 
 interface OidcDiscoveryMetadata {
   issuer: string;
@@ -114,7 +115,7 @@ function ensureOidcTransportSecurity(targetUrl: string, allowLoopback: boolean):
 }
 
 export async function fetchOidcDiscovery(issuerUrlRaw: string): Promise<OidcDiscoveryMetadata> {
-  const cleanIssuer = (issuerUrlRaw || '').trim().replace(/\/+$/, '');
+  const cleanIssuer = trimEndChars((issuerUrlRaw || '').trim(), '/');
   if (!cleanIssuer) {
     throw new Error('OIDC Issuer URL is not configured.');
   }

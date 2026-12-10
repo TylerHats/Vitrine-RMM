@@ -20,6 +20,7 @@ fs.mkdirSync(tmpBrandingDir, { recursive: true, mode: 0o755 });
 process.env.DATA_DIR = tmpDataDir;
 process.env.BRANDING_DIR = tmpBrandingDir;
 process.env.VITRINE_MASTER_KEY = 'vitrine-test-master-key-remediation-32b';
+process.env.VITRINE_SETUP_CODE = 'TEST-SETUP-CODE-0001';
 process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS = 'true';
 process.env.VITRINE_DISABLE_GIT_SELF_PULL = 'true';
 
@@ -183,6 +184,7 @@ test.before(async () => {
     method: 'POST',
     url: '/api/auth/setup-initial-admin',
     payload: {
+      setupCode: 'TEST-SETUP-CODE-0001',
       username: 'remedadmin',
       email: 'remedadmin@remed.test',
       password: 'Str0ng!RemedAdmin99'
