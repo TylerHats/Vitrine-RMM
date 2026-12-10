@@ -526,8 +526,11 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.7rem', color: 'var(--text-dim)' }}>
                       <span>{tenant.sites?.length || 0} location(s)</span>
-                      <span style={{ color: alerts > 0 ? 'var(--accent-warning)' : 'var(--text-dim)' }}>
-                        {alerts > 0 ? `${alerts} flagged` : 'All clear'}
+                      <span
+                        style={{ color: alerts > 0 ? 'var(--accent-warning)' : 'var(--text-dim)' }}
+                        title="Counts quarantined devices, overdue reboots and SMART warnings. Open alerts are listed on the Alerts page."
+                      >
+                        {alerts > 0 ? `${alerts} device${alerts === 1 ? '' : 's'} flagged` : 'No device flags'}
                       </span>
                     </div>
                   </div>
