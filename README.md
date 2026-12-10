@@ -129,7 +129,7 @@ docker compose up -d
 ```
 Pulls the pinned multi-architecture (`linux/amd64` & `linux/arm64`) image from Docker Hub (`tylerhats/vitrine-rmm:3.3.0`; `:latest` also available). By default `docker-compose.yml` binds `127.0.0.1:8080:8080` for reverse-proxy termination with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tini` (`init: true`), `pids_limit: 256`, and `mem_limit: 2g`. See [`DOCKER_README.md`](DOCKER_README.md) for Docker Secrets (`VITRINE_MASTER_KEY_FILE`), host bind-mount permissions, direct LAN exposure (`8080:8080`), optional `--profile full-stack` legacy MeshCentral migration stack, optional port `4433` (Intel AMT CIRA MPS), and full environment variable details.
 
-> **Release automation:** publishing a GitHub Release builds the multi-arch image with GitHub Actions (Trivy-gated) and pushes it to Docker Hub as `tylerhats/vitrine-rmm:X.Y.Z`, `:X.Y`, `:X` and `:latest` (stable releases only).
+> **Release automation:** publishing a GitHub Release builds the multi-arch image with GitHub Actions (Trivy-gated) and pushes it to Docker Hub (`tylerhats/vitrine-rmm`) and GitHub Container Registry (`ghcr.io/tylerhats/vitrine-rmm`) with the same tags: `:X.Y.Z`, `:X.Y`, `:X` and `:latest` (stable releases only).
 
 ### 3. Automated Bare-Metal Installation (`systemd`)
 ```bash
