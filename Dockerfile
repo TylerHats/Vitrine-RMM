@@ -1,6 +1,6 @@
 # Multi-stage Docker build for Vitrine RMM v3.3.0 (linux/amd64 & linux/arm64)
 # Stage 1: Build Frontend and Backend (with native better-sqlite3 & C++17 agent toolchains)
-FROM node:22-bookworm-slim AS builder
+FROM node:22-trixie-slim AS builder
 
 ARG TARGETARCH
 RUN ARCH_SEL="${TARGETARCH:-$(dpkg --print-architecture)}" && \
@@ -35,7 +35,7 @@ RUN cd /app/frontend && npm run build
 RUN cd /app/backend && npm run build && npm prune --omit=dev
 
 # Stage 2: Minimal Production Runtime
-FROM node:22-bookworm-slim AS runner
+FROM node:22-trixie-slim AS runner
 
 LABEL org.opencontainers.image.title="Vitrine RMM" \
       org.opencontainers.image.description="Modern, glassmorphic self-hosted RMM with native WSS Remote Control, Ghost Sessions, and zero MeshCentral dependency." \
