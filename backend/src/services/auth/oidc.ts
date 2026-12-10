@@ -11,6 +11,7 @@ interface OidcDiscoveryMetadata {
   token_endpoint: string;
   userinfo_endpoint?: string;
   jwks_uri: string;
+  end_session_endpoint?: string;
 }
 
 interface PendingPkceState {
@@ -20,7 +21,16 @@ interface PendingPkceState {
   redirectUri: string;
   ip: string;
   createdAtMs: number;
+  /** 'stepup' = live re-authentication for a sensitive action in an existing SSO session. */
+  mode: 'login' | 'stepup';
+  sessionTokenHash?: string;
+  userId?: string;
+  returnTo?: string;
 }
+
+/** How long a successful SSO step-up unlocks sensitive actions, and how old auth_time may be. */
+export const OIDC_STEPUP_WINDOW_MS = 5 * 60 * 1000;
+export const OIDC_STEPUP_MAX_AUTH_AGE_SEC = 120;
 
 const PKCE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const JWKS_CACHE_TTL_MS = 15 * 60 * 1000;
@@ -380,7 +390,10 @@ export async function testOidcDiscoveryConfig(override?: {
   }
 }
 
-export async function createOidcAuthorizationRedirect(req: FastifyRequest): Promise<string> {
+export async function createOidcAuthorizationRedirect(
+  req: FastifyRequest,
+  stepUp?: { sessionTokenHash: string; userId: string; returnTo?: string }
+): Promise<string> {
   prunePendingStates();
   const clientIp = String(req.ip || 'unknown');
   let ipActive = 0;
@@ -414,7 +427,11 @@ export async function createOidcAuthorizationRedirect(req: FastifyRequest): Prom
     codeVerifier,
     redirectUri,
     ip: clientIp,
-    createdAtMs: Date.now()
+    createdAtMs: Date.now(),
+    mode: stepUp ? 'stepup' : 'login',
+    sessionTokenHash: stepUp?.sessionTokenHash,
+    userId: stepUp?.userId,
+    returnTo: stepUp?.returnTo
   });
 
   const authUrl = new URL(meta.authorization_endpoint);
@@ -426,14 +443,35 @@ export async function createOidcAuthorizationRedirect(req: FastifyRequest): Prom
   authUrl.searchParams.set('nonce', nonce);
   authUrl.searchParams.set('code_challenge', codeChallenge);
   authUrl.searchParams.set('code_challenge_method', 'S256');
+  if (stepUp) {
+    // Force a live sign-in at the provider (no silent reuse of its session cookie).
+    authUrl.searchParams.set('prompt', 'login');
+    authUrl.searchParams.set('max_age', '0');
+  }
 
   return authUrl.toString();
 }
 
-export async function completeOidcCallback(params: {
+export interface OidcCallbackResult {
+  mode: 'login' | 'stepup';
+  user: AuthenticatedUser;
+  idToken: string;
+  sessionTokenHash?: string;
+  returnTo?: string;
+  /** True when the provider reports a sign-in within the step-up window (fresh credentials + MFA). */
+  freshAuth: boolean;
+  roleChange?: { fromRole: string; toRole: string; fromTenant: string | null; toTenant: string | null; rule: string } | null;
+  firstLink?: boolean;
+}
+
+export async function completeOidcCallback(params: { code: string; state: string }): Promise<AuthenticatedUser> {
+  return (await completeOidcCallbackDetailed(params)).user;
+}
+
+export async function completeOidcCallbackDetailed(params: {
   code: string;
   state: string;
-}): Promise<AuthenticatedUser> {
+}): Promise<OidcCallbackResult> {
   prunePendingStates();
   const pending = pendingStates.get(params.state);
   if (!pending) {
@@ -523,6 +561,37 @@ export async function completeOidcCallback(params: {
 
   const issuer = String(meta.issuer).replace(/\/+$/, '');
   const subject = String(idClaims.sub);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const authTime = typeof idClaims.auth_time === 'number' ? idClaims.auth_time : Number(idClaims.auth_time);
+  const freshAuth = Number.isFinite(authTime) && nowSec - authTime <= OIDC_STEPUP_MAX_AUTH_AGE_SEC && authTime <= nowSec + 30;
+
+  if (pending.mode === 'stepup') {
+    const bound = db
+      .prepare('SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub FROM users WHERE id = ?')
+      .get(pending.userId || '') as any;
+    if (!bound || bound.oidc_issuer !== issuer || bound.oidc_sub !== subject) {
+      throw new Error('The account you confirmed with is not the account signed in to Vitrine. Sign in again with your own account.');
+    }
+    if (!Number.isFinite(authTime)) {
+      throw new Error('Your identity provider did not report when you signed in (auth_time), so the sensitive action stays locked.');
+    }
+    if (!freshAuth) {
+      throw new Error('Your identity provider reused an earlier sign-in instead of asking you to sign in again. Please try again.');
+    }
+    db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'SSO Step-Up Verified', ?)`).run(
+      `aud-oidc-stepup-${crypto.randomUUID()}`,
+      bound.username,
+      `Re-authenticated with ${issuer} (auth_time ${new Date(authTime * 1000).toISOString()}) to unlock sensitive actions for ${Math.round(OIDC_STEPUP_WINDOW_MS / 60000)} minutes.`
+    );
+    return {
+      mode: 'stepup',
+      user: hydrateUserRow(bound),
+      idToken: tokenData.id_token,
+      sessionTokenHash: pending.sessionTokenHash,
+      returnTo: pending.returnTo,
+      freshAuth
+    };
+  }
 
   // Evaluate (email, email_verified) atomically from the same source rather than merging across sources.
   const idEmail = String(idClaims.email || '').trim().toLowerCase();
@@ -533,6 +602,7 @@ export async function completeOidcCallback(params: {
   const email = idEmail || uiEmail;
   const emailVerified = idEmail ? idEmailVerified : uiEmail ? uiEmailVerified : false;
 
+  let firstLink = false;
   // 1. Primary lookup: immutable (oidc_issuer, oidc_sub) binding
   let existing = db
     .prepare(
@@ -557,6 +627,7 @@ export async function completeOidcCallback(params: {
       }
       db.prepare('UPDATE users SET oidc_issuer = ?, oidc_sub = ? WHERE id = ?').run(issuer, subject, byEmail.id);
       existing = byEmail;
+      firstLink = true;
     }
   }
 
@@ -564,6 +635,16 @@ export async function completeOidcCallback(params: {
     throw new Error(
       `No Vitrine RMM user account matches verified SSO email '${email || subject}'. Ask an MSP Super Admin to pre-register this exact email under Settings -> Team & RBAC.`
     );
+  }
+
+  const mapping = applyOidcRoleMapping(existing, { ...(userinfoClaims || {}), ...idClaims });
+  if (mapping.denied) {
+    throw new Error(mapping.denied);
+  }
+  if (mapping.change) {
+    existing = db
+      .prepare('SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub FROM users WHERE id = ?')
+      .get(existing.id) as any;
   }
 
   db.prepare(`
@@ -575,5 +656,166 @@ export async function completeOidcCallback(params: {
     `Authenticated via verified OpenID Connect SSO (${issuer}, sub=${subject}) as ${email || existing.email}.`
   );
 
-  return hydrateUserRow(existing);
+  return {
+    mode: 'login',
+    user: hydrateUserRow(existing),
+    idToken: tokenData.id_token,
+    freshAuth,
+    roleChange: mapping.change || null,
+    firstLink
+  };
+}
+
+
+// ---------------------------------------------------------------------------
+// IdP group / claim -> Vitrine role mapping
+// ---------------------------------------------------------------------------
+
+export interface OidcRoleMappingRule {
+  /** Claim name, e.g. "groups", "roles" or a dotted path like "realm_access.roles". */
+  claim: string;
+  /** Value to match (case-insensitive). For list claims, any entry may match. */
+  value: string;
+  role: string;
+  tenantId?: string | null;
+  customRoleId?: string | null;
+}
+
+export interface OidcRoleMappingConfig {
+  enabled: boolean;
+  rules: OidcRoleMappingRule[];
+  /** keep = leave the Vitrine account as it is; deny = refuse SSO sign-in when no rule matches. */
+  noMatch: 'keep' | 'deny';
+}
+
+/** Roles an IdP rule may assign. Super admin stays a manual, dual-control change inside Vitrine. */
+export const OIDC_MAPPABLE_ROLES = new Set(['technician', 'client_admin', 'auditor']);
+const ELEVATED_ROLES = new Set(['msp_super_admin', 'super_admin', 'admin']);
+const TENANT_SCOPED_ROLES = new Set(['client_admin']);
+
+export function getOidcRoleMappingConfig(): OidcRoleMappingConfig {
+  const row = (db
+    .prepare('SELECT oidc_role_mapping_enabled, oidc_role_mapping_json, oidc_role_mapping_no_match FROM settings WHERE id = 1')
+    .get() || {}) as any;
+  let rules: OidcRoleMappingRule[] = [];
+  try {
+    const parsed = JSON.parse(row.oidc_role_mapping_json || '[]');
+    if (Array.isArray(parsed)) rules = parsed.filter((r) => r && typeof r === 'object');
+  } catch {}
+  return {
+    enabled: Boolean(row.oidc_role_mapping_enabled),
+    rules,
+    noMatch: row.oidc_role_mapping_no_match === 'deny' ? 'deny' : 'keep'
+  };
+}
+
+export function validateOidcRoleMappingRules(raw: unknown): { rules: OidcRoleMappingRule[]; error?: string } {
+  if (!Array.isArray(raw)) return { rules: [], error: 'Rules must be a list.' };
+  if (raw.length > 100) return { rules: [], error: 'At most 100 rules are allowed.' };
+  const out: OidcRoleMappingRule[] = [];
+  for (const [i, r] of raw.entries()) {
+    const claim = String((r as any)?.claim || '').trim();
+    const value = String((r as any)?.value ?? '').trim();
+    const role = String((r as any)?.role || '').trim();
+    const tenantId = String((r as any)?.tenantId || '').trim() || null;
+    const customRoleId = String((r as any)?.customRoleId || '').trim() || null;
+    if (!/^[A-Za-z0-9_.:-]{1,100}$/.test(claim)) return { rules: [], error: `Rule ${i + 1}: claim name is missing or has odd characters.` };
+    if (!value || value.length > 200) return { rules: [], error: `Rule ${i + 1}: value is required (max 200 characters).` };
+    if (!OIDC_MAPPABLE_ROLES.has(role)) {
+      return { rules: [], error: `Rule ${i + 1}: role must be one of ${Array.from(OIDC_MAPPABLE_ROLES).join(', ')}. Super admins are managed in Vitrine.` };
+    }
+    if (TENANT_SCOPED_ROLES.has(role) && tenantId) {
+      const t = db.prepare('SELECT id FROM tenants WHERE id = ?').get(tenantId);
+      if (!t) return { rules: [], error: `Rule ${i + 1}: client ${tenantId} does not exist.` };
+    }
+    if (customRoleId) {
+      const cr = db.prepare('SELECT id FROM custom_roles WHERE id = ?').get(customRoleId);
+      if (!cr) return { rules: [], error: `Rule ${i + 1}: custom role ${customRoleId} does not exist.` };
+    }
+    out.push({ claim, value, role, tenantId: TENANT_SCOPED_ROLES.has(role) ? tenantId : null, customRoleId });
+  }
+  return { rules: out };
+}
+
+function readClaimPath(claims: Record<string, any>, path: string): unknown {
+  if (path in claims) return claims[path];
+  let cur: any = claims;
+  for (const part of path.split('.')) {
+    if (cur && typeof cur === 'object' && part in cur) cur = cur[part];
+    else return undefined;
+  }
+  return cur;
+}
+
+export function claimMatches(claims: Record<string, any>, rule: Pick<OidcRoleMappingRule, 'claim' | 'value'>): boolean {
+  const v = readClaimPath(claims, rule.claim);
+  const want = String(rule.value).toLowerCase();
+  const list = Array.isArray(v) ? v : v === undefined || v === null ? [] : [v];
+  return list.some((x) => (typeof x === 'object' ? false : String(x).toLowerCase() === want));
+}
+
+/**
+ * Applies the first matching rule (rules are checked top to bottom). Super admin accounts are
+ * never changed by the IdP, and an IdP can never grant super admin. No match: keep the
+ * Vitrine account as it is, or refuse sign-in when noMatch is "deny".
+ */
+export function applyOidcRoleMapping(
+  user: { id: string; username: string; role: string; tenant_id: string | null; custom_role_id?: string | null },
+  claims: Record<string, any>,
+  cfg: OidcRoleMappingConfig = getOidcRoleMappingConfig()
+): { change?: OidcCallbackResult['roleChange']; denied?: string; matched?: OidcRoleMappingRule | null } {
+  if (!cfg.enabled || cfg.rules.length === 0) return {};
+  if (ELEVATED_ROLES.has(String(user.role))) return { matched: null };
+  const rule = cfg.rules.find((r) => claimMatches(claims, r)) || null;
+  if (!rule) {
+    if (cfg.noMatch === 'deny') {
+      return { denied: 'Your identity provider account is not in any group that is allowed to use Vitrine. Ask your administrator to add you to the right group.' };
+    }
+    return { matched: null };
+  }
+  const nextTenant = TENANT_SCOPED_ROLES.has(rule.role) ? rule.tenantId || user.tenant_id || null : null;
+  if (TENANT_SCOPED_ROLES.has(rule.role) && !nextTenant) {
+    return { denied: `The SSO rule for "${rule.value}" gives a client role but no client is set, and your account has no client either. Ask your administrator to fix the rule.` };
+  }
+  const nextCustom = rule.customRoleId || null;
+  if (rule.role === user.role && (nextTenant || null) === (user.tenant_id || null) && nextCustom === (user.custom_role_id || null)) {
+    return { matched: rule };
+  }
+  db.prepare('UPDATE users SET role = ?, tenant_id = ?, custom_role_id = ? WHERE id = ?').run(rule.role, nextTenant, nextCustom, user.id);
+  const change = {
+    fromRole: String(user.role),
+    toRole: rule.role,
+    fromTenant: user.tenant_id || null,
+    toTenant: nextTenant,
+    rule: `${rule.claim} = ${rule.value}`
+  };
+  db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'SSO Role Mapping Applied', ?)`).run(
+    `aud-oidc-map-${crypto.randomUUID()}`,
+    user.username,
+    `Role ${change.fromRole}${change.fromTenant ? ` (${change.fromTenant})` : ''} -> ${change.toRole}${change.toTenant ? ` (${change.toTenant})` : ''} from IdP rule ${change.rule}.`
+  );
+  return { change, matched: rule };
+}
+
+// ---------------------------------------------------------------------------
+// RP-initiated logout
+// ---------------------------------------------------------------------------
+
+export async function buildOidcEndSessionUrl(idToken: string, postLogoutRedirectUri: string): Promise<string | null> {
+  try {
+    const cfg = getStoredOidcSettings();
+    if (!cfg.enabled) return null;
+    const row = db.prepare('SELECT oidc_rp_logout_enabled FROM settings WHERE id = 1').get() as any;
+    if (row && row.oidc_rp_logout_enabled === 0) return null;
+    const meta = await fetchOidcDiscovery(cfg.issuerUrl);
+    if (!meta.end_session_endpoint) return null;
+    const url = new URL(meta.end_session_endpoint);
+    if (!/^https?:$/.test(url.protocol)) return null;
+    url.searchParams.set('id_token_hint', idToken);
+    url.searchParams.set('post_logout_redirect_uri', postLogoutRedirectUri);
+    url.searchParams.set('client_id', cfg.clientId);
+    return url.toString();
+  } catch {
+    return null;
+  }
 }

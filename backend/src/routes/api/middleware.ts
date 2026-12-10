@@ -274,7 +274,9 @@ export function requireStepUpMfaIfEnforced(
     reply.status(403).send({
       error: 'Two-factor authentication verification is required to access protected vault secrets.',
       code: 'MFA_REQUIRED',
-      mfaRequired: true
+      mfaRequired: true,
+      // SSO sessions confirm with the identity provider (GET /api/auth/oidc/step-up) instead of TOTP.
+      ssoStepUp: req.auth?.authMethod === 'oidc'
     });
     return false;
   }
@@ -905,6 +907,9 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       pathname === '/api/auth/logout' ||
       pathname === '/api/auth/oidc/login' ||
       pathname === '/api/auth/oidc/callback' ||
+      pathname === '/api/auth/password-reset/request' ||
+      pathname === '/api/auth/password-reset/check' ||
+      pathname === '/api/auth/password-reset/complete' ||
       pathname === '/api/agent/deploy' ||
       pathname === '/api/agent/download' ||
       pathname === '/api/psa/webhook' ||

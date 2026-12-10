@@ -54,6 +54,8 @@ export interface AuthContext {
   mfaVerifiedUntil: string | null;
   mfaEnrollmentOnly?: boolean;
   isApiKey?: boolean;
+  /** 'oidc' when the session was created by SSO; SSO sessions step up with the IdP, not TOTP. */
+  authMethod?: 'password' | 'oidc';
 }
 
 declare module 'fastify' {
@@ -694,7 +696,7 @@ export function createUserSession(
   userId: string,
   ipAddress?: string,
   userAgent?: string,
-  options?: { mfaVerified?: boolean }
+  options?: { mfaVerified?: boolean; mfaVerifiedTtlMs?: number; authMethod?: 'password' | 'oidc'; oidcIdToken?: string | null }
 ): { rawToken: string; expiresAt: string } {
   try {
     db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ?').run(new Date().toISOString());
@@ -707,13 +709,15 @@ export function createUserSession(
   const { ttlMs } = getConfiguredSessionTtlMs();
   const expiresAt = new Date(Date.now() + ttlMs).toISOString();
   const mfaVerifiedUntil = options?.mfaVerified
-    ? new Date(Date.now() + MFA_STEPUP_TTL_MS).toISOString()
+    ? new Date(Date.now() + (options.mfaVerifiedTtlMs ?? MFA_STEPUP_TTL_MS)).toISOString()
     : null;
+  const authMethod = options?.authMethod === 'oidc' ? 'oidc' : 'password';
+  const idTokenStored = options?.oidcIdToken ? encryptVaultSecret(options.oidcIdToken) : null;
 
   db.prepare(`
-    INSERT INTO auth_sessions (token_hash, user_id, expires_at, mfa_verified_until, ip_address, user_agent)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(tokenHash, userId, expiresAt, mfaVerifiedUntil, ipAddress || null, (userAgent || '').slice(0, 255));
+    INSERT INTO auth_sessions (token_hash, user_id, expires_at, mfa_verified_until, ip_address, user_agent, auth_method, oidc_id_token)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(tokenHash, userId, expiresAt, mfaVerifiedUntil, ipAddress || null, (userAgent || '').slice(0, 255), authMethod, idTokenStored);
 
   db.prepare('UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?').run(userId);
 
@@ -1199,7 +1203,7 @@ export function extractAuthContext(req: FastifyRequest): AuthContext | null {
   const tokenHash = sha256Hex(rawToken);
   const row = db
     .prepare(`
-      SELECT s.token_hash, s.expires_at, s.mfa_verified_until,
+      SELECT s.token_hash, s.expires_at, s.mfa_verified_until, s.auth_method AS session_auth_method,
              u.id, u.username, u.email, u.role, u.tenant_id, u.totp_enabled, u.totp_confirmed_at, u.custom_role_id
       FROM auth_sessions s
       JOIN users u ON s.user_id = u.id
@@ -1227,7 +1231,9 @@ export function extractAuthContext(req: FastifyRequest): AuthContext | null {
   const mfaVerified = Boolean(
     row.mfa_verified_until && new Date(row.mfa_verified_until).getTime() > Date.now()
   );
-  const mfaEnrollmentOnly = Boolean(row.totp_enabled && !row.totp_confirmed_at);
+  const authMethod: 'password' | 'oidc' = row.session_auth_method === 'oidc' ? 'oidc' : 'password';
+  // SSO sessions rely on the identity provider's MFA, so they never get stuck in local TOTP enrollment.
+  const mfaEnrollmentOnly = authMethod === 'oidc' ? false : Boolean(row.totp_enabled && !row.totp_confirmed_at);
 
   return {
     user: hydrateUserRow(row),
@@ -1237,7 +1243,8 @@ export function extractAuthContext(req: FastifyRequest): AuthContext | null {
     mfaVerified,
     mfaVerifiedUntil: row.mfa_verified_until || null,
     mfaEnrollmentOnly,
-    isApiKey: false
+    isApiKey: false,
+    authMethod
   };
 }
 
