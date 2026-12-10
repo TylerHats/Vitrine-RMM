@@ -15,6 +15,7 @@ fs.mkdirSync(tmpBrandingDir, { recursive: true, mode: 0o755 });
 process.env.DATA_DIR = tmpDataDir;
 process.env.BRANDING_DIR = tmpBrandingDir;
 process.env.VITRINE_MASTER_KEY = 'vitrine-test-master-key-rbac-integration-32b';
+process.env.VITRINE_SETUP_CODE = 'TEST-SETUP-CODE-0001';
 process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS = 'true';
 
 let app: FastifyInstance;
@@ -84,6 +85,7 @@ test('1. Initial super admin TOTP enrollment blocks console routes until TOTP is
     method: 'POST',
     url: '/api/auth/setup-initial-admin',
     payload: {
+      setupCode: 'TEST-SETUP-CODE-0001',
       username: 'rootadmin',
       email: 'rootadmin@acme.test',
       password: 'Str0ng!AdminPassword99'

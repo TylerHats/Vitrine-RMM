@@ -12,7 +12,8 @@
     "build": "tsc && bash windows-agent/build.sh && bash posix-agent/build.sh",
     "start": "node dist/server.js",
     "test": "node --import tsx --test tests/*.test.ts",
-    "seed": "node --input-type=module -e \"import('./dist/db/index.js').then(m => m.initDatabase())\""
+    "seed": "node --input-type=module -e \"import('./dist/db/index.js').then(m => m.initDatabase())\"",
+    "setup-code": "node dist/cli/setupCode.js"
   },
   "dependencies": {
     "@fastify/compress": "^9.3.1",

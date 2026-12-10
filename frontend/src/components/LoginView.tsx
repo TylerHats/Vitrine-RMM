@@ -66,6 +66,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [setupCode, setSetupCode] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -182,6 +183,10 @@ export const LoginView: React.FC<LoginViewProps> = ({
     e.preventDefault();
     setError(null);
 
+    if (!setupCode.trim()) {
+      setError('Enter the setup code shown in the server console or container log.');
+      return;
+    }
     if (!username.trim() || !email.trim()) {
       setError('Administrator username and email address are required.');
       return;
@@ -200,7 +205,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
       const res = await setupInitialSuperAdmin({
         username: username.trim(),
         email: email.trim(),
-        password
+        password,
+        setupCode: setupCode.trim()
       });
       if (!res.success || !res.user) {
         setError(res.error || 'Failed to initialize Super Admin account.');
@@ -878,6 +884,29 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 required
                 id="login-confirm-password-input"
               />
+            </div>
+          )}
+
+          {isFirstSetup && (
+            <div className="form-group">
+              <label className="form-label">
+                <KeyRound size={13} style={{ display: 'inline', marginRight: 5 }} />
+                Setup Code
+              </label>
+              <input
+                type="text"
+                className="glass-input"
+                value={setupCode}
+                onChange={(e) => setSetupCode(e.target.value)}
+                placeholder="XXXX-XXXX-XXXX"
+                autoComplete="one-time-code"
+                spellCheck={false}
+                required
+                id="login-setup-code-input"
+              />
+              <div style={{ fontSize: '0.75rem', opacity: 0.75, marginTop: 4 }}>
+                Shown in the server console at the end of installation, or in the container log for Docker.
+              </div>
             </div>
           )}
 
