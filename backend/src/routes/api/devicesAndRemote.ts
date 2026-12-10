@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { classifyFileTransferError } from '../../utils/fileTransferErrors.js';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -1146,7 +1147,13 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
     const query = (request.query || {}) as { path?: string };
     if (!query.path) return reply.status(400).send({ error: 'File path is required' });
-    const dl = await meshBridge.downloadFile(id, query.path, getActorUsername(request));
+    let dl: Awaited<ReturnType<typeof meshBridge.downloadFile>>;
+    try {
+      dl = await meshBridge.downloadFile(id, query.path, getActorUsername(request));
+    } catch (err: any) {
+      const info = classifyFileTransferError(err);
+      return reply.status(info.status).send({ error: info.error, detail: info.detail });
+    }
     reply.header('Content-Type', 'application/octet-stream');
     reply.header('Content-Disposition', buildSafeContentDisposition(dl.filename));
     return reply.send(Buffer.from(dl.contentBase64, 'base64'));

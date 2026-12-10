@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { classifyFileTransferError } from '../utils/fileTransferErrors.js';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -926,7 +927,8 @@ export async function registerV3Routes(server: FastifyInstance) {
         const probe = await streamDownloadFromDevice(dev, filePath, { offset: 0, length: 0 }, ac.signal);
         probe.stream?.destroy();
         if (probe.error) {
-          return reply.code(502).send({ error: probe.error });
+          const info = classifyFileTransferError(probe.error);
+          return reply.code(info.status).send({ error: info.error, detail: info.detail });
         }
         knownTotalSize = Number(probe.totalSize ?? probe.size ?? 0);
         if (knownTotalSize <= 0) {
@@ -946,7 +948,8 @@ export async function registerV3Routes(server: FastifyInstance) {
 
     const pulled = await streamDownloadFromDevice(dev, filePath, rangeSpec, ac.signal);
     if (!pulled.stream || pulled.error) {
-      return reply.code(502).send({ error: pulled.error || 'Failed retrieving file from endpoint' });
+      const info = classifyFileTransferError(pulled.error || 'Failed retrieving file from endpoint');
+      return reply.code(info.status).send({ error: info.error, detail: info.detail });
     }
     const stream = pulled.stream;
     const totalSize = Number(pulled.totalSize ?? knownTotalSize ?? pulled.size ?? 0);

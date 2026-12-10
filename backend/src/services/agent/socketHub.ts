@@ -551,7 +551,13 @@ export class AgentSocketHub {
     dl.onMetaReject?.(err);
     if (!dl.finished) {
       dl.finished = true;
-      dl.stream.destroy(err);
+      // Before ft_meta arrives the stream has not been handed to any consumer yet, so
+      // nothing is listening for 'error'. Destroying it with an error would raise an
+      // unhandled 'error' event and crash the whole server process (e.g. downloading a
+      // folder or a missing file). The caller already receives the error through the
+      // rejected metadata promise, so close the stream quietly in that case.
+      if (dl.metaReceived) dl.stream.destroy(err);
+      else dl.stream.destroy();
     }
   }
 
@@ -1388,6 +1394,13 @@ export class AgentSocketHub {
       }
     });
     dl.stream = stream;
+    // Safety net: never let a transfer error escape as an unhandled 'error' event
+    // (which terminates Node). Consumers that pipe the stream attach their own listeners.
+    stream.on('error', (err: any) => {
+      if (stream.listenerCount('error') <= 1) {
+        console.warn(`[VFT1] Download ${transferId} for ${deviceId} ended with error: ${err?.message || err}`);
+      }
+    });
     this.activeDownloads.set(transferId, dl);
 
     const onAbort = () => {
