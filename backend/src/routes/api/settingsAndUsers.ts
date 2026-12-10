@@ -158,11 +158,13 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     hashedCodesJson: string;
     actorUsername: string;
     auditSuffix?: string;
+    /** 1 = role chosen by a super admin (SSO groups ignored), 0 = managed by SSO groups. */
+    roleManual?: 0 | 1;
   }) => {
     const id = `u-${crypto.randomUUID().slice(0, 8)}`;
     db.prepare(`
-      INSERT INTO users (id, username, email, role, custom_role_id, tenant_id, password_hash, totp_secret, totp_enabled, recovery_codes_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      INSERT INTO users (id, username, email, role, custom_role_id, tenant_id, password_hash, totp_secret, totp_enabled, recovery_codes_json, role_manual)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
     `).run(
       id,
       params.username,
@@ -172,16 +174,25 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       params.tenantId,
       params.passwordHash,
       params.totpSecret,
-      params.hashedCodesJson
+      params.hashedCodesJson,
+      params.roleManual ?? 1
     );
+    const managedBy = params.roleManual === 0 ? 'managed by SSO groups' : 'set by hand';
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, NULL, 'RBAC User Created', ?)
     `).run(
       `aud-usr-${crypto.randomUUID()}`,
       params.actorUsername,
-      `Created user '${params.username}' (${params.role})${params.auditSuffix ? ` ${params.auditSuffix}` : ''}`
+      `Created user '${params.username}' (${params.role}, ${managedBy})${params.auditSuffix ? ` ${params.auditSuffix}` : ''}`
     );
+    if (params.roleManual === 0) {
+      db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'User Role Returned To SSO', ?)`).run(
+        `aud-rolemanual-${crypto.randomUUID()}`,
+        params.actorUsername,
+        `'${params.username}': created as managed by SSO groups. Until the first SSO sign-in the account is ${params.role} (the fallback role).`
+      );
+    }
     return db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   };
 
@@ -196,6 +207,10 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     nextPassHash: string | null;
     actorUsername: string;
     auditSuffix?: string;
+    /** The request named a role, so a super admin chose it by hand. */
+    roleExplicit?: boolean;
+    /** The request chose "Managed by SSO". */
+    ssoManaged?: boolean;
   }) => {
     db.prepare(`
       UPDATE users
@@ -235,13 +250,23 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       params.nextRole !== params.existing.role ||
       params.nextTenantId !== (params.existing.tenant_id ?? null) ||
       params.nextCustomRoleId !== (params.existing.custom_role_id ?? null);
-    if (accessChanged) {
-      // A role set by hand now takes priority over SSO group mapping until cleared.
+    const wasManual = Number(params.existing.role_manual || 0) === 1;
+    if (params.ssoManaged) {
+      if (wasManual) {
+        db.prepare('UPDATE users SET role_manual = 0 WHERE id = ?').run(params.id);
+        db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'User Role Returned To SSO', ?)`).run(
+          `aud-rolemanual-${crypto.randomUUID()}`,
+          params.actorUsername,
+          `'${params.existing.username}': the role is managed by SSO groups again. It stays ${params.nextRole} until the next SSO sign-in.`
+        );
+      }
+    } else if (params.roleExplicit && (!wasManual || accessChanged)) {
+      // A role chosen by a super admin takes priority over SSO group mapping until "Managed by SSO" is chosen.
       db.prepare('UPDATE users SET role_manual = 1 WHERE id = ?').run(params.id);
       db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'User Role Set Manually', ?)`).run(
         `aud-rolemanual-${crypto.randomUUID()}`,
         params.actorUsername,
-        `'${params.existing.username}': ${params.existing.role}${params.existing.tenant_id ? ` (${params.existing.tenant_id})` : ''} -> ${params.nextRole}${params.nextTenantId ? ` (${params.nextTenantId})` : ''}. SSO groups will no longer change this role until it is returned to SSO.`
+        `'${params.existing.username}': ${params.existing.role}${params.existing.tenant_id ? ` (${params.existing.tenant_id})` : ''} -> ${params.nextRole}${params.nextTenantId ? ` (${params.nextTenantId})` : ''}${wasManual ? '' : ' (was managed by SSO groups)'}. SSO groups will no longer change this role until "Managed by SSO" is chosen.`
       );
     }
 
@@ -1307,9 +1332,11 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     }
     const username = String(body.username || '').trim();
     const email = String(body.email || '').trim().toLowerCase();
+    // role: "sso" = Managed by SSO. The account keeps the Auditor fallback until its first SSO sign-in.
+    const ssoManaged = String(body.role || '').trim().toLowerCase() === 'sso';
     let role: string;
     try {
-      role = normalizeAndValidateRole(body.role || 'technician');
+      role = ssoManaged ? 'auditor' : normalizeAndValidateRole(body.role || 'technician');
     } catch (err: any) {
       return reply.status(400).send({
         error: err?.message || 'Invalid user role selected.'
@@ -1393,7 +1420,8 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         passwordHash,
         totpSecret,
         hashedCodesJson,
-        actorUsername: getActorUsername(request)
+        actorUsername: getActorUsername(request),
+        roleManual: ssoManaged ? 0 : 1
       });
     } catch (err: any) {
       return reply.status(409).send({ error: `Username or email already exists: ${err?.message || ''}` });
@@ -1439,7 +1467,8 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     }
 
     let nextRole = existing.role;
-    if (body.role !== undefined) {
+    const wantsSsoManaged = body.role !== undefined && String(body.role).trim().toLowerCase() === 'sso';
+    if (body.role !== undefined && !wantsSsoManaged) {
       try {
         nextRole = normalizeAndValidateRole(body.role);
       } catch (err: any) {
@@ -1551,7 +1580,9 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         emailChanged,
         nextTenantId,
         nextPassHash,
-        actorUsername: getActorUsername(request)
+        actorUsername: getActorUsername(request),
+        roleExplicit: body.role !== undefined && !wantsSsoManaged,
+        ssoManaged: wantsSsoManaged
       });
     } catch (err: any) {
       return reply.status(409).send({ error: `Username or email already exists: ${err?.message || ''}` });

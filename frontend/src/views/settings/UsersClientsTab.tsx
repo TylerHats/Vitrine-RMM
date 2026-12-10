@@ -21,7 +21,6 @@ import {
   offboardTenant,
   reactivateTenant,
   resetUserMfa,
-  clearUserRoleOverride,
   revokeActiveSession,
   updateCustomRole,
   updateSiteRelays,
@@ -57,7 +56,7 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserName, setNewUserName] = useState('');
   const [newUserPassword, setNewUserPassword] = useState('');
-  const [newUserRole, setNewUserRole] = useState<'super_admin' | 'technician' | 'client_admin' | 'auditor'>('technician');
+  const [newUserRole, setNewUserRole] = useState<'super_admin' | 'technician' | 'client_admin' | 'auditor' | 'sso'>('technician');
   const [newUserCustomRoleId, setNewUserCustomRoleId] = useState('');
   const [newUserTenantId, setNewUserTenantId] = useState('');
   const [userNotice, setUserNotice] = useState<string | null>(null);
@@ -236,29 +235,6 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
       }
     } catch (err: unknown) {
       setUserNotice(`Failed to reset MFA: ${getErrorMessage(err)}`);
-    }
-  };
-
-  const executeClearRoleOverride = async (userId: string, username: string) => {
-    setUserNotice(null);
-    try {
-      const res = await clearUserRoleOverride(userId);
-      if (res.mfaRequired) {
-        requestMfaRetry({
-          title: `Step-Up MFA: Return ${username} to SSO groups`,
-          secretType: 'rbac_clear_role_override',
-          onVerified: () => executeClearRoleOverride(userId, username)
-        });
-        return;
-      }
-      setUserNotice(
-        res.success
-          ? `✓ ${username}'s role is now managed by SSO groups again. It updates the next time they sign in with SSO.`
-          : `Failed: ${res.error || 'Unknown error'}`
-      );
-      if (res.success) await refreshResources(['users']);
-    } catch (err: unknown) {
-      setUserNotice(`Failed: ${getErrorMessage(err)}`);
     }
   };
 
@@ -585,7 +561,7 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
               style={{ fontSize: '0.78rem' }}
               value={newUserRole}
               onChange={(e) => {
-                const nextRole = e.target.value as 'super_admin' | 'technician' | 'client_admin' | 'auditor';
+                const nextRole = e.target.value as 'super_admin' | 'technician' | 'client_admin' | 'auditor' | 'sso';
                 setNewUserRole(nextRole);
                 if (nextRole === 'client_admin' && !newUserTenantId && assignableTenants[0]?.id) {
                   setNewUserTenantId(assignableTenants[0].id);
@@ -596,7 +572,18 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
               <option value="super_admin">MSP Super Admin</option>
               <option value="auditor">Read-Only Auditor</option>
               <option value="client_admin">Client Admin (Tenant Scoped)</option>
+              <option value="sso">Managed by SSO</option>
             </select>
+            {newUserRole === 'sso' && (
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', flexBasis: '100%' }}>
+                SSO group rules choose this person&apos;s role when they first sign in with SSO. Until then the account is Read-Only Auditor, so it has no extra access.
+              </div>
+            )}
+            {newUserRole !== 'sso' && (
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', flexBasis: '100%' }}>
+                A role you choose here is set by hand, and SSO groups will not change it. Pick &quot;Managed by SSO&quot; to let SSO group rules decide instead.
+              </div>
+            )}
             {customRoles.length > 0 && (
               <select
                 className="glass-select"
@@ -724,21 +711,9 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
                               +{u.custom_role_name}
                             </div>
                           )}
-                          {u.oidc_issuer && (
-                            <div style={{ fontSize: '0.66rem', color: 'var(--text-dim)', marginTop: '0.15rem' }}>
-                              {u.role_manual ? 'Set by hand (SSO groups ignored)' : 'Managed by SSO groups'}
-                              {u.role_manual ? (
-                                <button
-                                  type="button"
-                                  className="btn-link"
-                                  style={{ background: 'none', border: 'none', color: 'var(--primary)', cursor: 'pointer', fontSize: '0.66rem', marginLeft: '0.3rem' }}
-                                  onClick={() => void executeClearRoleOverride(u.id, u.username)}
-                                >
-                                  Return to SSO
-                                </button>
-                              ) : null}
-                            </div>
-                          )}
+                          <div style={{ fontSize: '0.66rem', color: 'var(--text-dim)', marginTop: '0.15rem' }}>
+                            {u.role_manual ? 'Set by hand (SSO groups ignored)' : 'Managed by SSO groups'}
+                          </div>
                         </td>
                         <td>
                           <span style={{ fontSize: '0.72rem', color: 'var(--accent-success)' }}>
@@ -756,7 +731,7 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
                                   setEditingUserId(null);
                                 } else {
                                   setEditingUserId(u.id);
-                                  setEditUserRole(u.role);
+                                  setEditUserRole(u.role_manual ? u.role : 'sso');
                                   setEditUserCustomRoleId(u.custom_role_id || '');
                                   setEditUserTenantId(u.tenant_id || '');
                                   setEditUserPassword('');
@@ -806,7 +781,13 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
                                 <option value="super_admin">MSP Super Admin</option>
                                 <option value="auditor">Read-Only Auditor</option>
                                 <option value="client_admin">Client Admin</option>
+                                <option value="sso">Managed by SSO</option>
                               </select>
+                              {editUserRole === 'sso' && (
+                                <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)', flexBasis: '100%' }}>
+                                  SSO group rules choose this person&apos;s role on their next SSO sign-in. Until then they keep their current role.
+                                </div>
+                              )}
                               <select
                                 className="glass-select"
                                 style={{ width: 'auto', fontSize: '0.74rem' }}
