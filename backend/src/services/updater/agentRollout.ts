@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { signOtaArtifact } from '../agent/updateSigning.js';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -1078,11 +1079,13 @@ export async function queueAgentOtaUpdateForDevice(
     autoRollback: Boolean(allowRollback),
     updateTray: Boolean(trayMeta)
   };
+  payloadObj.signature = signOtaArtifact(meta.sha256, APP_VERSION, meta.signed);
   if (trayMeta) {
     payloadObj.trayPlatform = trayMeta.platform;
     payloadObj.trayUrl = trayMeta.url;
     payloadObj.traySha256 = trayMeta.sha256;
     payloadObj.traySigned = trayMeta.signed;
+    payloadObj.traySignature = signOtaArtifact(trayMeta.sha256, APP_VERSION, trayMeta.signed);
   }
   const payloadJson = JSON.stringify(payloadObj);
 

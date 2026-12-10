@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { getUpdateSigningPublicKey } from '../../services/agent/updateSigning.js';
 import crypto from 'crypto';
 import {
   db,
@@ -330,7 +331,8 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
             success: true,
             mode: 'quicksupport',
             deviceId: qsDeviceId,
-            agentToken: qsAgentToken
+            agentToken: qsAgentToken,
+            updateSigningKey: getUpdateSigningPublicKey()
           }
         };
       }
@@ -625,7 +627,8 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
         payload: {
           success: true,
           deviceId,
-          agentToken: rawAgentToken
+          agentToken: rawAgentToken,
+          updateSigningKey: getUpdateSigningPublicKey()
         }
       };
     });

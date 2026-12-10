@@ -613,6 +613,30 @@ inline std::string base64Encode(const uint8_t* data, size_t len) {
   return out;
 }
 
+inline bool base64DecodeStrict(const std::string& in, std::string& out) {
+  out.clear();
+  if (in.empty() || in.size() % 4 != 0) return false;
+  auto val = [](char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+  };
+  for (size_t i = 0; i < in.size(); i += 4) {
+    int a = val(in[i]), b = val(in[i + 1]);
+    bool lastQuad = i + 4 == in.size();
+    int c = (lastQuad && in[i + 2] == '=') ? -2 : val(in[i + 2]);
+    int d = (lastQuad && in[i + 3] == '=') ? -2 : val(in[i + 3]);
+    if (a < 0 || b < 0 || c == -1 || d == -1 || (c == -2 && d != -2)) return false;
+    out.push_back(static_cast<char>((a << 2) | (b >> 4)));
+    if (c >= 0) out.push_back(static_cast<char>(((b & 15) << 4) | (c >> 2)));
+    if (d >= 0) out.push_back(static_cast<char>(((c & 3) << 6) | d));
+  }
+  return true;
+}
+
 inline std::string urlEncodeParam(const std::string& v) {
   std::ostringstream oss;
   for (unsigned char c : v) {
@@ -767,6 +791,10 @@ class OpenSslLoader {
   using FnDigestInitEx = int (*)(void*, const void*, void*);
   using FnDigestUpdate = int (*)(void*, const void*, size_t);
   using FnDigestFinalEx = int (*)(void*, unsigned char*, unsigned int*);
+  using FnPkeyNewRawPub = void* (*)(int, void*, const unsigned char*, size_t);
+  using FnPkeyFree = void (*)(void*);
+  using FnDigestVerifyInit = int (*)(void*, void**, const void*, void*, void*);
+  using FnDigestVerify = int (*)(void*, const unsigned char*, size_t, const unsigned char*, size_t);
 
   bool loaded = false;
   FnTlsClientMethod TLS_client_method = nullptr;
@@ -798,6 +826,10 @@ class OpenSslLoader {
   FnMdCtxNew EVP_MD_CTX_new = nullptr;
   FnMdCtxFree EVP_MD_CTX_free = nullptr;
   FnDigestInitEx EVP_DigestInit_ex = nullptr;
+  FnPkeyNewRawPub EVP_PKEY_new_raw_public_key = nullptr;
+  FnPkeyFree EVP_PKEY_free = nullptr;
+  FnDigestVerifyInit EVP_DigestVerifyInit = nullptr;
+  FnDigestVerify EVP_DigestVerify = nullptr;
   FnDigestUpdate EVP_DigestUpdate = nullptr;
   FnDigestFinalEx EVP_DigestFinal_ex = nullptr;
 
@@ -949,6 +981,11 @@ class OpenSslLoader {
     EVP_DigestInit_ex = reinterpret_cast<FnDigestInitEx>(::dlsym(cSrc, "EVP_DigestInit_ex"));
     EVP_DigestUpdate = reinterpret_cast<FnDigestUpdate>(::dlsym(cSrc, "EVP_DigestUpdate"));
     EVP_DigestFinal_ex = reinterpret_cast<FnDigestFinalEx>(::dlsym(cSrc, "EVP_DigestFinal_ex"));
+    // Ed25519 (OpenSSL 1.1.1+) for verifying signed agent updates.
+    EVP_PKEY_new_raw_public_key = reinterpret_cast<FnPkeyNewRawPub>(::dlsym(cSrc, "EVP_PKEY_new_raw_public_key"));
+    EVP_PKEY_free = reinterpret_cast<FnPkeyFree>(::dlsym(cSrc, "EVP_PKEY_free"));
+    EVP_DigestVerifyInit = reinterpret_cast<FnDigestVerifyInit>(::dlsym(cSrc, "EVP_DigestVerifyInit"));
+    EVP_DigestVerify = reinterpret_cast<FnDigestVerify>(::dlsym(cSrc, "EVP_DigestVerify"));
 
     loaded = TLS_client_method && SSL_CTX_new && SSL_CTX_free && SSL_new && SSL_free && SSL_set_fd &&
              SSL_connect && SSL_read && SSL_write;

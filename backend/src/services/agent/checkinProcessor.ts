@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { getUpdateSigningPublicKey, signOtaArtifact } from './updateSigning.js';
 import net from 'net';
 import fs from 'fs';
 import path from 'path';
@@ -657,7 +658,7 @@ export function processAgentCheckin(
   // and policy permits automated OTA updates
   const reportedVer = cutAtFirst(String(body.companionVersion || '').replace(/^v/i, ''), '-').trim();
   const targetVerClean = cutAtFirst(APP_VERSION.replace(/^v/i, ''), '-').trim();
-  let otaUpdate: { available: boolean; targetVersion: string; sha256?: string; signed?: boolean } | null = null;
+  let otaUpdate: { available: boolean; targetVersion: string; sha256?: string; signed?: boolean; signature?: string } | null = null;
   if (reportedVer && /^\d+\.\d+\.\d+/.test(reportedVer) && compareSemver(reportedVer, targetVerClean) < 0) {
     let policyPermitsOta = true;
     try {
@@ -743,7 +744,11 @@ export function processAgentCheckin(
     trayConfig,
     tasks: buildPendingTasksPayload(pendingTasks, isSigningEnabled),
     unreadChats,
-    otaUpdate,
+    otaUpdate:
+      otaUpdate && otaUpdate.sha256
+        ? { ...otaUpdate, signature: signOtaArtifact(otaUpdate.sha256, otaUpdate.targetVersion, Boolean(otaUpdate.signed)) }
+        : otaUpdate,
+    updateSigningKey: getUpdateSigningPublicKey(),
     timestamp: new Date().toISOString()
   };
 }
