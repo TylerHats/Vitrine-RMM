@@ -457,6 +457,9 @@ export async function registerV3Routes(server: FastifyInstance) {
     const uploadId = `upl-${crypto.randomUUID()}`;
     const dir = await ensureChunkStagingDirAsync(uploadId);
     const cleanFileName = path.basename(body.fileName);
+    if (!cleanFileName || cleanFileName === '.' || cleanFileName === '..' || cleanFileName.includes('\0')) {
+      return reply.code(400).send({ error: "That file name isn't allowed. Choose a different name." });
+    }
     await writeFileAtomic(
       path.join(dir, 'meta.json'),
       JSON.stringify({

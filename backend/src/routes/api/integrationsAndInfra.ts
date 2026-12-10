@@ -527,6 +527,14 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
     if (!Array.isArray(body.assignments)) {
       return reply.status(400).send({ error: 'assignments array is required.' });
     }
+    const badAssignment = body.assignments.find(
+      (a: any) => !a || typeof a !== 'object' || !['link', 'create_new', 'disable'].includes(String(a.action))
+    );
+    if (badAssignment) {
+      return reply.status(400).send({
+        error: `Unknown mapping action '${String(badAssignment?.action ?? '')}'. Use 'link', 'create_new' or 'disable'.`
+      });
+    }
     if (body.url !== undefined || body.apiKey !== undefined) {
       const safeCheck = await resolveSafeItflowOverrideCreds(body);
       if (!safeCheck.ok) {

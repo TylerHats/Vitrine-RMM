@@ -1100,6 +1100,9 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
     const query = (request.query || {}) as { path?: string };
+    if (typeof query.path === 'string' && query.path.includes('\0')) {
+      return reply.status(400).send({ error: 'The path contains an invalid character.' });
+    }
     const defaultRoot = access.device.os_type === 'windows' ? 'C:\\' : '/';
     const listing = await meshBridge.getDirectoryListing(id, query.path || defaultRoot);
     setBackgroundToolHeaders(
@@ -1125,6 +1128,9 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!body.action || !body.name) {
       return reply.status(400).send({ error: 'action and name are required' });
     }
+    if (String(body.name).includes('\0') || String(body.path || '').includes('\0')) {
+      return reply.status(400).send({ error: 'The path contains an invalid character.' });
+    }
     const defaultRoot = access.device.os_type === 'windows' ? 'C:\\' : '/';
     try {
       const files = await meshBridge.manageFile(
@@ -1147,6 +1153,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
     const query = (request.query || {}) as { path?: string };
     if (!query.path) return reply.status(400).send({ error: 'File path is required' });
+    if (query.path.includes('\0')) return reply.status(400).send({ error: 'The path contains an invalid character.' });
     let dl: Awaited<ReturnType<typeof meshBridge.downloadFile>>;
     try {
       dl = await meshBridge.downloadFile(id, query.path, getActorUsername(request));
