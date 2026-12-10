@@ -460,7 +460,7 @@ PY`;
         seenNames.add(lname);
 
         const ver = String(pkg.version || 'unknown').slice(0, 80);
-        const pub = String(pkg.publisher || 'Installed Package').slice(0, 120);
+        const pub = String(pkg.publisher || '').slice(0, 120);
         const pm = String(pkg.packageManager || '').slice(0, 24);
         const unCmd = String(pkg.uninstallCommand || '').slice(0, 500);
         const existingId = existingByName.get(lname);

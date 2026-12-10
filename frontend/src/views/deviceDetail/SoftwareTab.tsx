@@ -169,7 +169,7 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
                         </div>
                       </td>
                       <td style={{ color: 'var(--text-dim)', fontSize: '0.82rem' }}>
-                        {soft.publisher || 'Third Party'}
+                        {soft.publisher && soft.publisher !== 'Installed Package' ? soft.publisher : 'Not reported'}
                       </td>
                       <td>
                         <code>{soft.version}</code>
