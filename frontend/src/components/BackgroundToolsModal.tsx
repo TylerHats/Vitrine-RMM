@@ -1590,7 +1590,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                         ) : regData.values.map((v, idx) => (
                           <tr key={idx}>
                             <td><strong>{v.name}</strong></td>
-                            <td><span className="status-pill status-reboot" style={{ fontSize: '0.7rem' }}>{v.type}</span></td>
+                            <td><span className="status-pill status-reboot" style={{ fontSize: '0.7rem' }}>{osType === 'windows' ? v.type : osType === 'macos' ? (v.type && !/^REG_/.test(String(v.type)) ? v.type : 'value') : 'sysctl'}</span></td>
                             <td><code>{v.value}</code></td>
                             <td>
                               <div className="action-group">
