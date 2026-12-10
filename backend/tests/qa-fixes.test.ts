@@ -94,3 +94,20 @@ test('Generated Linux Python companion and tray stay Python 3.6 compatible', asy
     assert.equal(res.status, 0, `${name}: ${res.stdout}${res.stderr}`);
   }
 });
+
+test('Linux installer verifies enrollment and agent health before reporting success', async () => {
+  const res = await installerMod.installerGenerator.generateInstaller({
+    os: 'linux',
+    mode: 'permanent',
+    linuxVariant: 'headless',
+    tenantId: 't-x',
+    vitrineServerUrl: 'https://rmm.example.test'
+  } as any);
+  const script = String(res.content);
+  assert.match(script, /agent_process_running\(\)/);
+  assert.match(script, /if \[ "\$ENROLLED_OK" != "1" \]; then[\s\S]*?exit 1/);
+  assert.match(script, /if \[ "\$HEALTH_OK" != "1" \]; then[\s\S]*?exit 1/);
+  assert.ok(script.indexOf('agent_process_running()') < script.indexOf('[OK]'), 'success line must come after the health check');
+  assert.doesNotMatch(script, /HOSTNAME_VAL="\$\(hostname\)"/, 'must not hard-require the hostname binary');
+  assert.doesNotMatch(script, /MeshCentral binary download skipped/);
+});
