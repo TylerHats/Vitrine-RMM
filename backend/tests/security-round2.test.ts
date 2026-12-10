@@ -1,0 +1,60 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vitrine-test-sec2-'));
+const tmpDataDir = path.join(tmpRoot, 'data');
+const tmpBrandingDir = path.join(tmpRoot, 'branding');
+fs.mkdirSync(tmpDataDir, { recursive: true, mode: 0o700 });
+fs.mkdirSync(tmpBrandingDir, { recursive: true, mode: 0o755 });
+process.env.DATA_DIR = tmpDataDir;
+process.env.BRANDING_DIR = tmpBrandingDir;
+process.env.VITRINE_MASTER_KEY = 'vitrine-test-master-key-security-round2-32b';
+
+let dbMod: typeof import('../src/db/index.js');
+let installerMod: typeof import('../src/services/agent/installerGenerator.js');
+
+test.before(async () => {
+  dbMod = await import('../src/db/index.js');
+  const auditMod = await import('../src/services/audit/index.js');
+  dbMod.registerAuditRowSealer(auditMod.sealAuditRowByRowId);
+  dbMod.initDatabase();
+  dbMod.runDatabaseMigrations();
+  installerMod = await import('../src/services/agent/installerGenerator.js');
+});
+
+test.after(() => {
+  try {
+    dbMod?.closeDatabase();
+  } catch {}
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+test('QuickSupport scripts never create a local admin account, even when run as root', async () => {
+  for (const osName of ['linux', 'macos'] as const) {
+    const qs = await installerMod.installerGenerator.generateInstaller({
+      os: osName,
+      macFormat: 'sh',
+      mode: 'quicksupport',
+      tenantId: 't-quicksupport',
+      sessionCode: '123-456-789',
+      vitrineServerUrl: 'https://rmm.example.test'
+    } as any);
+    assert.match(String(qs.content), /^LAPS_AUTO_CREATE='0'$/m, `${osName} QuickSupport must not auto-create accounts`);
+  }
+});
+
+test('LAPS rotation refuses QuickSupport devices', async () => {
+  const laps = await import('../src/services/laps/index.js');
+  dbMod.db
+    .prepare("INSERT OR IGNORE INTO tenants (id, name, slug, contact_email, lifecycle_state) VALUES ('t-qs-test', 'QS Test', 'qs-test', 'qs@example.test', 'active')")
+    .run();
+  dbMod.db
+    .prepare(
+      "INSERT INTO devices (id, mesh_node_id, tenant_id, hostname, os_type, status, lifecycle_state, device_scope) VALUES ('dev-qs-laps', 'node//dev-qs-laps', 't-qs-test', 'qs-pc', 'windows', 'online', 'active', 'quicksupport')"
+    )
+    .run();
+  await assert.rejects(() => laps.rotateLapsPasswordVerifiedAsync('dev-qs-laps', { actorUsername: 'test' }), /QuickSupport/);
+});

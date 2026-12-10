@@ -353,6 +353,17 @@ function generateNewLapsSecret(policy: any, accountName?: string): string {
 
 const lapsRotationLocks = new Map<string, Promise<unknown>>();
 
+// QuickSupport sessions are temporary, run without admin rights, and must never
+// create or change local accounts.
+function assertNotQuickSupportDevice(deviceId: string): void {
+  const row = db.prepare('SELECT device_scope FROM devices WHERE id = ?').get(deviceId) as
+    | { device_scope?: string | null }
+    | undefined;
+  if (row?.device_scope === 'quicksupport') {
+    throw new Error('LAPS is not used on QuickSupport sessions; they never create or change local accounts.');
+  }
+}
+
 export async function rotateLapsPasswordVerifiedAsync(
   deviceId: string,
   options?: {
@@ -361,6 +372,7 @@ export async function rotateLapsPasswordVerifiedAsync(
     forceFinalArchiveSnapshot?: boolean;
   }
 ): Promise<LapsCredential> {
+  assertNotQuickSupportDevice(deviceId);
   const prev = lapsRotationLocks.get(deviceId) || Promise.resolve();
   const next = prev.catch(() => {}).then(() => _rotateLapsPasswordVerifiedInner(deviceId, options));
   lapsRotationLocks.set(deviceId, next);
