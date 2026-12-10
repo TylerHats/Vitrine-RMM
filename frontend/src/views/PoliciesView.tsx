@@ -1760,7 +1760,12 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 />
               </div>
 
-              {/* LAPS & Local Administrator Governance */}
+              {/* LAPS & Local Administrator Governance (never applies to QuickSupport, which does not touch local accounts) */}
+              {String(editingPolicy.tier || '').toLowerCase() === 'quicksupport' ? (
+                <div style={{ background: 'var(--surface-panel)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', fontSize: '0.82rem', color: 'var(--text-dim)' }}>
+                  QuickSupport sessions never create or change local accounts, so LAPS settings do not apply here. Set them on Global, Client, Location, or Role policies for installed agents.
+                </div>
+              ) : (
               <div style={{ background: 'var(--surface-panel)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                   <KeyRound size={16} color="var(--accent-warning)" />
@@ -2052,6 +2057,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   </div>
                 </div>
               </div>
+              )}
 
               {/* Security Verification */}
               <div style={{ background: 'var(--surface-panel)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
