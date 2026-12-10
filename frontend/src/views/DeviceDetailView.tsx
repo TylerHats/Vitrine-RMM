@@ -23,6 +23,7 @@ import type {
   OemWarranty,
   SessionRecording,
   SoftwareItem,
+  DeviceCveStatus,
   TelemetryHistoryResponse,
   WakeOnLanResult
 } from '../types/index.js';
@@ -50,6 +51,8 @@ import {
   fetchDeviceResticSnapshotFiles,
   fetchDeviceResticSnapshots,
   fetchDeviceSoftware,
+  fetchDeviceCveStatus,
+  requestDeviceCveCheck,
   fetchDeviceTelemetryHistory,
   fetchDocumentation,
   fetchDeviceBackupJobs,
@@ -194,6 +197,8 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
 
   // Software & Wake/Hardware sync state
   const [softwareItems, setSoftwareItems] = useState<SoftwareItem[]>([]);
+  const [cveStatus, setCveStatus] = useState<DeviceCveStatus | null>(null);
+  const [requestingCveCheck, setRequestingCveCheck] = useState(false);
   const [wakingUp, setWakingUp] = useState(false);
   const [enablingWol, setEnablingWol] = useState(false);
   const [provisioningAmt, setProvisioningAmt] = useState(false);
@@ -477,6 +482,14 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         if (!cancelled) setSoftwareItems(res);
       })
       .catch(console.error);
+
+    fetchDeviceCveStatus(device.id)
+      .then((res) => {
+        if (!cancelled) setCveStatus(res);
+      })
+      .catch(() => {
+        if (!cancelled) setCveStatus(null);
+      });
 
     fetchDeviceNotes(device.id)
       .then((res) => {
@@ -1064,6 +1077,47 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
       setSoftActionMsg(`⚠ Remediation failed: ${getErrorMessage(err, 'Unknown error')}`);
     } finally {
       setUpgradingSoftId(null);
+    }
+  };
+
+  // While an OSV.dev check is queued or running, refresh status (and the list when it finishes).
+  const cveBusy = Boolean(cveStatus?.queued || cveStatus?.running);
+  useEffect(() => {
+    if (!cveBusy) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const st = await fetchDeviceCveStatus(device.id);
+        if (cancelled) return;
+        setCveStatus(st);
+        if (!st.queued && !st.running) {
+          const sw = await fetchDeviceSoftware(device.id);
+          if (!cancelled) setSoftwareItems(sw);
+        }
+      } catch {
+        // keep polling; transient errors are expected while the server restarts
+      }
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [cveBusy, device.id]);
+
+  const handleCheckCves = async () => {
+    setRequestingCveCheck(true);
+    setSoftActionMsg(null);
+    try {
+      const res = await requestDeviceCveCheck(device.id);
+      if (res.error) {
+        setSoftActionMsg(`⚠ ${res.error}`);
+      } else if (res.status) {
+        setCveStatus(res.status);
+      }
+    } catch (err: unknown) {
+      setSoftActionMsg(`⚠ CVE check could not start: ${getErrorMessage(err, 'Request failed')}`);
+    } finally {
+      setRequestingCveCheck(false);
     }
   };
 
@@ -2154,6 +2208,9 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
           deviceStatus={deviceStatus}
           canMutate={canMutate}
           softwareItems={softwareItems}
+          cveStatus={cveStatus}
+          checkingCves={requestingCveCheck || cveBusy}
+          onCheckCves={handleCheckCves}
           runningDeepScan={runningDeepScan}
           onDeepTelemetryScan={handleDeepTelemetryScan}
           softActionMsg={softActionMsg}

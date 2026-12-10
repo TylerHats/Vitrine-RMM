@@ -795,10 +795,44 @@ export interface SoftwareItem {
   install_date?: string;
   cve_count: number;
   highest_cvss: number;
-  cve_list?: Array<{ id: string; cvss: number; severity: string; summary: string }>;
+  /** CVE IDs (or OSV IDs when no CVE exists), highest CVSS first. */
+  cve_list?: string[];
+  cve_details?: SoftwareCveDetail[];
+  /** checked: OSV.dev was queried (0 CVEs = none known); not_checked: pending or inconclusive; unsupported: no OSV data for this OS. */
+  cve_check_status?: 'checked' | 'not_checked' | 'unsupported';
+  cve_check_note?: string | null;
+  cve_checked_at?: string | null;
+  cve_ecosystem?: string | null;
+  source_name?: string | null;
   auto_patchable: number | boolean;
   package_manager?: string | null;
   uninstall_command?: string | null;
+}
+
+export interface SoftwareCveDetail {
+  id: string;
+  cves: string[];
+  cvss: number | null;
+  cvss_version: string | null;
+  severity: string | null;
+  summary: string;
+}
+
+export interface DeviceCveStatus {
+  enabled: boolean;
+  source: 'OSV.dev';
+  supported: boolean;
+  osLabel: string;
+  ecosystems: string[];
+  reason: string | null;
+  lastCheckedAt: string | null;
+  counts: { checked: number; vulnerable: number; notChecked: number; unsupported: number; total: number };
+  queued: boolean;
+  running: boolean;
+  offline: boolean;
+  offlineUntil: string | null;
+  lastError: string | null;
+  lastResult: { status: string; message: string; finishedAt: string } | null;
 }
 
 export interface GuestAccessGrant {

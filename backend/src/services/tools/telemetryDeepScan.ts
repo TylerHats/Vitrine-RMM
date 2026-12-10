@@ -5,6 +5,7 @@ import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGene
 import { encryptVaultSecret } from '../vault/index.js';
 import { extractJsonBetweenMarkers } from './deviceTools.js';
 import { resolveEffectiveDevicePolicy } from '../policy/index.js';
+import { enqueueDeviceVulnerabilityCheck } from '../vulnerability/osv.js';
 
 export interface DeepScanResult {
   success: boolean;
@@ -328,17 +329,33 @@ for svc, nm in [("mdatp","Microsoft Defender"),("falcon-sensor","CrowdStrike Fal
     out["avProducts"].append({"name": nm, "enabled": True, "upToDate": True})
 if shutil.which("dpkg-query"):
   try:
-    dq = subprocess.check_output(["dpkg-query", "-W", "-f=\${Package}\\t\${Version}\\t\${Maintainer}\\n"], stderr=subprocess.DEVNULL, text=True)
+    dq = subprocess.check_output(["dpkg-query", "-W", "-f=\${Package}\\t\${Version}\\t\${Maintainer}\\t\${source:Package}\\t\${source:Version}\\n"], stderr=subprocess.DEVNULL, text=True)
     for l in dq.splitlines()[:2000]:
       c = l.split("\\t")
-      if len(c) >= 2: out["packages"].append({"name": c[0], "version": c[1], "publisher": c[2] if len(c)>2 else "apt", "packageManager": "apt", "uninstallCommand": f"DEBIAN_FRONTEND=noninteractive apt-get remove -y {c[0]}"})
+      if len(c) >= 2: out["packages"].append({"name": c[0], "version": c[1], "publisher": c[2] if len(c)>2 else "apt", "packageManager": "apt", "uninstallCommand": f"DEBIAN_FRONTEND=noninteractive apt-get remove -y {c[0]}", "sourceName": c[3] if len(c)>3 else "", "sourceVersion": c[4] if len(c)>4 else ""})
   except Exception: pass
 elif shutil.which("rpm"):
   try:
-    rq = subprocess.check_output(["rpm", "-qa", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{VENDOR}\\n"], stderr=subprocess.DEVNULL, text=True)
+    rq = subprocess.check_output(["rpm", "-qa", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{VENDOR}\\t%{EPOCH}\\n"], stderr=subprocess.DEVNULL, text=True)
     for l in rq.splitlines()[:2000]:
       c = l.split("\\t")
-      if len(c) >= 2: out["packages"].append({"name": c[0], "version": c[1], "publisher": c[2] if len(c)>2 else "dnf", "packageManager": "dnf", "uninstallCommand": f"dnf remove -y {c[0]}"})
+      if len(c) >= 2:
+        ep = c[3].strip() if len(c)>3 else ""
+        evr = (ep + ":" + c[1]) if ep and ep != "(none)" and ep != "0" else c[1]
+        out["packages"].append({"name": c[0], "version": c[1], "publisher": c[2] if len(c)>2 else "dnf", "packageManager": "dnf", "uninstallCommand": f"dnf remove -y {c[0]}", "sourceVersion": evr})
+  except Exception: pass
+elif os.path.exists("/lib/apk/db/installed"):
+  try:
+    cur = {}
+    with open("/lib/apk/db/installed", "r", encoding="utf-8", errors="replace") as fh:
+      for l in list(fh) + ["\\n"]:
+        l = l.rstrip("\\n")
+        if not l:
+          if cur.get("P") and len(out["packages"]) < 2000:
+            out["packages"].append({"name": cur["P"], "version": cur.get("V", ""), "publisher": "Alpine", "packageManager": "apk", "uninstallCommand": f"apk del {cur['P']}", "sourceName": cur.get("o", "")})
+          cur = {}
+        elif len(l) > 2 and l[1] == ":":
+          cur[l[0]] = l[2:]
   except Exception: pass
 elif shutil.which("pacman"):
   try:
@@ -443,12 +460,22 @@ PY`;
       for (const r of existingRows) {
         if (!existingByName.has(r.lname)) existingByName.set(r.lname, r.id);
       }
-      const updateStmt = db.prepare(
-        'UPDATE software_inventory SET version = ?, publisher = ?, package_manager = ?, uninstall_command = ? WHERE id = ?'
-      );
+      // A changed version or source package invalidates the stored CVE result for that row.
+      const updateStmt = db.prepare(`
+        UPDATE software_inventory SET
+          cve_check_status = CASE WHEN version IS @ver AND COALESCE(source_name, '') = COALESCE(@src, '')
+                                   AND COALESCE(source_version, '') = COALESCE(@srcVer, '')
+                                  THEN cve_check_status ELSE 'not_checked' END,
+          cve_checked_at = CASE WHEN version IS @ver AND COALESCE(source_name, '') = COALESCE(@src, '')
+                                 AND COALESCE(source_version, '') = COALESCE(@srcVer, '')
+                                THEN cve_checked_at ELSE NULL END,
+          version = @ver, publisher = @pub, package_manager = @pm, uninstall_command = @unCmd,
+          source_name = @src, source_version = @srcVer
+        WHERE id = @id
+      `);
       const insertStmt = db.prepare(`
-        INSERT INTO software_inventory (id, device_id, name, version, publisher, package_manager, uninstall_command, install_date)
-        VALUES (?, ?, ?, ?, ?, ?, ?, date('now'))
+        INSERT INTO software_inventory (id, device_id, name, version, publisher, package_manager, uninstall_command, install_date, source_name, source_version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, date('now'), ?, ?)
       `);
       const seenNames = new Set<string>();
 
@@ -463,11 +490,13 @@ PY`;
         const pub = String(pkg.publisher || '').slice(0, 120);
         const pm = String(pkg.packageManager || '').slice(0, 24);
         const unCmd = String(pkg.uninstallCommand || '').slice(0, 500);
+        const src = String(pkg.sourceName || '').trim().slice(0, 180) || null;
+        const srcVer = String(pkg.sourceVersion || '').trim().slice(0, 120) || null;
         const existingId = existingByName.get(lname);
         if (existingId) {
-          updateStmt.run(ver, pub, pm, unCmd, existingId);
+          updateStmt.run({ ver, pub, pm, unCmd, src, srcVer, id: existingId });
         } else {
-          insertStmt.run(`sw-${crypto.randomUUID().slice(0, 8)}`, dev.id, name, ver, pub, pm, unCmd);
+          insertStmt.run(`sw-${crypto.randomUUID().slice(0, 8)}`, dev.id, name, ver, pub, pm, unCmd, src, srcVer);
         }
         packagesUpdated++;
       }
@@ -480,6 +509,7 @@ PY`;
       }
     });
     tx(pkgArr);
+    enqueueDeviceVulnerabilityCheck(dev.id);
   }
 
   return {

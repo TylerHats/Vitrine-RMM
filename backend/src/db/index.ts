@@ -1904,6 +1904,39 @@ export function runDatabaseMigrations() {
   safeAddColumn('devices', 'last_ota_status TEXT');
   safeAddColumn('devices', 'last_ota_at TEXT');
   safeAddColumn('devices', 'last_ota_error TEXT');
+
+  // OSV.dev vulnerability matching (services/vulnerability/osv.ts)
+  safeAddColumn('devices', 'os_release_id TEXT');
+  safeAddColumn('devices', 'os_release_version_id TEXT');
+  safeAddColumn('software_inventory', 'source_name TEXT');
+  safeAddColumn('software_inventory', 'source_version TEXT');
+  safeAddColumn('software_inventory', "cve_check_status TEXT NOT NULL DEFAULT 'not_checked'");
+  safeAddColumn('software_inventory', 'cve_check_note TEXT');
+  safeAddColumn('software_inventory', 'cve_checked_at TEXT');
+  safeAddColumn('software_inventory', 'cve_ecosystem TEXT');
+  safeAddColumn('software_inventory', 'cve_details_json TEXT');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS osv_query_cache (
+      cache_key TEXT PRIMARY KEY,
+      ecosystem TEXT NOT NULL,
+      name TEXT NOT NULL,
+      version TEXT NOT NULL,
+      vulns_json TEXT NOT NULL DEFAULT '[]',
+      checked_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS osv_vuln_cache (
+      id TEXT PRIMARY KEY,
+      modified TEXT,
+      data_json TEXT NOT NULL,
+      fetched_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_soft_inv_cve_checked ON software_inventory(cve_checked_at);
+  `);
+  // CVE numbers that were never produced by a real check are cleared, so only OSV results remain.
+  try {
+    db.exec(`UPDATE software_inventory SET cve_count = 0, highest_cvss = 0.0, cve_list_json = '[]'
+              WHERE cve_checked_at IS NULL AND (cve_count != 0 OR highest_cvss != 0)`);
+  } catch {}
   safeAddColumn('tenants', 'is_system_sandbox INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('installer_audit_log', 'token_prefix TEXT');
   safeAddColumn('installer_audit_log', 'token_hash TEXT');

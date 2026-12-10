@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { runOsvVulnerabilitySweep } from '../vulnerability/osv.js';
 import path from 'path';
 import crypto from 'crypto';
 import { db, RECORDINGS_DIR_PATH } from '../../db/index.js';
@@ -1174,6 +1175,12 @@ export function startScheduler(): void {
           await dispatchScheduledQbrReportsIfDue();
         } catch (err) {
           console.error('[Scheduler] Scheduled QBR dispatch failed:', err);
+        }
+        try {
+          // Queue devices whose packages haven't been checked against OSV.dev recently (rate limited inside).
+          runOsvVulnerabilitySweep();
+        } catch (err) {
+          console.error('[Scheduler] OSV vulnerability sweep failed:', err);
         }
         try {
           await evaluateScheduledAgentUpdates();
