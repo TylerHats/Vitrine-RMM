@@ -1504,6 +1504,63 @@ inline void ensureLinuxTrayRunning(const std::string& baseDir, bool headlessMode
 #endif
 }
 
+// ---- Signed agent updates (Ed25519) ---------------------------------------------------------
+// The server signs "vitrine-ota-v1\n<sha256>\n<version>\n<authenticode 0|1>" with a key it makes on
+// first start. The agent pins that public key (first time it sees it, over its authenticated
+// channel) and from then on refuses OTA binaries without a valid signature.
+inline std::string pinnedUpdateKeyPath(const std::string& baseDir) { return baseDir + "/update-signing-key"; }
+
+inline std::string readPinnedUpdateKey(const std::string& baseDir) {
+  std::ifstream f(pinnedUpdateKeyPath(baseDir));
+  std::string k;
+  if (f) std::getline(f, k);
+  return trimStr(k);
+}
+
+inline bool isValidUpdateKeyB64(const std::string& keyB64) {
+  std::string raw;
+  return base64DecodeStrict(keyB64, raw) && raw.size() == 32;
+}
+
+inline void pinUpdateKeyIfUnset(const std::string& baseDir, const std::string& keyB64Raw) {
+  std::string keyB64 = trimStr(keyB64Raw);
+  if (!isValidUpdateKeyB64(keyB64) || !readPinnedUpdateKey(baseDir).empty()) return;
+  std::string p = pinnedUpdateKeyPath(baseDir);
+  std::string tmp = p + ".tmp";
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd < 0) return;
+  std::string line = keyB64 + "\n";
+  bool ok = ::write(fd, line.data(), line.size()) == static_cast<ssize_t>(line.size());
+  ::close(fd);
+  if (!ok || ::rename(tmp.c_str(), p.c_str()) != 0) ::unlink(tmp.c_str());
+}
+
+inline bool verifyOtaSignature(const std::string& keyB64, const std::string& sigB64, const std::string& sha256,
+                               const std::string& version, bool authenticodeSigned) {
+  std::string key, sig;
+  if (!base64DecodeStrict(trimStr(keyB64), key) || key.size() != 32) return false;
+  if (!base64DecodeStrict(trimStr(sigB64), sig) || sig.size() != 64) return false;
+  auto& ossl = OpenSslLoader::instance();
+  if (!ossl.EVP_PKEY_new_raw_public_key || !ossl.EVP_PKEY_free || !ossl.EVP_DigestVerifyInit ||
+      !ossl.EVP_DigestVerify || !ossl.EVP_MD_CTX_new || !ossl.EVP_MD_CTX_free) {
+    return false;
+  }
+  std::string msg = "vitrine-ota-v1\n" + toLowerAscii(trimStr(sha256)) + "\n" + trimStr(version) + "\n" +
+                    (authenticodeSigned ? "1" : "0");
+  void* pkey = ossl.EVP_PKEY_new_raw_public_key(1087 /* EVP_PKEY_ED25519 */, nullptr,
+                                                reinterpret_cast<const unsigned char*>(key.data()), key.size());
+  if (!pkey) return false;
+  void* mctx = ossl.EVP_MD_CTX_new();
+  bool ok = false;
+  if (mctx && ossl.EVP_DigestVerifyInit(mctx, nullptr, nullptr, nullptr, pkey) == 1) {
+    ok = ossl.EVP_DigestVerify(mctx, reinterpret_cast<const unsigned char*>(sig.data()), sig.size(),
+                               reinterpret_cast<const unsigned char*>(msg.data()), msg.size()) == 1;
+  }
+  if (mctx) ossl.EVP_MD_CTX_free(mctx);
+  ossl.EVP_PKEY_free(pkey);
+  return ok;
+}
+
 inline bool performPosixOtaUpdate(
     const std::string& baseDir,
     const std::string& srvUrl,
@@ -1532,6 +1589,13 @@ inline bool performPosixOtaUpdate(
   bool autoRb = payload.getBool("autoRollback", true);
   std::string targetVer = payload.getStr("targetVersion", "3.3.0");
 
+  const std::string pinnedKey = readPinnedUpdateKey(baseDir);
+  if (!pinnedKey.empty() &&
+      !verifyOtaSignature(pinnedKey, payload.getStr("signature"), expectedSha256, targetVer, payload.getBool("signed", false))) {
+    outErr = "OTA signature verification failed (update was not signed by this server's update key)";
+    return false;
+  }
+
   std::string binBody;
   if (!fetchAndVerifyPosixOtaFile(srvUrl, token, relUrl, expectedSha256, 4096, allowSelfSigned, binBody, outErr)) {
     return false;
@@ -1541,6 +1605,10 @@ inline bool performPosixOtaUpdate(
   std::string trayUrl = payload.getStr("trayUrl");
   std::string traySha = payload.getStr("traySha256");
   bool updateTray = !headlessMode && payload.getBool("updateTray", !trayUrl.empty() && !traySha.empty());
+  if (updateTray && !pinnedKey.empty() &&
+      !verifyOtaSignature(pinnedKey, payload.getStr("traySignature"), traySha, targetVer, payload.getBool("traySigned", false))) {
+    updateTray = false;  // keep the current tray rather than install an unsigned one
+  }
   if (updateTray && !trayUrl.empty() && traySha.size() == 64) {
     std::string trayBody, tErr;
     if (fetchAndVerifyPosixOtaFile(srvUrl, token, trayUrl, traySha, 512, allowSelfSigned, trayBody, tErr)) {

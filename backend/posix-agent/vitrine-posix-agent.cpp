@@ -109,6 +109,7 @@ bool applyInboundResponsePayload(
     SeenTasksCache& seenTasks,
     bool* outRestartRequested) {
   vitrine_posix::syncTrayConfigFromResp(rJson, cfg, cfgPath, headlessMode, trayDir, srvUrl, allowSelfSigned);
+  vitrine_posix::pinUpdateKeyIfUnset(baseDir, rJson.getStr("updateSigningKey"));
 
   if (const vitrine_posix::JsonVal* chats = rJson.get("unreadChats"); chats && chats->type == vitrine_posix::JsonVal::J_ARR) {
     for (const auto& ch : chats->arrVal) {
