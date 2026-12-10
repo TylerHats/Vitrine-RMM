@@ -1965,7 +1965,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
           onClick={() => setActiveTab('software')}
         >
           <Package size={16} />
-          <span>Software &amp; CVEs ({softwareItems.length})</span>
+          <span>Software ({softwareItems.length})</span>
         </button>
         <button
           type="button"

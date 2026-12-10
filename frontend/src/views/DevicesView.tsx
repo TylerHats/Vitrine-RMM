@@ -1885,7 +1885,13 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         <ShieldCheck size={12} />{' '}
                         {d.edr_status === 'Active' || d.edr_status === 'Healthy'
                           ? d.edr_name || 'EDR Active'
-                          : d.edr_status || 'Unmonitored'}
+                          : d.edr_status === 'Built-in only'
+                            ? `${d.edr_name || 'OS protection'} (built-in only)`
+                            : !d.edr_status || d.edr_status === 'Unmonitored' || d.edr_status === 'Unknown'
+                              ? d.edr_status === 'Unmonitored'
+                                ? 'No security agent detected'
+                                : 'Not reported'
+                              : d.edr_status}
                       </span>
                       <span style={{ fontSize: '0.69rem', color: d.has_bitlocker_key || d.bitlocker_status?.includes('Encrypted') ? 'var(--primary)' : 'var(--accent-warning)' }}>
                         🔒 {d.has_bitlocker_key || d.bitlocker_status?.includes('Encrypted') ? 'Encrypted' : 'Unencrypted'}

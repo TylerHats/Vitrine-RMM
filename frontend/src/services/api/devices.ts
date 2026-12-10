@@ -54,7 +54,7 @@ export async function revealDeviceBitlockerKey(id: string): Promise<{
 export async function toggleQuarantine(
   id: string,
   quarantine: boolean
-): Promise<{ success: boolean; quarantined: boolean; status?: Device['status']; mfaRequired?: boolean; error?: string }> {
+): Promise<{ success: boolean; quarantined: boolean; queued?: boolean; detail?: string; status?: Device['status']; mfaRequired?: boolean; error?: string }> {
   return requestJson(`/devices/${encodeURIComponent(id)}/quarantine`, {
     method: 'POST',
     body: JSON.stringify({ quarantine }),

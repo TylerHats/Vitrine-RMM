@@ -120,8 +120,6 @@ export async function negotiateRemoteSession(
             ? 'Intel vPro Hardware KVM'
             : 'Remote Desktop'),
     sessionIsolation: mode === 'ghost' ? 'Ghost Session (User Undisturbed)' : 'Shared Console Session',
-    audioPipeline: 'Low-Latency Audio',
-    resolution: '1920x1080',
     transport: res.transport,
     nativeWssConnected: Boolean(res.nativeWssConnected),
     mediaWsPath: res.mediaWsPath || null,

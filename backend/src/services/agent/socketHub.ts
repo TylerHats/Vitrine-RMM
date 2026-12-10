@@ -56,9 +56,24 @@ interface ConnectedAgentSession {
   cleanup?: () => void;
 }
 
+export interface RpcExecResult {
+  live: boolean;
+  exitCode: number;
+  output: string;
+  /** The agent did not reply within the timeout (plus grace). */
+  timedOut?: boolean;
+  /** The agent disconnected (or the server stopped) after the command was sent. */
+  interrupted?: boolean;
+  /** Separate streams when the agent reported them (output is the combined text). */
+  stdout?: string;
+  stderr?: string;
+}
+
+const RPC_REPLY_GRACE_MS = 5000;
+
 interface PendingRpcWaiter {
   deviceId: string;
-  resolve: (res: { live: boolean; exitCode: number; output: string } | null) => void;
+  resolve: (res: RpcExecResult | null) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -253,7 +268,14 @@ export class AgentSocketHub {
       if (w.deviceId === devId) {
         clearTimeout(w.timer);
         this.pendingRpc.delete(reqId);
-        w.resolve(null);
+        // The command was already delivered, so callers must not retry or
+        // re-queue it (that would run it twice). Report an unknown outcome.
+        w.resolve({
+          live: true,
+          exitCode: -1,
+          interrupted: true,
+          output: 'The agent disconnected before returning a result. The command may or may not have run on the device.'
+        });
       }
     }
 
@@ -551,7 +573,13 @@ export class AgentSocketHub {
     dl.onMetaReject?.(err);
     if (!dl.finished) {
       dl.finished = true;
-      dl.stream.destroy(err);
+      // Before ft_meta arrives the stream has not been handed to any consumer yet, so
+      // nothing is listening for 'error'. Destroying it with an error would raise an
+      // unhandled 'error' event and crash the whole server process (e.g. downloading a
+      // folder or a missing file). The caller already receives the error through the
+      // rejected metadata promise, so close the stream quietly in that case.
+      if (dl.metaReceived) dl.stream.destroy(err);
+      else dl.stream.destroy();
     }
   }
 
@@ -1028,7 +1056,8 @@ export class AgentSocketHub {
             waiter.resolve({
               live: true,
               exitCode: Number(msg.exitCode ?? 0),
-              output: combined || String(msg.output || '')
+              output: combined || String(msg.output || ''),
+              ...(typeof msg.stdout === 'string' || typeof msg.stderr === 'string' ? { stdout, stderr } : {})
             });
           }
           return;
@@ -1388,6 +1417,13 @@ export class AgentSocketHub {
       }
     });
     dl.stream = stream;
+    // Safety net: never let a transfer error escape as an unhandled 'error' event
+    // (which terminates Node). Consumers that pipe the stream attach their own listeners.
+    stream.on('error', (err: any) => {
+      if (stream.listenerCount('error') <= 1) {
+        console.warn(`[VFT1] Download ${transferId} for ${deviceId} ended with error: ${err?.message || err}`);
+      }
+    });
     this.activeDownloads.set(transferId, dl);
 
     const onAbort = () => {
@@ -1618,16 +1654,25 @@ export class AgentSocketHub {
     });
   }
 
+  /**
+   * Run a command over the agent WebSocket.
+   *
+   * Resolves `null` only when the command could not be delivered at all (no
+   * live session, or the send failed), so callers may safely fall back to
+   * another transport. Once delivered, it always resolves with a result:
+   * on timeout `timedOut: true` / exit 124, and on disconnect
+   * `interrupted: true` / exit -1. Callers must not re-send in those cases.
+   */
   public executeRpcCommand(
     deviceId: string,
     opts: { command: string; shell?: string; runAs?: 'system' | 'user'; timeoutMs?: number; env?: Record<string, string> }
-  ): Promise<{ live: boolean; exitCode: number; output: string } | null>;
+  ): Promise<RpcExecResult | null>;
   public executeRpcCommand(
     deviceId: string,
     command: string,
     timeoutMs?: number,
     env?: Record<string, string>
-  ): Promise<{ live: boolean; exitCode: number; output: string } | null>;
+  ): Promise<RpcExecResult | null>;
   public executeRpcCommand(
     deviceId: string,
     commandOrOpts:
@@ -1635,7 +1680,7 @@ export class AgentSocketHub {
       | { command: string; shell?: string; runAs?: 'system' | 'user'; timeoutMs?: number; env?: Record<string, string> },
     timeoutMsArg?: number,
     envArg?: Record<string, string>
-  ): Promise<{ live: boolean; exitCode: number; output: string } | null> {
+  ): Promise<RpcExecResult | null> {
     const sess = this.sessions.get(deviceId);
     if (!sess || sess.socket.readyState !== 1) {
       return Promise.resolve(null);
@@ -1660,10 +1705,17 @@ export class AgentSocketHub {
     }
 
     return new Promise((resolve) => {
+      // The agent enforces timeoutSec itself and replies with exit 124; give
+      // it a few seconds of grace to send that reply before giving up here.
       const timer = setTimeout(() => {
         this.pendingRpc.delete(reqId);
-        resolve(null);
-      }, timeoutMs);
+        resolve({
+          live: true,
+          exitCode: 124,
+          timedOut: true,
+          output: `No result from the agent within ${Math.ceil(timeoutMs / 1000)}s. The command timed out and may still be running on the device.`
+        });
+      }, timeoutMs + RPC_REPLY_GRACE_MS);
       if (typeof timer.unref === 'function') timer.unref();
 
       this.pendingRpc.set(reqId, { deviceId, resolve, timer });
@@ -1774,7 +1826,12 @@ export class AgentSocketHub {
     for (const [reqId, w] of this.pendingRpc.entries()) {
       clearTimeout(w.timer);
       this.pendingRpc.delete(reqId);
-      w.resolve(null);
+      w.resolve({
+        live: true,
+        exitCode: -1,
+        interrupted: true,
+        output: 'The server shut down before the agent returned a result. The command may or may not have run on the device.'
+      });
     }
     for (const [reqId, fw] of this.pendingFs.entries()) {
       clearTimeout(fw.timer);

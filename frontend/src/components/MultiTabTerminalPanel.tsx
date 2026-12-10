@@ -32,7 +32,7 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
 }) => {
   const osType = device.os_type || 'windows';
   const [wsState, setWsState] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
-  const [terminalMode, setTerminalMode] = useState<'pty' | 'line_fallback' | 'connecting' | 'unconnected'>('connecting');
+  const [terminalMode, setTerminalMode] = useState<'pty' | 'line_fallback' | 'connecting' | 'unconnected' | 'unavailable'>('connecting');
   const [terminalModeReason, setTerminalModeReason] = useState<string | null>(null);
   const [reconnectSeq, setReconnectSeq] = useState(0);
 
@@ -371,7 +371,9 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
                 ? 'Interactive'
                 : terminalMode === 'line_fallback'
                   ? 'Basic Mode'
-                  : 'Connecting...'
+                  : terminalMode === 'unavailable'
+                    ? 'No User Signed In'
+                    : 'Connecting...'
               : wsState === 'connecting'
                 ? 'Connecting'
                 : 'Disconnected'}
@@ -412,7 +414,22 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.72rem', color: 'var(--text-dim)' }}>
         <span>Connected to terminal session as {identityBadge}.</span>
         {terminalMode === 'line_fallback' && (
-          <span style={{ color: 'var(--accent-warning)' }}>Basic command mode ({terminalModeReason || 'interactive shell unavailable'})</span>
+          <span style={{ color: 'var(--accent-warning)' }}>
+            Basic command mode (
+            {terminalModeReason === 'device_offline'
+              ? 'device is offline'
+              : terminalModeReason === 'meshrelay_unavailable'
+                ? 'remote connection could not be opened'
+                : terminalModeReason === 'mesh_bridge_disconnected'
+                  ? 'no live connection to the device'
+                  : terminalModeReason || 'interactive shell unavailable'}
+            )
+          </span>
+        )}
+        {terminalMode === 'unavailable' && (
+          <span style={{ color: 'var(--accent-warning)' }}>
+            Nobody is signed in to this device. Switch to the System context or reconnect after a user signs in.
+          </span>
         )}
       </div>
     </div>

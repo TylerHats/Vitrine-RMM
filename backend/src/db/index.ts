@@ -359,10 +359,10 @@ export function initDatabase() {
       ram_used_gb REAL NOT NULL DEFAULT 0.0,
       disk_total_gb REAL NOT NULL DEFAULT 512.0,
       disk_free_gb REAL NOT NULL DEFAULT 400.0,
-      smart_status TEXT NOT NULL DEFAULT 'Healthy',
+      smart_status TEXT NOT NULL DEFAULT 'Unknown',
       bitlocker_status TEXT NOT NULL DEFAULT 'Unknown',
       bitlocker_key TEXT NOT NULL DEFAULT '',
-      tpm_version TEXT NOT NULL DEFAULT '2.0',
+      tpm_version TEXT NOT NULL DEFAULT '',
       bios_version TEXT NOT NULL DEFAULT '',
       serial_number TEXT NOT NULL DEFAULT '',
       edr_name TEXT NOT NULL DEFAULT '',
@@ -1310,6 +1310,40 @@ function initDevicesFtsSchema(): void {
   }
 }
 
+/**
+ * Older schemas defaulted every device to TPM 2.0 / SMART "Healthy" and enrollment
+ * filled 8 GB RAM / 256 GB disk / 128 GB free / 4 cores when the agent sent nothing.
+ * Those placeholders surfaced as real data (dashboard, alerts, QBRs, PSA assets).
+ * Reset them to "not reported" where nothing ever reported a real value:
+ *  - SMART: only the deep scan sets smart_status, and it always stores smart_details_json.
+ *  - TPM: Vitrine-enrolled devices (not MeshCentral imports) with no TPM in hardware details.
+ *  - RAM/disk/cores: the exact enrollment placeholder set on devices with no telemetry history.
+ * Safe to run on every start; real values never match these conditions.
+ */
+export function clearFabricatedHardwareDefaults(): void {
+  try {
+    db.exec(`UPDATE devices SET smart_status = 'Unknown'
+              WHERE smart_status = 'Healthy' AND COALESCE(smart_details_json, '[]') IN ('[]', '')`);
+  } catch {}
+  try {
+    db.exec(`UPDATE devices SET tpm_version = ''
+              WHERE tpm_version = '2.0'
+                AND mesh_node_id = 'node//' || id
+                AND COALESCE(json_extract(hardware_details_json, '$.system.tpmVersion'), '') = ''`);
+  } catch {}
+  try {
+    db.exec(`UPDATE devices SET ram_total_gb = 0, disk_total_gb = 0, disk_free_gb = 0,
+                    cpu_cores = CASE WHEN cpu_cores = 4 THEN 0 ELSE cpu_cores END
+              WHERE ram_total_gb = 8 AND disk_total_gb = 256 AND disk_free_gb = 128
+                AND NOT EXISTS (SELECT 1 FROM device_telemetry_history t WHERE t.device_id = devices.id)`);
+  } catch {}
+  // Patch scans used to store invented CVSS constants (no CVE source behind them).
+  try {
+    db.exec(`UPDATE patches SET cvss_score = NULL
+              WHERE cve_id IS NULL AND cvss_score IN (9.1, 7.5, 7.2, 5.0, 4.5, 4.2)`);
+  } catch {}
+}
+
 export function runDatabaseMigrations() {
   const safeAddColumn = (table: string, columnDef: string) => {
     try {
@@ -2117,6 +2151,8 @@ export function runDatabaseMigrations() {
 
   // Synchronize runtime binary version/commit and migrate plaintext secrets to AES-256-GCM vault
   migrateSecretsAndRuntimeMetadata();
+
+  clearFabricatedHardwareDefaults();
 }
 
 function runMigrationStep(stepName: string, fn: () => void): void {

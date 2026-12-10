@@ -375,8 +375,20 @@ export async function executeScriptOnTargetDevices(params: {
       statusLabel,
       execRes.live ? (execRes.exitCode ?? 0) : -1,
       execRes.output,
-      execRes.live && execRes.exitCode === 0 ? execRes.output : '',
-      execRes.live && execRes.exitCode !== 0 ? execRes.output : '',
+      execRes.live
+        ? typeof execRes.stdout === 'string'
+          ? execRes.stdout
+          : execRes.exitCode === 0
+            ? execRes.output
+            : ''
+        : '',
+      execRes.live
+        ? typeof execRes.stderr === 'string'
+          ? execRes.stderr
+          : execRes.exitCode !== 0
+            ? execRes.output
+            : ''
+        : '',
       durationMs,
       actorUsername
     );

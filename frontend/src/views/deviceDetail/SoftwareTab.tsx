@@ -77,10 +77,10 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
       <div className="glass-card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <div>
           <h3 style={{ fontSize: '1.15rem', fontWeight: 600, margin: 0 }}>
-            Installed Software &amp; Vulnerability (CVE) Tracking
+            Installed Software
           </h3>
           <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-            Automated application inventory normalized against National Vulnerability Database (NVD) with automated PSA ticket generation
+            Applications and packages reported by the agent. Vulnerability (CVE) matching is not available yet, so packages are not checked against CVE databases.
           </span>
         </div>
         <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
@@ -96,9 +96,15 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
               {runningDeepScan ? 'Scanning Packages...' : 'Rescan Packages'}
             </button>
           )}
-          <span className="status-pill status-isolated" style={{ fontSize: '0.72rem' }}>
-            {highCveCount} High/Critical CVEs
-          </span>
+          {softwareItems.some((s) => Number(s.cve_count ?? 0) > 0) ? (
+            <span className="status-pill status-isolated" style={{ fontSize: '0.72rem' }}>
+              {highCveCount} High/Critical CVEs
+            </span>
+          ) : (
+            <span className="status-pill" style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>
+              CVE check not available
+            </span>
+          )}
         </div>
       </div>
 
@@ -125,7 +131,7 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
                 <th>Application</th>
                 <th>Publisher</th>
                 <th>Installed Version</th>
-                <th>CVE Risk Assessment</th>
+                <th>Known CVEs</th>
                 <th>Auto-Patchable</th>
                 <th>Action</th>
               </tr>
@@ -163,7 +169,7 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
                         </div>
                       </td>
                       <td style={{ color: 'var(--text-dim)', fontSize: '0.82rem' }}>
-                        {soft.publisher || 'Third Party'}
+                        {soft.publisher && soft.publisher !== 'Installed Package' ? soft.publisher : 'Not reported'}
                       </td>
                       <td>
                         <code>{soft.version}</code>
@@ -190,16 +196,18 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
                             )}
                           </div>
                         ) : (
-                          <span className="status-pill status-online" style={{ fontSize: '0.72rem' }}>
-                            Clean (0 CVEs)
+                          <span style={{ color: 'var(--text-dim)', fontSize: '0.78rem' }} title="This package has not been checked against a CVE database.">
+                            Not checked
                           </span>
                         )}
                       </td>
                       <td>
                         {soft.auto_patchable ? (
-                          <span style={{ color: 'var(--accent-success)', fontSize: '0.78rem' }}>Supported (Winget/Apt)</span>
+                          <span style={{ color: 'var(--accent-success)', fontSize: '0.78rem' }}>
+                            Supported{soft.package_manager ? ` (${soft.package_manager})` : ''}
+                          </span>
                         ) : (
-                          <span style={{ color: 'var(--text-dim)', fontSize: '0.78rem' }}>Manual Vendor Pack</span>
+                          <span style={{ color: 'var(--text-dim)', fontSize: '0.78rem' }}>Manual update</span>
                         )}
                       </td>
                       <td>

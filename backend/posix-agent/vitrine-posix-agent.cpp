@@ -209,6 +209,22 @@ int main(int argc, char* argv[]) {
     else if (a == "--once") onceFlag = true;
     else if (a == "--print-enroll-hw") printEnrollHw = true;
     else if (a == "--version" || a == "-v") printVersion = true;
+    else if (a == "--help" || a == "-h") {
+      std::printf(
+          "Usage: vitrine-agent [options]\n"
+          "Runs the Vitrine RMM agent. With no options it connects to the server\n"
+          "configured in companion-config.json and keeps running.\n\n"
+          "Options:\n"
+          "  --headless           Run without desktop features (remote screen, tray)\n"
+          "  --once               Check in once and exit\n"
+          "  --print-enroll-hw    Print the hardware inventory as JSON and exit\n"
+          "  --chat <message>     Send a chat message to the technician\n"
+          "  --config-dir <dir>   Read config and identity from <dir>\n"
+          "  --uninstall          Remove the agent from this device\n"
+          "  -v, --version        Print the version and exit\n"
+          "  -h, --help           Show this help\n");
+      return 0;
+    }
     else if (a == "--uninstall") doUninstall = true;
     else if (a == "--chat" && i + 1 < argc) chatMsg = argv[++i];
     else if (a == "--config-dir" && i + 1 < argc) configDirOverride = argv[++i];

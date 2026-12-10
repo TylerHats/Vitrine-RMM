@@ -262,12 +262,12 @@ export const QuickSupportPortalView: React.FC = () => {
 
             <div>
               <label className="form-label">
-                {requireTechCode ? '6-Digit Technician Code (Required)' : '6-Digit Technician Code (Optional)'}
+                {requireTechCode ? 'Technician Code (Required)' : 'Technician Code (Optional)'}
               </label>
               <input
                 type="text"
                 className="glass-input"
-                placeholder={requireTechCode ? 'Required code from technician (e.g. 849-204)' : 'Optional (e.g. 849-204)'}
+                placeholder={requireTechCode ? 'Code from your technician (e.g. 123-456-789)' : 'Optional (e.g. 123-456-789)'}
                 required={requireTechCode}
                 value={sessionCodeInput}
                 onChange={(e) => setSessionCodeInput(e.target.value)}
@@ -280,7 +280,7 @@ export const QuickSupportPortalView: React.FC = () => {
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.75rem' }}>
               {(
                 [
-                  { id: 'windows', label: 'Windows 10 / 11', sub: 'Signed Windows App (.exe)' },
+                  { id: 'windows', label: 'Windows 10 / 11', sub: 'Windows App (.exe)' },
                   { id: 'macos', label: 'macOS', sub: 'macOS Quick Support (.sh)' },
                   { id: 'linux', label: 'Linux', sub: 'Linux Support Client (.sh)' }
                 ] as const

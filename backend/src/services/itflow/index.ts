@@ -854,7 +854,7 @@ export function buildItflowAssetPayload(device: any, cfg: ReturnType<typeof getI
     device.ram_total_gb ? `RAM: ${Number(device.ram_total_gb).toFixed(1)} GB` : '',
     device.disk_total_gb ? `Disk: ${Number(device.disk_total_gb).toFixed(0)} GB` : '',
     device.bios_version ? `BIOS: ${device.bios_version}` : '',
-    device.edr_name || device.edr_status ? `EDR: ${device.edr_name || device.edr_status}` : '',
+    device.edr_name ? `EDR: ${device.edr_name}${device.edr_status ? ` (${device.edr_status})` : ''}` : '',
     device.bitlocker_status && device.bitlocker_status !== 'Unknown' ? `Disk Enc: ${device.bitlocker_status}` : '',
     device.logged_in_user ? `Last User: ${device.logged_in_user}` : ''
   ].filter(Boolean);
@@ -862,9 +862,9 @@ export function buildItflowAssetPayload(device: any, cfg: ReturnType<typeof getI
   const noteLines = [
     `Vitrine RMM Asset Telemetry (Synced ${new Date().toISOString().slice(0, 16)}Z)`,
     `Vitrine Device ID: ${device.id}`,
-    `Role: ${device.device_role || 'Workstation'} | Status: ${device.status || 'online'}`,
+    `Role: ${device.device_role || 'Workstation'} | Status: ${device.status || 'unknown'}`,
     `Private IP: ${device.ip_address || 'N/A'} | Public IP: ${device.public_ip || 'N/A'}`,
-    `CPU: ${device.cpu_model || 'N/A'} | RAM: ${device.ram_total_gb || 0} GB | Disk Free: ${device.disk_free_gb || 0}/${device.disk_total_gb || 0} GB`,
+    `CPU: ${device.cpu_model || 'Not reported'} | RAM: ${Number(device.ram_total_gb) > 0 ? `${device.ram_total_gb} GB` : 'Not reported'} | Disk Free: ${Number(device.disk_total_gb) > 0 ? `${device.disk_free_gb || 0}/${device.disk_total_gb} GB` : 'Not reported'}`,
     `Pending Reboot: ${device.pending_reboot ? 'Yes' : 'No'} | Software Packages: ${Number(device.software_count || 0)} | Pending Patches: ${Number(device.pending_patch_count || 0)}`,
     ...(device.logged_in_user ? [`Logged-In User: ${device.logged_in_user}`] : []),
     ...(cfRows.slice(0, 6).map((c) => `${c.label}: ${c.value}`))
@@ -1152,7 +1152,10 @@ export async function createItflowTicket(params: {
       ticket_subject: params.subject,
       ticket_details: params.details,
       ticket_priority: mapPriorityToItflow(params.priority ?? params.severity),
-      ticket_client_id: clientId,
+      // ITFlow's API reads the ticket's client from `client_id` (require_post_method.php);
+      // `ticket_client_id` is ignored, which left tickets unassigned (client 0) and made
+      // ITFlow drop the asset link (assets must belong to the ticket's client).
+      client_id: clientId,
       ...(assetId ? { ticket_asset_id: assetId } : {})
     });
     const externalTicketIdNum = extractItflowInsertId(res, 'ticket_id');
@@ -1177,6 +1180,12 @@ export async function createItflowTicket(params: {
   }
 }
 
+/** ITFlow scopes ticket writes by `client_id`; send the ticket's client when we know it. */
+function itflowTicketClientScope(ticket: any): { client_id?: number } {
+  const cid = Number(ticket?.external_client_id || 0);
+  return Number.isFinite(cid) && cid > 0 ? { client_id: cid } : {};
+}
+
 export async function updateItflowTicket(
   localTicketId: string,
   patch: { subject?: string; status?: string; priority?: string }
@@ -1197,6 +1206,7 @@ export async function updateItflowTicket(
   try {
     await itflowApiCall('POST', 'tickets/update.php', {
       ticket_id: Number(ticket.external_ticket_id),
+      ...itflowTicketClientScope(ticket),
       ticket_subject: patch.subject || ticket.title,
       ticket_priority: mapPriorityToItflow(patch.priority || ticket.priority),
       ticket_status: mapStatusToItflowCode(patch.status || ticket.status)
@@ -1255,6 +1265,7 @@ export async function addItflowTicketNote(params: {
   try {
     const replyRes = await itflowApiCall<any>('POST', 'ticket_replies/create.php', {
       ticket_id: Number(ticket.external_ticket_id),
+      ...itflowTicketClientScope(ticket),
       ticket_reply: params.body,
       ticket_reply_type: noteType,
       ...(cfg.options.syncTimeEntries ? { ticket_reply_time_worked: formatSecondsAsHhMmSs(workedSec) } : {}),

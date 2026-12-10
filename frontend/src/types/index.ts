@@ -21,7 +21,7 @@ export interface Device {
   ram_used_gb: number;
   disk_total_gb: number;
   disk_free_gb: number;
-  smart_status: 'Healthy' | 'Warning' | 'Failing';
+  smart_status: 'Healthy' | 'Warning' | 'Failing' | 'Unknown';
   bitlocker_status: string;
   bitlocker_key?: string;
   has_bitlocker_key?: boolean;
@@ -1047,8 +1047,9 @@ export interface RemoteSessionDescriptor {
   monitor: number;
   displayDriver: string;
   sessionIsolation: string;
-  audioPipeline: string;
-  resolution: string;
+  /** Not set by the client: there is no audio support, and resolution comes from the stream frames. */
+  audioPipeline?: string;
+  resolution?: string;
   transport?: 'native_wss' | 'meshcentral' | 'amt_kvm' | 'amt_sol';
   nativeWssConnected?: boolean;
   mediaWsPath?: string | null;

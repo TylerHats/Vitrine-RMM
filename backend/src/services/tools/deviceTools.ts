@@ -716,7 +716,7 @@ export async function updateDeviceFilePermissions(device: any, body: any) {
   if (body.owner && /^[a-zA-Z0-9_.-]+(:[a-zA-Z0-9_.-]+)?$/.test(String(body.owner).trim())) {
     cmds.push(`chown ${String(body.owner).trim()} -- ${quoteBashLiteral(filePath)}`);
   }
-  if (cmds.length === 0) return { success: false, error: 'Provide valid modeOctal (e.g. 644) or owner' };
+  if (cmds.length === 0) return { success: false, error: 'Enter permissions as a 3-digit number like 644, or an owner name.' };
   const res = await executeOnDevice(device.id, cmds.join(' && '), { shell: 'bash', timeoutMs: 12_000 });
   return { success: res.live && res.exitCode === 0, output: res.output };
 }

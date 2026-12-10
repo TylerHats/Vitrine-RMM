@@ -545,7 +545,7 @@ export function processAgentCheckin(
           dev.id,
           cleanName,
           String(sw.version || 'unknown').slice(0, 80),
-          String(sw.publisher || 'Installed Package').slice(0, 120),
+          String(sw.publisher || '').slice(0, 120),
           String(sw.packageManager || '').slice(0, 24),
           safeUninst
         );

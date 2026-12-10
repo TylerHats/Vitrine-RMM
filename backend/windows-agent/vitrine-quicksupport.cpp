@@ -308,8 +308,8 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
 
   if (!isQsCancelled(st) && st->hWnd && IsWindow(st->hWnd)) {
     std::string readyText = !sessionCode.empty()
-        ? ("Connected cleanly. Share session code " + sessionCode + " with your technician.")
-        : "Connected cleanly. Your support session is ready for your technician.";
+        ? ("You're connected. Read this code to your technician: " + sessionCode)
+        : "You're connected. Your technician can now start the support session.";
     auto* okMsg = new std::string(readyText);
     if (!PostMessageW(st->hWnd, WM_QS_READY, 1, reinterpret_cast<LPARAM>(okMsg))) {
       delete okMsg;

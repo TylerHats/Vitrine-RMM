@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { classifyFileTransferError } from '../../utils/fileTransferErrors.js';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -1099,6 +1100,9 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
     const query = (request.query || {}) as { path?: string };
+    if (typeof query.path === 'string' && query.path.includes('\0')) {
+      return reply.status(400).send({ error: 'The path contains an invalid character.' });
+    }
     const defaultRoot = access.device.os_type === 'windows' ? 'C:\\' : '/';
     const listing = await meshBridge.getDirectoryListing(id, query.path || defaultRoot);
     setBackgroundToolHeaders(
@@ -1124,6 +1128,9 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!body.action || !body.name) {
       return reply.status(400).send({ error: 'action and name are required' });
     }
+    if (String(body.name).includes('\0') || String(body.path || '').includes('\0')) {
+      return reply.status(400).send({ error: 'The path contains an invalid character.' });
+    }
     const defaultRoot = access.device.os_type === 'windows' ? 'C:\\' : '/';
     try {
       const files = await meshBridge.manageFile(
@@ -1146,7 +1153,14 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
     const query = (request.query || {}) as { path?: string };
     if (!query.path) return reply.status(400).send({ error: 'File path is required' });
-    const dl = await meshBridge.downloadFile(id, query.path, getActorUsername(request));
+    if (query.path.includes('\0')) return reply.status(400).send({ error: 'The path contains an invalid character.' });
+    let dl: Awaited<ReturnType<typeof meshBridge.downloadFile>>;
+    try {
+      dl = await meshBridge.downloadFile(id, query.path, getActorUsername(request));
+    } catch (err: any) {
+      const info = classifyFileTransferError(err);
+      return reply.status(info.status).send({ error: info.error, detail: info.detail });
+    }
     reply.header('Content-Type', 'application/octet-stream');
     reply.header('Content-Disposition', buildSafeContentDisposition(dl.filename));
     return reply.send(Buffer.from(dl.contentBase64, 'base64'));
@@ -1158,8 +1172,31 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
     const body = (request.body || {}) as { quarantine?: boolean };
     const quarantined = Boolean(body.quarantine);
-    meshBridge.toggleQuarantine(id, quarantined, getActorUsername(request));
-    return { success: true, quarantined };
+    const res = await meshBridge.toggleQuarantine(id, quarantined, getActorUsername(request));
+    if (res.enforced) {
+      return { success: true, quarantined, detail: res.detail };
+    }
+    const current = db.prepare('SELECT quarantined FROM devices WHERE id = ?').get(id) as { quarantined?: number } | undefined;
+    const currentlyQuarantined = Boolean(current?.quarantined);
+    if (res.queued) {
+      return reply.status(202).send({
+        success: false,
+        queued: true,
+        quarantined: currentlyQuarantined,
+        error: quarantined
+          ? 'This device is offline. The isolation command is queued and will run when the device reconnects. Check the device status afterwards.'
+          : 'This device is offline. The command to end isolation is queued and will run when the device reconnects.',
+        detail: res.detail
+      });
+    }
+    return reply.status(502).send({
+      success: false,
+      quarantined: currentlyQuarantined,
+      error: quarantined
+        ? 'Network isolation could not be applied on this device, so it is NOT isolated. See details below.'
+        : 'Network isolation could not be removed on this device. See details below.',
+      detail: res.detail
+    });
   });
 
   // LAPS Vault (MFA-Gated & Dual-Control Gated on Reveal)

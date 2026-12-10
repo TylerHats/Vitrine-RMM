@@ -46,6 +46,36 @@ export function parseConsentSkipRoles(raw?: string | string[] | null): string[] 
   return clean;
 }
 
+/**
+ * Human-readable title for a condition rule, used in alert, email and ticket
+ * titles. Rule labels are templates ("System Storage Free Space < X%"), and
+ * the literal "X" used to leak into tickets that clients can see. This fills
+ * in the configured threshold and avoids Windows-only names (BitLocker) on
+ * Linux and macOS devices.
+ */
+export function conditionDisplayLabel(rule: Pick<ConditionAlertRule, 'conditionId' | 'label' | 'thresholdValue' | 'thresholdUnit'>, osType?: string | null): string {
+  const label = String(rule.label || '');
+  const t = rule.thresholdValue;
+  const has = t !== undefined && t !== null && Number.isFinite(Number(t));
+  const num = has ? String(Number(t)) : '';
+  const unit = String(rule.thresholdUnit || '').trim();
+  if (rule.conditionId === 'bitlocker_unencrypted' && /BitLocker \/ Disk Encryption Suspended or Decrypted/i.test(label)) {
+    return osType && osType !== 'windows' ? 'Disk Not Encrypted' : 'BitLocker Disk Encryption Off or Suspended';
+  }
+  if (!/\bX\b/.test(label)) return label;
+  if (!has) return label.replace(/\s*(?:<|>|>=|<=)\s*X\b\s*(%|Duration|Days)?/g, '').replace(/\(CVSS\s*\)/, '').trim();
+  return label
+    .replace(/<\s*X%/g, `Below ${num}%`)
+    .replace(/>\s*X%/g, `Above ${num}%`)
+    .replace(/>\s*X Duration/g, `Over ${num} ${unit || 'units'}`)
+    .replace(/>\s*X Days/g, `Over ${num} Days`)
+    .replace(/>=\s*X\b/g, `${num} or Higher`)
+    .replace(/<=\s*X\b/g, `${num} or Lower`)
+    .replace(/>\s*X\b/g, `Over ${num}${unit === 'percent' ? '%' : unit ? ` ${unit}` : ''}`)
+    .replace(/<\s*X\b/g, `Under ${num}${unit === 'percent' ? '%' : unit ? ` ${unit}` : ''}`)
+    .replace(/\bX\b/g, num);
+}
+
 export interface ConditionAlertRule {
   conditionId: string;
   label: string;
@@ -1948,6 +1978,17 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
   let suppressedByMaintenance = 0;
   let autoResolvedTickets = 0;
 
+  const deviceOsTypeCache = new Map<string, string | null>();
+  const deviceOsTypeOf = (deviceId: string): string | null => {
+    if (deviceOsTypeCache.has(deviceId)) return deviceOsTypeCache.get(deviceId) ?? null;
+    let os: string | null = null;
+    try {
+      os = ((db.prepare('SELECT os_type FROM devices WHERE id = ?').get(deviceId) as { os_type?: string } | undefined)?.os_type) ?? null;
+    } catch {}
+    deviceOsTypeCache.set(deviceId, os);
+    return os;
+  };
+
   const autoResolveConditionState = async (
     entityId: string,
     entityName: string,
@@ -1956,6 +1997,8 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
     isAppliance = false,
     tenantId?: string | null
   ) => {
+    const legacyTicketPrefix = `[${rule.label}] ${entityName}:`;
+    rule = { ...rule, label: conditionDisplayLabel(rule, isAppliance ? null : deviceOsTypeOf(entityId)) };
     const incKey = `${isAppliance ? 'a' : 'd'}:${entityId}:${rule.conditionId}`;
     const hasOpenInc = openIncidentKeys.has(incKey);
     const mayHaveOpenTicket =
@@ -2010,17 +2053,19 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
     }
 
     const escapedPrefix = escapeSqlLikePrefix(`[${rule.label}] ${entityName}:`);
+    // Tickets opened before titles were made readable used the raw template label.
+    const escapedLegacyPrefix = escapeSqlLikePrefix(legacyTicketPrefix);
     const openTicketsToResolve = (isAppliance
       ? db
           .prepare(
-            "SELECT id, external_provider, external_ticket_id FROM psa_tickets WHERE status != 'Resolved' AND status != 'Closed' AND client_name = ? AND title LIKE ? ESCAPE '\\'"
+            "SELECT id, external_provider, external_ticket_id FROM psa_tickets WHERE status != 'Resolved' AND status != 'Closed' AND client_name = ? AND (title LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')"
           )
-          .all(clientName || 'Global MSP', `${escapedPrefix}%`)
+          .all(clientName || 'Global MSP', `${escapedPrefix}%`, `${escapedLegacyPrefix}%`)
       : db
           .prepare(
-            "SELECT id, external_provider, external_ticket_id FROM psa_tickets WHERE status != 'Resolved' AND status != 'Closed' AND device_id = ? AND title LIKE ? ESCAPE '\\'"
+            "SELECT id, external_provider, external_ticket_id FROM psa_tickets WHERE status != 'Resolved' AND status != 'Closed' AND device_id = ? AND (title LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')"
           )
-          .all(entityId, `${escapedPrefix}%`)) as Array<{
+          .all(entityId, `${escapedPrefix}%`, `${escapedLegacyPrefix}%`)) as Array<{
       id: string;
       external_provider?: string | null;
       external_ticket_id?: string | null;
@@ -2029,14 +2074,14 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
     const res = isAppliance
       ? db
           .prepare(
-            "UPDATE psa_tickets SET status = 'Resolved', updated_at = CURRENT_TIMESTAMP WHERE status != 'Resolved' AND status != 'Closed' AND client_name = ? AND title LIKE ? ESCAPE '\\'"
+            "UPDATE psa_tickets SET status = 'Resolved', updated_at = CURRENT_TIMESTAMP WHERE status != 'Resolved' AND status != 'Closed' AND client_name = ? AND (title LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')"
           )
-          .run(clientName || 'Global MSP', `${escapedPrefix}%`)
+          .run(clientName || 'Global MSP', `${escapedPrefix}%`, `${escapedLegacyPrefix}%`)
       : db
           .prepare(
-            "UPDATE psa_tickets SET status = 'Resolved', updated_at = CURRENT_TIMESTAMP WHERE status != 'Resolved' AND status != 'Closed' AND device_id = ? AND title LIKE ? ESCAPE '\\'"
+            "UPDATE psa_tickets SET status = 'Resolved', updated_at = CURRENT_TIMESTAMP WHERE status != 'Resolved' AND status != 'Closed' AND device_id = ? AND (title LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')"
           )
-          .run(entityId, `${escapedPrefix}%`);
+          .run(entityId, `${escapedPrefix}%`, `${escapedLegacyPrefix}%`);
     if (res.changes > 0) {
       autoResolvedTickets += res.changes;
       for (const tkt of openTicketsToResolve) {
@@ -2064,6 +2109,8 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
     isAppliance = false
   ) => {
     if (!rule.enabled) return;
+    const legacyTicketPrefix = `[${rule.label}] ${entityName}:`;
+    rule = { ...rule, label: conditionDisplayLabel(rule, isAppliance ? null : deviceOsTypeOf(entityId)) };
 
     const resolvedTenantId =
       tenantId !== undefined
@@ -2267,17 +2314,18 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
     if (rule.createPsaTicket) {
       const ticketPrefix = `[${rule.label}] ${entityName}:`;
       const escapedPrefix = escapeSqlLikePrefix(ticketPrefix);
+      const escapedLegacyPrefix = escapeSqlLikePrefix(legacyTicketPrefix);
       const existingOpenTicket = isAppliance
         ? (db
             .prepare(
-              "SELECT id FROM psa_tickets WHERE status NOT IN ('Resolved', 'Closed') AND client_name = ? AND title LIKE ? ESCAPE '\\' LIMIT 1"
+              "SELECT id FROM psa_tickets WHERE status NOT IN ('Resolved', 'Closed') AND client_name = ? AND (title LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\') LIMIT 1"
             )
-            .get(clientName || 'Global MSP', `${escapedPrefix}%`) as { id?: string } | undefined)
+            .get(clientName || 'Global MSP', `${escapedPrefix}%`, `${escapedLegacyPrefix}%`) as { id?: string } | undefined)
         : (db
             .prepare(
-              "SELECT id FROM psa_tickets WHERE status NOT IN ('Resolved', 'Closed') AND device_id = ? AND title LIKE ? ESCAPE '\\' LIMIT 1"
+              "SELECT id FROM psa_tickets WHERE status NOT IN ('Resolved', 'Closed') AND device_id = ? AND (title LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\') LIMIT 1"
             )
-            .get(entityId, `${escapedPrefix}%`) as { id?: string } | undefined);
+            .get(entityId, `${escapedPrefix}%`, `${escapedLegacyPrefix}%`) as { id?: string } | undefined);
 
       if (!existingOpenTicket) {
         channels.push('Direct PSA Ticket');

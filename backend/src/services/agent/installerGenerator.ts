@@ -80,6 +80,17 @@ export function quoteBashLiteral(value: string | null | undefined): string {
   return `'${clean.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * QuickSupport sessions have no deployment token: the one-time session code is the
+ * credential accepted by /api/agent/enroll and /api/agent/binary. Bash/macOS scripts
+ * authenticate with ENROLLMENT_TOKEN, so fall back to the session code there.
+ */
+function resolveScriptEnrollmentToken(vars: { enrollmentToken?: string; isQuickSupport?: boolean; sessionCode?: string }): string {
+  const token = String(vars.enrollmentToken || '').trim();
+  if (token) return token;
+  return vars.isQuickSupport ? String(vars.sessionCode || '').trim() : '';
+}
+
 function sanitizeIdentifier(raw: string | undefined, fallback: string, maxLen = 48): string {
   const cleaned = String(raw || '')
     .replace(/[^a-zA-Z0-9._-]/g, '')
@@ -770,6 +781,7 @@ export class InstallerGeneratorService {
         traySupportEmail: ctx.resolvedTraySupportEmail,
         trayMenuItems: ctx.resolvedMenuItems,
         isQuickSupport: ctx.isQuickSupport,
+        sessionCode: ctx.sessionCode,
         lapsAutoCreate: ctx.lapsAutoCreate,
         lapsAccountName: ctx.lapsAccountName,
         allowSelfSignedTls: ctx.allowSelfSignedTls,
@@ -968,6 +980,7 @@ export class InstallerGeneratorService {
         traySupportEmail: ctx.resolvedTraySupportEmail,
         trayMenuItems: ctx.resolvedMenuItems,
         isQuickSupport: ctx.isQuickSupport,
+        sessionCode: ctx.sessionCode,
         lapsAutoCreate: ctx.lapsAutoCreate,
         lapsAccountName: ctx.lapsAccountName,
         allowSelfSignedTls: ctx.allowSelfSignedTls,
@@ -1415,7 +1428,7 @@ export class InstallerGeneratorService {
       'fi',
       '',
       '# Enroll with Vitrine Control Plane (skip if valid agent-identity.json already exists on upgrade)',
-      'HOSTNAME_VAL="$(hostname)"',
+      'HOSTNAME_VAL="$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || uname -n)"',
       'IP_ADDR="$(hostname -I 2>/dev/null | awk \'{print $1}\' || echo 127.0.0.1)"',
       'MAC_ADDR="$(ip link show 2>/dev/null | awk \'/link\\/ether/ {print $2; exit}\' || echo "")"',
       'ENROLLED_OK="0"',
@@ -1676,7 +1689,7 @@ export class InstallerGeneratorService {
       `MESH_SERVER_URL=${quoteBashLiteral(vars.meshServerUrl)}`,
       `VITRINE_SERVER_URL=${quoteBashLiteral(vars.vitrineServerUrl)}`,
       `MESH_GROUP_ID=${quoteBashLiteral(vars.meshGroupId.replace(/^mesh\/\//, ''))}`,
-      `ENROLLMENT_TOKEN=${quoteBashLiteral(vars.enrollmentToken)}`,
+      `ENROLLMENT_TOKEN=${quoteBashLiteral(resolveScriptEnrollmentToken(vars))}`,
       `TENANT_ID=${quoteBashLiteral(vars.tenantId)}`,
       `TRAY_THEME=${quoteBashLiteral(vars.trayThemeMode)}`,
       `TRAY_ICON_URL=${quoteBashLiteral(vars.trayIconUrl || '')}`,
@@ -1783,8 +1796,8 @@ export class InstallerGeneratorService {
                   '    if [ -s "$INSTALL_DIR/meshagent.msh" ]; then cp "$INSTALL_DIR/meshagent.msh" "$INSTALL_DIR/meshcore/meshagent.msh" && chmod 600 "$INSTALL_DIR/meshcore/meshagent.msh" && (systemctl restart meshagent 2>/dev/null || true); fi'
                 ]),
             '  fi',
-            'else',
-            '  echo "[!] MeshCentral binary download skipped or unreachable; proceeding with Vitrine Companion Agent." >&2',
+            'elif [ -n "$MESH_SERVER_URL" ]; then',
+            '  echo "[!] Could not download the optional MeshCentral agent; continuing with the standard agent only." >&2',
             'fi'
           ]),
       '',
@@ -1882,7 +1895,7 @@ export class InstallerGeneratorService {
             ''
           ]),
       '# Enroll with VitrineRMM Control Plane (including full hardware/role telemetry; skip on upgrade if enrolled)',
-      'HOSTNAME_VAL="$(hostname)"',
+      'HOSTNAME_VAL="$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || uname -n)"',
       'IP_ADDR="$(hostname -I 2>/dev/null | awk \'{print $1}\' || true)"',
       'MAC_ADDR="$(ip link show 2>/dev/null | awk \'/link\\/ether/ {print $2; exit}\' || true)"',
       'ENROLLED_OK="0"',
@@ -2043,7 +2056,40 @@ export class InstallerGeneratorService {
                 ])
           ]),
       '',
-      'printf "[OK] %s Linux deployment completed.\\n" "$BRAND_NAME"'
+      '# Post-install health check: only report success when the agent enrolled and is still running',
+      'agent_process_running() {',
+      '  for p in /proc/[0-9]*; do',
+      '    [ "${p#/proc/}" = "$$" ] && continue',
+      '    c="$(tr "\\000" " " < "$p/cmdline" 2>/dev/null)" || continue',
+      '    case "$c" in',
+      '      *"$INSTALL_DIR/vitrine-agent"*|*"$INSTALL_DIR/vitrine-companion.py"*) return 0 ;;',
+      '    esac',
+      '  done',
+      '  return 1',
+      '}',
+      'AGENT_KIND="native agent"; [ "$USE_NATIVE_BIN" = "1" ] || AGENT_KIND="Python agent"',
+      'HEALTH_OK="0"',
+      'for _vt_try in 1 2 3 4 5 6 7 8; do',
+      '  sleep 1',
+      '  if agent_process_running; then HEALTH_OK="1"; else HEALTH_OK="0"; fi',
+      'done',
+      'if [ "$ENROLLED_OK" != "1" ]; then',
+      '  printf "[X] %s could not register this device with the server (%s). Check that the install link is still valid (not expired or already used) and that %s is reachable, then run the installer again.\\n" "$BRAND_NAME" "$VITRINE_SERVER_URL" "$VITRINE_SERVER_URL" >&2',
+      '  exit 1',
+      'fi',
+      'if [ "$HEALTH_OK" != "1" ]; then',
+      '  printf "[X] %s was installed, but the %s stopped right after starting.\\n" "$BRAND_NAME" "$AGENT_KIND" >&2',
+      '  if [ "$USE_NATIVE_BIN" != "1" ]; then',
+      '    if ! command -v python3 >/dev/null 2>&1; then',
+      '      echo "    Python 3 is not installed, and the native agent cannot run on this system." >&2',
+      '    else',
+      '      echo "    Details from a test start:" >&2',
+      '      (cd "$INSTALL_DIR" && timeout 5 python3 "$INSTALL_DIR/vitrine-companion.py" 2>&1 | tail -n 5 | sed "s/^/    /" >&2) || true',
+      '    fi',
+      '  fi',
+      '  exit 1',
+      'fi',
+      'printf "[OK] %s Linux deployment completed. The %s is running and registered.\\n" "$BRAND_NAME" "$AGENT_KIND"'
     ];
 
     return lines.join('\n');
@@ -2067,6 +2113,7 @@ export class InstallerGeneratorService {
     traySupportEmail?: string;
     trayMenuItems?: TrayMenuItem[];
     isQuickSupport: boolean;
+    sessionCode?: string;
     lapsAutoCreate?: number;
     lapsAccountName?: string;
     allowSelfSignedTls?: boolean;
@@ -2128,7 +2175,7 @@ export class InstallerGeneratorService {
       `MESH_SERVER_URL=${quoteBashLiteral(vars.meshServerUrl)}`,
       `VITRINE_SERVER_URL=${quoteBashLiteral(vars.vitrineServerUrl)}`,
       `MESH_GROUP_ID=${quoteBashLiteral(vars.meshGroupId.replace(/^mesh\/\//, ''))}`,
-      `ENROLLMENT_TOKEN=${quoteBashLiteral(vars.enrollmentToken)}`,
+      `ENROLLMENT_TOKEN=${quoteBashLiteral(resolveScriptEnrollmentToken(vars))}`,
       `TENANT_ID=${quoteBashLiteral(vars.tenantId)}`,
       `TRAY_THEME=${quoteBashLiteral(vars.trayThemeMode)}`,
       `TRAY_ICON_URL=${quoteBashLiteral(vars.trayIconUrl || '')}`,
@@ -2205,8 +2252,8 @@ export class InstallerGeneratorService {
                   '    if [ -s "$INSTALL_DIR/meshagent.msh" ]; then cp "$INSTALL_DIR/meshagent.msh" "$INSTALL_DIR/meshcore/meshagent.msh" && chmod 600 "$INSTALL_DIR/meshcore/meshagent.msh"; fi'
                 ]),
             '  fi',
-            'else',
-            '  echo "[!] MeshCentral binary download skipped or unreachable; proceeding with Vitrine Companion Agent." >&2',
+            'elif [ -n "$MESH_SERVER_URL" ]; then',
+            '  echo "[!] Could not download the optional MeshCentral agent; continuing with the standard agent only." >&2',
             'fi'
           ]),
       '',
@@ -2382,7 +2429,8 @@ export class InstallerGeneratorService {
       '        fv_active = fv.returncode == 0 or "true" in (fv.stdout or "").lower()',
       '    except Exception:',
       '        pass',
-      '    edr_status = "Healthy" if os.path.exists("/Library/Apple/System/Library/CoreServices/XProtect.bundle") else "Unmonitored"',
+      '    # XProtect ships with every Mac; it is not a managed EDR/AV, so do not report it as one.',
+      '    edr_status = "Built-in only" if os.path.exists("/Library/Apple/System/Library/CoreServices/XProtect.bundle") else "Unmonitored"',
       '    reboot_req = bool(os.path.exists("/Library/Updates/ProductMetadata.plist") or os.path.exists("/var/db/.AppleUpgrade"))',
       '    uptime_sec = 0',
       '    try:',

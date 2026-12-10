@@ -630,9 +630,11 @@ inline std::string collectTelemetryPayload(
     ramPct = std::max(1, std::min(100, static_cast<int>((static_cast<double>(usedB) / static_cast<double>(hostInfo.memBytes)) * 100.0 + 0.5)));
   }
   encrypted = toLowerAscii(runSimpleCmd("fdesetup isactive 2>/dev/null")).find("true") != std::string::npos;
+  // XProtect ships with every Mac and is not a managed EDR/AV product: report it as
+  // built-in protection only, so it does not count as "EDR active" in posture/QBR figures.
   if (pathExists("/Library/Apple/System/Library/CoreServices/XProtect.bundle")) {
     edrName = "Apple XProtect";
-    edrStatus = "Healthy";
+    edrStatus = "Built-in only";
   }
   rebootReq = pathExists("/Library/Updates/ProductMetadata.plist") || pathExists("/var/db/.AppleUpgrade");
   if (!headlessMode) {
@@ -674,12 +676,18 @@ inline std::string collectTelemetryPayload(
     if (!upStr.empty()) uptimeSec = static_cast<int64_t>(std::strtod(upStr.c_str(), nullptr));
   }
 
-  if (pathExists("/sys/module/apparmor")) edrName = "AppArmor";
-  else if (pathExists("/sys/fs/selinux")) edrName = "SELinux";
-  for (const char* svc : {"falcon-sensor", "mdatp", "sentinelagent", "wazuh-agent", "clamav-daemon"}) {
-    std::string rc = trimStr(runSimpleCmd(std::string("systemctl is-active ") + svc + " 2>/dev/null"));
+  // Only real security agents count. AppArmor/SELinux are mandatory access control
+  // frameworks present on most distros, not EDR/AV, so they are not reported here.
+  static const std::pair<const char*, const char*> kEdrServices[] = {
+      {"falcon-sensor", "CrowdStrike Falcon"},
+      {"mdatp", "Microsoft Defender for Endpoint"},
+      {"sentinelagent", "SentinelOne"},
+      {"wazuh-agent", "Wazuh"},
+      {"clamav-daemon", "ClamAV"}};
+  for (const auto& svc : kEdrServices) {
+    std::string rc = trimStr(runSimpleCmd(std::string("systemctl is-active ") + svc.first + " 2>/dev/null"));
     if (rc == "active") {
-      edrName = svc;
+      edrName = svc.second;
       break;
     }
   }

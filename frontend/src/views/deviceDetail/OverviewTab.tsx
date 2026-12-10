@@ -326,10 +326,11 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
               <HardDrive size={18} />
             </div>
           </div>
-          <div className="metric-value">{formatFixed(safeDiskFree, 0)} GB</div>
+          <div className="metric-value">{safeDiskTotal > 0 ? `${formatFixed(safeDiskFree, 0)} GB` : 'Not reported'}</div>
           <div className="metric-subtext">
-            Free of {formatFixed(safeDiskTotal, 0)} GB ({device.smart_status} SMART •{' '}
-            {device.bitlocker_status || 'Unknown'})
+            {safeDiskTotal > 0 ? `Free of ${formatFixed(safeDiskTotal, 0)} GB` : 'Waiting for the agent to report disk size'} (
+            {device.smart_status && device.smart_status !== 'Unknown' ? `SMART ${device.smart_status}` : 'SMART not checked'} •{' '}
+            {device.bitlocker_status && device.bitlocker_status !== 'Unknown' ? device.bitlocker_status : 'Encryption unknown'})
           </div>
         </div>
 
@@ -340,18 +341,28 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
               <Power size={18} />
             </div>
           </div>
-          <div className="metric-value" style={{ fontSize: '1.4rem', color: 'var(--accent-success)' }}>
-            {isIntelAmtEligible(device) && device.intel_amt_enabled
-              ? device.intel_amt_reachable
-                ? 'vPro Online (OOB)'
-                : 'Intel vPro Ready'
-              : 'WoL Subnet Active'}
-          </div>
-          <div className="metric-subtext">
-            {isIntelAmtEligible(device) && device.intel_amt_enabled
-              ? 'Hardware-level remote power cycling & KVM'
-              : 'Wake-on-LAN & relay wake support'}
-          </div>
+          {(() => {
+            const amt = isIntelAmtEligible(device) && device.intel_amt_enabled;
+            const hasMac = Boolean(device.mac_address && device.mac_address.trim() && !/^0{1,2}([:-]0{1,2}){5}$/.test(device.mac_address.trim()));
+            // Wake-on-LAN is never tested, so don't show it as a green "active" state.
+            return (
+              <>
+                <div
+                  className="metric-value"
+                  style={{ fontSize: '1.4rem', color: amt && device.intel_amt_reachable ? 'var(--accent-success)' : 'var(--text-main)' }}
+                >
+                  {amt ? (device.intel_amt_reachable ? 'vPro Online (OOB)' : 'Intel vPro Ready') : hasMac ? 'Wake-on-LAN possible' : 'Wake-on-LAN unavailable'}
+                </div>
+                <div className="metric-subtext">
+                  {amt
+                    ? 'Hardware-level remote power cycling & KVM'
+                    : hasMac
+                      ? 'Not tested. Needs Wake-on-LAN enabled in the BIOS/network card and another online device on the same network.'
+                      : 'No network card (MAC) address has been reported for this device.'}
+                </div>
+              </>
+            );
+          })()}
         </div>
       </div>
 

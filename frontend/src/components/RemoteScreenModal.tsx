@@ -285,8 +285,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   : activeMode === 'view_only'
                     ? 'Scoped Vendor View-Only Session'
                     : 'Scoped Vendor Interactive Session',
-              audioPipeline: 'Low-Latency Audio',
-              resolution: 'Native',
               transport: resTransport,
               nativeWssConnected: Boolean(res.nativeWssConnected),
               mediaWsPath: mediaPath,
@@ -350,8 +348,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               monitor: 1,
               displayDriver: 'Guest Remote Session',
               sessionIsolation: 'Scoped Vendor Session',
-              audioPipeline: 'Low-Latency Audio',
-              resolution: 'Native',
               consentRequired: Boolean(res?.consentRequired),
               meshRelayError:
                 res?.consentRequired
@@ -374,8 +370,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             monitor: 1,
             displayDriver: 'Guest Remote Session',
             sessionIsolation: 'Scoped Vendor Session',
-            audioPipeline: 'Low-Latency Audio',
-            resolution: '1920x1080',
             meshRelayError: err instanceof Error ? err.message : 'Unable to start guest remote session.',
             userInterference:
               activeMode === 'ghost' ? 'None (Ghost Session)' : activeMode === 'view_only' ? 'View Only' : 'Shared Console'
@@ -426,8 +420,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           monitor: 1,
           displayDriver: 'Remote Desktop',
           sessionIsolation: 'Shared Console Session',
-          audioPipeline: 'Low-Latency Audio',
-          resolution: '1920x1080',
           meshRelayError: err instanceof Error ? err.message : 'Failed to negotiate remote session.',
           userInterference: reqMode === 'ghost' ? 'None (Ghost Session)' : 'Interactive'
         });
