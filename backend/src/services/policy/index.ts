@@ -68,7 +68,7 @@ export function conditionDisplayLabel(rule: Pick<ConditionAlertRule, 'conditionI
   return label
     .replace(/<\s*X%/g, `Below ${num}%`)
     .replace(/>\s*X%/g, `Above ${num}%`)
-    .replace(/>\s*X Duration/g, `Over ${num} ${unit || 'units'}`)
+    .replace(/>\s*X Duration/g, `Over ${num} ${Number(t) === 1 ? (unit || 'units').replace(/s$/, '') : unit || 'units'}`)
     .replace(/>\s*X Days/g, `Over ${num} Days`)
     .replace(/>=\s*X\b/g, `${num} or Higher`)
     .replace(/<=\s*X\b/g, `${num} or Lower`)
@@ -330,6 +330,50 @@ export function getDefaultConditionAlertRules(tier?: string, targetId?: string |
       autoResolveTicket: true
     }
   ];
+}
+
+/**
+ * Devices whose role says "server" (or domain controller / hypervisor) get the server offline
+ * defaults (alert after 1 hour, critical) even when no Role-tier policy exists. Before this, a
+ * server with only the Global baseline used the workstation default (7 days), so an offline
+ * server never produced an alert email in a normal timeframe. Only applies while the Global
+ * policy has not customised the offline rule itself; any client/site/role override still wins.
+ */
+export function isServerLikeDeviceRole(role?: string | null): boolean {
+  const r = String(role || '').toLowerCase();
+  return r.includes('server') || r.includes('controller') || r.includes('hypervisor');
+}
+
+export function applyServerRoleOfflineDefault(
+  effective: { alertRules: ConditionAlertRule[] },
+  globalAlertRulesJson: string | null | undefined,
+  deviceRole?: string | null
+): void {
+  if (!isServerLikeDeviceRole(deviceRole)) return;
+  try {
+    const parsed = globalAlertRulesJson ? JSON.parse(globalAlertRulesJson) : null;
+    if (Array.isArray(parsed) && parsed.some((r: any) => r && r.conditionId === 'endpoint_offline')) return;
+  } catch {}
+  const serverDefault = getDefaultConditionAlertRules('role', 'server').find((r) => r.conditionId === 'endpoint_offline');
+  if (!serverDefault) return;
+  effective.alertRules = effective.alertRules.map((r) =>
+    r.conditionId === 'endpoint_offline'
+      ? {
+          ...r,
+          thresholdValue: serverDefault.thresholdValue,
+          thresholdUnit: serverDefault.thresholdUnit,
+          severity: serverDefault.severity,
+          createPsaTicket: serverDefault.createPsaTicket
+        }
+      : r
+  );
+}
+
+/** How often an incident that stays open sends its notification again. VITRINE_ALERT_REMINDER_HOURS (min 1, default 24). */
+export function resolveAlertReminderMs(): number {
+  const v = Number(process.env.VITRINE_ALERT_REMINDER_HOURS || '');
+  const hours = Number.isFinite(v) && v >= 1 ? v : 24;
+  return hours * 3600 * 1000;
 }
 
 export function parsePolicyAlertRules(
@@ -807,6 +851,7 @@ export function resolveEffectiveDevicePolicy(deviceId: string): EffectiveDeviceP
   }
 
   const { effective, globalRow } = buildBaseEffectivePolicy('Effective Policy for ' + device.hostname, deviceId);
+  applyServerRoleOfflineDefault(effective, globalRow?.alert_rules_json, device.device_role);
 
   // 1b. QuickSupport Session Baseline Override (when running as temporary QuickSupport session)
   if (String(device.device_role || '').toLowerCase() === 'quicksupport') {
@@ -1922,6 +1967,7 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
       globalRow: globalPol,
       settingsRow: settingsPreload
     });
+    applyServerRoleOfflineDefault(effective, globalRow?.alert_rules_json, d.device_role);
     if (String(d.device_role || '').toLowerCase() === 'quicksupport' && qsPol) {
       applyOverrides(effective, qsPol, globalRow);
       effective.inheritanceChain.push({ tier: 'quicksupport', name: qsPol.name });
@@ -2151,7 +2197,12 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
     }
 
     const prevNotifiedMs = prevNotifiedIso ? parseSqlTimestampMs(prevNotifiedIso) : NaN;
-    const isDeduplicated = Boolean(!Number.isNaN(prevNotifiedMs) && Date.now() - prevNotifiedMs < graceMs);
+    // An incident that is still open re-notifies only once per reminder window (default 24 h),
+    // instead of every flap-grace period. Before, every open alert re-sent its email every
+    // 15 minutes, which buried real alerts. Re-opened (recently resolved) incidents still use
+    // the flap grace window.
+    const dedupWindowMs = existingInc ? Math.max(graceMs, resolveAlertReminderMs()) : graceMs;
+    const isDeduplicated = Boolean(!Number.isNaN(prevNotifiedMs) && Date.now() - prevNotifiedMs < dedupWindowMs);
 
     if (existingInc) {
       if (existingInc.status === 'snoozed' && existingInc.snoozed_until && parseSqlTimestampMs(existingInc.snoozed_until) > Date.now()) {
@@ -2404,7 +2455,7 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
             d.hostname,
             clientLabel,
             offlineRule,
-            `Endpoint has been offline for ${offlineHours.toFixed(1)}h (threshold: > ${offlineRule.thresholdValue} ${offlineRule.thresholdUnit})`,
+            `This device has not checked in for ${offlineHours.toFixed(1)} hours. The alert is set to go off after ${offlineRule.thresholdValue} ${Number(offlineRule.thresholdValue) === 1 ? String(offlineRule.thresholdUnit).replace(/s$/, '') : offlineRule.thresholdUnit}.`,
             graceMin,
             d.tenant_id
           );
