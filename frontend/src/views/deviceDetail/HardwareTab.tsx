@@ -1,4 +1,5 @@
 import React from 'react';
+import { formatOsVersion } from '../../utils/displayFormatters.js';
 import {
   Activity,
   Cpu,
@@ -308,7 +309,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                 </div>
                 <div>
                   <span style={{ color: 'var(--text-dim)', fontSize: '0.72rem' }}>OPERATING SYSTEM</span>
-                  <div>{hwOs?.osVersion || device.os_version}</div>
+                  <div>{hwOs?.osVersion || formatOsVersion(device.os_version)}</div>
                 </div>
                 <div>
                   <span style={{ color: 'var(--text-dim)', fontSize: '0.72rem' }}>OS BUILD / PLATFORM</span>

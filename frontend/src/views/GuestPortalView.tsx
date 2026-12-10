@@ -21,7 +21,7 @@ import {
 } from '../services/api.js';
 import { Device, ScriptItem } from '../types/index.js';
 import { RemoteScreenModal } from '../components/RemoteScreenModal.js';
-import { formatOsLabel } from '../utils/displayFormatters.js';
+import { formatOsVersion, formatOsLabel } from '../utils/displayFormatters.js';
 
 interface GuestPortalGrant {
   id: string;
@@ -515,7 +515,7 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
                       <div>
                         <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 600, color: 'var(--text-main)' }}>{device.hostname}</h3>
                         <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
-                          {formatOsLabel(device.os_type)} {device.os_version} • {device.ip_address}
+                          {formatOsLabel(device.os_type)} {formatOsVersion(device.os_version)} • {device.ip_address}
                         </div>
                       </div>
                       <span className={`status-pill ${isOnline ? 'status-online' : 'status-offline'}`} style={{ fontSize: '0.72rem' }}>
