@@ -1168,7 +1168,10 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
                 const raw = line.startsWith('APT|') ? line.slice(4).trim() : line;
                 const pkgName = raw.split('/')[0].trim();
                 const verPart = raw.split(/\s+/)[1] || 'latest';
-                const isSec = raw.toLowerCase().includes('security');
+                // Only the suite list ("noble-updates,noble-security") says whether the
+                // candidate comes from a security pocket; don't match package names.
+                const suites = (raw.split(/\s+/)[0].split('/')[1] || '').toLowerCase();
+                const isSec = suites.split(',').some((suite) => /(^|-)security$/.test(suite.trim()));
                 if (!pkgName || pkgName === 'Listing...') continue;
                 upsertDiscoveredPatch(
                   pkgName,
