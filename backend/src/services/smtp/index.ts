@@ -24,6 +24,12 @@ export interface EmailPayload {
   severity?: 'Info' | 'Warning' | 'Critical';
   targetDevice?: string;
   attachments?: Array<{ filename: string; content: Buffer; contentType?: string }>;
+  /** Small label in the header (defaults to the severity). */
+  badge?: string;
+  /** Replaces the second footer line (account emails explain why the person got the email). */
+  footerNote?: string;
+  /** Optional button, e.g. "Set your password". Only http(s) links are rendered. */
+  action?: { label: string; url: string };
 }
 
 export function escapeHtml(input?: string | null): string {
@@ -68,7 +74,14 @@ export function createGlassmorphicEmailHtml(brandName: string, payload: EmailPay
   const safeSubject = escapeHtml(payload.subject);
   const safeHeadline = escapeHtml(payload.headline || payload.subject);
   const safeBody = escapeHtml(payload.bodyContent).replace(/\n/g, '<br/>');
-  const safeSeverity = escapeHtml(payload.severity || 'System Alert');
+  const safeSeverity = escapeHtml(payload.badge || payload.severity || 'System Alert');
+  const actionUrl = payload.action && /^https?:\/\//i.test(payload.action.url) ? payload.action.url : '';
+  const safeAction = actionUrl
+    ? `<p style="margin: 24px 0;"><a href="${escapeHtml(actionUrl)}" style="display: inline-block; padding: 12px 22px; border-radius: 8px; background: ${accentColor}; color: #0b1120; font-weight: 700; text-decoration: none;">${escapeHtml(payload.action!.label)}</a></p><p style="font-size: 12px; color: #94a3b8;">If the button does not work, copy this link into your browser:<br/>${escapeHtml(actionUrl)}</p>`
+    : '';
+  const safeFooterNote = escapeHtml(
+    payload.footerNote ?? `To change who receives these emails, update the notification settings in ${brandName || 'Vitrine RMM'}.`
+  );
   const safeDevice = payload.targetDevice ? escapeHtml(payload.targetDevice) : '';
 
   return `<!DOCTYPE html>
@@ -98,11 +111,12 @@ export function createGlassmorphicEmailHtml(brandName: string, payload: EmailPay
     <div class="content">
       <div class="headline">${safeHeadline}</div>
       <p>${safeBody}</p>
+      ${safeAction}
       ${safeDevice ? `<div class="meta-box">Device: ${safeDevice}</div>` : ''}
     </div>
     <div class="footer">
       This message was sent automatically by ${safeBrand}.<br/>
-      To change who receives these emails, update the notification settings in ${safeBrand}.
+      ${safeFooterNote}
     </div>
   </div>
 </body>
@@ -277,9 +291,11 @@ async function dispatchMailOverTransport(
     const cleanTo = recipientCheck.cleaned;
     const cleanSubject = sanitizeHeaderValue(payload.subject);
     const html = createGlassmorphicEmailHtml(brandName, payload);
-    const plainText = `${cleanSubject}\n\n${payload.bodyContent}\n\n${
+    const actionText =
+      payload.action && /^https?:\/\//i.test(payload.action.url) ? `${payload.action.label}: ${payload.action.url}\n\n` : '';
+    const plainText = `${cleanSubject}\n\n${payload.bodyContent}\n\n${actionText}${
       payload.targetDevice ? `Device: ${payload.targetDevice}\n` : ''
-    }-- Sent by ${brandName}`;
+    }-- Sent by ${brandName}${payload.footerNote ? `\n${payload.footerNote}` : ''}`;
 
     const info = await transporter.sendMail({
       from: fromFormatted,
@@ -361,6 +377,9 @@ export async function sendAlertEmailUsingStoredSettings(payload: {
   toOverride?: string;
   explicitRecipients?: string[];
   attachments?: Array<{ filename: string; content: Buffer; contentType?: string }>;
+  badge?: string;
+  footerNote?: string;
+  action?: { label: string; url: string };
 }): Promise<{ dispatched: boolean; sentCount?: number; error?: string }> {
   try {
     const settings = db.prepare('SELECT * FROM settings WHERE id = 1').get() as any;
@@ -423,7 +442,10 @@ export async function sendAlertEmailUsingStoredSettings(payload: {
           bodyContent: payload.bodyContent,
           severity: payload.severity,
           targetDevice: payload.targetDevice,
-          attachments: payload.attachments
+          attachments: payload.attachments,
+          badge: payload.badge,
+          footerNote: payload.footerNote,
+          action: payload.action
         });
         if (res.success) sentCount++;
         else lastError = res.error;
