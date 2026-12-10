@@ -79,3 +79,14 @@ test('percent-encoded admin-only paths are still blocked for technicians', async
   const encodedSlash = await app.inject({ method: 'GET', url: '/a%70i/%75sers/a%2Fb', headers });
   assert.equal(encodedSlash.statusCode, 400);
 });
+
+test('vault AES-GCM decryption rejects truncated authentication tags', async () => {
+  const vault = await import('../src/services/vault/index.js');
+  const sealed = vault.encryptVaultSecret('laps-password-123');
+  assert.equal(vault.decryptVaultSecret(sealed), 'laps-password-123');
+  const parts = sealed.split(':');
+  parts[3] = parts[3].slice(0, 8); // 4-byte tag
+  assert.equal(vault.decryptVaultSecret(parts.join(':')), '');
+  const buf = vault.encryptBufferAesGcm(Buffer.from('backup-bytes'), 'pass-phrase-long-enough');
+  assert.equal(vault.decryptBufferAesGcm(buf, 'pass-phrase-long-enough').toString(), 'backup-bytes');
+});

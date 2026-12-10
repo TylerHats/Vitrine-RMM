@@ -712,7 +712,7 @@ export function decryptVaultSecret(stored?: string | null): string {
     const candidateKeys = cachedEnvLegacySaltKey ? [primaryKey, cachedEnvLegacySaltKey] : [primaryKey];
     for (const key of candidateKeys) {
       try {
-        const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'), { authTagLength: 16 });
         decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
         return Buffer.concat([decipher.update(Buffer.from(cipherHex, 'hex')), decipher.final()]).toString('utf8');
       } catch {
@@ -735,7 +735,7 @@ export function decryptVaultSecret(stored?: string | null): string {
     const candidateKeys = cachedEnvLegacySaltKey ? [primaryKey, cachedEnvLegacySaltKey] : [primaryKey];
     for (const key of candidateKeys) {
       try {
-        const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'), { authTagLength: 16 });
         decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
         return Buffer.concat([decipher.update(Buffer.from(cipherHex, 'hex')), decipher.final()]).toString('utf8');
       } catch {
@@ -764,7 +764,7 @@ export function decryptLegacySeedSecretForMigration(stored?: string | null): str
   ) {
     const [ivHex, tagHex, cipherHex] = colonParts;
     try {
-      const decipher = crypto.createDecipheriv('aes-256-gcm', LEGACY_SEED_KEY, Buffer.from(ivHex, 'hex'));
+      const decipher = crypto.createDecipheriv('aes-256-gcm', LEGACY_SEED_KEY, Buffer.from(ivHex, 'hex'), { authTagLength: 16 });
       decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
       return Buffer.concat([decipher.update(Buffer.from(cipherHex, 'hex')), decipher.final()]).toString('utf8');
     } catch {
@@ -822,7 +822,7 @@ export function decryptBufferAesGcm(encBuf: Buffer, passphrase: string): Buffer 
   const tag = encBuf.subarray(36, 52);
   const ciphertext = encBuf.subarray(52);
   const key = crypto.scryptSync(passphrase, salt, 32);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }
@@ -839,7 +839,7 @@ export async function decryptBufferAesGcmAsync(encBuf: Buffer, passphrase: strin
   const tag = encBuf.subarray(36, 52);
   const ciphertext = encBuf.subarray(52);
   const key = (await scryptAsync(passphrase, salt, 32)) as Buffer;
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }
@@ -938,7 +938,7 @@ function decryptVrmmenc2Frame(
   const isFinal = isFinalByte === 1;
   const nonce = deriveVrmmenc2ChunkNonce(baseNonce, chunkIndex);
   const aad = buildVrmmenc2ChunkAad(chunkIndex, isFinal);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce, { authTagLength: 16 });
   decipher.setAAD(aad);
   decipher.setAuthTag(authTag);
   const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
