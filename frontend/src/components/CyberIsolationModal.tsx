@@ -57,13 +57,13 @@ export const CyberIsolationModal: React.FC<CyberIsolationModalProps> = ({
         className="glass-modal glass-modal-sm"
         role="dialog"
         aria-modal="true"
-        aria-label="Endpoint Cyber Isolation"
+        aria-label="Isolate device from the network"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
           <div className="modal-title">
             <ShieldAlert size={20} style={{ color: isIsolated ? 'var(--accent-success)' : 'var(--accent-danger)' }} />
-            <span>Endpoint Cyber Isolation (Quarantine)</span>
+            <span>Isolate device from the network</span>
           </div>
           <button type="button" className="btn-glass btn-icon" onClick={onClose} id="close-quarantine-btn" aria-label="Close quarantine modal">
             <X size={18} />
@@ -84,13 +84,13 @@ export const CyberIsolationModal: React.FC<CyberIsolationModalProps> = ({
             <AlertTriangle size={24} style={{ color: isIsolated ? 'var(--accent-success)' : 'var(--accent-danger)', flexShrink: 0 }} />
             <div>
               <div style={{ fontWeight: 600, color: isIsolated ? 'var(--accent-success)' : 'var(--accent-danger)', marginBottom: '0.25rem' }}>
-                {isIsolated ? 'Target Endpoint is Currently Isolated' : 'Emergency Cyber Containment'}
+                {isIsolated ? 'This device is isolated from the network' : 'Isolate this device'}
               </div>
               <div style={{ fontSize: '0.78rem', color: 'var(--text-main)', lineHeight: 1.45 }}>
                 {isIsolated ? (
                   'All general inbound and outbound network connectivity is blocked. Only the encrypted RMM management connection remains active for remote investigation.'
                 ) : (
-                  'Engaging Cyber Isolation applies strict host firewall rules blocking all local and internet traffic immediately while preserving management access from this console.'
+                  'Isolating the device turns on firewall rules that block all local and internet traffic right away. This console keeps its management connection so you can release it later.'
                 )}
               </div>
             </div>
@@ -146,7 +146,7 @@ export const CyberIsolationModal: React.FC<CyberIsolationModalProps> = ({
               </>
             ) : (
               <>
-                <ShieldAlert size={16} /> Engage Cyber Isolation
+                <ShieldAlert size={16} /> Isolate device
               </>
             )}
           </button>

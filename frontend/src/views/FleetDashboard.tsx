@@ -102,7 +102,7 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
         const reasons: string[] = [];
         let weight = 0;
         if (d.quarantined === 1) {
-          reasons.push('Cyber Isolated');
+          reasons.push('Network isolated');
           weight += 100;
         }
         if (d.smart_status === 'Failing' || d.smart_status === 'Warning') {
@@ -252,7 +252,7 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
           onClick={() => onNavigateDevices({ status: 'isolated' })}
         >
           <div className="metric-header">
-            <span className="metric-title">CYBER ISOLATED</span>
+            <span className="metric-title">ISOLATED FROM NETWORK</span>
             <div className="metric-icon-wrap" style={{ background: 'rgba(239, 68, 68, 0.1)', color: 'var(--accent-danger)', borderColor: 'rgba(239, 68, 68, 0.25)' }}>
               <ShieldAlert size={18} />
             </div>
@@ -467,7 +467,7 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
                         <span
                           key={r}
                           className={`status-pill ${
-                            r === 'Cyber Isolated' || r.includes('Failing') || r === 'Offline Server'
+                            r === 'Network isolated' || r.includes('Failing') || r === 'Offline Server'
                               ? 'status-isolated'
                               : r === 'Offline' || r === 'Unencrypted'
                               ? 'status-offline'

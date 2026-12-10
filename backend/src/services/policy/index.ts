@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { nextLocalTicketNumber } from '../../utils/ticketNumbers.js';
 import fs from 'fs';
 import path from 'path';
 import { db, BRANDING_DIR_PATH } from '../../db/index.js';
@@ -2317,7 +2318,7 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
       if (!existingOpenTicket) {
         channels.push('Direct PSA Ticket');
         psaTicketsCreated++;
-        const ticketNum = `INC-${crypto.randomInt(10000, 99999)}`;
+        const ticketNum = nextLocalTicketNumber('INC');
         const priority = rule.severity === 'critical' ? 'Critical' : rule.severity === 'warning' ? 'High' : 'Medium';
         const fullTitle = `${ticketPrefix} ${detail}`;
         const localTicketId = `tkt-cond-${crypto.randomUUID()}`;

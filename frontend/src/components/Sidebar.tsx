@@ -171,7 +171,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             id="nav-qbr-report"
           >
             <FileText size={18} />
-            <span>Executive QBR Report</span>
+            <span>Quarterly Client Report</span>
           </button>
 
           {isSuperAdmin && (

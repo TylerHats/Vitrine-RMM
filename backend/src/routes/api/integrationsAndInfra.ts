@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { nextLocalTicketNumber } from '../../utils/ticketNumbers.js';
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { codeSigningService } from '../../services/signing/index.js';
@@ -156,7 +157,7 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
     }
     const id = `tkt-${crypto.randomUUID().slice(0, 8)}`;
-    const ticketNum = `ITF-${crypto.randomInt(1000, 9999)}`;
+    const ticketNum = nextLocalTicketNumber('TKT');
     const priority = body.priority || 'Medium';
     const description = String(body.description || '').trim();
     db.prepare(`
