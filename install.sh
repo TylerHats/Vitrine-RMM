@@ -259,14 +259,14 @@ run_priv() {
 APT_UPDATED=0
 run_apt_update_once() {
     if [ "$APT_UPDATED" -eq 0 ]; then
-        run_priv env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        run_priv env DEBIAN_FRONTEND=noninteractive apt-get update -qq < /dev/null
         APT_UPDATED=1
     fi
 }
 
 apt_install_pkgs() {
     run_apt_update_once
-    run_priv env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
+    run_priv env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@" < /dev/null
 }
 
 # 1. Check Node.js version (>=20.19.0 required by Vite 7 / Fastify 5 / better-sqlite3; 22 LTS recommended) and npm
@@ -611,9 +611,9 @@ install_pkg_deps() {
     local pkg_dir="$1"
     cd "$pkg_dir"
     if [ -f package-lock.json ]; then
-        run_as_owner npm ci --no-audit --no-fund
+        run_as_owner npm ci --no-audit --no-fund < /dev/null
     else
-        run_as_owner npm install --no-audit --no-fund
+        run_as_owner npm install --no-audit --no-fund < /dev/null
     fi
 }
 
@@ -703,11 +703,11 @@ install_pkg_deps "$PROJ_ROOT/frontend"
 
 ui_step "Building Production Frontend Assets (Vite)..."
 cd "$PROJ_ROOT/frontend"
-run_as_owner npm run build
+run_as_owner npm run build < /dev/null
 
 ui_step "Building Production Backend Service (TypeScript & Native Agents)..."
 cd "$PROJ_ROOT/backend"
-run_as_owner npm run build
+run_as_owner npm run build < /dev/null
 
 cd "$PROJ_ROOT"
 
