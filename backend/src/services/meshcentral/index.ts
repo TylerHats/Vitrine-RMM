@@ -4620,8 +4620,18 @@ print(json.dumps(items[:60]))'; echo "__VJ_END__"`;
       `aud-quar-${crypto.randomUUID()}`,
       actorUsername,
       deviceId,
-      quarantine ? 'Cyber Isolation Engaged' : 'Cyber Isolation Revoked',
-      `${quarantine ? 'Engaged' : 'Revoked'} host firewall quarantine (${enforced ? 'verified live' : execRes?.queued ? 'queued offline' : 'enforcement failed: ' + detail}).`
+      enforced
+        ? quarantine
+          ? 'Cyber Isolation Engaged'
+          : 'Cyber Isolation Revoked'
+        : execRes?.queued
+          ? quarantine
+            ? 'Cyber Isolation Queued'
+            : 'Cyber Isolation Removal Queued'
+          : quarantine
+            ? 'Cyber Isolation Failed'
+            : 'Cyber Isolation Removal Failed',
+      `${enforced ? (quarantine ? 'Engaged' : 'Revoked') : quarantine ? 'Requested' : 'Requested removal of'} host firewall quarantine (${enforced ? 'verified live' : execRes?.queued ? 'queued offline' : 'enforcement failed: ' + detail}).`
     );
 
     return {

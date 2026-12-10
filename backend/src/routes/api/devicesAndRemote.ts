@@ -1165,8 +1165,31 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
     const body = (request.body || {}) as { quarantine?: boolean };
     const quarantined = Boolean(body.quarantine);
-    meshBridge.toggleQuarantine(id, quarantined, getActorUsername(request));
-    return { success: true, quarantined };
+    const res = await meshBridge.toggleQuarantine(id, quarantined, getActorUsername(request));
+    if (res.enforced) {
+      return { success: true, quarantined, detail: res.detail };
+    }
+    const current = db.prepare('SELECT quarantined FROM devices WHERE id = ?').get(id) as { quarantined?: number } | undefined;
+    const currentlyQuarantined = Boolean(current?.quarantined);
+    if (res.queued) {
+      return reply.status(202).send({
+        success: false,
+        queued: true,
+        quarantined: currentlyQuarantined,
+        error: quarantined
+          ? 'This device is offline. The isolation command is queued and will run when the device reconnects. Check the device status afterwards.'
+          : 'This device is offline. The command to end isolation is queued and will run when the device reconnects.',
+        detail: res.detail
+      });
+    }
+    return reply.status(502).send({
+      success: false,
+      quarantined: currentlyQuarantined,
+      error: quarantined
+        ? 'Network isolation could not be applied on this device, so it is NOT isolated. See details below.'
+        : 'Network isolation could not be removed on this device. See details below.',
+      detail: res.detail
+    });
   });
 
   // LAPS Vault (MFA-Gated & Dual-Control Gated on Reveal)

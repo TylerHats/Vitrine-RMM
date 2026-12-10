@@ -38,7 +38,8 @@ export const CyberIsolationModal: React.FC<CyberIsolationModalProps> = ({
         return;
       }
       if (!res.success) {
-        setError(res.error || 'Failed to update endpoint quarantine state.');
+        const base = res.error || 'Failed to update endpoint quarantine state.';
+        setError(res.detail && !res.queued ? `${base} (${String(res.detail).slice(0, 300)})` : base);
         return;
       }
       onUpdated(res.quarantined);
