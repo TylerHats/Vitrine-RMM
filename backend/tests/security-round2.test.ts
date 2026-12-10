@@ -58,3 +58,19 @@ test('LAPS rotation refuses QuickSupport devices', async () => {
     .run();
   await assert.rejects(() => laps.rotateLapsPasswordVerifiedAsync('dev-qs-laps', { actorUsername: 'test' }), /QuickSupport/);
 });
+
+test('Fake-IP range (198.18.0.0/15) stays blocked unless explicitly allowed', async () => {
+  const vault = await import('../src/services/vault/index.js');
+  assert.equal(vault.isBlockedOutboundIp('198.18.0.10'), true);
+  assert.equal(vault.isBlockedOutboundIp('198.19.255.1', { allowFakeIpRange: false }), true);
+  assert.equal(vault.isBlockedOutboundIp('198.18.0.10', { allowFakeIpRange: true }), false);
+  // The allowance is narrow: other special ranges stay blocked.
+  assert.equal(vault.isBlockedOutboundIp('169.254.169.254', { allowFakeIpRange: true }), true);
+  assert.equal(vault.isBlockedOutboundIp('10.0.0.1', { allowFakeIpRange: true }), true);
+  assert.equal(vault.isBlockedOutboundIp('127.0.0.1', { allowFakeIpRange: true }), true);
+  delete process.env.VITRINE_OUTBOUND_ALLOW_FAKE_IP_RANGE;
+  assert.equal(vault.isFakeIpRangeAllowedByOperator(), false);
+  process.env.VITRINE_OUTBOUND_ALLOW_FAKE_IP_RANGE = 'true';
+  assert.equal(vault.isFakeIpRangeAllowedByOperator(), true);
+  delete process.env.VITRINE_OUTBOUND_ALLOW_FAKE_IP_RANGE;
+});
