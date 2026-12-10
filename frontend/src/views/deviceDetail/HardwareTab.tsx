@@ -415,7 +415,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
               ) : (
                 <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>
                   Primary capacity: {formatFixed(liveDiskFree, 0)} GB free of {formatFixed(liveDiskTotal, 0)} GB (SMART:{' '}
-                  {hwStor?.smartStatus || device.smart_status} •{' '}
+                  {(hwStor?.smartStatus || device.smart_status) === 'Unknown' ? 'not checked' : hwStor?.smartStatus || device.smart_status} •{' '}
                   {hwStor?.encryptionStatus || device.bitlocker_status || 'Unknown'}).
                 </div>
               )}

@@ -862,9 +862,9 @@ export function buildItflowAssetPayload(device: any, cfg: ReturnType<typeof getI
   const noteLines = [
     `Vitrine RMM Asset Telemetry (Synced ${new Date().toISOString().slice(0, 16)}Z)`,
     `Vitrine Device ID: ${device.id}`,
-    `Role: ${device.device_role || 'Workstation'} | Status: ${device.status || 'online'}`,
+    `Role: ${device.device_role || 'Workstation'} | Status: ${device.status || 'unknown'}`,
     `Private IP: ${device.ip_address || 'N/A'} | Public IP: ${device.public_ip || 'N/A'}`,
-    `CPU: ${device.cpu_model || 'N/A'} | RAM: ${device.ram_total_gb || 0} GB | Disk Free: ${device.disk_free_gb || 0}/${device.disk_total_gb || 0} GB`,
+    `CPU: ${device.cpu_model || 'Not reported'} | RAM: ${Number(device.ram_total_gb) > 0 ? `${device.ram_total_gb} GB` : 'Not reported'} | Disk Free: ${Number(device.disk_total_gb) > 0 ? `${device.disk_free_gb || 0}/${device.disk_total_gb} GB` : 'Not reported'}`,
     `Pending Reboot: ${device.pending_reboot ? 'Yes' : 'No'} | Software Packages: ${Number(device.software_count || 0)} | Pending Patches: ${Number(device.pending_patch_count || 0)}`,
     ...(device.logged_in_user ? [`Logged-In User: ${device.logged_in_user}`] : []),
     ...(cfRows.slice(0, 6).map((c) => `${c.label}: ${c.value}`))

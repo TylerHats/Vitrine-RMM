@@ -134,3 +134,27 @@ test('Stale device sweep marks devices that stopped checking in as offline', asy
   assert.equal(status('dev-sweep-iso'), 'isolated');
   assert.ok(sched.resolveOfflineThresholdSec() >= 300);
 });
+
+test('Fabricated hardware placeholders are reset to "not reported"', () => {
+  const { db } = dbMod;
+  const tenantId = dbMod.ensureDefaultClientTenant();
+  db.prepare(
+    `INSERT INTO devices (id, mesh_node_id, tenant_id, hostname, ram_total_gb, disk_total_gb, disk_free_gb, cpu_cores, tpm_version, smart_status)
+     VALUES ('dev-ghost', 'node//dev-ghost', ?, 'ghost', 8, 256, 128, 4, '2.0', 'Healthy')`
+  ).run(tenantId);
+  db.prepare(
+    `INSERT INTO devices (id, mesh_node_id, tenant_id, hostname, ram_total_gb, disk_total_gb, disk_free_gb, cpu_cores, tpm_version, smart_status, smart_details_json, hardware_details_json)
+     VALUES ('dev-real', 'node//dev-real', ?, 'real', 8, 256, 128, 4, '2.0', 'Healthy', '[{"health":"Healthy"}]', '{"system":{"tpmVersion":"2.0"}}')`
+  ).run(tenantId);
+  db.prepare(`INSERT INTO device_telemetry_history (device_id, cpu_usage, ram_used_gb) VALUES ('dev-real', 1, 1)`).run();
+  dbMod.clearFabricatedHardwareDefaults();
+  const ghost = db.prepare('SELECT * FROM devices WHERE id = ?').get('dev-ghost') as any;
+  const real = db.prepare('SELECT * FROM devices WHERE id = ?').get('dev-real') as any;
+  assert.equal(ghost.smart_status, 'Unknown');
+  assert.equal(ghost.tpm_version, '');
+  assert.equal(ghost.ram_total_gb, 0);
+  assert.equal(ghost.disk_total_gb, 0);
+  assert.equal(real.smart_status, 'Healthy');
+  assert.equal(real.tpm_version, '2.0');
+  assert.equal(real.ram_total_gb, 8);
+});

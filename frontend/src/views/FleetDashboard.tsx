@@ -74,6 +74,8 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
   const smartFailingCount = activeDevices.filter((d) => d.smart_status === 'Failing').length;
   const smartWarningCount = activeDevices.filter((d) => d.smart_status === 'Warning').length;
   const smartIssueCount = smartFailingCount + smartWarningCount;
+  const smartHealthyCount = activeDevices.filter((d) => d.smart_status === 'Healthy').length;
+  const smartUnreportedCount = Math.max(0, totalCount - smartHealthyCount - smartIssueCount);
 
   const osBreakdown = useMemo(() => {
     const counts = { windows: 0, linux: 0, macos: 0 };
@@ -299,12 +301,22 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
             </div>
           </div>
           <div className="metric-value" style={{ color: smartFailingCount > 0 ? 'var(--accent-danger)' : smartWarningCount > 0 ? 'var(--accent-warning)' : 'var(--accent-success)' }}>
-            {smartIssueCount === 0 ? '100%' : smartIssueCount}
+            {smartIssueCount > 0
+              ? smartIssueCount
+              : smartHealthyCount === 0
+                ? '—'
+                : smartUnreportedCount === 0
+                  ? '100%'
+                  : `${smartHealthyCount}/${totalCount}`}
           </div>
           <div className="metric-subtext">
-            {smartIssueCount === 0
-              ? `${totalCount} healthy active drive(s)`
-              : `${smartFailingCount} failing • ${smartWarningCount} warning`}
+            {smartIssueCount > 0
+              ? `${smartFailingCount} failing • ${smartWarningCount} warning`
+              : smartHealthyCount === 0
+                ? 'No drive health reported yet'
+                : smartUnreportedCount === 0
+                  ? `${smartHealthyCount} healthy drive(s)`
+                  : `${smartHealthyCount} healthy • ${smartUnreportedCount} not reported`}
           </div>
         </div>
       </div>

@@ -296,8 +296,9 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
             ip_address, public_ip, mac_address, status, device_role, device_role_manual, device_scope,
             manufacturer, model, cpu_model, cpu_cores,
             ram_total_gb, disk_total_gb, disk_free_gb, serial_number, hardware_details_json,
-            companion_installed, agent_binary_variant, agent_auth_token, agent_token_hash
-          ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'online', 'QuickSupport', 1, 'quicksupport', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            companion_installed, agent_binary_variant, agent_auth_token, agent_token_hash,
+            smart_status, tpm_version
+          ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'online', 'QuickSupport', 1, 'quicksupport', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'Unknown', '')
         `).run(
           qsDeviceId,
           body.meshNodeId || `node//${qsDeviceId}`,
@@ -312,10 +313,10 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
           body.manufacturer || '',
           body.model || '',
           body.cpuModel || 'Unknown CPU',
-          Number(body.cpuCores || 4),
-          Number(body.ramTotalGb || 8),
-          Number(body.diskTotalGb || 256),
-          Number(body.diskFreeGb || 128),
+          Number(body.cpuCores || 0),
+          Number(body.ramTotalGb || 0),
+          Number(body.diskTotalGb || 0),
+          Number(body.diskFreeGb || 0),
           body.serialNumber || '',
           qsHwJson,
           enrollVariant,
@@ -584,8 +585,9 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
           INSERT INTO devices (
             id, mesh_node_id, tenant_id, site_id, hostname, os_type, os_version, os_build,
             ip_address, public_ip, mac_address, status, device_role, device_role_manual, manufacturer, model, bios_version, cpu_model, cpu_cores,
-            ram_total_gb, disk_total_gb, disk_free_gb, serial_number, hardware_details_json, companion_installed, agent_binary_variant, agent_auth_token, agent_token_hash
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            ram_total_gb, disk_total_gb, disk_free_gb, serial_number, hardware_details_json, companion_installed, agent_binary_variant, agent_auth_token, agent_token_hash,
+            smart_status, tpm_version
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'Unknown', '')
         `).run(
           deviceId,
           body.meshNodeId || `node//${deviceId}`,
@@ -604,10 +606,10 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
           body.model || '',
           body.biosVersion || '',
           body.cpuModel || 'Unknown CPU',
-          Number(body.cpuCores || 4),
-          Number(body.ramTotalGb || 8),
-          Number(body.diskTotalGb || 256),
-          Number(body.diskFreeGb || 128),
+          Number(body.cpuCores || 0),
+          Number(body.ramTotalGb || 0),
+          Number(body.diskTotalGb || 0),
+          Number(body.diskFreeGb || 0),
           body.serialNumber || '',
           mergedEnrollHwJson,
           enrollVariant,

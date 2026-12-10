@@ -21,7 +21,7 @@ export interface Device {
   ram_used_gb: number;
   disk_total_gb: number;
   disk_free_gb: number;
-  smart_status: 'Healthy' | 'Warning' | 'Failing';
+  smart_status: 'Healthy' | 'Warning' | 'Failing' | 'Unknown';
   bitlocker_status: string;
   bitlocker_key?: string;
   has_bitlocker_key?: boolean;

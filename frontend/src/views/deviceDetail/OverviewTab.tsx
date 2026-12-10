@@ -326,10 +326,11 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
               <HardDrive size={18} />
             </div>
           </div>
-          <div className="metric-value">{formatFixed(safeDiskFree, 0)} GB</div>
+          <div className="metric-value">{safeDiskTotal > 0 ? `${formatFixed(safeDiskFree, 0)} GB` : 'Not reported'}</div>
           <div className="metric-subtext">
-            Free of {formatFixed(safeDiskTotal, 0)} GB ({device.smart_status} SMART •{' '}
-            {device.bitlocker_status || 'Unknown'})
+            {safeDiskTotal > 0 ? `Free of ${formatFixed(safeDiskTotal, 0)} GB` : 'Waiting for the agent to report disk size'} (
+            {device.smart_status && device.smart_status !== 'Unknown' ? `SMART ${device.smart_status}` : 'SMART not checked'} •{' '}
+            {device.bitlocker_status && device.bitlocker_status !== 'Unknown' ? device.bitlocker_status : 'Encryption unknown'})
           </div>
         </div>
 
