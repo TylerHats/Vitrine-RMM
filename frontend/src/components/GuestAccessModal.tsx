@@ -14,7 +14,7 @@ import {
 import { Device, GuestAccessGrant } from '../types/index.js';
 import { fetchGuestGrants, createGuestGrant, revokeGuestGrant } from '../services/api.js';
 import { copyToClipboard as copyTextToClipboard } from '../utils/clipboard.js';
-import { formatOsLabel } from '../utils/displayFormatters.js';
+import { formatOsVersion, formatOsLabel } from '../utils/displayFormatters.js';
 
 interface GuestAccessModalProps {
   devices: Device[];
@@ -653,7 +653,7 @@ export const GuestAccessModal: React.FC<GuestAccessModalProps> = ({ devices, onC
                       />
                       <Laptop size={14} color="var(--primary)" />
                       <span style={{ fontWeight: 600 }}>{dev.hostname}</span>
-                      <span style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>({dev.ip_address} • {formatOsLabel(dev.os_type)} {dev.os_version})</span>
+                      <span style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>({dev.ip_address} • {formatOsLabel(dev.os_type)} {formatOsVersion(dev.os_version)})</span>
                     </label>
                   ))}
                 </div>

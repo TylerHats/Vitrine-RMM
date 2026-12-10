@@ -1108,7 +1108,8 @@ function mapStatusToItflowCode(status?: string): number {
 }
 
 export async function createItflowTicket(params: {
-  localTicketId: string;
+  /** Local psa_tickets row to link; omit when there is no local ticket to update. */
+  localTicketId?: string | null;
   tenantId?: string | null;
   deviceId?: string | null;
   clientName?: string | null;
@@ -1164,15 +1165,17 @@ export async function createItflowTicket(params: {
       throw new Error('ITFlow tickets/create.php did not return ticket insert_id');
     }
 
-    db.prepare(
-      `UPDATE psa_tickets
-       SET external_provider = 'itflow',
-           external_ticket_id = ?,
-           external_client_id = ?,
-           external_asset_id = ?,
-           updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`
-    ).run(externalTicketId, Number(clientId), assetId ?? null, params.localTicketId);
+    if (params.localTicketId) {
+      db.prepare(
+        `UPDATE psa_tickets
+         SET external_provider = 'itflow',
+             external_ticket_id = ?,
+             external_client_id = ?,
+             external_asset_id = ?,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`
+      ).run(externalTicketId, Number(clientId), assetId ?? null, params.localTicketId);
+    }
 
     return { ok: true, externalTicketId, externalClientId: clientId, externalAssetId: assetId };
   } catch (err: any) {

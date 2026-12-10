@@ -1438,16 +1438,22 @@ export async function syncTicketWithExternalPsas(ticket: {
   const shouldSyncConditionTicketToItflow =
     itflowCfg.enabled && (ticket.source !== 'condition' || itflowCfg.options.syncTicketsOnConditions);
   let handledByUnifiedItflow = false;
-  if (shouldSyncConditionTicketToItflow && ticket.localTicketId) {
+  if (shouldSyncConditionTicketToItflow) {
+    // All ITFlow tickets go through the unified client (correct /api/v1 base,
+    // X-API-KEY header, client_id and asset link). The old fallback posted to
+    // `${itflow_url}/tickets/create.php` with no client and skipped hosts
+    // containing 'itflow.internal'.
     try {
-      const existingTkt = db
-        .prepare('SELECT external_provider, external_ticket_id FROM psa_tickets WHERE id = ?')
-        .get(ticket.localTicketId) as { external_provider?: string; external_ticket_id?: string } | undefined;
+      const existingTkt = ticket.localTicketId
+        ? (db
+            .prepare('SELECT external_provider, external_ticket_id FROM psa_tickets WHERE id = ?')
+            .get(ticket.localTicketId) as { external_provider?: string; external_ticket_id?: string } | undefined)
+        : undefined;
       if (existingTkt?.external_provider === 'itflow' && existingTkt?.external_ticket_id) {
         handledByUnifiedItflow = true;
       } else {
         const res = await createItflowTicket({
-          localTicketId: ticket.localTicketId,
+          localTicketId: ticket.localTicketId || null,
           tenantId: ticket.tenantId,
           deviceId: ticket.deviceId,
           clientName: ticket.clientName,
@@ -1457,25 +1463,6 @@ export async function syncTicketWithExternalPsas(ticket: {
           source: ticket.source
         });
         if (res.ok) handledByUnifiedItflow = true;
-      }
-    } catch {}
-  } else if (shouldSyncConditionTicketToItflow) {
-    try {
-      const settings = db.prepare('SELECT itflow_url, itflow_api_key FROM settings WHERE id = 1').get() as any;
-      const apiKey = decryptVaultSecret(settings?.itflow_api_key);
-      if (settings?.itflow_url && apiKey && !settings.itflow_url.includes('itflow.internal')) {
-        await safeOutboundFetch(`${settings.itflow_url.replace(/\/$/, '')}/tickets/create.php`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            api_key: apiKey,
-            ticket_subject: ticket.title,
-            ticket_priority: ticket.priority,
-            ticket_details: detailsText
-          }),
-          timeoutMs: 5000,
-          safety: { allowLoopback: isLoopbackIntegrationAllowed(), allowPrivateLan: true }
-        });
       }
     } catch {}
   }

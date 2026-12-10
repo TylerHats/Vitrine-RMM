@@ -41,6 +41,15 @@ import {
   requireStepUpMfaIfEnforced
 } from './middleware.js';
 
+/** Script timeout bounds (seconds). Agents enforce the same 3600 s ceiling. */
+export const SCRIPT_TIMEOUT_MIN_SEC = 5;
+export const SCRIPT_TIMEOUT_MAX_SEC = 3600;
+export function clampScriptTimeoutSec(raw: unknown, fallback = 300): number {
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.max(SCRIPT_TIMEOUT_MIN_SEC, Math.min(SCRIPT_TIMEOUT_MAX_SEC, n));
+}
+
 function formatScriptRow(s: any) {
   return {
     ...s,
@@ -64,6 +73,7 @@ function insertScriptRecord(fields: {
   custom_field_pattern: string;
   approval_mode: ScriptApprovalMode;
   approval_required_count: number;
+  timeout_sec?: number;
   change_note?: string;
 }, actorUsername: string) {
   const id = fields.id || `scr-custom-${crypto.randomUUID().slice(0, 8)}`;
@@ -71,9 +81,9 @@ function insertScriptRecord(fields: {
     INSERT INTO scripts (
       id, name, description, language, code, category, enabled, required_role, is_builtin, tenant_id,
       parameters_schema_json, custom_field_key, custom_field_mode, custom_field_pattern,
-      approval_mode, approval_required_count
+      approval_mode, approval_required_count, timeout_sec
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     fields.name,
@@ -89,7 +99,8 @@ function insertScriptRecord(fields: {
     fields.custom_field_mode,
     fields.custom_field_pattern,
     fields.approval_mode,
-    fields.approval_required_count
+    fields.approval_required_count,
+    clampScriptTimeoutSec(fields.timeout_sec)
   );
   recordScriptVersion({
     scriptId: id,
@@ -117,6 +128,7 @@ function updateScriptRecord(existing: any, fields: {
   custom_field_pattern: string | null;
   approval_mode: ScriptApprovalMode | null;
   approval_required_count: number | null;
+  timeout_sec?: number | null;
   change_note?: string;
 }, actorUsername: string) {
   ensureInitialScriptVersion(existing);
@@ -137,6 +149,7 @@ function updateScriptRecord(existing: any, fields: {
       custom_field_pattern = COALESCE(?, custom_field_pattern),
       approval_mode = COALESCE(?, approval_mode),
       approval_required_count = COALESCE(?, approval_required_count),
+      timeout_sec = COALESCE(?, timeout_sec),
       updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
   `).run(
@@ -154,6 +167,7 @@ function updateScriptRecord(existing: any, fields: {
     fields.custom_field_pattern,
     fields.approval_mode,
     fields.approval_required_count,
+    fields.timeout_sec != null ? clampScriptTimeoutSec(fields.timeout_sec) : null,
     existing.id
   );
 
@@ -199,6 +213,15 @@ export function applyApprovedScriptPolicyPayload(payload: any, actorUsername: st
  * Dispatches a script across target device IDs and records execution and audit logs.
  * Shared by both direct script runs and approved Dual-Control script executions.
  */
+export interface ScriptRunExecutionRef {
+  executionId: string;
+  deviceId: string;
+  hostname: string;
+  status: string;
+}
+
+const SCRIPT_RUN_CONCURRENCY = 8;
+
 export async function executeScriptOnTargetDevices(params: {
   script: any;
   targetDeviceIds: string[];
@@ -206,12 +229,29 @@ export async function executeScriptOnTargetDevices(params: {
   runtimeParams: Record<string, string>;
   actorUsername: string;
   actingUser?: any;
+  /**
+   * true (default for internal callers): wait for every device to finish and return
+   * the combined output. false: record each run as 'Running', start them in the
+   * background and return the execution ids right away.
+   */
+  waitForCompletion?: boolean;
 }): Promise<
-  | { ok: true; success: true; dispatchedCount: number; executionId: string; output: string }
+  | {
+      ok: true;
+      success: true;
+      dispatchedCount: number;
+      executionId: string;
+      executions: ScriptRunExecutionRef[];
+      running?: boolean;
+      output: string;
+    }
   | { ok: false; status: number; error: string }
 > {
   const { script, targetDeviceIds, runAs, runtimeParams, actorUsername, actingUser } = params;
+  const waitForCompletion = params.waitForCompletion !== false;
   const outputs: string[] = [];
+  const executions: ScriptRunExecutionRef[] = [];
+  const jobs: Array<() => Promise<void>> = [];
   let dispatchedCount = 0;
 
   const signingSettings = (db
@@ -326,44 +366,11 @@ export async function executeScriptOnTargetDevices(params: {
     }
 
     const execId = `exec-${crypto.randomUUID().slice(0, 8)}`;
-    const startMs = Date.now();
-    const execRes = await meshBridge.executeCommandOnNode(dev.id, bridgeCommand, {
-      runAs,
-      shell: bridgeShell,
-      timeoutMs: 12_000,
-      env: envVars,
-      executionId: execId
-    });
-    const durationMs = Date.now() - startMs;
+    const timeoutSec = clampScriptTimeoutSec(script.timeout_sec);
+    const redactedParamsJson = JSON.stringify(redactedRuntimeParams);
 
-    const isQueuedCompanion = Boolean(execRes.queued || execRes.output.startsWith('[Vitrine Companion Queue]'));
-    let statusLabel = isQueuedCompanion
-      ? 'Queued (Companion)'
-      : execRes.exitCode === 0
-        ? execRes.live
-          ? 'Completed (Live)'
-          : 'Queued'
-        : 'Failed';
-
-    if (!execRes.live && !isQueuedCompanion && dev.companion_installed) {
-      const taskId = `task-${crypto.randomUUID().slice(0, 10)}`;
-      const payloadStr = JSON.stringify({
-        scriptId: script.id,
-        executionId: execId,
-        language: shellLang,
-        shell: shellLang,
-        code: companionTaskCode,
-        env: envVars,
-        runAs
-      });
-      db.prepare(`
-        INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status)
-        VALUES (?, ?, 'script', ?, 'queued')
-      `).run(taskId, dev.id, payloadStr);
-      agentSocketHub.dispatchTaskIfConnected(dev.id, { id: taskId, task_type: 'script', payload_json: payloadStr });
-      statusLabel = 'Queued (Companion)';
-    }
-
+    // Record the run up front as 'Running' so API clients and the UI can poll it by id
+    // while the command executes (scripts may run up to the script's timeout_sec).
     insertExec.run(
       execId,
       script.id,
@@ -371,48 +378,154 @@ export async function executeScriptOnTargetDevices(params: {
       dev.id,
       dev.hostname,
       runAs,
-      JSON.stringify(redactedRuntimeParams),
-      statusLabel,
-      execRes.live ? (execRes.exitCode ?? 0) : -1,
-      execRes.output,
-      execRes.live
+      redactedParamsJson,
+      'Running',
+      -1,
+      '',
+      '',
+      '',
+      0,
+      actorUsername
+    );
+    executions.push({ executionId: execId, deviceId: dev.id, hostname: dev.hostname, status: 'Running' });
+    dispatchedCount++;
+
+    const devSnapshot = dev;
+    jobs.push(async () => {
+      const startMs = Date.now();
+      let execRes: Awaited<ReturnType<typeof meshBridge.executeCommandOnNode>>;
+      try {
+        execRes = await meshBridge.executeCommandOnNode(devSnapshot.id, bridgeCommand, {
+          runAs,
+          shell: bridgeShell,
+          timeoutMs: timeoutSec * 1000,
+          env: envVars,
+          executionId: execId
+        });
+      } catch (err: any) {
+        execRes = { live: true, exitCode: -1, output: `The run failed to start: ${err?.message || err}` };
+      }
+      const durationMs = Date.now() - startMs;
+
+      const isQueuedCompanion = Boolean(execRes.queued || execRes.output.startsWith('[Vitrine Companion Queue]'));
+      let statusLabel = isQueuedCompanion
+        ? 'Queued (Companion)'
+        : execRes.exitCode === 0
+          ? execRes.live
+            ? 'Completed (Live)'
+            : 'Queued'
+          : execRes.timedOut || execRes.exitCode === 124
+            ? 'Timed Out'
+            : 'Failed';
+
+      if (!execRes.live && !isQueuedCompanion && devSnapshot.companion_installed) {
+        const taskId = `task-${crypto.randomUUID().slice(0, 10)}`;
+        const payloadStr = JSON.stringify({
+          scriptId: script.id,
+          executionId: execId,
+          language: shellLang,
+          shell: shellLang,
+          code: companionTaskCode,
+          env: envVars,
+          runAs,
+          timeoutSec
+        });
+        db.prepare(`
+          INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status)
+          VALUES (?, ?, 'script', ?, 'queued')
+        `).run(taskId, devSnapshot.id, payloadStr);
+        agentSocketHub.dispatchTaskIfConnected(devSnapshot.id, { id: taskId, task_type: 'script', payload_json: payloadStr });
+        statusLabel = 'Queued (Companion)';
+      }
+
+      const stdoutCol = execRes.live
         ? typeof execRes.stdout === 'string'
           ? execRes.stdout
           : execRes.exitCode === 0
             ? execRes.output
             : ''
-        : '',
-      execRes.live
+        : '';
+      const stderrCol = execRes.live
         ? typeof execRes.stderr === 'string'
           ? execRes.stderr
           : execRes.exitCode !== 0
             ? execRes.output
             : ''
-        : '',
-      durationMs,
-      actorUsername
-    );
-    insertAudit.run(
-      `aud-scr-${crypto.randomUUID()}`,
-      actorUsername,
-      dev.id,
-      `Executed "${script.name}" as ${runAs.toUpperCase()} (${statusLabel})`
-    );
+        : '';
+      // Only replace the 'Running' placeholder: a queued companion task may already have
+      // completed and written its own result through the check-in processor.
+      db.prepare(`
+        UPDATE script_executions
+        SET status = ?, exit_code = ?, output = ?, stdout = ?, stderr = ?, duration_ms = ?
+        WHERE id = ? AND status = 'Running'
+      `).run(
+        statusLabel,
+        execRes.live ? (execRes.exitCode ?? 0) : -1,
+        execRes.output,
+        stdoutCol,
+        stderrCol,
+        durationMs,
+        execId
+      );
+      insertAudit.run(
+        `aud-scr-${crypto.randomUUID()}`,
+        actorUsername,
+        devSnapshot.id,
+        `Executed "${script.name}" as ${runAs.toUpperCase()} (${statusLabel})`
+      );
 
-    if (execRes.live && execRes.exitCode === 0 && execRes.output) {
-      ingestScriptCustomFieldsFromOutput(dev.id, execRes.output, script);
-    }
-
-    outputs.push(`[${dev.hostname}] ${execRes.output}`);
-    dispatchedCount++;
+      if (execRes.live && execRes.exitCode === 0 && execRes.output) {
+        ingestScriptCustomFieldsFromOutput(devSnapshot.id, execRes.output, script);
+      }
+      for (const e of executions) {
+        if (e.executionId === execId) e.status = statusLabel;
+      }
+      outputs.push(`[${devSnapshot.hostname}] ${execRes.output}`);
+    });
   }
 
+  const runAll = async () => {
+    // Run devices in parallel (bounded) instead of one after another.
+    const queue = [...jobs];
+    const workers = Array.from({ length: Math.min(SCRIPT_RUN_CONCURRENCY, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const job = queue.shift();
+        if (!job) break;
+        try {
+          await job();
+        } catch (err) {
+          console.error('[Scripts] Script run job failed:', err);
+        }
+      }
+    });
+    await Promise.all(workers);
+  };
+
+  const batchId = `batch-${crypto.randomUUID().slice(0, 8)}`;
+  if (waitForCompletion) {
+    await runAll();
+    return {
+      ok: true,
+      success: true,
+      dispatchedCount,
+      executionId: batchId,
+      executions,
+      output: outputs.join('\n') || 'No eligible online devices matched.'
+    };
+  }
+
+  void runAll();
   return {
     ok: true,
     success: true,
     dispatchedCount,
-    executionId: `batch-${crypto.randomUUID().slice(0, 8)}`,
-    output: outputs.join('\n') || 'No eligible online devices matched.'
+    executionId: batchId,
+    executions,
+    running: dispatchedCount > 0,
+    output:
+      dispatchedCount > 0
+        ? `Started on ${dispatchedCount} device(s). Results will appear as each run finishes (timeout ${clampScriptTimeoutSec(script.timeout_sec)}s).`
+        : 'No eligible online devices matched.'
   };
 }
 
@@ -443,7 +556,8 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
       runAs: payload.runAs === 'user' ? 'user' : 'system',
       runtimeParams: payload.params && typeof payload.params === 'object' ? payload.params : {},
       actorUsername: String(reqRow.requester_username || 'system'),
-      actingUser
+      actingUser,
+      waitForCompletion: false
     });
     if (!res.ok) {
       const err = new Error(res.error) as Error & { statusCode?: number };
@@ -494,6 +608,14 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
     return rows
       .filter((s) => !s.tenant_id || s.tenant_id === 'all' || canUserAccessTenant(user, s.tenant_id))
       .map(formatScriptRow);
+  });
+
+  server.get('/api/scripts/executions/:executionId', async (request, reply) => {
+    const { executionId } = request.params as { executionId: string };
+    const row = db.prepare('SELECT * FROM script_executions WHERE id = ?').get(executionId) as any;
+    if (!row) return reply.status(404).send({ error: 'Execution not found' });
+    if (!ensureDeviceTenantAccess(request, reply, row.device_id).allowed) return reply;
+    return { ...row, finished: !/^(Running|Queued)/.test(String(row.status || '')) };
   });
 
   server.get('/api/scripts/executions', async (request, reply) => {
@@ -635,6 +757,7 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
       custom_field_pattern: body.custom_field_pattern ? String(body.custom_field_pattern) : '',
       approval_mode: nextApprovalMode,
       approval_required_count: nextApprovalCount,
+      timeout_sec: clampScriptTimeoutSec(body.timeout_sec ?? body.timeoutSec),
       change_note: body.change_note || 'Initial version'
     };
 
@@ -776,6 +899,10 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
       custom_field_pattern: body.custom_field_pattern !== undefined ? String(body.custom_field_pattern || '') : null,
       approval_mode: body.approval_mode !== undefined ? nextApprovalMode : null,
       approval_required_count: body.approval_required_count !== undefined ? nextApprovalCount : null,
+      timeout_sec:
+        body.timeout_sec !== undefined || body.timeoutSec !== undefined
+          ? clampScriptTimeoutSec(body.timeout_sec ?? body.timeoutSec)
+          : null,
       change_note: body.change_note || 'Script updated'
     };
 
@@ -965,7 +1092,10 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
       runAs,
       runtimeParams,
       actorUsername: getActorUsername(request),
-      actingUser: user
+      actingUser: user,
+      // Return right away with execution ids unless the caller asks to wait
+      // (?wait=true or { "wait": true }) for the old blocking behaviour.
+      waitForCompletion: (body as any).wait === true || String((request.query as any)?.wait || '') === 'true'
     });
     if (!execRes.ok) {
       return reply.status(execRes.status).send({
@@ -978,6 +1108,8 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
       success: true,
       dispatchedCount: execRes.dispatchedCount,
       executionId: execRes.executionId,
+      executions: execRes.executions,
+      running: Boolean(execRes.running),
       output: execRes.output,
       ...(approvalResult.usedBreakGlass ? { usedBreakGlass: true } : {}),
       ...(approvalResult.consumedRequestId ? { consumedRequestId: approvalResult.consumedRequestId } : {})

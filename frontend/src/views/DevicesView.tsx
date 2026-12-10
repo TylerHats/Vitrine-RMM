@@ -57,7 +57,7 @@ import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { isSuperAdmin, canMutateFleet } from '../utils/permissions.js';
 import { matchesDeviceSearch } from '../utils/deviceHelpers.js';
-import { formatDeviceStatus, formatLifecycleState, formatOsLabel } from '../utils/displayFormatters.js';
+import { formatOsVersion, formatDeviceStatus, formatLifecycleState, formatOsLabel } from '../utils/displayFormatters.js';
 
 function sanitizeCsvCell(val: unknown): string {
   const raw = String(val ?? '');
@@ -1841,7 +1841,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
                   <td>
                     <div style={{ display: 'flex', flexDirection: 'column' }}>
-                      <span style={{ fontSize: '0.8rem' }}>{d.os_version}</span>
+                      <span style={{ fontSize: '0.8rem' }}>{formatOsVersion(d.os_version)}</span>
                       <span style={{ fontSize: '0.69rem', color: 'var(--text-dim)' }}>{d.os_build || formatOsLabel(d.os_type)}</span>
                     </div>
                   </td>

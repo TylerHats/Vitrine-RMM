@@ -241,3 +241,13 @@ export function formatWarrantyStatus(status?: string | null): string {
 export function sanitizeExternalUrl(raw?: string | null): string | null {
   return sanitizeSafeUrl(raw, true);
 }
+
+/**
+ * OS version text for a device. Devices whose agent never sent an inventory
+ * keep the server placeholder 'Unknown OS'; say why instead of showing that.
+ */
+export function formatOsVersion(osVersion?: string | null): string {
+  const v = String(osVersion || '').trim();
+  if (!v || /^unknown( os)?$/i.test(v)) return "Agent hasn't reported yet";
+  return v;
+}

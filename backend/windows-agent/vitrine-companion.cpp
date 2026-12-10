@@ -655,7 +655,7 @@ static ExecResult runWindowsScriptObject(
 
   int64_t rawTmoMs = pObj.getInt("timeoutMs", 0);
   if (rawTmoMs <= 0) rawTmoMs = pObj.getInt("timeoutSec", 180) * 1000;
-  DWORD tOutMs = static_cast<DWORD>(std::max<int64_t>(2000, std::min<int64_t>(1800000, rawTmoMs)));
+  DWORD tOutMs = static_cast<DWORD>(std::max<int64_t>(2000, std::min<int64_t>(3600000, rawTmoMs)));
 
   auto execScriptCmd = [&](const std::wstring& cmdLine) -> ExecResult {
     if (needUserToken) {
