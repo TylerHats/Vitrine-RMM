@@ -80,6 +80,17 @@ export function quoteBashLiteral(value: string | null | undefined): string {
   return `'${clean.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * QuickSupport sessions have no deployment token: the one-time session code is the
+ * credential accepted by /api/agent/enroll and /api/agent/binary. Bash/macOS scripts
+ * authenticate with ENROLLMENT_TOKEN, so fall back to the session code there.
+ */
+function resolveScriptEnrollmentToken(vars: { enrollmentToken?: string; isQuickSupport?: boolean; sessionCode?: string }): string {
+  const token = String(vars.enrollmentToken || '').trim();
+  if (token) return token;
+  return vars.isQuickSupport ? String(vars.sessionCode || '').trim() : '';
+}
+
 function sanitizeIdentifier(raw: string | undefined, fallback: string, maxLen = 48): string {
   const cleaned = String(raw || '')
     .replace(/[^a-zA-Z0-9._-]/g, '')
@@ -770,6 +781,7 @@ export class InstallerGeneratorService {
         traySupportEmail: ctx.resolvedTraySupportEmail,
         trayMenuItems: ctx.resolvedMenuItems,
         isQuickSupport: ctx.isQuickSupport,
+        sessionCode: ctx.sessionCode,
         lapsAutoCreate: ctx.lapsAutoCreate,
         lapsAccountName: ctx.lapsAccountName,
         allowSelfSignedTls: ctx.allowSelfSignedTls,
@@ -968,6 +980,7 @@ export class InstallerGeneratorService {
         traySupportEmail: ctx.resolvedTraySupportEmail,
         trayMenuItems: ctx.resolvedMenuItems,
         isQuickSupport: ctx.isQuickSupport,
+        sessionCode: ctx.sessionCode,
         lapsAutoCreate: ctx.lapsAutoCreate,
         lapsAccountName: ctx.lapsAccountName,
         allowSelfSignedTls: ctx.allowSelfSignedTls,
@@ -1676,7 +1689,7 @@ export class InstallerGeneratorService {
       `MESH_SERVER_URL=${quoteBashLiteral(vars.meshServerUrl)}`,
       `VITRINE_SERVER_URL=${quoteBashLiteral(vars.vitrineServerUrl)}`,
       `MESH_GROUP_ID=${quoteBashLiteral(vars.meshGroupId.replace(/^mesh\/\//, ''))}`,
-      `ENROLLMENT_TOKEN=${quoteBashLiteral(vars.enrollmentToken)}`,
+      `ENROLLMENT_TOKEN=${quoteBashLiteral(resolveScriptEnrollmentToken(vars))}`,
       `TENANT_ID=${quoteBashLiteral(vars.tenantId)}`,
       `TRAY_THEME=${quoteBashLiteral(vars.trayThemeMode)}`,
       `TRAY_ICON_URL=${quoteBashLiteral(vars.trayIconUrl || '')}`,
@@ -2067,6 +2080,7 @@ export class InstallerGeneratorService {
     traySupportEmail?: string;
     trayMenuItems?: TrayMenuItem[];
     isQuickSupport: boolean;
+    sessionCode?: string;
     lapsAutoCreate?: number;
     lapsAccountName?: string;
     allowSelfSignedTls?: boolean;
@@ -2128,7 +2142,7 @@ export class InstallerGeneratorService {
       `MESH_SERVER_URL=${quoteBashLiteral(vars.meshServerUrl)}`,
       `VITRINE_SERVER_URL=${quoteBashLiteral(vars.vitrineServerUrl)}`,
       `MESH_GROUP_ID=${quoteBashLiteral(vars.meshGroupId.replace(/^mesh\/\//, ''))}`,
-      `ENROLLMENT_TOKEN=${quoteBashLiteral(vars.enrollmentToken)}`,
+      `ENROLLMENT_TOKEN=${quoteBashLiteral(resolveScriptEnrollmentToken(vars))}`,
       `TENANT_ID=${quoteBashLiteral(vars.tenantId)}`,
       `TRAY_THEME=${quoteBashLiteral(vars.trayThemeMode)}`,
       `TRAY_ICON_URL=${quoteBashLiteral(vars.trayIconUrl || '')}`,
