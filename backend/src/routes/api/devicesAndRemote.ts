@@ -1255,6 +1255,13 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
     const body = (request.body || {}) as { reveal?: boolean };
     const shouldReveal = Boolean(body.reveal);
+    const scopeRow = db.prepare('SELECT device_scope FROM devices WHERE id = ?').get(id) as { device_scope?: string } | undefined;
+    if (scopeRow?.device_scope === 'quicksupport') {
+      return reply.status(409).send({
+        error: 'QuickSupport sessions never create or change local accounts, so LAPS does not apply.',
+        code: 'LAPS_NOT_FOR_QUICKSUPPORT'
+      });
+    }
 
     if (shouldReveal) {
       if (!hasUserPermission(request.auth?.user, 'laps:reveal')) {
