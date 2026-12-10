@@ -67,7 +67,11 @@ function buildOutboundAuthHeaders(
     .trim();
   if (!clean) return headers;
 
-  const customHeaderMatch = clean.match(/^([A-Za-z0-9-]+)\s*:\s*(.+)$/);
+  const colonIdx = clean.indexOf(':');
+  const headerName = colonIdx > 0 ? clean.slice(0, colonIdx).trimEnd() : '';
+  const headerValue = colonIdx > 0 ? clean.slice(colonIdx + 1).trim() : '';
+  const customHeaderMatch =
+    /^[A-Za-z0-9-]+$/.test(headerName) && headerValue ? ([clean, headerName, headerValue] as const) : null;
   if (
     customHeaderMatch &&
     !/^(Bearer|Splunk|Basic|ApiKey|Token)$/i.test(customHeaderMatch[1]) &&

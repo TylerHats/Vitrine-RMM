@@ -15,6 +15,7 @@ import {
 } from '../agent/windowsPeBuilder.js';
 import { resolveEffectiveDevicePolicy } from '../policy/index.js';
 import { installerGenerator } from '../agent/installerGenerator.js';
+import { cutAtFirst } from '../../utils/safeTrim.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -68,10 +69,12 @@ export function clearOtaPlatformCache(): void {
 }
 
 export function cleanAgentSemver(raw?: string | null): string {
-  const s = String(raw || '')
-    .trim()
-    .replace(/^v/i, '')
-    .replace(/-.*$/, '');
+  const s = cutAtFirst(
+    String(raw || '')
+      .trim()
+      .replace(/^v/i, ''),
+    '-'
+  );
   return /^\d+\.\d+\.\d+$/.test(s) ? s : '';
 }
 

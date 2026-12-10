@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import vm from 'vm';
 import { db } from '../../db/index.js';
+import { trimChars } from '../../utils/safeTrim.js';
 
 const BLOCKED_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -18,11 +19,13 @@ export interface IngestedCustomFieldUpdate {
 }
 
 function sanitizeFieldKey(raw: string): string | null {
-  const cleaned = String(raw || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_.-]+/g, '_')
-    .replace(/^_+|_+$/g, '');
+  const cleaned = trimChars(
+    String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_.-]+/g, '_'),
+    '_'
+  );
   if (!cleaned || cleaned.length > 64) return null;
   return cleaned;
 }

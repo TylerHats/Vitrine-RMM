@@ -129,11 +129,21 @@ function buildSearchLikePatterns(qLower: string): string[] {
   return out;
 }
 
+function trimFtsToken(tok: string): string {
+  const isAlnum = (c: string) => /[a-zA-Z0-9]/.test(c);
+  const isTail = (c: string) => /[a-zA-Z0-9._:/-]/.test(c);
+  let start = 0;
+  while (start < tok.length && !isAlnum(tok[start])) start++;
+  let end = tok.length;
+  while (end > start && !isTail(tok[end - 1])) end--;
+  return tok.slice(start, end);
+}
+
 function buildDevicesFtsMatchQuery(qRaw: string): string | null {
   const parts = String(qRaw || '')
     .trim()
     .split(/\s+/)
-    .map((tok) => tok.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9._:/-]+$/g, ''))
+    .map((tok) => trimFtsToken(tok))
     .filter((tok) => tok.length >= 2 && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,63}$/.test(tok));
   if (parts.length === 0) return null;
   return parts.map((t) => `"${t}"*`).join(' ');

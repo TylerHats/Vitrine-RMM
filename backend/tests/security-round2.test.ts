@@ -74,3 +74,25 @@ test('Fake-IP range (198.18.0.0/15) stays blocked unless explicitly allowed', as
   assert.equal(vault.isFakeIpRangeAllowedByOperator(), true);
   delete process.env.VITRINE_OUTBOUND_ALLOW_FAKE_IP_RANGE;
 });
+
+test('Linear trim helpers match the regexes they replace and stay fast on long runs', async () => {
+  const t = await import('../src/utils/safeTrim.js');
+  const samples = ['', '/', '///', 'a/b//', '//a', '--x--', 'x', '"a"', '""', 'v1.2.3-beta-1', '12 345 ', 'abc'];
+  for (const s of samples) {
+    assert.equal(t.trimEndChars(s, '/'), s.replace(/\/+$/, ''));
+    assert.equal(t.trimChars(s, '-'), s.replace(/^-+|-+$/g, ''));
+    assert.equal(t.trimChars(s, '"'), s.replace(/^"+|"+$/g, ''));
+    assert.equal(t.cutAtFirst(s, '-'), s.replace(/-.*$/, ''));
+    assert.equal(t.trailingDigits(s), (s.trim().match(/(\d+)\s*$/) || [, ''])[1]);
+  }
+  const long = '/'.repeat(200_000) + 'x';
+  const started = Date.now();
+  t.trimEndChars(long, '/');
+  t.trimChars('-'.repeat(200_000) + 'x', '-');
+  t.trailingDigits('0'.repeat(200_000) + 'x');
+  assert.ok(Date.now() - started < 200);
+  const itflow = await import('../src/services/itflow/index.js');
+  assert.equal(itflow.normalizeItflowApiBase('https://it.example/api/v1/clients/read.php'), 'https://it.example/api/v1');
+  assert.equal(itflow.normalizeItflowApiBase('https://it.example/'), 'https://it.example/api/v1');
+  assert.equal(itflow.normalizeItflowApiBase('https://it.example/api/v1'), 'https://it.example/api/v1');
+});
