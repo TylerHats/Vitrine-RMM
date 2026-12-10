@@ -1152,7 +1152,10 @@ export async function createItflowTicket(params: {
       ticket_subject: params.subject,
       ticket_details: params.details,
       ticket_priority: mapPriorityToItflow(params.priority ?? params.severity),
-      ticket_client_id: clientId,
+      // ITFlow's API reads the ticket's client from `client_id` (require_post_method.php);
+      // `ticket_client_id` is ignored, which left tickets unassigned (client 0) and made
+      // ITFlow drop the asset link (assets must belong to the ticket's client).
+      client_id: clientId,
       ...(assetId ? { ticket_asset_id: assetId } : {})
     });
     const externalTicketIdNum = extractItflowInsertId(res, 'ticket_id');
@@ -1177,6 +1180,12 @@ export async function createItflowTicket(params: {
   }
 }
 
+/** ITFlow scopes ticket writes by `client_id`; send the ticket's client when we know it. */
+function itflowTicketClientScope(ticket: any): { client_id?: number } {
+  const cid = Number(ticket?.external_client_id || 0);
+  return Number.isFinite(cid) && cid > 0 ? { client_id: cid } : {};
+}
+
 export async function updateItflowTicket(
   localTicketId: string,
   patch: { subject?: string; status?: string; priority?: string }
@@ -1197,6 +1206,7 @@ export async function updateItflowTicket(
   try {
     await itflowApiCall('POST', 'tickets/update.php', {
       ticket_id: Number(ticket.external_ticket_id),
+      ...itflowTicketClientScope(ticket),
       ticket_subject: patch.subject || ticket.title,
       ticket_priority: mapPriorityToItflow(patch.priority || ticket.priority),
       ticket_status: mapStatusToItflowCode(patch.status || ticket.status)
@@ -1255,6 +1265,7 @@ export async function addItflowTicketNote(params: {
   try {
     const replyRes = await itflowApiCall<any>('POST', 'ticket_replies/create.php', {
       ticket_id: Number(ticket.external_ticket_id),
+      ...itflowTicketClientScope(ticket),
       ticket_reply: params.body,
       ticket_reply_type: noteType,
       ...(cfg.options.syncTimeEntries ? { ticket_reply_time_worked: formatSecondsAsHhMmSs(workedSec) } : {}),
