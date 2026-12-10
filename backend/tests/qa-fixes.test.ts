@@ -62,3 +62,35 @@ test('QuickSupport Linux and macOS scripts authenticate with the session code', 
     assert.match(script, /^ENROLLMENT_TOKEN='123-456-789'$/m, `${osName} QuickSupport script must carry the session code`);
   }
 });
+
+test('Generated Linux Python companion and tray stay Python 3.6 compatible', async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const tpl = await import('../src/services/agent/linuxAgentTemplates.js');
+  const sources = { companion: tpl.buildLinuxCompanionPy(30), tray: tpl.buildLinuxTrayPy() };
+  for (const src of Object.values(sources)) {
+    assert.match(src, /class _VitrinePopen36\(subprocess\.Popen\)/, 'subprocess capture_output/text shim for Python 3.6 must be present');
+  }
+  const probe = spawnSync('python3', ['-c', 'import sys; print(sys.version_info >= (3, 12))'], { encoding: 'utf8' });
+  if (probe.status !== 0 || probe.stdout.trim() !== 'True') {
+    t.skip('python3 >= 3.12 not available for the f-string tokenizer check');
+    return;
+  }
+  // Python 3.12+ tokenizes f-strings, so nested strings reusing the enclosing quote
+  // (PEP 701, a SyntaxError before 3.12) can be detected. feature_version catches walrus etc.
+  const checker = [
+    'import ast, io, sys, tokenize',
+    'src = sys.stdin.read()',
+    'ast.parse(src, feature_version=(3, 6))',
+    'stack = []',
+    'for tok in tokenize.generate_tokens(io.StringIO(src).readline):',
+    '    name = tokenize.tok_name[tok.type]',
+    '    if name == "FSTRING_START": stack.append(tok.string.lstrip("rRfFbBuU"))',
+    '    elif name == "FSTRING_END": stack.pop()',
+    '    elif stack and name == "STRING" and any(q in tok.string for q in stack):',
+    '        print("line %d: %s" % (tok.start[0], tok.line.strip())); sys.exit(1)'
+  ].join('\n');
+  for (const [name, src] of Object.entries(sources)) {
+    const res = spawnSync('python3', ['-c', checker], { input: src, encoding: 'utf8' });
+    assert.equal(res.status, 0, `${name}: ${res.stdout}${res.stderr}`);
+  }
+});

@@ -21,10 +21,29 @@ export interface LinuxCompanionConfigOptions {
  * Supports Debian/Ubuntu, RHEL/Fedora/Rocky/Alma, and Arch/Manjaro across permanent
  * systemd deployments and user-space QuickSupport sessions.
  */
+/**
+ * Python 3.6 compatibility (RHEL/Rocky/Alma 8 ship 3.6): subprocess gained
+ * `capture_output=` and `text=` in 3.7. Translate them so the same script runs on
+ * 3.6+ instead of failing at runtime with TypeError.
+ */
+const PY36_SUBPROCESS_COMPAT: string[] = [
+  'if sys.version_info < (3, 7):',
+  '    class _VitrinePopen36(subprocess.Popen):',
+  '        def __init__(self, *args, **kwargs):',
+  '            if kwargs.pop("capture_output", False):',
+  '                kwargs.setdefault("stdout", subprocess.PIPE)',
+  '                kwargs.setdefault("stderr", subprocess.PIPE)',
+  '            if "text" in kwargs:',
+  '                kwargs["universal_newlines"] = bool(kwargs.pop("text"))',
+  '            super().__init__(*args, **kwargs)',
+  '    subprocess.Popen = _VitrinePopen36',
+];
+
 export function buildLinuxCompanionPy(sleepSec: number): string {
   return [
     '#!/usr/bin/env python3',
     'import getpass, glob, hashlib, json, os, platform, pwd, random, re, shutil, signal, socket, ssl, stat, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request',
+    ...PY36_SUBPROCESS_COMPAT,
     '',
     'BASE_DIR = os.path.dirname(os.path.abspath(__file__))',
     'ID_PATH = os.path.join(BASE_DIR, "agent-identity.json")',
@@ -732,7 +751,7 @@ export function buildLinuxCompanionPy(sleepSec: number): string {
     '    cached_marker = os.path.join(tray_dir, "tray-icon.url")',
     '    if icon_url and (_rf(cached_marker) != icon_url or not os.path.exists(icon_dest)):',
     '        srv = str(next_cfg.get("VitrineServerUrl") or "").rstrip("/")',
-    '        full = icon_url if icon_url.startswith(("http://", "https://")) else (f"{srv}/{icon_url.lstrip(\"/\")}" if srv else "")',
+    '        full = icon_url if icon_url.startswith(("http://", "https://")) else (srv + "/" + icon_url.lstrip("/") if srv else "")',
     '        if full and download_to_file(full, icon_dest, insecure):',
     '            try:',
     '                tmp_m = f"{cached_marker}.tmp"',
@@ -1187,6 +1206,7 @@ export function buildLinuxTrayPy(): string {
   return [
     '#!/usr/bin/env python3',
     'import fcntl, glob, hashlib, json, math, os, shutil, socket, ssl, struct, subprocess, sys, time, urllib.request, zlib',
+    ...PY36_SUBPROCESS_COMPAT,
     '',
     'BASE_DIR = os.path.dirname(os.path.abspath(__file__))',
     'CFG_PATH = os.path.join(BASE_DIR, "companion-config.json")',
