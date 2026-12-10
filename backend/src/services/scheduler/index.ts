@@ -188,6 +188,50 @@ function buildBackupJobCommand(
   };
 }
 
+/**
+ * Marks devices offline when they have stopped checking in.
+ *
+ * Agents report over HTTP check-ins (every telemetry interval) and native agents also
+ * hold a WebSocket. A device is considered offline when it has no live WebSocket and
+ * its last check-in is older than 3x the longest configured telemetry interval
+ * (minimum 5 minutes). Without this sweep, dead or never-started agents stayed
+ * "online" forever, which hid them from offline alerts and inflated availability.
+ * Override with VITRINE_OFFLINE_AFTER_SEC.
+ */
+export function resolveOfflineThresholdSec(): number {
+  const override = Number(process.env.VITRINE_OFFLINE_AFTER_SEC || '');
+  if (Number.isFinite(override) && override >= 60) return Math.floor(override);
+  let maxInterval = 30;
+  try {
+    const row = db.prepare('SELECT MAX(telemetry_interval_sec) AS m FROM policies').get() as { m?: number } | undefined;
+    if (row?.m && Number.isFinite(Number(row.m))) maxInterval = Math.max(maxInterval, Number(row.m));
+  } catch {}
+  return Math.max(300, Math.min(3 * 3600, Math.ceil(maxInterval * 3)));
+}
+
+export function sweepStaleDeviceStatus(thresholdSec = resolveOfflineThresholdSec()): { markedOffline: string[] } {
+  const markedOffline: string[] = [];
+  try {
+    const stale = db
+      .prepare(
+        `SELECT id FROM devices
+          WHERE status = 'online'
+            AND COALESCE(ws_connected, 0) = 0
+            AND COALESCE(lifecycle_state, 'active') = 'active'
+            AND julianday(COALESCE(last_seen, created_at)) < julianday('now') - (? / 86400.0)`
+      )
+      .all(thresholdSec) as Array<{ id: string }>;
+    const mark = db.prepare("UPDATE devices SET status = 'offline' WHERE id = ? AND status = 'online'");
+    for (const row of stale) {
+      if (agentSocketHub.isConnected(row.id)) continue;
+      if (mark.run(row.id).changes > 0) markedOffline.push(row.id);
+    }
+  } catch (err) {
+    console.error('[Scheduler] Stale device status sweep failed:', err);
+  }
+  return { markedOffline };
+}
+
 export async function runMaintenanceAndLifecycleTick(options?: {
   nonBlockingBackground?: boolean;
 }): Promise<{
@@ -215,6 +259,9 @@ export async function runMaintenanceAndLifecycleTick(options?: {
   let autoArchivedOffboards = 0;
   let scheduledBackupCreated = false;
   let automationsTriggered = 0;
+
+  // 0. Mark devices that stopped checking in as offline
+  sweepStaleDeviceStatus();
 
   // 1. Clear expired per-device maintenance_until flags & deactivate (do NOT delete!) completed maintenance windows
   try {

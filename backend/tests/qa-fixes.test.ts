@@ -111,3 +111,26 @@ test('Linux installer verifies enrollment and agent health before reporting succ
   assert.doesNotMatch(script, /HOSTNAME_VAL="\$\(hostname\)"/, 'must not hard-require the hostname binary');
   assert.doesNotMatch(script, /MeshCentral binary download skipped/);
 });
+
+test('Stale device sweep marks devices that stopped checking in as offline', async () => {
+  const { db } = dbMod;
+  const sched = await import('../src/services/scheduler/index.js');
+  const tenantId = (await import('../src/db/index.js')).ensureDefaultClientTenant();
+  const ins = db.prepare(
+    `INSERT INTO devices (id, mesh_node_id, tenant_id, hostname, status, ws_connected, last_seen)
+     VALUES (?, ?, ?, ?, ?, ?, datetime('now', ?))`
+  );
+  ins.run('dev-sweep-stale', 'n1', tenantId, 'stale', 'online', 0, '-20 minutes');
+  ins.run('dev-sweep-fresh', 'n2', tenantId, 'fresh', 'online', 0, '-1 minutes');
+  ins.run('dev-sweep-ws', 'n3', tenantId, 'ws-live', 'online', 1, '-20 minutes');
+  ins.run('dev-sweep-iso', 'n4', tenantId, 'isolated', 'isolated', 0, '-20 minutes');
+
+  const res = sched.sweepStaleDeviceStatus(300);
+  assert.deepEqual(res.markedOffline, ['dev-sweep-stale']);
+  const status = (id: string) => (db.prepare('SELECT status FROM devices WHERE id = ?').get(id) as any).status;
+  assert.equal(status('dev-sweep-stale'), 'offline');
+  assert.equal(status('dev-sweep-fresh'), 'online');
+  assert.equal(status('dev-sweep-ws'), 'online');
+  assert.equal(status('dev-sweep-iso'), 'isolated');
+  assert.ok(sched.resolveOfflineThresholdSec() >= 300);
+});
