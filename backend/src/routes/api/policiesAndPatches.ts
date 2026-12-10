@@ -1129,7 +1129,9 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
         if (res.live) {
           dispatchedProbes++;
           const lines = res.output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-          const upsertDiscoveredPatch = (kbId: string, title: string, category: string, severity: string, cvss: number) => {
+          // No CVE/CVSS source exists yet, so cvss_score stays NULL instead of an invented constant;
+          // severity is the package manager's / vendor's own classification.
+          const upsertDiscoveredPatch = (kbId: string, title: string, category: string, severity: string, cvss: number | null = null) => {
             if (!kbId || kbId.startsWith('-')) return;
             const existing = db.prepare('SELECT id FROM patches WHERE device_id = ? AND kb_id = ? LIMIT 1').get(d.id, kbId);
             if (!existing) {
@@ -1149,11 +1151,11 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
                 const label = line.slice('* Label:'.length).trim();
                 const nextLine = lines[idx + 1] || '';
                 const rec = /Recommended:\s*YES/i.test(nextLine);
-                upsertDiscoveredPatch(label, label, 'macOS Software Update', rec ? 'Important' : 'Moderate', rec ? 7.5 : 4.5);
+                upsertDiscoveredPatch(label, label, 'macOS Software Update', rec ? 'Recommended' : 'Optional');
               } else if (line.startsWith('* ') && !line.startsWith('* Label:')) {
                 const pkgLabel = line.slice(2).trim();
                 if (pkgLabel && !/^no new software/i.test(pkgLabel)) {
-                  upsertDiscoveredPatch(pkgLabel, pkgLabel, 'macOS Software Update', 'Important', 7.2);
+                  upsertDiscoveredPatch(pkgLabel, pkgLabel, 'macOS Software Update', 'Unclassified');
                 }
               }
             }
@@ -1172,21 +1174,20 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
                   pkgName,
                   `${pkgName} -> ${verPart}`,
                   isSec ? 'Security Update' : 'Package Upgrade',
-                  isSec ? 'Important' : 'Moderate',
-                  isSec ? 7.5 : 4.2
+                  isSec ? 'Security' : 'Unclassified'
                 );
               } else if (line.startsWith('RPM|')) {
                 const parts = line.slice(4).trim().split(/\s+/);
                 const pkgName = (parts[0] || '').replace(/\.[^.]+$/, '');
                 const verPart = parts[1] || 'latest';
                 if (!pkgName || pkgName.startsWith('Obsoleting')) continue;
-                upsertDiscoveredPatch(pkgName, `${pkgName} -> ${verPart}`, 'RPM Package Upgrade', 'Moderate', 5.0);
+                upsertDiscoveredPatch(pkgName, `${pkgName} -> ${verPart}`, 'RPM Package Upgrade', 'Unclassified');
               } else if (line.startsWith('PAC|')) {
                 const parts = line.slice(4).trim().split(/\s+/);
                 const pkgName = parts[0] || '';
                 const verPart = parts[parts.length - 1] || 'latest';
                 if (!pkgName) continue;
-                upsertDiscoveredPatch(pkgName, `${pkgName} -> ${verPart}`, 'Package Upgrade', 'Moderate', 5.0);
+                upsertDiscoveredPatch(pkgName, `${pkgName} -> ${verPart}`, 'Package Upgrade', 'Unclassified');
               }
             } else if (d.os_type === 'windows' && line.includes('|')) {
               const [kb, title, sev] = line.split('|');
@@ -1195,8 +1196,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
                 kb.trim(),
                 title.trim(),
                 'Security Update',
-                sev?.trim() || 'Important',
-                sev?.trim() === 'Critical' ? 9.1 : 7.2
+                sev?.trim() || 'Unclassified'
               );
             }
           }

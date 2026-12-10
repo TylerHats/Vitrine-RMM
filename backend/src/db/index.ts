@@ -1337,6 +1337,11 @@ export function clearFabricatedHardwareDefaults(): void {
               WHERE ram_total_gb = 8 AND disk_total_gb = 256 AND disk_free_gb = 128
                 AND NOT EXISTS (SELECT 1 FROM device_telemetry_history t WHERE t.device_id = devices.id)`);
   } catch {}
+  // Patch scans used to store invented CVSS constants (no CVE source behind them).
+  try {
+    db.exec(`UPDATE patches SET cvss_score = NULL
+              WHERE cve_id IS NULL AND cvss_score IN (9.1, 7.5, 7.2, 5.0, 4.5, 4.2)`);
+  } catch {}
 }
 
 export function runDatabaseMigrations() {
