@@ -98,11 +98,11 @@ export function createGlassmorphicEmailHtml(brandName: string, payload: EmailPay
     <div class="content">
       <div class="headline">${safeHeadline}</div>
       <p>${safeBody}</p>
-      ${safeDevice ? `<div class="meta-box">Target Endpoint: ${safeDevice}<br/>Status: Monitored via Vitrine RMM Control Plane</div>` : ''}
+      ${safeDevice ? `<div class="meta-box">Device: ${safeDevice}</div>` : ''}
     </div>
     <div class="footer">
-      Sent automatically by ${safeBrand} Event Watcher (v${APP_VERSION})<br/>
-      To manage alert subscriptions, visit your Vitrine Policy Hierarchy dashboard.
+      This message was sent automatically by ${safeBrand}.<br/>
+      To change who receives these emails, update the notification settings in ${safeBrand}.
     </div>
   </div>
 </body>
@@ -278,7 +278,7 @@ async function dispatchMailOverTransport(
     const cleanSubject = sanitizeHeaderValue(payload.subject);
     const html = createGlassmorphicEmailHtml(brandName, payload);
     const plainText = `${cleanSubject}\n\n${payload.bodyContent}\n\n${
-      payload.targetDevice ? `Target Endpoint: ${payload.targetDevice}\n` : ''
+      payload.targetDevice ? `Device: ${payload.targetDevice}\n` : ''
     }-- Sent by ${brandName}`;
 
     const info = await transporter.sendMail({
@@ -479,18 +479,22 @@ export async function sendHealthDigestSummaryIfDue(force = false): Promise<{
     const openAlerts = (db.prepare("SELECT COUNT(*) as c FROM alert_incidents WHERE status != 'resolved'").get() as any)?.c || 0;
     const failedBackups = (db.prepare("SELECT COUNT(*) as c FROM device_backup_jobs WHERE LOWER(status) LIKE '%fail%' AND datetime(COALESCE(NULLIF(NULLIF(started_at, ''), '1970-01-01T00:00:00Z'), executed_at)) >= datetime('now', '-24 hours')").get() as any)?.c || 0;
 
+    const digestBrand =
+      String((db.prepare('SELECT brand_name FROM settings WHERE id = 1').get() as any)?.brand_name || '').trim() || 'Vitrine RMM';
     const summaryBody = [
-      `Fleet Summary (${schedule.toUpperCase()} Digest):`,
-      `- Active Managed Endpoints: ${totalDevices}`,
-      `- Offline Servers (${offlineServers.length}): ${offlineServers.slice(0, 8).map((s) => s.hostname).join(', ') || 'None'}`,
-      `- Open Critical Alerts: ${openCritical} (${openAlerts} total open incidents)`,
-      `- Endpoints Pending Reboot: ${pendingReboots}`,
-      `- Failed Backups (24h): ${failedBackups}`
+      `Here is your ${schedule === 'weekly' ? 'weekly' : 'daily'} summary:`,
+      `- Managed devices: ${totalDevices}`,
+      `- Servers offline (${offlineServers.length}): ${
+        offlineServers.slice(0, 8).map((s) => s.hostname).join(', ') || 'none'
+      }${offlineServers.length > 8 ? `, and ${offlineServers.length - 8} more` : ''}`,
+      `- Open critical alerts: ${openCritical} (${openAlerts} open alerts in total)`,
+      `- Devices waiting for a restart: ${pendingReboots}`,
+      `- Failed backups in the last 24 hours: ${failedBackups}`
     ].join('\n');
 
     const res = await sendAlertEmailUsingStoredSettings({
-      subject: `[Vitrine RMM] ${schedule === 'weekly' ? 'Weekly' : 'Daily'} Fleet Health Digest`,
-      headline: `Fleet Health Digest — ${new Date().toLocaleDateString()}`,
+      subject: `[${digestBrand}] ${schedule === 'weekly' ? 'Weekly' : 'Daily'} health summary`,
+      headline: `Health summary for ${new Date().toLocaleDateString()}`,
       bodyContent: summaryBody,
       severity: openCritical > 0 || offlineServers.length > 0 ? 'Warning' : 'Info',
       explicitRecipients: targets

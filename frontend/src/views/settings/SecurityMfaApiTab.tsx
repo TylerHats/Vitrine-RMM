@@ -15,6 +15,7 @@ import {
 import { copyToClipboard } from '../../utils/clipboard.js';
 import { ALL_GRANULAR_PERMISSIONS } from '../../utils/permissions.js';
 import { DualControlSection } from './DualControlSection.js';
+import { VulnerabilityChecksSection } from './VulnerabilityChecksSection.js';
 import { extractApiError, formatSafeLocaleDate, getErrorMessage, isErrorMessage } from './helpers.js';
 import { SectionHeader } from './SectionHeader.js';
 import type { SecurityMfaApiTabProps } from './types.js';
@@ -626,6 +627,7 @@ export const SecurityMfaApiTab: React.FC<SecurityMfaApiTabProps> = ({
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem', marginTop: '1.5rem' }}>
         <DualControlSection requestMfaRetry={requestMfaRetry} requestConfirm={requestConfirm} />
+        <VulnerabilityChecksSection />
 
         {/* WORM SIEM Streaming & External Audit Chain Anchoring */}
         <div className="glass-card" id="siem-audit-anchor-card" style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>

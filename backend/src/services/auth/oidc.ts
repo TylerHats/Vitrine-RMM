@@ -543,7 +543,7 @@ export async function completeOidcCallback(params: {
   // 2. First-time linking: strictly verified full email match ONLY (never username or local-part!)
   if (!existing && email) {
     if (!emailVerified) {
-      throw new Error('OIDC email address is not marked as verified (email_verified=true required).');
+      throw new Error('Your identity provider did not mark this email address as verified (email_verified=true is required). In Authentik, add a scope mapping for the email scope that returns email_verified: True.');
     }
     const byEmail = db
       .prepare(

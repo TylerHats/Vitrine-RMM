@@ -1981,7 +1981,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         {(!d.lifecycle_state || d.lifecycle_state === 'active') && (
                           <button
                             className={`btn-glass btn-icon ${d.quarantined ? 'btn-danger' : ''}`}
-                            title={d.quarantined ? 'Isolated: Click to restore network' : 'One-Click Cyber Isolation'}
+                            title={d.quarantined ? 'Isolated: Click to restore network' : 'Isolate this device from the network'}
                             onClick={() => onOpenQuarantine(d)}
                             id={`btn-quarantine-${d.id}`}
                           >

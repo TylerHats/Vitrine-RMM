@@ -56,7 +56,8 @@ import { dispatchAmtPowerAction } from '../../services/amt/wsmanClient.js';
 import {
   enqueueDeviceVulnerabilityCheck,
   getDeviceVulnerabilityStatus,
-  isOsvEnabled
+  isOsvEnabled,
+  osvDisabledMessage
 } from '../../services/vulnerability/osv.js';
 import {
   safeJsonParse,
@@ -1971,7 +1972,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
     if (!isOsvEnabled()) {
-      return reply.status(409).send({ error: 'CVE checks are turned off on this server (VITRINE_OSV_ENABLED=false).' });
+      return reply.status(409).send({ error: osvDisabledMessage() });
     }
     const queued = enqueueDeviceVulnerabilityCheck(id, true);
     return reply.status(202).send({ queued, status: getDeviceVulnerabilityStatus(id) });

@@ -754,10 +754,11 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
       { host, port, user, pass, from, tls, secure } as any,
       {
         to,
-        subject: 'Vitrine RMM Test Notification — Outbound SMTP Verified',
-        headline: 'Outbound SMTP Alerting Active',
-        bodyContent:
-          'This test message confirms that your Vitrine RMM control plane can deliver outbound alert notifications.',
+        subject: `${String(stored.brand_name || '').trim() || 'Vitrine RMM'} test email`,
+        headline: 'Email delivery is working',
+        bodyContent: `This test message confirms that ${
+          String(stored.brand_name || '').trim() || 'Vitrine RMM'
+        } can send email alerts through your mail server.`,
         severity: 'Info'
       }
     );
