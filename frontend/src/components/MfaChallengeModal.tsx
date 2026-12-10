@@ -52,7 +52,9 @@ const MfaChallengeModalDialog: React.FC<Omit<MfaChallengeModalProps, 'isOpen'>> 
           window.clearInterval(timer);
           try {
             popupRef.current?.close();
-          } catch {}
+          } catch {
+            // The pop-up may already be closed or on another origin.
+          }
           setWaitingForSso(false);
           onSuccess();
           onClose();
@@ -61,7 +63,9 @@ const MfaChallengeModalDialog: React.FC<Omit<MfaChallengeModalProps, 'isOpen'>> 
           setWaitingForSso(false);
           setError('The sign-in window was closed before you finished. Try again.');
         }
-      } catch {}
+      } catch {
+        // Network hiccup: keep polling until the pop-up closes.
+      }
     }, 1500);
     return () => window.clearInterval(timer);
   }, [waitingForSso, onSuccess, onClose]);
