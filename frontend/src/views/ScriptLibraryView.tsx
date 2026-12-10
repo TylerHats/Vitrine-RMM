@@ -116,6 +116,13 @@ function normalizeScriptApprovalMode(raw?: string | null): ScriptApprovalMode {
   return 'inherit';
 }
 
+/** Mirrors the server's clampScriptTimeoutSec (5 to 3600 seconds, default 300). */
+function clampTimeoutSec(raw: number): number {
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n) || n <= 0) return 300;
+  return Math.min(3600, Math.max(5, n));
+}
+
 export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, currentUser }) => {
   const canMutate = canMutateFleet(currentUser);
   const normalizedUserRole = String(currentUser?.role || '').trim().toLowerCase();
@@ -190,6 +197,8 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
   const [savingApprovalPolicy, setSavingApprovalPolicy] = useState(false);
   const [customFields, setCustomFields] = useState<CustomFieldDefinition[]>([]);
   const [newCfKey, setNewCfKey] = useState('');
+  const [newTimeoutSec, setNewTimeoutSec] = useState(300);
+  const [editTimeoutSec, setEditTimeoutSec] = useState(300);
   const [newCfMode, setNewCfMode] = useState<'markers' | 'json' | 'regex' | 'raw'>('markers');
   const [newCfPattern, setNewCfPattern] = useState('');
   const [editCfKey, setEditCfKey] = useState('');
@@ -253,6 +262,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
     setEditApprovalMode(normalizeScriptApprovalMode(script?.approval_mode));
     setEditApprovalRequiredCount(Math.max(1, Number(script?.approval_required_count) || 1));
     setEditCfKey(script?.custom_field_key || '');
+    setEditTimeoutSec(script?.timeout_sec || 300);
     setEditCfMode(
       script?.custom_field_mode === 'json' ||
       script?.custom_field_mode === 'regex' ||
@@ -395,6 +405,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
       const payload: Partial<ScriptItem> & { change_note?: string } = {
         code: editedCodeBuffer,
         custom_field_key: editCfKey.trim(),
+        timeout_sec: clampTimeoutSec(editTimeoutSec),
         custom_field_mode: editCfMode,
         custom_field_pattern: editCfPattern,
         change_note: changeNoteBuffer.trim() || undefined
@@ -569,6 +580,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
         tenant_id: newScriptTenantId || null,
         parameters_schema: cleanParams.length > 0 ? cleanParams : undefined,
         custom_field_key: newCfKey.trim() || undefined,
+        timeout_sec: clampTimeoutSec(newTimeoutSec),
         custom_field_mode: newCfMode,
         custom_field_pattern: newCfPattern || undefined
       };
@@ -583,6 +595,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
       if (res.success) {
         setShowAddModal(false);
         setNewScriptName('');
+        setNewTimeoutSec(300);
         setNewScriptDesc('');
         setNewScriptCode('');
         setNewScriptTenantId('');
@@ -1186,6 +1199,21 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                       value={editedCodeBuffer}
                       onChange={(e) => setEditedCodeBuffer(e.target.value)}
                     />
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                      Time limit
+                      <input
+                        type="number"
+                        min={5}
+                        max={3600}
+                        step={5}
+                        className="glass-input"
+                        style={{ width: '6.5rem', fontSize: '0.76rem' }}
+                        value={editTimeoutSec}
+                        onChange={(e) => setEditTimeoutSec(Number(e.target.value) || 0)}
+                        onBlur={() => setEditTimeoutSec(clampTimeoutSec(editTimeoutSec))}
+                      />
+                      seconds (5 to 3600). The run is stopped and marked Timed Out after this.
+                    </label>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.85fr 1fr 1fr', gap: '0.5rem', background: 'rgba(56, 189, 248, 0.05)', padding: '0.65rem', borderRadius: '8px', border: '1px solid rgba(56, 189, 248, 0.2)' }}>
                       <input
                         type="text"
@@ -1924,6 +1952,23 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                   onChange={(e) => setNewScriptCode(e.target.value)}
                 />
               </div>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                      Time limit
+                      <input
+                        type="number"
+                        min={5}
+                        max={3600}
+                        step={5}
+                        className="glass-input"
+                        style={{ width: '6.5rem', fontSize: '0.76rem' }}
+                        value={newTimeoutSec}
+                        onChange={(e) => setNewTimeoutSec(Number(e.target.value) || 0)}
+                        onBlur={() => setNewTimeoutSec(clampTimeoutSec(newTimeoutSec))}
+                      />
+                      seconds (5 to 3600). The run is stopped and marked Timed Out after this.
+                    </label>
+
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.9fr 1fr', gap: '0.6rem', background: 'rgba(56, 189, 248, 0.05)', padding: '0.65rem', borderRadius: '8px', border: '1px solid rgba(56, 189, 248, 0.2)' }}>
                 <input
