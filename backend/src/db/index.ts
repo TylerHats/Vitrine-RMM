@@ -1915,6 +1915,7 @@ export function runDatabaseMigrations() {
   safeAddColumn('software_inventory', 'cve_checked_at TEXT');
   safeAddColumn('software_inventory', 'cve_ecosystem TEXT');
   safeAddColumn('software_inventory', 'cve_details_json TEXT');
+  safeAddColumn('settings', 'osv_checks_enabled INTEGER NOT NULL DEFAULT 1');
   db.exec(`
     CREATE TABLE IF NOT EXISTS osv_query_cache (
       cache_key TEXT PRIMARY KEY,

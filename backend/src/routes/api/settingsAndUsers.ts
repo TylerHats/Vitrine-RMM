@@ -1,4 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import {
+  getOsvAdminSetting,
+  isOsvEnabled,
+  isOsvForcedOffByEnv,
+  setOsvAdminSetting
+} from '../../services/vulnerability/osv.js';
 import crypto from 'crypto';
 import { db, seedDemoDataset } from '../../db/index.js';
 import { meshBridge } from '../../services/meshcentral/index.js';
@@ -978,6 +984,31 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
   };
   server.post('/api/settings', handleSaveSettings);
   server.put('/api/settings', handleSaveSettings);
+
+  // OSV.dev CVE checks: on/off switch for the whole server (VITRINE_OSV_ENABLED=false still forces off).
+  const osvSettingPayload = () => ({
+    enabled: isOsvEnabled(),
+    settingEnabled: getOsvAdminSetting(),
+    forcedOffByEnv: isOsvForcedOffByEnv(),
+    explanation:
+      'When on, the server sends the names and versions of installed Linux packages to OSV.dev (a free vulnerability database run by Google) to look up known CVEs. Device names, IP addresses and client details are not sent.'
+  });
+  server.get('/api/settings/vulnerability-checks', async () => osvSettingPayload());
+  server.put('/api/settings/vulnerability-checks', async (request, reply) => {
+    const user = request.auth?.user;
+    if (!isSuperAdminRole(user?.role) || request.auth?.isApiKey || user?.is_api_key) {
+      return reply.status(403).send({ error: 'Only a super admin can change CVE check settings.' });
+    }
+    const body = (request.body || {}) as { enabled?: unknown };
+    if (typeof body.enabled !== 'boolean') {
+      return reply.status(400).send({ error: 'enabled must be true or false.' });
+    }
+    setOsvAdminSetting(body.enabled);
+    db.prepare(
+      `INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'CVE Check Setting Changed', ?)`
+    ).run(`aud-osv-${crypto.randomUUID()}`, String(user?.username || 'unknown'), `OSV.dev CVE checks turned ${body.enabled ? 'on' : 'off'}`);
+    return osvSettingPayload();
+  });
 
   server.post('/api/settings/siem/test', async (request, reply) => {
     const user = request.auth?.user;
