@@ -954,6 +954,15 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const { id } = request.params as { id: string };
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
+    if (access.device.status !== 'online' && access.device.status !== 'isolated') {
+      // Don't return a cached list for a device that can't be asked right now.
+      reply.header('X-Vitrine-Tool-Status', 'offline');
+      return reply.status(503).send({
+        offline: true,
+        code: 'DEVICE_OFFLINE',
+        error: `${access.device.hostname || 'This device'} is offline. The process list is only available while the device is online.`
+      });
+    }
     const procs = await meshBridge.getProcesses(id);
     setBackgroundToolHeaders(
       reply,
