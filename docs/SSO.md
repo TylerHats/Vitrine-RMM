@@ -40,6 +40,9 @@ Under **SSO groups and roles** you can set someone's role from their groups or o
 - **Super admin accounts are never changed by rules, and a rule cannot make someone a super admin.** Super admin changes go through Vitrine's dual-control approval.
 - When no rule matches, you can **keep** the role set in Vitrine (the default) or **refuse** SSO sign-in.
 - Every change made by a rule is written to the audit log, and the person gets an email about it.
+- **A role set by hand wins.** When a super admin changes someone's role, client or custom role in Vitrine, that person is marked "Set by hand" and SSO rules no longer change them, whether the rule would give more or less access. In **Settings → Team**, use **Return to SSO** to hand the role back to the rules. Both actions are audited. Only super admins can change roles, create accounts or edit custom roles.
+- **Create accounts on first sign-in (off by default).** When switched on, a person whose email is verified by the provider and who matches a rule gets an account the first time they sign in, with the rule's role. The account has no password and can never be a super admin. People who match no rule are still refused.
+- **Unlock time.** Super admins can set how long protected actions stay unlocked after the provider re-check (1 to 30 minutes, default 5). Changes are audited.
 
 ## Signing out
 

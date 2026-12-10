@@ -2529,6 +2529,9 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
   });
 
   server.post('/api/roles', async (request, reply) => {
+    if (!isSuperAdminRole(String(request.auth?.user?.role || ''))) {
+      return reply.status(403).send({ error: 'Only super admins can create, change or delete custom roles.' });
+    }
     if (!requireParityStepUpMfa(request, reply)) return;
     const body = (request.body || {}) as {
       name?: string;
@@ -2573,6 +2576,9 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
   });
 
   server.put('/api/roles/:id', async (request, reply) => {
+    if (!isSuperAdminRole(String(request.auth?.user?.role || ''))) {
+      return reply.status(403).send({ error: 'Only super admins can create, change or delete custom roles.' });
+    }
     if (!requireParityStepUpMfa(request, reply)) return;
     const { id } = request.params as { id: string };
     const existing = db.prepare('SELECT * FROM custom_roles WHERE id = ?').get(id) as any;
@@ -2661,6 +2667,9 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
   });
 
   server.delete('/api/roles/:id', async (request, reply) => {
+    if (!isSuperAdminRole(String(request.auth?.user?.role || ''))) {
+      return reply.status(403).send({ error: 'Only super admins can create, change or delete custom roles.' });
+    }
     if (!requireParityStepUpMfa(request, reply)) return;
     const { id } = request.params as { id: string };
     const existing = db.prepare('SELECT * FROM custom_roles WHERE id = ?').get(id) as any;

@@ -124,6 +124,9 @@ import {
   getOidcRoleMappingConfig,
   validateOidcRoleMappingRules,
   OIDC_MAPPABLE_ROLES,
+  getOidcStepUpWindowMs,
+  OIDC_STEPUP_MIN_MIN,
+  OIDC_STEPUP_MAX_MIN,
   resolveRequestOrigin as resolveOidcRequestOrigin
 } from '../../services/auth/oidc.js';
 
@@ -226,6 +229,20 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     ) {
       revokeUserSessions(params.id);
       bumpAuthEpoch();
+    }
+
+    const accessChanged =
+      params.nextRole !== params.existing.role ||
+      params.nextTenantId !== (params.existing.tenant_id ?? null) ||
+      params.nextCustomRoleId !== (params.existing.custom_role_id ?? null);
+    if (accessChanged) {
+      // A role set by hand now takes priority over SSO group mapping until cleared.
+      db.prepare('UPDATE users SET role_manual = 1 WHERE id = ?').run(params.id);
+      db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'User Role Set Manually', ?)`).run(
+        `aud-rolemanual-${crypto.randomUUID()}`,
+        params.actorUsername,
+        `'${params.existing.username}': ${params.existing.role}${params.existing.tenant_id ? ` (${params.existing.tenant_id})` : ''} -> ${params.nextRole}${params.nextTenantId ? ` (${params.nextTenantId})` : ''}. SSO groups will no longer change this role until it is returned to SSO.`
+      );
     }
 
     db.prepare(`
@@ -1024,11 +1041,20 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       'When on, the server sends the names and versions of installed Linux packages to OSV.dev (a free vulnerability database run by Google) to look up known CVEs. Device names, IP addresses and client details are not sent.'
   });
   // SSO group / claim -> role mapping (Settings > SSO)
-  server.get('/api/settings/sso-role-mapping', async () => {
-    const cfg = getOidcRoleMappingConfig();
-    const rp = db.prepare('SELECT oidc_rp_logout_enabled FROM settings WHERE id = 1').get() as any;
-    return { ...cfg, rpLogoutEnabled: rp?.oidc_rp_logout_enabled !== 0, mappableRoles: Array.from(OIDC_MAPPABLE_ROLES) };
-  });
+  const ssoSettingsPayload = () => {
+    const row = (db.prepare('SELECT oidc_rp_logout_enabled, oidc_jit_enabled FROM settings WHERE id = 1').get() || {}) as any;
+    return {
+      ...getOidcRoleMappingConfig(),
+      rpLogoutEnabled: row.oidc_rp_logout_enabled !== 0,
+      jitEnabled: Boolean(row.oidc_jit_enabled),
+      stepUpWindowMinutes: Math.round(getOidcStepUpWindowMs() / 60000),
+      stepUpMinMinutes: OIDC_STEPUP_MIN_MIN,
+      stepUpMaxMinutes: OIDC_STEPUP_MAX_MIN,
+      mappableRoles: Array.from(OIDC_MAPPABLE_ROLES)
+    };
+  };
+
+  server.get('/api/settings/sso-role-mapping', async () => ssoSettingsPayload());
 
   server.put('/api/settings/sso-role-mapping', async (request, reply) => {
     if (request.auth?.isApiKey || !isSuperAdminRole(String(request.auth?.user?.role || ''))) {
@@ -1037,26 +1063,63 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     if (!requireStepUpMfaIfEnforced(request, reply, null)) {
       return reply;
     }
-    const body = (request.body || {}) as { enabled?: boolean; rules?: unknown; noMatch?: string; rpLogoutEnabled?: boolean };
-    const current = getOidcRoleMappingConfig();
-    let rules = current.rules;
+    const body = (request.body || {}) as {
+      enabled?: boolean;
+      rules?: unknown;
+      noMatch?: string;
+      rpLogoutEnabled?: boolean;
+      jitEnabled?: boolean;
+      stepUpWindowMinutes?: number;
+    };
+    const before = ssoSettingsPayload();
+    let rules = before.rules;
     if (body.rules !== undefined) {
       const v = validateOidcRoleMappingRules(body.rules);
       if (v.error) return reply.status(400).send({ error: v.error });
       rules = v.rules;
     }
-    const enabled = body.enabled !== undefined ? Boolean(body.enabled) : current.enabled;
-    const noMatch = body.noMatch === 'deny' ? 'deny' : body.noMatch === 'keep' ? 'keep' : current.noMatch;
+    let windowMin = before.stepUpWindowMinutes;
+    if (body.stepUpWindowMinutes !== undefined) {
+      const n = Number(body.stepUpWindowMinutes);
+      if (!Number.isInteger(n) || n < OIDC_STEPUP_MIN_MIN || n > OIDC_STEPUP_MAX_MIN) {
+        return reply.status(400).send({ error: `The unlock time must be a whole number of minutes from ${OIDC_STEPUP_MIN_MIN} to ${OIDC_STEPUP_MAX_MIN}.` });
+      }
+      windowMin = n;
+    }
+    const enabled = body.enabled !== undefined ? Boolean(body.enabled) : before.enabled;
+    const noMatch = body.noMatch === 'deny' ? 'deny' : body.noMatch === 'keep' ? 'keep' : before.noMatch;
+    const jit = body.jitEnabled !== undefined ? Boolean(body.jitEnabled) : before.jitEnabled;
     db.prepare(
-      'UPDATE settings SET oidc_role_mapping_enabled = ?, oidc_role_mapping_json = ?, oidc_role_mapping_no_match = ?, oidc_rp_logout_enabled = COALESCE(?, oidc_rp_logout_enabled) WHERE id = 1'
-    ).run(enabled ? 1 : 0, JSON.stringify(rules), noMatch, body.rpLogoutEnabled === undefined ? null : body.rpLogoutEnabled ? 1 : 0);
-    db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'SSO Role Mapping Updated', ?)`).run(
-      `aud-ssomap-${crypto.randomUUID()}`,
+      'UPDATE settings SET oidc_role_mapping_enabled = ?, oidc_role_mapping_json = ?, oidc_role_mapping_no_match = ?, oidc_rp_logout_enabled = COALESCE(?, oidc_rp_logout_enabled), oidc_jit_enabled = ?, oidc_stepup_window_min = ? WHERE id = 1'
+    ).run(enabled ? 1 : 0, JSON.stringify(rules), noMatch, body.rpLogoutEnabled === undefined ? null : body.rpLogoutEnabled ? 1 : 0, jit ? 1 : 0, windowMin);
+    const audit = (action: string, details: string) =>
+      db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, ?, ?)`).run(`aud-sso-${crypto.randomUUID()}`, getActorUsername(request), action, details);
+    audit('SSO Role Mapping Updated', `Mapping ${enabled ? 'on' : 'off'}, ${rules.length} rule(s), no match: ${noMatch}.`);
+    if (jit !== before.jitEnabled) {
+      audit('SSO Account Creation Setting Changed', `Creating accounts on first SSO sign-in (for people who match a rule) was turned ${jit ? 'on' : 'off'}.`);
+    }
+    if (windowMin !== before.stepUpWindowMinutes) {
+      audit('SSO Unlock Time Changed', `The time protected actions stay unlocked after an SSO re-check changed from ${before.stepUpWindowMinutes} to ${windowMin} minutes.`);
+    }
+    return { success: true, ...ssoSettingsPayload() };
+  });
+
+  // Hand the role back to SSO groups after a super admin had set it manually.
+  server.post('/api/users/:id/clear-role-override', async (request, reply) => {
+    if (request.auth?.isApiKey || !isSuperAdminRole(String(request.auth?.user?.role || ''))) {
+      return reply.status(403).send({ error: 'Only super admins can change how a person\'s role is managed.' });
+    }
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) return reply;
+    const { id } = request.params as { id: string };
+    const u = db.prepare('SELECT id, username, role_manual FROM users WHERE id = ?').get(id) as any;
+    if (!u) return reply.status(404).send({ error: 'User not found' });
+    db.prepare('UPDATE users SET role_manual = 0 WHERE id = ?').run(id);
+    db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'User Role Returned To SSO', ?)`).run(
+      `aud-rolemanual-${crypto.randomUUID()}`,
       getActorUsername(request),
-      `Mapping ${enabled ? 'on' : 'off'}, ${rules.length} rule(s), no match: ${noMatch}.`
+      `'${u.username}': the role is managed by SSO groups again (it was ${u.role_manual ? 'set by hand' : 'already SSO-managed'}).`
     );
-    const rp = db.prepare('SELECT oidc_rp_logout_enabled FROM settings WHERE id = 1').get() as any;
-    return { success: true, ...getOidcRoleMappingConfig(), rpLogoutEnabled: rp?.oidc_rp_logout_enabled !== 0, mappableRoles: Array.from(OIDC_MAPPABLE_ROLES) };
+    return { success: true, user: sanitizeUserRowForResponse(db.prepare('SELECT * FROM users WHERE id = ?').get(id)) };
   });
 
   server.get('/api/settings/vulnerability-checks', async () => osvSettingPayload());
@@ -1219,6 +1282,9 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
   });
 
   server.post('/api/users', async (request, reply) => {
+    if (!isSuperAdminRole(String(request.auth?.user?.role || ''))) {
+      return reply.status(403).send({ error: 'Only super admins can create accounts or choose their role.' });
+    }
     if (!requireStepUpMfaIfEnforced(request, reply, null)) {
       return reply;
     }
@@ -1349,6 +1415,9 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
   });
 
   server.put('/api/users/:id', async (request, reply) => {
+    if (!isSuperAdminRole(String(request.auth?.user?.role || ''))) {
+      return reply.status(403).send({ error: 'Only super admins can change a person\'s account, role or client.' });
+    }
     if (!requireStepUpMfaIfEnforced(request, reply, null)) {
       return reply;
     }

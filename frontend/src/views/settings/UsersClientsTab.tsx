@@ -21,6 +21,7 @@ import {
   offboardTenant,
   reactivateTenant,
   resetUserMfa,
+  clearUserRoleOverride,
   revokeActiveSession,
   updateCustomRole,
   updateSiteRelays,
@@ -235,6 +236,29 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
       }
     } catch (err: unknown) {
       setUserNotice(`Failed to reset MFA: ${getErrorMessage(err)}`);
+    }
+  };
+
+  const executeClearRoleOverride = async (userId: string, username: string) => {
+    setUserNotice(null);
+    try {
+      const res = await clearUserRoleOverride(userId);
+      if (res.mfaRequired) {
+        requestMfaRetry({
+          title: `Step-Up MFA: Return ${username} to SSO groups`,
+          secretType: 'rbac_clear_role_override',
+          onVerified: () => executeClearRoleOverride(userId, username)
+        });
+        return;
+      }
+      setUserNotice(
+        res.success
+          ? `✓ ${username}'s role is now managed by SSO groups again. It updates the next time they sign in with SSO.`
+          : `Failed: ${res.error || 'Unknown error'}`
+      );
+      if (res.success) await refreshResources(['users']);
+    } catch (err: unknown) {
+      setUserNotice(`Failed: ${getErrorMessage(err)}`);
     }
   };
 
@@ -698,6 +722,21 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
                           {u.custom_role_name && (
                             <div style={{ fontSize: '0.66rem', color: 'var(--primary)', marginTop: '0.15rem' }}>
                               +{u.custom_role_name}
+                            </div>
+                          )}
+                          {u.oidc_issuer && (
+                            <div style={{ fontSize: '0.66rem', color: 'var(--text-dim)', marginTop: '0.15rem' }}>
+                              {u.role_manual ? 'Set by hand (SSO groups ignored)' : 'Managed by SSO groups'}
+                              {u.role_manual ? (
+                                <button
+                                  type="button"
+                                  className="btn-link"
+                                  style={{ background: 'none', border: 'none', color: 'var(--primary)', cursor: 'pointer', fontSize: '0.66rem', marginLeft: '0.3rem' }}
+                                  onClick={() => void executeClearRoleOverride(u.id, u.username)}
+                                >
+                                  Return to SSO
+                                </button>
+                              ) : null}
                             </div>
                           )}
                         </td>

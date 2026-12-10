@@ -1925,6 +1925,10 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', 'oidc_role_mapping_json TEXT');
   safeAddColumn('settings', "oidc_role_mapping_no_match TEXT NOT NULL DEFAULT 'keep'");
   safeAddColumn('settings', 'oidc_rp_logout_enabled INTEGER NOT NULL DEFAULT 1');
+  // 1 = a super admin set this person's role by hand, so SSO group mapping must not change it.
+  safeAddColumn('users', 'role_manual INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('settings', 'oidc_jit_enabled INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('settings', 'oidc_stepup_window_min INTEGER NOT NULL DEFAULT 5');
   // One-time links for password reset and user invites (only a SHA-256 of the token is stored).
   db.exec(`
     CREATE TABLE IF NOT EXISTS user_email_tokens (

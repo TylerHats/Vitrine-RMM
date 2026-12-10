@@ -116,3 +116,42 @@ test('open incidents remind once a day by default', () => {
   assert.equal(policy.resolveAlertReminderMs(), 4 * 3600 * 1000);
   delete process.env.VITRINE_ALERT_REMINDER_HOURS;
 });
+
+test('a role set by hand wins over SSO mapping, both higher and lower', () => {
+  dbMod.db.prepare("INSERT INTO users (id, username, email, role, password_hash, role_manual) VALUES ('u-man', 'u-man', 'man@example.com', 'auditor', 'x', 1)").run();
+  const u = dbMod.db.prepare("SELECT * FROM users WHERE id = 'u-man'").get() as any;
+  const rules = cfg([{ claim: 'groups', value: 'g', role: 'technician' }], 'deny');
+  const r = oidc.applyOidcRoleMapping(u, { groups: ['g'] }, rules);
+  assert.equal(r.change, undefined);
+  assert.equal(r.denied, undefined);
+  assert.equal((dbMod.db.prepare("SELECT role FROM users WHERE id = 'u-man'").get() as any).role, 'auditor');
+  dbMod.db.prepare("UPDATE users SET role_manual = 0 WHERE id = 'u-man'").run();
+  const r2 = oidc.applyOidcRoleMapping({ ...u, role: 'auditor' }, { groups: ['g'] }, rules);
+  assert.equal(r2.change?.toRole, 'technician');
+});
+
+test('just-in-time account creation is off by default, needs a rule, and never creates a super admin', () => {
+  const claims = { groups: ['jit-group'], preferred_username: 'jit.person' };
+  const rulesJson = JSON.stringify([{ claim: 'groups', value: 'jit-group', role: 'technician' }]);
+  dbMod.db.prepare('UPDATE settings SET oidc_role_mapping_enabled = 1, oidc_role_mapping_json = ? WHERE id = 1').run(rulesJson);
+  assert.equal(oidc.createJitAccountIfAllowed('jit@example.com', claims, 'https://idp', 'sub1').user, undefined, 'off by default');
+  dbMod.db.prepare('UPDATE settings SET oidc_jit_enabled = 1 WHERE id = 1').run();
+  assert.equal(oidc.createJitAccountIfAllowed('x@example.com', { groups: ['nope'] }, 'https://idp', 'sub0').user, undefined, 'no rule match');
+  const made = oidc.createJitAccountIfAllowed('jit@example.com', claims, 'https://idp', 'sub1').user;
+  assert.equal(made.role, 'technician');
+  assert.equal(made.username, 'jit.person');
+  assert.equal((dbMod.db.prepare('SELECT password_hash FROM users WHERE id = ?').get(made.id) as any).password_hash, null);
+  const second = oidc.createJitAccountIfAllowed('jit2@example.com', claims, 'https://idp', 'sub2').user;
+  assert.equal(second.username, 'jit.person2');
+  dbMod.db.prepare("UPDATE settings SET oidc_role_mapping_json = ? WHERE id = 1").run(JSON.stringify([{ claim: 'groups', value: 'jit-group', role: 'msp_super_admin' }]));
+  assert.equal(oidc.createJitAccountIfAllowed('boss@example.com', claims, 'https://idp', 'sub3').user, undefined);
+});
+
+test('the unlock window is clamped to 1-30 minutes', () => {
+  dbMod.db.prepare('UPDATE settings SET oidc_stepup_window_min = 12 WHERE id = 1').run();
+  assert.equal(oidc.getOidcStepUpWindowMs(), 12 * 60000);
+  dbMod.db.prepare('UPDATE settings SET oidc_stepup_window_min = 999 WHERE id = 1').run();
+  assert.equal(oidc.getOidcStepUpWindowMs(), 30 * 60000);
+  dbMod.db.prepare('UPDATE settings SET oidc_stepup_window_min = 0 WHERE id = 1').run();
+  assert.equal(oidc.getOidcStepUpWindowMs(), 60000);
+});

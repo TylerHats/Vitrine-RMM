@@ -29,7 +29,19 @@ interface PendingPkceState {
 }
 
 /** How long a successful SSO step-up unlocks sensitive actions, and how old auth_time may be. */
-export const OIDC_STEPUP_WINDOW_MS = 5 * 60 * 1000;
+export const OIDC_STEPUP_DEFAULT_MIN = 5;
+export const OIDC_STEPUP_MIN_MIN = 1;
+export const OIDC_STEPUP_MAX_MIN = 30;
+/** Configured unlock window (Settings > SSO), clamped to 1-30 minutes. */
+export function getOidcStepUpWindowMs(): number {
+  let min = OIDC_STEPUP_DEFAULT_MIN;
+  try {
+    const row = db.prepare('SELECT oidc_stepup_window_min FROM settings WHERE id = 1').get() as any;
+    const v = Number(row?.oidc_stepup_window_min);
+    if (Number.isFinite(v)) min = Math.min(OIDC_STEPUP_MAX_MIN, Math.max(OIDC_STEPUP_MIN_MIN, Math.round(v)));
+  } catch {}
+  return min * 60 * 1000;
+}
 export const OIDC_STEPUP_MAX_AUTH_AGE_SEC = 120;
 
 const PKCE_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -462,6 +474,7 @@ export interface OidcCallbackResult {
   freshAuth: boolean;
   roleChange?: { fromRole: string; toRole: string; fromTenant: string | null; toTenant: string | null; rule: string } | null;
   firstLink?: boolean;
+  createdAccount?: boolean;
 }
 
 export async function completeOidcCallback(params: { code: string; state: string }): Promise<AuthenticatedUser> {
@@ -581,7 +594,7 @@ export async function completeOidcCallbackDetailed(params: {
     db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'SSO Step-Up Verified', ?)`).run(
       `aud-oidc-stepup-${crypto.randomUUID()}`,
       bound.username,
-      `Re-authenticated with ${issuer} (auth_time ${new Date(authTime * 1000).toISOString()}) to unlock sensitive actions for ${Math.round(OIDC_STEPUP_WINDOW_MS / 60000)} minutes.`
+      `Re-authenticated with ${issuer} (auth_time ${new Date(authTime * 1000).toISOString()}) to unlock sensitive actions for ${Math.round(getOidcStepUpWindowMs() / 60000)} minutes.`
     );
     return {
       mode: 'stepup',
@@ -603,6 +616,7 @@ export async function completeOidcCallbackDetailed(params: {
   const emailVerified = idEmail ? idEmailVerified : uiEmail ? uiEmailVerified : false;
 
   let firstLink = false;
+  let createdAccount = false;
   // 1. Primary lookup: immutable (oidc_issuer, oidc_sub) binding
   let existing = db
     .prepare(
@@ -628,6 +642,15 @@ export async function completeOidcCallbackDetailed(params: {
       db.prepare('UPDATE users SET oidc_issuer = ?, oidc_sub = ? WHERE id = ?').run(issuer, subject, byEmail.id);
       existing = byEmail;
       firstLink = true;
+    }
+  }
+
+  if (!existing && email && emailVerified) {
+    const jit = createJitAccountIfAllowed(email, { ...(userinfoClaims || {}), ...idClaims }, issuer, subject);
+    if (jit.denied) throw new Error(jit.denied);
+    if (jit.user) {
+      existing = jit.user;
+      createdAccount = true;
     }
   }
 
@@ -662,7 +685,8 @@ export async function completeOidcCallbackDetailed(params: {
     idToken: tokenData.id_token,
     freshAuth,
     roleChange: mapping.change || null,
-    firstLink
+    firstLink,
+    createdAccount
   };
 }
 
@@ -766,6 +790,9 @@ export function applyOidcRoleMapping(
 ): { change?: OidcCallbackResult['roleChange']; denied?: string; matched?: OidcRoleMappingRule | null } {
   if (!cfg.enabled || cfg.rules.length === 0) return {};
   if (ELEVATED_ROLES.has(String(user.role))) return { matched: null };
+  // A role a super admin set by hand always wins over SSO groups, higher or lower.
+  const manual = db.prepare('SELECT role_manual FROM users WHERE id = ?').get(user.id) as any;
+  if (manual?.role_manual) return { matched: null };
   const rule = cfg.rules.find((r) => claimMatches(claims, r)) || null;
   if (!rule) {
     if (cfg.noMatch === 'deny') {
@@ -818,4 +845,48 @@ export async function buildOidcEndSessionUrl(idToken: string, postLogoutRedirect
   } catch {
     return null;
   }
+}
+
+
+/**
+ * Optional just-in-time account creation: when switched on, a person with a verified email who
+ * matches a mapping rule gets a Vitrine account on first SSO sign-in. The account has no
+ * password (SSO only) and can never be a super admin.
+ */
+export function createJitAccountIfAllowed(
+  email: string,
+  claims: Record<string, any>,
+  issuer: string,
+  subject: string
+): { user?: any; denied?: string } {
+  const row = db.prepare('SELECT oidc_jit_enabled FROM settings WHERE id = 1').get() as any;
+  if (!row?.oidc_jit_enabled) return {};
+  const cfg = getOidcRoleMappingConfig();
+  if (!cfg.enabled) return {};
+  const rule = cfg.rules.find((r) => claimMatches(claims, r));
+  if (!rule || !OIDC_MAPPABLE_ROLES.has(rule.role)) return {};
+  if (TENANT_SCOPED_ROLES.has(rule.role) && !rule.tenantId) {
+    return { denied: `The SSO rule for "${rule.value}" creates client accounts but has no client set. Ask your administrator to fix the rule.` };
+  }
+  let base = String(claims.preferred_username || '').trim() || email.split('@')[0];
+  base = base.replace(/[^A-Za-z0-9._@-]/g, '').slice(0, 60) || 'sso-user';
+  let username = base;
+  for (let i = 2; db.prepare('SELECT 1 FROM users WHERE LOWER(username) = LOWER(?)').get(username); i++) {
+    username = `${base}${i}`.slice(0, 64);
+    if (i > 500) return { denied: 'Could not choose a username for your new account. Ask your administrator.' };
+  }
+  const id = `u-${crypto.randomUUID().slice(0, 8)}`;
+  db.prepare(
+    `INSERT INTO users (id, username, email, role, tenant_id, custom_role_id, password_hash, totp_enabled, oidc_issuer, oidc_sub, role_manual)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, 0)`
+  ).run(id, username, email, rule.role, TENANT_SCOPED_ROLES.has(rule.role) ? rule.tenantId : null, rule.customRoleId || null, issuer, subject);
+  db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'SSO Account Created', ?)`).run(
+    `aud-oidc-jit-${crypto.randomUUID()}`,
+    username,
+    `Account created on first SSO sign-in (${issuer}) as ${rule.role}${rule.tenantId && TENANT_SCOPED_ROLES.has(rule.role) ? ` for ${rule.tenantId}` : ''} from rule ${rule.claim} = ${rule.value}. Email ${email} was verified by the provider.`
+  );
+  const created = db
+    .prepare('SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub FROM users WHERE id = ?')
+    .get(id);
+  return { user: created };
 }

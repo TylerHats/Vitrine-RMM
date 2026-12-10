@@ -148,6 +148,7 @@ export type AccountEventKind =
   | 'mfa_reset'
   | 'recovery_codes_regenerated'
   | 'sso_linked'
+  | 'sso_created'
   | 'role_changed'
   | 'email_changed'
   | 'account_removed';
@@ -197,6 +198,9 @@ export async function notifyAccountEvent(
         break;
       case 'sso_linked':
         r = await sendToUser(u.email, 'Single sign-on was connected to your account', 'Single sign-on was connected', `Your ${b} account "${u.username}" was signed in with single sign-on (SSO) for the first time on ${when}${where}. From now on you can use "Sign in with SSO".${notYou}`, { badge: 'Security' });
+        break;
+      case 'sso_created':
+        r = await sendToUser(u.email, 'Your account was created', `Welcome to ${b}`, `An account "${u.username}" was created for you in ${b} when you signed in with single sign-on (SSO) on ${when}${where}. Your access is ${friendlyRole(u.role)}${tenantName(u.tenant_id) ? ` for ${tenantName(u.tenant_id)}` : ''}. Use "Sign in with SSO" next time.${notYou}`, { badge: 'Account' });
         break;
       case 'role_changed': {
         const from = `${friendlyRole(ctx.fromRole)}${tenantName(ctx.fromTenant) ? ` for ${tenantName(ctx.fromTenant)}` : ''}`;

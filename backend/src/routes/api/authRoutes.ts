@@ -11,7 +11,7 @@ import {
   completeOidcCallbackDetailed,
   buildOidcEndSessionUrl,
   resolveRequestOrigin,
-  OIDC_STEPUP_WINDOW_MS
+  getOidcStepUpWindowMs
 } from '../../services/auth/oidc.js';
 import { encryptVaultSecret, decryptVaultSecret } from '../../services/vault/index.js';
 import {
@@ -178,7 +178,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
         if (!current || !result.sessionTokenHash || current.tokenHash !== result.sessionTokenHash) {
           return reply.redirect(`/?sso_error=${encodeURIComponent('Your Vitrine session changed while confirming. Please try again.')}`);
         }
-        const until = new Date(Date.now() + OIDC_STEPUP_WINDOW_MS).toISOString();
+        const until = new Date(Date.now() + getOidcStepUpWindowMs()).toISOString();
         db.prepare('UPDATE auth_sessions SET mfa_verified_until = ?, oidc_id_token = ? WHERE token_hash = ?').run(
           until,
           encryptVaultSecret(result.idToken),
@@ -195,10 +195,10 @@ export function registerAuthRoutes(server: FastifyInstance): void {
         authMethod: 'oidc',
         oidcIdToken: result.idToken,
         mfaVerified: result.freshAuth,
-        mfaVerifiedTtlMs: OIDC_STEPUP_WINDOW_MS
+        mfaVerifiedTtlMs: getOidcStepUpWindowMs()
       });
       setSessionCookie(reply, request, session.rawToken);
-      void notifyAccountEvent(user.id, result.firstLink ? 'sso_linked' : 'none', { ip: request.ip });
+      void notifyAccountEvent(user.id, result.createdAccount ? 'sso_created' : result.firstLink ? 'sso_linked' : 'none', { ip: request.ip });
       if (result.roleChange) {
         void notifyAccountEvent(user.id, 'role_changed', {
           ip: request.ip,
