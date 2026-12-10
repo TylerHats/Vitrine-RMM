@@ -10,6 +10,7 @@ import type {
   HardwareHistoryItem,
   NetworkHistoryItem,
   SoftwareItem,
+  DeviceCveStatus,
   DeviceNote,
   WakeOnLanResult,
   TelemetryHistoryResponse,
@@ -517,6 +518,20 @@ export async function fetchNetworkHistory(deviceId: string): Promise<NetworkHist
 
 export async function fetchDeviceSoftware(deviceId: string): Promise<SoftwareItem[]> {
   return requestJson<SoftwareItem[]>(`/devices/${encodeURIComponent(deviceId)}/software`);
+}
+
+export async function fetchDeviceCveStatus(deviceId: string): Promise<DeviceCveStatus> {
+  return requestJson<DeviceCveStatus>(`/devices/${encodeURIComponent(deviceId)}/software/cve-status`);
+}
+
+export async function requestDeviceCveCheck(
+  deviceId: string
+): Promise<{ queued?: boolean; status?: DeviceCveStatus; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/software/cve-check`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+    returnErrorPayload: true
+  });
 }
 
 export async function upgradeDeviceSoftware(

@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { nextLocalTicketNumber } from '../../utils/ticketNumbers.js';
 import fs from 'fs';
 import path from 'path';
 import util from 'util';
@@ -482,7 +483,7 @@ export class SystemUpdaterService {
         .prepare("SELECT ticket_number FROM psa_tickets WHERE title = ? AND status != 'Resolved' LIMIT 1")
         .get(ticketTitle) as { ticket_number?: string } | undefined;
       if (!existingTicket) {
-        const ticketNum = `TKT-${crypto.randomInt(10000, 99999)}`;
+        const ticketNum = nextLocalTicketNumber('TKT');
         db.prepare(`
           INSERT INTO psa_tickets (id, ticket_number, title, client_name, status, priority)
           VALUES (?, ?, ?, 'Internal MSP Infrastructure', 'Open', 'Medium')

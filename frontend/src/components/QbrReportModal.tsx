@@ -118,14 +118,14 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
         recipients: recipientsCsv.trim()
       });
       if (!res.success) {
-        setQbrNotice(`⚠ ${res.error || 'Failed to email QBR PDF.'}`);
+        setQbrNotice(`⚠ ${res.error || 'Failed to email the client report PDF.'}`);
       } else if (res.sentCount === 0) {
         setQbrNotice('⚠ No valid recipient email addresses accepted — verify SMTP recipients.');
       } else {
-        setQbrNotice(`✓ Branded QBR PDF emailed to ${res.sentCount ?? 1} recipient(s).`);
+        setQbrNotice(`✓ Client report PDF emailed to ${res.sentCount ?? 1} recipient(s).`);
       }
     } catch (err: unknown) {
-      setQbrNotice(`⚠ ${err instanceof Error ? err.message : 'Failed to email QBR PDF.'}`);
+      setQbrNotice(`⚠ ${err instanceof Error ? err.message : 'Failed to email the client report PDF.'}`);
     } finally {
       setSendingEmail(false);
     }
@@ -142,7 +142,7 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
         frequency
       });
       if (res.success) {
-        setQbrNotice(`✓ Scheduled ${frequency} QBR PDF delivery.`);
+        setQbrNotice(`✓ Scheduled ${frequency} client report delivery.`);
         const updated = await fetchQbrSchedules().catch(() => []);
         setSchedules(updated as unknown as QbrScheduleItem[]);
       } else {
@@ -257,7 +257,7 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
                         try {
                           const res = await deleteQbrSchedule(sch.id);
                           if (res?.success === false) {
-                            setQbrNotice('⚠ Failed to delete QBR schedule.');
+                            setQbrNotice('⚠ Failed to delete the report schedule.');
                             return;
                           }
                           setSchedules((prev) => prev.filter((x) => x.id !== sch.id));
@@ -280,7 +280,7 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
 
         <div className="modal-body" style={{ padding: '2rem' }}>
           {loading ? (
-            <div style={{ textAlign: 'center', padding: '3rem' }}>Generating live QBR metrics...</div>
+            <div style={{ textAlign: 'center', padding: '3rem' }}>Building the client report...</div>
           ) : data ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--glass-border)', paddingBottom: '1.5rem' }}>
@@ -382,7 +382,7 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
               </div>
             </div>
           ) : (
-            <div style={{ textAlign: 'center', padding: '3rem' }}>Unable to generate QBR metrics.</div>
+            <div style={{ textAlign: 'center', padding: '3rem' }}>Unable to build the client report.</div>
           )}
         </div>
       </div>

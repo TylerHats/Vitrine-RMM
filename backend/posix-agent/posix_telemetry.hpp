@@ -177,6 +177,8 @@ struct CachedPosixHostInfo {
   std::string osType;
   std::string distroFamily;
   std::string osVer;
+  std::string osReleaseId;
+  std::string osReleaseVersionId;
   std::string osBuild;
   std::string arch;
   std::string manufacturer;
@@ -241,16 +243,22 @@ inline CachedPosixHostInfo initCachedPosixHostInfo(bool headlessMode) {
   else if (loOs.find("rhel") != std::string::npos || loOs.find("fedora") != std::string::npos || loOs.find("centos") != std::string::npos || loOs.find("almalinux") != std::string::npos || loOs.find("rocky") != std::string::npos) info.distroFamily = "rhel";
   else if (loOs.find("arch") != std::string::npos) info.distroFamily = "arch";
   else if (loOs.find("suse") != std::string::npos) info.distroFamily = "suse";
+  else if (loOs.find("alpine") != std::string::npos) info.distroFamily = "alpine";
   {
+    auto unquote = [](std::string v) {
+      v = trimStr(v);
+      if (v.size() >= 2 && (v.front() == '"' || v.front() == '\'') && v.back() == v.front()) v = v.substr(1, v.size() - 2);
+      return v;
+    };
     std::istringstream iss(osRel);
     std::string ln;
     while (std::getline(iss, ln)) {
       if (ln.rfind("PRETTY_NAME=", 0) == 0) {
-        info.osVer = trimStr(ln.substr(12));
-        if (info.osVer.size() >= 2 && info.osVer.front() == '"' && info.osVer.back() == '"') {
-          info.osVer = info.osVer.substr(1, info.osVer.size() - 2);
-        }
-        break;
+        info.osVer = unquote(ln.substr(12));
+      } else if (ln.rfind("ID=", 0) == 0) {
+        info.osReleaseId = unquote(ln.substr(3));
+      } else if (ln.rfind("VERSION_ID=", 0) == 0) {
+        info.osReleaseVersionId = unquote(ln.substr(11));
       }
     }
     if (info.osVer.empty()) info.osVer = std::string("Linux ") + u.release;
@@ -479,8 +487,19 @@ inline std::string collectPosixVolumesJson() {
   return out;
 }
 
-inline std::vector<std::pair<std::string, std::string>> collectInstalledSoftwareList(const std::string& family) {
-  std::vector<std::pair<std::string, std::string>> items;
+struct InstalledPackage {
+  std::string name;
+  std::string version;
+  std::string sourceName;     // Debian/Ubuntu source package, Alpine origin (what OSV.dev indexes)
+  std::string sourceVersion;  // Debian/Ubuntu source version, or RPM [epoch:]version-release
+  InstalledPackage(std::string n, std::string v, std::string sn = "", std::string sv = "")
+      : name(std::move(n)), version(std::move(v)), sourceName(std::move(sn)), sourceVersion(std::move(sv)) {}
+};
+
+static const size_t kMaxReportedPackages = 1500;
+
+inline std::vector<InstalledPackage> collectInstalledSoftwareList(const std::string& family) {
+  std::vector<InstalledPackage> items;
 #ifdef __APPLE__
   const char* appDirs[] = {"/Applications", "/System/Applications", nullptr};
   for (int i = 0; appDirs[i]; i++) {
@@ -496,23 +515,54 @@ inline std::vector<std::pair<std::string, std::string>> collectInstalledSoftware
     ::closedir(d);
   }
 #else
+  if (family == "alpine" || pathExists("/lib/apk/db/installed")) {
+    // apk database: blank-line separated records with P: (name), V: (version), o: (origin/source)
+    std::ifstream db("/lib/apk/db/installed");
+    std::string line, p, v, o;
+    auto flush = [&]() {
+      if (!p.empty() && items.size() < kMaxReportedPackages) items.emplace_back(p, v, o, "");
+      p.clear(); v.clear(); o.clear();
+    };
+    while (std::getline(db, line)) {
+      if (line.empty()) { flush(); continue; }
+      if (line.size() > 2 && line[1] == ':') {
+        if (line[0] == 'P') p = line.substr(2);
+        else if (line[0] == 'V') v = line.substr(2);
+        else if (line[0] == 'o') o = line.substr(2);
+      }
+    }
+    flush();
+    if (!items.empty()) return items;
+  }
   std::string out;
   if (family == "debian" && pathExists("/usr/bin/dpkg-query")) {
-    out = runSimpleCmd("dpkg-query -W -f='${Package}\\t${Version}\\n' 2>/dev/null | head -n 300");
+    out = runSimpleCmd("dpkg-query -W -f='${Package}\\t${Version}\\t${source:Package}\\t${source:Version}\\n' 2>/dev/null | head -n 1500");
   } else if (family == "rhel" && (pathExists("/usr/bin/rpm") || pathExists("/bin/rpm"))) {
-    out = runSimpleCmd("rpm -qa --qf '%{NAME}\\t%{VERSION}-%{RELEASE}\\n' 2>/dev/null | head -n 300");
+    out = runSimpleCmd("rpm -qa --qf '%{NAME}\\t%{VERSION}-%{RELEASE}\\t\\t%{EPOCH}\\n' 2>/dev/null | head -n 1500");
   } else if (family == "arch" && pathExists("/usr/bin/pacman")) {
-    out = runSimpleCmd("pacman -Q 2>/dev/null | tr ' ' '\\t' | head -n 300");
+    out = runSimpleCmd("pacman -Q 2>/dev/null | tr ' ' '\\t' | head -n 1500");
   }
   std::istringstream iss(out);
   std::string line;
-  while (std::getline(iss, line) && items.size() < 300) {
-    size_t tab = line.find('\t');
-    if (tab != std::string::npos) {
-      std::string n = trimStr(line.substr(0, tab));
-      std::string v = trimStr(line.substr(tab + 1));
-      if (!n.empty()) items.emplace_back(n, v);
+  while (std::getline(iss, line) && items.size() < kMaxReportedPackages) {
+    std::vector<std::string> cols;
+    size_t start = 0;
+    while (true) {
+      size_t tab = line.find('\t', start);
+      cols.push_back(trimStr(line.substr(start, tab == std::string::npos ? std::string::npos : tab - start)));
+      if (tab == std::string::npos) break;
+      start = tab + 1;
     }
+    if (cols.size() < 2 || cols[0].empty()) continue;
+    std::string srcName = cols.size() > 2 ? cols[2] : "";
+    std::string srcVer = cols.size() > 3 ? cols[3] : "";
+    if (family == "rhel") {
+      // column 4 is %{EPOCH}; OSV matches on [epoch:]version-release
+      std::string epoch = srcVer;
+      srcVer = (epoch.empty() || epoch == "(none)" || epoch == "0") ? cols[1] : epoch + ":" + cols[1];
+      srcName.clear();
+    }
+    items.emplace_back(cols[0], cols[1], srcName, srcVer);
   }
 #endif
   return items;
@@ -758,6 +808,10 @@ inline std::string collectTelemetryPayload(
   } else {
     js << "\"agentVariant\":\"" << jsonEscape(variantTag) << "\",";
   }
+  if (!hostInfo.osReleaseId.empty()) {
+    js << "\"osRelease\":{\"id\":\"" << jsonEscape(hostInfo.osReleaseId) << "\",\"versionId\":\""
+       << jsonEscape(hostInfo.osReleaseVersionId) << "\"},";
+  }
   js << "\"osVersion\":\"" << jsonEscape(osVer) << "\","
      << "\"osBuild\":\"" << jsonEscape(osBuild) << "\","
      << "\"ipAddress\":\"" << jsonEscape(primaryIp) << "\","
@@ -836,7 +890,10 @@ inline std::string collectTelemetryPayload(
     js << ",\"installedSoftware\":[";
     for (size_t i = 0; i < sw.size(); i++) {
       if (i > 0) js << ",";
-      js << "{\"name\":\"" << jsonEscape(sw[i].first) << "\",\"version\":\"" << jsonEscape(sw[i].second) << "\"}";
+      js << "{\"name\":\"" << jsonEscape(sw[i].name) << "\",\"version\":\"" << jsonEscape(sw[i].version) << "\"";
+      if (!sw[i].sourceName.empty()) js << ",\"sourceName\":\"" << jsonEscape(sw[i].sourceName) << "\"";
+      if (!sw[i].sourceVersion.empty()) js << ",\"sourceVersion\":\"" << jsonEscape(sw[i].sourceVersion) << "\"";
+      js << "}";
     }
     js << "]";
   }

@@ -1325,7 +1325,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               <option value="online">Online</option>
               <option value="offline">Offline</option>
               <option value="reboot_pending">Pending Reboot</option>
-              <option value="isolated">Cyber Isolated</option>
+              <option value="isolated">Network isolated</option>
               <option value="maintenance">In Maintenance</option>
             </select>
           </div>
@@ -1564,7 +1564,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           { id: 'all', label: 'All Devices' },
           { id: 'servers', label: 'Servers & Hypervisors' },
           { id: 'pending_reboot', label: 'Pending Reboot' },
-          { id: 'isolated', label: 'Cyber Isolated' },
+          { id: 'isolated', label: 'Network isolated' },
           { id: 'unencrypted', label: 'Missing Encryption' },
           { id: 'multi_os', label: 'Linux & macOS' }
         ].map((g) => (

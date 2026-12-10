@@ -54,6 +54,11 @@ import {
 } from '../../services/consent/index.js';
 import { dispatchAmtPowerAction } from '../../services/amt/wsmanClient.js';
 import {
+  enqueueDeviceVulnerabilityCheck,
+  getDeviceVulnerabilityStatus,
+  isOsvEnabled
+} from '../../services/vulnerability/osv.js';
+import {
   safeJsonParse,
   buildSafeContentDisposition,
   sanitizeDeviceRowForResponse,
@@ -1945,8 +1950,31 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       .all(id) as any[];
     return rows.map((s) => ({
       ...s,
-      cve_list: safeJsonParse<string[]>(s.cve_list_json, [])
+      cve_check_status: s.cve_check_status || 'not_checked',
+      cve_list: safeJsonParse<string[]>(s.cve_list_json, []),
+      cve_details: safeJsonParse<any[]>(s.cve_details_json, [])
     }));
+  });
+
+  // Where the CVE data for this device comes from and whether a check is running.
+  server.get('/api/devices/:id/software/cve-status', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
+    const status = getDeviceVulnerabilityStatus(id);
+    if (!status) return reply.status(404).send({ error: 'Device not found.' });
+    return status;
+  });
+
+  // Queue an OSV.dev check now (runs in the background; poll cve-status).
+  server.post('/api/devices/:id/software/cve-check', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+    if (!isOsvEnabled()) {
+      return reply.status(409).send({ error: 'CVE checks are turned off on this server (VITRINE_OSV_ENABLED=false).' });
+    }
+    const queued = enqueueDeviceVulnerabilityCheck(id, true);
+    return reply.status(202).send({ queued, status: getDeviceVulnerabilityStatus(id) });
   });
 
   server.post('/api/devices/:id/software/:softId/upgrade', async (request, reply) => {
@@ -1965,12 +1993,19 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!safePkg || safePkg.startsWith('-')) {
       return reply.status(400).send({ error: 'Invalid software package identifier for upgrade.' });
     }
+    const shPkg = safePkg.replace(/'/g, '');
     const upgradeCmd =
       access.device.os_type === 'windows'
         ? `winget upgrade --name '${safePkg.replace(/'/g, "''")}' --silent --accept-package-agreements --accept-source-agreements`
         : access.device.os_type === 'macos'
-          ? `brew upgrade -- '${safePkg.replace(/'/g, '')}'`
-          : `apt-get update && apt-get install --only-upgrade -y -- '${safePkg.replace(/'/g, '')}'`;
+          ? `brew upgrade -- '${shPkg}'`
+          : `if command -v apt-get >/dev/null 2>&1; then apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y -- '${shPkg}'; ` +
+            `elif command -v dnf >/dev/null 2>&1; then dnf upgrade -y -- '${shPkg}'; ` +
+            `elif command -v yum >/dev/null 2>&1; then yum update -y -- '${shPkg}'; ` +
+            `elif command -v apk >/dev/null 2>&1; then apk upgrade -- '${shPkg}'; ` +
+            `elif command -v pacman >/dev/null 2>&1; then pacman -S --noconfirm --needed -- '${shPkg}'; ` +
+            `elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive update -- '${shPkg}'; ` +
+            `else echo 'No supported package manager found.' >&2; exit 127; fi`;
 
     const execRes = await meshBridge.executeCommandOnNode(id, upgradeCmd, { runAs: 'system' });
     const dispatched = execRes.live;
@@ -1979,10 +2014,10 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
 
     const updatedVersion = soft.version;
     if (liveSucceeded) {
+      // Don't assume the upgrade fixed anything: the next inventory report carries the new version,
+      // which resets this row and triggers a fresh OSV.dev check.
       db.prepare(`
-        UPDATE software_inventory
-        SET cve_count = 0, highest_cvss = 0.0, cve_list_json = '[]'
-        WHERE id = ?
+        UPDATE software_inventory SET cve_check_status = 'not_checked', cve_checked_at = NULL WHERE id = ?
       `).run(softId);
     }
 

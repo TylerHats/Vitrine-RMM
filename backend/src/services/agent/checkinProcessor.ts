@@ -8,6 +8,7 @@ import { codeSigningService } from '../signing/index.js';
 import { handleAgentCheckInOrWake } from '../offboarding/index.js';
 import { buildEffectiveTrayConfigForDevice, type EffectiveTrayConfigPayload } from '../policy/index.js';
 import { recordDeviceTelemetrySample } from '../telemetry/index.js';
+import { enqueueDeviceVulnerabilityCheck } from '../vulnerability/osv.js';
 import { ingestScriptCustomFieldsFromOutput } from '../automation/customFields.js';
 import {
   clearOtaPlatformCache,
@@ -82,7 +83,13 @@ export interface AgentCheckinPayload {
     publisher?: string;
     packageManager?: string;
     uninstallCommand?: string;
+    /** Debian/Ubuntu source package or Alpine origin; what OSV.dev indexes advisories by. */
+    sourceName?: string;
+    /** Debian/Ubuntu source version, or RPM epoch:version-release, used for OSV.dev matching. */
+    sourceVersion?: string;
   }>;
+  /** ID and VERSION_ID from /etc/os-release, used to map the device to an OSV.dev ecosystem. */
+  osRelease?: { id?: string; versionId?: string };
 }
 
 export interface AgentTaskResultPayload {
@@ -93,6 +100,9 @@ export interface AgentTaskResultPayload {
   status?: 'completed' | 'failed';
   durationMs?: number;
 }
+
+/** Packages accepted per check-in (agents send up to this many). */
+const MAX_REPORTED_SOFTWARE = 1500;
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -518,18 +528,37 @@ export function processAgentCheckin(
       }
     }
 
+    if (body.osRelease && typeof body.osRelease === 'object') {
+      const relId = String(body.osRelease.id || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 40);
+      const relVer = String(body.osRelease.versionId || '').trim().replace(/[^A-Za-z0-9._-]/g, '').slice(0, 40);
+      if (relId) {
+        db.prepare('UPDATE devices SET os_release_id = ?, os_release_version_id = ? WHERE id = ?').run(relId, relVer || null, dev.id);
+      }
+    }
+
     if (Array.isArray(body.installedSoftware)) {
+      // A changed version or source package invalidates the stored CVE result for that row.
       const upsertSw = db.prepare(`
-        INSERT INTO software_inventory (id, device_id, name, version, publisher, package_manager, uninstall_command, install_date)
-        VALUES (?, ?, ?, ?, ?, ?, ?, date('now'))
+        INSERT INTO software_inventory (id, device_id, name, version, publisher, package_manager, uninstall_command, install_date, source_name, source_version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, date('now'), ?, ?)
         ON CONFLICT(device_id, name COLLATE NOCASE) DO UPDATE SET
+          cve_check_status = CASE WHEN software_inventory.version IS excluded.version
+                                   AND COALESCE(software_inventory.source_name, '') = COALESCE(excluded.source_name, '')
+                                   AND COALESCE(software_inventory.source_version, '') = COALESCE(excluded.source_version, '')
+                                  THEN software_inventory.cve_check_status ELSE 'not_checked' END,
+          cve_checked_at = CASE WHEN software_inventory.version IS excluded.version
+                                 AND COALESCE(software_inventory.source_name, '') = COALESCE(excluded.source_name, '')
+                                 AND COALESCE(software_inventory.source_version, '') = COALESCE(excluded.source_version, '')
+                                THEN software_inventory.cve_checked_at ELSE NULL END,
           version = excluded.version,
+          source_name = excluded.source_name,
+          source_version = excluded.source_version,
           publisher = COALESCE(excluded.publisher, software_inventory.publisher),
           package_manager = COALESCE(NULLIF(excluded.package_manager, ''), software_inventory.package_manager),
           uninstall_command = COALESCE(NULLIF(excluded.uninstall_command, ''), software_inventory.uninstall_command)
       `);
       const reportedNames: string[] = [];
-      for (const sw of body.installedSoftware.slice(0, 300)) {
+      for (const sw of body.installedSoftware.slice(0, MAX_REPORTED_SOFTWARE)) {
         if (!sw?.name) continue;
         const cleanName = String(sw.name).trim().slice(0, 180);
         if (!cleanName) continue;
@@ -547,7 +576,9 @@ export function processAgentCheckin(
           String(sw.version || 'unknown').slice(0, 80),
           String(sw.publisher || '').slice(0, 120),
           String(sw.packageManager || '').slice(0, 24),
-          safeUninst
+          safeUninst,
+          sw.sourceName ? String(sw.sourceName).trim().slice(0, 180) || null : null,
+          sw.sourceVersion ? String(sw.sourceVersion).trim().slice(0, 120) || null : null
         );
       }
 
@@ -560,6 +591,10 @@ export function processAgentCheckin(
       } else {
         db.prepare('DELETE FROM software_inventory WHERE device_id = ?').run(dev.id);
       }
+      const unchecked = db
+        .prepare('SELECT 1 FROM software_inventory WHERE device_id = ? AND cve_checked_at IS NULL LIMIT 1')
+        .get(dev.id);
+      if (unchecked) enqueueDeviceVulnerabilityCheck(dev.id);
     }
 
     pendingTasks = db
