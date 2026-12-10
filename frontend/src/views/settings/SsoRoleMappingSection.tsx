@@ -15,6 +15,10 @@ interface MappingState {
   rules: Rule[];
   noMatch: 'keep' | 'deny';
   rpLogoutEnabled: boolean;
+  jitEnabled: boolean;
+  stepUpWindowMinutes: number;
+  stepUpMinMinutes: number;
+  stepUpMaxMinutes: number;
   mappableRoles: string[];
   error?: string;
 }
@@ -50,7 +54,7 @@ export const SsoRoleMappingSection: React.FC = () => {
     try {
       const res = await requestJson<MappingState>('/settings/sso-role-mapping', {
         method: 'PUT',
-        body: JSON.stringify({ enabled: st.enabled, rules: st.rules, noMatch: st.noMatch, rpLogoutEnabled: st.rpLogoutEnabled }),
+        body: JSON.stringify({ enabled: st.enabled, rules: st.rules, noMatch: st.noMatch, rpLogoutEnabled: st.rpLogoutEnabled, jitEnabled: st.jitEnabled, stepUpWindowMinutes: st.stepUpWindowMinutes }),
         returnErrorPayload: true
       });
       if (res.error) setMsg(`⚠ ${res.error}`);
@@ -73,7 +77,7 @@ export const SsoRoleMappingSection: React.FC = () => {
         Update roles from the sign-in provider each time someone signs in with SSO
       </label>
       <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-        Rules are checked from top to bottom and the first match wins. The person still needs a Vitrine account with the same verified email.
+        A role you set by hand on a person always wins over these rules (shown on the Team list, with a way to return it to SSO). Rules are checked from top to bottom and the first match wins. The person needs a Vitrine account with the same verified email, unless account creation on first sign-in is turned on.
         Super admin accounts are never changed this way, and a rule cannot make someone a super admin. For Authentik, use the claim
         "groups" and the group name.
       </span>
@@ -116,6 +120,26 @@ export const SsoRoleMappingSection: React.FC = () => {
           <option value="keep">Keep the role set in Vitrine</option>
           <option value="deny">Don't let them sign in with SSO</option>
         </select>
+      </label>
+      <label style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', fontSize: '0.85rem' }}>
+        <input type="checkbox" checked={st.jitEnabled} onChange={(e) => update({ jitEnabled: e.target.checked })} />
+        Create an account the first time someone signs in with SSO and matches a rule above
+      </label>
+      <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+        Off by default. The email address must be verified by the provider. The new account has no password, and it is never a super admin.
+      </span>
+      <label style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', fontSize: '0.85rem' }}>
+        After confirming with SSO, protected actions stay unlocked for
+        <input
+          className="glass-input"
+          type="number"
+          min={st.stepUpMinMinutes}
+          max={st.stepUpMaxMinutes}
+          style={{ width: 70, fontSize: '0.8rem' }}
+          value={st.stepUpWindowMinutes}
+          onChange={(e) => update({ stepUpWindowMinutes: Number(e.target.value) })}
+        />
+        minutes ({st.stepUpMinMinutes} to {st.stepUpMaxMinutes})
       </label>
       <label style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', fontSize: '0.85rem' }}>
         <input type="checkbox" checked={st.rpLogoutEnabled} onChange={(e) => update({ rpLogoutEnabled: e.target.checked })} />
