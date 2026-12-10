@@ -854,7 +854,7 @@ export function buildItflowAssetPayload(device: any, cfg: ReturnType<typeof getI
     device.ram_total_gb ? `RAM: ${Number(device.ram_total_gb).toFixed(1)} GB` : '',
     device.disk_total_gb ? `Disk: ${Number(device.disk_total_gb).toFixed(0)} GB` : '',
     device.bios_version ? `BIOS: ${device.bios_version}` : '',
-    device.edr_name || device.edr_status ? `EDR: ${device.edr_name || device.edr_status}` : '',
+    device.edr_name ? `EDR: ${device.edr_name}${device.edr_status ? ` (${device.edr_status})` : ''}` : '',
     device.bitlocker_status && device.bitlocker_status !== 'Unknown' ? `Disk Enc: ${device.bitlocker_status}` : '',
     device.logged_in_user ? `Last User: ${device.logged_in_user}` : ''
   ].filter(Boolean);
