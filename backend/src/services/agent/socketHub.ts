@@ -1692,7 +1692,7 @@ export class AgentSocketHub {
         : commandOrOpts;
 
     const reqId = `rpc-${crypto.randomUUID()}`;
-    const timeoutMs = Math.max(2000, Math.min(180_000, opts.timeoutMs || 15_000));
+    const timeoutMs = Math.max(2000, Math.min(3_600_000, opts.timeoutMs || 15_000));
 
     let cleanEnv: Record<string, string> | undefined;
     if (opts.env && typeof opts.env === 'object') {

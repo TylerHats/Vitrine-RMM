@@ -156,6 +156,8 @@ export async function runScript(
   dispatchedCount: number;
   executionId: string;
   results?: Array<{ deviceId: string; hostname: string; status: string; output: string }>;
+  executions?: Array<{ executionId: string; deviceId: string; hostname: string; status: string }>;
+  running?: boolean;
   mfaRequired?: boolean;
   error?: string;
 }> {
@@ -169,6 +171,12 @@ export async function runScript(
     }),
     returnErrorPayload: true
   });
+}
+
+export async function fetchScriptExecution(
+  executionId: string
+): Promise<{ id: string; status: string; finished: boolean; exit_code: number; output: string }> {
+  return requestJson(`/scripts/executions/${encodeURIComponent(executionId)}`);
 }
 
 export async function fetchScriptExecutions(scriptId?: string): Promise<Array<Record<string, unknown>>> {

@@ -1034,6 +1034,8 @@ export async function runScript(
   executionId: string;
   output?: string;
   results?: Array<{ deviceId: string; hostname: string; status: string; output: string }>;
+  executions?: Array<{ executionId: string; deviceId: string; hostname: string; status: string }>;
+  running?: boolean;
   approvalRequired?: boolean;
   approvalRequest?: ApprovalRequest;
   message?: string;

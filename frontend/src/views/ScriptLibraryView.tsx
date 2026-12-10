@@ -40,6 +40,7 @@ import {
 import {
   fetchScripts,
   runScript,
+  fetchScriptExecution,
   createScript,
   updateScript,
   deleteScript,
@@ -657,6 +658,27 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
           dispatchedCount: res.dispatchedCount ?? 0,
           message: res.message
         });
+        if (res.running && Array.isArray(res.executions) && res.executions.length > 0) {
+          // Runs now return right away; poll each execution until it finishes so the
+          // history table updates without blocking on the script's timeout.
+          const pending = new Set(res.executions.map((e) => e.executionId));
+          const scriptId = selectedScript.id;
+          const deadline = Date.now() + ((selectedScript.timeout_sec || 300) + 60) * 1000;
+          void (async () => {
+            while (pending.size > 0 && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 3000));
+              for (const id of Array.from(pending)) {
+                try {
+                  const ex = await fetchScriptExecution(id);
+                  if (ex.finished) pending.delete(id);
+                } catch {
+                  pending.delete(id);
+                }
+              }
+              await loadExecutions(scriptId);
+            }
+          })();
+        }
       }
       await loadExecutions(selectedScript.id);
     } catch (err: unknown) {

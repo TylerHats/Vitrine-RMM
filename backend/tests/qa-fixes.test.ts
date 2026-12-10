@@ -217,3 +217,12 @@ test('Condition alert titles fill in thresholds and avoid BitLocker on Linux', a
   assert.equal(conditionDisplayLabel(bit, 'windows'), 'BitLocker Disk Encryption Off or Suspended');
   assert.equal(conditionDisplayLabel({ conditionId: 'custom', label: 'My Rule', thresholdValue: 1, thresholdUnit: 'state' }), 'My Rule');
 });
+
+test('Script timeouts are clamped to the range agents enforce', async () => {
+  const { clampScriptTimeoutSec } = await import('../src/routes/api/scriptsAndHealing.js');
+  assert.equal(clampScriptTimeoutSec(undefined), 300);
+  assert.equal(clampScriptTimeoutSec(1), 5);
+  assert.equal(clampScriptTimeoutSec(60), 60);
+  assert.equal(clampScriptTimeoutSec(99999), 3600);
+  assert.equal(clampScriptTimeoutSec('abc', 120), 120);
+});
