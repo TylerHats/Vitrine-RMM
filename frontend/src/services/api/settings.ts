@@ -251,6 +251,14 @@ export async function updateUser(
   });
 }
 
+export async function clearUserRoleOverride(id: string): Promise<{ success: boolean; mfaRequired?: boolean; error?: string }> {
+  return requestJson(`/users/${encodeURIComponent(id)}/clear-role-override`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+    returnErrorPayload: true
+  });
+}
+
 export async function resetUserMfa(id: string): Promise<{
   success: boolean;
   totpSecret?: string | null;

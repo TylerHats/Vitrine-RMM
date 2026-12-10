@@ -866,6 +866,8 @@ export interface RbacUser {
   totp_enabled?: number | boolean;
   totp_confirmed?: boolean;
   oidc_issuer?: string | null;
+  /** 1 when a super admin set the role by hand, so SSO groups do not change it. */
+  role_manual?: number | boolean;
   last_login_at?: string | null;
   created_at: string;
 }
