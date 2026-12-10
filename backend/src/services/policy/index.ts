@@ -1369,6 +1369,14 @@ export async function dispatchAlertToNotificationChannels(alert: {
     if (secret && type !== 'pagerduty') {
       const sig = crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
       headers['X-Vitrine-Signature-256'] = `sha256=${sig}`;
+      // Replay-resistant signature: receivers should check the timestamp is recent (e.g. 5 minutes) and
+      // ignore delivery ids they've already seen. The older header above stays for existing receivers.
+      const ts = String(Math.floor(Date.now() / 1000));
+      const deliveryId = crypto.randomUUID();
+      const sigV2 = crypto.createHmac('sha256', secret).update(`${ts}.${deliveryId}.${rawBody}`, 'utf8').digest('hex');
+      headers['X-Vitrine-Timestamp'] = ts;
+      headers['X-Vitrine-Delivery'] = deliveryId;
+      headers['X-Vitrine-Signature'] = `t=${ts},id=${deliveryId},v2=${sigV2}`;
     }
 
     try {

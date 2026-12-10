@@ -96,3 +96,20 @@ test('Linear trim helpers match the regexes they replace and stay fast on long r
   assert.equal(itflow.normalizeItflowApiBase('https://it.example/'), 'https://it.example/api/v1');
   assert.equal(itflow.normalizeItflowApiBase('https://it.example/api/v1'), 'https://it.example/api/v1');
 });
+
+test('Agent update signing key is generated once (0600) and signs OTA hashes verifiably', async () => {
+  const crypto = await import('node:crypto');
+  const us = await import('../src/services/agent/updateSigning.js');
+  const pub = us.getUpdateSigningPublicKey();
+  assert.equal(Buffer.from(pub, 'base64').length, 32);
+  const keyFile = path.join(tmpDataDir, 'agent-update-signing.key');
+  assert.equal(fs.statSync(keyFile).mode & 0o777, 0o600);
+  us.resetUpdateSigningKeyCacheForTests();
+  assert.equal(us.getUpdateSigningPublicKey(), pub, 'key must persist across restarts');
+  const sha = 'ab'.repeat(32);
+  const sig = us.signOtaArtifact(sha, '3.3.1', false);
+  const spki = Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(pub, 'base64')]);
+  const pk = crypto.createPublicKey({ key: spki, format: 'der', type: 'spki' });
+  assert.ok(crypto.verify(null, Buffer.from(us.buildOtaSignedMessage(sha, '3.3.1', false)), pk, Buffer.from(sig, 'base64')));
+  assert.ok(!crypto.verify(null, Buffer.from(us.buildOtaSignedMessage(sha, '3.3.1', true)), pk, Buffer.from(sig, 'base64')));
+});
