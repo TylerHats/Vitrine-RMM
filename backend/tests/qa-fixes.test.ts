@@ -193,3 +193,27 @@ test('Queued script tasks that are never picked up expire with a clear status', 
   assert.equal(exec('exec-old').status, 'Expired');
   assert.equal(exec('exec-new').status, 'Queued (Companion)');
 });
+
+test('Condition alert titles fill in thresholds and avoid BitLocker on Linux', async () => {
+  const { conditionDisplayLabel } = await import('../src/services/policy/index.js');
+  assert.equal(
+    conditionDisplayLabel({ conditionId: 'disk_free_low', label: 'System Storage Free Space < X%', thresholdValue: 15, thresholdUnit: 'percent' }),
+    'System Storage Free Space Below 15%'
+  );
+  assert.equal(
+    conditionDisplayLabel({ conditionId: 'cpu_ram_sustained', label: 'Sustained High CPU / RAM Load > X%', thresholdValue: 90, thresholdUnit: 'percent' }),
+    'Sustained High CPU / RAM Load Above 90%'
+  );
+  assert.equal(
+    conditionDisplayLabel({ conditionId: 'endpoint_offline', label: 'Endpoint Offline > X Duration', thresholdValue: 7, thresholdUnit: 'days' }),
+    'Endpoint Offline Over 7 days'
+  );
+  assert.equal(
+    conditionDisplayLabel({ conditionId: 'critical_cve_detected', label: 'Zero-Day / Critical Software Vulnerability (CVSS >= X)', thresholdValue: 9, thresholdUnit: 'cvss' }),
+    'Zero-Day / Critical Software Vulnerability (CVSS 9 or Higher)'
+  );
+  const bit = { conditionId: 'bitlocker_unencrypted', label: 'BitLocker / Disk Encryption Suspended or Decrypted', thresholdValue: 1, thresholdUnit: 'state' };
+  assert.equal(conditionDisplayLabel(bit, 'linux'), 'Disk Not Encrypted');
+  assert.equal(conditionDisplayLabel(bit, 'windows'), 'BitLocker Disk Encryption Off or Suspended');
+  assert.equal(conditionDisplayLabel({ conditionId: 'custom', label: 'My Rule', thresholdValue: 1, thresholdUnit: 'state' }), 'My Rule');
+});
