@@ -550,23 +550,37 @@ async function startServer() {
       return 'powershell';
     };
 
+    // Prompt for basic (one command per line) mode. It deliberately does not
+    // imitate a real shell prompt: there is no persistent shell, no working
+    // directory and (for user context) no guarantee a user is signed in.
     const getPrompt = (dev: any, runAs: 'system' | 'user', shell: string) => {
-      const osType = dev?.os_type || 'windows';
-      const host = (dev?.hostname || 'endpoint').toLowerCase();
-      if (osType === 'windows') {
-        const cwd = runAs === 'system' ? 'C:\\Windows\\System32' : 'C:\\Users\\Public';
-        return shell === 'cmd' ? `${cwd}> ` : `PS ${cwd}> `;
-      }
-      if (osType === 'macos') {
-        const user = runAs === 'system' ? 'root' : 'consoleuser';
-        const sym = runAs === 'system' ? '#' : '%';
-        const dir = runAs === 'system' ? '/var/root' : '~';
-        return `${user}@${host} ${dir} ${sym} `;
-      }
-      const user = runAs === 'system' ? 'root' : 'localuser';
-      const sym = runAs === 'system' ? '#' : '$';
-      const dir = runAs === 'system' ? '/root' : '~';
-      return `${user}@${host}:${dir}${sym} `;
+      const host = dev?.hostname || 'endpoint';
+      const ctx = runAs === 'system' ? (dev?.os_type === 'windows' ? 'SYSTEM' : 'root') : 'signed-in user';
+      return `[${host} · ${ctx} · ${shell} · one command per line]> `;
+    };
+
+    const NO_USER_SESSION_RE = /user session unavailable|no active non-root|no active (desktop |gui )?user|no user session|no interactive user/i;
+    let noUserSession = false;
+    const noUserSessionMessage = (dev: any) =>
+      `\r\n\x1b[33m[No user signed in] Nobody is signed in to ${dev?.hostname || 'this device'} right now, so a terminal in the signed-in user's context isn't available. ` +
+      `Switch the terminal to the System/root context, or reconnect after a user signs in.\x1b[0m\r\n`;
+    const enterNoUserSessionState = (dev: any) => {
+      noUserSession = true;
+      terminalMode = 'unconnected';
+      if (socket.readyState !== 1) return;
+      try {
+        socket.send(JSON.stringify({ type: 'output', data: noUserSessionMessage(dev) }));
+        socket.send(
+          JSON.stringify({
+            type: 'status',
+            mode: 'unavailable',
+            deviceId: dev?.id,
+            shell: currentShell,
+            runAs: currentRunAs,
+            reason: 'no_user_session'
+          })
+        );
+      } catch {}
     };
 
     const buildBanner = () => {
@@ -581,14 +595,14 @@ async function startServer() {
       const shell = resolveShell(osType, currentShell);
       currentShell = shell;
       const prompt = getPrompt(dev, currentRunAs, shell);
-      const bridgeState = meshBridge.getStatus().connected ? 'LIVE MESHCENTRAL TUNNEL' : 'STANDALONE RELAY';
+      const bridgeState = agentSocketHub.isConnected(dev.id) ? 'Direct agent connection' : meshBridge.getStatus().connected ? 'MeshCentral relay' : 'Agent check-in (commands may be delayed)';
       const statusBadge = dev.status === 'online' ? 'ONLINE' : String(dev.status || 'OFFLINE').toUpperCase();
 
       return [
         '',
         '\x1b[36m======================================================================\x1b[0m',
         `\x1b[1;36m  Vitrine RMM Remote Shell — ${dev.hostname} (${dev.ip_address || 'N/A'}) [${statusBadge}]\x1b[0m`,
-        `\x1b[33m  Operator : ${auth.user.username} | Context : ${currentRunAs.toUpperCase()} | Relay : ${bridgeState}\x1b[0m`,
+        `\x1b[33m  Operator : ${auth.user.username} | Context : ${currentRunAs === 'system' ? 'System/root' : 'Signed-in user'} | Connection : ${bridgeState}\x1b[0m`,
         `\x1b[32m  Shell    : ${shell.toUpperCase()} (${dev.os_version || osType})\x1b[0m`,
         '\x1b[36m======================================================================\x1b[0m',
         '',
@@ -600,6 +614,7 @@ async function startServer() {
       const gen = ++openGeneration;
       closeActiveRelay();
       fallbackLineBuffer = '';
+      noUserSession = false;
 
       if (!currentDeviceId) {
         terminalMode = 'unconnected';
@@ -671,6 +686,10 @@ async function startServer() {
             onExit: (reason) => {
               if (gen !== openGeneration) return;
               activeRelay = null;
+              if (currentRunAs === 'user' && NO_USER_SESSION_RE.test(String(reason || ''))) {
+                enterNoUserSessionState(dev);
+                return;
+              }
               if (terminalMode === 'pty') {
                 terminalMode = 'line_fallback';
               }
@@ -679,7 +698,7 @@ async function startServer() {
                   socket.send(
                     JSON.stringify({
                       type: 'output',
-                      data: `\r\n\x1b[33m[Native PTY Closed] ${reason || 'Remote shell disconnected.'}\x1b[0m\r\n`
+                      data: `\r\n\x1b[33m[Session ended] ${reason || 'The remote shell disconnected.'} Switched to basic mode: each line you enter runs as a separate command.\x1b[0m\r\n${getPrompt(dev, currentRunAs, currentShell)}`
                     })
                   );
                   socket.send(
@@ -728,6 +747,10 @@ async function startServer() {
             onClose: (reason) => {
               if (gen !== openGeneration) return;
               activeRelay = null;
+              if (currentRunAs === 'user' && NO_USER_SESSION_RE.test(String(reason || ''))) {
+                enterNoUserSessionState(dev);
+                return;
+              }
               if (terminalMode === 'pty') {
                 terminalMode = 'line_fallback';
               }
@@ -736,7 +759,7 @@ async function startServer() {
                   socket.send(
                     JSON.stringify({
                       type: 'output',
-                      data: `\r\n\x1b[33m[PTY Closed] ${reason || 'Remote tunnel disconnected.'}\x1b[0m\r\n`
+                      data: `\r\n\x1b[33m[Session ended] ${reason || 'The remote connection closed.'} Switched to basic mode: each line you enter runs as a separate command.\x1b[0m\r\n${getPrompt(dev, currentRunAs, currentShell)}`
                     })
                   );
                   socket.send(
@@ -757,7 +780,7 @@ async function startServer() {
                 socket.send(
                   JSON.stringify({
                     type: 'output',
-                    data: `\r\n\x1b[31m[PTY Error] ${err}\x1b[0m\r\n`
+                    data: `\r\n\x1b[31m[Terminal error] ${err}\x1b[0m\r\n`
                   })
                 );
               } catch {}
@@ -786,7 +809,7 @@ async function startServer() {
         socket.send(
           JSON.stringify({
             type: 'output',
-            data: `\x1b[36m[Vitrine Live PTY (${usedProtocol === 'vitrine-native-pty' ? 'Native WSS ConPTY/PTY' : 'MS2 Relay'}) — ${dev.hostname} (${currentShell.toUpperCase()} / ${currentRunAs.toUpperCase()})]\x1b[0m\r\n`
+            data: `\x1b[36m[Connected to ${dev.hostname} — ${currentShell} as ${currentRunAs === 'system' ? (dev.os_type === 'windows' ? 'SYSTEM' : 'root') : 'the signed-in user'}${usedProtocol === 'vitrine-native-pty' ? '' : ' via MeshCentral'}]\x1b[0m\r\n`
           })
         );
         socket.send(
@@ -822,7 +845,13 @@ async function startServer() {
         JSON.stringify({
           type: 'output',
           data:
-            `\r\n\x1b[33m[Command Relay Fallback] Interactive PTY tunnel unavailable (${reason}). Commands execute per-line when you press Enter.\x1b[0m` +
+            `\r\n\x1b[33m[Basic mode] An interactive shell isn't available (${
+              reason === 'device_offline'
+                ? 'the device is offline'
+                : reason === 'meshrelay_unavailable'
+                  ? 'the remote connection could not be opened'
+                  : 'the device has no live connection right now'
+            }). Each line you enter runs as a separate command when you press Enter.\x1b[0m` +
             buildBanner()
         })
       );
@@ -837,6 +866,11 @@ async function startServer() {
       }
       if (!canUserAccessTenant(auth.user, resolveEffectiveDeviceTenantId(dev))) {
         socket.send(JSON.stringify({ type: 'output', data: '\r\nAccess denied for target device.\r\n' }));
+        return;
+      }
+
+      if (noUserSession && currentRunAs === 'user') {
+        socket.send(JSON.stringify({ type: 'output', data: noUserSessionMessage(dev) }));
         return;
       }
 
@@ -867,6 +901,11 @@ async function startServer() {
         runAs: currentRunAs,
         shell
       });
+
+      if (currentRunAs === 'user' && execRes.exitCode !== 0 && NO_USER_SESSION_RE.test(String(execRes.output || ''))) {
+        enterNoUserSessionState(dev);
+        return;
+      }
 
       socket.send(
         JSON.stringify({
@@ -1013,6 +1052,12 @@ async function startServer() {
           const data = String(parsed.data ?? '');
           if (terminalMode === 'pty' && activeRelay) {
             activeRelay.write(data);
+            return;
+          }
+          if (noUserSession && terminalMode === 'unconnected') {
+            if (data.includes('\r') || data.includes('\n')) {
+              socket.send(JSON.stringify({ type: 'output', data: noUserSessionMessage(getDeviceRow(currentDeviceId)) }));
+            }
             return;
           }
           if (terminalMode === 'line_fallback') {
