@@ -1877,7 +1877,17 @@ export class MeshCentralBridge {
       executionId?: string;
       noQueue?: boolean;
     }
-  ): Promise<{ live: boolean; exitCode: number; output: string; queued?: boolean; taskId?: string }> {
+  ): Promise<{
+    live: boolean;
+    exitCode: number;
+    output: string;
+    queued?: boolean;
+    taskId?: string;
+    timedOut?: boolean;
+    interrupted?: boolean;
+    stdout?: string;
+    stderr?: string;
+  }> {
     const dev = db
       .prepare(
         'SELECT id, tenant_id, mesh_node_id, hostname, os_type, os_version, ip_address, status, lifecycle_state, agent_auth_token, last_seen FROM devices WHERE id = ?'
@@ -2167,14 +2177,14 @@ export class MeshCentralBridge {
         queued: true,
         taskId,
         exitCode: -1,
-        output: 'Command queued for Companion Agent check-in.'
+        output: `${dev.hostname} has no live connection right now. The command was queued and will run the next time the agent checks in.`
       };
     }
 
     return {
       live: false,
       exitCode: 1,
-      output: `[Tunnel Unavailable] Neither a live MeshCentral 2 session nor an enrolled Vitrine Companion Agent is connected for '${dev.hostname}'. Connect MeshCentral in Settings or enroll the endpoint agent to run live commands.`
+      output: `[Tunnel Unavailable] ${dev.hostname} is offline or reconnecting, so the command could not be run. Try again once the device is back online.`
     };
   }
 

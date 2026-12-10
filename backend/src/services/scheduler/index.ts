@@ -232,6 +232,56 @@ export function sweepStaleDeviceStatus(thresholdSec = resolveOfflineThresholdSec
   return { markedOffline };
 }
 
+/**
+ * Script runs queued for a device that never picks them up used to stay
+ * "Queued (Companion)" forever. Queued (never dispatched) script tasks older
+ * than the expiry window are marked failed, and their execution record is
+ * updated so the operator sees why. Default 24 hours; override with
+ * VITRINE_SCRIPT_TASK_EXPIRE_SEC (minimum 10 minutes).
+ */
+export function expireStaleQueuedScriptTasks(
+  expireAfterSec = (() => {
+    const v = Number(process.env.VITRINE_SCRIPT_TASK_EXPIRE_SEC || '');
+    return Number.isFinite(v) && v >= 600 ? Math.floor(v) : 24 * 3600;
+  })()
+): { expired: string[] } {
+  const expired: string[] = [];
+  try {
+    const rows = db
+      .prepare(
+        `SELECT id, payload_json FROM agent_tasks
+          WHERE status = 'queued'
+            AND task_type = 'script'
+            AND julianday(created_at) < julianday('now') - (? / 86400.0)`
+      )
+      .all(expireAfterSec) as Array<{ id: string; payload_json: string }>;
+    const hours = Math.round((expireAfterSec / 3600) * 10) / 10;
+    const msg = `Expired: the device did not pick up this script within ${hours} hour(s), so it was not run.`;
+    const markTask = db.prepare(
+      "UPDATE agent_tasks SET status = 'failed', exit_code = -1, stderr = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'queued'"
+    );
+    const markExec = db.prepare(
+      "UPDATE script_executions SET status = 'Expired', exit_code = -1, output = ?, stderr = ? WHERE id = ? AND status LIKE 'Queued%'"
+    );
+    for (const row of rows) {
+      if (markTask.run(msg, row.id).changes === 0) continue;
+      expired.push(row.id);
+      let executionId = '';
+      try {
+        executionId = String(JSON.parse(row.payload_json || '{}')?.executionId || '');
+      } catch {}
+      if (executionId) {
+        try {
+          markExec.run(msg, msg, executionId);
+        } catch {}
+      }
+    }
+  } catch (err) {
+    console.error('[Scheduler] Queued script task expiry failed:', err);
+  }
+  return { expired };
+}
+
 export async function runMaintenanceAndLifecycleTick(options?: {
   nonBlockingBackground?: boolean;
 }): Promise<{
@@ -262,6 +312,7 @@ export async function runMaintenanceAndLifecycleTick(options?: {
 
   // 0. Mark devices that stopped checking in as offline
   sweepStaleDeviceStatus();
+  expireStaleQueuedScriptTasks();
 
   // 1. Clear expired per-device maintenance_until flags & deactivate (do NOT delete!) completed maintenance windows
   try {

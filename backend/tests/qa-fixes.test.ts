@@ -158,3 +158,38 @@ test('Fabricated hardware placeholders are reset to "not reported"', () => {
   assert.equal(real.tpm_version, '2.0');
   assert.equal(real.ram_total_gb, 8);
 });
+
+test('Queued script tasks that are never picked up expire with a clear status', async () => {
+  const { db } = dbMod;
+  const sched = await import('../src/services/scheduler/index.js');
+  const tenantId = dbMod.ensureDefaultClientTenant();
+  db.prepare(
+    `INSERT INTO devices (id, mesh_node_id, tenant_id, hostname, status) VALUES ('dev-expire', 'nx', ?, 'expire-host', 'offline')`
+  ).run(tenantId);
+  const insTask = db.prepare(
+    `INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status, created_at)
+     VALUES (?, 'dev-expire', ?, ?, ?, datetime('now', ?))`
+  );
+  insTask.run('task-old', 'script', JSON.stringify({ executionId: 'exec-old' }), 'queued', '-2 days');
+  insTask.run('task-new', 'script', JSON.stringify({ executionId: 'exec-new' }), 'queued', '-1 hours');
+  insTask.run('task-patch', 'patch_install', '{}', 'queued', '-2 days');
+  insTask.run('task-disp', 'script', '{}', 'dispatched', '-2 days');
+  const insExec = db.prepare(
+    `INSERT INTO script_executions (id, script_id, script_name, device_id, hostname, status, exit_code, output, triggered_by)
+     VALUES (?, 's1', 'Test', 'dev-expire', 'expire-host', 'Queued (Companion)', -1, '', 'tester')`
+  );
+  insExec.run('exec-old');
+  insExec.run('exec-new');
+
+  const res = sched.expireStaleQueuedScriptTasks(24 * 3600);
+  assert.deepEqual(res.expired, ['task-old']);
+  const task = (id: string) => db.prepare('SELECT status, stderr FROM agent_tasks WHERE id = ?').get(id) as any;
+  assert.equal(task('task-old').status, 'failed');
+  assert.match(task('task-old').stderr, /Expired/);
+  assert.equal(task('task-new').status, 'queued');
+  assert.equal(task('task-patch').status, 'queued');
+  assert.equal(task('task-disp').status, 'dispatched');
+  const exec = (id: string) => db.prepare('SELECT status FROM script_executions WHERE id = ?').get(id) as any;
+  assert.equal(exec('exec-old').status, 'Expired');
+  assert.equal(exec('exec-new').status, 'Queued (Companion)');
+});

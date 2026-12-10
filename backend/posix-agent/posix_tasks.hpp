@@ -1026,6 +1026,7 @@ inline void runCommandWithTimeout(
   bool timedOut = false;
   bool cancelled = false;
   bool outOpen = true, errOpen = true;
+  bool outTruncated = false, errTruncated = false;
   char buf[4096];
 
   while (outOpen || errOpen) {
@@ -1053,10 +1054,9 @@ inline void runCommandWithTimeout(
       while (true) {
         ssize_t n = ::read(outPipe[0], buf, sizeof(buf));
         if (n > 0) {
-          if (outStdout.size() < 2 * 1024 * 1024) {
-            size_t avail = (2 * 1024 * 1024) - outStdout.size();
-            outStdout.append(buf, std::min(static_cast<size_t>(n), avail));
-          }
+          size_t avail = outStdout.size() < 2 * 1024 * 1024 ? (2 * 1024 * 1024) - outStdout.size() : 0;
+          if (static_cast<size_t>(n) > avail) outTruncated = true;
+          if (avail > 0) outStdout.append(buf, std::min(static_cast<size_t>(n), avail));
         } else if (n == 0) {
           outOpen = false;
           break;
@@ -1070,10 +1070,9 @@ inline void runCommandWithTimeout(
       while (true) {
         ssize_t n = ::read(errPipe[0], buf, sizeof(buf));
         if (n > 0) {
-          if (outStderr.size() < 512 * 1024) {
-            size_t avail = (512 * 1024) - outStderr.size();
-            outStderr.append(buf, std::min(static_cast<size_t>(n), avail));
-          }
+          size_t avail = outStderr.size() < 512 * 1024 ? (512 * 1024) - outStderr.size() : 0;
+          if (static_cast<size_t>(n) > avail) errTruncated = true;
+          if (avail > 0) outStderr.append(buf, std::min(static_cast<size_t>(n), avail));
         } else if (n == 0) {
           errOpen = false;
           break;
@@ -1106,6 +1105,9 @@ inline void runCommandWithTimeout(
   }
   if (outStdout.size() > 2 * 1024 * 1024) outStdout.resize(2 * 1024 * 1024);
   if (outStderr.size() > 512 * 1024) outStderr.resize(512 * 1024);
+  // Make truncation visible instead of silently cutting output off.
+  if (outTruncated) outStdout += "\n[Vitrine: output truncated at 2 MB]";
+  if (errTruncated) outStderr += "\n[Vitrine: error output truncated at 512 KB]";
 }
 
 inline bool isSafeUninstallBaseDir(const std::string& p) {
