@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ShieldCheck, Lock, AlertCircle, X, Check } from 'lucide-react';
 import { verifyMfa } from '../services/api.js';
+import { requestJson } from '../services/api/client.js';
 
 interface MfaChallengeModalProps {
   isOpen: boolean;
@@ -23,6 +24,60 @@ const MfaChallengeModalDialog: React.FC<Omit<MfaChallengeModalProps, 'isOpen'>> 
   const [code, setCode] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // SSO sessions confirm with the identity provider (live sign-in) instead of a Vitrine code.
+  const [authMethod, setAuthMethod] = useState<'password' | 'oidc' | null>(null);
+  const [waitingForSso, setWaitingForSso] = useState(false);
+  const popupRef = React.useRef<Window | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    requestJson<{ authMethod?: 'password' | 'oidc' | null }>('/auth/status', { suppressAuthEvent: true })
+      .then((st) => {
+        if (!cancelled) setAuthMethod(st.authMethod === 'oidc' ? 'oidc' : 'password');
+      })
+      .catch(() => {
+        if (!cancelled) setAuthMethod('password');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!waitingForSso) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const st = await requestJson<{ mfaVerified?: boolean }>('/auth/status', { suppressAuthEvent: true });
+        if (st.mfaVerified) {
+          window.clearInterval(timer);
+          try {
+            popupRef.current?.close();
+          } catch {}
+          setWaitingForSso(false);
+          onSuccess();
+          onClose();
+        } else if (popupRef.current && popupRef.current.closed) {
+          window.clearInterval(timer);
+          setWaitingForSso(false);
+          setError('The sign-in window was closed before you finished. Try again.');
+        }
+      } catch {}
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [waitingForSso, onSuccess, onClose]);
+
+  const startSsoStepUp = () => {
+    setError(null);
+    const url = `/api/auth/oidc/step-up?returnTo=${encodeURIComponent('/?sso_stepup_popup=1')}`;
+    const w = window.open(url, 'vitrine-sso-stepup', 'width=520,height=720');
+    if (!w) {
+      // Pop-ups blocked: do it in this tab and come back here afterwards.
+      window.location.assign(`/api/auth/oidc/step-up?returnTo=${encodeURIComponent(window.location.pathname + window.location.search)}`);
+      return;
+    }
+    popupRef.current = w;
+    setWaitingForSso(true);
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -60,6 +115,44 @@ const MfaChallengeModalDialog: React.FC<Omit<MfaChallengeModalProps, 'isOpen'>> 
       setLoading(false);
     }
   };
+
+  if (authMethod === 'oidc') {
+    return (
+      <div className="modal-backdrop" id="mfa-challenge-modal" style={{ zIndex: 9999 }} onClick={() => !waitingForSso && onClose()}>
+        <div className="glass-modal glass-modal-sm" role="dialog" aria-modal="true" aria-label={title} style={{ border: '1px solid var(--primary)' }} onClick={(e) => e.stopPropagation()}>
+          <div className="modal-header">
+            <div className="modal-title">
+              <Lock size={20} style={{ color: 'var(--primary)' }} />
+              <span>{title}</span>
+            </div>
+            <button type="button" className="btn-glass btn-icon" onClick={onClose} aria-label="Close">
+              <X size={18} />
+            </button>
+          </div>
+          <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '1rem', fontSize: '0.85rem' }}>
+            <span>
+              You signed in with single sign-on (SSO). To continue, sign in again with your sign-in provider. A new window opens, and this
+              window continues on its own when you are done. This unlocks protected actions for 5 minutes.
+            </span>
+            {error && (
+              <span style={{ color: 'var(--accent-danger)', display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+                <AlertCircle size={14} /> {error}
+              </span>
+            )}
+            {waitingForSso && <span style={{ color: 'var(--text-muted)' }}>Waiting for you to finish signing in...</span>}
+          </div>
+          <div className="modal-footer">
+            <button type="button" className="btn-glass" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="button" className="btn-glass btn-primary" id="sso-stepup-btn" onClick={startSsoStepUp} disabled={waitingForSso}>
+              <ShieldCheck size={16} /> Confirm with SSO
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="modal-backdrop" id="mfa-challenge-modal" style={{ zIndex: 9999 }} onClick={() => !loading && onClose()}>

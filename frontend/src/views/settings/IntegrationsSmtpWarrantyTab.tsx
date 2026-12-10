@@ -5,6 +5,7 @@ import { ItflowSetupWizardModal } from '../../components/ItflowSetupWizardModal.
 import { getErrorMessage, isErrorMessage } from './helpers.js';
 import { SectionHeader } from './SectionHeader.js';
 import type { IntegrationsSmtpWarrantyTabProps } from './types.js';
+import { SsoRoleMappingSection } from './SsoRoleMappingSection.js';
 
 export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabProps> = ({
   formData,
@@ -274,6 +275,7 @@ export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabPr
             {oidcTestResult}
           </div>
         )}
+        <SsoRoleMappingSection />
       </div>
 
       {/* OEM Warranty Lookup API Keys Card */}
