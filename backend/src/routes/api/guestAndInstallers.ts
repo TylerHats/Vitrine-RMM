@@ -1962,9 +1962,11 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
         promoteOs,
         new Date(Date.now() + 30 * 60_000).toISOString()
       );
+      // Keep status as connected until the standard installer finishes enrollment. Marking
+      // promoted_permanent here made failed installs look successful.
       db.prepare(`
         UPDATE quicksupport_sessions
-        SET status = 'promoted_permanent', promote_authorized_until = NULL, promoted_device_id = ?
+        SET promote_authorized_until = NULL, promoted_device_id = ?
         WHERE id = ?
       `).run(dev.id, qs.id);
       db.prepare(`

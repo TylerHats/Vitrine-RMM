@@ -1190,11 +1190,7 @@ static bool executeSingleAgentTask(
       return true;
     }
 
-    typedef BOOL (WINAPI *PFN_CPWL)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPCWSTR, LPWSTR, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
-    HMODULE hAdv = GetModuleHandleW(L"advapi32.dll");
-    if (!hAdv) hAdv = loadSystemLibrary(L"advapi32.dll");
-    auto pCreateWithLogon = hAdv ? reinterpret_cast<PFN_CPWL>(reinterpret_cast<void*>(GetProcAddress(hAdv, "CreateProcessWithLogonW"))) : nullptr;
-    if (pCreateWithLogon && !admUser.empty() && !admPass.empty()) {
+    if (!admUser.empty() && !admPass.empty()) {
       std::wstring wUser = utf8ToWide(admUser);
       std::wstring wDomain = L".";
       bool useDomainPtr = true;
@@ -1212,76 +1208,136 @@ static bool executeSingleAgentTask(
       UINT sysLen = GetSystemDirectoryW(sysDirBuf, MAX_PATH);
       std::wstring safeCwd = (sysLen > 0 && sysLen < MAX_PATH) ? std::wstring(sysDirBuf, sysLen) : L"C:\\Windows\\System32";
 
-      auto runWithCreds = [&](const std::wstring& args, bool waitExit, DWORD waitMs, DWORD& outExitCode, DWORD& outWin32Err) -> bool {
-        std::wstring cmdLine = L"\"" + std::wstring(exePath) + L"\" " + args;
-        std::vector<wchar_t> cmdMut(cmdLine.begin(), cmdLine.end());
-        cmdMut.push_back(L'\0');
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi{};
-        BOOL ok = pCreateWithLogon(
+    // Prefer an elevated token without a second UAC prompt for the user: LogonUser with
+    // LOGON32_LOGON_BATCH (then NETWORK), then TokenLinkedToken when UAC split the token.
+    auto runElevatedWithCreds = [&](const std::wstring& args, bool waitExit, DWORD waitMs, DWORD& outExitCode, DWORD& outWin32Err, std::string& outDetail) -> bool {
+      outExitCode = 1;
+      outWin32Err = 0;
+      outDetail.clear();
+      HANDLE hLogon = nullptr;
+      BOOL loggedOn = LogonUserW(
+          wUser.c_str(), useDomainPtr ? wDomain.c_str() : nullptr, wPass.c_str(),
+          LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, &hLogon);
+      if (!loggedOn) {
+        loggedOn = LogonUserW(
             wUser.c_str(), useDomainPtr ? wDomain.c_str() : nullptr, wPass.c_str(),
-            1 /* LOGON_WITH_PROFILE */, nullptr, cmdMut.data(), CREATE_NO_WINDOW,
-            nullptr, safeCwd.c_str(), &si, &pi);
-        if (!ok && GetLastError() == ERROR_ACCESS_DENIED) {
-          ok = pCreateWithLogon(
-              wUser.c_str(), useDomainPtr ? wDomain.c_str() : nullptr, wPass.c_str(),
-              0, nullptr, cmdMut.data(), CREATE_NO_WINDOW,
-              nullptr, safeCwd.c_str(), &si, &pi);
+            LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, &hLogon);
+      }
+      if (!loggedOn) {
+        outWin32Err = GetLastError();
+        outDetail = "LogonUser failed (Win32 " + fmtInt(static_cast<int>(outWin32Err)) + ")";
+        return false;
+      }
+
+      HANDLE hPrimary = hLogon;
+      TOKEN_ELEVATION elev{};
+      DWORD elevNeed = 0;
+      bool isElevated = false;
+      if (GetTokenInformation(hLogon, TokenElevation, &elev, sizeof(elev), &elevNeed)) {
+        isElevated = elev.TokenIsElevated != 0;
+      }
+      if (!isElevated) {
+        TOKEN_LINKED_TOKEN linked{};
+        DWORD linkedNeed = 0;
+        if (GetTokenInformation(hLogon, TokenLinkedToken, &linked, sizeof(linked), &linkedNeed) && linked.LinkedToken) {
+          CloseHandle(hLogon);
+          hLogon = linked.LinkedToken;
+          hPrimary = hLogon;
+          isElevated = true;
         }
-        if (!ok) {
-          outWin32Err = GetLastError();
-          return false;
-        }
-        CloseHandle(pi.hThread);
-        if (waitExit) {
-          DWORD wr = WaitForSingleObject(pi.hProcess, waitMs);
-          if (wr == WAIT_OBJECT_0) {
-            GetExitCodeProcess(pi.hProcess, &outExitCode);
-          } else {
-            outExitCode = 124;
-          }
-        }
-        CloseHandle(pi.hProcess);
-        return true;
-      };
+      }
+      if (!isElevated) {
+        CloseHandle(hLogon);
+        outWin32Err = ERROR_ELEVATION_REQUIRED;
+        outDetail = "Credential logon succeeded for " + admUser +
+            ", but Windows did not provide a full elevated token (UAC filtered). Use the built-in Administrator or turn off UAC for that account.";
+        return false;
+      }
+
+      HANDLE hDup = nullptr;
+      if (!DuplicateTokenEx(hPrimary, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hDup) || !hDup) {
+        outWin32Err = GetLastError();
+        CloseHandle(hPrimary);
+        outDetail = "DuplicateTokenEx failed (Win32 " + fmtInt(static_cast<int>(outWin32Err)) + ")";
+        return false;
+      }
+      CloseHandle(hPrimary);
+
+      typedef BOOL (WINAPI *PFN_CPWT)(HANDLE, DWORD, LPCWSTR, LPWSTR, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+      HMODULE hAdvLocal = GetModuleHandleW(L"advapi32.dll");
+      if (!hAdvLocal) hAdvLocal = loadSystemLibrary(L"advapi32.dll");
+      auto pCreateWithToken = hAdvLocal
+          ? reinterpret_cast<PFN_CPWT>(reinterpret_cast<void*>(GetProcAddress(hAdvLocal, "CreateProcessWithTokenW")))
+          : nullptr;
+      if (!pCreateWithToken) {
+        CloseHandle(hDup);
+        outWin32Err = ERROR_PROC_NOT_FOUND;
+        outDetail = "CreateProcessWithTokenW is not available on this Windows build.";
+        return false;
+      }
+
+      std::wstring cmdLine = L"\"" + std::wstring(exePath) + L"\" " + args;
+      std::vector<wchar_t> cmdMut(cmdLine.begin(), cmdLine.end());
+      cmdMut.push_back(L'\0');
+      STARTUPINFOW si{};
+      si.cb = sizeof(si);
+      si.dwFlags = STARTF_USESHOWWINDOW;
+      si.wShowWindow = SW_HIDE;
+      PROCESS_INFORMATION pi{};
+      BOOL ok = pCreateWithToken(
+          hDup, 0 /* LOGON_WITH_PROFILE not required for elevate */, nullptr, cmdMut.data(),
+          CREATE_NO_WINDOW, nullptr, safeCwd.c_str(), &si, &pi);
+      outWin32Err = ok ? 0 : GetLastError();
+      CloseHandle(hDup);
+      if (!ok) {
+        outDetail = "CreateProcessWithTokenW failed (Win32 " + fmtInt(static_cast<int>(outWin32Err)) + ")";
+        return false;
+      }
+      CloseHandle(pi.hThread);
+      if (waitExit) {
+        DWORD wr = WaitForSingleObject(pi.hProcess, waitMs);
+        if (wr == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &outExitCode);
+        else outExitCode = 124;
+      } else {
+        outExitCode = 0;
+      }
+      CloseHandle(pi.hProcess);
+      return true;
+    };
+
 
       DWORD childCode = 0, winErr = 0;
+      std::string detail;
       if (isPromote) {
-        bool launched = runWithCreds(L"--install-service", true, 30000, childCode, winErr);
+        bool launched = runElevatedWithCreds(L"--install-service", true, 300000, childCode, winErr, detail);
         secureZeroWString(wPass);
         if (!launched) {
-          sendTaskResultDual(srv, tok, devId, taskId, 1, "", "CreateProcessWithLogonW failed (Win32 " + fmtInt(static_cast<int>(winErr)) + ")", "", allowSelfSigned, ws);
+          sendTaskResultDual(srv, tok, devId, taskId, 1, "", detail.empty() ? ("Credential elevation failed (Win32 " + fmtInt(static_cast<int>(winErr)) + ")") : detail, "", allowSelfSigned, ws);
         } else if (childCode == 0) {
           sendTaskResultDual(srv, tok, devId, taskId, 0, "ELEVATED_CONTEXT_READY:" + admUser, "", "", allowSelfSigned, ws);
-        } else if (childCode == ERROR_ELEVATION_REQUIRED) {
-          sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Credential logon succeeded for " + admUser + ", but Windows UAC issued a filtered non-elevated token (ERROR_ELEVATION_REQUIRED)", "", allowSelfSigned, ws);
         } else {
           sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Permanent service promotion exited with code " + fmtInt(static_cast<int>(childCode)), "", allowSelfSigned, ws);
         }
         return true;
       }
 
-      // Probe UAC token elevation first before spawning persistent user-mode worker
-      bool probeOk = runWithCreds(L"--check-elevation", true, 15000, childCode, winErr);
+      bool probeOk = runElevatedWithCreds(L"--check-elevation", true, 15000, childCode, winErr, detail);
       if (!probeOk) {
         secureZeroWString(wPass);
-        sendTaskResultDual(srv, tok, devId, taskId, 1, "", "CreateProcessWithLogonW failed (Win32 " + fmtInt(static_cast<int>(winErr)) + ")", "", allowSelfSigned, ws);
+        sendTaskResultDual(srv, tok, devId, taskId, 1, "", detail.empty() ? ("Credential elevation failed (Win32 " + fmtInt(static_cast<int>(winErr)) + ")") : detail, "", allowSelfSigned, ws);
         return true;
       }
       if (childCode != 0) {
         secureZeroWString(wPass);
-        sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Credential logon succeeded for " + admUser + ", but Windows UAC issued a filtered non-elevated token (ERROR_ELEVATION_REQUIRED)", "", allowSelfSigned, ws);
+        sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Elevation probe failed for " + admUser + " (exit " + fmtInt(static_cast<int>(childCode)) + ")", "", allowSelfSigned, ws);
         return true;
       }
-      bool okCp = runWithCreds(L"--user-mode", false, 0, childCode, winErr);
+      bool okCp = runElevatedWithCreds(L"--user-mode", false, 0, childCode, winErr, detail);
       secureZeroWString(wPass);
       if (okCp) {
         sendTaskResultDual(srv, tok, devId, taskId, 0, "ELEVATED_CONTEXT_READY:" + admUser, "", "", allowSelfSigned, ws);
       } else {
-        sendTaskResultDual(srv, tok, devId, taskId, 1, "", "CreateProcessWithLogonW failed (Win32 " + fmtInt(static_cast<int>(winErr)) + ")", "", allowSelfSigned, ws);
+        sendTaskResultDual(srv, tok, devId, taskId, 1, "", detail.empty() ? ("Credential elevation failed (Win32 " + fmtInt(static_cast<int>(winErr)) + ")") : detail, "", allowSelfSigned, ws);
       }
       return true;
     }

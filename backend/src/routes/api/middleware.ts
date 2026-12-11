@@ -900,6 +900,7 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       pathname.startsWith('/api/agent/ota-binary/') ||
       pathname === '/api/agent/banner-ack' ||
       pathname === '/api/agent/filevault-escrow' ||
+      pathname === '/api/agent/laps-escrow' ||
       /^\/api\/agent\/tasks\/[^/]+\/result$/.test(pathname) ||
       /^\/api\/software-packages\/[^/]+\/download$/.test(pathname) ||
       pathname === '/api/public/portal-config' ||

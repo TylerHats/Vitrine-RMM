@@ -44,6 +44,7 @@ import {
 } from './api/middleware.js';
 import { decryptVaultSecret, encryptVaultSecret, validateOutboundHostSafety } from '../services/vault/index.js';
 import { authenticateAgentRequest } from '../services/agent/agentAuth.js';
+import { sanitizeLapsAccountName } from '../services/laps/index.js';
 import {
   cancelRemoteConsentRequest,
   createRemoteConsentRequest,
@@ -1517,6 +1518,58 @@ export async function registerV3Routes(server: FastifyInstance) {
   });
 
   // FileVault Personal Recovery Key (PRK) Escrow (macOS native agent / helper)
+  // Initial LAPS seed from the Windows installer: it creates the policy's local admin account with a
+  // random password and escrows it here once, right after enrollment. Only the first seed is accepted;
+  // later changes go through the verified server-side rotation.
+  server.post('/api/agent/laps-escrow', async (request: any, reply: any) => {
+    const rate = checkRateLimit(`agent-laps-escrow:${request.ip}`, 30, 60_000);
+    if (!rate.allowed) {
+      return reply.code(429).send({ error: 'Too many LAPS escrow requests', retryAfterSec: rate.retryAfterSec });
+    }
+    const body = (request.body || {}) as { deviceId?: string; accountName?: string; password?: string };
+    const agentAuth = authenticateAgentRequest(request, { deviceIdHint: body.deviceId, allowTombstone: false });
+    const dev = agentAuth.valid ? agentAuth.device : null;
+    if (!dev) return reply.code(401).send({ error: 'Unauthorized agent token' });
+    const full = db.prepare('SELECT id, hostname, device_scope FROM devices WHERE id = ?').get(dev.id) as
+      | { id: string; hostname?: string; device_scope?: string }
+      | undefined;
+    if (!full || full.device_scope === 'quicksupport') {
+      return reply.code(409).send({ error: 'LAPS does not apply to QuickSupport devices.' });
+    }
+    let policy: any = null;
+    try {
+      policy = resolveEffectiveDevicePolicy(dev.id);
+    } catch {}
+    if (policy && policy.lapsEnabled === false) {
+      return reply.code(409).send({ error: 'LAPS is disabled by policy.' });
+    }
+    const expectedAccount = sanitizeLapsAccountName(policy?.lapsAccountName || 'LocalAdmin');
+    const accountName = sanitizeLapsAccountName(String(body.accountName || ''));
+    const password = String(body.password || '');
+    if (accountName !== expectedAccount || password.length < 12 || password.length > 256) {
+      return reply.code(400).send({ error: 'Invalid LAPS escrow payload.' });
+    }
+    const existing = db.prepare('SELECT device_id FROM laps_vault WHERE device_id = ?').get(dev.id);
+    if (existing) {
+      return reply.code(409).send({ error: 'LAPS credential already escrowed for this device.' });
+    }
+    const rotationDays = Math.max(0, Number(policy?.lapsRotationDays ?? 30));
+    const expiresAt =
+      rotationDays === 0
+        ? new Date(Date.now() + 3650 * 24 * 60 * 60 * 1000).toISOString()
+        : new Date(Date.now() + rotationDays * 24 * 60 * 60 * 1000).toISOString();
+    const enc = encryptVaultSecret(password);
+    db.prepare(`
+      INSERT INTO laps_vault (device_id, account_name, encrypted_password, iv, expires_at, last_rotated, sid500_builtin_disabled, rotation_pending_online)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+    `).run(dev.id, accountName, enc, enc.split(':')[2] || '', expiresAt, new Date().toISOString(), policy?.lapsDisableBuiltinSid500Admin !== false ? 1 : 0);
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, 'windows-installer', ?, 'LAPS Initial Credential Escrowed', ?)
+    `).run(`aud-laps-seed-${crypto.randomUUID()}`, dev.id, `Installer escrowed the initial '${accountName}' password for ${full.hostname || dev.id}.`);
+    return { success: true };
+  });
+
   server.post('/api/agent/filevault-escrow', async (request: any, reply: any) => {
     const rate = checkRateLimit(`agent-fv-escrow:${request.ip}`, 30, 60_000);
     if (!rate.allowed) {

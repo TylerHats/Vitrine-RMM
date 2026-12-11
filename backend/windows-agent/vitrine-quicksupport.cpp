@@ -38,6 +38,7 @@ struct QsState {
   JsonVal cfg;
   bool cleaningUp = false;
   bool connected = false;
+  HANDLE hWorkerProc = nullptr;
 };
 
 static QsState* g_qs = nullptr;
@@ -116,6 +117,8 @@ static bool qsDockBar(HWND hWnd, const std::string& pos) {
 static int qsPromoteToPermanent(const JsonVal& embeddedCfg) {
   if (!isWinProcessElevated()) return ERROR_ELEVATION_REQUIRED;
   std::wstring selfDir = getSelfDir();
+  // A PC that is already permanent still gets a fresh enrollment through the standard installer
+  // (reuses the existing device when the promote token is redeemed).
   JsonVal ident;
   if (!parseJson(readTextFile(joinPath(selfDir, L"agent-identity.json")), ident)) return 2;
   std::string srv = ident.getStr("vitrineServerUrl", embeddedCfg.getStr("vitrineServerUrl"));
@@ -210,7 +213,12 @@ static bool launchTrackedChild(QsState* st, const std::wstring& exePath, const s
       AssignProcessToJobObject(st->hJob, pi.hProcess);
       ResumeThread(pi.hThread);
       CloseHandle(pi.hThread);
-      CloseHandle(pi.hProcess);
+      if (args == L"--user-mode") {
+        if (st->hWorkerProc) CloseHandle(st->hWorkerProc);
+        st->hWorkerProc = pi.hProcess;
+      } else {
+        CloseHandle(pi.hProcess);
+      }
       launched = true;
     }
   }
@@ -228,6 +236,10 @@ static void requestQuickSupportStop(QsState* st) {
     TerminateJobObject(st->hJob, 0);
     CloseHandle(st->hJob);
     st->hJob = nullptr;
+  }
+  if (st->hWorkerProc) {
+    CloseHandle(st->hWorkerProc);
+    st->hWorkerProc = nullptr;
   }
   LeaveCriticalSection(&st->procCs);
 }
@@ -589,6 +601,24 @@ static LRESULT CALLBACK qsWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
       break;
     }
     case WM_TIMER:
+      if (wp == ID_QS_PROMOTE_TIMER && g_qs && g_qs->hWorkerProc &&
+          WaitForSingleObject(g_qs->hWorkerProc, 0) == WAIT_OBJECT_0) {
+        CloseHandle(g_qs->hWorkerProc);
+        g_qs->hWorkerProc = nullptr;
+        if (!g_qs->promotedShown) {
+          SetWindowTextW(g_qs->hCodeLbl, L"Support session ended.");
+          SetWindowTextW(g_qs->hDisconnectBtn, L"Close");
+          InvalidateRect(g_qs->hDisconnectBtn, nullptr, TRUE);
+          // Close the bar shortly after the worker dies so a dead session never looks live.
+          SetTimer(hWnd, ID_QS_PROMOTE_TIMER + 1, 2500, nullptr);
+        }
+      }
+      if (wp == ID_QS_PROMOTE_TIMER + 1) {
+        KillTimer(hWnd, ID_QS_PROMOTE_TIMER + 1);
+        requestQuickSupportStop(g_qs);
+        DestroyWindow(hWnd);
+        return 0;
+      }
       if (wp == ID_QS_PROMOTE_TIMER && g_qs && g_qs->barMode && !g_qs->stagingDir.empty()) {
         std::wstring dockPath = qsBarDockPath(g_qs->stagingDir);
         if (fileExists(dockPath)) {

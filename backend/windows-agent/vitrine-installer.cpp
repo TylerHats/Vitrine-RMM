@@ -174,6 +174,7 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
     }
   }
 
+  std::string lapsEscrowPw;
   if (!companionOnly && lapsAutoCreate) {
     postUiProgress(st, 55, "Configuring managed local administrator account (" + lapsAccountName + ")...");
     std::string lapsPw = generateCsprngPassword();
@@ -181,9 +182,15 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
       writeInstallLog(st->logPath, "WARNING: CSPRNG failure generating local admin password; skipping LAPS account update.");
     } else {
       std::wstring wPw = utf8ToWide(lapsPw);
-      SecureZeroMemory(&lapsPw[0], lapsPw.size());
-      lapsPw.clear();
-      createOrUpdateLocalAdminAccount(utf8ToWide(lapsAccountName), wPw);
+      // Keep the password only until it is escrowed to the server vault right after enrollment;
+      // without that, the account had a password nobody knew until the first verified rotation.
+      if (createOrUpdateLocalAdminAccount(utf8ToWide(lapsAccountName), wPw)) {
+        lapsEscrowPw.swap(lapsPw);
+      }
+      if (!lapsPw.empty()) {
+        SecureZeroMemory(&lapsPw[0], lapsPw.size());
+        lapsPw.clear();
+      }
       if (!wPw.empty()) {
         SecureZeroMemory(&wPw[0], wPw.size() * sizeof(wchar_t));
         wPw.clear();
@@ -296,6 +303,23 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
       "}";
   if (!writeAdminOnlyTextFileAtomic(idPath, idOut)) {
     return failWith("Failed to write agent-identity.json with restricted permissions.");
+  }
+
+  if (!lapsEscrowPw.empty()) {
+    std::string escBody = "{\"deviceId\":\"" + jsonEscape(devId) + "\",\"accountName\":\"" + jsonEscape(lapsAccountName) +
+        "\",\"password\":\"" + jsonEscape(lapsEscrowPw) + "\"}";
+    HttpResponse lr = httpRequest(
+        vitrineServerUrl + "/api/agent/laps-escrow",
+        "POST",
+        escBody,
+        {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", agTok}},
+        allowSelfSigned,
+        15000,
+        &st->httpCancel);
+    SecureZeroMemory(&escBody[0], escBody.size());
+    SecureZeroMemory(&lapsEscrowPw[0], lapsEscrowPw.size());
+    lapsEscrowPw.clear();
+    writeInstallLog(st->logPath, "LAPS initial credential escrow: HTTP " + fmtInt(lr.statusCode));
   }
 
   std::wstring trayDir = joinPath(joinPath(progData, wSvc), L"tray");

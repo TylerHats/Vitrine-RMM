@@ -473,7 +473,7 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
               hasUserPermission(verifiedUser, 'devices:manage') &&
               canUserAccessTenant(verifiedUser, tokenRow.tenant_id) &&
               isReenrollRequested
-          ) || tokenRow.technician === 'ms2-companion-push';
+          ) || tokenRow.technician === 'ms2-companion-push' || tokenRow.technician === 'quicksupport-promote';
 
         if (!provesExistingToken && !hasTechReenrollAuth) {
           return {
@@ -506,12 +506,19 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
       // now that the machine has re-enrolled as a standard device.
       if (tokenRow.technician === 'quicksupport-promote' && tokenRow.ticket_number) {
         const promotedQs = db
-          .prepare('SELECT promoted_device_id FROM quicksupport_sessions WHERE session_code = ? LIMIT 1')
-          .get(tokenRow.ticket_number) as { promoted_device_id?: string } | undefined;
+          .prepare('SELECT id, promoted_device_id FROM quicksupport_sessions WHERE session_code = ? LIMIT 1')
+          .get(tokenRow.ticket_number) as { id?: string; promoted_device_id?: string } | undefined;
         if (promotedQs?.promoted_device_id) {
           db.prepare(
             "UPDATE devices SET lifecycle_state = 'archived', status = 'offline' WHERE id = ? AND device_scope = 'quicksupport'"
           ).run(promotedQs.promoted_device_id);
+        }
+        if (promotedQs?.id) {
+          db.prepare(`
+            UPDATE quicksupport_sessions
+            SET status = 'promoted_permanent', promote_authorized_until = NULL
+            WHERE id = ?
+          `).run(promotedQs.id);
         }
       }
 
