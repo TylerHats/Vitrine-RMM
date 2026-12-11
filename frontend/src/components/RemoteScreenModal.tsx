@@ -34,6 +34,7 @@ import {
   cancelRemoteConsentRequest,
   negotiateRemoteSession,
   elevateRemoteAgent,
+  moveQuickSupportBar,
   startGuestPortalRemoteSession,
   requestGuestRemoteConsent,
   pollGuestRemoteConsent,
@@ -1522,6 +1523,29 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               </button>
             )}
 
+            {!isGuestPortal && (device as { device_scope?: string }).device_scope === 'quicksupport' && (
+              <select
+                className="btn-glass"
+                aria-label="Move the client's QuickSupport bar"
+                title="Move the QuickSupport bar on the client's screen"
+                value=""
+                style={{ padding: '0.28rem 0.45rem', fontSize: '0.72rem' }}
+                onChange={(e) => {
+                  const pos = e.target.value as Parameters<typeof moveQuickSupportBar>[1];
+                  if (pos) void moveQuickSupportBar(device.id, pos);
+                }}
+              >
+                <option value="">Move client bar…</option>
+                <option value="top">Top</option>
+                <option value="bottom">Bottom</option>
+                <option value="left">Left</option>
+                <option value="right">Right</option>
+                <option value="top-left">Top left</option>
+                <option value="top-right">Top right</option>
+                <option value="bottom-left">Bottom left</option>
+                <option value="bottom-right">Bottom right</option>
+              </select>
+            )}
             {!isGuestPortal && showElevateButton && agentPrivilegeLevel !== 'system_service' && (
               <button
                 type="button"

@@ -20,6 +20,11 @@ struct QsState {
   HFONT hFontTitle = nullptr;
   HFONT hFontCode = nullptr;
   HFONT hFontBody = nullptr;
+  HFONT hFontBarTitle = nullptr;
+  HFONT hFontBarSmall = nullptr;
+  HICON hIconSmallBar = nullptr;
+  bool barMode = false;
+  bool promotedShown = false;
   HBRUSH hBgBrush = nullptr;
   std::string themeMode = "system";
   bool useDarkTheme = false;
@@ -47,6 +52,62 @@ extern "C" int WINAPI vitrineQsTrayMain(HINSTANCE, HINSTANCE, LPWSTR, int);
 
 static std::wstring qsPromotedFlagPath(const std::wstring& dir) {
   return joinPath(dir, L"promoted.flag");
+}
+
+// Written by the companion when the technician docks the bar from the session UI.
+static std::wstring qsBarDockPath(const std::wstring& dir) {
+  return joinPath(dir, L"bar-dock.txt");
+}
+
+static const int QS_BAR_W = 400;
+static const int QS_BAR_H = 40;
+
+// Keeps the bar fully inside the work area of the monitor it is (mostly) on, so it can never be
+// stranded off-screen, including after a monitor is unplugged or the resolution changes.
+static void qsClampBarRect(RECT& rc) {
+  HMONITOR mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  RECT wa{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+  if (mon && GetMonitorInfoW(mon, &mi)) wa = mi.rcWork;
+  int w = rc.right - rc.left, h = rc.bottom - rc.top;
+  if (w > wa.right - wa.left) w = wa.right - wa.left;
+  if (h > wa.bottom - wa.top) h = wa.bottom - wa.top;
+  int x = rc.left, y = rc.top;
+  if (x < wa.left) x = wa.left;
+  if (y < wa.top) y = wa.top;
+  if (x + w > wa.right) x = wa.right - w;
+  if (y + h > wa.bottom) y = wa.bottom - h;
+  rc = RECT{x, y, x + w, y + h};
+}
+
+// Docks the bar to an edge or corner of the work area of the monitor it is currently on.
+static bool qsDockBar(HWND hWnd, const std::string& pos) {
+  RECT cur{};
+  GetWindowRect(hWnd, &cur);
+  HMONITOR mon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  RECT wa{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+  if (mon && GetMonitorInfoW(mon, &mi)) wa = mi.rcWork;
+  int w = cur.right - cur.left, h = cur.bottom - cur.top;
+  int cx = wa.left + ((wa.right - wa.left) - w) / 2;
+  int cy = wa.top + ((wa.bottom - wa.top) - h) / 2;
+  int l = wa.left, r = wa.right - w, t = wa.top, b = wa.bottom - h;
+  int x, y;
+  if (pos == "top") { x = cx; y = t; }
+  else if (pos == "bottom") { x = cx; y = b; }
+  else if (pos == "left") { x = l; y = cy; }
+  else if (pos == "right") { x = r; y = cy; }
+  else if (pos == "top-left") { x = l; y = t; }
+  else if (pos == "top-right") { x = r; y = t; }
+  else if (pos == "bottom-left") { x = l; y = b; }
+  else if (pos == "bottom-right") { x = r; y = b; }
+  else return false;
+  RECT rc{x, y, x + w, y + h};
+  qsClampBarRect(rc);
+  SetWindowPos(hWnd, HWND_TOPMOST, rc.left, rc.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  return true;
 }
 
 // Runs elevated (the companion relaunches this exe through the UAC or credential prompt with
@@ -136,8 +197,13 @@ static bool launchTrackedChild(QsState* st, const std::wstring& exePath, const s
   if (!st->cleaningUp && InterlockedCompareExchange(&st->cancelFlag, 0, 0) == 0 && st->hJob) {
     STARTUPINFOW si{};
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
+    // Only the headless worker starts hidden. The UI role must not inherit SW_HIDE: Windows applies
+    // it to that process's first ShowWindow call, which hid the first consent prompt or notice and
+    // left the UI stuck waiting on an invisible modal.
+    if (args != L"--qs-ui") {
+      si.dwFlags = STARTF_USESHOWWINDOW;
+      si.wShowWindow = SW_HIDE;
+    }
     PROCESS_INFORMATION pi{};
     std::wstring cmd = L"\"" + exePath + L"\"" + (args.empty() ? L"" : (L" " + args));
     if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
@@ -484,27 +550,65 @@ static LRESULT CALLBACK qsWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp) {
           // Connected: shrink to a slim branded toolbar docked at the top of the screen.
           SetWindowLongPtrW(hWnd, GWL_STYLE, WS_POPUP | WS_BORDER | WS_VISIBLE);
+          // The user can drag it anywhere (see WM_NCHITTEST) and the tech can dock it remotely.
           SetWindowLongPtrW(hWnd, GWL_EXSTYLE, WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
-          int sw = GetSystemMetrics(SM_CXSCREEN);
-          const int bw = 620, bh = 64;
-          SetWindowPos(hWnd, HWND_TOPMOST, (sw - bw) / 2, 0, bw, bh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-          if (HWND hIco = GetDlgItem(hWnd, ID_QS_ICON)) MoveWindow(hIco, 10, 12, 40, 40, TRUE);
-          MoveWindow(g_qs->hTitleLbl, 58, 6, 380, 24, TRUE);
-          MoveWindow(g_qs->hCodeLbl, 58, 32, 380, 26, TRUE);
+          const int bw = QS_BAR_W, bh = QS_BAR_H;
+          SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, bw, bh, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_SHOWWINDOW);
+          qsDockBar(hWnd, "top");
+          if (HWND hIco = GetDlgItem(hWnd, ID_QS_ICON)) {
+            MoveWindow(hIco, 8, 8, 24, 24, TRUE);
+            if (g_qs->hIconSmallBar) SendMessageW(hIco, STM_SETICON, reinterpret_cast<WPARAM>(g_qs->hIconSmallBar), 0);
+          }
+          MoveWindow(g_qs->hTitleLbl, 40, 3, bw - 140, 17, TRUE);
+          MoveWindow(g_qs->hCodeLbl, 40, 20, bw - 140, 16, TRUE);
           ShowWindow(g_qs->hStatus, SW_HIDE);
-          MoveWindow(g_qs->hDisconnectBtn, bw - 150, 14, 136, 34, TRUE);
-          SendMessageW(g_qs->hCodeLbl, WM_SETFONT, reinterpret_cast<WPARAM>(g_qs->hFontBody), TRUE);
-      SetWindowTextW(g_qs->hCodeLbl, utf8ToWide("Code " + g_qs->cfg.getStr("sessionCode") + "  \u2022  support session active").c_str());
-          SetTimer(hWnd, ID_QS_PROMOTE_TIMER, 2000, nullptr);
+          MoveWindow(g_qs->hDisconnectBtn, bw - 94, 7, 86, 24, TRUE);
+          SendMessageW(g_qs->hTitleLbl, WM_SETFONT, reinterpret_cast<WPARAM>(g_qs->hFontBarTitle), TRUE);
+          SendMessageW(g_qs->hCodeLbl, WM_SETFONT, reinterpret_cast<WPARAM>(g_qs->hFontBarSmall), TRUE);
+          SendMessageW(g_qs->hDisconnectBtn, WM_SETFONT, reinterpret_cast<WPARAM>(g_qs->hFontBarSmall), TRUE);
+          SetWindowTextW(g_qs->hCodeLbl, utf8ToWide("Code " + g_qs->cfg.getStr("sessionCode") + "  \u2022  session active").c_str());
+          g_qs->barMode = true;
+          SetTimer(hWnd, ID_QS_PROMOTE_TIMER, 1000, nullptr);
         }
       }
       delete txt;
       return 0;
     }
+    case WM_NCHITTEST: {
+      // In bar mode, dragging anywhere except the button moves the bar (labels pass hits through).
+      LRESULT hit = DefWindowProcW(hWnd, msg, wp, lp);
+      if (g_qs && g_qs->barMode && hit == HTCLIENT) return HTCAPTION;
+      return hit;
+    }
+    case WM_MOVING: {
+      if (g_qs && g_qs->barMode && lp) {
+        RECT* r = reinterpret_cast<RECT*>(lp);
+        qsClampBarRect(*r);
+        return TRUE;
+      }
+      break;
+    }
     case WM_TIMER:
-      if (wp == ID_QS_PROMOTE_TIMER && g_qs && !g_qs->stagingDir.empty() && fileExists(qsPromotedFlagPath(g_qs->stagingDir))) {
-        KillTimer(hWnd, ID_QS_PROMOTE_TIMER);
-        SetWindowTextW(g_qs->hCodeLbl, L"Installed permanently. You can close this bar.");
+      if (wp == ID_QS_PROMOTE_TIMER && g_qs && g_qs->barMode && !g_qs->stagingDir.empty()) {
+        std::wstring dockPath = qsBarDockPath(g_qs->stagingDir);
+        if (fileExists(dockPath)) {
+          std::string pos = readTextFile(dockPath);
+          DeleteFileW(dockPath.c_str());
+          while (!pos.empty() && (pos.back() == '\n' || pos.back() == '\r' || pos.back() == ' ')) pos.pop_back();
+          if (pos.size() <= 16) qsDockBar(hWnd, toLowerAscii(pos));
+        }
+        // Re-clamp in case the monitor layout changed under us.
+        RECT rc{};
+        GetWindowRect(hWnd, &rc);
+        RECT clamped = rc;
+        qsClampBarRect(clamped);
+        if (clamped.left != rc.left || clamped.top != rc.top) {
+          SetWindowPos(hWnd, HWND_TOPMOST, clamped.left, clamped.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+      }
+      if (wp == ID_QS_PROMOTE_TIMER && g_qs && !g_qs->promotedShown && !g_qs->stagingDir.empty() && fileExists(qsPromotedFlagPath(g_qs->stagingDir))) {
+        g_qs->promotedShown = true;
+        SetWindowTextW(g_qs->hCodeLbl, L"Installed permanently. You can close this.");
         SetWindowTextW(g_qs->hDisconnectBtn, L"Close");
         InvalidateRect(g_qs->hDisconnectBtn, nullptr, TRUE);
       }
@@ -618,6 +722,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nCmdShow
   lfCode.lfHeight = -28;
   lfCode.lfWeight = FW_BOLD;
   st.hFontCode = CreateFontIndirectW(&lfCode);
+  LOGFONTW lfBarTitle = ncm.lfMessageFont;
+  lfBarTitle.lfHeight = -13;
+  lfBarTitle.lfWeight = FW_BOLD;
+  st.hFontBarTitle = CreateFontIndirectW(&lfBarTitle);
+  LOGFONTW lfBarSmall = ncm.lfMessageFont;
+  lfBarSmall.lfHeight = -12;
+  st.hFontBarSmall = CreateFontIndirectW(&lfBarSmall);
+  st.hIconSmallBar = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 24, 24, LR_DEFAULTCOLOR));
 
   HWND hIconCtl = CreateWindowW(L"STATIC", nullptr, WS_CHILD | WS_VISIBLE | SS_ICON | SS_CENTERIMAGE, 24, 20, 40, 40, st.hWnd, reinterpret_cast<HMENU>(ID_QS_ICON), hInst, nullptr);
   if (hIconCtl && hAppIconBig) SendMessageW(hIconCtl, STM_SETICON, reinterpret_cast<WPARAM>(hAppIconBig), 0);
@@ -654,6 +766,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nCmdShow
   if (st.hFontTitle) DeleteObject(st.hFontTitle);
   if (st.hFontCode) DeleteObject(st.hFontCode);
   if (st.hFontBody) DeleteObject(st.hFontBody);
+  if (st.hFontBarTitle) DeleteObject(st.hFontBarTitle);
+  if (st.hFontBarSmall) DeleteObject(st.hFontBarSmall);
+  if (st.hIconSmallBar) DestroyIcon(st.hIconSmallBar);
   if (st.hBgBrush) DeleteObject(st.hBgBrush);
   if (hAppIconBig) DestroyIcon(hAppIconBig);
   if (hAppIconSmall) DestroyIcon(hAppIconSmall);

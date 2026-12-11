@@ -1986,6 +1986,38 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
     };
   });
 
+  // Technician moves the QuickSupport bar on the client's screen (Windows QuickSupport only).
+  const QS_BAR_POSITIONS = new Set(['top', 'bottom', 'left', 'right', 'top-left', 'top-right', 'bottom-left', 'bottom-right']);
+  server.post('/api/devices/:id/quicksupport-bar', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const position = String(((request.body || {}) as { position?: string }).position || '').toLowerCase();
+    if (!QS_BAR_POSITIONS.has(position)) {
+      return reply.status(400).send({ error: 'Unknown position.' });
+    }
+    const device = db.prepare('SELECT id, tenant_id, device_scope FROM devices WHERE id = ?').get(id) as
+      | { id: string; tenant_id: string | null; device_scope: string | null }
+      | undefined;
+    if (!device) return reply.status(404).send({ error: 'Device not found.' });
+    if (!canUserAccessTenant(request.auth?.user, device.tenant_id)) {
+      return reply.status(403).send({ error: 'Forbidden' });
+    }
+    if (device.device_scope !== 'quicksupport') {
+      return reply.status(409).send({ error: 'Not a QuickSupport session.' });
+    }
+    const taskId = `task-qsbar-${crypto.randomUUID().slice(0, 10)}`;
+    const payload = JSON.stringify({ position });
+    db.prepare(`
+      INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status)
+      VALUES (?, ?, ?, 'qs_bar_dock', ?, 'queued')
+    `).run(taskId, device.id, device.tenant_id || null, payload);
+    const dispatched = agentSocketHub.dispatchTaskIfConnected(device.id, {
+      id: taskId,
+      task_type: 'qs_bar_dock',
+      payload_json: payload
+    });
+    return { success: true, dispatched };
+  });
+
   server.post('/api/devices/:id/elevate-agent', handleElevateRemoteSession);
   server.post('/api/remote-sessions/:id/elevate', handleElevateRemoteSession);
 }

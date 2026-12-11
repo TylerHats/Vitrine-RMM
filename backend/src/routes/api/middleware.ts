@@ -651,6 +651,9 @@ export function getRequiredRoutePermission(
   if (/^\/api\/devices\/[^/]+\/remote-session\/consent-bypass$/.test(pathname)) {
     return 'remote:unattended';
   }
+  if (/^\/api\/devices\/[^/]+\/quicksupport-bar$/.test(pathname)) {
+    return 'remote:connect';
+  }
   if (/^\/api\/devices\/[^/]+\/remote-consent(\/|$)/.test(pathname)) {
     return 'remote:connect';
   }

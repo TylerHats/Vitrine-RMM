@@ -2019,7 +2019,16 @@ static void processTrayInboxFile(const std::wstring& filePath, const std::wstrin
     for (const auto& item : msgs->arrVal) {
       std::string title = item.getStr("title", "IT Support");
       std::string msg = item.getStr("message");
-      if (!msg.empty()) showBalloon(title, msg);
+      if (msg.empty()) continue;
+      if (g_tray && !g_tray->trayEnabled) {
+        JsonVal np;
+        np.type = JsonVal::J_OBJ;
+        { JsonVal sv; sv.type = JsonVal::J_STR; sv.strVal = title; np.setObj("title", sv); }
+        { JsonVal sv; sv.type = JsonVal::J_STR; sv.strVal = msg; np.setObj("message", sv); }
+        openInteractiveBannerModal(np, "show_notice");
+        break;
+      }
+      showBalloon(title, msg);
     }
     return;
   }
@@ -2046,6 +2055,15 @@ static void processTrayInboxFile(const std::wstring& filePath, const std::wstrin
   }
   if (ttype == "remote_consent_prompt") {
     openRemoteConsentModal(p);
+    return;
+  }
+  if (g_tray && !g_tray->trayEnabled) {
+    // QuickSupport has no tray icon, so balloons can't show: use the notice window instead.
+    JsonVal np = p;
+    if (np.type != JsonVal::J_OBJ) { np = JsonVal(); np.type = JsonVal::J_OBJ; }
+    { JsonVal sv; sv.type = JsonVal::J_STR; sv.strVal = title; np.setObj("title", sv); }
+    { JsonVal sv; sv.type = JsonVal::J_STR; sv.strVal = msg; np.setObj("message", sv); }
+    openInteractiveBannerModal(np, "show_notice");
     return;
   }
   showBalloon(title, msg);
@@ -2372,6 +2390,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   RegisterClassW(&wc);
 
   st.hMainWnd = CreateWindowW(L"VitrineTrayMsgWnd", L"Vitrine Tray", 0, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+  // Use up the launcher's STARTUPINFO show state on the hidden message window, so it can never
+  // hide the first prompt this process shows.
+  if (st.hMainWnd) ShowWindow(st.hMainWnd, SW_HIDE);
   WIN32_FILE_ATTRIBUTE_DATA fad{};
   if (GetFileAttributesExW(joinPath(selfDir, L"companion-config.json").c_str(), GetFileExInfoStandard, &fad)) {
     st.cfgMtime = fad.ftLastWriteTime;

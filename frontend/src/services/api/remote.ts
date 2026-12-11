@@ -661,6 +661,20 @@ export async function importFromMeshServer(data: {
   };
 }
 
+export type QuickSupportBarPosition =
+  | 'top' | 'bottom' | 'left' | 'right' | 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+
+/** Moves the QuickSupport bar on the client's screen (Windows QuickSupport sessions). */
+export async function moveQuickSupportBar(
+  deviceId: string,
+  position: QuickSupportBarPosition
+): Promise<{ success: boolean; dispatched?: boolean; error?: string }> {
+  return requestJson<{ success: boolean; dispatched?: boolean; error?: string }>(
+    `/devices/${encodeURIComponent(deviceId)}/quicksupport-bar`,
+    { method: 'POST', body: JSON.stringify({ position }), returnErrorPayload: true }
+  );
+}
+
 export async function elevateRemoteAgent(
   deviceId: string,
   data: {

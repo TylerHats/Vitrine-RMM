@@ -266,7 +266,9 @@ static bool isWinTrayRunningInSession(DWORD sessId) {
   if (Process32FirstW(hSnap, &pe)) {
     do {
       std::string exe = toLowerAscii(wideToUtf8(pe.szExeFile));
-      if (exe == "vitrine-tray.exe" || exe.find("vitrine-tray") != std::string::npos) {
+      // The QuickSupport UI is the same program as the session (<svc>-QuickSupport.exe --qs-ui).
+      if (exe == "vitrine-tray.exe" || exe.find("vitrine-tray") != std::string::npos ||
+          exe.find("-quicksupport") != std::string::npos) {
         DWORD pSess = 0;
         if (ProcessIdToSessionId(pe.th32ProcessID, &pSess) && pSess == sessId) {
           found = true;
@@ -1079,6 +1081,19 @@ static bool executeSingleAgentTask(
   if (ttype == "tray_notify" || ttype == "show_notice" || ttype == "reboot_prompt") {
     enqueueTrayInboxItem(trayPaths.inboxDir, ++traySeq, serializeJson(t));
     sendTaskResultDual(srv, tok, devId, taskId, 0, "Delivered to user tray", "", "", allowSelfSigned, ws);
+    return true;
+  } else if (ttype == "qs_bar_dock") {
+    // Technician moved the QuickSupport bar: hand the position to the bar via the session folder.
+    static const char* kDock[] = {"top", "bottom", "left", "right", "top-left", "top-right", "bottom-left", "bottom-right"};
+    std::string pos = toLowerAscii(pObj.getStr("position"));
+    bool valid = false;
+    for (const char* d : kDock) if (pos == d) valid = true;
+    if (!trayPaths.isQs || !valid) {
+      sendTaskResultDual(srv, tok, devId, taskId, 1, "", trayPaths.isQs ? "Unknown position" : "Not a QuickSupport session", "", allowSelfSigned, ws);
+      return true;
+    }
+    bool ok = writeTextFileAtomic(joinPath(selfDir, L"bar-dock.txt"), pos);
+    sendTaskResultDual(srv, tok, devId, taskId, ok ? 0 : 1, ok ? ("Bar docked " + pos) : "", ok ? "" : "Could not write bar position", "", allowSelfSigned, ws);
     return true;
   } else if (ttype == "remote_consent_prompt") {
     handleRemoteConsentPrompt(trayPaths, srv, tok, devId, allowSelfSigned, pObj, traySeq, ws);
