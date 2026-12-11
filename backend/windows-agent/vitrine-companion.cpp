@@ -1284,11 +1284,92 @@ static bool executeSingleAgentTask(
       si.dwFlags = STARTF_USESHOWWINDOW;
       si.wShowWindow = SW_HIDE;
       PROCESS_INFORMATION pi{};
+
+      // Enabling SeImpersonatePrivilege is often required for CreateProcessWithTokenW from a
+      // filtered admin process; without it Windows returns ERROR_PRIVILEGE_NOT_HELD (1314).
+      {
+        HANDLE hProcTok = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hProcTok) && hProcTok) {
+          TOKEN_PRIVILEGES tp{};
+          tp.PrivilegeCount = 1;
+          tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+          if (LookupPrivilegeValueW(nullptr, SE_IMPERSONATE_NAME, &tp.Privileges[0].Luid)) {
+            AdjustTokenPrivileges(hProcTok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+          }
+          CloseHandle(hProcTok);
+        }
+      }
       BOOL ok = pCreateWithToken(
-          hDup, 0 /* LOGON_WITH_PROFILE not required for elevate */, nullptr, cmdMut.data(),
+          hDup, 0, nullptr, cmdMut.data(),
           CREATE_NO_WINDOW, nullptr, safeCwd.c_str(), &si, &pi);
       outWin32Err = ok ? 0 : GetLastError();
       CloseHandle(hDup);
+      if (!ok && outWin32Err == ERROR_PRIVILEGE_NOT_HELD) {
+        // Task Scheduler can start the process at highest privileges with the tech's credentials
+        // without another UAC prompt for the interactive user.
+        std::wstring taskName = L"VitrineQsElev-" + utf8ToWide(fmtUint64(GetTickCount64()));
+        std::wstring tr = L"\"" + std::wstring(exePath) + L"\" " + args;
+        std::wstring trEsc;
+        for (wchar_t ch : tr) {
+          if (ch == L'"') trEsc += L"\\\"";
+          else trEsc.push_back(ch);
+        }
+        std::wstring uArg = useDomainPtr ? (wDomain + L"\\" + wUser) : wUser;
+        auto runHidden = [&](const std::wstring& cmdLine, DWORD waitMsLocal, DWORD& codeOut) -> bool {
+          std::vector<wchar_t> mut(cmdLine.begin(), cmdLine.end());
+          mut.push_back(L'\0');
+          STARTUPINFOW s2{};
+          s2.cb = sizeof(s2);
+          s2.dwFlags = STARTF_USESHOWWINDOW;
+          s2.wShowWindow = SW_HIDE;
+          PROCESS_INFORMATION p2{};
+          if (!CreateProcessW(nullptr, mut.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, safeCwd.c_str(), &s2, &p2)) {
+            return false;
+          }
+          CloseHandle(p2.hThread);
+          WaitForSingleObject(p2.hProcess, waitMsLocal);
+          GetExitCodeProcess(p2.hProcess, &codeOut);
+          CloseHandle(p2.hProcess);
+          return true;
+        };
+        std::wstring createCmd = L"schtasks /Create /TN \"" + taskName + L"\" /TR \"" + trEsc +
+            L"\" /SC ONCE /ST 00:00 /RL HIGHEST /F /RU \"" + uArg + L"\" /RP \"" + wPass + L"\"";
+        std::wstring runCmd = L"schtasks /Run /TN \"" + taskName + L"\"";
+        std::wstring delCmd = L"schtasks /Delete /TN \"" + taskName + L"\" /F";
+        DWORD cCode = 1;
+        if (!runHidden(createCmd, 30000, cCode) || cCode != 0) {
+          outDetail = "Could not create an elevated Task Scheduler job for those credentials (schtasks exit " +
+              fmtInt(static_cast<int>(cCode)) + "). CreateProcessWithTokenW also failed (Win32 1314).";
+          return false;
+        }
+        DWORD rCode = 1;
+        runHidden(runCmd, 15000, rCode);
+        if (waitExit) {
+          outExitCode = 1;
+          DWORD waited = 0;
+          const bool isInstall = args.find(L"--install-service") != std::wstring::npos;
+          while (waited < waitMs) {
+            Sleep(2000);
+            waited += 2000;
+            if (isInstall && fileExists(joinPath(getSelfDir(), L"promoted.flag"))) {
+              outExitCode = 0;
+              break;
+            }
+            if (!isInstall && rCode == 0) {
+              outExitCode = 0;
+              break;
+            }
+          }
+        } else {
+          outExitCode = 0;
+        }
+        runHidden(delCmd, 15000, cCode);
+        if (waitExit && outExitCode != 0) {
+          outDetail = "Elevated Task Scheduler job was started, but the elevated step did not finish successfully.";
+          return false;
+        }
+        return true;
+      }
       if (!ok) {
         outDetail = "CreateProcessWithTokenW failed (Win32 " + fmtInt(static_cast<int>(outWin32Err)) + ")";
         return false;
