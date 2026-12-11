@@ -114,13 +114,17 @@ static bool qsDockBar(HWND hWnd, const std::string& pos) {
 // Runs elevated (the companion relaunches this exe through the UAC or credential prompt with
 // --install-service). Turns the QuickSupport session into a standard managed device by running the
 // standard installer with a one-time token the server issues for this session.
-static int qsPromoteToPermanent(const JsonVal& embeddedCfg) {
+static int qsPromoteToPermanent(const JsonVal& embeddedCfg, const std::wstring& qsDirArg) {
   if (!isWinProcessElevated()) return ERROR_ELEVATION_REQUIRED;
+  // selfDir holds the downloaded installer (our own folder, which only admins can write when the
+  // tech's credentials started us from the staged copy); sessionDir holds the session identity.
   std::wstring selfDir = getSelfDir();
+  std::wstring sessionDir = selfDir;
+  if (!qsDirArg.empty() && fileExists(joinPath(qsDirArg, L"agent-identity.json"))) sessionDir = qsDirArg;
   // A PC that is already permanent still gets a fresh enrollment through the standard installer
   // (reuses the existing device when the promote token is redeemed).
   JsonVal ident;
-  if (!parseJson(readTextFile(joinPath(selfDir, L"agent-identity.json")), ident)) return 2;
+  if (!parseJson(readTextFile(joinPath(sessionDir, L"agent-identity.json")), ident)) return 2;
   std::string srv = ident.getStr("vitrineServerUrl", embeddedCfg.getStr("vitrineServerUrl"));
   while (!srv.empty() && srv.back() == '/') srv.pop_back();
   std::string oldDev = ident.getStr("deviceId");
@@ -169,7 +173,7 @@ static int qsPromoteToPermanent(const JsonVal& embeddedCfg) {
   if (WaitForSingleObject(pi.hProcess, 300000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
   CloseHandle(pi.hProcess);
   DeleteFileW(installerExe.c_str());
-  if (code == 0) writeTextFileAtomic(qsPromotedFlagPath(selfDir), "1");
+  if (code == 0) writeTextFileAtomic(qsPromotedFlagPath(sessionDir), "1");
   return static_cast<int>(code);
 }
 
@@ -665,8 +669,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nCmdShow
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool wantUi = false, wantPromote = false, wantCompanion = false;
+    std::wstring qsDirArg;
     for (int i = 1; argv && i < argc; i++) {
-      if (_wcsicmp(argv[i], L"--qs-ui") == 0) wantUi = true;
+      if (_wcsicmp(argv[i], L"--qs-dir") == 0 && i + 1 < argc) qsDirArg = argv[++i];
+      else if (_wcsicmp(argv[i], L"--qs-ui") == 0) wantUi = true;
       else if (_wcsicmp(argv[i], L"--install-service") == 0) wantPromote = true;
       else if (_wcsicmp(argv[i], L"--user-mode") == 0 || _wcsicmp(argv[i], L"--check-elevation") == 0 ||
                _wcsicmp(argv[i], L"--media-helper") == 0 || _wcsicmp(argv[i], L"--uninstall") == 0 ||
@@ -676,7 +682,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nCmdShow
     if (wantPromote) {
       JsonVal pcfg;
       parseJson(readEmbeddedConfigJson(), pcfg);
-      return qsPromoteToPermanent(pcfg);
+      return qsPromoteToPermanent(pcfg, qsDirArg);
     }
     if (wantUi) return vitrineQsTrayMain(hInst, hPrev, lpCmd, nCmdShow);
     if (wantCompanion) return vitrineQsCompanionMain(hInst, hPrev, lpCmd, nCmdShow);

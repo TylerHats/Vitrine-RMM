@@ -1192,17 +1192,33 @@ static bool executeSingleAgentTask(
 
     if (!admUser.empty() && !admPass.empty()) {
       // The QuickSupport binary lives under the interactive user's LocalAppData. An alternate
-      // admin account cannot execute that path, so stage a copy in ProgramData first.
+      // admin account cannot execute that path, so stage a copy in a fresh ProgramData folder
+      // that only SYSTEM, Administrators and this user can write (no planted DLLs or swaps).
+      // The elevated step is told where the session's identity lives with --qs-dir.
+      std::wstring qsOrigDir = getSelfDir();
+      std::wstring stageDirUsed;
       {
         std::wstring progData = getEnvVar(L"ProgramData");
         if (progData.empty()) progData = L"C:\\ProgramData";
-        std::wstring stageDir = joinPath(progData, L"VitrineQsElevate");
-        ensureDirRecursive(stageDir);
-        std::wstring stagedExe = joinPath(stageDir, L"VitrineAgent-QuickSupport.exe");
-        if (CopyFileW(exePath, stagedExe.c_str(), FALSE)) {
-          wcsncpy(exePath, stagedExe.c_str(), MAX_PATH - 1);
-          exePath[MAX_PATH - 1] = 0;
+        std::wstring stageDir = joinPath(progData, L"VitrineQsElevate-" + utf8ToWide(fmtUint64(GetTickCount64())) +
+            L"-" + utf8ToWide(fmtUint64(GetCurrentProcessId())));
+        PSECURITY_DESCRIPTOR psd = nullptr;
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        BOOL haveSd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)", SDDL_REVISION_1, &psd, nullptr);
+        sa.lpSecurityDescriptor = haveSd ? psd : nullptr;
+        if (haveSd && CreateDirectoryW(stageDir.c_str(), &sa)) {
+          std::wstring stagedExe = joinPath(stageDir, L"VitrineAgent-QuickSupport.exe");
+          if (CopyFileW(exePath, stagedExe.c_str(), TRUE)) {
+            wcsncpy(exePath, stagedExe.c_str(), MAX_PATH - 1);
+            exePath[MAX_PATH - 1] = 0;
+            stageDirUsed = stageDir;
+          } else {
+            RemoveDirectoryW(stageDir.c_str());
+          }
         }
+        if (psd) LocalFree(psd);
       }
       std::wstring wUser = utf8ToWide(admUser);
       std::wstring wDomain = L".";
@@ -1338,7 +1354,14 @@ static bool executeSingleAgentTask(
           if (ch == L'"') trEsc += L"\\\"";
           else trEsc.push_back(ch);
         }
-        std::wstring uArg = useDomainPtr ? (wDomain + L"\\" + wUser) : wUser;
+        // schtasks cannot map ".\\user"; a local account needs the computer name as its domain.
+        std::wstring taskDomain = wDomain;
+        if (taskDomain == L".") {
+          wchar_t compName[MAX_COMPUTERNAME_LENGTH + 1]{};
+          DWORD compLen = MAX_COMPUTERNAME_LENGTH + 1;
+          if (GetComputerNameW(compName, &compLen)) taskDomain.assign(compName, compLen);
+        }
+        std::wstring uArg = useDomainPtr ? (taskDomain + L"\\" + wUser) : wUser;
         auto runHidden = [&](const std::wstring& cmdLine, DWORD waitMsLocal, DWORD& codeOut) -> bool {
           std::vector<wchar_t> mut(cmdLine.begin(), cmdLine.end());
           mut.push_back(L'\0');
@@ -1416,8 +1439,13 @@ static bool executeSingleAgentTask(
       DWORD childCode = 0, winErr = 0;
       std::string detail;
       if (isPromote) {
-        bool launched = runElevatedWithCreds(L"--install-service", true, 300000, childCode, winErr, detail);
+        bool launched = runElevatedWithCreds(L"--install-service --qs-dir \"" + qsOrigDir + L"\"", true, 300000, childCode, winErr, detail);
         secureZeroWString(wPass);
+        if (!stageDirUsed.empty()) {
+          std::wstring stagedExe = joinPath(stageDirUsed, L"VitrineAgent-QuickSupport.exe");
+          for (int i = 0; i < 10 && !DeleteFileW(stagedExe.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND; i++) Sleep(1000);
+          RemoveDirectoryW(stageDirUsed.c_str());
+        }
         if (!launched) {
           sendTaskResultDual(srv, tok, devId, taskId, 1, "", detail.empty() ? ("Credential elevation failed (Win32 " + fmtInt(static_cast<int>(winErr)) + ")") : detail, "", allowSelfSigned, ws);
         } else if (childCode == 0) {

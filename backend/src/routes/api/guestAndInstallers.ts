@@ -1665,6 +1665,23 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
     }
     const elevationAction: 'elevate_session' | 'elevate_temp_session' | 'promote_permanent_service' =
       body.elevationAction || 'elevate_session';
+    if (elevationAction === 'promote_permanent_service') {
+      // A QuickSupport session that already finished its permanent install must not prompt the
+      // user (UAC) or run the installer again; a new QuickSupport session handles a re-install.
+      const linkedSession = qsSession
+        ? qsSession
+        : device
+          ? (db
+              .prepare('SELECT status FROM quicksupport_sessions WHERE device_id = ? OR promoted_device_id = ? ORDER BY created_at DESC LIMIT 1')
+              .get(device.id, device.id) as any)
+          : null;
+      if (linkedSession && linkedSession.status === 'promoted_permanent') {
+        return reply.status(409).send({
+          error: 'This QuickSupport session was already installed permanently. Manage the PC from its standard device entry.',
+          alreadyPromoted: true
+        });
+      }
+    }
     let resolvedAdminUser = '';
     let resolvedAdminPass = '';
 
