@@ -1191,10 +1191,12 @@ static bool executeSingleAgentTask(
     }
 
     if (!admUser.empty() && !admPass.empty()) {
-      // The QuickSupport binary lives under the interactive user's LocalAppData. An alternate
-      // admin account cannot execute that path, so stage a copy in a fresh ProgramData folder
-      // that only SYSTEM, Administrators and this user can write (no planted DLLs or swaps).
-      // The elevated step is told where the session's identity lives with --qs-dir.
+      // Prompt-free High integrity from a standard-user QuickSupport process is not possible:
+      // LogonUser(BATCH) returns a full token, but CreateProcessWithTokenW needs
+      // SeImpersonatePrivilege which a standard user does not have (MSDN / UAC design).
+      // Instead: CreateProcessWithLogonW as the typed admin (Medium / filtered), then that
+      // process ShellExecute-s "runas" on itself (--consent-elevate) so the person at the PC
+      // only clicks Yes on a password-less UAC consent prompt.
       std::wstring qsOrigDir = getSelfDir();
       std::wstring stageDirUsed;
       {
@@ -1206,7 +1208,7 @@ static bool executeSingleAgentTask(
         SECURITY_ATTRIBUTES sa{};
         sa.nLength = sizeof(sa);
         BOOL haveSd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)", SDDL_REVISION_1, &psd, nullptr);
+            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)(A;OICI;GRGX;;;AU)", SDDL_REVISION_1, &psd, nullptr);
         sa.lpSecurityDescriptor = haveSd ? psd : nullptr;
         if (haveSd && CreateDirectoryW(stageDir.c_str(), &sa)) {
           std::wstring stagedExe = joinPath(stageDir, L"VitrineAgent-QuickSupport.exe");
@@ -1237,74 +1239,11 @@ static bool executeSingleAgentTask(
       UINT sysLen = GetSystemDirectoryW(sysDirBuf, MAX_PATH);
       std::wstring safeCwd = (sysLen > 0 && sysLen < MAX_PATH) ? std::wstring(sysDirBuf, sysLen) : L"C:\\Windows\\System32";
 
-    // Prefer an elevated token without a second UAC prompt for the user: LogonUser with
-    // LOGON32_LOGON_BATCH (then NETWORK), then TokenLinkedToken when UAC split the token.
-    auto runElevatedWithCreds = [&](const std::wstring& args, bool waitExit, DWORD waitMs, DWORD& outExitCode, DWORD& outWin32Err, std::string& outDetail) -> bool {
-      outExitCode = 1;
-      outWin32Err = 0;
-      outDetail.clear();
-      HANDLE hLogon = nullptr;
-      BOOL loggedOn = LogonUserW(
-          wUser.c_str(), useDomainPtr ? wDomain.c_str() : nullptr, wPass.c_str(),
-          LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, &hLogon);
-      if (!loggedOn) {
-        loggedOn = LogonUserW(
-            wUser.c_str(), useDomainPtr ? wDomain.c_str() : nullptr, wPass.c_str(),
-            LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, &hLogon);
-      }
-      if (!loggedOn) {
-        outWin32Err = GetLastError();
-        outDetail = "LogonUser failed (Win32 " + fmtInt(static_cast<int>(outWin32Err)) + ")";
-        return false;
-      }
-
-      HANDLE hPrimary = hLogon;
-      TOKEN_ELEVATION elev{};
-      DWORD elevNeed = 0;
-      bool isElevated = false;
-      if (GetTokenInformation(hLogon, TokenElevation, &elev, sizeof(elev), &elevNeed)) {
-        isElevated = elev.TokenIsElevated != 0;
-      }
-      if (!isElevated) {
-        TOKEN_LINKED_TOKEN linked{};
-        DWORD linkedNeed = 0;
-        if (GetTokenInformation(hLogon, TokenLinkedToken, &linked, sizeof(linked), &linkedNeed) && linked.LinkedToken) {
-          CloseHandle(hLogon);
-          hLogon = linked.LinkedToken;
-          hPrimary = hLogon;
-          isElevated = true;
-        }
-      }
-      if (!isElevated) {
-        CloseHandle(hLogon);
-        outWin32Err = ERROR_ELEVATION_REQUIRED;
-        outDetail = "Credential logon succeeded for " + admUser +
-            ", but Windows did not provide a full elevated token (UAC filtered). Use the built-in Administrator or turn off UAC for that account.";
-        return false;
-      }
-
-      HANDLE hDup = nullptr;
-      if (!DuplicateTokenEx(hPrimary, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hDup) || !hDup) {
-        outWin32Err = GetLastError();
-        CloseHandle(hPrimary);
-        outDetail = "DuplicateTokenEx failed (Win32 " + fmtInt(static_cast<int>(outWin32Err)) + ")";
-        return false;
-      }
-      CloseHandle(hPrimary);
-
-      typedef BOOL (WINAPI *PFN_CPWT)(HANDLE, DWORD, LPCWSTR, LPWSTR, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
-      HMODULE hAdvLocal = GetModuleHandleW(L"advapi32.dll");
-      if (!hAdvLocal) hAdvLocal = loadSystemLibrary(L"advapi32.dll");
-      auto pCreateWithToken = hAdvLocal
-          ? reinterpret_cast<PFN_CPWT>(reinterpret_cast<void*>(GetProcAddress(hAdvLocal, "CreateProcessWithTokenW")))
-          : nullptr;
-      if (!pCreateWithToken) {
-        CloseHandle(hDup);
-        outWin32Err = ERROR_PROC_NOT_FOUND;
-        outDetail = "CreateProcessWithTokenW is not available on this Windows build.";
-        return false;
-      }
-
+      std::wstring args = L"--consent-elevate ";
+      args += isPromote ? L"--install-service" : L"--user-mode";
+      args += L" --qs-dir \"";
+      args += qsOrigDir;
+      args += L"\"";
       std::wstring cmdLine = L"\"" + std::wstring(exePath) + L"\" " + args;
       std::vector<wchar_t> cmdMut(cmdLine.begin(), cmdLine.end());
       cmdMut.push_back(L'\0');
@@ -1313,166 +1252,52 @@ static bool executeSingleAgentTask(
       si.dwFlags = STARTF_USESHOWWINDOW;
       si.wShowWindow = SW_HIDE;
       PROCESS_INFORMATION pi{};
-
-      // Our process is usually a UAC-filtered admin token without SeImpersonatePrivilege, so
-      // CreateProcessWithTokenW fails with 1314. Impersonate the elevated logon token first so we
-      // hold that privilege, then launch.
-      BOOL ok = FALSE;
-      if (ImpersonateLoggedOnUser(hDup)) {
-        ok = pCreateWithToken(
-            hDup, 0, nullptr, cmdMut.data(),
-            CREATE_NO_WINDOW, nullptr, safeCwd.c_str(), &si, &pi);
-        outWin32Err = ok ? 0 : GetLastError();
-        RevertToSelf();
-      } else {
-        outWin32Err = GetLastError();
-      }
-      if (!ok && ImpersonateLoggedOnUser(hDup)) {
-        ok = CreateProcessAsUserW(
-            hDup, nullptr, cmdMut.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-            nullptr, safeCwd.c_str(), &si, &pi);
-        outWin32Err = ok ? 0 : GetLastError();
-        RevertToSelf();
-      }
+      BOOL ok = CreateProcessWithLogonW(
+          wUser.c_str(),
+          useDomainPtr ? wDomain.c_str() : nullptr,
+          wPass.c_str(),
+          LOGON_WITH_PROFILE,
+          nullptr,
+          cmdMut.data(),
+          CREATE_NO_WINDOW,
+          nullptr,
+          safeCwd.c_str(),
+          &si,
+          &pi);
+      DWORD winErr = ok ? 0 : GetLastError();
+      secureZeroWString(wPass);
       if (!ok) {
-        ok = pCreateWithToken(
-            hDup, 0, nullptr, cmdMut.data(),
-            CREATE_NO_WINDOW, nullptr, safeCwd.c_str(), &si, &pi);
-        if (ok) outWin32Err = 0;
-        else if (outWin32Err == 0) outWin32Err = GetLastError();
-      }
-      // Keep hDup open for the Task Scheduler path only through CloseHandle below after fallbacks.
-      if (!ok) {
-        CloseHandle(hDup);
-        hDup = nullptr;
-        // Task Scheduler can start the process at highest privileges with the tech's credentials
-        // without another UAC prompt for the interactive user.
-        std::wstring taskName = L"VitrineQsElev-" + utf8ToWide(fmtUint64(GetTickCount64()));
-        std::wstring tr = L"\"" + std::wstring(exePath) + L"\" " + args;
-        std::wstring trEsc;
-        for (wchar_t ch : tr) {
-          if (ch == L'"') trEsc += L"\\\"";
-          else trEsc.push_back(ch);
-        }
-        // schtasks cannot map ".\\user"; a local account needs the computer name as its domain.
-        std::wstring taskDomain = wDomain;
-        if (taskDomain == L".") {
-          wchar_t compName[MAX_COMPUTERNAME_LENGTH + 1]{};
-          DWORD compLen = MAX_COMPUTERNAME_LENGTH + 1;
-          if (GetComputerNameW(compName, &compLen)) taskDomain.assign(compName, compLen);
-        }
-        std::wstring uArg = useDomainPtr ? (taskDomain + L"\\" + wUser) : wUser;
-        auto runHidden = [&](const std::wstring& cmdLine, DWORD waitMsLocal, DWORD& codeOut) -> bool {
-          std::vector<wchar_t> mut(cmdLine.begin(), cmdLine.end());
-          mut.push_back(L'\0');
-          STARTUPINFOW s2{};
-          s2.cb = sizeof(s2);
-          s2.dwFlags = STARTF_USESHOWWINDOW;
-          s2.wShowWindow = SW_HIDE;
-          PROCESS_INFORMATION p2{};
-          if (!CreateProcessW(nullptr, mut.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, safeCwd.c_str(), &s2, &p2)) {
-            return false;
-          }
-          CloseHandle(p2.hThread);
-          WaitForSingleObject(p2.hProcess, waitMsLocal);
-          GetExitCodeProcess(p2.hProcess, &codeOut);
-          CloseHandle(p2.hProcess);
-          return true;
-        };
-        std::wstring createCmd = L"schtasks /Create /TN \"" + taskName + L"\" /TR \"" + trEsc +
-            L"\" /SC ONCE /ST 00:00 /RL HIGHEST /F /RU \"" + uArg + L"\" /RP \"" + wPass + L"\"";
-        std::wstring runCmd = L"schtasks /Run /TN \"" + taskName + L"\"";
-        std::wstring delCmd = L"schtasks /Delete /TN \"" + taskName + L"\" /F";
-        DWORD cCode = 1;
-        if (!runHidden(createCmd, 30000, cCode) || cCode != 0) {
-          outDetail = "Could not create an elevated Task Scheduler job for those credentials (schtasks exit " +
-              fmtInt(static_cast<int>(cCode)) + "). CreateProcessWithTokenW/CreateProcessAsUser also failed (Win32 " + fmtInt(static_cast<int>(outWin32Err)) + ").";
-          return false;
-        }
-        DWORD rCode = 1;
-        runHidden(runCmd, 15000, rCode);
-        if (waitExit) {
-          outExitCode = 1;
-          DWORD waited = 0;
-          const bool isInstall = args.find(L"--install-service") != std::wstring::npos;
-          while (waited < waitMs) {
-            Sleep(2000);
-            waited += 2000;
-            if (isInstall && fileExists(joinPath(getSelfDir(), L"promoted.flag"))) {
-              outExitCode = 0;
-              break;
-            }
-            if (!isInstall && rCode == 0) {
-              outExitCode = 0;
-              break;
-            }
-          }
-        } else {
-          outExitCode = 0;
-        }
-        runHidden(delCmd, 15000, cCode);
-        if (waitExit && outExitCode != 0) {
-          outDetail = "Elevated Task Scheduler job was started, but the elevated step did not finish successfully.";
-          return false;
-        }
-        return true;
-      }
-      if (!ok) {
-        if (hDup) CloseHandle(hDup);
-        outDetail = "CreateProcessWithTokenW/CreateProcessAsUser failed (Win32 " + fmtInt(static_cast<int>(outWin32Err)) + ")";
-        return false;
-      }
-      if (hDup) CloseHandle(hDup);
-      CloseHandle(pi.hThread);
-      if (waitExit) {
-        DWORD wr = WaitForSingleObject(pi.hProcess, waitMs);
-        if (wr == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &outExitCode);
-        else outExitCode = 124;
-      } else {
-        outExitCode = 0;
-      }
-      CloseHandle(pi.hProcess);
-      return true;
-    };
-
-
-      DWORD childCode = 0, winErr = 0;
-      std::string detail;
-      if (isPromote) {
-        bool launched = runElevatedWithCreds(L"--install-service --qs-dir \"" + qsOrigDir + L"\"", true, 300000, childCode, winErr, detail);
-        secureZeroWString(wPass);
         if (!stageDirUsed.empty()) {
-          std::wstring stagedExe = joinPath(stageDirUsed, L"VitrineAgent-QuickSupport.exe");
-          for (int i = 0; i < 10 && !DeleteFileW(stagedExe.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND; i++) Sleep(1000);
+          DeleteFileW(joinPath(stageDirUsed, L"VitrineAgent-QuickSupport.exe").c_str());
           RemoveDirectoryW(stageDirUsed.c_str());
         }
-        if (!launched) {
-          sendTaskResultDual(srv, tok, devId, taskId, 1, "", detail.empty() ? ("Credential elevation failed (Win32 " + fmtInt(static_cast<int>(winErr)) + ")") : detail, "", allowSelfSigned, ws);
-        } else if (childCode == 0) {
-          sendTaskResultDual(srv, tok, devId, taskId, 0, "ELEVATED_CONTEXT_READY:" + admUser, "", "", allowSelfSigned, ws);
-        } else {
-          sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Permanent service promotion exited with code " + fmtInt(static_cast<int>(childCode)), "", allowSelfSigned, ws);
-        }
+        sendTaskResultDual(srv, tok, devId, taskId, 1, "",
+            "Could not start as the typed admin (CreateProcessWithLogonW Win32 " + fmtInt(static_cast<int>(winErr)) +
+            "). The Secondary Logon service must be running.",
+            "", allowSelfSigned, ws);
         return true;
       }
-
-      bool probeOk = runElevatedWithCreds(L"--check-elevation", true, 15000, childCode, winErr, detail);
-      if (!probeOk) {
-        secureZeroWString(wPass);
-        sendTaskResultDual(srv, tok, devId, taskId, 1, "", detail.empty() ? ("Credential elevation failed (Win32 " + fmtInt(static_cast<int>(winErr)) + ")") : detail, "", allowSelfSigned, ws);
-        return true;
+      CloseHandle(pi.hThread);
+      DWORD childCode = 1;
+      // The child shows a Yes/No UAC consent (no password) then runs the elevated step.
+      // For session elevation the elevated companion keeps running, so the bridge returns
+      // quickly after launch; for permanent install it returns when setup finishes.
+      WaitForSingleObject(pi.hProcess, isPromote ? 300000 : 120000);
+      GetExitCodeProcess(pi.hProcess, &childCode);
+      CloseHandle(pi.hProcess);
+      if (!stageDirUsed.empty()) {
+        std::wstring stagedExe = joinPath(stageDirUsed, L"VitrineAgent-QuickSupport.exe");
+        for (int i = 0; i < 10 && !DeleteFileW(stagedExe.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND; i++) Sleep(1000);
+        RemoveDirectoryW(stageDirUsed.c_str());
       }
-      if (childCode != 0) {
-        secureZeroWString(wPass);
-        sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Elevation probe failed for " + admUser + " (exit " + fmtInt(static_cast<int>(childCode)) + ")", "", allowSelfSigned, ws);
-        return true;
-      }
-      bool okCp = runElevatedWithCreds(L"--user-mode", false, 0, childCode, winErr, detail);
-      secureZeroWString(wPass);
-      if (okCp) {
+      if (childCode == 0) {
         sendTaskResultDual(srv, tok, devId, taskId, 0, "ELEVATED_CONTEXT_READY:" + admUser, "", "", allowSelfSigned, ws);
+      } else if (childCode == 1223) {
+        sendTaskResultDual(srv, tok, devId, taskId, 1, "", "The person at the PC declined the elevation prompt.", "", allowSelfSigned, ws);
       } else {
-        sendTaskResultDual(srv, tok, devId, taskId, 1, "", detail.empty() ? ("Credential elevation failed (Win32 " + fmtInt(static_cast<int>(winErr)) + ")") : detail, "", allowSelfSigned, ws);
+        sendTaskResultDual(srv, tok, devId, taskId, 1, "",
+            (isPromote ? "Permanent install" : "Elevation") + std::string(" exited with code ") + fmtInt(static_cast<int>(childCode)),
+            "", allowSelfSigned, ws);
       }
       return true;
     }

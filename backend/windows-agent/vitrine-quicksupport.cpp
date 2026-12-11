@@ -668,15 +668,60 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nCmdShow
   {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    bool wantUi = false, wantPromote = false, wantCompanion = false;
+    bool wantUi = false, wantPromote = false, wantCompanion = false, wantConsentElevate = false;
     std::wstring qsDirArg;
     for (int i = 1; argv && i < argc; i++) {
       if (_wcsicmp(argv[i], L"--qs-dir") == 0 && i + 1 < argc) qsDirArg = argv[++i];
       else if (_wcsicmp(argv[i], L"--qs-ui") == 0) wantUi = true;
       else if (_wcsicmp(argv[i], L"--install-service") == 0) wantPromote = true;
+      else if (_wcsicmp(argv[i], L"--consent-elevate") == 0) wantConsentElevate = true;
       else if (_wcsicmp(argv[i], L"--user-mode") == 0 || _wcsicmp(argv[i], L"--check-elevation") == 0 ||
                _wcsicmp(argv[i], L"--media-helper") == 0 || _wcsicmp(argv[i], L"--uninstall") == 0 ||
                _wcsicmp(argv[i], L"--remove-companion-only") == 0) wantCompanion = true;
+    }
+    // Tech-typed admin credentials: CreateProcessWithLogonW starts us as that admin at Medium
+    // integrity (UAC-filtered). We then ask Windows for a consent-only UAC prompt (Yes/No, no
+    // password) via ShellExecute "runas", which yields a High integrity process. There is no
+    // prompt-free path from a standard user (BATCH tokens cannot be launched without
+    // SeImpersonatePrivilege).
+    if (wantConsentElevate && !isWinProcessElevated()) {
+      std::wstring params;
+      if (wantPromote) params += L"--install-service ";
+      if (wantCompanion && !wantPromote) params += L"--user-mode ";
+      if (!qsDirArg.empty()) {
+        params += L"--qs-dir \"";
+        params += qsDirArg;
+        params += L"\" ";
+      }
+      while (!params.empty() && params.back() == L' ') params.pop_back();
+      wchar_t self[MAX_PATH]{};
+      GetModuleFileNameW(nullptr, self, MAX_PATH);
+      SHELLEXECUTEINFOW sei{};
+      sei.cbSize = sizeof(sei);
+      sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+      sei.lpVerb = L"runas";
+      sei.lpFile = self;
+      sei.lpParameters = params.empty() ? nullptr : params.c_str();
+      sei.nShow = SW_HIDE;
+      if (argv) LocalFree(argv);
+      if (!ShellExecuteExW(&sei)) return static_cast<int>(GetLastError() ? GetLastError() : 1);
+      DWORD code = 0;
+      if (sei.hProcess) {
+        // Permanent install exits when done; an elevated --user-mode companion keeps running
+        // for the session, so only wait for installs.
+        if (wantPromote) {
+          WaitForSingleObject(sei.hProcess, 300000);
+          GetExitCodeProcess(sei.hProcess, &code);
+        } else {
+          // Give the elevated process a moment to start, then treat launch as success.
+          WaitForSingleObject(sei.hProcess, 3000);
+          DWORD st = STILL_ACTIVE;
+          GetExitCodeProcess(sei.hProcess, &st);
+          if (st != STILL_ACTIVE) code = st;
+        }
+        CloseHandle(sei.hProcess);
+      }
+      return static_cast<int>(code);
     }
     if (argv) LocalFree(argv);
     if (wantPromote) {
