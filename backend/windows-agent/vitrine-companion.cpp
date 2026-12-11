@@ -1191,6 +1191,19 @@ static bool executeSingleAgentTask(
     }
 
     if (!admUser.empty() && !admPass.empty()) {
+      // The QuickSupport binary lives under the interactive user's LocalAppData. An alternate
+      // admin account cannot execute that path, so stage a copy in ProgramData first.
+      {
+        std::wstring progData = getEnvVar(L"ProgramData");
+        if (progData.empty()) progData = L"C:\\ProgramData";
+        std::wstring stageDir = joinPath(progData, L"VitrineQsElevate");
+        ensureDirRecursive(stageDir);
+        std::wstring stagedExe = joinPath(stageDir, L"VitrineAgent-QuickSupport.exe");
+        if (CopyFileW(exePath, stagedExe.c_str(), FALSE)) {
+          wcsncpy(exePath, stagedExe.c_str(), MAX_PATH - 1);
+          exePath[MAX_PATH - 1] = 0;
+        }
+      }
       std::wstring wUser = utf8ToWide(admUser);
       std::wstring wDomain = L".";
       bool useDomainPtr = true;
@@ -1298,16 +1311,24 @@ static bool executeSingleAgentTask(
       } else {
         outWin32Err = GetLastError();
       }
+      if (!ok && ImpersonateLoggedOnUser(hDup)) {
+        ok = CreateProcessAsUserW(
+            hDup, nullptr, cmdMut.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+            nullptr, safeCwd.c_str(), &si, &pi);
+        outWin32Err = ok ? 0 : GetLastError();
+        RevertToSelf();
+      }
       if (!ok) {
-        // Retry without impersonation (some hosts already hold SeImpersonatePrivilege).
         ok = pCreateWithToken(
             hDup, 0, nullptr, cmdMut.data(),
             CREATE_NO_WINDOW, nullptr, safeCwd.c_str(), &si, &pi);
         if (ok) outWin32Err = 0;
         else if (outWin32Err == 0) outWin32Err = GetLastError();
       }
-      CloseHandle(hDup);
-      if (!ok && outWin32Err == ERROR_PRIVILEGE_NOT_HELD) {
+      // Keep hDup open for the Task Scheduler path only through CloseHandle below after fallbacks.
+      if (!ok) {
+        CloseHandle(hDup);
+        hDup = nullptr;
         // Task Scheduler can start the process at highest privileges with the tech's credentials
         // without another UAC prompt for the interactive user.
         std::wstring taskName = L"VitrineQsElev-" + utf8ToWide(fmtUint64(GetTickCount64()));
@@ -1342,7 +1363,7 @@ static bool executeSingleAgentTask(
         DWORD cCode = 1;
         if (!runHidden(createCmd, 30000, cCode) || cCode != 0) {
           outDetail = "Could not create an elevated Task Scheduler job for those credentials (schtasks exit " +
-              fmtInt(static_cast<int>(cCode)) + "). CreateProcessWithTokenW also failed (Win32 1314).";
+              fmtInt(static_cast<int>(cCode)) + "). CreateProcessWithTokenW/CreateProcessAsUser also failed (Win32 " + fmtInt(static_cast<int>(outWin32Err)) + ").";
           return false;
         }
         DWORD rCode = 1;
@@ -1374,9 +1395,11 @@ static bool executeSingleAgentTask(
         return true;
       }
       if (!ok) {
-        outDetail = "CreateProcessWithTokenW failed (Win32 " + fmtInt(static_cast<int>(outWin32Err)) + ")";
+        if (hDup) CloseHandle(hDup);
+        outDetail = "CreateProcessWithTokenW/CreateProcessAsUser failed (Win32 " + fmtInt(static_cast<int>(outWin32Err)) + ")";
         return false;
       }
+      if (hDup) CloseHandle(hDup);
       CloseHandle(pi.hThread);
       if (waitExit) {
         DWORD wr = WaitForSingleObject(pi.hProcess, waitMs);
