@@ -1285,24 +1285,27 @@ static bool executeSingleAgentTask(
       si.wShowWindow = SW_HIDE;
       PROCESS_INFORMATION pi{};
 
-      // Enabling SeImpersonatePrivilege is often required for CreateProcessWithTokenW from a
-      // filtered admin process; without it Windows returns ERROR_PRIVILEGE_NOT_HELD (1314).
-      {
-        HANDLE hProcTok = nullptr;
-        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hProcTok) && hProcTok) {
-          TOKEN_PRIVILEGES tp{};
-          tp.PrivilegeCount = 1;
-          tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-          if (LookupPrivilegeValueW(nullptr, SE_IMPERSONATE_NAME, &tp.Privileges[0].Luid)) {
-            AdjustTokenPrivileges(hProcTok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
-          }
-          CloseHandle(hProcTok);
-        }
+      // Our process is usually a UAC-filtered admin token without SeImpersonatePrivilege, so
+      // CreateProcessWithTokenW fails with 1314. Impersonate the elevated logon token first so we
+      // hold that privilege, then launch.
+      BOOL ok = FALSE;
+      if (ImpersonateLoggedOnUser(hDup)) {
+        ok = pCreateWithToken(
+            hDup, 0, nullptr, cmdMut.data(),
+            CREATE_NO_WINDOW, nullptr, safeCwd.c_str(), &si, &pi);
+        outWin32Err = ok ? 0 : GetLastError();
+        RevertToSelf();
+      } else {
+        outWin32Err = GetLastError();
       }
-      BOOL ok = pCreateWithToken(
-          hDup, 0, nullptr, cmdMut.data(),
-          CREATE_NO_WINDOW, nullptr, safeCwd.c_str(), &si, &pi);
-      outWin32Err = ok ? 0 : GetLastError();
+      if (!ok) {
+        // Retry without impersonation (some hosts already hold SeImpersonatePrivilege).
+        ok = pCreateWithToken(
+            hDup, 0, nullptr, cmdMut.data(),
+            CREATE_NO_WINDOW, nullptr, safeCwd.c_str(), &si, &pi);
+        if (ok) outWin32Err = 0;
+        else if (outWin32Err == 0) outWin32Err = GetLastError();
+      }
       CloseHandle(hDup);
       if (!ok && outWin32Err == ERROR_PRIVILEGE_NOT_HELD) {
         // Task Scheduler can start the process at highest privileges with the tech's credentials
