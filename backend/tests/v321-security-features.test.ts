@@ -259,7 +259,7 @@ test.after(async () => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
-test('1. QuickSupport token is allowed on /api/agent/binary?component=companion and blocked on macos/posix-desktop', async () => {
+test('1. QuickSupport session code may only download the single QuickSupport program', async () => {
   const qsCode = '412-908-771';
   dbMod.db
     .prepare(
@@ -269,24 +269,16 @@ test('1. QuickSupport token is allowed on /api/agent/binary?component=companion 
     )
     .run(qsCode);
 
-  const compRes = await app.inject({
+  const qsRes = await app.inject({
     method: 'GET',
-    url: '/api/agent/binary?component=companion',
+    url: '/api/agent/binary?component=quicksupport',
     headers: { 'x-vitrine-enrollment-token': qsCode }
   });
-  // Authorized (passes 401/403 token check; returns 200 if PE template compiled, 404 only if template absent)
-  assert.notEqual(compRes.statusCode, 401);
-  assert.notEqual(compRes.statusCode, 403);
+  // Authorized (passes the token check; 200 if the PE template is built, 5xx/404 only if it is absent)
+  assert.notEqual(qsRes.statusCode, 401);
+  assert.notEqual(qsRes.statusCode, 403);
 
-  const trayRes = await app.inject({
-    method: 'GET',
-    url: '/api/agent/binary?component=tray',
-    headers: { 'x-vitrine-enrollment-token': qsCode }
-  });
-  assert.notEqual(trayRes.statusCode, 401);
-  assert.notEqual(trayRes.statusCode, 403);
-
-  for (const blockedComp of ['macos', 'posix-desktop', 'posix-headless', 'macos-helper']) {
+  for (const blockedComp of ['companion', 'tray', 'macos', 'posix-desktop', 'posix-headless', 'macos-helper']) {
     const blockedRes = await app.inject({
       method: 'GET',
       url: `/api/agent/binary?component=${blockedComp}`,

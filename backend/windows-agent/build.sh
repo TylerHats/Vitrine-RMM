@@ -183,6 +183,9 @@ build_target() {
       *) libs+=("$arg") ;;
     esac
   done
+  local cpp_paths=()
+  local one_cpp
+  for one_cpp in $cpp; do cpp_paths+=("$SCRIPT_DIR/$one_cpp"); done
   local res_obj="$OUT_DIR/${name}.res.o"
   echo "--> Building Windows PE template: ${name}"
   (cd "$SCRIPT_DIR" && "$WINDRES" "$rc" -O coff -o "$res_obj")
@@ -190,7 +193,7 @@ build_target() {
     clang++ "${COMMON_FLAGS[@]}" "${defs[@]}" \
       -I"$SCRIPT_DIR" \
       "$SCRIPT_DIR/ucrt-entry.cpp" \
-      "$SCRIPT_DIR/$cpp" \
+      "${cpp_paths[@]}" \
       "$SCRIPT_DIR/ucrt-end.cpp" \
       "$res_obj" \
       -o "$OUT_DIR/$name" \
@@ -202,7 +205,7 @@ build_target() {
       -luser32
   else
     "$CXX" "${COMMON_FLAGS[@]}" "${defs[@]}" \
-      -I"$SCRIPT_DIR" "$SCRIPT_DIR/$cpp" "$res_obj" \
+      -I"$SCRIPT_DIR" "${cpp_paths[@]}" "$res_obj" \
       -o "$OUT_DIR/$name" \
       "${libs[@]}"
   fi
@@ -221,7 +224,8 @@ build_target "vitrine-installer-template.exe" "vitrine-installer.cpp" "vitrine-i
 build_target "vitrine-companion-setup-template.exe" "vitrine-installer.cpp" "vitrine-companion-setup.rc" \
   -DVITRINE_COMPANION_ONLY_DEFAULT -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lcomctl32 -lshell32 -luser32 -lgdi32 -lbcrypt
 
-build_target "vitrine-quicksupport-template.exe" "vitrine-quicksupport.cpp" "vitrine-quicksupport.rc" \
-  -lwinhttp -lwintrust -lcrypt32 -ladvapi32 -liphlpapi -lws2_32 -lcomctl32 -lshell32 -luser32 -lgdi32
+# QuickSupport is one program: the launcher/toolbar plus the companion and tray code built in.
+build_target "vitrine-quicksupport-template.exe" "vitrine-quicksupport.cpp qs-embed-companion.cpp qs-embed-tray.cpp" "vitrine-quicksupport.rc" \
+  -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lwtsapi32 -lcomctl32 -lshell32 -luser32 -lgdi32 -lole32 -lgdiplus -lbcrypt
 
 echo "[OK] Built all 5 native Windows PE templates in $OUT_DIR"

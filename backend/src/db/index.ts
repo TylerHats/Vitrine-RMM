@@ -1184,6 +1184,23 @@ export function ensureQuickSupportSandboxTenant(): string {
   return QUICKSUPPORT_SANDBOX_TENANT_ID;
 }
 
+export const PENDING_ASSIGNMENT_TENANT_ID = 't-pending-assignment';
+
+// Holding client for QuickSupport sessions a tech made permanent without picking a client.
+// Admins move these devices to the right client afterwards.
+export function ensurePendingAssignmentTenant(): string {
+  const existing = db
+    .prepare('SELECT id FROM tenants WHERE id = ? LIMIT 1')
+    .get(PENDING_ASSIGNMENT_TENANT_ID) as { id: string } | undefined;
+  if (!existing) {
+    db.prepare(`
+      INSERT INTO tenants (id, name, slug, contact_email, device_count, lifecycle_state, is_system_sandbox)
+      VALUES (?, 'Pending Assignment', 'pending-assignment', 'pending@vitrine.local', 0, 'active', 0)
+    `).run(PENDING_ASSIGNMENT_TENANT_ID);
+  }
+  return PENDING_ASSIGNMENT_TENANT_ID;
+}
+
 export function ensureDefaultClientTenant(): string {
   const firstActive = db
     .prepare(
@@ -1900,6 +1917,8 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', 'quicksupport_require_tech_code INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'update_auto_push_agents INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('devices', "device_scope TEXT NOT NULL DEFAULT 'standard'");
+  safeAddColumn('quicksupport_sessions', 'promote_authorized_until TEXT');
+  safeAddColumn('quicksupport_sessions', 'promoted_device_id TEXT');
   safeAddColumn('devices', 'agent_protocol_version INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('devices', 'tray_version TEXT');
   safeAddColumn('devices', 'last_ota_status TEXT');

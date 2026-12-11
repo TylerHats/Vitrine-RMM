@@ -502,6 +502,19 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
         };
       }
 
+      // A QuickSupport session made permanent: the temporary QuickSupport device record is retired
+      // now that the machine has re-enrolled as a standard device.
+      if (tokenRow.technician === 'quicksupport-promote' && tokenRow.ticket_number) {
+        const promotedQs = db
+          .prepare('SELECT promoted_device_id FROM quicksupport_sessions WHERE session_code = ? LIMIT 1')
+          .get(tokenRow.ticket_number) as { promoted_device_id?: string } | undefined;
+        if (promotedQs?.promoted_device_id) {
+          db.prepare(
+            "UPDATE devices SET lifecycle_state = 'archived', status = 'offline' WHERE id = ? AND device_scope = 'quicksupport'"
+          ).run(promotedQs.promoted_device_id);
+        }
+      }
+
       const rawAgentToken = crypto.randomBytes(32).toString('hex');
       const encryptedAgentToken = encryptVaultSecret(rawAgentToken);
       const agentTokenHash = computeAgentTokenHash(rawAgentToken);

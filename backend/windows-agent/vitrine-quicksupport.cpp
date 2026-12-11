@@ -9,6 +9,7 @@ using namespace vitrine;
 #define ID_QS_TITLE 202
 #define ID_QS_CODE 203
 #define ID_QS_STATUS 204
+#define ID_QS_ICON 205
 
 struct QsState {
   HWND hWnd = nullptr;
@@ -35,6 +36,94 @@ struct QsState {
 };
 
 static QsState* g_qs = nullptr;
+
+// The companion and tray code are compiled into this same program (qs-embed-*.cpp),
+// so a QuickSupport session is one file: this exe relaunches itself in each role.
+extern "C" int WINAPI vitrineQsCompanionMain(HINSTANCE, HINSTANCE, LPWSTR, int);
+extern "C" int WINAPI vitrineQsTrayMain(HINSTANCE, HINSTANCE, LPWSTR, int);
+
+#define WM_QS_PROMOTED (WM_APP + 22)
+#define ID_QS_PROMOTE_TIMER 301
+
+static std::wstring qsPromotedFlagPath(const std::wstring& dir) {
+  return joinPath(dir, L"promoted.flag");
+}
+
+// Runs elevated (the companion relaunches this exe through the UAC or credential prompt with
+// --install-service). Turns the QuickSupport session into a standard managed device by running the
+// standard installer with a one-time token the server issues for this session.
+static int qsPromoteToPermanent(const JsonVal& embeddedCfg) {
+  if (!isWinProcessElevated()) return ERROR_ELEVATION_REQUIRED;
+  std::wstring selfDir = getSelfDir();
+  JsonVal ident;
+  if (!parseJson(readTextFile(joinPath(selfDir, L"agent-identity.json")), ident)) return 2;
+  std::string srv = ident.getStr("vitrineServerUrl", embeddedCfg.getStr("vitrineServerUrl"));
+  while (!srv.empty() && srv.back() == '/') srv.pop_back();
+  std::string oldDev = ident.getStr("deviceId");
+  std::string oldTok = ident.getStr("agentToken");
+  if (srv.empty() || oldDev.empty() || oldTok.empty()) return 2;
+  bool allowSelfSigned = embeddedCfg.getBool("allowSelfSignedTls", false);
+
+  HttpResponse pr = httpRequest(
+      srv + "/api/agent/quicksupport/promote", "POST",
+      "{\"deviceId\":\"" + jsonEscape(oldDev) + "\",\"osType\":\"windows\"}",
+      {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", oldTok}},
+      allowSelfSigned, 20000, nullptr);
+  JsonVal pj;
+  if (pr.statusCode < 200 || pr.statusCode >= 300 || !parseJson(pr.body, pj)) return 3;
+  std::string installerPath = pj.getStr("installerPath");
+  if (installerPath.empty() || installerPath[0] != '/') return 3;
+
+  // The standard signed installer, stamped with a one-time enrollment token for the tech's client
+  // (or Pending Assignment). Running it silently re-enrolls this PC as a standard managed device.
+  std::wstring installerExe = joinPath(selfDir, L"standard-installer.exe");
+  std::string err;
+  if (!httpDownloadToFile(srv + installerPath, installerExe, allowSelfSigned, err, 120000, {}, nullptr)) {
+    DeleteFileW(installerExe.c_str());
+    return 4;
+  }
+  if (embeddedCfg.getBool("strictAuthenticodeVerify", false)) {
+    std::string sig;
+    if (!verifyAuthenticodeSignature(installerExe, sig, embeddedCfg.getBool("checkRevocation", false))) {
+      DeleteFileW(installerExe.c_str());
+      return 5;
+    }
+  }
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi{};
+  std::wstring cmd = L"\"" + installerExe + L"\" /S";
+  if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, selfDir.c_str(), &si, &pi)) {
+    DeleteFileW(installerExe.c_str());
+    return 7;
+  }
+  CloseHandle(pi.hThread);
+  DWORD code = 1;
+  if (WaitForSingleObject(pi.hProcess, 300000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+  CloseHandle(pi.hProcess);
+  DeleteFileW(installerExe.c_str());
+  if (code == 0) writeTextFileAtomic(qsPromotedFlagPath(selfDir), "1");
+  return static_cast<int>(code);
+}
+
+static bool parseHexColor(const std::string& hex, COLORREF& out) {
+  std::string h = hex;
+  if (!h.empty() && h[0] == '#') h = h.substr(1);
+  if (h.size() != 6) return false;
+  unsigned v = 0;
+  for (char c : h) {
+    v <<= 4;
+    if (c >= '0' && c <= '9') v |= static_cast<unsigned>(c - '0');
+    else if (c >= 'a' && c <= 'f') v |= static_cast<unsigned>(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') v |= static_cast<unsigned>(c - 'A' + 10);
+    else return false;
+  }
+  out = RGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+  return true;
+}
 
 static bool isQsCancelled(QsState* st) {
   return !st || InterlockedCompareExchange(&st->cancelFlag, 0, 0) != 0;
@@ -174,41 +263,20 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
     }
   }
 
-  postProg(55, "Downloading signed QuickSupport companion & tray utilities...");
-  std::wstring companionExe = joinPath(st->stagingDir, L"vitrine-companion.exe");
-  std::wstring trayExe = joinPath(st->stagingDir, L"vitrine-tray.exe");
-  std::string errC, errT;
-  if (!httpDownloadToFile(vitrineServerUrl + "/api/agent/binary?component=companion", companionExe, allowSelfSigned, errC, 30000,
-          {{"x-vitrine-enrollment-token", authToken}}, &st->httpCancel)) {
-    DeleteFileW(companionExe.c_str());
-    if (isQsCancelled(st)) return 0;
-    return fail("Failed to download QuickSupport companion: " + errC);
-  }
-  if (isQsCancelled(st)) {
-    DeleteFileW(companionExe.c_str());
-    return 0;
-  }
-  if (!httpDownloadToFile(vitrineServerUrl + "/api/agent/binary?component=tray", trayExe, allowSelfSigned, errT, 30000,
-          {{"x-vitrine-enrollment-token", authToken}}, &st->httpCancel)) {
-    DeleteFileW(trayExe.c_str());
-    if (isQsCancelled(st)) return 0;
-    return fail("Failed to download QuickSupport tray: " + errT);
-  }
-  if (isQsCancelled(st)) {
-    DeleteFileW(trayExe.c_str());
-    return 0;
-  }
-  if (strictVerify) {
-    std::string cs, ts;
-    if (!verifyAuthenticodeSignature(companionExe, cs, checkRevocation)) {
-      DeleteFileW(companionExe.c_str());
-      return fail("Strict signature check failed (companion): " + cs);
-    }
-    if (!verifyAuthenticodeSignature(trayExe, ts, checkRevocation)) {
-      DeleteFileW(trayExe.c_str());
-      return fail("Strict signature check failed (tray): " + ts);
+  postProg(55, "Preparing the support session...");
+  // One program: copy this exe into the session folder and relaunch it there as the companion
+  // (--user-mode) and as the consent/chat/notice UI (--qs-ui). Nothing else is downloaded.
+  wchar_t selfBuf[MAX_PATH]{};
+  DWORD selfLen = GetModuleFileNameW(nullptr, selfBuf, MAX_PATH);
+  if (selfLen == 0 || selfLen >= MAX_PATH) return fail("Could not locate the QuickSupport program.");
+  std::wstring selfExe(selfBuf, selfLen);
+  std::wstring sessionExe = joinPath(st->stagingDir, wSvc + L"-QuickSupport.exe");
+  if (_wcsicmp(normalizeWinDosPathForCompare(selfExe).c_str(), normalizeWinDosPathForCompare(sessionExe).c_str()) != 0) {
+    if (!CopyFileW(selfExe.c_str(), sessionExe.c_str(), FALSE)) {
+      return fail("Could not prepare the support session folder (err=" + fmtInt(static_cast<int>(GetLastError())) + ").");
     }
   }
+  DeleteFileW(qsPromotedFlagPath(st->stagingDir).c_str());
 
   if (isQsCancelled(st)) return 0;
   postProg(80, "Registering temporary support session with " + brandName + "...");
@@ -301,10 +369,10 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
     return 0;
   }
   if (fileExists(agentExe)) launchTrackedChild(st, agentExe, L"-connect");
-  if (!launchTrackedChild(st, companionExe, L"--user-mode")) {
+  if (!launchTrackedChild(st, sessionExe, L"--user-mode")) {
     return 0;
   }
-  if (cfg.getBool("trayEnabled", true)) launchTrackedChild(st, trayExe, L"");
+  launchTrackedChild(st, sessionExe, L"--qs-ui");
 
   if (!isQsCancelled(st) && st->hWnd && IsWindow(st->hWnd)) {
     std::string readyText = !sessionCode.empty()
@@ -322,6 +390,10 @@ static void refreshQsTheme(QsState* st) {
   if (!st) return;
   st->useDarkTheme = resolveUseDarkTheme(st->themeMode);
   st->palette = getWinThemePalette(st->useDarkTheme);
+  {
+    COLORREF brandAccent{};
+    if (parseHexColor(st->cfg.getStr("brandAccentColor"), brandAccent)) st->palette.accent = brandAccent;
+  }
   if (st->hBgBrush) DeleteObject(st->hBgBrush);
   st->hBgBrush = CreateSolidBrush(st->palette.bg);
   if (st->hWnd && IsWindow(st->hWnd)) {
@@ -407,12 +479,35 @@ static LRESULT CALLBACK qsWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT pRc{24, 102, 440, 120};
         InvalidateRect(hWnd, &pRc, FALSE);
         if (txt) SetWindowTextW(g_qs->hStatus, utf8ToWide(*txt).c_str());
-        SetWindowTextW(g_qs->hDisconnectBtn, wp ? L"Disconnect & End Session" : L"Close");
+        SetWindowTextW(g_qs->hDisconnectBtn, wp ? L"End session" : L"Close");
         InvalidateRect(g_qs->hDisconnectBtn, nullptr, TRUE);
+        if (wp) {
+          // Connected: shrink to a slim branded toolbar docked at the top of the screen.
+          SetWindowLongPtrW(hWnd, GWL_STYLE, WS_POPUP | WS_BORDER | WS_VISIBLE);
+          SetWindowLongPtrW(hWnd, GWL_EXSTYLE, WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
+          int sw = GetSystemMetrics(SM_CXSCREEN);
+          const int bw = 620, bh = 64;
+          SetWindowPos(hWnd, HWND_TOPMOST, (sw - bw) / 2, 0, bw, bh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+          if (HWND hIco = GetDlgItem(hWnd, ID_QS_ICON)) MoveWindow(hIco, 10, 12, 40, 40, TRUE);
+          MoveWindow(g_qs->hTitleLbl, 58, 6, 380, 24, TRUE);
+          MoveWindow(g_qs->hCodeLbl, 58, 32, 380, 26, TRUE);
+          ShowWindow(g_qs->hStatus, SW_HIDE);
+          MoveWindow(g_qs->hDisconnectBtn, bw - 150, 14, 136, 34, TRUE);
+          SetWindowTextW(g_qs->hCodeLbl, utf8ToWide("Code " + g_qs->cfg.getStr("sessionCode") + "  \u2022  support session active").c_str());
+          SetTimer(hWnd, ID_QS_PROMOTE_TIMER, 2000, nullptr);
+        }
       }
       delete txt;
       return 0;
     }
+    case WM_TIMER:
+      if (wp == ID_QS_PROMOTE_TIMER && g_qs && !g_qs->stagingDir.empty() && fileExists(qsPromotedFlagPath(g_qs->stagingDir))) {
+        KillTimer(hWnd, ID_QS_PROMOTE_TIMER);
+        SetWindowTextW(g_qs->hCodeLbl, L"Installed permanently. You can close this bar.");
+        SetWindowTextW(g_qs->hDisconnectBtn, L"Close");
+        InvalidateRect(g_qs->hDisconnectBtn, nullptr, TRUE);
+      }
+      return 0;
     case WM_COMMAND:
       if (LOWORD(wp) == ID_BTN_DISCONNECT) {
         requestQuickSupportStop(g_qs);
@@ -430,7 +525,27 @@ static LRESULT CALLBACK qsWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(hWnd, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nCmdShow) {
+  {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool wantUi = false, wantPromote = false, wantCompanion = false;
+    for (int i = 1; argv && i < argc; i++) {
+      if (_wcsicmp(argv[i], L"--qs-ui") == 0) wantUi = true;
+      else if (_wcsicmp(argv[i], L"--install-service") == 0) wantPromote = true;
+      else if (_wcsicmp(argv[i], L"--user-mode") == 0 || _wcsicmp(argv[i], L"--check-elevation") == 0 ||
+               _wcsicmp(argv[i], L"--media-helper") == 0 || _wcsicmp(argv[i], L"--uninstall") == 0 ||
+               _wcsicmp(argv[i], L"--remove-companion-only") == 0) wantCompanion = true;
+    }
+    if (argv) LocalFree(argv);
+    if (wantPromote) {
+      JsonVal pcfg;
+      parseJson(readEmbeddedConfigJson(), pcfg);
+      return qsPromoteToPermanent(pcfg);
+    }
+    if (wantUi) return vitrineQsTrayMain(hInst, hPrev, lpCmd, nCmdShow);
+    if (wantCompanion) return vitrineQsCompanionMain(hInst, hPrev, lpCmd, nCmdShow);
+  }
   QsState st;
   InitializeCriticalSection(&st.procCs);
   g_qs = &st;
@@ -459,6 +574,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
   st.useDarkTheme = resolveUseDarkTheme(st.themeMode);
   st.palette = getWinThemePalette(st.useDarkTheme);
+  {
+    COLORREF brandAccent{};
+    if (parseHexColor(st.cfg.getStr("brandAccentColor"), brandAccent)) st.palette.accent = brandAccent;
+  }
   st.hBgBrush = CreateSolidBrush(st.palette.bg);
 
   WNDCLASSW wc{};
@@ -499,7 +618,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
   lfCode.lfWeight = FW_BOLD;
   st.hFontCode = CreateFontIndirectW(&lfCode);
 
-  HWND hIconCtl = CreateWindowW(L"STATIC", nullptr, WS_CHILD | WS_VISIBLE | SS_ICON | SS_CENTERIMAGE, 24, 20, 40, 40, st.hWnd, nullptr, hInst, nullptr);
+  HWND hIconCtl = CreateWindowW(L"STATIC", nullptr, WS_CHILD | WS_VISIBLE | SS_ICON | SS_CENTERIMAGE, 24, 20, 40, 40, st.hWnd, reinterpret_cast<HMENU>(ID_QS_ICON), hInst, nullptr);
   if (hIconCtl && hAppIconBig) SendMessageW(hIconCtl, STM_SETICON, reinterpret_cast<WPARAM>(hAppIconBig), 0);
   st.hTitleLbl = CreateWindowW(L"STATIC", utf8ToWide(brandName + " QuickSupport").c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 74, 18, 366, 28, st.hWnd, reinterpret_cast<HMENU>(ID_QS_TITLE), hInst, nullptr);
   st.hCodeLbl = CreateWindowW(L"STATIC", utf8ToWide("Session Code: " + sessionCode).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 74, 50, 366, 36, st.hWnd, reinterpret_cast<HMENU>(ID_QS_CODE), hInst, nullptr);

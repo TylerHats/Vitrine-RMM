@@ -85,6 +85,16 @@ export function quoteBashLiteral(value: string | null | undefined): string {
  * credential accepted by /api/agent/enroll and /api/agent/binary. Bash/macOS scripts
  * authenticate with ENROLLMENT_TOKEN, so fall back to the session code there.
  */
+function resolveBrandAccentColor(): string {
+  try {
+    const row = db.prepare('SELECT primary_color FROM settings WHERE id = 1').get() as { primary_color?: string } | undefined;
+    const c = String(row?.primary_color || '').trim();
+    return /^#[0-9a-fA-F]{6}$/.test(c) ? c : '';
+  } catch {
+    return '';
+  }
+}
+
 function resolveScriptEnrollmentToken(vars: { enrollmentToken?: string; isQuickSupport?: boolean; sessionCode?: string }): string {
   const token = String(vars.enrollmentToken || '').trim();
   if (token) return token;
@@ -491,6 +501,9 @@ export class InstallerGeneratorService {
         lapsAutoCreate: !ctx.isQuickSupport && ctx.lapsAutoCreate === 1,
         lapsAccountName: ctx.lapsAccountName,
         trayEnabled: ctx.resolvedTrayEnabled !== false,
+        // Admin brand color, compiled into the QuickSupport toolbar. Changing branding changes this
+        // config, so the next download is a fresh build (signed builds are cached by content hash).
+        brandAccentColor: ctx.isQuickSupport ? resolveBrandAccentColor() : '',
         companionConfig
       }
     };
@@ -1887,20 +1900,26 @@ export class InstallerGeneratorService {
       '  echo "[*] Installing Python 3 (needed for the agent on Alpine)..."',
       '  apk add --no-cache python3 >/dev/null 2>&1 || echo "[!] Could not install python3 with apk." >&2',
       'fi',
-      "cat > \"$INSTALL_DIR/vitrine-companion.py\" <<'PYAGENT'",
-      companionPy,
-      'PYAGENT',
-      'chmod 700 "$INSTALL_DIR/vitrine-companion.py"',
+      ...(vars.isQuickSupport
+        ? [
+            '# QuickSupport is one file: the agent and its window run straight from this script (python3 -c).',
+            "read -r -d '' VITRINE_AGENT_SRC <<'PYAGENT' || true",
+            companionPy,
+            'PYAGENT'
+          ]
+        : [
+            "cat > \"$INSTALL_DIR/vitrine-companion.py\" <<'PYAGENT'",
+            companionPy,
+            'PYAGENT',
+            'chmod 700 "$INSTALL_DIR/vitrine-companion.py"'
+          ]),
       '',
       ...(isHeadless
         ? []
         : [
-            "cat > \"$INSTALL_DIR/vitrine-tray.py\" <<'PYTRAY'",
-            trayPy,
-            'PYTRAY',
-            vars.isQuickSupport
-              ? 'chmod 700 "$INSTALL_DIR/vitrine-tray.py"'
-              : 'chmod 755 "$INSTALL_DIR/vitrine-tray.py"',
+            ...(vars.isQuickSupport
+              ? ["read -r -d '' VITRINE_TRAY_SRC <<'PYTRAY' || true", trayPy, 'PYTRAY']
+              : ["cat > \"$INSTALL_DIR/vitrine-tray.py\" <<'PYTRAY'", trayPy, 'PYTRAY', 'chmod 755 "$INSTALL_DIR/vitrine-tray.py"']),
             ...(vars.isQuickSupport
               ? []
               : [
@@ -1923,7 +1942,9 @@ export class InstallerGeneratorService {
       '  if [ "$USE_NATIVE_BIN" = "1" ]; then',
       '    HW_ENROLL_JSON="$("$INSTALL_DIR/vitrine-agent" --print-enroll-hw 2>/dev/null || echo \'{}\')"',
       '  elif command -v python3 >/dev/null 2>&1; then',
-      '    HW_ENROLL_JSON="$(python3 "$INSTALL_DIR/vitrine-companion.py" --print-enroll-hw 2>/dev/null || echo \'{}\')"',
+      vars.isQuickSupport
+        ? '    HW_ENROLL_JSON="$(VITRINE_BASE_DIR="$INSTALL_DIR" python3 -c "$VITRINE_AGENT_SRC" vitrine-quicksupport-agent --print-enroll-hw 2>/dev/null || echo \'{}\')"'
+        : '    HW_ENROLL_JSON="$(python3 "$INSTALL_DIR/vitrine-companion.py" --print-enroll-hw 2>/dev/null || echo \'{}\')"',
       '  fi',
       '  if command -v python3 >/dev/null 2>&1; then',
       '    ENROLL_JSON="$(python3 -c \'import json,sys; hw=json.loads(sys.argv[9]) if sys.argv[9].strip().startswith("{") else {}; d={"token":sys.argv[1],"enrollmentToken":sys.argv[1],"tenantId":sys.argv[2],"hostname":sys.argv[3],"osType":"linux","ipAddress":sys.argv[4] or "127.0.0.1","macAddress":sys.argv[5] or "","deviceId":sys.argv[6] or None,"trayThemeMode":sys.argv[7] or "system","agentVariant":sys.argv[8]}; d.update(hw); print(json.dumps(d))\' "$ENROLLMENT_TOKEN" "$TENANT_ID" "$HOSTNAME_VAL" "$IP_ADDR" "$MAC_ADDR" ' + quoteBashLiteral(vars.targetDeviceId || '') + ' "$TRAY_THEME" ' + quoteBashLiteral(agentVariantLabel) + ' "$HW_ENROLL_JSON")"',
@@ -1978,10 +1999,10 @@ export class InstallerGeneratorService {
             'if [ "$USE_NATIVE_BIN" = "1" ]; then',
             '  nohup "$INSTALL_DIR/vitrine-agent" >/dev/null 2>&1 &',
             'else',
-            '  nohup python3 "$INSTALL_DIR/vitrine-companion.py" >/dev/null 2>&1 &',
+            '  VITRINE_BASE_DIR="$INSTALL_DIR" nohup python3 -c "$VITRINE_AGENT_SRC" vitrine-quicksupport-agent >/dev/null 2>&1 &',
             'fi',
             'if { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; } && command -v python3 >/dev/null 2>&1; then',
-            '  nohup python3 "$INSTALL_DIR/vitrine-tray.py" --quicksupport --code "${SESSION_CODE:-$ENROLLMENT_TOKEN}" >/dev/null 2>&1 &',
+            '  VITRINE_BASE_DIR="$INSTALL_DIR" nohup python3 -c "$VITRINE_TRAY_SRC" vitrine-quicksupport-ui --quicksupport --code "${SESSION_CODE:-$ENROLLMENT_TOKEN}" >/dev/null 2>&1 &',
             'fi'
           ]
         : [
@@ -2096,7 +2117,7 @@ export class InstallerGeneratorService {
       '    [ "${p#/proc/}" = "$$" ] && continue',
       '    c="$(tr "\\000" " " < "$p/cmdline" 2>/dev/null)" || continue',
       '    case "$c" in',
-      '      *"$INSTALL_DIR/vitrine-agent"*|*"$INSTALL_DIR/vitrine-companion.py"*) return 0 ;;',
+      '      *"$INSTALL_DIR/vitrine-agent"*|*"$INSTALL_DIR/vitrine-companion.py"*|*vitrine-quicksupport-agent*) return 0 ;;',
       '    esac',
       '  done',
       '  return 1',
@@ -2118,7 +2139,9 @@ export class InstallerGeneratorService {
       '      echo "    Python 3 is not installed, and the native agent cannot run on this system." >&2',
       '    else',
       '      echo "    Details from a test start:" >&2',
-      '      (cd "$INSTALL_DIR" && timeout 5 python3 "$INSTALL_DIR/vitrine-companion.py" 2>&1 | tail -n 5 | sed "s/^/    /" >&2) || true',
+      vars.isQuickSupport
+        ? '      (cd "$INSTALL_DIR" && VITRINE_BASE_DIR="$INSTALL_DIR" timeout 5 python3 -c "$VITRINE_AGENT_SRC" vitrine-quicksupport-agent 2>&1 | tail -n 5 | sed "s/^/    /" >&2) || true'
+        : '      (cd "$INSTALL_DIR" && timeout 5 python3 "$INSTALL_DIR/vitrine-companion.py" 2>&1 | tail -n 5 | sed "s/^/    /" >&2) || true',
       '    fi',
       '  fi',
       '  exit 1',
