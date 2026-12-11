@@ -785,6 +785,7 @@ export function handleAgentCheckInOrWake(
     | 'resurrected_from_archive'
     | 'queued_offboard_completed_to_archive'
     | 'quiet_offboard_executed'
+    | 'quicksupport_archived_ignored'
     | 'normal_heartbeat';
   newLifecycleState: string;
   lapsActionExecuted?: string;
@@ -1012,6 +1013,20 @@ export function handleAgentCheckInOrWake(
       message: res.newLifecycleState === 'pending_offboard'
         ? `${device.hostname} checked in while Pending Offboard: queued final verified LAPS rotation (${res.lapsActionTaken}) before agent uninstall & Archive Vault transition.`
         : `${device.hostname} checked in while Pending Offboard: queued online cleanup executed (Local Admin: ${res.lapsActionTaken}), agent uninstalled, and device moved to Archive Vault.`
+    };
+  }
+
+  // A QuickSupport device is temporary: once archived (session ended or made permanent, where the
+  // machine re-enrolled as a standard device) a late heartbeat from the still-running session must
+  // not bring the temporary record back.
+  if (device.lifecycle_state === 'archived' && device.device_scope === 'quicksupport') {
+    return {
+      success: true,
+      deviceId,
+      hostname: device.hostname,
+      actionTaken: 'quicksupport_archived_ignored',
+      newLifecycleState: 'archived',
+      message: `Ignored heartbeat from archived QuickSupport session on ${device.hostname}.`
     };
   }
 
