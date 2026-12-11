@@ -2346,7 +2346,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   if (parseJson(readTextFile(joinPath(selfDir, L"companion-config.json")), cfg)) {
     st.serviceName = sanitizeIdentifier(cfg.getStr("ServiceName"), "VitrineAgent", 40);
   }
+#ifdef VITRINE_QS_EMBEDDED
+  // QuickSupport UI must not share the permanent tray's single-instance mutex:
+  // a machine that already runs a Vitrine tray (same service name) would make
+  // the QuickSupport UI exit immediately, silently breaking consent and chat.
+  std::wstring mutexName = L"Local\\VitrineQsUi-" + utf8ToWide(st.serviceName);
+#else
   std::wstring mutexName = L"Local\\VitrineTray-" + utf8ToWide(st.serviceName);
+#endif
   HANDLE hMutex = CreateMutexW(nullptr, FALSE, mutexName.c_str());
   if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
     CloseHandle(hMutex);

@@ -493,7 +493,8 @@ static LRESULT CALLBACK qsWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
           MoveWindow(g_qs->hCodeLbl, 58, 32, 380, 26, TRUE);
           ShowWindow(g_qs->hStatus, SW_HIDE);
           MoveWindow(g_qs->hDisconnectBtn, bw - 150, 14, 136, 34, TRUE);
-          SetWindowTextW(g_qs->hCodeLbl, utf8ToWide("Code " + g_qs->cfg.getStr("sessionCode") + "  \u2022  support session active").c_str());
+          SendMessageW(g_qs->hCodeLbl, WM_SETFONT, reinterpret_cast<WPARAM>(g_qs->hFontBody), TRUE);
+      SetWindowTextW(g_qs->hCodeLbl, utf8ToWide("Code " + g_qs->cfg.getStr("sessionCode") + "  \u2022  support session active").c_str());
           SetTimer(hWnd, ID_QS_PROMOTE_TIMER, 2000, nullptr);
         }
       }
