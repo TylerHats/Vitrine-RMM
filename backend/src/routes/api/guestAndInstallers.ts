@@ -1,6 +1,13 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import crypto from 'crypto';
-import { db, ensureDefaultClientTenant, ensureQuickSupportSandboxTenant } from '../../db/index.js';
+import {
+  db,
+  ensureDefaultClientTenant,
+  ensureQuickSupportSandboxTenant,
+  ensurePendingAssignmentTenant,
+  QUICKSUPPORT_SANDBOX_TENANT_ID
+} from '../../db/index.js';
+import { authenticateAgentRequest } from '../../services/agent/agentAuth.js';
 import { meshBridge } from '../../services/meshcentral/index.js';
 import { getLapsCredential } from '../../services/laps/index.js';
 import { resolvePolicyForInstallerScope } from '../../services/policy/index.js';
@@ -17,7 +24,8 @@ import { agentSocketHub } from '../../services/agent/socketHub.js';
 import { mediaHub } from '../../services/media/mediaHub.js';
 import {
   hashPasswordScryptAsync,
-  verifyPasswordScryptAsync
+  verifyPasswordScryptAsync,
+  encryptVaultSecret
 } from '../../services/vault/index.js';
 import {
   checkRateLimit,
@@ -1327,21 +1335,26 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
 
     const rawComp = String(query.component || '').trim().toLowerCase();
     const resolvedComponent = rawComp || 'companion';
-    const quickSupportAllowedComponents = new Set(['companion', 'tray', 'quicksupport']);
-    if (
-      !isTechAuth &&
-      resolvedToken?.isQuickSupportSession &&
-      !quickSupportAllowedComponents.has(resolvedComponent)
-    ) {
+    // A QuickSupport session code can only download the single QuickSupport file for its OS.
+    if (!isTechAuth && resolvedToken?.isQuickSupportSession && resolvedComponent !== 'quicksupport') {
       return reply.status(403).send({
-        error: 'QuickSupport tokens may only download companion, tray, or quicksupport payloads.'
+        error: 'QuickSupport session codes may only download the QuickSupport program.'
       });
     }
 
     if (resolvedComponent === 'quicksupport') {
       const dlSettings = (db.prepare('SELECT custom_domain FROM settings WHERE id = 1').get() || {}) as { custom_domain?: string };
+      const qsSessionPlatform =
+        resolvedToken && 'sessionCode' in resolvedToken && resolvedToken.sessionCode
+          ? ((db.prepare('SELECT platform FROM quicksupport_sessions WHERE session_code = ?').get(resolvedToken.sessionCode) as
+              | { platform?: string }
+              | undefined)?.platform || '')
+          : '';
+      const qsOsRaw = String((query as any).os || qsSessionPlatform || 'windows').toLowerCase();
+      const qsOs: 'windows' | 'linux' | 'macos' =
+        qsOsRaw === 'linux' ? 'linux' : qsOsRaw === 'macos' || qsOsRaw === 'darwin' ? 'macos' : 'windows';
       const qsPkg = await installerGenerator.generateInstaller({
-        os: 'windows',
+        os: qsOs,
         tenantId: resolvedToken?.tenantId || ensureQuickSupportSandboxTenant(),
         mode: 'quicksupport',
         sessionCode: resolvedToken && 'sessionCode' in resolvedToken ? resolvedToken.sessionCode : undefined,
@@ -1689,6 +1702,13 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
     let actuallyElevated = false;
     let wssDispatched = false;
 
+    // A QuickSupport device may only re-enroll as a standard device right after a tech asks for it.
+    if (elevationAction === 'promote_permanent_service' && device?.device_scope === 'quicksupport') {
+      db.prepare(
+        "UPDATE quicksupport_sessions SET promote_authorized_until = ? WHERE device_id = ?"
+      ).run(new Date(Date.now() + 15 * 60_000).toISOString(), device.id);
+    }
+
     if (device) {
       // Dispatch ephemeral credentials over WSS only; never persist raw adminPassword into SQLite agent_tasks.
       const nativeElevatePayload = {
@@ -1716,7 +1736,32 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
         });
       }
 
-      if (wssDispatched) {
+      // QuickSupport agents without a live socket (the Linux/macOS Python agent polls check-in) get the
+      // permanent-install task through check-in. The password is stored vault-encrypted, as other task secrets are.
+      let queuedForCheckin = false;
+      if (!wssDispatched && device.device_scope === 'quicksupport' && elevationAction === 'promote_permanent_service') {
+        db.prepare(`
+          INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status)
+          VALUES (?, ?, ?, 'elevate_session', ?, 'queued')
+        `).run(
+          `task-elev-${crypto.randomUUID().slice(0, 10)}`,
+          device.id,
+          device.tenant_id || null,
+          JSON.stringify({
+            credSource,
+            elevationAction,
+            adminUsername: resolvedAdminUser,
+            ...(resolvedAdminPass ? { adminPasswordEncrypted: encryptVaultSecret(resolvedAdminPass) } : {})
+          })
+        );
+        queuedForCheckin = true;
+        wssDispatched = true;
+        execOutput = 'Permanent install task queued for the next check-in.';
+      }
+
+      if (queuedForCheckin) {
+        dispatchedLive = false;
+      } else if (wssDispatched) {
         dispatchedLive = true;
         execOutput =
           credSource === 'end_user_uac'
@@ -1856,6 +1901,91 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
                 : 'Remote session remains unverified user-mode context (elevation not confirmed).'
     };
   };
+  // Called by the elevated QuickSupport program/script once the end user (or tech credentials)
+  // approved a permanent install. Re-enrolls the QuickSupport device in place as a standard managed
+  // device: new agent token, the client the tech linked to the session (or Pending Assignment),
+  // auto-detected role, and the normal policy tiers (including LAPS) from then on.
+  server.post('/api/agent/quicksupport/promote', async (request, reply) => {
+    const rate = checkRateLimit(`qs-promote:${request.ip}`, 10, 60_000);
+    if (!rate.allowed) {
+      return reply.status(429).send({ error: 'Too many requests.', retryAfterSec: rate.retryAfterSec });
+    }
+    const body = (request.body || {}) as { deviceId?: string };
+    const auth = authenticateAgentRequest(request, {
+      deviceIdHint: body.deviceId ? String(body.deviceId) : undefined,
+      requireDeviceIdMatch: Boolean(body.deviceId)
+    });
+    if (!auth.valid || !auth.device) {
+      return reply.status(401).send({ error: 'Invalid agent token.' });
+    }
+    const dev = auth.device;
+    if (dev.device_scope !== 'quicksupport') {
+      return reply.status(409).send({ error: 'This device is already a standard managed device.', code: 'NOT_QUICKSUPPORT' });
+    }
+    const qs = db
+      .prepare('SELECT * FROM quicksupport_sessions WHERE device_id = ? ORDER BY created_at DESC LIMIT 1')
+      .get(dev.id) as any;
+    if (!qs || !qs.promote_authorized_until || new Date(qs.promote_authorized_until).getTime() < Date.now()) {
+      return reply.status(403).send({
+        error: 'A technician has not asked to make this session permanent.',
+        code: 'PROMOTE_NOT_AUTHORIZED'
+      });
+    }
+    const linkedTenant =
+      qs.tenant_id && qs.tenant_id !== QUICKSUPPORT_SANDBOX_TENANT_ID
+        ? (db
+            .prepare("SELECT id FROM tenants WHERE id = ? AND COALESCE(lifecycle_state, 'active') != 'deleted' AND COALESCE(is_system_sandbox, 0) = 0")
+            .get(qs.tenant_id) as { id: string } | undefined)
+        : undefined;
+    const tenantId = linkedTenant?.id || ensurePendingAssignmentTenant();
+    const promoteOs: 'windows' | 'linux' | 'darwin' =
+      dev.os_type === 'linux' ? 'linux' : dev.os_type === 'macos' ? 'darwin' : 'windows';
+    const tokenId = `tok-${crypto.randomBytes(16).toString('hex')}`;
+    const tokenHash = crypto.createHash('sha256').update(tokenId).digest('hex');
+    const tokenPrefix = tokenId.slice(0, 10);
+    db.transaction(() => {
+      // One-time standard enrollment token, so the device re-enrolls through the normal installer
+      // (standard device, client tier policies and LAPS apply from then on).
+      db.prepare(`
+        INSERT INTO installer_audit_log (
+          id, token_id, token_prefix, token_hash, tenant_id, site_id, device_role,
+          technician, ticket_number, platform, expires_at, max_uses, use_count
+        ) VALUES (?, ?, ?, ?, ?, NULL, 'Auto', ?, ?, ?, ?, 1, 0)
+      `).run(
+        `ia-${crypto.randomUUID().slice(0, 8)}`,
+        `${tokenPrefix}••••${tokenId.slice(-4)}`,
+        tokenPrefix,
+        tokenHash,
+        tenantId,
+        'quicksupport-promote',
+        qs.session_code,
+        promoteOs,
+        new Date(Date.now() + 30 * 60_000).toISOString()
+      );
+      db.prepare(`
+        UPDATE quicksupport_sessions
+        SET status = 'promoted_permanent', promote_authorized_until = NULL, promoted_device_id = ?
+        WHERE id = ?
+      `).run(dev.id, qs.id);
+      db.prepare(`
+        INSERT INTO audit_logs (id, username, device_id, action, details)
+        VALUES (?, 'system', ?, 'QuickSupport Made Permanent', ?)
+      `).run(
+        `aud-qsprom-${crypto.randomUUID()}`,
+        dev.id,
+        `QuickSupport session ${qs.session_code} on ${dev.hostname} is re-enrolling as a standard managed device in ${linkedTenant ? 'client ' + tenantId : 'Pending Assignment'}.`
+      );
+    })();
+    return {
+      success: true,
+      mode: 'standard',
+      enrollmentToken: tokenId,
+      tenantId,
+      pendingAssignment: !linkedTenant,
+      installerPath: `/api/agent/download?token=${encodeURIComponent(tokenId)}&os=${promoteOs}`
+    };
+  });
+
   server.post('/api/devices/:id/elevate-agent', handleElevateRemoteSession);
   server.post('/api/remote-sessions/:id/elevate', handleElevateRemoteSession);
 }

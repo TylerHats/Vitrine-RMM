@@ -892,6 +892,7 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       pathname === '/api/agent/chat' ||
       pathname === '/api/agent/mesh-binary' ||
       pathname === '/api/agent/binary' ||
+      pathname === '/api/agent/quicksupport/promote' ||
       pathname === '/api/agent/ota-manifest' ||
       pathname.startsWith('/api/agent/ota-binary/') ||
       pathname === '/api/agent/banner-ack' ||

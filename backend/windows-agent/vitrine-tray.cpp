@@ -347,6 +347,10 @@ static void applyTrayConfig(bool forceAddIcon) {
     g_tray->themeMode = tm.empty() ? "system" : tm;
     g_tray->useDarkTheme = resolveUseDarkTheme(g_tray->themeMode);
     g_tray->trayEnabled = cfg.getBool("TrayEnabled", true);
+#ifdef VITRINE_QS_EMBEDDED
+    // Built into the single QuickSupport program: no notification-area icon; the branded toolbar is the UI.
+    g_tray->trayEnabled = false;
+#endif
     g_tray->allowSelfSigned = cfg.getBool("AllowSelfSignedTls", false);
     g_tray->tooltip = cfg.getStr("Tooltip");
     if (g_tray->tooltip.empty()) g_tray->tooltip = g_tray->brandName + " Support";

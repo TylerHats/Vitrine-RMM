@@ -207,6 +207,12 @@ export function hydrateTaskPayloadForDispatch(
     }
   }
 
+  if (typeof base.adminPasswordEncrypted === 'string' && base.adminPasswordEncrypted) {
+    const decryptedAdmin = decryptVaultSecret(base.adminPasswordEncrypted);
+    delete base.adminPasswordEncrypted;
+    if (decryptedAdmin) base.adminPassword = decryptedAdmin;
+  }
+
   if (base.encryptedEnv) {
     const decryptedEnv: Record<string, string> = {};
     if (typeof base.encryptedEnv === 'string') {

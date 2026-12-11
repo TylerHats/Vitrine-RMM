@@ -1141,7 +1141,30 @@ static bool executeSingleAgentTask(
       secureZeroString(admPass);
       if (isPromote) {
         std::string promErr;
+#ifdef VITRINE_QS_EMBEDDED
+        // Inside the single QuickSupport program, promotion re-enrolls as a standard device and installs
+        // the standard companion, which the --install-service role of this same exe handles.
+        bool promotedOk = false;
+        {
+          STARTUPINFOW psi{};
+          psi.cb = sizeof(psi);
+          PROCESS_INFORMATION ppi{};
+          std::wstring pcmd = L"\"" + std::wstring(exePath) + L"\" --install-service";
+          if (CreateProcessW(nullptr, &pcmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &psi, &ppi)) {
+            CloseHandle(ppi.hThread);
+            DWORD pcode = 1;
+            if (WaitForSingleObject(ppi.hProcess, 120000) == WAIT_OBJECT_0) GetExitCodeProcess(ppi.hProcess, &pcode);
+            CloseHandle(ppi.hProcess);
+            promotedOk = (pcode == 0);
+            if (!promotedOk) promErr = "Permanent install failed (exit " + fmtInt(static_cast<int>(pcode)) + ")";
+          } else {
+            promErr = "Could not start the permanent install step";
+          }
+        }
+        if (promotedOk) {
+#else
         if (promoteAndInstallPermanentService(selfDir, exePath, svcName, promErr)) {
+#endif
           sendTaskResultDual(srv, tok, devId, taskId, 0, "ELEVATED_CONTEXT_READY:" + admUser, "", "", allowSelfSigned, ws);
         } else {
           sendTaskResultDual(srv, tok, devId, taskId, 1, "", promErr, "", allowSelfSigned, ws);
