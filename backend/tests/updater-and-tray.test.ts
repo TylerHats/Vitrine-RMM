@@ -152,7 +152,7 @@ test('1. Stable vs Alpha commit parity shows Up-to-Date when main matches releas
   assert.equal(equalStatus.stableMatchesAlpha, true);
   assert.equal(equalStatus.updateAvailable, false);
   assert.equal(equalStatus.canSwitchAlphaToStable, true);
-  assert.equal(equalStatus.dockerImageRef, 'tylerhats/vitrine-rmm:alpha');
+  assert.equal(equalStatus.dockerImageRef, null);
 
   // Now simulate a new commit pushed to main ahead of the v3.2.0 release commit
   (svc as any).cachedCommits.push({

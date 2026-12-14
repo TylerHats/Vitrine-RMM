@@ -35,6 +35,7 @@ jobs:
             clang \
             lld \
             ffmpeg \
+            shellcheck \
             g++-mingw-w64-x86-64 \
             binutils-mingw-w64-x86-64 \
             g++-aarch64-linux-gnu
@@ -49,6 +50,10 @@ jobs:
       - name: Install backend dependencies
         working-directory: backend
         run: npm ci
+
+      - name: Audit backend dependencies (high+)
+        working-directory: backend
+        run: npm audit --audit-level=high
 
       - name: Typecheck backend
         working-directory: backend
@@ -85,6 +90,10 @@ jobs:
         working-directory: frontend
         run: npm ci
 
+      - name: Audit frontend dependencies (high+)
+        working-directory: frontend
+        run: npm audit --audit-level=high
+
       - name: Typecheck frontend
         working-directory: frontend
         run: npx tsc -b --noEmit
@@ -111,3 +120,12 @@ jobs:
           bash -n install.sh
           bash -n uninstall.sh
           bash -n backend/windows-agent/build.sh backend/posix-agent/build.sh
+
+      - name: Run ShellCheck on installers and build scripts
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends shellcheck
+          fi
+          shellcheck -S warning install.sh uninstall.sh
+          shellcheck -S error backend/windows-agent/build.sh backend/posix-agent/build.sh

@@ -374,9 +374,9 @@ export class SystemUpdaterService {
         (lastCompletedUpdate.from_commit || lastCompletedUpdate.backup_id)
     );
     const dbNewerThanSoftware = installedSchemaVersion > APP_SCHEMA_VERSION;
-    const dockerImageRef =
+    const dockerImageRef: string | null =
       channel === 'alpha'
-        ? 'tylerhats/vitrine-rmm:alpha'
+        ? null
         : latestStable.dockerTag || `tylerhats/vitrine-rmm:${latestStable.version}`;
 
     return {
@@ -385,7 +385,9 @@ export class SystemUpdaterService {
       upstreamSource: this.upstreamSource,
       dockerPullInstructions:
         deploymentMode === 'docker'
-          ? 'docker compose pull && docker compose up -d'
+          ? channel === 'alpha'
+            ? 'docker compose build && docker compose up -d'
+            : 'docker compose pull && docker compose up -d'
           : null,
       dockerImageRef,
       stableMatchesAlpha,
@@ -969,15 +971,23 @@ export class SystemUpdaterService {
           preUpdateBackupId = bak.id;
         }
         runDatabaseMigrations();
+        const dockerCmd =
+          status.channel === 'alpha' && !status.dockerImageRef
+            ? 'docker compose build && docker compose up -d'
+            : 'docker compose pull && docker compose up -d';
         return {
           success: false,
           dockerManaged: true,
           rolledBack: false,
           preUpdateBackupId,
           instructions:
-            'This Vitrine RMM instance is running inside a container. A pre-upgrade backup snapshot has been saved to your persistent backups directory. To complete the upgrade, run `docker compose pull && docker compose up -d` on your host.',
+            status.channel === 'alpha' && !status.dockerImageRef
+              ? `This Vitrine RMM instance is running inside a container and no pre-built :alpha image is published. A pre-upgrade backup snapshot has been saved to your persistent backups directory. Build from source on the host (\`${dockerCmd}\`) or switch to Stable to pull a release image.`
+              : `This Vitrine RMM instance is running inside a container. A pre-upgrade backup snapshot has been saved to your persistent backups directory. To complete the upgrade, run \`${dockerCmd}\` on your host.`,
           error:
-            'Containerized deployment detected: pull the updated container image on the host (`docker compose pull && docker compose up -d`). Pre-upgrade backup created.',
+            status.channel === 'alpha' && !status.dockerImageRef
+              ? `Containerized deployment detected: no :alpha image tag is published; run \`${dockerCmd}\` from source or switch to Stable. Pre-upgrade backup created.`
+              : `Containerized deployment detected: pull the updated container image on the host (\`${dockerCmd}\`). Pre-upgrade backup created.`,
           status: this.getStatus()
         };
       }

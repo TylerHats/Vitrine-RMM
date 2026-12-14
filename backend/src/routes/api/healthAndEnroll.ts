@@ -512,6 +512,26 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
           db.prepare(
             "UPDATE devices SET lifecycle_state = 'archived', status = 'offline' WHERE id = ? AND device_scope = 'quicksupport'"
           ).run(promotedQs.promoted_device_id);
+          // Mark any pending/dispatched permanent-promotion task on the retired QuickSupport device
+          // completed immediately; once archived, the temporary agent may exit before its task
+          // result POST lands (or arrive after archival).
+          const promoteDoneMsg = 'PROMOTED_PERMANENT_SERVICE: re-enrolled as a standard managed device';
+          db.prepare(`
+            UPDATE agent_tasks
+            SET status = 'completed',
+                exit_code = 0,
+                stdout = CASE WHEN stdout IS NULL OR stdout = '' THEN ? ELSE stdout END,
+                result_json = COALESCE(result_json, ?),
+                completed_at = CURRENT_TIMESTAMP
+            WHERE device_id = ?
+              AND task_type = 'elevate_session'
+              AND status IN ('pending', 'dispatched')
+              AND payload_json LIKE '%"promote_permanent_service"%'
+          `).run(
+            promoteDoneMsg,
+            JSON.stringify({ stdout: promoteDoneMsg, stderr: '', exitCode: 0, durationMs: 0 }),
+            promotedQs.promoted_device_id
+          );
         }
         if (promotedQs?.id) {
           db.prepare(`

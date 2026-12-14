@@ -55,6 +55,10 @@ export function signOtaArtifact(sha256: string, targetVersion: string, authentic
   return crypto.sign(null, msg, loadOrCreate().privateKey).toString('base64');
 }
 
-export function resetUpdateSigningKeyCacheForTests(): void {
+export function invalidateUpdateSigningKeyCache(): void {
   cached = null;
+}
+
+export function resetUpdateSigningKeyCacheForTests(): void {
+  invalidateUpdateSigningKeyCache();
 }

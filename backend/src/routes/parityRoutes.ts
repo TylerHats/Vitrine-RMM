@@ -231,12 +231,20 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       return reply.status(404).send({ error: 'Agent task not found' });
     }
 
+    const isCompletedElevate = task.task_type === 'elevate_session' && task.status === 'completed';
     const auth = authenticateAgentRequest(request, {
       deviceIdHint: task.device_id,
       requireDeviceIdMatch: true,
-      allowTombstone: false
+      allowTombstone: false,
+      allowArchived: isCompletedElevate
     });
     if (!auth.valid || !auth.device || auth.device.id !== task.device_id) {
+      return reply.status(403).send({ error: 'Invalid or unauthorized x-vitrine-agent-token for task' });
+    }
+    if (auth.device.lifecycle_state === 'archived') {
+      if (isCompletedElevate && auth.device.device_scope === 'quicksupport') {
+        return { success: true, alreadyCompleted: true };
+      }
       return reply.status(403).send({ error: 'Invalid or unauthorized x-vitrine-agent-token for task' });
     }
 

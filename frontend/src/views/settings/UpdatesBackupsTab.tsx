@@ -492,8 +492,17 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
             {updaterStatus.deploymentMode === 'docker' && (
               <div style={{ padding: '0.75rem 1rem', borderRadius: '8px', background: 'rgba(56, 189, 248, 0.1)', border: '1px solid rgba(56, 189, 248, 0.35)', fontSize: '0.78rem', color: 'var(--text-main)' }}>
-                <strong>🐳 Docker Container Mode:</strong> Persistent data in <code>/app/data</code> automatically upgrades its SQLite schema on container boot. Pull{' '}
-                <code>{updaterStatus.dockerImageRef || 'tylerhats/vitrine-rmm:latest'}</code> on the host to upgrade container binaries.
+                <strong>🐳 Docker Container Mode:</strong> Persistent data in <code>/app/data</code> automatically upgrades its SQLite schema on container boot.{' '}
+                {updaterStatus.dockerImageRef ? (
+                  <>
+                    Pull <code>{updaterStatus.dockerImageRef}</code> on the host to upgrade container binaries.
+                  </>
+                ) : (
+                  <>
+                    The Alpha channel tracks <code>main</code> commits and has no pre-built <code>:alpha</code> Docker image tag — run{' '}
+                    <code>{updaterStatus.dockerPullInstructions || 'docker compose build && docker compose up -d'}</code> from source on the host, or switch to Stable to pull a release image.
+                  </>
+                )}
               </div>
             )}
 

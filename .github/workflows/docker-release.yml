@@ -86,7 +86,7 @@ jobs:
           format: 'table'
           exit-code: '1'
           ignore-unfixed: true
-          vuln-type: 'os,library'
+          pkg-types: 'os,library'
           severity: 'CRITICAL,HIGH'
 
       - name: Log in to GitHub Container Registry
@@ -96,21 +96,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate Docker metadata & tags
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: |
-            ${{ env.DOCKER_IMAGE }}
-            ghcr.io/tylerhats/vitrine-rmm
-          labels: |
-            org.opencontainers.image.source=https://github.com/TylerHats/Vitrine-RMM
-          tags: |
-            type=semver,pattern={{version}},value=${{ steps.vars.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.vars.outputs.tag }}
-            type=semver,pattern={{major}},value=${{ steps.vars.outputs.tag }}
-            type=raw,value=latest,enable=${{ !contains(steps.vars.outputs.tag, '-') }}
-
       - name: Check Docker Hub credentials availability
         id: creds
         env:
@@ -119,9 +104,16 @@ jobs:
         run: |
           if [ -n "$DH_USER" ] && [ -n "$DH_PASS" ]; then
             echo "available=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "images<<EOF"
+              echo "ghcr.io/tylerhats/vitrine-rmm"
+              echo "${{ env.DOCKER_IMAGE }}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets not set in GitHub Actions; skipping CI registry push (build and Trivy scan completed)."
+            echo "images=ghcr.io/tylerhats/vitrine-rmm" >> "$GITHUB_OUTPUT"
+            echo "::notice::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets not set in GitHub Actions; pushing to GHCR only."
           fi
 
       - name: Log in to Docker Hub
@@ -131,8 +123,20 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push multi-arch OCI image to Docker Hub and GHCR (linux/amd64, linux/arm64)
-        if: steps.creds.outputs.available == 'true'
+      - name: Generate Docker metadata & tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.creds.outputs.images }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/TylerHats/Vitrine-RMM
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.vars.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.vars.outputs.tag }},enable=${{ !contains(steps.vars.outputs.tag, '-') }}
+            type=semver,pattern={{major}},value=${{ steps.vars.outputs.tag }},enable=${{ !contains(steps.vars.outputs.tag, '-') }}
+            type=raw,value=latest,enable=${{ !contains(steps.vars.outputs.tag, '-') }}
+
+      - name: Build and push multi-arch OCI image (linux/amd64, linux/arm64)
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -149,7 +153,6 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Attest build provenance (GHCR)
-        if: steps.creds.outputs.available == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/tylerhats/vitrine-rmm

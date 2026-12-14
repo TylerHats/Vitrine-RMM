@@ -112,20 +112,49 @@ static bool qsDockBar(HWND hWnd, const std::string& pos) {
 }
 
 // Runs elevated (the companion relaunches this exe through the UAC or credential prompt with
-// --install-service). Turns the QuickSupport session into a standard managed device by running the
-// standard installer with a one-time token the server issues for this session.
+// Called inside an elevated copy of VitrineAgent-QuickSupport (--install-service). Turns the
+// QuickSupport session into a standard managed device by running the standard installer with a
+// one-time token the server issues for this session.
+static bool isValidSafeQsDirArg(const std::wstring& dir) {
+  if (dir.empty() || dir.size() >= MAX_PATH) return false;
+  for (wchar_t ch : dir) {
+    if (ch == L'"' || ch < 0x20 || ch == L'|' || ch == L'<' || ch == L'>' || ch == L'*' || ch == L'?') {
+      return false;
+    }
+  }
+  if (dir.rfind(L"\\\\", 0) == 0) return false;
+  if (dir.find(L"..") != std::wstring::npos) return false;
+  if (dir.size() < 3 || dir[1] != L':' || (dir[2] != L'\\' && dir[2] != L'/')) return false;
+  return isSafeDirectoryNoReparse(dir);
+}
+
+static bool isRegularNonReparseFile(const std::wstring& filePath) {
+  DWORD attr = GetFileAttributesW(filePath.c_str());
+  if (attr == INVALID_FILE_ATTRIBUTES) return false;
+  return (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+}
+
 static int qsPromoteToPermanent(const JsonVal& embeddedCfg, const std::wstring& qsDirArg) {
   if (!isWinProcessElevated()) return ERROR_ELEVATION_REQUIRED;
   // selfDir holds the downloaded installer (our own folder, which only admins can write when the
   // tech's credentials started us from the staged copy); sessionDir holds the session identity.
   std::wstring selfDir = getSelfDir();
   std::wstring sessionDir = selfDir;
-  if (!qsDirArg.empty() && fileExists(joinPath(qsDirArg, L"agent-identity.json"))) sessionDir = qsDirArg;
+  if (!qsDirArg.empty()) {
+    if (!isValidSafeQsDirArg(qsDirArg)) return 2;
+    std::wstring candidateId = joinPath(qsDirArg, L"agent-identity.json");
+    if (!isRegularNonReparseFile(candidateId)) return 2;
+    sessionDir = qsDirArg;
+  }
+  std::wstring idFile = joinPath(sessionDir, L"agent-identity.json");
+  if (!isRegularNonReparseFile(idFile)) return 2;
   // A PC that is already permanent still gets a fresh enrollment through the standard installer
   // (reuses the existing device when the promote token is redeemed).
   JsonVal ident;
-  if (!parseJson(readTextFile(joinPath(sessionDir, L"agent-identity.json")), ident)) return 2;
-  std::string srv = ident.getStr("vitrineServerUrl", embeddedCfg.getStr("vitrineServerUrl"));
+  if (!parseJson(readTextFile(idFile), ident)) return 2;
+  // Pin server URL strictly from the signed executable's embedded configuration, never from
+  // user-writable session state on disk.
+  std::string srv = embeddedCfg.getStr("vitrineServerUrl");
   while (!srv.empty() && srv.back() == '/') srv.pop_back();
   std::string oldDev = ident.getStr("deviceId");
   std::string oldTok = ident.getStr("agentToken");
@@ -353,9 +382,51 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
   if (selfLen == 0 || selfLen >= MAX_PATH) return fail("Could not locate the QuickSupport program.");
   std::wstring selfExe(selfBuf, selfLen);
   std::wstring sessionExe = joinPath(st->stagingDir, wSvc + L"-QuickSupport.exe");
+  if (!isSafeDirectoryNoReparse(st->stagingDir)) {
+    return fail("QuickSupport session directory is unsafe.");
+  }
+  // Sweep stale renamed binaries left over from previous relaunches when unlocked.
+  {
+    std::wstring oldGlob = sessionExe + L".old.*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW(oldGlob.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+      do {
+        if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
+          DeleteFileW(joinPath(st->stagingDir, fd.cFileName).c_str());
+        }
+      } while (FindNextFileW(hFind, &fd));
+      FindClose(hFind);
+    }
+  }
   if (_wcsicmp(normalizeWinDosPathForCompare(selfExe).c_str(), normalizeWinDosPathForCompare(sessionExe).c_str()) != 0) {
-    if (!CopyFileW(selfExe.c_str(), sessionExe.c_str(), FALSE)) {
-      return fail("Could not prepare the support session folder (err=" + fmtInt(static_cast<int>(GetLastError())) + ").");
+    bool copied = false;
+    DWORD lastCopyErr = 0;
+    for (int attempt = 0; attempt < 10 && !isQsCancelled(st); attempt++) {
+      if (CopyFileW(selfExe.c_str(), sessionExe.c_str(), FALSE)) {
+        copied = true;
+        break;
+      }
+      lastCopyErr = GetLastError();
+      if (lastCopyErr == ERROR_SHARING_VIOLATION || lastCopyErr == ERROR_ACCESS_DENIED) {
+        std::wstring oldExe = sessionExe + L".old." + utf8ToWide(fmtUint64(GetTickCount64())) +
+                               L"." + utf8ToWide(fmtInt(attempt));
+        if (MoveFileExW(sessionExe.c_str(), oldExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+          MoveFileExW(oldExe.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+          if (CopyFileW(selfExe.c_str(), sessionExe.c_str(), FALSE)) {
+            copied = true;
+            break;
+          }
+          lastCopyErr = GetLastError();
+        }
+        Sleep(250);
+      } else {
+        break;
+      }
+    }
+    if (isQsCancelled(st)) return 0;
+    if (!copied) {
+      return fail("Could not prepare the support session folder (err=" + fmtInt(static_cast<int>(lastCopyErr)) + ").");
     }
   }
   DeleteFileW(qsPromotedFlagPath(st->stagingDir).c_str());
@@ -689,6 +760,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nCmdShow
       if (wantPromote) params += L"--install-service ";
       if (wantCompanion && !wantPromote) params += L"--user-mode ";
       if (!qsDirArg.empty()) {
+        if (!isValidSafeQsDirArg(qsDirArg) || !isRegularNonReparseFile(joinPath(qsDirArg, L"agent-identity.json"))) {
+          if (argv) LocalFree(argv);
+          return 2;
+        }
         params += L"--qs-dir \"";
         params += qsDirArg;
         params += L"\" ";

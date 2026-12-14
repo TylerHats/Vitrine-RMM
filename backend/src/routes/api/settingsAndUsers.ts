@@ -1617,8 +1617,11 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       return reply;
     }
     const { id } = request.params as { id: string };
-    const existing = db.prepare('SELECT id FROM users WHERE id = ?').get(id) as any;
+    const existing = db.prepare('SELECT id, password_hash, totp_enabled, oidc_sub FROM users WHERE id = ?').get(id) as any;
     if (!existing) return reply.status(404).send({ error: 'User not found' });
+    if (!existing.password_hash || (existing.oidc_sub && Number(existing.totp_enabled) !== 1)) {
+      return reply.status(400).send({ error: 'This account signs in via SSO only and cannot receive a local password invite.' });
+    }
     const invite = await sendUserInvite(request, id);
     if (!invite.sent) return reply.status(502).send({ success: false, error: invite.error || 'The invite email could not be sent.' });
     return { success: true, invite };

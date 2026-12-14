@@ -10,7 +10,7 @@ Both `tylerhats/vitrine-rmm:3.3.0` (`:3.3`) and `tylerhats/vitrine-rmm:latest` a
 *   **`linux/amd64`** — Intel / AMD `x86_64` bare-metal servers, Proxmox VMs, and cloud instances.
 *   **`linux/arm64`** — ARM64 servers, AWS Graviton, Oracle Ampere, Apple Silicon Docker hosts, and Raspberry Pi 5 appliances.
 
-Both architecture images are built on **`node:22-trixie-slim`**, run under **`tini` (`/usr/bin/tini`)** as PID 1, bundle a slim multi-arch static **`ffmpeg`** binary (`mwader/static-ffmpeg:9.1`) alongside **`openssl`** and **`ca-certificates`**, pre-compile all **5 native 64-bit Windows PE executable templates** (`vitrine-installer-template.exe`, `vitrine-companion-setup-template.exe`, `vitrine-quicksupport-template.exe`, `vitrine-companion-template.exe`, and `vitrine-tray-template.exe`) via **Clang + LLD + MinGW-w64 UCRT**, and pre-compile all **4 unified C++17 Linux native agents** (`vitrine-agent-linux-x86_64`, `vitrine-agent-linux-headless-x86_64`, `vitrine-agent-linux-arm64`, and `vitrine-agent-linux-headless-arm64`). *(Universal macOS binaries built by GitHub Actions are cached automatically into `/app/data/macos-cache` for Linux-native `.pkg` packaging.)*
+Both architecture images are built on **`node:22-trixie-slim`**, run under **`tini` (`/usr/bin/tini`)** as PID 1, bundle a slim multi-arch static **`ffmpeg`** binary (`mwader/static-ffmpeg:9.1`) alongside **`openssl`** and **`ca-certificates`**, pre-compile all **5 native 64-bit Windows PE executable templates** (`vitrine-installer-template.exe`, `vitrine-companion-setup-template.exe`, the single self-contained `vitrine-quicksupport-template.exe` bundling QuickSupport UI + companion + tray, `vitrine-companion-template.exe`, and `vitrine-tray-template.exe`) via **Clang + LLD + MinGW-w64 UCRT**, and pre-compile all **4 unified C++17 Linux native agents** (`vitrine-agent-linux-x86_64`, `vitrine-agent-linux-headless-x86_64`, `vitrine-agent-linux-arm64`, and `vitrine-agent-linux-headless-arm64`). *(Universal macOS binaries built by GitHub Actions are cached automatically into `/app/data/macos-cache` for Linux-native `.pkg` packaging.)*
 
 Docker automatically pulls the native image matching your host CPU architecture.
 
@@ -109,15 +109,17 @@ MESHCENTRAL_HOSTNAME=mesh.example.com docker compose --profile full-stack up -d
 
 ### First-Run Bootstrap & MeshCentral-Free OOBE
 Open `http://localhost:8080` (or your HTTPS reverse proxy URL) in your browser:
-1. **Initial MSP Super Admin & Mandatory TOTP Verification**: Create your Super Admin account, scan the generated QR code (or save the Base32 secret and 8 single-use `hmac:`-sealed recovery codes), and verify a 6-digit TOTP code before unlocking the Setup Wizard.
-2. **Self-Contained Setup Wizard**: Configure white-label branding & QuickSupport (`/remote`), run the built-in **Reverse Proxy Self-Test Suite** (testing WSS upgrades, 5 MB/25 MB uploads, streaming downloads & read timeouts), configure optional EV Code Signing (`POST /sign` with `None` / `Bearer` / `X-API-Key` / custom headers), SMTP, OIDC SSO, and toggle **Feature Modules** (`Settings -> Feature Modules`).
+1. **One-Time Setup Code (`vitrine-setup-code` / `VITRINE_SETUP_CODE`)**: Creating the initial Super Admin requires the server's one-time setup code printed in `docker logs vitrine-rmm` on boot until setup finishes (or pinned for unattended deployments via `VITRINE_SETUP_CODE`). Inspect or rotate it at any time with `docker exec vitrine-rmm vitrine-setup-code show` or `docker exec vitrine-rmm vitrine-setup-code regenerate`.
+2. **Initial MSP Super Admin & Mandatory TOTP Verification**: Create your Super Admin account, scan the generated QR code (or save the Base32 secret and 8 single-use `hmac:`-sealed recovery codes), and verify a 6-digit TOTP code before unlocking the Setup Wizard.
+3. **Self-Contained Setup Wizard**: Configure white-label branding & QuickSupport (`/remote`), run the built-in **Reverse Proxy Self-Test Suite** (testing WSS upgrades, 5 MB/25 MB uploads, streaming downloads & read timeouts), configure optional EV Code Signing (`POST /sign` with `None` / `Bearer` / `X-API-Key` / custom headers), SMTP, OIDC SSO, and toggle **Feature Modules** (`Settings -> Feature Modules`).
 
 ---
 
 ## 🏷️ Image Tags, Channels & Agent Rollout Engine
 
-*   `tylerhats/vitrine-rmm:3.3.0` (`:3.3`) — Pinned multi-arch production release (`v3.3.0`, `linux/amd64` + `linux/arm64`, Schema `v22`) used by default in `docker-compose.yml`.
+*   `tylerhats/vitrine-rmm:3.3.0` (`:3.3`, `:3`; also mirrored to `ghcr.io/tylerhats/vitrine-rmm`) — Pinned multi-arch production release (`v3.3.0`, `linux/amd64` + `linux/arm64`, Schema `v22`) used by default in `docker-compose.yml`.
 *   `tylerhats/vitrine-rmm:latest` — Rolling latest stable multi-arch production release (`linux/amd64` + `linux/arm64`).
+*   *Note on the Alpha Channel*: CI publishes images only on GitHub Releases (never an `:alpha` rolling tag). On Docker deployments, stay on Stable to pull published release tags, or build locally from a `main` checkout (`docker compose build && docker compose up -d`).
 
 Inside **Settings -> Updates & System Backups**, Vitrine detects `VITRINE_DOCKER=true`, tracks both the **Stable Channel** (named GitHub Releases paired with versioned Docker Hub tags and exact git commit parity) and **Alpha Channel** (`main` commits), creates automatic pre-upgrade encrypted backups (`.vrmm-backup.gz`), supports **Pre-DB Boot Watchdog Rollback** + **Hierarchical Endpoint Agent Rollout Policies** (`Device > Site > Client > Global` with version pinning, Wire Protocol `v1`/`v2` compatibility, and `.ota.prev` rollback), and surfaces exact upgrade commands:
 
@@ -144,6 +146,9 @@ docker compose up -d
 | `VITRINE_ALLOWED_ORIGINS` | *(unset)* | Comma-separated extra CORS/WebSocket `Origin` allowlist entries beyond same-host and configured `custom_domain`. |
 | `VITRINE_MASTER_KEY_FILE` | *(unset)* | Path to a file (e.g., Docker Secret `/run/secrets/vitrine_master_key`) containing the master vault key (min 16 chars; 64-hex-char 32-byte recommended). Takes precedence over `VITRINE_MASTER_KEY` and `.vault-key.json`. |
 | `VITRINE_MASTER_KEY` / `LAPS_MASTER_SECRET` | *(auto `.vault-key.json`)* | Optional explicit master key (min 16 chars; 64-hex-char 32-byte recommended) overriding `.vault-key.json`. |
+| `VITRINE_SETUP_CODE` | *(auto `DATA_DIR/setup-code`)* | Optional operator-pinned first-run setup code for unattended admin bootstrap (automatically ignored once the first Super Admin exists). |
+| `VITRINE_OSV_ENABLED` | `true` | Set `false` to disable **OSV.dev** Linux package CVE checks server-wide (overrides the Settings UI switch). |
+| `VITRINE_OUTBOUND_ALLOW_FAKE_IP_RANGE` | `false` | Set `true` only if your egress proxy returns `198.18.0.0/15` synthetic DNS IPs for operator-fixed endpoints such as `api.osv.dev` (user-supplied URLs remain blocked). |
 | *(signed package URLs)* | *n/a* | Ephemeral signed package URLs are HMAC-signed with a subkey derived (HKDF) from the vault master key above; there is no separate HMAC secret variable, so rotating the master key invalidates outstanding signed URLs. |
 | `VITRINE_ALLOW_PRIVATE_OIDC` *(alias `ALLOW_LOCAL_OIDC`)* | `false` | Set `true` to allow OIDC discovery/token/JWKS endpoints on RFC1918/ULA private LAN addresses (HTTPS still required in production). |
 | `VITRINE_ALLOW_LOOPBACK_INTEGRATIONS` | `false` | Allow loopback (`127.0.0.1` / `localhost`) URLs for co-located integration targets during local testing. |

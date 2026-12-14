@@ -916,6 +916,13 @@ if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]]; then
     else
         GIT_SELF_PULL_DIRECTIVE='Environment="VITRINE_DISABLE_GIT_SELF_PULL=true"'
     fi
+
+    if [ "${EFF_DISABLE_SELF_PULL:-}" = "false" ] || { [ -z "${EFF_DISABLE_SELF_PULL:-}" ] && { [ "$EFF_ENABLE_SELF_PULL" = "true" ] || [ "$EFF_ALLOW_IN_PLACE" = "true" ]; }; }; then
+        RW_PATHS="${RW_PATHS} $(quote_systemd_arg "$PROJ_ROOT")"
+        if [ "$WORK_DIR" != "$PROJ_ROOT" ] && [ "$WORK_DIR" != "$PROJ_ROOT/backend" ]; then
+            RW_PATHS="${RW_PATHS} $(quote_systemd_arg "$WORK_DIR")"
+        fi
+    fi
     if [ "$EFF_ALLOW_IN_PLACE" = "true" ]; then
         GIT_SELF_PULL_DIRECTIVE="${GIT_SELF_PULL_DIRECTIVE}"$'\n''Environment="VITRINE_ALLOW_IN_PLACE_UPDATE=true"'
     fi

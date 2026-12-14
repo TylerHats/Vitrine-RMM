@@ -1313,7 +1313,7 @@ export interface UpdaterStatus {
   deploymentMode?: 'docker' | 'bare_metal';
   upstreamSource?: string;
   dockerPullInstructions?: string | null;
-  dockerImageRef?: string;
+  dockerImageRef?: string | null;
   stableMatchesAlpha?: boolean;
   canRollback?: boolean;
   lastCompletedUpdate?: {

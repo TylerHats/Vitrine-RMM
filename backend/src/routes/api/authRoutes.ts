@@ -78,10 +78,40 @@ import {
 import { constantTimeEquals } from './middleware.js';
 
 /** Only same-site relative paths are allowed as a return target. */
-function sanitizeReturnPath(raw?: string | null): string {
+export function sanitizeReturnPath(raw?: string | null): string {
   const v = String(raw || '/').trim();
-  if (!v.startsWith('/') || v.startsWith('//') || v.startsWith('/\\') || /[\r\n]/.test(v) || v.length > 500) return '/';
+  if (
+    !v ||
+    v.length > 500 ||
+    !v.startsWith('/') ||
+    v.startsWith('//') ||
+    v.startsWith('/\\') ||
+    /[\x00-\x1f\x7f\\]/.test(v) ||
+    /%(?:0[0-9a-f]|1[0-9a-f]|7f|5c)/i.test(v) ||
+    /^\/%2f/i.test(v)
+  ) {
+    return '/';
+  }
+  try {
+    const parsed = new URL(v, 'https://vitrine.invalid');
+    if (parsed.origin !== 'https://vitrine.invalid') return '/';
+    if (!parsed.pathname.startsWith('/') || parsed.pathname.startsWith('//')) return '/';
+  } catch {
+    return '/';
+  }
   return v;
+}
+
+export function isSsoOnlyLocalPasswordBlocked(
+  user: { password_hash?: string | null; totp_enabled?: number | boolean | null; oidc_sub?: string | null } | null | undefined
+): boolean {
+  if (!user) return false;
+  const hasOidc = Boolean(String(user.oidc_sub || '').trim());
+  const hasLocalPassword = Boolean(String(user.password_hash || '').trim());
+  const hasTotp = Number(user.totp_enabled) === 1;
+  // SSO-only JIT accounts have no local password and/or totp_enabled=0; allowing public password
+  // resets on them would create a local single-factor credential bypassing both the IdP and MFA.
+  return !hasLocalPassword || (hasOidc && !hasTotp);
 }
 
 export function registerAuthRoutes(server: FastifyInstance): void {
@@ -233,10 +263,16 @@ export function registerAuthRoutes(server: FastifyInstance): void {
     const emailRate = checkRateLimit(`pwreset-email:${email}`, 3, 60 * 60_000);
     if (!emailRate.allowed) return GENERIC_RESET_REPLY;
     const user = db
-      .prepare("SELECT id, username, email, oidc_sub FROM users WHERE email != '' AND LOWER(email) = ? LIMIT 1")
+      .prepare("SELECT id, username, email, oidc_sub, password_hash, totp_enabled FROM users WHERE email != '' AND LOWER(email) = ? LIMIT 1")
       .get(email) as any;
     const origin = getConfiguredPublicOrigin();
-    if (user && origin) {
+    if (user && isSsoOnlyLocalPasswordBlocked(user)) {
+      db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'Password Reset Blocked', ?)`).run(
+        `aud-pwblk-${crypto.randomUUID()}`,
+        user.username,
+        `Blocked public password reset request for SSO-only account (totp_enabled=${Number(user.totp_enabled || 0)}) from IP ${request.ip}.`
+      );
+    } else if (user && origin) {
       const { token } = createEmailToken(user.id, 'reset');
       const res = await sendPasswordResetEmail(user, origin, token);
       db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'Password Reset Requested', ?)`).run(
@@ -258,7 +294,14 @@ export function registerAuthRoutes(server: FastifyInstance): void {
   server.get('/api/auth/password-reset/check', async (request) => {
     const q = (request.query || {}) as { token?: string };
     const t = peekEmailToken(String(q.token || ''));
-    return t ? { valid: true, purpose: t.purpose, username: t.username } : { valid: false };
+    if (!t) return { valid: false };
+    const u = db
+      .prepare('SELECT password_hash, totp_enabled, oidc_sub FROM users WHERE id = ?')
+      .get(t.userId) as any;
+    if (!u || isSsoOnlyLocalPasswordBlocked(u)) {
+      return { valid: false };
+    }
+    return { valid: true, purpose: t.purpose, username: t.username };
   });
 
   server.post('/api/auth/password-reset/complete', async (request, reply) => {
@@ -267,6 +310,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       return reply.status(429).send({ success: false, error: `Too many attempts. Try again in ${rate.retryAfterSec}s.` });
     }
     const body = (request.body || {}) as { token?: string; password?: string };
+    const rawToken = String(body.token || '');
     const password = String(body.password || '');
     if (password.length < 10) {
       return reply.status(400).send({ success: false, error: 'The password must be at least 10 characters.' });
@@ -274,18 +318,63 @@ export function registerAuthRoutes(server: FastifyInstance): void {
     if (password.length > 256) {
       return reply.status(400).send({ success: false, error: 'The password is too long.' });
     }
-    const used = consumeEmailToken(String(body.token || ''));
-    if (!used) {
+    const peek = peekEmailToken(rawToken);
+    if (!peek) {
       return reply.status(400).send({ success: false, error: 'This link is invalid, was already used, or has expired. Ask for a new one.' });
     }
+    const targetUser = db
+      .prepare('SELECT id, username, password_hash, totp_enabled, oidc_sub FROM users WHERE id = ?')
+      .get(peek.userId) as any;
+    if (!targetUser || isSsoOnlyLocalPasswordBlocked(targetUser)) {
+      db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'Password Reset Blocked', ?)`).run(
+        `aud-pwblk-${crypto.randomUUID()}`,
+        targetUser?.username || peek.username || peek.userId,
+        `Blocked local password set for SSO-only account (totp_enabled=${Number(targetUser?.totp_enabled || 0)}) from IP ${request.ip}.`
+      );
+      return reply.status(403).send({
+        success: false,
+        error: 'This account signs in with single sign-on (SSO) only and cannot set a local password.'
+      });
+    }
+
     const hash = await hashPasswordScryptAsync(password);
-    db.prepare('UPDATE users SET password_hash = ?, password_changed_at = ? WHERE id = ?').run(hash, new Date().toISOString(), used.userId);
+    const txRes = db.transaction((): { ok: boolean; status?: number; error?: string; used?: { userId: string; purpose: string } } => {
+      const freshUser = db
+        .prepare('SELECT id, username, password_hash, totp_enabled, oidc_sub FROM users WHERE id = ?')
+        .get(peek.userId) as any;
+      if (!freshUser || isSsoOnlyLocalPasswordBlocked(freshUser)) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'This account signs in with single sign-on (SSO) only and cannot set a local password.'
+        };
+      }
+      const used = consumeEmailToken(rawToken);
+      if (!used) {
+        return {
+          ok: false,
+          status: 400,
+          error: 'This link is invalid, was already used, or has expired. Ask for a new one.'
+        };
+      }
+      db.prepare('UPDATE users SET password_hash = ?, password_changed_at = ? WHERE id = ?').run(
+        hash,
+        new Date().toISOString(),
+        used.userId
+      );
+      return { ok: true, used };
+    })();
+
+    if (!txRes.ok || !txRes.used) {
+      return reply.status(txRes.status || 400).send({ success: false, error: txRes.error });
+    }
+
+    const used = txRes.used;
     revokeUserSessions(used.userId);
     bumpAuthEpoch();
-    const u = db.prepare('SELECT username FROM users WHERE id = ?').get(used.userId) as any;
     db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, ?, ?)`).run(
       `aud-pwset-${crypto.randomUUID()}`,
-      u?.username || used.userId,
+      targetUser.username || used.userId,
       used.purpose === 'invite' ? 'Invite Accepted' : 'Password Reset Completed',
       `Password set with a one-time email link from IP ${request.ip}. Other sessions were signed out.`
     );

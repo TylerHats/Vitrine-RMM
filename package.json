@@ -13,7 +13,8 @@
     "dev:frontend": "npm run dev --prefix frontend",
     "test": "npm test --prefix backend",
     "lint": "npm run lint --prefix frontend",
-    "install:all": "npm ci --prefix backend && npm ci --prefix frontend"
+    "install:all": "npm ci --prefix backend && npm ci --prefix frontend",
+    "setup-code": "npm run setup-code --prefix backend"
   },
   "keywords": [
     "rmm",

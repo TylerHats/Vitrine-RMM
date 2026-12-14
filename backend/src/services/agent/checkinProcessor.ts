@@ -759,6 +759,15 @@ export function processAgentCheckin(
   };
 }
 
+export function redactSecretStringsSinglePass(text: string, rawSecrets: Iterable<string>): string {
+  const uniqueLongestFirst = Array.from(
+    new Set(Array.from(rawSecrets).filter((s): s is string => typeof s === 'string' && s.length > 0))
+  ).sort((a, b) => b.length - a.length);
+  if (uniqueLongestFirst.length === 0 || !text) return text;
+  const pattern = uniqueLongestFirst.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  return text.replace(new RegExp(pattern, 'g'), '[REDACTED]');
+}
+
 function redactBackupTargetSecrets(
   text: string,
   payload: Record<string, any>,
@@ -801,11 +810,7 @@ function redactBackupTargetSecrets(
       }
     }
   }
-  let out = text;
-  for (const s of secrets) {
-    out = out.split(s).join('[REDACTED]');
-  }
-  return out;
+  return redactSecretStringsSinglePass(text, secrets);
 }
 
 function parseResticSummaryOutput(stdout: string): {

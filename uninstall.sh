@@ -10,7 +10,7 @@ APP_VERSION="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' 
 if [ -z "$APP_VERSION" ]; then
     APP_VERSION="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$PROJ_ROOT/backend/package.json" 2>/dev/null | head -n 1 || true)"
 fi
-[ -n "$APP_VERSION" ] || APP_VERSION="3.2.0"
+[ -n "$APP_VERSION" ] || APP_VERSION="3.3.0"
 
 RESOLVED_DATA_DIR=""
 RESOLVED_BRANDING_DIR=""
@@ -914,13 +914,22 @@ if [ "$HAS_EXPORT_SOURCES" -eq 1 ]; then
     fi
 fi
 
-# 3. Remove ONLY vitrine-rmm.service (never touch neighboring MeshCentral services)
+# 3. Remove ONLY vitrine-rmm.service and vitrine-setup-code (never touch neighboring MeshCentral services)
 if [ -f /etc/systemd/system/vitrine-rmm.service ]; then
     echo "--> Removing vitrine-rmm.service systemd unit..."
     run_priv systemctl disable vitrine-rmm.service || true
     run_priv rm -f -- /etc/systemd/system/vitrine-rmm.service
     run_priv systemctl daemon-reload
     echo "--> vitrine-rmm systemd service removed."
+fi
+
+if [ -e /usr/local/bin/vitrine-setup-code ] || [ -L /usr/local/bin/vitrine-setup-code ]; then
+    echo "--> Removing /usr/local/bin/vitrine-setup-code helper..."
+    if [ -w /usr/local/bin ]; then
+        rm -f -- /usr/local/bin/vitrine-setup-code
+    else
+        run_priv rm -f -- /usr/local/bin/vitrine-setup-code
+    fi
 fi
 
 if [ -n "$LOCAL_MS2_SERVICE" ]; then

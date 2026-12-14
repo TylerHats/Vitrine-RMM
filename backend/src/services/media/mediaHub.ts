@@ -387,12 +387,14 @@ class MediaRelayHub {
         }
       });
 
-      proc.on('exit', (code, signal) => {
+      proc.on('exit', (_code, _signal) => {
         if (sess.ffmpegProc === proc) {
           sess.ffmpegProc = null;
-        }
-        if (sess.recordingEnabled && !sess.closing && ((code !== null && code !== 0) || signal)) {
-          sess.ffmpegFailed = true;
+          // Any unexpected exit (even code 0) while recording is active must latch ffmpegFailed
+          // so subsequent frames do not respawn ffmpeg and overwrite the partial recording.
+          if (sess.recordingEnabled && !sess.closing) {
+            sess.ffmpegFailed = true;
+          }
         }
       });
 

@@ -22,7 +22,8 @@ import {
   canUserAccessTenant,
   hasUserPermission,
   extractAuthContext,
-  getCachedSettingsRow
+  getCachedSettingsRow,
+  checkRateLimit
 } from '../../services/auth/index.js';
 import { getWarrantyApiConfigurationSummary } from '../../services/warranty/index.js';
 
@@ -841,6 +842,62 @@ const ALLOWED_MFA_ENROLLMENT_PATHS = new Set([
   '/api/health'
 ]);
 
+function parsePositiveRateLimitEnv(envKey: string, fallback: number): number {
+  const raw = Number(process.env[envKey]);
+  return Number.isFinite(raw) && raw >= 10 ? Math.floor(raw) : fallback;
+}
+
+/**
+ * Tiered baseline API rate limiter applied across all `/api/*` requests.
+ * Agent endpoints key by device token hash (falling back to IP before enrollment)
+ * and authenticated console/API traffic keys by user/API-key ID so NAT-sharing
+ * offices and fleets do not throttle one another.
+ */
+export function checkGlobalApiRateLimit(params: {
+  pathname: string;
+  ip: string;
+  authUserId?: string | null;
+  agentToken?: string | null;
+  limits?: {
+    publicPerMin?: number;
+    userPerMin?: number;
+    agentPerMin?: number;
+    healthPerMin?: number;
+  };
+}): { allowed: boolean; retryAfterSec: number; bucket: string } {
+  const ip = String(params.ip || 'unknown').trim() || 'unknown';
+  const pathname = String(params.pathname || '/');
+  const windowMs = 60_000;
+
+  if (pathname === '/api/health') {
+    const limit = params.limits?.healthPerMin ?? parsePositiveRateLimitEnv('VITRINE_RATE_LIMIT_HEALTH_PER_MIN', 300);
+    const bucket = `global-health:${ip}`;
+    return { ...checkRateLimit(bucket, limit, windowMs), bucket };
+  }
+
+  const isAgentPath =
+    pathname.startsWith('/api/agent/') || /^\/api\/software-packages\/[^/]+\/download$/.test(pathname);
+  if (isAgentPath) {
+    const limit = params.limits?.agentPerMin ?? parsePositiveRateLimitEnv('VITRINE_RATE_LIMIT_AGENT_PER_MIN', 600);
+    const tok = String(params.agentToken || '').trim();
+    const bucket = tok
+      ? `global-agent:${crypto.createHash('sha256').update(tok).digest('hex').slice(0, 16)}`
+      : `global-agent-ip:${ip}`;
+    return { ...checkRateLimit(bucket, limit, windowMs), bucket };
+  }
+
+  const uid = String(params.authUserId || '').trim();
+  if (uid) {
+    const limit = params.limits?.userPerMin ?? parsePositiveRateLimitEnv('VITRINE_RATE_LIMIT_USER_PER_MIN', 1200);
+    const bucket = `global-user:${uid}`;
+    return { ...checkRateLimit(bucket, limit, windowMs), bucket };
+  }
+
+  const limit = params.limits?.publicPerMin ?? parsePositiveRateLimitEnv('VITRINE_RATE_LIMIT_PUBLIC_PER_MIN', 300);
+  const bucket = `global-pub:${ip}`;
+  return { ...checkRateLimit(bucket, limit, windowMs), bucket };
+}
+
 export function registerGlobalAuthHook(server: FastifyInstance): void {
   // ============================================================================
   // Global Zero-Trust Authentication, Normalized URL, CSRF & RBAC Enforcement Hook
@@ -885,6 +942,22 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
     }
 
     request.auth = extractAuthContext(request);
+
+    const rawAgentHeader = request.headers['x-vitrine-agent-token'];
+    const agentToken = Array.isArray(rawAgentHeader) ? rawAgentHeader[0] : rawAgentHeader;
+    const globalRate = checkGlobalApiRateLimit({
+      pathname,
+      ip: request.ip || 'unknown',
+      authUserId: request.auth?.user?.id || null,
+      agentToken: agentToken || null
+    });
+    if (!globalRate.allowed) {
+      reply.header('Retry-After', String(globalRate.retryAfterSec));
+      return reply.status(429).send({
+        error: 'Too many requests. Please slow down and try again shortly.',
+        retryAfterSec: globalRate.retryAfterSec
+      });
+    }
 
     // Explicitly scoped public or agent-token endpoints (each enforces its own token/rate-limit check inside its handler)
     const isPublicEndpoint =

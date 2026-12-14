@@ -1,6 +1,6 @@
 # Multi-stage Docker build for Vitrine RMM v3.3.0 (linux/amd64 & linux/arm64)
 # Stage 1: Build Frontend and Backend (with native better-sqlite3 & C++17 agent toolchains)
-FROM node:22-trixie-slim AS builder
+FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS builder
 
 ARG TARGETARCH
 RUN ARCH_SEL="${TARGETARCH:-$(dpkg --print-architecture)}" && \
@@ -35,7 +35,7 @@ RUN cd /app/frontend && npm run build
 RUN cd /app/backend && npm run build && npm prune --omit=dev
 
 # Stage 2: Minimal Production Runtime
-FROM node:22-trixie-slim AS runner
+FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS runner
 
 LABEL org.opencontainers.image.title="Vitrine RMM" \
       org.opencontainers.image.description="Modern, glassmorphic self-hosted RMM with native WSS Remote Control, Ghost Sessions, and zero MeshCentral dependency." \
@@ -61,7 +61,7 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
               /usr/local/bin/yarnpkg
 
 # Slim static multi-arch ffmpeg binary (linux/amd64 & linux/arm64) for native WSS .webm session recording
-COPY --from=mwader/static-ffmpeg:9.1 /ffmpeg /usr/local/bin/ffmpeg
+COPY --from=mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9 /ffmpeg /usr/local/bin/ffmpeg
 
 ARG VITRINE_GIT_COMMIT=v3.3.0
 ENV NODE_ENV=production

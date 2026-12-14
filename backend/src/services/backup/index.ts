@@ -3,6 +3,9 @@ import path from 'path';
 import util from 'util';
 import zlib from 'zlib';
 import crypto from 'crypto';
+import { invalidateUpdateSigningKeyCache } from '../agent/updateSigning.js';
+
+const UPDATE_SIGNING_KEY_FILENAME = 'agent-update-signing.key';
 import { PassThrough, Readable, Transform, Writable } from 'stream';
 import { pipeline } from 'stream/promises';
 import {
@@ -1315,6 +1318,7 @@ export class BackupService {
         restoreWorkDir: string | null;
         extractedDbPath: string | null;
         vaultKeyJson: string | null;
+        updateSigningKeyPem: string | null;
         meshConfigJson: string | null;
         brandingDirPath: string | null;
         cleanup: () => Promise<void>;
@@ -1514,6 +1518,7 @@ export class BackupService {
           restoreWorkDir: null,
           extractedDbPath: null,
           vaultKeyJson: null,
+          updateSigningKeyPem: null,
           meshConfigJson: null,
           brandingDirPath: null,
           cleanup: async () => {}
@@ -1522,12 +1527,17 @@ export class BackupService {
 
       const extractedDbPath = path.join(restoreWorkDir!, 'vitrine.db');
       const vaultKeyFile = path.join(restoreWorkDir!, '.vault-key.json');
+      const updateSigningKeyFile = path.join(restoreWorkDir!, UPDATE_SIGNING_KEY_FILENAME);
       const meshConfigFile = path.join(restoreWorkDir!, 'mesh-config.json');
       const brandingDirExtracted = path.join(restoreWorkDir!, 'branding');
 
       const vaultKeyJson =
         fs.existsSync(vaultKeyFile) && !fs.lstatSync(vaultKeyFile).isSymbolicLink()
           ? await fs.promises.readFile(vaultKeyFile, 'utf8')
+          : null;
+      const updateSigningKeyPem =
+        fs.existsSync(updateSigningKeyFile) && !fs.lstatSync(updateSigningKeyFile).isSymbolicLink()
+          ? await fs.promises.readFile(updateSigningKeyFile, 'utf8')
           : null;
       const meshConfigJson =
         fs.existsSync(meshConfigFile) && !fs.lstatSync(meshConfigFile).isSymbolicLink()
@@ -1541,6 +1551,7 @@ export class BackupService {
         restoreWorkDir,
         extractedDbPath: fs.existsSync(extractedDbPath) ? extractedDbPath : null,
         vaultKeyJson,
+        updateSigningKeyPem,
         meshConfigJson,
         brandingDirPath: fs.existsSync(brandingDirExtracted) ? brandingDirExtracted : null,
         cleanup
@@ -1564,6 +1575,7 @@ export class BackupService {
         restoreWorkDir: string | null;
         extractedDbPath: string | null;
         vaultKeyJson: string | null;
+        updateSigningKeyPem: string | null;
         meshConfigJson: string | null;
         brandingDirPath: string | null;
         cleanup: () => void;
@@ -1624,6 +1636,7 @@ export class BackupService {
           restoreWorkDir: null,
           extractedDbPath: null,
           vaultKeyJson: null,
+          updateSigningKeyPem: null,
           meshConfigJson: null,
           brandingDirPath: null,
           cleanup: () => {}
@@ -1631,6 +1644,7 @@ export class BackupService {
       }
       const extractedDbPath = path.join(restoreWorkDir!, 'vitrine.db');
       const vaultKeyFile = path.join(restoreWorkDir!, '.vault-key.json');
+      const updateSigningKeyFile = path.join(restoreWorkDir!, UPDATE_SIGNING_KEY_FILENAME);
       const meshConfigFile = path.join(restoreWorkDir!, 'mesh-config.json');
       const brandingDirExtracted = path.join(restoreWorkDir!, 'branding');
 
@@ -1643,6 +1657,10 @@ export class BackupService {
         vaultKeyJson:
           fs.existsSync(vaultKeyFile) && !fs.lstatSync(vaultKeyFile).isSymbolicLink()
             ? fs.readFileSync(vaultKeyFile, 'utf8')
+            : null,
+        updateSigningKeyPem:
+          fs.existsSync(updateSigningKeyFile) && !fs.lstatSync(updateSigningKeyFile).isSymbolicLink()
+            ? fs.readFileSync(updateSigningKeyFile, 'utf8')
             : null,
         meshConfigJson:
           fs.existsSync(meshConfigFile) && !fs.lstatSync(meshConfigFile).isSymbolicLink()
@@ -1986,6 +2004,7 @@ export class BackupService {
       brandingFiles: prep.brandingFiles,
       meshConfigJson: prep.meshConfigJson,
       vaultKeyJson: prep.vaultKeyJson,
+      updateSigningKeyPem: prep.updateSigningKeyPem,
       tablesSnapshot: prep.tablesSnapshot,
       rawDbBase64: rawDbBuffer.toString('base64')
     };
@@ -2042,12 +2061,21 @@ export class BackupService {
       } catch {}
     }
 
+    let updateSigningKeyPem: string | null = null;
+    const updateSigningKeyPath = path.join(DATA_DIR_PATH, UPDATE_SIGNING_KEY_FILENAME);
+    if (meta.actuallyEncrypted && fs.existsSync(updateSigningKeyPath) && !fs.lstatSync(updateSigningKeyPath).isSymbolicLink()) {
+      try {
+        updateSigningKeyPem = fs.readFileSync(updateSigningKeyPath, 'utf8');
+      } catch {}
+    }
+
     return {
       ...meta,
       brandingLogoBase64,
       brandingFiles,
       meshConfigJson,
-      vaultKeyJson
+      vaultKeyJson,
+      updateSigningKeyPem
     };
   }
 
@@ -2100,12 +2128,21 @@ export class BackupService {
       } catch {}
     }
 
+    let updateSigningKeyPem: string | null = null;
+    const updateSigningKeyPath = path.join(DATA_DIR_PATH, UPDATE_SIGNING_KEY_FILENAME);
+    if (meta.actuallyEncrypted && fs.existsSync(updateSigningKeyPath) && !fs.lstatSync(updateSigningKeyPath).isSymbolicLink()) {
+      try {
+        updateSigningKeyPem = await fs.promises.readFile(updateSigningKeyPath, 'utf8');
+      } catch {}
+    }
+
     return {
       ...meta,
       brandingLogoBase64,
       brandingFiles,
       meshConfigJson,
-      vaultKeyJson
+      vaultKeyJson,
+      updateSigningKeyPem
     };
   }
 
@@ -2271,6 +2308,19 @@ export class BackupService {
         });
       }
 
+      const updateSigningKeyPath = path.join(DATA_DIR_PATH, UPDATE_SIGNING_KEY_FILENAME);
+      if (
+        prep.actuallyEncrypted &&
+        fs.existsSync(updateSigningKeyPath) &&
+        !fs.lstatSync(updateSigningKeyPath).isSymbolicLink()
+      ) {
+        tarEntries.push({
+          entryPath: UPDATE_SIGNING_KEY_FILENAME,
+          mode: 0o600,
+          filePath: updateSigningKeyPath
+        });
+      }
+
       if (prep.includesMeshConfig) {
         for (const p of this.getMeshConfigCandidates(prep.primaryServerLocalConfigPath)) {
           try {
@@ -2431,18 +2481,25 @@ export class BackupService {
       const diskBody = await fs.promises.readFile(b.file_path);
       let bodyToUpload: Buffer = diskBody;
 
-      // Never upload plaintext .vault-key.json to offsite S3 when archive is unencrypted / backup_encryption_enabled is disabled
+      // Never upload plaintext .vault-key.json or agent-update-signing.key to offsite S3 when archive is unencrypted
       if (!isEncryptedFile) {
         try {
           const inspected = await this.inspectOrExtractArchiveAsync({ buffer: diskBody }, { inspectOnly: true });
           if (inspected.kind === 'v2_json') {
-            if (inspected.parsed && inspected.parsed.vaultKeyJson) {
+            if (inspected.parsed && (inspected.parsed.vaultKeyJson || inspected.parsed.updateSigningKeyPem)) {
               inspected.parsed.vaultKeyJson = null;
               delete inspected.parsed.vaultKeyJson;
+              inspected.parsed.updateSigningKeyPem = null;
+              delete inspected.parsed.updateSigningKeyPem;
               bodyToUpload = (await gzipAsync(Buffer.from(JSON.stringify(inspected.parsed), 'utf8'))) as Buffer;
             }
-          } else if (inspected.entries.includes('.vault-key.json')) {
-            errors.push(`${b.filename}: Refused to upload unencrypted V3 archive containing .vault-key.json.`);
+          } else if (
+            inspected.entries.includes('.vault-key.json') ||
+            inspected.entries.includes(UPDATE_SIGNING_KEY_FILENAME)
+          ) {
+            errors.push(
+              `${b.filename}: Refused to upload unencrypted V3 archive containing sensitive key material.`
+            );
             continue;
           }
         } catch (stripErr: any) {
@@ -2800,11 +2857,45 @@ export class BackupService {
     }
   }
 
-  private performBinaryDatabaseSwapAndRestoreVault(tempReplacePath: string, vaultKeyJson?: string | null): void {
+  private restoreUpdateSigningKeyFromArchive(
+    updateSigningKeyPem?: string | null,
+    forceRestore = true,
+    throwOnError = false
+  ): boolean {
+    if (!updateSigningKeyPem || typeof updateSigningKeyPem !== 'string') return false;
+    try {
+      const keyObj = crypto.createPrivateKey({ key: updateSigningKeyPem, format: 'pem' });
+      if (keyObj.type !== 'private' || keyObj.asymmetricKeyType !== 'ed25519') {
+        throw new Error('Backup archive update signing key is not a valid Ed25519 private key.');
+      }
+      const uskPath = path.join(DATA_DIR_PATH, UPDATE_SIGNING_KEY_FILENAME);
+      if (fs.existsSync(uskPath)) {
+        if (fs.lstatSync(uskPath).isSymbolicLink()) {
+          throw new Error('Refusing to overwrite symlinked agent-update-signing.key during restore.');
+        }
+        if (!forceRestore) return false;
+      }
+      writeFileAtomicallySync(uskPath, updateSigningKeyPem, 0o600);
+      invalidateUpdateSigningKeyCache();
+      return true;
+    } catch (err) {
+      if (throwOnError) throw err;
+      return false;
+    }
+  }
+
+  private performBinaryDatabaseSwapAndRestoreVault(
+    tempReplacePath: string,
+    vaultKeyJson?: string | null,
+    updateSigningKeyPem?: string | null
+  ): void {
     const preRestoreDbBak = `${DB_FILE_PATH}.pre-restore.bak`;
     const vkPath = path.join(DATA_DIR_PATH, '.vault-key.json');
     const prevVkRaw =
       fs.existsSync(vkPath) && !fs.lstatSync(vkPath).isSymbolicLink() ? fs.readFileSync(vkPath, 'utf8') : null;
+    const uskPath = path.join(DATA_DIR_PATH, UPDATE_SIGNING_KEY_FILENAME);
+    const prevUskRaw =
+      fs.existsSync(uskPath) && !fs.lstatSync(uskPath).isSymbolicLink() ? fs.readFileSync(uskPath, 'utf8') : null;
 
     let movedPrevDb = false;
     try {
@@ -2826,6 +2917,12 @@ export class BackupService {
       }
       reloadVaultMasterKey();
 
+      if (updateSigningKeyPem) {
+        this.restoreUpdateSigningKeyFromArchive(updateSigningKeyPem, true, true);
+      } else {
+        invalidateUpdateSigningKeyCache();
+      }
+
       reopenDatabase();
       runDatabaseMigrations();
 
@@ -2839,6 +2936,19 @@ export class BackupService {
         try {
           writeFileAtomicallySync(vkPath, prevVkRaw, 0o600);
           reloadVaultMasterKey();
+        } catch {}
+      }
+      if (prevUskRaw !== null) {
+        try {
+          writeFileAtomicallySync(uskPath, prevUskRaw, 0o600);
+          invalidateUpdateSigningKeyCache();
+        } catch {}
+      } else if (updateSigningKeyPem) {
+        try {
+          if (fs.existsSync(uskPath) && !fs.lstatSync(uskPath).isSymbolicLink()) {
+            fs.unlinkSync(uskPath);
+          }
+          invalidateUpdateSigningKeyCache();
         } catch {}
       }
       try {
@@ -2889,10 +2999,12 @@ export class BackupService {
     tablesSnapshot?: Record<string, any[]>;
     extractedDbPath?: string | null;
     vaultKeyJson?: string | null;
+    updateSigningKeyPem?: string | null;
   }): void {
     const existingDevicesCount = (db.prepare('SELECT COUNT(*) as c FROM devices').get() as any)?.c || 0;
     const existingLapsCount = (db.prepare('SELECT COUNT(*) as c FROM laps_vault').get() as any)?.c || 0;
     const vkPath = path.join(DATA_DIR_PATH, '.vault-key.json');
+    const uskPath = path.join(DATA_DIR_PATH, UPDATE_SIGNING_KEY_FILENAME);
     const isEmptySystem = existingDevicesCount === 0 && existingLapsCount === 0;
 
     let tablesToImport = (
@@ -2927,6 +3039,9 @@ export class BackupService {
         }
         tablesToImport = cloned;
       }
+    }
+    if (parsed.updateSigningKeyPem && (!fs.existsSync(uskPath) || isEmptySystem)) {
+      this.restoreUpdateSigningKeyFromArchive(parsed.updateSigningKeyPem, true, false);
     }
 
     db.pragma('foreign_keys = OFF');
@@ -3300,7 +3415,11 @@ export class BackupService {
             void beforeDbCloseHook?.();
           } catch {}
           try {
-            this.performBinaryDatabaseSwapAndRestoreVault(staged.tempPath, parsed.vaultKeyJson);
+            this.performBinaryDatabaseSwapAndRestoreVault(
+              staged.tempPath,
+              parsed.vaultKeyJson,
+              parsed.updateSigningKeyPem
+            );
           } finally {
             try {
               void afterDbReopenHook?.();
@@ -3347,14 +3466,19 @@ export class BackupService {
       if (resolutionMode === 'compatibility_safe_import') {
         this.executeCompatibilitySafeImport({
           extractedDbPath: extracted.extractedDbPath,
-          vaultKeyJson: extracted.vaultKeyJson
+          vaultKeyJson: extracted.vaultKeyJson,
+          updateSigningKeyPem: extracted.updateSigningKeyPem
         });
       } else {
         try {
           void beforeDbCloseHook?.();
         } catch {}
         try {
-          this.performBinaryDatabaseSwapAndRestoreVault(extracted.extractedDbPath!, extracted.vaultKeyJson);
+          this.performBinaryDatabaseSwapAndRestoreVault(
+            extracted.extractedDbPath!,
+            extracted.vaultKeyJson,
+            extracted.updateSigningKeyPem
+          );
         } finally {
           try {
             void afterDbReopenHook?.();
@@ -3438,7 +3562,11 @@ export class BackupService {
             await beforeDbCloseHook?.();
           } catch {}
           try {
-            this.performBinaryDatabaseSwapAndRestoreVault(staged.tempPath, parsed.vaultKeyJson);
+            this.performBinaryDatabaseSwapAndRestoreVault(
+              staged.tempPath,
+              parsed.vaultKeyJson,
+              parsed.updateSigningKeyPem
+            );
           } finally {
             try {
               await afterDbReopenHook?.();
@@ -3487,14 +3615,19 @@ export class BackupService {
       if (resolutionMode === 'compatibility_safe_import') {
         this.executeCompatibilitySafeImport({
           extractedDbPath: extracted.extractedDbPath,
-          vaultKeyJson: extracted.vaultKeyJson
+          vaultKeyJson: extracted.vaultKeyJson,
+          updateSigningKeyPem: extracted.updateSigningKeyPem
         });
       } else {
         try {
           await beforeDbCloseHook?.();
         } catch {}
         try {
-          this.performBinaryDatabaseSwapAndRestoreVault(extracted.extractedDbPath!, extracted.vaultKeyJson);
+          this.performBinaryDatabaseSwapAndRestoreVault(
+            extracted.extractedDbPath!,
+            extracted.vaultKeyJson,
+            extracted.updateSigningKeyPem
+          );
         } finally {
           try {
             await afterDbReopenHook?.();

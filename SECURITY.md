@@ -6,9 +6,9 @@ Only the latest stable release series receives active security patches and depen
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `3.2.x` | Yes | Current stable release (Schema `v21`) |
-| `3.1.x` | Upgrade recommended | Please upgrade to `3.2.0+` |
-| `<= 3.0.x` | No | End of support |
+| `3.3.x` | Yes | Current stable release (Schema `v22`) |
+| `3.2.x` | Upgrade recommended | Please upgrade to `3.3.0+` |
+| `<= 3.1.x` | No | End of support |
 
 ---
 

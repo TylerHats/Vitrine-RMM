@@ -1,4 +1,5 @@
 #include "vitrine-common.hpp"
+#include "ed25519_verify.hpp"
 #include <commctrl.h>
 #include <bcrypt.h>
 
@@ -174,31 +175,7 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
     }
   }
 
-  std::string lapsEscrowPw;
-  if (!companionOnly && lapsAutoCreate) {
-    postUiProgress(st, 55, "Configuring managed local administrator account (" + lapsAccountName + ")...");
-    std::string lapsPw = generateCsprngPassword();
-    if (lapsPw.empty()) {
-      writeInstallLog(st->logPath, "WARNING: CSPRNG failure generating local admin password; skipping LAPS account update.");
-    } else {
-      std::wstring wPw = utf8ToWide(lapsPw);
-      // Keep the password only until it is escrowed to the server vault right after enrollment;
-      // without that, the account had a password nobody knew until the first verified rotation.
-      if (createOrUpdateLocalAdminAccount(utf8ToWide(lapsAccountName), wPw)) {
-        lapsEscrowPw.swap(lapsPw);
-      }
-      if (!lapsPw.empty()) {
-        SecureZeroMemory(&lapsPw[0], lapsPw.size());
-        lapsPw.clear();
-      }
-      if (!wPw.empty()) {
-        SecureZeroMemory(&wPw[0], wPw.size() * sizeof(wchar_t));
-        wPw.clear();
-      }
-    }
-  }
-
-  postUiProgress(st, 65, "Downloading signed Vitrine Companion & Desktop Tray executables...");
+  postUiProgress(st, 60, "Downloading signed Vitrine Companion & Desktop Tray executables...");
   std::wstring companionExe = joinPath(installDir, L"vitrine-companion.exe");
   std::wstring trayExe = joinPath(installDir, L"vitrine-tray.exe");
   std::string dlCompErr, dlTrayErr;
@@ -305,21 +282,51 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
     return failWith("Failed to write agent-identity.json with restricted permissions.");
   }
 
-  if (!lapsEscrowPw.empty()) {
-    std::string escBody = "{\"deviceId\":\"" + jsonEscape(devId) + "\",\"accountName\":\"" + jsonEscape(lapsAccountName) +
-        "\",\"password\":\"" + jsonEscape(lapsEscrowPw) + "\"}";
-    HttpResponse lr = httpRequest(
-        vitrineServerUrl + "/api/agent/laps-escrow",
-        "POST",
-        escBody,
-        {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", agTok}},
-        allowSelfSigned,
-        15000,
-        &st->httpCancel);
-    SecureZeroMemory(&escBody[0], escBody.size());
-    SecureZeroMemory(&lapsEscrowPw[0], lapsEscrowPw.size());
-    lapsEscrowPw.clear();
-    writeInstallLog(st->logPath, "LAPS initial credential escrow: HTTP " + fmtInt(lr.statusCode));
+  std::string updateSigKey = trimAscii(enrollJson.getStr("updateSigningKey"));
+  if (!updateSigKey.empty()) {
+    std::vector<uint8_t> pubDecoded;
+    if (vitrine::ed25519::base64DecodeBytes(updateSigKey, pubDecoded) && pubDecoded.size() == 32) {
+      writeAdminOnlyTextFileAtomic(joinPath(installDir, L"update-signing-key"), updateSigKey);
+    }
+  }
+
+  if (!companionOnly && lapsAutoCreate) {
+    postUiProgress(st, 88, "Configuring managed local administrator account (" + lapsAccountName + ")...");
+    std::string lapsPw = generateCsprngPassword();
+    if (lapsPw.empty()) {
+      writeInstallLog(st->logPath, "WARNING: CSPRNG failure generating local admin password; skipping LAPS account update.");
+    } else {
+      // Escrow first so reinstall/re-promote (HTTP 409 already escrowed or LAPS disabled by policy)
+      // never overwrites an existing LAPS local admin password with an unescrowed one.
+      std::string escBody = "{\"deviceId\":\"" + jsonEscape(devId) + "\",\"accountName\":\"" + jsonEscape(lapsAccountName) +
+          "\",\"password\":\"" + jsonEscape(lapsPw) + "\"}";
+      HttpResponse lr = httpRequest(
+          vitrineServerUrl + "/api/agent/laps-escrow",
+          "POST",
+          escBody,
+          {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", agTok}},
+          allowSelfSigned,
+          15000,
+          &st->httpCancel);
+      SecureZeroMemory(&escBody[0], escBody.size());
+      writeInstallLog(st->logPath, "LAPS initial credential escrow: HTTP " + fmtInt(lr.statusCode));
+      if (lr.statusCode >= 200 && lr.statusCode < 300) {
+        std::wstring wPw = utf8ToWide(lapsPw);
+        if (!createOrUpdateLocalAdminAccount(utf8ToWide(lapsAccountName), wPw)) {
+          writeInstallLog(st->logPath, "WARNING: LAPS escrow succeeded, but updating local admin account '" + lapsAccountName + "' failed.");
+        }
+        if (!wPw.empty()) {
+          SecureZeroMemory(&wPw[0], wPw.size() * sizeof(wchar_t));
+          wPw.clear();
+        }
+      } else if (lr.statusCode == 409) {
+        writeInstallLog(st->logPath, "LAPS local account '" + lapsAccountName + "' left unchanged (already escrowed or disabled by policy).");
+      } else {
+        writeInstallLog(st->logPath, "WARNING: LAPS escrow failed (HTTP " + fmtInt(lr.statusCode) + "); local account was not modified.");
+      }
+      SecureZeroMemory(&lapsPw[0], lapsPw.size());
+      lapsPw.clear();
+    }
   }
 
   std::wstring trayDir = joinPath(joinPath(progData, wSvc), L"tray");

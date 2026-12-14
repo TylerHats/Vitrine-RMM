@@ -140,6 +140,16 @@ function canUserViewApprovalRequest(user: any, reqRow: any): boolean {
   if (String(reqRow.requester_user_id) === String(user.id)) return true;
 
   const lowerRole = String(user.role || '').trim().toLowerCase();
+  if (lowerRole === 'auditor') {
+    const hasExplicitScope =
+      Boolean(user.tenant_id) ||
+      (Array.isArray(user.allowed_tenant_ids) && user.allowed_tenant_ids.length > 0);
+    if (hasExplicitScope) {
+      return Boolean(reqRow.tenant_id && canUserAccessTenant(user, reqRow.tenant_id));
+    }
+    return true;
+  }
+
   if (lowerRole === 'admin' || lowerRole === 'tenant_admin') {
     const isSuperAdminOnly =
       reqRow.approval_mode === 'multi_super_admin' ||
@@ -202,7 +212,7 @@ export function registerApprovalRoutes(server: FastifyInstance): void {
       return reply.status(403).send({ error: 'Forbidden: interactive session required.' });
     }
     const lowerRole = String(user.role || '').trim().toLowerCase();
-    if (!isTechnicianOrAbove(user.role) && lowerRole !== 'admin' && lowerRole !== 'tenant_admin') {
+    if (!isTechnicianOrAbove(user.role) && lowerRole !== 'admin' && lowerRole !== 'tenant_admin' && lowerRole !== 'auditor') {
       return reply.status(403).send({ error: 'Forbidden: technician or administrator privileges required.' });
     }
     return {
