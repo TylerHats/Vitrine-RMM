@@ -1,0 +1,784 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Cpu,
+  Download,
+  Hammer,
+  Package,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Upload,
+  X
+} from 'lucide-react';
+import type {
+  AgentFamily,
+  AgentSlotChannel,
+  AgentSlotsOverview,
+  AgentSlotStatusView,
+  AgentUpdatePreflight
+} from '../../types/index.js';
+import {
+  fetchAgentSlotsStatus,
+  pushAgentUpdates,
+  rollbackAgentSlot,
+  setAgentSlotChannel,
+  updateAgentSlot,
+  uploadAgentSlotBundle
+} from '../../services/api.js';
+import { AgentCompatibilityWarningModal } from './AgentCompatibilityWarningModal.js';
+import { getErrorMessage, isErrorMessage } from './helpers.js';
+import type { RequestConfirmFn, RequestMfaRetryFn } from './types.js';
+
+interface AgentSlotsSectionProps {
+  requestConfirm: RequestConfirmFn;
+  requestMfaRetry: RequestMfaRetryFn;
+  onSlotsChanged?: () => void;
+}
+
+const SOURCE_LABELS: Record<AgentSlotStatusView['source'], { text: string; color: string; bg: string; border: string }> = {
+  slot_github: {
+    text: 'GitHub Slot',
+    color: 'var(--primary)',
+    bg: 'rgba(56, 189, 248, 0.14)',
+    border: 'rgba(56, 189, 248, 0.35)'
+  },
+  slot_upload: {
+    text: 'Manual Bundle',
+    color: 'var(--secondary)',
+    bg: 'rgba(192, 132, 252, 0.15)',
+    border: 'rgba(192, 132, 252, 0.38)'
+  },
+  slot_local: {
+    text: 'Local Compile',
+    color: 'var(--accent-success)',
+    bg: 'rgba(16, 185, 129, 0.14)',
+    border: 'rgba(16, 185, 129, 0.35)'
+  },
+  bundled: {
+    text: 'Bundled w/ Server',
+    color: 'var(--text-muted)',
+    bg: 'rgba(148, 163, 184, 0.14)',
+    border: 'var(--glass-border)'
+  },
+  legacy_cache: {
+    text: 'Cached Release',
+    color: 'var(--accent-success)',
+    bg: 'rgba(16, 185, 129, 0.14)',
+    border: 'rgba(16, 185, 129, 0.35)'
+  },
+  missing: {
+    text: 'Not Downloaded',
+    color: 'var(--accent-danger)',
+    bg: 'rgba(239, 68, 68, 0.14)',
+    border: 'rgba(239, 68, 68, 0.35)'
+  }
+};
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const idx = result.indexOf(',');
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed reading selected archive file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
+  requestConfirm,
+  requestMfaRetry,
+  onSlotsChanged
+}) => {
+  const [overview, setOverview] = useState<AgentSlotsOverview | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [busyFamily, setBusyFamily] = useState<AgentFamily | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Compatibility Risk Warning Modal state
+  const [warningModal, setWarningModal] = useState<{
+    title: string;
+    actionSummary: string;
+    confirmLabel: string;
+    preflight: AgentUpdatePreflight;
+    onProceed: () => Promise<void>;
+  } | null>(null);
+
+  // Manual Bundle Upload Modal state
+  const [uploadModalFamily, setUploadModalFamily] = useState<AgentFamily | null>(null);
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadVersion, setUploadVersion] = useState('');
+  const [uploadCommit, setUploadCommit] = useState('');
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetchAgentSlotsStatus(false);
+        if (active) setOverview(res);
+      } catch (err: unknown) {
+        if (active) setNotice(`Failed loading agent update slots: ${getErrorMessage(err)}`);
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const reloadSlots = async (forceRefresh = false) => {
+    setRefreshing(true);
+    try {
+      const res = await fetchAgentSlotsStatus(forceRefresh);
+      setOverview(res);
+    } catch (err: unknown) {
+      setNotice(`Failed refreshing agent slots: ${getErrorMessage(err)}`);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleChannelChange = async (family: AgentFamily, nextChannel: AgentSlotChannel) => {
+    setBusyFamily(family);
+    setNotice(null);
+    try {
+      const res = await setAgentSlotChannel(family, nextChannel);
+      if (res.success && res.slotsOverview) {
+        setOverview(res.slotsOverview);
+        setNotice(`✓ Switched ${family} agent slot to ${nextChannel === 'alpha' ? 'Alpha' : 'Stable'} channel.`);
+      } else {
+        setNotice(`Failed switching ${family} channel: ${res.error || 'Unknown error'}`);
+      }
+    } catch (err: unknown) {
+      setNotice(`Failed switching ${family} channel: ${getErrorMessage(err)}`);
+    } finally {
+      setBusyFamily(null);
+    }
+  };
+
+  const runSlotActionWithRiskCheck = (
+    slot: AgentSlotStatusView,
+    title: string,
+    actionSummary: string,
+    confirmLabel: string,
+    onExecute: () => Promise<void>,
+    overridePreflight?: AgentUpdatePreflight
+  ) => {
+    const pf = overridePreflight || slot.preflight;
+    if (pf && pf.atRiskCount > 0) {
+      setWarningModal({
+        title,
+        actionSummary,
+        confirmLabel,
+        preflight: pf,
+        onProceed: async () => {
+          setWarningModal(null);
+          await onExecute();
+        }
+      });
+      return;
+    }
+
+    requestConfirm({
+      title,
+      description: actionSummary,
+      confirmLabel,
+      variant: 'warning',
+      onConfirm: () => {
+        void onExecute();
+      }
+    });
+  };
+
+  const executeSlotUpdate = async (
+    family: AgentFamily,
+    source: 'github' | 'local',
+    channel?: AgentSlotChannel
+  ) => {
+    setBusyFamily(family);
+    setNotice(null);
+    try {
+      const res = await updateAgentSlot(family, { source, channel });
+      if (res.mfaRequired) {
+        requestMfaRetry({
+          title: `Step-Up MFA: Update ${family.toUpperCase()} Agent Slot`,
+          secretType: 'agent_slot_update',
+          onVerified: () => void executeSlotUpdate(family, source, channel)
+        });
+        return;
+      }
+      if (!res.success) {
+        setNotice(`Failed updating ${family} agent slot: ${res.error || 'Unknown error'}`);
+        return;
+      }
+      if (res.slotsOverview) setOverview(res.slotsOverview);
+      const activeVer = res.slotsOverview?.slots?.[family]?.installedVersion;
+      setNotice(
+        `✓ Updated ${family} agent slot${activeVer ? ` to v${activeVer}` : ''} (${source === 'local' ? 'local build' : 'verified GitHub release'}). Existing endpoints can now receive OTA updates.`
+      );
+      onSlotsChanged?.();
+    } catch (err: unknown) {
+      setNotice(`Failed updating ${family} agent slot: ${getErrorMessage(err)}`);
+    } finally {
+      setBusyFamily(null);
+    }
+  };
+
+  const executeSlotPush = async (family: AgentFamily) => {
+    setBusyFamily(family);
+    setNotice(null);
+    try {
+      const res = await pushAgentUpdates({ scopeTier: 'all', osFamily: family });
+      if (!res.success) {
+        setNotice(`Failed pushing ${family} agent updates: ${res.error || 'Unknown error'}`);
+        return;
+      }
+      setNotice(
+        `✓ Dispatched ${family} OTA rollout: ${res.queuedCount} queued (${res.liveDispatchedCount} live WSS immediately, ${res.skippedCount} skipped by policy/already current).`
+      );
+      onSlotsChanged?.();
+    } catch (err: unknown) {
+      setNotice(`Failed pushing ${family} updates: ${getErrorMessage(err)}`);
+    } finally {
+      setBusyFamily(null);
+    }
+  };
+
+  const executeSlotRollback = async (slot: AgentSlotStatusView, mode: 'previous' | 'bundled') => {
+    setBusyFamily(slot.family);
+    setNotice(null);
+    try {
+      const res = await rollbackAgentSlot(slot.family, mode);
+      if (res.mfaRequired) {
+        requestMfaRetry({
+          title: `Step-Up MFA: Roll Back ${slot.label}`,
+          secretType: 'agent_slot_rollback',
+          onVerified: () => void executeSlotRollback(slot, mode)
+        });
+        return;
+      }
+      if (!res.success) {
+        setNotice(`Rollback failed for ${slot.label}: ${res.error || 'Unknown error'}`);
+        return;
+      }
+      if (res.slotsOverview) setOverview(res.slotsOverview);
+      setNotice(
+        `✓ Rolled back ${slot.label} (${mode === 'bundled' ? 'restored bundled server binaries' : 'restored previous slot'}${res.activeVersion ? `, active v${res.activeVersion}` : ''}).`
+      );
+      onSlotsChanged?.();
+    } catch (err: unknown) {
+      setNotice(`Rollback failed for ${slot.label}: ${getErrorMessage(err)}`);
+    } finally {
+      setBusyFamily(null);
+    }
+  };
+
+  const handleOpenUploadModal = (slot: AgentSlotStatusView) => {
+    setUploadModalFamily(slot.family);
+    setUploadFile(null);
+    setUploadVersion(slot.latestAvailable?.version || slot.installedVersion || overview?.serverVersion || '3.3.0');
+    setUploadCommit('');
+  };
+
+  const submitManualUpload = async () => {
+    if (!uploadModalFamily || !uploadFile) return;
+    const fam = uploadModalFamily;
+    setBusyFamily(fam);
+    setNotice(null);
+    try {
+      const base64Data = await readFileAsBase64(uploadFile);
+      const res = await uploadAgentSlotBundle(fam, {
+        base64Data,
+        filename: uploadFile.name,
+        version: uploadVersion.trim() || undefined,
+        commit: uploadCommit.trim() || undefined
+      });
+      if (res.mfaRequired) {
+        requestMfaRetry({
+          title: `Step-Up MFA: Upload ${fam.toUpperCase()} Agent Bundle`,
+          secretType: 'agent_slot_upload',
+          onVerified: () => void submitManualUpload()
+        });
+        return;
+      }
+      if (!res.success) {
+        setNotice(`Bundle upload failed for ${fam}: ${res.error || 'Invalid archive'}`);
+        return;
+      }
+      if (res.slotsOverview) setOverview(res.slotsOverview);
+      setUploadModalFamily(null);
+      setNotice(`✓ Verified and installed ${uploadFile.name} into persistent ${fam} agent slot.`);
+      onSlotsChanged?.();
+    } catch (err: unknown) {
+      setNotice(`Bundle upload failed for ${fam}: ${getErrorMessage(err)}`);
+    } finally {
+      setBusyFamily(null);
+    }
+  };
+
+  const handleSubmitUploadClick = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!uploadModalFamily || !uploadFile || !overview) return;
+    const slot = overview.slots[uploadModalFamily];
+    if (slot.preflight.atRiskCount > 0) {
+      setWarningModal({
+        title: `Upload & Activate ${slot.label} Bundle`,
+        actionSummary: `Activating ${uploadFile.name} (${uploadVersion || slot.installedVersion || 'custom'}) for ${slot.label}.`,
+        confirmLabel: 'Upload & Activate Anyway',
+        preflight: slot.preflight,
+        onProceed: async () => {
+          setWarningModal(null);
+          await submitManualUpload();
+        }
+      });
+      return;
+    }
+    void submitManualUpload();
+  };
+
+  const orderedSlots: AgentSlotStatusView[] = overview
+    ? [overview.slots.windows, overview.slots.linux, overview.slots.macos]
+    : [];
+
+  return (
+    <div className="glass-card" id="agent-slots-card" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+          <Package size={20} color="var(--primary)" />
+          <div>
+            <h3 style={{ fontSize: '1.1rem', fontWeight: 600, margin: 0 }}>
+              Endpoint Agent Binary Slots (Independent Per-OS Updates)
+            </h3>
+            <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0.2rem 0 0 0' }}>
+              Update Windows, Linux, and macOS agent binaries independently of the Control Plane — stored persistently under{' '}
+              <code>/data/agent-slots</code> so both Docker containers and Bare-Metal servers can update agents without rebuilding or redeploying the server.
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          className="btn-glass"
+          style={{ fontSize: '0.78rem' }}
+          disabled={loading || refreshing}
+          onClick={() => void reloadSlots(true)}
+        >
+          <RefreshCw size={13} className={refreshing ? 'spin' : ''} />{' '}
+          {refreshing ? 'Checking GitHub...' : 'Refresh Agent Catalog'}
+        </button>
+      </div>
+
+      {notice && (
+        <div
+          style={{
+            padding: '0.75rem 1rem',
+            borderRadius: '8px',
+            background: isErrorMessage(notice) ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
+            border: `1px solid ${isErrorMessage(notice) ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
+            fontSize: '0.8rem',
+            color: isErrorMessage(notice) ? 'var(--accent-danger)' : 'var(--accent-success)'
+          }}
+        >
+          {notice}
+        </div>
+      )}
+
+      {loading && !overview ? (
+        <div style={{ padding: '1rem', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+          Loading Windows, Linux, and macOS agent binary slots...
+        </div>
+      ) : (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: '0.9rem' }}>
+          {orderedSlots.map((slot) => {
+            const srcBadge = SOURCE_LABELS[slot.source] || SOURCE_LABELS.missing;
+            const isBusy = busyFamily === slot.family;
+
+            return (
+              <div
+                key={slot.family}
+                id={`agent-slot-${slot.family}`}
+                style={{
+                  padding: '1rem',
+                  borderRadius: '10px',
+                  background: 'var(--glass-bg)',
+                  border: '1px solid var(--glass-border)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.75rem',
+                  justifyContent: 'space-between'
+                }}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                      <Cpu size={16} color="var(--primary)" />
+                      <strong style={{ fontSize: '0.94rem' }}>{slot.label}</strong>
+                    </div>
+                    <span
+                      className="status-pill"
+                      style={{
+                        fontSize: '0.68rem',
+                        background: srcBadge.bg,
+                        color: srcBadge.color,
+                        border: `1px solid ${srcBadge.border}`
+                      }}
+                    >
+                      {srcBadge.text}
+                    </span>
+                  </div>
+
+                  {/* Version metrics */}
+                  <div style={{ fontSize: '0.8rem', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span style={{ color: 'var(--text-muted)' }}>Active Version:</span>
+                      <strong>{slot.installedVersion ? `v${slot.installedVersion}` : 'Missing'}</strong>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span style={{ color: 'var(--text-muted)' }}>Available ({slot.channel}):</span>
+                      <span>
+                        {slot.latestAvailable ? (
+                          <strong style={{ color: slot.updateAvailable ? 'var(--primary)' : 'var(--accent-success)' }}>
+                            v{slot.latestAvailable.version}
+                            {slot.latestAvailable.commit ? ` (${slot.latestAvailable.commit})` : ''}
+                          </strong>
+                        ) : (
+                          <span style={{ color: 'var(--text-dim)' }}>No published bundle</span>
+                        )}
+                      </span>
+                    </div>
+                    {slot.releaseTag && (
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.73rem', color: 'var(--text-dim)' }}>
+                        <span>Release / Source Tag:</span>
+                        <code>{slot.releaseTag}</code>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Per-Slot Stable / Alpha toggle */}
+                  <div style={{ display: 'flex', gap: '0.35rem' }}>
+                    <button
+                      type="button"
+                      className={`btn-glass ${slot.channel === 'stable' ? 'btn-primary' : ''}`}
+                      style={{ flex: 1, fontSize: '0.72rem', padding: '0.3rem 0.5rem', justifyContent: 'center' }}
+                      disabled={isBusy}
+                      onClick={() => void handleChannelChange(slot.family, 'stable')}
+                    >
+                      Stable Releases
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn-glass ${slot.channel === 'alpha' ? 'btn-primary' : ''}`}
+                      style={{ flex: 1, fontSize: '0.72rem', padding: '0.3rem 0.5rem', justifyContent: 'center' }}
+                      disabled={isBusy}
+                      onClick={() => void handleChannelChange(slot.family, 'alpha')}
+                    >
+                      Alpha Agents
+                    </button>
+                  </div>
+
+                  {/* Pending CI Build notice (especially helpful when macOS runner is queued) */}
+                  {slot.pendingCiBuild && (
+                    <div
+                      style={{
+                        padding: '0.55rem 0.7rem',
+                        borderRadius: '6px',
+                        background: 'rgba(245, 158, 11, 0.12)',
+                        border: '1px solid rgba(245, 158, 11, 0.35)',
+                        fontSize: '0.73rem',
+                        color: 'var(--accent-warning)',
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: '0.4rem',
+                        lineHeight: 1.4
+                      }}
+                    >
+                      <Clock size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                      <span>
+                        CI bundle for <code>{slot.pendingReleaseTag}</code> is still building or queued on GitHub. Keeping{' '}
+                        {slot.installedVersion ? `v${slot.installedVersion}` : 'fallback'} active with zero OTA churn.
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Legacy / Unsupported agent compatibility warning pill */}
+                  {slot.preflight.atRiskCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setWarningModal({
+                          title: `${slot.label} Compatibility Risk Report`,
+                          actionSummary: `Review ${slot.preflight.atRiskCount} older or unsupported ${slot.label.toLowerCase()} endpoint(s) before updating.`,
+                          confirmLabel: 'Acknowledge',
+                          preflight: slot.preflight,
+                          onProceed: async () => setWarningModal(null)
+                        })
+                      }
+                      style={{
+                        padding: '0.5rem 0.65rem',
+                        borderRadius: '6px',
+                        background:
+                          slot.preflight.criticalCount > 0
+                            ? 'rgba(239, 68, 68, 0.14)'
+                            : 'rgba(245, 158, 11, 0.13)',
+                        border: `1px solid ${
+                          slot.preflight.criticalCount > 0 ? 'rgba(239, 68, 68, 0.4)' : 'rgba(245, 158, 11, 0.4)'
+                        }`,
+                        fontSize: '0.73rem',
+                        color:
+                          slot.preflight.criticalCount > 0 ? 'var(--accent-danger)' : 'var(--accent-warning)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '0.4rem',
+                        textAlign: 'left',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                      <span>
+                        <strong>{slot.preflight.atRiskCount} at-risk endpoint(s)</strong> below v
+                        {slot.preflight.minSupportedAgentVersion} or legacy protocol — click to inspect
+                      </span>
+                    </button>
+                  )}
+
+                  {slot.preflight.atRiskCount === 0 && !slot.pendingCiBuild && slot.installedVersion && (
+                    <div
+                      style={{
+                        fontSize: '0.73rem',
+                        color: 'var(--accent-success)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '0.35rem'
+                      }}
+                    >
+                      <CheckCircle2 size={13} />
+                      <span>
+                        {slot.preflight.totalDevices} {slot.family} endpoint(s) compatible (&ge; v
+                        {slot.preflight.minSupportedAgentVersion})
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Slot Actions */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', paddingTop: '0.25rem' }}>
+                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className={`btn-glass ${slot.updateAvailable || !slot.installedVersion ? 'btn-primary' : ''}`}
+                      style={{ flex: 1, fontSize: '0.75rem', padding: '0.4rem 0.65rem', justifyContent: 'center' }}
+                      disabled={isBusy || !slot.latestAvailable}
+                      onClick={() => {
+                        if (!slot.latestAvailable) return;
+                        runSlotActionWithRiskCheck(
+                          slot,
+                          `Update ${slot.label} Slot (v${slot.latestAvailable.version})`,
+                          `Download and verify ${slot.label} bundle ${slot.latestAvailable.releaseTag} (${slot.channel}) into persistent server storage.`,
+                          slot.preflight.atRiskCount > 0 ? 'Update Slot Anyway' : 'Download & Activate',
+                          () => executeSlotUpdate(slot.family, 'github', slot.channel)
+                        );
+                      }}
+                    >
+                      <Download size={13} />{' '}
+                      {isBusy
+                        ? 'Updating...'
+                        : slot.latestAvailable
+                          ? slot.updateAvailable || !slot.installedVersion
+                            ? `Install v${slot.latestAvailable.version}`
+                            : `Re-Sync v${slot.latestAvailable.version}`
+                          : 'No GitHub Bundle'}
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn-glass"
+                      style={{ fontSize: '0.75rem', padding: '0.4rem 0.65rem' }}
+                      disabled={isBusy}
+                      onClick={() => handleOpenUploadModal(slot)}
+                      title="Upload .tar.gz bundle manually (useful when offline or CI runner is delayed)"
+                    >
+                      <Upload size={13} /> Upload
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                    {slot.preflight.totalDevices > 0 && slot.installedVersion && (
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{ flex: 1, fontSize: '0.73rem', padding: '0.35rem 0.6rem', justifyContent: 'center' }}
+                        disabled={isBusy}
+                        onClick={() =>
+                          runSlotActionWithRiskCheck(
+                            slot,
+                            `Push ${slot.label} v${slot.installedVersion} to Fleet`,
+                            `Queue live OTA updates for active ${slot.label.toLowerCase()} endpoints targeting v${slot.installedVersion}.`,
+                            'Dispatch Updates',
+                            () => executeSlotPush(slot.family)
+                          )
+                        }
+                      >
+                        <Send size={12} /> Push to {slot.family === 'macos' ? 'macOS' : slot.family === 'windows' ? 'Windows' : 'Linux'} Fleet
+                      </button>
+                    )}
+
+                    {slot.canLocalCompile && (
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{ fontSize: '0.73rem', padding: '0.35rem 0.6rem' }}
+                        disabled={isBusy}
+                        onClick={() =>
+                          runSlotActionWithRiskCheck(
+                            slot,
+                            `Compile ${slot.label} From Local Source`,
+                            `Run the native cross-compiler build script on this server host and activate the newly compiled ${slot.label.toLowerCase()} binaries.`,
+                            'Compile & Activate',
+                            () => executeSlotUpdate(slot.family, 'local')
+                          )
+                        }
+                      >
+                        <Hammer size={12} /> Compile
+                      </button>
+                    )}
+
+                    {(slot.hasRollback || slot.hasOverride) && (
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{ fontSize: '0.73rem', padding: '0.35rem 0.6rem', color: 'var(--accent-warning)' }}
+                        disabled={isBusy}
+                        onClick={() =>
+                          requestConfirm({
+                            title: `Roll Back ${slot.label} Slot`,
+                            description: slot.hasRollback
+                              ? `Restore the previous ${slot.label.toLowerCase()} slot snapshot?`
+                              : `Remove the ${slot.label.toLowerCase()} slot override and revert to the binaries bundled with the server?`,
+                            confirmLabel: 'Roll Back Slot',
+                            variant: 'warning',
+                            onConfirm: () =>
+                              void executeSlotRollback(slot, slot.hasRollback ? 'previous' : 'bundled')
+                          })
+                        }
+                      >
+                        <RotateCcw size={12} /> {slot.hasRollback ? 'Revert' : 'Use Bundled'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Manual Bundle Upload Modal */}
+      {uploadModalFamily && overview && typeof document !== 'undefined' && createPortal(
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          style={{ zIndex: 1200 }}
+          onClick={() => !busyFamily && setUploadModalFamily(null)}
+        >
+          <div
+            className="glass-modal glass-modal-sm"
+            style={{ width: '95vw' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div className="modal-title">
+                <Upload size={18} style={{ color: 'var(--primary)' }} />
+                <span>Upload {overview.slots[uploadModalFamily].label} Bundle (.tar.gz)</span>
+              </div>
+              <button
+                type="button"
+                className="btn-glass btn-icon"
+                disabled={Boolean(busyFamily)}
+                onClick={() => setUploadModalFamily(null)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <form onSubmit={handleSubmitUploadClick} className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+              <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: 0, lineHeight: 1.5 }}>
+                Upload a CI artifact or locally built archive (<code>.tar.gz</code>). Vitrine validates archive paths, binary magic headers (MZ/ELF/Mach-O), and re-signs Windows templates automatically when code signing is active.
+              </p>
+              <input
+                ref={uploadInputRef}
+                type="file"
+                accept=".tar.gz,.tgz,application/gzip"
+                className="glass-input"
+                onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
+                required
+              />
+              <div className="grid-2" style={{ gap: '0.75rem' }}>
+                <div className="form-group" style={{ marginBottom: 0 }}>
+                  <label className="form-label" style={{ fontSize: '0.74rem' }}>Bundle Semver Version</label>
+                  <input
+                    type="text"
+                    className="glass-input"
+                    placeholder="3.3.0"
+                    value={uploadVersion}
+                    onChange={(e) => setUploadVersion(e.target.value)}
+                  />
+                </div>
+                <div className="form-group" style={{ marginBottom: 0 }}>
+                  <label className="form-label" style={{ fontSize: '0.74rem' }}>Commit / Label (Optional)</label>
+                  <input
+                    type="text"
+                    className="glass-input"
+                    placeholder="manual"
+                    value={uploadCommit}
+                    onChange={(e) => setUploadCommit(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                <button
+                  type="button"
+                  className="btn-glass"
+                  disabled={Boolean(busyFamily)}
+                  onClick={() => setUploadModalFamily(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn-glass btn-primary"
+                  disabled={Boolean(busyFamily) || !uploadFile}
+                >
+                  {busyFamily ? 'Validating & Installing...' : 'Validate & Activate Bundle'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Minimum Supported Agent Pre-Update Warning Modal */}
+      <AgentCompatibilityWarningModal
+        open={Boolean(warningModal)}
+        title={warningModal?.title || ''}
+        actionSummary={warningModal?.actionSummary || ''}
+        confirmLabel={warningModal?.confirmLabel || 'Proceed Anyway'}
+        preflight={warningModal?.preflight || null}
+        busy={Boolean(busyFamily)}
+        onCancel={() => setWarningModal(null)}
+        onConfirm={() => {
+          if (warningModal) void warningModal.onProceed();
+        }}
+      />
+    </div>
+  );
+};

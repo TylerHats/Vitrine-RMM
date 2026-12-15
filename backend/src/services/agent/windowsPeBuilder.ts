@@ -3,6 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import * as ResEdit from 'resedit';
 import { APP_VERSION, BRANDING_DIR_PATH, db } from '../../db/index.js';
+import { getActiveAgentSlotBinaryPath } from '../updater/agentSlots.js';
 import { imageBufferToMultiSizeIco, sanitizeAndSquareBrandingPng } from './iconProcessor.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -28,6 +29,9 @@ export interface WindowsPeStampOptions {
 }
 
 export function resolveWindowsTemplatePath(templateName: WindowsTemplateName): string {
+  const slotPath = getActiveAgentSlotBinaryPath('windows', templateName);
+  if (slotPath) return slotPath;
+
   const candidates = [
     path.resolve(__dirname, '../../windows-agents', templateName),
     path.resolve(__dirname, '../../../dist/windows-agents', templateName),

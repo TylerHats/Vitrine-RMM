@@ -1297,6 +1297,7 @@ export interface AgentFleetUpdateItem {
   tray_version: string | null;
   protocol_version: number;
   agent_binary_variant: string | null;
+  target_version?: string | null;
   compatibility: 'up_to_date' | 'update_available' | 'forward_compat' | 'legacy_compat' | 'unsupported' | 'unknown';
   compatible: boolean;
   update_eligible: boolean;
@@ -1306,6 +1307,76 @@ export interface AgentFleetUpdateItem {
   last_ota_at: string | null;
   last_ota_error: string | null;
   last_seen: string | null;
+}
+
+export type AgentFamily = 'windows' | 'linux' | 'macos';
+export type AgentSlotChannel = 'stable' | 'alpha';
+
+export interface AgentReleaseCandidate {
+  version: string;
+  commit: string | null;
+  releaseTag: string;
+  publishedAt: string;
+  downloadUrl: string;
+  sha256Url: string | null;
+  minSupportedAgentVersion: string;
+  channel: AgentSlotChannel;
+}
+
+export interface AgentAtRiskDevice {
+  id: string;
+  hostname: string;
+  tenantName: string;
+  osType: string;
+  status: string;
+  companionVersion: string | null;
+  protocolVersion: number;
+  riskType: 'below_min_supported' | 'unknown_version' | 'legacy_protocol';
+  riskLevel: 'critical' | 'warning';
+  reason: string;
+}
+
+export interface AgentUpdatePreflight {
+  scope: AgentFamily | 'server';
+  minSupportedAgentVersion: string;
+  targetVersion: string;
+  totalDevices: number;
+  atRiskCount: number;
+  criticalCount: number;
+  warningCount: number;
+  offlineCount: number;
+  atRiskDevices: AgentAtRiskDevice[];
+}
+
+export interface AgentSlotStatusView {
+  family: AgentFamily;
+  label: string;
+  channel: AgentSlotChannel;
+  installedVersion: string | null;
+  installedCommit: string | null;
+  source: 'slot_github' | 'slot_upload' | 'slot_local' | 'bundled' | 'legacy_cache' | 'missing';
+  releaseTag: string | null;
+  installedAt: string | null;
+  filesCount: number;
+  hasOverride: boolean;
+  hasRollback: boolean;
+  bundledAvailable: boolean;
+  canLocalCompile: boolean;
+  latestAvailable: AgentReleaseCandidate | null;
+  latestReleaseTag: string | null;
+  pendingCiBuild: boolean;
+  pendingReleaseTag: string | null;
+  updateAvailable: boolean;
+  preflight: AgentUpdatePreflight;
+}
+
+export interface AgentSlotsOverview {
+  deploymentMode: 'docker' | 'bare_metal';
+  dockerAgentUpdatesSupported: boolean;
+  serverVersion: string;
+  minSupportedAgentVersion: string;
+  upstreamSource: 'github_live' | 'none';
+  slots: Record<AgentFamily, AgentSlotStatusView>;
 }
 
 export interface UpdaterStatus {
@@ -1331,6 +1402,7 @@ export interface UpdaterStatus {
     supportedProtocolVersions: number[];
     minSupportedAgentVersion: string;
   };
+  serverPreflight?: AgentUpdatePreflight;
   installedVersion: string;
   installedCommit: string;
   installedSchemaVersion: number;

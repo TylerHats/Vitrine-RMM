@@ -1,0 +1,1235 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import { fileURLToPath } from 'url';
+import { APP_INSTALLED_COMMIT, APP_VERSION, DATA_DIR_PATH, db } from '../../db/index.js';
+import { cutAtFirst } from '../../utils/safeTrim.js';
+import { safeOutboundFetch } from '../vault/index.js';
+
+const execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+export type AgentFamily = 'windows' | 'linux' | 'macos';
+export type AgentSlotChannel = 'stable' | 'alpha';
+
+export const MIN_SUPPORTED_AGENT_VERSION = '2.4.0';
+export const SUPPORTED_PROTOCOL_VERSIONS = [1, 2];
+
+const RAW_GITHUB_REPO = String(process.env.VITRINE_GITHUB_REPO || 'TylerHats/Vitrine-RMM').trim();
+const GITHUB_REPO =
+  /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(RAW_GITHUB_REPO) && !RAW_GITHUB_REPO.includes('..')
+    ? RAW_GITHUB_REPO
+    : 'TylerHats/Vitrine-RMM';
+
+export interface AgentSlotSpec {
+  family: AgentFamily;
+  label: string;
+  bundleAsset: string;
+  tagPrefix: string;
+  allowedFiles: Set<string>;
+  requiredFiles: string[];
+  fileMode: number;
+  magicKind: 'pe' | 'elf' | 'macho';
+}
+
+export const AGENT_SLOT_SPECS: Record<AgentFamily, AgentSlotSpec> = {
+  windows: {
+    family: 'windows',
+    label: 'Windows Agent',
+    bundleAsset: 'vitrine-windows-agents.tar.gz',
+    tagPrefix: 'agent-windows-v',
+    allowedFiles: new Set([
+      'vitrine-companion-template.exe',
+      'vitrine-tray-template.exe',
+      'vitrine-installer-template.exe',
+      'vitrine-companion-setup-template.exe',
+      'vitrine-quicksupport-template.exe'
+    ]),
+    requiredFiles: [
+      'vitrine-companion-template.exe',
+      'vitrine-tray-template.exe',
+      'vitrine-installer-template.exe',
+      'vitrine-companion-setup-template.exe',
+      'vitrine-quicksupport-template.exe'
+    ],
+    fileMode: 0o644,
+    magicKind: 'pe'
+  },
+  linux: {
+    family: 'linux',
+    label: 'Linux Agent',
+    bundleAsset: 'vitrine-linux-agents.tar.gz',
+    tagPrefix: 'agent-linux-v',
+    allowedFiles: new Set([
+      'vitrine-agent-linux-x86_64',
+      'vitrine-agent-linux-arm64',
+      'vitrine-agent-linux-headless-x86_64',
+      'vitrine-agent-linux-headless-arm64'
+    ]),
+    requiredFiles: ['vitrine-agent-linux-x86_64'],
+    fileMode: 0o755,
+    magicKind: 'elf'
+  },
+  macos: {
+    family: 'macos',
+    label: 'macOS Agent',
+    bundleAsset: 'vitrine-macos-universal.tar.gz',
+    tagPrefix: 'agent-macos-v',
+    allowedFiles: new Set(['vitrine-agent-macos-universal', 'VitrineHelper']),
+    requiredFiles: ['vitrine-agent-macos-universal'],
+    fileMode: 0o755,
+    magicKind: 'macho'
+  }
+};
+
+export interface AgentSlotMetadata {
+  family: AgentFamily;
+  version: string;
+  commit: string;
+  channel: AgentSlotChannel;
+  source: 'github_release' | 'manual_upload' | 'local_build';
+  releaseTag: string;
+  bundleSha256: string;
+  minSupportedAgentVersion: string;
+  protocolVersion: number;
+  installedAt: string;
+  files: string[];
+}
+
+export interface AgentReleaseCandidate {
+  version: string;
+  commit: string | null;
+  releaseTag: string;
+  publishedAt: string;
+  downloadUrl: string;
+  sha256Url: string | null;
+  minSupportedAgentVersion: string;
+  channel: AgentSlotChannel;
+}
+
+export interface AgentAtRiskDevice {
+  id: string;
+  hostname: string;
+  tenantName: string;
+  osType: string;
+  status: string;
+  companionVersion: string | null;
+  protocolVersion: number;
+  riskType: 'below_min_supported' | 'unknown_version' | 'legacy_protocol';
+  riskLevel: 'critical' | 'warning';
+  reason: string;
+}
+
+export interface AgentUpdatePreflightResult {
+  scope: AgentFamily | 'server';
+  minSupportedAgentVersion: string;
+  targetVersion: string;
+  totalDevices: number;
+  atRiskCount: number;
+  criticalCount: number;
+  warningCount: number;
+  offlineCount: number;
+  atRiskDevices: AgentAtRiskDevice[];
+}
+
+export interface AgentSlotStatusView {
+  family: AgentFamily;
+  label: string;
+  channel: AgentSlotChannel;
+  installedVersion: string | null;
+  installedCommit: string | null;
+  source: 'slot_github' | 'slot_upload' | 'slot_local' | 'bundled' | 'legacy_cache' | 'missing';
+  releaseTag: string | null;
+  installedAt: string | null;
+  filesCount: number;
+  hasOverride: boolean;
+  hasRollback: boolean;
+  bundledAvailable: boolean;
+  canLocalCompile: boolean;
+  latestAvailable: AgentReleaseCandidate | null;
+  latestReleaseTag: string | null;
+  pendingCiBuild: boolean;
+  pendingReleaseTag: string | null;
+  updateAvailable: boolean;
+  preflight: AgentUpdatePreflightResult;
+}
+
+interface CatalogCacheEntry {
+  stable: Record<AgentFamily, { latestTag: string | null; latestAvailable: AgentReleaseCandidate | null }>;
+  alpha: Record<AgentFamily, AgentReleaseCandidate | null>;
+  fetchedAtMs: number;
+  source: 'github_live' | 'none';
+}
+
+let slotCatalogCache: CatalogCacheEntry | null = null;
+const MAX_AGENT_BUNDLE_BYTES = 45 * 1024 * 1024;
+const VALID_FAMILIES = new Set<AgentFamily>(['windows', 'linux', 'macos']);
+
+export function isAgentFamily(raw: string): raw is AgentFamily {
+  return VALID_FAMILIES.has(raw as AgentFamily);
+}
+
+export function cleanSlotSemver(raw?: string | null): string {
+  const s = cutAtFirst(
+    String(raw || '')
+      .trim()
+      .replace(/^v/i, ''),
+    '-'
+  );
+  return /^\d+\.\d+\.\d+$/.test(s) ? s : '';
+}
+
+export function compareSlotSemver(a: string, b: string): number {
+  const cleanA = String(a || '0.0.0')
+    .replace(/^v/i, '')
+    .split('-')[0]
+    .split('.')
+    .map((n) => parseInt(n, 10) || 0);
+  const cleanB = String(b || '0.0.0')
+    .replace(/^v/i, '')
+    .split('-')[0]
+    .split('.')
+    .map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(cleanA.length, cleanB.length, 3);
+  for (let i = 0; i < len; i++) {
+    const diff = (cleanA[i] || 0) - (cleanB[i] || 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+export function osTypeToAgentFamily(osType?: string | null): AgentFamily {
+  const lower = String(osType || '').trim().toLowerCase();
+  if (lower === 'macos' || lower === 'darwin') return 'macos';
+  if (lower === 'linux') return 'linux';
+  return 'windows';
+}
+
+export function getAgentSlotsRootDir(): string {
+  return path.join(DATA_DIR_PATH, 'agent-slots');
+}
+
+export function getAgentSlotDir(family: AgentFamily): string {
+  return path.join(getAgentSlotsRootDir(), family);
+}
+
+function getAgentSlotPrevDir(family: AgentFamily): string {
+  return path.join(getAgentSlotsRootDir(), `${family}.prev`);
+}
+
+function getAgentSlotStagingDir(family: AgentFamily): string {
+  return path.join(getAgentSlotsRootDir(), `.${family}.staging.${crypto.randomUUID().slice(0, 8)}`);
+}
+
+export function readAgentSlotMetadata(family: AgentFamily): AgentSlotMetadata | null {
+  try {
+    const metaPath = path.join(getAgentSlotDir(family), 'metadata.json');
+    if (!fs.existsSync(metaPath) || fs.lstatSync(metaPath).isSymbolicLink()) return null;
+    const raw = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    if (!raw || typeof raw !== 'object' || raw.family !== family) return null;
+    return raw as AgentSlotMetadata;
+  } catch {
+    return null;
+  }
+}
+
+export function getActiveAgentSlotBinaryPath(family: AgentFamily, filename: string): string | null {
+  const safeName = path.basename(String(filename || ''));
+  const spec = AGENT_SLOT_SPECS[family];
+  if (!safeName || !spec.allowedFiles.has(safeName)) return null;
+  const meta = readAgentSlotMetadata(family);
+  if (!meta) return null;
+  const candidate = path.join(getAgentSlotDir(family), safeName);
+  try {
+    const st = fs.lstatSync(candidate);
+    if (!st.isSymbolicLink() && st.isFile() && st.size > 4096) {
+      return candidate;
+    }
+  } catch {}
+  return null;
+}
+
+function resolveBundledFamilyDir(family: AgentFamily): string | null {
+  const dirs =
+    family === 'windows'
+      ? [
+          path.resolve(__dirname, '../../windows-agents'),
+          path.resolve(__dirname, '../../../dist/windows-agents'),
+          path.resolve(process.cwd(), 'dist/windows-agents'),
+          path.resolve(process.cwd(), 'backend/dist/windows-agents')
+        ]
+      : [
+          path.resolve(__dirname, '../../posix-agents'),
+          path.resolve(__dirname, '../../../dist/posix-agents'),
+          path.resolve(process.cwd(), 'dist/posix-agents'),
+          path.resolve(process.cwd(), 'backend/dist/posix-agents'),
+          ...(family === 'macos' ? [path.resolve(__dirname, '../../../posix-agent/prebuilt')] : [])
+        ];
+
+  const reqFile = AGENT_SLOT_SPECS[family].requiredFiles[0];
+  for (const d of dirs) {
+    try {
+      const f = path.join(d, reqFile);
+      if (fs.existsSync(f) && fs.statSync(f).isFile() && fs.statSync(f).size > 4096) {
+        return d;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function readLegacyMacosCacheInfo(): { version: string | null; dir: string } | null {
+  try {
+    const cacheDir = path.join(DATA_DIR_PATH, 'macos-cache');
+    const ag = path.join(cacheDir, 'vitrine-agent-macos-universal');
+    if (fs.existsSync(ag) && fs.statSync(ag).isFile() && fs.statSync(ag).size > 4096) {
+      const verFile = path.join(cacheDir, 'version.txt');
+      const v = fs.existsSync(verFile) ? cleanSlotSemver(fs.readFileSync(verFile, 'utf8')) : '';
+      return { version: v || APP_VERSION, dir: cacheDir };
+    }
+  } catch {}
+  return null;
+}
+
+export function getActiveAgentSlotVersion(family: AgentFamily): string | null {
+  const slotMeta = readAgentSlotMetadata(family);
+  if (slotMeta && getActiveAgentSlotBinaryPath(family, AGENT_SLOT_SPECS[family].requiredFiles[0])) {
+    return cleanSlotSemver(slotMeta.version) || slotMeta.version;
+  }
+  if (resolveBundledFamilyDir(family)) {
+    return cleanSlotSemver(APP_VERSION) || APP_VERSION;
+  }
+  if (family === 'macos') {
+    const legacy = readLegacyMacosCacheInfo();
+    if (legacy) return legacy.version;
+  }
+  return null;
+}
+
+export function getActiveWindowsSigningStampKey(): string {
+  const meta = readAgentSlotMetadata('windows');
+  if (meta && getActiveAgentSlotBinaryPath('windows', 'vitrine-companion-template.exe')) {
+    const tag = (meta.bundleSha256 || meta.commit || 'slot').slice(0, 12);
+    return `${meta.version}#${tag}`;
+  }
+  return APP_VERSION;
+}
+
+export function getAgentSlotChannels(): Record<AgentFamily, AgentSlotChannel> {
+  const defaults: Record<AgentFamily, AgentSlotChannel> = {
+    windows: 'stable',
+    linux: 'stable',
+    macos: 'stable'
+  };
+  try {
+    const row = db.prepare('SELECT agent_slots_config_json FROM settings WHERE id = 1').get() as
+      | { agent_slots_config_json?: string | null }
+      | undefined;
+    if (row?.agent_slots_config_json) {
+      const parsed = JSON.parse(row.agent_slots_config_json);
+      for (const fam of ['windows', 'linux', 'macos'] as AgentFamily[]) {
+        if (parsed?.[fam]?.channel === 'alpha') {
+          defaults[fam] = 'alpha';
+        }
+      }
+    }
+  } catch {}
+  return defaults;
+}
+
+export function setAgentSlotChannel(family: AgentFamily, channel: AgentSlotChannel): Record<AgentFamily, AgentSlotChannel> {
+  const current = getAgentSlotChannels();
+  current[family] = channel === 'alpha' ? 'alpha' : 'stable';
+  const payload: Record<string, { channel: AgentSlotChannel }> = {};
+  for (const fam of ['windows', 'linux', 'macos'] as AgentFamily[]) {
+    payload[fam] = { channel: current[fam] };
+  }
+  db.prepare('UPDATE settings SET agent_slots_config_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1').run(
+    JSON.stringify(payload)
+  );
+  return current;
+}
+
+export function parseBundleSha256Manifest(rawText: string, expectedTarName: string): string {
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const escapedTarget = expectedTarName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const lineWithNameRe = new RegExp(`^([0-9a-fA-F]{64})\\s+\\*?\\.?/?(?:.*/)?${escapedTarget}$`);
+  for (const line of lines) {
+    const m = line.match(lineWithNameRe);
+    if (m) return m[1].toLowerCase();
+  }
+  if (lines.length === 1 && /^[0-9a-fA-F]{64}$/.test(lines[0])) {
+    return lines[0].toLowerCase();
+  }
+  return '';
+}
+
+export function validateTarBundleEntries(listingStdout: string, allowedFiles: Set<string>): boolean {
+  const entries = listingStdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (entries.length === 0) return false;
+  for (const entry of entries) {
+    if (entry.startsWith('/') || entry.includes('\\') || entry.includes('\0') || entry.endsWith('/')) {
+      return false;
+    }
+    const clean = entry.startsWith('./') ? entry.slice(2) : entry;
+    const segments = clean.split('/');
+    if (segments.some((s) => !s || s === '.' || s === '..')) {
+      return false;
+    }
+    if (segments.length !== 1 || !allowedFiles.has(clean)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function validateTarBundleVerboseEntries(verboseStdout: string, allowedFiles: Set<string>): boolean {
+  const lines = verboseStdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  for (const line of lines) {
+    if (!line.startsWith('-') || line.includes(' -> ') || line.includes(' link to ')) {
+      return false;
+    }
+    const parts = line.split(/\s+/);
+    const rawName = parts[parts.length - 1] || '';
+    const clean = rawName.startsWith('./') ? rawName.slice(2) : rawName;
+    if (!clean || clean.includes('/') || clean.includes('\\') || clean.includes('\0') || !allowedFiles.has(clean)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchesExpectedMagic(buf: Buffer, magicKind: 'pe' | 'elf' | 'macho'): boolean {
+  if (buf.length < 4096) return false;
+  if (magicKind === 'pe') {
+    return buf[0] === 0x4d && buf[1] === 0x5a; // 'MZ'
+  }
+  if (magicKind === 'elf') {
+    return buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46; // '\x7fELF'
+  }
+  const be = buf.readUInt32BE(0);
+  const le = buf.readUInt32LE(0);
+  return (
+    be === 0xcafebabe ||
+    le === 0xcafebabe ||
+    be === 0xfeedfacf ||
+    le === 0xfeedfacf ||
+    be === 0xfeedface ||
+    le === 0xfeedface
+  );
+}
+
+function parseReleaseTagForFamily(
+  tagName: string,
+  family: AgentFamily
+): { version: string; isScoped: boolean } | null {
+  const cleanTag = String(tagName || '').trim();
+  const prefix = AGENT_SLOT_SPECS[family].tagPrefix;
+  if (cleanTag.toLowerCase().startsWith(prefix.toLowerCase())) {
+    const v = cleanSlotSemver(cleanTag.slice(prefix.length));
+    return v ? { version: v, isScoped: true } : null;
+  }
+  if (/^v?\d+\.\d+\.\d+/i.test(cleanTag) && !cleanTag.includes('-alpha')) {
+    const v = cleanSlotSemver(cleanTag);
+    return v ? { version: v, isScoped: false } : null;
+  }
+  return null;
+}
+
+function findManifestAssetUrl(assets: any[]): string | null {
+  const found = assets.find((a) => String(a?.name || '').trim() === 'agent-manifest.json');
+  const url = String(found?.browser_download_url || '').trim();
+  return url.startsWith('https://') ? url : null;
+}
+
+export function parseAgentReleasesCatalog(
+  releasesJson: any[],
+  alphaManifestJson?: any
+): {
+  stable: Record<AgentFamily, { latestTag: string | null; latestAvailable: AgentReleaseCandidate | null }>;
+  alpha: Record<AgentFamily, AgentReleaseCandidate | null>;
+} {
+  const stable: Record<AgentFamily, { latestTag: string | null; latestAvailable: AgentReleaseCandidate | null }> = {
+    windows: { latestTag: null, latestAvailable: null },
+    linux: { latestTag: null, latestAvailable: null },
+    macos: { latestTag: null, latestAvailable: null }
+  };
+  const alpha: Record<AgentFamily, AgentReleaseCandidate | null> = {
+    windows: null,
+    linux: null,
+    macos: null
+  };
+
+  if (!Array.isArray(releasesJson)) {
+    return { stable, alpha };
+  }
+
+  for (const fam of ['windows', 'linux', 'macos'] as AgentFamily[]) {
+    const spec = AGENT_SLOT_SPECS[fam];
+    let bestTagOverall: { version: string; tag: string; publishedAt: string } | null = null;
+    let bestAssetRelease: AgentReleaseCandidate | null = null;
+
+    for (const rel of releasesJson) {
+      if (!rel || rel.draft || rel.prerelease) continue;
+      const tag = String(rel.tag_name || '').trim();
+      const parsed = parseReleaseTagForFamily(tag, fam);
+      if (!parsed) continue;
+      const publishedAt = String(rel.published_at || rel.created_at || new Date().toISOString());
+
+      const isNewerOverall =
+        !bestTagOverall ||
+        compareSlotSemver(parsed.version, bestTagOverall.version) > 0 ||
+        (compareSlotSemver(parsed.version, bestTagOverall.version) === 0 &&
+          Date.parse(publishedAt) > Date.parse(bestTagOverall.publishedAt));
+      if (isNewerOverall) {
+        bestTagOverall = { version: parsed.version, tag, publishedAt };
+      }
+
+      const assets = Array.isArray(rel.assets) ? rel.assets : [];
+      const tarAsset = assets.find((a: any) => String(a?.name || '').trim() === spec.bundleAsset);
+      const shaAsset =
+        assets.find((a: any) => String(a?.name || '').trim() === `${spec.bundleAsset}.sha256`) ||
+        (fam === 'macos' ? assets.find((a: any) => String(a?.name || '').trim() === 'vitrine-macos-universal.sha256') : null);
+      const dlUrl = String(tarAsset?.browser_download_url || '').trim();
+      const shaUrl = String(shaAsset?.browser_download_url || '').trim();
+      if (!dlUrl.startsWith('https://')) continue;
+
+      const isNewerAvail =
+        !bestAssetRelease ||
+        compareSlotSemver(parsed.version, bestAssetRelease.version) > 0 ||
+        (compareSlotSemver(parsed.version, bestAssetRelease.version) === 0 &&
+          Date.parse(publishedAt) > Date.parse(bestAssetRelease.publishedAt));
+      if (isNewerAvail) {
+        bestAssetRelease = {
+          version: parsed.version,
+          commit: String(rel.target_commitish || '').match(/^[0-9a-f]{7,40}$/i)
+            ? String(rel.target_commitish).slice(0, 7).toLowerCase()
+            : null,
+          releaseTag: tag,
+          publishedAt,
+          downloadUrl: dlUrl,
+          sha256Url: shaUrl.startsWith('https://') ? shaUrl : `${dlUrl}.sha256`,
+          minSupportedAgentVersion: MIN_SUPPORTED_AGENT_VERSION,
+          channel: 'stable'
+        };
+      }
+    }
+
+    stable[fam] = {
+      latestTag: bestTagOverall?.tag || null,
+      latestAvailable: bestAssetRelease
+    };
+  }
+
+  const alphaRel = releasesJson.find((r) => r && !r.draft && String(r.tag_name || '').trim() === 'alpha-agents');
+  if (alphaRel) {
+    const assets = Array.isArray(alphaRel.assets) ? alphaRel.assets : [];
+    const manifestFamilies = alphaManifestJson?.families || alphaManifestJson?.agents || {};
+    for (const fam of ['windows', 'linux', 'macos'] as AgentFamily[]) {
+      const spec = AGENT_SLOT_SPECS[fam];
+      const tarAsset = assets.find((a: any) => String(a?.name || '').trim() === spec.bundleAsset);
+      const dlUrl = String(tarAsset?.browser_download_url || '').trim();
+      if (!dlUrl.startsWith('https://')) continue;
+      const shaAsset =
+        assets.find((a: any) => String(a?.name || '').trim() === `${spec.bundleAsset}.sha256`) ||
+        (fam === 'macos' ? assets.find((a: any) => String(a?.name || '').trim() === 'vitrine-macos-universal.sha256') : null);
+      const shaUrl = String(shaAsset?.browser_download_url || '').trim();
+      const mf = manifestFamilies?.[fam] || {};
+      const ver = cleanSlotSemver(mf.version) || cleanSlotSemver(APP_VERSION) || APP_VERSION;
+      alpha[fam] = {
+        version: ver,
+        commit: typeof mf.commit === 'string' && mf.commit.trim() ? mf.commit.trim().slice(0, 12) : 'alpha',
+        releaseTag: 'alpha-agents',
+        publishedAt: String(mf.builtAt || tarAsset?.updated_at || alphaRel.published_at || new Date().toISOString()),
+        downloadUrl: dlUrl,
+        sha256Url: shaUrl.startsWith('https://') ? shaUrl : `${dlUrl}.sha256`,
+        minSupportedAgentVersion: cleanSlotSemver(mf.minSupportedAgentVersion) || MIN_SUPPORTED_AGENT_VERSION,
+        channel: 'alpha'
+      };
+    }
+  }
+
+  return { stable, alpha };
+}
+
+async function fetchJsonSafe(urlStr: string, maxBytes = 256 * 1024): Promise<any | null> {
+  try {
+    const res = await safeOutboundFetch(urlStr, {
+      method: 'GET',
+      timeoutMs: 6500,
+      maxBytes,
+      maxRedirects: 5,
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': `Vitrine-RMM/${APP_VERSION}`
+      }
+    });
+    if (!res.ok || !res.bodyBuffer) return null;
+    return JSON.parse(res.bodyBuffer.toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export async function refreshAgentSlotsCatalog(force = false): Promise<CatalogCacheEntry> {
+  if (!force && slotCatalogCache && Date.now() - slotCatalogCache.fetchedAtMs < 15 * 60_000) {
+    return slotCatalogCache;
+  }
+  const relJson = await fetchJsonSafe(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=40`, 1024 * 1024);
+  if (!Array.isArray(relJson)) {
+    return (
+      slotCatalogCache || {
+        stable: {
+          windows: { latestTag: null, latestAvailable: null },
+          linux: { latestTag: null, latestAvailable: null },
+          macos: { latestTag: null, latestAvailable: null }
+        },
+        alpha: { windows: null, linux: null, macos: null },
+        fetchedAtMs: 0,
+        source: 'none'
+      }
+    );
+  }
+
+  let alphaManifest: any = null;
+  const alphaRel = relJson.find((r) => r && !r.draft && String(r.tag_name || '').trim() === 'alpha-agents');
+  if (alphaRel && Array.isArray(alphaRel.assets)) {
+    const mfUrl = findManifestAssetUrl(alphaRel.assets);
+    if (mfUrl) {
+      alphaManifest = await fetchJsonSafe(mfUrl, 64 * 1024);
+    }
+  }
+
+  const parsed = parseAgentReleasesCatalog(relJson, alphaManifest);
+  // Populate minSupportedAgentVersion from latest stable agent-manifest.json if attached
+  for (const fam of ['windows', 'linux', 'macos'] as AgentFamily[]) {
+    const avail = parsed.stable[fam].latestAvailable;
+    if (!avail) continue;
+    const relObj = relJson.find((r) => String(r?.tag_name || '').trim() === avail.releaseTag);
+    const mfUrl = relObj && Array.isArray(relObj.assets) ? findManifestAssetUrl(relObj.assets) : null;
+    if (mfUrl) {
+      const mf = await fetchJsonSafe(mfUrl, 64 * 1024);
+      const minVer = cleanSlotSemver(mf?.families?.[fam]?.minSupportedAgentVersion || mf?.minSupportedAgentVersion);
+      if (minVer) avail.minSupportedAgentVersion = minVer;
+      if (typeof mf?.families?.[fam]?.commit === 'string' && mf.families[fam].commit.trim()) {
+        avail.commit = mf.families[fam].commit.trim().slice(0, 12);
+      }
+    }
+  }
+
+  slotCatalogCache = {
+    ...parsed,
+    fetchedAtMs: Date.now(),
+    source: 'github_live'
+  };
+  return slotCatalogCache;
+}
+
+export function getAgentSlotUpdatePreflight(
+  scope: AgentFamily | 'server',
+  opts?: { targetVersion?: string | null; minSupportedOverride?: string | null }
+): AgentUpdatePreflightResult {
+  const effectiveMinRaw = cleanSlotSemver(opts?.minSupportedOverride);
+  const effectiveMin =
+    effectiveMinRaw && compareSlotSemver(effectiveMinRaw, MIN_SUPPORTED_AGENT_VERSION) > 0
+      ? effectiveMinRaw
+      : MIN_SUPPORTED_AGENT_VERSION;
+  const fallbackTarget =
+    scope === 'server' ? APP_VERSION : getActiveAgentSlotVersion(scope) || APP_VERSION;
+  const targetVersion = cleanSlotSemver(opts?.targetVersion) || fallbackTarget;
+
+  const osFilterSql =
+    scope === 'windows'
+      ? "AND LOWER(COALESCE(d.os_type, '')) = 'windows'"
+      : scope === 'linux'
+        ? "AND LOWER(COALESCE(d.os_type, '')) = 'linux'"
+        : scope === 'macos'
+          ? "AND LOWER(COALESCE(d.os_type, '')) IN ('macos', 'darwin')"
+          : '';
+
+  const rows = db
+    .prepare(
+      `SELECT d.id, d.hostname, t.name AS tenant_name, d.os_type, d.status,
+              d.companion_version, d.agent_protocol_version
+       FROM devices d
+       LEFT JOIN tenants t ON t.id = d.tenant_id
+       WHERE COALESCE(d.lifecycle_state, 'active') = 'active' ${osFilterSql}
+       ORDER BY d.hostname ASC`
+    )
+    .all() as Array<{
+    id: string;
+    hostname: string;
+    tenant_name?: string | null;
+    os_type?: string | null;
+    status?: string | null;
+    companion_version?: string | null;
+    agent_protocol_version?: number | null;
+  }>;
+
+  const atRiskDevices: AgentAtRiskDevice[] = [];
+  let offlineCount = 0;
+
+  for (const row of rows) {
+    const cleanVer = cleanSlotSemver(row.companion_version);
+    const proto = Number(row.agent_protocol_version || 1);
+    if (String(row.status || '').toLowerCase() !== 'online') {
+      offlineCount++;
+    }
+
+    if (!cleanVer) {
+      atRiskDevices.push({
+        id: row.id,
+        hostname: row.hostname,
+        tenantName: row.tenant_name || 'Unassigned',
+        osType: row.os_type || 'unknown',
+        status: row.status || 'offline',
+        companionVersion: row.companion_version || null,
+        protocolVersion: proto,
+        riskType: 'unknown_version',
+        riskLevel: 'warning',
+        reason: 'Agent version is missing or unparseable; automatic OTA compatibility cannot be verified.'
+      });
+      continue;
+    }
+
+    if (compareSlotSemver(cleanVer, effectiveMin) < 0) {
+      atRiskDevices.push({
+        id: row.id,
+        hostname: row.hostname,
+        tenantName: row.tenant_name || 'Unassigned',
+        osType: row.os_type || 'unknown',
+        status: row.status || 'offline',
+        companionVersion: cleanVer,
+        protocolVersion: proto,
+        riskType: 'below_min_supported',
+        riskLevel: 'critical',
+        reason: `Agent v${cleanVer} is below minimum supported v${effectiveMin}; it will no longer be supported, may fail self-update, and risks losing connection.`
+      });
+      continue;
+    }
+
+    if (proto < 2 && compareSlotSemver(cleanVer, targetVersion) < 0) {
+      atRiskDevices.push({
+        id: row.id,
+        hostname: row.hostname,
+        tenantName: row.tenant_name || 'Unassigned',
+        osType: row.os_type || 'unknown',
+        status: row.status || 'offline',
+        companionVersion: cleanVer,
+        protocolVersion: proto,
+        riskType: 'legacy_protocol',
+        riskLevel: 'warning',
+        reason: `Agent v${cleanVer} uses legacy wire protocol v${proto} and may require manual reinstall if WSS OTA handshakes fail.`
+      });
+    }
+  }
+
+  const criticalCount = atRiskDevices.filter((d) => d.riskLevel === 'critical').length;
+  return {
+    scope,
+    minSupportedAgentVersion: effectiveMin,
+    targetVersion,
+    totalDevices: rows.length,
+    atRiskCount: atRiskDevices.length,
+    criticalCount,
+    warningCount: atRiskDevices.length - criticalCount,
+    offlineCount,
+    atRiskDevices
+  };
+}
+
+async function extractValidatedAgentBundle(
+  tarBuf: Buffer,
+  family: AgentFamily,
+  stagingDir: string
+): Promise<string[]> {
+  const spec = AGENT_SLOT_SPECS[family];
+  fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+  const tmpTar = path.join(stagingDir, `.bundle-${crypto.randomUUID()}.tar.gz`);
+  try {
+    fs.writeFileSync(tmpTar, tarBuf, { mode: 0o600 });
+    const { stdout: listingStdout } = await execFileAsync('tar', ['-tzf', tmpTar], { timeout: 30_000 });
+    const { stdout: verboseStdout } = await execFileAsync('tar', ['-tvzf', tmpTar], { timeout: 30_000 });
+    if (
+      !validateTarBundleEntries(listingStdout, spec.allowedFiles) ||
+      !validateTarBundleVerboseEntries(verboseStdout, spec.allowedFiles)
+    ) {
+      throw new Error(`Invalid or unsafe archive contents for ${spec.label} bundle.`);
+    }
+
+    await execFileAsync(
+      'tar',
+      ['-xzf', tmpTar, '--no-same-owner', '--no-same-permissions', '-C', stagingDir],
+      { timeout: 60_000 }
+    );
+  } finally {
+    try {
+      if (fs.existsSync(tmpTar)) fs.unlinkSync(tmpTar);
+    } catch {}
+  }
+
+  const extractedFiles: string[] = [];
+  for (const name of spec.allowedFiles) {
+    const filePath = path.join(stagingDir, name);
+    if (!fs.existsSync(filePath)) continue;
+    const lst = fs.lstatSync(filePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw new Error(`Unexpected non-regular file '${name}' in ${spec.label} bundle.`);
+    }
+    const headerBuf = fs.readFileSync(filePath);
+    if (!matchesExpectedMagic(headerBuf, spec.magicKind)) {
+      throw new Error(`Binary '${name}' failed ${spec.magicKind.toUpperCase()} header or size validation.`);
+    }
+    fs.chmodSync(filePath, spec.fileMode);
+    extractedFiles.push(name);
+  }
+
+  for (const req of spec.requiredFiles) {
+    if (!extractedFiles.includes(req)) {
+      throw new Error(`Archive missing required binary '${req}' for ${spec.label}.`);
+    }
+  }
+
+  return extractedFiles;
+}
+
+async function afterSlotMutated(family: AgentFamily): Promise<void> {
+  try {
+    const { clearOtaPlatformCache } = await import('./agentRollout.js');
+    clearOtaPlatformCache();
+  } catch {}
+  try {
+    const { invalidateOtaShaCache } = await import('../agent/checkinProcessor.js');
+    invalidateOtaShaCache();
+  } catch {}
+  if (family === 'windows') {
+    try {
+      const { codeSigningService } = await import('../signing/index.js');
+      codeSigningService.clearSignedTemplateCache();
+      await codeSigningService.autoResignTemplatesOnVersionUpdate(true, getActiveWindowsSigningStampKey());
+    } catch {}
+  }
+}
+
+function swapStagingIntoActiveSlot(family: AgentFamily, stagingDir: string, meta: AgentSlotMetadata): void {
+  fs.mkdirSync(getAgentSlotsRootDir(), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(stagingDir, 'metadata.json'), JSON.stringify(meta, null, 2), { mode: 0o600 });
+  const activeDir = getAgentSlotDir(family);
+  const prevDir = getAgentSlotPrevDir(family);
+
+  if (fs.existsSync(prevDir)) {
+    fs.rmSync(prevDir, { recursive: true, force: true });
+  }
+  if (fs.existsSync(activeDir)) {
+    fs.renameSync(activeDir, prevDir);
+  }
+  try {
+    fs.renameSync(stagingDir, activeDir);
+    fs.chmodSync(activeDir, 0o755);
+  } catch (err) {
+    if (!fs.existsSync(activeDir) && fs.existsSync(prevDir)) {
+      try {
+        fs.renameSync(prevDir, activeDir);
+      } catch {}
+    }
+    throw err;
+  }
+}
+
+export async function installAgentSlotFromUpload(
+  family: AgentFamily,
+  opts: {
+    base64Data: string;
+    filename?: string;
+    version?: string;
+    commit?: string;
+    minSupportedAgentVersion?: string;
+    actor?: string;
+  }
+): Promise<{ success: boolean; slot: AgentSlotMetadata }> {
+  const cleanB64 = String(opts.base64Data || '').replace(/^data:[^;]+;base64,/, '').trim();
+  if (!cleanB64) {
+    throw new Error('Archive data is required.');
+  }
+  const tarBuf = Buffer.from(cleanB64, 'base64');
+  if (tarBuf.length < 4096 || tarBuf.length > MAX_AGENT_BUNDLE_BYTES) {
+    throw new Error(`Uploaded bundle size (${tarBuf.length} bytes) is out of range.`);
+  }
+  const bundleSha256 = crypto.createHash('sha256').update(tarBuf).digest('hex');
+  const stagingDir = getAgentSlotStagingDir(family);
+  try {
+    const files = await extractValidatedAgentBundle(tarBuf, family, stagingDir);
+    const meta: AgentSlotMetadata = {
+      family,
+      version: cleanSlotSemver(opts.version) || cleanSlotSemver(APP_VERSION) || APP_VERSION,
+      commit: String(opts.commit || 'manual').trim().slice(0, 12) || 'manual',
+      channel: getAgentSlotChannels()[family],
+      source: 'manual_upload',
+      releaseTag: opts.filename ? path.basename(String(opts.filename)).slice(0, 80) : 'manual-upload',
+      bundleSha256,
+      minSupportedAgentVersion:
+        cleanSlotSemver(opts.minSupportedAgentVersion) || MIN_SUPPORTED_AGENT_VERSION,
+      protocolVersion: 2,
+      installedAt: new Date().toISOString(),
+      files
+    };
+    swapStagingIntoActiveSlot(family, stagingDir, meta);
+    await afterSlotMutated(family);
+
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, NULL, 'Agent Slot Updated (Upload)', ?)
+    `).run(
+      `aud-slot-${crypto.randomUUID()}`,
+      opts.actor || 'admin',
+      `Updated ${family} agent slot to v${meta.version} from manual bundle upload (sha256=${bundleSha256.slice(0, 12)}).`
+    );
+    return { success: true, slot: meta };
+  } finally {
+    try {
+      if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+export async function installAgentSlotFromGithub(
+  family: AgentFamily,
+  opts: { channel?: AgentSlotChannel; actor?: string } = {}
+): Promise<{ success: boolean; slot: AgentSlotMetadata }> {
+  const catalog = await refreshAgentSlotsCatalog(true);
+  const channels = getAgentSlotChannels();
+  const targetChannel: AgentSlotChannel = opts.channel === 'alpha' || (!opts.channel && channels[family] === 'alpha') ? 'alpha' : 'stable';
+  const candidate =
+    targetChannel === 'alpha' ? catalog.alpha[family] : catalog.stable[family].latestAvailable;
+
+  if (!candidate) {
+    const pendingTag = targetChannel === 'stable' ? catalog.stable[family].latestTag : 'alpha-agents';
+    throw new Error(
+      pendingTag
+        ? `No ${targetChannel} bundle asset is published yet for ${AGENT_SLOT_SPECS[family].label} (${pendingTag} CI build may still be running).`
+        : `No ${targetChannel} release bundle found for ${AGENT_SLOT_SPECS[family].label} on ${GITHUB_REPO}.`
+    );
+  }
+
+  const tarRes = await safeOutboundFetch(candidate.downloadUrl, {
+    method: 'GET',
+    timeoutMs: 45_000,
+    maxBytes: MAX_AGENT_BUNDLE_BYTES,
+    maxRedirects: 5,
+    headers: { 'User-Agent': `Vitrine-RMM/${APP_VERSION}` }
+  });
+  if (!tarRes.ok || !tarRes.bodyBuffer || tarRes.bodyBuffer.length < 4096) {
+    throw new Error(`Failed downloading ${AGENT_SLOT_SPECS[family].bundleAsset} (HTTP ${tarRes.status}).`);
+  }
+
+  if (!candidate.sha256Url) {
+    throw new Error(`Missing SHA-256 manifest URL for ${candidate.releaseTag}.`);
+  }
+  const shaRes = await safeOutboundFetch(candidate.sha256Url, {
+    method: 'GET',
+    timeoutMs: 10_000,
+    maxBytes: 16_384,
+    maxRedirects: 5,
+    headers: { 'User-Agent': `Vitrine-RMM/${APP_VERSION}` }
+  });
+  if (!shaRes.ok || !shaRes.bodyBuffer) {
+    throw new Error(`Failed fetching SHA-256 checksum manifest for ${candidate.releaseTag}.`);
+  }
+
+  const expectedSha = parseBundleSha256Manifest(
+    shaRes.bodyBuffer.toString('utf8'),
+    AGENT_SLOT_SPECS[family].bundleAsset
+  );
+  if (!/^[0-9a-f]{64}$/.test(expectedSha)) {
+    throw new Error(`Invalid or unmatched SHA-256 manifest entry for ${AGENT_SLOT_SPECS[family].bundleAsset}.`);
+  }
+  const actualSha = crypto.createHash('sha256').update(tarRes.bodyBuffer).digest('hex').toLowerCase();
+  if (!crypto.timingSafeEqual(Buffer.from(actualSha, 'ascii'), Buffer.from(expectedSha, 'ascii'))) {
+    throw new Error(`Downloaded ${AGENT_SLOT_SPECS[family].bundleAsset} failed SHA-256 verification.`);
+  }
+
+  const stagingDir = getAgentSlotStagingDir(family);
+  try {
+    const files = await extractValidatedAgentBundle(tarRes.bodyBuffer, family, stagingDir);
+    const meta: AgentSlotMetadata = {
+      family,
+      version: candidate.version,
+      commit: candidate.commit || candidate.releaseTag,
+      channel: targetChannel,
+      source: 'github_release',
+      releaseTag: candidate.releaseTag,
+      bundleSha256: actualSha,
+      minSupportedAgentVersion: candidate.minSupportedAgentVersion || MIN_SUPPORTED_AGENT_VERSION,
+      protocolVersion: 2,
+      installedAt: new Date().toISOString(),
+      files
+    };
+    swapStagingIntoActiveSlot(family, stagingDir, meta);
+    await afterSlotMutated(family);
+
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, NULL, 'Agent Slot Updated (GitHub)', ?)
+    `).run(
+      `aud-slot-${crypto.randomUUID()}`,
+      opts.actor || 'admin',
+      `Updated ${family} agent slot to v${meta.version} (${meta.releaseTag}, channel=${targetChannel}).`
+    );
+    return { success: true, slot: meta };
+  } finally {
+    try {
+      if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+export async function compileAgentSlotLocally(
+  family: AgentFamily,
+  actor = 'admin'
+): Promise<{ success: boolean; slot: AgentSlotMetadata }> {
+  if (family === 'macos') {
+    throw new Error('macOS universal agents cannot be compiled locally on a Linux host; use Update from GitHub or Upload Bundle.');
+  }
+  const repoCandidates = [path.resolve(__dirname, '../../..'), path.resolve(__dirname, '../../../..')];
+  const repoRoot = repoCandidates.find((r) => fs.existsSync(path.join(r, 'backend', 'windows-agent', 'build.sh'))) || null;
+  if (!repoRoot) {
+    throw new Error('Local source checkout unavailable in this deployment (Docker container mode); use Update from GitHub or Upload Bundle.');
+  }
+  const backendDir = path.join(repoRoot, 'backend');
+  const scriptRel = family === 'windows' ? 'windows-agent/build.sh' : 'posix-agent/build.sh';
+  await execFileAsync('bash', [scriptRel], { cwd: backendDir, timeout: 180_000 });
+
+  const builtDir = path.join(backendDir, 'dist', family === 'windows' ? 'windows-agents' : 'posix-agents');
+  const spec = AGENT_SLOT_SPECS[family];
+  const stagingDir = getAgentSlotStagingDir(family);
+  try {
+    fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+    const files: string[] = [];
+    const hash = crypto.createHash('sha256');
+    for (const name of spec.allowedFiles) {
+      const src = path.join(builtDir, name);
+      if (!fs.existsSync(src) || !fs.statSync(src).isFile()) continue;
+      const dst = path.join(stagingDir, name);
+      fs.copyFileSync(src, dst);
+      fs.chmodSync(dst, spec.fileMode);
+      hash.update(fs.readFileSync(dst));
+      files.push(name);
+    }
+    for (const req of spec.requiredFiles) {
+      if (!files.includes(req)) {
+        throw new Error(`Local build did not produce required binary '${req}'.`);
+      }
+    }
+    const meta: AgentSlotMetadata = {
+      family,
+      version: cleanSlotSemver(APP_VERSION) || APP_VERSION,
+      commit: APP_INSTALLED_COMMIT,
+      channel: getAgentSlotChannels()[family],
+      source: 'local_build',
+      releaseTag: `local-${APP_INSTALLED_COMMIT}`,
+      bundleSha256: hash.digest('hex'),
+      minSupportedAgentVersion: MIN_SUPPORTED_AGENT_VERSION,
+      protocolVersion: 2,
+      installedAt: new Date().toISOString(),
+      files
+    };
+    swapStagingIntoActiveSlot(family, stagingDir, meta);
+    await afterSlotMutated(family);
+
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, NULL, 'Agent Slot Compiled Locally', ?)
+    `).run(
+      `aud-slot-${crypto.randomUUID()}`,
+      actor,
+      `Locally compiled ${family} agent slot v${meta.version} (${meta.commit}).`
+    );
+    return { success: true, slot: meta };
+  } finally {
+    try {
+      if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+export async function rollbackAgentSlot(
+  family: AgentFamily,
+  opts: { mode?: 'previous' | 'bundled'; actor?: string } = {}
+): Promise<{ success: boolean; mode: 'previous' | 'bundled'; activeVersion: string | null }> {
+  const activeDir = getAgentSlotDir(family);
+  const prevDir = getAgentSlotPrevDir(family);
+  const usePrevious = opts.mode !== 'bundled' && fs.existsSync(path.join(prevDir, 'metadata.json'));
+
+  if (usePrevious) {
+    const tmpOld = path.join(getAgentSlotsRootDir(), `.${family}.old.${crypto.randomUUID().slice(0, 8)}`);
+    if (fs.existsSync(activeDir)) fs.renameSync(activeDir, tmpOld);
+    try {
+      fs.renameSync(prevDir, activeDir);
+      if (fs.existsSync(tmpOld)) fs.rmSync(tmpOld, { recursive: true, force: true });
+    } catch (err) {
+      if (!fs.existsSync(activeDir) && fs.existsSync(tmpOld)) fs.renameSync(tmpOld, activeDir);
+      throw err;
+    }
+  } else {
+    if (fs.existsSync(activeDir)) fs.rmSync(activeDir, { recursive: true, force: true });
+    if (fs.existsSync(prevDir)) fs.rmSync(prevDir, { recursive: true, force: true });
+  }
+
+  await afterSlotMutated(family);
+  const activeVersion = getActiveAgentSlotVersion(family);
+  db.prepare(`
+    INSERT INTO audit_logs (id, username, device_id, action, details)
+    VALUES (?, ?, NULL, 'Agent Slot Rolled Back', ?)
+  `).run(
+    `aud-slot-${crypto.randomUUID()}`,
+    opts.actor || 'admin',
+    `Rolled back ${family} agent slot (mode=${usePrevious ? 'previous' : 'bundled'}, active=${activeVersion || 'none'}).`
+  );
+  return { success: true, mode: usePrevious ? 'previous' : 'bundled', activeVersion };
+}
+
+export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
+  deploymentMode: 'docker' | 'bare_metal';
+  dockerAgentUpdatesSupported: boolean;
+  serverVersion: string;
+  minSupportedAgentVersion: string;
+  upstreamSource: 'github_live' | 'none';
+  slots: Record<AgentFamily, AgentSlotStatusView>;
+}> {
+  const catalog = await refreshAgentSlotsCatalog(forceRefresh);
+  const channels = getAgentSlotChannels();
+  const isDocker = process.env.VITRINE_DOCKER === 'true' || fs.existsSync('/.dockerenv');
+  const hasRepoRoot = [path.resolve(__dirname, '../../..'), path.resolve(__dirname, '../../../..')].some((r) =>
+    fs.existsSync(path.join(r, 'backend', 'windows-agent', 'build.sh'))
+  );
+
+  const slots = {} as Record<AgentFamily, AgentSlotStatusView>;
+  for (const fam of ['windows', 'linux', 'macos'] as AgentFamily[]) {
+    const spec = AGENT_SLOT_SPECS[fam];
+    const channel = channels[fam];
+    const overrideMeta = readAgentSlotMetadata(fam);
+    const hasOverride = Boolean(
+      overrideMeta && getActiveAgentSlotBinaryPath(fam, spec.requiredFiles[0])
+    );
+    const bundledDir = resolveBundledFamilyDir(fam);
+    const bundledAvailable = Boolean(bundledDir);
+    const legacyMac = fam === 'macos' ? readLegacyMacosCacheInfo() : null;
+    const hasRollback = fs.existsSync(path.join(getAgentSlotPrevDir(fam), 'metadata.json'));
+
+    let installedVersion: string | null = null;
+    let installedCommit: string | null = null;
+    let source: AgentSlotStatusView['source'] = 'missing';
+    let releaseTag: string | null = null;
+    let installedAt: string | null = null;
+    let filesCount = 0;
+
+    if (hasOverride && overrideMeta) {
+      installedVersion = cleanSlotSemver(overrideMeta.version) || overrideMeta.version;
+      installedCommit = overrideMeta.commit;
+      source =
+        overrideMeta.source === 'manual_upload'
+          ? 'slot_upload'
+          : overrideMeta.source === 'local_build'
+            ? 'slot_local'
+            : 'slot_github';
+      releaseTag = overrideMeta.releaseTag;
+      installedAt = overrideMeta.installedAt;
+      filesCount = Array.isArray(overrideMeta.files) ? overrideMeta.files.length : 0;
+    } else if (bundledDir) {
+      installedVersion = cleanSlotSemver(APP_VERSION) || APP_VERSION;
+      installedCommit = APP_INSTALLED_COMMIT;
+      source = 'bundled';
+      for (const name of spec.allowedFiles) {
+        if (fs.existsSync(path.join(bundledDir, name))) filesCount++;
+      }
+    } else if (legacyMac) {
+      installedVersion = legacyMac.version;
+      installedCommit = null;
+      source = 'legacy_cache';
+      for (const name of spec.allowedFiles) {
+        if (fs.existsSync(path.join(legacyMac.dir, name))) filesCount++;
+      }
+    }
+
+    const latestAvailable =
+      channel === 'alpha' ? catalog.alpha[fam] : catalog.stable[fam].latestAvailable;
+    const latestReleaseTag =
+      channel === 'alpha' ? (catalog.alpha[fam] ? 'alpha-agents' : null) : catalog.stable[fam].latestTag;
+
+    let pendingCiBuild = false;
+    let pendingReleaseTag: string | null = null;
+    if (channel === 'stable' && latestReleaseTag) {
+      const tagParsed = parseReleaseTagForFamily(latestReleaseTag, fam);
+      if (tagParsed) {
+        if (!latestAvailable || compareSlotSemver(tagParsed.version, latestAvailable.version) > 0) {
+          pendingCiBuild = true;
+          pendingReleaseTag = latestReleaseTag;
+        }
+      }
+    }
+
+    let updateAvailable = false;
+    if (latestAvailable) {
+      if (!installedVersion) {
+        updateAvailable = true;
+      } else if (channel === 'alpha') {
+        updateAvailable =
+          compareSlotSemver(installedVersion, latestAvailable.version) < 0 ||
+          (Boolean(latestAvailable.commit) &&
+            latestAvailable.commit !== 'alpha' &&
+            installedCommit !== latestAvailable.commit);
+      } else {
+        updateAvailable = compareSlotSemver(installedVersion, latestAvailable.version) < 0;
+      }
+    }
+
+    const preflight = getAgentSlotUpdatePreflight(fam, {
+      targetVersion: latestAvailable?.version || installedVersion || APP_VERSION,
+      minSupportedOverride: latestAvailable?.minSupportedAgentVersion
+    });
+
+    slots[fam] = {
+      family: fam,
+      label: spec.label,
+      channel,
+      installedVersion,
+      installedCommit,
+      source,
+      releaseTag,
+      installedAt,
+      filesCount,
+      hasOverride,
+      hasRollback,
+      bundledAvailable,
+      canLocalCompile: !isDocker && hasRepoRoot && fam !== 'macos',
+      latestAvailable,
+      latestReleaseTag,
+      pendingCiBuild,
+      pendingReleaseTag,
+      updateAvailable,
+      preflight
+    };
+  }
+
+  return {
+    deploymentMode: isDocker ? 'docker' : 'bare_metal',
+    dockerAgentUpdatesSupported: true,
+    serverVersion: APP_VERSION,
+    minSupportedAgentVersion: MIN_SUPPORTED_AGENT_VERSION,
+    upstreamSource: catalog.source,
+    slots
+  };
+}

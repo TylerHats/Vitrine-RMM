@@ -17,6 +17,12 @@ import {
 import { resolveEffectiveDevicePolicy } from '../policy/index.js';
 import { installerGenerator } from '../agent/installerGenerator.js';
 import { cutAtFirst } from '../../utils/safeTrim.js';
+import {
+  getActiveAgentSlotBinaryPath,
+  getActiveAgentSlotVersion,
+  osTypeToAgentFamily,
+  type AgentFamily
+} from './agentSlots.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -182,6 +188,9 @@ function getFileArtifactInfo(filePath: string): { size: number; sha256: string }
 }
 
 export function resolveMacosHelperPath(): string | null {
+  const slotHelper = getActiveAgentSlotBinaryPath('macos', 'VitrineHelper');
+  if (slotHelper) return slotHelper;
+
   const candidates = [
     path.resolve(__dirname, '../../posix-agents/VitrineHelper'),
     path.resolve(__dirname, '../../../dist/posix-agents/VitrineHelper'),
@@ -488,7 +497,21 @@ export function resolveOtaPlatformMeta(platform: string, opts?: OtaPlatformOptio
   };
 }
 
+export function getTargetVersionForOs(osType?: string | null): string {
+  const family = osTypeToAgentFamily(osType);
+  return getActiveAgentSlotVersion(family) || APP_VERSION;
+}
+
 export function buildOtaManifestPayload() {
+  const winVer = getActiveAgentSlotVersion('windows') || APP_VERSION;
+  const linuxVer = getActiveAgentSlotVersion('linux') || APP_VERSION;
+  const macVer = getActiveAgentSlotVersion('macos') || APP_VERSION;
+  const versionForPlatform = (plat: string): string => {
+    if (plat.startsWith('windows')) return winVer;
+    if (plat.startsWith('linux')) return linuxVer;
+    if (plat.startsWith('macos')) return macVer;
+    return APP_VERSION;
+  };
   const plats = [
     'windows',
     'windows-tray',
@@ -500,11 +523,12 @@ export function buildOtaManifestPayload() {
     'macos-universal',
     'macos-helper'
   ];
-  const entries: Record<string, { size: number; signed: boolean; sha256: string; url: string }> = {};
+  const entries: Record<string, { version: string; size: number; signed: boolean; sha256: string; url: string }> = {};
   for (const p of plats) {
     const meta = resolveOtaPlatformMeta(p);
     if (meta) {
       entries[p] = {
+        version: versionForPlatform(p),
         size: meta.size,
         signed: meta.signed,
         sha256: meta.sha256,
@@ -514,6 +538,11 @@ export function buildOtaManifestPayload() {
   }
   return {
     version: APP_VERSION,
+    familyVersions: {
+      windows: winVer,
+      linux: linuxVer,
+      macos: macVer
+    },
     protocolVersion: 2,
     supportedProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS,
     minSupportedAgentVersion: MIN_SUPPORTED_AGENT_VERSION,
@@ -877,14 +906,15 @@ export function resolveDeviceOtaPlatforms(dev: {
 export function isDeviceEligibleForAutoUpdate(
   compat: ReturnType<typeof classifyAgentCompatibility>,
   policy: AgentUpdatePolicyRecord,
-  artifactAvailable: boolean
+  artifactAvailable: boolean,
+  targetVersion = APP_VERSION
 ): boolean {
   if (!artifactAvailable) return false;
   if (policy.mode === 'manual_only') return false;
   if (policy.mode === 'pinned') {
     const cleanPinned = cleanAgentSemver(policy.pinned_version) || String(policy.pinned_version || '').trim();
-    const cleanServer = cleanAgentSemver(APP_VERSION) || APP_VERSION;
-    if (!cleanPinned || cleanPinned !== cleanServer) {
+    const cleanTarget = cleanAgentSemver(targetVersion) || targetVersion;
+    if (!cleanPinned || cleanPinned !== cleanTarget) {
       return false;
     }
     if (compat.cleanReported === cleanPinned) {
@@ -923,7 +953,8 @@ export async function queueAgentOtaUpdateForDevice(
   }
   const actor = opts.actor || 'admin';
   const effPolicy = resolveEffectiveAgentUpdatePolicy(dev);
-  const compat = classifyAgentCompatibility(dev.companion_version);
+  const targetVer = getTargetVersionForOs(dev.os_type);
+  const compat = classifyAgentCompatibility(dev.companion_version, targetVer);
 
   if (!opts.force) {
     if (effPolicy.mode === 'manual_only') {
@@ -932,30 +963,30 @@ export async function queueAgentOtaUpdateForDevice(
         skipped: true,
         statusCode: 409,
         reason: `Skipped: policy (${effPolicy.scope_tier}) sets endpoint to Manual Only.`,
-        version: APP_VERSION,
+        version: targetVer,
         signed: false
       };
     }
     if (effPolicy.mode === 'pinned') {
       const cleanPinned = cleanAgentSemver(effPolicy.pinned_version) || String(effPolicy.pinned_version || '').trim();
-      const cleanServer = cleanAgentSemver(APP_VERSION) || APP_VERSION;
+      const cleanTarget = cleanAgentSemver(targetVer) || targetVer;
       if (cleanPinned && compat.cleanReported === cleanPinned) {
         return {
           success: false,
           skipped: true,
           statusCode: 409,
           reason: `Skipped: endpoint already matches pinned version v${cleanPinned}.`,
-          version: APP_VERSION,
+          version: targetVer,
           signed: false
         };
       }
-      if (!cleanPinned || cleanPinned !== cleanServer) {
+      if (!cleanPinned || cleanPinned !== cleanTarget) {
         return {
           success: false,
           skipped: true,
           statusCode: 409,
-          reason: `Skipped: endpoint is pinned to v${cleanPinned || 'unspecified'}, which differs from control plane v${APP_VERSION}.`,
-          version: APP_VERSION,
+          reason: `Skipped: endpoint is pinned to v${cleanPinned || 'unspecified'}, which differs from target ${dev.os_type || 'agent'} version v${targetVer}.`,
+          version: targetVer,
           signed: false
         };
       }
@@ -965,8 +996,8 @@ export async function queueAgentOtaUpdateForDevice(
         success: false,
         skipped: true,
         statusCode: 409,
-        reason: `Skipped: endpoint agent (v${compat.cleanReported}) is newer than control plane (v${APP_VERSION}) and Allow Newer Test Agents is enabled.`,
-        version: APP_VERSION,
+        reason: `Skipped: endpoint agent (v${compat.cleanReported}) is newer than active ${dev.os_type || 'agent'} target (v${targetVer}) and Allow Newer Test Agents is enabled.`,
+        version: targetVer,
         signed: false
       };
     }
@@ -981,7 +1012,7 @@ export async function queueAgentOtaUpdateForDevice(
         skipped: true,
         statusCode: 409,
         reason: 'Skipped: a self_update task is already queued or dispatched for this endpoint.',
-        version: APP_VERSION,
+        version: targetVer,
         signed: false
       };
     }
@@ -1025,12 +1056,12 @@ export async function queueAgentOtaUpdateForDevice(
           });
         }
       } catch (signErr: any) {
-        if (strictVerify) {
+          if (strictVerify) {
           return {
             success: false,
             statusCode: 409,
             reason: `Refused OTA dispatch: ${signErr?.message || 'strict Authenticode signing failed for branded Windows OTA binary.'}`,
-            version: APP_VERSION,
+            version: targetVer,
             signed: false
           };
         }
@@ -1044,7 +1075,7 @@ export async function queueAgentOtaUpdateForDevice(
       success: false,
       statusCode: 404,
       reason: `No compiled OTA agent template found for ${agentPlat}`,
-      version: APP_VERSION,
+      version: targetVer,
       signed: false
     };
   }
@@ -1061,7 +1092,7 @@ export async function queueAgentOtaUpdateForDevice(
       statusCode: 409,
       reason:
         'Refused OTA dispatch: strict code signing verification is enabled, but the Windows OTA binary is unsigned.',
-      version: APP_VERSION,
+      version: targetVer,
       signed: false
     };
   }
@@ -1070,7 +1101,7 @@ export async function queueAgentOtaUpdateForDevice(
 
   const taskId = `task-ota-${crypto.randomUUID().slice(0, 10)}`;
   const payloadObj: Record<string, unknown> = {
-    targetVersion: APP_VERSION,
+    targetVersion: targetVer,
     platform: meta.platform,
     sha256: meta.sha256,
     signed: meta.signed,
@@ -1079,13 +1110,13 @@ export async function queueAgentOtaUpdateForDevice(
     autoRollback: Boolean(allowRollback),
     updateTray: Boolean(trayMeta)
   };
-  payloadObj.signature = signOtaArtifact(meta.sha256, APP_VERSION, meta.signed);
+  payloadObj.signature = signOtaArtifact(meta.sha256, targetVer, meta.signed);
   if (trayMeta) {
     payloadObj.trayPlatform = trayMeta.platform;
     payloadObj.trayUrl = trayMeta.url;
     payloadObj.traySha256 = trayMeta.sha256;
     payloadObj.traySigned = trayMeta.signed;
-    payloadObj.traySignature = signOtaArtifact(trayMeta.sha256, APP_VERSION, trayMeta.signed);
+    payloadObj.traySignature = signOtaArtifact(trayMeta.sha256, targetVer, trayMeta.signed);
   }
   const payloadJson = JSON.stringify(payloadObj);
 
@@ -1115,14 +1146,14 @@ export async function queueAgentOtaUpdateForDevice(
     `aud-${crypto.randomUUID()}`,
     actor,
     dev.id,
-    `Dispatched OTA update v${APP_VERSION} (${meta.platform}, signed=${meta.signed}, tray=${Boolean(trayMeta)}, rollback=${Boolean(allowRollback)})`
+    `Dispatched OTA update v${targetVer} (${meta.platform}, signed=${meta.signed}, tray=${Boolean(trayMeta)}, rollback=${Boolean(allowRollback)})`
   );
 
   return {
     success: true,
     taskId,
     liveDispatched: liveSent,
-    version: APP_VERSION,
+    version: targetVer,
     signed: meta.signed,
     sha256: meta.sha256,
     trayIncluded: Boolean(trayMeta)
@@ -1162,10 +1193,11 @@ export function listAgentFleetUpdateStatus(allowedTenantIds: string[] | null) {
     .filter((d) => allowedTenantIds === null || (d.tenant_id && allowedTenantIds.includes(d.tenant_id)))
     .map((d) => {
       const policy = resolvePolicy(d);
-      const compat = classifyAgentCompatibility(d.companion_version);
+      const targetVersion = getTargetVersionForOs(d.os_type);
+      const compat = classifyAgentCompatibility(d.companion_version, targetVersion);
       const platforms = resolveDeviceOtaPlatforms(d);
       const artifactAvailable = isPlatAvailable(platforms.agentPlat, d);
-      const updateEligible = isDeviceEligibleForAutoUpdate(compat, policy, artifactAvailable);
+      const updateEligible = isDeviceEligibleForAutoUpdate(compat, policy, artifactAvailable, targetVersion);
 
       return {
         id: d.id,
@@ -1179,6 +1211,7 @@ export function listAgentFleetUpdateStatus(allowedTenantIds: string[] | null) {
         ws_connected: Boolean(d.ws_connected),
         companion_installed: Boolean(d.companion_installed),
         agent_version: d.companion_version || null,
+        target_version: targetVersion,
         tray_version: d.tray_version || null,
         protocol_version: Number(d.agent_protocol_version || 1),
         agent_binary_variant: d.agent_binary_variant || null,
@@ -1199,6 +1232,7 @@ export async function pushAgentUpdatesForScope(opts: {
   scopeTier?: 'all' | 'client' | 'site' | 'device';
   targetId?: string | null;
   deviceIds?: string[];
+  osFamily?: AgentFamily;
   force?: boolean;
   actor?: string;
   onlyAutoImmediate?: boolean;
@@ -1233,6 +1267,10 @@ export async function pushAgentUpdatesForScope(opts: {
       .all() as any[];
   }
 
+  if (opts.osFamily) {
+    devs = devs.filter((d) => osTypeToAgentFamily(d.os_type) === opts.osFamily);
+  }
+
   const resolvePolicy = createAgentUpdatePolicyResolver();
   const pendingUpdateDeviceIds = new Set<string>(
     (
@@ -1249,7 +1287,8 @@ export async function pushAgentUpdatesForScope(opts: {
 
   for (const dev of devs) {
     const policy = resolvePolicy(dev);
-    const compat = classifyAgentCompatibility(dev.companion_version);
+    const targetVer = getTargetVersionForOs(dev.os_type);
+    const compat = classifyAgentCompatibility(dev.companion_version, targetVer);
 
     if (opts.onlyAutoImmediate && policy.mode !== 'auto_immediate') {
       skippedCount++;
@@ -1265,7 +1304,7 @@ export async function pushAgentUpdatesForScope(opts: {
       });
       continue;
     }
-    if (!opts.force && !isDeviceEligibleForAutoUpdate(compat, policy, true)) {
+    if (!opts.force && !isDeviceEligibleForAutoUpdate(compat, policy, true, targetVer)) {
       skippedCount++;
       results.push({
         deviceId: dev.id,
@@ -1330,8 +1369,9 @@ export async function evaluateScheduledAgentUpdates(now = new Date()): Promise<n
       if (policy.mode !== 'auto_immediate' && policy.mode !== 'scheduled_window') continue;
       if (policy.mode === 'scheduled_window' && !isWithinMaintenanceWindow(policy, now)) continue;
 
-      const compat = classifyAgentCompatibility(dev.companion_version);
-      if (!isDeviceEligibleForAutoUpdate(compat, policy, true)) continue;
+      const targetVer = getTargetVersionForOs(dev.os_type);
+      const compat = classifyAgentCompatibility(dev.companion_version, targetVer);
+      if (!isDeviceEligibleForAutoUpdate(compat, policy, true, targetVer)) continue;
 
       // Enforce 6-hour cooldown after a queued/rolled-back/failed attempt so failing endpoints aren't spammed
       if (dev.last_ota_at) {

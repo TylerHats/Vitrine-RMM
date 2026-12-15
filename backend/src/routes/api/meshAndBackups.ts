@@ -22,6 +22,16 @@ import {
   upsertAgentUpdatePolicy
 } from '../../services/updater/agentRollout.js';
 import {
+  compileAgentSlotLocally,
+  getAgentSlotUpdatePreflight,
+  getAgentSlotsStatus,
+  installAgentSlotFromGithub,
+  installAgentSlotFromUpload,
+  isAgentFamily,
+  rollbackAgentSlot,
+  setAgentSlotChannel
+} from '../../services/updater/agentSlots.js';
+import {
   initiateDeviceOffboardAsync,
   offboardClientTenantAsync,
   reactivateArchivedClient,
@@ -1243,17 +1253,163 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
     };
   });
 
+  server.get('/api/updater/agent-slots', async (request) => {
+    const query = (request.query || {}) as { refresh?: string };
+    return await getAgentSlotsStatus(query.refresh === 'true');
+  });
+
+  server.get('/api/updater/agent-slots/:family/preflight', async (request, reply) => {
+    const { family } = request.params as { family: string };
+    const clean = String(family || '').trim().toLowerCase();
+    if (clean !== 'server' && !isAgentFamily(clean)) {
+      return reply.status(400).send({ success: false, error: `Unsupported update slot '${family}'.` });
+    }
+    const query = (request.query || {}) as { targetVersion?: string; minSupported?: string };
+    return getAgentSlotUpdatePreflight(clean, {
+      targetVersion: query.targetVersion,
+      minSupportedOverride: query.minSupported
+    });
+  });
+
+  server.post('/api/updater/agent-slots/:family/channel', async (request, reply) => {
+    const { family } = request.params as { family: string };
+    const clean = String(family || '').trim().toLowerCase();
+    if (!isAgentFamily(clean)) {
+      return reply.status(400).send({ success: false, error: `Unsupported agent family '${family}'.` });
+    }
+    const body = (request.body || {}) as { channel?: 'stable' | 'alpha' };
+    const channel = body.channel === 'alpha' ? 'alpha' : 'stable';
+    const channels = setAgentSlotChannel(clean, channel);
+    return {
+      success: true,
+      family: clean,
+      channel,
+      channels,
+      slotsOverview: await getAgentSlotsStatus(false)
+    };
+  });
+
+  server.post('/api/updater/agent-slots/:family/update', async (request, reply) => {
+    const { family } = request.params as { family: string };
+    const clean = String(family || '').trim().toLowerCase();
+    if (!isAgentFamily(clean)) {
+      return reply.status(400).send({ success: false, error: `Unsupported agent family '${family}'.` });
+    }
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
+    }
+    const body = (request.body || {}) as {
+      source?: 'github' | 'local';
+      channel?: 'stable' | 'alpha';
+      pushAfterUpdate?: boolean;
+    };
+    const actor = getActorUsername(request);
+    try {
+      const result =
+        body.source === 'local'
+          ? await compileAgentSlotLocally(clean, actor)
+          : await installAgentSlotFromGithub(clean, {
+              channel: body.channel === 'alpha' ? 'alpha' : body.channel === 'stable' ? 'stable' : undefined,
+              actor
+            });
+      let pushResult: Awaited<ReturnType<typeof pushAgentUpdatesForScope>> | null = null;
+      if (body.pushAfterUpdate) {
+        pushResult = await pushAgentUpdatesForScope({
+          scopeTier: 'all',
+          osFamily: clean,
+          actor: `${actor}:slot-update`
+        });
+      }
+      return {
+        ...result,
+        pushResult,
+        slotsOverview: await getAgentSlotsStatus(false)
+      };
+    } catch (err: any) {
+      return reply.status(400).send({
+        success: false,
+        error: err?.message || `Failed updating ${clean} agent slot.`
+      });
+    }
+  });
+
+  server.post('/api/updater/agent-slots/:family/upload', { bodyLimit: 50 * 1024 * 1024 }, async (request, reply) => {
+    const { family } = request.params as { family: string };
+    const clean = String(family || '').trim().toLowerCase();
+    if (!isAgentFamily(clean)) {
+      return reply.status(400).send({ success: false, error: `Unsupported agent family '${family}'.` });
+    }
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
+    }
+    const body = (request.body || {}) as {
+      base64Data?: string;
+      filename?: string;
+      version?: string;
+      commit?: string;
+      minSupportedAgentVersion?: string;
+    };
+    try {
+      const result = await installAgentSlotFromUpload(clean, {
+        base64Data: body.base64Data || '',
+        filename: body.filename,
+        version: body.version,
+        commit: body.commit,
+        minSupportedAgentVersion: body.minSupportedAgentVersion,
+        actor: getActorUsername(request)
+      });
+      return {
+        ...result,
+        slotsOverview: await getAgentSlotsStatus(false)
+      };
+    } catch (err: any) {
+      return reply.status(400).send({
+        success: false,
+        error: err?.message || `Failed uploading bundle for ${clean} agent slot.`
+      });
+    }
+  });
+
+  server.post('/api/updater/agent-slots/:family/rollback', async (request, reply) => {
+    const { family } = request.params as { family: string };
+    const clean = String(family || '').trim().toLowerCase();
+    if (!isAgentFamily(clean)) {
+      return reply.status(400).send({ success: false, error: `Unsupported agent family '${family}'.` });
+    }
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
+    }
+    const body = (request.body || {}) as { mode?: 'previous' | 'bundled' };
+    try {
+      const result = await rollbackAgentSlot(clean, {
+        mode: body.mode === 'bundled' ? 'bundled' : 'previous',
+        actor: getActorUsername(request)
+      });
+      return {
+        ...result,
+        slotsOverview: await getAgentSlotsStatus(false)
+      };
+    } catch (err: any) {
+      return reply.status(400).send({
+        success: false,
+        error: err?.message || `Failed rolling back ${clean} agent slot.`
+      });
+    }
+  });
+
   server.post('/api/updater/push-agents', async (request) => {
     const body = (request.body || {}) as {
       scopeTier?: 'all' | 'client' | 'site' | 'device';
       targetId?: string | null;
       deviceIds?: string[];
+      osFamily?: 'windows' | 'linux' | 'macos';
       force?: boolean;
     };
     return await pushAgentUpdatesForScope({
       scopeTier: body.scopeTier || 'all',
       targetId: body.targetId || null,
       deviceIds: body.deviceIds,
+      osFamily: body.osFamily && isAgentFamily(body.osFamily) ? body.osFamily : undefined,
       force: Boolean(body.force),
       actor: getActorUsername(request)
     });

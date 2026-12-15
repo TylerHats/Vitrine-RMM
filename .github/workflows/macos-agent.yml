@@ -4,10 +4,8 @@ on:
   push:
     branches:
       - main
-    paths:
-      - 'backend/posix-agent/**'
-      - 'backend/macos-helper/**'
-      - '.github/workflows/macos-agent.yml'
+    tags:
+      - 'agent-macos-v*'
   pull_request:
     branches:
       - main
@@ -19,13 +17,110 @@ on:
     types:
       - published
   workflow_dispatch:
+    inputs:
+      runner_label:
+        description: 'macOS GitHub runner image (choose macos-14 if macos-15 capacity is congested)'
+        type: choice
+        default: 'macos-15'
+        options:
+          - macos-15
+          - macos-14
+      release_tag:
+        description: 'Optional existing GitHub release tag (e.g. v3.4.0, agent-macos-v3.4.1, alpha-agents)'
+        required: false
+        default: ''
+      publish_alpha:
+        description: 'Publish/update rolling alpha-agents prerelease when no release_tag is supplied'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: macos-agent-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.scope.outputs.should_build }}
+      publish: ${{ steps.scope.outputs.publish }}
+      release_tag: ${{ steps.scope.outputs.release_tag }}
+    steps:
+      - name: Determine macOS build & publish scope
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CUR_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+          INPUT_ALPHA: ${{ github.event.inputs.publish_alpha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          SHOULD_BUILD=false
+          PUBLISH=false
+          TARGET_TAG=""
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            SHOULD_BUILD=true
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            SHOULD_BUILD=true
+            if [ -n "$INPUT_TAG" ]; then
+              PUBLISH=true
+              TARGET_TAG="$INPUT_TAG"
+            elif [ "${INPUT_ALPHA:-true}" = "true" ]; then
+              PUBLISH=true
+              TARGET_TAG="alpha-agents"
+            fi
+          elif [ "$EVENT_NAME" = "release" ]; then
+            TARGET_TAG="$RELEASE_TAG"
+            if [[ "$RELEASE_TAG" == agent-windows-v* ]] || [[ "$RELEASE_TAG" == agent-linux-v* ]]; then
+              SHOULD_BUILD=false
+              PUBLISH=false
+            else
+              SHOULD_BUILD=true
+              PUBLISH=true
+            fi
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            if [[ "$REF_NAME" == agent-macos-v* ]]; then
+              SHOULD_BUILD=true
+              PUBLISH=true
+              TARGET_TAG="$REF_NAME"
+            fi
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" = "main" ]; then
+            TARGET_TAG="alpha-agents"
+            if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              SHOULD_BUILD=true
+              PUBLISH=true
+            else
+              CHANGED_FILES="$(gh api "repos/${REPO}/compare/${BEFORE_SHA}...${CUR_SHA}" --jq '.files[].filename' 2>/dev/null || true)"
+              if [ -z "$CHANGED_FILES" ] || printf '%s\n' "$CHANGED_FILES" | grep -qE '^(backend/posix-agent/|backend/macos-helper/|\.github/workflows/macos-agent\.yml$)'; then
+                SHOULD_BUILD=true
+                PUBLISH=true
+              fi
+            fi
+          fi
+
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+
   build-macos-universal:
-    runs-on: macos-15
+    needs: plan
+    if: needs.plan.outputs.should_build == 'true'
+    runs-on: ${{ inputs.runner_label || 'macos-15' }}
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      min_supported: ${{ steps.meta.outputs.min_supported }}
+      tar_sha256: ${{ steps.pkg.outputs.tar_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,10 +163,12 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           REQUIRE_APPLE_SIGNING: ${{ vars.REQUIRE_APPLE_SIGNING }}
           EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           IS_RELEASE=0
-          if [ "$EVENT_NAME" = "release" ]; then
+          if [ "$EVENT_NAME" = "release" ] || { [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ] && [[ "$REF_NAME" == agent-macos-v* ]]; }; then
             IS_RELEASE=1
           fi
 
@@ -113,7 +210,27 @@ jobs:
           fi
           security list-keychains -d user -s login.keychain-db || true
 
+      - name: Resolve macOS bundle metadata
+        id: meta
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          CUR_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          PKG_VER="$(python3 -c "import json; print(json.load(open('package.json'))['version'].lstrip('vV'))")"
+          MIN_SUP="$(python3 -c "import re; m=re.search(r\"MIN_SUPPORTED_AGENT_VERSION\\s*=\\s*'([^']+)'\", open('backend/src/services/updater/agentSlots.ts').read()); print(m.group(1) if m else '2.4.0')")"
+          TAG_VER=""
+          case "$RELEASE_TAG" in
+            agent-macos-v*) TAG_VER="${RELEASE_TAG#agent-macos-v}" ;;
+            v[0-9]*) TAG_VER="${RELEASE_TAG#v}" ;;
+          esac
+          FINAL_VER="${TAG_VER:-$PKG_VER}"
+          echo "version=${FINAL_VER}" >> "$GITHUB_OUTPUT"
+          echo "commit=${CUR_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          echo "min_supported=${MIN_SUP}" >> "$GITHUB_OUTPUT"
+
       - name: Package vitrine-macos-universal.tar.gz & Checksums
+        id: pkg
         run: |
           cd dist-macos
           tar -czf vitrine-macos-universal.tar.gz vitrine-agent-macos-universal VitrineHelper
@@ -121,6 +238,7 @@ jobs:
           shasum -a 256 vitrine-macos-universal.tar.gz vitrine-agent-macos-universal VitrineHelper > vitrine-macos-universal.sha256
           shasum -a 256 -c vitrine-macos-universal.tar.gz.sha256
           ls -lh vitrine-macos-universal.tar.gz vitrine-macos-universal.tar.gz.sha256 vitrine-macos-universal.sha256
+          echo "tar_sha256=$(awk '{print $1}' vitrine-macos-universal.tar.gz.sha256)" >> "$GITHUB_OUTPUT"
 
       - name: Upload macOS Universal Workflow Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -135,8 +253,8 @@ jobs:
           retention-days: 90
 
   publish-release-assets:
-    needs: build-macos-universal
-    if: github.event_name == 'release'
+    needs: [plan, build-macos-universal]
+    if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.release_tag != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -147,26 +265,96 @@ jobs:
           name: vitrine-macos-universal
           path: dist-macos
 
-      - name: Attach Universal macOS Bundle & Checksums to GitHub Release
+      - name: Attach Universal macOS Bundle & Merge agent-manifest.json
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
-          REF_NAME: ${{ github.ref_name }}
+          TAG_NAME: ${{ needs.plan.outputs.release_tag }}
+          BUNDLE_VERSION: ${{ needs.build-macos-universal.outputs.version }}
+          BUNDLE_COMMIT: ${{ needs.build-macos-universal.outputs.commit }}
+          MIN_SUPPORTED: ${{ needs.build-macos-universal.outputs.min_supported }}
+          MAC_SHA256: ${{ needs.build-macos-universal.outputs.tar_sha256 }}
         run: |
           set -euo pipefail
-          TAG_NAME="${RELEASE_TAG_NAME:-$REF_NAME}"
           if [ -z "$TAG_NAME" ]; then
             echo "::error::Unable to resolve release tag name."
             exit 1
           fi
-          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              dist-macos/vitrine-macos-universal.tar.gz \
-              dist-macos/vitrine-macos-universal.tar.gz.sha256 \
-              dist-macos/vitrine-macos-universal.sha256 \
-              --clobber
-          else
-            echo "Release $TAG_NAME not created yet; workflow artifact remains downloadable."
+
+          if ! gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$TAG_NAME" = "alpha-agents" ]; then
+              gh release create alpha-agents --repo "$GITHUB_REPOSITORY" \
+                --prerelease \
+                --title "Rolling Alpha Agent Builds" \
+                --notes "Automated rolling alpha builds for Vitrine Windows, Linux, and macOS agent binary slots." || true
+            elif [[ "$TAG_NAME" == agent-macos-v* ]]; then
+              gh release create "$TAG_NAME" --repo "$GITHUB_REPOSITORY" \
+                --title "Vitrine macOS Agent Release ${TAG_NAME}" \
+                --notes "Targeted macOS universal agent + helper bundle release (${TAG_NAME})." || true
+            else
+              echo "Release $TAG_NAME not created yet; workflow artifact remains downloadable."
+              exit 0
+            fi
           fi
+
+          gh release upload "$TAG_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            dist-macos/vitrine-macos-universal.tar.gz \
+            dist-macos/vitrine-macos-universal.tar.gz.sha256 \
+            dist-macos/vitrine-macos-universal.sha256 \
+            --clobber
+
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          for attempt in 1 2 3 4 5; do
+            rm -f "$WORK_DIR/agent-manifest.json" "$WORK_DIR/verify-manifest.json"
+            gh release download "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --pattern agent-manifest.json -O "$WORK_DIR/agent-manifest.json" --clobber >/dev/null 2>&1 || true
+
+            WORK_DIR="$WORK_DIR" node --input-type=module -e '
+              import fs from "node:fs";
+              import path from "node:path";
+              const mfPath = path.join(process.env.WORK_DIR, "agent-manifest.json");
+              let mf = { schema: 1, updatedAt: "", families: {} };
+              if (fs.existsSync(mfPath)) {
+                try {
+                  const parsed = JSON.parse(fs.readFileSync(mfPath, "utf8"));
+                  if (parsed && typeof parsed === "object") {
+                    mf = parsed;
+                    if (!mf.families || typeof mf.families !== "object") mf.families = {};
+                  }
+                } catch {}
+              }
+              const nowIso = new Date().toISOString();
+              mf.schema = 1;
+              mf.updatedAt = nowIso;
+              mf.families.macos = {
+                version: process.env.BUNDLE_VERSION,
+                commit: process.env.BUNDLE_COMMIT,
+                builtAt: nowIso,
+                minSupportedAgentVersion: process.env.MIN_SUPPORTED || "2.4.0",
+                bundle: "vitrine-macos-universal.tar.gz",
+                sha256: process.env.MAC_SHA256
+              };
+              fs.writeFileSync(mfPath, JSON.stringify(mf, null, 2) + "\n");
+            '
+
+            gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "$WORK_DIR/agent-manifest.json" --clobber
+            sleep $((attempt * 2))
+
+            gh release download "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --pattern agent-manifest.json -O "$WORK_DIR/verify-manifest.json" --clobber >/dev/null 2>&1 || true
+            OK="$(WORK_DIR="$WORK_DIR" node --input-type=module -e '
+              import fs from "node:fs";
+              import path from "node:path";
+              try {
+                const mf = JSON.parse(fs.readFileSync(path.join(process.env.WORK_DIR, "verify-manifest.json"), "utf8"));
+                console.log(mf?.families?.macos?.sha256 === process.env.MAC_SHA256 ? "yes" : "no");
+              } catch {
+                console.log("no");
+              }
+            ')"
+            if [ "$OK" = "yes" ]; then
+              echo "[OK] Merged macOS entry into agent-manifest.json on attempt $attempt."
+              exit 0
+            fi
+          done
+          echo "::warning::Manifest verification saw concurrent updates after 5 attempts; tarballs and .sha256 files remain uploaded."

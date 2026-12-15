@@ -1585,6 +1585,7 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', "reverse_proxy_type TEXT NOT NULL DEFAULT 'nginx'");
   safeAddColumn('settings', "letsencrypt_email TEXT NOT NULL DEFAULT ''");
   safeAddColumn('settings', "update_channel TEXT NOT NULL DEFAULT 'stable'");
+  safeAddColumn('settings', "agent_slots_config_json TEXT NOT NULL DEFAULT '{}'");
   safeAddColumn('settings', "installed_version TEXT NOT NULL DEFAULT '3.3.0'");
   safeAddColumn('settings', "installed_commit TEXT NOT NULL DEFAULT 'v3.3.0'");
   safeAddColumn('settings', 'db_schema_version INTEGER NOT NULL DEFAULT 22');

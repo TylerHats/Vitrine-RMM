@@ -24,6 +24,7 @@ env:
 jobs:
   build-scan-push:
     name: Build, Trivy Scan & Push Multi-Arch Image
+    if: github.event_name != 'release' || (!github.event.release.prerelease && !startsWith(github.event.release.tag_name, 'agent-'))
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:

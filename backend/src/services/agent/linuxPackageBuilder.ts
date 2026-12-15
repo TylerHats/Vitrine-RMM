@@ -4,6 +4,7 @@ import path from 'path';
 import zlib from 'zlib';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+import { getActiveAgentSlotBinaryPath } from '../updater/agentSlots.js';
 
 const gzipAsync = promisify(zlib.gzip);
 
@@ -127,6 +128,9 @@ export function resolveCompiledPosixBinaryPath(
       : target === 'linux-headless'
         ? `vitrine-agent-linux-headless-${archSuffix}`
         : `vitrine-agent-linux-${archSuffix}`;
+
+  const slotPath = getActiveAgentSlotBinaryPath(target === 'macos' ? 'macos' : 'linux', filename);
+  if (slotPath) return slotPath;
 
   const candidates = [
     path.resolve(__dirname, '../../posix-agents', filename),

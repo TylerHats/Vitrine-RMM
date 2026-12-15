@@ -40,6 +40,8 @@ import {
   getErrorMessage,
   isErrorMessage
 } from './helpers.js';
+import { AgentCompatibilityWarningModal } from './AgentCompatibilityWarningModal.js';
+import { AgentSlotsSection } from './AgentSlotsSection.js';
 import { AgentUpdatesSection } from './AgentUpdatesSection.js';
 import { SectionHeader } from './SectionHeader.js';
 import type { SchemaMismatchModalState, UpdatesBackupsTabProps } from './types.js';
@@ -70,6 +72,8 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
   const [rollingBack, setRollingBack] = useState(false);
   const [updaterNotice, setUpdaterNotice] = useState<string | null>(null);
   const [channelGuardrailError, setChannelGuardrailError] = useState<string | null>(null);
+  const [serverPreflightWarningOpen, setServerPreflightWarningOpen] = useState(false);
+  const [agentFleetRefreshNonce, setAgentFleetRefreshNonce] = useState(0);
 
   const [creatingBackup, setCreatingBackup] = useState(false);
   const [uploadingBackup, setUploadingBackup] = useState(false);
@@ -146,6 +150,10 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
   };
 
   const handleInstallUpdate = () => {
+    if ((updaterStatus?.serverPreflight?.atRiskCount || 0) > 0) {
+      setServerPreflightWarningOpen(true);
+      return;
+    }
     const targetVersion =
       updaterStatus?.channel === 'stable'
         ? updaterStatus.latestStable?.version || 'latest'
@@ -447,7 +455,7 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
             <GitBranch size={20} color="var(--primary)" />
             <div>
               <h3 style={{ fontSize: '1.1rem', fontWeight: 600, margin: 0 }}>
-                Self-Update Engine (Stable Releases vs. Alpha Commits) &amp; Watchdog Auto-Rollback
+                Control Plane (Server &amp; Web UI) Self-Update Engine &amp; Watchdog Auto-Rollback
               </h3>
               <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0.2rem 0 0 0' }}>
                 Installed Version: <strong>v{updaterStatus?.installedVersion || formData.installed_version || '3.3.0'}</strong> • Revision:{' '}
@@ -497,14 +505,16 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
                 <strong>🐳 Docker Container Mode:</strong> Persistent data in <code>/app/data</code> automatically upgrades its SQLite schema on container boot.{' '}
                 {updaterStatus.dockerImageRef ? (
                   <>
-                    Pull <code>{updaterStatus.dockerImageRef}</code> on the host to upgrade container binaries.
+                    Pull <code>{updaterStatus.dockerImageRef}</code> on the host to upgrade the control plane container.
                   </>
                 ) : (
                   <>
                     The Alpha channel tracks <code>main</code> commits and has no pre-built <code>:alpha</code> Docker image tag — run{' '}
                     <code>{updaterStatus.dockerPullInstructions || 'docker compose build && docker compose up -d'}</code> from source on the host, or switch to Stable to pull a release image.
                   </>
-                )}
+                )}{' '}
+                <strong>Endpoint agent binaries</strong> (Windows, Linux, macOS) live in persistent storage (<code>/app/data/agent-slots/</code>), so you can update, upload, or roll back agents directly in the{' '}
+                <em>Agent Binary Slots</em> section below without rebuilding the container.
               </div>
             )}
 
@@ -709,11 +719,49 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
         )}
       </div>
 
+      <AgentCompatibilityWarningModal
+        open={serverPreflightWarningOpen}
+        title="Control Plane Update — Agent Compatibility Warning"
+        actionSummary={`Updating the Vitrine Control Plane (${
+          updaterStatus?.channel === 'stable'
+            ? updaterStatus?.latestStable?.version || 'latest stable'
+            : updaterStatus?.latestAlpha?.sha || 'HEAD'
+        }) may leave endpoints below the minimum supported agent version unable to auto-update or maintain compatibility.`}
+        confirmLabel="Install Server Update Anyway"
+        preflight={updaterStatus?.serverPreflight ?? null}
+        onCancel={() => setServerPreflightWarningOpen(false)}
+        onConfirm={() => {
+          setServerPreflightWarningOpen(false);
+          const targetVersion =
+            updaterStatus?.channel === 'stable'
+              ? updaterStatus?.latestStable?.version || 'latest'
+              : updaterStatus?.latestAlpha?.sha || 'HEAD';
+          requestConfirm({
+            title: 'Execute Live Server Update',
+            description: `Install target update (${targetVersion}) now? Vitrine will create an automated pre-update backup (if enabled), apply updates, and restart services with health-check rollback protection.`,
+            confirmLabel: 'Install Update',
+            variant: 'warning',
+            onConfirm: () => executeLiveUpdate()
+          });
+        }}
+      />
+
+      {/* Per-OS Endpoint Agent Binary Slots */}
+      <AgentSlotsSection
+        requestConfirm={requestConfirm}
+        requestMfaRetry={requestMfaRetry}
+        onSlotsChanged={() => {
+          setAgentFleetRefreshNonce((n) => n + 1);
+          void refreshResources(['updaterStatus']);
+        }}
+      />
+
       {/* Endpoint Agent & Tray Rollout Orchestration */}
       <AgentUpdatesSection
         tenants={tenants}
         serverCompatibility={updaterStatus?.serverCompatibility}
         requestConfirm={requestConfirm}
+        refreshNonce={agentFleetRefreshNonce}
       />
 
       {/* Unified Self-Backup, Local Storage Quota & Schema-Aware Restoration Card */}

@@ -6,6 +6,11 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { db, DATA_DIR_PATH, APP_VERSION } from '../../db/index.js';
 import { decryptVaultSecret, isBlockedOutboundIp, safeOutboundFetch } from '../vault/index.js';
+import {
+  getActiveAgentSlotBinaryPath,
+  getActiveWindowsSigningStampKey,
+  getAgentSlotDir
+} from '../updater/agentSlots.js';
 
 const __filenameSign = fileURLToPath(import.meta.url);
 const __dirnameSign = path.dirname(__filenameSign);
@@ -880,6 +885,10 @@ export class CodeSigningService {
   }
 
   public getRawWindowsAgentsDir(): string {
+    const activeSlotBin = getActiveAgentSlotBinaryPath('windows', 'vitrine-companion-template.exe');
+    if (activeSlotBin) {
+      return getAgentSlotDir('windows');
+    }
     const candidates = [
       path.resolve(__dirnameSign, '..', '..', '..', 'dist', 'windows-agents'),
       path.resolve(process.cwd(), 'backend', 'dist', 'windows-agents'),
@@ -940,10 +949,12 @@ export class CodeSigningService {
       settings = {};
     }
 
+    const expectedStamp = getActiveWindowsSigningStampKey();
     const cacheEligible =
       Number(settings.code_signing_enabled) === 1 &&
       settings.code_signing_sign_agents !== 0 &&
-      settings.last_signed_app_version === APP_VERSION;
+      (settings.last_signed_app_version === expectedStamp ||
+        (expectedStamp === APP_VERSION && settings.last_signed_app_version === APP_VERSION));
 
     if (cacheEligible) {
       const signedCandidate = path.join(this.getSignedTemplatesCacheDir(), safeName);
@@ -967,7 +978,7 @@ export class CodeSigningService {
 
   public async autoResignTemplatesOnVersionUpdate(
     force = false,
-    targetVersion = APP_VERSION
+    targetVersion = getActiveWindowsSigningStampKey()
   ): Promise<{
     ran: boolean;
     signedCount: number;
@@ -990,13 +1001,14 @@ export class CodeSigningService {
       return { ran: false, signedCount: 0, failedCount: 0, version: APP_VERSION };
     }
 
+    const versionToRecord = String(targetVersion || getActiveWindowsSigningStampKey() || APP_VERSION).trim() || APP_VERSION;
     if (
       !force &&
       (!settings.code_signing_sign_agents ||
         settings.code_signing_auto_resign_on_update === 0 ||
-        settings.last_signed_app_version === APP_VERSION)
+        settings.last_signed_app_version === versionToRecord)
     ) {
-      return { ran: false, signedCount: 0, failedCount: 0, version: APP_VERSION };
+      return { ran: false, signedCount: 0, failedCount: 0, version: versionToRecord };
     }
 
     const rawDir = this.getRawWindowsAgentsDir();
@@ -1045,14 +1057,14 @@ export class CodeSigningService {
       }
     }
 
-    const versionToRecord = String(targetVersion || APP_VERSION).trim() || APP_VERSION;
+    const stampToStore = versionToRecord;
     if (signedCount > 0 && failedCount === 0) {
       try {
-        db.prepare('UPDATE settings SET last_signed_app_version = ? WHERE id = 1').run(versionToRecord);
+        db.prepare('UPDATE settings SET last_signed_app_version = ? WHERE id = 1').run(stampToStore);
       } catch {}
     }
 
-    return { ran: true, signedCount, failedCount, version: versionToRecord };
+    return { ran: true, signedCount, failedCount, version: stampToStore };
   }
 }
 

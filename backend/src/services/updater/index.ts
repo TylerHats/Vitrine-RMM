@@ -25,6 +25,10 @@ import {
   pushAgentUpdatesForScope,
   resolveOtaPlatformMeta
 } from './agentRollout.js';
+import {
+  getActiveWindowsSigningStampKey,
+  getAgentSlotUpdatePreflight
+} from './agentSlots.js';
 import { invalidateOtaShaCache } from '../agent/checkinProcessor.js';
 
 const execFileAsync = util.promisify(execFile);
@@ -399,6 +403,9 @@ export class SystemUpdaterService {
         supportedProtocolVersions: [1, 2],
         minSupportedAgentVersion: '2.4.0'
       },
+      serverPreflight: getAgentSlotUpdatePreflight('server', {
+        targetVersion: channel === 'stable' ? latestStable.version : APP_VERSION
+      }),
       installedVersion,
       installedCommit,
       installedSchemaVersion,
@@ -712,7 +719,7 @@ export class SystemUpdaterService {
     }
 
     codeSigningService.clearSignedTemplateCache();
-    const resignRes = await codeSigningService.autoResignTemplatesOnVersionUpdate(true);
+    const resignRes = await codeSigningService.autoResignTemplatesOnVersionUpdate(true, getActiveWindowsSigningStampKey());
     clearOtaPlatformCache();
     invalidateOtaShaCache();
 

@@ -765,7 +765,9 @@ export function getRequiredRoutePermission(
         pathname === '/api/mesh-servers/local-detect' ||
         pathname === '/api/updater/status' ||
         pathname === '/api/updater/agent-policies' ||
-        pathname === '/api/updater/agent-fleet')
+        pathname === '/api/updater/agent-fleet' ||
+        pathname === '/api/updater/agent-slots' ||
+        /^\/api\/updater\/agent-slots\/[^/]+\/preflight$/.test(pathname))
     ) {
       return 'devices:read';
     }

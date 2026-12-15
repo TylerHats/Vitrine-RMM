@@ -7,6 +7,12 @@ import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import { DATA_DIR_PATH, APP_VERSION } from '../../db/index.js';
 import { safeOutboundFetch } from '../vault/index.js';
+import {
+  getActiveAgentSlotBinaryPath,
+  parseBundleSha256Manifest,
+  validateTarBundleEntries,
+  validateTarBundleVerboseEntries
+} from '../updater/agentSlots.js';
 
 const execFileAsync = promisify(execFile);
 const gzipAsync = promisify(zlib.gzip);
@@ -319,55 +325,15 @@ let lastReleaseFetchVersion = '';
 const ALLOWED_MACOS_TAR_ENTRIES = new Set(['vitrine-agent-macos-universal', 'VitrineHelper']);
 
 export function parseMacosSha256Manifest(rawText: string, expectedTarName: string): string {
-  const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const escapedTarget = expectedTarName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const lineWithNameRe = new RegExp(`^([0-9a-fA-F]{64})\\s+\\*?\\.?/?(?:.*/)?${escapedTarget}$`);
-  for (const line of lines) {
-    const m = line.match(lineWithNameRe);
-    if (m) {
-      return m[1].toLowerCase();
-    }
-  }
-  if (lines.length === 1 && /^[0-9a-fA-F]{64}$/.test(lines[0])) {
-    return lines[0].toLowerCase();
-  }
-  return '';
+  return parseBundleSha256Manifest(rawText, expectedTarName);
 }
 
 export function validateMacosTarEntries(listingStdout: string): boolean {
-  const entries = listingStdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (entries.length === 0) return false;
-  for (const entry of entries) {
-    if (entry.startsWith('/') || entry.includes('\\') || entry.includes('\0') || entry.endsWith('/')) {
-      return false;
-    }
-    const clean = entry.startsWith('./') ? entry.slice(2) : entry;
-    const segments = clean.split('/');
-    if (segments.some((s) => !s || s === '.' || s === '..')) {
-      return false;
-    }
-    if (segments.length !== 1 || !ALLOWED_MACOS_TAR_ENTRIES.has(clean)) {
-      return false;
-    }
-  }
-  return true;
+  return validateTarBundleEntries(listingStdout, ALLOWED_MACOS_TAR_ENTRIES);
 }
 
 export function validateMacosVerboseTarEntries(verboseStdout: string): boolean {
-  const lines = verboseStdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length === 0) return false;
-  for (const line of lines) {
-    if (!line.startsWith('-') || line.includes(' -> ') || line.includes(' link to ')) {
-      return false;
-    }
-    const parts = line.split(/\s+/);
-    const rawName = parts[parts.length - 1] || '';
-    const clean = rawName.startsWith('./') ? rawName.slice(2) : rawName;
-    if (!clean || clean.includes('/') || clean.includes('\\') || clean.includes('\0') || !ALLOWED_MACOS_TAR_ENTRIES.has(clean)) {
-      return false;
-    }
-  }
-  return true;
+  return validateTarBundleVerboseEntries(verboseStdout, ALLOWED_MACOS_TAR_ENTRIES);
 }
 
 export async function resolveCompiledMacosArtifacts(): Promise<{
@@ -384,13 +350,17 @@ export async function resolveCompiledMacosArtifacts(): Promise<{
   const readPair = (): { agentBuffer: Buffer | null; helperBuffer: Buffer | null } => {
     let agentBuffer: Buffer | null = null;
     let helperBuffer: Buffer | null = null;
+
+    // Prioritize persistent macOS agent slot override before bundled or cached artifacts
+    try {
+      const slotAgent = getActiveAgentSlotBinaryPath('macos', 'vitrine-agent-macos-universal');
+      if (slotAgent) agentBuffer = fs.readFileSync(slotAgent);
+      const slotHelper = getActiveAgentSlotBinaryPath('macos', 'VitrineHelper');
+      if (slotHelper) helperBuffer = fs.readFileSync(slotHelper);
+    } catch {}
+
     for (const dir of candidates) {
       try {
-        if (dir === cacheDir) {
-          const verFile = path.join(cacheDir, 'version.txt');
-          const cachedVer = fs.existsSync(verFile) ? fs.readFileSync(verFile, 'utf8').trim() : '';
-          if (cachedVer !== APP_VERSION) continue;
-        }
         const ag = path.join(dir, 'vitrine-agent-macos-universal');
         if (!agentBuffer && fs.existsSync(ag) && fs.statSync(ag).size > 4096) {
           agentBuffer = fs.readFileSync(ag);

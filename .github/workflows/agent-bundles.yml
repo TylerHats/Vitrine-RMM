@@ -1,0 +1,400 @@
+name: Build Windows & Linux Agent Bundles
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'agent-windows-v*'
+      - 'agent-linux-v*'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'backend/windows-agent/**'
+      - 'backend/posix-agent/**'
+      - 'backend/src/services/agent/iconProcessor.ts'
+      - 'branding/**'
+      - '.github/workflows/agent-bundles.yml'
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Target release channel for built bundles'
+        type: choice
+        default: 'alpha'
+        options:
+          - alpha
+          - stable
+      release_tag:
+        description: 'Optional existing GitHub release tag (e.g. v3.4.0, agent-windows-v3.4.1, alpha-agents)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-bundles-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      build_windows: ${{ steps.scope.outputs.build_windows }}
+      build_linux: ${{ steps.scope.outputs.build_linux }}
+      publish: ${{ steps.scope.outputs.publish }}
+      release_tag: ${{ steps.scope.outputs.release_tag }}
+    steps:
+      - name: Determine bundle build & publish scope
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CUR_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_CHANNEL: ${{ github.event.inputs.channel }}
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          BUILD_WIN=false
+          BUILD_LIN=false
+          PUBLISH=false
+          TARGET_TAG=""
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BUILD_WIN=true
+            BUILD_LIN=true
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            BUILD_WIN=true
+            BUILD_LIN=true
+            PUBLISH=true
+            if [ -n "$INPUT_TAG" ]; then
+              TARGET_TAG="$INPUT_TAG"
+            elif [ "$INPUT_CHANNEL" = "alpha" ]; then
+              TARGET_TAG="alpha-agents"
+            fi
+          elif [ "$EVENT_NAME" = "release" ]; then
+            TARGET_TAG="$RELEASE_TAG"
+            if [[ "$RELEASE_TAG" == agent-windows-v* ]]; then
+              BUILD_WIN=true
+              PUBLISH=true
+            elif [[ "$RELEASE_TAG" == agent-linux-v* ]]; then
+              BUILD_LIN=true
+              PUBLISH=true
+            elif [[ "$RELEASE_TAG" == agent-macos-v* ]]; then
+              BUILD_WIN=false
+              BUILD_LIN=false
+              PUBLISH=false
+            else
+              BUILD_WIN=true
+              BUILD_LIN=true
+              PUBLISH=true
+            fi
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            TARGET_TAG="$REF_NAME"
+            if [[ "$REF_NAME" == agent-windows-v* ]]; then
+              BUILD_WIN=true
+              PUBLISH=true
+            elif [[ "$REF_NAME" == agent-linux-v* ]]; then
+              BUILD_LIN=true
+              PUBLISH=true
+            fi
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_NAME" = "main" ]; then
+            PUBLISH=true
+            TARGET_TAG="alpha-agents"
+            if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              BUILD_WIN=true
+              BUILD_LIN=true
+            else
+              CHANGED_FILES="$(gh api "repos/${REPO}/compare/${BEFORE_SHA}...${CUR_SHA}" --jq '.files[].filename' 2>/dev/null || true)"
+              if [ -z "$CHANGED_FILES" ]; then
+                BUILD_WIN=true
+                BUILD_LIN=true
+              else
+                if printf '%s\n' "$CHANGED_FILES" | grep -qE '^(backend/windows-agent/|backend/src/services/agent/iconProcessor\.ts|branding/|\.github/workflows/agent-bundles\.yml$)'; then
+                  BUILD_WIN=true
+                fi
+                if printf '%s\n' "$CHANGED_FILES" | grep -qE '^(backend/posix-agent/|branding/|\.github/workflows/agent-bundles\.yml$)'; then
+                  BUILD_LIN=true
+                fi
+              fi
+            fi
+          fi
+
+          if [ "$BUILD_WIN" != "true" ] && [ "$BUILD_LIN" != "true" ]; then
+            PUBLISH=false
+          fi
+
+          echo "build_windows=${BUILD_WIN}" >> "$GITHUB_OUTPUT"
+          echo "build_linux=${BUILD_LIN}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+
+  build-bundles:
+    needs: plan
+    if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_linux == 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      min_supported: ${{ steps.meta.outputs.min_supported }}
+      win_sha256: ${{ steps.pkg.outputs.win_sha256 }}
+      lin_sha256: ${{ steps.pkg.outputs.lin_sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install native Windows & Linux cross-compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 \
+            g++-aarch64-linux-gnu g++ clang lld make
+
+      - name: Install backend dependencies & compile TypeScript helpers
+        if: needs.plan.outputs.build_windows == 'true'
+        working-directory: backend
+        run: |
+          npm ci --ignore-scripts
+          npx tsc
+
+      - name: Build Windows PE Agent Templates
+        if: needs.plan.outputs.build_windows == 'true'
+        working-directory: backend
+        run: |
+          bash windows-agent/build.sh
+          ls -lh dist/windows-agents
+
+      - name: Build Linux x86_64 & ARM64 Native Agents
+        if: needs.plan.outputs.build_linux == 'true'
+        working-directory: backend
+        run: |
+          bash posix-agent/build.sh
+          ls -lh dist/posix-agents
+
+      - name: Resolve agent bundle metadata
+        id: meta
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          CUR_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          PKG_VER="$(node -e "const p=require('./package.json'); console.log(String(p.version||'3.3.0').replace(/^v/i,''))")"
+          MIN_SUP="$(node -e "const fs=require('fs'); const s=fs.readFileSync('backend/src/services/updater/agentSlots.ts','utf8'); const m=s.match(/MIN_SUPPORTED_AGENT_VERSION\s*=\s*'([^']+)'/); console.log(m?m[1]:'2.4.0')")"
+          TAG_VER=""
+          case "$RELEASE_TAG" in
+            agent-windows-v*) TAG_VER="${RELEASE_TAG#agent-windows-v}" ;;
+            agent-linux-v*) TAG_VER="${RELEASE_TAG#agent-linux-v}" ;;
+            v[0-9]*) TAG_VER="${RELEASE_TAG#v}" ;;
+          esac
+          FINAL_VER="${TAG_VER:-$PKG_VER}"
+          echo "version=${FINAL_VER}" >> "$GITHUB_OUTPUT"
+          echo "commit=${CUR_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          echo "min_supported=${MIN_SUP}" >> "$GITHUB_OUTPUT"
+
+      - name: Package flat agent bundles & SHA-256 manifests
+        id: pkg
+        env:
+          BUILD_WIN: ${{ needs.plan.outputs.build_windows }}
+          BUILD_LIN: ${{ needs.plan.outputs.build_linux }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-bundles
+          WIN_SHA=""
+          LIN_SHA=""
+
+          if [ "$BUILD_WIN" = "true" ]; then
+            (
+              cd backend/dist/windows-agents
+              tar -czf ../../../dist-bundles/vitrine-windows-agents.tar.gz \
+                vitrine-companion-template.exe \
+                vitrine-tray-template.exe \
+                vitrine-installer-template.exe \
+                vitrine-companion-setup-template.exe \
+                vitrine-quicksupport-template.exe
+            )
+            (
+              cd dist-bundles
+              sha256sum vitrine-windows-agents.tar.gz > vitrine-windows-agents.tar.gz.sha256
+              sha256sum -c vitrine-windows-agents.tar.gz.sha256
+            )
+            WIN_SHA="$(awk '{print $1}' dist-bundles/vitrine-windows-agents.tar.gz.sha256)"
+          fi
+
+          if [ "$BUILD_LIN" = "true" ]; then
+            (
+              cd backend/dist/posix-agents
+              tar -czf ../../../dist-bundles/vitrine-linux-agents.tar.gz \
+                vitrine-agent-linux-x86_64 \
+                vitrine-agent-linux-arm64 \
+                vitrine-agent-linux-headless-x86_64 \
+                vitrine-agent-linux-headless-arm64
+            )
+            (
+              cd dist-bundles
+              sha256sum vitrine-linux-agents.tar.gz > vitrine-linux-agents.tar.gz.sha256
+              sha256sum -c vitrine-linux-agents.tar.gz.sha256
+            )
+            LIN_SHA="$(awk '{print $1}' dist-bundles/vitrine-linux-agents.tar.gz.sha256)"
+          fi
+
+          echo "win_sha256=${WIN_SHA}" >> "$GITHUB_OUTPUT"
+          echo "lin_sha256=${LIN_SHA}" >> "$GITHUB_OUTPUT"
+          ls -lh dist-bundles
+
+      - name: Upload Agent Bundle Workflow Artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vitrine-agent-bundles
+          path: dist-bundles/*
+          retention-days: 90
+
+  publish-agent-bundles:
+    needs: [plan, build-bundles]
+    if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.release_tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download Agent Bundle Workflow Artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vitrine-agent-bundles
+          path: dist-bundles
+
+      - name: Publish Agent Bundles & Merge agent-manifest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG_NAME: ${{ needs.plan.outputs.release_tag }}
+          BUILD_WIN: ${{ needs.plan.outputs.build_windows }}
+          BUILD_LIN: ${{ needs.plan.outputs.build_linux }}
+          BUNDLE_VERSION: ${{ needs.build-bundles.outputs.version }}
+          BUNDLE_COMMIT: ${{ needs.build-bundles.outputs.commit }}
+          MIN_SUPPORTED: ${{ needs.build-bundles.outputs.min_supported }}
+          WIN_SHA256: ${{ needs.build-bundles.outputs.win_sha256 }}
+          LIN_SHA256: ${{ needs.build-bundles.outputs.lin_sha256 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG_NAME" ]; then
+            echo "::error::Empty release tag."
+            exit 1
+          fi
+
+          if ! gh release view "$TAG_NAME" --repo "$REPO" >/dev/null 2>&1; then
+            if [ "$TAG_NAME" = "alpha-agents" ]; then
+              gh release create alpha-agents --repo "$REPO" \
+                --prerelease \
+                --title "Rolling Alpha Agent Builds" \
+                --notes "Automated rolling alpha builds for Vitrine Windows, Linux, and macOS agent binary slots." || true
+            elif [[ "$TAG_NAME" == agent-* ]]; then
+              gh release create "$TAG_NAME" --repo "$REPO" \
+                --title "Vitrine Agent Release ${TAG_NAME}" \
+                --notes "Targeted per-OS agent binary bundle release (${TAG_NAME})." || true
+            else
+              echo "Release $TAG_NAME not created yet; workflow artifacts remain downloadable."
+              exit 0
+            fi
+          fi
+
+          UPLOAD_FILES=()
+          if [ "$BUILD_WIN" = "true" ] && [ -f dist-bundles/vitrine-windows-agents.tar.gz ]; then
+            UPLOAD_FILES+=(dist-bundles/vitrine-windows-agents.tar.gz dist-bundles/vitrine-windows-agents.tar.gz.sha256)
+          fi
+          if [ "$BUILD_LIN" = "true" ] && [ -f dist-bundles/vitrine-linux-agents.tar.gz ]; then
+            UPLOAD_FILES+=(dist-bundles/vitrine-linux-agents.tar.gz dist-bundles/vitrine-linux-agents.tar.gz.sha256)
+          fi
+          if [ "${#UPLOAD_FILES[@]}" -eq 0 ]; then
+            echo "No built bundles to upload."
+            exit 0
+          fi
+
+          gh release upload "$TAG_NAME" --repo "$REPO" "${UPLOAD_FILES[@]}" --clobber
+
+          # Retry-merge agent-manifest.json so concurrent macOS and Windows/Linux workflows never clobber one another.
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          for attempt in 1 2 3 4 5; do
+            rm -f "$WORK_DIR/agent-manifest.json" "$WORK_DIR/verify-manifest.json"
+            gh release download "$TAG_NAME" --repo "$REPO" --pattern agent-manifest.json -O "$WORK_DIR/agent-manifest.json" --clobber >/dev/null 2>&1 || true
+
+            WORK_DIR="$WORK_DIR" node --input-type=module -e '
+              import fs from "node:fs";
+              import path from "node:path";
+              const mfPath = path.join(process.env.WORK_DIR, "agent-manifest.json");
+              let mf = { schema: 1, updatedAt: "", families: {} };
+              if (fs.existsSync(mfPath)) {
+                try {
+                  const parsed = JSON.parse(fs.readFileSync(mfPath, "utf8"));
+                  if (parsed && typeof parsed === "object") {
+                    mf = parsed;
+                    if (!mf.families || typeof mf.families !== "object") mf.families = {};
+                  }
+                } catch {}
+              }
+              const nowIso = new Date().toISOString();
+              mf.schema = 1;
+              mf.updatedAt = nowIso;
+              if (process.env.BUILD_WIN === "true" && process.env.WIN_SHA256) {
+                mf.families.windows = {
+                  version: process.env.BUNDLE_VERSION,
+                  commit: process.env.BUNDLE_COMMIT,
+                  builtAt: nowIso,
+                  minSupportedAgentVersion: process.env.MIN_SUPPORTED || "2.4.0",
+                  bundle: "vitrine-windows-agents.tar.gz",
+                  sha256: process.env.WIN_SHA256
+                };
+              }
+              if (process.env.BUILD_LIN === "true" && process.env.LIN_SHA256) {
+                mf.families.linux = {
+                  version: process.env.BUNDLE_VERSION,
+                  commit: process.env.BUNDLE_COMMIT,
+                  builtAt: nowIso,
+                  minSupportedAgentVersion: process.env.MIN_SUPPORTED || "2.4.0",
+                  bundle: "vitrine-linux-agents.tar.gz",
+                  sha256: process.env.LIN_SHA256
+                };
+              }
+              fs.writeFileSync(mfPath, JSON.stringify(mf, null, 2) + "\n");
+            '
+
+            gh release upload "$TAG_NAME" --repo "$REPO" "$WORK_DIR/agent-manifest.json" --clobber
+            sleep $((attempt * 2))
+
+            gh release download "$TAG_NAME" --repo "$REPO" --pattern agent-manifest.json -O "$WORK_DIR/verify-manifest.json" --clobber >/dev/null 2>&1 || true
+            OK="$(WORK_DIR="$WORK_DIR" node --input-type=module -e '
+              import fs from "node:fs";
+              import path from "node:path";
+              try {
+                const mf = JSON.parse(fs.readFileSync(path.join(process.env.WORK_DIR, "verify-manifest.json"), "utf8"));
+                const fams = mf?.families || {};
+                const winOk = process.env.BUILD_WIN !== "true" || fams.windows?.sha256 === process.env.WIN_SHA256;
+                const linOk = process.env.BUILD_LIN !== "true" || fams.linux?.sha256 === process.env.LIN_SHA256;
+                console.log(winOk && linOk ? "yes" : "no");
+              } catch {
+                console.log("no");
+              }
+            ')"
+            if [ "$OK" = "yes" ]; then
+              echo "[OK] Merged agent-manifest.json on attempt $attempt."
+              exit 0
+            fi
+          done
+          echo "::warning::Manifest verification saw concurrent updates after 5 attempts; tarballs and .sha256 files remain uploaded."

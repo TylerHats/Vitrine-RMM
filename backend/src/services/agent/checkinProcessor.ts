@@ -14,6 +14,7 @@ import { ingestScriptCustomFieldsFromOutput } from '../automation/customFields.j
 import {
   clearOtaPlatformCache,
   compareSemver,
+  getTargetVersionForOs,
   isArm64Architecture,
   isWithinMaintenanceWindow,
   resolveEffectiveAgentUpdatePolicy,
@@ -660,10 +661,11 @@ export function processAgentCheckin(
   const isSigningEnabled = Boolean(signingRow?.code_signing_enabled);
   const strictVerify = isSigningEnabled && Boolean(signingRow?.code_signing_strict_verify ?? 1);
 
-  // Advertise OTA update if the enrolled native agent's reported version is older than server APP_VERSION
-  // and policy permits automated OTA updates
+  // Advertise OTA update if the enrolled native agent's reported version is older than its OS slot's active version
+  // and policy permits automated OTA updates (never forcing a mismatch when an OS slot like macOS is still on an older version)
   const reportedVer = cutAtFirst(String(body.companionVersion || '').replace(/^v/i, ''), '-').trim();
-  const targetVerClean = cutAtFirst(APP_VERSION.replace(/^v/i, ''), '-').trim();
+  const osTargetVersion = getTargetVersionForOs(dev.os_type);
+  const targetVerClean = cutAtFirst(osTargetVersion.replace(/^v/i, ''), '-').trim();
   let otaUpdate: { available: boolean; targetVersion: string; sha256?: string; signed?: boolean; signature?: string } | null = null;
   if (reportedVer && /^\d+\.\d+\.\d+/.test(reportedVer) && compareSemver(reportedVer, targetVerClean) < 0) {
     let policyPermitsOta = true;
@@ -689,7 +691,7 @@ export function processAgentCheckin(
               : winMeta.sha256;
             otaUpdate = {
               available: true,
-              targetVersion: APP_VERSION,
+              targetVersion: osTargetVersion,
               sha256,
               signed: winMeta.signed
             };
@@ -704,7 +706,7 @@ export function processAgentCheckin(
               : macMeta.sha256;
             otaUpdate = {
               available: true,
-              targetVersion: APP_VERSION,
+              targetVersion: osTargetVersion,
               sha256,
               signed: macMeta.signed
             };
@@ -730,7 +732,7 @@ export function processAgentCheckin(
               : linuxMeta.sha256;
             otaUpdate = {
               available: true,
-              targetVersion: APP_VERSION,
+              targetVersion: osTargetVersion,
               sha256,
               signed: linuxMeta.signed
             };

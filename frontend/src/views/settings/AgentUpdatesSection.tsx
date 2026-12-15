@@ -30,6 +30,7 @@ interface AgentUpdatesSectionProps {
   tenants: Tenant[];
   serverCompatibility?: UpdaterStatus['serverCompatibility'];
   requestConfirm: RequestConfirmFn;
+  refreshNonce?: number;
 }
 
 const DAY_OPTIONS = [
@@ -94,7 +95,8 @@ const COMPAT_BADGES: Record<
 export const AgentUpdatesSection: React.FC<AgentUpdatesSectionProps> = ({
   tenants,
   serverCompatibility,
-  requestConfirm
+  requestConfirm,
+  refreshNonce = 0
 }) => {
   const [policies, setPolicies] = useState<AgentUpdatePolicy[]>([]);
   const [fleet, setFleet] = useState<AgentFleetUpdateItem[]>([]);
@@ -143,7 +145,7 @@ export const AgentUpdatesSection: React.FC<AgentUpdatesSectionProps> = ({
     return () => {
       active = false;
     };
-  }, []);
+  }, [refreshNonce]);
 
   const refreshData = useCallback(async () => {
     setLoading(true);
@@ -286,9 +288,24 @@ export const AgentUpdatesSection: React.FC<AgentUpdatesSectionProps> = ({
             ? `eligible endpoints in site "${allSites.find((s) => s.id === tId)?.label || tId}"`
             : `device "${fleet.find((d) => d.id === tId)?.hostname || tId}"`;
 
+    const clientName = tier === 'client' && tId ? tenants.find((t) => t.id === tId)?.name : null;
+    const atRisk = fleet.filter((d) => {
+      if (d.compatibility !== 'unsupported') return false;
+      if (tier === 'device' && tId) return d.id === tId;
+      if (tier === 'client' && clientName) return d.tenant_name === clientName;
+      return true;
+    });
+    const compatWarning =
+      atRisk.length > 0
+        ? `\n\n⚠️ Compatibility warning: ${atRisk.length} active endpoint(s) are below the minimum supported agent version (or legacy protocol) and may fail OTA updates and lose connection: ${atRisk
+            .slice(0, 5)
+            .map((d) => `${d.hostname} (${d.agent_version || 'unknown'})`)
+            .join(', ')}${atRisk.length > 5 ? ', …' : ''}.`
+        : '';
+
     requestConfirm({
       title: force ? 'Force Push Agent & Tray OTA Update' : 'Push Agent & Tray OTA Updates',
-      description: `Queue and dispatch live WSS self-update tasks to ${scopeDesc}? Endpoints keep a verified rollback copy (.ota.prev) and automatically revert if startup or handshake fails.`,
+      description: `Queue and dispatch live WSS self-update tasks to ${scopeDesc}? Endpoints keep a verified rollback copy (.ota.prev) and automatically revert if startup or handshake fails.${compatWarning}`,
       confirmLabel: force ? 'Force Push Update' : 'Push Eligible Updates',
       variant: 'warning',
       onConfirm: async () => {
@@ -823,6 +840,11 @@ export const AgentUpdatesSection: React.FC<AgentUpdatesSectionProps> = ({
                     <td>
                       <div style={{ fontSize: '0.76rem', fontFamily: 'var(--font-mono)' }}>
                         Agent: {d.agent_version || '—'}
+                        {d.target_version ? (
+                          <span style={{ fontSize: '0.67rem', color: 'var(--text-dim)', marginLeft: '0.35rem' }}>
+                            (target v{d.target_version})
+                          </span>
+                        ) : null}
                       </div>
                       <div style={{ fontSize: '0.69rem', color: 'var(--text-muted)' }}>
                         Tray: {d.tray_version || '—'} • Proto v{d.protocol_version}

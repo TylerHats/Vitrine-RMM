@@ -8,7 +8,11 @@ import type {
   SystemBackupItem,
   BackupCompatibilityReport,
   UpdaterStatus,
+  AgentFamily,
+  AgentSlotChannel,
+  AgentSlotsOverview,
   AgentUpdatePolicy,
+  AgentUpdatePreflight,
   AgentFleetUpdateItem,
   BreakGlassRecoveryEntry,
   NotificationChannel,
@@ -593,10 +597,96 @@ export async function fetchAgentFleetUpdateStatus(): Promise<{ fleet: AgentFleet
   return requestJson('/updater/agent-fleet');
 }
 
+export async function fetchAgentSlotsStatus(refresh = false): Promise<AgentSlotsOverview> {
+  return requestJson(`/updater/agent-slots${refresh ? '?refresh=true' : ''}`);
+}
+
+export async function fetchAgentSlotPreflight(
+  scope: AgentFamily | 'server',
+  opts?: { targetVersion?: string; minSupported?: string }
+): Promise<AgentUpdatePreflight> {
+  const qs = new URLSearchParams();
+  if (opts?.targetVersion) qs.set('targetVersion', opts.targetVersion);
+  if (opts?.minSupported) qs.set('minSupported', opts.minSupported);
+  const query = qs.toString();
+  return requestJson(`/updater/agent-slots/${encodeURIComponent(scope)}/preflight${query ? `?${query}` : ''}`);
+}
+
+export async function setAgentSlotChannel(
+  family: AgentFamily,
+  channel: AgentSlotChannel
+): Promise<{ success: boolean; family: AgentFamily; channel: AgentSlotChannel; slotsOverview?: AgentSlotsOverview; error?: string }> {
+  return requestJson(`/updater/agent-slots/${encodeURIComponent(family)}/channel`, {
+    method: 'POST',
+    body: JSON.stringify({ channel }),
+    returnErrorPayload: true
+  });
+}
+
+export async function updateAgentSlot(
+  family: AgentFamily,
+  opts?: { source?: 'github' | 'local'; channel?: AgentSlotChannel; pushAfterUpdate?: boolean }
+): Promise<{
+  success: boolean;
+  mfaRequired?: boolean;
+  slotsOverview?: AgentSlotsOverview;
+  pushResult?: { queuedCount: number; liveDispatchedCount: number; skippedCount: number } | null;
+  error?: string;
+}> {
+  return requestJson(`/updater/agent-slots/${encodeURIComponent(family)}/update`, {
+    method: 'POST',
+    body: JSON.stringify(opts || {}),
+    returnErrorPayload: true,
+    timeoutMs: 180000
+  });
+}
+
+export async function uploadAgentSlotBundle(
+  family: AgentFamily,
+  data: {
+    base64Data: string;
+    filename?: string;
+    version?: string;
+    commit?: string;
+    minSupportedAgentVersion?: string;
+  }
+): Promise<{
+  success: boolean;
+  mfaRequired?: boolean;
+  slotsOverview?: AgentSlotsOverview;
+  error?: string;
+}> {
+  return requestJson(`/updater/agent-slots/${encodeURIComponent(family)}/upload`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+    returnErrorPayload: true,
+    timeoutMs: 120000
+  });
+}
+
+export async function rollbackAgentSlot(
+  family: AgentFamily,
+  mode: 'previous' | 'bundled' = 'previous'
+): Promise<{
+  success: boolean;
+  mfaRequired?: boolean;
+  mode?: 'previous' | 'bundled';
+  activeVersion?: string | null;
+  slotsOverview?: AgentSlotsOverview;
+  error?: string;
+}> {
+  return requestJson(`/updater/agent-slots/${encodeURIComponent(family)}/rollback`, {
+    method: 'POST',
+    body: JSON.stringify({ mode }),
+    returnErrorPayload: true
+  });
+}
+
 export async function pushAgentUpdates(data?: {
   scopeTier?: 'all' | 'client' | 'site' | 'device';
   targetId?: string | null;
   deviceIds?: string[];
+  osFamily?: AgentFamily;
   force?: boolean;
 }): Promise<{
   success: boolean;

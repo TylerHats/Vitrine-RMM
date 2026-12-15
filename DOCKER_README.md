@@ -115,13 +115,14 @@ Open `http://localhost:8080` (or your HTTPS reverse proxy URL) in your browser:
 
 ---
 
-## 🏷️ Image Tags, Channels & Agent Rollout Engine
+## 🏷️ Image Tags, Channels & Independent Agent Binary Slots
 
 *   `tylerhats/vitrine-rmm:3.3.0` (`:3.3`, `:3`; also mirrored to `ghcr.io/tylerhats/vitrine-rmm`) — Pinned multi-arch production release (`v3.3.0`, `linux/amd64` + `linux/arm64`, Schema `v22`) used by default in `docker-compose.yml`.
 *   `tylerhats/vitrine-rmm:latest` — Rolling latest stable multi-arch production release (`linux/amd64` + `linux/arm64`).
-*   *Note on the Alpha Channel*: CI publishes images only on GitHub Releases (never an `:alpha` rolling tag). On Docker deployments, stay on Stable to pull published release tags, or build locally from a `main` checkout (`docker compose build && docker compose up -d`).
+*   *Note on the Alpha Channel*: CI publishes server container images only on GitHub Releases (never an `:alpha` rolling Docker tag). Keep the **Control Plane** on Stable to pull release images (`docker compose pull && docker compose up -d`), or build the server container locally from source on `main`.
+*   **In-UI Per-OS Agent Updates (Works Directly Inside Docker!)**: Unlike the read-only control-plane container image, **Windows, Linux, and macOS agent binary slots** live in persistent volume storage (`/app/data/agent-slots/`). Inside **Settings -> Updates & System Backups**, Docker administrators can update individual OS agent slots from GitHub (`v*`, targeted `agent-<os>-v*` releases, or rolling `alpha-agents`), upload verified manual `.tar.gz` bundles, roll back a slot cleanly via `.prev`, inspect `pendingCiBuild` status if GitHub `macos-15` runners are queued (keeping working cached macOS binaries active with zero OTA loop), and review the pre-update **Compatibility Warning Modal** listing any active endpoints below `v2.4.0`, unknown versions, or legacy protocol before applying updates.
 
-Inside **Settings -> Updates & System Backups**, Vitrine detects `VITRINE_DOCKER=true`, tracks both the **Stable Channel** (named GitHub Releases paired with versioned Docker Hub tags and exact git commit parity) and **Alpha Channel** (`main` commits), creates automatic pre-upgrade encrypted backups (`.vrmm-backup.gz`), supports **Pre-DB Boot Watchdog Rollback** + **Hierarchical Endpoint Agent Rollout Policies** (`Device > Site > Client > Global` with version pinning, Wire Protocol `v1`/`v2` compatibility, and `.ota.prev` rollback), and surfaces exact upgrade commands:
+Inside **Settings -> Updates & System Backups**, Vitrine detects `VITRINE_DOCKER=true`, separates the **Control Plane** engine (creating pre-upgrade encrypted `.vrmm-backup.gz` archives and displaying host `docker compose` commands) from **Per-OS Agent Binary Slots** and **Hierarchical Endpoint Agent Rollout Policies** (`Device > Site > Client > Global` with version pinning, Wire Protocol `v1`/`v2` compatibility, and `.ota.prev` rollback):
 
 ```bash
 docker compose pull
@@ -136,7 +137,7 @@ docker compose up -d
 | :--- | :--- | :--- |
 | `PORT` | `8080` | HTTP/WebSocket listen port for Fastify control plane (`/api/*`, `/ws/agent`, `/ws/media/:sessionId`, `/ws/terminal`, `/ws/telemetry`, `/ws/proxy-selftest`, `/ws/amt-kvm/:deviceId`, `/ws/amt-sol/:deviceId`). |
 | `HOST` | `0.0.0.0` | Network bind address inside the container. |
-| `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (Schema `v22` + FTS5), vault key, streaming V3/V1 backups, WebM recordings, packages, signed agents, macOS cache, and `tmp/`. |
+| `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (Schema `v22` + FTS5), vault key, streaming V3/V1 backups, WebM recordings, packages, persistent per-OS `agent-slots/` (Windows/Linux/macOS + `.prev` rollback), signed agents, macOS cache, and `tmp/`. |
 | `BRANDING_DIR` | `/app/branding` | Persistent storage for custom white-label logos (`logo.png` seeded on first boot from `/app/branding-defaults/logo.png` if empty). |
 | `NODE_ENV` | `production` | Runtime mode (`production` disables cross-port dev CORS and enforces production OIDC HTTPS checks). |
 | `VITRINE_DOCKER` | `true` | Enables container-mode detection in System Updates (prevents in-place git self-pull inside immutable images). |
@@ -186,6 +187,7 @@ docker compose up -d
     *   `recordings/`: Server-side `ffmpeg` VP8 `.webm` remote & Ghost session recordings with SHA-256 verification.
     *   `packages/`: Uploaded MSI/DEB/binary software packages served to endpoints.
     *   `signed-agents/`: Authenticode verification metadata, auto re-signed OTA binaries, and cached signed executables (`0700`).
+    *   `agent-slots/`: Persistent per-OS agent binary slots (`windows/`, `linux/`, `macos/`) and `.prev` rollback directories (`0700` root) enabling in-UI agent updates, manual `.tar.gz` uploads, and independent Stable/`alpha-agents` channels inside immutable Docker containers.
     *   `signing-staging/`: Temporary `0700` staging directory used during Authenticode script/executable signing.
     *   `macos-cache/`: Cached universal macOS agent + `VitrineHelper` tarballs synced from GitHub Releases for `.pkg` building (`0700`).
     *   `tmp/`: Isolated `0700` scratch directory used for atomic database backup snapshots cleanly within the container's read-only root filesystem.

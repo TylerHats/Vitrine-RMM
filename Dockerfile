@@ -91,6 +91,7 @@ RUN mkdir -p \
         /app/data/signed-agents \
         /app/data/signing-staging \
         /app/data/macos-cache \
+        /app/data/agent-slots \
         /app/data/tmp \
         /app/branding \
         /app/branding-defaults && \
@@ -102,6 +103,7 @@ RUN mkdir -p \
         /app/data/signed-agents \
         /app/data/signing-staging \
         /app/data/macos-cache \
+        /app/data/agent-slots \
         /app/data/tmp && \
     chmod 755 /app/branding /app/branding-defaults && \
     chown -R node:node /app/data /app/branding
