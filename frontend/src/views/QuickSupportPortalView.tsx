@@ -257,7 +257,7 @@ export const QuickSupportPortalView: React.FC = () => {
         </p>
 
         <form onSubmit={handleStartQuickSupport} style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-          <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '1rem' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
             <div>
               <label className="form-label">Your Name or Organization</label>
               <input
@@ -276,7 +276,7 @@ export const QuickSupportPortalView: React.FC = () => {
               <input
                 type="text"
                 className="glass-input"
-                placeholder={requireTechCode ? 'Code from your technician (e.g. 123-456-789)' : 'Optional (e.g. 123-456-789)'}
+                placeholder={requireTechCode ? 'Enter code (e.g. 123-456-789)' : 'Optional (e.g. 123-456-789)'}
                 required={requireTechCode}
                 value={sessionCodeInput}
                 onChange={(e) => setSessionCodeInput(e.target.value)}

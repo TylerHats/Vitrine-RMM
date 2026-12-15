@@ -20,7 +20,22 @@ function clearTokenFromUrl() {
   window.history.replaceState({}, '', `${window.location.pathname}${q ? `?${q}` : ''}`);
 }
 
-const cardStyle: React.CSSProperties = { maxWidth: 420, margin: '8vh auto', padding: '1.6rem', display: 'flex', flexDirection: 'column', gap: '0.8rem' };
+const pageWrapStyle: React.CSSProperties = {
+  minHeight: '100vh',
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  padding: '1.5rem'
+};
+
+const cardStyle: React.CSSProperties = {
+  maxWidth: 440,
+  width: '100%',
+  padding: '2rem',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '0.85rem'
+};
 
 /** Set a new password from an emailed reset or invite link. */
 export const SetPasswordFromLinkView: React.FC<{ token: string; kind: 'reset' | 'invite'; brandName: string; onDone: () => void }> = ({ token, kind, brandName, onDone }) => {
@@ -63,37 +78,39 @@ export const SetPasswordFromLinkView: React.FC<{ token: string; kind: 'reset' | 
 
   const title = kind === 'invite' ? `Welcome to ${brandName}` : 'Choose a new password';
   return (
-    <div className="glass-panel" style={cardStyle} id="password-link-view">
-      <h2 style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', margin: 0 }}>
-        <KeyRound size={18} /> {title}
-      </h2>
-      {check === null && <span>Checking your link...</span>}
-      {check && !check.valid && !done && (
-        <span style={{ color: 'var(--accent-danger)' }}>This link is invalid, was already used, or has expired. Ask for a new one.</span>
-      )}
-      {check?.valid && !done && (
-        <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
-          <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-            {kind === 'invite' ? `Choose a password for your account "${check.username}".` : `Choose a new password for "${check.username}".`} Use at least 10 characters.
-          </span>
-          <input className="glass-input" type="password" autoComplete="new-password" placeholder="New password" value={pw} onChange={(e) => setPw(e.target.value)} />
-          <input className="glass-input" type="password" autoComplete="new-password" placeholder="Type it again" value={pw2} onChange={(e) => setPw2(e.target.value)} />
-          <button className="btn-primary" type="submit" disabled={busy}>
-            {busy ? 'Saving...' : 'Save password'}
-          </button>
-        </form>
-      )}
-      {msg && <span style={{ fontSize: '0.85rem', color: done ? 'var(--accent-success)' : 'var(--accent-danger)' }}>{msg}</span>}
-      <button
-        type="button"
-        className="btn-glass"
-        onClick={() => {
-          clearTokenFromUrl();
-          onDone();
-        }}
-      >
-        <ArrowLeft size={14} /> Go to sign in
-      </button>
+    <div style={pageWrapStyle}>
+      <div className="glass-card" style={cardStyle} id="password-link-view">
+        <h2 style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', margin: 0 }}>
+          <KeyRound size={18} /> {title}
+        </h2>
+        {check === null && <span>Checking your link...</span>}
+        {check && !check.valid && !done && (
+          <span style={{ color: 'var(--accent-danger)' }}>This link is invalid, was already used, or has expired. Ask for a new one.</span>
+        )}
+        {check?.valid && !done && (
+          <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+            <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+              {kind === 'invite' ? `Choose a password for your account "${check.username}".` : `Choose a new password for "${check.username}".`} Use at least 10 characters.
+            </span>
+            <input className="glass-input" type="password" autoComplete="new-password" placeholder="New password" value={pw} onChange={(e) => setPw(e.target.value)} />
+            <input className="glass-input" type="password" autoComplete="new-password" placeholder="Type it again" value={pw2} onChange={(e) => setPw2(e.target.value)} />
+            <button className="btn-glass btn-primary" type="submit" disabled={busy}>
+              {busy ? 'Saving...' : 'Save password'}
+            </button>
+          </form>
+        )}
+        {msg && <span style={{ fontSize: '0.85rem', color: done ? 'var(--accent-success)' : 'var(--accent-danger)' }}>{msg}</span>}
+        <button
+          type="button"
+          className="btn-glass"
+          onClick={() => {
+            clearTokenFromUrl();
+            onDone();
+          }}
+        >
+          <ArrowLeft size={14} /> Go to sign in
+        </button>
+      </div>
     </div>
   );
 };
@@ -122,23 +139,25 @@ export const ForgotPasswordView: React.FC<{ onBack: () => void }> = ({ onBack })
     }
   };
   return (
-    <div className="glass-panel" style={cardStyle} id="forgot-password-view">
-      <h2 style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', margin: 0 }}>
-        <Mail size={18} /> Reset your password
-      </h2>
-      <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-        Enter the email address on your account. If it matches an account, we will email a link to choose a new password. If you sign in with SSO, use "Sign in with SSO" instead.
-      </span>
-      <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
-        <input className="glass-input" type="email" autoComplete="email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} required />
-        <button className="btn-primary" type="submit" disabled={busy || !email}>
-          {busy ? 'Sending...' : 'Email me a reset link'}
+    <div style={pageWrapStyle}>
+      <div className="glass-card" style={cardStyle} id="forgot-password-view">
+        <h2 style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', margin: 0 }}>
+          <Mail size={18} /> Reset your password
+        </h2>
+        <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+          Enter the email address on your account. If it matches an account, we will email a link to choose a new password. If you sign in with SSO, use "Sign in with SSO" instead.
+        </span>
+        <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+          <input className="glass-input" type="email" autoComplete="email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} required />
+          <button className="btn-glass btn-primary" type="submit" disabled={busy || !email}>
+            {busy ? 'Sending...' : 'Email me a reset link'}
+          </button>
+        </form>
+        {msg && <span style={{ fontSize: '0.85rem', color: msg.ok ? 'var(--accent-success)' : 'var(--accent-danger)' }}>{msg.text}</span>}
+        <button type="button" className="btn-glass" onClick={onBack}>
+          <ArrowLeft size={14} /> Back to sign in
         </button>
-      </form>
-      {msg && <span style={{ fontSize: '0.85rem', color: msg.ok ? 'var(--accent-success)' : 'var(--accent-danger)' }}>{msg.text}</span>}
-      <button type="button" className="btn-glass" onClick={onBack}>
-        <ArrowLeft size={14} /> Back to sign in
-      </button>
+      </div>
     </div>
   );
 };
