@@ -249,9 +249,7 @@ function sortDeviceList(list: Device[], sortBy: DeviceSortKey, sortDir: 'asc' | 
         cmp = String(a.edr_status || '').localeCompare(String(b.edr_status || ''), undefined, { sensitivity: 'base' });
         break;
       case 'last_seen':
-        cmp =
-          (a.last_seen ? new Date(String(a.last_seen).replace(' ', 'T')).getTime() || 0 : 0) -
-          (b.last_seen ? new Date(String(b.last_seen).replace(' ', 'T')).getTime() || 0 : 0);
+        cmp = parseUtcTimestampMs(a.last_seen) - parseUtcTimestampMs(b.last_seen);
         break;
     }
     if (cmp !== 0) return cmp * mul;
@@ -297,10 +295,20 @@ function evalLocalScalarRule(actualRaw: unknown, op: DeviceFilterOperator, targe
   }
 }
 
+function parseUtcTimestampMs(raw?: string): number {
+  if (!raw) return 0;
+  const s = String(raw).trim();
+  if (!s) return 0;
+  const normalized = s.includes('T') ? s : s.replace(' ', 'T');
+  const withTz = /([zZ]|[+-]\d{2}:?\d{2})$/.test(normalized) ? normalized : `${normalized}Z`;
+  const ts = new Date(withTz).getTime();
+  return Number.isNaN(ts) ? 0 : ts;
+}
+
 function formatRelativeSeen(lastSeen?: string): string {
   if (!lastSeen) return 'Never';
-  const ts = new Date(String(lastSeen).replace(' ', 'T')).getTime();
-  if (Number.isNaN(ts)) return lastSeen;
+  const ts = parseUtcTimestampMs(lastSeen);
+  if (!ts) return lastSeen;
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (diffSec < 60) return `${diffSec}s ago`;
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;

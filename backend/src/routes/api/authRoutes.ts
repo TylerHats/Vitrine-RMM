@@ -60,6 +60,7 @@ import {
   setupInitialSuperAdmin,
   generateOneTimeRecoveryCodes,
   createUserSession,
+  shouldUseSecureCookie,
   setSessionCookie,
   clearSessionCookie,
   extractAuthContext,
@@ -154,10 +155,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
     try {
       const redirectUrl = await createOidcAuthorizationRedirect(request);
       const stateParam = new URL(redirectUrl).searchParams.get('state') || '';
-      const isSecure =
-        request.protocol === 'https' ||
-        (process.env.VITRINE_TRUST_PROXY === 'true' && request.headers['x-forwarded-proto'] === 'https') ||
-        process.env.FORCE_SECURE_COOKIE === 'true';
+      const isSecure = shouldUseSecureCookie(request);
       const cookieParts = [
         `vitrine_oidc_state=${encodeURIComponent(stateParam)}`,
         'Path=/api/auth/oidc',
@@ -176,8 +174,9 @@ export function registerAuthRoutes(server: FastifyInstance): void {
   });
 
   server.get('/api/auth/oidc/callback', async (request, reply) => {
-    const clearOidcStateCookie = 'vitrine_oidc_state=; Path=/api/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=0';
-    reply.header('Set-Cookie', clearOidcStateCookie);
+    const clearParts = ['vitrine_oidc_state=', 'Path=/api/auth/oidc', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+    if (shouldUseSecureCookie(request)) clearParts.push('Secure');
+    reply.header('Set-Cookie', clearParts.join('; '));
 
     const query = (request.query || {}) as {
       code?: string;
@@ -400,10 +399,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
         returnTo: sanitizeReturnPath(q.returnTo)
       });
       const stateParam = new URL(redirectUrl).searchParams.get('state') || '';
-      const isSecure =
-        request.protocol === 'https' ||
-        (process.env.VITRINE_TRUST_PROXY === 'true' && request.headers['x-forwarded-proto'] === 'https') ||
-        process.env.FORCE_SECURE_COOKIE === 'true';
+      const isSecure = shouldUseSecureCookie(request);
       const cookieParts = [`vitrine_oidc_state=${encodeURIComponent(stateParam)}`, 'Path=/api/auth/oidc', 'HttpOnly', 'SameSite=Lax', 'Max-Age=600'];
       if (isSecure) cookieParts.push('Secure');
       reply.header('Set-Cookie', cookieParts.join('; '));
@@ -611,7 +607,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
         VALUES (?, ?, 'User Signed Out', 'Session terminated')
       `).run(`aud-logout-${crypto.randomUUID()}`, auth.user.username);
     }
-    clearSessionCookie(reply);
+    clearSessionCookie(reply, request);
     // For SSO sessions the browser should continue to the provider's logout page, which ends
     // the provider session too and then returns to Vitrine's sign-in page.
     return { success: true, endSessionUrl };

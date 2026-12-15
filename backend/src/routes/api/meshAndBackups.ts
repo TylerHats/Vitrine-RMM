@@ -11,6 +11,7 @@ import {
 } from '../../services/meshcentral/index.js';
 import { exportLapsBreakGlassSheet } from '../../services/laps/index.js';
 import { assertDeviceNotActiveRelay } from '../../services/relays/index.js';
+import { agentSocketHub } from '../../services/agent/socketHub.js';
 import { backupService } from '../../services/backup/index.js';
 import { systemUpdaterService } from '../../services/updater/index.js';
 import {
@@ -105,7 +106,7 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       payload.passphraseDigest && reqRow.payload_sha256
         ? consumeEphemeralRestorePassphrase(String(reqRow.payload_sha256))
         : undefined;
-    const res = backupService.restoreFromBackup(
+    const res = await backupService.restoreFromBackupAsync(
       String(payload.backupId),
       payload.resolutionMode || undefined,
       passphrase,
@@ -1059,7 +1060,7 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
     }
 
     const effectivePassphrase = body.passphrase || consumeEphemeralRestorePassphrase(sha256);
-    const res = backupService.restoreFromBackup(
+    const res = await backupService.restoreFromBackupAsync(
       id,
       body.resolutionMode,
       effectivePassphrase,
@@ -1447,6 +1448,7 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       );
     });
     purgeTx();
+    agentSocketHub.disconnectDevice(id, 4010, 'Endpoint purged');
     return { success: true };
   });
 

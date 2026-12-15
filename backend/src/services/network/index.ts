@@ -1185,7 +1185,7 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
     // 2. Vendor-specific HTTPS REST API Pollers (Redfish iDRAC/iLO, FortiOS, Synology DSM, UniFi)
     const vendorLower = `${row.manufacturer || row.vendor || ''} ${row.vendor_model || ''} ${row.appliance_type || ''} ${row.model || ''}`.toLowerCase();
     const apiSecret = decryptVaultSecret(row.vendor_api_token_encrypted || row.api_token_encrypted) || '';
-    const allowInsecureTls = Boolean(row.allow_self_signed ?? 0);
+    const allowInsecureTls = Boolean(row.redfish_allow_self_signed || row.allow_self_signed);
     const urlHost = formatUrlHost(host);
 
     if (vendorLower.includes('idrac') || vendorLower.includes('ilo') || vendorLower.includes('redfish') || vendorLower.includes('bmc')) {
@@ -1530,7 +1530,7 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
             ip_address: d.ipAddress,
             mac_address: '00:00:00:00:00:00',
             snmp_version: '2c',
-            probe_device_id: null,
+            probe_device_id: 'control-plane',
             probe_hostname: serverHostname,
             status: 'Healthy',
             latency_ms: d.latencyMs,

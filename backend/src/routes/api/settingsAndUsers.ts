@@ -9,6 +9,8 @@ import crypto from 'crypto';
 import { db, seedDemoDataset } from '../../db/index.js';
 import { meshBridge } from '../../services/meshcentral/index.js';
 import { agentSocketHub } from '../../services/agent/socketHub.js';
+import { codeSigningService } from '../../services/signing/index.js';
+import { invalidateOtaShaCache } from '../../services/agent/checkinProcessor.js';
 import { resolveCacheBustedBrandingUrl } from '../../services/policy/index.js';
 import { rotateLapsPasswordVerifiedAsync } from '../../services/laps/index.js';
 import { amtMpsServer } from '../../services/amt/mpsServer.js';
@@ -449,7 +451,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       {
         field: 'code_signing_url',
         label: 'Code Signing URL',
-        allowLoopback: true
+        allowLoopback: process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true'
       },
       {
         field: 'backup_offsite_endpoint',
@@ -1045,6 +1047,16 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     }
 
     invalidateSecurityHeaderCaches();
+    if (
+      body.code_signing_url !== undefined ||
+      body.code_signing_enabled !== undefined ||
+      body.code_signing_sign_agents !== undefined ||
+      body.code_signing_api_key !== undefined ||
+      body.code_signing_allow_self_signed !== undefined
+    ) {
+      codeSigningService.clearSignedTemplateCache();
+      invalidateOtaShaCache();
+    }
     if (
       body.brand_name !== undefined ||
       body.brand_logo_url !== undefined ||

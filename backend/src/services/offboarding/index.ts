@@ -3,6 +3,7 @@ import { db } from '../../db/index.js';
 import { resolveEffectiveDevicePolicy } from '../policy/index.js';
 import { rotateLapsPasswordVerifiedAsync } from '../laps/index.js';
 import { meshBridge } from '../meshcentral/index.js';
+import { agentSocketHub } from '../agent/socketHub.js';
 import { decryptVaultSecret } from '../vault/index.js';
 import { assertDeviceNotActiveRelay } from '../relays/index.js';
 import { parseUtcSqlTimestampMs } from '../../utils/time.js';
@@ -128,6 +129,7 @@ export function sweepPendingOffboards(): { autoArchivedCount: number } {
             offboard_reason = COALESCE(offboard_reason, '') || ' [Auto-archived after ' || ? || 'd offline timeout]'
         WHERE id = ?
       `).run(maxDays, dev.id);
+      agentSocketHub.disconnectDevice(dev.id, 4010, 'Auto-archived after offline timeout');
       autoArchivedCount++;
     }
   }
@@ -227,6 +229,7 @@ export function initiateDeviceOffboard(
                 offboard_laps_action_taken = ?
             WHERE id = ?
           `).run(reason, triggerSource, resolvedLapsAction, deviceId);
+          setTimeout(() => agentSocketHub.disconnectDevice(deviceId, 4010, 'Device offboarded'), 1500).unref();
         })
         .catch(() => {})
         .finally(() => {
@@ -283,6 +286,7 @@ export function initiateDeviceOffboard(
             offboard_laps_action_taken = ?
         WHERE id = ?
       `).run(reason, triggerSource, resolvedLapsAction, deviceId);
+      setTimeout(() => agentSocketHub.disconnectDevice(deviceId, 4010, 'Device offboarded'), 1500).unref();
     }
 
     db.prepare(`
@@ -337,6 +341,8 @@ export function initiateDeviceOffboard(
           offboard_laps_action_taken = ?
       WHERE id = ?
     `).run(`${reason} (Force-archived while offline)`, triggerSource, resolvedLapsAction, deviceId);
+
+    agentSocketHub.disconnectDevice(deviceId, 4010, 'Device archived offline');
 
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
@@ -932,6 +938,7 @@ export function handleAgentCheckInOrWake(
           isDeletedClient ? 'deleted' : 'archived',
           deviceId
         );
+        setTimeout(() => agentSocketHub.disconnectDevice(deviceId, 4010, 'Device quietly offboarded'), 1500).unref();
       } catch {}
     };
 

@@ -1188,8 +1188,12 @@ export class BackupService {
   }
 
   private getBackupEncryptionPassphrase(): string {
-    const settings = (db.prepare('SELECT backup_encryption_passphrase FROM settings WHERE id = 1').get() || {}) as any;
-    return decryptVaultSecret(settings.backup_encryption_passphrase) || '';
+    try {
+      const settings = (db.prepare('SELECT backup_encryption_passphrase FROM settings WHERE id = 1').get() || {}) as any;
+      return decryptVaultSecret(settings.backup_encryption_passphrase) || '';
+    } catch {
+      return '';
+    }
   }
 
   public getOrGenerateRecoveryPassphrase(markAcknowledged = true): {
@@ -2180,6 +2184,8 @@ export class BackupService {
     return {
       id: prep.backupId,
       filename: prep.filename,
+      filePath: prep.filePath,
+      file_path: prep.filePath,
       sizeBytes,
       size_bytes: sizeBytes,
       triggerType: prep.triggerType,
@@ -2899,7 +2905,9 @@ export class BackupService {
 
     let movedPrevDb = false;
     try {
-      closeDatabase();
+      try {
+        closeDatabase();
+      } catch {}
       this.cleanupWalSidecars();
       if (fs.existsSync(DB_FILE_PATH)) {
         if (fs.existsSync(preRestoreDbBak)) {
@@ -3142,8 +3150,9 @@ export class BackupService {
         const userStillExists = db.prepare('SELECT id FROM users WHERE id = ?').get(actorSessionRow.user_id);
         if (userStillExists) {
           db.prepare(`
-            INSERT OR IGNORE INTO auth_sessions (token_hash, user_id, expires_at, mfa_verified_until, ip_address, user_agent, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT OR IGNORE INTO auth_sessions (
+              token_hash, user_id, expires_at, mfa_verified_until, ip_address, user_agent, created_at, auth_method, oidc_id_token
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(
             actorSessionRow.token_hash,
             actorSessionRow.user_id,
@@ -3151,7 +3160,9 @@ export class BackupService {
             actorSessionRow.mfa_verified_until,
             actorSessionRow.ip_address,
             actorSessionRow.user_agent,
-            actorSessionRow.created_at
+            actorSessionRow.created_at,
+            actorSessionRow.auth_method || 'password',
+            actorSessionRow.oidc_id_token ?? null
           );
         }
       }
@@ -3259,13 +3270,19 @@ export class BackupService {
   }
 
   private capturePreRestoreMetadata(actorSessionId?: string) {
-    const preservedBackups = db.prepare('SELECT * FROM system_backups').all() as any[];
+    let preservedBackups: any[] = [];
     let actorSessionRow: any = null;
-    if (actorSessionId) {
-      const hashedActor = crypto.createHash('sha256').update(actorSessionId, 'utf8').digest('hex');
-      actorSessionRow = db
-        .prepare('SELECT * FROM auth_sessions WHERE token_hash = ? OR token_hash = ? LIMIT 1')
-        .get(actorSessionId, hashedActor);
+    try {
+      preservedBackups = db.prepare('SELECT * FROM system_backups').all() as any[];
+      if (actorSessionId) {
+        const hashedActor = crypto.createHash('sha256').update(actorSessionId, 'utf8').digest('hex');
+        actorSessionRow = db
+          .prepare('SELECT * FROM auth_sessions WHERE token_hash = ? OR token_hash = ? LIMIT 1')
+          .get(actorSessionId, hashedActor);
+      }
+    } catch {
+      preservedBackups = [];
+      actorSessionRow = null;
     }
     return { preservedBackups, actorSessionRow };
   }
@@ -3690,6 +3707,42 @@ export class BackupService {
       actorUsername,
       actorSessionId,
       restoreMeshConfig: options?.restoreMeshConfig
+    });
+  }
+
+  public async restoreFromBackupFileDirectAsync(
+    filePath: string,
+    expectedSha256?: string | null,
+    passphraseOverride?: string,
+    actorUsername = 'watchdog'
+  ) {
+    if (!filePath || !this.isPathInsideBackupsDir(filePath) || !fs.existsSync(filePath)) {
+      return { success: false, error: 'Backup archive file is missing or outside the managed backups directory.' };
+    }
+    if (fs.lstatSync(filePath).isSymbolicLink()) {
+      return { success: false, error: 'Refusing symlinked backup archive file.' };
+    }
+    if (expectedSha256) {
+      const actualHash = await this.computeFileSha256HexAsync(filePath);
+      if (actualHash !== expectedSha256) {
+        return {
+          success: false,
+          error: 'Backup archive SHA-256 integrity check failed; file on disk does not match expected digest.'
+        };
+      }
+    }
+    const syntheticRow = {
+      id: `direct-${Date.now()}`,
+      filename: path.basename(filePath),
+      file_path: filePath,
+      trigger_type: 'pre-update',
+      sha256_hash: expectedSha256 || null
+    };
+    return await this.executeRestoreFromSourceAsync({ filePath }, syntheticRow, {
+      resolutionMode: 'auto_migrate',
+      passphrase: passphraseOverride,
+      actorUsername,
+      skipPreRestoreSafetyBackup: true
     });
   }
 

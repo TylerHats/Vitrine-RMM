@@ -51,6 +51,8 @@ export interface ActiveMediaSession {
   lastFrameWidth?: number;
   lastFrameHeight?: number;
   idleCloseTimer?: ReturnType<typeof setTimeout>;
+  recordingTransitionChain?: Promise<any>;
+  recordingTransitionDepth?: number;
 }
 
 const ALLOWED_GHOST_LAUNCH_APPS = new Set([
@@ -421,8 +423,8 @@ class MediaRelayHub {
     }
   }
 
-  private async stopFfmpegProcess(sess: ActiveMediaSession): Promise<void> {
-    const proc = sess.ffmpegProc;
+  private async stopFfmpegProcess(sess: ActiveMediaSession, preDetachedProc?: any): Promise<void> {
+    const proc = preDetachedProc !== undefined ? preDetachedProc : sess.ffmpegProc;
     sess.ffmpegProc = null;
     if (proc && proc.exitCode === null && !proc.killed) {
       await new Promise<void>((resolve) => {
@@ -464,43 +466,57 @@ class MediaRelayHub {
     }
   }
 
-  private async finalizeAndSaveRecording(sess: ActiveMediaSession): Promise<{ recordingId?: string; saved: boolean }> {
+  private async finalizeAndSaveRecording(
+    sess: ActiveMediaSession,
+    preDetachedProc?: any
+  ): Promise<{ recordingId?: string; saved: boolean }> {
+    const recIdSnapshot = sess.recordingId;
+    const videoPathSnapshot = sess.videoPath;
+    const recStartSnapshot = sess.recordingStartedAt || sess.startedAt;
+    const actorSnapshot = sess.recordingActor || sess.technician;
+    const recordedFramesSnapshot = sess.recordedFrames;
+    const totalFramesSnapshot = sess.framesReceived;
     sess.recordingEnabled = false;
     sess.recordingPaused = false;
-    await this.stopFfmpegProcess(sess);
+    sess.videoPath = null;
+    sess.recordingStartedAt = null;
+    await this.stopFfmpegProcess(sess, preDetachedProc);
 
-    const recStart = sess.recordingStartedAt || sess.startedAt;
-    const elapsedMs = Date.now() - recStart;
-    if (sess.recordingSaved || (!sess.recordingId && !sess.videoPath) || (sess.recordedFrames === 0 && sess.framesReceived === 0 && elapsedMs < 1000)) {
-      if (sess.videoPath && fs.existsSync(sess.videoPath)) {
+    const elapsedMs = Date.now() - recStartSnapshot;
+    if (
+      sess.recordingSaved ||
+      (!recIdSnapshot && !videoPathSnapshot) ||
+      (recordedFramesSnapshot === 0 && totalFramesSnapshot === 0 && elapsedMs < 1000)
+    ) {
+      if (videoPathSnapshot && fs.existsSync(videoPathSnapshot)) {
         try {
-          const stat = fs.statSync(sess.videoPath);
-          if (stat.size === 0) fs.unlinkSync(sess.videoPath);
+          const stat = fs.statSync(videoPathSnapshot);
+          if (stat.size === 0) fs.unlinkSync(videoPathSnapshot);
         } catch {}
       }
       return { saved: false };
     }
 
     sess.recordingSaved = true;
-    const recId = sess.recordingId || `rec-${crypto.randomUUID().slice(0, 8)}`;
+    const recId = recIdSnapshot || `rec-${crypto.randomUUID().slice(0, 8)}`;
     const durationSec = Math.max(1, Math.round(elapsedMs / 1000));
-    const technicianActor = sess.recordingActor || sess.technician;
+    const technicianActor = actorSnapshot;
     let videoPath: string | null = null;
     let fileSizeBytes = 0;
     let sizeMb = 0;
     let sha256 = '';
     const metaFilePath = path.join(RECORDINGS_DIR_PATH, `${recId}.json`);
 
-    if (sess.videoPath && fs.existsSync(sess.videoPath)) {
+    if (videoPathSnapshot && fs.existsSync(videoPathSnapshot)) {
       try {
-        const stat = fs.statSync(sess.videoPath);
+        const stat = fs.statSync(videoPathSnapshot);
         if (stat.size > 0) {
-          videoPath = sess.videoPath;
+          videoPath = videoPathSnapshot;
           fileSizeBytes = stat.size;
           sizeMb = Number((stat.size / (1024 * 1024)).toFixed(3));
           sha256 = await new Promise<string>((resolve, reject) => {
             const hash = crypto.createHash('sha256');
-            const rs = fs.createReadStream(sess.videoPath!);
+            const rs = fs.createReadStream(videoPathSnapshot);
             rs.on('data', (chunk) => hash.update(chunk));
             rs.on('end', () => resolve(hash.digest('hex')));
             rs.on('error', reject);
@@ -508,15 +524,15 @@ class MediaRelayHub {
         } else {
           // Remove empty 0-byte .webm left behind by failed or frame-starved ffmpeg spawns
           try {
-            fs.unlinkSync(sess.videoPath);
+            fs.unlinkSync(videoPathSnapshot);
           } catch {}
           videoPath = null;
         }
       } catch {
         try {
-          if (sess.videoPath && fs.existsSync(sess.videoPath)) {
-            const st = fs.statSync(sess.videoPath);
-            if (st.size === 0) fs.unlinkSync(sess.videoPath);
+          if (videoPathSnapshot && fs.existsSync(videoPathSnapshot)) {
+            const st = fs.statSync(videoPathSnapshot);
+            if (st.size === 0) fs.unlinkSync(videoPathSnapshot);
           }
         } catch {}
         videoPath = null;
@@ -529,7 +545,7 @@ class MediaRelayHub {
         deviceId: sess.deviceId,
         technician: technicianActor,
         durationSec,
-        framesReceived: sess.recordedFrames || sess.framesReceived,
+        framesReceived: recordedFramesSnapshot || totalFramesSnapshot,
         mode: sess.mode,
         recordedAt: new Date().toISOString()
       });
@@ -569,6 +585,20 @@ class MediaRelayHub {
     }
   }
 
+  private enqueueRecordingTransition<T>(sess: ActiveMediaSession, op: () => Promise<T>): Promise<T> {
+    sess.recordingTransitionDepth = (sess.recordingTransitionDepth || 0) + 1;
+    const prev = sess.recordingTransitionChain || Promise.resolve();
+    const next = prev.catch(() => {}).then(async () => {
+      try {
+        return await op();
+      } finally {
+        sess.recordingTransitionDepth = Math.max(0, (sess.recordingTransitionDepth || 1) - 1);
+      }
+    });
+    sess.recordingTransitionChain = next.catch(() => {});
+    return next;
+  }
+
   public async startRecording(
     sessionId: string,
     actor?: string
@@ -577,9 +607,45 @@ class MediaRelayHub {
     if (!sess || sess.closing) {
       return { success: false, recordingEnabled: false, recordingPaused: false, recordingId: null, error: 'Active media session not found' };
     }
+    return this.enqueueRecordingTransition(sess, async () => {
+      if (sess.closing) {
+        return { success: false, recordingEnabled: false, recordingPaused: false, recordingId: null, error: 'Active media session not found' };
+      }
+      if (sess.recordingEnabled && sess.recordingPaused) {
+        sess.recordingPaused = false;
+        this.broadcastRecordingStatus(sess);
+        return {
+          success: true,
+          recordingEnabled: true,
+          recordingPaused: false,
+          recordingId: sess.recordingId
+        };
+      }
 
-    if (sess.recordingEnabled && sess.recordingPaused) {
+      if (sess.recordingEnabled && !sess.recordingPaused && sess.recordingId) {
+        return {
+          success: true,
+          recordingEnabled: true,
+          recordingPaused: false,
+          recordingId: sess.recordingId
+        };
+      }
+
+      const preset = resolveRecordingQualityPreset();
+      sess.recordingPresetWidth = preset.recWidth;
+      sess.recordingPresetHeight = preset.recHeight;
+      sess.recordingPresetBitrate = preset.bitrate;
+      sess.recordingId = `rec-${crypto.randomUUID().slice(0, 8)}`;
+      sess.videoPath = null;
+      sess.ffmpegFailed = false;
+      sess.ffmpegBackpressured = false;
+      sess.recordingSaved = false;
+      sess.recordedFrames = 0;
+      sess.recordingEnabled = true;
       sess.recordingPaused = false;
+      sess.recordingStartedAt = Date.now();
+      sess.recordingActor = actor || sess.technician;
+
       this.broadcastRecordingStatus(sess);
       return {
         success: true,
@@ -587,39 +653,7 @@ class MediaRelayHub {
         recordingPaused: false,
         recordingId: sess.recordingId
       };
-    }
-
-    if (sess.recordingEnabled && !sess.recordingPaused && sess.recordingId) {
-      return {
-        success: true,
-        recordingEnabled: true,
-        recordingPaused: false,
-        recordingId: sess.recordingId
-      };
-    }
-
-    const preset = resolveRecordingQualityPreset();
-    sess.recordingPresetWidth = preset.recWidth;
-    sess.recordingPresetHeight = preset.recHeight;
-    sess.recordingPresetBitrate = preset.bitrate;
-    sess.recordingId = `rec-${crypto.randomUUID().slice(0, 8)}`;
-    sess.videoPath = null;
-    sess.ffmpegFailed = false;
-    sess.ffmpegBackpressured = false;
-    sess.recordingSaved = false;
-    sess.recordedFrames = 0;
-    sess.recordingEnabled = true;
-    sess.recordingPaused = false;
-    sess.recordingStartedAt = Date.now();
-    sess.recordingActor = actor || sess.technician;
-
-    this.broadcastRecordingStatus(sess);
-    return {
-      success: true,
-      recordingEnabled: true,
-      recordingPaused: false,
-      recordingId: sess.recordingId
-    };
+    });
   }
 
   public async pauseRecording(
@@ -636,14 +670,25 @@ class MediaRelayHub {
         error: 'Recording is not active on this session'
       };
     }
-    sess.recordingPaused = Boolean(paused);
-    this.broadcastRecordingStatus(sess);
-    return {
-      success: true,
-      recordingEnabled: sess.recordingEnabled,
-      recordingPaused: sess.recordingPaused,
-      recordingId: sess.recordingId
-    };
+    return this.enqueueRecordingTransition(sess, async () => {
+      if (sess.closing || !sess.recordingEnabled) {
+        return {
+          success: false,
+          recordingEnabled: Boolean(sess.recordingEnabled),
+          recordingPaused: Boolean(sess.recordingPaused),
+          recordingId: sess.recordingId || null,
+          error: 'Recording is not active on this session'
+        };
+      }
+      sess.recordingPaused = Boolean(paused);
+      this.broadcastRecordingStatus(sess);
+      return {
+        success: true,
+        recordingEnabled: sess.recordingEnabled,
+        recordingPaused: sess.recordingPaused,
+        recordingId: sess.recordingId
+      };
+    });
   }
 
   public async stopRecording(
@@ -653,21 +698,40 @@ class MediaRelayHub {
     if (!sess || sess.closing) {
       return { success: false, recordingEnabled: false, recordingPaused: false, recordingId: null, saved: false, error: 'Active media session not found' };
     }
-    const prevRecId = sess.recordingId;
-    const shouldFinalize = Boolean(sess.recordingEnabled || sess.ffmpegProc);
-    sess.recordingEnabled = false;
-    sess.recordingPaused = false;
-    const savedRes = shouldFinalize ? await this.finalizeAndSaveRecording(sess) : { saved: false };
-    sess.videoPath = null;
-    sess.recordingStartedAt = null;
-    this.broadcastRecordingStatus(sess);
-    return {
-      success: true,
-      recordingEnabled: false,
-      recordingPaused: false,
-      recordingId: savedRes.recordingId || prevRecId,
-      saved: savedRes.saved
-    };
+    const idle = (sess.recordingTransitionDepth || 0) === 0;
+    let syncPrevRecId: string | null = null;
+    let syncShouldFinalize = false;
+    let syncDetachedProc: ChildProcessByStdio<Writable, null, Readable> | null = null;
+    if (idle) {
+      // Detach synchronously when idle so in-flight video frames cannot respawn FFmpeg mid-stop
+      syncPrevRecId = sess.recordingId;
+      syncShouldFinalize = Boolean(sess.recordingEnabled || sess.ffmpegProc);
+      syncDetachedProc = sess.ffmpegProc;
+      sess.recordingEnabled = false;
+      sess.recordingPaused = false;
+      sess.ffmpegProc = null;
+    }
+    return this.enqueueRecordingTransition(sess, async () => {
+      const prevRecId = idle ? syncPrevRecId : sess.recordingId;
+      const detachedProc = idle ? syncDetachedProc : sess.ffmpegProc;
+      const shouldFinalize = idle ? syncShouldFinalize : Boolean(sess.recordingEnabled || sess.ffmpegProc);
+      if (!idle) {
+        sess.recordingEnabled = false;
+        sess.recordingPaused = false;
+        sess.ffmpegProc = null;
+      }
+      const savedRes = shouldFinalize ? await this.finalizeAndSaveRecording(sess, detachedProc) : { saved: false };
+      sess.videoPath = null;
+      sess.recordingStartedAt = null;
+      this.broadcastRecordingStatus(sess);
+      return {
+        success: true,
+        recordingEnabled: false,
+        recordingPaused: false,
+        recordingId: savedRes.recordingId || prevRecId,
+        saved: savedRes.saved
+      };
+    });
   }
 
   public async controlSessionRecording(
@@ -881,7 +945,7 @@ class MediaRelayHub {
 
     const msgType = String(msg.type || '');
     if (msgType === 'media_stop') {
-      if (isGuest) return false;
+      if (isGuest || isViewOnly) return false;
       void this.closeMediaSession(sessionId, 'Closed by technician');
       return true;
     }
@@ -892,11 +956,20 @@ class MediaRelayHub {
         msgType === 'media_clipboard' ||
         msgType === 'send_sas' ||
         msgType === 'send_combo' ||
-        msgType === 'ghost_launch')
+        msgType === 'ghost_launch' ||
+        msgType === 'set_quality' ||
+        msgType === 'select_monitor')
     ) {
       return false;
     }
-    if (isGuest && (msgType === 'send_sas' || msgType === 'send_combo' || msgType === 'ghost_launch')) {
+    if (
+      isGuest &&
+      (msgType === 'send_sas' ||
+        msgType === 'send_combo' ||
+        msgType === 'ghost_launch' ||
+        msgType === 'set_quality' ||
+        msgType === 'select_monitor')
+    ) {
       return false;
     }
 
@@ -1017,12 +1090,18 @@ class MediaRelayHub {
     }
     sess.viewers.clear();
 
-    if (sess.recordingEnabled && !sess.recordingSaved) {
-      return this.finalizeAndSaveRecording(sess);
-    }
+    return this.enqueueRecordingTransition(sess, async () => {
+      if (sess.recordingEnabled && !sess.recordingSaved) {
+        sess.recordingEnabled = false;
+        sess.recordingPaused = false;
+        const detached = sess.ffmpegProc;
+        sess.ffmpegProc = null;
+        return this.finalizeAndSaveRecording(sess, detached);
+      }
 
-    await this.stopFfmpegProcess(sess);
-    return { saved: false };
+      await this.stopFfmpegProcess(sess);
+      return { saved: false };
+    });
   }
 
   public async shutdown(): Promise<void> {

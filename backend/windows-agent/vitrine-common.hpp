@@ -1224,6 +1224,9 @@ class WinHttpWsClient {
       return false;
     }
 
+    // Bound the HTTP 101 upgrade handshake cleanly; hWs inherits the infinite receive timeout from hSession.
+    WinHttpSetTimeouts(hReq, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+
     std::wstring hdrBlock;
     for (const auto& kv : headers) {
       hdrBlock += utf8ToWide(kv.first) + L": " + utf8ToWide(kv.second) + L"\r\n";

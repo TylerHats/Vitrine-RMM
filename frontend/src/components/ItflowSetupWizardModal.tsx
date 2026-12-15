@@ -26,6 +26,7 @@ import {
   saveItflowConfig,
   applyItflowMappings
 } from '../services/api.js';
+import { MfaChallengeModal } from './MfaChallengeModal.js';
 
 interface ItflowSetupWizardModalProps {
   isOpen: boolean;
@@ -120,6 +121,7 @@ const ItflowSetupWizardDialog: React.FC<Omit<ItflowSetupWizardModalProps, 'isOpe
   const [syncIntervalMin, setSyncIntervalMin] = useState(60);
   const [applying, setApplying] = useState(false);
   const [applyError, setApplyError] = useState<string | null>(null);
+  const [showMfaChallenge, setShowMfaChallenge] = useState(false);
   const [finalSummary, setFinalSummary] = useState<ItflowApplySummary | null>(null);
 
   useEffect(() => {
@@ -269,7 +271,7 @@ const ItflowSetupWizardDialog: React.FC<Omit<ItflowSetupWizardModalProps, 'isOpe
     setApplyError(null);
     const cleanedApiKey = normalizeApiKeyInput(apiKey);
     try {
-      await saveItflowConfig({
+      const saveRes = await saveItflowConfig({
         url: url.trim(),
         ...(cleanedApiKey ? { apiKey: cleanedApiKey } : {}),
         allowSelfSigned,
@@ -278,6 +280,14 @@ const ItflowSetupWizardDialog: React.FC<Omit<ItflowSetupWizardModalProps, 'isOpe
         syncIntervalMin,
         options
       });
+      if (saveRes.mfaRequired) {
+        setShowMfaChallenge(true);
+        return;
+      }
+      if (!saveRes.success) {
+        setApplyError(saveRes.error || 'Failed to save ITFlow configuration.');
+        return;
+      }
 
       const assignments = suggestions.map((s) => {
         const d = drafts[s.tenant_id];
@@ -309,6 +319,10 @@ const ItflowSetupWizardDialog: React.FC<Omit<ItflowSetupWizardModalProps, 'isOpe
         markSetupCompleted: true,
         triggerInitialSync: true
       });
+      if (res.mfaRequired) {
+        setShowMfaChallenge(true);
+        return;
+      }
       if (!res.success) {
         setApplyError(res.error || 'Failed applying ITFlow setup.');
         return;
@@ -1050,6 +1064,17 @@ const ItflowSetupWizardDialog: React.FC<Omit<ItflowSetupWizardModalProps, 'isOpe
           </>
         )}
       </div>
+      <MfaChallengeModal
+        isOpen={showMfaChallenge}
+        onClose={() => setShowMfaChallenge(false)}
+        onSuccess={() => {
+          setShowMfaChallenge(false);
+          void handleSaveAndSync();
+        }}
+        title="Verify Identity: Save ITFlow Integration"
+        description="Complete step-up authentication to save ITFlow settings and apply client mappings."
+        secretType="itflow_config"
+      />
     </div>
   );
 };

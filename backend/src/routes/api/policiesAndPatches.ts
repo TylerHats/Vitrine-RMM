@@ -521,12 +521,31 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
     if (body.defender_policy !== undefined && body.defender_policy_json === undefined) {
       body.defender_policy_json = JSON.stringify(body.defender_policy);
     }
+    const newlyChanged = new Set<string>();
     for (const col of OVERRIDABLE_POLICY_COLUMNS) {
+      if (col === 'laps_static_password') {
+        const raw = body[col] !== undefined ? String(body[col]) : '';
+        if (body[col] !== undefined && !isMaskedSecret(raw) && body[col] !== existing[col]) {
+          prevOverrides.add(col);
+          newlyChanged.add(col);
+        }
+        continue;
+      }
       if (body[col] !== undefined && body[col] !== existing[col]) {
         prevOverrides.add(col);
+        newlyChanged.add(col);
       }
     }
-    const mergedOverrides = Array.isArray(body.overrides) ? body.overrides : Array.from(prevOverrides);
+    const mergedOverrides = Array.isArray(body.overrides)
+      ? Array.from(
+          new Set([
+            ...body.overrides,
+            ...(['tray_menu_items_json', 'banner_config_json', 'laps_static_password'].filter((k) =>
+              newlyChanged.has(k)
+            ))
+          ])
+        )
+      : Array.from(prevOverrides);
 
     let staticPass = existing.laps_static_password ?? '';
     if (body.laps_static_password !== undefined) {

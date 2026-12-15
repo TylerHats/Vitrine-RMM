@@ -60,7 +60,29 @@ async function requestHypervisorViaRelay(
   };
 
   const posixSh = `python3 - <<'PY'
-import base64, hashlib, http.client, json, os, re, ssl, urllib.parse
+import base64, hashlib, http.client, ipaddress as _ipaddr, json, os, re, socket as _sock, ssl, urllib.parse
+def _vitrine_is_blocked_ip(raw_ip):
+  ip_clean = str(raw_ip or "").split("%")[0].strip("[]")
+  addr = _ipaddr.ip_address(ip_clean)
+  if isinstance(addr, _ipaddr.IPv6Address) and addr.ipv4_mapped:
+    addr = addr.ipv4_mapped
+  if addr.is_loopback or addr.is_unspecified or addr.is_link_local:
+    return True
+  if isinstance(addr, _ipaddr.IPv4Address) and (addr in _ipaddr.ip_network("0.0.0.0/8") or addr == _ipaddr.ip_address("100.100.100.200")):
+    return True
+  return False
+def _vitrine_verify_relay_host(host, port):
+  h = str(host or "").strip("[]").rstrip(".")
+  hl = h.lower()
+  if not h or hl in ("localhost", "metadata.google.internal", "metadata") or hl.endswith(".localhost"):
+    raise ValueError(f"Relay SSRF guard blocked hostname '{h}'")
+  infos = _sock.getaddrinfo(h, port, type=_sock.SOCK_STREAM)
+  if not infos:
+    raise ValueError(f"Relay DNS resolution returned no addresses for '{h}'")
+  for item in infos:
+    if _vitrine_is_blocked_ip(item[4][0]):
+      raise ValueError(f"Relay SSRF guard blocked resolved IP '{item[4][0]}' for '{h}'")
+  return h
 spec = json.loads(base64.b64decode("${specB64}").decode())
 parsed = urllib.parse.urlparse(spec["url"])
 allow_self = bool(spec.get("allowSelfSigned"))
@@ -74,11 +96,21 @@ raw_body = os.environ.get("VITRINE_PARAM_HV_BODY") or ""
 body_bytes = raw_body.encode("utf-8") if raw_body else None
 conn = None
 try:
+  _vitrine_verify_relay_host(host, port)
   if parsed.scheme == "https":
     conn = http.client.HTTPSConnection(host, port, context=ctx, timeout=9)
   else:
     conn = http.client.HTTPConnection(host, port, timeout=9)
   conn.connect()
+  if conn.sock:
+    try:
+      peer_ip = conn.sock.getpeername()[0]
+      if _vitrine_is_blocked_ip(peer_ip):
+        raise ValueError(f"Relay SSRF guard blocked connected peer IP '{peer_ip}'")
+    except ValueError:
+      raise
+    except Exception:
+      pass
   if parsed.scheme == "https" and pinned:
     der = conn.sock.getpeercert(binary_form=True)
     actual = hashlib.sha256(der).hexdigest().lower() if der else ""
@@ -100,7 +132,44 @@ finally:
     except Exception: pass
 PY`;
   const windowsPs = `
+function Test-BlockedRelayIp([System.Net.IPAddress]$ip) {
+  if ($null -eq $ip) { return $true }
+  if ($ip.IsIPv4MappedToIPv6) { $ip = $ip.MapToIPv4() }
+  if ($ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+    $b = $ip.GetAddressBytes()
+    if ($b[0] -eq 127 -or $b[0] -eq 0) { return $true }
+    if ($b[0] -eq 169 -and $b[1] -eq 254) { return $true }
+    if ($b[0] -eq 100 -and $b[1] -eq 100 -and $b[2] -eq 100 -and $b[3] -eq 200) { return $true }
+    return $false
+  }
+  if ($ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+    $b = $ip.GetAddressBytes()
+    $allZero = ($b | Where-Object { $_ -ne 0 }).Count -eq 0
+    if ([System.Net.IPAddress]::IsLoopback($ip) -or $ip.Equals([System.Net.IPAddress]::IPv6Any) -or $allZero) { return $true }
+    if ($ip.IsIPv6LinkLocal -or ($b[0] -eq 0xfe -and ($b[1] -band 0xc0) -eq 0x80)) { return $true }
+    return $false
+  }
+  return $true
+}
+function Assert-SafeRelayTargetHost([string]$targetHost) {
+  $h = ([string]$targetHost).Trim('[', ']').TrimEnd('.')
+  if (-not $h -or $h -ieq 'localhost' -or $h -like '*.localhost' -or $h -ieq 'metadata.google.internal' -or $h -ieq 'metadata') {
+    throw "Relay SSRF guard blocked hostname '$h'"
+  }
+  $parsedIp = $null
+  $resolvedIps = if ([System.Net.IPAddress]::TryParse($h, [ref]$parsedIp)) { @($parsedIp) } else { [System.Net.Dns]::GetHostAddresses($h) }
+  if (-not $resolvedIps -or $resolvedIps.Count -eq 0) {
+    throw "Relay DNS resolution returned no addresses for '$h'"
+  }
+  foreach ($rip in $resolvedIps) {
+    if (Test-BlockedRelayIp $rip) {
+      throw "Relay SSRF guard blocked resolved IP '$($rip.IPAddressToString)' for '$h'"
+    }
+  }
+}
 $spec = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${specB64}')) | ConvertFrom-Json
+$parsedUri = [System.Uri]$spec.url
+Assert-SafeRelayTargetHost $parsedUri.DnsSafeHost
 $allowSelf = [bool]$spec.allowSelfSigned
 $pinned = ([string]($spec.pinnedSha256) -replace '[^0-9a-fA-F]', '').ToLowerInvariant()
 if ($pinned -or $allowSelf) {

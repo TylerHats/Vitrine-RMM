@@ -501,6 +501,7 @@ static const size_t kMaxReportedPackages = 1500;
 inline std::vector<InstalledPackage> collectInstalledSoftwareList(const std::string& family) {
   std::vector<InstalledPackage> items;
 #ifdef __APPLE__
+  (void)family;
   const char* appDirs[] = {"/Applications", "/System/Applications", nullptr};
   for (int i = 0; appDirs[i]; i++) {
     DIR* d = ::opendir(appDirs[i]);
@@ -655,6 +656,7 @@ inline std::string collectTelemetryPayload(
   bool rebootReq = false;
 
 #ifdef __APPLE__
+  (void)sampler;
   double loads[1] = {0.0};
   if (::getloadavg(loads, 1) == 1) {
     cpuUsage = std::max(1, std::min(100, static_cast<int>((loads[0] / static_cast<double>(cpuCores)) * 100.0 + 0.5)));

@@ -366,12 +366,85 @@ static bool isWinTrayRunningInSession(DWORD sessId) {
   return found;
 }
 
+static uint64_t nextTraySeq(volatile LONG64 &seq) {
+  return static_cast<uint64_t>(InterlockedIncrement64(&seq));
+}
+
+static bool applySddlDaclToPathWin(const std::wstring &path, const wchar_t *sddl) {
+  if (path.empty() || !sddl) return false;
+  PSECURITY_DESCRIPTOR psd = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &psd, nullptr) || !psd) {
+    return false;
+  }
+  BOOL present = FALSE;
+  BOOL defaulted = FALSE;
+  PACL pDacl = nullptr;
+  bool ok = false;
+  if (GetSecurityDescriptorDacl(psd, &present, &pDacl, &defaulted) && present) {
+    std::wstring mut(path);
+    DWORD res = SetNamedSecurityInfoW(
+        &mut[0], SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, pDacl, nullptr);
+    ok = (res == ERROR_SUCCESS);
+  }
+  LocalFree(psd);
+  return ok;
+}
+
+static void cleanupElevatedStagingDirWin(const std::wstring &stageDir) {
+  if (stageDir.empty()) return;
+  const wchar_t *ownerCleanupSddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)";
+  std::wstring stagedExe = joinPath(stageDir, L"VitrineAgent-QuickSupport.exe");
+  applySddlDaclToPathWin(stageDir, ownerCleanupSddl);
+  applySddlDaclToPathWin(stagedExe, ownerCleanupSddl);
+  for (int i = 0; i < 10 && !DeleteFileW(stagedExe.c_str()); i++) {
+    DWORD delErr = GetLastError();
+    if (delErr == ERROR_FILE_NOT_FOUND || delErr == ERROR_ACCESS_DENIED) break;
+    Sleep(500);
+  }
+  RemoveDirectoryW(stageDir.c_str());
+}
+
+static void sweepStaleElevateStagingDirsWin() {
+  if (!isWinProcessElevated()) return;
+  std::wstring progData = getEnvVar(L"ProgramData");
+  if (progData.empty()) progData = L"C:\\ProgramData";
+  if (!isSafeDirectoryNoReparse(progData)) return;
+  FILETIME nowFt{};
+  GetSystemTimeAsFileTime(&nowFt);
+  ULARGE_INTEGER nowUl{};
+  nowUl.LowPart = nowFt.dwLowDateTime;
+  nowUl.HighPart = nowFt.dwHighDateTime;
+  const uint64_t kFiveMin100Ns = 5ULL * 60ULL * 10000000ULL;
+
+  std::wstring pat = joinPath(progData, L"VitrineQsElevate-*");
+  WIN32_FIND_DATAW fd{};
+  HANDLE hFind = FindFirstFileW(pat.c_str(), &fd);
+  if (hFind == INVALID_HANDLE_VALUE) return;
+  do {
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+        (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+      ULARGE_INTEGER cUl{};
+      cUl.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+      cUl.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+      if (nowUl.QuadPart > cUl.QuadPart + kFiveMin100Ns) {
+        std::wstring d = joinPath(progData, fd.cFileName);
+        std::wstring exe = joinPath(d, L"VitrineAgent-QuickSupport.exe");
+        DeleteFileW(exe.c_str());
+        RemoveDirectoryW(d.c_str());
+      }
+    }
+  } while (FindNextFileW(hFind, &fd));
+  FindClose(hFind);
+}
+
 static void handleRemoteConsentPrompt(const HardenedTrayPaths &trayPaths,
                                       const std::string &serverUrl,
                                       const std::string &token,
                                       const std::string &deviceId,
                                       bool allowSelfSigned, const JsonVal &pObj,
-                                      uint64_t &traySeq, WinHttpWsClient *ws) {
+                                      volatile LONG64 &traySeq, WinHttpWsClient *ws) {
   std::string reqId = pObj.getStr("requestId");
   if (reqId.empty())
     return;
@@ -409,7 +482,7 @@ static void handleRemoteConsentPrompt(const HardenedTrayPaths &trayPaths,
   std::string wrap =
       "{\"type\":\"remote_consent_prompt\",\"payload\":" + serializeJson(pObj) +
       "}";
-  enqueueTrayInboxItem(trayPaths.inboxDir, ++traySeq, wrap);
+  enqueueTrayInboxItem(trayPaths.inboxDir, nextTraySeq(traySeq), wrap);
 }
 
 static bool isSafeInboxFilename(const std::string &name) {
@@ -1403,7 +1476,7 @@ static bool executeSingleAgentTask(
     const std::wstring &selfDir, const std::wstring &sessionDir,
     const std::string &svcName, const HardenedTrayPaths &trayPaths,
     const std::string &srv, const std::string &tok, const std::string &devId,
-    bool allowSelfSigned, const JsonVal &t, uint64_t &traySeq,
+    bool allowSelfSigned, const JsonVal &t, volatile LONG64 &traySeq,
     WinHttpWsClient *ws) {
   std::string taskId = t.getStr("id");
   std::string safeTaskId = sanitizeIdentifier(taskId, "task", 64);
@@ -1424,7 +1497,7 @@ static bool executeSingleAgentTask(
 
   if (ttype == "tray_notify" || ttype == "show_notice" ||
       ttype == "reboot_prompt") {
-    enqueueTrayInboxItem(trayPaths.inboxDir, ++traySeq, serializeJson(t));
+    enqueueTrayInboxItem(trayPaths.inboxDir, nextTraySeq(traySeq), serializeJson(t));
     sendTaskResultDual(srv, tok, devId, taskId, 0, "Delivered to user tray", "",
                        "", allowSelfSigned, ws);
     return true;
@@ -1653,36 +1726,40 @@ static bool executeSingleAgentTask(
         PSECURITY_DESCRIPTOR psd = nullptr;
         SECURITY_ATTRIBUTES sa{};
         sa.nLength = sizeof(sa);
+        // Step 1: allow only SYSTEM, Administrators, and Creator/Owner so a standard user can stage
+        // the binary and verify its SHA-256 without granting Authenticated Users write permissions.
         BOOL haveSd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;AU)",
+            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
             SDDL_REVISION_1, &psd, nullptr);
         sa.lpSecurityDescriptor = haveSd ? psd : nullptr;
         if (haveSd && isSafeDirectoryNoReparse(progData) &&
             CreateDirectoryW(stageDir.c_str(), &sa)) {
           std::wstring stagedExe =
               joinPath(stageDir, L"VitrineAgent-QuickSupport.exe");
+          const wchar_t *execOnlySddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;AU)";
           if (isSafeDirectoryNoReparse(stageDir) &&
               CopyFileW(exePath, stagedExe.c_str(), TRUE)) {
             std::string stagedSha256;
             if (computeFileSha256HexNoReparseWin(stagedExe, stagedSha256) &&
-                stagedSha256 == origSha256) {
+                stagedSha256 == origSha256 &&
+                applySddlDaclToPathWin(stagedExe, execOnlySddl) &&
+                applySddlDaclToPathWin(stageDir, execOnlySddl)) {
               wcsncpy(exePath, stagedExe.c_str(), MAX_PATH - 1);
               exePath[MAX_PATH - 1] = 0;
               stageDirUsed = stageDir;
             } else {
-              DeleteFileW(stagedExe.c_str());
-              RemoveDirectoryW(stageDir.c_str());
+              cleanupElevatedStagingDirWin(stageDir);
               if (psd)
                 LocalFree(psd);
               secureZeroString(admPass);
               sendTaskResultDual(
                   srv, tok, devId, taskId, 1, "",
-                  "Staged QuickSupport binary failed integrity verification",
+                  "Staged QuickSupport binary failed integrity or ACL hardening",
                   "", allowSelfSigned, ws);
               return true;
             }
           } else {
-            RemoveDirectoryW(stageDir.c_str());
+            cleanupElevatedStagingDirWin(stageDir);
           }
         }
         if (psd)
@@ -1727,11 +1804,7 @@ static bool executeSingleAgentTask(
       DWORD winErr = ok ? 0 : GetLastError();
       secureZeroWString(wPass);
       if (!ok) {
-        if (!stageDirUsed.empty()) {
-          DeleteFileW(
-              joinPath(stageDirUsed, L"VitrineAgent-QuickSupport.exe").c_str());
-          RemoveDirectoryW(stageDirUsed.c_str());
-        }
+        cleanupElevatedStagingDirWin(stageDirUsed);
         sendTaskResultDual(
             srv, tok, devId, taskId, 1, "",
             "Could not start as the typed admin (CreateProcessWithLogonW "
@@ -1751,15 +1824,7 @@ static bool executeSingleAgentTask(
       GetExitCodeProcess(pi.hProcess, &childCode);
       CloseHandle(pi.hProcess);
       if (!stageDirUsed.empty() && (isPromote || childCode != 0)) {
-        std::wstring stagedExe =
-            joinPath(stageDirUsed, L"VitrineAgent-QuickSupport.exe");
-        for (int i = 0; i < 10 && !DeleteFileW(stagedExe.c_str()); i++) {
-          DWORD delErr = GetLastError();
-          if (delErr == ERROR_FILE_NOT_FOUND || delErr == ERROR_ACCESS_DENIED)
-            break;
-          Sleep(1000);
-        }
-        RemoveDirectoryW(stageDirUsed.c_str());
+        cleanupElevatedStagingDirWin(stageDirUsed);
       }
       if (childCode == 0) {
         sendTaskResultDual(srv, tok, devId, taskId, 0,
@@ -1834,13 +1899,163 @@ static bool executeSingleAgentTask(
   return true;
 }
 
+class WinAsyncTaskRunner {
+public:
+  static constexpr size_t kNumWorkers = 2;
+  static constexpr size_t kMaxQueueSize = 32;
+
+  struct WorkItem {
+    std::wstring selfDir;
+    std::wstring sessionDir;
+    std::string svcName;
+    HardenedTrayPaths trayPaths;
+    std::string srv;
+    std::string tok;
+    std::string devId;
+    bool allowSelfSigned = false;
+    JsonVal taskObj;
+  };
+
+  // Heap-allocated intrusive-refcounted state (zero libstdc++ shared_ptr deps
+  // for Clang+LLD+UCRT) ensures worker threads that outlive the 5s stop() wait
+  // during service exit never touch destroyed stack memory.
+  struct SharedState {
+    volatile LONG refCount = 1;
+    CRITICAL_SECTION qCs{};
+    HANDLE workSem = nullptr;
+    HANDLE stopEvent = nullptr;
+    volatile LONG stopFlag = 0;
+    volatile LONG64 traySeq = 0;
+    std::deque<WorkItem> queue;
+    bool initOk = false;
+
+    SharedState() {
+      InitializeCriticalSection(&qCs);
+      workSem = CreateSemaphoreW(nullptr, 0, static_cast<LONG>(kMaxQueueSize + 8), nullptr);
+      stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      initOk = true;
+    }
+
+    void addRef() { InterlockedIncrement(&refCount); }
+    void release() {
+      if (InterlockedDecrement(&refCount) == 0) delete this;
+    }
+
+  private:
+    ~SharedState() {
+      if (workSem) CloseHandle(workSem);
+      if (stopEvent) CloseHandle(stopEvent);
+      if (initOk) DeleteCriticalSection(&qCs);
+    }
+  };
+
+  struct WorkerThreadArg {
+    SharedState *state = nullptr;
+  };
+
+  SharedState *state = nullptr;
+  std::vector<HANDLE> threads;
+
+  WinAsyncTaskRunner() : state(new SharedState()) {
+    for (size_t i = 0; i < kNumWorkers; ++i) {
+      state->addRef();
+      auto *arg = new WorkerThreadArg{state};
+      HANDLE h = CreateThread(nullptr, 0, workerProc, arg, 0, nullptr);
+      if (h) {
+        threads.push_back(h);
+      } else {
+        state->release();
+        delete arg;
+      }
+    }
+  }
+
+  ~WinAsyncTaskRunner() {
+    stop();
+    if (state) {
+      state->release();
+      state = nullptr;
+    }
+  }
+
+  volatile LONG64 &traySeq() {
+    return state->traySeq;
+  }
+
+  bool enqueue(WorkItem item) {
+    if (!state || InterlockedCompareExchange(&state->stopFlag, 0, 0) != 0) return false;
+    EnterCriticalSection(&state->qCs);
+    if (state->queue.size() >= kMaxQueueSize) {
+      LeaveCriticalSection(&state->qCs);
+      return false;
+    }
+    state->queue.push_back(std::move(item));
+    LeaveCriticalSection(&state->qCs);
+    ReleaseSemaphore(state->workSem, 1, nullptr);
+    return true;
+  }
+
+  void stop() {
+    if (!state) return;
+    if (InterlockedExchange(&state->stopFlag, 1) == 1) return;
+    if (state->stopEvent) SetEvent(state->stopEvent);
+    if (state->workSem && !threads.empty()) {
+      ReleaseSemaphore(state->workSem, static_cast<LONG>(threads.size()), nullptr);
+    }
+    if (!threads.empty()) {
+      WaitForMultipleObjects(static_cast<DWORD>(threads.size()), threads.data(), TRUE, 5000);
+      for (HANDLE h : threads) CloseHandle(h);
+      threads.clear();
+    }
+  }
+
+private:
+  static DWORD WINAPI workerProc(LPVOID param) {
+    auto *arg = static_cast<WorkerThreadArg *>(param);
+    SharedState *self = arg ? arg->state : nullptr;
+    delete arg;
+    if (!self) return 0;
+    HANDLE waits[2] = {self->stopEvent, self->workSem};
+    for (;;) {
+      DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+      if (wr == WAIT_OBJECT_0 || InterlockedCompareExchange(&self->stopFlag, 0, 0) != 0) break;
+      WorkItem item;
+      bool has = false;
+      EnterCriticalSection(&self->qCs);
+      if (!self->queue.empty()) {
+        item = std::move(self->queue.front());
+        self->queue.pop_front();
+        has = true;
+      }
+      LeaveCriticalSection(&self->qCs);
+      if (!has) continue;
+      // Report async task results over HTTP POST so long-running scripts/elevation cannot race
+      // with WS reconnects or stack-allocated WinHttpWsClient lifetime.
+      executeSingleAgentTask(item.selfDir, item.sessionDir, item.svcName, item.trayPaths,
+                             item.srv, item.tok, item.devId, item.allowSelfSigned,
+                             item.taskObj, self->traySeq, nullptr);
+    }
+    self->release();
+    return 0;
+  }
+};
+
+static bool isImmediateOrExitTaskTypeWin(const JsonVal &t) {
+  std::string tt = t.getStr("type");
+  if (tt.empty()) tt = t.getStr("task_type");
+  return tt == "self_update" || tt == "self_uninstall" || tt == "tray_notify" ||
+         tt == "show_notice" || tt == "reboot_prompt" || tt == "qs_bar_dock" ||
+         tt == "remote_consent_prompt" || tt == "wol_relay";
+}
+
 static bool applyCheckinResponsePayload(
     const JsonVal &rJson, JsonVal &cfg, const std::wstring &cfgPath,
     const std::wstring &selfDir, const std::wstring &sessionDir,
     const std::string &svcName, const HardenedTrayPaths &trayPaths,
     const std::string &srv, const std::string &tok, const std::string &devId,
-    bool allowSelfSigned, uint64_t &traySeq,
-    std::vector<std::string> &seenTaskIds, WinHttpWsClient *ws) {
+    bool allowSelfSigned, volatile LONG64 &traySeq,
+    std::vector<std::string> &seenTaskIds, WinHttpWsClient *ws,
+    WinAsyncTaskRunner *taskRunner = nullptr) {
   pinUpdateSigningKeyIfUnsetWin(selfDir, rJson.getStr("updateSigningKey"));
   const JsonVal *tc = rJson.get("trayConfig");
   if (tc && tc->type == JsonVal::J_OBJ) {
@@ -1901,7 +2116,7 @@ static bool applyCheckinResponsePayload(
       std::string noteJson = "{\"title\":\"" +
                              jsonEscape("Message from " + sender) +
                              "\",\"message\":\"" + jsonEscape(msg) + "\"}";
-      enqueueTrayInboxItem(trayPaths.inboxDir, ++traySeq, noteJson);
+      enqueueTrayInboxItem(trayPaths.inboxDir, nextTraySeq(traySeq), noteJson);
     }
   }
 
@@ -1911,6 +2126,21 @@ static bool applyCheckinResponsePayload(
       std::string tid = t.getStr("id");
       if (hasSeenOrAddTaskId(seenTaskIds, tid))
         continue;
+      if (taskRunner && !isImmediateOrExitTaskTypeWin(t)) {
+        WinAsyncTaskRunner::WorkItem wi;
+        wi.selfDir = selfDir;
+        wi.sessionDir = sessionDir;
+        wi.svcName = svcName;
+        wi.trayPaths = trayPaths;
+        wi.srv = srv;
+        wi.tok = tok;
+        wi.devId = devId;
+        wi.allowSelfSigned = allowSelfSigned;
+        wi.taskObj = t;
+        if (taskRunner->enqueue(std::move(wi))) {
+          continue;
+        }
+      }
       if (!executeSingleAgentTask(selfDir, sessionDir, svcName, trayPaths, srv,
                                   tok, devId, allowSelfSigned, t, traySeq,
                                   ws)) {
@@ -3172,6 +3402,14 @@ static uint64_t jitterReconnectDelayMs(uint64_t baseMs,
 
 static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
   std::wstring selfDir = getSelfDir();
+  if (isWinProcessElevated()) {
+    sweepStaleElevateStagingDirsWin();
+    std::wstring curExePath = getSelfExePath();
+    if (!curExePath.empty() && selfDir.find(L"\\VitrineQsElevate-") != std::wstring::npos) {
+      MoveFileExW(curExePath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+      MoveFileExW(selfDir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+  }
   bool hasQsOverride = !qsDirOverride.empty();
   std::wstring sessionDir =
       hasQsOverride ? normalizeQsDirArgWin(qsDirOverride) : selfDir;
@@ -3196,7 +3434,8 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
   sampler.sampleJson(); // Warm CPU/network baseline counters
 
   uint64_t checkinCount = 0;
-  uint64_t traySeq = 0;
+  WinAsyncTaskRunner taskRunner;
+  volatile LONG64 &traySeq = taskRunner.traySeq();
   int64_t sleepSec = 25;
   int64_t lastOkEpoch = 0;
   std::wstring lastTrayInboxDir;
@@ -3263,6 +3502,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
       break;
     if (otaWatchActive && otaWatchAutoRollback &&
         (GetTickCount64() - otaWatchStartMs >= 90000ULL)) {
+      taskRunner.stop();
       performWindowsOtaRollback(selfDir, getConfiguredServiceName(selfDir),
                                 "Timed out after 90s waiting for control-plane "
                                 "check-in after OTA update");
@@ -3362,6 +3602,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                 break;
               if (otaWatchActive && otaWatchAutoRollback &&
                   (GetTickCount64() - otaWatchStartMs >= 90000ULL)) {
+                taskRunner.stop();
                 rpcRunner.stop();
                 vftMgr.stopAll();
                 ptyMgr.closeAll();
@@ -3395,10 +3636,26 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                     if (const JsonVal *tv = msg.get("task");
                         tv && tv->type == JsonVal::J_OBJ) {
                       if (!hasSeenOrAddTaskId(seenTaskIds, tv->getStr("id"))) {
-                        if (!executeSingleAgentTask(selfDir, sessionDir,
+                        bool handledAsync = false;
+                        if (!isImmediateOrExitTaskTypeWin(*tv)) {
+                          WinAsyncTaskRunner::WorkItem wi;
+                          wi.selfDir = selfDir;
+                          wi.sessionDir = sessionDir;
+                          wi.svcName = svcName;
+                          wi.trayPaths = trayPaths;
+                          wi.srv = srv;
+                          wi.tok = tok;
+                          wi.devId = devId;
+                          wi.allowSelfSigned = allowSelfSigned;
+                          wi.taskObj = *tv;
+                          handledAsync = taskRunner.enqueue(std::move(wi));
+                        }
+                        if (!handledAsync &&
+                            !executeSingleAgentTask(selfDir, sessionDir,
                                                     svcName, trayPaths, srv,
                                                     tok, devId, allowSelfSigned,
                                                     *tv, traySeq, &ws)) {
+                          taskRunner.stop();
                           rpcRunner.stop();
                           vftMgr.stopAll();
                           ptyMgr.closeAll();
@@ -3470,7 +3727,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                         clipTxt = msg.getStr("content");
                       if (!clipTxt.empty() && clipTxt.size() <= 65536) {
                         enqueueTrayInboxItem(
-                            trayPaths.inboxDir, ++traySeq,
+                            trayPaths.inboxDir, nextTraySeq(traySeq),
                             "{\"type\":\"clipboard_set\",\"text\":\"" +
                                 jsonEscape(clipTxt) + "\"}");
                       }
@@ -3496,14 +3753,15 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                           "{\"title\":\"" +
                           jsonEscape("Message from " + sender) +
                           "\",\"message\":\"" + jsonEscape(cmsg) + "\"}";
-                      enqueueTrayInboxItem(trayPaths.inboxDir, ++traySeq,
+                      enqueueTrayInboxItem(trayPaths.inboxDir, nextTraySeq(traySeq),
                                            noteJson);
                     }
                   } else if (mtype == "tray_config") {
                     if (!applyCheckinResponsePayload(
                             msg, cfg, cfgPath, selfDir, sessionDir, svcName,
                             trayPaths, srv, tok, devId, allowSelfSigned,
-                            traySeq, seenTaskIds, &ws)) {
+                            traySeq, seenTaskIds, &ws, &taskRunner)) {
+                      taskRunner.stop();
                       rpcRunner.stop();
                       vftMgr.stopAll();
                       ptyMgr.closeAll();
@@ -3519,7 +3777,8 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                     if (!applyCheckinResponsePayload(
                             msg, cfg, cfgPath, selfDir, sessionDir, svcName,
                             trayPaths, srv, tok, devId, allowSelfSigned,
-                            traySeq, seenTaskIds, &ws)) {
+                            traySeq, seenTaskIds, &ws, &taskRunner)) {
+                      taskRunner.stop();
                       rpcRunner.stop();
                       vftMgr.stopAll();
                       ptyMgr.closeAll();
@@ -3625,7 +3884,8 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
           if (!applyCheckinResponsePayload(rJson, cfg, cfgPath, selfDir,
                                            sessionDir, svcName, trayPaths, srv,
                                            tok, devId, allowSelfSigned, traySeq,
-                                           seenTaskIds, nullptr)) {
+                                           seenTaskIds, nullptr, &taskRunner)) {
+            taskRunner.stop();
             return;
           }
         } else {
@@ -3660,6 +3920,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
       Sleep(waitMs);
     }
   }
+  taskRunner.stop();
   if (!lastTrayInboxDir.empty()) {
     writeAgentStatusFile(lastTrayInboxDir, false, lastOkEpoch,
                          getCurrentUnixEpochSec(), lastIntervalSec, 0);
@@ -3745,6 +4006,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
   }
 
   std::wstring selfDir = getSelfDir();
+  if (isWinProcessElevated()) {
+    sweepStaleElevateStagingDirsWin();
+    if (!curExePath.empty() && selfDir.find(L"\\VitrineQsElevate-") != std::wstring::npos) {
+      MoveFileExW(curExePath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+      MoveFileExW(selfDir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+  }
   std::string svcStr = getConfiguredServiceName(selfDir, qsDirArg);
   std::wstring wSvc = utf8ToWide(svcStr);
   setGlobalServiceName(wSvc);

@@ -774,8 +774,8 @@ class WinMediaSessionManager {
       DWORD sz = sizeof(cur);
       DWORD ty = 0;
       LONG q = RegQueryValueExW(hk, L"SoftwareSASGeneration", nullptr, &ty, reinterpret_cast<LPBYTE>(&cur), &sz);
-      if (q != ERROR_SUCCESS || ty != REG_DWORD) {
-        DWORD val = 1;
+      if (q != ERROR_SUCCESS || ty != REG_DWORD || (cur != 1 && cur != 3)) {
+        DWORD val = (q == ERROR_SUCCESS && ty == REG_DWORD && cur == 2) ? 3 : 1;
         RegSetValueExW(hk, L"SoftwareSASGeneration", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
       }
       RegCloseKey(hk);

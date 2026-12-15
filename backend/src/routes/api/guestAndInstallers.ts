@@ -805,15 +805,17 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
       if (qsSession.expires_at && new Date(qsSession.expires_at).getTime() <= Date.now()) {
         return null;
       }
+      const qsPlat = String(qsSession.platform || '').toLowerCase();
       return {
         mode: 'quicksupport' as const,
         isQuickSupportSession: true,
         tenantId: qsSession.tenant_id || ensureQuickSupportSandboxTenant(),
         siteId: undefined,
         deviceRole: undefined,
-        os: (qsSession.platform === 'linux' || qsSession.platform === 'darwin'
-          ? qsSession.platform
-          : 'windows') as 'windows' | 'linux' | 'darwin',
+        os: (qsPlat === 'linux' ? 'linux' : qsPlat === 'darwin' || qsPlat === 'macos' ? 'darwin' : 'windows') as
+          | 'windows'
+          | 'linux'
+          | 'darwin',
         sessionCode: qsSession.session_code,
         meshServerId: qsSession.mesh_server_id || 'ms2-primary'
       };
@@ -911,6 +913,9 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
 
     reply.header('Content-Type', pkg.contentType);
     reply.header('Content-Disposition', buildSafeContentDisposition(pkg.filename));
+    if (osParam === 'windows') {
+      reply.header('X-Vitrine-Code-Signed', pkg.signingPipeline?.signed ? 'true' : 'false');
+    }
     return reply.send(pkg.content);
   });
 
@@ -1176,6 +1181,20 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
           : rawQueryOs === 'darwin' || rawQueryOs === 'macos'
             ? 'darwin'
             : resolved.os;
+    if (
+      resolved.isQuickSupportSession &&
+      'sessionCode' in resolved &&
+      resolved.sessionCode &&
+      (rawQueryOs === 'windows' || rawQueryOs === 'win' || rawQueryOs === 'linux' || rawQueryOs === 'darwin' || rawQueryOs === 'macos')
+    ) {
+      const dbPlat = osParam === 'darwin' ? 'macos' : osParam;
+      try {
+        db.prepare("UPDATE quicksupport_sessions SET platform = ? WHERE session_code = ? AND status = 'waiting'").run(
+          dbPlat,
+          resolved.sessionCode
+        );
+      } catch {}
+    }
 
     const requestedMode = String(query.mode || '').trim().toLowerCase();
     const effectiveMode: 'permanent' | 'quicksupport' | 'companion_only' =
@@ -1229,6 +1248,9 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
 
     reply.header('Content-Type', pkg.contentType);
     reply.header('Content-Disposition', buildSafeContentDisposition(pkg.filename));
+    if (osParam === 'windows') {
+      reply.header('X-Vitrine-Code-Signed', pkg.signingPipeline?.signed ? 'true' : 'false');
+    }
     return reply.send(pkg.content);
   };
 
@@ -1335,11 +1357,35 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
 
     const rawComp = String(query.component || '').trim().toLowerCase();
     const resolvedComponent = rawComp || 'companion';
-    // A QuickSupport session code can only download the single QuickSupport file for its OS.
-    if (!isTechAuth && resolvedToken?.isQuickSupportSession && resolvedComponent !== 'quicksupport') {
-      return reply.status(403).send({
-        error: 'QuickSupport session codes may only download the QuickSupport program.'
-      });
+    // A QuickSupport session code may download the QuickSupport package for its OS plus
+    // the corresponding POSIX/macOS native runtime binaries when matched to that OS.
+    if (!isTechAuth && resolvedToken?.isQuickSupportSession) {
+      const qsExplicitOs = String((query as any).os || '').trim().toLowerCase();
+      if (
+        resolvedComponent === 'quicksupport' &&
+        'sessionCode' in resolvedToken &&
+        resolvedToken.sessionCode &&
+        (qsExplicitOs === 'linux' || qsExplicitOs === 'darwin' || qsExplicitOs === 'macos' || qsExplicitOs === 'windows' || qsExplicitOs === 'win')
+      ) {
+        const nextDbPlat =
+          qsExplicitOs === 'linux' ? 'linux' : qsExplicitOs === 'darwin' || qsExplicitOs === 'macos' ? 'macos' : 'windows';
+        try {
+          db.prepare("UPDATE quicksupport_sessions SET platform = ? WHERE session_code = ? AND status = 'waiting'").run(
+            nextDbPlat,
+            resolvedToken.sessionCode
+          );
+          resolvedToken.os = nextDbPlat === 'linux' ? 'linux' : nextDbPlat === 'macos' ? 'darwin' : 'windows';
+        } catch {}
+      }
+      const allowedForQsOs =
+        resolvedComponent === 'quicksupport' ||
+        (resolvedToken.os === 'linux' && resolvedComponent === 'posix-desktop') ||
+        (resolvedToken.os === 'darwin' && (resolvedComponent === 'macos' || resolvedComponent === 'macos-helper'));
+      if (!allowedForQsOs) {
+        return reply.status(403).send({
+          error: 'QuickSupport session codes may only download the QuickSupport program.'
+        });
+      }
     }
 
     if (resolvedComponent === 'quicksupport') {
@@ -1363,6 +1409,9 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
       });
       reply.header('Content-Type', qsPkg.contentType);
       reply.header('Content-Disposition', buildSafeContentDisposition(qsPkg.filename));
+      if (qsOs === 'windows') {
+        reply.header('X-Vitrine-Code-Signed', qsPkg.signingPipeline?.signed ? 'true' : 'false');
+      }
       return reply.send(qsPkg.content);
     }
 

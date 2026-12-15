@@ -848,6 +848,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             refreshResources={refreshResources}
             requestConfirm={setConfirmRequest}
             requestMfaRetry={setPendingMfaAction}
+            onSettingsUpdated={(updated) => {
+              setPersistedOverlay({ forSettings: settings, patch: updated });
+              onUpdated(updated);
+            }}
           />
         </ErrorBoundary>
       )}

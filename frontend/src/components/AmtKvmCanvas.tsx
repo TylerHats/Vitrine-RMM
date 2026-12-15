@@ -6,6 +6,7 @@ interface AmtKvmCanvasProps {
   deviceId: string;
   hostname: string;
   amtToken?: string | null;
+  onRequestFreshToken?: () => void;
 }
 
 type RfbPhase =
@@ -824,7 +825,7 @@ const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({
   );
 };
 
-export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname, amtToken }) => {
+export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname, amtToken, onRequestFreshToken }) => {
   const [retrySeq, setRetrySeq] = useState(0);
   return (
     <AmtKvmSession
@@ -832,7 +833,13 @@ export const AmtKvmCanvas: React.FC<AmtKvmCanvasProps> = ({ deviceId, hostname, 
       deviceId={deviceId}
       hostname={hostname}
       amtToken={amtToken}
-      onRetry={() => setRetrySeq((s) => s + 1)}
+      onRetry={() => {
+        if (onRequestFreshToken) {
+          onRequestFreshToken();
+        } else {
+          setRetrySeq((s) => s + 1);
+        }
+      }}
     />
   );
 };

@@ -808,11 +808,25 @@ function appendSetCookieHeader(reply: FastifyReply, cookieStr: string): void {
   }
 }
 
+export function isHttpsRequest(req?: Pick<FastifyRequest, 'protocol' | 'headers'> | null): boolean {
+  if (!req) return false;
+  if (req.protocol === 'https') return true;
+  if (process.env.VITRINE_TRUST_PROXY === 'true') {
+    const fwdProto = String(req.headers?.['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (fwdProto === 'https') return true;
+  }
+  return false;
+}
+
+export function shouldUseSecureCookie(req?: Pick<FastifyRequest, 'protocol' | 'headers'> | null): boolean {
+  return process.env.FORCE_SECURE_COOKIE === 'true' || isHttpsRequest(req);
+}
+
 export function setSessionCookie(reply: FastifyReply, req: FastifyRequest, rawToken: string): void {
-  const isSecure =
-    req.protocol === 'https' ||
-    (process.env.VITRINE_TRUST_PROXY === 'true' && req.headers['x-forwarded-proto'] === 'https') ||
-    process.env.FORCE_SECURE_COOKIE === 'true';
+  const isSecure = shouldUseSecureCookie(req);
   const { ttlMs } = getConfiguredSessionTtlMs();
   const maxAgeSec = Math.floor(ttlMs / 1000);
   const parts = [
@@ -826,8 +840,10 @@ export function setSessionCookie(reply: FastifyReply, req: FastifyRequest, rawTo
   appendSetCookieHeader(reply, parts.join('; '));
 }
 
-export function clearSessionCookie(reply: FastifyReply): void {
-  appendSetCookieHeader(reply, `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+export function clearSessionCookie(reply: FastifyReply, req?: Pick<FastifyRequest, 'protocol' | 'headers'> | null): void {
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+  if (shouldUseSecureCookie(req)) parts.push('Secure');
+  appendSetCookieHeader(reply, parts.join('; '));
 }
 
 export function parseCookies(cookieHeader?: string): Record<string, string> {

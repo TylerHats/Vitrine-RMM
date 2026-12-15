@@ -68,20 +68,28 @@ export function resolveSafeRequestOriginParts(request: FastifyRequest): { proto:
 }
 
 export function resolvePublicBaseUrl(request: FastifyRequest, settings?: { custom_domain?: string | null }): string {
-  const { proto, host } = resolveSafeRequestOriginParts(request);
   const rawCustom = String(settings?.custom_domain || '').trim().replace(/\/+$/, '');
-  if (!rawCustom) {
-    return `${proto}://${host}`;
-  }
-  const candidate = /^https?:\/\//i.test(rawCustom) ? rawCustom : `${proto}://${rawCustom}`;
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return parsed.origin;
+  if (rawCustom) {
+    const candidate = /^https?:\/\//i.test(rawCustom) ? rawCustom : `https://${rawCustom}`;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Fall through to VITRINE_PUBLIC_URL / request headers on malformed custom_domain
     }
-  } catch {
-    // Fall back to safe request origin on malformed custom_domain
   }
+  const publicEnv = String(process.env.VITRINE_PUBLIC_URL || '').trim();
+  if (publicEnv && /^https?:\/\//i.test(publicEnv)) {
+    try {
+      const parsedEnv = new URL(publicEnv);
+      if (parsedEnv.protocol === 'http:' || parsedEnv.protocol === 'https:') {
+        return parsedEnv.origin;
+      }
+    } catch {}
+  }
+  const { proto, host } = resolveSafeRequestOriginParts(request);
   return `${proto}://${host}`;
 }
 
@@ -710,6 +718,9 @@ export function getRequiredRoutePermission(
     if (!isSafe) return 'docs:write';
     return isApiKey ? 'docs:read' : 'devices:read';
   }
+  if (pathname === '/api/itflow/sync-tickets') {
+    return 'psa:manage';
+  }
   if (pathname.startsWith('/api/psa/integrations') || pathname.startsWith('/api/itflow')) {
     return 'settings:write';
   }
@@ -1103,7 +1114,7 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
           pathname.endsWith('/offboard') ||
           pathname.endsWith('/reactivate'))) ||
       (pathname.startsWith('/api/recordings/') && request.method === 'DELETE') ||
-      pathname.startsWith('/api/itflow') ||
+      pathname.startsWith('/api/itflow') && pathname !== '/api/itflow/sync-tickets' ||
       pathname.endsWith('/archive-purge');
 
     if (isSuperAdminOnly && (!isSuperAdminRole(userRole) || isApiKey)) {

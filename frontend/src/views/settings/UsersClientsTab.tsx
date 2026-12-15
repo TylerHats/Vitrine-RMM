@@ -157,6 +157,12 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
             : `✓ Created ${res.user.email} (${res.user.role}).`
         );
         await refreshResources(['users', 'activeSessions']);
+      } else if (res.approvalRequired) {
+        setNewUserEmail('');
+        setNewUserName('');
+        setNewUserPassword('');
+        setNewUserCustomRoleId('');
+        setUserNotice(`⏳ ${res.message || 'User creation queued for Dual-Control approval.'}`);
       } else {
         setUserNotice(`Failed to create user: ${res.error || 'Unknown error'}`);
       }
@@ -181,7 +187,7 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
     } = {
       role: editUserRole,
       custom_role_id: editUserCustomRoleId || null,
-      tenant_id: editUserRole === 'client_admin' ? editUserTenantId : null
+      ...(editUserRole === 'sso' ? {} : { tenant_id: editUserRole === 'client_admin' ? editUserTenantId : null })
     };
     if (editUserPassword.trim()) {
       if (editUserPassword.trim().length < 10) {
@@ -205,6 +211,10 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
         setEditUserPassword('');
         setUserNotice(`✓ Updated account role & permissions for ${res.user?.email || userId}.`);
         await refreshResources(['users', 'activeSessions']);
+      } else if (res.approvalRequired) {
+        setEditingUserId(null);
+        setEditUserPassword('');
+        setUserNotice(`⏳ ${res.message || 'User update queued for Dual-Control approval.'}`);
       } else {
         setUserNotice(`Failed to update user: ${res.error || 'Unknown error'}`);
       }
@@ -298,6 +308,8 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
       if (res.success) {
         setClientActionNotice(`✓ ${res.message}`);
         await refreshResources(['tenants', 'relays']);
+      } else if (res.approvalRequired) {
+        setClientActionNotice(`⏳ ${res.message || 'Client offboarding queued for Dual-Control approval.'}`);
       } else {
         setClientActionNotice(`Failed to offboard client: ${res.error || 'Unknown error'}`);
       }

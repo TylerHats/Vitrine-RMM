@@ -126,6 +126,18 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
         ws.binaryType = 'arraybuffer';
         let pingStart = 0;
         let textOk = false;
+        let binOk = false;
+
+        const maybeFinishEcho = () => {
+          if (!textOk || !binOk) return;
+          window.clearTimeout(timer);
+          const rtt = Math.round(performance.now() - pingStart);
+          finish({
+            name: `WebSocket Upgrade & Binary Frame Echo (${wsProto}//)`,
+            status: 'pass',
+            detail: `Live ${wsProto.replace(':', '').toUpperCase()} handshake succeeded; text ping (${rtt}ms RTT) and 4 KB binary frame echoed intact.`
+          });
+        };
 
         ws.onopen = () => {
           pingStart = performance.now();
@@ -138,18 +150,23 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
         ws.onmessage = (ev) => {
           if (typeof ev.data === 'string' && ev.data.startsWith('pong:')) {
             textOk = true;
+            maybeFinishEcho();
           } else if (ev.data instanceof ArrayBuffer && ev.data.byteLength === 4096) {
             const view = new Uint8Array(ev.data);
             if (view[0] === 0x56 && view[4095] === 0x52) {
-              window.clearTimeout(timer);
-              const rtt = Math.round(performance.now() - pingStart);
-              finish({
-                name: `WebSocket Upgrade & Binary Frame Echo (${wsProto}//)`,
-                status: 'pass',
-                detail: `Live ${wsProto.replace(':', '').toUpperCase()} handshake succeeded; text ping (${rtt}ms RTT) and 4 KB binary frame echoed intact${textOk ? '' : ''}.`
-              });
+              binOk = true;
+              maybeFinishEcho();
             }
           }
+        };
+        ws.onclose = (ev) => {
+          if (settled) return;
+          window.clearTimeout(timer);
+          finish({
+            name: `WebSocket Upgrade & Binary Frame Echo (${wsProto}//)`,
+            status: 'fail',
+            detail: `WebSocket closed before echo completed (code ${ev.code}${ev.reason ? `: ${ev.reason}` : ''}). Ensure Upgrade, Connection, and Host headers are forwarded.`
+          });
         };
         ws.onerror = () => {
           window.clearTimeout(timer);

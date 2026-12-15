@@ -232,14 +232,17 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
       await resolveTicketAcrossExternalPsas(
         id,
         body.note?.trim() || `Ticket marked ${body.status} by ${getActorUsername(request)}`,
-        body.note_type === 'Public' ? 'Public' : 'Internal'
+        body.note_type === 'Public' ? 'Public' : 'Internal',
+        { skipItflow: true }
       ).catch(() => {});
     }
     if (updated?.external_provider === 'itflow' && updated?.external_ticket_id) {
+      const hasNoteFollowUp = Boolean(body.note && body.note.trim()) || isClosingOrResolving;
       await updateItflowTicket(id, {
         subject: updated.title,
         status: updated.status,
-        priority: updated.priority
+        priority: updated.priority,
+        deferClose: hasNoteFollowUp && String(updated.status).toLowerCase() === 'closed'
       }).catch(() => {});
       if (body.note && body.note.trim()) {
         await addItflowTicketNote({
@@ -337,17 +340,28 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
     if (!body.body?.trim()) {
       return reply.status(400).send({ error: 'Note text is required.' });
     }
+    const normalizedNextStatus =
+      body.status !== undefined && String(body.status).trim() !== ''
+        ? mapItflowStatusToVitrine(body.status)
+        : undefined;
+    if (normalizedNextStatus) {
+      db.prepare('UPDATE psa_tickets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
+        normalizedNextStatus,
+        id
+      );
+    }
     const res = await addItflowTicketNote({
       localTicketId: id,
       author: getActorUsername(request),
       body: body.body.trim(),
       noteType: body.note_type === 'Public' ? 'Public' : 'Internal',
       timeWorkedSec: Number(body.time_worked_sec || 0),
-      status: body.status
+      status: normalizedNextStatus
     });
     return {
       success: res.ok,
       note: db.prepare('SELECT * FROM psa_ticket_notes WHERE id = ?').get(res.noteId),
+      ticketStatus: normalizedNextStatus || existing.status,
       syncedExternal: res.syncedExternal,
       error: res.error
     };
@@ -436,6 +450,7 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
   });
 
   server.put('/api/itflow/config', async (request, reply) => {
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) return;
     const body = (request.body || {}) as {
       url?: string;
       apiKey?: string;
@@ -537,6 +552,7 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
       });
     }
     if (body.url !== undefined || body.apiKey !== undefined) {
+      if (!requireStepUpMfaIfEnforced(request, reply, null)) return;
       const safeCheck = await resolveSafeItflowOverrideCreds(body);
       if (!safeCheck.ok) {
         return reply.status(safeCheck.status).send({ success: false, error: safeCheck.message });
@@ -599,6 +615,7 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
     }
 
     const body = (request.body || {}) as {
+      provider?: string;
       ticket_number?: string;
       external_ticket_id?: string | number;
       ticket_id?: string | number;
@@ -624,9 +641,16 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
       matched = db.prepare('SELECT * FROM psa_tickets WHERE ticket_number = ?').get(String(body.ticket_number).trim());
     }
     if (!matched && extTicketId) {
-      matched = db
-        .prepare("SELECT * FROM psa_tickets WHERE external_provider = 'itflow' AND external_ticket_id = ?")
-        .get(extTicketId);
+      const explicitProvider = String(body.provider || '').trim().toLowerCase();
+      matched = explicitProvider
+        ? db
+            .prepare('SELECT * FROM psa_tickets WHERE LOWER(external_provider) = ? AND external_ticket_id = ? LIMIT 1')
+            .get(explicitProvider, extTicketId)
+        : db
+            .prepare(
+              "SELECT * FROM psa_tickets WHERE external_ticket_id = ? ORDER BY CASE WHEN external_provider = 'itflow' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1"
+            )
+            .get(extTicketId);
     }
 
     const rawStatus = body.status ?? body.ticket_status;
@@ -651,7 +675,9 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
       const extReplyId = String(body.external_reply_id ?? body.ticket_reply_id ?? '').trim();
       const dup = extReplyId
         ? db.prepare('SELECT id FROM psa_ticket_notes WHERE ticket_id = ? AND external_reply_id = ?').get(matched.id, extReplyId)
-        : null;
+        : db
+            .prepare("SELECT id FROM psa_ticket_notes WHERE ticket_id = ? AND body = ? AND COALESCE(external_reply_id, '') = '' LIMIT 1")
+            .get(matched.id, rawReply);
       if (!dup) {
         noteId = `note-wh-${crypto.randomUUID().slice(0, 8)}`;
         const rawType = String(body.note_type ?? body.ticket_reply_type ?? '').toLowerCase();
@@ -791,11 +817,17 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
   });
 
   server.post('/api/code-signing/test', async (request, reply) => {
-    const body = (request.body || {}) as { url?: string };
+    const body = (request.body || {}) as {
+      url?: string;
+      apiKey?: string;
+      authMode?: 'none' | 'bearer' | 'x_api_key' | 'custom_header';
+      customHeader?: string;
+      allowSelfSigned?: boolean;
+    };
     const settings = (db.prepare('SELECT code_signing_enabled, code_signing_url FROM settings WHERE id = 1').get() || {}) as any;
     const storedUrl = String(settings.code_signing_url || codeSigningService.getEndpoint() || '').trim();
 
-    let probe: { reachable: boolean; endpoint: string; latencyMs: number; error?: string };
+    let probe: { reachable: boolean; authenticated: boolean; endpoint: string; latencyMs: number; error?: string };
 
     if (body.url && String(body.url).trim()) {
       const candidateUrl = String(body.url).trim();
@@ -803,39 +835,55 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
       try {
         parsedCandidate = new URL(candidateUrl);
         if (parsedCandidate.protocol !== 'http:' && parsedCandidate.protocol !== 'https:') {
-          return reply.status(400).send({ success: false, reachable: false, error: 'Invalid code signing URL protocol.' });
+          return reply.status(400).send({ success: false, reachable: false, authenticated: false, error: 'Invalid code signing URL protocol.' });
         }
       } catch {
-        return reply.status(400).send({ success: false, reachable: false, error: 'Invalid code signing URL.' });
+        return reply.status(400).send({ success: false, reachable: false, authenticated: false, error: 'Invalid code signing URL.' });
       }
 
       // CodeSigningService.testConnection already isolates stored API keys to exact origin matches only
-      probe = await codeSigningService.testConnection(candidateUrl);
+      probe = await codeSigningService.testConnection({
+        url: candidateUrl,
+        apiKey: body.apiKey,
+        authMode: body.authMode,
+        customHeader: body.customHeader,
+        allowSelfSigned: body.allowSelfSigned
+      });
     } else if (!settings.code_signing_enabled || !storedUrl) {
       probe = {
         reachable: false,
+        authenticated: false,
         endpoint: storedUrl,
         latencyMs: 0,
         error: 'Code signing is disabled or no signing URL is configured.'
       };
     } else {
-      probe = await codeSigningService.testConnection();
+      probe = await codeSigningService.testConnection({
+        apiKey: body.apiKey,
+        authMode: body.authMode,
+        customHeader: body.customHeader,
+        allowSelfSigned: body.allowSelfSigned
+      });
     }
 
     const pipeline = await installerGenerator.runSigningPipeline({
       os: 'windows',
       mode: 'permanent'
     });
+    const ok = Boolean(probe.reachable && probe.authenticated);
     return {
-      success: probe.reachable,
+      success: ok,
       reachable: probe.reachable,
+      authenticated: probe.authenticated,
       endpoint: probe.endpoint || body.url || codeSigningService.getEndpoint(),
       latencyMs: probe.latencyMs,
       error: probe.error,
-      hsmStatus: probe.reachable
+      hsmStatus: ok
         ? `Online (${probe.latencyMs}ms RTT)`
-        : `Unreachable (${probe.error || 'No signing endpoint configured'})`,
-      ms2AutoUpdateProtection: probe.reachable
+        : probe.reachable
+          ? `Auth Rejected (${probe.error || 'Authentication failed'})`
+          : `Unreachable (${probe.error || 'No signing endpoint configured'})`,
+      ms2AutoUpdateProtection: ok
         ? 'Active (Signing server reachable for MS2 binary & wrapper Authenticode stamping)'
         : 'Standby (Unsigned fallback unless strict verification is enforced)',
       pipeline
@@ -846,24 +894,33 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
     return codeSigningService.runLiveTestSign();
   });
 
-  server.post('/api/proxy-tls/upload-probe', { bodyLimit: 32 * 1024 * 1024 }, async (request) => {
-    const started = Date.now();
-    let byteLength = 0;
-    if (Buffer.isBuffer(request.body)) {
-      byteLength = request.body.length;
-    } else if (typeof request.body === 'string') {
-      byteLength = Buffer.byteLength(request.body);
-    } else if (request.body && typeof request.body === 'object') {
-      byteLength = Buffer.byteLength(JSON.stringify(request.body));
+  server.post(
+    '/api/proxy-tls/upload-probe',
+    {
+      bodyLimit: 32 * 1024 * 1024,
+      onRequest: async (request) => {
+        (request as any).__uploadProbeStartedAt = Date.now();
+      }
+    },
+    async (request) => {
+      const started = Number((request as any).__uploadProbeStartedAt || Date.now());
+      let byteLength = 0;
+      if (Buffer.isBuffer(request.body)) {
+        byteLength = request.body.length;
+      } else if (typeof request.body === 'string') {
+        byteLength = Buffer.byteLength(request.body);
+      } else if (request.body && typeof request.body === 'object') {
+        byteLength = Buffer.byteLength(JSON.stringify(request.body));
+      }
+      const elapsedMs = Math.max(1, Date.now() - started);
+      return {
+        success: true,
+        bytesReceived: byteLength,
+        durationMs: elapsedMs,
+        throughputMbps: Number(((byteLength / (1024 * 1024)) / (elapsedMs / 1000)).toFixed(2))
+      };
     }
-    const elapsedMs = Math.max(1, Date.now() - started);
-    return {
-      success: true,
-      bytesReceived: byteLength,
-      durationMs: elapsedMs,
-      throughputMbps: Number(((byteLength / (1024 * 1024)) / (elapsedMs / 1000)).toFixed(2))
-    };
-  });
+  );
 
   server.get('/api/proxy-tls/download-probe', async (request, reply) => {
     const query = (request.query || {}) as { sizeMb?: string };
@@ -884,6 +941,7 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
   server.get('/api/proxy-tls/timeout-probe', async (request, reply) => {
     const query = (request.query || {}) as { seconds?: string };
     const holdSec = Math.max(1, Math.min(70, Number(query.seconds) || 10));
+    reply.hijack();
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -930,10 +988,22 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
     const checks: Array<{ name: string; status: 'pass' | 'warn' | 'fail'; detail: string }> = [];
 
     const { proto: forwardedProto, host: safeHost } = resolveSafeRequestOriginParts(request);
+    const trustProxyEnabled = process.env.VITRINE_TRUST_PROXY === 'true';
+    const hasForwardedProto = Boolean(request.headers['x-forwarded-proto']);
+    const expectedReverseProxy = (body.tls_mode || 'reverse_proxy') === 'reverse_proxy';
+    let protoStatus: 'pass' | 'warn' | 'fail' = 'pass';
+    let protoDetail = `Active request received via ${forwardedProto.toUpperCase()} (${safeHost})`;
+    if (hasForwardedProto && !trustProxyEnabled) {
+      protoStatus = 'fail';
+      protoDetail = `Proxy sent X-Forwarded-Proto (${String(request.headers['x-forwarded-proto'])}), but VITRINE_TRUST_PROXY=true is not enabled on the server.`;
+    } else if (expectedReverseProxy && forwardedProto !== 'https') {
+      protoStatus = 'warn';
+      protoDetail = `Reverse Proxy TLS mode is selected, but the request arrived as HTTP (${safeHost}). Ensure the proxy terminates TLS and sets X-Forwarded-Proto: https.`;
+    }
     checks.push({
       name: 'Control Plane HTTP / X-Forwarded-Proto Inspection',
-      status: 'pass',
-      detail: `Active request received via ${forwardedProto.toUpperCase()} (${safeHost})`
+      status: protoStatus,
+      detail: protoDetail
     });
 
     if (body.custom_domain && !body.custom_domain.includes('localhost')) {

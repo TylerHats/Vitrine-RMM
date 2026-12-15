@@ -304,11 +304,17 @@ export function validateSigningEndpointUrl(rawUrl: string): { valid: boolean; no
     cleanHost.startsWith('169.254.') ||
     cleanHost === 'metadata.google.internal' ||
     cleanHost === '100.100.100.200' ||
-    (!allowLoopback && (cleanHost === 'localhost' || cleanHost.endsWith('.localhost'))) ||
-    (net.isIP(cleanHost) !== 0 &&
-      isBlockedOutboundIp(cleanHost, { allowLoopback, allowPrivateLan: true }))
+    (net.isIP(cleanHost) !== 0 && isBlockedOutboundIp(cleanHost, { allowLoopback: true, allowPrivateLan: true }))
   ) {
     return { valid: false, error: 'Cloud metadata / link-local endpoints are blocked.' };
+  }
+  if (
+    !allowLoopback &&
+    (cleanHost === 'localhost' ||
+      cleanHost.endsWith('.localhost') ||
+      (net.isIP(cleanHost) !== 0 && isBlockedOutboundIp(cleanHost, { allowLoopback: false, allowPrivateLan: true })))
+  ) {
+    return { valid: false, error: 'Loopback code signing URLs require VITRINE_ALLOW_LOOPBACK_INTEGRATIONS=true.' };
   }
   return { valid: true, normalizedUrl: parsed.toString().replace(/\/$/, '') };
 }
@@ -412,7 +418,17 @@ export class CodeSigningService {
     return this.getSigningConfig().apiKey;
   }
 
-  public async testConnection(urlOverride?: string): Promise<{
+  public async testConnection(
+    urlOrOpts?:
+      | string
+      | {
+          url?: string;
+          apiKey?: string;
+          authMode?: 'none' | 'bearer' | 'x_api_key' | 'custom_header';
+          customHeader?: string;
+          allowSelfSigned?: boolean;
+        }
+  ): Promise<{
     reachable: boolean;
     authenticated: boolean;
     endpoint: string;
@@ -422,7 +438,9 @@ export class CodeSigningService {
   }> {
     const cfg = this.getSigningConfig();
     const storedEndpoint = cfg.endpoint;
-    const rawTarget = urlOverride ?? storedEndpoint;
+    const opts = typeof urlOrOpts === 'string' ? { url: urlOrOpts } : (urlOrOpts || {});
+    const urlOverride = opts.url !== undefined ? String(opts.url).trim() : undefined;
+    const rawTarget = urlOverride !== undefined && urlOverride !== '' ? urlOverride : storedEndpoint;
     const start = Date.now();
     const check = validateSigningEndpointUrl(rawTarget);
     if (!check.valid || !check.normalizedUrl) {
@@ -436,25 +454,34 @@ export class CodeSigningService {
     }
 
     // Never leak stored API key to an arbitrary urlOverride with a different origin (H-3)
-    let shouldSendStoredKey = !urlOverride;
+    let sameOrigin = !urlOverride;
     if (urlOverride && storedEndpoint) {
       try {
         const targetOrigin = new URL(check.normalizedUrl).origin;
         const storedOrigin = new URL(storedEndpoint.trim()).origin;
-        shouldSendStoredKey = targetOrigin === storedOrigin;
+        sameOrigin = targetOrigin === storedOrigin;
       } catch {
-        shouldSendStoredKey = false;
+        sameOrigin = false;
       }
     }
+    const candidateKeyRaw = opts.apiKey !== undefined ? String(opts.apiKey).replace(/[\r\n]+/g, '').trim() : '';
+    const useOverrideKey = Boolean(candidateKeyRaw && !candidateKeyRaw.includes('•'));
+    const effectiveCfg = {
+      apiKey: useOverrideKey ? candidateKeyRaw : sameOrigin ? cfg.apiKey : '',
+      authMode: opts.authMode || cfg.authMode,
+      customHeader: opts.customHeader !== undefined ? String(opts.customHeader).trim() || 'X-API-Key' : cfg.customHeader,
+      allowSelfSigned: opts.allowSelfSigned !== undefined ? Boolean(opts.allowSelfSigned) : cfg.allowSelfSigned
+    };
+    const shouldSendKey = useOverrideKey || sameOrigin;
     try {
-      const authHeaders = this.buildAuthHeaders(cfg, shouldSendStoredKey);
+      const authHeaders = this.buildAuthHeaders(effectiveCfg, shouldSendKey);
       const healthBase = check.normalizedUrl.replace(/\/sign$/i, '');
       const allowLoopback = isLoopbackIntegrationAllowed();
       let res = await safeOutboundFetch(`${healthBase}/health`, {
         method: 'GET',
         headers: authHeaders,
         timeoutMs: Math.min(8000, cfg.timeoutMs),
-        allowSelfSigned: cfg.allowSelfSigned,
+        allowSelfSigned: effectiveCfg.allowSelfSigned,
         safety: { allowLoopback, allowPrivateLan: true }
       });
 
@@ -463,7 +490,7 @@ export class CodeSigningService {
           method: 'GET',
           headers: authHeaders,
           timeoutMs: Math.min(8000, cfg.timeoutMs),
-          allowSelfSigned: cfg.allowSelfSigned,
+          allowSelfSigned: effectiveCfg.allowSelfSigned,
           safety: { allowLoopback, allowPrivateLan: true }
         });
       }
@@ -589,7 +616,18 @@ export class CodeSigningService {
         } catch {
           parsedJson = null;
         }
-        if (parsedJson && typeof parsedJson === 'object' && ('status' in parsedJson || 'batch_id' in parsedJson || 'error' in parsedJson)) {
+        if (
+          parsedJson &&
+          typeof parsedJson === 'object' &&
+          ('status' in parsedJson ||
+            'batch_id' in parsedJson ||
+            'error' in parsedJson ||
+            'signed_base64' in parsedJson ||
+            'file_base64' in parsedJson ||
+            'content_base64' in parsedJson ||
+            'download_url' in parsedJson ||
+            'signed_url' in parsedJson)
+        ) {
           if (parsedJson.status === 'Failed' || parsedJson.success === false || (parsedJson.error && parsedJson.status !== 'Success')) {
             return {
               success: false,
@@ -777,7 +815,7 @@ export class CodeSigningService {
       const wrapperCommand = [
         stageSetup,
         `$__vExit = 0`,
-        `try { [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String('${b64}')); ${verifyCheck}& powershell.exe -NoProfile -ExecutionPolicy ${execPolicy} -File $tmp; $__vExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 } } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }`,
+        `try { [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String('${b64}')); ${verifyCheck}& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy ${execPolicy} -File $tmp; $__vExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 } } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }`,
         `$global:LASTEXITCODE = $__vExit`
       ].join('; ');
 
@@ -927,7 +965,10 @@ export class CodeSigningService {
     return null;
   }
 
-  public async autoResignTemplatesOnVersionUpdate(force = false): Promise<{
+  public async autoResignTemplatesOnVersionUpdate(
+    force = false,
+    targetVersion = APP_VERSION
+  ): Promise<{
     ran: boolean;
     signedCount: number;
     failedCount: number;
@@ -1004,13 +1045,14 @@ export class CodeSigningService {
       }
     }
 
+    const versionToRecord = String(targetVersion || APP_VERSION).trim() || APP_VERSION;
     if (signedCount > 0 && failedCount === 0) {
       try {
-        db.prepare('UPDATE settings SET last_signed_app_version = ? WHERE id = 1').run(APP_VERSION);
+        db.prepare('UPDATE settings SET last_signed_app_version = ? WHERE id = 1').run(versionToRecord);
       } catch {}
     }
 
-    return { ran: true, signedCount, failedCount, version: APP_VERSION };
+    return { ran: true, signedCount, failedCount, version: versionToRecord };
   }
 }
 

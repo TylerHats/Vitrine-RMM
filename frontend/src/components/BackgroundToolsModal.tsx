@@ -175,7 +175,13 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
   const [loadingStartup, setLoadingStartup] = useState(initialTab === 'startup');
   const [newStartupName, setNewStartupName] = useState('');
   const [newStartupCmd, setNewStartupCmd] = useState('');
-  const [newStartupLoc, setNewStartupLoc] = useState('HKLM Run');
+  const [newStartupLoc, setNewStartupLoc] = useState<string>('');
+  const effectiveStartupLoc =
+    osType === 'windows'
+      ? newStartupLoc === 'HKCU Run'
+        ? 'HKCU Run'
+        : 'HKLM Run'
+      : 'System Autostart';
 
   // Files state (+ 2 MiB Chunked Upload/Download Progress & ACL/chmod Permissions #15)
   const [currentPath, setCurrentPath] = useState(osType === 'windows' ? 'C:\\' : '/');
@@ -705,7 +711,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
 
   const handleSaveRegValue = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newRegName.trim()) return;
+    if (osType !== 'windows' && !newRegName.trim()) return;
     setToolError(null);
     try {
       const res = await setRegistryValueFull(device.id, {
@@ -2003,7 +2009,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                   const res = await addDeviceStartupItem(device.id, {
                     name: newStartupName.trim(),
                     command: newStartupCmd.trim(),
-                    location: newStartupLoc
+                    location: effectiveStartupLoc
                   });
                   if (!res.success) setToolError(res.error || 'Failed to add startup item');
                   else {
@@ -2028,7 +2034,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                   value={newStartupCmd}
                   onChange={(e) => setNewStartupCmd(e.target.value)}
                 />
-                <select className="glass-select" value={newStartupLoc} onChange={(e) => setNewStartupLoc(e.target.value)}>
+                <select className="glass-select" value={effectiveStartupLoc} onChange={(e) => setNewStartupLoc(e.target.value)}>
                   {osType === 'windows' ? (
                     <>
                       <option value="HKLM Run">HKLM Run (All Users)</option>

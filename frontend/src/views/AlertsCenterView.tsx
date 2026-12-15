@@ -25,7 +25,7 @@ import {
   deleteNotificationChannel,
   testNotificationChannel
 } from '../services/api.js';
-import { canMutateFleet } from '../utils/permissions.js';
+import { canMutateFleet, isSuperAdmin } from '../utils/permissions.js';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 
 interface AlertsCenterViewProps {
@@ -64,6 +64,7 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
   const [deletingChannel, setDeletingChannel] = useState(false);
 
   const allowMutate = canMutateFleet(currentUser);
+  const allowManageChannels = isSuperAdmin(currentUser);
 
   const fetchCurrentData = useCallback(async () => {
     const tenantFilter = selectedTenantId !== 'all' ? selectedTenantId : undefined;
@@ -392,8 +393,18 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
                                 className="btn-glass"
                                 style={{ padding: '0.22rem 0.55rem', fontSize: '0.72rem' }}
                                 onClick={async () => {
-                                  await acknowledgeAlertIncident(inc.id);
-                                  loadData();
+                                  try {
+                                    const res = (await acknowledgeAlertIncident(inc.id)) as { success?: boolean; error?: string };
+                                    if (res?.success === false) {
+                                      setNoticeIsError(true);
+                                      setNotice(res.error || 'Failed to acknowledge alert incident.');
+                                      return;
+                                    }
+                                    loadData();
+                                  } catch (err: unknown) {
+                                    setNoticeIsError(true);
+                                    setNotice(err instanceof Error ? err.message : 'Failed to acknowledge alert incident.');
+                                  }
                                 }}
                               >
                                 Ack
@@ -407,8 +418,18 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
                                   style={{ padding: '0.22rem 0.55rem', fontSize: '0.72rem' }}
                                   title="Snooze 1 Hour"
                                   onClick={async () => {
-                                    await snoozeAlertIncident(inc.id, 60);
-                                    loadData();
+                                    try {
+                                      const res = (await snoozeAlertIncident(inc.id, 60)) as { success?: boolean; error?: string };
+                                      if (res?.success === false) {
+                                        setNoticeIsError(true);
+                                        setNotice(res.error || 'Failed to snooze alert incident.');
+                                        return;
+                                      }
+                                      loadData();
+                                    } catch (err: unknown) {
+                                      setNoticeIsError(true);
+                                      setNotice(err instanceof Error ? err.message : 'Failed to snooze alert incident.');
+                                    }
                                   }}
                                 >
                                   <Clock size={12} /> 1h
@@ -429,9 +450,19 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
                                     className="btn-glass"
                                     style={{ padding: '0.22rem 0.5rem', fontSize: '0.72rem' }}
                                     onClick={async () => {
-                                      await assignAlertIncident(inc.id, assignInputs[inc.id].trim());
-                                      setAssignInputs((prev) => ({ ...prev, [inc.id]: '' }));
-                                      loadData();
+                                      try {
+                                        const res = (await assignAlertIncident(inc.id, assignInputs[inc.id].trim())) as { success?: boolean; error?: string };
+                                        if (res?.success === false) {
+                                          setNoticeIsError(true);
+                                          setNotice(res.error || 'Failed to assign alert incident.');
+                                          return;
+                                        }
+                                        setAssignInputs((prev) => ({ ...prev, [inc.id]: '' }));
+                                        loadData();
+                                      } catch (err: unknown) {
+                                        setNoticeIsError(true);
+                                        setNotice(err instanceof Error ? err.message : 'Failed to assign alert incident.');
+                                      }
                                     }}
                                   >
                                     <UserCheck size={12} />
@@ -442,8 +473,18 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
                                   className="btn-glass btn-primary"
                                   style={{ padding: '0.22rem 0.6rem', fontSize: '0.72rem' }}
                                   onClick={async () => {
-                                    await resolveAlertIncident(inc.id);
-                                    loadData();
+                                    try {
+                                      const res = (await resolveAlertIncident(inc.id)) as { success?: boolean; error?: string };
+                                      if (res?.success === false) {
+                                        setNoticeIsError(true);
+                                        setNotice(res.error || 'Failed to resolve alert incident.');
+                                        return;
+                                      }
+                                      loadData();
+                                    } catch (err: unknown) {
+                                      setNoticeIsError(true);
+                                      setNotice(err instanceof Error ? err.message : 'Failed to resolve alert incident.');
+                                    }
                                   }}
                                 >
                                   <CheckCircle2 size={12} /> Resolve
@@ -462,7 +503,7 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-          {allowMutate && (
+          {allowManageChannels && (
             <form onSubmit={handleCreateChannel} className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
               <h3 style={{ fontSize: '1.05rem', fontWeight: 600, margin: 0 }}>
                 Add Outbound Alert Notification Channel
@@ -595,7 +636,7 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
                         </td>
                         <td style={{ textAlign: 'right' }}>
                           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.4rem' }}>
-                            {allowMutate && (
+                            {allowManageChannels && (
                               <>
                                 <button
                                   type="button"

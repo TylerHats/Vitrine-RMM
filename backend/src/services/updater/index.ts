@@ -18,7 +18,7 @@ import { backupService } from '../backup/index.js';
 import { installerGenerator } from '../agent/installerGenerator.js';
 import { codeSigningService } from '../signing/index.js';
 import { sendAlertEmailUsingStoredSettings } from '../smtp/index.js';
-import { safeOutboundFetch } from '../vault/index.js';
+import { decryptVaultSecret, safeOutboundFetch } from '../vault/index.js';
 import {
   clearOtaPlatformCache,
   compareSemver,
@@ -566,6 +566,9 @@ export class SystemUpdaterService {
       fromVersion?: string;
       toVersion?: string;
       backupId?: string | null;
+      backupFilePath?: string | null;
+      backupSha256?: string | null;
+      backupPassphraseEnc?: string | null;
       bootAttempts?: number;
     };
   }> {
@@ -602,6 +605,9 @@ export class SystemUpdaterService {
     try {
       const rbRes = await this.executeRollback({
         backupId: parsed?.backupId || undefined,
+        backupFilePath: parsed?.backupFilePath || undefined,
+        backupSha256: parsed?.backupSha256 || undefined,
+        backupPassphraseEnc: parsed?.backupPassphraseEnc || undefined,
         targetCommit: parsed?.fromCommit,
         actorUsername: 'watchdog'
       });
@@ -630,6 +636,9 @@ export class SystemUpdaterService {
       fromVersion?: string;
       toVersion?: string;
       backupId?: string | null;
+      backupFilePath?: string | null;
+      backupSha256?: string | null;
+      backupPassphraseEnc?: string | null;
       bootAttempts?: number;
     };
   } {
@@ -789,6 +798,9 @@ export class SystemUpdaterService {
 
   public async executeRollback(options?: {
     backupId?: string;
+    backupFilePath?: string;
+    backupSha256?: string;
+    backupPassphraseEnc?: string;
     targetCommit?: string;
     actorUsername?: string;
   }) {
@@ -874,7 +886,16 @@ export class SystemUpdaterService {
       invalidateOtaShaCache();
 
       let dbRestored = false;
-      if (rollbackBackupId) {
+      if (options?.backupFilePath) {
+        const directPass = options.backupPassphraseEnc ? decryptVaultSecret(options.backupPassphraseEnc) : undefined;
+        const directRes = await backupService.restoreFromBackupFileDirectAsync(
+          options.backupFilePath,
+          options.backupSha256 || null,
+          directPass || undefined,
+          actor
+        );
+        dbRestored = Boolean(directRes.success);
+      } else if (rollbackBackupId) {
         const res = await backupService.restoreFromBackupAsync(rollbackBackupId, 'auto_migrate', undefined, actor);
         dbRestored = Boolean(res.success);
       }
@@ -914,7 +935,11 @@ export class SystemUpdaterService {
       this.removeWatchdogFiles();
       if (restartScheduled) {
         setTimeout(() => {
-          process.exit(0);
+          try {
+            process.kill(process.pid, 'SIGTERM');
+          } catch {
+            process.exit(0);
+          }
         }, 1500).unref();
       }
 
@@ -1085,12 +1110,26 @@ export class SystemUpdaterService {
         }
 
         // Pre-Update Automatic Snapshot (only after pre-flight checks succeed)
+        let preUpdateBackupFilePath: string | null = null;
+        let preUpdateBackupSha256: string | null = null;
+        let preUpdateBackupPassphraseEnc: string | null = settings.backup_encryption_passphrase || null;
         if (settings.update_auto_backup) {
           const bak = await backupService.createBackupAsync({
             triggerType: 'pre-update',
             notes: `Automatic pre-update snapshot before upgrading ${fromVersion} (${fromCommit}) -> ${targetVersion} (${recordedCommit})`
           });
           preUpdateBackupId = bak.id;
+          preUpdateBackupFilePath = (bak as any).filePath || (bak as any).file_path || null;
+          preUpdateBackupSha256 = (bak as any).sha256Hash || (bak as any).sha256_hash || null;
+          // Re-read passphrase in case createBackupAsync auto-generated and saved one on first run
+          try {
+            const freshPassRow = db
+              .prepare('SELECT backup_encryption_passphrase FROM settings WHERE id = 1')
+              .get() as { backup_encryption_passphrase?: string | null } | undefined;
+            if (freshPassRow?.backup_encryption_passphrase) {
+              preUpdateBackupPassphraseEnc = freshPassRow.backup_encryption_passphrase;
+            }
+          } catch {}
         }
 
         await execFileAsync('git', ['fetch', '--tags', '--force', 'origin'], {
@@ -1163,7 +1202,7 @@ export class SystemUpdaterService {
           os: 'windows',
           mode: 'permanent'
         });
-        const templateResign = await codeSigningService.autoResignTemplatesOnVersionUpdate(true);
+        const templateResign = await codeSigningService.autoResignTemplatesOnVersionUpdate(true, targetVersion);
         clearOtaPlatformCache();
         invalidateOtaShaCache();
         let ms2AgentsResigned = Boolean(templateResign.signedCount > 0 && templateResign.failedCount === 0);
@@ -1182,10 +1221,11 @@ export class SystemUpdaterService {
         }
 
         const restartScheduled = Boolean(gitUpdated && (process.env.INVOCATION_ID || explicitGitSelfPull));
+        const restartRequired = Boolean(gitUpdated && !restartScheduled);
 
         dbChanged = true;
         // When restarting under systemd with newly built code, let the freshly booted process execute new schema migrations
-        if (!restartScheduled) {
+        if (!restartScheduled && !restartRequired) {
           runDatabaseMigrations();
         }
         db.prepare(`
@@ -1194,7 +1234,7 @@ export class SystemUpdaterService {
             installed_commit = ?,
             db_schema_version = CASE WHEN ? = 1 THEN db_schema_version ELSE ? END
           WHERE id = 1
-        `).run(targetVersion, recordedCommit, restartScheduled ? 1 : 0, APP_SCHEMA_VERSION);
+        `).run(targetVersion, recordedCommit, restartScheduled || restartRequired ? 1 : 0, APP_SCHEMA_VERSION);
 
         const updateId = `upd-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
         db.prepare(`
@@ -1235,6 +1275,9 @@ export class SystemUpdaterService {
                   toVersion: targetVersion,
                   toCommit: recordedCommit,
                   backupId: preUpdateBackupId,
+                  backupFilePath: preUpdateBackupFilePath,
+                  backupSha256: preUpdateBackupSha256,
+                  backupPassphraseEnc: preUpdateBackupPassphraseEnc,
                   autoRollback: settings.update_auto_rollback !== 0,
                   createdAt: new Date().toISOString(),
                   bootAttempts: 0
@@ -1246,9 +1289,13 @@ export class SystemUpdaterService {
             );
           } catch {}
           setTimeout(() => {
-            process.exit(0);
+            try {
+              process.kill(process.pid, 'SIGTERM');
+            } catch {
+              process.exit(0);
+            }
           }, 1500).unref();
-        } else if (settings.update_auto_push_agents !== 0) {
+        } else if (!restartRequired && settings.update_auto_push_agents !== 0) {
           const rollout = await pushAgentUpdatesForScope({
             scopeTier: 'all',
             onlyAutoImmediate: true,
@@ -1265,6 +1312,7 @@ export class SystemUpdaterService {
           rolledBack: false,
           gitUpdated,
           restartScheduled,
+          restartRequired,
           fromVersion,
           toVersion: targetVersion,
           fromCommit,

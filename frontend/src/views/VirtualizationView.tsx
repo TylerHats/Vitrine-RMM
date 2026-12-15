@@ -54,6 +54,7 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
   const [syncingHostId, setSyncingHostId] = useState<string | null>(null);
 
   const [showAddHost, setShowAddHost] = useState(false);
+  const [addHostError, setAddHostError] = useState<string | null>(null);
   const [newHostName, setNewHostName] = useState('');
   const [newHostType, setNewHostType] = useState('Proxmox VE 8.2');
   const [newIpAddress, setNewIpAddress] = useState('');
@@ -115,6 +116,8 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
             : `Sync issue on ${host.name}: ${res.error || 'Unreachable'}`)
       );
       loadHosts();
+    } catch (err: unknown) {
+      setActionMsg(`Hypervisor sync error on ${host.name}: ${err instanceof Error ? err.message : 'Unreachable'}`);
     } finally {
       setSyncingHostId(null);
     }
@@ -123,8 +126,9 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
   const handleAddHost = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newHostName.trim()) return;
+    setAddHostError(null);
     try {
-      await addVirtualizationHost({
+      const res = await addVirtualizationHost({
         name: newHostName.trim(),
         hostType: newHostType,
         ipAddress: newIpAddress.trim() || undefined,
@@ -133,14 +137,23 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
         apiToken: newApiToken.trim() || undefined,
         relayDeviceId: newRelayDeviceId || null
       });
+      if (!res.success) {
+        const msg = `Hypervisor error: ${res.error || 'Unable to add host'}`;
+        setAddHostError(msg);
+        setActionMsg(msg);
+        return;
+      }
       loadHosts();
       setShowAddHost(false);
+      setAddHostError(null);
       setNewHostName('');
       setNewIpAddress('');
       setNewApiToken('');
       setNewRelayDeviceId('');
     } catch (err: unknown) {
-      setActionMsg(`Hypervisor error: ${err instanceof Error ? err.message : 'Unable to add host'}`);
+      const msg = `Hypervisor error: ${err instanceof Error ? err.message : 'Unable to add host'}`;
+      setAddHostError(msg);
+      setActionMsg(msg);
     }
   };
 
@@ -232,9 +245,17 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
                     title="Optional Relay Agent tunnel for reaching isolated client hypervisors"
                     onChange={async (e) => {
                       const val = e.target.value || null;
-                      await updateVirtualizationHost(h.id, { relayDeviceId: val });
-                      setActionMsg(`Updated relay agent for "${h.name}".`);
-                      loadHosts();
+                      try {
+                        const res = await updateVirtualizationHost(h.id, { relayDeviceId: val });
+                        if (!res.success) {
+                          setActionMsg(`Hypervisor error: ${res.error || 'Failed to update relay agent.'}`);
+                          return;
+                        }
+                        setActionMsg(`Updated relay agent for "${h.name}".`);
+                        loadHosts();
+                      } catch (err: unknown) {
+                        setActionMsg(`Hypervisor error: ${err instanceof Error ? err.message : 'Failed to update relay agent.'}`);
+                      }
                     }}
                   >
                     <option value="">Direct Server Connection (or Client Relay)</option>
@@ -359,14 +380,19 @@ export const VirtualizationView: React.FC<VirtualizationViewProps> = ({ currentU
       })}
 
       {showAddHost && (
-        <div className="modal-overlay" onClick={() => setShowAddHost(false)}>
+        <div className="modal-overlay" onClick={() => { setShowAddHost(false); setAddHostError(null); }}>
           <div className="glass-modal" style={{ maxWidth: '480px', padding: '1.5rem' }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
               <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>Connect Hypervisor Host</h3>
-              <button className="btn-glass btn-icon" onClick={() => setShowAddHost(false)}>
+              <button className="btn-glass btn-icon" onClick={() => { setShowAddHost(false); setAddHostError(null); }}>
                 <X size={16} />
               </button>
             </div>
+            {addHostError && (
+              <div style={{ padding: '0.65rem 0.85rem', marginBottom: '0.85rem', borderRadius: '8px', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', color: 'var(--accent-danger)', fontSize: '0.8rem' }}>
+                {addHostError}
+              </div>
+            )}
             <form onSubmit={handleAddHost} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
               <div>
                 <label className="form-label">Hypervisor Hostname *</label>

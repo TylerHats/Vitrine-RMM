@@ -11,7 +11,9 @@ import {
   getItflowRuntimeConfig,
   createItflowTicket,
   updateItflowTicket,
-  addItflowTicketNote
+  addItflowTicketNote,
+  normalizeItflowApiBase,
+  resolveItflowClientIdForTicket
 } from '../itflow/index.js';
 
 function isLoopbackIntegrationAllowed(): boolean {
@@ -1572,12 +1574,22 @@ export async function syncTicketWithExternalPsas(ticket: {
           article: { subject: ticket.title, body: detailsText, type: 'note', internal: false }
         };
       } else if (provider === 'itflow') {
-        endpoint = `${baseUrl}/tickets/create.php`;
+        const itflowBase = normalizeItflowApiBase(baseUrl);
+        endpoint = `${itflowBase}/tickets/create.php`;
+        headers['X-API-Key'] = apiKey;
+        const resolvedCid = psa.client_id
+          ? Number(psa.client_id)
+          : resolveItflowClientIdForTicket({
+              tenantId: ticket.tenantId,
+              deviceId: ticket.deviceId,
+              clientName: ticket.clientName
+            });
         payload = {
           api_key: apiKey,
           ticket_subject: ticket.title,
           ticket_priority: ticket.priority,
-          ticket_details: detailsText
+          ticket_details: detailsText,
+          ...(resolvedCid && Number.isFinite(resolvedCid) ? { client_id: resolvedCid } : {})
         };
       } else {
         headers.Authorization = `Bearer ${apiKey}`;
@@ -1668,14 +1680,15 @@ export async function syncTicketWithExternalPsas(ticket: {
 export async function resolveTicketAcrossExternalPsas(
   localTicketId: string,
   resolutionNote: string,
-  noteType: 'Internal' | 'Public' = 'Internal'
+  noteType: 'Internal' | 'Public' = 'Internal',
+  options?: { skipItflow?: boolean }
 ): Promise<void> {
   const tkt = db
     .prepare('SELECT id, ticket_number, title, external_provider, external_ticket_id FROM psa_tickets WHERE id = ?')
     .get(localTicketId) as any;
   if (!tkt) return;
 
-  if (tkt.external_provider === 'itflow' && tkt.external_ticket_id) {
+  if (!options?.skipItflow && tkt.external_provider === 'itflow' && tkt.external_ticket_id) {
     await addItflowTicketNote({
       localTicketId: tkt.id,
       author: 'Vitrine Condition Engine',

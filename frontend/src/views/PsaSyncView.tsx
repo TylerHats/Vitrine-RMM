@@ -83,6 +83,8 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
   const [newClient, setNewClient] = useState('');
   const [newDeviceId, setNewDeviceId] = useState('');
   const [newPriority, setNewPriority] = useState('High');
+  const [createModalError, setCreateModalError] = useState<string | null>(null);
+  const [editModalError, setEditModalError] = useState<string | null>(null);
   const effectiveNewClient = newClient || tenants[0]?.name || '';
 
   // Edit Ticket & Notes modal state
@@ -219,21 +221,36 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
   const handleCreateTicket = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTitle.trim()) return;
-    await createPsaTicket({
-      title: newTitle.trim(),
-      description: newDescription.trim() || undefined,
-      client_name: effectiveNewClient.trim() || 'General MSP Service Desk',
-      device_id: newDeviceId.trim() || undefined,
-      priority: newPriority
-    });
-    loadTickets();
-    setShowCreateModal(false);
-    setNewTitle('');
-    setNewDescription('');
-    setNewDeviceId('');
+    setCreateModalError(null);
+    try {
+      const res = await createPsaTicket({
+        title: newTitle.trim(),
+        description: newDescription.trim() || undefined,
+        client_name: effectiveNewClient.trim() || 'General MSP Service Desk',
+        device_id: newDeviceId.trim() || undefined,
+        priority: newPriority
+      });
+      if (!res.success) {
+        const msg = `⚠ ${res.error || 'Failed to create ticket.'}`;
+        setCreateModalError(msg);
+        setConnectorNotice(msg);
+        return;
+      }
+      loadTickets();
+      setShowCreateModal(false);
+      setCreateModalError(null);
+      setNewTitle('');
+      setNewDescription('');
+      setNewDeviceId('');
+    } catch (err: unknown) {
+      const msg = `⚠ ${err instanceof Error ? err.message : 'Failed to create ticket.'}`;
+      setCreateModalError(msg);
+      setConnectorNotice(msg);
+    }
   };
 
   const handleOpenEditTicket = async (t: PsaTicket) => {
+    setEditModalError(null);
     setEditingTicket(t);
     setEditTitle(t.title);
     setEditDescription(t.description || '');
@@ -248,14 +265,21 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
   const handleSaveTicketEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingTicket) return;
+    setEditModalError(null);
     setSavingTicket(true);
     try {
-      await updatePsaTicket(editingTicket.id, {
+      const res = await updatePsaTicket(editingTicket.id, {
         title: editTitle.trim(),
         description: editDescription,
         status: editStatus,
         priority: editPriority
       });
+      if (!res.success) {
+        const msg = `⚠ ${res.error || 'Failed to update ticket.'}`;
+        setEditModalError(msg);
+        setConnectorNotice(msg);
+        return;
+      }
       loadTickets();
       setConnectorNotice(`✓ Ticket ${editingTicket.ticket_number} updated.`);
       setEditingTicket((prev) =>
@@ -263,6 +287,10 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
           ? { ...prev, title: editTitle.trim(), description: editDescription, status: editStatus, priority: editPriority }
           : null
       );
+    } catch (err: unknown) {
+      const msg = `⚠ ${err instanceof Error ? err.message : 'Failed to update ticket.'}`;
+      setEditModalError(msg);
+      setConnectorNotice(msg);
     } finally {
       setSavingTicket(false);
     }
@@ -418,8 +446,16 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
 
   const handleToggleStatus = async (t: PsaTicket) => {
     const nextStatus = t.status === 'Resolved' ? 'Open' : 'Resolved';
-    await updatePsaTicket(t.id, { status: nextStatus });
-    loadTickets();
+    try {
+      const res = await updatePsaTicket(t.id, { status: nextStatus });
+      if (!res.success) {
+        setConnectorNotice(`⚠ ${res.error || 'Failed to update ticket status.'}`);
+        return;
+      }
+      loadTickets();
+    } catch (err: unknown) {
+      setConnectorNotice(`⚠ ${err instanceof Error ? err.message : 'Failed to update ticket status.'}`);
+    }
   };
 
   const handleOpenTimeModal = async (t: PsaTicket) => {
@@ -800,14 +836,15 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
                           className="glass-select"
                           style={{ fontSize: '0.76rem', padding: '0.25rem 0.45rem' }}
                           value={!m.sync_enabled ? 'disable' : 'link'}
-                          disabled={itflowClients.length === 0}
                           onChange={(e) => {
                             const act = e.target.value as 'link' | 'create_new' | 'disable';
                             const nextId = act === 'link' ? m.itflow_client_id || itflowClients[0]?.client_id || null : null;
                             handleSelectTenantMappingChange(m, act, nextId);
                           }}
                         >
-                          <option value="link">Sync to ITFlow Client</option>
+                          <option value="link" disabled={itflowClients.length === 0}>
+                            Sync to ITFlow Client
+                          </option>
                           <option value="create_new">+ Create New Client</option>
                           <option value="disable">Disable Sync</option>
                         </select>
@@ -934,10 +971,15 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
           <div className="glass-modal" style={{ maxWidth: '460px', padding: '1.5rem' }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
               <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>Create Support Ticket</h3>
-              <button className="btn-glass btn-icon" onClick={() => setShowCreateModal(false)}>
+              <button className="btn-glass btn-icon" onClick={() => { setShowCreateModal(false); setCreateModalError(null); }}>
                 <X size={16} />
               </button>
             </div>
+            {createModalError && (
+              <div style={{ padding: '0.65rem 0.85rem', marginBottom: '0.85rem', borderRadius: '8px', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', color: 'var(--accent-danger)', fontSize: '0.8rem' }}>
+                {createModalError}
+              </div>
+            )}
             <form onSubmit={handleCreateTicket} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
               <div>
                 <label style={{ fontSize: '0.78rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
@@ -1254,6 +1296,11 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
             </div>
 
             <form onSubmit={handleSaveTicketEdit} style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', paddingBottom: '1rem', borderBottom: '1px solid var(--glass-border)', marginBottom: '1rem' }}>
+              {editModalError && (
+                <div style={{ padding: '0.6rem 0.8rem', borderRadius: '8px', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', color: 'var(--accent-danger)', fontSize: '0.78rem' }}>
+                  {editModalError}
+                </div>
+              )}
               <div>
                 <label className="form-label" style={{ fontSize: '0.74rem' }}>Subject</label>
                 <input

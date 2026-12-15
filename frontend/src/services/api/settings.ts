@@ -226,7 +226,7 @@ export async function createUser(data: {
   role: string;
   custom_role_id?: string | null;
   tenant_id?: string | null;
-}): Promise<{ success: boolean; user?: RbacUser; recoveryCodes?: string[]; mfaRequired?: boolean; error?: string }> {
+}): Promise<{ success: boolean; user?: RbacUser; recoveryCodes?: string[]; mfaRequired?: boolean; approvalRequired?: boolean; message?: string; error?: string }> {
   return requestJson('/users', {
     method: 'POST',
     body: JSON.stringify(data),
@@ -243,7 +243,7 @@ export async function updateUser(
     email?: string;
     password?: string;
   }
-): Promise<{ success: boolean; user?: RbacUser; mfaRequired?: boolean; error?: string }> {
+): Promise<{ success: boolean; user?: RbacUser; mfaRequired?: boolean; approvalRequired?: boolean; message?: string; error?: string }> {
   return requestJson(`/users/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: JSON.stringify(data),
@@ -498,6 +498,8 @@ export async function setUpdaterChannel(channel: 'stable' | 'alpha'): Promise<{
 export async function executeSystemUpdate(): Promise<{
   success: boolean;
   mfaRequired?: boolean;
+  approvalRequired?: boolean;
+  message?: string;
   dockerManaged?: boolean;
   instructions?: string;
   rolledBack: boolean;
@@ -619,7 +621,7 @@ export async function offboardTenant(
     overrideLapsAction?: 'remove_account' | 'disable_account' | 'keep_account_rotate_final' | 'keep_account_as_is';
     forceArchiveOfflineDevices?: boolean;
   }
-): Promise<{ success: boolean; message: string; archivedCount?: number; deleted?: boolean; error?: string; mfaRequired?: boolean }> {
+): Promise<{ success: boolean; message: string; archivedCount?: number; deleted?: boolean; error?: string; mfaRequired?: boolean; approvalRequired?: boolean }> {
   return requestJson(`/tenants/${encodeURIComponent(tenantId)}/offboard`, {
     method: 'POST',
     body: JSON.stringify(data),

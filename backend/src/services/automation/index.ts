@@ -803,6 +803,20 @@ export async function executeScheduledAutomationNow(
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
+  const hasWindowsTarget = targetDevices.some(
+    (d: any) => String(d.os_type || '').toLowerCase() === 'windows'
+  );
+  let preSignedPsCommand: string | null = null;
+  let preSignPsError: string | null = null;
+  if (scriptLang === 'powershell' && hasWindowsTarget) {
+    const wrapped = await codeSigningService.wrapPowerShellExecutionIfSigningEnabled(String(script.code || ''));
+    if (wrapped.error && !wrapped.command) {
+      preSignPsError = wrapped.error;
+    } else {
+      preSignedPsCommand = wrapped.command;
+    }
+  }
+
   const runOnDevice = async (dev: any) => {
     const startMs = Date.now();
     const execId = `exec-${crypto.randomUUID()}`;
@@ -810,8 +824,7 @@ export async function executeScheduledAutomationNow(
     let codeToRun = String(script.code || '');
 
     if (scriptLang === 'powershell' && isWin) {
-      const wrapped = await codeSigningService.wrapPowerShellExecutionIfSigningEnabled(codeToRun);
-      if (wrapped.error && !wrapped.command) {
+      if (preSignPsError && preSignedPsCommand === null) {
         failedCount++;
         insertExecStmt.run(
           execId,
@@ -824,14 +837,16 @@ export async function executeScheduledAutomationNow(
           redactedParamsJson,
           'Failed',
           1,
-          wrapped.error,
+          preSignPsError,
           '',
-          wrapped.error,
+          preSignPsError,
           Math.max(1, Date.now() - startMs)
         );
         return;
       }
-      codeToRun = wrapped.command;
+      if (preSignedPsCommand !== null) {
+        codeToRun = preSignedPsCommand;
+      }
     }
 
     const resolvedEnv = resolveVitrineScriptEnvTokens(envParams, {

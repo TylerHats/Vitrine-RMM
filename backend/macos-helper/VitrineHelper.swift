@@ -252,6 +252,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
   private var hasDeliveredValidScFrame = false
   private var blackFrameCount = 0
   private var fallbackStarted = false
+  private var mouseButtonsMask: UInt32 = 0
 
   init(outputFd: Int32 = STDOUT_FILENO, onStopped: (() -> Void)? = nil) {
     self.outputFd = outputFd
@@ -418,12 +419,220 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
                   quality: obj["quality"] as? Int,
                   monitorIndex: obj["monitorIndex"] as? Int
                 )
+              } else if typ == "input" {
+                self.handleInjectInput(obj)
               }
             }
           }
         } else if (pfd.revents & Int16(POLLHUP)) != 0 {
           self.stop()
           break
+        }
+      }
+    }
+  }
+
+  private static func mapDomKeyToCgKey(_ key: String) -> CGKeyCode? {
+    switch key {
+    case "Enter": return 0x24
+    case "Tab": return 0x30
+    case " ": return 0x31
+    case "Backspace": return 0x33
+    case "Escape": return 0x35
+    case "Delete": return 0x75
+    case "Insert": return 0x72
+    case "Home": return 0x73
+    case "End": return 0x77
+    case "PageUp": return 0x74
+    case "PageDown": return 0x79
+    case "CapsLock": return 0x39
+    case "PrintScreen": return 0x69
+    case "ArrowLeft": return 0x7B
+    case "ArrowRight": return 0x7C
+    case "ArrowDown": return 0x7D
+    case "ArrowUp": return 0x7E
+    case "Shift": return 0x38
+    case "Control": return 0x3B
+    case "Alt": return 0x3A
+    case "Meta", "Super", "Super_L": return 0x37
+    case "F1": return 0x7A
+    case "F2": return 0x78
+    case "F3": return 0x63
+    case "F4": return 0x76
+    case "F5": return 0x60
+    case "F6": return 0x61
+    case "F7": return 0x62
+    case "F8": return 0x64
+    case "F9": return 0x65
+    case "F10": return 0x6D
+    case "F11": return 0x67
+    case "F12": return 0x6F
+    default: break
+    }
+    guard key.count == 1, let ch = key.lowercased().first else { return nil }
+    let alphaNum: [Character: CGKeyCode] = [
+      "a": 0x00, "s": 0x01, "d": 0x02, "f": 0x03, "h": 0x04, "g": 0x05, "z": 0x06, "x": 0x07,
+      "c": 0x08, "v": 0x09, "b": 0x0B, "q": 0x0C, "w": 0x0D, "e": 0x0E, "r": 0x0F, "y": 0x10,
+      "t": 0x11, "1": 0x12, "2": 0x13, "3": 0x14, "4": 0x15, "6": 0x16, "5": 0x17, "9": 0x19,
+      "7": 0x1A, "8": 0x1C, "0": 0x1D, "o": 0x1F, "u": 0x20, "i": 0x22, "p": 0x23, "l": 0x25,
+      "j": 0x26, "k": 0x28, "n": 0x2D, "m": 0x2E, "-": 0x1B, "=": 0x18, "[": 0x21, "]": 0x1E,
+      "\\": 0x2A, ";": 0x29, "'": 0x27, ",": 0x2B, ".": 0x2F, "/": 0x2C, "`": 0x32
+    ]
+    return alphaNum[ch]
+  }
+
+  private static func postKeyCombo(_ kc: CGKeyCode, flags: CGEventFlags = []) {
+    if let kd = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: true) {
+      if !flags.isEmpty { kd.flags = flags }
+      kd.post(tap: .cghidEventTap)
+    }
+    if let ku = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: false) {
+      if !flags.isEmpty { ku.flags = flags }
+      ku.post(tap: .cghidEventTap)
+    }
+  }
+
+  private func handleInjectInput(_ obj: [String: Any]) {
+    let kind = (obj["kind"] as? String) ?? ""
+    if kind == "clipboard", let clip = obj["text"] as? String, !clip.isEmpty {
+      DispatchQueue.main.async {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(clip, forType: .string)
+      }
+      return
+    }
+    if kind == "text_input", let txt = obj["text"] as? String, !txt.isEmpty {
+      let postUtf16Chunk: (String) -> Void = { chunk in
+        guard !chunk.isEmpty else { return }
+        let units = Array(chunk.utf16)
+        var off = 0
+        while off < units.count {
+          let take = min(16, units.count - off)
+          let slice = Array(units[off..<(off + take)])
+          slice.withUnsafeBufferPointer { buf in
+            if let kd = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true), let base = buf.baseAddress {
+              kd.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: base)
+              kd.post(tap: .cghidEventTap)
+            }
+            if let ku = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false), let base = buf.baseAddress {
+              ku.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: base)
+              ku.post(tap: .cghidEventTap)
+            }
+          }
+          off += take
+        }
+      }
+      var cur = ""
+      var skipNextLf = false
+      for ch in txt {
+        if skipNextLf && ch == "\n" {
+          skipNextLf = false
+          continue
+        }
+        skipNextLf = false
+        if ch == "\r" || ch == "\n" {
+          postUtf16Chunk(cur)
+          cur = ""
+          Self.postKeyCombo(0x24)
+          if ch == "\r" { skipNextLf = true }
+        } else if ch == "\t" {
+          postUtf16Chunk(cur)
+          cur = ""
+          Self.postKeyCombo(0x30)
+        } else {
+          cur.append(ch)
+        }
+      }
+      postUtf16Chunk(cur)
+      return
+    }
+    if kind == "send_combo", let combo = obj["text"] as? String {
+      switch combo {
+      case "ctrl_alt_del", "ctrl_shift_esc": Self.postKeyCombo(0x35, flags: [.maskCommand, .maskAlternate])
+      case "win": Self.postKeyCombo(0x31, flags: [.maskCommand])
+      case "alt_tab": Self.postKeyCombo(0x30, flags: [.maskCommand])
+      case "alt_f4": Self.postKeyCombo(0x0C, flags: [.maskCommand])
+      case "printscreen": Self.postKeyCombo(0x69)
+      case "win_l": Self.postKeyCombo(0x0C, flags: [.maskControl, .maskCommand])
+      default: break
+      }
+      return
+    }
+
+    var modFlags: CGEventFlags = []
+    if (obj["ctrl"] as? Bool) == true { modFlags.insert(.maskControl) }
+    if (obj["shift"] as? Bool) == true { modFlags.insert(.maskShift) }
+    if (obj["alt"] as? Bool) == true { modFlags.insert(.maskAlternate) }
+    if (obj["meta"] as? Bool) == true { modFlags.insert(.maskCommand) }
+
+    stopLock.lock()
+    let dispId = self.activeDisplayId
+    stopLock.unlock()
+    let bounds = CGDisplayBounds(dispId)
+    let dispW = max(1.0, Double(bounds.size.width))
+    let dispH = max(1.0, Double(bounds.size.height))
+    let fbW = max(1.0, Double((obj["fbW"] as? Int) ?? Int(dispW)))
+    let fbH = max(1.0, Double((obj["fbH"] as? Int) ?? Int(dispH)))
+    let evX = Double((obj["x"] as? Int) ?? 0)
+    let evY = Double((obj["y"] as? Int) ?? 0)
+    let px = max(Double(bounds.origin.x), min(Double(bounds.origin.x) + dispW - 1.0, Double(bounds.origin.x) + (evX * dispW) / fbW))
+    let py = max(Double(bounds.origin.y), min(Double(bounds.origin.y) + dispH - 1.0, Double(bounds.origin.y) + (evY * dispH) / fbH))
+    let pt = CGPoint(x: px, y: py)
+
+    if kind == "mouse_move" {
+      let et: CGEventType
+      let btn: CGMouseButton
+      if (mouseButtonsMask & 1) != 0 { et = .leftMouseDragged; btn = .left }
+      else if (mouseButtonsMask & 2) != 0 { et = .rightMouseDragged; btn = .right }
+      else if (mouseButtonsMask & 4) != 0 { et = .otherMouseDragged; btn = .center }
+      else { et = .mouseMoved; btn = .left }
+      if let cev = CGEvent(mouseEventSource: nil, mouseType: et, mouseCursorPosition: pt, mouseButton: btn) {
+        if !modFlags.isEmpty { cev.flags = modFlags }
+        cev.post(tap: .cghidEventTap)
+      }
+    } else if kind == "mouse_down" || kind == "mouse_up" {
+      let down = (kind == "mouse_down")
+      let bname = (obj["button"] as? String) ?? "left"
+      let btn: CGMouseButton
+      let et: CGEventType
+      let bit: UInt32
+      if bname == "right" {
+        btn = .right; et = down ? .rightMouseDown : .rightMouseUp; bit = 2
+      } else if bname == "middle" {
+        btn = .center; et = down ? .otherMouseDown : .otherMouseUp; bit = 4
+      } else {
+        btn = .left; et = down ? .leftMouseDown : .leftMouseUp; bit = 1
+      }
+      if down { mouseButtonsMask |= bit } else { mouseButtonsMask &= ~bit }
+      if let cev = CGEvent(mouseEventSource: nil, mouseType: et, mouseCursorPosition: pt, mouseButton: btn) {
+        if !modFlags.isEmpty { cev.flags = modFlags }
+        cev.post(tap: .cghidEventTap)
+      }
+    } else if kind == "mouse_wheel" {
+      let dy = (obj["deltaY"] as? Int) ?? 0
+      let delta: Int32 = (dy < 0) ? 4 : -4
+      if let cev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: delta, wheel2: 0, wheel3: 0) {
+        if !modFlags.isEmpty { cev.flags = modFlags }
+        cev.post(tap: .cghidEventTap)
+      }
+    } else if kind == "key_down" || kind == "key_up" {
+      let down = (kind == "key_down")
+      let keyStr = (obj["key"] as? String) ?? ""
+      if let kc = Self.mapDomKeyToCgKey(keyStr) {
+        if let kev = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: down) {
+          if !modFlags.isEmpty { kev.flags = modFlags }
+          kev.post(tap: .cghidEventTap)
+        }
+      } else if keyStr.count == 1 {
+        let units = Array(keyStr.utf16)
+        let take = min(16, units.count)
+        let slice = Array(units.prefix(take))
+        slice.withUnsafeBufferPointer { buf in
+          if let kev = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down), let base = buf.baseAddress {
+            if !modFlags.isEmpty { kev.flags = modFlags }
+            kev.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: base)
+            kev.post(tap: .cghidEventTap)
+          }
         }
       }
     }
@@ -540,6 +749,16 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     self.hasDeliveredValidScFrame = false
     self.blackFrameCount = 0
     stopLock.unlock()
+    if outputFd != STDOUT_FILENO && outputFd >= 0 {
+      writeQueue.async { [weak self] in
+        guard let self = self, !self.isStoppedNow() else { return }
+        let cap = Data("VCAP:IN1".utf8)
+        var beLen = UInt32(cap.count).bigEndian
+        var pkt = Data(bytes: &beLen, count: 4)
+        pkt.append(cap)
+        _ = self.writeAllFd(self.outputFd, data: pkt)
+      }
+    }
     startSocketControlReader()
 
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, err in

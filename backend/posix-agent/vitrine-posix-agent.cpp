@@ -4,6 +4,7 @@
 #include "posix_pty.hpp"
 #include "posix_media.hpp"
 
+#include <atomic>
 #include <deque>
 #include <random>
 #include <libgen.h>
@@ -92,6 +93,23 @@ class SeenTasksCache {
   std::unordered_set<std::string> set_;
 };
 
+bool isLifecycleTask(const vitrine_posix::JsonVal& taskVal) {
+  std::string ttype = taskVal.getStr("type");
+  if (ttype.empty()) ttype = taskVal.getStr("task_type");
+  if (ttype == "self_update" || ttype == "self_uninstall") return true;
+  if (ttype == "elevate_session") {
+    vitrine_posix::JsonVal payload;
+    if (const vitrine_posix::JsonVal* pv = taskVal.get("payload"); pv && pv->type == vitrine_posix::JsonVal::J_OBJ) {
+      payload = *pv;
+    } else {
+      std::string pj = taskVal.getStr("payload_json");
+      if (!pj.empty()) vitrine_posix::parseJson(pj, payload);
+    }
+    if (payload.getStr("elevationAction") == "promote_permanent_service") return true;
+  }
+  return false;
+}
+
 bool applyInboundResponsePayload(
     const vitrine_posix::JsonVal& rJson,
     vitrine_posix::JsonVal& cfg,
@@ -105,7 +123,8 @@ bool applyInboundResponsePayload(
     bool allowSelfSigned,
     bool headlessMode,
     vitrine_posix::WsClient* ws,
-    uint64_t& traySeq,
+    vitrine_posix::PosixAsyncDispatcher* asyncMgr,
+    std::atomic<uint64_t>& traySeq,
     SeenTasksCache& seenTasks,
     bool* outRestartRequested) {
   vitrine_posix::syncTrayConfigFromResp(rJson, cfg, cfgPath, headlessMode, trayDir, srvUrl, allowSelfSigned);
@@ -126,9 +145,18 @@ bool applyInboundResponsePayload(
     for (const auto& t : tasks->arrVal) {
       std::string tid = t.getStr("id");
       if (seenTasks.seenOrAdd(tid)) continue;
-      bool keepRunning = vitrine_posix::executeAgentTask(
-          baseDir, trayDir, slug, srvUrl, token, deviceId, allowSelfSigned, headlessMode, t, ws, traySeq, outRestartRequested);
-      if (!keepRunning) return false;
+      if (asyncMgr && !isLifecycleTask(t)) {
+        vitrine_posix::JsonVal tCopy = t;
+        std::atomic<uint64_t>* traySeqPtr = &traySeq;
+        asyncMgr->dispatchAsync([baseDir, trayDir, slug, srvUrl, token, deviceId, allowSelfSigned, headlessMode, tCopy, traySeqPtr]() {
+          vitrine_posix::executeAgentTask(
+              baseDir, trayDir, slug, srvUrl, token, deviceId, allowSelfSigned, headlessMode, tCopy, nullptr, *traySeqPtr, nullptr);
+        });
+      } else {
+        bool keepRunning = vitrine_posix::executeAgentTask(
+            baseDir, trayDir, slug, srvUrl, token, deviceId, allowSelfSigned, headlessMode, t, ws, traySeq, outRestartRequested);
+        if (!keepRunning) return false;
+      }
     }
   }
   return true;
@@ -283,7 +311,7 @@ int main(int argc, char* argv[]) {
   }
 
   uint64_t checkinCount = 0;
-  uint64_t traySeq = 0;
+  std::atomic<uint64_t> traySeq{0};
   int64_t lastOkEpoch = 0;
   int64_t wsBackoffMs = 5000;
   int64_t nextWsRetryMonoMs = 0;
@@ -455,15 +483,24 @@ int main(int argc, char* argv[]) {
                   if (const vitrine_posix::JsonVal* tv = msg.get("task"); tv && tv->type == vitrine_posix::JsonVal::J_OBJ) {
                     std::string tid = tv->getStr("id");
                     if (!seenTasks.seenOrAdd(tid)) {
-                      bool restartReq = false;
-                      if (!vitrine_posix::executeAgentTask(
-                              baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, *tv, &ws, traySeq, &restartReq)) {
-                        asyncMgr.shutdown();
-                        ptyMgr.closeAll();
-                        mediaMgr.stop();
-                        ws.close();
-                        if (restartReq) performCleanExecRestart(origArgs);
-                        return 0;
+                      if (!isLifecycleTask(*tv)) {
+                        vitrine_posix::JsonVal tCopy = *tv;
+                        std::atomic<uint64_t>* traySeqPtr = &traySeq;
+                        asyncMgr.dispatchAsync([baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, tCopy, traySeqPtr]() {
+                          vitrine_posix::executeAgentTask(
+                              baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, tCopy, nullptr, *traySeqPtr, nullptr);
+                        });
+                      } else {
+                        bool restartReq = false;
+                        if (!vitrine_posix::executeAgentTask(
+                                baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, *tv, &ws, traySeq, &restartReq)) {
+                          asyncMgr.shutdown();
+                          ptyMgr.closeAll();
+                          mediaMgr.stop();
+                          ws.close();
+                          if (restartReq) performCleanExecRestart(origArgs);
+                          return 0;
+                        }
                       }
                     }
                   }
@@ -498,8 +535,11 @@ int main(int argc, char* argv[]) {
                 } else if (mtype == "remote_consent_prompt") {
                   const vitrine_posix::JsonVal* pv = msg.get("payload");
                   vitrine_posix::JsonVal cPayload = (pv && pv->type == vitrine_posix::JsonVal::J_OBJ) ? *pv : msg;
-                  vitrine_posix::handlePosixRemoteConsentPrompt(
-                      baseDir, trayDir, srv, tok, devId, insecure, headlessFlag, cPayload, &ws, traySeq);
+                  std::atomic<uint64_t>* traySeqPtr = &traySeq;
+                  asyncMgr.dispatchAsync([baseDir, trayDir, srv, tok, devId, insecure, headlessFlag, cPayload, traySeqPtr]() {
+                    vitrine_posix::handlePosixRemoteConsentPrompt(
+                        baseDir, trayDir, srv, tok, devId, insecure, headlessFlag, cPayload, nullptr, *traySeqPtr);
+                  });
                 } else if (mtype == "chat") {
                   std::string cmsg = vitrine_posix::trimStr(msg.getStr("message"));
                   if (!cmsg.empty()) {
@@ -516,7 +556,7 @@ int main(int argc, char* argv[]) {
                   handleServerAckOta(msg);
                   bool restartReq = false;
                   if (!applyInboundResponsePayload(
-                          msg, cfg, cfgPath, baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, &ws, traySeq, seenTasks, &restartReq)) {
+                          msg, cfg, cfgPath, baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, &ws, &asyncMgr, traySeq, seenTasks, &restartReq)) {
                     asyncMgr.shutdown();
                     ptyMgr.closeAll();
                     mediaMgr.stop();
@@ -587,7 +627,7 @@ int main(int argc, char* argv[]) {
         handleServerAckOta(rJson);
         bool restartReq = false;
         if (!applyInboundResponsePayload(
-                rJson, cfg, cfgPath, baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, nullptr, traySeq, seenTasks, &restartReq)) {
+                rJson, cfg, cfgPath, baseDir, trayDir, slug, srv, tok, devId, insecure, headlessFlag, nullptr, nullptr, traySeq, seenTasks, &restartReq)) {
           if (restartReq) performCleanExecRestart(origArgs);
           return 0;
         }

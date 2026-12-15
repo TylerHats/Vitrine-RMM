@@ -60,7 +60,7 @@ export async function updatePsaTicket(
     note_type?: 'Internal' | 'Public';
     time_worked_sec?: number;
   }
-): Promise<{ success: boolean; ticket?: Record<string, unknown> }> {
+): Promise<{ success: boolean; ticket?: Record<string, unknown>; error?: string }> {
   return requestJson(`/psa/tickets/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: JSON.stringify(updates),
@@ -162,7 +162,7 @@ export async function saveItflowConfig(data: {
   allowSelfSigned?: boolean;
   syncIntervalMin?: number;
   options?: Record<string, unknown>;
-}): Promise<{ success: boolean; config?: Record<string, unknown>; error?: string }> {
+}): Promise<{ success: boolean; config?: Record<string, unknown>; mfaRequired?: boolean; error?: string }> {
   return requestJson('/itflow/config', {
     method: 'PUT',
     body: JSON.stringify(data),
@@ -192,6 +192,7 @@ export async function applyItflowMappings(data: {
   success: boolean;
   mappingResult?: { assetsMovedDeletedOld?: number; [key: string]: unknown };
   syncResult?: Record<string, unknown>;
+  mfaRequired?: boolean;
   error?: string;
 }> {
   return requestJson('/itflow/mappings', {
@@ -316,7 +317,7 @@ export async function fetchTopology(): Promise<{
 export async function triggerTopologyScan(
   subnet?: string,
   probeHost?: string
-): Promise<{ success: boolean }> {
+): Promise<{ success: boolean; error?: string }> {
   return requestJson('/discovery/scan', {
     method: 'POST',
     body: JSON.stringify({ subnet, probeHost }),
@@ -332,7 +333,7 @@ export async function addTopologyPort(data: {
   lldpNeighbor: string;
   switchName?: string;
   switchIp?: string;
-}): Promise<{ success: boolean; id: string }> {
+}): Promise<{ success: boolean; id: string; error?: string }> {
   return requestJson('/discovery/ports', {
     method: 'POST',
     body: JSON.stringify(data),
@@ -380,7 +381,7 @@ export async function pollNetworkAppliance(
   });
 }
 
-export async function deleteNetworkAppliance(id: string): Promise<{ success: boolean }> {
+export async function deleteNetworkAppliance(id: string): Promise<{ success: boolean; error?: string }> {
   return requestJson(`/discovery/appliances/${encodeURIComponent(id)}`, {
     method: 'DELETE',
     returnErrorPayload: true
@@ -556,7 +557,7 @@ export async function updateDocumentationArticle(
   });
 }
 
-export async function deleteDocumentationArticle(id: string): Promise<{ success: boolean }> {
+export async function deleteDocumentationArticle(id: string): Promise<{ success: boolean; error?: string }> {
   return requestJson(`/documentation/${encodeURIComponent(id)}`, {
     method: 'DELETE',
     returnErrorPayload: true
@@ -608,7 +609,7 @@ export async function testPsaIntegration(id: string): Promise<{
   });
 }
 
-export async function deletePsaIntegration(id: string): Promise<{ success: boolean }> {
+export async function deletePsaIntegration(id: string): Promise<{ success: boolean; error?: string }> {
   return requestJson(`/psa/integrations/${encodeURIComponent(id)}`, {
     method: 'DELETE',
     returnErrorPayload: true
@@ -630,7 +631,7 @@ export async function addTicketTimeEntry(
   });
 }
 
-export async function deleteTicketTimeEntry(entryId: string): Promise<{ success: boolean }> {
+export async function deleteTicketTimeEntry(entryId: string): Promise<{ success: boolean; error?: string }> {
   return requestJson(`/psa/time-entries/${encodeURIComponent(entryId)}`, {
     method: 'DELETE',
     returnErrorPayload: true
@@ -676,7 +677,7 @@ export async function updateBackupPolicy(
   });
 }
 
-export async function deleteBackupPolicy(id: string): Promise<{ success: boolean }> {
+export async function deleteBackupPolicy(id: string): Promise<{ success: boolean; error?: string }> {
   return requestJson(`/backup-policies/${encodeURIComponent(id)}`, {
     method: 'DELETE',
     returnErrorPayload: true
@@ -853,7 +854,7 @@ export async function createQbrSchedule(data: {
   });
 }
 
-export async function deleteQbrSchedule(id: string): Promise<{ success: boolean }> {
+export async function deleteQbrSchedule(id: string): Promise<{ success: boolean; error?: string }> {
   return requestJson(`/reports/qbr/schedules/${encodeURIComponent(id)}`, {
     method: 'DELETE',
     returnErrorPayload: true
@@ -897,7 +898,7 @@ export async function createBackupStorageTarget(data: {
   });
 }
 
-export async function deleteBackupStorageTarget(id: string): Promise<{ success: boolean }> {
+export async function deleteBackupStorageTarget(id: string): Promise<{ success: boolean; error?: string }> {
   return requestJson(`/backup-storage-targets/${encodeURIComponent(id)}`, {
     method: 'DELETE',
     returnErrorPayload: true

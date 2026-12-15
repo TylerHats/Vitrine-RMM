@@ -1343,8 +1343,15 @@ finally:
     py = std::max(static_cast<double>(bounds.origin.y), std::min(static_cast<double>(bounds.origin.y) + dispH - 1.0, py));
     CGPoint pt = CGPointMake(px, py);
 
+    static std::atomic<uint32_t> sMacMouseButtons{0};
     if (ev.kind == "mouse_move") {
-      if (CGEventRef cev = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, pt, kCGMouseButtonLeft)) {
+      uint32_t m = sMacMouseButtons.load(std::memory_order_relaxed);
+      CGEventType mt = kCGEventMouseMoved;
+      CGMouseButton mb = kCGMouseButtonLeft;
+      if (m & 1u) { mt = kCGEventLeftMouseDragged; mb = kCGMouseButtonLeft; }
+      else if (m & 2u) { mt = kCGEventRightMouseDragged; mb = kCGMouseButtonRight; }
+      else if (m & 4u) { mt = kCGEventOtherMouseDragged; mb = kCGMouseButtonCenter; }
+      if (CGEventRef cev = CGEventCreateMouseEvent(nullptr, mt, pt, mb)) {
         if (modFlags != 0) CGEventSetFlags(cev, modFlags);
         CGEventPost(kCGHIDEventTap, cev);
         CFRelease(cev);
@@ -1353,13 +1360,18 @@ finally:
       bool down = (ev.kind == "mouse_down");
       CGMouseButton btn = kCGMouseButtonLeft;
       CGEventType et = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+      uint32_t btnBit = 1u;
       if (ev.button == "right") {
         btn = kCGMouseButtonRight;
         et = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+        btnBit = 2u;
       } else if (ev.button == "middle") {
         btn = kCGMouseButtonCenter;
         et = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+        btnBit = 4u;
       }
+      if (down) sMacMouseButtons.fetch_or(btnBit, std::memory_order_relaxed);
+      else sMacMouseButtons.fetch_and(~btnBit, std::memory_order_relaxed);
       if (CGEventRef cev = CGEventCreateMouseEvent(nullptr, et, pt, btn)) {
         if (modFlags != 0) CGEventSetFlags(cev, modFlags);
         CGEventPost(kCGHIDEventTap, cev);
@@ -2745,6 +2757,7 @@ finally:
       rxStream.reserve(256 * 1024);
       auto startedAt = std::chrono::steady_clock::now();
       bool gotFirstFrame = false;
+      bool helperHandlesInput = false;
       ::fcntl(streamFd, F_SETFL, O_NONBLOCK);
       sendStatus(sid, "active", activeDetail, "", macDispsJson, curMacDispIdx);
 
@@ -2788,7 +2801,27 @@ finally:
           evs.swap(inputEvents);
         }
         for (const auto& ev : evs) {
-          injectMacOsInput(ev, lastFrameW, lastFrameH, activeBounds);
+          if (bidirectional && helperHandlesInput) {
+            std::string evLine = "{\"type\":\"input\",\"kind\":\"" + jsonEscape(ev.kind) +
+                "\",\"x\":" + std::to_string(ev.x) +
+                ",\"y\":" + std::to_string(ev.y) +
+                ",\"fbW\":" + std::to_string(lastFrameW) +
+                ",\"fbH\":" + std::to_string(lastFrameH) +
+                ",\"button\":\"" + jsonEscape(ev.button) + "\"" +
+                ",\"deltaY\":" + std::to_string(ev.deltaY) +
+                ",\"key\":\"" + jsonEscape(ev.key) + "\"" +
+                ",\"keyCode\":" + std::to_string(ev.keyCode) +
+                ",\"text\":\"" + jsonEscape(ev.text) + "\"" +
+                ",\"ctrl\":" + (ev.ctrl ? "true" : "false") +
+                ",\"shift\":" + (ev.shift ? "true" : "false") +
+                ",\"alt\":" + (ev.alt ? "true" : "false") +
+                ",\"meta\":" + (ev.meta ? "true" : "false") + "}\n";
+            if (!writeFdAll(streamFd, evLine.data(), evLine.size())) {
+              return gotFirstFrame;
+            }
+          } else {
+            injectMacOsInput(ev, lastFrameW, lastFrameH, activeBounds);
+          }
         }
 
         struct pollfd pfd{};
@@ -2828,6 +2861,11 @@ finally:
                 break;
               }
               if (rxStream.size() < 4u + flen) break;
+              if (flen == 8 && std::memcmp(rxStream.data() + 4, "VCAP:IN1", 8) == 0) {
+                helperHandlesInput = true;
+                rxStream.erase(rxStream.begin(), rxStream.begin() + 12);
+                continue;
+              }
               int fw = lastFrameW, fh = lastFrameH;
               if (parseJpegSofDimensions(rxStream.data() + 4, flen, fw, fh)) {
                 lastFrameW = fw;
@@ -2877,16 +2915,18 @@ finally:
           }
         }
         if (capDirOk) {
-          std::string shortSid = sanitizeId(sid, "s", 16);
-          std::string sockPath = capDir + "/cap-" + shortSid + ".sock";
-          std::string reqPath = trayDir + "/capture-req.json";
-          ::unlink(sockPath.c_str());
+          for (int laAttempt = 0; laAttempt < 2 && !stopReq && wsPtr && wsPtr->connected; ++laAttempt) {
+            std::string shortSid = sanitizeId(sid, "s", 16);
+            std::string sockPath = capDir + "/cap-" + shortSid + ".sock";
+            std::string reqPath = trayDir + "/capture-req.json";
+            ::unlink(sockPath.c_str());
 
-          int srvFd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-          if (srvFd >= 0) {
+            int srvFd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+            if (srvFd < 0) break;
             setFdCloexec(srvFd);
             struct sockaddr_un addr{};
             addr.sun_family = AF_UNIX;
+            bool gotFrames = false;
             if (sockPath.size() < 100 && sockPath.size() < sizeof(addr.sun_path)) {
               std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sockPath.c_str());
               if (::bind(srvFd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0 &&
@@ -2930,29 +2970,29 @@ finally:
                   ::close(srvFd);
                   srvFd = -1;
 
-                  bool gotFrames = false;
                   if (clientFd >= 0) {
                     gotFrames = pumpFramedMacStream(
                         clientFd, true, 4500, "macOS interactive ScreenCaptureKit (LaunchAgent) + CGEventPost stream active");
                     ::close(clientFd);
                   }
-                  ::unlink(reqPath.c_str());
-                  ::unlink(sockPath.c_str());
-                  if (gotFrames || stopReq) return;
                 } else {
                   ::close(srvFd);
                   srvFd = -1;
-                  ::unlink(sockPath.c_str());
                 }
               } else {
                 ::close(srvFd);
                 srvFd = -1;
-                ::unlink(sockPath.c_str());
               }
             } else {
               ::close(srvFd);
               srvFd = -1;
             }
+            ::unlink(reqPath.c_str());
+            ::unlink(sockPath.c_str());
+            if (stopReq || !wsPtr || !wsPtr->connected) return;
+            if (!gotFrames) break;  // Helper could not connect or stream; fall through to subprocess / screencapture fallback
+            // LaunchAgent helper disconnected mid-session; brief delay and re-accept once before falling back
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
           }
         }
       }

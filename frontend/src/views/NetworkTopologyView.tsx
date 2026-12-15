@@ -115,6 +115,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
 
   const [loading, setLoading] = useState(true);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [portModalError, setPortModalError] = useState<string | null>(null);
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const mountedRef = useRef(true);
 
@@ -377,7 +378,11 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     setScanning(true);
     setErrorBanner(null);
     try {
-      await triggerTopologyScan();
+      const res = await triggerTopologyScan();
+      if (!res.success) {
+        setErrorBanner(res.error || 'Failed to execute subnet sweep.');
+        return;
+      }
       setScanMsg('ARP, LLDP & SNMPv3 local agent probe sweep complete.');
       await loadTopology();
       scheduleTimer(() => setScanMsg(null), 4000);
@@ -471,19 +476,29 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     e.preventDefault();
     if (!newPort.trim() || !newNeighbor.trim()) return;
     setErrorBanner(null);
+    setPortModalError(null);
     try {
-      await addTopologyPort({
+      const res = await addTopologyPort({
         port: newPort.trim(),
         vlan: newVlan,
         speed: newSpeed,
         status: 'Up',
         lldpNeighbor: newNeighbor.trim()
       });
+      if (!res.success) {
+        const msg = res.error || 'Failed to map switch port.';
+        setPortModalError(msg);
+        setErrorBanner(msg);
+        return;
+      }
       await loadTopology();
       setShowAddPort(false);
+      setPortModalError(null);
       setNewNeighbor('');
     } catch (err: unknown) {
-      setErrorBanner(err instanceof Error ? err.message : 'Failed to map switch port.');
+      const msg = err instanceof Error ? err.message : 'Failed to map switch port.';
+      setPortModalError(msg);
+      setErrorBanner(msg);
     }
   };
 
@@ -1015,14 +1030,19 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
       </div>
 
       {showAddPort && (
-        <div className="modal-overlay" onClick={() => setShowAddPort(false)}>
+        <div className="modal-overlay" onClick={() => { setShowAddPort(false); setPortModalError(null); }}>
           <div className="glass-modal" style={{ maxWidth: '460px', padding: '1.5rem' }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
               <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>Map Switch Port Neighbor</h3>
-              <button className="btn-glass btn-icon" onClick={() => setShowAddPort(false)}>
+              <button className="btn-glass btn-icon" onClick={() => { setShowAddPort(false); setPortModalError(null); }}>
                 <X size={16} />
               </button>
             </div>
+            {portModalError && (
+              <div style={{ padding: '0.65rem 0.85rem', marginBottom: '0.85rem', borderRadius: '8px', background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.35)', color: 'var(--accent-danger)', fontSize: '0.8rem' }}>
+                {portModalError}
+              </div>
+            )}
             <form onSubmit={handleAddPort} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.85rem' }}>
                 <div>

@@ -9,16 +9,34 @@ interface AmtSolTerminalProps {
   deviceId: string;
   hostname: string;
   amtToken?: string | null;
+  initialReconnectAttempt?: number;
+  onReconnectAttemptChange?: (attempt: number) => void;
+  onRequestFreshToken?: () => void;
 }
 
 /**
  * Hardware Serial-Over-LAN (SOL) terminal bridged via `/ws/amt-sol/:deviceId`
  * to `@xterm/xterm` for BIOS Setup, EFI shells, and headless serial recovery.
  */
-export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostname, amtToken }) => {
+export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({
+  deviceId,
+  hostname,
+  amtToken,
+  initialReconnectAttempt = 0,
+  onReconnectAttemptChange,
+  onRequestFreshToken
+}) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const termRef = useRef<XTerm | null>(null);
+  const onRequestFreshTokenRef = useRef(onRequestFreshToken);
+  const onReconnectAttemptChangeRef = useRef(onReconnectAttemptChange);
+  const initialAttemptRef = useRef(initialReconnectAttempt);
+  useEffect(() => {
+    onRequestFreshTokenRef.current = onRequestFreshToken;
+    onReconnectAttemptChangeRef.current = onReconnectAttemptChange;
+    initialAttemptRef.current = initialReconnectAttempt;
+  }, [onRequestFreshToken, onReconnectAttemptChange, initialReconnectAttempt]);
   const [retrySeq, setRetrySeq] = useState(0);
   const [bootingBios, setBootingBios] = useState(false);
   const [solStatus, setSolStatus] = useState<{ state: string; transport: string; detail: string }>({
@@ -34,7 +52,7 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
     let cancelled = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let reconnectAttempt = 0;
+    let reconnectAttempt = Math.max(0, initialAttemptRef.current || 0);
 
     setSolStatus({
       state: 'connecting',
@@ -103,6 +121,7 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
       ws.onopen = () => {
         if (!cancelled) {
           reconnectAttempt = 0;
+          onReconnectAttemptChangeRef.current?.(0);
         }
       };
 
@@ -118,6 +137,7 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
               const dt = String(msg.detail || '');
               if (st === 'connected') {
                 reconnectAttempt = 0;
+                onReconnectAttemptChangeRef.current?.(0);
               }
               setSolStatus({
                 state: st,
@@ -158,6 +178,7 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
         }
         const delayMs = Math.min(30000, 1000 * Math.pow(2, reconnectAttempt));
         reconnectAttempt += 1;
+        onReconnectAttemptChangeRef.current?.(reconnectAttempt);
         setSolStatus((prev) => ({
           ...prev,
           state: 'disconnected',
@@ -166,7 +187,11 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
         reconnectTimer = setTimeout(() => {
           if (!cancelled) {
             setSolStatus((prev) => ({ ...prev, state: 'connecting' }));
-            void connectSol();
+            if (onRequestFreshTokenRef.current) {
+              onRequestFreshTokenRef.current();
+            } else {
+              void connectSol();
+            }
           }
         }, delayMs);
       };
@@ -254,7 +279,18 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({ deviceId, hostna
           <button type="button" className="btn-glass" style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }} onClick={handleSendCad}>
             <ShieldAlert size={12} /> Serial Del
           </button>
-          <button type="button" className="btn-glass btn-primary" style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }} onClick={() => setRetrySeq((s) => s + 1)}>
+          <button
+            type="button"
+            className="btn-glass btn-primary"
+            style={{ padding: '0.2rem 0.55rem', fontSize: '0.71rem' }}
+            onClick={() => {
+              if (onRequestFreshToken) {
+                onRequestFreshToken();
+              } else {
+                setRetrySeq((s) => s + 1);
+              }
+            }}
+          >
             <RefreshCw size={12} /> Reconnect SOL
           </button>
         </div>

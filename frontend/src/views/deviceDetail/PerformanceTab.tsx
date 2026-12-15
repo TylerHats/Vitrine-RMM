@@ -71,7 +71,15 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
           </h3>
           <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
             {telemetryHistory?.sampleCount
-              ? `${telemetryHistory.sampleCount} persisted samples in selected window • Last check-in ${new Date(telemetryHistory.current?.last_seen || device.last_seen).toLocaleString()}`
+              ? (() => {
+                  const rawTs = String(telemetryHistory.current?.last_seen || device.last_seen || '').trim();
+                  const norm = rawTs.includes('T') ? rawTs : rawTs.replace(' ', 'T');
+                  const withTz = norm && !/([zZ]|[+-]\d{2}:?\d{2})$/.test(norm) ? `${norm}Z` : norm;
+                  const ts = withTz ? new Date(withTz).getTime() : NaN;
+                  return Number.isNaN(ts)
+                    ? `${telemetryHistory.sampleCount} persisted samples in selected window`
+                    : `${telemetryHistory.sampleCount} persisted samples in selected window • Last check-in ${new Date(ts).toLocaleString()}`;
+                })()
               : 'Waiting for endpoint telemetry samples'}
           </span>
         </div>

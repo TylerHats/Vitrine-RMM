@@ -45,6 +45,8 @@ export async function revealDeviceBitlockerKey(id: string): Promise<{
   bitlocker_key?: string | null;
   bitlocker_status?: string;
   mfaRequired?: boolean;
+  approvalRequired?: boolean;
+  message?: string;
   error?: string;
 }> {
   return requestJson(`/devices/${encodeURIComponent(id)}/bitlocker`, {
@@ -66,7 +68,7 @@ export async function toggleQuarantine(
 export async function fetchLapsPassword(
   id: string,
   reveal: boolean
-): Promise<LapsCredential & { mfaRequired?: boolean; error?: string }> {
+): Promise<LapsCredential & { mfaRequired?: boolean; approvalRequired?: boolean; message?: string; error?: string }> {
   return requestJson(`/devices/${encodeURIComponent(id)}/laps?reveal=${reveal}`, {
     returnErrorPayload: true
   });
@@ -75,7 +77,7 @@ export async function fetchLapsPassword(
 export async function rotateLapsPassword(
   id: string,
   reveal = false
-): Promise<LapsCredential & { mfaRequired?: boolean; error?: string }> {
+): Promise<LapsCredential & { mfaRequired?: boolean; approvalRequired?: boolean; message?: string; error?: string }> {
   return requestJson(`/devices/${encodeURIComponent(id)}/laps/rotate`, {
     method: 'POST',
     body: JSON.stringify({ reveal }),
@@ -724,6 +726,7 @@ export async function offboardDevice(
       lifecycleState?: 'active' | 'pending_offboard' | 'archived';
       newLifecycleState?: 'active' | 'pending_offboard' | 'archived';
       queued?: boolean;
+      approvalRequired?: boolean;
       lapsActionTaken?: string;
       message?: string;
       error?: string;

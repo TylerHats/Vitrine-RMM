@@ -2324,11 +2324,21 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
 
   server.post('/api/remote-sessions/:sessionId/stop', async (request, reply) => {
     const { sessionId } = request.params as { sessionId: string };
+    const user = request.auth?.user;
+    if (!isTechnicianOrAbove(user?.role) || !hasUserPermission(user, 'remote:connect')) {
+      return reply.status(403).send({ error: 'Technician role and remote:connect permission required.' });
+    }
     const sess = mediaHub.getSession(sessionId);
     if (!sess) {
       return { success: true, saved: false };
     }
     if (!ensureDeviceTenantAccess(request, reply, sess.deviceId).allowed) return reply;
+    if (!isSuperAdminRole(user?.role) && sess.ownerUserId && sess.ownerUserId !== user?.id) {
+      return reply.status(403).send({
+        success: false,
+        error: 'Only the session owner or an MSP Super Admin may stop this remote session.'
+      });
+    }
     const res = await mediaHub.closeMediaSession(sessionId, 'Closed by technician');
     return { success: true, ...res };
   });
@@ -2345,6 +2355,12 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     }
     const access = ensureDeviceTenantAccess(request, reply, sess.deviceId);
     if (!access.allowed) return reply;
+    if (!isSuperAdminRole(user?.role) && sess.ownerUserId && sess.ownerUserId !== user?.id) {
+      return reply.status(403).send({
+        success: false,
+        error: 'Only the session owner or an MSP Super Admin may control recording for this session.'
+      });
+    }
 
     const body = (request.body || {}) as { action?: 'start' | 'pause' | 'resume' | 'stop' };
     const action = body.action;

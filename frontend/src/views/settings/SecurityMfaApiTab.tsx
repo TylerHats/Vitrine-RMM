@@ -26,7 +26,8 @@ export const SecurityMfaApiTab: React.FC<SecurityMfaApiTabProps> = ({
   tenants,
   refreshResources,
   requestConfirm,
-  requestMfaRetry
+  requestMfaRetry,
+  onSettingsUpdated
 }) => {
   const [showMfaSecret, setShowMfaSecret] = useState(false);
   const [confirmTotpCode, setConfirmTotpCode] = useState('');
@@ -236,7 +237,10 @@ export const SecurityMfaApiTab: React.FC<SecurityMfaApiTabProps> = ({
         setSiemAnchorNotice(res.error || 'Failed to save SIEM & Audit Anchor settings.');
         return;
       }
-      if (res.settings) applySettingsSnapshot(res.settings);
+      if (res.settings) {
+        applySettingsSnapshot(res.settings);
+        onSettingsUpdated?.(res.settings);
+      }
       setSiemAuthHeader('');
       setAuditAnchorAuth('');
       setClearSiemAuth(false);
@@ -256,7 +260,17 @@ export const SecurityMfaApiTab: React.FC<SecurityMfaApiTabProps> = ({
     setSiemAnchorNotice(null);
     setSiemAnchorNoticeIsError(false);
     try {
-      const res = await testSiemDelivery();
+      const testPayload: Partial<Settings> = {
+        siem_endpoint_url: siemEndpointUrl.trim(),
+        siem_format: siemFormat,
+        siem_allow_self_signed: siemAllowSelfSigned ? 1 : 0
+      };
+      if (clearSiemAuth) {
+        testPayload.siem_auth_header = '';
+      } else if (siemAuthHeader.trim()) {
+        testPayload.siem_auth_header = siemAuthHeader.trim();
+      }
+      const res = await testSiemDelivery(testPayload);
       if (res.mfaRequired) {
         requestMfaRetry({
           title: 'Step-Up MFA: Test WORM SIEM Delivery',

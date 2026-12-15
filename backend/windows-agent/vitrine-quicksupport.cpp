@@ -115,7 +115,7 @@ static bool qsDockBar(HWND hWnd, const std::string& pos) {
 // Called inside an elevated copy of VitrineAgent-QuickSupport (--install-service). Turns the
 // QuickSupport session into a standard managed device by running the standard installer with a
 // one-time token the server issues for this session.
-static bool isValidSafeQsDirArg(const std::wstring& dir) {
+static bool isSyntacticallySafeQsDirArg(const std::wstring& dir) {
   if (dir.empty() || dir.size() >= MAX_PATH) return false;
   for (wchar_t ch : dir) {
     if (ch == L'"' || ch < 0x20 || ch == L'|' || ch == L'<' || ch == L'>' || ch == L'*' || ch == L'?') {
@@ -125,7 +125,13 @@ static bool isValidSafeQsDirArg(const std::wstring& dir) {
   if (dir.rfind(L"\\\\", 0) == 0) return false;
   if (dir.find(L"..") != std::wstring::npos) return false;
   if (dir.size() < 3 || dir[1] != L':' || (dir[2] != L'\\' && dir[2] != L'/')) return false;
-  return isSafeDirectoryNoReparse(dir);
+  // Trailing backslash inside --qs-dir "..." escapes the closing quote in CommandLineToArgvW.
+  if (dir.back() == L'\\') return false;
+  return true;
+}
+
+static bool isValidSafeQsDirArg(const std::wstring& dir) {
+  return isSyntacticallySafeQsDirArg(dir) && isSafeDirectoryNoReparse(dir);
 }
 
 static bool isRegularNonReparseFile(const std::wstring& filePath) {
@@ -760,7 +766,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nCmdShow
       if (wantPromote) params += L"--install-service ";
       if (wantCompanion && !wantPromote) params += L"--user-mode ";
       if (!qsDirArg.empty()) {
-        if (!isValidSafeQsDirArg(qsDirArg) || !isRegularNonReparseFile(joinPath(qsDirArg, L"agent-identity.json"))) {
+        // Syntactic validation only before UAC elevation: the UAC-filtered typed-admin token may
+        // not have permission to traverse the standard user's %LOCALAPPDATA% profile yet; the
+        // elevated child re-validates reparse points and file attributes under High integrity.
+        if (!isSyntacticallySafeQsDirArg(qsDirArg)) {
           if (argv) LocalFree(argv);
           return 2;
         }
@@ -796,6 +805,43 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nCmdShow
         }
         CloseHandle(sei.hProcess);
       }
+      return static_cast<int>(code);
+    }
+    // If CreateProcessWithLogonW already started us elevated (e.g., built-in Administrator or UAC
+    // disabled) for an elevated --user-mode session, launch a detached worker and exit 0 so the
+    // non-elevated caller never blocks for 120s waiting on the persistent session process.
+    if (wantConsentElevate && isWinProcessElevated() && wantCompanion && !wantPromote) {
+      if (!qsDirArg.empty() &&
+          (!isValidSafeQsDirArg(qsDirArg) || !isRegularNonReparseFile(joinPath(qsDirArg, L"agent-identity.json")))) {
+        if (argv) LocalFree(argv);
+        return 2;
+      }
+      wchar_t self[MAX_PATH]{};
+      GetModuleFileNameW(nullptr, self, MAX_PATH);
+      std::wstring cmd = L"\"" + std::wstring(self) + L"\" --user-mode";
+      if (!qsDirArg.empty()) {
+        cmd += L" --qs-dir \"";
+        cmd += qsDirArg;
+        cmd += L"\"";
+      }
+      std::vector<wchar_t> cmdMut(cmd.begin(), cmd.end());
+      cmdMut.push_back(L'\0');
+      STARTUPINFOW dsi{};
+      dsi.cb = sizeof(dsi);
+      PROCESS_INFORMATION dpi{};
+      if (argv) LocalFree(argv);
+      if (!CreateProcessW(nullptr, cmdMut.data(), nullptr, nullptr, FALSE,
+                          CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS,
+                          nullptr, nullptr, &dsi, &dpi)) {
+        return static_cast<int>(GetLastError() ? GetLastError() : 1);
+      }
+      CloseHandle(dpi.hThread);
+      DWORD code = 0;
+      WaitForSingleObject(dpi.hProcess, 3000);
+      DWORD st = STILL_ACTIVE;
+      GetExitCodeProcess(dpi.hProcess, &st);
+      if (st != STILL_ACTIVE) code = st;
+      CloseHandle(dpi.hProcess);
       return static_cast<int>(code);
     }
     if (argv) LocalFree(argv);

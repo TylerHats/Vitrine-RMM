@@ -202,6 +202,7 @@ export interface SecurityMfaApiTabProps {
   refreshResources: RefreshResourcesFn;
   requestConfirm: RequestConfirmFn;
   requestMfaRetry: RequestMfaRetryFn;
+  onSettingsUpdated?: (updated: Settings) => void;
 }
 
 export interface PoliciesFieldsBackupTabProps {

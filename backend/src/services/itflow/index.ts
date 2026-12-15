@@ -226,7 +226,7 @@ export async function itflowApiCall<T = any>(
   const msg = String(parsed?.message || '');
   const isEmptyListNotice =
     method === 'GET' &&
-    (/no\s+(results|clients|locations|assets|tickets|records)/i.test(msg) ||
+    (/no\s+(results|clients|locations|assets|tickets|records|resources?)/i.test(msg) ||
       (res.status === 404 && /no\s+/i.test(msg)));
 
   if (isEmptyListNotice) {
@@ -1103,12 +1103,13 @@ function mapPriorityToItflow(p?: string): string {
   return 'Medium';
 }
 
-function mapStatusToItflowCode(status?: string): number {
-  const s = String(status || 'Open').toLowerCase();
+export function mapStatusToItflowCode(status?: string): number {
+  const s = String(status || 'Open').toLowerCase().trim();
   if (s === 'closed') return 5;
   if (s === 'resolved' || s === 'completed') return 4;
-  if (s === 'in progress' || s === 'working' || s === 'active') return 2;
-  return 1;
+  if (s === 'on hold' || s === 'hold' || s === 'pending') return 3;
+  if (s === 'new') return 1;
+  return 2;
 }
 
 export async function createItflowTicket(params: {
@@ -1195,7 +1196,7 @@ function itflowTicketClientScope(ticket: any): { client_id?: number } {
 
 export async function updateItflowTicket(
   localTicketId: string,
-  patch: { subject?: string; status?: string; priority?: string }
+  patch: { subject?: string; status?: string; priority?: string; deferClose?: boolean }
 ): Promise<{ ok: boolean; error?: string }> {
   const cfg = getItflowRuntimeConfig();
   if (!cfg.enabled || !cfg.apiBase || !cfg.apiKey) return { ok: false, error: 'ITFlow disabled' };
@@ -1211,13 +1212,31 @@ export async function updateItflowTicket(
   }
 
   try {
+    const statusCode = patch.status ? mapStatusToItflowCode(patch.status) : null;
+    // When closing alongside a note (deferClose), keep ticket open for tickets/update.php
+    // because ITFlow rejects ticket_replies/create.php once closed; addItflowTicketNote calls tickets/close.php afterwards.
+    const updateStatusCode =
+      statusCode === 5 && patch.deferClose
+        ? (mapStatusToItflowCode(ticket.status) === 5 ? 4 : mapStatusToItflowCode(ticket.status))
+        : (statusCode ?? mapStatusToItflowCode(ticket.status));
     await itflowApiCall('POST', 'tickets/update.php', {
       ticket_id: Number(ticket.external_ticket_id),
       ...itflowTicketClientScope(ticket),
       ticket_subject: patch.subject || ticket.title,
       ticket_priority: mapPriorityToItflow(patch.priority || ticket.priority),
-      ticket_status: mapStatusToItflowCode(patch.status || ticket.status)
+      ticket_status: updateStatusCode
     });
+    if (statusCode === 4 && cfg.options.autoResolveClosedTickets) {
+      await itflowApiCall('POST', 'tickets/resolve.php', {
+        ticket_id: Number(ticket.external_ticket_id),
+        ...itflowTicketClientScope(ticket)
+      }).catch(() => {});
+    } else if (statusCode === 5 && !patch.deferClose && cfg.options.autoResolveClosedTickets) {
+      await itflowApiCall('POST', 'tickets/close.php', {
+        ticket_id: Number(ticket.external_ticket_id),
+        ...itflowTicketClientScope(ticket)
+      }).catch(() => {});
+    }
     db.prepare('UPDATE psa_tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(localTicketId);
     return { ok: true };
   } catch (err: any) {
@@ -1269,6 +1288,10 @@ export async function addItflowTicketNote(params: {
   const isStatusClosing = /^(resolved|closed|completed)$/i.test(String(params.status || '').trim());
   const shouldSyncStatus = Boolean(params.status) && (!isStatusClosing || cfg.options.autoResolveClosedTickets);
 
+  const targetStatusCode = shouldSyncStatus ? mapStatusToItflowCode(params.status) : null;
+  const replyAllowedStatus =
+    targetStatusCode !== null && targetStatusCode !== 1 && targetStatusCode !== 5 ? targetStatusCode : null;
+
   try {
     const replyRes = await itflowApiCall<any>('POST', 'ticket_replies/create.php', {
       ticket_id: Number(ticket.external_ticket_id),
@@ -1276,11 +1299,18 @@ export async function addItflowTicketNote(params: {
       ticket_reply: params.body,
       ticket_reply_type: noteType,
       ...(cfg.options.syncTimeEntries ? { ticket_reply_time_worked: formatSecondsAsHhMmSs(workedSec) } : {}),
-      ...(shouldSyncStatus ? { ticket_status: mapStatusToItflowCode(params.status) } : {})
+      ...(replyAllowedStatus !== null ? { ticket_status: replyAllowedStatus } : {})
     });
     const extReplyIdNum = extractItflowInsertId(replyRes, 'ticket_reply_id', 'reply_id');
     const extReplyId = extReplyIdNum > 0 ? String(extReplyIdNum) : undefined;
     db.prepare('UPDATE psa_ticket_notes SET synced_external = 1, external_reply_id = ? WHERE id = ?').run(extReplyId || null, noteId);
+    if (shouldSyncStatus && targetStatusCode === 5) {
+      // ITFlow refuses ticket_status=5 on ticket_replies/create.php and blocks replies after closing, so close after posting the note.
+      await itflowApiCall('POST', 'tickets/close.php', {
+        ticket_id: Number(ticket.external_ticket_id),
+        ...itflowTicketClientScope(ticket)
+      });
+    }
     db.prepare('UPDATE psa_tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(params.localTicketId);
     return { ok: true, noteId, syncedExternal: true, externalReplyId: extReplyId };
   } catch (err: any) {
@@ -1294,8 +1324,8 @@ export function mapItflowStatusToVitrine(rawStatus: any): string {
   if (lower === '5' || lower === 'closed') return 'Closed';
   if (lower === '4' || lower === 'resolved' || lower === 'completed') return 'Resolved';
   if (lower === '3' || lower === 'on hold' || lower === 'hold' || lower === 'pending') return 'On Hold';
-  if (lower === '2' || lower === 'working' || lower === 'in progress' || lower === 'active') return 'In Progress';
-  if (lower === '1' || lower === 'open' || lower === 'new' || !lower) return 'Open';
+  if (lower === 'working' || lower === 'in progress' || lower === 'active') return 'In Progress';
+  if (lower === '1' || lower === '2' || lower === 'open' || lower === 'new' || !lower) return 'Open';
   return s;
 }
 

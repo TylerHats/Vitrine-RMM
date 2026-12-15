@@ -58,10 +58,15 @@ const LapsModalDialog: React.FC<LapsModalProps> = ({ device, currentUser, onClos
           setShowMfa(true);
           return;
         }
-        setLapsData(data);
+        if (data.approvalRequired) {
+          setError(data.message || 'LAPS credential access queued for Dual-Control approval.');
+          return;
+        }
         if (data.error) {
           setError(data.error);
+          if (!data.accountName) return;
         }
+        setLapsData(data);
         if (reveal && isPasswordCleartext(data.password)) {
           setIsRevealed(true);
           setCountdown(900);
@@ -514,7 +519,7 @@ const LapsModalDialog: React.FC<LapsModalProps> = ({ device, currentUser, onClos
         onClose={() => setShowMfa(false)}
         onSuccess={() => {
           if (pendingActionAfterMfa === 'rotate') {
-            executeRotation(true);
+            executeRotation(device.status === 'online' && device.lifecycle_state !== 'pending_offboard');
           } else {
             loadLaps(true);
           }

@@ -92,6 +92,13 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [sessionDescriptor, setSessionDescriptor] = useState<RemoteSessionDescriptor | null>(null);
   const [settledNegotiationKey, setSettledNegotiationKey] = useState<string | null>(null);
   const [sessionRetrySeq, setSessionRetrySeq] = useState(0);
+  const [amtSolAttempt, setAmtSolAttempt] = useState(0);
+  const handleRequestFreshAmtToken = useCallback(() => {
+    setSessionRetrySeq((s) => s + 1);
+  }, []);
+  const handleAmtAttemptChange = useCallback((nextAttempt: number) => {
+    setAmtSolAttempt(nextAttempt);
+  }, []);
   const [consentGranted, setConsentGranted] = useState(() => Boolean(guestGrantId));
   const [consentCountdown, setConsentCountdown] = useState(30);
   const [consentTimeoutAction, setConsentTimeoutAction] = useState<'allow' | 'deny'>('deny');
@@ -215,12 +222,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       : sessionMode;
   const isReadOnlyMode = activeMode === 'view_only' || techViewOnly;
 
-  // Ghost Sessions and Out-of-Band Intel vPro KVM/Serial never prompt the signed-in user
+  // Ghost Sessions never prompt the signed-in user; interactive/view-only/AMT sessions follow endpoint consent policy
   const bypassesUserPrompt =
     Boolean(guestGrantId) ||
-    activeMode === 'ghost' ||
-    activeMode === 'amt_kvm' ||
-    activeMode === 'amt_sol';
+    activeMode === 'ghost';
 
   const guestConsentBlocked =
     Boolean(guestGrantId) &&
@@ -240,14 +245,15 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const activeConsentTimeoutAction = guestGrantId ? guestConsentState.timeoutAction : consentTimeoutAction;
   const activeConsentStatusDetail = guestGrantId ? guestConsentState.detail : consentStatusDetail;
 
-  // Negotiate live session only once consent requirement is resolved or exempt (Ghost Session / Intel vPro / Guest Portal)
-  const modeRequiresConsentPrompt = !guestGrantId && activeMode === 'kvm';
+  // Negotiate live session only once consent requirement is resolved or exempt (Ghost Session / Guest Portal)
+  const modeRequiresConsentPrompt = !guestGrantId && activeMode !== 'ghost';
   const readyToNegotiateSession = guestGrantId
     ? !guestConsentBlocked
     : !modeRequiresConsentPrompt || (effectiveConsentConfigLoaded && (effectiveConsentGranted || adminConsentBypassed));
   const guestApprovedReqId = guestGrantId && guestConsentState.status === 'approved' ? guestConsentState.requestId || '' : '';
   const negotiationKey = `${device.id}:${guestGrantId || ''}:${activeMode}:${sessionRetrySeq}:${consentRequestId || ''}:${guestApprovedReqId}:${adminConsentBypassed ? '1' : '0'}:${consentBypassReason || ''}`;
   const sessionLoading = readyToNegotiateSession && settledNegotiationKey !== negotiationKey;
+  const sessionNegotiated = !sessionLoading && settledNegotiationKey === negotiationKey && Boolean(sessionDescriptor?.success);
 
   useEffect(() => {
     if (!readyToNegotiateSession) return;
@@ -986,20 +992,31 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     }
   };
 
+  const safeServerUrl = sanitizeSafeUrl(sessionDescriptor?.serverUrl, false);
+  const safeServerOrigin = (() => {
+    if (!safeServerUrl) return null;
+    try {
+      return new URL(safeServerUrl).origin;
+    } catch {
+      return null;
+    }
+  })();
   const safeMeshRelayUrl = (() => {
     const sanitized = sanitizeSafeUrl(sessionDescriptor?.meshRelayUrl, true);
     if (!sanitized) return null;
     try {
       const parsed = new URL(sanitized, window.location.origin);
-      if (parsed.origin !== window.location.origin) {
-        return null;
+      if (parsed.origin === window.location.origin) {
+        return `${parsed.pathname}${parsed.search}${parsed.hash}`;
       }
-      return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+      if (safeServerOrigin && parsed.origin === safeServerOrigin) {
+        return parsed.toString();
+      }
+      return null;
     } catch {
       return null;
     }
   })();
-  const safeServerUrl = sanitizeSafeUrl(sessionDescriptor?.serverUrl, false);
   const isNativeWss =
     sessionDescriptor?.transport === 'native_wss' &&
     Boolean(sessionDescriptor?.mediaWsPath) &&
@@ -1771,10 +1788,22 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           ref={viewerStageRef}
           style={{ flex: 1, position: 'relative', background: '#070b14', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
         >
-          {activeMode === 'amt_kvm' ? (
-            <AmtKvmCanvas deviceId={device.id} hostname={device.hostname} amtToken={amtToken} />
-          ) : activeMode === 'amt_sol' ? (
-            <AmtSolTerminal deviceId={device.id} hostname={device.hostname} amtToken={amtToken} />
+          {activeMode === 'amt_kvm' && effectiveConsentGranted && sessionNegotiated && (!sessionDescriptor?.consentRequired || Boolean(amtToken)) ? (
+            <AmtKvmCanvas
+              deviceId={device.id}
+              hostname={device.hostname}
+              amtToken={amtToken}
+              onRequestFreshToken={handleRequestFreshAmtToken}
+            />
+          ) : activeMode === 'amt_sol' && effectiveConsentGranted && sessionNegotiated && (!sessionDescriptor?.consentRequired || Boolean(amtToken)) ? (
+            <AmtSolTerminal
+              deviceId={device.id}
+              hostname={device.hostname}
+              amtToken={amtToken}
+              initialReconnectAttempt={amtSolAttempt}
+              onReconnectAttemptChange={handleAmtAttemptChange}
+              onRequestFreshToken={handleRequestFreshAmtToken}
+            />
           ) : isNativeWss && effectiveConsentGranted ? (
             <>
               {/* Grouped Remote Session Control Toolbar (Theme-Aware & Organized at 1280px–1440px) */}
@@ -2473,12 +2502,18 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   </div>
                 </div>
 
-                <div style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.25)', borderRadius: '8px', padding: '0.85rem 1rem', fontSize: '0.8rem', color: 'var(--accent-danger)', lineHeight: 1.5 }}>
-                  {sessionDescriptor?.meshRelayError ||
-                    (device.status !== 'online'
-                      ? `${device.hostname} is currently ${formatDeviceStatus(device.status).toLowerCase()}. Bring the endpoint online (or use Wake-on-LAN / Power Control) before starting a remote session.`
-                      : `Unable to establish a live remote session with ${device.hostname}. Ensure the endpoint is online and the agent service is running.`)}
-                </div>
+                {sessionLoading ? (
+                  <div style={{ background: 'rgba(56, 189, 248, 0.08)', border: '1px solid rgba(56, 189, 248, 0.25)', borderRadius: '8px', padding: '0.85rem 1rem', fontSize: '0.8rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
+                    Negotiating encrypted remote session with {device.hostname}...
+                  </div>
+                ) : (
+                  <div style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.25)', borderRadius: '8px', padding: '0.85rem 1rem', fontSize: '0.8rem', color: 'var(--accent-danger)', lineHeight: 1.5 }}>
+                    {sessionDescriptor?.meshRelayError ||
+                      (device.status !== 'online'
+                        ? `${device.hostname} is currently ${formatDeviceStatus(device.status).toLowerCase()}. Bring the endpoint online (or use Wake-on-LAN / Power Control) before starting a remote session.`
+                        : `Unable to establish a live remote session with ${device.hostname}. Ensure the endpoint is online and the agent service is running.`)}
+                  </div>
+                )}
 
                 {activeMode === 'ghost' && (
                   <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>

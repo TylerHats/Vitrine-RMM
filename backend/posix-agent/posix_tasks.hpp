@@ -2,7 +2,9 @@
 
 #include "posix_common.hpp"
 #include "posix_telemetry.hpp"
+#include "../windows-agent/ed25519_verify.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <dirent.h>
@@ -15,6 +17,10 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#ifndef __APPLE__
+#include <sys/ioctl.h>
+#include <termios.h>
+#endif
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -1215,6 +1221,7 @@ inline void performSelfUninstall(
       }
     }
 #ifdef __APPLE__
+    (void)parentPid;
     std::string lctl = resolveExePath("launchctl");
     std::string helperPlist = "/Library/LaunchAgents/com." + safeSlug + ".helper.plist";
     PosixGuiSession guiSess;
@@ -1262,6 +1269,24 @@ inline void performSelfUninstall(
     if (!sctl.empty()) {
       int ec = 0; std::string so;
       runDirectTool(sctl, {"daemon-reload"}, {}, nullptr, 10, true, ec, so);
+    }
+    if (::geteuid() == 0 && !safeSlug.empty()) {
+      std::string rcSvc = resolveExePath("rc-service");
+      if (!rcSvc.empty()) {
+        int ec = 0; std::string so;
+        runDirectTool(rcSvc, {safeSlug + "-companion", "stop"}, {}, nullptr, 10, true, ec, so);
+      }
+      std::string rcUpd = resolveExePath("rc-update");
+      if (!rcUpd.empty()) {
+        int ec = 0; std::string so;
+        runDirectTool(rcUpd, {"del", safeSlug + "-companion", "default"}, {}, nullptr, 10, true, ec, so);
+      }
+      std::string initPath = "/etc/init.d/" + safeSlug + "-companion";
+      ::unlink(initPath.c_str());
+      std::string varLibDir = "/var/lib/" + safeSlug;
+      if (varLibDir != baseDir && varLibDir.rfind("/var/lib/", 0) == 0) {
+        removeTreeNoFollow(varLibDir);
+      }
     }
 #endif
     if (safeBase) {
@@ -1540,25 +1565,29 @@ inline bool verifyOtaSignature(const std::string& keyB64, const std::string& sig
   std::string key, sig;
   if (!base64DecodeStrict(trimStr(keyB64), key) || key.size() != 32) return false;
   if (!base64DecodeStrict(trimStr(sigB64), sig) || sig.size() != 64) return false;
+  std::string msg = vitrine::ed25519::buildOtaSignedMessage(sha256, version, authenticodeSigned);
   auto& ossl = OpenSslLoader::instance();
-  if (!ossl.EVP_PKEY_new_raw_public_key || !ossl.EVP_PKEY_free || !ossl.EVP_DigestVerifyInit ||
-      !ossl.EVP_DigestVerify || !ossl.EVP_MD_CTX_new || !ossl.EVP_MD_CTX_free) {
-    return false;
+  if (ossl.EVP_PKEY_new_raw_public_key && ossl.EVP_PKEY_free && ossl.EVP_DigestVerifyInit &&
+      ossl.EVP_DigestVerify && ossl.EVP_MD_CTX_new && ossl.EVP_MD_CTX_free) {
+    void* pkey = ossl.EVP_PKEY_new_raw_public_key(1087 /* EVP_PKEY_ED25519 */, nullptr,
+                                                  reinterpret_cast<const unsigned char*>(key.data()), key.size());
+    if (pkey) {
+      void* mctx = ossl.EVP_MD_CTX_new();
+      bool ok = false;
+      if (mctx && ossl.EVP_DigestVerifyInit(mctx, nullptr, nullptr, nullptr, pkey) == 1) {
+        ok = ossl.EVP_DigestVerify(mctx, reinterpret_cast<const unsigned char*>(sig.data()), sig.size(),
+                                   reinterpret_cast<const unsigned char*>(msg.data()), msg.size()) == 1;
+      }
+      if (mctx) ossl.EVP_MD_CTX_free(mctx);
+      ossl.EVP_PKEY_free(pkey);
+      return ok;
+    }
   }
-  std::string msg = "vitrine-ota-v1\n" + toLowerAscii(trimStr(sha256)) + "\n" + trimStr(version) + "\n" +
-                    (authenticodeSigned ? "1" : "0");
-  void* pkey = ossl.EVP_PKEY_new_raw_public_key(1087 /* EVP_PKEY_ED25519 */, nullptr,
-                                                reinterpret_cast<const unsigned char*>(key.data()), key.size());
-  if (!pkey) return false;
-  void* mctx = ossl.EVP_MD_CTX_new();
-  bool ok = false;
-  if (mctx && ossl.EVP_DigestVerifyInit(mctx, nullptr, nullptr, nullptr, pkey) == 1) {
-    ok = ossl.EVP_DigestVerify(mctx, reinterpret_cast<const unsigned char*>(sig.data()), sig.size(),
-                               reinterpret_cast<const unsigned char*>(msg.data()), msg.size()) == 1;
-  }
-  if (mctx) ossl.EVP_MD_CTX_free(mctx);
-  ossl.EVP_PKEY_free(pkey);
-  return ok;
+  return vitrine::ed25519::verifyEd25519Raw(
+      reinterpret_cast<const uint8_t*>(key.data()),
+      reinterpret_cast<const uint8_t*>(sig.data()),
+      reinterpret_cast<const uint8_t*>(msg.data()),
+      msg.size());
 }
 
 inline bool performPosixOtaUpdate(
@@ -1670,7 +1699,7 @@ inline void handlePosixRemoteConsentPrompt(
     bool headlessMode,
     const JsonVal& payload,
     WsClient* ws,
-    uint64_t& traySeq) {
+    std::atomic<uint64_t>& traySeq) {
   std::string reqId = payload.getStr("requestId");
   if (reqId.empty()) return;
   bool skipLocked = payload.getBool("skipWhenLocked", true);
@@ -1850,7 +1879,7 @@ inline bool executeAgentTask(
     bool headlessMode,
     const JsonVal& taskVal,
     WsClient* ws,
-    uint64_t& traySeq,
+    std::atomic<uint64_t>& traySeq,
     bool* outRestartRequested = nullptr) {
   std::string taskId = taskVal.getStr("id");
   std::string ttype = taskVal.getStr("type");
@@ -2070,7 +2099,355 @@ inline bool executeAgentTask(
   }
 
   if (ttype == "elevate_session") {
+    std::string elevAction = payload.getStr("elevationAction");
     std::string credSrc = payload.getStr("credSource", "end_user_uac");
+    if (elevAction == "promote_permanent_service") {
+      int ec = 1;
+      std::string so, se;
+      std::string adminUser = trimStr(payload.getStr("adminUsername"));
+      std::string adminPass = payload.getStr("adminPassword");
+      bool credsControlCharBad = false;
+      for (unsigned char c : adminUser) {
+        if (c < 0x20 || c == 0x7F) { credsControlCharBad = true; break; }
+      }
+      for (unsigned char c : adminPass) {
+        if (c == '\0' || c == '\r' || c == '\n') { credsControlCharBad = true; break; }
+      }
+      if (credsControlCharBad) {
+        sendTaskResult(srvUrl, token, deviceId, taskId, 1, "", "Invalid admin credential characters", "", allowSelfSigned, ws);
+        return true;
+      }
+
+      std::string osTag =
+#ifdef __APPLE__
+        "macos";
+#else
+        "linux";
+#endif
+      std::string promoBody = "{\"deviceId\":\"" + jsonEscape(deviceId) + "\",\"osType\":\"" + osTag + "\"}";
+      HttpResponse promoResp = httpPostJson(
+          srvUrl + "/api/agent/quicksupport/promote",
+          promoBody,
+          {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", token}},
+          allowSelfSigned,
+          15000);
+      JsonVal promoJson;
+      std::string instPath;
+      if (promoResp.statusCode < 200 || promoResp.statusCode >= 300 ||
+          !parseJson(promoResp.body, promoJson) || !promoJson.getBool("success", false)) {
+        sendTaskResult(srvUrl, token, deviceId, taskId, 1, "", "Server did not authorize permanent installation", "", allowSelfSigned, ws);
+        return true;
+      }
+      instPath = trimStr(promoJson.getStr("installerPath"));
+      if (instPath.empty() || instPath[0] != '/' || instPath.find("..") != std::string::npos || !isSafeHttpUrl(srvUrl + instPath)) {
+        sendTaskResult(srvUrl, token, deviceId, taskId, 1, "", "Invalid permanent installer path returned by server", "", allowSelfSigned, ws);
+        return true;
+      }
+
+      HttpResponse dl = httpGetBinary(srvUrl + instPath, {}, allowSelfSigned, 45000);
+      if (dl.statusCode < 200 || dl.statusCode >= 300 || dl.body.empty()) {
+        sendTaskResult(srvUrl, token, deviceId, taskId, 1, "", "Failed to download permanent installer from server", "", allowSelfSigned, ws);
+        return true;
+      }
+
+#ifdef __APPLE__
+      char tmpl[] = "/tmp/vitrine-promote-XXXXXX";
+      int tfd = ::mkstemp(tmpl);
+      if (tfd < 0) {
+        sendTaskResult(srvUrl, token, deviceId, taskId, 1, "", "Failed to create temporary installer file", "", allowSelfSigned, ws);
+        return true;
+      }
+      bool writeOk = true;
+      size_t written = 0;
+      while (written < dl.body.size()) {
+        ssize_t w = ::write(tfd, dl.body.data() + written, dl.body.size() - written);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { writeOk = false; break; }
+        written += static_cast<size_t>(w);
+      }
+      if (::fchmod(tfd, 0700) != 0) writeOk = false;
+      ::close(tfd);
+      std::string scriptPath(tmpl);
+      if (!writeOk) {
+        ::unlink(scriptPath.c_str());
+        sendTaskResult(srvUrl, token, deviceId, taskId, 1, "", "Failed to write temporary installer script", "", allowSelfSigned, ws);
+        return true;
+      }
+
+      if (::geteuid() == 0) {
+        runDirectTool("/bin/bash", {scriptPath}, {}, nullptr, 300, true, ec, so);
+      } else if (credSrc == "end_user_uac" || adminUser.empty() || adminPass.empty()) {
+        std::map<std::string, std::string> envVars;
+        envVars["VITRINE_PARAM_OSA"] = "do shell script \"/bin/bash " + scriptPath + "\" with administrator privileges";
+        runCommandWithTimeout("printf '%s\\n' \"$VITRINE_PARAM_OSA\" | /usr/bin/osascript -", "bash", envVars, 300, ec, so, se);
+      } else {
+        auto escapeAppleStr = [](const std::string& s) {
+          std::string out;
+          out.reserve(s.size() + 8);
+          for (char c : s) {
+            if (c == '\\' || c == '"') out.push_back('\\');
+            out.push_back(c);
+          }
+          return out;
+        };
+        std::map<std::string, std::string> envVars;
+        envVars["VITRINE_PARAM_OSA"] =
+            "do shell script \"/bin/bash " + scriptPath + "\" user name \"" +
+            escapeAppleStr(adminUser) + "\" password \"" + escapeAppleStr(adminPass) + "\" with administrator privileges";
+        runCommandWithTimeout("printf '%s\\n' \"$VITRINE_PARAM_OSA\" | /usr/bin/osascript -", "bash", envVars, 300, ec, so, se);
+      }
+      ::unlink(scriptPath.c_str());
+#else
+      auto runPromoteScriptTempFile = [&](bool usePkexec) {
+        char tmpl[] = "/tmp/vitrine-promote-XXXXXX";
+        int tfd = ::mkstemp(tmpl);
+        if (tfd < 0) {
+          se = "Failed to create temporary installer file";
+          return false;
+        }
+        bool writeOk = true;
+        size_t written = 0;
+        while (written < dl.body.size()) {
+          ssize_t w = ::write(tfd, dl.body.data() + written, dl.body.size() - written);
+          if (w < 0 && errno == EINTR) continue;
+          if (w <= 0) { writeOk = false; break; }
+          written += static_cast<size_t>(w);
+        }
+        if (::fchmod(tfd, 0700) != 0) writeOk = false;
+        ::close(tfd);
+        std::string scriptPath(tmpl);
+        if (!writeOk) {
+          ::unlink(scriptPath.c_str());
+          se = "Failed to write temporary installer script";
+          return false;
+        }
+        if (usePkexec) {
+          std::string pkBin = resolveExePath("pkexec");
+          if (!pkBin.empty()) {
+            runDirectTool(pkBin, {"/bin/bash", scriptPath}, {}, nullptr, 300, true, ec, so);
+          } else {
+            se = "pkexec not available for graphical elevation prompt";
+          }
+        } else {
+          runDirectTool("/bin/bash", {scriptPath}, {}, nullptr, 300, true, ec, so);
+        }
+        ::unlink(scriptPath.c_str());
+        return true;
+      };
+
+      if (::geteuid() == 0) {
+        runPromoteScriptTempFile(false);
+      } else if (credSrc == "end_user_uac" || adminUser.empty() || adminPass.empty()) {
+        runPromoteScriptTempFile(true);
+      } else {
+        bool validUser = !adminUser.empty() && adminUser.size() <= 64;
+        for (size_t i = 0; validUser && i < adminUser.size(); ++i) {
+          unsigned char uc = static_cast<unsigned char>(adminUser[i]);
+          bool okCh = std::isalnum(uc) || uc == '_' || (i > 0 && (uc == '.' || uc == '-'));
+          if (!okCh) validUser = false;
+        }
+        if (!validUser) {
+          se = "Invalid admin username";
+        } else {
+          struct passwd* curPw = ::getpwuid(::geteuid());
+          bool sameUser = (curPw && curPw->pw_name && adminUser == curPw->pw_name);
+          std::string suBin = resolveExePath("su");
+          std::string sudoBin = resolveExePath("sudo");
+          if ((!sameUser && adminUser != "root" && (suBin.empty() || sudoBin.empty())) ||
+              (adminUser == "root" && suBin.empty()) ||
+              (sameUser && sudoBin.empty())) {
+            se = "Required privilege elevation binary (su/sudo) not found";
+          } else {
+            int inPipe[2] = {-1, -1};
+            int masterFd = ::posix_openpt(O_RDWR | O_NOCTTY);
+            if (masterFd < 0 || ::grantpt(masterFd) != 0 || ::unlockpt(masterFd) != 0 || ::pipe(inPipe) != 0) {
+              if (masterFd >= 0) ::close(masterFd);
+              if (inPipe[0] >= 0) ::close(inPipe[0]);
+              if (inPipe[1] >= 0) ::close(inPipe[1]);
+              se = "Failed to allocate elevation PTY";
+            } else {
+              char slaveName[128]{};
+              if (::ptsname_r(masterFd, slaveName, sizeof(slaveName)) != 0 || slaveName[0] == '\0') {
+                ::close(masterFd);
+                ::close(inPipe[0]);
+                ::close(inPipe[1]);
+                se = "Failed to resolve elevation slave PTY";
+              } else {
+                pid_t cpid = ::fork();
+                if (cpid == 0) {
+                  ::close(masterFd);
+                  ::close(inPipe[1]);
+                  ::setsid();
+                  int slaveFd = ::open(slaveName, O_RDWR);
+                  if (slaveFd < 0) ::_exit(127);
+                  ::ioctl(slaveFd, TIOCSCTTY, 0);
+                  ::dup2(inPipe[0], STDIN_FILENO);
+                  ::dup2(slaveFd, STDOUT_FILENO);
+                  ::dup2(slaveFd, STDERR_FILENO);
+                  if (inPipe[0] > STDERR_FILENO) ::close(inPipe[0]);
+                  if (slaveFd > STDERR_FILENO) ::close(slaveFd);
+                  closeAllFdsFrom(STDERR_FILENO + 1);
+                  const char* innerCmd = "/bin/bash -c 'printf \"__VITRINE_PROMOTE_GO__\\n\" >&2; exec /bin/bash -s'";
+                  const char* suSudoCmd = "exec sudo -k /bin/bash -c 'printf \"__VITRINE_PROMOTE_GO__\\n\" >&2; exec /bin/bash -s'";
+                  if (sameUser) {
+                    const char* argv[] = {sudoBin.c_str(), "-k", "/bin/bash", "-c", "printf \"__VITRINE_PROMOTE_GO__\\n\" >&2; exec /bin/bash -s", nullptr};
+                    ::execv(sudoBin.c_str(), const_cast<char* const*>(argv));
+                  } else if (adminUser == "root") {
+                    const char* argv[] = {suBin.c_str(), "root", "-c", innerCmd, nullptr};
+                    ::execv(suBin.c_str(), const_cast<char* const*>(argv));
+                  } else {
+                    const char* argv[] = {suBin.c_str(), adminUser.c_str(), "-c", suSudoCmd, nullptr};
+                    ::execv(suBin.c_str(), const_cast<char* const*>(argv));
+                  }
+                  ::_exit(127);
+                }
+                ::close(inPipe[0]);
+                if (cpid < 0) {
+                  ::close(masterFd);
+                  ::close(inPipe[1]);
+                  se = "Failed to fork elevation process";
+                } else {
+                  setFdCloexec(masterFd);
+                  setFdCloexec(inPipe[1]);
+                  int mfFlags = ::fcntl(masterFd, F_GETFL, 0);
+                  if (mfFlags >= 0) ::fcntl(masterFd, F_SETFL, mfFlags | O_NONBLOCK);
+                  int ipFlags = ::fcntl(inPipe[1], F_GETFL, 0);
+                  if (ipFlags >= 0) ::fcntl(inPipe[1], F_SETFL, ipFlags | O_NONBLOCK);
+
+                  std::string ptyTail;
+                  std::string outAll;
+                  bool goSeen = false;
+                  size_t sentPwCount = 0;
+                  const size_t maxPwAnswers = (adminUser == "root" || sameUser) ? 1 : 2;
+                  size_t scriptOff = 0;
+                  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(300);
+                  int waitSt = 0;
+                  bool exited = false;
+                  int pwDelayMs = 0;
+
+                  while (std::chrono::steady_clock::now() < deadline) {
+                    if (goSeen && scriptOff >= dl.body.size() && inPipe[1] >= 0) {
+                      ::close(inPipe[1]);
+                      inPipe[1] = -1;
+                    }
+                    struct pollfd pfds[2]{};
+                    int nfds = 0;
+                    if (masterFd >= 0) {
+                      pfds[nfds++] = {masterFd, POLLIN, 0};
+                    }
+                    if (goSeen && inPipe[1] >= 0 && scriptOff < dl.body.size()) {
+                      pfds[nfds++] = {inPipe[1], POLLOUT, 0};
+                    }
+                    if (nfds > 0) {
+                      ::poll(pfds, static_cast<nfds_t>(nfds), 200);
+                    } else {
+                      ::usleep(50000);
+                    }
+                    if (masterFd >= 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+                      char buf[4096];
+                      while (true) {
+                        ssize_t r = ::read(masterFd, buf, sizeof(buf));
+                        if (r > 0) {
+                          std::string chunk(buf, static_cast<size_t>(r));
+                          ptyTail += chunk;
+                          if (goSeen && outAll.size() < 262144) outAll += chunk;
+                          if (ptyTail.size() > 8192) ptyTail.erase(0, ptyTail.size() - 4096);
+                          if (!goSeen && ptyTail.find("__VITRINE_PROMOTE_GO__") != std::string::npos) {
+                            goSeen = true;
+                            std::fill(adminPass.begin(), adminPass.end(), '\0');
+                            adminPass.clear();
+                            size_t gp = ptyTail.find("__VITRINE_PROMOTE_GO__");
+                            std::string after = ptyTail.substr(gp + 22);
+                            if (!after.empty() && outAll.size() < 262144) outAll += after;
+                            ptyTail.clear();
+                          }
+                        } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                          ::close(masterFd);
+                          masterFd = -1;
+                          break;
+                        } else {
+                          break;
+                        }
+                      }
+                    }
+                    if (!goSeen && sentPwCount < maxPwAnswers && masterFd >= 0) {
+                      std::string lowTail = toLowerAscii(ptyTail);
+                      if (lowTail.find("assword") != std::string::npos) {
+                        if (pwDelayMs < 2) {
+                          ::usleep(120000); // wait briefly for su/sudo to disable TTY echo
+                          pwDelayMs++;
+                        }
+                        std::string pwLine = adminPass + "\n";
+                        size_t off = 0;
+                        while (off < pwLine.size()) {
+                          ssize_t w = ::write(masterFd, pwLine.data() + off, pwLine.size() - off);
+                          if (w > 0) off += static_cast<size_t>(w);
+                          else break;
+                        }
+                        std::fill(pwLine.begin(), pwLine.end(), '\0');
+                        sentPwCount++;
+                        ptyTail.clear();
+                      }
+                    }
+                    if (goSeen && inPipe[1] >= 0 && scriptOff < dl.body.size()) {
+                      while (scriptOff < dl.body.size()) {
+                        size_t rem = dl.body.size() - scriptOff;
+                        ssize_t w = ::write(inPipe[1], dl.body.data() + scriptOff, std::min<size_t>(rem, 16384));
+                        if (w > 0) scriptOff += static_cast<size_t>(w);
+                        else if (w < 0 && errno == EINTR) continue;
+                        else break;
+                      }
+                      if (scriptOff >= dl.body.size()) {
+                        ::close(inPipe[1]);
+                        inPipe[1] = -1;
+                      }
+                    }
+                    pid_t wr = ::waitpid(cpid, &waitSt, WNOHANG);
+                    if (wr == cpid) {
+                      exited = true;
+                      break;
+                    }
+                  }
+                  if (masterFd >= 0) {
+                    ::close(masterFd);
+                    masterFd = -1;
+                  }
+                  if (inPipe[1] >= 0) {
+                    ::close(inPipe[1]);
+                    inPipe[1] = -1;
+                  }
+                  if (!exited) {
+                    ::kill(cpid, SIGKILL);
+                    ::waitpid(cpid, &waitSt, 0);
+                    se = "Elevation or permanent installation timed out";
+                    ec = 1;
+                  } else if (WIFEXITED(waitSt)) {
+                    ec = WEXITSTATUS(waitSt);
+                  } else {
+                    ec = 1;
+                  }
+                  so = outAll;
+                  if (ec != 0 && se.empty()) {
+                    se = outAll.empty() ? "Authentication or permanent installation failed" : outAll;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+#endif
+      std::fill(adminPass.begin(), adminPass.end(), '\0');
+      if (ec == 0 && so.empty()) {
+        so = "PROMOTED_PERMANENT_SERVICE: re-enrolled as a standard managed device";
+      }
+      sendTaskResult(srvUrl, token, deviceId, taskId, ec, so, se, "", allowSelfSigned, ws);
+      if (ec == 0) {
+        return false;
+      }
+      return true;
+    }
+
     int ec = 1;
     std::string so, se;
     if (::geteuid() == 0) {
@@ -2358,6 +2735,10 @@ class PosixAsyncDispatcher {
     for (auto& t : toJoin) {
       if (t.joinable()) t.join();
     }
+  }
+
+  void dispatchAsync(std::function<void()> fn) {
+    spawnWorker(std::move(fn));
   }
 
   void dispatchRpcExec(const JsonVal& msg) {

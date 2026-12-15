@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { Readable } from 'stream';
 import type { FastifyRequest } from 'fastify';
 import { db, APP_VERSION } from '../../db/index.js';
-import { decryptVaultSecret, computeAgentTokenHash } from '../vault/index.js';
+import { decryptVaultSecret, computeAgentTokenHash, computeLegacyAgentTokenHash } from '../vault/index.js';
 import {
   processAgentCheckin,
   processAgentTaskResult,
@@ -22,6 +22,8 @@ const WSS_CHECKIN_WINDOW_MS = 60_000;
 const WSS_CHECKIN_MAX_PER_WINDOW = 12;
 const WSS_CHAT_WINDOW_MS = 60_000;
 const WSS_CHAT_MAX_PER_WINDOW = 30;
+const WSS_AUTH_FAIL_WINDOW_MS = 60_000;
+const WSS_AUTH_FAIL_MAX_PER_IP = 25;
 
 export interface NativeFileItem {
   name: string;
@@ -117,6 +119,7 @@ interface ActiveDownloadTransfer {
   finished: boolean;
   metaReceived: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
+  eofTimer: ReturnType<typeof setTimeout> | null;
   onMeta?: (meta: { size: number; totalSize: number; sha256?: string }) => void;
   onMetaReject?: (err: Error) => void;
 }
@@ -189,6 +192,7 @@ export class AgentSocketHub {
   private activePtys = new Map<string, ActivePtyWaiter>();
   private wssCheckinRate = new Map<string, { windowStart: number; count: number }>();
   private wssChatRate = new Map<string, { windowStart: number; count: number }>();
+  private wssAuthFailRate = new Map<string, { windowStart: number; count: number }>();
   private heartbeatTimer: ReturnType<typeof setInterval>;
 
   private isWindowRateLimited(
@@ -212,6 +216,16 @@ export class AgentSocketHub {
     }
     existing.count += 1;
     return existing.count > maxPerWindow;
+  }
+
+  private isAuthFailureRateLimited(ip: string): boolean {
+    const existing = this.wssAuthFailRate.get(ip);
+    if (!existing) return false;
+    if (Date.now() - existing.windowStart > WSS_AUTH_FAIL_WINDOW_MS) {
+      this.wssAuthFailRate.delete(ip);
+      return false;
+    }
+    return existing.count >= WSS_AUTH_FAIL_MAX_PER_IP;
   }
 
   constructor() {
@@ -352,6 +366,18 @@ export class AgentSocketHub {
     return req.ip || '127.0.0.1';
   }
 
+  public disconnectDevice(deviceId: string, code = 4010, reason = 'Device disconnected'): boolean {
+    const sess = this.sessions.get(deviceId);
+    if (!sess) return false;
+    this.cleanupSession(sess, reason, false);
+    try {
+      if (sess.socket && sess.socket.readyState <= 1) {
+        sess.socket.close(code, reason);
+      }
+    } catch {}
+    return true;
+  }
+
   private authenticateToken(
     token: string,
     deviceIdHint?: string
@@ -382,15 +408,21 @@ export class AgentSocketHub {
     }
 
     const tokenHmac = computeAgentTokenHash(token);
+    const legacyTokenHmac = computeLegacyAgentTokenHash(token);
     if (tokenHmac) {
       const indexed = db
         .prepare(
-          `SELECT ${AUTH_DEV_COLS} FROM devices WHERE agent_token_hash = ? AND COALESCE(lifecycle_state, 'active') != 'archived' LIMIT 1`
+          `SELECT ${AUTH_DEV_COLS} FROM devices WHERE (agent_token_hash = ? OR agent_token_hash = ?) AND COALESCE(lifecycle_state, 'active') != 'archived' LIMIT 1`
         )
-        .get(tokenHmac) as any;
+        .get(tokenHmac, legacyTokenHmac || tokenHmac) as any;
       if (indexed?.agent_auth_token) {
         const plain = decryptVaultSecret(indexed.agent_auth_token);
         if (plain && constantTimeEquals(plain, token)) {
+          if (indexed.agent_token_hash !== tokenHmac) {
+            try {
+              db.prepare('UPDATE devices SET agent_token_hash = ? WHERE id = ?').run(tokenHmac, indexed.id);
+            } catch {}
+          }
           return { kind: 'device', device: indexed };
         }
       }
@@ -531,7 +563,20 @@ export class AgentSocketHub {
     }
 
     if ((flags & VFT_FLAG_EOF) !== 0) {
-      this.completeDownloadTransfer(transferId);
+      if (dl.expectedSha256) {
+        this.completeDownloadTransfer(transferId);
+      } else {
+        // Agents compute streaming SHA-256 and deliver it in the trailing `ft_complete` JSON
+        // immediately after VFT_FLAG_EOF; wait briefly so checksum verification actually runs.
+        if (dl.eofTimer) clearTimeout(dl.eofTimer);
+        dl.eofTimer = setTimeout(() => {
+          dl.eofTimer = null;
+          if (!dl.finished) {
+            this.completeDownloadTransfer(transferId);
+          }
+        }, 5000);
+        if (typeof dl.eofTimer.unref === 'function') dl.eofTimer.unref();
+      }
     }
   }
 
@@ -570,6 +615,10 @@ export class AgentSocketHub {
       clearTimeout(dl.idleTimer);
       dl.idleTimer = null;
     }
+    if (dl.eofTimer) {
+      clearTimeout(dl.eofTimer);
+      dl.eofTimer = null;
+    }
     dl.onMetaReject?.(err);
     if (!dl.finished) {
       dl.finished = true;
@@ -591,6 +640,10 @@ export class AgentSocketHub {
       clearTimeout(dl.idleTimer);
       dl.idleTimer = null;
     }
+    if (dl.eofTimer) {
+      clearTimeout(dl.eofTimer);
+      dl.eofTimer = null;
+    }
 
     const computedSha = dl.hash.digest('hex');
     const targetSha = (msgSha256 || dl.expectedSha256 || '').toLowerCase();
@@ -600,7 +653,7 @@ export class AgentSocketHub {
       return;
     }
 
-    if (dl.expectedSize !== null && dl.rangeLength === undefined && dl.receivedBytes !== dl.expectedSize) {
+    if (dl.expectedSize !== null && dl.receivedBytes !== dl.expectedSize) {
       dl.finished = true;
       dl.stream.destroy(
         new VftTransferError(`VFT1 download truncated (${dl.receivedBytes} of ${dl.expectedSize} bytes received)`, false)
@@ -719,9 +772,18 @@ export class AgentSocketHub {
     const query = (req.query || {}) as Record<string, string>;
     const token = String(req.headers['x-vitrine-agent-token'] || '').trim();
     const deviceIdHint = String(req.headers['x-vitrine-device-id'] || query.deviceId || '').trim();
+    const failIp = String(req.ip || req.socket?.remoteAddress || 'unknown').trim() || 'unknown';
+
+    if (this.isAuthFailureRateLimited(failIp)) {
+      try {
+        socket.close(1008, 'Too many authentication failures');
+      } catch {}
+      return;
+    }
 
     const auth = this.authenticateToken(token, deviceIdHint || undefined);
     if (!auth) {
+      this.isWindowRateLimited(this.wssAuthFailRate, failIp, WSS_AUTH_FAIL_WINDOW_MS, WSS_AUTH_FAIL_MAX_PER_IP);
       this.sendJson(socket, { type: 'error', code: 'UNAUTHORIZED', message: 'Invalid or revoked agent token' });
       try {
         socket.close(1008, 'Unauthorized');
@@ -1013,7 +1075,10 @@ export class AgentSocketHub {
             return;
           }
           const freshDev = db.prepare('SELECT * FROM devices WHERE id = ?').get(dev.id) as any;
-          if (!freshDev) return;
+          if (!freshDev || freshDev.lifecycle_state === 'archived') {
+            this.disconnectDevice(dev.id, 4010, 'Device archived or removed');
+            return;
+          }
           const payload = (msg.payload && typeof msg.payload === 'object' ? msg.payload : msg) as any;
           if (session.variant && !payload.agentVariant) {
             payload.agentVariant = session.variant;
@@ -1390,7 +1455,8 @@ export class AgentSocketHub {
       pausedByConsumer: false,
       finished: false,
       metaReceived: false,
-      idleTimer: null
+      idleTimer: null,
+      eofTimer: null
     };
 
     const stream = new Readable({
@@ -1407,6 +1473,10 @@ export class AgentSocketHub {
           if (dl.idleTimer) {
             clearTimeout(dl.idleTimer);
             dl.idleTimer = null;
+          }
+          if (dl.eofTimer) {
+            clearTimeout(dl.eofTimer);
+            dl.eofTimer = null;
           }
           const activeSess = this.sessions.get(deviceId);
           if (activeSess && activeSess.socket.readyState === 1) {

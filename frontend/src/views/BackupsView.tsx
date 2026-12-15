@@ -316,6 +316,8 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
                   try {
                     const res = await runDeviceResticBackup(effectiveDeviceId, { targetId: effectiveTargetId });
                     setNotice(res.success ? `Backup ${res.status}: ${res.output?.slice(0, 120) || 'OK'}` : `Error: ${res.error || 'Backup failed'}`);
+                  } catch (err: unknown) {
+                    setNotice(`Error: ${err instanceof Error ? err.message : 'Backup failed'}`);
                   } finally {
                     setBusy(false);
                   }
@@ -331,8 +333,15 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
                   setBusy(true);
                   try {
                     const res = await fetchDeviceResticSnapshots(effectiveDeviceId, effectiveTargetId);
-                    setSnapshots((res.snapshots || []) as unknown as ResticSnapshotItem[]);
-                    setNotice(`Loaded ${res.snapshots?.length || 0} snapshot(s).`);
+                    if (res.error) {
+                      setSnapshots([]);
+                      setNotice(`Error: ${res.error}`);
+                    } else {
+                      setSnapshots((res.snapshots || []) as unknown as ResticSnapshotItem[]);
+                      setNotice(`Loaded ${res.snapshots?.length || 0} snapshot(s).`);
+                    }
+                  } catch (err: unknown) {
+                    setNotice(`Error: ${err instanceof Error ? err.message : 'Failed to load snapshots'}`);
                   } finally {
                     setBusy(false);
                   }
@@ -373,8 +382,15 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
                         setSelectedFiles([]);
                         try {
                           const fRes = await fetchDeviceResticSnapshotFiles(effectiveDeviceId, s.short_id || s.id, effectiveTargetId);
-                          setSnapshotFiles(fRes.files || []);
-                          setNotice(`Indexed ${fRes.files?.length || 0} item(s) in snapshot ${s.short_id || s.id}.`);
+                          if (fRes.error) {
+                            setSnapshotFiles([]);
+                            setNotice(`Error: ${fRes.error}`);
+                          } else {
+                            setSnapshotFiles(fRes.files || []);
+                            setNotice(`Indexed ${fRes.files?.length || 0} item(s) in snapshot ${s.short_id || s.id}.`);
+                          }
+                        } catch (err: unknown) {
+                          setNotice(`Error: ${err instanceof Error ? err.message : 'Failed to browse snapshot files'}`);
                         } finally {
                           setBusy(false);
                         }
@@ -397,6 +413,8 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
                             restorePath: normalizedTarget
                           });
                           setNotice(r.success ? `✓ Snapshot restored to ${normalizedTarget}` : `Error: ${r.error || 'Restore failed'}`);
+                        } catch (err: unknown) {
+                          setNotice(`Error: ${err instanceof Error ? err.message : 'Restore failed'}`);
                         } finally {
                           setBusy(false);
                         }
@@ -438,6 +456,8 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
                             includePaths: selectedFiles
                           });
                           setNotice(r.success ? `✓ Restored ${selectedFiles.length} item(s) to ${normalizedTarget}` : `Error: ${r.error || 'Restore failed'}`);
+                        } catch (err: unknown) {
+                          setNotice(`Error: ${err instanceof Error ? err.message : 'Restore failed'}`);
                         } finally {
                           setBusy(false);
                         }

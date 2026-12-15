@@ -128,6 +128,8 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
         setUpdaterNotice(
           `⚠️ Update failed and automatically rolled back from backup (${res.preUpdateBackupId}): ${res.errorLog || res.error}`
         );
+      } else if (res.approvalRequired) {
+        setUpdaterNotice(`⏳ ${res.message || 'System update queued for Dual-Control approval.'}`);
       } else if (res.success) {
         setUpdaterNotice(
           `✓ Updated cleanly from v${res.fromVersion} to v${res.toVersion}. Pre-update backup: ${res.preUpdateBackupId || 'verified'}`

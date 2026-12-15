@@ -542,6 +542,28 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
             ovSet.add(col);
           }
         }
+        const origTrayItems = parseTrayMenuItemsFromPolicy(origPolicy);
+        if (
+          trayItemsToSave !== undefined &&
+          JSON.stringify(trayItemsToSave) !== JSON.stringify(origTrayItems ?? null)
+        ) {
+          ovSet.add('tray_menu_items_json');
+        }
+        const origBannerComparable = origPolicy.banner_config ?? null;
+        if (
+          committedBannerCfg !== undefined &&
+          committedBannerCfg !== null &&
+          JSON.stringify(committedBannerCfg) !== JSON.stringify(origBannerComparable)
+        ) {
+          ovSet.add('banner_config_json');
+        }
+        if (
+          editRec.laps_static_password !== undefined &&
+          String(editRec.laps_static_password || '') !== '' &&
+          editRec.laps_static_password !== origRec.laps_static_password
+        ) {
+          ovSet.add('laps_static_password');
+        }
         const inheritConsentCols = [
           'require_remote_consent',
           'consent_timeout_sec',
@@ -628,8 +650,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         tray_support_url: editingPolicy.tray_support_url !== undefined ? safeSupportUrl || '' : undefined,
         tray_support_phone: editingPolicy.tray_support_phone ?? undefined,
         tray_support_email: editingPolicy.tray_support_email ?? undefined,
-        tray_menu_items: trayItemsToSave,
-        banner_config: committedBannerCfg ?? undefined,
+        tray_menu_items: isGlobal || ovSet.has('tray_menu_items_json') ? trayItemsToSave : undefined,
+        banner_config: isGlobal || ovSet.has('banner_config_json') ? (committedBannerCfg ?? undefined) : undefined,
         companion_auto_deploy:
           editingPolicy.companion_auto_deploy === undefined || editingPolicy.companion_auto_deploy === null
             ? undefined

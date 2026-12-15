@@ -17,6 +17,7 @@ import {
   invalidateSecurityHeaderCaches as bumpSecurityHeaderCacheEpoch
 } from './routes/api/middleware.js';
 import {
+  isHttpsRequest,
   extractAuthContext,
   isSessionTokenActive,
   getAuthEpoch,
@@ -175,16 +176,16 @@ export function invalidateSecurityHeaderCaches(): void {
   cachedCspResult = null;
 }
 
-function isHttpsRequest(req: FastifyRequest): boolean {
-  if (req.protocol === 'https') return true;
+function resolveEffectiveRequestHost(req: Pick<FastifyRequest, 'headers'>): string | undefined {
   if (process.env.VITRINE_TRUST_PROXY === 'true') {
-    const fwdProto = String(req.headers['x-forwarded-proto'] || '')
+    const fwdHost = String(req.headers['x-forwarded-host'] || '')
       .split(',')[0]
-      .trim()
-      .toLowerCase();
-    if (fwdProto === 'https') return true;
+      .trim();
+    if (fwdHost && /^[a-zA-Z0-9.:[\]-]+$/.test(fwdHost)) {
+      return fwdHost;
+    }
   }
-  return false;
+  return req.headers.host;
 }
 
 function resolveExpectedCorsProto(req: FastifyRequest): 'https:' | 'http:' | undefined {
@@ -383,6 +384,9 @@ async function startServer() {
     try {
       const rbRes = await systemUpdaterService.executeRollback({
         backupId: bootWatchdog.data?.backupId || undefined,
+        backupFilePath: bootWatchdog.data?.backupFilePath || undefined,
+        backupSha256: bootWatchdog.data?.backupSha256 || undefined,
+        backupPassphraseEnc: bootWatchdog.data?.backupPassphraseEnc || undefined,
         targetCommit: bootWatchdog.data?.fromCommit,
         actorUsername: 'watchdog'
       });
@@ -436,7 +440,7 @@ async function startServer() {
       const expectedProto = resolveExpectedCorsProto(req);
       cb(null, {
         origin: (origin, originCb) => {
-          if (isAllowedCorsOrigin(origin, req.headers.host, expectedProto)) {
+          if (isAllowedCorsOrigin(origin, resolveEffectiveRequestHost(req), expectedProto)) {
             originCb(null, true);
           } else {
             originCb(null, false);
@@ -485,7 +489,7 @@ async function startServer() {
   // ============================================================================
   server.get('/ws/terminal', { websocket: true }, (rawSocket, req) => {
     const socket = (rawSocket as any).socket || rawSocket;
-    if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, req.headers.host, resolveExpectedCorsProto(req))) {
+    if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, resolveEffectiveRequestHost(req), resolveExpectedCorsProto(req))) {
       try {
         socket.close(1008, 'Cross-origin WebSocket rejected');
       } catch {}
@@ -1108,7 +1112,7 @@ async function startServer() {
   // ============================================================================
   server.get('/ws/telemetry', { websocket: true }, (rawSocket, req) => {
     const socket = (rawSocket as any).socket || rawSocket;
-    if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, req.headers.host, resolveExpectedCorsProto(req))) {
+    if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, resolveEffectiveRequestHost(req), resolveExpectedCorsProto(req))) {
       try {
         socket.close(1008, 'Cross-origin WebSocket rejected');
       } catch {}
@@ -1361,7 +1365,7 @@ async function startServer() {
   // ============================================================================
   server.get('/ws/proxy-selftest', { websocket: true }, (rawSocket, req) => {
     const socket = (rawSocket as any).socket || rawSocket;
-    if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, req.headers.host, resolveExpectedCorsProto(req))) {
+    if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, resolveEffectiveRequestHost(req), resolveExpectedCorsProto(req))) {
       try {
         socket.close(1008, 'Cross-origin WebSocket rejected');
       } catch {}
@@ -1417,7 +1421,7 @@ async function startServer() {
   // ============================================================================
   server.get('/ws/media/:sessionId', { websocket: true }, (rawSocket, req) => {
     const socket = (rawSocket as any).socket || rawSocket;
-    if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, req.headers.host, resolveExpectedCorsProto(req))) {
+    if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, resolveEffectiveRequestHost(req), resolveExpectedCorsProto(req))) {
       try {
         socket.close(1008, 'Cross-origin WebSocket rejected');
       } catch {}
@@ -1616,7 +1620,8 @@ async function startServer() {
         mediaHub.forwardViewerMessage(sessionId, raw, {
           isGuest: Boolean(authorizedGuest),
           viewOnly: viewOnlyEffective,
-          isGhostPermitted: Boolean(isGhostPermitted)
+          isGhostPermitted: Boolean(isGhostPermitted),
+          actor: authedUser?.username
         });
       } catch {}
     });
@@ -1638,7 +1643,7 @@ async function startServer() {
     mode: AmtWsMode
   ): { socket: any; deviceId: string; sessionTokenHash: string } | null => {
     const socket = (rawSocket as any).socket || rawSocket;
-    if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, req.headers.host, resolveExpectedCorsProto(req))) {
+    if (!isAllowedCorsOrigin(req.headers.origin as string | undefined, resolveEffectiveRequestHost(req), resolveExpectedCorsProto(req))) {
       try {
         socket.close(1008, 'Cross-origin WebSocket rejected');
       } catch {}
@@ -1849,6 +1854,9 @@ async function startServer() {
       try {
         await systemUpdaterService.executeRollback({
           backupId: bootWatchdog.data?.backupId || undefined,
+          backupFilePath: bootWatchdog.data?.backupFilePath || undefined,
+          backupSha256: bootWatchdog.data?.backupSha256 || undefined,
+          backupPassphraseEnc: bootWatchdog.data?.backupPassphraseEnc || undefined,
           targetCommit: bootWatchdog.data?.fromCommit,
           actorUsername: 'watchdog'
         });

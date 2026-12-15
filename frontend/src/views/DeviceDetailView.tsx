@@ -930,6 +930,8 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
       if (res.success) {
         setRevealedBitlockerKey(res.bitlocker_key || null);
         setIsBitlockerRevealed(true);
+      } else if (res.approvalRequired) {
+        setBitlockerError(res.message || 'Recovery key reveal queued for Dual-Control approval.');
       } else {
         setBitlockerError(res.error || 'Unable to reveal BitLocker recovery key.');
       }
@@ -948,6 +950,8 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
       if (res.success) {
         setRevealedBitlockerKey(res.bitlocker_key || null);
         setIsBitlockerRevealed(true);
+      } else if (res.approvalRequired) {
+        setBitlockerError(res.message || 'Recovery key reveal queued for Dual-Control approval.');
       } else {
         setBitlockerError(res.error || 'Unable to reveal BitLocker recovery key.');
       }
@@ -1417,6 +1421,9 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
               `✓ ${res.message || 'Endpoint offboarding processed.'} (LAPS Action: ${res.lapsActionTaken || 'policy default'})`
             );
             onRefreshFleet?.();
+          } else if (res.approvalRequired) {
+            setShowOffboardCard(true);
+            setOffboardNotice(`⏳ ${res.message || 'Endpoint offboarding queued for Dual-Control approval.'}`);
           } else {
             setShowOffboardCard(true);
             setOffboardNotice(`Error: ${res.error || 'Unable to offboard device.'}`);
@@ -1576,9 +1583,15 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
     try {
       const res = await provisionDeviceAmt(device.id);
       if (res.success) {
-        setAmtNotice(
-          'Intel vPro / AMT activated. Out-of-band power control, hardware KVM, and BIOS access are now unlocked.'
-        );
+        if (res.probeOnly || res.amt_provisioned === false) {
+          setAmtNotice(
+            res.message || 'Intel MEI hardware detected, but full Intel AMT activation is not yet completed on this host.'
+          );
+        } else {
+          setAmtNotice(
+            res.message || 'Intel vPro / AMT activated. Out-of-band power control, hardware KVM, and BIOS access are now unlocked.'
+          );
+        }
       } else {
         setAmtNotice(`vPro / AMT provisioning failed: ${res.error || 'Unknown error'}`);
       }
