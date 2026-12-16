@@ -33,10 +33,6 @@ jobs:
       commit: ${{ steps.vars.outputs.commit }}
       tag: ${{ steps.vars.outputs.tag }}
       dockerhub_available: ${{ steps.creds.outputs.available }}
-      push_repos: ${{ steps.creds.outputs.push_repos }}
-      ghcr_tags: ${{ steps.ghcr_meta.outputs.tags }}
-      dockerhub_tags: ${{ steps.dh_meta.outputs.tags }}
-      labels: ${{ steps.ghcr_meta.outputs.labels }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,44 +70,10 @@ jobs:
         run: |
           if [ -n "$DH_USER" ] && [ -n "$DH_PASS" ]; then
             echo "available=true" >> "$GITHUB_OUTPUT"
-            {
-              echo "push_repos<<EOF"
-              echo "${{ env.GHCR_IMAGE }}"
-              echo "docker.io/${{ env.DOCKER_IMAGE }}"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "push_repos=${{ env.GHCR_IMAGE }}" >> "$GITHUB_OUTPUT"
             echo "::notice::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets not set in GitHub Actions; pushing to GHCR only."
           fi
-
-      - name: Generate GHCR metadata & tags
-        id: ghcr_meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.GHCR_IMAGE }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/TylerHats/Vitrine-RMM
-          tags: |
-            type=semver,pattern={{version}},value=${{ steps.vars.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.vars.outputs.tag }},enable=${{ !contains(steps.vars.outputs.tag, '-') }}
-            type=semver,pattern={{major}},value=${{ steps.vars.outputs.tag }},enable=${{ !contains(steps.vars.outputs.tag, '-') }}
-            type=raw,value=latest,enable=${{ !contains(steps.vars.outputs.tag, '-') }}
-
-      - name: Generate Docker Hub metadata & tags
-        id: dh_meta
-        if: steps.creds.outputs.available == 'true'
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: docker.io/${{ env.DOCKER_IMAGE }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/TylerHats/Vitrine-RMM
-          tags: |
-            type=semver,pattern={{version}},value=${{ steps.vars.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.vars.outputs.tag }},enable=${{ !contains(steps.vars.outputs.tag, '-') }}
-            type=semver,pattern={{major}},value=${{ steps.vars.outputs.tag }},enable=${{ !contains(steps.vars.outputs.tag, '-') }}
-            type=raw,value=latest,enable=${{ !contains(steps.vars.outputs.tag, '-') }}
 
   build-arch:
     name: Build, Scan & Push (${{ matrix.arch }})
@@ -177,14 +139,24 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Generate OCI labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.GHCR_IMAGE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/TylerHats/Vitrine-RMM
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
+
       - name: Push ${{ matrix.platform }} manifest by digest
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: ${{ matrix.platform }}
-          labels: ${{ needs.prepare.outputs.labels }}
-          tags: ${{ needs.prepare.outputs.push_repos }}
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ needs.prepare.outputs.dockerhub_available == 'true' && format('{0}{1}docker.io/{2}', env.GHCR_IMAGE, fromJSON('"\n"'), env.DOCKER_IMAGE) || env.GHCR_IMAGE }}
           build-args: |
             VITRINE_GIT_COMMIT=${{ needs.prepare.outputs.commit }}
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
@@ -198,6 +170,7 @@ jobs:
           DIGEST_VAL: ${{ steps.push.outputs.digest }}
           ARCH_NAME: ${{ matrix.arch }}
         run: |
+          [ -n "$DIGEST_VAL" ] || { echo "Missing digest output" >&2; exit 1; }
           mkdir -p /tmp/docker-digests
           printf '%s' "$DIGEST_VAL" > "/tmp/docker-digests/digest-${ARCH_NAME}.txt"
 
@@ -248,10 +221,37 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Generate GHCR metadata & tags
+        id: ghcr_meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.GHCR_IMAGE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/TylerHats/Vitrine-RMM
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }},enable=${{ !contains(needs.prepare.outputs.tag, '-') }}
+            type=semver,pattern={{major}},value=${{ needs.prepare.outputs.tag }},enable=${{ !contains(needs.prepare.outputs.tag, '-') }}
+            type=raw,value=latest,enable=${{ !contains(needs.prepare.outputs.tag, '-') }}
+
+      - name: Generate Docker Hub metadata & tags
+        id: dh_meta
+        if: needs.prepare.outputs.dockerhub_available == 'true'
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: docker.io/${{ env.DOCKER_IMAGE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/TylerHats/Vitrine-RMM
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }},enable=${{ !contains(needs.prepare.outputs.tag, '-') }}
+            type=semver,pattern={{major}},value=${{ needs.prepare.outputs.tag }},enable=${{ !contains(needs.prepare.outputs.tag, '-') }}
+            type=raw,value=latest,enable=${{ !contains(needs.prepare.outputs.tag, '-') }}
+
       - name: Merge multi-arch OCI manifest index (GHCR)
         id: merge_ghcr
         env:
-          GHCR_TAGS: ${{ needs.prepare.outputs.ghcr_tags }}
+          GHCR_TAGS: ${{ steps.ghcr_meta.outputs.tags }}
           GHCR_REPO: ${{ env.GHCR_IMAGE }}
         run: |
           set -euo pipefail
@@ -265,7 +265,8 @@ jobs:
             TAG_ARGS+=(-t "$t")
           done <<< "$GHCR_TAGS"
           docker buildx imagetools create "${TAG_ARGS[@]}" "${GHCR_REPO}@${AMD64_DIGEST}" "${GHCR_REPO}@${ARM64_DIGEST}"
-          INDEX_DIGEST="$(docker buildx imagetools inspect "$FIRST_TAG" --format '{{json .Manifest}}' | jq -r '.digest')"
+          INDEX_DIGEST="$(docker buildx imagetools inspect "$FIRST_TAG" --format '{{json .Manifest}}' | jq -r '.digest // .Digest')"
+          [ -n "$INDEX_DIGEST" ] && [ "$INDEX_DIGEST" != "null" ] || { echo "Missing GHCR index digest" >&2; exit 1; }
           echo "digest=${INDEX_DIGEST}" >> "$GITHUB_OUTPUT"
 
       - name: Attest build provenance (GHCR)
@@ -279,7 +280,7 @@ jobs:
         id: merge_dh
         if: needs.prepare.outputs.dockerhub_available == 'true'
         env:
-          DH_TAGS: ${{ needs.prepare.outputs.dockerhub_tags }}
+          DH_TAGS: ${{ steps.dh_meta.outputs.tags }}
           DH_REPO: docker.io/${{ env.DOCKER_IMAGE }}
         run: |
           set -euo pipefail
@@ -293,7 +294,8 @@ jobs:
             TAG_ARGS+=(-t "$t")
           done <<< "$DH_TAGS"
           docker buildx imagetools create "${TAG_ARGS[@]}" "${DH_REPO}@${AMD64_DIGEST}" "${DH_REPO}@${ARM64_DIGEST}"
-          INDEX_DIGEST="$(docker buildx imagetools inspect "$FIRST_TAG" --format '{{json .Manifest}}' | jq -r '.digest')"
+          INDEX_DIGEST="$(docker buildx imagetools inspect "$FIRST_TAG" --format '{{json .Manifest}}' | jq -r '.digest // .Digest')"
+          [ -n "$INDEX_DIGEST" ] && [ "$INDEX_DIGEST" != "null" ] || { echo "Missing Docker Hub index digest" >&2; exit 1; }
           echo "digest=${INDEX_DIGEST}" >> "$GITHUB_OUTPUT"
 
       - name: Attest build provenance (Docker Hub)
