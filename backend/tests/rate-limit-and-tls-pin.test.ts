@@ -116,7 +116,7 @@ test('1. Global rate limiter sets headers, enforces strict bucket 429, and isola
     const agentRes = await app.inject({
       method: 'POST',
       url: '/api/agent/checkin',
-      headers: { 'x-vitrine-agent-token': 'tok-isolated-bucket-001' },
+      headers: { 'x-vitrine-agent-token': 'test-bucket-one' },
       payload: { hostname: 'unknown-host', osType: 'linux' }
     });
     assert.notEqual(agentRes.statusCode, 429);
