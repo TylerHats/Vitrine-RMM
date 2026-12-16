@@ -1171,7 +1171,7 @@ export function buildLinuxCompanionPy(sleepSec: number): string {
     '            dl_url = str(payload.get("downloadUrl") or payload.get("url") or "").strip()',
     '            if len(expected_sha) != 64 or not dl_url:',
     '                raise ValueError("OTA update requires valid downloadUrl and 64-hex sha256")',
-    '            if not _verify_ota_sig(payload.get("signature") or payload.get("updateSignature"), expected_sha, payload.get("targetVersion") or "3.4.1", bool(payload.get("signed"))):',
+    '            if not _verify_ota_sig(payload.get("signature") or payload.get("updateSignature"), expected_sha, payload.get("targetVersion") or "3.4.2", bool(payload.get("signed"))):',
     '                raise ValueError("OTA Ed25519 signature verification failed against pinned update signing key")',
     '            if dl_url.startswith("/"):',
     '                dl_url = server_url.rstrip("/") + dl_url',

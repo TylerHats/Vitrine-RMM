@@ -2,16 +2,6 @@ import React, { useEffect, useState } from 'react';
 import { KeyRound, Mail, ArrowLeft } from 'lucide-react';
 import { requestJson } from '../services/api/client.js';
 
-/** Reads ?reset_token= or ?invite_token= from the address bar. */
-export function getPasswordLinkTokenFromUrl(): { token: string; kind: 'reset' | 'invite' } | null {
-  const p = new URLSearchParams(window.location.search);
-  const reset = p.get('reset_token');
-  if (reset) return { token: reset, kind: 'reset' };
-  const invite = p.get('invite_token');
-  if (invite) return { token: invite, kind: 'invite' };
-  return null;
-}
-
 function clearTokenFromUrl() {
   const p = new URLSearchParams(window.location.search);
   p.delete('reset_token');

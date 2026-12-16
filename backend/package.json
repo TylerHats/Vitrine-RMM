@@ -1,6 +1,6 @@
 {
   "name": "vitrine-rmm-backend",
-  "version": "3.4.1",
+  "version": "3.4.2",
   "type": "module",
   "description": "Backend control plane and native WSS agent platform for Vitrine RMM",
   "main": "dist/server.js",

@@ -1,8 +1,8 @@
 services:
   vitrine-rmm:
     # build: .
-    # Pinned to v3.4.1 for reproducible deployments; switch to :latest if tracking rolling stable releases.
-    image: tylerhats/vitrine-rmm:3.4.1
+    # Pinned to v3.4.2 for reproducible deployments; switch to :latest if tracking rolling stable releases.
+    image: tylerhats/vitrine-rmm:3.4.2
     container_name: vitrine-rmm
     ports:
       # Bound to localhost by default for reverse-proxy deployments (Nginx, Caddy, Traefik, Cloudflare Tunnel).

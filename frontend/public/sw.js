@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vitrine-rmm-cache-v3.4.1';
+const CACHE_NAME = 'vitrine-rmm-cache-v3.4.2';
 const APP_SHELL = ['/', '/index.html'];
 const NETWORK_FIRST_ASSETS = new Set(['/manifest.webmanifest', '/logo.png']);
 

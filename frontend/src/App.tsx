@@ -120,7 +120,8 @@ import {
 import './styles/theme.css';
 import './styles/components.css';
 import { resolveEnabledModules, type EnabledModulesMap } from './utils/modules.js';
-import { SetPasswordFromLinkView, ForgotPasswordView, getPasswordLinkTokenFromUrl } from './components/PasswordLinkView.js';
+import { SetPasswordFromLinkView, ForgotPasswordView } from './components/PasswordLinkView.js';
+import { getPasswordLinkTokenFromUrl } from './utils/passwordLink.js';
 
 function parseHexRgb(hex: string): [number, number, number] | null {
   const clean = hex.trim().replace(/^#/, '');

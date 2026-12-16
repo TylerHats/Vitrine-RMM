@@ -1291,7 +1291,7 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
   bool compSigned = pObj.getBool("signed", false);
   bool checkRev = pObj.getBool("checkRevocation", false);
   bool autoRb = pObj.getBool("autoRollback", true);
-  std::string targetVer = pObj.getStr("targetVersion", "3.4.1");
+  std::string targetVer = pObj.getStr("targetVersion", "3.4.2");
   std::string pinnedPubB64 =
       trimAscii(readTextFile(joinPath(selfDir, L"update-signing-key")));
 
@@ -1368,7 +1368,7 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
   DeleteFileW(oldExe.c_str());
 
   std::string pendJson =
-      "{\"previousVersion\":\"3.4.1\",\"targetVersion\":\"" +
+      "{\"previousVersion\":\"3.4.2\",\"targetVersion\":\"" +
       jsonEscape(targetVer) + "\",\"attempts\":0,\"hasTrayPrev\":" +
       std::string(hasTrayPrev ? "true" : "false") +
       ",\"autoRollback\":" + std::string(autoRb ? "true" : "false") + "}";
@@ -3584,7 +3584,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                                  sessStart, sleepSec, 101);
             ws.sendText(
                 "{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":"
-                "\"windows\",\"version\":\"3.4.1\",\"trayVersion\":\"3.4.1\","
+                "\"windows\",\"version\":\"3.4.2\",\"trayVersion\":\"3.4.2\","
                 "\"protocolVersion\":3,\"capabilities\":[\"vft1\",\"fs_"
                 "native\",\"multi_monitor\",\"autotype\"]}");
 

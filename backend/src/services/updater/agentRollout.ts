@@ -676,7 +676,7 @@ export function upsertAgentUpdatePolicy(
   const pinnedVersion =
     mode === 'pinned' ? cleanAgentSemver(input.pinned_version) || String(input.pinned_version || '').trim().slice(0, 32) || null : null;
   if (mode === 'pinned' && !pinnedVersion) {
-    throw new Error('pinned_version (e.g. 3.4.1) is required when mode is set to pinned.');
+    throw new Error('pinned_version (e.g. 3.4.2) is required when mode is set to pinned.');
   }
 
   const updateTray = input.update_tray === false || input.update_tray === 0 ? 0 : 1;
