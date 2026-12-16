@@ -44,7 +44,7 @@ Vitrine RMM is a self-hosted remote monitoring and management (RMM) platform for
 
 ## 💜 Support the Project
 
-Vitrine RMM is free and open source (GPL-3.0). If it's useful to you, or you'd like to help it get to a stable release, you can support development through [GitHub Sponsors](https://github.com/sponsors/TylerHats) *(coming soon; the Sponsors profile isn't live yet)*. Testing, bug reports and feedback help just as much.
+Vitrine RMM is free and open source (GPL-3.0). If it's useful to you, or you'd like to help it get to a stable release, you can support development through [GitHub Sponsors](https://github.com/sponsors/TylerHats). Testing, bug reports and feedback help just as much.
 
 ---
 
