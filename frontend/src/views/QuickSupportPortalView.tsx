@@ -9,7 +9,9 @@ import {
   Terminal,
   KeyRound,
   Copy,
-  Check
+  Check,
+  Info,
+  ShieldAlert
 } from 'lucide-react';
 import { createQuickSupportSession, fetchPublicPortalConfig } from '../services/api.js';
 import { PublicPortalConfig, SigningStageReport } from '../types/index.js';
@@ -475,7 +477,11 @@ export const QuickSupportPortalView: React.FC = () => {
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.78rem', fontWeight: 700, color: isLight ? '#047857' : '#34d399' }}>
                     <Terminal size={14} />
-                    <span>No-Install Portable Launch ({platform === 'macos' ? 'macOS' : 'Linux'} Terminal One-Liner or Script)</span>
+                    <span>
+                      {platform === 'macos'
+                        ? 'Recommended: Copy & Paste in Terminal (Fastest — avoids macOS Gatekeeper popups)'
+                        : 'Recommended: One-Line Terminal Launch'}
+                    </span>
                   </div>
                   {unixOneLiner && (
                     <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center' }}>
@@ -497,19 +503,242 @@ export const QuickSupportPortalView: React.FC = () => {
                             if (mountedRef.current) setCopiedCmd(false);
                           }, 2000);
                         }}
+                        style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', whiteSpace: 'nowrap', fontSize: '0.76rem', fontWeight: 600 }}
                         title="Copy terminal command"
                       >
-                        {copiedCmd ? <Check size={15} color={isLight ? '#047857' : '#34d399'} /> : <Copy size={15} />}
+                        {copiedCmd ? (
+                          <>
+                            <Check size={14} color={isLight ? '#047857' : '#34d399'} />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy size={14} />
+                            <span>Copy Command</span>
+                          </>
+                        )}
                       </button>
                     </div>
                   )}
-                  <div style={{ fontSize: '0.75rem', opacity: 0.85, lineHeight: 1.45 }}>
-                    <strong>Option 1 (Fastest):</strong> Open Terminal and paste the command above.{' '}
-                    <strong>Option 2 (Downloaded .sh):</strong> Run{' '}
-                    <code style={{ fontFamily: 'var(--font-mono)' }}>bash ~/Downloads/vitrine-quicksupport*.sh</code> in Terminal (nothing is installed permanently).
-                  </div>
                 </div>
               )}
+
+              {/* OS-Specific Step-by-Step How-To Guide */}
+              {(() => {
+                const kbdStyle: React.CSSProperties = {
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '0.74rem',
+                  padding: '0.1rem 0.4rem',
+                  borderRadius: '5px',
+                  background: isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.1)',
+                  border: isLight ? '1px solid rgba(15, 23, 42, 0.16)' : '1px solid rgba(255, 255, 255, 0.18)',
+                  fontWeight: 600
+                };
+                const titleColor = isLight ? '#0f172a' : '#f1f5f9';
+                const cardBg = isLight ? 'rgba(255, 255, 255, 0.72)' : 'rgba(15, 23, 42, 0.55)';
+                const cardBorder = isLight ? '1px solid rgba(15, 23, 42, 0.12)' : '1px solid rgba(148, 163, 184, 0.22)';
+                const warnBg = isLight ? 'rgba(245, 158, 11, 0.12)' : 'rgba(245, 158, 11, 0.14)';
+                const warnBorder = '1px solid rgba(245, 158, 11, 0.35)';
+                const warnColor = isLight ? '#92400e' : '#fcd34d';
+
+                type GuideStep = { key: string; warning?: boolean; content: React.ReactNode };
+                let guideTitle: string;
+                let steps: GuideStep[];
+
+                if (platform === 'windows') {
+                  guideTitle = 'How to Connect (Windows)';
+                  steps = [
+                    {
+                      key: 'win-dl',
+                      content: (
+                        <>
+                          Click <strong>Download Quick Support (.exe)</strong> above, then open the downloaded file from your browser&apos;s Downloads bar or your <strong>Downloads</strong> folder.
+                        </>
+                      )
+                    },
+                    ...(!sessionResult.allSigned
+                      ? [
+                          {
+                            key: 'win-smartscreen',
+                            warning: true,
+                            content: (
+                              <>
+                                <strong>If your browser or Windows shows a warning:</strong> In Edge or Chrome, click <strong>Keep</strong> (or <strong>... -&gt; Keep -&gt; Keep anyway</strong>). If Windows SmartScreen appears, click <strong>More info</strong> -&gt; <strong>Run anyway</strong>.
+                              </>
+                            )
+                          }
+                        ]
+                      : []),
+                    {
+                      key: 'win-bar',
+                      content: (
+                        <>
+                          A small <strong>{brandName}</strong> support toolbar will appear at the top of your screen — no administrator password is needed.
+                        </>
+                      )
+                    },
+                    {
+                      key: 'win-consent',
+                      content: (
+                        <>
+                          When your technician requests control, click <strong>Allow</strong> on the prompt. Click <strong>End session</strong> on the toolbar anytime to disconnect and remove all temporary files.
+                        </>
+                      )
+                    }
+                  ];
+                } else if (platform === 'macos') {
+                  guideTitle = 'How to Connect (macOS)';
+                  steps = [
+                    {
+                      key: 'mac-term',
+                      content: (
+                        <>
+                          <strong>Open Terminal:</strong> Press <kbd style={kbdStyle}>⌘ Command</kbd> + <kbd style={kbdStyle}>Space</kbd>, type <code style={kbdStyle}>Terminal</code>, and press <kbd style={kbdStyle}>Return</kbd>.
+                        </>
+                      )
+                    },
+                    {
+                      key: 'mac-run',
+                      content: (
+                        <>
+                          <strong>Start the session:</strong> Click <strong>Copy Command</strong> above, paste it into Terminal (<kbd style={kbdStyle}>⌘</kbd> + <kbd style={kbdStyle}>V</kbd>), and press <kbd style={kbdStyle}>Return</kbd>.{' '}
+                          <span style={{ opacity: 0.8 }}>
+                            (Or if you downloaded the <code style={kbdStyle}>.sh</code> file instead, run <code style={kbdStyle}>bash ~/Downloads/vitrine-quicksupport*.sh</code> in Terminal.)
+                          </span>
+                        </>
+                      )
+                    },
+                    {
+                      key: 'mac-tcc',
+                      content: (
+                        <>
+                          <strong>Allow Screen Sharing &amp; Control (macOS Privacy Settings):</strong> If macOS prompts for permissions — or if your technician cannot see or control your screen — open <strong>System Settings -&gt; Privacy &amp; Security</strong> and enable <strong>Screen Recording</strong> and <strong>Accessibility</strong> for <strong>Terminal</strong> (and <strong>VitrineHelper</strong> if listed).
+                        </>
+                      )
+                    },
+                    {
+                      key: 'mac-gatekeeper',
+                      warning: true,
+                      content: (
+                        <>
+                          <strong>If macOS shows a security warning (Gatekeeper):</strong> Open <strong>System Settings -&gt; Privacy &amp; Security</strong>, scroll down, click <strong>Open Anyway</strong>, and confirm.
+                        </>
+                      )
+                    },
+                    {
+                      key: 'mac-finish',
+                      content: (
+                        <>
+                          <strong>Approve &amp; finish:</strong> Click <strong>Allow</strong> when your technician requests control. Close the support window (or press <kbd style={kbdStyle}>Ctrl</kbd> + <kbd style={kbdStyle}>C</kbd> in Terminal) when finished — nothing is installed permanently.
+                        </>
+                      )
+                    }
+                  ];
+                } else {
+                  guideTitle = 'How to Connect (Linux)';
+                  steps = [
+                    {
+                      key: 'lin-term',
+                      content: (
+                        <>
+                          <strong>Open a Terminal:</strong> Press <kbd style={kbdStyle}>Ctrl</kbd> + <kbd style={kbdStyle}>Alt</kbd> + <kbd style={kbdStyle}>T</kbd> (or open <strong>Terminal</strong> from your application menu).
+                        </>
+                      )
+                    },
+                    {
+                      key: 'lin-run',
+                      content: (
+                        <>
+                          <strong>Start the session:</strong> Click <strong>Copy Command</strong> above, paste it into Terminal, and press <kbd style={kbdStyle}>Enter</kbd>.{' '}
+                          <span style={{ opacity: 0.8 }}>
+                            (Or if you downloaded the <code style={kbdStyle}>.sh</code> file, run <code style={kbdStyle}>bash ~/Downloads/vitrine-quicksupport*.sh</code>.)
+                          </span>
+                        </>
+                      )
+                    },
+                    {
+                      key: 'lin-finish',
+                      content: (
+                        <>
+                          <strong>Approve &amp; finish:</strong> Click <strong>Allow</strong> on the on-screen confirmation prompt when your technician connects. Close the support window (or press <kbd style={kbdStyle}>Ctrl</kbd> + <kbd style={kbdStyle}>C</kbd> in Terminal) when finished — nothing is installed permanently.
+                        </>
+                      )
+                    }
+                  ];
+                }
+
+                return (
+                  <div
+                    style={{
+                      padding: '0.95rem 1rem',
+                      borderRadius: '10px',
+                      background: cardBg,
+                      border: cardBorder,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.6rem'
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '0.45rem',
+                        fontSize: '0.82rem',
+                        fontWeight: 700,
+                        color: titleColor
+                      }}
+                    >
+                      <Info size={15} color={accent} />
+                      <span>{guideTitle}</span>
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                      {steps.map((step, idx) => (
+                        <div
+                          key={step.key}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            gap: '0.6rem',
+                            fontSize: '0.78rem',
+                            lineHeight: 1.5,
+                            padding: step.warning ? '0.55rem 0.7rem' : '0.15rem 0.1rem',
+                            borderRadius: step.warning ? '8px' : undefined,
+                            background: step.warning ? warnBg : 'transparent',
+                            border: step.warning ? warnBorder : 'none',
+                            color: step.warning ? warnColor : titleColor
+                          }}
+                        >
+                          <span
+                            style={{
+                              flexShrink: 0,
+                              width: '1.25rem',
+                              height: '1.25rem',
+                              borderRadius: '999px',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              fontSize: '0.7rem',
+                              fontWeight: 700,
+                              marginTop: '0.1rem',
+                              background: step.warning
+                                ? 'rgba(245, 158, 11, 0.25)'
+                                : isLight
+                                  ? 'rgba(2, 132, 199, 0.14)'
+                                  : 'rgba(0, 242, 254, 0.16)',
+                              color: step.warning ? warnColor : accent
+                            }}
+                          >
+                            {step.warning ? <ShieldAlert size={12} /> : idx + 1}
+                          </span>
+                          <div style={{ flex: 1 }}>{step.content}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
         </form>
