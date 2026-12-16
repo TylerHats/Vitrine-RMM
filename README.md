@@ -18,6 +18,36 @@
 
 ---
 
+## 🧪 Alpha Testers Wanted
+
+Vitrine RMM is a self-hosted remote monitoring and management (RMM) platform for MSPs, IT teams and homelabs: agent-based device management, patching, scripting, policies, remote control, QuickSupport sessions and more.
+
+> **Status: alpha.** Vitrine is under active development. **Expect bugs and breaking changes between versions, and please don't use it on production fleets or devices you can't afford to break.** Test it in a lab, on VMs or on spare machines, and keep backups.
+
+**How to try it**
+
+*   **Docker (recommended):** `git clone https://github.com/TylerHats/Vitrine-RMM.git && cd Vitrine-RMM && docker compose up -d` (see [Quick Start](#2-multi-arch-docker-compose-deployment-recommended--amd64--arm64) and [`DOCKER_README.md`](DOCKER_README.md)).
+*   **Bare metal (systemd):** `./install.sh` from the cloned repo (see [Quick Start](#3-automated-bare-metal-installation-systemd)).
+*   First-run setup needs the one-time setup code: `install.sh` prints it in its summary, and Docker prints it to the container log (`docker logs <container>`) until setup is complete.
+
+**What would help most**
+
+*   Fresh installs on different Linux distros, architectures and Docker hosts.
+*   Agent enrollment and updates on Windows and Linux test machines.
+*   SSO/OIDC with your identity provider, QuickSupport sessions, and upgrades from earlier versions.
+
+**How to report issues**
+
+*   Bugs and rough edges: open a [GitHub issue](https://github.com/TylerHats/Vitrine-RMM/issues) with your version or commit, install method (Docker or `install.sh`), OS, steps to reproduce, and relevant logs.
+*   Questions, ideas and general feedback: start a [GitHub Discussion](https://github.com/TylerHats/Vitrine-RMM/discussions).
+*   Security problems: please **don't** open a public issue. Report them privately as described in [SECURITY.md](SECURITY.md).
+
+## 💜 Support the Project
+
+Vitrine RMM is free and open source (GPL-3.0). If it's useful to you, or you'd like to help it get to a stable release, you can support development through [GitHub Sponsors](https://github.com/sponsors/TylerHats) *(coming soon; the Sponsors profile isn't live yet)*. Testing, bug reports and feedback help just as much.
+
+---
+
 ## 📸 Product Tour
 
 <p align="center">
