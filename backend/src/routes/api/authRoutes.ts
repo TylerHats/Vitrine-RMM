@@ -97,10 +97,10 @@ export function sanitizeReturnPath(raw?: string | null): string {
     const parsed = new URL(v, 'https://vitrine.invalid');
     if (parsed.origin !== 'https://vitrine.invalid') return '/';
     if (!parsed.pathname.startsWith('/') || parsed.pathname.startsWith('//')) return '/';
+    return `${parsed.pathname}${parsed.search}`;
   } catch {
     return '/';
   }
-  return v;
 }
 
 export function isSsoOnlyLocalPasswordBlocked(
@@ -213,8 +213,15 @@ export function registerAuthRoutes(server: FastifyInstance): void {
           encryptVaultSecret(result.idToken),
           current.tokenHash
         );
-        const back = sanitizeReturnPath(result.returnTo);
-        return reply.redirect(`${back}${back.includes('?') ? '&' : '?'}sso_stepup=done`);
+        const target = new URL(sanitizeReturnPath(result.returnTo), 'https://vitrine.invalid');
+        target.searchParams.set('sso_stepup', 'done');
+        const safeLocation =
+          target.origin === 'https://vitrine.invalid' &&
+          target.pathname.startsWith('/') &&
+          !target.pathname.startsWith('//')
+            ? `${target.pathname}${target.search}`
+            : '/?sso_stepup=done';
+        return reply.redirect(safeLocation);
       }
       const user = result.user;
       // A sign-in that the provider reports as fresh (auth_time within 2 minutes) unlocks

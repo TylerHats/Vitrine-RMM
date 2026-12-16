@@ -32,9 +32,10 @@ export function formatSetupCode(normalized: string): string {
 }
 
 function generateCode(): string {
-  const bytes = crypto.randomBytes(12);
   let out = '';
-  for (const b of bytes) out += CODE_ALPHABET[b % CODE_ALPHABET.length];
+  for (let i = 0; i < 12; i++) {
+    out += CODE_ALPHABET[crypto.randomInt(0, CODE_ALPHABET.length)];
+  }
   return formatSetupCode(out);
 }
 

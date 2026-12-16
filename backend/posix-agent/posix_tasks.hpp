@@ -1616,7 +1616,7 @@ inline bool performPosixOtaUpdate(
   std::string relUrl = payload.getStr("url", "/api/agent/ota-binary/" + plat);
   std::string expectedSha256 = payload.getStr("sha256");
   bool autoRb = payload.getBool("autoRollback", true);
-  std::string targetVer = payload.getStr("targetVersion", "3.3.0");
+  std::string targetVer = payload.getStr("targetVersion", "3.4.0");
 
   const std::string pinnedKey = readPinnedUpdateKey(baseDir);
   if (!pinnedKey.empty() &&
@@ -1682,7 +1682,7 @@ inline bool performPosixOtaUpdate(
   }
 
   writeTextFileAtomic(baseDir + "/ota-pending.json",
-      "{\"previousVersion\":\"3.3.0-posix\",\"targetVersion\":\"" + jsonEscape(targetVer) +
+      "{\"previousVersion\":\"3.4.0-posix\",\"targetVersion\":\"" + jsonEscape(targetVer) +
           "\",\"attempts\":0,\"hasTrayPrev\":" + std::string(hasTrayPrev ? "true" : "false") +
           ",\"autoRollback\":" + std::string(autoRb ? "true" : "false") + "}",
       0644);

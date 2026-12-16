@@ -3004,7 +3004,7 @@ export class InstallerGeneratorService {
       '            if len(expected_sha) != 64 or not re.fullmatch(r"[0-9a-f]{64}", expected_sha) or not dl_url or not same_origin:',
       '                exit_code = 1',
       '                stderr_str = "OTA update requires same-origin downloadUrl and valid 64-hex sha256."',
-      '            elif not verify_ota_sig(payload.get("signature") or payload.get("updateSignature"), expected_sha, payload.get("targetVersion") or "3.3.0", bool(payload.get("signed"))):',
+      '            elif not verify_ota_sig(payload.get("signature") or payload.get("updateSignature"), expected_sha, payload.get("targetVersion") or "3.4.0", bool(payload.get("signed"))):',
       '                exit_code = 1',
       '                stderr_str = "OTA Ed25519 signature verification failed against pinned update signing key."',
       '            else:',

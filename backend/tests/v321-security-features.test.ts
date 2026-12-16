@@ -626,7 +626,7 @@ test('5. WORM SIEM delivery formats (json/cef/splunk_hec) & External Audit Chain
     assert.equal(jsonOut.rowHash, `v2:${'b'.repeat(64)}`);
 
     const cefOut = auditMod.formatAuditEventForSiem(sampleRow, 'cef');
-    assert.ok(cefOut.startsWith('CEF:0|VitrineRMM|ControlPlane|3.3.0|'));
+    assert.ok(cefOut.startsWith(`CEF:0|VitrineRMM|ControlPlane|${dbMod.APP_VERSION}|`));
     assert.ok(cefOut.includes('Policy Updated'));
 
     const splunkOut = JSON.parse(auditMod.formatAuditEventForSiem(sampleRow, 'splunk_hec'));

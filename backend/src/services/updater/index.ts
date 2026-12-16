@@ -141,11 +141,11 @@ const BASELINE_STABLE_RELEASES: ReleaseInfo[] = [
     dockerTag: `tylerhats/vitrine-rmm:${APP_VERSION}`,
     publishedAt: new Date().toISOString(),
     schemaVersion: APP_SCHEMA_VERSION,
-    title: `Vitrine RMM v${APP_VERSION} — Native Remote Control & Theme Parity, Fast VFT1 Transfers, Dual-Channel Updater & Platform Hardening`,
+    title: `Vitrine RMM v${APP_VERSION} — Per-OS Agent Binary Slots, Single-Binary QuickSupport, Signed OTA & Security Hardening`,
     releaseNotes: `### Highlights in v${APP_VERSION} (Stable Release)
-- **Native Remote Control & Cross-OS Theme Parity**: WinUI3/HKL Autotype, multi-monitor & Session-0 SendSAS, GNOME/KDE Wayland ScreenCast + PipeWire capture, OS Dark/Light detection with Admin Policy override across Windows/Linux/macOS, interactive Ghost GUI sessions, and async-race-free server-side VP8 .webm recording.
-- **Fast VFT1 Transfers, Dual-Channel Updater & Rollout Policies**: 256 KiB WSS binary file transfers (up to 2 GiB) with HTTP Range downloads, Stable/Alpha commit parity with Pre-DB boot watchdog rollback, hierarchical agent rollout policies, and branded Windows PE SHA-256 parity.
-- **Enterprise Hardening & Modular Vault**: VITRINE_MASTER_KEY_FILE Docker Secrets, HKDF vault subkeys, v2: canonical HMAC audit logs, 22-permission RBAC, Restic restore path hardening, and 40 regression tests.`
+- **Split Control Plane & Per-OS Agent Binary Slots**: Persistent \`$DATA_DIR/agent-slots/\` slots for Windows, Linux, and macOS (Docker UI agent updates, independent Stable / \`alpha-agents\` channels, manual \`.tar.gz\` upload, \`.prev\` rollback, resilient macOS CI status, and pre-update Compatibility Warning Modal for legacy endpoints).
+- **Single-Binary QuickSupport & Ed25519 Signed OTA**: Single-binary QuickSupport launchers across Windows/Linux/macOS with optional tech-code gating and zero local LAPS creation, plus Ed25519 OTA artifact verification across all three OS families.
+- **Security, SSO & CVE Hardening (Schema v23)**: Strict RBAC path normalization, 16-byte AES-GCM tag enforcement, one-time first-run setup code (\`vitrine-setup-code\`), replay-resistant webhooks, OSV.dev Linux CVE tracking, 21 ReDoS fixes, and OIDC SSO role/JIT/password-reset protections.`
   }
 ];
 
@@ -226,7 +226,7 @@ export class SystemUpdaterService {
           if (stableOnly.length > 0) {
             this.cachedReleases = stableOnly
               .map((r: any) => {
-                const tag = String(r.tag_name || 'v3.3.0').trim();
+                const tag = String(r.tag_name || 'v3.4.0').trim();
                 const ver = tag.replace(/^v/i, '');
                 const rawTargetCommitish = String(r.target_commitish || '').trim();
                 const isHexCommitSha = /^[0-9a-f]{7,40}$/i.test(rawTargetCommitish);
