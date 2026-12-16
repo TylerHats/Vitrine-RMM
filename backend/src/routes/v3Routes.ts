@@ -179,7 +179,11 @@ function validateSafeUploadId(rawUploadId: string): string | null {
 async function ensureChunkStagingDirAsync(uploadId: string): Promise<string> {
   const safe = validateSafeUploadId(uploadId);
   if (!safe) throw new Error('Invalid uploadId');
-  const dir = path.join(DATA_DIR_PATH, 'file-staging', safe);
+  const stagingRoot = path.resolve(DATA_DIR_PATH, 'file-staging');
+  const dir = path.resolve(stagingRoot, path.basename(safe));
+  if (!dir.startsWith(stagingRoot + path.sep)) {
+    throw new Error('Invalid upload staging directory');
+  }
   await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
   return dir;
 }
@@ -187,9 +191,11 @@ async function ensureChunkStagingDirAsync(uploadId: string): Promise<string> {
 async function getExistingChunkStagingDirAsync(uploadId: string): Promise<string | null> {
   const safe = validateSafeUploadId(uploadId);
   if (!safe) return null;
-  const dir = path.join(DATA_DIR_PATH, 'file-staging', safe);
+  const stagingRoot = path.resolve(DATA_DIR_PATH, 'file-staging');
+  const dir = path.resolve(stagingRoot, path.basename(safe));
+  if (!dir.startsWith(stagingRoot + path.sep)) return null;
   try {
-    await fs.promises.access(path.join(dir, 'meta.json'), fs.constants.F_OK);
+    await fs.promises.access(path.resolve(dir, 'meta.json'), fs.constants.F_OK);
     return dir;
   } catch {
     return null;
@@ -197,9 +203,14 @@ async function getExistingChunkStagingDirAsync(uploadId: string): Promise<string
 }
 
 async function writeFileAtomic(targetPath: string, content: string | Buffer): Promise<void> {
-  const tmpPath = `${targetPath}.tmp-${crypto.randomUUID().slice(0, 8)}`;
+  const realRoot = path.resolve(DATA_DIR_PATH);
+  const resolvedTarget = path.resolve(targetPath);
+  if (!resolvedTarget.startsWith(realRoot + path.sep)) {
+    throw new Error('Refusing atomic write outside DATA_DIR_PATH');
+  }
+  const tmpPath = `${resolvedTarget}.tmp-${crypto.randomUUID().slice(0, 8)}`;
   await fs.promises.writeFile(tmpPath, content, { mode: 0o600 });
-  await fs.promises.rename(tmpPath, targetPath);
+  await fs.promises.rename(tmpPath, resolvedTarget);
 }
 
 async function sweepExpiredChunkStagingDirs(): Promise<void> {
@@ -414,10 +425,14 @@ export async function registerV3Routes(server: FastifyInstance) {
     reply.header('Content-Type', meta.contentType);
     reply.header('Content-Length', meta.size);
     reply.header('Content-Disposition', `attachment; filename="${meta.filename}"`);
+    reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Vitrine-OTA-Signed', meta.signed ? 'true' : 'false');
     if (meta.inlineBuffer) {
+      // Binary OTA attachment (never rendered HTML); filename is generated internally by resolveOtaPlatformMeta.
+      // nosemgrep: javascript.express.security.audit.xss.direct-response-write.direct-response-write
       return reply.send(meta.inlineBuffer);
     }
+    // nosemgrep: javascript.express.security.audit.xss.direct-response-write.direct-response-write
     return reply.send(fs.createReadStream(meta.filePath!));
   });
 

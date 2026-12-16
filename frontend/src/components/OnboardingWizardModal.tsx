@@ -43,6 +43,7 @@ import { MfaChallengeModal } from './MfaChallengeModal.js';
 import { IconCropModal } from './IconCropModal.js';
 import { ReverseProxySelfTestPanel } from './ReverseProxySelfTestPanel.js';
 import { SigningApiGuideBox } from './SigningApiGuideBox.js';
+import { TlsCertPinningSection } from './TlsCertPinningSection.js';
 
 function parseMeshTokenPair(raw?: string | null): {
   user: string;
@@ -195,6 +196,9 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
     quicksupport_url_path: settings.quicksupport_url_path || '/remote',
     smtp_tls: settings.smtp_tls ?? 1,
     tls_mode: settings.tls_mode || 'reverse_proxy',
+    tls_cert_pin_enabled: settings.tls_cert_pin_enabled ?? 0,
+    tls_cert_pin_sha256: settings.tls_cert_pin_sha256 ?? '',
+    tls_cert_pin_backup_sha256: settings.tls_cert_pin_backup_sha256 ?? '',
     reverse_proxy_type: settings.reverse_proxy_type || 'nginx',
     code_signing_auth_mode: settings.code_signing_auth_mode || 'none',
     code_signing_custom_header: settings.code_signing_custom_header || 'X-API-Key',
@@ -1778,6 +1782,15 @@ ingress:
                   </div>
                 )}
               </div>
+
+              <TlsCertPinningSection
+                enabled={Boolean(formData.tls_cert_pin_enabled)}
+                primaryPin={String(formData.tls_cert_pin_sha256 || '')}
+                backupPin={String(formData.tls_cert_pin_backup_sha256 || '')}
+                tlsMode={formData.tls_mode}
+                targetHint={formData.custom_domain || window.location.host}
+                onChange={(patch) => setFormData((prev) => ({ ...prev, ...patch }))}
+              />
 
               <ReverseProxySelfTestPanel
                 tlsMode={formData.tls_mode}

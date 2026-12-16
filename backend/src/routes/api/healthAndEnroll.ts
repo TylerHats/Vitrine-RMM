@@ -11,6 +11,7 @@ import {
 import { resolvePublicIpForDevice } from '../../services/agent/checkinProcessor.js';
 import { getItflowRuntimeConfig, syncDeviceAssetToItflow } from '../../services/itflow/index.js';
 import { getEnabledModules } from '../../services/modules/index.js';
+import { resolveActiveTlsPinFromSettings } from '../../utils/tlsPin.js';
 import { handleAgentCheckInOrWake } from '../../services/offboarding/index.js';
 import { recordDeviceTelemetrySample, mergeHardwareDetailsJson } from '../../services/telemetry/index.js';
 import {
@@ -713,7 +714,14 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
       quicksupport_icon_url: qsIconUrl,
       quicksupport_theme_mode: qsThemeMode,
       code_signing_enabled: Boolean(row.code_signing_enabled),
-      enabled_modules: getEnabledModules()
+      enabled_modules: getEnabledModules(),
+      ...(() => {
+        const tlsPin = resolveActiveTlsPinFromSettings(row);
+        return {
+          tlsPinnedPubKey: tlsPin.pinnedPubKey,
+          tlsAllowSelfSigned: tlsPin.allowSelfSigned
+        };
+      })()
     };
   });
 }

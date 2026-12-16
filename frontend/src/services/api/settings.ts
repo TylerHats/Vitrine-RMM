@@ -161,6 +161,8 @@ export async function generateInstaller(data: {
   downloadCommand?: string;
   installerUrl?: string;
   deployUrl?: string;
+  tlsPinnedPubKey?: string;
+  tlsAllowSelfSigned?: boolean;
   quickSupportPublicUrl?: string;
   error?: string;
 }> {
@@ -173,6 +175,8 @@ export async function generateInstaller(data: {
     packageFormat?: 'deb' | 'rpm' | 'pkg' | 'sh' | 'exe';
     packageVariant?: 'desktop' | 'headless';
     packageArch?: 'amd64' | 'arm64';
+    tlsPinnedPubKey?: string;
+    tlsAllowSelfSigned?: boolean;
     signingPipeline?: {
       allSigned: boolean;
       strictVerified: boolean;
@@ -191,13 +195,26 @@ export async function generateInstaller(data: {
   const isWin = (data.platform || 'windows') === 'windows';
   const isQuickSupport = resolvedMode === 'quicksupport';
   const winExeName = isQuickSupport ? 'QuickSupport-VitrineAgent.exe' : 'Install-VitrineAgent.exe';
+  const pin = String(res.tlsPinnedPubKey || '').trim();
+  const isHttpsDeploy = /^https:\/\//i.test(deployUrl);
+  const useTlsPin = Boolean(pin && isHttpsDeploy && /^[A-Za-z0-9+/=;]+$/.test(pin.replace(/^sha256\/\//i, 'sha256//')));
+  const pinAllowSelfSigned = Boolean(res.tlsAllowSelfSigned);
+  const insecureOpt = pinAllowSelfSigned ? '-k ' : '';
   const oneLiner = isWin
-    ? isQuickSupport
-      ? `powershell -NoProfile -Command "$p=Join-Path $env:TEMP '${winExeName}'; Invoke-WebRequest -UseBasicParsing -Uri '${deployUrl}' -OutFile $p; Start-Process -FilePath $p"`
-      : `powershell -NoProfile -Command "$p=Join-Path $env:TEMP '${winExeName}'; Invoke-WebRequest -UseBasicParsing -Uri '${deployUrl}' -OutFile $p; Start-Process -FilePath $p -ArgumentList '/S' -Wait; Remove-Item $p -Force -ErrorAction SilentlyContinue"`
-    : isQuickSupport
-      ? `(command -v curl >/dev/null 2>&1 && curl -fsSL '${deployUrl}' || wget -qO- '${deployUrl}') | bash`
-      : `(command -v curl >/dev/null 2>&1 && curl -fsSL '${deployUrl}' || wget -qO- '${deployUrl}') | sudo bash`;
+    ? useTlsPin
+      ? isQuickSupport
+        ? `powershell -NoProfile -Command "$p=Join-Path $env:TEMP '${winExeName}'; curl.exe -fsSL ${insecureOpt}--pinnedpubkey '${pin}' '${deployUrl}' -o $p; if ($LASTEXITCODE -ne 0) { throw 'TLS pin check or download failed' }; Start-Process -FilePath $p"`
+        : `powershell -NoProfile -Command "$p=Join-Path $env:TEMP '${winExeName}'; curl.exe -fsSL ${insecureOpt}--pinnedpubkey '${pin}' '${deployUrl}' -o $p; if ($LASTEXITCODE -ne 0) { throw 'TLS pin check or download failed' }; Start-Process -FilePath $p -ArgumentList '/S' -Wait; Remove-Item $p -Force -ErrorAction SilentlyContinue"`
+      : isQuickSupport
+        ? `powershell -NoProfile -Command "$p=Join-Path $env:TEMP '${winExeName}'; Invoke-WebRequest -UseBasicParsing -Uri '${deployUrl}' -OutFile $p; Start-Process -FilePath $p"`
+        : `powershell -NoProfile -Command "$p=Join-Path $env:TEMP '${winExeName}'; Invoke-WebRequest -UseBasicParsing -Uri '${deployUrl}' -OutFile $p; Start-Process -FilePath $p -ArgumentList '/S' -Wait; Remove-Item $p -Force -ErrorAction SilentlyContinue"`
+    : useTlsPin
+      ? isQuickSupport
+        ? `curl -fsSL ${insecureOpt}--pinnedpubkey '${pin}' '${deployUrl}' | bash`
+        : `curl -fsSL ${insecureOpt}--pinnedpubkey '${pin}' '${deployUrl}' | sudo bash`
+      : isQuickSupport
+        ? `(command -v curl >/dev/null 2>&1 && curl -fsSL '${deployUrl}' || wget -qO- '${deployUrl}') | bash`
+        : `(command -v curl >/dev/null 2>&1 && curl -fsSL '${deployUrl}' || wget -qO- '${deployUrl}') | sudo bash`;
   const rawQsPath = String(data.quicksupport_url_path || '/remote').trim() || '/remote';
   const normalizedQsPath = rawQsPath.startsWith('/') ? rawQsPath : `/${rawQsPath}`;
   return {
@@ -214,6 +231,8 @@ export async function generateInstaller(data: {
     downloadCommand: oneLiner,
     installerUrl: res.downloadUrl,
     deployUrl,
+    tlsPinnedPubKey: pin || undefined,
+    tlsAllowSelfSigned: pinAllowSelfSigned,
     quickSupportPublicUrl: `${window.location.origin}${normalizedQsPath}`
   };
 }
@@ -292,6 +311,8 @@ export async function createQuickSupportSession(data: {
   signingPipeline: { allSigned: boolean; strictVerified: boolean; stages: SigningStageReport[] };
   downloadUrl: string;
   deployUrl?: string;
+  tlsPinnedPubKey?: string;
+  tlsAllowSelfSigned?: boolean;
   error?: string;
 }> {
   return requestJson('/quicksupport/sessions', {

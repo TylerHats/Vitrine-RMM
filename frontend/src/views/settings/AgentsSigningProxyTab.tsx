@@ -27,6 +27,7 @@ import {
 } from '../../services/api.js';
 import { ReverseProxySelfTestPanel } from '../../components/ReverseProxySelfTestPanel.js';
 import { SigningApiGuideBox } from '../../components/SigningApiGuideBox.js';
+import { TlsCertPinningSection } from '../../components/TlsCertPinningSection.js';
 import {
   extractApiError,
   getErrorMessage,
@@ -639,6 +640,16 @@ export const AgentsSigningProxyTab: React.FC<AgentsSigningProxyTabProps> = ({
               <option value="cloudflare">Cloudflare Tunnel</option>
             </select>
           </div>
+        </div>
+        <div style={{ marginBottom: '0.85rem' }}>
+          <TlsCertPinningSection
+            enabled={Boolean(formData.tls_cert_pin_enabled)}
+            primaryPin={String(formData.tls_cert_pin_sha256 || '')}
+            backupPin={String(formData.tls_cert_pin_backup_sha256 || '')}
+            tlsMode={formData.tls_mode}
+            targetHint={formData.custom_domain || window.location.host}
+            onChange={(patch) => updateFormFields(patch)}
+          />
         </div>
         <ReverseProxySelfTestPanel
           tlsMode={formData.tls_mode}

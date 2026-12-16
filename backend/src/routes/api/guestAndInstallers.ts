@@ -20,6 +20,7 @@ import {
 import { installerGenerator } from '../../services/agent/installerGenerator.js';
 import { resolveCompiledPosixBinary } from '../../services/agent/linuxPackageBuilder.js';
 import { resolveCompiledMacosArtifacts } from '../../services/agent/macosPackageBuilder.js';
+import { resolveActiveTlsPinFromSettings } from '../../utils/tlsPin.js';
 import { agentSocketHub } from '../../services/agent/socketHub.js';
 import { mediaHub } from '../../services/media/mediaHub.js';
 import {
@@ -913,9 +914,12 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
 
     reply.header('Content-Type', pkg.contentType);
     reply.header('Content-Disposition', buildSafeContentDisposition(pkg.filename));
+    reply.header('X-Content-Type-Options', 'nosniff');
     if (osParam === 'windows') {
       reply.header('X-Vitrine-Code-Signed', pkg.signingPipeline?.signed ? 'true' : 'false');
     }
+    // Binary/script attachment (not rendered HTML); filename is strictly sanitized by buildSafeContentDisposition.
+    // nosemgrep: javascript.express.security.audit.xss.direct-response-write.direct-response-write
     return reply.send(pkg.content);
   });
 
@@ -1013,6 +1017,7 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
         qsExpiresAt
       );
       const baseUrl = resolvePublicBaseUrl(request, settings);
+      const qsModePin = resolveActiveTlsPinFromSettings(settings);
       return {
         success: true,
         mode: 'quicksupport',
@@ -1021,6 +1026,8 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
         expiresAt: qsExpiresAt,
         downloadUrl: `/api/agent/download?token=${encodeURIComponent(sessionCode)}&os=${osParam}`,
         deployUrl: `${baseUrl}/api/agent/deploy?token=${encodeURIComponent(sessionCode)}&os=${osParam}`,
+        tlsPinnedPubKey: qsModePin.pinnedPubKey,
+        tlsAllowSelfSigned: qsModePin.allowSelfSigned,
         signingPipeline: pipeline
       };
     }
@@ -1089,6 +1096,7 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
     if (osParam === 'linux') deployParams.set('format', 'sh');
     if (linuxVariant) deployParams.set('variant', linuxVariant);
 
+    const tlsPin = resolveActiveTlsPinFromSettings(settings);
     return {
       success: true,
       token: tokenId,
@@ -1099,6 +1107,8 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
       expiresAt,
       downloadUrl: `/api/agent/download?${dlParams.toString()}`,
       deployUrl: `${baseUrl}/api/agent/deploy?${deployParams.toString()}`,
+      tlsPinnedPubKey: tlsPin.pinnedPubKey,
+      tlsAllowSelfSigned: tlsPin.allowSelfSigned,
       signingPipeline: pipeline
     };
   });
@@ -1248,9 +1258,12 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
 
     reply.header('Content-Type', pkg.contentType);
     reply.header('Content-Disposition', buildSafeContentDisposition(pkg.filename));
+    reply.header('X-Content-Type-Options', 'nosniff');
     if (osParam === 'windows') {
       reply.header('X-Vitrine-Code-Signed', pkg.signingPipeline?.signed ? 'true' : 'false');
     }
+    // Binary/script attachment (not rendered HTML); filename is strictly sanitized by buildSafeContentDisposition.
+    // nosemgrep: javascript.express.security.audit.xss.direct-response-write.direct-response-write
     return reply.send(pkg.content);
   };
 
@@ -1614,11 +1627,14 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
         "UPDATE quicksupport_sessions SET platform = ?, code_signed = ?, client_name = COALESCE(NULLIF(?, ''), client_name) WHERE id = ?"
       ).run(redeemPlatform, redeemPipeline.allSigned ? 1 : 0, redeemName, techSession.id);
       const redeemBaseUrl = resolvePublicBaseUrl(request, settings);
+      const redeemPin = resolveActiveTlsPinFromSettings(settings);
       return {
         success: true,
         session: db.prepare('SELECT * FROM quicksupport_sessions WHERE id = ?').get(techSession.id),
         downloadUrl: `/api/agent/download?token=${encodeURIComponent(techSession.session_code)}&os=${redeemPlatform}`,
         deployUrl: `${redeemBaseUrl}/api/agent/deploy?token=${encodeURIComponent(techSession.session_code)}&os=${redeemPlatform}`,
+        tlsPinnedPubKey: redeemPin.pinnedPubKey,
+        tlsAllowSelfSigned: redeemPin.allowSelfSigned,
         signingPipeline: redeemPipeline
       };
     }
@@ -1664,12 +1680,15 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
     );
 
     const qsBaseUrl = resolvePublicBaseUrl(request, settings);
+    const qsPin = resolveActiveTlsPinFromSettings(settings);
 
     return {
       success: true,
       session: db.prepare('SELECT * FROM quicksupport_sessions WHERE id = ?').get(id),
       downloadUrl: `/api/agent/download?token=${encodeURIComponent(sessionCode)}&os=${platform}`,
       deployUrl: `${qsBaseUrl}/api/agent/deploy?token=${encodeURIComponent(sessionCode)}&os=${platform}`,
+      tlsPinnedPubKey: qsPin.pinnedPubKey,
+      tlsAllowSelfSigned: qsPin.allowSelfSigned,
       signingPipeline
     };
   });

@@ -2443,6 +2443,20 @@ inline bool executeAgentTask(
       }
       sendTaskResult(srvUrl, token, deviceId, taskId, ec, so, se, "", allowSelfSigned, ws);
       if (ec == 0) {
+        if (isQuickSupportBaseDir(baseDir)) {
+          std::string pkillBin = resolveExePath("pkill");
+          if (!pkillBin.empty()) {
+            int kec = 0;
+            std::string kso;
+#ifdef __APPLE__
+            runDirectTool(pkillBin, {"-f", baseDir + "/VitrineHelper"}, {}, nullptr, 5, true, kec, kso);
+#else
+            runDirectTool(pkillBin, {"-f", baseDir + "/vitrine-tray.py"}, {}, nullptr, 5, true, kec, kso);
+            runDirectTool(pkillBin, {"-f", baseDir + "/vitrine-companion.py"}, {}, nullptr, 5, true, kec, kso);
+#endif
+          }
+          removeTreeNoFollow(baseDir);
+        }
         return false;
       }
       return true;

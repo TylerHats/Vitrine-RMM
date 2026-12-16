@@ -218,6 +218,9 @@ export function sanitizeSettingsRowForResponse(row: any): any {
   copy.warrantyApiConfig = warrantySummary;
   copy.itflow_allow_self_signed = Boolean(row.itflow_allow_self_signed);
   copy.quicksupport_require_tech_code = Boolean(row.quicksupport_require_tech_code);
+  copy.tls_cert_pin_enabled = Boolean(row.tls_cert_pin_enabled);
+  copy.tls_cert_pin_sha256 = String(row.tls_cert_pin_sha256 || '');
+  copy.tls_cert_pin_backup_sha256 = String(row.tls_cert_pin_backup_sha256 || '');
   copy.meshcentral_connected = meshBridge.getStatus().connected ? 1 : 0;
   copy.backup_key_acknowledged = Boolean(copy.backup_key_acknowledged);
   copy.enabled_modules = parseEnabledModules(copy.enabled_modules_json);
@@ -391,9 +394,13 @@ export function saveValidatedBrandingRasterImage(
   if (!fs.existsSync(BRANDING_DIR_PATH)) {
     fs.mkdirSync(BRANDING_DIR_PATH, { recursive: true });
   }
+  const realBrandingRoot = fs.realpathSync(BRANDING_DIR_PATH);
   const safePrefix = filePrefix.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'branding';
-  const targetFilename = `${safePrefix}-${Date.now()}${ext}`;
-  const targetPath = path.join(BRANDING_DIR_PATH, targetFilename);
+  const targetFilename = path.basename(`${safePrefix}-${Date.now()}${ext}`);
+  const targetPath = path.resolve(realBrandingRoot, targetFilename);
+  if (!targetPath.startsWith(realBrandingRoot + path.sep)) {
+    return { ok: false, status: 400, error: 'Invalid branding asset target path.' };
+  }
   fs.writeFileSync(targetPath, outBuf);
   return { ok: true, url: `/branding/${targetFilename}` };
 }
@@ -471,6 +478,8 @@ export async function probeNetworkEndpoint(params: {
           };
           const hardTimer = setTimeout(() => finish({ days: undefined, authorized: false }), 4000);
 
+          // Intentionally skip CA verification here solely to inspect leaf certificate expiry metadata.
+          // nosemgrep: problem-based-packs.insecure-transport.js-node.bypass-tls-verification.bypass-tls-verification
           sock = tls.connect(
             {
               host: pinnedIp,
@@ -1095,6 +1104,7 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       pathname === '/api/signing/sign' ||
       pathname === '/api/code-signing/test' ||
       pathname === '/api/proxy-tls/test' ||
+      pathname === '/api/proxy-tls/extract-pin' ||
       pathname === '/api/proxy-tls/upload-probe' ||
       pathname === '/api/proxy-tls/download-probe' ||
       pathname === '/api/proxy-tls/timeout-probe' ||

@@ -516,6 +516,25 @@ export async function testProxyTlsSetup(data: {
   });
 }
 
+export async function extractProxyTlsPin(urlOrHost?: string): Promise<{
+  success: boolean;
+  pin?: string;
+  subject?: string;
+  issuer?: string;
+  validTo?: string;
+  daysRemaining?: number | null;
+  authorized?: boolean;
+  host?: string;
+  port?: number;
+  error?: string;
+}> {
+  return requestJson('/proxy-tls/extract-pin', {
+    method: 'POST',
+    body: JSON.stringify({ urlOrHost }),
+    returnErrorPayload: true
+  });
+}
+
 export async function fetchDocumentation(filters?: {
   tenant_id?: string;
   category?: string;

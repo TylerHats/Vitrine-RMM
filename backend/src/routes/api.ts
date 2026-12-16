@@ -1,4 +1,6 @@
 import type { FastifyInstance } from 'fastify';
+import rateLimit from '@fastify/rate-limit';
+import { buildGlobalRateLimitOptions, claimRateLimitRegistration } from './api/rateLimiting.js';
 import { registerParityRoutes } from './parityRoutes.js';
 import { registerV3Routes } from './v3Routes.js';
 import { registerGlobalAuthHook } from './api/middleware.js';
@@ -14,6 +16,10 @@ import { registerMeshAndBackupsRoutes } from './api/meshAndBackups.js';
 import { registerApprovalRoutes } from './api/approvalsRoutes.js';
 
 export async function registerApiRoutes(server: FastifyInstance): Promise<void> {
+  if (claimRateLimitRegistration(server)) {
+    await server.register(rateLimit, buildGlobalRateLimitOptions());
+  }
+
   // Attach the global auth, RBAC, MFA, module-gate, and CSRF hook directly on the root Fastify
   // instance (never wrapped inside server.register encapsulation) so parityRoutes and v3Routes
   // remain covered identically.

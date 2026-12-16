@@ -9,6 +9,8 @@ import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyWebsocket from '@fastify/websocket';
+import rateLimit from '@fastify/rate-limit';
+import { buildGlobalRateLimitOptions, claimRateLimitRegistration } from '../src/routes/api/rateLimiting.js';
 import WebSocket from 'ws';
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vitrine-test-remed-'));
@@ -209,6 +211,9 @@ test.before(async () => {
   // Ephemeral WebSocket server matching server.ts /ws/agent & /ws/media/:sessionId auth gates
   wsApp = Fastify();
   await wsApp.register(fastifyWebsocket);
+  if (claimRateLimitRegistration(wsApp)) {
+    await wsApp.register(rateLimit, buildGlobalRateLimitOptions());
+  }
   wsApp.get('/ws/agent', { websocket: true }, (rawSocket, req) => {
     const socket = (rawSocket as any).socket || rawSocket;
     socketHubMod.agentSocketHub.handleConnection(socket, req);

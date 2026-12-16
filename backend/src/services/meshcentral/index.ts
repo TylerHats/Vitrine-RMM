@@ -5007,11 +5007,31 @@ print(json.dumps(items[:60]))'; echo "__VJ_END__"`;
         });
         if (isAllowedDir) {
           const dataDir = resolvedCfg.endsWith('.json') ? path.dirname(resolvedCfg) : resolvedCfg;
-          const nedbPath = path.join(dataDir, 'meshcentral.db');
-          if (fs.existsSync(nedbPath)) {
-            const stat = fs.lstatSync(nedbPath);
-            if (!stat.isSymbolicLink() && stat.isFile() && stat.size <= 50 * 1024 * 1024) {
-              const lines = fs.readFileSync(nedbPath, 'utf8').split(/\r?\n/);
+          const realDataDir = fs.realpathSync(dataDir);
+          const nedbCandidate = path.resolve(realDataDir, 'meshcentral.db');
+          if (
+            nedbCandidate.startsWith(realDataDir + path.sep) &&
+            path.basename(nedbCandidate) === 'meshcentral.db' &&
+            fs.existsSync(nedbCandidate)
+          ) {
+            const stat = fs.lstatSync(nedbCandidate);
+            const realNedb = fs.realpathSync(nedbCandidate);
+            const realNedbInsideAllowed = allowedRoots.some((r) => {
+              try {
+                const rr = fs.existsSync(r) ? fs.realpathSync(r) : path.resolve(r);
+                return realNedb.startsWith(rr + path.sep);
+              } catch {
+                return false;
+              }
+            });
+            if (
+              !stat.isSymbolicLink() &&
+              stat.isFile() &&
+              stat.size <= 50 * 1024 * 1024 &&
+              realNedbInsideAllowed &&
+              path.basename(realNedb) === 'meshcentral.db'
+            ) {
+              const lines = fs.readFileSync(realNedb, 'utf8').split(/\r?\n/);
               const meshMap = new Map<string, MeshGroup>();
               const agentMap = new Map<string, DiscoveredMeshAgent>();
 

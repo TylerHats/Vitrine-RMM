@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { db, DATA_DIR_PATH, APP_VERSION } from '../../db/index.js';
 import { CodeSigningService } from '../signing/index.js';
 import { safeOutboundFetch } from '../vault/index.js';
+import { resolveActiveTlsPinFromSettings } from '../../utils/tlsPin.js';
 import {
   buildStampedWindowsPe,
   resolveBrandingIconBuffer,
@@ -376,12 +377,14 @@ export class InstallerGeneratorService {
     const strictVerify = Boolean(settings.code_signing_enabled && (settings.code_signing_strict_verify ?? 1));
     const allowSelfSignedTls = Boolean(
       options.allowSelfSignedTls ??
-        (meshServerRow?.allow_self_signed != null
-          ? Boolean(meshServerRow.allow_self_signed)
-          : settings.meshcentral_allow_self_signed != null
-            ? Boolean(settings.meshcentral_allow_self_signed)
-            : meshServerUrl.includes('127.0.0.1'))
+        (settings.tls_mode === 'self_signed' ||
+          (meshServerRow?.allow_self_signed != null
+            ? Boolean(meshServerRow.allow_self_signed)
+            : settings.meshcentral_allow_self_signed != null
+              ? Boolean(settings.meshcentral_allow_self_signed)
+              : meshServerUrl.includes('127.0.0.1')))
     );
+    const tlsPinnedPubKey = resolveActiveTlsPinFromSettings(settings).pinnedPubKey;
 
     return {
       settings,
@@ -411,6 +414,7 @@ export class InstallerGeneratorService {
       lapsAccountName,
       strictVerify,
       allowSelfSignedTls,
+      tlsPinnedPubKey,
       resolvedTrayBrand,
       resolvedTrayIconUrl,
       resolvedTrayTheme,
@@ -772,6 +776,7 @@ export class InstallerGeneratorService {
         lapsAutoCreate: ctx.lapsAutoCreate,
         lapsAccountName: ctx.lapsAccountName,
         allowSelfSignedTls: ctx.allowSelfSignedTls,
+        tlsPinnedPubKey: ctx.tlsPinnedPubKey,
         telemetryIntervalSec: ctx.telemetryIntervalSec
       });
       companionHash = crypto.createHash('sha256').update(linuxSrc, 'utf8').digest('hex');
@@ -799,6 +804,7 @@ export class InstallerGeneratorService {
         lapsAutoCreate: ctx.lapsAutoCreate,
         lapsAccountName: ctx.lapsAccountName,
         allowSelfSignedTls: ctx.allowSelfSignedTls,
+        tlsPinnedPubKey: ctx.tlsPinnedPubKey,
         telemetryIntervalSec: ctx.telemetryIntervalSec
       });
       companionHash = crypto.createHash('sha256').update(macSrc, 'utf8').digest('hex');
@@ -962,6 +968,7 @@ export class InstallerGeneratorService {
         lapsAutoCreate: ctx.lapsAutoCreate,
         lapsAccountName: ctx.lapsAccountName,
         allowSelfSignedTls: ctx.allowSelfSignedTls,
+        tlsPinnedPubKey: ctx.tlsPinnedPubKey,
         telemetryIntervalSec: ctx.telemetryIntervalSec
       });
 
@@ -998,6 +1005,7 @@ export class InstallerGeneratorService {
         lapsAutoCreate: ctx.lapsAutoCreate,
         lapsAccountName: ctx.lapsAccountName,
         allowSelfSignedTls: ctx.allowSelfSignedTls,
+        tlsPinnedPubKey: ctx.tlsPinnedPubKey,
         telemetryIntervalSec: ctx.telemetryIntervalSec
       });
 
@@ -1166,7 +1174,8 @@ export class InstallerGeneratorService {
       ].join('\r\n');
     }
 
-    const telemetryIntervalSec = Math.max(10, Math.min(3600, Number(eff?.telemetryIntervalSec ?? 30)));
+    const tlsPinnedPubKey = resolveActiveTlsPinFromSettings(settings).pinnedPubKey;
+    const telemetryIntervalSec = Math.max(10, Math.min(3600, Math.round(Number(eff?.telemetryIntervalSec ?? 30))));
     const full =
       options.os === 'linux'
         ? this.generateLinuxInstaller({
@@ -1190,6 +1199,7 @@ export class InstallerGeneratorService {
             lapsAutoCreate: 0,
             lapsAccountName: 'LocalAdmin',
             allowSelfSignedTls,
+            tlsPinnedPubKey,
             skipMeshAgentDownload: true,
             targetDeviceId: options.deviceId,
             telemetryIntervalSec
@@ -1215,6 +1225,7 @@ export class InstallerGeneratorService {
             lapsAutoCreate: 0,
             lapsAccountName: 'LocalAdmin',
             allowSelfSignedTls,
+            tlsPinnedPubKey,
             skipMeshAgentDownload: true,
             targetDeviceId: options.deviceId,
             telemetryIntervalSec
@@ -1371,6 +1382,7 @@ export class InstallerGeneratorService {
       `TRAY_ENABLED=${quoteBashLiteral(!isHeadless && ctx.resolvedTrayEnabled !== false ? '1' : '0')}`,
       `HEADLESS=${quoteBashLiteral(isHeadless ? '1' : '0')}`,
       `INSECURE_FLAG=${quoteBashLiteral(ctx.allowSelfSignedTls ? '--insecure' : '')}`,
+      `TLS_PINNED_PUBKEY=${quoteBashLiteral(ctx.tlsPinnedPubKey || '')}`,
       `TARGET_DEV_ID=${quoteBashLiteral(ctx.targetDeviceId || '')}`,
       `AGENT_VARIANT=${quoteBashLiteral(isHeadless ? 'posix-headless' : 'posix-desktop')}`,
       '',
@@ -1445,7 +1457,11 @@ export class InstallerGeneratorService {
       '  fi',
       '  if command -v python3 >/dev/null 2>&1; then',
       '    ENROLL_JSON="$(python3 -c \'import json,sys; hw=json.loads(sys.argv[9]) if sys.argv[9].strip().startswith("{") else {}; d={"token":sys.argv[1],"enrollmentToken":sys.argv[1],"tenantId":sys.argv[2],"hostname":sys.argv[3],"osType":"linux","ipAddress":sys.argv[4] or "127.0.0.1","macAddress":sys.argv[5] or "","deviceId":sys.argv[6] or None,"trayThemeMode":sys.argv[7] or "system","agentVariant":sys.argv[8]}; d.update(hw); print(json.dumps(d))\' "$TOKEN" "$TENANT_ID" "$HOSTNAME_VAL" "$IP_ADDR" "$MAC_ADDR" "$TARGET_DEV_ID" "$THEME_MODE" "$AGENT_VARIANT" "$HW_ENROLL_JSON")"',
-      '    ENROLL_RESP="$(python3 -c \'import ssl,sys,urllib.request; ctx=ssl._create_unverified_context() if sys.argv[3]=="--insecure" else ssl.create_default_context(); req=urllib.request.Request(sys.argv[1],data=sys.argv[2].encode("utf-8"),method="POST",headers={"Content-Type":"application/json"}); sys.stdout.write(urllib.request.urlopen(req,timeout=20,context=ctx).read().decode("utf-8"))\' "$VITRINE_URL/api/agent/enroll" "$ENROLL_JSON" "$INSECURE_FLAG" 2>/dev/null || true)"',
+      '    if [ -n "$TLS_PINNED_PUBKEY" ]; then',
+      '      if [ -n "$INSECURE_FLAG" ]; then ENROLL_RESP="$(curl --insecure --pinnedpubkey "$TLS_PINNED_PUBKEY" -fsSL --max-time 20 -X POST -H "Content-Type: application/json" -d "$ENROLL_JSON" "$VITRINE_URL/api/agent/enroll" 2>/dev/null || true)"; else ENROLL_RESP="$(curl --pinnedpubkey "$TLS_PINNED_PUBKEY" -fsSL --max-time 20 -X POST -H "Content-Type: application/json" -d "$ENROLL_JSON" "$VITRINE_URL/api/agent/enroll" 2>/dev/null || true)"; fi',
+      '    else',
+      '      ENROLL_RESP="$(python3 -c \'import ssl,sys,urllib.request; ctx=ssl._create_unverified_context() if sys.argv[3]=="--insecure" else ssl.create_default_context(); req=urllib.request.Request(sys.argv[1],data=sys.argv[2].encode("utf-8"),method="POST",headers={"Content-Type":"application/json"}); sys.stdout.write(urllib.request.urlopen(req,timeout=20,context=ctx).read().decode("utf-8"))\' "$VITRINE_URL/api/agent/enroll" "$ENROLL_JSON" "$INSECURE_FLAG" 2>/dev/null || true)"',
+      '    fi',
       '    if [ -n "$ENROLL_RESP" ]; then',
       '      if python3 - "$ENROLL_RESP" "$VITRINE_URL" "$TENANT_ID" "$INSTALL_DIR/agent-identity.json" "$INSECURE_FLAG" "$SLUG" <<\'PYEOF\'',
       'import json, os, sys',
@@ -1467,7 +1483,9 @@ export class InstallerGeneratorService {
       '    HW_INNER="$(printf "%s" "$HW_ENROLL_JSON" | tr -d "\\r\\n" | sed -n \'s/^[[:space:]]*{\\(.*\\)}[[:space:]]*$/\\1/p\')"',
       '    if [ -n "$HW_INNER" ]; then ENROLL_JSON="${E_BASE},${HW_INNER}}"; else ENROLL_JSON="${E_BASE}}"; fi',
       '    ENROLL_RESP=""',
-      '    if command -v curl >/dev/null 2>&1; then',
+      '    if [ -n "$TLS_PINNED_PUBKEY" ]; then',
+      '      if [ -n "$INSECURE_FLAG" ]; then ENROLL_RESP="$(curl --insecure --pinnedpubkey "$TLS_PINNED_PUBKEY" -fsSL --max-time 20 -X POST -H "Content-Type: application/json" -d "$ENROLL_JSON" "$VITRINE_URL/api/agent/enroll" 2>/dev/null || true)"; else ENROLL_RESP="$(curl --pinnedpubkey "$TLS_PINNED_PUBKEY" -fsSL --max-time 20 -X POST -H "Content-Type: application/json" -d "$ENROLL_JSON" "$VITRINE_URL/api/agent/enroll" 2>/dev/null || true)"; fi',
+      '    elif command -v curl >/dev/null 2>&1; then',
       '      if [ -n "$INSECURE_FLAG" ]; then ENROLL_RESP="$(curl --insecure -fsSL --max-time 20 -X POST -H "Content-Type: application/json" -d "$ENROLL_JSON" "$VITRINE_URL/api/agent/enroll" 2>/dev/null || true)"; else ENROLL_RESP="$(curl -fsSL --max-time 20 -X POST -H "Content-Type: application/json" -d "$ENROLL_JSON" "$VITRINE_URL/api/agent/enroll" 2>/dev/null || true)"; fi',
       '    elif command -v wget >/dev/null 2>&1; then',
       '      if [ -n "$INSECURE_FLAG" ]; then ENROLL_RESP="$(wget --no-check-certificate -qO- --timeout=20 --header="Content-Type: application/json" --post-data="$ENROLL_JSON" "$VITRINE_URL/api/agent/enroll" 2>/dev/null || true)"; else ENROLL_RESP="$(wget -qO- --timeout=20 --header="Content-Type: application/json" --post-data="$ENROLL_JSON" "$VITRINE_URL/api/agent/enroll" 2>/dev/null || true)"; fi',
@@ -1500,7 +1518,16 @@ export class InstallerGeneratorService {
       '    INIT_PASS="$(head -c 24 /dev/urandom | base64 | tr -dc "A-Za-z0-9" | head -c 24)!9vR"',
       '    ESCROW_JSON=$(printf \'{"deviceId":"%s","accountName":"%s","password":"%s"}\' "$(json_esc_sh "$LAPS_DEV_ID")" "$(json_esc_sh "$LAPS_USER")" "$(json_esc_sh "$INIT_PASS")")',
       '    ESCROW_CODE="000"',
-      '    if command -v python3 >/dev/null 2>&1; then',
+      '    if [ -n "$TLS_PINNED_PUBKEY" ] && command -v curl >/dev/null 2>&1; then',
+      '      CURL_CFG="$(umask 077 && mktemp /tmp/.vitrine-laps-XXXXXX)"',
+      '      printf \'header = "x-vitrine-agent-token: %s"\\n\' "$LAPS_AG_TOK" > "$CURL_CFG"',
+      '      if [ -n "$INSECURE_FLAG" ]; then',
+      '        ESCROW_CODE="$(printf "%s" "$ESCROW_JSON" | curl --insecure --pinnedpubkey "$TLS_PINNED_PUBKEY" -sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST -K "$CURL_CFG" -H "Content-Type: application/json" --data-binary @- "$VITRINE_URL/api/agent/laps-escrow" 2>/dev/null || echo 000)"',
+      '      else',
+      '        ESCROW_CODE="$(printf "%s" "$ESCROW_JSON" | curl --pinnedpubkey "$TLS_PINNED_PUBKEY" -sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST -K "$CURL_CFG" -H "Content-Type: application/json" --data-binary @- "$VITRINE_URL/api/agent/laps-escrow" 2>/dev/null || echo 000)"',
+      '      fi',
+      '      rm -f "$CURL_CFG"',
+      '    elif [ -z "$TLS_PINNED_PUBKEY" ] && command -v python3 >/dev/null 2>&1; then',
       '      ESCROW_CODE="$(VITRINE_LAPS_URL="$VITRINE_URL/api/agent/laps-escrow" VITRINE_LAPS_TOK="$LAPS_AG_TOK" VITRINE_LAPS_JSON="$ESCROW_JSON" VITRINE_LAPS_INSECURE="$INSECURE_FLAG" python3 - <<\'PYLAPS\' 2>/dev/null || echo 000',
       'import os,ssl,urllib.error,urllib.request',
       'ctx=ssl._create_unverified_context() if os.environ.get("VITRINE_LAPS_INSECURE")=="--insecure" else ssl.create_default_context()',
@@ -1518,7 +1545,7 @@ export class InstallerGeneratorService {
       '      printf \'header = "x-vitrine-agent-token: %s"\\n\' "$LAPS_AG_TOK" > "$CURL_CFG"',
       '      if [ -n "$INSECURE_FLAG" ]; then ESCROW_CODE="$(printf "%s" "$ESCROW_JSON" | curl --insecure -sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST -K "$CURL_CFG" -H "Content-Type: application/json" --data-binary @- "$VITRINE_URL/api/agent/laps-escrow" 2>/dev/null || echo 000)"; else ESCROW_CODE="$(printf "%s" "$ESCROW_JSON" | curl -sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST -K "$CURL_CFG" -H "Content-Type: application/json" --data-binary @- "$VITRINE_URL/api/agent/laps-escrow" 2>/dev/null || echo 000)"; fi',
       '      rm -f "$CURL_CFG"',
-      '    elif command -v wget >/dev/null 2>&1; then',
+      '    elif [ -z "$TLS_PINNED_PUBKEY" ] && command -v wget >/dev/null 2>&1; then',
       '      if [ -n "$INSECURE_FLAG" ]; then W_ARG="--no-check-certificate"; else W_ARG=""; fi',
       '      WGET_CFG="$(umask 077 && mktemp /tmp/.vitrine-laps-wcfg-XXXXXX)"',
       '      WGET_BODY="$(umask 077 && mktemp /tmp/.vitrine-laps-body-XXXXXX)"',
@@ -1702,6 +1729,7 @@ export class InstallerGeneratorService {
     lapsAutoCreate: number;
     lapsAccountName: string;
     allowSelfSignedTls?: boolean;
+    tlsPinnedPubKey?: string;
     skipMeshAgentDownload?: boolean;
     targetDeviceId?: string;
     telemetryIntervalSec?: number;
@@ -1774,6 +1802,7 @@ export class InstallerGeneratorService {
             `LAPS_USER=${quoteBashLiteral(sanitizeIdentifier(vars.lapsAccountName, 'LocalAdmin', 20))}`
           ]),
       `CURL_TLS_FLAG=${quoteBashLiteral(vars.allowSelfSignedTls ? '--insecure' : '')}`,
+      `TLS_PINNED_PUBKEY=${quoteBashLiteral(vars.tlsPinnedPubKey || '')}`,
       vars.isQuickSupport
         ? 'INSTALL_DIR="$HOME/.local/share/${SERVICE_NAME}-quicksupport"'
         : 'INSTALL_DIR="/opt/${SERVICE_NAME}"',
@@ -1782,7 +1811,12 @@ export class InstallerGeneratorService {
         : 'TRAY_DIR="/var/lib/${SERVICE_NAME}/tray"',
       '',
       'http_get_file() {',
-      '  if command -v curl >/dev/null 2>&1; then',
+      '  USE_PIN=0',
+      '  case "$1" in "${VITRINE_SERVER_URL}"/*|"${VITRINE_SERVER_URL}") [ -n "$TLS_PINNED_PUBKEY" ] && USE_PIN=1 ;; esac',
+      '  if [ "$USE_PIN" = "1" ]; then',
+      '    command -v curl >/dev/null 2>&1 || return 1',
+      '    if [ -n "$CURL_TLS_FLAG" ]; then curl --insecure --pinnedpubkey "$TLS_PINNED_PUBKEY" -fsSL "$1" -o "$2"; else curl --pinnedpubkey "$TLS_PINNED_PUBKEY" -fsSL "$1" -o "$2"; fi',
+      '  elif command -v curl >/dev/null 2>&1; then',
       '    if [ -n "$CURL_TLS_FLAG" ]; then curl --insecure -fsSL "$1" -o "$2"; else curl -fsSL "$1" -o "$2"; fi',
       '  elif command -v wget >/dev/null 2>&1; then',
       '    if [ -n "$CURL_TLS_FLAG" ]; then wget --no-check-certificate -qO "$2" "$1"; else wget -qO "$2" "$1"; fi',
@@ -1793,7 +1827,12 @@ export class InstallerGeneratorService {
       '  fi',
       '}',
       'http_post_json() {',
-      '  if command -v curl >/dev/null 2>&1; then',
+      '  USE_PIN=0',
+      '  case "$1" in "${VITRINE_SERVER_URL}"/*|"${VITRINE_SERVER_URL}") [ -n "$TLS_PINNED_PUBKEY" ] && USE_PIN=1 ;; esac',
+      '  if [ "$USE_PIN" = "1" ]; then',
+      '    command -v curl >/dev/null 2>&1 || return 1',
+      '    if [ -n "$CURL_TLS_FLAG" ]; then curl --insecure --pinnedpubkey "$TLS_PINNED_PUBKEY" -fsSL -X POST "$1" -H "Content-Type: application/json" -d "$2"; else curl --pinnedpubkey "$TLS_PINNED_PUBKEY" -fsSL -X POST "$1" -H "Content-Type: application/json" -d "$2"; fi',
+      '  elif command -v curl >/dev/null 2>&1; then',
       '    if [ -n "$CURL_TLS_FLAG" ]; then curl --insecure -fsSL -X POST "$1" -H "Content-Type: application/json" -d "$2"; else curl -fsSL -X POST "$1" -H "Content-Type: application/json" -d "$2"; fi',
       '  elif command -v wget >/dev/null 2>&1; then',
       '    if [ -n "$CURL_TLS_FLAG" ]; then wget --no-check-certificate -qO- --header="Content-Type: application/json" --post-data="$2" "$1"; else wget -qO- --header="Content-Type: application/json" --post-data="$2" "$1"; fi',
@@ -2044,9 +2083,15 @@ export class InstallerGeneratorService {
           '    if command -v curl >/dev/null 2>&1; then',
           '      CURL_CFG="$(umask 077 && mktemp /tmp/.vitrine-laps-XXXXXX)"',
           '      printf \'header = "x-vitrine-agent-token: %s"\\n\' "$LAPS_AG_TOK" > "$CURL_CFG"',
-          '      if [ -n "$CURL_TLS_FLAG" ]; then ESCROW_CODE="$(printf "%s" "$ESCROW_JSON" | curl --insecure -sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST -K "$CURL_CFG" -H "Content-Type: application/json" --data-binary @- "$VITRINE_SERVER_URL/api/agent/laps-escrow" 2>/dev/null || echo 000)"; else ESCROW_CODE="$(printf "%s" "$ESCROW_JSON" | curl -sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST -K "$CURL_CFG" -H "Content-Type: application/json" --data-binary @- "$VITRINE_SERVER_URL/api/agent/laps-escrow" 2>/dev/null || echo 000)"; fi',
+          '      if [ -n "$TLS_PINNED_PUBKEY" ]; then',
+          '        if [ -n "$CURL_TLS_FLAG" ]; then ESCROW_CODE="$(printf "%s" "$ESCROW_JSON" | curl --insecure --pinnedpubkey "$TLS_PINNED_PUBKEY" -sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST -K "$CURL_CFG" -H "Content-Type: application/json" --data-binary @- "$VITRINE_SERVER_URL/api/agent/laps-escrow" 2>/dev/null || echo 000)"; else ESCROW_CODE="$(printf "%s" "$ESCROW_JSON" | curl --pinnedpubkey "$TLS_PINNED_PUBKEY" -sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST -K "$CURL_CFG" -H "Content-Type: application/json" --data-binary @- "$VITRINE_SERVER_URL/api/agent/laps-escrow" 2>/dev/null || echo 000)"; fi',
+          '      elif [ -n "$CURL_TLS_FLAG" ]; then',
+          '        ESCROW_CODE="$(printf "%s" "$ESCROW_JSON" | curl --insecure -sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST -K "$CURL_CFG" -H "Content-Type: application/json" --data-binary @- "$VITRINE_SERVER_URL/api/agent/laps-escrow" 2>/dev/null || echo 000)"',
+          '      else',
+          '        ESCROW_CODE="$(printf "%s" "$ESCROW_JSON" | curl -sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST -K "$CURL_CFG" -H "Content-Type: application/json" --data-binary @- "$VITRINE_SERVER_URL/api/agent/laps-escrow" 2>/dev/null || echo 000)"',
+          '      fi',
           '      rm -f "$CURL_CFG"',
-          '    elif command -v python3 >/dev/null 2>&1; then',
+          '    elif [ -z "$TLS_PINNED_PUBKEY" ] && command -v python3 >/dev/null 2>&1; then',
           '      ESCROW_CODE="$(VITRINE_LAPS_URL="$VITRINE_SERVER_URL/api/agent/laps-escrow" VITRINE_LAPS_TOK="$LAPS_AG_TOK" VITRINE_LAPS_JSON="$ESCROW_JSON" VITRINE_LAPS_INSECURE="$CURL_TLS_FLAG" python3 - <<\'PYLAPS\' 2>/dev/null || echo 000',
           'import os,ssl,urllib.error,urllib.request',
           'ctx=ssl._create_unverified_context() if os.environ.get("VITRINE_LAPS_INSECURE")=="--insecure" else ssl.create_default_context()',
@@ -2059,7 +2104,7 @@ export class InstallerGeneratorService {
           '    print("000")',
           'PYLAPS',
           ')"',
-          '    elif command -v wget >/dev/null 2>&1; then',
+          '    elif [ -z "$TLS_PINNED_PUBKEY" ] && command -v wget >/dev/null 2>&1; then',
           '      if [ -n "$CURL_TLS_FLAG" ]; then W_ARG="--no-check-certificate"; else W_ARG=""; fi',
           '      WGET_CFG="$(umask 077 && mktemp /tmp/.vitrine-laps-wcfg-XXXXXX)"',
           '      WGET_BODY="$(umask 077 && mktemp /tmp/.vitrine-laps-body-XXXXXX)"',
@@ -2282,6 +2327,7 @@ export class InstallerGeneratorService {
     lapsAutoCreate?: number;
     lapsAccountName?: string;
     allowSelfSignedTls?: boolean;
+    tlsPinnedPubKey?: string;
     skipMeshAgentDownload?: boolean;
     targetDeviceId?: string;
     telemetryIntervalSec?: number;
@@ -2353,9 +2399,26 @@ export class InstallerGeneratorService {
             `LAPS_USER=${quoteBashLiteral(sanitizeIdentifier(vars.lapsAccountName, 'LocalAdmin', 20))}`
           ]),
       `CURL_TLS_FLAG=${quoteBashLiteral(vars.allowSelfSignedTls ? '--insecure' : '')}`,
+      `TLS_PINNED_PUBKEY=${quoteBashLiteral(vars.tlsPinnedPubKey || '')}`,
       vars.isQuickSupport
         ? 'INSTALL_DIR="$HOME/Library/Application Support/${SERVICE_SLUG}-quicksupport"'
         : 'INSTALL_DIR="/Library/Application Support/${SERVICE_SLUG}"',
+      '',
+      'vitrine_curl() {',
+      '  USE_PIN=0',
+      '  if [ -n "$TLS_PINNED_PUBKEY" ]; then',
+      '    for arg in "$@"; do',
+      '      case "$arg" in "${VITRINE_SERVER_URL}"/*|"${VITRINE_SERVER_URL}") USE_PIN=1 ;; esac',
+      '    done',
+      '  fi',
+      '  if [ "$USE_PIN" = "1" ]; then',
+      '    if [ -n "$CURL_TLS_FLAG" ]; then curl --insecure --pinnedpubkey "$TLS_PINNED_PUBKEY" "$@"; else curl --pinnedpubkey "$TLS_PINNED_PUBKEY" "$@"; fi',
+      '  elif [ -n "$CURL_TLS_FLAG" ]; then',
+      '    curl --insecure "$@"',
+      '  else',
+      '    curl "$@"',
+      '  fi',
+      '}',
       '',
       'umask 077',
       'mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/tray/inbox" "$INSTALL_DIR/tray/outbox"',
@@ -2391,7 +2454,7 @@ export class InstallerGeneratorService {
       '    /*) ICON_DL="${VITRINE_SERVER_URL%/}$ICON_DL" ;;',
       '    *) ICON_DL="${VITRINE_SERVER_URL%/}/$ICON_DL" ;;',
       '  esac',
-      `  if curl ${curlTlsFlag}-fsSL --max-time 15 "$ICON_DL" -o "$INSTALL_DIR/tray/tray-icon.png" 2>/dev/null && [ -s "$INSTALL_DIR/tray/tray-icon.png" ]; then`,
+      '  if vitrine_curl -fsSL --max-time 15 "$ICON_DL" -o "$INSTALL_DIR/tray/tray-icon.png" 2>/dev/null && [ -s "$INSTALL_DIR/tray/tray-icon.png" ]; then',
       '    chmod 644 "$INSTALL_DIR/tray/tray-icon.png" 2>/dev/null || true',
       '  else',
       '    rm -f "$INSTALL_DIR/tray/tray-icon.png"',
@@ -2441,7 +2504,7 @@ export class InstallerGeneratorService {
       'USE_NATIVE_BIN=0',
       'BIN_DL_URL="$VITRINE_SERVER_URL/api/agent/binary?component=macos&arch=universal&token=$ENROLLMENT_TOKEN"',
       'TMP_AGENT="$INSTALL_DIR/vitrine-agent.new.$$"',
-      `if curl ${curlTlsFlag}-fsSL "$BIN_DL_URL" -o "$TMP_AGENT" 2>/dev/null && [ -s "$TMP_AGENT" ]; then`,
+      'if vitrine_curl -fsSL "$BIN_DL_URL" -o "$TMP_AGENT" 2>/dev/null && [ -s "$TMP_AGENT" ]; then',
       '  chmod 755 "$TMP_AGENT"',
       '  if "$TMP_AGENT" --version >/dev/null 2>&1; then',
       '    mv -f "$TMP_AGENT" "$INSTALL_DIR/vitrine-agent"',
@@ -2460,7 +2523,7 @@ export class InstallerGeneratorService {
       'fi',
       'HELPER_DL_URL="$VITRINE_SERVER_URL/api/agent/binary?component=macos-helper&arch=universal&token=$ENROLLMENT_TOKEN"',
       'TMP_HELPER="$INSTALL_DIR/VitrineHelper.new.$$"',
-      `if curl ${curlTlsFlag}-fsSL "$HELPER_DL_URL" -o "$TMP_HELPER" 2>/dev/null && [ -s "$TMP_HELPER" ]; then`,
+      'if vitrine_curl -fsSL "$HELPER_DL_URL" -o "$TMP_HELPER" 2>/dev/null && [ -s "$TMP_HELPER" ]; then',
       '  chmod 755 "$TMP_HELPER"',
       '  if "$TMP_HELPER" --version >/dev/null 2>&1; then',
       '    mv -f "$TMP_HELPER" "$INSTALL_DIR/VitrineHelper"',
@@ -2483,7 +2546,7 @@ export class InstallerGeneratorService {
       'if ! { [ -s "$INSTALL_DIR/agent-identity.json" ] && grep -Eq \'"(agentToken|agentAuthToken)"[[:space:]]*:[[:space:]]*"[^"]+"\' "$INSTALL_DIR/agent-identity.json" 2>/dev/null; }; then',
       '  if [ "$HAVE_PYTHON3" = "1" ]; then',
       '    ENROLL_JSON="$(python3 -c \'import json,sys; hw=json.loads(sys.argv[8]) if sys.argv[8].strip().startswith("{") else {}; d={"token":sys.argv[1],"enrollmentToken":sys.argv[1],"tenantId":sys.argv[2],"hostname":sys.argv[3],"osType":"macos","osVersion":sys.argv[4],"ipAddress":sys.argv[5] or "127.0.0.1","macAddress":sys.argv[6] or "","deviceId":sys.argv[7] or None,"trayThemeMode":sys.argv[10] or "system","agentVariant":sys.argv[9]}; d.update(hw); print(json.dumps(d))\' "$ENROLLMENT_TOKEN" "$TENANT_ID" "$HOSTNAME_VAL" "$OS_VER" "$IP_ADDR" "$MAC_ADDR" ' + quoteBashLiteral(vars.targetDeviceId || '') + ' "$HW_ENROLL_JSON" "$( [ "$USE_NATIVE_BIN" = "1" ] && echo "macos-native" || echo "macos-python" )" "$TRAY_THEME")"',
-      `    if ENROLL_RESP="$(curl ${curlTlsFlag}-fsSL -X POST "$VITRINE_SERVER_URL/api/agent/enroll" -H "Content-Type: application/json" -d "$ENROLL_JSON" 2>/dev/null)"; then`,
+      '    if ENROLL_RESP="$(vitrine_curl -fsSL -X POST "$VITRINE_SERVER_URL/api/agent/enroll" -H "Content-Type: application/json" -d "$ENROLL_JSON" 2>/dev/null)"; then',
       '      python3 - "$ENROLL_RESP" "$VITRINE_SERVER_URL" "$TENANT_ID" "$INSTALL_DIR/agent-identity.json" "$CURL_TLS_FLAG" "$SERVICE_SLUG" <<\'PYEOF\'',
       'import json, os, sys',
       'r = json.loads(sys.argv[1])',
@@ -2510,7 +2573,7 @@ export class InstallerGeneratorService {
       '    E_BASE=$(printf \'{"token":"%s","enrollmentToken":"%s","tenantId":"%s","hostname":"%s","osType":"macos","osVersion":"%s","ipAddress":"%s","macAddress":"%s","deviceId":%s,"trayThemeMode":"%s","agentVariant":"%s"\' "$(json_esc_sh "$ENROLLMENT_TOKEN")" "$(json_esc_sh "$ENROLLMENT_TOKEN")" "$(json_esc_sh "$TENANT_ID")" "$(json_esc_sh "$HOSTNAME_VAL")" "$(json_esc_sh "$OS_VER")" "$(json_esc_sh "${IP_ADDR:-127.0.0.1}")" "$(json_esc_sh "$MAC_ADDR")" "$E_DEV_JSON" "$(json_esc_sh "${TRAY_THEME:-system}")" "$(json_esc_sh "$MAC_VAR_VAL")")',
       '    HW_INNER="$(printf "%s" "$HW_ENROLL_JSON" | tr -d "\\r\\n" | sed -n \'s/^[[:space:]]*{\\(.*\\)}[[:space:]]*$/\\1/p\')"',
       '    if [ -n "$HW_INNER" ]; then ENROLL_JSON="${E_BASE},${HW_INNER}}"; else ENROLL_JSON="${E_BASE}}"; fi',
-      `    if ENROLL_RESP="$(curl ${curlTlsFlag}-fsSL -X POST "$VITRINE_SERVER_URL/api/agent/enroll" -H "Content-Type: application/json" -d "$ENROLL_JSON" 2>/dev/null)" && [ -n "$ENROLL_RESP" ]; then`,
+      '    if ENROLL_RESP="$(vitrine_curl -fsSL -X POST "$VITRINE_SERVER_URL/api/agent/enroll" -H "Content-Type: application/json" -d "$ENROLL_JSON" 2>/dev/null)" && [ -n "$ENROLL_RESP" ]; then',
       '      R_TOK="$(json_str_field "$ENROLL_RESP" "agentToken")"',
       '      [ -z "$R_TOK" ] && R_TOK="$(json_str_field "$ENROLL_RESP" "agentAuthToken")"',
       '      R_DEV="$(json_str_field "$ENROLL_RESP" "deviceId")"',
@@ -2541,7 +2604,7 @@ export class InstallerGeneratorService {
           '    ESCROW_JSON=$(printf \'{"deviceId":"%s","accountName":"%s","password":"%s"}\' "$(json_esc_sh "$LAPS_DEV_ID")" "$(json_esc_sh "$LAPS_USER")" "$(json_esc_sh "$INIT_PASS")")',
           '    CURL_CFG="$(umask 077 && mktemp /tmp/.vitrine-laps-XXXXXX)"',
           '    printf \'header = "x-vitrine-agent-token: %s"\\n\' "$LAPS_AG_TOK" > "$CURL_CFG"',
-          `    ESCROW_CODE="$(printf "%s" "$ESCROW_JSON" | curl ${curlTlsFlag}-sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST -K "$CURL_CFG" -H "Content-Type: application/json" --data-binary @- "$VITRINE_SERVER_URL/api/agent/laps-escrow" 2>/dev/null || echo 000)"`,
+          '    ESCROW_CODE="$(printf "%s" "$ESCROW_JSON" | vitrine_curl -sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST -K "$CURL_CFG" -H "Content-Type: application/json" --data-binary @- "$VITRINE_SERVER_URL/api/agent/laps-escrow" 2>/dev/null || echo 000)"',
           '    rm -f "$CURL_CFG"',
           '    case "$ESCROW_CODE" in',
           '      200|201|204)',
@@ -2981,7 +3044,14 @@ export class InstallerGeneratorService {
       '                        except Exception: pass',
       '                    if rc != 0:',
       '                        raise RuntimeError("Permanent install failed (exit %s)" % rc)',
-      '                    threading.Timer(5.0, lambda: os._exit(0)).start()',
+      '                    def _cleanup_qs_helper():',
+      '                        if BASE_DIR.rstrip("/").endswith("-quicksupport"):',
+      '                            try: subprocess.run(["pkill", "-f", os.path.join(BASE_DIR, "VitrineHelper")], capture_output=True, timeout=3)',
+      '                            except Exception: pass',
+      '                            try: shutil.rmtree(BASE_DIR, ignore_errors=True)',
+      '                            except Exception: pass',
+      '                        os._exit(0)',
+      '                    threading.Timer(5.0, _cleanup_qs_helper).start()',
       '                    stdout_str = "PROMOTED_PERMANENT_SERVICE: re-enrolled as a standard managed device"',
       '                except Exception as prom_err:',
       '                    exit_code = 1',

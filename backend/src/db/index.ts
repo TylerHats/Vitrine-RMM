@@ -2028,6 +2028,9 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', 'last_audit_anchor_hash TEXT');
   safeAddColumn('settings', 'last_audit_anchor_seq INTEGER');
   safeAddColumn('settings', 'last_audit_anchor_status TEXT');
+  safeAddColumn('settings', 'tls_cert_pin_enabled INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('settings', "tls_cert_pin_sha256 TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('settings', "tls_cert_pin_backup_sha256 TEXT NOT NULL DEFAULT ''");
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS audit_chain_anchors (

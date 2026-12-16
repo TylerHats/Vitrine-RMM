@@ -4,6 +4,8 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
 import compress from '@fastify/compress';
 import fastifyWebsocket from '@fastify/websocket';
+import rateLimit from '@fastify/rate-limit';
+import { buildGlobalRateLimitOptions, claimRateLimitRegistration } from './routes/api/rateLimiting.js';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
@@ -462,6 +464,10 @@ async function startServer() {
   });
 
   await server.register(fastifyWebsocket);
+
+  if (claimRateLimitRegistration(server)) {
+    await server.register(rateLimit, buildGlobalRateLimitOptions());
+  }
 
   // Raw binary stream support (Reverse Proxy Upload Probe + High-Speed Chunked File Transfer)
   server.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_req, payload, done) => {

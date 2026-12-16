@@ -624,6 +624,9 @@ export interface Settings {
   tls_mode?: 'reverse_proxy' | 'letsencrypt' | 'self_signed';
   reverse_proxy_type?: 'nginx' | 'npm' | 'caddy' | 'traefik' | 'cloudflare';
   letsencrypt_email?: string;
+  tls_cert_pin_enabled?: number | boolean;
+  tls_cert_pin_sha256?: string;
+  tls_cert_pin_backup_sha256?: string;
   update_channel?: 'stable' | 'alpha';
   installed_version?: string;
   installed_commit?: string;
@@ -1522,6 +1525,8 @@ export interface PublicPortalConfig {
   quicksupport_theme_mode?: 'system' | 'dark' | 'light';
   quicksupport_require_tech_code?: boolean;
   code_signing_enabled: boolean;
+  tlsPinnedPubKey?: string;
+  tlsAllowSelfSigned?: boolean;
   enabled_modules?: Record<string, boolean>;
 }
 

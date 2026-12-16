@@ -176,6 +176,8 @@ class IntelAmtMpsServer {
     this.stop();
     this.lastError = null;
     try {
+      // Server-side CIRA MPS TLS listener (authenticates Intel AMT devices via CIRA APF credentials, not client TLS certs).
+      // nosemgrep: problem-based-packs.insecure-transport.js-node.bypass-tls-verification.bypass-tls-verification
       const srv = tls.createServer(
         {
           cert: certPem,

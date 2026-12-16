@@ -6,6 +6,7 @@ import {
   setOsvAdminSetting
 } from '../../services/vulnerability/osv.js';
 import crypto from 'crypto';
+import { normalizeSpkiSha256Pin } from '../../utils/tlsPin.js';
 import { db, seedDemoDataset } from '../../db/index.js';
 import { meshBridge } from '../../services/meshcentral/index.js';
 import { agentSocketHub } from '../../services/agent/socketHub.js';
@@ -615,6 +616,9 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         hasPlainSettingChanged('audit_anchor_url') ||
         hasAliasSecretChanged(['audit_anchor_auth', 'audit_anchor_auth_encrypted'], 'audit_anchor_auth_encrypted') ||
         hasNumSettingChanged('audit_anchor_interval_min') ||
+        hasBoolSettingChanged('tls_cert_pin_enabled') ||
+        hasPlainSettingChanged('tls_cert_pin_sha256') ||
+        hasPlainSettingChanged('tls_cert_pin_backup_sha256') ||
         (body.backup_encryption_enabled !== undefined &&
           Boolean(body.backup_encryption_enabled) === false &&
           Boolean(current.backup_encryption_enabled)));
@@ -707,6 +711,46 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
             ? 1
             : 0
           : null;
+
+    const normalizedPrimaryPin = (() => {
+      if (body.tls_cert_pin_sha256 === undefined || body.tls_cert_pin_sha256 === null) return null;
+      const raw = String(body.tls_cert_pin_sha256).trim();
+      if (!raw) return '';
+      return normalizeSpkiSha256Pin(raw);
+    })();
+    if (body.tls_cert_pin_sha256 !== undefined && body.tls_cert_pin_sha256 !== null && normalizedPrimaryPin === null) {
+      return reply.status(400).send({
+        error: "Invalid Primary SPKI SHA-256 Pin: expected format 'sha256//<44-char base64>'."
+      });
+    }
+
+    const normalizedBackupPin = (() => {
+      if (body.tls_cert_pin_backup_sha256 === undefined || body.tls_cert_pin_backup_sha256 === null) return null;
+      const raw = String(body.tls_cert_pin_backup_sha256).trim();
+      if (!raw) return '';
+      return normalizeSpkiSha256Pin(raw);
+    })();
+    if (
+      body.tls_cert_pin_backup_sha256 !== undefined &&
+      body.tls_cert_pin_backup_sha256 !== null &&
+      normalizedBackupPin === null
+    ) {
+      return reply.status(400).send({
+        error: "Invalid Backup SPKI SHA-256 Pin: expected format 'sha256//<44-char base64>'."
+      });
+    }
+
+    const nextPinEnabled =
+      body.tls_cert_pin_enabled !== undefined && body.tls_cert_pin_enabled !== null
+        ? Boolean(body.tls_cert_pin_enabled)
+        : Boolean(current.tls_cert_pin_enabled);
+    const effectivePrimaryPin =
+      normalizedPrimaryPin !== null ? normalizedPrimaryPin : String(current.tls_cert_pin_sha256 || '').trim();
+    if (nextPinEnabled && !normalizeSpkiSha256Pin(effectivePrimaryPin)) {
+      return reply.status(400).send({
+        error: 'Enter or auto-detect a valid Primary SPKI SHA-256 Pin before enabling TLS certificate pinning.'
+      });
+    }
 
     const customBackupPassSet = Boolean(
       body.backup_encryption_passphrase &&
@@ -840,6 +884,9 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         audit_anchor_url = COALESCE(?, audit_anchor_url),
         audit_anchor_auth_encrypted = COALESCE(?, audit_anchor_auth_encrypted),
         audit_anchor_interval_min = COALESCE(?, audit_anchor_interval_min),
+        tls_cert_pin_enabled = COALESCE(?, tls_cert_pin_enabled),
+        tls_cert_pin_sha256 = COALESCE(?, tls_cert_pin_sha256),
+        tls_cert_pin_backup_sha256 = COALESCE(?, tls_cert_pin_backup_sha256),
         updated_at = CURRENT_TIMESTAMP
       WHERE id = 1
     `).run(
@@ -976,7 +1023,10 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       resolveAliasSecretUpdate('audit_anchor_auth', 'audit_anchor_auth_encrypted'),
       body.audit_anchor_interval_min != null && Number.isFinite(Number(body.audit_anchor_interval_min))
         ? Math.max(5, Math.min(10080, Math.floor(Number(body.audit_anchor_interval_min))))
-        : null
+        : null,
+      body.tls_cert_pin_enabled != null ? (body.tls_cert_pin_enabled ? 1 : 0) : null,
+      normalizedPrimaryPin,
+      normalizedBackupPin
     );
 
     amtMpsServer.syncFromDatabase();

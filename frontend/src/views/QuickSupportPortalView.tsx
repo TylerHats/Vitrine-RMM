@@ -56,6 +56,8 @@ export const QuickSupportPortalView: React.FC = () => {
     sessionCode: string;
     downloadUrl: string;
     deployUrl?: string;
+    tlsPinnedPubKey?: string;
+    tlsAllowSelfSigned?: boolean;
     allSigned: boolean;
     stages: SigningStageReport[];
   } | null>(null);
@@ -133,6 +135,8 @@ export const QuickSupportPortalView: React.FC = () => {
         sessionCode: res.session.session_code,
         downloadUrl: appendSessionCode(res.downloadUrl),
         deployUrl: appendSessionCode(res.deployUrl || res.downloadUrl),
+        tlsPinnedPubKey: res.tlsPinnedPubKey || portalConfig?.tlsPinnedPubKey || '',
+        tlsAllowSelfSigned: Boolean(res.tlsAllowSelfSigned ?? portalConfig?.tlsAllowSelfSigned),
         allSigned: Boolean(res.signingPipeline?.allSigned),
         stages: res.signingPipeline?.stages || []
       });
@@ -154,8 +158,13 @@ export const QuickSupportPortalView: React.FC = () => {
   const safeDownloadUrl = sanitizeSafeUrl(sessionResult?.downloadUrl);
   const safeDeployUrl = sanitizeSafeUrl(sessionResult?.deployUrl || sessionResult?.downloadUrl);
   const escapedDeployUrl = safeDeployUrl ? escapeShellSingleQuote(safeDeployUrl) : '';
+  const activeTlsPin = sessionResult?.tlsPinnedPubKey || portalConfig?.tlsPinnedPubKey || '';
+  const safeTlsPin = /^[A-Za-z0-9+/=;/:]+$/.test(activeTlsPin) && activeTlsPin.includes('sha256//') ? escapeShellSingleQuote(activeTlsPin) : '';
+  const pinSelfSigned = Boolean(sessionResult?.tlsAllowSelfSigned ?? portalConfig?.tlsAllowSelfSigned);
   const unixOneLiner = escapedDeployUrl
-    ? `(command -v curl >/dev/null 2>&1 && curl -fsSL '${escapedDeployUrl}' || wget -qO- '${escapedDeployUrl}') | bash`
+    ? safeTlsPin && /^https:\/\//i.test(safeDeployUrl || '')
+      ? `curl -fsSL ${pinSelfSigned ? '-k ' : ''}--pinnedpubkey '${safeTlsPin}' '${escapedDeployUrl}' | bash`
+      : `(command -v curl >/dev/null 2>&1 && curl -fsSL '${escapedDeployUrl}' || wget -qO- '${escapedDeployUrl}') | bash`
     : '';
 
   return (

@@ -20,18 +20,23 @@ concurrency:
 
 env:
   DOCKER_IMAGE: tylerhats/vitrine-rmm
+  GHCR_IMAGE: ghcr.io/tylerhats/vitrine-rmm
 
 jobs:
-  build-scan-push:
-    name: Build, Trivy Scan & Push Multi-Arch Image
+  prepare:
+    name: Resolve Release Metadata & Registry Targets
     if: github.event_name != 'release' || (!github.event.release.prerelease && !startsWith(github.event.release.tag_name, 'agent-'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
     permissions:
       contents: read
-      packages: write # push to ghcr.io
-      id-token: write # sign build provenance
-      attestations: write # store the signed provenance
+    outputs:
+      commit: ${{ steps.vars.outputs.commit }}
+      tag: ${{ steps.vars.outputs.tag }}
+      dockerhub_available: ${{ steps.creds.outputs.available }}
+      push_repos: ${{ steps.creds.outputs.push_repos }}
+      ghcr_tags: ${{ steps.ghcr_meta.outputs.tags }}
+      dockerhub_tags: ${{ steps.dh_meta.outputs.tags }}
+      labels: ${{ steps.ghcr_meta.outputs.labels }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,29 +66,97 @@ jobs:
           echo "commit=${COMMIT_SHORT}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG_RESOLVED}" >> "$GITHUB_OUTPUT"
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - name: Check Docker Hub credentials availability
+        id: creds
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_PASS: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "$DH_USER" ] && [ -n "$DH_PASS" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "push_repos<<EOF"
+              echo "${{ env.GHCR_IMAGE }}"
+              echo "docker.io/${{ env.DOCKER_IMAGE }}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "push_repos=${{ env.GHCR_IMAGE }}" >> "$GITHUB_OUTPUT"
+            echo "::notice::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets not set in GitHub Actions; pushing to GHCR only."
+          fi
+
+      - name: Generate GHCR metadata & tags
+        id: ghcr_meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.GHCR_IMAGE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/TylerHats/Vitrine-RMM
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.vars.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.vars.outputs.tag }},enable=${{ !contains(steps.vars.outputs.tag, '-') }}
+            type=semver,pattern={{major}},value=${{ steps.vars.outputs.tag }},enable=${{ !contains(steps.vars.outputs.tag, '-') }}
+            type=raw,value=latest,enable=${{ !contains(steps.vars.outputs.tag, '-') }}
+
+      - name: Generate Docker Hub metadata & tags
+        id: dh_meta
+        if: steps.creds.outputs.available == 'true'
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: docker.io/${{ env.DOCKER_IMAGE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/TylerHats/Vitrine-RMM
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.vars.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.vars.outputs.tag }},enable=${{ !contains(steps.vars.outputs.tag, '-') }}
+            type=semver,pattern={{major}},value=${{ steps.vars.outputs.tag }},enable=${{ !contains(steps.vars.outputs.tag, '-') }}
+            type=raw,value=latest,enable=${{ !contains(steps.vars.outputs.tag, '-') }}
+
+  build-arch:
+    name: Build, Scan & Push (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build local linux/amd64 image for vulnerability scan
+      - name: Build local ${{ matrix.platform }} image for Trivy scan
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           load: true
           push: false
-          tags: vitrine-rmm:trivy-scan
+          tags: vitrine-rmm:trivy-${{ matrix.arch }}
           build-args: |
-            VITRINE_GIT_COMMIT=${{ steps.vars.outputs.commit }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            VITRINE_GIT_COMMIT=${{ needs.prepare.outputs.commit }}
+          cache-from: type=gha,scope=docker-release-${{ matrix.arch }}
+          cache-to: type=gha,scope=docker-release-${{ matrix.arch }},mode=max
 
-      - name: Run Trivy vulnerability scan on built image
+      - name: Run Trivy vulnerability scan (${{ matrix.arch }})
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: 'vitrine-rmm:trivy-scan'
+          image-ref: vitrine-rmm:trivy-${{ matrix.arch }}
           format: 'table'
           exit-code: '1'
           ignore-unfixed: true
@@ -97,81 +170,144 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Check Docker Hub credentials availability
-        id: creds
-        env:
-          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
-          DH_PASS: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          if [ -n "$DH_USER" ] && [ -n "$DH_PASS" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-            {
-              echo "images<<EOF"
-              echo "ghcr.io/tylerhats/vitrine-rmm"
-              echo "${{ env.DOCKER_IMAGE }}"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "images=ghcr.io/tylerhats/vitrine-rmm" >> "$GITHUB_OUTPUT"
-            echo "::notice::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets not set in GitHub Actions; pushing to GHCR only."
-          fi
-
       - name: Log in to Docker Hub
-        if: steps.creds.outputs.available == 'true'
+        if: needs.prepare.outputs.dockerhub_available == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Generate Docker metadata & tags
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ steps.creds.outputs.images }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/TylerHats/Vitrine-RMM
-          tags: |
-            type=semver,pattern={{version}},value=${{ steps.vars.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.vars.outputs.tag }},enable=${{ !contains(steps.vars.outputs.tag, '-') }}
-            type=semver,pattern={{major}},value=${{ steps.vars.outputs.tag }},enable=${{ !contains(steps.vars.outputs.tag, '-') }}
-            type=raw,value=latest,enable=${{ !contains(steps.vars.outputs.tag, '-') }}
-
-      - name: Build and push multi-arch OCI image (linux/amd64, linux/arm64)
+      - name: Push ${{ matrix.platform }} manifest by digest
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          platforms: ${{ matrix.platform }}
+          labels: ${{ needs.prepare.outputs.labels }}
+          tags: ${{ needs.prepare.outputs.push_repos }}
           build-args: |
-            VITRINE_GIT_COMMIT=${{ steps.vars.outputs.commit }}
+            VITRINE_GIT_COMMIT=${{ needs.prepare.outputs.commit }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=docker-release-${{ matrix.arch }}
+          cache-to: type=gha,scope=docker-release-${{ matrix.arch }},mode=max
+
+      - name: Export pushed manifest digest
+        env:
+          DIGEST_VAL: ${{ steps.push.outputs.digest }}
+          ARCH_NAME: ${{ matrix.arch }}
+        run: |
+          mkdir -p /tmp/docker-digests
+          printf '%s' "$DIGEST_VAL" > "/tmp/docker-digests/digest-${ARCH_NAME}.txt"
+
+      - name: Upload architecture digest artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: /tmp/docker-digests/digest-${{ matrix.arch }}.txt
+          retention-days: 1
+
+  merge-and-attest:
+    name: Create Multi-Arch Index & Attest Provenance
+    needs: [prepare, build-arch]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download architecture digest artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/docker-digests
+          pattern: docker-digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: needs.prepare.outputs.dockerhub_available == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Merge multi-arch OCI manifest index (GHCR)
+        id: merge_ghcr
+        env:
+          GHCR_TAGS: ${{ needs.prepare.outputs.ghcr_tags }}
+          GHCR_REPO: ${{ env.GHCR_IMAGE }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(cat /tmp/docker-digests/digest-amd64.txt)"
+          ARM64_DIGEST="$(cat /tmp/docker-digests/digest-arm64.txt)"
+          TAG_ARGS=()
+          FIRST_TAG=""
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            [ -z "$FIRST_TAG" ] && FIRST_TAG="$t"
+            TAG_ARGS+=(-t "$t")
+          done <<< "$GHCR_TAGS"
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${GHCR_REPO}@${AMD64_DIGEST}" "${GHCR_REPO}@${ARM64_DIGEST}"
+          INDEX_DIGEST="$(docker buildx imagetools inspect "$FIRST_TAG" --format '{{json .Manifest}}' | jq -r '.digest')"
+          echo "digest=${INDEX_DIGEST}" >> "$GITHUB_OUTPUT"
 
       - name: Attest build provenance (GHCR)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/tylerhats/vitrine-rmm
-          subject-digest: ${{ steps.push.outputs.digest }}
+          subject-digest: ${{ steps.merge_ghcr.outputs.digest }}
           push-to-registry: true
 
+      - name: Merge multi-arch OCI manifest index (Docker Hub)
+        id: merge_dh
+        if: needs.prepare.outputs.dockerhub_available == 'true'
+        env:
+          DH_TAGS: ${{ needs.prepare.outputs.dockerhub_tags }}
+          DH_REPO: docker.io/${{ env.DOCKER_IMAGE }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(cat /tmp/docker-digests/digest-amd64.txt)"
+          ARM64_DIGEST="$(cat /tmp/docker-digests/digest-arm64.txt)"
+          TAG_ARGS=()
+          FIRST_TAG=""
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            [ -z "$FIRST_TAG" ] && FIRST_TAG="$t"
+            TAG_ARGS+=(-t "$t")
+          done <<< "$DH_TAGS"
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${DH_REPO}@${AMD64_DIGEST}" "${DH_REPO}@${ARM64_DIGEST}"
+          INDEX_DIGEST="$(docker buildx imagetools inspect "$FIRST_TAG" --format '{{json .Manifest}}' | jq -r '.digest')"
+          echo "digest=${INDEX_DIGEST}" >> "$GITHUB_OUTPUT"
+
       - name: Attest build provenance (Docker Hub)
-        if: steps.creds.outputs.available == 'true'
+        if: needs.prepare.outputs.dockerhub_available == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: index.docker.io/tylerhats/vitrine-rmm
-          subject-digest: ${{ steps.push.outputs.digest }}
+          subject-digest: ${{ steps.merge_dh.outputs.digest }}
           push-to-registry: true
 
       # Best effort: a failure here (e.g. Docker Hub refusing the description update) must not
       # fail the release or skip the provenance attestations.
       - name: Sync DOCKER_README.md to Docker Hub Overview
-        if: steps.creds.outputs.available == 'true'
+        if: needs.prepare.outputs.dockerhub_available == 'true'
         continue-on-error: true
         uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
         with:

@@ -10,6 +10,8 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyWebsocket from '@fastify/websocket';
+import rateLimit from '@fastify/rate-limit';
+import { buildGlobalRateLimitOptions, claimRateLimitRegistration } from '../src/routes/api/rateLimiting.js';
 import WebSocket from 'ws';
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vitrine-test-v321-'));
@@ -189,6 +191,9 @@ test.before(async () => {
   // WebSocket server enforcing ownerUserId + amtToken matching server.ts
   wsApp = Fastify();
   await wsApp.register(fastifyWebsocket);
+  if (claimRateLimitRegistration(wsApp)) {
+    await wsApp.register(rateLimit, buildGlobalRateLimitOptions());
+  }
   wsApp.get('/ws/media/:sessionId', { websocket: true }, (rawSocket, req) => {
     const socket = (rawSocket as any).socket || rawSocket;
     const { sessionId } = (req.params || {}) as { sessionId: string };

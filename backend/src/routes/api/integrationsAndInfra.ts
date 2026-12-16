@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { nextLocalTicketNumber } from '../../utils/ticketNumbers.js';
+import { extractServerSpkiPin } from '../../utils/tlsPin.js';
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { codeSigningService } from '../../services/signing/index.js';
@@ -1042,6 +1043,27 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
       proxyType: body.reverse_proxy_type || 'nginx',
       checks
     };
+  });
+
+  server.post('/api/proxy-tls/extract-pin', async (request, reply) => {
+    const body = (request.body || {}) as { urlOrHost?: string };
+    const settings = (db.prepare('SELECT custom_domain FROM settings WHERE id = 1').get() || {}) as {
+      custom_domain?: string;
+    };
+    const { host: reqHost } = resolveSafeRequestOriginParts(request);
+    const target = String(body.urlOrHost || settings.custom_domain || reqHost || '').trim();
+    if (!target) {
+      return reply.status(400).send({ error: 'Provide a domain, hostname, or HTTPS URL to inspect.' });
+    }
+    try {
+      const result = await extractServerSpkiPin(target);
+      return { success: true, ...result };
+    } catch (err: any) {
+      return reply.status(400).send({
+        success: false,
+        error: err?.message || 'Failed to inspect server TLS certificate.'
+      });
+    }
   });
 
   // ============================================================================
