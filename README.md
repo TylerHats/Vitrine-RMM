@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/TylerHats/Vitrine-RMM/releases/latest"><img src="https://img.shields.io/badge/Release-v3.4.0_Stable-00f2fe?style=flat-square&logo=github" alt="v3.4.0 Stable" /></a>
+  <a href="https://github.com/TylerHats/Vitrine-RMM/releases/latest"><img src="https://img.shields.io/badge/Release-v3.4.1_Stable-00f2fe?style=flat-square&logo=github" alt="v3.4.1 Stable" /></a>
   <a href="https://github.com/TylerHats/Vitrine-RMM/wiki"><img src="https://img.shields.io/badge/Documentation-GitHub_Wiki-00f2fe?style=flat-square&logo=github" alt="Wiki Documentation" /></a>
   <a href="https://hub.docker.com/r/tylerhats/vitrine-rmm"><img src="https://img.shields.io/badge/Docker-amd64_%7C_arm64-blue?style=flat-square&logo=docker" alt="Docker Hub Multi-Arch" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-green?style=flat-square" alt="License" /></a>
@@ -157,7 +157,7 @@ git clone https://github.com/TylerHats/Vitrine-RMM.git
 cd Vitrine-RMM
 docker compose up -d
 ```
-Pulls the pinned multi-architecture (`linux/amd64` & `linux/arm64`) image from Docker Hub (`tylerhats/vitrine-rmm:3.4.0`; `:latest` also available). By default `docker-compose.yml` binds `127.0.0.1:8080:8080` for reverse-proxy termination with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tini` (`init: true`), `pids_limit: 256`, and `mem_limit: 2g`. See [`DOCKER_README.md`](DOCKER_README.md) for Docker Secrets (`VITRINE_MASTER_KEY_FILE`), host bind-mount permissions, direct LAN exposure (`8080:8080`), optional `--profile full-stack` legacy MeshCentral migration stack, optional port `4433` (Intel AMT CIRA MPS), and full environment variable details.
+Pulls the pinned multi-architecture (`linux/amd64` & `linux/arm64`) image from Docker Hub (`tylerhats/vitrine-rmm:3.4.1`; `:latest` also available). By default `docker-compose.yml` binds `127.0.0.1:8080:8080` for reverse-proxy termination with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tini` (`init: true`), `pids_limit: 256`, and `mem_limit: 2g`. See [`DOCKER_README.md`](DOCKER_README.md) for Docker Secrets (`VITRINE_MASTER_KEY_FILE`), host bind-mount permissions, direct LAN exposure (`8080:8080`), optional `--profile full-stack` legacy MeshCentral migration stack, optional port `4433` (Intel AMT CIRA MPS), and full environment variable details.
 
 > **Release automation:** publishing a GitHub Release builds the multi-arch image with GitHub Actions (Trivy-gated) and pushes it to Docker Hub (`tylerhats/vitrine-rmm`) and GitHub Container Registry (`ghcr.io/tylerhats/vitrine-rmm`) with the same tags: `:X.Y.Z`, `:X.Y`, `:X` and `:latest` (stable releases only).
 
@@ -185,7 +185,7 @@ Open `http://localhost:8080/` (or your reverse-proxy HTTPS URL) in your browser:
      * **Enabled by Default**: `virtualization` (`Hypervisors & Virtualization`), `network_topology` (`Network, L2 Topology & Redfish OOB`).
      * **Disabled by Default (Opt-In)**: `backups` (`Endpoint Backup & Recovery`), `documentation` (`Runbooks & Knowledge Base`), `psa_ticketing` (`Built-In PSA Tickets & Time Tracking`), `guest_access` (`Guest & Vendor Access Portal`), `shadow_it` (`Shadow IT & Rogue Tool Detection`), `intel_amt` (`Intel vPro / AMT Out-of-Band Engine` — requires explicit CIRA FQDN, TLS cert, and randomized MEBx policy before activation).
 
-### 5. Upgrading to `v3.4.0` & Key Architecture Notes
+### 5. Upgrading to `v3.4.1` & Key Architecture Notes
 *   **Automatic Schema Migration (`v23`)**: Startup migrates SQLite WAL databases cleanly from prior releases (`Schema v22` and earlier) to Schema **`v23`** (always export a pre-upgrade `.vrmm-backup.gz` archive first), adding per-OS agent binary slot configuration (`agent_slots_config_json`), OSV.dev Linux package CVE cache tables (`osv_query_cache`, `osv_vuln_cache`), OIDC SSO role mapping & JIT onboarding controls (`oidc_role_mapping_*`, `oidc_jit_enabled`, `role_manual`, `user_email_tokens`), QuickSupport tech-code gating defaults & promotion tracking (`quicksupport_require_tech_code = 1`, `created_by`, `promoted_device_id`), and Dual-Control / WORM SIEM / FTS5 enhancements from `v3.3.0`.
 *   **Removed Active MDM Profile Management**: MDM profile creation, CRUD tabs, policy bindings, and `/api/mdm-profiles` endpoints remain removed. Passive, read-only OS MDM inventory columns (`mdm_compliance_status`, `mdm_provider`) remain intact.
 *   **Modular Feature Defaults**: `documentation`, `psa_ticketing`, and `guest_access` start **OFF** by default in `Settings -> Feature Modules` — re-enable any module you require.
@@ -194,9 +194,10 @@ Open `http://localhost:8080/` (or your reverse-proxy HTTPS URL) in your browser:
 
 ---
 
-## 🛡️ What's New & Comprehensive Matrix (`v3.4.0 Stable`)
+## 🛡️ What's New & Comprehensive Matrix (`v3.4.1 Stable`)
 
-0. **What's New in `v3.4.0` (Split Agent Slots, Single-Binary QuickSupport, Ed25519 Signed OTA, OSV.dev CVEs & Security/SSO Hardening)**:
+0. **What's New in `v3.4.1` & `v3.4.0`**:
+   * **`v3.4.1` Additions**: Global tiered API rate limiting (`@fastify/rate-limit` across `agent`/`strict`/`api`/`web` buckets), optional TLS SPKI SHA-256 certificate pinning (`curl --pinnedpubkey`) with OOBE Step 4 & Settings UI + backup rotation pins, OS-specific step-by-step **"How to Connect"** end-user instructions in the QuickSupport Portal, macOS QuickSupport -> permanent promotion helper/folder cleanup, CodeQL/Semgrep path-containment hardenings (`0` open alerts), and native `linux/arm64` + `linux/amd64` multi-arch Docker release builds.
    * **Split Control Plane & Per-OS Agent Binary Slots (Docker UI Support & Compatibility Warnings)**: Separated **Control Plane** updates from persistent **Windows / Linux / macOS Agent Binary Slots** (`$DATA_DIR/agent-slots/`), allowing Docker and bare-metal operators to switch OS slots between Stable (`v*` / `agent-<os>-v*`) and Alpha (`alpha-agents`) independently, upload validated `.tar.gz` bundles, roll back cleanly via `.prev`, preserve cached macOS binaries when GitHub runners queue (`pendingCiBuild`), and inspect pre-update compatibility warning modals for endpoints `< v2.4.0`.
    * **Single-Binary QuickSupport & Signed Agent Updates (Ed25519)**: Consolidated QuickSupport into a single self-contained executable on Windows (`QuickSupport-<ServiceName>.exe`) and single-file POSIX scripts with tech-code gating enabled by default and zero local LAPS account mutation, plus server-generated Ed25519 update signing keys (`agent-update-signing.key`, backed up/restored in `.vrmm-backup.gz`) verified across Windows (`ed25519_verify.hpp`), Linux, and macOS OTA updates.
    * **Security, OIDC SSO, First-Run Setup Code & OSV.dev CVE Tracking**: Enforced segment-normalized RBAC path checks, strict 16-byte AES-GCM auth tags, one-time first-run setup code (`vitrine-setup-code` / `VITRINE_SETUP_CODE`), replay-resistant timestamped webhook signatures, linear safe-trim helpers resolving 21 ReDoS alerts, hand-set vs SSO role mapping + opt-in JIT provisioning + password reset/invite hardening, Alpine Linux installers, and opt-in real OSV.dev Linux CVE tracking (`VITRINE_OSV_ENABLED`).

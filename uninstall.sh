@@ -10,7 +10,7 @@ APP_VERSION="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' 
 if [ -z "$APP_VERSION" ]; then
     APP_VERSION="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$PROJ_ROOT/backend/package.json" 2>/dev/null | head -n 1 || true)"
 fi
-[ -n "$APP_VERSION" ] || APP_VERSION="3.4.0"
+[ -n "$APP_VERSION" ] || APP_VERSION="3.4.1"
 
 RESOLVED_DATA_DIR=""
 RESOLVED_BRANDING_DIR=""
