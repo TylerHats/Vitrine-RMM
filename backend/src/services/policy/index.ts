@@ -7,6 +7,19 @@ import { maskSecretValue, decryptVaultSecret, safeOutboundFetch } from '../vault
 import { sendAlertEmailUsingStoredSettings, parseRecipientList } from '../smtp/index.js';
 import { getDeviceRelayAssignments, resolveActiveRelayForScope } from '../relays/index.js';
 import { formatUtcSqlTimestamp, parseUtcSqlTimestampMs } from '../../utils/time.js';
+import { mediaHub } from '../media/mediaHub.js';
+import {
+  type BlankScreenHoldTheme,
+  DEFAULT_BLANK_SCREEN_HOLD_THEME,
+  getDefaultBlankScreenHoldTheme,
+  parsePolicyBlankScreenTheme
+} from './holdTheme.js';
+export {
+  type BlankScreenHoldTheme,
+  DEFAULT_BLANK_SCREEN_HOLD_THEME,
+  getDefaultBlankScreenHoldTheme,
+  parsePolicyBlankScreenTheme
+};
 import {
   getItflowRuntimeConfig,
   createItflowTicket,
@@ -685,6 +698,7 @@ export interface PolicyRule {
   traySupportEmail: string;
   trayMenuItems: TrayMenuItem[];
   bannerConfig: BannerConfig;
+  blankScreenTheme: BlankScreenHoldTheme;
   companionAutoDeploy: boolean;
   alertRules: ConditionAlertRule[];
 }
@@ -785,6 +799,7 @@ function buildBaseEffectivePolicy(
     traySupportEmail: String(globalRow?.tray_support_email || '').trim(),
     trayMenuItems: parsePolicyTrayMenuItems(globalRow?.tray_menu_items_json),
     bannerConfig: parsePolicyBannerConfig(globalRow?.banner_config_json),
+    blankScreenTheme: parsePolicyBlankScreenTheme(globalRow?.blank_screen_theme_json),
     companionAutoDeploy: Boolean(globalRow?.companion_auto_deploy ?? 0),
     alertRules: parsePolicyAlertRules(globalRow?.alert_rules_json, 'global', null),
     inheritanceChain: [{ tier: 'global', name: globalRow?.name || 'Global MSP Baseline' }]
@@ -1081,6 +1096,7 @@ const SQLITE_POLICY_DEFAULTS: Record<string, unknown> = {
   tray_support_email: '',
   tray_menu_items_json: null,
   banner_config_json: null,
+  blank_screen_theme_json: null,
   companion_auto_deploy: 0
 };
 
@@ -1103,7 +1119,12 @@ function applyOverrides(target: EffectiveDevicePolicy, source: any, _globalRow?:
     if (explicitKeys) {
       if (!explicitKeys.has(col)) return false;
       if (source[col] == null) {
-        return col === 'backup_policy_id' || col === 'tray_menu_items_json' || col === 'banner_config_json';
+        return (
+          col === 'backup_policy_id' ||
+          col === 'tray_menu_items_json' ||
+          col === 'banner_config_json' ||
+          col === 'blank_screen_theme_json'
+        );
       }
       return true;
     }
@@ -1216,6 +1237,9 @@ function applyOverrides(target: EffectiveDevicePolicy, source: any, _globalRow?:
   }
   if (shouldApply('banner_config_json')) {
     target.bannerConfig = parsePolicyBannerConfig(source.banner_config_json);
+  }
+  if (shouldApply('blank_screen_theme_json')) {
+    target.blankScreenTheme = parsePolicyBlankScreenTheme(source.blank_screen_theme_json);
   }
   if (shouldApply('companion_auto_deploy')) target.companionAutoDeploy = Boolean(source.companion_auto_deploy);
 
@@ -2914,3 +2938,12 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
     psaTicketsCreated
   };
 }
+
+mediaHub.registerPolicyHoldThemeResolver((deviceId: string) => {
+  const eff = resolveEffectiveDevicePolicy(deviceId);
+  return {
+    blankScreenTheme: eff.blankScreenTheme,
+    trayBrandName: eff.trayBrandName,
+    trayIconUrl: eff.trayIconUrl
+  };
+});

@@ -619,6 +619,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         hasBoolSettingChanged('tls_cert_pin_enabled') ||
         hasPlainSettingChanged('tls_cert_pin_sha256') ||
         hasPlainSettingChanged('tls_cert_pin_backup_sha256') ||
+        hasBoolSettingChanged('passkeys_enabled') ||
         (body.backup_encryption_enabled !== undefined &&
           Boolean(body.backup_encryption_enabled) === false &&
           Boolean(current.backup_encryption_enabled)));
@@ -887,6 +888,8 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         tls_cert_pin_enabled = COALESCE(?, tls_cert_pin_enabled),
         tls_cert_pin_sha256 = COALESCE(?, tls_cert_pin_sha256),
         tls_cert_pin_backup_sha256 = COALESCE(?, tls_cert_pin_backup_sha256),
+        passkeys_enabled = COALESCE(?, passkeys_enabled),
+        h264_streaming_enabled = COALESCE(?, h264_streaming_enabled),
         updated_at = CURRENT_TIMESTAMP
       WHERE id = 1
     `).run(
@@ -1026,7 +1029,9 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         : null,
       body.tls_cert_pin_enabled != null ? (body.tls_cert_pin_enabled ? 1 : 0) : null,
       normalizedPrimaryPin,
-      normalizedBackupPin
+      normalizedBackupPin,
+      body.passkeys_enabled != null ? (body.passkeys_enabled ? 1 : 0) : null,
+      body.h264_streaming_enabled != null ? (body.h264_streaming_enabled ? 1 : 0) : null
     );
 
     amtMpsServer.syncFromDatabase();

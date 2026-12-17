@@ -18,6 +18,8 @@ export interface QbrScopeData {
   encryptionPct: number;
   edrPct: number;
   healthScore: number;
+  cisCompliancePct: number | null;
+  cisScannedDevices: number;
   quarantinedCount: number;
   remediationCount: number;
   ticketCount: number;
@@ -179,6 +181,14 @@ export function gatherQbrScopeData(tenantId?: string | null, allowedTenants: str
   const patchPct = totalPatches > 0 ? Math.round((installedPatches / totalPatches) * 100) : 100;
   const encPct = totalDevices > 0 ? Math.round((encCount / totalDevices) * 100) : 100;
   const edrPct = totalDevices > 0 ? Math.round((edrCount / totalDevices) * 100) : 100;
+  const cisRows = db
+    .prepare(`SELECT cis_score_pct FROM devices ${activeWhere} AND cis_score_pct IS NOT NULL`)
+    .all(...params) as Array<{ cis_score_pct: number }>;
+  const cisScannedDevices = cisRows.length;
+  const cisCompliancePct =
+    cisScannedDevices > 0
+      ? Number((cisRows.reduce((acc, r) => acc + Number(r.cis_score_pct || 0), 0) / cisScannedDevices).toFixed(1))
+      : null;
   const healthScore = Math.round(availPct * 0.3 + patchPct * 0.25 + encPct * 0.25 + edrPct * 0.2);
 
   let tenantName = 'All Managed Clients';
@@ -202,6 +212,8 @@ export function gatherQbrScopeData(tenantId?: string | null, allowedTenants: str
     encryptionPct: encPct,
     edrPct,
     healthScore,
+    cisCompliancePct,
+    cisScannedDevices,
     quarantinedCount,
     remediationCount,
     ticketCount,
@@ -308,7 +320,7 @@ export async function generateQbrPdfBuffer(params: {
       .font('Helvetica')
       .fontSize(9.5)
       .text(
-        `During ${data.quarter}, ${data.tenantName} maintained a composite health index of ${data.healthScore}/100 across ${data.totalDevices} endpoint(s), achieving ${data.patchCompliancePct}% patch compliance, ${data.encryptionPct}% disk encryption coverage with vaulted escrow, and ${data.edrPct}% active EDR/AV protection. ${data.remediationCount} automated self-healing remediation run(s) executed and ${data.warrantyExpiringCount} asset(s) have warranty expiration within 90 days.`,
+        `During ${data.quarter}, ${data.tenantName} maintained a composite health index of ${data.healthScore}/100 across ${data.totalDevices} endpoint(s), achieving ${data.patchCompliancePct}% patch compliance, ${data.encryptionPct}% disk encryption coverage with vaulted escrow, and ${data.edrPct}% active EDR/AV protection.${data.cisCompliancePct !== null ? ` CIS Level 1 baseline posture averaged ${data.cisCompliancePct}% across ${data.cisScannedDevices} audited endpoint(s).` : ''} ${data.remediationCount} automated self-healing remediation run(s) executed and ${data.warrantyExpiringCount} asset(s) have warranty expiration within 90 days.`,
         { lineGap: 3 }
       );
 

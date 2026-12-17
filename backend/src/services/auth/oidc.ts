@@ -580,9 +580,9 @@ export async function completeOidcCallbackDetailed(params: {
 
   if (pending.mode === 'stepup') {
     const bound = db
-      .prepare('SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub FROM users WHERE id = ?')
+      .prepare('SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub, active FROM users WHERE id = ?')
       .get(pending.userId || '') as any;
-    if (!bound || bound.oidc_issuer !== issuer || bound.oidc_sub !== subject) {
+    if (!bound || Number(bound.active ?? 1) === 0 || bound.oidc_issuer !== issuer || bound.oidc_sub !== subject) {
       throw new Error('The account you confirmed with is not the account signed in to Vitrine. Sign in again with your own account.');
     }
     if (!Number.isFinite(authTime)) {
@@ -620,7 +620,7 @@ export async function completeOidcCallbackDetailed(params: {
   // 1. Primary lookup: immutable (oidc_issuer, oidc_sub) binding
   let existing = db
     .prepare(
-      'SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub FROM users WHERE oidc_issuer = ? AND oidc_sub = ? LIMIT 1'
+      'SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub, active FROM users WHERE oidc_issuer = ? AND oidc_sub = ? LIMIT 1'
     )
     .get(issuer, subject) as any;
 
@@ -631,7 +631,7 @@ export async function completeOidcCallbackDetailed(params: {
     }
     const byEmail = db
       .prepare(
-        "SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub FROM users WHERE email != '' AND LOWER(email) = LOWER(?) LIMIT 1"
+        "SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub, active FROM users WHERE email != '' AND LOWER(email) = LOWER(?) LIMIT 1"
       )
       .get(email) as any;
 
@@ -658,6 +658,9 @@ export async function completeOidcCallbackDetailed(params: {
     throw new Error(
       `No Vitrine RMM user account matches verified SSO email '${email || subject}'. Ask an MSP Super Admin to pre-register this exact email under Settings -> Team & RBAC.`
     );
+  }
+  if (Number(existing.active ?? 1) === 0) {
+    throw new Error('This Vitrine RMM user account has been disabled by your administrator or identity provider.');
   }
 
   const mapping = applyOidcRoleMapping(existing, { ...(userinfoClaims || {}), ...idClaims });

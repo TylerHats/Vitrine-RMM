@@ -1291,7 +1291,7 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
   bool compSigned = pObj.getBool("signed", false);
   bool checkRev = pObj.getBool("checkRevocation", false);
   bool autoRb = pObj.getBool("autoRollback", true);
-  std::string targetVer = pObj.getStr("targetVersion", "3.4.2");
+  std::string targetVer = pObj.getStr("targetVersion", "3.5.0");
   std::string pinnedPubB64 =
       trimAscii(readTextFile(joinPath(selfDir, L"update-signing-key")));
 
@@ -1368,7 +1368,7 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
   DeleteFileW(oldExe.c_str());
 
   std::string pendJson =
-      "{\"previousVersion\":\"3.4.2\",\"targetVersion\":\"" +
+      "{\"previousVersion\":\"3.5.0\",\"targetVersion\":\"" +
       jsonEscape(targetVer) + "\",\"attempts\":0,\"hasTrayPrev\":" +
       std::string(hasTrayPrev ? "true" : "false") +
       ",\"autoRollback\":" + std::string(autoRb ? "true" : "false") + "}";
@@ -1895,6 +1895,78 @@ static bool executeSingleAgentTask(
                                           ? "Failed to launch script runtime"
                                           : er.output),
                        pObj.getStr("backupJobId"), allowSelfSigned, ws);
+  } else if (ttype == "jit_elevate") {
+    std::string grantId = pObj.getStr("jitGrantId");
+    std::string uname = trimAscii(pObj.getStr("username"));
+    int64_t expEpoch = pObj.getInt("expiresAtEpochSec", 0);
+    if (expEpoch <= 0) {
+      int64_t durMin = std::max<int64_t>(5, std::min<int64_t>(480, pObj.getInt("durationMinutes", 30)));
+      expEpoch = static_cast<int64_t>(time(nullptr)) + durMin * 60;
+    }
+    auto isSafeWinUser = [](const std::string& s) {
+      if (s.empty() || s.size() > 64 || s.find("..") != std::string::npos) return false;
+      std::string low = toLowerAscii(s);
+      if (low == "administrator" || low == "system" || low == "nt authority\\system" || low == "guest") return false;
+      for (char c : s) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '_' || c == '-' || c == '\\')) return false;
+      }
+      return true;
+    };
+    if (!isSafeWinUser(uname) || grantId.empty()) {
+      sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Invalid JIT elevation target or grant ID", "", allowSelfSigned, ws);
+      return true;
+    }
+    bool wasAdmin = false;
+    std::string addErr;
+    if (!addUserToWinAdminsGroup(utf8ToWide(uname), wasAdmin, addErr)) {
+      sendTaskResultDual(srv, tok, devId, taskId, 1, "", addErr.empty() ? "Failed to elevate user" : addErr, "", allowSelfSigned, ws);
+      return true;
+    }
+    // Persist active grant atomically so offline / reboot sweeps always revoke cleanly
+    std::wstring grantsPath = joinPath(selfDir, L"jit-grants.json");
+    JsonVal arr;
+    parseJson(readTextFile(grantsPath), arr);
+    if (arr.type != JsonVal::J_ARR) { arr = JsonVal{}; arr.type = JsonVal::J_ARR; }
+    std::vector<JsonVal> nextArr;
+    for (auto& g : arr.arrVal) {
+      if (g.type == JsonVal::J_OBJ && g.getStr("grantId") != grantId) nextArr.push_back(g);
+    }
+    if (!wasAdmin) {
+      JsonVal entry; entry.type = JsonVal::J_OBJ;
+      JsonVal jId; jId.type = JsonVal::J_STR; jId.strVal = grantId; entry.setObj("grantId", std::move(jId));
+      JsonVal jU; jU.type = JsonVal::J_STR; jU.strVal = uname; entry.setObj("username", std::move(jU));
+      JsonVal jE; jE.type = JsonVal::J_NUM; jE.numVal = static_cast<double>(expEpoch); entry.setObj("expiresAtEpochSec", std::move(jE));
+      nextArr.push_back(std::move(entry));
+    }
+    arr.arrVal = std::move(nextArr);
+    writeTextFileAtomic(grantsPath, serializeJson(arr));
+    std::string okJson = "{\"grantId\":\"" + jsonEscape(grantId) + "\",\"username\":\"" + jsonEscape(uname) +
+                         "\",\"wasAlreadyAdmin\":" + std::string(wasAdmin ? "true" : "false") +
+                         ",\"expiresAtEpochSec\":" + std::to_string(expEpoch) + "}";
+    sendTaskResultDual(srv, tok, devId, taskId, 0, okJson, "", "", allowSelfSigned, ws);
+  } else if (ttype == "jit_revoke") {
+    std::string grantId = pObj.getStr("jitGrantId");
+    std::string uname = trimAscii(pObj.getStr("username"));
+    bool wasAdmin = pObj.getBool("wasAlreadyAdmin", false);
+    std::string remErr;
+    bool ok = wasAdmin ? true : removeUserFromWinAdminsGroup(utf8ToWide(uname), remErr);
+    std::wstring grantsPath = joinPath(selfDir, L"jit-grants.json");
+    JsonVal arr;
+    if (parseJson(readTextFile(grantsPath), arr) && arr.type == JsonVal::J_ARR) {
+      std::vector<JsonVal> nextArr;
+      for (auto& g : arr.arrVal) {
+        if (g.type == JsonVal::J_OBJ && g.getStr("grantId") != grantId &&
+            toLowerAscii(g.getStr("username")) != toLowerAscii(uname)) {
+          nextArr.push_back(g);
+        }
+      }
+      arr.arrVal = std::move(nextArr);
+      writeTextFileAtomic(grantsPath, serializeJson(arr));
+    }
+    sendTaskResultDual(srv, tok, devId, taskId, ok ? 0 : 1,
+                       ok ? ("Revoked JIT elevation for " + uname) : "",
+                       ok ? "" : remErr, "", allowSelfSigned, ws);
   }
   return true;
 }
@@ -2045,7 +2117,8 @@ static bool isImmediateOrExitTaskTypeWin(const JsonVal &t) {
   if (tt.empty()) tt = t.getStr("task_type");
   return tt == "self_update" || tt == "self_uninstall" || tt == "tray_notify" ||
          tt == "show_notice" || tt == "reboot_prompt" || tt == "qs_bar_dock" ||
-         tt == "remote_consent_prompt" || tt == "wol_relay";
+         tt == "remote_consent_prompt" || tt == "wol_relay" ||
+         tt == "jit_elevate" || tt == "jit_revoke";
 }
 
 static bool applyCheckinResponsePayload(
@@ -3366,6 +3439,98 @@ private:
 // std::mt19937 seeded once from OS entropy (BCryptGenRandom) mixed with the
 // current time and pid, so agents started together still get different
 // sequences.
+static bool isValidLowerHex64Win(const std::string &s) {
+  if (s.size() != 64)
+    return false;
+  for (unsigned char ch : s) {
+    if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')))
+      return false;
+  }
+  return true;
+}
+
+static JsonVal preparePrivacyModeMessage(const JsonVal &msg,
+                                           const std::string &srv,
+                                           const std::string &tok,
+                                           const std::wstring &selfDir,
+                                           bool allowSelfSigned) {
+  if (!msg.getBool("blankScreen", false))
+    return msg;
+  const JsonVal *th = msg.get("holdTheme");
+  if (!th || th->type != JsonVal::J_OBJ)
+    return msg;
+  if (toLowerAscii(trimAscii(th->getStr("mode", ""))) != "video")
+    return msg;
+
+  std::string videoUrl = trimAscii(th->getStr("videoUrl", ""));
+  std::string videoSha256 = toLowerAscii(trimAscii(th->getStr("videoSha256", "")));
+  if (videoUrl.empty() || !isValidLowerHex64Win(videoSha256))
+    return msg;
+
+  std::string fullUrl;
+  if (videoUrl.rfind("/", 0) == 0) {
+    std::string base = srv;
+    while (!base.empty() && base.back() == '/')
+      base.pop_back();
+    fullUrl = base + videoUrl;
+  } else {
+    // Reject arbitrary off-server URLs; only relative server paths are permitted.
+    return msg;
+  }
+
+  std::string hintName =
+      toLowerAscii(trimAscii(th->getStr("videoFilename", videoUrl)));
+  std::wstring ext = L".mp4";
+  if (hintName.size() >= 5 &&
+      hintName.compare(hintName.size() - 5, 5, ".webm") == 0) {
+    ext = L".webm";
+  }
+
+  std::wstring cacheDir = selfDir;
+  if (!cacheDir.empty() && cacheDir.back() != L'\\' && cacheDir.back() != L'/')
+    cacheDir += L'\\';
+  cacheDir += L"hold-themes";
+  CreateDirectoryW(cacheDir.c_str(), nullptr);
+  if (!isSafeDirectoryNoReparse(cacheDir))
+    return msg;
+
+  std::wstring targetPath =
+      cacheDir + L"\\" + utf8ToWide(videoSha256) + ext;
+  std::string existingHex;
+  bool verified =
+      isRegularNonReparseFileWin(targetPath) &&
+      computeFileSha256HexNoReparseWin(targetPath, existingHex) &&
+      toLowerAscii(existingHex) == videoSha256;
+
+  if (!verified) {
+    std::string dlErr;
+    std::vector<std::pair<std::string, std::string>> hdrs = {
+        {"x-vitrine-agent-token", tok}};
+    if (httpDownloadToFile(fullUrl, targetPath, allowSelfSigned, dlErr, 25000,
+                           hdrs)) {
+      existingHex.clear();
+      verified = isRegularNonReparseFileWin(targetPath) &&
+                 computeFileSha256HexNoReparseWin(targetPath, existingHex) &&
+                 toLowerAscii(existingHex) == videoSha256;
+      if (!verified) {
+        DeleteFileW(targetPath.c_str());
+      }
+    }
+  }
+
+  if (!verified)
+    return msg;
+
+  JsonVal out = msg;
+  JsonVal thCopy = *th;
+  JsonVal lv;
+  lv.type = JsonVal::J_STR;
+  lv.strVal = wideToUtf8(targetPath);
+  thCopy.setObj("localVideoPath", std::move(lv));
+  out.setObj("holdTheme", std::move(thCopy));
+  return out;
+}
+
 static std::mt19937 &reconnectJitterRng() {
   static std::mt19937 rng = [] {
     uint8_t entropy[8] = {0};
@@ -3443,6 +3608,34 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
   uint64_t wsBackoffMs = 5000;
   uint64_t nextWsRetryMs = 0;
   uint64_t lastFlushMs = 0;
+  uint64_t lastJitSweepMs = 0;
+  auto sweepExpiredJitGrantsWin = [&]() {
+    std::wstring grantsPath = joinPath(selfDir, L"jit-grants.json");
+    std::string raw = readTextFile(grantsPath);
+    if (raw.empty()) return;
+    JsonVal arr;
+    if (!parseJson(raw, arr) || arr.type != JsonVal::J_ARR || arr.arrVal.empty()) return;
+    int64_t nowEpoch = static_cast<int64_t>(time(nullptr));
+    std::vector<JsonVal> keep;
+    bool changed = false;
+    for (auto& g : arr.arrVal) {
+      if (g.type != JsonVal::J_OBJ) { changed = true; continue; }
+      int64_t exp = g.getInt("expiresAtEpochSec", 0);
+      std::string uname = trimAscii(g.getStr("username"));
+      if (exp > 0 && nowEpoch >= exp) {
+        std::string rErr;
+        if (!uname.empty()) removeUserFromWinAdminsGroup(utf8ToWide(uname), rErr);
+        changed = true;
+      } else {
+        keep.push_back(g);
+      }
+    }
+    if (changed) {
+      arr.arrVal = std::move(keep);
+      writeTextFileAtomic(grantsPath, serializeJson(arr));
+    }
+  };
+  sweepExpiredJitGrantsWin();
   bool httpCheckinFailed = false;
   std::vector<std::string> seenTaskIds;
 
@@ -3500,6 +3693,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
   while (true) {
     if (g_stopEvent && WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0)
       break;
+    sweepExpiredJitGrantsWin();
     if (otaWatchActive && otaWatchAutoRollback &&
         (GetTickCount64() - otaWatchStartMs >= 90000ULL)) {
       taskRunner.stop();
@@ -3582,11 +3776,13 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
             lastOkEpoch = sessStart;
             writeAgentStatusFile(trayPaths.inboxDir, true, lastOkEpoch,
                                  sessStart, sleepSec, 101);
+            bool winH264Ok = vitrine_h264::probeWindowsH264Support();
             ws.sendText(
-                "{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":"
-                "\"windows\",\"version\":\"3.4.2\",\"trayVersion\":\"3.4.2\","
+                std::string("{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":"
+                "\"windows\",\"version\":\"3.5.0\",\"trayVersion\":\"3.5.0\","
                 "\"protocolVersion\":3,\"capabilities\":[\"vft1\",\"fs_"
-                "native\",\"multi_monitor\",\"autotype\"]}");
+                "native\",\"multi_monitor\",\"autotype\"") +
+                (winH264Ok ? ",\"h264\"" : "") + "]}");
 
             bool fullInv = (checkinCount % 24 == 0);
             checkinCount++;
@@ -3614,6 +3810,10 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                 return;
               }
               uint64_t loopMs = GetTickCount64();
+              if (loopMs - lastJitSweepMs >= 10000) {
+                sweepExpiredJitGrantsWin();
+                lastJitSweepMs = loopMs;
+              }
               if (loopMs - lastFlushMs >= 1500) {
                 flushTrayOutbox(trayPaths, srv, tok, devId, allowSelfSigned,
                                 &ws);
@@ -3736,8 +3936,15 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                              mtype == "ghost_launch" || mtype == "send_sas" ||
                              mtype == "send_combo" ||
                              mtype == "select_monitor" ||
-                             mtype == "set_quality") {
+                             mtype == "set_quality" ||
+                             mtype == "set_codec" ||
+                             mtype == "request_keyframe" ||
+                             mtype == "set_cursor_options") {
                     mediaMgr.handleControlMessage(msg, mtype);
+                  } else if (mtype == "set_privacy_mode") {
+                    JsonVal prepared = preparePrivacyModeMessage(
+                        msg, srv, tok, selfDir, allowSelfSigned);
+                    mediaMgr.handleControlMessage(prepared, mtype);
                   } else if (mtype == "remote_consent_prompt") {
                     const JsonVal *pv = msg.get("payload");
                     JsonVal pObj =

@@ -2,6 +2,8 @@
 
 #include "vitrine-common.hpp"
 #include "tiny_jpeg.hpp"
+#include "win_h264.hpp"
+#include "win_privacy.hpp"
 
 #ifndef PW_RENDERFULLCONTENT
 #define PW_RENDERFULLCONTENT 0x00000002
@@ -64,6 +66,11 @@ class WinMediaSessionManager {
   volatile LONG jpegQuality = 75;
   volatile LONG activeMonitorIndex = 0;
   volatile LONG monitorStatusDirty = 0;
+  volatile LONG useH264 = 0;
+  volatile LONG forceH264Keyframe = 0;
+  volatile LONG showRemoteCursor = 1;
+  vitrine_h264::WinH264Encoder h264Enc;
+  vitrine_privacy::WinPrivacyController privacyCtl;
 
   HDESK hGhostDesk = nullptr;
   HANDLE hGhostJob = nullptr;
@@ -507,11 +514,15 @@ class WinMediaSessionManager {
     if (activeSessionId.empty()) return;
 
     mode = msg.getStr("mode", "interactive");
-    InterlockedExchange(&targetFps, static_cast<LONG>(std::max<int64_t>(2, std::min<int64_t>(24, msg.getInt("fps", 12)))));
+    InterlockedExchange(&targetFps, static_cast<LONG>(std::max<int64_t>(2, std::min<int64_t>(30, msg.getInt("fps", 12)))));
     InterlockedExchange(&targetMaxWidth, static_cast<LONG>(std::max<int64_t>(640, std::min<int64_t>(3840, msg.getInt("maxWidth", 1920)))));
     InterlockedExchange(&jpegQuality, static_cast<LONG>(std::max<int64_t>(30, std::min<int64_t>(95, msg.getInt("quality", 75)))));
     InterlockedExchange(&activeMonitorIndex, static_cast<LONG>(std::max<int64_t>(-1, std::min<int64_t>(32, msg.getInt("monitorIndex", 0)))));
+    InterlockedExchange(&showRemoteCursor, msg.getBool("showRemoteCursor", true) ? 1L : 0L);
     InterlockedExchange(&monitorStatusDirty, 0);
+    std::string reqCodec = toLowerAscii(trimAscii(msg.getStr("codec", "jpeg")));
+    InterlockedExchange(&useH264, (reqCodec == "h264") ? 1 : 0);
+    InterlockedExchange(&forceH264Keyframe, (reqCodec == "h264") ? 1 : 0);
 
     lastFrameHash = 0;
     lastHashW = 0;
@@ -592,7 +603,7 @@ class WinMediaSessionManager {
       LeaveCriticalSection(&proxyCs);
 
       if (hProcDup) {
-        if (WaitForSingleObject(hProcDup, 600) == WAIT_TIMEOUT) {
+        if (WaitForSingleObject(hProcDup, 1500) == WAIT_TIMEOUT) {
           if (hJobDup) TerminateJobObject(hJobDup, 0);
           TerminateProcess(hProcDup, 0);
         }
@@ -627,6 +638,7 @@ class WinMediaSessionManager {
       }
       cleanupGhostDesktop();
     }
+    privacyCtl.reset();
     activeSessionId.clear();
     wsPtr = nullptr;
   }
@@ -667,11 +679,23 @@ class WinMediaSessionManager {
         LONG curFps = InterlockedCompareExchange(&targetFps, 0, 0);
         LONG curMaxW = InterlockedCompareExchange(&targetMaxWidth, 0, 0);
         InterlockedExchange(&jpegQuality, static_cast<LONG>(std::max<int64_t>(30, std::min<int64_t>(95, msg.getInt("quality", curQ)))));
-        InterlockedExchange(&targetFps, static_cast<LONG>(std::max<int64_t>(2, std::min<int64_t>(24, msg.getInt("fps", curFps)))));
+        InterlockedExchange(&targetFps, static_cast<LONG>(std::max<int64_t>(2, std::min<int64_t>(30, msg.getInt("fps", curFps)))));
         InterlockedExchange(&targetMaxWidth, static_cast<LONG>(std::max<int64_t>(640, std::min<int64_t>(3840, msg.getInt("maxWidth", curMaxW)))));
       } else if (mtype == "select_monitor") {
         int monIdx = static_cast<int>(std::max<int64_t>(-1, std::min<int64_t>(32, msg.getInt("monitorIndex", 0))));
         InterlockedExchange(&activeMonitorIndex, static_cast<LONG>(monIdx));
+      } else if (mtype == "set_codec") {
+        std::string c = toLowerAscii(trimAscii(msg.getStr("codec", "jpeg")));
+        InterlockedExchange(&useH264, (c == "h264") ? 1 : 0);
+        InterlockedExchange(&forceH264Keyframe, 1);
+      } else if (mtype == "request_keyframe") {
+        InterlockedExchange(&forceKeyFrame, 1);
+        InterlockedExchange(&forceH264Keyframe, 1);
+      } else if (mtype == "set_cursor_options") {
+        InterlockedExchange(&showRemoteCursor, msg.getBool("showRemoteCursor", true) ? 1L : 0L);
+        InterlockedExchange(&forceKeyFrame, 1);
+      } else if (mtype == "set_privacy_mode") {
+        // Forwarded intact to Session 1 helper over hPipeDn
       }
       std::string fwd = serializeJson(msg);
       pipeSendPacket(hPipeDn, 3, fwd.data(), static_cast<uint32_t>(fwd.size()));
@@ -685,6 +709,32 @@ class WinMediaSessionManager {
         InterlockedExchange(&stopFlag, 1);
         if (hStopEvent) SetEvent(hStopEvent);
       }
+      return;
+    }
+    if (mtype == "set_codec") {
+      std::string c = toLowerAscii(trimAscii(msg.getStr("codec", "jpeg")));
+      InterlockedExchange(&useH264, (c == "h264") ? 1 : 0);
+      InterlockedExchange(&forceKeyFrame, 1);
+      InterlockedExchange(&forceH264Keyframe, 1);
+      return;
+    }
+    if (mtype == "request_keyframe") {
+      InterlockedExchange(&forceKeyFrame, 1);
+      InterlockedExchange(&forceH264Keyframe, 1);
+      return;
+    }
+    if (mtype == "set_cursor_options") {
+      InterlockedExchange(&showRemoteCursor, msg.getBool("showRemoteCursor", true) ? 1L : 0L);
+      InterlockedExchange(&forceKeyFrame, 1);
+      return;
+    }
+    if (mtype == "set_privacy_mode") {
+      if (mode == "ghost") return;
+      bool blockIn = msg.getBool("blockInput", false);
+      bool blankScr = msg.getBool("blankScreen", false);
+      vitrine_privacy::HoldThemeConfig theme = vitrine_privacy::parseHoldThemeConfig(msg.get("holdTheme"));
+      privacyCtl.applyState(blockIn, blankScr, theme);
+      InterlockedExchange(&forceKeyFrame, 1);
       return;
     }
     if (mtype == "ghost_launch") {
@@ -703,7 +753,7 @@ class WinMediaSessionManager {
       int fps = static_cast<int>(msg.getInt("fps", curFps));
       int mw = static_cast<int>(msg.getInt("maxWidth", curMaxW));
       InterlockedExchange(&jpegQuality, static_cast<LONG>(std::max(30, std::min(95, q))));
-      InterlockedExchange(&targetFps, static_cast<LONG>(std::max(2, std::min(24, fps))));
+      InterlockedExchange(&targetFps, static_cast<LONG>(std::max(2, std::min(30, fps))));
       InterlockedExchange(&targetMaxWidth, static_cast<LONG>(std::max(640, std::min(3840, mw))));
       InterlockedExchange(&forceKeyFrame, 1);
       return;
@@ -1077,6 +1127,7 @@ class WinMediaSessionManager {
       inp.type = INPUT_KEYBOARD;
       inp.ki.wVk = vks[i];
       inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vks[i], MAPVK_VK_TO_VSC));
+      inp.ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
       if (isExtendedVirtualKey(vks[i])) inp.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
       seq.push_back(inp);
     }
@@ -1087,6 +1138,7 @@ class WinMediaSessionManager {
       inp.ki.wVk = vk;
       inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
       inp.ki.dwFlags = KEYEVENTF_KEYUP | (isExtendedVirtualKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
+      inp.ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
       seq.push_back(inp);
     }
     SendInput(static_cast<UINT>(seq.size()), seq.data(), sizeof(INPUT));
@@ -1100,10 +1152,12 @@ class WinMediaSessionManager {
     inps[0].ki.wVk = vk;
     inps[0].ki.wScan = sc;
     inps[0].ki.dwFlags = ext;
+    inps[0].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
     inps[1].type = INPUT_KEYBOARD;
     inps[1].ki.wVk = vk;
     inps[1].ki.wScan = sc;
     inps[1].ki.dwFlags = KEYEVENTF_KEYUP | ext;
+    inps[1].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
     SendInput(2, inps, sizeof(INPUT));
   }
 
@@ -1182,6 +1236,7 @@ class WinMediaSessionManager {
         else flags |= MOUSEEVENTF_LEFTUP;
       }
       inp.mi.dwFlags = flags;
+      inp.mi.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
       SendInput(1, &inp, sizeof(INPUT));
       return;
     }
@@ -1196,6 +1251,7 @@ class WinMediaSessionManager {
       }
       inp.mi.dwFlags = flags;
       inp.mi.mouseData = static_cast<DWORD>(ev.deltaY < 0 ? WHEEL_DELTA : -WHEEL_DELTA);
+      inp.mi.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
       SendInput(1, &inp, sizeof(INPUT));
       return;
     }
@@ -1247,23 +1303,27 @@ class WinMediaSessionManager {
                 seq[n].type = INPUT_KEYBOARD;
                 seq[n].ki.wVk = VK_LSHIFT;
                 seq[n].ki.wScan = lshiftSc;
+                seq[n].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
                 ++n;
               }
               seq[n].type = INPUT_KEYBOARD;
               seq[n].ki.wVk = vk;
               seq[n].ki.wScan = sc;
               seq[n].ki.dwFlags = ext;
+              seq[n].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
               ++n;
               seq[n].type = INPUT_KEYBOARD;
               seq[n].ki.wVk = vk;
               seq[n].ki.wScan = sc;
               seq[n].ki.dwFlags = KEYEVENTF_KEYUP | ext;
+              seq[n].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
               ++n;
               if (needShift) {
                 seq[n].type = INPUT_KEYBOARD;
                 seq[n].ki.wVk = VK_LSHIFT;
                 seq[n].ki.wScan = lshiftSc;
                 seq[n].ki.dwFlags = KEYEVENTF_KEYUP;
+                seq[n].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
                 ++n;
               }
               SendInput(n, seq, sizeof(INPUT));
@@ -1276,9 +1336,11 @@ class WinMediaSessionManager {
         inps[0].type = INPUT_KEYBOARD;
         inps[0].ki.wScan = ch;
         inps[0].ki.dwFlags = KEYEVENTF_UNICODE;
+        inps[0].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
         inps[1].type = INPUT_KEYBOARD;
         inps[1].ki.wScan = ch;
         inps[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        inps[1].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
         SendInput(2, inps, sizeof(INPUT));
         sleepInterruptible(12);
       }
@@ -1295,9 +1357,11 @@ class WinMediaSessionManager {
             inps[0].type = INPUT_KEYBOARD;
             inps[0].ki.wScan = wk[0];
             inps[0].ki.dwFlags = KEYEVENTF_UNICODE;
+            inps[0].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
             inps[1].type = INPUT_KEYBOARD;
             inps[1].ki.wScan = wk[0];
             inps[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+            inps[1].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
             SendInput(2, inps, sizeof(INPUT));
           }
         }
@@ -1311,6 +1375,7 @@ class WinMediaSessionManager {
       if (isExtendedVirtualKey(vk)) {
         inp.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
       }
+      inp.ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
       SendInput(1, &inp, sizeof(INPUT));
     }
   }
@@ -1609,6 +1674,58 @@ class WinMediaSessionManager {
     }
 
     int qual = static_cast<int>(InterlockedCompareExchange(&jpegQuality, 0, 0));
+    int fps = static_cast<int>(InterlockedCompareExchange(&targetFps, 0, 0));
+    bool h264Mode = (InterlockedCompareExchange(&useH264, 0, 0) != 0);
+    bool forceH264Kf = (InterlockedExchange(&forceH264Keyframe, 0) != 0) || forceKey;
+
+    if (h264Mode) {
+      int bitrateBps = std::clamp(qual * 30000, 600000, 4000000);
+      std::vector<uint8_t> h264Au;
+      bool isKf = false;
+      if (h264Enc.encodeBgra(bgra, w, h, stride, fps, bitrateBps, forceH264Kf, h264Au, isKf)) {
+        if (!h264Au.empty()) {
+          lastFrameHash = frameHash;
+          lastHashW = w;
+          lastHashH = h;
+          lastFrameSentTick = nowTick;
+
+          uint8_t sidLen = static_cast<uint8_t>(std::min<size_t>(200, activeSessionId.size()));
+          uint32_t tsMs = static_cast<uint32_t>(nowTick & 0xFFFFFFFFULL);
+          std::vector<uint8_t> pkt;
+          pkt.reserve(15 + sidLen + h264Au.size());
+          pkt.push_back('V'); pkt.push_back('M'); pkt.push_back('F'); pkt.push_back('2');
+          pkt.push_back(sidLen);
+          pkt.insert(pkt.end(), activeSessionId.data(), activeSessionId.data() + sidLen);
+          const int encW = std::max(16, w & ~1);
+          const int encH = std::max(16, h & ~1);
+          pkt.push_back(0x01); // codecId = 1 (H.264 Annex-B)
+          pkt.push_back(isKf ? 0x01 : 0x00);
+          pkt.push_back(static_cast<uint8_t>((encW >> 8) & 0xFF));
+          pkt.push_back(static_cast<uint8_t>(encW & 0xFF));
+          pkt.push_back(static_cast<uint8_t>((encH >> 8) & 0xFF));
+          pkt.push_back(static_cast<uint8_t>(encH & 0xFF));
+          pkt.push_back(static_cast<uint8_t>((tsMs >> 24) & 0xFF));
+          pkt.push_back(static_cast<uint8_t>((tsMs >> 16) & 0xFF));
+          pkt.push_back(static_cast<uint8_t>((tsMs >> 8) & 0xFF));
+          pkt.push_back(static_cast<uint8_t>(tsMs & 0xFF));
+          pkt.insert(pkt.end(), h264Au.begin(), h264Au.end());
+          if (hDirectPipeUp != INVALID_HANDLE_VALUE) {
+            if (!pipeSendPacket(hDirectPipeUp, 1, pkt.data(), static_cast<uint32_t>(pkt.size()))) {
+              InterlockedExchange(&pipeClosedFlag, 1);
+            }
+            return;
+          }
+          wsPtr->sendBinary(pkt.data(), pkt.size());
+        }
+        return;
+      }
+      // Graceful fallback to JPEG if MF H.264 encoder unavailable on this host (e.g. Server Core)
+      if (!h264Enc.lastError.empty()) {
+        postStatus(activeSessionId, "h264_fallback", h264Enc.lastError);
+      }
+      InterlockedExchange(&useH264, 0);
+    }
+
     std::vector<uint8_t> jpeg;
     if (!vitrine_jpeg::encodePixelBufferToJpeg(bgra, w, h, stride, 4, true, false, qual, jpeg)) {
       return;
@@ -1863,6 +1980,41 @@ class WinMediaSessionManager {
         if (desktopDc && ensureDib(outW, outH)) {
           SetStretchBltMode(memDc, HALFTONE);
           StretchBlt(memDc, 0, 0, outW, outH, desktopDc, srcLeft, srcTop, srcW, srcH, SRCCOPY | CAPTUREBLT);
+          if (InterlockedCompareExchange(&showRemoteCursor, 0, 0) != 0) {
+            CURSORINFO ci{};
+            ci.cbSize = sizeof(ci);
+            if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor != nullptr) {
+              if (ci.ptScreenPos.x >= srcLeft && ci.ptScreenPos.x < srcLeft + srcW &&
+                  ci.ptScreenPos.y >= srcTop && ci.ptScreenPos.y < srcTop + srcH) {
+                int xHot = 0;
+                int yHot = 0;
+                ICONINFO ii{};
+                if (GetIconInfo(ci.hCursor, &ii)) {
+                  xHot = static_cast<int>(ii.xHotspot);
+                  yHot = static_cast<int>(ii.yHotspot);
+                  if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                  if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                }
+                int curScrX = ci.ptScreenPos.x - xHot;
+                int curScrY = ci.ptScreenPos.y - yHot;
+                int drawX = static_cast<int>(std::llround(
+                    (static_cast<double>(curScrX - srcLeft) * static_cast<double>(outW)) /
+                    static_cast<double>(std::max(1, srcW))));
+                int drawY = static_cast<int>(std::llround(
+                    (static_cast<double>(curScrY - srcTop) * static_cast<double>(outH)) /
+                    static_cast<double>(std::max(1, srcH))));
+                int sysCw = std::max(16, GetSystemMetrics(SM_CXCURSOR));
+                int sysCh = std::max(16, GetSystemMetrics(SM_CYCURSOR));
+                int drawW = std::max(12, static_cast<int>(std::llround(
+                    (static_cast<double>(sysCw) * static_cast<double>(outW)) /
+                    static_cast<double>(std::max(1, srcW)))));
+                int drawH = std::max(12, static_cast<int>(std::llround(
+                    (static_cast<double>(sysCh) * static_cast<double>(outH)) /
+                    static_cast<double>(std::max(1, srcH)))));
+                DrawIconEx(memDc, drawX, drawY, ci.hCursor, drawW, drawH, 0, nullptr, DI_NORMAL);
+              }
+            }
+          }
           GdiFlush();
           sendEncodedFrame(static_cast<const uint8_t*>(pBits), outW, outH, outW * 4);
         }
@@ -1970,6 +2122,8 @@ class WinMediaSessionManager {
     }
     if (hBmp) DeleteObject(hBmp);
     if (memDc) DeleteDC(memDc);
+    h264Enc.shutdown();
+    privacyCtl.reset();
   }
 
   void runSessionProxyLoop() {
@@ -2140,6 +2294,15 @@ class WinMediaSessionManager {
       return;
     }
 
+    if (InterlockedCompareExchange(&useH264, 0, 0) != 0) {
+      const std::string codecMsg = "{\"type\":\"set_codec\",\"codec\":\"h264\"}";
+      pipeSendPacket(newPipeDn, 3, codecMsg.data(), static_cast<uint32_t>(codecMsg.size()));
+    }
+    if (InterlockedCompareExchange(&showRemoteCursor, 0, 0) == 0) {
+      const std::string curMsg = "{\"type\":\"set_cursor_options\",\"showRemoteCursor\":false}";
+      pipeSendPacket(newPipeDn, 3, curMsg.data(), static_cast<uint32_t>(curMsg.size()));
+    }
+
     HANDLE hIoEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     uint8_t pktType = 0;
     std::vector<uint8_t> payload;
@@ -2199,7 +2362,7 @@ class WinMediaSessionManager {
     WinMediaSessionManager mgr;
     mgr.activeSessionId = sid;
     mgr.mode = modeStr.empty() ? "interactive" : modeStr;
-    InterlockedExchange(&mgr.targetFps, static_cast<LONG>(std::max(2, std::min(24, fps))));
+    InterlockedExchange(&mgr.targetFps, static_cast<LONG>(std::max(2, std::min(30, fps))));
     InterlockedExchange(&mgr.targetMaxWidth, static_cast<LONG>(std::max(640, std::min(3840, maxW))));
     InterlockedExchange(&mgr.jpegQuality, static_cast<LONG>(std::max(30, std::min(95, qual))));
     InterlockedExchange(&mgr.activeMonitorIndex, static_cast<LONG>(std::max(-1, std::min(32, monIdx))));

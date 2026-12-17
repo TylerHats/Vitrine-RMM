@@ -6,7 +6,8 @@ import {
   History,
   MessageSquare,
   Package,
-  Server
+  Server,
+  ShieldCheck
 } from 'lucide-react';
 import type {
   ChatMessage,
@@ -99,6 +100,7 @@ import { canMutateFleet } from '../utils/permissions.js';
 import { DEFAULT_ENABLED_MODULES } from '../utils/modules.js';
 import { AttributesTab } from './deviceDetail/AttributesTab.js';
 import { ChatTab } from './deviceDetail/ChatTab.js';
+import { DeviceComplianceJitTab } from './deviceDetail/DeviceComplianceJitTab.js';
 import { DeviceDetailHeader } from './deviceDetail/DeviceDetailHeader.js';
 import { HardwareTab } from './deviceDetail/HardwareTab.js';
 import { HistoryTab } from './deviceDetail/HistoryTab.js';
@@ -2036,6 +2038,17 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         </button>
         <button
           type="button"
+          className={`tab-btn ${activeTab === 'compliance' ? 'active' : ''}`}
+          onClick={() => setActiveTab('compliance')}
+        >
+          <ShieldCheck size={16} />
+          <span>
+            Security &amp; Compliance
+            {device.cis_score_pct !== null && device.cis_score_pct !== undefined ? ` (${device.cis_score_pct}%)` : ''}
+          </span>
+        </button>
+        <button
+          type="button"
           className={`tab-btn ${activeTab === 'attributes' ? 'active' : ''}`}
           onClick={() => setActiveTab('attributes')}
         >
@@ -2231,6 +2244,14 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
           uninstallingSoftId={uninstallingSoftId}
           onUpgradeSoftware={handleUpgradeSoftware}
           onRequestUninstallSoftware={handleRequestUninstallSoftware}
+        />
+      )}
+
+      {activeTab === 'compliance' && (
+        <DeviceComplianceJitTab
+          device={device}
+          canMutate={canMutate}
+          onDeviceDataChanged={onRefreshFleet}
         />
       )}
 

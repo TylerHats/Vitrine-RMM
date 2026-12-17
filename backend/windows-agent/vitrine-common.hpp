@@ -916,8 +916,8 @@ inline HttpResponse httpRequest(
     return resp;
   }
 
-  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.4.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.4.2", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.5.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.5.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!hSession) {
     resp.error = "WinHttpOpen failed";
     return resp;
@@ -1594,7 +1594,7 @@ inline void registerUninstallEntry(const std::wstring& keyName, const std::wstri
   };
   putSz(L"DisplayName", displayName);
   putSz(L"Publisher", publisher);
-  putSz(L"DisplayVersion", L"3.4.2");
+  putSz(L"DisplayVersion", L"3.5.0");
   putSz(L"UninstallString", uninstallCmd);
   putSz(L"QuietUninstallString", uninstallCmd);
   putSz(L"InstallLocation", installDir);
@@ -1757,6 +1757,98 @@ inline bool createOrUpdateLocalAdminAccount(const std::wstring& username, const 
     NetApiBufferFree(pGroups);
   }
   return verified;
+}
+
+inline bool lookupWinAdminsGroupName(wchar_t* grpNameOut, DWORD grpCap) {
+  if (!grpNameOut || grpCap == 0) return false;
+  PSID pAdminSid = nullptr;
+  if (!ConvertStringSidToSidW(L"S-1-5-32-544", &pAdminSid) || !pAdminSid) return false;
+  wchar_t domName[256]{};
+  DWORD domLen = 256;
+  DWORD grpLen = grpCap;
+  SID_NAME_USE snu{};
+  BOOL ok = LookupAccountSidW(nullptr, pAdminSid, grpNameOut, &grpLen, domName, &domLen, &snu);
+  LocalFree(pAdminSid);
+  return ok != FALSE;
+}
+
+inline bool isUserInWinAdminsGroup(const std::wstring& username, bool& inGroupOut) {
+  inGroupOut = false;
+  if (username.empty()) return false;
+  wchar_t grpName[256]{};
+  if (!lookupWinAdminsGroupName(grpName, 256)) return false;
+
+  PLOCALGROUP_USERS_INFO_0 pGroups = nullptr;
+  DWORD entriesRead = 0, totalEntries = 0;
+  NET_API_STATUS st = NetUserGetLocalGroups(
+      nullptr,
+      username.c_str(),
+      0,
+      LG_INCLUDE_INDIRECT,
+      reinterpret_cast<LPBYTE*>(&pGroups),
+      MAX_PREFERRED_LENGTH,
+      &entriesRead,
+      &totalEntries);
+  if (st != NERR_Success) return false;
+  if (pGroups) {
+    for (DWORD i = 0; i < entriesRead; ++i) {
+      if (pGroups[i].lgrui0_name && _wcsicmp(pGroups[i].lgrui0_name, grpName) == 0) {
+        inGroupOut = true;
+        break;
+      }
+    }
+    NetApiBufferFree(pGroups);
+  }
+  return true;
+}
+
+inline bool addUserToWinAdminsGroup(const std::wstring& username, bool& wasAlreadyAdminOut, std::string& errOut) {
+  wasAlreadyAdminOut = false;
+  errOut.clear();
+  if (username.empty()) { errOut = "Empty username"; return false; }
+
+  PUSER_INFO_0 pUser = nullptr;
+  if (NetUserGetInfo(nullptr, username.c_str(), 0, reinterpret_cast<LPBYTE*>(&pUser)) != NERR_Success) {
+    errOut = "Local user account not found on endpoint";
+    return false;
+  }
+  if (pUser) NetApiBufferFree(pUser);
+
+  if (isUserInWinAdminsGroup(username, wasAlreadyAdminOut) && wasAlreadyAdminOut) {
+    return true;
+  }
+
+  wchar_t grpName[256]{};
+  if (!lookupWinAdminsGroupName(grpName, 256)) {
+    errOut = "Unable to resolve localized Administrators group";
+    return false;
+  }
+  LOCALGROUP_MEMBERS_INFO_3 mem{};
+  mem.lgrmi3_domainandname = const_cast<LPWSTR>(username.c_str());
+  NET_API_STATUS gs = NetLocalGroupAddMembers(nullptr, grpName, 3, reinterpret_cast<LPBYTE>(&mem), 1);
+  if (gs != NERR_Success && gs != ERROR_MEMBER_IN_ALIAS) {
+    errOut = "NetLocalGroupAddMembers failed (" + std::to_string(gs) + ")";
+    return false;
+  }
+  return true;
+}
+
+inline bool removeUserFromWinAdminsGroup(const std::wstring& username, std::string& errOut) {
+  errOut.clear();
+  if (username.empty()) return true;
+  wchar_t grpName[256]{};
+  if (!lookupWinAdminsGroupName(grpName, 256)) {
+    errOut = "Unable to resolve localized Administrators group";
+    return false;
+  }
+  LOCALGROUP_MEMBERS_INFO_3 mem{};
+  mem.lgrmi3_domainandname = const_cast<LPWSTR>(username.c_str());
+  NET_API_STATUS gs = NetLocalGroupDelMembers(nullptr, grpName, 3, reinterpret_cast<LPBYTE>(&mem), 1);
+  if (gs != NERR_Success && gs != ERROR_MEMBER_NOT_IN_ALIAS && gs != NERR_UserNotFound) {
+    errOut = "NetLocalGroupDelMembers failed (" + std::to_string(gs) + ")";
+    return false;
+  }
+  return true;
 }
 
 // ============================================================================
@@ -3435,8 +3527,8 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
   const std::string& osVer = hostInfo.osVer;
   std::string out = "{";
   out += "\"deviceId\":\"" + jsonEscape(deviceId) + "\",";
-  out += "\"companionVersion\":\"3.4.2\",";
-  out += "\"trayVersion\":\"3.4.2\",";
+  out += "\"companionVersion\":\"3.5.0\",";
+  out += "\"trayVersion\":\"3.5.0\",";
   out += "\"protocolVersion\":2,";
   out += "\"hostname\":\"" + jsonEscape(hostInfo.hostname) + "\",";
   out += "\"osType\":\"windows\",";

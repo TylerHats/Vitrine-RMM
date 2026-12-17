@@ -221,6 +221,11 @@ export function sanitizeSettingsRowForResponse(row: any): any {
   copy.tls_cert_pin_enabled = Boolean(row.tls_cert_pin_enabled);
   copy.tls_cert_pin_sha256 = String(row.tls_cert_pin_sha256 || '');
   copy.tls_cert_pin_backup_sha256 = String(row.tls_cert_pin_backup_sha256 || '');
+  copy.scim_enabled = Boolean(row.scim_enabled);
+  copy.scim_token_configured = Boolean(row.scim_token_hash);
+  delete copy.scim_token_hash;
+  copy.passkeys_enabled = row.passkeys_enabled === undefined || row.passkeys_enabled === null ? true : Boolean(row.passkeys_enabled);
+  copy.h264_streaming_enabled = row.h264_streaming_enabled === undefined || row.h264_streaming_enabled === null ? true : Boolean(row.h264_streaming_enabled);
   copy.meshcentral_connected = meshBridge.getStatus().connected ? 1 : 0;
   copy.backup_key_acknowledged = Boolean(copy.backup_key_acknowledged);
   copy.enabled_modules = parseEnabledModules(copy.enabled_modules_json);
@@ -822,6 +827,21 @@ export function getRequiredRoutePermission(
   if (pathname === '/api/devices/query') {
     return 'devices:read';
   }
+  if (pathname === '/api/compliance/cis/summary') {
+    return 'devices:read';
+  }
+  if (pathname === '/api/compliance/cis/scan-fleet') {
+    return 'devices:manage';
+  }
+  if (/^\/api\/devices\/[^/]+\/cis\/scan$/.test(pathname) && !isSafe) {
+    return 'scripts:run';
+  }
+  if (/^\/api\/devices\/[^/]+\/cis$/.test(pathname) && isSafe) {
+    return 'devices:read';
+  }
+  if (/^\/api\/devices\/[^/]+\/jit-elevation(\/|$)/.test(pathname)) {
+    return isSafe ? 'devices:read' : 'remote:elevate';
+  }
   if (pathname.startsWith('/api/devices') && !isSafe) {
     return 'devices:manage';
   }
@@ -859,6 +879,10 @@ const ALLOWED_MFA_ENROLLMENT_PATHS = new Set([
   '/api/auth/mfa-setup',
   '/api/auth/mfa/enroll',
   '/api/auth/verify-mfa',
+  '/api/auth/passkey/register/options',
+  '/api/auth/passkey/register/verify',
+  '/api/auth/passkey/step-up/options',
+  '/api/auth/passkey/step-up/verify',
   '/api/auth/logout',
   '/api/public/portal-config',
   '/api/health'
@@ -998,12 +1022,15 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       pathname === '/api/agent/laps-escrow' ||
       /^\/api\/agent\/tasks\/[^/]+\/result$/.test(pathname) ||
       /^\/api\/software-packages\/[^/]+\/download$/.test(pathname) ||
+      /^\/api\/hold-themes\/media\/[^/]+$/.test(pathname) ||
       pathname === '/api/public/portal-config' ||
       pathname === '/api/utils/qr.svg' ||
       pathname === '/api/auth/status' ||
       pathname === '/api/auth/setup-initial-admin' ||
       pathname === '/api/auth/login' ||
       pathname === '/api/auth/login/verify-mfa' ||
+      pathname === '/api/auth/passkey/login/options' ||
+      pathname === '/api/auth/passkey/login/verify' ||
       pathname === '/api/auth/logout' ||
       pathname === '/api/auth/oidc/login' ||
       pathname === '/api/auth/oidc/callback' ||
@@ -1089,6 +1116,7 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
     const isSuperAdminOnly =
       (pathname === '/api/settings' && !isSafeMethod) ||
       pathname === '/api/settings/logo' ||
+      pathname.startsWith('/api/scim') ||
       pathname === '/api/demo/seed' ||
       pathname.startsWith('/api/users') ||
       (pathname.startsWith('/api/roles') && !isSafeMethod) ||
@@ -1182,7 +1210,7 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
     const isReadMethod = request.method === 'GET' || request.method === 'HEAD';
     const isSafeClientAdminDeviceSubroute =
       /^\/api\/devices\/[^/]+$/.test(pathname) ||
-      (/^\/api\/devices\/[^/]+\/(software|warranty|hardware-history|network-history|custom-fields)$/.test(pathname) &&
+      (/^\/api\/devices\/[^/]+\/(software|warranty|hardware-history|network-history|custom-fields|cis|jit-elevation)$/.test(pathname) &&
         !isRevealQueryTrue(parsedSearchParams, rawUrl)) ||
       // Read-only CVE status for the device's software (tenant scope is enforced by the route).
       /^\/api\/devices\/[^/]+\/software\/cve-status$/.test(pathname);
@@ -1196,6 +1224,7 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
           pathname === '/api/search' ||
           pathname === '/api/devices' ||
           pathname === '/api/devices/filter-options' ||
+          pathname === '/api/compliance/cis/summary' ||
           isSafeClientAdminDeviceSubroute ||
           pathname === '/api/patches' ||
           pathname === '/api/alerts' ||

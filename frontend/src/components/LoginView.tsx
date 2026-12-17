@@ -18,10 +18,13 @@ import {
   loginWithPassword,
   verifyLoginMfa,
   verifyMfa,
-  fetchMfaEnrollment
+  fetchMfaEnrollment,
+  getPasskeyLoginOptions,
+  verifyPasskeyLogin
 } from '../services/api.js';
 import { AuthStatusResponse, AuthUser } from '../types/index.js';
 import { copyToClipboard } from '../utils/clipboard.js';
+import { authenticatePasskeyInBrowser, isWebAuthnSupported } from '../utils/webauthn.js';
 import { isSuperAdmin as checkIsSuperAdmin } from '../utils/permissions.js';
 import { sanitizeSafeUrl } from '../utils/urlSafety.js';
 
@@ -114,6 +117,32 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [mfaVerifyError, setMfaVerifyError] = useState<string | null>(null);
   const [loadingPendingMfa, setLoadingPendingMfa] = useState(false);
   const [pendingMfaLoadError, setPendingMfaLoadError] = useState<string | null>(null);
+  const [passkeyLoading, setPasskeyLoading] = useState(false);
+
+  const canUsePasskeys = Boolean(authStatus.passkeysEnabled !== false && isWebAuthnSupported());
+
+  const handlePasskeySignIn = async () => {
+    setError(null);
+    setPasskeyLoading(true);
+    try {
+      const opts = await getPasskeyLoginOptions(username.trim() || undefined);
+      if (!opts.success || !opts.challengeId || !opts.options) {
+        setError(opts.error || 'Unable to start passkey sign-in.');
+        return;
+      }
+      const assertion = await authenticatePasskeyInBrowser(opts.options);
+      const res = await verifyPasskeyLogin(opts.challengeId, assertion);
+      if (!res.success || !res.user) {
+        setError(res.error || 'Passkey sign-in failed.');
+        return;
+      }
+      onAuthenticated(res.user, !authStatus.isOnboarded);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Passkey sign-in was cancelled or failed.');
+    } finally {
+      setPasskeyLoading(false);
+    }
+  };
 
   // Returning user sign-in TOTP MFA challenge state
   const [loginMfaChallenge, setLoginMfaChallenge] = useState<{
@@ -928,33 +957,58 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 : 'Sign In'}
           </button>
 
-          {!isFirstSetup && authStatus.oidcEnabled && (
+          {!isFirstSetup && (authStatus.oidcEnabled || canUsePasskeys) && (
             <>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', margin: '0.85rem 0 0.65rem', color: 'var(--text-dim)', fontSize: '0.74rem' }}>
                 <span style={{ flex: 1, height: '1px', background: 'var(--glass-border)' }} />
                 <span>OR</span>
                 <span style={{ flex: 1, height: '1px', background: 'var(--glass-border)' }} />
               </div>
-              <button
-                type="button"
-                className="btn-glass"
-                style={{
-                  width: '100%',
-                  padding: '0.72rem',
-                  justifyContent: 'center',
-                  borderColor: 'rgba(0, 242, 254, 0.45)',
-                  background: 'rgba(0, 242, 254, 0.08)',
-                  color: 'var(--primary)',
-                  fontWeight: 600
-                }}
-                onClick={() => {
-                  window.location.href = '/api/auth/oidc/login';
-                }}
-                id="oidc-sso-login-btn"
-              >
-                <Globe size={15} />
-                <span>Sign in with SSO</span>
-              </button>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                {canUsePasskeys && (
+                  <button
+                    type="button"
+                    className="btn-glass"
+                    style={{
+                      width: '100%',
+                      padding: '0.72rem',
+                      justifyContent: 'center',
+                      borderColor: 'rgba(16, 185, 129, 0.4)',
+                      background: 'rgba(16, 185, 129, 0.08)',
+                      color: 'var(--accent-success)',
+                      fontWeight: 600
+                    }}
+                    disabled={passkeyLoading || loading}
+                    onClick={() => void handlePasskeySignIn()}
+                    id="passkey-login-btn"
+                  >
+                    <KeyRound size={15} />
+                    <span>{passkeyLoading ? 'Waiting for Passkey...' : 'Sign in with Passkey'}</span>
+                  </button>
+                )}
+                {authStatus.oidcEnabled && (
+                  <button
+                    type="button"
+                    className="btn-glass"
+                    style={{
+                      width: '100%',
+                      padding: '0.72rem',
+                      justifyContent: 'center',
+                      borderColor: 'rgba(0, 242, 254, 0.45)',
+                      background: 'rgba(0, 242, 254, 0.08)',
+                      color: 'var(--primary)',
+                      fontWeight: 600
+                    }}
+                    onClick={() => {
+                      window.location.href = '/api/auth/oidc/login';
+                    }}
+                    id="oidc-sso-login-btn"
+                  >
+                    <Globe size={15} />
+                    <span>Sign in with SSO</span>
+                  </button>
+                )}
+              </div>
             </>
           )}
         </form>

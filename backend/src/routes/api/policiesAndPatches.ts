@@ -1,8 +1,11 @@
 import type { FastifyInstance } from 'fastify';
 import crypto from 'crypto';
-import { db } from '../../db/index.js';
+import fs from 'fs';
+import path from 'path';
+import { db, BRANDING_DIR_PATH } from '../../db/index.js';
 import { meshBridge } from '../../services/meshcentral/index.js';
 import { agentSocketHub } from '../../services/agent/socketHub.js';
+import { authenticateAgentRequest } from '../../services/agent/agentAuth.js';
 import {
   resolveEffectiveDevicePolicy,
   resolveCacheBustedBrandingUrl,
@@ -10,6 +13,7 @@ import {
   parsePolicyAlertRules,
   parsePolicyTrayMenuItems,
   parsePolicyBannerConfig,
+  parsePolicyBlankScreenTheme,
   normalizeConsentTimeoutAction,
   evaluateFleetAlertConditions
 } from '../../services/policy/index.js';
@@ -46,7 +50,8 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
     overrides: safeJsonParse<string[]>(p.overrides_json, []),
     alert_rules: parsePolicyAlertRules(p.alert_rules_json, p.tier, p.target_id),
     tray_menu_items: p.tray_menu_items_json ? parsePolicyTrayMenuItems(p.tray_menu_items_json) : null,
-    banner_config: parsePolicyBannerConfig(p.banner_config_json)
+    banner_config: parsePolicyBannerConfig(p.banner_config_json),
+    blank_screen_theme: p.blank_screen_theme_json ? parsePolicyBlankScreenTheme(p.blank_screen_theme_json) : null
   });
 
   const resolvePolicyTenantId = (tier?: string | null, targetId?: string | null): string | null => {
@@ -182,6 +187,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
     'tray_support_email',
     'tray_menu_items_json',
     'banner_config_json',
+    'blank_screen_theme_json',
     'companion_auto_deploy'
   ];
 
@@ -254,6 +260,12 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
     if (body.banner_config !== undefined && body.banner_config_json === undefined) {
       body.banner_config_json = JSON.stringify(parsePolicyBannerConfig(JSON.stringify(body.banner_config)));
     }
+    if (body.blank_screen_theme !== undefined && body.blank_screen_theme_json === undefined) {
+      body.blank_screen_theme_json =
+        body.blank_screen_theme === null
+          ? null
+          : JSON.stringify(parsePolicyBlankScreenTheme(JSON.stringify(body.blank_screen_theme)));
+    }
 
     const explicitOverrides: string[] = Array.isArray(body.overrides)
       ? body.overrides
@@ -276,6 +288,13 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
 
     const bannerConfigJson =
       body.banner_config_json !== undefined ? String(body.banner_config_json) : null;
+
+    const blankScreenThemeJson =
+      body.blank_screen_theme_json !== undefined
+        ? body.blank_screen_theme_json === null
+          ? null
+          : String(body.blank_screen_theme_json)
+        : null;
 
     const postDefenderVal = body.defender_managed ?? body.managed_defender_enabled;
     const postBitlockerVal = body.bitlocker_enforced ?? body.bitlocker_enforcement;
@@ -304,10 +323,10 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
         os_patch_approval_json, third_party_patch_approval_json, required_software_json, defender_policy_json,
         tray_brand_name, tray_icon_url, tray_theme_mode, tray_enabled,
         tray_tooltip, tray_support_url, tray_support_phone, tray_support_email,
-        tray_menu_items_json, banner_config_json, companion_auto_deploy,
+        tray_menu_items_json, banner_config_json, blank_screen_theme_json, companion_auto_deploy,
         overrides_json, alert_rules_json
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `).run(
       id,
@@ -372,6 +391,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
       String(body.tray_support_email || ''),
       trayMenuItemsJson,
       bannerConfigJson,
+      blankScreenThemeJson,
       body.companion_auto_deploy !== undefined ? (body.companion_auto_deploy ? 1 : 0) : 0,
       JSON.stringify(explicitOverrides),
       alertRulesJson
@@ -502,6 +522,12 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
     if (normalizedBannerConfigJson !== undefined) {
       body.banner_config_json = normalizedBannerConfigJson;
     }
+    if (body.blank_screen_theme !== undefined && body.blank_screen_theme_json === undefined) {
+      body.blank_screen_theme_json =
+        body.blank_screen_theme === null
+          ? null
+          : JSON.stringify(parsePolicyBlankScreenTheme(JSON.stringify(body.blank_screen_theme)));
+    }
     if (body.consent_skip_roles !== undefined && body.consent_skip_roles_json === undefined) {
       body.consent_skip_roles_json = JSON.stringify(
         Array.isArray(body.consent_skip_roles)
@@ -532,15 +558,19 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
         continue;
       }
       if (body[col] !== undefined && body[col] !== existing[col]) {
-        prevOverrides.add(col);
-        newlyChanged.add(col);
+        if (body[col] !== null || (Array.isArray(body.overrides) && body.overrides.includes(col))) {
+          prevOverrides.add(col);
+          newlyChanged.add(col);
+        } else {
+          prevOverrides.delete(col);
+        }
       }
     }
     const mergedOverrides = Array.isArray(body.overrides)
       ? Array.from(
           new Set([
             ...body.overrides,
-            ...(['tray_menu_items_json', 'banner_config_json', 'laps_static_password'].filter((k) =>
+            ...(['tray_menu_items_json', 'banner_config_json', 'blank_screen_theme_json', 'laps_static_password'].filter((k) =>
               newlyChanged.has(k)
             ))
           ])
@@ -770,6 +800,8 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
       body.tray_menu_items_json !== undefined ||
       body.banner_config !== undefined ||
       body.banner_config_json !== undefined ||
+      body.blank_screen_theme !== undefined ||
+      body.blank_screen_theme_json !== undefined ||
       body.companion_auto_deploy !== undefined
     ) {
       db.prepare(`
@@ -789,6 +821,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
           tray_support_email = COALESCE(?, tray_support_email),
           tray_menu_items_json = ?,
           banner_config_json = ?,
+          blank_screen_theme_json = ?,
           companion_auto_deploy = COALESCE(?, companion_auto_deploy)
         WHERE id = ?
       `).run(
@@ -807,6 +840,9 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
         body.tray_support_email !== undefined ? String(body.tray_support_email) : null,
         body.tray_menu_items_json !== undefined ? body.tray_menu_items_json : existing.tray_menu_items_json ?? null,
         body.banner_config_json !== undefined ? body.banner_config_json : existing.banner_config_json ?? null,
+        body.blank_screen_theme_json !== undefined
+          ? body.blank_screen_theme_json
+          : existing.blank_screen_theme_json ?? null,
         body.companion_auto_deploy !== undefined ? (body.companion_auto_deploy ? 1 : 0) : null,
         id
       );
@@ -864,6 +900,187 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
       targetId: existing.target_id || null
     });
     return { success: true, tray_icon_url: bustedUrl, trayPushCount };
+  });
+
+  const holdThemesDir = path.join(BRANDING_DIR_PATH, 'hold-themes');
+  const validatePolicyHoldScope = (request: any, reply: any, existing: any): boolean => {
+    if ((existing.tier === 'global' || existing.tier === 'quicksupport' || existing.tier === 'role') && !isSuperAdminRole(request.auth?.user.role)) {
+      reply.status(403).send({ error: 'Only MSP Super Admins can modify Global, QuickSupport, or Role hold themes.' });
+      return false;
+    }
+    if (existing.tier !== 'global' && existing.tier !== 'quicksupport' && existing.tier !== 'role') {
+      const existingTenant = resolvePolicyTenantId(existing.tier, existing.target_id);
+      if (existingTenant ? !canUserAccessTenant(request.auth?.user, existingTenant) : !isSuperAdminRole(request.auth?.user.role)) {
+        reply.status(403).send({ error: 'Forbidden for target policy scope.' });
+        return false;
+      }
+    }
+    return true;
+  };
+
+  server.post(
+    '/api/policies/:id/hold-theme-video',
+    { bodyLimit: 32 * 1024 * 1024 },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const existing = db.prepare('SELECT * FROM policies WHERE id = ?').get(id) as any;
+      if (!existing) {
+        return reply.status(404).send({ error: 'Policy not found' });
+      }
+      if (!validatePolicyHoldScope(request, reply, existing)) return;
+
+      let buf: Buffer | null = null;
+      let rawFilename = '';
+      if (Buffer.isBuffer(request.body)) {
+        buf = request.body;
+        rawFilename = String(request.headers['x-filename'] || 'hold-theme.mp4');
+      } else if (request.body && typeof request.body === 'object') {
+        const b = request.body as { filename?: string; base64Data?: string };
+        rawFilename = String(b.filename || 'hold-theme.mp4');
+        const cleaned = String(b.base64Data || '').replace(/^data:[^;]+;base64,/i, '').trim();
+        if (cleaned) buf = Buffer.from(cleaned, 'base64');
+      }
+
+      if (!buf || buf.length < 16 || buf.length > 25 * 1024 * 1024) {
+        return reply.status(400).send({ error: 'Video clip must be between 16 bytes and 25 MB.' });
+      }
+
+      // Verify strict container magic bytes (MP4 ftyp OR WebM EBML)
+      const isMp4 = buf.length >= 8 && buf.subarray(4, 8).toString('ascii') === 'ftyp';
+      const isWebm = buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
+      if (!isMp4 && !isWebm) {
+        return reply.status(400).send({ error: 'Unsupported video format. Upload an MP4 (H.264/AAC) or WebM video clip.' });
+      }
+
+      const ext = isMp4 ? '.mp4' : '.webm';
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      const safeSlug = id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'policy';
+      const outFilename = `ht-${safeSlug}-${sha256.slice(0, 12)}${ext}`;
+      const displayName =
+        path
+          .basename(rawFilename || `hold-theme${ext}`)
+          .replace(/[^a-zA-Z0-9._-]/g, '')
+          .slice(0, 100) || `hold-theme${ext}`;
+
+      fs.mkdirSync(holdThemesDir, { recursive: true, mode: 0o755 });
+      const prevTheme = existing.blank_screen_theme_json
+        ? parsePolicyBlankScreenTheme(existing.blank_screen_theme_json)
+        : parsePolicyBlankScreenTheme(null);
+      if (prevTheme.videoUrl) {
+        const oldName = path.basename(prevTheme.videoUrl);
+        if (oldName && oldName !== outFilename && /^ht-[a-zA-Z0-9._-]+\.(mp4|webm)$/.test(oldName)) {
+          try {
+            fs.unlinkSync(path.join(holdThemesDir, oldName));
+          } catch {}
+        }
+      }
+
+      const outPath = path.join(holdThemesDir, outFilename);
+      const tmpPath = `${outPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+      fs.writeFileSync(tmpPath, buf, { mode: 0o644 });
+      fs.renameSync(tmpPath, outPath);
+
+      const videoUrl = `/api/hold-themes/media/${outFilename}`;
+      const nextTheme = {
+        ...prevTheme,
+        mode: 'video' as const,
+        videoUrl,
+        videoSha256: sha256,
+        videoFilename: displayName
+      };
+      const prevOverrides = new Set<string>(safeJsonParse<string[]>(existing.overrides_json, []));
+      prevOverrides.add('blank_screen_theme_json');
+
+      db.prepare('UPDATE policies SET blank_screen_theme_json = ?, overrides_json = ? WHERE id = ?').run(
+        JSON.stringify(nextTheme),
+        JSON.stringify(Array.from(prevOverrides)),
+        id
+      );
+
+      return {
+        success: true,
+        videoUrl,
+        videoSha256: sha256,
+        videoFilename: displayName,
+        sizeBytes: buf.length,
+        blank_screen_theme: nextTheme
+      };
+    }
+  );
+
+  server.delete('/api/policies/:id/hold-theme-video', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const existing = db.prepare('SELECT * FROM policies WHERE id = ?').get(id) as any;
+    if (!existing) {
+      return reply.status(404).send({ error: 'Policy not found' });
+    }
+    if (!validatePolicyHoldScope(request, reply, existing)) return;
+
+    const prevTheme = existing.blank_screen_theme_json
+      ? parsePolicyBlankScreenTheme(existing.blank_screen_theme_json)
+      : parsePolicyBlankScreenTheme(null);
+    if (prevTheme.videoUrl) {
+      const oldName = path.basename(prevTheme.videoUrl);
+      if (/^ht-[a-zA-Z0-9._-]+\.(mp4|webm)$/.test(oldName)) {
+        try {
+          fs.unlinkSync(path.join(holdThemesDir, oldName));
+        } catch {}
+      }
+    }
+
+    const nextTheme = {
+      ...prevTheme,
+      mode: prevTheme.mode === 'video' ? ('branded_message' as const) : prevTheme.mode,
+      videoUrl: '',
+      videoSha256: '',
+      videoFilename: ''
+    };
+    db.prepare('UPDATE policies SET blank_screen_theme_json = ? WHERE id = ?').run(JSON.stringify(nextTheme), id);
+    return { success: true, blank_screen_theme: nextTheme };
+  });
+
+  server.get('/api/hold-themes/media/:filename', async (request, reply) => {
+    // Allow authenticated console users OR active enrolled devices presenting x-vitrine-agent-token
+    const agentAuth = authenticateAgentRequest(request, { allowArchived: false });
+    if (!request.auth && !agentAuth.valid) {
+      return reply.status(401).send({ error: 'Authentication or valid device token required.' });
+    }
+
+    const { filename } = request.params as { filename: string };
+    if (!/^ht-[a-zA-Z0-9._-]+\.(mp4|webm)$/.test(String(filename || ''))) {
+      return reply.status(400).send({ error: 'Invalid hold theme media filename.' });
+    }
+    const resolvedRoot = path.resolve(holdThemesDir);
+    const resolvedFile = path.resolve(holdThemesDir, filename);
+    if (!resolvedFile.startsWith(resolvedRoot + path.sep) || !fs.existsSync(resolvedFile)) {
+      return reply.status(404).send({ error: 'Hold theme video not found.' });
+    }
+
+    const stat = fs.statSync(resolvedFile);
+    const mime = filename.endsWith('.webm') ? 'video/webm' : 'video/mp4';
+    reply.header('Content-Type', mime);
+    reply.header('Accept-Ranges', 'bytes');
+    reply.header('Cache-Control', 'private, max-age=3600');
+    reply.header('X-Content-Type-Options', 'nosniff');
+
+    const rangeHdr = String(request.headers.range || '').trim();
+    if (rangeHdr.startsWith('bytes=')) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHdr);
+      if (m) {
+        const start = m[1] ? Number(m[1]) : 0;
+        const end = m[2] ? Math.min(stat.size - 1, Number(m[2])) : stat.size - 1;
+        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < stat.size) {
+          reply.status(206);
+          reply.header('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+          reply.header('Content-Length', String(end - start + 1));
+          return reply.send(fs.createReadStream(resolvedFile, { start, end }));
+        }
+      }
+      return reply.status(416).header('Content-Range', `bytes */${stat.size}`).send();
+    }
+
+    reply.header('Content-Length', String(stat.size));
+    return reply.send(fs.createReadStream(resolvedFile));
   });
 
   // ============================================================================

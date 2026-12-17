@@ -1,12 +1,15 @@
 import ApplicationServices
+import AVFoundation
 import Cocoa
 import CoreGraphics
 import CoreImage
 import CoreMedia
+import CoreVideo
 import Darwin
 import Foundation
 import ImageIO
 import ScreenCaptureKit
+import VideoToolbox
 
 func safeHttpUrl(_ raw: String?) -> URL? {
   guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -232,6 +235,284 @@ struct ConsentRequestPayload {
   let timeoutAction: String
 }
 
+// MARK: - Privacy Controls & Policy Hold Theme Overlay
+
+final class MacPrivacyController {
+  static let shared = MacPrivacyController()
+  static let vitrineInjectedEventTag: Int64 = 0x56495452
+
+  private let stateLock = NSLock()
+  private var blockInputEnabled = false
+  private var eventTap: CFMachPort?
+  private var tapSource: CFRunLoopSource?
+  private var tapRunLoop: CFRunLoop?
+  private var overlayWindows: [NSWindow] = []
+  private var players: [AVQueuePlayer] = []
+  private var loopers: [Any] = []
+
+  private init() {}
+
+  func reset() {
+    apply(blockInput: false, blankScreen: false, holdTheme: nil)
+  }
+
+  func apply(blockInput: Bool, blankScreen: Bool, holdTheme: [String: Any]?) {
+    updateInputBlocker(enabled: blockInput)
+    updateBlankOverlay(enabled: blankScreen, holdTheme: holdTheme)
+  }
+
+  private func isBlockEnabled() -> Bool {
+    stateLock.lock()
+    let b = blockInputEnabled
+    stateLock.unlock()
+    return b
+  }
+
+  private func updateInputBlocker(enabled: Bool) {
+    stateLock.lock()
+    blockInputEnabled = enabled
+    if enabled && eventTap == nil {
+      stateLock.unlock()
+      let thread = Thread { [weak self] in
+        guard let self = self else { return }
+        let mask: CGEventMask =
+          (1 << CGEventType.keyDown.rawValue) |
+          (1 << CGEventType.keyUp.rawValue) |
+          (1 << CGEventType.flagsChanged.rawValue) |
+          (1 << CGEventType.leftMouseDown.rawValue) |
+          (1 << CGEventType.leftMouseUp.rawValue) |
+          (1 << CGEventType.leftMouseDragged.rawValue) |
+          (1 << CGEventType.rightMouseDown.rawValue) |
+          (1 << CGEventType.rightMouseUp.rawValue) |
+          (1 << CGEventType.rightMouseDragged.rawValue) |
+          (1 << CGEventType.otherMouseDown.rawValue) |
+          (1 << CGEventType.otherMouseUp.rawValue) |
+          (1 << CGEventType.otherMouseDragged.rawValue) |
+          (1 << CGEventType.mouseMoved.rawValue) |
+          (1 << CGEventType.scrollWheel.rawValue)
+
+        let cb: CGEventTapCallBack = { _, type, event, refcon in
+          guard let ptr = refcon else { return Unmanaged.passUnretained(event) }
+          let ctrl = Unmanaged<MacPrivacyController>.fromOpaque(ptr).takeUnretainedValue()
+          if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            ctrl.stateLock.lock()
+            let t = ctrl.eventTap
+            let stillOn = ctrl.blockInputEnabled
+            ctrl.stateLock.unlock()
+            if stillOn, let tap = t {
+              CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+          }
+          if !ctrl.isBlockEnabled() {
+            return Unmanaged.passUnretained(event)
+          }
+          if event.getIntegerValueField(.eventSourceUserData) == MacPrivacyController.vitrineInjectedEventTag {
+            return Unmanaged.passUnretained(event)
+          }
+          return nil
+        }
+
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+          tap: .cgSessionEventTap,
+          place: .headInsertEventTap,
+          options: .defaultTap,
+          eventsOfInterest: mask,
+          callback: cb,
+          userInfo: selfPtr
+        ) else {
+          return
+        }
+        let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        let rl = CFRunLoopGetCurrent()
+        self.stateLock.lock()
+        if !self.blockInputEnabled {
+          self.stateLock.unlock()
+          CGEvent.tapEnable(tap: tap, enable: false)
+          CFMachPortInvalidate(tap)
+          return
+        }
+        self.eventTap = tap
+        self.tapSource = src
+        self.tapRunLoop = rl
+        self.stateLock.unlock()
+
+        if let s = src {
+          CFRunLoopAddSource(rl, s, .commonModes)
+        }
+        CGEvent.tapEnable(tap: tap, enable: true)
+        CFRunLoopRun()
+
+        self.stateLock.lock()
+        if self.eventTap === tap { self.eventTap = nil }
+        if self.tapSource === src { self.tapSource = nil }
+        if self.tapRunLoop === rl { self.tapRunLoop = nil }
+        self.stateLock.unlock()
+        if let s = src {
+          CFRunLoopRemoveSource(rl, s, .commonModes)
+        }
+        CGEvent.tapEnable(tap: tap, enable: false)
+        CFMachPortInvalidate(tap)
+      }
+      thread.name = "com.vitrine.rmm.inputblock"
+      thread.start()
+      return
+    } else if !enabled {
+      let tap = eventTap
+      let rl = tapRunLoop
+      eventTap = nil
+      tapSource = nil
+      tapRunLoop = nil
+      stateLock.unlock()
+      if let t = tap {
+        CGEvent.tapEnable(tap: t, enable: false)
+        CFMachPortInvalidate(t)
+      }
+      if let runLoop = rl {
+        CFRunLoopStop(runLoop)
+      }
+      return
+    }
+    stateLock.unlock()
+  }
+
+  private static func parseHexColor(_ raw: String?, fallback: NSColor) -> NSColor {
+    var s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.hasPrefix("#") { s.removeFirst() }
+    if s.count == 3 {
+      s = s.map { "\($0)\($0)" }.joined()
+    }
+    guard s.count == 6, let val = UInt32(s, radix: 16) else { return fallback }
+    let r = CGFloat((val >> 16) & 0xFF) / 255.0
+    let g = CGFloat((val >> 8) & 0xFF) / 255.0
+    let b = CGFloat(val & 0xFF) / 255.0
+    return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
+  }
+
+  private func updateBlankOverlay(enabled: Bool, holdTheme: [String: Any]?) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.players.forEach { $0.pause(); $0.removeAllItems() }
+      self.players.removeAll()
+      self.loopers.removeAll()
+      self.overlayWindows.forEach { $0.orderOut(nil); $0.close() }
+      self.overlayWindows.removeAll()
+
+      guard enabled else { return }
+      let mode = ((holdTheme?["mode"] as? String) ?? "black").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let bgColor = Self.parseHexColor(holdTheme?["backgroundColor"] as? String, fallback: mode == "black" ? .black : NSColor(srgbRed: 0.043, green: 0.067, blue: 0.125, alpha: 1.0))
+      let accentColor = Self.parseHexColor(holdTheme?["accentColor"] as? String, fallback: NSColor(srgbRed: 0.231, green: 0.510, blue: 0.965, alpha: 1.0))
+      let textColor = Self.parseHexColor(holdTheme?["textColor"] as? String, fallback: NSColor(srgbRed: 0.973, green: 0.980, blue: 0.988, alpha: 1.0))
+      let title = (holdTheme?["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Maintenance in Progress"
+      let message = (holdTheme?["message"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Your IT technician is currently working on this device."
+      let localVideoPath = ((holdTheme?["localVideoPath"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let playAudio = (holdTheme?["playAudio"] as? Bool) ?? false
+      let loopVideo = (holdTheme?["loopVideo"] as? Bool) ?? true
+      let showMessageOverlay = (holdTheme?["showMessageOverlay"] as? Bool) ?? true
+      let hasVideoFile = (mode == "video" && !localVideoPath.isEmpty && FileManager.default.fileExists(atPath: localVideoPath))
+
+      let screens = NSScreen.screens
+      for (idx, screen) in screens.enumerated() {
+        let win = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.level = .screenSaver
+        win.sharingType = .none
+        win.ignoresMouseEvents = true
+        win.isOpaque = true
+        win.hasShadow = false
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        win.backgroundColor = (mode == "black") ? .black : bgColor
+
+        let root = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
+        root.wantsLayer = true
+        root.layer?.backgroundColor = ((mode == "black") ? NSColor.black : bgColor).cgColor
+        win.contentView = root
+
+        if hasVideoFile {
+          let fileUrl = URL(fileURLWithPath: localVideoPath)
+          let asset = AVURLAsset(url: fileUrl)
+          let item = AVPlayerItem(asset: asset)
+          let qp = AVQueuePlayer()
+          qp.isMuted = (idx == 0) ? !playAudio : true
+          if loopVideo {
+            let looper = AVPlayerLooper(player: qp, templateItem: item)
+            self.loopers.append(looper)
+          } else {
+            qp.actionAtItemEnd = .pause
+            qp.insert(item, after: nil)
+          }
+          let plLayer = AVPlayerLayer(player: qp)
+          plLayer.frame = root.bounds
+          plLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+          plLayer.videoGravity = .resizeAspect
+          root.layer?.addSublayer(plLayer)
+          qp.play()
+          self.players.append(qp)
+
+          if showMessageOverlay {
+            let bw = min(680.0, max(360.0, screen.frame.width - 80.0))
+            let bh: CGFloat = 96.0
+            let banner = NSView(frame: NSRect(x: (screen.frame.width - bw) / 2.0, y: screen.frame.height - bh - 36.0, width: bw, height: bh))
+            banner.wantsLayer = true
+            banner.layer?.backgroundColor = bgColor.withAlphaComponent(0.9).cgColor
+            banner.layer?.cornerRadius = 10
+            banner.layer?.borderColor = accentColor.cgColor
+            banner.layer?.borderWidth = 1.5
+
+            let tLbl = NSTextField(labelWithString: title)
+            tLbl.font = NSFont.systemFont(ofSize: 18, weight: .semibold)
+            tLbl.textColor = textColor
+            tLbl.alignment = .center
+            tLbl.frame = NSRect(x: 16, y: 54, width: bw - 32, height: 26)
+            banner.addSubview(tLbl)
+
+            let mLbl = NSTextField(wrappingLabelWithString: message)
+            mLbl.font = NSFont.systemFont(ofSize: 13)
+            mLbl.textColor = textColor.withAlphaComponent(0.9)
+            mLbl.alignment = .center
+            mLbl.frame = NSRect(x: 16, y: 12, width: bw - 32, height: 38)
+            banner.addSubview(mLbl)
+            root.addSubview(banner)
+          }
+        } else if mode != "black" {
+          let cw = min(720.0, max(360.0, screen.frame.width - 120.0))
+          let ch: CGFloat = 220.0
+          let card = NSView(frame: NSRect(x: (screen.frame.width - cw) / 2.0, y: (screen.frame.height - ch) / 2.0, width: cw, height: ch))
+          card.wantsLayer = true
+          card.layer?.backgroundColor = bgColor.cgColor
+          card.layer?.cornerRadius = 12
+          card.layer?.borderColor = accentColor.cgColor
+          card.layer?.borderWidth = 2
+
+          let stripe = NSView(frame: NSRect(x: 0, y: ch - 6, width: cw, height: 6))
+          stripe.wantsLayer = true
+          stripe.layer?.backgroundColor = accentColor.cgColor
+          card.addSubview(stripe)
+
+          let tLbl = NSTextField(labelWithString: title)
+          tLbl.font = NSFont.systemFont(ofSize: 28, weight: .semibold)
+          tLbl.textColor = textColor
+          tLbl.alignment = .center
+          tLbl.frame = NSRect(x: 24, y: ch - 78, width: cw - 48, height: 38)
+          card.addSubview(tLbl)
+
+          let mLbl = NSTextField(wrappingLabelWithString: message)
+          mLbl.font = NSFont.systemFont(ofSize: 16)
+          mLbl.textColor = textColor.withAlphaComponent(0.9)
+          mLbl.alignment = .center
+          mLbl.frame = NSRect(x: 28, y: 24, width: cw - 56, height: 100)
+          card.addSubview(mLbl)
+          root.addSubview(card)
+        }
+
+        win.orderFrontRegardless()
+        self.overlayWindows.append(win)
+      }
+    }
+  }
+}
+
 // MARK: - Native ScreenCaptureKit Pipe Streamer (--capture-stream)
 
 @available(macOS 12.3, *)
@@ -253,6 +534,14 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
   private var blackFrameCount = 0
   private var fallbackStarted = false
   private var mouseButtonsMask: UInt32 = 0
+  private var useH264Codec: Bool = false
+  private var forceH264Keyframe: Bool = false
+  private var vtSession: VTCompressionSession?
+  private var vtWidth: Int = 0
+  private var vtHeight: Int = 0
+  private var h264StartTime: TimeInterval = ProcessInfo.processInfo.systemUptime
+  private var h264FrameIndex: Int64 = 0
+  private var showRemoteCursor: Bool = true
 
   init(outputFd: Int32 = STDOUT_FILENO, onStopped: (() -> Void)? = nil) {
     self.outputFd = outputFd
@@ -283,9 +572,15 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     stopped = true
     let sc = self.stream
     self.stream = nil
+    let vt = self.vtSession
+    self.vtSession = nil
     let fd = self.outputFd
     let cb = self.onStopped
     stopLock.unlock()
+    if let vt = vt {
+      VTCompressionSessionInvalidate(vt)
+    }
+    MacPrivacyController.shared.reset()
     sc?.stopCapture { _ in }
     if fd != STDOUT_FILENO && fd >= 0 {
       Darwin.close(fd)
@@ -326,15 +621,32 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     }
   }
 
-  func applyControl(fps: Int?, maxWidth: Int?, quality: Int?, monitorIndex: Int?) {
+  func applyControl(fps: Int?, maxWidth: Int?, quality: Int?, monitorIndex: Int?, codec: String? = nil, forceKey: Bool = false, showCursor: Bool? = nil) {
     stopLock.lock()
     if stopped {
       stopLock.unlock()
       return
     }
-    if let f = fps { configuredFps = max(2, min(24, f)) }
+    if let f = fps { configuredFps = max(2, min(30, f)) }
     if let mw = maxWidth { configuredMaxWidth = max(640, min(3840, mw)) }
     if let q = quality { configuredQuality = Double(max(30, min(95, q))) / 100.0 }
+    if let scv = showCursor { showRemoteCursor = scv }
+    if let c = codec {
+      let want = (c.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "h264")
+      if want != useH264Codec {
+        useH264Codec = want
+        forceH264Keyframe = true
+        if !want, let vt = vtSession {
+          VTCompressionSessionInvalidate(vt)
+          vtSession = nil
+          vtWidth = 0
+          vtHeight = 0
+        }
+      }
+    }
+    if forceKey {
+      forceH264Keyframe = true
+    }
     var monitorChanged = false
     if let mi = monitorIndex {
       let norm = max(-1, min(32, mi))
@@ -346,6 +658,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     let curFps = configuredFps
     let curMw = configuredMaxWidth
     let curMon = selectedMonitorIndex
+    let curShowCursor = showRemoteCursor
     let sc = stream
     let displays = availableDisplays
     var chosenDisplay: SCDisplay?
@@ -371,10 +684,10 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     let cfg = SCStreamConfiguration()
     cfg.width = outW
     cfg.height = outH
-    cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(2, min(24, curFps))))
+    cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(2, min(30, curFps))))
     cfg.queueDepth = 3
     cfg.pixelFormat = kCVPixelFormatType_32BGRA
-    cfg.showsCursor = true
+    cfg.showsCursor = curShowCursor
     streamRef.updateConfiguration(cfg) { _ in }
 
     if monitorChanged, let targetDisp = chosenDisplay {
@@ -419,6 +732,22 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
                   quality: obj["quality"] as? Int,
                   monitorIndex: obj["monitorIndex"] as? Int
                 )
+              } else if typ == "set_codec" {
+                self.applyControl(
+                  fps: nil, maxWidth: nil, quality: nil, monitorIndex: nil,
+                  codec: (obj["codec"] as? String) ?? "jpeg",
+                  forceKey: true
+                )
+              } else if typ == "request_keyframe" {
+                self.applyControl(fps: nil, maxWidth: nil, quality: nil, monitorIndex: nil, codec: nil, forceKey: true)
+              } else if typ == "set_cursor_options" {
+                let scv = (obj["showRemoteCursor"] as? Bool) ?? true
+                self.applyControl(fps: nil, maxWidth: nil, quality: nil, monitorIndex: nil, codec: nil, forceKey: false, showCursor: scv)
+              } else if typ == "set_privacy_mode" {
+                let blk = (obj["blockInput"] as? Bool) ?? false
+                let bnk = (obj["blankScreen"] as? Bool) ?? false
+                let th = obj["holdTheme"] as? [String: Any]
+                MacPrivacyController.shared.apply(blockInput: blk, blankScreen: bnk, holdTheme: th)
               } else if typ == "input" {
                 self.handleInjectInput(obj)
               }
@@ -484,10 +813,12 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
   private static func postKeyCombo(_ kc: CGKeyCode, flags: CGEventFlags = []) {
     if let kd = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: true) {
       if !flags.isEmpty { kd.flags = flags }
+      kd.setIntegerValueField(.eventSourceUserData, value: MacPrivacyController.vitrineInjectedEventTag)
       kd.post(tap: .cghidEventTap)
     }
     if let ku = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: false) {
       if !flags.isEmpty { ku.flags = flags }
+      ku.setIntegerValueField(.eventSourceUserData, value: MacPrivacyController.vitrineInjectedEventTag)
       ku.post(tap: .cghidEventTap)
     }
   }
@@ -511,10 +842,12 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
           let slice = Array(units[off..<(off + take)])
           slice.withUnsafeBufferPointer { buf in
             if let kd = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true), let base = buf.baseAddress {
+              kd.setIntegerValueField(.eventSourceUserData, value: MacPrivacyController.vitrineInjectedEventTag)
               kd.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: base)
               kd.post(tap: .cghidEventTap)
             }
             if let ku = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false), let base = buf.baseAddress {
+              ku.setIntegerValueField(.eventSourceUserData, value: MacPrivacyController.vitrineInjectedEventTag)
               ku.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: base)
               ku.post(tap: .cghidEventTap)
             }
@@ -588,6 +921,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
       else { et = .mouseMoved; btn = .left }
       if let cev = CGEvent(mouseEventSource: nil, mouseType: et, mouseCursorPosition: pt, mouseButton: btn) {
         if !modFlags.isEmpty { cev.flags = modFlags }
+        cev.setIntegerValueField(.eventSourceUserData, value: MacPrivacyController.vitrineInjectedEventTag)
         cev.post(tap: .cghidEventTap)
       }
     } else if kind == "mouse_down" || kind == "mouse_up" {
@@ -606,6 +940,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
       if down { mouseButtonsMask |= bit } else { mouseButtonsMask &= ~bit }
       if let cev = CGEvent(mouseEventSource: nil, mouseType: et, mouseCursorPosition: pt, mouseButton: btn) {
         if !modFlags.isEmpty { cev.flags = modFlags }
+        cev.setIntegerValueField(.eventSourceUserData, value: MacPrivacyController.vitrineInjectedEventTag)
         cev.post(tap: .cghidEventTap)
       }
     } else if kind == "mouse_wheel" {
@@ -613,6 +948,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
       let delta: Int32 = (dy < 0) ? 4 : -4
       if let cev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: delta, wheel2: 0, wheel3: 0) {
         if !modFlags.isEmpty { cev.flags = modFlags }
+        cev.setIntegerValueField(.eventSourceUserData, value: MacPrivacyController.vitrineInjectedEventTag)
         cev.post(tap: .cghidEventTap)
       }
     } else if kind == "key_down" || kind == "key_up" {
@@ -621,6 +957,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
       if let kc = Self.mapDomKeyToCgKey(keyStr) {
         if let kev = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: down) {
           if !modFlags.isEmpty { kev.flags = modFlags }
+          kev.setIntegerValueField(.eventSourceUserData, value: MacPrivacyController.vitrineInjectedEventTag)
           kev.post(tap: .cghidEventTap)
         }
       } else if keyStr.count == 1 {
@@ -630,6 +967,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
         slice.withUnsafeBufferPointer { buf in
           if let kev = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down), let base = buf.baseAddress {
             if !modFlags.isEmpty { kev.flags = modFlags }
+            kev.setIntegerValueField(.eventSourceUserData, value: MacPrivacyController.vitrineInjectedEventTag)
             kev.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: base)
             kev.post(tap: .cghidEventTap)
           }
@@ -654,6 +992,161 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
       }
       return true
     }
+  }
+
+  private func ensureVtSession(width: Int, height: Int, fps: Int) -> VTCompressionSession? {
+    stopLock.lock()
+    if let existing = vtSession, vtWidth == width, vtHeight == height {
+      stopLock.unlock()
+      return existing
+    }
+    let oldVt = vtSession
+    vtSession = nil
+    vtWidth = 0
+    vtHeight = 0
+    stopLock.unlock()
+    if let oldVt = oldVt {
+      VTCompressionSessionInvalidate(oldVt)
+    }
+
+    var newSession: VTCompressionSession?
+    let encoderSpec: [CFString: Any] = [:]
+    let srcAttrs: [CFString: Any] = [
+      kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+      kCVPixelBufferWidthKey: width,
+      kCVPixelBufferHeightKey: height,
+    ]
+    let status = VTCompressionSessionCreate(
+      allocator: kCFAllocatorDefault,
+      width: Int32(width),
+      height: Int32(height),
+      codecType: kCMVideoCodecType_H264,
+      encoderSpecification: encoderSpec as CFDictionary,
+      imageBufferAttributes: srcAttrs as CFDictionary,
+      compressedDataAllocator: nil,
+      outputCallback: nil,
+      refcon: nil,
+      compressionSessionOut: &newSession
+    )
+    guard status == noErr, let sess = newSession else {
+      return nil
+    }
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 60))
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: max(2, min(24, fps))))
+    let bitRate = max(600_000, min(8_000_000, width * height * 2))
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitRate))
+    VTCompressionSessionPrepareToEncodeFrames(sess)
+
+    stopLock.lock()
+    if stopped || !useH264Codec {
+      stopLock.unlock()
+      VTCompressionSessionInvalidate(sess)
+      return nil
+    }
+    vtSession = sess
+    vtWidth = width
+    vtHeight = height
+    h264StartTime = ProcessInfo.processInfo.systemUptime
+    h264FrameIndex = 0
+    stopLock.unlock()
+    return sess
+  }
+
+  private func sendPixelBufferH264(_ pixBuf: CVPixelBuffer, width: Int, height: Int) -> Bool {
+    stopLock.lock()
+    let fps = configuredFps
+    let wantKey = forceH264Keyframe
+    forceH264Keyframe = false
+    let frameIdx = h264FrameIndex
+    h264FrameIndex += 1
+    let startTs = h264StartTime
+    stopLock.unlock()
+
+    guard let sess = ensureVtSession(width: width, height: height, fps: fps) else {
+      return false
+    }
+    let pts = CMTime(value: frameIdx, timescale: CMTimeScale(max(2, min(24, fps))))
+    let dur = CMTime(value: 1, timescale: CMTimeScale(max(2, min(24, fps))))
+    var frameProps: CFDictionary?
+    if wantKey {
+      frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
+    }
+    var flagsOut = VTEncodeInfoFlags()
+    let encStatus = VTCompressionSessionEncodeFrame(
+      sess,
+      imageBuffer: pixBuf,
+      presentationTimeStamp: pts,
+      duration: dur,
+      frameProperties: frameProps,
+      infoFlagsOut: &flagsOut
+    ) { [weak self] status, _, sampleBuffer in
+      guard let self = self, status == noErr, let sb = sampleBuffer, !self.isStoppedNow() else { return }
+      var isKey = true
+      if let attArr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
+         let notSync = attArr.first?[kCMSampleAttachmentKey_NotSync] as? Bool {
+        isKey = !notSync
+      }
+      var annexB = Data()
+      let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+      if isKey, let fmt = CMSampleBufferGetFormatDescription(sb) {
+        var paramCount: Int = 0
+        var nalLenSize: Int32 = 0
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: &nalLenSize)
+        for pIdx in 0..<paramCount {
+          var pPtr: UnsafePointer<UInt8>?
+          var pSize: Int = 0
+          if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: pIdx, parameterSetPointerOut: &pPtr, parameterSetSizeOut: &pSize, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
+             let pPtr = pPtr, pSize > 0 {
+            annexB.append(contentsOf: startCode)
+            annexB.append(pPtr, count: pSize)
+          }
+        }
+      }
+      if let blockBuf = CMSampleBufferGetDataBuffer(sb) {
+        var totalLen: Int = 0
+        var dataPtr: UnsafeMutablePointer<Int8>?
+        if CMBlockBufferGetDataPointer(blockBuf, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &dataPtr) == kCMBlockBufferNoErr,
+           let rawPtr = dataPtr {
+          let u8Ptr = UnsafeRawPointer(rawPtr).assumingMemoryBound(to: UInt8.self)
+          var offset = 0
+          while offset + 4 <= totalLen {
+            let naluLen = (Int(u8Ptr[offset]) << 24) |
+                          (Int(u8Ptr[offset + 1]) << 16) |
+                          (Int(u8Ptr[offset + 2]) << 8) |
+                          Int(u8Ptr[offset + 3])
+            offset += 4
+            if naluLen <= 0 || offset + naluLen > totalLen { break }
+            annexB.append(contentsOf: startCode)
+            annexB.append(u8Ptr.advanced(by: offset), count: naluLen)
+            offset += naluLen
+          }
+        }
+      }
+      guard !annexB.isEmpty else { return }
+      let tsMs = UInt32(max(0, Int((ProcessInfo.processInfo.systemUptime - startTs) * 1000.0)) & 0xFFFFFFFF)
+      var payload = Data("VH26".utf8)
+      payload.append(isKey ? 0x01 : 0x00)
+      var beW = UInt16(max(1, min(65535, width))).bigEndian
+      var beH = UInt16(max(1, min(65535, height))).bigEndian
+      var beTs = tsMs.bigEndian
+      payload.append(Data(bytes: &beW, count: 2))
+      payload.append(Data(bytes: &beH, count: 2))
+      payload.append(Data(bytes: &beTs, count: 4))
+      payload.append(annexB)
+      var beLen = UInt32(payload.count).bigEndian
+      var packet = Data(bytes: &beLen, count: 4)
+      packet.append(payload)
+      self.writeQueue.async { [weak self] in
+        guard let self = self, !self.isStoppedNow() else { return }
+        if !self.writeAllFd(self.outputFd, data: packet) {
+          self.handleFailure(code: 0)
+        }
+      }
+    }
+    return encStatus == noErr
   }
 
   private func sendCgImagePacket(_ image: CGImage, maxWidth: Int, quality: Double) -> Bool {
@@ -723,7 +1216,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
         let curQual = self.configuredQuality
         let dispId = self.activeDisplayId
         self.stopLock.unlock()
-        let interval = 1.0 / Double(max(2, min(24, curFps)))
+        let interval = 1.0 / Double(max(2, min(30, curFps)))
         autoreleasepool {
           let img = CGDisplayCreateImage(dispId) ??
                     CGDisplayCreateImage(CGMainDisplayID()) ??
@@ -739,13 +1232,16 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     }
   }
 
-  func start(fps: Int, maxWidth: Int, quality: Int = 75, monitorIndex: Int = -1) {
+  func start(fps: Int, maxWidth: Int, quality: Int = 75, monitorIndex: Int = -1, codec: String = "jpeg", showCursor: Bool = true) {
     signal(SIGPIPE, SIG_IGN)
     stopLock.lock()
-    self.configuredFps = max(2, min(24, fps))
+    self.configuredFps = max(2, min(30, fps))
     self.configuredMaxWidth = max(640, min(3840, maxWidth))
     self.configuredQuality = Double(max(30, min(95, quality))) / 100.0
     self.selectedMonitorIndex = max(-1, min(32, monitorIndex))
+    self.useH264Codec = (codec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "h264")
+    self.forceH264Keyframe = true
+    self.showRemoteCursor = showCursor
     self.hasDeliveredValidScFrame = false
     self.blackFrameCount = 0
     stopLock.unlock()
@@ -781,6 +1277,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
       if let d = chosen { self.activeDisplayId = d.displayID }
       let curFps = self.configuredFps
       let curMw = self.configuredMaxWidth
+      let curShowCursor = self.showRemoteCursor
       self.stopLock.unlock()
 
       guard let display = chosen else {
@@ -804,10 +1301,10 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
       let cfg = SCStreamConfiguration()
       cfg.width = outW
       cfg.height = outH
-      cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(2, min(24, curFps))))
+      cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(2, min(30, curFps))))
       cfg.queueDepth = 3
       cfg.pixelFormat = kCVPixelFormatType_32BGRA
-      cfg.showsCursor = true
+      cfg.showsCursor = curShowCursor
 
       let sc = SCStream(filter: filter, configuration: cfg, delegate: self)
       self.stopLock.lock()
@@ -854,6 +1351,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     let skip = stopped || fallbackStarted
     let curMw = configuredMaxWidth
     let curQual = configuredQuality
+    let wantH264 = useH264Codec
     stopLock.unlock()
     guard !skip, type == .screen else { return }
 
@@ -907,6 +1405,9 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     stopLock.lock()
     hasDeliveredValidScFrame = true
     stopLock.unlock()
+    if wantH264 && (w & 1) == 0 && (h & 1) == 0 && sendPixelBufferH264(pixBuf, width: w, height: h) {
+      return
+    }
     if !sendCgImagePacket(frameImg, maxWidth: curMw, quality: curQual) {
       handleFailure(code: 0)
     }
@@ -928,8 +1429,9 @@ func runCaptureStreamMode(args: [String]) -> Never {
   var maxWidth = 1920
   var quality = 75
   var monitorIdx = -1
+  var codec = "jpeg"
   if let idx = args.firstIndex(of: "--fps"), idx + 1 < args.count, let v = Int(args[idx + 1]) {
-    fps = max(2, min(24, v))
+    fps = max(2, min(30, v))
   }
   if let idx = args.firstIndex(of: "--max-width"), idx + 1 < args.count, let v = Int(args[idx + 1]) {
     maxWidth = max(640, min(3840, v))
@@ -940,12 +1442,15 @@ func runCaptureStreamMode(args: [String]) -> Never {
   if let idx = args.firstIndex(of: "--monitor"), idx + 1 < args.count, let v = Int(args[idx + 1]) {
     monitorIdx = max(-1, min(32, v))
   }
+  if let idx = args.firstIndex(of: "--codec"), idx + 1 < args.count {
+    codec = args[idx + 1]
+  }
 
   signal(SIGPIPE, SIG_IGN)
   if #available(macOS 12.3, *) {
     let initialPpid = getppid()
     let handler = ScreenCaptureStreamHandler()
-    handler.start(fps: fps, maxWidth: maxWidth, quality: quality, monitorIndex: monitorIdx)
+    handler.start(fps: fps, maxWidth: maxWidth, quality: quality, monitorIndex: monitorIdx, codec: codec)
     let t = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
       if initialPpid > 1 && getppid() != initialPpid { exit(0) }
     }
@@ -1502,16 +2007,18 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
       }
       return
     }
-    let fps = max(2, min(24, (obj["fps"] as? Int) ?? 12))
+    let fps = max(2, min(30, (obj["fps"] as? Int) ?? 12))
     let maxWidth = max(640, min(3840, (obj["maxWidth"] as? Int) ?? 1920))
     let quality = max(30, min(95, (obj["quality"] as? Int) ?? 75))
     let monitorIdx = max(-1, min(32, (obj["monitorIndex"] as? Int) ?? -1))
-    let cfgSig = "\(fps):\(maxWidth):\(quality):\(monitorIdx)"
+    let codec = (obj["codec"] as? String) ?? "jpeg"
+    let showCursor = (obj["showRemoteCursor"] as? Bool) ?? true
+    let cfgSig = "\(fps):\(maxWidth):\(quality):\(monitorIdx):\(codec):\(showCursor)"
 
     if sessionId == activeCaptureSessionId {
       if cfgSig != activeCaptureConfigSig, let h = activeCaptureHandler as? ScreenCaptureStreamHandler {
         activeCaptureConfigSig = cfgSig
-        h.applyControl(fps: fps, maxWidth: maxWidth, quality: quality, monitorIndex: monitorIdx)
+        h.applyControl(fps: fps, maxWidth: maxWidth, quality: quality, monitorIndex: monitorIdx, codec: codec, showCursor: showCursor)
       }
       return
     }
@@ -1542,7 +2049,7 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
       }
     }
     activeCaptureHandler = handler
-    handler.start(fps: fps, maxWidth: maxWidth, quality: quality, monitorIndex: monitorIdx)
+    handler.start(fps: fps, maxWidth: maxWidth, quality: quality, monitorIndex: monitorIdx, codec: codec, showCursor: showCursor)
   }
 
   private func loadStatus() -> AgentStatusInfo? {
@@ -1929,7 +2436,7 @@ struct VitrineHelperEntry {
   static func main() {
     let args = CommandLine.arguments
     if args.contains("--version") {
-      print("VitrineHelper 3.4.2")
+      print("VitrineHelper 3.5.0")
       return
     }
     if args.contains("--check-permissions") {

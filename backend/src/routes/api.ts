@@ -14,6 +14,9 @@ import { registerIntegrationsAndInfraRoutes } from './api/integrationsAndInfra.j
 import { registerGuestAndInstallersRoutes } from './api/guestAndInstallers.js';
 import { registerMeshAndBackupsRoutes } from './api/meshAndBackups.js';
 import { registerApprovalRoutes } from './api/approvalsRoutes.js';
+import { registerPasskeyRoutes } from './api/passkeyRoutes.js';
+import { registerScimRoutes } from './api/scimRoutes.js';
+import { registerComplianceAndJitRoutes } from './api/complianceAndJitRoutes.js';
 
 export async function registerApiRoutes(server: FastifyInstance): Promise<void> {
   if (claimRateLimitRegistration(server)) {
@@ -35,6 +38,9 @@ export async function registerApiRoutes(server: FastifyInstance): Promise<void> 
   registerGuestAndInstallersRoutes(server);
   registerMeshAndBackupsRoutes(server);
   registerApprovalRoutes(server);
+  registerPasskeyRoutes(server);
+  registerScimRoutes(server);
+  registerComplianceAndJitRoutes(server);
 
   // Register NinjaOne Feature Parity Routes & V3 Routes on the same unencapsulated instance
   await registerParityRoutes(server);

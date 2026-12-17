@@ -1616,7 +1616,7 @@ inline bool performPosixOtaUpdate(
   std::string relUrl = payload.getStr("url", "/api/agent/ota-binary/" + plat);
   std::string expectedSha256 = payload.getStr("sha256");
   bool autoRb = payload.getBool("autoRollback", true);
-  std::string targetVer = payload.getStr("targetVersion", "3.4.2");
+  std::string targetVer = payload.getStr("targetVersion", "3.5.0");
 
   const std::string pinnedKey = readPinnedUpdateKey(baseDir);
   if (!pinnedKey.empty() &&
@@ -1682,7 +1682,7 @@ inline bool performPosixOtaUpdate(
   }
 
   writeTextFileAtomic(baseDir + "/ota-pending.json",
-      "{\"previousVersion\":\"3.4.2-posix\",\"targetVersion\":\"" + jsonEscape(targetVer) +
+      "{\"previousVersion\":\"3.5.0-posix\",\"targetVersion\":\"" + jsonEscape(targetVer) +
           "\",\"attempts\":0,\"hasTrayPrev\":" + std::string(hasTrayPrev ? "true" : "false") +
           ",\"autoRollback\":" + std::string(autoRb ? "true" : "false") + "}",
       0644);
@@ -2568,8 +2568,197 @@ inline bool executeAgentTask(
     return true;
   }
 
+  if (ttype == "jit_elevate" || ttype == "jit_revoke") {
+    auto isValidPosixJitUser = [](const std::string& u) {
+      if (u.empty() || u.size() > 32) return false;
+      if (u == "root" || u == "daemon") return false;
+      if (!((u[0] >= 'a' && u[0] <= 'z') || u[0] == '_')) return false;
+      for (char c : u) {
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) return false;
+      }
+      return true;
+    };
+    auto sanitizeSlug = [](const std::string& u) {
+      std::string out;
+      for (char c : u) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') out.push_back(c);
+        else out.push_back('_');
+      }
+      return out;
+    };
+    std::string grantId = payload.getStr("jitGrantId");
+    std::string uname = trimStr(payload.getStr("username"));
+    if (grantId.empty() || !isValidPosixJitUser(uname)) {
+      sendTaskResult(srvUrl, token, deviceId, taskId, 1, "", "Invalid JIT elevation target or grant ID", "", allowSelfSigned, ws);
+      return true;
+    }
+
+    std::string grantsPath = baseDir + "/jit-grants.json";
+    if (ttype == "jit_elevate") {
+      int64_t expEpoch = payload.getInt("expiresAtEpochSec", 0);
+      if (expEpoch <= 0) {
+        int64_t durMin = std::max<int64_t>(5, std::min<int64_t>(480, payload.getInt("durationMinutes", 30)));
+        expEpoch = static_cast<int64_t>(std::time(nullptr)) + durMin * 60;
+      }
+      bool wasAlreadyAdmin = false;
+      std::string applyErr;
+#ifdef __APPLE__
+      int chkRc = 1;
+      std::string chkOut;
+      std::string dseditBin = (::access("/usr/sbin/dseditgroup", X_OK) == 0) ? "/usr/sbin/dseditgroup" : "/usr/bin/dseditgroup";
+      runDirectTool(dseditBin, {"-o", "checkmember", "-m", uname, "admin"}, {}, nullptr, 10, true, chkRc, chkOut);
+      if (chkRc == 0 && chkOut.find("yes ") != std::string::npos) {
+        wasAlreadyAdmin = true;
+      } else {
+        int addRc = 1;
+        std::string addOut;
+        runDirectTool(dseditBin, {"-o", "edit", "-a", uname, "-t", "user", "admin"}, {}, nullptr, 15, true, addRc, addOut);
+        if (addRc != 0) applyErr = addOut.empty() ? "dseditgroup add failed" : addOut;
+      }
+#else
+      // Ensure local user exists before writing sudoers drop-in
+      bool userExists = (::getpwnam(uname.c_str()) != nullptr);
+      if (!userExists) {
+        std::string idBin = (::access("/usr/bin/id", X_OK) == 0) ? "/usr/bin/id" : ((::access("/bin/id", X_OK) == 0) ? "/bin/id" : "");
+        if (!idBin.empty()) {
+          int idRc = 1;
+          std::string idOut;
+          runDirectTool(idBin, {"-u", uname}, {}, nullptr, 5, true, idRc, idOut);
+          userExists = (idRc == 0);
+        }
+      }
+      if (!userExists) {
+        applyErr = "Local user '" + uname + "' does not exist on endpoint";
+      } else {
+        std::string finalDropin = "/etc/sudoers.d/95-vitrine-jit-" + sanitizeSlug(uname);
+        std::string tmpDropin = "/etc/sudoers.d/.95-vitrine-jit-" + sanitizeSlug(uname) + ".tmp";
+        std::string rule = uname + " ALL=(ALL:ALL) ALL\n";
+        if (!writeTextFileAtomic(tmpDropin, rule, 0440)) {
+          applyErr = "Failed to write sudoers drop-in";
+        } else {
+          std::string visudoBin = (::access("/usr/sbin/visudo", X_OK) == 0)
+              ? "/usr/sbin/visudo"
+              : ((::access("/sbin/visudo", X_OK) == 0) ? "/sbin/visudo" : "");
+          int vRc = 0;
+          std::string vOut;
+          if (!visudoBin.empty()) {
+            runDirectTool(visudoBin, {"-cf", tmpDropin}, {}, nullptr, 10, true, vRc, vOut);
+          }
+          if (!visudoBin.empty() && vRc != 0) {
+            ::unlink(tmpDropin.c_str());
+            applyErr = "visudo validation failed: " + vOut;
+          } else if (::rename(tmpDropin.c_str(), finalDropin.c_str()) != 0) {
+            ::unlink(tmpDropin.c_str());
+            applyErr = "Failed to activate sudoers drop-in";
+          } else {
+            ::chmod(finalDropin.c_str(), 0440);
+          }
+        }
+      }
+#endif
+      if (!applyErr.empty()) {
+        sendTaskResult(srvUrl, token, deviceId, taskId, 1, "", applyErr, "", allowSelfSigned, ws);
+        return true;
+      }
+      JsonVal arr;
+      parseJson(readTextFile(grantsPath), arr);
+      if (arr.type != JsonVal::J_ARR) { arr = JsonVal{}; arr.type = JsonVal::J_ARR; }
+      std::vector<JsonVal> nextArr;
+      for (auto& g : arr.arrVal) {
+        if (g.type == JsonVal::J_OBJ && g.getStr("grantId") != grantId) nextArr.push_back(g);
+      }
+      if (!wasAlreadyAdmin) {
+        JsonVal entry; entry.type = JsonVal::J_OBJ;
+        JsonVal jId; jId.type = JsonVal::J_STR; jId.strVal = grantId; entry.setObj("grantId", std::move(jId));
+        JsonVal jU; jU.type = JsonVal::J_STR; jU.strVal = uname; entry.setObj("username", std::move(jU));
+        JsonVal jE; jE.type = JsonVal::J_NUM; jE.numVal = static_cast<double>(expEpoch); entry.setObj("expiresAtEpochSec", std::move(jE));
+        nextArr.push_back(std::move(entry));
+      }
+      arr.arrVal = std::move(nextArr);
+      writeTextFileAtomic(grantsPath, serializeJson(arr), 0600);
+      std::string okJson = "{\"grantId\":\"" + jsonEscape(grantId) + "\",\"username\":\"" + jsonEscape(uname) +
+                           "\",\"wasAlreadyAdmin\":" + std::string(wasAlreadyAdmin ? "true" : "false") +
+                           ",\"expiresAtEpochSec\":" + std::to_string(expEpoch) + "}";
+      sendTaskResult(srvUrl, token, deviceId, taskId, 0, okJson, "", "", allowSelfSigned, ws);
+      return true;
+    }
+
+    // jit_revoke
+    bool wasAlreadyAdmin = payload.getBool("wasAlreadyAdmin", false);
+    std::string revErr;
+    if (!wasAlreadyAdmin) {
+#ifdef __APPLE__
+      int delRc = 1;
+      std::string delOut;
+      std::string dseditBin = (::access("/usr/sbin/dseditgroup", X_OK) == 0) ? "/usr/sbin/dseditgroup" : "/usr/bin/dseditgroup";
+      runDirectTool(dseditBin, {"-o", "edit", "-d", uname, "-t", "user", "admin"}, {}, nullptr, 15, true, delRc, delOut);
+      if (delRc != 0) revErr = delOut;
+#else
+      std::string dropin = "/etc/sudoers.d/95-vitrine-jit-" + sanitizeSlug(uname);
+      ::unlink(dropin.c_str());
+#endif
+    }
+    JsonVal arr;
+    if (parseJson(readTextFile(grantsPath), arr) && arr.type == JsonVal::J_ARR) {
+      std::vector<JsonVal> nextArr;
+      for (auto& g : arr.arrVal) {
+        if (g.type == JsonVal::J_OBJ && g.getStr("grantId") != grantId && g.getStr("username") != uname) {
+          nextArr.push_back(g);
+        }
+      }
+      arr.arrVal = std::move(nextArr);
+      writeTextFileAtomic(grantsPath, serializeJson(arr), 0600);
+    }
+    sendTaskResult(srvUrl, token, deviceId, taskId, revErr.empty() ? 0 : 1,
+                   revErr.empty() ? ("Revoked JIT elevation for " + uname) : "", revErr, "", allowSelfSigned, ws);
+    return true;
+  }
+
   sendTaskResult(srvUrl, token, deviceId, taskId, 0, "Task acknowledged", "", "", allowSelfSigned, ws);
   return true;
+}
+
+inline void sweepExpiredJitGrantsPosix(const std::string& baseDir) {
+  std::string grantsPath = baseDir + "/jit-grants.json";
+  std::string raw = readTextFile(grantsPath);
+  if (raw.empty()) return;
+  JsonVal arr;
+  if (!parseJson(raw, arr) || arr.type != JsonVal::J_ARR || arr.arrVal.empty()) return;
+  int64_t nowEpoch = static_cast<int64_t>(std::time(nullptr));
+  std::vector<JsonVal> keep;
+  bool changed = false;
+  auto sanitizeSlug = [](const std::string& u) {
+    std::string out;
+    for (char c : u) {
+      if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') out.push_back(c);
+      else out.push_back('_');
+    }
+    return out;
+  };
+  for (auto& g : arr.arrVal) {
+    if (g.type != JsonVal::J_OBJ) { changed = true; continue; }
+    int64_t exp = g.getInt("expiresAtEpochSec", 0);
+    std::string uname = trimStr(g.getStr("username"));
+    if (exp > 0 && nowEpoch >= exp) {
+      if (!uname.empty()) {
+#ifdef __APPLE__
+        int rc = 1; std::string out;
+        std::string dseditBin = (::access("/usr/sbin/dseditgroup", X_OK) == 0) ? "/usr/sbin/dseditgroup" : "/usr/bin/dseditgroup";
+        runDirectTool(dseditBin, {"-o", "edit", "-d", uname, "-t", "user", "admin"}, {}, nullptr, 10, true, rc, out);
+#else
+        std::string dropin = "/etc/sudoers.d/95-vitrine-jit-" + sanitizeSlug(uname);
+        ::unlink(dropin.c_str());
+#endif
+      }
+      changed = true;
+    } else {
+      keep.push_back(g);
+    }
+  }
+  if (changed) {
+    arr.arrVal = std::move(keep);
+    writeTextFileAtomic(grantsPath, serializeJson(arr), 0600);
+  }
 }
 
 inline void tryEscrowMacOsFileVault(

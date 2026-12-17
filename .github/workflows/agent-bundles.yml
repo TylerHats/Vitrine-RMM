@@ -29,7 +29,7 @@ on:
           - alpha
           - stable
       release_tag:
-        description: 'Optional existing GitHub release tag (e.g. v3.4.2, agent-windows-v3.4.2, alpha-agents)'
+        description: 'Optional existing GitHub release tag (e.g. v3.5.0, agent-windows-v3.5.0, alpha-agents)'
         required: false
         default: ''
 
@@ -196,7 +196,7 @@ jobs:
           CUR_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          PKG_VER="$(node -e "const p=require('./package.json'); console.log(String(p.version||'3.4.2').replace(/^v/i,''))")"
+          PKG_VER="$(node -e "const p=require('./package.json'); console.log(String(p.version||'3.5.0').replace(/^v/i,''))")"
           MIN_SUP="$(node -e "const fs=require('fs'); const s=fs.readFileSync('backend/src/services/updater/agentSlots.ts','utf8'); const m=s.match(/MIN_SUPPORTED_AGENT_VERSION\s*=\s*'([^']+)'/); console.log(m?m[1]:'2.4.0')")"
           TAG_VER=""
           case "$RELEASE_TAG" in

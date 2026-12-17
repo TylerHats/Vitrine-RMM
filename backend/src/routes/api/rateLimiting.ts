@@ -79,6 +79,8 @@ function classifyRateBucket(req: FastifyRequest): RateBucket {
   if (
     p === '/api/auth/login' ||
     p === '/api/auth/login/verify-mfa' ||
+    p.startsWith('/api/auth/passkey/login/') ||
+    p.startsWith('/api/auth/passkey/step-up/') ||
     p === '/api/auth/setup-initial-admin' ||
     p.startsWith('/api/auth/password-reset/') ||
     p === '/api/auth/mfa' ||

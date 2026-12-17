@@ -23,11 +23,15 @@ import {
   Square,
   ChevronDown,
   Copy,
-  Check
+  Check,
+  MousePointer,
+  Ban,
+  MonitorOff
 } from 'lucide-react';
 import { Device, RemoteSessionDescriptor } from '../types/index.js';
 import {
   fetchSettings,
+  fetchAuthStatus,
   fetchDeviceConsentStatus,
   requestRemoteConsent,
   pollRemoteConsentStatus,
@@ -181,12 +185,40 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [remoteClipboardText, setRemoteClipboardText] = useState<string | null>(null);
   const [copiedRemoteClip, setCopiedRemoteClip] = useState(false);
   const [lockingScreen, setLockingScreen] = useState(false);
+  const [activeCodec, setActiveCodec] = useState<'h264' | 'jpeg'>('jpeg');
+  const [liveFps, setLiveFps] = useState<number>(0);
+  const [codecPreference, setCodecPreference] = useState<'auto' | 'jpeg'>('auto');
+  const [browserSupportsH264, setBrowserSupportsH264] = useState<boolean>(false);
+  const [showRemoteCursor, setShowRemoteCursor] = useState<boolean>(true);
+  const [localCursorStyle, setLocalCursorStyle] = useState<'crosshair' | 'arrow' | 'dot' | 'none'>(() => {
+    try {
+      const saved = localStorage.getItem('vitrine_remote_cursor_style');
+      if (saved === 'arrow' || saved === 'dot' || saved === 'none' || saved === 'crosshair') {
+        return saved;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return 'crosshair';
+  });
+  const [privacyBlockInput, setPrivacyBlockInput] = useState<boolean>(false);
+  const [privacyBlankScreen, setPrivacyBlankScreen] = useState<boolean>(false);
+  const [privacyHoldThemeInfo, setPrivacyHoldThemeInfo] = useState<string>('');
 
   const initialQualityRef = useRef({ maxWidth: 3840, quality: 80, fps: 15 });
+  const fpsWindowCountRef = useRef<number>(0);
+  const codecPrefRef = useRef<'auto' | 'jpeg'>('auto');
+  const showRemoteCursorRef = useRef<boolean>(true);
   const clipCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     initialQualityRef.current = { maxWidth: qualityMaxWidth, quality: qualityLevel, fps: qualityFps };
   }, [qualityMaxWidth, qualityLevel, qualityFps]);
+  useEffect(() => {
+    codecPrefRef.current = codecPreference;
+  }, [codecPreference]);
+  useEffect(() => {
+    showRemoteCursorRef.current = showRemoteCursor;
+  }, [showRemoteCursor]);
 
   const showTransientBanner = useCallback((msg: string, isError = false) => {
     setStatusBanner(msg);
@@ -1022,6 +1054,15 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     Boolean(sessionDescriptor?.mediaWsPath) &&
     activeMode !== 'amt_kvm' &&
     activeMode !== 'amt_sol';
+  useEffect(() => {
+    if (!isNativeWss || !effectiveConsentGranted) return;
+    const id = window.setInterval(() => {
+      const count = fpsWindowCountRef.current;
+      fpsWindowCountRef.current = 0;
+      setLiveFps((prev) => (prev === count ? prev : count));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isNativeWss, effectiveConsentGranted]);
   const amtToken = (() => {
     if (activeMode !== 'amt_kvm' && activeMode !== 'amt_sol') return null;
     if (sessionDescriptor?.mode !== activeMode && sessionDescriptor?.transport !== activeMode) return null;
@@ -1052,14 +1093,54 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     if (!isNativeWss || !effectiveConsentGranted || !sessionDescriptor?.mediaWsPath) return;
     let cancelled = false;
     let ws: WebSocket | null = null;
+    let videoDecoder: VideoDecoder | null = null;
+    let decoderConfigured = false;
+    let waitingForKeyframe = true;
+    let decoderFailed = false;
+    let decoderDim = { w: 0, h: 0 };
+    let chosenH264Codec: string | null = null;
     const mediaPath = sessionDescriptor.mediaWsPath;
     const streamKey = `${mediaPath}:${sessionRetrySeq}:${isGuestPortal ? guestGrantId || '' : 'tech'}`;
     nativeFramesRef.current = 0;
 
+    const closeVideoDecoder = () => {
+      if (videoDecoder) {
+        try {
+          if (videoDecoder.state !== 'closed') videoDecoder.close();
+        } catch {
+          // Ignore decoder close error
+        }
+        videoDecoder = null;
+      }
+      decoderConfigured = false;
+      waitingForKeyframe = true;
+      decoderDim = { w: 0, h: 0 };
+    };
+
+    const fallbackToJpeg = () => {
+      decoderFailed = true;
+      closeVideoDecoder();
+      setActiveCodec('jpeg');
+      try {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'viewer_capabilities', codecs: ['jpeg'] }));
+        }
+      } catch {
+        // Ignore capability downgrade send failure
+      }
+    };
+
     (async () => {
       let query = '';
+      let globalH264Allowed = true;
       try {
-        const tk = isGuestPortal && guestGrantId ? await fetchGuestWsTicket(guestGrantId) : await fetchWsTicket();
+        const [tk, st] = await Promise.all([
+          isGuestPortal && guestGrantId ? fetchGuestWsTicket(guestGrantId) : fetchWsTicket(),
+          fetchAuthStatus().catch(() => null)
+        ]);
+        if (st && st.h264StreamingEnabled === false) {
+          globalH264Allowed = false;
+        }
         if (tk?.ticket) {
           const sep = mediaPath.includes('?') ? '&' : '?';
           query = `${sep}ticket=${encodeURIComponent(tk.ticket)}`;
@@ -1067,6 +1148,21 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       } catch {
         // Fallback to session cookie auth if ticket fetch fails
       }
+
+      if (globalH264Allowed && typeof VideoDecoder !== 'undefined' && typeof VideoDecoder.isConfigSupported === 'function') {
+        for (const candidate of ['avc1.42E01F', 'avc1.42001f', 'avc1.42E028']) {
+          try {
+            const sup = await VideoDecoder.isConfigSupported({ codec: candidate, optimizeForLatency: true });
+            if (sup.supported) {
+              chosenH264Codec = candidate;
+              break;
+            }
+          } catch {
+            // Try next profile level string
+          }
+        }
+      }
+
       if (cancelled) return;
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${wsProto}//${window.location.host}${mediaPath}${query}`);
@@ -1076,6 +1172,13 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       ws.onopen = () => {
         if (!cancelled) {
           nativeFramesRef.current = 0;
+          fpsWindowCountRef.current = 0;
+          setLiveFps(0);
+          setPrivacyBlockInput(false);
+          setPrivacyBlankScreen(false);
+          setPrivacyHoldThemeInfo('');
+          setActiveCodec('jpeg');
+          setBrowserSupportsH264(Boolean(chosenH264Codec));
           setNativeStreamState({
             key: streamKey,
             wsState: 'live',
@@ -1085,6 +1188,19 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             frames: 0
           });
           try {
+            const wantH264 = Boolean(chosenH264Codec) && codecPrefRef.current === 'auto';
+            ws?.send(
+              JSON.stringify({
+                type: 'viewer_capabilities',
+                codecs: wantH264 ? ['h264', 'jpeg'] : ['jpeg']
+              })
+            );
+            if (codecPrefRef.current === 'jpeg') {
+              ws?.send(JSON.stringify({ type: 'set_codec', codec: 'jpeg' }));
+            }
+            if (!showRemoteCursorRef.current) {
+              ws?.send(JSON.stringify({ type: 'set_cursor_options', showRemoteCursor: false }));
+            }
             ws?.send(
               JSON.stringify({
                 type: 'set_quality',
@@ -1112,6 +1228,22 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               applyRecordingSnapshot(msg);
               return;
             }
+            if (msg.type === 'privacy_status') {
+              setPrivacyBlockInput(Boolean(msg.blockInput));
+              setPrivacyBlankScreen(Boolean(msg.blankScreen));
+              setPrivacyHoldThemeInfo(
+                msg.holdThemeMode
+                  ? `${String(msg.holdThemeMode)}${msg.holdThemeTitle ? ` — ${String(msg.holdThemeTitle)}` : ''}`
+                  : ''
+              );
+              return;
+            }
+            if (msg.type === 'cursor_options') {
+              if (typeof msg.showRemoteCursor === 'boolean') {
+                setShowRemoteCursor(msg.showRemoteCursor);
+              }
+              return;
+            }
             if (msg.type === 'media_clipboard' && typeof msg.text === 'string' && msg.text.length > 0) {
               setRemoteClipboardText(msg.text);
               if (navigator.clipboard?.writeText) {
@@ -1132,6 +1264,20 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               }
               if (Number.isInteger(msg.activeMonitorIndex)) {
                 setActiveMonitorIndex(Number(msg.activeMonitorIndex));
+              }
+              if (msg.type === 'media_info') {
+                if (typeof msg.showRemoteCursor === 'boolean') {
+                  setShowRemoteCursor(msg.showRemoteCursor);
+                }
+                if (typeof msg.blockUserInput === 'boolean') {
+                  setPrivacyBlockInput(msg.blockUserInput);
+                }
+                if (typeof msg.blankUserScreen === 'boolean') {
+                  setPrivacyBlankScreen(msg.blankUserScreen);
+                }
+                if (msg.activeHoldThemeMode) {
+                  setPrivacyHoldThemeInfo(String(msg.activeHoldThemeMode));
+                }
               }
               if (msg.type === 'media_info' && msg.recordingEnabled !== undefined) {
                 setRecState({
@@ -1160,6 +1306,11 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 };
               });
             } else if (msg.type === 'media_closed') {
+              fpsWindowCountRef.current = 0;
+              setLiveFps(0);
+              setPrivacyBlockInput(false);
+              setPrivacyBlankScreen(false);
+              setPrivacyHoldThemeInfo('');
               setNativeStreamState((prev) => {
                 const base =
                   prev.key === streamKey
@@ -1180,9 +1331,111 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
 
         if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 4) {
           const view = new Uint8Array(ev.data);
+          // Detect H.264 Annex-B media packet: "VH26" + flags(1B) + w(2B) + h(2B) + tsMs(4B) + AU
+          if (
+            view.byteLength > 13 &&
+            view[0] === 0x56 &&
+            view[1] === 0x48 &&
+            view[2] === 0x32 &&
+            view[3] === 0x36
+          ) {
+            if (codecPrefRef.current === 'jpeg') {
+              return;
+            }
+            if (decoderFailed || !chosenH264Codec || typeof VideoDecoder === 'undefined') {
+              fallbackToJpeg();
+              return;
+            }
+            const isKey = (view[4] & 0x01) !== 0;
+            const w = (view[5] << 8) | view[6];
+            const h = (view[7] << 8) | view[8];
+            const tsMs = ((view[9] << 24) | (view[10] << 16) | (view[11] << 8) | view[12]) >>> 0;
+            const au = view.subarray(13);
+            if (w <= 0 || h <= 0 || au.byteLength === 0) return;
+            frameDimRef.current = { w, h };
+
+            try {
+              if (!videoDecoder || videoDecoder.state === 'closed') {
+                videoDecoder = new VideoDecoder({
+                  output: (frame) => {
+                    try {
+                      if (cancelled) return;
+                      const dw = frame.displayWidth || w;
+                      const dh = frame.displayHeight || h;
+                      frameDimRef.current = { w: dw, h: dh };
+                      const canvas = canvasRef.current;
+                      if (canvas) {
+                        if (canvas.width !== dw || canvas.height !== dh) {
+                          canvas.width = dw;
+                          canvas.height = dh;
+                        }
+                        const ctx = canvas.getContext('2d');
+                        if (ctx) ctx.drawImage(frame, 0, 0, dw, dh);
+                      }
+                      nativeFramesRef.current += 1;
+                      fpsWindowCountRef.current += 1;
+                      const frameCount = nativeFramesRef.current;
+                      setActiveCodec('h264');
+                      setNativeStreamState((prev) => {
+                        if (
+                          prev.key === streamKey &&
+                          prev.wsState === 'live' &&
+                          prev.w === dw &&
+                          prev.h === dh &&
+                          prev.frames > 0
+                        ) {
+                          return prev;
+                        }
+                        const base =
+                          prev.key === streamKey
+                            ? prev
+                            : { key: streamKey, wsState: 'live' as const, statusMsg: '', w: 1280, h: 720, frames: 0 };
+                        return { ...base, wsState: 'live', w: dw, h: dh, frames: frameCount };
+                      });
+                    } finally {
+                      frame.close();
+                    }
+                  },
+                  error: () => {
+                    if (!cancelled) fallbackToJpeg();
+                  }
+                });
+                decoderConfigured = false;
+                waitingForKeyframe = true;
+              }
+
+              if (!decoderConfigured || decoderDim.w !== w || decoderDim.h !== h) {
+                videoDecoder.configure({
+                  codec: chosenH264Codec,
+                  optimizeForLatency: true
+                });
+                decoderConfigured = true;
+                decoderDim = { w, h };
+                waitingForKeyframe = true;
+              }
+
+              if (waitingForKeyframe) {
+                if (!isKey) return;
+                waitingForKeyframe = false;
+              }
+
+              videoDecoder.decode(
+                new EncodedVideoChunk({
+                  type: isKey ? 'key' : 'delta',
+                  timestamp: tsMs * 1000,
+                  data: au
+                })
+              );
+            } catch {
+              fallbackToJpeg();
+            }
+            return;
+          }
+
           const w = (view[0] << 8) | view[1];
           const h = (view[2] << 8) | view[3];
           frameDimRef.current = { w, h };
+          setActiveCodec('jpeg');
           const jpegSlice = view.subarray(4);
           const blob = new Blob([jpegSlice], { type: 'image/jpeg' });
           let bmp: ImageBitmap | null = null;
@@ -1199,6 +1452,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               if (ctx) ctx.drawImage(bmp, 0, 0, w, h);
             }
             nativeFramesRef.current += 1;
+            fpsWindowCountRef.current += 1;
             const frameCount = nativeFramesRef.current;
             setNativeStreamState((prev) => {
               if (
@@ -1243,6 +1497,11 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       };
       ws.onclose = () => {
         if (!cancelled && mediaWsRef.current === ws) {
+          fpsWindowCountRef.current = 0;
+          setLiveFps(0);
+          setPrivacyBlockInput(false);
+          setPrivacyBlankScreen(false);
+          setPrivacyHoldThemeInfo('');
           setNativeStreamState((prev) => {
             const base =
               prev.key === streamKey
@@ -1257,6 +1516,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     return () => {
       cancelled = true;
       mediaWsRef.current = null;
+      closeVideoDecoder();
       if (ws) {
         try {
           if (ws.readyState === WebSocket.OPEN) {
@@ -1833,6 +2093,25 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.7rem', color: 'var(--text-dim)' }}>
                     {frameStats.w}×{frameStats.h}
                   </span>
+                  <span
+                    id="remote-stream-fps-pill"
+                    style={{ fontFamily: 'var(--font-mono)', fontSize: '0.68rem', color: 'var(--text-dim)' }}
+                    title="Measured decoded frames per second"
+                  >
+                    {liveFps} FPS
+                  </span>
+                  <span
+                    className={`status-pill ${activeCodec === 'h264' ? 'status-online' : 'status-offline'}`}
+                    style={{ fontSize: '0.64rem', padding: '0.08rem 0.42rem' }}
+                    title={
+                      activeCodec === 'h264'
+                        ? 'Hardware/WebCodecs H.264 stream over WebSocket'
+                        : 'JPEG frame stream (automatic fallback)'
+                    }
+                    id="remote-stream-codec-pill"
+                  >
+                    {activeCodec === 'h264' ? 'H.264' : 'JPEG'}
+                  </span>
 
                   {/* Multi-Monitor Selector (Gracefully degrades if 0 or 1 display) */}
                   {displays.length > 1 ? (
@@ -1963,6 +2242,81 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                             <option value={4}>4 FPS (Low Bandwidth)</option>
                           </select>
                         </div>
+                        <div>
+                          <label className="form-label" style={{ fontSize: '0.68rem', marginBottom: '0.2rem' }}>Stream Codec</label>
+                          <select
+                            id="remote-codec-select"
+                            className="glass-select"
+                            style={{ padding: '0.3rem 0.5rem', fontSize: '0.75rem' }}
+                            value={codecPreference}
+                            onChange={(e) => {
+                              const nextPref = e.target.value === 'jpeg' ? 'jpeg' : 'auto';
+                              setCodecPreference(nextPref);
+                              codecPrefRef.current = nextPref;
+                              const wantH264 = nextPref === 'auto' && browserSupportsH264;
+                              sendMediaControl({
+                                type: 'viewer_capabilities',
+                                codecs: wantH264 ? ['h264', 'jpeg'] : ['jpeg']
+                              });
+                              sendMediaControl({
+                                type: 'set_codec',
+                                codec: wantH264 ? 'h264' : 'jpeg'
+                              });
+                            }}
+                          >
+                            <option value="auto" disabled={!browserSupportsH264}>
+                              {browserSupportsH264 ? 'Auto (H.264 / JPEG Fallback)' : 'Auto (Browser JPEG Only)'}
+                            </option>
+                            <option value="jpeg">Force JPEG</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="form-label" style={{ fontSize: '0.68rem', marginBottom: '0.2rem' }}>Local Pointer Style</label>
+                          <select
+                            id="remote-local-cursor-select"
+                            className="glass-select"
+                            style={{ padding: '0.3rem 0.5rem', fontSize: '0.75rem' }}
+                            value={localCursorStyle}
+                            onChange={(e) => {
+                              const nextStyle = e.target.value as 'crosshair' | 'arrow' | 'dot' | 'none';
+                              setLocalCursorStyle(nextStyle);
+                              try {
+                                localStorage.setItem('vitrine_remote_cursor_style', nextStyle);
+                              } catch {
+                                // Ignore storage errors
+                              }
+                            }}
+                          >
+                            <option value="crosshair">Crosshair</option>
+                            <option value="arrow">Standard Arrow</option>
+                            <option value="dot">Precision Dot</option>
+                            <option value="none">Hidden (Remote Cursor Only)</option>
+                          </select>
+                        </div>
+                        <label
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '0.45rem',
+                            fontSize: '0.74rem',
+                            color: 'var(--text-main)',
+                            cursor: 'pointer'
+                          }}
+                        >
+                          <input
+                            id="remote-show-cursor-checkbox"
+                            type="checkbox"
+                            checked={showRemoteCursor}
+                            onChange={(e) => {
+                              const next = e.target.checked;
+                              setShowRemoteCursor(next);
+                              showRemoteCursorRef.current = next;
+                              sendMediaControl({ type: 'set_cursor_options', showRemoteCursor: next });
+                            }}
+                          />
+                          <MousePointer size={12} />
+                          <span>Show Remote Endpoint Cursor</span>
+                        </label>
                         <div style={{ display: 'flex', gap: '0.35rem' }}>
                           <button
                             type="button"
@@ -1984,6 +2338,68 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {/* Block Input & Blank Screen Privacy Controls (Interactive KVM Only) */}
+                  {activeMode === 'kvm' && !isGuestPortal && !isReadOnlyMode && (
+                    <>
+                      <button
+                        type="button"
+                        id="remote-block-input-btn"
+                        className={`btn-glass ${privacyBlockInput ? 'btn-primary' : ''}`}
+                        style={{
+                          padding: '0.22rem 0.52rem',
+                          fontSize: '0.71rem',
+                          ...(privacyBlockInput
+                            ? { background: 'rgba(245, 158, 11, 0.25)', borderColor: 'rgba(245, 158, 11, 0.65)', color: '#fbbf24' }
+                            : {})
+                        }}
+                        onClick={() => {
+                          const next = !privacyBlockInput;
+                          setPrivacyBlockInput(next);
+                          sendMediaControl({
+                            type: 'set_privacy_mode',
+                            blockInput: next,
+                            blankScreen: privacyBlankScreen
+                          });
+                          showTransientBanner(next ? 'End-user mouse & keyboard input blocked.' : 'End-user input restored.');
+                        }}
+                        title="Block local keyboard & mouse input on the endpoint during remote work"
+                      >
+                        <Ban size={12} />
+                        <span>{privacyBlockInput ? 'Input Blocked' : 'Block Input'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        id="remote-blank-screen-btn"
+                        className={`btn-glass ${privacyBlankScreen ? 'btn-primary' : ''}`}
+                        style={{
+                          padding: '0.22rem 0.52rem',
+                          fontSize: '0.71rem',
+                          ...(privacyBlankScreen
+                            ? { background: 'rgba(59, 130, 246, 0.28)', borderColor: 'rgba(59, 130, 246, 0.7)', color: '#93c5fd' }
+                            : {})
+                        }}
+                        onClick={() => {
+                          const next = !privacyBlankScreen;
+                          setPrivacyBlankScreen(next);
+                          sendMediaControl({
+                            type: 'set_privacy_mode',
+                            blockInput: privacyBlockInput,
+                            blankScreen: next
+                          });
+                          showTransientBanner(next ? 'Endpoint monitor blanked with policy Hold Theme.' : 'Endpoint screen restored.');
+                        }}
+                        title={
+                          privacyHoldThemeInfo
+                            ? `Blank user monitor(s) (${privacyHoldThemeInfo})`
+                            : 'Blank local user monitor(s) using policy Hold Theme while keeping technician view active'
+                        }
+                      >
+                        <MonitorOff size={12} />
+                        <span>{privacyBlankScreen ? 'Screen Blanked' : 'Blank Screen'}</span>
+                      </button>
+                    </>
+                  )}
 
                   {/* Special Keys Menu (Blocked for guests & view-only) */}
                   {!isGuestPortal && !isReadOnlyMode && (
@@ -2368,7 +2784,15 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     borderRadius: '6px',
                     boxShadow: '0 8px 32px rgba(0, 0, 0, 0.7)',
                     outline: 'none',
-                    cursor: isReadOnlyMode ? 'default' : 'crosshair'
+                    cursor: isReadOnlyMode
+                      ? 'default'
+                      : localCursorStyle === 'arrow'
+                        ? 'default'
+                        : localCursorStyle === 'none'
+                          ? 'none'
+                          : localCursorStyle === 'dot'
+                            ? 'url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'12\' height=\'12\'%3E%3Ccircle cx=\'6\' cy=\'6\' r=\'3.5\' fill=\'%2338bdf8\' stroke=\'%230f172a\' stroke-width=\'1.5\'/%3E%3C/svg%3E") 6 6, crosshair'
+                            : 'crosshair'
                   }}
                   onMouseMove={(e) => {
                     if (isReadOnlyMode) return;

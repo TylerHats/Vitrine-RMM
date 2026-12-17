@@ -153,6 +153,19 @@ struct VitrineX11Fns {
   VitrineXRRCrtcInfo* (*xrrGetCrtc)(void*, VitrineXRRScreenResources*, unsigned long) = nullptr;
   void (*xrrFreeCrtc)(VitrineXRRCrtcInfo*) = nullptr;
   unsigned long (*xrrGetPrimary)(void*, unsigned long) = nullptr;
+  int (*xfree)(void*) = nullptr;
+  void* (*xfixesGetCursorImage)(void*) = nullptr;
+};
+
+struct VitrineXFixesCursorImage {
+  short x;
+  short y;
+  unsigned short width;
+  unsigned short height;
+  unsigned short xhot;
+  unsigned short yhot;
+  unsigned long cursor_serial;
+  unsigned long* pixels;
 };
 
 struct X11PodDisplayRect {
@@ -331,6 +344,22 @@ inline __attribute__((noinline)) void x11PodFlush(
   fns->flush(disp);
   g_vitrineX11IoArmed = false;
 }
+
+inline __attribute__((noinline)) VitrineXFixesCursorImage* x11PodGetCursorImage(
+    const VitrineX11Fns* fns,
+    void* disp,
+    bool* outIoErr) {
+  if (!fns->xfixesGetCursorImage) return nullptr;
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return nullptr;
+  }
+  g_vitrineX11IoArmed = true;
+  VitrineXFixesCursorImage* ci = reinterpret_cast<VitrineXFixesCursorImage*>(fns->xfixesGetCursorImage(disp));
+  g_vitrineX11IoArmed = false;
+  return ci;
+}
 #endif
 
 class PosixMediaManager {
@@ -340,6 +369,10 @@ class PosixMediaManager {
   std::atomic<bool> stopReq{false};
   std::mutex queueMtx;
 
+  std::string serverUrl;
+  std::string agentToken;
+  bool allowSelfSignedTls = false;
+
   std::string sessionId;
   std::string mode = "interactive";
   std::atomic<int> targetFps{12};
@@ -348,6 +381,13 @@ class PosixMediaManager {
   std::atomic<int> selectedMonitorIndex{-1};
   std::atomic<bool> monitorSwitchRequested{false};
   std::atomic<bool> macQualityUpdateRequested{false};
+  std::atomic<bool> useH264{false};
+  std::atomic<bool> forceH264Keyframe{false};
+  std::atomic<bool> showRemoteCursor{true};
+  std::atomic<bool> blockUserInput{false};
+  std::atomic<bool> blankUserScreen{false};
+  std::atomic<bool> privacyUpdateRequested{false};
+  JsonVal pendingPrivacyMsg;
 
   pid_t xvfbPid = -1;
   pid_t wmPid = -1;
@@ -383,6 +423,12 @@ class PosixMediaManager {
   PosixMediaManager(const PosixMediaManager&) = delete;
   PosixMediaManager& operator=(const PosixMediaManager&) = delete;
 
+  void setServerAuth(const std::string& srv, const std::string& tok, bool insecure) {
+    serverUrl = srv;
+    agentToken = tok;
+    allowSelfSignedTls = insecure;
+  }
+
   void sendStatus(
       const std::string& sid,
       const std::string& state,
@@ -409,17 +455,24 @@ class PosixMediaManager {
     sessionId = std::move(sid);
 
     mode = msg.getStr("mode", "interactive");
-    targetFps.store(static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(24, msg.getInt("fps", 12)))));
+    targetFps.store(static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(30, msg.getInt("fps", 12)))));
     maxWidth.store(static_cast<int>(std::max<int64_t>(640, std::min<int64_t>(3840, msg.getInt("maxWidth", 1920)))));
     quality.store(static_cast<int>(std::max<int64_t>(30, std::min<int64_t>(95, msg.getInt("quality", 75)))));
     selectedMonitorIndex.store(static_cast<int>(std::max<int64_t>(-1, std::min<int64_t>(32, msg.getInt("monitorIndex", -1)))));
     monitorSwitchRequested.store(false);
     macQualityUpdateRequested.store(false);
+    useH264.store(toLowerAscii(trimStr(msg.getStr("codec", "jpeg"))) == "h264");
+    forceH264Keyframe.store(true);
+    showRemoteCursor.store(msg.getBool("showRemoteCursor", true));
+    blockUserInput.store(false);
+    blankUserScreen.store(false);
+    privacyUpdateRequested.store(false);
 
     {
       std::lock_guard<std::mutex> lk(queueMtx);
       inputEvents.clear();
       pendingLaunches.clear();
+      pendingPrivacyMsg = JsonVal();
       pendingInitialGhostApp = (mode == "ghost");
     }
 
@@ -428,6 +481,9 @@ class PosixMediaManager {
   }
 
   void stop() {
+    blockUserInput.store(false);
+    blankUserScreen.store(false);
+    privacyUpdateRequested.store(false);
     stopReq.store(true);
     if (worker.joinable()) {
       worker.join();
@@ -452,7 +508,7 @@ class PosixMediaManager {
     }
     if (mtype == "set_quality") {
       quality.store(static_cast<int>(std::max<int64_t>(30, std::min<int64_t>(95, msg.getInt("quality", quality.load())))));
-      targetFps.store(static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(24, msg.getInt("fps", targetFps.load())))));
+      targetFps.store(static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(30, msg.getInt("fps", targetFps.load())))));
       maxWidth.store(static_cast<int>(std::max<int64_t>(640, std::min<int64_t>(3840, msg.getInt("maxWidth", maxWidth.load())))));
       macQualityUpdateRequested.store(true);
       return;
@@ -463,6 +519,34 @@ class PosixMediaManager {
         selectedMonitorIndex.store(static_cast<int>(idx));
         monitorSwitchRequested.store(true);
       }
+      return;
+    }
+    if (mtype == "set_codec") {
+      std::string c = toLowerAscii(trimStr(msg.getStr("codec", "jpeg")));
+      useH264.store(c == "h264");
+      forceH264Keyframe.store(true);
+      macQualityUpdateRequested.store(true);
+      return;
+    }
+    if (mtype == "request_keyframe") {
+      forceH264Keyframe.store(true);
+      macQualityUpdateRequested.store(true);
+      return;
+    }
+    if (mtype == "set_cursor_options") {
+      showRemoteCursor.store(msg.getBool("showRemoteCursor", true));
+      macQualityUpdateRequested.store(true);
+      return;
+    }
+    if (mtype == "set_privacy_mode") {
+      if (mode == "ghost") return;
+      blockUserInput.store(msg.getBool("blockInput", false));
+      blankUserScreen.store(msg.getBool("blankScreen", false));
+      {
+        std::lock_guard<std::mutex> lk(queueMtx);
+        pendingPrivacyMsg = msg;
+      }
+      privacyUpdateRequested.store(true);
       return;
     }
     if (mtype == "send_combo" || mtype == "send_sas") {
@@ -1015,6 +1099,247 @@ finally:
     pkt.insert(pkt.end(), jpegData, jpegData + jpegLen);
     wsPtr->sendBinary(pkt.data(), pkt.size());
   }
+
+  void sendH264Pkt(
+      const std::string& sid,
+      const uint8_t* annexBData,
+      size_t annexBLen,
+      int w,
+      int h,
+      bool isKey,
+      uint32_t tsMs) {
+    if (!wsPtr || !wsPtr->connected.load() || !annexBData || annexBLen == 0 || sid.empty()) return;
+    uint8_t sidLen = static_cast<uint8_t>(std::min<size_t>(200, sid.size()));
+    std::vector<uint8_t> pkt;
+    pkt.reserve(15 + sidLen + annexBLen);
+    pkt.push_back('V'); pkt.push_back('M'); pkt.push_back('F'); pkt.push_back('2');
+    pkt.push_back(sidLen);
+    pkt.insert(pkt.end(), sid.data(), sid.data() + sidLen);
+    pkt.push_back(1);  // codecId = 1 (H.264 Annex-B)
+    pkt.push_back(isKey ? 0x01 : 0x00);
+    pkt.push_back(static_cast<uint8_t>((w >> 8) & 0xFF));
+    pkt.push_back(static_cast<uint8_t>(w & 0xFF));
+    pkt.push_back(static_cast<uint8_t>((h >> 8) & 0xFF));
+    pkt.push_back(static_cast<uint8_t>(h & 0xFF));
+    pkt.push_back(static_cast<uint8_t>((tsMs >> 24) & 0xFF));
+    pkt.push_back(static_cast<uint8_t>((tsMs >> 16) & 0xFF));
+    pkt.push_back(static_cast<uint8_t>((tsMs >> 8) & 0xFF));
+    pkt.push_back(static_cast<uint8_t>(tsMs & 0xFF));
+    pkt.insert(pkt.end(), annexBData, annexBData + annexBLen);
+    wsPtr->sendBinary(pkt.data(), pkt.size());
+  }
+
+#ifndef __APPLE__
+  // Runtime ffmpeg child-process H.264 encoder for X11 (zero static lib dependencies)
+  struct PosixFfmpegH264Pipe {
+    pid_t pid = -1;
+    int inFd = -1;
+    int outFd = -1;
+    int width = 0;
+    int height = 0;
+    int fps = 12;
+    std::atomic<bool> failed{false};
+    std::atomic<bool> stopReader{false};
+    std::thread readerThread;
+    std::vector<uint8_t> rgbScratch;
+
+    ~PosixFfmpegH264Pipe() { close(); }
+
+    static bool containsStartCodeAt(const std::vector<uint8_t>& b, size_t pos, size_t& scLen) {
+      if (pos + 3 < b.size() && b[pos] == 0 && b[pos + 1] == 0 && b[pos + 2] == 0 && b[pos + 3] == 1) {
+        scLen = 4;
+        return true;
+      }
+      if (pos + 2 < b.size() && b[pos] == 0 && b[pos + 1] == 0 && b[pos + 2] == 1) {
+        scLen = 3;
+        return true;
+      }
+      return false;
+    }
+
+    template <typename SendFn>
+    bool ensureStarted(int w, int h, int targetFps, bool forceReset, SendFn&& onAu) {
+      w = (w + 1) & ~1;
+      h = (h + 1) & ~1;
+      if (w < 16 || h < 16) return false;
+      targetFps = std::max(2, std::min(30, targetFps));
+      if (!forceReset && !failed.load() && pid > 0 && inFd >= 0 && width == w && height == h && fps == targetFps) {
+        return true;
+      }
+      close();
+      std::string ff = findBinaryInPath({"ffmpeg"});
+      if (ff.empty()) {
+        failed.store(true);
+        return false;
+      }
+      int pIn[2]{-1, -1};
+      int pOut[2]{-1, -1};
+      if (::pipe(pIn) != 0 || ::pipe(pOut) != 0) {
+        if (pIn[0] >= 0) { ::close(pIn[0]); ::close(pIn[1]); }
+        if (pOut[0] >= 0) { ::close(pOut[0]); ::close(pOut[1]); }
+        failed.store(true);
+        return false;
+      }
+      setFdCloexec(pIn[0]); setFdCloexec(pIn[1]);
+      setFdCloexec(pOut[0]); setFdCloexec(pOut[1]);
+
+      std::string sizeStr = std::to_string(w) + "x" + std::to_string(h);
+      std::string fpsStr = std::to_string(targetFps);
+      pid_t cpid = ::fork();
+      if (cpid == 0) {
+        ::dup2(pIn[0], STDIN_FILENO);
+        ::dup2(pOut[1], STDOUT_FILENO);
+        int dn = ::open("/dev/null", O_RDWR);
+        if (dn >= 0) ::dup2(dn, STDERR_FILENO);
+        closeAllFdsFrom(STDERR_FILENO + 1);
+        const char* argv[] = {
+            ff.c_str(), "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "bgra",
+            "-s", sizeStr.c_str(), "-r", fpsStr.c_str(),
+            "-i", "pipe:0",
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-profile:v", "baseline", "-pix_fmt", "yuv420p",
+            "-x264-params", "aud=1:keyint=60:min-keyint=60:scenecut=0:repeat-headers=1:annexb=1",
+            "-f", "h264", "pipe:1", nullptr};
+        ::execv(ff.c_str(), const_cast<char* const*>(argv));
+        ::_exit(127);
+      }
+      ::close(pIn[0]);
+      ::close(pOut[1]);
+      if (cpid < 0) {
+        ::close(pIn[1]);
+        ::close(pOut[0]);
+        failed.store(true);
+        return false;
+      }
+      pid = cpid;
+      inFd = pIn[1];
+      outFd = pOut[0];
+      width = w;
+      height = h;
+      fps = targetFps;
+      failed.store(false);
+      stopReader.store(false);
+
+      int captureW = w;
+      int captureH = h;
+      int readFd = outFd;
+      auto callback = std::move(onAu);
+      auto tStart = std::chrono::steady_clock::now();
+      readerThread = std::thread([this, readFd, captureW, captureH, tStart, callback]() {
+        std::vector<uint8_t> buf;
+        buf.reserve(256 * 1024);
+        uint8_t chunk[32768];
+        bool seenFirstAud = false;
+        while (!stopReader.load()) {
+          struct pollfd pfd{readFd, POLLIN | POLLHUP | POLLERR, 0};
+          int pr = ::poll(&pfd, 1, 100);
+          if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+          }
+          if (pr == 0) continue;
+          if (pfd.revents & POLLIN) {
+            ssize_t n = ::read(readFd, chunk, sizeof(chunk));
+            if (n == 0) break;
+            if (n < 0) {
+              if (errno == EINTR || errno == EAGAIN) continue;
+              break;
+            }
+            if (buf.size() + static_cast<size_t>(n) > 16u * 1024u * 1024u) {
+              failed.store(true);
+              break;
+            }
+            buf.insert(buf.end(), chunk, chunk + n);
+
+            // Split on AUD (00 00 00 01 09) boundaries so complete AUs are emitted cleanly
+            size_t searchFrom = 0;
+            while (buf.size() >= 6) {
+              size_t scLen = 0;
+              size_t audPos = std::string::npos;
+              for (size_t i = searchFrom; i + 4 < buf.size(); ++i) {
+                if (containsStartCodeAt(buf, i, scLen) && i + scLen < buf.size()) {
+                  uint8_t nalType = buf[i + scLen] & 0x1F;
+                  if (nalType == 9) {
+                    audPos = i;
+                    break;
+                  }
+                }
+              }
+              if (audPos == std::string::npos) break;
+              if (!seenFirstAud) {
+                if (audPos > 0) buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(audPos));
+                seenFirstAud = true;
+                searchFrom = 4;
+                continue;
+              }
+              if (audPos > 0) {
+                bool isKey = false;
+                for (size_t j = 0; j + 4 < audPos; ++j) {
+                  size_t jsc = 0;
+                  if (containsStartCodeAt(buf, j, jsc) && j + jsc < audPos) {
+                    if ((buf[j + jsc] & 0x1F) == 5) {
+                      isKey = true;
+                      break;
+                    }
+                  }
+                }
+                uint32_t tsMs = static_cast<uint32_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tStart).count());
+                callback(buf.data(), audPos, captureW, captureH, isKey, tsMs);
+                buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(audPos));
+                searchFrom = 4;
+              } else {
+                searchFrom = 4;
+              }
+            }
+          } else if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            break;
+          }
+        }
+        failed.store(true);
+      });
+      return true;
+    }
+
+    bool writeBgraFrame(const uint8_t* bgra, int w, int h, int stride) {
+      if (inFd < 0 || failed.load() || !bgra || w != width || h != height) return false;
+      const size_t rowBytes = static_cast<size_t>(w) * 4u;
+      if (stride == static_cast<int>(rowBytes)) {
+        return writeFdAll(inFd, reinterpret_cast<const char*>(bgra), rowBytes * static_cast<size_t>(h));
+      }
+      rgbScratch.resize(rowBytes * static_cast<size_t>(h));
+      for (int y = 0; y < h; ++y) {
+        std::memcpy(rgbScratch.data() + static_cast<size_t>(y) * rowBytes,
+                    bgra + static_cast<size_t>(y) * static_cast<size_t>(stride),
+                    rowBytes);
+      }
+      return writeFdAll(inFd, reinterpret_cast<const char*>(rgbScratch.data()), rgbScratch.size());
+    }
+
+    void close() {
+      stopReader.store(true);
+      if (inFd >= 0) {
+        ::close(inFd);
+        inFd = -1;
+      }
+      if (pid > 0) {
+        ::kill(pid, SIGTERM);
+        waitOrKillChild(pid, 400, false);
+        pid = -1;
+      }
+      if (outFd >= 0) {
+        ::close(outFd);
+        outFd = -1;
+      }
+      if (readerThread.joinable()) {
+        readerThread.join();
+      }
+      width = 0;
+      height = 0;
+    }
+  };
+#endif
 
 #ifdef __APPLE__
   static bool parseJpegSofDimensions(const uint8_t* data, size_t len, int& outW, int& outH) {
@@ -1688,10 +2013,13 @@ gi.require_version('GLib', '2.0')
 gi.require_version('Gst', '1.0')
 from gi.repository import Gio, GLib, Gst
 
-INIT_FPS = max(2, min(24, int(sys.argv[1]) if len(sys.argv) > 1 else 12))
+INIT_FPS = max(2, min(30, int(sys.argv[1]) if len(sys.argv) > 1 else 12))
 MAX_W = max(640, min(3840, int(sys.argv[2]) if len(sys.argv) > 2 else 1920))
 INIT_QUAL = max(30, min(95, int(sys.argv[3]) if len(sys.argv) > 3 else 75))
 INIT_MON = int(sys.argv[4]) if len(sys.argv) > 4 else -1
+INIT_CODEC = (sys.argv[5] if len(sys.argv) > 5 else 'jpeg').strip().lower()
+INIT_CURSOR = (sys.argv[6] if len(sys.argv) > 6 else '1').strip() != '0'
+T0_MONO = time.monotonic()
 
 w_lock = threading.Lock()
 def write_pkt(magic4, w, h, payload):
@@ -1812,7 +2140,7 @@ def start_portal_session(use_saved_tok, allow_multiple=True):
         'handle_token': GLib.Variant('s', ht3),
         'types': GLib.Variant('u', 1),
         'multiple': GLib.Variant('b', bool(allow_multiple)),
-        'cursor_mode': GLib.Variant('u', 2)
+        'cursor_mode': GLib.Variant('u', 2 if INIT_CURSOR else 1)
     }
     rc3, _ = portal_call('org.freedesktop.portal.ScreenCast', 'SelectSources', GLib.Variant('(oa{sv})', (sp, src_opts)), ht3, 15.0)
     if rc3 != 0 and allow_multiple:
@@ -1919,17 +2247,25 @@ fd_res, fd_list = bus.call_with_unix_fd_list_sync(
 )
 pw_fd = fd_list.steal_fds()[fd_res.unpack()[0]]
 
-pipe_str = f'pipewiresrc name=pwsrc fd={pw_fd} path={node_id} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! jpegenc name=jenc quality={INIT_QUAL} ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'
-pipeline = Gst.parse_launch(pipe_str)
-pw_src = pipeline.get_by_name('pwsrc')
-sc_filt = pipeline.get_by_name('sc')
-jenc = pipeline.get_by_name('jenc')
-sink = pipeline.get_by_name('sink')
+def has_h264_gst():
+    return bool((Gst.ElementFactory.find('x264enc') or Gst.ElementFactory.find('openh264enc')) and Gst.ElementFactory.find('h264parse'))
 
 src_dim = [cur_mon['width'], cur_mon['height']]
 out_dim = [src_dim[0], src_dim[1]]
 
+state_cfg = {
+    'fps': INIT_FPS, 'max_w': MAX_W, 'qual': INIT_QUAL,
+    'last_frame': 0.0, 'scaled_caps_set': False,
+    'active_idx': active_idx, 'node_id': node_id,
+    'codec': 'h264' if (INIT_CODEC == 'h264' and has_h264_gst()) else 'jpeg'
+}
+main_loop = GLib.MainLoop()
+pl_refs = {'pipeline': None, 'pw_src': None, 'sc_filt': None, 'jenc': None, 'sink': None}
+
 def apply_scale_caps(sw, sh, max_w):
+    sc_filt = pl_refs.get('sc_filt')
+    if not sc_filt:
+        return
     ow, oh = calc_out_dim(sw, sh, max_w)
     out_dim[0], out_dim[1] = ow, oh
     if ow != sw or oh != sh:
@@ -1937,23 +2273,13 @@ def apply_scale_caps(sw, sh, max_w):
     else:
         sc_filt.set_property('caps', Gst.Caps.new_any())
 
-if cur_mon['_has_sz']:
-    apply_scale_caps(src_dim[0], src_dim[1], MAX_W)
-
-state_cfg = {
-    'fps': INIT_FPS, 'max_w': MAX_W, 'qual': INIT_QUAL,
-    'last_frame': 0.0, 'scaled_caps_set': False,
-    'active_idx': active_idx, 'node_id': node_id
-}
-main_loop = GLib.MainLoop()
-
 def on_sample(app_sink):
     sample = app_sink.emit('pull-sample')
     if not sample:
         return Gst.FlowReturn.OK
     now = time.monotonic()
     min_dt = 1.0 / max(2, state_cfg['fps'])
-    if state_cfg['last_frame'] > 0 and (now - state_cfg['last_frame']) < min_dt * 0.85:
+    if state_cfg['codec'] != 'h264' and state_cfg['last_frame'] > 0 and (now - state_cfg['last_frame']) < min_dt * 0.85:
         return Gst.FlowReturn.OK
     caps = sample.get_caps()
     w, h = out_dim[0], out_dim[1]
@@ -1974,26 +2300,88 @@ def on_sample(app_sink):
                 ow, oh = calc_out_dim(cw, ch, state_cfg['max_w'])
                 if ow != cw or oh != ch:
                     out_dim[0], out_dim[1] = ow, oh
-                    GLib.idle_add(lambda: sc_filt.set_property('caps', Gst.Caps.from_string(f'video/x-raw,width={ow},height={oh}')) or False)
+                    GLib.idle_add(lambda: pl_refs['sc_filt'].set_property('caps', Gst.Caps.from_string(f'video/x-raw,width={ow},height={oh}')) if pl_refs['sc_filt'] else False)
     buf = sample.get_buffer()
     ok_m, map_info = buf.map(Gst.MapFlags.READ)
     if ok_m:
         try:
             state_cfg['last_frame'] = now
-            write_pkt(b'FRAM', w, h, bytes(map_info.data))
+            if state_cfg['codec'] == 'h264':
+                is_key = not buf.has_flags(Gst.BufferFlags.DELTA_UNIT)
+                ts_ms = int((now - T0_MONO) * 1000) & 0xFFFFFFFF
+                hdr_ex = struct.pack('>BI', 1 if is_key else 0, ts_ms)
+                write_pkt(b'H264', w, h, hdr_ex + bytes(map_info.data))
+            else:
+                write_pkt(b'FRAM', w, h, bytes(map_info.data))
         except Exception:
             GLib.idle_add(main_loop.quit)
         finally:
             buf.unmap(map_info)
     return Gst.FlowReturn.OK
 
-sink.connect('new-sample', on_sample)
-bus_gst = pipeline.get_bus()
-bus_gst.add_signal_watch()
 def on_gst_err(b, m):
     if m.type == Gst.MessageType.ERROR:
-        GLib.idle_add(main_loop.quit)
-bus_gst.connect('message::error', on_gst_err)
+        if state_cfg['codec'] == 'h264':
+            state_cfg['codec'] = 'jpeg'
+            GLib.idle_add(rebuild_pipeline, 'jpeg')
+        else:
+            GLib.idle_add(main_loop.quit)
+
+def build_and_start_pipeline(target_codec):
+    cur_nid = state_cfg['node_id']
+    if target_codec == 'h264' and has_h264_gst():
+        try:
+            if Gst.ElementFactory.find('x264enc'):
+                p_str = (f'pipewiresrc name=pwsrc fd={pw_fd} path={cur_nid} do-timestamp=true keepalive-time=500 ! '
+                         f'videoconvert ! videoscale ! capsfilter name=sc ! '
+                         f'videorate max-rate={state_cfg["fps"]} ! video/x-raw,format=I420 ! '
+                         f'x264enc name=henc tune=zerolatency speed-preset=ultrafast key-int-max=60 bframes=0 ! '
+                         f'h264parse config-interval=-1 ! '
+                         f'video/x-h264,stream-format=byte-stream,alignment=au ! '
+                         f'appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false')
+            else:
+                p_str = (f'pipewiresrc name=pwsrc fd={pw_fd} path={cur_nid} do-timestamp=true keepalive-time=500 ! '
+                         f'videoconvert ! videoscale ! capsfilter name=sc ! '
+                         f'videorate max-rate={state_cfg["fps"]} ! video/x-raw,format=I420 ! '
+                         f'openh264enc name=henc complexity=low gop-size=60 ! '
+                         f'h264parse config-interval=-1 ! '
+                         f'video/x-h264,stream-format=byte-stream,alignment=au ! '
+                         f'appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false')
+            pl = Gst.parse_launch(p_str)
+            state_cfg['codec'] = 'h264'
+        except Exception:
+            pl = None
+            target_codec = 'jpeg'
+    else:
+        pl = None
+    if pl is None:
+        state_cfg['codec'] = 'jpeg'
+        p_str = f'pipewiresrc name=pwsrc fd={pw_fd} path={cur_nid} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! jpegenc name=jenc quality={state_cfg["qual"]} ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'
+        pl = Gst.parse_launch(p_str)
+    pl_refs['pipeline'] = pl
+    pl_refs['pw_src'] = pl.get_by_name('pwsrc')
+    pl_refs['sc_filt'] = pl.get_by_name('sc')
+    pl_refs['jenc'] = pl.get_by_name('jenc')
+    pl_refs['sink'] = pl.get_by_name('sink')
+    if cur_mon['_has_sz']:
+        apply_scale_caps(src_dim[0], src_dim[1], state_cfg['max_w'])
+    pl_refs['sink'].connect('new-sample', on_sample)
+    bg = pl.get_bus()
+    bg.add_signal_watch()
+    bg.connect('message::error', on_gst_err)
+    pl.set_state(Gst.State.PLAYING)
+
+def rebuild_pipeline(target_codec):
+    old = pl_refs.get('pipeline')
+    if old is not None:
+        try:
+            old.set_state(Gst.State.NULL)
+        except Exception:
+            pass
+    build_and_start_pipeline(target_codec)
+    return False
+
+build_and_start_pipeline(state_cfg['codec'])
 
 KEY_MAP = {
     'Enter': 0xFF0D, 'Backspace': 0xFF08, 'Tab': 0xFF09, 'Escape': 0xFF1B,
@@ -2032,13 +2420,28 @@ def dispatch_ev(ev):
         return False
     if kind == 'set_quality':
         q = max(30, min(95, int(ev.get('quality', state_cfg['qual']))))
-        f = max(2, min(24, int(ev.get('fps', state_cfg['fps']))))
+        f = max(2, min(30, int(ev.get('fps', state_cfg['fps']))))
         mw = max(640, min(3840, int(ev.get('maxWidth', state_cfg['max_w']))))
         state_cfg['fps'] = f
         state_cfg['qual'] = q
         state_cfg['max_w'] = mw
-        jenc.set_property('quality', q)
+        if pl_refs.get('jenc'):
+            pl_refs['jenc'].set_property('quality', q)
         apply_scale_caps(src_dim[0], src_dim[1], mw)
+        return False
+    if kind in ('set_cursor_options', 'set_privacy_mode'):
+        return False
+    if kind == 'set_codec':
+        want = 'h264' if str(ev.get('codec', 'jpeg')).lower() == 'h264' else 'jpeg'
+        if want != state_cfg['codec']:
+            rebuild_pipeline(want)
+        return False
+    if kind == 'request_keyframe':
+        pl = pl_refs.get('pipeline')
+        if pl and state_cfg['codec'] == 'h264':
+            st = Gst.Structure.new_from_string('GstForceKeyUnit,all-headers=true')
+            if st:
+                pl.send_event(Gst.Event.new_custom(Gst.EventType.CUSTOM_DOWNSTREAM, st))
         return False
     if kind == 'select_monitor':
         mi = int(ev.get('monitorIndex', 0))
@@ -2052,10 +2455,13 @@ def dispatch_ev(ev):
             state_cfg['node_id'] = node_id
             state_cfg['scaled_caps_set'] = False
             src_dim[0], src_dim[1] = nm['width'], nm['height']
-            pipeline.set_state(Gst.State.READY)
-            pw_src.set_property('path', str(node_id))
-            apply_scale_caps(src_dim[0], src_dim[1], state_cfg['max_w'])
-            pipeline.set_state(Gst.State.PLAYING)
+            pl = pl_refs.get('pipeline')
+            pw_src = pl_refs.get('pw_src')
+            if pl and pw_src:
+                pl.set_state(Gst.State.READY)
+                pw_src.set_property('path', str(node_id))
+                apply_scale_caps(src_dim[0], src_dim[1], state_cfg['max_w'])
+                pl.set_state(Gst.State.PLAYING)
             emit_displays_pkt()
         return False
     try:
@@ -2137,14 +2543,14 @@ def stdin_thread():
         except Exception:
             pass
 
-pipeline.set_state(Gst.State.PLAYING)
 emit_displays_pkt()
 send_stat('active', 'Interactive Linux Wayland Desktop Capture active (Portal/PipeWire)')
 threading.Thread(target=stdin_thread, daemon=True).start()
 try:
     main_loop.run()
 finally:
-    pipeline.set_state(Gst.State.NULL)
+    if pl_refs.get('pipeline'):
+        pl_refs['pipeline'].set_state(Gst.State.NULL)
     try:
         os.close(pw_fd)
     except Exception:
@@ -2189,10 +2595,13 @@ finally:
     int curMaxW = maxWidth.load();
     int curQual = quality.load();
     int curMon = selectedMonitorIndex.load();
+    bool curH264 = useH264.load();
     std::string fpsStr = std::to_string(curFps);
     std::string maxWStr = std::to_string(curMaxW);
     std::string qualStr = std::to_string(curQual);
     std::string monStr = std::to_string(curMon);
+    std::string codecStr = curH264 ? "h264" : "jpeg";
+    std::string curStr = showRemoteCursor.load() ? "1" : "0";
     std::string wScript(waylandPortalHelperScript());
     std::map<std::string, std::string> envOverrides;
     envOverrides["HOME"] = uHome;
@@ -2209,7 +2618,7 @@ finally:
     buildMergedEnv(envOverrides, envStorage, envPtrs);
     const char* argv[] = {
         pyBin.c_str(), "-I", "-u", "-c", wScript.c_str(),
-        fpsStr.c_str(), maxWStr.c_str(), qualStr.c_str(), monStr.c_str(), nullptr};
+        fpsStr.c_str(), maxWStr.c_str(), qualStr.c_str(), monStr.c_str(), codecStr.c_str(), curStr.c_str(), nullptr};
 
     pid_t pid = ::fork();
     if (pid == 0) {
@@ -2250,6 +2659,7 @@ finally:
     int lastSentMaxW = curMaxW;
     int lastSentQual = curQual;
     int lastSentMon = curMon;
+    bool lastSentH264 = curH264;
     std::string cachedDisplaysJson;
     int cachedActiveMon = 0;
     std::vector<uint8_t> rxBuf;
@@ -2274,6 +2684,16 @@ finally:
         lastSentMon = nMon;
         std::string mLine = "{\"type\":\"select_monitor\",\"monitorIndex\":" + std::to_string(lastSentMon) + "}\n";
         if (!writeFdAll(toChild[1], mLine.data(), mLine.size())) break;
+      }
+      bool nH264 = useH264.load();
+      if (nH264 != lastSentH264) {
+        lastSentH264 = nH264;
+        std::string cLine = std::string("{\"type\":\"set_codec\",\"codec\":\"") + (nH264 ? "h264" : "jpeg") + "\"}\n";
+        if (!writeFdAll(toChild[1], cLine.data(), cLine.size())) break;
+      }
+      if (forceH264Keyframe.exchange(false) && nH264) {
+        std::string kLine = "{\"type\":\"request_keyframe\"}\n";
+        if (!writeFdAll(toChild[1], kLine.data(), kLine.size())) break;
       }
 
       std::vector<InboundEv> evs;
@@ -2338,6 +2758,13 @@ finally:
         const uint8_t* payload = p + 12;
         if (std::memcmp(p, "FRAM", 4) == 0) {
           sendJpegPkt(sid, payload, plen, w, h);
+        } else if (std::memcmp(p, "H264", 4) == 0 && plen > 5) {
+          bool isKey = (payload[0] & 0x01) != 0;
+          uint32_t tsMs = (static_cast<uint32_t>(payload[1]) << 24) |
+                          (static_cast<uint32_t>(payload[2]) << 16) |
+                          (static_cast<uint32_t>(payload[3]) << 8) |
+                          static_cast<uint32_t>(payload[4]);
+          sendH264Pkt(sid, payload + 5, plen - 5, w, h, isKey, tsMs);
         } else if (std::memcmp(p, "DISP", 4) == 0) {
           cachedDisplaysJson.assign(reinterpret_cast<const char*>(payload), plen);
           cachedActiveMon = static_cast<int>(w);
@@ -2751,6 +3178,76 @@ finally:
     int lastFrameW = (!macDisps.empty()) ? macDisps[static_cast<size_t>(curMacDispIdx)].pxW : 1280;
     int lastFrameH = (!macDisps.empty()) ? macDisps[static_cast<size_t>(curMacDispIdx)].pxH : 720;
     std::string helperBin = findMacHelperBinary();
+    std::string macCapDir;
+    bool macAsConsole = false;
+    uid_t macConsoleUid = 0;
+    gid_t macConsoleGid = 0;
+
+    auto isLowerHex64 = [](const std::string& s) -> bool {
+      if (s.size() != 64) return false;
+      for (unsigned char ch : s) {
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+      }
+      return true;
+    };
+
+    auto prepareMacPrivacyLine = [&](JsonVal msgCopy) -> std::string {
+      if (msgCopy.type != JsonVal::J_OBJ) return "{\"type\":\"set_privacy_mode\",\"blockInput\":false,\"blankScreen\":false}\n";
+      bool blank = msgCopy.getBool("blankScreen", false);
+      const JsonVal* th = msgCopy.get("holdTheme");
+      if (blank && th && th->type == JsonVal::J_OBJ &&
+          toLowerAscii(trimStr(th->getStr("mode", ""))) == "video" &&
+          !macCapDir.empty() && !serverUrl.empty()) {
+        std::string videoUrl = trimStr(th->getStr("videoUrl", ""));
+        std::string videoSha = toLowerAscii(trimStr(th->getStr("videoSha256", "")));
+        if (videoUrl.rfind("/", 0) == 0 && isLowerHex64(videoSha)) {
+          std::string hintName = toLowerAscii(trimStr(th->getStr("videoFilename", videoUrl)));
+          std::string ext = (hintName.size() >= 5 && hintName.compare(hintName.size() - 5, 5, ".webm") == 0) ? ".webm" : ".mp4";
+          std::string targetPath = macCapDir + "/hold-theme-" + videoSha + ext;
+          auto verifyCachedFile = [&](const std::string& p) -> bool {
+            std::string raw;
+            if (!readFileLimited(p, raw, 32 * 1024 * 1024) || raw.empty()) return false;
+            std::string got;
+            return sha256DigestHex(reinterpret_cast<const uint8_t*>(raw.data()), raw.size(), got) &&
+                   toLowerAscii(got) == videoSha;
+          };
+          bool ok = verifyCachedFile(targetPath);
+          if (!ok) {
+            std::string base = serverUrl;
+            while (!base.empty() && base.back() == '/') base.pop_back();
+            HttpResponse dl = httpGetBinary(base + videoUrl, {{"x-vitrine-agent-token", agentToken}}, allowSelfSignedTls, 25000);
+            if (dl.statusCode == 200 && !dl.body.empty()) {
+              std::string got;
+              if (sha256DigestHex(reinterpret_cast<const uint8_t*>(dl.body.data()), dl.body.size(), got) &&
+                  toLowerAscii(got) == videoSha) {
+                std::string tmpPath = targetPath + ".tmp";
+                int fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+                if (fd >= 0) {
+                  bool wrOk = writeFdAll(fd, dl.body.data(), dl.body.size());
+                  ::close(fd);
+                  if (wrOk && ::rename(tmpPath.c_str(), targetPath.c_str()) == 0) {
+                    if (macAsConsole && macConsoleUid != 0) (void)::chown(targetPath.c_str(), macConsoleUid, macConsoleGid);
+                    ::chmod(targetPath.c_str(), 0644);
+                    ok = true;
+                  } else {
+                    ::unlink(tmpPath.c_str());
+                  }
+                }
+              }
+            }
+          }
+          if (ok) {
+            JsonVal thCopy = *th;
+            JsonVal lv;
+            lv.type = JsonVal::J_STR;
+            lv.strVal = targetPath;
+            thCopy.setObj("localVideoPath", std::move(lv));
+            msgCopy.setObj("holdTheme", std::move(thCopy));
+          }
+        }
+      }
+      return serializeJson(msgCopy) + "\n";
+    };
 
     auto pumpFramedMacStream = [&](int streamFd, bool bidirectional, int noFrameTimeoutMs, const char* activeDetail) -> bool {
       std::vector<uint8_t> rxStream;
@@ -2765,31 +3262,63 @@ finally:
       int lastSentMaxW = maxWidth.load();
       int lastSentQual = quality.load();
       int lastSentMon = selectedMonitorIndex.load();
+      bool lastSentH264 = useH264.load();
+      bool lastSentCursor = showRemoteCursor.load();
 
       while (!stopReq && wsPtr && wsPtr->connected) {
         int nFps = targetFps.load();
         int nMaxW = maxWidth.load();
         int nQual = quality.load();
         int nMon = selectedMonitorIndex.load();
+        bool nH264 = useH264.load();
+        bool nCursor = showRemoteCursor.load();
+        bool cursorChanged = (nCursor != lastSentCursor);
+        bool codecChanged = (nH264 != lastSentH264);
+        bool forceKey = forceH264Keyframe.exchange(false);
         bool qChanged = macQualityUpdateRequested.exchange(false) || (nFps != lastSentFps) || (nMaxW != lastSentMaxW) || (nQual != lastSentQual);
         bool mChanged = monitorSwitchRequested.exchange(false) || (nMon != lastSentMon);
-        if (qChanged || mChanged) {
+        if (qChanged || mChanged || codecChanged || forceKey || cursorChanged) {
           lastSentFps = nFps;
           lastSentMaxW = nMaxW;
           lastSentQual = nQual;
           lastSentMon = nMon;
+          lastSentH264 = nH264;
+          lastSentCursor = nCursor;
           curMacDispIdx = resolveActiveMacDispIdx();
           if (bidirectional) {
-            std::string ctl = "{\"type\":\"set_quality\",\"fps\":" + std::to_string(lastSentFps) +
-                ",\"maxWidth\":" + std::to_string(lastSentMaxW) +
-                ",\"quality\":" + std::to_string(lastSentQual) +
-                ",\"monitorIndex\":" + std::to_string(curMacDispIdx) + "}\n";
-            if (!writeFdAll(streamFd, ctl.data(), ctl.size())) break;
-            sendStatus(sid, "active", activeDetail, "", macDispsJson, curMacDispIdx);
-          } else {
+            if (cursorChanged) {
+              std::string curCtl = std::string("{\"type\":\"set_cursor_options\",\"showRemoteCursor\":") + (lastSentCursor ? "true" : "false") + "}\n";
+              if (!writeFdAll(streamFd, curCtl.data(), curCtl.size())) break;
+            }
+            if (codecChanged) {
+              std::string cCtl = std::string("{\"type\":\"set_codec\",\"codec\":\"") + (lastSentH264 ? "h264" : "jpeg") + "\"}\n";
+              if (!writeFdAll(streamFd, cCtl.data(), cCtl.size())) break;
+            }
+            if (forceKey && lastSentH264) {
+              std::string kCtl = "{\"type\":\"request_keyframe\"}\n";
+              if (!writeFdAll(streamFd, kCtl.data(), kCtl.size())) break;
+            }
+            if (qChanged || mChanged) {
+              std::string ctl = "{\"type\":\"set_quality\",\"fps\":" + std::to_string(lastSentFps) +
+                  ",\"maxWidth\":" + std::to_string(lastSentMaxW) +
+                  ",\"quality\":" + std::to_string(lastSentQual) +
+                  ",\"monitorIndex\":" + std::to_string(curMacDispIdx) + "}\n";
+              if (!writeFdAll(streamFd, ctl.data(), ctl.size())) break;
+              if (mChanged) sendStatus(sid, "active", activeDetail, "", macDispsJson, curMacDispIdx);
+            }
+          } else if (qChanged || mChanged || codecChanged || cursorChanged) {
             // Restart pipe helper cleanly when settings or monitor changed
             break;
           }
+        }
+        if (bidirectional && privacyUpdateRequested.exchange(false)) {
+          JsonVal pvMsg;
+          {
+            std::lock_guard<std::mutex> lk(queueMtx);
+            pvMsg = pendingPrivacyMsg;
+          }
+          std::string pLine = prepareMacPrivacyLine(std::move(pvMsg));
+          if (!writeFdAll(streamFd, pLine.data(), pLine.size())) break;
         }
 
         const CGRect* activeBounds = (!macDisps.empty() && curMacDispIdx >= 0 && curMacDispIdx < static_cast<int>(macDisps.size()))
@@ -2866,6 +3395,26 @@ finally:
                 rxStream.erase(rxStream.begin(), rxStream.begin() + 12);
                 continue;
               }
+              if (flen > 11 && std::memcmp(rxStream.data() + 4, "VH26", 4) == 0) {
+                const uint8_t* vh = rxStream.data() + 4;
+                bool isKey = (vh[4] & 0x01) != 0;
+                int vw = (static_cast<int>(vh[5]) << 8) | static_cast<int>(vh[6]);
+                int vht = (static_cast<int>(vh[7]) << 8) | static_cast<int>(vh[8]);
+                uint32_t tsMs = (static_cast<uint32_t>(vh[9]) << 24) |
+                                (static_cast<uint32_t>(vh[10]) << 16) |
+                                (static_cast<uint32_t>(vh[11]) << 8) |
+                                static_cast<uint32_t>(vh[12]);
+                if (vw > 0 && vht > 0) {
+                  lastFrameW = vw;
+                  lastFrameH = vht;
+                }
+                if (flen > 13) {
+                  sendH264Pkt(sid, vh + 13, flen - 13, lastFrameW, lastFrameH, isKey, tsMs);
+                }
+                gotFirstFrame = true;
+                rxStream.erase(rxStream.begin(), rxStream.begin() + static_cast<std::ptrdiff_t>(4u + flen));
+                continue;
+              }
               int fw = lastFrameW, fh = lastFrameH;
               if (parseJpegSofDimensions(rxStream.data() + 4, flen, fw, fh)) {
                 lastFrameW = fw;
@@ -2883,6 +3432,10 @@ finally:
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startedAt).count() > noFrameTimeoutMs) {
           break;
         }
+      }
+      if (bidirectional) {
+        const std::string resetLine = "{\"type\":\"set_privacy_mode\",\"blockInput\":false,\"blankScreen\":false}\n";
+        (void)writeFdAll(streamFd, resetLine.data(), resetLine.size());
       }
       return gotFirstFrame;
     };
@@ -2902,6 +3455,10 @@ finally:
         }
         uid_t sockUid = asConsole ? cUid : ::geteuid();
         std::string capDir = "/tmp/vt-cap-" + std::to_string(static_cast<unsigned long>(sockUid));
+        macCapDir = capDir;
+        macAsConsole = asConsole;
+        macConsoleUid = cUid;
+        macConsoleGid = cGid;
         bool capDirOk = false;
         if (::mkdir(capDir.c_str(), 0755) == 0 || errno == EEXIST) {
           int capDfd = ::open(capDir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
@@ -2943,7 +3500,9 @@ finally:
                         << "\",\"fps\":" << std::max(2, targetFps.load())
                         << ",\"maxWidth\":" << std::max(640, maxWidth.load())
                         << ",\"quality\":" << std::max(30, quality.load())
-                        << ",\"monitorIndex\":" << curMacDispIdx << "}";
+                        << ",\"monitorIndex\":" << curMacDispIdx
+                        << ",\"codec\":\"" << (useH264.load() ? "h264" : "jpeg")
+                        << "\",\"showRemoteCursor\":" << (showRemoteCursor.load() ? "true" : "false") << "}";
                   writeTextFileAtomic(reqPath, reqJs.str(), 0644);
 
                   int clientFd = -1;
@@ -3010,6 +3569,7 @@ finally:
       std::string mwArg = std::to_string(std::max(640, maxWidth.load()));
       std::string qArg = std::to_string(std::max(30, quality.load()));
       std::string mArg = std::to_string(curMacDispIdx);
+      std::string cArg = useH264.load() ? "h264" : "jpeg";
 
       pid_t helperPid = ::fork();
       if (helperPid == 0) {
@@ -3022,14 +3582,14 @@ finally:
             "/bin/launchctl", "asuser", uidStr.c_str(),
             helperBin.c_str(), "--capture-stream", "--fps", fpsArg.c_str(),
             "--max-width", mwArg.c_str(), "--quality", qArg.c_str(),
-            "--monitor", mArg.c_str(), nullptr
+            "--monitor", mArg.c_str(), "--codec", cArg.c_str(), nullptr
           };
           ::execv("/bin/launchctl", const_cast<char* const*>(argv));
         } else {
           const char* argv[] = {
             helperBin.c_str(), "--capture-stream", "--fps", fpsArg.c_str(),
             "--max-width", mwArg.c_str(), "--quality", qArg.c_str(),
-            "--monitor", mArg.c_str(), nullptr
+            "--monitor", mArg.c_str(), "--codec", cArg.c_str(), nullptr
           };
           ::execv(helperBin.c_str(), const_cast<char* const*>(argv));
         }
@@ -3180,6 +3740,7 @@ finally:
     void* hX11 = ::dlopen("libX11.so.6", RTLD_LAZY);
     void* hXtst = ::dlopen("libXtst.so.6", RTLD_LAZY);
     void* hXrandr = ::dlopen("libXrandr.so.2", RTLD_LAZY);
+    void* hXfixes = ::dlopen("libXfixes.so.3", RTLD_LAZY);
     if (!hX11) {
       sendStatus(sid, "unavailable", "libX11.so.6 not available on this host; use Background PTY Shell.");
       while (!stopReq && wsPtr && wsPtr->connected) {
@@ -3223,6 +3784,10 @@ finally:
     xfns.setAuth = reinterpret_cast<FnSetAuth>(::dlsym(hX11, "XSetAuthorization"));
     xfns.setErr = reinterpret_cast<decltype(VitrineX11Fns::setErr)>(::dlsym(hX11, "XSetErrorHandler"));
     xfns.setIoErr = reinterpret_cast<decltype(VitrineX11Fns::setIoErr)>(::dlsym(hX11, "XSetIOErrorHandler"));
+    xfns.xfree = reinterpret_cast<decltype(VitrineX11Fns::xfree)>(::dlsym(hX11, "XFree"));
+    xfns.xfixesGetCursorImage = hXfixes
+        ? reinterpret_cast<decltype(VitrineX11Fns::xfixesGetCursorImage)>(::dlsym(hXfixes, "XFixesGetCursorImage"))
+        : nullptr;
 
     xfns.motion = hXtst ? reinterpret_cast<FnMotion>(::dlsym(hXtst, "XTestFakeMotionEvent")) : nullptr;
     xfns.button = hXtst ? reinterpret_cast<FnBtn>(::dlsym(hXtst, "XTestFakeButtonEvent")) : nullptr;
@@ -3241,6 +3806,7 @@ finally:
 
     if (!xfns.open || !xfns.close || !xfns.screen || !xfns.root || !xfns.width || !xfns.height || !xfns.getImage) {
       sendStatus(sid, "unavailable", "Required X11 symbols unavailable in libX11.so.6");
+      if (hXfixes) ::dlclose(hXfixes);
       if (hXrandr) ::dlclose(hXrandr);
       if (hXtst) ::dlclose(hXtst);
       ::dlclose(hX11);
@@ -3257,6 +3823,7 @@ finally:
       if (fnSetIoErr) fnSetIoErr(prevIoHandler);
     };
     auto closeX11Libs = [&]() {
+      if (hXfixes) ::dlclose(hXfixes);
       if (hXrandr) ::dlclose(hXrandr);
       if (hXtst) ::dlclose(hXtst);
       ::dlclose(hX11);
@@ -3457,7 +4024,130 @@ finally:
     uint64_t lastX11Hash = 0;
     int64_t lastX11SentMs = 0;
     int lastSentMonIdx = activeMonIdx;
+    PosixFfmpegH264Pipe x11H264Pipe;
     unsigned int shiftKc = (xfns.strKeysym && xfns.keycode) ? xfns.keycode(disp, xfns.strKeysym("Shift_L")) : 0;
+
+    std::vector<std::string> disabledXinputIds;
+    std::vector<std::string> blankedOutputs;
+
+    auto execX11ToolCapture = [&](const std::string& binPath, const std::vector<std::string>& args, std::string& outStdout) -> int {
+      outStdout.clear();
+      if (binPath.empty() || targetDisp.empty()) return -1;
+      int pfd[2]{-1, -1};
+      if (::pipe(pfd) != 0) return -1;
+      setFdCloexec(pfd[0]);
+      setFdCloexec(pfd[1]);
+      std::map<std::string, std::string> envOverrides;
+      envOverrides["DISPLAY"] = targetDisp;
+      if (!activeXauthPath.empty()) envOverrides["XAUTHORITY"] = activeXauthPath;
+      std::vector<std::string> envStorage;
+      std::vector<char*> envPtrs;
+      std::vector<std::string> unsetKeys;
+      if (activeXauthPath.empty()) unsetKeys.push_back("XAUTHORITY");
+      buildMergedEnv(envOverrides, envStorage, envPtrs, unsetKeys);
+
+      std::vector<char*> argv;
+      argv.push_back(const_cast<char*>(binPath.c_str()));
+      for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+      argv.push_back(nullptr);
+
+      pid_t cpid = ::fork();
+      if (cpid == 0) {
+        ::dup2(pfd[1], STDOUT_FILENO);
+        int nullFd = ::open("/dev/null", O_RDWR);
+        if (nullFd >= 0) {
+          ::dup2(nullFd, STDIN_FILENO);
+          ::dup2(nullFd, STDERR_FILENO);
+        }
+        closeAllFdsFrom(STDERR_FILENO + 1);
+        ::execve(binPath.c_str(), argv.data(), envPtrs.data());
+        ::_exit(127);
+      }
+      ::close(pfd[1]);
+      if (cpid < 0) {
+        ::close(pfd[0]);
+        return -1;
+      }
+      char buf[4096];
+      while (outStdout.size() < 65536) {
+        ssize_t n = ::read(pfd[0], buf, sizeof(buf));
+        if (n > 0) {
+          outStdout.append(buf, static_cast<size_t>(n));
+        } else if (n == 0 || errno != EINTR) {
+          break;
+        }
+      }
+      ::close(pfd[0]);
+      int st = 0;
+      while (::waitpid(cpid, &st, 0) < 0 && errno == EINTR) {}
+      return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    };
+
+    auto applyX11InputBlock = [&](bool enableBlock) {
+      std::string xiBin = findBinaryInPath({"xinput"});
+      if (xiBin.empty()) return;
+      if (!enableBlock) {
+        std::string dummy;
+        for (const auto& id : disabledXinputIds) {
+          execX11ToolCapture(xiBin, {"enable", id}, dummy);
+        }
+        disabledXinputIds.clear();
+        return;
+      }
+      if (!disabledXinputIds.empty()) return;
+      std::string listOut;
+      if (execX11ToolCapture(xiBin, {"list", "--short"}, listOut) != 0) return;
+      std::istringstream iss(listOut);
+      std::string line;
+      while (std::getline(iss, line)) {
+        std::string low = toLowerAscii(line);
+        if (low.find("virtual core") != std::string::npos || low.find("xtest") != std::string::npos) continue;
+        if (low.find("slave  keyboard") == std::string::npos &&
+            low.find("slave  pointer") == std::string::npos &&
+            low.find("slave\tkeyboard") == std::string::npos &&
+            low.find("slave\tpointer") == std::string::npos) continue;
+        size_t pos = line.find("id=");
+        if (pos == std::string::npos) continue;
+        pos += 3;
+        std::string idStr;
+        while (pos < line.size() && line[pos] >= '0' && line[pos] <= '9') {
+          idStr.push_back(line[pos++]);
+        }
+        if (idStr.empty()) continue;
+        std::string dummy;
+        if (execX11ToolCapture(xiBin, {"disable", idStr}, dummy) == 0) {
+          disabledXinputIds.push_back(idStr);
+        }
+      }
+    };
+
+    auto applyX11ScreenBlank = [&](bool enableBlank) {
+      std::string xrBin = findBinaryInPath({"xrandr"});
+      if (xrBin.empty()) return;
+      if (!enableBlank) {
+        std::string dummy;
+        for (const auto& outName : blankedOutputs) {
+          execX11ToolCapture(xrBin, {"--output", outName, "--brightness", "1.0"}, dummy);
+        }
+        blankedOutputs.clear();
+        return;
+      }
+      if (!blankedOutputs.empty()) return;
+      std::string qOut;
+      if (execX11ToolCapture(xrBin, {"--query"}, qOut) != 0) return;
+      std::istringstream iss(qOut);
+      std::string line;
+      while (std::getline(iss, line)) {
+        size_t cPos = line.find(" connected");
+        if (cPos == std::string::npos || cPos == 0) continue;
+        std::string outName = trimStr(line.substr(0, cPos));
+        if (outName.empty() || outName.find(' ') != std::string::npos) continue;
+        std::string dummy;
+        if (execX11ToolCapture(xrBin, {"--output", outName, "--brightness", "0"}, dummy) == 0) {
+          blankedOutputs.push_back(outName);
+        }
+      }
+    };
 
     auto sendX11Keysym = [&](unsigned long ks, int action /* -1=tap, 0=up, 1=down */, bool forceShift) {
       if (ks == 0 || !xfns.keycode || !xfns.key || x11IoDisconnected) return;
@@ -3513,6 +4203,11 @@ finally:
 
     while (!stopReq && wsPtr && wsPtr->connected && !x11IoDisconnected) {
       auto t0 = std::chrono::steady_clock::now();
+
+      if (!isGhost && privacyUpdateRequested.exchange(false)) {
+        applyX11InputBlock(blockUserInput.load());
+        applyX11ScreenBlank(blankUserScreen.load());
+      }
 
       if (isGhost) {
         bool doDef = false;
@@ -3640,14 +4335,14 @@ finally:
           int bpp = img->bits_per_pixel / 8;
           if (img->bytes_per_line >= img->width * bpp) {
             int64_t nowMs = getMonotonicMs();
+            const uint8_t* frameBgra = nullptr;
+            int frameStride = 0;
+            uint64_t fHash = 0;
             if (outW == img->width && outH == img->height && bpp == 4) {
               size_t totalBytes = static_cast<size_t>(outH) * static_cast<size_t>(img->bytes_per_line);
-              uint64_t fHash = computeFrameFnv1aSample(reinterpret_cast<const uint8_t*>(img->data), totalBytes);
-              if (fHash != lastX11Hash || (nowMs - lastX11SentMs) >= 4000) {
-                sendEncodedFrame(sid, reinterpret_cast<const uint8_t*>(img->data), outW, outH, img->bytes_per_line);
-                lastX11Hash = fHash;
-                lastX11SentMs = nowMs;
-              }
+              fHash = computeFrameFnv1aSample(reinterpret_cast<const uint8_t*>(img->data), totalBytes);
+              frameBgra = reinterpret_cast<const uint8_t*>(img->data);
+              frameStride = img->bytes_per_line;
             } else {
               downscaleBuf.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u);
               const uint8_t* srcPtr = reinterpret_cast<const uint8_t*>(img->data);
@@ -3664,9 +4359,87 @@ finally:
                   dstRow[x * 4 + 3] = 255;
                 }
               }
-              uint64_t fHash = computeFrameFnv1aSample(downscaleBuf.data(), downscaleBuf.size());
-              if (fHash != lastX11Hash || (nowMs - lastX11SentMs) >= 4000) {
-                sendEncodedFrame(sid, downscaleBuf.data(), outW, outH, outW * 4);
+              fHash = computeFrameFnv1aSample(downscaleBuf.data(), downscaleBuf.size());
+              frameBgra = downscaleBuf.data();
+              frameStride = outW * 4;
+            }
+
+            if (frameBgra) {
+              if (!isGhost && showRemoteCursor.load() && xfns.xfixesGetCursorImage && xfns.xfree) {
+                VitrineXFixesCursorImage* cur = x11PodGetCursorImage(&xfns, disp, &x11IoDisconnected);
+                if (cur) {
+                  if (cur->width > 0 && cur->height > 0 && cur->pixels != nullptr) {
+                    int curScrX = static_cast<int>(cur->x) - static_cast<int>(cur->xhot);
+                    int curScrY = static_cast<int>(cur->y) - static_cast<int>(cur->yhot);
+                    if (cur->x >= srcX && cur->x < srcX + srcW && cur->y >= srcY && cur->y < srcY + srcH) {
+                      if (frameBgra != downscaleBuf.data()) {
+                        downscaleBuf.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u);
+                        for (int ry = 0; ry < outH; ++ry) {
+                          std::memcpy(
+                              downscaleBuf.data() + static_cast<size_t>(ry) * static_cast<size_t>(outW) * 4u,
+                              frameBgra + static_cast<size_t>(ry) * static_cast<size_t>(frameStride),
+                              static_cast<size_t>(outW) * 4u);
+                        }
+                        frameBgra = downscaleBuf.data();
+                        frameStride = outW * 4;
+                        fHash = computeFrameFnv1aSample(downscaleBuf.data(), downscaleBuf.size());
+                      }
+                      int dstLeft = static_cast<int>(std::llround(
+                          (static_cast<double>(curScrX - srcX) * static_cast<double>(outW)) / static_cast<double>(std::max(1, srcW))));
+                      int dstTop = static_cast<int>(std::llround(
+                          (static_cast<double>(curScrY - srcY) * static_cast<double>(outH)) / static_cast<double>(std::max(1, srcH))));
+                      int scaledCw = std::max(1, static_cast<int>(std::llround(
+                          (static_cast<double>(cur->width) * static_cast<double>(outW)) / static_cast<double>(std::max(1, srcW)))));
+                      int scaledCh = std::max(1, static_cast<int>(std::llround(
+                          (static_cast<double>(cur->height) * static_cast<double>(outH)) / static_cast<double>(std::max(1, srcH)))));
+                      for (int dy = 0; dy < scaledCh; ++dy) {
+                        int py = dstTop + dy;
+                        if (py < 0 || py >= outH) continue;
+                        int cy = (dy * cur->height) / scaledCh;
+                        uint8_t* rowPtr = downscaleBuf.data() + static_cast<size_t>(py) * static_cast<size_t>(outW) * 4u;
+                        for (int dx = 0; dx < scaledCw; ++dx) {
+                          int px = dstLeft + dx;
+                          if (px < 0 || px >= outW) continue;
+                          int cx = (dx * cur->width) / scaledCw;
+                          uint32_t cp = static_cast<uint32_t>(cur->pixels[static_cast<size_t>(cy) * cur->width + static_cast<size_t>(cx)]);
+                          uint32_t a = (cp >> 24) & 0xFFu;
+                          if (a == 0) continue;
+                          uint32_t r = (cp >> 16) & 0xFFu;
+                          uint32_t g = (cp >> 8) & 0xFFu;
+                          uint32_t b = cp & 0xFFu;
+                          uint32_t invA = 255u - a;
+                          uint8_t* dstPx = rowPtr + static_cast<size_t>(px) * 4u;
+                          dstPx[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, b + (dstPx[0] * invA + 127u) / 255u));
+                          dstPx[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, g + (dstPx[1] * invA + 127u) / 255u));
+                          dstPx[2] = static_cast<uint8_t>(std::min<uint32_t>(255u, r + (dstPx[2] * invA + 127u) / 255u));
+                        }
+                      }
+                      fHash = computeFrameFnv1aSample(downscaleBuf.data(), downscaleBuf.size());
+                    }
+                  }
+                  xfns.xfree(cur);
+                }
+              }
+
+              bool wantH264 = useH264.load();
+              bool forceKey = forceH264Keyframe.exchange(false);
+              bool sentH264 = false;
+              if (wantH264) {
+                if (x11H264Pipe.ensureStarted(outW, outH, targetFps.load(), forceKey,
+                        [this, sid](const uint8_t* au, size_t auLen, int w, int h, bool isKey, uint32_t tsMs) {
+                          sendH264Pkt(sid, au, auLen, w, h, isKey, tsMs);
+                        })) {
+                  if (x11H264Pipe.writeBgraFrame(frameBgra, outW, outH, frameStride)) {
+                    sentH264 = true;
+                  } else {
+                    x11H264Pipe.close();
+                  }
+                }
+              } else {
+                x11H264Pipe.close();
+              }
+              if (!sentH264 && (fHash != lastX11Hash || (nowMs - lastX11SentMs) >= 4000)) {
+                sendEncodedFrame(sid, frameBgra, outW, outH, frameStride);
                 lastX11Hash = fHash;
                 lastX11SentMs = nowMs;
               }
@@ -3686,6 +4459,11 @@ finally:
       std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
     }
 
+    if (!isGhost) {
+      applyX11InputBlock(false);
+      applyX11ScreenBlank(false);
+    }
+    x11H264Pipe.close();
     restoreX11Handlers();
     if (!x11IoDisconnected && disp) xfns.close(disp);
     closeX11Libs();

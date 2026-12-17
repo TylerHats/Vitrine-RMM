@@ -96,7 +96,7 @@ class SeenTasksCache {
 bool isLifecycleTask(const vitrine_posix::JsonVal& taskVal) {
   std::string ttype = taskVal.getStr("type");
   if (ttype.empty()) ttype = taskVal.getStr("task_type");
-  if (ttype == "self_update" || ttype == "self_uninstall") return true;
+  if (ttype == "self_update" || ttype == "self_uninstall" || ttype == "jit_elevate" || ttype == "jit_revoke") return true;
   if (ttype == "elevate_session") {
     vitrine_posix::JsonVal payload;
     if (const vitrine_posix::JsonVal* pv = taskVal.get("payload"); pv && pv->type == vitrine_posix::JsonVal::J_OBJ) {
@@ -264,7 +264,7 @@ int main(int argc, char* argv[]) {
 #endif
 
   if (printVersion) {
-    std::printf("vitrine-posix-agent 3.4.2 (%s)\n", headlessFlag ? "headless" : "desktop");
+    std::printf("vitrine-posix-agent 3.5.0 (%s)\n", headlessFlag ? "headless" : "desktop");
     return 0;
   }
 
@@ -387,7 +387,11 @@ int main(int argc, char* argv[]) {
     "posix-desktop";
 #endif
 
+  vitrine_posix::sweepExpiredJitGrantsPosix(baseDir);
+  int64_t lastJitSweepMonoMs = vitrine_posix::getMonotonicMs();
+
   while (!g_stopRequested) {
+    vitrine_posix::sweepExpiredJitGrantsPosix(baseDir);
     if (otaWatchActive && otaWatchAutoRollback && (vitrine_posix::getMonotonicMs() - otaWatchStartMonoMs >= 90000LL)) {
       if (vitrine_posix::performPosixOtaRollback(baseDir, "Timed out after 90s waiting for control-plane check-in after OTA update", headlessFlag)) {
         performCleanExecRestart(origArgs);
@@ -420,6 +424,7 @@ int main(int argc, char* argv[]) {
         vitrine_posix::WsClient ws;
         vitrine_posix::PosixPtyManager ptyMgr;
         vitrine_posix::PosixMediaManager mediaMgr;
+        mediaMgr.setServerAuth(srv, tok, insecure);
         vitrine_posix::PosixAsyncDispatcher asyncMgr(&ws);
         std::string wsUrl = buildWsUrl(srv, devId, variantStr);
         if (ws.connect(wsUrl, {{"x-vitrine-agent-token", tok}}, insecure, 8000)) {
@@ -434,8 +439,19 @@ int main(int argc, char* argv[]) {
 #else
             "linux";
 #endif
+          bool hasH264Cap =
+#ifdef __APPLE__
+            true;
+#else
+            (::access("/usr/bin/ffmpeg", X_OK) == 0 ||
+             ::access("/usr/local/bin/ffmpeg", X_OK) == 0 ||
+             ::access("/bin/ffmpeg", X_OK) == 0);
+#endif
+          std::string capsJson = "[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\"";
+          if (hasH264Cap) capsJson += ",\"h264\"";
+          capsJson += "]";
           ws.sendText("{\"type\":\"hello\",\"variant\":\"" + vitrine_posix::jsonEscape(variantStr) +
-                      "\",\"osType\":\"" + osTag + "\",\"version\":\"3.4.2-posix\",\"trayVersion\":\"3.4.2\",\"protocolVersion\":2,\"capabilities\":[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\"]}");
+                      "\",\"osType\":\"" + osTag + "\",\"version\":\"3.5.0-posix\",\"trayVersion\":\"3.5.0\",\"protocolVersion\":2,\"capabilities\":" + capsJson + "}");
 
           bool fullInv = (checkinCount % 24 == 0);
           checkinCount++;
@@ -457,6 +473,10 @@ int main(int argc, char* argv[]) {
                 return 0;
               }
               otaWatchActive = false;
+            }
+            if (loopMonoMs - lastJitSweepMonoMs >= 10000) {
+              vitrine_posix::sweepExpiredJitGrantsPosix(baseDir);
+              lastJitSweepMonoMs = loopMonoMs;
             }
             if (loopMonoMs - lastFlushMonoMs >= 1500) {
               vitrine_posix::flushTrayOutbox(trayDir, srv, tok, devId, insecure, &ws, headlessFlag);
@@ -530,6 +550,8 @@ int main(int argc, char* argv[]) {
                   mediaMgr.start(&ws, msg);
                 } else if (mtype == "media_stop" || mtype == "media_input" || mtype == "media_clipboard" ||
                            mtype == "ghost_launch" || mtype == "set_quality" || mtype == "select_monitor" ||
+                           mtype == "set_codec" || mtype == "request_keyframe" ||
+                           mtype == "set_cursor_options" || mtype == "set_privacy_mode" ||
                            mtype == "send_combo" || mtype == "send_sas") {
                   mediaMgr.handleControl(msg, mtype);
                 } else if (mtype == "remote_consent_prompt") {
@@ -650,15 +672,22 @@ int main(int argc, char* argv[]) {
       loopSleepMs = jitterReconnectDelayMs(loopSleepMs, 15000);
     }
     int64_t sleepEndMonoMs = vitrine_posix::getMonotonicMs() + loopSleepMs;
+    vitrine_posix::sweepExpiredJitGrantsPosix(baseDir);
+    int64_t lastJitSweepMonoMs = vitrine_posix::getMonotonicMs();
+
     while (!g_stopRequested) {
-    if (otaWatchActive && otaWatchAutoRollback && (vitrine_posix::getMonotonicMs() - otaWatchStartMonoMs >= 90000LL)) {
-      if (vitrine_posix::performPosixOtaRollback(baseDir, "Timed out after 90s waiting for control-plane check-in after OTA update", headlessFlag)) {
-        performCleanExecRestart(origArgs);
-        return 0;
-      }
-      otaWatchActive = false;
-    }
       int64_t curM = vitrine_posix::getMonotonicMs();
+      if (curM - lastJitSweepMonoMs >= 10000) {
+        vitrine_posix::sweepExpiredJitGrantsPosix(baseDir);
+        lastJitSweepMonoMs = curM;
+      }
+      if (otaWatchActive && otaWatchAutoRollback && (curM - otaWatchStartMonoMs >= 90000LL)) {
+        if (vitrine_posix::performPosixOtaRollback(baseDir, "Timed out after 90s waiting for control-plane check-in after OTA update", headlessFlag)) {
+          performCleanExecRestart(origArgs);
+          return 0;
+        }
+        otaWatchActive = false;
+      }
       if (curM >= sleepEndMonoMs) break;
       if (hasIdent && !srv.empty() && !tok.empty() && !devId.empty() && curM - lastFlushMonoMs >= 1500) {
         vitrine_posix::flushTrayOutbox(trayDir, srv, tok, devId, insecure, nullptr, headlessFlag);

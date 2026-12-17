@@ -12,7 +12,8 @@ export type ApprovalActionKey =
   | 'backup_restore'
   | 'dual_control_config'
   | 'updater_apply'
-  | 'user_role_elevation';
+  | 'user_role_elevation'
+  | 'jit_admin_elevation';
 
 export interface EvaluateApprovalResult {
   approved: boolean;
@@ -80,14 +81,16 @@ export const APPROVAL_ACTION_KEYS = new Set<ApprovalActionKey>([
   'backup_restore',
   'dual_control_config',
   'updater_apply',
-  'user_role_elevation'
+  'user_role_elevation',
+  'jit_admin_elevation'
 ]);
 
 export const SUPER_ADMIN_ONLY_ACTIONS = new Set<string>([
   'backup_restore',
   'dual_control_config',
   'updater_apply',
-  'user_role_elevation'
+  'user_role_elevation',
+  'jit_admin_elevation'
 ]);
 
 const SUPER_ADMIN_PEER_ROLES = new Set(['super_admin', 'msp_super_admin']);

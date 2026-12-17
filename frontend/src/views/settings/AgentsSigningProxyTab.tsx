@@ -745,9 +745,33 @@ export const AgentsSigningProxyTab: React.FC<AgentsSigningProxyTabProps> = ({
           <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
             Even when Automatic Session Recording is off (Manual trigger only), technicians can start, pause, or stop ad-hoc session recordings in the remote view unless Stealth Mode hides technician controls.
           </span>
+          <div
+            style={{
+              fontSize: '0.74rem',
+              color: 'var(--text-muted)',
+              padding: '0.5rem 0.7rem',
+              borderRadius: '6px',
+              background: 'rgba(245, 158, 11, 0.08)',
+              border: '1px solid rgba(245, 158, 11, 0.25)'
+            }}
+          >
+            <strong>Relay &amp; Bandwidth Note:</strong> Server-side session recording processes relayed remote screen media through the Vitrine server. In any future direct P2P WebRTC mode, enabling server-side recording would force sessions through the server relay — increasing server bandwidth usage and adding a relay hop.
+          </div>
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem' }}>
+          <div className="form-group">
+            <label className="form-label">H.264 Low-Latency Streaming (WSS + WebCodecs)</label>
+            <select
+              className="glass-select"
+              value={(formData.h264_streaming_enabled ?? 1) ? 'enabled' : 'disabled'}
+              onChange={(e) => updateFormField('h264_streaming_enabled', e.target.value === 'enabled' ? 1 : 0)}
+              id="h264-streaming-select"
+            >
+              <option value="enabled">Enabled (Auto-negotiate H.264, fallback to JPEG)</option>
+              <option value="disabled">Disabled (Force JPEG frames for all viewers)</option>
+            </select>
+          </div>
           <div className="form-group">
             <label className="form-label">Minimum Role to Download Installers</label>
             <select

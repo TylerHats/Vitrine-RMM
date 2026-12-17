@@ -875,6 +875,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             formData={formData}
             dirtyFields={dirtyFields}
             updateFormField={updateFormField}
+            tenants={tenants}
+            requestMfaRetry={setPendingMfaAction}
             onItflowSetupCompleted={handleItflowSetupCompleted}
           />
         </ErrorBoundary>

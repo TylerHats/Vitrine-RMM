@@ -92,7 +92,7 @@ elif [ "$HOST_OS" = "Darwin" ]; then
   HELPER_SRC="$BACKEND_DIR/macos-helper/VitrineHelper.swift"
   if [ -f "$HELPER_SRC" ] && command -v swiftc >/dev/null 2>&1; then
     echo "[*] Building macOS Swift Menu Bar & Capture Helper -> VitrineHelper"
-    SWIFT_FRAMEWORKS=(-framework Cocoa -framework CoreGraphics -framework CoreMedia -framework CoreImage -framework ApplicationServices -framework ImageIO -Xlinker -weak_framework -Xlinker ScreenCaptureKit)
+    SWIFT_FRAMEWORKS=(-framework Cocoa -framework AVFoundation -framework CoreGraphics -framework CoreMedia -framework CoreVideo -framework CoreImage -framework VideoToolbox -framework ApplicationServices -framework ImageIO -Xlinker -weak_framework -Xlinker ScreenCaptureKit)
     if swiftc -O -parse-as-library -target arm64-apple-macosx12.0 "${SWIFT_FRAMEWORKS[@]}" "$HELPER_SRC" -o "$OUT_DIR/.helper-arm64.tmp" 2>/dev/null &&
        swiftc -O -parse-as-library -target x86_64-apple-macosx12.0 "${SWIFT_FRAMEWORKS[@]}" "$HELPER_SRC" -o "$OUT_DIR/.helper-x86_64.tmp" 2>/dev/null &&
        command -v lipo >/dev/null 2>&1; then

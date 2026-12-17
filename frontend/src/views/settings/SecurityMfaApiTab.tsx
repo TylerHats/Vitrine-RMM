@@ -15,6 +15,7 @@ import {
 import { copyToClipboard } from '../../utils/clipboard.js';
 import { ALL_GRANULAR_PERMISSIONS } from '../../utils/permissions.js';
 import { DualControlSection } from './DualControlSection.js';
+import { PasskeysSection } from './PasskeysSection.js';
 import { VulnerabilityChecksSection } from './VulnerabilityChecksSection.js';
 import { extractApiError, formatSafeLocaleDate, getErrorMessage, isErrorMessage } from './helpers.js';
 import { SectionHeader } from './SectionHeader.js';
@@ -640,6 +641,11 @@ export const SecurityMfaApiTab: React.FC<SecurityMfaApiTabProps> = ({
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem', marginTop: '1.5rem' }}>
+        <PasskeysSection
+          requestConfirm={requestConfirm}
+          requestMfaRetry={requestMfaRetry}
+          onSettingsUpdated={onSettingsUpdated}
+        />
         <DualControlSection requestMfaRetry={requestMfaRetry} requestConfirm={requestConfirm} />
         <VulnerabilityChecksSection />
 

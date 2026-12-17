@@ -232,3 +232,124 @@ export async function fetchSystemHealth(): Promise<{
 }> {
   return requestJson('/health', { suppressAuthEvent: true });
 }
+
+export async function getPasskeyLoginOptions(identifier?: string): Promise<{
+  success: boolean;
+  challengeId?: string;
+  options?: import('../../utils/webauthn.js').PasskeyAuthenticationOptionsJson;
+  error?: string;
+}> {
+  return requestJson('/auth/passkey/login/options', {
+    method: 'POST',
+    body: JSON.stringify(identifier ? { identifier } : {}),
+    returnErrorPayload: true,
+    suppressAuthEvent: true
+  });
+}
+
+export async function verifyPasskeyLogin(
+  challengeId: string,
+  response: Record<string, unknown>
+): Promise<{
+  success: boolean;
+  user?: AuthUser;
+  mfaVerified?: boolean;
+  authMethod?: 'passkey';
+  error?: string;
+}> {
+  const res = await requestJson<{
+    success: boolean;
+    user?: AuthUser;
+    mfaVerified?: boolean;
+    authMethod?: 'passkey';
+    error?: string;
+  }>('/auth/passkey/login/verify', {
+    method: 'POST',
+    body: JSON.stringify({ challengeId, response }),
+    returnErrorPayload: true,
+    suppressAuthEvent: true
+  });
+  setStoredSessionToken(null);
+  return res;
+}
+
+export async function listPasskeys(): Promise<{
+  success: boolean;
+  enabled: boolean;
+  credentials: import('../../types/index.js').UserPasskey[];
+}> {
+  return requestJson('/auth/passkey/credentials');
+}
+
+export async function getPasskeyRegisterOptions(): Promise<{
+  success: boolean;
+  challengeId?: string;
+  options?: import('../../utils/webauthn.js').PasskeyRegistrationOptionsJson;
+  error?: string;
+}> {
+  return requestJson('/auth/passkey/register/options', {
+    method: 'POST',
+    body: '{}',
+    returnErrorPayload: true
+  });
+}
+
+export async function verifyPasskeyRegister(
+  challengeId: string,
+  response: Record<string, unknown>,
+  name?: string
+): Promise<{
+  success: boolean;
+  credential?: import('../../types/index.js').UserPasskey;
+  error?: string;
+}> {
+  return requestJson('/auth/passkey/register/verify', {
+    method: 'POST',
+    body: JSON.stringify({ challengeId, response, name }),
+    returnErrorPayload: true
+  });
+}
+
+export async function renamePasskey(id: string, name: string): Promise<{ success: boolean; error?: string }> {
+  return requestJson(`/auth/passkey/credentials/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ name }),
+    returnErrorPayload: true
+  });
+}
+
+export async function deletePasskey(id: string): Promise<{ success: boolean; error?: string }> {
+  return requestJson(`/auth/passkey/credentials/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    returnErrorPayload: true
+  });
+}
+
+export async function getPasskeyStepUpOptions(): Promise<{
+  success: boolean;
+  challengeId?: string;
+  options?: import('../../utils/webauthn.js').PasskeyAuthenticationOptionsJson;
+  error?: string;
+}> {
+  return requestJson('/auth/passkey/step-up/options', {
+    method: 'POST',
+    body: '{}',
+    returnErrorPayload: true
+  });
+}
+
+export async function verifyPasskeyStepUp(
+  challengeId: string,
+  response: Record<string, unknown>
+): Promise<{
+  success: boolean;
+  mfaVerified?: boolean;
+  mfaVerifiedUntil?: string;
+  error?: string;
+}> {
+  return requestJson('/auth/passkey/step-up/verify', {
+    method: 'POST',
+    body: JSON.stringify({ challengeId, response }),
+    returnErrorPayload: true
+  });
+}

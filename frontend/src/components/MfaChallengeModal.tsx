@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldCheck, Lock, AlertCircle, X, Check } from 'lucide-react';
-import { verifyMfa } from '../services/api.js';
+import { ShieldCheck, Lock, AlertCircle, X, Check, KeyRound } from 'lucide-react';
+import { verifyMfa, getPasskeyStepUpOptions, verifyPasskeyStepUp } from '../services/api.js';
 import { requestJson } from '../services/api/client.js';
+import { authenticatePasskeyInBrowser, isWebAuthnSupported } from '../utils/webauthn.js';
 
 interface MfaChallengeModalProps {
   isOpen: boolean;
@@ -25,15 +26,26 @@ const MfaChallengeModalDialog: React.FC<Omit<MfaChallengeModalProps, 'isOpen'>> 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // SSO sessions confirm with the identity provider (live sign-in) instead of a Vitrine code.
-  const [authMethod, setAuthMethod] = useState<'password' | 'oidc' | null>(null);
+  const [authMethod, setAuthMethod] = useState<'password' | 'oidc' | 'passkey' | null>(null);
+  const [passkeyCount, setPasskeyCount] = useState(0);
+  const [passkeysEnabled, setPasskeysEnabled] = useState(true);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [waitingForSso, setWaitingForSso] = useState(false);
   const popupRef = React.useRef<Window | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    requestJson<{ authMethod?: 'password' | 'oidc' | null }>('/auth/status', { suppressAuthEvent: true })
+    requestJson<{
+      authMethod?: 'password' | 'oidc' | 'passkey' | null;
+      userPasskeyCount?: number;
+      passkeysEnabled?: boolean;
+    }>('/auth/status', { suppressAuthEvent: true })
       .then((st) => {
-        if (!cancelled) setAuthMethod(st.authMethod === 'oidc' ? 'oidc' : 'password');
+        if (!cancelled) {
+          setAuthMethod(st.authMethod === 'oidc' ? 'oidc' : st.authMethod === 'passkey' ? 'passkey' : 'password');
+          setPasskeyCount(Number(st.userPasskeyCount || 0));
+          setPasskeysEnabled(st.passkeysEnabled !== false);
+        }
       })
       .catch(() => {
         if (!cancelled) setAuthMethod('password');
@@ -42,6 +54,32 @@ const MfaChallengeModalDialog: React.FC<Omit<MfaChallengeModalProps, 'isOpen'>> 
       cancelled = true;
     };
   }, []);
+
+  const canVerifyWithPasskey = passkeyCount > 0 && passkeysEnabled && isWebAuthnSupported();
+
+  const handlePasskeyStepUp = async () => {
+    setError(null);
+    setPasskeyBusy(true);
+    try {
+      const opts = await getPasskeyStepUpOptions();
+      if (!opts.success || !opts.challengeId || !opts.options) {
+        setError(opts.error || 'Unable to start passkey verification.');
+        return;
+      }
+      const assertion = await authenticatePasskeyInBrowser(opts.options);
+      const res = await verifyPasskeyStepUp(opts.challengeId, assertion);
+      if (res.success) {
+        onSuccess();
+        onClose();
+      } else {
+        setError(res.error || 'Passkey verification failed.');
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Passkey verification was cancelled or failed.');
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!waitingForSso) return;
@@ -145,11 +183,22 @@ const MfaChallengeModalDialog: React.FC<Omit<MfaChallengeModalProps, 'isOpen'>> 
             )}
             {waitingForSso && <span style={{ color: 'var(--text-muted)' }}>Waiting for you to finish signing in...</span>}
           </div>
-          <div className="modal-footer">
+          <div className="modal-footer" style={{ flexWrap: 'wrap', gap: '0.5rem' }}>
             <button type="button" className="btn-glass" onClick={onClose}>
               Cancel
             </button>
-            <button type="button" className="btn-glass btn-primary" id="sso-stepup-btn" onClick={startSsoStepUp} disabled={waitingForSso}>
+            {canVerifyWithPasskey && (
+              <button
+                type="button"
+                className="btn-glass"
+                id="mfa-passkey-stepup-btn"
+                onClick={() => void handlePasskeyStepUp()}
+                disabled={passkeyBusy || waitingForSso}
+              >
+                <KeyRound size={15} /> {passkeyBusy ? 'Verifying...' : 'Verify with Passkey'}
+              </button>
+            )}
+            <button type="button" className="btn-glass btn-primary" id="sso-stepup-btn" onClick={startSsoStepUp} disabled={waitingForSso || passkeyBusy}>
               <ShieldCheck size={16} /> Confirm with SSO
             </button>
           </div>
@@ -253,14 +302,25 @@ const MfaChallengeModalDialog: React.FC<Omit<MfaChallengeModalProps, 'isOpen'>> 
             </div>
           </div>
 
-          <div className="modal-footer" style={{ marginTop: '0.5rem' }}>
-            <button type="button" className="btn-glass" onClick={onClose} disabled={loading}>
+          <div className="modal-footer" style={{ marginTop: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <button type="button" className="btn-glass" onClick={onClose} disabled={loading || passkeyBusy}>
               Cancel
             </button>
+            {canVerifyWithPasskey && (
+              <button
+                type="button"
+                className="btn-glass"
+                id="mfa-passkey-stepup-btn"
+                disabled={loading || passkeyBusy}
+                onClick={() => void handlePasskeyStepUp()}
+              >
+                <KeyRound size={15} /> {passkeyBusy ? 'Waiting...' : 'Verify with Passkey'}
+              </button>
+            )}
             <button
               type="submit"
               className="btn-glass btn-primary"
-              disabled={loading || code.trim().length < 6}
+              disabled={loading || passkeyBusy || code.trim().length < 6}
               id="confirm-mfa-btn"
             >
               {loading ? (

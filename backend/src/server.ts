@@ -474,6 +474,16 @@ async function startServer() {
     done(null, payload);
   });
 
+  // RFC 7644 SCIM 2.0 JSON media type support
+  server.addContentTypeParser('application/scim+json', { parseAs: 'string' }, (_req, payload, done) => {
+    try {
+      const body = typeof payload === 'string' && payload.trim() ? JSON.parse(payload) : {};
+      done(null, body);
+    } catch (err: any) {
+      done(err, undefined);
+    }
+  });
+
   // ============================================================================
   // Branding Assets Static Endpoint (/branding/*) — Raster Images Only
   // ============================================================================
@@ -1627,7 +1637,8 @@ async function startServer() {
           isGuest: Boolean(authorizedGuest),
           viewOnly: viewOnlyEffective,
           isGhostPermitted: Boolean(isGhostPermitted),
-          actor: authedUser?.username
+          actor: authedUser?.username,
+          viewerSocket: socket
         });
       } catch {}
     });
@@ -1778,10 +1789,12 @@ async function startServer() {
   server.setNotFoundHandler((req, reply) => {
     const pathname = (req.raw.url || '/').split('?')[0];
 
-    // Never serve HTML for unknown /api, /ws, or /branding paths
+    // Never serve HTML for unknown /api, /scim, /ws, or /branding paths
     if (
       pathname === '/api' ||
       pathname.startsWith('/api/') ||
+      pathname === '/scim' ||
+      pathname.startsWith('/scim/') ||
       pathname === '/ws' ||
       pathname.startsWith('/ws/') ||
       pathname.startsWith('/branding/')

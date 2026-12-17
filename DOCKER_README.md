@@ -1,4 +1,4 @@
-# Vitrine RMM — Official Multi-Arch Docker Image (`v3.4.2`)
+# Vitrine RMM — Official Multi-Arch Docker Image (`v3.5.0`)
 
 Vitrine RMM is a modern, glassmorphic, self-hosted Remote Monitoring and Management (RMM) platform built for zero-trust MSP governance, **Super-Admin-Configurable Dual-Control Approval Workflows**, **WORM SIEM Streaming & External Audit Chain Anchoring**, **Streaming V3 Backups (`VRMMENC2`)**, native **WSS (`/ws/agent` & `/ws/media`) Remote Control & Interactive Ghost Hidden GUI Sessions** with server-side `ffmpeg` WebM recording, Fast Reliable **`VFT1` Binary File Transfers (up to `2 GiB`)**, GNOME & KDE Plasma Wayland ScreenCast + X11/`Xrandr` + `Xvfb`/`dbus-daemon` support, Cross-OS Light/Dark **Theme Parity**, OpenID Connect (`OIDC` + `S256 PKCE`) SSO, native 6-section UCRT Windows PE, C++17 POSIX Linux (`.deb`/`.rpm`/`.sh`), and macOS Universal (`.pkg` + `VitrineHelper` LaunchAgent) agents — with **zero MeshCentral dependency**.
 
@@ -6,7 +6,7 @@ Vitrine RMM is a modern, glassmorphic, self-hosted Remote Monitoring and Managem
 
 ## 🏗️ Supported Architectures & Image Hardening (`linux/amd64` & `linux/arm64`)
 
-Both `tylerhats/vitrine-rmm:3.4.2` (`:3.4`) and `tylerhats/vitrine-rmm:latest` are published as **multi-architecture OCI manifests** supporting:
+Both `tylerhats/vitrine-rmm:3.5.0` (`:3.5`) and `tylerhats/vitrine-rmm:latest` are published as **multi-architecture OCI manifests** supporting:
 *   **`linux/amd64`** — Intel / AMD `x86_64` bare-metal servers, Proxmox VMs, and cloud instances.
 *   **`linux/arm64`** — ARM64 servers, AWS Graviton, Oracle Ampere, Apple Silicon Docker hosts, and Raspberry Pi 5 appliances.
 
@@ -18,13 +18,13 @@ Docker automatically pulls the native image matching your host CPU architecture.
 
 ## ⚡ Quickstart (`docker-compose.yml`)
 
-Use Docker named volumes (`vitrine_data` and `vitrine_branding`) so Docker initializes `/app/data` and `/app/branding` with `node:node` (`1000:1000`) ownership automatically. The default `docker-compose.yml` pins **`tylerhats/vitrine-rmm:3.4.2`**, binds **`127.0.0.1:8080:8080`** for reverse-proxy termination, runs `/usr/bin/tini --` as PID 1 from the image entrypoint, and applies strict runtime hardening (`cap_drop: [ALL]`, `no-new-privileges:true`, `read_only: true`, `tmpfs: [/tmp]`, `pids_limit: 256`, `mem_limit: 2g`):
+Use Docker named volumes (`vitrine_data` and `vitrine_branding`) so Docker initializes `/app/data` and `/app/branding` with `node:node` (`1000:1000`) ownership automatically. The default `docker-compose.yml` pins **`tylerhats/vitrine-rmm:3.5.0`**, binds **`127.0.0.1:8080:8080`** for reverse-proxy termination, runs `/usr/bin/tini --` as PID 1 from the image entrypoint, and applies strict runtime hardening (`cap_drop: [ALL]`, `no-new-privileges:true`, `read_only: true`, `tmpfs: [/tmp]`, `pids_limit: 256`, `mem_limit: 2g`):
 
 ```yaml
 services:
   vitrine-rmm:
-    # Pinned to v3.4.2 for reproducible deployments; switch to :latest if tracking rolling stable releases.
-    image: tylerhats/vitrine-rmm:3.4.2
+    # Pinned to v3.5.0 for reproducible deployments; switch to :latest if tracking rolling stable releases.
+    image: tylerhats/vitrine-rmm:3.5.0
     container_name: vitrine-rmm
     ports:
       # Bound to localhost by default for reverse-proxy deployments (Nginx, Caddy, Traefik, Cloudflare Tunnel).
@@ -95,7 +95,7 @@ docker compose up -d
 ```
 
 ### Optional Legacy MeshCentral 2 Migration Profile (`--profile full-stack`)
-Vitrine RMM `v3.4.2` runs **100% natively without MeshCentral 2**. If you are migrating an existing fleet via the built-in **Agent Migration Hub** or want an isolated co-located MeshCentral container, launch the optional `full-stack` profile:
+Vitrine RMM `v3.5.0` runs **100% natively without MeshCentral 2**. If you are migrating an existing fleet via the built-in **Agent Migration Hub** or want an isolated co-located MeshCentral container, launch the optional `full-stack` profile:
 ```bash
 # Public registration is disabled by default (MESHCENTRAL_ALLOW_NEW_ACCOUNTS=false).
 # Pass MESHCENTRAL_ALLOW_NEW_ACCOUNTS=true ONLY for first-time MeshCentral admin creation:
@@ -117,7 +117,7 @@ Open `http://localhost:8080` (or your HTTPS reverse proxy URL) in your browser:
 
 ## 🏷️ Image Tags, Channels & Independent Agent Binary Slots
 
-*   `tylerhats/vitrine-rmm:3.4.2` (`:3.4`, `:3`; also mirrored to `ghcr.io/tylerhats/vitrine-rmm`) — Pinned multi-arch production release (`v3.4.2`, `linux/amd64` + `linux/arm64`, Schema `v23`) used by default in `docker-compose.yml`.
+*   `tylerhats/vitrine-rmm:3.5.0` (`:3.5`, `:3`; also mirrored to `ghcr.io/tylerhats/vitrine-rmm`) — Pinned multi-arch production release (`v3.5.0`, `linux/amd64` + `linux/arm64`, Schema `v24`) used by default in `docker-compose.yml`.
 *   `tylerhats/vitrine-rmm:latest` — Rolling latest stable multi-arch production release (`linux/amd64` + `linux/arm64`).
 *   *Note on the Alpha Channel*: CI publishes server container images only on GitHub Releases (never an `:alpha` rolling Docker tag). Keep the **Control Plane** on Stable to pull release images (`docker compose pull && docker compose up -d`), or build the server container locally from source on `main`.
 *   **In-UI Per-OS Agent Updates (Works Directly Inside Docker!)**: Unlike the read-only control-plane container image, **Windows, Linux, and macOS agent binary slots** live in persistent volume storage (`/app/data/agent-slots/`). Inside **Settings -> Updates & System Backups**, Docker administrators can update individual OS agent slots from GitHub (`v*`, targeted `agent-<os>-v*` releases, or rolling `alpha-agents`), upload verified manual `.tar.gz` bundles, roll back a slot cleanly via `.prev`, inspect `pendingCiBuild` status if GitHub `macos-15` runners are queued (keeping working cached macOS binaries active with zero OTA loop), and review the pre-update **Compatibility Warning Modal** listing any active endpoints below `v2.4.0`, unknown versions, or legacy protocol before applying updates.
@@ -137,11 +137,11 @@ docker compose up -d
 | :--- | :--- | :--- |
 | `PORT` | `8080` | HTTP/WebSocket listen port for Fastify control plane (`/api/*`, `/ws/agent`, `/ws/media/:sessionId`, `/ws/terminal`, `/ws/telemetry`, `/ws/proxy-selftest`, `/ws/amt-kvm/:deviceId`, `/ws/amt-sol/:deviceId`). |
 | `HOST` | `0.0.0.0` | Network bind address inside the container. |
-| `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (Schema `v23` + FTS5), vault key, streaming V3/V1 backups, WebM recordings, packages, persistent per-OS `agent-slots/` (Windows/Linux/macOS + `.prev` rollback), signed agents, macOS cache, and `tmp/`. |
+| `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (Schema `v24` + FTS5), vault key, streaming V3/V1 backups, WebM recordings, packages, persistent per-OS `agent-slots/` (Windows/Linux/macOS + `.prev` rollback), hold-theme uploaded clips, signed agents, macOS cache, and `tmp/`. |
 | `BRANDING_DIR` | `/app/branding` | Persistent storage for custom white-label logos (`logo.png` seeded on first boot from `/app/branding-defaults/logo.png` if empty). |
 | `NODE_ENV` | `production` | Runtime mode (`production` disables cross-port dev CORS and enforces production OIDC HTTPS checks). |
 | `VITRINE_DOCKER` | `true` | Enables container-mode detection in System Updates (prevents in-place git self-pull inside immutable images). |
-| `VITRINE_GIT_COMMIT` | `v3.4.2` | Build-time commit/tag identifier displayed in Settings -> Updates & System Backups. |
+| `VITRINE_GIT_COMMIT` | `v3.5.0` | Build-time commit/tag identifier displayed in Settings -> Updates & System Backups. |
 | `VITRINE_TRUST_PROXY` | `false` | Set `true` **only** behind a trusted reverse proxy (`Nginx`, `Caddy`, `Traefik`, `Cloudflare Tunnel`) to honor `X-Forwarded-*` headers (client IP and protocol for rate limiting, secure session cookies, OIDC redirects and WebSocket origin checks). Leave `false` when port 8080 is reachable directly, otherwise clients can spoof their IP. |
 | `VITRINE_PUBLIC_URL` *(alias `PUBLIC_URL`)* | *(unset)* | Explicit external base URL (e.g., `https://rmm.example.com`) used when generating agent enrollment & callback links. |
 | `VITRINE_ALLOWED_ORIGINS` | *(unset)* | Comma-separated extra CORS/WebSocket `Origin` allowlist entries beyond same-host and configured `custom_domain`. |

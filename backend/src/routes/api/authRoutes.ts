@@ -122,12 +122,15 @@ export function registerAuthRoutes(server: FastifyInstance): void {
   server.get('/api/auth/status', async (request) => {
     const settings = (db
       .prepare(
-        'SELECT is_onboarded, oobe_completed, oidc_enabled, oidc_issuer_url, oidc_client_id, brand_name, brand_logo_url, primary_color, theme_mode, enabled_modules_json FROM settings WHERE id = 1'
+        'SELECT is_onboarded, oobe_completed, oidc_enabled, oidc_issuer_url, oidc_client_id, passkeys_enabled, h264_streaming_enabled, brand_name, brand_logo_url, primary_color, theme_mode, enabled_modules_json FROM settings WHERE id = 1'
       )
       .get() || {}) as any;
     const hasOidcConfig = Boolean(
       String(settings.oidc_issuer_url || '').trim() && String(settings.oidc_client_id || '').trim()
     );
+    const userPasskeyCount = request.auth?.user?.id
+      ? ((db.prepare('SELECT COUNT(*) as c FROM user_passkeys WHERE user_id = ?').get(request.auth.user.id) as any)?.c || 0)
+      : 0;
     return {
       initialized: hasConfiguredAdminUser(),
       authenticated: Boolean(request.auth),
@@ -137,6 +140,9 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       authMethod: request.auth ? request.auth.authMethod || 'password' : null,
       isOnboarded: Boolean(settings.is_onboarded || settings.oobe_completed),
       oidcEnabled: Boolean(hasOidcConfig && (settings.oidc_enabled ?? 1)),
+      passkeysEnabled: settings.passkeys_enabled === undefined || settings.passkeys_enabled === null ? true : Boolean(settings.passkeys_enabled),
+      userPasskeyCount: Number(userPasskeyCount),
+      h264StreamingEnabled: settings.h264_streaming_enabled === undefined || settings.h264_streaming_enabled === null ? true : Boolean(settings.h264_streaming_enabled),
       enabled_modules: parseEnabledModules(settings.enabled_modules_json),
       branding: {
         brand_name: settings.brand_name || 'Vitrine RMM',

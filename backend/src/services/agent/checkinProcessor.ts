@@ -11,6 +11,8 @@ import { buildEffectiveTrayConfigForDevice, type EffectiveTrayConfigPayload } fr
 import { recordDeviceTelemetrySample } from '../telemetry/index.js';
 import { enqueueDeviceVulnerabilityCheck } from '../vulnerability/osv.js';
 import { ingestScriptCustomFieldsFromOutput } from '../automation/customFields.js';
+import { ingestCisAuditTaskResult } from '../compliance/cisBenchmarks.js';
+import { handleJitTaskCompletion } from '../compliance/jitElevation.js';
 import {
   clearOtaPlatformCache,
   compareSemver,
@@ -981,6 +983,18 @@ export function processAgentTaskResult(task: any, body: AgentTaskResultPayload) 
         WHERE id = ?
       `).run(otaError, task.device_id);
     }
+  }
+
+  if (task.task_type === 'script' && task.device_id) {
+    try {
+      ingestCisAuditTaskResult(task, stdout, stderr, finalStatus);
+    } catch {}
+  }
+
+  if ((task.task_type === 'jit_elevate' || task.task_type === 'jit_revoke') && task.device_id) {
+    try {
+      handleJitTaskCompletion(task, finalStatus, stdout, stderr);
+    } catch {}
   }
 
   return { success: true, taskId: task.id, status: finalStatus };

@@ -4,14 +4,17 @@ import crypto from 'crypto';
 import { spawn, type ChildProcessByStdio } from 'child_process';
 import type { Writable, Readable } from 'stream';
 import { db, RECORDINGS_DIR_PATH } from '../../db/index.js';
+import { type BlankScreenHoldTheme, getDefaultBlankScreenHoldTheme } from '../policy/holdTheme.js';
 
 export type MediaSessionMode = 'interactive' | 'ghost' | 'view_only';
+export type MediaStreamCodec = 'jpeg' | 'h264';
 
 export interface ViewerMessageContext {
   isGuest?: boolean;
   viewOnly?: boolean;
   isGhostPermitted?: boolean;
   actor?: string;
+  viewerSocket?: any;
 }
 
 export interface ActiveMediaSession {
@@ -47,9 +50,22 @@ export interface ActiveMediaSession {
   ghostDesktop?: string | null;
   displays?: any[];
   activeMonitorIndex?: number;
+  codec: MediaStreamCodec;
+  agentSupportsH264: boolean;
+  viewerH264Sockets: Set<any>;
   lastFrame?: Buffer;
   lastFrameWidth?: number;
   lastFrameHeight?: number;
+  lastH264Keyframe?: Buffer;
+  lastH264KeyframeWidth?: number;
+  lastH264KeyframeHeight?: number;
+  lastH264KeyframeTsMs?: number;
+  ffmpegInputCodec?: 'mjpeg' | 'h264';
+  waitingForH264KeyframeForRec?: boolean;
+  showRemoteCursor: boolean;
+  blockUserInput: boolean;
+  blankUserScreen: boolean;
+  activeHoldThemeMode: string;
   idleCloseTimer?: ReturnType<typeof setTimeout>;
   recordingTransitionChain?: Promise<any>;
   recordingTransitionDepth?: number;
@@ -190,15 +206,31 @@ const MAX_MEDIA_FRAME_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_FFMPEG_RECORDERS = 8;
 
 type AgentCommandSender = (deviceId: string, payload: Record<string, any>) => boolean;
+type AgentCapabilityChecker = (deviceId: string, cap: string) => boolean;
+type PolicyHoldThemeResolver = (deviceId: string) => {
+  blankScreenTheme?: BlankScreenHoldTheme;
+  trayBrandName?: string;
+  trayIconUrl?: string;
+} | null;
 
 class MediaRelayHub {
   private sessions = new Map<string, ActiveMediaSession>();
   private sendToAgent: AgentCommandSender | null = null;
+  private checkAgentCap: AgentCapabilityChecker | null = null;
+  private resolvePolicyHoldTheme: PolicyHoldThemeResolver | null = null;
   private ffmpegAvailableChecked = false;
   private ffmpegAvailable = true;
 
   public registerCommandSender(sender: AgentCommandSender): void {
     this.sendToAgent = sender;
+  }
+
+  public registerCapabilityChecker(checker: AgentCapabilityChecker): void {
+    this.checkAgentCap = checker;
+  }
+
+  public registerPolicyHoldThemeResolver(resolver: PolicyHoldThemeResolver): void {
+    this.resolvePolicyHoldTheme = resolver;
   }
 
   public getSession(sessionId: string): ActiveMediaSession | undefined {
@@ -261,11 +293,34 @@ class MediaRelayHub {
     }
 
     const preset = resolveRecordingQualityPreset();
-    const initialFps = clampInt(opts.fps, 2, 24, preset.fps);
+    const initialFps = clampInt(opts.fps, 2, 30, preset.fps);
     const initialMaxWidth = clampInt(opts.maxWidth, 640, 3840, preset.maxWidth);
     const initialQuality = clampInt(opts.quality, 30, 95, preset.quality);
     const initialActor = opts.technician || 'admin';
     const recEnabled = Boolean(opts.recordingEnabled);
+
+    const agentSupportsH264 = Boolean(this.checkAgentCap && this.checkAgentCap(opts.deviceId, 'h264'));
+    let h264EnabledSetting = true;
+    try {
+      const st = db.prepare('SELECT h264_streaming_enabled FROM settings WHERE id = 1').get() as
+        | { h264_streaming_enabled?: number | null }
+        | undefined;
+      if (st && st.h264_streaming_enabled !== undefined && st.h264_streaming_enabled !== null) {
+        h264EnabledSetting = Number(st.h264_streaming_enabled) !== 0;
+      }
+    } catch {
+      h264EnabledSetting = true;
+    }
+
+    let initialHoldMode = 'branded_message';
+    try {
+      const resolved = this.resolvePolicyHoldTheme?.(opts.deviceId);
+      if (resolved?.blankScreenTheme?.mode) {
+        initialHoldMode = resolved.blankScreenTheme.mode;
+      }
+    } catch {
+      // Fallback to default branded_message if policy lookup fails
+    }
 
     const session: ActiveMediaSession = {
       sessionId: opts.sessionId,
@@ -294,7 +349,14 @@ class MediaRelayHub {
       recordingSaved: false,
       recordingPresetWidth: preset.recWidth,
       recordingPresetHeight: preset.recHeight,
-      recordingPresetBitrate: preset.bitrate
+      recordingPresetBitrate: preset.bitrate,
+      codec: 'jpeg',
+      agentSupportsH264: agentSupportsH264 && h264EnabledSetting,
+      viewerH264Sockets: new Set(),
+      showRemoteCursor: true,
+      blockUserInput: false,
+      blankUserScreen: false,
+      activeHoldThemeMode: initialHoldMode
     };
 
     this.sessions.set(opts.sessionId, session);
@@ -306,7 +368,9 @@ class MediaRelayHub {
         mode: opts.mode,
         fps: initialFps,
         maxWidth: initialMaxWidth,
-        quality: initialQuality
+        quality: initialQuality,
+        codec: 'jpeg',
+        showRemoteCursor: true
       });
     }
 
@@ -316,7 +380,7 @@ class MediaRelayHub {
     return session;
   }
 
-  private ensureFfmpegRecorder(sess: ActiveMediaSession): void {
+  private ensureFfmpegRecorder(sess: ActiveMediaSession, inputCodec: 'mjpeg' | 'h264' = 'mjpeg'): void {
     if (!sess.recordingEnabled || sess.recordingPaused || sess.recordingSaved || sess.ffmpegProc || sess.ffmpegFailed || sess.closing) return;
     if (this.ffmpegAvailableChecked && !this.ffmpegAvailable) {
       sess.ffmpegFailed = true;
@@ -339,12 +403,17 @@ class MediaRelayHub {
       sess.recordingId = recId;
       const outPath = path.join(RECORDINGS_DIR_PATH, `${recId}.webm`);
       sess.videoPath = outPath;
+      sess.ffmpegInputCodec = inputCodec;
 
       const targetW = sess.recordingPresetWidth || 1920;
       const targetH = sess.recordingPresetHeight || 1080;
       const targetBitrate = sess.recordingPresetBitrate || '2M';
-      // Scale & pad incoming MJPEG frames to constant dimensions so monitor/resolution changes mid-session never kill ffmpeg
+      // Scale & pad incoming frames to constant dimensions so monitor/resolution changes mid-session never kill ffmpeg
       const safeVf = `scale=w=min(iw\\,${targetW}):h=min(ih\\,${targetH}):force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2`;
+      const inputArgs =
+        inputCodec === 'h264'
+          ? ['-f', 'h264', '-i', '-']
+          : ['-f', 'image2pipe', '-vcodec', 'mjpeg', '-i', '-'];
 
       const proc = spawn(
         'ffmpeg',
@@ -355,12 +424,7 @@ class MediaRelayHub {
           '-y',
           '-use_wallclock_as_timestamps',
           '1',
-          '-f',
-          'image2pipe',
-          '-vcodec',
-          'mjpeg',
-          '-i',
-          '-',
+          ...inputArgs,
           '-vf',
           safeVf,
           '-c:v',
@@ -613,6 +677,10 @@ class MediaRelayHub {
       }
       if (sess.recordingEnabled && sess.recordingPaused) {
         sess.recordingPaused = false;
+        if (sess.codec === 'h264' && this.sendToAgent) {
+          sess.waitingForH264KeyframeForRec = true;
+          this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
+        }
         this.broadcastRecordingStatus(sess);
         return {
           success: true,
@@ -639,12 +707,17 @@ class MediaRelayHub {
       sess.videoPath = null;
       sess.ffmpegFailed = false;
       sess.ffmpegBackpressured = false;
+      sess.ffmpegInputCodec = undefined;
+      sess.waitingForH264KeyframeForRec = sess.codec === 'h264';
       sess.recordingSaved = false;
       sess.recordedFrames = 0;
       sess.recordingEnabled = true;
       sess.recordingPaused = false;
       sess.recordingStartedAt = Date.now();
       sess.recordingActor = actor || sess.technician;
+      if (sess.codec === 'h264' && this.sendToAgent) {
+        this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
+      }
 
       this.broadcastRecordingStatus(sess);
       return {
@@ -776,6 +849,7 @@ class MediaRelayHub {
           sessionId: sess.sessionId,
           deviceId: sess.deviceId,
           mode: sess.mode,
+          codec: sess.codec,
           recordingEnabled: sess.recordingEnabled,
           recordingPaused: sess.recordingPaused,
           recordingId: sess.recordingId,
@@ -785,7 +859,11 @@ class MediaRelayHub {
           statusMessage: sess.statusMessage || null,
           ghostDesktop: sess.ghostDesktop || null,
           displays: sess.displays || undefined,
-          activeMonitorIndex: sess.activeMonitorIndex
+          activeMonitorIndex: sess.activeMonitorIndex,
+          showRemoteCursor: sess.showRemoteCursor,
+          blockUserInput: sess.blockUserInput,
+          blankUserScreen: sess.blankUserScreen,
+          activeHoldThemeMode: sess.activeHoldThemeMode
         })
       );
       if (sess.statusState || sess.statusMessage || sess.displays) {
@@ -801,7 +879,21 @@ class MediaRelayHub {
           })
         );
       }
-      if (sess.lastFrame && sess.lastFrameWidth && sess.lastFrameHeight) {
+      if (sess.codec === 'h264') {
+        if (sess.lastH264Keyframe && sess.lastH264KeyframeWidth && sess.lastH264KeyframeHeight) {
+          const pkt = this.buildH264ViewerPacket(
+            sess.lastH264KeyframeWidth,
+            sess.lastH264KeyframeHeight,
+            true,
+            sess.lastH264KeyframeTsMs || 0,
+            sess.lastH264Keyframe
+          );
+          viewerSocket.send(pkt, { binary: true });
+        }
+        if (this.sendToAgent) {
+          this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
+        }
+      } else if (sess.lastFrame && sess.lastFrameWidth && sess.lastFrameHeight) {
         const pkt = this.buildViewerPacket(sess.lastFrameWidth, sess.lastFrameHeight, sess.lastFrame);
         viewerSocket.send(pkt, { binary: true });
       }
@@ -816,6 +908,8 @@ class MediaRelayHub {
     const sess = this.sessions.get(sessionId);
     if (!sess) return;
     sess.viewers.delete(viewerSocket);
+    sess.viewerH264Sockets.delete(viewerSocket);
+    this.renegotiateStreamCodec(sess);
 
     if (sess.viewers.size === 0 && !sess.closing) {
       // Short grace period for pop-out reload or transient reconnect before finalizing session
@@ -830,6 +924,95 @@ class MediaRelayHub {
     return Buffer.concat([header, jpegBuf]);
   }
 
+  private buildH264ViewerPacket(
+    width: number,
+    height: number,
+    isKeyframe: boolean,
+    timestampMs: number,
+    h264Buf: Buffer
+  ): Buffer {
+    // 13-byte header: "VH26" (4B) + flags (1B) + width (2B BE) + height (2B BE) + timestampMs (4B BE)
+    const header = Buffer.allocUnsafe(13);
+    header[0] = 0x56;
+    header[1] = 0x48;
+    header[2] = 0x32;
+    header[3] = 0x36;
+    header[4] = isKeyframe ? 0x01 : 0x00;
+    header.writeUInt16BE(Math.max(1, Math.min(65535, width)), 5);
+    header.writeUInt16BE(Math.max(1, Math.min(65535, height)), 7);
+    header.writeUInt32BE((Number(timestampMs) >>> 0), 9);
+    return Buffer.concat([header, h264Buf]);
+  }
+
+  private broadcastViewerBinaryPacket(sess: ActiveMediaSession, packet: Buffer): void {
+    const hadViewers = sess.viewers.size > 0;
+    for (const viewer of Array.from(sess.viewers)) {
+      if (viewer.readyState === 1) {
+        if (typeof viewer.bufferedAmount === 'number' && viewer.bufferedAmount > MAX_VIEWER_BUFFERED_BYTES) {
+          continue; // Drop frame for slow viewer rather than growing heap unboundedly
+        }
+        try {
+          viewer.send(packet, { binary: true });
+        } catch {
+          sess.viewers.delete(viewer);
+          sess.viewerH264Sockets.delete(viewer);
+        }
+      } else if (viewer.readyState >= 2) {
+        sess.viewers.delete(viewer);
+        sess.viewerH264Sockets.delete(viewer);
+      }
+    }
+
+    if (hadViewers && sess.viewers.size === 0 && !sess.closing && !sess.idleCloseTimer) {
+      this.scheduleIdleClose(sess, 2500, 'All viewers disconnected');
+    }
+  }
+
+  private renegotiateStreamCodec(sess: ActiveMediaSession): void {
+    if (sess.closing || !this.sendToAgent) return;
+    // Lock codec while an active ffmpeg pipe is already ingesting the opposite format
+    if (sess.ffmpegProc && sess.ffmpegInputCodec === 'mjpeg') {
+      if (sess.codec !== 'jpeg') {
+        sess.codec = 'jpeg';
+        this.sendToAgent(sess.deviceId, { type: 'set_codec', sessionId: sess.sessionId, codec: 'jpeg' });
+        this.broadcastToViewers(sess, { type: 'media_info', sessionId: sess.sessionId, codec: 'jpeg' });
+      }
+      return;
+    }
+
+    let allViewersSupportH264 = sess.viewers.size > 0;
+    for (const v of sess.viewers) {
+      if (!sess.viewerH264Sockets.has(v)) {
+        allViewersSupportH264 = false;
+        break;
+      }
+    }
+
+    const desiredCodec: MediaStreamCodec =
+      sess.agentSupportsH264 && allViewersSupportH264 && sess.ffmpegInputCodec !== 'mjpeg' ? 'h264' : 'jpeg';
+
+    if (desiredCodec !== sess.codec) {
+      sess.codec = desiredCodec;
+      if (desiredCodec === 'h264') {
+        sess.waitingForH264KeyframeForRec = sess.recordingEnabled;
+      }
+      this.sendToAgent(sess.deviceId, { type: 'set_codec', sessionId: sess.sessionId, codec: desiredCodec });
+      if (desiredCodec === 'h264') {
+        this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
+      }
+      this.broadcastToViewers(sess, {
+        type: 'media_info',
+        sessionId: sess.sessionId,
+        deviceId: sess.deviceId,
+        mode: sess.mode,
+        codec: desiredCodec,
+        recordingEnabled: sess.recordingEnabled,
+        recordingPaused: sess.recordingPaused,
+        recordingId: sess.recordingId
+      });
+    }
+  }
+
   public handleAgentFrame(sessionId: string, width: number, height: number, jpegBuf: Buffer): void {
     const sess = this.sessions.get(sessionId);
     if (!sess || sess.closing || jpegBuf.length === 0 || jpegBuf.length > MAX_MEDIA_FRAME_BYTES) return;
@@ -842,33 +1025,74 @@ class MediaRelayHub {
     sess.lastFrameWidth = sess.width;
     sess.lastFrameHeight = sess.height;
 
-    const hadViewers = sess.viewers.size > 0;
     const packet = this.buildViewerPacket(sess.width, sess.height, jpegBuf);
-    for (const viewer of Array.from(sess.viewers)) {
-      if (viewer.readyState === 1) {
-        if (typeof viewer.bufferedAmount === 'number' && viewer.bufferedAmount > MAX_VIEWER_BUFFERED_BYTES) {
-          continue; // Drop frame for slow viewer rather than growing heap unboundedly
-        }
-        try {
-          viewer.send(packet, { binary: true });
-        } catch {
-          sess.viewers.delete(viewer);
-        }
-      } else if (viewer.readyState >= 2) {
-        sess.viewers.delete(viewer);
-      }
-    }
-
-    if (hadViewers && sess.viewers.size === 0 && !sess.closing && !sess.idleCloseTimer) {
-      this.scheduleIdleClose(sess, 2500, 'All viewers disconnected');
-    }
+    this.broadcastViewerBinaryPacket(sess, packet);
 
     if (sess.recordingEnabled && !sess.recordingPaused && !sess.recordingSaved && !sess.closing && !sess.ffmpegFailed) {
-      this.ensureFfmpegRecorder(sess);
+      if (sess.ffmpegProc && sess.ffmpegInputCodec && sess.ffmpegInputCodec !== 'mjpeg') {
+        return;
+      }
+      this.ensureFfmpegRecorder(sess, 'mjpeg');
       const stdin = sess.ffmpegProc?.stdin;
       if (stdin && stdin.writable && !sess.ffmpegBackpressured) {
         try {
           const ok = stdin.write(jpegBuf);
+          sess.recordedFrames += 1;
+          if (!ok) sess.ffmpegBackpressured = true;
+        } catch {
+          sess.ffmpegFailed = true;
+        }
+      }
+    }
+  }
+
+  public handleAgentH264Frame(
+    sessionId: string,
+    width: number,
+    height: number,
+    isKeyframe: boolean,
+    timestampMs: number,
+    h264Buf: Buffer
+  ): void {
+    const sess = this.sessions.get(sessionId);
+    if (!sess || sess.closing || h264Buf.length === 0 || h264Buf.length > MAX_MEDIA_FRAME_BYTES) return;
+
+    sess.codec = 'h264';
+    sess.lastFrameAt = Date.now();
+    sess.width = width || sess.width;
+    sess.height = height || sess.height;
+    sess.framesReceived += 1;
+    if (isKeyframe) {
+      sess.lastH264Keyframe = h264Buf;
+      sess.lastH264KeyframeWidth = sess.width;
+      sess.lastH264KeyframeHeight = sess.height;
+      sess.lastH264KeyframeTsMs = timestampMs;
+    }
+
+    const packet = this.buildH264ViewerPacket(sess.width, sess.height, isKeyframe, timestampMs, h264Buf);
+    this.broadcastViewerBinaryPacket(sess, packet);
+
+    if (sess.recordingEnabled && !sess.recordingPaused && !sess.recordingSaved && !sess.closing && !sess.ffmpegFailed) {
+      if (sess.ffmpegProc && sess.ffmpegInputCodec && sess.ffmpegInputCodec !== 'h264') {
+        return;
+      }
+      if (!sess.ffmpegProc && !isKeyframe) {
+        // Ensure FFmpeg H.264 stream always starts cleanly on SPS/PPS + IDR keyframe
+        sess.waitingForH264KeyframeForRec = true;
+        if (this.sendToAgent) {
+          this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
+        }
+        return;
+      }
+      if (sess.waitingForH264KeyframeForRec && !isKeyframe) {
+        return;
+      }
+      sess.waitingForH264KeyframeForRec = false;
+      this.ensureFfmpegRecorder(sess, 'h264');
+      const stdin = sess.ffmpegProc?.stdin;
+      if (stdin && stdin.writable && !sess.ffmpegBackpressured) {
+        try {
+          const ok = stdin.write(h264Buf);
           sess.recordedFrames += 1;
           if (!ok) sess.ffmpegBackpressured = true;
         } catch {
@@ -944,6 +1168,19 @@ class MediaRelayHub {
     const actor = typeof viewerCtx === 'object' && viewerCtx?.actor ? String(viewerCtx.actor) : sess.technician;
 
     const msgType = String(msg.type || '');
+    if (msgType === 'viewer_capabilities') {
+      const codecs = Array.isArray(msg.codecs) ? msg.codecs.map((c: any) => String(c || '').toLowerCase()) : [];
+      const supportsH264 = codecs.includes('h264');
+      const vSock = typeof viewerCtx === 'object' ? viewerCtx?.viewerSocket : undefined;
+      if (vSock) {
+        if (supportsH264) sess.viewerH264Sockets.add(vSock);
+        else sess.viewerH264Sockets.delete(vSock);
+      } else if (!supportsH264) {
+        sess.viewerH264Sockets.clear();
+      }
+      this.renegotiateStreamCodec(sess);
+      return true;
+    }
     if (msgType === 'media_stop') {
       if (isGuest || isViewOnly) return false;
       void this.closeMediaSession(sessionId, 'Closed by technician');
@@ -1027,10 +1264,94 @@ class MediaRelayHub {
       sanitized = {
         type: 'set_quality',
         sessionId,
-        fps: clampInt(msg.fps, 2, 24, 12),
+        fps: clampInt(msg.fps, 2, 30, 15),
         maxWidth: clampInt(msg.maxWidth, 640, 3840, 1920),
         quality: clampInt(msg.quality, 30, 95, 75)
       };
+    } else if (msgType === 'set_cursor_options') {
+      if (isGuest || isViewOnly) return false;
+      const show = msg.showRemoteCursor !== undefined ? Boolean(msg.showRemoteCursor) : true;
+      sess.showRemoteCursor = show;
+      sanitized = {
+        type: 'set_cursor_options',
+        sessionId,
+        showRemoteCursor: show
+      };
+      this.broadcastToViewers(sess, {
+        type: 'cursor_options',
+        sessionId,
+        showRemoteCursor: show
+      });
+    } else if (msgType === 'set_privacy_mode') {
+      if (isGuest || isViewOnly || sess.mode === 'ghost') return false;
+      const blockInput = msg.blockInput !== undefined ? Boolean(msg.blockInput) : sess.blockUserInput;
+      const blankScreen = msg.blankScreen !== undefined ? Boolean(msg.blankScreen) : sess.blankUserScreen;
+      const overrideBlack = String(msg.holdThemeOverride || '').trim().toLowerCase() === 'black';
+
+      let effHold = getDefaultBlankScreenHoldTheme();
+      let brandName = 'Vitrine RMM';
+      let brandLogoUrl = '';
+      try {
+        const effPol = this.resolvePolicyHoldTheme?.(sess.deviceId);
+        if (effPol) {
+          effHold = effPol.blankScreenTheme || effHold;
+          brandName = effPol.trayBrandName || brandName;
+          brandLogoUrl = effPol.trayIconUrl || '';
+        }
+      } catch {
+        // Fallback to default hold theme if device is ephemeral/unregistered
+      }
+      if (overrideBlack) {
+        effHold = { ...effHold, mode: 'black' };
+      }
+
+      const changed = blockInput !== sess.blockUserInput || blankScreen !== sess.blankUserScreen;
+      sess.blockUserInput = blockInput;
+      sess.blankUserScreen = blankScreen;
+      sess.activeHoldThemeMode = effHold.mode;
+
+      sanitized = {
+        type: 'set_privacy_mode',
+        sessionId,
+        blockInput,
+        blankScreen,
+        holdTheme: {
+          mode: effHold.mode,
+          title: effHold.title,
+          message: effHold.message,
+          backgroundColor: effHold.backgroundColor,
+          accentColor: effHold.accentColor,
+          textColor: effHold.textColor,
+          videoUrl: effHold.videoUrl,
+          videoSha256: effHold.videoSha256,
+          playAudio: effHold.playAudio,
+          loopVideo: effHold.loopVideo,
+          showBrandLogo: effHold.showBrandLogo,
+          showMessageOverlay: effHold.showMessageOverlay,
+          brandName,
+          brandLogoUrl
+        }
+      };
+
+      this.broadcastToViewers(sess, {
+        type: 'privacy_status',
+        sessionId,
+        blockInput,
+        blankScreen,
+        holdThemeMode: effHold.mode,
+        holdThemeTitle: effHold.title
+      });
+
+      if (changed) {
+        try {
+          db.prepare(`INSERT INTO audit_logs (id, username, action, details, device_id) VALUES (?, ?, 'Remote Privacy Mode', ?, ?)`).run(
+            `aud-priv-${crypto.randomUUID()}`,
+            actor,
+            `Remote session ${sessionId}: blockInput=${blockInput}, blankScreen=${blankScreen} (holdTheme=${effHold.mode}).`,
+            sess.deviceId
+          );
+        } catch {}
+      }
     } else if (msgType === 'send_sas') {
       sanitized = { type: 'send_sas', sessionId };
     } else if (msgType === 'send_combo') {
@@ -1075,6 +1396,16 @@ class MediaRelayHub {
     this.sessions.delete(sessionId);
 
     if (this.sendToAgent) {
+      if (sess.blockUserInput || sess.blankUserScreen) {
+        try {
+          this.sendToAgent(sess.deviceId, {
+            type: 'set_privacy_mode',
+            sessionId,
+            blockInput: false,
+            blankScreen: false
+          });
+        } catch {}
+      }
       try {
         this.sendToAgent(sess.deviceId, { type: 'media_stop', sessionId, reason });
       } catch {}

@@ -218,6 +218,8 @@ export interface IntegrationsSmtpWarrantyTabProps {
   formData: Settings;
   dirtyFields: ReadonlySet<keyof Settings>;
   updateFormField: UpdateFormFieldFn;
+  tenants?: Tenant[];
+  requestMfaRetry?: RequestMfaRetryFn;
   onItflowSetupCompleted?: () => Promise<void> | void;
 }
 

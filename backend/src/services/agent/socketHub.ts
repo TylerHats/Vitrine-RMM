@@ -230,6 +230,10 @@ export class AgentSocketHub {
 
   constructor() {
     mediaHub.registerCommandSender((deviceId, payload) => this.sendMediaCommand(deviceId, payload));
+    mediaHub.registerCapabilityChecker((deviceId, cap) => {
+      const s = this.sessions.get(deviceId);
+      return Boolean(s && s.capabilities.has(String(cap || '').toLowerCase()));
+    });
     registerConsentPromptSender((deviceId, payload) => this.sendConsentPrompt(deviceId, payload));
     this.heartbeatTimer = setInterval(() => {
       const now = Date.now();
@@ -883,6 +887,33 @@ export class AgentSocketHub {
               const jpegBuf = buf.subarray(9 + sidLen);
               if (jpegBuf.length > 0 && jpegBuf.length <= MAX_INCOMING_MEDIA_FRAME_BYTES) {
                 mediaHub.handleAgentFrame(sessionId, width, height, jpegBuf);
+              }
+            }
+          }
+          return;
+        }
+        if (
+          (isBinary || buf) &&
+          buf &&
+          buf.length >= 16 &&
+          buf[0] === 0x56 &&
+          buf[1] === 0x4d &&
+          buf[2] === 0x46 &&
+          buf[3] === 0x32
+        ) {
+          const sidLen = buf[4];
+          if (sidLen > 0 && 15 + sidLen < buf.length) {
+            const sessionId = buf.subarray(5, 5 + sidLen).toString('utf8');
+            const msess = mediaHub.getSession(sessionId);
+            if (msess && msess.deviceId === dev.id) {
+              const codecId = buf[5 + sidLen];
+              const flags = buf[6 + sidLen];
+              const width = buf.readUInt16BE(7 + sidLen);
+              const height = buf.readUInt16BE(9 + sidLen);
+              const timestampMs = buf.readUInt32BE(11 + sidLen);
+              const payload = buf.subarray(15 + sidLen);
+              if (codecId === 1 && payload.length > 0 && payload.length <= MAX_INCOMING_MEDIA_FRAME_BYTES) {
+                mediaHub.handleAgentH264Frame(sessionId, width, height, (flags & 0x01) !== 0, timestampMs, payload);
               }
             }
           }

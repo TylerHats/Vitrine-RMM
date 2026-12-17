@@ -966,3 +966,40 @@ export async function fetchDeviceResticSnapshotFiles(
   const tail = qs.toString() ? `?${qs.toString()}` : '';
   return requestJson(`/devices/${encodeURIComponent(deviceId)}/backup/snapshots/${encodeURIComponent(snapshotId)}/files${tail}`);
 }
+
+export async function getScimConfig(): Promise<import('../../types/index.js').ScimConfigResponse> {
+  return requestJson('/scim/config');
+}
+
+export async function updateScimConfig(data: {
+  enabled?: boolean;
+  defaultRole?: string;
+  defaultTenantId?: string | null;
+}): Promise<{
+  success: boolean;
+  config?: import('../../types/index.js').ScimConfig;
+  mfaRequired?: boolean;
+  error?: string;
+}> {
+  return requestJson('/scim/config', {
+    method: 'PUT',
+    body: JSON.stringify(data),
+    returnErrorPayload: true
+  });
+}
+
+export async function rotateScimToken(): Promise<{
+  success: boolean;
+  rawToken?: string;
+  tokenPrefix?: string;
+  createdAt?: string;
+  config?: import('../../types/index.js').ScimConfig;
+  mfaRequired?: boolean;
+  error?: string;
+}> {
+  return requestJson('/scim/token/rotate', {
+    method: 'POST',
+    body: '{}',
+    returnErrorPayload: true
+  });
+}

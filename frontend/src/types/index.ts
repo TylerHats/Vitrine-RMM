@@ -81,6 +81,10 @@ export interface Device {
   resurrect_count?: number;
   device_scope?: string;
   itflow?: DeviceItflowStatus;
+  cis_score_pct?: number | null;
+  cis_last_scan_at?: string | null;
+  cis_benchmark_id?: string | null;
+  cis_failed_count?: number | null;
 }
 
 export interface DeviceItflowStatus {
@@ -175,6 +179,21 @@ export interface BannerConfig {
   countdownSec: number;
 }
 
+export interface BlankScreenHoldTheme {
+  mode: 'black' | 'branded_message' | 'video';
+  title: string;
+  message: string;
+  backgroundColor: string;
+  accentColor: string;
+  textColor: string;
+  videoUrl?: string;
+  videoSha256?: string;
+  videoFilename?: string;
+  playAudio: boolean;
+  loopVideo: boolean;
+  showMessageOverlay: boolean;
+}
+
 export interface Policy {
   id: string;
   name: string;
@@ -240,6 +259,8 @@ export interface Policy {
   tray_menu_items_json?: string | null;
   banner_config?: BannerConfig | null;
   banner_config_json?: string | null;
+  blank_screen_theme?: BlankScreenHoldTheme | null;
+  blank_screen_theme_json?: string | null;
   companion_auto_deploy?: number | boolean | null;
 }
 
@@ -282,6 +303,7 @@ export interface EffectivePolicy {
   traySupportPhone?: string;
   traySupportEmail?: string;
   trayMenuItems?: TrayMenuItem[];
+  blankScreenTheme?: BlankScreenHoldTheme;
   companionAutoDeploy?: boolean;
   [key: string]: unknown;
 }
@@ -675,6 +697,14 @@ export interface Settings {
   last_audit_anchor_hash?: string | null;
   last_audit_anchor_seq?: number | null;
   last_audit_anchor_status?: string | null;
+  passkeys_enabled?: number | boolean;
+  h264_streaming_enabled?: number | boolean;
+  scim_enabled?: number | boolean;
+  scim_token_configured?: boolean;
+  scim_token_prefix?: string | null;
+  scim_token_created_at?: string | null;
+  scim_default_role?: string;
+  scim_default_tenant_id?: string | null;
 }
 
 export type SystemSettings = Settings;
@@ -1502,6 +1532,10 @@ export interface AuthStatusResponse {
   mfaVerifiedUntil: string | null;
   isOnboarded: boolean;
   oidcEnabled: boolean;
+  authMethod?: 'password' | 'oidc' | 'passkey' | null;
+  passkeysEnabled?: boolean;
+  userPasskeyCount?: number;
+  h264StreamingEnabled?: boolean;
   enabled_modules?: Record<string, boolean>;
   branding: {
     brand_name: string;
@@ -2047,4 +2081,127 @@ export interface GlobalSearchResponse {
   similarMatches: GlobalSearchHit[];
   totalDevicesMatched: number;
   totalEntitiesMatched: number;
+}
+
+export interface UserPasskey {
+  id: string;
+  name: string;
+  deviceType: string;
+  backedUp: boolean;
+  transports: string[];
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface ScimConfig {
+  enabled: boolean;
+  tokenConfigured: boolean;
+  tokenPrefix: string;
+  tokenCreatedAt: string | null;
+  defaultRole: string;
+  defaultTenantId: string | null;
+  userCount: number;
+  disabledUserCount: number;
+  groupCount: number;
+}
+
+export interface ScimGroupSummary {
+  id: string;
+  display_name: string;
+  external_id: string | null;
+  updated_at: string;
+  member_count: number;
+}
+
+export interface ScimConfigResponse {
+  success: boolean;
+  config: ScimConfig;
+  groups: ScimGroupSummary[];
+}
+
+export interface CisCheckResult {
+  id: string;
+  run_id: string;
+  device_id: string;
+  control_id: string;
+  title: string;
+  section: string;
+  level: number;
+  status: 'pass' | 'fail' | 'warn' | 'na' | string;
+  observed_value: string;
+  expected_value: string;
+  remediation_hint: string;
+}
+
+export interface CisScanRun {
+  id: string;
+  device_id: string;
+  benchmark_id: string;
+  benchmark_version: string;
+  os_family: string;
+  status: 'queued' | 'completed' | 'failed' | string;
+  total_checks: number;
+  passed_checks: number;
+  failed_checks: number;
+  warn_checks: number;
+  skipped_checks?: number;
+  score_pct: number | null;
+  triggered_by: string;
+  started_at: string;
+  completed_at: string | null;
+  error_message?: string | null;
+}
+
+export interface DeviceCisResponse {
+  success?: boolean;
+  summary: {
+    cis_score_pct: number | null;
+    cis_last_scan_at: string | null;
+    cis_benchmark_id: string | null;
+    cis_failed_count: number | null;
+  } | null;
+  latestRun: CisScanRun | null;
+  latestCompletedRun: CisScanRun | null;
+  checks: CisCheckResult[];
+  history: CisScanRun[];
+}
+
+export interface FleetCisSummary {
+  success?: boolean;
+  totalDevices: number;
+  scannedDevices: number;
+  averageScorePct: number | null;
+  passingDevices: number;
+  devices: Array<{
+    id: string;
+    hostname: string;
+    os_type: string;
+    tenant_id: string;
+    cis_score_pct: number | null;
+    cis_last_scan_at: string | null;
+    cis_benchmark_id: string | null;
+    cis_failed_count: number | null;
+  }>;
+}
+
+export interface JitElevationGrant {
+  id: string;
+  device_id: string;
+  tenant_id: string;
+  target_username: string;
+  os_family: string;
+  duration_minutes: number;
+  reason: string;
+  requested_by: string;
+  approved_by?: string | null;
+  approval_request_id?: string | null;
+  status: 'pending_dispatch' | 'active' | 'revoking' | 'revoked' | 'expired' | 'failed' | string;
+  was_already_admin?: number | boolean;
+  expires_at: string;
+  activated_at?: string | null;
+  revoked_at?: string | null;
+  revoked_by?: string | null;
+  revoke_reason?: string | null;
+  last_error?: string | null;
+  created_at: string;
 }

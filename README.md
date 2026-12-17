@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/TylerHats/Vitrine-RMM/releases/latest"><img src="https://img.shields.io/badge/Release-v3.4.2_Stable-00f2fe?style=flat-square&logo=github" alt="v3.4.2 Stable" /></a>
+  <a href="https://github.com/TylerHats/Vitrine-RMM/releases/latest"><img src="https://img.shields.io/badge/Release-v3.5.0_Stable-00f2fe?style=flat-square&logo=github" alt="v3.5.0 Stable" /></a>
   <a href="https://github.com/TylerHats/Vitrine-RMM/wiki"><img src="https://img.shields.io/badge/Documentation-GitHub_Wiki-00f2fe?style=flat-square&logo=github" alt="Wiki Documentation" /></a>
   <a href="https://hub.docker.com/r/tylerhats/vitrine-rmm"><img src="https://img.shields.io/badge/Docker-amd64_%7C_arm64-blue?style=flat-square&logo=docker" alt="Docker Hub Multi-Arch" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-green?style=flat-square" alt="License" /></a>
@@ -131,7 +131,7 @@ graph TD
     Appliances["Hypervisors & OOB Hardware<br/>(Proxmox / vSphere / Hyper-V / Redfish / Optional AMT :4433)"] -->|Direct, Relay & CIRA MPS| API
     IdP["Enterprise OIDC IdP (Authentik / Okta / Entra ID)"] <-->|Auth Code + S256 PKCE| API
     UI["Modular Glassmorphic SPA & Mobile PWA<br/>(Desktop, Pop-Out PTY/Remote/Ghost, /remote, /guest)"] -->|Strict CSP + Auth + WS| API
-    API --> DB[("SQLite WAL Database (Schema v23 + FTS5)")]
+    API --> DB[("SQLite WAL Database (Schema v24 + FTS5)")]
     API --> Vault[("AES-256-GCM Vault (HKDF), Audit Chain v2, SIEM & Dual-Control")]
     API --> Archive[("Data Archive Vault, Tombstones & Relay Guards")]
     API --> Media["WSS Media Relay + ffmpeg Server-Side WebM Recorder"]
@@ -157,7 +157,7 @@ git clone https://github.com/TylerHats/Vitrine-RMM.git
 cd Vitrine-RMM
 docker compose up -d
 ```
-Pulls the pinned multi-architecture (`linux/amd64` & `linux/arm64`) image from Docker Hub (`tylerhats/vitrine-rmm:3.4.2`; `:latest` also available). By default `docker-compose.yml` binds `127.0.0.1:8080:8080` for reverse-proxy termination with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tini` (`init: true`), `pids_limit: 256`, and `mem_limit: 2g`. See [`DOCKER_README.md`](DOCKER_README.md) for Docker Secrets (`VITRINE_MASTER_KEY_FILE`), host bind-mount permissions, direct LAN exposure (`8080:8080`), optional `--profile full-stack` legacy MeshCentral migration stack, optional port `4433` (Intel AMT CIRA MPS), and full environment variable details.
+Pulls the pinned multi-architecture (`linux/amd64` & `linux/arm64`) image from Docker Hub (`tylerhats/vitrine-rmm:3.5.0`; `:latest` also available). By default `docker-compose.yml` binds `127.0.0.1:8080:8080` for reverse-proxy termination with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tini` (`init: true`), `pids_limit: 256`, and `mem_limit: 2g`. See [`DOCKER_README.md`](DOCKER_README.md) for Docker Secrets (`VITRINE_MASTER_KEY_FILE`), host bind-mount permissions, direct LAN exposure (`8080:8080`), optional `--profile full-stack` legacy MeshCentral migration stack, optional port `4433` (Intel AMT CIRA MPS), and full environment variable details.
 
 > **Release automation:** publishing a GitHub Release builds the multi-arch image with GitHub Actions (Trivy-gated) and pushes it to Docker Hub (`tylerhats/vitrine-rmm`) and GitHub Container Registry (`ghcr.io/tylerhats/vitrine-rmm`) with the same tags: `:X.Y.Z`, `:X.Y`, `:X` and `:latest` (stable releases only).
 
@@ -185,8 +185,8 @@ Open `http://localhost:8080/` (or your reverse-proxy HTTPS URL) in your browser:
      * **Enabled by Default**: `virtualization` (`Hypervisors & Virtualization`), `network_topology` (`Network, L2 Topology & Redfish OOB`).
      * **Disabled by Default (Opt-In)**: `backups` (`Endpoint Backup & Recovery`), `documentation` (`Runbooks & Knowledge Base`), `psa_ticketing` (`Built-In PSA Tickets & Time Tracking`), `guest_access` (`Guest & Vendor Access Portal`), `shadow_it` (`Shadow IT & Rogue Tool Detection`), `intel_amt` (`Intel vPro / AMT Out-of-Band Engine` — requires explicit CIRA FQDN, TLS cert, and randomized MEBx policy before activation).
 
-### 5. Upgrading to `v3.4.2` & Key Architecture Notes
-*   **Automatic Schema Migration (`v23`)**: Startup migrates SQLite WAL databases cleanly from prior releases (`Schema v22` and earlier) to Schema **`v23`** (always export a pre-upgrade `.vrmm-backup.gz` archive first), adding per-OS agent binary slot configuration (`agent_slots_config_json`), OSV.dev Linux package CVE cache tables (`osv_query_cache`, `osv_vuln_cache`), OIDC SSO role mapping & JIT onboarding controls (`oidc_role_mapping_*`, `oidc_jit_enabled`, `role_manual`, `user_email_tokens`), QuickSupport tech-code gating defaults & promotion tracking (`quicksupport_require_tech_code = 1`, `created_by`, `promoted_device_id`), and Dual-Control / WORM SIEM / FTS5 enhancements from `v3.3.0`.
+### 5. Upgrading to `v3.5.0` & Key Architecture Notes
+*   **Automatic Schema Migration (`v24`)**: Startup migrates SQLite WAL databases cleanly from prior releases (`Schema v23` and earlier) to Schema **`v24`** (always export a pre-upgrade `.vrmm-backup.gz` archive first), adding Passkeys/WebAuthn credential storage (`webauthn_credentials`), SCIM 2.0 provisioning tokens & group/user tracking (`scim_tokens`, `scim_id`, `scim_external_id`), CIS Level 1 compliance runs (`cis_scan_runs`, `cis_check_results`), JIT Admin Elevation grants (`jit_elevation_grants`), H.264/privacy media settings (`h264_streaming_enabled`), and per-policy Screen Hold Theme overrides (`blank_screen_theme_json`).
 *   **Removed Active MDM Profile Management**: MDM profile creation, CRUD tabs, policy bindings, and `/api/mdm-profiles` endpoints remain removed. Passive, read-only OS MDM inventory columns (`mdm_compliance_status`, `mdm_provider`) remain intact.
 *   **Modular Feature Defaults**: `documentation`, `psa_ticketing`, and `guest_access` start **OFF** by default in `Settings -> Feature Modules` — re-enable any module you require.
 *   **Bare-Metal Media & macOS Cache**: Install `ffmpeg` and `openssl` on bare-metal servers for server-side `.webm` recordings and TLS cert generation. Use `VITRINE_MACOS_PINNED_SHA256` to pin expected macOS universal bundle digests in air-gapped or high-assurance setups.
@@ -194,9 +194,15 @@ Open `http://localhost:8080/` (or your reverse-proxy HTTPS URL) in your browser:
 
 ---
 
-## 🛡️ What's New & Comprehensive Matrix (`v3.4.2 Stable`)
+## 🛡️ What's New & Comprehensive Matrix (`v3.5.0 Stable`)
 
-0. **What's New in `v3.4.2`, `v3.4.1` & `v3.4.0`**:
+0. **What's New in `v3.5.0`, `v3.4.2`, `v3.4.1` & `v3.4.0`**:
+   * **`v3.5.0` Enterprise Identity, CIS & JIT Security, H.264 Streaming, and Privacy Hold Themes**:
+     * **Passkeys (WebAuthn / FIDO2)** & **SCIM 2.0 User/Group Provisioning**: Hardware security key, Touch ID/Face ID, and Windows Hello passwordless/MFA passkeys alongside RFC 7643/7644 `/scim/v2/*` automated provisioning (`Users` & `Groups` lifecycle sync with Authentik/Entra/Okta, role mapping, and instant session/deprovision revocation).
+     * **CIS Level 1 Benchmarks & QBR Compliance Reporting**: Live OS-specific **CIS Level 1** compliance scanning across Windows (`cis-windows-l1`), Linux (`cis-linux-l1`), and macOS (`cis-macos-l1`) with Fleet Compliance Dashboards, remediation guidance, and automatic scorecards embedded into generated **QBR PDF reports** (`GET /api/reports/qbr` / `/qbr.pdf`).
+     * **Offline-Safe Just-in-Time (JIT) Admin Elevation**: Time-boxed local administrator privilege grants (`POST /api/devices/:id/jit-elevation`) with MFA step-up enforcement, optional Dual-Control approval gating, automatic expiry rollback inside native Windows/Linux/macOS agents even while offline, and instant manual revocation.
+     * **H.264 Over `/ws/media` + Enhanced Remote Viewer Controls**: Native hardware/software H.264 Annex-B streaming (`Media Foundation` MFT on Windows, GStreamer/`libx264` on Linux, `VideoToolbox` on macOS) decoded via browser **WebCodecs** with seamless JPEG fallback, server-side `ffmpeg` H.264 `.webm` recording (locking single-session codec during active recordings with clear UI notice), **`30 FPS` cap** with **live FPS counter**, **Stream Codec (`Auto H.264 / JPEG` vs `Force JPEG`)**, **Show Remote Endpoint Cursor** toggle (`win_media`/`XFixes`/Wayland/`VitrineHelper`), and persisted **Local Cursor Style** (`Crosshair` / `Arrow` / `Dot` / `Hidden`).
+     * **Block User Input, Blank User Screens & Hierarchical Screen Hold Themes**: Technician toggles to lock endpoint keyboard/mouse (`WH_KEYBOARD_LL`/`WH_MOUSE_LL` on Windows allowing tagged remote `SendInput`, `xinput` on X11, `CGEventTap` on macOS) and blank local screens with `WDA_EXCLUDEFROMCAPTURE` / `NSWindow.sharingType = .none` so remote technicians keep seeing the live desktop — rendered via `Global > Role > Client > Site` cascading **Screen Hold Themes** (`Black`, `Branded Card`, or looping **MP4/WebM Video Clip** up to 25 MB with optional audio & custom banner overlay) and unconditionally auto-released on disconnect.
    * **`v3.4.2` Maintenance & Dependency Updates**: Fixed `docker-release.yml` registry target handling for automatic release-triggered `linux/amd64` + `linux/arm64` Docker publishes, upgraded `vite` `7.3.8 -> 8.4.2` & `nodemailer` `10.6.4 -> 10.6.5`, and cleared the final frontend ESLint warning (`0` errors, `0` warnings).
    * **`v3.4.1` Additions**: Global tiered API rate limiting (`@fastify/rate-limit` across `agent`/`strict`/`api`/`web` buckets), optional TLS SPKI SHA-256 certificate pinning (`curl --pinnedpubkey`) with OOBE Step 4 & Settings UI + backup rotation pins, OS-specific step-by-step **"How to Connect"** end-user instructions in the QuickSupport Portal, macOS QuickSupport -> permanent promotion helper/folder cleanup, CodeQL/Semgrep path-containment hardenings (`0` open alerts), and native `linux/arm64` + `linux/amd64` multi-arch Docker release builds.
    * **Split Control Plane & Per-OS Agent Binary Slots (Docker UI Support & Compatibility Warnings)**: Separated **Control Plane** updates from persistent **Windows / Linux / macOS Agent Binary Slots** (`$DATA_DIR/agent-slots/`), allowing Docker and bare-metal operators to switch OS slots between Stable (`v*` / `agent-<os>-v*`) and Alpha (`alpha-agents`) independently, upload validated `.tar.gz` bundles, roll back cleanly via `.prev`, preserve cached macOS binaries when GitHub runners queue (`pendingCiBuild`), and inspect pre-update compatibility warning modals for endpoints `< v2.4.0`.

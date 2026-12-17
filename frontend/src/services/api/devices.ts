@@ -1716,3 +1716,94 @@ export async function applyDeviceOemDriverUpdates(
     returnErrorPayload: true
   });
 }
+
+export async function getFleetCisSummary(
+  tenantId?: string
+): Promise<import('../../types/index.js').FleetCisSummary> {
+  const qs = tenantId && tenantId !== 'all' ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+  return requestJson(`/compliance/cis/summary${qs}`);
+}
+
+export async function scanFleetCis(
+  tenantId?: string
+): Promise<{ success: boolean; queuedCount?: number; runIds?: string[]; error?: string }> {
+  return requestJson('/compliance/cis/scan-fleet', {
+    method: 'POST',
+    body: JSON.stringify(tenantId ? { tenant_id: tenantId } : {}),
+    returnErrorPayload: true
+  });
+}
+
+export async function getDeviceCis(
+  deviceId: string
+): Promise<import('../../types/index.js').DeviceCisResponse> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/cis`);
+}
+
+export async function scanDeviceCis(deviceId: string): Promise<{
+  success: boolean;
+  runId?: string;
+  taskId?: string;
+  benchmarkId?: string;
+  dispatchedLive?: boolean;
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/cis/scan`, {
+    method: 'POST',
+    body: '{}',
+    returnErrorPayload: true
+  });
+}
+
+export async function listDeviceJitGrants(deviceId: string): Promise<{
+  success: boolean;
+  grants: import('../../types/index.js').JitElevationGrant[];
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/jit-elevation`);
+}
+
+export async function requestDeviceJitGrant(
+  deviceId: string,
+  data: {
+    targetUsername: string;
+    durationMinutes?: number;
+    reason: string;
+    approvalRequestId?: string;
+    soloSuperAdminBreakGlass?: boolean;
+  }
+): Promise<{
+  success?: boolean;
+  grant?: import('../../types/index.js').JitElevationGrant;
+  taskId?: string;
+  approvalRequired?: boolean;
+  approvalRequest?: Record<string, unknown>;
+  message?: string;
+  mfaRequired?: boolean;
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/jit-elevation`, {
+    method: 'POST',
+    body: JSON.stringify(data),
+    returnErrorPayload: true
+  });
+}
+
+export async function revokeDeviceJitGrant(
+  deviceId: string,
+  grantId: string,
+  reason?: string
+): Promise<{
+  success?: boolean;
+  grant?: import('../../types/index.js').JitElevationGrant;
+  mfaRequired?: boolean;
+  error?: string;
+}> {
+  return requestJson(
+    `/devices/${encodeURIComponent(deviceId)}/jit-elevation/${encodeURIComponent(grantId)}/revoke`,
+    {
+      method: 'POST',
+      body: JSON.stringify(reason ? { reason } : {}),
+      returnErrorPayload: true
+    }
+  );
+}

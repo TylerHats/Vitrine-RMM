@@ -54,8 +54,8 @@ export interface AuthContext {
   mfaVerifiedUntil: string | null;
   mfaEnrollmentOnly?: boolean;
   isApiKey?: boolean;
-  /** 'oidc' when the session was created by SSO; SSO sessions step up with the IdP, not TOTP. */
-  authMethod?: 'password' | 'oidc';
+  /** 'oidc' when created by SSO; 'passkey' when created by WebAuthn/FIDO2 passkey. */
+  authMethod?: 'password' | 'oidc' | 'passkey';
 }
 
 declare module 'fastify' {
@@ -696,7 +696,7 @@ export function createUserSession(
   userId: string,
   ipAddress?: string,
   userAgent?: string,
-  options?: { mfaVerified?: boolean; mfaVerifiedTtlMs?: number; authMethod?: 'password' | 'oidc'; oidcIdToken?: string | null }
+  options?: { mfaVerified?: boolean; mfaVerifiedTtlMs?: number; authMethod?: 'password' | 'oidc' | 'passkey'; oidcIdToken?: string | null }
 ): { rawToken: string; expiresAt: string } {
   try {
     db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ?').run(new Date().toISOString());
@@ -711,7 +711,7 @@ export function createUserSession(
   const mfaVerifiedUntil = options?.mfaVerified
     ? new Date(Date.now() + (options.mfaVerifiedTtlMs ?? MFA_STEPUP_TTL_MS)).toISOString()
     : null;
-  const authMethod = options?.authMethod === 'oidc' ? 'oidc' : 'password';
+  const authMethod = options?.authMethod === 'oidc' ? 'oidc' : options?.authMethod === 'passkey' ? 'passkey' : 'password';
   const idTokenStored = options?.oidcIdToken ? encryptVaultSecret(options.oidcIdToken) : null;
 
   db.prepare(`
@@ -992,7 +992,7 @@ export function extractWsTicketAuth(ticket?: string | null): {
   }
 
   const uRow = db.prepare('SELECT * FROM users WHERE id = ?').get(payload.userId) as any;
-  if (!uRow) return null;
+  if (!uRow || Number(uRow.active ?? 1) === 0) return null;
 
   recordNonceWithCap(usedWsNonces, payload.nonce, payload.exp || now + 45_000, now);
   const user = hydrateUserRow(uRow);
@@ -1220,14 +1220,14 @@ export function extractAuthContext(req: FastifyRequest): AuthContext | null {
   const row = db
     .prepare(`
       SELECT s.token_hash, s.expires_at, s.mfa_verified_until, s.auth_method AS session_auth_method,
-             u.id, u.username, u.email, u.role, u.tenant_id, u.totp_enabled, u.totp_confirmed_at, u.custom_role_id
+             u.id, u.username, u.email, u.role, u.tenant_id, u.totp_enabled, u.totp_confirmed_at, u.custom_role_id, u.active
       FROM auth_sessions s
       JOIN users u ON s.user_id = u.id
       WHERE s.token_hash = ?
     `)
     .get(tokenHash) as any;
 
-  if (!row) return null;
+  if (!row || Number(row.active ?? 1) === 0) return null;
   const expiresMs = row.expires_at ? new Date(row.expires_at).getTime() : 0;
   if (!expiresMs || expiresMs <= Date.now()) {
     db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(tokenHash);
@@ -1247,9 +1247,10 @@ export function extractAuthContext(req: FastifyRequest): AuthContext | null {
   const mfaVerified = Boolean(
     row.mfa_verified_until && new Date(row.mfa_verified_until).getTime() > Date.now()
   );
-  const authMethod: 'password' | 'oidc' = row.session_auth_method === 'oidc' ? 'oidc' : 'password';
-  // SSO sessions rely on the identity provider's MFA, so they never get stuck in local TOTP enrollment.
-  const mfaEnrollmentOnly = authMethod === 'oidc' ? false : Boolean(row.totp_enabled && !row.totp_confirmed_at);
+  const authMethod: 'password' | 'oidc' | 'passkey' =
+    row.session_auth_method === 'oidc' ? 'oidc' : row.session_auth_method === 'passkey' ? 'passkey' : 'password';
+  // SSO and UV-verified passkey sessions rely on strong MFA, so they do not get stuck in local TOTP enrollment.
+  const mfaEnrollmentOnly = authMethod === 'oidc' || authMethod === 'passkey' ? false : Boolean(row.totp_enabled && !row.totp_confirmed_at);
 
   return {
     user: hydrateUserRow(row),
@@ -1275,12 +1276,12 @@ export function isSessionTokenActive(tokenHash?: string | null): AuthenticatedUs
       return null;
     }
     const uRow = db.prepare('SELECT * FROM users WHERE id = ?').get(uid) as any;
-    if (!uRow || (uRow.totp_enabled && !uRow.totp_confirmed_at)) return null;
+    if (!uRow || Number(uRow.active ?? 1) === 0 || (uRow.totp_enabled && !uRow.totp_confirmed_at)) return null;
     return hydrateUserRow(uRow);
   }
   const row = db
     .prepare(`
-      SELECT s.expires_at, u.id, u.username, u.email, u.role, u.tenant_id, u.totp_enabled, u.totp_confirmed_at, u.custom_role_id
+      SELECT s.expires_at, u.id, u.username, u.email, u.role, u.tenant_id, u.totp_enabled, u.totp_confirmed_at, u.custom_role_id, u.active
       FROM auth_sessions s
       JOIN users u ON s.user_id = u.id
       WHERE s.token_hash = ?
@@ -1296,8 +1297,10 @@ export function isSessionTokenActive(tokenHash?: string | null): AuthenticatedUs
     if (keyRow.expires_at && new Date(keyRow.expires_at).getTime() <= Date.now()) return null;
     return hydrateApiKeyUser(keyRow);
   }
-  if (!row.expires_at || new Date(row.expires_at).getTime() <= Date.now()) {
-    db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(tokenHash);
+  if (!row.expires_at || new Date(row.expires_at).getTime() <= Date.now() || Number(row.active ?? 1) === 0) {
+    if (Number(row.active ?? 1) !== 0) {
+      db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(tokenHash);
+    }
     return null;
   }
   if (row.totp_enabled && !row.totp_confirmed_at) {
@@ -1315,11 +1318,11 @@ export async function authenticateUserPassword(
 
   const row = db
     .prepare(
-      'SELECT id, username, email, role, tenant_id, password_hash, totp_enabled, totp_confirmed_at, custom_role_id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) LIMIT 1'
+      'SELECT id, username, email, role, tenant_id, password_hash, totp_enabled, totp_confirmed_at, custom_role_id, active FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) LIMIT 1'
     )
     .get(cleanId, cleanId) as any;
 
-  if (!row || !row.password_hash) {
+  if (!row || !row.password_hash || Number(row.active ?? 1) === 0) {
     await hashPasswordScryptAsync('dummy-timing-equalizer');
     return null;
   }
@@ -1524,6 +1527,12 @@ export function verifyPendingMfaLoginChallenge(
     user: hydrateUserRow(userRow),
     usedRecoveryCode: Boolean(verified.usedRecoveryCode)
   };
+}
+
+export function grantSessionStepUpMfa(tokenHash: string, ttlMs?: number): string {
+  const verifiedUntil = new Date(Date.now() + (ttlMs ?? MFA_STEPUP_TTL_MS)).toISOString();
+  db.prepare('UPDATE auth_sessions SET mfa_verified_until = ? WHERE token_hash = ?').run(verifiedUntil, tokenHash);
+  return verifiedUntil;
 }
 
 export function verifySessionStepUpMfa(

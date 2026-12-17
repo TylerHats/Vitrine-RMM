@@ -25,6 +25,8 @@ interface QbrReportData {
   quarantinedEndpoints: number;
   remediationsAutomated: number;
   ticketsSynchronized: number;
+  cisCompliancePct?: number | null;
+  cisScannedDevices?: number;
 }
 
 interface QbrScheduleItem {
@@ -366,6 +368,21 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
                     {data.ticketsSynchronized} support ticket{data.ticketsSynchronized === 1 ? '' : 's'} synchronized
                   </div>
                 </div>
+
+                {data.cisCompliancePct !== null && data.cisCompliancePct !== undefined && (
+                  <div className="glass-card" style={{ padding: '1.25rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.65rem' }}>
+                      <Shield size={18} style={{ color: 'var(--primary)' }} />
+                      <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>CIS Level 1 Benchmark</span>
+                    </div>
+                    <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--primary)' }}>
+                      {data.cisCompliancePct}%
+                    </div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginTop: '0.25rem' }}>
+                      {data.cisScannedDevices || 0} audited endpoint{(data.cisScannedDevices || 0) === 1 ? '' : 's'}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="glass-card">

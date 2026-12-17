@@ -107,8 +107,8 @@ export const RECORDINGS_DIR_PATH = RECORDINGS_DIR;
 export const PACKAGES_DIR_PATH = PACKAGES_DIR;
 export const TMP_DIR_PATH = TMP_DIR;
 export const DB_FILE_PATH = DB_PATH;
-export const APP_VERSION = '3.4.2';
-export const APP_SCHEMA_VERSION = 23;
+export const APP_VERSION = '3.5.0';
+export const APP_SCHEMA_VERSION = 24;
 export const QUICKSUPPORT_SANDBOX_TENANT_ID = 't-quicksupport';
 
 function detectInstalledCommit(): string {
@@ -773,9 +773,9 @@ export function initDatabase() {
       file_path TEXT NOT NULL,
       size_bytes INTEGER NOT NULL DEFAULT 0,
       trigger_type TEXT NOT NULL DEFAULT 'manual',
-      app_version TEXT NOT NULL DEFAULT '3.4.2',
-      git_commit TEXT NOT NULL DEFAULT 'v3.4.2',
-      db_schema_version INTEGER NOT NULL DEFAULT 23,
+      app_version TEXT NOT NULL DEFAULT '3.5.0',
+      git_commit TEXT NOT NULL DEFAULT 'v3.5.0',
+      db_schema_version INTEGER NOT NULL DEFAULT 24,
       sha256_hash TEXT NOT NULL,
       includes_branding INTEGER NOT NULL DEFAULT 1,
       includes_mesh_config INTEGER NOT NULL DEFAULT 1,
@@ -1450,7 +1450,7 @@ export function runDatabaseMigrations() {
   safeAddColumn('psa_integrations', 'auto_close_on_resolve INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('devices', "last_backup_status TEXT NOT NULL DEFAULT 'Unconfigured'");
   safeAddColumn('devices', 'last_backup_at TEXT');
-  safeAddColumn('devices', "companion_version TEXT NOT NULL DEFAULT '3.4.2'");
+  safeAddColumn('devices', "companion_version TEXT NOT NULL DEFAULT '3.5.0'");
   safeAddColumn('devices', 'logged_in_user TEXT');
   safeAddColumn('devices', 'reboot_required INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', 'uptime_seconds INTEGER NOT NULL DEFAULT 0');
@@ -1542,6 +1542,7 @@ export function runDatabaseMigrations() {
   safeAddColumn('policies', 'defender_managed INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('policies', 'bitlocker_enforced INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('policies', 'backup_policy_id TEXT');
+  safeAddColumn('policies', 'blank_screen_theme_json TEXT');
   safeAddColumn('kb_blacklist', "kb_id TEXT NOT NULL DEFAULT ''");
   safeAddColumn('kb_blacklist', "title TEXT NOT NULL DEFAULT ''");
 
@@ -1586,9 +1587,9 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', "letsencrypt_email TEXT NOT NULL DEFAULT ''");
   safeAddColumn('settings', "update_channel TEXT NOT NULL DEFAULT 'stable'");
   safeAddColumn('settings', "agent_slots_config_json TEXT NOT NULL DEFAULT '{}'");
-  safeAddColumn('settings', "installed_version TEXT NOT NULL DEFAULT '3.4.2'");
-  safeAddColumn('settings', "installed_commit TEXT NOT NULL DEFAULT 'v3.4.2'");
-  safeAddColumn('settings', 'db_schema_version INTEGER NOT NULL DEFAULT 23');
+  safeAddColumn('settings', "installed_version TEXT NOT NULL DEFAULT '3.5.0'");
+  safeAddColumn('settings', "installed_commit TEXT NOT NULL DEFAULT 'v3.5.0'");
+  safeAddColumn('settings', 'db_schema_version INTEGER NOT NULL DEFAULT 24');
   safeAddColumn('settings', 'update_auto_backup INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'update_auto_rollback INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'update_notify_webui INTEGER NOT NULL DEFAULT 1');
@@ -2032,6 +2033,125 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', "tls_cert_pin_sha256 TEXT NOT NULL DEFAULT ''");
   safeAddColumn('settings', "tls_cert_pin_backup_sha256 TEXT NOT NULL DEFAULT ''");
 
+  // Schema v24: Passkeys (WebAuthn), SCIM 2.0 Provisioning, CIS L1 Benchmarks, JIT Admin Elevation, H.264 Media Streaming
+  safeAddColumn('users', 'active INTEGER NOT NULL DEFAULT 1');
+  safeAddColumn('users', 'display_name TEXT');
+  safeAddColumn('users', 'scim_external_id TEXT');
+
+  safeAddColumn('settings', 'scim_enabled INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('settings', 'scim_token_hash TEXT');
+  safeAddColumn('settings', "scim_token_prefix TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('settings', 'scim_token_created_at TEXT');
+  safeAddColumn('settings', "scim_default_role TEXT NOT NULL DEFAULT 'technician'");
+  safeAddColumn('settings', 'scim_default_tenant_id TEXT');
+  safeAddColumn('settings', 'passkeys_enabled INTEGER NOT NULL DEFAULT 1');
+  safeAddColumn('settings', 'h264_streaming_enabled INTEGER NOT NULL DEFAULT 1');
+
+  safeAddColumn('devices', 'cis_score_pct REAL');
+  safeAddColumn('devices', 'cis_last_scan_at TEXT');
+  safeAddColumn('devices', 'cis_benchmark_id TEXT');
+  safeAddColumn('devices', 'cis_failed_count INTEGER NOT NULL DEFAULT 0');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_passkeys (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL DEFAULT 'Passkey',
+      public_key_b64 TEXT NOT NULL,
+      counter INTEGER NOT NULL DEFAULT 0,
+      device_type TEXT NOT NULL DEFAULT 'singleDevice',
+      backed_up INTEGER NOT NULL DEFAULT 0,
+      transports_json TEXT,
+      last_used_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS webauthn_challenges (
+      id TEXT PRIMARY KEY,
+      challenge TEXT NOT NULL,
+      purpose TEXT NOT NULL,
+      user_id TEXT,
+      rp_id TEXT NOT NULL,
+      origin TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS scim_groups (
+      id TEXT PRIMARY KEY,
+      external_id TEXT,
+      display_name TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS scim_group_members (
+      group_id TEXT NOT NULL REFERENCES scim_groups(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      PRIMARY KEY (group_id, user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS cis_scan_runs (
+      id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL,
+      tenant_id TEXT NOT NULL,
+      benchmark_id TEXT NOT NULL,
+      benchmark_version TEXT NOT NULL,
+      os_family TEXT NOT NULL,
+      task_id TEXT,
+      status TEXT NOT NULL DEFAULT 'queued',
+      total_checks INTEGER NOT NULL DEFAULT 0,
+      passed_checks INTEGER NOT NULL DEFAULT 0,
+      failed_checks INTEGER NOT NULL DEFAULT 0,
+      warn_checks INTEGER NOT NULL DEFAULT 0,
+      skipped_checks INTEGER NOT NULL DEFAULT 0,
+      score_pct REAL,
+      triggered_by TEXT,
+      started_at TEXT NOT NULL DEFAULT (datetime('now')),
+      completed_at TEXT,
+      error_message TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS cis_check_results (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL REFERENCES cis_scan_runs(id) ON DELETE CASCADE,
+      device_id TEXT NOT NULL,
+      control_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      section TEXT NOT NULL,
+      level INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL,
+      observed_value TEXT,
+      expected_value TEXT,
+      remediation_hint TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS jit_elevation_grants (
+      id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL,
+      tenant_id TEXT NOT NULL,
+      target_username TEXT NOT NULL,
+      os_family TEXT NOT NULL,
+      duration_minutes INTEGER NOT NULL,
+      reason TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      approved_by TEXT,
+      approval_request_id TEXT,
+      status TEXT NOT NULL DEFAULT 'pending_dispatch',
+      was_already_admin INTEGER NOT NULL DEFAULT 0,
+      grant_task_id TEXT,
+      revoke_task_id TEXT,
+      granted_at TEXT,
+      expires_at TEXT NOT NULL,
+      revoked_at TEXT,
+      revoked_by TEXT,
+      revoke_reason TEXT,
+      error_message TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS audit_chain_anchors (
       id TEXT PRIMARY KEY,
@@ -2138,6 +2258,13 @@ export function runDatabaseMigrations() {
       'Super-Admin-only action: require multiple Super Admins before creating or promoting an MSP Super Admin account.',
       'super_admin_only',
       1
+    ],
+    [
+      'jit_admin_elevation',
+      'Just-In-Time Endpoint Admin Elevation',
+      'Require peer approval before granting time-boxed local administrator rights to a user account on an endpoint.',
+      'admin_action',
+      1
     ]
   ];
   const insertDefaultRule = db.prepare(`
@@ -2224,7 +2351,14 @@ export function runDatabaseMigrations() {
     'CREATE INDEX IF NOT EXISTS idx_approval_requests_status ON approval_requests(status, action_key, created_at DESC)',
     'CREATE INDEX IF NOT EXISTS idx_audit_chain_anchors_created ON audit_chain_anchors(created_at DESC)',
     'CREATE INDEX IF NOT EXISTS idx_device_notes_device_id ON device_notes(device_id)',
-    'CREATE INDEX IF NOT EXISTS idx_agent_update_policies_scope ON agent_update_policies(scope_tier, target_id)'
+    'CREATE INDEX IF NOT EXISTS idx_agent_update_policies_scope ON agent_update_policies(scope_tier, target_id)',
+    'CREATE INDEX IF NOT EXISTS idx_user_passkeys_user_id ON user_passkeys(user_id)',
+    'CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_exp ON webauthn_challenges(expires_at)',
+    'CREATE INDEX IF NOT EXISTS idx_users_scim_external_id ON users(scim_external_id)',
+    'CREATE INDEX IF NOT EXISTS idx_cis_scan_runs_dev ON cis_scan_runs(device_id, started_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_cis_check_results_run ON cis_check_results(run_id)',
+    'CREATE INDEX IF NOT EXISTS idx_jit_grants_device_status ON jit_elevation_grants(device_id, status)',
+    'CREATE INDEX IF NOT EXISTS idx_jit_grants_active_exp ON jit_elevation_grants(status, expires_at)'
   ];
   for (const idxSql of schemaIndexes) {
     try {

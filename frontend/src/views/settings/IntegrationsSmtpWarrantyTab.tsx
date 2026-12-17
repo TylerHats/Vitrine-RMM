@@ -5,12 +5,15 @@ import { ItflowSetupWizardModal } from '../../components/ItflowSetupWizardModal.
 import { getErrorMessage, isErrorMessage } from './helpers.js';
 import { SectionHeader } from './SectionHeader.js';
 import type { IntegrationsSmtpWarrantyTabProps } from './types.js';
+import { ScimProvisioningSection } from './ScimProvisioningSection.js';
 import { SsoRoleMappingSection } from './SsoRoleMappingSection.js';
 
 export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabProps> = ({
   formData,
   dirtyFields,
   updateFormField,
+  tenants,
+  requestMfaRetry,
   onItflowSetupCompleted
 }) => {
   const [showItflowWizard, setShowItflowWizard] = useState(false);
@@ -277,6 +280,8 @@ export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabPr
         )}
         <SsoRoleMappingSection />
       </div>
+
+      <ScimProvisioningSection tenants={tenants} requestMfaRetry={requestMfaRetry} />
 
       {/* OEM Warranty Lookup API Keys Card */}
       <div className="glass-card" id="oem-warranty-api-card">

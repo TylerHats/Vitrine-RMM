@@ -25,6 +25,7 @@ import { dispatchScheduledQbrReportsIfDue } from '../reports/qbrPdf.js';
 import { evaluateScheduledAgentUpdates } from '../updater/agentRollout.js';
 import { addItflowTicketNote, getItflowRuntimeConfig, pullItflowTicketUpdates, syncAllItflowAssets } from '../itflow/index.js';
 import { anchorAuditChainTip } from '../audit/index.js';
+import { sweepExpiredJitElevationGrants } from '../compliance/jitElevation.js';
 import { parseUtcSqlTimestampMs } from '../../utils/time.js';
 
 let fastTimer: ReturnType<typeof setInterval> | null = null;
@@ -1141,6 +1142,11 @@ export function startScheduler(): void {
       await runMaintenanceAndLifecycleTick({ nonBlockingBackground: true });
     } catch {
       // Never crash daemon on background tick error
+    }
+    try {
+      sweepExpiredJitElevationGrants();
+    } catch {
+      // Never crash daemon on JIT sweep error
     } finally {
       tickInProgress = false;
     }

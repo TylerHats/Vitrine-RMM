@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { ArrowRight, Sliders, Edit3, X, Clock, KeyRound, ShieldCheck, Database, Zap, Plus, Trash2, Bell, AlertCircle, Upload, Monitor } from 'lucide-react';
-import { Policy, Device, Tenant, ConditionAlertRule, BackupPolicy, AuthUser, TrayMenuItem, TrayMenuItemType, BannerConfig, RbacUser, CustomFieldDefinition } from '../types/index.js';
+import { Policy, Device, Tenant, ConditionAlertRule, BackupPolicy, AuthUser, TrayMenuItem, TrayMenuItemType, BannerConfig, BlankScreenHoldTheme, RbacUser, CustomFieldDefinition } from '../types/index.js';
 import {
   fetchPolicies,
   updatePolicy,
@@ -10,6 +10,8 @@ import {
   fetchEffectiveDevicePolicy,
   fetchBackupPolicies,
   uploadPolicyTrayIcon,
+  uploadPolicyHoldThemeVideo,
+  deletePolicyHoldThemeVideo,
   fetchUsers,
   fetchCustomFields
 } from '../services/api.js';
@@ -149,6 +151,24 @@ function parseSnoozeCsv(raw: string): number[] {
     .filter((n) => Number.isFinite(n) && n >= 5);
 }
 
+function parseHoldThemeFromPolicy(p: Policy | null): BlankScreenHoldTheme | null {
+  if (!p) return null;
+  if (p.blank_screen_theme && typeof p.blank_screen_theme === 'object') {
+    return p.blank_screen_theme;
+  }
+  if (typeof p.blank_screen_theme_json === 'string' && p.blank_screen_theme_json.trim() !== '') {
+    try {
+      const parsed = JSON.parse(p.blank_screen_theme_json);
+      if (parsed && typeof parsed === 'object') {
+        return parsed as BlankScreenHoldTheme;
+      }
+    } catch {
+      // Ignore malformed hold theme JSON
+    }
+  }
+  return null;
+}
+
 export const PoliciesView: React.FC<PoliciesViewProps> = ({
   devices,
   tenants = [],
@@ -160,6 +180,9 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   const [cropPolicyIconFile, setCropPolicyIconFile] = useState<File | null>(null);
   const [uploadingTrayIcon, setUploadingTrayIcon] = useState(false);
   const [trayIconStatus, setTrayIconStatus] = useState<string | null>(null);
+  const holdThemeVideoInputRef = useRef<HTMLInputElement | null>(null);
+  const [uploadingHoldVideo, setUploadingHoldVideo] = useState(false);
+  const [holdVideoStatus, setHoldVideoStatus] = useState<string | null>(null);
   const [policies, setPolicies] = useState<Policy[]>([]);
   const [backupPolicies, setBackupPolicies] = useState<BackupPolicy[]>([]);
   const [usersList, setUsersList] = useState<RbacUser[]>([]);
@@ -265,6 +288,103 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   };
   const [trayPreviewToast, setTrayPreviewToast] = useState<string | null>(null);
   const [bannerPreviewMode, setBannerPreviewMode] = useState<'notice' | 'reboot_prompt'>('reboot_prompt');
+
+  const DEFAULT_HOLD_THEME: BlankScreenHoldTheme = {
+    mode: 'branded_message',
+    title: 'Remote Maintenance in Progress',
+    message: 'Your IT administrator is currently working on this system. Screen input and display are temporarily hidden.',
+    backgroundColor: '#0b1120',
+    accentColor: '#3b82f6',
+    textColor: '#f8fafc',
+    playAudio: false,
+    loopVideo: true,
+    showMessageOverlay: true
+  };
+  const getEditingHoldTheme = (pol: Policy): BlankScreenHoldTheme => {
+    const existing = parseHoldThemeFromPolicy(pol);
+    return {
+      ...DEFAULT_HOLD_THEME,
+      ...(existing || {})
+    };
+  };
+  const handleUpdateHoldTheme = (patch: Partial<BlankScreenHoldTheme>) => {
+    if (!editingPolicy) return;
+    const nextTheme: BlankScreenHoldTheme = { ...getEditingHoldTheme(editingPolicy), ...patch };
+    const nextOv = Array.from(new Set([...(editingPolicy.overrides || []), 'blank_screen_theme_json']));
+    setEditingPolicy({
+      ...editingPolicy,
+      overrides: nextOv,
+      blank_screen_theme: nextTheme,
+      blank_screen_theme_json: JSON.stringify(nextTheme)
+    });
+  };
+  const handleClearHoldThemeOverride = () => {
+    if (!editingPolicy || editingPolicy.tier === 'global') return;
+    setEditingPolicy({
+      ...editingPolicy,
+      overrides: (editingPolicy.overrides || []).filter((k) => k !== 'blank_screen_theme_json'),
+      blank_screen_theme: null,
+      blank_screen_theme_json: null
+    });
+  };
+  const handleHoldVideoFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (holdThemeVideoInputRef.current) holdThemeVideoInputRef.current.value = '';
+    if (!file || !editingPolicy) return;
+    if (file.size > 25 * 1024 * 1024) {
+      setHoldVideoStatus('Video clip must be 25 MB or smaller.');
+      return;
+    }
+    setUploadingHoldVideo(true);
+    setHoldVideoStatus(null);
+    try {
+      const res = await uploadPolicyHoldThemeVideo(editingPolicy.id, file);
+      if (res.success && res.blank_screen_theme) {
+        const nextOv = Array.from(new Set([...(editingPolicy.overrides || []), 'blank_screen_theme_json']));
+        setEditingPolicy((prev) =>
+          prev
+            ? {
+                ...prev,
+                overrides: nextOv,
+                blank_screen_theme: res.blank_screen_theme || prev.blank_screen_theme,
+                blank_screen_theme_json: res.blank_screen_theme ? JSON.stringify(res.blank_screen_theme) : prev.blank_screen_theme_json
+              }
+            : prev
+        );
+        setHoldVideoStatus(`Uploaded ${res.videoFilename || file.name} (${((res.sizeBytes || file.size) / (1024 * 1024)).toFixed(2)} MB)`);
+      } else {
+        setHoldVideoStatus(res.error || 'Failed to upload Hold Theme video.');
+      }
+    } catch {
+      setHoldVideoStatus('Failed to upload Hold Theme video.');
+    } finally {
+      setUploadingHoldVideo(false);
+    }
+  };
+  const handleRemoveHoldVideo = async () => {
+    if (!editingPolicy) return;
+    setUploadingHoldVideo(true);
+    setHoldVideoStatus(null);
+    try {
+      const res = await deletePolicyHoldThemeVideo(editingPolicy.id);
+      if (res.success) {
+        setEditingPolicy((prev) =>
+          prev
+            ? {
+                ...prev,
+                blank_screen_theme: res.blank_screen_theme || { ...getEditingHoldTheme(prev), mode: 'branded_message', videoUrl: undefined, videoSha256: undefined, videoFilename: undefined },
+                blank_screen_theme_json: res.blank_screen_theme ? JSON.stringify(res.blank_screen_theme) : prev.blank_screen_theme_json
+              }
+            : prev
+        );
+        setHoldVideoStatus('Removed video clip.');
+      } else {
+        setHoldVideoStatus(res.error || 'Failed to remove video.');
+      }
+    } finally {
+      setUploadingHoldVideo(false);
+    }
+  };
 
   const handleTrayIconFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -557,6 +677,15 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         ) {
           ovSet.add('banner_config_json');
         }
+        const curHoldTheme = editingPolicy.blank_screen_theme;
+        if (curHoldTheme === null) {
+          ovSet.delete('blank_screen_theme_json');
+        } else if (curHoldTheme !== undefined) {
+          const origHoldComparable = parseHoldThemeFromPolicy(origPolicy);
+          if (JSON.stringify(curHoldTheme) !== JSON.stringify(origHoldComparable)) {
+            ovSet.add('blank_screen_theme_json');
+          }
+        }
         if (
           editRec.laps_static_password !== undefined &&
           String(editRec.laps_static_password || '') !== '' &&
@@ -652,6 +781,12 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         tray_support_email: editingPolicy.tray_support_email ?? undefined,
         tray_menu_items: isGlobal || ovSet.has('tray_menu_items_json') ? trayItemsToSave : undefined,
         banner_config: isGlobal || ovSet.has('banner_config_json') ? (committedBannerCfg ?? undefined) : undefined,
+        blank_screen_theme:
+          isGlobal || ovSet.has('blank_screen_theme_json')
+            ? getEditingHoldTheme(editingPolicy)
+            : editingPolicy.blank_screen_theme === null
+              ? null
+              : undefined,
         companion_auto_deploy:
           editingPolicy.companion_auto_deploy === undefined || editingPolicy.companion_auto_deploy === null
             ? undefined
@@ -2747,6 +2882,243 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                         </div>
                       </div>
                     </div>
+                  </div>
+                );
+              })()}
+
+              {/* Screen Blanking & Hold Theme Designer */}
+              {(() => {
+                const isGlobalTier = editingPolicy.tier === 'global';
+                const hasCustomHoldTheme =
+                  isGlobalTier ||
+                  Boolean(editingPolicy.blank_screen_theme) ||
+                  (Array.isArray(editingPolicy.overrides) && editingPolicy.overrides.includes('blank_screen_theme_json'));
+                const hTheme = getEditingHoldTheme(editingPolicy);
+                const safeVideoSrc = sanitizeSafeUrl(hTheme.videoUrl, true);
+                return (
+                  <div style={{ background: 'rgba(14, 165, 233, 0.05)', border: '1px solid rgba(14, 165, 233, 0.28)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                      <div>
+                        <span style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-main)' }}>
+                          Screen Blanking &amp; Hold Theme ({editingPolicy.tier.toUpperCase()} Level)
+                        </span>
+                        <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>
+                          Choose what end users see when a technician enables Blank Screen during interactive remote support (solid black, branded card, or looping MP4/WebM clip).
+                        </div>
+                      </div>
+                      {!isGlobalTier && (
+                        <div style={{ display: 'flex', gap: '0.35rem' }}>
+                          {hasCustomHoldTheme ? (
+                            <button
+                              type="button"
+                              className="btn-glass"
+                              style={{ fontSize: '0.71rem', padding: '0.22rem 0.55rem' }}
+                              onClick={handleClearHoldThemeOverride}
+                            >
+                              Reset to Inherit
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn-glass btn-primary"
+                              style={{ fontSize: '0.71rem', padding: '0.22rem 0.55rem' }}
+                              onClick={() => handleUpdateHoldTheme({})}
+                            >
+                              Customize at This Tier
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {!hasCustomHoldTheme ? (
+                      <div style={{ fontSize: '0.76rem', color: 'var(--text-dim)', padding: '0.55rem 0.75rem', background: 'var(--glass-bg)', borderRadius: '6px' }}>
+                        Inheriting Hold Theme from parent policy tier. Click &ldquo;Customize at This Tier&rdquo; to set a client/site/role-specific Hold Theme or video clip.
+                      </div>
+                    ) : (
+                      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.2fr) minmax(0, 1fr)', gap: '0.9rem' }}>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                          <div>
+                            <label className="form-label" style={{ fontSize: '0.68rem', marginBottom: '0.2rem' }}>Hold Theme Mode</label>
+                            <select
+                              id="hold-theme-mode-select"
+                              className="glass-select"
+                              style={{ fontSize: '0.76rem' }}
+                              value={hTheme.mode}
+                              onChange={(e) => handleUpdateHoldTheme({ mode: e.target.value as BlankScreenHoldTheme['mode'] })}
+                            >
+                              <option value="black">Solid Black Screen</option>
+                              <option value="branded_message">Branded Maintenance Card</option>
+                              <option value="video">Video Clip (MP4 / WebM up to 25 MB)</option>
+                            </select>
+                          </div>
+
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '0.45rem' }}>
+                            <label style={{ fontSize: '0.68rem', color: 'var(--text-dim)', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                              <input
+                                type="color"
+                                value={hTheme.backgroundColor || '#0b1120'}
+                                onChange={(e) => handleUpdateHoldTheme({ backgroundColor: e.target.value })}
+                                style={{ width: 28, height: 26, border: 'none', background: 'transparent', cursor: 'pointer' }}
+                              />
+                              <span>Background</span>
+                            </label>
+                            <label style={{ fontSize: '0.68rem', color: 'var(--text-dim)', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                              <input
+                                type="color"
+                                value={hTheme.accentColor || '#3b82f6'}
+                                onChange={(e) => handleUpdateHoldTheme({ accentColor: e.target.value })}
+                                style={{ width: 28, height: 26, border: 'none', background: 'transparent', cursor: 'pointer' }}
+                              />
+                              <span>Accent</span>
+                            </label>
+                            <label style={{ fontSize: '0.68rem', color: 'var(--text-dim)', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                              <input
+                                type="color"
+                                value={hTheme.textColor || '#f8fafc'}
+                                onChange={(e) => handleUpdateHoldTheme({ textColor: e.target.value })}
+                                style={{ width: 28, height: 26, border: 'none', background: 'transparent', cursor: 'pointer' }}
+                              />
+                              <span>Text</span>
+                            </label>
+                          </div>
+
+                          <input
+                            id="hold-theme-title-input"
+                            type="text"
+                            className="glass-input"
+                            style={{ fontSize: '0.78rem', fontWeight: 600 }}
+                            placeholder="Hold Screen Headline"
+                            value={hTheme.title}
+                            onChange={(e) => handleUpdateHoldTheme({ title: e.target.value })}
+                          />
+                          <textarea
+                            id="hold-theme-message-input"
+                            className="glass-input"
+                            rows={2}
+                            style={{ fontSize: '0.75rem', resize: 'vertical' }}
+                            placeholder="Message displayed to user while screen is blanked..."
+                            value={hTheme.message}
+                            onChange={(e) => handleUpdateHoldTheme({ message: e.target.value })}
+                          />
+
+                          {hTheme.mode === 'video' && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', padding: '0.55rem', borderRadius: '6px', background: 'rgba(15, 23, 42, 0.35)', border: '1px solid var(--border-color)' }}>
+                              <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                                <input
+                                  ref={holdThemeVideoInputRef}
+                                  type="file"
+                                  accept="video/mp4,video/webm,.mp4,.webm"
+                                  style={{ display: 'none' }}
+                                  onChange={handleHoldVideoFileSelect}
+                                />
+                                <button
+                                  type="button"
+                                  id="hold-theme-upload-video-btn"
+                                  className="btn-glass"
+                                  disabled={uploadingHoldVideo}
+                                  style={{ fontSize: '0.73rem', padding: '0.26rem 0.6rem' }}
+                                  onClick={() => holdThemeVideoInputRef.current?.click()}
+                                >
+                                  <Upload size={12} />
+                                  <span>{uploadingHoldVideo ? 'Uploading...' : hTheme.videoUrl ? 'Replace Video' : 'Upload MP4 / WebM'}</span>
+                                </button>
+                                {hTheme.videoUrl && (
+                                  <button
+                                    type="button"
+                                    className="btn-glass"
+                                    disabled={uploadingHoldVideo}
+                                    style={{ fontSize: '0.73rem', padding: '0.26rem 0.6rem', color: '#f87171' }}
+                                    onClick={handleRemoveHoldVideo}
+                                  >
+                                    <Trash2 size={12} />
+                                    <span>Remove</span>
+                                  </button>
+                                )}
+                                <span style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>
+                                  {holdVideoStatus || (hTheme.videoFilename ? `Active clip: ${hTheme.videoFilename}` : 'Max 25 MB (MP4 / WebM)')}
+                                </span>
+                              </div>
+                              <div style={{ display: 'flex', gap: '0.85rem', flexWrap: 'wrap', fontSize: '0.73rem', color: 'var(--text-main)' }}>
+                                <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={hTheme.playAudio}
+                                    onChange={(e) => handleUpdateHoldTheme({ playAudio: e.target.checked })}
+                                  />
+                                  <span>Play Audio</span>
+                                </label>
+                                <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={hTheme.loopVideo}
+                                    onChange={(e) => handleUpdateHoldTheme({ loopVideo: e.target.checked })}
+                                  />
+                                  <span>Loop Clip</span>
+                                </label>
+                                <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={hTheme.showMessageOverlay}
+                                    onChange={(e) => handleUpdateHoldTheme({ showMessageOverlay: e.target.checked })}
+                                  />
+                                  <span>Show Message Overlay</span>
+                                </label>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Live Hold Theme Preview */}
+                        <div
+                          style={{
+                            borderRadius: '8px',
+                            background: hTheme.mode === 'black' ? '#000000' : hTheme.backgroundColor || '#0b1120',
+                            color: hTheme.textColor || '#f8fafc',
+                            border: `1px solid ${hTheme.accentColor || '#3b82f6'}`,
+                            minHeight: '190px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            padding: '0.75rem',
+                            position: 'relative',
+                            overflow: 'hidden'
+                          }}
+                        >
+                          {hTheme.mode === 'black' ? (
+                            <span style={{ fontSize: '0.72rem', color: '#64748b' }}>Solid black screen shown to local user</span>
+                          ) : hTheme.mode === 'video' && safeVideoSrc ? (
+                            <>
+                              <video
+                                key={safeVideoSrc}
+                                src={safeVideoSrc}
+                                controls
+                                muted={!hTheme.playAudio}
+                                loop={hTheme.loopVideo}
+                                style={{ width: '100%', maxHeight: '155px', borderRadius: '6px', background: '#000' }}
+                              />
+                              {hTheme.showMessageOverlay && (
+                                <div style={{ marginTop: '0.45rem', padding: '0.35rem 0.65rem', borderRadius: '6px', background: 'rgba(0,0,0,0.65)', borderTop: `2px solid ${hTheme.accentColor}`, textAlign: 'center', width: '100%' }}>
+                                  <div style={{ fontSize: '0.75rem', fontWeight: 700 }}>{hTheme.title}</div>
+                                  <div style={{ fontSize: '0.67rem', opacity: 0.9 }}>{hTheme.message}</div>
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            <div style={{ borderTop: `4px solid ${hTheme.accentColor || '#3b82f6'}`, padding: '0.85rem', textAlign: 'center', width: '100%' }}>
+                              <div style={{ fontSize: '0.92rem', fontWeight: 700, marginBottom: '0.35rem' }}>{hTheme.title}</div>
+                              <div style={{ fontSize: '0.74rem', opacity: 0.9, lineHeight: 1.45 }}>{hTheme.message}</div>
+                              {hTheme.mode === 'video' && !safeVideoSrc && (
+                                <div style={{ marginTop: '0.5rem', fontSize: '0.68rem', color: hTheme.accentColor }}>
+                                  (Upload an MP4/WebM clip to enable video playback — card shown as fallback)
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })()}

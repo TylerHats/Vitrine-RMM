@@ -29,6 +29,7 @@ export type DeviceDetailTab =
   | 'hardware'
   | 'history'
   | 'software'
+  | 'compliance'
   | 'attributes'
   | 'chat';
 

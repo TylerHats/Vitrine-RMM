@@ -1,6 +1,6 @@
 {
   "name": "vitrine-rmm-backend",
-  "version": "3.4.2",
+  "version": "3.5.0",
   "type": "module",
   "description": "Backend control plane and native WSS agent platform for Vitrine RMM",
   "main": "dist/server.js",
@@ -20,6 +20,7 @@
     "@fastify/cors": "^11.4.3",
     "@fastify/rate-limit": "^10.3.0",
     "@fastify/websocket": "^11.3.8",
+    "@simplewebauthn/server": "^13.3.3",
     "better-sqlite3": "^11.8.1",
     "fastify": "^5.12.8",
     "nodemailer": "^10.6.5",

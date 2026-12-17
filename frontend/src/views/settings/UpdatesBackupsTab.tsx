@@ -236,7 +236,7 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
     const prev = updaterStatus?.lastCompletedUpdate;
     requestConfirm({
       title: 'Roll Back Last Server Update',
-      description: `Roll back from v${updaterStatus?.installedVersion || '3.4.2'} (${updaterStatus?.installedCommit || 'HEAD'}) to ${prev?.from_version ? `v${prev.from_version} ` : ''}(${prev?.from_commit || 'previous commit'})${prev?.backup_id ? ` and restore backup ${prev.backup_id}` : ''}?`,
+      description: `Roll back from v${updaterStatus?.installedVersion || '3.5.0'} (${updaterStatus?.installedCommit || 'HEAD'}) to ${prev?.from_version ? `v${prev.from_version} ` : ''}(${prev?.from_commit || 'previous commit'})${prev?.backup_id ? ` and restore backup ${prev.backup_id}` : ''}?`,
       confirmLabel: 'Execute Rollback',
       variant: 'danger',
       onConfirm: () => executeManualRollback()
@@ -458,7 +458,7 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
                 Control Plane (Server &amp; Web UI) Self-Update Engine &amp; Watchdog Auto-Rollback
               </h3>
               <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0.2rem 0 0 0' }}>
-                Installed Version: <strong>v{updaterStatus?.installedVersion || formData.installed_version || '3.4.2'}</strong> • Revision:{' '}
+                Installed Version: <strong>v{updaterStatus?.installedVersion || formData.installed_version || '3.5.0'}</strong> • Revision:{' '}
                 <code>{updaterStatus?.installedCommit || formData.installed_commit || 'release'}</code> • Data Format:{' '}
                 <code>v{backupStorage.currentAppSchemaVersion}</code> • Mode:{' '}
                 <strong>

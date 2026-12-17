@@ -289,6 +289,22 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
                     : ''}
                 </span>
               )}
+              {device.cis_score_pct !== null && device.cis_score_pct !== undefined && (
+                <span
+                  className={`status-pill ${
+                    device.cis_score_pct >= 80
+                      ? 'status-online'
+                      : device.cis_score_pct >= 50
+                        ? 'status-reboot'
+                        : 'status-critical'
+                  }`}
+                  style={{ fontSize: '0.72rem' }}
+                  title={device.cis_benchmark_id ? `CIS Benchmark: ${device.cis_benchmark_id}` : 'CIS Level 1 Score'}
+                >
+                  <ShieldCheck size={12} style={{ marginRight: '3px' }} />
+                  CIS L1: {device.cis_score_pct}%
+                </span>
+              )}
             </div>
 
             <div

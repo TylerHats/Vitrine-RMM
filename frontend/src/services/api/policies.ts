@@ -524,6 +524,43 @@ export async function uploadPolicyTrayIcon(
   });
 }
 
+export async function uploadPolicyHoldThemeVideo(
+  policyId: string,
+  file: File
+): Promise<{
+  success: boolean;
+  videoUrl?: string;
+  videoSha256?: string;
+  videoFilename?: string;
+  sizeBytes?: number;
+  blank_screen_theme?: import('../../types/index.js').BlankScreenHoldTheme;
+  error?: string;
+}> {
+  return requestJson(`/policies/${encodeURIComponent(policyId)}/hold-theme-video`, {
+    method: 'POST',
+    body: file,
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'X-Filename': file.name
+    },
+    returnErrorPayload: true,
+    timeoutMs: 90000
+  });
+}
+
+export async function deletePolicyHoldThemeVideo(
+  policyId: string
+): Promise<{
+  success: boolean;
+  blank_screen_theme?: import('../../types/index.js').BlankScreenHoldTheme;
+  error?: string;
+}> {
+  return requestJson(`/policies/${encodeURIComponent(policyId)}/hold-theme-video`, {
+    method: 'DELETE',
+    returnErrorPayload: true
+  });
+}
+
 export async function fetchScriptVersions(scriptId: string): Promise<{
   success: boolean;
   scriptId: string;

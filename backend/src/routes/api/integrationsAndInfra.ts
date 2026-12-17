@@ -2145,11 +2145,22 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
     const now = new Date();
     const currentQuarter = Math.floor(now.getMonth() / 3) + 1;
 
+    const cisRows = db
+      .prepare(`SELECT cis_score_pct FROM devices ${activeWhere} AND cis_score_pct IS NOT NULL`)
+      .all(...params) as Array<{ cis_score_pct: number }>;
+    const cisScannedDevices = cisRows.length;
+    const cisCompliancePct =
+      cisScannedDevices > 0
+        ? Number((cisRows.reduce((acc, r) => acc + Number(r.cis_score_pct || 0), 0) / cisScannedDevices).toFixed(1))
+        : null;
+
     return {
       tenantName,
       reportDate: now.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }),
       quarter: `Q${currentQuarter} ${now.getFullYear()} Executive Review`,
       fleetHealthScore: compositeScore,
+      cisCompliancePct,
+      cisScannedDevices,
       totalManagedEndpoints: totalDevices,
       endpointAvailability: `${availPct.toFixed(1)}%`,
       patchCompliance: `${patchPct.toFixed(1)}%`,
