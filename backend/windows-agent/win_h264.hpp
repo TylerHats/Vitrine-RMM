@@ -6,7 +6,7 @@
 #include <mfobjects.h>
 #include <mftransform.h>
 #include <mferror.h>
-#include <codecapi.h>
+#include <oaidl.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -34,6 +34,16 @@ static const GUID kMfSampleExtensionCleanPoint = {0x9cdf01d8, 0xa0f0, 0x43ba, {0
 static const GUID kCodecApiAvLowLatencyMode = {0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
 static const GUID kCodecApiAvEncVideoForceKeyFrame = {0x398c1b98, 0x8353, 0x475a, {0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45}};
 static const GUID kCodecApiAvEncMpvGopSize = {0x95f31b26, 0x95a4, 0x41aa, {0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}};
+
+struct IVitrineCodecApi : public IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE IsSupported(const GUID* Api) = 0;
+  virtual HRESULT STDMETHODCALLTYPE IsModifiable(const GUID* Api) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetParameterRange(const GUID* Api, VARIANT* ValueMin, VARIANT* ValueMax, VARIANT* SteppingDelta) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetParameterValues(const GUID* Api, VARIANT** Values, ULONG* ValuesCount) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetDefaultValue(const GUID* Api, VARIANT* Value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetValue(const GUID* Api, VARIANT* Value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetValue(const GUID* Api, VARIANT* Value) = 0;
+};
 
 struct DynamicMfApi {
   HMODULE hMfPlat = nullptr;
@@ -138,7 +148,7 @@ class WinH264Encoder {
       return false;
     }
 
-    ICodecAPI* codecApi = nullptr;
+    IVitrineCodecApi* codecApi = nullptr;
     if (SUCCEEDED(encoder->QueryInterface(kIidICodecApi, reinterpret_cast<void**>(&codecApi))) && codecApi) {
       VARIANT vLow{};
       vLow.vt = VT_BOOL;
@@ -217,7 +227,7 @@ class WinH264Encoder {
 
   void requestKeyFrame() {
     if (!initialized || !encoder) return;
-    ICodecAPI* codecApi = nullptr;
+    IVitrineCodecApi* codecApi = nullptr;
     if (SUCCEEDED(encoder->QueryInterface(kIidICodecApi, reinterpret_cast<void**>(&codecApi))) && codecApi) {
       VARIANT vKf{};
       vKf.vt = VT_UI4;
