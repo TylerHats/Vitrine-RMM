@@ -2578,6 +2578,7 @@ inline bool executeAgentTask(
       }
       return true;
     };
+#ifndef __APPLE__
     auto sanitizeSlug = [](const std::string& u) {
       std::string out;
       for (char c : u) {
@@ -2586,6 +2587,7 @@ inline bool executeAgentTask(
       }
       return out;
     };
+#endif
     std::string grantId = payload.getStr("jitGrantId");
     std::string uname = trimStr(payload.getStr("username"));
     if (grantId.empty() || !isValidPosixJitUser(uname)) {
@@ -2727,6 +2729,7 @@ inline void sweepExpiredJitGrantsPosix(const std::string& baseDir) {
   int64_t nowEpoch = static_cast<int64_t>(std::time(nullptr));
   std::vector<JsonVal> keep;
   bool changed = false;
+#ifndef __APPLE__
   auto sanitizeSlug = [](const std::string& u) {
     std::string out;
     for (char c : u) {
@@ -2735,6 +2738,7 @@ inline void sweepExpiredJitGrantsPosix(const std::string& baseDir) {
     }
     return out;
   };
+#endif
   for (auto& g : arr.arrVal) {
     if (g.type != JsonVal::J_OBJ) { changed = true; continue; }
     int64_t exp = g.getInt("expiresAtEpochSec", 0);

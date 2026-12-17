@@ -3205,8 +3205,22 @@ finally:
           std::string ext = (hintName.size() >= 5 && hintName.compare(hintName.size() - 5, 5, ".webm") == 0) ? ".webm" : ".mp4";
           std::string targetPath = macCapDir + "/hold-theme-" + videoSha + ext;
           auto verifyCachedFile = [&](const std::string& p) -> bool {
+            int rfd = ::open(p.c_str(), O_RDONLY | O_NOFOLLOW);
+            if (rfd < 0) return false;
             std::string raw;
-            if (!readFileLimited(p, raw, 32 * 1024 * 1024) || raw.empty()) return false;
+            char buf[65536];
+            ssize_t n = 0;
+            bool okRead = true;
+            while ((n = ::read(rfd, buf, sizeof(buf))) > 0) {
+              if (raw.size() + static_cast<size_t>(n) > 32U * 1024U * 1024U) {
+                okRead = false;
+                break;
+              }
+              raw.append(buf, static_cast<size_t>(n));
+            }
+            if (n < 0) okRead = false;
+            ::close(rfd);
+            if (!okRead || raw.empty()) return false;
             std::string got;
             return sha256DigestHex(reinterpret_cast<const uint8_t*>(raw.data()), raw.size(), got) &&
                    toLowerAscii(got) == videoSha;
