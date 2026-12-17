@@ -275,21 +275,16 @@ final class MacPrivacyController {
       stateLock.unlock()
       let thread = Thread { [weak self] in
         guard let self = self else { return }
-        let mask: CGEventMask =
-          (1 << CGEventType.keyDown.rawValue) |
-          (1 << CGEventType.keyUp.rawValue) |
-          (1 << CGEventType.flagsChanged.rawValue) |
-          (1 << CGEventType.leftMouseDown.rawValue) |
-          (1 << CGEventType.leftMouseUp.rawValue) |
-          (1 << CGEventType.leftMouseDragged.rawValue) |
-          (1 << CGEventType.rightMouseDown.rawValue) |
-          (1 << CGEventType.rightMouseUp.rawValue) |
-          (1 << CGEventType.rightMouseDragged.rawValue) |
-          (1 << CGEventType.otherMouseDown.rawValue) |
-          (1 << CGEventType.otherMouseUp.rawValue) |
-          (1 << CGEventType.otherMouseDragged.rawValue) |
-          (1 << CGEventType.mouseMoved.rawValue) |
-          (1 << CGEventType.scrollWheel.rawValue)
+        let blockedTypes: [CGEventType] = [
+          .keyDown, .keyUp, .flagsChanged,
+          .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+          .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+          .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+          .mouseMoved, .scrollWheel
+        ]
+        let mask: CGEventMask = blockedTypes.reduce(CGEventMask(0)) { acc, ev in
+          acc | (CGEventMask(1) << CGEventMask(ev.rawValue))
+        }
 
         let cb: CGEventTapCallBack = { _, type, event, refcon in
           guard let ptr = refcon else { return Unmanaged.passUnretained(event) }
