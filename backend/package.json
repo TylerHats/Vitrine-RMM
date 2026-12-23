@@ -16,17 +16,17 @@
     "setup-code": "node dist/cli/setupCode.js"
   },
   "dependencies": {
-    "@fastify/compress": "^9.3.1",
+    "@fastify/compress": "^9.4.2",
     "@fastify/cors": "^11.4.3",
     "@fastify/rate-limit": "^10.3.0",
     "@fastify/websocket": "^11.3.8",
     "@simplewebauthn/server": "^13.3.3",
     "better-sqlite3": "^11.8.1",
-    "fastify": "^5.12.8",
-    "nodemailer": "^10.6.5",
+    "fastify": "^5.12.10",
+    "nodemailer": "^10.6.7",
     "pdfkit": "^0.21.0",
     "resedit": "^3.1.1",
-    "ws": "^8.23.1"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",
@@ -34,7 +34,7 @@
     "@types/nodemailer": "^8.0.2",
     "@types/pdfkit": "^0.17.7",
     "@types/ws": "^8.5.14",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^5.7.3"
   }
 }
