@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>Modern, glassmorphic self-hosted RMM with native WSS Remote Control &amp; Ghost Sessions — zero MeshCentral dependency.</strong><br/>
+  <strong>Modern, glassmorphic self-hosted RMM with native WSS Remote Control &amp; Ghost Sessions.</strong><br/>
   Modular enterprise MSP platform featuring OpenID Connect (PKCE) SSO, 22-permission RBAC &amp; scoped API keys, **Super-Admin-Configurable Dual-Control (Four-Eyes) Approval Workflows**, HMAC-SHA256 hash-chained audit logs with **WORM SIEM Streaming &amp; External Chain Anchoring**, **Streaming V3 Backups (`VRMMENC2`)**, SQLite **FTS5** instant search, server-enforced two-way remote consent &amp; role/lock-screen bypass controls, encrypted OEM Hardware Warranty APIs, native ConPTY/POSIX PTY multi-tab terminals &amp; pop-out windows, Win32/Xvfb/macOS Ghost Sessions with server-side WebM recording, Wayland ScreenCast remote desktop, 4-tier cascading policy &amp; visual tray/banner designers, per-site relay agents, Redfish/SNMP/Hypervisor orchestration, restic backups, server-side PDF QBRs, and universal macOS CI builds.
 </p>
 
