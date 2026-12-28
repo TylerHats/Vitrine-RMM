@@ -951,8 +951,8 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
 
       const ext = isMp4 ? '.mp4' : '.webm';
       const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-      const safeSlug = id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'policy';
-      const outFilename = `ht-${safeSlug}-${sha256.slice(0, 12)}${ext}`;
+      const policyHash = crypto.createHash('sha256').update(String(existing.id)).digest('hex').slice(0, 12);
+      const outFilename = `ht-${policyHash}-${sha256.slice(0, 12)}${ext}`;
       let decodedRawName = rawFilename || `hold-theme${ext}`;
       try {
         decodedRawName = decodeURIComponent(decodedRawName);

@@ -1562,7 +1562,7 @@ finally:
     }
   }
 
-  static void injectMacOsInput(const InboundEv& ev, int fbW, int fbH, const CGRect* targetBounds = nullptr) {
+  void injectMacOsInput(const InboundEv& ev, int fbW, int fbH, const CGRect* targetBounds = nullptr) {
     if (ev.kind == "clipboard" && !ev.text.empty()) {
       int pfd[2]{-1, -1};
       if (::pipe(pfd) == 0) {
