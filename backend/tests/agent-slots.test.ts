@@ -376,7 +376,7 @@ test('3. Manual slot uploads validate binary magic/tar safety, override resolver
   assert.equal(slotsMod.getActiveAgentSlotVersion('linux'), '3.4.5');
   assert.equal(slotsMod.getActiveAgentSlotVersion('macos'), '3.3.0');
   assert.ok(
-    linBuilderMod.resolveCompiledPosixBinaryPath('linux', 'amd64', false)?.includes(path.join('agent-slots', 'linux'))
+    linBuilderMod.resolveCompiledPosixBinaryPath('linux-desktop', 'amd64')?.includes(path.join('agent-slots', 'linux'))
   );
   const macRes = await macBuilderMod.resolveCompiledMacosArtifacts();
   assert.ok(macRes.agentBuffer && Buffer.compare(macRes.agentBuffer, macAgentBuf) === 0);
@@ -428,7 +428,7 @@ test('4. Per-OS OTA manifests, check-ins, and macOS legacy cache avoid false mis
   const macRow = dbMod.db.prepare('SELECT * FROM devices WHERE id = ?').get('dev-mac-330') as any;
   const macRes = checkinMod.processAgentCheckin(
     macRow,
-    { hostname: 'MAC-330-OK', osType: 'macos', companionVersion: '3.3.0', agentProtocolVersion: 2 },
+    { hostname: 'MAC-330-OK', osType: 'macos', companionVersion: '3.3.0', protocolVersion: 2 },
     '127.0.0.1',
     'http'
   );
@@ -437,7 +437,7 @@ test('4. Per-OS OTA manifests, check-ins, and macOS legacy cache avoid false mis
 
   const macOldRes = checkinMod.processAgentCheckin(
     macRow,
-    { hostname: 'MAC-330-OK', osType: 'macos', companionVersion: '3.2.0', agentProtocolVersion: 2 },
+    { hostname: 'MAC-330-OK', osType: 'macos', companionVersion: '3.2.0', protocolVersion: 2 },
     '127.0.0.1',
     'http'
   );
@@ -448,7 +448,7 @@ test('4. Per-OS OTA manifests, check-ins, and macOS legacy cache avoid false mis
   const linRow = dbMod.db.prepare('SELECT * FROM devices WHERE id = ?').get('dev-lin-330') as any;
   const linRes = checkinMod.processAgentCheckin(
     linRow,
-    { hostname: 'LNX-330-UPG', osType: 'linux', companionVersion: '3.3.0', agentProtocolVersion: 2 },
+    { hostname: 'LNX-330-UPG', osType: 'linux', companionVersion: '3.3.0', protocolVersion: 2 },
     '127.0.0.1',
     'http'
   );

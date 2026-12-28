@@ -555,9 +555,22 @@ export class AgentSocketHub {
     dl.expectedSeq += 1;
 
     if (payload.length > 0) {
+      const nextReceived = dl.receivedBytes + payload.length;
+      if (dl.rangeLength !== undefined && dl.rangeLength >= 0 && nextReceived > dl.rangeLength) {
+        this.failDownloadTransfer(transferId, new VftTransferError('VFT1 download exceeded requested range length', false));
+        return;
+      }
+      if (dl.expectedSize !== null && dl.expectedSize >= 0 && dl.rangeLength === undefined && nextReceived > dl.expectedSize) {
+        this.failDownloadTransfer(transferId, new VftTransferError('VFT1 download exceeded declared file size', false));
+        return;
+      }
+      if (dl.stream.readableLength + payload.length > 8 * 1024 * 1024) {
+        this.failDownloadTransfer(transferId, new VftTransferError('VFT1 agent ignored flow-control credits (buffer overflow)', false));
+        return;
+      }
       dl.hash.update(payload);
       dl.expectedOffset += BigInt(payload.length);
-      dl.receivedBytes += payload.length;
+      dl.receivedBytes = nextReceived;
       dl.uncreditedChunks += 1;
       dl.uncreditedBytes += payload.length;
       const wantMore = dl.stream.push(payload);

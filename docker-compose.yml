@@ -36,7 +36,7 @@ services:
       - no-new-privileges:true
     read_only: true
     tmpfs:
-      - /tmp:size=256m,nosuid,nodev
+      - /tmp:size=256m,nosuid,nodev,noexec
     pids_limit: 256
     mem_limit: 2g
     healthcheck:

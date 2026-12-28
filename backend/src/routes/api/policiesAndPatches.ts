@@ -987,8 +987,8 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
       if (!outPath.startsWith(resolvedRoot + path.sep) || !tmpPath.startsWith(resolvedRoot + path.sep)) {
         return reply.status(400).send({ error: 'Invalid hold theme output path.' });
       }
-      fs.writeFileSync(tmpPath, buf, { mode: 0o644 });
-      fs.renameSync(tmpPath, outPath);
+      await fs.promises.writeFile(tmpPath, buf, { mode: 0o644 });
+      await fs.promises.rename(tmpPath, outPath);
 
       const videoUrl = `/api/hold-themes/media/${outFilename}`;
       const nextTheme = {
@@ -1072,31 +1072,33 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
       return reply.status(404).send({ error: 'Hold theme video not found.' });
     }
 
-    // Enforce tenant ownership of the policy referencing this hold-theme video clip
+    // Enforce tenant ownership of the policy referencing this hold-theme video clip (fail closed for orphaned files)
     const expectedUrl = `/api/hold-themes/media/${filename}`;
+    const escapedUrlLike = expectedUrl.replace(/[\\%_]/g, '\\$&');
     const ownerPolicies = db
-      .prepare('SELECT id, tier, target_id FROM policies WHERE blank_screen_theme_json LIKE ?')
-      .all(`%${expectedUrl}%`) as Array<{ id: string; tier: string; target_id: string | null }>;
-    if (ownerPolicies.length > 0) {
-      const isSharedScope = ownerPolicies.some(
-        (p) => p.tier === 'global' || p.tier === 'role' || p.tier === 'quicksupport'
-      );
-      if (!isSharedScope) {
-        const ownerTenantIds = new Set<string>();
-        for (const p of ownerPolicies) {
-          const tid = resolvePolicyTenantId(p.tier, p.target_id);
-          if (tid) ownerTenantIds.add(tid);
+      .prepare("SELECT id, tier, target_id FROM policies WHERE blank_screen_theme_json LIKE ? ESCAPE '\\'")
+      .all(`%${escapedUrlLike}%`) as Array<{ id: string; tier: string; target_id: string | null }>;
+    if (ownerPolicies.length === 0) {
+      return reply.status(404).send({ error: 'Hold theme video is not associated with any active policy.' });
+    }
+    const isSharedScope = ownerPolicies.some(
+      (p) => p.tier === 'global' || p.tier === 'role' || p.tier === 'quicksupport'
+    );
+    if (!isSharedScope) {
+      const ownerTenantIds = new Set<string>();
+      for (const p of ownerPolicies) {
+        const tid = resolvePolicyTenantId(p.tier, p.target_id);
+        if (tid) ownerTenantIds.add(tid);
+      }
+      if (agentAuth.valid) {
+        const devTenantId = String(agentAuth.device?.tenant_id || '');
+        if (!devTenantId || !ownerTenantIds.has(devTenantId)) {
+          return reply.status(403).send({ error: 'Forbidden: hold theme media belongs to another client tenant.' });
         }
-        if (agentAuth.valid) {
-          const devTenantId = String(agentAuth.device?.tenant_id || '');
-          if (!devTenantId || !ownerTenantIds.has(devTenantId)) {
-            return reply.status(403).send({ error: 'Forbidden: hold theme media belongs to another client tenant.' });
-          }
-        } else if (request.auth?.user) {
-          const allowed = Array.from(ownerTenantIds).some((tid) => canUserAccessTenant(request.auth?.user, tid));
-          if (!allowed) {
-            return reply.status(403).send({ error: 'Forbidden: hold theme media belongs to another client tenant.' });
-          }
+      } else if (request.auth?.user) {
+        const allowed = Array.from(ownerTenantIds).some((tid) => canUserAccessTenant(request.auth?.user, tid));
+        if (!allowed) {
+          return reply.status(403).send({ error: 'Forbidden: hold theme media belongs to another client tenant.' });
         }
       }
     }

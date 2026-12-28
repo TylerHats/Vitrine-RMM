@@ -2462,7 +2462,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       WaitForSingleObject(job->hThread, 3000);
       CloseHandle(job->hThread);
     }
-    delete job;
+    job->release();
   }
   st.bgJobs.clear();
   if (st.currentIcon) DestroyIcon(st.currentIcon);

@@ -959,7 +959,12 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
         | undefined;
       return row?.id || null;
     },
-    resolveVerifiedUserId: (req: FastifyRequest) => extractAuthContext(req)?.user?.id || null
+    resolveVerifiedUserId: (req: FastifyRequest) => {
+      if (req.auth === undefined) {
+        req.auth = extractAuthContext(req);
+      }
+      return req.auth?.user?.id || null;
+    }
   });
 
   // ============================================================================
@@ -1004,33 +1009,8 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       }
     }
 
-    request.auth = extractAuthContext(request);
-
-    const rawAgentHeader = request.headers['x-vitrine-agent-token'];
-    const rawAgentTok = String((Array.isArray(rawAgentHeader) ? rawAgentHeader[0] : rawAgentHeader) || '').trim();
-    // Only key agent rate buckets by a verified enrolled device token hash so random headers cannot bypass IP throttling.
-    let verifiedAgentToken: string | null = null;
-    if (rawAgentTok && (pathname.startsWith('/api/agent/') || /^\/api\/software-packages\/[^/]+\/download$/.test(pathname))) {
-      try {
-        const tokHash = computeAgentTokenHash(rawAgentTok);
-        const found = db.prepare('SELECT id FROM devices WHERE agent_token_hash = ? LIMIT 1').get(tokHash);
-        if (found) verifiedAgentToken = rawAgentTok;
-      } catch {
-        verifiedAgentToken = null;
-      }
-    }
-    const globalRate = checkGlobalApiRateLimit({
-      pathname,
-      ip: request.ip || 'unknown',
-      authUserId: request.auth?.user?.id || null,
-      agentToken: verifiedAgentToken
-    });
-    if (!globalRate.allowed) {
-      reply.header('Retry-After', String(globalRate.retryAfterSec));
-      return reply.status(429).send({
-        error: 'Too many requests. Please slow down and try again shortly.',
-        retryAfterSec: globalRate.retryAfterSec
-      });
+    if (request.auth === undefined) {
+      request.auth = extractAuthContext(request);
     }
 
     // Explicitly scoped public or agent-token endpoints (each enforces its own token/rate-limit check inside its handler)

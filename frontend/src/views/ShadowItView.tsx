@@ -59,9 +59,14 @@ export const ShadowItView: React.FC<ShadowItViewProps> = ({ selectedTenantId = '
     setNoticeIsError(false);
     try {
       const res = await scanShadowIt(selectedTenantId);
+      if (!res || (res as { success?: boolean }).success === false) {
+        setNoticeIsError(true);
+        setNotice(`Shadow IT scan failed: ${(res as { error?: string })?.error || 'Request failed'}`);
+        return;
+      }
       setDetections((res.detections || []) as unknown as ShadowItDetection[]);
       setNoticeIsError(false);
-      setNotice(`Scanned ${res.scannedDevices} active endpoint(s) — flagged ${res.flaggedCount} new unapproved tool(s).`);
+      setNotice(`Scanned ${res.scannedDevices ?? 0} active endpoint(s) — flagged ${res.flaggedCount ?? 0} new unapproved tool(s).`);
     } catch (err: unknown) {
       setNoticeIsError(true);
       setNotice(`Shadow IT scan failed: ${err instanceof Error ? err.message : 'Request failed'}`);

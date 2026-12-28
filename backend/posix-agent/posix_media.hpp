@@ -1353,12 +1353,12 @@ finally:
         waitOrKillChild(pid, 400, false);
         pid = -1;
       }
+      if (readerThread.joinable()) {
+        readerThread.join();
+      }
       if (outFd >= 0) {
         ::close(outFd);
         outFd = -1;
-      }
-      if (readerThread.joinable()) {
-        readerThread.join();
       }
       width = 0;
       height = 0;
@@ -2644,6 +2644,20 @@ finally:
         pyBin.c_str(), "-I", "-u", "-c", wScript.c_str(),
         fpsStr.c_str(), maxWStr.c_str(), qualStr.c_str(), monStr.c_str(), codecStr.c_str(), curStr.c_str(), nullptr};
 
+    std::vector<gid_t> supGroups;
+    if (::geteuid() == 0 && targetUid != 0 && !uName.empty()) {
+      int ngroups = 64;
+      supGroups.resize(static_cast<size_t>(ngroups), targetGid);
+      int gr = ::getgrouplist(uName.c_str(), targetGid, supGroups.data(), &ngroups);
+      if (gr < 0 && ngroups > 0 && ngroups <= 1024) {
+        supGroups.resize(static_cast<size_t>(ngroups));
+        gr = ::getgrouplist(uName.c_str(), targetGid, supGroups.data(), &ngroups);
+      }
+      if (gr >= 0 && ngroups > 0) supGroups.resize(static_cast<size_t>(ngroups));
+      else supGroups.clear();
+      if (supGroups.empty()) supGroups.push_back(targetGid);
+    }
+
     pid_t pid = ::fork();
     if (pid == 0) {
       ::setsid();
@@ -2656,7 +2670,7 @@ finally:
       closeAllFdsFrom(STDERR_FILENO + 1);
 
       if (::geteuid() == 0 && targetUid != 0) {
-        if (!uName.empty() && ::initgroups(uName.c_str(), targetGid) != 0) ::_exit(126);
+        if (!uName.empty() && ::setgroups(static_cast<int>(supGroups.size()), supGroups.data()) != 0) ::_exit(126);
         if (::setgid(targetGid) != 0) ::_exit(126);
         if (::setuid(targetUid) != 0) ::_exit(126);
       }

@@ -76,7 +76,6 @@ function classifyRateBucket(req: FastifyRequest): RateBucket {
 
   if (
     p === '/api/health' ||
-    p.startsWith('/api/proxy-tls/') ||
     p === '/ws/agent' ||
     p === '/api/agent/checkin' ||
     p === '/api/agent/telemetry' ||

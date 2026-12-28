@@ -4,6 +4,7 @@ import util from 'util';
 import zlib from 'zlib';
 import crypto from 'crypto';
 import { invalidateUpdateSigningKeyCache } from '../agent/updateSigning.js';
+import { bumpAuthEpoch } from '../auth/index.js';
 
 const UPDATE_SIGNING_KEY_FILENAME = 'agent-update-signing.key';
 import { PassThrough, Readable, Transform, Writable } from 'stream';
@@ -3178,6 +3179,11 @@ export class BackupService {
         );
       }
 
+      // Purge sessions captured in the backup archive so revoked/logged-out tokens cannot resurrect
+      try {
+        db.prepare('DELETE FROM auth_sessions').run();
+      } catch {}
+
       if (actorSessionRow) {
         const userStillExists = db.prepare('SELECT id FROM users WHERE id = ?').get(actorSessionRow.user_id);
         if (userStillExists) {
@@ -3198,6 +3204,7 @@ export class BackupService {
           );
         }
       }
+      bumpAuthEpoch();
     }
 
     const isUploadedArchive = String(row.trigger_type || '').toLowerCase() === 'uploaded';

@@ -10,7 +10,7 @@ import {
   fetchDeviceResticSnapshotFiles,
   restoreDeviceResticSnapshot
 } from '../services/api.js';
-import { canMutateFleet } from '../utils/permissions.js';
+import { hasPermission } from '../utils/permissions.js';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 
 interface BackupStorageTarget {
@@ -52,7 +52,7 @@ interface BackupsViewProps {
 }
 
 export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenantId = 'all', currentUser }) => {
-  const canMutate = canMutateFleet(currentUser);
+  const canMutate = hasPermission(currentUser, 'backups:manage');
   const [targets, setTargets] = useState<BackupStorageTarget[]>([]);
   const [name, setName] = useState('');
   const [targetType, setTargetType] = useState<'local' | 'smb' | 'nfs' | 's3' | 'rest'>('s3');
@@ -510,7 +510,11 @@ export const BackupsView: React.FC<BackupsViewProps> = ({ devices, selectedTenan
           if (!deleteTargetConfirm || deletingTarget) return;
           setDeletingTarget(true);
           try {
-            await deleteBackupStorageTarget(deleteTargetConfirm.id);
+            const delRes = await deleteBackupStorageTarget(deleteTargetConfirm.id);
+            if ((delRes as { success?: boolean; error?: string })?.success === false) {
+              setNotice(`Error: ${(delRes as { error?: string })?.error || 'Unable to delete backup target.'}`);
+              return;
+            }
             setNotice(`Removed backup storage target "${deleteTargetConfirm.name}".`);
             await load();
           } catch (err: unknown) {

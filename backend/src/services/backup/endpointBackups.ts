@@ -220,7 +220,22 @@ export function createBackupStorageTarget(params: {
     Math.max(1, Number(params.retentionWeekly || 4))
   );
 
-  return db.prepare('SELECT * FROM backup_storage_targets WHERE id = ?').get(id);
+  const r = db.prepare('SELECT * FROM backup_storage_targets WHERE id = ?').get(id) as any;
+  return {
+    id: r.id,
+    tenant_id: r.tenant_id || null,
+    name: r.name,
+    target_type: r.target_type,
+    endpoint_or_path: r.endpoint_or_path,
+    bucket_or_share: r.bucket_or_share || '',
+    username: r.username || '',
+    has_secret: Boolean(r.secret_encrypted),
+    has_restic_password: Boolean(r.restic_password_encrypted),
+    retention_daily: Number(r.retention_daily || 7),
+    retention_weekly: Number(r.retention_weekly || 4),
+    status: r.status || 'Ready',
+    created_at: r.created_at
+  } satisfies BackupStorageTargetRecord;
 }
 
 function getDeviceIsolationSlugs(device: any, target: any): { tenantSlug: string; deviceSlug: string; hostName: string; tenantTag: string } {

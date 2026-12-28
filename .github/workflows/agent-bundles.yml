@@ -81,6 +81,9 @@ jobs:
               TARGET_TAG="$INPUT_TAG"
             elif [ "$INPUT_CHANNEL" = "alpha" ]; then
               TARGET_TAG="alpha-agents"
+            elif [ "$INPUT_CHANNEL" = "stable" ]; then
+              echo "::error::workflow_dispatch with channel=stable requires an explicit release_tag."
+              exit 1
             fi
           elif [ "$EVENT_NAME" = "release" ]; then
             TARGET_TAG="$RELEASE_TAG"

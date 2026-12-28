@@ -61,10 +61,20 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
   const [largeUpload, setLargeUpload] = useState(false);
   const [copiedFix, setCopiedFix] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const activeWsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      try {
+        activeWsRef.current?.close();
+      } catch {
+        // Ignore close errors on unmount
+      }
+      activeWsRef.current = null;
     };
   }, []);
 
@@ -123,6 +133,7 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
         }, 7000);
 
         const ws = new WebSocket(wsUrl);
+        activeWsRef.current = ws;
         ws.binaryType = 'arraybuffer';
         let pingStart = 0;
         let textOk = false;

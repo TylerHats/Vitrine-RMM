@@ -376,6 +376,9 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
   };
 
   const handleUpdateModules = async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
+    }
     const body = (request.body || {}) as Record<string, unknown>;
     const patch = (body.enabled && typeof body.enabled === 'object' ? body.enabled : body) as Record<string, unknown>;
 

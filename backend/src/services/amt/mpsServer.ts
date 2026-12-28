@@ -113,6 +113,7 @@ interface CiraSession {
   nextChannelId: number;
   channels: Map<number, CiraChannel>;
   pendingOpens: Map<number, { resolve: (ch: CiraChannel | null) => void; timer: ReturnType<typeof setTimeout> }>;
+  preAuthTimer?: ReturnType<typeof setTimeout>;
 }
 
 function readU32String(buf: Buffer, offset: number): { value: string; nextOffset: number } | null {
@@ -371,6 +372,16 @@ class IntelAmtMpsServer {
       } catch {}
       return;
     }
+    let preAuthFromIp = 0;
+    for (const s of this.sessions.values()) {
+      if (!s.authenticated && s.remoteIp === remoteIp) preAuthFromIp += 1;
+    }
+    if (preAuthFromIp >= 16) {
+      try {
+        socket.destroy();
+      } catch {}
+      return;
+    }
 
     const key = crypto.randomUUID();
     const sess: CiraSession = {
@@ -387,6 +398,14 @@ class IntelAmtMpsServer {
       channels: new Map(),
       pendingOpens: new Map()
     };
+    sess.preAuthTimer = setTimeout(() => {
+      if (!sess.authenticated) {
+        try {
+          socket.destroy();
+        } catch {}
+      }
+    }, 15_000);
+    if (typeof sess.preAuthTimer.unref === 'function') sess.preAuthTimer.unref();
     this.sessions.set(key, sess);
 
     try {
@@ -416,6 +435,10 @@ class IntelAmtMpsServer {
     });
 
     const cleanup = () => {
+      if (sess.preAuthTimer) {
+        clearTimeout(sess.preAuthTimer);
+        sess.preAuthTimer = undefined;
+      }
       this.sessions.delete(key);
       if (sess.deviceId && this.deviceToSessionKey.get(sess.deviceId) === key) {
         this.deviceToSessionKey.delete(sess.deviceId);
@@ -524,6 +547,10 @@ class IntelAmtMpsServer {
         this.authFailuresByIp.delete(sess.remoteIp);
 
         sess.authenticated = true;
+        if (sess.preAuthTimer) {
+          clearTimeout(sess.preAuthTimer);
+          sess.preAuthTimer = undefined;
+        }
         if (sess.candidateDeviceId) {
           const existingKey = this.deviceToSessionKey.get(sess.candidateDeviceId);
           if (existingKey && existingKey !== sessionKey) {

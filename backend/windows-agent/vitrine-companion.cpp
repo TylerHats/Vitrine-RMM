@@ -1358,9 +1358,10 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
     }
   }
 
-  // Semver anti-downgrade check unless explicitly allowed AND signed by pinned Ed25519 key
+  // Semver anti-downgrade check (fail closed on unparseable targetVersion unless allowDowngrade + Ed25519 signature)
   int verCmp = 0;
-  if (compareWinSemver(targetVer, "3.5.0", verCmp) && verCmp < 0) {
+  bool parsedVer = compareWinSemver(targetVer, "3.5.0", verCmp);
+  if (!parsedVer || verCmp < 0) {
     bool allowDowngrade = pObj.getBool("allowDowngrade", false) && !pinnedPubB64.empty() && !trimAscii(compSig).empty();
     if (!allowDowngrade) {
       outErr = "Refusing OTA downgrade from 3.5.0 to " + targetVer;
@@ -1793,9 +1794,7 @@ static bool executeSingleAgentTask(
         if (progData.empty())
           progData = L"C:\\ProgramData";
         std::wstring stageDir = joinPath(
-            progData, L"VitrineQsElevate-" +
-                          utf8ToWide(fmtUint64(GetTickCount64())) + L"-" +
-                          utf8ToWide(fmtUint64(GetCurrentProcessId())));
+            progData, L"VitrineQsElevate-" + utf8ToWide(randomHexStr(16)));
         PSECURITY_DESCRIPTOR psd = nullptr;
         SECURITY_ATTRIBUTES sa{};
         sa.nLength = sizeof(sa);
@@ -1805,35 +1804,47 @@ static bool executeSingleAgentTask(
             L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
             SDDL_REVISION_1, &psd, nullptr);
         sa.lpSecurityDescriptor = haveSd ? psd : nullptr;
-        if (haveSd && isSafeDirectoryNoReparse(progData) &&
-            CreateDirectoryW(stageDir.c_str(), &sa)) {
-          std::wstring stagedExe =
-              joinPath(stageDir, L"VitrineAgent-QuickSupport.exe");
-          const wchar_t *execOnlySddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;AU)";
-          if (isSafeDirectoryNoReparse(stageDir) &&
-              CopyFileW(exePath, stagedExe.c_str(), TRUE)) {
-            std::string stagedSha256;
-            if (computeFileSha256HexNoReparseWin(stagedExe, stagedSha256) &&
-                stagedSha256 == origSha256 &&
-                applySddlDaclToPathWin(stagedExe, execOnlySddl) &&
-                applySddlDaclToPathWin(stageDir, execOnlySddl)) {
-              wcsncpy(exePath, stagedExe.c_str(), MAX_PATH - 1);
-              exePath[MAX_PATH - 1] = 0;
-              stageDirUsed = stageDir;
-            } else {
-              cleanupElevatedStagingDirWin(stageDir);
-              if (psd)
-                LocalFree(psd);
-              secureZeroString(admPass);
-              sendTaskResultDual(
-                  srv, tok, devId, taskId, 1, "",
-                  "Staged QuickSupport binary failed integrity or ACL hardening",
-                  "", allowSelfSigned, ws);
-              return true;
-            }
-          } else {
-            cleanupElevatedStagingDirWin(stageDir);
-          }
+        if (!haveSd || !isSafeDirectoryNoReparse(progData) ||
+            !CreateDirectoryW(stageDir.c_str(), &sa)) {
+          if (psd) LocalFree(psd);
+          secureZeroString(admPass);
+          sendTaskResultDual(
+              srv, tok, devId, taskId, 1, "",
+              "Failed to create hardened QuickSupport staging directory",
+              "", allowSelfSigned, ws);
+          return true;
+        }
+        std::wstring stagedExe =
+            joinPath(stageDir, L"VitrineAgent-QuickSupport.exe");
+        const wchar_t *execOnlySddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;AU)";
+        if (!isSafeDirectoryNoReparse(stageDir) ||
+            !CopyFileW(exePath, stagedExe.c_str(), TRUE)) {
+          cleanupElevatedStagingDirWin(stageDir);
+          if (psd) LocalFree(psd);
+          secureZeroString(admPass);
+          sendTaskResultDual(
+              srv, tok, devId, taskId, 1, "",
+              "Failed to stage QuickSupport binary for elevated launch",
+              "", allowSelfSigned, ws);
+          return true;
+        }
+        std::string stagedSha256;
+        if (computeFileSha256HexNoReparseWin(stagedExe, stagedSha256) &&
+            stagedSha256 == origSha256 &&
+            applySddlToPath(stagedExe, execOnlySddl) &&
+            applySddlToPath(stageDir, execOnlySddl)) {
+          wcsncpy(exePath, stagedExe.c_str(), MAX_PATH - 1);
+          exePath[MAX_PATH - 1] = 0;
+          stageDirUsed = stageDir;
+        } else {
+          cleanupElevatedStagingDirWin(stageDir);
+          if (psd) LocalFree(psd);
+          secureZeroString(admPass);
+          sendTaskResultDual(
+              srv, tok, devId, taskId, 1, "",
+              "Staged QuickSupport binary failed integrity or ACL hardening",
+              "", allowSelfSigned, ws);
+          return true;
         }
         if (psd)
           LocalFree(psd);
@@ -2297,7 +2308,8 @@ static bool applyCheckinResponsePayload(
   return true;
 }
 
-static void handleRpcExecWin(WinHttpWsClient &ws, const std::wstring &selfDir,
+template <typename SendFn>
+static void handleRpcExecWin(SendFn &&sendText, const std::wstring &selfDir,
                              const JsonVal &msg) {
   std::string reqId = msg.getStr("reqId");
   if (reqId.empty())
@@ -2326,7 +2338,7 @@ static void handleRpcExecWin(WinHttpWsClient &ws, const std::wstring &selfDir,
                      "\","
                      "\"stderr\":\"" +
                      jsonEscape(stderrStr) + "\"}";
-  ws.sendText(resp);
+  sendText(resp);
 }
 
 static std::string formatFileTimeLocal(const FILETIME &ft) {
@@ -2398,9 +2410,25 @@ static bool isProtectedWinSystemPath(const std::wstring &wPath) {
   }
   wchar_t canonBuf[MAX_PATH]{};
   DWORD cLen = GetFullPathNameW(raw.c_str(), MAX_PATH, canonBuf, nullptr);
-  std::wstring norm = (cLen > 0 && cLen < MAX_PATH)
-      ? normalizeWinDosPathForCompare(std::wstring(canonBuf, cLen))
-      : normalizeWinDosPathForCompare(raw);
+  std::wstring fullPath = (cLen > 0 && cLen < MAX_PATH) ? std::wstring(canonBuf, cLen) : raw;
+  // Expand 8.3 short names (e.g. C:\PROGRA~1) and resolve junctions if path exists
+  wchar_t longBuf[MAX_PATH]{};
+  DWORD lLen = GetLongPathNameW(fullPath.c_str(), longBuf, MAX_PATH);
+  if (lLen > 0 && lLen < MAX_PATH) fullPath.assign(longBuf, lLen);
+  HANDLE hCheck = CreateFileW(
+      fullPath.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (hCheck != INVALID_HANDLE_VALUE) {
+    wchar_t finalBuf[MAX_PATH]{};
+    DWORD fLen = GetFinalPathNameByHandleW(hCheck, finalBuf, MAX_PATH, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(hCheck);
+    if (fLen > 0 && fLen < MAX_PATH) {
+      std::wstring fp(finalBuf, fLen);
+      if (fp.rfind(L"\\\\?\\", 0) == 0 && fp.size() > 6 && fp[5] == L':') fp = fp.substr(4);
+      fullPath = fp;
+    }
+  }
+  std::wstring norm = normalizeWinDosPathForCompare(fullPath);
   while (norm.size() > 3 && norm.back() == L'\\')
     norm.pop_back();
   if (norm.empty())
@@ -2438,7 +2466,8 @@ static bool deletePathVerifyNative(const std::wstring &targetPath,
   return true;
 }
 
-static void handleFsListWin(WinHttpWsClient &ws, const JsonVal &msg) {
+template <typename SendFn>
+static void handleFsListWin(SendFn &&sendText, const JsonVal &msg) {
   std::string reqId = msg.getStr("reqId");
   if (reqId.empty())
     reqId = msg.getStr("requestId");
@@ -2447,7 +2476,7 @@ static void handleFsListWin(WinHttpWsClient &ws, const JsonVal &msg) {
 
   std::wstring wDir = normalizeWinFsPath(msg.getStr("path", "C:\\"));
   if (!dirExists(wDir)) {
-    ws.sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) +
+    sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) +
                 "\",\"ok\":false,\"error\":\"Directory does not exist or is "
                 "inaccessible\"}");
     return;
@@ -2460,11 +2489,11 @@ static void handleFsListWin(WinHttpWsClient &ws, const JsonVal &msg) {
   if (hFind == INVALID_HANDLE_VALUE) {
     DWORD err = GetLastError();
     if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES) {
-      ws.sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) +
+      sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) +
                   "\",\"ok\":true,\"entries\":[]}");
       return;
     }
-    ws.sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) +
+    sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) +
                 "\",\"ok\":false,\"error\":\"Failed listing directory (Win32 " +
                 fmtInt(err) + ")\"}");
     return;
@@ -2505,11 +2534,12 @@ static void handleFsListWin(WinHttpWsClient &ws, const JsonVal &msg) {
   FindClose(hFind);
   entriesJson += "]";
 
-  ws.sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) +
+  sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) +
               "\",\"ok\":true,\"entries\":" + entriesJson + "}");
 }
 
-static void handleFsOpWin(WinHttpWsClient &ws, const JsonVal &msg) {
+template <typename SendFn>
+static void handleFsOpWin(SendFn &&sendText, const JsonVal &msg) {
   std::string reqId = msg.getStr("reqId");
   if (reqId.empty())
     reqId = msg.getStr("requestId");
@@ -2520,28 +2550,28 @@ static void handleFsOpWin(WinHttpWsClient &ws, const JsonVal &msg) {
   std::string rawPath = msg.getStr("path");
   std::wstring wPath = normalizeWinFsPath(rawPath);
   if (rawPath.empty()) {
-    ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+    sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
                 "\",\"ok\":false,\"error\":\"Path is required\"}");
     return;
   }
 
   if (op == "mkdir") {
     bool ok = ensureDirRecursive(wPath) && dirExists(wPath);
-    ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+    sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
                 "\",\"ok\":" + std::string(ok ? "true" : "false") +
                 (ok ? "" : ",\"error\":\"Failed creating directory\"") + "}");
     return;
   }
   if (op == "delete") {
     if (isProtectedWinSystemPath(wPath)) {
-      ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+      sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
                   "\",\"ok\":false,\"error\":\"Refusing to delete protected "
                   "system path\"}");
       return;
     }
     std::string delErr;
     bool ok = deletePathVerifyNative(wPath, delErr);
-    ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+    sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
                 "\",\"ok\":" + std::string(ok ? "true" : "false") +
                 (ok ? "" : (",\"error\":\"" + jsonEscape(delErr) + "\"")) +
                 "}");
@@ -2550,7 +2580,7 @@ static void handleFsOpWin(WinHttpWsClient &ws, const JsonVal &msg) {
   if (op == "stat") {
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (!GetFileAttributesExW(wPath.c_str(), GetFileExInfoStandard, &fad)) {
-      ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+      sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
                   "\",\"ok\":false,\"error\":\"Path not found\"}");
       return;
     }
@@ -2560,7 +2590,7 @@ static void handleFsOpWin(WinHttpWsClient &ws, const JsonVal &msg) {
                            fad.nFileSizeLow);
     std::string mod = formatFileTimeLocal(fad.ftLastWriteTime);
     std::string perms = formatWinAttrMode(fad.dwFileAttributes);
-    ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+    sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
                 "\",\"ok\":true,\"stat\":{\"path\":\"" +
                 jsonEscape(wideToUtf8(wPath)) + "\",\"size\":" + fmtUint64(sz) +
                 ",\"isDirectory\":" + std::string(isDir ? "true" : "false") +
@@ -2568,7 +2598,7 @@ static void handleFsOpWin(WinHttpWsClient &ws, const JsonVal &msg) {
                 jsonEscape(perms) + "\"}}");
     return;
   }
-  ws.sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+  sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
               "\",\"ok\":false,\"error\":\"Unsupported fs_op operation\"}");
 }
 
@@ -2586,6 +2616,7 @@ public:
   struct SharedState {
     volatile LONG refCount = 1;
     CRITICAL_SECTION qCs{};
+    CRITICAL_SECTION wsCs{};
     HANDLE workSem = nullptr;
     HANDLE stopEvent = nullptr;
     volatile LONG stopFlag = 0;
@@ -2596,6 +2627,7 @@ public:
     SharedState(WinHttpWsClient *wsPtr, const std::wstring &dir)
         : ws(wsPtr), selfDir(dir) {
       InitializeCriticalSection(&qCs);
+      InitializeCriticalSection(&wsCs);
       workSem = CreateSemaphoreW(nullptr, 0,
                                  static_cast<LONG>(kMaxQueueSize + 16), nullptr);
       stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -2603,11 +2635,18 @@ public:
     ~SharedState() {
       if (workSem) CloseHandle(workSem);
       if (stopEvent) CloseHandle(stopEvent);
+      DeleteCriticalSection(&wsCs);
       DeleteCriticalSection(&qCs);
     }
     void addRef() { InterlockedIncrement(&refCount); }
     void release() {
       if (InterlockedDecrement(&refCount) <= 0) delete this;
+    }
+    bool sendTextSafe(const std::string &txt) {
+      EnterCriticalSection(&wsCs);
+      bool ok = (ws && InterlockedCompareExchange(&stopFlag, 0, 0) == 0 && ws->sendText(txt));
+      LeaveCriticalSection(&wsCs);
+      return ok;
     }
   };
 
@@ -2657,15 +2696,22 @@ public:
     if (!threads.empty()) {
       DWORD wr = WaitForMultipleObjects(static_cast<DWORD>(threads.size()), threads.data(),
                                         TRUE, 5000);
-      if (wr == WAIT_TIMEOUT) {
-        // Clear ws pointer under lock if any worker is still draining past shutdown timeout
-        EnterCriticalSection(&state->qCs);
+      if (wr == WAIT_TIMEOUT || wr == WAIT_FAILED) {
+        EnterCriticalSection(&state->wsCs);
         state->ws = nullptr;
-        LeaveCriticalSection(&state->qCs);
+        LeaveCriticalSection(&state->wsCs);
+      } else {
+        EnterCriticalSection(&state->wsCs);
+        state->ws = nullptr;
+        LeaveCriticalSection(&state->wsCs);
       }
       for (HANDLE h : threads)
         CloseHandle(h);
       threads.clear();
+    } else {
+      EnterCriticalSection(&state->wsCs);
+      state->ws = nullptr;
+      LeaveCriticalSection(&state->wsCs);
     }
   }
 
@@ -2683,25 +2729,26 @@ private:
           InterlockedCompareExchange(&st->stopFlag, 0, 0) != 0)
         break;
       JsonVal msg;
-      WinHttpWsClient *wsPtr = nullptr;
       bool has = false;
       EnterCriticalSection(&st->qCs);
       if (!st->queue.empty()) {
         msg = std::move(st->queue.front());
         st->queue.pop_front();
-        wsPtr = st->ws;
         has = true;
       }
       LeaveCriticalSection(&st->qCs);
-      if (!has || !wsPtr || InterlockedCompareExchange(&st->stopFlag, 0, 0) != 0)
+      if (!has || InterlockedCompareExchange(&st->stopFlag, 0, 0) != 0)
         continue;
+      auto safeSend = [st](const std::string &txt) {
+        return st->sendTextSafe(txt);
+      };
       std::string mtype = msg.getStr("type");
       if (mtype == "rpc_exec") {
-        handleRpcExecWin(*wsPtr, st->selfDir, msg);
+        handleRpcExecWin(safeSend, st->selfDir, msg);
       } else if (mtype == "fs_list") {
-        handleFsListWin(*wsPtr, msg);
+        handleFsListWin(safeSend, msg);
       } else if (mtype == "fs_op") {
-        handleFsOpWin(*wsPtr, msg);
+        handleFsOpWin(safeSend, msg);
       }
     }
     return 0;
@@ -3443,7 +3490,7 @@ private:
     HANDLE hFile =
         CreateFileW(dl->targetPath.c_str(), GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                    FILE_FLAG_SEQUENTIAL_SCAN | FILE_ATTRIBUTE_NORMAL, nullptr);
+                    FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
       ctx->sendFtErrorSafe(dl->transferId,
                        "Cannot open remote file for reading (Win32 " +
@@ -3455,6 +3502,7 @@ private:
     LARGE_INTEGER fileSz{};
     if (!GetFileInformationByHandle(hFile, &bhfi) ||
         (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
         !GetFileSizeEx(hFile, &fileSz) || fileSz.QuadPart < 0) {
       CloseHandle(hFile);
       ctx->sendFtErrorSafe(dl->transferId,
@@ -3682,13 +3730,17 @@ static JsonVal preparePrivacyModeMessage(const JsonVal &rawMsg,
     return msg;
 
   std::string fullUrl;
-  if (videoUrl.rfind("/", 0) == 0) {
+  if (videoUrl.rfind("/api/", 0) == 0 &&
+      videoUrl.find("..") == std::string::npos &&
+      videoUrl.find('\\') == std::string::npos &&
+      videoUrl.find('\r') == std::string::npos &&
+      videoUrl.find('\n') == std::string::npos) {
     std::string base = srv;
     while (!base.empty() && base.back() == '/')
       base.pop_back();
     fullUrl = base + videoUrl;
   } else {
-    // Reject arbitrary off-server URLs; only relative server paths are permitted.
+    // Reject arbitrary off-server or traversal URLs; only clean /api/ paths are permitted.
     return msg;
   }
 
@@ -3832,13 +3884,27 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
     int64_t nowEpoch = static_cast<int64_t>(time(nullptr));
     std::vector<JsonVal> keep;
     bool changed = false;
-    for (auto& g : arr.arrVal) {
+    for (size_t i = 0; i < arr.arrVal.size(); ++i) {
+      auto& g = arr.arrVal[i];
       if (g.type != JsonVal::J_OBJ) { changed = true; continue; }
       int64_t exp = g.getInt("expiresAtEpochSec", 0);
       std::string uname = trimAscii(g.getStr("username"));
       if (exp > 0 && nowEpoch >= exp) {
+        bool hasOtherActive = false;
+        if (!uname.empty()) {
+          for (size_t j = 0; j < arr.arrVal.size(); ++j) {
+            if (j == i || arr.arrVal[j].type != JsonVal::J_OBJ) continue;
+            if (toLowerAscii(trimAscii(arr.arrVal[j].getStr("username"))) == toLowerAscii(uname)) {
+              int64_t otherExp = arr.arrVal[j].getInt("expiresAtEpochSec", 0);
+              if (otherExp == 0 || nowEpoch < otherExp) {
+                hasOtherActive = true;
+                break;
+              }
+            }
+          }
+        }
         std::string rErr;
-        if (!uname.empty()) removeUserFromWinAdminsGroup(utf8ToWide(uname), rErr);
+        if (!uname.empty() && !hasOtherActive) removeUserFromWinAdminsGroup(utf8ToWide(uname), rErr);
         changed = true;
       } else {
         keep.push_back(g);
@@ -3846,7 +3912,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
     }
     if (changed) {
       arr.arrVal = std::move(keep);
-      writeTextFileAtomic(grantsPath, serializeJson(arr));
+      writeAdminOnlyTextFileAtomic(grantsPath, serializeJson(arr));
     }
   };
   sweepExpiredJitGrantsWin();

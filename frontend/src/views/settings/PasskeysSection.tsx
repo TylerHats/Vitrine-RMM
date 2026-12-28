@@ -103,34 +103,53 @@ export const PasskeysSection: React.FC<PasskeysSectionProps> = ({
       setNotice('This browser does not support WebAuthn / FIDO2 passkeys.');
       return;
     }
-    setBusy(true);
-    setNotice(null);
-    setNoticeIsError(false);
-    try {
-      const optsRes = await getPasskeyRegisterOptions();
-      if (!optsRes.success || !optsRes.challengeId || !optsRes.options) {
-        setNoticeIsError(true);
-        setNotice(optsRes.error || 'Unable to start passkey registration.');
-        return;
-      }
-      const attResponse = await registerPasskeyInBrowser(optsRes.options);
-      const label = newName.trim() || `${navigator.platform || 'Browser'} Passkey`;
-      const verRes = await verifyPasskeyRegister(optsRes.challengeId, attResponse, label);
-      if (!verRes.success) {
-        setNoticeIsError(true);
-        setNotice(verRes.error || 'Failed to verify registered passkey.');
-        return;
-      }
-      setNewName('');
+    const runRegister = async () => {
+      setBusy(true);
+      setNotice(null);
       setNoticeIsError(false);
-      setNotice(`✓ Registered passkey "${label}". You can now use it for sign-in and Step-Up MFA.`);
-      await refreshPasskeys();
-    } catch (err: unknown) {
-      setNoticeIsError(true);
-      setNotice(err instanceof Error ? err.message : 'Passkey registration was cancelled or failed.');
-    } finally {
-      setBusy(false);
-    }
+      try {
+        const optsRes = await getPasskeyRegisterOptions();
+        if ((optsRes as { mfaRequired?: boolean }).mfaRequired) {
+          requestMfaRetry({
+            title: 'Verify MFA to Register Passkey',
+            secretType: 'passkey_register',
+            onVerified: () => runRegister()
+          });
+          return;
+        }
+        if (!optsRes.success || !optsRes.challengeId || !optsRes.options) {
+          setNoticeIsError(true);
+          setNotice(optsRes.error || 'Unable to start passkey registration.');
+          return;
+        }
+        const attResponse = await registerPasskeyInBrowser(optsRes.options);
+        const label = newName.trim() || `${navigator.platform || 'Browser'} Passkey`;
+        const verRes = await verifyPasskeyRegister(optsRes.challengeId, attResponse, label);
+        if ((verRes as { mfaRequired?: boolean }).mfaRequired) {
+          requestMfaRetry({
+            title: 'Verify MFA to Complete Passkey Registration',
+            secretType: 'passkey_register',
+            onVerified: () => runRegister()
+          });
+          return;
+        }
+        if (!verRes.success) {
+          setNoticeIsError(true);
+          setNotice(verRes.error || 'Failed to verify registered passkey.');
+          return;
+        }
+        setNewName('');
+        setNoticeIsError(false);
+        setNotice(`✓ Registered passkey "${label}". You can now use it for sign-in and Step-Up MFA.`);
+        await refreshPasskeys();
+      } catch (err: unknown) {
+        setNoticeIsError(true);
+        setNotice(err instanceof Error ? err.message : 'Passkey registration was cancelled or failed.');
+      } finally {
+        setBusy(false);
+      }
+    };
+    await runRegister();
   };
 
   const handleSaveRename = async (id: string) => {
@@ -159,15 +178,26 @@ export const PasskeysSection: React.FC<PasskeysSectionProps> = ({
       confirmLabel: 'Remove Passkey',
       variant: 'danger',
       onConfirm: async () => {
-        const res = await deletePasskey(pk.id);
-        if (!res.success) {
-          setNoticeIsError(true);
-          setNotice(res.error || 'Failed to delete passkey.');
-          return;
-        }
-        setNoticeIsError(false);
-        setNotice(`✓ Removed passkey "${pk.name}".`);
-        await refreshPasskeys();
+        const doDelete = async (): Promise<void> => {
+          const res = await deletePasskey(pk.id);
+          if ((res as { mfaRequired?: boolean }).mfaRequired) {
+            requestMfaRetry({
+              title: 'Verify MFA to Remove Passkey',
+              secretType: 'passkey_delete',
+              onVerified: () => doDelete()
+            });
+            return;
+          }
+          if (!res.success) {
+            setNoticeIsError(true);
+            setNotice(res.error || 'Failed to delete passkey.');
+            return;
+          }
+          setNoticeIsError(false);
+          setNotice(`✓ Removed passkey "${pk.name}".`);
+          await refreshPasskeys();
+        };
+        await doDelete();
       }
     });
   };

@@ -313,7 +313,25 @@ function syncUserRoleFromScimGroups(userId: string): void {
     .map((r: any) => String(r.display_name || ''))
     .filter(Boolean);
 
-  applyOidcRoleMapping(userRow, { groups: groupNames });
+  const res = applyOidcRoleMapping(userRow, { groups: groupNames });
+  if (res.denied) {
+    const uFull = db.prepare('SELECT username FROM users WHERE id = ?').get(userId) as { username?: string } | undefined;
+    db.prepare('UPDATE users SET active = 0 WHERE id = ?').run(userId);
+    revokeUserAccessImmediately(userId, uFull?.username || userRow.username, uFull?.username || userRow.username);
+    db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, 'scim-provisioning', 'SCIM User Deactivated', ?)`).run(
+      `aud-scim-deny-${crypto.randomUUID()}`,
+      `Deactivated user '${userRow.username}' via SCIM 2.0 group sync (no matching role mapping rule under deny policy).`
+    );
+    return;
+  }
+  if (res.change) {
+    revokeUserSessions(userId);
+    bumpAuthEpoch();
+    db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, 'scim-provisioning', 'SCIM Role Synced', ?)`).run(
+      `aud-scim-role-${crypto.randomUUID()}`,
+      `Updated role/tenant for '${userRow.username}' via SCIM 2.0 group sync (${res.change}) and revoked active sessions.`
+    );
+  }
 }
 
 function extractEmailFromScimPayload(body: any): string {
@@ -524,6 +542,9 @@ export function updateScimUserPutOrPatch(
   }
 
   const wasActive = Number(row.active ?? 1) !== 0;
+  const oldEmail = String(row.email || '').trim().toLowerCase();
+  const identityChanged =
+    oldUsername.toLowerCase() !== nextUsername.toLowerCase() || oldEmail !== nextEmail.toLowerCase();
   db.prepare(`
     UPDATE users
     SET username = ?, email = ?, display_name = ?, scim_external_id = ?, active = ?
@@ -540,6 +561,13 @@ export function updateScimUserPutOrPatch(
     db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, 'scim-provisioning', 'SCIM User Reactivated', ?)`).run(
       `aud-scim-ena-${crypto.randomUUID()}`,
       `Reactivated user '${nextUsername}' via SCIM 2.0.`
+    );
+  } else if (identityChanged) {
+    revokeUserSessions(userId);
+    bumpAuthEpoch();
+    db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, 'scim-provisioning', 'SCIM User Identity Updated', ?)`).run(
+      `aud-scim-upd-${crypto.randomUUID()}`,
+      `Updated identity for user '${oldUsername}' -> '${nextUsername}' (${oldEmail} -> ${nextEmail}) via SCIM 2.0 and revoked active sessions.`
     );
   }
 

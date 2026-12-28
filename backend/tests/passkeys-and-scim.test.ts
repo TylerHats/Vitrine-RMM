@@ -112,7 +112,7 @@ test('Passkey challenge generation respects passkeys_enabled toggle and active f
     assert.equal(pwdLogin.statusCode, 401);
 
     const disabledSess = authMod.createUserSession('u-pk-disabled', '127.0.0.1', 'test-agent', { mfaVerified: true });
-    assert.equal(authMod.isSessionTokenActive(disabledSess.tokenHash), null);
+    assert.equal(authMod.isSessionTokenActive(crypto.createHash('sha256').update(disabledSess.rawToken).digest('hex')), null);
     const disabledHttp = await app.inject({
       method: 'GET',
       url: '/api/devices',
@@ -255,7 +255,7 @@ test('SCIM 2.0 authenticates Bearer tokens, parses application/scim+json, revoke
     assert.equal(patchInactive.statusCode, 200);
     assert.equal(patchInactive.json().active, false);
 
-    assert.equal(authMod.isSessionTokenActive(aliceSess.tokenHash), null, 'Deactivating SCIM user must revoke active sessions');
+    assert.equal(authMod.isSessionTokenActive(crypto.createHash('sha256').update(aliceSess.rawToken).digest('hex')), null, 'Deactivating SCIM user must revoke active sessions');
     const revokedApiRes = await app.inject({
       method: 'GET',
       url: '/api/devices',

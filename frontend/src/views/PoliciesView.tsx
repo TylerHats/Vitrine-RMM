@@ -443,12 +443,19 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
     ? selectedDeviceId
     : devices[0]?.id || '';
 
+  const canManageBackups = hasPermission(currentUser, 'backups:manage');
+  const canManageUsers = hasPermission(currentUser, 'users:manage');
+
   const loadPolicies = useCallback(() => {
     fetchPolicies().then(setPolicies).catch(() => {});
-    fetchBackupPolicies().then(setBackupPolicies).catch(() => {});
-    fetchUsers().then(setUsersList).catch(() => {});
+    if (canManageBackups) {
+      fetchBackupPolicies().then(setBackupPolicies).catch(() => {});
+    }
+    if (canManageUsers) {
+      fetchUsers().then(setUsersList).catch(() => {});
+    }
     fetchCustomFields().then(setCustomFieldDefs).catch(() => {});
-  }, []);
+  }, [canManageBackups, canManageUsers]);
 
   useEffect(() => {
     loadPolicies();

@@ -4,6 +4,7 @@ import { db } from '../../db/index.js';
 import {
   canUserAccessTenant,
   getActorUsername,
+  getAllowedTenantIds,
   isTechnicianOrAbove
 } from '../../services/auth/index.js';
 import {
@@ -156,10 +157,10 @@ function canUserViewApprovalRequest(user: any, reqRow: any): boolean {
       reqRow.approval_mode === 'single_super_admin' ||
       SUPER_ADMIN_ONLY_ACTIONS.has(reqRow.action_key);
     if (isSuperAdminOnly) return false;
-    if (user.tenant_id) {
-      return Boolean(reqRow.tenant_id && reqRow.tenant_id === user.tenant_id);
+    if (!reqRow.tenant_id) {
+      return getAllowedTenantIds(user) === null;
     }
-    return !reqRow.tenant_id || canUserAccessTenant(user, reqRow.tenant_id);
+    return canUserAccessTenant(user, reqRow.tenant_id);
   }
 
   return false;

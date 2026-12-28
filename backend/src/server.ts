@@ -465,7 +465,11 @@ async function startServer() {
     }
   });
 
-  await server.register(fastifyWebsocket);
+  await server.register(fastifyWebsocket, {
+    options: {
+      maxPayload: 4 * 1024 * 1024
+    }
+  });
 
   await registerGlobalRateLimiting(server);
 
@@ -1394,6 +1398,23 @@ async function startServer() {
       } catch {}
       return;
     }
+    if (!isSuperAdminRole(auth.user?.role)) {
+      try {
+        socket.close(1008, 'Super Admin role required for proxy self-test');
+      } catch {}
+      return;
+    }
+    const watchdog = setInterval(() => {
+      if (!isSessionTokenActive(auth.tokenHash)) {
+        try {
+          socket.close(1008, 'Session expired or revoked');
+        } catch {}
+        clearInterval(watchdog);
+      }
+    }, 30_000);
+    const stopWatchdog = () => clearInterval(watchdog);
+    socket.on('close', stopWatchdog);
+    socket.on('error', stopWatchdog);
     try {
       socket.send(
         JSON.stringify({
@@ -1415,6 +1436,10 @@ async function startServer() {
           socket.send(buf, { binary: true });
         } else {
           const text = data.toString();
+          if (Buffer.byteLength(text) > 65_536) {
+            socket.close(1009, 'Text probe payload exceeds 64 KiB limit');
+            return;
+          }
           if (text.startsWith('ping:')) {
             socket.send(`pong:${text.slice(5)}`);
           } else {
@@ -1695,11 +1720,17 @@ async function startServer() {
       return null;
     }
     const dev = db
-      .prepare('SELECT tenant_id, device_scope FROM devices WHERE id = ?')
-      .get(deviceId) as { tenant_id?: string | null; device_scope?: string | null } | undefined;
+      .prepare('SELECT tenant_id, device_scope, lifecycle_state FROM devices WHERE id = ?')
+      .get(deviceId) as { tenant_id?: string | null; device_scope?: string | null; lifecycle_state?: string | null } | undefined;
     if (!dev || !canUserAccessTenant(authedUser, resolveEffectiveDeviceTenantId(dev))) {
       try {
         socket.close(1008, 'Device unavailable');
+      } catch {}
+      return null;
+    }
+    if (String(dev.lifecycle_state || 'active').toLowerCase() === 'archived') {
+      try {
+        socket.close(1008, 'Device is archived');
       } catch {}
       return null;
     }
@@ -1726,6 +1757,18 @@ async function startServer() {
         return null;
       }
     }
+
+    try {
+      db.prepare(`
+        INSERT INTO audit_logs (id, username, device_id, action, details)
+        VALUES (?, ?, ?, 'Intel vPro Out-of-Band Session Initiated', ?)
+      `).run(
+        `aud-amt-ws-${crypto.randomUUID()}`,
+        authedUser.username,
+        deviceId,
+        `Opened /ws/${mode === 'amt_kvm' ? 'amt-kvm' : 'amt-sol'} WebSocket session (${amtToken ? 'token-authorized' : 'no-consent-required'}).`
+      );
+    } catch {}
 
     return {
       socket,

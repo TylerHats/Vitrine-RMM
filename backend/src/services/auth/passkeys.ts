@@ -372,8 +372,8 @@ export async function beginPasskeyAuthentication(params: {
   }
   const rp = resolveWebAuthnRpAndOrigin(params.req);
 
-  let targetUserId: string | null = params.userId || null;
-  if (!targetUserId && params.identifier && params.identifier.trim()) {
+  let targetUserId: string | null = params.purpose === 'stepup' ? params.userId || null : null;
+  if (params.purpose === 'stepup' && !targetUserId && params.identifier && params.identifier.trim()) {
     const clean = params.identifier.trim();
     const u = db
       .prepare('SELECT id, active FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) LIMIT 1')
@@ -386,7 +386,7 @@ export async function beginPasskeyAuthentication(params: {
   let allowCredentials:
     | Array<{ id: string; transports?: PasskeyTransport[] }>
     | undefined;
-  if (targetUserId) {
+  if (params.purpose === 'stepup' && targetUserId) {
     const creds = db
       .prepare('SELECT id, transports_json FROM user_passkeys WHERE user_id = ?')
       .all(targetUserId) as Array<{ id: string; transports_json?: string | null }>;
@@ -402,7 +402,7 @@ export async function beginPasskeyAuthentication(params: {
       }
       return { id: c.id, transports };
     });
-    if (params.purpose === 'stepup' && allowCredentials.length === 0) {
+    if (allowCredentials.length === 0) {
       throw new Error('You do not have any passkeys registered yet. Register a passkey in Settings -> MFA & API Keys.');
     }
   }

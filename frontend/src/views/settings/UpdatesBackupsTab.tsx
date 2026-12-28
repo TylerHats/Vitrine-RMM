@@ -1208,14 +1208,49 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
                       <td style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{formatSafeLocaleDate(b.created_at)}</td>
                       <td style={{ textAlign: 'right' }}>
                         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.4rem' }}>
-                          <a
-                            href={getBackupDownloadUrl(b.id)}
-                            download
+                          <button
+                            type="button"
                             className="btn-glass"
-                            style={{ padding: '0.25rem 0.55rem', fontSize: '0.73rem', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
+                            style={{ padding: '0.25rem 0.55rem', fontSize: '0.73rem', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
+                            onClick={async () => {
+                              const doDownload = async (): Promise<void> => {
+                                const resp = await fetch(getBackupDownloadUrl(b.id), { credentials: 'include' });
+                                if (resp.status === 403) {
+                                  const errBody = (await resp.json().catch(() => ({}))) as { mfaRequired?: boolean; error?: string };
+                                  if (errBody.mfaRequired) {
+                                    requestMfaRetry({
+                                      title: 'Verify MFA to Download Backup Archive',
+                                      secretType: 'backup_download',
+                                      onVerified: () => doDownload()
+                                    });
+                                    return;
+                                  }
+                                  setBackupNotice(`Error: ${errBody.error || 'Forbidden: unable to download backup.'}`);
+                                  return;
+                                }
+                                if (!resp.ok) {
+                                  setBackupNotice(`Error: Failed to download backup (HTTP ${resp.status}).`);
+                                  return;
+                                }
+                                const blob = await resp.blob();
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = b.filename || `${b.id}.vrmm-backup.gz`;
+                                document.body.appendChild(a);
+                                a.click();
+                                a.remove();
+                                setTimeout(() => URL.revokeObjectURL(url), 60_000);
+                              };
+                              try {
+                                await doDownload();
+                              } catch (err: unknown) {
+                                setBackupNotice(`Error: ${err instanceof Error ? err.message : 'Download failed.'}`);
+                              }
+                            }}
                           >
                             <Download size={12} /> Download
-                          </a>
+                          </button>
                           <button
                             type="button"
                             className="btn-glass"

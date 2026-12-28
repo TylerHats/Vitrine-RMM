@@ -35,7 +35,6 @@ jobs:
             clang \
             lld \
             ffmpeg \
-            shellcheck \
             g++-mingw-w64-x86-64 \
             binutils-mingw-w64-x86-64 \
             g++-aarch64-linux-gnu
@@ -55,9 +54,9 @@ jobs:
         working-directory: backend
         run: npm audit --audit-level=high
 
-      - name: Typecheck backend
+      - name: Typecheck backend & tests
         working-directory: backend
-        run: npx tsc --noEmit
+        run: npx tsc -p tsconfig.test.json --noEmit
 
       - name: Compile backend & native Windows/POSIX agent templates
         working-directory: backend
@@ -94,15 +93,11 @@ jobs:
         working-directory: frontend
         run: npm audit --audit-level=high
 
-      - name: Typecheck frontend
-        working-directory: frontend
-        run: npx tsc -b --noEmit
-
       - name: Lint frontend
         working-directory: frontend
         run: npm run lint
 
-      - name: Build frontend production bundle
+      - name: Build frontend production bundle (includes tsc -b)
         working-directory: frontend
         run: npm run build
 

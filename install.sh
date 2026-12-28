@@ -269,13 +269,13 @@ apt_install_pkgs() {
     run_priv env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@" < /dev/null
 }
 
-# 1. Check Node.js version (^20.19.0 || >=22.12.0 required by Vite 8 / Fastify 5 / better-sqlite3; 22 LTS recommended) and npm
+# 1. Check Node.js version (>=22.13.0 required by @simplewebauthn/server 14 / eslint 10 / Vite 8; Node 22 LTS recommended) and npm
 if ! command -v node &> /dev/null; then
-    ui_err "node is not installed. Please install Node.js 20.19+ or 22.12+ (22 LTS recommended)."
+    ui_err "node is not installed. Please install Node.js 22.13+ LTS."
     exit 1
 fi
 if ! command -v npm &> /dev/null; then
-    ui_err "npm is not installed. Please install npm alongside Node.js 20.19+ or 22.12+ (22 LTS recommended)."
+    ui_err "npm is not installed. Please install npm alongside Node.js 22.13+ LTS."
     exit 1
 fi
 
@@ -283,11 +283,9 @@ NODE_RAW_VER="$(node -v | sed 's/^v//')"
 NODE_MAJOR="$(printf '%s' "$NODE_RAW_VER" | cut -d'.' -f1)"
 NODE_MINOR="$(printf '%s' "$NODE_RAW_VER" | cut -d'.' -f2)"
 if ! [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || ! [[ "$NODE_MINOR" =~ ^[0-9]+$ ]] || \
-   [ "$NODE_MAJOR" -lt 20 ] || \
-   { [ "$NODE_MAJOR" -eq 20 ] && [ "$NODE_MINOR" -lt 19 ]; } || \
-   [ "$NODE_MAJOR" -eq 21 ] || \
-   { [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -lt 12 ]; }; then
-    ui_err "Node.js version must satisfy ^20.19.0 || >=22.12.0 for Vite 8 (Node 22.12+ LTS recommended). Detected: $(node -v)"
+   [ "$NODE_MAJOR" -lt 22 ] || \
+   { [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -lt 13 ]; }; then
+    ui_err "Node.js version must be >=22.13.0 (Node 22.13+ LTS recommended). Detected: $(node -v)"
     exit 1
 fi
 
@@ -364,11 +362,11 @@ read_env_key() {
     local key="$1"
     local env_file="$ENV_FILE_PATH"
     path_check_priv -f "$env_file" || return 0
-    local sed_expr="s/^[[:space:]]*${key}=[[:space:]]*[\"']\\{0,1\\}\\([^\"'#]*\\)[\"']\\{0,1\\}[[:space:]]*\$/\\1/p"
+    local sed_expr="s/^[[:space:]]*${key}=[[:space:]]*[\"']\\{0,1\\}\\([^\"'#]*\\)[\"']\\{0,1\\}[[:space:]]*\\(#.*\\)\\{0,1\\}\$/\\1/p"
     if [ -r "$env_file" ]; then
-        sed -n "$sed_expr" "$env_file" | tail -n 1 | sed 's/[[:space:]]*$//'
+        tr -d '\r' < "$env_file" | sed -n "$sed_expr" | tail -n 1 | sed 's/[[:space:]]*$//'
     else
-        run_priv sed -n "$sed_expr" "$env_file" | tail -n 1 | sed 's/[[:space:]]*$//'
+        run_priv cat "$env_file" | tr -d '\r' | sed -n "$sed_expr" | tail -n 1 | sed 's/[[:space:]]*$//'
     fi
 }
 
@@ -545,10 +543,10 @@ fi
 ENV_DATA_DIR="$(read_env_key "DATA_DIR" || true)"
 ENV_BRAND_DIR="$(read_env_key "BRANDING_DIR" || true)"
 if [ -z "$ENV_DATA_DIR" ] && [ -f /etc/systemd/system/vitrine-rmm.service ]; then
-    ENV_DATA_DIR="$(sed -n 's/^Environment="DATA_DIR=\(.*\)"/\1/p' /etc/systemd/system/vitrine-rmm.service | head -n 1 || true)"
+    ENV_DATA_DIR="$(sed -n 's/^Environment="DATA_DIR=\(.*\)"/\1/p' /etc/systemd/system/vitrine-rmm.service | head -n 1 | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g' -e 's/%%/%/g' || true)"
 fi
 if [ -z "$ENV_BRAND_DIR" ] && [ -f /etc/systemd/system/vitrine-rmm.service ]; then
-    ENV_BRAND_DIR="$(sed -n 's/^Environment="BRANDING_DIR=\(.*\)"/\1/p' /etc/systemd/system/vitrine-rmm.service | head -n 1 || true)"
+    ENV_BRAND_DIR="$(sed -n 's/^Environment="BRANDING_DIR=\(.*\)"/\1/p' /etc/systemd/system/vitrine-rmm.service | head -n 1 | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g' -e 's/%%/%/g' || true)"
 fi
 DATA_PATH="${DATA_DIR:-${ENV_DATA_DIR:-$PROJ_ROOT/data}}"
 BRAND_PATH="${BRANDING_DIR:-${ENV_BRAND_DIR:-$PROJ_ROOT/branding}}"
@@ -639,10 +637,11 @@ fi
 # Ensure runtime media & TLS tools (ffmpeg, openssl, ca-certificates) are installed for WebM session recording and TLS cert generation
 if ! command -v ffmpeg &> /dev/null || ! command -v openssl &> /dev/null || [ ! -d /etc/ssl/certs ]; then
     if command -v apt-get &> /dev/null; then
-        ui_step "Installing runtime media & TLS prerequisites (ffmpeg, openssl, ca-certificates)..."
+        ui_step "Installing runtime media & TLS prerequisites (ffmpeg, openssl, ca-certificates, osslsigncode)..."
         apt_install_pkgs ffmpeg openssl ca-certificates || true
+        apt_install_pkgs osslsigncode || ui_warn "Warning: osslsigncode unavailable; Authenticode verification will use structural checks."
     elif command -v dnf &> /dev/null; then
-        ui_warn "Warning: Please ensure 'ffmpeg', 'openssl', and 'ca-certificates' are installed (e.g., sudo dnf install -y ffmpeg openssl ca-certificates) for WebM recordings & TLS certs."
+        ui_warn "Warning: Please ensure 'ffmpeg', 'openssl', 'ca-certificates', and optionally 'osslsigncode' are installed."
     else
         ui_warn "Warning: 'ffmpeg' or 'openssl' not found on PATH; server-side .webm recording & cert generation require them."
     fi
@@ -930,7 +929,18 @@ if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]]; then
         fi
     fi
 
-    ui_step "Generating sandboxed vitrine-rmm.service unit (User=${SERVICE_USER})..."
+    PROTECT_HOME_VAL="yes"
+    for _check_p in "$PROJ_ROOT" "$DATA_PATH" "$BRAND_PATH" "$ENV_FILE_PATH" "$NODE_PATH"; do
+        _real_p="$(readlink -f "$_check_p" 2>/dev/null || printf '%s' "$_check_p")"
+        case "$_real_p" in
+            /home/*|/root/*|/run/user/*)
+                PROTECT_HOME_VAL="read-only"
+                break
+                ;;
+        esac
+    done
+
+    ui_step "Generating sandboxed vitrine-rmm.service unit (User=${SERVICE_USER}, ProtectHome=${PROTECT_HOME_VAL})..."
     cat <<EOF > "$TMP_UNIT"
 [Unit]
 Description=$SERVICE_DESC
@@ -942,6 +952,7 @@ Type=simple
 User=$SERVICE_USER
 Group=$SERVICE_GROUP
 WorkingDirectory=$(esc_systemd_raw "$WORK_DIR")
+EnvironmentFile=-$(esc_systemd_raw "$ENV_FILE_PATH")
 Environment="NODE_ENV=production"
 Environment="DATA_DIR=$(esc_systemd_quoted "$DATA_PATH")"
 Environment="BRANDING_DIR=$(esc_systemd_quoted "$BRAND_PATH")"
@@ -949,7 +960,6 @@ Environment="PATH=$(esc_systemd_quoted "${NODE_BIN_DIR}:/usr/local/sbin:/usr/loc
 Environment="HOST=$(esc_systemd_quoted "$EFF_HOST")"
 Environment="PORT=$DEFAULT_PORT"
 $GIT_SELF_PULL_DIRECTIVE
-EnvironmentFile=-$(esc_systemd_raw "$ENV_FILE_PATH")
 ExecStart=$(quote_systemd_arg "$NODE_PATH") $(quote_systemd_arg "$SERVER_PATH")
 Restart=always
 RestartSec=5
@@ -959,7 +969,7 @@ $CAP_DIRECTIVES
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=$PROTECT_HOME_VAL
 ReadWritePaths=$RW_PATHS
 ProtectKernelTunables=true
 ProtectKernelModules=true
@@ -1032,22 +1042,31 @@ set -euo pipefail
 RUN_USER=$(printf '%q' "$HELPER_RUN_USER")
 if [ "\$(id -un)" != "\$RUN_USER" ]; then
     if [ "\$(id -u)" -eq 0 ]; then
-        exec runuser -u "\$RUN_USER" -- "\$0" "\$@"
+        if command -v runuser >/dev/null 2>&1; then
+            exec runuser -u "\$RUN_USER" -- "\$0" "\$@"
+        fi
+        exec su -s /bin/sh "\$RUN_USER" -c 'exec "\$0" "\$@"' -- "\$0" "\$@"
     fi
     exec sudo -u "\$RUN_USER" "\$0" "\$@"
 fi
-if [ -f $(printf '%q' "$ENV_FILE_PATH") ]; then
-    set -a
-    # shellcheck disable=SC1090
-    . $(printf '%q' "$ENV_FILE_PATH")
-    set +a
+ENV_F=$(printf '%q' "$ENV_FILE_PATH")
+if [ -f "\$ENV_F" ]; then
+    while IFS='=' read -r _k _v; do
+        _k="\$(printf '%s' "\$_k" | tr -d '[:space:]\r')"
+        case "\$_k" in
+            DATA_DIR|BRANDING_DIR|VITRINE_SETUP_CODE)
+                _v="\$(printf '%s' "\$_v" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*\$//' -e 's/^"\(.*\)"\$/\1/' -e "s/^'\(.*\)'\$/\1/")"
+                export "\$_k=\$_v"
+                ;;
+        esac
+    done < "\$ENV_F"
 fi
 cd $(printf '%q' "$PROJ_ROOT/backend") || exit 1
 DATA_DIR="\${DATA_DIR:-$(printf '%q' "$DATA_PATH")}" BRANDING_DIR="\${BRANDING_DIR:-$(printf '%q' "$BRAND_PATH")}" NODE_ENV=production \\
     exec $(printf '%q' "$NODE_BIN") dist/cli/setupCode.js "\$@"
 HELPEREOF
 SETUP_CODE_HELPER_OK=0
-if { [ "$(id -u)" -eq 0 ] || command -v sudo &> /dev/null; } && run_priv install -m 0755 "$HELPER_TMP" "$SETUP_CODE_HELPER" 2>/dev/null; then
+if { [ "$(id -u)" -eq 0 ] || { command -v sudo &> /dev/null && { [ "$NON_INTERACTIVE" -eq 0 ] || sudo -n true 2>/dev/null; }; }; } && run_priv install -m 0755 "$HELPER_TMP" "$SETUP_CODE_HELPER" 2>/dev/null; then
     SETUP_CODE_HELPER_OK=1
 fi
 rm -f -- "$HELPER_TMP"
@@ -1064,9 +1083,13 @@ case "$SETUP_CODE_OUT" in
     *"already complete"*) SETUP_DONE=1 ;;
 esac
 
-HOST_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-[ -n "$HOST_ADDR" ] || HOST_ADDR="localhost"
-CONSOLE_URL="http://${HOST_ADDR}:${DEFAULT_PORT}/"
+if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]] && { [ "${EFF_HOST:-127.0.0.1}" = "127.0.0.1" ] || [ "${EFF_HOST:-}" = "::1" ] || [ "${EFF_HOST:-}" = "localhost" ]; }; then
+    CONSOLE_URL="http://127.0.0.1:${DEFAULT_PORT}/ (loopback only; place behind a reverse proxy or set VITRINE_HOST=0.0.0.0)"
+else
+    HOST_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    [ -n "$HOST_ADDR" ] || HOST_ADDR="localhost"
+    CONSOLE_URL="http://${HOST_ADDR}:${DEFAULT_PORT}/"
+fi
 if [ "$SETUP_CODE_HELPER_OK" -eq 1 ]; then
     REGEN_HINT="sudo vitrine-setup-code regenerate"
 else

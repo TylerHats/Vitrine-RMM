@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
-import { canUserAccessTenant } from '../auth/index.js';
+import { canUserAccessTenant, getAllowedTenantIds } from '../auth/index.js';
 
 export type ApprovalMode = 'none' | 'single_super_admin' | 'multi_admin' | 'multi_super_admin';
 export type ScriptApprovalMode = 'inherit' | ApprovalMode;
@@ -893,6 +893,9 @@ export function evaluateOrConsumeApproval(params: {
 
   const reqId = `apr-${crypto.randomUUID()}`;
   const expiresAt = new Date(Date.now() + policy.expiryMinutes * 60_000).toISOString();
+  const storedPayloadJson = params.skipExecutorAutoRun
+    ? JSON.stringify({ ...(parseJsonSafe<Record<string, any>>(canon.json, {}) || {}), __skipAutoRun: true })
+    : canon.json;
 
   db.prepare(`
     INSERT INTO approval_requests (
@@ -905,7 +908,7 @@ export function evaluateOrConsumeApproval(params: {
     params.actionKey,
     params.scriptId || null,
     params.targetSummary,
-    canon.json,
+    storedPayloadJson,
     canon.sha256,
     policy.mode,
     policy.requiredApprovals,
@@ -917,6 +920,10 @@ export function evaluateOrConsumeApproval(params: {
   );
 
   if (params.skipExecutorAutoRun) {
+    if (skipAutoRunRequestIds.size >= 1000) {
+      const first = skipAutoRunRequestIds.values().next().value;
+      if (first !== undefined) skipAutoRunRequestIds.delete(first);
+    }
     skipAutoRunRequestIds.add(reqId);
   }
 
@@ -1059,12 +1066,22 @@ export async function voteOnApprovalRequest(params: {
             error: "Approval mode 'multi_admin' requires an Admin or Super Admin approver."
           };
         }
-        if (reqRow.tenant_id && !SUPER_ADMIN_PEER_ROLES.has(voterRole) && !canUserAccessTenant(voter, reqRow.tenant_id)) {
-          return {
-            ok: false,
-            status: 403,
-            error: 'Forbidden: cannot vote on approval request outside your tenant scope.'
-          };
+        if (!SUPER_ADMIN_PEER_ROLES.has(voterRole)) {
+          if (reqRow.tenant_id) {
+            if (!canUserAccessTenant(voter, reqRow.tenant_id)) {
+              return {
+                ok: false,
+                status: 403,
+                error: 'Forbidden: cannot vote on approval request outside your tenant scope.'
+              };
+            }
+          } else if (getAllowedTenantIds(voter) !== null) {
+            return {
+              ok: false,
+              status: 403,
+              error: 'Forbidden: tenant-scoped admins cannot vote on fleet-wide approval requests.'
+            };
+          }
         }
       } else {
         return {
@@ -1142,8 +1159,10 @@ export async function voteOnApprovalRequest(params: {
 
       const updated = db.prepare('SELECT * FROM approval_requests WHERE id = ?').get(reqRow.id);
       const actionKey = reqRow.action_key as ApprovalActionKey;
+      const parsedReqPayload = parseJsonSafe<Record<string, any>>(reqRow.payload_json, {});
+      const persistedSkipAutoRun = Boolean(parsedReqPayload?.__skipAutoRun);
       const shouldAutoExecute =
-        quorumMet && executors.has(actionKey) && !skipAutoRunRequestIds.has(reqRow.id);
+        quorumMet && executors.has(actionKey) && !skipAutoRunRequestIds.has(reqRow.id) && !persistedSkipAutoRun;
       if (skipAutoRunRequestIds.has(reqRow.id)) {
         skipAutoRunRequestIds.delete(reqRow.id);
       }

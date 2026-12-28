@@ -104,7 +104,7 @@ function dispatchJitRevokeTask(
     SET revoke_task_id = ?,
         revoked_by = ?,
         revoke_reason = ?,
-        status = CASE WHEN status = 'active' THEN 'revoking' ELSE status END
+        status = CASE WHEN status IN ('active', 'pending_dispatch') THEN 'revoking' ELSE status END
     WHERE id = ?
   `).run(taskId, actorUsername, reason, grantRow.id);
 
@@ -319,6 +319,19 @@ export function handleJitTaskCompletion(
         Number.isFinite(agentExpMs) && Number.isFinite(serverExpMs) && agentExpMs < serverExpMs
           ? new Date(agentExpMs).toISOString()
           : grant.expires_at;
+      if (grant.status === 'revoking') {
+        db.prepare('UPDATE jit_elevation_grants SET was_already_admin = ?, granted_at = CURRENT_TIMESTAMP, expires_at = ? WHERE id = ?').run(
+          alreadyAdmin,
+          effectiveExpIso,
+          grant.id
+        );
+        dispatchJitRevokeTask(
+          { ...grant, was_already_admin: alreadyAdmin },
+          grant.revoked_by || 'system',
+          grant.revoke_reason || 'Cancelled while grant was in flight'
+        );
+        return true;
+      }
       db.prepare(`
         UPDATE jit_elevation_grants
         SET status = 'active',
@@ -359,6 +372,17 @@ export function handleJitTaskCompletion(
       `aud-jit-done-${crypto.randomUUID()}`,
       grant.revoked_by || 'system',
       `Temporary local admin revoked for '${grant.target_username}' (${grant.revoke_reason || 'completed'}).`,
+      grant.device_id
+    );
+  } else {
+    const errMsg = (stderr || stdout || 'Failed to revoke JIT elevation').trim().slice(0, 500);
+    db.prepare("UPDATE jit_elevation_grants SET error_message = ? WHERE id = ?").run(errMsg, grant.id);
+    db.prepare(
+      `INSERT INTO audit_logs (id, username, action, details, device_id) VALUES (?, ?, 'JIT Admin Revoke Failed', ?, ?)`
+    ).run(
+      `aud-jit-rfail-${crypto.randomUUID()}`,
+      grant.revoked_by || 'system',
+      `Failed to revoke temporary local admin for '${grant.target_username}': ${errMsg}`,
       grant.device_id
     );
   }
@@ -435,12 +459,36 @@ export function registerJitApprovalExecutor(): void {
     } catch {
       return { executed: false, error: 'Malformed approval payload.' };
     }
-    const dev = db.prepare('SELECT id, hostname, tenant_id, os_type FROM devices WHERE id = ?').get(p.deviceId) as any;
+    const dev = db
+      .prepare('SELECT id, hostname, tenant_id, os_type, lifecycle_state FROM devices WHERE id = ?')
+      .get(p.deviceId) as any;
     if (!dev) return { executed: false, error: 'Target device no longer exists.' };
+    if (dev.tenant_id === QUICKSUPPORT_SANDBOX_TENANT_ID) {
+      return { executed: false, error: 'JIT admin elevation is disabled on QuickSupport devices.' };
+    }
+    if (String(dev.lifecycle_state || 'active').toLowerCase() === 'archived') {
+      return { executed: false, error: 'Cannot grant JIT elevation on an archived device.' };
+    }
+    const osFamily = normalizeCisOsFamily(dev.os_type);
+    let safeUsername: string;
+    try {
+      safeUsername = validateJitTargetUsername(String(p.targetUsername || ''), osFamily);
+    } catch (err: any) {
+      return { executed: false, error: err?.message || 'Invalid target username.' };
+    }
+    const existingActive = db
+      .prepare(
+        "SELECT id FROM jit_elevation_grants WHERE device_id = ? AND LOWER(target_username) = LOWER(?) AND status IN ('pending_dispatch', 'active', 'revoking') LIMIT 1"
+      )
+      .get(dev.id, safeUsername);
+    if (existingActive) {
+      return { executed: false, error: `An active or pending JIT elevation grant already exists for '${safeUsername}'.` };
+    }
 
     const durationMinutes = Math.max(5, Math.min(480, Math.floor(Number(p.durationMinutes || 30) || 30)));
     const grantId = `jit-${crypto.randomUUID().slice(0, 12)}`;
     const expiresAt = new Date(Date.now() + durationMinutes * 60_000).toISOString();
+    const requester = String(reqRow.requester_username || ctx.approverUsername);
 
     db.prepare(`
       INSERT INTO jit_elevation_grants (
@@ -451,25 +499,34 @@ export function registerJitApprovalExecutor(): void {
       grantId,
       dev.id,
       dev.tenant_id,
-      String(p.targetUsername),
-      String(p.osFamily || normalizeCisOsFamily(dev.os_type)),
+      safeUsername,
+      osFamily,
       durationMinutes,
       String(p.reason || 'Dual-control approved JIT elevation'),
-      reqRow.requester_username || ctx.approverUsername,
+      requester,
       ctx.approverUsername,
       reqRow.id,
       expiresAt
+    );
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, username, action, details, device_id) VALUES (?, ?, 'JIT Admin Requested', ?, ?)`
+    ).run(
+      `aud-jit-req-${crypto.randomUUID()}`,
+      requester,
+      `Dual-control approved JIT admin elevation (${durationMinutes}m) for '${safeUsername}' (approver: ${ctx.approverUsername}).`,
+      dev.id
     );
 
     const taskId = dispatchJitGrantTask({
       id: grantId,
       device_id: dev.id,
       tenant_id: dev.tenant_id,
-      target_username: String(p.targetUsername),
+      target_username: safeUsername,
       duration_minutes: durationMinutes,
       expires_at: expiresAt,
       reason: String(p.reason || ''),
-      requested_by: reqRow.requester_username || ctx.approverUsername
+      requested_by: requester
     });
 
     return { executed: true, grantId, taskId };

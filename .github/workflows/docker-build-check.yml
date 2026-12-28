@@ -9,9 +9,14 @@ on:
       - "Dockerfile"
       - ".dockerignore"
       - "backend/package*.json"
+      - "backend/tsconfig.json"
       - "backend/windows-agent/**"
       - "backend/posix-agent/**"
+      - "backend/src/services/agent/iconProcessor.ts"
+      - "backend/src/cli/**"
+      - "branding/**"
       - "frontend/package*.json"
+      - "frontend/vite.config.ts"
   workflow_dispatch:
     inputs:
       platforms:

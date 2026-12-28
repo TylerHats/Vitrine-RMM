@@ -152,8 +152,7 @@ test('Encrypted backup and restore preserve agent-update-signing.key and invalid
   const created = await backupService.createBackupStreamed({
     triggerType: 'manual',
     notes: 'Preserve agent-update-signing.key test',
-    actorUsername: 'test-admin',
-    forceEncrypt: true
+    actorUsername: 'test-admin'
   });
 
   // Simulate disaster recovery where a fresh server generated a different keypair and cached it in RAM.
@@ -827,7 +826,7 @@ test('CodeSigningService.testConnection honors unsaved overrides without persist
     assert.equal(probe.reachable, true);
     assert.equal(probe.authenticated, true);
     assert.equal(capturedAuth, 'Bearer unsaved-secret-tok');
-    assert.equal(svc.getSigningConfig().endpoint, '');
+    assert.equal((svc as any).getSigningConfig().endpoint, '');
   } finally {
     if (prevLoop === undefined) delete process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS;
     else process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS = prevLoop;
@@ -846,7 +845,7 @@ test('mediaHub.forwardViewerMessage blocks media_stop, set_quality, and select_m
   mediaHub.createMediaSession({
     sessionId: sid,
     deviceId: 'dev-sec2-gate',
-    mode: 'kvm',
+    mode: 'interactive',
     technician: 'tech_a',
     ownerUserId: 'usr-tech-a',
     recordingEnabled: false

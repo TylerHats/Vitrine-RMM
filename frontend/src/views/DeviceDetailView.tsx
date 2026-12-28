@@ -556,10 +556,9 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
     };
   }, [device.id, device.tenant_id]);
 
-  // Fetch backup targets & restic snapshots when backups module enabled
-  // Fetch backup storage targets & Restic snapshots only when compliance tab (which houses backups) is opened
+  // Fetch backup storage targets & Restic snapshots only when overview tab (which houses Restic backups) is opened
   useEffect(() => {
-    if (!enabledModules.backups || activeTab !== 'compliance') return;
+    if (!enabledModules.backups || activeTab !== 'overview') return;
     let cancelled = false;
 
     fetchBackupStorageTargets(device.tenant_id)
@@ -1544,16 +1543,19 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         return;
       }
       if (res.success) {
+        setCustomPassword('');
         const nextPriv = res.newPrivilegeLevel || res.privilege_level || (res.elevated ? 'elevated_admin' : 'pending');
         setElevateNotice(`✓ ${res.message || 'Elevation request processed.'} (Privilege: ${nextPriv})`);
         onRefreshFleet?.();
       } else {
+        setCustomPassword('');
         setElevateNotice(`Elevation failed: ${res.error || res.message || 'Unknown error'}`);
       }
     } catch (err: unknown) {
       if (isMfaError(err)) {
         setShowElevateMfa(true);
       } else {
+        setCustomPassword('');
         setElevateNotice(`Elevation failed: ${getErrorMessage(err, 'Unknown error')}`);
       }
     } finally {
@@ -2334,7 +2336,10 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
 
       <MfaChallengeModal
         isOpen={showElevateMfa}
-        onClose={() => setShowElevateMfa(false)}
+        onClose={() => {
+          setShowElevateMfa(false);
+          setCustomPassword('');
+        }}
         onSuccess={() => {
           setShowElevateMfa(false);
           void handleElevateAgent();

@@ -238,6 +238,32 @@ class PosixPtyManager {
     buildMergedEnv(envOverrides, childEnvStorage, childEnvp);
     const char* childArgv[] = {shBin.c_str(), "-i", nullptr};
 
+    std::vector<gid_t> supGroups;
+    if (dropPrivs) {
+      int ngroups = 64;
+#ifdef __APPLE__
+      std::vector<int> rawGids(static_cast<size_t>(ngroups), static_cast<int>(targetGid));
+      int gr = ::getgrouplist(targetUser.c_str(), static_cast<int>(targetGid), rawGids.data(), &ngroups);
+      if (gr < 0 && ngroups > 0 && ngroups <= 1024) {
+        rawGids.resize(static_cast<size_t>(ngroups));
+        gr = ::getgrouplist(targetUser.c_str(), static_cast<int>(targetGid), rawGids.data(), &ngroups);
+      }
+      if (gr >= 0 && ngroups > 0) {
+        for (int i = 0; i < ngroups; ++i) supGroups.push_back(static_cast<gid_t>(rawGids[static_cast<size_t>(i)]));
+      }
+#else
+      supGroups.resize(static_cast<size_t>(ngroups), targetGid);
+      int gr = ::getgrouplist(targetUser.c_str(), targetGid, supGroups.data(), &ngroups);
+      if (gr < 0 && ngroups > 0 && ngroups <= 1024) {
+        supGroups.resize(static_cast<size_t>(ngroups));
+        gr = ::getgrouplist(targetUser.c_str(), targetGid, supGroups.data(), &ngroups);
+      }
+      if (gr >= 0 && ngroups > 0) supGroups.resize(static_cast<size_t>(ngroups));
+      else supGroups.clear();
+#endif
+      if (supGroups.empty()) supGroups.push_back(targetGid);
+    }
+
     pid_t pid = ::fork();
     if (pid < 0) {
       ::close(mfd);
@@ -262,7 +288,7 @@ class PosixPtyManager {
       closeAllFdsFrom(STDERR_FILENO + 1);
 
       if (dropPrivs) {
-        if (::initgroups(targetUser.c_str(), targetGid) != 0) {
+        if (::setgroups(static_cast<int>(supGroups.size()), supGroups.data()) != 0) {
           ::_exit(126);
         }
         if (::setgid(targetGid) != 0 || ::setuid(targetUid) != 0) {

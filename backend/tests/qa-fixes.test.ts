@@ -212,7 +212,7 @@ test('Condition alert titles fill in thresholds and avoid BitLocker on Linux', a
     conditionDisplayLabel({ conditionId: 'critical_cve_detected', label: 'Zero-Day / Critical Software Vulnerability (CVSS >= X)', thresholdValue: 9, thresholdUnit: 'cvss' }),
     'Zero-Day / Critical Software Vulnerability (CVSS 9 or Higher)'
   );
-  const bit = { conditionId: 'bitlocker_unencrypted', label: 'BitLocker / Disk Encryption Suspended or Decrypted', thresholdValue: 1, thresholdUnit: 'state' };
+  const bit = { conditionId: 'bitlocker_unencrypted', label: 'BitLocker / Disk Encryption Suspended or Decrypted', thresholdValue: 1, thresholdUnit: 'state' as const };
   assert.equal(conditionDisplayLabel(bit, 'linux'), 'Disk Not Encrypted');
   assert.equal(conditionDisplayLabel(bit, 'windows'), 'BitLocker Disk Encryption Off or Suspended');
   assert.equal(conditionDisplayLabel({ conditionId: 'custom', label: 'My Rule', thresholdValue: 1, thresholdUnit: 'state' }), 'My Rule');

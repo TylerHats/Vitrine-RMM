@@ -705,11 +705,12 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       }
       if (sessionDescriptor?.transport === 'native_wss' && sessionDescriptor.sessionId && !isGuestPortal) {
         try {
-          void fetch(`/api/remote/sessions/${encodeURIComponent(sessionDescriptor.sessionId)}/stop`, {
+          void fetch(`/api/remote-sessions/${encodeURIComponent(sessionDescriptor.sessionId)}/stop`, {
             method: 'POST',
             credentials: 'include',
             keepalive: true,
-            headers: { 'x-vitrine-csrf': '1' }
+            headers: { 'x-vitrine-csrf': '1', 'Content-Type': 'application/json' },
+            body: '{}'
           }).catch(() => {});
         } catch {
           void stopNativeRemoteSession(sessionDescriptor.sessionId).catch(() => {});
@@ -1026,14 +1027,17 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         return;
       }
       if (res.success) {
+        setCustomAdminPassword('');
         setAgentPrivilegeLevel(res.newPrivilegeLevel || 'elevated_admin');
         setElevateIsError(false);
         setElevateSuccessMsg(res.message);
       } else {
+        setCustomAdminPassword('');
         setElevateIsError(true);
         setElevateSuccessMsg(res.error || 'Remote elevation failed');
       }
     } catch (e: unknown) {
+      setCustomAdminPassword('');
       setElevateIsError(true);
       setElevateSuccessMsg(e instanceof Error ? e.message : 'Remote elevation failed');
     } finally {
@@ -3182,7 +3186,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
 
       <MfaChallengeModal
         isOpen={elevateMfaOpen}
-        onClose={() => setElevateMfaOpen(false)}
+        onClose={() => {
+          setElevateMfaOpen(false);
+          setCustomAdminPassword('');
+        }}
         onSuccess={() => {
           setElevateMfaOpen(false);
           handleTriggerElevation();

@@ -303,7 +303,7 @@ test('mediaHub handles 30 FPS cap, set_cursor_options, set_privacy_mode permissi
   mediaHub.createMediaSession({
     sessionId: sid,
     deviceId: 'dev-priv-win',
-    mode: 'kvm',
+    mode: 'interactive',
     technician: 'tech_priv',
     ownerUserId: 'usr-tech-priv',
     recordingEnabled: false

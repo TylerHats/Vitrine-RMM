@@ -315,6 +315,22 @@ const LapsModalDialog: React.FC<LapsModalProps> = ({ device, currentUser, onClos
               </div>
             )}
 
+            {(lapsData as { approvalRequired?: boolean; message?: string } | null)?.approvalRequired && (
+              <div
+                style={{
+                  background: 'rgba(56, 189, 248, 0.12)',
+                  border: '1px solid rgba(56, 189, 248, 0.4)',
+                  color: 'var(--text-main)',
+                  padding: '0.65rem 0.9rem',
+                  borderRadius: '8px',
+                  fontSize: '0.8rem'
+                }}
+              >
+                <strong>Dual-Control Approval Required:</strong>{' '}
+                {(lapsData as { message?: string }).message || 'Request submitted for peer approval.'}
+              </div>
+            )}
+
             {isProvisioned &&
               (device.status !== 'online' ||
                 lapsData?.rotationPendingOnline ||
@@ -411,7 +427,23 @@ const LapsModalDialog: React.FC<LapsModalProps> = ({ device, currentUser, onClos
                         : '••••••••••••••••••••'
                   }
                 />
-                {isProvisioned && isRevealed && isPasswordCleartext(lapsData?.password) ? (
+                {(lapsData as { approvalRequired?: boolean; message?: string } | null)?.approvalRequired && (
+              <div
+                style={{
+                  background: 'rgba(56, 189, 248, 0.12)',
+                  border: '1px solid rgba(56, 189, 248, 0.4)',
+                  color: 'var(--text-main)',
+                  padding: '0.65rem 0.9rem',
+                  borderRadius: '8px',
+                  fontSize: '0.8rem'
+                }}
+              >
+                <strong>Dual-Control Approval Required:</strong>{' '}
+                {(lapsData as { message?: string }).message || 'Request submitted for peer approval.'}
+              </div>
+            )}
+
+            {isProvisioned && isRevealed && isPasswordCleartext(lapsData?.password) ? (
                   <button type="button" className="btn-glass" onClick={handleCopy} title="Copy to clipboard">
                     {copied ? <CheckCircle size={16} style={{ color: 'var(--accent-success)' }} /> : <Copy size={16} />}
                   </button>

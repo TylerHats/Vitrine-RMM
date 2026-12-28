@@ -229,6 +229,32 @@ inline bool runDirectTool(
     setFdCloexec(outPipe[1]);
   }
 
+  std::vector<gid_t> supGroups;
+  if (doDrop) {
+    int ngroups = 64;
+#ifdef __APPLE__
+    std::vector<int> rawGids(static_cast<size_t>(ngroups), static_cast<int>(dropToUser->gid));
+    int gr = ::getgrouplist(dropToUser->user.c_str(), static_cast<int>(dropToUser->gid), rawGids.data(), &ngroups);
+    if (gr < 0 && ngroups > 0 && ngroups <= 1024) {
+      rawGids.resize(static_cast<size_t>(ngroups));
+      gr = ::getgrouplist(dropToUser->user.c_str(), static_cast<int>(dropToUser->gid), rawGids.data(), &ngroups);
+    }
+    if (gr >= 0 && ngroups > 0) {
+      for (int i = 0; i < ngroups; ++i) supGroups.push_back(static_cast<gid_t>(rawGids[static_cast<size_t>(i)]));
+    }
+#else
+    supGroups.resize(static_cast<size_t>(ngroups), dropToUser->gid);
+    int gr = ::getgrouplist(dropToUser->user.c_str(), dropToUser->gid, supGroups.data(), &ngroups);
+    if (gr < 0 && ngroups > 0 && ngroups <= 1024) {
+      supGroups.resize(static_cast<size_t>(ngroups));
+      gr = ::getgrouplist(dropToUser->user.c_str(), dropToUser->gid, supGroups.data(), &ngroups);
+    }
+    if (gr >= 0 && ngroups > 0) supGroups.resize(static_cast<size_t>(ngroups));
+    else supGroups.clear();
+#endif
+    if (supGroups.empty()) supGroups.push_back(dropToUser->gid);
+  }
+
   pid_t pid = ::fork();
   if (pid < 0) {
     if (waitForExit) { ::close(outPipe[0]); ::close(outPipe[1]); }
@@ -252,7 +278,7 @@ inline bool runDirectTool(
     }
     closeAllFdsFrom(STDERR_FILENO + 1);
     if (doDrop) {
-      if (::initgroups(dropToUser->user.c_str(), dropToUser->gid) != 0) ::_exit(126);
+      if (::setgroups(static_cast<int>(supGroups.size()), supGroups.data()) != 0) ::_exit(126);
       if (::setgid(dropToUser->gid) != 0 || ::setuid(dropToUser->uid) != 0) ::_exit(126);
       (void)::chdir(dropToUser->home.c_str());
     }
@@ -1020,6 +1046,32 @@ inline void runCommandWithTimeout(
     return;
   }
 
+  std::vector<gid_t> supGroups;
+  if (doDrop) {
+    int ngroups = 64;
+#ifdef __APPLE__
+    std::vector<int> rawGids(static_cast<size_t>(ngroups), static_cast<int>(dropToUser->gid));
+    int gr = ::getgrouplist(dropToUser->user.c_str(), static_cast<int>(dropToUser->gid), rawGids.data(), &ngroups);
+    if (gr < 0 && ngroups > 0 && ngroups <= 1024) {
+      rawGids.resize(static_cast<size_t>(ngroups));
+      gr = ::getgrouplist(dropToUser->user.c_str(), static_cast<int>(dropToUser->gid), rawGids.data(), &ngroups);
+    }
+    if (gr >= 0 && ngroups > 0) {
+      for (int i = 0; i < ngroups; ++i) supGroups.push_back(static_cast<gid_t>(rawGids[static_cast<size_t>(i)]));
+    }
+#else
+    supGroups.resize(static_cast<size_t>(ngroups), dropToUser->gid);
+    int gr = ::getgrouplist(dropToUser->user.c_str(), dropToUser->gid, supGroups.data(), &ngroups);
+    if (gr < 0 && ngroups > 0 && ngroups <= 1024) {
+      supGroups.resize(static_cast<size_t>(ngroups));
+      gr = ::getgrouplist(dropToUser->user.c_str(), dropToUser->gid, supGroups.data(), &ngroups);
+    }
+    if (gr >= 0 && ngroups > 0) supGroups.resize(static_cast<size_t>(ngroups));
+    else supGroups.clear();
+#endif
+    if (supGroups.empty()) supGroups.push_back(dropToUser->gid);
+  }
+
   pid_t pid = ::fork();
   if (pid < 0) {
     ::close(outPipe[0]); ::close(outPipe[1]);
@@ -1035,7 +1087,7 @@ inline void runCommandWithTimeout(
     ::dup2(errPipe[1], STDERR_FILENO);
     closeAllFdsFrom(STDERR_FILENO + 1);
     if (doDrop) {
-      if (::initgroups(dropToUser->user.c_str(), dropToUser->gid) != 0) ::_exit(126);
+      if (::setgroups(static_cast<int>(supGroups.size()), supGroups.data()) != 0) ::_exit(126);
       if (::setgid(dropToUser->gid) != 0 || ::setuid(dropToUser->uid) != 0) ::_exit(126);
       (void)::chdir(dropToUser->home.c_str());
     }
@@ -1675,7 +1727,8 @@ inline bool performPosixOtaUpdate(
     return false;
   }
   int verCmp = 0;
-  if (comparePosixSemver(targetVer, "3.5.0", verCmp) && verCmp < 0) {
+  bool parsedVer = comparePosixSemver(targetVer, "3.5.0", verCmp);
+  if (!parsedVer || verCmp < 0) {
     bool allowDowngrade = payload.getBool("allowDowngrade", false) && !pinnedKey.empty() && !trimStr(payload.getStr("signature")).empty();
     if (!allowDowngrade) {
       outErr = "Refusing OTA downgrade from 3.5.0 to " + targetVer;
@@ -2235,9 +2288,19 @@ inline bool executeAgentTask(
       if (::geteuid() == 0) {
         runDirectTool("/bin/bash", {scriptPath}, {}, nullptr, 300, true, ec, so);
       } else if (credSrc == "end_user_uac" || adminUser.empty() || adminPass.empty()) {
+        std::string scriptSha;
+        sha256DigestHex(reinterpret_cast<const uint8_t*>(dl.body.data()), dl.body.size(), scriptSha);
         std::map<std::string, std::string> envVars;
-        envVars["VITRINE_PARAM_OSA"] = "do shell script \"/bin/bash " + scriptPath + "\" with administrator privileges";
+        std::string safeRootCopyCmd =
+            "umask 077; TMP_ROOT=$(mktemp /var/run/vitrine-promote.XXXXXX) || exit 96; "
+            "trap 'rm -f \"$TMP_ROOT\"' EXIT; "
+            "cp '" + scriptPath + "' \"$TMP_ROOT\" || exit 96; "
+            "GOT=$(/usr/bin/shasum -a 256 \"$TMP_ROOT\" | awk '{print $1}'); "
+            "if [ -z \"$GOT\" ] || [ \"$GOT\" != '" + scriptSha + "' ]; then exit 97; fi; "
+            "/bin/bash \"$TMP_ROOT\"";
+        envVars["VITRINE_PARAM_OSA"] = "do shell script \"" + safeRootCopyCmd + "\" with administrator privileges";
         runCommandWithTimeout("printf '%s\\n' \"$VITRINE_PARAM_OSA\" | /usr/bin/osascript -", "bash", envVars, 300, ec, so, se);
+        secureZeroString(envVars["VITRINE_PARAM_OSA"]);
       } else {
         auto escapeAppleStr = [](const std::string& s) {
           std::string out;
@@ -2248,11 +2311,21 @@ inline bool executeAgentTask(
           }
           return out;
         };
+        std::string scriptSha;
+        sha256DigestHex(reinterpret_cast<const uint8_t*>(dl.body.data()), dl.body.size(), scriptSha);
         std::map<std::string, std::string> envVars;
+        std::string safeRootCopyCmd =
+            "umask 077; TMP_ROOT=$(mktemp /var/run/vitrine-promote.XXXXXX) || exit 96; "
+            "trap 'rm -f \"$TMP_ROOT\"' EXIT; "
+            "cp '" + scriptPath + "' \"$TMP_ROOT\" || exit 96; "
+            "GOT=$(/usr/bin/shasum -a 256 \"$TMP_ROOT\" | awk '{print $1}'); "
+            "if [ -z \"$GOT\" ] || [ \"$GOT\" != '" + scriptSha + "' ]; then exit 97; fi; "
+            "/bin/bash \"$TMP_ROOT\"";
         envVars["VITRINE_PARAM_OSA"] =
-            "do shell script \"/bin/bash " + scriptPath + "\" user name \"" +
+            "do shell script \"" + escapeAppleStr(safeRootCopyCmd) + "\" user name \"" +
             escapeAppleStr(adminUser) + "\" password \"" + escapeAppleStr(adminPass) + "\" with administrator privileges";
         runCommandWithTimeout("printf '%s\\n' \"$VITRINE_PARAM_OSA\" | /usr/bin/osascript -", "bash", envVars, 300, ec, so, se);
+        secureZeroString(envVars["VITRINE_PARAM_OSA"]);
       }
       ::unlink(scriptPath.c_str());
 #else
@@ -2282,13 +2355,17 @@ inline bool executeAgentTask(
         if (usePkexec) {
           std::string pkBin = resolveExePath("pkexec");
           if (!pkBin.empty()) {
-            // Verify script integrity inside the elevated invocation to avoid temp-file swap TOCTOU
+            // Copy into root-owned 0700 file before verifying SHA-256 and executing to close TOCTOU window
             std::string scriptSha;
             sha256DigestHex(reinterpret_cast<const uint8_t*>(dl.body.data()), dl.body.size(), scriptSha);
             std::string verifyCmd =
-                "GOT=$(sha256sum '" + scriptPath + "' 2>/dev/null | awk '{print $1}'); "
+                "umask 077; TMP_ROOT=$(mktemp /var/run/vitrine-promote.XXXXXX) || exit 96; "
+                "trap 'rm -f \"$TMP_ROOT\"' EXIT; "
+                "cp '" + scriptPath + "' \"$TMP_ROOT\" || exit 96; "
+                "chmod 0700 \"$TMP_ROOT\" || exit 96; "
+                "GOT=$(sha256sum \"$TMP_ROOT\" 2>/dev/null | awk '{print $1}'); "
                 "if [ -z \"$GOT\" ] || [ \"$GOT\" != '" + scriptSha + "' ]; then echo 'Script integrity check failed' >&2; exit 97; fi; "
-                "exec /bin/bash '" + scriptPath + "'";
+                "/bin/bash \"$TMP_ROOT\"";
             runDirectTool(pkBin, {"/bin/bash", "-c", verifyCmd}, {}, nullptr, 300, true, ec, so);
           } else {
             se = "pkexec not available for graphical elevation prompt";
@@ -2845,17 +2922,32 @@ inline void sweepExpiredJitGrantsPosix(const std::string& baseDir) {
     std::string out;
     for (char c : u) {
       if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') out.push_back(c);
+      else if (c == '.') out += "-dot-";
       else out.push_back('_');
     }
     return out;
   };
 #endif
-  for (auto& g : arr.arrVal) {
+  for (size_t i = 0; i < arr.arrVal.size(); ++i) {
+    auto& g = arr.arrVal[i];
     if (g.type != JsonVal::J_OBJ) { changed = true; continue; }
     int64_t exp = g.getInt("expiresAtEpochSec", 0);
     std::string uname = trimStr(g.getStr("username"));
     if (exp > 0 && nowEpoch >= exp) {
+      bool hasOtherActive = false;
       if (!uname.empty()) {
+        for (size_t j = 0; j < arr.arrVal.size(); ++j) {
+          if (j == i || arr.arrVal[j].type != JsonVal::J_OBJ) continue;
+          if (trimStr(arr.arrVal[j].getStr("username")) == uname) {
+            int64_t otherExp = arr.arrVal[j].getInt("expiresAtEpochSec", 0);
+            if (otherExp == 0 || nowEpoch < otherExp) {
+              hasOtherActive = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!uname.empty() && !hasOtherActive) {
 #ifdef __APPLE__
         int rc = 1; std::string out;
         std::string dseditBin = (::access("/usr/sbin/dseditgroup", X_OK) == 0) ? "/usr/sbin/dseditgroup" : "/usr/bin/dseditgroup";
@@ -2889,10 +2981,17 @@ inline void tryEscrowMacOsFileVault(
   std::string prk;
   for (const std::string& p : {
            baseDir + "/filevault-prk.txt",
-           baseDir + "/.filevault-prk",
-           std::string("/Library/Application Support/vitrineagent/filevault-prk.txt"),
-           std::string("/Library/Application Support/vitrineagent/recovery-key.txt")}) {
-    std::string cand = trimStr(readTextFile(p));
+           baseDir + "/.filevault-prk"}) {
+    int pfd = ::open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (pfd < 0) continue;
+    struct stat pst{};
+    std::string cand;
+    if (::fstat(pfd, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_uid == 0 && pst.st_size > 0 && pst.st_size <= 4096) {
+      char buf[4096];
+      ssize_t n = ::read(pfd, buf, sizeof(buf));
+      if (n > 0) cand = trimStr(std::string(buf, static_cast<size_t>(n)));
+    }
+    ::close(pfd);
     if (cand.size() >= 8) {
       prk = cand;
       prkPathFound = p;

@@ -718,6 +718,43 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
         requiredPermission: 'remote:elevate'
       });
     }
+    const runBody = (request.body || {}) as { approvalRequestId?: string; soloSuperAdminBreakGlass?: boolean };
+    if (scriptRow) {
+      const actionKey = existing.target_type === 'device' ? 'script_run_default' : 'bulk_script_run';
+      const approvalRes = evaluateOrConsumeApproval({
+        actionKey,
+        scriptId: scriptRow.id,
+        actorUser: user,
+        targetCount: existing.target_type === 'device' ? 1 : 2,
+        targetSummary: `Run scheduled automation '${existing.name}' (${scriptRow.name})`,
+        payloadForHash: {
+          kind: 'scheduled_automation_run',
+          automationId: existing.id,
+          scriptId: scriptRow.id,
+          targetType: existing.target_type,
+          targetId: existing.target_id || null
+        },
+        tenantId: scope.tenantId || null,
+        approvalRequestId: runBody.approvalRequestId || null,
+        soloSuperAdminBreakGlass: Boolean(runBody.soloSuperAdminBreakGlass),
+        mfaVerified: Boolean(request.auth?.mfaVerified),
+        skipExecutorAutoRun: true
+      });
+      if (!approvalRes.approved) {
+        if (approvalRes.approvalRequired) {
+          return reply.status(202).send({
+            success: false,
+            approvalRequired: true,
+            approvalRequest: approvalRes.approvalRequest ?? approvalRes.request,
+            message: approvalRes.message
+          });
+        }
+        return reply.status(approvalRes.statusCode || approvalRes.status || approvalRes.errorStatus || 403).send({
+          success: false,
+          error: approvalRes.error || approvalRes.errorMessage || approvalRes.message || 'Dual-Control approval required.'
+        });
+      }
+    }
     try {
       const res = await runScheduledAutomationNow(id, getActorUsername(request));
       return res;
@@ -805,7 +842,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       if (!fs.existsSync(PACKAGES_DIR_PATH)) fs.mkdirSync(PACKAGES_DIR_PATH, { recursive: true });
       const safeName = `${id}-${path.basename(body.filename).replace(/[^a-zA-Z0-9._-]/g, '_')}`;
       localFilePath = path.join(PACKAGES_DIR_PATH, safeName);
-      fs.writeFileSync(localFilePath, buf);
+      await fs.promises.writeFile(localFilePath, buf);
       sha256 = crypto.createHash('sha256').update(buf).digest('hex');
       installerUrl = `/api/software-packages/${id}/download`;
     }
@@ -872,6 +909,14 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       }
       if (agentAuthed && agentAuth?.device?.tenant_id !== pkg.tenant_id) {
         return reply.status(403).send({ error: 'Forbidden' });
+      }
+      if (signedValid && query.devId) {
+        const signedDev = db.prepare('SELECT tenant_id FROM devices WHERE id = ?').get(query.devId) as
+          | { tenant_id?: string | null }
+          | undefined;
+        if (!signedDev || signedDev.tenant_id !== pkg.tenant_id) {
+          return reply.status(403).send({ error: 'Forbidden' });
+        }
       }
     }
 
@@ -1024,6 +1069,14 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
         }
         continue;
       }
+      if (pkg.tenant_id && dev.tenant_id !== pkg.tenant_id) {
+        if (explicitIds.includes(devId)) {
+          return reply.status(400).send({
+            error: `Tenant mismatch: package '${pkg.name}' belongs to a different client tenant than '${dev.hostname}'.`
+          });
+        }
+        continue;
+      }
       if (!isCompatibleDeviceOs(dev.os_type)) {
         if (explicitIds.includes(devId) || targetIds.length === 1) {
           return reply.status(400).send({
@@ -1077,7 +1130,8 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
         tenantId: pkg.tenant_id || null,
         approvalRequestId: body.approvalRequestId || null,
         soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
-        mfaVerified: Boolean(request.auth?.mfaVerified)
+        mfaVerified: Boolean(request.auth?.mfaVerified),
+        skipExecutorAutoRun: true
       });
       if (!approvalRes.approved) {
         if (approvalRes.approvalRequired) {
@@ -2355,6 +2409,9 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     }
     if (bpol?.tenant_id && !canUserAccessTenant(request.auth?.user, bpol.tenant_id)) {
       return reply.status(403).send({ error: 'Forbidden' });
+    }
+    if (bpol?.tenant_id && bpol.tenant_id !== dev.tenant_id) {
+      return reply.status(400).send({ error: 'Backup policy belongs to a different client tenant than the target endpoint.' });
     }
 
     const engine = String(

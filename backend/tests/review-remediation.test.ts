@@ -220,12 +220,13 @@ test('3. JIT elevation enforces cross-device/cross-tenant isolation, server expi
       mfaVerified: true
     });
     assert.equal(reqRes.status, 201);
-    assert.ok(reqRes.grant?.id);
-    const grantId = reqRes.grant.id as string;
+    const reqGrant = reqRes.grant as { id?: string; duration_minutes?: number; expires_at?: string } | undefined;
+    assert.ok(reqGrant?.id);
+    const grantId = reqGrant.id;
 
     // Clamped duration ceiling <= 480m
-    assert.equal(reqRes.grant.duration_minutes, 480);
-    const serverExpMs = new Date(String(reqRes.grant.expires_at)).getTime();
+    assert.equal(reqGrant.duration_minutes, 480);
+    const serverExpMs = new Date(String(reqGrant.expires_at)).getTime();
     assert.ok(serverExpMs <= Date.now() + 481 * 60_000);
 
     // Cross-device IDOR: grant on dev-rr-a cannot be revoked via dev-rr-b route
@@ -676,8 +677,7 @@ test('10. Hold-theme media enforces tenant isolation and V3 backup/restore prese
     const created = await backupMod.backupService.createBackupStreamed({
       triggerType: 'manual',
       notes: 'Hold theme V3 preservation test',
-      actorUsername: 'rr.sa1',
-      forceEncrypt: true
+      actorUsername: 'rr.sa1'
     });
     assert.equal(created.formatVersion, 3);
 
@@ -688,6 +688,78 @@ test('10. Hold-theme media enforces tenant isolation and V3 backup/restore prese
     assert.equal(restored.success, true);
     assert.equal(fs.existsSync(clipPath), true);
     assert.deepEqual(fs.readFileSync(clipPath), mp4Bytes);
+  } finally {
+    await app.close();
+  }
+});
+
+test('11. Round 2 security regressions: passkey discoverable login, orphaned hold-theme 404, sanitized backup target, fleet-wide multi_admin vote', async () => {
+  const epBackupsMod = await import('../src/services/backup/endpointBackups.js');
+  const approvalsMod = await import('../src/services/approvals/index.js');
+
+  // 1) Sanitized backup storage target creation returns no secret ciphertexts
+  const target = epBackupsMod.createBackupStorageTarget({
+    tenantId: 't-rr-a',
+    name: 'RR2 S3 Target',
+    targetType: 's3',
+    endpointOrPath: 'https://s3.example.test',
+    bucketOrShare: 'rr2-bucket',
+    secret: 'super-secret-key-value',
+    resticPassword: 'super-secret-restic-pass'
+  }) as unknown as Record<string, unknown>;
+  assert.equal(target.has_secret, true);
+  assert.equal(target.has_restic_password, true);
+  assert.equal('secret_enc' in target, false);
+  assert.equal('restic_password_enc' in target, false);
+
+  // 2) Fleet-wide (tenant_id IS NULL) multi_admin approval request rejects tenant-scoped voter
+  const directId = 'apr-rr2-fleet-guard';
+  const now = new Date().toISOString();
+  const exp = new Date(Date.now() + 3600_000).toISOString();
+  dbMod.db
+    .prepare(
+      `INSERT INTO approval_requests (
+        id, action_key, script_id, target_summary, payload_json, payload_sha256,
+        approval_mode, required_approvals, requester_user_id, requester_username, requester_role,
+        tenant_id, status, approvals_json, expires_at, created_at
+      ) VALUES (?, 'updater_apply', NULL, 'Fleet update test', ?, ?, 'multi_admin', 2, 'u-rr-sa1', 'rr.sa1', 'msp_super_admin', NULL, 'pending', '[]', ?, ?)`
+    )
+    .run(directId, '{"kind":"updater_apply","__skipAutoRun":true}', '0'.repeat(64), exp, now);
+  const tenantScopedVoter = loadAuthenticatedUser('u-rr-tb');
+  const voteRes = await approvalsMod.voteOnApprovalRequest({
+    requestId: directId,
+    voter: tenantScopedVoter,
+    decision: 'approve',
+    comment: 'Attempted cross-tenant vote on fleet-wide request'
+  });
+  assert.equal(voteRes.status, 403);
+
+  const app = await buildApp();
+  try {
+    // 3) Passkey login omits allowCredentials (no account/credential enumeration)
+    dbMod.db.prepare('UPDATE settings SET passkeys_enabled = 1 WHERE id = 1').run();
+    const pkRes = await app.inject({
+      method: 'POST',
+      url: '/api/auth/passkey/login/options',
+      payload: { identifier: 'rr.sa1' }
+    });
+    assert.equal(pkRes.statusCode, 200);
+    const pkJson = pkRes.json();
+    assert.equal(pkJson.options?.allowCredentials, undefined);
+
+    // 4) Orphaned hold-theme media file fails closed with 404
+    const saSess = authMod.createUserSession('u-rr-sa1', '127.0.0.1', 'test-agent', { mfaVerified: true });
+    const orphanName = `ht-${'f'.repeat(24)}.mp4`;
+    const orphanDir = path.join(tmpBrandingDir, 'hold-themes');
+    fs.mkdirSync(orphanDir, { recursive: true });
+    fs.writeFileSync(path.join(orphanDir, orphanName), Buffer.from('orphan-video-bytes'));
+
+    const orphanRes = await app.inject({
+      method: 'GET',
+      url: `/api/hold-themes/media/${orphanName}`,
+      headers: { cookie: `vitrine_session=${saSess.rawToken}` }
+    });
+    assert.equal(orphanRes.statusCode, 404);
   } finally {
     await app.close();
   }

@@ -721,16 +721,19 @@ export function App() {
         return;
       }
       if (res.success) {
+        setQsAdminPassword('');
         setQsMessageIsError(false);
         setQsMessage(res.message || 'Remote elevation command dispatched.');
         setQsSelectedSession(null);
         loadQuickSupportQueue();
         loadData();
       } else {
+        setQsAdminPassword('');
         setQsMessageIsError(true);
         setQsMessage(res.error || 'Elevation failed.');
       }
     } catch (err: unknown) {
+      setQsAdminPassword('');
       setQsMessageIsError(true);
       setQsMessage(err instanceof Error ? err.message : 'Elevation failed.');
     } finally {
@@ -1513,7 +1516,10 @@ export function App() {
 
       <MfaChallengeModal
         isOpen={qsElevationMfaOpen}
-        onClose={() => setQsElevationMfaOpen(false)}
+        onClose={() => {
+          setQsElevationMfaOpen(false);
+          setQsAdminPassword('');
+        }}
         onSuccess={() => {
           setQsElevationMfaOpen(false);
           handleElevateQuickSupport();

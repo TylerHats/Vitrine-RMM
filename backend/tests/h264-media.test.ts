@@ -75,7 +75,7 @@ test('mediaHub negotiates H.264 per viewer_capabilities, wraps VH26 frames, repl
   mediaHub.createMediaSession({
     sessionId: sid,
     deviceId: 'dev-h264-1',
-    mode: 'kvm',
+    mode: 'interactive',
     technician: 'tech_h264',
     ownerUserId: 'usr-tech-h264',
     recordingEnabled: false
@@ -166,7 +166,7 @@ test('mediaHub H.264 recording waits for a keyframe before spawning FFmpeg', asy
   mediaHub.createMediaSession({
     sessionId: sid,
     deviceId: 'dev-h264-rec',
-    mode: 'kvm',
+    mode: 'interactive',
     technician: 'tech_rec',
     ownerUserId: 'usr-tech-rec',
     recordingEnabled: true

@@ -613,22 +613,7 @@ inline bool fillRandomBytes(void* buf, size_t len) {
   if (s_fn && s_fn(nullptr, static_cast<PUCHAR>(buf), static_cast<ULONG>(len), 0x00000002 /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */) == 0) {
     return true;
   }
-  static volatile LONG64 s_seq = 0;
-  LARGE_INTEGER qpc{};
-  QueryPerformanceCounter(&qpc);
-  uint64_t seed = GetTickCount64() ^
-                  static_cast<uint64_t>(qpc.QuadPart) ^
-                  (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^
-                  (static_cast<uint64_t>(GetCurrentThreadId()) << 16) ^
-                  static_cast<uint64_t>(InterlockedIncrement64(&s_seq));
-  uint8_t* out = static_cast<uint8_t*>(buf);
-  for (size_t i = 0; i < len; ++i) {
-    seed ^= seed << 13;
-    seed ^= seed >> 7;
-    seed ^= seed << 17;
-    out[i] = static_cast<uint8_t>(seed & 0xFF);
-  }
-  return true;
+  return false;
 }
 
 inline std::string randomHexStr(size_t numBytes = 8) {
@@ -1548,7 +1533,7 @@ inline bool ensureHardenedTrayDirs(
   ensureDirRecursive(trayBaseDir);
   if (!isSafeDirectoryNoReparse(trayBaseDir)) return false;
   if (!isUserLocalMode) {
-    grantUsersReadExecAcl(trayBaseDir);
+    if (!grantUsersReadExecAcl(trayBaseDir)) return false;
   }
   std::wstring inbox = joinPath(trayBaseDir, L"inbox");
   std::wstring outbox = joinPath(trayBaseDir, L"outbox");
@@ -1556,8 +1541,7 @@ inline bool ensureHardenedTrayDirs(
   ensureDirRecursive(outbox);
   if (!isSafeDirectoryNoReparse(inbox) || !isSafeDirectoryNoReparse(outbox)) return false;
   if (!isUserLocalMode) {
-    grantUsersReadExecAcl(inbox);
-    grantUsersModifyAcl(outbox);
+    if (!grantUsersReadExecAcl(inbox) || !grantUsersModifyAcl(outbox)) return false;
   }
   outInboxDir = std::move(inbox);
   outOutboxDir = std::move(outbox);

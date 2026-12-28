@@ -43,6 +43,8 @@ backend/tests
 backend/macos-helper
 frontend/README.md
 .gitleaksignore
-vitrine-default.ico
+**/vitrine-default.ico
+branding/*
+!branding/logo.png
 .vscode
 .idea

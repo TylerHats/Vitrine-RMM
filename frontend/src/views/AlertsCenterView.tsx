@@ -78,7 +78,7 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
       needsSeparateSummary
         ? fetchAlertIncidents({ tenant_id: tenantFilter }).catch(() => [])
         : Promise.resolve(null),
-      currentUser?.role !== 'client_admin'
+      currentUser?.role !== 'client_admin' && currentUser?.role !== 'auditor'
         ? fetchNotificationChannels().catch(() => [])
         : Promise.resolve([])
     ]);

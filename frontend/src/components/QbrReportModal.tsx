@@ -221,6 +221,21 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
           </button>
         </div>
 
+        {qbrNotice && (
+          <div
+            className="no-print"
+            style={{
+              padding: '0.6rem 2rem',
+              borderBottom: '1px solid var(--glass-border)',
+              background: 'var(--surface-panel-muted)',
+              fontSize: '0.8rem',
+              color: qbrNotice.startsWith('✓') ? 'var(--accent-success)' : 'var(--accent-danger)'
+            }}
+          >
+            {qbrNotice}
+          </div>
+        )}
+
         {showEmailPanel && (
           <div className="no-print" style={{ padding: '1rem 2rem', borderBottom: '1px solid var(--glass-border)', background: 'var(--surface-panel-muted)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', alignItems: 'end' }}>
@@ -249,11 +264,6 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
                 {savingSchedule ? 'Saving...' : 'Save Schedule'}
               </button>
             </div>
-            {qbrNotice && (
-              <div style={{ fontSize: '0.78rem', color: qbrNotice.startsWith('✓') ? 'var(--accent-success)' : 'var(--accent-danger)' }}>
-                {qbrNotice}
-              </div>
-            )}
             {schedules.length > 0 && (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
                 {schedules.map((sch) => (

@@ -699,6 +699,9 @@ inline ParsedUrl parseUrl(const std::string& rawUrl) {
     return res;
   }
 
+  for (unsigned char ch : u) {
+    if (ch <= 0x20 || ch == 0x7f) return res;
+  }
   size_t slashPos = u.find('/', pos);
   std::string hostPort = (slashPos == std::string::npos) ? u.substr(pos) : u.substr(pos, slashPos - pos);
   res.path = (slashPos == std::string::npos) ? "/" : u.substr(slashPos);

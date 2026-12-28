@@ -4,7 +4,7 @@
   "description": "Modern, glassmorphic self-hosted RMM with native WSS agents, optional MeshCentral 2 bridge, Ghost Sessions, Intel AMT & PSA integrations.",
   "private": true,
   "engines": {
-    "node": "^20.19.0 || >=22.12.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "build": "npm run build --prefix frontend && npm run build --prefix backend",

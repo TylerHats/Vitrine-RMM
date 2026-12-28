@@ -61,37 +61,40 @@ export const Sidebar: React.FC<SidebarProps> = ({
   enabledModules = DEFAULT_ENABLED_MODULES
 }) => {
   const isClientAdmin = currentUser?.role === 'client_admin';
+  const isAuditor = currentUser?.role === 'auditor';
   const isSuperAdmin = Boolean(currentUser && checkIsSuperAdmin(currentUser));
 
   const coreNavItems = [
-    { id: 'dashboard', label: 'Fleet Dashboard', icon: LayoutDashboard, allowClient: true },
-    { id: 'devices', label: 'Devices', icon: Monitor, allowClient: true },
-    { id: 'alerts', label: 'Alerts & Incidents', icon: BellRing, allowClient: true },
-    { id: 'policies', label: 'Policies', icon: ShieldCheck, allowClient: false },
-    { id: 'patching', label: 'Patch & Software', icon: RefreshCw, allowClient: true },
-    { id: 'scripts', label: 'Scripts & Schedules', icon: Code2, allowClient: false },
-    { id: 'self-healing', label: 'Self-Healing', icon: HeartPulse, allowClient: false },
-    { id: 'recordings', label: 'Session Recordings', icon: Video, allowClient: false }
-  ].filter((item) => !isClientAdmin || item.allowClient);
+    { id: 'dashboard', label: 'Fleet Dashboard', icon: LayoutDashboard, allowClient: true, allowAuditor: true },
+    { id: 'devices', label: 'Devices', icon: Monitor, allowClient: true, allowAuditor: true },
+    { id: 'alerts', label: 'Alerts & Incidents', icon: BellRing, allowClient: true, allowAuditor: true },
+    { id: 'policies', label: 'Policies', icon: ShieldCheck, allowClient: false, allowAuditor: true },
+    { id: 'patching', label: 'Patch & Software', icon: RefreshCw, allowClient: true, allowAuditor: true },
+    { id: 'scripts', label: 'Scripts & Schedules', icon: Code2, allowClient: false, allowAuditor: false },
+    { id: 'self-healing', label: 'Self-Healing', icon: HeartPulse, allowClient: false, allowAuditor: false },
+    { id: 'recordings', label: 'Session Recordings', icon: Video, allowClient: false, allowAuditor: false }
+  ].filter((item) => (!isClientAdmin || item.allowClient) && (!isAuditor || item.allowAuditor));
 
   const infraNavItems: Array<{
     id: string;
     label: string;
     icon: typeof BookOpen;
     allowClient: boolean;
+    allowAuditor?: boolean;
     moduleKey?: FeatureModuleKey;
   }> = [
-    { id: 'documentation', label: 'Documentation', icon: BookOpen, allowClient: true, moduleKey: 'documentation' as const },
-    { id: 'topology', label: 'Network & Topology', icon: Network, allowClient: false, moduleKey: 'network_topology' as const },
-    { id: 'virtualization', label: 'Hypervisors & VMs', icon: Server, allowClient: false, moduleKey: 'virtualization' as const },
-    { id: 'backups', label: 'Endpoint Backups', icon: HardDrive, allowClient: false, moduleKey: 'backups' as const },
-    { id: 'shadow-it', label: 'Shadow IT', icon: ShieldAlert, allowClient: false, moduleKey: 'shadow_it' as const },
-    { id: 'psa', label: 'Tickets & Time', icon: Ticket, allowClient: false, moduleKey: 'psa_ticketing' as const },
-    { id: 'audit', label: 'Audit Logs', icon: ScrollText, allowClient: false },
-    ...(isSuperAdmin ? [{ id: 'migrations', label: 'Agent Migrations', icon: ArrowRightLeft, allowClient: false }] : []),
-    ...(isSuperAdmin ? [{ id: 'settings', label: 'Settings', icon: Settings, allowClient: false }] : [])
+    { id: 'documentation', label: 'Documentation', icon: BookOpen, allowClient: true, allowAuditor: true, moduleKey: 'documentation' as const },
+    { id: 'topology', label: 'Network & Topology', icon: Network, allowClient: false, allowAuditor: true, moduleKey: 'network_topology' as const },
+    { id: 'virtualization', label: 'Hypervisors & VMs', icon: Server, allowClient: false, allowAuditor: true, moduleKey: 'virtualization' as const },
+    { id: 'backups', label: 'Endpoint Backups', icon: HardDrive, allowClient: false, allowAuditor: false, moduleKey: 'backups' as const },
+    { id: 'shadow-it', label: 'Shadow IT', icon: ShieldAlert, allowClient: false, allowAuditor: true, moduleKey: 'shadow_it' as const },
+    { id: 'psa', label: 'Tickets & Time', icon: Ticket, allowClient: false, allowAuditor: false, moduleKey: 'psa_ticketing' as const },
+    { id: 'audit', label: 'Audit Logs', icon: ScrollText, allowClient: false, allowAuditor: true },
+    ...(isSuperAdmin ? [{ id: 'migrations', label: 'Agent Migrations', icon: ArrowRightLeft, allowClient: false, allowAuditor: false }] : []),
+    ...(isSuperAdmin ? [{ id: 'settings', label: 'Settings', icon: Settings, allowClient: false, allowAuditor: false }] : [])
   ].filter((item) => {
     if (isClientAdmin && !item.allowClient) return false;
+    if (isAuditor && item.allowAuditor === false) return false;
     if (item.moduleKey && !enabledModules[item.moduleKey]) return false;
     return true;
   });

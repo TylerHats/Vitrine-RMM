@@ -9,7 +9,7 @@ import {
   triggerAuditChainAnchor,
   verifyAuditLogChain
 } from '../services/api.js';
-import { hasPermission, isSuperAdmin } from '../utils/permissions.js';
+import { isSuperAdmin } from '../utils/permissions.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 
 export const AuditExplorerView: React.FC = () => {
@@ -76,7 +76,9 @@ export const AuditExplorerView: React.FC = () => {
     }
   };
 
+  const logsReqSeqRef = React.useRef(0);
   const loadLogs = useCallback(async () => {
+    const seq = ++logsReqSeqRef.current;
     setLoading(true);
     try {
       const rows = await fetchAuditLogs({
@@ -85,26 +87,35 @@ export const AuditExplorerView: React.FC = () => {
         action: action.trim() || undefined,
         limit
       });
-      setLogs(rows);
+      if (seq === logsReqSeqRef.current) {
+        setLogs(rows);
+      }
     } finally {
-      setLoading(false);
+      if (seq === logsReqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [search, username, action, limit]);
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([
-      verifyAuditLogChain().catch(() => null),
-      fetchAuditAnchors(5).catch(() => ({ anchors: [] as AuditChainAnchor[], latest: null })),
-      fetchAuthStatus().catch(() => null)
-    ]).then(([verifyData, anchorsData, authData]) => {
-      if (cancelled) return;
-      setVerifyRes(verifyData);
-      setLatestAnchor(anchorsData.latest);
-      if (authData?.user) {
-        setCanAnchor(isSuperAdmin(authData.user) || hasPermission(authData.user, 'settings:write'));
-      }
-    });
+    fetchAuthStatus()
+      .catch(() => null)
+      .then((authData) => {
+        if (cancelled) return;
+        const user = authData?.user || null;
+        const superAdmin = isSuperAdmin(user);
+        setCanAnchor(superAdmin);
+        if (!superAdmin) return;
+        Promise.all([
+          verifyAuditLogChain().catch(() => null),
+          fetchAuditAnchors(5).catch(() => ({ anchors: [] as AuditChainAnchor[], latest: null }))
+        ]).then(([verifyData, anchorsData]) => {
+          if (cancelled) return;
+          setVerifyRes(verifyData);
+          setLatestAnchor(anchorsData.latest);
+        });
+      });
     return () => {
       cancelled = true;
     };

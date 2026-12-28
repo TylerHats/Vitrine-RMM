@@ -339,6 +339,7 @@ final class MacPrivacyController {
         self.eventTap = tap
         self.tapSource = src
         self.tapRunLoop = rl
+        self.inputBlockerStarting = false
         self.stateLock.unlock()
 
         if let s = src {
@@ -409,9 +410,17 @@ final class MacPrivacyController {
       return false
     }
     let uid = getuid()
-    return resolved.hasPrefix("/tmp/vt-cap-\(uid)/") ||
-           resolved.hasPrefix("/private/tmp/vt-cap-\(uid)/") ||
-           resolved.contains("/hold-themes/")
+    if resolved.hasPrefix("/tmp/vt-cap-\(uid)/") || resolved.hasPrefix("/private/tmp/vt-cap-\(uid)/") {
+      return true
+    }
+    if resolved.hasPrefix("/Library/Application Support/") {
+      let rest = resolved.dropFirst("/Library/Application Support/".count)
+      let parts = rest.split(separator: "/")
+      if parts.count == 3 && parts[1] == "hold-themes" {
+        return true
+      }
+    }
+    return false
   }
 
   private func updateBlankOverlay(enabled: Bool, holdTheme: [String: Any]?) {
@@ -602,12 +611,19 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     let cb = self.onStopped
     stopLock.unlock()
     if let vt = vt {
-      VTCompressionSessionInvalidate(vt)
+      writeQueue.async {
+        VTCompressionSessionInvalidate(vt)
+      }
     }
     MacPrivacyController.shared.reset()
     sc?.stopCapture { _ in }
     if fd != STDOUT_FILENO && fd >= 0 {
-      Darwin.close(fd)
+      Darwin.shutdown(fd, SHUT_RDWR)
+      ctlQueue.async { [writeQueue] in
+        writeQueue.async {
+          Darwin.close(fd)
+        }
+      }
     }
     if let cb = cb {
       DispatchQueue.main.async { cb() }
@@ -726,6 +742,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     ctlQueue.async { [weak self] in
       guard let self = self else { return }
       var lineBuf = Data()
+      var discardUntilNewline = false
       var readBuf = [UInt8](repeating: 0, count: 4096)
       while !self.isStoppedNow() {
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -743,9 +760,26 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
             self.stop()
             break
           }
+          if discardUntilNewline {
+            if let nlIdx = readBuf[0..<n].firstIndex(of: 0x0A) {
+              discardUntilNewline = false
+              let start = nlIdx + 1
+              if start < n {
+                lineBuf.append(contentsOf: readBuf[start..<n])
+              }
+            }
+            continue
+          }
           lineBuf.append(readBuf, count: n)
-          if lineBuf.count > 65536 {
-            lineBuf.removeAll(keepingCapacity: false)
+          if lineBuf.count > 262144 {
+            if let lastNl = lineBuf.lastIndex(of: 0x0A) {
+              let rem = lineBuf.subdata(in: (lastNl + 1)..<lineBuf.count)
+              lineBuf.removeAll(keepingCapacity: false)
+              discardUntilNewline = !rem.isEmpty
+            } else {
+              lineBuf.removeAll(keepingCapacity: false)
+              discardUntilNewline = true
+            }
             continue
           }
           while let nl = lineBuf.firstIndex(of: 0x0A) {
@@ -1134,22 +1168,42 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
         }
       }
       if let blockBuf = CMSampleBufferGetDataBuffer(sb) {
+        var lenAtOffset: Int = 0
         var totalLen: Int = 0
         var dataPtr: UnsafeMutablePointer<Int8>?
-        if CMBlockBufferGetDataPointer(blockBuf, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &dataPtr) == kCMBlockBufferNoErr,
-           let rawPtr = dataPtr {
-          let u8Ptr = UnsafeRawPointer(rawPtr).assumingMemoryBound(to: UInt8.self)
+        var copiedBuf: [UInt8]?
+        let status = CMBlockBufferGetDataPointer(
+          blockBuf,
+          atOffset: 0,
+          lengthAtOffsetOut: &lenAtOffset,
+          totalLengthOut: &totalLen,
+          dataPointerOut: &dataPtr
+        )
+        let appendFromPointer: (UnsafePointer<UInt8>, Int) -> Void = { u8Ptr, len in
           var offset = 0
-          while offset + 4 <= totalLen {
+          while offset + 4 <= len {
             let naluLen = (Int(u8Ptr[offset]) << 24) |
                           (Int(u8Ptr[offset + 1]) << 16) |
                           (Int(u8Ptr[offset + 2]) << 8) |
                           Int(u8Ptr[offset + 3])
             offset += 4
-            if naluLen <= 0 || offset + naluLen > totalLen { break }
+            if naluLen <= 0 || offset + naluLen > len { break }
             annexB.append(contentsOf: startCode)
             annexB.append(u8Ptr.advanced(by: offset), count: naluLen)
             offset += naluLen
+          }
+        }
+        if status == kCMBlockBufferNoErr, totalLen > 0 {
+          if let rawPtr = dataPtr, lenAtOffset >= totalLen {
+            appendFromPointer(UnsafeRawPointer(rawPtr).assumingMemoryBound(to: UInt8.self), totalLen)
+          } else {
+            var tmp = [UInt8](repeating: 0, count: totalLen)
+            if CMBlockBufferCopyDataBytes(blockBuf, atOffset: 0, dataLength: totalLen, destination: &tmp) == kCMBlockBufferNoErr {
+              copiedBuf = tmp
+              copiedBuf?.withUnsafeBufferPointer { bp in
+                if let base = bp.baseAddress { appendFromPointer(base, bp.count) }
+              }
+            }
           }
         }
       }

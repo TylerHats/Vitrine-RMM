@@ -701,6 +701,16 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
     ) {
       return reply.status(403).send({ error: 'Script is restricted or does not exist.' });
     }
+    const scriptApprovalMode = String(script.approval_mode || 'inherit').trim().toLowerCase();
+    const defaultScriptRule = db
+      .prepare("SELECT enabled, approval_mode FROM approval_rules WHERE action_key = 'script_run_default'")
+      .get() as { enabled?: number; approval_mode?: string } | undefined;
+    const requiresApproval =
+      (scriptApprovalMode !== 'none' && scriptApprovalMode !== 'inherit') ||
+      (scriptApprovalMode === 'inherit' && Boolean(defaultScriptRule?.enabled) && String(defaultScriptRule?.approval_mode || 'none') !== 'none');
+    if (requiresApproval) {
+      return reply.status(403).send({ error: 'Script requires Dual-Control approval and cannot be executed from the Guest Vendor Portal.' });
+    }
 
     let guestCmd = String(script.code || '');
     let guestShell: 'powershell' | 'bash' | 'batch' =

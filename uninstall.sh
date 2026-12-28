@@ -353,9 +353,9 @@ read_env_key_from() {
     path_check_priv -f "$env_file" || return 0
     local sed_expr="s/^[[:space:]]*${key}=[[:space:]]*[\"']\\{0,1\\}\\([^\"'#]*\\)[\"']\\{0,1\\}[[:space:]]*\$/\\1/p"
     if [ -r "$env_file" ]; then
-        sed -n "$sed_expr" "$env_file" | tail -n 1 | sed 's/[[:space:]]*$//'
+        sed -n "$sed_expr" "$env_file" | tail -n 1 | tr -d '\r' | sed 's/[[:space:]]*$//'
     else
-        run_priv sed -n "$sed_expr" "$env_file" | tail -n 1 | sed 's/[[:space:]]*$//'
+        run_priv sed -n "$sed_expr" "$env_file" | tail -n 1 | tr -d '\r' | sed 's/[[:space:]]*$//'
     fi
 }
 
@@ -663,6 +663,7 @@ if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ] && [ "$DB_EXISTS" -eq 1 ] && command
 fi
 
 if [ "$REMOVE_AGENTS" -eq 1 ] && [ "$DB_EXISTS" -eq 1 ] && [ -f "$PROJ_ROOT/backend/dist/db/index.js" ] && command -v node &> /dev/null; then
+    NODE_BIN="$(command -v node)"
     SERVER_ACTIVE=0
     if is_vitrine_running; then
         SERVER_ACTIVE=1
@@ -675,7 +676,7 @@ if [ "$REMOVE_AGENTS" -eq 1 ] && [ "$DB_EXISTS" -eq 1 ] && [ -f "$PROJ_ROOT/back
         BRANDING_DIR="$RESOLVED_BRANDING_DIR" \
         VITRINE_SERVER_ACTIVE="$SERVER_ACTIVE" \
         VITRINE_PORT="$RESOLVED_PORT" \
-        run_node_as_db_owner node --input-type=module -e '
+        run_node_as_db_owner "$NODE_BIN" --input-type=module -e '
           import crypto from "crypto";
           import { db, initDatabase, closeDatabase } from "./dist/db/index.js";
           const serverActive = process.env.VITRINE_SERVER_ACTIVE === "1";
@@ -711,7 +712,7 @@ if [ "$REMOVE_AGENTS" -eq 1 ] && [ "$DB_EXISTS" -eq 1 ] && [ -f "$PROJ_ROOT/back
                 if (!bearerToken) {
                   try {
                     const adminUser = db.prepare(
-                      "SELECT id FROM users WHERE role IN ('\''msp_super_admin'\'', '\''super_admin'\'', '\''admin'\'') ORDER BY CASE WHEN COALESCE(totp_enabled, 0) = 0 OR totp_confirmed_at IS NOT NULL THEN 0 ELSE 1 END LIMIT 1"
+                      "SELECT id FROM users WHERE role IN ('\''msp_super_admin'\'', '\''super_admin'\'') AND COALESCE(active, 1) = 1 ORDER BY CASE WHEN COALESCE(totp_enabled, 0) = 0 OR totp_confirmed_at IS NOT NULL THEN 0 ELSE 1 END LIMIT 1"
                     ).get();
                     if (adminUser && adminUser.id) {
                       const rawTok = crypto.randomBytes(32).toString("base64url");
@@ -1054,8 +1055,9 @@ if [ "$HAS_EXPORT_SOURCES" -eq 1 ]; then
 
             if [ "$KEEP_VAULT" -eq 0 ]; then
                 safe_rm_path "$RESOLVED_DATA_DIR/.vault-key.json"
+                safe_rm_path "$RESOLVED_DATA_DIR/agent-update-signing.key"
             else
-                echo "    [KEEP] Master vault key (.vault-key.json) retained."
+                echo "    [KEEP] Master vault key (.vault-key.json) and Ed25519 agent update signing key retained."
             fi
 
             if [ "$KEEP_BACKUPS" -eq 0 ]; then
@@ -1078,7 +1080,6 @@ if [ "$HAS_EXPORT_SOURCES" -eq 1 ]; then
                 safe_rm_path "$RESOLVED_DATA_DIR/agent-slots"
                 safe_rm_path "$RESOLVED_DATA_DIR/file-staging"
                 safe_rm_path "$RESOLVED_DATA_DIR/macos-cache"
-                safe_rm_path "$RESOLVED_DATA_DIR/agent-update-signing.key"
                 safe_rm_path "$RESOLVED_DATA_DIR/setup-code"
                 for wd_file in "$RESOLVED_DATA_DIR"/*watchdog*; do
                     [ -e "$wd_file" ] || [ -L "$wd_file" ] || continue

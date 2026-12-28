@@ -37,7 +37,16 @@ export const FeatureModulesTab: React.FC<FeatureModulesTabProps> = ({
     }
     setSavingModules(true);
     try {
-      const res = await updateFeatureModules(next);
+      const res = await updateFeatureModules(next) as { success: boolean; mfaRequired?: boolean; enabled?: Record<string, boolean>; error?: string };
+      if (res.mfaRequired) {
+        setEnabledModules(previous);
+        requestMfaRetry({
+          title: 'Step-Up MFA: Update Feature Modules',
+          secretType: 'system_settings',
+          onVerified: () => handleToggleModule(modKey, checked)
+        });
+        return;
+      }
       if (res.success && res.enabled) {
         const updatedModules = resolveEnabledModules(res.enabled);
         setEnabledModules(updatedModules);

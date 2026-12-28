@@ -160,6 +160,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
   const [executions, setExecutions] = useState<ScriptExecutionRecord[]>([]);
   const [loadingExecutions, setLoadingExecutions] = useState(false);
   const selectedScriptRef = useRef<ScriptItem | null>(null);
+  const pollGenRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
   const [confirmModal, setConfirmModal] = useState<{
@@ -674,14 +675,15 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
           message: res.message
         });
         if (res.running && Array.isArray(res.executions) && res.executions.length > 0) {
-          // Runs now return right away; poll each execution until it finishes so the
-          // history table updates without blocking on the script's timeout.
+          // Runs return immediately; poll until finished with unmount/script-switch guard
           const pending = new Set(res.executions.map((e) => e.executionId));
           const scriptId = selectedScript.id;
+          const myPollToken = ++pollGenRef.current;
           const deadline = Date.now() + ((selectedScript.timeout_sec || 300) + 60) * 1000;
           void (async () => {
-            while (pending.size > 0 && Date.now() < deadline) {
+            while (pending.size > 0 && Date.now() < deadline && pollGenRef.current === myPollToken && mountedRef.current) {
               await new Promise((r) => setTimeout(r, 3000));
+              if (pollGenRef.current !== myPollToken || !mountedRef.current) break;
               for (const id of Array.from(pending)) {
                 try {
                   const ex = await fetchScriptExecution(id);
@@ -690,7 +692,10 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                   pending.delete(id);
                 }
               }
-              await loadExecutions(scriptId);
+              if (pollGenRef.current !== myPollToken || !mountedRef.current) break;
+              if (selectedScriptRef.current?.id === scriptId) {
+                await loadExecutions(scriptId);
+              }
             }
           })();
         }
@@ -735,7 +740,19 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
 
   const handleRunAutomationNow = async (id: string) => {
     try {
-      const res = await runAutomationNow(id);
+      const res = (await runAutomationNow(id)) as {
+        success?: boolean;
+        approvalRequired?: boolean;
+        message?: string;
+        targetedDevices?: number;
+        error?: string;
+      };
+      if (res.approvalRequired) {
+        setSchedNoticeIsError(false);
+        setSchedNotice(`⏳ ${res.message || 'Automation run submitted for Dual-Control approval.'}`);
+        loadAutomations();
+        return;
+      }
       setSchedNoticeIsError(!res.success);
       setSchedNotice(
         res.success

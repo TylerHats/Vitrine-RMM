@@ -166,9 +166,9 @@ double __cdecl __mingw_strtod(const char* nptr, char** endptr) {
 int __cxa_guard_acquire(long long* g) {
   volatile LONG* flag = reinterpret_cast<volatile LONG*>(g);
   for (;;) {
-    LONG val = InterlockedCompareExchange(flag, 2, 0);
+    LONG val = InterlockedCompareExchange(flag, 0x100, 0);
     if (val == 0) return 1;
-    if (val == 1) return 0;
+    if ((val & 0xFF) != 0) return 0;
     SwitchToThread();
   }
 }

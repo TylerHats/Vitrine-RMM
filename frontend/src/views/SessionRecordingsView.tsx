@@ -118,8 +118,15 @@ export const SessionRecordingsView: React.FC<SessionRecordingsViewProps> = ({
     if (!pendingDeleteRec) return;
     setDeletingRec(true);
     try {
-      const res = await deleteRecording(pendingDeleteRec.id);
-      if (res.success !== false) {
+      const res = (await deleteRecording(pendingDeleteRec.id)) as {
+        success?: boolean;
+        mfaRequired?: boolean;
+        error?: string;
+      };
+      if (res.mfaRequired) {
+        setNoticeIsError(true);
+        setNotice('Step-Up MFA verification is required to delete session recordings. Verify your MFA code and retry.');
+      } else if (res.success !== false) {
         if (activePlayback?.id === pendingDeleteRec.id) setActivePlayback(null);
         setNoticeIsError(false);
         setNotice(`Removed recording ${pendingDeleteRec.id}.`);

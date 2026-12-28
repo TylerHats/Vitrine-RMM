@@ -1555,7 +1555,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       fs.mkdirSync(RECORDINGS_DIR_PATH, { recursive: true });
       const ext = mimeType === 'video/mp4' ? 'mp4' : 'webm';
       videoDiskPath = path.join(RECORDINGS_DIR_PATH, `${id}.${ext}`);
-      fs.writeFileSync(videoDiskPath, videoBuf, { mode: 0o600 });
+      await fs.promises.writeFile(videoDiskPath, videoBuf, { mode: 0o600 });
       fileSizeBytes = videoBuf.length;
       sizeMb = Number((fileSizeBytes / (1024 * 1024)).toFixed(3));
       sha256 = crypto.createHash('sha256').update(videoBuf).digest('hex');
@@ -1685,6 +1685,9 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
   server.delete('/api/recordings/:id', async (request, reply) => {
     if (!isSuperAdminRole(request.auth?.user?.role)) {
       return reply.status(403).send({ error: 'Forbidden: Super Admin privileges required to delete recordings.' });
+    }
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
     }
     const { id } = request.params as { id: string };
     const rec = db.prepare('SELECT id, device_id, video_path FROM session_recordings WHERE id = ?').get(id) as any;
@@ -1819,9 +1822,17 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       return reply.status(403).send({ error: 'Forbidden' });
     }
 
-    const body = (request.body || {}) as { action?: 'uninstall' | 'move_to_unassigned'; tenantId?: string };
+    const body = (request.body || {}) as {
+      action?: 'uninstall' | 'move_to_unassigned';
+      tenantId?: string;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
+    };
     if (body.tenantId && !canUserAccessTenant(user, body.tenantId)) {
       return reply.status(403).send({ error: 'Forbidden for target tenant scope.' });
+    }
+    if (body.tenantId && notif.tenant_id && body.tenantId !== notif.tenant_id) {
+      return reply.status(400).send({ error: 'Target tenant does not match notification tenant scope.' });
     }
 
     let result: any = null;
@@ -1831,6 +1842,29 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       }
       if (!requireStepUpMfaIfEnforced(request, reply, null)) {
         return reply;
+      }
+      const approvalRes = evaluateOrConsumeApproval({
+        actionKey: 'device_offboard',
+        actorUser: user,
+        targetSummary: `Delete client tenant ${body.tenantId} via notification (action=${body.action})`,
+        payloadForHash: { kind: 'tenant_delete', tenantId: body.tenantId, action: body.action },
+        tenantId: body.tenantId,
+        approvalRequestId: body.approvalRequestId || null,
+        soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+        mfaVerified: Boolean(request.auth?.mfaVerified)
+      });
+      if (!approvalRes.approved) {
+        if (approvalRes.approvalRequired) {
+          return reply.status(202).send({
+            success: false,
+            approvalRequired: true,
+            approvalRequest: approvalRes.approvalRequest ?? approvalRes.request,
+            message: approvalRes.message
+          });
+        }
+        return reply.status(approvalRes.statusCode || approvalRes.status || approvalRes.errorStatus || 403).send({
+          error: approvalRes.error || approvalRes.errorMessage || approvalRes.message || 'Dual-Control approval required.'
+        });
       }
       result = await meshBridge.handleClientDeletion(body.tenantId, body.action, getActorUsername(request));
     }

@@ -117,6 +117,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.should_build == 'true'
     runs-on: ${{ inputs.runner_label || 'macos-15' }}
+    timeout-minutes: 240
     outputs:
       version: ${{ steps.meta.outputs.version }}
       commit: ${{ steps.meta.outputs.commit }}

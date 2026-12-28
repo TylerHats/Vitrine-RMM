@@ -44,11 +44,12 @@ LABEL org.opencontainers.image.title="Vitrine RMM" \
 
 WORKDIR /app
 
-# Runtime tools: tini init reaper, TLS cert generation (Intel AMT CIRA MPS), and HTTPS trust
+# Runtime tools: tini init reaper, TLS cert generation (Intel AMT CIRA MPS), PE Authenticode verification, and HTTPS trust
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     tini \
     openssl \
     ca-certificates \
+    osslsigncode \
     && rm -rf /var/lib/apt/lists/* \
               /usr/local/lib/node_modules/npm \
               /usr/local/lib/node_modules/corepack \

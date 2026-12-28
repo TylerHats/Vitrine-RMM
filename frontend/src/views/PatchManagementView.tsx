@@ -126,11 +126,14 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
     };
   }, []);
 
+  const isClientAdmin = currentUser?.role === 'client_admin';
   const loadAll = useCallback(() => {
     fetchPatches().then(setPatches).catch(() => {});
-    fetchSoftwarePackages().then(setPackages).catch(() => {});
-    fetchSoftwareDeployments().then(setDeployments).catch(() => {});
-    fetchPatchBlacklist().then(setBlacklist).catch(() => {});
+    if (!isClientAdmin) {
+      fetchSoftwarePackages().then(setPackages).catch(() => {});
+      fetchSoftwareDeployments().then(setDeployments).catch(() => {});
+      fetchPatchBlacklist().then(setBlacklist).catch(() => {});
+    }
     fetchDevices().then((d) => {
       setDevices(d);
       setSelectedDeployDevices((prev) => (prev.length > 0 ? prev : d.slice(0, 1).map((x) => x.id)));
@@ -141,7 +144,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
       });
     }).catch(() => {});
     fetchTenants().then(setTenants).catch(() => {});
-  }, []);
+  }, [isClientAdmin]);
 
   useEffect(() => {
     loadAll();

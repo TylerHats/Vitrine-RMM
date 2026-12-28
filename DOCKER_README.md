@@ -10,7 +10,7 @@ Both `tylerhats/vitrine-rmm:3.5.0` (`:3.5`) and `tylerhats/vitrine-rmm:latest` a
 *   **`linux/amd64`** — Intel / AMD `x86_64` bare-metal servers, Proxmox VMs, and cloud instances.
 *   **`linux/arm64`** — ARM64 servers, AWS Graviton, Oracle Ampere, Apple Silicon Docker hosts, and Raspberry Pi 5 appliances.
 
-Both architecture images are compiled natively on GitHub Actions (`ubuntu-24.04` for `linux/amd64` and `ubuntu-24.04-arm` for `linux/arm64` — zero QEMU emulation), built on **`node:22-trixie-slim`**, run under **`tini` (`/usr/bin/tini`)** as PID 1, bundle a slim multi-arch static **`ffmpeg`** binary (`mwader/static-ffmpeg:9.1`) alongside **`openssl`** and **`ca-certificates`**, pre-compile all **5 native 64-bit Windows PE executable templates** (`vitrine-installer-template.exe`, `vitrine-companion-setup-template.exe`, the single self-contained `vitrine-quicksupport-template.exe` bundling QuickSupport UI + companion + tray, `vitrine-companion-template.exe`, and `vitrine-tray-template.exe`) via **Clang + LLD + MinGW-w64 UCRT**, and pre-compile all **4 unified C++17 Linux native agents** (`vitrine-agent-linux-x86_64`, `vitrine-agent-linux-headless-x86_64`, `vitrine-agent-linux-arm64`, and `vitrine-agent-linux-headless-arm64`). *(Universal macOS binaries built by GitHub Actions are cached automatically into `/app/data/macos-cache` for Linux-native `.pkg` packaging.)*
+Both architecture images are compiled natively on GitHub Actions (`ubuntu-24.04` for `linux/amd64` and `ubuntu-24.04-arm` for `linux/arm64` — zero QEMU emulation), built on **`node:22-trixie-slim`**, run under **`tini` (`/usr/bin/tini`)** as PID 1, bundle a slim multi-arch static **`ffmpeg`** binary (`mwader/static-ffmpeg:9.1`) alongside **`openssl`**, **`ca-certificates`**, and **`osslsigncode`**, pre-compile all **5 native 64-bit Windows PE executable templates** (`vitrine-installer-template.exe`, `vitrine-companion-setup-template.exe`, the single self-contained `vitrine-quicksupport-template.exe` bundling QuickSupport UI + companion + tray, `vitrine-companion-template.exe`, and `vitrine-tray-template.exe`) via **Clang + LLD + MinGW-w64 UCRT**, and pre-compile all **4 unified C++17 Linux native agents** (`vitrine-agent-linux-x86_64`, `vitrine-agent-linux-headless-x86_64`, `vitrine-agent-linux-arm64`, and `vitrine-agent-linux-headless-arm64`). *(Universal macOS binaries built by GitHub Actions are cached automatically into `/app/data/macos-cache` for Linux-native `.pkg` packaging.)*
 
 Docker automatically pulls the native image matching your host CPU architecture.
 
@@ -18,7 +18,7 @@ Docker automatically pulls the native image matching your host CPU architecture.
 
 ## ⚡ Quickstart (`docker-compose.yml`)
 
-Use Docker named volumes (`vitrine_data` and `vitrine_branding`) so Docker initializes `/app/data` and `/app/branding` with `node:node` (`1000:1000`) ownership automatically. The default `docker-compose.yml` pins **`tylerhats/vitrine-rmm:3.5.0`**, binds **`127.0.0.1:8080:8080`** for reverse-proxy termination, runs `/usr/bin/tini --` as PID 1 from the image entrypoint, and applies strict runtime hardening (`cap_drop: [ALL]`, `no-new-privileges:true`, `read_only: true`, `tmpfs: [/tmp]`, `pids_limit: 256`, `mem_limit: 2g`):
+Use Docker named volumes (`vitrine_data` and `vitrine_branding`) so Docker initializes `/app/data` and `/app/branding` with `node:node` (`1000:1000`) ownership automatically. The default `docker-compose.yml` pins **`tylerhats/vitrine-rmm:3.5.0`**, binds **`127.0.0.1:8080:8080`** for reverse-proxy termination, runs `/usr/bin/tini --` as PID 1 from the image entrypoint, and applies strict runtime hardening (`cap_drop: [ALL]`, `no-new-privileges:true`, `read_only: true`, `tmpfs: [/tmp:size=256m,nosuid,nodev,noexec]`, `pids_limit: 256`, `mem_limit: 2g`):
 
 ```yaml
 services:
@@ -56,7 +56,7 @@ services:
       - no-new-privileges:true
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:size=256m,nosuid,nodev,noexec
     pids_limit: 256
     mem_limit: 2g
     healthcheck:
@@ -122,7 +122,7 @@ Open `http://localhost:8080` (or your HTTPS reverse proxy URL) in your browser:
 *   *Note on the Alpha Channel*: CI publishes server container images only on GitHub Releases (never an `:alpha` rolling Docker tag). Keep the **Control Plane** on Stable to pull release images (`docker compose pull && docker compose up -d`), or build the server container locally from source on `main`.
 *   **In-UI Per-OS Agent Updates (Works Directly Inside Docker!)**: Unlike the read-only control-plane container image, **Windows, Linux, and macOS agent binary slots** live in persistent volume storage (`/app/data/agent-slots/`). Inside **Settings -> Updates & System Backups**, Docker administrators can update individual OS agent slots from GitHub (`v*`, targeted `agent-<os>-v*` releases, or rolling `alpha-agents`), upload verified manual `.tar.gz` bundles, roll back a slot cleanly via `.prev`, inspect `pendingCiBuild` status if GitHub `macos-15` runners are queued (keeping working cached macOS binaries active with zero OTA loop), and review the pre-update **Compatibility Warning Modal** listing any active endpoints below `v2.4.0`, unknown versions, or legacy protocol before applying updates.
 
-Inside **Settings -> Updates & System Backups**, Vitrine detects `VITRINE_DOCKER=true`, separates the **Control Plane** engine (creating pre-upgrade encrypted `.vrmm-backup.gz` archives and displaying host `docker compose` commands) from **Per-OS Agent Binary Slots** and **Hierarchical Endpoint Agent Rollout Policies** (`Device > Site > Client > Global` with version pinning, Wire Protocol `v1`/`v2`/`v3` compatibility, and `.ota.prev` rollback):
+Inside **Settings -> Updates & System Backups**, Vitrine detects `VITRINE_DOCKER=true`, separates the **Control Plane** engine (creating pre-upgrade encrypted `.vrmm-backup.gz` archives and displaying host `docker compose` commands) from **Per-OS Agent Binary Slots** and **Hierarchical Endpoint Agent Rollout Policies** (`Device > Site > Client > Global` with version pinning, Wire Protocol `v1`/`v2` compatibility, and `.ota.prev` rollback):
 
 ```bash
 docker compose pull
@@ -137,8 +137,8 @@ docker compose up -d
 | :--- | :--- | :--- |
 | `PORT` | `8080` | HTTP/WebSocket listen port for Fastify control plane (`/api/*`, `/ws/agent`, `/ws/media/:sessionId`, `/ws/terminal`, `/ws/telemetry`, `/ws/proxy-selftest`, `/ws/amt-kvm/:deviceId`, `/ws/amt-sol/:deviceId`). |
 | `HOST` | `0.0.0.0` | Network bind address inside the container. |
-| `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (Schema `v24` + FTS5), vault key, streaming V3/V1 backups, WebM recordings, packages, persistent per-OS `agent-slots/` (Windows/Linux/macOS + `.prev` rollback), hold-theme uploaded clips, signed agents, macOS cache, and `tmp/`. |
-| `BRANDING_DIR` | `/app/branding` | Persistent storage for custom white-label logos (`logo.png` seeded on first boot from `/app/branding-defaults/logo.png` if empty). |
+| `DATA_DIR` | `/app/data` | Persistent storage for SQLite WAL DB (Schema `v24` + FTS5), vault key, streaming V3/V1 backups, WebM recordings, packages, persistent per-OS `agent-slots/` (Windows/Linux/macOS + `.prev` rollback), signed agents, macOS cache, and `tmp/`. |
+| `BRANDING_DIR` | `/app/branding` | Persistent storage for custom white-label logos (`logo.png` seeded on first boot from `/app/branding-defaults/logo.png` if empty) and privacy screen hold-theme clips (`BRANDING_DIR/hold-themes/`). |
 | `NODE_ENV` | `production` | Runtime mode (`production` disables cross-port dev CORS and enforces production OIDC HTTPS checks). |
 | `VITRINE_DOCKER` | `true` | Enables container-mode detection in System Updates (prevents in-place git self-pull inside immutable images). |
 | `VITRINE_GIT_COMMIT` | `v3.5.0` | Build-time commit/tag identifier displayed in Settings -> Updates & System Backups. |
@@ -167,8 +167,8 @@ docker compose up -d
 | `VITRINE_MACOS_PINNED_SHA256` | *(unset)* | Optional pinned 64-hex SHA-256 checksum enforced when fetching `vitrine-macos-universal.tar.gz` for Linux-hosted macOS `.pkg` generation. |
 | `VITRINE_RATE_LIMIT_MAX_STRICT` / `_API` / `_AGENT` / `_WEB` | `30` / `400` / `1200` / `300` | Optional per-minute bucket limits for global `@fastify/rate-limit` throttling (`strict` auth/public/guest/guest-portal per IP, `api` dashboard keyed by verified user ID, `agent` telemetry/check-ins/OTA keyed by verified `devices.id`, and `web` static/WS upgrades). |
 | `VITRINE_ENABLE_GIT_SELF_PULL` / `VITRINE_DISABLE_GIT_SELF_PULL` | *(unset in Docker; `DISABLE=true` on systemd)* | Explicit overrides controlling bare-metal git self-updater pulls outside Docker deployments (`install.sh` sets `VITRINE_DISABLE_GIT_SELF_PULL=true` by default under `ProtectSystem=strict`). |
-| `VITRINE_AMT_TLS` / `VITRINE_AMT_TLS_REJECT_UNAUTHORIZED` | *(unset / `true`)* | Optional Intel AMT TLS overrides for CIRA MPS / WS-MAN TLS verification. |
-| `VITRINE_SKIP_AGENT_COMPILE` | `false` | Optional build-time toggle skipping native agent compilation during backend builds. |
+| `VITRINE_AMT_TLS` / `VITRINE_AMT_TLS_REJECT_UNAUTHORIZED` | *(unset / `false`)* | Optional Intel AMT TLS overrides for CIRA MPS / WS-MAN TLS verification (`VITRINE_AMT_TLS_REJECT_UNAUTHORIZED=true` enables strict certificate verification). |
+| `VITRINE_SKIP_AGENT_COMPILE` | `false` | Optional build-time toggle skipping native agent compilation during backend builds (not read at runtime). |
 | `SEED_DEMO_DATA` | `false` | Non-production helper: when `true` on an empty database, seeds demo tenants/devices. Never enable in production. |
 | `ENABLE_LAB_DEMO` | `false` | Non-production helper: enables lab/demo routes (`404`/`403` disabled in production by default). |
 | `VITRINE_ALLOW_LOCAL_SELF_EXEC` | `false` | Enables local self-execution bridge paths for testing only. Keep `false` in production. |

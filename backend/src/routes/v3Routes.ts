@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
 import { db, APP_VERSION, DATA_DIR_PATH } from '../db/index.js';
+import { evaluateOrConsumeApproval } from '../services/approvals/index.js';
 import {
   buildOtaManifestPayload,
   queueAgentOtaUpdateForDevice,
@@ -1056,6 +1057,10 @@ export async function registerV3Routes(server: FastifyInstance) {
         ? `& taskkill.exe /F /T /PID ${pidNum}`
         : `pkill -9 -P ${pidNum} 2>/dev/null || true; kill -9 ${pidNum}`;
     const res = await executeOnDevice(dev.id, cmd, { shell: osType === 'windows' ? 'powershell' : 'bash', timeoutMs: 10_000 });
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, ?, 'Process Tree Killed', ?)
+    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Killed process tree PID ${pidNum} (success=${res.live && res.exitCode === 0})`);
     return { success: res.live && res.exitCode === 0, output: res.output };
   });
 
@@ -1091,6 +1096,10 @@ export async function registerV3Routes(server: FastifyInstance) {
     const body = (request.body || {}) as { path: string; name: string; type: string; value: string };
     const res = await setDeviceRegistryValueFull(dev, body);
     if (!res.success) return reply.code(400).send(res);
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, ?, 'Registry Value Modified', ?)
+    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Set registry value '${body.path}\\${body.name}' (type=${body.type})`);
     return res;
   });
 
@@ -1101,6 +1110,10 @@ export async function registerV3Routes(server: FastifyInstance) {
     const keyPath = String((request.query as any)?.path || (request.body as any)?.path || '').trim();
     const res = await deleteDeviceRegistryKey(dev, keyPath);
     if (!res.success) return reply.code(400).send(res);
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, ?, 'Registry Key Deleted', ?)
+    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Deleted registry key '${keyPath}'`);
     return res;
   });
 
@@ -1152,6 +1165,10 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!dev) return reply;
     const res = await upsertDeviceScheduledTask(dev, request.body || {});
     if (!res.success) return reply.code(400).send(res);
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, ?, 'Scheduled Task Updated', ?)
+    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Updated scheduled task '${String((request.body as any)?.name || '')}'`);
     return res;
   });
 
@@ -1182,6 +1199,10 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!dev) return reply;
     const res = await addOrRemoveStartupItem(dev, 'add', request.body || {});
     if (!res.success) return reply.code(400).send(res);
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, ?, 'Startup Item Added', ?)
+    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Added startup item '${String((request.body as any)?.name || '')}'`);
     return res;
   });
 
@@ -1191,6 +1212,10 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!dev) return reply;
     const res = await addOrRemoveStartupItem(dev, 'remove', request.body || request.query || {});
     if (!res.success) return reply.code(400).send(res);
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, ?, 'Startup Item Removed', ?)
+    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Removed startup item '${String((request.body as any)?.name || (request.query as any)?.name || '')}'`);
     return res;
   });
 
@@ -1694,6 +1719,30 @@ export async function registerV3Routes(server: FastifyInstance) {
       return reply.code(403).send({ error: 'Insufficient permission to reveal vaulted OS keys' });
     }
     if (!enforceDeviceMfa(request, reply, dev.id)) return reply;
+    const body = (request.body || {}) as { approvalRequestId?: string; soloSuperAdminBreakGlass?: boolean };
+    const approvalRes = evaluateOrConsumeApproval({
+      actionKey: 'laps_reveal_export',
+      actorUser: request.auth?.user,
+      targetSummary: `Reveal OS product key for ${dev.hostname}`,
+      payloadForHash: { kind: 'reveal_os_key', deviceId: dev.id },
+      tenantId: dev.tenant_id || null,
+      approvalRequestId: body.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (!approvalRes.approved) {
+      if (approvalRes.approvalRequired) {
+        return reply.code(202).send({
+          success: false,
+          approvalRequired: true,
+          approvalRequest: approvalRes.approvalRequest ?? approvalRes.request,
+          message: approvalRes.message
+        });
+      }
+      return reply.code(approvalRes.statusCode || approvalRes.status || approvalRes.errorStatus || 403).send({
+        error: approvalRes.error || approvalRes.errorMessage || approvalRes.message || 'Dual-Control approval required.'
+      });
+    }
     const plain = decryptVaultSecret(dev.os_product_key_encrypted);
     if (!plain) {
       return reply.code(404).send({ error: 'No OS product key captured for this endpoint yet. Run Deep Telemetry Scan first.' });
@@ -2186,7 +2235,8 @@ fi
         targetId: b.targetId,
         snapshotId: b.snapshotId,
         restorePath: b.restorePath,
-        includePaths: b.includePaths
+        includePaths: b.includePaths,
+        actorUsername: getActorUsername(request)
       });
     } catch (err: any) {
       return reply.code(400).send({ success: false, error: err?.message || 'Restore failed' });
@@ -2434,6 +2484,30 @@ fi
       return reply.code(403).send({ error: 'Insufficient permission to reveal Intel vPro passwords' });
     }
     if (!enforceDeviceMfa(request, reply, dev.id)) return reply;
+    const body = (request.body || {}) as { approvalRequestId?: string; soloSuperAdminBreakGlass?: boolean };
+    const approvalRes = evaluateOrConsumeApproval({
+      actionKey: 'laps_reveal_export',
+      actorUser: request.auth?.user,
+      targetSummary: `Reveal Intel vPro MEBx password for ${dev.hostname}`,
+      payloadForHash: { kind: 'reveal_amt_mebx', deviceId: dev.id },
+      tenantId: dev.tenant_id || null,
+      approvalRequestId: body.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (!approvalRes.approved) {
+      if (approvalRes.approvalRequired) {
+        return reply.code(202).send({
+          success: false,
+          approvalRequired: true,
+          approvalRequest: approvalRes.approvalRequest ?? approvalRes.request,
+          message: approvalRes.message
+        });
+      }
+      return reply.code(approvalRes.statusCode || approvalRes.status || approvalRes.errorStatus || 403).send({
+        error: approvalRes.error || approvalRes.errorMessage || approvalRes.message || 'Dual-Control approval required.'
+      });
+    }
     const plain = decryptVaultSecret(dev.amt_mebx_password_encrypted);
     if (!plain) {
       return reply.code(404).send({ error: 'No Intel vPro hardware password is stored for this device.' });

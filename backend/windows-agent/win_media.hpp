@@ -2373,10 +2373,10 @@ class WinMediaSessionManager {
 
     for (int i = 0; i < 30; ++i) {
       if (mgr.hDirectPipeUp == INVALID_HANDLE_VALUE) {
-        mgr.hDirectPipeUp = CreateFileW(pipeUpName.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        mgr.hDirectPipeUp = CreateFileW(pipeUpName.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
       }
       if (mgr.hDirectPipeDn == INVALID_HANDLE_VALUE) {
-        mgr.hDirectPipeDn = CreateFileW(pipeDnName.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        mgr.hDirectPipeDn = CreateFileW(pipeDnName.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
       }
       if (mgr.hDirectPipeUp != INVALID_HANDLE_VALUE && mgr.hDirectPipeDn != INVALID_HANDLE_VALUE) break;
       Sleep(100);

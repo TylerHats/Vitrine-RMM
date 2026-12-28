@@ -154,13 +154,80 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
         actorUsername
       });
     }
+    if (payload.kind === 'device_force_archive' && payload.deviceId) {
+      return await initiateDeviceOffboardAsync(String(payload.deviceId), {
+        reason: payload.reason || undefined,
+        triggerSource: 'explicit_device',
+        forceImmediateArchive: true,
+        actorUsername
+      });
+    }
+    if (payload.kind === 'tenant_delete' && payload.tenantId) {
+      const action = payload.action === 'move_to_unassigned' ? 'move_to_unassigned' : 'uninstall';
+      return await meshBridge.handleClientDeletion(String(payload.tenantId), action, actorUsername);
+    }
     throw new Error('Invalid device_offboard approval payload.');
   });
 
   registerApprovalExecutor('updater_apply', async (reqRow) => {
-    return await systemUpdaterService.executeUpdate({
-      actorUsername: String(reqRow.requester_username || 'super_admin')
-    });
+    const payload = reqRow.payload || {};
+    const actorUsername = String(reqRow.requester_username || 'super_admin');
+    const kind = String(payload.kind || 'updater_apply');
+    if (kind === 'updater_apply' || kind === 'server_update') {
+      return await systemUpdaterService.executeUpdate({ actorUsername });
+    }
+    if (kind === 'updater_rollback' || kind === 'server_rollback') {
+      return await systemUpdaterService.executeRollback({
+        backupId: payload.backupId || undefined,
+        targetCommit: payload.targetCommit || undefined,
+        actorUsername
+      });
+    }
+    if (kind === 'updater_channel') {
+      const channel = payload.channel === 'alpha' ? 'alpha' : 'stable';
+      const res = systemUpdaterService.setChannel(channel);
+      if (!res.success) {
+        throw new Error((res as any).error || 'Failed to switch update channel.');
+      }
+      return res;
+    }
+    if (kind === 'agent_slot_update' && payload.family && isAgentFamily(String(payload.family))) {
+      const clean = String(payload.family) as 'windows' | 'linux' | 'macos';
+      const result =
+        payload.source === 'local'
+          ? await compileAgentSlotLocally(clean, actorUsername)
+          : await installAgentSlotFromGithub(clean, {
+              channel: payload.channel === 'alpha' ? 'alpha' : payload.channel === 'stable' ? 'stable' : undefined,
+              actor: actorUsername
+            });
+      let pushResult: Awaited<ReturnType<typeof pushAgentUpdatesForScope>> | null = null;
+      if (payload.pushAfterUpdate) {
+        pushResult = await pushAgentUpdatesForScope({
+          scopeTier: 'all',
+          osFamily: clean,
+          actor: `${actorUsername}:slot-update`
+        });
+      }
+      return { ...result, pushResult };
+    }
+    if (kind === 'agent_slot_rollback' && payload.family && isAgentFamily(String(payload.family))) {
+      const clean = String(payload.family) as 'windows' | 'linux' | 'macos';
+      return await rollbackAgentSlot(clean, {
+        mode: payload.mode === 'bundled' ? 'bundled' : 'previous',
+        actor: actorUsername
+      });
+    }
+    if (kind === 'push_agents') {
+      return await pushAgentUpdatesForScope({
+        scopeTier: payload.scopeTier || 'all',
+        targetId: payload.targetId || null,
+        deviceIds: Array.isArray(payload.deviceIds) ? payload.deviceIds : undefined,
+        osFamily: payload.osFamily && isAgentFamily(String(payload.osFamily)) ? payload.osFamily : undefined,
+        force: Boolean(payload.force),
+        actor: actorUsername
+      });
+    }
+    throw new Error(`Invalid updater_apply approval payload kind '${kind}'.`);
   });
   const requirePostOobeStepUpMfa = (request: FastifyRequest, reply: FastifyReply): boolean => {
     const settings = (db.prepare('SELECT is_onboarded, oobe_completed FROM settings WHERE id = 1').get() || {}) as any;
@@ -1090,7 +1157,8 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       payloadForHash,
       approvalRequestId: body.approvalRequestId || null,
       soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
-      mfaVerified: Boolean(request.auth?.mfaVerified)
+      mfaVerified: Boolean(request.auth?.mfaVerified),
+      skipExecutorAutoRun: true
     });
     if (!approvalRes.approved) {
       return sendApprovalBlockedResponse(
@@ -1175,7 +1243,8 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       tenantId: body.tenantId && body.tenantId !== 'all' ? body.tenantId : null,
       approvalRequestId: body.approvalRequestId || null,
       soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
-      mfaVerified: Boolean(request.auth?.mfaVerified)
+      mfaVerified: Boolean(request.auth?.mfaVerified),
+      skipExecutorAutoRun: true
     });
     if (!approvalRes.approved) {
       return sendApprovalBlockedResponse(
@@ -1193,6 +1262,9 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
   });
 
   server.post('/api/updater/channel', async (request, reply) => {
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
+    }
     const body = (request.body || {}) as {
       channel?: 'stable' | 'alpha';
       approvalRequestId?: string;
@@ -1206,7 +1278,8 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       payloadForHash: { kind: 'updater_channel', channel },
       approvalRequestId: body.approvalRequestId || null,
       soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
-      mfaVerified: Boolean(request.auth?.mfaVerified)
+      mfaVerified: Boolean(request.auth?.mfaVerified),
+      skipExecutorAutoRun: true
     });
     if (!approvalRes.approved) {
       return sendApprovalBlockedResponse(
@@ -1237,7 +1310,8 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       payloadForHash: { kind: 'updater_apply' },
       approvalRequestId: body.approvalRequestId || null,
       soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
-      mfaVerified: Boolean(request.auth?.mfaVerified)
+      mfaVerified: Boolean(request.auth?.mfaVerified),
+      skipExecutorAutoRun: true
     });
     if (!approvalRes.approved) {
       return sendApprovalBlockedResponse(
@@ -1277,7 +1351,8 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       payloadForHash: { kind: 'updater_rollback', backupId: body.backupId || null, targetCommit: body.targetCommit || null },
       approvalRequestId: body.approvalRequestId || null,
       soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
-      mfaVerified: Boolean(request.auth?.mfaVerified)
+      mfaVerified: Boolean(request.auth?.mfaVerified),
+      skipExecutorAutoRun: true
     });
     if (!approvalRes.approved) {
       return sendApprovalBlockedResponse(
@@ -1407,7 +1482,8 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       },
       approvalRequestId: body.approvalRequestId || null,
       soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
-      mfaVerified: Boolean(request.auth?.mfaVerified)
+      mfaVerified: Boolean(request.auth?.mfaVerified),
+      skipExecutorAutoRun: true
     });
     if (!approvalRes.approved) {
       return sendApprovalBlockedResponse(
@@ -1480,7 +1556,8 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       },
       approvalRequestId: body.approvalRequestId || null,
       soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
-      mfaVerified: Boolean(request.auth?.mfaVerified)
+      mfaVerified: Boolean(request.auth?.mfaVerified),
+      skipExecutorAutoRun: true
     });
     if (!approvalRes.approved) {
       return sendApprovalBlockedResponse(
@@ -1531,7 +1608,8 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       payloadForHash: { kind: 'agent_slot_rollback', family: clean, mode: body.mode || 'previous' },
       approvalRequestId: body.approvalRequestId || null,
       soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
-      mfaVerified: Boolean(request.auth?.mfaVerified)
+      mfaVerified: Boolean(request.auth?.mfaVerified),
+      skipExecutorAutoRun: true
     });
     if (!approvalRes.approved) {
       return sendApprovalBlockedResponse(
@@ -1557,16 +1635,45 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
     }
   });
 
-  server.post('/api/updater/push-agents', async (request) => {
+  server.post('/api/updater/push-agents', async (request, reply) => {
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
+    }
     const body = (request.body || {}) as {
       scopeTier?: 'all' | 'client' | 'site' | 'device';
       targetId?: string | null;
       deviceIds?: string[];
       osFamily?: 'windows' | 'linux' | 'macos';
       force?: boolean;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
     };
+    const scopeTier = body.scopeTier || 'all';
+    const approvalRes = evaluateOrConsumeApproval({
+      actionKey: 'updater_apply',
+      actorUser: request.auth?.user,
+      targetSummary: `Push agent updates (${scopeTier}${body.osFamily ? `, ${body.osFamily}` : ''})`,
+      payloadForHash: {
+        kind: 'push_agents',
+        scopeTier,
+        targetId: body.targetId || null,
+        deviceIds: Array.isArray(body.deviceIds) ? [...body.deviceIds].sort() : null,
+        osFamily: body.osFamily && isAgentFamily(body.osFamily) ? body.osFamily : null,
+        force: Boolean(body.force)
+      },
+      approvalRequestId: body.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (!approvalRes.approved) {
+      return sendApprovalBlockedResponse(
+        reply,
+        approvalRes,
+        `Dual-Control approval required to push agent updates (request ${approvalRes.request?.id}).`
+      );
+    }
     return await pushAgentUpdatesForScope({
-      scopeTier: body.scopeTier || 'all',
+      scopeTier,
       targetId: body.targetId || null,
       deviceIds: body.deviceIds,
       osFamily: body.osFamily && isAgentFamily(body.osFamily) ? body.osFamily : undefined,
