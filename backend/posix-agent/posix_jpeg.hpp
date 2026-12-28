@@ -195,6 +195,8 @@ inline int encodeDU(
   };
 
   int diff = du[0] - prevDC;
+  if (diff < -2047) diff = -2047;
+  if (diff > 2047) diff = 2047;
   if (diff == 0) {
     bw.writeBits(dcHuff[0].code, dcHuff[0].bits);
   } else {
@@ -220,8 +222,11 @@ inline int encodeDU(
       bw.writeBits(acHuff[0xF0].code, acHuff[0xF0].bits);
       nrZero -= 16;
     }
+    int acVal = du[i];
+    if (acVal < -1023) acVal = -1023;
+    if (acVal > 1023) acVal = 1023;
     uint16_t c = 0; uint8_t l = 0;
-    magBits(du[i], c, l);
+    magBits(acVal, c, l);
     uint8_t sym = static_cast<uint8_t>((nrZero << 4) | l);
     bw.writeBits(acHuff[sym].code, acHuff[sym].bits);
     bw.writeBits(c, l);

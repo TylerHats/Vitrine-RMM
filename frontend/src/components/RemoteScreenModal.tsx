@@ -153,7 +153,15 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [elevateMfaOpen, setElevateMfaOpen] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [statusBannerIsError, setStatusBannerIsError] = useState(false);
-  const [agentPrivilegeLevel, setAgentPrivilegeLevel] = useState<string>(device.agent_privilege_mode || 'system_service');
+  const [elevatedPrivilegeLevel, setElevatedPrivilegeLevel] = useState<string | null>(null);
+  const agentPrivilegeLevel = elevatedPrivilegeLevel || device.agent_privilege_mode || 'system_service';
+  const setAgentPrivilegeLevel = setElevatedPrivilegeLevel;
+  const [autoSyncClipboard, setAutoSyncClipboard] = useState<boolean>(false);
+  const autoSyncClipboardRef = useRef<boolean>(false);
+  const bitmapInFlightRef = useRef<boolean>(false);
+  useEffect(() => {
+    autoSyncClipboardRef.current = autoSyncClipboard;
+  }, [autoSyncClipboard]);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewerStageRef = useRef<HTMLDivElement | null>(null);
   const mediaWsRef = useRef<WebSocket | null>(null);
@@ -696,7 +704,16 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         void cancelRemoteConsentRequest(device.id, consentRequestId).catch(() => {});
       }
       if (sessionDescriptor?.transport === 'native_wss' && sessionDescriptor.sessionId && !isGuestPortal) {
-        void stopNativeRemoteSession(sessionDescriptor.sessionId).catch(() => {});
+        try {
+          void fetch(`/api/remote/sessions/${encodeURIComponent(sessionDescriptor.sessionId)}/stop`, {
+            method: 'POST',
+            credentials: 'include',
+            keepalive: true,
+            headers: { 'x-vitrine-csrf': '1' }
+          }).catch(() => {});
+        } catch {
+          void stopNativeRemoteSession(sessionDescriptor.sessionId).catch(() => {});
+        }
       }
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
@@ -1246,10 +1263,15 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             }
             if (msg.type === 'media_clipboard' && typeof msg.text === 'string' && msg.text.length > 0) {
               setRemoteClipboardText(msg.text);
-              if (navigator.clipboard?.writeText) {
-                navigator.clipboard.writeText(msg.text).catch(() => {});
+              if (autoSyncClipboardRef.current && navigator.clipboard?.writeText) {
+                navigator.clipboard.writeText(msg.text).then(() => {
+                  showTransientBanner('Synced remote clipboard text.');
+                }).catch(() => {
+                  showTransientBanner('Received remote clipboard text (click Copy inside Clipboard menu).');
+                });
+              } else {
+                showTransientBanner('Received clipboard content from remote endpoint (Auto-sync OFF).');
               }
-              showTransientBanner('Received clipboard content from remote endpoint.');
               return;
             }
             if (msg.type === 'media_status' || msg.type === 'media_info') {
@@ -1417,6 +1439,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               if (waitingForKeyframe) {
                 if (!isKey) return;
                 waitingForKeyframe = false;
+              } else if (!isKey && videoDecoder.decodeQueueSize > 3) {
+                // Drop queued delta frames on slow decoders to prevent unbounded latency buildup
+                return;
               }
 
               videoDecoder.decode(
@@ -1436,6 +1461,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           const h = (view[2] << 8) | view[3];
           frameDimRef.current = { w, h };
           setActiveCodec('jpeg');
+          if (bitmapInFlightRef.current) {
+            return;
+          }
+          bitmapInFlightRef.current = true;
           const jpegSlice = view.subarray(4);
           const blob = new Blob([jpegSlice], { type: 'image/jpeg' });
           let bmp: ImageBitmap | null = null;
@@ -1479,6 +1508,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           } catch {
             // Ignore corrupt or cancelled frame decode errors
           } finally {
+            bitmapInFlightRef.current = false;
             bmp?.close();
           }
         }
@@ -2559,6 +2589,14 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                               Send Clipboard
                             </button>
                           </div>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.7rem', color: 'var(--text-muted)', cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={autoSyncClipboard}
+                              onChange={(e) => setAutoSyncClipboard(e.target.checked)}
+                            />
+                            Auto-copy incoming remote clipboard
+                          </label>
                           {remoteClipboardText && (
                             <div
                               style={{
@@ -2886,7 +2924,18 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               <iframe
                 src={safeMeshRelayUrl}
                 title={`Remote Desktop — ${device.hostname}`}
-                sandbox="allow-scripts allow-same-origin allow-forms"
+                sandbox={
+                  (() => {
+                    try {
+                      const targetOrigin = new URL(safeMeshRelayUrl, window.location.origin).origin;
+                      return targetOrigin === window.location.origin
+                        ? 'allow-scripts allow-forms'
+                        : 'allow-scripts allow-same-origin allow-forms';
+                    } catch {
+                      return 'allow-scripts allow-forms';
+                    }
+                  })()
+                }
                 referrerPolicy="no-referrer"
                 style={{ flex: 1, width: '100%', height: '100%', border: 'none' }}
               />

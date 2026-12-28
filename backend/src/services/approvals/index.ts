@@ -209,8 +209,9 @@ export function getActiveApproverPeerCounts(): {
         COALESCE(SUM(CASE WHEN LOWER(TRIM(role)) IN ('super_admin', 'msp_super_admin') THEN 1 ELSE 0 END), 0) AS active_super_admins,
         COALESCE(SUM(CASE WHEN LOWER(TRIM(role)) IN ('super_admin', 'msp_super_admin', 'admin', 'tenant_admin') THEN 1 ELSE 0 END), 0) AS active_admins_and_super_admins
       FROM users
-      WHERE (password_hash IS NOT NULL AND password_hash != '')
-         OR (oidc_sub IS NOT NULL AND oidc_sub != '')
+      WHERE COALESCE(active, 1) = 1
+        AND ((password_hash IS NOT NULL AND password_hash != '')
+         OR (oidc_sub IS NOT NULL AND oidc_sub != ''))
     `)
     .get() as { active_super_admins?: number; active_admins_and_super_admins?: number } | undefined;
 
@@ -254,8 +255,9 @@ export function assertUserChangePreservesApprovalQuorum(
     .prepare(`
       SELECT id, role
       FROM users
-      WHERE (password_hash IS NOT NULL AND password_hash != '')
-         OR (oidc_sub IS NOT NULL AND oidc_sub != '')
+      WHERE COALESCE(active, 1) = 1
+        AND ((password_hash IS NOT NULL AND password_hash != '')
+         OR (oidc_sub IS NOT NULL AND oidc_sub != ''))
     `)
     .all() as Array<{ id: string; role: string }>;
 
@@ -757,6 +759,17 @@ export function evaluateOrConsumeApproval(params: {
           );
         }
 
+        if (
+          reqRow.requester_user_id &&
+          String(reqRow.requester_user_id) !== String(params.actorUser?.id || '') &&
+          !isSuperAdminHumanUser(params.actorUser)
+        ) {
+          return approvalFailure(
+            403,
+            'Approval request may only be consumed by its requester or an MSP Super Admin.'
+          );
+        }
+
         const upd = db
           .prepare(`
             UPDATE approval_requests
@@ -862,6 +875,10 @@ export function evaluateOrConsumeApproval(params: {
 
   if (existingOpen) {
     if (params.skipExecutorAutoRun) {
+      if (skipAutoRunRequestIds.size >= 1000) {
+        const first = skipAutoRunRequestIds.values().next().value;
+        if (first !== undefined) skipAutoRunRequestIds.delete(first);
+      }
       skipAutoRunRequestIds.add(existingOpen.id);
     }
     const formatted = formatApprovalRequest(existingOpen);
@@ -874,7 +891,7 @@ export function evaluateOrConsumeApproval(params: {
     };
   }
 
-  const reqId = `apr-${crypto.randomUUID().slice(0, 8)}`;
+  const reqId = `apr-${crypto.randomUUID()}`;
   const expiresAt = new Date(Date.now() + policy.expiryMinutes * 60_000).toISOString();
 
   db.prepare(`
@@ -991,6 +1008,7 @@ export async function voteOnApprovalRequest(params: {
       error?: string;
       reqRow?: any;
       reachedQuorum?: boolean;
+      shouldAutoExecute?: boolean;
     } => {
       const reqRow = db
         .prepare('SELECT * FROM approval_requests WHERE id = ?')
@@ -1123,7 +1141,25 @@ export async function voteOnApprovalRequest(params: {
       );
 
       const updated = db.prepare('SELECT * FROM approval_requests WHERE id = ?').get(reqRow.id);
-      return { ok: true, status: 200, reqRow: updated, reachedQuorum: quorumMet };
+      const actionKey = reqRow.action_key as ApprovalActionKey;
+      const shouldAutoExecute =
+        quorumMet && executors.has(actionKey) && !skipAutoRunRequestIds.has(reqRow.id);
+      if (skipAutoRunRequestIds.has(reqRow.id)) {
+        skipAutoRunRequestIds.delete(reqRow.id);
+      }
+      if (shouldAutoExecute) {
+        // Atomically transition approved -> executing inside txVote to prevent TOCTOU double execution
+        db.prepare("UPDATE approval_requests SET status = 'executing' WHERE id = ? AND status = 'approved'").run(reqRow.id);
+      }
+      return {
+        ok: true,
+        status: 200,
+        reqRow: shouldAutoExecute
+          ? db.prepare('SELECT * FROM approval_requests WHERE id = ?').get(reqRow.id)
+          : updated,
+        reachedQuorum: quorumMet,
+        shouldAutoExecute
+      };
     })
     .immediate();
 
@@ -1135,7 +1171,7 @@ export async function voteOnApprovalRequest(params: {
   const actionKey = txVote.reqRow.action_key as ApprovalActionKey;
   const executor = executors.get(actionKey);
 
-  if (!txVote.reachedQuorum || !executor || skipAutoRunRequestIds.has(txVote.reqRow.id)) {
+  if (!txVote.reachedQuorum || !executor || !(txVote as { shouldAutoExecute?: boolean }).shouldAutoExecute) {
     return {
       ok: true,
       status: 200,
@@ -1173,7 +1209,7 @@ export async function voteOnApprovalRequest(params: {
           SET status = 'executed',
               executed_at = CURRENT_TIMESTAMP,
               execution_result_json = ?
-          WHERE id = ? AND status = 'approved'
+          WHERE id = ? AND status IN ('approved', 'executing')
         `)
         .run(JSON.stringify(executionResult ?? null), txVote.reqRow.id);
 
@@ -1210,7 +1246,7 @@ export async function voteOnApprovalRequest(params: {
         UPDATE approval_requests
         SET status = 'failed',
             execution_result_json = ?
-        WHERE id = ? AND status = 'approved'
+        WHERE id = ? AND status IN ('approved', 'executing')
       `).run(JSON.stringify({ error: errMsg }), txVote.reqRow.id);
 
       insertApprovalAudit(

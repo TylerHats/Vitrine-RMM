@@ -1069,18 +1069,33 @@ export class NetworkDiscoveryService {
       try {
         const specB64 = Buffer.from(JSON.stringify({ host, port: snmpPort, version: snmpVersion, community }), 'utf8').toString('base64');
         const posixSh = `python3 - <<'PY'
-import base64, json, socket, time, shutil, subprocess
+import base64, ipaddress, json, socket, time, shutil, subprocess
 spec = json.loads(base64.b64decode("${specB64}").decode())
 h = spec["host"]
+def _is_blocked_ip(raw_ip):
+  try:
+    ip = ipaddress.ip_address(raw_ip)
+    return ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or str(ip) in ("169.254.169.254", "100.100.100.200")
+  except Exception:
+    return True
+try:
+  addrs = {ai[4][0] for ai in socket.getaddrinfo(h, None)}
+except Exception:
+  addrs = set()
+if not addrs or any(_is_blocked_ip(a) for a in addrs):
+  print(json.dumps({"reachable": False, "latencyMs": None, "openPorts": [], "blocked": True}))
+  raise SystemExit(0)
+h_safe = next(iter(addrs))
 ports = [443, 80, 22, 8443, 5001, 9100]
 open_ports = []
 lat = None
 for p in ports:
-  s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+  af = socket.AF_INET6 if ":" in h_safe else socket.AF_INET
+  s = socket.socket(af, socket.SOCK_STREAM)
   s.settimeout(0.8)
   t0 = time.monotonic()
   try:
-    if s.connect_ex((h, p)) == 0:
+    if s.connect_ex((h_safe, p)) == 0:
       open_ports.append(p)
       if lat is None: lat = max(1, int((time.monotonic() - t0) * 1000))
   except Exception: pass

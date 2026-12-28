@@ -402,10 +402,12 @@ export async function dispatchScheduledQbrReportsIfDue(): Promise<{ sentCount: n
     if (recipients.length === 0) continue;
 
     try {
+      const settingsRow = (db.prepare('SELECT brand_name FROM settings WHERE id = 1').get() as { brand_name?: string } | undefined) || {};
+      const brandLabel = String(settingsRow.brand_name || 'Vitrine RMM').trim() || 'Vitrine RMM';
       const { buffer, data, filename } = await generateQbrPdfBuffer({ tenantId: sched.tenant_id || 'all' });
       const res = await sendAlertEmailUsingStoredSettings({
         explicitRecipients: recipients,
-        subject: `Vitrine QBR Report: ${data.tenantName} (${data.quarter})`,
+        subject: `${brandLabel} QBR Report: ${data.tenantName} (${data.quarter})`,
         headline: `Executive Business Review — ${data.tenantName} (${data.quarter})`,
         bodyContent: `Attached is the Executive QBR PDF report for ${data.tenantName} (${data.quarter}).\nHealth Index: ${data.healthScore}/100\nPatch Compliance: ${data.patchCompliancePct}%\nDisk Encryption: ${data.encryptionPct}%`,
         severity: 'Info',

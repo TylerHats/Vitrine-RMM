@@ -773,13 +773,17 @@ inline void downloadTrayIconIfChanged(
   }
   std::string base = trimStr(srvUrl.empty() ? nextCfg.getStr("VitrineServerUrl") : srvUrl);
   while (!base.empty() && base.back() == '/') base.pop_back();
+  if (base.empty()) return;
   std::string fullUrl;
-  if (iconUrl.rfind("http://", 0) == 0 || iconUrl.rfind("https://", 0) == 0) {
+  if (iconUrl.rfind("/branding/", 0) == 0 || iconUrl.rfind("/api/", 0) == 0) {
+    if (iconUrl.find("..") != std::string::npos || iconUrl.find('\\') != std::string::npos) return;
+    fullUrl = base + iconUrl;
+  } else if (iconUrl.rfind(base + "/", 0) == 0 &&
+             iconUrl.find("..") == std::string::npos &&
+             iconUrl.find('\\') == std::string::npos) {
     fullUrl = iconUrl;
-  } else if (!base.empty()) {
-    std::string rel = iconUrl;
-    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
-    fullUrl = base + "/" + rel;
+  } else {
+    return;
   }
   if (fullUrl.empty()) return;
   HttpResponse imgResp = httpGetBinary(fullUrl, {}, allowSelfSigned, 10000);
@@ -917,7 +921,12 @@ inline void runCommandWithTimeout(
         if (w <= 0) { wOk = false; break; }
         off += static_cast<size_t>(w);
       }
-      ::fchmod(tfd, 0700);
+      ::fchmod(tfd, 0600);
+      if (dropToUser && ::geteuid() == 0 && dropToUser->uid != 0) {
+        if (::fchown(tfd, dropToUser->uid, dropToUser->gid) != 0) {
+          wOk = false;
+        }
+      }
       ::close(tfd);
       if (wOk) tmpScriptPath = tmpl;
       else ::unlink(tmpl);
@@ -944,18 +953,34 @@ inline void runCommandWithTimeout(
     }
   }
   bool doDrop = (dropToUser && ::geteuid() == 0 && dropToUser->uid != 0);
+  std::vector<std::string> childEnvStorage;
+  std::vector<char*> childEnvp;
   if (doDrop) {
+    // Clean minimal environment when dropping privileges so root secrets do not leak into user scripts
     filteredEnv["HOME"] = dropToUser->home;
     filteredEnv["USER"] = dropToUser->user;
     filteredEnv["LOGNAME"] = dropToUser->user;
+    if (filteredEnv.find("PATH") == filteredEnv.end()) {
+      filteredEnv["PATH"] = "/usr/local/bin:/usr/bin:/bin";
+    }
+    if (filteredEnv.find("LANG") == filteredEnv.end()) {
+      filteredEnv["LANG"] = "C.UTF-8";
+    }
+    if (filteredEnv.find("TERM") == filteredEnv.end()) {
+      filteredEnv["TERM"] = "xterm-256color";
+    }
     if (!dropToUser->display.empty()) filteredEnv["DISPLAY"] = dropToUser->display;
     if (!dropToUser->waylandDisplay.empty()) filteredEnv["WAYLAND_DISPLAY"] = dropToUser->waylandDisplay;
     if (!dropToUser->xdgRuntimeDir.empty()) filteredEnv["XDG_RUNTIME_DIR"] = dropToUser->xdgRuntimeDir;
     if (!dropToUser->dbusAddr.empty()) filteredEnv["DBUS_SESSION_BUS_ADDRESS"] = dropToUser->dbusAddr;
+    for (const auto& kv : filteredEnv) {
+      childEnvStorage.push_back(kv.first + "=" + kv.second);
+    }
+    for (auto& s : childEnvStorage) childEnvp.push_back(&s[0]);
+    childEnvp.push_back(nullptr);
+  } else {
+    buildMergedEnv(filteredEnv, childEnvStorage, childEnvp);
   }
-  std::vector<std::string> childEnvStorage;
-  std::vector<char*> childEnvp;
-  buildMergedEnv(filteredEnv, childEnvStorage, childEnvp);
 
   std::string execBin;
   std::string fallbackBin;
@@ -1183,7 +1208,18 @@ inline void performSelfUninstall(
   std::string act = payload ? payload->getStr("lapsAction") : "";
   bool preserveMesh = payload ? payload->getBool("preserveMeshAgent", false) : false;
 
-  if (!acc.empty()) {
+  auto isValidUninstallUser = [](const std::string& u) -> bool {
+    if (u.empty() || u.size() > 32) return false;
+    if (u == "root" || u == "daemon" || u == "bin" || u == "sys" || u == "nobody") return false;
+    if (!((u[0] >= 'a' && u[0] <= 'z') || u[0] == '_')) return false;
+    for (char c : u) {
+      if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) return false;
+    }
+    struct passwd* pw = ::getpwnam(u.c_str());
+    if (pw && (pw->pw_uid == 0 || pw->pw_uid < 1000)) return false;
+    return true;
+  };
+  if (!acc.empty() && isValidUninstallUser(acc)) {
 #ifdef __APPLE__
     if (act == "remove_account") runSyncNoShell("sysadminctl", {"-deleteUser", acc});
     else if (act == "disable_account") runSyncNoShell("pwpolicy", {"-u", acc, "-disableuser"});
@@ -1560,29 +1596,43 @@ inline void pinUpdateKeyIfUnset(const std::string& baseDir, const std::string& k
   if (!ok || ::rename(tmp.c_str(), p.c_str()) != 0) ::unlink(tmp.c_str());
 }
 
+inline bool comparePosixSemver(const std::string& a, const std::string& b, int& outCmp) {
+  auto parse = [](const std::string& s, int out[3]) -> bool {
+    size_t i = 0;
+    if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) i = 1;
+    for (int k = 0; k < 3; ++k) {
+      if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
+      int val = 0;
+      while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+        if (val > 100000) return false;
+        val = val * 10 + (s[i] - '0');
+        ++i;
+      }
+      out[k] = val;
+      if (k < 2) {
+        if (i >= s.size() || s[i] != '.') return false;
+        ++i;
+      }
+    }
+    return true;
+  };
+  int av[3]{}, bv[3]{};
+  if (!parse(trimStr(a), av) || !parse(trimStr(b), bv)) return false;
+  for (int k = 0; k < 3; ++k) {
+    if (av[k] < bv[k]) { outCmp = -1; return true; }
+    if (av[k] > bv[k]) { outCmp = 1; return true; }
+  }
+  outCmp = 0;
+  return true;
+}
+
 inline bool verifyOtaSignature(const std::string& keyB64, const std::string& sigB64, const std::string& sha256,
                                const std::string& version, bool authenticodeSigned) {
   std::string key, sig;
   if (!base64DecodeStrict(trimStr(keyB64), key) || key.size() != 32) return false;
   if (!base64DecodeStrict(trimStr(sigB64), sig) || sig.size() != 64) return false;
   std::string msg = vitrine::ed25519::buildOtaSignedMessage(sha256, version, authenticodeSigned);
-  auto& ossl = OpenSslLoader::instance();
-  if (ossl.EVP_PKEY_new_raw_public_key && ossl.EVP_PKEY_free && ossl.EVP_DigestVerifyInit &&
-      ossl.EVP_DigestVerify && ossl.EVP_MD_CTX_new && ossl.EVP_MD_CTX_free) {
-    void* pkey = ossl.EVP_PKEY_new_raw_public_key(1087 /* EVP_PKEY_ED25519 */, nullptr,
-                                                  reinterpret_cast<const unsigned char*>(key.data()), key.size());
-    if (pkey) {
-      void* mctx = ossl.EVP_MD_CTX_new();
-      bool ok = false;
-      if (mctx && ossl.EVP_DigestVerifyInit(mctx, nullptr, nullptr, nullptr, pkey) == 1) {
-        ok = ossl.EVP_DigestVerify(mctx, reinterpret_cast<const unsigned char*>(sig.data()), sig.size(),
-                                   reinterpret_cast<const unsigned char*>(msg.data()), msg.size()) == 1;
-      }
-      if (mctx) ossl.EVP_MD_CTX_free(mctx);
-      ossl.EVP_PKEY_free(pkey);
-      return ok;
-    }
-  }
+  // Always use the pure C++ Ed25519 verifier unconditionally (no dynamic OpenSSL dependency or mismatch).
   return vitrine::ed25519::verifyEd25519Raw(
       reinterpret_cast<const uint8_t*>(key.data()),
       reinterpret_cast<const uint8_t*>(sig.data()),
@@ -1623,6 +1673,14 @@ inline bool performPosixOtaUpdate(
       !verifyOtaSignature(pinnedKey, payload.getStr("signature"), expectedSha256, targetVer, payload.getBool("signed", false))) {
     outErr = "OTA signature verification failed (update was not signed by this server's update key)";
     return false;
+  }
+  int verCmp = 0;
+  if (comparePosixSemver(targetVer, "3.5.0", verCmp) && verCmp < 0) {
+    bool allowDowngrade = payload.getBool("allowDowngrade", false) && !pinnedKey.empty() && !trimStr(payload.getStr("signature")).empty();
+    if (!allowDowngrade) {
+      outErr = "Refusing OTA downgrade from 3.5.0 to " + targetVer;
+      return false;
+    }
   }
 
   std::string binBody;
@@ -2224,7 +2282,14 @@ inline bool executeAgentTask(
         if (usePkexec) {
           std::string pkBin = resolveExePath("pkexec");
           if (!pkBin.empty()) {
-            runDirectTool(pkBin, {"/bin/bash", scriptPath}, {}, nullptr, 300, true, ec, so);
+            // Verify script integrity inside the elevated invocation to avoid temp-file swap TOCTOU
+            std::string scriptSha;
+            sha256DigestHex(reinterpret_cast<const uint8_t*>(dl.body.data()), dl.body.size(), scriptSha);
+            std::string verifyCmd =
+                "GOT=$(sha256sum '" + scriptPath + "' 2>/dev/null | awk '{print $1}'); "
+                "if [ -z \"$GOT\" ] || [ \"$GOT\" != '" + scriptSha + "' ]; then echo 'Script integrity check failed' >&2; exit 97; fi; "
+                "exec /bin/bash '" + scriptPath + "'";
+            runDirectTool(pkBin, {"/bin/bash", "-c", verifyCmd}, {}, nullptr, 300, true, ec, so);
           } else {
             se = "pkexec not available for graphical elevation prompt";
           }
@@ -2476,12 +2541,36 @@ inline bool executeAgentTask(
 #endif
         "bash", {}, 30, ec, so, se);
     } else {
+      std::string admUser = trimStr(payload.getStr("adminUsername"));
+      std::string admPass = payload.getStr("adminPassword");
+      bool validUser = !admUser.empty() && admUser.size() <= 32 &&
+                       ((admUser[0] >= 'a' && admUser[0] <= 'z') || admUser[0] == '_');
+      for (char c : admUser) {
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
+          validUser = false;
+          break;
+        }
+      }
+      if (!validUser || admPass.empty()) {
+        if (!admPass.empty()) {
+          volatile char* p = &admPass[0];
+          for (size_t i = 0; i < admPass.size(); ++i) p[i] = 0;
+        }
+        sendTaskResult(srvUrl, token, deviceId, taskId, 1, "", "Invalid elevation credentials", "", allowSelfSigned, ws);
+        return true;
+      }
       std::map<std::string, std::string> envVars;
-      envVars["VITRINE_PARAM_USER"] = payload.getStr("adminUsername");
-      envVars["VITRINE_PARAM_PASS"] = payload.getStr("adminPassword");
+      envVars["VITRINE_PARAM_USER"] = admUser;
+      envVars["VITRINE_PARAM_PASS"] = admPass;
       runCommandWithTimeout(
-        "printf '%s\\n' \"$VITRINE_PARAM_PASS\" | sudo -S id -u 2>/dev/null || printf '%s\\n' \"$VITRINE_PARAM_PASS\" | su -c 'id -u' \"$VITRINE_PARAM_USER\"",
+        "printf '%s\\n' \"$VITRINE_PARAM_PASS\" | sudo -S id -u 2>/dev/null || printf '%s\\n' \"$VITRINE_PARAM_PASS\" | su -c 'id -u' -- \"$VITRINE_PARAM_USER\"",
         "bash", envVars, 15, ec, so, se);
+      for (std::string* s : {&admPass, &envVars["VITRINE_PARAM_PASS"]}) {
+        if (!s->empty()) {
+          volatile char* p = &(*s)[0];
+          for (size_t i = 0; i < s->size(); ++i) p[i] = 0;
+        }
+      }
     }
     sendTaskResult(srvUrl, token, deviceId, taskId, ec, so, se, "", allowSelfSigned, ws);
     return true;
@@ -2511,8 +2600,18 @@ inline bool executeAgentTask(
     std::string statusTxt = trimStr(runSimpleCmd("fdesetup status 2>/dev/null || true"));
     std::string prk = trimStr(payload.getStr("personalRecoveryKey", payload.getStr("prk")));
     if (prk.empty()) {
-      for (const std::string& p : {baseDir + "/filevault-prk.txt", baseDir + "/.filevault-prk", std::string("/Library/Application Support/vitrineagent/filevault-prk.txt")}) {
-        std::string cand = trimStr(readTextFile(p));
+      std::string safeFvSlug = sanitizeId(slug, "vitrineagent", 48);
+      for (const std::string& p : {baseDir + "/filevault-prk.txt", baseDir + "/.filevault-prk", "/Library/Application Support/" + safeFvSlug + "/filevault-prk.txt"}) {
+        int rfd = ::open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (rfd < 0) continue;
+        struct stat st{};
+        std::string cand;
+        if (::fstat(rfd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 && st.st_size > 0 && st.st_size <= 4096) {
+          char buf[4096];
+          ssize_t n = ::read(rfd, buf, sizeof(buf));
+          if (n > 0) cand = trimStr(std::string(buf, static_cast<size_t>(n)));
+        }
+        ::close(rfd);
         if (cand.size() >= 8) {
           prk = cand;
           break;
@@ -2559,10 +2658,22 @@ inline bool executeAgentTask(
     }
     std::string sh = payload.getStr("shell");
     if (sh.empty()) sh = payload.getStr("language", "bash");
+    std::string runAs = toLowerAscii(trimStr(payload.getStr("runAs", "system")));
     int timeoutSec = static_cast<int>(payload.getInt("timeoutSec", 120));
     int ec = 1;
     std::string so, se;
-    runCommandWithTimeout(code, sh, envVars, timeoutSec, ec, so, se);
+    if (runAs == "user" || runAs == "logged_in_user" || runAs == "current_user") {
+      PosixGuiSession guiSess;
+      if (!resolveActiveGuiSession(guiSess) || guiSess.uid == 0) {
+        sendTaskResult(srvUrl, token, deviceId, taskId, 1, "",
+            "No active non-root desktop user session available for runAs=user",
+            payload.getStr("backupJobId"), allowSelfSigned, ws);
+        return true;
+      }
+      runCommandWithTimeout(code, sh, envVars, timeoutSec, ec, so, se, false, nullptr, &guiSess);
+    } else {
+      runCommandWithTimeout(code, sh, envVars, timeoutSec, ec, so, se);
+    }
     sendTaskResult(srvUrl, token, deviceId, taskId, ec, so, se,
         payload.getStr("backupJobId"), allowSelfSigned, ws);
     return true;
@@ -3148,8 +3259,14 @@ class PosixAsyncDispatcher {
       if (up) {
         std::lock_guard<std::mutex> ulk(up->mtx);
         up->finishRequested = true;
-        up->expectedTotalBytes = static_cast<uint64_t>(std::max<int64_t>(0, msg.getInt("totalBytes", 0)));
-        up->expectedTotalChunks = static_cast<uint64_t>(std::max<int64_t>(0, msg.getInt("totalChunks", 0)));
+        if (msg.get("totalBytes") != nullptr) {
+          up->hasFinishTotalBytes = true;
+          up->expectedTotalBytes = static_cast<uint64_t>(std::max<int64_t>(0, msg.getInt("totalBytes", 0)));
+        }
+        if (msg.get("totalChunks") != nullptr) {
+          up->hasFinishTotalChunks = true;
+          up->expectedTotalChunks = static_cast<uint64_t>(std::max<int64_t>(0, msg.getInt("totalChunks", 0)));
+        }
         up->finishSha = toLowerAscii(trimStr(msg.getStr("sha256")));
         up->cv.notify_all();
       }
@@ -3205,7 +3322,7 @@ class PosixAsyncDispatcher {
     if (!up) return;
     {
       std::lock_guard<std::mutex> ulk(up->mtx);
-      if (up->cancelled || up->done) return;
+      if (up->cancelled || up->done || up->queue.size() >= 64) return;
       up->queue.push_back({seq, offset, std::move(payload)});
       up->cv.notify_one();
     }
@@ -3236,6 +3353,8 @@ class PosixAsyncDispatcher {
     uint64_t bytesWritten = 0;
     uint64_t expectedTotalBytes = 0;
     uint64_t expectedTotalChunks = 0;
+    bool hasFinishTotalBytes = false;
+    bool hasFinishTotalChunks = false;
     bool finishRequested = false;
     bool cancelled = false;
     bool done = false;
@@ -3267,6 +3386,9 @@ class PosixAsyncDispatcher {
       } else {
         ++it;
       }
+    }
+    if (workers_.size() >= 32) {
+      return;  // Cap concurrent async workers to bound memory/thread usage
     }
     std::thread t([fn = std::move(fn), fin]() {
       fn();
@@ -3351,6 +3473,20 @@ class PosixAsyncDispatcher {
 
     {
       std::lock_guard<std::mutex> lk(vftMtx_);
+      if (uploads_.size() >= 8) {
+        ::close(fd);
+        ::unlink(tmpPath.c_str());
+        ws_->sendText("{\"type\":\"ft_ack\",\"transferId\":\"" + jsonEscape(tid) +
+                      "\",\"ok\":false,\"error\":\"Too many concurrent uploads\"}");
+        return;
+      }
+      if (uploads_.find(tid) != uploads_.end()) {
+        ::close(fd);
+        ::unlink(tmpPath.c_str());
+        ws_->sendText("{\"type\":\"ft_ack\",\"transferId\":\"" + jsonEscape(tid) +
+                      "\",\"ok\":false,\"error\":\"Duplicate transferId\"}");
+        return;
+      }
       uploads_[tid] = st;
     }
 
@@ -3467,7 +3603,8 @@ class PosixAsyncDispatcher {
       if (finishNow) {
         std::string actualSha = st->hasher.finalHex();
         std::string failMsg;
-        if (st->bytesWritten != st->expectedTotalBytes || st->expectedSeq != st->expectedTotalChunks) {
+        if ((st->hasFinishTotalBytes && st->bytesWritten != st->expectedTotalBytes) ||
+            (st->hasFinishTotalChunks && st->expectedSeq != st->expectedTotalChunks)) {
           failMsg = "Uploaded size or chunk count mismatch";
         } else if (!st->expectedSha.empty() && actualSha != st->expectedSha) {
           failMsg = "Uploaded SHA-256 verification failed";
@@ -3530,6 +3667,20 @@ class PosixAsyncDispatcher {
 
     {
       std::lock_guard<std::mutex> lk(vftMtx_);
+      if (downloads_.size() >= 8) {
+        if (ws_ && ws_->connected.load()) {
+          ws_->sendText("{\"type\":\"ft_meta\",\"transferId\":\"" + jsonEscape(tid) +
+                        "\",\"ok\":false,\"error\":\"Too many concurrent downloads\"}");
+        }
+        return;
+      }
+      if (downloads_.find(tid) != downloads_.end()) {
+        if (ws_ && ws_->connected.load()) {
+          ws_->sendText("{\"type\":\"ft_meta\",\"transferId\":\"" + jsonEscape(tid) +
+                        "\",\"ok\":false,\"error\":\"Duplicate transferId\"}");
+        }
+        return;
+      }
       downloads_[tid] = dl;
     }
 
@@ -3548,7 +3699,7 @@ class PosixAsyncDispatcher {
         return;
       }
 
-      int flags = O_RDONLY;
+      int flags = O_RDONLY | O_NONBLOCK | O_NOFOLLOW;
 #ifdef O_CLOEXEC
       flags |= O_CLOEXEC;
 #endif

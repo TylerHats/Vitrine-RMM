@@ -158,7 +158,11 @@ else
     -municode
     -Wall
     -Wextra
+    -Wformat
+    -Wformat-security
     -Wno-unused-parameter
+    -fstack-protector-strong
+    -fno-strict-overflow
     -mwindows
     -static-libgcc
     -static-libstdc++

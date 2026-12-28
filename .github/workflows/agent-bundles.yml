@@ -37,12 +37,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: agent-bundles-${{ github.ref }}-${{ github.event_name }}
+  group: agent-bundles-${{ github.event_name }}-${{ github.ref }}-${{ github.event.release.tag_name || github.event.inputs.release_tag || github.sha }}
   cancel-in-progress: false
 
 jobs:
   plan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       build_windows: ${{ steps.scope.outputs.build_windows }}
       build_linux: ${{ steps.scope.outputs.build_linux }}

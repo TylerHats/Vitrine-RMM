@@ -234,9 +234,16 @@ export function requestJitElevation(params: {
   return { status: 201, success: true, grant, taskId };
 }
 
-export function revokeJitElevationGrant(grantId: string, actorUsername: string, reason = 'Manual technician revocation') {
+export function revokeJitElevationGrant(
+  grantId: string,
+  actorUsername: string,
+  reason = 'Manual technician revocation',
+  expectedDeviceId?: string
+) {
   const grant = db.prepare('SELECT * FROM jit_elevation_grants WHERE id = ?').get(grantId) as any;
-  if (!grant) return { status: 404, error: 'JIT elevation grant not found.' };
+  if (!grant || (expectedDeviceId && grant.device_id !== expectedDeviceId)) {
+    return { status: 404, error: 'JIT elevation grant not found.' };
+  }
   if (grant.status === 'revoked' || grant.status === 'expired' || grant.status === 'failed') {
     return { status: 200, success: true, grant };
   }
@@ -304,7 +311,14 @@ export function handleJitTaskCompletion(
   if (taskRow.task_type === 'jit_elevate') {
     if (finalStatus === 'completed') {
       const alreadyAdmin = parsedOut?.wasAlreadyAdmin ? 1 : 0;
-      const agentExpIso = parsedOut?.expiresAtIso ? String(parsedOut.expiresAtIso) : grant.expires_at;
+      const serverExpMs = new Date(String(grant.expires_at)).getTime();
+      const agentExpRaw = parsedOut?.expiresAtIso ? String(parsedOut.expiresAtIso) : '';
+      const agentExpMs = agentExpRaw ? new Date(agentExpRaw).getTime() : NaN;
+      // Never allow an endpoint to extend a JIT grant past the server-authorized expiry window.
+      const effectiveExpIso =
+        Number.isFinite(agentExpMs) && Number.isFinite(serverExpMs) && agentExpMs < serverExpMs
+          ? new Date(agentExpMs).toISOString()
+          : grant.expires_at;
       db.prepare(`
         UPDATE jit_elevation_grants
         SET status = 'active',
@@ -312,13 +326,13 @@ export function handleJitTaskCompletion(
             granted_at = CURRENT_TIMESTAMP,
             expires_at = ?
         WHERE id = ?
-      `).run(alreadyAdmin, agentExpIso, grant.id);
+      `).run(alreadyAdmin, effectiveExpIso, grant.id);
       db.prepare(
         `INSERT INTO audit_logs (id, username, action, details, device_id) VALUES (?, ?, 'JIT Admin Granted', ?, ?)`
       ).run(
         `aud-jit-act-${crypto.randomUUID()}`,
         grant.requested_by,
-        `Temporary local admin granted to '${grant.target_username}' until ${agentExpIso} (wasAlreadyAdmin=${Boolean(alreadyAdmin)}).`,
+        `Temporary local admin granted to '${grant.target_username}' until ${effectiveExpIso} (wasAlreadyAdmin=${Boolean(alreadyAdmin)}).`,
         grant.device_id
       );
     } else {
@@ -352,6 +366,31 @@ export function handleJitTaskCompletion(
 }
 
 export function sweepExpiredJitElevationGrants(): void {
+  // Reap pending_dispatch grants whose window elapsed before the offline endpoint picked up the task
+  const expiredPending = db
+    .prepare(
+      "SELECT id, grant_task_id, target_username, device_id FROM jit_elevation_grants WHERE status = 'pending_dispatch' AND datetime(expires_at) <= datetime('now')"
+    )
+    .all() as Array<{ id: string; grant_task_id?: string | null; target_username: string; device_id: string }>;
+
+  for (const pending of expiredPending) {
+    if (pending.grant_task_id) {
+      db.prepare(
+        "UPDATE agent_tasks SET status = 'failed', stderr = 'JIT elevation window expired before dispatch' WHERE id = ? AND status = 'queued'"
+      ).run(pending.grant_task_id);
+    }
+    db.prepare(
+      "UPDATE jit_elevation_grants SET status = 'expired', revoked_at = CURRENT_TIMESTAMP, revoked_by = 'system-scheduler', revoke_reason = 'Expired before endpoint came online' WHERE id = ? AND status = 'pending_dispatch'"
+    ).run(pending.id);
+    db.prepare(
+      `INSERT INTO audit_logs (id, username, action, details, device_id) VALUES (?, 'system-scheduler', 'JIT Admin Window Expired', ?, ?)`
+    ).run(
+      `aud-jit-pexp-${crypto.randomUUID()}`,
+      `Pending JIT admin grant for '${pending.target_username}' expired before endpoint dispatch.`,
+      pending.device_id
+    );
+  }
+
   const expiredActive = db
     .prepare("SELECT * FROM jit_elevation_grants WHERE status = 'active' AND datetime(expires_at) <= datetime('now')")
     .all() as any[];

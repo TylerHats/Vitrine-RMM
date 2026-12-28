@@ -1,6 +1,24 @@
 import crypto from 'crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import type { RateLimitPluginOptions } from '@fastify/rate-limit';
+import rateLimit, { type RateLimitPluginOptions } from '@fastify/rate-limit';
+
+type VerifiedAgentDeviceResolver = (rawToken: string) => string | null;
+type VerifiedUserIdResolver = (req: FastifyRequest) => string | null;
+
+let resolveVerifiedAgentDeviceId: VerifiedAgentDeviceResolver | null = null;
+let resolveVerifiedUserId: VerifiedUserIdResolver | null = null;
+
+export function configureRateLimitKeyResolvers(resolvers: {
+  resolveVerifiedAgentDeviceId?: VerifiedAgentDeviceResolver | null;
+  resolveVerifiedUserId?: VerifiedUserIdResolver | null;
+}): void {
+  if (resolvers.resolveVerifiedAgentDeviceId !== undefined) {
+    resolveVerifiedAgentDeviceId = resolvers.resolveVerifiedAgentDeviceId;
+  }
+  if (resolvers.resolveVerifiedUserId !== undefined) {
+    resolveVerifiedUserId = resolvers.resolveVerifiedUserId;
+  }
+}
 
 const rateLimitedInstances = new WeakSet<FastifyInstance>();
 
@@ -35,21 +53,22 @@ function normalizeBucketPath(rawUrl?: string): string {
   }
 }
 
-function extractCookieToken(req: FastifyRequest, cookieName: string): string {
-  const raw = String(req.headers.cookie || '');
-  if (!raw) return '';
-  for (const part of raw.split(';')) {
-    const eq = part.indexOf('=');
-    if (eq <= 0) continue;
-    const name = part.slice(0, eq).trim();
-    if (name === cookieName) {
-      return part.slice(eq + 1).trim();
-    }
-  }
-  return '';
-}
+// Keep extractCookieToken removed via unused cleanup if no longer referenced
 
 type RateBucket = 'agent' | 'strict' | 'api' | 'web';
+
+function resolveVerifiedDeviceBucketKey(req: FastifyRequest, ip: string): string {
+  const rawTok = String(req.headers['x-vitrine-agent-token'] || '').trim();
+  if (rawTok && resolveVerifiedAgentDeviceId) {
+    try {
+      const devId = resolveVerifiedAgentDeviceId(rawTok);
+      if (devId) return `agent:dev:${devId}`;
+    } catch {
+      // Fallback to IP if resolver fails
+    }
+  }
+  return `agent:ip:${ip}`;
+}
 
 function classifyRateBucket(req: FastifyRequest): RateBucket {
   const p = normalizeBucketPath(req.raw?.url || req.url);
@@ -66,9 +85,18 @@ function classifyRateBucket(req: FastifyRequest): RateBucket {
     p === '/api/agent/task-result' ||
     p === '/api/agent/enroll' ||
     p === '/api/agent/laps-escrow' ||
+    p === '/api/agent/filevault-escrow' ||
+    p === '/api/agent/banner-ack' ||
+    p === '/api/agent/quicksupport/promote' ||
     p === '/api/agent/update-check' ||
+    p === '/api/agent/ota-manifest' ||
+    p.startsWith('/api/agent/ota-binary/') ||
     p.startsWith('/api/agent/ota/') ||
     p === '/api/agent/chat' ||
+    p === '/api/agent/binary' ||
+    p === '/api/agent/mesh-binary' ||
+    p === '/api/agent/deploy' ||
+    p === '/api/agent/download' ||
     p.startsWith('/api/agent/files') ||
     p.startsWith('/api/agent/consent') ||
     p.startsWith('/api/agent/ws')
@@ -91,6 +119,7 @@ function classifyRateBucket(req: FastifyRequest): RateBucket {
     p === '/api/auth/oidc/callback' ||
     p === '/api/auth/oidc/step-up' ||
     (p === '/api/quicksupport/sessions' && method === 'POST') ||
+    p.startsWith('/api/guest-portal/') ||
     p.startsWith('/api/guest/')
   ) {
     return 'strict';
@@ -131,26 +160,29 @@ export function buildGlobalRateLimitOptions(): RateLimitPluginOptions {
       const ip = String(req.ip || 'unknown');
 
       if (bucket === 'agent') {
-        const agentToken = String(req.headers['x-vitrine-agent-token'] || '').trim();
-        return agentToken ? `agent:tok:${shortHash(agentToken)}` : `agent:ip:${ip}`;
+        return resolveVerifiedDeviceBucketKey(req, ip);
       }
 
       if (bucket === 'strict') {
         const p = normalizeBucketPath(req.raw?.url || req.url);
         const strictGroup = p.startsWith('/api/auth/')
           ? 'auth'
-          : p.startsWith('/api/guest/')
+          : p.startsWith('/api/guest-portal/') || p.startsWith('/api/guest/')
             ? 'guest'
             : 'qs';
         return `strict:${strictGroup}:${ip}`;
       }
 
       if (bucket === 'api') {
-        const sessionCookie = extractCookieToken(req, 'vitrine_session');
-        const apiKey = String(req.headers['x-api-key'] || '').trim();
-        const authHdr = String(req.headers.authorization || '').trim();
-        const cred = sessionCookie || apiKey || authHdr;
-        return cred ? `api:cred:${shortHash(cred)}` : `api:ip:${ip}`;
+        try {
+          const userId = req.auth?.user?.id || resolveVerifiedUserId?.(req) || null;
+          if (userId) {
+            return `api:user:${shortHash(userId)}`;
+          }
+        } catch {
+          // Fall back to IP bucket on auth lookup errors
+        }
+        return `api:ip:${ip}`;
       }
 
       return `web:ip:${ip}`;
@@ -168,4 +200,20 @@ export function buildGlobalRateLimitOptions(): RateLimitPluginOptions {
       retryAfterSec: Math.max(1, Math.ceil(context.ttl / 1000))
     })
   };
+}
+
+/**
+ * Registers @fastify/rate-limit AND attaches an instance-level onRequest hook so
+ * unauthenticated 401 / forbidden 403 / disabled-module responses rejected inside
+ * registerGlobalAuthHook are still throttled before auth and body parsing.
+ * @fastify/rate-limit marks req[rateLimitRan] = true to avoid double-counting.
+ */
+export async function registerGlobalRateLimiting(server: FastifyInstance): Promise<void> {
+  if (!claimRateLimitRegistration(server)) return;
+  await server.register(rateLimit, buildGlobalRateLimitOptions());
+  const limiterHook = server.rateLimit();
+  server.addHook('onRequest', async (request, reply) => {
+    if (request.method === 'OPTIONS') return;
+    return limiterHook.call(server, request, reply);
+  });
 }

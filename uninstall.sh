@@ -620,29 +620,28 @@ run_node_as_db_owner() {
         fi
     fi
 
-    local env_args=(
-        "PATH=$PATH"
-        "NODE_ENV=${NODE_ENV:-production}"
-        "DATA_DIR=$RESOLVED_DATA_DIR"
-        "BRANDING_DIR=$RESOLVED_BRANDING_DIR"
-        "VITRINE_SERVER_ACTIVE=${VITRINE_SERVER_ACTIVE:-0}"
-        "VITRINE_PORT=${VITRINE_PORT:-$RESOLVED_PORT}"
-    )
-    [ -n "${VITRINE_API_TOKEN:-}" ] && env_args+=("VITRINE_API_TOKEN=$VITRINE_API_TOKEN")
-    [ -n "${VITRINE_ADMIN_TOKEN:-}" ] && env_args+=("VITRINE_ADMIN_TOKEN=$VITRINE_ADMIN_TOKEN")
-    [ -n "${VITRINE_API_KEY:-}" ] && env_args+=("VITRINE_API_KEY=$VITRINE_API_KEY")
-    [ -n "${VITRINE_LOCAL_URL:-}" ] && env_args+=("VITRINE_LOCAL_URL=$VITRINE_LOCAL_URL")
+    # Export API credentials rather than placing secrets inside env KEY=VAL argv where possible
+    export PATH="$PATH"
+    export NODE_ENV="${NODE_ENV:-production}"
+    export DATA_DIR="$RESOLVED_DATA_DIR"
+    export BRANDING_DIR="$RESOLVED_BRANDING_DIR"
+    export VITRINE_SERVER_ACTIVE="${VITRINE_SERVER_ACTIVE:-0}"
+    export VITRINE_PORT="${VITRINE_PORT:-$RESOLVED_PORT}"
+    [ -n "${VITRINE_API_TOKEN:-}" ] && export VITRINE_API_TOKEN
+    [ -n "${VITRINE_ADMIN_TOKEN:-}" ] && export VITRINE_ADMIN_TOKEN
+    [ -n "${VITRINE_API_KEY:-}" ] && export VITRINE_API_KEY
+    [ -n "${VITRINE_LOCAL_URL:-}" ] && export VITRINE_LOCAL_URL
 
     if [ -n "$db_owner" ] && [ "$db_owner" != "UNKNOWN" ] && [ "$db_owner" != "$(id -un)" ]; then
         if [ "$(id -u)" -eq 0 ]; then
-            su -s /bin/sh "$db_owner" -c 'cd "$1" && shift && PATH="$1"; export PATH; shift; exec env "$@"' _ "$PROJ_ROOT/backend" "$PATH" "${env_args[@]}" "$@"
+            su -m -s /bin/sh "$db_owner" -c 'cd "$1" && shift && exec "$@"' _ "$PROJ_ROOT/backend" "$@"
         elif command -v sudo &> /dev/null; then
-            sudo -u "$db_owner" env "${env_args[@]}" "$@"
+            sudo --preserve-env=PATH,NODE_ENV,DATA_DIR,BRANDING_DIR,VITRINE_SERVER_ACTIVE,VITRINE_PORT,VITRINE_API_TOKEN,VITRINE_ADMIN_TOKEN,VITRINE_API_KEY,VITRINE_LOCAL_URL -u "$db_owner" "$@"
         else
-            run_priv env "${env_args[@]}" "$@"
+            run_priv "$@"
         fi
     else
-        env "${env_args[@]}" "$@"
+        "$@"
     fi
 }
 
@@ -867,6 +866,17 @@ if [ "$HAS_EXPORT_SOURCES" -eq 1 ]; then
 
     if [ "$EXPORT_BACKUP" -eq 1 ]; then
         if [ -n "$EXPORT_BACKUP_PATH" ]; then
+            if path_check_priv -L "$EXPORT_BACKUP_PATH"; then
+                echo "Error: Refusing symlink path for --export-backup: $EXPORT_BACKUP_PATH" >&2
+                exit 1
+            fi
+            validate_safe_target_path "$EXPORT_BACKUP_PATH" "EXPORT_BACKUP_PATH" || exit 1
+            CANON_BAK="$(canonicalize_path "$EXPORT_BACKUP_PATH" || true)"
+            CANON_DATA="$(canonicalize_path "$RESOLVED_DATA_DIR" || true)"
+            if [ -n "$CANON_BAK" ] && [ -n "$CANON_DATA" ] && { [ "$CANON_BAK" = "$CANON_DATA" ] || [[ "$CANON_BAK" == "$CANON_DATA/"* ]]; }; then
+                echo "Error: --export-backup path cannot be inside DATA_DIR ($RESOLVED_DATA_DIR)." >&2
+                exit 1
+            fi
             FINAL_BAK="$EXPORT_BACKUP_PATH"
         elif [ "${TARGET_HOME%/}" = "/tmp" ]; then
             FINAL_BAK="$(mktemp --suffix=.tar.gz "/tmp/vitrine-rmm-final-backup-$(date +%Y%m%d-%H%M%S)-XXXXXX" 2>/dev/null || mktemp "/tmp/vitrine-rmm-final-backup-XXXXXX")"
@@ -1063,8 +1073,17 @@ if [ "$HAS_EXPORT_SOURCES" -eq 1 ]; then
             if [ "$KEEP_PACKAGES" -eq 0 ]; then
                 safe_rm_path "$RESOLVED_DATA_DIR/packages"
                 safe_rm_path "$RESOLVED_DATA_DIR/signed-agents"
+                safe_rm_path "$RESOLVED_DATA_DIR/signed-agent-templates"
                 safe_rm_path "$RESOLVED_DATA_DIR/signing-staging"
+                safe_rm_path "$RESOLVED_DATA_DIR/agent-slots"
+                safe_rm_path "$RESOLVED_DATA_DIR/file-staging"
                 safe_rm_path "$RESOLVED_DATA_DIR/macos-cache"
+                safe_rm_path "$RESOLVED_DATA_DIR/agent-update-signing.key"
+                safe_rm_path "$RESOLVED_DATA_DIR/setup-code"
+                for wd_file in "$RESOLVED_DATA_DIR"/*watchdog*; do
+                    [ -e "$wd_file" ] || [ -L "$wd_file" ] || continue
+                    safe_rm_path "$wd_file"
+                done
             else
                 echo "    [KEEP] Packages, signed agents & macOS cache retained."
             fi

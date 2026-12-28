@@ -91,6 +91,9 @@ function validateTargetEndpointForType(targetType: ResticTargetType, endpoint: s
 
   if (targetType === 'rest') {
     const raw = endpoint.replace(/^rest:/i, '');
+    if (/[\s"'$`\\;|&<>\x00-\x1f\x7f]/.test(raw)) {
+      throw new Error('Restic REST endpoint contains unsafe characters.');
+    }
     const withScheme = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
     let parsed: URL;
     try {
@@ -100,6 +103,9 @@ function validateTargetEndpointForType(targetType: ResticTargetType, endpoint: s
     }
     if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
       throw new Error('Restic REST endpoint must use http:// or https:// with a valid hostname.');
+    }
+    if (parsed.search || parsed.hash) {
+      throw new Error('Restic REST endpoint must not include query strings or fragments.');
     }
     return;
   }
@@ -353,13 +359,15 @@ function wrapWithTargetMountWindows(
       .replace(/^rest:/i, '')
       .replace(/\/+$/, '');
     const scheme = /^http:\/\//i.test(rawHostPath) ? 'http://' : 'https://';
-    const hostNoScheme = rawHostPath.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const parsedRest = new URL(/^https?:\/\//i.test(rawHostPath) ? rawHostPath : `${scheme}${rawHostPath}`);
+    const hostNoScheme = `${parsedRest.host}${parsedRest.pathname.replace(/\/+$/, '')}`;
     const bucket = String(target.bucket_or_share || '').trim();
     const sub = bucket ? `/${bucket.replace(/^\/+/, '')}` : '';
     const repoPath = appendIsolatedSubpath(`${hostNoScheme}${sub}`, tenantSlug, deviceSlug, '/');
     env += `$restUserEsc = [Uri]::EscapeDataString(${quotePowerShellLiteral(user)})\n`;
     env += `$restPassEsc = if ($env:VITRINE_PARAM_BACKUP_SECRET) { [Uri]::EscapeDataString($env:VITRINE_PARAM_BACKUP_SECRET) } else { '' }\n`;
-    env += `$env:RESTIC_REPOSITORY = "rest:${scheme}$restUserEsc" + ":" + "$restPassEsc@${repoPath}"\n`;
+    env += `$restSuffix = ${quotePowerShellLiteral(repoPath)}\n`;
+    env += `$env:RESTIC_REPOSITORY = 'rest:' + ${quotePowerShellLiteral(scheme)} + $restUserEsc + ':' + $restPassEsc + '@' + $restSuffix\n`;
   } else {
     env += `$env:RESTIC_REPOSITORY = ${quotePowerShellLiteral(repo)}\n`;
   }
@@ -399,6 +407,7 @@ $smbPass = ${smbPassExpr}
 $smbHost = ($smbRoot -replace '^\\\\\\\\([^\\\\]+)\\\\.*$', '\\\\$1')
 $smbMutex = New-Object System.Threading.Mutex($false, 'Global\\VitrineBackupSmbMount')
 $hasSmbLock = $false
+$didSmbMapping = $false
 $didNetUse = $false
 try {
   try {
@@ -407,29 +416,53 @@ try {
     $hasSmbLock = $true
   }
   if (-not $hasSmbLock) { throw "Timed out acquiring Windows SMB mount lock." }
-  & net.exe use $smbRoot /delete /y 2>$null | Out-Null
-  $netOut = & net.exe use $smbRoot $smbPass "/user:$smbUser" /persistent:no 2>&1 | Out-String
-  if ($LASTEXITCODE -ne 0) {
-    # Error 1219 / existing credentialed mapping collision on same server: clear server sessions and retry once
-    $existingLines = (& net.exe use 2>$null) -split "\\r?\\n"
-    foreach ($line in $existingLines) {
-      if ($line -match '(\\\\\\\\[^\\s]+)') {
-        $mappedUnc = $matches[1]
-        if ($mappedUnc -like "$smbHost*") {
-          & net.exe use $mappedUnc /delete /y 2>$null | Out-Null
+  $useSmbCmdlet = [bool](Get-Command New-SmbMapping -ErrorAction SilentlyContinue)
+  if ($useSmbCmdlet) {
+    try { Remove-SmbMapping -RemotePath $smbRoot -Force -ErrorAction SilentlyContinue | Out-Null } catch {}
+    try {
+      New-SmbMapping -RemotePath $smbRoot -UserName $smbUser -Password $smbPass -Persistent $false -ErrorAction Stop | Out-Null
+      $didSmbMapping = $true
+    } catch {
+      # Retry after clearing any existing credentialed mapping on the same host (Error 1219)
+      try {
+        Get-SmbMapping -ErrorAction SilentlyContinue | Where-Object { $_.RemotePath -like "$smbHost*" } | ForEach-Object {
+          Remove-SmbMapping -RemotePath $_.RemotePath -Force -ErrorAction SilentlyContinue | Out-Null
         }
+        New-SmbMapping -RemotePath $smbRoot -UserName $smbUser -Password $smbPass -Persistent $false -ErrorAction Stop | Out-Null
+        $didSmbMapping = $true
+      } catch {
+        $useSmbCmdlet = $false
       }
     }
+  }
+  if (-not $didSmbMapping) {
+    & net.exe use $smbRoot /delete /y 2>$null | Out-Null
     $netOut = & net.exe use $smbRoot $smbPass "/user:$smbUser" /persistent:no 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) {
-      Write-Output "Windows SMB net use failed: $netOut"
-      throw "Windows SMB net use failed"
+      # Error 1219 / existing credentialed mapping collision on same server: clear server sessions and retry once
+      $existingLines = (& net.exe use 2>$null) -split "\\r?\\n"
+      foreach ($line in $existingLines) {
+        if ($line -match '(\\\\\\\\[^\\s]+)') {
+          $mappedUnc = $matches[1]
+          if ($mappedUnc -like "$smbHost*") {
+            & net.exe use $mappedUnc /delete /y 2>$null | Out-Null
+          }
+        }
+      }
+      $netOut = & net.exe use $smbRoot $smbPass "/user:$smbUser" /persistent:no 2>&1 | Out-String
+      if ($LASTEXITCODE -ne 0) {
+        Write-Output "Windows SMB net use failed: $netOut"
+        throw "Windows SMB net use failed"
+      }
     }
+    $didNetUse = $true
   }
-  $didNetUse = $true
   New-Item -ItemType Directory -Force -Path $env:RESTIC_REPOSITORY | Out-Null
 ${innerCmd}
 } finally {
+  if ($didSmbMapping) {
+    try { Remove-SmbMapping -RemotePath $smbRoot -Force -ErrorAction SilentlyContinue | Out-Null } catch {}
+  }
   if ($didNetUse) {
     & net.exe use $smbRoot /delete /y 2>$null | Out-Null
   }
@@ -480,12 +513,14 @@ function wrapWithTargetMountPosix(
       .replace(/^rest:/i, '')
       .replace(/\/+$/, '');
     const scheme = /^http:\/\//i.test(rawHostPath) ? 'http://' : 'https://';
-    const hostNoScheme = rawHostPath.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const parsedRest = new URL(/^https?:\/\//i.test(rawHostPath) ? rawHostPath : `${scheme}${rawHostPath}`);
+    const hostNoScheme = `${parsedRest.host}${parsedRest.pathname.replace(/\/+$/, '')}`;
     const subPath = sub ? `/${sub}` : '';
     const repoPath = appendIsolatedSubpath(`${hostNoScheme}${subPath}`, tenantSlug, deviceSlug, '/');
     env += `V_REST_PASS="${'${'}VITRINE_PARAM_BACKUP_SECRET:-}"\n`;
     env += `V_REST_AUTH="$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="") + ":" + urllib.parse.quote(sys.argv[2], safe=""))' ${quoteBashLiteral(user)} "$V_REST_PASS" 2>/dev/null || printf '%s:%s' ${quoteBashLiteral(user)} "$V_REST_PASS")"\n`;
-    env += `export RESTIC_REPOSITORY="rest:${scheme}${'$'}{V_REST_AUTH}@${repoPath}"\n`;
+    env += `V_REST_SUFFIX=${quoteBashLiteral(repoPath)}\n`;
+    env += `export RESTIC_REPOSITORY="rest:${scheme}${'$'}{V_REST_AUTH}@${'$'}{V_REST_SUFFIX}"\n`;
   } else {
     env += `export RESTIC_REPOSITORY=${quoteBashLiteral(repo)}\n`;
   }
@@ -733,6 +768,19 @@ export function buildScheduledResticBackupCommand(params: {
   };
 }
 
+function buildPlainBackupEnv(target: any): Record<string, string> {
+  const env: Record<string, string> = {};
+  if (target?.restic_password_encrypted) {
+    const pw = decryptVaultSecret(target.restic_password_encrypted);
+    if (pw) env.VITRINE_PARAM_RESTIC_PASSWORD = pw;
+  }
+  if (target?.secret_encrypted) {
+    const sec = decryptVaultSecret(target.secret_encrypted);
+    if (sec) env.VITRINE_PARAM_BACKUP_SECRET = sec;
+  }
+  return env;
+}
+
 export async function runEndpointResticBackup(params: {
   device: any;
   targetId?: string;
@@ -782,8 +830,15 @@ export async function runEndpointResticBackup(params: {
       retentionWeekly: Math.max(1, Number(target.retention_weekly || 4))
     });
 
-    const cmd = isWin ? wrapWithTargetMountWindows(target, dev, inner) : wrapWithTargetMountPosix(target, dev, inner);
-    const execRes = await executeOnDevice(dev.id, cmd, { runAs: 'system', timeoutMs: 300_000, noQueue: true });
+    const cmd = isWin
+      ? wrapWithTargetMountWindows(target, dev, inner, { useEnvVars: true })
+      : wrapWithTargetMountPosix(target, dev, inner, { useEnvVars: true });
+    const execRes = await executeOnDevice(dev.id, cmd, {
+      runAs: 'system',
+      timeoutMs: 300_000,
+      noQueue: true,
+      env: buildPlainBackupEnv(target)
+    });
     const ok = Boolean(execRes.live && execRes.exitCode === 0);
     const finalStatus = execRes.live ? (ok ? 'Completed' : 'Failed') : 'Offline';
     const safeOutput = sanitizeResticOutput(String(execRes.output || ''), secretsToMask).slice(0, 8000);
@@ -832,8 +887,15 @@ export async function listEndpointResticSnapshots(device: any, targetId?: string
   const { hostName, tenantTag } = getDeviceIsolationSlugs(device, target);
   const innerWin = `${WIN_RESOLVE_RESTIC_PS}\n& $resticExe snapshots --host ${quotePowerShellLiteral(hostName)} --tag ${quotePowerShellLiteral(tenantTag)} --json\n$script:vitrineResticExit = $LASTEXITCODE`;
   const innerPosix = `${POSIX_RESOLVE_RESTIC_SH}\n"$RESTIC_BIN" snapshots --host ${quoteBashLiteral(hostName)} --tag ${quoteBashLiteral(tenantTag)} --json`;
-  const cmd = isWin ? wrapWithTargetMountWindows(target, device, innerWin) : wrapWithTargetMountPosix(target, device, innerPosix);
-  const res = await executeOnDevice(device.id, cmd, { runAs: 'system', timeoutMs: 60_000, noQueue: true });
+  const cmd = isWin
+    ? wrapWithTargetMountWindows(target, device, innerWin, { useEnvVars: true })
+    : wrapWithTargetMountPosix(target, device, innerPosix, { useEnvVars: true });
+  const res = await executeOnDevice(device.id, cmd, {
+    runAs: 'system',
+    timeoutMs: 60_000,
+    noQueue: true,
+    env: buildPlainBackupEnv(target)
+  });
   const safeOutput = sanitizeResticOutput(String(res.output || ''), [resticPw, targetSecret]);
   let snapshots: any[] = [];
   if (res.live && res.output) {
@@ -870,9 +932,16 @@ export async function browseEndpointResticSnapshotFiles(params: {
   const { hostName, tenantTag } = getDeviceIsolationSlugs(params.device, target);
   const innerWin = `${WIN_RESOLVE_RESTIC_PS}\n& $resticExe ls --host ${quotePowerShellLiteral(hostName)} --tag ${quotePowerShellLiteral(tenantTag)} ${quotePowerShellLiteral(snap)} ${prefix ? quotePowerShellLiteral(prefix) : ''} --json | Select-Object -First 500\n$script:vitrineResticExit = $LASTEXITCODE`;
   const innerPosix = `${POSIX_RESOLVE_RESTIC_SH}\n"$RESTIC_BIN" ls --host ${quoteBashLiteral(hostName)} --tag ${quoteBashLiteral(tenantTag)} ${quoteBashLiteral(snap)} ${prefix ? quoteBashLiteral(prefix) : ''} --json | head -n 500`;
-  const cmd = isWin ? wrapWithTargetMountWindows(target, params.device, innerWin) : wrapWithTargetMountPosix(target, params.device, innerPosix);
+  const cmd = isWin
+    ? wrapWithTargetMountWindows(target, params.device, innerWin, { useEnvVars: true })
+    : wrapWithTargetMountPosix(target, params.device, innerPosix, { useEnvVars: true });
 
-  const res = await executeOnDevice(params.device.id, cmd, { runAs: 'system', timeoutMs: 60_000, noQueue: true });
+  const res = await executeOnDevice(params.device.id, cmd, {
+    runAs: 'system',
+    timeoutMs: 60_000,
+    noQueue: true,
+    env: buildPlainBackupEnv(target)
+  });
   const files: Array<{ path: string; name: string; type: string; size?: number; mtime?: string }> = [];
   if (res.live && res.output) {
     for (const line of res.output.split(/\r?\n/)) {
@@ -1016,8 +1085,15 @@ export async function restoreEndpointResticSnapshot(params: {
   const innerWin = `${WIN_RESOLVE_RESTIC_PS}\nNew-Item -ItemType Directory -Force -Path ${quotePowerShellLiteral(rPath)} | Out-Null\n& $resticExe restore --host ${quotePowerShellLiteral(hostName)} --tag ${quotePowerShellLiteral(tenantTag)} ${quotePowerShellLiteral(snap)} --target ${quotePowerShellLiteral(rPath)} ${includeWinFlags}\n$script:vitrineResticExit = $LASTEXITCODE`;
   const innerPosix = `${POSIX_RESOLVE_RESTIC_SH}\nmkdir -p ${quoteBashLiteral(rPath)}\n"$RESTIC_BIN" restore --host ${quoteBashLiteral(hostName)} --tag ${quoteBashLiteral(tenantTag)} ${quoteBashLiteral(snap)} --target ${quoteBashLiteral(rPath)} ${includePosixFlags}`;
 
-  const cmd = isWin ? wrapWithTargetMountWindows(target, params.device, innerWin) : wrapWithTargetMountPosix(target, params.device, innerPosix);
-  const res = await executeOnDevice(params.device.id, cmd, { runAs: 'system', timeoutMs: 300_000, noQueue: true });
+  const cmd = isWin
+    ? wrapWithTargetMountWindows(target, params.device, innerWin, { useEnvVars: true })
+    : wrapWithTargetMountPosix(target, params.device, innerPosix, { useEnvVars: true });
+  const res = await executeOnDevice(params.device.id, cmd, {
+    runAs: 'system',
+    timeoutMs: 300_000,
+    noQueue: true,
+    env: buildPlainBackupEnv(target)
+  });
   const ok = Boolean(res.live && res.exitCode === 0);
   const safeOutput = sanitizeResticOutput(String(res.output || ''), [resticPw, targetSecret]);
 

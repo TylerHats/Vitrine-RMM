@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -75,14 +75,14 @@ import type {
   SettingsViewProps,
   SystemHealthSnapshot
 } from './settings/types.js';
-import { UsersClientsTab } from './settings/UsersClientsTab.js';
-import { FeatureModulesTab } from './settings/FeatureModulesTab.js';
-import { BrandingPortalTab } from './settings/BrandingPortalTab.js';
-import { AgentsSigningProxyTab } from './settings/AgentsSigningProxyTab.js';
-import { SecurityMfaApiTab } from './settings/SecurityMfaApiTab.js';
-import { PoliciesFieldsBackupTab } from './settings/PoliciesFieldsBackupTab.js';
-import { IntegrationsSmtpWarrantyTab } from './settings/IntegrationsSmtpWarrantyTab.js';
-import { UpdatesBackupsTab } from './settings/UpdatesBackupsTab.js';
+const UsersClientsTab = React.lazy(() => import('./settings/UsersClientsTab.js').then((m) => ({ default: m.UsersClientsTab })));
+const FeatureModulesTab = React.lazy(() => import('./settings/FeatureModulesTab.js').then((m) => ({ default: m.FeatureModulesTab })));
+const BrandingPortalTab = React.lazy(() => import('./settings/BrandingPortalTab.js').then((m) => ({ default: m.BrandingPortalTab })));
+const AgentsSigningProxyTab = React.lazy(() => import('./settings/AgentsSigningProxyTab.js').then((m) => ({ default: m.AgentsSigningProxyTab })));
+const SecurityMfaApiTab = React.lazy(() => import('./settings/SecurityMfaApiTab.js').then((m) => ({ default: m.SecurityMfaApiTab })));
+const PoliciesFieldsBackupTab = React.lazy(() => import('./settings/PoliciesFieldsBackupTab.js').then((m) => ({ default: m.PoliciesFieldsBackupTab })));
+const IntegrationsSmtpWarrantyTab = React.lazy(() => import('./settings/IntegrationsSmtpWarrantyTab.js').then((m) => ({ default: m.IntegrationsSmtpWarrantyTab })));
+const UpdatesBackupsTab = React.lazy(() => import('./settings/UpdatesBackupsTab.js').then((m) => ({ default: m.UpdatesBackupsTab })));
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
@@ -773,6 +773,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       )}
 
+      <Suspense fallback={<div className="glass-card" style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>Loading settings section...</div>}>
       {showSection('users') && (
         <ErrorBoundary fallbackTitle="Users & Clients Section Error" compact>
           <UsersClientsTab
@@ -904,6 +905,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           />
         </ErrorBoundary>
       )}
+      </Suspense>
 
       {/* Sticky Save Bar */}
       {showStickySaveBar && (

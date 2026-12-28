@@ -69,6 +69,7 @@ interface TopologyData {
 }
 
 interface NetworkTopologyViewProps {
+  selectedTenantId?: string;
   currentUser?: AuthUser | null;
 }
 
@@ -180,11 +181,11 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     ubiquiti_unifi_api: {
       title: 'Ubiquiti UniFi OS (Network, Switches, U7/U6 APs & UniFi Protect NVR/Cameras)',
       vendorBadge: 'Native Vendor REST API + SNMPv3',
-      defaultEndpoint: 'https://<console-ip>/proxy/network/integration/v1/sites',
+      defaultEndpoint: `https://${typeof window !== 'undefined' ? window.location.hostname : 'unifi.local'}/proxy/network/integration/v1/sites`,
       snmpLabel: 'UniFi OS Local REST API (X-API-KEY) + SNMPv3',
       supportedHardware: 'UDM-Pro / Pro Max, UCG-Ultra, Cloud Key Gen2+, USW Pro Switches, U6/U7 APs, UNVR / UNVR-Pro Protect Cameras & Door Access',
       steps: [
-        '1. Log in locally to your UniFi OS Console (e.g., https://<console-ip>) with an Owner or Super Admin account.',
+        `1. Log in locally to your UniFi OS Console (e.g., https://${typeof window !== 'undefined' ? window.location.hostname : 'unifi.local'}) with an Owner or Super Admin account.`,
         '2. Navigate to Control Plane (or Console Settings) → Integrations → Official UniFi Integration API.',
         '3. Click "Create New API Key", name it "Vitrine-RMM-Local-Probe", and copy the generated X-API-KEY token.',
         '4. (Optional for Layer-2 Switch Port & PoE OIDs) In UniFi Network → Settings → System → Advanced → SNMP, enable SNMPv3 and create a read-only username/passphrase.',

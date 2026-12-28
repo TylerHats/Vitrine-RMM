@@ -2358,7 +2358,19 @@ export function runDatabaseMigrations() {
     'CREATE INDEX IF NOT EXISTS idx_cis_scan_runs_dev ON cis_scan_runs(device_id, started_at DESC)',
     'CREATE INDEX IF NOT EXISTS idx_cis_check_results_run ON cis_check_results(run_id)',
     'CREATE INDEX IF NOT EXISTS idx_jit_grants_device_status ON jit_elevation_grants(device_id, status)',
-    'CREATE INDEX IF NOT EXISTS idx_jit_grants_active_exp ON jit_elevation_grants(status, expires_at)'
+    'CREATE INDEX IF NOT EXISTS idx_jit_grants_active_exp ON jit_elevation_grants(status, expires_at)',
+    'CREATE INDEX IF NOT EXISTS idx_sw_deployments_dev_created ON software_deployments(device_id, created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_script_exec_dev_at ON script_executions(device_id, executed_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_script_exec_script_at ON script_executions(script_id, executed_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_session_rec_dev_created ON session_recordings(device_id, created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_psa_notes_ticket_created ON psa_ticket_notes(ticket_id, created_at ASC)',
+    'CREATE INDEX IF NOT EXISTS idx_notifications_tenant_read ON notifications(tenant_id, is_read, created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_qs_sessions_dev ON quicksupport_sessions(device_id)',
+    'CREATE INDEX IF NOT EXISTS idx_virt_vms_host_vmid ON virtualization_vms(host_id, vmid)',
+    'CREATE INDEX IF NOT EXISTS idx_devices_tenant_host_lower ON devices(tenant_id, LOWER(hostname))',
+    'CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users(LOWER(email))',
+    'CREATE INDEX IF NOT EXISTS idx_users_oidc_pair ON users(oidc_issuer, oidc_sub)',
+    'CREATE INDEX IF NOT EXISTS idx_tombstones_token_hash ON deleted_tenant_device_tombstones(agent_token_hash)'
   ];
   for (const idxSql of schemaIndexes) {
     try {

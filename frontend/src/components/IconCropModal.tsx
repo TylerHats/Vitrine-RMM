@@ -102,6 +102,7 @@ const IconCropModalDialog: React.FC<{
     origPanY: 0
   });
 
+  const [isDragging, setIsDragging] = useState(false);
   const [loadedImg, setLoadedImg] = useState<HTMLImageElement | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [fit, setFit] = useState<FitMode>('contain');
@@ -134,7 +135,7 @@ const IconCropModalDialog: React.FC<{
   }, [file]);
 
   const previewUrl = useMemo(() => {
-    if (!loadedImg) return '';
+    if (!loadedImg || isDragging) return '';
     const outCanvas = document.createElement('canvas');
     outCanvas.width = 256;
     outCanvas.height = 256;
@@ -151,7 +152,7 @@ const IconCropModalDialog: React.FC<{
       radiusPct
     });
     return outCanvas.toDataURL('image/png');
-  }, [loadedImg, fit, zoom, panX, panY, paddingPct, bgMode, bgColor, radiusPct]);
+  }, [loadedImg, isDragging, fit, zoom, panX, panY, paddingPct, bgMode, bgColor, radiusPct]);
 
   useEffect(() => {
     if (!loadedImg || !editorCanvasRef.current) return;
@@ -201,6 +202,7 @@ const IconCropModalDialog: React.FC<{
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
+    setIsDragging(true);
     dragStateRef.current = {
       dragging: true,
       startX: e.clientX,
@@ -219,7 +221,9 @@ const IconCropModalDialog: React.FC<{
   };
 
   const handlePointerUp = () => {
+    if (!dragStateRef.current.dragging) return;
     dragStateRef.current.dragging = false;
+    setIsDragging(false);
   };
 
   useEffect(() => {

@@ -21,7 +21,8 @@ permissions: {}
 jobs:
   auto-merge:
     name: Enable auto-merge for safe updates
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       contents: write # enable auto-merge (squash) on the PR
       pull-requests: write # comment on PRs that need a manual review

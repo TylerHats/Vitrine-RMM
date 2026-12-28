@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { checkRateLimit } from '../../services/auth/index.js';
-import { requireStepUpMfaIfEnforced } from './middleware.js';
+import { requireStepUpMfaIfEnforced, resolvePublicBaseUrl } from './middleware.js';
 import {
   getScimSettings,
   updateScimSettings,
@@ -21,11 +21,10 @@ import {
 import { db } from '../../db/index.js';
 
 function resolveScimBaseUrl(req: FastifyRequest): string {
-  const proto = process.env.VITRINE_TRUST_PROXY === 'true'
-    ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || req.protocol || 'http'
-    : req.protocol || 'http';
-  const host = String(req.headers.host || 'localhost:8080').trim();
-  return `${proto}://${host}/scim/v2`;
+  const settings = db
+    .prepare('SELECT custom_domain FROM settings WHERE id = 1')
+    .get() as { custom_domain?: string | null } | undefined;
+  return `${resolvePublicBaseUrl(req, settings)}/scim/v2`;
 }
 
 function sendScim(reply: FastifyReply, status: number, payload?: any) {
@@ -81,7 +80,7 @@ export function registerScimRoutes(server: FastifyInstance): void {
 
   server.put('/api/scim/config', async (request, reply) => {
     if (!request.auth) return reply.status(401).send({ error: 'Authentication required.' });
-    if (!(await requireStepUpMfaIfEnforced(request, reply))) return;
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) return reply;
     const body = (request.body || {}) as {
       enabled?: boolean;
       defaultRole?: string;
@@ -97,7 +96,7 @@ export function registerScimRoutes(server: FastifyInstance): void {
 
   server.post('/api/scim/token/rotate', async (request, reply) => {
     if (!request.auth) return reply.status(401).send({ error: 'Authentication required.' });
-    if (!(await requireStepUpMfaIfEnforced(request, reply))) return;
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) return reply;
     const rotated = rotateScimBearerToken(request.auth.user.username);
     return {
       success: true,

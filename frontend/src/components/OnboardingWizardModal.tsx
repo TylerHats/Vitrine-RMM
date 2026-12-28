@@ -44,6 +44,7 @@ import { IconCropModal } from './IconCropModal.js';
 import { ReverseProxySelfTestPanel } from './ReverseProxySelfTestPanel.js';
 import { SigningApiGuideBox } from './SigningApiGuideBox.js';
 import { TlsCertPinningSection } from './TlsCertPinningSection.js';
+import { sanitizeSafeUrl } from '../utils/urlSafety.js';
 
 function parseMeshTokenPair(raw?: string | null): {
   user: string;
@@ -794,7 +795,7 @@ ingress:
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (showSaveMfa || cropLogoFile) return;
+      if (showSaveMfa || cropLogoFile || saving) return;
       if (guideOpenForStep !== null) {
         setGuideOpenForStep(null);
         return;
@@ -803,7 +804,7 @@ ingress:
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [guideOpenForStep, showSaveMfa, cropLogoFile, onClose]);
+  }, [guideOpenForStep, showSaveMfa, cropLogoFile, saving, onClose]);
 
   const steps = [
     { num: 1, title: 'Brand & Appearance', icon: Palette },
@@ -1034,9 +1035,9 @@ ingress:
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
-                  {formData.brand_logo_url ? (
+                  {sanitizeSafeUrl(formData.brand_logo_url) ? (
                     <img
-                      src={formData.brand_logo_url}
+                      src={sanitizeSafeUrl(formData.brand_logo_url) || undefined}
                       alt="Brand Logo"
                       style={{ height: '38px', width: '38px', borderRadius: '8px', objectFit: 'contain', background: 'var(--surface-panel-muted)', border: '1px solid var(--glass-border)', padding: '3px' }}
                     />

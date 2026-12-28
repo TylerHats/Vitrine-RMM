@@ -3,7 +3,7 @@ import { classifyFileTransferError } from '../../utils/fileTransferErrors.js';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { db, RECORDINGS_DIR_PATH } from '../../db/index.js';
+import { db, RECORDINGS_DIR_PATH, getDbMetadataGeneration } from '../../db/index.js';
 import { meshBridge } from '../../services/meshcentral/index.js';
 import { getLapsCredential, rotateLapsPasswordVerifiedAsync } from '../../services/laps/index.js';
 import { evaluateOrConsumeApproval, type EvaluateApprovalResult } from '../../services/approvals/index.js';
@@ -73,8 +73,10 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
   // Devices Inventory, Advanced Querying/Sorting, MFA-Gated BitLocker & LAPS
   // ============================================================================
   let cachedSlimDeviceColsSql: string | null = null;
+  let cachedSlimDeviceColsGen = -1;
   const getSlimDeviceColsSql = (): string => {
-    if (cachedSlimDeviceColsSql) return cachedSlimDeviceColsSql;
+    const gen = getDbMetadataGeneration();
+    if (cachedSlimDeviceColsSql && cachedSlimDeviceColsGen === gen) return cachedSlimDeviceColsSql;
     const cols = (db.prepare('PRAGMA table_info(devices)').all() as Array<{ name: string }>)
       .map((c) => c.name)
       .filter(
@@ -85,6 +87,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
           name !== 'public_ip'
       );
     cachedSlimDeviceColsSql = cols.length > 0 ? cols.map((name) => `d.${name}`).join(', ') : 'd.id';
+    cachedSlimDeviceColsGen = gen;
     return cachedSlimDeviceColsSql;
   };
 
@@ -446,7 +449,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     };
   });
 
-  server.post('/api/devices/query', async (request) => {
+  server.post('/api/devices/query', async (request, reply) => {
     const user = request.auth?.user;
     const body = (request.body || {}) as {
       tenantId?: string;
@@ -481,6 +484,9 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     let customGroupRow: any = null;
     if (body.smartGroupId && !['all', 'servers', 'pending_reboot', 'isolated', 'unencrypted', 'multi_os'].includes(body.smartGroupId)) {
       customGroupRow = db.prepare('SELECT * FROM smart_groups WHERE id = ?').get(body.smartGroupId) as any;
+      if (customGroupRow?.tenant_id && !canUserAccessTenant(user, customGroupRow.tenant_id)) {
+        return reply.status(403).send({ error: 'Forbidden: Smart Group belongs to another client tenant.' });
+      }
     }
 
     const customRuleSet = customGroupRow ? parseSmartGroupRuleSet(customGroupRow.criteria_json) : null;
@@ -1252,8 +1258,13 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
 
   server.post('/api/devices/:id/laps/rotate', async (request, reply) => {
     const { id } = request.params as { id: string };
-    if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
-    const body = (request.body || {}) as { reveal?: boolean };
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed) return reply;
+    const body = (request.body || {}) as {
+      reveal?: boolean;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
+    };
     const shouldReveal = Boolean(body.reveal);
     const scopeRow = db.prepare('SELECT device_scope FROM devices WHERE id = ?').get(id) as { device_scope?: string } | undefined;
     if (scopeRow?.device_scope === 'quicksupport') {
@@ -1272,6 +1283,32 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       }
       if (!requireStepUpMfaIfEnforced(request, reply, id)) {
         return reply;
+      }
+      const approvalRes = evaluateOrConsumeApproval({
+        actionKey: 'laps_reveal_export',
+        actorUser: request.auth?.user,
+        targetSummary: `Rotate & reveal LAPS password for ${access.device?.hostname || id}`,
+        payloadForHash: { kind: 'laps_rotate_reveal', deviceId: id },
+        tenantId: access.device?.tenant_id || null,
+        approvalRequestId: body.approvalRequestId || null,
+        soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+        mfaVerified: Boolean(request.auth?.mfaVerified)
+      });
+      if (!approvalRes.approved) {
+        if (approvalRes.approvalRequired) {
+          return reply.status(202).send({
+            approvalRequired: true,
+            approvalRequest: approvalRes.approvalRequest ?? approvalRes.request,
+            message: approvalRes.message
+          });
+        }
+        return reply.status(approvalRes.statusCode || approvalRes.status || approvalRes.errorStatus || 403).send({
+          error:
+            approvalRes.error ||
+            approvalRes.errorMessage ||
+            approvalRes.message ||
+            'Dual-Control approval is required before revealing rotated LAPS credentials.'
+        });
       }
     }
 

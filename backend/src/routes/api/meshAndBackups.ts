@@ -71,10 +71,15 @@ import {
 
 const ephemeralBackupRestorePassphrases = new Map<string, { passphrase: string; expiresAt: number }>();
 
-function storeEphemeralRestorePassphrase(payloadSha256: string, passphrase?: string): void {
+  function storeEphemeralRestorePassphrase(payloadSha256: string, passphrase?: string): void {
   const now = Date.now();
   for (const [k, v] of ephemeralBackupRestorePassphrases.entries()) {
     if (v.expiresAt <= now) ephemeralBackupRestorePassphrases.delete(k);
+  }
+  while (ephemeralBackupRestorePassphrases.size >= 100) {
+    const oldest = ephemeralBackupRestorePassphrases.keys().next().value;
+    if (oldest === undefined) break;
+    ephemeralBackupRestorePassphrases.delete(oldest);
   }
   if (passphrase) {
     ephemeralBackupRestorePassphrases.set(payloadSha256, {
@@ -181,7 +186,15 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       return reply;
     }
     const { id } = request.params as { id: string };
-    const query = (request.query || {}) as { action?: 'uninstall' | 'move_to_unassigned' };
+    const query = (request.query || {}) as {
+      action?: 'uninstall' | 'move_to_unassigned';
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
+    };
+    const body = (request.body || {}) as {
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
+    };
     const settings = (db.prepare('SELECT mesh_client_delete_action FROM settings WHERE id = 1').get() || {}) as any;
     const action: 'uninstall' | 'move_to_unassigned' =
       query.action === 'move_to_unassigned' || query.action === 'uninstall'
@@ -189,6 +202,24 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
         : settings.mesh_client_delete_action === 'move_to_unassigned'
           ? 'move_to_unassigned'
           : 'uninstall';
+
+    const approvalRes = evaluateOrConsumeApproval({
+      actionKey: 'device_offboard',
+      actorUser: request.auth?.user,
+      targetSummary: `Delete client tenant ${id} (action=${action})`,
+      payloadForHash: { kind: 'tenant_delete', tenantId: id, action },
+      tenantId: id,
+      approvalRequestId: body.approvalRequestId || query.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass || query.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (!approvalRes.approved) {
+      return sendApprovalBlockedResponse(
+        reply,
+        approvalRes,
+        `Dual-Control approval required to delete tenant ${id} (request ${approvalRes.request?.id}).`
+      );
+    }
 
     const result = await meshBridge.handleClientDeletion(id, action, getActorUsername(request));
     return { success: true, ...result };
@@ -1129,12 +1160,31 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
     if (!requireStepUpMfaIfEnforced(request, reply, null)) {
       return reply;
     }
-    const body = (request.body || {}) as { tenantId?: string; includeArchived?: boolean };
-    return exportLapsBreakGlassSheet(
-      body.tenantId,
-      body.includeArchived !== false,
-      getActorUsername(request)
-    );
+    const body = (request.body || {}) as {
+      tenantId?: string;
+      includeArchived?: boolean;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
+    };
+    const includeArchived = body.includeArchived !== false;
+    const approvalRes = evaluateOrConsumeApproval({
+      actionKey: 'laps_reveal_export',
+      actorUser: request.auth?.user,
+      targetSummary: `Break-glass LAPS & recovery export (${body.tenantId || 'all tenants'})`,
+      payloadForHash: { kind: 'laps_break_glass_export', tenantId: body.tenantId || 'all', includeArchived },
+      tenantId: body.tenantId && body.tenantId !== 'all' ? body.tenantId : null,
+      approvalRequestId: body.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (!approvalRes.approved) {
+      return sendApprovalBlockedResponse(
+        reply,
+        approvalRes,
+        `Dual-Control approval required for break-glass LAPS export (request ${approvalRes.request?.id}).`
+      );
+    }
+    return exportLapsBreakGlassSheet(body.tenantId, includeArchived, getActorUsername(request));
   });
 
   server.get('/api/updater/status', async (request) => {
@@ -1143,8 +1193,29 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
   });
 
   server.post('/api/updater/channel', async (request, reply) => {
-    const body = (request.body || {}) as { channel?: 'stable' | 'alpha' };
-    const res = systemUpdaterService.setChannel(body.channel === 'alpha' ? 'alpha' : 'stable');
+    const body = (request.body || {}) as {
+      channel?: 'stable' | 'alpha';
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
+    };
+    const channel = body.channel === 'alpha' ? 'alpha' : 'stable';
+    const approvalRes = evaluateOrConsumeApproval({
+      actionKey: 'updater_apply',
+      actorUser: request.auth?.user,
+      targetSummary: `Switch control-plane update channel to ${channel}`,
+      payloadForHash: { kind: 'updater_channel', channel },
+      approvalRequestId: body.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (!approvalRes.approved) {
+      return sendApprovalBlockedResponse(
+        reply,
+        approvalRes,
+        `Dual-Control approval required to change update channel (request ${approvalRes.request?.id}).`
+      );
+    }
+    const res = systemUpdaterService.setChannel(channel);
     if (!res.success) {
       return reply.status(409).send(res);
     }
@@ -1193,7 +1264,28 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
     if (!requireStepUpMfaIfEnforced(request, reply, null)) {
       return reply;
     }
-    const body = (request.body || {}) as { backupId?: string; targetCommit?: string };
+    const body = (request.body || {}) as {
+      backupId?: string;
+      targetCommit?: string;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
+    };
+    const approvalRes = evaluateOrConsumeApproval({
+      actionKey: 'updater_apply',
+      actorUser: request.auth?.user,
+      targetSummary: `Roll back control-plane (${body.backupId || body.targetCommit || 'previous'})`,
+      payloadForHash: { kind: 'updater_rollback', backupId: body.backupId || null, targetCommit: body.targetCommit || null },
+      approvalRequestId: body.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (!approvalRes.approved) {
+      return sendApprovalBlockedResponse(
+        reply,
+        approvalRes,
+        `Dual-Control approval required to roll back control plane (request ${approvalRes.request?.id}).`
+      );
+    }
     try {
       return await systemUpdaterService.executeRollback({
         backupId: body.backupId,
@@ -1215,11 +1307,8 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
 
   server.get('/api/updater/agent-policies', async (request) => {
     const allowedTenants = getAllowedTenantIds(request.auth?.user);
-    // Temporary signature cast until Worker 1B extends listAgentUpdatePolicies(allowedTenants)
     return {
-      policies: (listAgentUpdatePolicies as (allowedTenants?: string[] | null) => ReturnType<typeof listAgentUpdatePolicies>)(
-        allowedTenants
-      )
+      policies: listAgentUpdatePolicies(allowedTenants)
     };
   });
 
@@ -1302,7 +1391,31 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       source?: 'github' | 'local';
       channel?: 'stable' | 'alpha';
       pushAfterUpdate?: boolean;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
     };
+    const approvalRes = evaluateOrConsumeApproval({
+      actionKey: 'updater_apply',
+      actorUser: request.auth?.user,
+      targetSummary: `Update ${clean} agent binary slot (${body.source || 'github'})`,
+      payloadForHash: {
+        kind: 'agent_slot_update',
+        family: clean,
+        source: body.source || 'github',
+        channel: body.channel || null,
+        pushAfterUpdate: Boolean(body.pushAfterUpdate)
+      },
+      approvalRequestId: body.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (!approvalRes.approved) {
+      return sendApprovalBlockedResponse(
+        reply,
+        approvalRes,
+        `Dual-Control approval required to update ${clean} agent slot (request ${approvalRes.request?.id}).`
+      );
+    }
     const actor = getActorUsername(request);
     try {
       const result =
@@ -1348,7 +1461,34 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       version?: string;
       commit?: string;
       minSupportedAgentVersion?: string;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
     };
+    const approvalRes = evaluateOrConsumeApproval({
+      actionKey: 'updater_apply',
+      actorUser: request.auth?.user,
+      targetSummary: `Upload ${clean} agent binary slot (${body.filename || 'bundle.tar.gz'})`,
+      payloadForHash: {
+        kind: 'agent_slot_upload',
+        family: clean,
+        filename: body.filename || null,
+        version: body.version || null,
+        bundleSha256: crypto
+          .createHash('sha256')
+          .update(String(body.base64Data || ''))
+          .digest('hex')
+      },
+      approvalRequestId: body.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (!approvalRes.approved) {
+      return sendApprovalBlockedResponse(
+        reply,
+        approvalRes,
+        `Dual-Control approval required to upload ${clean} agent slot (request ${approvalRes.request?.id}).`
+      );
+    }
     try {
       const result = await installAgentSlotFromUpload(clean, {
         base64Data: body.base64Data || '',
@@ -1379,7 +1519,27 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
     if (!requireStepUpMfaIfEnforced(request, reply, null)) {
       return reply;
     }
-    const body = (request.body || {}) as { mode?: 'previous' | 'bundled' };
+    const body = (request.body || {}) as {
+      mode?: 'previous' | 'bundled';
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
+    };
+    const approvalRes = evaluateOrConsumeApproval({
+      actionKey: 'updater_apply',
+      actorUser: request.auth?.user,
+      targetSummary: `Roll back ${clean} agent binary slot (${body.mode || 'previous'})`,
+      payloadForHash: { kind: 'agent_slot_rollback', family: clean, mode: body.mode || 'previous' },
+      approvalRequestId: body.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (!approvalRes.approved) {
+      return sendApprovalBlockedResponse(
+        reply,
+        approvalRes,
+        `Dual-Control approval required to roll back ${clean} agent slot (request ${approvalRes.request?.id}).`
+      );
+    }
     try {
       const result = await rollbackAgentSlot(clean, {
         mode: body.mode === 'bundled' ? 'bundled' : 'previous',
@@ -1482,8 +1642,30 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
 
   server.post('/api/devices/:id/force-archive', async (request, reply) => {
     const { id } = request.params as { id: string };
-    if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
-    const body = (request.body || {}) as { reason?: string };
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed) return reply;
+    const body = (request.body || {}) as {
+      reason?: string;
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
+    };
+    const approvalRes = evaluateOrConsumeApproval({
+      actionKey: 'device_offboard',
+      actorUser: request.auth?.user,
+      targetSummary: `Force-archive device ${access.device?.hostname || id}`,
+      payloadForHash: { kind: 'device_force_archive', deviceId: id, reason: body.reason || '' },
+      tenantId: access.device?.tenant_id || null,
+      approvalRequestId: body.approvalRequestId || null,
+      soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+      mfaVerified: Boolean(request.auth?.mfaVerified)
+    });
+    if (!approvalRes.approved) {
+      return sendApprovalBlockedResponse(
+        reply,
+        approvalRes,
+        `Dual-Control approval required to force-archive device ${id} (request ${approvalRes.request?.id}).`
+      );
+    }
     try {
       return await initiateDeviceOffboardAsync(id, {
         reason: body.reason || 'Administrator forced immediate Archive Vault transition',

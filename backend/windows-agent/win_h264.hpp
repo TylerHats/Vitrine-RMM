@@ -85,8 +85,13 @@ struct DynamicMfApi {
   }
 };
 
+inline DynamicMfApi& getDynamicMfApi() {
+  static DynamicMfApi s_api;
+  return s_api;
+}
+
 inline bool probeWindowsH264Support() {
-  DynamicMfApi api;
+  DynamicMfApi& api = getDynamicMfApi();
   if (!api.load()) return false;
   HRESULT coHr = api.pCoInitializeEx(nullptr, COINIT_MULTITHREADED);
   bool didCom = SUCCEEDED(coHr);
@@ -127,7 +132,8 @@ class WinH264Encoder {
     }
     shutdown();
     lastError.clear();
-    if (!api.load()) { lastError = "mfplat/ole32 load failed"; return false; }
+    if (!getDynamicMfApi().load()) { lastError = "mfplat/ole32 load failed"; return false; }
+    DynamicMfApi& api = getDynamicMfApi();
 
     HRESULT coHr = api.pCoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (coHr == S_OK || coHr == S_FALSE) comInitialized = true;
@@ -241,7 +247,8 @@ class WinH264Encoder {
                   std::vector<uint8_t>& outAnnexB, bool& outIsKeyframe) {
     outAnnexB.clear();
     outIsKeyframe = false;
-    if (!bgra || !ensureInitialized(width, height, fps, bitrateBps)) return false;
+    if (!bgra || width < 16 || height < 16 || stride < (width & ~1) * 4) return false;
+    if (!ensureInitialized(width, height, fps, bitrateBps)) return false;
 
     if (forceKeyframe) {
       requestKeyFrame();
@@ -249,6 +256,7 @@ class WinH264Encoder {
 
     bgraToNv12(bgra, curWidth, curHeight, stride, nv12Buf.data());
 
+    DynamicMfApi& api = getDynamicMfApi();
     IMFSample* inSample = nullptr;
     IMFMediaBuffer* inBuf = nullptr;
     DWORD nv12Len = static_cast<DWORD>(nv12Buf.size());
@@ -259,11 +267,15 @@ class WinH264Encoder {
     }
 
     BYTE* pDst = nullptr;
-    if (SUCCEEDED(inBuf->Lock(&pDst, nullptr, nullptr)) && pDst) {
-      std::memcpy(pDst, nv12Buf.data(), nv12Len);
-      inBuf->Unlock();
-      inBuf->SetCurrentLength(nv12Len);
+    if (FAILED(inBuf->Lock(&pDst, nullptr, nullptr)) || !pDst) {
+      inBuf->Release();
+      inSample->Release();
+      lastError = "IMFMediaBuffer::Lock failed";
+      return false;
     }
+    std::memcpy(pDst, nv12Buf.data(), nv12Len);
+    inBuf->Unlock();
+    inBuf->SetCurrentLength(nv12Len);
     inSample->AddBuffer(inBuf);
     inBuf->Release();
 
@@ -343,6 +355,7 @@ class WinH264Encoder {
   }
 
   void shutdown() {
+    DynamicMfApi& api = getDynamicMfApi();
     if (encoder) {
       encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
       encoder->Release();
@@ -362,7 +375,6 @@ class WinH264Encoder {
   }
 
  private:
-  DynamicMfApi api;
   IMFTransform* encoder = nullptr;
   bool initialized = false;
   bool mfStarted = false;

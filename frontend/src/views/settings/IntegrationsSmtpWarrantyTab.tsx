@@ -278,7 +278,7 @@ export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabPr
             {oidcTestResult}
           </div>
         )}
-        <SsoRoleMappingSection />
+        <SsoRoleMappingSection requestMfaRetry={requestMfaRetry} />
       </div>
 
       <ScimProvisioningSection tenants={tenants} requestMfaRetry={requestMfaRetry} />

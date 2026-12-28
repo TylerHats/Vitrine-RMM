@@ -34,9 +34,24 @@ function upsertDeviceCustomFieldValue(deviceId: string, rawKey: string, rawValue
   const key = sanitizeFieldKey(rawKey);
   if (!key || !deviceId) return null;
 
-  const def = db
-    .prepare('SELECT id, key, label, field_type, scope FROM custom_field_definitions WHERE LOWER(key) = LOWER(?) LIMIT 1')
-    .get(key) as { id: string; key: string; label: string; field_type: string; scope?: string } | undefined;
+  const devRow = db.prepare('SELECT tenant_id FROM devices WHERE id = ? LIMIT 1').get(deviceId) as
+    | { tenant_id?: string | null }
+    | undefined;
+  const devTenantId = devRow?.tenant_id || null;
+  const def = devTenantId
+    ? (db
+        .prepare(
+          `SELECT id, key, label, field_type, scope FROM custom_field_definitions
+           WHERE LOWER(key) = LOWER(?) AND (tenant_id IS NULL OR tenant_id = ?)
+           ORDER BY CASE WHEN tenant_id = ? THEN 0 ELSE 1 END
+           LIMIT 1`
+        )
+        .get(key, devTenantId, devTenantId) as { id: string; key: string; label: string; field_type: string; scope?: string } | undefined)
+    : (db
+        .prepare(
+          'SELECT id, key, label, field_type, scope FROM custom_field_definitions WHERE LOWER(key) = LOWER(?) AND tenant_id IS NULL LIMIT 1'
+        )
+        .get(key) as { id: string; key: string; label: string; field_type: string; scope?: string } | undefined);
 
   // Disallow auto-creating arbitrary custom_field_definitions from untrusted script stdout,
   // disallow writing to non-device scopes, and never overwrite secret fields from stdout.

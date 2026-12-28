@@ -59,11 +59,19 @@ struct TrayBalloonMsg {
 };
 
 struct TrayBgJob {
+  volatile LONG refCount = 2;
   HANDLE hThread = nullptr;
   WinHttpCancelCtx cancelCtx{};
   HWND hMainWnd = nullptr;
   std::wstring selfDir;
   std::wstring outboxDir;
+
+  void addRef() { InterlockedIncrement(&refCount); }
+  void release() {
+    if (InterlockedDecrement(&refCount) <= 0) {
+      delete this;
+    }
+  }
   std::string brandName;
   bool allowSelfSigned = false;
   bool isChat = true;
@@ -403,11 +411,23 @@ static void applyTrayConfig(bool forceAddIcon) {
           nextIcon = loadCustomIconFromFile(cachePath, cxSm, cySm);
         }
         if (iconUrl != g_tray->pendingIconUrl) {
-          std::string fullUrl = iconUrl;
-          if (fullUrl.rfind("http://", 0) != 0 && fullUrl.rfind("https://", 0) != 0) {
-            while (!srvUrl.empty() && srvUrl.back() == '/') srvUrl.pop_back();
-            while (!fullUrl.empty() && fullUrl.front() == '/') fullUrl.erase(fullUrl.begin());
-            fullUrl = srvUrl + "/" + fullUrl;
+          bool sameOriginAllowed = false;
+          std::string fullUrl;
+          std::string baseSrv = srvUrl;
+          while (!baseSrv.empty() && baseSrv.back() == '/') baseSrv.pop_back();
+          if (iconUrl.rfind("/", 0) == 0 && iconUrl.rfind("//", 0) != 0 &&
+              iconUrl.find("..") == std::string::npos && iconUrl.find('\\') == std::string::npos) {
+            fullUrl = baseSrv + iconUrl;
+            sameOriginAllowed = true;
+          } else if (iconUrl.rfind("http://", 0) == 0 || iconUrl.rfind("https://", 0) == 0) {
+            if (!baseSrv.empty() && iconUrl.rfind(baseSrv + "/", 0) == 0 &&
+                iconUrl.find("..") == std::string::npos && iconUrl.find('\\') == std::string::npos) {
+              fullUrl = iconUrl;
+              sameOriginAllowed = true;
+            }
+          }
+          if (!sameOriginAllowed) {
+            fullUrl.clear();
           }
           if (g_tray->hIconThread) {
             if (WaitForSingleObject(g_tray->hIconThread, 0) == WAIT_OBJECT_0) {
@@ -415,7 +435,7 @@ static void applyTrayConfig(bool forceAddIcon) {
               g_tray->hIconThread = nullptr;
             }
           }
-          if (!g_tray->hIconThread && g_tray->hMainWnd) {
+          if (sameOriginAllowed && !fullUrl.empty() && !g_tray->hIconThread && g_tray->hMainWnd) {
             g_tray->pendingIconUrl = iconUrl;
             g_tray->iconCancel.reset();
             auto* dlTask = new TrayIconDlTask{
@@ -481,7 +501,8 @@ static void reapFinishedBgJobs() {
     TrayBgJob* job = g_tray->bgJobs[i];
     if (job && job->hThread && WaitForSingleObject(job->hThread, 0) == WAIT_OBJECT_0) {
       CloseHandle(job->hThread);
-      delete job;
+      job->hThread = nullptr;
+      job->release();
       g_tray->bgJobs.erase(g_tray->bgJobs.begin() + i);
     } else {
       ++i;
@@ -500,6 +521,10 @@ static void postBalloonFromWorker(HWND hMainWnd, const std::string& title, const
 static DWORD WINAPI bgHttpJobThreadProc(LPVOID param) {
   auto* job = reinterpret_cast<TrayBgJob*>(param);
   if (!job) return 0;
+  struct JobReleaser {
+    TrayBgJob* j;
+    ~JobReleaser() { if (j) j->release(); }
+  } rel{job};
 
   if (job->isChat) {
     std::string userName = wideToUtf8(getEnvVar(L"USERNAME"));
@@ -576,7 +601,8 @@ static void submitSupportChatMessage(const std::string& userMsg) {
     job->hThread = hThr;
     g_tray->bgJobs.push_back(job);
   } else {
-    delete job;
+    job->release();
+    job->release();
     if (isSafeDirectoryNoReparse(outboxDir)) {
       std::string userName = wideToUtf8(getEnvVar(L"USERNAME"));
       if (userName.empty()) userName = "Desktop User";
@@ -1109,7 +1135,8 @@ static void reportBannerAckToServer(
     job->hThread = hThr;
     g_tray->bgJobs.push_back(job);
   } else {
-    delete job;
+    job->release();
+    job->release();
     if (isSafeDirectoryNoReparse(outboxDir)) {
       std::string userName = wideToUtf8(getEnvVar(L"USERNAME"));
       if (userName.empty()) userName = "Desktop User";
@@ -2344,9 +2371,23 @@ static LRESULT CALLBACK mainWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
       if (g_tray) {
         g_tray->iconCancel.cancel();
+        if (g_tray->hIconThread) {
+          WaitForSingleObject(g_tray->hIconThread, 2000);
+          CloseHandle(g_tray->hIconThread);
+          g_tray->hIconThread = nullptr;
+        }
         for (TrayBgJob* job : g_tray->bgJobs) {
           if (job) job->cancelCtx.cancel();
         }
+        for (TrayBgJob* job : g_tray->bgJobs) {
+          if (job && job->hThread) {
+            WaitForSingleObject(job->hThread, 1500);
+            CloseHandle(job->hThread);
+            job->hThread = nullptr;
+          }
+          if (job) job->release();
+        }
+        g_tray->bgJobs.clear();
         Shell_NotifyIconW(NIM_DELETE, &g_tray->nid);
       }
       PostQuitMessage(0);
@@ -2356,6 +2397,7 @@ static LRESULT CALLBACK mainWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
   TrayState st{};
   g_tray = &st;
   st.hInst = hInst;

@@ -134,7 +134,7 @@ export function registerComplianceAndJitRoutes(server: FastifyInstance): void {
     }
 
     const body = (request.body || {}) as { reason?: string };
-    const res = revokeJitElevationGrant(grantId, request.auth.user.username, body.reason || 'Manual revocation');
+    const res = revokeJitElevationGrant(grantId, request.auth.user.username, body.reason || 'Manual revocation', id);
     if (res.error) {
       return reply.status(res.status || 400).send({ error: res.error });
     }

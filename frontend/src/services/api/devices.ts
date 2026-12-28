@@ -1005,6 +1005,14 @@ export async function createDeviceScheduledTask(deviceId: string, body: Record<s
   });
 }
 
+export async function updateDeviceScheduledTask(deviceId: string, body: Record<string, unknown>): Promise<{ success: boolean; output?: string; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/tasks/update`, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+    returnErrorPayload: true
+  });
+}
+
 export async function deleteDeviceScheduledTask(deviceId: string, taskName: string): Promise<{ success: boolean; output?: string; error?: string }> {
   return requestJson(`/devices/${encodeURIComponent(deviceId)}/tasks/${encodeURIComponent(taskName)}`, {
     method: 'DELETE',

@@ -65,6 +65,7 @@ interface PsaTicket {
 interface PsaSyncViewProps {
   tenants?: Tenant[];
   devices?: Device[];
+  selectedTenantId?: string;
   currentUser?: AuthUser | null;
 }
 

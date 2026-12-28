@@ -275,7 +275,9 @@ export function registerAuthRoutes(server: FastifyInstance): void {
     const emailRate = checkRateLimit(`pwreset-email:${email}`, 3, 60 * 60_000);
     if (!emailRate.allowed) return GENERIC_RESET_REPLY;
     const user = db
-      .prepare("SELECT id, username, email, oidc_sub, password_hash, totp_enabled FROM users WHERE email != '' AND LOWER(email) = ? LIMIT 1")
+      .prepare(
+        "SELECT id, username, email, oidc_sub, password_hash, totp_enabled FROM users WHERE email != '' AND LOWER(email) = ? AND COALESCE(active, 1) = 1 LIMIT 1"
+      )
       .get(email) as any;
     const origin = getConfiguredPublicOrigin();
     if (user && isSsoOnlyLocalPasswordBlocked(user)) {
@@ -303,17 +305,26 @@ export function registerAuthRoutes(server: FastifyInstance): void {
     return GENERIC_RESET_REPLY;
   });
 
-  server.get('/api/auth/password-reset/check', async (request) => {
-    const q = (request.query || {}) as { token?: string };
-    const t = peekEmailToken(String(q.token || ''));
+  const checkResetToken = (rawToken: string) => {
+    const t = peekEmailToken(String(rawToken || ''));
     if (!t) return { valid: false };
     const u = db
-      .prepare('SELECT password_hash, totp_enabled, oidc_sub FROM users WHERE id = ?')
+      .prepare('SELECT password_hash, totp_enabled, oidc_sub, active FROM users WHERE id = ?')
       .get(t.userId) as any;
-    if (!u || isSsoOnlyLocalPasswordBlocked(u)) {
+    if (!u || Number(u.active ?? 1) === 0 || isSsoOnlyLocalPasswordBlocked(u)) {
       return { valid: false };
     }
     return { valid: true, purpose: t.purpose, username: t.username };
+  };
+
+  server.get('/api/auth/password-reset/check', async (request) => {
+    const q = (request.query || {}) as { token?: string };
+    return checkResetToken(String(q.token || ''));
+  });
+
+  server.post('/api/auth/password-reset/check', async (request) => {
+    const body = (request.body || {}) as { token?: string };
+    return checkResetToken(String(body.token || ''));
   });
 
   server.post('/api/auth/password-reset/complete', async (request, reply) => {
@@ -335,9 +346,12 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       return reply.status(400).send({ success: false, error: 'This link is invalid, was already used, or has expired. Ask for a new one.' });
     }
     const targetUser = db
-      .prepare('SELECT id, username, password_hash, totp_enabled, oidc_sub FROM users WHERE id = ?')
+      .prepare('SELECT id, username, password_hash, totp_enabled, oidc_sub, active FROM users WHERE id = ?')
       .get(peek.userId) as any;
-    if (!targetUser || isSsoOnlyLocalPasswordBlocked(targetUser)) {
+    if (!targetUser || Number(targetUser.active ?? 1) === 0) {
+      return reply.status(400).send({ success: false, error: 'This link is invalid, was already used, or has expired. Ask for a new one.' });
+    }
+    if (isSsoOnlyLocalPasswordBlocked(targetUser)) {
       db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'Password Reset Blocked', ?)`).run(
         `aud-pwblk-${crypto.randomUUID()}`,
         targetUser?.username || peek.username || peek.userId,
@@ -352,9 +366,16 @@ export function registerAuthRoutes(server: FastifyInstance): void {
     const hash = await hashPasswordScryptAsync(password);
     const txRes = db.transaction((): { ok: boolean; status?: number; error?: string; used?: { userId: string; purpose: string } } => {
       const freshUser = db
-        .prepare('SELECT id, username, password_hash, totp_enabled, oidc_sub FROM users WHERE id = ?')
+        .prepare('SELECT id, username, password_hash, totp_enabled, oidc_sub, active FROM users WHERE id = ?')
         .get(peek.userId) as any;
-      if (!freshUser || isSsoOnlyLocalPasswordBlocked(freshUser)) {
+      if (!freshUser || Number(freshUser.active ?? 1) === 0) {
+        return {
+          ok: false,
+          status: 400,
+          error: 'This link is invalid, was already used, or has expired. Ask for a new one.'
+        };
+      }
+      if (isSsoOnlyLocalPasswordBlocked(freshUser)) {
         return {
           ok: false,
           status: 403,

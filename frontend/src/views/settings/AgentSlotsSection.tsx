@@ -193,9 +193,7 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
       description: actionSummary,
       confirmLabel,
       variant: 'warning',
-      onConfirm: () => {
-        void onExecute();
-      }
+      onConfirm: () => onExecute()
     });
   };
 

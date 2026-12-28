@@ -352,11 +352,12 @@ class WinPtyManager {
   void writeInput(const std::string& ptyId, const std::string& dataB64) {
     std::string raw = winBase64DecodeStr(dataB64);
     if (raw.empty()) return;
+    HANDLE dupPipe = nullptr;
+    std::string sendBuf;
+    bool useSendBuf = false;
     EnterCriticalSection(&sessLock_);
     for (auto* s : sessions_) {
       if (s->ptyId == ptyId && s->hPipeInWrite && InterlockedCompareExchange(&s->closed, 0, 0) == 0) {
-        std::string sendBuf;
-        const std::string* pBuf = &raw;
         if (!s->hPC && raw.find('\r') != std::string::npos) {
           sendBuf.reserve(raw.size() + 8);
           for (size_t i = 0; i < raw.size(); i++) {
@@ -367,14 +368,21 @@ class WinPtyManager {
               sendBuf.push_back(raw[i]);
             }
           }
-          pBuf = &sendBuf;
+          useSendBuf = true;
         }
-        DWORD written = 0;
-        WriteFile(s->hPipeInWrite, pBuf->data(), static_cast<DWORD>(pBuf->size()), &written, nullptr);
+        DuplicateHandle(
+            GetCurrentProcess(), s->hPipeInWrite,
+            GetCurrentProcess(), &dupPipe,
+            0, FALSE, DUPLICATE_SAME_ACCESS);
         break;
       }
     }
     LeaveCriticalSection(&sessLock_);
+    if (!dupPipe) return;
+    const std::string& outBuf = useSendBuf ? sendBuf : raw;
+    DWORD written = 0;
+    WriteFile(dupPipe, outBuf.data(), static_cast<DWORD>(outBuf.size()), &written, nullptr);
+    CloseHandle(dupPipe);
   }
 
   void resize(const std::string& ptyId, int cols, int rows) {

@@ -8,9 +8,12 @@ import {
 } from '@simplewebauthn/server';
 import type {
   RegistrationResponseJSON,
-  AuthenticationResponseJSON,
-  AuthenticatorTransportFuture
+  AuthenticationResponseJSON
 } from '@simplewebauthn/server';
+
+type PasskeyTransport = NonNullable<
+  NonNullable<Parameters<typeof generateRegistrationOptions>[0]['excludeCredentials']>[number]['transports']
+>[number];
 import { db } from '../../db/index.js';
 import { AuthenticatedUser, hydrateUserRow } from './index.js';
 
@@ -121,14 +124,14 @@ export function resolveWebAuthnRpAndOrigin(req: FastifyRequest): WebAuthnRpConte
   let effectiveOrigin = customOrigin || (rawHost ? `${proto}://${rawHost}` : 'http://localhost:8080');
   let rpID = customHost || hostHostname || 'localhost';
 
-  // If request carries an explicit Origin matching either customHost or hostHostname, honor exact origin + rpID
+  // If request carries an explicit Origin, only allow overriding rpID/origin when it matches
+  // the configured customHost (or localhost/127.0.0.1 in non-production when customHost is unset).
   if (reqOrigin && reqOriginHost) {
-    if (
-      reqOriginHost === customHost ||
-      reqOriginHost === hostHostname ||
-      reqOriginHost === 'localhost' ||
-      reqOriginHost === '127.0.0.1'
-    ) {
+    const isDevLocalhost =
+      !customHost &&
+      process.env.NODE_ENV !== 'production' &&
+      (reqOriginHost === 'localhost' || reqOriginHost === '127.0.0.1');
+    if ((customHost && reqOriginHost === customHost) || (!customHost && reqOriginHost === hostHostname) || isDevLocalhost) {
       effectiveOrigin = reqOrigin;
       rpID = reqOriginHost;
     }
@@ -247,11 +250,11 @@ export async function beginPasskeyRegistration(req: FastifyRequest, user: Authen
     .all(user.id) as Array<{ id: string; transports_json?: string | null }>;
 
   const excludeCredentials = existing.map((cred) => {
-    let transports: AuthenticatorTransportFuture[] | undefined;
+    let transports: PasskeyTransport[] | undefined;
     try {
       const parsed = JSON.parse(String(cred.transports_json || '[]'));
       if (Array.isArray(parsed) && parsed.length > 0) {
-        transports = parsed as AuthenticatorTransportFuture[];
+        transports = parsed as PasskeyTransport[];
       }
     } catch {
       transports = undefined;
@@ -321,20 +324,25 @@ export async function finishPasskeyRegistration(params: {
       .slice(0, 64) ||
     (info.credentialDeviceType === 'multiDevice' ? 'Synced Passkey' : 'Security Key / Device Passkey');
 
-  db.prepare(`
-    INSERT INTO user_passkeys (id, user_id, name, public_key_b64, counter, device_type, backed_up, transports_json)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO NOTHING
-  `).run(
-    cred.id,
-    params.user.id,
-    friendlyName,
-    pubKeyB64,
-    cred.counter || 0,
-    info.credentialDeviceType,
-    info.credentialBackedUp ? 1 : 0,
-    transportsJson
-  );
+  const ins = db
+    .prepare(`
+      INSERT INTO user_passkeys (id, user_id, name, public_key_b64, counter, device_type, backed_up, transports_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO NOTHING
+    `)
+    .run(
+      cred.id,
+      params.user.id,
+      friendlyName,
+      pubKeyB64,
+      cred.counter || 0,
+      info.credentialDeviceType,
+      info.credentialBackedUp ? 1 : 0,
+      transportsJson
+    );
+  if (ins.changes !== 1) {
+    throw new Error('This passkey credential is already registered.');
+  }
 
   db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'Passkey Registered', ?)`).run(
     `aud-pk-reg-${crypto.randomUUID()}`,
@@ -376,18 +384,18 @@ export async function beginPasskeyAuthentication(params: {
   }
 
   let allowCredentials:
-    | Array<{ id: string; transports?: AuthenticatorTransportFuture[] }>
+    | Array<{ id: string; transports?: PasskeyTransport[] }>
     | undefined;
   if (targetUserId) {
     const creds = db
       .prepare('SELECT id, transports_json FROM user_passkeys WHERE user_id = ?')
       .all(targetUserId) as Array<{ id: string; transports_json?: string | null }>;
     allowCredentials = creds.map((c) => {
-      let transports: AuthenticatorTransportFuture[] | undefined;
+      let transports: PasskeyTransport[] | undefined;
       try {
         const parsed = JSON.parse(String(c.transports_json || '[]'));
         if (Array.isArray(parsed) && parsed.length > 0) {
-          transports = parsed as AuthenticatorTransportFuture[];
+          transports = parsed as PasskeyTransport[];
         }
       } catch {
         transports = undefined;
@@ -455,10 +463,10 @@ export async function finishPasskeyAuthentication(params: {
     throw new Error('This passkey belongs to a different account.');
   }
 
-  let transports: AuthenticatorTransportFuture[] | undefined;
+  let transports: PasskeyTransport[] | undefined;
   try {
     const parsed = JSON.parse(String(row.transports_json || '[]'));
-    if (Array.isArray(parsed)) transports = parsed as AuthenticatorTransportFuture[];
+    if (Array.isArray(parsed)) transports = parsed as PasskeyTransport[];
   } catch {
     transports = undefined;
   }

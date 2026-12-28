@@ -74,12 +74,25 @@ interface RateBucket {
 }
 
 const MAX_RATE_BUCKETS = 10_000;
+const MAX_AUTH_LOCKOUT_BUCKETS = 10_000;
 const MAX_USED_NONCES = 20_000;
 const MAX_API_KEY_FLUSH_CACHE = 5_000;
 const rateBuckets = new Map<string, RateBucket>();
+const authLockoutBuckets = new Map<string, RateBucket>();
 const usedWsNonces = new Map<string, number>();
 const usedLoginMfaNonces = new Map<string, number>();
 const apiKeyLastUsedFlushMs = new Map<string, number>();
+
+function isAuthLockoutBucket(bucketKey: string): boolean {
+  return (
+    bucketKey.startsWith('login:') ||
+    bucketKey.startsWith('mfa:') ||
+    bucketKey.startsWith('pwreset-') ||
+    bucketKey.startsWith('setup-') ||
+    bucketKey.startsWith('pk-login-') ||
+    bucketKey.startsWith('qs-')
+  );
+}
 
 function recordNonceWithCap(map: Map<string, number>, nonce: string, expiresAtMs: number, nowMs: number): void {
   for (const [n, exp] of map.entries()) {
@@ -225,6 +238,12 @@ setInterval(() => {
     if (pruned.length === 0) rateBuckets.delete(k);
     else rateBuckets.set(k, { timestamps: pruned, windowMs: b.windowMs });
   }
+  for (const [k, b] of authLockoutBuckets.entries()) {
+    const bCutoff = now - b.windowMs;
+    const pruned = b.timestamps.filter((ts) => ts > bCutoff);
+    if (pruned.length === 0) authLockoutBuckets.delete(k);
+    else authLockoutBuckets.set(k, { timestamps: pruned, windowMs: b.windowMs });
+  }
   for (const [n, exp] of usedWsNonces.entries()) {
     if (exp <= now) usedWsNonces.delete(n);
   }
@@ -251,30 +270,32 @@ export function checkRateLimit(
 } {
   const now = Date.now();
   const cutoff = now - windowMs;
-  const bucket = rateBuckets.get(bucketKey);
+  const targetMap = isAuthLockoutBucket(bucketKey) ? authLockoutBuckets : rateBuckets;
+  const maxEntries = targetMap === authLockoutBuckets ? MAX_AUTH_LOCKOUT_BUCKETS : MAX_RATE_BUCKETS;
+  const bucket = targetMap.get(bucketKey);
   const existing = (bucket?.timestamps || []).filter((ts) => ts > cutoff);
 
   if (existing.length >= maxRequests) {
     const retryAfterSec = Math.max(1, Math.ceil((existing[0] + windowMs - now) / 1000));
-    rateBuckets.set(bucketKey, { timestamps: existing, windowMs });
+    targetMap.set(bucketKey, { timestamps: existing, windowMs });
     return { allowed: false, retryAfterSec };
   }
 
   existing.push(now);
-  rateBuckets.set(bucketKey, { timestamps: existing, windowMs });
+  targetMap.set(bucketKey, { timestamps: existing, windowMs });
 
   // Periodic cleanup honoring each bucket's own windowMs + hard cap eviction
-  if (rateBuckets.size > 4000) {
-    for (const [k, b] of rateBuckets.entries()) {
+  if (targetMap.size > 4000) {
+    for (const [k, b] of targetMap.entries()) {
       const bCutoff = now - b.windowMs;
       const pruned = b.timestamps.filter((ts) => ts > bCutoff);
-      if (pruned.length === 0) rateBuckets.delete(k);
-      else rateBuckets.set(k, { timestamps: pruned, windowMs: b.windowMs });
+      if (pruned.length === 0) targetMap.delete(k);
+      else targetMap.set(k, { timestamps: pruned, windowMs: b.windowMs });
     }
-    while (rateBuckets.size > MAX_RATE_BUCKETS) {
-      const oldestKey = rateBuckets.keys().next().value;
+    while (targetMap.size > maxEntries) {
+      const oldestKey = targetMap.keys().next().value;
       if (oldestKey === undefined) break;
-      rateBuckets.delete(oldestKey);
+      targetMap.delete(oldestKey);
     }
   }
 
@@ -973,22 +994,31 @@ export function extractWsTicketAuth(ticket?: string | null): {
 
   // Bind WS ticket to originating active session (or verify at least one active session if legacy ticket)
   let resolvedTokenHash = '';
+  let resolvedAuthMethod: string | null = null;
   if (payload.sessionTokenHash) {
     const sess = db
-      .prepare('SELECT token_hash, expires_at FROM auth_sessions WHERE token_hash = ? AND user_id = ? LIMIT 1')
-      .get(payload.sessionTokenHash, payload.userId) as { token_hash: string; expires_at?: string } | undefined;
+      .prepare('SELECT token_hash, expires_at, auth_method FROM auth_sessions WHERE token_hash = ? AND user_id = ? LIMIT 1')
+      .get(payload.sessionTokenHash, payload.userId) as
+      | { token_hash: string; expires_at?: string; auth_method?: string | null }
+      | undefined;
     if (!sess?.expires_at || new Date(sess.expires_at).getTime() <= now) {
       return null;
     }
     resolvedTokenHash = sess.token_hash;
+    resolvedAuthMethod = sess.auth_method || null;
   } else {
     const anySess = db
-      .prepare('SELECT token_hash, expires_at FROM auth_sessions WHERE user_id = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1')
-      .get(payload.userId, new Date(now).toISOString()) as { token_hash: string; expires_at?: string } | undefined;
+      .prepare(
+        'SELECT token_hash, expires_at, auth_method FROM auth_sessions WHERE user_id = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1'
+      )
+      .get(payload.userId, new Date(now).toISOString()) as
+      | { token_hash: string; expires_at?: string; auth_method?: string | null }
+      | undefined;
     if (!anySess) {
       return null;
     }
     resolvedTokenHash = anySess.token_hash;
+    resolvedAuthMethod = anySess.auth_method || null;
   }
 
   const uRow = db.prepare('SELECT * FROM users WHERE id = ?').get(payload.userId) as any;
@@ -996,10 +1026,11 @@ export function extractWsTicketAuth(ticket?: string | null): {
 
   recordNonceWithCap(usedWsNonces, payload.nonce, payload.exp || now + 45_000, now);
   const user = hydrateUserRow(uRow);
+  const isStrongAuthMethod = resolvedAuthMethod === 'oidc' || resolvedAuthMethod === 'passkey';
   return {
     user,
     sessionTokenHash: resolvedTokenHash,
-    mfaEnrollmentOnly: Boolean(uRow.totp_enabled && !uRow.totp_confirmed_at)
+    mfaEnrollmentOnly: isStrongAuthMethod ? false : Boolean(uRow.totp_enabled && !uRow.totp_confirmed_at)
   };
 }
 
@@ -1270,18 +1301,21 @@ export function isSessionTokenActive(tokenHash?: string | null): AuthenticatedUs
   if (tokenHash.startsWith('ws-ticket-')) {
     const uid = tokenHash.slice('ws-ticket-'.length);
     const activeSession = db
-      .prepare('SELECT expires_at FROM auth_sessions WHERE user_id = ? ORDER BY expires_at DESC LIMIT 1')
-      .get(uid) as { expires_at?: string } | undefined;
+      .prepare('SELECT expires_at, auth_method FROM auth_sessions WHERE user_id = ? ORDER BY expires_at DESC LIMIT 1')
+      .get(uid) as { expires_at?: string; auth_method?: string | null } | undefined;
     if (!activeSession?.expires_at || new Date(activeSession.expires_at).getTime() <= Date.now()) {
       return null;
     }
     const uRow = db.prepare('SELECT * FROM users WHERE id = ?').get(uid) as any;
-    if (!uRow || Number(uRow.active ?? 1) === 0 || (uRow.totp_enabled && !uRow.totp_confirmed_at)) return null;
+    const isStrongAuthMethod = activeSession.auth_method === 'oidc' || activeSession.auth_method === 'passkey';
+    if (!uRow || Number(uRow.active ?? 1) === 0 || (!isStrongAuthMethod && uRow.totp_enabled && !uRow.totp_confirmed_at)) {
+      return null;
+    }
     return hydrateUserRow(uRow);
   }
   const row = db
     .prepare(`
-      SELECT s.expires_at, u.id, u.username, u.email, u.role, u.tenant_id, u.totp_enabled, u.totp_confirmed_at, u.custom_role_id, u.active
+      SELECT s.expires_at, s.auth_method, u.id, u.username, u.email, u.role, u.tenant_id, u.totp_enabled, u.totp_confirmed_at, u.custom_role_id, u.active
       FROM auth_sessions s
       JOIN users u ON s.user_id = u.id
       WHERE s.token_hash = ?
@@ -1303,7 +1337,8 @@ export function isSessionTokenActive(tokenHash?: string | null): AuthenticatedUs
     }
     return null;
   }
-  if (row.totp_enabled && !row.totp_confirmed_at) {
+  const isStrongAuthMethod = row.auth_method === 'oidc' || row.auth_method === 'passkey';
+  if (!isStrongAuthMethod && row.totp_enabled && !row.totp_confirmed_at) {
     return null;
   }
   return hydrateUserRow(row);
@@ -1516,11 +1551,11 @@ export function verifyPendingMfaLoginChallenge(
   recordNonceWithCap(usedLoginMfaNonces, payload.nonce, payload.exp || now + 5 * 60_000, now);
   const userRow = db
     .prepare(
-      'SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id FROM users WHERE id = ?'
+      'SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, active FROM users WHERE id = ?'
     )
     .get(payload.userId) as any;
-  if (!userRow) {
-    return { success: false, error: 'User account not found.' };
+  if (!userRow || Number(userRow.active ?? 1) === 0) {
+    return { success: false, error: 'User account not found or disabled.' };
   }
   return {
     success: true,

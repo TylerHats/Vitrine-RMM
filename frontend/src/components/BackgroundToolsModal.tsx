@@ -43,6 +43,7 @@ import {
   fetchScheduledTasks,
   manageScheduledTask,
   createDeviceScheduledTask,
+  updateDeviceScheduledTask,
   deleteDeviceScheduledTask,
   fetchDeviceStartupItems,
   addDeviceStartupItem,
@@ -156,6 +157,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
   const [tasks, setTasks] = useState<Array<{ name: string; path: string; state: string; lastRunTime: string; nextRunTime: string; lastResult: string }>>([]);
   const [loadingTasks, setLoadingTasks] = useState(initialTab === 'tasks');
   const [showTaskModal, setShowTaskModal] = useState(false);
+  const [editingTaskName, setEditingTaskName] = useState<string | null>(null);
   const [taskDraft, setTaskDraft] = useState({
     name: '',
     command: '',
@@ -1883,6 +1885,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                   type="button"
                   className="btn-glass btn-primary"
                   onClick={() => {
+                    setEditingTaskName(null);
                     setTaskDraft({
                       name: '',
                       command: '',
@@ -1945,6 +1948,30 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                         <td><code>{t.lastResult}</code></td>
                         <td>
                           <div className="action-group">
+                            <button
+                              className="btn-glass"
+                              style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
+                              onClick={() => {
+                                setEditingTaskName(t.name);
+                                setTaskDraft({
+                                  name: t.name,
+                                  command: '',
+                                  arguments: '',
+                                  triggerType: 'daily',
+                                  startTime: '03:00',
+                                  daysOfWeek: 'Monday',
+                                  intervalMinutes: 60,
+                                  cronExpr: '0 3 * * *',
+                                  runAsSystem: true,
+                                  enabled: t.state !== 'Disabled',
+                                  description: ''
+                                });
+                                setShowTaskModal(true);
+                              }}
+                              title="Edit Scheduled Task"
+                            >
+                              Edit
+                            </button>
                             <button
                               className="btn-glass btn-primary"
                               style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
@@ -2211,17 +2238,22 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
             <div className="modal-backdrop" onClick={() => setShowTaskModal(false)}>
               <div className="glass-modal" style={{ maxWidth: '580px', padding: '1.5rem' }} onClick={(e) => e.stopPropagation()}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
-                  <h4 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700 }}>Create Scheduled Task ({osType.toUpperCase()})</h4>
-                  <button type="button" className="btn-glass btn-icon" onClick={() => setShowTaskModal(false)}><X size={16} /></button>
+                  <h4 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700 }}>
+                    {editingTaskName ? `Edit Scheduled Task: ${editingTaskName}` : `Create Scheduled Task (${osType.toUpperCase()})`}
+                  </h4>
+                  <button type="button" className="btn-glass btn-icon" onClick={() => { setShowTaskModal(false); setEditingTaskName(null); }}><X size={16} /></button>
                 </div>
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    const res = await createDeviceScheduledTask(device.id, taskDraft);
+                    const res = editingTaskName
+                      ? await updateDeviceScheduledTask(device.id, { ...taskDraft, originalName: editingTaskName })
+                      : await createDeviceScheduledTask(device.id, taskDraft);
                     if (!res.success) {
                       setToolError(res.error || 'Failed to save scheduled task.');
                     } else {
                       setShowTaskModal(false);
+                      setEditingTaskName(null);
                       await loadTasks();
                     }
                   }}

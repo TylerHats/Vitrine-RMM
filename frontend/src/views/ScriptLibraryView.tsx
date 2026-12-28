@@ -52,6 +52,7 @@ import {
   fetchSmartGroups,
   fetchAutomations,
   createAutomation,
+  updateAutomation,
   runAutomationNow,
   deleteAutomation
 } from '../services/api.js';
@@ -62,6 +63,7 @@ import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 
 interface ScriptLibraryViewProps {
   devices: Device[];
+  selectedTenantId?: string;
   currentUser?: AuthUser | null;
 }
 
@@ -747,6 +749,26 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
     }
   };
 
+  const handleToggleAutomation = async (auto: ScheduledAutomation) => {
+    try {
+      const res = (await updateAutomation(auto.id, { enabled: auto.enabled ? 0 : 1 })) as {
+        success?: boolean;
+        error?: string;
+      };
+      if (res?.success === false) {
+        setSchedNoticeIsError(true);
+        setSchedNotice(res.error || 'Failed to update scheduled automation.');
+        return;
+      }
+      setSchedNoticeIsError(false);
+      setSchedNotice(`Schedule "${auto.name}" ${auto.enabled ? 'paused' : 'resumed'}.`);
+      loadAutomations();
+    } catch (err: unknown) {
+      setSchedNoticeIsError(true);
+      setSchedNotice(err instanceof Error ? err.message : 'Failed to update scheduled automation.');
+    }
+  };
+
   const handleDeleteAutomation = (id: string) => {
     setConfirmModal({
       title: 'Delete Scheduled Automation',
@@ -914,6 +936,14 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
                       <td style={{ textAlign: 'right' }}>
                         {canMutate ? (
                           <div style={{ display: 'inline-flex', gap: '0.4rem' }}>
+                            <button
+                              className="btn-glass"
+                              style={{ padding: '0.22rem 0.55rem', fontSize: '0.74rem' }}
+                              onClick={() => void handleToggleAutomation(auto)}
+                              title={auto.enabled ? 'Pause Schedule' : 'Resume Schedule'}
+                            >
+                              {auto.enabled ? 'Pause' : 'Resume'}
+                            </button>
                             <button
                               className="btn-glass btn-primary"
                               style={{ padding: '0.22rem 0.6rem', fontSize: '0.74rem' }}

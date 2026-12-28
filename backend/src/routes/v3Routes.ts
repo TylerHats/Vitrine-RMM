@@ -675,6 +675,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     return { success: true, index, receivedBytes: chunkBuf.length, cumulativeBytes };
   });
 
+  const activeFinalizeUploads = new Set<string>();
   server.post('/api/devices/:id/files/chunked-upload/finalize', async (request: any, reply: any) => {
     const { id } = request.params as { id: string };
     const dev = authorizeDeviceRequest(request, reply, id);
@@ -684,6 +685,11 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!safeUploadId) {
       return reply.code(400).send({ error: 'File upload session expired or invalid. Please retry the upload.' });
     }
+    if (activeFinalizeUploads.has(safeUploadId)) {
+      return reply.code(409).send({ error: 'This upload is already being finalized. Please wait.' });
+    }
+    activeFinalizeUploads.add(safeUploadId);
+    try {
     const dir = await getExistingChunkStagingDirAsync(safeUploadId);
     if (!dir) return reply.code(404).send({ error: 'File upload session expired or missing. Please retry.' });
     const metaPath = path.join(dir, 'meta.json');
@@ -916,6 +922,9 @@ export async function registerV3Routes(server: FastifyInstance) {
       bytes: cumulativeBytes,
       sha256: actualSha
     };
+    } finally {
+      activeFinalizeUploads.delete(safeUploadId);
+    }
   });
 
   server.get('/api/devices/:id/files/chunked-download', async (request: any, reply: any) => {
@@ -1638,7 +1647,8 @@ export async function registerV3Routes(server: FastifyInstance) {
       reply.code(403).send({
         error: 'Two-factor authentication verification is required for this action.',
         code: 'MFA_REQUIRED',
-        mfaRequired: true
+        mfaRequired: true,
+        ssoStepUp: request.auth?.authMethod === 'oidc'
       });
       return false;
     }

@@ -33,6 +33,8 @@ import {
 } from '../services/auth/index.js';
 import { generateQrCodeSvg } from '../services/auth/qrcode.js';
 import { quotePowerShellLiteral } from '../services/agent/installerGenerator.js';
+import { evaluateOrConsumeApproval } from '../services/approvals/index.js';
+import { codeSigningService } from '../services/signing/index.js';
 import {
   processAgentCheckin,
   processAgentTaskResult,
@@ -161,7 +163,8 @@ function requireParityStepUpMfa(req: FastifyRequest, reply: FastifyReply): boole
     reply.status(403).send({
       error: 'Two-factor authentication verification is required for this security operation.',
       code: 'MFA_REQUIRED',
-      mfaRequired: true
+      mfaRequired: true,
+      ssoStepUp: req.auth?.authMethod === 'oidc'
     });
     return false;
   }
@@ -967,6 +970,8 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       deviceIds?: string[];
       smartGroupId?: string;
       action?: 'install' | 'upgrade' | 'uninstall';
+      approvalRequestId?: string;
+      soloSuperAdminBreakGlass?: boolean;
     };
 
     const explicitIds = Array.isArray(body.deviceIds) ? body.deviceIds.filter(Boolean) : [];
@@ -986,11 +991,8 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
       body.action === 'uninstall' ? 'uninstall' : body.action === 'upgrade' ? 'upgrade' : 'install';
     const actor = getActorUsername(request);
     const pkgMgr = String(pkg.package_manager || pkg.package_type || 'winget');
-    if (
-      !['winget', 'choco', 'apt', 'dnf', 'brew', 'msi_url', 'deb_upload', 'msi', 'exe', 'pkg'].includes(pkgMgr) &&
-      !hasUserPermission(user, 'scripts:run') &&
-      !isSuperAdminRole(user?.role)
-    ) {
+    const isCustomPkgMgr = !['winget', 'choco', 'apt', 'dnf', 'brew', 'msi_url', 'deb_upload', 'msi', 'exe', 'pkg'].includes(pkgMgr);
+    if (isCustomPkgMgr && !hasUserPermission(user, 'scripts:run') && !isSuperAdminRole(user?.role)) {
       return reply.status(403).send({ error: 'Script execution permission is required for custom command packages.' });
     }
     const rawPkgOs = String(pkg.os_type || pkg.platform || '').trim().toLowerCase();
@@ -1048,13 +1050,47 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
         error: 'Software package installer_url / download_url is invalid. Only http://, https://, or /api/software-packages/ URLs are permitted.'
       });
     }
-    if (['msi_url', 'msi', 'exe', 'pkg', 'deb_upload'].includes(pkgMgr) && (action === 'uninstall' || !rawInstallerUrl)) {
+    const usesFallbackCustomCmd =
+      ['msi_url', 'msi', 'exe', 'pkg', 'deb_upload'].includes(pkgMgr) && (action === 'uninstall' || !rawInstallerUrl);
+    if (usesFallbackCustomCmd) {
       const rawFallbackCmd = action === 'uninstall' ? String(pkg.uninstall_args || '') : String(pkg.install_args || '');
       if (!rawFallbackCmd.trim()) {
         return reply.status(400).send({ error: `No executable command or installer URL configured for '${pkg.name}'.` });
       }
       if (!hasUserPermission(user, 'scripts:run') && !isSuperAdminRole(user?.role)) {
         return reply.status(403).send({ error: 'Script execution permission is required to execute raw install/uninstall commands.' });
+      }
+    }
+    if (isCustomPkgMgr || usesFallbackCustomCmd) {
+      const actionKey = authorizedDevices.length > 1 ? 'bulk_script_run' : 'script_run_default';
+      const approvalRes = evaluateOrConsumeApproval({
+        actionKey,
+        actorUser: user,
+        targetCount: authorizedDevices.length,
+        targetSummary: `Deploy custom command package '${pkg.name}' (${action}) to ${authorizedDevices.length} endpoint(s)`,
+        payloadForHash: {
+          kind: 'custom_package_deploy',
+          packageId: pkg.id,
+          action,
+          deviceIds: authorizedDevices.map((d) => d.id).sort()
+        },
+        tenantId: pkg.tenant_id || null,
+        approvalRequestId: body.approvalRequestId || null,
+        soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
+        mfaVerified: Boolean(request.auth?.mfaVerified)
+      });
+      if (!approvalRes.approved) {
+        if (approvalRes.approvalRequired) {
+          return reply.status(202).send({
+            success: false,
+            approvalRequired: true,
+            approvalRequest: approvalRes.approvalRequest ?? approvalRes.request,
+            message: approvalRes.message
+          });
+        }
+        return reply.status(approvalRes.statusCode || approvalRes.status || approvalRes.errorStatus || 403).send({
+          error: approvalRes.error || approvalRes.errorMessage || approvalRes.message || 'Dual-Control approval required.'
+        });
       }
     }
     const expectedSha256 = String(pkg.sha256_hash || '').trim().toLowerCase();
@@ -1123,7 +1159,12 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
 
       const depId = `dep-${crypto.randomUUID().slice(0, 8)}`;
       const shell = dev.os_type === 'windows' ? 'powershell' : 'bash';
-      const execRes = await meshBridge.executeCommandOnNode(dev.id, cmd, {
+      let cmdToRun = cmd;
+      if ((isCustomPkgMgr || usesFallbackCustomCmd) && shell === 'powershell') {
+        const wrapped = await codeSigningService.wrapPowerShellExecutionIfSigningEnabled(cmdToRun);
+        cmdToRun = wrapped.command;
+      }
+      const execRes = await meshBridge.executeCommandOnNode(dev.id, cmdToRun, {
         runAs: 'system',
         shell,
         timeoutMs: 25_000

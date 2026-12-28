@@ -44,6 +44,7 @@ interface HypervisorHost {
 }
 
 interface VirtualizationViewProps {
+  selectedTenantId?: string;
   currentUser?: AuthUser | null;
 }
 

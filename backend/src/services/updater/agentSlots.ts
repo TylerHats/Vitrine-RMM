@@ -412,8 +412,9 @@ export function validateTarBundleVerboseEntries(verboseStdout: string, allowedFi
   return true;
 }
 
-function matchesExpectedMagic(buf: Buffer, magicKind: 'pe' | 'elf' | 'macho'): boolean {
-  if (buf.length < 4096) return false;
+function matchesExpectedMagic(buf: Buffer, magicKind: 'pe' | 'elf' | 'macho', fileSize?: number): boolean {
+  const effectiveSize = fileSize !== undefined ? fileSize : buf.length;
+  if (effectiveSize < 4096 || buf.length < 4) return false;
   if (magicKind === 'pe') {
     return buf[0] === 0x4d && buf[1] === 0x5a; // 'MZ'
   }
@@ -769,6 +770,16 @@ async function extractValidatedAgentBundle(
     ) {
       throw new Error(`Invalid or unsafe archive contents for ${spec.label} bundle.`);
     }
+    // Enforce cumulative uncompressed extraction byte cap (anti-gzip-bomb)
+    const MAX_AGENT_BUNDLE_UNCOMPRESSED = 256 * 1024 * 1024;
+    let totalListedBytes = 0;
+    for (const line of verboseStdout.split(/\r?\n/)) {
+      const m = /^\S+\s+\S+\s+(\d+)\s+/.exec(line.trim());
+      if (m) totalListedBytes += Number(m[1]) || 0;
+    }
+    if (totalListedBytes > MAX_AGENT_BUNDLE_UNCOMPRESSED) {
+      throw new Error(`Archive exceeds maximum uncompressed size limit for ${spec.label} bundle.`);
+    }
 
     await execFileAsync(
       'tar',
@@ -789,8 +800,15 @@ async function extractValidatedAgentBundle(
     if (lst.isSymbolicLink() || !lst.isFile()) {
       throw new Error(`Unexpected non-regular file '${name}' in ${spec.label} bundle.`);
     }
-    const headerBuf = fs.readFileSync(filePath);
-    if (!matchesExpectedMagic(headerBuf, spec.magicKind)) {
+    const headBuf = Buffer.alloc(4);
+    const fd = fs.openSync(filePath, 'r');
+    let bytesRead = 0;
+    try {
+      bytesRead = fs.readSync(fd, headBuf, 0, 4, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (bytesRead < 4 || lst.size < 4096 || !matchesExpectedMagic(headBuf, spec.magicKind, lst.size)) {
       throw new Error(`Binary '${name}' failed ${spec.magicKind.toUpperCase()} header or size validation.`);
     }
     fs.chmodSync(filePath, spec.fileMode);
@@ -821,6 +839,27 @@ async function afterSlotMutated(family: AgentFamily): Promise<void> {
       codeSigningService.clearSignedTemplateCache();
       await codeSigningService.autoResignTemplatesOnVersionUpdate(true, getActiveWindowsSigningStampKey());
     } catch {}
+  }
+}
+
+const slotMutationLocks = new Map<AgentFamily, Promise<void>>();
+
+async function withAgentSlotLock<T>(family: AgentFamily, fn: () => Promise<T>): Promise<T> {
+  const prev = slotMutationLocks.get(family) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate);
+  slotMutationLocks.set(family, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (slotMutationLocks.get(family) === chained) {
+      slotMutationLocks.delete(family);
+    }
   }
 }
 
@@ -869,40 +908,42 @@ export async function installAgentSlotFromUpload(
     throw new Error(`Uploaded bundle size (${tarBuf.length} bytes) is out of range.`);
   }
   const bundleSha256 = crypto.createHash('sha256').update(tarBuf).digest('hex');
-  const stagingDir = getAgentSlotStagingDir(family);
-  try {
-    const files = await extractValidatedAgentBundle(tarBuf, family, stagingDir);
-    const meta: AgentSlotMetadata = {
-      family,
-      version: cleanSlotSemver(opts.version) || cleanSlotSemver(APP_VERSION) || APP_VERSION,
-      commit: String(opts.commit || 'manual').trim().slice(0, 12) || 'manual',
-      channel: getAgentSlotChannels()[family],
-      source: 'manual_upload',
-      releaseTag: opts.filename ? path.basename(String(opts.filename)).slice(0, 80) : 'manual-upload',
-      bundleSha256,
-      minSupportedAgentVersion:
-        cleanSlotSemver(opts.minSupportedAgentVersion) || MIN_SUPPORTED_AGENT_VERSION,
-      protocolVersion: 2,
-      installedAt: new Date().toISOString(),
-      files
-    };
-    swapStagingIntoActiveSlot(family, stagingDir, meta);
-    await afterSlotMutated(family);
-
-    db.prepare(`
-      INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, ?, NULL, 'Agent Slot Updated (Upload)', ?)
-    `).run(
-      `aud-slot-${crypto.randomUUID()}`,
-      opts.actor || 'admin',
-      `Updated ${family} agent slot to v${meta.version} from manual bundle upload (sha256=${bundleSha256.slice(0, 12)}).`
-    );
-    return { success: true, slot: meta };
-  } finally {
+  return withAgentSlotLock(family, async () => {
+    const stagingDir = getAgentSlotStagingDir(family);
     try {
-      if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
-    } catch {}
-  }
+      const files = await extractValidatedAgentBundle(tarBuf, family, stagingDir);
+      const meta: AgentSlotMetadata = {
+        family,
+        version: cleanSlotSemver(opts.version) || cleanSlotSemver(APP_VERSION) || APP_VERSION,
+        commit: String(opts.commit || 'manual').trim().slice(0, 12) || 'manual',
+        channel: getAgentSlotChannels()[family],
+        source: 'manual_upload',
+        releaseTag: opts.filename ? path.basename(String(opts.filename)).slice(0, 80) : 'manual-upload',
+        bundleSha256,
+        minSupportedAgentVersion:
+          cleanSlotSemver(opts.minSupportedAgentVersion) || MIN_SUPPORTED_AGENT_VERSION,
+        protocolVersion: 2,
+        installedAt: new Date().toISOString(),
+        files
+      };
+      swapStagingIntoActiveSlot(family, stagingDir, meta);
+      await afterSlotMutated(family);
+
+      db.prepare(`
+        INSERT INTO audit_logs (id, username, device_id, action, details)
+        VALUES (?, ?, NULL, 'Agent Slot Updated (Upload)', ?)
+      `).run(
+        `aud-slot-${crypto.randomUUID()}`,
+        opts.actor || 'admin',
+        `Updated ${family} agent slot to v${meta.version} from manual bundle upload (sha256=${bundleSha256.slice(0, 12)}).`
+      );
+      return { success: true, slot: meta };
+    } finally {
+      try {
+        if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {}
+    }
+  });
 }
 
 export async function installAgentSlotFromGithub(
@@ -961,39 +1002,41 @@ export async function installAgentSlotFromGithub(
     throw new Error(`Downloaded ${AGENT_SLOT_SPECS[family].bundleAsset} failed SHA-256 verification.`);
   }
 
-  const stagingDir = getAgentSlotStagingDir(family);
-  try {
-    const files = await extractValidatedAgentBundle(tarRes.bodyBuffer, family, stagingDir);
-    const meta: AgentSlotMetadata = {
-      family,
-      version: candidate.version,
-      commit: candidate.commit || candidate.releaseTag,
-      channel: targetChannel,
-      source: 'github_release',
-      releaseTag: candidate.releaseTag,
-      bundleSha256: actualSha,
-      minSupportedAgentVersion: candidate.minSupportedAgentVersion || MIN_SUPPORTED_AGENT_VERSION,
-      protocolVersion: 2,
-      installedAt: new Date().toISOString(),
-      files
-    };
-    swapStagingIntoActiveSlot(family, stagingDir, meta);
-    await afterSlotMutated(family);
-
-    db.prepare(`
-      INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, ?, NULL, 'Agent Slot Updated (GitHub)', ?)
-    `).run(
-      `aud-slot-${crypto.randomUUID()}`,
-      opts.actor || 'admin',
-      `Updated ${family} agent slot to v${meta.version} (${meta.releaseTag}, channel=${targetChannel}).`
-    );
-    return { success: true, slot: meta };
-  } finally {
+  return withAgentSlotLock(family, async () => {
+    const stagingDir = getAgentSlotStagingDir(family);
     try {
-      if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
-    } catch {}
-  }
+      const files = await extractValidatedAgentBundle(tarRes.bodyBuffer, family, stagingDir);
+      const meta: AgentSlotMetadata = {
+        family,
+        version: candidate.version,
+        commit: candidate.commit || candidate.releaseTag,
+        channel: targetChannel,
+        source: 'github_release',
+        releaseTag: candidate.releaseTag,
+        bundleSha256: actualSha,
+        minSupportedAgentVersion: candidate.minSupportedAgentVersion || MIN_SUPPORTED_AGENT_VERSION,
+        protocolVersion: 2,
+        installedAt: new Date().toISOString(),
+        files
+      };
+      swapStagingIntoActiveSlot(family, stagingDir, meta);
+      await afterSlotMutated(family);
+
+      db.prepare(`
+        INSERT INTO audit_logs (id, username, device_id, action, details)
+        VALUES (?, ?, NULL, 'Agent Slot Updated (GitHub)', ?)
+      `).run(
+        `aud-slot-${crypto.randomUUID()}`,
+        opts.actor || 'admin',
+        `Updated ${family} agent slot to v${meta.version} (${meta.releaseTag}, channel=${targetChannel}).`
+      );
+      return { success: true, slot: meta };
+    } finally {
+      try {
+        if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {}
+    }
+  });
 }
 
 export async function compileAgentSlotLocally(
@@ -1069,36 +1112,38 @@ export async function rollbackAgentSlot(
   family: AgentFamily,
   opts: { mode?: 'previous' | 'bundled'; actor?: string } = {}
 ): Promise<{ success: boolean; mode: 'previous' | 'bundled'; activeVersion: string | null }> {
-  const activeDir = getAgentSlotDir(family);
-  const prevDir = getAgentSlotPrevDir(family);
-  const usePrevious = opts.mode !== 'bundled' && fs.existsSync(path.join(prevDir, 'metadata.json'));
+  return withAgentSlotLock(family, async () => {
+    const activeDir = getAgentSlotDir(family);
+    const prevDir = getAgentSlotPrevDir(family);
+    const usePrevious = opts.mode !== 'bundled' && fs.existsSync(path.join(prevDir, 'metadata.json'));
 
-  if (usePrevious) {
-    const tmpOld = path.join(getAgentSlotsRootDir(), `.${family}.old.${crypto.randomUUID().slice(0, 8)}`);
-    if (fs.existsSync(activeDir)) fs.renameSync(activeDir, tmpOld);
-    try {
-      fs.renameSync(prevDir, activeDir);
-      if (fs.existsSync(tmpOld)) fs.rmSync(tmpOld, { recursive: true, force: true });
-    } catch (err) {
-      if (!fs.existsSync(activeDir) && fs.existsSync(tmpOld)) fs.renameSync(tmpOld, activeDir);
-      throw err;
+    if (usePrevious) {
+      const tmpOld = path.join(getAgentSlotsRootDir(), `.${family}.old.${crypto.randomUUID().slice(0, 8)}`);
+      if (fs.existsSync(activeDir)) fs.renameSync(activeDir, tmpOld);
+      try {
+        fs.renameSync(prevDir, activeDir);
+        if (fs.existsSync(tmpOld)) fs.rmSync(tmpOld, { recursive: true, force: true });
+      } catch (err) {
+        if (!fs.existsSync(activeDir) && fs.existsSync(tmpOld)) fs.renameSync(tmpOld, activeDir);
+        throw err;
+      }
+    } else {
+      if (fs.existsSync(activeDir)) fs.rmSync(activeDir, { recursive: true, force: true });
+      if (fs.existsSync(prevDir)) fs.rmSync(prevDir, { recursive: true, force: true });
     }
-  } else {
-    if (fs.existsSync(activeDir)) fs.rmSync(activeDir, { recursive: true, force: true });
-    if (fs.existsSync(prevDir)) fs.rmSync(prevDir, { recursive: true, force: true });
-  }
 
-  await afterSlotMutated(family);
-  const activeVersion = getActiveAgentSlotVersion(family);
-  db.prepare(`
-    INSERT INTO audit_logs (id, username, device_id, action, details)
-    VALUES (?, ?, NULL, 'Agent Slot Rolled Back', ?)
-  `).run(
-    `aud-slot-${crypto.randomUUID()}`,
-    opts.actor || 'admin',
-    `Rolled back ${family} agent slot (mode=${usePrevious ? 'previous' : 'bundled'}, active=${activeVersion || 'none'}).`
-  );
-  return { success: true, mode: usePrevious ? 'previous' : 'bundled', activeVersion };
+    await afterSlotMutated(family);
+    const activeVersion = getActiveAgentSlotVersion(family);
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, NULL, 'Agent Slot Rolled Back', ?)
+    `).run(
+      `aud-slot-${crypto.randomUUID()}`,
+      opts.actor || 'admin',
+      `Rolled back ${family} agent slot (mode=${usePrevious ? 'previous' : 'bundled'}, active=${activeVersion || 'none'}).`
+    );
+    return { success: true, mode: usePrevious ? 'previous' : 'bundled', activeVersion };
+  });
 }
 
 export async function getAgentSlotsStatus(forceRefresh = false): Promise<{

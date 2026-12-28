@@ -37,7 +37,12 @@ export const SetPasswordFromLinkView: React.FC<{ token: string; kind: 'reset' | 
   const [done, setDone] = useState(false);
 
   useEffect(() => {
-    requestJson<{ valid: boolean; username?: string }>(`/auth/password-reset/check?token=${encodeURIComponent(token)}`, { suppressAuthEvent: true })
+    clearTokenFromUrl();
+    requestJson<{ valid: boolean; username?: string }>('/auth/password-reset/check', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+      suppressAuthEvent: true
+    })
       .then(setCheck)
       .catch(() => setCheck({ valid: false }));
   }, [token]);

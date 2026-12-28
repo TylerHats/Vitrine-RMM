@@ -324,6 +324,10 @@ function resolveBrandedWindowsOtaArtifact(
       const iconKey = getBrandingIconStampKey(branding.iconUrl);
       const cacheKey = `${templateName}:${tplStat.mtimeMs}:${tplStat.size}:${branding.brandName}:${branding.iconUrl}:${iconKey}`;
       let stamped = brandedWindowsOtaCache.get(cacheKey);
+      if (stamped) {
+        brandedWindowsOtaCache.delete(cacheKey);
+        brandedWindowsOtaCache.set(cacheKey, stamped);
+      }
       if (!stamped) {
         const customIcon = resolveBrandingIconBuffer(branding.iconUrl);
         const fileDescription =
@@ -340,7 +344,11 @@ function resolveBrandedWindowsOtaArtifact(
         });
         const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
         stamped = { buffer, sha256, size: buffer.length };
-        if (brandedWindowsOtaCache.size > 64) brandedWindowsOtaCache.clear();
+        while (brandedWindowsOtaCache.size >= 16) {
+          const oldestKey = brandedWindowsOtaCache.keys().next().value;
+          if (oldestKey === undefined) break;
+          brandedWindowsOtaCache.delete(oldestKey);
+        }
         brandedWindowsOtaCache.set(cacheKey, stamped);
       }
 
@@ -1181,11 +1189,11 @@ export function listAgentFleetUpdateStatus(allowedTenantIds: string[] | null) {
 
   const resolvePolicy = createAgentUpdatePolicyResolver();
   const platAvailabilityCache = new Map<string, boolean>();
-  const isPlatAvailable = (plat: string, dev: any): boolean => {
-    const key = plat === 'windows' ? `win:${dev.tenant_id || ''}:${dev.site_id || ''}` : plat;
-    if (platAvailabilityCache.has(key)) return platAvailabilityCache.get(key)!;
-    const avail = Boolean(resolveOtaPlatformMeta(plat, plat === 'windows' ? { device: dev } : undefined));
-    platAvailabilityCache.set(key, avail);
+  const isPlatAvailable = (plat: string): boolean => {
+    if (platAvailabilityCache.has(plat)) return platAvailabilityCache.get(plat)!;
+    // Check base artifact availability without triggering per-tenant synchronous PE stamping on read-only status polls
+    const avail = Boolean(resolveOtaPlatformMeta(plat));
+    platAvailabilityCache.set(plat, avail);
     return avail;
   };
 
@@ -1196,7 +1204,7 @@ export function listAgentFleetUpdateStatus(allowedTenantIds: string[] | null) {
       const targetVersion = getTargetVersionForOs(d.os_type);
       const compat = classifyAgentCompatibility(d.companion_version, targetVersion);
       const platforms = resolveDeviceOtaPlatforms(d);
-      const artifactAvailable = isPlatAvailable(platforms.agentPlat, d);
+      const artifactAvailable = isPlatAvailable(platforms.agentPlat);
       const updateEligible = isDeviceEligibleForAutoUpdate(compat, policy, artifactAvailable, targetVersion);
 
       return {

@@ -22,8 +22,7 @@ import type {
   ApprovalRule,
   ApprovalPeerCounts,
   ApprovalRequest,
-  AuditChainAnchor,
-  ScriptItem
+  AuditChainAnchor
 } from '../../types/index.js';
 import { API_BASE, requestJson } from './client.js';
 
@@ -1090,82 +1089,14 @@ export async function triggerAuditChainAnchor(): Promise<{
   });
 }
 
-export async function createScript(
-  script: Partial<ScriptItem> & { change_note?: string }
-): Promise<{
+export async function resendUserInvite(userId: string): Promise<{
   success: boolean;
-  id: string;
-  script?: ScriptItem;
-  approvalRequired?: boolean;
-  approvalRequest?: ApprovalRequest;
+  sent?: boolean;
   mfaRequired?: boolean;
-  message?: string;
   error?: string;
 }> {
-  return requestJson('/scripts', {
+  return requestJson(`/users/${encodeURIComponent(userId)}/send-invite`, {
     method: 'POST',
-    body: JSON.stringify(script),
-    returnErrorPayload: true
-  });
-}
-
-export async function updateScript(
-  id: string,
-  updates: Partial<ScriptItem> & {
-    change_note?: string;
-    approvalRequestId?: string;
-    soloSuperAdminBreakGlass?: boolean;
-  }
-): Promise<{
-  success: boolean;
-  script?: ScriptItem;
-  approvalRequired?: boolean;
-  approvalRequest?: ApprovalRequest;
-  mfaRequired?: boolean;
-  message?: string;
-  error?: string;
-}> {
-  return requestJson(`/scripts/${encodeURIComponent(id)}`, {
-    method: 'PUT',
-    body: JSON.stringify(updates),
-    returnErrorPayload: true
-  });
-}
-
-export async function runScript(
-  scriptId: string,
-  deviceIds: string[],
-  options?: {
-    params?: Record<string, string>;
-    runAs?: 'system' | 'user';
-    smartGroupId?: string;
-    approvalRequestId?: string;
-    soloSuperAdminBreakGlass?: boolean;
-  }
-): Promise<{
-  success: boolean;
-  dispatchedCount: number;
-  executionId: string;
-  output?: string;
-  results?: Array<{ deviceId: string; hostname: string; status: string; output: string }>;
-  executions?: Array<{ executionId: string; deviceId: string; hostname: string; status: string }>;
-  running?: boolean;
-  approvalRequired?: boolean;
-  approvalRequest?: ApprovalRequest;
-  message?: string;
-  mfaRequired?: boolean;
-  error?: string;
-}> {
-  return requestJson(`/scripts/${encodeURIComponent(scriptId)}/run`, {
-    method: 'POST',
-    body: JSON.stringify({
-      deviceIds,
-      params: options?.params,
-      runAs: options?.runAs,
-      ...(options?.smartGroupId ? { smartGroupId: options.smartGroupId } : {}),
-      ...(options?.approvalRequestId ? { approvalRequestId: options.approvalRequestId } : {}),
-      ...(options?.soloSuperAdminBreakGlass ? { soloSuperAdminBreakGlass: true } : {})
-    }),
     returnErrorPayload: true
   });
 }

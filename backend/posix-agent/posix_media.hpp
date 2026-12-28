@@ -384,6 +384,7 @@ class PosixMediaManager {
   std::atomic<bool> useH264{false};
   std::atomic<bool> forceH264Keyframe{false};
   std::atomic<bool> showRemoteCursor{true};
+  std::atomic<uint32_t> macMouseButtons_{0};
   std::atomic<bool> blockUserInput{false};
   std::atomic<bool> blankUserScreen{false};
   std::atomic<bool> privacyUpdateRequested{false};
@@ -481,6 +482,7 @@ class PosixMediaManager {
   }
 
   void stop() {
+    macMouseButtons_.store(0, std::memory_order_relaxed);
     blockUserInput.store(false);
     blankUserScreen.store(false);
     privacyUpdateRequested.store(false);
@@ -887,7 +889,27 @@ class PosixMediaManager {
     std::vector<std::string> envStorage;
     std::vector<char*> envPtrs;
     buildMergedEnv(envOverrides, envStorage, envPtrs, unsetKeys);
-    const char* argv[] = {"/bin/sh", "-c", cmdLine.c_str(), nullptr};
+    // Direct argv execution without /bin/sh -c avoids shell parsing of Ghost launch commands
+    std::vector<std::string> tokens;
+    size_t i = 0;
+    while (i < cmdLine.size()) {
+      while (i < cmdLine.size() && (cmdLine[i] == ' ' || cmdLine[i] == '\t')) ++i;
+      if (i >= cmdLine.size()) break;
+      std::string tok;
+      if (cmdLine[i] == '\'' || cmdLine[i] == '"') {
+        char q = cmdLine[i++];
+        while (i < cmdLine.size() && cmdLine[i] != q) tok.push_back(cmdLine[i++]);
+        if (i < cmdLine.size()) ++i;
+      } else {
+        while (i < cmdLine.size() && cmdLine[i] != ' ' && cmdLine[i] != '\t') tok.push_back(cmdLine[i++]);
+      }
+      if (!tok.empty()) tokens.push_back(std::move(tok));
+    }
+    if (tokens.empty()) return -1;
+    std::vector<char*> argv;
+    argv.reserve(tokens.size() + 1);
+    for (auto& t : tokens) argv.push_back(&t[0]);
+    argv.push_back(nullptr);
 
     pid_t pid = ::fork();
     if (pid == 0) {
@@ -899,7 +921,7 @@ class PosixMediaManager {
         ::dup2(nullFd, STDERR_FILENO);
       }
       closeAllFdsFrom(STDERR_FILENO + 1);
-      ::execve("/bin/sh", const_cast<char* const*>(argv), envPtrs.data());
+      ::execve(argv[0], argv.data(), envPtrs.data());
       ::_exit(127);
     }
     return pid;
@@ -966,10 +988,13 @@ finally:
   }
 
   static bool isSafeGhostCmd(const std::string& raw) {
-    if (raw.empty() || raw.size() > 256) return false;
+    if (raw.empty() || raw.size() > 128) return false;
     for (unsigned char c : raw) {
-      if (c < 0x20 || c == 0x7F) return false;
-      if (std::strchr(";|&$`><(){}!\'\"\\", static_cast<char>(c)) != nullptr) return false;
+      if (c <= 0x20 || c == 0x7F) return false;
+      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
+        return false;
+      }
     }
     return true;
   }
@@ -1668,9 +1693,8 @@ finally:
     py = std::max(static_cast<double>(bounds.origin.y), std::min(static_cast<double>(bounds.origin.y) + dispH - 1.0, py));
     CGPoint pt = CGPointMake(px, py);
 
-    static std::atomic<uint32_t> sMacMouseButtons{0};
     if (ev.kind == "mouse_move") {
-      uint32_t m = sMacMouseButtons.load(std::memory_order_relaxed);
+      uint32_t m = macMouseButtons_.load(std::memory_order_relaxed);
       CGEventType mt = kCGEventMouseMoved;
       CGMouseButton mb = kCGMouseButtonLeft;
       if (m & 1u) { mt = kCGEventLeftMouseDragged; mb = kCGMouseButtonLeft; }
@@ -1695,8 +1719,8 @@ finally:
         et = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
         btnBit = 4u;
       }
-      if (down) sMacMouseButtons.fetch_or(btnBit, std::memory_order_relaxed);
-      else sMacMouseButtons.fetch_and(~btnBit, std::memory_order_relaxed);
+      if (down) macMouseButtons_.fetch_or(btnBit, std::memory_order_relaxed);
+      else macMouseButtons_.fetch_and(~btnBit, std::memory_order_relaxed);
       if (CGEventRef cev = CGEventCreateMouseEvent(nullptr, et, pt, btn)) {
         if (modFlags != 0) CGEventSetFlags(cev, modFlags);
         CGEventPost(kCGHIDEventTap, cev);
@@ -3191,8 +3215,19 @@ finally:
       return true;
     };
 
-    auto prepareMacPrivacyLine = [&](JsonVal msgCopy) -> std::string {
+    auto prepareMacPrivacyLine = [&](JsonVal rawMsgCopy) -> std::string {
+      JsonVal msgCopy = rawMsgCopy;
       if (msgCopy.type != JsonVal::J_OBJ) return "{\"type\":\"set_privacy_mode\",\"blockInput\":false,\"blankScreen\":false}\n";
+      // Strip any caller-supplied holdTheme.localVideoPath before resolving from trusted local cache
+      if (const JsonVal* rawTh = msgCopy.get("holdTheme"); rawTh && rawTh->type == JsonVal::J_OBJ && rawTh->get("localVideoPath")) {
+        JsonVal thClean;
+        thClean.type = JsonVal::J_OBJ;
+        for (const auto& kv : rawTh->objVal) {
+          if (kv.first == "localVideoPath") continue;
+          thClean.setObj(kv.first, kv.second);
+        }
+        msgCopy.setObj("holdTheme", std::move(thClean));
+      }
       bool blank = msgCopy.getBool("blankScreen", false);
       const JsonVal* th = msgCopy.get("holdTheme");
       if (blank && th && th->type == JsonVal::J_OBJ &&
@@ -3265,6 +3300,7 @@ finally:
 
     auto pumpFramedMacStream = [&](int streamFd, bool bidirectional, int noFrameTimeoutMs, const char* activeDetail) -> bool {
       std::vector<uint8_t> rxStream;
+      size_t rxHead = 0;
       rxStream.reserve(256 * 1024);
       auto startedAt = std::chrono::steady_clock::now();
       bool gotFirstFrame = false;
@@ -3393,24 +3429,36 @@ finally:
                 break;
               }
             }
-            while (rxStream.size() >= 4) {
-              uint32_t flen = (static_cast<uint32_t>(rxStream[0]) << 24) |
-                              (static_cast<uint32_t>(rxStream[1]) << 16) |
-                              (static_cast<uint32_t>(rxStream[2]) << 8) |
-                              static_cast<uint32_t>(rxStream[3]);
+            auto compactRx = [&]() {
+              if (rxHead >= rxStream.size()) {
+                rxStream.clear();
+                rxHead = 0;
+              } else if (rxHead >= 65536) {
+                rxStream.erase(rxStream.begin(), rxStream.begin() + static_cast<std::ptrdiff_t>(rxHead));
+                rxHead = 0;
+              }
+            };
+            while (rxStream.size() - rxHead >= 4) {
+              const uint8_t* base = rxStream.data() + rxHead;
+              uint32_t flen = (static_cast<uint32_t>(base[0]) << 24) |
+                              (static_cast<uint32_t>(base[1]) << 16) |
+                              (static_cast<uint32_t>(base[2]) << 8) |
+                              static_cast<uint32_t>(base[3]);
               if (flen == 0 || flen > 16u * 1024u * 1024u) {
                 rxStream.clear();
+                rxHead = 0;
                 streamEof = true;
                 break;
               }
-              if (rxStream.size() < 4u + flen) break;
-              if (flen == 8 && std::memcmp(rxStream.data() + 4, "VCAP:IN1", 8) == 0) {
+              if (rxStream.size() - rxHead < 4u + flen) break;
+              if (flen == 8 && std::memcmp(base + 4, "VCAP:IN1", 8) == 0) {
                 helperHandlesInput = true;
-                rxStream.erase(rxStream.begin(), rxStream.begin() + 12);
+                rxHead += 12u;
+                compactRx();
                 continue;
               }
-              if (flen > 11 && std::memcmp(rxStream.data() + 4, "VH26", 4) == 0) {
-                const uint8_t* vh = rxStream.data() + 4;
+              if (flen >= 13 && std::memcmp(base + 4, "VH26", 4) == 0) {
+                const uint8_t* vh = base + 4;
                 bool isKey = (vh[4] & 0x01) != 0;
                 int vw = (static_cast<int>(vh[5]) << 8) | static_cast<int>(vh[6]);
                 int vht = (static_cast<int>(vh[7]) << 8) | static_cast<int>(vh[8]);
@@ -3426,17 +3474,19 @@ finally:
                   sendH264Pkt(sid, vh + 13, flen - 13, lastFrameW, lastFrameH, isKey, tsMs);
                 }
                 gotFirstFrame = true;
-                rxStream.erase(rxStream.begin(), rxStream.begin() + static_cast<std::ptrdiff_t>(4u + flen));
+                rxHead += 4u + flen;
+                compactRx();
                 continue;
               }
               int fw = lastFrameW, fh = lastFrameH;
-              if (parseJpegSofDimensions(rxStream.data() + 4, flen, fw, fh)) {
+              if (parseJpegSofDimensions(base + 4, flen, fw, fh)) {
                 lastFrameW = fw;
                 lastFrameH = fh;
               }
-              sendJpegPkt(sid, rxStream.data() + 4, flen, lastFrameW, lastFrameH);
+              sendJpegPkt(sid, base + 4, flen, lastFrameW, lastFrameH);
               gotFirstFrame = true;
-              rxStream.erase(rxStream.begin(), rxStream.begin() + static_cast<std::ptrdiff_t>(4u + flen));
+              rxHead += 4u + flen;
+              compactRx();
             }
           }
           if (streamEof || (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) break;
