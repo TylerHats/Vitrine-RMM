@@ -1,6 +1,6 @@
 # Multi-stage Docker build for Vitrine RMM v3.5.0 (linux/amd64 & linux/arm64)
 # Stage 1A: Build Frontend (parallel, no native C++ toolchains needed)
-FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS frontend-builder
+FROM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS frontend-builder
 
 WORKDIR /app/frontend
 COPY frontend/package.json frontend/package-lock.json* ./
@@ -9,7 +9,7 @@ COPY frontend/ ./
 RUN npm run build
 
 # Stage 1B: Build Backend (with native better-sqlite3 & C++17 agent toolchains)
-FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS backend-builder
+FROM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS backend-builder
 
 ARG TARGETARCH
 RUN ARCH_SEL="${TARGETARCH:-$(dpkg --print-architecture)}" && \
@@ -34,7 +34,7 @@ COPY branding/ ./branding/
 RUN cd /app/backend && npm run build && npm prune --omit=dev
 
 # Stage 2: Minimal Production Runtime
-FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS runner
+FROM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS runner
 
 LABEL org.opencontainers.image.title="Vitrine RMM" \
       org.opencontainers.image.description="Modern, glassmorphic self-hosted RMM with native WSS Remote Control, Ghost Sessions, and zero MeshCentral dependency." \
