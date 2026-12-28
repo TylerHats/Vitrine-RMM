@@ -4,6 +4,7 @@ import {
   CheckCircle,
   RotateCcw,
   ShieldAlert,
+  ShieldCheck,
   HardDrive,
   Monitor,
   Server,
@@ -15,7 +16,8 @@ import {
   Building2
 } from 'lucide-react';
 import { Device, Tenant, AuthUser, DevicesPresetFilter } from '../types/index.js';
-import { seedDemoLabData } from '../services/api.js';
+import { seedDemoLabData, getFleetCisSummary, scanFleetCis } from '../services/api.js';
+import type { FleetCisSummary } from '../types/index.js';
 import { isSuperAdmin, canMutateFleet } from '../utils/permissions.js';
 
 interface FleetDashboardProps {
@@ -45,6 +47,8 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
   const canMutate = canMutateFleet(currentUser);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [statusBannerIsError, setStatusBannerIsError] = useState(false);
+  const [cisSummary, setCisSummary] = useState<FleetCisSummary | null>(null);
+  const [cisScanning, setCisScanning] = useState(false);
   const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
 
@@ -55,6 +59,44 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
       if (bannerTimerRef.current !== null) clearTimeout(bannerTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    getFleetCisSummary(selectedTenantId === 'all' ? undefined : selectedTenantId)
+      .then((res) => {
+        if (active && res && !('error' in res)) setCisSummary(res);
+      })
+      .catch(() => {
+        // Ignore CIS fetch failure if disabled/offline
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedTenantId]);
+
+  const handleRunFleetCisScan = async () => {
+    setCisScanning(true);
+    setStatusBanner(null);
+    setStatusBannerIsError(false);
+    try {
+      const res = await scanFleetCis(selectedTenantId === 'all' ? undefined : selectedTenantId);
+      if (res && !('error' in res)) {
+        setStatusBanner(`CIS Level 1 scan queued across ${res.queuedCount ?? 0} endpoint(s).`);
+        const refreshed = await getFleetCisSummary(selectedTenantId === 'all' ? undefined : selectedTenantId).catch(() => null);
+        if (mountedRef.current && refreshed) setCisSummary(refreshed);
+      } else {
+        setStatusBannerIsError(true);
+        setStatusBanner('Failed to queue fleet CIS scan.');
+      }
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setStatusBannerIsError(true);
+        setStatusBanner(err instanceof Error ? err.message : 'Failed to queue fleet CIS scan.');
+      }
+    } finally {
+      if (mountedRef.current) setCisScanning(false);
+    }
+  };
 
   const tenantScopedDevices = useMemo(
     () => (selectedTenantId === 'all' ? devices : devices.filter((d) => d.tenant_id === selectedTenantId)),
@@ -482,6 +524,50 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
                   </div>
                 ))}
               </div>
+            )}
+          </div>
+
+          {/* Compact CIS Level 1 Compliance Summary Card */}
+          <div className="glass-card" style={{ gridColumn: '1 / -1', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', padding: '1rem 1.25rem' }} id="fleet-cis-summary-card">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', flexWrap: 'wrap' }}>
+              <ShieldCheck size={22} color="var(--primary)" />
+              <div>
+                <div style={{ fontSize: '0.94rem', fontWeight: 600 }}>CIS Level 1 Compliance</div>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                  {cisSummary && cisSummary.scannedDevices > 0 ? (
+                    <>
+                      Avg pass rate:{' '}
+                      <strong
+                        style={{
+                          color:
+                            (cisSummary.averageScorePct ?? 0) >= 80
+                              ? 'var(--accent-success)'
+                              : (cisSummary.averageScorePct ?? 0) >= 50
+                              ? 'var(--accent-warning)'
+                              : 'var(--accent-danger)'
+                        }}
+                      >
+                        {Math.round(cisSummary.averageScorePct ?? 0)}%
+                      </strong>
+                      {' • '}{cisSummary.scannedDevices}/{cisSummary.totalDevices} scanned
+                      {' • '}{cisSummary.passingDevices} passing
+                    </>
+                  ) : (
+                    'No CIS Level 1 benchmark scans recorded yet for this scope.'
+                  )}
+                </div>
+              </div>
+            </div>
+            {canMutate && (
+              <button
+                type="button"
+                className="btn-glass btn-primary"
+                style={{ fontSize: '0.78rem', padding: '0.42rem 0.85rem' }}
+                disabled={cisScanning || activeDevices.length === 0}
+                onClick={() => void handleRunFleetCisScan()}
+              >
+                <ShieldCheck size={14} /> {cisScanning ? 'Queueing Scan...' : 'Run Fleet CIS Scan'}
+              </button>
             )}
           </div>
 

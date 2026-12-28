@@ -269,13 +269,13 @@ apt_install_pkgs() {
     run_priv env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@" < /dev/null
 }
 
-# 1. Check Node.js version (>=20.19.0 required by Vite 7 / Fastify 5 / better-sqlite3; 22 LTS recommended) and npm
+# 1. Check Node.js version (^20.19.0 || >=22.12.0 required by Vite 8 / Fastify 5 / better-sqlite3; 22 LTS recommended) and npm
 if ! command -v node &> /dev/null; then
-    ui_err "node is not installed. Please install Node.js 20.19+ (22 LTS recommended)."
+    ui_err "node is not installed. Please install Node.js 20.19+ or 22.12+ (22 LTS recommended)."
     exit 1
 fi
 if ! command -v npm &> /dev/null; then
-    ui_err "npm is not installed. Please install npm alongside Node.js 20.19+ (22 LTS recommended)."
+    ui_err "npm is not installed. Please install npm alongside Node.js 20.19+ or 22.12+ (22 LTS recommended)."
     exit 1
 fi
 
@@ -283,8 +283,11 @@ NODE_RAW_VER="$(node -v | sed 's/^v//')"
 NODE_MAJOR="$(printf '%s' "$NODE_RAW_VER" | cut -d'.' -f1)"
 NODE_MINOR="$(printf '%s' "$NODE_RAW_VER" | cut -d'.' -f2)"
 if ! [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || ! [[ "$NODE_MINOR" =~ ^[0-9]+$ ]] || \
-   [ "$NODE_MAJOR" -lt 20 ] || { [ "$NODE_MAJOR" -eq 20 ] && [ "$NODE_MINOR" -lt 19 ]; }; then
-    ui_err "Node.js version must be >= 20.19.0 (Node 22 LTS recommended). Detected: $(node -v)"
+   [ "$NODE_MAJOR" -lt 20 ] || \
+   { [ "$NODE_MAJOR" -eq 20 ] && [ "$NODE_MINOR" -lt 19 ]; } || \
+   [ "$NODE_MAJOR" -eq 21 ] || \
+   { [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -lt 12 ]; }; then
+    ui_err "Node.js version must satisfy ^20.19.0 || >=22.12.0 for Vite 8 (Node 22.12+ LTS recommended). Detected: $(node -v)"
     exit 1
 fi
 
@@ -377,7 +380,10 @@ ensure_data_subdirs() {
         "$target_data/backups"
         "$target_data/packages"
         "$target_data/signed-agents"
+        "$target_data/signed-agent-templates"
         "$target_data/signing-staging"
+        "$target_data/agent-slots"
+        "$target_data/file-staging"
         "$target_data/recordings"
         "$target_data/macos-cache"
         "$target_data/tmp"
@@ -904,27 +910,24 @@ if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]]; then
 
     ENV_DISABLE_SELF_PULL="$(read_env_key "VITRINE_DISABLE_GIT_SELF_PULL" || true)"
     ENV_ENABLE_SELF_PULL="$(read_env_key "VITRINE_ENABLE_GIT_SELF_PULL" || true)"
-    ENV_ALLOW_IN_PLACE="$(read_env_key "VITRINE_ALLOW_IN_PLACE_UPDATE" || true)"
+    ENV_HOST="$(read_env_key "HOST" || true)"
+    EFF_HOST="${VITRINE_HOST:-${HOST:-${ENV_HOST:-127.0.0.1}}}"
     EFF_DISABLE_SELF_PULL="${VITRINE_DISABLE_GIT_SELF_PULL:-${ENV_DISABLE_SELF_PULL:-}}"
     EFF_ENABLE_SELF_PULL="${VITRINE_ENABLE_GIT_SELF_PULL:-${ENV_ENABLE_SELF_PULL:-}}"
-    EFF_ALLOW_IN_PLACE="${VITRINE_ALLOW_IN_PLACE_UPDATE:-${ENV_ALLOW_IN_PLACE:-}}"
 
     if [ -n "$EFF_DISABLE_SELF_PULL" ]; then
         GIT_SELF_PULL_DIRECTIVE="Environment=\"VITRINE_DISABLE_GIT_SELF_PULL=$(esc_systemd_quoted "$EFF_DISABLE_SELF_PULL")\""
-    elif [ "$EFF_ENABLE_SELF_PULL" = "true" ] || [ "$EFF_ALLOW_IN_PLACE" = "true" ]; then
+    elif [ "$EFF_ENABLE_SELF_PULL" = "true" ]; then
         GIT_SELF_PULL_DIRECTIVE='Environment="VITRINE_DISABLE_GIT_SELF_PULL=false"'
     else
         GIT_SELF_PULL_DIRECTIVE='Environment="VITRINE_DISABLE_GIT_SELF_PULL=true"'
     fi
 
-    if [ "${EFF_DISABLE_SELF_PULL:-}" = "false" ] || { [ -z "${EFF_DISABLE_SELF_PULL:-}" ] && { [ "$EFF_ENABLE_SELF_PULL" = "true" ] || [ "$EFF_ALLOW_IN_PLACE" = "true" ]; }; }; then
+    if [ "${EFF_DISABLE_SELF_PULL:-}" = "false" ] || { [ -z "${EFF_DISABLE_SELF_PULL:-}" ] && [ "$EFF_ENABLE_SELF_PULL" = "true" ]; }; then
         RW_PATHS="${RW_PATHS} $(quote_systemd_arg "$PROJ_ROOT")"
         if [ "$WORK_DIR" != "$PROJ_ROOT" ] && [ "$WORK_DIR" != "$PROJ_ROOT/backend" ]; then
             RW_PATHS="${RW_PATHS} $(quote_systemd_arg "$WORK_DIR")"
         fi
-    fi
-    if [ "$EFF_ALLOW_IN_PLACE" = "true" ]; then
-        GIT_SELF_PULL_DIRECTIVE="${GIT_SELF_PULL_DIRECTIVE}"$'\n''Environment="VITRINE_ALLOW_IN_PLACE_UPDATE=true"'
     fi
 
     ui_step "Generating sandboxed vitrine-rmm.service unit (User=${SERVICE_USER})..."
@@ -943,6 +946,7 @@ Environment="NODE_ENV=production"
 Environment="DATA_DIR=$(esc_systemd_quoted "$DATA_PATH")"
 Environment="BRANDING_DIR=$(esc_systemd_quoted "$BRAND_PATH")"
 Environment="PATH=$(esc_systemd_quoted "${NODE_BIN_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")"
+Environment="HOST=$(esc_systemd_quoted "$EFF_HOST")"
 Environment="PORT=$DEFAULT_PORT"
 $GIT_SELF_PULL_DIRECTIVE
 EnvironmentFile=-$(esc_systemd_raw "$ENV_FILE_PATH")
@@ -955,6 +959,7 @@ $CAP_DIRECTIVES
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
+ProtectHome=yes
 ReadWritePaths=$RW_PATHS
 ProtectKernelTunables=true
 ProtectKernelModules=true
@@ -1018,10 +1023,12 @@ else
     HELPER_RUN_USER="$CURR_USER"
 fi
 HELPER_TMP="$(mktemp "${TMPDIR:-/tmp}/vitrine-setup-code.XXXXXX")"
+trap 'rm -f -- "${HELPER_TMP:-}"' EXIT
 cat > "$HELPER_TMP" <<HELPEREOF
-#!/bin/sh
+#!/usr/bin/env bash
 # Show or replace the Vitrine RMM first-run setup code. Generated by install.sh.
 # Usage: vitrine-setup-code [show|regenerate]
+set -euo pipefail
 RUN_USER=$(printf '%q' "$HELPER_RUN_USER")
 if [ "\$(id -un)" != "\$RUN_USER" ]; then
     if [ "\$(id -u)" -eq 0 ]; then
@@ -1029,8 +1036,14 @@ if [ "\$(id -un)" != "\$RUN_USER" ]; then
     fi
     exec sudo -u "\$RUN_USER" "\$0" "\$@"
 fi
+if [ -f $(printf '%q' "$ENV_FILE_PATH") ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . $(printf '%q' "$ENV_FILE_PATH")
+    set +a
+fi
 cd $(printf '%q' "$PROJ_ROOT/backend") || exit 1
-DATA_DIR=$(printf '%q' "$DATA_PATH") BRANDING_DIR=$(printf '%q' "$BRAND_PATH") NODE_ENV=production \\
+DATA_DIR="\${DATA_DIR:-$(printf '%q' "$DATA_PATH")}" BRANDING_DIR="\${BRANDING_DIR:-$(printf '%q' "$BRAND_PATH")}" NODE_ENV=production \\
     exec $(printf '%q' "$NODE_BIN") dist/cli/setupCode.js "\$@"
 HELPEREOF
 SETUP_CODE_HELPER_OK=0

@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
   Building,
   Edit3,
   KeyRound,
   LogOut,
+  Mail,
   Plus,
   Shield,
   Trash2,
@@ -20,6 +21,7 @@ import {
   deleteUser,
   offboardTenant,
   reactivateTenant,
+  resendUserInvite,
   resetUserMfa,
   revokeActiveSession,
   updateCustomRole,
@@ -60,6 +62,43 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
   const [newUserCustomRoleId, setNewUserCustomRoleId] = useState('');
   const [newUserTenantId, setNewUserTenantId] = useState('');
   const [userNotice, setUserNotice] = useState<string | null>(null);
+  const mfaResetNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (mfaResetNoticeTimerRef.current) clearTimeout(mfaResetNoticeTimerRef.current);
+    };
+  }, []);
+
+  const clearUserNotice = () => {
+    if (mfaResetNoticeTimerRef.current) {
+      clearTimeout(mfaResetNoticeTimerRef.current);
+      mfaResetNoticeTimerRef.current = null;
+    }
+    setUserNotice(null);
+  };
+
+  const handleResendInvite = async (userId: string, email: string) => {
+    setUserNotice(null);
+    try {
+      const res = await resendUserInvite(userId);
+      if (res.mfaRequired) {
+        requestMfaRetry({
+          title: `Step-Up MFA: Resend Invite to ${email}`,
+          secretType: 'rbac_resend_invite',
+          onVerified: () => handleResendInvite(userId, email)
+        });
+        return;
+      }
+      if (res.success) {
+        setUserNotice(`✓ Invite email sent to ${email}.`);
+      } else {
+        setUserNotice(`Failed to send invite: ${res.error || 'Check SMTP settings.'}`);
+      }
+    } catch (err: unknown) {
+      setUserNotice(`Failed to send invite: ${getErrorMessage(err)}`);
+    }
+  };
 
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
   const [editUserRole, setEditUserRole] = useState<string>('technician');
@@ -239,6 +278,11 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
         setUserNotice(
           `✓ Reset TOTP MFA for ${username}. New Secret: ${res.totpSecret || 'provisioned'} • Recovery Codes: ${(res.recoveryCodes || []).join(', ')}`
         );
+        if (mfaResetNoticeTimerRef.current) clearTimeout(mfaResetNoticeTimerRef.current);
+        mfaResetNoticeTimerRef.current = setTimeout(() => {
+          setUserNotice((cur) => (cur && cur.includes('New Secret:') ? null : cur));
+          mfaResetNoticeTimerRef.current = null;
+        }, 5 * 60_000);
         await refreshResources(['users']);
       } else {
         setUserNotice(`Failed to reset MFA: ${res.error || 'Unknown error'}`);
@@ -640,10 +684,22 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
                 border: `1px solid ${isErrorMessage(userNotice) ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
                 fontSize: '0.75rem',
                 color: isErrorMessage(userNotice) ? 'var(--accent-danger)' : 'var(--accent-success)',
-                wordBreak: 'break-word'
+                wordBreak: 'break-word',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: '0.6rem'
               }}
             >
-              {userNotice}
+              <span>{userNotice}</span>
+              <button
+                type="button"
+                className="btn-glass"
+                style={{ fontSize: '0.68rem', padding: '0.18rem 0.45rem', flexShrink: 0 }}
+                onClick={clearUserNotice}
+              >
+                Dismiss
+              </button>
             </div>
           )}
 
@@ -751,6 +807,14 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
                               }}
                             >
                               <Edit3 size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-glass btn-icon"
+                              title="Resend Invite / Password Setup Link"
+                              onClick={() => void handleResendInvite(u.id, u.email)}
+                            >
+                              <Mail size={13} />
                             </button>
                             <button
                               type="button"

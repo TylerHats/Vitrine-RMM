@@ -1,6 +1,15 @@
 # Multi-stage Docker build for Vitrine RMM v3.5.0 (linux/amd64 & linux/arm64)
-# Stage 1: Build Frontend and Backend (with native better-sqlite3 & C++17 agent toolchains)
-FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS builder
+# Stage 1A: Build Frontend (parallel, no native C++ toolchains needed)
+FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS frontend-builder
+
+WORKDIR /app/frontend
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm ci --no-audit
+COPY frontend/ ./
+RUN npm run build
+
+# Stage 1B: Build Backend (with native better-sqlite3 & C++17 agent toolchains)
+FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS backend-builder
 
 ARG TARGETARCH
 RUN ARCH_SEL="${TARGETARCH:-$(dpkg --print-architecture)}" && \
@@ -17,21 +26,11 @@ RUN ARCH_SEL="${TARGETARCH:-$(dpkg --print-architecture)}" && \
 
 WORKDIR /app
 
-# Copy workspace package manifests & lockfiles for deterministic installation
 COPY backend/package.json backend/package-lock.json* ./backend/
-COPY frontend/package.json frontend/package-lock.json* ./frontend/
-
-# Install workspace dependencies
 RUN cd /app/backend && npm ci --no-audit
-RUN cd /app/frontend && npm ci --no-audit
 
-# Copy source trees and default branding assets
 COPY backend/ ./backend/
-COPY frontend/ ./frontend/
 COPY branding/ ./branding/
-
-# Build production frontend & backend bundles, then prune devDependencies
-RUN cd /app/frontend && npm run build
 RUN cd /app/backend && npm run build && npm prune --omit=dev
 
 # Stage 2: Minimal Production Runtime
@@ -73,10 +72,10 @@ ENV VITRINE_GIT_COMMIT=${VITRINE_GIT_COMMIT}
 
 # Copy pruned production backend dependencies & compiled artifacts (root-owned read-only)
 COPY backend/package.json ./package.json
-COPY --from=builder /app/backend/node_modules ./node_modules
-COPY --from=builder /app/backend/dist ./dist
-COPY --from=builder /app/frontend/dist ./frontend/dist
-COPY --from=builder /app/branding ./branding-defaults
+COPY --from=backend-builder /app/backend/node_modules ./node_modules
+COPY --from=backend-builder /app/backend/dist ./dist
+COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
+COPY --from=backend-builder /app/branding ./branding-defaults
 
 RUN node -e "const fs = require('fs'); const pkg = require('./package.json'); fs.writeFileSync('/app/install-meta.json', JSON.stringify({ version: pkg.version || '3.5.0', commit: process.env.VITRINE_GIT_COMMIT || 'v' + (pkg.version || '3.5.0'), channel: 'docker', builtAt: new Date().toISOString() }, null, 2));" && \
     chmod 644 /app/install-meta.json && \

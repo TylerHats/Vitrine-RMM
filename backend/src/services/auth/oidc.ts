@@ -170,7 +170,8 @@ export async function fetchOidcDiscovery(issuerUrlRaw: string): Promise<OidcDisc
     doc.authorization_endpoint,
     doc.token_endpoint,
     doc.jwks_uri,
-    doc.userinfo_endpoint
+    doc.userinfo_endpoint,
+    doc.end_session_endpoint
   ].filter(Boolean) as string[]) {
     ensureOidcTransportSecurity(ep, safetyOpts.allowLoopback);
     const epSafety = await validateOutboundHostSafety(ep, safetyOpts);
@@ -839,6 +840,10 @@ export async function buildOidcEndSessionUrl(idToken: string, postLogoutRedirect
     if (row && row.oidc_rp_logout_enabled === 0) return null;
     const meta = await fetchOidcDiscovery(cfg.issuerUrl);
     if (!meta.end_session_endpoint) return null;
+    const safetyOpts = allowLocalOidc();
+    ensureOidcTransportSecurity(meta.end_session_endpoint, safetyOpts.allowLoopback);
+    const epSafety = await validateOutboundHostSafety(meta.end_session_endpoint, safetyOpts);
+    if (!epSafety.safe) return null;
     const url = new URL(meta.end_session_endpoint);
     if (!/^https?:$/.test(url.protocol)) return null;
     url.searchParams.set('id_token_hint', idToken);

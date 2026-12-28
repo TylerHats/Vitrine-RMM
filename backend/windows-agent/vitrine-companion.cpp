@@ -11,6 +11,61 @@ static SERVICE_STATUS_HANDLE g_svcStatusHandle = nullptr;
 static SERVICE_STATUS g_svcStatus{};
 static HANDLE g_stopEvent = nullptr;
 static wchar_t g_serviceName[80] = L"VitrineAgent";
+static volatile LONG g_isUserMode = 0;
+
+static bool isSafeWinJitUser(const std::string& s) {
+  if (s.empty() || s.size() > 64 || s.find("..") != std::string::npos) return false;
+  std::string low = toLowerAscii(s);
+  if (low == "administrator" || low == "system" || low == "nt authority\\system" ||
+      low == "guest" || low == "defaultaccount" || low == "wdagutilityaccount") return false;
+  for (char c : s) {
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+          c == '.' || c == '_' || c == '-' || c == '\\')) return false;
+  }
+  return true;
+}
+
+static bool isBlockedWinTaskEnvVar(const std::string& name) {
+  std::string up;
+  up.reserve(name.size());
+  for (char c : name) {
+    up.push_back(static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c));
+  }
+  return up == "PATH" || up == "COMSPEC" || up == "PATHEXT" || up == "PSMODULEPATH" ||
+         up == "SYSTEMROOT" || up == "PYTHONPATH" || up == "WINDIR" ||
+         up == "TEMP" || up == "TMP" || up == "SYSTEMDRIVE" ||
+         up == "APPDATA" || up == "LOCALAPPDATA" || up == "PROGRAMDATA";
+}
+
+static bool compareWinSemver(const std::string& a, const std::string& b, int& outCmp) {
+  auto parse = [](const std::string& s, int out[3]) -> bool {
+    size_t i = 0;
+    if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) i = 1;
+    for (int k = 0; k < 3; ++k) {
+      if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
+      int val = 0;
+      while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+        if (val > 100000) return false;
+        val = val * 10 + (s[i] - '0');
+        ++i;
+      }
+      out[k] = val;
+      if (k < 2) {
+        if (i >= s.size() || s[i] != '.') return false;
+        ++i;
+      }
+    }
+    return true;
+  };
+  int av[3]{}, bv[3]{};
+  if (!parse(trimAscii(a), av) || !parse(trimAscii(b), bv)) return false;
+  for (int k = 0; k < 3; ++k) {
+    if (av[k] < bv[k]) { outCmp = -1; return true; }
+    if (av[k] > bv[k]) { outCmp = 1; return true; }
+  }
+  outCmp = 0;
+  return true;
+}
 
 static void setGlobalServiceName(const std::wstring &name) {
   size_t len = name.size();
@@ -847,7 +902,7 @@ static ExecResult runWindowsScriptObject(const std::wstring &selfDir,
             validName = false;
           }
         }
-        if (!validName)
+        if (!validName || isBlockedWinTaskEnvVar(kv.first))
           continue;
         if (kv.second.type == JsonVal::J_STR) {
           envOverrides.emplace_back(utf8ToWide(kv.first),
@@ -1295,6 +1350,24 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
   std::string pinnedPubB64 =
       trimAscii(readTextFile(joinPath(selfDir, L"update-signing-key")));
 
+  // Enforce local strictAuthenticodeVerify policy even if task payload omits signed=true
+  JsonVal localCfg;
+  if (parseJson(readTextFile(joinPath(selfDir, L"companion-config.json")), localCfg)) {
+    if (localCfg.getBool("strictAuthenticodeVerify", false)) {
+      compSigned = true;
+    }
+  }
+
+  // Semver anti-downgrade check unless explicitly allowed AND signed by pinned Ed25519 key
+  int verCmp = 0;
+  if (compareWinSemver(targetVer, "3.5.0", verCmp) && verCmp < 0) {
+    bool allowDowngrade = pObj.getBool("allowDowngrade", false) && !pinnedPubB64.empty() && !trimAscii(compSig).empty();
+    if (!allowDowngrade) {
+      outErr = "Refusing OTA downgrade from 3.5.0 to " + targetVer;
+      return false;
+    }
+  }
+
   if (!stageAndVerifyWinOtaBinary(srvUrl, tok, compUrl, compSha, newExe,
                                   allowSelfSigned, compSigned, checkRev,
                                   targetVer, compSig, pinnedPubB64, outErr)) {
@@ -1313,7 +1386,7 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
     std::wstring trayNew = trayExe + L".ota.new";
     std::wstring trayPrev = trayExe + L".ota.prev";
     std::string tErr;
-    bool traySigned = pObj.getBool("traySigned", compSigned);
+    bool traySigned = pObj.getBool("traySigned", compSigned) || compSigned;
     if (!stageAndVerifyWinOtaBinary(srvUrl, tok, trayUrl, traySha, trayNew,
                                     allowSelfSigned, traySigned, checkRev,
                                     targetVer, traySig, pinnedPubB64, tErr)) {
@@ -1850,6 +1923,12 @@ static bool executeSingleAgentTask(
                        ws);
     return true;
   } else if (ttype == "self_update") {
+    if (InterlockedCompareExchange(&g_isUserMode, 0, 0) != 0) {
+      sendTaskResultDual(srv, tok, devId, taskId, 1, "",
+                         "Self-update is disabled in QuickSupport / user mode",
+                         "", allowSelfSigned, ws);
+      return true;
+    }
     std::string uErr;
     bool ok = performWindowsOtaUpdate(selfDir, srv, tok, pObj, svcName,
                                       allowSelfSigned, uErr);
@@ -1903,17 +1982,7 @@ static bool executeSingleAgentTask(
       int64_t durMin = std::max<int64_t>(5, std::min<int64_t>(480, pObj.getInt("durationMinutes", 30)));
       expEpoch = static_cast<int64_t>(time(nullptr)) + durMin * 60;
     }
-    auto isSafeWinUser = [](const std::string& s) {
-      if (s.empty() || s.size() > 64 || s.find("..") != std::string::npos) return false;
-      std::string low = toLowerAscii(s);
-      if (low == "administrator" || low == "system" || low == "nt authority\\system" || low == "guest") return false;
-      for (char c : s) {
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-              c == '.' || c == '_' || c == '-' || c == '\\')) return false;
-      }
-      return true;
-    };
-    if (!isSafeWinUser(uname) || grantId.empty()) {
+    if (!isSafeWinJitUser(uname) || grantId.empty()) {
       sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Invalid JIT elevation target or grant ID", "", allowSelfSigned, ws);
       return true;
     }
@@ -1949,6 +2018,10 @@ static bool executeSingleAgentTask(
     std::string grantId = pObj.getStr("jitGrantId");
     std::string uname = trimAscii(pObj.getStr("username"));
     bool wasAdmin = pObj.getBool("wasAlreadyAdmin", false);
+    if (!isSafeWinJitUser(uname)) {
+      sendTaskResultDual(srv, tok, devId, taskId, 1, "", "Invalid JIT revoke username", "", allowSelfSigned, ws);
+      return true;
+    }
     std::string remErr;
     bool ok = wasAdmin ? true : removeUserFromWinAdminsGroup(utf8ToWide(uname), remErr);
     std::wstring grantsPath = joinPath(selfDir, L"jit-grants.json");
@@ -2309,7 +2382,25 @@ static std::wstring normalizeWinFsPath(const std::string &rawUtf8) {
 }
 
 static bool isProtectedWinSystemPath(const std::wstring &wPath) {
-  std::wstring norm = normalizeWinDosPathForCompare(wPath);
+  if (wPath.empty())
+    return true;
+  // Block UNC and device namespaces outright
+  std::wstring raw = wPath;
+  bool isExtendedDos = false;
+  if (raw.rfind(L"\\\\?\\", 0) == 0 && raw.size() > 6 && raw[5] == L':') {
+    raw = raw.substr(4);
+    isExtendedDos = true;
+  } else if (raw.rfind(L"\\\\.\\", 0) == 0) {
+    return true;
+  }
+  if (!isExtendedDos && (raw.rfind(L"\\\\", 0) == 0 || raw.rfind(L"//", 0) == 0)) {
+    return true;
+  }
+  wchar_t canonBuf[MAX_PATH]{};
+  DWORD cLen = GetFullPathNameW(raw.c_str(), MAX_PATH, canonBuf, nullptr);
+  std::wstring norm = (cLen > 0 && cLen < MAX_PATH)
+      ? normalizeWinDosPathForCompare(std::wstring(canonBuf, cLen))
+      : normalizeWinDosPathForCompare(raw);
   while (norm.size() > 3 && norm.back() == L'\\')
     norm.pop_back();
   if (norm.empty())
@@ -2492,63 +2583,86 @@ public:
 
   WinHttpWsClient *ws = nullptr;
   std::wstring selfDir;
-  CRITICAL_SECTION qCs{};
-  HANDLE workSem = nullptr;
-  HANDLE stopEvent = nullptr;
-  volatile LONG stopFlag = 0;
-  std::deque<JsonVal> queue;
-  std::vector<HANDLE> threads;
-  bool initOk = false;
+  struct SharedState {
+    volatile LONG refCount = 1;
+    CRITICAL_SECTION qCs{};
+    HANDLE workSem = nullptr;
+    HANDLE stopEvent = nullptr;
+    volatile LONG stopFlag = 0;
+    WinHttpWsClient *ws = nullptr;
+    std::wstring selfDir;
+    std::deque<JsonVal> queue;
 
-  WinAsyncRpcRunner(WinHttpWsClient *wsPtr, const std::wstring &dir)
-      : ws(wsPtr), selfDir(dir) {
-    InitializeCriticalSection(&qCs);
-    workSem = CreateSemaphoreW(nullptr, 0,
-                               static_cast<LONG>(kMaxQueueSize + 16), nullptr);
-    stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    initOk = true;
+    SharedState(WinHttpWsClient *wsPtr, const std::wstring &dir)
+        : ws(wsPtr), selfDir(dir) {
+      InitializeCriticalSection(&qCs);
+      workSem = CreateSemaphoreW(nullptr, 0,
+                                 static_cast<LONG>(kMaxQueueSize + 16), nullptr);
+      stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+    ~SharedState() {
+      if (workSem) CloseHandle(workSem);
+      if (stopEvent) CloseHandle(stopEvent);
+      DeleteCriticalSection(&qCs);
+    }
+    void addRef() { InterlockedIncrement(&refCount); }
+    void release() {
+      if (InterlockedDecrement(&refCount) <= 0) delete this;
+    }
+  };
+
+  SharedState *state = nullptr;
+  std::vector<HANDLE> threads;
+
+  WinAsyncRpcRunner(WinHttpWsClient *wsPtr, const std::wstring &dir) {
+    state = new SharedState(wsPtr, dir);
     for (size_t i = 0; i < kNumWorkers; ++i) {
-      HANDLE h = CreateThread(nullptr, 0, workerProc, this, 0, nullptr);
-      if (h)
-        threads.push_back(h);
+      state->addRef();
+      HANDLE h = CreateThread(nullptr, 0, workerProc, state, 0, nullptr);
+      if (h) threads.push_back(h);
+      else state->release();
     }
   }
 
   ~WinAsyncRpcRunner() {
     stop();
-    if (workSem)
-      CloseHandle(workSem);
-    if (stopEvent)
-      CloseHandle(stopEvent);
-    if (initOk)
-      DeleteCriticalSection(&qCs);
+    if (state) {
+      state->release();
+      state = nullptr;
+    }
   }
 
   bool enqueue(JsonVal msg) {
-    if (InterlockedCompareExchange(&stopFlag, 0, 0) != 0)
+    if (!state || InterlockedCompareExchange(&state->stopFlag, 0, 0) != 0)
       return false;
-    EnterCriticalSection(&qCs);
-    if (queue.size() >= kMaxQueueSize) {
-      LeaveCriticalSection(&qCs);
+    EnterCriticalSection(&state->qCs);
+    if (state->queue.size() >= kMaxQueueSize) {
+      LeaveCriticalSection(&state->qCs);
       return false;
     }
-    queue.push_back(std::move(msg));
-    LeaveCriticalSection(&qCs);
-    ReleaseSemaphore(workSem, 1, nullptr);
+    state->queue.push_back(std::move(msg));
+    LeaveCriticalSection(&state->qCs);
+    ReleaseSemaphore(state->workSem, 1, nullptr);
     return true;
   }
 
   void stop() {
-    if (InterlockedExchange(&stopFlag, 1) == 1)
+    if (!state || InterlockedExchange(&state->stopFlag, 1) == 1)
       return;
-    if (stopEvent)
-      SetEvent(stopEvent);
-    if (workSem && !threads.empty()) {
-      ReleaseSemaphore(workSem, static_cast<LONG>(threads.size()), nullptr);
+    if (state->stopEvent)
+      SetEvent(state->stopEvent);
+    if (state->workSem && !threads.empty()) {
+      ReleaseSemaphore(state->workSem, static_cast<LONG>(threads.size()), nullptr);
     }
     if (!threads.empty()) {
-      WaitForMultipleObjects(static_cast<DWORD>(threads.size()), threads.data(),
-                             TRUE, 5000);
+      DWORD wr = WaitForMultipleObjects(static_cast<DWORD>(threads.size()), threads.data(),
+                                        TRUE, 5000);
+      if (wr == WAIT_TIMEOUT) {
+        // Clear ws pointer under lock if any worker is still draining past shutdown timeout
+        EnterCriticalSection(&state->qCs);
+        state->ws = nullptr;
+        LeaveCriticalSection(&state->qCs);
+      }
       for (HANDLE h : threads)
         CloseHandle(h);
       threads.clear();
@@ -2557,31 +2671,37 @@ public:
 
 private:
   static DWORD WINAPI workerProc(LPVOID param) {
-    auto *self = static_cast<WinAsyncRpcRunner *>(param);
-    HANDLE waits[2] = {self->stopEvent, self->workSem};
+    auto *st = static_cast<SharedState *>(param);
+    struct StateRel {
+      SharedState *s;
+      ~StateRel() { if (s) s->release(); }
+    } rel{st};
+    HANDLE waits[2] = {st->stopEvent, st->workSem};
     for (;;) {
       DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
       if (wr == WAIT_OBJECT_0 ||
-          InterlockedCompareExchange(&self->stopFlag, 0, 0) != 0)
+          InterlockedCompareExchange(&st->stopFlag, 0, 0) != 0)
         break;
       JsonVal msg;
+      WinHttpWsClient *wsPtr = nullptr;
       bool has = false;
-      EnterCriticalSection(&self->qCs);
-      if (!self->queue.empty()) {
-        msg = std::move(self->queue.front());
-        self->queue.pop_front();
+      EnterCriticalSection(&st->qCs);
+      if (!st->queue.empty()) {
+        msg = std::move(st->queue.front());
+        st->queue.pop_front();
+        wsPtr = st->ws;
         has = true;
       }
-      LeaveCriticalSection(&self->qCs);
-      if (!has)
+      LeaveCriticalSection(&st->qCs);
+      if (!has || !wsPtr || InterlockedCompareExchange(&st->stopFlag, 0, 0) != 0)
         continue;
       std::string mtype = msg.getStr("type");
       if (mtype == "rpc_exec") {
-        handleRpcExecWin(*self->ws, self->selfDir, msg);
+        handleRpcExecWin(*wsPtr, st->selfDir, msg);
       } else if (mtype == "fs_list") {
-        handleFsListWin(*self->ws, msg);
+        handleFsListWin(*wsPtr, msg);
       } else if (mtype == "fs_op") {
-        handleFsOpWin(*self->ws, msg);
+        handleFsOpWin(*wsPtr, msg);
       }
     }
     return 0;
@@ -2605,8 +2725,50 @@ public:
     std::string payload;
   };
 
+  struct SharedVftCtx {
+    volatile LONG refCount = 1;
+    CRITICAL_SECTION wsCs{};
+    WinHttpWsClient *ws = nullptr;
+    volatile LONG stopFlag = 0;
+
+    explicit SharedVftCtx(WinHttpWsClient *wsPtr) : ws(wsPtr) {
+      InitializeCriticalSection(&wsCs);
+    }
+    ~SharedVftCtx() { DeleteCriticalSection(&wsCs); }
+    void addRef() { InterlockedIncrement(&refCount); }
+    void release() {
+      if (InterlockedDecrement(&refCount) <= 0) delete this;
+    }
+    bool isStopped() { return InterlockedCompareExchange(&stopFlag, 0, 0) != 0; }
+    bool isWsConnected() {
+      EnterCriticalSection(&wsCs);
+      bool ok = (ws && InterlockedCompareExchange(&stopFlag, 0, 0) == 0 && ws->isConnected());
+      LeaveCriticalSection(&wsCs);
+      return ok;
+    }
+    bool sendTextSafe(const std::string &txt) {
+      EnterCriticalSection(&wsCs);
+      bool ok = (ws && InterlockedCompareExchange(&stopFlag, 0, 0) == 0 && ws->sendText(txt));
+      LeaveCriticalSection(&wsCs);
+      return ok;
+    }
+    bool sendBinarySafe(const uint8_t *data, size_t len) {
+      EnterCriticalSection(&wsCs);
+      bool ok = (ws && InterlockedCompareExchange(&stopFlag, 0, 0) == 0 && ws->sendBinary(data, len));
+      LeaveCriticalSection(&wsCs);
+      return ok;
+    }
+    void sendFtErrorSafe(const std::string &transferId, const std::string &errMsg) {
+      if (!isWsConnected()) return;
+      sendTextSafe("{\"type\":\"ft_error\",\"transferId\":\"" +
+                   jsonEscape(transferId) + "\",\"error\":\"" +
+                   jsonEscape(errMsg) + "\"}");
+    }
+  };
+
   struct UploadSession {
-    WinVftManager *mgr = nullptr;
+    volatile LONG refCount = 1;
+    SharedVftCtx *ctx = nullptr;
     std::string transferId;
     std::wstring targetPath;
     std::wstring partPath;
@@ -2626,10 +2788,22 @@ public:
     uint32_t finishTotalChunks = 0;
     std::string finishSha256;
     volatile LONG cancelled = 0;
+
+    UploadSession() { InitializeCriticalSection(&qCs); }
+    ~UploadSession() {
+      if (qEvent) CloseHandle(qEvent);
+      DeleteCriticalSection(&qCs);
+      if (ctx) ctx->release();
+    }
+    void addRef() { InterlockedIncrement(&refCount); }
+    void release() {
+      if (InterlockedDecrement(&refCount) <= 0) delete this;
+    }
   };
 
   struct DownloadSession {
-    WinVftManager *mgr = nullptr;
+    volatile LONG refCount = 1;
+    SharedVftCtx *ctx = nullptr;
     std::string transferId;
     std::wstring targetPath;
     uint64_t reqOffset = 0;
@@ -2642,29 +2816,40 @@ public:
     uint64_t creditChunks = 0;
     bool byteCreditMode = false;
     volatile LONG cancelled = 0;
+
+    DownloadSession() { InitializeCriticalSection(&crCs); }
+    ~DownloadSession() {
+      if (crEvent) CloseHandle(crEvent);
+      DeleteCriticalSection(&crCs);
+      if (ctx) ctx->release();
+    }
+    void addRef() { InterlockedIncrement(&refCount); }
+    void release() {
+      if (InterlockedDecrement(&refCount) <= 0) delete this;
+    }
   };
 
-  WinHttpWsClient *ws = nullptr;
+  SharedVftCtx *ctx = nullptr;
   CRITICAL_SECTION mapCs{};
-  volatile LONG stopFlag = 0;
   std::vector<UploadSession *> uploads;
   std::vector<DownloadSession *> downloads;
 
-  explicit WinVftManager(WinHttpWsClient *wsPtr) : ws(wsPtr) {
+  explicit WinVftManager(WinHttpWsClient *wsPtr) {
+    ctx = new SharedVftCtx(wsPtr);
     InitializeCriticalSection(&mapCs);
   }
 
   ~WinVftManager() {
     stopAll();
     DeleteCriticalSection(&mapCs);
+    if (ctx) {
+      ctx->release();
+      ctx = nullptr;
+    }
   }
 
   void sendFtError(const std::string &transferId, const std::string &errMsg) {
-    if (!ws || !ws->isConnected())
-      return;
-    ws->sendText("{\"type\":\"ft_error\",\"transferId\":\"" +
-                 jsonEscape(transferId) + "\",\"error\":\"" +
-                 jsonEscape(errMsg) + "\"}");
+    if (ctx) ctx->sendFtErrorSafe(transferId, errMsg);
   }
 
   static uint32_t readU32BE(const uint8_t *p) {
@@ -2764,20 +2949,22 @@ public:
     }
 
     auto *up = new UploadSession();
-    up->mgr = this;
+    ctx->addRef();
+    up->ctx = ctx;
     up->transferId = tid;
     up->targetPath = normalizeWinFsPath(rawPath);
     up->expectedSha256 = toLowerAscii(trimAscii(msg.getStr("sha256")));
     int64_t reqChunk = msg.getInt("chunkSize", kVftDefaultChunk);
     up->chunkSize = static_cast<uint32_t>(std::max<int64_t>(
         128 * 1024, std::min<int64_t>(kVftDefaultChunk, reqChunk)));
-    InitializeCriticalSection(&up->qCs);
     up->qEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     uploads.push_back(up);
     LeaveCriticalSection(&mapCs);
 
+    up->addRef();
     up->hThread = CreateThread(nullptr, 0, uploadWorkerProc, up, 0, nullptr);
     if (!up->hThread) {
+      up->release();
       EnterCriticalSection(&mapCs);
       for (size_t i = 0; i < uploads.size(); ++i) {
         if (uploads[i] == up) {
@@ -2786,9 +2973,7 @@ public:
         }
       }
       LeaveCriticalSection(&mapCs);
-      CloseHandle(up->qEvent);
-      DeleteCriticalSection(&up->qCs);
-      delete up;
+      up->release();
       sendFtError(tid, "Failed starting upload worker thread");
     }
   }
@@ -2886,7 +3071,8 @@ public:
       }
     }
     auto *dl = new DownloadSession();
-    dl->mgr = this;
+    ctx->addRef();
+    dl->ctx = ctx;
     dl->transferId = tid;
     dl->targetPath = normalizeWinFsPath(rawPath);
     if (const JsonVal *ov = msg.get("offset");
@@ -2898,13 +3084,14 @@ public:
       dl->hasReqLength = true;
       dl->reqLength = static_cast<uint64_t>(lv->numVal);
     }
-    InitializeCriticalSection(&dl->crCs);
     dl->crEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     downloads.push_back(dl);
     LeaveCriticalSection(&mapCs);
 
+    dl->addRef();
     dl->hThread = CreateThread(nullptr, 0, downloadWorkerProc, dl, 0, nullptr);
     if (!dl->hThread) {
+      dl->release();
       EnterCriticalSection(&mapCs);
       for (size_t i = 0; i < downloads.size(); ++i) {
         if (downloads[i] == dl) {
@@ -2913,9 +3100,7 @@ public:
         }
       }
       LeaveCriticalSection(&mapCs);
-      CloseHandle(dl->crEvent);
-      DeleteCriticalSection(&dl->crCs);
-      delete dl;
+      dl->release();
       sendFtError(tid, "Failed starting download worker thread");
     }
   }
@@ -2976,9 +3161,8 @@ public:
       UploadSession *u = uploads[i];
       if (u->hThread && WaitForSingleObject(u->hThread, 0) == WAIT_OBJECT_0) {
         CloseHandle(u->hThread);
-        CloseHandle(u->qEvent);
-        DeleteCriticalSection(&u->qCs);
-        delete u;
+        u->hThread = nullptr;
+        u->release();
         uploads.erase(uploads.begin() + i);
       } else {
         ++i;
@@ -2988,9 +3172,8 @@ public:
       DownloadSession *d = downloads[i];
       if (d->hThread && WaitForSingleObject(d->hThread, 0) == WAIT_OBJECT_0) {
         CloseHandle(d->hThread);
-        CloseHandle(d->crEvent);
-        DeleteCriticalSection(&d->crCs);
-        delete d;
+        d->hThread = nullptr;
+        d->release();
         downloads.erase(downloads.begin() + i);
       } else {
         ++i;
@@ -3000,7 +3183,7 @@ public:
   }
 
   void stopAll() {
-    InterlockedExchange(&stopFlag, 1);
+    if (ctx) InterlockedExchange(&ctx->stopFlag, 1);
     std::vector<HANDLE> waitHandles;
     EnterCriticalSection(&mapCs);
     for (auto *u : uploads) {
@@ -3017,24 +3200,33 @@ public:
     }
     LeaveCriticalSection(&mapCs);
     if (!waitHandles.empty()) {
-      WaitForMultipleObjects(static_cast<DWORD>(waitHandles.size()),
-                             waitHandles.data(), TRUE, 10000);
+      DWORD wr = WaitForMultipleObjects(static_cast<DWORD>(waitHandles.size()),
+                                        waitHandles.data(), TRUE, 10000);
+      if (wr == WAIT_TIMEOUT && ctx) {
+        EnterCriticalSection(&ctx->wsCs);
+        ctx->ws = nullptr;
+        LeaveCriticalSection(&ctx->wsCs);
+      }
+    } else if (ctx) {
+      EnterCriticalSection(&ctx->wsCs);
+      ctx->ws = nullptr;
+      LeaveCriticalSection(&ctx->wsCs);
     }
     EnterCriticalSection(&mapCs);
     for (auto *u : uploads) {
-      if (u->hThread)
+      if (u->hThread) {
         CloseHandle(u->hThread);
-      CloseHandle(u->qEvent);
-      DeleteCriticalSection(&u->qCs);
-      delete u;
+        u->hThread = nullptr;
+      }
+      u->release();
     }
     uploads.clear();
     for (auto *d : downloads) {
-      if (d->hThread)
+      if (d->hThread) {
         CloseHandle(d->hThread);
-      CloseHandle(d->crEvent);
-      DeleteCriticalSection(&d->crCs);
-      delete d;
+        d->hThread = nullptr;
+      }
+      d->release();
     }
     downloads.clear();
     LeaveCriticalSection(&mapCs);
@@ -3043,7 +3235,11 @@ public:
 private:
   static DWORD WINAPI uploadWorkerProc(LPVOID param) {
     auto *up = static_cast<UploadSession *>(param);
-    WinVftManager *mgr = up->mgr;
+    struct UpRel {
+      UploadSession *s;
+      ~UpRel() { if (s) s->release(); }
+    } rel{up};
+    SharedVftCtx *ctx = up->ctx;
 
     auto cleanupPart = [&]() {
       if (up->hHash) {
@@ -3066,7 +3262,7 @@ private:
     if (tAttr != INVALID_FILE_ATTRIBUTES &&
         ((tAttr & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
          (tAttr & FILE_ATTRIBUTE_REPARSE_POINT) != 0)) {
-      mgr->sendFtError(up->transferId,
+      ctx->sendFtErrorSafe(up->transferId,
                        "Target path is a directory or reparse point");
       return 1;
     }
@@ -3081,7 +3277,7 @@ private:
         up->partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (up->hFile == INVALID_HANDLE_VALUE) {
-      mgr->sendFtError(up->transferId,
+      ctx->sendFtErrorSafe(up->transferId,
                        "Failed creating staging part file (Win32 " +
                            fmtInt(GetLastError()) + ")");
       return 1;
@@ -3092,13 +3288,12 @@ private:
         BCryptCreateHash(up->hAlg, &up->hHash, nullptr, 0, nullptr, 0, 0) !=
             0) {
       cleanupPart();
-      mgr->sendFtError(up->transferId,
+      ctx->sendFtErrorSafe(up->transferId,
                        "Failed initializing SHA-256 hash provider");
       return 1;
     }
 
-    if (!mgr->ws ||
-        !mgr->ws->sendText(
+    if (!ctx->sendTextSafe(
             "{\"type\":\"ft_ack\",\"transferId\":\"" +
             jsonEscape(up->transferId) + "\",\"ok\":true,\"chunkSize\":" +
             fmtInt(up->chunkSize) + ",\"credits\":8,\"creditBytes\":" +
@@ -3115,8 +3310,7 @@ private:
 
     for (;;) {
       if (InterlockedCompareExchange(&up->cancelled, 0, 0) != 0 ||
-          InterlockedCompareExchange(&mgr->stopFlag, 0, 0) != 0 || !mgr->ws ||
-          !mgr->ws->isConnected()) {
+          ctx->isStopped() || !ctx->isWsConnected()) {
         cleanupPart();
         return 1;
       }
@@ -3145,7 +3339,7 @@ private:
         DWORD wr = WaitForSingleObject(up->qEvent, 45000);
         if (wr == WAIT_TIMEOUT) {
           cleanupPart();
-          mgr->sendFtError(up->transferId,
+          ctx->sendFtErrorSafe(up->transferId,
                            "VFT1 upload timed out waiting for data");
           return 1;
         }
@@ -3155,14 +3349,14 @@ private:
       for (const auto &ch : batch) {
         if (ch.seq != expectedSeq || ch.offset != expectedOffset) {
           cleanupPart();
-          mgr->sendFtError(up->transferId, "Out-of-order VFT1 upload chunk");
+          ctx->sendFtErrorSafe(up->transferId, "Out-of-order VFT1 upload chunk");
           return 1;
         }
         if (!ch.payload.empty()) {
           if (!writeBytesWithHandle(up->hFile, ch.payload.data(),
                                     ch.payload.size())) {
             cleanupPart();
-            mgr->sendFtError(up->transferId,
+            ctx->sendFtErrorSafe(up->transferId,
                              "Disk write error during VFT1 upload (Win32 " +
                                  fmtInt(GetLastError()) + ")");
             return 1;
@@ -3172,7 +3366,7 @@ private:
                                  const_cast<char *>(ch.payload.data())),
                              static_cast<ULONG>(ch.payload.size()), 0) != 0) {
             cleanupPart();
-            mgr->sendFtError(up->transferId,
+            ctx->sendFtErrorSafe(up->transferId,
                              "SHA-256 hash update failed during VFT1 upload");
             return 1;
           }
@@ -3185,7 +3379,7 @@ private:
       }
 
       if (uncreditedChunks >= 2 || uncreditedBytes >= 512 * 1024) {
-        mgr->ws->sendText("{\"type\":\"ft_credit\",\"transferId\":\"" +
+        ctx->sendTextSafe("{\"type\":\"ft_credit\",\"transferId\":\"" +
                           jsonEscape(up->transferId) +
                           "\",\"credits\":" + fmtInt(uncreditedChunks) +
                           ",\"creditBytes\":" + fmtUint64(uncreditedBytes) +
@@ -3198,7 +3392,7 @@ private:
         if ((hasFinBytes && finBytes != bytesWritten) ||
             (hasFinChunks && finChunks != expectedSeq)) {
           cleanupPart();
-          mgr->sendFtError(
+          ctx->sendFtErrorSafe(
               up->transferId,
               "VFT1 upload byte/chunk count mismatch on ft_finish");
           return 1;
@@ -3206,14 +3400,14 @@ private:
         std::string actualSha;
         if (!finishSha256Hex(up->hAlg, up->hHash, actualSha)) {
           cleanupPart();
-          mgr->sendFtError(up->transferId,
+          ctx->sendFtErrorSafe(up->transferId,
                            "Failed finalizing VFT1 upload SHA-256");
           return 1;
         }
         if ((!up->expectedSha256.empty() && actualSha != up->expectedSha256) ||
             (!finSha.empty() && actualSha != finSha)) {
           cleanupPart();
-          mgr->sendFtError(up->transferId, "VFT1 upload SHA-256 mismatch");
+          ctx->sendFtErrorSafe(up->transferId, "VFT1 upload SHA-256 mismatch");
           return 1;
         }
         FlushFileBuffers(up->hFile);
@@ -3223,12 +3417,12 @@ private:
                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
           DWORD mErr = GetLastError();
           DeleteFileW(up->partPath.c_str());
-          mgr->sendFtError(up->transferId,
+          ctx->sendFtErrorSafe(up->transferId,
                            "Failed replacing destination file (Win32 " +
                                fmtInt(mErr) + ")");
           return 1;
         }
-        mgr->ws->sendText(
+        ctx->sendTextSafe(
             "{\"type\":\"ft_complete\",\"transferId\":\"" +
             jsonEscape(up->transferId) +
             "\",\"ok\":true,\"bytesWritten\":" + fmtUint64(bytesWritten) +
@@ -3240,14 +3434,18 @@ private:
 
   static DWORD WINAPI downloadWorkerProc(LPVOID param) {
     auto *dl = static_cast<DownloadSession *>(param);
-    WinVftManager *mgr = dl->mgr;
+    struct DlRel {
+      DownloadSession *s;
+      ~DlRel() { if (s) s->release(); }
+    } rel{dl};
+    SharedVftCtx *ctx = dl->ctx;
 
     HANDLE hFile =
         CreateFileW(dl->targetPath.c_str(), GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                     FILE_FLAG_SEQUENTIAL_SCAN | FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
-      mgr->sendFtError(dl->transferId,
+      ctx->sendFtErrorSafe(dl->transferId,
                        "Cannot open remote file for reading (Win32 " +
                            fmtInt(GetLastError()) + ")");
       return 1;
@@ -3259,7 +3457,7 @@ private:
         (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
         !GetFileSizeEx(hFile, &fileSz) || fileSz.QuadPart < 0) {
       CloseHandle(hFile);
-      mgr->sendFtError(dl->transferId,
+      ctx->sendFtErrorSafe(dl->transferId,
                        "Target path is not a readable regular file");
       return 1;
     }
@@ -3275,7 +3473,7 @@ private:
       li.QuadPart = static_cast<LONGLONG>(startOff);
       if (!SetFilePointerEx(hFile, li, nullptr, FILE_BEGIN)) {
         CloseHandle(hFile);
-        mgr->sendFtError(dl->transferId, "Failed seeking file offset");
+        ctx->sendFtErrorSafe(dl->transferId, "Failed seeking file offset");
         return 1;
       }
     }
@@ -3290,12 +3488,12 @@ private:
       if (hAlg)
         BCryptCloseAlgorithmProvider(hAlg, 0);
       CloseHandle(hFile);
-      mgr->sendFtError(dl->transferId,
+      ctx->sendFtErrorSafe(dl->transferId,
                        "Failed initializing SHA-256 hash provider");
       return 1;
     }
 
-    if (!mgr->ws || !mgr->ws->sendText(
+    if (!ctx->sendTextSafe(
                         "{\"type\":\"ft_meta\",\"transferId\":\"" +
                         jsonEscape(dl->transferId) +
                         "\",\"ok\":true,\"size\":" + fmtUint64(sliceSize) +
@@ -3313,13 +3511,13 @@ private:
       CloseHandle(hFile);
       std::string emptySha;
       finishSha256Hex(hAlg, hHash, emptySha);
-      mgr->ws->sendText("{\"type\":\"ft_complete\",\"transferId\":\"" +
+      ctx->sendTextSafe("{\"type\":\"ft_complete\",\"transferId\":\"" +
                         jsonEscape(dl->transferId) +
                         "\",\"ok\":true,\"totalBytes\":0,\"sha256\":\"" +
                         emptySha + "\"}");
       std::vector<uint8_t> eofFrame =
           encodeVftFrame(dl->transferId, 0x01, 0, startOff, nullptr, 0);
-      mgr->ws->sendBinary(eofFrame.data(), eofFrame.size());
+      ctx->sendBinarySafe(eofFrame.data(), eofFrame.size());
       return 0;
     }
 
@@ -3330,8 +3528,7 @@ private:
 
     while (sentBytes < sliceSize) {
       if (InterlockedCompareExchange(&dl->cancelled, 0, 0) != 0 ||
-          InterlockedCompareExchange(&mgr->stopFlag, 0, 0) != 0 || !mgr->ws ||
-          !mgr->ws->isConnected()) {
+          ctx->isStopped() || !ctx->isWsConnected()) {
         if (hHash)
           BCryptDestroyHash(hHash);
         if (hAlg)
@@ -3359,7 +3556,7 @@ private:
           if (hAlg)
             BCryptCloseAlgorithmProvider(hAlg, 0);
           CloseHandle(hFile);
-          mgr->sendFtError(dl->transferId,
+          ctx->sendFtErrorSafe(dl->transferId,
                            "VFT1 download timed out waiting for ft_credit");
           return 1;
         }
@@ -3375,7 +3572,7 @@ private:
         if (hAlg)
           BCryptCloseAlgorithmProvider(hAlg, 0);
         CloseHandle(hFile);
-        mgr->sendFtError(dl->transferId,
+        ctx->sendFtErrorSafe(dl->transferId,
                          "Unexpected read failure during VFT1 download");
         return 1;
       }
@@ -3386,7 +3583,7 @@ private:
         if (hAlg)
           BCryptCloseAlgorithmProvider(hAlg, 0);
         CloseHandle(hFile);
-        mgr->sendFtError(dl->transferId,
+        ctx->sendFtErrorSafe(dl->transferId,
                          "SHA-256 hash update failed during VFT1 download");
         return 1;
       }
@@ -3402,7 +3599,7 @@ private:
 
       std::vector<uint8_t> frame = encodeVftFrame(
           dl->transferId, 0, seq, curOffset, readBuf.data(), got);
-      if (!mgr->ws->sendBinary(frame.data(), frame.size())) {
+      if (!ctx->sendBinarySafe(frame.data(), frame.size())) {
         if (hHash)
           BCryptDestroyHash(hHash);
         if (hAlg)
@@ -3418,11 +3615,11 @@ private:
     CloseHandle(hFile);
     std::string finalSha;
     if (!finishSha256Hex(hAlg, hHash, finalSha)) {
-      mgr->sendFtError(dl->transferId,
+      ctx->sendFtErrorSafe(dl->transferId,
                        "Failed finalizing VFT1 download SHA-256");
       return 1;
     }
-    mgr->ws->sendText("{\"type\":\"ft_complete\",\"transferId\":\"" +
+    ctx->sendTextSafe("{\"type\":\"ft_complete\",\"transferId\":\"" +
                       jsonEscape(dl->transferId) +
                       "\",\"ok\":true,\"totalBytes\":" + fmtUint64(sentBytes) +
                       ",\"sha256\":\"" + finalSha + "\"}");
@@ -3449,11 +3646,28 @@ static bool isValidLowerHex64Win(const std::string &s) {
   return true;
 }
 
-static JsonVal preparePrivacyModeMessage(const JsonVal &msg,
+static JsonVal stripLocalVideoPathFromPrivacyMsg(const JsonVal &msg) {
+  const JsonVal *th = msg.get("holdTheme");
+  if (!th || th->type != JsonVal::J_OBJ || !th->get("localVideoPath"))
+    return msg;
+  JsonVal out = msg;
+  JsonVal thClean;
+  thClean.type = JsonVal::J_OBJ;
+  for (const auto &kv : th->objVal) {
+    if (kv.first == "localVideoPath")
+      continue;
+    thClean.setObj(kv.first, kv.second);
+  }
+  out.setObj("holdTheme", std::move(thClean));
+  return out;
+}
+
+static JsonVal preparePrivacyModeMessage(const JsonVal &rawMsg,
                                            const std::string &srv,
                                            const std::string &tok,
                                            const std::wstring &selfDir,
                                            bool allowSelfSigned) {
+  JsonVal msg = stripLocalVideoPathFromPrivacyMsg(rawMsg);
   if (!msg.getBool("blankScreen", false))
     return msg;
   const JsonVal *th = msg.get("holdTheme");
@@ -4148,6 +4362,7 @@ static void WINAPI serviceMain(DWORD, LPWSTR *) {
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
   int argc = 0;
   LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   if (argc >= 8 && _wcsicmp(argv[1], L"--media-helper") == 0) {
@@ -4240,6 +4455,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
   }
 
   if (userMode) {
+    InterlockedExchange(&g_isUserMode, 1);
     runWorkerLoop(qsDirArg);
     return 0;
   }

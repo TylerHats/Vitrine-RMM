@@ -780,6 +780,12 @@ function redactBackupTargetSecrets(
 ): string {
   if (!text) return text;
   const secrets = new Set<string>();
+  const addSecretVariants = (plain: string | null | undefined) => {
+    if (!plain || plain.length < 4) return;
+    secrets.add(plain);
+    const enc = encodeURIComponent(plain);
+    if (enc !== plain && enc.length >= 4) secrets.add(enc);
+  };
   const isBackupTask = taskType === 'backup_job' || Boolean(payload.backupJobId || payload.jobId);
   if (isBackupTask) {
     try {
@@ -794,23 +800,35 @@ function redactBackupTargetSecrets(
             .all()) as Array<{ secret_encrypted?: string; restic_password_encrypted?: string }>;
       for (const r of rows) {
         for (const enc of [r.secret_encrypted, r.restic_password_encrypted]) {
-          if (enc) {
-            const plain = decryptVaultSecret(enc);
-            if (plain && plain.length >= 8) secrets.add(plain);
-          }
+          if (enc) addSecretVariants(decryptVaultSecret(enc));
         }
       }
     } catch {}
   }
   if (typeof payload.resticPasswordEncrypted === 'string' && payload.resticPasswordEncrypted) {
-    const plain = decryptVaultSecret(payload.resticPasswordEncrypted);
-    if (plain && plain.length >= 8) secrets.add(plain);
+    addSecretVariants(decryptVaultSecret(payload.resticPasswordEncrypted));
   }
-  if (payload.encryptedEnv && typeof payload.encryptedEnv === 'object' && !Array.isArray(payload.encryptedEnv)) {
+  if (typeof payload.adminPasswordEncrypted === 'string' && payload.adminPasswordEncrypted) {
+    addSecretVariants(decryptVaultSecret(payload.adminPasswordEncrypted));
+  }
+  if (typeof payload.encryptedEnv === 'string' && payload.encryptedEnv) {
+    try {
+      const decEnv = decryptVaultSecret(payload.encryptedEnv);
+      if (decEnv) {
+        const parsedEnv = JSON.parse(decEnv);
+        if (parsedEnv && typeof parsedEnv === 'object' && !Array.isArray(parsedEnv)) {
+          for (const [k, v] of Object.entries(parsedEnv)) {
+            if (typeof v === 'string' && v && /(PASS|SECRET|TOKEN|KEY|PW|CRED)/i.test(k)) {
+              addSecretVariants(v);
+            }
+          }
+        }
+      }
+    } catch {}
+  } else if (payload.encryptedEnv && typeof payload.encryptedEnv === 'object' && !Array.isArray(payload.encryptedEnv)) {
     for (const [k, v] of Object.entries(payload.encryptedEnv)) {
-      if (typeof v === 'string' && v && /(PASS|SECRET|TOKEN|KEY|PW)/i.test(k)) {
-        const plain = decryptVaultSecret(v);
-        if (plain && plain.length >= 8) secrets.add(plain);
+      if (typeof v === 'string' && v && /(PASS|SECRET|TOKEN|KEY|PW|CRED)/i.test(k)) {
+        addSecretVariants(decryptVaultSecret(v));
       }
     }
   }
@@ -847,12 +865,6 @@ function parseResticSummaryOutput(stdout: string): {
     }
   }
 
-  if (bytesProcessed === null) {
-    const bytesDigits = trailingDigits(stdout);
-    if (bytesDigits) {
-      bytesProcessed = Number(bytesDigits);
-    }
-  }
   return { bytesProcessed, snapshotId };
 }
 

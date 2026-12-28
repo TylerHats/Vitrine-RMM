@@ -1,6 +1,7 @@
 import ApplicationServices
 import AVFoundation
 import Cocoa
+import CommonCrypto
 import CoreGraphics
 import CoreImage
 import CoreMedia
@@ -243,6 +244,7 @@ final class MacPrivacyController {
 
   private let stateLock = NSLock()
   private var blockInputEnabled = false
+  private var inputBlockerStarting = false
   private var eventTap: CFMachPort?
   private var tapSource: CFRunLoopSource?
   private var tapRunLoop: CFRunLoop?
@@ -271,10 +273,16 @@ final class MacPrivacyController {
   private func updateInputBlocker(enabled: Bool) {
     stateLock.lock()
     blockInputEnabled = enabled
-    if enabled && eventTap == nil {
+    if enabled && eventTap == nil && !inputBlockerStarting {
+      inputBlockerStarting = true
       stateLock.unlock()
       let thread = Thread { [weak self] in
         guard let self = self else { return }
+        defer {
+          self.stateLock.lock()
+          self.inputBlockerStarting = false
+          self.stateLock.unlock()
+        }
         let blockedTypes: [CGEventType] = [
           .keyDown, .keyUp, .flagsChanged,
           .leftMouseDown, .leftMouseUp, .leftMouseDragged,
@@ -385,6 +393,27 @@ final class MacPrivacyController {
     return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
   }
 
+  private static func isSafeHoldThemeVideoPath(_ rawPath: String) -> Bool {
+    guard !rawPath.isEmpty, rawPath.hasPrefix("/"), !rawPath.contains("..") else { return false }
+    let fileUrl = URL(fileURLWithPath: rawPath)
+    let resolved = fileUrl.resolvingSymlinksInPath().path
+    var st = stat()
+    guard Darwin.lstat(rawPath, &st) == 0,
+          (st.st_mode & S_IFMT) == S_IFREG,
+          (st.st_mode & S_IFMT) != S_IFLNK else {
+      return false
+    }
+    let filename = URL(fileURLWithPath: resolved).lastPathComponent.lowercased()
+    guard filename.hasPrefix("hold-theme-"),
+          (filename.hasSuffix(".mp4") || filename.hasSuffix(".webm")) else {
+      return false
+    }
+    let uid = getuid()
+    return resolved.hasPrefix("/tmp/vt-cap-\(uid)/") ||
+           resolved.hasPrefix("/private/tmp/vt-cap-\(uid)/") ||
+           resolved.contains("/hold-themes/")
+  }
+
   private func updateBlankOverlay(enabled: Bool, holdTheme: [String: Any]?) {
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
@@ -405,7 +434,7 @@ final class MacPrivacyController {
       let playAudio = (holdTheme?["playAudio"] as? Bool) ?? false
       let loopVideo = (holdTheme?["loopVideo"] as? Bool) ?? true
       let showMessageOverlay = (holdTheme?["showMessageOverlay"] as? Bool) ?? true
-      let hasVideoFile = (mode == "video" && !localVideoPath.isEmpty && FileManager.default.fileExists(atPath: localVideoPath))
+      let hasVideoFile = (mode == "video" && Self.isSafeHoldThemeVideoPath(localVideoPath))
 
       let screens = NSScreen.screens
       for (idx, screen) in screens.enumerated() {
@@ -715,6 +744,10 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
             break
           }
           lineBuf.append(readBuf, count: n)
+          if lineBuf.count > 65536 {
+            lineBuf.removeAll(keepingCapacity: false)
+            continue
+          }
           while let nl = lineBuf.firstIndex(of: 0x0A) {
             let lineData = lineBuf.subdata(in: 0..<nl)
             lineBuf.removeSubrange(0...nl)
@@ -1392,17 +1425,16 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
       return
     }
 
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
-    let bmpInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-    guard let cpuCtx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bpr, space: colorSpace, bitmapInfo: bmpInfo),
-          let frameImg = cpuCtx.makeImage() else { return }
-
     stopLock.lock()
     hasDeliveredValidScFrame = true
     stopLock.unlock()
     if wantH264 && (w & 1) == 0 && (h & 1) == 0 && sendPixelBufferH264(pixBuf, width: w, height: h) {
       return
     }
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bmpInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+    guard let cpuCtx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bpr, space: colorSpace, bitmapInfo: bmpInfo),
+          let frameImg = cpuCtx.makeImage() else { return }
     if !sendCgImagePacket(frameImg, maxWidth: curMw, quality: curQual) {
       handleFailure(code: 0)
     }
@@ -1879,7 +1911,10 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
     guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
       return nil
     }
-    let h = String(format: "%08llx", UInt64(bitPattern: Int64(baseDir.path.hashValue)))
+    let pathBytes = Array(baseDir.path.utf8)
+    var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+    CC_SHA256(pathBytes, CC_LONG(pathBytes.count), &digest)
+    let h = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     return caches.appendingPathComponent("vitrine-seen-inbox-\(h).json")
   }
 
@@ -2019,14 +2054,11 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
     }
 
     let uid = getuid()
-    let capPrefix = "/tmp/vt-cap-\(uid)/"
     let privCapPrefix = "/private/tmp/vt-cap-\(uid)/"
-    let outboxDir = baseDir.appendingPathComponent("tray/outbox").resolvingSymlinksInPath().path
     let sockUrl = URL(fileURLWithPath: sockPath)
     let resolvedSock = sockUrl.deletingLastPathComponent().resolvingSymlinksInPath().path + "/" + sockUrl.lastPathComponent
     guard sockPath.utf8.count < 100,
-          (sockPath.hasPrefix(capPrefix) || resolvedSock.hasPrefix(capPrefix) ||
-           resolvedSock.hasPrefix(privCapPrefix) || resolvedSock.hasPrefix(outboxDir + "/")) else {
+          resolvedSock.hasPrefix(privCapPrefix) else {
       return
     }
 

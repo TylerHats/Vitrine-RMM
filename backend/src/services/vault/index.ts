@@ -134,22 +134,38 @@ export function getVaultMasterKey(): Buffer {
   return cachedMasterKey;
 }
 
+let cachedSubkeysMasterHex = '';
+const cachedSubkeys = new Map<string, Buffer>();
+
 export function reloadVaultMasterKey(): Buffer {
   cachedMasterKey = null;
   cachedEnvLegacySaltKey = null;
+  cachedSubkeysMasterHex = '';
+  cachedSubkeys.clear();
   return getVaultMasterKey();
 }
 
 export function deriveVaultSubkey(info: string, length = 32): Buffer {
-  return Buffer.from(
+  const master = getVaultMasterKey();
+  const masterHex = master.toString('hex');
+  if (cachedSubkeysMasterHex !== masterHex) {
+    cachedSubkeys.clear();
+    cachedSubkeysMasterHex = masterHex;
+  }
+  const cacheKey = `${length}:${info}`;
+  const hit = cachedSubkeys.get(cacheKey);
+  if (hit) return Buffer.from(hit);
+  const derived = Buffer.from(
     crypto.hkdfSync(
       'sha256',
-      getVaultMasterKey(),
+      master,
       Buffer.from('vitrine-vault-hkdf-v1', 'utf8'),
       Buffer.from(info, 'utf8'),
       length
     )
   );
+  if (cachedSubkeys.size < 128) cachedSubkeys.set(cacheKey, derived);
+  return Buffer.from(derived);
 }
 
 function parseIpv6ToWords(ip: string): number[] | null {

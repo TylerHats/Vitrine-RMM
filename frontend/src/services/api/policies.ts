@@ -120,8 +120,17 @@ export async function fetchScripts(tenantId?: string): Promise<ScriptItem[]> {
 }
 
 export async function createScript(
-  script: Partial<ScriptItem>
-): Promise<{ success: boolean; id: string; mfaRequired?: boolean; error?: string }> {
+  script: Partial<ScriptItem> & { change_note?: string }
+): Promise<{
+  success: boolean;
+  id: string;
+  script?: ScriptItem;
+  approvalRequired?: boolean;
+  approvalRequest?: import('../../types/index.js').ApprovalRequest;
+  mfaRequired?: boolean;
+  message?: string;
+  error?: string;
+}> {
   return requestJson('/scripts', {
     method: 'POST',
     body: JSON.stringify(script),
@@ -131,8 +140,20 @@ export async function createScript(
 
 export async function updateScript(
   id: string,
-  updates: Partial<ScriptItem>
-): Promise<{ success: boolean; mfaRequired?: boolean; error?: string }> {
+  updates: Partial<ScriptItem> & {
+    change_note?: string;
+    approvalRequestId?: string;
+    soloSuperAdminBreakGlass?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  script?: ScriptItem;
+  approvalRequired?: boolean;
+  approvalRequest?: import('../../types/index.js').ApprovalRequest;
+  mfaRequired?: boolean;
+  message?: string;
+  error?: string;
+}> {
   return requestJson(`/scripts/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: JSON.stringify(updates),
@@ -150,14 +171,24 @@ export async function deleteScript(id: string): Promise<{ success: boolean; mfaR
 export async function runScript(
   scriptId: string,
   deviceIds: string[],
-  options?: { params?: Record<string, string>; runAs?: 'system' | 'user'; smartGroupId?: string }
+  options?: {
+    params?: Record<string, string>;
+    runAs?: 'system' | 'user';
+    smartGroupId?: string;
+    approvalRequestId?: string;
+    soloSuperAdminBreakGlass?: boolean;
+  }
 ): Promise<{
   success: boolean;
   dispatchedCount: number;
   executionId: string;
+  output?: string;
   results?: Array<{ deviceId: string; hostname: string; status: string; output: string }>;
   executions?: Array<{ executionId: string; deviceId: string; hostname: string; status: string }>;
   running?: boolean;
+  approvalRequired?: boolean;
+  approvalRequest?: import('../../types/index.js').ApprovalRequest;
+  message?: string;
   mfaRequired?: boolean;
   error?: string;
 }> {
@@ -167,7 +198,9 @@ export async function runScript(
       deviceIds,
       params: options?.params,
       runAs: options?.runAs,
-      ...(options?.smartGroupId ? { smartGroupId: options.smartGroupId } : {})
+      ...(options?.smartGroupId ? { smartGroupId: options.smartGroupId } : {}),
+      ...(options?.approvalRequestId ? { approvalRequestId: options.approvalRequestId } : {}),
+      ...(options?.soloSuperAdminBreakGlass ? { soloSuperAdminBreakGlass: true } : {})
     }),
     returnErrorPayload: true
   });
@@ -541,7 +574,7 @@ export async function uploadPolicyHoldThemeVideo(
     body: file,
     headers: {
       'Content-Type': 'application/octet-stream',
-      'X-Filename': file.name
+      'X-Filename': encodeURIComponent(file.name)
     },
     returnErrorPayload: true,
     timeoutMs: 90000

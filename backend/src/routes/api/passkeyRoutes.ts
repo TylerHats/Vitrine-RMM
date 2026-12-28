@@ -8,6 +8,7 @@ import {
   setSessionCookie,
   grantSessionStepUpMfa
 } from '../../services/auth/index.js';
+import { requireStepUpMfaIfEnforced } from './middleware.js';
 import {
   arePasskeysEnabled,
   beginPasskeyRegistration,
@@ -98,10 +99,13 @@ export function registerPasskeyRoutes(server: FastifyInstance): void {
     };
   });
 
-  // Authenticated: begin registering a new passkey
+  // Authenticated: begin registering a new passkey (Step-Up MFA required)
   server.post('/api/auth/passkey/register/options', async (request, reply) => {
     if (!request.auth || request.auth.isApiKey) {
       return reply.status(403).send({ error: 'Interactive user session required.' });
+    }
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
     }
     try {
       const result = await beginPasskeyRegistration(request, request.auth.user);
@@ -111,10 +115,13 @@ export function registerPasskeyRoutes(server: FastifyInstance): void {
     }
   });
 
-  // Authenticated: finish registering a passkey
+  // Authenticated: finish registering a passkey (Step-Up MFA required)
   server.post('/api/auth/passkey/register/verify', async (request, reply) => {
     if (!request.auth || request.auth.isApiKey) {
       return reply.status(403).send({ error: 'Interactive user session required.' });
+    }
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
     }
     const body = (request.body || {}) as {
       challengeId?: string;
@@ -153,10 +160,13 @@ export function registerPasskeyRoutes(server: FastifyInstance): void {
     return { success: true };
   });
 
-  // Authenticated: delete a passkey
+  // Authenticated: delete a passkey (Step-Up MFA required)
   server.delete('/api/auth/passkey/credentials/:id', async (request, reply) => {
     if (!request.auth || request.auth.isApiKey) {
       return reply.status(403).send({ error: 'Interactive user session required.' });
+    }
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
     }
     const params = request.params as { id: string };
     const ok = deleteUserPasskey(request.auth.user.id, params.id);

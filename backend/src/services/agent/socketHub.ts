@@ -320,6 +320,10 @@ export class AgentSocketHub {
       if (dl.deviceId === devId) {
         this.activeDownloads.delete(tid);
         if (dl.idleTimer) clearTimeout(dl.idleTimer);
+        if (dl.eofTimer) {
+          clearTimeout(dl.eofTimer);
+          dl.eofTimer = null;
+        }
         const err = new VftTransferError(reason, !dl.metaReceived);
         dl.onMetaReject?.(err);
         if (!dl.finished) {
@@ -776,7 +780,7 @@ export class AgentSocketHub {
     const query = (req.query || {}) as Record<string, string>;
     const token = String(req.headers['x-vitrine-agent-token'] || '').trim();
     const deviceIdHint = String(req.headers['x-vitrine-device-id'] || query.deviceId || '').trim();
-    const failIp = String(req.ip || req.socket?.remoteAddress || 'unknown').trim() || 'unknown';
+    const failIp = this.resolveClientIp(req);
 
     if (this.isAuthFailureRateLimited(failIp)) {
       try {
@@ -1073,9 +1077,12 @@ export class AgentSocketHub {
             session.osType = msg.osType.trim().toLowerCase();
           }
           if (Array.isArray(msg.capabilities)) {
-            for (const c of msg.capabilities) {
-              if (typeof c === 'string' && c.trim()) {
-                session.capabilities.add(c.trim().toLowerCase());
+            for (const c of msg.capabilities.slice(0, 64)) {
+              if (typeof c === 'string') {
+                const cleanCap = c.trim().toLowerCase().slice(0, 64);
+                if (cleanCap && session.capabilities.size < 64) {
+                  session.capabilities.add(cleanCap);
+                }
               }
             }
           }
@@ -1129,10 +1136,13 @@ export class AgentSocketHub {
               .prepare('SELECT * FROM agent_tasks WHERE id = ? AND device_id = ?')
               .get(taskId, dev.id) as any;
             if (taskRow && (taskRow.status === 'queued' || taskRow.status === 'dispatched')) {
+              const MAX_TASK_OUT = 2 * 1024 * 1024;
+              const safeStdout = typeof msg.stdout === 'string' ? msg.stdout.slice(0, MAX_TASK_OUT) : '';
+              const safeStderr = typeof msg.stderr === 'string' ? msg.stderr.slice(0, MAX_TASK_OUT) : '';
               processAgentTaskResult(taskRow, {
                 exitCode: Number(msg.exitCode ?? 0),
-                stdout: typeof msg.stdout === 'string' ? msg.stdout : '',
-                stderr: typeof msg.stderr === 'string' ? msg.stderr : '',
+                stdout: safeStdout,
+                stderr: safeStderr,
                 durationMs: typeof msg.durationMs === 'number' ? msg.durationMs : undefined
               });
             }
@@ -1449,6 +1459,13 @@ export class AgentSocketHub {
       }
 
       return { bytesWritten: bytesSent, sha256: remoteSha || actualSha };
+    } catch (uploadErr) {
+      if (this.sessions.get(deviceId) === sess && sess.socket.readyState === 1) {
+        try {
+          this.sendJson(sess.socket, { type: 'ft_cancel', transferId });
+        } catch {}
+      }
+      throw uploadErr;
     } finally {
       signal?.removeEventListener('abort', onAbort);
       this.activeUploads.delete(transferId);

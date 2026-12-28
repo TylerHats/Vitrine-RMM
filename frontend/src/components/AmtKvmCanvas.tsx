@@ -21,7 +21,12 @@ type RfbPhase =
   | 'server_init_name'
   | 'msg_loop';
 
+const MAX_RFB_RX_BYTES = 32 * 1024 * 1024;
+const MAX_RFB_MSG_LEN = 16 * 1024 * 1024;
+
 function concatU8(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (a.length === 0) return b;
+  if (b.length === 0) return a;
   const out = new Uint8Array(a.length + b.length);
   out.set(a, 0);
   out.set(b, a.length);
@@ -100,6 +105,8 @@ const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({
   const wsRef = useRef<WebSocket | null>(null);
   const fbDimRef = useRef<{ w: number; h: number }>({ w: 800, h: 600 });
   const btnMaskRef = useRef<number>(0);
+  const pendingMouseRef = useRef<{ x: number; y: number; mask: number } | null>(null);
+  const mouseRafRef = useRef<number | null>(null);
 
   const [status, setStatus] = useState<{
     state: string;
@@ -379,6 +386,11 @@ const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({
           } else if (phase === 'sec_fail_len') {
             if (rxBuf.length < 4) return;
             serverInitNameLen = readU32BE(rxBuf, 0);
+            if (serverInitNameLen > MAX_RFB_MSG_LEN) {
+              setStatus((p) => ({ ...p, state: 'error', hasFramebuffer: false, detail: 'RFB security failure message exceeded size limit.' }));
+              ws?.close();
+              return;
+            }
             rxBuf = rxBuf.subarray(4);
             phase = 'sec_fail_msg';
           } else if (phase === 'sec_fail_msg') {
@@ -393,6 +405,11 @@ const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({
             serverInitPendingW = readU16BE(rxBuf, 0);
             serverInitPendingH = readU16BE(rxBuf, 2);
             serverInitNameLen = readU32BE(rxBuf, 20);
+            if (serverInitNameLen > MAX_RFB_MSG_LEN) {
+              setStatus((p) => ({ ...p, state: 'error', hasFramebuffer: false, detail: 'RFB desktop name exceeded size limit.' }));
+              ws?.close();
+              return;
+            }
             rxBuf = rxBuf.subarray(24);
             phase = 'server_init_name';
           } else if (phase === 'server_init_name') {
@@ -437,6 +454,11 @@ const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({
                 // ServerCutText
                 if (rxBuf.length < 8) return;
                 const txtLen = readU32BE(rxBuf, 4);
+                if (txtLen > MAX_RFB_MSG_LEN) {
+                  setStatus((p) => ({ ...p, state: 'error', hasFramebuffer: false, detail: 'RFB clipboard text exceeded size limit.' }));
+                  ws?.close();
+                  return;
+                }
                 if (rxBuf.length < 8 + txtLen) return;
                 rxBuf = rxBuf.subarray(8 + txtLen);
               } else {
@@ -663,8 +685,16 @@ const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({
           }
         } else if (ev.data instanceof ArrayBuffer) {
           const chunk = new Uint8Array(ev.data);
+          if (rxBuf.length + chunk.length > MAX_RFB_RX_BYTES) {
+            setStatus((p) => ({ ...p, state: 'error', hasFramebuffer: false, detail: 'RFB receive buffer exceeded 32 MiB limit.' }));
+            ws?.close();
+            return;
+          }
           rxBuf = concatU8(rxBuf, chunk);
           processRfb();
+          if (rxBuf.byteOffset > 65536 && rxBuf.byteOffset > rxBuf.buffer.byteLength / 2) {
+            rxBuf = rxBuf.slice();
+          }
         }
       };
 
@@ -680,6 +710,7 @@ const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({
       };
 
       ws.onclose = (ev) => {
+        if (wsRef.current === ws) wsRef.current = null;
         if (!cancelled) {
           setStatus((prev) => ({
             ...prev,
@@ -696,6 +727,11 @@ const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({
 
     return () => {
       cancelled = true;
+      if (mouseRafRef.current !== null) {
+        cancelAnimationFrame(mouseRafRef.current);
+        mouseRafRef.current = null;
+      }
+      if (wsRef.current === ws) wsRef.current = null;
       try {
         ws?.close();
       } catch {
@@ -765,7 +801,16 @@ const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({
           }}
           onMouseMove={(e) => {
             const pt = toCanvasPoint(e);
-            sendPointer(pt.x, pt.y, btnMaskRef.current);
+            pendingMouseRef.current = { x: pt.x, y: pt.y, mask: btnMaskRef.current };
+            if (mouseRafRef.current === null) {
+              mouseRafRef.current = requestAnimationFrame(() => {
+                mouseRafRef.current = null;
+                if (pendingMouseRef.current) {
+                  sendPointer(pendingMouseRef.current.x, pendingMouseRef.current.y, pendingMouseRef.current.mask);
+                  pendingMouseRef.current = null;
+                }
+              });
+            }
           }}
           onMouseDown={(e) => {
             e.currentTarget.focus();

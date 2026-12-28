@@ -39,5 +39,10 @@ install.sh
 uninstall.sh
 Dockerfile*
 docker-compose*.yml
+backend/tests
+backend/macos-helper
+frontend/README.md
+.gitleaksignore
+vitrine-default.ico
 .vscode
 .idea

@@ -133,23 +133,36 @@ inline bool fillCsprngBytes(uint8_t* dst, size_t len) {
   ::arc4random_buf(dst, len);
   return true;
 #else
-  int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-  size_t off = 0;
-  while (off < len) {
-    ssize_t r = ::read(fd, dst + off, len - off);
+#if defined(__linux__) && defined(SYS_getrandom)
+  size_t grOff = 0;
+  while (grOff < len) {
+    long r = ::syscall(SYS_getrandom, dst + grOff, len - grOff, 0);
     if (r < 0) {
       if (errno == EINTR) continue;
-      ::close(fd);
+      break;  // Fall back to cached /dev/urandom fd on ENOSYS
+    }
+    if (r == 0) break;
+    grOff += static_cast<size_t>(r);
+  }
+  if (grOff == len) return true;
+#endif
+  static std::mutex sUrandomMtx;
+  static int sUrandomFd = -1;
+  std::lock_guard<std::mutex> lk(sUrandomMtx);
+  if (sUrandomFd < 0) {
+    sUrandomFd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (sUrandomFd < 0) return false;
+  }
+  size_t off = 0;
+  while (off < len) {
+    ssize_t r = ::read(sUrandomFd, dst + off, len - off);
+    if (r < 0) {
+      if (errno == EINTR) continue;
       return false;
     }
-    if (r == 0) {
-      ::close(fd);
-      return false;
-    }
+    if (r == 0) return false;
     off += static_cast<size_t>(r);
   }
-  ::close(fd);
   return true;
 #endif
 }
@@ -1550,14 +1563,22 @@ inline HttpResponse readHttpResponseNonBlocking(SocketStream& sock, size_t maxBy
     while (p < body.size()) {
       size_t crlf = body.find("\r\n", p);
       if (crlf == std::string::npos) return resp;
-      size_t chunkSz = static_cast<size_t>(std::strtoul(body.substr(p, crlf - p).c_str(), nullptr, 16));
+      errno = 0;
+      char* endPtr = nullptr;
+      std::string szLine = body.substr(p, crlf - p);
+      unsigned long long parsedChunk = std::strtoull(szLine.c_str(), &endPtr, 16);
+      if (errno == ERANGE || endPtr == szLine.c_str() || parsedChunk > 64ULL * 1024ULL * 1024ULL) {
+        return resp;
+      }
+      size_t chunkSz = static_cast<size_t>(parsedChunk);
       p = crlf + 2;
       if (chunkSz == 0) {
         sawZeroChunk = true;
         break;
       }
-      if (p + chunkSz > body.size()) return resp;
+      if (chunkSz > body.size() - p || decoded.size() + chunkSz > 64U * 1024U * 1024U) return resp;
       decoded.append(body, p, chunkSz);
+      if (body.size() - p - chunkSz < 2) return resp;
       p += chunkSz + 2;
     }
     if (!sawZeroChunk) return resp;

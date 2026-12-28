@@ -2420,14 +2420,15 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
         const localTicketId = `tkt-cond-${crypto.randomUUID()}`;
 
         db.prepare(`
-          INSERT INTO psa_tickets (id, ticket_number, title, description, client_name, device_id, status, priority)
-          VALUES (?, ?, ?, ?, ?, ?, 'Open', ?)
+          INSERT INTO psa_tickets (id, ticket_number, title, description, client_name, tenant_id, device_id, status, priority)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 'Open', ?)
         `).run(
           localTicketId,
           ticketNum,
           fullTitle,
           detail,
           clientName || 'Global MSP',
+          resolvedTenantId || null,
           isAppliance ? null : entityId,
           priority
         );

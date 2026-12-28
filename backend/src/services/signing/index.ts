@@ -1,5 +1,6 @@
 import fs from 'fs';
 import net from 'net';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { execFileSync } from 'child_process';
@@ -273,6 +274,56 @@ export function verifySignedPeAuthenticode(buf: Buffer, originalBuf?: Buffer): {
         valid: false,
         reason: 'Signed PE binary hash failed integrity verification against unsigned original payload.'
       };
+    }
+  }
+
+  // Cryptographically verify PKCS#7 signature and embedded PE Authenticode digest via osslsigncode when available
+  let tmpVerifyDir: string | null = null;
+  try {
+    tmpVerifyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vitrine-pe-verify-'));
+    const tmpPePath = path.join(tmpVerifyDir, 'candidate.exe');
+    fs.writeFileSync(tmpPePath, buf, { mode: 0o600 });
+    let verifyOut = '';
+    let verifyFailed = false;
+    try {
+      verifyOut = execFileSync('osslsigncode', ['verify', '-in', tmpPePath], {
+        timeout: 5000,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') {
+        // osslsigncode not installed in this runtime; structural + cert date + core digest checks already passed
+        verifyOut = '';
+      } else {
+        verifyOut = `${String(err?.stdout || '')}\n${String(err?.stderr || '')}`;
+        verifyFailed = true;
+      }
+    }
+    if (verifyOut) {
+      const sigInvalid = /Signature verification:\s*failed|Message digest mismatch|Calculated message digest.*does not match|Invalid signature/i.test(
+        verifyOut
+      );
+      if (sigInvalid) {
+        return {
+          valid: false,
+          reason: 'Signed PE Authenticode cryptographic signature or message digest verification failed.'
+        };
+      }
+      // Tolerate missing/self-signed CA root chain only when cryptographic signature verification succeeded
+      const cryptoOk = /Signature verification:\s*ok/i.test(verifyOut);
+      if (verifyFailed && !cryptoOk) {
+        return {
+          valid: false,
+          reason: 'Signed PE Authenticode verification failed (unverified or malformed PKCS#7 signature).'
+        };
+      }
+    }
+  } finally {
+    if (tmpVerifyDir) {
+      try {
+        fs.rmSync(tmpVerifyDir, { recursive: true, force: true });
+      } catch {}
     }
   }
 

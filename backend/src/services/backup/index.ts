@@ -710,6 +710,11 @@ function createTarDirectoryExtractStream(
   let paddingRemaining = 0;
   let currentFileHandle: fs.promises.FileHandle | null = null;
   let entryCount = 0;
+  let totalExtractedBytes = 0;
+  const maxTotalExtractedBytes = (() => {
+    const raw = Number(process.env.VITRINE_MAX_BACKUP_EXTRACT_BYTES);
+    return Number.isFinite(raw) && raw >= 64 * 1024 * 1024 ? Math.floor(raw) : 1024 * 1024 * 1024;
+  })();
 
   const closeCurrentHandle = async () => {
     if (currentFileHandle) {
@@ -830,6 +835,10 @@ function createTarDirectoryExtractStream(
           manifestChunks.push(Buffer.from(slice));
         }
         if (currentFileHandle && slice.length > 0) {
+          totalExtractedBytes += slice.length;
+          if (totalExtractedBytes > maxTotalExtractedBytes) {
+            throw new Error(`Tar archive exceeds maximum uncompressed extraction limit (${maxTotalExtractedBytes} bytes).`);
+          }
           await currentFileHandle.write(slice);
         }
         if (fileRemaining === 0) {
@@ -2365,6 +2374,29 @@ export class BackupService {
             });
           } catch {}
         }
+        // Also include uploaded Screen Hold Theme video clips (MP4 / WebM) stored under BRANDING_DIR/hold-themes/
+        const holdThemesBackupDir = path.join(BRANDING_DIR_PATH, 'hold-themes');
+        if (fs.existsSync(holdThemesBackupDir)) {
+          for (const entry of await fs.promises.readdir(holdThemesBackupDir)) {
+            if (!/^ht-[a-zA-Z0-9._-]+\.(mp4|webm)$/.test(entry)) continue;
+            const full = path.join(holdThemesBackupDir, entry);
+            try {
+              const lst = await fs.promises.lstat(full);
+              if (lst.isSymbolicLink() || !lst.isFile() || lst.size < 16 || lst.size > 25 * 1024 * 1024) continue;
+              const headBuf = await this.readFilePrefixAsync(full, 12);
+              const isMp4 = headBuf.length >= 8 && headBuf.subarray(4, 8).toString('ascii') === 'ftyp';
+              const isWebm =
+                headBuf.length >= 4 && headBuf[0] === 0x1a && headBuf[1] === 0x45 && headBuf[2] === 0xdf && headBuf[3] === 0xa3;
+              if (!isMp4 && !isWebm) continue;
+              tarEntries.push({
+                entryPath: `branding/hold-themes/${entry}`,
+                mode: 0o644,
+                filePath: full,
+                size: lst.size
+              });
+            } catch {}
+          }
+        }
       }
 
       const tarStream = new PassThrough({ highWaterMark: 65536 });
@@ -3223,6 +3255,27 @@ export class BackupService {
           const rawImg = fs.readFileSync(srcAsset);
           if (isSafeRasterMagicBytes(rawImg, ext)) {
             writeSafeBrandingAsset(safeAsset, rawImg);
+          }
+        }
+        const extractedHoldThemesDir = path.join(parsed.brandingDirPath, 'hold-themes');
+        if (fs.existsSync(extractedHoldThemesDir)) {
+          const targetHoldThemesDir = path.resolve(BRANDING_DIR_PATH, 'hold-themes');
+          fs.mkdirSync(targetHoldThemesDir, { recursive: true, mode: 0o755 });
+          for (const entry of fs.readdirSync(extractedHoldThemesDir)) {
+            if (!/^ht-[a-zA-Z0-9._-]+\.(mp4|webm)$/.test(entry)) continue;
+            const srcVideo = path.join(extractedHoldThemesDir, entry);
+            const lst = fs.lstatSync(srcVideo);
+            if (lst.isSymbolicLink() || !lst.isFile() || lst.size < 16 || lst.size > 25 * 1024 * 1024) continue;
+            const rawVid = fs.readFileSync(srcVideo);
+            const isMp4 = rawVid.length >= 8 && rawVid.subarray(4, 8).toString('ascii') === 'ftyp';
+            const isWebm =
+              rawVid.length >= 4 && rawVid[0] === 0x1a && rawVid[1] === 0x45 && rawVid[2] === 0xdf && rawVid[3] === 0xa3;
+            if (!isMp4 && !isWebm) continue;
+            const destVideo = path.resolve(targetHoldThemesDir, entry);
+            if (!destVideo.startsWith(targetHoldThemesDir + path.sep)) continue;
+            if (!fs.existsSync(destVideo) || !fs.lstatSync(destVideo).isSymbolicLink()) {
+              writeFileAtomicallySync(destVideo, rawVid, 0o644);
+            }
           }
         }
       } else if (parsed.brandingFiles && typeof parsed.brandingFiles === 'object') {

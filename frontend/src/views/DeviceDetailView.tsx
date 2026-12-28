@@ -557,8 +557,9 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   }, [device.id, device.tenant_id]);
 
   // Fetch backup targets & restic snapshots when backups module enabled
+  // Fetch backup storage targets & Restic snapshots only when compliance tab (which houses backups) is opened
   useEffect(() => {
-    if (!enabledModules.backups) return;
+    if (!enabledModules.backups || activeTab !== 'compliance') return;
     let cancelled = false;
 
     fetchBackupStorageTargets(device.tenant_id)
@@ -584,7 +585,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [device.id, device.tenant_id, enabledModules.backups]);
+  }, [device.id, device.tenant_id, enabledModules.backups, activeTab]);
 
   // Fetch telemetry history only when switching devices or changing timeframe
   useEffect(() => {

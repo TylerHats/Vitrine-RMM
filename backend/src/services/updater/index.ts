@@ -487,7 +487,8 @@ export class SystemUpdaterService {
     }
 
     if (settings.update_create_psa_ticket) {
-      const ticketTitle = `[RMM Maintenance] Vitrine RMM Update Available: ${targetLabel}`;
+      const brandLabel = String((settings as any).brand_name || 'Vitrine RMM').trim() || 'Vitrine RMM';
+      const ticketTitle = `[RMM Maintenance] ${brandLabel} Update Available: ${targetLabel}`;
       const existingTicket = db
         .prepare("SELECT ticket_number FROM psa_tickets WHERE title = ? AND status != 'Resolved' LIMIT 1")
         .get(ticketTitle) as { ticket_number?: string } | undefined;
@@ -504,8 +505,9 @@ export class SystemUpdaterService {
     }
 
     if (settings.update_notify_email) {
+      const brandLabel = String((settings as any).brand_name || 'Vitrine RMM').trim() || 'Vitrine RMM';
       const mailRes = await sendAlertEmailUsingStoredSettings({
-        subject: `[Vitrine RMM] ${notifTitle}`,
+        subject: `[${brandLabel}] ${notifTitle}`,
         headline: notifTitle,
         bodyContent: `${notifBody}\n\nDeployment Mode: ${status.deploymentMode === 'docker' ? 'Docker Container (pull updated image)' : 'Bare-Metal Service'}`,
         severity: 'Info'

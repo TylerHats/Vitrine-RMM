@@ -36,7 +36,7 @@ services:
       - no-new-privileges:true
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:size=256m,nosuid,nodev
     pids_limit: 256
     mem_limit: 2g
     healthcheck:
@@ -62,7 +62,7 @@ services:
     container_name: vitrine-meshcentral
     restart: unless-stopped
     ports:
-      - "4430:443"
+      - "127.0.0.1:4430:443"
     environment:
       - NODE_ENV=production
       - HOSTNAME=${MESHCENTRAL_HOSTNAME:-meshcentral}

@@ -139,6 +139,15 @@ const LapsModalDialog: React.FC<LapsModalProps> = ({ device, currentUser, onClos
         setShowMfa(true);
         return;
       }
+      if ((data as { approvalRequired?: boolean; message?: string }).approvalRequired) {
+        setError(null);
+        setLapsData((prev) => ({
+          ...(prev || {}),
+          ...data
+        }));
+        setIsRevealed(false);
+        return;
+      }
       setLapsData(data);
       if (data.error) {
         setError(data.error);

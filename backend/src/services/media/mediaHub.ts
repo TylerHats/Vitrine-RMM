@@ -188,9 +188,9 @@ function sanitizeGhostLaunchCommand(rawInput: unknown): string | null {
     return raw;
   }
 
-  // Safe explicit Unix executable path inside standard system/application directories
+  // Safe explicit Unix executable path inside standard system/application directories (no whitespace args)
   if (
-    /^\/(?:usr\/(?:local\/)?s?bin|bin|sbin|opt|Applications|System\/Applications)\/[a-zA-Z0-9._/@+\- ]+(?:\.app)?$/.test(
+    /^\/(?:usr\/(?:local\/)?s?bin|bin|sbin|opt|Applications|System\/Applications)\/[a-zA-Z0-9._/@+\-]+(?:\.app)?$/.test(
       raw
     ) &&
     !raw.includes('//')
@@ -970,12 +970,21 @@ class MediaRelayHub {
 
   private renegotiateStreamCodec(sess: ActiveMediaSession): void {
     if (sess.closing || !this.sendToAgent) return;
-    // Lock codec while an active ffmpeg pipe is already ingesting the opposite format
+    // Lock codec while an active ffmpeg pipe is already ingesting either format (prevents silent frame drop)
     if (sess.ffmpegProc && sess.ffmpegInputCodec === 'mjpeg') {
       if (sess.codec !== 'jpeg') {
         sess.codec = 'jpeg';
         this.sendToAgent(sess.deviceId, { type: 'set_codec', sessionId: sess.sessionId, codec: 'jpeg' });
         this.broadcastToViewers(sess, { type: 'media_info', sessionId: sess.sessionId, codec: 'jpeg' });
+      }
+      return;
+    }
+    if (sess.ffmpegProc && sess.ffmpegInputCodec === 'h264') {
+      if (sess.codec !== 'h264') {
+        sess.codec = 'h264';
+        this.sendToAgent(sess.deviceId, { type: 'set_codec', sessionId: sess.sessionId, codec: 'h264' });
+        this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
+        this.broadcastToViewers(sess, { type: 'media_info', sessionId: sess.sessionId, codec: 'h264' });
       }
       return;
     }

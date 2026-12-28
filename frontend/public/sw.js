@@ -29,8 +29,16 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never cache live API, WebSocket, or branding upload responses
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws/') || url.pathname.startsWith('/branding/')) {
+  // Never cache live API, WebSocket, SCIM, auth, popout, guest, or branding upload responses
+  if (
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/ws/') ||
+    url.pathname.startsWith('/branding/') ||
+    url.pathname.startsWith('/scim/') ||
+    url.pathname.startsWith('/auth/') ||
+    url.pathname.startsWith('/popout/') ||
+    url.pathname.startsWith('/guest/')
+  ) {
     return;
   }
 
@@ -57,7 +65,8 @@ self.addEventListener('fetch', (event) => {
       fetch(req)
         .then((res) => {
           const contentType = res.headers.get('content-type') || '';
-          if (res && res.ok && res.type === 'basic' && contentType.includes('text/html')) {
+          const canCacheShell = url.pathname === '/' || url.pathname === '/index.html';
+          if (canCacheShell && res && res.ok && res.type === 'basic' && contentType.includes('text/html')) {
             const copy = res.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', copy));
           }

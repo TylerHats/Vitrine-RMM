@@ -15,7 +15,7 @@ import {
   requireModuleEnabled,
   type FeatureModuleKey
 } from '../../services/modules/index.js';
-import { maskSecretValue, validateOutboundHostSafety } from '../../services/vault/index.js';
+import { maskSecretValue, validateOutboundHostSafety, computeAgentTokenHash } from '../../services/vault/index.js';
 import {
   isSuperAdminRole,
   isTechnicianOrAbove,
@@ -26,6 +26,7 @@ import {
   checkRateLimit
 } from '../../services/auth/index.js';
 import { getWarrantyApiConfigurationSummary } from '../../services/warranty/index.js';
+import { configureRateLimitKeyResolvers } from './rateLimiting.js';
 
 export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -879,8 +880,6 @@ const ALLOWED_MFA_ENROLLMENT_PATHS = new Set([
   '/api/auth/mfa-setup',
   '/api/auth/mfa/enroll',
   '/api/auth/verify-mfa',
-  '/api/auth/passkey/register/options',
-  '/api/auth/passkey/register/verify',
   '/api/auth/passkey/step-up/options',
   '/api/auth/passkey/step-up/verify',
   '/api/auth/logout',
@@ -924,7 +923,12 @@ export function checkGlobalApiRateLimit(params: {
   const isAgentPath =
     pathname.startsWith('/api/agent/') || /^\/api\/software-packages\/[^/]+\/download$/.test(pathname);
   if (isAgentPath) {
-    const limit = params.limits?.agentPerMin ?? parsePositiveRateLimitEnv('VITRINE_RATE_LIMIT_AGENT_PER_MIN', 600);
+    const limit =
+      params.limits?.agentPerMin ??
+      parsePositiveRateLimitEnv(
+        process.env.VITRINE_RATE_LIMIT_MAX_AGENT ? 'VITRINE_RATE_LIMIT_MAX_AGENT' : 'VITRINE_RATE_LIMIT_AGENT_PER_MIN',
+        1200
+      );
     const tok = String(params.agentToken || '').trim();
     const bucket = tok
       ? `global-agent:${crypto.createHash('sha256').update(tok).digest('hex').slice(0, 16)}`
@@ -945,6 +949,19 @@ export function checkGlobalApiRateLimit(params: {
 }
 
 export function registerGlobalAuthHook(server: FastifyInstance): void {
+  configureRateLimitKeyResolvers({
+    resolveVerifiedAgentDeviceId: (rawToken: string) => {
+      const tok = String(rawToken || '').trim();
+      if (!tok) return null;
+      const tokHash = computeAgentTokenHash(tok);
+      const row = db.prepare('SELECT id FROM devices WHERE agent_token_hash = ? LIMIT 1').get(tokHash) as
+        | { id: string }
+        | undefined;
+      return row?.id || null;
+    },
+    resolveVerifiedUserId: (req: FastifyRequest) => extractAuthContext(req)?.user?.id || null
+  });
+
   // ============================================================================
   // Global Zero-Trust Authentication, Normalized URL, CSRF & RBAC Enforcement Hook
   // ============================================================================
@@ -990,12 +1007,23 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
     request.auth = extractAuthContext(request);
 
     const rawAgentHeader = request.headers['x-vitrine-agent-token'];
-    const agentToken = Array.isArray(rawAgentHeader) ? rawAgentHeader[0] : rawAgentHeader;
+    const rawAgentTok = String((Array.isArray(rawAgentHeader) ? rawAgentHeader[0] : rawAgentHeader) || '').trim();
+    // Only key agent rate buckets by a verified enrolled device token hash so random headers cannot bypass IP throttling.
+    let verifiedAgentToken: string | null = null;
+    if (rawAgentTok && (pathname.startsWith('/api/agent/') || /^\/api\/software-packages\/[^/]+\/download$/.test(pathname))) {
+      try {
+        const tokHash = computeAgentTokenHash(rawAgentTok);
+        const found = db.prepare('SELECT id FROM devices WHERE agent_token_hash = ? LIMIT 1').get(tokHash);
+        if (found) verifiedAgentToken = rawAgentTok;
+      } catch {
+        verifiedAgentToken = null;
+      }
+    }
     const globalRate = checkGlobalApiRateLimit({
       pathname,
       ip: request.ip || 'unknown',
       authUserId: request.auth?.user?.id || null,
-      agentToken: agentToken || null
+      agentToken: verifiedAgentToken
     });
     if (!globalRate.allowed) {
       reply.header('Retry-After', String(globalRate.retryAfterSec));

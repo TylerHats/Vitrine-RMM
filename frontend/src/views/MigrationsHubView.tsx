@@ -93,6 +93,7 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
   useEffect(() => {
     if (!providersLoaded || !providerId) return;
     let cancelled = false;
+    setSelectedIds([]);
     scanMigrationProvider(providerId, selectedTenantId)
       .then((list) => {
         if (!cancelled) setItems(list as unknown as MigrationEndpointItem[]);

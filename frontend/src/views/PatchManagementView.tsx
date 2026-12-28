@@ -48,22 +48,23 @@ import {
   applyDeviceOemDriverUpdates,
   type OemDriverUpdatesResponse
 } from '../services/api.js';
-import { canMutateFleet, hasPermission, isSuperAdmin } from '../utils/permissions.js';
+import { hasPermission, isSuperAdmin } from '../utils/permissions.js';
 
 interface PatchManagementViewProps {
   settings?: Settings | null;
+  selectedTenantId?: string;
   onSettingsUpdated?: (s: Settings) => void;
   currentUser?: AuthUser | null;
 }
 
 export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
   settings,
+  selectedTenantId,
   onSettingsUpdated,
   currentUser
 }) => {
-  const canMutate = canMutateFleet(currentUser);
   const canApprovePatches = hasPermission(currentUser, 'patches:approve');
-  const canDeploySoftware = hasPermission(currentUser, 'software:deploy') || canMutate;
+  const canDeploySoftware = hasPermission(currentUser, 'software:deploy');
   const isSuper = isSuperAdmin(currentUser);
   const [activeTab, setActiveTab] = useState<'patches' | 'catalog' | 'blacklist' | 'oem'>('patches');
   const [autoPatching, setAutoPatching] = useState(false);
@@ -105,7 +106,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
   const [blacklist, setBlacklist] = useState<KbBlacklistEntry[]>([]);
   const [blockKbId, setBlockKbId] = useState('');
   const [blockReason, setBlockReason] = useState('');
-  const [blockTenantId, setBlockTenantId] = useState('');
+  const [blockTenantId, setBlockTenantId] = useState(selectedTenantId && selectedTenantId !== 'all' ? selectedTenantId : '');
   const [pendingConfirm, setPendingConfirm] = useState<{
     title: string;
     description: string;

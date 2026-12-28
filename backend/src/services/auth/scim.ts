@@ -1,7 +1,6 @@
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { bumpAuthEpoch, revokeUserSessions } from './index.js';
-import { hashPasswordScrypt } from '../vault/index.js';
 import { applyOidcRoleMapping } from './oidc.js';
 
 const SCIM_SCHEMA_USER = 'urn:ietf:params:scim:schemas:core:2.0:User';
@@ -173,8 +172,36 @@ function getUserGroupRefs(userId: string): Array<{ value: string; display: strin
   return rows.map((r) => ({ value: r.id, display: r.display_name }));
 }
 
-export function formatScimUser(row: any, baseUrl: string) {
-  const groups = getUserGroupRefs(row.id);
+function getBatchUserGroupRefs(userIds: string[]): Map<string, Array<{ value: string; display: string }>> {
+  const map = new Map<string, Array<{ value: string; display: string }>>();
+  if (userIds.length === 0) return map;
+  const placeholders = userIds.map(() => '?').join(',');
+  const rows = db
+    .prepare(`
+      SELECT m.user_id, g.id, g.display_name
+      FROM scim_groups g
+      JOIN scim_group_members m ON m.group_id = g.id
+      WHERE m.user_id IN (${placeholders})
+      ORDER BY g.display_name ASC
+    `)
+    .all(...userIds) as Array<{ user_id: string; id: string; display_name: string }>;
+  for (const r of rows) {
+    let arr = map.get(r.user_id);
+    if (!arr) {
+      arr = [];
+      map.set(r.user_id, arr);
+    }
+    arr.push({ value: r.id, display: r.display_name });
+  }
+  return map;
+}
+
+export function formatScimUser(
+  row: any,
+  baseUrl: string,
+  preloadedGroups?: Array<{ value: string; display: string }>
+) {
+  const groups = preloadedGroups ?? getUserGroupRefs(row.id);
   const displayName = String(row.display_name || row.username || '').trim();
   return {
     schemas: [SCIM_SCHEMA_USER],
@@ -196,16 +223,46 @@ export function formatScimUser(row: any, baseUrl: string) {
   };
 }
 
-export function formatScimGroup(groupRow: any, baseUrl: string) {
-  const members = db
+function getBatchGroupMembers(groupIds: string[]): Map<string, Array<{ id: string; username: string }>> {
+  const map = new Map<string, Array<{ id: string; username: string }>>();
+  if (groupIds.length === 0) return map;
+  const placeholders = groupIds.map(() => '?').join(',');
+  const rows = db
     .prepare(`
-      SELECT u.id, u.username
+      SELECT m.group_id, u.id, u.username
       FROM scim_group_members m
       JOIN users u ON u.id = m.user_id
-      WHERE m.group_id = ?
+      WHERE m.group_id IN (${placeholders})
       ORDER BY u.username ASC
     `)
-    .all(groupRow.id) as Array<{ id: string; username: string }>;
+    .all(...groupIds) as Array<{ group_id: string; id: string; username: string }>;
+  for (const r of rows) {
+    let arr = map.get(r.group_id);
+    if (!arr) {
+      arr = [];
+      map.set(r.group_id, arr);
+    }
+    arr.push({ id: r.id, username: r.username });
+  }
+  return map;
+}
+
+export function formatScimGroup(
+  groupRow: any,
+  baseUrl: string,
+  preloadedMembers?: Array<{ id: string; username: string }>
+) {
+  const members =
+    preloadedMembers ??
+    (db
+      .prepare(`
+        SELECT u.id, u.username
+        FROM scim_group_members m
+        JOIN users u ON u.id = m.user_id
+        WHERE m.group_id = ?
+        ORDER BY u.username ASC
+      `)
+      .all(groupRow.id) as Array<{ id: string; username: string }>);
 
   return {
     schemas: [SCIM_SCHEMA_GROUP],
@@ -226,9 +283,16 @@ export function formatScimGroup(groupRow: any, baseUrl: string) {
   };
 }
 
-function revokeUserAccessImmediately(userId: string, username: string): void {
+function revokeUserAccessImmediately(userId: string, oldUsername: string, newUsername?: string): void {
   revokeUserSessions(userId);
-  db.prepare('UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP WHERE created_by = ? AND revoked_at IS NULL').run(username);
+  if (newUsername && newUsername !== oldUsername) {
+    db.prepare('UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP WHERE created_by IN (?, ?) AND revoked_at IS NULL').run(
+      oldUsername,
+      newUsername
+    );
+  } else {
+    db.prepare('UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP WHERE created_by = ? AND revoked_at IS NULL').run(oldUsername);
+  }
   bumpAuthEpoch();
 }
 
@@ -284,30 +348,45 @@ export function listScimUsers(params: {
   const count = Math.min(200, Math.max(1, Number(params.count || 100) || 100));
   const parsedFilter = parseScimEqFilter(params.filter);
 
-  let rows: any[];
+  let whereSql = '';
+  let whereParams: any[] = [];
   if (parsedFilter) {
     if (parsedFilter.attr === 'username') {
-      rows = db.prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?) ORDER BY created_at ASC').all(parsedFilter.value);
+      whereSql = 'WHERE LOWER(username) = LOWER(?)';
+      whereParams = [parsedFilter.value];
     } else if (parsedFilter.attr === 'externalid') {
-      rows = db.prepare('SELECT * FROM users WHERE scim_external_id = ? ORDER BY created_at ASC').all(parsedFilter.value);
+      whereSql = 'WHERE scim_external_id = ?';
+      whereParams = [parsedFilter.value];
     } else if (parsedFilter.attr === 'emails.value' || parsedFilter.attr === 'email') {
-      rows = db.prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?) ORDER BY created_at ASC').all(parsedFilter.value);
+      whereSql = 'WHERE LOWER(email) = LOWER(?)';
+      whereParams = [parsedFilter.value];
     } else if (parsedFilter.attr === 'displayname') {
-      rows = db.prepare('SELECT * FROM users WHERE LOWER(display_name) = LOWER(?) ORDER BY created_at ASC').all(parsedFilter.value);
+      whereSql = 'WHERE LOWER(display_name) = LOWER(?)';
+      whereParams = [parsedFilter.value];
     } else {
-      rows = [];
+      return {
+        schemas: [SCIM_SCHEMA_LIST],
+        totalResults: 0,
+        startIndex,
+        itemsPerPage: 0,
+        Resources: []
+      };
     }
-  } else {
-    rows = db.prepare('SELECT * FROM users ORDER BY created_at ASC').all();
   }
 
-  const sliced = rows.slice(startIndex - 1, startIndex - 1 + count);
+  const totalResults = Number(
+    (db.prepare(`SELECT COUNT(*) as c FROM users ${whereSql}`).get(...whereParams) as { c?: number } | undefined)?.c || 0
+  );
+  const sliced = db
+    .prepare(`SELECT * FROM users ${whereSql} ORDER BY created_at ASC LIMIT ? OFFSET ?`)
+    .all(...whereParams, count, startIndex - 1) as any[];
+  const groupsByUser = getBatchUserGroupRefs(sliced.map((r) => String(r.id)));
   return {
     schemas: [SCIM_SCHEMA_LIST],
-    totalResults: rows.length,
+    totalResults,
     startIndex,
     itemsPerPage: sliced.length,
-    Resources: sliced.map((r) => formatScimUser(r, params.baseUrl))
+    Resources: sliced.map((r) => formatScimUser(r, params.baseUrl, groupsByUser.get(String(r.id)) || []))
   };
 }
 
@@ -322,26 +401,34 @@ export function createScimUser(body: any, baseUrl: string): { status: number; pa
   if (!rawUsername || rawUsername.length > 128) {
     return { status: 400, payload: scimErrorPayload(400, 'userName is required.', 'invalidValue') };
   }
+  const extractedEmail = extractEmailFromScimPayload(body);
+  const email = extractedEmail || (rawUsername.includes('@') ? rawUsername.toLowerCase() : '');
+  if (!email) {
+    return { status: 400, payload: scimErrorPayload(400, 'A primary email address is required.', 'invalidValue') };
+  }
+  const externalId = body?.externalId ? String(body.externalId).trim().slice(0, 128) : null;
   const existing = db
-    .prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR (scim_external_id IS NOT NULL AND scim_external_id = ?)')
-    .get(rawUsername, body?.externalId ? String(body.externalId) : '__none__') as { id: string } | undefined;
+    .prepare(
+      `SELECT id FROM users
+       WHERE LOWER(username) = LOWER(?)
+          OR LOWER(email) = LOWER(?)
+          OR (scim_external_id IS NOT NULL AND scim_external_id = ?)
+       LIMIT 1`
+    )
+    .get(rawUsername, email, externalId || '__none__') as { id: string } | undefined;
   if (existing) {
-    return { status: 409, payload: scimErrorPayload(409, `User '${rawUsername}' already exists.`, 'uniqueness') };
+    return { status: 409, payload: scimErrorPayload(409, `User '${rawUsername}' or email '${email}' already exists.`, 'uniqueness') };
   }
 
   const cfg = getScimSettings();
   const id = `usr-scim-${crypto.randomUUID()}`;
-  const email = extractEmailFromScimPayload(body);
   const displayName = extractDisplayNameFromScimPayload(body, rawUsername);
   const active = body?.active === false ? 0 : 1;
-  const externalId = body?.externalId ? String(body.externalId).trim().slice(0, 128) : null;
-  // Unusable random password hash (SSO / Passkey user until local invite/reset if ever desired)
-  const dummyHash = hashPasswordScrypt(crypto.randomBytes(32).toString('hex'));
-
+  // Empty password_hash blocks public local password resets so SCIM users stay SSO/Passkey-only.
   db.prepare(`
     INSERT INTO users (id, username, email, role, tenant_id, password_hash, totp_enabled, active, display_name, scim_external_id)
-    VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-  `).run(id, rawUsername, email || null, cfg.defaultRole, cfg.defaultTenantId, dummyHash, active, displayName, externalId);
+    VALUES (?, ?, ?, ?, ?, '', 0, ?, ?, ?)
+  `).run(id, rawUsername, email, cfg.defaultRole, cfg.defaultTenantId, active, displayName, externalId);
 
   db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, 'scim-provisioning', 'SCIM User Provisioned', ?)`).run(
     `aud-scim-uadd-${crypto.randomUUID()}`,
@@ -363,11 +450,20 @@ export function updateScimUserPutOrPatch(
     return { status: 404, payload: scimErrorPayload(404, 'User not found.') };
   }
 
+  // Never allow SCIM to mutate or hijack MSP Super Admin / elevated admin accounts (email, username, active, etc.)
+  if (ELEVATED_ROLES.has(String(row.role || ''))) {
+    return {
+      status: 403,
+      payload: scimErrorPayload(403, 'Protected MSP Super Admin accounts cannot be modified via SCIM.')
+    };
+  }
+
+  const oldUsername = String(row.username || '');
   let nextActive = Number(row.active ?? 1) !== 0;
   let nextEmail = String(row.email || '');
   let nextDisplayName = String(row.display_name || row.username || '');
   let nextExternalId = row.scim_external_id || null;
-  let nextUsername = String(row.username || '');
+  let nextUsername = oldUsername;
 
   if (isPatch) {
     const ops = Array.isArray(body?.Operations) ? body.Operations : [];
@@ -405,11 +501,25 @@ export function updateScimUserPutOrPatch(
     }
   }
 
-  // Never allow SCIM to disable an MSP Super Admin / elevated admin account
-  if (!nextActive && ELEVATED_ROLES.has(String(row.role || ''))) {
+  if (!nextEmail) {
     return {
-      status: 403,
-      payload: scimErrorPayload(403, 'Protected MSP Super Admin accounts cannot be deactivated via SCIM.')
+      status: 400,
+      payload: scimErrorPayload(400, 'A primary email address is required.', 'invalidValue')
+    };
+  }
+
+  const collision = db
+    .prepare(
+      `SELECT id FROM users
+       WHERE id != ?
+         AND (LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?))
+       LIMIT 1`
+    )
+    .get(userId, nextUsername, nextEmail) as { id: string } | undefined;
+  if (collision) {
+    return {
+      status: 409,
+      payload: scimErrorPayload(409, `Username '${nextUsername}' or email '${nextEmail}' is already assigned to another user.`, 'uniqueness')
     };
   }
 
@@ -418,10 +528,10 @@ export function updateScimUserPutOrPatch(
     UPDATE users
     SET username = ?, email = ?, display_name = ?, scim_external_id = ?, active = ?
     WHERE id = ?
-  `).run(nextUsername, nextEmail || null, nextDisplayName || nextUsername, nextExternalId, nextActive ? 1 : 0, userId);
+  `).run(nextUsername, nextEmail, nextDisplayName || nextUsername, nextExternalId, nextActive ? 1 : 0, userId);
 
   if (wasActive && !nextActive) {
-    revokeUserAccessImmediately(userId, nextUsername);
+    revokeUserAccessImmediately(userId, oldUsername, nextUsername);
     db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, 'scim-provisioning', 'SCIM User Deactivated', ?)`).run(
       `aud-scim-dis-${crypto.randomUUID()}`,
       `Deactivated user '${nextUsername}' via SCIM 2.0 and revoked all active sessions and API keys.`
@@ -468,26 +578,39 @@ export function listScimGroups(params: {
   const count = Math.min(200, Math.max(1, Number(params.count || 100) || 100));
   const parsedFilter = parseScimEqFilter(params.filter);
 
-  let rows: any[];
+  let whereSql = '';
+  let whereParams: any[] = [];
   if (parsedFilter) {
     if (parsedFilter.attr === 'displayname') {
-      rows = db.prepare('SELECT * FROM scim_groups WHERE LOWER(display_name) = LOWER(?) ORDER BY display_name ASC').all(parsedFilter.value);
+      whereSql = 'WHERE LOWER(display_name) = LOWER(?)';
+      whereParams = [parsedFilter.value];
     } else if (parsedFilter.attr === 'externalid') {
-      rows = db.prepare('SELECT * FROM scim_groups WHERE external_id = ? ORDER BY display_name ASC').all(parsedFilter.value);
+      whereSql = 'WHERE external_id = ?';
+      whereParams = [parsedFilter.value];
     } else {
-      rows = [];
+      return {
+        schemas: [SCIM_SCHEMA_LIST],
+        totalResults: 0,
+        startIndex,
+        itemsPerPage: 0,
+        Resources: []
+      };
     }
-  } else {
-    rows = db.prepare('SELECT * FROM scim_groups ORDER BY display_name ASC').all();
   }
 
-  const sliced = rows.slice(startIndex - 1, startIndex - 1 + count);
+  const totalResults = Number(
+    (db.prepare(`SELECT COUNT(*) as c FROM scim_groups ${whereSql}`).get(...whereParams) as { c?: number } | undefined)?.c || 0
+  );
+  const sliced = db
+    .prepare(`SELECT * FROM scim_groups ${whereSql} ORDER BY display_name ASC LIMIT ? OFFSET ?`)
+    .all(...whereParams, count, startIndex - 1) as any[];
+  const membersByGroup = getBatchGroupMembers(sliced.map((r) => String(r.id)));
   return {
     schemas: [SCIM_SCHEMA_LIST],
-    totalResults: rows.length,
+    totalResults,
     startIndex,
     itemsPerPage: sliced.length,
-    Resources: sliced.map((r) => formatScimGroup(r, params.baseUrl))
+    Resources: sliced.map((r) => formatScimGroup(r, params.baseUrl, membersByGroup.get(String(r.id)) || []))
   };
 }
 
@@ -651,8 +774,23 @@ export function updateScimGroupPutOrPatch(
       nextExternalId,
       groupId
     );
+    if (nextDisplayName !== String(row.display_name || '')) {
+      const currentMembers = db
+        .prepare('SELECT user_id FROM scim_group_members WHERE group_id = ?')
+        .all(groupId) as Array<{ user_id: string }>;
+      for (const m of currentMembers) affectedUsers.add(String(m.user_id));
+    }
     for (const uid of affectedUsers) {
       syncUserRoleFromScimGroups(uid);
+    }
+  }
+
+  if (!isPatch && nextDisplayName !== String(row.display_name || '')) {
+    const currentMembers = db
+      .prepare('SELECT user_id FROM scim_group_members WHERE group_id = ?')
+      .all(groupId) as Array<{ user_id: string }>;
+    for (const m of currentMembers) {
+      syncUserRoleFromScimGroups(String(m.user_id));
     }
   }
 

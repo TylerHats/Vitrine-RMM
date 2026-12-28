@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   Shield,
   Clock,
@@ -34,6 +34,40 @@ interface GuestPortalViewProps {
   grantId: string;
 }
 
+const GuestCountdownBadge: React.FC<{ targetIso: string; onExpired: () => void }> = React.memo(
+  ({ targetIso, onExpired }) => {
+    const [text, setText] = useState('');
+    useEffect(() => {
+      if (!targetIso) return;
+      const updateTimer = () => {
+        const diff = new Date(targetIso).getTime() - Date.now();
+        if (diff <= 0) {
+          setText('00:00:00 (Expired)');
+          onExpired();
+        } else {
+          const hours = Math.floor(diff / 3600000);
+          const minutes = Math.floor((diff % 3600000) / 60000);
+          const seconds = Math.floor((diff % 60000) / 1000);
+          setText(
+            `${hours.toString().padStart(2, '0')}h ${minutes.toString().padStart(2, '0')}m ${seconds
+              .toString()
+              .padStart(2, '0')}s`
+          );
+        }
+      };
+      updateTimer();
+      const interval = setInterval(updateTimer, 1000);
+      return () => clearInterval(interval);
+    }, [targetIso, onExpired]);
+
+    return (
+      <div style={{ fontSize: '1.1rem', fontWeight: 700, fontFamily: 'monospace', color: 'var(--accent-warning)' }}>
+        {text}
+      </div>
+    );
+  }
+);
+
 export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -61,7 +95,6 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
     Record<string, Array<{ field_id: string; key: string; label: string; category: string; value: string }>>
   >({});
 
-  const [timeRemaining, setTimeRemaining] = useState<string>('');
   const [isExpired, setIsExpired] = useState(false);
   const [scriptOutput, setScriptOutput] = useState<{ deviceId: string; output: string } | null>(null);
 
@@ -148,31 +181,17 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
 
   const countdownTargetIso = grant?.expires_at || meta?.expires_at || '';
   const hasActiveGrant = Boolean(grant);
-
-  useEffect(() => {
-    if (!countdownTargetIso) return;
-
-    const updateTimer = () => {
-      const diff = new Date(countdownTargetIso).getTime() - Date.now();
-      if (diff <= 0) {
-        setTimeRemaining('00:00:00 (Expired)');
-        setIsExpired(true);
-      } else {
-        const hours = Math.floor(diff / 3600000);
-        const minutes = Math.floor((diff % 3600000) / 60000);
-        const seconds = Math.floor((diff % 60000) / 1000);
-        setTimeRemaining(
-          `${hours.toString().padStart(2, '0')}h ${minutes.toString().padStart(2, '0')}m ${seconds
-            .toString()
-            .padStart(2, '0')}s`
-        );
-      }
-    };
-
-    updateTimer();
-    const interval = setInterval(updateTimer, 1000);
-    return () => clearInterval(interval);
-  }, [countdownTargetIso]);
+  const handleCountdownExpired = useCallback(() => setIsExpired(true), []);
+  const canRemoteScreenPerm = Boolean(grant?.permissions?.can_remote_screen);
+  const canGhostSessionPerm = Boolean(grant?.permissions?.can_ghost_session);
+  const guestPermissionsProp = useMemo(
+    () => ({ canRemoteScreen: canRemoteScreenPerm, canGhostSession: canGhostSessionPerm }),
+    [canRemoteScreenPerm, canGhostSessionPerm]
+  );
+  const handleCloseRemote = useCallback(
+    () => setActiveRemote({ open: false, device: null, mode: 'interactive' }),
+    []
+  );
 
   useEffect(() => {
     if (!hasActiveGrant || authRequired || isExpired || error) return;
@@ -345,10 +364,10 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
 
           <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', lineHeight: 1.5, marginBottom: '1.25rem' }}>
             Enter the temporary vendor username and password issued for this session.
-            {timeRemaining && (
+            {countdownTargetIso && (
               <>
                 {' '}Time remaining:{' '}
-                <strong style={{ color: 'var(--accent-warning)', fontFamily: 'monospace' }}>{timeRemaining}</strong>
+                <GuestCountdownBadge targetIso={countdownTargetIso} onExpired={handleCountdownExpired} />
               </>
             )}
           </p>
@@ -448,9 +467,7 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
                 <div style={{ fontSize: '0.7rem', color: 'var(--accent-warning)', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700 }}>
                   Time Remaining
                 </div>
-                <div style={{ fontSize: '1.1rem', fontWeight: 700, fontFamily: 'monospace', color: 'var(--accent-warning)' }}>
-                  {timeRemaining}
-                </div>
+                <GuestCountdownBadge targetIso={countdownTargetIso} onExpired={handleCountdownExpired} />
               </div>
             </div>
             <button
@@ -617,11 +634,8 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
           isGhostSession={activeRemote.mode === 'ghost'}
           isViewOnly={activeRemote.mode === 'view_only'}
           guestGrantId={grantId}
-          guestPermissions={{
-            canRemoteScreen: Boolean(perms.can_remote_screen),
-            canGhostSession: Boolean(perms.can_ghost_session)
-          }}
-          onClose={() => setActiveRemote({ open: false, device: null, mode: 'interactive' })}
+          guestPermissions={guestPermissionsProp}
+          onClose={handleCloseRemote}
         />
       )}
     </div>

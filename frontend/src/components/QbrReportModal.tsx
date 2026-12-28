@@ -68,6 +68,12 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
       .then((res) => {
         if (active) setData(res as unknown as QbrReportData);
       })
+      .catch((err: unknown) => {
+        if (active) {
+          setData(null);
+          setQbrNotice(`⚠ Unable to load QBR report: ${err instanceof Error ? err.message : 'Unknown error'}`);
+        }
+      })
       .finally(() => {
         if (active) setSettledTenantId(selectedTenantId);
       });
@@ -102,7 +108,7 @@ export const QbrReportModal: React.FC<QbrReportModalProps> = ({
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(objUrl);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 60_000);
     } catch (err: unknown) {
       setQbrNotice(`⚠ PDF generation failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
     } finally {

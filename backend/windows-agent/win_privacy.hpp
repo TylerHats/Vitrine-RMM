@@ -86,7 +86,9 @@ inline COLORREF parseHexColor(const std::string& hex, COLORREF fallback) {
 class MediaPlayerLoopCallback final : public IMFPMediaPlayerCallback {
  public:
   MediaPlayerLoopCallback(HWND notifyHwnd, volatile LONG* loopFlag)
-      : refCount_(1), notifyHwnd_(notifyHwnd), loopFlag_(loopFlag) {}
+      : refCount_(1), notifyHwnd_(notifyHwnd), loopFlag_(loopFlag) {
+    InitializeCriticalSection(&targetCs_);
+  }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
     if (!ppv) return E_POINTER;
@@ -116,19 +118,30 @@ class MediaPlayerLoopCallback final : public IMFPMediaPlayerCallback {
   void STDMETHODCALLTYPE OnMediaPlayerEvent(MFP_EVENT_HEADER* pEventHeader) override {
     if (!pEventHeader) return;
     if (pEventHeader->eEventType == MFP_EVENT_TYPE_PLAYBACK_ENDED) {
+      HWND targetHwnd = nullptr;
+      bool shouldLoop = false;
+      EnterCriticalSection(&targetCs_);
       if (loopFlag_ && InterlockedCompareExchange(loopFlag_, 0, 0) != 0 && notifyHwnd_) {
-        PostMessageW(notifyHwnd_, WM_VITRINE_REPLAY_VIDEO, 0, 0);
+        targetHwnd = notifyHwnd_;
+        shouldLoop = true;
+      }
+      LeaveCriticalSection(&targetCs_);
+      if (shouldLoop && targetHwnd) {
+        PostMessageW(targetHwnd, WM_VITRINE_REPLAY_VIDEO, 0, 0);
       }
     }
   }
 
   void clearTarget() {
+    EnterCriticalSection(&targetCs_);
     notifyHwnd_ = nullptr;
     loopFlag_ = nullptr;
+    LeaveCriticalSection(&targetCs_);
   }
 
  private:
-  ~MediaPlayerLoopCallback() {}
+  ~MediaPlayerLoopCallback() { DeleteCriticalSection(&targetCs_); }
+  CRITICAL_SECTION targetCs_{};
   volatile LONG refCount_;
   HWND notifyHwnd_;
   volatile LONG* loopFlag_;
@@ -423,16 +436,17 @@ class WinPrivacyController {
   }
 
   void stopVideoPlayer() {
-    if (pMediaCallback_) {
-      pMediaCallback_->clearTarget();
-      pMediaCallback_->Release();
-      pMediaCallback_ = nullptr;
-    }
+    // Shut down player BEFORE clearing callback pointers so no queued callback dereferences freed state
     if (pMediaPlayer_) {
       pMediaPlayer_->Stop();
       pMediaPlayer_->Shutdown();
       pMediaPlayer_->Release();
       pMediaPlayer_ = nullptr;
+    }
+    if (pMediaCallback_) {
+      pMediaCallback_->clearTarget();
+      pMediaCallback_->Release();
+      pMediaCallback_ = nullptr;
     }
     activeVideoConfig_ = HoldThemeConfig();
     hasActiveVideo_ = false;
@@ -477,12 +491,36 @@ class WinPrivacyController {
     }
   }
 
+  bool isAllowedHoldThemeVideoPath(const std::wstring& wPath) {
+    if (wPath.empty() || wPath.size() >= MAX_PATH) return false;
+    // Reject UNC paths and device namespaces
+    if (wPath.rfind(L"\\\\", 0) == 0 || wPath.rfind(L"//", 0) == 0) return false;
+    DWORD attrs = GetFileAttributesW(wPath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+    if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) return false;
+    wchar_t canonFile[MAX_PATH]{};
+    DWORD nFile = GetFullPathNameW(wPath.c_str(), MAX_PATH, canonFile, nullptr);
+    if (nFile == 0 || nFile >= MAX_PATH) return false;
+    std::wstring selfDir = vitrine::getSelfDir();
+    if (selfDir.empty()) return false;
+    std::wstring expectedPrefix = vitrine::joinPath(selfDir, L"hold-themes");
+    wchar_t canonDir[MAX_PATH]{};
+    DWORD nDir = GetFullPathNameW(expectedPrefix.c_str(), MAX_PATH, canonDir, nullptr);
+    if (nDir == 0 || nDir >= MAX_PATH) return false;
+    std::string fileLow = vitrine::toLowerAscii(vitrine::wideToUtf8(canonFile));
+    std::string dirLow = vitrine::toLowerAscii(vitrine::wideToUtf8(canonDir));
+    for (char& c : fileLow) if (c == '/') c = '\\';
+    for (char& c : dirLow) if (c == '/') c = '\\';
+    if (!dirLow.empty() && dirLow.back() != '\\') dirLow.push_back('\\');
+    return fileLow.rfind(dirLow, 0) == 0;
+  }
+
   bool startVideoPlayerOnOverlay(const HoldThemeConfig& theme) {
     if (theme.mode != "video" || theme.localVideoPath.empty() || !hwndOverlay_) {
       return false;
     }
     std::wstring wPath = vitrine::utf8ToWide(theme.localVideoPath);
-    if (wPath.empty() || GetFileAttributesW(wPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (!isAllowedHoldThemeVideoPath(wPath)) {
       return false;
     }
     if (!hMfPlay_) {

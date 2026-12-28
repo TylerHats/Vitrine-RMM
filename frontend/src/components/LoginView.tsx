@@ -78,7 +78,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     const ssoErr = params.get('sso_error');
     if (!ssoErr) return null;
     const normalized = ssoErr.trim().toLowerCase();
-    return SSO_ERROR_MESSAGES[normalized] || ssoErr.trim().slice(0, 300) || SSO_ERROR_MESSAGES.sso_failed;
+    return SSO_ERROR_MESSAGES[normalized] || SSO_ERROR_MESSAGES.sso_failed;
   });
   const copySecretTimerRef = useRef<number | null>(null);
   const copyCodesTimerRef = useRef<number | null>(null);

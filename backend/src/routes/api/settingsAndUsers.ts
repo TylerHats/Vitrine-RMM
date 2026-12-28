@@ -671,8 +671,17 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       return encryptVaultSecret(strVal);
     };
 
-    const resolveAliasSecretUpdate = (plainKey: string, encCol: string): string | null => {
-      const incoming = body[plainKey] !== undefined ? body[plainKey] : body[encCol];
+    const resolveAliasSecretUpdate = (plainKey: string, encCol: string, extraAliases: string[] = []): string | null => {
+      let incoming: unknown = body[plainKey];
+      if (incoming === undefined) {
+        for (const alias of extraAliases) {
+          if (body[alias] !== undefined) {
+            incoming = body[alias];
+            break;
+          }
+        }
+      }
+      if (incoming === undefined) incoming = body[encCol];
       if (incoming === undefined || incoming === null) return null;
       const strVal = String(incoming).trim();
       if (isMaskedSecret(strVal)) {
@@ -1009,11 +1018,15 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         : null,
       body.amt_randomize_mebx_passwords != null ? (body.amt_randomize_mebx_passwords ? 1 : 0) : null,
       body.itflow_allow_self_signed != null ? (body.itflow_allow_self_signed ? 1 : 0) : null,
-      body.warranty_dell_client_id !== undefined ? String(body.warranty_dell_client_id || '').trim() : null,
-      resolveAliasSecretUpdate('warranty_dell_client_secret', 'warranty_dell_client_secret_encrypted'),
-      resolveAliasSecretUpdate('warranty_lenovo_api_key', 'warranty_lenovo_api_key_encrypted'),
-      resolveAliasSecretUpdate('warranty_hp_api_key', 'warranty_hp_api_key_encrypted'),
-      resolveAliasSecretUpdate('warranty_hp_api_secret', 'warranty_hp_api_secret_encrypted'),
+      body.warranty_dell_client_id !== undefined
+        ? String(body.warranty_dell_client_id || '').trim()
+        : body.dell_warranty_client_id !== undefined
+          ? String(body.dell_warranty_client_id || '').trim()
+          : null,
+      resolveAliasSecretUpdate('warranty_dell_client_secret', 'warranty_dell_client_secret_encrypted', ['dell_warranty_client_secret']),
+      resolveAliasSecretUpdate('warranty_lenovo_api_key', 'warranty_lenovo_api_key_encrypted', ['lenovo_warranty_api_key']),
+      resolveAliasSecretUpdate('warranty_hp_api_key', 'warranty_hp_api_key_encrypted', ['hp_warranty_api_key']),
+      resolveAliasSecretUpdate('warranty_hp_api_secret', 'warranty_hp_api_secret_encrypted', ['hp_warranty_api_secret']),
       body.siem_enabled != null ? (body.siem_enabled ? 1 : 0) : null,
       body.siem_endpoint_url !== undefined ? String(body.siem_endpoint_url || '').trim() : null,
       resolveAliasSecretUpdate('siem_auth_header', 'siem_auth_header_encrypted'),
@@ -1219,6 +1232,9 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     const user = request.auth?.user;
     if (!isSuperAdminRole(user?.role) || request.auth?.isApiKey || user?.is_api_key) {
       return reply.status(403).send({ error: 'Only a super admin can change CVE check settings.' });
+    }
+    if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+      return reply;
     }
     const body = (request.body || {}) as { enabled?: unknown };
     if (typeof body.enabled !== 'boolean') {
@@ -1557,7 +1573,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     if (isSuperAdminRole(existing.role) && !isSuperAdminRole(nextRole)) {
       const adminCount = (
         db
-          .prepare("SELECT COUNT(*) as c FROM users WHERE role IN ('msp_super_admin', 'super_admin', 'admin')")
+          .prepare("SELECT COUNT(*) as c FROM users WHERE role IN ('msp_super_admin', 'super_admin', 'admin') AND COALESCE(active, 1) = 1")
           .get() as { c: number }
       ).c;
       if (adminCount <= 1) {
@@ -1740,7 +1756,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     if (isSuperAdminRole(target.role)) {
       const adminCount = (
         db
-          .prepare("SELECT COUNT(*) as c FROM users WHERE role IN ('msp_super_admin', 'super_admin', 'admin')")
+          .prepare("SELECT COUNT(*) as c FROM users WHERE role IN ('msp_super_admin', 'super_admin', 'admin') AND COALESCE(active, 1) = 1")
           .get() as { c: number }
       ).c;
       if (adminCount <= 1) {

@@ -131,7 +131,10 @@ export const AmtSolTerminal: React.FC<AmtSolTerminalProps> = ({
           try {
             const msg = JSON.parse(ev.data);
             if (msg.type === 'data' && typeof msg.data === 'string') {
-              term.write(msg.data);
+              // Strip potentially hazardous OSC sequences (clipboard OSC 52, title/hyperlink spoofing)
+              // eslint-disable-next-line no-control-regex
+              const safeData = msg.data.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+              term.write(safeData);
             } else if (msg.type === 'amt_status') {
               const st = String(msg.state || 'info');
               const dt = String(msg.detail || '');

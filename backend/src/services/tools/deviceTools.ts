@@ -437,7 +437,7 @@ Write-Output 'TASK_SAVED'
   <key>RunAtLoad</key><${body.triggerType === 'startup' ? 'true' : 'false'}/>
 </dict></plist>`;
     const b64 = Buffer.from(plistXml, 'utf8').toString('base64');
-    const cmd = `printf '%s' ${quoteBashLiteral(b64)} | base64 -D > ${quoteBashLiteral(plistPath)} && launchctl bootstrap system ${quoteBashLiteral(plistPath)} 2>/dev/null || launchctl load -w ${quoteBashLiteral(plistPath)}`;
+    const cmd = `printf '%s' ${quoteBashLiteral(b64)} | (base64 -d 2>/dev/null || base64 -D) > ${quoteBashLiteral(plistPath)} && chown root:wheel ${quoteBashLiteral(plistPath)} && chmod 644 ${quoteBashLiteral(plistPath)} && (launchctl bootstrap system ${quoteBashLiteral(plistPath)} 2>/dev/null || launchctl load -w ${quoteBashLiteral(plistPath)})`;
     const res = await executeOnDevice(device.id, cmd, { shell: 'bash', timeoutMs: 12_000 });
     return { success: res.live && res.exitCode === 0, output: res.output };
   }
@@ -695,15 +695,27 @@ export async function updateDeviceFilePermissions(device: any, body: any) {
     if (!identity || !/^[a-zA-Z0-9 .\\_-]+$/.test(identity)) {
       return { success: false, error: 'Valid Windows identity/principal required' };
     }
+    if (
+      !filePath ||
+      /[\r\n\0"`$|;&<>]/.test(filePath) ||
+      !(/^[A-Za-z]:\\/.test(filePath)) ||
+      filePath.split(/[\\/]+/).some((seg) => seg === '..')
+    ) {
+      return { success: false, error: 'Valid absolute Windows file path required (no traversal or shell metacharacters).' };
+    }
     const permLetter = /full/i.test(rights) ? 'F' : /modify/i.test(rights) ? 'M' : /write/i.test(rights) ? 'W' : 'RX';
     const icaclsArgs =
       mode === 'remove'
         ? `/remove ${quotePowerShellLiteral(identity)}`
         : `/grant ${quotePowerShellLiteral(`${identity}:${permLetter}`)}`;
-    const res = await executeOnDevice(device.id, `& icacls.exe ${quotePowerShellLiteral(filePath)} ${icaclsArgs}`, {
-      shell: 'powershell',
-      timeoutMs: 12_000
-    });
+    const res = await executeOnDevice(
+      device.id,
+      `$resolvedAclTarget = [System.IO.Path]::GetFullPath(${quotePowerShellLiteral(filePath)}); & icacls.exe $resolvedAclTarget ${icaclsArgs}`,
+      {
+        shell: 'powershell',
+        timeoutMs: 12_000
+      }
+    );
     return { success: res.live && res.exitCode === 0, output: res.output };
   }
 
@@ -1030,7 +1042,10 @@ export async function streamDownloadFromDevice(
             }
             const cleanB64 = outStr.slice(sIdx + startTag.length, eIdx).replace(/[^A-Za-z0-9+/=]/g, '');
             const chunkBuf = cleanB64.length > 0 ? Buffer.from(cleanB64, 'base64') : Buffer.alloc(0);
-            curOff += count;
+            if (chunkBuf.length === 0) {
+              break;
+            }
+            curOff += chunkBuf.length;
             if (!stream.push(chunkBuf)) {
               break;
             }

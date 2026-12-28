@@ -193,9 +193,20 @@ export function evaluateDeviceAgainstRule(
     if (!cfKey) return false;
     const def = preloaded
       ? preloaded.cfDefByKey.get(cfKey.toLowerCase())
-      : (db
-          .prepare("SELECT id, field_type FROM custom_field_definitions WHERE LOWER(key) = LOWER(?) AND field_type != 'secret' LIMIT 1")
-          .get(cfKey) as { id: string; field_type: string } | undefined);
+      : (device.tenant_id
+          ? (db
+              .prepare(
+                `SELECT id, field_type FROM custom_field_definitions
+                 WHERE LOWER(key) = LOWER(?) AND field_type != 'secret' AND (tenant_id IS NULL OR tenant_id = ?)
+                 ORDER BY CASE WHEN tenant_id = ? THEN 0 ELSE 1 END
+                 LIMIT 1`
+              )
+              .get(cfKey, device.tenant_id, device.tenant_id) as { id: string; field_type: string } | undefined)
+          : (db
+              .prepare(
+                "SELECT id, field_type FROM custom_field_definitions WHERE LOWER(key) = LOWER(?) AND field_type != 'secret' AND tenant_id IS NULL LIMIT 1"
+              )
+              .get(cfKey) as { id: string; field_type: string } | undefined));
     if (!def || def.field_type === 'secret') return false;
     const val = preloaded
       ? preloaded.cfValuesByDeviceField.get(`${device.id}:${def.id}`) ?? ''
@@ -860,7 +871,8 @@ export async function executeScheduledAutomationNow(
       runAs: auto.run_as === 'user' ? 'user' : 'system',
       shell: scriptLang,
       timeoutMs: Math.max(5000, Number(script.timeout_sec || 120) * 1000),
-      env: resolvedEnv
+      env: resolvedEnv,
+      executionId: execId
     });
     const durationMs = Math.max(1, Date.now() - startMs);
     const queued = Boolean(!res.live && (res.queued || res.output.startsWith('[Vitrine Companion Queue]')));

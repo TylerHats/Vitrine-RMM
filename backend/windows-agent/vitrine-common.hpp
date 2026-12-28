@@ -897,6 +897,11 @@ struct WinHttpCancelCtx {
   }
 };
 
+#ifndef WINHTTP_OPTION_REDIRECT_POLICY
+#define WINHTTP_OPTION_REDIRECT_POLICY 88
+#define WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP 1
+#endif
+
 inline HttpResponse httpRequest(
     const std::string& url,
     const std::string& method,
@@ -926,6 +931,8 @@ inline HttpResponse httpRequest(
   WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
   DWORD secProto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
   WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secProto, sizeof(secProto));
+  DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+  WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
 
   HINTERNET hConn = WinHttpConnect(hSession, u.host.c_str(), u.port, 0);
   if (!hConn) {
@@ -1205,6 +1212,8 @@ class WinHttpWsClient {
     WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, 0);
     DWORD secProto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
     WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secProto, sizeof(secProto));
+    DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
 
     hConn = WinHttpConnect(hSession, u.host.c_str(), u.port, 0);
     if (!hConn) { close(); return false; }
@@ -1331,7 +1340,16 @@ class WinHttpWsClient {
     LeaveCriticalSection(&sendCs);
 
     if (hReaderThread) {
-      WaitForSingleObject(hReaderThread, 400);
+      DWORD waitRes = WaitForSingleObject(hReaderThread, 5000);
+      if (waitRes == WAIT_TIMEOUT) {
+        // Force reader exit before closing handles to prevent use-after-close on HINTERNET
+        EnterCriticalSection(&sendCs);
+        if (hWs) {
+          if (fnClose) fnClose(hWs, 1000, nullptr, 0);
+        }
+        LeaveCriticalSection(&sendCs);
+        WaitForSingleObject(hReaderThread, 3000);
+      }
     }
 
     EnterCriticalSection(&sendCs);

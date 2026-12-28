@@ -23,11 +23,12 @@ function getOpenSslCommands(targetHint?: string): { liveCmd: string; fileCmd: st
     .trim()
     .replace(/^https?:\/\//i, '')
     .split('/')[0] || 'rmm.yourdomain.com';
+  const shQuote = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
   const hostWithPort = cleanHost.includes(':') ? cleanHost : `${cleanHost}:443`;
   const sniHost = cleanHost.split(':')[0] || 'rmm.yourdomain.com';
   return {
     liveCmd:
-      `openssl s_client -servername ${sniHost} -connect ${hostWithPort} </dev/null 2>/dev/null ` +
+      `openssl s_client -servername ${shQuote(sniHost)} -connect ${shQuote(hostWithPort)} </dev/null 2>/dev/null ` +
       `| openssl x509 -pubkey -noout | openssl pkey -pubin -outform der ` +
       `| openssl dgst -sha256 -binary | openssl enc -base64 | awk '{print "sha256//"$0}'`,
     fileCmd:

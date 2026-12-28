@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { db, QUICKSUPPORT_SANDBOX_TENANT_ID } from '../../db/index.js';
 import { agentSocketHub } from '../agent/socketHub.js';
 import { canUserAccessTenant, AuthenticatedUser, getAllowedTenantIds } from '../auth/index.js';
+import { codeSigningService } from '../signing/index.js';
 
 export type CisOsFamily = 'windows' | 'linux' | 'macos';
 export type CisCheckStatus = 'pass' | 'fail' | 'warn' | 'na';
@@ -100,13 +101,26 @@ if ($guestAcct -and -not $guestAcct.Enabled) {
   Add-Check 'WIN-L1-2.3.1.2' 'Account Policies' 'Built-in Guest account disabled' 'pass' 'No enabled SID -501 Guest account' 'Enabled=False' ''
 }
 
-# 6. Minimum Password Length & Account Lockout Policy (via net accounts)
-$netAcc = (net accounts 2>$null | Out-String)
+# 6. Minimum Password Length & Account Lockout Policy (locale-independent secedit with net accounts fallback)
 $minLen = 0
 $lockThresh = 0
-if ($netAcc -match 'Minimum password length:\s*(\d+)') { $minLen = [int]$matches[1] }
-if ($netAcc -match 'Lockout threshold:\s*(\d+|Never)') {
-  if ($matches[1] -ne 'Never') { $lockThresh = [int]$matches[1] }
+$secTmp = Join-Path $env:TEMP ("vitrine-sec-" + [guid]::NewGuid().ToString("N") + ".inf")
+try {
+  & secedit.exe /export /cfg $secTmp /areas SECURITYPOLICY /quiet 2>$null | Out-Null
+  if (Test-Path $secTmp) {
+    $secTxt = Get-Content -Path $secTmp -Raw -ErrorAction SilentlyContinue
+    if ($secTxt -match '(?m)^MinimumPasswordLength\s*=\s*(\d+)') { $minLen = [int]$matches[1] }
+    if ($secTxt -match '(?m)^LockoutBadCount\s*=\s*(\d+)') { $lockThresh = [int]$matches[1] }
+  }
+} finally {
+  Remove-Item -Path $secTmp -Force -ErrorAction SilentlyContinue
+}
+if ($minLen -eq 0 -and $lockThresh -eq 0) {
+  $netAcc = (net accounts 2>$null | Out-String)
+  if ($netAcc -match 'Minimum password length:\s*(\d+)') { $minLen = [int]$matches[1] }
+  if ($netAcc -match 'Lockout threshold:\s*(\d+|Never)') {
+    if ($matches[1] -ne 'Never') { $lockThresh = [int]$matches[1] }
+  }
 }
 if ($minLen -ge 12) {
   Add-Check 'WIN-L1-1.1.4' 'Password Policy' 'Minimum password length >= 12 characters' 'pass' "MinLength=$minLen" '>= 12' 'net accounts /minpwlen:14'
@@ -201,26 +215,41 @@ elif shutil.which("nft"):
 add("LNX-L1-3.5", "Host Firewall", "Host firewall (UFW / firewalld / nftables) active",
     "pass" if fw_ok else "fail", fw_obs, "Active firewall", "Enable ufw or firewalld with default deny incoming")
 
-# 2. SSH PermitRootLogin disabled
-sshd_cfg = ""
-for p in ["/etc/ssh/sshd_config"] + sorted([os.path.join("/etc/ssh/sshd_config.d", f) for f in os.listdir("/etc/ssh/sshd_config.d")] if os.path.isdir("/etc/ssh/sshd_config.d") else []):
-    try:
-        sshd_cfg += "\n" + open(p, "r", errors="ignore").read()
-    except Exception:
-        pass
-if sshd_cfg:
-    lines = [l.strip() for l in sshd_cfg.splitlines() if l.strip() and not l.strip().startswith("#")]
-    root_vals = [l.split(None, 1)[1].lower() for l in lines if l.lower().startswith("permitrootlogin ")]
-    last_root = root_vals[-1] if root_vals else "unset (default prohibit-password)"
+# 2. SSH PermitRootLogin & PermitEmptyPasswords (prefer effective sshd -T, else first-match-wins)
+rc_st, out_st = run(["sshd", "-T"])
+if rc_st == 0 and out_st:
+    kv = {}
+    for l in out_st.splitlines():
+        parts = l.strip().split(None, 1)
+        if len(parts) == 2:
+            kv[parts[0].lower()] = parts[1].lower()
+    eff_root = kv.get("permitrootlogin", "unset (default prohibit-password)")
+    eff_emp = kv.get("permitemptypasswords", "no (default)")
     add("LNX-L1-5.2.8", "SSH Hardening", "SSH root login disabled (PermitRootLogin no)",
-        "pass" if last_root == "no" else "fail", last_root, "no", "Set PermitRootLogin no in /etc/ssh/sshd_config")
-    emp_vals = [l.split(None, 1)[1].lower() for l in lines if l.lower().startswith("permitemptypasswords ")]
-    last_emp = emp_vals[-1] if emp_vals else "no (default)"
+        "pass" if eff_root == "no" else "fail", eff_root, "no", "Set PermitRootLogin no in /etc/ssh/sshd_config")
     add("LNX-L1-5.2.9", "SSH Hardening", "SSH empty passwords forbidden (PermitEmptyPasswords no)",
-        "pass" if last_emp.startswith("no") else "fail", last_emp, "no", "Set PermitEmptyPasswords no in /etc/ssh/sshd_config")
+        "pass" if eff_emp.startswith("no") else "fail", eff_emp, "no", "Set PermitEmptyPasswords no in /etc/ssh/sshd_config")
 else:
-    add("LNX-L1-5.2.8", "SSH Hardening", "SSH root login disabled", "na", "sshd not configured", "PermitRootLogin no", "")
-    add("LNX-L1-5.2.9", "SSH Hardening", "SSH empty passwords forbidden", "na", "sshd not configured", "PermitEmptyPasswords no", "")
+    sshd_cfg = ""
+    for p in ["/etc/ssh/sshd_config"] + sorted([os.path.join("/etc/ssh/sshd_config.d", f) for f in os.listdir("/etc/ssh/sshd_config.d")] if os.path.isdir("/etc/ssh/sshd_config.d") else []):
+        try:
+            sshd_cfg += "\n" + open(p, "r", errors="ignore").read()
+        except Exception:
+            pass
+    if sshd_cfg:
+        lines = [l.strip() for l in sshd_cfg.splitlines() if l.strip() and not l.strip().startswith("#")]
+        # OpenSSH uses first-match-wins semantics for global directives
+        root_vals = [l.split(None, 1)[1].lower() for l in lines if l.lower().startswith("permitrootlogin ")]
+        first_root = root_vals[0] if root_vals else "unset (default prohibit-password)"
+        add("LNX-L1-5.2.8", "SSH Hardening", "SSH root login disabled (PermitRootLogin no)",
+            "pass" if first_root == "no" else "fail", first_root, "no", "Set PermitRootLogin no in /etc/ssh/sshd_config")
+        emp_vals = [l.split(None, 1)[1].lower() for l in lines if l.lower().startswith("permitemptypasswords ")]
+        first_emp = emp_vals[0] if emp_vals else "no (default)"
+        add("LNX-L1-5.2.9", "SSH Hardening", "SSH empty passwords forbidden (PermitEmptyPasswords no)",
+            "pass" if first_emp.startswith("no") else "fail", first_emp, "no", "Set PermitEmptyPasswords no in /etc/ssh/sshd_config")
+    else:
+        add("LNX-L1-5.2.8", "SSH Hardening", "SSH root login disabled", "na", "sshd not configured", "PermitRootLogin no", "")
+        add("LNX-L1-5.2.9", "SSH Hardening", "SSH empty passwords forbidden", "na", "sshd not configured", "PermitEmptyPasswords no", "")
 
 # 3. File permissions on /etc/passwd and /etc/shadow
 try:
@@ -280,6 +309,7 @@ print("---VITRINE_CIS_JSON_START---")
 print(json.dumps({"benchmarkId": "cis-linux-l1", "benchmarkVersion": "1.0", "checks": checks}))
 print("---VITRINE_CIS_JSON_END---")
 PY
+  echo "ERROR: python3 is required to execute the Linux CIS Level 1 audit script." >&2
   exit 1
 }
 `;
@@ -414,6 +444,55 @@ export function dispatchCisAuditForDevice(deviceId: string, triggeredBy: string)
     runAs: 'system',
     timeoutSec: 90
   });
+
+  let signingActive = false;
+  if (spec.language === 'powershell') {
+    try {
+      const sRow = db
+        .prepare('SELECT code_signing_enabled, code_signing_sign_scripts, code_signing_url FROM settings WHERE id = 1')
+        .get() as { code_signing_enabled?: number; code_signing_sign_scripts?: number; code_signing_url?: string } | undefined;
+      signingActive = Boolean(sRow?.code_signing_enabled && sRow?.code_signing_sign_scripts && sRow?.code_signing_url);
+    } catch {
+      signingActive = false;
+    }
+  }
+
+  if (spec.language === 'powershell' && signingActive) {
+    void codeSigningService
+      .wrapPowerShellExecutionIfSigningEnabled(spec.code)
+      .then((wrapped) => {
+        const signedPayloadStr = JSON.stringify({
+          cisRunId: runId,
+          benchmarkId: spec.id,
+          language: spec.language,
+          shell: spec.language,
+          code: wrapped.command,
+          runAs: 'system',
+          timeoutSec: 90
+        });
+        db.prepare(`
+          INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status, created_by)
+          VALUES (?, ?, ?, 'script', ?, 'queued', ?)
+        `).run(taskId, device.id, device.tenant_id, signedPayloadStr, triggeredBy);
+        agentSocketHub.dispatchTaskIfConnected(device.id, {
+          id: taskId,
+          task_type: 'script',
+          payload_json: signedPayloadStr
+        });
+      })
+      .catch(() => {
+        db.prepare(`
+          INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status, created_by)
+          VALUES (?, ?, ?, 'script', ?, 'queued', ?)
+        `).run(taskId, device.id, device.tenant_id, payloadStr, triggeredBy);
+        agentSocketHub.dispatchTaskIfConnected(device.id, {
+          id: taskId,
+          task_type: 'script',
+          payload_json: payloadStr
+        });
+      });
+    return { runId, taskId, benchmarkId: spec.id, osFamily };
+  }
 
   db.prepare(`
     INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status, created_by)

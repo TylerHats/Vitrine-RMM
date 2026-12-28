@@ -3,7 +3,6 @@ import { Check, Edit3, KeyRound, Plus, ShieldCheck, Trash2, X } from 'lucide-rea
 import type { Settings, UserPasskey } from '../../types/index.js';
 import {
   deletePasskey,
-  fetchSettings,
   getPasskeyRegisterOptions,
   listPasskeys,
   renamePasskey,
@@ -39,38 +38,27 @@ export const PasskeysSection: React.FC<PasskeysSectionProps> = ({
 
   const refreshPasskeys = useCallback(async () => {
     try {
-      const [pkRes, settingsRes] = await Promise.all([
-        listPasskeys(),
-        fetchSettings().catch(() => null)
-      ]);
+      const pkRes = await listPasskeys();
       setCredentials(Array.isArray(pkRes.credentials) ? pkRes.credentials : []);
-      if (settingsRes && settingsRes.passkeys_enabled !== undefined) {
-        setPasskeysEnabled(Number(settingsRes.passkeys_enabled) !== 0);
-      } else {
-        setPasskeysEnabled(Boolean(pkRes.enabled));
-      }
-    } catch {
-      // Non-fatal on initial load
+      setPasskeysEnabled(Boolean(pkRes.enabled));
+    } catch (err: unknown) {
+      setNoticeIsError(true);
+      setNotice(`Failed to load passkeys: ${getErrorMessage(err)}`);
     }
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([
-      listPasskeys(),
-      fetchSettings().catch(() => null)
-    ])
-      .then(([pkRes, settingsRes]) => {
+    listPasskeys()
+      .then((pkRes) => {
         if (cancelled) return;
         setCredentials(Array.isArray(pkRes.credentials) ? pkRes.credentials : []);
-        if (settingsRes && settingsRes.passkeys_enabled !== undefined) {
-          setPasskeysEnabled(Number(settingsRes.passkeys_enabled) !== 0);
-        } else {
-          setPasskeysEnabled(Boolean(pkRes.enabled));
-        }
+        setPasskeysEnabled(Boolean(pkRes.enabled));
       })
-      .catch(() => {
-        // Non-fatal on initial load
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setNoticeIsError(true);
+        setNotice(`Failed to load passkeys: ${getErrorMessage(err)}`);
       });
     return () => {
       cancelled = true;

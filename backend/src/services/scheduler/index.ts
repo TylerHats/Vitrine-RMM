@@ -211,19 +211,34 @@ export function resolveOfflineThresholdSec(): number {
   return Math.max(300, Math.min(3 * 3600, Math.ceil(maxInterval * 3)));
 }
 
-export function sweepStaleDeviceStatus(thresholdSec = resolveOfflineThresholdSec()): { markedOffline: string[] } {
+export function sweepStaleDeviceStatus(
+  thresholdSec = resolveOfflineThresholdSec(),
+  opts?: { reconcileDisconnectedWs?: boolean }
+): { markedOffline: string[] } {
   const markedOffline: string[] = [];
   try {
-    const stale = db
-      .prepare(
-        `SELECT id FROM devices
-          WHERE status = 'online'
-            AND COALESCE(ws_connected, 0) = 0
-            AND COALESCE(lifecycle_state, 'active') = 'active'
-            AND julianday(COALESCE(last_seen, created_at)) < julianday('now') - (? / 86400.0)`
-      )
-      .all(thresholdSec) as Array<{ id: string }>;
-    const mark = db.prepare("UPDATE devices SET status = 'offline' WHERE id = ? AND status = 'online'");
+    const reconcileWs = Boolean(opts?.reconcileDisconnectedWs);
+    const stale = reconcileWs
+      ? (db
+          .prepare(
+            `SELECT id, ws_connected FROM devices
+              WHERE status = 'online'
+                AND COALESCE(lifecycle_state, 'active') = 'active'
+                AND julianday(COALESCE(last_seen, created_at)) < julianday('now') - (? / 86400.0)`
+          )
+          .all(thresholdSec) as Array<{ id: string; ws_connected?: number | null }>)
+      : (db
+          .prepare(
+            `SELECT id, ws_connected FROM devices
+              WHERE status = 'online'
+                AND COALESCE(ws_connected, 0) = 0
+                AND COALESCE(lifecycle_state, 'active') = 'active'
+                AND julianday(COALESCE(last_seen, created_at)) < julianday('now') - (? / 86400.0)`
+          )
+          .all(thresholdSec) as Array<{ id: string; ws_connected?: number | null }>);
+    const mark = reconcileWs
+      ? db.prepare("UPDATE devices SET status = 'offline', ws_connected = 0 WHERE id = ? AND status = 'online'")
+      : db.prepare("UPDATE devices SET status = 'offline' WHERE id = ? AND status = 'online'");
     for (const row of stale) {
       if (agentSocketHub.isConnected(row.id)) continue;
       if (mark.run(row.id).changes > 0) markedOffline.push(row.id);
@@ -312,8 +327,8 @@ export async function runMaintenanceAndLifecycleTick(options?: {
   let scheduledBackupCreated = false;
   let automationsTriggered = 0;
 
-  // 0. Mark devices that stopped checking in as offline
-  sweepStaleDeviceStatus();
+  // 0. Mark devices that stopped checking in as offline (and clear stale ws_connected flags)
+  sweepStaleDeviceStatus(resolveOfflineThresholdSec(), { reconcileDisconnectedWs: true });
   expireStaleQueuedScriptTasks();
 
   // 1. Clear expired per-device maintenance_until flags & deactivate (do NOT delete!) completed maintenance windows
@@ -1095,9 +1110,9 @@ export async function runSelfHealingWatchdogSweep(): Promise<void> {
               const clientName = tenantRow?.name || 'Global MSP';
               const detailText = remOutput.slice(0, 2000) || `Watchdog monitor '${mon.name || condType}' failed remediation on ${dev.hostname || dev.id}.`;
               db.prepare(`
-                INSERT INTO psa_tickets (id, ticket_number, title, description, client_name, device_id, status, priority)
-                VALUES (?, ?, ?, ?, ?, ?, 'Open', 'High')
-              `).run(tktId, tktNum, ticketTitle, detailText, clientName, dev.id);
+                INSERT INTO psa_tickets (id, ticket_number, title, description, client_name, tenant_id, device_id, status, priority)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'Open', 'High')
+              `).run(tktId, tktNum, ticketTitle, detailText, clientName, dev.tenant_id || null, dev.id);
               await syncTicketWithExternalPsas({
                 localTicketId: tktId,
                 ticketNumber: tktNum,

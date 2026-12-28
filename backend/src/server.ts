@@ -4,8 +4,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
 import compress from '@fastify/compress';
 import fastifyWebsocket from '@fastify/websocket';
-import rateLimit from '@fastify/rate-limit';
-import { buildGlobalRateLimitOptions, claimRateLimitRegistration } from './routes/api/rateLimiting.js';
+import { registerGlobalRateLimiting } from './routes/api/rateLimiting.js';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
@@ -15,9 +14,11 @@ import { initDatabase, closeDatabase, db, BRANDING_DIR_PATH, APP_VERSION } from 
 import { backfillAuditLogChain } from './services/audit/index.js';
 import { registerApiRoutes } from './routes/api.js';
 import {
+  canonicalizeRequestPath,
   getSecurityHeaderCacheEpoch,
   invalidateSecurityHeaderCaches as bumpSecurityHeaderCacheEpoch
 } from './routes/api/middleware.js';
+import { parseUtcSqlTimestampMs } from './utils/time.js';
 import {
   isHttpsRequest,
   extractAuthContext,
@@ -421,7 +422,8 @@ async function startServer() {
       if (isHttpsRequest(req)) {
         reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
       }
-      if ((req.raw.url || '').startsWith('/branding/')) {
+      const canonPath = canonicalizeRequestPath(req.raw.url || '/');
+      if (canonPath && canonPath.startsWith('/branding/')) {
         reply.header('Content-Security-Policy', "default-src 'none'; sandbox");
       } else {
         reply.header('Content-Security-Policy', buildContentSecurityPolicy());
@@ -465,9 +467,7 @@ async function startServer() {
 
   await server.register(fastifyWebsocket);
 
-  if (claimRateLimitRegistration(server)) {
-    await server.register(rateLimit, buildGlobalRateLimitOptions());
-  }
+  await registerGlobalRateLimiting(server);
 
   // Raw binary stream support (Reverse Proxy Upload Probe + High-Speed Chunked File Transfer)
   server.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_req, payload, done) => {
@@ -1212,8 +1212,8 @@ async function startServer() {
           if (!latest?.recorded_at) {
             stale = true;
           } else {
-            const latestMs = new Date(String(latest.recorded_at).replace(' ', 'T')).getTime();
-            stale = Number.isNaN(latestMs) || nowMs - latestMs >= 30_000;
+            const latestMs = parseUtcSqlTimestampMs(latest.recorded_at);
+            stale = !Number.isFinite(latestMs) || nowMs - latestMs >= 30_000;
           }
         } catch {
           stale = true;
@@ -1389,13 +1389,10 @@ async function startServer() {
     }
     const auth = extractAuthContext(req);
     if (!auth || auth.mfaEnrollmentOnly) {
-      const settingsRow = (db.prepare('SELECT is_onboarded, oobe_completed FROM settings WHERE id = 1').get() || {}) as any;
-      if (settingsRow.is_onboarded || settingsRow.oobe_completed || auth?.mfaEnrollmentOnly) {
-        try {
-          socket.close(1008, auth?.mfaEnrollmentOnly ? 'MFA enrollment confirmation required' : 'Authentication required');
-        } catch {}
-        return;
-      }
+      try {
+        socket.close(1008, auth?.mfaEnrollmentOnly ? 'MFA enrollment confirmation required' : 'Authentication required');
+      } catch {}
+      return;
     }
     try {
       socket.send(
@@ -1411,6 +1408,10 @@ async function startServer() {
       try {
         if (isBinary) {
           const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+          if (buf.length > 2 * 1024 * 1024) {
+            socket.close(1009, 'Probe payload exceeds 2 MiB limit');
+            return;
+          }
           socket.send(buf, { binary: true });
         } else {
           const text = data.toString();

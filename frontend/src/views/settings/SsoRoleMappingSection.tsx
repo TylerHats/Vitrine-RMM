@@ -3,6 +3,7 @@ import { Plus, Trash2 } from 'lucide-react';
 import { requestJson } from '../../services/api/client.js';
 import { SectionHeader } from './SectionHeader.js';
 import { getErrorMessage } from './helpers.js';
+import type { RequestMfaRetryFn } from './types.js';
 
 interface Rule {
   claim: string;
@@ -26,7 +27,7 @@ interface MappingState {
 const ROLE_LABELS: Record<string, string> = { technician: 'Technician', client_admin: 'Client Admin', auditor: 'Auditor (read only)' };
 
 /** Map identity-provider groups or claims to Vitrine roles, plus the SSO sign-out switch. */
-export const SsoRoleMappingSection: React.FC = () => {
+export const SsoRoleMappingSection: React.FC<{ requestMfaRetry?: RequestMfaRetryFn }> = ({ requestMfaRetry }) => {
   const [st, setSt] = useState<MappingState | null>(null);
   const [tenants, setTenants] = useState<Array<{ id: string; name: string }>>([]);
   useEffect(() => {
@@ -52,12 +53,22 @@ export const SsoRoleMappingSection: React.FC = () => {
     setSaving(true);
     setMsg(null);
     try {
-      const res = await requestJson<MappingState>('/settings/sso-role-mapping', {
+      const res = await requestJson<MappingState & { mfaRequired?: boolean }>('/settings/sso-role-mapping', {
         method: 'PUT',
         body: JSON.stringify({ enabled: st.enabled, rules: st.rules, noMatch: st.noMatch, rpLogoutEnabled: st.rpLogoutEnabled, jitEnabled: st.jitEnabled, stepUpWindowMinutes: st.stepUpWindowMinutes }),
         returnErrorPayload: true
       });
-      if (res.error) setMsg(`⚠ ${res.error}`);
+      if (res.mfaRequired) {
+        if (requestMfaRetry) {
+          requestMfaRetry({
+            title: 'Step-Up MFA: Update SSO Role Mapping',
+            secretType: 'sso_role_mapping',
+            onVerified: save
+          });
+        } else {
+          setMsg('⚠ Step-up verification required. Complete the MFA prompt and retry saving.');
+        }
+      } else if (res.error) setMsg(`⚠ ${res.error}`);
       else {
         setSt(res);
         setMsg('✓ Saved.');

@@ -122,7 +122,7 @@ Open `http://localhost:8080` (or your HTTPS reverse proxy URL) in your browser:
 *   *Note on the Alpha Channel*: CI publishes server container images only on GitHub Releases (never an `:alpha` rolling Docker tag). Keep the **Control Plane** on Stable to pull release images (`docker compose pull && docker compose up -d`), or build the server container locally from source on `main`.
 *   **In-UI Per-OS Agent Updates (Works Directly Inside Docker!)**: Unlike the read-only control-plane container image, **Windows, Linux, and macOS agent binary slots** live in persistent volume storage (`/app/data/agent-slots/`). Inside **Settings -> Updates & System Backups**, Docker administrators can update individual OS agent slots from GitHub (`v*`, targeted `agent-<os>-v*` releases, or rolling `alpha-agents`), upload verified manual `.tar.gz` bundles, roll back a slot cleanly via `.prev`, inspect `pendingCiBuild` status if GitHub `macos-15` runners are queued (keeping working cached macOS binaries active with zero OTA loop), and review the pre-update **Compatibility Warning Modal** listing any active endpoints below `v2.4.0`, unknown versions, or legacy protocol before applying updates.
 
-Inside **Settings -> Updates & System Backups**, Vitrine detects `VITRINE_DOCKER=true`, separates the **Control Plane** engine (creating pre-upgrade encrypted `.vrmm-backup.gz` archives and displaying host `docker compose` commands) from **Per-OS Agent Binary Slots** and **Hierarchical Endpoint Agent Rollout Policies** (`Device > Site > Client > Global` with version pinning, Wire Protocol `v1`/`v2` compatibility, and `.ota.prev` rollback):
+Inside **Settings -> Updates & System Backups**, Vitrine detects `VITRINE_DOCKER=true`, separates the **Control Plane** engine (creating pre-upgrade encrypted `.vrmm-backup.gz` archives and displaying host `docker compose` commands) from **Per-OS Agent Binary Slots** and **Hierarchical Endpoint Agent Rollout Policies** (`Device > Site > Client > Global` with version pinning, Wire Protocol `v1`/`v2`/`v3` compatibility, and `.ota.prev` rollback):
 
 ```bash
 docker compose pull
@@ -165,7 +165,7 @@ docker compose up -d
 | `VITRINE_MACOS_RELEASE_URL` | *(unset)* | Optional custom HTTP/HTTPS URL override for downloading `vitrine-macos-universal.tar.gz` (useful for air-gapped or self-hosted mirrors). |
 | `VITRINE_MACOS_SHA256_URL` | `${VITRINE_MACOS_RELEASE_URL}.sha256` | Optional custom HTTP/HTTPS URL override for downloading the macOS bundle checksum file (`vitrine-macos-universal.tar.gz.sha256`). |
 | `VITRINE_MACOS_PINNED_SHA256` | *(unset)* | Optional pinned 64-hex SHA-256 checksum enforced when fetching `vitrine-macos-universal.tar.gz` for Linux-hosted macOS `.pkg` generation. |
-| `VITRINE_RATE_LIMIT_MAX_STRICT` / `_API` / `_AGENT` / `_WEB` | `30` / `400` / `1200` / `300` | Optional per-minute bucket limits for global `@fastify/rate-limit` throttling (`strict` auth/public/guest, `api` dashboard, `agent` telemetry/check-ins keyed by hashed agent token, and `web` static/WS upgrades). |
+| `VITRINE_RATE_LIMIT_MAX_STRICT` / `_API` / `_AGENT` / `_WEB` | `30` / `400` / `1200` / `300` | Optional per-minute bucket limits for global `@fastify/rate-limit` throttling (`strict` auth/public/guest/guest-portal per IP, `api` dashboard keyed by verified user ID, `agent` telemetry/check-ins/OTA keyed by verified `devices.id`, and `web` static/WS upgrades). |
 | `VITRINE_ENABLE_GIT_SELF_PULL` / `VITRINE_DISABLE_GIT_SELF_PULL` | *(unset in Docker; `DISABLE=true` on systemd)* | Explicit overrides controlling bare-metal git self-updater pulls outside Docker deployments (`install.sh` sets `VITRINE_DISABLE_GIT_SELF_PULL=true` by default under `ProtectSystem=strict`). |
 | `VITRINE_AMT_TLS` / `VITRINE_AMT_TLS_REJECT_UNAUTHORIZED` | *(unset / `true`)* | Optional Intel AMT TLS overrides for CIRA MPS / WS-MAN TLS verification. |
 | `VITRINE_SKIP_AGENT_COMPILE` | `false` | Optional build-time toggle skipping native agent compilation during backend builds. |
@@ -182,7 +182,7 @@ docker compose up -d
 ## 📁 Persistent Volumes & Disaster Recovery (`/app/data` & `/app/branding`)
 
 *   `/app/data` (`chmod 700` inside container):
-    *   `vitrine.db`: SQLite WAL database (Schema **`v23`** + `devices_fts`) with `v2:` canonical HMAC-SHA256 hash-chained audit logs and `audit_chain_anchors`.
+    *   `vitrine.db`: SQLite WAL database (Schema **`v24`** + `devices_fts`) with `v2:` canonical HMAC-SHA256 hash-chained audit logs and `audit_chain_anchors`.
     *   `.vault-key.json`: Auto-generated instance master secret & KDF salt (`0600` permissions, unless overridden by `VITRINE_MASTER_KEY_FILE`, `VITRINE_MASTER_KEY`, or `LAPS_MASTER_SECRET`).
     *   `backups/`: Scheduled, manual, and pre-upgrade Streaming V3 AES-256-GCM `.vrmm-backup.gz` (`VRMMENC2`, backward-compatible with `VRMMENC1`) archives.
     *   `recordings/`: Server-side `ffmpeg` VP8 `.webm` remote & Ghost session recordings with SHA-256 verification.

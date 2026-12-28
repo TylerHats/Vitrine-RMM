@@ -1,4 +1,5 @@
 #include "vitrine-common.hpp"
+#include <sddl.h>
 #include <commctrl.h>
 
 using namespace vitrine;
@@ -140,10 +141,37 @@ static bool isRegularNonReparseFile(const std::wstring& filePath) {
   return (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
 }
 
+static bool createAdminOnlyTempDir(std::wstring& outDir) {
+  wchar_t winDir[MAX_PATH]{};
+  DWORD n = GetWindowsDirectoryW(winDir, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) return false;
+  std::wstring baseTemp = joinPath(std::wstring(winDir, n), L"Temp");
+  ensureDirRecursive(baseTemp);
+  std::wstring dirPath = joinPath(baseTemp, L"VitrinePromote-" + utf8ToWide(randomHexStr(16)));
+  PSECURITY_DESCRIPTOR pSd = nullptr;
+  // SYSTEM & Built-in Administrators full control only; no inheritance from parent Temp
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", 1 /* SDDL_REVISION_1 */, &pSd, nullptr)) {
+    return false;
+  }
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = pSd;
+  sa.bInheritHandle = FALSE;
+  BOOL ok = CreateDirectoryW(dirPath.c_str(), &sa);
+  LocalFree(pSd);
+  if (!ok) return false;
+  DWORD attr = GetFileAttributesW(dirPath.c_str());
+  if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    RemoveDirectoryW(dirPath.c_str());
+    return false;
+  }
+  outDir = dirPath;
+  return true;
+}
+
 static int qsPromoteToPermanent(const JsonVal& embeddedCfg, const std::wstring& qsDirArg) {
   if (!isWinProcessElevated()) return ERROR_ELEVATION_REQUIRED;
-  // selfDir holds the downloaded installer (our own folder, which only admins can write when the
-  // tech's credentials started us from the staged copy); sessionDir holds the session identity.
   std::wstring selfDir = getSelfDir();
   std::wstring sessionDir = selfDir;
   if (!qsDirArg.empty()) {
@@ -175,20 +203,40 @@ static int qsPromoteToPermanent(const JsonVal& embeddedCfg, const std::wstring& 
   JsonVal pj;
   if (pr.statusCode < 200 || pr.statusCode >= 300 || !parseJson(pr.body, pj)) return 3;
   std::string installerPath = pj.getStr("installerPath");
-  if (installerPath.empty() || installerPath[0] != '/') return 3;
+  if (installerPath.empty() || installerPath[0] != '/' || installerPath.find("..") != std::string::npos) return 3;
 
-  // The standard signed installer, stamped with a one-time enrollment token for the tech's client
-  // (or Pending Assignment). Running it silently re-enrolls this PC as a standard managed device.
-  std::wstring installerExe = joinPath(selfDir, L"standard-installer.exe");
-  std::string err;
-  if (!httpDownloadToFile(srv + installerPath, installerExe, allowSelfSigned, err, 120000, {}, nullptr)) {
+  // Stage standard-installer.exe inside a fresh Admin-only dir under %SystemRoot%\Temp (never user-writable selfDir)
+  std::wstring stageDir;
+  if (!createAdminOnlyTempDir(stageDir)) return 4;
+  std::wstring installerExe = joinPath(stageDir, L"standard-installer.exe");
+  auto cleanupStage = [&]() {
     DeleteFileW(installerExe.c_str());
+    RemoveDirectoryW(stageDir.c_str());
+  };
+
+  HttpResponse dlRes = httpRequest(srv + installerPath, "GET", "", {}, allowSelfSigned, 120000, nullptr);
+  if (dlRes.statusCode < 200 || dlRes.statusCode >= 300 || dlRes.body.size() < 4096) {
+    cleanupStage();
+    return 4;
+  }
+  HANDLE hf = CreateFileW(
+      installerExe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (hf == INVALID_HANDLE_VALUE) {
+    cleanupStage();
+    return 4;
+  }
+  DWORD wr = 0;
+  BOOL wrote = WriteFile(hf, dlRes.body.data(), static_cast<DWORD>(dlRes.body.size()), &wr, nullptr);
+  CloseHandle(hf);
+  if (!wrote || wr != dlRes.body.size()) {
+    cleanupStage();
     return 4;
   }
   if (embeddedCfg.getBool("strictAuthenticodeVerify", false)) {
     std::string sig;
     if (!verifyAuthenticodeSignature(installerExe, sig, embeddedCfg.getBool("checkRevocation", false))) {
-      DeleteFileW(installerExe.c_str());
+      cleanupStage();
       return 5;
     }
   }
@@ -199,15 +247,15 @@ static int qsPromoteToPermanent(const JsonVal& embeddedCfg, const std::wstring& 
   si.wShowWindow = SW_HIDE;
   PROCESS_INFORMATION pi{};
   std::wstring cmd = L"\"" + installerExe + L"\" /S";
-  if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, selfDir.c_str(), &si, &pi)) {
-    DeleteFileW(installerExe.c_str());
+  if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, stageDir.c_str(), &si, &pi)) {
+    cleanupStage();
     return 7;
   }
   CloseHandle(pi.hThread);
   DWORD code = 1;
   if (WaitForSingleObject(pi.hProcess, 300000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
   CloseHandle(pi.hProcess);
-  DeleteFileW(installerExe.c_str());
+  cleanupStage();
   if (code == 0) writeTextFileAtomic(qsPromotedFlagPath(sessionDir), "1");
   return static_cast<int>(code);
 }
@@ -682,11 +730,16 @@ static LRESULT CALLBACK qsWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
       break;
     }
     case WM_TIMER:
-      if (wp == ID_QS_PROMOTE_TIMER && g_qs && g_qs->hWorkerProc &&
-          WaitForSingleObject(g_qs->hWorkerProc, 0) == WAIT_OBJECT_0) {
-        CloseHandle(g_qs->hWorkerProc);
-        g_qs->hWorkerProc = nullptr;
-        if (!g_qs->promotedShown) {
+      if (wp == ID_QS_PROMOTE_TIMER && g_qs) {
+        bool workerExited = false;
+        EnterCriticalSection(&g_qs->procCs);
+        if (g_qs->hWorkerProc && WaitForSingleObject(g_qs->hWorkerProc, 0) == WAIT_OBJECT_0) {
+          CloseHandle(g_qs->hWorkerProc);
+          g_qs->hWorkerProc = nullptr;
+          workerExited = true;
+        }
+        LeaveCriticalSection(&g_qs->procCs);
+        if (workerExited && !g_qs->promotedShown) {
           SetWindowTextW(g_qs->hCodeLbl, L"Support session ended.");
           SetWindowTextW(g_qs->hDisconnectBtn, L"Close");
           InvalidateRect(g_qs->hDisconnectBtn, nullptr, TRUE);
@@ -742,6 +795,7 @@ static LRESULT CALLBACK qsWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nCmdShow) {
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
   {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);

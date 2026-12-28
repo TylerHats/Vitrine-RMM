@@ -90,6 +90,18 @@ export function isReadOnlyUser(user?: AuthUser | { role?: string | null } | null
   return role === 'client_admin' || role === 'auditor' || role === 'readonly';
 }
 
+const ADMIN_ONLY_FALLBACK_PERMISSIONS = new Set<string>([
+  'users:manage',
+  'settings:write',
+  'backups:manage',
+  'audit:export',
+  'laps:reveal',
+  'laps:rotate',
+  'remote:elevate',
+  'remote:unattended',
+  'policies:write'
+]);
+
 export function hasPermission(user: AuthUser | null | undefined, permission: string): boolean {
   if (!user) return false;
   if (isSuperAdmin(user)) return true;
@@ -105,6 +117,9 @@ export function hasPermission(user: AuthUser | null | undefined, permission: str
   if (isReadOnlyUser(user)) {
     const role = String(user.role || '').toLowerCase();
     return permission === 'devices:read' || (role === 'auditor' && permission === 'audit:export');
+  }
+  if (ADMIN_ONLY_FALLBACK_PERMISSIONS.has(permission)) {
+    return false;
   }
   return isTechnicianOrAbove(user);
 }

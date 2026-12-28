@@ -15,6 +15,7 @@ import {
 import { canMutateFleet } from '../utils/permissions.js';
 
 interface SelfHealingViewProps {
+  selectedTenantId?: string;
   currentUser?: AuthUser | null;
 }
 
@@ -124,13 +125,18 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
     setStatusIsError(false);
     setStatusMessage(null);
     try {
-      await createSelfHealingMonitor({
+      const res = (await createSelfHealingMonitor({
         name: newName.trim(),
         condition_type: newConditionType,
         condition_value: newConditionValue.trim(),
         remediation_script_id: effectiveScriptId,
         cooldown_min: newCooldown
-      });
+      })) as { success?: boolean; error?: string };
+      if (res?.success === false || res?.error) {
+        setStatusIsError(true);
+        setStatusMessage(res.error || 'Failed to create watchdog monitor.');
+        return;
+      }
       setStatusIsError(false);
       setStatusMessage(`Watchdog monitor "${newName.trim()}" created.`);
       await loadAll();
@@ -149,7 +155,12 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
     setStatusIsError(false);
     setStatusMessage(null);
     try {
-      await updateSelfHealingMonitor(m.id, { enabled: m.enabled ? 0 : 1 });
+      const res = (await updateSelfHealingMonitor(m.id, { enabled: m.enabled ? 0 : 1 })) as { success?: boolean; error?: string };
+      if (res?.success === false || res?.error) {
+        setStatusIsError(true);
+        setStatusMessage(res.error || 'Failed to toggle watchdog monitor.');
+        return;
+      }
       await loadAll();
     } catch (err: unknown) {
       setStatusIsError(true);

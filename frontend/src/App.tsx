@@ -232,11 +232,13 @@ export function App() {
   const [authMeta, setAuthMeta] = useState<{
     initialized: boolean;
     oidcEnabled: boolean;
+    passkeysEnabled: boolean;
     isOnboarded: boolean;
     enabledModules?: Record<string, boolean>;
   }>({
     initialized: true,
     oidcEnabled: false,
+    passkeysEnabled: true,
     isOnboarded: true
   });
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
@@ -323,7 +325,7 @@ export function App() {
     device: null
   });
   const [onboardingOpen, setOnboardingOpen] = useState(false);
-  const [hasAutoCheckedOobe, setHasAutoCheckedOobe] = useState(false);
+  const hasAutoCheckedOobeRef = useRef(false);
   const [qbrOpen, setQbrOpen] = useState(false);
   const [installerModalOpen, setInstallerModalOpen] = useState(false);
   const [guestAccessModalOpen, setGuestAccessModalOpen] = useState(false);
@@ -407,7 +409,7 @@ export function App() {
     setSearchQuery('');
     setCurrentView('dashboard');
     setIsMobileSidebarOpen(false);
-    setHasAutoCheckedOobe(false);
+    hasAutoCheckedOobeRef.current = false;
     setDismissedUpdateBanner(false);
     setQsSessions([]);
     setQsSelectedSession(null);
@@ -445,10 +447,16 @@ export function App() {
       if (pub) {
         setPublicConfig(pub);
       }
-      const authTyped = auth as { oidcEnabled?: boolean; isOnboarded?: boolean; enabled_modules?: Record<string, boolean> };
+      const authTyped = auth as {
+        oidcEnabled?: boolean;
+        passkeysEnabled?: boolean;
+        isOnboarded?: boolean;
+        enabled_modules?: Record<string, boolean>;
+      };
       setAuthMeta({
         initialized: auth.initialized,
         oidcEnabled: Boolean(authTyped.oidcEnabled),
+        passkeysEnabled: authTyped.passkeysEnabled !== false,
         isOnboarded: authTyped.isOnboarded !== undefined ? Boolean(authTyped.isOnboarded) : true,
         enabledModules: authTyped.enabled_modules
       });
@@ -539,13 +547,13 @@ export function App() {
           setSettings(sets);
         }
         if (
-          !hasAutoCheckedOobe &&
+          !hasAutoCheckedOobeRef.current &&
           checkIsSuperAdmin(currentUser) &&
           sets.oobe_completed === 0 &&
           sets.is_onboarded === 0
         ) {
+          hasAutoCheckedOobeRef.current = true;
           setOnboardingOpen(true);
-          setHasAutoCheckedOobe(true);
         }
       }
       if (upd) {
@@ -560,7 +568,7 @@ export function App() {
     } finally {
       setDevicesLoaded((prev) => (prev ? prev : true));
     }
-  }, [guestGrantId, isQuickSupportRoute, currentUser, needsInitialMfaConfirm, hasAutoCheckedOobe]);
+  }, [guestGrantId, isQuickSupportRoute, currentUser, needsInitialMfaConfirm]);
 
   const loadData = useCallback(() => loadFleetData(false), [loadFleetData]);
 
@@ -776,19 +784,24 @@ export function App() {
   }
 
   const handleLogout = async () => {
+    let redirectedToIdp = false;
     try {
       const res = (await logoutSession()) as { success: boolean; endSessionUrl?: string | null };
       // SSO sign-outs continue at the identity provider so its session ends too.
-      if (res?.endSessionUrl && /^https?:\/\//i.test(res.endSessionUrl)) {
+      const safeEndSessionUrl = sanitizeSafeUrl(res?.endSessionUrl);
+      if (safeEndSessionUrl && /^https?:\/\//i.test(safeEndSessionUrl)) {
+        redirectedToIdp = true;
         purgeSensitiveSessionState();
-        window.location.assign(res.endSessionUrl);
+        window.location.assign(safeEndSessionUrl);
         return;
       }
     } catch {
       // Ignore network errors during logout cleanup
     } finally {
-      purgeSensitiveSessionState();
-      await refreshAuthAndPublic();
+      if (!redirectedToIdp) {
+        purgeSensitiveSessionState();
+        await refreshAuthAndPublic();
+      }
     }
   };
 
@@ -818,6 +831,7 @@ export function App() {
           mfaVerifiedUntil: null,
           isOnboarded: authMeta.isOnboarded || Boolean(settings?.is_onboarded),
           oidcEnabled: authMeta.oidcEnabled,
+          passkeysEnabled: authMeta.passkeysEnabled,
           branding: {
             brand_name: settings?.brand_name || publicConfig?.brand_name || 'Vitrine RMM',
             brand_logo_url: settings?.brand_logo_url || publicConfig?.brand_logo_url || '/branding/logo.png',
@@ -1171,21 +1185,22 @@ export function App() {
               {effectiveView === 'patching' && (
                 <PatchManagementView
                   settings={settings}
+                  selectedTenantId={selectedTenantId}
                   onSettingsUpdated={handleSettingsUpdated}
                   currentUser={currentUser}
                 />
               )}
               {effectiveView === 'scripts' && currentUser.role !== 'client_admin' && (
-                <ScriptLibraryView devices={devices} currentUser={currentUser} />
+                <ScriptLibraryView devices={devices} selectedTenantId={selectedTenantId} currentUser={currentUser} />
               )}
               {effectiveView === 'self-healing' && currentUser.role !== 'client_admin' && (
-                <SelfHealingView currentUser={currentUser} />
+                <SelfHealingView selectedTenantId={selectedTenantId} currentUser={currentUser} />
               )}
               {effectiveView === 'topology' && enabledModules.network_topology && currentUser.role !== 'client_admin' && (
-                <NetworkTopologyView currentUser={currentUser} />
+                <NetworkTopologyView selectedTenantId={selectedTenantId} currentUser={currentUser} />
               )}
               {effectiveView === 'virtualization' && enabledModules.virtualization && currentUser.role !== 'client_admin' && (
-                <VirtualizationView currentUser={currentUser} />
+                <VirtualizationView selectedTenantId={selectedTenantId} currentUser={currentUser} />
               )}
               {effectiveView === 'recordings' && currentUser.role !== 'client_admin' && (
                 <SessionRecordingsView
@@ -1197,7 +1212,7 @@ export function App() {
                 />
               )}
               {effectiveView === 'psa' && enabledModules.psa_ticketing && currentUser.role !== 'client_admin' && (
-                <PsaSyncView tenants={tenants} devices={devices} currentUser={currentUser} />
+                <PsaSyncView tenants={tenants} devices={devices} selectedTenantId={selectedTenantId} currentUser={currentUser} />
               )}
               {effectiveView === 'backups' && enabledModules.backups && currentUser.role !== 'client_admin' && (
                 <BackupsView devices={devices} selectedTenantId={selectedTenantId} currentUser={currentUser} />

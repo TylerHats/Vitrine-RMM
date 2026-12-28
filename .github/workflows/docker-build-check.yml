@@ -9,6 +9,8 @@ on:
       - "Dockerfile"
       - ".dockerignore"
       - "backend/package*.json"
+      - "backend/windows-agent/**"
+      - "backend/posix-agent/**"
       - "frontend/package*.json"
   workflow_dispatch:
     inputs:

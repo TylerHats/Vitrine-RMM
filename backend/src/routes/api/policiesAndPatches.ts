@@ -122,10 +122,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
       });
     }
     const allowedTenants = getAllowedTenantIds(request.auth?.user);
-    // Temporary signature cast until Worker 1B extends evaluateFleetAlertConditions(allowedTenants)
-    return await (evaluateFleetAlertConditions as (allowedTenants?: string[] | null) => ReturnType<typeof evaluateFleetAlertConditions>)(
-      allowedTenants
-    );
+    return await evaluateFleetAlertConditions(allowedTenants);
   });
 
   const OVERRIDABLE_POLICY_COLUMNS = [
@@ -877,14 +874,14 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
     }
 
     const body = (request.body || {}) as { filename?: string; base64Data?: string };
-    const saved = saveValidatedBrandingRasterImage(body.base64Data, `policy-${id}`);
-    if (!saved.ok) {
-      return reply.status(saved.status).send({ error: saved.error });
-    }
-
     const trayUrlErr = validatePolicyTrayUrls(body);
     if (trayUrlErr) {
       return reply.status(400).send({ success: false, error: trayUrlErr });
+    }
+
+    const saved = saveValidatedBrandingRasterImage(body.base64Data, `policy-${id}`);
+    if (!saved.ok) {
+      return reply.status(saved.status).send({ error: saved.error });
     }
 
     const prevOverrides = new Set<string>(safeJsonParse<string[]>(existing.overrides_json, []));
@@ -954,29 +951,42 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
 
       const ext = isMp4 ? '.mp4' : '.webm';
       const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-      const safeSlug = id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'policy';
-      const outFilename = `ht-${safeSlug}-${sha256.slice(0, 12)}${ext}`;
+      const policyHash = crypto.createHash('sha256').update(String(existing.id)).digest('hex').slice(0, 12);
+      const outFilename = `ht-${policyHash}-${sha256.slice(0, 12)}${ext}`;
+      let decodedRawName = rawFilename || `hold-theme${ext}`;
+      try {
+        decodedRawName = decodeURIComponent(decodedRawName);
+      } catch {
+        // Keep raw filename if not valid percent-encoding
+      }
       const displayName =
         path
-          .basename(rawFilename || `hold-theme${ext}`)
+          .basename(decodedRawName)
           .replace(/[^a-zA-Z0-9._-]/g, '')
           .slice(0, 100) || `hold-theme${ext}`;
 
-      fs.mkdirSync(holdThemesDir, { recursive: true, mode: 0o755 });
+      const resolvedRoot = path.resolve(holdThemesDir);
+      fs.mkdirSync(resolvedRoot, { recursive: true, mode: 0o755 });
       const prevTheme = existing.blank_screen_theme_json
         ? parsePolicyBlankScreenTheme(existing.blank_screen_theme_json)
         : parsePolicyBlankScreenTheme(null);
       if (prevTheme.videoUrl) {
         const oldName = path.basename(prevTheme.videoUrl);
         if (oldName && oldName !== outFilename && /^ht-[a-zA-Z0-9._-]+\.(mp4|webm)$/.test(oldName)) {
-          try {
-            fs.unlinkSync(path.join(holdThemesDir, oldName));
-          } catch {}
+          const oldPath = path.resolve(resolvedRoot, oldName);
+          if (oldPath.startsWith(resolvedRoot + path.sep)) {
+            try {
+              fs.unlinkSync(oldPath);
+            } catch {}
+          }
         }
       }
 
-      const outPath = path.join(holdThemesDir, outFilename);
-      const tmpPath = `${outPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+      const outPath = path.resolve(resolvedRoot, outFilename);
+      const tmpPath = path.resolve(resolvedRoot, `${outFilename}.${crypto.randomUUID().slice(0, 8)}.tmp`);
+      if (!outPath.startsWith(resolvedRoot + path.sep) || !tmpPath.startsWith(resolvedRoot + path.sep)) {
+        return reply.status(400).send({ error: 'Invalid hold theme output path.' });
+      }
       fs.writeFileSync(tmpPath, buf, { mode: 0o644 });
       fs.renameSync(tmpPath, outPath);
 
@@ -1040,10 +1050,16 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
   });
 
   server.get('/api/hold-themes/media/:filename', async (request, reply) => {
-    // Allow authenticated console users OR active enrolled devices presenting x-vitrine-agent-token
+    // Allow authenticated console users (after MFA enrollment) OR active enrolled devices presenting x-vitrine-agent-token
     const agentAuth = authenticateAgentRequest(request, { allowArchived: false });
     if (!request.auth && !agentAuth.valid) {
       return reply.status(401).send({ error: 'Authentication or valid device token required.' });
+    }
+    if (!agentAuth.valid && request.auth?.mfaEnrollmentOnly) {
+      return reply.status(403).send({
+        error: 'Initial MFA enrollment verification is required before accessing protected resources.',
+        code: 'MFA_ENROLLMENT_REQUIRED'
+      });
     }
 
     const { filename } = request.params as { filename: string };
@@ -1051,9 +1067,38 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
       return reply.status(400).send({ error: 'Invalid hold theme media filename.' });
     }
     const resolvedRoot = path.resolve(holdThemesDir);
-    const resolvedFile = path.resolve(holdThemesDir, filename);
+    const resolvedFile = path.resolve(resolvedRoot, filename);
     if (!resolvedFile.startsWith(resolvedRoot + path.sep) || !fs.existsSync(resolvedFile)) {
       return reply.status(404).send({ error: 'Hold theme video not found.' });
+    }
+
+    // Enforce tenant ownership of the policy referencing this hold-theme video clip
+    const expectedUrl = `/api/hold-themes/media/${filename}`;
+    const ownerPolicies = db
+      .prepare('SELECT id, tier, target_id FROM policies WHERE blank_screen_theme_json LIKE ?')
+      .all(`%${expectedUrl}%`) as Array<{ id: string; tier: string; target_id: string | null }>;
+    if (ownerPolicies.length > 0) {
+      const isSharedScope = ownerPolicies.some(
+        (p) => p.tier === 'global' || p.tier === 'role' || p.tier === 'quicksupport'
+      );
+      if (!isSharedScope) {
+        const ownerTenantIds = new Set<string>();
+        for (const p of ownerPolicies) {
+          const tid = resolvePolicyTenantId(p.tier, p.target_id);
+          if (tid) ownerTenantIds.add(tid);
+        }
+        if (agentAuth.valid) {
+          const devTenantId = String(agentAuth.device?.tenant_id || '');
+          if (!devTenantId || !ownerTenantIds.has(devTenantId)) {
+            return reply.status(403).send({ error: 'Forbidden: hold theme media belongs to another client tenant.' });
+          }
+        } else if (request.auth?.user) {
+          const allowed = Array.from(ownerTenantIds).some((tid) => canUserAccessTenant(request.auth?.user, tid));
+          if (!allowed) {
+            return reply.status(403).send({ error: 'Forbidden: hold theme media belongs to another client tenant.' });
+          }
+        }
+      }
     }
 
     const stat = fs.statSync(resolvedFile);
