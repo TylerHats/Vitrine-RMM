@@ -227,6 +227,26 @@ function serializeSignature(value: unknown): string | null {
   }
 }
 
+function computeDevicesSignature(devs: Device[]): string {
+  if (!Array.isArray(devs) || devs.length === 0) return '0';
+  let sig = String(devs.length);
+  for (let i = 0; i < devs.length; i++) {
+    const d = devs[i];
+    sig += `;${d.id}|${d.hostname}|${d.status}|${d.ws_connected ? 1 : 0}|${d.last_seen}|${d.cpu_usage}|${d.ram_used_gb}|${d.ram_total_gb}|${d.disk_free_gb}|${d.disk_total_gb}|${d.net_rx_mbps ?? ''}|${d.net_tx_mbps ?? ''}|${d.uptime_seconds ?? ''}|${d.pending_reboot}|${d.quarantined}|${d.maintenance_active ? 1 : 0}|${d.maintenance_until ?? ''}|${d.lifecycle_state ?? ''}|${d.device_role}|${d.site_id}|${d.site_name ?? ''}|${d.tenant_id}|${d.tenant_name ?? ''}|${d.bitlocker_status}|${d.smart_status}|${d.ip_address}|${d.public_ip ?? ''}|${d.os_version}|${d.pending_patch_count ?? ''}|${d.software_count ?? ''}|${d.tags_json ?? ''}|${d.logged_in_user ?? ''}|${d.companion_installed ? 1 : 0}|${d.agent_privilege_mode ?? ''}|${d.cis_score_pct ?? ''}|${d.cis_last_scan_at ?? ''}|${d.hardware_details_json?.length ?? 0}`;
+  }
+  return sig;
+}
+
+function computeTenantsSignature(tens: Tenant[]): string {
+  if (!Array.isArray(tens) || tens.length === 0) return '0';
+  let sig = String(tens.length);
+  for (let i = 0; i < tens.length; i++) {
+    const t = tens[i];
+    sig += `;${t.id}|${t.name}|${t.device_count}|${t.lifecycle_state ?? ''}|${t.sites?.length ?? 0}`;
+  }
+  return sig;
+}
+
 export function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authMeta, setAuthMeta] = useState<{
@@ -360,6 +380,7 @@ export function App() {
   const pathMatchGuest = window.location.pathname.match(/^\/guest\/([^/]+)/i);
   const guestGrantId = pathMatchGuest?.[1] || urlParams.get('grant') || urlParams.get('guest');
   const pathname = window.location.pathname.toLowerCase();
+  const isGuestRoute = Boolean(guestGrantId) || pathname === '/guest' || pathname.startsWith('/guest/');
   const configuredQsPath = (publicConfig?.quicksupport_url_path || settings?.quicksupport_url_path || '/remote').toLowerCase();
   const isQuickSupportRoute =
     (locationTick >= 0 &&
@@ -522,24 +543,47 @@ export function App() {
   );
 
   const fleetFetchInFlightRef = useRef(false);
+  const lastUpdaterFetchAtRef = useRef(0);
+
+  const loadUpdaterStatus = useCallback(async (force = false) => {
+    if (isGuestRoute || isQuickSupportRoute || !currentUser || needsInitialMfaConfirm || !checkIsSuperAdmin(currentUser)) {
+      return;
+    }
+    const now = Date.now();
+    if (!force && now - lastUpdaterFetchAtRef.current < 300_000) return;
+    lastUpdaterFetchAtRef.current = now;
+    try {
+      const upd = await fetchUpdaterStatus();
+      if (upd) {
+        const nextUpdaterSig = serializeSignature(upd);
+        if (nextUpdaterSig === null || fleetSignatureRef.current.updater !== nextUpdaterSig) {
+          fleetSignatureRef.current.updater = nextUpdaterSig;
+          setUpdaterStatus(upd);
+        }
+      }
+    } catch {
+      // Ignore transient updater status errors
+    }
+  }, [isGuestRoute, isQuickSupportRoute, currentUser, needsInitialMfaConfirm]);
+
   const loadFleetData = useCallback(async (isBackgroundRefresh = false) => {
-    if (guestGrantId || isQuickSupportRoute || !currentUser || needsInitialMfaConfirm) return;
+    if (isGuestRoute || isQuickSupportRoute || !currentUser || needsInitialMfaConfirm) return;
     if (isBackgroundRefresh && fleetFetchInFlightRef.current) return;
     fleetFetchInFlightRef.current = true;
+    const canReadSettings = currentUser.role !== 'client_admin' && currentUser.role !== 'auditor';
     try {
-      const [devs, tens, sets, upd] = await Promise.all([
+      const [devs, tens, sets] = await Promise.all([
         fetchDevices(),
         fetchTenants(),
-        fetchSettings().catch(() => null),
-        checkIsSuperAdmin(currentUser) ? fetchUpdaterStatus().catch(() => null) : Promise.resolve(null)
+        canReadSettings ? fetchSettings().catch(() => null) : Promise.resolve(null)
       ]);
-      const nextDevicesSig = serializeSignature(devs);
-      if (!isBackgroundRefresh || nextDevicesSig === null || fleetSignatureRef.current.devices !== nextDevicesSig) {
+      const nextDevicesSig = computeDevicesSignature(devs);
+      if (!isBackgroundRefresh || fleetSignatureRef.current.devices !== nextDevicesSig) {
         fleetSignatureRef.current.devices = nextDevicesSig;
         setDevices(devs);
       }
-      const nextTenantsSig = serializeSignature(tens);
-      if (!isBackgroundRefresh || nextTenantsSig === null || fleetSignatureRef.current.tenants !== nextTenantsSig) {
+      const nextTenantsSig = computeTenantsSignature(tens);
+      if (!isBackgroundRefresh || fleetSignatureRef.current.tenants !== nextTenantsSig) {
         fleetSignatureRef.current.tenants = nextTenantsSig;
         setTenants(tens);
       }
@@ -559,33 +603,27 @@ export function App() {
           setOnboardingOpen(true);
         }
       }
-      if (upd) {
-        const nextUpdaterSig = serializeSignature(upd);
-        if (!isBackgroundRefresh || nextUpdaterSig === null || fleetSignatureRef.current.updater !== nextUpdaterSig) {
-          fleetSignatureRef.current.updater = nextUpdaterSig;
-          setUpdaterStatus(upd);
-        }
-      }
     } catch (err) {
       console.error('Error loading fleet data:', err);
     } finally {
       fleetFetchInFlightRef.current = false;
       setDevicesLoaded((prev) => (prev ? prev : true));
     }
-  }, [guestGrantId, isQuickSupportRoute, currentUser, needsInitialMfaConfirm]);
+  }, [isGuestRoute, isQuickSupportRoute, currentUser, needsInitialMfaConfirm]);
 
   const loadData = useCallback(() => loadFleetData(false), [loadFleetData]);
 
   useEffect(() => {
-    if (!currentUser || needsInitialMfaConfirm || guestGrantId || isQuickSupportRoute) return;
+    if (!currentUser || needsInitialMfaConfirm || isGuestRoute || isQuickSupportRoute) return;
     let cancelled = false;
+    const canReadSettings = currentUser.role !== 'client_admin' && currentUser.role !== 'auditor';
     const initLoad = async () => {
       if (popoutMode) {
         try {
           if (popoutDeviceId) {
             const [dev, sets] = await Promise.all([
               fetchDevice(popoutDeviceId).catch(() => null),
-              fetchSettings().catch(() => null)
+              canReadSettings ? fetchSettings().catch(() => null) : Promise.resolve(null)
             ]);
             if (!cancelled) {
               if (dev) setPopoutFallbackDevice(dev);
@@ -598,6 +636,9 @@ export function App() {
         return;
       }
       await loadData();
+      if (!cancelled) {
+        void loadUpdaterStatus(true);
+      }
     };
     void initLoad();
     if (popoutMode) {
@@ -610,6 +651,11 @@ export function App() {
         void loadFleetData(true);
       }
     }, 15000);
+    const updaterInterval = setInterval(() => {
+      if (!document.hidden) {
+        void loadUpdaterStatus(false);
+      }
+    }, 300_000);
     const onVisibilityChange = () => {
       if (!document.hidden) {
         void loadFleetData(true);
@@ -619,9 +665,10 @@ export function App() {
     return () => {
       cancelled = true;
       clearInterval(interval);
+      clearInterval(updaterInterval);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [loadData, loadFleetData, currentUser, needsInitialMfaConfirm, guestGrantId, isQuickSupportRoute, popoutMode, popoutDeviceId]);
+  }, [loadData, loadFleetData, loadUpdaterStatus, currentUser, needsInitialMfaConfirm, isGuestRoute, isQuickSupportRoute, popoutMode, popoutDeviceId]);
 
   const activeDeviceForDetail = selectedDeviceId
     ? devices.find((d) => d.id === selectedDeviceId) ||
@@ -745,7 +792,7 @@ export function App() {
     }
   };
 
-  if (guestGrantId) {
+  if (isGuestRoute) {
     return (
       <ErrorBoundary fallbackTitle="Guest Portal Error">
         <Suspense
@@ -755,7 +802,7 @@ export function App() {
             </div>
           }
         >
-          <GuestPortalView grantId={guestGrantId} />
+          <GuestPortalView grantId={guestGrantId || ''} brandName={publicConfig?.brand_name} />
         </Suspense>
       </ErrorBoundary>
     );
@@ -1011,6 +1058,7 @@ export function App() {
           setCurrentView(v);
           setSelectedDeviceId(null);
           setIsMobileSidebarOpen(false);
+          if (v === 'settings') void loadUpdaterStatus(true);
         }}
         theme={theme}
         onToggleTheme={toggleTheme}
@@ -1041,6 +1089,7 @@ export function App() {
           onSelectView={(v) => {
             setCurrentView(v);
             setSelectedDeviceId(null);
+            if (v === 'settings') void loadUpdaterStatus(true);
           }}
           onNavigateDevices={handleNavigateToDevices}
           currentUser={currentUser}
@@ -1090,6 +1139,7 @@ export function App() {
                     onClick={() => {
                       setCurrentView('settings');
                       setSelectedDeviceId(null);
+                      void loadUpdaterStatus(true);
                     }}
                   >
                     Review Release Notes &amp; Update
@@ -1115,7 +1165,6 @@ export function App() {
               onNavigateDevices={handleNavigateToDevices}
               onOpenInstaller={() => setInstallerModalOpen(true)}
               onOpenOnboarding={() => setOnboardingOpen(true)}
-              onRefreshFleet={loadData}
               currentUser={currentUser}
             />
           )}

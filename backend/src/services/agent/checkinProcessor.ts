@@ -143,6 +143,126 @@ export function isPrivateOrLoopbackIp(rawIp?: string | null): boolean {
   return true;
 }
 
+export function isCgnatIp(rawIp?: string | null): boolean {
+  const ip = normalizeIpAddress(rawIp).toLowerCase();
+  if (!ip) return false;
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+  }
+  return ip.startsWith('fd7a:115c:a1e0:');
+}
+
+export function isLinkLocalIp(rawIp?: string | null): boolean {
+  const ip = normalizeIpAddress(rawIp).toLowerCase();
+  if (!ip) return false;
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    return parts[0] === 169 && parts[1] === 254;
+  }
+  return ip.startsWith('fe80:');
+}
+
+const VIRTUAL_ADAPTER_NAME_RE =
+  /\b(tailscale|zerotier|wireguard|wg\d*|utun\d*|tun\d*|tap\d*|docker\d*|virbr\d*|br-|veth|vethernet|hyper-v|wsl|vmware|vmnet|vbox|virtualbox|loopback)/i;
+
+function scoreLanCandidate(ipRaw: string, macRaw?: string | null, adapterName?: string | null, hasGateway?: boolean): number {
+  const ip = normalizeIpAddress(ipRaw);
+  if (!ip || net.isIP(ip) === 0) return -1;
+  if (isLoopbackIp(ip) || isLinkLocalIp(ip)) return 0;
+  const mac = String(macRaw || '').trim().toUpperCase();
+  const hasRealMac = Boolean(mac && !mac.startsWith('00:00:00:00') && mac !== '00-00-00-00-00-00');
+  const isVirtName = Boolean(adapterName && VIRTUAL_ADAPTER_NAME_RE.test(adapterName));
+  if (isCgnatIp(ip) || isVirtName) {
+    return hasRealMac ? 2 : 1;
+  }
+  let score = net.isIPv4(ip) ? 5 : 3;
+  if (hasRealMac) score += 2;
+  if (hasGateway) score += 1;
+  return score;
+}
+
+export function selectPrimaryLanNetworkInfo(
+  reportedIp?: string | null,
+  reportedMac?: string | null,
+  hardwareDetails?: Record<string, any> | null
+): { ipAddress: string; macAddress: string } {
+  const normIp = normalizeIpAddress(reportedIp);
+  const normMac = String(reportedMac || '').trim();
+  const reportedHasRealMac = Boolean(normMac && !normMac.startsWith('00:00:00:00') && normMac !== '00-00-00-00-00-00');
+
+  const adapters: any[] = [
+    ...(Array.isArray(hardwareDetails?.network?.adapters) ? hardwareDetails.network.adapters : []),
+    ...(Array.isArray(hardwareDetails?.networkAdapters) ? hardwareDetails.networkAdapters : [])
+  ];
+
+  const matchedReportedAdapter = normIp
+    ? adapters.find((ad) => {
+        if (!ad || typeof ad !== 'object') return false;
+        const target = normIp.toLowerCase();
+        const adV4 = normalizeIpAddress(ad.ipv4 || ad.ipAddress || ad.ip).toLowerCase();
+        const adV6 = normalizeIpAddress(ad.ipv6).toLowerCase();
+        return (adV4 && adV4 === target) || (adV6 && adV6 === target);
+      })
+    : undefined;
+  const reportedAdapterName = matchedReportedAdapter
+    ? String(matchedReportedAdapter.name || matchedReportedAdapter.description || '')
+    : undefined;
+  const reportedHasGateway = matchedReportedAdapter
+    ? Boolean(matchedReportedAdapter.gateway || matchedReportedAdapter.defaultGateway)
+    : false;
+
+  let bestScore = scoreLanCandidate(normIp, normMac, reportedAdapterName, reportedHasGateway);
+  let bestIp = normIp;
+  let bestMac = normMac;
+
+  for (const ad of adapters) {
+    if (!ad || typeof ad !== 'object') continue;
+    const candidateV4 = normalizeIpAddress(ad.ipv4 || ad.ipAddress || ad.ip);
+    const candidateV6 = normalizeIpAddress(ad.ipv6);
+    const candidateIp = candidateV4 || candidateV6;
+    const candidateMac = String(ad.mac || '').trim();
+    const adName = String(ad.name || ad.description || '');
+    const hasGateway = Boolean(ad.gateway || ad.defaultGateway);
+    const sc = scoreLanCandidate(candidateIp, candidateMac, adName, hasGateway);
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestIp = candidateIp;
+      if (candidateMac && !candidateMac.startsWith('00:00:00:00')) {
+        bestMac = candidateMac;
+      }
+    }
+  }
+
+  if (adapters.length === 0 && hardwareDetails?.network) {
+    const netIp = normalizeIpAddress(
+      hardwareDetails.network.primaryIp || hardwareDetails.network.ipAddress || hardwareDetails.network.ipv6
+    );
+    const netMac = String(hardwareDetails.network.primaryMac || '').trim();
+    const sc = scoreLanCandidate(netIp, netMac);
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestIp = netIp;
+      if (netMac && !netMac.startsWith('00:00:00:00')) {
+        bestMac = netMac;
+      }
+    }
+  }
+
+  if (!reportedHasRealMac && (!bestMac || bestMac.startsWith('00:00:00:00'))) {
+    for (const ad of adapters) {
+      const candidateMac = String(ad?.mac || '').trim();
+      const adName = String(ad?.name || ad?.description || '');
+      if (candidateMac && !candidateMac.startsWith('00:00:00:00') && !VIRTUAL_ADAPTER_NAME_RE.test(adName)) {
+        bestMac = candidateMac;
+        break;
+      }
+    }
+  }
+
+  return { ipAddress: bestIp, macAddress: bestMac };
+}
+
 export function resolvePublicIpForDevice(
   reportedPublicIp?: string | null,
   remoteIp?: string | null,
@@ -273,9 +393,18 @@ export function processAgentCheckin(
       ? encryptVaultSecret(String(body.bitlockerRecoveryKey).trim())
       : null;
 
+  const hwSys = body.hardwareDetails?.system;
+  const hwCpu = body.hardwareDetails?.cpu;
+  const hwNet = body.hardwareDetails?.network;
+  const selectedLan = selectPrimaryLanNetworkInfo(
+    body.ipAddress,
+    body.macAddress || hwNet?.primaryMac,
+    body.hardwareDetails
+  );
+
   const reqIp = normalizeIpAddress(remoteIp);
   const reqIsLoopback = isLoopbackIp(reqIp);
-  const rawIp = body.ipAddress != null ? normalizeIpAddress(body.ipAddress) : '';
+  const rawIp = selectedLan.ipAddress ? normalizeIpAddress(selectedLan.ipAddress) : '';
   const isValidIp = Boolean(rawIp && net.isIP(rawIp) !== 0);
   const reportedIsLoopback = isValidIp ? isLoopbackIp(rawIp) : false;
   const safeCheckinIp = isValidIp && (!reportedIsLoopback || reqIsLoopback) ? rawIp : null;
@@ -319,9 +448,6 @@ export function processAgentCheckin(
   const rawReboot = body.rebootRequired !== undefined ? body.rebootRequired : body.rebootPending;
   const rebootInt = rawReboot != null ? (rawReboot ? 1 : 0) : null;
 
-  const hwSys = body.hardwareDetails?.system;
-  const hwCpu = body.hardwareDetails?.cpu;
-  const hwNet = body.hardwareDetails?.network;
   const resolvedSerial = String(hwSys?.serialNumber || body.serialNumber || '').trim();
   const resolvedManufacturer = String(hwSys?.manufacturer || '').trim();
   const resolvedModel = String(hwSys?.model || '').trim();
@@ -331,7 +457,7 @@ export function processAgentCheckin(
     hwCpu?.logicalCores != null && Number.isFinite(Number(hwCpu.logicalCores)) && Number(hwCpu.logicalCores) > 0
       ? Math.floor(Number(hwCpu.logicalCores))
       : null;
-  const resolvedMac = String(body.macAddress || hwNet?.primaryMac || '').trim();
+  const resolvedMac = String(selectedLan.macAddress || body.macAddress || hwNet?.primaryMac || '').trim();
   const resolvedVariant = body.agentVariant ? String(body.agentVariant).trim().slice(0, 48) : null;
   const resolvedProtocolVersion =
     body.protocolVersion != null && Number.isInteger(Number(body.protocolVersion)) && Number(body.protocolVersion) >= 1

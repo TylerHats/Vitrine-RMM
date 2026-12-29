@@ -218,11 +218,9 @@ function getCachedCustomRoles(): {
         systemByTier.set(entry.base_tier, entry);
       }
     }
-    if (rows.length > 0) {
-      cachedCustomRolesById = byId;
-      cachedCustomRolesEpochKey = epochKey;
-      cachedSystemRolesByTier = systemByTier;
-    }
+    cachedCustomRolesById = byId;
+    cachedCustomRolesEpochKey = epochKey;
+    cachedSystemRolesByTier = systemByTier;
   } catch {
     // Ignore missing custom_roles table during bootstrap
   }

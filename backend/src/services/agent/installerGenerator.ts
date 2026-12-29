@@ -379,6 +379,7 @@ export class InstallerGeneratorService {
       fs.mkdirSync(signedCacheDir, { recursive: true, mode: 0o700 });
     }
 
+    const signingFingerprint = this.signer.getSigningConfigFingerprint();
     const cachedSignedPath = path.join(signedCacheDir, `vitrine-${component}-${sha16}.signed.exe`);
     const cachedMetaPath = path.join(signedCacheDir, `vitrine-${component}-${sha16}.signed.meta.json`);
     if (fs.existsSync(cachedSignedPath) && fs.existsSync(cachedMetaPath)) {
@@ -388,6 +389,7 @@ export class InstallerGeneratorService {
           meta?.rawSha256 === rawSha256 &&
           meta?.signed === true &&
           meta?.signingEndpoint === settings.code_signing_url &&
+          meta?.signingFingerprint === signingFingerprint &&
           fs.statSync(cachedSignedPath).size > 1024
         ) {
           const cachedBuf = fs.readFileSync(cachedSignedPath);
@@ -418,6 +420,7 @@ export class InstallerGeneratorService {
             sha256: signedSha,
             signed: true,
             signingEndpoint: settings.code_signing_url,
+            signingFingerprint,
             recordedAt: new Date().toISOString()
           },
           null,

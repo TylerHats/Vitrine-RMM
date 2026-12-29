@@ -3884,6 +3884,29 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
   uint64_t nextWsRetryMs = 0;
   uint64_t lastFlushMs = 0;
   uint64_t lastJitSweepMs = 0;
+  uint64_t lastTrayEnsureMs = 0;
+  auto ensureWindowsTrayInActiveSessions = [&](const JsonVal &curCfg) {
+#ifdef VITRINE_QS_EMBEDDED
+    (void)curCfg;
+#else
+    if (hasQsOverride || InterlockedCompareExchange(&g_isUserMode, 0, 0) != 0 || !isWinProcessElevated()) {
+      return;
+    }
+    if (!curCfg.getBool("TrayEnabled", true)) {
+      return;
+    }
+    std::wstring trayExe = joinPath(selfDir, L"vitrine-tray.exe");
+    if (!fileExists(trayExe) || fileExists(trayExe + L".ota.new")) {
+      return;
+    }
+    std::vector<DWORD> activeSessions = collectActiveUserSessionIds();
+    for (DWORD sid : activeSessions) {
+      if (!isWinTrayRunningInSession(sid)) {
+        launchProcessInSession(sid, trayExe, selfDir);
+      }
+    }
+#endif
+  };
   auto sweepExpiredJitGrantsWin = [&]() {
     std::wstring grantsPath = joinPath(selfDir, L"jit-grants.json");
     std::string raw = readTextFile(grantsPath);
@@ -4026,6 +4049,10 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                        : HardenedTrayPaths{};
     lastTrayInboxDir = trayPaths.inboxDir;
     lastIntervalSec = sleepSec;
+    if (lastTrayEnsureMs == 0 || (GetTickCount64() - lastTrayEnsureMs >= 30000ULL)) {
+      ensureWindowsTrayInActiveSessions(cfg);
+      lastTrayEnsureMs = GetTickCount64();
+    }
 
     httpCheckinFailed = false;
     JsonVal id;
@@ -4102,6 +4129,10 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
               if (loopMs - lastJitSweepMs >= 10000) {
                 sweepExpiredJitGrantsWin();
                 lastJitSweepMs = loopMs;
+              }
+              if (loopMs - lastTrayEnsureMs >= 30000ULL) {
+                ensureWindowsTrayInActiveSessions(cfg);
+                lastTrayEnsureMs = loopMs;
               }
               if (loopMs - lastFlushMs >= 1500) {
                 flushTrayOutbox(trayPaths, srv, tok, devId, allowSelfSigned,

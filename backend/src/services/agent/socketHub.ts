@@ -363,6 +363,10 @@ export class AgentSocketHub {
       if (typeof xff === 'string' && xff.trim()) {
         return xff.split(',')[0].trim();
       }
+      const xRealIp = req.headers['x-real-ip'];
+      if (typeof xRealIp === 'string' && xRealIp.trim()) {
+        return xRealIp.trim();
+      }
     }
     return req.ip || '127.0.0.1';
   }

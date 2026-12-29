@@ -161,7 +161,6 @@ export interface DeviceSharedViewContext {
   device: Device;
   deviceStatus: Device['status'];
   canMutate: boolean;
-  enableLabDemo: boolean;
   currentUser?: AuthUser | null;
   settings?: Settings | null;
   enabledModules: EnabledModulesMap;

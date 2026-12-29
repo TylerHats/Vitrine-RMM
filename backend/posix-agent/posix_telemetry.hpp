@@ -332,12 +332,84 @@ inline const CachedPosixHostInfo& getCachedPosixHostInfo(bool headlessMode) {
   return cached;
 }
 
+inline bool isPosixCgnatIpv4(const std::string& ip) {
+  unsigned int a = 0, b = 0, c = 0, d = 0;
+  if (std::sscanf(ip.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return false;
+  return a == 100 && b >= 64 && b <= 127 && c <= 255 && d <= 255;
+}
+
+inline bool isPosixVirtualIfaceName(const std::string& name) {
+  std::string lo = toLowerAscii(name);
+  static const char* kPrefixes[] = {
+    "lo", "tun", "tap", "utun", "tailscale", "wg", "zt", "vpn", "ppp",
+    "docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "cni",
+    "flannel", "calico", "awdl", "llw", "gif", "stf", "ap", "p2p", "bridge",
+    nullptr
+  };
+  for (int i = 0; kPrefixes[i]; ++i) {
+    if (lo.rfind(kPrefixes[i], 0) == 0) return true;
+  }
+  return false;
+}
+
+inline std::string detectPosixDefaultRouteIface() {
+#ifdef __linux__
+  std::ifstream rifs("/proc/net/route");
+  std::string ln;
+  std::getline(rifs, ln);
+  std::string bestIface;
+  int bestMetric = 0x7FFFFFFF;
+  while (std::getline(rifs, ln)) {
+    std::istringstream iss(ln);
+    std::string iface, dest, gw, flagsStr;
+    int refcnt = 0, use = 0, metric = 0;
+    if (!(iss >> iface >> dest >> gw >> flagsStr >> refcnt >> use >> metric)) continue;
+    if (dest == "00000000" && !iface.empty() && iface != "lo") {
+      if (metric < bestMetric) {
+        bestMetric = metric;
+        bestIface = iface;
+      }
+    }
+  }
+  return bestIface;
+#else
+  return "";
+#endif
+}
+
+inline std::string detectPosixPreferredSourceIp() {
+  int sock = ::socket(AF_INET, SOCK_DGRAM, 0);
+  if (sock < 0) return "";
+  struct sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = htons(53);
+  ::inet_pton(AF_INET, "1.1.1.1", &dst.sin_addr);
+  std::string outIp;
+  if (::connect(sock, reinterpret_cast<const struct sockaddr*>(&dst), sizeof(dst)) == 0) {
+    struct sockaddr_in local{};
+    socklen_t len = sizeof(local);
+    if (::getsockname(sock, reinterpret_cast<struct sockaddr*>(&local), &len) == 0) {
+      char buf[64]{};
+      if (::inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf))) {
+        std::string cand(buf);
+        if (cand.rfind("127.", 0) != 0 && cand.rfind("169.254.", 0) != 0) {
+          outIp = cand;
+        }
+      }
+    }
+  }
+  ::close(sock);
+  return outIp;
+}
+
 inline std::string collectPosixNetworkAdaptersJson(std::string& outPrimaryIp, std::string& outPrimaryMac) {
   outPrimaryIp.clear();
   outPrimaryMac.clear();
   struct NetEntry {
     std::string name;
     bool isUp = false;
+    bool isRunning = false;
+    bool isP2P = false;
     std::string ipv4;
     std::string mac;
   };
@@ -346,7 +418,7 @@ inline std::string collectPosixNetworkAdaptersJson(std::string& outPrimaryIp, st
     for (auto& e : entries) {
       if (e.name == name) return e;
     }
-    entries.push_back(NetEntry{name, false, "", ""});
+    entries.push_back(NetEntry{name, false, false, false, "", ""});
     return entries.back();
   };
 
@@ -357,6 +429,8 @@ inline std::string collectPosixNetworkAdaptersJson(std::string& outPrimaryIp, st
       if (ifa->ifa_flags & IFF_LOOPBACK) continue;
       NetEntry& ent = findOrCreate(ifa->ifa_name);
       if ((ifa->ifa_flags & IFF_UP) != 0) ent.isUp = true;
+      if ((ifa->ifa_flags & IFF_RUNNING) != 0) ent.isRunning = true;
+      if ((ifa->ifa_flags & IFF_POINTOPOINT) != 0) ent.isP2P = true;
 
       if (ifa->ifa_addr->sa_family == AF_INET) {
         char ipBuf[64]{};
@@ -397,30 +471,58 @@ inline std::string collectPosixNetworkAdaptersJson(std::string& outPrimaryIp, st
     ::freeifaddrs(ifas);
   }
 
+  std::string defRouteIface = detectPosixDefaultRouteIface();
+  std::string routeSrcIp = detectPosixPreferredSourceIp();
+
+  int bestScore = -100000;
+  std::string bestIp;
+  std::string bestMac;
+  std::string fallbackMac;
+
   std::string out = "[";
   bool first = true;
   for (const auto& e : entries) {
     if (e.ipv4.empty() && e.mac.empty()) continue;
-    if (e.isUp && outPrimaryIp.empty() && !e.ipv4.empty()) {
-      outPrimaryIp = e.ipv4;
-      if (!e.mac.empty()) outPrimaryMac = e.mac;
+    if (fallbackMac.empty() && !e.mac.empty()) fallbackMac = e.mac;
+
+    if (!e.ipv4.empty()) {
+      int score = 0;
+      if (e.isUp) score += 200;
+      if (e.isRunning) score += 40;
+      if (!defRouteIface.empty() && e.name == defRouteIface) score += 120;
+      if (!routeSrcIp.empty() && e.ipv4 == routeSrcIp) score += 60;
+      if (!e.mac.empty()) score += 100;
+      if (!e.isP2P) score += 60;
+      else score -= 60;
+      if (!isPosixVirtualIfaceName(e.name)) score += 50;
+      else score -= 50;
+      if (!isPosixCgnatIpv4(e.ipv4)) score += 40;
+      else score -= 40;
+
+      std::string loName = toLowerAscii(e.name);
+      if (loName.rfind("eth", 0) == 0 || loName.rfind("enp", 0) == 0 ||
+          loName.rfind("eno", 0) == 0 || loName.rfind("ens", 0) == 0 ||
+          loName.rfind("em", 0) == 0 || loName == "en0" || loName == "en1") {
+        score += 25;
+      } else if (loName.rfind("en", 0) == 0 || loName.rfind("wl", 0) == 0) {
+        score += 15;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestIp = e.ipv4;
+        bestMac = e.mac;
+      }
     }
-    if (outPrimaryMac.empty() && !e.mac.empty()) outPrimaryMac = e.mac;
+
     if (!first) out += ",";
     first = false;
     out += "{\"name\":\"" + jsonEscape(e.name) + "\","
            "\"mac\":\"" + jsonEscape(e.mac) + "\","
            "\"ipv4\":\"" + jsonEscape(e.ipv4) + "\"}";
   }
-  if (outPrimaryIp.empty()) {
-    for (const auto& e : entries) {
-      if (!e.ipv4.empty()) {
-        outPrimaryIp = e.ipv4;
-        if (!e.mac.empty()) outPrimaryMac = e.mac;
-        break;
-      }
-    }
-  }
+  outPrimaryIp = bestIp;
+  outPrimaryMac = !bestMac.empty() ? bestMac : fallbackMac;
   out += "]";
   return out;
 }

@@ -197,7 +197,7 @@ export interface BlankScreenHoldTheme {
 export interface Policy {
   id: string;
   name: string;
-  tier: 'global' | 'quicksupport' | 'client' | 'site' | 'role';
+  tier: 'global' | 'quicksupport' | 'client' | 'site' | 'role' | 'device';
   target_id: string | null;
   telemetry_interval_sec?: number;
   require_remote_consent?: number | boolean;

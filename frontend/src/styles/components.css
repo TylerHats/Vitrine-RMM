@@ -203,6 +203,11 @@
   max-width: 100%;
 }
 
+.topbar-search input:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
 .topbar-search-clear {
   position: absolute;
   right: 0.5rem;
@@ -682,6 +687,11 @@
   box-shadow: 0 0 12px var(--primary-glow);
 }
 
+.glass-input:focus-visible, .glass-select:focus-visible, .glass-textarea:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
 /* Terminal Console View */
 .terminal-window {
   background: #050810;
@@ -910,6 +920,25 @@
   outline: none;
   border-color: var(--primary);
   box-shadow: 0 0 12px var(--primary-glow);
+}
+
+.form-input:focus-visible,
+.form-select:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+/* Consistent Theme-Aware Keyboard Focus Rings (Dark & Light Modes) */
+:where(button, a, summary, [role='button'], [tabindex]:not([tabindex='-1']), input[type='checkbox'], input[type='radio']):focus-visible:not(.xterm-helper-textarea) {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+  box-shadow: var(--focus-ring);
+}
+
+[data-theme='light'] :where(button, a, summary, [role='button'], [tabindex]:not([tabindex='-1']), input[type='checkbox'], input[type='radio']):focus-visible:not(.xterm-helper-textarea) {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+  box-shadow: var(--focus-ring);
 }
 
 .glass-select option,

@@ -349,7 +349,10 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
       companionExe);
 
   if (cfg.getBool("trayEnabled", true)) {
-    launchTrayDeElevated(trayExe, installDir);
+    bool trayOk = launchTrayDeElevated(trayExe, installDir);
+    writeInstallLog(st->logPath, trayOk
+        ? "Launched vitrine-tray.exe in active user session."
+        : ("WARNING: launchTrayDeElevated returned false (Win32 " + fmtInt(static_cast<int>(GetLastError())) + "); Companion service watchdog will retry."));
   }
 
   postUiProgress(st, 100, brandName + " installed successfully (" + devId + ").");

@@ -2646,16 +2646,32 @@ finally:
 
     std::vector<gid_t> supGroups;
     if (::geteuid() == 0 && targetUid != 0 && !uName.empty()) {
-      int ngroups = 64;
-      supGroups.resize(static_cast<size_t>(ngroups), targetGid);
-      int gr = ::getgrouplist(uName.c_str(), targetGid, supGroups.data(), &ngroups);
-      if (gr < 0 && ngroups > 0 && ngroups <= 1024) {
-        supGroups.resize(static_cast<size_t>(ngroups));
-        gr = ::getgrouplist(uName.c_str(), targetGid, supGroups.data(), &ngroups);
+      long scMaxGroups = ::sysconf(_SC_NGROUPS_MAX);
+      size_t maxSupGroups = (scMaxGroups > 0) ? static_cast<size_t>(scMaxGroups) : 16;
+#ifdef NGROUPS_MAX
+      if (NGROUPS_MAX > 0 && static_cast<size_t>(NGROUPS_MAX) < maxSupGroups) {
+        maxSupGroups = static_cast<size_t>(NGROUPS_MAX);
       }
-      if (gr >= 0 && ngroups > 0) supGroups.resize(static_cast<size_t>(ngroups));
-      else supGroups.clear();
-      if (supGroups.empty()) supGroups.push_back(targetGid);
+#endif
+      if (maxSupGroups == 0) maxSupGroups = 1;
+
+      int ngroups = 64;
+      std::vector<gid_t> rawGids(static_cast<size_t>(ngroups), targetGid);
+      int gr = ::getgrouplist(uName.c_str(), targetGid, rawGids.data(), &ngroups);
+      if (gr < 0 && ngroups > 0 && ngroups <= 1024) {
+        rawGids.resize(static_cast<size_t>(ngroups));
+        gr = ::getgrouplist(uName.c_str(), targetGid, rawGids.data(), &ngroups);
+      }
+      supGroups.push_back(targetGid);
+      if (gr >= 0 && ngroups > 0) {
+        int limit = std::min(ngroups, static_cast<int>(rawGids.size()));
+        for (int i = 0; i < limit && supGroups.size() < maxSupGroups; ++i) {
+          gid_t g = rawGids[static_cast<size_t>(i)];
+          if (std::find(supGroups.begin(), supGroups.end(), g) == supGroups.end()) {
+            supGroups.push_back(g);
+          }
+        }
+      }
     }
 
     pid_t pid = ::fork();
@@ -2670,7 +2686,12 @@ finally:
       closeAllFdsFrom(STDERR_FILENO + 1);
 
       if (::geteuid() == 0 && targetUid != 0) {
-        if (!uName.empty() && ::setgroups(static_cast<int>(supGroups.size()), supGroups.data()) != 0) ::_exit(126);
+        if (!uName.empty() && ::setgroups(supGroups.size(), supGroups.data()) != 0) {
+          gid_t primaryOnly[1] = {targetGid};
+          if (::setgroups(1, primaryOnly) != 0 && errno != EINVAL) {
+            ::_exit(126);
+          }
+        }
         if (::setgid(targetGid) != 0) ::_exit(126);
         if (::setuid(targetUid) != 0) ::_exit(126);
       }

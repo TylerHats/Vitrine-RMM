@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, lazy, Suspense } from 'react';
 import {
   Activity,
   Award,
@@ -81,7 +81,6 @@ import {
   scanDeviceOemDriverUpdates,
   sendChatMessage,
   sendDeviceBannerNotice,
-  simulateDeviceCheckin,
   syncSingleDeviceToItflow,
   toggleDeviceMaintenance,
   triggerAgentOtaUpdate,
@@ -96,17 +95,35 @@ import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { canMutateFleet } from '../utils/permissions.js';
 import { DEFAULT_ENABLED_MODULES } from '../utils/modules.js';
-import { AttributesTab } from './deviceDetail/AttributesTab.js';
-import { ChatTab } from './deviceDetail/ChatTab.js';
-import { DeviceComplianceJitTab } from './deviceDetail/DeviceComplianceJitTab.js';
 import { DeviceDetailHeader } from './deviceDetail/DeviceDetailHeader.js';
-import { HardwareTab } from './deviceDetail/HardwareTab.js';
-import { HistoryTab } from './deviceDetail/HistoryTab.js';
-import { InteractiveNoticeModal } from './deviceDetail/InteractiveNoticeModal.js';
 import { OverviewTab } from './deviceDetail/OverviewTab.js';
-import { PerformanceTab } from './deviceDetail/PerformanceTab.js';
-import { ResticRestoreModal } from './deviceDetail/ResticRestoreModal.js';
-import { SoftwareTab } from './deviceDetail/SoftwareTab.js';
+const PerformanceTab = lazy(() =>
+  import('./deviceDetail/PerformanceTab.js').then((m) => ({ default: m.PerformanceTab }))
+);
+const HardwareTab = lazy(() =>
+  import('./deviceDetail/HardwareTab.js').then((m) => ({ default: m.HardwareTab }))
+);
+const HistoryTab = lazy(() =>
+  import('./deviceDetail/HistoryTab.js').then((m) => ({ default: m.HistoryTab }))
+);
+const SoftwareTab = lazy(() =>
+  import('./deviceDetail/SoftwareTab.js').then((m) => ({ default: m.SoftwareTab }))
+);
+const DeviceComplianceJitTab = lazy(() =>
+  import('./deviceDetail/DeviceComplianceJitTab.js').then((m) => ({ default: m.DeviceComplianceJitTab }))
+);
+const AttributesTab = lazy(() =>
+  import('./deviceDetail/AttributesTab.js').then((m) => ({ default: m.AttributesTab }))
+);
+const ChatTab = lazy(() =>
+  import('./deviceDetail/ChatTab.js').then((m) => ({ default: m.ChatTab }))
+);
+const InteractiveNoticeModal = lazy(() =>
+  import('./deviceDetail/InteractiveNoticeModal.js').then((m) => ({ default: m.InteractiveNoticeModal }))
+);
+const ResticRestoreModal = lazy(() =>
+  import('./deviceDetail/ResticRestoreModal.js').then((m) => ({ default: m.ResticRestoreModal }))
+);
 import { getErrorMessage, isMfaError, liveMetricsFromDevice } from './deviceDetail/helpers.js';
 import type {
   AmtPowerAction,
@@ -158,7 +175,6 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   onRefreshFleet
 }) => {
   const canMutate = canMutateFleet(currentUser);
-  const enableLabDemo = import.meta.env.VITE_ENABLE_LAB_DEMO === 'true';
 
   const [activeTab, setActiveTab] = useState<DeviceDetailTab>('overview');
 
@@ -1502,30 +1518,6 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
     });
   };
 
-  const handleSimulateWakeOrCheckIn = async () => {
-    try {
-      const res = await simulateDeviceCheckin(device.id);
-      if (res.success) {
-        if (res.actionTaken === 'resurrected_from_archive') {
-          setLifecycleState('active');
-          setStatusOverride({ status: 'online', propBaseline: device.status });
-        } else if (
-          res.actionTaken === 'queued_offboard_completed_to_archive' ||
-          res.actionTaken === 'quiet_offboard_executed'
-        ) {
-          setLifecycleState('archived');
-          setStatusOverride({ status: 'offline', propBaseline: device.status });
-        }
-        setOffboardNotice(`⚡ ${res.message}`);
-        onRefreshFleet?.();
-      } else {
-        setOffboardNotice(`Error: ${res.error || 'Check-in simulation failed.'}`);
-      }
-    } catch (err: unknown) {
-      setOffboardNotice(`Error: ${getErrorMessage(err, 'Check-in simulation failed.')}`);
-    }
-  };
-
   const handleRequestPurgeFromArchive = () => {
     setConfirmModal({
       title: `Permanently Purge ${device.hostname}`,
@@ -1917,7 +1909,6 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         device={device}
         deviceStatus={deviceStatus}
         canMutate={canMutate}
-        enableLabDemo={enableLabDemo}
         settings={settings}
         enabledModules={enabledModules}
         relayAssignments={relayAssignments}
@@ -1971,7 +1962,6 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         offboardNotice={offboardNotice}
         onRequestOffboard={handleRequestOffboard}
         onRequestForceArchive={handleRequestForceArchive}
-        onSimulateWakeOrCheckIn={handleSimulateWakeOrCheckIn}
         onRequestPurgeFromArchive={handleRequestPurgeFromArchive}
         companionDeployNotice={companionDeployNotice}
         onDismissCompanionNotice={() => setCompanionDeployNotice(null)}
@@ -2153,126 +2143,134 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         />
       )}
 
-      {activeTab === 'performance' && (
-        <PerformanceTab
-          device={device}
-          deviceStatus={deviceStatus}
-          canMutate={canMutate}
-          telemetryRange={telemetryRange}
-          onChangeTelemetryRange={setTelemetryRange}
-          telemetryHistory={telemetryHistory}
-          loadingTelemetry={loadingTelemetry}
-          samplingTelemetry={samplingTelemetry}
-          telemetryNotice={telemetryNotice}
-          onSampleTelemetry={() => handleSampleTelemetry(false)}
-          liveCpu={liveCpu}
-          liveRam={liveRam}
-          liveRamTotal={liveRamTotal}
-          liveDiskFree={liveDiskFree}
-          liveDiskTotal={liveDiskTotal}
-          liveNetRxMbps={liveNetRxMbps}
-          liveNetTxMbps={liveNetTxMbps}
-        />
-      )}
+      <Suspense
+        fallback={
+          <div className="glass-card" style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+            Loading tab...
+          </div>
+        }
+      >
+        {activeTab === 'performance' && (
+          <PerformanceTab
+            device={device}
+            deviceStatus={deviceStatus}
+            canMutate={canMutate}
+            telemetryRange={telemetryRange}
+            onChangeTelemetryRange={setTelemetryRange}
+            telemetryHistory={telemetryHistory}
+            loadingTelemetry={loadingTelemetry}
+            samplingTelemetry={samplingTelemetry}
+            telemetryNotice={telemetryNotice}
+            onSampleTelemetry={() => handleSampleTelemetry(false)}
+            liveCpu={liveCpu}
+            liveRam={liveRam}
+            liveRamTotal={liveRamTotal}
+            liveDiskFree={liveDiskFree}
+            liveDiskTotal={liveDiskTotal}
+            liveNetRxMbps={liveNetRxMbps}
+            liveNetTxMbps={liveNetTxMbps}
+          />
+        )}
 
-      {activeTab === 'hardware' && (
-        <HardwareTab
-          device={device}
-          deviceStatus={deviceStatus}
-          canMutate={canMutate}
-          currentRole={currentRole}
-          hardwareDetails={hardwareDetails}
-          loadingHardware={loadingHardware}
-          extendedTelemetry={extendedTelemetry}
-          telemetryNotice={telemetryNotice}
-          syncingHardware={syncingHardware}
-          deepScanningHardware={deepScanningHardware}
-          runningDeepScan={runningDeepScan}
-          liveRam={liveRam}
-          liveRamTotal={liveRamTotal}
-          liveDiskFree={liveDiskFree}
-          liveDiskTotal={liveDiskTotal}
-          oemUpdateInfo={oemUpdateInfo}
-          scanningOem={scanningOem}
-          applyingOem={applyingOem}
-          oemAutoInstallTool={oemAutoInstallTool}
-          oemIncludeBios={oemIncludeBios}
-          oemActionNotice={oemActionNotice}
-          onSyncHardware={handleSyncHardware}
-          onDeepHardwareScan={() => handleSampleTelemetry(true)}
-          onDeepTelemetryScan={handleDeepTelemetryScan}
-          onChangeOemAutoInstallTool={setOemAutoInstallTool}
-          onChangeOemIncludeBios={setOemIncludeBios}
-          onScanOemUpdates={handleScanOemUpdates}
-          onApplyOemUpdates={handleApplyOemUpdates}
-        />
-      )}
+        {activeTab === 'hardware' && (
+          <HardwareTab
+            device={device}
+            deviceStatus={deviceStatus}
+            canMutate={canMutate}
+            currentRole={currentRole}
+            hardwareDetails={hardwareDetails}
+            loadingHardware={loadingHardware}
+            extendedTelemetry={extendedTelemetry}
+            telemetryNotice={telemetryNotice}
+            syncingHardware={syncingHardware}
+            deepScanningHardware={deepScanningHardware}
+            runningDeepScan={runningDeepScan}
+            liveRam={liveRam}
+            liveRamTotal={liveRamTotal}
+            liveDiskFree={liveDiskFree}
+            liveDiskTotal={liveDiskTotal}
+            oemUpdateInfo={oemUpdateInfo}
+            scanningOem={scanningOem}
+            applyingOem={applyingOem}
+            oemAutoInstallTool={oemAutoInstallTool}
+            oemIncludeBios={oemIncludeBios}
+            oemActionNotice={oemActionNotice}
+            onSyncHardware={handleSyncHardware}
+            onDeepHardwareScan={() => handleSampleTelemetry(true)}
+            onDeepTelemetryScan={handleDeepTelemetryScan}
+            onChangeOemAutoInstallTool={setOemAutoInstallTool}
+            onChangeOemIncludeBios={setOemIncludeBios}
+            onScanOemUpdates={handleScanOemUpdates}
+            onApplyOemUpdates={handleApplyOemUpdates}
+          />
+        )}
 
-      {activeTab === 'history' && (
-        <HistoryTab
-          hardwareHistory={hardwareHistory}
-          networkHistory={networkHistory}
-          warranty={warranty}
-          canMutate={canMutate}
-          ackingHistId={ackingHistId}
-          onAckHardwareDrift={handleAckHardwareDrift}
-        />
-      )}
+        {activeTab === 'history' && (
+          <HistoryTab
+            hardwareHistory={hardwareHistory}
+            networkHistory={networkHistory}
+            warranty={warranty}
+            canMutate={canMutate}
+            ackingHistId={ackingHistId}
+            onAckHardwareDrift={handleAckHardwareDrift}
+          />
+        )}
 
-      {activeTab === 'software' && (
-        <SoftwareTab
-          deviceStatus={deviceStatus}
-          canMutate={canMutate}
-          softwareItems={softwareItems}
-          cveStatus={cveStatus}
-          checkingCves={requestingCveCheck || cveBusy}
-          onCheckCves={handleCheckCves}
-          runningDeepScan={runningDeepScan}
-          onDeepTelemetryScan={handleDeepTelemetryScan}
-          softActionMsg={softActionMsg}
-          upgradingSoftId={upgradingSoftId}
-          uninstallingSoftId={uninstallingSoftId}
-          onUpgradeSoftware={handleUpgradeSoftware}
-          onRequestUninstallSoftware={handleRequestUninstallSoftware}
-        />
-      )}
+        {activeTab === 'software' && (
+          <SoftwareTab
+            deviceStatus={deviceStatus}
+            canMutate={canMutate}
+            softwareItems={softwareItems}
+            cveStatus={cveStatus}
+            checkingCves={requestingCveCheck || cveBusy}
+            onCheckCves={handleCheckCves}
+            runningDeepScan={runningDeepScan}
+            onDeepTelemetryScan={handleDeepTelemetryScan}
+            softActionMsg={softActionMsg}
+            upgradingSoftId={upgradingSoftId}
+            uninstallingSoftId={uninstallingSoftId}
+            onUpgradeSoftware={handleUpgradeSoftware}
+            onRequestUninstallSoftware={handleRequestUninstallSoftware}
+          />
+        )}
 
-      {activeTab === 'compliance' && (
-        <DeviceComplianceJitTab
-          device={device}
-          canMutate={canMutate}
-          onDeviceDataChanged={onRefreshFleet}
-        />
-      )}
+        {activeTab === 'compliance' && (
+          <DeviceComplianceJitTab
+            device={device}
+            canMutate={canMutate}
+            onDeviceDataChanged={onRefreshFleet}
+          />
+        )}
 
-      {activeTab === 'attributes' && (
-        <AttributesTab
-          customFields={customFields}
-          fieldValues={fieldValues}
-          onChangeFieldValue={(fieldId, value) =>
-            setFieldValues((prev) => ({ ...prev, [fieldId]: value }))
-          }
-          revealedSecretFields={revealedSecretFields}
-          onToggleRevealSecretField={handleToggleRevealSecretField}
-          canMutate={canMutate}
-          savingFields={savingFields}
-          fieldsSavedNotice={fieldsSavedNotice}
-          fieldsErrorNotice={fieldsErrorNotice}
-          onSaveCustomFields={handleSaveCustomFields}
-        />
-      )}
+        {activeTab === 'attributes' && (
+          <AttributesTab
+            customFields={customFields}
+            fieldValues={fieldValues}
+            onChangeFieldValue={(fieldId, value) =>
+              setFieldValues((prev) => ({ ...prev, [fieldId]: value }))
+            }
+            revealedSecretFields={revealedSecretFields}
+            onToggleRevealSecretField={handleToggleRevealSecretField}
+            canMutate={canMutate}
+            savingFields={savingFields}
+            fieldsSavedNotice={fieldsSavedNotice}
+            fieldsErrorNotice={fieldsErrorNotice}
+            onSaveCustomFields={handleSaveCustomFields}
+          />
+        )}
 
-      {activeTab === 'chat' && (
-        <ChatTab
-          chatMessages={chatMessages}
-          chatInput={chatInput}
-          onChangeChatInput={setChatInput}
-          sendingChat={sendingChat}
-          canMutate={canMutate}
-          chatError={chatError}
-          onSendChat={handleSendChat}
-        />
-      )}
+        {activeTab === 'chat' && (
+          <ChatTab
+            chatMessages={chatMessages}
+            chatInput={chatInput}
+            onChangeChatInput={setChatInput}
+            sendingChat={sendingChat}
+            canMutate={canMutate}
+            chatError={chatError}
+            onSendChat={handleSendChat}
+          />
+        )}
+      </Suspense>
 
       {/* In-App Destructive Action Confirmation Modal */}
       <ConfirmActionModal
@@ -2288,24 +2286,30 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         loading={confirmLoading}
       />
 
-      {/* In-App Restic Snapshot Restore Destination Modal */}
-      <ResticRestoreModal
-        request={resticRestoreReq}
-        hostname={device.hostname}
-        loading={Boolean(restoringSnapshotId)}
-        onClose={() => !restoringSnapshotId && setResticRestoreReq(null)}
-        onConfirm={handleConfirmResticRestore}
-      />
+      <Suspense fallback={null}>
+        {/* In-App Restic Snapshot Restore Destination Modal */}
+        {resticRestoreReq && (
+          <ResticRestoreModal
+            request={resticRestoreReq}
+            hostname={device.hostname}
+            loading={Boolean(restoringSnapshotId)}
+            onClose={() => !restoringSnapshotId && setResticRestoreReq(null)}
+            onConfirm={handleConfirmResticRestore}
+          />
+        )}
 
-      {/* Interactive Desktop Notice Modal */}
-      <InteractiveNoticeModal
-        isOpen={showSendNoticeModal}
-        hostname={device.hostname}
-        bannerAcks={bannerAcks}
-        sending={sendingNotice}
-        onClose={() => setShowSendNoticeModal(false)}
-        onSend={handleSendInteractiveNotice}
-      />
+        {/* Interactive Desktop Notice Modal */}
+        {showSendNoticeModal && (
+          <InteractiveNoticeModal
+            isOpen={showSendNoticeModal}
+            hostname={device.hostname}
+            bannerAcks={bannerAcks}
+            sending={sendingNotice}
+            onClose={() => setShowSendNoticeModal(false)}
+            onSend={handleSendInteractiveNotice}
+          />
+        )}
+      </Suspense>
 
       {/* Step-Up MFA Modals */}
       <MfaChallengeModal

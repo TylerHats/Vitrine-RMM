@@ -457,16 +457,39 @@ Write-Output 'TASK_SAVED'
   return { success: res.live && res.exitCode === 0, output: res.output };
 }
 
-export async function deleteDeviceScheduledTask(device: any, taskName: string) {
-  const cleanName = String(taskName || '').trim();
-  if (!cleanName || cleanName.startsWith('-') || /[*?\/\\\r\n\0]/.test(cleanName) || cleanName.includes('..')) {
-    return { success: false, error: 'Invalid scheduled task identifier' };
-  }
+export async function deleteDeviceScheduledTask(device: any, taskName: string, taskPath?: string) {
   const osType = String(device.os_type || 'windows').toLowerCase();
+  let cleanName = String(taskName || '').trim();
+  let resolvedWinPath = taskPath ? String(taskPath).trim().replace(/\//g, '\\') : '';
+
   if (osType === 'windows') {
-    const ps = `Unregister-ScheduledTask -TaskName ${quotePowerShellLiteral(cleanName)} -TaskPath '\\Vitrine\\' -Confirm:$false -ErrorAction SilentlyContinue; & schtasks /Delete /TN ${quotePowerShellLiteral(`\\Vitrine\\${cleanName}`)} /F 2>$null; Write-Output 'DELETED'`;
+    const normalizedInput = cleanName.replace(/\//g, '\\');
+    if (normalizedInput.includes('\\')) {
+      const lastSlash = normalizedInput.lastIndexOf('\\');
+      if (!resolvedWinPath) {
+        resolvedWinPath = normalizedInput.slice(0, lastSlash + 1);
+      }
+      cleanName = normalizedInput.slice(lastSlash + 1).trim();
+    }
+    if (!cleanName || cleanName.startsWith('-') || /[*?\/\\\r\n\0]/.test(cleanName) || cleanName.includes('..')) {
+      return { success: false, error: 'Invalid scheduled task identifier' };
+    }
+    if (resolvedWinPath) {
+      if (/[*?\r\n\0]/.test(resolvedWinPath) || resolvedWinPath.includes('..') || !/^[a-zA-Z0-9 ._\\-]+$/.test(resolvedWinPath)) {
+        return { success: false, error: 'Invalid scheduled task path' };
+      }
+      if (!resolvedWinPath.startsWith('\\')) resolvedWinPath = `\\${resolvedWinPath}`;
+      if (!resolvedWinPath.endsWith('\\')) resolvedWinPath = `${resolvedWinPath}\\`;
+    } else {
+      resolvedWinPath = '\\Vitrine\\';
+    }
+    const ps = `Unregister-ScheduledTask -TaskName ${quotePowerShellLiteral(cleanName)} -TaskPath ${quotePowerShellLiteral(resolvedWinPath)} -Confirm:$false -ErrorAction SilentlyContinue; & schtasks /Delete /TN ${quotePowerShellLiteral(`${resolvedWinPath}${cleanName}`)} /F 2>$null; Write-Output 'DELETED'`;
     const res = await executeOnDevice(device.id, ps, { shell: 'powershell', timeoutMs: 12_000 });
     return { success: res.live && res.exitCode === 0, output: res.output };
+  }
+
+  if (!cleanName || cleanName.startsWith('-') || /[*?\/\\\r\n\0]/.test(cleanName) || cleanName.includes('..')) {
+    return { success: false, error: 'Invalid scheduled task identifier' };
   }
   const slug = trimChars(cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-'), '-').slice(0, 64);
   if (!slug || !/^[a-z0-9][a-z0-9_-]*$/.test(slug)) {

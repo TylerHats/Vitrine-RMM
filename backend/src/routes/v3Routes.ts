@@ -9,7 +9,7 @@ import { evaluateOrConsumeApproval } from '../services/approvals/index.js';
 import {
   buildOtaManifestPayload,
   queueAgentOtaUpdateForDevice,
-  resolveOtaPlatformMeta
+  resolveOtaPlatformMetaAsync
 } from '../services/updater/agentRollout.js';
 import { verifyAuditLogChain } from '../services/audit/index.js';
 import { sendHealthDigestSummaryIfDue } from '../services/smtp/index.js';
@@ -20,7 +20,7 @@ import {
 import { codeSigningService } from '../services/signing/index.js';
 import { resolveCompiledPosixBinaryPath } from '../services/agent/linuxPackageBuilder.js';
 import { agentSocketHub } from '../services/agent/socketHub.js';
-import { executeOnDevice } from '../services/agent/deviceExecutor.js';
+import { deviceExecutor, executeOnDevice } from '../services/agent/deviceExecutor.js';
 import { meshBridge, generateMeshLoginToken } from '../services/meshcentral/index.js';
 import { quoteBashLiteral } from '../services/agent/installerGenerator.js';
 import {
@@ -44,7 +44,12 @@ import {
   requireStepUpMfaIfEnforced,
   setBackgroundToolHeaders
 } from './api/middleware.js';
-import { decryptVaultSecret, encryptVaultSecret, validateOutboundHostSafety } from '../services/vault/index.js';
+import {
+  decryptVaultSecret,
+  encryptVaultSecret,
+  isLoopbackIntegrationAllowed,
+  validateOutboundHostSafety
+} from '../services/vault/index.js';
 import { authenticateAgentRequest } from '../services/agent/agentAuth.js';
 import { sanitizeLapsAccountName } from '../services/laps/index.js';
 import {
@@ -261,8 +266,12 @@ export async function registerV3Routes(server: FastifyInstance) {
   // Cryptographic HMAC-SHA256 Audit Log Chain Verification (#28)
   server.get('/api/audit-logs/verify', async (request: any, reply: any) => {
     const user = request.auth?.user;
-    if (!isSuperAdminRole(user?.role) || request.auth?.isApiKey || user?.is_api_key) {
-      return reply.code(403).send({ error: 'Forbidden: MSP Super Admin privileges are required to verify the global audit log chain.' });
+    const isGlobalAuditor =
+      String(user?.role || '').trim().toLowerCase() === 'auditor' &&
+      hasUserPermission(user, 'audit:export') &&
+      getAllowedTenantIds(user) === null;
+    if ((!isSuperAdminRole(user?.role) && !isGlobalAuditor) || request.auth?.isApiKey || user?.is_api_key) {
+      return reply.code(403).send({ error: 'Forbidden: MSP Super Admin or global Compliance Auditor privileges are required to verify the global audit log chain.' });
     }
     const rate = checkRateLimit(`audit-verify:${user?.id || request.ip}`, 10, 5 * 60_000);
     if (!rate.allowed) {
@@ -420,7 +429,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     const { platform } = request.params as { platform: string };
     const reqQuery = (request.query || {}) as { deviceId?: string };
     const otaOpts = agent ? { device: agent } : reqQuery.deviceId ? { deviceId: String(reqQuery.deviceId).trim() } : undefined;
-    const meta = resolveOtaPlatformMeta(platform, otaOpts);
+    const meta = await resolveOtaPlatformMetaAsync(platform, otaOpts);
     if (!meta || (!meta.inlineBuffer && (!meta.filePath || !fs.existsSync(meta.filePath)))) {
       return reply.code(404).send({ error: `OTA binary unavailable for platform '${platform}'` });
     }
@@ -1058,6 +1067,9 @@ export async function registerV3Routes(server: FastifyInstance) {
         ? `& taskkill.exe /F /T /PID ${pidNum}`
         : `pkill -9 -P ${pidNum} 2>/dev/null || true; kill -9 ${pidNum}`;
     const res = await executeOnDevice(dev.id, cmd, { shell: osType === 'windows' ? 'powershell' : 'bash', timeoutMs: 10_000 });
+    if (res.live && res.exitCode === 0) {
+      deviceExecutor.invalidateProcessCache(dev.id);
+    }
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'Process Tree Killed', ?)
@@ -1072,6 +1084,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     const startupType = String((request.body as any)?.startupType || '');
     const res = await setDeviceServiceStartupType(dev, name, startupType);
     if (!res.success) return reply.code(400).send(res);
+    deviceExecutor.invalidateServiceCache(dev.id);
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'Service Startup Type Changed', ?)
@@ -1097,6 +1110,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     const body = (request.body || {}) as { path: string; name: string; type: string; value: string };
     const res = await setDeviceRegistryValueFull(dev, body);
     if (!res.success) return reply.code(400).send(res);
+    deviceExecutor.invalidateRegistryCache(dev.id, body.path);
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'Registry Value Modified', ?)
@@ -1111,6 +1125,16 @@ export async function registerV3Routes(server: FastifyInstance) {
     const keyPath = String((request.query as any)?.path || (request.body as any)?.path || '').trim();
     const res = await deleteDeviceRegistryKey(dev, keyPath);
     if (!res.success) return reply.code(400).send(res);
+    deviceExecutor.invalidateRegistryCache(dev.id, keyPath);
+    let trimmedEnd = keyPath.length;
+    while (trimmedEnd > 0 && (keyPath[trimmedEnd - 1] === '\\' || keyPath[trimmedEnd - 1] === '/')) {
+      trimmedEnd--;
+    }
+    const cleanKeyPath = keyPath.slice(0, trimmedEnd);
+    const lastSepIdx = Math.max(cleanKeyPath.lastIndexOf('\\'), cleanKeyPath.lastIndexOf('/'));
+    if (lastSepIdx > 0) {
+      deviceExecutor.invalidateRegistryCache(dev.id, cleanKeyPath.slice(0, lastSepIdx));
+    }
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'Registry Key Deleted', ?)
@@ -1153,6 +1177,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!dev) return reply;
     const res = await upsertDeviceScheduledTask(dev, request.body || {});
     if (!res.success) return reply.code(400).send(res);
+    deviceExecutor.invalidateTaskCache(dev.id);
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'Scheduled Task Created/Updated', ?)
@@ -1166,6 +1191,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!dev) return reply;
     const res = await upsertDeviceScheduledTask(dev, request.body || {});
     if (!res.success) return reply.code(400).send(res);
+    deviceExecutor.invalidateTaskCache(dev.id);
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'Scheduled Task Updated', ?)
@@ -1177,11 +1203,14 @@ export async function registerV3Routes(server: FastifyInstance) {
     const { id, name } = request.params as { id: string; name: string };
     const dev = authorizeDeviceRequest(request, reply, id);
     if (!dev) return reply;
-    const res = await deleteDeviceScheduledTask(dev, name);
+    const taskPath = String((request.query as any)?.taskPath || (request.body as any)?.taskPath || '').trim() || undefined;
+    const res = await deleteDeviceScheduledTask(dev, name, taskPath);
+    if (!res.success) return reply.code(400).send(res);
+    deviceExecutor.invalidateTaskCache(dev.id);
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'Scheduled Task Deleted', ?)
-    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Deleted scheduled task '${name}'`);
+    `).run(`aud-${crypto.randomUUID()}`, getActorUsername(request), dev.id, `Deleted scheduled task '${taskPath ? `${taskPath}${name}` : name}'`);
     return res;
   });
 
@@ -2285,9 +2314,33 @@ fi
       if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || /[\r\n\0'"`$\\]/.test(rawUrl)) {
         return reply.code(400).send({ error: 'vitrineServerUrl must use http:// or https:// without invalid characters.' });
       }
-      const safety = await validateOutboundHostSafety(parsed.origin, { allowLoopback: false, allowPrivateLan: true });
-      if (!safety.safe) {
-        return reply.code(400).send({ error: safety.reason || 'vitrineServerUrl is not permitted by outbound security policy.' });
+      const configuredPublicOrigins = new Set<string>();
+      const rawPubEnv = String(process.env.VITRINE_PUBLIC_URL || process.env.PUBLIC_URL || '').trim();
+      if (rawPubEnv) {
+        try {
+          configuredPublicOrigins.add(new URL(rawPubEnv).origin);
+        } catch {}
+      }
+      try {
+        const sRow = db.prepare('SELECT custom_domain FROM settings WHERE id = 1').get() as
+          | { custom_domain?: string | null }
+          | undefined;
+        const dom = String(sRow?.custom_domain || '').trim();
+        if (dom) {
+          const domUrl = /^https?:\/\//i.test(dom) ? dom : `https://${dom}`;
+          configuredPublicOrigins.add(new URL(domUrl).origin);
+        }
+      } catch {}
+
+      const matchesConfiguredPublicUrl = configuredPublicOrigins.has(parsed.origin);
+      if (!matchesConfiguredPublicUrl) {
+        const safety = await validateOutboundHostSafety(parsed.origin, {
+          allowLoopback: isLoopbackIntegrationAllowed(),
+          allowPrivateLan: true
+        });
+        if (!safety.safe) {
+          return reply.code(400).send({ error: safety.reason || 'vitrineServerUrl is not permitted by outbound security policy.' });
+        }
       }
       safeServerUrl = parsed.origin;
     }
@@ -2403,7 +2456,7 @@ fi
       plainToken = decryptVaultSecret(String(saved.meshcentral_api_token));
     }
     db.prepare(
-      'UPDATE settings SET meshcentral_enabled = 1, meshcentral_url = ?, meshcentral_api_token = ?, meshcentral_allow_self_signed = ? WHERE id = 1'
+      'UPDATE settings SET meshcentral_url = ?, meshcentral_api_token = ?, meshcentral_allow_self_signed = ? WHERE id = 1'
     ).run(rawUrl, encToken, allowSelfSigned ? 1 : 0);
 
     const report = await meshBridge.discoverServerResources({ url: rawUrl, apiToken: plainToken, allowSelfSigned });
@@ -2461,7 +2514,7 @@ fi
     const b = (request.body || {}) as { clearCredentials?: boolean };
     meshBridge.disconnect();
     if (b.clearCredentials) {
-      db.prepare("UPDATE settings SET meshcentral_enabled = 0, meshcentral_url = '', meshcentral_api_token = '' WHERE id = 1").run();
+      db.prepare("UPDATE settings SET meshcentral_url = '', meshcentral_api_token = '' WHERE id = 1").run();
     }
     return { success: true, connected: false };
   });

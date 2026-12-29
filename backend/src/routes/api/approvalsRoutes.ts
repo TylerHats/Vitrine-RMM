@@ -54,17 +54,25 @@ function normalizeAndValidateRuleUpdates(rawItems: any[]):
     }
 
     const enabled = item.enabled !== undefined ? Boolean(item.enabled) : Boolean(existing.enabled);
-    const approvalMode = String(
-      item.approval_mode !== undefined ? item.approval_mode : existing.approval_mode || 'none'
-    )
-      .trim()
-      .toLowerCase() as ApprovalMode;
+    const rawApprovalMode =
+      item.approval_mode !== undefined
+        ? item.approval_mode
+        : item.approvalMode !== undefined
+          ? item.approvalMode
+          : existing.approval_mode || 'none';
+    const approvalMode = String(rawApprovalMode).trim().toLowerCase() as ApprovalMode;
+    const rawRequiredApprovals =
+      item.required_approvals !== undefined ? item.required_approvals : item.requiredApprovals;
     const requiredApprovals =
-      item.required_approvals !== undefined ? Number(item.required_approvals) : Number(existing.required_approvals ?? 1);
+      rawRequiredApprovals !== undefined ? Number(rawRequiredApprovals) : Number(existing.required_approvals ?? 1);
+    const rawExpiryMinutes =
+      item.expiry_minutes !== undefined ? item.expiry_minutes : item.expiryMinutes;
     const expiryMinutes =
-      item.expiry_minutes !== undefined ? Number(item.expiry_minutes) : Number(existing.expiry_minutes ?? 60);
+      rawExpiryMinutes !== undefined ? Number(rawExpiryMinutes) : Number(existing.expiry_minutes ?? 60);
+    const rawMinTargetCount =
+      item.min_target_count !== undefined ? item.min_target_count : item.minTargetCount;
     const minTargetCount =
-      item.min_target_count !== undefined ? Number(item.min_target_count) : Number(existing.min_target_count ?? 1);
+      rawMinTargetCount !== undefined ? Number(rawMinTargetCount) : Number(existing.min_target_count ?? 1);
 
     const validation = validateApprovalRulePolicy({
       actionKey,
@@ -284,9 +292,13 @@ export function registerApprovalRoutes(server: FastifyInstance): void {
     const body = (request.body || {}) as {
       enabled?: boolean | number;
       approval_mode?: ApprovalMode;
+      approvalMode?: ApprovalMode;
       required_approvals?: number;
+      requiredApprovals?: number;
       expiry_minutes?: number;
+      expiryMinutes?: number;
       min_target_count?: number;
+      minTargetCount?: number;
       approvalRequestId?: string;
       soloSuperAdminBreakGlass?: boolean;
     };
@@ -298,10 +310,10 @@ export function registerApprovalRoutes(server: FastifyInstance): void {
         {
           action_key: actionKey,
           enabled: body.enabled,
-          approval_mode: body.approval_mode,
-          required_approvals: body.required_approvals,
-          expiry_minutes: body.expiry_minutes,
-          min_target_count: body.min_target_count
+          approval_mode: body.approval_mode !== undefined ? body.approval_mode : body.approvalMode,
+          required_approvals: body.required_approvals !== undefined ? body.required_approvals : body.requiredApprovals,
+          expiry_minutes: body.expiry_minutes !== undefined ? body.expiry_minutes : body.expiryMinutes,
+          min_target_count: body.min_target_count !== undefined ? body.min_target_count : body.minTargetCount
         }
       ],
       {

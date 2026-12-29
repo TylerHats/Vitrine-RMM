@@ -625,7 +625,7 @@ export function parsePolicyBannerConfig(rawJson?: string | null): BannerConfig {
 export interface PolicyRule {
   id: string;
   name: string;
-  tier: 'global' | 'quicksupport' | 'client' | 'site' | 'role';
+  tier: 'global' | 'quicksupport' | 'client' | 'site' | 'role' | 'device';
   targetId: string | null;
   telemetryIntervalSec: number;
   requireRemoteConsent: boolean;
@@ -906,6 +906,15 @@ export function resolveEffectiveDevicePolicy(deviceId: string): EffectiveDeviceP
       applyOverrides(effective, rolePolicy, globalRow);
       effective.inheritanceChain.push({ tier: 'role', name: rolePolicy.name });
     }
+  }
+
+  // 5. Device Tier Override (highest precedence)
+  const devicePolicy = db
+    .prepare("SELECT * FROM policies WHERE tier = 'device' AND target_id = ?")
+    .get(deviceId) as any;
+  if (devicePolicy) {
+    applyOverrides(effective, devicePolicy, globalRow);
+    effective.inheritanceChain.push({ tier: 'device', name: devicePolicy.name });
   }
 
   resolveLapsTemplateAccount(effective, device.tenant_id, device.site_id, device.device_role);
@@ -1953,10 +1962,12 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
   const qsPol = allPolicies.find((p) => p.tier === 'quicksupport' || p.id === 'pol-quicksupport') || null;
   const clientPolByTarget = new Map<string, any>();
   const sitePolByTarget = new Map<string, any>();
+  const devicePolByTarget = new Map<string, any>();
   const rolePolicies: any[] = [];
   for (const p of allPolicies) {
     if (p.tier === 'client' && p.target_id) clientPolByTarget.set(p.target_id, p);
     else if (p.tier === 'site' && p.target_id) sitePolByTarget.set(p.target_id, p);
+    else if (p.tier === 'device' && p.target_id) devicePolByTarget.set(p.target_id, p);
     else if (p.tier === 'role') rolePolicies.push(p);
   }
 
@@ -2032,6 +2043,13 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
       if (rolePolicy) {
         applyOverrides(effective, rolePolicy, globalRow);
         effective.inheritanceChain.push({ tier: 'role', name: rolePolicy.name });
+      }
+    }
+    if (d.id) {
+      const devicePolicy = devicePolByTarget.get(d.id);
+      if (devicePolicy) {
+        applyOverrides(effective, devicePolicy, globalRow);
+        effective.inheritanceChain.push({ tier: 'device', name: devicePolicy.name });
       }
     }
     resolveLapsTemplateAccount(effective, d.tenant_id, d.site_id, d.device_role, { tenantsById, sitesById });

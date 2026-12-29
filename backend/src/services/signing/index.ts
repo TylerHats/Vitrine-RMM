@@ -3,8 +3,39 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
-import { execFileSync } from 'child_process';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+
+const execFileAsync = promisify(execFile);
+
+function execFileWithStdinAsync(
+  file: string,
+  args: string[],
+  input: Buffer,
+  timeoutMs: number
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      file,
+      args,
+      { timeout: timeoutMs, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          (err as any).stdout = stdout;
+          (err as any).stderr = stderr;
+          reject(err);
+          return;
+        }
+        resolve(stdout);
+      }
+    );
+    if (child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    }
+  });
+}
 import { db, DATA_DIR_PATH, APP_VERSION } from '../../db/index.js';
 import { decryptVaultSecret, isBlockedOutboundIp, safeOutboundFetch, isLoopbackIntegrationAllowed } from '../vault/index.js';
 import {
@@ -147,7 +178,7 @@ function computeNormalizedPeCoreDigest(
 
 const SPC_INDIRECT_DATA_OID = Buffer.from([0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x04]);
 
-export function verifySignedPeAuthenticode(buf: Buffer, originalBuf?: Buffer): { valid: boolean; reason?: string } {
+export async function verifySignedPeAuthenticode(buf: Buffer, originalBuf?: Buffer): Promise<{ valid: boolean; reason?: string }> {
   const signedParsed = parsePeSecurityLayout(buf);
   if (!signedParsed.ok) {
     return { valid: false, reason: signedParsed.reason };
@@ -188,12 +219,7 @@ export function verifySignedPeAuthenticode(buf: Buffer, originalBuf?: Buffer): {
 
   let pemText: string | null = null;
   try {
-    pemText = execFileSync('openssl', ['pkcs7', '-inform', 'DER', '-print_certs'], {
-      input: pkcs7Slice,
-      timeout: 3000,
-      encoding: 'utf8',
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
+    pemText = await execFileWithStdinAsync('openssl', ['pkcs7', '-inform', 'DER', '-print_certs'], pkcs7Slice, 3000);
   } catch (err: any) {
     if (err?.code !== 'ENOENT') {
       return {
@@ -282,11 +308,11 @@ export function verifySignedPeAuthenticode(buf: Buffer, originalBuf?: Buffer): {
     let verifyOut = '';
     let verifyFailed = false;
     try {
-      verifyOut = execFileSync('osslsigncode', ['verify', '-in', tmpPePath], {
+      const { stdout } = await execFileAsync('osslsigncode', ['verify', '-in', tmpPePath], {
         timeout: 5000,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe']
+        encoding: 'utf8'
       });
+      verifyOut = stdout || '';
     } catch (err: any) {
       if (err?.code === 'ENOENT') {
         // osslsigncode not installed in this runtime; structural + cert date + core digest checks already passed
@@ -332,6 +358,84 @@ function normalizePs1ScriptContent(raw: string): string {
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .replace(/\n+$/, '');
+}
+
+export async function verifyPs1AuthenticodePkcs7(
+  sigBlockText: string
+): Promise<{ valid: boolean; reason?: string; thumbprint?: string }> {
+  const rawSigLines = sigBlockText
+    .split(/\r?\n/)
+    .slice(1)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (rawSigLines.length === 0 || rawSigLines.some((l) => !l.startsWith('#'))) {
+    return {
+      valid: false,
+      reason: 'Signed PowerShell # SIG # block is empty or contains non-comment signature lines.'
+    };
+  }
+  const sigB64 = rawSigLines.map((l) => l.replace(/^#\s?/, '').trim()).join('');
+  if (!sigB64 || !/^[A-Za-z0-9+/=]+$/.test(sigB64)) {
+    return {
+      valid: false,
+      reason: 'Signed PowerShell # SIG # block contains invalid base64 payload.'
+    };
+  }
+  const pkcs7Der = Buffer.from(sigB64, 'base64');
+  if (pkcs7Der.length < 16) {
+    return {
+      valid: false,
+      reason: 'Signed PowerShell # SIG # PKCS#7 DER payload is empty or truncated.'
+    };
+  }
+  let pemText: string | null = null;
+  try {
+    pemText = await execFileWithStdinAsync('openssl', ['pkcs7', '-inform', 'DER', '-print_certs'], pkcs7Der, 3000);
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') {
+      return {
+        valid: false,
+        reason: 'Signed PowerShell Authenticode PKCS#7 blob failed OpenSSL DER certificate extraction.'
+      };
+    }
+  }
+  if (pemText !== null) {
+    const pemBlocks = pemText.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || [];
+    if (pemBlocks.length === 0) {
+      return {
+        valid: false,
+        reason: 'Signed PowerShell Authenticode PKCS#7 signature contains no X.509 certificates.'
+      };
+    }
+    const parsedCerts: crypto.X509Certificate[] = [];
+    for (const pem of pemBlocks) {
+      try {
+        parsedCerts.push(new crypto.X509Certificate(pem));
+      } catch {
+        return {
+          valid: false,
+          reason: 'Signed PowerShell Authenticode PKCS#7 contains a malformed X.509 certificate.'
+        };
+      }
+    }
+    const leafCerts = parsedCerts.filter((c) => !c.ca);
+    const certsToCheck = leafCerts.length > 0 ? leafCerts : parsedCerts;
+    const nowMs = Date.now();
+    for (const cert of certsToCheck) {
+      const validFromMs = cert.validFromDate ? cert.validFromDate.getTime() : Date.parse(cert.validFrom);
+      const validToMs = cert.validToDate ? cert.validToDate.getTime() : Date.parse(cert.validTo);
+      if (!Number.isFinite(validFromMs) || !Number.isFinite(validToMs) || nowMs < validFromMs || nowMs > validToMs) {
+        return {
+          valid: false,
+          reason: `Signed PowerShell Authenticode signing certificate is expired or not yet valid (${cert.subject || 'unknown subject'}).`
+        };
+      }
+    }
+    const leaf = certsToCheck[0];
+    const thumbprint = leaf?.fingerprint ? leaf.fingerprint.replace(/:/g, '').toUpperCase() : '';
+    return { valid: true, thumbprint };
+  }
+  return { valid: true };
 }
 
 export function validateSigningEndpointUrl(rawUrl: string): { valid: boolean; normalizedUrl?: string; error?: string } {
@@ -460,6 +564,26 @@ export class CodeSigningService {
       return { [cfg.customHeader]: cfg.apiKey };
     }
     return { Authorization: `Bearer ${cfg.apiKey}` };
+  }
+
+  public getSigningConfigFingerprint(): string {
+    const cfg = this.getSigningConfig();
+    const keyHash = cfg.apiKey
+      ? crypto.createHash('sha256').update(cfg.apiKey).digest('hex').slice(0, 16)
+      : '';
+    return crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          endpoint: cfg.endpoint,
+          authMode: cfg.authMode,
+          customHeader: cfg.customHeader,
+          allowSelfSigned: cfg.allowSelfSigned,
+          keyHash
+        })
+      )
+      .digest('hex')
+      .slice(0, 16);
   }
 
   public getEndpoint(): string {
@@ -742,7 +866,7 @@ export class CodeSigningService {
       const parsedPath = path.parse(filePath);
       const extLower = parsedPath.ext.toLowerCase();
       if (extLower === '.exe') {
-        const peCheck = verifySignedPeAuthenticode(signedBuffer, fileData);
+        const peCheck = await verifySignedPeAuthenticode(signedBuffer, fileData);
         if (!peCheck.valid) {
           return {
             success: false,
@@ -776,6 +900,15 @@ export class CodeSigningService {
           return {
             success: false,
             error: 'Signed PowerShell script content failed integrity verification against unsigned original.',
+            filename: safeFilename,
+            durationMs: Date.now() - start
+          };
+        }
+        const ps7Check = await verifyPs1AuthenticodePkcs7(signedText.slice(sigIdx, sigEndIdx));
+        if (!ps7Check.valid) {
+          return {
+            success: false,
+            error: ps7Check.reason || 'Signed PowerShell Authenticode PKCS#7 verification failed.',
             filename: safeFilename,
             durationMs: Date.now() - start
           };
@@ -845,9 +978,40 @@ export class CodeSigningService {
 
       const signedBytes = fs.readFileSync(signRes.signedFilePath);
       const b64 = signedBytes.toString('base64');
-      const execPolicy = effectiveStrict ? 'AllSigned' : 'RemoteSigned';
+      const decodedText =
+        signedBytes.length >= 2 && signedBytes[0] === 0xff && signedBytes[1] === 0xfe
+          ? signedBytes.subarray(2).toString('utf16le')
+          : signedBytes.toString('utf8');
+      const sigStart = decodedText.lastIndexOf('# SIG # Begin signature block');
+      const sigEnd = decodedText.lastIndexOf('# SIG # End signature block');
+      let expectedThumbprint = '';
+      if (sigStart >= 0) {
+        if (sigEnd <= sigStart) {
+          return {
+            command: effectiveStrict ? '' : psCode,
+            signed: false,
+            error: 'Signed PowerShell script has an incomplete # SIG # signature block.'
+          };
+        }
+        const ps7Check = await verifyPs1AuthenticodePkcs7(decodedText.slice(sigStart, sigEnd));
+        if (!ps7Check.valid) {
+          return {
+            command: effectiveStrict ? '' : psCode,
+            signed: false,
+            error: ps7Check.reason || 'Signed PowerShell Authenticode PKCS#7 verification failed.'
+          };
+        }
+        if (effectiveStrict && ps7Check.thumbprint) {
+          expectedThumbprint = ps7Check.thumbprint;
+        }
+      }
+      // Verify Authenticode signature + Trusted Root CA chain + signer thumbprint explicitly via Get-AuthenticodeSignature,
+      // then execute with RemoteSigned so valid EV/OV certificates do not fail when not pre-imported into TrustedPublisher.
+      const thumbprintGuard = expectedThumbprint
+        ? ` -or $null -eq $__vSig.SignerCertificate -or $__vSig.SignerCertificate.Thumbprint -ne '${expectedThumbprint}'`
+        : '';
       const verifyCheck = effectiveStrict
-        ? `$__vSig = Get-AuthenticodeSignature -FilePath $tmp -ErrorAction SilentlyContinue; if ($null -eq $__vSig -or $__vSig.Status -ne 'Valid') { throw "Authenticode signature verification failed (Status: $($__vSig.Status))" }; `
+        ? `$__vSig = Get-AuthenticodeSignature -FilePath $tmp -ErrorAction SilentlyContinue; if ($null -eq $__vSig -or $__vSig.Status -ne 'Valid'${thumbprintGuard}) { throw "Authenticode signature verification failed (Status: $($__vSig.Status))" }; `
         : '';
 
       const stageSetup = [
@@ -867,8 +1031,8 @@ export class CodeSigningService {
       const wrapperCommand = [
         stageSetup,
         `$__vExit = 0`,
-        `try { [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String('${b64}')); ${verifyCheck}& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy ${execPolicy} -File $tmp; $__vExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 } } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }`,
-        `$global:LASTEXITCODE = $__vExit`
+        `try { [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String('${b64}')); ${verifyCheck}& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $tmp; $__vExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 } } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }`,
+        `exit $__vExit`
       ].join('; ');
 
       return { command: wrapperCommand, signed: true };
@@ -956,20 +1120,25 @@ export class CodeSigningService {
   }
 
   public clearSignedTemplateCache(): void {
-    const cacheDir = path.join(DATA_DIR_PATH, 'signed-agent-templates');
-    try {
-      if (fs.existsSync(cacheDir)) {
-        for (const entry of fs.readdirSync(cacheDir)) {
-          const full = path.join(cacheDir, entry);
-          try {
-            const lst = fs.lstatSync(full);
-            if (!lst.isSymbolicLink() && lst.isFile()) {
-              fs.unlinkSync(full);
-            }
-          } catch {}
+    const dirsToPurge = [
+      path.join(DATA_DIR_PATH, 'signed-agent-templates'),
+      path.join(DATA_DIR_PATH, 'signed-agents')
+    ];
+    for (const cacheDir of dirsToPurge) {
+      try {
+        if (fs.existsSync(cacheDir)) {
+          for (const entry of fs.readdirSync(cacheDir)) {
+            const full = path.join(cacheDir, entry);
+            try {
+              const lst = fs.lstatSync(full);
+              if (!lst.isSymbolicLink() && lst.isFile()) {
+                fs.unlinkSync(full);
+              }
+            } catch {}
+          }
         }
-      }
-    } catch {}
+      } catch {}
+    }
     try {
       db.prepare("UPDATE settings SET last_signed_app_version = '' WHERE id = 1").run();
     } catch {}

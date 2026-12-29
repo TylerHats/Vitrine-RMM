@@ -231,6 +231,15 @@ inline bool runDirectTool(
 
   std::vector<gid_t> supGroups;
   if (doDrop) {
+    long scMaxGroups = ::sysconf(_SC_NGROUPS_MAX);
+    size_t maxSupGroups = (scMaxGroups > 0) ? static_cast<size_t>(scMaxGroups) : 16;
+#ifdef NGROUPS_MAX
+    if (NGROUPS_MAX > 0 && static_cast<size_t>(NGROUPS_MAX) < maxSupGroups) {
+      maxSupGroups = static_cast<size_t>(NGROUPS_MAX);
+    }
+#endif
+    if (maxSupGroups == 0) maxSupGroups = 1;
+
     int ngroups = 64;
 #ifdef __APPLE__
     std::vector<int> rawGids(static_cast<size_t>(ngroups), static_cast<int>(dropToUser->gid));
@@ -239,20 +248,34 @@ inline bool runDirectTool(
       rawGids.resize(static_cast<size_t>(ngroups));
       gr = ::getgrouplist(dropToUser->user.c_str(), static_cast<int>(dropToUser->gid), rawGids.data(), &ngroups);
     }
-    if (gr >= 0 && ngroups > 0) {
-      for (int i = 0; i < ngroups; ++i) supGroups.push_back(static_cast<gid_t>(rawGids[static_cast<size_t>(i)]));
+    supGroups.push_back(dropToUser->gid);
+    if (ngroups > 0) {
+      int limit = std::min(ngroups, static_cast<int>(rawGids.size()));
+      for (int i = 0; i < limit && supGroups.size() < maxSupGroups; ++i) {
+        gid_t g = static_cast<gid_t>(rawGids[static_cast<size_t>(i)]);
+        if (std::find(supGroups.begin(), supGroups.end(), g) == supGroups.end()) {
+          supGroups.push_back(g);
+        }
+      }
     }
 #else
-    supGroups.resize(static_cast<size_t>(ngroups), dropToUser->gid);
-    int gr = ::getgrouplist(dropToUser->user.c_str(), dropToUser->gid, supGroups.data(), &ngroups);
+    std::vector<gid_t> rawGids(static_cast<size_t>(ngroups), dropToUser->gid);
+    int gr = ::getgrouplist(dropToUser->user.c_str(), dropToUser->gid, rawGids.data(), &ngroups);
     if (gr < 0 && ngroups > 0 && ngroups <= 1024) {
-      supGroups.resize(static_cast<size_t>(ngroups));
-      gr = ::getgrouplist(dropToUser->user.c_str(), dropToUser->gid, supGroups.data(), &ngroups);
+      rawGids.resize(static_cast<size_t>(ngroups));
+      gr = ::getgrouplist(dropToUser->user.c_str(), dropToUser->gid, rawGids.data(), &ngroups);
     }
-    if (gr >= 0 && ngroups > 0) supGroups.resize(static_cast<size_t>(ngroups));
-    else supGroups.clear();
+    supGroups.push_back(dropToUser->gid);
+    if (gr >= 0 && ngroups > 0) {
+      int limit = std::min(ngroups, static_cast<int>(rawGids.size()));
+      for (int i = 0; i < limit && supGroups.size() < maxSupGroups; ++i) {
+        gid_t g = rawGids[static_cast<size_t>(i)];
+        if (std::find(supGroups.begin(), supGroups.end(), g) == supGroups.end()) {
+          supGroups.push_back(g);
+        }
+      }
+    }
 #endif
-    if (supGroups.empty()) supGroups.push_back(dropToUser->gid);
   }
 
   pid_t pid = ::fork();
@@ -279,7 +302,21 @@ inline bool runDirectTool(
     }
     closeAllFdsFrom(STDERR_FILENO + 1);
     if (doDrop) {
-      if (::setgroups(static_cast<int>(supGroups.size()), supGroups.data()) != 0) ::_exit(126);
+#ifdef __APPLE__
+      if (::setgroups(static_cast<int>(supGroups.size()), supGroups.data()) != 0) {
+        gid_t primaryOnly[1] = {dropToUser->gid};
+        if (::setgroups(1, primaryOnly) != 0 && errno != EINVAL) {
+          ::_exit(126);
+        }
+      }
+#else
+      if (::setgroups(supGroups.size(), supGroups.data()) != 0) {
+        gid_t primaryOnly[1] = {dropToUser->gid};
+        if (::setgroups(1, primaryOnly) != 0 && errno != EINVAL) {
+          ::_exit(126);
+        }
+      }
+#endif
       if (::setgid(dropToUser->gid) != 0 || ::setuid(dropToUser->uid) != 0) ::_exit(126);
       (void)::chdir(dropToUser->home.c_str());
     }
@@ -783,9 +820,13 @@ inline void downloadTrayIconIfChanged(
 #else
   if (trayDir.empty()) return;
   std::string iconUrl = trimStr(nextCfg.getStr("IconUrl"));
-  if (iconUrl.empty()) return;
   std::string markerPath = trayDir + "/tray-icon.url";
   std::string destPath = trayDir + "/tray-icon.png";
+  if (iconUrl.empty()) {
+    if (::access(markerPath.c_str(), F_OK) == 0) ::unlink(markerPath.c_str());
+    if (::access(destPath.c_str(), F_OK) == 0) ::unlink(destPath.c_str());
+    return;
+  }
   if (trimStr(readTextFile(markerPath)) == iconUrl && ::access(destPath.c_str(), R_OK) == 0) {
     return;
   }
@@ -835,11 +876,31 @@ inline void syncTrayConfigFromResp(
     {"enabled", "TrayEnabled"}, {"tooltip", "Tooltip"}, {"supportUrl", "SupportUrl"},
     {"supportPhone", "SupportPhone"}, {"supportEmail", "SupportEmail"}, {"menuItems", "MenuItems"}
   };
+  // Migrate any legacy camelCase values into canonical PascalCase keys if missing,
+  // apply incoming trayConfig updates, and strip duplicate camelCase/alias keys.
   for (const auto& kv : kMap) {
+    if (!nextCfg.get(kv.second)) {
+      if (const JsonVal* legacy = nextCfg.get(kv.first)) {
+        nextCfg.setObj(kv.second, *legacy);
+      }
+    }
     if (const JsonVal* v = tc->get(kv.first)) {
       nextCfg.setObj(kv.second, *v);
     }
+    nextCfg.removeObj(kv.first);
   }
+  if (!nextCfg.get("Tooltip")) {
+    if (const JsonVal* legacyTt = nextCfg.get("trayTooltip")) {
+      nextCfg.setObj("Tooltip", *legacyTt);
+    }
+  }
+  if (!nextCfg.get("ThemeMode")) {
+    if (const JsonVal* legacyTm = nextCfg.get("trayThemeMode")) {
+      nextCfg.setObj("ThemeMode", *legacyTm);
+    }
+  }
+  nextCfg.removeObj("trayTooltip");
+  nextCfg.removeObj("trayThemeMode");
   std::string before = serializeJson(cfg);
   std::string after = serializeJson(nextCfg);
   if (before != after) {
@@ -1040,6 +1101,15 @@ inline void runCommandWithTimeout(
 
   std::vector<gid_t> supGroups;
   if (doDrop) {
+    long scMaxGroups = ::sysconf(_SC_NGROUPS_MAX);
+    size_t maxSupGroups = (scMaxGroups > 0) ? static_cast<size_t>(scMaxGroups) : 16;
+#ifdef NGROUPS_MAX
+    if (NGROUPS_MAX > 0 && static_cast<size_t>(NGROUPS_MAX) < maxSupGroups) {
+      maxSupGroups = static_cast<size_t>(NGROUPS_MAX);
+    }
+#endif
+    if (maxSupGroups == 0) maxSupGroups = 1;
+
     int ngroups = 64;
 #ifdef __APPLE__
     std::vector<int> rawGids(static_cast<size_t>(ngroups), static_cast<int>(dropToUser->gid));
@@ -1048,20 +1118,34 @@ inline void runCommandWithTimeout(
       rawGids.resize(static_cast<size_t>(ngroups));
       gr = ::getgrouplist(dropToUser->user.c_str(), static_cast<int>(dropToUser->gid), rawGids.data(), &ngroups);
     }
-    if (gr >= 0 && ngroups > 0) {
-      for (int i = 0; i < ngroups; ++i) supGroups.push_back(static_cast<gid_t>(rawGids[static_cast<size_t>(i)]));
+    supGroups.push_back(dropToUser->gid);
+    if (ngroups > 0) {
+      int limit = std::min(ngroups, static_cast<int>(rawGids.size()));
+      for (int i = 0; i < limit && supGroups.size() < maxSupGroups; ++i) {
+        gid_t g = static_cast<gid_t>(rawGids[static_cast<size_t>(i)]);
+        if (std::find(supGroups.begin(), supGroups.end(), g) == supGroups.end()) {
+          supGroups.push_back(g);
+        }
+      }
     }
 #else
-    supGroups.resize(static_cast<size_t>(ngroups), dropToUser->gid);
-    int gr = ::getgrouplist(dropToUser->user.c_str(), dropToUser->gid, supGroups.data(), &ngroups);
+    std::vector<gid_t> rawGids(static_cast<size_t>(ngroups), dropToUser->gid);
+    int gr = ::getgrouplist(dropToUser->user.c_str(), dropToUser->gid, rawGids.data(), &ngroups);
     if (gr < 0 && ngroups > 0 && ngroups <= 1024) {
-      supGroups.resize(static_cast<size_t>(ngroups));
-      gr = ::getgrouplist(dropToUser->user.c_str(), dropToUser->gid, supGroups.data(), &ngroups);
+      rawGids.resize(static_cast<size_t>(ngroups));
+      gr = ::getgrouplist(dropToUser->user.c_str(), dropToUser->gid, rawGids.data(), &ngroups);
     }
-    if (gr >= 0 && ngroups > 0) supGroups.resize(static_cast<size_t>(ngroups));
-    else supGroups.clear();
+    supGroups.push_back(dropToUser->gid);
+    if (gr >= 0 && ngroups > 0) {
+      int limit = std::min(ngroups, static_cast<int>(rawGids.size()));
+      for (int i = 0; i < limit && supGroups.size() < maxSupGroups; ++i) {
+        gid_t g = rawGids[static_cast<size_t>(i)];
+        if (std::find(supGroups.begin(), supGroups.end(), g) == supGroups.end()) {
+          supGroups.push_back(g);
+        }
+      }
+    }
 #endif
-    if (supGroups.empty()) supGroups.push_back(dropToUser->gid);
   }
 
   pid_t pid = ::fork();
@@ -1080,7 +1164,21 @@ inline void runCommandWithTimeout(
     ::dup2(errPipe[1], STDERR_FILENO);
     closeAllFdsFrom(STDERR_FILENO + 1);
     if (doDrop) {
-      if (::setgroups(static_cast<int>(supGroups.size()), supGroups.data()) != 0) ::_exit(126);
+#ifdef __APPLE__
+      if (::setgroups(static_cast<int>(supGroups.size()), supGroups.data()) != 0) {
+        gid_t primaryOnly[1] = {dropToUser->gid};
+        if (::setgroups(1, primaryOnly) != 0 && errno != EINVAL) {
+          ::_exit(126);
+        }
+      }
+#else
+      if (::setgroups(supGroups.size(), supGroups.data()) != 0) {
+        gid_t primaryOnly[1] = {dropToUser->gid};
+        if (::setgroups(1, primaryOnly) != 0 && errno != EINVAL) {
+          ::_exit(126);
+        }
+      }
+#endif
       if (::setgid(dropToUser->gid) != 0 || ::setuid(dropToUser->uid) != 0) ::_exit(126);
       (void)::chdir(dropToUser->home.c_str());
     }

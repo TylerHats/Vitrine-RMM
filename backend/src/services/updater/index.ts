@@ -153,121 +153,139 @@ export class SystemUpdaterService {
   private cachedCommits: CommitInfo[] = buildBaselineCommits();
   private cachedReleases: ReleaseInfo[] = [...BASELINE_STABLE_RELEASES];
   private lastUpstreamFetchMs = 0;
+  private lastUpstreamAttemptMs = 0;
+  private upstreamRefreshInFlight: Promise<void> | null = null;
   private upstreamSource: 'github_live' | 'local_git' = 'local_git';
   private operationInProgress = false;
+  private memoizedStatus: { fingerprint: string; expiresAt: number; value: any } | null = null;
+
+  public invalidateStatusCache(): void {
+    this.memoizedStatus = null;
+  }
 
   public async refreshUpstreamCatalog(force = false): Promise<void> {
-    if (!force && Date.now() - this.lastUpstreamFetchMs < 15 * 60_000) {
-      return;
+    const now = Date.now();
+    if (!force) {
+      if (now - this.lastUpstreamFetchMs < 15 * 60_000) return;
+      if (now - this.lastUpstreamAttemptMs < 120_000) return;
     }
+    if (this.upstreamRefreshInFlight) {
+      return this.upstreamRefreshInFlight;
+    }
+    this.lastUpstreamAttemptMs = now;
+    this.upstreamRefreshInFlight = (async () => {
+      try {
+        const headers: Record<string, string> = {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': `Vitrine-RMM/${APP_VERSION}`
+        };
 
-    try {
-      const headers: Record<string, string> = {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': `Vitrine-RMM/${APP_VERSION}`
-      };
+        const [relRes, comRes, tagRes] = await Promise.allSettled([
+          safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=30`, {
+            headers,
+            timeoutMs: 4500
+          }),
+          safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/commits?sha=main&per_page=30`, {
+            headers,
+            timeoutMs: 4500
+          }),
+          safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/tags?per_page=30`, {
+            headers,
+            timeoutMs: 4500
+          })
+        ]);
 
-      const [relRes, comRes, tagRes] = await Promise.allSettled([
-        safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=30`, {
-          headers,
-          timeoutMs: 4500
-        }),
-        safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/commits?sha=main&per_page=30`, {
-          headers,
-          timeoutMs: 4500
-        }),
-        safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/tags?per_page=30`, {
-          headers,
-          timeoutMs: 4500
-        })
-      ]);
-
-      let fetchedOk = false;
-      const tagCommitMap = new Map<string, string>();
-      if (tagRes.status === 'fulfilled' && tagRes.value.ok) {
-        try {
-          const tagsJson = JSON.parse(tagRes.value.body.toString('utf8')) as any[];
-          if (Array.isArray(tagsJson)) {
-            for (const t of tagsJson) {
-              const tName = String(t?.name || '').trim();
-              const tSha = String(t?.commit?.sha || '').trim().slice(0, 7).toLowerCase();
-              if (tName && /^[0-9a-f]{7}$/i.test(tSha)) {
-                tagCommitMap.set(tName, tSha);
-                tagCommitMap.set(tName.toLowerCase(), tSha);
+        let fetchedOk = false;
+        const tagCommitMap = new Map<string, string>();
+        if (tagRes.status === 'fulfilled' && tagRes.value.ok) {
+          try {
+            const tagsJson = JSON.parse(tagRes.value.body.toString('utf8')) as any[];
+            if (Array.isArray(tagsJson)) {
+              for (const t of tagsJson) {
+                const tName = String(t?.name || '').trim();
+                const tSha = String(t?.commit?.sha || '').trim().slice(0, 7).toLowerCase();
+                if (tName && /^[0-9a-f]{7}$/i.test(tSha)) {
+                  tagCommitMap.set(tName, tSha);
+                  tagCommitMap.set(tName.toLowerCase(), tSha);
+                }
               }
             }
-          }
-        } catch {}
-      }
-
-      if (comRes.status === 'fulfilled' && comRes.value.ok) {
-        const comJson = JSON.parse(comRes.value.body.toString('utf8')) as any[];
-        if (Array.isArray(comJson) && comJson.length > 0) {
-          // GitHub returns newest -> oldest; store chronological oldest -> newest
-          this.cachedCommits = comJson
-            .slice()
-            .reverse()
-            .map((c: any) => ({
-              sha: String(c.sha || '').slice(0, 7),
-              date: String(c.commit?.committer?.date || c.commit?.author?.date || new Date().toISOString()),
-              author: String(c.commit?.author?.name || c.author?.login || 'Maintainer'),
-              message: String(c.commit?.message || '').split('\n')[0],
-              schemaVersion: APP_SCHEMA_VERSION
-            }));
-          this.upstreamSource = 'github_live';
-          fetchedOk = true;
+          } catch {}
         }
-      }
 
-      if (relRes.status === 'fulfilled' && relRes.value.ok) {
-        const relJson = JSON.parse(relRes.value.body.toString('utf8')) as any[];
-        if (Array.isArray(relJson)) {
-          const stableOnly = relJson.filter((r) => !r.draft && !r.prerelease);
-          if (stableOnly.length > 0) {
-            this.cachedReleases = stableOnly
-              .map((r: any) => {
-                const tag = String(r.tag_name || 'v3.6.0').trim();
-                const ver = tag.replace(/^v/i, '');
-                const rawTargetCommitish = String(r.target_commitish || '').trim();
-                const isHexCommitSha = /^[0-9a-f]{7,40}$/i.test(rawTargetCommitish);
-                const matchedFromCommits = this.cachedCommits.find(
-                  (c) =>
-                    c.message.includes(tag) ||
-                    c.message.includes(`v${ver}`) ||
-                    (isHexCommitSha && c.sha.toLowerCase() === rawTargetCommitish.slice(0, 7).toLowerCase())
-                );
-                const resolvedCommitSha =
-                  tagCommitMap.get(tag) ||
-                  tagCommitMap.get(tag.toLowerCase()) ||
-                  (isHexCommitSha ? rawTargetCommitish.slice(0, 7) : matchedFromCommits?.sha || tag);
-                return {
-                  version: ver,
-                  tag,
-                  commitSha: resolvedCommitSha,
-                  dockerTag: `tylerhats/vitrine-rmm:${ver}`,
-                  publishedAt: String(r.published_at || new Date().toISOString()),
-                  schemaVersion: APP_SCHEMA_VERSION,
-                  title: String(r.name || `Vitrine RMM ${tag}`),
-                  releaseNotes: String(r.body || '')
-                };
-              })
-              .sort((a, b) => {
-                const cmp = compareSemver(a.version, b.version);
-                if (cmp !== 0) return cmp;
-                return Date.parse(a.publishedAt) - Date.parse(b.publishedAt);
-              });
+        if (comRes.status === 'fulfilled' && comRes.value.ok) {
+          const comJson = JSON.parse(comRes.value.body.toString('utf8')) as any[];
+          if (Array.isArray(comJson) && comJson.length > 0) {
+            // GitHub returns newest -> oldest; store chronological oldest -> newest
+            this.cachedCommits = comJson
+              .slice()
+              .reverse()
+              .map((c: any) => ({
+                sha: String(c.sha || '').slice(0, 7),
+                date: String(c.commit?.committer?.date || c.commit?.author?.date || new Date().toISOString()),
+                author: String(c.commit?.author?.name || c.author?.login || 'Maintainer'),
+                message: String(c.commit?.message || '').split('\n')[0],
+                schemaVersion: APP_SCHEMA_VERSION
+              }));
             this.upstreamSource = 'github_live';
             fetchedOk = true;
           }
         }
-      }
 
-      if (fetchedOk) {
-        this.lastUpstreamFetchMs = Date.now();
+        if (relRes.status === 'fulfilled' && relRes.value.ok) {
+          const relJson = JSON.parse(relRes.value.body.toString('utf8')) as any[];
+          if (Array.isArray(relJson)) {
+            const stableOnly = relJson.filter((r) => !r.draft && !r.prerelease);
+            if (stableOnly.length > 0) {
+              this.cachedReleases = stableOnly
+                .map((r: any) => {
+                  const tag = String(r.tag_name || 'v3.6.0').trim();
+                  const ver = tag.replace(/^v/i, '');
+                  const rawTargetCommitish = String(r.target_commitish || '').trim();
+                  const isHexCommitSha = /^[0-9a-f]{7,40}$/i.test(rawTargetCommitish);
+                  const matchedFromCommits = this.cachedCommits.find(
+                    (c) =>
+                      c.message.includes(tag) ||
+                      c.message.includes(`v${ver}`) ||
+                      (isHexCommitSha && c.sha.toLowerCase() === rawTargetCommitish.slice(0, 7).toLowerCase())
+                  );
+                  const resolvedCommitSha =
+                    tagCommitMap.get(tag) ||
+                    tagCommitMap.get(tag.toLowerCase()) ||
+                    (isHexCommitSha ? rawTargetCommitish.slice(0, 7) : matchedFromCommits?.sha || tag);
+                  return {
+                    version: ver,
+                    tag,
+                    commitSha: resolvedCommitSha,
+                    dockerTag: `tylerhats/vitrine-rmm:${ver}`,
+                    publishedAt: String(r.published_at || new Date().toISOString()),
+                    schemaVersion: APP_SCHEMA_VERSION,
+                    title: String(r.name || `Vitrine RMM ${tag}`),
+                    releaseNotes: String(r.body || '')
+                  };
+                })
+                .sort((a, b) => {
+                  const cmp = compareSemver(a.version, b.version);
+                  if (cmp !== 0) return cmp;
+                  return Date.parse(a.publishedAt) - Date.parse(b.publishedAt);
+                });
+              this.upstreamSource = 'github_live';
+              fetchedOk = true;
+            }
+          }
+        }
+
+        if (fetchedOk) {
+          this.lastUpstreamFetchMs = Date.now();
+          this.memoizedStatus = null;
+        }
+      } catch {
+        // Offline or rate-limited: retain baseline catalog
+      } finally {
+        this.upstreamRefreshInFlight = null;
       }
-    } catch {
-      // Offline or rate-limited: retain baseline catalog without advancing fetch cooldown
-    }
+    })();
+    return this.upstreamRefreshInFlight;
   }
 
   private findCommitIndex(sha: string): number {
@@ -283,6 +301,52 @@ export class SystemUpdaterService {
 
   public getStatus() {
     const settings = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as any;
+    let fpExtra = '';
+    try {
+      const updStats = db
+        .prepare("SELECT COUNT(*) as c, COALESCE(MAX(executed_at), '') as m FROM system_updates")
+        .get() as { c?: number; m?: string } | undefined;
+      const devStats = db
+        .prepare(
+          "SELECT COUNT(*) as c, COALESCE(MAX(last_seen), '') as m, COALESCE(MAX(companion_version), '') as v FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active'"
+        )
+        .get() as { c?: number; m?: string; v?: string } | undefined;
+      fpExtra = `${updStats?.c || 0}:${updStats?.m || ''}:${devStats?.c || 0}:${devStats?.m || ''}:${devStats?.v || ''}`;
+    } catch {}
+    const statusFingerprint = [
+      settings.update_channel || 'stable',
+      settings.installed_version || APP_VERSION,
+      settings.installed_commit || APP_INSTALLED_COMMIT,
+      settings.db_schema_version || APP_SCHEMA_VERSION,
+      settings.update_auto_backup ?? 1,
+      settings.update_auto_rollback ?? 1,
+      settings.update_auto_push_agents ?? 1,
+      settings.update_notify_webui ?? 1,
+      settings.update_notify_email ?? 1,
+      settings.update_create_psa_ticket ?? 1,
+      this.lastUpstreamFetchMs,
+      this.upstreamSource,
+      this.cachedCommits.length,
+      this.cachedCommits[this.cachedCommits.length - 1]?.sha || '',
+      this.cachedReleases.length,
+      this.cachedReleases[this.cachedReleases.length - 1]?.tag || '',
+      this.cachedReleases[this.cachedReleases.length - 1]?.commitSha || '',
+      fpExtra
+    ].join('|');
+    if (
+      this.memoizedStatus &&
+      this.memoizedStatus.fingerprint === statusFingerprint &&
+      Date.now() < this.memoizedStatus.expiresAt
+    ) {
+      return this.memoizedStatus.value as ReturnType<SystemUpdaterService['computeStatus']>;
+    }
+    const result = this.computeStatus(settings);
+    this.memoizedStatus = { fingerprint: statusFingerprint, expiresAt: Date.now() + 15_000, value: result };
+    return result;
+  }
+
+  private computeStatus(settings: any) {
+
     const channel: 'stable' | 'alpha' = settings.update_channel === 'alpha' ? 'alpha' : 'stable';
     const installedVersion = String(settings.installed_version || APP_VERSION);
     const installedCommit = String(settings.installed_commit || APP_INSTALLED_COMMIT);
@@ -446,6 +510,7 @@ export class SystemUpdaterService {
     }
 
     db.prepare('UPDATE settings SET update_channel = ? WHERE id = 1').run(cleanTarget);
+    this.invalidateStatusCache();
     return {
       success: true,
       channel: cleanTarget,

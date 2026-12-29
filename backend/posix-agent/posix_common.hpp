@@ -328,6 +328,14 @@ struct JsonVal {
     }
     objVal.emplace_back(key, std::move(val));
   }
+
+  void removeObj(const std::string& key) {
+    if (type != J_OBJ) return;
+    objVal.erase(
+        std::remove_if(objVal.begin(), objVal.end(),
+            [&](const std::pair<std::string, JsonVal>& kv) { return kv.first == key; }),
+        objVal.end());
+  }
 };
 
 inline std::string serializeJson(const JsonVal& v) {

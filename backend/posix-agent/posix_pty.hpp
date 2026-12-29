@@ -19,9 +19,24 @@ namespace vitrine_posix {
 
 inline std::string detectActiveConsoleUserForPty() {
 #ifdef __APPLE__
+  auto isValidDesktopUser = [](const std::string& name) -> bool {
+    return !name.empty() && name != "root" && name != "loginwindow" &&
+           name != "_windowserver" && name != "nobody";
+  };
+  struct stat consoleSt{};
+  if (::stat("/dev/console", &consoleSt) == 0 && consoleSt.st_uid > 0) {
+    struct passwd* pw = ::getpwuid(consoleSt.st_uid);
+    if (pw && pw->pw_name) {
+      std::string u(pw->pw_name);
+      if (isValidDesktopUser(u)) return u;
+    }
+  }
   std::string u = trimStr(runSimpleCmd("stat -f %Su /dev/console 2>/dev/null"));
-  if (u == "root" || u == "loginwindow" || u == "_windowserver") return "";
-  return u;
+  if (isValidDesktopUser(u)) return u;
+  u = trimStr(runSimpleCmd(
+      "who 2>/dev/null | awk '$1 != \"\" && $1 != \"root\" && $1 != \"loginwindow\" && $1 != \"_windowserver\" {print $1; exit}'"));
+  if (isValidDesktopUser(u)) return u;
+  return "";
 #else
   std::string u = trimStr(runSimpleCmd(
     "(for sid in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do "
@@ -120,20 +135,22 @@ inline void* posixPtyReaderProc(void* arg) {
       break;
     }
     if (pr == 0) continue;
-    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-      ssize_t nLast = ::read(s->masterFd, buf, sizeof(buf));
-      if (nLast > 0) {
-        std::string b64 = base64Encode(buf, static_cast<size_t>(nLast));
+    if (pfd.revents & POLLIN) {
+      ssize_t n = ::read(s->masterFd, buf, sizeof(buf));
+      if (n > 0) {
+        std::string b64 = base64Encode(buf, static_cast<size_t>(n));
         posixPtySendSafe(s, "{\"type\":\"pty_output\",\"ptyId\":\"" + jsonEscape(s->ptyId) + "\",\"dataB64\":\"" + b64 + "\"}");
+        continue;
+      }
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+          !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        continue;
       }
       break;
     }
-    if (pfd.revents & POLLIN) {
-      ssize_t n = ::read(s->masterFd, buf, sizeof(buf));
-      if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-      if (n <= 0) break;
-      std::string b64 = base64Encode(buf, static_cast<size_t>(n));
-      posixPtySendSafe(s, "{\"type\":\"pty_output\",\"ptyId\":\"" + jsonEscape(s->ptyId) + "\",\"dataB64\":\"" + b64 + "\"}");
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      break;
     }
   }
   posixPtySendSafe(s, "{\"type\":\"pty_exit\",\"ptyId\":\"" + jsonEscape(s->ptyId) + "\",\"reason\":\"Shell process exited\"}");
@@ -160,6 +177,7 @@ class PosixPtyManager {
     gid_t targetGid = 0;
     std::string targetUser;
     std::string targetHome;
+    std::string targetShell;
 
     if (wantUser && ::geteuid() == 0) {
       targetUser = detectActiveConsoleUserForPty();
@@ -178,7 +196,10 @@ class PosixPtyManager {
       }
       targetUid = pw->pw_uid;
       targetGid = pw->pw_gid;
-      targetHome = pw->pw_dir ? pw->pw_dir : "/tmp";
+      targetHome = (pw->pw_dir && pw->pw_dir[0]) ? pw->pw_dir : "/tmp";
+      if (pw->pw_shell && pw->pw_shell[0] && ::access(pw->pw_shell, X_OK) == 0) {
+        targetShell = pw->pw_shell;
+      }
       dropPrivs = true;
     }
 
@@ -210,6 +231,7 @@ class PosixPtyManager {
 #endif
     if (dropPrivs) {
       (void)::chown(slaveName, targetUid, targetGid);
+      (void)::chmod(slaveName, 0620);
     }
 
     struct winsize wsz{};
@@ -219,15 +241,35 @@ class PosixPtyManager {
 
     // Prepare child shell binary, args, and environment strictly BEFORE fork()
     std::string shBin = "/bin/bash";
-    if (shell == "zsh" && ::access("/bin/zsh", X_OK) == 0) shBin = "/bin/zsh";
-    else if (shell == "sh" || ::access("/bin/bash", X_OK) != 0) shBin = "/bin/sh";
+    if (shell == "zsh") {
+      if (::access("/bin/zsh", X_OK) == 0) shBin = "/bin/zsh";
+      else if (::access("/usr/bin/zsh", X_OK) == 0) shBin = "/usr/bin/zsh";
+    } else if (shell == "sh") {
+      shBin = "/bin/sh";
+    } else if ((shell.empty() || shell == "default") && !targetShell.empty()) {
+      shBin = targetShell;
+    } else if (::access("/bin/bash", X_OK) != 0) {
+      if (::access("/bin/zsh", X_OK) == 0) shBin = "/bin/zsh";
+      else shBin = "/bin/sh";
+    }
 
     std::map<std::string, std::string> envOverrides;
     envOverrides["TERM"] = "xterm-256color";
+    envOverrides["SHELL"] = shBin;
+    const char* curPath = ::getenv("PATH");
+    if (!curPath || !curPath[0]) {
+#ifdef __APPLE__
+      envOverrides["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+#else
+      envOverrides["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+#endif
+    }
+    std::vector<std::string> unsetKeys;
     if (dropPrivs) {
       envOverrides["HOME"] = targetHome;
       envOverrides["USER"] = targetUser;
       envOverrides["LOGNAME"] = targetUser;
+      unsetKeys.push_back("TMPDIR");
 #ifndef __APPLE__
       std::string xdgDir = "/run/user/" + std::to_string(static_cast<unsigned long>(targetUid));
       struct stat stRun{};
@@ -242,11 +284,20 @@ class PosixPtyManager {
     }
     std::vector<std::string> childEnvStorage;
     std::vector<char*> childEnvp;
-    buildMergedEnv(envOverrides, childEnvStorage, childEnvp);
+    buildMergedEnv(envOverrides, childEnvStorage, childEnvp, unsetKeys);
     const char* childArgv[] = {shBin.c_str(), "-i", nullptr};
 
     std::vector<gid_t> supGroups;
     if (dropPrivs) {
+      long scMaxGroups = ::sysconf(_SC_NGROUPS_MAX);
+      size_t maxSupGroups = (scMaxGroups > 0) ? static_cast<size_t>(scMaxGroups) : 16;
+#ifdef NGROUPS_MAX
+      if (NGROUPS_MAX > 0 && static_cast<size_t>(NGROUPS_MAX) < maxSupGroups) {
+        maxSupGroups = static_cast<size_t>(NGROUPS_MAX);
+      }
+#endif
+      if (maxSupGroups == 0) maxSupGroups = 1;
+
       int ngroups = 64;
 #ifdef __APPLE__
       std::vector<int> rawGids(static_cast<size_t>(ngroups), static_cast<int>(targetGid));
@@ -255,8 +306,15 @@ class PosixPtyManager {
         rawGids.resize(static_cast<size_t>(ngroups));
         gr = ::getgrouplist(targetUser.c_str(), static_cast<int>(targetGid), rawGids.data(), &ngroups);
       }
-      if (gr >= 0 && ngroups > 0) {
-        for (int i = 0; i < ngroups; ++i) supGroups.push_back(static_cast<gid_t>(rawGids[static_cast<size_t>(i)]));
+      supGroups.push_back(targetGid);
+      if (ngroups > 0) {
+        int limit = std::min(ngroups, static_cast<int>(rawGids.size()));
+        for (int i = 0; i < limit && supGroups.size() < maxSupGroups; ++i) {
+          gid_t g = static_cast<gid_t>(rawGids[static_cast<size_t>(i)]);
+          if (std::find(supGroups.begin(), supGroups.end(), g) == supGroups.end()) {
+            supGroups.push_back(g);
+          }
+        }
       }
 #else
       supGroups.resize(static_cast<size_t>(ngroups), targetGid);
@@ -265,10 +323,14 @@ class PosixPtyManager {
         supGroups.resize(static_cast<size_t>(ngroups));
         gr = ::getgrouplist(targetUser.c_str(), targetGid, supGroups.data(), &ngroups);
       }
-      if (gr >= 0 && ngroups > 0) supGroups.resize(static_cast<size_t>(ngroups));
-      else supGroups.clear();
-#endif
+      if (gr >= 0 && ngroups > 0) {
+        supGroups.resize(static_cast<size_t>(ngroups));
+        if (supGroups.size() > maxSupGroups) supGroups.resize(maxSupGroups);
+      } else {
+        supGroups.clear();
+      }
       if (supGroups.empty()) supGroups.push_back(targetGid);
+#endif
     }
 
     pid_t pid = ::fork();
@@ -278,15 +340,15 @@ class PosixPtyManager {
     }
     if (pid == 0) {
       ::signal(SIGPIPE, SIG_DFL);
+      ::signal(SIGINT, SIG_DFL);
+      ::signal(SIGTERM, SIG_DFL);
+      ::signal(SIGQUIT, SIG_DFL);
+      ::signal(SIGHUP, SIG_DFL);
+      ::signal(SIGCHLD, SIG_DFL);
       ::close(mfd);
       ::setsid();
-      int sfdFlags = O_RDWR;
-#ifdef O_CLOEXEC
-      sfdFlags |= O_CLOEXEC;
-#endif
-      int sfd = ::open(slaveName, sfdFlags);
+      int sfd = ::open(slaveName, O_RDWR);
       if (sfd < 0) ::_exit(126);
-      setFdCloexec(sfd);
 #ifdef TIOCSCTTY
       ::ioctl(sfd, TIOCSCTTY, 0);
 #endif
@@ -296,13 +358,27 @@ class PosixPtyManager {
       closeAllFdsFrom(STDERR_FILENO + 1);
 
       if (dropPrivs) {
+#ifdef __APPLE__
         if (::setgroups(static_cast<int>(supGroups.size()), supGroups.data()) != 0) {
-          ::_exit(126);
+          gid_t primaryOnly[1] = {targetGid};
+          if (::setgroups(1, primaryOnly) != 0 && errno != EINVAL) {
+            ::_exit(126);
+          }
         }
+#else
+        if (::setgroups(supGroups.size(), supGroups.data()) != 0) {
+          gid_t primaryOnly[1] = {targetGid};
+          if (::setgroups(1, primaryOnly) != 0 && errno != EINVAL) {
+            ::_exit(126);
+          }
+        }
+#endif
         if (::setgid(targetGid) != 0 || ::setuid(targetUid) != 0) {
           ::_exit(126);
         }
-        (void)::chdir(targetHome.c_str());
+        if (::chdir(targetHome.c_str()) != 0) {
+          (void)::chdir("/tmp");
+        }
       }
 
       ::execve(shBin.c_str(), const_cast<char* const*>(childArgv), childEnvp.data());

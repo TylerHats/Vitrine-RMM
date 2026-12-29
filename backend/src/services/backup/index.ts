@@ -5,6 +5,9 @@ import zlib from 'zlib';
 import crypto from 'crypto';
 import { invalidateUpdateSigningKeyCache } from '../agent/updateSigning.js';
 import { bumpAuthEpoch } from '../auth/index.js';
+import { codeSigningService } from '../signing/index.js';
+import { invalidateOtaShaCache } from '../agent/checkinProcessor.js';
+import { invalidateSecurityHeaderCaches } from '../../routes/api/middleware.js';
 
 const UPDATE_SIGNING_KEY_FILENAME = 'agent-update-signing.key';
 import { PassThrough, Readable, Transform, Writable } from 'stream';
@@ -3094,8 +3097,12 @@ export class BackupService {
           );
         }
       }
-      bumpAuthEpoch();
     }
+
+    bumpAuthEpoch();
+    invalidateSecurityHeaderCaches();
+    codeSigningService.clearSignedTemplateCache();
+    invalidateOtaShaCache();
 
     const isUploadedArchive = String(row.trigger_type || '').toLowerCase() === 'uploaded';
     const allowMeshConfigRestore = !isUploadedArchive || Boolean(options?.restoreMeshConfig === true);

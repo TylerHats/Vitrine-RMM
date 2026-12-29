@@ -41,4 +41,3 @@ To report a security issue privately:
 - Prefer `VITRINE_MASTER_KEY_FILE` (Docker Secrets or a `0400`/`0600` key file) or `.vault-key.json` (`0600`) over plaintext environment variables, and store your Backup Recovery Key offline.
 - Enforce RFC 6238 TOTP MFA (or OIDC `S256 PKCE` SSO with IdP MFA) for all technician and administrator accounts.
 - Keep `data/` permissions locked to `0700` under the dedicated non-privileged `vitrine` service user (or `node` UID `1000` inside Docker).
-- Never enable `ENABLE_LAB_DEMO=true` or `SEED_DEMO_DATA=true` on production servers.

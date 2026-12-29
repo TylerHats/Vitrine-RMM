@@ -15,7 +15,6 @@ import {
   Trash2,
   X,
   Archive,
-  Zap,
   FileSpreadsheet,
   ArrowUpDown,
   ArrowUp,
@@ -44,10 +43,8 @@ import {
   deleteSmartGroup,
   scanPatches,
   forceArchiveDevice,
-  simulateDeviceCheckin,
   purgeArchivedDevice,
   exportBreakGlassSheet,
-  seedDemoLabData,
   deleteTenant,
   offboardTenant,
   queryDevices,
@@ -353,7 +350,6 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onRefreshFleet,
   currentUser
 }) => {
-  const enableLabDemo = import.meta.env.VITE_ENABLE_LAB_DEMO === 'true';
   const canMutate = canMutateFleet(currentUser);
 
   const [deviceOverrides, setDeviceOverrides] = useState<{
@@ -874,24 +870,6 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     }
   };
 
-  const handleSimulateWakeCheckIn = async (d: Device) => {
-    try {
-      const res = await simulateDeviceCheckin(d.id);
-      if (res.success !== false) {
-        if (res.actionTaken === 'resurrected_from_archive') {
-          patchLocalDevice(d.id, { lifecycle_state: 'active', status: 'online' });
-        } else if (res.actionTaken === 'queued_offboard_completed_to_archive' || res.actionTaken === 'quiet_offboard_executed') {
-          patchLocalDevice(d.id, { lifecycle_state: 'archived', status: 'offline' });
-        }
-        showBulkStatus(`${d.hostname}: ${res.message}`, 6500);
-      } else {
-        showBulkStatus(`Failed to simulate wake for ${d.hostname}: ${'error' in res && typeof res.error === 'string' ? res.error : 'Request rejected'}`);
-      }
-    } catch (err: unknown) {
-      showBulkStatus(`Failed to simulate wake for ${d.hostname}: ${err instanceof Error ? err.message : 'Request failed'}`);
-    }
-  };
-
   const handlePurgeArchived = (d: Device) => {
     setPendingConfirm({
       title: `Permanently Purge "${d.hostname}"`,
@@ -1036,20 +1014,6 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       );
     } catch (err: unknown) {
       showBulkStatus(`Failed patch scan: ${err instanceof Error ? err.message : 'Request failed'}`);
-    }
-  };
-
-  const handleSeedDemoLab = async () => {
-    try {
-      const res = await seedDemoLabData();
-      if (res.success !== false) {
-        showBulkStatus('Evaluation lab dataset seeded. Refreshing fleet inventory...', 4000);
-        onRefreshFleet?.();
-      } else {
-        showBulkStatus(`Failed to seed evaluation lab: ${'error' in res && typeof res.error === 'string' ? res.error : 'Request rejected'}`);
-      }
-    } catch (err: unknown) {
-      showBulkStatus(`Failed to seed evaluation lab: ${err instanceof Error ? err.message : 'Request failed'}`);
     }
   };
 
@@ -1943,17 +1907,6 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                           </button>
                         )}
 
-                        {enableLabDemo && (d.lifecycle_state === 'pending_offboard' || d.lifecycle_state === 'archived') && (
-                          <button
-                            className="btn-glass"
-                            style={{ padding: '0.25rem 0.55rem', fontSize: '0.72rem', borderColor: 'rgba(56, 189, 248, 0.45)', color: 'var(--primary)' }}
-                            title="Lab demo: simulate this endpoint checking back in"
-                            onClick={() => handleSimulateWakeCheckIn(d)}
-                          >
-                            <Zap size={13} /> Simulate Wake
-                          </button>
-                        )}
-
                         {d.lifecycle_state === 'archived' && (
                           <button
                             className="btn-glass btn-icon"
@@ -2039,11 +1992,6 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                           {onOpenOnboarding && isSuperAdmin(currentUser) && (
                             <button className="btn-glass" onClick={onOpenOnboarding}>
                               Launch Setup Wizard
-                            </button>
-                          )}
-                          {enableLabDemo && isSuperAdmin(currentUser) && (
-                            <button className="btn-glass" onClick={handleSeedDemoLab}>
-                              Load Lab Demo Dataset
                             </button>
                           )}
                         </div>

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, lazy, Suspense } from 'react';
 import {
   Shield,
   Clock,
@@ -20,8 +20,11 @@ import {
   setStoredGuestToken
 } from '../services/api.js';
 import { Device, ScriptItem } from '../types/index.js';
-import { RemoteScreenModal } from '../components/RemoteScreenModal.js';
 import { formatOsVersion, formatOsLabel } from '../utils/displayFormatters.js';
+
+const RemoteScreenModal = lazy(() =>
+  import('../components/RemoteScreenModal.js').then((m) => ({ default: m.RemoteScreenModal }))
+);
 
 interface GuestPortalGrant {
   id: string;
@@ -32,6 +35,7 @@ interface GuestPortalGrant {
 
 interface GuestPortalViewProps {
   grantId: string;
+  brandName?: string;
 }
 
 const GuestCountdownBadge: React.FC<{ targetIso: string; onExpired: () => void }> = React.memo(
@@ -68,9 +72,14 @@ const GuestCountdownBadge: React.FC<{ targetIso: string; onExpired: () => void }
   }
 );
 
-export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => {
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId, brandName }) => {
+  const normalizedGrantId = grantId.trim();
+  const [loading, setLoading] = useState(Boolean(normalizedGrantId));
+  const [error, setError] = useState<string | null>(
+    normalizedGrantId
+      ? null
+      : 'This vendor guest link is missing an access grant identifier. Please request a valid guest portal link from your administrator.'
+  );
   const [meta, setMeta] = useState<{
     vendor_name?: string;
     expires_at?: string;
@@ -151,11 +160,12 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
   }, [grantId]);
 
   useEffect(() => {
+    if (!normalizedGrantId) return;
     const initialize = async () => {
       setLoading(true);
       setError(null);
       try {
-        const metaRes = await fetchGuestPortalMeta(grantId);
+        const metaRes = await fetchGuestPortalMeta(normalizedGrantId);
         if (metaRes.error) {
           setError(metaRes.error);
           setLoading(false);
@@ -177,7 +187,7 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
     };
 
     initialize();
-  }, [grantId, loadScopedPortalPayload]);
+  }, [normalizedGrantId, loadScopedPortalPayload]);
 
   const countdownTargetIso = grant?.expires_at || meta?.expires_at || '';
   const hasActiveGrant = Boolean(grant);
@@ -316,7 +326,7 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
             <Lock size={28} />
           </div>
           <h2 style={{ fontSize: '1.4rem', fontWeight: 700, margin: '0 0 0.5rem', color: 'var(--accent-danger)' }}>
-            Session Expired or Revoked
+            {normalizedGrantId ? 'Session Expired or Revoked' : 'Invalid or Missing Guest Link'}
           </h2>
           <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem', lineHeight: 1.5, margin: '0 0 1.5rem' }}>
             {error || 'This temporary vendor access session has passed its expiration window or has been revoked by the system administrator.'}
@@ -332,7 +342,7 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
               fontWeight: 600
             }}
           >
-            Return to {meta?.brand_name || 'Support'} Portal
+            Return to {meta?.brand_name || brandName || 'Vitrine RMM'} Portal
           </a>
         </div>
       </div>
@@ -634,14 +644,16 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
       </div>
 
       {activeRemote.open && activeRemote.device && (
-        <RemoteScreenModal
-          device={activeRemote.device}
-          isGhostSession={activeRemote.mode === 'ghost'}
-          isViewOnly={activeRemote.mode === 'view_only'}
-          guestGrantId={grantId}
-          guestPermissions={guestPermissionsProp}
-          onClose={handleCloseRemote}
-        />
+        <Suspense fallback={null}>
+          <RemoteScreenModal
+            device={activeRemote.device}
+            isGhostSession={activeRemote.mode === 'ghost'}
+            isViewOnly={activeRemote.mode === 'view_only'}
+            guestGrantId={grantId}
+            guestPermissions={guestPermissionsProp}
+            onClose={handleCloseRemote}
+          />
+        </Suspense>
       )}
     </div>
   );

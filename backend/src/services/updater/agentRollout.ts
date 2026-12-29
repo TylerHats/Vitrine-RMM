@@ -357,13 +357,15 @@ function resolveBrandedWindowsOtaArtifact(
         const signedCacheDir = path.join(DATA_DIR_PATH, 'signed-agents');
         const cachedSignedPath = path.join(signedCacheDir, `vitrine-${component}-${sha16}.signed.exe`);
         const cachedMetaPath = path.join(signedCacheDir, `vitrine-${component}-${sha16}.signed.meta.json`);
+        const expectedFingerprint = codeSigningService.getSigningConfigFingerprint();
         if (fs.existsSync(cachedSignedPath) && fs.existsSync(cachedMetaPath)) {
           try {
             const meta = JSON.parse(fs.readFileSync(cachedMetaPath, 'utf8'));
             if (
               meta?.rawSha256 === stamped.sha256 &&
               meta?.signed === true &&
-              meta?.signingEndpoint === signingSettings.code_signing_url
+              meta?.signingEndpoint === signingSettings.code_signing_url &&
+              meta?.signingFingerprint === expectedFingerprint
             ) {
               const info = getFileArtifactInfo(cachedSignedPath);
               if (info) {
@@ -372,6 +374,14 @@ function resolveBrandedWindowsOtaArtifact(
             }
           } catch {}
         }
+        // Cache miss with signing active and custom branding: warm cache asynchronously and do NOT silently serve unbranded template.
+        void installerGenerator
+          .getOrBuildSignedWindowsComponent(component, {
+            brandName: branding.brandName,
+            iconUrl: branding.iconUrl
+          })
+          .catch(() => {});
+        return null;
       } else {
         return {
           inlineBuffer: stamped.buffer,
@@ -381,7 +391,7 @@ function resolveBrandedWindowsOtaArtifact(
         };
       }
     } catch {
-      // Fall back to standard template resolution when PE stamping cannot run (e.g., stub templates in unit tests)
+      // Fall back to standard template resolution when PE stamping cannot run (e.g., unit tests without PE templates)
     }
   }
 
@@ -398,6 +408,103 @@ function resolveBrandedWindowsOtaArtifact(
     }
   }
   return null;
+}
+
+async function resolveBrandedWindowsOtaArtifactAsync(
+  component: 'companion' | 'tray',
+  opts?: OtaPlatformOptions
+): Promise<{
+  filePath?: string;
+  inlineBuffer?: Buffer;
+  signed: boolean;
+  size: number;
+  sha256: string;
+} | null> {
+  const syncRes = resolveBrandedWindowsOtaArtifact(component, opts);
+  if (syncRes) return syncRes;
+
+  const branding = resolveWindowsOtaBranding(opts);
+  if (!branding.hasCustomBrandOrIcon) return null;
+
+  let signingSettings: {
+    code_signing_enabled?: number;
+    code_signing_sign_agents?: number;
+    code_signing_url?: string;
+  } = {};
+  try {
+    signingSettings =
+      (db
+        .prepare('SELECT code_signing_enabled, code_signing_sign_agents, code_signing_url FROM settings WHERE id = 1')
+        .get() as any) || {};
+  } catch {}
+
+  const signingActive = Boolean(
+    signingSettings.code_signing_enabled &&
+      (signingSettings.code_signing_sign_agents ?? 1) &&
+      signingSettings.code_signing_url
+  );
+  if (!signingActive) return null;
+
+  try {
+    const built = await installerGenerator.getOrBuildSignedWindowsComponent(component, {
+      brandName: branding.brandName,
+      iconUrl: branding.iconUrl
+    });
+    const afterSign = resolveBrandedWindowsOtaArtifact(component, opts);
+    if (afterSign) return afterSign;
+    return {
+      inlineBuffer: built.buffer,
+      signed: built.signed,
+      size: built.buffer.length,
+      sha256: built.sha256
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveOtaPlatformMetaAsync(
+  platform: string,
+  opts?: OtaPlatformOptions
+): Promise<OtaArtifactResolution | null> {
+  const p = String(platform || '').trim().toLowerCase();
+  if (p === 'windows' || p === 'win64' || p === 'windows-x86_64') {
+    const winRes = await resolveBrandedWindowsOtaArtifactAsync('companion', opts);
+    if (winRes) {
+      return {
+        platform: 'windows',
+        filePath: winRes.filePath,
+        inlineBuffer: winRes.inlineBuffer,
+        signed: winRes.signed,
+        filename: 'vitrine-companion.exe',
+        contentType: 'application/octet-stream',
+        size: winRes.size,
+        sha256: winRes.sha256,
+        url: '/api/agent/ota-binary/windows'
+      };
+    }
+    return null;
+  }
+
+  if (p === 'windows-tray') {
+    const trayRes = await resolveBrandedWindowsOtaArtifactAsync('tray', opts);
+    if (trayRes) {
+      return {
+        platform: 'windows-tray',
+        filePath: trayRes.filePath,
+        inlineBuffer: trayRes.inlineBuffer,
+        signed: trayRes.signed,
+        filename: 'vitrine-tray.exe',
+        contentType: 'application/octet-stream',
+        size: trayRes.size,
+        sha256: trayRes.sha256,
+        url: '/api/agent/ota-binary/windows-tray'
+      };
+    }
+    return null;
+  }
+
+  return resolveOtaPlatformMeta(platform, opts);
 }
 
 export function resolveOtaPlatformMeta(platform: string, opts?: OtaPlatformOptions): OtaArtifactResolution | null {
@@ -1077,7 +1184,7 @@ export async function queueAgentOtaUpdateForDevice(
     }
   }
 
-  const meta = resolveOtaPlatformMeta(agentPlat, otaBrandOpts);
+  const meta = await resolveOtaPlatformMetaAsync(agentPlat, otaBrandOpts);
   if (!meta) {
     return {
       success: false,
@@ -1088,7 +1195,7 @@ export async function queueAgentOtaUpdateForDevice(
     };
   }
 
-  const trayMeta = includeTray && trayPlat ? resolveOtaPlatformMeta(trayPlat, otaBrandOpts) : null;
+  const trayMeta = includeTray && trayPlat ? await resolveOtaPlatformMetaAsync(trayPlat, otaBrandOpts) : null;
 
   if (
     strictVerify &&

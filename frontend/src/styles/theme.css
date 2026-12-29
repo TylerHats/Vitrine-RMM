@@ -66,6 +66,8 @@
   --transition-fast: 0.15s ease;
   --transition-normal: 0.25s cubic-bezier(0.16, 1, 0.3, 1);
   --transition-smooth: 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+
+  --focus-ring: 0 0 0 3px var(--primary-glow);
 }
 
 /* Light Theme Overrides (WCAG AA Contrast Verified) */
@@ -111,6 +113,8 @@
   --text-muted: #475569;
   --text-secondary: var(--text-muted);
   --text-dim: #64748b;
+
+  --focus-ring: 0 0 0 3px var(--primary-glow);
 }
 
 /* Global Reset & Base Styles */

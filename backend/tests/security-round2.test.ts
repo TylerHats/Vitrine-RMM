@@ -1054,7 +1054,7 @@ test('Windows download and QuickSupport binary endpoints include X-Vitrine-Code-
   }
 });
 
-test('CodeSigningService.wrapPowerShellExecutionIfSigningEnabled passes -NonInteractive for strict AllSigned', async () => {
+test('CodeSigningService.wrapPowerShellExecutionIfSigningEnabled verifies Authenticode signature, uses -NonInteractive RemoteSigned, and exits with $__vExit', async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
@@ -1074,7 +1074,11 @@ test('CodeSigningService.wrapPowerShellExecutionIfSigningEnabled passes -NonInte
     ).run();
     const res = await svc.wrapPowerShellExecutionIfSigningEnabled("Write-Output 'hi'", true);
     assert.equal(res.signed, true);
-    assert.match(res.command, /powershell\.exe\s+-NoProfile\s+-NonInteractive\s+-ExecutionPolicy\s+AllSigned/);
+    assert.match(res.command, /Get-AuthenticodeSignature\s+-FilePath\s+\$tmp/);
+    assert.match(res.command, /\$__vSig\.Status\s+-ne\s+'Valid'/);
+    assert.match(res.command, /powershell\.exe\s+-NoProfile\s+-NonInteractive\s+-ExecutionPolicy\s+RemoteSigned/);
+    assert.match(res.command, /;\s*exit\s+\$__vExit$/);
+    assert.doesNotMatch(res.command, /\$global:LASTEXITCODE\s*=\s*\$__vExit/);
   } finally {
     if (fs.existsSync(signedTmp)) fs.unlinkSync(signedTmp);
     dbMod.db.prepare(

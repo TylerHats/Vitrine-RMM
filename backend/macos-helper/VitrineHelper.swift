@@ -47,13 +47,19 @@ func parseHexColor(_ raw: String?) -> NSColor? {
   return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
 }
 
+func isCgnatIpv4Address(_ ip: String) -> Bool {
+  let parts = ip.split(separator: ".").compactMap { Int($0) }
+  guard parts.count == 4 else { return false }
+  return parts[0] == 100 && parts[1] >= 64 && parts[1] <= 127
+}
+
 func collectPrimaryIpv4Address() -> String? {
   var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
   guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return nil }
   defer { freeifaddrs(ifaddrPtr) }
 
-  var preferred: [String] = []
-  var fallback: [String] = []
+  var bestScore = Int.min
+  var bestIp: String?
   var cursor: UnsafeMutablePointer<ifaddrs>? = first
   while let cur = cursor {
     defer { cursor = cur.pointee.ifa_next }
@@ -65,14 +71,26 @@ func collectPrimaryIpv4Address() -> String? {
     guard rc == 0 else { continue }
     let ip = String(cString: hostBuf)
     if ip.isEmpty || ip.hasPrefix("127.") || ip.hasPrefix("169.254.") { continue }
-    let name = String(cString: cur.pointee.ifa_name)
-    if name.hasPrefix("en") {
-      preferred.append(ip)
-    } else {
-      fallback.append(ip)
+    let name = String(cString: cur.pointee.ifa_name).lowercased()
+
+    var score = 0
+    if (flags & IFF_RUNNING) != 0 { score += 40 }
+    if (flags & IFF_POINTOPOINT) == 0 { score += 60 } else { score -= 60 }
+    if name.hasPrefix("en") { score += 80 }
+    if name == "en0" || name == "en1" { score += 20 }
+    if name.hasPrefix("utun") || name.hasPrefix("tun") || name.hasPrefix("tap") ||
+       name.hasPrefix("awdl") || name.hasPrefix("llw") || name.hasPrefix("bridge") ||
+       name.hasPrefix("gif") || name.hasPrefix("stf") {
+      score -= 60
+    }
+    if !isCgnatIpv4Address(ip) { score += 40 } else { score -= 40 }
+
+    if score > bestScore {
+      bestScore = score
+      bestIp = ip
     }
   }
-  return preferred.first ?? fallback.first
+  return bestIp
 }
 
 final class ThemeAwareEffectView: NSVisualEffectView {
@@ -161,26 +179,26 @@ struct TrayConfig: Codable {
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
-    brandName = try c.decodeIfPresent(String.self, forKey: .brandName)
-      ?? c.decodeIfPresent(String.self, forKey: .BrandName)
-    iconUrl = try c.decodeIfPresent(String.self, forKey: .iconUrl)
-      ?? c.decodeIfPresent(String.self, forKey: .IconUrl)
-    enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled)
-      ?? c.decodeIfPresent(Bool.self, forKey: .TrayEnabled)
-    themeMode = try c.decodeIfPresent(String.self, forKey: .themeMode)
-      ?? c.decodeIfPresent(String.self, forKey: .ThemeMode)
+    brandName = try c.decodeIfPresent(String.self, forKey: .BrandName)
+      ?? c.decodeIfPresent(String.self, forKey: .brandName)
+    iconUrl = try c.decodeIfPresent(String.self, forKey: .IconUrl)
+      ?? c.decodeIfPresent(String.self, forKey: .iconUrl)
+    enabled = try c.decodeIfPresent(Bool.self, forKey: .TrayEnabled)
+      ?? c.decodeIfPresent(Bool.self, forKey: .enabled)
+    themeMode = try c.decodeIfPresent(String.self, forKey: .ThemeMode)
+      ?? c.decodeIfPresent(String.self, forKey: .themeMode)
       ?? c.decodeIfPresent(String.self, forKey: .trayThemeMode)
-    trayTooltip = try c.decodeIfPresent(String.self, forKey: .trayTooltip)
+    trayTooltip = try c.decodeIfPresent(String.self, forKey: .Tooltip)
+      ?? c.decodeIfPresent(String.self, forKey: .trayTooltip)
       ?? c.decodeIfPresent(String.self, forKey: .tooltip)
-      ?? c.decodeIfPresent(String.self, forKey: .Tooltip)
-    supportUrl = try c.decodeIfPresent(String.self, forKey: .supportUrl)
-      ?? c.decodeIfPresent(String.self, forKey: .SupportUrl)
-    supportPhone = try c.decodeIfPresent(String.self, forKey: .supportPhone)
-      ?? c.decodeIfPresent(String.self, forKey: .SupportPhone)
-    supportEmail = try c.decodeIfPresent(String.self, forKey: .supportEmail)
-      ?? c.decodeIfPresent(String.self, forKey: .SupportEmail)
-    menuItems = try c.decodeIfPresent([TrayMenuConfigItem].self, forKey: .menuItems)
-      ?? c.decodeIfPresent([TrayMenuConfigItem].self, forKey: .MenuItems)
+    supportUrl = try c.decodeIfPresent(String.self, forKey: .SupportUrl)
+      ?? c.decodeIfPresent(String.self, forKey: .supportUrl)
+    supportPhone = try c.decodeIfPresent(String.self, forKey: .SupportPhone)
+      ?? c.decodeIfPresent(String.self, forKey: .supportPhone)
+    supportEmail = try c.decodeIfPresent(String.self, forKey: .SupportEmail)
+      ?? c.decodeIfPresent(String.self, forKey: .supportEmail)
+    menuItems = try c.decodeIfPresent([TrayMenuConfigItem].self, forKey: .MenuItems)
+      ?? c.decodeIfPresent([TrayMenuConfigItem].self, forKey: .menuItems)
   }
 
   func encode(to encoder: Encoder) throws {
@@ -2179,10 +2197,15 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
   private func reloadConfigAndMenu() {
     let trayCfgUrl = baseDir.appendingPathComponent("tray/tray-config.json")
     let compCfgUrl = baseDir.appendingPathComponent("companion-config.json")
+    var decodedConfig: TrayConfig? = nil
     if let data = try? Data(contentsOf: trayCfgUrl) {
-      trayConfig = try? JSONDecoder().decode(TrayConfig.self, from: data)
-    } else if let data = try? Data(contentsOf: compCfgUrl) {
-      trayConfig = try? JSONDecoder().decode(TrayConfig.self, from: data)
+      decodedConfig = try? JSONDecoder().decode(TrayConfig.self, from: data)
+    }
+    if decodedConfig == nil, let data = try? Data(contentsOf: compCfgUrl) {
+      decodedConfig = try? JSONDecoder().decode(TrayConfig.self, from: data)
+    }
+    if let cfg = decodedConfig {
+      trayConfig = cfg
     }
     let brand = trayConfig?.brandName ?? "Vitrine RMM"
     let targetAppearance = resolveConfiguredAppearance(trayConfig?.themeMode)

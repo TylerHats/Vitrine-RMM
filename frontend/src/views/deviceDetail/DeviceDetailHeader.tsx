@@ -41,7 +41,6 @@ interface DeviceDetailHeaderProps {
   device: Device;
   deviceStatus: Device['status'];
   canMutate: boolean;
-  enableLabDemo: boolean;
   settings?: Settings | null;
   enabledModules: EnabledModulesMap;
   relayAssignments: DeviceRelayAssignments | null;
@@ -95,7 +94,6 @@ interface DeviceDetailHeaderProps {
   offboardNotice: string | null;
   onRequestOffboard: () => void;
   onRequestForceArchive: () => void;
-  onSimulateWakeOrCheckIn: () => void;
   onRequestPurgeFromArchive: () => void;
   companionDeployNotice: string | null;
   onDismissCompanionNotice: () => void;
@@ -124,7 +122,6 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
   device,
   deviceStatus,
   canMutate,
-  enableLabDemo,
   settings,
   enabledModules,
   relayAssignments,
@@ -178,7 +175,6 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
   offboardNotice,
   onRequestOffboard,
   onRequestForceArchive,
-  onSimulateWakeOrCheckIn,
   onRequestPurgeFromArchive,
   companionDeployNotice,
   onDismissCompanionNotice,
@@ -630,17 +626,6 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
                   onClick={onRequestForceArchive}
                 >
                   Force Move to Archive Now
-                </button>
-              )}
-              {enableLabDemo && canMutate && lifecycleState !== 'active' && (
-                <button
-                  type="button"
-                  className="btn-glass"
-                  style={{ fontSize: '0.74rem', borderColor: 'rgba(56, 189, 248, 0.45)', color: 'var(--primary)' }}
-                  onClick={onSimulateWakeOrCheckIn}
-                  title="Lab demo: simulate this endpoint waking up or re-installing"
-                >
-                  <Zap size={13} /> Simulate Wake / Re-Install Check-In
                 </button>
               )}
               {canMutate && lifecycleState === 'archived' && (

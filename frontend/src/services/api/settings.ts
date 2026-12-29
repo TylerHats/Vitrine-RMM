@@ -50,10 +50,6 @@ export async function uploadBrandLogo(
   });
 }
 
-export async function seedDemoLabData(): Promise<{ success: boolean }> {
-  return requestJson('/demo/seed', { method: 'POST', returnErrorPayload: true });
-}
-
 export async function fetchTenants(): Promise<Tenant[]> {
   return requestJson<Tenant[]>('/tenants');
 }

@@ -567,13 +567,16 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     }
     fetchSettings()
       .then((s) => {
-        setStealthForTechs(Boolean(s.session_recording_stealth_for_techs));
+        if (!s || typeof s !== 'object') return;
+        if (s.session_recording_stealth_for_techs !== undefined) {
+          setStealthForTechs(Boolean(s.session_recording_stealth_for_techs));
+        }
         if (s.session_recording_visual_indicator !== undefined) {
           setPolicyVisualIndicator(Boolean(s.session_recording_visual_indicator));
         }
       })
       .catch(() => {
-        // Use default recording visibility if settings fetch fails
+        // Use default recording visibility if settings fetch fails or projection omits recording flags
       });
     fetchDeviceConsentStatus(device.id)
       .then((cs) => {

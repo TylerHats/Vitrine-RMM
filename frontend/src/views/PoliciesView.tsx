@@ -417,7 +417,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   // Create Policy Modal
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newPolicyName, setNewPolicyName] = useState('');
-  const [newPolicyTier, setNewPolicyTier] = useState<'client' | 'site' | 'role'>('client');
+  const [newPolicyTier, setNewPolicyTier] = useState<'client' | 'site' | 'role' | 'device'>('client');
   const [newPolicyTargetId, setNewPolicyTargetId] = useState(tenants[0]?.id || '');
   const [pendingDeletePolicy, setPendingDeletePolicy] = useState<Policy | null>(null);
   const [deletingPolicy, setDeletingPolicy] = useState(false);
@@ -437,7 +437,11 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         ? allSites.some((s) => s.id === newPolicyTargetId)
           ? newPolicyTargetId
           : allSites[0]?.id || ''
-        : newPolicyTargetId;
+        : newPolicyTier === 'device'
+          ? devices.some((d) => d.id === newPolicyTargetId)
+            ? newPolicyTargetId
+            : devices[0]?.id || ''
+          : newPolicyTargetId;
 
   const effectiveSelectedDeviceId = devices.some((d) => d.id === selectedDeviceId)
     ? selectedDeviceId
@@ -834,7 +838,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
             Hierarchical Policy Inheritance &amp; Reboot Governance
           </h2>
           <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-            Hierarchical policies cascading from Global &rarr; Client &rarr; Site &rarr; Device Role for patching, reboot notifications, security, and remote access
+            Hierarchical policies cascading from Global &rarr; Client &rarr; Site &rarr; Device Role &rarr; Specific Device for patching, reboot notifications, security, and remote access
           </span>
         </div>
         {canWritePolicies && (
@@ -900,6 +904,12 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
           <div style={{ textAlign: 'center' }}>
             <div className="status-pill status-isolated" style={{ fontSize: '0.78rem', marginBottom: '0.5rem', background: 'rgba(168, 85, 247, 0.15)', color: 'var(--secondary)' }}>Tier 4: Role</div>
             <div style={{ fontWeight: 600 }}>Device Role (DC/Server/POS)</div>
+            <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>Overrides Site tier</div>
+          </div>
+          <ArrowRight size={20} color="var(--primary)" />
+          <div style={{ textAlign: 'center' }}>
+            <div className="status-pill status-info" style={{ fontSize: '0.78rem', marginBottom: '0.5rem' }}>Tier 5: Device</div>
+            <div style={{ fontWeight: 600 }}>Endpoint Override</div>
             <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>Highest precedence</div>
           </div>
         </div>
@@ -1252,17 +1262,20 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     className="glass-select"
                     value={newPolicyTier}
                     onChange={(e) => {
-                      const tier = e.target.value as 'client' | 'site' | 'role';
+                      const tier = e.target.value as 'client' | 'site' | 'role' | 'device';
                       setNewPolicyTier(tier);
                       if (tier === 'client') setNewPolicyTargetId(tenants[0]?.id || '');
                       else if (tier === 'site') {
                         setNewPolicyTargetId(allSites[0]?.id || '');
+                      } else if (tier === 'device') {
+                        setNewPolicyTargetId(devices[0]?.id || '');
                       } else setNewPolicyTargetId('Workstation');
                     }}
                   >
                     <option value="client">Tier 2: Client Tenant</option>
                     <option value="site">Tier 3: Site Location</option>
                     <option value="role">Tier 4: Device Role</option>
+                    <option value="device">Tier 5: Specific Device</option>
                   </select>
                 </div>
 
@@ -1295,6 +1308,22 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                       ) : (
                         allSites.map((s) => (
                           <option key={s.id} value={s.id}>{s.name} ({s.subnet})</option>
+                        ))
+                      )}
+                    </select>
+                  ) : newPolicyTier === 'device' ? (
+                    <select
+                      className="glass-select"
+                      value={effectiveNewPolicyTargetId}
+                      onChange={(e) => setNewPolicyTargetId(e.target.value)}
+                    >
+                      {devices.length === 0 ? (
+                        <option value="">No endpoints enrolled</option>
+                      ) : (
+                        devices.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.hostname} ({d.tenant_name || 'Unassigned'})
+                          </option>
                         ))
                       )}
                     </select>

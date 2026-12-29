@@ -154,8 +154,6 @@ docker compose up -d
 | `VITRINE_ENABLE_GIT_SELF_PULL` / `VITRINE_DISABLE_GIT_SELF_PULL` | *(unset in Docker; `DISABLE=true` on systemd)* | Explicit overrides controlling bare-metal git self-updater pulls outside Docker deployments (`install.sh` sets `VITRINE_DISABLE_GIT_SELF_PULL=true` by default under `ProtectSystem=strict`). |
 | `VITRINE_AMT_TLS` / `VITRINE_AMT_TLS_REJECT_UNAUTHORIZED` | *(unset / `false`)* | Optional Intel AMT TLS overrides for CIRA MPS / WS-MAN TLS verification (`VITRINE_AMT_TLS_REJECT_UNAUTHORIZED=true` enables strict certificate verification). |
 | `VITRINE_SKIP_AGENT_COMPILE` | `false` | Optional build-time toggle skipping native agent compilation during backend builds (not read at runtime). |
-| `SEED_DEMO_DATA` | `false` | Non-production helper: when `true` on an empty database, seeds demo tenants/devices. Never enable in production. |
-| `ENABLE_LAB_DEMO` | `false` | Non-production helper: enables lab/demo routes (`404`/`403` disabled in production by default). |
 | `VITRINE_ALLOW_LOCAL_SELF_EXEC` | `false` | Enables local self-execution bridge paths for testing only. Keep `false` in production. |
 
 ### Exposed Ports

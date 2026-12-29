@@ -2296,18 +2296,94 @@ inline std::string getWindowsVersionCaption() {
   return "Windows";
 }
 
+inline bool isCgnatIpv4Str(const std::string& ip) {
+  unsigned int octets[4]{};
+  int part = 0;
+  unsigned int val = 0;
+  bool hasDigit = false;
+  for (size_t i = 0; i <= ip.size(); ++i) {
+    char c = (i < ip.size()) ? ip[i] : '.';
+    if (c >= '0' && c <= '9') {
+      val = val * 10u + static_cast<unsigned int>(c - '0');
+      if (val > 255u) return false;
+      hasDigit = true;
+    } else if (c == '.') {
+      if (!hasDigit || part >= 4) return false;
+      octets[part++] = val;
+      val = 0;
+      hasDigit = false;
+    } else {
+      return false;
+    }
+  }
+  return part == 4 && octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127;
+}
+
+inline bool isVirtualWinAdapterHint(const std::string& s) {
+  std::string lo = toLowerAscii(s);
+  static const char* kHints[] = {
+    "tailscale", "wireguard", "wintun", "zerotier", "openvpn", "tap-windows",
+    "tap-", "tun", "utun", "vpn", "vethernet", "hyper-v", "wsl", "docker",
+    "virtualbox", "vbox", "vmware", "vmnet", "teredo", "isatap", "6to4",
+    "loopback", "km-test", "pseudo", nullptr
+  };
+  for (int i = 0; kHints[i]; ++i) {
+    if (lo.find(kHints[i]) != std::string::npos) return true;
+  }
+  return false;
+}
+
 inline std::string getPrimaryIpv4AndMac(std::string& outMac) {
   outMac.clear();
   ULONG sz = 16384;
   std::vector<uint8_t> buf(sz);
-  DWORD ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &sz);
+  DWORD flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS;
+  DWORD ret = GetAdaptersAddresses(AF_INET, flags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &sz);
   if (ret == ERROR_BUFFER_OVERFLOW) {
     buf.resize(sz);
-    ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &sz);
+    ret = GetAdaptersAddresses(AF_INET, flags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &sz);
   }
   if (ret != NO_ERROR) return "127.0.0.1";
+
+  int bestScore = -100000;
+  std::string bestIp;
+  std::string bestMac;
+  std::string fallbackMac;
+
   for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()); a != nullptr; a = a->Next) {
     if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+
+    std::string mac;
+    bool hasRealMac = false;
+    if (a->PhysicalAddressLength >= 6) {
+      bool allZero = true;
+      for (ULONG i = 0; i < 6; ++i) {
+        if (a->PhysicalAddress[i] != 0) { allZero = false; break; }
+      }
+      if (!allZero) {
+        hasRealMac = true;
+        char macBuf[32];
+        std::snprintf(macBuf, sizeof(macBuf), "%02X:%02X:%02X:%02X:%02X:%02X",
+            a->PhysicalAddress[0], a->PhysicalAddress[1], a->PhysicalAddress[2],
+            a->PhysicalAddress[3], a->PhysicalAddress[4], a->PhysicalAddress[5]);
+        mac = macBuf;
+        if (fallbackMac.empty()) fallbackMac = mac;
+      }
+    }
+
+    bool hasGateway = false;
+    for (auto* gw = a->FirstGatewayAddress; gw != nullptr; gw = gw->Next) {
+      if (gw->Address.lpSockaddr && gw->Address.lpSockaddr->sa_family == AF_INET) {
+        hasGateway = true;
+        break;
+      }
+    }
+
+    std::string friendly = a->FriendlyName ? wideToUtf8(std::wstring(a->FriendlyName)) : "";
+    std::string desc = a->Description ? wideToUtf8(std::wstring(a->Description)) : "";
+    bool virtualName = isVirtualWinAdapterHint(friendly) || isVirtualWinAdapterHint(desc);
+    bool tunnelType = (a->IfType == IF_TYPE_TUNNEL || a->IfType == IF_TYPE_PPP || a->IfType == IF_TYPE_PROP_VIRTUAL);
+
     for (auto* ua = a->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
       if (ua->Address.lpSockaddr && ua->Address.lpSockaddr->sa_family == AF_INET) {
         char ipStr[64]{};
@@ -2315,17 +2391,36 @@ inline std::string getPrimaryIpv4AndMac(std::string& outMac) {
         if (InetNtopA(AF_INET, &sin->sin_addr, ipStr, sizeof(ipStr))) {
           std::string ip(ipStr);
           if (ip.rfind("127.", 0) == 0 || ip.rfind("169.254.", 0) == 0) continue;
-          if (a->PhysicalAddressLength >= 6) {
-            char macBuf[32];
-            std::snprintf(macBuf, sizeof(macBuf), "%02X:%02X:%02X:%02X:%02X:%02X",
-                a->PhysicalAddress[0], a->PhysicalAddress[1], a->PhysicalAddress[2],
-                a->PhysicalAddress[3], a->PhysicalAddress[4], a->PhysicalAddress[5]);
-            outMac = macBuf;
+
+          int score = 0;
+          if (hasRealMac) score += 100;
+          if (hasGateway) score += 80;
+          if (a->IfType == IF_TYPE_ETHERNET_CSMACD) score += 60;
+          else if (a->IfType == IF_TYPE_IEEE80211) score += 50;
+          if (!tunnelType) score += 50;
+          else score -= 60;
+          if (!isCgnatIpv4Str(ip)) score += 40;
+          else score -= 40;
+          if (!virtualName) score += 30;
+          else score -= 30;
+
+          if (score > bestScore) {
+            bestScore = score;
+            bestIp = ip;
+            bestMac = mac;
           }
-          return ip;
+          break;
         }
       }
     }
+  }
+
+  if (!bestIp.empty()) {
+    outMac = !bestMac.empty() ? bestMac : fallbackMac;
+    return bestIp;
+  }
+  if (!fallbackMac.empty()) {
+    outMac = fallbackMac;
   }
   return "127.0.0.1";
 }
@@ -2567,11 +2662,17 @@ inline std::string collectNetworkAdaptersJson(std::string& outPrimaryIp, std::st
       }
       std::string mac;
       if (a->PhysicalAddressLength >= 6) {
-        char macBuf[32];
-        std::snprintf(macBuf, sizeof(macBuf), "%02X:%02X:%02X:%02X:%02X:%02X",
-            a->PhysicalAddress[0], a->PhysicalAddress[1], a->PhysicalAddress[2],
-            a->PhysicalAddress[3], a->PhysicalAddress[4], a->PhysicalAddress[5]);
-        mac = macBuf;
+        bool allZero = true;
+        for (ULONG i = 0; i < 6; ++i) {
+          if (a->PhysicalAddress[i] != 0) { allZero = false; break; }
+        }
+        if (!allZero) {
+          char macBuf[32];
+          std::snprintf(macBuf, sizeof(macBuf), "%02X:%02X:%02X:%02X:%02X:%02X",
+              a->PhysicalAddress[0], a->PhysicalAddress[1], a->PhysicalAddress[2],
+              a->PhysicalAddress[3], a->PhysicalAddress[4], a->PhysicalAddress[5]);
+          mac = macBuf;
+        }
       }
       if (ipv4.empty() && mac.empty()) continue;
       std::string friendly = a->FriendlyName ? wideToUtf8(std::wstring(a->FriendlyName)) : "Adapter";
@@ -3662,43 +3763,89 @@ inline void destroyUserEnvBlock(void* pEnv) {
   }
 }
 
-inline bool acquireActiveConsoleUserPrimaryToken(
-    HANDLE& outTok,
+inline std::vector<DWORD> collectActiveUserSessionIds() {
+  std::vector<DWORD> out;
+  auto pushUnique = [&](DWORD sid) {
+    if (sid == 0 || sid == 0xFFFFFFFF) return;
+    for (DWORD existing : out) {
+      if (existing == sid) return;
+    }
+    out.push_back(sid);
+  };
+
+  DWORD consoleSess = WTSGetActiveConsoleSessionId();
+  pushUnique(consoleSess);
+
+  HMODULE hWts = loadSystemLibrary(L"wtsapi32.dll");
+  if (hWts) {
+    typedef BOOL (WINAPI *PFN_WTSEnumerateSessionsW)(HANDLE, DWORD, DWORD, PWTS_SESSION_INFOW*, DWORD*);
+    typedef void (WINAPI *PFN_WTSFreeMemory)(PVOID);
+    auto fnEnum = reinterpret_cast<PFN_WTSEnumerateSessionsW>(
+        reinterpret_cast<void*>(GetProcAddress(hWts, "WTSEnumerateSessionsW")));
+    auto fnFree = reinterpret_cast<PFN_WTSFreeMemory>(
+        reinterpret_cast<void*>(GetProcAddress(hWts, "WTSFreeMemory")));
+    if (fnEnum && fnFree) {
+      PWTS_SESSION_INFOW pSess = nullptr;
+      DWORD count = 0;
+      if (fnEnum(WTS_CURRENT_SERVER_HANDLE, 0, 1, &pSess, &count) && pSess) {
+        for (DWORD i = 0; i < count; ++i) {
+          if (pSess[i].SessionId != 0 && pSess[i].State == WTSActive) {
+            pushUnique(pSess[i].SessionId);
+          }
+        }
+        fnFree(pSess);
+      }
+    }
+  }
+  return out;
+}
+
+inline bool acquireShellProcessTokenForSession(DWORD sessId, HANDLE& outPrimaryTok) {
+  outPrimaryTok = nullptr;
+  if (sessId == 0 || sessId == 0xFFFFFFFF) return false;
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return false;
+  PROCESSENTRY32W pe{};
+  pe.dwSize = sizeof(pe);
+  DWORD targetPid = 0;
+  if (Process32FirstW(snap, &pe)) {
+    do {
+      if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0) {
+        DWORD pSess = 0;
+        if (ProcessIdToSessionId(pe.th32ProcessID, &pSess) && pSess == sessId) {
+          targetPid = pe.th32ProcessID;
+          break;
+        }
+      }
+    } while (Process32NextW(snap, &pe));
+  }
+  CloseHandle(snap);
+  if (targetPid == 0) return false;
+
+  HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, targetPid);
+  if (!hProc) return false;
+  HANDLE hTok = nullptr;
+  bool ok = false;
+  if (OpenProcessToken(hProc, TOKEN_DUPLICATE | TOKEN_QUERY, &hTok) && hTok) {
+    HANDLE hPrimary = nullptr;
+    if (DuplicateTokenEx(hTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hPrimary) && hPrimary) {
+      outPrimaryTok = hPrimary;
+      ok = true;
+    }
+    CloseHandle(hTok);
+  }
+  CloseHandle(hProc);
+  return ok;
+}
+
+inline void populateUserTokenProfileAndEnv(
+    HANDLE hPrimary,
     std::wstring& outProfileDir,
     void*& outEnv,
     std::wstring& outUserSidStr) {
-  outTok = nullptr;
   outProfileDir.clear();
   outEnv = nullptr;
   outUserSidStr.clear();
-
-  DWORD sessId = WTSGetActiveConsoleSessionId();
-  if (sessId == 0xFFFFFFFF || sessId == 0) return false;
-
-  HANDLE hSelfTok = nullptr;
-  if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hSelfTok)) {
-    enableWinProcessPrivilege(hSelfTok, SE_ASSIGNPRIMARYTOKEN_NAME);
-    enableWinProcessPrivilege(hSelfTok, SE_INCREASE_QUOTA_NAME);
-    enableWinProcessPrivilege(hSelfTok, SE_TCB_NAME);
-    CloseHandle(hSelfTok);
-  }
-
-  typedef BOOL (WINAPI *PFN_WTSQueryUserToken)(ULONG, PHANDLE);
-  HMODULE hWts = loadSystemLibrary(L"wtsapi32.dll");
-  if (!hWts) return false;
-  auto fnWtsQuery = reinterpret_cast<PFN_WTSQueryUserToken>(
-      reinterpret_cast<void*>(GetProcAddress(hWts, "WTSQueryUserToken")));
-  if (!fnWtsQuery) return false;
-
-  HANDLE hRawTok = nullptr;
-  if (!fnWtsQuery(sessId, &hRawTok) || !hRawTok) return false;
-
-  HANDLE hPrimary = nullptr;
-  if (!DuplicateTokenEx(hRawTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hPrimary)) {
-    hPrimary = hRawTok;
-  } else {
-    CloseHandle(hRawTok);
-  }
 
   DWORD retLen = 0;
   GetTokenInformation(hPrimary, TokenUser, nullptr, 0, &retLen);
@@ -3731,19 +3878,86 @@ inline bool acquireActiveConsoleUserPrimaryToken(
       }
     }
   }
+}
 
+inline bool acquireSessionUserPrimaryToken(
+    DWORD sessId,
+    HANDLE& outTok,
+    std::wstring& outProfileDir,
+    void*& outEnv,
+    std::wstring& outUserSidStr) {
+  outTok = nullptr;
+  outProfileDir.clear();
+  outEnv = nullptr;
+  outUserSidStr.clear();
+  if (sessId == 0xFFFFFFFF || sessId == 0) return false;
+
+  HANDLE hSelfTok = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hSelfTok)) {
+    enableWinProcessPrivilege(hSelfTok, SE_ASSIGNPRIMARYTOKEN_NAME);
+    enableWinProcessPrivilege(hSelfTok, SE_INCREASE_QUOTA_NAME);
+    enableWinProcessPrivilege(hSelfTok, SE_TCB_NAME);
+    enableWinProcessPrivilege(hSelfTok, SE_IMPERSONATE_NAME);
+    enableWinProcessPrivilege(hSelfTok, SE_DEBUG_NAME);
+    CloseHandle(hSelfTok);
+  }
+
+  HANDLE hPrimary = nullptr;
+  HMODULE hWts = loadSystemLibrary(L"wtsapi32.dll");
+  if (hWts) {
+    typedef BOOL (WINAPI *PFN_WTSQueryUserToken)(ULONG, PHANDLE);
+    auto fnWtsQuery = reinterpret_cast<PFN_WTSQueryUserToken>(
+        reinterpret_cast<void*>(GetProcAddress(hWts, "WTSQueryUserToken")));
+    if (fnWtsQuery) {
+      HANDLE hRawTok = nullptr;
+      if (fnWtsQuery(sessId, &hRawTok) && hRawTok) {
+        if (!DuplicateTokenEx(hRawTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hPrimary)) {
+          hPrimary = hRawTok;
+        } else {
+          CloseHandle(hRawTok);
+        }
+      }
+    }
+  }
+
+  if (!hPrimary) {
+    if (!acquireShellProcessTokenForSession(sessId, hPrimary)) {
+      return false;
+    }
+  }
+
+  populateUserTokenProfileAndEnv(hPrimary, outProfileDir, outEnv, outUserSidStr);
   outTok = hPrimary;
   return true;
 }
 
-inline bool launchProcessInActiveConsoleSession(const std::wstring& exePath) {
+inline bool acquireActiveConsoleUserPrimaryToken(
+    HANDLE& outTok,
+    std::wstring& outProfileDir,
+    void*& outEnv,
+    std::wstring& outUserSidStr) {
+  std::vector<DWORD> sessions = collectActiveUserSessionIds();
+  for (DWORD sid : sessions) {
+    if (acquireSessionUserPrimaryToken(sid, outTok, outProfileDir, outEnv, outUserSidStr)) {
+      return true;
+    }
+  }
+  outTok = nullptr;
+  outProfileDir.clear();
+  outEnv = nullptr;
+  outUserSidStr.clear();
+  return false;
+}
+
+inline bool launchProcessInSession(DWORD sessId, const std::wstring& exePath, const std::wstring& workDir = L"") {
   HANDLE hUserTok = nullptr;
   std::wstring profileDir;
   void* pEnv = nullptr;
   std::wstring sidStr;
-  if (!acquireActiveConsoleUserPrimaryToken(hUserTok, profileDir, pEnv, sidStr)) {
+  if (!acquireSessionUserPrimaryToken(sessId, hUserTok, profileDir, pEnv, sidStr)) {
     return false;
   }
+  const std::wstring& effectiveDir = !workDir.empty() ? workDir : profileDir;
   std::wstring cmd = L"\"" + exePath + L"\"";
   std::vector<wchar_t> cmdMut(cmd.begin(), cmd.end());
   cmdMut.push_back(L'\0');
@@ -3760,9 +3974,31 @@ inline bool launchProcessInActiveConsoleSession(const std::wstring& exePath) {
       FALSE,
       pEnv ? CREATE_UNICODE_ENVIRONMENT : 0,
       pEnv,
-      profileDir.empty() ? nullptr : profileDir.c_str(),
+      effectiveDir.empty() ? nullptr : effectiveDir.c_str(),
       &si,
       &pi);
+  if (!ok) {
+    typedef BOOL (WINAPI *PFN_CPWTW)(HANDLE, DWORD, LPCWSTR, LPWSTR, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+    HMODULE hAdv = GetModuleHandleW(L"advapi32.dll");
+    if (!hAdv) hAdv = loadSystemLibrary(L"advapi32.dll");
+    auto pCreateWithTok = hAdv
+        ? reinterpret_cast<PFN_CPWTW>(reinterpret_cast<void*>(GetProcAddress(hAdv, "CreateProcessWithTokenW")))
+        : nullptr;
+    if (pCreateWithTok) {
+      std::vector<wchar_t> cmdMut2(cmd.begin(), cmd.end());
+      cmdMut2.push_back(L'\0');
+      ok = pCreateWithTok(
+          hUserTok,
+          LOGON_WITH_PROFILE,
+          exePath.c_str(),
+          cmdMut2.data(),
+          pEnv ? CREATE_UNICODE_ENVIRONMENT : 0,
+          pEnv,
+          effectiveDir.empty() ? nullptr : effectiveDir.c_str(),
+          &si,
+          &pi);
+    }
+  }
   if (ok) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
@@ -3770,6 +4006,16 @@ inline bool launchProcessInActiveConsoleSession(const std::wstring& exePath) {
   destroyUserEnvBlock(pEnv);
   CloseHandle(hUserTok);
   return ok != FALSE;
+}
+
+inline bool launchProcessInActiveConsoleSession(const std::wstring& exePath, const std::wstring& workDir = L"") {
+  std::vector<DWORD> sessions = collectActiveUserSessionIds();
+  for (DWORD sid : sessions) {
+    if (launchProcessInSession(sid, exePath, workDir)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 inline bool launchTrayInUserSession(const std::wstring& trayExe, const std::wstring& workDir = L"") {
@@ -3822,7 +4068,7 @@ inline bool launchTrayInUserSession(const std::wstring& trayExe, const std::wstr
       }
     }
   }
-  return launchProcessInActiveConsoleSession(trayExe);
+  return launchProcessInActiveConsoleSession(trayExe, workDir);
 }
 
 }  // namespace vitrine

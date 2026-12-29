@@ -454,6 +454,13 @@ export function extractSysInfoAndNetInfo(sysinfo: any, netinfo: any): Partial<Di
   }
 
   if (netinfo && typeof netinfo === 'object' && netinfo.netif2 && typeof netinfo.netif2 === 'object') {
+    let bestScore = -1;
+    const isCgnat = (addr: string) => {
+      const parts = addr.split('.').map(Number);
+      return parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+    };
+    const isVirtIf = (name: string) =>
+      /\b(tailscale|zerotier|wireguard|wg\d*|utun\d*|tun\d*|tap\d*|docker\d*|br-[0-9a-f]+|veth|vethernet|hyper-v|wsl|vmware|vmnet|vbox|virtualbox|loopback)\b/i.test(name);
     for (const [ifName, ifArr] of Object.entries(netinfo.netif2) as Array<[string, any]>) {
       if (!Array.isArray(ifArr)) continue;
       let nicMac = '';
@@ -464,12 +471,10 @@ export function extractSysInfoAndNetInfo(sysinfo: any, netinfo: any): Partial<Di
         const mac = String(item.mac || '').trim();
         if (mac && !mac.startsWith('00:00:00:00')) {
           if (!nicMac) nicMac = mac.toUpperCase();
-          if (!out.macAddress) out.macAddress = mac.toUpperCase();
         }
         const addr = String(item.address || '').trim();
         if (item.family === 'IPv4' && addr && !addr.startsWith('127.') && !addr.startsWith('169.254.')) {
           if (!nicIp4) nicIp4 = addr;
-          if (!out.ipAddress) out.ipAddress = addr;
         } else if (item.family === 'IPv6' && addr && !addr.startsWith('::1') && !nicIp6) {
           nicIp6 = addr;
         }
@@ -481,6 +486,14 @@ export function extractSysInfoAndNetInfo(sysinfo: any, netinfo: any): Partial<Di
           ipv4: nicIp4 || undefined,
           ipv6: nicIp6 || undefined
         });
+        const sc =
+          (nicIp4 ? (isCgnat(nicIp4) || isVirtIf(ifName) ? 1 : 4) : 0) +
+          (nicMac ? (isVirtIf(ifName) ? 1 : 2) : 0);
+        if (sc > bestScore) {
+          bestScore = sc;
+          if (nicIp4) out.ipAddress = nicIp4;
+          if (nicMac) out.macAddress = nicMac;
+        }
       }
     }
   }

@@ -16,7 +16,7 @@ import {
   Building2
 } from 'lucide-react';
 import { Device, Tenant, AuthUser, DevicesPresetFilter } from '../types/index.js';
-import { seedDemoLabData, getFleetCisSummary, scanFleetCis } from '../services/api.js';
+import { getFleetCisSummary, scanFleetCis } from '../services/api.js';
 import type { FleetCisSummary } from '../types/index.js';
 import { isSuperAdmin, canMutateFleet } from '../utils/permissions.js';
 
@@ -28,7 +28,6 @@ interface FleetDashboardProps {
   onNavigateDevices: (preset?: DevicesPresetFilter) => void;
   onOpenInstaller?: () => void;
   onOpenOnboarding?: () => void;
-  onRefreshFleet?: () => void;
   currentUser?: AuthUser | null;
 }
 
@@ -40,23 +39,19 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
   onNavigateDevices,
   onOpenInstaller,
   onOpenOnboarding,
-  onRefreshFleet,
   currentUser
 }) => {
-  const enableLabDemo = import.meta.env.VITE_ENABLE_LAB_DEMO === 'true';
   const canMutate = canMutateFleet(currentUser);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [statusBannerIsError, setStatusBannerIsError] = useState(false);
   const [cisSummary, setCisSummary] = useState<FleetCisSummary | null>(null);
   const [cisScanning, setCisScanning] = useState(false);
-  const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (bannerTimerRef.current !== null) clearTimeout(bannerTimerRef.current);
     };
   }, []);
 
@@ -185,31 +180,6 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
       return { tenant: t, total: devs.length, online, alerts };
     });
   }, [tenants, devices, selectedTenantId]);
-
-  const handleSeedDemoLab = async () => {
-    setStatusBanner(null);
-    setStatusBannerIsError(false);
-    try {
-      const res = await seedDemoLabData();
-      if (res.success !== false) {
-        setStatusBannerIsError(false);
-        setStatusBanner('Evaluation lab dataset seeded. Refreshing fleet inventory...');
-        onRefreshFleet?.();
-        if (bannerTimerRef.current !== null) clearTimeout(bannerTimerRef.current);
-        bannerTimerRef.current = setTimeout(() => {
-          if (mountedRef.current) setStatusBanner(null);
-        }, 4000);
-      } else {
-        setStatusBannerIsError(true);
-        setStatusBanner('Failed to seed evaluation lab dataset.');
-      }
-    } catch (err: unknown) {
-      if (mountedRef.current) {
-        setStatusBannerIsError(true);
-        setStatusBanner(err instanceof Error ? err.message : 'Failed to seed evaluation lab dataset.');
-      }
-    }
-  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }} id="fleet-dashboard-view">
@@ -379,11 +349,6 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
               {onOpenOnboarding && isSuperAdmin(currentUser) && (
                 <button className="btn-glass" onClick={onOpenOnboarding}>
                   Launch Setup Wizard
-                </button>
-              )}
-              {enableLabDemo && isSuperAdmin(currentUser) && (
-                <button className="btn-glass" onClick={handleSeedDemoLab}>
-                  Load Lab Demo Dataset
                 </button>
               )}
             </div>

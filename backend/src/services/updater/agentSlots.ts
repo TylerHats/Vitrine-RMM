@@ -165,6 +165,13 @@ interface CatalogCacheEntry {
 }
 
 let slotCatalogCache: CatalogCacheEntry | null = null;
+let slotCatalogAttemptMs = 0;
+let slotCatalogInFlight: Promise<CatalogCacheEntry> | null = null;
+let memoizedSlotsStatus: { fingerprint: string; expiresAt: number; value: any } | null = null;
+
+export function invalidateAgentSlotsStatusCache(): void {
+  memoizedSlotsStatus = null;
+}
 const MAX_AGENT_BUNDLE_BYTES = 45 * 1024 * 1024;
 const VALID_FAMILIES = new Set<AgentFamily>(['windows', 'linux', 'macos']);
 
@@ -350,6 +357,7 @@ export function setAgentSlotChannel(family: AgentFamily, channel: AgentSlotChann
   db.prepare('UPDATE settings SET agent_slots_config_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1').run(
     JSON.stringify(payload)
   );
+  invalidateAgentSlotsStatusCache();
   return current;
 }
 
@@ -586,57 +594,78 @@ async function fetchJsonSafe(urlStr: string, maxBytes = 256 * 1024): Promise<any
 }
 
 export async function refreshAgentSlotsCatalog(force = false): Promise<CatalogCacheEntry> {
-  if (!force && slotCatalogCache && Date.now() - slotCatalogCache.fetchedAtMs < 15 * 60_000) {
-    return slotCatalogCache;
-  }
-  const relJson = await fetchJsonSafe(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=40`, 1024 * 1024);
-  if (!Array.isArray(relJson)) {
-    return (
-      slotCatalogCache || {
-        stable: {
-          windows: { latestTag: null, latestAvailable: null },
-          linux: { latestTag: null, latestAvailable: null },
-          macos: { latestTag: null, latestAvailable: null }
-        },
-        alpha: { windows: null, linux: null, macos: null },
-        fetchedAtMs: 0,
-        source: 'none'
-      }
-    );
-  }
+  const emptyFallback = (): CatalogCacheEntry =>
+    slotCatalogCache || {
+      stable: {
+        windows: { latestTag: null, latestAvailable: null },
+        linux: { latestTag: null, latestAvailable: null },
+        macos: { latestTag: null, latestAvailable: null }
+      },
+      alpha: { windows: null, linux: null, macos: null },
+      fetchedAtMs: 0,
+      source: 'none'
+    };
 
-  let alphaManifest: any = null;
-  const alphaRel = relJson.find((r) => r && !r.draft && String(r.tag_name || '').trim() === 'alpha-agents');
-  if (alphaRel && Array.isArray(alphaRel.assets)) {
-    const mfUrl = findManifestAssetUrl(alphaRel.assets);
-    if (mfUrl) {
-      alphaManifest = await fetchJsonSafe(mfUrl, 64 * 1024);
+  const now = Date.now();
+  if (!force) {
+    if (slotCatalogCache && now - slotCatalogCache.fetchedAtMs < 15 * 60_000) {
+      return slotCatalogCache;
+    }
+    if (now - slotCatalogAttemptMs < 120_000) {
+      return emptyFallback();
     }
   }
-
-  const parsed = parseAgentReleasesCatalog(relJson, alphaManifest);
-  // Populate minSupportedAgentVersion from latest stable agent-manifest.json if attached
-  for (const fam of ['windows', 'linux', 'macos'] as AgentFamily[]) {
-    const avail = parsed.stable[fam].latestAvailable;
-    if (!avail) continue;
-    const relObj = relJson.find((r) => String(r?.tag_name || '').trim() === avail.releaseTag);
-    const mfUrl = relObj && Array.isArray(relObj.assets) ? findManifestAssetUrl(relObj.assets) : null;
-    if (mfUrl) {
-      const mf = await fetchJsonSafe(mfUrl, 64 * 1024);
-      const minVer = cleanSlotSemver(mf?.families?.[fam]?.minSupportedAgentVersion || mf?.minSupportedAgentVersion);
-      if (minVer) avail.minSupportedAgentVersion = minVer;
-      if (typeof mf?.families?.[fam]?.commit === 'string' && mf.families[fam].commit.trim()) {
-        avail.commit = mf.families[fam].commit.trim().slice(0, 12);
-      }
-    }
+  if (slotCatalogInFlight) {
+    return slotCatalogInFlight;
   }
 
-  slotCatalogCache = {
-    ...parsed,
-    fetchedAtMs: Date.now(),
-    source: 'github_live'
-  };
-  return slotCatalogCache;
+  slotCatalogAttemptMs = now;
+  slotCatalogInFlight = (async (): Promise<CatalogCacheEntry> => {
+    try {
+      const relJson = await fetchJsonSafe(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=40`, 1024 * 1024);
+      if (!Array.isArray(relJson)) {
+        return emptyFallback();
+      }
+
+      let alphaManifest: any = null;
+      const alphaRel = relJson.find((r) => r && !r.draft && String(r.tag_name || '').trim() === 'alpha-agents');
+      if (alphaRel && Array.isArray(alphaRel.assets)) {
+        const mfUrl = findManifestAssetUrl(alphaRel.assets);
+        if (mfUrl) {
+          alphaManifest = await fetchJsonSafe(mfUrl, 64 * 1024);
+        }
+      }
+
+      const parsed = parseAgentReleasesCatalog(relJson, alphaManifest);
+      // Populate minSupportedAgentVersion from latest stable agent-manifest.json if attached
+      for (const fam of ['windows', 'linux', 'macos'] as AgentFamily[]) {
+        const avail = parsed.stable[fam].latestAvailable;
+        if (!avail) continue;
+        const relObj = relJson.find((r) => String(r?.tag_name || '').trim() === avail.releaseTag);
+        const mfUrl = relObj && Array.isArray(relObj.assets) ? findManifestAssetUrl(relObj.assets) : null;
+        if (mfUrl) {
+          const mf = await fetchJsonSafe(mfUrl, 64 * 1024);
+          const minVer = cleanSlotSemver(mf?.families?.[fam]?.minSupportedAgentVersion || mf?.minSupportedAgentVersion);
+          if (minVer) avail.minSupportedAgentVersion = minVer;
+          if (typeof mf?.families?.[fam]?.commit === 'string' && mf.families[fam].commit.trim()) {
+            avail.commit = mf.families[fam].commit.trim().slice(0, 12);
+          }
+        }
+      }
+
+      slotCatalogCache = {
+        ...parsed,
+        fetchedAtMs: Date.now(),
+        source: 'github_live'
+      };
+      invalidateAgentSlotsStatusCache();
+      return slotCatalogCache;
+    } finally {
+      slotCatalogInFlight = null;
+    }
+  })();
+
+  return slotCatalogInFlight;
 }
 
 export function getAgentSlotUpdatePreflight(
@@ -825,6 +854,7 @@ async function extractValidatedAgentBundle(
 }
 
 async function afterSlotMutated(family: AgentFamily): Promise<void> {
+  invalidateAgentSlotsStatusCache();
   try {
     const { clearOtaPlatformCache } = await import('./agentRollout.js');
     clearOtaPlatformCache();
@@ -1156,6 +1186,38 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
 }> {
   const catalog = await refreshAgentSlotsCatalog(forceRefresh);
   const channels = getAgentSlotChannels();
+  let devFp = '';
+  try {
+    const ds = db
+      .prepare(
+        "SELECT COUNT(*) as c, COALESCE(MAX(last_seen), '') as m, COALESCE(MAX(companion_version), '') as v FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active'"
+      )
+      .get() as { c?: number; m?: string; v?: string } | undefined;
+    devFp = `${ds?.c || 0}:${ds?.m || ''}:${ds?.v || ''}`;
+  } catch {}
+  const slotMetaFp = (['windows', 'linux', 'macos'] as AgentFamily[])
+    .map((f) => {
+      const m = readAgentSlotMetadata(f);
+      const hasPrev = fs.existsSync(path.join(getAgentSlotPrevDir(f), 'metadata.json'));
+      return `${f}:${m?.version || ''}:${m?.installedAt || ''}:${hasPrev ? 1 : 0}`;
+    })
+    .join(',');
+  const fp = [
+    JSON.stringify(channels),
+    catalog.fetchedAtMs,
+    catalog.source,
+    slotMetaFp,
+    devFp
+  ].join('|');
+  if (
+    !forceRefresh &&
+    memoizedSlotsStatus &&
+    memoizedSlotsStatus.fingerprint === fp &&
+    Date.now() < memoizedSlotsStatus.expiresAt
+  ) {
+    return memoizedSlotsStatus.value;
+  }
+
   const isDocker = process.env.VITRINE_DOCKER === 'true' || fs.existsSync('/.dockerenv');
   const hasRepoRoot = [path.resolve(__dirname, '../../..'), path.resolve(__dirname, '../../../..')].some((r) =>
     fs.existsSync(path.join(r, 'backend', 'windows-agent', 'build.sh'))
@@ -1269,12 +1331,14 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
     };
   }
 
-  return {
-    deploymentMode: isDocker ? 'docker' : 'bare_metal',
+  const result = {
+    deploymentMode: (isDocker ? 'docker' : 'bare_metal') as 'docker' | 'bare_metal',
     dockerAgentUpdatesSupported: true,
     serverVersion: APP_VERSION,
     minSupportedAgentVersion: MIN_SUPPORTED_AGENT_VERSION,
     upstreamSource: catalog.source,
     slots
   };
+  memoizedSlotsStatus = { fingerprint: fp, expiresAt: Date.now() + 15_000, value: result };
+  return result;
 }

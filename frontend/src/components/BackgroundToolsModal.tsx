@@ -786,10 +786,10 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     );
   };
 
-  const handleTaskAction = async (name: string, action: 'run' | 'enable' | 'disable') => {
+  const handleTaskAction = async (name: string, action: 'run' | 'enable' | 'disable', taskPath?: string) => {
     setToolError(null);
     try {
-      const res = (await manageScheduledTask(device.id, name, action)) as {
+      const res = (await manageScheduledTask(device.id, name, action, taskPath)) as {
         success: boolean;
         tasks: Array<{ name: string; path: string; state: string; lastRunTime: string; nextRunTime: string; lastResult: string }>;
         error?: string;
@@ -1975,7 +1975,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                             <button
                               className="btn-glass btn-primary"
                               style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                              onClick={() => handleTaskAction(t.name, 'run')}
+                              onClick={() => handleTaskAction(t.name, 'run', t.path)}
                             >
                               <Play size={11} /> Run Now
                             </button>
@@ -1983,7 +1983,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                               <button
                                 className="btn-glass"
                                 style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                                onClick={() => handleTaskAction(t.name, 'enable')}
+                                onClick={() => handleTaskAction(t.name, 'enable', t.path)}
                               >
                                 Enable
                               </button>
@@ -1991,7 +1991,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                               <button
                                 className="btn-glass"
                                 style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                                onClick={() => handleTaskAction(t.name, 'disable')}
+                                onClick={() => handleTaskAction(t.name, 'disable', t.path)}
                               >
                                 Disable
                               </button>
@@ -2007,7 +2007,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                                   'Delete Task',
                                   async () => {
                                     setToolError(null);
-                                    const res = await deleteDeviceScheduledTask(device.id, t.name);
+                                    const res = await deleteDeviceScheduledTask(device.id, t.name, t.path);
                                     if (!res.success) setToolError(res.error || `Failed to delete task ${t.name}.`);
                                     await loadTasks();
                                   }

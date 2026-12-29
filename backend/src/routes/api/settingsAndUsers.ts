@@ -7,7 +7,7 @@ import {
 } from '../../services/vulnerability/osv.js';
 import crypto from 'crypto';
 import { normalizeSpkiSha256Pin } from '../../utils/tlsPin.js';
-import { db, seedDemoDataset } from '../../db/index.js';
+import { db } from '../../db/index.js';
 import { agentSocketHub } from '../../services/agent/socketHub.js';
 import { codeSigningService } from '../../services/signing/index.js';
 import { invalidateOtaShaCache } from '../../services/agent/checkinProcessor.js';
@@ -101,6 +101,50 @@ function sanitizeSettingsWithSiemAndAnchors(row: any): any {
   sanitized.siem_allow_self_signed = Boolean(row?.siem_allow_self_signed);
   sanitized.audit_anchor_enabled = Boolean(row?.audit_anchor_enabled);
   return sanitized;
+}
+
+const UI_SAFE_SETTINGS_KEYS = [
+  'id',
+  'brand_name',
+  'brand_logo_url',
+  'primary_color',
+  'glass_blur_level',
+  'theme_mode',
+  'tray_theme_mode',
+  'quicksupport_enabled',
+  'quicksupport_url_path',
+  'quicksupport_require_tech_code',
+  'enabled_modules',
+  'enabled_modules_json',
+  'h264_streaming_enabled',
+  'is_onboarded',
+  'oobe_completed',
+  'update_notify_webui',
+  'installer_require_ticket',
+  'installer_service_name',
+  'installer_gui_style',
+  'installer_welcome_text',
+  'maintenance_auto_clear_hours',
+  'patch_auto_approve_third_party',
+  'patch_canary_delay_days',
+  'session_timeout_min',
+  'session_idle_timeout_min',
+  'passkeys_enabled',
+  'osv_checks_enabled',
+  'installed_version',
+  'updated_at'
+] as const;
+
+function sanitizeSettingsUiSafeProjection(row: any): Record<string, any> {
+  const full = sanitizeSettingsWithSiemAndAnchors(row);
+  if (!full) return {};
+  const projected: Record<string, any> = {};
+  for (const key of UI_SAFE_SETTINGS_KEYS) {
+    if (key in full) {
+      projected[key] = full[key];
+    }
+  }
+  return projected;
 }
 
 import {
@@ -332,11 +376,37 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
   });
 
   // ============================================================================
-  // Settings, Custom Branding Logo Upload & Opt-In Lab Demo Dataset
+  // Settings & Custom Branding Logo Upload
   // ============================================================================
-  server.get('/api/settings', async () => {
+  server.get('/api/settings', async (request, reply) => {
     const row = db.prepare('SELECT * FROM settings WHERE id = 1').get() as any;
-    return sanitizeSettingsWithSiemAndAnchors(row);
+    const isFullAccess = Boolean(
+      request.auth &&
+      !request.auth.isApiKey &&
+      !request.auth.user?.is_api_key &&
+      isSuperAdminRole(request.auth.user?.role)
+    );
+    const payload = isFullAccess
+      ? sanitizeSettingsWithSiemAndAnchors(row)
+      : sanitizeSettingsUiSafeProjection(row);
+    const bodyJson = JSON.stringify(payload);
+    const etag = `"vset-${isFullAccess ? 'full' : 'ui'}-${crypto.createHash('sha1').update(bodyJson).digest('hex').slice(0, 16)}"`;
+    reply.header('ETag', etag);
+    reply.header('Cache-Control', 'private, no-cache');
+    reply.header('Vary', 'Cookie, Authorization, X-API-Key');
+    const ifNoneMatch = String(request.headers['if-none-match'] || '').trim();
+    const matchesEtag =
+      Boolean(ifNoneMatch) &&
+      (ifNoneMatch === '*' ||
+        ifNoneMatch.split(',').some((token) => {
+          const cleaned = token.trim();
+          return cleaned === '*' || cleaned.replace(/^W\//i, '') === etag;
+        }));
+    if (matchesEtag) {
+      return reply.status(304).send();
+    }
+    reply.type('application/json; charset=utf-8');
+    return bodyJson;
   });
 
   // ============================================================================
@@ -516,9 +586,10 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       return incoming !== existingPlain;
     };
 
+    const rawAmtTlsKey = body.amt_mps_tls_key !== undefined ? body.amt_mps_tls_key : body.amt_mps_tls_key_pem;
     const hasAmtKeyChanged = (): boolean => {
-      if (body.amt_mps_tls_key === undefined || body.amt_mps_tls_key === null) return false;
-      const incoming = String(body.amt_mps_tls_key).trim();
+      if (rawAmtTlsKey === undefined || rawAmtTlsKey === null) return false;
+      const incoming = String(rawAmtTlsKey).trim();
       if (!incoming || isMaskedSecret(incoming)) return false;
       const existingPlain = current.amt_mps_tls_key_encrypted ? decryptVaultSecret(current.amt_mps_tls_key_encrypted) : '';
       return incoming !== existingPlain;
@@ -629,7 +700,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         amt_mps_tls_cert_pem:
           body.amt_mps_tls_cert_pem !== undefined ? body.amt_mps_tls_cert_pem : current.amt_mps_tls_cert_pem,
         amt_mps_tls_key_encrypted:
-          body.amt_mps_tls_key !== undefined && String(body.amt_mps_tls_key).trim() && !isMaskedSecret(String(body.amt_mps_tls_key).trim())
+          rawAmtTlsKey !== undefined && String(rawAmtTlsKey).trim() && !isMaskedSecret(String(rawAmtTlsKey).trim())
             ? 'configured'
             : current.amt_mps_tls_key_encrypted,
         amt_randomize_mebx_passwords:
@@ -1001,8 +1072,8 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         ? Math.max(1, Math.min(65535, Number(body.amt_mps_port)))
         : null,
       body.amt_mps_tls_cert_pem !== undefined ? String(body.amt_mps_tls_cert_pem || '').trim() : null,
-      body.amt_mps_tls_key !== undefined && String(body.amt_mps_tls_key).trim() && !isMaskedSecret(String(body.amt_mps_tls_key).trim())
-        ? encryptVaultSecret(String(body.amt_mps_tls_key).trim())
+      rawAmtTlsKey !== undefined && String(rawAmtTlsKey).trim() && !isMaskedSecret(String(rawAmtTlsKey).trim())
+        ? encryptVaultSecret(String(rawAmtTlsKey).trim())
         : null,
       body.amt_randomize_mebx_passwords != null ? (body.amt_randomize_mebx_passwords ? 1 : 0) : null,
       body.itflow_allow_self_signed != null ? (body.itflow_allow_self_signed ? 1 : 0) : null,
@@ -1326,18 +1397,6 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     db.prepare('UPDATE settings SET brand_logo_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1').run(bustedUrl);
     const trayPushCount = agentSocketHub.broadcastTrayConfigForScope({ tier: 'global' });
     return { success: true, brand_logo_url: bustedUrl, trayPushCount };
-  });
-
-  server.post('/api/demo/seed', async (request, reply) => {
-    if (process.env.NODE_ENV === 'production' || process.env.ENABLE_LAB_DEMO !== 'true') {
-      return reply.status(404).send({ error: 'Not found' });
-    }
-    seedDemoDataset();
-    db.prepare(`
-      INSERT INTO audit_logs (id, username, action, details)
-      VALUES (?, ?, 'Lab Demo Dataset Loaded', 'Seeded sample MSP clients and endpoints')
-    `).run(`aud-seed-${crypto.randomUUID()}`, getActorUsername(request));
-    return { success: true };
   });
 
   // ============================================================================

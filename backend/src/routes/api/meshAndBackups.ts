@@ -29,8 +29,7 @@ import {
 import {
   initiateDeviceOffboardAsync,
   offboardClientTenantAsync,
-  reactivateArchivedClient,
-  handleAgentCheckInOrWake
+  reactivateArchivedClient
 } from '../../services/offboarding/index.js';
 import {
   encryptVaultSecret,
@@ -1016,16 +1015,6 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       }
       return reply.status(400).send({ success: false, error: err?.message || 'Force archive failed' });
     }
-  });
-
-  server.post('/api/devices/:id/simulate-checkin', async (request, reply) => {
-    if (process.env.NODE_ENV === 'production' || process.env.ENABLE_LAB_DEMO !== 'true') {
-      return reply.status(404).send({ error: 'Not found' });
-    }
-    const { id } = request.params as { id: string };
-    if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
-    const body = (request.body || {}) as { triggerType?: 'wake_checkin' | 'reinstall_agent' };
-    return handleAgentCheckInOrWake(id, body.triggerType || 'wake_checkin');
   });
 
   server.delete('/api/devices/:id/archive-purge', async (request, reply) => {

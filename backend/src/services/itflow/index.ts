@@ -3,6 +3,23 @@ import { db } from '../../db/index.js';
 import { decryptVaultSecret, safeOutboundFetch } from '../vault/index.js';
 import { trimEndChars } from '../../utils/safeTrim.js';
 
+export function normalizeItflowTimestampToUtc(raw: unknown): string | null {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const hasExplicitTz = /(?:Z|[+-]\d{2}:?\d{2}|GMT|UTC)$/i.test(s);
+  let candidate = s;
+  if (!hasExplicitTz) {
+    if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(s)) {
+      candidate = `${s.replace(' ', 'T')}Z`;
+    } else if (/^\d{4}-\d{2}-\d{2} /.test(s) && !s.includes('T')) {
+      candidate = s.replace(' ', 'T');
+    }
+  }
+  const d = new Date(candidate);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString().slice(0, 19).replace('T', ' ');
+}
+
 export interface ItflowConfigOptions {
   syncTicketsOnConditions: boolean;
   autoResolveClosedTickets: boolean;
@@ -192,13 +209,7 @@ export async function itflowApiCall<T = any>(
     }
   }
 
-  const bodyStr =
-    method === 'POST'
-      ? JSON.stringify({
-          ...(payload || {}),
-          api_key: cfg.apiKey
-        })
-      : undefined;
+  const bodyStr = method === 'POST' ? JSON.stringify(payload || {}) : undefined;
 
   const res = await safeOutboundFetch(url.toString(), {
     method,
@@ -1466,7 +1477,8 @@ export async function pullItflowTicketUpdates(options?: { localTicketId?: string
         const rawType = String(rep.ticket_reply_type || '').toLowerCase();
         const noteType: 'Internal' | 'Public' = rawType === 'public' || rawType === 'client' ? 'Public' : 'Internal';
         const author = String(rep.user_name || rep.contact_name || rep.ticket_reply_by_name || rep.author || 'ITFlow').trim();
-        const createdAt = rep.ticket_reply_created_at ? String(rep.ticket_reply_created_at) : null;
+        const rawCreatedAt = rep.ticket_reply_created_at || rep.created_at || null;
+        const createdAt = normalizeItflowTimestampToUtc(rawCreatedAt);
 
         db.prepare(
           `INSERT INTO psa_ticket_notes (id, ticket_id, author, note_type, body, time_worked_sec, synced_external, external_reply_id, created_at)

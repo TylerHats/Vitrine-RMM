@@ -690,6 +690,15 @@ export function getRequiredRoutePermission(
   if (pathname.startsWith('/api/remote-sessions')) {
     return 'remote:connect';
   }
+  if (
+    !isSafe &&
+    (/^\/api\/devices\/[^/]+\/tasks\/(create|update)$/.test(pathname) ||
+      (method === 'DELETE' && /^\/api\/devices\/[^/]+\/tasks\/[^/]+$/.test(pathname)) ||
+      /^\/api\/devices\/[^/]+\/startup-items$/.test(pathname) ||
+      /^\/api\/devices\/[^/]+\/processes\/[^/]+\/kill-tree$/.test(pathname))
+  ) {
+    return 'scripts:run';
+  }
   if (/^\/api\/devices\/[^/]+\/(files|registry|processes|processes-tree|services|tasks|eventlogs|os-config|startup-items)(\/|$)/.test(pathname)) {
     return isSafe ? 'remote:connect' : 'devices:manage';
   }
@@ -763,7 +772,6 @@ export function getRequiredRoutePermission(
   }
   if (
     pathname.startsWith('/api/settings') ||
-    pathname === '/api/demo/seed' ||
     pathname === '/api/smtp/test' ||
     pathname === '/api/signing/sign' ||
     pathname === '/api/signing/test-sign' ||
@@ -1123,7 +1131,6 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       (pathname === '/api/settings' && !isSafeMethod) ||
       pathname === '/api/settings/logo' ||
       pathname.startsWith('/api/scim') ||
-      pathname === '/api/demo/seed' ||
       pathname.startsWith('/api/users') ||
       (pathname.startsWith('/api/roles') && !isSafeMethod) ||
       pathname.startsWith('/api/api-keys') ||
@@ -1134,7 +1141,6 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       pathname === '/api/smtp/test' ||
       (pathname === '/api/smtp/digest-now' && request.method === 'POST') ||
       pathname === '/api/amt/generate-cert' ||
-      pathname === '/api/audit-logs/verify' ||
       pathname === '/api/signing/sign' ||
       pathname === '/api/code-signing/test' ||
       pathname === '/api/proxy-tls/test' ||

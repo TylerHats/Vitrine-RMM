@@ -157,13 +157,11 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
   const [oidcManuallyToggled, setOidcManuallyToggled] = useState(false);
   const [guideOpenForStep, setGuideOpenForStep] = useState<number | null>(null);
   const [copiedProxyConfig, setCopiedProxyConfig] = useState(false);
-  const cliCopyTimerRef = useRef<number | null>(null);
   const proxyCopyTimerRef = useRef<number | null>(null);
   const backupCopyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
-      if (cliCopyTimerRef.current !== null) clearTimeout(cliCopyTimerRef.current);
       if (proxyCopyTimerRef.current !== null) clearTimeout(proxyCopyTimerRef.current);
       if (backupCopyTimerRef.current !== null) clearTimeout(backupCopyTimerRef.current);
     };

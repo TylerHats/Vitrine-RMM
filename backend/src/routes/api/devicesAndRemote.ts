@@ -381,14 +381,33 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     return String(a.hostname || '').localeCompare(String(b.hostname || ''), undefined, { numeric: true, sensitivity: 'base' });
   }
 
-  server.get('/api/devices', async (request) => {
+  server.get('/api/devices', async (request, reply) => {
     const query = (request.query || {}) as { limit?: string; offset?: string };
-    if (query.limit !== undefined || query.offset !== undefined) {
-      const limit = Math.min(5000, Math.max(1, parseInt(String(query.limit || '500'), 10) || 500));
-      const offset = Math.max(0, parseInt(String(query.offset || '0'), 10) || 0);
-      return listScopedDevicesWithMetrics(request.auth?.user, { limit, offset });
+    const rows =
+      query.limit !== undefined || query.offset !== undefined
+        ? listScopedDevicesWithMetrics(request.auth?.user, {
+            limit: Math.min(5000, Math.max(1, parseInt(String(query.limit || '500'), 10) || 500)),
+            offset: Math.max(0, parseInt(String(query.offset || '0'), 10) || 0)
+          })
+        : listScopedDevicesWithMetrics(request.auth?.user);
+    const bodyJson = JSON.stringify(rows);
+    const etag = `"vdev-${crypto.createHash('sha1').update(bodyJson).digest('hex').slice(0, 16)}"`;
+    reply.header('ETag', etag);
+    reply.header('Cache-Control', 'private, no-cache');
+    reply.header('Vary', 'Cookie, Authorization, X-API-Key');
+    const ifNoneMatch = String(request.headers['if-none-match'] || '').trim();
+    const matchesEtag =
+      Boolean(ifNoneMatch) &&
+      (ifNoneMatch === '*' ||
+        ifNoneMatch.split(',').some((token) => {
+          const cleaned = token.trim();
+          return cleaned === '*' || cleaned.replace(/^W\//i, '') === etag;
+        }));
+    if (matchesEtag) {
+      return reply.status(304).send();
     }
-    return listScopedDevicesWithMetrics(request.auth?.user);
+    reply.type('application/json; charset=utf-8');
+    return bodyJson;
   });
 
   server.get('/api/devices/filter-options', async (request) => {
@@ -693,6 +712,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       });
       const nextRole = inferDeviceRole(signals) || 'Workstation';
       db.prepare('UPDATE devices SET device_role = ?, device_role_manual = 0 WHERE id = ?').run(nextRole, id);
+      agentSocketHub.pushTrayConfigIfConnected(id);
       return {
         success: true,
         device_role: nextRole,
@@ -702,11 +722,69 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     }
 
     db.prepare('UPDATE devices SET device_role = ?, device_role_manual = 1 WHERE id = ?').run(rawRole, id);
+    agentSocketHub.pushTrayConfigIfConnected(id);
     return {
       success: true,
       device_role: rawRole,
       device_role_manual: 1,
       device: sanitizeDeviceRowForResponse(db.prepare('SELECT * FROM devices WHERE id = ?').get(id))
+    };
+  });
+
+  server.patch('/api/devices/:id/site', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+    if (!isTechnicianOrAbove(request.auth?.user.role)) {
+      return reply.status(403).send({ error: 'Technician role required to modify device site.' });
+    }
+
+    const body = (request.body || {}) as { site_id?: string | null; siteId?: string | null };
+    const rawSite = body.site_id !== undefined ? body.site_id : body.siteId;
+    const nextSiteId = rawSite === null || rawSite === '' ? null : String(rawSite).trim();
+    const dev = access.device as any;
+
+    let siteName: string | null = null;
+    if (nextSiteId) {
+      const siteRow = db.prepare('SELECT id, tenant_id, name FROM sites WHERE id = ?').get(nextSiteId) as
+        | { id: string; tenant_id: string; name: string }
+        | undefined;
+      if (!siteRow) {
+        return reply.status(404).send({ error: 'Site not found.' });
+      }
+      if (dev.tenant_id && siteRow.tenant_id !== dev.tenant_id) {
+        return reply.status(400).send({ error: 'Site belongs to a different client tenant.' });
+      }
+      siteName = siteRow.name;
+    }
+
+    db.prepare('UPDATE devices SET site_id = ? WHERE id = ?').run(nextSiteId, id);
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, ?, 'Device Site Updated', ?)
+    `).run(
+      `aud-site-${crypto.randomUUID()}`,
+      getActorUsername(request),
+      id,
+      nextSiteId ? `Assigned device ${dev.hostname} to site ${siteName || nextSiteId}` : `Cleared site assignment on ${dev.hostname}`
+    );
+    agentSocketHub.pushTrayConfigIfConnected(id);
+
+    return {
+      success: true,
+      site_id: nextSiteId,
+      site_name: siteName,
+      device: sanitizeDeviceRowForResponse(
+        db
+          .prepare(`
+            SELECT d.*, t.name as tenant_name, s.name as site_name
+            FROM devices d
+            LEFT JOIN tenants t ON d.tenant_id = t.id
+            LEFT JOIN sites s ON d.site_id = s.id
+            WHERE d.id = ?
+          `)
+          .get(id)
+      )
     };
   });
 
@@ -1105,10 +1183,18 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
   server.post('/api/devices/:id/tasks', async (request, reply) => {
     const { id } = request.params as { id: string };
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
-    const body = (request.body || {}) as { name?: string; action?: 'run' | 'enable' | 'disable' };
+    const body = (request.body || {}) as { name?: string; taskPath?: string; action?: 'run' | 'enable' | 'disable' };
+    const query = (request.query || {}) as { taskPath?: string };
     if (!body.name) return reply.status(400).send({ error: 'Task name is required' });
+    const taskPath = String(body.taskPath || query.taskPath || '').trim() || undefined;
     try {
-      const tasks = await deviceExecutor.manageScheduledTask(id, body.name, body.action || 'run', getActorUsername(request));
+      const tasks = await deviceExecutor.manageScheduledTask(
+        id,
+        body.name,
+        body.action || 'run',
+        getActorUsername(request),
+        taskPath
+      );
       return { success: true, tasks };
     } catch (err: any) {
       return reply.status(400).send({ success: false, error: err?.message });

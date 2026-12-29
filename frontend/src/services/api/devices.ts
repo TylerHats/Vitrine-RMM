@@ -232,10 +232,23 @@ export async function fetchScheduledTasks(deviceId: string): Promise<
   );
 }
 
+function splitTaskNameAndPath(rawName: string, explicitPath?: string): { name: string; taskPath?: string } {
+  const trimmedName = String(rawName || '').trim();
+  const trimmedPath = explicitPath !== undefined ? String(explicitPath).trim() : '';
+  if (trimmedName.includes('\\')) {
+    const idx = trimmedName.lastIndexOf('\\');
+    const derivedPath = trimmedName.slice(0, idx + 1) || '\\';
+    const baseName = trimmedName.slice(idx + 1) || trimmedName;
+    return { name: baseName, taskPath: trimmedPath || derivedPath };
+  }
+  return trimmedPath ? { name: trimmedName, taskPath: trimmedPath } : { name: trimmedName };
+}
+
 export async function manageScheduledTask(
   deviceId: string,
   name: string,
-  action: 'run' | 'enable' | 'disable'
+  action: 'run' | 'enable' | 'disable',
+  taskPath?: string
 ): Promise<{
   success: boolean;
   tasks: Array<{
@@ -247,9 +260,14 @@ export async function manageScheduledTask(
     lastResult: string;
   }>;
 }> {
+  const parsed = splitTaskNameAndPath(name, taskPath);
   return requestJson(`/devices/${encodeURIComponent(deviceId)}/tasks`, {
     method: 'POST',
-    body: JSON.stringify({ name, action }),
+    body: JSON.stringify({
+      name: parsed.name,
+      action,
+      ...(parsed.taskPath ? { taskPath: parsed.taskPath } : {})
+    }),
     returnErrorPayload: true
   });
 }
@@ -733,17 +751,6 @@ export async function forceArchiveDevice(
   });
 }
 
-export async function simulateDeviceCheckin(
-  deviceId: string,
-  triggerType: 'wake_checkin' | 'reinstall_agent' = 'wake_checkin'
-): Promise<{ success: boolean; actionTaken?: string; message?: string; error?: string }> {
-  return requestJson(`/devices/${encodeURIComponent(deviceId)}/simulate-checkin`, {
-    method: 'POST',
-    body: JSON.stringify({ triggerType }),
-    returnErrorPayload: true
-  });
-}
-
 export async function purgeArchivedDevice(
   deviceId: string
 ): Promise<{ success: boolean; error?: string }> {
@@ -971,8 +978,14 @@ export async function updateDeviceScheduledTask(deviceId: string, body: Record<s
   });
 }
 
-export async function deleteDeviceScheduledTask(deviceId: string, taskName: string): Promise<{ success: boolean; output?: string; error?: string }> {
-  return requestJson(`/devices/${encodeURIComponent(deviceId)}/tasks/${encodeURIComponent(taskName)}`, {
+export async function deleteDeviceScheduledTask(
+  deviceId: string,
+  taskName: string,
+  taskPath?: string
+): Promise<{ success: boolean; output?: string; error?: string }> {
+  const parsed = splitTaskNameAndPath(taskName, taskPath);
+  const qs = parsed.taskPath ? `?taskPath=${encodeURIComponent(parsed.taskPath)}` : '';
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/tasks/${encodeURIComponent(parsed.name)}${qs}`, {
     method: 'DELETE',
     returnErrorPayload: true
   });

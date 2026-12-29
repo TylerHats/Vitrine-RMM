@@ -133,6 +133,22 @@ function normalizeWindowsRegistryLiteralPath(regPath: string): string {
   throw new Error('Registry path must begin with HKLM\\, HKCU\\, HKU\\, HKCR\\, or HKCC\\.');
 }
 
+export function normalizeRegistryCachePath(osType: string, regPath: string): string {
+  const trimmed = String(regPath || '').trim().replace(/\0/g, '');
+  if (osType === 'windows') {
+    let p = trimmed.replace(/\//g, '\\').replace(/\\+/g, '\\');
+    p = p.replace(/^HKEY_LOCAL_MACHINE(?=(\\|$))/i, 'HKLM');
+    p = p.replace(/^HKEY_CURRENT_USER(?=(\\|$))/i, 'HKCU');
+    p = p.replace(/^HKEY_USERS(?=(\\|$))/i, 'HKU');
+    p = p.replace(/^HKEY_CLASSES_ROOT(?=(\\|$))/i, 'HKCR');
+    p = p.replace(/^HKEY_CURRENT_CONFIG(?=(\\|$))/i, 'HKCC');
+    p = trimEndChars(p, '\\');
+    return p.toLowerCase();
+  }
+  const clean = trimEndChars(trimmed.replace(/\\+/g, '/'), '/');
+  return clean || '/';
+}
+
 export function canonicalizeRemotePath(rawDir: string, osType: 'windows' | 'linux' | 'macos'): string {
   const trimmed = String(rawDir || '').trim().replace(/\0/g, '');
   if (osType === 'windows') {
@@ -295,6 +311,30 @@ export class DeviceExecutor {
   public invalidateFileCache(deviceId: string): void {
     this.fileCache.deleteByPrefix(`${deviceId}::`);
     this.fileContentCache.deleteByPrefix(`${deviceId}::`);
+  }
+
+  public invalidateProcessCache(deviceId: string): void {
+    this.processCache.delete(deviceId);
+  }
+
+  public invalidateServiceCache(deviceId: string): void {
+    this.serviceCache.delete(deviceId);
+  }
+
+  public invalidateRegistryCache(deviceId: string, regPath?: string): void {
+    if (regPath && String(regPath).trim()) {
+      const osType = this.getDeviceOs(deviceId);
+      const norm = normalizeRegistryCachePath(osType, regPath);
+      this.registryCache.delete(`${deviceId}::${norm}`);
+      const sep = osType === 'windows' ? '\\' : '/';
+      this.registryCache.deleteByPrefix(`${deviceId}::${norm}${sep}`);
+    } else {
+      this.registryCache.deleteByPrefix(`${deviceId}::`);
+    }
+  }
+
+  public invalidateTaskCache(deviceId: string): void {
+    this.taskCache.delete(deviceId);
   }
 
   public getDeviceOs(deviceId: string): 'windows' | 'linux' | 'macos' {
@@ -1527,7 +1567,7 @@ PYMACLAPS`;
         : osType === 'macos'
           ? 'NSGlobalDomain'
           : 'kernel');
-    const cacheKey = `${deviceId}::${normalizedPath}`;
+    const cacheKey = `${deviceId}::${normalizeRegistryCachePath(osType, normalizedPath)}`;
     const cached = this.registryCache.get(cacheKey);
     if (cached) return cached;
 
@@ -1652,7 +1692,7 @@ PYMACLAPS`;
       }
     }
 
-    this.registryCache.delete(`${deviceId}::${regPath}`);
+    this.invalidateRegistryCache(deviceId, regPath);
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'System Config / Registry Modified', ?)
@@ -1678,7 +1718,7 @@ PYMACLAPS`;
       throw new Error(res.output || `Failed to delete registry value ${regPath}\\${name}.`);
     }
 
-    this.registryCache.delete(`${deviceId}::${regPath}`);
+    this.invalidateRegistryCache(deviceId, regPath);
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'System Config / Registry Deleted', ?)
@@ -1768,7 +1808,8 @@ print(json.dumps(items[:60]))'; echo "__VJ_END__"`;
     deviceId: string,
     taskName: string,
     action: 'run' | 'enable' | 'disable',
-    actorUsername = 'admin'
+    actorUsername = 'admin',
+    taskPath?: string
   ): Promise<ScheduledTaskItem[]> {
     if (!['run', 'enable', 'disable'].includes(action)) {
       throw new Error('Invalid scheduled task action.');
@@ -1782,11 +1823,38 @@ print(json.dumps(items[:60]))'; echo "__VJ_END__"`;
     if (osType === 'windows') {
       const verb =
         action === 'run' ? 'Start-ScheduledTask' : action === 'enable' ? 'Enable-ScheduledTask' : 'Disable-ScheduledTask';
-      execRes = await this.executeCommandOnNode(
-        deviceId,
-        `${verb} -TaskName ${quotePowerShellLiteral(cleanTaskName)} -ErrorAction Stop`,
-        { runAs: 'system', timeoutMs: 7000 }
-      );
+      let leafName = cleanTaskName.replace(/\//g, '\\');
+      let resolvedTaskPath = taskPath ? String(taskPath).trim().replace(/\//g, '\\') : '';
+      if (leafName.includes('\\')) {
+        const lastSlash = leafName.lastIndexOf('\\');
+        if (!resolvedTaskPath) {
+          resolvedTaskPath = leafName.slice(0, lastSlash + 1);
+        }
+        leafName = leafName.slice(lastSlash + 1).trim();
+      }
+      if (!leafName || leafName.startsWith('-')) {
+        throw new Error('Invalid scheduled task name.');
+      }
+      if (resolvedTaskPath) {
+        if (/[\r\n\0*?]/.test(resolvedTaskPath) || resolvedTaskPath.includes('..')) {
+          throw new Error('Invalid scheduled task path.');
+        }
+        if (!resolvedTaskPath.startsWith('\\')) resolvedTaskPath = `\\${resolvedTaskPath}`;
+        if (!resolvedTaskPath.endsWith('\\')) resolvedTaskPath = `${resolvedTaskPath}\\`;
+        execRes = await this.executeCommandOnNode(
+          deviceId,
+          `${verb} -TaskName ${quotePowerShellLiteral(leafName)} -TaskPath ${quotePowerShellLiteral(resolvedTaskPath)} -ErrorAction Stop`,
+          { runAs: 'system', timeoutMs: 7000 }
+        );
+      } else {
+        const ps = [
+          `$__t = Get-ScheduledTask -TaskName ${quotePowerShellLiteral(leafName)} -ErrorAction SilentlyContinue | Select-Object -First 1`,
+          `if (-not $__t) { $__t = Get-ScheduledTask | Where-Object { $_.TaskName -eq ${quotePowerShellLiteral(leafName)} } | Select-Object -First 1 }`,
+          `if (-not $__t) { throw 'Scheduled task not found' }`,
+          `${verb} -InputObject $__t -ErrorAction Stop`
+        ].join('; ');
+        execRes = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 7000 });
+      }
     } else {
       if (!SERVICE_NAME_REGEX.test(cleanTaskName)) {
         throw new Error('Invalid scheduled task name for POSIX endpoint.');
@@ -1927,7 +1995,12 @@ print(json.dumps(items[:60]))'; echo "__VJ_END__"`;
           throw new Error(`Refusing to delete protected operating system root path: ${fullPath}`);
         }
       }
-      this.fileContentCache.delete(`${deviceId}::${fullPath}`);
+      const sep = osType === 'windows' ? '\\' : '/';
+      const cleanFull = trimEndChars(fullPath, sep) || fullPath;
+      this.fileContentCache.delete(`${deviceId}::${cleanFull}`);
+      this.fileContentCache.deleteByPrefix(`${deviceId}::${cleanFull}${sep}`);
+      this.fileCache.delete(`${deviceId}::${cleanFull}`);
+      this.fileCache.deleteByPrefix(`${deviceId}::${cleanFull}${sep}`);
       let handledNative = false;
       if (agentSocketHub.isNativeVftCapable(deviceId)) {
         const nativeOp = await agentSocketHub.fileOpNative(deviceId, 'delete', fullPath);
@@ -2075,7 +2148,12 @@ print(json.dumps(items[:60]))'; echo "__VJ_END__"`;
       if (buf.length <= 4 * 1024 * 1024) {
         this.fileContentCache.set(`${deviceId}::${fullPath}`, buf);
       } else {
-        this.fileContentCache.delete(`${deviceId}::${fullPath}`);
+        const sep = osType === 'windows' ? '\\' : '/';
+      const cleanFull = trimEndChars(fullPath, sep) || fullPath;
+      this.fileContentCache.delete(`${deviceId}::${cleanFull}`);
+      this.fileContentCache.deleteByPrefix(`${deviceId}::${cleanFull}${sep}`);
+      this.fileCache.delete(`${deviceId}::${cleanFull}`);
+      this.fileCache.deleteByPrefix(`${deviceId}::${cleanFull}${sep}`);
       }
     }
 

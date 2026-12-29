@@ -8,7 +8,8 @@ import {
   ensureDefaultClientTenant,
   ensureQuickSupportSandboxTenant
 } from '../../db/index.js';
-import { resolvePublicIpForDevice } from '../../services/agent/checkinProcessor.js';
+import { resolvePublicIpForDevice, selectPrimaryLanNetworkInfo } from '../../services/agent/checkinProcessor.js';
+import { agentSocketHub } from '../../services/agent/socketHub.js';
 import { getItflowRuntimeConfig, syncDeviceAssetToItflow } from '../../services/itflow/index.js';
 import { getEnabledModules } from '../../services/modules/index.js';
 import { resolveActiveTlsPinFromSettings } from '../../utils/tlsPin.js';
@@ -234,7 +235,8 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
 
     const reqIp = String(request.ip || '').trim();
     const reqIsLoopback = reqIp === '127.0.0.1' || reqIp === '::1' || reqIp === '::ffff:127.0.0.1';
-    const rawReportedIp = String(body.ipAddress || '').trim();
+    const selectedLan = selectPrimaryLanNetworkInfo(body.ipAddress, body.macAddress, body.hardwareDetails);
+    const rawReportedIp = String(selectedLan.ipAddress || body.ipAddress || '').trim();
     const reportedIsLoopback =
       rawReportedIp === '127.0.0.1' ||
       rawReportedIp === '::1' ||
@@ -243,9 +245,12 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
       rawReportedIp && (!reportedIsLoopback || reqIsLoopback)
         ? rawReportedIp
         : reqIp || null;
+    const safeMacAddress = selectedLan.macAddress || body.macAddress || '';
     const enrollPublicIp = resolvePublicIpForDevice(body.publicIp, request.ip, null);
     const enrollVariant = body.agentVariant ? String(body.agentVariant).trim().slice(0, 48) : '';
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+
+    let retiredQsDeviceIdToDisconnect: string | null = null;
 
     const enrollTx = db.transaction((): { status: number; payload: Record<string, any> } => {
       const tokenRow = db
@@ -311,7 +316,7 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
           body.osBuild || '',
           safeIpAddress || '0.0.0.0',
           enrollPublicIp,
-          body.macAddress || '00:00:00:00:00:00',
+          safeMacAddress || '00:00:00:00:00:00',
           body.manufacturer || '',
           body.model || '',
           body.cpuModel || 'Unknown CPU',
@@ -510,8 +515,9 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
           .prepare('SELECT id, promoted_device_id FROM quicksupport_sessions WHERE session_code = ? LIMIT 1')
           .get(tokenRow.ticket_number) as { id?: string; promoted_device_id?: string } | undefined;
         if (promotedQs?.promoted_device_id) {
+          retiredQsDeviceIdToDisconnect = promotedQs.promoted_device_id;
           db.prepare(
-            "UPDATE devices SET lifecycle_state = 'archived', status = 'offline' WHERE id = ? AND device_scope = 'quicksupport'"
+            "UPDATE devices SET lifecycle_state = 'archived', status = 'offline', ws_connected = 0 WHERE id = ? AND device_scope = 'quicksupport'"
           ).run(promotedQs.promoted_device_id);
           // Mark any pending/dispatched permanent-promotion task on the retired QuickSupport device
           // completed immediately; once archived, the temporary agent may exit before its task
@@ -642,7 +648,7 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
           body.osBuild || '',
           safeIpAddress || '0.0.0.0',
           enrollPublicIp,
-          body.macAddress || '00:00:00:00:00:00',
+          safeMacAddress || '00:00:00:00:00:00',
           initialRole,
           initialManual,
           body.manufacturer || '',
@@ -675,6 +681,9 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
     });
 
     const outcome = enrollTx.immediate();
+    if (outcome.status === 200 && retiredQsDeviceIdToDisconnect) {
+      agentSocketHub.disconnectDevice(retiredQsDeviceIdToDisconnect, 4010, 'QuickSupport promoted to permanent agent');
+    }
     if (outcome.status === 200 && outcome.payload?.deviceId) {
       const itflowCfg = getItflowRuntimeConfig();
       if (itflowCfg.enabled && itflowCfg.options.autoSyncNewDevices) {
