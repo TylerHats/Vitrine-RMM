@@ -267,7 +267,7 @@ int main(int argc, char* argv[]) {
 #endif
 
   if (printVersion) {
-    std::printf("vitrine-posix-agent 3.6.0 (%s)\n", headlessFlag ? "headless" : "desktop");
+    std::printf("vitrine-posix-agent 3.6.1 (%s)\n", headlessFlag ? "headless" : "desktop");
     return 0;
   }
 
@@ -454,7 +454,7 @@ int main(int argc, char* argv[]) {
           if (hasH264Cap) capsJson += ",\"h264\"";
           capsJson += "]";
           ws.sendText("{\"type\":\"hello\",\"variant\":\"" + vitrine_posix::jsonEscape(variantStr) +
-                      "\",\"osType\":\"" + osTag + "\",\"version\":\"3.6.0-posix\",\"trayVersion\":\"3.6.0\",\"protocolVersion\":2,\"capabilities\":" + capsJson + "}");
+                      "\",\"osType\":\"" + osTag + "\",\"version\":\"3.6.1-posix\",\"trayVersion\":\"3.6.1\",\"protocolVersion\":2,\"capabilities\":" + capsJson + "}");
 
           bool fullInv = (checkinCount % 24 == 0);
           checkinCount++;

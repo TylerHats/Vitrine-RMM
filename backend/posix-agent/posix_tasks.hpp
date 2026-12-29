@@ -1803,7 +1803,7 @@ inline bool performPosixOtaUpdate(
   std::string relUrl = payload.getStr("url", "/api/agent/ota-binary/" + plat);
   std::string expectedSha256 = payload.getStr("sha256");
   bool autoRb = payload.getBool("autoRollback", true);
-  std::string targetVer = payload.getStr("targetVersion", "3.6.0");
+  std::string targetVer = payload.getStr("targetVersion", "3.6.1");
 
   const std::string pinnedKey = readPinnedUpdateKey(baseDir);
   if (!pinnedKey.empty() &&
@@ -1812,11 +1812,11 @@ inline bool performPosixOtaUpdate(
     return false;
   }
   int verCmp = 0;
-  bool parsedVer = comparePosixSemver(targetVer, "3.6.0", verCmp);
+  bool parsedVer = comparePosixSemver(targetVer, "3.6.1", verCmp);
   if (!parsedVer || verCmp < 0) {
     bool allowDowngrade = payload.getBool("allowDowngrade", false) && !pinnedKey.empty() && !trimStr(payload.getStr("signature")).empty();
     if (!allowDowngrade) {
-      outErr = "Refusing OTA downgrade from 3.6.0 to " + targetVer;
+      outErr = "Refusing OTA downgrade from 3.6.1 to " + targetVer;
       return false;
     }
   }
@@ -1878,7 +1878,7 @@ inline bool performPosixOtaUpdate(
   }
 
   writeTextFileAtomic(baseDir + "/ota-pending.json",
-      "{\"previousVersion\":\"3.6.0-posix\",\"targetVersion\":\"" + jsonEscape(targetVer) +
+      "{\"previousVersion\":\"3.6.1-posix\",\"targetVersion\":\"" + jsonEscape(targetVer) +
           "\",\"attempts\":0,\"hasTrayPrev\":" + std::string(hasTrayPrev ? "true" : "false") +
           ",\"autoRollback\":" + std::string(autoRb ? "true" : "false") + "}",
       0644);

@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/TylerHats/Vitrine-RMM/releases/latest"><img src="https://img.shields.io/badge/Release-v3.6.0_Alpha-00f2fe?style=flat-square&logo=github" alt="v3.6.0 Alpha" /></a>
+  <a href="https://github.com/TylerHats/Vitrine-RMM/releases/latest"><img src="https://img.shields.io/badge/Release-v3.6.1_Alpha-00f2fe?style=flat-square&logo=github" alt="v3.6.1 Alpha" /></a>
   <a href="https://github.com/TylerHats/Vitrine-RMM/wiki"><img src="https://img.shields.io/badge/Documentation-GitHub_Wiki-00f2fe?style=flat-square&logo=github" alt="Wiki Documentation" /></a>
   <a href="https://hub.docker.com/r/tylerhats/vitrine-rmm"><img src="https://img.shields.io/badge/Docker-amd64_%7C_arm64-blue?style=flat-square&logo=docker" alt="Docker Hub Multi-Arch" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-green?style=flat-square" alt="License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-green?style=flat-square" alt="License" /></a>
 </p>
 
 ---
@@ -157,7 +157,7 @@ git clone https://github.com/TylerHats/Vitrine-RMM.git
 cd Vitrine-RMM
 docker compose up -d
 ```
-Pulls the pinned multi-architecture (`linux/amd64` & `linux/arm64`) image from Docker Hub (`tylerhats/vitrine-rmm:3.6.0`; `:latest` also available). By default `docker-compose.yml` binds `127.0.0.1:8080:8080` for reverse-proxy termination with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tini` (`init: true`), `pids_limit: 256`, and `mem_limit: 2g`. See [`DOCKER_README.md`](DOCKER_README.md) for Docker Secrets (`VITRINE_MASTER_KEY_FILE`), host bind-mount permissions, direct LAN exposure (`8080:8080`), optional port `4433` (Intel AMT CIRA MPS), and full environment variable details.
+Pulls the pinned multi-architecture (`linux/amd64` & `linux/arm64`) image from Docker Hub (`tylerhats/vitrine-rmm:3.6.1`; `:latest` also available). By default `docker-compose.yml` binds `127.0.0.1:8080:8080` for reverse-proxy termination with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tini` (`init: true`), `pids_limit: 256`, and `mem_limit: 2g`. See [`DOCKER_README.md`](DOCKER_README.md) for Docker Secrets (`VITRINE_MASTER_KEY_FILE`), host bind-mount permissions, direct LAN exposure (`8080:8080`), optional port `4433` (Intel AMT CIRA MPS), and full environment variable details.
 
 > **Release automation:** publishing a GitHub Release builds the multi-arch image with GitHub Actions (Trivy-gated) and pushes it to Docker Hub (`tylerhats/vitrine-rmm`) and GitHub Container Registry (`ghcr.io/tylerhats/vitrine-rmm`) with the same tags: `:X.Y.Z`, `:X.Y`, `:X` and `:latest` (stable releases only).
 
@@ -185,7 +185,7 @@ Open `http://localhost:8080/` (or your reverse-proxy HTTPS URL) in your browser:
      * **Enabled by Default**: `virtualization` (`Hypervisors & Virtualization`), `network_topology` (`Network, L2 Topology & Redfish OOB`).
      * **Disabled by Default (Opt-In)**: `backups` (`Endpoint Backup & Recovery`), `documentation` (`Runbooks & Knowledge Base`), `psa_ticketing` (`Built-In PSA Tickets & Time Tracking`), `guest_access` (`Guest & Vendor Access Portal`), `shadow_it` (`Shadow IT & Rogue Tool Detection`), `intel_amt` (`Intel vPro / AMT Out-of-Band Engine` — requires explicit CIRA FQDN, TLS cert, and randomized MEBx policy before activation).
 
-### 5. Upgrading to `v3.6.0` & Key Architecture Notes
+### 5. Upgrading to `v3.6.1` & Key Architecture Notes
 *   **Automatic Schema Migration (`v24`)**: Startup migrates SQLite WAL databases cleanly from prior releases (`Schema v23` and earlier) to Schema **`v24`** (always export a pre-upgrade `.vrmm-backup.gz` archive first), adding Passkeys/WebAuthn credential storage (`user_passkeys`), SCIM 2.0 provisioning (`users.scim_external_id`, `settings.scim_*`, `scim_groups`, `scim_group_members`), CIS Level 1 compliance runs (`cis_scan_runs`, `cis_check_results`), JIT Admin Elevation grants (`jit_elevation_grants`), H.264/privacy media settings (`h264_streaming_enabled`), and per-policy Screen Hold Theme overrides (`blank_screen_theme_json`, with clips stored under `BRANDING_DIR/hold-themes/` and included in V3 backups).
 *   **Removed Active MDM Profile Management**: MDM profile creation, CRUD tabs, policy bindings, and `/api/mdm-profiles` endpoints remain removed. Passive, read-only OS MDM inventory columns (`mdm_compliance_status`, `mdm_provider`) remain intact.
 *   **Modular Feature Defaults**: `documentation`, `psa_ticketing`, and `guest_access` start **OFF** by default in `Settings -> Feature Modules` — re-enable any module you require.
@@ -194,9 +194,13 @@ Open `http://localhost:8080/` (or your reverse-proxy HTTPS URL) in your browser:
 
 ---
 
-## 🛡️ What's New & Comprehensive Matrix (`v3.6.0`)
+## 🛡️ What's New & Comprehensive Matrix (`v3.6.1`)
 
-0. **What's New in `v3.6.0`, `v3.5.0`, `v3.4.2`, `v3.4.1` & `v3.4.0`**:
+0. **What's New in `v3.6.1`, `v3.6.0`, `v3.5.0`, `v3.4.2`, `v3.4.1` & `v3.4.0`**:
+   * **`v3.6.1` AGPL-3.0-or-Later Relicensing, Migration-Only MeshCentral Decoupling & E2E Lab Hardening**:
+     * **License Update (`AGPL-3.0-or-later`)**: Relicensed the entire repository to **GNU Affero General Public License v3.0 or later**, added `THIRD_PARTY_NOTICES.md`, `CLA.md`, and SPDX headers across source files, and updated Windows PE `LegalCopyright`, AppStream metadata, and README badges to `AGPL-3.0-or-later`.
+     * **Strict Migration-Only MeshCentral Decoupling**: Extracted native endpoint execution to `backend/src/services/agent/deviceExecutor.ts`, slimmed `meshBridge` to a lazy migration-only bridge (never connects on boot), added the self-contained **Connect & Import from MeshCentral 2** panel inside `Agent Migrations`, and removed non-migration MeshCentral UI, fallbacks, Docker profile, and installer checks.
+     * **E2E Multi-OS VM Lab Hardening, RBAC & Performance**: Verified end-to-end across Windows 11, Ubuntu, and macOS Sonoma VMs plus Authentik OIDC, ITFlow, MeshCentral2, and EV code signing (`144/144` tests). Removed all runtime demo/simulation stubs, hardened `scripts:run` & `UI_SAFE_SETTINGS_KEYS` RBAC projections, fixed signed PowerShell Authenticode PKCS#7 pinning, rewrote Ubuntu `OSV.dev` scanning to paginated `POST /v1/querybatch`, fixed Windows silent Session 1+ tray launch and macOS `NGROUPS_MAX` `setgroups` clamping, improved cache invalidation, and added weak `ETag` / `304` + 15s memoization on status/slot routes.
    * **`v3.6.0` Multi-Pass Security Hardening, Native Agent Safety, DB Performance & Stability**:
      * **Dual-Control, Auth & SSRF Hardening**: Persisted `__skipAutoRun` on approval requests, closed cross-tenant fleet-wide `multi_admin` voting, gated OS key / Intel AMT MEBx reveals (`laps_reveal_export`), scheduled automation runs, and agent pushes behind Dual-Control + Step-Up MFA; enforced discoverable passkey logins (omitting `allowCredentials`), full session revocation on backup restore & SCIM role sync (fixing `[object Object]` audit logging), orphaned hold-theme `404`, sanitized backup target responses, and IPv4-mapped IPv6 (`::ffff:...`) + zone-ID unwrapping across inline relay and SMTP SSRF guards.
      * **Native Agent Safety (Windows, Linux, macOS)**: Fixed Linux JIT sudoers expiry persistence for dotted usernames (`-dot-` slug unification + legacy `_` unlink), macOS `end_user_uac` AppleScript escaping, white-labeled macOS FileVault PRK unlink, `VTCompressionSession` AB-BA deadlock & `blackFrameCount` reset in `VitrineHelper.swift`, `/var/run/vitrine-cap-<uid>` capture fallback, POSIX `spawnWorker` busy/FD/slot cleanup, PTY `reapExited()` + 16-session cap, `SIGPIPE = SIG_DFL` child resets, Windows `strictAuthenticodeVerify` propagation into `companion-config.json`, `isSafeDirectoryNoReparse` handle/final-path checks, `killProcessesByExeName` `SYNCHRONIZE`, QuickSupport staged lock handle across `CreateProcessWithLogonW`, and Windows tray `WM_QUIT` modal teardown.

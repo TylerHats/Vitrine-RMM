@@ -926,7 +926,10 @@ test('9. Backup finalizeRestoredStateAndAssets invalidates caches in compatibili
   const prevRoles = dbMod.db.prepare('SELECT * FROM custom_roles').all();
   dbMod.db.prepare('DELETE FROM custom_roles').run();
   authMod.bumpAuthEpoch();
-  const r1 = authMod.hasUserPermission({ id: 'u-x', role: 'technician', custom_role_id: 'role-missing' }, 'devices:read');
+  const r1 = authMod.hasUserPermission(
+    { id: 'u-x', username: 'u-x', email: 'u-x@test.local', tenant_id: null, totp_enabled: false, role: 'technician', custom_role_id: 'role-missing' },
+    'devices:read'
+  );
   assert.equal(r1, true);
   // Restore roles
   const insRole = dbMod.db.prepare(

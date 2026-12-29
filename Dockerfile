@@ -1,4 +1,4 @@
-# Multi-stage Docker build for Vitrine RMM v3.6.0 (linux/amd64 & linux/arm64)
+# Multi-stage Docker build for Vitrine RMM v3.6.1 (linux/amd64 & linux/arm64)
 # Stage 1A: Build Frontend (parallel, no native C++ toolchains needed)
 FROM node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS frontend-builder
 
@@ -40,7 +40,7 @@ LABEL org.opencontainers.image.title="Vitrine RMM" \
       org.opencontainers.image.description="Modern, glassmorphic self-hosted RMM with native WSS Remote Control, Ghost Sessions, and zero MeshCentral dependency." \
       org.opencontainers.image.source="https://github.com/TylerHats/Vitrine-RMM" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later" \
-      org.opencontainers.image.version="3.6.0"
+      org.opencontainers.image.version="3.6.1"
 
 WORKDIR /app
 
@@ -63,7 +63,7 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
 # Slim static multi-arch ffmpeg binary (linux/amd64 & linux/arm64) for native WSS .webm session recording
 COPY --from=mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9 /ffmpeg /usr/local/bin/ffmpeg
 
-ARG VITRINE_GIT_COMMIT=v3.6.0
+ARG VITRINE_GIT_COMMIT=v3.6.1
 ENV NODE_ENV=production
 ENV PORT=8080
 ENV DATA_DIR=/app/data
@@ -78,7 +78,7 @@ COPY --from=backend-builder /app/backend/dist ./dist
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 COPY --from=backend-builder /app/branding ./branding-defaults
 
-RUN node -e "const fs = require('fs'); const pkg = require('./package.json'); fs.writeFileSync('/app/install-meta.json', JSON.stringify({ version: pkg.version || '3.6.0', commit: process.env.VITRINE_GIT_COMMIT || 'v' + (pkg.version || '3.6.0'), channel: 'docker', builtAt: new Date().toISOString() }, null, 2));" && \
+RUN node -e "const fs = require('fs'); const pkg = require('./package.json'); fs.writeFileSync('/app/install-meta.json', JSON.stringify({ version: pkg.version || '3.6.1', commit: process.env.VITRINE_GIT_COMMIT || 'v' + (pkg.version || '3.6.1'), channel: 'docker', builtAt: new Date().toISOString() }, null, 2));" && \
     chmod 644 /app/install-meta.json && \
     printf '#!/bin/sh\ncd /app && exec node dist/cli/setupCode.js "$@"\n' > /usr/local/bin/vitrine-setup-code && \
     chmod 755 /usr/local/bin/vitrine-setup-code
