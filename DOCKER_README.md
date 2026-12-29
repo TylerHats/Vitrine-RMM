@@ -185,4 +185,4 @@ docker compose up -d
 
 *   [**GitHub Repository**](https://github.com/TylerHats/Vitrine-RMM)
 *   [**Vitrine RMM GitHub Wiki**](https://github.com/TylerHats/Vitrine-RMM/wiki)
-*   **License**: GNU General Public License v3.0 (`GPL-3.0-only`)
+*   **License**: GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`) — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)

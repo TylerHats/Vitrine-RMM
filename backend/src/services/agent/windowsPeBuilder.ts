@@ -150,7 +150,7 @@ export function buildStampedWindowsPe(
       InternalName: options.internalName || options.originalFilename,
       FileVersion: `${vMajor}.${vMinor}.${vMicro}.${vRev}`,
       ProductVersion: `${vMajor}.${vMinor}.${vMicro}.${vRev}`,
-      LegalCopyright: options.legalCopyright || 'GNU GPL v3'
+      LegalCopyright: options.legalCopyright || 'Copyright (C) 2026 Tyler Hatfield (AGPL-3.0-or-later)'
     }
   );
   vi.outputToResourceEntries(res.entries);

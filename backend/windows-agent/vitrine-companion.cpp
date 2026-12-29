@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Tyler Hatfield
+
 #include "ed25519_verify.hpp"
 #include "vitrine-common.hpp"
 #include "win_media.hpp"

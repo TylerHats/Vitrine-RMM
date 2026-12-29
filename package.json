@@ -24,6 +24,6 @@
     "fleet-management",
     "patch-management"
   ],
-  "author": "TylerHats",
-  "license": "GPL-3.0-only"
+  "author": "Tyler Hatfield <https://github.com/TylerHats>",
+  "license": "AGPL-3.0-or-later"
 }

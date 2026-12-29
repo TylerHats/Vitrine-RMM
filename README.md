@@ -44,7 +44,7 @@ Vitrine RMM is a self-hosted remote monitoring and management (RMM) platform for
 
 ## 💜 Support the Project
 
-Vitrine RMM is free and open source (GPL-3.0). If it's useful to you, or you'd like to help it get to a stable release, you can support development through [GitHub Sponsors](https://github.com/sponsors/TylerHats). Testing, bug reports and feedback help just as much.
+Vitrine RMM is free and open source (AGPL-3.0-or-later). If it's useful to you, or you'd like to help it get to a stable release, you can support development through [GitHub Sponsors](https://github.com/sponsors/TylerHats). Testing, bug reports and feedback help just as much.
 
 ---
 
@@ -239,7 +239,7 @@ Open `http://localhost:8080/` (or your reverse-proxy HTTPS URL) in your browser:
 5. **Modular Platform, Passive MDM Inventory & NinjaRMM Global Search**:
    * **Passive MDM Telemetry**: Tracks OS-reported `mdm_compliance_status` and `mdm_provider` passively on devices without profile management overhead.
    * **Deep Global Search (`Ctrl+K` / `GET /api/search`)**: Searches across hostnames, IPs, MACs, serial numbers, hardware specs, logged-in users, tags, notes, non-secret custom fields, installed software, clients/sites, and enabled modules — grouping results into **Exact Matches** vs **Similar Matches** with **Matched Field** badges.
-   * **Zero Footer Attribution (Strictly GPL-3.0)**: Clean white-label UI, installers, PE version resources (`GNU GPL v3`), and PDF QBR exports without attribution footers.
+   * **Zero Footer Attribution (AGPL-3.0-or-later)**: Clean white-label UI, installers, PE version resources (`GNU AGPL v3`), and PDF QBR exports without attribution footers.
 6. **Multi-Tab Native PTY, `VFT1` 2 GiB Binary File Transfers, Intel AMT & macOS Universal CI**:
    * **Multi-Tab `ConPTY` / `forkpty` Terminal + Pop-Out Windows**: Open parallel PowerShell, CMD, Bash, or SYSTEM/User shell tabs in `BackgroundToolsModal` or pop out Terminal, Interactive Remote, and Ghost sessions into dedicated `/popout/...` browser windows.
    * **Fast Reliable Binary File Transfers (`VFT1`, up to `2 GiB`) + Range Downloads + ACL Editor**: Lazy `file.slice()` `2 MiB` chunked browser staging up to `2 GiB` with resume/retry/cancel + Stage-1/Stage-2 `/transfer-status/:uploadId` polling, WebSocket binary **`VFT1` `256 KiB` frames** with credit flow control, incremental SHA-256 verification, native `fs_list`/`fs_op`, dedicated worker threads (never blocking heartbeats/PTY), authenticated HTTP `Range` downloads, and `icacls` / `chmod` / `chown` permission editing.
@@ -274,7 +274,7 @@ Open `http://localhost:8080/` (or your reverse-proxy HTTPS URL) in your browser:
 
 ## 📄 License
 
-Vitrine RMM is free, open-source software licensed under the **GNU General Public License v3.0 (GPL-3.0-only)**. See [LICENSE](LICENSE) for full terms.
+Vitrine RMM is free, open-source software licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full terms.
 
 ---
 

@@ -68,6 +68,12 @@ bash -n uninstall.sh
 
 ---
 
-## License
+## License & Contributor License Agreement (CLA)
 
-By contributing to Vitrine RMM, you agree that your contributions will be licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)**. See [LICENSE](LICENSE).
+Vitrine RMM is licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+By submitting a pull request, patch, or other contribution to Vitrine RMM, you agree that:
+
+1. **Original Work**: You have the right to submit the contribution and it does not knowingly infringe any third-party copyright or license.
+2. **Outbound OSS License**: Your contribution may be distributed as part of Vitrine RMM under **`AGPL-3.0-or-later`** (SPDX: `AGPL-3.0-or-later`).
+3. **Dual-Licensing Grant (Inbound CLA)**: You grant **Tyler Hatfield** and **Hat's Things LLC** a perpetual, worldwide, non-exclusive, royalty-free, irrevocable copyright and patent license to use, reproduce, modify, sublicense, and distribute your contribution under both `AGPL-3.0-or-later` and alternative or commercial licenses, while you retain copyright ownership of your own contribution.

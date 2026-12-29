@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Tyler Hatfield
+
 #pragma once
 
 #ifndef _WIN32_WINNT

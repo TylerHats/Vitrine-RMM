@@ -39,7 +39,7 @@ FROM node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402c
 LABEL org.opencontainers.image.title="Vitrine RMM" \
       org.opencontainers.image.description="Modern, glassmorphic self-hosted RMM with native WSS Remote Control, Ghost Sessions, and zero MeshCentral dependency." \
       org.opencontainers.image.source="https://github.com/TylerHats/Vitrine-RMM" \
-      org.opencontainers.image.licenses="GPL-3.0-only" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
       org.opencontainers.image.version="3.6.0"
 
 WORKDIR /app

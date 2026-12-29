@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Tyler Hatfield
+
 #include "posix_common.hpp"
 #include "posix_telemetry.hpp"
 #include "posix_tasks.hpp"

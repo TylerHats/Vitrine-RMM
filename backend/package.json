@@ -3,6 +3,7 @@
   "version": "3.6.0",
   "type": "module",
   "description": "Backend control plane and native WSS agent platform for Vitrine RMM",
+  "license": "AGPL-3.0-or-later",
   "main": "dist/server.js",
   "engines": {
     "node": ">=22.13.0"
