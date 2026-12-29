@@ -514,13 +514,21 @@ class MediaRelayHub {
           return;
         }
         try {
-          if (proc.stdin.writable) {
+          if (proc.stdin?.writable) {
             proc.stdin.end();
           } else {
-            done();
+            try {
+              proc.kill('SIGTERM');
+            } catch {
+              done();
+            }
           }
         } catch {
-          done();
+          try {
+            proc.kill('SIGTERM');
+          } catch {
+            done();
+          }
         }
       });
     } else if (proc) {

@@ -259,13 +259,20 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
       return;
     }
     try {
-      const res = await deploySoftwarePackage(pkg.id, { deviceIds: selectedDeployDevices, action });
-      if (res.success !== false) {
+      const res = (await deploySoftwarePackage(pkg.id, { deviceIds: selectedDeployDevices, action })) as {
+        success?: boolean;
+        approvalRequired?: boolean;
+        message?: string;
+        deployedCount?: number;
+        error?: string;
+      };
+      if (res.approvalRequired) {
+        showNotification(`⏳ ${res.message || 'Software deployment submitted for Dual-Control approval.'}`);
+      } else if (res.success !== false) {
         loadAll();
         showNotification(`Dispatched ${action.toUpperCase()} of "${pkg.name}" across ${res.deployedCount ?? selectedDeployDevices.length} endpoint(s).`);
       } else {
-        const errMsg = 'error' in res && typeof res.error === 'string' ? res.error : 'Request rejected';
-        showNotification(`⚠ Error dispatching ${action} of "${pkg.name}": ${errMsg}`);
+        showNotification(`⚠ Error dispatching ${action} of "${pkg.name}": ${res.error || 'Request rejected'}`);
       }
     } catch (err: unknown) {
       showNotification(`⚠ Error dispatching ${action} of "${pkg.name}": ${err instanceof Error ? err.message : 'Request failed'}`);

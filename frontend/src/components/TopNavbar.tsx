@@ -123,7 +123,10 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
 
   useEffect(() => {
     let active = true;
+    let inFlight = false;
     const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const [data, approvalsRes] = await Promise.all([
           fetchNotifications().catch(() => null),
@@ -137,11 +140,13 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
         }
       } catch {
         // Non-fatal during polling
+      } finally {
+        inFlight = false;
       }
     };
     void poll();
     const interval = setInterval(() => {
-      void poll();
+      if (!document.hidden) void poll();
     }, 30000);
     return () => {
       active = false;
@@ -188,9 +193,19 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
     setActingId(notifId);
     setNotifError(null);
     try {
-      const res = await executeNotificationAction(notifId, actionKey, tenantId);
+      const res = (await executeNotificationAction(notifId, actionKey, tenantId)) as {
+        success?: boolean;
+        mfaRequired?: boolean;
+        approvalRequired?: boolean;
+        message?: string;
+        error?: string;
+      };
       if (res.mfaRequired) {
         setPendingMfaAction({ notifId, actionKey, tenantId });
+        return;
+      }
+      if (res.approvalRequired) {
+        setNotifError(`⏳ ${res.message || 'Action submitted for Dual-Control approval.'}`);
         return;
       }
       if (!res.success) {

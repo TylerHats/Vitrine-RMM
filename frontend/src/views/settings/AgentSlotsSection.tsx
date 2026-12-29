@@ -205,13 +205,24 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
     setBusyFamily(family);
     setNotice(null);
     try {
-      const res = await updateAgentSlot(family, { source, channel });
+      const res = (await updateAgentSlot(family, { source, channel })) as {
+        success?: boolean;
+        mfaRequired?: boolean;
+        approvalRequired?: boolean;
+        message?: string;
+        slotsOverview?: typeof overview;
+        error?: string;
+      };
       if (res.mfaRequired) {
         requestMfaRetry({
           title: `Step-Up MFA: Update ${family.toUpperCase()} Agent Slot`,
           secretType: 'agent_slot_update',
           onVerified: () => void executeSlotUpdate(family, source, channel)
         });
+        return;
+      }
+      if (res.approvalRequired) {
+        setNotice(`⏳ ${res.message || `${family} agent slot update submitted for Dual-Control approval.`}`);
         return;
       }
       if (!res.success) {
@@ -235,7 +246,28 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
     setBusyFamily(family);
     setNotice(null);
     try {
-      const res = await pushAgentUpdates({ scopeTier: 'all', osFamily: family });
+      const res = (await pushAgentUpdates({ scopeTier: 'all', osFamily: family })) as {
+        success?: boolean;
+        mfaRequired?: boolean;
+        approvalRequired?: boolean;
+        message?: string;
+        queuedCount?: number;
+        liveDispatchedCount?: number;
+        skippedCount?: number;
+        error?: string;
+      };
+      if (res.mfaRequired) {
+        requestMfaRetry({
+          title: `Step-Up MFA: Push ${family.toUpperCase()} Agent Updates`,
+          secretType: 'agent_push',
+          onVerified: () => void executeSlotPush(family)
+        });
+        return;
+      }
+      if (res.approvalRequired) {
+        setNotice(`⏳ ${res.message || `${family} agent update push submitted for Dual-Control approval.`}`);
+        return;
+      }
       if (!res.success) {
         setNotice(`Failed pushing ${family} agent updates: ${res.error || 'Unknown error'}`);
         return;
@@ -255,13 +287,25 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
     setBusyFamily(slot.family);
     setNotice(null);
     try {
-      const res = await rollbackAgentSlot(slot.family, mode);
+      const res = (await rollbackAgentSlot(slot.family, mode)) as {
+        success?: boolean;
+        mfaRequired?: boolean;
+        approvalRequired?: boolean;
+        message?: string;
+        slotsOverview?: typeof overview;
+        activeVersion?: string;
+        error?: string;
+      };
       if (res.mfaRequired) {
         requestMfaRetry({
           title: `Step-Up MFA: Roll Back ${slot.label}`,
           secretType: 'agent_slot_rollback',
           onVerified: () => void executeSlotRollback(slot, mode)
         });
+        return;
+      }
+      if (res.approvalRequired) {
+        setNotice(`⏳ ${res.message || `${slot.label} rollback submitted for Dual-Control approval.`}`);
         return;
       }
       if (!res.success) {
@@ -294,18 +338,30 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
     setNotice(null);
     try {
       const base64Data = await readFileAsBase64(uploadFile);
-      const res = await uploadAgentSlotBundle(fam, {
+      const res = (await uploadAgentSlotBundle(fam, {
         base64Data,
         filename: uploadFile.name,
         version: uploadVersion.trim() || undefined,
         commit: uploadCommit.trim() || undefined
-      });
+      })) as {
+        success?: boolean;
+        mfaRequired?: boolean;
+        approvalRequired?: boolean;
+        message?: string;
+        slotsOverview?: typeof overview;
+        error?: string;
+      };
       if (res.mfaRequired) {
         requestMfaRetry({
           title: `Step-Up MFA: Upload ${fam.toUpperCase()} Agent Bundle`,
           secretType: 'agent_slot_upload',
           onVerified: () => void submitManualUpload()
         });
+        return;
+      }
+      if (res.approvalRequired) {
+        setUploadModalFamily(null);
+        setNotice(`⏳ ${res.message || `${fam} agent bundle upload submitted for Dual-Control approval.`}`);
         return;
       }
       if (!res.success) {

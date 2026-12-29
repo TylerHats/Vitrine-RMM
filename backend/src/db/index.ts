@@ -1301,10 +1301,23 @@ function initDevicesFtsSchema(): void {
         DELETE FROM devices_fts WHERE device_id = OLD.id;
       END;
 
+      DROP TRIGGER IF EXISTS devices_fts_au;
       CREATE TRIGGER IF NOT EXISTS devices_fts_au AFTER UPDATE OF
         hostname, ip_address, public_ip, mac_address, serial_number,
         manufacturer, model, os_version, logged_in_user, tags_json
-      ON devices BEGIN
+      ON devices
+      WHEN
+        OLD.hostname IS NOT NEW.hostname OR
+        OLD.ip_address IS NOT NEW.ip_address OR
+        OLD.public_ip IS NOT NEW.public_ip OR
+        OLD.mac_address IS NOT NEW.mac_address OR
+        OLD.serial_number IS NOT NEW.serial_number OR
+        OLD.manufacturer IS NOT NEW.manufacturer OR
+        OLD.model IS NOT NEW.model OR
+        OLD.os_version IS NOT NEW.os_version OR
+        OLD.logged_in_user IS NOT NEW.logged_in_user OR
+        OLD.tags_json IS NOT NEW.tags_json
+      BEGIN
         DELETE FROM devices_fts WHERE device_id = OLD.id;
         INSERT INTO devices_fts (
           device_id, hostname, ip_address, public_ip, mac_address, serial_number,
@@ -2343,6 +2356,10 @@ export function runDatabaseMigrations() {
     'CREATE INDEX IF NOT EXISTS idx_policies_tier_target ON policies(tier, target_id)',
     'CREATE INDEX IF NOT EXISTS idx_laps_pending_exp ON laps_vault(rotation_pending_online, expires_at)',
     'CREATE INDEX IF NOT EXISTS idx_backup_jobs_started_status ON device_backup_jobs(started_at, status)',
+    'CREATE INDEX IF NOT EXISTS idx_software_inv_cve_hot ON software_inventory(cve_check_status, cve_count, highest_cvss DESC)',
+    "CREATE INDEX IF NOT EXISTS idx_patches_open_cvss ON patches(cvss_score DESC) WHERE status != 'Installed' AND COALESCE(is_blacklisted, 0) = 0 AND COALESCE(cvss_score, 0) > 0",
+    'CREATE INDEX IF NOT EXISTS idx_hardware_history_unack ON hardware_history(timestamp DESC) WHERE COALESCE(acknowledged, 0) = 0',
+    'CREATE INDEX IF NOT EXISTS idx_network_history_drift ON network_history(connected_at DESC) WHERE is_flagged_drift = 1 AND disconnected_at IS NULL',
     'CREATE INDEX IF NOT EXISTS idx_psa_ext_lookup ON psa_tickets(external_provider, external_ticket_id, updated_at)',
     'CREATE INDEX IF NOT EXISTS idx_soft_inv_lower_name ON software_inventory(LOWER(name))',
     'CREATE INDEX IF NOT EXISTS idx_net_app_tenant_ip ON network_appliances(tenant_id, ip_address)',
@@ -2379,6 +2396,9 @@ export function runDatabaseMigrations() {
       // Non-fatal if already present
     }
   }
+  try {
+    db.exec("UPDATE device_telemetry_history SET recorded_at = REPLACE(recorded_at, ' ', 'T') || 'Z' WHERE recorded_at LIKE '% %'");
+  } catch {}
 
   // Synchronize runtime binary version/commit and migrate plaintext secrets to AES-256-GCM vault
   migrateSecretsAndRuntimeMetadata();

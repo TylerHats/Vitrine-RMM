@@ -35,6 +35,7 @@ inline std::string runSimpleCmd(const std::string& cmd, int timeoutMs = 4000) {
     return out;
   }
   if (pid == 0) {
+    ::signal(SIGPIPE, SIG_DFL);
     ::setpgid(0, 0);
     ::dup2(pfd[1], STDOUT_FILENO);
     closeAllFdsFrom(STDERR_FILENO + 1);

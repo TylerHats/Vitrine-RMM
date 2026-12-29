@@ -97,9 +97,16 @@ export const DeviceComplianceJitTab: React.FC<DeviceComplianceJitTabProps> = ({
 
   useEffect(() => {
     if (!hasLiveGrantOrQueuedRun) return;
-    const countdownTimer = window.setInterval(() => setNowMs(Date.now()), 5000);
+    let inFlight = false;
+    const countdownTimer = window.setInterval(() => {
+      if (!document.hidden) setNowMs(Date.now());
+    }, 5000);
     const pollTimer = window.setInterval(() => {
-      void refreshAll();
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      void refreshAll().finally(() => {
+        inFlight = false;
+      });
     }, 8000);
     return () => {
       window.clearInterval(countdownTimer);

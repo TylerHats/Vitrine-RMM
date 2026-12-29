@@ -94,6 +94,7 @@ struct PosixPtySession {
   pthread_t readerThread{};
   bool hasThread = false;
   std::atomic<bool> closed{false};
+  std::atomic<bool> exited{false};
 };
 
 inline void posixPtySendSafe(PosixPtySession* s, const std::string& json) {
@@ -136,6 +137,7 @@ inline void* posixPtyReaderProc(void* arg) {
     }
   }
   posixPtySendSafe(s, "{\"type\":\"pty_exit\",\"ptyId\":\"" + jsonEscape(s->ptyId) + "\",\"reason\":\"Shell process exited\"}");
+  s->exited.store(true);
   return nullptr;
 }
 
@@ -145,7 +147,12 @@ class PosixPtyManager {
 
   void open(const std::string& ptyId, const std::string& shell, const std::string& runAs, int cols, int rows, WsClient* ws) {
     if (ptyId.empty() || !ws) return;
+    reapExited();
     close(ptyId);
+    if (sessions_.size() >= 16) {
+      ws->sendText("{\"type\":\"pty_exit\",\"ptyId\":\"" + jsonEscape(ptyId) + "\",\"reason\":\"Too many active PTY sessions\"}");
+      return;
+    }
 
     bool wantUser = (toLowerAscii(runAs) == "user");
     bool dropPrivs = false;
@@ -270,6 +277,7 @@ class PosixPtyManager {
       return;
     }
     if (pid == 0) {
+      ::signal(SIGPIPE, SIG_DFL);
       ::close(mfd);
       ::setsid();
       int sfdFlags = O_RDWR;
@@ -360,11 +368,23 @@ class PosixPtyManager {
   }
 
   void close(const std::string& ptyId) {
+    reapExited();
     for (size_t i = 0; i < sessions_.size(); i++) {
       if (sessions_[i]->ptyId == ptyId) {
         destroySession(sessions_[i]);
         sessions_.erase(sessions_.begin() + i);
         break;
+      }
+    }
+  }
+
+  void reapExited() {
+    for (size_t i = 0; i < sessions_.size();) {
+      if (sessions_[i]->exited.load()) {
+        destroySession(sessions_[i]);
+        sessions_.erase(sessions_.begin() + i);
+      } else {
+        ++i;
       }
     }
   }

@@ -764,3 +764,50 @@ test('11. Round 2 security regressions: passkey discoverable login, orphaned hol
     await app.close();
   }
 });
+
+test('12. Round 3 regressions: daily retention SQL columns, CIRA Duplex backpressure, SCIM audit details', async () => {
+  const { CiraChannel } = await import('../src/services/amt/mpsServer.js');
+  const { EventEmitter } = await import('node:events');
+
+  // 1) All retention DELETE statements reference valid schema columns (no no-such-column errors)
+  const retentionSqls = [
+    "DELETE FROM agent_tasks WHERE status IN ('completed', 'failed') AND datetime(created_at) <= datetime('now', '-30 days')",
+    "DELETE FROM script_executions WHERE datetime(executed_at) <= datetime('now', '-90 days')",
+    "DELETE FROM alert_incidents WHERE status = 'resolved' AND resolved_at IS NOT NULL AND datetime(resolved_at) <= datetime('now', '-90 days')",
+    "DELETE FROM quicksupport_sessions WHERE status != 'waiting' AND datetime(created_at) <= datetime('now', '-30 days')",
+    "DELETE FROM guest_access_grants WHERE datetime(expires_at) <= datetime('now', '-30 days')",
+    "DELETE FROM remote_consent_requests WHERE status != 'pending' AND datetime(created_at) <= datetime('now', '-30 days')",
+    "DELETE FROM installer_audit_log WHERE datetime(downloaded_at) <= datetime('now', '-180 days')",
+    "DELETE FROM notifications WHERE datetime(created_at) <= datetime('now', '-90 days')",
+    "DELETE FROM network_history WHERE disconnected_at IS NOT NULL AND datetime(disconnected_at) <= datetime('now', '-90 days')",
+    "DELETE FROM hardware_history WHERE COALESCE(acknowledged, 0) = 1 AND datetime(timestamp) <= datetime('now', '-180 days')",
+    "DELETE FROM remediation_logs WHERE datetime(executed_at) <= datetime('now', '-90 days')",
+    "DELETE FROM user_email_tokens WHERE datetime(expires_at) <= datetime('now', '-7 days')",
+    "DELETE FROM osv_query_cache WHERE datetime(checked_at) <= datetime('now', '-30 days')",
+    "DELETE FROM osv_vuln_cache WHERE datetime(fetched_at) <= datetime('now', '-90 days')",
+    "DELETE FROM approval_requests WHERE status != 'pending' AND datetime(created_at) <= datetime('now', '-180 days')",
+    "DELETE FROM device_banner_acks WHERE datetime(created_at) <= datetime('now', '-90 days')"
+  ];
+  for (const sql of retentionSqls) {
+    assert.doesNotThrow(() => dbMod.db.prepare(sql), `Retention SQL failed to prepare: ${sql}`);
+  }
+
+  // 2) CiraChannel.onceDrainOrClose waits for drain instead of erroring on backpressure
+  const mockSock: any = new EventEmitter();
+  mockSock.destroyed = false;
+  mockSock.write = () => false; // simulate backpressure
+  const ch = new CiraChannel(1, mockSock);
+  let drainErr: Error | null | undefined = undefined;
+  ch.onceDrainOrClose((err) => {
+    drainErr = err ?? null;
+  });
+  assert.equal(drainErr, undefined);
+  mockSock.emit('drain');
+  assert.equal(drainErr, null);
+
+  // 3) No "[object Object]" in SCIM role sync audit logs
+  const badAudit = dbMod.db
+    .prepare("SELECT COUNT(*) as c FROM audit_logs WHERE action = 'SCIM Role Synced' AND details LIKE '%[object Object]%'")
+    .get() as { c: number };
+  assert.equal(badAudit.c, 0);
+});

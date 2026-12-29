@@ -74,6 +74,32 @@ export class CiraChannel extends EventEmitter {
     }
   }
 
+  public isClosed(): boolean {
+    return this.closed || this.socket.destroyed;
+  }
+
+  public onceDrainOrClose(cb: (err?: Error | null) => void): void {
+    if (this.isClosed()) {
+      cb(new Error('CIRA channel closed'));
+      return;
+    }
+    let settled = false;
+    const onDrain = () => {
+      if (settled) return;
+      settled = true;
+      this.removeListener('close', onClose);
+      cb(null);
+    };
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      this.socket.removeListener('drain', onDrain);
+      cb(new Error('CIRA channel closed'));
+    };
+    this.socket.once('drain', onDrain);
+    this.once('close', onClose);
+  }
+
   public writeData(data: Buffer): boolean {
     if (this.closed || this.socket.destroyed) return false;
     const pkt = Buffer.allocUnsafe(9 + data.length);
@@ -801,8 +827,16 @@ export async function connectAmtPort(
       const duplex = new stream.Duplex({
         read() {},
         write(chunk, _enc, cb) {
+          if (ch.isClosed()) {
+            cb(new Error('CIRA channel closed'));
+            return;
+          }
           const ok = ch.writeData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          cb(ok ? null : new Error('CIRA channel closed'));
+          if (ok) {
+            cb(null);
+          } else {
+            ch.onceDrainOrClose(cb);
+          }
         },
         destroy(_err, cb) {
           ch.close();

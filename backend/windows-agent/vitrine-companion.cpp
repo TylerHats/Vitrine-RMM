@@ -1789,6 +1789,7 @@ static bool executeSingleAgentTask(
         return true;
       }
       std::wstring stageDirUsed;
+      HANDLE stagedLockHandle = INVALID_HANDLE_VALUE;
       {
         std::wstring progData = getEnvVar(L"ProgramData");
         if (progData.empty())
@@ -1828,8 +1829,19 @@ static bool executeSingleAgentTask(
               "", allowSelfSigned, ws);
           return true;
         }
+        // Hold a read-only handle with FILE_SHARE_READ only so no write/delete/swap can occur
+        // between SHA-256 verification and CreateProcessWithLogonW execution.
+        stagedLockHandle = CreateFileW(
+            stagedExe.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
         std::string stagedSha256;
-        if (computeFileSha256HexNoReparseWin(stagedExe, stagedSha256) &&
+        if (stagedLockHandle != INVALID_HANDLE_VALUE &&
+            computeFileSha256HexNoReparseWin(stagedExe, stagedSha256) &&
             stagedSha256 == origSha256 &&
             applySddlToPath(stagedExe, execOnlySddl) &&
             applySddlToPath(stageDir, execOnlySddl)) {
@@ -1837,6 +1849,10 @@ static bool executeSingleAgentTask(
           exePath[MAX_PATH - 1] = 0;
           stageDirUsed = stageDir;
         } else {
+          if (stagedLockHandle != INVALID_HANDLE_VALUE) {
+            CloseHandle(stagedLockHandle);
+            stagedLockHandle = INVALID_HANDLE_VALUE;
+          }
           cleanupElevatedStagingDirWin(stageDir);
           if (psd) LocalFree(psd);
           secureZeroString(admPass);
@@ -1887,6 +1903,10 @@ static bool executeSingleAgentTask(
           CREATE_NO_WINDOW, nullptr, safeCwd.c_str(), &si, &pi);
       DWORD winErr = ok ? 0 : GetLastError();
       secureZeroWString(wPass);
+      if (stagedLockHandle != INVALID_HANDLE_VALUE) {
+        CloseHandle(stagedLockHandle);
+        stagedLockHandle = INVALID_HANDLE_VALUE;
+      }
       if (!ok) {
         cleanupElevatedStagingDirWin(stageDirUsed);
         sendTaskResultDual(

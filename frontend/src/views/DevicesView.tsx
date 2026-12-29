@@ -915,10 +915,14 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   };
 
   const handleBreakGlassExportSuccess = async () => {
-    const res = await exportBreakGlassSheet({
+    const res = (await exportBreakGlassSheet({
       tenantId: selectedTenantId === 'all' ? undefined : selectedTenantId,
       includeArchived: true
-    });
+    })) as { entries?: typeof breakGlassRows; approvalRequired?: boolean; message?: string };
+    if (res.approvalRequired) {
+      showBulkStatus(`⏳ ${res.message || 'Break-glass export submitted for Dual-Control approval.'}`);
+      return;
+    }
     if (res.entries) {
       setBreakGlassRows(res.entries);
     }
@@ -1094,8 +1098,15 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       variant: 'warning',
       onConfirm: async () => {
         try {
-          const res = await offboardTenant(selectedTenantId, { mode: 'archive_client', reason: 'Client archived by Super Admin' });
-          if (res.success !== false) {
+          const res = (await offboardTenant(selectedTenantId, { mode: 'archive_client', reason: 'Client archived by Super Admin' })) as {
+            success?: boolean;
+            approvalRequired?: boolean;
+            message?: string;
+            error?: string;
+          };
+          if (res.approvalRequired) {
+            showBulkStatus(`⏳ ${res.message || 'Client archive submitted for Dual-Control approval.'}`);
+          } else if (res.success !== false) {
             showBulkStatus(res.message || 'Client organization archived.');
             onRefreshFleet?.();
           } else {
@@ -1117,8 +1128,15 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       variant: 'danger',
       onConfirm: async () => {
         try {
-          const res = await deleteTenant(selectedTenantId);
-          if (res.success !== false) {
+          const res = (await deleteTenant(selectedTenantId)) as {
+            success?: boolean;
+            approvalRequired?: boolean;
+            message?: string;
+            error?: string;
+          };
+          if (res.approvalRequired) {
+            showBulkStatus(`⏳ ${res.message || 'Client deletion submitted for Dual-Control approval.'}`);
+          } else if (res.success !== false) {
             showBulkStatus('Client organization removed.');
             onTenantChange('all');
             onRefreshFleet?.();

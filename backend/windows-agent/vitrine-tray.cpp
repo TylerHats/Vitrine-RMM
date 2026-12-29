@@ -800,11 +800,25 @@ static void openSupportChatModal() {
   SetFocus(state.hEdit);
 
   MSG m{};
-  while (!state.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+  bool gotQuit = false;
+  while (!state.done) {
+    BOOL gm = GetMessageW(&m, nullptr, 0, 0);
+    if (gm == 0) {
+      gotQuit = true;
+      break;
+    }
+    if (gm < 0) break;
     if (!IsDialogMessageW(hDlg, &m)) {
       TranslateMessage(&m);
       DispatchMessageW(&m);
     }
+  }
+  if (IsWindow(hDlg)) {
+    SetWindowLongPtrW(hDlg, GWLP_USERDATA, 0);
+    DestroyWindow(hDlg);
+  }
+  if (gotQuit) {
+    PostQuitMessage(static_cast<int>(m.wParam));
   }
   if (state.hFont) DeleteObject(state.hFont);
   if (state.hBgBrush) DeleteObject(state.hBgBrush);
@@ -1047,11 +1061,25 @@ static void openThemedInfoModal(
   if (state.hOk) SetFocus(state.hOk);
 
   MSG m{};
-  while (!state.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+  bool gotQuit = false;
+  while (!state.done) {
+    BOOL gm = GetMessageW(&m, nullptr, 0, 0);
+    if (gm == 0) {
+      gotQuit = true;
+      break;
+    }
+    if (gm < 0) break;
     if (!IsDialogMessageW(hDlg, &m)) {
       TranslateMessage(&m);
       DispatchMessageW(&m);
     }
+  }
+  if (IsWindow(hDlg)) {
+    SetWindowLongPtrW(hDlg, GWLP_USERDATA, 0);
+    DestroyWindow(hDlg);
+  }
+  if (gotQuit) {
+    PostQuitMessage(static_cast<int>(m.wParam));
   }
   if (state.hTitleFont) DeleteObject(state.hTitleFont);
   if (state.hBodyFont) DeleteObject(state.hBodyFont);
@@ -1656,11 +1684,25 @@ static void openInteractiveBannerModal(const JsonVal& p, const std::string& ttyp
   else if (state.hDismiss) SetFocus(state.hDismiss);
 
   MSG m{};
-  while (!state.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+  bool gotQuit = false;
+  while (!state.done) {
+    BOOL gm = GetMessageW(&m, nullptr, 0, 0);
+    if (gm == 0) {
+      gotQuit = true;
+      break;
+    }
+    if (gm < 0) break;
     if (!IsDialogMessageW(hDlg, &m)) {
       TranslateMessage(&m);
       DispatchMessageW(&m);
     }
+  }
+  if (IsWindow(hDlg)) {
+    SetWindowLongPtrW(hDlg, GWLP_USERDATA, 0);
+    DestroyWindow(hDlg);
+  }
+  if (gotQuit) {
+    PostQuitMessage(static_cast<int>(m.wParam));
   }
   if (state.hTitleFont) DeleteObject(state.hTitleFont);
   if (state.hBodyFont) DeleteObject(state.hBodyFont);
@@ -1931,11 +1973,25 @@ static void openRemoteConsentModal(const JsonVal& p) {
   SetFocus(state.hDeny);
 
   MSG m{};
-  while (!state.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
+  bool gotQuit = false;
+  while (!state.done) {
+    BOOL gm = GetMessageW(&m, nullptr, 0, 0);
+    if (gm == 0) {
+      gotQuit = true;
+      break;
+    }
+    if (gm < 0) break;
     if (!IsDialogMessageW(hDlg, &m)) {
       TranslateMessage(&m);
       DispatchMessageW(&m);
     }
+  }
+  if (IsWindow(hDlg)) {
+    SetWindowLongPtrW(hDlg, GWLP_USERDATA, 0);
+    DestroyWindow(hDlg);
+  }
+  if (gotQuit) {
+    PostQuitMessage(static_cast<int>(m.wParam));
   }
   if (state.hTitleFont) DeleteObject(state.hTitleFont);
   if (state.hBodyFont) DeleteObject(state.hBodyFont);

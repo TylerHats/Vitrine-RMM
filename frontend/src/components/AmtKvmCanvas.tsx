@@ -402,8 +402,8 @@ const AmtKvmSession: React.FC<AmtKvmCanvasProps & { onRetry: () => void }> = ({
             return;
           } else if (phase === 'server_init') {
             if (rxBuf.length < 24) return;
-            serverInitPendingW = readU16BE(rxBuf, 0);
-            serverInitPendingH = readU16BE(rxBuf, 2);
+            serverInitPendingW = Math.max(1, Math.min(8192, readU16BE(rxBuf, 0)));
+            serverInitPendingH = Math.max(1, Math.min(8192, readU16BE(rxBuf, 2)));
             serverInitNameLen = readU32BE(rxBuf, 20);
             if (serverInitNameLen > MAX_RFB_MSG_LEN) {
               setStatus((p) => ({ ...p, state: 'error', hasFramebuffer: false, detail: 'RFB desktop name exceeded size limit.' }));

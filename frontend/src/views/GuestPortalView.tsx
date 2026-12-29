@@ -195,7 +195,10 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
 
   useEffect(() => {
     if (!hasActiveGrant || authRequired || isExpired || error) return;
+    let inFlight = false;
     const pollInterval = setInterval(async () => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
       try {
         const res = await fetchGuestPortal(grantId);
         if (res.authRequired) {
@@ -215,6 +218,8 @@ export const GuestPortalView: React.FC<GuestPortalViewProps> = ({ grantId }) => 
         setDevices(res.devices || []);
       } catch {
         // Ignore transient network hiccups during background poll
+      } finally {
+        inFlight = false;
       }
     }, 20000);
 

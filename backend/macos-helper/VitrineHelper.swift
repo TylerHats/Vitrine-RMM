@@ -410,7 +410,10 @@ final class MacPrivacyController {
       return false
     }
     let uid = getuid()
-    if resolved.hasPrefix("/tmp/vt-cap-\(uid)/") || resolved.hasPrefix("/private/tmp/vt-cap-\(uid)/") {
+    if resolved.hasPrefix("/tmp/vt-cap-\(uid)/") ||
+       resolved.hasPrefix("/private/tmp/vt-cap-\(uid)/") ||
+       resolved.hasPrefix("/var/run/vitrine-cap-\(uid)/") ||
+       resolved.hasPrefix("/private/var/run/vitrine-cap-\(uid)/") {
       return true
     }
     if resolved.hasPrefix("/Library/Application Support/") {
@@ -663,6 +666,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
   }
 
   func applyControl(fps: Int?, maxWidth: Int?, quality: Int?, monitorIndex: Int?, codec: String? = nil, forceKey: Bool = false, showCursor: Bool? = nil) {
+    var vtToInvalidate: VTCompressionSession?
     stopLock.lock()
     if stopped {
       stopLock.unlock()
@@ -678,7 +682,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
         useH264Codec = want
         forceH264Keyframe = true
         if !want, let vt = vtSession {
-          VTCompressionSessionInvalidate(vt)
+          vtToInvalidate = vt
           vtSession = nil
           vtWidth = 0
           vtHeight = 0
@@ -713,6 +717,12 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
       activeDisplayId = cgIds[idx]
     }
     stopLock.unlock()
+
+    if let oldVt = vtToInvalidate {
+      writeQueue.async {
+        VTCompressionSessionInvalidate(oldVt)
+      }
+    }
 
     guard let streamRef = sc else { return }
     let srcW = max(64, Int(chosenDisplay?.width ?? 1920))
@@ -1276,6 +1286,10 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     fallbackStarted = true
     let sc = self.stream
     self.stream = nil
+    let oldVt = self.vtSession
+    self.vtSession = nil
+    self.vtWidth = 0
+    self.vtHeight = 0
     let curMon = self.selectedMonitorIndex
     stopLock.unlock()
 
@@ -1289,6 +1303,9 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
 
     sc?.stopCapture { _ in }
     writeQueue.async { [weak self] in
+      if let vt = oldVt {
+        VTCompressionSessionInvalidate(vt)
+      }
       guard let self = self else { return }
       while !self.isStoppedNow() {
         self.stopLock.lock()
@@ -1469,8 +1486,9 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
 
     if !nonBlack {
       stopLock.lock()
+      let alreadyDelivered = hasDeliveredValidScFrame
       blackFrameCount += 1
-      let shouldFallback = (blackFrameCount >= 2)
+      let shouldFallback = (!alreadyDelivered && blackFrameCount >= 2)
       stopLock.unlock()
       if shouldFallback {
         switchToCoreGraphicsFallback()
@@ -1479,6 +1497,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     }
 
     stopLock.lock()
+    blackFrameCount = 0
     hasDeliveredValidScFrame = true
     stopLock.unlock()
     if wantH264 && (w & 1) == 0 && (h & 1) == 0 && sendPixelBufferH264(pixBuf, width: w, height: h) {
@@ -2108,10 +2127,11 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
 
     let uid = getuid()
     let privCapPrefix = "/private/tmp/vt-cap-\(uid)/"
+    let varRunCapPrefix = "/private/var/run/vitrine-cap-\(uid)/"
     let sockUrl = URL(fileURLWithPath: sockPath)
     let resolvedSock = sockUrl.deletingLastPathComponent().resolvingSymlinksInPath().path + "/" + sockUrl.lastPathComponent
     guard sockPath.utf8.count < 100,
-          resolvedSock.hasPrefix(privCapPrefix) else {
+          (resolvedSock.hasPrefix(privCapPrefix) || resolvedSock.hasPrefix(varRunCapPrefix)) else {
       return
     }
 

@@ -96,7 +96,26 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
   const handleSwitchChannel = async (targetChannel: 'stable' | 'alpha') => {
     setChannelGuardrailError(null);
     try {
-      const res = await setUpdaterChannel(targetChannel);
+      const res = (await setUpdaterChannel(targetChannel)) as {
+        success?: boolean;
+        mfaRequired?: boolean;
+        approvalRequired?: boolean;
+        message?: string;
+        blockedByCommitGuard?: boolean;
+        error?: string;
+      };
+      if (res.mfaRequired) {
+        requestMfaRetry({
+          title: 'Step-Up MFA: Change Update Channel',
+          secretType: 'system_settings',
+          onVerified: () => handleSwitchChannel(targetChannel)
+        });
+        return;
+      }
+      if (res.approvalRequired) {
+        setUpdaterNotice(`⏳ ${res.message || 'Channel switch submitted for Dual-Control approval.'}`);
+        return;
+      }
       if (!res.success || res.blockedByCommitGuard) {
         setChannelGuardrailError(
           res.error ||
@@ -208,13 +227,26 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
     setRollingBack(true);
     setUpdaterNotice(null);
     try {
-      const res = await rollbackSystemUpdate();
+      const res = (await rollbackSystemUpdate()) as {
+        success?: boolean;
+        mfaRequired?: boolean;
+        approvalRequired?: boolean;
+        message?: string;
+        rolledBackToCommit?: string;
+        backupRestored?: boolean;
+        backupId?: string;
+        error?: string;
+      };
       if (res.mfaRequired) {
         requestMfaRetry({
           title: 'Step-Up MFA: Roll Back Server Update',
           secretType: 'system_rollback',
           onVerified: () => executeManualRollback()
         });
+        return;
+      }
+      if (res.approvalRequired) {
+        setUpdaterNotice(`⏳ ${res.message || 'Server rollback submitted for Dual-Control approval.'}`);
         return;
       }
       if (res.success) {
@@ -320,13 +352,25 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
         !formData.backup_encryption_passphrase.includes('••••')
           ? formData.backup_encryption_passphrase
           : undefined;
-      const res = await restoreSystemBackup(backupId, resolutionOption, customPassphrase);
+      const res = (await restoreSystemBackup(backupId, resolutionOption, customPassphrase)) as {
+        success?: boolean;
+        mfaRequired?: boolean;
+        approvalRequired?: boolean;
+        requiresResolution?: boolean;
+        compatibility?: { backupSchemaVersion: number; targetSoftwareSchemaVersion: number; message: string };
+        message?: string;
+        error?: string;
+      };
       if (res.mfaRequired) {
         requestMfaRetry({
           title: 'Step-Up MFA: Full System Backup Restoration',
           secretType: 'system_backup_restore',
           onVerified: () => executeRestore(backupId, resolutionOption)
         });
+        return;
+      }
+      if (res.approvalRequired) {
+        setBackupNotice(`⏳ ${res.message || 'Backup restore submitted for Dual-Control approval.'}`);
         return;
       }
       if (res.requiresResolution && res.compatibility) {

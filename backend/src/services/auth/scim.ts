@@ -327,9 +327,13 @@ function syncUserRoleFromScimGroups(userId: string): void {
   if (res.change) {
     revokeUserSessions(userId);
     bumpAuthEpoch();
+    const changeSummary =
+      typeof res.change === 'string'
+        ? res.change
+        : `role ${res.change.fromRole} -> ${res.change.toRole}, tenant ${res.change.fromTenant || 'none'} -> ${res.change.toTenant || 'none'}${res.change.rule ? ` (rule: ${res.change.rule})` : ''}`;
     db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, 'scim-provisioning', 'SCIM Role Synced', ?)`).run(
       `aud-scim-role-${crypto.randomUUID()}`,
-      `Updated role/tenant for '${userRow.username}' via SCIM 2.0 group sync (${res.change}) and revoked active sessions.`
+      `Updated role/tenant for '${userRow.username}' via SCIM 2.0 group sync (${changeSummary}) and revoked active sessions.`
     );
   }
 }

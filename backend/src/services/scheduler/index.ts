@@ -463,15 +463,29 @@ export async function runMaintenanceAndLifecycleTick(options?: {
     }
     if (nowMs - lastDailyOpsPruneMs >= 24 * 3600_000) {
       lastDailyOpsPruneMs = nowMs;
-      try {
-        db.prepare("DELETE FROM agent_tasks WHERE status IN ('completed', 'failed') AND datetime(created_at) <= datetime('now', '-30 days')").run();
-        db.prepare("DELETE FROM script_executions WHERE datetime(created_at) <= datetime('now', '-90 days')").run();
-        db.prepare("DELETE FROM alert_incidents WHERE status = 'resolved' AND resolved_at IS NOT NULL AND datetime(resolved_at) <= datetime('now', '-90 days')").run();
-        db.prepare("DELETE FROM quicksupport_sessions WHERE status != 'waiting' AND datetime(created_at) <= datetime('now', '-30 days')").run();
-        db.prepare("DELETE FROM guest_access_grants WHERE datetime(expires_at) <= datetime('now', '-30 days')").run();
-        db.prepare("DELETE FROM remote_consent_requests WHERE status != 'pending' AND datetime(created_at) <= datetime('now', '-30 days')").run();
-        db.prepare("DELETE FROM installer_audit_log WHERE datetime(created_at) <= datetime('now', '-180 days')").run();
-      } catch {}
+      const safePrune = (label: string, sql: string) => {
+        try {
+          db.prepare(sql).run();
+        } catch (err) {
+          console.warn(`[Scheduler] Daily retention prune failed for ${label}:`, err instanceof Error ? err.message : err);
+        }
+      };
+      safePrune('agent_tasks', "DELETE FROM agent_tasks WHERE status IN ('completed', 'failed') AND datetime(created_at) <= datetime('now', '-30 days')");
+      safePrune('script_executions', "DELETE FROM script_executions WHERE datetime(executed_at) <= datetime('now', '-90 days')");
+      safePrune('alert_incidents', "DELETE FROM alert_incidents WHERE status = 'resolved' AND resolved_at IS NOT NULL AND datetime(resolved_at) <= datetime('now', '-90 days')");
+      safePrune('quicksupport_sessions', "DELETE FROM quicksupport_sessions WHERE status != 'waiting' AND datetime(created_at) <= datetime('now', '-30 days')");
+      safePrune('guest_access_grants', "DELETE FROM guest_access_grants WHERE datetime(expires_at) <= datetime('now', '-30 days')");
+      safePrune('remote_consent_requests', "DELETE FROM remote_consent_requests WHERE status != 'pending' AND datetime(created_at) <= datetime('now', '-30 days')");
+      safePrune('installer_audit_log', "DELETE FROM installer_audit_log WHERE datetime(downloaded_at) <= datetime('now', '-180 days')");
+      safePrune('notifications', "DELETE FROM notifications WHERE datetime(created_at) <= datetime('now', '-90 days')");
+      safePrune('network_history', "DELETE FROM network_history WHERE disconnected_at IS NOT NULL AND datetime(disconnected_at) <= datetime('now', '-90 days')");
+      safePrune('hardware_history', "DELETE FROM hardware_history WHERE COALESCE(acknowledged, 0) = 1 AND datetime(timestamp) <= datetime('now', '-180 days')");
+      safePrune('remediation_logs', "DELETE FROM remediation_logs WHERE datetime(executed_at) <= datetime('now', '-90 days')");
+      safePrune('user_email_tokens', "DELETE FROM user_email_tokens WHERE datetime(expires_at) <= datetime('now', '-7 days')");
+      safePrune('osv_query_cache', "DELETE FROM osv_query_cache WHERE datetime(checked_at) <= datetime('now', '-30 days')");
+      safePrune('osv_vuln_cache', "DELETE FROM osv_vuln_cache WHERE datetime(fetched_at) <= datetime('now', '-90 days')");
+      safePrune('approval_requests', "DELETE FROM approval_requests WHERE status != 'pending' AND datetime(created_at) <= datetime('now', '-180 days')");
+      safePrune('device_banner_acks', "DELETE FROM device_banner_acks WHERE datetime(created_at) <= datetime('now', '-90 days')");
     }
   } catch {}
 

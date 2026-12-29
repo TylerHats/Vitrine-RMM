@@ -158,14 +158,27 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
     const user = request.auth?.user;
     const isGlobalUser = getAllowedTenantIds(user) === null;
     const rows = db.prepare('SELECT * FROM guest_access_grants ORDER BY created_at DESC').all() as any[];
-    const visible = rows.filter((g) => {
-      const devIds = safeJsonParse<string[]>(g.device_ids_json, []);
+    const grantDeviceIds = rows.map((g) => safeJsonParse<string[]>(g.device_ids_json, []));
+    const allDevIds = Array.from(new Set(grantDeviceIds.flat().filter(Boolean)));
+    const devTenantMap = new Map<string, string>();
+    if (allDevIds.length > 0) {
+      const CHUNK = 500;
+      for (let i = 0; i < allDevIds.length; i += CHUNK) {
+        const slice = allDevIds.slice(i, i + CHUNK);
+        const ph = slice.map(() => '?').join(',');
+        const found = db
+          .prepare(`SELECT id, tenant_id FROM devices WHERE id IN (${ph})`)
+          .all(...slice) as Array<{ id: string; tenant_id: string }>;
+        for (const d of found) {
+          devTenantMap.set(d.id, d.tenant_id);
+        }
+      }
+    }
+    const visible = rows.filter((_g, idx) => {
+      const devIds = grantDeviceIds[idx];
       if (devIds.length === 0) return isGlobalUser;
-      const placeholders = devIds.map(() => '?').join(',');
-      const devs = db
-        .prepare(`SELECT tenant_id FROM devices WHERE id IN (${placeholders})`)
-        .all(...devIds) as Array<{ tenant_id: string }>;
-      return devs.length > 0 && devs.every((d) => canUserAccessTenant(user, d.tenant_id));
+      const tenants = devIds.map((id) => devTenantMap.get(id)).filter((t): t is string => Boolean(t));
+      return tenants.length > 0 && tenants.every((tid) => canUserAccessTenant(user, tid));
     });
     return visible.map(formatGuestGrantForAdmin);
   });

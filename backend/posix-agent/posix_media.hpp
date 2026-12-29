@@ -3030,11 +3030,25 @@ finally:
     if (pid > 0) {
       writeFdAll(pfd[1], text.data(), text.size());
       ::close(pfd[1]);
+      bool reaped = false;
       for (int i = 0; i < 20; ++i) {
         int st = 0;
         pid_t r = ::waitpid(pid, &st, WNOHANG);
-        if (r == pid || r < 0) break;
+        if (r == pid || r < 0) { reaped = true; break; }
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      }
+      if (!reaped) {
+        ::kill(pid, SIGTERM);
+        int st = 0;
+        for (int i = 0; i < 10; ++i) {
+          pid_t r = ::waitpid(pid, &st, WNOHANG);
+          if (r == pid || r < 0) { reaped = true; break; }
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (!reaped) {
+          ::kill(pid, SIGKILL);
+          ::waitpid(pid, &st, 0);
+        }
       }
     } else {
       ::close(pfd[1]);
@@ -3533,22 +3547,29 @@ finally:
         }
         uid_t sockUid = asConsole ? cUid : ::geteuid();
         std::string capDir = "/tmp/vt-cap-" + std::to_string(static_cast<unsigned long>(sockUid));
-        macCapDir = capDir;
+        std::string fallbackCapDir = "/var/run/vitrine-cap-" + std::to_string(static_cast<unsigned long>(sockUid));
         macAsConsole = asConsole;
         macConsoleUid = cUid;
         macConsoleGid = cGid;
-        bool capDirOk = false;
-        if (::mkdir(capDir.c_str(), 0755) == 0 || errno == EEXIST) {
-          int capDfd = ::open(capDir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-          if (capDfd >= 0) {
-            struct stat dst{};
-            if (::fstat(capDfd, &dst) == 0 && S_ISDIR(dst.st_mode) && dst.st_uid == ::geteuid()) {
-              ::fchmod(capDfd, 0755);
-              capDirOk = true;
+        auto tryPrepareCapDir = [&](const std::string& dir) -> bool {
+          if (::mkdir(dir.c_str(), 0755) == 0 || errno == EEXIST) {
+            int capDfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            if (capDfd >= 0) {
+              struct stat dst{};
+              bool ok = (::fstat(capDfd, &dst) == 0 && S_ISDIR(dst.st_mode) && dst.st_uid == ::geteuid());
+              if (ok) ::fchmod(capDfd, 0755);
+              ::close(capDfd);
+              return ok;
             }
-            ::close(capDfd);
           }
+          return false;
+        };
+        bool capDirOk = tryPrepareCapDir(capDir);
+        if (!capDirOk && ::geteuid() == 0) {
+          capDir = fallbackCapDir;
+          capDirOk = tryPrepareCapDir(capDir);
         }
+        macCapDir = capDir;
         if (capDirOk) {
           for (int laAttempt = 0; laAttempt < 2 && !stopReq && wsPtr && wsPtr->connected; ++laAttempt) {
             std::string shortSid = sanitizeId(sid, "s", 16);

@@ -1489,10 +1489,49 @@ inline bool applySddlToPath(const std::wstring& path, const wchar_t* sddl) {
 
 inline bool isSafeDirectoryNoReparse(const std::wstring& path) {
   if (path.empty()) return false;
-  DWORD attrs = GetFileAttributesW(path.c_str());
-  return attrs != INVALID_FILE_ATTRIBUTES &&
-         (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-         (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+  DWORD fullLen = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+  if (fullLen == 0) return false;
+  std::wstring fullBuf(fullLen, L'\0');
+  DWORD gotFull = GetFullPathNameW(path.c_str(), fullLen, &fullBuf[0], nullptr);
+  if (gotFull == 0 || gotFull >= fullLen) return false;
+  fullBuf.resize(gotFull);
+  std::wstring expectedPath = normalizeWinDosPathForCompare(fullBuf);
+  DWORD longLen = GetLongPathNameW(fullBuf.c_str(), nullptr, 0);
+  if (longLen > 0) {
+    std::wstring longBuf(longLen, L'\0');
+    DWORD gotLong = GetLongPathNameW(fullBuf.c_str(), &longBuf[0], longLen);
+    if (gotLong > 0 && gotLong < longLen) {
+      longBuf.resize(gotLong);
+      expectedPath = normalizeWinDosPathForCompare(longBuf);
+    }
+  }
+  HANDLE hDir = CreateFileW(
+      path.c_str(),
+      FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr,
+      OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr);
+  if (hDir == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION bhfi{};
+  bool ok = false;
+  if (GetFileInformationByHandle(hDir, &bhfi) &&
+      (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+      (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+    DWORD finalLen = GetFinalPathNameByHandleW(hDir, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (finalLen > 0) {
+      std::wstring finalBuf(finalLen, L'\0');
+      DWORD gotFinal = GetFinalPathNameByHandleW(hDir, &finalBuf[0], finalLen, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+      if (gotFinal > 0 && gotFinal < finalLen) {
+        finalBuf.resize(gotFinal);
+        std::wstring actualPath = normalizeWinDosPathForCompare(finalBuf);
+        ok = (!actualPath.empty() && _wcsicmp(actualPath.c_str(), expectedPath.c_str()) == 0);
+      }
+    }
+  }
+  CloseHandle(hDir);
+  return ok;
 }
 
 inline bool isSafeWinSidString(const std::wstring& sid) {
@@ -1557,7 +1596,7 @@ inline void killProcessesByExeName(const std::wstring& exeName) {
   if (Process32FirstW(snap, &pe)) {
     do {
       if (pe.th32ProcessID != selfPid && _wcsicmp(pe.szExeFile, exeName.c_str()) == 0) {
-        HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
+        HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
         if (hp) {
           TerminateProcess(hp, 0);
           WaitForSingleObject(hp, 3000);

@@ -330,7 +330,7 @@ export function recordDeviceTelemetrySample(
   if (!shouldInsert) {
     const latest = db
       .prepare(
-        "SELECT recorded_at FROM device_telemetry_history WHERE device_id = ? ORDER BY REPLACE(recorded_at, ' ', 'T') DESC, id DESC LIMIT 1"
+        'SELECT recorded_at FROM device_telemetry_history WHERE device_id = ? ORDER BY recorded_at DESC, id DESC LIMIT 1'
       )
       .get(deviceId) as { recorded_at?: string } | undefined;
     if (!latest?.recorded_at) {
@@ -475,9 +475,9 @@ export function queryDeviceTelemetryHistory(
           MIN(COALESCE(net_rx_mbps, 0) + COALESCE(net_tx_mbps, 0)) AS min_net_tot,
           MAX(COALESCE(net_rx_mbps, 0) + COALESCE(net_tx_mbps, 0)) AS max_net_tot
         FROM device_telemetry_history
-        WHERE device_id = ? AND REPLACE(recorded_at, ' ', 'T') >= ?
-        GROUP BY CAST(COALESCE(CAST(strftime('%s', REPLACE(recorded_at, ' ', 'T')) AS INTEGER), 0) / ? AS INTEGER)
-        ORDER BY MIN(REPLACE(recorded_at, ' ', 'T')) ASC
+        WHERE device_id = ? AND recorded_at >= ?
+        GROUP BY CAST(COALESCE(CAST(strftime('%s', recorded_at) AS INTEGER), 0) / ? AS INTEGER)
+        ORDER BY MIN(recorded_at) ASC
         LIMIT 500
       `)
       .all(deviceId, cutoffIso, Math.max(60, Math.floor(bucketSeconds))) as any[];
@@ -575,8 +575,8 @@ export function queryDeviceTelemetryHistory(
         SELECT cpu_usage, ram_used_gb, ram_total_gb, disk_used_pct, disk_free_gb, disk_total_gb,
                net_rx_mbps, net_tx_mbps, recorded_at
         FROM device_telemetry_history
-        WHERE device_id = ? AND REPLACE(recorded_at, ' ', 'T') >= ?
-        ORDER BY REPLACE(recorded_at, ' ', 'T') ASC, id ASC
+        WHERE device_id = ? AND recorded_at >= ?
+        ORDER BY recorded_at ASC, id ASC
         LIMIT ?
       `)
       .all(deviceId, cutoffIso, MAX_RAW_QUERY_ROWS + 1) as any[];
@@ -684,7 +684,7 @@ export function pruneTelemetryHistory(): number {
   } catch {}
   const cutoffIso = new Date(Date.now() - retentionDays * 86400_000).toISOString();
   const deleteChunk = db.prepare(
-    "DELETE FROM device_telemetry_history WHERE id IN (SELECT id FROM device_telemetry_history WHERE REPLACE(recorded_at, ' ', 'T') <= ? LIMIT 10000)"
+    'DELETE FROM device_telemetry_history WHERE id IN (SELECT id FROM device_telemetry_history WHERE recorded_at <= ? LIMIT 10000)'
   );
   let totalDeleted = 0;
   for (let i = 0; i < 20; i++) {

@@ -312,11 +312,28 @@ export const AgentUpdatesSection: React.FC<AgentUpdatesSectionProps> = ({
         setPushingScope(true);
         setNotice(null);
         try {
-          const res = await pushAgentUpdates({
+          const res = (await pushAgentUpdates({
             scopeTier: tier,
             targetId: tId || null,
             force
-          });
+          })) as {
+            success?: boolean;
+            mfaRequired?: boolean;
+            approvalRequired?: boolean;
+            message?: string;
+            queuedCount?: number;
+            liveDispatchedCount?: number;
+            skippedCount?: number;
+            error?: string;
+          };
+          if (res.approvalRequired) {
+            setNotice(`⏳ ${res.message || 'Agent update push submitted for Dual-Control approval.'}`);
+            return;
+          }
+          if (res.mfaRequired) {
+            setNotice('Step-Up MFA verification is required to push agent updates. Verify your MFA code and retry.');
+            return;
+          }
           if (!res.success) {
             setNotice(`Agent push failed: ${res.error || 'Unknown error'}`);
             return;
@@ -338,13 +355,26 @@ export const AgentUpdatesSection: React.FC<AgentUpdatesSectionProps> = ({
     setPushingDeviceId(dev.id);
     setNotice(null);
     try {
-      const res = await pushAgentUpdates({
+      const res = (await pushAgentUpdates({
         scopeTier: 'device',
         targetId: dev.id,
         deviceIds: [dev.id],
         force
-      });
-      if (!res.success) {
+      })) as {
+        success?: boolean;
+        mfaRequired?: boolean;
+        approvalRequired?: boolean;
+        message?: string;
+        queuedCount: number;
+        liveDispatchedCount: number;
+        results: Array<{ reason?: string }>;
+        error?: string;
+      };
+      if (res.approvalRequired) {
+        setNotice(`⏳ ${res.message || `Agent update push for ${dev.hostname} submitted for Dual-Control approval.`}`);
+      } else if (res.mfaRequired) {
+        setNotice(`Step-Up MFA verification is required to push agent updates for ${dev.hostname}.`);
+      } else if (!res.success) {
         setNotice(`Push failed for ${dev.hostname}: ${res.error || 'Rejected'}`);
       } else if (res.queuedCount > 0) {
         setNotice(

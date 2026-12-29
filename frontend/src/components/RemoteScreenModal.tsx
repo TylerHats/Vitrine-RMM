@@ -51,8 +51,8 @@ import {
 } from '../services/api.js';
 import { copyToClipboard } from '../utils/clipboard.js';
 import { MfaChallengeModal } from './MfaChallengeModal.js';
-import { AmtKvmCanvas } from './AmtKvmCanvas.js';
-import { AmtSolTerminal } from './AmtSolTerminal.js';
+const AmtKvmCanvas = React.lazy(() => import('./AmtKvmCanvas.js').then((m) => ({ default: m.AmtKvmCanvas })));
+const AmtSolTerminal = React.lazy(() => import('./AmtSolTerminal.js').then((m) => ({ default: m.AmtSolTerminal })));
 import { isIntelAmtEligible, isTemporaryOrNonServiceAgent } from '../utils/deviceHelpers.js';
 import { sanitizeSafeUrl } from '../utils/urlSafety.js';
 import {
@@ -500,11 +500,14 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       return;
     }
     let cancelled = false;
+    let guestPollInFlight = false;
     const reqId = guestConsentState.requestId;
     const tickTimer = setInterval(() => {
       setGuestConsentState((prev) => ({ ...prev, countdown: Math.max(0, prev.countdown - 1) }));
     }, 1000);
     const pollTimer = setInterval(async () => {
+      if (guestPollInFlight || cancelled) return;
+      guestPollInFlight = true;
       try {
         const st = await pollGuestRemoteConsent(guestGrantId, reqId);
         if (cancelled) return;
@@ -554,6 +557,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         }
       } catch {
         // Ignore transient poll errors
+      } finally {
+        guestPollInFlight = false;
       }
     }, 1000);
     return () => {
@@ -770,8 +775,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           setConsentCountdown((prev) => Math.max(0, prev - 1));
         }, 1000);
 
+        let consentPollInFlight = false;
         pollTimer = setInterval(async () => {
-          if (!activeReqId || cancelled) return;
+          if (!activeReqId || cancelled || consentPollInFlight) return;
+          consentPollInFlight = true;
           try {
             const st = await pollRemoteConsentStatus(device.id, activeReqId);
             if (cancelled) return;
@@ -803,6 +810,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             }
           } catch {
             // Ignore transient poll errors; next interval retries
+          } finally {
+            consentPollInFlight = false;
           }
         }, 1000);
       } catch (err: unknown) {
@@ -1335,6 +1344,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               fpsWindowCountRef.current = 0;
               setLiveFps(0);
               setPrivacyBlockInput(false);
+              closeVideoDecoder();
               setPrivacyBlankScreen(false);
               setPrivacyHoldThemeInfo('');
               setNativeStreamState((prev) => {
@@ -1463,6 +1473,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
 
           const w = (view[0] << 8) | view[1];
           const h = (view[2] << 8) | view[3];
+          if (w <= 0 || h <= 0) return;
           frameDimRef.current = { w, h };
           setActiveCodec('jpeg');
           if (bitmapInFlightRef.current) {
@@ -1531,6 +1542,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       };
       ws.onclose = () => {
         if (!cancelled && mediaWsRef.current === ws) {
+          closeVideoDecoder();
           fpsWindowCountRef.current = 0;
           setLiveFps(0);
           setPrivacyBlockInput(false);
@@ -2083,21 +2095,25 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           style={{ flex: 1, position: 'relative', background: '#070b14', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
         >
           {activeMode === 'amt_kvm' && effectiveConsentGranted && sessionNegotiated && (!sessionDescriptor?.consentRequired || Boolean(amtToken)) ? (
-            <AmtKvmCanvas
-              deviceId={device.id}
-              hostname={device.hostname}
-              amtToken={amtToken}
-              onRequestFreshToken={handleRequestFreshAmtToken}
-            />
+            <React.Suspense fallback={<div style={{ padding: '2rem', color: 'var(--text-dim)', textAlign: 'center' }}>Loading Intel AMT KVM console...</div>}>
+              <AmtKvmCanvas
+                deviceId={device.id}
+                hostname={device.hostname}
+                amtToken={amtToken}
+                onRequestFreshToken={handleRequestFreshAmtToken}
+              />
+            </React.Suspense>
           ) : activeMode === 'amt_sol' && effectiveConsentGranted && sessionNegotiated && (!sessionDescriptor?.consentRequired || Boolean(amtToken)) ? (
-            <AmtSolTerminal
-              deviceId={device.id}
-              hostname={device.hostname}
-              amtToken={amtToken}
-              initialReconnectAttempt={amtSolAttempt}
-              onReconnectAttemptChange={handleAmtAttemptChange}
-              onRequestFreshToken={handleRequestFreshAmtToken}
-            />
+            <React.Suspense fallback={<div style={{ padding: '2rem', color: 'var(--text-dim)', textAlign: 'center' }}>Loading Intel AMT SOL terminal...</div>}>
+              <AmtSolTerminal
+                deviceId={device.id}
+                hostname={device.hostname}
+                amtToken={amtToken}
+                initialReconnectAttempt={amtSolAttempt}
+                onReconnectAttemptChange={handleAmtAttemptChange}
+                onRequestFreshToken={handleRequestFreshAmtToken}
+              />
+            </React.Suspense>
           ) : isNativeWss && effectiveConsentGranted ? (
             <>
               {/* Grouped Remote Session Control Toolbar (Theme-Aware & Organized at 1280px–1440px) */}

@@ -1336,16 +1336,26 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
     const nowIso = new Date(nowMs).toISOString();
     const oneHourAgoIso = new Date(nowMs - 3600_000).toISOString();
 
+    const activeWindows = db
+      .prepare('SELECT device_id, tenant_id FROM maintenance_windows WHERE is_active = 1 AND start_time <= ? AND end_time >= ?')
+      .all(nowIso, nowIso) as Array<{ device_id: string | null; tenant_id: string | null }>;
+    const hasGlobalMw = activeWindows.some((w) => !w.device_id && !w.tenant_id);
+    const mwDeviceIds = new Set(activeWindows.map((w) => w.device_id).filter((id): id is string => Boolean(id)));
+    const mwTenantIds = new Set(activeWindows.map((w) => w.tenant_id).filter((id): id is string => Boolean(id)));
+
+    const scriptIds = Array.from(new Set(monitors.map((m: any) => m.remediation_script_id).filter(Boolean)));
+    const scriptMap = new Map<string, any>();
+    if (scriptIds.length > 0) {
+      const ph = scriptIds.map(() => '?').join(',');
+      const foundScripts = db.prepare(`SELECT * FROM scripts WHERE id IN (${ph})`).all(...scriptIds) as any[];
+      for (const s of foundScripts) scriptMap.set(s.id, s);
+    }
+
     for (const dev of devices) {
-      if (dev.maintenance_until && new Date(dev.maintenance_until).getTime() > nowMs) {
+      if (hasGlobalMw || mwDeviceIds.has(dev.id) || (dev.tenant_id && mwTenantIds.has(dev.tenant_id))) {
         continue;
       }
-      const activeMw = db
-        .prepare(
-          'SELECT id FROM maintenance_windows WHERE (device_id = ? OR tenant_id = ?) AND is_active = 1 AND start_time <= ? AND end_time >= ? LIMIT 1'
-        )
-        .get(dev.id, dev.tenant_id, nowIso, nowIso);
-      if (activeMw) {
+      if (dev.maintenance_until && new Date(dev.maintenance_until).getTime() > nowMs) {
         continue;
       }
 
@@ -1363,7 +1373,7 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
 
       for (const mon of monitors) {
         if (mon.tenant_id && mon.tenant_id !== dev.tenant_id) continue;
-        const scriptCheck = db.prepare('SELECT * FROM scripts WHERE id = ?').get(mon.remediation_script_id) as any;
+        const scriptCheck = scriptMap.get(mon.remediation_script_id);
         if (scriptCheck && !canUserRunScriptRole(user?.role || '', scriptCheck.required_role)) continue;
         if (scriptCheck?.tenant_id && scriptCheck.tenant_id !== 'all' && !canUserAccessTenant(user, scriptCheck.tenant_id)) {
           continue;

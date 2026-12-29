@@ -170,17 +170,45 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
         }
       };
 
+      const stripUnsafeOsc = (s: string) => {
+        if (!s.includes('\x1b]')) return s;
+        let out = '';
+        let i = 0;
+        while (i < s.length) {
+          if (s.charCodeAt(i) === 0x1b && s.charCodeAt(i + 1) === 0x5d) {
+            i += 2;
+            while (i < s.length) {
+              const c = s.charCodeAt(i);
+              if (c === 0x07) {
+                i += 1;
+                break;
+              }
+              if (c === 0x1b && s.charCodeAt(i + 1) === 0x5c) {
+                i += 2;
+                break;
+              }
+              i += 1;
+            }
+          } else {
+            out += s[i];
+            i += 1;
+          }
+        }
+        return out;
+      };
+
       socket.onmessage = (ev) => {
+        if (cancelled) return;
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'output' && typeof msg.data === 'string') {
-            term.write(msg.data);
+            term.write(stripUnsafeOsc(msg.data));
           } else if (msg.type === 'status' && msg.mode) {
             setTerminalMode(msg.mode);
             if (msg.reason) setTerminalModeReason(String(msg.reason));
           }
         } catch {
-          term.write(String(ev.data || ''));
+          term.write(stripUnsafeOsc(String(ev.data || '')));
         }
       };
 

@@ -1104,8 +1104,9 @@ sys_descr = None
 sys_name = None
 if shutil.which("snmpget") and spec.get("version") in ("1", "2c"):
   ver = "-v1" if spec.get("version") == "1" else "-v2c"
+  target_addr = f"[{h_safe}]" if ":" in h_safe else h_safe
   try:
-    out = subprocess.check_output(["snmpget", ver, "-c", spec.get("community","public"), "-Oqv", "-t", "2", "-r", "1", "--", f"{h}:{spec.get('port',161)}", "1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.5.0"], stderr=subprocess.DEVNULL, text=True).splitlines()
+    out = subprocess.check_output(["snmpget", ver, "-c", spec.get("community","public"), "-Oqv", "-t", "2", "-r", "1", "--", f"{target_addr}:{spec.get('port',161)}", "1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.5.0"], stderr=subprocess.DEVNULL, text=True).splitlines()
     if len(out) >= 1: sys_descr = out[0].strip().strip('"')
     if len(out) >= 2: sys_name = out[1].strip().strip('"')
   except Exception: pass
@@ -1113,13 +1114,31 @@ print(json.dumps({"reachable": bool(open_ports or sys_descr), "latencyMs": lat, 
 PY`;
         const windowsPs = `
 $h = ${quotePowerShellLiteral(host)}
+$ips = @()
+try {
+  $parsed = $null
+  if ([System.Net.IPAddress]::TryParse($h, [ref]$parsed)) { $ips = @($parsed) }
+  else { $ips = [System.Net.Dns]::GetHostAddresses($h) }
+} catch {}
+$blocked = ($ips.Count -eq 0)
+foreach ($ip in $ips) {
+  $s = $ip.ToString()
+  if ([System.Net.IPAddress]::IsLoopback($ip) -or $s -eq '0.0.0.0' -or $s -eq '::' -or $s -eq '169.254.169.254' -or $s -eq '100.100.100.200' -or $s -match '^169\\.254\\.' -or $s -match '^fe80:') {
+    $blocked = $true
+  }
+}
+if ($blocked) {
+  @{ reachable = $false; latencyMs = $null; openPorts = @(); blocked = $true } | ConvertTo-Json -Compress
+  exit 0
+}
+$targetIp = $ips[0].ToString()
 $open = @()
 $lat = $null
 foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $c = New-Object System.Net.Sockets.TcpClient
   try {
-    $ar = $c.BeginConnect($h, $p, $null, $null)
+    $ar = $c.BeginConnect($targetIp, $p, $null, $null)
     if ($ar.AsyncWaitHandle.WaitOne(800, $false) -and $c.Connected) {
       $open += $p
       if ($null -eq $lat) { $lat = [Math]::Max(1, [int][Math]::Round($sw.Elapsed.TotalMilliseconds)) }

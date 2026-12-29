@@ -1819,7 +1819,7 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
 
   const allActiveDevices = db
     .prepare(
-      "SELECT d.id, d.hostname, d.tenant_id, d.site_id, d.device_role, d.status, d.last_seen, d.maintenance_until, d.disk_total_gb, d.disk_free_gb, d.smart_status, d.cpu_usage, d.ram_total_gb, d.ram_used_gb, d.edr_status, d.edr_name, d.bitlocker_status, d.pending_reboot, d.reboot_required, d.pending_reboot_since, d.enrolled_at, d.created_at, d.warranty_expiration, d.event_log_alerts_json, t.name as tenant_name FROM devices d LEFT JOIN tenants t ON d.tenant_id = t.id WHERE COALESCE(d.lifecycle_state, 'active') = 'active'"
+      "SELECT d.id, d.hostname, d.os_type, d.tenant_id, d.site_id, d.device_role, d.status, d.last_seen, d.maintenance_until, d.disk_total_gb, d.disk_free_gb, d.smart_status, d.cpu_usage, d.ram_total_gb, d.ram_used_gb, d.edr_status, d.edr_name, d.bitlocker_status, d.pending_reboot, d.reboot_required, d.pending_reboot_since, d.enrolled_at, d.created_at, d.warranty_expiration, d.event_log_alerts_json, t.name as tenant_name FROM devices d LEFT JOIN tenants t ON d.tenant_id = t.id WHERE COALESCE(d.lifecycle_state, 'active') = 'active'"
     )
     .all() as any[];
   const allAppliances = db

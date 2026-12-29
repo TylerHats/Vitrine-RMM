@@ -614,7 +614,7 @@ async function startServer() {
         return `\r\n\x1b[33m[Vitrine PTY] Select an online endpoint to open a terminal session.\x1b[0m\r\n> `;
       }
       const dev = getDeviceRow(currentDeviceId);
-      if (!dev || !canUserAccessTenant(auth.user, resolveEffectiveDeviceTenantId(dev))) {
+      if (!dev || dev.lifecycle_state === 'archived' || !canUserAccessTenant(auth.user, resolveEffectiveDeviceTenantId(dev))) {
         return `\r\n\x1b[31m[Access Denied] Endpoint unavailable or not authorized for your account.\x1b[0m\r\n> `;
       }
       const osType = dev.os_type || 'windows';
@@ -650,7 +650,7 @@ async function startServer() {
       }
 
       const dev = getDeviceRow(currentDeviceId);
-      if (!dev || !canUserAccessTenant(auth.user, resolveEffectiveDeviceTenantId(dev))) {
+      if (!dev || dev.lifecycle_state === 'archived' || !canUserAccessTenant(auth.user, resolveEffectiveDeviceTenantId(dev))) {
         terminalMode = 'unconnected';
         socket.send(JSON.stringify({ type: 'status', mode: 'unconnected', error: 'Endpoint unavailable or access denied' }));
         socket.send(
@@ -689,6 +689,7 @@ async function startServer() {
             rows: currentRows,
             onData: (chunk) => {
               if (gen !== openGeneration || socket.readyState !== 1) return;
+              if (typeof socket.bufferedAmount === 'number' && socket.bufferedAmount > 2 * 1024 * 1024) return;
               try {
                 socket.send(JSON.stringify({ type: 'output', data: chunk }));
               } catch {}
@@ -750,6 +751,7 @@ async function startServer() {
             rows: currentRows,
             onData: (chunk) => {
               if (gen !== openGeneration || socket.readyState !== 1) return;
+              if (typeof socket.bufferedAmount === 'number' && socket.bufferedAmount > 2 * 1024 * 1024) return;
               try {
                 socket.send(JSON.stringify({ type: 'output', data: chunk }));
               } catch {}

@@ -261,6 +261,7 @@ inline bool runDirectTool(
     return false;
   }
   if (pid == 0) {
+    ::signal(SIGPIPE, SIG_DFL);
     if (!waitForExit) {
       pid_t gpid = ::fork();
       if (gpid < 0) ::_exit(127);
@@ -1082,6 +1083,7 @@ inline void runCommandWithTimeout(
   }
 
   if (pid == 0) {
+    ::signal(SIGPIPE, SIG_DFL);
     ::setsid();
     ::dup2(outPipe[1], STDOUT_FILENO);
     ::dup2(errPipe[1], STDERR_FILENO);
@@ -2287,20 +2289,6 @@ inline bool executeAgentTask(
 
       if (::geteuid() == 0) {
         runDirectTool("/bin/bash", {scriptPath}, {}, nullptr, 300, true, ec, so);
-      } else if (credSrc == "end_user_uac" || adminUser.empty() || adminPass.empty()) {
-        std::string scriptSha;
-        sha256DigestHex(reinterpret_cast<const uint8_t*>(dl.body.data()), dl.body.size(), scriptSha);
-        std::map<std::string, std::string> envVars;
-        std::string safeRootCopyCmd =
-            "umask 077; TMP_ROOT=$(mktemp /var/run/vitrine-promote.XXXXXX) || exit 96; "
-            "trap 'rm -f \"$TMP_ROOT\"' EXIT; "
-            "cp '" + scriptPath + "' \"$TMP_ROOT\" || exit 96; "
-            "GOT=$(/usr/bin/shasum -a 256 \"$TMP_ROOT\" | awk '{print $1}'); "
-            "if [ -z \"$GOT\" ] || [ \"$GOT\" != '" + scriptSha + "' ]; then exit 97; fi; "
-            "/bin/bash \"$TMP_ROOT\"";
-        envVars["VITRINE_PARAM_OSA"] = "do shell script \"" + safeRootCopyCmd + "\" with administrator privileges";
-        runCommandWithTimeout("printf '%s\\n' \"$VITRINE_PARAM_OSA\" | /usr/bin/osascript -", "bash", envVars, 300, ec, so, se);
-        secureZeroString(envVars["VITRINE_PARAM_OSA"]);
       } else {
         auto escapeAppleStr = [](const std::string& s) {
           std::string out;
@@ -2321,9 +2309,13 @@ inline bool executeAgentTask(
             "GOT=$(/usr/bin/shasum -a 256 \"$TMP_ROOT\" | awk '{print $1}'); "
             "if [ -z \"$GOT\" ] || [ \"$GOT\" != '" + scriptSha + "' ]; then exit 97; fi; "
             "/bin/bash \"$TMP_ROOT\"";
-        envVars["VITRINE_PARAM_OSA"] =
-            "do shell script \"" + escapeAppleStr(safeRootCopyCmd) + "\" user name \"" +
-            escapeAppleStr(adminUser) + "\" password \"" + escapeAppleStr(adminPass) + "\" with administrator privileges";
+        if (credSrc == "end_user_uac" || adminUser.empty() || adminPass.empty()) {
+          envVars["VITRINE_PARAM_OSA"] = "do shell script \"" + escapeAppleStr(safeRootCopyCmd) + "\" with administrator privileges";
+        } else {
+          envVars["VITRINE_PARAM_OSA"] =
+              "do shell script \"" + escapeAppleStr(safeRootCopyCmd) + "\" user name \"" +
+              escapeAppleStr(adminUser) + "\" password \"" + escapeAppleStr(adminPass) + "\" with administrator privileges";
+        }
         runCommandWithTimeout("printf '%s\\n' \"$VITRINE_PARAM_OSA\" | /usr/bin/osascript -", "bash", envVars, 300, ec, so, se);
         secureZeroString(envVars["VITRINE_PARAM_OSA"]);
       }
@@ -2676,9 +2668,10 @@ inline bool executeAgentTask(
 #ifdef __APPLE__
     std::string statusTxt = trimStr(runSimpleCmd("fdesetup status 2>/dev/null || true"));
     std::string prk = trimStr(payload.getStr("personalRecoveryKey", payload.getStr("prk")));
+    std::string safeFvSlug = sanitizeId(slug, "vitrineagent", 48);
+    std::string sysFvPrkPath = "/Library/Application Support/" + safeFvSlug + "/filevault-prk.txt";
     if (prk.empty()) {
-      std::string safeFvSlug = sanitizeId(slug, "vitrineagent", 48);
-      for (const std::string& p : {baseDir + "/filevault-prk.txt", baseDir + "/.filevault-prk", "/Library/Application Support/" + safeFvSlug + "/filevault-prk.txt"}) {
+      for (const std::string& p : {baseDir + "/filevault-prk.txt", baseDir + "/.filevault-prk", sysFvPrkPath}) {
         int rfd = ::open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (rfd < 0) continue;
         struct stat st{};
@@ -2704,7 +2697,7 @@ inline bool executeAgentTask(
     if (fvr.statusCode >= 200 && fvr.statusCode < 300 && prk.size() >= 8) {
       ::unlink((baseDir + "/filevault-prk.txt").c_str());
       ::unlink((baseDir + "/.filevault-prk").c_str());
-      ::unlink("/Library/Application Support/vitrineagent/filevault-prk.txt");
+      ::unlink(sysFvPrkPath.c_str());
     }
     sendTaskResult(srvUrl, token, deviceId, taskId, (fvr.statusCode >= 200 && fvr.statusCode < 300) ? 0 : 1,
         fvr.body, "", "", allowSelfSigned, ws);
@@ -2767,7 +2760,16 @@ inline bool executeAgentTask(
       return true;
     };
 #ifndef __APPLE__
-    auto sanitizeSlug = [](const std::string& u) {
+    auto sanitizeJitSlug = [](const std::string& u) {
+      std::string out;
+      for (char c : u) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') out.push_back(c);
+        else if (c == '.') out += "-dot-";
+        else out.push_back('_');
+      }
+      return out;
+    };
+    auto sanitizeJitSlugLegacy = [](const std::string& u) {
       std::string out;
       for (char c : u) {
         if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') out.push_back(c);
@@ -2820,8 +2822,8 @@ inline bool executeAgentTask(
       if (!userExists) {
         applyErr = "Local user '" + uname + "' does not exist on endpoint";
       } else {
-        std::string finalDropin = "/etc/sudoers.d/95-vitrine-jit-" + sanitizeSlug(uname);
-        std::string tmpDropin = "/etc/sudoers.d/.95-vitrine-jit-" + sanitizeSlug(uname) + ".tmp";
+        std::string finalDropin = "/etc/sudoers.d/95-vitrine-jit-" + sanitizeJitSlug(uname);
+        std::string tmpDropin = "/etc/sudoers.d/.95-vitrine-jit-" + sanitizeJitSlug(uname) + ".tmp";
         std::string rule = uname + " ALL=(ALL:ALL) ALL\n";
         if (!writeTextFileAtomic(tmpDropin, rule, 0440)) {
           applyErr = "Failed to write sudoers drop-in";
@@ -2884,8 +2886,14 @@ inline bool executeAgentTask(
       runDirectTool(dseditBin, {"-o", "edit", "-d", uname, "-t", "user", "admin"}, {}, nullptr, 15, true, delRc, delOut);
       if (delRc != 0) revErr = delOut;
 #else
-      std::string dropin = "/etc/sudoers.d/95-vitrine-jit-" + sanitizeSlug(uname);
+      std::string canonSlug = sanitizeJitSlug(uname);
+      std::string dropin = "/etc/sudoers.d/95-vitrine-jit-" + canonSlug;
       ::unlink(dropin.c_str());
+      std::string legacySlug = sanitizeJitSlugLegacy(uname);
+      if (legacySlug != canonSlug) {
+        std::string legacyDropin = "/etc/sudoers.d/95-vitrine-jit-" + legacySlug;
+        ::unlink(legacyDropin.c_str());
+      }
 #endif
     }
     JsonVal arr;
@@ -2918,11 +2926,19 @@ inline void sweepExpiredJitGrantsPosix(const std::string& baseDir) {
   std::vector<JsonVal> keep;
   bool changed = false;
 #ifndef __APPLE__
-  auto sanitizeSlug = [](const std::string& u) {
+  auto sanitizeJitSlug = [](const std::string& u) {
     std::string out;
     for (char c : u) {
       if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') out.push_back(c);
       else if (c == '.') out += "-dot-";
+      else out.push_back('_');
+    }
+    return out;
+  };
+  auto sanitizeJitSlugLegacy = [](const std::string& u) {
+    std::string out;
+    for (char c : u) {
+      if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') out.push_back(c);
       else out.push_back('_');
     }
     return out;
@@ -2953,8 +2969,14 @@ inline void sweepExpiredJitGrantsPosix(const std::string& baseDir) {
         std::string dseditBin = (::access("/usr/sbin/dseditgroup", X_OK) == 0) ? "/usr/sbin/dseditgroup" : "/usr/bin/dseditgroup";
         runDirectTool(dseditBin, {"-o", "edit", "-d", uname, "-t", "user", "admin"}, {}, nullptr, 10, true, rc, out);
 #else
-        std::string dropin = "/etc/sudoers.d/95-vitrine-jit-" + sanitizeSlug(uname);
+        std::string canonSlug = sanitizeJitSlug(uname);
+        std::string dropin = "/etc/sudoers.d/95-vitrine-jit-" + canonSlug;
         ::unlink(dropin.c_str());
+        std::string legacySlug = sanitizeJitSlugLegacy(uname);
+        if (legacySlug != canonSlug) {
+          std::string legacyDropin = "/etc/sudoers.d/95-vitrine-jit-" + legacySlug;
+          ::unlink(legacyDropin.c_str());
+        }
 #endif
       }
       changed = true;
@@ -3173,7 +3195,7 @@ class PosixAsyncDispatcher {
 
     std::map<std::string, std::string> rpcEnv = extractSafeRpcEnv(msg);
 
-    spawnWorker([this, reqId, cmd, sh, runAs, timeoutSec, rpcEnv]() {
+    bool spawned = spawnWorker([this, reqId, cmd, sh, runAs, timeoutSec, rpcEnv]() {
       int ec = 1;
       std::string so, se;
       executeRpcCommand(cmd, sh, runAs, rpcEnv, timeoutSec, ec, so, se, &stopping_);
@@ -3181,6 +3203,9 @@ class PosixAsyncDispatcher {
       if (stopping_.load() || !ws_ || !ws_->connected.load()) return;
       ws_->sendText(buildRpcResponseJson(reqId, ec, so, se));
     });
+    if (!spawned && ws_ && ws_->connected.load()) {
+      ws_->sendText(buildRpcResponseJson(reqId, 1, "", "Agent busy: too many concurrent tasks"));
+    }
   }
 
   void dispatchFsList(const JsonVal& msg) {
@@ -3189,7 +3214,7 @@ class PosixAsyncDispatcher {
     std::string dirPath = msg.getStr("path", "/");
     if (reqId.empty()) return;
 
-    spawnWorker([this, reqId, dirPath]() {
+    bool spawned = spawnWorker([this, reqId, dirPath]() {
       std::string cleanDir = dirPath.empty() ? "/" : dirPath;
       while (cleanDir.size() > 1 && cleanDir.back() == '/') cleanDir.pop_back();
       DIR* d = ::opendir(cleanDir.c_str());
@@ -3237,6 +3262,11 @@ class PosixAsyncDispatcher {
       resp << "]}";
       if (!stopping_.load() && ws_ && ws_->connected.load()) ws_->sendText(resp.str());
     });
+    if (!spawned && ws_ && ws_->connected.load()) {
+      ws_->sendText("{\"type\":\"fs_list_res\",\"reqId\":\"" + jsonEscape(reqId) +
+                    "\",\"requestId\":\"" + jsonEscape(reqId) +
+                    "\",\"ok\":false,\"error\":\"Agent busy: too many concurrent tasks\"}");
+    }
   }
 
   void dispatchFsOp(const JsonVal& msg) {
@@ -3246,7 +3276,7 @@ class PosixAsyncDispatcher {
     std::string targetPath = msg.getStr("path");
     if (reqId.empty()) return;
 
-    spawnWorker([this, reqId, op, targetPath]() {
+    bool spawned = spawnWorker([this, reqId, op, targetPath]() {
       std::ostringstream resp;
       resp << "{\"type\":\"fs_op_res\""
            << ",\"reqId\":\"" << jsonEscape(reqId) << "\""
@@ -3311,6 +3341,11 @@ class PosixAsyncDispatcher {
 
       if (!stopping_.load() && ws_ && ws_->connected.load()) ws_->sendText(resp.str());
     });
+    if (!spawned && ws_ && ws_->connected.load()) {
+      ws_->sendText("{\"type\":\"fs_op_res\",\"reqId\":\"" + jsonEscape(reqId) +
+                    "\",\"requestId\":\"" + jsonEscape(reqId) +
+                    "\",\"ok\":false,\"error\":\"Agent busy: too many concurrent tasks\"}");
+    }
   }
 
   void handleFtJson(const std::string& mtype, const JsonVal& msg) {
@@ -3474,8 +3509,8 @@ class PosixAsyncDispatcher {
     std::condition_variable cv;
   };
 
-  void spawnWorker(std::function<void()> fn) {
-    if (stopping_.load()) return;
+  bool spawnWorker(std::function<void()> fn) {
+    if (stopping_.load()) return false;
     auto fin = std::make_shared<std::atomic<bool>>(false);
     std::lock_guard<std::mutex> lk(workersMtx_);
     for (auto it = workers_.begin(); it != workers_.end();) {
@@ -3487,13 +3522,14 @@ class PosixAsyncDispatcher {
       }
     }
     if (workers_.size() >= 32) {
-      return;  // Cap concurrent async workers to bound memory/thread usage
+      return false;  // Cap concurrent async workers to bound memory/thread usage
     }
     std::thread t([fn = std::move(fn), fin]() {
       fn();
       fin->store(true);
     });
     workers_.push_back({std::move(t), fin});
+    return true;
   }
 
   static std::vector<uint8_t> encodeVftFrame(
@@ -3589,7 +3625,20 @@ class PosixAsyncDispatcher {
       uploads_[tid] = st;
     }
 
-    spawnWorker([this, st]() { runUploadWorker(st); });
+    if (!spawnWorker([this, st]() { runUploadWorker(st); })) {
+      {
+        std::lock_guard<std::mutex> lk(vftMtx_);
+        uploads_.erase(tid);
+      }
+      ::close(fd);
+      st->fd = -1;
+      ::unlink(tmpPath.c_str());
+      if (ws_ && ws_->connected.load()) {
+        ws_->sendText("{\"type\":\"ft_ack\",\"transferId\":\"" + jsonEscape(tid) +
+                      "\",\"ok\":false,\"error\":\"Agent busy: too many concurrent tasks\"}");
+      }
+      return;
+    }
 
     std::ostringstream ack;
     ack << "{\"type\":\"ft_ack\""
@@ -3783,7 +3832,7 @@ class PosixAsyncDispatcher {
       downloads_[tid] = dl;
     }
 
-    spawnWorker([this, dl, reqOffset, hasLength, reqLength]() {
+    if (!spawnWorker([this, dl, reqOffset, hasLength, reqLength]() {
       auto removeDl = [&]() {
         std::lock_guard<std::mutex> lk(vftMtx_);
         downloads_.erase(dl->transferId);
@@ -3927,7 +3976,16 @@ class PosixAsyncDispatcher {
       std::vector<uint8_t> eofPkt = encodeVftFrame(dl->transferId, 0x01 /* EOF */, seq, startOff + sentBytes, nullptr, 0);
       ws_->sendBinary(eofPkt.data(), eofPkt.size());
       removeDl();
-    });
+    })) {
+      {
+        std::lock_guard<std::mutex> lk(vftMtx_);
+        downloads_.erase(tid);
+      }
+      if (ws_ && ws_->connected.load()) {
+        ws_->sendText("{\"type\":\"ft_meta\",\"transferId\":\"" + jsonEscape(tid) +
+                      "\",\"ok\":false,\"error\":\"Agent busy: too many concurrent tasks\"}");
+      }
+    }
   }
 
   WsClient* ws_ = nullptr;

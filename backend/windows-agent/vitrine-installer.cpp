@@ -359,6 +359,12 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
     bnVal.strVal = brandName;
     compCfgObj.setObj("BrandName", std::move(bnVal));
   }
+  if (cfg.get("strictAuthenticodeVerify") != nullptr) {
+    JsonVal sv;
+    sv.type = JsonVal::J_BOOL;
+    sv.boolVal = cfg.getBool("strictAuthenticodeVerify", false);
+    compCfgObj.setObj("strictAuthenticodeVerify", std::move(sv));
+  }
   std::string compCfgStr = serializeJson(compCfgObj);
   if (!writeTextFileAtomic(joinPath(installDir, L"companion-config.json"), compCfgStr)) {
     return failWith("Failed to write companion-config.json.");

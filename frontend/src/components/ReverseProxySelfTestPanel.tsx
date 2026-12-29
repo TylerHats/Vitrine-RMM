@@ -63,12 +63,15 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
   const copyTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const activeWsRef = useRef<WebSocket | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      abortRef.current?.abort();
+      abortRef.current = null;
       try {
         activeWsRef.current?.close();
       } catch {
@@ -79,6 +82,8 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
   }, []);
 
   const runFullSuite = async () => {
+    abortRef.current?.abort();
+    abortRef.current = new AbortController();
     setRunning(true);
     const results: ProxyProbeCheck[] = [];
     const originProto = window.location.protocol;
@@ -192,6 +197,8 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
 
       // 3. Binary Upload Body Limit & Throughput Probe (5 MB or 22 MB)
       const uploadMb = largeUpload ? 22 : 5;
+      const controller = abortRef.current;
+      const signal = controller?.signal;
       try {
         const buf = new Uint8Array(uploadMb * 1024 * 1024);
         buf[0] = 0x55;
@@ -203,7 +210,8 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
             'X-Vitrine-CSRF': '1'
           },
           body: buf,
-          credentials: 'include'
+          credentials: 'include',
+          signal
         });
         const durSec = Math.max(0.001, (performance.now() - start) / 1000);
         if (upRes.status === 413) {
@@ -234,10 +242,11 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
         });
       }
 
+      if (signal?.aborted || !mountedRef.current) return;
       // 4. Unbuffered Download Throughput Probe (5 MB)
       try {
         const start = performance.now();
-        const dlRes = await fetch('/api/proxy-tls/download-probe?sizeMb=5', { credentials: 'include' });
+        const dlRes = await fetch('/api/proxy-tls/download-probe?sizeMb=5', { credentials: 'include', signal });
         const ab = await dlRes.arrayBuffer();
         const durSec = Math.max(0.001, (performance.now() - start) / 1000);
         const mbps = ((ab.byteLength / (1024 * 1024)) / durSec).toFixed(1);
@@ -254,16 +263,25 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
         });
       }
 
+      if (signal?.aborted || !mountedRef.current) return;
       // 5. Proxy Idle Read Timeout SSE Probe (10s quick or 65s Nginx-timeout test)
       const holdSec = deepTimeout ? 65 : 10;
       try {
-        const res = await fetch(`/api/proxy-tls/timeout-probe?seconds=${holdSec}`, { credentials: 'include' });
+        const res = await fetch(`/api/proxy-tls/timeout-probe?seconds=${holdSec}`, { credentials: 'include', signal });
         const reader = res.body?.getReader();
         let sawDone = false;
         let lastSec = 0;
         if (reader) {
           const dec = new TextDecoder();
           while (true) {
+            if (signal?.aborted || !mountedRef.current) {
+              try {
+                await reader.cancel();
+              } catch {
+                // ignore cancel errors on unmount
+              }
+              return;
+            }
             const { value, done } = await reader.read();
             if (done) break;
             const txt = dec.decode(value, { stream: true });
@@ -295,8 +313,10 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
         });
       }
     } finally {
-      setChecks(results);
-      setRunning(false);
+      if (mountedRef.current && !abortRef.current?.signal.aborted) {
+        setChecks(results);
+        setRunning(false);
+      }
     }
   };
 

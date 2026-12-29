@@ -675,12 +675,18 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
       })
       .catch(() => {});
 
+    let chatInFlight = false;
     const chatPollTimer = setInterval(() => {
+      if (document.hidden || chatInFlight) return;
+      chatInFlight = true;
       fetchChatMessages(device.id)
         .then((msgs) => {
           if (!cancelled) setChatMessages(msgs);
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          chatInFlight = false;
+        });
     }, 5000);
 
     return () => {
@@ -965,9 +971,20 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   const handleRevealOsKey = async () => {
     setOsKeyError(null);
     try {
-      const res = await revealDeviceOsKey(device.id);
+      const res = (await revealDeviceOsKey(device.id)) as {
+        success?: boolean;
+        mfaRequired?: boolean;
+        approvalRequired?: boolean;
+        message?: string;
+        osProductKey?: string;
+        error?: string;
+      };
       if (res.mfaRequired) {
         setShowOsKeyMfa(true);
+        return;
+      }
+      if (res.approvalRequired) {
+        setOsKeyError(`⏳ ${res.message || 'OS product key reveal submitted for Dual-Control approval.'}`);
         return;
       }
       if (res.success) {
@@ -1091,7 +1108,10 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   useEffect(() => {
     if (!cveBusy) return;
     let cancelled = false;
+    let cveInFlight = false;
     const timer = window.setInterval(async () => {
+      if (document.hidden || cveInFlight) return;
+      cveInFlight = true;
       try {
         const st = await fetchDeviceCveStatus(device.id);
         if (cancelled) return;
@@ -1102,6 +1122,8 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         }
       } catch {
         // keep polling; transient errors are expected while the server restarts
+      } finally {
+        cveInFlight = false;
       }
     }, 3000);
     return () => {
@@ -1288,10 +1310,21 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
 
   const handleRevealAmtMebx = async () => {
     try {
-      const res = await revealDeviceAmtMebx(device.id);
+      const res = (await revealDeviceAmtMebx(device.id)) as {
+        success?: boolean;
+        mfaRequired?: boolean;
+        approvalRequired?: boolean;
+        message?: string;
+        mebxPassword?: string;
+        error?: string;
+      };
       if (res.mfaRequired) {
         setAmtMebxMfaMode('reveal');
         setShowAmtMebxMfa(true);
+        return;
+      }
+      if (res.approvalRequired) {
+        setAmtNotice(`⏳ ${res.message || 'AMT MEBx reveal submitted for Dual-Control approval.'}`);
         return;
       }
       if (res.success && res.mebxPassword) {

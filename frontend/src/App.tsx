@@ -521,8 +521,11 @@ export function App() {
     currentUser && currentUser.totp_enabled && currentUser.totp_confirmed === false
   );
 
+  const fleetFetchInFlightRef = useRef(false);
   const loadFleetData = useCallback(async (isBackgroundRefresh = false) => {
     if (guestGrantId || isQuickSupportRoute || !currentUser || needsInitialMfaConfirm) return;
+    if (isBackgroundRefresh && fleetFetchInFlightRef.current) return;
+    fleetFetchInFlightRef.current = true;
     try {
       const [devs, tens, sets, upd] = await Promise.all([
         fetchDevices(),
@@ -566,6 +569,7 @@ export function App() {
     } catch (err) {
       console.error('Error loading fleet data:', err);
     } finally {
+      fleetFetchInFlightRef.current = false;
       setDevicesLoaded((prev) => (prev ? prev : true));
     }
   }, [guestGrantId, isQuickSupportRoute, currentUser, needsInitialMfaConfirm]);
