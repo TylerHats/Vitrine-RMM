@@ -200,20 +200,6 @@ export async function fetchRegistry(
   );
 }
 
-export async function setRegistryValue(
-  deviceId: string,
-  data: { path: string; name: string; type: string; value: string }
-): Promise<{
-  success: boolean;
-  subkeys: string[];
-  values: Array<{ path: string; name: string; type: string; value: string }>;
-}> {
-  return requestJson(`/devices/${encodeURIComponent(deviceId)}/registry`, {
-    method: 'POST',
-    body: JSON.stringify(data),
-    returnErrorPayload: true
-  });
-}
 
 export async function deleteRegistryValue(
   deviceId: string,
@@ -315,9 +301,6 @@ export async function manageRemoteFile(
   });
 }
 
-export function getRemoteFileDownloadUrl(deviceId: string, filePath: string): string {
-  return `${API_BASE}/devices/${encodeURIComponent(deviceId)}/files/download?path=${encodeURIComponent(filePath)}`;
-}
 
 export async function fetchEventLogs(
   deviceId: string,
@@ -783,31 +766,6 @@ export async function triggerDeviceSecurityAction(
 
 export const runEndpointSecurityAction = triggerDeviceSecurityAction;
 
-export async function deployDeviceCompanion(deviceId: string): Promise<{
-  success: boolean;
-  dispatched?: boolean;
-  live?: boolean;
-  output?: string;
-  error?: string;
-}> {
-  return requestJson(`/devices/${encodeURIComponent(deviceId)}/deploy-companion`, {
-    method: 'POST',
-    returnErrorPayload: true
-  });
-}
-
-export async function syncDeviceHardwareFromMesh(deviceId: string): Promise<{
-  success: boolean;
-  updated?: boolean;
-  fields?: Record<string, unknown>;
-  device?: Device;
-  error?: string;
-}> {
-  return requestJson(`/devices/${encodeURIComponent(deviceId)}/sync-hardware`, {
-    method: 'POST',
-    returnErrorPayload: true
-  });
-}
 
 export async function fetchDeviceTelemetryHistory(
   deviceId: string,

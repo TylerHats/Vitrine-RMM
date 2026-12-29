@@ -3,10 +3,7 @@ import type {
   ScriptItem,
   SessionRecording,
   GuestAccessGrant,
-  RemoteSessionDescriptor,
-  MeshServer,
-  MeshDiscoveryResult,
-  LocalMeshCentralDetection
+  RemoteSessionDescriptor
 } from '../../types/index.js';
 import { API_BASE, setStoredGuestToken, requestJson } from './client.js';
 
@@ -44,17 +41,6 @@ export async function deleteRecording(recordingId: string): Promise<{ success: b
   });
 }
 
-export async function syncMeshCentral(): Promise<{
-  success: boolean;
-  imported: number;
-  updated: number;
-  unmappedMeshGroups: number;
-  conflicts: Array<{ meshGroupId: string; meshGroupName: string; tenantId: string; deviceCount: number }>;
-  message: string;
-}> {
-  return requestJson('/meshcentral/sync', { method: 'POST', returnErrorPayload: true });
-}
-
 export async function negotiateRemoteSession(
   deviceId: string,
   mode: 'kvm' | 'ghost' | 'amt_kvm' | 'amt_sol',
@@ -80,10 +66,7 @@ export async function negotiateRemoteSession(
     transport?: RemoteSessionDescriptor['transport'];
     nativeWssConnected?: boolean;
     mediaWsPath?: string | null;
-    meshRelayUrl?: string | null;
-    meshBridgeConnected?: boolean;
     shareLinkSource?: string;
-    meshRelayError?: string | null;
     error?: string | null;
     serverUrl?: string | null;
     recordingEnabled?: boolean;
@@ -123,10 +106,8 @@ export async function negotiateRemoteSession(
     transport: res.transport,
     nativeWssConnected: Boolean(res.nativeWssConnected),
     mediaWsPath: res.mediaWsPath || null,
-    meshRelayUrl: res.meshRelayUrl || null,
-    meshBridgeConnected: Boolean(res.meshBridgeConnected),
     shareLinkSource: res.shareLinkSource,
-    meshRelayError: res.meshRelayError || res.error || null,
+    error: res.error || null,
     serverUrl: res.serverUrl || null,
     recordingEnabled: Boolean(res.recordingEnabled),
     visualIndicator: Boolean(res.visualIndicator),
@@ -428,237 +409,97 @@ export async function pollGuestRemoteConsent(
   );
 }
 
-export async function fetchMeshServers(): Promise<MeshServer[]> {
-  return requestJson<MeshServer[]>('/mesh-servers');
+export interface MeshMigrationConfig {
+  url: string;
+  hasToken: boolean;
+  allowSelfSigned: boolean;
+  connected: boolean;
+  lastError: string | null;
 }
 
-export async function createMeshServer(
-  data: Partial<MeshServer>
-): Promise<{ success: boolean; server: MeshServer; error?: string }> {
-  return requestJson('/mesh-servers', {
-    method: 'POST',
-    body: JSON.stringify(data),
-    returnErrorPayload: true
-  });
+export interface MeshMigrationDiscoveredGroup {
+  meshid: string;
+  name: string;
+  desc?: string;
+  deviceCount?: number;
 }
 
-export async function updateMeshServer(
-  id: string,
-  data: Partial<MeshServer>
-): Promise<{ success: boolean; server: MeshServer }> {
-  return requestJson(`/mesh-servers/${encodeURIComponent(id)}`, {
-    method: 'PUT',
-    body: JSON.stringify(data),
-    returnErrorPayload: true
-  });
+export interface MeshMigrationDiscoveredAgent {
+  nodeId: string;
+  hostname: string;
+  meshId: string;
+  meshName: string;
+  osDesc: string;
+  osType: 'windows' | 'linux' | 'macos';
+  ipAddress: string;
+  online: boolean;
+  manufacturer?: string;
+  model?: string;
+  serialNumber?: string;
 }
 
-export async function deleteMeshServer(id: string): Promise<{ success: boolean }> {
-  return requestJson(`/mesh-servers/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-    returnErrorPayload: true
-  });
+export interface MeshMigrationDiscoveryReport {
+  reachable: boolean;
+  authenticated: boolean;
+  source: string;
+  serverUrl: string;
+  latencyMs: number;
+  error?: string;
+  groups: MeshMigrationDiscoveredGroup[];
+  agents: MeshMigrationDiscoveredAgent[];
 }
 
-export async function fetchLocalMeshCentralStatus(): Promise<LocalMeshCentralDetection> {
-  return requestJson<LocalMeshCentralDetection>('/mesh-servers/local-detect');
+export async function fetchMeshMigrationConfig(): Promise<MeshMigrationConfig> {
+  return requestJson<MeshMigrationConfig>('/migrations/meshcentral/config');
 }
 
-export async function generateMeshCentralLoginToken(data: {
+export async function generateMeshMigrationToken(payload: {
   url: string;
   username: string;
   password: string;
   totp?: string;
   tokenName?: string;
   allowSelfSigned?: boolean;
-}): Promise<{
-  success: boolean;
-  tokenName?: string;
-  tokenUser?: string;
-  tokenPass?: string;
-  combinedToken?: string;
-  totpRequired?: boolean;
-  error?: string;
-}> {
-  return requestJson('/mesh-servers/generate-token', {
+}): Promise<{ success?: boolean; tokenUser?: string; tokenPass?: string; combined?: string; error?: string }> {
+  return requestJson('/migrations/meshcentral/generate-token', {
     method: 'POST',
-    body: JSON.stringify(data),
+    body: JSON.stringify(payload),
     returnErrorPayload: true
   });
 }
 
-export async function applyLocalMeshCentralConfig(data: {
-  allowFraming?: boolean;
-  disableAgentUpdate?: boolean;
-}): Promise<{
-  success: boolean;
-  configPath?: string;
-  backupPath?: string;
-  applied?: { allowFraming: boolean; disableAgentUpdate: boolean };
-  restartHint?: string;
-  error?: string;
-  mfaRequired?: boolean;
-}> {
-  return requestJson('/mesh-servers/local-apply-config', {
-    method: 'POST',
-    body: JSON.stringify(data),
-    returnErrorPayload: true
-  });
-}
-
-export async function testDiscoverMeshServer(data: {
+export async function testDiscoverMeshMigration(payload: {
   url?: string;
-  api_token?: string;
-  server_id?: string;
-  local_config_path?: string;
+  apiToken?: string;
   allowSelfSigned?: boolean;
-}): Promise<MeshDiscoveryResult & { error?: string }> {
-  interface DiscoveredMeshGroupRaw {
-    meshid: string;
-    name: string;
-    deviceCount?: number;
-  }
-  interface DiscoveredMeshAgentRaw {
-    meshId: string;
-    online?: boolean;
-    nodeId: string;
-    hostname: string;
-    osDesc?: string;
-    osType: string;
-    ipAddress?: string;
-    meshName?: string;
-  }
-  const res = await requestJson<{
-    groups?: DiscoveredMeshGroupRaw[];
-    agents?: DiscoveredMeshAgentRaw[];
-    authenticated?: boolean;
-    reachable?: boolean;
-    serverUrl?: string;
-    source?: string;
-    error?: string;
-  }>('/mesh-servers/test-discover', {
+}): Promise<MeshMigrationDiscoveryReport> {
+  return requestJson<MeshMigrationDiscoveryReport>('/migrations/meshcentral/test-discover', {
     method: 'POST',
-    body: JSON.stringify({
-      id: data.server_id,
-      url: data.url,
-      api_token: data.api_token,
-      local_config_path: data.local_config_path,
-      allowSelfSigned: data.allowSelfSigned
-    }),
+    body: JSON.stringify(payload),
     returnErrorPayload: true
   });
-  const groups = Array.isArray(res.groups) ? res.groups : [];
-  const agents = Array.isArray(res.agents) ? res.agents : [];
-  const authenticated = Boolean(res.authenticated);
-  const reachable = Boolean(res.reachable);
-  return {
-    success: reachable && authenticated,
-    reachable,
-    authenticated,
-    serverUrl: res.serverUrl || data.url || '',
-    meshVersion:
-      res.source === 'websocket_control_api' || res.source === 'live_ws_control'
-        ? 'MeshCentral (Connected)'
-        : res.source || 'Probed',
-    coexistenceSafe: true,
-    tlsVerified: String(res.serverUrl || data.url || '').startsWith('https://'),
-    summary: !reachable
-      ? res.error || 'Unable to reach MeshCentral server.'
-      : !authenticated
-        ? res.error || 'MeshCentral server is reachable, but API authentication failed.'
-        : `Discovered ${groups.length} group(s) and ${agents.length} device(s).`,
-    discoveredGroups: groups.map((g) => ({
-      meshGroupId: g.meshid,
-      name: g.name,
-      siteGuess: 'Primary Site',
-      agentCount: g.deviceCount || 0,
-      onlineCount: agents.filter((a) => a.meshId === g.meshid && a.online).length,
-      matchedTenantId: null,
-      recommendedAction: 'import_as_new_client'
-    })),
-    discoveredAgents: agents.map((a) => ({
-      meshNodeId: a.nodeId,
-      hostname: a.hostname,
-      os: a.osDesc || a.osType,
-      ip: a.ipAddress || '',
-      groupName: a.meshName || '',
-      online: Boolean(a.online),
-      companionInstalled: false,
-      codeSignedBinary: false
-    })),
-    error: res.error
-  };
 }
 
-export async function importFromMeshServer(data: {
-  mesh_server_id?: string;
+export async function importMeshMigrationNodes(payload: {
   url?: string;
-  api_token?: string;
+  apiToken?: string;
   allowSelfSigned?: boolean;
-  import_new_groups?: boolean;
-  auto_deploy_companion?: boolean;
-  enforce_laps_on_import?: boolean;
-  lock_signed_binary_updates?: boolean;
-  selected_group_ids?: string[];
-}): Promise<{
-  success: boolean;
-  importedClients: number;
-  importedDevices: number;
-  companionsDispatchedOnline: number;
-  companionsQueuedOffline: number;
-  companionDeployTiming?: 'after_oobe' | 'immediate' | 'disabled';
-  meshBridgeConnected?: boolean;
-  message: string;
-  error?: string;
-}> {
-  const res = await requestJson<{
-    success?: boolean;
-    importedClients?: number;
-    importedAgents?: number;
-    companionsDispatchedOnline?: number;
-    companionsQueuedPending?: number;
-    companionDeployTiming?: 'after_oobe' | 'immediate' | 'disabled';
-    meshBridgeConnected?: boolean;
-    error?: string;
-  }>('/mesh-servers/import', {
+  selectedNodeIds?: string[];
+  tenantId?: string;
+}): Promise<{ success?: boolean; importedCount?: number; totalDiscovered?: number; error?: string }> {
+  return requestJson('/migrations/meshcentral/import', {
     method: 'POST',
-    body: JSON.stringify({
-      mesh_server_id: data.mesh_server_id,
-      url: data.url,
-      api_token: data.api_token,
-      allowSelfSigned: data.allowSelfSigned,
-      import_new_groups: data.import_new_groups !== false,
-      auto_deploy_companion: data.auto_deploy_companion !== false,
-      deploy_vitrine_addons: data.auto_deploy_companion !== false,
-      enforce_laps_on_import: data.enforce_laps_on_import !== false,
-      lock_signed_binary_updates: data.lock_signed_binary_updates !== false,
-      selected_group_ids: data.selected_group_ids,
-      import_agents: true
-    }),
+    body: JSON.stringify(payload),
     returnErrorPayload: true
   });
-  const clientsCount = Number(res.importedClients || 0);
-  const agentsCount = Number(res.importedAgents || 0);
-  const dispatched = Number(res.companionsDispatchedOnline || 0);
-  const queued = Number(res.companionsQueuedPending || 0);
-  const timing = res.companionDeployTiming as 'after_oobe' | 'immediate' | 'disabled' | undefined;
-  let msg = `Imported ${clientsCount} client group(s) and synced ${agentsCount} endpoint(s).`;
-  if (timing === 'after_oobe' && queued > 0) {
-    msg += ` ${queued} companion rollouts queued — will auto-deploy once setup completes.`;
-  } else if (dispatched > 0 || queued > 0) {
-    msg += ` Companion pushed to ${dispatched} online endpoint(s); ${queued} queued for next check-in.`;
-  }
-  return {
-    success: Boolean(res.success),
-    importedClients: clientsCount,
-    importedDevices: agentsCount,
-    companionsDispatchedOnline: dispatched,
-    companionsQueuedOffline: queued,
-    companionDeployTiming: timing,
-    meshBridgeConnected: Boolean(res.meshBridgeConnected),
-    error: res.error,
-    message: res.error || msg
-  };
+}
+
+export async function disconnectMeshMigration(clearCredentials = false): Promise<{ success: boolean; connected: boolean }> {
+  return requestJson('/migrations/meshcentral/disconnect', {
+    method: 'POST',
+    body: JSON.stringify({ clearCredentials }),
+    returnErrorPayload: true
+  });
 }
 
 export type QuickSupportBarPosition =

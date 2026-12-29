@@ -219,13 +219,6 @@ export function listUserPasskeys(userId: string): PasskeySummary[] {
   });
 }
 
-export function countUserPasskeys(userId: string): number {
-  const row = db.prepare('SELECT COUNT(*) as c FROM user_passkeys WHERE user_id = ?').get(userId) as
-    | { c: number }
-    | undefined;
-  return Number(row?.c || 0);
-}
-
 export function renameUserPasskey(userId: string, credentialId: string, rawName: string): boolean {
   const cleanName = String(rawName || '').trim().slice(0, 64);
   if (!cleanName) return false;

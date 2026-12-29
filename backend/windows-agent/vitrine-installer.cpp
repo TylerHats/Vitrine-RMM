@@ -82,9 +82,7 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
 
   std::string brandName = cfg.getStr("brandName", "Vitrine RMM");
   std::string svcName = sanitizeIdentifier(cfg.getStr("serviceName"), "VitrineAgent", 40);
-  std::string meshServerUrl = cfg.getStr("meshServerUrl");
   std::string vitrineServerUrl = cfg.getStr("vitrineServerUrl");
-  std::string meshGroupId = cfg.getStr("meshGroupId");
   std::string enrollmentToken = cfg.getStr("enrollmentToken");
   std::string tenantId = cfg.getStr("tenantId", "default");
   std::string targetDeviceId = cfg.getStr("targetDeviceId");
@@ -99,7 +97,6 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
   bool lapsAutoCreate = cfg.getBool("lapsAutoCreate", true);
   std::string lapsAccountName = sanitizeIdentifier(cfg.getStr("lapsAccountName"), "LocalAdmin", 20);
 
-  while (!meshServerUrl.empty() && meshServerUrl.back() == '/') meshServerUrl.pop_back();
   while (!vitrineServerUrl.empty() && vitrineServerUrl.back() == '/') vitrineServerUrl.pop_back();
 
   std::wstring wSvc = utf8ToWide(svcName);
@@ -132,49 +129,6 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
   killProcessesByExeName(L"vitrine-tray.exe");
 
   std::string archKey = detectWindowsArch();
-  if (!companionOnly && !meshServerUrl.empty()) {
-    // Stop and unregister any previous `wSvc` service entry cleanly (preserving `<wSvc>.db`) so
-    // MeshAgent's `-install` always registers `<installDir>\<wSvc>.exe` cleanly instead of its
-    // existing-service `MeshAgent.exe` fallback branch, and never touches unrelated services.
-    stopAndDeleteServiceNative(wSvc);
-    killProcessesByExeName(wSvc + L".exe");
-    Sleep(500);
-    DeleteFileW(joinPath(installDir, L"MeshAgent.exe").c_str());
-    DeleteFileW(joinPath(installDir, L"MeshAgent.db").c_str());
-
-    postUiProgress(st, 28, "Downloading remote engine component (" + archKey + ")...");
-    std::wstring agentExe = joinPath(installDir, wSvc + L".exe");
-    std::wstring agentMsh = joinPath(installDir, wSvc + L".msh");
-
-    if (!meshGroupId.empty()) {
-      std::string gid = meshGroupId;
-      if (gid.rfind("mesh//", 0) == 0) gid = gid.substr(6);
-      std::string dummyErr;
-      httpDownloadToFile(meshServerUrl + "/meshsettings?id=" + urlEncodeAscii(gid), agentMsh, allowSelfSigned, dummyErr, 15000, {}, &st->httpCancel);
-    }
-
-    std::string dlErr;
-    std::string meshBinUrl = vitrineServerUrl + "/api/agent/mesh-binary?arch=" + archKey;
-    if (!httpDownloadToFile(meshBinUrl, agentExe, allowSelfSigned, dlErr, 30000,
-            {{"x-vitrine-enrollment-token", enrollmentToken}}, &st->httpCancel)) {
-      writeInstallLog(st->logPath, "Primary mesh-binary failed (" + dlErr + "), falling back to MeshCentral direct binary...");
-      std::string archNum = (archKey == "arm64") ? "43" : (archKey == "x86") ? "3" : "4";
-      if (!httpDownloadToFile(meshServerUrl + "/meshagents?id=" + archNum, agentExe, allowSelfSigned, dlErr, 30000, {}, &st->httpCancel)) {
-        writeInstallLog(st->logPath, "WARNING: MeshAgent download failed: " + dlErr);
-      }
-    }
-
-    if (fileExists(agentExe)) {
-      std::string sigStatus;
-      if (strictVerify && !verifyAuthenticodeSignature(agentExe, sigStatus, checkRevocation)) {
-        DeleteFileW(agentExe.c_str());
-        return failWith("Strict Authenticode verification failed for " + svcName + ".exe: " + sigStatus);
-      }
-      postUiProgress(st, 45, "Installing remote engine service...");
-      runProcessCapture(L"\"" + agentExe + L"\" -install --meshServiceName=\"" + wSvc + L"\"", true, 30000);
-    }
-  }
-
   postUiProgress(st, 60, "Downloading signed Vitrine Companion & Desktop Tray executables...");
   std::wstring companionExe = joinPath(installDir, L"vitrine-companion.exe");
   std::wstring trayExe = joinPath(installDir, L"vitrine-tray.exe");

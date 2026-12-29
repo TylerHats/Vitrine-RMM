@@ -61,12 +61,10 @@ interface DeviceDetailHeaderProps {
   enablingWol: boolean;
   provisioningAmt: boolean;
   syncingHardware: boolean;
-  deployingCompanion: boolean;
   onWakeOnLan: (bootTarget?: 'normal' | 'bios_uefi' | 'pxe') => void;
   onEnableWol: () => void;
   onProvisionAmt: () => void;
   onSyncHardware: () => void;
-  onDeployCompanion: () => void;
   onOpenSendNoticeModal: () => void;
   onTriggerOtaUpdate: () => void;
   showElevateCard: boolean;
@@ -146,12 +144,10 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
   enablingWol,
   provisioningAmt,
   syncingHardware,
-  deployingCompanion,
   onWakeOnLan,
   onEnableWol,
   onProvisionAmt,
   onSyncHardware,
-  onDeployCompanion,
   onOpenSendNoticeModal,
   onTriggerOtaUpdate,
   showElevateCard,
@@ -403,23 +399,6 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
                 <ShieldAlert size={15} /> Restore Network
               </button>
             )}
-            {deviceStatus === 'online' && !device.companion_installed && Boolean(device.mesh_node_id) && (
-              <button
-                type="button"
-                className="btn-glass"
-                style={{
-                  background: 'rgba(16, 185, 129, 0.12)',
-                  color: 'var(--accent-success)',
-                  border: '1px solid rgba(16, 185, 129, 0.35)'
-                }}
-                onClick={onDeployCompanion}
-                disabled={deployingCompanion}
-                title="Deploy or repair the companion agent & branded tray on this endpoint"
-              >
-                <Download size={15} /> {deployingCompanion ? 'Deploying Companion...' : 'Deploy Companion Tray'}
-              </button>
-            )}
-
             <div ref={moreActionsRef} style={{ position: 'relative' }}>
               <button
                 type="button"
@@ -517,7 +496,7 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
                       {provisioningAmt ? 'Provisioning...' : device.intel_amt_enabled ? '⚡ vPro Provisioned' : 'Auto-Provision vPro'}
                     </button>
                   )}
-                  {Boolean(device.mesh_node_id) && (
+                  {deviceStatus === 'online' && (
                     <button
                       type="button"
                       className="btn-glass"

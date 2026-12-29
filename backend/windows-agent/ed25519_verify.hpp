@@ -176,10 +176,6 @@ inline int64_t asr16(int64_t x) {
   return x >= 0 ? (x >> 16) : -(((-x - 1) >> 16) + 1);
 }
 
-inline void gfZero(Gf o) {
-  for (int i = 0; i < 16; ++i) o[i] = 0;
-}
-
 inline void gfSet(Gf o, const Gf a) {
   for (int i = 0; i < 16; ++i) o[i] = a[i];
 }

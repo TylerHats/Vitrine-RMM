@@ -3,8 +3,6 @@ import type {
   BackupPolicy,
   CustomFieldDefinition,
   CustomRole,
-  LocalMeshCentralDetection,
-  MeshServer,
   MaintenanceWindow,
   Policy,
   RbacUser,
@@ -43,8 +41,6 @@ export type SettingsResourceKey =
   | 'relays'
   | 'amtStatus'
   | 'quicksupportPolicy'
-  | 'localMesh'
-  | 'meshServers'
   | 'mfaEnrollment'
   | 'apiKeys'
   | 'customFields'
@@ -82,11 +78,6 @@ export interface SystemHealthSnapshot {
   status: string;
   version: string;
   uptime: number;
-  meshBridge: {
-    connected: boolean;
-    configured: boolean;
-    activeTunnels: number;
-  };
 }
 
 export interface MfaEnrollmentInfo {
@@ -186,10 +177,6 @@ export interface AgentsSigningProxyTabProps {
   updateFormField: UpdateFormFieldFn;
   updateFormFields: UpdateFormFieldsFn;
   applyPersistedPatch: ApplyPersistedPatchFn;
-  localMesh: LocalMeshCentralDetection | null;
-  meshServers: MeshServer[];
-  meshTokenHasSaved: boolean;
-  savedMeshTokenValue?: string;
   refreshResources: RefreshResourcesFn;
   requestConfirm: RequestConfirmFn;
   requestMfaRetry: RequestMfaRetryFn;

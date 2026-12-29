@@ -20,7 +20,8 @@ import {
 import { codeSigningService } from '../services/signing/index.js';
 import { resolveCompiledPosixBinaryPath } from '../services/agent/linuxPackageBuilder.js';
 import { agentSocketHub } from '../services/agent/socketHub.js';
-import { executeOnDevice } from '../services/meshcentral/index.js';
+import { executeOnDevice } from '../services/agent/deviceExecutor.js';
+import { meshBridge, generateMeshLoginToken } from '../services/meshcentral/index.js';
 import { quoteBashLiteral } from '../services/agent/installerGenerator.js';
 import {
   getDeviceProcessTree,
@@ -2313,6 +2314,156 @@ fi
     if (!prov) return reply.code(404).send({ error: `Unknown migration provider '${providerId}'` });
     const b = (request.body || {}) as { deviceIds?: string[] };
     return await prov.uninstallLegacy(Array.isArray(b.deviceIds) ? b.deviceIds : [], getActorUsername(request));
+  });
+
+  // Self-contained MeshCentral 2 connection & import routes for the Agent Migration Wizard only
+  server.get('/api/migrations/meshcentral/config', async (request: any, reply: any) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.code(403).send({ error: 'Super Admin role required' });
+    }
+    const s = (db
+      .prepare('SELECT meshcentral_url, meshcentral_api_token, meshcentral_allow_self_signed FROM settings WHERE id = 1')
+      .get() || {}) as { meshcentral_url?: string; meshcentral_api_token?: string; meshcentral_allow_self_signed?: number };
+    const status = meshBridge.getStatus();
+    return {
+      url: String(s.meshcentral_url || ''),
+      hasToken: Boolean(s.meshcentral_api_token && String(s.meshcentral_api_token).trim()),
+      allowSelfSigned: Boolean(s.meshcentral_allow_self_signed),
+      connected: status.connected,
+      lastError: status.error || null
+    };
+  });
+
+  server.post('/api/migrations/meshcentral/generate-token', async (request: any, reply: any) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.code(403).send({ error: 'Super Admin role required' });
+    }
+    const b = (request.body || {}) as {
+      url?: string;
+      username?: string;
+      password?: string;
+      totp?: string;
+      tokenName?: string;
+      allowSelfSigned?: boolean;
+    };
+    const res = await generateMeshLoginToken({
+      url: String(b.url || '').trim(),
+      username: String(b.username || '').trim(),
+      password: String(b.password || ''),
+      totp: b.totp ? String(b.totp).trim() : undefined,
+      tokenName: b.tokenName ? String(b.tokenName).trim() : 'Vitrine Migration',
+      allowSelfSigned: Boolean(b.allowSelfSigned)
+    });
+    if (!res.success) return reply.code(400).send({ error: res.error || 'Unable to generate MeshCentral Login Token.' });
+    return { success: true, tokenUser: res.tokenUser, tokenPass: res.tokenPass, combined: `${res.tokenUser}:${res.tokenPass}` };
+  });
+
+  server.post('/api/migrations/meshcentral/test-discover', async (request: any, reply: any) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.code(403).send({ error: 'Super Admin role required' });
+    }
+    const b = (request.body || {}) as { url?: string; apiToken?: string; allowSelfSigned?: boolean };
+    const saved = (db
+      .prepare('SELECT meshcentral_url, meshcentral_api_token, meshcentral_allow_self_signed FROM settings WHERE id = 1')
+      .get() || {}) as { meshcentral_url?: string; meshcentral_api_token?: string; meshcentral_allow_self_signed?: number };
+    const rawUrl = String(b.url || saved.meshcentral_url || '').trim();
+    if (!rawUrl) return reply.code(400).send({ error: 'MeshCentral URL is required.' });
+    let tokenToUse = String(b.apiToken || '').trim();
+    if (!tokenToUse && saved.meshcentral_api_token) {
+      tokenToUse = decryptVaultSecret(String(saved.meshcentral_api_token));
+    }
+    const report = await meshBridge.discoverServerResources({
+      url: rawUrl,
+      apiToken: tokenToUse,
+      allowSelfSigned: b.allowSelfSigned !== undefined ? Boolean(b.allowSelfSigned) : Boolean(saved.meshcentral_allow_self_signed)
+    });
+    return report;
+  });
+
+  server.post('/api/migrations/meshcentral/import', async (request: any, reply: any) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.code(403).send({ error: 'Super Admin role required' });
+    }
+    const b = (request.body || {}) as {
+      url?: string;
+      apiToken?: string;
+      allowSelfSigned?: boolean;
+      selectedNodeIds?: string[];
+      tenantId?: string;
+    };
+    const saved = (db
+      .prepare('SELECT meshcentral_url, meshcentral_api_token, meshcentral_allow_self_signed FROM settings WHERE id = 1')
+      .get() || {}) as { meshcentral_url?: string; meshcentral_api_token?: string; meshcentral_allow_self_signed?: number };
+    const rawUrl = String(b.url || saved.meshcentral_url || '').trim();
+    if (!rawUrl) return reply.code(400).send({ error: 'MeshCentral URL is required.' });
+    const allowSelfSigned = b.allowSelfSigned !== undefined ? Boolean(b.allowSelfSigned) : Boolean(saved.meshcentral_allow_self_signed);
+    let plainToken = String(b.apiToken || '').trim();
+    const encToken = plainToken ? encryptVaultSecret(plainToken) : saved.meshcentral_api_token || '';
+    if (!plainToken && saved.meshcentral_api_token) {
+      plainToken = decryptVaultSecret(String(saved.meshcentral_api_token));
+    }
+    db.prepare(
+      'UPDATE settings SET meshcentral_enabled = 1, meshcentral_url = ?, meshcentral_api_token = ?, meshcentral_allow_self_signed = ? WHERE id = 1'
+    ).run(rawUrl, encToken, allowSelfSigned ? 1 : 0);
+
+    const report = await meshBridge.discoverServerResources({ url: rawUrl, apiToken: plainToken, allowSelfSigned });
+    if (!report.reachable || !report.authenticated) {
+      return reply.code(400).send({ error: report.error || 'Failed to connect to MeshCentral.' });
+    }
+    const wantedIds = Array.isArray(b.selectedNodeIds) && b.selectedNodeIds.length > 0 ? new Set(b.selectedNodeIds) : null;
+    const defaultTenant =
+      (b.tenantId && db.prepare('SELECT id FROM tenants WHERE id = ?').get(b.tenantId) ? b.tenantId : null) ||
+      ((db.prepare("SELECT id FROM tenants WHERE id = 't-unassigned'").get() as { id?: string } | undefined)?.id) ||
+      ((db.prepare('SELECT id FROM tenants WHERE COALESCE(is_system_sandbox, 0) = 0 ORDER BY created_at ASC LIMIT 1').get() as { id?: string } | undefined)?.id) ||
+      't-unassigned';
+    if (defaultTenant === 't-unassigned' && !db.prepare("SELECT id FROM tenants WHERE id = 't-unassigned'").get()) {
+      db.prepare("INSERT INTO tenants (id, name, slug, contact_email, device_count) VALUES ('t-unassigned', 'Unassigned Endpoints', 'unassigned-endpoints', 'admin@internal', 0)").run();
+    }
+
+    let importedCount = 0;
+    for (const agent of report.agents || []) {
+      if (wantedIds && !wantedIds.has(agent.nodeId)) continue;
+      const existing = db.prepare('SELECT id FROM devices WHERE mesh_node_id = ?').get(agent.nodeId) as { id?: string } | undefined;
+      if (existing?.id) {
+        importedCount++;
+        continue;
+      }
+      const newId = `dev-${crypto.randomUUID().slice(0, 8)}`;
+      db.prepare(`
+        INSERT INTO devices (
+          id, mesh_node_id, tenant_id, hostname, os_type, os_version, ip_address,
+          status, lifecycle_state, companion_installed, companion_deploy_pending,
+          manufacturer, model, serial_number
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, 0, ?, ?, ?)
+      `).run(
+        newId,
+        agent.nodeId,
+        defaultTenant,
+        agent.hostname || agent.nodeId.slice(0, 24),
+        agent.osType || 'windows',
+        agent.osDesc || '',
+        agent.ipAddress || '',
+        agent.online ? 'online' : 'offline',
+        agent.manufacturer || null,
+        agent.model || null,
+        agent.serialNumber || null
+      );
+      importedCount++;
+    }
+    await meshBridge.reconnectAndWait(3500);
+    return { success: true, importedCount, totalDiscovered: (report.agents || []).length };
+  });
+
+  server.post('/api/migrations/meshcentral/disconnect', async (request: any, reply: any) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.code(403).send({ error: 'Super Admin role required' });
+    }
+    const b = (request.body || {}) as { clearCredentials?: boolean };
+    meshBridge.disconnect();
+    if (b.clearCredentials) {
+      db.prepare("UPDATE settings SET meshcentral_enabled = 0, meshcentral_url = '', meshcentral_api_token = '' WHERE id = 1").run();
+    }
+    return { success: true, connected: false };
   });
 
   // ============================================================================

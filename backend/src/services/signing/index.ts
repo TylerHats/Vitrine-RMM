@@ -6,7 +6,7 @@ import crypto from 'crypto';
 import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { db, DATA_DIR_PATH, APP_VERSION } from '../../db/index.js';
-import { decryptVaultSecret, isBlockedOutboundIp, safeOutboundFetch } from '../vault/index.js';
+import { decryptVaultSecret, isBlockedOutboundIp, safeOutboundFetch, isLoopbackIntegrationAllowed } from '../vault/index.js';
 import {
   getActiveAgentSlotBinaryPath,
   getActiveWindowsSigningStampKey,
@@ -41,10 +41,6 @@ export function validateCustomHeaderName(name: string): boolean {
     RFC7230_TOKEN_RE.test(trimmed) &&
     !FORBIDDEN_CUSTOM_HEADERS.has(trimmed.toLowerCase())
   );
-}
-
-function isLoopbackIntegrationAllowed(): boolean {
-  return process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true';
 }
 
 interface PeSecurityLayout {

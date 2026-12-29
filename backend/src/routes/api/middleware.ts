@@ -5,7 +5,8 @@ import net from 'net';
 import tls from 'tls';
 import crypto from 'crypto';
 import { db, BRANDING_DIR_PATH } from '../../db/index.js';
-import { meshBridge } from '../../services/meshcentral/index.js';
+import { deviceExecutor } from '../../services/agent/deviceExecutor.js';
+import { agentSocketHub } from '../../services/agent/socketHub.js';
 import { resolveEffectiveDevicePolicy } from '../../services/policy/index.js';
 import { sanitizeAndSquareBrandingPng } from '../../services/agent/iconProcessor.js';
 import {
@@ -15,7 +16,33 @@ import {
   requireModuleEnabled,
   type FeatureModuleKey
 } from '../../services/modules/index.js';
-import { maskSecretValue, validateOutboundHostSafety, computeAgentTokenHash } from '../../services/vault/index.js';
+import {
+  maskSecretValue,
+  validateOutboundHostSafety,
+  computeAgentTokenHash,
+  constantTimeEquals
+} from '../../services/vault/index.js';
+import { safeJsonParse } from '../../utils/json.js';
+export { safeJsonParse, constantTimeEquals };
+
+export function sendApprovalBlockedResponse(
+  reply: FastifyReply,
+  evalRes: { approvalRequired?: boolean; request?: unknown; errorStatus?: number; errorMessage?: string },
+  pendingMessage: string
+) {
+  if (evalRes.approvalRequired) {
+    return reply.status(202).send({
+      success: false,
+      approvalRequired: true,
+      approvalRequest: evalRes.request,
+      message: pendingMessage
+    });
+  }
+  return reply.status(evalRes.errorStatus || 403).send({
+    success: false,
+    error: evalRes.errorMessage || 'Dual-Control approval check failed.'
+  });
+}
 import {
   isSuperAdminRole,
   isTechnicianOrAbove,
@@ -28,15 +55,6 @@ import {
 import { getWarrantyApiConfigurationSummary } from '../../services/warranty/index.js';
 import { configureRateLimitKeyResolvers } from './rateLimiting.js';
 
-export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
 export function buildSafeContentDisposition(rawFilename: string): string {
   const cleaned =
     path
@@ -45,14 +63,6 @@ export function buildSafeContentDisposition(rawFilename: string): string {
       .trim() || 'download.bin';
   const encoded = encodeURIComponent(cleaned);
   return `attachment; filename="${cleaned}"; filename*=UTF-8''${encoded}`;
-}
-
-export function constantTimeEquals(a: string, b: string): boolean {
-  if (!a || !b) return false;
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 export function resolveSafeRequestOriginParts(request: FastifyRequest): { proto: string; host: string } {
@@ -227,7 +237,7 @@ export function sanitizeSettingsRowForResponse(row: any): any {
   delete copy.scim_token_hash;
   copy.passkeys_enabled = row.passkeys_enabled === undefined || row.passkeys_enabled === null ? true : Boolean(row.passkeys_enabled);
   copy.h264_streaming_enabled = row.h264_streaming_enabled === undefined || row.h264_streaming_enabled === null ? true : Boolean(row.h264_streaming_enabled);
-  copy.meshcentral_connected = meshBridge.getStatus().connected ? 1 : 0;
+  copy.meshcentral_connected = 0;
   copy.backup_key_acknowledged = Boolean(copy.backup_key_acknowledged);
   copy.enabled_modules = parseEnabledModules(copy.enabled_modules_json);
   if (copy.mesh_external_delete_prompt === 1 || copy.mesh_external_delete_prompt === '1') {
@@ -265,8 +275,6 @@ export function ensureDeviceTenantAccess(
   }
   return { allowed: true, device: dev };
 }
-
-export const requireDeviceAccess = ensureDeviceTenantAccess;
 
 export function requireStepUpMfaIfEnforced(
   req: FastifyRequest,
@@ -315,7 +323,7 @@ export function setBackgroundToolHeaders(
     );
     return;
   }
-  const perDeviceErr = toolError !== undefined ? toolError : meshBridge.getToolError(dev?.id);
+  const perDeviceErr = toolError !== undefined ? toolError : deviceExecutor.getToolError(dev?.id);
   if (perDeviceErr) {
     const cleanErr = String(perDeviceErr)
       .replace(/[\r\n]+/g, ' ')
@@ -325,16 +333,11 @@ export function setBackgroundToolHeaders(
     reply.header('X-Vitrine-Tool-Error', cleanErr);
     return;
   }
-  const bridgeStatus = meshBridge.getStatus();
-  if (!bridgeStatus.connected && isEmpty) {
-    const cleanBridgeErr = String(bridgeStatus.lastError || 'check MS2 URL and login token')
-      .replace(/[\r\n]+/g, ' ')
-      .trim()
-      .slice(0, 180);
+  if (dev?.id && !agentSocketHub.isConnected(dev.id) && isEmpty) {
     reply.header('X-Vitrine-Tool-Status', 'disconnected');
     reply.header(
       'X-Vitrine-Tool-Error',
-      `MeshCentral 2 control bridge is disconnected (${cleanBridgeErr}).`
+      `Endpoint agent WebSocket is not connected for ${dev?.hostname || 'device'}.`
     );
     return;
   }
@@ -768,16 +771,12 @@ export function getRequiredRoutePermission(
     pathname.startsWith('/api/proxy-tls/') ||
     pathname === '/api/auth/oidc/test' ||
     pathname.startsWith('/api/updater') ||
-    pathname.startsWith('/api/system/') ||
-    pathname.startsWith('/api/mesh-servers') ||
-    pathname.startsWith('/api/meshcentral')
+    pathname.startsWith('/api/system/')
   ) {
     if (
       isSafe &&
       !isApiKey &&
       (pathname === '/api/settings' ||
-        pathname === '/api/mesh-servers' ||
-        pathname === '/api/mesh-servers/local-detect' ||
         pathname === '/api/updater/status' ||
         pathname === '/api/updater/agent-policies' ||
         pathname === '/api/updater/agent-fleet' ||
@@ -1020,7 +1019,6 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       pathname === '/api/agent/consent-response' ||
       pathname === '/api/agent/checkin' ||
       pathname === '/api/agent/chat' ||
-      pathname === '/api/agent/mesh-binary' ||
       pathname === '/api/agent/binary' ||
       pathname === '/api/agent/quicksupport/promote' ||
       pathname === '/api/agent/ota-manifest' ||
@@ -1147,10 +1145,6 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       pathname === '/api/signing/test-sign' ||
       (pathname === '/api/modules' && !isSafeMethod) ||
       pathname.startsWith('/api/migrations/') ||
-      pathname === '/api/system/cleanup-vitrine-companions' ||
-      pathname === '/api/mesh-servers/local-detect' ||
-      (pathname.startsWith('/api/mesh-servers') && !isSafeMethod) ||
-      pathname.startsWith('/api/meshcentral') ||
       (pathname.startsWith('/api/psa/integrations') && !isSafeMethod) ||
       (pathname.startsWith('/api/notification-channels') && !isSafeMethod) ||
       (pathname.startsWith('/api/patches/blacklist') && !isSafeMethod) ||

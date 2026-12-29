@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { resolveEffectiveDevicePolicy } from '../policy/index.js';
 import { encryptVaultSecret, decryptVaultSecret } from '../vault/index.js';
-import { meshBridge } from '../meshcentral/index.js';
+import { deviceExecutor } from '../agent/deviceExecutor.js';
 import { agentSocketHub } from '../agent/socketHub.js';
 import { parseUtcSqlTimestampMs } from '../../utils/time.js';
 
@@ -452,10 +452,9 @@ async function _rotateLapsPasswordVerifiedInner(
 
   const candidatePass = generateNewLapsSecret(policy, accountName);
 
-  // Verify live endpoint execution (native WSS agent OR MeshCentral relay) BEFORE committing any password into laps_vault!
+  // Verify live endpoint execution (native WSS agent) BEFORE committing any password into laps_vault!
   // Never allow offline `agent_tasks` queue fallback to change endpoint password to an unverified credential.
-  const hasLiveTunnel =
-    agentSocketHub.isConnected(deviceId) || Boolean(meshBridge.getStatus().connected && device.mesh_node_id);
+  const hasLiveTunnel = agentSocketHub.isConnected(deviceId);
   if (!hasLiveTunnel) {
     const noTunnelMsg = `No live agent connection is active for ${device.hostname}; cannot verify local account '${accountName}' on the endpoint.`;
     if (existingRow) {
@@ -473,7 +472,7 @@ async function _rotateLapsPasswordVerifiedInner(
     return buildUnprovisionedResult('push_failed', noTunnelMsg);
   }
 
-  const pushRes = await meshBridge.verifyAndPushLapsCredentialToNode(deviceId, {
+  const pushRes = await deviceExecutor.verifyAndPushLapsCredentialToNode(deviceId, {
     accountName,
     password: candidatePass,
     autoCreateAccount,

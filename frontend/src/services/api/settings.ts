@@ -12,7 +12,6 @@ import type {
   AgentSlotChannel,
   AgentSlotsOverview,
   AgentUpdatePolicy,
-  AgentUpdatePreflight,
   AgentFleetUpdateItem,
   BreakGlassRecoveryEntry,
   NotificationChannel,
@@ -136,7 +135,6 @@ export async function generateInstaller(data: {
   technician?: string;
   platform?: 'windows' | 'linux' | 'macos';
   mode?: 'permanent' | 'quicksupport';
-  mesh_server_id?: string;
   format?: 'deb' | 'rpm' | 'pkg' | 'sh';
   variant?: 'desktop' | 'headless';
   arch?: 'amd64' | 'arm64';
@@ -621,16 +619,6 @@ export async function fetchAgentSlotsStatus(refresh = false): Promise<AgentSlots
   return requestJson(`/updater/agent-slots${refresh ? '?refresh=true' : ''}`);
 }
 
-export async function fetchAgentSlotPreflight(
-  scope: AgentFamily | 'server',
-  opts?: { targetVersion?: string; minSupported?: string }
-): Promise<AgentUpdatePreflight> {
-  const qs = new URLSearchParams();
-  if (opts?.targetVersion) qs.set('targetVersion', opts.targetVersion);
-  if (opts?.minSupported) qs.set('minSupported', opts.minSupported);
-  const query = qs.toString();
-  return requestJson(`/updater/agent-slots/${encodeURIComponent(scope)}/preflight${query ? `?${query}` : ''}`);
-}
 
 export async function setAgentSlotChannel(
   family: AgentFamily,
@@ -880,11 +868,6 @@ export async function pullOffsiteVaultObject(
   });
 }
 
-export async function fetchFeatureModules(): Promise<{
-  enabled: Record<string, boolean>;
-}> {
-  return requestJson('/modules');
-}
 
 export async function updateFeatureModules(
   enabled: Record<string, boolean>

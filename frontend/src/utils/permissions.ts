@@ -25,30 +25,6 @@ export const ALL_GRANULAR_PERMISSIONS = [
   'audit:export'
 ] as const;
 
-export const PERMISSION_DESCRIPTIONS: Record<string, string> = {
-  'devices:read': 'View devices and inventory',
-  'devices:manage': 'Modify or offboard devices',
-  'remote:connect': 'Start interactive remote control sessions',
-  'remote:unattended': 'Start unattended Ghost Sessions or bypass consent',
-  'remote:elevate': 'Elevate remote session privileges',
-  'scripts:run': 'Execute existing automation scripts',
-  'scripts:write': 'Create and edit automation scripts',
-  'automations:manage': 'Manage schedules and automation rules',
-  'patches:approve': 'Approve, scan, and roll back updates',
-  'software:deploy': 'Deploy and manage software packages',
-  'laps:reveal': 'Reveal stored admin passwords and recovery keys',
-  'laps:rotate': 'Rotate local admin passwords',
-  'policies:write': 'Create and modify endpoint policies',
-  'alerts:read': 'View alerts and monitoring status',
-  'alerts:triage': 'Acknowledge and resolve alerts',
-  'docs:read': 'View documentation and runbooks',
-  'docs:write': 'Create and edit documentation',
-  'psa:manage': 'Manage ticketing and PSA sync',
-  'users:manage': 'Manage users, roles, and access',
-  'backups:manage': 'Manage system and endpoint backups',
-  'settings:write': 'Modify system configuration and modules',
-  'audit:export': 'View and export audit logs'
-};
 
 const MUTATION_PERMISSIONS = new Set<string>([
   'devices:manage',

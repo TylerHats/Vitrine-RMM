@@ -1,6 +1,6 @@
 # Vitrine RMM — Official Multi-Arch Docker Image (`v3.6.0`)
 
-Vitrine RMM is a modern, glassmorphic, self-hosted Remote Monitoring and Management (RMM) platform built for zero-trust MSP governance, **Super-Admin-Configurable Dual-Control Approval Workflows**, **WORM SIEM Streaming & External Audit Chain Anchoring**, **Streaming V3 Backups (`VRMMENC2`)**, native **WSS (`/ws/agent` & `/ws/media`) Remote Control & Interactive Ghost Hidden GUI Sessions** with server-side `ffmpeg` WebM recording, Fast Reliable **`VFT1` Binary File Transfers (up to `2 GiB`)**, GNOME & KDE Plasma Wayland ScreenCast + X11/`Xrandr` + `Xvfb`/`dbus-daemon` support, Cross-OS Light/Dark **Theme Parity**, OpenID Connect (`OIDC` + `S256 PKCE`) SSO, native 6-section UCRT Windows PE, C++17 POSIX Linux (`.deb`/`.rpm`/`.sh`), and macOS Universal (`.pkg` + `VitrineHelper` LaunchAgent) agents — with **zero MeshCentral dependency**.
+Vitrine RMM is a modern, glassmorphic, self-hosted Remote Monitoring and Management (RMM) platform built for zero-trust MSP governance, **Super-Admin-Configurable Dual-Control Approval Workflows**, **WORM SIEM Streaming & External Audit Chain Anchoring**, **Streaming V3 Backups (`VRMMENC2`)**, native **WSS (`/ws/agent` & `/ws/media`) Remote Control & Interactive Ghost Hidden GUI Sessions** with server-side `ffmpeg` WebM recording, Fast Reliable **`VFT1` Binary File Transfers (up to `2 GiB`)**, GNOME & KDE Plasma Wayland ScreenCast + X11/`Xrandr` + `Xvfb`/`dbus-daemon` support, Cross-OS Light/Dark **Theme Parity**, OpenID Connect (`OIDC` + `S256 PKCE`) SSO, and native 6-section UCRT Windows PE, C++17 POSIX Linux (`.deb`/`.rpm`/`.sh`), and macOS Universal (`.pkg` + `VitrineHelper` LaunchAgent) agents.
 
 ---
 
@@ -94,20 +94,7 @@ Uncomment `secrets:` and `- VITRINE_MASTER_KEY_FILE=/run/secrets/vitrine_master_
 docker compose up -d
 ```
 
-### Optional Legacy MeshCentral 2 Migration Profile (`--profile full-stack`)
-Vitrine RMM `v3.6.0` runs **100% natively without MeshCentral 2**. If you are migrating an existing fleet via the built-in **Agent Migration Hub** or want an isolated co-located MeshCentral container, launch the optional `full-stack` profile:
-```bash
-# Public registration is disabled by default (MESHCENTRAL_ALLOW_NEW_ACCOUNTS=false).
-# Pass MESHCENTRAL_ALLOW_NEW_ACCOUNTS=true ONLY for first-time MeshCentral admin creation:
-MESHCENTRAL_HOSTNAME=mesh.example.com MESHCENTRAL_ALLOW_NEW_ACCOUNTS=true docker compose --profile full-stack up -d
-
-# After creating your MeshCentral admin & Login Token, recreate to lock registration down:
-MESHCENTRAL_HOSTNAME=mesh.example.com docker compose --profile full-stack up -d
-```
-*   **Container-to-Container URL**: Inside Vitrine's **Settings -> Code Signing, Proxy & Remote Engine** (or **Agent Migrations**), connect using `https://meshcentral:443`.
-*   **Self-Signed TLS**: Enable **Allow Self-Signed TLS** in Vitrine (or set `MESHCENTRAL_ALLOW_SELF_SIGNED=true`).
-
-### First-Run Bootstrap & MeshCentral-Free OOBE
+### First-Run Bootstrap & Guided Setup Wizard
 Open `http://localhost:8080` (or your HTTPS reverse proxy URL) in your browser:
 1. **One-Time Setup Code (`vitrine-setup-code` / `VITRINE_SETUP_CODE`)**: Creating the initial Super Admin requires the server's one-time setup code printed in `docker logs vitrine-rmm` on boot until setup finishes (or pinned for unattended deployments via `VITRINE_SETUP_CODE`). Inspect or rotate it at any time with `docker exec vitrine-rmm vitrine-setup-code show` or `docker exec vitrine-rmm vitrine-setup-code regenerate`.
 2. **Initial MSP Super Admin & Mandatory TOTP Verification**: Create your Super Admin account, scan the generated QR code (or save the Base32 secret and 8 single-use `hmac:`-sealed recovery codes), and verify a 6-digit TOTP code before unlocking the Setup Wizard.
@@ -154,10 +141,8 @@ docker compose up -d
 | `VITRINE_ALLOW_PRIVATE_OIDC` *(alias `ALLOW_LOCAL_OIDC`)* | `false` | Set `true` to allow OIDC discovery/token/JWKS endpoints on RFC1918/ULA private LAN addresses (HTTPS still required in production). |
 | `VITRINE_ALLOW_LOOPBACK_INTEGRATIONS` | `false` | Allow loopback (`127.0.0.1` / `localhost`) URLs for co-located integration targets during local testing. |
 | `FORCE_SECURE_COOKIE` | `false` | Forces `Secure` flag on `vitrine_session` cookies regardless of TLS termination headers. |
-| `MESHCENTRAL_ALLOW_SELF_SIGNED` | `false` | Global override allowing self-signed TLS certificates when connecting to optional MeshCentral 2 servers. |
 | `VITRINE_ADMIN_TOKEN` / `VITRINE_API_TOKEN` | *(unset)* | **Used only by `uninstall.sh`** (not read by the server): an existing API bearer token the uninstaller uses to deregister endpoints through the running server (`VITRINE_API_TOKEN` is preferred over `VITRINE_ADMIN_TOKEN`). When unset, the uninstaller mints a short-lived (120 s) session for the first admin user instead. `VITRINE_LOCAL_URL`, `VITRINE_PORT`, `VITRINE_SERVER_ACTIVE` and `VITRINE_API_KEY` are passed through by the same script. |
 | `SIGNER_API_KEY` | *(unset)* | **Not read by Vitrine itself.** It is the environment variable used by the sample Python/Flask code-signing webhook shown under **Settings -> Code Signing** (`SigningApiGuideBox`). Set it on the *signing service*, then enter the same value as the API key in Vitrine (or use `CODE_SIGNING_API_KEY` below). |
-| `MESHCENTRAL_ALLOW_LOOPBACK_SELF_SIGNED` | `false` | When `true` **and** `VITRINE_ALLOW_LOOPBACK_INTEGRATIONS=true`, allows self-signed TLS only for MeshCentral URLs whose host is exactly loopback (`127.0.0.1`, `localhost`, `::1`). Narrower than `MESHCENTRAL_ALLOW_SELF_SIGNED`. |
 | `SMTP_ALLOW_SELF_SIGNED` | `false` | Global override allowing self-signed TLS certificates on outbound SMTP relays. |
 | `CODE_SIGNING_URL` | *(unset)* | Default HTTP/HTTPS URL for the Authenticode / RFC 3161 signing microservice (`POST /sign`). |
 | `CODE_SIGNING_API_KEY` | *(unset)* | Default signing API credential if configured via environment rather than Settings. |

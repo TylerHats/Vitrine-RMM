@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
 import { db, DATA_DIR_PATH } from '../../db/index.js';
-import { executeOnDevice, meshBridge, canonicalizeRemotePath } from '../meshcentral/index.js';
+import { executeOnDevice, deviceExecutor, canonicalizeRemotePath } from '../agent/deviceExecutor.js';
 import { agentSocketHub } from '../agent/socketHub.js';
 import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGenerator.js';
 
@@ -734,16 +734,6 @@ export async function updateDeviceFilePermissions(device: any, body: any) {
   return { success: res.live && res.exitCode === 0, output: res.output };
 }
 
-export function getChunkStagingDir(uploadId: string): string {
-  const safe = String(uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
-  if (!safe) {
-    throw new Error('Invalid uploadId');
-  }
-  const dir = path.join(DATA_DIR_PATH, 'file-staging', safe);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return dir;
-}
-
 function buildRemoteUploadPath(device: any, destDir: string, fileName: string): { osType: 'windows' | 'linux' | 'macos'; remotePath: string } {
   const rawBase = path.basename(String(fileName || '').replace(/\\/g, '/'));
   const safeName = rawBase.replace(/[\r\n\0]/g, '_');
@@ -821,7 +811,7 @@ export async function streamUploadToDevice(
         onProgress,
         signal
       );
-      meshBridge.invalidateFileCache(dev.id);
+      deviceExecutor.invalidateFileCache(dev.id);
       return {
         success: true,
         remotePath,
@@ -907,7 +897,7 @@ export async function streamUploadToDevice(
       return { success: false, remotePath, error: fin.output || 'Failed finalizing remote file' };
     }
     finalized = true;
-    meshBridge.invalidateFileCache(dev.id);
+    deviceExecutor.invalidateFileCache(dev.id);
     return {
       success: true,
       remotePath,
@@ -1075,35 +1065,3 @@ export async function streamDownloadFromDevice(
   return { size: sliceTotal, totalSize: totalBytes, filename, stream, transport: 'rpc' };
 }
 
-export async function pushFileBufferToDevice(device: any, destDir: string, fileName: string, buf: Buffer): Promise<{ success: boolean; remotePath: string; error?: string }> {
-  const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-  const res = await streamUploadToDevice(device, destDir, fileName, buf, buf.length, sha256);
-  return { success: res.success, remotePath: res.remotePath, error: res.error };
-}
-
-export async function pullFileBufferFromDevice(device: any, remotePath: string): Promise<{ buffer?: Buffer; error?: string }> {
-  const dl = await streamDownloadFromDevice(device, remotePath);
-  if (!dl.stream) {
-    return { error: dl.error || 'Remote file unreadable or not found' };
-  }
-  if (dl.size > 50 * 1024 * 1024) {
-    dl.stream.destroy();
-    return { error: `Invalid or oversized file (${dl.size} bytes; max 50 MiB)` };
-  }
-  try {
-    const chunks: Buffer[] = [];
-    let seen = 0;
-    for await (const chunk of dl.stream) {
-      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      seen += b.length;
-      if (seen > 50 * 1024 * 1024) {
-        dl.stream.destroy();
-        return { error: `Invalid or oversized file (${seen} bytes; max 50 MiB)` };
-      }
-      chunks.push(b);
-    }
-    return { buffer: Buffer.concat(chunks) };
-  } catch (err: any) {
-    return { error: err?.message || 'Failed reading file stream' };
-  }
-}

@@ -142,158 +142,6 @@ export class InstallerGeneratorService {
     this.signer = new CodeSigningService();
   }
 
-  public async getOrBuildSignedMeshBinary(
-    arch: 'x64' | 'arm64' | 'x86' = 'x64',
-    allowSelfSignedTls = false
-  ): Promise<{ buffer: Buffer; filename: string; sha256: string; signed: boolean }> {
-    const settings = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as any;
-    const primaryRow = db
-      .prepare('SELECT url, allow_self_signed FROM mesh_servers ORDER BY is_primary DESC, created_at ASC LIMIT 1')
-      .get() as { url?: string; allow_self_signed?: number } | undefined;
-
-    const rawServerUrl = String(primaryRow?.url || settings.meshcentral_url || '').trim();
-    if (
-      !rawServerUrl ||
-      rawServerUrl === 'https://mesh.vitrine.local' ||
-      rawServerUrl === 'https://mesh.yourdomain.com'
-    ) {
-      throw new Error('Primary MeshCentral server URL is not configured.');
-    }
-
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(rawServerUrl);
-    } catch {
-      throw new Error('Configured MeshCentral server URL is invalid.');
-    }
-    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      throw new Error('MeshCentral server URL must use http:// or https://.');
-    }
-
-    const cleanHost = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    const isLoopback = cleanHost === 'localhost' || cleanHost === '127.0.0.1' || cleanHost === '::1';
-    const allowInsecure = Boolean(
-      allowSelfSignedTls ||
-        primaryRow?.allow_self_signed ||
-        settings.meshcentral_allow_self_signed ||
-        process.env.MESHCENTRAL_ALLOW_SELF_SIGNED === 'true' ||
-        isLoopback
-    );
-
-    const agentMeta =
-      arch === 'arm64'
-        ? { agentId: 43, filename: 'MeshServiceARM64.exe' }
-        : arch === 'x86'
-          ? { agentId: 3, filename: 'MeshService32.exe' }
-          : { agentId: 4, filename: 'MeshService64.exe' };
-
-    const downloadUrl = `${parsedUrl.origin}/meshagents?id=${agentMeta.agentId}`;
-    const res = await safeOutboundFetch(downloadUrl, {
-      method: 'GET',
-      timeoutMs: 30000,
-      maxBytes: 32 * 1024 * 1024,
-      allowInsecureTls: allowInsecure,
-      safety: { allowLoopback: true, allowPrivateLan: true }
-    });
-
-    if (res.status < 200 || res.status >= 300 || !res.body || res.body.length < 1024) {
-      throw new Error(`Failed to fetch MeshCentral agent binary (${agentMeta.filename}, HTTP ${res.status}).`);
-    }
-    if (res.body[0] !== 0x4d || res.body[1] !== 0x5a) {
-      throw new Error(`Downloaded ${agentMeta.filename} is not a valid Windows PE executable.`);
-    }
-
-    const rawSha256 = crypto.createHash('sha256').update(res.body).digest('hex');
-    const sha16 = rawSha256.slice(0, 16);
-    const signingEnabled = Boolean(settings.code_signing_enabled && settings.code_signing_url);
-    const signMs2 = Boolean(settings.code_signing_sign_ms2_binary ?? 1);
-    const strictVerify = Boolean(settings.code_signing_enabled && (settings.code_signing_strict_verify ?? 1));
-
-    if (!signingEnabled || !signMs2) {
-      return { buffer: res.body, filename: agentMeta.filename, sha256: rawSha256, signed: false };
-    }
-
-    const signedCacheDir = path.join(DATA_DIR_PATH, 'signed-agents');
-    if (!fs.existsSync(signedCacheDir)) {
-      fs.mkdirSync(signedCacheDir, { recursive: true, mode: 0o700 });
-    }
-
-    const cachedSignedPath = path.join(signedCacheDir, `meshagent-${arch}-${sha16}.signed.exe`);
-    const cachedMetaPath = path.join(signedCacheDir, `meshagent-${arch}-${sha16}.signed.meta.json`);
-    const latestArchMetaPath = path.join(signedCacheDir, `meshagent-${arch}.signed.meta.json`);
-
-    if (fs.existsSync(cachedSignedPath) && fs.existsSync(cachedMetaPath)) {
-      try {
-        const meta = JSON.parse(fs.readFileSync(cachedMetaPath, 'utf8'));
-        if (
-          meta?.rawSha256 === rawSha256 &&
-          meta?.signed === true &&
-          meta?.signingEndpoint === settings.code_signing_url &&
-          fs.statSync(cachedSignedPath).size > 1024
-        ) {
-          const cachedBuf = fs.readFileSync(cachedSignedPath);
-          const cachedSha = crypto.createHash('sha256').update(cachedBuf).digest('hex');
-          return { buffer: cachedBuf, filename: agentMeta.filename, sha256: cachedSha, signed: true };
-        }
-      } catch {}
-    }
-
-    const rawStagePath = path.join(signedCacheDir, `meshagent-${arch}-${sha16}-${crypto.randomUUID()}.exe`);
-    let signedPathToClean: string | undefined;
-    try {
-      fs.writeFileSync(rawStagePath, res.body, { mode: 0o600 });
-      const signRes = await this.signer.signFile(rawStagePath);
-      signedPathToClean = signRes.signedFilePath;
-      if (signRes.success && signRes.signedFilePath && fs.existsSync(signRes.signedFilePath)) {
-        const signedBuf = fs.readFileSync(signRes.signedFilePath);
-        const signedSha = crypto.createHash('sha256').update(signedBuf).digest('hex');
-        const tmpCachePath = `${cachedSignedPath}.tmp.${crypto.randomUUID()}`;
-        fs.writeFileSync(tmpCachePath, signedBuf, { mode: 0o600 });
-        fs.renameSync(tmpCachePath, cachedSignedPath);
-        const metaPayload = JSON.stringify(
-          {
-            arch,
-            filename: agentMeta.filename,
-            cachedFile: path.basename(cachedSignedPath),
-            rawSha256,
-            sha256: signedSha,
-            signed: true,
-            endpointVerified: true,
-            signingEndpoint: settings.code_signing_url,
-            recordedAt: new Date().toISOString(),
-            disableUnsignedAutoUpdate: Boolean(strictVerify)
-          },
-          null,
-          2
-        );
-        fs.writeFileSync(cachedMetaPath, metaPayload, { mode: 0o600 });
-        fs.writeFileSync(latestArchMetaPath, metaPayload, { mode: 0o600 });
-        return { buffer: signedBuf, filename: agentMeta.filename, sha256: signedSha, signed: true };
-      }
-
-      if (strictVerify) {
-        throw new Error(
-          `Strict Authenticode signing failed for ${agentMeta.filename}: ${signRes.error || 'Unknown signing error'}`
-        );
-      }
-      return { buffer: res.body, filename: agentMeta.filename, sha256: rawSha256, signed: false };
-    } finally {
-      try {
-        if (fs.existsSync(rawStagePath)) fs.unlinkSync(rawStagePath);
-      } catch {}
-      try {
-        if (
-          signedPathToClean &&
-          signedPathToClean !== rawStagePath &&
-          signedPathToClean !== cachedSignedPath &&
-          fs.existsSync(signedPathToClean)
-        ) {
-          fs.unlinkSync(signedPathToClean);
-        }
-      } catch {}
-    }
-  }
-
   private resolveInstallerContext(options: InstallerOptions) {
     const settings = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as any;
 
@@ -306,9 +154,6 @@ export class InstallerGeneratorService {
       tenantId && tenantId !== 'quicksupport'
         ? ((db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenantId) || {}) as any)
         : {};
-    const meshServerRow = options.meshServerId
-      ? ((db.prepare('SELECT * FROM mesh_servers WHERE id = ?').get(options.meshServerId) || {}) as any)
-      : ((db.prepare('SELECT * FROM mesh_servers ORDER BY is_primary DESC LIMIT 1').get() || {}) as any);
 
     const isCompanionOnly = options.mode === 'companion_only';
     const isQuickSupport = !isCompanionOnly && options.mode === 'quicksupport';
@@ -324,14 +169,6 @@ export class InstallerGeneratorService {
     const brandName = sanitizeSingleLine(settings.brand_name, 'Vitrine RMM', 64);
     const primaryColor = sanitizeHexColor(settings.primary_color);
 
-    const hasActiveMesh = Boolean(
-      (meshServerRow?.url && String(meshServerRow.url).trim()) ||
-        (settings.meshcentral_connected && String(settings.meshcentral_url || '').trim()) ||
-        (String(settings.meshcentral_api_token || '').trim() && String(settings.meshcentral_url || '').trim())
-    );
-    const meshServerUrl = hasActiveMesh
-      ? sanitizeServerUrl(meshServerRow?.url || settings.meshcentral_url, '')
-      : '';
     const customDomainUrl = settings.custom_domain
       ? settings.custom_domain.startsWith('http')
         ? settings.custom_domain
@@ -341,7 +178,6 @@ export class InstallerGeneratorService {
       options.vitrineServerUrl || options.serverUrl || customDomainUrl,
       'http://127.0.0.1:8080'
     );
-    const meshGroupId = String(options.meshGroupId || tenantRow?.mesh_group_id || '').replace(/[\r\n\0]/g, '').slice(0, 160);
     const enrollmentToken = sanitizeIdentifier(options.tokenId, '', 96);
 
     const resolvedTrayBrand = sanitizeSingleLine(effectivePolicy.trayBrandName || brandName, 'Vitrine RMM', 64);
@@ -361,10 +197,8 @@ export class InstallerGeneratorService {
       'Installing Enterprise IT Support & Endpoint Protection',
       160
     );
-    const guiStyle: 'modern_glass' | 'silent_headless' | 'native_ms2' =
-      settings.installer_gui_style === 'silent_headless' || settings.installer_gui_style === 'native_ms2'
-        ? settings.installer_gui_style
-        : 'modern_glass';
+    const guiStyle: 'modern_glass' | 'silent_headless' =
+      settings.installer_gui_style === 'silent_headless' ? 'silent_headless' : 'modern_glass';
     const sessionCode = sanitizeIdentifier(options.sessionCode, '', 24);
 
     const maxSnoozeHours = Math.max(0, Math.min(168, Number(effectivePolicy.maxSnoozeHours ?? 8)));
@@ -377,12 +211,7 @@ export class InstallerGeneratorService {
     const strictVerify = Boolean(settings.code_signing_enabled && (settings.code_signing_strict_verify ?? 1));
     const allowSelfSignedTls = Boolean(
       options.allowSelfSignedTls ??
-        (settings.tls_mode === 'self_signed' ||
-          (meshServerRow?.allow_self_signed != null
-            ? Boolean(meshServerRow.allow_self_signed)
-            : settings.meshcentral_allow_self_signed != null
-              ? Boolean(settings.meshcentral_allow_self_signed)
-              : meshServerUrl.includes('127.0.0.1')))
+        (settings.tls_mode === 'self_signed' || vitrineServerUrl.includes('127.0.0.1'))
     );
     const tlsPinnedPubKey = resolveActiveTlsPinFromSettings(settings).pinnedPubKey;
 
@@ -394,9 +223,7 @@ export class InstallerGeneratorService {
       deviceRole,
       brandName,
       primaryColor,
-      meshServerUrl,
       vitrineServerUrl,
-      meshGroupId,
       enrollmentToken,
       serviceName,
       welcomeText,
@@ -490,9 +317,7 @@ export class InstallerGeneratorService {
         brandName: safeBrand,
         serviceName: ctx.serviceName,
         welcomeText: safeWelcome,
-        meshServerUrl: ctx.meshServerUrl,
         vitrineServerUrl: ctx.vitrineServerUrl,
-        meshGroupId: ctx.meshGroupId,
         enrollmentToken: ctx.enrollmentToken,
         sessionCode: ctx.sessionCode || '',
         tenantId: ctx.tenantId,
@@ -632,7 +457,6 @@ export class InstallerGeneratorService {
     const ctx = this.resolveInstallerContext(options);
     const settings = ctx.settings;
     const signingEnabled = Boolean(settings.code_signing_enabled && settings.code_signing_url);
-    const signMs2 = Boolean(settings.code_signing_sign_ms2_binary ?? 1);
     const signAgents = Boolean(settings.code_signing_sign_agents ?? 1);
     const strictVerify = Boolean(settings.code_signing_strict_verify ?? 1);
 
@@ -668,32 +492,11 @@ export class InstallerGeneratorService {
         : `Signing Service Unreachable (${settings.code_signing_url})`;
     };
 
-    // Stage 1: Native MeshCentral 2 Core Agent Binary
+    // Stage 1: Native Vitrine Agent Package Integrity
     const stage1Start = Date.now();
-    let stage1Status: SigningStageReport['status'] = resolveStatus(signMs2);
-    let stage1Authority = resolveAuthority(signMs2);
-    let stage1Sha256 = '';
-    if (safeOs === 'windows') {
-      const cachedMetaPath = path.join(signedCacheDir, 'meshagent-x64.signed.meta.json');
-      if (fs.existsSync(cachedMetaPath)) {
-        try {
-          const cachedMeta = JSON.parse(fs.readFileSync(cachedMetaPath, 'utf8'));
-          const cachedExe = cachedMeta?.cachedFile ? path.join(signedCacheDir, path.basename(cachedMeta.cachedFile)) : '';
-          if (
-            cachedMeta?.signed === true &&
-            cachedExe &&
-            fs.existsSync(cachedExe) &&
-            (!signingEnabled || cachedMeta?.signingEndpoint === settings.code_signing_url)
-          ) {
-            stage1Sha256 = crypto.createHash('sha256').update(fs.readFileSync(cachedExe)).digest('hex');
-            if (signingEnabled && signMs2) {
-              stage1Status = 'signed';
-              stage1Authority = `Authenticode + RFC 3161 (${settings.code_signing_url})`;
-            }
-          }
-        } catch {}
-      }
-    }
+    const stage1Status: SigningStageReport['status'] = resolveStatus(signAgents);
+    const stage1Authority: string = resolveAuthority(signAgents);
+    const stage1Sha256 = '';
 
     stages.push({
       stepNumber: 1,
@@ -758,9 +561,7 @@ export class InstallerGeneratorService {
       const linuxSrc = this.generateLinuxInstaller({
         brandName: ctx.resolvedTrayBrand || ctx.brandName,
         primaryColor: ctx.primaryColor,
-        meshServerUrl: ctx.meshServerUrl,
         vitrineServerUrl: ctx.vitrineServerUrl,
-        meshGroupId: ctx.meshGroupId,
         enrollmentToken: ctx.enrollmentToken,
         tenantId: ctx.tenantId,
         serviceName: ctx.serviceName.toLowerCase(),
@@ -786,9 +587,7 @@ export class InstallerGeneratorService {
       const macSrc = this.generateMacInstaller({
         brandName: ctx.resolvedTrayBrand || ctx.brandName,
         primaryColor: ctx.primaryColor,
-        meshServerUrl: ctx.meshServerUrl,
         vitrineServerUrl: ctx.vitrineServerUrl,
-        meshGroupId: ctx.meshGroupId,
         enrollmentToken: ctx.enrollmentToken,
         tenantId: ctx.tenantId,
         serviceName: ctx.serviceName,
@@ -948,9 +747,7 @@ export class InstallerGeneratorService {
       const script = this.generateLinuxInstaller({
         brandName: ctx.resolvedTrayBrand || ctx.brandName,
         primaryColor: ctx.primaryColor,
-        meshServerUrl: ctx.meshServerUrl,
         vitrineServerUrl: ctx.vitrineServerUrl,
-        meshGroupId: ctx.meshGroupId,
         enrollmentToken: ctx.enrollmentToken,
         tenantId: ctx.tenantId,
         tenantName: ctx.tenantName,
@@ -987,9 +784,7 @@ export class InstallerGeneratorService {
       const script = this.generateMacInstaller({
         brandName: ctx.resolvedTrayBrand || ctx.brandName,
         primaryColor: ctx.primaryColor,
-        meshServerUrl: ctx.meshServerUrl,
         vitrineServerUrl: ctx.vitrineServerUrl,
-        meshGroupId: ctx.meshGroupId,
         enrollmentToken: ctx.enrollmentToken,
         tenantId: ctx.tenantId,
         serviceName: ctx.serviceName,
@@ -1182,9 +977,7 @@ export class InstallerGeneratorService {
         ? this.generateLinuxInstaller({
             brandName,
             primaryColor: sanitizeHexColor(settings.primary_color),
-            meshServerUrl: vitrineServerUrl,
             vitrineServerUrl,
-            meshGroupId: '',
             enrollmentToken,
             tenantId,
             serviceName: serviceName.toLowerCase(),
@@ -1208,9 +1001,7 @@ export class InstallerGeneratorService {
         : this.generateMacInstaller({
             brandName: eff?.trayBrandName || brandName,
             primaryColor: sanitizeHexColor(settings.primary_color),
-            meshServerUrl: vitrineServerUrl,
             vitrineServerUrl,
-            meshGroupId: '',
             enrollmentToken,
             tenantId,
             serviceName,
@@ -1275,8 +1066,6 @@ export class InstallerGeneratorService {
       siteId: ctx.siteId || '',
       deviceRole: ctx.deviceRole || '',
       vitrineServerUrl: ctx.vitrineServerUrl,
-      meshServerUrl: ctx.meshServerUrl,
-      meshGroupId: ctx.meshGroupId.replace(/^mesh\/\//, ''),
       enrollmentToken: ctx.enrollmentToken,
       serviceName: slug,
       themeMode: ctx.resolvedTrayTheme || 'system',
@@ -1375,8 +1164,6 @@ export class InstallerGeneratorService {
       `TENANT_NAME=${quoteBashLiteral(ctx.tenantName || '')}`,
       `TENANT_ID=${quoteBashLiteral(ctx.tenantId)}`,
       `VITRINE_URL=${quoteBashLiteral(ctx.vitrineServerUrl)}`,
-      `MESH_URL=${quoteBashLiteral(ctx.meshServerUrl)}`,
-      `MESH_GROUP=${quoteBashLiteral(ctx.meshGroupId.replace(/^mesh\/\//, ''))}`,
       `TOKEN=${quoteBashLiteral(ctx.enrollmentToken)}`,
       `THEME_MODE=${quoteBashLiteral(ctx.resolvedTrayTheme || 'system')}`,
       `LAPS_CREATE=${quoteBashLiteral(String(ctx.lapsAutoCreate))}`,
@@ -1427,20 +1214,6 @@ export class InstallerGeneratorService {
       'if [ "$HEADLESS" = "0" ] && [ -f "$INSTALL_DIR/brand-icon.png" ]; then',
       '  cp "$INSTALL_DIR/brand-icon.png" "$TRAY_DIR/tray-icon.png" 2>/dev/null || true',
       '  chmod 644 "$TRAY_DIR/tray-icon.png" 2>/dev/null || true',
-      'fi',
-      '',
-      '# Optional MeshCentral agent bootstrap (non-fatal if MeshCentral is absent or offline)',
-      'ARCH="$(uname -m)"',
-      'MESH_TYPE=6',
-      'if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then MESH_TYPE=25; fi',
-      'if [ -n "$MESH_URL" ] && command -v curl >/dev/null 2>&1; then',
-      '  if [ -n "$MESH_GROUP" ]; then curl ${INSECURE_FLAG} -fsSL --max-time 8 "$MESH_URL/meshsettings?id=$MESH_GROUP" -o "$INSTALL_DIR/meshagent.msh" 2>/dev/null || true; fi',
-      '  if curl ${INSECURE_FLAG} -fsSL --max-time 12 "$MESH_URL/meshagents?id=$MESH_TYPE" -o "$INSTALL_DIR/meshagent" 2>/dev/null && [ -s "$INSTALL_DIR/meshagent" ]; then',
-      '    chmod 755 "$INSTALL_DIR/meshagent"',
-      '    mkdir -p "$INSTALL_DIR/meshcore"',
-      '    if [ -s "$INSTALL_DIR/meshagent.msh" ]; then cp "$INSTALL_DIR/meshagent.msh" "$INSTALL_DIR/meshcore/meshagent.msh" && chmod 600 "$INSTALL_DIR/meshcore/meshagent.msh"; fi',
-      '    (cd "$INSTALL_DIR" && "$INSTALL_DIR/meshagent" -install --installPath="$INSTALL_DIR/meshcore") >/dev/null 2>&1 || true',
-      '  fi',
       'fi',
       '',
       '# Enroll with Vitrine Control Plane (skip if valid agent-identity.json already exists on upgrade)',
@@ -1710,9 +1483,7 @@ export class InstallerGeneratorService {
   private generateLinuxInstaller(vars: {
     brandName: string;
     primaryColor: string;
-    meshServerUrl: string;
     vitrineServerUrl: string;
-    meshGroupId: string;
     enrollmentToken: string;
     tenantId: string;
     tenantName?: string;
@@ -1789,9 +1560,7 @@ export class InstallerGeneratorService {
       `BRAND_NAME=${quoteBashLiteral(cleanBrand)}`,
       `SAFE_UNIT_BRAND=${quoteBashLiteral(safeUnitBrand)}`,
       `SERVICE_NAME=${quoteBashLiteral(safeServiceName)}`,
-      `MESH_SERVER_URL=${quoteBashLiteral(vars.meshServerUrl)}`,
       `VITRINE_SERVER_URL=${quoteBashLiteral(vars.vitrineServerUrl)}`,
-      `MESH_GROUP_ID=${quoteBashLiteral(vars.meshGroupId.replace(/^mesh\/\//, ''))}`,
       `ENROLLMENT_TOKEN=${quoteBashLiteral(resolveScriptEnrollmentToken(vars))}`,
       `TENANT_ID=${quoteBashLiteral(vars.tenantId)}`,
       `TRAY_THEME=${quoteBashLiteral(vars.trayThemeMode)}`,
@@ -1889,34 +1658,6 @@ export class InstallerGeneratorService {
             '  chown root:root "$TRAY_DIR/outbox" 2>/dev/null || true',
             'fi',
             'chmod 700 "$TRAY_DIR/outbox"'
-          ]),
-      '',
-      'ARCH="$(uname -m)"',
-      'MESH_TYPE=6',
-      'if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then MESH_TYPE=25; fi',
-      '',
-      'if [ -n "$MESH_SERVER_URL" ] && [ -n "$MESH_GROUP_ID" ]; then',
-      '  http_get_file "$MESH_SERVER_URL/meshsettings?id=$MESH_GROUP_ID" "$INSTALL_DIR/meshagent.msh" || true',
-      'fi',
-      '',
-      ...(vars.skipMeshAgentDownload
-        ? ['# Companion-only deployment over live MeshCentral tunnel (leaving existing MeshAgent untouched)']
-        : [
-            'if [ -n "$MESH_SERVER_URL" ] && http_get_file "$MESH_SERVER_URL/meshagents?id=$MESH_TYPE" "$INSTALL_DIR/meshagent" 2>/dev/null; then',
-            '  if [ -s "$INSTALL_DIR/meshagent" ]; then',
-            '    chmod 755 "$INSTALL_DIR/meshagent"',
-            ...(vars.isQuickSupport
-              ? ['    "$INSTALL_DIR/meshagent" -connect >/dev/null 2>&1 &']
-              : [
-                  '    mkdir -p "$INSTALL_DIR/meshcore"',
-                  '    if [ -s "$INSTALL_DIR/meshagent.msh" ]; then cp "$INSTALL_DIR/meshagent.msh" "$INSTALL_DIR/meshcore/meshagent.msh" && chmod 600 "$INSTALL_DIR/meshcore/meshagent.msh"; fi',
-                  '    (cd "$INSTALL_DIR" && "$INSTALL_DIR/meshagent" -install --installPath="$INSTALL_DIR/meshcore") || true',
-                  '    if [ -s "$INSTALL_DIR/meshagent.msh" ]; then cp "$INSTALL_DIR/meshagent.msh" "$INSTALL_DIR/meshcore/meshagent.msh" && chmod 600 "$INSTALL_DIR/meshcore/meshagent.msh" && (systemctl restart meshagent 2>/dev/null || true); fi'
-                ]),
-            '  fi',
-            'elif [ -n "$MESH_SERVER_URL" ]; then',
-            '  echo "[!] Could not download the optional MeshCentral agent; continuing with the standard agent only." >&2',
-            'fi'
           ]),
       '',
       '# Write Tray/Companion Policy Configuration',
@@ -2310,9 +2051,7 @@ export class InstallerGeneratorService {
   private generateMacInstaller(vars: {
     brandName: string;
     primaryColor: string;
-    meshServerUrl: string;
     vitrineServerUrl: string;
-    meshGroupId: string;
     enrollmentToken: string;
     tenantId: string;
     serviceName: string;
@@ -2385,9 +2124,7 @@ export class InstallerGeneratorService {
           ]),
       '',
       `BRAND_NAME=${quoteBashLiteral(cleanBrand)}`,
-      `MESH_SERVER_URL=${quoteBashLiteral(vars.meshServerUrl)}`,
       `VITRINE_SERVER_URL=${quoteBashLiteral(vars.vitrineServerUrl)}`,
-      `MESH_GROUP_ID=${quoteBashLiteral(vars.meshGroupId.replace(/^mesh\/\//, ''))}`,
       `ENROLLMENT_TOKEN=${quoteBashLiteral(resolveScriptEnrollmentToken(vars))}`,
       `TENANT_ID=${quoteBashLiteral(vars.tenantId)}`,
       `TRAY_THEME=${quoteBashLiteral(vars.trayThemeMode)}`,
@@ -2462,34 +2199,6 @@ export class InstallerGeneratorService {
       '    rm -f "$INSTALL_DIR/tray/tray-icon.png"',
       '  fi',
       'fi',
-      '',
-      'ARCH="$(uname -m)"',
-      'MESH_TYPE=16',
-      'if [ "$ARCH" = "arm64" ]; then MESH_TYPE=29; fi',
-      '',
-      'if [ -n "$MESH_SERVER_URL" ] && [ -n "$MESH_GROUP_ID" ]; then',
-      `  curl ${curlTlsFlag}-fsSL "$MESH_SERVER_URL/meshsettings?id=$MESH_GROUP_ID" -o "$INSTALL_DIR/meshagent.msh" || true`,
-      'fi',
-      '',
-      ...(vars.skipMeshAgentDownload
-        ? ['# Companion-only deployment over live MeshCentral tunnel (leaving existing MeshAgent untouched)']
-        : [
-            `if [ -n "$MESH_SERVER_URL" ] && curl ${curlTlsFlag}-fsSL "$MESH_SERVER_URL/meshagents?id=$MESH_TYPE" -o "$INSTALL_DIR/meshagent"; then`,
-            '  if [ -s "$INSTALL_DIR/meshagent" ]; then',
-            '    chmod 755 "$INSTALL_DIR/meshagent"',
-            ...(vars.isQuickSupport
-              ? ['    "$INSTALL_DIR/meshagent" -connect >/dev/null 2>&1 &']
-              : [
-                  '    mkdir -p "$INSTALL_DIR/meshcore"',
-                  '    if [ -s "$INSTALL_DIR/meshagent.msh" ]; then cp "$INSTALL_DIR/meshagent.msh" "$INSTALL_DIR/meshcore/meshagent.msh" && chmod 600 "$INSTALL_DIR/meshcore/meshagent.msh"; fi',
-                  '    (cd "$INSTALL_DIR" && "$INSTALL_DIR/meshagent" -install --installPath="$INSTALL_DIR/meshcore") || true',
-                  '    if [ -s "$INSTALL_DIR/meshagent.msh" ]; then cp "$INSTALL_DIR/meshagent.msh" "$INSTALL_DIR/meshcore/meshagent.msh" && chmod 600 "$INSTALL_DIR/meshcore/meshagent.msh"; fi'
-                ]),
-            '  fi',
-            'elif [ -n "$MESH_SERVER_URL" ]; then',
-            '  echo "[!] Could not download the optional MeshCentral agent; continuing with the standard agent only." >&2',
-            'fi'
-          ]),
       '',
       'json_esc_sh() {',
       '  printf "%s" "$1" | tr "\\r\\n\\t" "   " | sed \'s/\\\\/\\\\\\\\/g; s/"/\\\\"/g\'',
@@ -3331,10 +3040,3 @@ export class InstallerGeneratorService {
 }
 
 export const installerGenerator = new InstallerGeneratorService();
-
-export async function getOrBuildSignedMeshBinary(
-  arch: 'x64' | 'arm64' | 'x86' = 'x64',
-  allowSelfSignedTls = false
-) {
-  return installerGenerator.getOrBuildSignedMeshBinary(arch, allowSelfSignedTls);
-}

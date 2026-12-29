@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { db, RECORDINGS_DIR_PATH, getDbMetadataGeneration } from '../../db/index.js';
-import { meshBridge } from '../../services/meshcentral/index.js';
+import { deviceExecutor } from '../../services/agent/deviceExecutor.js';
 import { getLapsCredential, rotateLapsPasswordVerifiedAsync } from '../../services/laps/index.js';
 import { evaluateOrConsumeApproval, type EvaluateApprovalResult } from '../../services/approvals/index.js';
 import { resolveEffectiveDevicePolicy, sanitizeEffectivePolicyForResponse } from '../../services/policy/index.js';
@@ -655,7 +655,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!access.allowed || !access.device) return reply;
     const body = (request.body || {}) as { includeDetailedHardware?: boolean; forceHistoryInsert?: boolean };
 
-    const res = await meshBridge.sampleLiveTelemetry(id, {
+    const res = await deviceExecutor.sampleLiveTelemetry(id, {
       includeDetailedHardware: Boolean(body.includeDetailedHardware),
       forceHistoryInsert: body.forceHistoryInsert !== false
     });
@@ -924,12 +924,12 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const channel = query.channel || 'System';
     const level = query.level || 'all';
     const limit = Math.min(200, Math.max(1, parseInt(query.limit || '50', 10) || 50));
-    const logs = await meshBridge.getEventLogs(id, channel, level, limit);
+    const logs = await deviceExecutor.getEventLogs(id, channel, level, limit);
     setBackgroundToolHeaders(
       reply,
       access.device,
       !Array.isArray(logs) || logs.length === 0,
-      (logs as any)?.toolError ?? meshBridge.getToolError(id)
+      (logs as any)?.toolError ?? deviceExecutor.getToolError(id)
     );
     return logs;
   });
@@ -975,12 +975,12 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
         error: `${access.device.hostname || 'This device'} is offline. The process list is only available while the device is online.`
       });
     }
-    const procs = await meshBridge.getProcesses(id);
+    const procs = await deviceExecutor.getProcesses(id);
     setBackgroundToolHeaders(
       reply,
       access.device,
       !Array.isArray(procs) || procs.length === 0,
-      (procs as any)?.toolError ?? meshBridge.getToolError(id)
+      (procs as any)?.toolError ?? deviceExecutor.getToolError(id)
     );
     return procs;
   });
@@ -989,7 +989,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const { id, pid } = request.params as { id: string; pid: string };
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
     try {
-      const success = await meshBridge.killProcess(id, parseInt(pid, 10), getActorUsername(request));
+      const success = await deviceExecutor.killProcess(id, parseInt(pid, 10), getActorUsername(request));
       return { success };
     } catch (err: any) {
       return reply.status(400).send({ success: false, error: err?.message || 'Invalid PID' });
@@ -1001,12 +1001,12 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const { id } = request.params as { id: string };
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
-    const svcs = await meshBridge.getServices(id);
+    const svcs = await deviceExecutor.getServices(id);
     setBackgroundToolHeaders(
       reply,
       access.device,
       !Array.isArray(svcs) || svcs.length === 0,
-      (svcs as any)?.toolError ?? meshBridge.getToolError(id)
+      (svcs as any)?.toolError ?? deviceExecutor.getToolError(id)
     );
     return svcs;
   });
@@ -1019,7 +1019,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     };
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
     try {
-      const success = await meshBridge.manageService(id, name, action, getActorUsername(request));
+      const success = await deviceExecutor.manageService(id, name, action, getActorUsername(request));
       return { success };
     } catch (err: any) {
       return reply.status(400).send({ success: false, error: err?.message || 'Service operation rejected' });
@@ -1032,13 +1032,13 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
     const query = (request.query || {}) as { path?: string };
-    const reg = await meshBridge.getRegistryKeys(query.path || '', id);
+    const reg = await deviceExecutor.getRegistryKeys(query.path || '', id);
     const isEmpty = (!reg?.subkeys || reg.subkeys.length === 0) && (!reg?.values || reg.values.length === 0);
     setBackgroundToolHeaders(
       reply,
       access.device,
       isEmpty,
-      (reg as any)?.toolError ?? meshBridge.getToolError(id)
+      (reg as any)?.toolError ?? deviceExecutor.getToolError(id)
     );
     return reg;
   });
@@ -1057,7 +1057,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     }
     const regPath = body.path || 'HKLM\\SOFTWARE\\VitrineRMM';
     try {
-      const updated = await meshBridge.setRegistryValue(
+      const updated = await deviceExecutor.setRegistryValue(
         id,
         regPath,
         {
@@ -1080,7 +1080,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const query = (request.query || {}) as { path?: string; name?: string };
     const regPath = query.path || 'HKLM\\SOFTWARE\\VitrineRMM';
     try {
-      const updated = await meshBridge.deleteRegistryValue(id, regPath, query.name || '', getActorUsername(request));
+      const updated = await deviceExecutor.deleteRegistryValue(id, regPath, query.name || '', getActorUsername(request));
       return { success: true, ...updated };
     } catch (err: any) {
       return reply.status(400).send({ success: false, error: err?.message || 'Registry delete rejected' });
@@ -1092,12 +1092,12 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const { id } = request.params as { id: string };
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
-    const tasks = await meshBridge.getScheduledTasks(id);
+    const tasks = await deviceExecutor.getScheduledTasks(id);
     setBackgroundToolHeaders(
       reply,
       access.device,
       !Array.isArray(tasks) || tasks.length === 0,
-      (tasks as any)?.toolError ?? meshBridge.getToolError(id)
+      (tasks as any)?.toolError ?? deviceExecutor.getToolError(id)
     );
     return tasks;
   });
@@ -1108,7 +1108,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const body = (request.body || {}) as { name?: string; action?: 'run' | 'enable' | 'disable' };
     if (!body.name) return reply.status(400).send({ error: 'Task name is required' });
     try {
-      const tasks = await meshBridge.manageScheduledTask(id, body.name, body.action || 'run', getActorUsername(request));
+      const tasks = await deviceExecutor.manageScheduledTask(id, body.name, body.action || 'run', getActorUsername(request));
       return { success: true, tasks };
     } catch (err: any) {
       return reply.status(400).send({ success: false, error: err?.message });
@@ -1125,12 +1125,12 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       return reply.status(400).send({ error: 'The path contains an invalid character.' });
     }
     const defaultRoot = access.device.os_type === 'windows' ? 'C:\\' : '/';
-    const listing = await meshBridge.getDirectoryListing(id, query.path || defaultRoot);
+    const listing = await deviceExecutor.getDirectoryListing(id, query.path || defaultRoot);
     setBackgroundToolHeaders(
       reply,
       access.device,
       !Array.isArray(listing) || listing.length === 0,
-      (listing as any)?.toolError ?? meshBridge.getToolError(id)
+      (listing as any)?.toolError ?? deviceExecutor.getToolError(id)
     );
     return listing;
   });
@@ -1154,7 +1154,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     }
     const defaultRoot = access.device.os_type === 'windows' ? 'C:\\' : '/';
     try {
-      const files = await meshBridge.manageFile(
+      const files = await deviceExecutor.manageFile(
         id,
         body.path || defaultRoot,
         body.action,
@@ -1175,9 +1175,9 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const query = (request.query || {}) as { path?: string };
     if (!query.path) return reply.status(400).send({ error: 'File path is required' });
     if (query.path.includes('\0')) return reply.status(400).send({ error: 'The path contains an invalid character.' });
-    let dl: Awaited<ReturnType<typeof meshBridge.downloadFile>>;
+    let dl: Awaited<ReturnType<typeof deviceExecutor.downloadFile>>;
     try {
-      dl = await meshBridge.downloadFile(id, query.path, getActorUsername(request));
+      dl = await deviceExecutor.downloadFile(id, query.path, getActorUsername(request));
     } catch (err: any) {
       const info = classifyFileTransferError(err);
       return reply.status(info.status).send({ error: info.error, detail: info.detail });
@@ -1193,7 +1193,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
     const body = (request.body || {}) as { quarantine?: boolean };
     const quarantined = Boolean(body.quarantine);
-    const res = await meshBridge.toggleQuarantine(id, quarantined, getActorUsername(request));
+    const res = await deviceExecutor.toggleQuarantine(id, quarantined, getActorUsername(request));
     if (res.enforced) {
       return { success: true, quarantined, detail: res.detail };
     }
@@ -1419,7 +1419,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       const safePsMsg = quotePowerShellLiteral(cleanMsg);
       const safePosixTitle = `'${`IT Support (${sender})`.replace(/'/g, "'\\''")}'`;
       const safePosixMsg = `'${cleanMsg.replace(/'/g, "'\\''")}'`;
-      await meshBridge.executeCommandOnNode(
+      await deviceExecutor.executeCommandOnNode(
         id,
         access.device.os_type === 'windows'
           ? `$s = ${safePsSender}; $m = ${safePsMsg}; Write-Output ("Vitrine Support Message from " + $s + ": " + $m)`
@@ -1866,7 +1866,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
           error: approvalRes.error || approvalRes.errorMessage || approvalRes.message || 'Dual-Control approval required.'
         });
       }
-      result = await meshBridge.handleClientDeletion(body.tenantId, body.action, getActorUsername(request));
+      result = await deviceExecutor.handleClientDeletion(body.tenantId, body.action, getActorUsername(request));
     }
     db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ?').run(id);
     return { success: true, result };
@@ -2086,7 +2086,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
             `elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive update -- '${shPkg}'; ` +
             `else echo 'No supported package manager found.' >&2; exit 127; fi`;
 
-    const execRes = await meshBridge.executeCommandOnNode(id, upgradeCmd, { runAs: 'system' });
+    const execRes = await deviceExecutor.executeCommandOnNode(id, upgradeCmd, { runAs: 'system' });
     const dispatched = execRes.live;
     const isQueued = execRes.output.startsWith('[Vitrine Companion Queue]') || (!execRes.live && execRes.exitCode === 0);
     const liveSucceeded = Boolean(execRes.live && execRes.exitCode === 0);
@@ -2255,7 +2255,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
         serverUrl: null,
         meshRelayError: null,
         shareLinkSource: 'vitrine_intel_amt',
-        meshBridgeConnected: false,
+        deviceExecutorConnected: false,
         ghostArchitecture: null,
         recordingEnabled: false,
         visualIndicator: false
@@ -2316,47 +2316,12 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
         serverUrl: null,
         meshRelayError: null,
         shareLinkSource: 'vitrine_native_wss',
-        meshBridgeConnected: meshBridge.getStatus().connected,
+        deviceExecutorConnected: false,
         ghostArchitecture: mode === 'ghost' ? ghostArchitecture : null,
         recordingEnabled: Boolean(settings.session_recording_enabled),
         visualIndicator: Boolean(settings.session_recording_visual_indicator)
       };
     }
-
-    const liveSession = await meshBridge.createLiveDeviceSessionUrl({
-      deviceId: id,
-      mode: mode === 'ghost' ? 'terminal' : 'desktop',
-      viewOnly: mode === 'view_only',
-      requireConsent,
-      guestName: actor,
-      durationMinutes: 60
-    });
-
-    let fallbackUrl: string | null = null;
-    const rawMeshUrl = String(settings.meshcentral_url || '').trim();
-    const validRawMeshUrl =
-      rawMeshUrl &&
-      !rawMeshUrl.includes('mesh.vitrine.local') &&
-      (rawMeshUrl.startsWith('https://') || rawMeshUrl.startsWith('http://'))
-        ? rawMeshUrl
-        : null;
-    if (!liveSession.url && validRawMeshUrl) {
-      try {
-        const parsed = new URL(validRawMeshUrl);
-        const nodeRef = encodeURIComponent(dev.mesh_node_id || dev.id);
-        const viewParam = mode === 'view_only' ? '&viewonly=1' : '';
-        fallbackUrl = `${parsed.origin}/?viewmode=11&gotonode=${nodeRef}${viewParam}`;
-      } catch {
-        fallbackUrl = null;
-      }
-    }
-
-    const meshRelayUrl = liveSession.url || fallbackUrl;
-    const bridgeStatus = meshBridge.getStatus();
-    const isMeshConfigured = Boolean(settings.meshcentral_enabled && validRawMeshUrl);
-    const meshRelayError = isMeshConfigured
-      ? liveSession.error || (!bridgeStatus.connected ? bridgeStatus.lastError || 'Remote relay bridge is currently unavailable.' : null)
-      : null;
 
     const ghostArchitecture =
       dev.os_type === 'windows'
@@ -2365,16 +2330,6 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
           ? 'Ghost Session (macOS)'
           : 'Ghost Session (Linux)';
 
-    db.prepare(`
-      INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, ?, ?, 'Remote Screen Session Initiated', ?)
-    `).run(
-      `aud-rem-${crypto.randomUUID()}`,
-      actor,
-      id,
-      `Opened ${mode} remote session to ${dev.hostname} (shareLink=${Boolean(liveSession.url)})`
-    );
-
     return {
       success: true,
       sessionId: `rsess-${crypto.randomUUID().slice(0, 8)}`,
@@ -2382,11 +2337,11 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       hostname: dev.hostname,
       osType: dev.os_type,
       mode,
-      meshRelayUrl,
-      serverUrl: liveSession.serverUrl || validRawMeshUrl || null,
-      meshRelayError,
-      shareLinkSource: liveSession.live ? 'meshcentral_share_link' : fallbackUrl ? 'meshcentral_gotonode' : 'unavailable',
-      meshBridgeConnected: bridgeStatus.connected,
+      meshRelayUrl: null,
+      serverUrl: null,
+      meshRelayError: `Native Vitrine agent WebSocket is not connected for ${dev.hostname}.`,
+      shareLinkSource: 'unavailable',
+      deviceExecutorConnected: false,
       ghostArchitecture: mode === 'ghost' ? ghostArchitecture : null,
       recordingEnabled: Boolean(settings.session_recording_enabled),
       visualIndicator: Boolean(settings.session_recording_visual_indicator)
@@ -2499,7 +2454,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!access.allowed || !access.device) return reply;
 
     const actor = getActorUsername(request);
-    const lockRes = await meshBridge.lockEndpointScreen(id, actor);
+    const lockRes = await deviceExecutor.lockEndpointScreen(id, actor);
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'Endpoint Screen Locked', ?)
@@ -2606,7 +2561,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
           peerRelay.os_type === 'windows'
             ? `$mac = '${cleanHexMac}'; $pkt = [byte[]](,0xFF * 6) + (($mac -split '(..)' | Where-Object { $_ }) | ForEach-Object { [Convert]::ToByte($_, 16) }) * 16; $u = New-Object System.Net.Sockets.UdpClient; $u.EnableBroadcast = $true; [void]$u.Send($pkt, $pkt.Length, '255.255.255.255', 9); $u.Close()`
             : `python3 -c "import socket; d=bytes.fromhex('ff'*6 + '${cleanHexMac}'*16); s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1); s.sendto(d, ('255.255.255.255', 9)); s.close()"`;
-        void meshBridge.executeCommandOnNode(peerRelay.id, peerWolCmd, { runAs: 'system' });
+        void deviceExecutor.executeCommandOnNode(peerRelay.id, peerWolCmd, { runAs: 'system' });
       }
     }
 
@@ -2781,7 +2736,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
           ? `configured=0; for i in $(ls /sys/class/net | grep -v '^lo$'); do if ethtool -s "$i" wol g; then configured=$((configured+1)); fi; done; [ "$configured" -gt 0 ] || { echo "No NIC accepted Wake-on-LAN configuration" >&2; exit 1; }`
           : `pmset -a womp 1`;
 
-    const execRes = await meshBridge.executeCommandOnNode(id, cmd, { runAs: 'system' });
+    const execRes = await deviceExecutor.executeCommandOnNode(id, cmd, { runAs: 'system' });
     const dispatched = execRes.live;
     const confirmed = Boolean(execRes.live && execRes.exitCode === 0);
     const nextWolStatus = confirmed
@@ -2845,7 +2800,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
         ? `$mei = Get-PnpDevice -FriendlyName '*Management Engine*' -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $mei) { exit 2 }; Write-Output "AMT_PRESENT|$($mei.Status)"; $mc = "$env:ProgramFiles\\Mesh Agent\\meshcmd.exe"; if (Test-Path $mc) { & $mc amtinfo }`
         : `if [ -e /dev/mei0 ] || lspci 2>/dev/null | grep -qi 'Management Engine'; then echo 'AMT_PRESENT|Active'; if command -v meshcmd >/dev/null 2>&1; then meshcmd amtinfo || true; fi; else exit 2; fi`;
 
-    const probeRes = await meshBridge.executeCommandOnNode(id, probeCmd, {
+    const probeRes = await deviceExecutor.executeCommandOnNode(id, probeCmd, {
       runAs: 'system',
       shell: dev.os_type === 'windows' ? 'powershell' : 'bash',
       timeoutMs: 10_000

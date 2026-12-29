@@ -1232,49 +1232,19 @@ export function decryptBufferVrmmenc2(encBuf: Buffer, passphrase: string): Buffe
 }
 
 /**
- * Encrypts a file on disk to `outPath` using streaming VRMMENC2 AEAD with atomic rename.
+ * Returns true when loopback integrations are explicitly permitted via env var.
  */
-export async function encryptFileStreaming(inPath: string, outPath: string, passphrase: string): Promise<void> {
-  const tmpOutPath = `${outPath}.tmp.${crypto.randomUUID()}`;
-  try {
-    await pipeline(
-      fs.createReadStream(inPath),
-      createStreamingEncryptStream(passphrase),
-      fs.createWriteStream(tmpOutPath, { mode: 0o600 })
-    );
-    try {
-      await fs.promises.chmod(tmpOutPath, 0o600);
-    } catch {}
-    await fs.promises.rename(tmpOutPath, outPath);
-  } catch (err) {
-    try {
-      if (fs.existsSync(tmpOutPath)) await fs.promises.unlink(tmpOutPath);
-    } catch {}
-    throw err;
-  }
+export function isLoopbackIntegrationAllowed(): boolean {
+  return process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true';
 }
 
 /**
- * Decrypts a VRMMENC2 file on disk to `outPath` using streaming AEAD with atomic rename.
+ * Constant-time string comparison using SHA-256 digests so lengths never leak.
  */
-export async function decryptFileStreaming(inPath: string, outPath: string, passphrase: string): Promise<void> {
-  const tmpOutPath = `${outPath}.tmp.${crypto.randomUUID()}`;
-  try {
-    await pipeline(
-      fs.createReadStream(inPath),
-      createStreamingDecryptStream(passphrase),
-      fs.createWriteStream(tmpOutPath, { mode: 0o600 })
-    );
-    try {
-      await fs.promises.chmod(tmpOutPath, 0o600);
-    } catch {}
-    await fs.promises.rename(tmpOutPath, outPath);
-  } catch (err) {
-    try {
-      if (fs.existsSync(tmpOutPath)) await fs.promises.unlink(tmpOutPath);
-    } catch {}
-    throw err;
-  }
+export function constantTimeEquals(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(String(a), 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(String(b), 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
 }
 
 // ============================================================================

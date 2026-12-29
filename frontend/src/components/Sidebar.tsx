@@ -39,7 +39,6 @@ interface SidebarProps {
   isMobileOpen?: boolean;
   onCloseMobile?: () => void;
   currentUser?: AuthUser | null;
-  meshConnected?: boolean;
   appVersion?: string;
   enabledModules?: EnabledModulesMap;
 }
@@ -56,7 +55,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isMobileOpen = false,
   onCloseMobile,
   currentUser,
-  meshConnected = false,
   appVersion,
   enabledModules = DEFAULT_ENABLED_MODULES
 }) => {
@@ -207,7 +205,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             System Status
             <br />
             <span style={{ color: 'var(--accent-success)', fontWeight: 600 }}>
-              {meshConnected ? '● Connected (Bridge Active)' : '● Online'}
+              ● Online
             </span>
           </div>
         </div>

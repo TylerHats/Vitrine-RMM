@@ -2,7 +2,12 @@ import crypto from 'crypto';
 import { Readable } from 'stream';
 import type { FastifyRequest } from 'fastify';
 import { db, APP_VERSION } from '../../db/index.js';
-import { decryptVaultSecret, computeAgentTokenHash, computeLegacyAgentTokenHash } from '../vault/index.js';
+import {
+  decryptVaultSecret,
+  computeAgentTokenHash,
+  computeLegacyAgentTokenHash,
+  constantTimeEquals
+} from '../vault/index.js';
 import {
   processAgentCheckin,
   processAgentTaskResult,
@@ -130,14 +135,6 @@ interface ActivePtyWaiter {
   onData: (chunk: string) => void;
   onReady?: (protocol: string) => void;
   onExit?: (reason?: string) => void;
-}
-
-function constantTimeEquals(a: string, b: string): boolean {
-  if (!a || !b) return false;
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 function parseSemverTuple(raw?: string | null): [number, number, number] | null {
@@ -344,10 +341,6 @@ export class AgentSocketHub {
     const sess = this.sessions.get(deviceId);
     if (!sess || sess.socket.readyState !== 1) return false;
     return this.sendJson(sess.socket, payload);
-  }
-
-  public getConnectedCount(): number {
-    return this.sessions.size;
   }
 
   public isConnected(deviceId: string): boolean {

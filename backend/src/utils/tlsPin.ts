@@ -76,9 +76,7 @@ export function resolveActiveTlsPinFromSettings(settings: Record<string, any> | 
   backupPin: string;
 } {
   const enabled = Number(settings?.tls_cert_pin_enabled || 0) === 1 || settings?.tls_cert_pin_enabled === true;
-  const allowSelfSigned =
-    String(settings?.tls_mode || '').toLowerCase() === 'self_signed' ||
-    Boolean(settings?.meshcentral_allow_self_signed);
+  const allowSelfSigned = String(settings?.tls_mode || '').toLowerCase() === 'self_signed';
   const primaryPin = normalizeSpkiSha256Pin(settings?.tls_cert_pin_sha256) || '';
   const backupPin = normalizeSpkiSha256Pin(settings?.tls_cert_pin_backup_sha256) || '';
   const pinnedPubKey = enabled ? buildCurlPinnedPubKeyValue(primaryPin, backupPin) : '';

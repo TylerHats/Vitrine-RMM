@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import path from 'path';
 import { db } from '../../db/index.js';
 import { decryptVaultSecret, encryptVaultSecret } from '../vault/index.js';
-import { executeOnDevice } from '../meshcentral/index.js';
+import { executeOnDevice } from '../agent/deviceExecutor.js';
 import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGenerator.js';
 import { trimEndChars } from '../../utils/safeTrim.js';
 

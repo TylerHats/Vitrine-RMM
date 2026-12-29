@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { resolveEffectiveDevicePolicy } from '../policy/index.js';
 import { rotateLapsPasswordVerifiedAsync } from '../laps/index.js';
-import { meshBridge } from '../meshcentral/index.js';
+import { deviceExecutor } from '../agent/deviceExecutor.js';
 import { agentSocketHub } from '../agent/socketHub.js';
 import { decryptVaultSecret } from '../vault/index.js';
 import { assertDeviceNotActiveRelay } from '../relays/index.js';
@@ -214,7 +214,7 @@ export function initiateDeviceOffboard(
             );
             return;
           }
-          meshBridge.dispatchAgentOffboard(deviceId, {
+          deviceExecutor.dispatchAgentOffboard(deviceId, {
             lapsAccountName: policy.lapsAccountName,
             lapsAction: resolvedLapsAction
           });
@@ -240,7 +240,7 @@ export function initiateDeviceOffboard(
       );
     } else {
       // Dispatch actual OS cleanup & agent self-uninstall via MeshCentral tunnel / Companion
-      meshBridge.dispatchAgentOffboard(deviceId, {
+      deviceExecutor.dispatchAgentOffboard(deviceId, {
         lapsAccountName: policy.lapsAccountName,
         lapsAction: resolvedLapsAction
       });
@@ -593,12 +593,12 @@ export function offboardClientTenant(
           })
             .then((rotRes) => {
               if (!rotRes?.verifiedOnEndpoint) return;
-              meshBridge.dispatchRawNodeOffboard(rawNodeTarget, lapsAccount, devLapsAction, devOsType, dev.id);
+              deviceExecutor.dispatchRawNodeOffboard(rawNodeTarget, lapsAccount, devLapsAction, devOsType, dev.id);
             })
             .catch(() => {});
           pendingFinalRotations.push(rotTask);
         } else {
-          meshBridge.dispatchAgentOffboard(dev.id, {
+          deviceExecutor.dispatchAgentOffboard(dev.id, {
             lapsAccountName: lapsAccount,
             lapsAction: devLapsAction
           });
@@ -864,7 +864,7 @@ export function handleAgentCheckInOrWake(
     const recentlyDispatched = !Number.isNaN(quietAtMs) && Date.now() - quietAtMs < 30_000;
 
     if (!recentlyDispatched) {
-      meshBridge.dispatchRawNodeOffboard(
+      deviceExecutor.dispatchRawNodeOffboard(
         devTombstone.mesh_node_id || devTombstone.device_id,
         lapsAccountName,
         lapsAction,
@@ -950,7 +950,7 @@ export function handleAgentCheckInOrWake(
       void rotTask
         .then((rotRes) => {
           if (!rotRes?.verifiedOnEndpoint) return;
-          meshBridge.dispatchAgentOffboard(deviceId, {
+          deviceExecutor.dispatchAgentOffboard(deviceId, {
             lapsAccountName: targetLapsAccount,
             lapsAction
           });
@@ -958,7 +958,7 @@ export function handleAgentCheckInOrWake(
         })
         .catch(() => {});
     } else {
-      meshBridge.dispatchAgentOffboard(deviceId, {
+      deviceExecutor.dispatchAgentOffboard(deviceId, {
         lapsAccountName: targetLapsAccount,
         lapsAction
       });

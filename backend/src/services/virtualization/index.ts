@@ -1,6 +1,6 @@
 import { db } from '../../db/index.js';
 import { decryptVaultSecret, safeOutboundFetch, validateOutboundHostSafety } from '../vault/index.js';
-import { meshBridge } from '../meshcentral/index.js';
+import { deviceExecutor } from '../agent/deviceExecutor.js';
 import { quotePowerShellLiteral } from '../agent/installerGenerator.js';
 import { resolveActiveRelayForScope } from '../relays/index.js';
 import { executeRelayScriptNoQueue, formatUrlHost, probeTcpPort as networkProbeTcpPort } from '../network/index.js';
@@ -374,7 +374,7 @@ export async function syncVirtualizationHost(
     }
 
     const ps = `Write-Output '__VITRINE_JSON__'; $vms = @(Get-VM | Select-Object @{N='Id';E={$_.VMId.ToString()}}, Name, @{N='StateStr';E={$_.State.ToString()}}, ProcessorCount, @{N='RamGb';E={[math]::Max(1,[math]::Round($_.MemoryAssigned/1GB,0))}}); ConvertTo-Json -InputObject $vms -Compress; Write-Output '__VITRINE_END__'`;
-    const execRes = await meshBridge.executeCommandOnNode(linkedId, ps, { runAs: 'system', timeoutMs: 9000, noQueue: true });
+    const execRes = await deviceExecutor.executeCommandOnNode(linkedId, ps, { runAs: 'system', timeoutMs: 9000, noQueue: true });
     if (execRes.live && execRes.exitCode === 0 && execRes.output) {
       const parsed = extractJsonBetweenMarkers(execRes.output);
       if (parsed !== null) {
@@ -802,7 +802,7 @@ export async function dispatchLiveHypervisorVmAction(
           : action === 'reboot'
             ? `Restart-VM -Name ${vmLit} -Force`
             : `Checkpoint-VM -Name ${vmLit} -SnapshotName ('Vitrine-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))`;
-    const res = await meshBridge.executeCommandOnNode(hvTargetDevice, hvCmd, {
+    const res = await deviceExecutor.executeCommandOnNode(hvTargetDevice, hvCmd, {
       runAs: 'system',
       timeoutMs: 12000,
       noQueue: true

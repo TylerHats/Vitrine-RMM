@@ -397,97 +397,13 @@ ensure_data_subdirs() {
 
 APP_VERSION="$(node -p "try { require('./package.json').version || require('./backend/package.json').version } catch { '3.6.0' }" 2>/dev/null || echo "3.6.0")"
 
-LOCAL_MS2_FOUND=0
-LOCAL_MS2_DIR=""
-LOCAL_MS2_SERVICE=""
-
-# Strictly read-only detection of any local MeshCentral 2 instance on this host (never touches files outside $PROJ_ROOT)
-detect_local_meshcentral() {
-    LOCAL_MS2_FOUND=0
-    LOCAL_MS2_DIR=""
-    LOCAL_MS2_SERVICE=""
-
-    local canon_proj
-    canon_proj="$(cd "$PROJ_ROOT" 2>/dev/null && pwd -P || printf '%s' "$PROJ_ROOT")"
-
-    if command -v systemctl &> /dev/null; then
-        local unit_files line unit_name unit_cfg wd
-        unit_files="$(systemctl list-unit-files --no-pager 2>/dev/null || true)"
-        while IFS= read -r line; do
-            unit_name="${line%%[[:space:]]*}"
-            if [[ -n "$unit_name" && "$unit_name" != "vitrine-rmm.service" && "$unit_name" == *meshcentral*.service ]]; then
-                LOCAL_MS2_FOUND=1
-                LOCAL_MS2_SERVICE="$unit_name"
-                unit_cfg="$(systemctl cat "$unit_name" 2>/dev/null || true)"
-                wd="$(printf '%s\n' "$unit_cfg" | sed -n 's/^WorkingDirectory=//p' | head -n 1 | sed 's/^"//; s/"$//')"
-                if [ -n "$wd" ] && [ -d "$wd" ]; then
-                    LOCAL_MS2_DIR="$wd"
-                fi
-                break
-            fi
-        done <<< "$unit_files"
-    fi
-
-    if [ "$LOCAL_MS2_FOUND" -eq 0 ] && command -v pgrep &> /dev/null; then
-        local proc_lines pline
-        proc_lines="$(pgrep -af "node.*meshcentral" 2>/dev/null || true)"
-        while IFS= read -r pline; do
-            if [ -n "$pline" ] && [[ "$pline" != *"$canon_proj"* ]] && [[ "$pline" != *"dev-meshcentral"* ]]; then
-                LOCAL_MS2_FOUND=1
-                break
-            fi
-        done <<< "$proc_lines"
-    fi
-
-    if [ "$LOCAL_MS2_FOUND" -eq 0 ] || [ -z "$LOCAL_MS2_DIR" ]; then
-        local candidates=(
-            "/opt/meshcentral"
-            "/var/lib/meshcentral"
-            "/srv/meshcentral"
-            "/usr/local/meshcentral"
-            "/root/meshcentral"
-            "/root"
-        )
-        local hdir
-        for hdir in /home/*; do
-            if [ -d "$hdir" ]; then
-                candidates+=("$hdir" "$hdir/meshcentral")
-            fi
-        done
-
-        local cand resolved_cand
-        for cand in "${candidates[@]}"; do
-            [ -d "$cand" ] || continue
-            resolved_cand="$(cd "$cand" 2>/dev/null && pwd -P || true)"
-            [ -n "$resolved_cand" ] || continue
-            if [ "$resolved_cand" = "$canon_proj" ] || [[ "$resolved_cand" == "$canon_proj/"* ]]; then
-                continue
-            fi
-            if [ -f "$resolved_cand/node_modules/meshcentral/meshctrl.js" ] || [ -f "$resolved_cand/meshcentral-data/config.json" ]; then
-                LOCAL_MS2_FOUND=1
-                if [ -z "$LOCAL_MS2_DIR" ]; then
-                    LOCAL_MS2_DIR="$resolved_cand"
-                fi
-                break
-            fi
-        done
-    fi
-}
-
-detect_local_meshcentral
-
 ui_ok "Node.js $(node -v) and npm $(npm -v) found."
 
 ui_section "Checking this server"
 
-# 2. Host Environment & Local MeshCentral 2 Check (ZERO writes outside $PROJ_ROOT)
-ui_step "Checking host environment for local MeshCentral 2 services (strictly read-only)..."
-if [ "$LOCAL_MS2_FOUND" -eq 1 ]; then
-    LOCAL_MS2_LOC="${LOCAL_MS2_DIR:-$LOCAL_MS2_SERVICE}"
-    ui_ok "Detected local MeshCentral 2 installation (${LOCAL_MS2_LOC:-detected}) — running in isolated co-existence mode (never modified or stopped)."
-else
-    ui_info "Standalone host detected (no local MeshCentral 2 instance found on this host)."
-fi
+# 2. Host Environment Check (ZERO writes outside $PROJ_ROOT)
+ui_step "Checking host environment..."
+ui_info "Ready for standalone native Vitrine RMM installation."
 
 # 3. Port Validation & Upgrade-Safe Collision Check (TCP only)
 validate_port_int() {
@@ -578,11 +494,7 @@ if [ -z "$DEFAULT_PORT" ]; then
         if ! is_port_in_use "$candidate_port" || is_port_owned_by_vitrine "$candidate_port"; then
             DEFAULT_PORT="$candidate_port"
             if [ "$candidate_port" -eq 8080 ]; then
-                if [ "$LOCAL_MS2_FOUND" -eq 1 ]; then
-                    ui_ok "Port ${DEFAULT_PORT} is available and isolated from local MeshCentral ports."
-                else
-                    ui_ok "Port ${DEFAULT_PORT} is available."
-                fi
+                ui_ok "Port ${DEFAULT_PORT} is available."
             else
                 ui_ok "Auto-selected available non-conflicting port: ${DEFAULT_PORT}"
             fi
@@ -888,9 +800,6 @@ if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]]; then
     }
 
     SERVICE_DESC="Vitrine RMM Fleet Orchestration Engine"
-    if [ "$LOCAL_MS2_FOUND" -eq 1 ]; then
-        SERVICE_DESC="Vitrine RMM Fleet Orchestration Engine (Isolated from MeshCentral)"
-    fi
 
     CAP_DIRECTIVES=""
     if [ "$DEFAULT_PORT" -lt 1024 ]; then
@@ -1108,9 +1017,6 @@ if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]]; then
     SUMMARY_LINES+=("Logs|journalctl -u vitrine-rmm -f")
 else
     SUMMARY_LINES+=("Start|cd backend && npm start")
-fi
-if [ "$LOCAL_MS2_FOUND" -eq 1 ]; then
-    SUMMARY_LINES+=("" "The local MeshCentral 2 install was left untouched.")
 fi
 ui_box "Vitrine RMM is ready" "${SUMMARY_LINES[@]}"
 echo ""

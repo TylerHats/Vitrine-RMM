@@ -30,7 +30,7 @@ export const TAB_REQUIRED_RESOURCES: Record<ConcreteSettingsSectionId, SettingsR
   users: ['users', 'activeSessions', 'customRoles', 'tenants', 'relays'],
   modules: ['amtStatus'],
   branding: ['quicksupportPolicy'],
-  agents: ['localMesh', 'meshServers'],
+  agents: [],
   security: ['mfaEnrollment', 'apiKeys', 'tenants'],
   policies: ['customFields', 'maintenanceWindows', 'backupPolicies', 'tenants'],
   notifications: [],
@@ -45,8 +45,6 @@ export const ALL_SETTINGS_RESOURCES: SettingsResourceKey[] = [
   'relays',
   'amtStatus',
   'quicksupportPolicy',
-  'localMesh',
-  'meshServers',
   'mfaEnrollment',
   'apiKeys',
   'customFields',
@@ -127,40 +125,6 @@ export function serializeFieldOptionsFromEditor(raw: string): string {
       .map((s) => s.trim())
       .filter(Boolean)
   );
-}
-
-export function parseMeshTokenPair(raw?: string | null): {
-  user: string;
-  pass: string;
-  isMasked: boolean;
-  isCombinedOnly: boolean;
-} {
-  const trimmed = String(raw || '').trim();
-  if (!trimmed) return { user: '', pass: '', isMasked: false, isCombinedOnly: false };
-  if (/^[•*]{4,}$/.test(trimmed)) return { user: '', pass: '', isMasked: true, isCombinedOnly: false };
-  if (trimmed.startsWith('~t:')) {
-    const rest = trimmed.slice(3);
-    const sepIdx = rest.search(/[:,\s]/);
-    if (sepIdx > 0) {
-      return {
-        user: trimmed.slice(0, 3 + sepIdx),
-        pass: rest.slice(sepIdx + 1).trim(),
-        isMasked: false,
-        isCombinedOnly: false
-      };
-    }
-    return { user: trimmed, pass: '', isMasked: false, isCombinedOnly: false };
-  }
-  if (trimmed.includes(':') && !trimmed.startsWith('c=')) {
-    const idx = trimmed.indexOf(':');
-    return {
-      user: trimmed.slice(0, idx),
-      pass: trimmed.slice(idx + 1),
-      isMasked: false,
-      isCombinedOnly: false
-    };
-  }
-  return { user: '', pass: '', isMasked: false, isCombinedOnly: true };
 }
 
 /**

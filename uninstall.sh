@@ -149,93 +149,11 @@ if [ "$RETENTION_MODE" = "keep_all" ]; then
     KEEP_ENV=1
 fi
 
-LOCAL_MS2_FOUND=0
-LOCAL_MS2_DIR=""
-LOCAL_MS2_SERVICE=""
-
-detect_local_meshcentral() {
-    LOCAL_MS2_FOUND=0
-    LOCAL_MS2_DIR=""
-    LOCAL_MS2_SERVICE=""
-
-    local canon_proj
-    canon_proj="$(cd "$PROJ_ROOT" 2>/dev/null && pwd -P || printf '%s' "$PROJ_ROOT")"
-
-    if command -v systemctl &> /dev/null; then
-        local unit_files line unit_name unit_cfg wd
-        unit_files="$(systemctl list-unit-files --no-pager 2>/dev/null || true)"
-        while IFS= read -r line; do
-            unit_name="${line%%[[:space:]]*}"
-            if [[ -n "$unit_name" && "$unit_name" != "vitrine-rmm.service" && "$unit_name" == *meshcentral*.service ]]; then
-                LOCAL_MS2_FOUND=1
-                LOCAL_MS2_SERVICE="$unit_name"
-                unit_cfg="$(systemctl cat "$unit_name" 2>/dev/null || true)"
-                wd="$(printf '%s\n' "$unit_cfg" | sed -n 's/^WorkingDirectory=//p' | head -n 1 | sed 's/^"//; s/"$//')"
-                if [ -n "$wd" ] && [ -d "$wd" ]; then
-                    LOCAL_MS2_DIR="$(cd "$wd" 2>/dev/null && pwd -P || printf '%s' "$wd")"
-                fi
-                break
-            fi
-        done <<< "$unit_files"
-    fi
-
-    if [ "$LOCAL_MS2_FOUND" -eq 0 ] && command -v pgrep &> /dev/null; then
-        local proc_lines pline
-        proc_lines="$(pgrep -af "node.*meshcentral" 2>/dev/null || true)"
-        while IFS= read -r pline; do
-            if [ -n "$pline" ] && [[ "$pline" != *"$canon_proj"* ]] && [[ "$pline" != *"dev-meshcentral"* ]]; then
-                LOCAL_MS2_FOUND=1
-                break
-            fi
-        done <<< "$proc_lines"
-    fi
-
-    if [ "$LOCAL_MS2_FOUND" -eq 0 ] || [ -z "$LOCAL_MS2_DIR" ]; then
-        local candidates=(
-            "/opt/meshcentral"
-            "/var/lib/meshcentral"
-            "/srv/meshcentral"
-            "/usr/local/meshcentral"
-            "/root/meshcentral"
-            "/root"
-        )
-        local hdir
-        for hdir in /home/*; do
-            if [ -d "$hdir" ]; then
-                candidates+=("$hdir" "$hdir/meshcentral")
-            fi
-        done
-
-        local cand resolved_cand
-        for cand in "${candidates[@]}"; do
-            [ -d "$cand" ] || continue
-            resolved_cand="$(cd "$cand" 2>/dev/null && pwd -P || true)"
-            [ -n "$resolved_cand" ] || continue
-            if [ "$resolved_cand" = "$canon_proj" ] || [[ "$resolved_cand" == "$canon_proj/"* ]]; then
-                continue
-            fi
-            if [ -f "$resolved_cand/node_modules/meshcentral/meshctrl.js" ] || [ -f "$resolved_cand/meshcentral-data/config.json" ]; then
-                LOCAL_MS2_FOUND=1
-                if [ -z "$LOCAL_MS2_DIR" ]; then
-                    LOCAL_MS2_DIR="$resolved_cand"
-                fi
-                break
-            fi
-        done
-    fi
-}
-
-detect_local_meshcentral
-
 echo "=========================================================="
 echo "             Vitrine RMM Uninstallation Script            "
 echo "=========================================================="
 echo "Vitrine RMM v${APP_VERSION}"
 echo "This script will cleanly remove Vitrine RMM from your system."
-if [ "$LOCAL_MS2_FOUND" -eq 1 ]; then
-    echo "SAFETY GUARANTEE: Local MeshCentral 2 services (${LOCAL_MS2_DIR:-$LOCAL_MS2_SERVICE}),"
-    echo "databases, certificates, and agents will NOT be touched."
-fi
 echo "=========================================================="
 echo ""
 
@@ -441,13 +359,6 @@ validate_safe_target_path() {
     if [[ "$canon" =~ ^/home/[^/]+$ ]]; then
         echo "Error: Refusing to operate on user home root for ${label}: $canon" >&2
         return 1
-    fi
-
-    if [ -n "$LOCAL_MS2_DIR" ]; then
-        if [ "$canon" = "$LOCAL_MS2_DIR" ] || [[ "$canon" == "$LOCAL_MS2_DIR/"* ]]; then
-            echo "Error: Refusing to modify local MeshCentral 2 path for ${label}: $canon" >&2
-            return 1
-        fi
     fi
 
     return 0
@@ -757,10 +668,9 @@ if [ "$REMOVE_AGENTS" -eq 1 ] && [ "$DB_EXISTS" -eq 1 ] && [ -f "$PROJ_ROOT/back
             }
 
             const insertStmt = db.prepare(
-              "INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status) VALUES (?, ?, '\''self_uninstall'\'', '\''{\"preserveMeshAgent\":true}'\'', '\''queued'\'')"
+              "INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status) VALUES (?, ?, '\''self_uninstall'\'', '\''{}'\'', '\''queued'\'')"
             );
             const queuedOnlineIds = [];
-            const taskByDeviceId = new Map();
             let queuedTotal = 0;
             for (const d of devs) {
               if (apiCleanedIds.has(d.id)) continue;
@@ -768,7 +678,6 @@ if [ "$REMOVE_AGENTS" -eq 1 ] && [ "$DB_EXISTS" -eq 1 ] && [ -f "$PROJ_ROOT/back
                 try {
                   const taskId = "utask-" + crypto.randomUUID().slice(0, 8);
                   insertStmt.run(taskId, d.id);
-                  taskByDeviceId.set(d.id, taskId);
                   queuedTotal++;
                   if (d.status === "online" || d.status === "isolated" || d.ws_connected === 1) {
                     queuedOnlineIds.push(taskId);
@@ -778,34 +687,7 @@ if [ "$REMOVE_AGENTS" -eq 1 ] && [ "$DB_EXISTS" -eq 1 ] && [ -f "$PROJ_ROOT/back
                 }
               }
             }
-            console.log(`    Queued self_uninstall task(s) for ${queuedTotal} native WSS endpoint(s) (${queuedOnlineIds.length} online, preserveMeshAgent=true).`);
-
-            try {
-              const { meshBridge } = await import("./dist/services/meshcentral/index.js");
-              const meshDevs = devs.filter((d) => d.mesh_node_id && !apiCleanedIds.has(d.id) && (d.status === "online" || d.status === "isolated"));
-              if (meshDevs.length > 0) {
-                if (await meshBridge.reconnectAndWait(4500)) {
-                  let cleaned = 0;
-                  const markDoneStmt = db.prepare("UPDATE agent_tasks SET status = '\''completed'\'', completed_at = CURRENT_TIMESTAMP WHERE id = ?");
-                  for (const md of meshDevs) {
-                    const res = await meshBridge.removeVitrineCompanionOnlyOverMesh(md.id);
-                    if (res.live) {
-                      cleaned++;
-                      const qTid = taskByDeviceId.get(md.id);
-                      if (qTid) {
-                        try { markDoneStmt.run(qTid); } catch {}
-                      }
-                      console.log("    [OK] Cleaned Vitrine companion over MS2 on " + md.hostname);
-                    }
-                  }
-                  console.log(`    MeshCentral companion cleanup completed (${cleaned}/${meshDevs.length} endpoint(s)).`);
-                } else {
-                  console.error("    [!] MeshCentral bridge unavailable; skipping live MS2 companion removal.");
-                }
-              }
-            } catch (meshErr) {
-              console.error("    [!] MeshCentral companion cleanup error:", meshErr?.message || meshErr);
-            }
+            console.log(`    Queued self_uninstall task(s) for ${queuedTotal} native WSS endpoint(s) (${queuedOnlineIds.length} online).`);
 
             if (serverActive && queuedOnlineIds.length > 0) {
               let maxIvSec = 30;
@@ -1144,11 +1026,6 @@ if [ "$ANY_KEPT_IN_PROJ" -eq 0 ]; then
 
     if ! validate_safe_target_path "$CANON_ROOT" "installation directory"; then
         SAFE_TO_REMOVE_DIR=0
-    fi
-    if [ -n "$LOCAL_MS2_DIR" ]; then
-        if [ "$CANON_ROOT" = "$LOCAL_MS2_DIR" ] || [[ "$CANON_ROOT" == "$LOCAL_MS2_DIR/"* ]] || [[ "$LOCAL_MS2_DIR" == "$CANON_ROOT/"* ]]; then
-            SAFE_TO_REMOVE_DIR=0
-        fi
     fi
     if [ ! -f "$CANON_ROOT/uninstall.sh" ] || [ ! -f "$CANON_ROOT/package.json" ] || [ ! -d "$CANON_ROOT/backend" ] || [ ! -d "$CANON_ROOT/frontend" ]; then
         SAFE_TO_REMOVE_DIR=0

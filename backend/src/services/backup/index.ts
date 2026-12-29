@@ -37,17 +37,14 @@ import {
   createStreamingDecryptStream,
   decryptBufferVrmmenc2,
   reloadVaultMasterKey,
-  safeOutboundFetch
+  safeOutboundFetch,
+  isLoopbackIntegrationAllowed
 } from '../vault/index.js';
 
 const MAX_GUNZIP_BYTES = 256 * 1024 * 1024; // 256 MiB anti-gzip-bomb limit
 const ALLOWED_BRANDING_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.ico']);
 const gzipAsync = util.promisify(zlib.gzip);
 const gunzipAsync = util.promisify(zlib.gunzip);
-
-function isLoopbackIntegrationAllowed(): boolean {
-  return process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true';
-}
 
 function readConfiguredEnvMasterKeyForArchive(): string {
   const keyFilePath = process.env.VITRINE_MASTER_KEY_FILE?.trim();
@@ -233,12 +230,7 @@ function isAllowedMeshConfigPath(candidatePath?: string | null): boolean {
   try {
     const resolved = fs.realpathSync(candidatePath);
     if (path.basename(resolved) !== 'config.json') return false;
-    const allowedRoots = [
-      '/opt/meshcentral',
-      '/var/lib/meshcentral',
-      path.resolve(process.cwd(), 'dev-meshcentral'),
-      path.resolve(process.cwd(), '../dev-meshcentral')
-    ];
+    const allowedRoots = ['/opt/meshcentral', '/var/lib/meshcentral'];
     return allowedRoots.some((root) => {
       try {
         const realRoot = fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root);
@@ -1242,16 +1234,6 @@ export class BackupService {
     return pass;
   }
 
-  private unpackArchiveBuffer(rawBuf: Buffer, explicitPassphrase?: string): any {
-    const afterEnc = isStreamingEncryptedArchiveBuffer(rawBuf)
-      ? decryptBufferVrmmenc2(rawBuf, this.resolveRequiredArchivePassphrase(explicitPassphrase))
-      : isEncryptedArchiveBuffer(rawBuf)
-      ? decryptBufferAesGcm(rawBuf, this.resolveRequiredArchivePassphrase(explicitPassphrase))
-      : rawBuf;
-    const jsonBuf = zlib.gunzipSync(afterEnc, { maxOutputLength: MAX_GUNZIP_BYTES });
-    return JSON.parse(jsonBuf.toString('utf8'));
-  }
-
   private async unpackArchiveBufferAsync(rawBuf: Buffer, explicitPassphrase?: string): Promise<any> {
     const extracted = await this.inspectOrExtractArchiveAsync(
       { buffer: rawBuf },
@@ -1867,29 +1849,6 @@ export class BackupService {
     }
   }
 
-  private async createConsistentSqliteSnapshotBufferAsync(): Promise<Buffer> {
-    await fs.promises.mkdir(TMP_DIR_PATH, { recursive: true, mode: 0o700 });
-    let tmpSnapshot: string | null = null;
-    try {
-      tmpSnapshot = this.beginConsistentSqliteSnapshot();
-      try {
-        await fs.promises.chmod(tmpSnapshot, 0o600);
-      } catch {}
-      return await fs.promises.readFile(tmpSnapshot);
-    } catch {
-      try {
-        db.pragma('wal_checkpoint(TRUNCATE)');
-      } catch {}
-      return fs.existsSync(DB_FILE_PATH) ? await fs.promises.readFile(DB_FILE_PATH) : Buffer.alloc(0);
-    } finally {
-      if (tmpSnapshot) {
-        try {
-          if (fs.existsSync(tmpSnapshot)) await fs.promises.unlink(tmpSnapshot);
-        } catch {}
-      }
-    }
-  }
-
   private snapshotAllTables(): Record<string, any[]> {
     // High-volume ephemeral history tables live intact inside rawDbBase64; skip redundant double-serialization in JSON.
     const tableRows = db
@@ -1920,7 +1879,7 @@ export class BackupService {
     const gitCommit = APP_INSTALLED_COMMIT;
     const dbSchemaVersion = APP_SCHEMA_VERSION;
     const includesBranding = Boolean(settings.backup_include_branding ?? 1);
-    const includesMeshConfig = Boolean(settings.backup_include_mesh_config ?? 1);
+    const includesMeshConfig = false;
 
     const backupId = `bak-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const timestampSlug = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -1977,9 +1936,7 @@ export class BackupService {
   private getMeshConfigCandidates(primaryLocalConfigPath?: string): string[] {
     return [
       primaryLocalConfigPath && isAllowedMeshConfigPath(primaryLocalConfigPath) ? primaryLocalConfigPath : undefined,
-      '/opt/meshcentral/meshcentral-data/config.json',
-      path.resolve(process.cwd(), 'dev-meshcentral/meshcentral-data/config.json'),
-      path.resolve(process.cwd(), '../dev-meshcentral/meshcentral-data/config.json')
+      '/opt/meshcentral/meshcentral-data/config.json'
     ].filter(Boolean) as string[];
   }
 
@@ -2080,73 +2037,6 @@ export class BackupService {
     if (meta.actuallyEncrypted && fs.existsSync(updateSigningKeyPath) && !fs.lstatSync(updateSigningKeyPath).isSymbolicLink()) {
       try {
         updateSigningKeyPem = fs.readFileSync(updateSigningKeyPath, 'utf8');
-      } catch {}
-    }
-
-    return {
-      ...meta,
-      brandingLogoBase64,
-      brandingFiles,
-      meshConfigJson,
-      vaultKeyJson,
-      updateSigningKeyPem
-    };
-  }
-
-  private async prepareBackupAssemblyAsync(options?: {
-    triggerType?: 'manual' | 'scheduled' | 'pre-update' | 'pre-restore';
-    notes?: string;
-    actorUsername?: string;
-  }) {
-    const meta = this.prepareBackupAssemblyMetadata(options);
-    let brandingLogoBase64: string | null = null;
-    const brandingFiles: Record<string, string> = {};
-    if (meta.includesBranding && fs.existsSync(BRANDING_DIR_PATH)) {
-      for (const entry of await fs.promises.readdir(BRANDING_DIR_PATH)) {
-        const ext = path.extname(entry).toLowerCase();
-        if (!ALLOWED_BRANDING_EXTENSIONS.has(ext)) continue;
-        const full = path.join(BRANDING_DIR_PATH, entry);
-        try {
-          const st = await fs.promises.stat(full);
-          if (st.isFile() && st.size <= 15 * 1024 * 1024) {
-            const rawBytes = await fs.promises.readFile(full);
-            if (!isSafeRasterMagicBytes(rawBytes, ext)) continue;
-            const b64 = rawBytes.toString('base64');
-            brandingFiles[entry] = b64;
-            if (entry === 'logo.png') brandingLogoBase64 = b64;
-          }
-        } catch {}
-      }
-    }
-
-    let meshConfigJson: string | null = null;
-    if (meta.includesMeshConfig) {
-      for (const p of this.getMeshConfigCandidates(meta.primaryServerLocalConfigPath)) {
-        try {
-          if (isAllowedMeshConfigPath(p) && fs.existsSync(p) && (await fs.promises.stat(p)).isFile()) {
-            const extracted = this.extractSafeMeshConfigIfValid(await fs.promises.readFile(p, 'utf8'));
-            if (extracted) {
-              meshConfigJson = extracted;
-              break;
-            }
-          }
-        } catch {}
-      }
-    }
-
-    let vaultKeyJson: string | null = null;
-    const vaultKeyPath = path.join(DATA_DIR_PATH, '.vault-key.json');
-    if (meta.actuallyEncrypted && fs.existsSync(vaultKeyPath)) {
-      try {
-        vaultKeyJson = await fs.promises.readFile(vaultKeyPath, 'utf8');
-      } catch {}
-    }
-
-    let updateSigningKeyPem: string | null = null;
-    const updateSigningKeyPath = path.join(DATA_DIR_PATH, UPDATE_SIGNING_KEY_FILENAME);
-    if (meta.actuallyEncrypted && fs.existsSync(updateSigningKeyPath) && !fs.lstatSync(updateSigningKeyPath).isSymbolicLink()) {
-      try {
-        updateSigningKeyPem = await fs.promises.readFile(updateSigningKeyPath, 'utf8');
       } catch {}
     }
 
@@ -3422,167 +3312,6 @@ export class BackupService {
     return { ok: true, actualSchemaVersion, actualAppVersion, actualGitCommit, compat };
   }
 
-  public restoreFromBackup(
-    backupId: string,
-    resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import',
-    passphraseOverride?: string,
-    actorUsername = 'admin',
-    actorSessionId?: string,
-    options?: { restoreMeshConfig?: boolean }
-  ) {
-    const row = db.prepare('SELECT * FROM system_backups WHERE id = ?').get(backupId) as any;
-    if (!row) {
-      return { success: false, error: 'Backup record not found.' };
-    }
-    if (!this.isPathInsideBackupsDir(row.file_path) || !fs.existsSync(row.file_path)) {
-      return {
-        success: false,
-        error: 'Backup archive file is missing or outside the managed backups directory.'
-      };
-    }
-
-    const diskBytes = fs.readFileSync(row.file_path);
-    if (row.sha256_hash) {
-      const actualHash = crypto.createHash('sha256').update(diskBytes).digest('hex');
-      if (actualHash !== row.sha256_hash) {
-        return {
-          success: false,
-          error: 'Backup archive SHA-256 integrity check failed; file on disk does not match catalog digest.'
-        };
-      }
-    }
-
-    let extracted: ReturnType<BackupService['unpackOrExtractArchiveSync']>;
-    try {
-      extracted = this.unpackOrExtractArchiveSync(diskBytes, passphraseOverride);
-    } catch (err: any) {
-      return {
-        success: false,
-        error: `Failed to decrypt or unpack backup archive: ${err?.message || 'Corrupted archive'}`
-      };
-    }
-
-    try {
-      if (extracted.kind === 'v2_json') {
-        const parsed = extracted.parsed;
-        const evalRes = this.evaluateRestoreArchiveCompatibility({
-          manifest: parsed?.manifest,
-          row,
-          resolutionMode,
-          hasDatabasePayload: Boolean(parsed?.rawDbBase64),
-          hasCompatibilityImportPayload: Boolean(parsed?.tablesSnapshot && typeof parsed.tablesSnapshot === 'object')
-        });
-        if (!evalRes.ok) return evalRes.response;
-
-        const safetyBackup = this.createBackup({
-          triggerType: 'pre-restore',
-          notes: `Automatic safety snapshot before restoring ${row.filename}`,
-          actorUsername
-        });
-        const { preservedBackups, actorSessionRow } = this.capturePreRestoreMetadata(actorSessionId);
-
-        if (resolutionMode === 'compatibility_safe_import') {
-          this.executeCompatibilitySafeImport(parsed);
-        } else {
-          const staged = this.stageAndVerifyRestoreDbFile(parsed.rawDbBase64);
-          if (!staged.ok) {
-            return { success: false, error: staged.error };
-          }
-          try {
-            void beforeDbCloseHook?.();
-          } catch {}
-          try {
-            this.performBinaryDatabaseSwapAndRestoreVault(
-              staged.tempPath,
-              parsed.vaultKeyJson,
-              parsed.updateSigningKeyPem
-            );
-          } finally {
-            try {
-              void afterDbReopenHook?.();
-            } catch {}
-          }
-        }
-
-        return this.finalizeRestoredStateAndAssets({
-          row,
-          parsed,
-          actualSchemaVersion: evalRes.actualSchemaVersion,
-          compat: evalRes.compat,
-          resolutionMode,
-          safetyBackupId: safetyBackup.id,
-          actorUsername,
-          preservedBackups,
-          actorSessionRow,
-          options
-        });
-      }
-
-      // V3 Tar Archive Restore (Sync)
-      const evalRes = this.evaluateRestoreArchiveCompatibility({
-        manifest: extracted.manifest,
-        row,
-        resolutionMode,
-        hasDatabasePayload: Boolean(extracted.extractedDbPath),
-        hasCompatibilityImportPayload: Boolean(extracted.extractedDbPath)
-      });
-      if (!evalRes.ok) return evalRes.response;
-
-      const dbCheck = this.verifySqliteFileIntegrity(extracted.extractedDbPath!, 'quick_check');
-      if (!dbCheck.ok) {
-        return { success: false, error: dbCheck.error };
-      }
-
-      const safetyBackup = this.createBackup({
-        triggerType: 'pre-restore',
-        notes: `Automatic safety snapshot before restoring ${row.filename}`,
-        actorUsername
-      });
-      const { preservedBackups, actorSessionRow } = this.capturePreRestoreMetadata(actorSessionId);
-
-      if (resolutionMode === 'compatibility_safe_import') {
-        this.executeCompatibilitySafeImport({
-          extractedDbPath: extracted.extractedDbPath,
-          vaultKeyJson: extracted.vaultKeyJson,
-          updateSigningKeyPem: extracted.updateSigningKeyPem
-        });
-      } else {
-        try {
-          void beforeDbCloseHook?.();
-        } catch {}
-        try {
-          this.performBinaryDatabaseSwapAndRestoreVault(
-            extracted.extractedDbPath!,
-            extracted.vaultKeyJson,
-            extracted.updateSigningKeyPem
-          );
-        } finally {
-          try {
-            void afterDbReopenHook?.();
-          } catch {}
-        }
-      }
-
-      return this.finalizeRestoredStateAndAssets({
-        row,
-        parsed: {
-          meshConfigJson: extracted.meshConfigJson,
-          brandingDirPath: extracted.brandingDirPath
-        },
-        actualSchemaVersion: evalRes.actualSchemaVersion,
-        compat: evalRes.compat,
-        resolutionMode,
-        safetyBackupId: safetyBackup.id,
-        actorUsername,
-        preservedBackups,
-        actorSessionRow,
-        options
-      });
-    } finally {
-      extracted.cleanup();
-    }
-  }
-
   private async executeRestoreFromSourceAsync(
     source: { filePath?: string; buffer?: Buffer },
     row: any,
@@ -3804,70 +3533,6 @@ export class BackupService {
       actorUsername,
       skipPreRestoreSafetyBackup: true
     });
-  }
-
-  public async restoreBackup(
-    backupId: string,
-    resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import',
-    passphraseOverride?: string,
-    actorUsername = 'admin',
-    actorSessionId?: string,
-    options?: { restoreMeshConfig?: boolean }
-  ) {
-    return await this.restoreFromBackupAsync(
-      backupId,
-      resolutionMode,
-      passphraseOverride,
-      actorUsername,
-      actorSessionId,
-      options
-    );
-  }
-
-  public async restoreBackupFromFile(
-    filePath: string,
-    options?: {
-      resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import';
-      passphrase?: string;
-      actorUsername?: string;
-      actorSessionId?: string;
-      restoreMeshConfig?: boolean;
-      skipPreRestoreSafetyBackup?: boolean;
-    }
-  ) {
-    if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-      return { success: false, error: 'Backup archive file does not exist.' };
-    }
-    const row = {
-      id: `file-${Date.now()}`,
-      filename: path.basename(filePath),
-      file_path: filePath,
-      trigger_type: 'uploaded'
-    };
-    return await this.executeRestoreFromSourceAsync({ filePath }, row, options);
-  }
-
-  public async restoreBackupFromBuffer(
-    rawBuffer: Buffer,
-    options?: {
-      filename?: string;
-      resolutionMode?: 'auto_migrate' | 'upgrade_software_to_match' | 'compatibility_safe_import';
-      passphrase?: string;
-      actorUsername?: string;
-      actorSessionId?: string;
-      restoreMeshConfig?: boolean;
-      skipPreRestoreSafetyBackup?: boolean;
-    }
-  ) {
-    if (!Buffer.isBuffer(rawBuffer) || rawBuffer.length < 32) {
-      return { success: false, error: 'Backup archive buffer is empty or truncated.' };
-    }
-    const row = {
-      id: `buf-${Date.now()}`,
-      filename: sanitizeBackupFilename(options?.filename || `buffer-restore-${Date.now()}.vrmm-backup.gz`),
-      trigger_type: 'uploaded'
-    };
-    return await this.executeRestoreFromSourceAsync({ buffer: rawBuffer }, row, options);
   }
 
   private prepareUploadedBackupRecord(payload: {

@@ -12,9 +12,7 @@ import type {
   BackupPolicy,
   CustomFieldDefinition,
   CustomRole,
-  LocalMeshCentralDetection,
   MaintenanceWindow,
-  MeshServer,
   RbacUser,
   ScopedApiKey,
   Settings,
@@ -29,9 +27,7 @@ import {
   fetchBackupPolicies,
   fetchCustomFields,
   fetchCustomRoles,
-  fetchLocalMeshCentralStatus,
   fetchMaintenanceWindows,
-  fetchMeshServers,
   fetchMfaEnrollment,
   fetchPolicies,
   fetchRelays,
@@ -58,8 +54,7 @@ import {
   TAB_REQUIRED_RESOURCES,
   getErrorMessage,
   isErrorMessage,
-  normalizeInstallerDownloadRole,
-  parseMeshTokenPair
+  normalizeInstallerDownloadRole
 } from './settings/helpers.js';
 import type {
   AmtDraftState,
@@ -205,9 +200,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     enabled: true
   });
 
-  const [localMesh, setLocalMesh] = useState<LocalMeshCentralDetection | null>(null);
-  const [meshServers, setMeshServers] = useState<MeshServer[]>([]);
-
   const [mfaInfo, setMfaInfo] = useState<MfaEnrollmentInfo | null>(null);
   const [apiKeys, setApiKeys] = useState<ScopedApiKey[]>([]);
 
@@ -304,16 +296,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             enabled: qs.tray_enabled !== 0 && qs.tray_enabled !== false
           });
         }
-        break;
-      }
-      case 'localMesh': {
-        const info = await fetchLocalMeshCentralStatus();
-        if (mountedRef.current) setLocalMesh(info);
-        break;
-      }
-      case 'meshServers': {
-        const list = await fetchMeshServers();
-        if (mountedRef.current) setMeshServers(list);
         break;
       }
       case 'mfaEnrollment': {
@@ -596,7 +578,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     activeSection === 'all' || activeSection === key;
 
   const showStickySaveBar = SAVEABLE_SECTIONS.has(activeSection) || isDirty;
-  const savedMeshTokenInfo = parseMeshTokenPair(settings.meshcentral_api_token);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.35rem' }} id="settings-view">
@@ -829,10 +810,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             updateFormField={updateFormField}
             updateFormFields={updateFormFields}
             applyPersistedPatch={applyPersistedPatch}
-            localMesh={localMesh}
-            meshServers={meshServers}
-            meshTokenHasSaved={savedMeshTokenInfo.isMasked}
-            savedMeshTokenValue={settings.meshcentral_api_token}
             refreshResources={refreshResources}
             requestConfirm={setConfirmRequest}
             requestMfaRetry={setPendingMfaAction}

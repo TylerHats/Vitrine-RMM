@@ -1,5 +1,4 @@
 import type {
-  Device,
   Policy,
   Patch,
   ScriptItem,
@@ -350,20 +349,7 @@ export async function createSmartGroup(
   });
 }
 
-export async function updateSmartGroup(
-  id: string,
-  group: Partial<SmartGroup>
-): Promise<{ success: boolean; id: string; matchedCount?: number; matchedDeviceIds?: string[] }> {
-  return requestJson(`/smart-groups/${encodeURIComponent(id)}`, {
-    method: 'PUT',
-    body: JSON.stringify(group),
-    returnErrorPayload: true
-  });
-}
 
-export async function fetchSmartGroupDevices(id: string): Promise<Device[]> {
-  return requestJson<Device[]>(`/smart-groups/${encodeURIComponent(id)}/devices`);
-}
 
 export async function deleteSmartGroup(id: string): Promise<{ success: boolean }> {
   return requestJson(`/smart-groups/${encodeURIComponent(id)}`, {

@@ -8,7 +8,7 @@ import {
   QUICKSUPPORT_SANDBOX_TENANT_ID
 } from '../../db/index.js';
 import { authenticateAgentRequest } from '../../services/agent/agentAuth.js';
-import { meshBridge } from '../../services/meshcentral/index.js';
+import { deviceExecutor } from '../../services/agent/deviceExecutor.js';
 import { getLapsCredential } from '../../services/laps/index.js';
 import { resolvePolicyForInstallerScope } from '../../services/policy/index.js';
 import {
@@ -630,24 +630,6 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
       };
     }
 
-    const liveSession = await meshBridge.createLiveDeviceSessionUrl({
-      deviceId,
-      mode: mode === 'ghost' ? 'terminal' : 'desktop',
-      viewOnly: mode === 'view_only',
-      guestName: `${authz.grant.vendor_name} (${authz.grant.temp_username})`,
-      durationMinutes: 60
-    });
-
-    db.prepare(`
-      INSERT INTO audit_logs (id, username, device_id, action, details)
-      VALUES (?, ?, ?, 'Vendor Scoped Remote Session', ?)
-    `).run(
-      `aud-grem-${crypto.randomUUID()}`,
-      actor,
-      deviceId,
-      `Vendor '${authz.grant.vendor_name}' launched ${mode} session on ${dev.hostname}`
-    );
-
     return {
       success: true,
       sessionId: `gsess-${crypto.randomUUID().slice(0, 8)}`,
@@ -655,8 +637,9 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
       hostname: dev.hostname,
       osType: dev.os_type,
       mode,
-      meshRelayUrl: liveSession.url,
-      shareLinkSource: liveSession.live ? 'meshcentral_share_link' : 'unavailable',
+      meshRelayUrl: null,
+      meshRelayError: `Native Vitrine agent WebSocket is not connected for ${dev.hostname}.`,
+      shareLinkSource: 'unavailable',
       isGuestPortal: true
     };
   });
@@ -739,7 +722,7 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
       }
     }
 
-    const execRes = await meshBridge.executeCommandOnNode(deviceId, guestCmd, {
+    const execRes = await deviceExecutor.executeCommandOnNode(deviceId, guestCmd, {
       runAs: 'user',
       shell: guestShell,
       timeoutMs: 12_000
@@ -1293,68 +1276,6 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
   server.get('/api/agent/deploy', serveTokenAuthenticatedInstaller);
   server.get('/api/agent/download', serveTokenAuthenticatedInstaller);
 
-  server.get('/api/agent/mesh-binary', async (request, reply) => {
-    const rate = checkRateLimit(`mesh-bin:${request.ip}`, 20, 60_000);
-    if (!rate.allowed) {
-      return reply.status(429).send({
-        error: `Too many MeshAgent binary download requests. Try again in ${rate.retryAfterSec}s.`,
-        retryAfterSec: rate.retryAfterSec
-      });
-    }
-
-    const query = (request.query || {}) as { arch?: string; token?: string };
-    const rawToken = String(query.token || request.headers['x-vitrine-enrollment-token'] || '').trim();
-    const verifiedUser = getVerifiedNonMfaUser(request);
-    const isTechAuth = Boolean(
-      verifiedUser &&
-        !request.auth?.isApiKey &&
-        isTechnicianOrAbove(verifiedUser.role) &&
-        hasUserPermission(verifiedUser, 'devices:manage')
-    );
-
-    const resolvedToken = rawToken ? resolveValidInstallerToken(rawToken) : null;
-    if (!isTechAuth && resolvedToken?.isQuickSupportSession) {
-      return reply.status(403).send({
-        error: 'QuickSupport tokens are not permitted to download MeshAgent payloads.'
-      });
-    }
-    const tokenAuthorized = Boolean(resolvedToken && !resolvedToken.isQuickSupportSession);
-
-    if (!tokenAuthorized && !isTechAuth) {
-      return reply.status(401).send({
-        error: 'Valid, non-expired deployment token or authenticated technician session is required.'
-      });
-    }
-
-    const rawArch = String(query.arch || 'x64').trim().toLowerCase();
-    const arch: 'x64' | 'arm64' | 'x86' =
-      rawArch === 'arm64' || rawArch === 'aarch64'
-        ? 'arm64'
-        : rawArch === 'x86' || rawArch === 'ia32' || rawArch === '32'
-          ? 'x86'
-          : 'x64';
-
-    const settings = (db.prepare('SELECT meshcentral_allow_self_signed FROM settings WHERE id = 1').get() || {}) as {
-      meshcentral_allow_self_signed?: number;
-    };
-
-    try {
-      const built = await installerGenerator.getOrBuildSignedMeshBinary(
-        arch,
-        Boolean(settings.meshcentral_allow_self_signed)
-      );
-      reply.header('Content-Type', 'application/octet-stream');
-      reply.header('Content-Disposition', buildSafeContentDisposition(built.filename));
-      reply.header('X-Content-SHA256', built.sha256);
-      reply.header('X-Vitrine-Code-Signed', built.signed ? 'true' : 'false');
-      return reply.send(built.buffer);
-    } catch (err: any) {
-      return reply.status(502).send({
-        error: err?.message || 'Failed to build or fetch MeshCentral agent binary.'
-      });
-    }
-  });
-
   server.get('/api/agent/binary', async (request, reply) => {
     const rate = checkRateLimit(`agent-bin:${request.ip}`, 40, 60_000);
     if (!rate.allowed) {
@@ -1903,7 +1824,7 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
               : `if [ "$(id -u)" = "0" ]; then id -u${promoteSuffix}; else printf '%s\n' "$VITRINE_ELEV_PASS" | su -c "id -u${promoteSuffix}" "$VITRINE_ELEV_USER" 2>/dev/null || printf '%s\n' "$VITRINE_ELEV_PASS" | sudo -S sh -c "id -u${promoteSuffix}"; fi`;
         }
 
-        const execRes = await meshBridge.executeCommandOnNode(device.id, elevCmd, {
+        const execRes = await deviceExecutor.executeCommandOnNode(device.id, elevCmd, {
           runAs: credSource === 'end_user_uac' ? 'user' : 'system',
           shell: device.os_type === 'windows' ? 'powershell' : 'bash',
           env: envVars,

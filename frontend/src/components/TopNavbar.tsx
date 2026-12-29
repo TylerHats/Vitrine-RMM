@@ -53,7 +53,6 @@ interface TopNavbarProps {
   onSelectView?: (view: string) => void;
   onNavigateDevices?: (preset?: DevicesPresetFilter) => void;
   currentUser?: AuthUser | null;
-  meshConnected?: boolean;
   onLogout?: () => void;
   enabledModules?: EnabledModulesMap;
 }
@@ -84,7 +83,6 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
   onSelectView,
   onNavigateDevices,
   currentUser,
-  meshConnected = false,
   onLogout,
   enabledModules = DEFAULT_ENABLED_MODULES
 }) => {
@@ -577,15 +575,11 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
 
       <div className="topbar-right">
         <div
-          className={`mesh-status-indicator`}
-          title={
-            meshConnected
-              ? 'All core services operational; external MeshCentral bridge connected'
-              : 'All core services operational'
-          }
+          className="mesh-status-indicator"
+          title="All core services operational"
         >
           <div className="pulse-dot" />
-          <span>{meshConnected ? 'Healthy (Bridge)' : 'System Healthy'}</span>
+          <span>System Healthy</span>
         </div>
 
         {canMutate && (
@@ -821,7 +815,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
                       >
                         <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.5rem' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-                            {notif.type.includes('mesh') ? (
+                            {notif.type.includes('sync') ? (
                               <RefreshCw size={14} color={severityColor} />
                             ) : isDanger ? (
                               <AlertTriangle size={14} color={severityColor} />

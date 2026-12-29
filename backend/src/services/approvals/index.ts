@@ -73,18 +73,6 @@ export const SCRIPT_APPROVAL_MODES = new Set<ScriptApprovalMode>([
   'multi_super_admin'
 ]);
 
-export const APPROVAL_ACTION_KEYS = new Set<ApprovalActionKey>([
-  'bulk_script_run',
-  'script_run_default',
-  'laps_reveal_export',
-  'device_offboard',
-  'backup_restore',
-  'dual_control_config',
-  'updater_apply',
-  'user_role_elevation',
-  'jit_admin_elevation'
-]);
-
 export const SUPER_ADMIN_ONLY_ACTIONS = new Set<string>([
   'backup_restore',
   'dual_control_config',
@@ -473,11 +461,6 @@ export function canonicalPayloadHash(payload: unknown): { json: string; sha256: 
 export function getApprovalRule(actionKey: string): ApprovalRuleRecord | null {
   const row = db.prepare('SELECT * FROM approval_rules WHERE action_key = ?').get(actionKey) as any;
   return row ? formatApprovalRule(row) : null;
-}
-
-export function isDualControlConfigActive(): boolean {
-  const rule = getApprovalRule('dual_control_config');
-  return Boolean(rule && rule.enabled && rule.approval_mode !== 'none');
 }
 
 /**

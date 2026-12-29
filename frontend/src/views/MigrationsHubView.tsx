@@ -1,12 +1,19 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { ArrowRightLeft, Search, Rocket, ShieldCheck, Trash2, CheckCircle2, AlertTriangle } from 'lucide-react';
+import { ArrowRightLeft, Search, Rocket, ShieldCheck, Trash2, CheckCircle2, AlertTriangle, ChevronDown, ChevronUp, KeyRound, Plug, Unplug, Download } from 'lucide-react';
 import { AuthUser, Tenant } from '../types/index.js';
 import {
   fetchMigrationProviders,
   scanMigrationProvider,
   deployMigrationNativeAgents,
   verifyMigrationHealth,
-  uninstallLegacyMigrationAgents
+  uninstallLegacyMigrationAgents,
+  fetchMeshMigrationConfig,
+  generateMeshMigrationToken,
+  testDiscoverMeshMigration,
+  importMeshMigrationNodes,
+  disconnectMeshMigration,
+  type MeshMigrationDiscoveredAgent,
+  type MeshMigrationDiscoveredGroup
 } from '../services/api.js';
 import { formatMigrationStage, formatOsLabel } from '../utils/displayFormatters.js';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
@@ -43,7 +50,7 @@ interface MigrationsHubViewProps {
   currentUser?: AuthUser | null;
 }
 
-export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTenantId = 'all' }) => {
+export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ tenants, selectedTenantId = 'all', currentUser }) => {
   const [providers, setProviders] = useState<MigrationProviderItem[]>([]);
   const [providersLoaded, setProvidersLoaded] = useState(false);
   const [providerId, setProviderId] = useState('meshcentral2');
@@ -53,6 +60,162 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
   const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
   const [resultsLog, setResultsLog] = useState<string[]>([]);
   const [serverOverrideUrl, setServerOverrideUrl] = useState('');
+
+  // Self-contained MeshCentral 2 connection & import state (Super Admin only)
+  const isSuperAdmin = currentUser?.role === 'super_admin';
+  const [mcPanelOpen, setMcPanelOpen] = useState(false);
+  const [mcUrl, setMcUrl] = useState('');
+  const [mcToken, setMcToken] = useState('');
+  const [mcHasSavedToken, setMcHasSavedToken] = useState(false);
+  const [mcAllowSelfSigned, setMcAllowSelfSigned] = useState(false);
+  const [mcConnected, setMcConnected] = useState(false);
+  const [mcStatusMsg, setMcStatusMsg] = useState<string | null>(null);
+  const [mcStatusErr, setMcStatusErr] = useState(false);
+  const [mcBusy, setMcBusy] = useState<string | null>(null);
+  const [mcShowTokenGen, setMcShowTokenGen] = useState(false);
+  const [mcGenUser, setMcGenUser] = useState('');
+  const [mcGenPass, setMcGenPass] = useState('');
+  const [mcGenTotp, setMcGenTotp] = useState('');
+  const [mcGroups, setMcGroups] = useState<MeshMigrationDiscoveredGroup[]>([]);
+  const [mcAgents, setMcAgents] = useState<MeshMigrationDiscoveredAgent[]>([]);
+  const [mcSelectedNodes, setMcSelectedNodes] = useState<string[]>([]);
+  const [mcTargetTenantId, setMcTargetTenantId] = useState('');
+
+  useEffect(() => {
+    if (!isSuperAdmin || providerId !== 'meshcentral2') return;
+    let cancelled = false;
+    fetchMeshMigrationConfig()
+      .then((cfg) => {
+        if (cancelled) return;
+        setMcUrl(cfg.url || '');
+        setMcHasSavedToken(Boolean(cfg.hasToken));
+        setMcAllowSelfSigned(Boolean(cfg.allowSelfSigned));
+        setMcConnected(Boolean(cfg.connected));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isSuperAdmin, providerId]);
+
+  const handleMcGenerateToken = async () => {
+    if (!mcUrl.trim() || !mcGenUser.trim() || !mcGenPass) {
+      setMcStatusErr(true);
+      setMcStatusMsg('Enter MeshCentral URL, username, and password to generate a Login Token.');
+      return;
+    }
+    setMcBusy('token');
+    setMcStatusMsg(null);
+    try {
+      const res = await generateMeshMigrationToken({
+        url: mcUrl.trim(),
+        username: mcGenUser.trim(),
+        password: mcGenPass,
+        totp: mcGenTotp.trim() || undefined,
+        tokenName: 'Vitrine Migration',
+        allowSelfSigned: mcAllowSelfSigned
+      });
+      if (res.success && res.combined) {
+        setMcToken(res.combined);
+        setMcHasSavedToken(true);
+        setMcGenPass('');
+        setMcGenTotp('');
+        setMcShowTokenGen(false);
+        setMcStatusErr(false);
+        setMcStatusMsg('Generated persistent Login Token. Click "Test & Discover" to list groups and endpoints.');
+      } else {
+        setMcStatusErr(true);
+        setMcStatusMsg(res.error || 'Failed to generate Login Token.');
+      }
+    } catch (err) {
+      setMcStatusErr(true);
+      setMcStatusMsg(err instanceof Error ? err.message : 'Failed to generate Login Token.');
+    } finally {
+      setMcBusy(null);
+    }
+  };
+
+  const handleMcDiscover = async () => {
+    setMcBusy('discover');
+    setMcStatusMsg(null);
+    try {
+      const report = await testDiscoverMeshMigration({
+        url: mcUrl.trim() || undefined,
+        apiToken: mcToken.trim() || undefined,
+        allowSelfSigned: mcAllowSelfSigned
+      });
+      if (!report.reachable || !report.authenticated) {
+        setMcStatusErr(true);
+        setMcStatusMsg(report.error || 'Unable to authenticate with MeshCentral 2.');
+        setMcGroups([]);
+        setMcAgents([]);
+        return;
+      }
+      setMcGroups(report.groups || []);
+      setMcAgents(report.agents || []);
+      setMcSelectedNodes((report.agents || []).map((a) => a.nodeId));
+      setMcStatusErr(false);
+      setMcStatusMsg(`Discovered ${report.groups?.length || 0} group(s) and ${report.agents?.length || 0} endpoint(s) in ${report.latencyMs}ms.`);
+    } catch (err) {
+      setMcStatusErr(true);
+      setMcStatusMsg(err instanceof Error ? err.message : 'Discovery failed.');
+    } finally {
+      setMcBusy(null);
+    }
+  };
+
+  const handleMcImport = async () => {
+    setMcBusy('import');
+    setMcStatusMsg(null);
+    try {
+      const res = await importMeshMigrationNodes({
+        url: mcUrl.trim() || undefined,
+        apiToken: mcToken.trim() || undefined,
+        allowSelfSigned: mcAllowSelfSigned,
+        selectedNodeIds: mcSelectedNodes,
+        tenantId: mcTargetTenantId || undefined
+      });
+      if (res.success) {
+        setMcConnected(true);
+        setMcHasSavedToken(true);
+        setMcToken('');
+        setMcStatusErr(false);
+        setMcStatusMsg(`Imported ${res.importedCount || 0} of ${res.totalDiscovered || 0} endpoint(s) into the migration queue.`);
+        await handleScan(providerId);
+      } else {
+        setMcStatusErr(true);
+        setMcStatusMsg(res.error || 'Import failed.');
+      }
+    } catch (err) {
+      setMcStatusErr(true);
+      setMcStatusMsg(err instanceof Error ? err.message : 'Import failed.');
+    } finally {
+      setMcBusy(null);
+    }
+  };
+
+  const handleMcDisconnect = async (clearCredentials: boolean) => {
+    setMcBusy('disconnect');
+    try {
+      await disconnectMeshMigration(clearCredentials);
+      setMcConnected(false);
+      if (clearCredentials) {
+        setMcUrl('');
+        setMcToken('');
+        setMcHasSavedToken(false);
+        setMcGroups([]);
+        setMcAgents([]);
+        setMcSelectedNodes([]);
+      }
+      setMcStatusErr(false);
+      setMcStatusMsg(clearCredentials ? 'Disconnected and cleared saved MeshCentral credentials.' : 'Disconnected from MeshCentral.');
+    } catch (err) {
+      setMcStatusErr(true);
+      setMcStatusMsg(err instanceof Error ? err.message : 'Disconnect failed.');
+    } finally {
+      setMcBusy(null);
+    }
+  };
 
   const handleScan = useCallback(async (pid = providerId) => {
     if (!pid) return;
@@ -191,6 +354,175 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ selectedTe
           </button>
         </div>
       </div>
+
+      {isSuperAdmin && providerId === 'meshcentral2' && (
+        <div className="glass-card" style={{ padding: '1rem 1.25rem' }}>
+          <button
+            type="button"
+            onClick={() => setMcPanelOpen((v) => !v)}
+            style={{
+              width: '100%',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              background: 'none',
+              border: 'none',
+              color: 'inherit',
+              padding: 0,
+              cursor: 'pointer',
+              textAlign: 'left'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+              <Plug size={17} color="var(--primary)" />
+              <div>
+                <div style={{ fontWeight: 600, fontSize: '0.95rem' }}>Connect &amp; Import from MeshCentral 2</div>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                  Migration-only bridge — connects only while migrating endpoints from an existing MeshCentral 2 server
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+              <span className={`status-pill ${mcConnected ? 'status-online' : 'status-offline'}`} style={{ fontSize: '0.7rem' }}>
+                {mcConnected ? 'Connected' : 'Disconnected'}
+              </span>
+              {mcPanelOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            </div>
+          </button>
+
+          {mcPanelOpen && (
+            <div style={{ marginTop: '1rem', paddingTop: '1rem', borderTop: '1px solid var(--glass-border)', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr auto', gap: '0.75rem', alignItems: 'end' }}>
+                <div className="form-group">
+                  <label className="form-label" style={{ fontSize: '0.76rem' }}>MeshCentral Server URL</label>
+                  <input
+                    type="text"
+                    className="glass-input"
+                    placeholder="https://mesh.example.com"
+                    value={mcUrl}
+                    onChange={(e) => setMcUrl(e.target.value)}
+                  />
+                </div>
+                <div className="form-group">
+                  <label className="form-label" style={{ fontSize: '0.76rem' }}>API Login Token</label>
+                  <input
+                    type="password"
+                    className="glass-input"
+                    placeholder={mcHasSavedToken ? 'Saved (leave blank to keep)' : '~t:TokenUser:TokenPass or user:pass'}
+                    value={mcToken}
+                    onChange={(e) => setMcToken(e.target.value)}
+                  />
+                </div>
+                <button type="button" className="btn-glass" style={{ height: '38px', fontSize: '0.78rem' }} onClick={() => setMcShowTokenGen((v) => !v)}>
+                  <KeyRound size={14} /> {mcShowTokenGen ? 'Hide' : 'Auto-Generate Token'}
+                </button>
+              </div>
+
+              {mcShowTokenGen && (
+                <div style={{ background: 'rgba(148, 163, 184, 0.07)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '0.85rem', display: 'grid', gridTemplateColumns: '1fr 1fr 0.7fr auto', gap: '0.6rem', alignItems: 'end' }}>
+                  <div className="form-group">
+                    <label className="form-label" style={{ fontSize: '0.72rem' }}>Admin Username</label>
+                    <input type="text" className="glass-input" value={mcGenUser} onChange={(e) => setMcGenUser(e.target.value)} />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label" style={{ fontSize: '0.72rem' }}>Admin Password</label>
+                    <input type="password" className="glass-input" placeholder="Not stored" value={mcGenPass} onChange={(e) => setMcGenPass(e.target.value)} />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label" style={{ fontSize: '0.72rem' }}>2FA OTP (optional)</label>
+                    <input type="text" className="glass-input" placeholder="123456" value={mcGenTotp} onChange={(e) => setMcGenTotp(e.target.value)} />
+                  </div>
+                  <button type="button" className="btn-glass btn-primary" disabled={Boolean(mcBusy)} onClick={handleMcGenerateToken} style={{ height: '38px', fontSize: '0.76rem' }}>
+                    {mcBusy === 'token' ? 'Generating...' : 'Generate'}
+                  </button>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.78rem', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={mcAllowSelfSigned} onChange={(e) => setMcAllowSelfSigned(e.target.checked)} />
+                  <span>Allow self-signed TLS certificate</span>
+                </label>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <button type="button" className="btn-glass btn-primary" disabled={Boolean(mcBusy)} onClick={handleMcDiscover}>
+                    <Search size={14} /> {mcBusy === 'discover' ? 'Discovering...' : 'Test & Discover'}
+                  </button>
+                  <button type="button" className="btn-glass" disabled={Boolean(mcBusy) || (!mcConnected && !mcHasSavedToken)} onClick={() => handleMcDisconnect(true)}>
+                    <Unplug size={14} /> Disconnect &amp; Clear
+                  </button>
+                </div>
+              </div>
+
+              {mcStatusMsg && (
+                <div style={{ fontSize: '0.78rem', color: mcStatusErr ? 'var(--accent-danger)' : 'var(--accent-success)', fontWeight: 500 }}>
+                  {mcStatusMsg}
+                </div>
+              )}
+
+              {mcAgents.length > 0 && (
+                <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '0.85rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                    <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                      {mcGroups.length} group(s) • Selected {mcSelectedNodes.length} / {mcAgents.length} endpoint(s)
+                    </span>
+                    <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                      <select className="glass-select" style={{ width: 'auto', fontSize: '0.78rem' }} value={mcTargetTenantId} onChange={(e) => setMcTargetTenantId(e.target.value)}>
+                        <option value="">Default / Unassigned Tenant</option>
+                        {tenants.map((t) => (
+                          <option key={t.id} value={t.id}>{t.name}</option>
+                        ))}
+                      </select>
+                      <button type="button" className="btn-glass btn-primary" disabled={Boolean(mcBusy) || mcSelectedNodes.length === 0} onClick={handleMcImport}>
+                        <Download size={14} /> {mcBusy === 'import' ? 'Importing...' : `Import Selected (${mcSelectedNodes.length})`}
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ maxHeight: '220px', overflowY: 'auto', border: '1px solid var(--glass-border)', borderRadius: '6px' }}>
+                    <table className="glass-table" style={{ fontSize: '0.78rem' }}>
+                      <thead>
+                        <tr>
+                          <th style={{ width: '32px' }}>
+                            <input
+                              type="checkbox"
+                              checked={mcSelectedNodes.length === mcAgents.length}
+                              onChange={(e) => setMcSelectedNodes(e.target.checked ? mcAgents.map((a) => a.nodeId) : [])}
+                            />
+                          </th>
+                          <th>Hostname</th>
+                          <th>Group</th>
+                          <th>OS</th>
+                          <th>Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {mcAgents.map((a) => (
+                          <tr key={a.nodeId}>
+                            <td>
+                              <input
+                                type="checkbox"
+                                checked={mcSelectedNodes.includes(a.nodeId)}
+                                onChange={(e) =>
+                                  setMcSelectedNodes((prev) =>
+                                    e.target.checked ? [...prev, a.nodeId] : prev.filter((id) => id !== a.nodeId)
+                                  )
+                                }
+                              />
+                            </td>
+                            <td>{a.hostname}</td>
+                            <td>{a.meshName}</td>
+                            <td>{formatOsLabel(a.osType)}</td>
+                            <td>{a.online ? 'Online' : 'Offline'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="grid-3" style={{ gap: '1rem' }}>
         <div className="glass-card" style={{ padding: '1rem', cursor: 'pointer' }} onClick={() => selectByStage('legacy_only')}>

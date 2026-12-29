@@ -134,7 +134,7 @@ export function getItflowRuntimeConfig(overrideCreds?: {
     .prepare(
       `SELECT itflow_url, itflow_api_key, itflow_enabled, itflow_setup_completed,
               itflow_sync_interval_min, itflow_last_asset_sync_at, itflow_last_asset_sync_summary,
-              itflow_config_json, itflow_allow_self_signed, meshcentral_allow_self_signed, custom_domain
+              itflow_config_json, itflow_allow_self_signed, custom_domain
        FROM settings WHERE id = 1`
     )
     .get() || {}) as any;

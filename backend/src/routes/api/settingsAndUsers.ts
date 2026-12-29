@@ -8,7 +8,6 @@ import {
 import crypto from 'crypto';
 import { normalizeSpkiSha256Pin } from '../../utils/tlsPin.js';
 import { db, seedDemoDataset } from '../../db/index.js';
-import { meshBridge } from '../../services/meshcentral/index.js';
 import { agentSocketHub } from '../../services/agent/socketHub.js';
 import { codeSigningService } from '../../services/signing/index.js';
 import { invalidateOtaShaCache } from '../../services/agent/checkinProcessor.js';
@@ -65,7 +64,8 @@ import {
   sanitizeUserRowForResponse,
   requireStepUpMfaIfEnforced,
   saveValidatedBrandingRasterImage,
-  invalidateSecurityHeaderCaches
+  invalidateSecurityHeaderCaches,
+  sendApprovalBlockedResponse
 } from './middleware.js';
 
 const ALLOWED_SIEM_FORMATS = new Set(['json', 'cef', 'splunk_hec']);
@@ -101,21 +101,6 @@ function sanitizeSettingsWithSiemAndAnchors(row: any): any {
   sanitized.siem_allow_self_signed = Boolean(row?.siem_allow_self_signed);
   sanitized.audit_anchor_enabled = Boolean(row?.audit_anchor_enabled);
   return sanitized;
-}
-
-function sendApprovalBlockedResponse(reply: FastifyReply, evalRes: EvaluateApprovalResult, pendingMessage: string) {
-  if (evalRes.approvalRequired) {
-    return reply.status(202).send({
-      success: false,
-      approvalRequired: true,
-      approvalRequest: evalRes.request,
-      message: pendingMessage
-    });
-  }
-  return reply.status(evalRes.errorStatus || 403).send({
-    success: false,
-    error: evalRes.errorMessage || 'Dual-Control approval check failed.'
-  });
 }
 
 import {
@@ -1052,8 +1037,6 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
 
     amtMpsServer.syncFromDatabase();
 
-    await meshBridge.reconnectAndWait(3500);
-
     db.prepare(`
       INSERT INTO audit_logs (id, username, action, details)
       VALUES (?, ?, 'System Settings Updated', 'Control plane configuration saved')
@@ -1076,26 +1059,6 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
 
       void (async () => {
         try {
-          if (!meshBridge.getStatus().connected) {
-            await meshBridge.reconnectAndWait(3500);
-          }
-          if (updated?.oobe_auto_deploy_companion) {
-            const pendingDevs = db
-              .prepare(`
-                SELECT id FROM devices
-                WHERE COALESCE(lifecycle_state, 'active') = 'active'
-                  AND status = 'online'
-                  AND mesh_node_id IS NOT NULL
-                  AND COALESCE(companion_installed, 0) = 0
-                  AND COALESCE(companion_deploy_pending, 0) = 1
-              `)
-              .all() as Array<{ id: string }>;
-            for (const d of pendingDevs) {
-              try {
-                await meshBridge.deployCompanionOverMesh(d.id, reqOrigin);
-              } catch {}
-            }
-          }
           if (updated?.oobe_enforce_laps_on_import) {
             const unprovisionedLapsDevs = db
               .prepare(`

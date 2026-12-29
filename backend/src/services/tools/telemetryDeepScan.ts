@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
-import { executeOnDevice } from '../meshcentral/index.js';
+import { executeOnDevice } from '../agent/deviceExecutor.js';
 import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGenerator.js';
 import { encryptVaultSecret } from '../vault/index.js';
 import { extractJsonBetweenMarkers } from './deviceTools.js';

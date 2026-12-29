@@ -1119,13 +1119,11 @@ export interface RemoteSessionDescriptor {
   /** Not set by the client: there is no audio support, and resolution comes from the stream frames. */
   audioPipeline?: string;
   resolution?: string;
-  transport?: 'native_wss' | 'meshcentral' | 'amt_kvm' | 'amt_sol';
+  transport?: 'native_wss' | 'amt_kvm' | 'amt_sol';
   nativeWssConnected?: boolean;
   mediaWsPath?: string | null;
-  meshRelayUrl?: string | null;
-  meshBridgeConnected?: boolean;
   shareLinkSource?: string;
-  meshRelayError?: string | null;
+  error?: string | null;
   serverUrl?: string | null;
   recordingEnabled?: boolean;
   recordingPaused?: boolean;
@@ -1138,71 +1136,6 @@ export interface RemoteSessionDescriptor {
   displays?: Array<{ index: number; name?: string; width?: number; height?: number; primary?: boolean }>;
   activeMonitorIndex?: number;
   userInterference: string;
-}
-
-export interface MeshServer {
-  id: string;
-  name: string;
-  url: string;
-  api_token: string;
-  is_primary: number | boolean;
-  status: string;
-  local_config_path?: string | null;
-  agent_service_name: string;
-  agent_display_name: string;
-  agent_custom_text: string;
-  keep_agents_signed: number | boolean;
-  auto_push_companion: number | boolean;
-  discovered_groups_count: number;
-  discovered_agents_count: number;
-  last_synced: string;
-  created_at: string;
-}
-
-export interface LocalMeshCentralDetection {
-  detected: boolean;
-  deploymentMode: 'docker' | 'bare_metal_standalone' | 'bare_metal_coexistent';
-  installDir: string | null;
-  meshctrlPath: string | null;
-  configPath: string | null;
-  serviceName: string | null;
-  detectedPort: number | null;
-  detectedUrl: string | null;
-  configWritable: boolean;
-  configJsonValid: boolean;
-  allowFraming: boolean | null;
-  disableAgentUpdate: boolean | null;
-}
-
-export interface MeshDiscoveryResult {
-  success: boolean;
-  reachable: boolean;
-  authenticated?: boolean;
-  serverUrl: string;
-  meshVersion: string;
-  coexistenceSafe: boolean;
-  tlsVerified: boolean;
-  summary: string;
-  error?: string;
-  discoveredGroups: Array<{
-    meshGroupId: string;
-    name: string;
-    siteGuess: string;
-    agentCount: number;
-    onlineCount: number;
-    matchedTenantId: string | null;
-    recommendedAction: 'merge_existing_client' | 'import_as_new_client';
-  }>;
-  discoveredAgents: Array<{
-    meshNodeId: string;
-    hostname: string;
-    os: string;
-    ip: string;
-    groupName: string;
-    online: boolean;
-    companionInstalled: boolean;
-    codeSignedBinary: boolean;
-  }>;
 }
 
 export interface SigningStageReport {

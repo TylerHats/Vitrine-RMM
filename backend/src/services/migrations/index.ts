@@ -86,6 +86,9 @@ const meshCentralMigrationProvider: MigrationProvider = {
   },
 
   async deployNative(deviceIds, vitrineServerUrl) {
+    if (!meshBridge.getStatus().connected) {
+      await meshBridge.reconnectAndWait(3500);
+    }
     const results: Array<{ deviceId: string; hostname: string; dispatched: boolean; queuedOffline?: boolean; message: string }> = [];
     for (const deviceId of deviceIds) {
       const dev = db.prepare('SELECT id, hostname FROM devices WHERE id = ?').get(deviceId) as { id: string; hostname: string } | undefined;

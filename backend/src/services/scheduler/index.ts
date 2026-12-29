@@ -16,7 +16,7 @@ import {
 import { computeNextCronRunIso, executeScheduledAutomationNow, matchesCronExpression } from '../automation/index.js';
 import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGenerator.js';
 import { agentSocketHub } from '../agent/socketHub.js';
-import { meshBridge } from '../meshcentral/index.js';
+import { deviceExecutor } from '../agent/deviceExecutor.js';
 import { pruneTelemetryHistory } from '../telemetry/index.js';
 import { decryptVaultSecret, encryptVaultSecret } from '../vault/index.js';
 import { codeSigningService } from '../signing/index.js';
@@ -379,33 +379,6 @@ export async function runMaintenanceAndLifecycleTick(options?: {
   } catch {}
 
   // 3b. Companion auto-deploy sweep for online MS2-managed devices queued after OOBE
-  try {
-    const oobeRow = db.prepare('SELECT oobe_completed, is_onboarded FROM settings WHERE id = 1').get() as
-      | { oobe_completed?: number; is_onboarded?: number }
-      | undefined;
-    if (oobeRow?.oobe_completed === 1 || oobeRow?.is_onboarded === 1) {
-      const pendingCompanions = db
-        .prepare(`
-          SELECT id
-          FROM devices
-          WHERE COALESCE(companion_deploy_pending, 0) = 1
-            AND COALESCE(companion_installed, 0) = 0
-            AND COALESCE(lifecycle_state, 'active') = 'active'
-            AND status = 'online'
-            AND mesh_node_id IS NOT NULL
-          LIMIT 5
-        `)
-        .all() as Array<{ id: string }>;
-      if (pendingCompanions.length > 0 && meshBridge.getStatus().connected) {
-        for (const dev of pendingCompanions) {
-          try {
-            await meshBridge.deployCompanionOverMesh(dev.id);
-          } catch {}
-        }
-      }
-    }
-  } catch {}
-
   // 4. Prune expired auth sessions & aged session recordings (cleaning up .webm video files strictly inside RECORDINGS_DIR_PATH!)
   try {
     db.prepare('DELETE FROM auth_sessions WHERE datetime(expires_at) <= datetime(?)').run(nowIso);
@@ -486,45 +459,6 @@ export async function runMaintenanceAndLifecycleTick(options?: {
       safePrune('osv_vuln_cache', "DELETE FROM osv_vuln_cache WHERE datetime(fetched_at) <= datetime('now', '-90 days')");
       safePrune('approval_requests', "DELETE FROM approval_requests WHERE status != 'pending' AND datetime(created_at) <= datetime('now', '-180 days')");
       safePrune('device_banner_acks', "DELETE FROM device_banner_acks WHERE datetime(created_at) <= datetime('now', '-90 days')");
-    }
-  } catch {}
-
-  // 4b. Lightweight background live telemetry sampling for online managed devices
-  // so RAM/CPU/Disk/Net usage & history charts remain accurate even without companion check-ins
-  try {
-    if (meshBridge.getStatus().connected && !telemetrySampleInProgress) {
-      const twoMinAgoIso = new Date(Date.now() - 2 * 60_000).toISOString();
-      const staleOnline = db
-        .prepare(`
-          SELECT d.id
-          FROM devices d
-          WHERE d.status = 'online'
-            AND COALESCE(d.lifecycle_state, 'active') = 'active'
-            AND d.mesh_node_id IS NOT NULL
-            AND NOT EXISTS (
-              SELECT 1 FROM device_telemetry_history h
-              WHERE h.device_id = d.id AND h.recorded_at > ?
-            )
-          ORDER BY COALESCE(d.ram_used_gb, 0) ASC, d.last_seen DESC
-          LIMIT 8
-        `)
-        .all(twoMinAgoIso) as Array<{ id: string }>;
-
-      if (staleOnline.length > 0) {
-        const runTelemetrySample = async () => {
-          telemetrySampleInProgress = true;
-          try {
-            await Promise.allSettled(staleOnline.map((dev) => meshBridge.sampleLiveTelemetry(dev.id)));
-          } finally {
-            telemetrySampleInProgress = false;
-          }
-        };
-        if (nonBlocking) {
-          void runTelemetrySample();
-        } else {
-          await runTelemetrySample();
-        }
-      }
     }
   } catch {}
 
@@ -925,11 +859,11 @@ export async function runSelfHealingWatchdogSweep(): Promise<void> {
       )
       .all() as any[];
 
-    const deviceServicesCache = new Map<string, ReturnType<typeof meshBridge.getServices>>();
+    const deviceServicesCache = new Map<string, ReturnType<typeof deviceExecutor.getServices>>();
     const getCachedServicesForSweep = (deviceId: string) => {
       let cached = deviceServicesCache.get(deviceId);
       if (!cached) {
-        cached = meshBridge.getServices(deviceId);
+        cached = deviceExecutor.getServices(deviceId);
         deviceServicesCache.set(deviceId, cached);
       }
       return cached;
@@ -982,7 +916,7 @@ export async function runSelfHealingWatchdogSweep(): Promise<void> {
           }
           codeToRun = wrapped.command;
         }
-        const execRes = await meshBridge.executeCommandOnNode(dev.id, codeToRun, {
+        const execRes = await deviceExecutor.executeCommandOnNode(dev.id, codeToRun, {
           shell: scriptLang,
           timeoutMs: 20000
         });
@@ -1004,7 +938,7 @@ export async function runSelfHealingWatchdogSweep(): Promise<void> {
           const logs: string[] = [];
 
           for (let attempt = 1; attempt <= maxRetries; attempt++) {
-            const svcOk = await meshBridge.manageService(dev.id, match.name, 'start', 'watchdog');
+            const svcOk = await deviceExecutor.manageService(dev.id, match.name, 'start', 'watchdog');
             logs.push(`Attempt ${attempt}/${maxRetries}: start '${match.name}' -> ${svcOk ? 'dispatched' : 'error'}`);
             if (isScriptCompatible) {
               const remRes = await runCompatibleRemediation();
@@ -1012,7 +946,7 @@ export async function runSelfHealingWatchdogSweep(): Promise<void> {
             }
             await new Promise((r) => setTimeout(r, verifyWaitMs));
             deviceServicesCache.delete(dev.id);
-            const recheckSvcs = await meshBridge.getServices(dev.id);
+            const recheckSvcs = await deviceExecutor.getServices(dev.id);
             const afterMatch = recheckSvcs.find((s) => s.name.toLowerCase() === condValStr.toLowerCase());
             if (afterMatch && afterMatch.status === 'Running') {
               verifiedRunning = true;

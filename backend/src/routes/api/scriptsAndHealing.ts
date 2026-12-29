@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
-import { meshBridge } from '../../services/meshcentral/index.js';
+import { deviceExecutor } from '../../services/agent/deviceExecutor.js';
 import { resolveEffectiveDevicePolicy } from '../../services/policy/index.js';
 import {
   ensureInitialScriptVersion,
@@ -393,9 +393,9 @@ export async function executeScriptOnTargetDevices(params: {
     const devSnapshot = dev;
     jobs.push(async () => {
       const startMs = Date.now();
-      let execRes: Awaited<ReturnType<typeof meshBridge.executeCommandOnNode>>;
+      let execRes: Awaited<ReturnType<typeof deviceExecutor.executeCommandOnNode>>;
       try {
-        execRes = await meshBridge.executeCommandOnNode(devSnapshot.id, bridgeCommand, {
+        execRes = await deviceExecutor.executeCommandOnNode(devSnapshot.id, bridgeCommand, {
           runAs,
           shell: bridgeShell,
           timeoutMs: timeoutSec * 1000,
@@ -1405,10 +1405,10 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
             matchedReason = `Memory usage ${ramPct.toFixed(1)}% >= ${mon.condition_value}% threshold`;
           }
         } else if (mon.condition_type === 'service_stopped') {
-          const svcs = await meshBridge.getServices(dev.id);
+          const svcs = await deviceExecutor.getServices(dev.id);
           const targetSvc = svcs.find((s) => s.name.toLowerCase() === String(mon.condition_value || '').toLowerCase());
           if (targetSvc && targetSvc.status === 'Stopped') {
-            serviceRestartOk = await meshBridge.manageService(dev.id, targetSvc.name, 'start', 'watchdog');
+            serviceRestartOk = await deviceExecutor.manageService(dev.id, targetSvc.name, 'start', 'watchdog');
             matchedReason = serviceRestartOk
               ? `Service '${targetSvc.name}' was Stopped — restart command dispatched`
               : `Service '${targetSvc.name}' was Stopped — restart failed`;
@@ -1460,7 +1460,7 @@ export function registerScriptsAndHealingRoutes(server: FastifyInstance): void {
             }
 
             if (!blockedBySigning) {
-              const execRes = await meshBridge.executeCommandOnNode(dev.id, runCmd, {
+              const execRes = await deviceExecutor.executeCommandOnNode(dev.id, runCmd, {
                 runAs: 'system',
                 shell: runShell,
                 timeoutMs: 8000

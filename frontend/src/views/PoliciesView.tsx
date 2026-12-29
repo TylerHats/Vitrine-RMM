@@ -1355,7 +1355,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     checked={newPolicyAutoDeployCompanion}
                     onChange={(e) => setNewPolicyAutoDeployCompanion(e.target.checked)}
                   />
-                  <span>Auto-deploy Vitrine Companion on MeshCentral devices in this scope</span>
+                  <span>Auto-deploy Vitrine Companion on eligible devices in this scope</span>
                 </label>
                 <div>
                   <label style={{ fontSize: '0.74rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.2rem' }}>
@@ -2353,7 +2353,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                       checked={editingPolicy.companion_auto_deploy !== 0 && editingPolicy.companion_auto_deploy !== false}
                       onChange={(e) => setEditingPolicy({ ...editingPolicy, companion_auto_deploy: e.target.checked ? 1 : 0 })}
                     />
-                    <span>Auto-deploy Vitrine Companion &amp; Tray onto online MeshCentral-managed devices in this tier</span>
+                    <span>Auto-deploy Vitrine Companion &amp; Tray onto online devices in this tier</span>
                   </label>
                 </div>
 

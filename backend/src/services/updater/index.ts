@@ -1214,20 +1214,8 @@ export class SystemUpdaterService {
         const templateResign = await codeSigningService.autoResignTemplatesOnVersionUpdate(true, targetVersion);
         clearOtaPlatformCache();
         invalidateOtaShaCache();
-        let ms2AgentsResigned = Boolean(templateResign.signedCount > 0 && templateResign.failedCount === 0);
-        if (settings.code_signing_enabled && (settings.code_signing_sign_ms2_binary ?? 1) && settings.code_signing_url) {
-          try {
-            const binRes = await installerGenerator.getOrBuildSignedMeshBinary(
-              'x64',
-              Boolean(settings.meshcentral_allow_self_signed)
-            );
-            ms2AgentsResigned = ms2AgentsResigned || Boolean(binRes?.signed);
-          } catch {
-            ms2AgentsResigned =
-              ms2AgentsResigned ||
-              Boolean(signingPipe.stages?.some((s) => s.stepNumber === 1 && s.status === 'signed'));
-          }
-        }
+        const ms2AgentsResigned = Boolean(templateResign.signedCount > 0 && templateResign.failedCount === 0);
+        void signingPipe;
 
         const restartScheduled = Boolean(gitUpdated && (process.env.INVOCATION_ID || explicitGitSelfPull));
         const restartRequired = Boolean(gitUpdated && !restartScheduled);

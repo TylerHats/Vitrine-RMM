@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { db, BRANDING_DIR_PATH } from '../../db/index.js';
-import { meshBridge } from '../../services/meshcentral/index.js';
+import { deviceExecutor } from '../../services/agent/deviceExecutor.js';
 import { agentSocketHub } from '../../services/agent/socketHub.js';
 import { authenticateAgentRequest } from '../../services/agent/agentAuth.js';
 import {
@@ -1314,7 +1314,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
         : patch.os_type === 'macos'
           ? `softwareupdate -i -- '${safeKb}'`
           : `if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y -- '${safeKb}'; elif command -v dnf >/dev/null 2>&1; then dnf update -y -- '${safeKb}'; elif command -v yum >/dev/null 2>&1; then yum update -y -- '${safeKb}'; elif command -v pacman >/dev/null 2>&1; then pacman -S --noconfirm -- '${safeKb}'; else echo 'No supported package manager found for update install' >&2; exit 127; fi`;
-    const liveResult = await meshBridge.executeCommandOnNode(patch.device_id, cmd, {
+    const liveResult = await deviceExecutor.executeCommandOnNode(patch.device_id, cmd, {
       runAs: 'system',
       shell: patch.os_type === 'windows' ? 'powershell' : 'bash',
       timeoutMs: 20_000
@@ -1404,7 +1404,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
               ? `softwareupdate -l 2>&1`
               : `if command -v apt >/dev/null 2>&1; then apt list --upgradable 2>/dev/null | tail -n +2 | head -n 40 | awk '{print "APT|" $0}'; elif command -v dnf >/dev/null 2>&1; then dnf check-update -q 2>/dev/null | head -n 40 | awk 'NF>=2{print "RPM|" $0}'; elif command -v yum >/dev/null 2>&1; then yum check-update -q 2>/dev/null | head -n 40 | awk 'NF>=2{print "RPM|" $0}'; elif command -v pacman >/dev/null 2>&1; then pacman -Qu 2>/dev/null | head -n 40 | awk '{print "PAC|" $0}'; fi`;
 
-        const res = await meshBridge.executeCommandOnNode(d.id, scanCmd, {
+        const res = await deviceExecutor.executeCommandOnNode(d.id, scanCmd, {
           runAs: 'system',
           shell: d.os_type === 'windows' ? 'powershell' : 'bash',
           timeoutMs: 12_000
@@ -1537,7 +1537,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
         : patch.os_type === 'macos'
           ? `echo "macOS system updates require APFS Time Machine / ASR snapshot rollback." >&2; exit 2`
           : `if command -v dnf >/dev/null 2>&1; then dnf history undo last -y; elif command -v yum >/dev/null 2>&1; then yum history undo last -y; elif command -v apt-get >/dev/null 2>&1; then apt-get install -y --allow-downgrades -- '${safeLinuxPkg}'; elif command -v pacman >/dev/null 2>&1; then echo "Arch Linux requires cached package file or snapshot rollback for ${safeLinuxPkg}." >&2; exit 2; else echo "No supported package manager found." >&2; exit 127; fi`;
-    const execRes = await meshBridge.executeCommandOnNode(patch.device_id, rollbackCmd, {
+    const execRes = await deviceExecutor.executeCommandOnNode(patch.device_id, rollbackCmd, {
       runAs: 'system',
       shell: patch.os_type === 'windows' ? 'powershell' : 'bash',
       timeoutMs: 15_000

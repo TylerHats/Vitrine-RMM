@@ -811,3 +811,54 @@ test('12. Round 3 regressions: daily retention SQL columns, CIRA Duplex backpres
     .get() as { c: number };
   assert.equal(badAudit.c, 0);
 });
+
+test('13. MeshCentral decoupling: lazy migration-only bridge, sanitized config route, and native executor without mesh_node_id', async () => {
+  const { meshBridge } = await import('../src/services/meshcentral/index.js');
+  const { deviceExecutor } = await import('../src/services/agent/deviceExecutor.js');
+
+  // 1) Bridge never opens a background socket on boot/import
+  const status = meshBridge.getStatus();
+  assert.equal(status.connected, false);
+  assert.equal(status.configured, false);
+
+  // 2) Native deviceExecutor.sampleLiveTelemetry works on a device with empty mesh_node_id (no MeshCentral bail-out)
+  dbMod.db.prepare(
+    `INSERT OR REPLACE INTO devices (id, tenant_id, hostname, os_type, status, mesh_node_id, lifecycle_state)
+     VALUES ('dev-native-nomesh', 't-rr-a', 'NATIVE-NOMESH', 'linux', 'offline', '', 'active')`
+  ).run();
+  const sampleRes = await deviceExecutor.sampleLiveTelemetry('dev-native-nomesh');
+  assert.equal(sampleRes.sampled, false);
+  assert.notEqual(sampleRes.reason, 'no_mesh_node');
+
+  // 3) /api/migrations/meshcentral/config enforces Super Admin and redacts API token
+  const app = await buildApp();
+  try {
+    const tbSess = authMod.createUserSession('u-rr-tb', '127.0.0.1', 'test-agent', { mfaVerified: true });
+    const deniedRes = await app.inject({
+      method: 'GET',
+      url: '/api/migrations/meshcentral/config',
+      headers: { cookie: `vitrine_session=${tbSess.rawToken}` }
+    });
+    assert.equal(deniedRes.statusCode, 403);
+
+    dbMod.db.prepare(
+      "UPDATE settings SET meshcentral_url = 'https://mesh.example.test', meshcentral_api_token = 'secret-raw-token-value', meshcentral_allow_self_signed = 1 WHERE id = 1"
+    ).run();
+    const saSess = authMod.createUserSession('u-rr-sa1', '127.0.0.1', 'test-agent', { mfaVerified: true });
+    const okRes = await app.inject({
+      method: 'GET',
+      url: '/api/migrations/meshcentral/config',
+      headers: { cookie: `vitrine_session=${saSess.rawToken}` }
+    });
+    assert.equal(okRes.statusCode, 200);
+    const body = okRes.json();
+    assert.equal(body.url, 'https://mesh.example.test');
+    assert.equal(body.hasToken, true);
+    assert.equal(body.allowSelfSigned, true);
+    assert.equal(body.connected, false);
+    assert.equal('meshcentral_api_token' in body, false);
+    assert.equal(JSON.stringify(body).includes('secret-raw-token-value'), false);
+  } finally {
+    await app.close();
+  }
+});

@@ -368,16 +368,13 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
 
   std::string brandName = cfg.getStr("brandName", "Vitrine RMM");
   std::string svcName = sanitizeIdentifier(cfg.getStr("serviceName"), "VitrineAgent", 40);
-  std::string meshServerUrl = cfg.getStr("meshServerUrl");
   std::string vitrineServerUrl = cfg.getStr("vitrineServerUrl");
-  std::string meshGroupId = cfg.getStr("meshGroupId");
   std::string sessionCode = cfg.getStr("sessionCode");
   std::string enrollmentToken = cfg.getStr("enrollmentToken");
   std::string tenantId = cfg.getStr("tenantId", "quicksupport");
   bool allowSelfSigned = cfg.getBool("allowSelfSignedTls", false);
-  bool strictVerify = cfg.getBool("strictAuthenticodeVerify", false);
-  bool checkRevocation = cfg.getBool("checkRevocation", false);
-  while (!meshServerUrl.empty() && meshServerUrl.back() == '/') meshServerUrl.pop_back();
+  (void)cfg.getBool("strictAuthenticodeVerify", false);
+  (void)cfg.getBool("checkRevocation", false);
   while (!vitrineServerUrl.empty() && vitrineServerUrl.back() == '/') vitrineServerUrl.pop_back();
 
   std::string authToken = !sessionCode.empty() ? sessionCode : enrollmentToken;
@@ -391,42 +388,6 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
   st->stagingDir = joinPath(localApp, wSvc + L"-QuickSupport");
   ensureDirRecursive(st->stagingDir);
   if (isQsCancelled(st)) return 0;
-
-  std::string archKey = detectWindowsArch();
-  postProg(20, "Downloading verified remote support session engine (" + archKey + ")...");
-
-  std::wstring agentExe = joinPath(st->stagingDir, wSvc + L".exe");
-  std::wstring agentMsh = joinPath(st->stagingDir, wSvc + L".msh");
-  if (!meshGroupId.empty() && !meshServerUrl.empty()) {
-    std::string gid = meshGroupId;
-    if (gid.rfind("mesh//", 0) == 0) gid = gid.substr(6);
-    std::string dummy;
-    httpDownloadToFile(meshServerUrl + "/meshsettings?id=" + urlEncodeAscii(gid), agentMsh, allowSelfSigned, dummy, 15000, {}, &st->httpCancel);
-  }
-  if (isQsCancelled(st)) {
-    DeleteFileW(agentMsh.c_str());
-    return 0;
-  }
-
-  std::string errMesh;
-  if (!httpDownloadToFile(vitrineServerUrl + "/api/agent/mesh-binary?arch=" + archKey, agentExe, allowSelfSigned, errMesh, 30000,
-          {{"x-vitrine-enrollment-token", authToken}}, &st->httpCancel)) {
-    if (!isQsCancelled(st) && !meshServerUrl.empty()) {
-      std::string archNum = (archKey == "arm64") ? "43" : (archKey == "x86") ? "3" : "4";
-      httpDownloadToFile(meshServerUrl + "/meshagents?id=" + archNum, agentExe, allowSelfSigned, errMesh, 30000, {}, &st->httpCancel);
-    }
-  }
-  if (isQsCancelled(st)) {
-    DeleteFileW(agentExe.c_str());
-    return 0;
-  }
-  if (fileExists(agentExe) && strictVerify) {
-    std::string sigStatus;
-    if (!verifyAuthenticodeSignature(agentExe, sigStatus, checkRevocation)) {
-      DeleteFileW(agentExe.c_str());
-      return fail("Authenticode verification failed for QuickSupport relay binary: " + sigStatus);
-    }
-  }
 
   postProg(55, "Preparing the support session...");
   // One program: copy this exe into the session folder and relaunch it there as the companion
@@ -575,7 +536,6 @@ static DWORD WINAPI qsWorkerThread(LPVOID param) {
     DeleteFileW(idPath.c_str());
     return 0;
   }
-  if (fileExists(agentExe)) launchTrackedChild(st, agentExe, L"-connect");
   if (!launchTrackedChild(st, sessionExe, L"--user-mode")) {
     return 0;
   }

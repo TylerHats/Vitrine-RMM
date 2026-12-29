@@ -170,16 +170,6 @@ export async function saveItflowConfig(data: {
   });
 }
 
-export async function fetchItflowRemappingImpact(tenantId: string): Promise<{
-  tenantId: string;
-  currentClientId: number | null;
-  currentClientName: string | null;
-  syncEnabled: boolean;
-  syncedAssetCount: number;
-  sampleHostnames: string[];
-}> {
-  return requestJson(`/itflow/remapping-impact/${encodeURIComponent(tenantId)}`);
-}
 
 export async function applyItflowMappings(data: {
   assignments: Array<Record<string, unknown>>;

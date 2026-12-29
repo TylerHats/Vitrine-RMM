@@ -313,10 +313,6 @@ export function isTechnicianOrAbove(role?: string | null): boolean {
   return isSuperAdminRole(role) || role === 'technician' || role === 'msp_tech';
 }
 
-export function isReadOnlyRole(role?: string | null): boolean {
-  return role === 'client_admin' || role === 'auditor';
-}
-
 export function normalizeAndValidateRole(role?: string | null): string {
   const clean = String(role || '').trim().toLowerCase();
   if (!ALLOWED_USER_ROLES.has(clean)) {
@@ -432,7 +428,6 @@ export function normalizePermissionScope(scope: string): string {
   return PERMISSION_SCOPE_ALIASES[clean] || clean;
 }
 
-export const normalizePermissionKey = normalizePermissionScope;
 
 export function normalizePermissionScopes(scopes: string[] | null | undefined): string[] {
   if (!Array.isArray(scopes)) return [];
@@ -532,13 +527,6 @@ export function getAllowedTenantIds(user: AuthenticatedUser | null | undefined):
  * Returns the forced single-tenant filter for SQL queries, or '__DENY_ALL__' if a tenant-only
  * role (e.g. client_admin) has no assigned tenant or multi-tenant restriction applies.
  */
-export function getScopedTenantFilter(user: AuthenticatedUser | null | undefined): string | null {
-  const allowed = getAllowedTenantIds(user);
-  if (allowed === null) return null;
-  if (allowed.length === 1) return allowed[0];
-  return '__DENY_ALL__';
-}
-
 export function canUserRunScriptRole(userRole: string, requiredRole?: string | null): boolean {
   const req = (requiredRole || 'technician').toLowerCase();
   if (isSuperAdminRole(userRole)) return true;
@@ -1037,10 +1025,6 @@ export function extractWsTicketAuth(ticket?: string | null): {
 /**
  * Resolves a user from a WS ticket ONLY when `userId` is present and active session exists.
  */
-export function extractUserFromWsTicket(ticket?: string | null): AuthenticatedUser | null {
-  return extractWsTicketAuth(ticket)?.user || null;
-}
-
 const READ_ONLY_API_SCOPES = new Set(['devices:read', 'alerts:read', 'docs:read', 'audit:export']);
 
 export function issuePublicApiKey(params: {

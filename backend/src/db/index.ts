@@ -191,10 +191,6 @@ export function getDbMetadataGeneration(): number {
   return dbMetadataGeneration;
 }
 
-export function bumpDbMetadataGeneration(): void {
-  dbMetadataGeneration++;
-}
-
 export function registerAuditRowSealer(fn: (rowid: number | bigint) => void): void {
   auditRowSealerFn = fn;
 }

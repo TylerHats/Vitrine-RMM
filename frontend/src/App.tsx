@@ -1021,7 +1021,6 @@ export function App() {
         isMobileOpen={isMobileSidebarOpen}
         onCloseMobile={() => setIsMobileSidebarOpen(false)}
         currentUser={currentUser}
-        meshConnected={Boolean(settings?.meshcentral_connected)}
         appVersion={updaterStatus?.installedVersion}
         enabledModules={enabledModules}
       />
@@ -1045,7 +1044,6 @@ export function App() {
           }}
           onNavigateDevices={handleNavigateToDevices}
           currentUser={currentUser}
-          meshConnected={Boolean(settings?.meshcentral_connected)}
           onLogout={handleLogout}
           enabledModules={enabledModules}
         />

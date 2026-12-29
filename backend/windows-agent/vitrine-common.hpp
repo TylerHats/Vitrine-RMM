@@ -651,10 +651,6 @@ inline bool writeBytesFile(const std::wstring& path, const void* data, size_t le
   return ok;
 }
 
-inline bool writeTextFile(const std::wstring& path, const std::string& content) {
-  return writeBytesFile(path, content.data(), content.size());
-}
-
 inline bool writeTextFileExclusive(const std::wstring& path, const std::string& content) {
   HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (h == INVALID_HANDLE_VALUE) return false;

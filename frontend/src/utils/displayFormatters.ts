@@ -88,76 +88,6 @@ export function formatPolicyTier(tier?: string | null): string {
   return formatTitleCaseEnum(tier, 'Global');
 }
 
-export function formatBannerType(bannerType?: string | null): string {
-  const norm = String(bannerType || '').trim().toLowerCase();
-  if (norm === 'reboot_prompt') return 'Reboot Prompt';
-  if (norm === 'notice') return 'Desktop Notice';
-  if (norm === 'maintenance') return 'Maintenance Notice';
-  return formatTitleCaseEnum(bannerType, 'Notice');
-}
-
-export function formatPackageManager(mgr?: string | null): string {
-  const norm = String(mgr || '').trim().toLowerCase();
-  if (norm === 'winget') return 'Winget';
-  if (norm === 'choco' || norm === 'chocolatey') return 'Chocolatey';
-  if (norm === 'apt' || norm === 'apt-get') return 'APT';
-  if (norm === 'dnf') return 'DNF';
-  if (norm === 'yum') return 'YUM';
-  if (norm === 'pacman') return 'Pacman';
-  if (norm === 'brew' || norm === 'homebrew') return 'Homebrew';
-  if (norm === 'msi' || norm === 'msi_url' || norm === 'exe' || norm === 'pkg') return norm.replace('_url', '').toUpperCase();
-  if (norm === 'custom_cmd') return 'Custom Command';
-  return formatTitleCaseEnum(mgr, 'Package');
-}
-
-export function formatBackupEngine(engine?: string | null): string {
-  const norm = String(engine || '').trim().toLowerCase();
-  if (norm === 'restic') return 'Encrypted File Backup';
-  if (norm === 'vss_wbadmin' || norm === 'vss') return 'Windows Server Backup (VSS)';
-  if (norm === 'time_machine') return 'macOS Time Machine';
-  if (norm === 'tar_zstd') return 'Linux Archive Backup';
-  return formatTitleCaseEnum(engine, 'Encrypted File Backup');
-}
-
-export function formatBackupTargetType(targetType?: string | null): string {
-  const norm = String(targetType || '').trim().toLowerCase();
-  if (norm === 's3') return 'Amazon S3 / S3-Compatible';
-  if (norm === 'b2') return 'Backblaze B2';
-  if (norm === 'restic_rest' || norm === 'rest_server') return 'Append-Only Backup Server';
-  if (norm === 'smb') return 'SMB Network Share';
-  if (norm === 'sftp') return 'SFTP Server';
-  if (norm === 'local') return 'Local Storage';
-  return formatTitleCaseEnum(targetType, 'Storage');
-}
-
-export function formatBackupTriggerType(trigger?: string | null): string {
-  const norm = String(trigger || '').trim().toLowerCase();
-  if (norm === 'manual') return 'Manual';
-  if (norm === 'scheduled' || norm === 'schedule') return 'Scheduled';
-  if (norm === 'pre_update' || norm === 'pre-update') return 'Pre-Update';
-  return formatTitleCaseEnum(trigger, 'Manual');
-}
-
-export function formatPsaProvider(provider?: string | null): string {
-  const norm = String(provider || '').trim().toLowerCase();
-  if (norm === 'itflow') return 'ITFlow';
-  if (norm === 'halopsa') return 'HaloPSA';
-  if (norm === 'autotask') return 'Autotask PSA';
-  if (norm === 'connectwise') return 'ConnectWise Manage';
-  if (norm === 'generic_webhook') return 'Custom Webhook';
-  return formatTitleCaseEnum(provider, 'Custom');
-}
-
-export function formatChannelType(channel?: string | null): string {
-  const norm = String(channel || '').trim().toLowerCase();
-  if (norm === 'webhook' || norm === 'generic_webhook') return 'Webhook';
-  if (norm === 'slack') return 'Slack';
-  if (norm === 'teams' || norm === 'ms_teams') return 'Microsoft Teams';
-  if (norm === 'pagerduty') return 'PagerDuty';
-  if (norm === 'email' || norm === 'smtp') return 'Email';
-  return formatTitleCaseEnum(channel, 'Webhook');
-}
-
 export function formatApplianceProtocol(proto?: string | null): string {
   const norm = String(proto || '').trim().toLowerCase();
   if (norm === 'ubiquiti_unifi_api' || norm === 'unifi') return 'Ubiquiti UniFi';
@@ -169,20 +99,6 @@ export function formatApplianceProtocol(proto?: string | null): string {
   if (norm === 'generic_snmp_v2c' || norm === 'snmpv2c') return 'SNMPv2c';
   if (norm === 'icmp_tcp_ping') return 'Network Probe';
   return formatTitleCaseEnum(proto, 'SNMP');
-}
-
-export function formatThemeMode(mode?: string | null): string {
-  const norm = String(mode || '').trim().toLowerCase();
-  if (norm === 'dark') return 'Dark';
-  if (norm === 'light') return 'Light';
-  return 'System';
-}
-
-export function formatBootTarget(target?: string | null): string {
-  const norm = String(target || '').trim().toLowerCase();
-  if (norm === 'bios_uefi') return 'BIOS / UEFI Setup';
-  if (norm === 'pxe') return 'PXE Network Boot';
-  return 'Normal Boot';
 }
 
 export function formatQuickSupportStatus(status?: string | null): string {
@@ -205,20 +121,6 @@ export function formatRemoteModeLabel(mode?: string | null): string {
   if (norm === 'amt_kvm') return 'Intel vPro Hardware KVM';
   if (norm === 'amt_sol') return 'Intel vPro Serial Console';
   return 'Interactive Desktop';
-}
-
-export function formatFieldType(fieldType?: string | null): string {
-  const norm = String(fieldType || '').trim().toLowerCase();
-  if (norm === 'secret') return 'Encrypted Secret';
-  if (norm === 'url') return 'URL';
-  if (norm === 'boolean' || norm === 'checkbox') return 'Yes / No';
-  if (norm === 'number') return 'Number';
-  if (norm === 'select' || norm === 'dropdown') return 'Dropdown';
-  if (norm === 'multiselect') return 'Multi-Select';
-  if (norm === 'date') return 'Date';
-  if (norm === 'ip') return 'IP Address';
-  if (norm === 'text' || !norm) return 'Text';
-  return formatTitleCaseEnum(fieldType, 'Text');
 }
 
 export function formatConsentSkipReason(reason?: string | null): string {

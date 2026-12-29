@@ -54,7 +54,6 @@ import { MfaChallengeModal } from './MfaChallengeModal.js';
 const AmtKvmCanvas = React.lazy(() => import('./AmtKvmCanvas.js').then((m) => ({ default: m.AmtKvmCanvas })));
 const AmtSolTerminal = React.lazy(() => import('./AmtSolTerminal.js').then((m) => ({ default: m.AmtSolTerminal })));
 import { isIntelAmtEligible, isTemporaryOrNonServiceAgent } from '../utils/deviceHelpers.js';
-import { sanitizeSafeUrl } from '../utils/urlSafety.js';
 import {
   formatConsentSkipReason,
   formatDeviceStatus,
@@ -300,9 +299,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     let active = true;
 
     if (guestGrantId) {
-      type GuestRemoteSessionResponse = Awaited<ReturnType<typeof startGuestPortalRemoteSession>> & {
-        session?: { meshRelayUrl?: string | null };
-      };
       const guestReqMode = activeMode === 'ghost' ? 'ghost' : activeMode === 'view_only' ? 'view_only' : 'interactive';
       startGuestPortalRemoteSession(
         guestGrantId,
@@ -310,11 +306,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         guestReqMode,
         guestApprovedReqId || undefined
       )
-        .then(async (rawRes) => {
+        .then(async (res) => {
           if (!active) return;
-          const res = rawRes as GuestRemoteSessionResponse;
           if (res?.success) {
-            const relayUrl = res.session?.meshRelayUrl || res.meshRelayUrl || null;
             const mediaPath = res.mediaWsPath || null;
             const resTransport = res.transport;
             setSessionDescriptor({
@@ -325,7 +319,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               osType: device.os_type,
               mode: activeMode === 'view_only' ? 'kvm' : activeMode,
               monitor: 1,
-              displayDriver: resTransport === 'native_wss' ? 'Direct Remote Stream' : relayUrl ? 'Remote Bridge' : 'Guest Remote Session',
+              displayDriver: resTransport === 'native_wss' ? 'Direct Remote Stream' : 'Guest Remote Session',
               sessionIsolation:
                 activeMode === 'ghost'
                   ? 'Scoped Vendor Ghost Session'
@@ -335,8 +329,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               transport: resTransport,
               nativeWssConnected: Boolean(res.nativeWssConnected),
               mediaWsPath: mediaPath,
-              meshRelayUrl: relayUrl,
-              meshBridgeConnected: Boolean(relayUrl),
               userInterference:
                 activeMode === 'ghost' ? 'None (Ghost Session)' : activeMode === 'view_only' ? 'View Only' : 'Shared Console'
             });
@@ -396,7 +388,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               displayDriver: 'Guest Remote Session',
               sessionIsolation: 'Scoped Vendor Session',
               consentRequired: Boolean(res?.consentRequired),
-              meshRelayError:
+              error:
                 res?.consentRequired
                   ? res.error || 'End-user consent is required by device policy before starting this guest session.'
                   : res?.error || 'Unable to start guest remote session.',
@@ -417,7 +409,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             monitor: 1,
             displayDriver: 'Guest Remote Session',
             sessionIsolation: 'Scoped Vendor Session',
-            meshRelayError: err instanceof Error ? err.message : 'Unable to start guest remote session.',
+            error: err instanceof Error ? err.message : 'Unable to start guest remote session.',
             userInterference:
               activeMode === 'ghost' ? 'None (Ghost Session)' : activeMode === 'view_only' ? 'View Only' : 'Shared Console'
           });
@@ -467,7 +459,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           monitor: 1,
           displayDriver: 'Remote Desktop',
           sessionIsolation: 'Shared Console Session',
-          meshRelayError: err instanceof Error ? err.message : 'Failed to negotiate remote session.',
+          error: err instanceof Error ? err.message : 'Failed to negotiate remote session.',
           userInterference: reqMode === 'ghost' ? 'None (Ghost Session)' : 'Interactive'
         });
       })
@@ -1054,31 +1046,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     }
   };
 
-  const safeServerUrl = sanitizeSafeUrl(sessionDescriptor?.serverUrl, false);
-  const safeServerOrigin = (() => {
-    if (!safeServerUrl) return null;
-    try {
-      return new URL(safeServerUrl).origin;
-    } catch {
-      return null;
-    }
-  })();
-  const safeMeshRelayUrl = (() => {
-    const sanitized = sanitizeSafeUrl(sessionDescriptor?.meshRelayUrl, true);
-    if (!sanitized) return null;
-    try {
-      const parsed = new URL(sanitized, window.location.origin);
-      if (parsed.origin === window.location.origin) {
-        return `${parsed.pathname}${parsed.search}${parsed.hash}`;
-      }
-      if (safeServerOrigin && parsed.origin === safeServerOrigin) {
-        return parsed.toString();
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  })();
   const isNativeWss =
     sessionDescriptor?.transport === 'native_wss' &&
     Boolean(sessionDescriptor?.mediaWsPath) &&
@@ -1102,7 +1069,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     if (queryIdx === -1) return null;
     return new URLSearchParams(mediaPath.slice(queryIdx + 1)).get('amtToken') || null;
   })();
-  const liveStreamActive = isNativeWss || activeMode === 'amt_kvm' || activeMode === 'amt_sol' || Boolean(safeMeshRelayUrl);
+  const liveStreamActive = isNativeWss || activeMode === 'amt_kvm' || activeMode === 'amt_sol';
 
   const sendMediaControl = useCallback((payload: Record<string, unknown>) => {
     const ws = mediaWsRef.current;
@@ -1833,19 +1800,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               </button>
             )}
 
-            {liveStreamActive && safeMeshRelayUrl && (
-              <button
-                type="button"
-                className="btn-glass btn-primary"
-                style={{ padding: '0.28rem 0.6rem', fontSize: '0.72rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
-                onClick={() => window.open(safeMeshRelayUrl, '_blank', 'noopener,noreferrer')}
-                title="Open live MeshCentral session stream in a full browser tab"
-              >
-                <ExternalLink size={13} />
-                <span>Open Live Stream</span>
-              </button>
-            )}
-
             {!isGuestPortal && (device as { device_scope?: string }).device_scope === 'quicksupport' && (
               <select
                 className="btn-glass"
@@ -2089,7 +2043,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           </div>
         )}
 
-        {/* Live Native WSS Canvas, Intel AMT KVM Tunnel or MeshCentral Fallback Iframe */}
+        {/* Live Native WSS Canvas & Intel AMT KVM Tunnel */}
         <div
           ref={viewerStageRef}
           style={{ flex: 1, position: 'relative', background: '#070b14', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
@@ -2913,53 +2867,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 />
               </div>
             </>
-          ) : liveStreamActive && effectiveConsentGranted && safeMeshRelayUrl ? (
-            <>
-              <div
-                style={{
-                  padding: '0.35rem 1rem',
-                  background: 'var(--surface-elevated)',
-                  borderBottom: '1px solid var(--glass-border)',
-                  fontSize: '0.73rem',
-                  color: 'var(--text-dim)',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  gap: '0.75rem',
-                  flexWrap: 'wrap'
-                }}
-              >
-                <span>
-                  {sessionDescriptor?.shareLinkSource === 'meshcentral_share_link' ? 'Connected via authenticated remote link.' : 'Connected via remote relay.'}
-                </span>
-                <button
-                  type="button"
-                  className="btn-glass"
-                  style={{ padding: '0.18rem 0.55rem', fontSize: '0.71rem' }}
-                  onClick={() => setSessionRetrySeq((s) => s + 1)}
-                >
-                  <RefreshCw size={11} /> Reconnect
-                </button>
-              </div>
-              <iframe
-                src={safeMeshRelayUrl}
-                title={`Remote Desktop — ${device.hostname}`}
-                sandbox={
-                  (() => {
-                    try {
-                      const targetOrigin = new URL(safeMeshRelayUrl, window.location.origin).origin;
-                      return targetOrigin === window.location.origin
-                        ? 'allow-scripts allow-forms'
-                        : 'allow-scripts allow-same-origin allow-forms';
-                    } catch {
-                      return 'allow-scripts allow-forms';
-                    }
-                  })()
-                }
-                referrerPolicy="no-referrer"
-                style={{ flex: 1, width: '100%', height: '100%', border: 'none' }}
-              />
-            </>
           ) : liveStreamActive && !effectiveConsentGranted ? (
             <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem', background: 'var(--surface-base)' }}>
               <div className="glass-card" style={{ maxWidth: '520px', textAlign: 'center', padding: '2rem' }}>
@@ -2983,14 +2890,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     </h3>
                     <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)', marginTop: '0.2rem' }}>
                       Device Status: <strong>{formatDeviceStatus(device.status)}</strong>
-                      {Boolean(safeServerUrl) && (
-                        <>
-                          {' '}• Remote Bridge:{' '}
-                          <strong style={{ color: sessionDescriptor?.meshBridgeConnected ? 'var(--accent-success)' : 'var(--accent-danger)' }}>
-                            {sessionDescriptor?.meshBridgeConnected ? 'Connected' : 'Disconnected'}
-                          </strong>
-                        </>
-                      )}
                     </div>
                   </div>
                 </div>
@@ -3001,7 +2900,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   </div>
                 ) : (
                   <div style={{ background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.25)', borderRadius: '8px', padding: '0.85rem 1rem', fontSize: '0.8rem', color: 'var(--accent-danger)', lineHeight: 1.5 }}>
-                    {sessionDescriptor?.meshRelayError ||
+                    {sessionDescriptor?.error ||
                       (device.status !== 'online'
                         ? `${device.hostname} is currently ${formatDeviceStatus(device.status).toLowerCase()}. Bring the endpoint online (or use Wake-on-LAN / Power Control) before starting a remote session.`
                         : `Unable to establish a live remote session with ${device.hostname}. Ensure the endpoint is online and the agent service is running.`)}
@@ -3024,16 +2923,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     <RefreshCw size={14} className={sessionLoading ? 'spin' : ''} />
                     <span>{sessionLoading ? 'Connecting...' : 'Retry Connection'}</span>
                   </button>
-                  {safeServerUrl && (
-                    <button
-                      type="button"
-                      className="btn-glass"
-                      onClick={() => window.open(safeServerUrl, '_blank', 'noopener,noreferrer')}
-                    >
-                      <ExternalLink size={14} />
-                      <span>Open MeshCentral Console</span>
-                    </button>
-                  )}
                 </div>
               </div>
             </div>
@@ -3182,19 +3071,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                       ? 'Intel vPro Serial Console'
                       : isNativeWss
                         ? 'Direct Connection'
-                        : sessionDescriptor?.shareLinkSource === 'meshcentral_share_link' || sessionDescriptor?.shareLinkSource === 'meshcentral_gotonode'
-                          ? 'Remote Bridge'
-                          : 'Disconnected'}
+                        : 'Disconnected'}
                 </strong>
               </span>
-              {Boolean(safeServerUrl) && (
-                <span>
-                  Remote Bridge:{' '}
-                  <strong style={{ color: sessionDescriptor?.meshBridgeConnected ? 'var(--accent-success)' : 'var(--accent-danger)' }}>
-                    {sessionDescriptor?.meshBridgeConnected ? 'Connected' : 'Disconnected'}
-                  </strong>
-                </span>
-              )}
             </div>
           </div>
         </div>

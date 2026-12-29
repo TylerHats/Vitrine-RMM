@@ -3,7 +3,7 @@ import { nextLocalTicketNumber } from '../../utils/ticketNumbers.js';
 import fs from 'fs';
 import path from 'path';
 import { db, BRANDING_DIR_PATH } from '../../db/index.js';
-import { maskSecretValue, decryptVaultSecret, safeOutboundFetch } from '../vault/index.js';
+import { maskSecretValue, decryptVaultSecret, safeOutboundFetch, isLoopbackIntegrationAllowed } from '../vault/index.js';
 import { sendAlertEmailUsingStoredSettings, parseRecipientList } from '../smtp/index.js';
 import { getDeviceRelayAssignments, resolveActiveRelayForScope } from '../relays/index.js';
 import { formatUtcSqlTimestamp, parseUtcSqlTimestampMs } from '../../utils/time.js';
@@ -28,10 +28,6 @@ import {
   normalizeItflowApiBase,
   resolveItflowClientIdForTicket
 } from '../itflow/index.js';
-
-function isLoopbackIntegrationAllowed(): boolean {
-  return process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true';
-}
 
 export function normalizeConsentTimeoutAction(raw?: string | null): 'allow' | 'deny' {
   const val = String(raw || '').trim().toLowerCase();

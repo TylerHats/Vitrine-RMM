@@ -3,7 +3,7 @@ import net from 'net';
 import os from 'os';
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
-import { executeOnDevice } from '../meshcentral/index.js';
+import { executeOnDevice } from '../agent/deviceExecutor.js';
 import { quotePowerShellLiteral } from '../agent/installerGenerator.js';
 import { agentSocketHub } from '../agent/socketHub.js';
 import { resolveActiveRelayForScope } from '../relays/index.js';
@@ -1372,81 +1372,6 @@ foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
       status: newStatus,
       latencyMs: reachable ? latencyMs : null
     };
-  }
-
-  public saveApplianceCredentials(
-    applianceId: string,
-    creds: {
-      snmpVersion?: '1' | '2c' | '3';
-      snmpPort?: number;
-      snmpCommunity?: string;
-      snmpV3Username?: string;
-      snmpV3AuthProtocol?: 'none' | 'MD5' | 'SHA' | 'SHA-256';
-      snmpV3AuthKey?: string;
-      snmpV3PrivProtocol?: 'none' | 'DES' | 'AES' | 'AES-128';
-      snmpV3PrivKey?: string;
-      apiToken?: string;
-    }
-  ) {
-    const tableCols = new Set(
-      (db.prepare('PRAGMA table_info(network_appliances)').all() as Array<{ name: string }>).map((c) => c.name)
-    );
-    const sets: string[] = [];
-    const vals: any[] = [];
-    if (creds.snmpVersion) {
-      sets.push('snmp_version = ?');
-      vals.push(creds.snmpVersion);
-    }
-    if (creds.snmpPort) {
-      sets.push('snmp_port = ?');
-      vals.push(Math.max(1, Math.min(65535, Number(creds.snmpPort))));
-    }
-    if (creds.snmpCommunity !== undefined && creds.snmpCommunity !== '••••••••' && !isMaskedSecret(creds.snmpCommunity)) {
-      sets.push('snmp_community_encrypted = ?');
-      vals.push(creds.snmpCommunity ? encryptVaultSecret(creds.snmpCommunity) : null);
-    }
-    if (creds.snmpV3Username !== undefined) {
-      sets.push('snmp_v3_username = ?');
-      vals.push(creds.snmpV3Username || null);
-    }
-    if (creds.snmpV3AuthProtocol !== undefined) {
-      const authProtoCol = tableCols.has('snmp_v3_auth_proto') ? 'snmp_v3_auth_proto' : 'snmp_v3_auth_protocol';
-      sets.push(`${authProtoCol} = ?`);
-      vals.push(creds.snmpV3AuthProtocol);
-    }
-    if (creds.snmpV3AuthKey !== undefined && creds.snmpV3AuthKey !== '••••••••' && !isMaskedSecret(creds.snmpV3AuthKey)) {
-      sets.push('snmp_v3_auth_key_encrypted = ?');
-      vals.push(creds.snmpV3AuthKey ? encryptVaultSecret(creds.snmpV3AuthKey) : null);
-    }
-    if (creds.snmpV3PrivProtocol !== undefined) {
-      const privProtoCol = tableCols.has('snmp_v3_priv_proto')
-        ? 'snmp_v3_priv_proto'
-        : tableCols.has('snmp_v3_priv_protocol')
-          ? 'snmp_v3_priv_protocol'
-          : null;
-      if (privProtoCol) {
-        sets.push(`${privProtoCol} = ?`);
-        vals.push(creds.snmpV3PrivProtocol);
-      }
-    }
-    if (
-      creds.snmpV3PrivKey !== undefined &&
-      creds.snmpV3PrivKey !== '••••••••' &&
-      !isMaskedSecret(creds.snmpV3PrivKey) &&
-      tableCols.has('snmp_v3_priv_key_encrypted')
-    ) {
-      sets.push('snmp_v3_priv_key_encrypted = ?');
-      vals.push(creds.snmpV3PrivKey ? encryptVaultSecret(creds.snmpV3PrivKey) : null);
-    }
-    if (creds.apiToken !== undefined && creds.apiToken !== '••••••••' && !isMaskedSecret(creds.apiToken)) {
-      const tokenCol = tableCols.has('vendor_api_token_encrypted') ? 'vendor_api_token_encrypted' : 'api_token_encrypted';
-      sets.push(`${tokenCol} = ?`);
-      vals.push(creds.apiToken ? encryptVaultSecret(creds.apiToken) : null);
-    }
-    if (sets.length > 0) {
-      vals.push(applianceId);
-      db.prepare(`UPDATE network_appliances SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
-    }
   }
 
   /**

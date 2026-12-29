@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import os from 'os';
 import { APP_VERSION, db, getRawDatabaseHandle, registerAuditRowSealer } from '../../db/index.js';
-import { decryptVaultSecret, getVaultMasterKey, safeOutboundFetch } from '../vault/index.js';
+import { decryptVaultSecret, getVaultMasterKey, safeOutboundFetch, isLoopbackIntegrationAllowed } from '../vault/index.js';
 import { parseUtcSqlTimestampMs } from '../../utils/time.js';
 
 const GENESIS_PREV_HASH = '0'.repeat(64);
@@ -21,10 +21,6 @@ interface SiemQueueItem {
 const siemQueue: SiemQueueItem[] = [];
 let siemFlushScheduled = false;
 let siemFlushRunning = false;
-
-function isLoopbackIntegrationAllowed(): boolean {
-  return process.env.VITRINE_ALLOW_LOOPBACK_INTEGRATIONS === 'true';
-}
 
 function getAuditHmacKey(): Buffer {
   const master = getVaultMasterKey();

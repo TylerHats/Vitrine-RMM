@@ -1,3 +1,4 @@
+import { safeJsonParse } from '../../utils/json.js';
 import crypto from 'crypto';
 import { getUpdateSigningPublicKey, signOtaArtifact } from './updateSigning.js';
 import net from 'net';
@@ -108,15 +109,6 @@ export interface AgentTaskResultPayload {
 
 /** Packages accepted per check-in (agents send up to this many). */
 const MAX_REPORTED_SOFTWARE = 1500;
-
-function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
 
 export function normalizeIpAddress(rawIp?: string | null): string {
   const cleaned = String(rawIp || '').trim();

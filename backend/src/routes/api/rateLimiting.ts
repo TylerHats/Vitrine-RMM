@@ -93,7 +93,6 @@ function classifyRateBucket(req: FastifyRequest): RateBucket {
     p.startsWith('/api/agent/ota/') ||
     p === '/api/agent/chat' ||
     p === '/api/agent/binary' ||
-    p === '/api/agent/mesh-binary' ||
     p === '/api/agent/deploy' ||
     p === '/api/agent/download' ||
     p.startsWith('/api/agent/files') ||

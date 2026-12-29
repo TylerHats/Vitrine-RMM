@@ -43,7 +43,7 @@ import {
 } from '../services/agent/checkinProcessor.js';
 import { agentSocketHub } from '../services/agent/socketHub.js';
 import { handleAgentCheckInOrWake } from '../services/offboarding/index.js';
-import { meshBridge } from '../services/meshcentral/index.js';
+import { deviceExecutor } from '../services/agent/deviceExecutor.js';
 import {
   dispatchAlertToNotificationChannels,
   resolveEffectiveDevicePolicy,
@@ -57,15 +57,7 @@ import {
 } from '../services/automation/index.js';
 import { backupService } from '../services/backup/index.js';
 import { recordDeviceTelemetrySample } from '../services/telemetry/index.js';
-
-function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
+import { safeJsonParse } from '../utils/json.js';
 
 function isValidSoftwareInstallerUrl(rawUrl: string): boolean {
   const trimmed = String(rawUrl || '').trim();
@@ -1218,7 +1210,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
         const wrapped = await codeSigningService.wrapPowerShellExecutionIfSigningEnabled(cmdToRun);
         cmdToRun = wrapped.command;
       }
-      const execRes = await meshBridge.executeCommandOnNode(dev.id, cmdToRun, {
+      const execRes = await deviceExecutor.executeCommandOnNode(dev.id, cmdToRun, {
         runAs: 'system',
         shell,
         timeoutMs: 25_000
@@ -2169,7 +2161,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
             : 'if command -v cryptsetup >/dev/null 2>&1 && cryptsetup status root >/dev/null 2>&1; then cryptsetup status root; else echo "Automated LUKS encryption of a mounted root volume requires offline provisioning." >&2; exit 2; fi';
     }
 
-    const execRes = await meshBridge.executeCommandOnNode(id, cmd, { runAs: 'system', shell, timeoutMs: 20_000 });
+    const execRes = await deviceExecutor.executeCommandOnNode(id, cmd, { runAs: 'system', shell, timeoutMs: 20_000 });
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'Endpoint Security Action Executed', ?)
@@ -2506,7 +2498,7 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     }
 
     const liveEnv: Record<string, string> = repoPass ? { VITRINE_PARAM_RESTIC_PASSWORD: repoPass } : {};
-    const execRes = await meshBridge.executeCommandOnNode(id, cmd, {
+    const execRes = await deviceExecutor.executeCommandOnNode(id, cmd, {
       runAs: 'system',
       shell,
       env: liveEnv,

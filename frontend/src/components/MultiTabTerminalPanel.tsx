@@ -446,9 +446,9 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
             Basic command mode (
             {terminalModeReason === 'device_offline'
               ? 'device is offline'
-              : terminalModeReason === 'meshrelay_unavailable'
-                ? 'remote connection could not be opened'
-                : terminalModeReason === 'mesh_bridge_disconnected'
+              : terminalModeReason === 'pty_unavailable'
+                ? 'interactive shell could not be opened'
+                : terminalModeReason === 'agent_disconnected'
                   ? 'no live connection to the device'
                   : terminalModeReason || 'interactive shell unavailable'}
             )

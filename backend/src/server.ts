@@ -36,7 +36,7 @@ import {
   hasConfiguredAdminUser
 } from './services/auth/index.js';
 import { resolveDeviceRemoteConsentPolicy } from './services/consent/index.js';
-import { meshBridge } from './services/meshcentral/index.js';
+import { deviceExecutor } from './services/agent/deviceExecutor.js';
 import { agentSocketHub } from './services/agent/socketHub.js';
 import { mediaHub } from './services/media/mediaHub.js';
 import { amtMpsServer } from './services/amt/mpsServer.js';
@@ -328,23 +328,6 @@ function buildContentSecurityPolicy(): string {
   }
 
   const frameOrigins = new Set<string>(["'self'"]);
-  try {
-    const s = db.prepare('SELECT meshcentral_url FROM settings WHERE id = 1').get() as { meshcentral_url?: string } | undefined;
-    const msRows = db.prepare('SELECT url FROM mesh_servers').all() as Array<{ url?: string }>;
-    for (const raw of [s?.meshcentral_url, ...msRows.map((r) => r.url)]) {
-      if (!raw) continue;
-      try {
-        const parsed = new URL(String(raw).trim());
-        if (parsed.protocol === 'https:' || (!isProd && parsed.protocol === 'http:')) {
-          frameOrigins.add(parsed.origin);
-        }
-      } catch {
-        // Ignore malformed URL
-      }
-    }
-  } catch {
-    // DB initializing
-  }
 
   const connectSrc = isProd
     ? "connect-src 'self' wss: https:"
@@ -402,7 +385,6 @@ async function startServer() {
   }
   backfillAuditLogChain();
   void codeSigningService.autoResignTemplatesOnVersionUpdate().catch(() => {});
-  meshBridge.checkConfig();
 
   const server = Fastify({
     trustProxy: process.env.VITRINE_TRUST_PROXY === 'true',
@@ -621,7 +603,7 @@ async function startServer() {
       const shell = resolveShell(osType, currentShell);
       currentShell = shell;
       const prompt = getPrompt(dev, currentRunAs, shell);
-      const bridgeState = agentSocketHub.isConnected(dev.id) ? 'Direct agent connection' : meshBridge.getStatus().connected ? 'MeshCentral relay' : 'Agent check-in (commands may be delayed)';
+      const bridgeState = agentSocketHub.isConnected(dev.id) ? 'Direct agent connection' : 'Agent check-in (commands may be delayed)';
       const statusBadge = dev.status === 'online' ? 'ONLINE' : String(dev.status || 'OFFLINE').toUpperCase();
 
       return [
@@ -743,78 +725,6 @@ async function startServer() {
           });
           if (relay) usedProtocol = 'vitrine-native-pty';
         }
-        if (!relay) {
-          relay = await meshBridge.openInteractiveTerminalRelay(dev.id, {
-            runAs: currentRunAs,
-            shell: currentShell,
-            cols: currentCols,
-            rows: currentRows,
-            onData: (chunk) => {
-              if (gen !== openGeneration || socket.readyState !== 1) return;
-              if (typeof socket.bufferedAmount === 'number' && socket.bufferedAmount > 2 * 1024 * 1024) return;
-              try {
-                socket.send(JSON.stringify({ type: 'output', data: chunk }));
-              } catch {}
-            },
-            onReady: ({ protocol, recorded }) => {
-              if (gen !== openGeneration || socket.readyState !== 1) return;
-              try {
-                socket.send(
-                  JSON.stringify({
-                    type: 'status',
-                    mode: 'pty',
-                    deviceId: dev.id,
-                    shell: currentShell,
-                    runAs: currentRunAs,
-                    protocol,
-                    recorded
-                  })
-                );
-              } catch {}
-            },
-            onClose: (reason) => {
-              if (gen !== openGeneration) return;
-              activeRelay = null;
-              if (currentRunAs === 'user' && NO_USER_SESSION_RE.test(String(reason || ''))) {
-                enterNoUserSessionState(dev);
-                return;
-              }
-              if (terminalMode === 'pty') {
-                terminalMode = 'line_fallback';
-              }
-              if (socket.readyState === 1) {
-                try {
-                  socket.send(
-                    JSON.stringify({
-                      type: 'output',
-                      data: `\r\n\x1b[33m[Session ended] ${reason || 'The remote connection closed.'} Switched to basic mode: each line you enter runs as a separate command.\x1b[0m\r\n${getPrompt(dev, currentRunAs, currentShell)}`
-                    })
-                  );
-                  socket.send(
-                    JSON.stringify({
-                      type: 'status',
-                      mode: 'line_fallback',
-                      deviceId: dev.id,
-                      shell: currentShell,
-                      runAs: currentRunAs
-                    })
-                  );
-                } catch {}
-              }
-            },
-            onError: (err) => {
-              if (gen !== openGeneration || socket.readyState !== 1) return;
-              try {
-                socket.send(
-                  JSON.stringify({
-                    type: 'output',
-                    data: `\r\n\x1b[31m[Terminal error] ${err}\x1b[0m\r\n`
-                  })
-                );
-              } catch {}
-            }
-          });
-        }
       }
 
       if (gen !== openGeneration || socket.readyState !== 1) {
@@ -837,7 +747,7 @@ async function startServer() {
         socket.send(
           JSON.stringify({
             type: 'output',
-            data: `\x1b[36m[Connected to ${dev.hostname} — ${currentShell} as ${currentRunAs === 'system' ? (dev.os_type === 'windows' ? 'SYSTEM' : 'root') : 'the signed-in user'}${usedProtocol === 'vitrine-native-pty' ? '' : ' via MeshCentral'}]\x1b[0m\r\n`
+            data: `\x1b[36m[Connected to ${dev.hostname} — ${currentShell} as ${currentRunAs === 'system' ? (dev.os_type === 'windows' ? 'SYSTEM' : 'root') : 'the signed-in user'}]\x1b[0m\r\n`
           })
         );
         socket.send(
@@ -856,9 +766,9 @@ async function startServer() {
       const reason =
         dev.status !== 'online' && dev.status !== 'isolated'
           ? 'device_offline'
-          : meshBridge.getStatus().connected
-            ? 'meshrelay_unavailable'
-            : 'mesh_bridge_disconnected';
+          : agentSocketHub.isConnected(dev.id)
+            ? 'pty_unavailable'
+            : 'agent_disconnected';
       socket.send(
         JSON.stringify({
           type: 'status',
@@ -876,9 +786,9 @@ async function startServer() {
             `\r\n\x1b[33m[Basic mode] An interactive shell isn't available (${
               reason === 'device_offline'
                 ? 'the device is offline'
-                : reason === 'meshrelay_unavailable'
-                  ? 'the remote connection could not be opened'
-                  : 'the device has no live connection right now'
+                : reason === 'pty_unavailable'
+                  ? 'the interactive shell could not be opened'
+                  : 'the device agent WebSocket is not connected'
             }). Each line you enter runs as a separate command when you press Enter.\x1b[0m` +
             buildBanner()
         })
@@ -925,7 +835,7 @@ async function startServer() {
         `[${currentRunAs.toUpperCase()}/${shell}] ${cmd.slice(0, 240)}`
       );
 
-      const execRes = await meshBridge.executeCommandOnNode(dev.id, cmd, {
+      const execRes = await deviceExecutor.executeCommandOnNode(dev.id, cmd, {
         runAs: currentRunAs,
         shell
       });
@@ -1207,8 +1117,7 @@ async function startServer() {
     let lastLiveProbeAt = 0;
 
     const triggerLiveTelemetryProbeIfStale = (dev: any) => {
-      if (!dev || !dev.mesh_node_id || dev.status !== 'online' || (dev.lifecycle_state || 'active') !== 'active') return;
-      if (!meshBridge.getStatus().connected) return;
+      if (!dev || dev.lifecycle_state === 'archived' || !agentSocketHub.isConnected(dev.id)) return;
       const nowMs = Date.now();
       if (nowMs - lastLiveProbeAt < 15_000) return;
 
@@ -1230,7 +1139,7 @@ async function startServer() {
       }
       if (stale) {
         lastLiveProbeAt = nowMs;
-        void meshBridge.sampleLiveTelemetry(dev.id).catch(() => {});
+        void deviceExecutor.sampleLiveTelemetry(dev.id).catch(() => {});
       }
     };
 

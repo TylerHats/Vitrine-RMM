@@ -34,7 +34,6 @@ import {
   applyDeviceOemDriverUpdates,
   createDeviceNote,
   deleteDeviceNote,
-  deployDeviceCompanion,
   dispatchDeviceAmtPower,
   elevateRemoteAgent,
   enableDeviceWakeOnLan,
@@ -83,7 +82,6 @@ import {
   sendChatMessage,
   sendDeviceBannerNotice,
   simulateDeviceCheckin,
-  syncDeviceHardwareFromMesh,
   syncSingleDeviceToItflow,
   toggleDeviceMaintenance,
   triggerAgentOtaUpdate,
@@ -206,7 +204,6 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   const [provisioningAmt, setProvisioningAmt] = useState(false);
   const [wolNotice, setWolNotice] = useState<string | null>(null);
   const [wolChainResult, setWolChainResult] = useState<WakeOnLanResult | null>(null);
-  const [deployingCompanion, setDeployingCompanion] = useState(false);
   const [companionDeployNotice, setCompanionDeployNotice] = useState<string | null>(null);
   const [syncingHardware, setSyncingHardware] = useState(false);
 
@@ -1640,28 +1637,6 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
     }
   };
 
-  const handleDeployCompanion = async () => {
-    setDeployingCompanion(true);
-    setCompanionDeployNotice(null);
-    try {
-      const res = await deployDeviceCompanion(device.id);
-      if (res.success) {
-        setCompanionDeployNotice(
-          res.live
-            ? `✓ Vitrine companion & tray deployed over MeshCentral bridge (${res.output?.slice(0, 120) || 'enrolled'}).`
-            : `Vitrine companion rollout queued: ${res.output || 'will execute on next online check-in'}`
-        );
-        onRefreshFleet?.();
-      } else {
-        setCompanionDeployNotice(`Companion deploy failed: ${res.error || res.output || 'Unknown error'}`);
-      }
-    } catch (err: unknown) {
-      setCompanionDeployNotice(`Companion deploy failed: ${getErrorMessage(err, 'Request failed')}`);
-    } finally {
-      setDeployingCompanion(false);
-    }
-  };
-
   const handleTriggerOtaUpdate = async () => {
     try {
       const r = await triggerAgentOtaUpdate(device.id);
@@ -1718,26 +1693,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
     setSyncingHardware(true);
     setCompanionDeployNotice(null);
     try {
-      const res = await syncDeviceHardwareFromMesh(device.id);
-      const activeRange = telemetryRangeRef.current;
-      const [hw, hist] = await Promise.all([
-        fetchDeviceHardwareDetails(device.id).catch(() => null),
-        fetchDeviceTelemetryHistory(device.id, activeRange).catch(() => null)
-      ]);
-      if (hw) setHardwareState({ loaded: true, data: hw });
-      if (hist) setTelemetryState({ key: `${device.id}:${activeRange}`, data: hist });
-      if (res.success && res.updated) {
-        setCompanionDeployNotice('✓ Hardware inventory, serial number, CPU, RAM, and network metadata synced.');
-        onRefreshFleet?.();
-      } else if (res.success) {
-        setCompanionDeployNotice(
-          'Remote engine probe completed (no new hardware fields reported; check device online status).'
-        );
-      } else {
-        setCompanionDeployNotice(`Hardware sync failed: ${res.error || 'Unknown error'}`);
-      }
-    } catch (err: unknown) {
-      setCompanionDeployNotice(`Hardware sync failed: ${getErrorMessage(err, 'Request failed')}`);
+      await handleSampleTelemetry(true);
     } finally {
       setSyncingHardware(false);
     }
@@ -1981,12 +1937,10 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         enablingWol={enablingWol}
         provisioningAmt={provisioningAmt}
         syncingHardware={syncingHardware}
-        deployingCompanion={deployingCompanion}
         onWakeOnLan={handleWakeOnLan}
         onEnableWol={handleEnableWol}
         onProvisionAmt={handleProvisionAmt}
         onSyncHardware={handleSyncHardware}
-        onDeployCompanion={handleDeployCompanion}
         onOpenSendNoticeModal={() => setShowSendNoticeModal(true)}
         onTriggerOtaUpdate={handleTriggerOtaUpdate}
         showElevateCard={showElevateCard}

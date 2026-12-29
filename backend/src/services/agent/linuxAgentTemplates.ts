@@ -1,21 +1,3 @@
-export interface LinuxCompanionConfigOptions {
-  brandName: string;
-  serviceName: string;
-  vitrineServerUrl: string;
-  trayThemeMode: 'system' | 'dark' | 'light';
-  trayEnabled: boolean;
-  trayTooltip: string;
-  trayIconUrl: string;
-  traySupportUrl: string;
-  traySupportPhone: string;
-  traySupportEmail: string;
-  trayMenuItems: Array<{ label: string; type: string; target?: string; enabled?: boolean }>;
-  telemetryIntervalSec: number;
-  allowSelfSignedTls: boolean;
-  isQuickSupport: boolean;
-  sessionCode?: string;
-}
-
 /**
  * Generates the cross-distro Linux companion worker (`vitrine-companion.py`).
  * Supports Debian/Ubuntu, RHEL/Fedora/Rocky/Alma, and Arch/Manjaro across permanent
@@ -809,7 +791,6 @@ export function buildLinuxCompanionPy(sleepSec: number): string {
     '            subprocess.run(["usermod", "-L", acc], capture_output=True)',
     '    subprocess.run(["pkill", "-f", f"{BASE_DIR}/vitrine-tray.py"], capture_output=True)',
     '    subprocess.run(["pkill", "-f", f"{BASE_DIR}/vitrine-agent"], capture_output=True)',
-    '    subprocess.run(["pkill", "-f", f"{BASE_DIR}/meshagent"], capture_output=True)',
     '    skip_pids = {str(os.getpid()), str(os.getppid())}',
     '    cur_p = os.getppid()',
     '    for _ in range(8):',
@@ -839,12 +820,6 @@ export function buildLinuxCompanionPy(sleepSec: number): string {
     '                subprocess.run(["kill", "-TERM", pid_str], capture_output=True)',
     '    except Exception:',
     '        pass',
-    '    if not payload.get("preserveMeshAgent"):',
-    '        mesh_bin = os.path.join(BASE_DIR, "meshagent")',
-    '        if os.path.exists(mesh_bin):',
-    '            subprocess.run([mesh_bin, "-uninstall"], capture_output=True)',
-    '        if shutil.which("systemctl"):',
-    '            subprocess.run(["systemctl", "disable", "--now", "meshagent"], capture_output=True)',
     '    if not is_quicksupport_mode(cfg):',
     '        if shutil.which("systemctl"):',
     '            subprocess.run(["systemctl", "disable", "--now", f"{slug}-companion.service"], capture_output=True)',

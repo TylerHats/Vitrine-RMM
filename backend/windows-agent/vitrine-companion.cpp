@@ -240,18 +240,7 @@ static void performSelfUninstall(const std::wstring &selfDir,
   std::wstring trayDir1 = joinPath(joinPath(progData, wSvc), L"tray");
   std::wstring trayDir2 = L"C:\\ProgramData\\VitrineAgent\\tray";
 
-  bool preserveMesh = companionOnlyForced ||
-                      (payload && payload->getBool("preserveMeshAgent", false));
-  if (!preserveMesh) {
-    std::wstring localMesh = joinPath(selfDir, wSvc + L".exe");
-    if (fileExists(localMesh)) {
-      runProcessCapture(L"\"" + localMesh + L"\" -fulluninstall", true, 15000);
-    }
-    std::wstring defaultMesh = L"C:\\Program Files\\Mesh Agent\\MeshAgent.exe";
-    if (fileExists(defaultMesh)) {
-      runProcessCapture(L"\"" + defaultMesh + L"\" -fulluninstall", true,
-                        15000);
-    }
+  if (!companionOnlyForced) {
     deleteDirectoryTreeNative(trayDir1, true);
     deleteDirectoryTreeNative(trayDir2, true);
     deleteDirectoryTreeNative(selfDir, true);

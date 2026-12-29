@@ -574,15 +574,6 @@ inline bool readOutboxFdSafe(int fd, std::string& outRaw, bool enforceUidCheck, 
   return true;
 }
 
-inline bool readOutboxFileBoundedSafe(const std::string& fp, std::string& outRaw, bool enforceUidCheck = false, uid_t allowedConsoleUid = 0) {
-  int flags = O_RDONLY | O_NOFOLLOW;
-#ifdef O_CLOEXEC
-  flags |= O_CLOEXEC;
-#endif
-  int fd = ::open(fp.c_str(), flags);
-  return readOutboxFdSafe(fd, outRaw, enforceUidCheck, allowedConsoleUid);
-}
-
 inline void sendPosixConsentResponseDual(
     const std::string& srvUrl,
     const std::string& token,
@@ -1260,7 +1251,6 @@ inline void performSelfUninstall(
   std::string safeSlug = sanitizeId(payload ? payload->getStr("serviceName", slug) : slug, slug, 48);
   std::string acc = payload ? sanitizeId(payload->getStr("lapsAccountName"), "", 20) : "";
   std::string act = payload ? payload->getStr("lapsAction") : "";
-  bool preserveMesh = payload ? payload->getBool("preserveMeshAgent", false) : false;
 
   auto isValidUninstallUser = [](const std::string& u) -> bool {
     if (u.empty() || u.size() > 32) return false;
@@ -1302,14 +1292,6 @@ inline void performSelfUninstall(
     }
     closeAllFdsFrom(STDERR_FILENO + 1);
     ::sleep(1);
-
-    if (safeBase && !preserveMesh) {
-      std::string meshBin = baseDir + "/meshagent";
-      if (::access(meshBin.c_str(), X_OK) == 0) {
-        int mec = 0; std::string mso;
-        runDirectTool(meshBin, {"-uninstall"}, {}, nullptr, 15, true, mec, mso);
-      }
-    }
 #ifdef __APPLE__
     (void)parentPid;
     std::string lctl = resolveExePath("launchctl");
@@ -3996,28 +3978,6 @@ class PosixAsyncDispatcher {
   std::unordered_map<std::string, std::shared_ptr<UploadState>> uploads_;
   std::unordered_map<std::string, std::shared_ptr<DownloadState>> downloads_;
 };
-
-inline void handleRpcExec(WsClient& ws, const JsonVal& msg) {
-  std::string reqId = msg.getStr("reqId");
-  if (reqId.empty()) reqId = msg.getStr("requestId");
-  std::string cmd = msg.getStr("command");
-  std::string sh = msg.getStr("shell", "bash");
-  std::string runAs = toLowerAscii(trimStr(msg.getStr("runAs", "system")));
-  int timeoutSec = static_cast<int>(msg.getInt("timeoutSec", 0));
-  if (timeoutSec <= 0) {
-    int64_t tMs = msg.getInt("timeoutMs", 20000);
-    timeoutSec = static_cast<int>(std::max<int64_t>(2, (tMs + 999) / 1000));
-  }
-  if (reqId.empty()) return;
-
-  std::map<std::string, std::string> rpcEnv = extractSafeRpcEnv(msg);
-
-  int ec = 1;
-  std::string so, se;
-  executeRpcCommand(cmd, sh, runAs, rpcEnv, timeoutSec, ec, so, se);
-
-  ws.sendText(buildRpcResponseJson(reqId, ec, so, se));
-}
 
 }  // namespace vitrine_posix
 

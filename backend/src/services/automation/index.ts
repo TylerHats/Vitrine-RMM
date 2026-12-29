@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
-import { meshBridge } from '../meshcentral/index.js';
+import { deviceExecutor } from '../agent/deviceExecutor.js';
 import { decryptVaultSecret, MASKED_SECRET } from '../vault/index.js';
 import { codeSigningService } from '../signing/index.js';
 import { parseUtcSqlTimestampMs } from '../../utils/time.js';
@@ -867,7 +867,7 @@ export async function executeScheduledAutomationNow(
       customFields: deviceCfMaps.get(dev.id)
     });
 
-    const res = await meshBridge.executeCommandOnNode(dev.id, codeToRun, {
+    const res = await deviceExecutor.executeCommandOnNode(dev.id, codeToRun, {
       runAs: auto.run_as === 'user' ? 'user' : 'system',
       shell: scriptLang,
       timeoutMs: Math.max(5000, Number(script.timeout_sec || 120) * 1000),
