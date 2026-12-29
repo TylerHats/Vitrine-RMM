@@ -327,7 +327,7 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
   const handleOpenUploadModal = (slot: AgentSlotStatusView) => {
     setUploadModalFamily(slot.family);
     setUploadFile(null);
-    setUploadVersion(slot.latestAvailable?.version || slot.installedVersion || overview?.serverVersion || '3.5.0');
+    setUploadVersion(slot.latestAvailable?.version || slot.installedVersion || overview?.serverVersion || '3.6.0');
     setUploadCommit('');
   };
 
@@ -781,7 +781,7 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                   <input
                     type="text"
                     className="glass-input"
-                    placeholder="3.5.0"
+                    placeholder="3.6.0"
                     value={uploadVersion}
                     onChange={(e) => setUploadVersion(e.target.value)}
                   />

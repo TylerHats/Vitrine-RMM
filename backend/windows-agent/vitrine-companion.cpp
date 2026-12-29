@@ -1346,7 +1346,7 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
   bool compSigned = pObj.getBool("signed", false);
   bool checkRev = pObj.getBool("checkRevocation", false);
   bool autoRb = pObj.getBool("autoRollback", true);
-  std::string targetVer = pObj.getStr("targetVersion", "3.5.0");
+  std::string targetVer = pObj.getStr("targetVersion", "3.6.0");
   std::string pinnedPubB64 =
       trimAscii(readTextFile(joinPath(selfDir, L"update-signing-key")));
 
@@ -1360,11 +1360,11 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
 
   // Semver anti-downgrade check (fail closed on unparseable targetVersion unless allowDowngrade + Ed25519 signature)
   int verCmp = 0;
-  bool parsedVer = compareWinSemver(targetVer, "3.5.0", verCmp);
+  bool parsedVer = compareWinSemver(targetVer, "3.6.0", verCmp);
   if (!parsedVer || verCmp < 0) {
     bool allowDowngrade = pObj.getBool("allowDowngrade", false) && !pinnedPubB64.empty() && !trimAscii(compSig).empty();
     if (!allowDowngrade) {
-      outErr = "Refusing OTA downgrade from 3.5.0 to " + targetVer;
+      outErr = "Refusing OTA downgrade from 3.6.0 to " + targetVer;
       return false;
     }
   }
@@ -1442,7 +1442,7 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
   DeleteFileW(oldExe.c_str());
 
   std::string pendJson =
-      "{\"previousVersion\":\"3.5.0\",\"targetVersion\":\"" +
+      "{\"previousVersion\":\"3.6.0\",\"targetVersion\":\"" +
       jsonEscape(targetVer) + "\",\"attempts\":0,\"hasTrayPrev\":" +
       std::string(hasTrayPrev ? "true" : "false") +
       ",\"autoRollback\":" + std::string(autoRb ? "true" : "false") + "}";
@@ -4079,7 +4079,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
             bool winH264Ok = vitrine_h264::probeWindowsH264Support();
             ws.sendText(
                 std::string("{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":"
-                "\"windows\",\"version\":\"3.5.0\",\"trayVersion\":\"3.5.0\","
+                "\"windows\",\"version\":\"3.6.0\",\"trayVersion\":\"3.6.0\","
                 "\"protocolVersion\":3,\"capabilities\":[\"vft1\",\"fs_"
                 "native\",\"multi_monitor\",\"autotype\"") +
                 (winH264Ok ? ",\"h264\"" : "") + "]}");

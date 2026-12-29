@@ -2536,7 +2536,7 @@ struct VitrineHelperEntry {
   static func main() {
     let args = CommandLine.arguments
     if args.contains("--version") {
-      print("VitrineHelper 3.5.0")
+      print("VitrineHelper 3.6.0")
       return
     }
     if args.contains("--check-permissions") {

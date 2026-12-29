@@ -1,4 +1,4 @@
-# Vitrine RMM Frontend (`v3.5.0`)
+# Vitrine RMM Frontend (`v3.6.0`)
 
 Single-page web application and Mobile PWA for **Vitrine RMM**, built with **React 18**, **TypeScript**, and **Vite 8** (Node.js **`>=22.13.0`** required).
 
