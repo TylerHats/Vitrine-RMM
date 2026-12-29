@@ -619,8 +619,9 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
     sc?.stopCapture { _ in }
     if fd != STDOUT_FILENO && fd >= 0 {
       Darwin.shutdown(fd, SHUT_RDWR)
-      ctlQueue.async { [writeQueue] in
-        writeQueue.async {
+      let wq = self.writeQueue
+      ctlQueue.async {
+        wq.async {
           Darwin.close(fd)
         }
       }
@@ -1171,7 +1172,6 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
         var lenAtOffset: Int = 0
         var totalLen: Int = 0
         var dataPtr: UnsafeMutablePointer<Int8>?
-        var copiedBuf: [UInt8]?
         let status = CMBlockBufferGetDataPointer(
           blockBuf,
           atOffset: 0,
@@ -1199,8 +1199,7 @@ final class ScreenCaptureStreamHandler: NSObject, SCStreamOutput, SCStreamDelega
           } else {
             var tmp = [UInt8](repeating: 0, count: totalLen)
             if CMBlockBufferCopyDataBytes(blockBuf, atOffset: 0, dataLength: totalLen, destination: &tmp) == kCMBlockBufferNoErr {
-              copiedBuf = tmp
-              copiedBuf?.withUnsafeBufferPointer { bp in
+              tmp.withUnsafeBufferPointer { bp in
                 if let base = bp.baseAddress { appendFromPointer(base, bp.count) }
               }
             }

@@ -41,6 +41,14 @@
 
 namespace vitrine_posix {
 
+inline void secureZeroString(std::string& s) {
+  if (!s.empty()) {
+    volatile char* p = &s[0];
+    for (size_t i = 0; i < s.size(); ++i) p[i] = 0;
+  }
+  s.clear();
+}
+
 inline char** getPosixEnviron() {
 #ifdef __APPLE__
   char*** p = _NSGetEnviron();
