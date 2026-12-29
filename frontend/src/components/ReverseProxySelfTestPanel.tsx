@@ -83,7 +83,9 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
 
   const runFullSuite = async () => {
     abortRef.current?.abort();
-    abortRef.current = new AbortController();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const signal = controller.signal;
     setRunning(true);
     const results: ProxyProbeCheck[] = [];
     const originProto = window.location.protocol;
@@ -197,8 +199,7 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
 
       // 3. Binary Upload Body Limit & Throughput Probe (5 MB or 22 MB)
       const uploadMb = largeUpload ? 22 : 5;
-      const controller = abortRef.current;
-      const signal = controller?.signal;
+      if (signal.aborted || !mountedRef.current) return;
       try {
         const buf = new Uint8Array(uploadMb * 1024 * 1024);
         buf[0] = 0x55;
@@ -313,7 +314,7 @@ export const ReverseProxySelfTestPanel: React.FC<ReverseProxySelfTestPanelProps>
         });
       }
     } finally {
-      if (mountedRef.current && !abortRef.current?.signal.aborted) {
+      if (mountedRef.current && !signal.aborted && abortRef.current === controller) {
         setChecks(results);
         setRunning(false);
       }

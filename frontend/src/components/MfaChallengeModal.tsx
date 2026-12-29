@@ -83,7 +83,10 @@ const MfaChallengeModalDialog: React.FC<Omit<MfaChallengeModalProps, 'isOpen'>> 
 
   useEffect(() => {
     if (!waitingForSso) return;
+    let pollInFlight = false;
     const timer = window.setInterval(async () => {
+      if (pollInFlight) return;
+      pollInFlight = true;
       try {
         const st = await requestJson<{ mfaVerified?: boolean }>('/auth/status', { suppressAuthEvent: true });
         if (st.mfaVerified) {
@@ -103,6 +106,8 @@ const MfaChallengeModalDialog: React.FC<Omit<MfaChallengeModalProps, 'isOpen'>> 
         }
       } catch {
         // Network hiccup: keep polling until the pop-up closes.
+      } finally {
+        pollInFlight = false;
       }
     }, 1500);
     return () => window.clearInterval(timer);

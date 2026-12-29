@@ -50,13 +50,26 @@ function sanitizeHeaderValue(input?: string | null): string {
 export function validateSmtpTargetHost(host: string): { valid: boolean; reason?: string } {
   const trimmed = (host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!trimmed) return { valid: false, reason: 'SMTP host is empty.' };
-  // Block cloud metadata and link-local SSRF targets
+  const strippedZone = trimmed.split('%', 1)[0];
+  let checkTarget = strippedZone;
+  const mappedDotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(strippedZone);
+  if (mappedDotted) {
+    checkTarget = mappedDotted[1];
+  } else {
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(strippedZone);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      checkTarget = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    }
+  }
+  // Block cloud metadata and link-local SSRF targets (including IPv4-mapped IPv6 forms)
   if (
-    trimmed === '169.254.169.254' ||
-    trimmed.startsWith('169.254.') ||
-    trimmed === 'metadata.google.internal' ||
-    trimmed === '100.100.100.200' ||
-    trimmed.startsWith('fe80:')
+    checkTarget === '169.254.169.254' ||
+    checkTarget.startsWith('169.254.') ||
+    checkTarget === 'metadata.google.internal' ||
+    checkTarget === '100.100.100.200' ||
+    checkTarget.startsWith('fe80:')
   ) {
     return { valid: false, reason: 'Link-local / cloud metadata addresses are not permitted for SMTP.' };
   }

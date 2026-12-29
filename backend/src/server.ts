@@ -888,8 +888,8 @@ async function startServer() {
     const runLineCommand = async (rawCmd: string) => {
       const cmd = rawCmd.trim();
       const dev = getDeviceRow(currentDeviceId);
-      if (!dev) {
-        socket.send(JSON.stringify({ type: 'output', data: '\r\nDevice not found.\r\n> ' }));
+      if (!dev || dev.lifecycle_state === 'archived') {
+        socket.send(JSON.stringify({ type: 'output', data: '\r\nDevice unavailable or archived.\r\n> ' }));
         return;
       }
       if (!canUserAccessTenant(auth.user, resolveEffectiveDeviceTenantId(dev))) {
@@ -972,7 +972,10 @@ async function startServer() {
       const liveUser = isSessionTokenActive(auth.tokenHash);
       const currentDev = currentDeviceId ? getDeviceRow(currentDeviceId) : null;
       const tenantRevoked = Boolean(
-        currentDeviceId && (!currentDev || !canUserAccessTenant(liveUser, resolveEffectiveDeviceTenantId(currentDev)))
+        currentDeviceId &&
+          (!currentDev ||
+            currentDev.lifecycle_state === 'archived' ||
+            !canUserAccessTenant(liveUser, resolveEffectiveDeviceTenantId(currentDev)))
       );
       const elevateRevoked = Boolean(
         currentRunAs === 'system' && (!liveUser || !hasUserPermission(liveUser, 'remote:elevate'))

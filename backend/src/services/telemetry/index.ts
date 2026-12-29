@@ -458,7 +458,7 @@ export function queryDeviceTelemetryHistory(
     const bucketRows = db
       .prepare(`
         SELECT
-          MAX(REPLACE(recorded_at, ' ', 'T')) AS recorded_at,
+          MAX(recorded_at) AS recorded_at,
           COUNT(*) AS bucket_cnt,
           AVG(COALESCE(cpu_usage, 0)) AS avg_cpu, MIN(COALESCE(cpu_usage, 0)) AS min_cpu, MAX(COALESCE(cpu_usage, 0)) AS max_cpu,
           AVG(COALESCE(ram_used_gb, 0)) AS avg_ram_used, MIN(COALESCE(ram_used_gb, 0)) AS min_ram_used, MAX(COALESCE(ram_used_gb, 0)) AS max_ram_used,

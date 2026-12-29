@@ -1072,14 +1072,20 @@ export class NetworkDiscoveryService {
 import base64, ipaddress, json, socket, time, shutil, subprocess
 spec = json.loads(base64.b64decode("${specB64}").decode())
 h = spec["host"]
-def _is_blocked_ip(raw_ip):
+def _unwrap_ip(raw_ip):
   try:
-    ip = ipaddress.ip_address(raw_ip)
-    return ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or str(ip) in ("169.254.169.254", "100.100.100.200")
+    clean = str(raw_ip).split("%", 1)[0].strip()
+    ip = ipaddress.ip_address(clean)
+    return ip.ipv4_mapped or ip
   except Exception:
+    return None
+def _is_blocked_ip(raw_ip):
+  ip = _unwrap_ip(raw_ip)
+  if ip is None:
     return True
+  return ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or str(ip) in ("169.254.169.254", "100.100.100.200")
 try:
-  addrs = {ai[4][0] for ai in socket.getaddrinfo(h, None)}
+  addrs = {str(_unwrap_ip(ai[4][0])) for ai in socket.getaddrinfo(h, None) if _unwrap_ip(ai[4][0]) is not None}
 except Exception:
   addrs = set()
 if not addrs or any(_is_blocked_ip(a) for a in addrs):
@@ -1121,9 +1127,12 @@ try {
   else { $ips = [System.Net.Dns]::GetHostAddresses($h) }
 } catch {}
 $blocked = ($ips.Count -eq 0)
+$unwrapped = @()
 foreach ($ip in $ips) {
-  $s = $ip.ToString()
-  if ([System.Net.IPAddress]::IsLoopback($ip) -or $s -eq '0.0.0.0' -or $s -eq '::' -or $s -eq '169.254.169.254' -or $s -eq '100.100.100.200' -or $s -match '^169\\.254\\.' -or $s -match '^fe80:') {
+  $chk = if ($ip.IsIPv4MappedToIPv6) { $ip.MapToIPv4() } else { $ip }
+  $unwrapped += $chk
+  $s = $chk.ToString().Split('%')[0]
+  if ([System.Net.IPAddress]::IsLoopback($chk) -or $s -eq '0.0.0.0' -or $s -eq '::' -or $s -eq '169.254.169.254' -or $s -eq '100.100.100.200' -or $s -match '^169\\.254\\.' -or $s -match '^fe80:') {
     $blocked = $true
   }
 }
@@ -1131,7 +1140,7 @@ if ($blocked) {
   @{ reachable = $false; latencyMs = $null; openPorts = @(); blocked = $true } | ConvertTo-Json -Compress
   exit 0
 }
-$targetIp = $ips[0].ToString()
+$targetIp = $unwrapped[0].ToString().Split('%')[0]
 $open = @()
 $lat = $null
 foreach ($p in @(443, 80, 22, 8443, 5001, 9100)) {
