@@ -311,3 +311,83 @@ test('3. HW accel probe and status APIs return clean codec list (no HEVC/VP8) an
   assert.ok(stBody.report);
   assert.ok(Array.isArray(stBody.codecPacks));
 });
+
+test('4. OIDC/passkey sessions skip TOTP enrollment gate and migration clears stale unconfirmed TOTP only on passwordless SSO users', async () => {
+  const pwHash = await vault.hashPasswordScryptAsync('Str0ng!HybridPass99');
+  dbMod.db
+    .prepare(
+      `INSERT INTO users (id, username, email, role, tenant_id, password_hash, totp_enabled, totp_confirmed_at, totp_secret, oidc_issuer, oidc_sub, role_manual)
+       VALUES
+         ('u-sso-stale', 'ssostale', 'stale@sso.test', 'super_admin', NULL, NULL, 1, NULL, 'enc-stale', 'https://idp.test', 'sub-stale', 1),
+         ('u-sso-hybrid', 'ssohybrid', 'hybrid@sso.test', 'super_admin', NULL, ?, 1, NULL, 'enc-hybrid', 'https://idp.test', 'sub-hybrid', 1),
+         ('u-local-invited', 'localinv', 'inv@local.test', 'technician', NULL, NULL, 1, NULL, 'enc-inv', NULL, NULL, 1)`
+    )
+    .run(pwHash);
+
+  const oidcSess = authMod.createUserSession('u-sso-hybrid', '127.0.0.1', 'test-agent', {
+    authMethod: 'oidc',
+    mfaVerified: false
+  });
+  const passkeySess = authMod.createUserSession('u-sso-hybrid', '127.0.0.1', 'test-agent', {
+    authMethod: 'passkey',
+    mfaVerified: true
+  });
+  const pwSess = authMod.createUserSession('u-sso-hybrid', '127.0.0.1', 'test-agent', {
+    authMethod: 'password',
+    mfaVerified: false
+  });
+
+  const oidcStatus = (
+    await app.inject({
+      method: 'GET',
+      url: '/api/auth/status',
+      headers: { cookie: `${authMod.SESSION_COOKIE_NAME}=${encodeURIComponent(oidcSess.rawToken)}` }
+    })
+  ).json();
+  assert.equal(oidcStatus.authenticated, true);
+  assert.equal(oidcStatus.authMethod, 'oidc');
+  assert.equal(oidcStatus.mfaEnrollmentOnly, false);
+
+  const passkeyStatus = (
+    await app.inject({
+      method: 'GET',
+      url: '/api/auth/status',
+      headers: { cookie: `${authMod.SESSION_COOKIE_NAME}=${encodeURIComponent(passkeySess.rawToken)}` }
+    })
+  ).json();
+  assert.equal(passkeyStatus.authenticated, true);
+  assert.equal(passkeyStatus.authMethod, 'passkey');
+  assert.equal(passkeyStatus.mfaEnrollmentOnly, false);
+
+  const pwStatus = (
+    await app.inject({
+      method: 'GET',
+      url: '/api/auth/status',
+      headers: { cookie: `${authMod.SESSION_COOKIE_NAME}=${encodeURIComponent(pwSess.rawToken)}` }
+    })
+  ).json();
+  assert.equal(pwStatus.authenticated, true);
+  assert.equal(pwStatus.authMethod, 'password');
+  assert.equal(pwStatus.mfaEnrollmentOnly, true);
+
+  // Idempotent migration clears ONLY passwordless SSO-linked users with unconfirmed TOTP
+  dbMod.runDatabaseMigrations();
+
+  const staleRow = dbMod.db
+    .prepare('SELECT totp_enabled, totp_secret FROM users WHERE id = ?')
+    .get('u-sso-stale') as { totp_enabled: number; totp_secret: string | null };
+  assert.equal(staleRow.totp_enabled, 0);
+  assert.equal(staleRow.totp_secret, null);
+
+  const hybridRow = dbMod.db
+    .prepare('SELECT totp_enabled, totp_secret FROM users WHERE id = ?')
+    .get('u-sso-hybrid') as { totp_enabled: number; totp_secret: string | null };
+  assert.equal(hybridRow.totp_enabled, 1);
+  assert.equal(hybridRow.totp_secret, 'enc-hybrid');
+
+  const invitedRow = dbMod.db
+    .prepare('SELECT totp_enabled, totp_secret FROM users WHERE id = ?')
+    .get('u-local-invited') as { totp_enabled: number; totp_secret: string | null };
+  assert.equal(invitedRow.totp_enabled, 1);
+  assert.equal(invitedRow.totp_secret, 'enc-inv');
+});

@@ -146,6 +146,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       mfaVerified: Boolean(request.auth?.mfaVerified),
       mfaVerifiedUntil: request.auth?.mfaVerifiedUntil || null,
       authMethod: request.auth ? request.auth.authMethod || 'password' : null,
+      mfaEnrollmentOnly: Boolean(request.auth?.mfaEnrollmentOnly),
       isOnboarded: Boolean(settings.is_onboarded || settings.oobe_completed),
       oidcEnabled: Boolean(hasOidcConfig && (settings.oidc_enabled ?? 1)),
       passkeysEnabled: settings.passkeys_enabled === undefined || settings.passkeys_enabled === null ? true : Boolean(settings.passkeys_enabled),

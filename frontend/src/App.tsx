@@ -334,12 +334,16 @@ function MainConsoleApp() {
     oidcEnabled: boolean;
     passkeysEnabled: boolean;
     isOnboarded: boolean;
+    authMethod: 'password' | 'oidc' | 'passkey' | null;
+    mfaEnrollmentOnly: boolean;
     enabledModules?: Record<string, boolean>;
   }>({
     initialized: true,
     oidcEnabled: false,
     passkeysEnabled: true,
-    isOnboarded: true
+    isOnboarded: true,
+    authMethod: null,
+    mfaEnrollmentOnly: false
   });
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [passwordLink, setPasswordLink] = useState(() => getPasswordLinkTokenFromUrl());
@@ -502,6 +506,7 @@ function MainConsoleApp() {
 
   const purgeSensitiveSessionState = useCallback(() => {
     setCurrentUser(null);
+    setAuthMeta((prev) => ({ ...prev, authMethod: null, mfaEnrollmentOnly: false }));
     setDevices([]);
     setDevicesLoaded(false);
     setPopoutFallbackDevice(null);
@@ -566,6 +571,8 @@ function MainConsoleApp() {
         oidcEnabled?: boolean;
         passkeysEnabled?: boolean;
         isOnboarded?: boolean;
+        authMethod?: 'password' | 'oidc' | 'passkey' | null;
+        mfaEnrollmentOnly?: boolean;
         enabled_modules?: Record<string, boolean>;
       };
       setAuthMeta({
@@ -573,6 +580,11 @@ function MainConsoleApp() {
         oidcEnabled: Boolean(authTyped.oidcEnabled),
         passkeysEnabled: authTyped.passkeysEnabled !== false,
         isOnboarded: authTyped.isOnboarded !== undefined ? Boolean(authTyped.isOnboarded) : true,
+        authMethod:
+          authTyped.authMethod === 'oidc' || authTyped.authMethod === 'passkey' || authTyped.authMethod === 'password'
+            ? authTyped.authMethod
+            : null,
+        mfaEnrollmentOnly: Boolean(authTyped.mfaEnrollmentOnly),
         enabledModules: authTyped.enabled_modules
       });
       setCurrentUser(auth.authenticated && auth.user ? auth.user : null);
@@ -632,8 +644,11 @@ function MainConsoleApp() {
     }
   }, [settings?.brand_name, settings?.brand_logo_url, publicConfig?.brand_name, publicConfig?.brand_logo_url]);
 
+  const isStrongNonTotpSession = authMeta.authMethod === 'oidc' || authMeta.authMethod === 'passkey';
   const needsInitialMfaConfirm = Boolean(
-    currentUser && currentUser.totp_enabled && currentUser.totp_confirmed === false
+    currentUser &&
+      !isStrongNonTotpSession &&
+      (authMeta.mfaEnrollmentOnly || (currentUser.totp_enabled && currentUser.totp_confirmed === false))
   );
 
   const fleetFetchInFlightRef = useRef(false);
@@ -1153,10 +1168,17 @@ function MainConsoleApp() {
         }}
         pendingMfaUser={needsInitialMfaConfirm ? currentUser : null}
         onSignOutPendingMfa={handleLogout}
-        onAuthenticated={(user, triggerOobe) => {
-          setAuthMeta((prev) => ({ ...prev, initialized: true }));
+        onAuthenticated={(user, triggerOobe, method) => {
+          const resolvedMethod = method || 'password';
+          const isStrongMethod = resolvedMethod === 'oidc' || resolvedMethod === 'passkey';
+          setAuthMeta((prev) => ({
+            ...prev,
+            initialized: true,
+            authMethod: resolvedMethod,
+            mfaEnrollmentOnly: isStrongMethod ? false : Boolean(user.totp_enabled && user.totp_confirmed === false)
+          }));
           setCurrentUser(user);
-          if (triggerOobe && checkIsSuperAdmin(user) && user.totp_confirmed !== false) {
+          if (triggerOobe && checkIsSuperAdmin(user) && (isStrongMethod || user.totp_confirmed !== false)) {
             setOnboardingOpen(true);
           }
         }}

@@ -1471,6 +1471,7 @@ export interface AuthStatusResponse {
   isOnboarded: boolean;
   oidcEnabled: boolean;
   authMethod?: 'password' | 'oidc' | 'passkey' | null;
+  mfaEnrollmentOnly?: boolean;
   passkeysEnabled?: boolean;
   userPasskeyCount?: number;
   h264StreamingEnabled?: boolean;

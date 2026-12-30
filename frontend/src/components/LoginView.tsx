@@ -31,7 +31,7 @@ import { formatSsoErrorCode } from '../utils/ssoErrors.js';
 
 interface LoginViewProps {
   authStatus: AuthStatusResponse;
-  onAuthenticated: (user: AuthUser, triggerOobe?: boolean) => void;
+  onAuthenticated: (user: AuthUser, triggerOobe?: boolean, authMethod?: 'password' | 'oidc' | 'passkey') => void;
   onOpenQuickSupport?: () => void;
   pendingMfaUser?: AuthUser | null;
   onSignOutPendingMfa?: () => Promise<void> | void;
@@ -118,7 +118,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         setError(res.error || 'Passkey sign-in failed.');
         return;
       }
-      onAuthenticated(res.user, !authStatus.isOnboarded);
+      onAuthenticated(res.user, !authStatus.isOnboarded, 'passkey');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Passkey sign-in was cancelled or failed.');
     } finally {
@@ -258,7 +258,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         totpOnly: true
       });
       if (res.success) {
-        onAuthenticated({ ...provisionedMfa.user, totp_confirmed: true }, !authStatus.isOnboarded);
+        onAuthenticated({ ...provisionedMfa.user, totp_confirmed: true }, !authStatus.isOnboarded, 'password');
       } else {
         setMfaVerifyError(
           res.error || 'Invalid 6-digit authenticator code. Please check your authenticator app and try again.'
@@ -302,7 +302,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         setError(res.error || 'Invalid username or password.');
         return;
       }
-      onAuthenticated(res.user, !authStatus.isOnboarded && checkIsSuperAdmin(res.user) && res.user.totp_confirmed !== false);
+      onAuthenticated(res.user, !authStatus.isOnboarded && checkIsSuperAdmin(res.user) && res.user.totp_confirmed !== false, 'password');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Authentication request failed.');
     } finally {
@@ -329,7 +329,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
       }
       setLoginMfaChallenge(null);
       setLoginMfaCode('');
-      onAuthenticated(res.user, !authStatus.isOnboarded && checkIsSuperAdmin(res.user) && res.user.totp_confirmed !== false);
+      onAuthenticated(res.user, !authStatus.isOnboarded && checkIsSuperAdmin(res.user) && res.user.totp_confirmed !== false, 'password');
     } catch (err: unknown) {
       setLoginMfaError(err instanceof Error ? err.message : 'Unable to verify MFA code.');
     } finally {

@@ -1390,6 +1390,15 @@ export function runDatabaseMigrations() {
     // Ignore if empty
   }
 
+  // Clear stale unconfirmed local TOTP flags on legacy passwordless SSO-linked users (never touches local invited users with oidc_sub IS NULL)
+  try {
+    db.exec(
+      "UPDATE users SET totp_enabled = 0, totp_secret = NULL, recovery_codes_json = NULL WHERE (password_hash IS NULL OR password_hash = '') AND oidc_sub IS NOT NULL AND oidc_sub != '' AND totp_enabled = 1 AND totp_confirmed_at IS NULL"
+    );
+  } catch {
+    // Ignore if empty
+  }
+
   // Device extended columns (strict SQLite single-quoted constant defaults)
   safeAddColumn('devices', 'maintenance_until TEXT');
   safeAddColumn('devices', 'warranty_expiration TEXT');

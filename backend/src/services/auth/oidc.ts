@@ -999,7 +999,7 @@ export async function completeOidcCallbackDetailed(params: {
   // 1. Primary lookup: immutable (oidc_issuer, oidc_sub) binding
   let existing = db
     .prepare(
-      'SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub, active FROM users WHERE oidc_issuer = ? AND oidc_sub = ? LIMIT 1'
+      'SELECT id, username, email, role, tenant_id, password_hash, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub, active FROM users WHERE oidc_issuer = ? AND oidc_sub = ? LIMIT 1'
     )
     .get(issuer, subject) as any;
 
@@ -1013,7 +1013,7 @@ export async function completeOidcCallbackDetailed(params: {
     }
     const byEmail = db
       .prepare(
-        "SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub, active FROM users WHERE email != '' AND LOWER(email) = LOWER(?) LIMIT 1"
+        "SELECT id, username, email, role, tenant_id, password_hash, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub, active FROM users WHERE email != '' AND LOWER(email) = LOWER(?) LIMIT 1"
       )
       .get(email) as any;
 
@@ -1058,8 +1058,20 @@ export async function completeOidcCallbackDetailed(params: {
   }
   if (mapping.change) {
     existing = db
-      .prepare('SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub FROM users WHERE id = ?')
+      .prepare('SELECT id, username, email, role, tenant_id, password_hash, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub FROM users WHERE id = ?')
       .get(existing.id) as any;
+  }
+
+  // Clear stale unconfirmed local TOTP state on passwordless SSO-only accounts so they are never forced into TOTP enrollment.
+  if (
+    (!existing.password_hash || !String(existing.password_hash).trim()) &&
+    Number(existing.totp_enabled) === 1 &&
+    !existing.totp_confirmed_at
+  ) {
+    db.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL, recovery_codes_json = NULL WHERE id = ?').run(
+      existing.id
+    );
+    existing.totp_enabled = 0;
   }
 
   db.prepare(`
