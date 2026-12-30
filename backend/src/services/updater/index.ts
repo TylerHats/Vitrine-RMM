@@ -961,7 +961,7 @@ export class SystemUpdaterService {
         preRollbackSha = curHeadRaw.trim();
         const { stdout: resolvedRaw } = await execFileAsync(
           'git',
-          ['rev-parse', '--verify', '--', `${rollbackRef}^{commit}`],
+          ['rev-parse', '--verify', '--end-of-options', `${rollbackRef}^{commit}`],
           {
             cwd: repoRoot,
             encoding: 'utf8',
@@ -1242,7 +1242,7 @@ export class SystemUpdaterService {
 
         let gitUpdated = false;
         if (status.channel === 'stable') {
-          const { stdout: tagCommitRaw } = await execFileAsync('git', ['rev-parse', '--verify', '--', `${rawRef}^{commit}`], {
+          const { stdout: tagCommitRaw } = await execFileAsync('git', ['rev-parse', '--verify', '--end-of-options', `${rawRef}^{commit}`], {
             cwd: repoRoot,
             encoding: 'utf8',
             timeout: 10000
@@ -1264,7 +1264,7 @@ export class SystemUpdaterService {
               timeout: 30000
             });
           } else {
-            const { stdout: targetMainRaw } = await execFileAsync('git', ['rev-parse', '--verify', '--', `${rawRef}^{commit}`], {
+            const { stdout: targetMainRaw } = await execFileAsync('git', ['rev-parse', '--verify', '--end-of-options', `${rawRef}^{commit}`], {
               cwd: repoRoot,
               encoding: 'utf8',
               timeout: 10000
