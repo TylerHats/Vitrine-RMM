@@ -102,6 +102,15 @@ const meshCentralMigrationProvider: MigrationProvider = {
         continue;
       }
       const res = await meshBridge.deployCompanionOverMesh(deviceId, vitrineServerUrl);
+      if (!res.dispatched && agentSocketHub.isConnected(deviceId)) {
+        results.push({
+          deviceId,
+          hostname,
+          dispatched: true,
+          message: 'Vitrine native agent installed and connected.'
+        });
+        continue;
+      }
       results.push({
         deviceId,
         hostname,

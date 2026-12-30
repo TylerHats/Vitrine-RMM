@@ -2095,6 +2095,18 @@ inline bool executeAgentTask(
     return true;
   }
 
+  if (ttype == "remote_consent_dismiss") {
+    if (!headlessMode && !trayDir.empty()) {
+      std::string reqId = sanitizeId(payload.getStr("requestId"), "any", 64);
+      std::string flagName = (reqId == "any" || reqId.empty())
+          ? "consent-dismiss-any.flag"
+          : ("consent-dismiss-" + reqId + ".flag");
+      writeTextFileAtomic(trayDir + "/" + flagName, "{\"dismissed\":true}");
+    }
+    sendTaskResult(srvUrl, token, deviceId, taskId, 0, "Consent prompt dismiss signaled", "", "", allowSelfSigned, ws);
+    return true;
+  }
+
   if (ttype == "tray_notify") {
     enqueueTrayInboxItem(trayDir, ++traySeq, serializeJson(taskVal), headlessMode);
     sendTaskResult(srvUrl, token, deviceId, taskId, 0,

@@ -532,6 +532,17 @@ static void handleRemoteConsentPrompt(const HardenedTrayPaths &trayPaths,
   enqueueTrayInboxItem(trayPaths.inboxDir, nextTraySeq(traySeq), wrap);
 }
 
+static void handleRemoteConsentDismiss(const HardenedTrayPaths &trayPaths,
+                                       const JsonVal &pObj) {
+  std::string reqId = sanitizeIdentifier(pObj.getStr("requestId"), "any", 64);
+  if (!isSafeDirectoryNoReparse(trayPaths.inboxDir))
+    return;
+  std::wstring flagName = (reqId.empty() || reqId == "any")
+                              ? std::wstring(L"consent-dismiss-any.flag")
+                              : (L"consent-dismiss-" + utf8ToWide(reqId) + L".flag");
+  writeTextFileAtomic(joinPath(trayPaths.inboxDir, flagName), "{\"dismissed\":true}");
+}
+
 static bool isSafeInboxFilename(const std::string &name) {
   if (name.rfind("inbox-", 0) != 0 || name.size() > 80)
     return false;
@@ -1596,6 +1607,11 @@ static bool executeSingleAgentTask(
     sendTaskResultDual(srv, tok, devId, taskId, 0, "Consent prompt dispatched",
                        "", "", allowSelfSigned, ws);
     return true;
+  } else if (ttype == "remote_consent_dismiss") {
+    handleRemoteConsentDismiss(trayPaths, pObj);
+    sendTaskResultDual(srv, tok, devId, taskId, 0, "Consent prompt dismiss signaled",
+                       "", "", allowSelfSigned, ws);
+    return true;
   } else if (ttype == "wol_relay") {
     std::string wErr;
     int bPort = static_cast<int>(pObj.getInt("port", 9));
@@ -2213,7 +2229,8 @@ static bool isImmediateOrExitTaskTypeWin(const JsonVal &t) {
   if (tt.empty()) tt = t.getStr("task_type");
   return tt == "self_update" || tt == "self_uninstall" || tt == "tray_notify" ||
          tt == "show_notice" || tt == "reboot_prompt" || tt == "qs_bar_dock" ||
-         tt == "remote_consent_prompt" || tt == "wol_relay" ||
+         tt == "remote_consent_prompt" || tt == "remote_consent_dismiss" ||
+         tt == "wol_relay" ||
          tt == "jit_elevate" || tt == "jit_revoke";
 }
 
@@ -4256,7 +4273,10 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                       }
                     }
                   } else if (mtype == "media_stop" || mtype == "media_input" ||
-                             mtype == "ghost_launch" || mtype == "send_sas" ||
+                             mtype == "ghost_launch" ||
+                             mtype == "ghost_focus_window" ||
+                             mtype == "ghost_close_window" ||
+                             mtype == "send_sas" ||
                              mtype == "send_combo" ||
                              mtype == "select_monitor" ||
                              mtype == "set_quality" ||
@@ -4275,6 +4295,11 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                     handleRemoteConsentPrompt(trayPaths, srv, tok, devId,
                                               allowSelfSigned, pObj, traySeq,
                                               &ws);
+                  } else if (mtype == "remote_consent_dismiss") {
+                    const JsonVal *pv = msg.get("payload");
+                    JsonVal pObj =
+                        (pv && pv->type == JsonVal::J_OBJ) ? *pv : msg;
+                    handleRemoteConsentDismiss(trayPaths, pObj);
                   } else if (mtype == "chat") {
                     std::string cmsg = msg.getStr("message");
                     if (!cmsg.empty()) {

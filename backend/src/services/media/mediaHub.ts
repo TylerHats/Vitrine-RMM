@@ -48,11 +48,14 @@ export interface ActiveMediaSession {
   statusState?: string;
   statusMessage?: string;
   ghostDesktop?: string | null;
+  ghostWindows?: Array<{ id: string; title: string; active?: boolean; minimized?: boolean }>;
   displays?: any[];
   activeMonitorIndex?: number;
   codec: MediaStreamCodec;
   agentSupportsH264: boolean;
   viewerH264Sockets: Set<any>;
+  viewerNeedsKeyframe: Set<any>;
+  lastKeyframeReqAt?: number;
   lastFrame?: Buffer;
   lastFrameWidth?: number;
   lastFrameHeight?: number;
@@ -353,6 +356,8 @@ class MediaRelayHub {
       codec: 'jpeg',
       agentSupportsH264: agentSupportsH264 && h264EnabledSetting,
       viewerH264Sockets: new Set(),
+      viewerNeedsKeyframe: new Set(),
+      lastKeyframeReqAt: 0,
       showRemoteCursor: true,
       blockUserInput: false,
       blankUserScreen: false,
@@ -874,7 +879,7 @@ class MediaRelayHub {
           activeHoldThemeMode: sess.activeHoldThemeMode
         })
       );
-      if (sess.statusState || sess.statusMessage || sess.displays) {
+      if (sess.statusState || sess.statusMessage || sess.displays || sess.ghostWindows) {
         viewerSocket.send(
           JSON.stringify({
             type: 'media_status',
@@ -882,6 +887,7 @@ class MediaRelayHub {
             state: sess.statusState || 'active',
             detail: sess.statusMessage || '',
             ghostDesktop: sess.ghostDesktop || null,
+            windows: sess.ghostWindows || undefined,
             displays: sess.displays || undefined,
             activeMonitorIndex: sess.activeMonitorIndex
           })
@@ -917,6 +923,7 @@ class MediaRelayHub {
     if (!sess) return;
     sess.viewers.delete(viewerSocket);
     sess.viewerH264Sockets.delete(viewerSocket);
+    sess.viewerNeedsKeyframe.delete(viewerSocket);
     this.renegotiateStreamCodec(sess);
 
     if (sess.viewers.size === 0 && !sess.closing) {
@@ -952,11 +959,26 @@ class MediaRelayHub {
     return Buffer.concat([header, h264Buf]);
   }
 
-  private broadcastViewerBinaryPacket(sess: ActiveMediaSession, packet: Buffer): void {
+  private broadcastViewerBinaryPacket(
+    sess: ActiveMediaSession,
+    packet: Buffer,
+    isH264 = false,
+    isH264Keyframe = false
+  ): void {
     const hadViewers = sess.viewers.size > 0;
+    let shouldRequestKeyframe = false;
     for (const viewer of Array.from(sess.viewers)) {
       if (viewer.readyState === 1) {
+        if (isH264 && isH264Keyframe) {
+          sess.viewerNeedsKeyframe.delete(viewer);
+        } else if (isH264 && sess.viewerNeedsKeyframe.has(viewer)) {
+          continue; // Wait for next IDR keyframe instead of feeding broken delta chain
+        }
         if (typeof viewer.bufferedAmount === 'number' && viewer.bufferedAmount > MAX_VIEWER_BUFFERED_BYTES) {
+          if (isH264) {
+            sess.viewerNeedsKeyframe.add(viewer);
+            shouldRequestKeyframe = true;
+          }
           continue; // Drop frame for slow viewer rather than growing heap unboundedly
         }
         try {
@@ -964,10 +986,20 @@ class MediaRelayHub {
         } catch {
           sess.viewers.delete(viewer);
           sess.viewerH264Sockets.delete(viewer);
+          sess.viewerNeedsKeyframe.delete(viewer);
         }
       } else if (viewer.readyState >= 2) {
         sess.viewers.delete(viewer);
         sess.viewerH264Sockets.delete(viewer);
+        sess.viewerNeedsKeyframe.delete(viewer);
+      }
+    }
+
+    if (shouldRequestKeyframe && this.sendToAgent) {
+      const now = Date.now();
+      if (now - (sess.lastKeyframeReqAt || 0) >= 500) {
+        sess.lastKeyframeReqAt = now;
+        this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
       }
     }
 
@@ -1087,7 +1119,7 @@ class MediaRelayHub {
     }
 
     const packet = this.buildH264ViewerPacket(sess.width, sess.height, isKeyframe, timestampMs, h264Buf);
-    this.broadcastViewerBinaryPacket(sess, packet);
+    this.broadcastViewerBinaryPacket(sess, packet, true, isKeyframe);
 
     if (sess.recordingEnabled && !sess.recordingPaused && !sess.recordingSaved && !sess.closing && !sess.ffmpegFailed) {
       if (sess.ffmpegProc && sess.ffmpegInputCodec && sess.ffmpegInputCodec !== 'h264') {
@@ -1134,6 +1166,17 @@ class MediaRelayHub {
     if (Array.isArray(status.displays)) {
       sess.displays = status.displays;
     }
+    if (Array.isArray(status.windows)) {
+      sess.ghostWindows = status.windows
+        .filter((w: any) => w && typeof w.id === 'string')
+        .slice(0, 64)
+        .map((w: any) => ({
+          id: String(w.id),
+          title: String(w.title || 'Window').slice(0, 120),
+          active: Boolean(w.active),
+          minimized: Boolean(w.minimized)
+        }));
+    }
     if (Number.isInteger(status.activeMonitorIndex)) {
       sess.activeMonitorIndex = Number(status.activeMonitorIndex);
     }
@@ -1144,7 +1187,7 @@ class MediaRelayHub {
       state: status.state || 'active',
       detail: status.detail || '',
       ghostDesktop: status.ghostDesktop || null,
-      windows: status.windows || undefined,
+      windows: status.windows !== undefined ? sess.ghostWindows : undefined,
       displays: status.displays !== undefined ? status.displays : sess.displays || undefined,
       activeMonitorIndex:
         status.activeMonitorIndex !== undefined ? status.activeMonitorIndex : sess.activeMonitorIndex
@@ -1196,6 +1239,14 @@ class MediaRelayHub {
         sess.viewerH264Sockets.clear();
       }
       this.renegotiateStreamCodec(sess);
+      return true;
+    }
+    if (msgType === 'request_keyframe') {
+      const now = Date.now();
+      if (now - (sess.lastKeyframeReqAt || 0) >= 500) {
+        sess.lastKeyframeReqAt = now;
+        this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
+      }
       return true;
     }
     if (msgType === 'media_stop') {
@@ -1386,6 +1437,15 @@ class MediaRelayHub {
         return false;
       }
       sanitized = { type: 'ghost_launch', sessionId, command: safeCmd };
+    } else if (
+      (msgType === 'ghost_focus_window' || msgType === 'ghost_close_window') &&
+      sess.mode === 'ghost' &&
+      isGhostPermitted &&
+      !isViewOnly
+    ) {
+      const winId = String(msg.windowId || '').trim();
+      if (!/^0x[0-9a-fA-F]{1,16}$/.test(winId)) return false;
+      sanitized = { type: msgType, sessionId, windowId: winId };
     }
 
     if (!sanitized) return false;

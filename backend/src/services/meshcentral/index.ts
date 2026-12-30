@@ -921,7 +921,7 @@ export class MeshCentralBridge {
         resolvedServerUrl.startsWith('https://127.0.0.1')
     });
 
-    const execRes = await this.runCommandOverMeshWs(String(dev.mesh_node_id), osType, bootstrapScript, 25000);
+    const execRes = await this.runCommandOverMeshWs(String(dev.mesh_node_id), osType, bootstrapScript, 65000);
     if (execRes.live && execRes.exitCode === 0) {
       return { dispatched: true, output: execRes.output || 'Vitrine native agent bootstrap dispatched.' };
     }

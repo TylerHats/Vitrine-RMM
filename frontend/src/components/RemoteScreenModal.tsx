@@ -178,6 +178,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     frames: number;
   }>({ key: '', wsState: 'connecting', statusMsg: '', w: 1280, h: 720, frames: 0 });
   const [ghostCmdInput, setGhostCmdInput] = useState<string>('');
+  const [ghostWindows, setGhostWindows] = useState<
+    Array<{ id: string; title: string; active?: boolean; minimized?: boolean }>
+  >([]);
+  const [ghostStartOpen, setGhostStartOpen] = useState<boolean>(false);
   const [techViewOnly, setTechViewOnly] = useState<boolean>(isViewOnly);
   const [scaleMode, setScaleMode] = useState<'fit' | 'actual'>('fit');
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -217,6 +221,16 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const codecPrefRef = useRef<'auto' | 'jpeg'>('auto');
   const showRemoteCursorRef = useRef<boolean>(true);
   const clipCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingMouseMoveRef = useRef<{ x: number; y: number } | null>(null);
+  const mouseMoveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (mouseMoveTimerRef.current !== null) {
+        clearTimeout(mouseMoveTimerRef.current);
+        mouseMoveTimerRef.current = null;
+      }
+    };
+  }, []);
   useEffect(() => {
     initialQualityRef.current = { maxWidth: qualityMaxWidth, quality: qualityLevel, fps: qualityFps };
   }, [qualityMaxWidth, qualityLevel, qualityFps]);
@@ -997,7 +1011,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     setBypassingConsent(true);
     setConsentError(null);
     try {
-      const res = await bypassRemoteConsent(device.id);
+      const res = await bypassRemoteConsent(device.id, consentRequestId);
       if (res.success) {
         consentOutcomeRef.current = 'approved';
         setAdminConsentBypassed(true);
@@ -1267,6 +1281,20 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               if (Array.isArray(msg.displays)) {
                 setDisplays(msg.displays);
               }
+              if (Array.isArray(msg.windows)) {
+                setGhostWindows(
+                  msg.windows
+                    .filter((w: unknown): w is { id: string; title?: string; active?: boolean; minimized?: boolean } =>
+                      Boolean(w && typeof w === 'object' && 'id' in w && typeof (w as { id: unknown }).id === 'string')
+                    )
+                    .map((w: { id: string; title?: string; active?: boolean; minimized?: boolean }) => ({
+                      id: w.id,
+                      title: String(w.title || 'Window'),
+                      active: Boolean(w.active),
+                      minimized: Boolean(w.minimized)
+                    }))
+                );
+              }
               if (Number.isInteger(msg.activeMonitorIndex)) {
                 setActiveMonitorIndex(Number(msg.activeMonitorIndex));
               }
@@ -1423,8 +1451,17 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               if (waitingForKeyframe) {
                 if (!isKey) return;
                 waitingForKeyframe = false;
-              } else if (!isKey && videoDecoder.decodeQueueSize > 3) {
-                // Drop queued delta frames on slow decoders to prevent unbounded latency buildup
+              } else if (!isKey && videoDecoder.decodeQueueSize > 6) {
+                // Never drop a single delta frame and keep decoding subsequent deltas (corrupts H.264 DPB).
+                // Resync cleanly on the next IDR keyframe instead.
+                waitingForKeyframe = true;
+                try {
+                  if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'request_keyframe' }));
+                  }
+                } catch {
+                  // Ignore send error during resync
+                }
                 return;
               }
 
@@ -2811,11 +2848,31 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   }}
                   onMouseMove={(e) => {
                     if (isReadOnlyMode) return;
+                    const coords = mapCanvasCoords(e);
                     const now = Date.now();
-                    if (now - lastMoveAtRef.current < 30) return;
-                    lastMoveAtRef.current = now;
-                    const { x, y } = mapCanvasCoords(e);
-                    sendMediaControl({ type: 'media_input', event: 'mouse_move', x, y });
+                    const elapsed = now - lastMoveAtRef.current;
+                    if (elapsed >= 16) {
+                      lastMoveAtRef.current = now;
+                      pendingMouseMoveRef.current = null;
+                      if (mouseMoveTimerRef.current !== null) {
+                        clearTimeout(mouseMoveTimerRef.current);
+                        mouseMoveTimerRef.current = null;
+                      }
+                      sendMediaControl({ type: 'media_input', event: 'mouse_move', x: coords.x, y: coords.y });
+                    } else {
+                      pendingMouseMoveRef.current = coords;
+                      if (mouseMoveTimerRef.current === null) {
+                        mouseMoveTimerRef.current = setTimeout(() => {
+                          mouseMoveTimerRef.current = null;
+                          const pending = pendingMouseMoveRef.current;
+                          if (pending) {
+                            pendingMouseMoveRef.current = null;
+                            lastMoveAtRef.current = Date.now();
+                            sendMediaControl({ type: 'media_input', event: 'mouse_move', x: pending.x, y: pending.y });
+                          }
+                        }, Math.max(4, 16 - elapsed));
+                      }
+                    }
                   }}
                   onMouseDown={(e) => {
                     if (isReadOnlyMode) return;
@@ -2869,14 +2926,170 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   }}
                 />
               </div>
+              {activeMode === 'ghost' && !isReadOnlyMode && (
+                <div
+                  id="ghost-session-taskbar"
+                  style={{
+                    height: '38px',
+                    flexShrink: 0,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.45rem',
+                    padding: '0 0.65rem',
+                    background: 'rgba(10, 15, 28, 0.96)',
+                    borderTop: '1px solid rgba(148, 163, 184, 0.2)',
+                    position: 'relative',
+                    zIndex: 25
+                  }}
+                >
+                  <button
+                    type="button"
+                    className={`btn-glass ${ghostStartOpen ? 'btn-primary' : ''}`}
+                    style={{ fontSize: '0.73rem', padding: '0.24rem 0.65rem', flexShrink: 0 }}
+                    onClick={() => setGhostStartOpen((v) => !v)}
+                  >
+                    <Terminal size={13} /> Apps
+                  </button>
+                  {ghostStartOpen && (
+                    <div
+                      style={{
+                        position: 'absolute',
+                        bottom: '44px',
+                        left: '0.65rem',
+                        width: '220px',
+                        background: 'rgba(15, 23, 42, 0.98)',
+                        border: '1px solid rgba(56, 189, 248, 0.35)',
+                        borderRadius: '8px',
+                        padding: '0.4rem',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.2rem',
+                        boxShadow: '0 12px 32px rgba(0,0,0,0.6)',
+                        zIndex: 40
+                      }}
+                    >
+                      {[
+                        { label: 'Command Prompt', cmd: 'cmd.exe' },
+                        { label: 'PowerShell', cmd: 'powershell.exe' },
+                        { label: 'File Explorer', cmd: 'explorer.exe' },
+                        { label: 'Task Manager', cmd: 'taskmgr.exe' },
+                        { label: 'Registry Editor', cmd: 'regedit.exe' },
+                        { label: 'Control Panel', cmd: 'control.exe' },
+                        { label: 'Services', cmd: 'services.msc' },
+                        { label: 'Event Viewer', cmd: 'eventvwr.msc' },
+                        { label: 'Notepad', cmd: 'notepad.exe' }
+                      ].map((app) => (
+                        <button
+                          key={app.cmd}
+                          type="button"
+                          className="btn-glass"
+                          style={{
+                            justifyContent: 'flex-start',
+                            fontSize: '0.75rem',
+                            padding: '0.32rem 0.6rem',
+                            border: 'none',
+                            background: 'transparent'
+                          }}
+                          onClick={() => {
+                            sendMediaControl({ type: 'ghost_launch', command: app.cmd });
+                            setGhostStartOpen(false);
+                          }}
+                        >
+                          {app.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flex: 1, minWidth: 0, overflowX: 'auto' }}>
+                    {ghostWindows.length === 0 ? (
+                      <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', paddingLeft: '0.25rem' }}>
+                        No open Ghost windows yet — click Apps to launch a tool.
+                      </span>
+                    ) : (
+                      ghostWindows.map((win) => (
+                        <div
+                          key={win.id}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            borderRadius: '6px',
+                            border: `1px solid ${win.active ? 'rgba(56, 189, 248, 0.55)' : 'rgba(148, 163, 184, 0.2)'}`,
+                            background: win.active ? 'rgba(56, 189, 248, 0.16)' : 'rgba(30, 41, 59, 0.7)',
+                            maxWidth: '210px',
+                            flexShrink: 0
+                          }}
+                        >
+                          <button
+                            type="button"
+                            title={win.title}
+                            onClick={() => sendMediaControl({ type: 'ghost_focus_window', windowId: win.id })}
+                            style={{
+                              background: 'none',
+                              border: 'none',
+                              color: win.minimized ? 'var(--text-muted)' : 'var(--text-main)',
+                              fontStyle: win.minimized ? 'italic' : 'normal',
+                              fontSize: '0.72rem',
+                              padding: '0.22rem 0.5rem',
+                              cursor: 'pointer',
+                              whiteSpace: 'nowrap',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              maxWidth: '175px'
+                            }}
+                          >
+                            {win.title}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Close ${win.title}`}
+                            title={`Close ${win.title}`}
+                            onClick={() => sendMediaControl({ type: 'ghost_close_window', windowId: win.id })}
+                            style={{
+                              background: 'none',
+                              border: 'none',
+                              color: 'var(--text-dim)',
+                              fontSize: '0.78rem',
+                              padding: '0.18rem 0.4rem 0.18rem 0.1rem',
+                              cursor: 'pointer',
+                              lineHeight: 1
+                            }}
+                          >
+                            &times;
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  <span style={{ fontSize: '0.69rem', color: 'var(--secondary)', whiteSpace: 'nowrap', flexShrink: 0 }}>
+                    Isolated Ghost Desktop
+                  </span>
+                </div>
+              )}
             </>
-          ) : liveStreamActive && !effectiveConsentGranted ? (
+          ) : !effectiveConsentGranted && !effectiveConsentDenied && !effectiveConsentTimedOut ? (
             <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem', background: 'var(--surface-base)' }}>
               <div className="glass-card" style={{ maxWidth: '520px', textAlign: 'center', padding: '2rem' }}>
                 <Shield size={32} color="var(--accent-warning)" style={{ marginBottom: '0.75rem' }} />
                 <h3 style={{ margin: '0 0 0.5rem' }}>Waiting for User Privacy Consent</h3>
                 <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', margin: 0 }}>
-                  Live video relay for {device.hostname} is ready and will mount as soon as consent is approved or bypassed.
+                  {effectiveConsentConfigLoaded
+                    ? `Consent request sent to ${device.hostname}${activeConsentCountdown > 0 ? ` (${activeConsentCountdown}s remaining)` : ''}. The live desktop will connect automatically once approved or bypassed.`
+                    : `Checking privacy consent policy for ${device.hostname}...`}
+                </p>
+              </div>
+            </div>
+          ) : effectiveConsentDenied || effectiveConsentTimedOut ? (
+            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem', background: 'var(--surface-base)' }}>
+              <div className="glass-card" style={{ maxWidth: '520px', textAlign: 'center', padding: '2rem' }}>
+                <Shield size={32} color="var(--accent-danger)" style={{ marginBottom: '0.75rem' }} />
+                <h3 style={{ margin: '0 0 0.5rem' }}>
+                  {effectiveConsentTimedOut ? 'Remote Consent Timed Out' : 'Remote Consent Declined'}
+                </h3>
+                <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', margin: 0 }}>
+                  {activeConsentStatusDetail ||
+                    (effectiveConsentTimedOut
+                      ? `The user on ${device.hostname} did not respond before the timer expired.`
+                      : `The user on ${device.hostname} declined this remote support request.`)}
                 </p>
               </div>
             </div>

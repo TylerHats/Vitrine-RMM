@@ -130,11 +130,12 @@ export async function lockDeviceScreen(
 }
 
 export async function bypassRemoteConsent(
-  deviceId: string
+  deviceId: string,
+  requestId?: string | null
 ): Promise<{ success: boolean; bypassed?: boolean; error?: string }> {
   return requestJson(`/devices/${encodeURIComponent(deviceId)}/remote-session/consent-bypass`, {
     method: 'POST',
-    body: JSON.stringify({}),
+    body: JSON.stringify(requestId ? { requestId } : {}),
     returnErrorPayload: true
   });
 }
@@ -665,7 +666,8 @@ export async function scanMigrationProvider(providerId: string, tenantId?: strin
 export async function deployMigrationNativeAgents(providerId: string, deviceIds: string[], vitrineServerUrl?: string): Promise<Array<Record<string, unknown>>> {
   return requestJson(`/migrations/${encodeURIComponent(providerId)}/deploy`, {
     method: 'POST',
-    body: JSON.stringify({ deviceIds, vitrineServerUrl })
+    body: JSON.stringify({ deviceIds, vitrineServerUrl }),
+    timeoutMs: 120000
   });
 }
 

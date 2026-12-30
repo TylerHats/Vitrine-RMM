@@ -31,6 +31,7 @@ using namespace vitrine;
 #define ID_CONSENT_ALLOW 3220
 #define ID_CONSENT_DENY 3221
 #define ID_CONSENT_TIMER 1006
+#define ID_CONSENT_DISMISS_TIMER 1007
 
 enum class AgentConnState {
   Online,
@@ -1741,6 +1742,9 @@ struct RemoteConsentState {
   COLORREF accentRgb = RGB(56, 189, 248);
   bool isDark = false;
   bool done = false;
+  bool dismissedExternally = false;
+  std::wstring dismissFlagPath;
+  std::wstring dismissAnyFlagPath;
   int remainingSec = 30;
   std::string timeoutAction = "deny";
   std::string decision = "denied";
@@ -1832,6 +1836,22 @@ static LRESULT CALLBACK remoteConsentProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM
       return 0;
     }
     case WM_TIMER: {
+      if (st && wp == ID_CONSENT_DISMISS_TIMER) {
+        bool matchSpecific = !st->dismissFlagPath.empty() && fileExists(st->dismissFlagPath);
+        bool matchAny = !st->dismissAnyFlagPath.empty() && fileExists(st->dismissAnyFlagPath);
+        if (matchSpecific || matchAny) {
+          if (matchSpecific) DeleteFileW(st->dismissFlagPath.c_str());
+          if (matchAny) DeleteFileW(st->dismissAnyFlagPath.c_str());
+          KillTimer(hWnd, ID_CONSENT_TIMER);
+          KillTimer(hWnd, ID_CONSENT_DISMISS_TIMER);
+          st->dismissedExternally = true;
+          st->decision = "dismissed";
+          st->autoReason = "bypassed";
+          st->done = true;
+          DestroyWindow(hWnd);
+        }
+        return 0;
+      }
       if (st && wp == ID_CONSENT_TIMER && st->remainingSec > 0) {
         st->remainingSec--;
         if (st->hCountdown) {
@@ -1909,6 +1929,12 @@ static void openRemoteConsentModal(const JsonVal& p) {
   RemoteConsentState state;
   state.remainingSec = timeoutSec;
   state.timeoutAction = timeoutAct;
+  std::wstring inboxDir = getTrayInboxDir(getSelfDir());
+  if (!inboxDir.empty()) {
+    state.dismissFlagPath = joinPath(inboxDir, L"consent-dismiss-" + utf8ToWide(safeReqId) + L".flag");
+    state.dismissAnyFlagPath = joinPath(inboxDir, L"consent-dismiss-any.flag");
+    if (fileExists(state.dismissFlagPath)) DeleteFileW(state.dismissFlagPath.c_str());
+  }
   refreshThemePalette(state.isDark, state.pal, state.hBgBrush, &state.hSurfaceBrush, true);
   state.accentRgb = resolveContrastSafeAccent("", false, state.isDark, state.pal);
 
@@ -1949,6 +1975,7 @@ static void openRemoteConsentModal(const JsonVal& p) {
   state.hCountdown = CreateWindowW(L"STATIC", utf8ToWide(initTimer).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
       16, ch - 80, cw - 32, 18, hDlg, nullptr, g_tray->hInst, nullptr);
   SetTimer(hDlg, ID_CONSENT_TIMER, 1000, nullptr);
+  SetTimer(hDlg, ID_CONSENT_DISMISS_TIMER, 250, nullptr);
 
   int rowY = ch - 46;
   int rx = cw - 16;
@@ -2003,7 +2030,7 @@ static void openRemoteConsentModal(const JsonVal& p) {
   if (state.hSurfaceBrush) DeleteObject(state.hSurfaceBrush);
   g_tray->modalOpen = false;
 
-  if (!reqId.empty()) {
+  if (!state.dismissedExternally && !reqId.empty()) {
     std::string ackJson = "{\"requestId\":\"" + jsonEscape(reqId) +
         "\",\"decision\":\"" + jsonEscape(state.decision) + "\"";
     if (!state.autoReason.empty()) {
@@ -2069,6 +2096,23 @@ static void markInboxFileSeen(const std::wstring& fileName) {
 static void processTrayInboxFile(const std::wstring& filePath, const std::wstring& selfDir) {
   size_t sep = filePath.find_last_of(L"\\/");
   std::wstring fileName = (sep == std::wstring::npos) ? filePath : filePath.substr(sep + 1);
+  if (fileName.size() > 16 && _wcsnicmp(fileName.c_str(), L"consent-dismiss-", 16) == 0) {
+    // Handled by the open consent modal's dismiss timer; clean up only if stale (>30s)
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!g_tray || !g_tray->modalOpen) {
+      if (GetFileAttributesExW(filePath.c_str(), GetFileExInfoStandard, &fad)) {
+        FILETIME nowFt{};
+        GetSystemTimeAsFileTime(&nowFt);
+        ULARGE_INTEGER nowUl{}, fUl{};
+        nowUl.LowPart = nowFt.dwLowDateTime; nowUl.HighPart = nowFt.dwHighDateTime;
+        fUl.LowPart = fad.ftLastWriteTime.dwLowDateTime; fUl.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+        if (nowUl.QuadPart > fUl.QuadPart + 30ULL * 10000000ULL) {
+          DeleteFileW(filePath.c_str());
+        }
+      }
+    }
+    return;
+  }
   bool isLegacy = (_wcsicmp(fileName.c_str(), L"tray-inbox.json") == 0);
   if (!isLegacy && hasSeenInboxFile(fileName)) {
     return;

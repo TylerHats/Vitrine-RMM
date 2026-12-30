@@ -37,6 +37,12 @@ static const GUID kMfSampleExtensionCleanPoint = {0x9cdf01d8, 0xa0f0, 0x43ba, {0
 static const GUID kCodecApiAvLowLatencyMode = {0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
 static const GUID kCodecApiAvEncVideoForceKeyFrame = {0x398c1b98, 0x8353, 0x475a, {0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45}};
 static const GUID kCodecApiAvEncMpvGopSize = {0x95f31b26, 0x95a4, 0x41aa, {0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}};
+static const GUID kCodecApiAvEncMpvDefaultBPictureCount = {0x8d390ff1, 0xdc80, 0x4545, {0x9d, 0x86, 0x81, 0x40, 0xb6, 0x70, 0x20, 0x3f}};
+
+struct EncodedH264Sample {
+  std::vector<uint8_t> annexB;
+  bool isKeyframe = false;
+};
 
 struct IVitrineCodecApi : public IUnknown {
   virtual HRESULT STDMETHODCALLTYPE IsSupported(const GUID* Api) = 0;
@@ -157,19 +163,28 @@ class WinH264Encoder {
       return false;
     }
 
-    IVitrineCodecApi* codecApi = nullptr;
-    if (SUCCEEDED(encoder->QueryInterface(kIidICodecApi, reinterpret_cast<void**>(&codecApi))) && codecApi) {
-      VARIANT vLow{};
-      vLow.vt = VT_BOOL;
-      vLow.boolVal = VARIANT_TRUE;
-      codecApi->SetValue(&kCodecApiAvLowLatencyMode, &vLow);
+    auto applyLowLatencyCodecSettings = [&]() {
+      IVitrineCodecApi* codecApi = nullptr;
+      if (SUCCEEDED(encoder->QueryInterface(kIidICodecApi, reinterpret_cast<void**>(&codecApi))) && codecApi) {
+        VARIANT vLow{};
+        vLow.vt = VT_BOOL;
+        vLow.boolVal = VARIANT_TRUE;
+        codecApi->SetValue(&kCodecApiAvLowLatencyMode, &vLow);
 
-      VARIANT vGop{};
-      vGop.vt = VT_UI4;
-      vGop.ulVal = static_cast<ULONG>(std::max(10, fps * 2));
-      codecApi->SetValue(&kCodecApiAvEncMpvGopSize, &vGop);
-      codecApi->Release();
-    }
+        VARIANT vBFrames{};
+        vBFrames.vt = VT_UI4;
+        vBFrames.ulVal = 0;
+        codecApi->SetValue(&kCodecApiAvEncMpvDefaultBPictureCount, &vBFrames);
+
+        VARIANT vGop{};
+        vGop.vt = VT_UI4;
+        vGop.ulVal = static_cast<ULONG>(std::max(10, fps * 2));
+        codecApi->SetValue(&kCodecApiAvEncMpvGopSize, &vGop);
+        codecApi->Release();
+      }
+    };
+
+    applyLowLatencyCodecSettings();
 
     IMFMediaType* outType = nullptr;
     if (FAILED(api.pMFCreateMediaType(&outType)) || !outType) {
@@ -212,6 +227,9 @@ class WinH264Encoder {
       return false;
     }
 
+    // Re-apply after media type negotiation in case the MFT resets codec attributes
+    applyLowLatencyCodecSettings();
+
     encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
@@ -247,9 +265,8 @@ class WinH264Encoder {
   }
 
   bool encodeBgra(const uint8_t* bgra, int width, int height, int stride, int fps, int bitrateBps, bool forceKeyframe,
-                  std::vector<uint8_t>& outAnnexB, bool& outIsKeyframe) {
-    outAnnexB.clear();
-    outIsKeyframe = false;
+                  std::vector<EncodedH264Sample>& outSamples) {
+    outSamples.clear();
     if (!bgra || width < 16 || height < 16 || stride < (width & ~1) * 4) return false;
     if (!ensureInitialized(width, height, fps, bitrateBps)) return false;
 
@@ -332,9 +349,10 @@ class WinH264Encoder {
         break;
       }
 
+      EncodedH264Sample sampleOut;
       UINT32 cleanPt = 0;
       if (SUCCEEDED(outData.pSample->GetUINT32(kMfSampleExtensionCleanPoint, &cleanPt)) && cleanPt != 0) {
-        outIsKeyframe = true;
+        sampleOut.isKeyframe = true;
       }
 
       IMFMediaBuffer* flatBuf = nullptr;
@@ -342,18 +360,20 @@ class WinH264Encoder {
         BYTE* pOut = nullptr;
         DWORD cbOut = 0;
         if (SUCCEEDED(flatBuf->Lock(&pOut, nullptr, &cbOut)) && pOut && cbOut > 0) {
-          size_t prevSize = outAnnexB.size();
-          outAnnexB.resize(prevSize + cbOut);
-          std::memcpy(outAnnexB.data() + prevSize, pOut, cbOut);
+          sampleOut.annexB.assign(pOut, pOut + cbOut);
           flatBuf->Unlock();
         }
         flatBuf->Release();
       }
       outData.pSample->Release();
+      if (!sampleOut.annexB.empty()) {
+        if (!sampleOut.isKeyframe && containsIdrNalu(sampleOut.annexB.data(), sampleOut.annexB.size())) {
+          sampleOut.isKeyframe = true;
+        }
+        outSamples.push_back(std::move(sampleOut));
+      }
     }
 
-    if (outAnnexB.empty()) return true; // MFT buffering initial frames
-    if (containsIdrNalu(outAnnexB.data(), outAnnexB.size())) outIsKeyframe = true;
     return true;
   }
 

@@ -3823,7 +3823,7 @@ finally:
             if (!jpeg.empty()) {
               uint64_t h = computeFrameFnv1aSample(jpeg.data(), jpeg.size());
               int64_t nowMs = getMonotonicMs();
-              if (h != lastMacHash || (nowMs - lastMacSentMs) >= 4000) {
+              if (h != lastMacHash || (nowMs - lastMacSentMs) >= 1000) {
                 parseJpegSofDimensions(jpeg.data(), jpeg.size(), lastFrameW, lastFrameH);
                 sendJpegPkt(sid, jpeg.data(), jpeg.size(), lastFrameW, lastFrameH);
                 lastMacHash = h;
@@ -4561,7 +4561,7 @@ finally:
               } else {
                 x11H264Pipe.close();
               }
-              if (!sentH264 && (fHash != lastX11Hash || (nowMs - lastX11SentMs) >= 4000)) {
+              if (!sentH264 && (fHash != lastX11Hash || (nowMs - lastX11SentMs) >= 1000)) {
                 sendEncodedFrame(sid, frameBgra, outW, outH, frameStride);
                 lastX11Hash = fHash;
                 lastX11SentMs = nowMs;

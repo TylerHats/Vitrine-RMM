@@ -49,6 +49,7 @@ import {
   updateManualDeviceWarranty
 } from '../../services/warranty/index.js';
 import {
+  dismissRemoteConsentPromptOnAgent,
   resolveDeviceRemoteConsentPolicy,
   verifyApprovedConsentForMediaStart
 } from '../../services/consent/index.js';
@@ -2570,9 +2571,11 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
 
-    const body = (request.body || {}) as { reason?: string; sessionId?: string };
+    const body = (request.body || {}) as { reason?: string; sessionId?: string; requestId?: string };
     const reason = String(body.reason || 'Unattended administrative override').trim().slice(0, 240);
     const actor = getActorUsername(request);
+
+    dismissRemoteConsentPromptOnAgent(id, body.requestId || null, 'bypassed', actor);
 
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)

@@ -396,15 +396,55 @@ export function recordAgentConsentResponse(
   };
 }
 
+export function dismissRemoteConsentPromptOnAgent(
+  deviceId: string,
+  requestId?: string | null,
+  reason: 'bypassed' | 'cancelled' = 'bypassed',
+  actor?: string | null
+): { dismissed: boolean; sentViaWss: boolean; updatedCount: number } {
+  const cleanReqId = String(requestId || '').trim();
+  const label = `${reason === 'bypassed' ? 'Bypassed' : 'Cancelled'} by ${String(actor || 'admin').trim().slice(0, 80) || 'admin'}`;
+  const nowIso = new Date().toISOString();
+
+  let updatedCount = 0;
+  try {
+    if (cleanReqId) {
+      updatedCount = db
+        .prepare(
+          `UPDATE remote_consent_requests
+           SET status = 'denied', responded_at = ?, responded_by = ?
+           WHERE id = ? AND device_id = ? AND status = 'pending'`
+        )
+        .run(nowIso, label, cleanReqId, deviceId).changes;
+    } else {
+      updatedCount = db
+        .prepare(
+          `UPDATE remote_consent_requests
+           SET status = 'denied', responded_at = ?, responded_by = ?
+           WHERE device_id = ? AND status = 'pending'`
+        )
+        .run(nowIso, label, deviceId).changes;
+    }
+  } catch {
+    updatedCount = 0;
+  }
+
+  const promptSender = getConsentPromptSender();
+  const sentViaWss = promptSender
+    ? promptSender(deviceId, {
+        type: 'remote_consent_dismiss',
+        requestId: cleanReqId,
+        deviceId,
+        reason
+      })
+    : false;
+
+  return { dismissed: updatedCount > 0 || sentViaWss, sentViaWss, updatedCount };
+}
+
 export function cancelRemoteConsentRequest(deviceId: string, requestId: string, actor: string): boolean {
-  const res = db
-    .prepare(
-      `UPDATE remote_consent_requests
-       SET status = 'denied', responded_at = ?, responded_by = ?
-       WHERE id = ? AND device_id = ? AND status = 'pending'`
-    )
-    .run(new Date().toISOString(), `Cancelled by ${actor}`, requestId, deviceId);
-  return res.changes > 0;
+  const res = dismissRemoteConsentPromptOnAgent(deviceId, requestId, 'cancelled', actor);
+  return res.updatedCount > 0;
 }
 
 export function verifyApprovedConsentForMediaStart(
