@@ -1504,6 +1504,22 @@ class MediaRelayHub {
     if (typeof status.state === 'string') {
       sess.statusState = status.state;
     }
+    if (status.state === 'desktop_switched') {
+      sess.lastH264Keyframe = undefined;
+      sess.lastVideoKeyframe = undefined;
+      sess.lastFrame = undefined;
+      for (const viewer of sess.viewers) {
+        sess.viewerNeedsKeyframe.add(viewer);
+      }
+      if (this.sendToAgent && sess.codec !== 'jpeg') {
+        const retryTimer = setTimeout(() => {
+          if (!sess.closing && sess.codec !== 'jpeg' && this.sendToAgent) {
+            this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
+          }
+        }, 350);
+        if (typeof retryTimer.unref === 'function') retryTimer.unref();
+      }
+    }
     if (typeof status.detail === 'string') {
       sess.statusMessage = status.detail;
     }

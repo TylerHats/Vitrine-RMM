@@ -3678,7 +3678,7 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
   out += "\"deviceId\":\"" + jsonEscape(deviceId) + "\",";
   out += "\"companionVersion\":\"3.6.1\",";
   out += "\"trayVersion\":\"3.6.1\",";
-  out += "\"protocolVersion\":2,";
+  out += "\"protocolVersion\":3,";
   out += "\"hostname\":\"" + jsonEscape(hostInfo.hostname) + "\",";
   out += "\"osType\":\"windows\",";
   out += "\"osVersion\":\"" + jsonEscape(osVer) + "\",";

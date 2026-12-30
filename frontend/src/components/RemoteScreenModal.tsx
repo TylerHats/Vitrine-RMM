@@ -1445,8 +1445,15 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 });
               }
               if (msg.type === 'media_status' && msg.state === 'desktop_switched') {
-                // Keep decoder alive during Winlogon/Default helper respawn and resync on next IDR keyframe
-                waitingForKeyframe = true;
+                // Reset decoder cleanly across Winlogon/Default helper respawn so WebCodecs starts fresh on next IDR
+                closeVideoDecoder();
+                try {
+                  if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'request_keyframe' }));
+                  }
+                } catch {
+                  // Ignore keyframe request error during desktop switch
+                }
               }
               setNativeStreamState((prev) => {
                 const base =

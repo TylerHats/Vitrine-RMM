@@ -573,7 +573,24 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
               <div style={{ fontSize: '0.73rem', color: 'var(--text-dim)' }}>
                 Local remote-desktop encoder support reported by the native endpoint agent
                 {hwMediaCaps?.cpuCores ? ` (${hwMediaCaps.cpuCores} logical CPU cores)` : ''}.
+                {' '}VP9/AV1 hardware encode requires GPU silicon with VP9/AV1 encode support (e.g., Intel Arc / 12th+ Gen QSV, NVIDIA RTX 40+, AMD RDNA3+) or an optional software codec pack.
               </div>
+
+              {(!hwMediaCaps?.videoEncoders?.length ||
+                (hwMediaCaps.cpuCores === 0 && hwMediaCaps.videoEncoders.every((e) => !e.backend))) && (
+                <div
+                  style={{
+                    fontSize: '0.72rem',
+                    color: 'var(--accent-warning)',
+                    background: 'var(--surface-panel-muted)',
+                    border: '1px solid var(--glass-border)',
+                    borderRadius: '8px',
+                    padding: '0.45rem 0.65rem'
+                  }}
+                >
+                  This endpoint&apos;s agent has not reported hardware encoder probe metadata yet — push an agent update (Force Push on alpha builds) to refresh GPU encoder capabilities.
+                </div>
+              )}
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
                 {(['h264', 'vp9', 'av1', 'jpeg'] as const).map((codec) => {

@@ -314,7 +314,9 @@ ensure_vitrine_node_runtime() {
         for cand in "$cur_node" /usr/local/bin/node /usr/bin/node; do
             [ -n "$cand" ] || continue
             if is_node22_lts_bin "$cand" && ! is_path_private_home "$cand"; then
-                export PATH="$(dirname -- "$cand"):$PATH"
+                local cand_dir=""
+                cand_dir="$(dirname -- "$cand")"
+                export PATH="${cand_dir}:$PATH"
                 return 0
             fi
         done

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <windows.h>
+#include <d3d11.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfobjects.h>
@@ -49,7 +50,10 @@ static const GUID kMfMtFrameRate = {0xc459a2e8, 0x3d2c, 0x4e44, {0xb1, 0x32, 0xf
 static const GUID kMfMtPixelAspectRatio = {0xc6376a1e, 0x8d0a, 0x4027, {0xbe, 0x45, 0x6d, 0x9a, 0x0a, 0xd3, 0x9b, 0xb6}};
 static const GUID kMfMtInterlaceMode = {0xe2724bb8, 0xe676, 0x4806, {0xb4, 0xb2, 0xa8, 0xd6, 0xef, 0xb4, 0x4c, 0xcd}};
 static const GUID kMfMtAvgBitrate = {0x20332624, 0xfb0d, 0x4d9e, {0xbd, 0x0d, 0xcb, 0xf6, 0x78, 0x6c, 0x10, 0x2e}};
+static const GUID kMfMtDefaultStride = {0x644b4e48, 0x1e02, 0x4516, {0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6}};
 static const GUID kMfMtMpeg2Profile = {0xad76a80b, 0x2d5c, 0x4e0b, {0xb3, 0x75, 0x64, 0xe5, 0x20, 0x13, 0x70, 0x36}};
+static const GUID kMfSaD3d11Aware = {0x206b4fc8, 0xfcf9, 0x4c51, {0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0}};
+static const GUID kIidId3d10Multithread = {0x9b7e4e00, 0x342c, 0x4106, {0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}};
 static const GUID kMfTransformAsync = {0xf81a699a, 0x649a, 0x497d, {0x8c, 0x73, 0x29, 0xf8, 0xfe, 0xd6, 0xad, 0x7a}};
 static const GUID kMfTransformAsyncUnlock = {0xe5666d6b, 0x3422, 0x4eb6, {0xa4, 0x21, 0xda, 0x7d, 0xb1, 0xf8, 0xe2, 0x07}};
 static const GUID kMftFriendlyNameAttribute = {0x314ffbae, 0x5b41, 0x4c95, {0x9c, 0x19, 0x4e, 0x7d, 0x58, 0x6f, 0xac, 0xe3}};
@@ -86,6 +90,7 @@ struct IVitrineCodecApi : public IUnknown {
 struct DynamicMfApi {
   HMODULE hMfPlat = nullptr;
   HMODULE hOle32 = nullptr;
+  HMODULE hD3d11 = nullptr;
   bool loaded = false;
 
   HRESULT(WINAPI* pMFStartup)(ULONG, DWORD) = nullptr;
@@ -94,6 +99,8 @@ struct DynamicMfApi {
   HRESULT(WINAPI* pMFCreateSample)(IMFSample**) = nullptr;
   HRESULT(WINAPI* pMFCreateMemoryBuffer)(DWORD, IMFMediaBuffer**) = nullptr;
   HRESULT(WINAPI* pMFTEnumEx)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO*, const MFT_REGISTER_TYPE_INFO*, IMFActivate***, UINT32*) = nullptr;
+  HRESULT(WINAPI* pMFCreateDXGIDeviceManager)(UINT*, IMFDXGIDeviceManager**) = nullptr;
+  PFN_D3D11_CREATE_DEVICE pD3D11CreateDevice = nullptr;
 
   HRESULT(WINAPI* pCoInitializeEx)(LPVOID, DWORD) = nullptr;
   void(WINAPI* pCoUninitialize)(void) = nullptr;
@@ -112,6 +119,12 @@ struct DynamicMfApi {
     pMFCreateSample = reinterpret_cast<decltype(pMFCreateSample)>(reinterpret_cast<void*>(GetProcAddress(hMfPlat, "MFCreateSample")));
     pMFCreateMemoryBuffer = reinterpret_cast<decltype(pMFCreateMemoryBuffer)>(reinterpret_cast<void*>(GetProcAddress(hMfPlat, "MFCreateMemoryBuffer")));
     pMFTEnumEx = reinterpret_cast<decltype(pMFTEnumEx)>(reinterpret_cast<void*>(GetProcAddress(hMfPlat, "MFTEnumEx")));
+    pMFCreateDXGIDeviceManager = reinterpret_cast<decltype(pMFCreateDXGIDeviceManager)>(reinterpret_cast<void*>(GetProcAddress(hMfPlat, "MFCreateDXGIDeviceManager")));
+
+    hD3d11 = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (hD3d11) {
+      pD3D11CreateDevice = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(reinterpret_cast<void*>(GetProcAddress(hD3d11, "D3D11CreateDevice")));
+    }
 
     pCoInitializeEx = reinterpret_cast<decltype(pCoInitializeEx)>(reinterpret_cast<void*>(GetProcAddress(hOle32, "CoInitializeEx")));
     pCoUninitialize = reinterpret_cast<decltype(pCoUninitialize)>(reinterpret_cast<void*>(GetProcAddress(hOle32, "CoUninitialize")));
@@ -162,40 +175,74 @@ inline bool probeWindowsH264Support() {
   return ok;
 }
 
-inline bool hasHardwareMftForCodec(VideoCodec codec, std::string* outBackend = nullptr) {
-  DynamicMfApi& api = getDynamicMfApi();
-  if (!api.load() || !api.pMFTEnumEx || !api.pCoTaskMemFree) return false;
+inline std::string classifyHwMftBackend(IMFActivate* act, bool* outIsSoftwareName = nullptr) {
+  if (outIsSoftwareName) *outIsSoftwareName = false;
+  if (!act) return "mf_hw";
+  wchar_t nameBuf[256]{};
+  UINT32 nameLen = 0;
+  if (SUCCEEDED(act->GetString(kMftFriendlyNameAttribute, nameBuf, 255, &nameLen))) {
+    std::string low;
+    low.reserve(nameLen);
+    for (UINT32 k = 0; k < nameLen && nameBuf[k] != 0; ++k) {
+      wchar_t ch = nameBuf[k];
+      if (ch >= L'A' && ch <= L'Z') low.push_back(static_cast<char>(ch - L'A' + L'a'));
+      else if (ch >= 0 && ch < 128) low.push_back(static_cast<char>(ch));
+    }
+    if (low.find("microsoft h264") != std::string::npos || low.find("microsoft h.264") != std::string::npos) {
+      if (outIsSoftwareName) *outIsSoftwareName = true;
+      return "mf_sw";
+    }
+    if (low.find("nvidia") != std::string::npos || low.find("nvenc") != std::string::npos) {
+      return "nvenc";
+    }
+    if (low.find("amd") != std::string::npos || low.find("radeon") != std::string::npos || low.find("amf") != std::string::npos) {
+      return "amf";
+    }
+    if (low.find("intel") != std::string::npos || low.find("quick sync") != std::string::npos || low.find("qsv") != std::string::npos) {
+      return "qsv";
+    }
+  }
+  return "mf_hw";
+}
+
+inline bool enumHardwareActivates(DynamicMfApi& api, VideoCodec codec, IMFActivate*** outAct, UINT32* outCount) {
+  if (!outAct || !outCount) return false;
+  *outAct = nullptr;
+  *outCount = 0;
+  if (!api.pMFTEnumEx || !api.pCoTaskMemFree) return false;
   MFT_REGISTER_TYPE_INFO outInfo{kMfMediaTypeVideo, codecSubtypeGuid(codec)};
   IMFActivate** ppAct = nullptr;
   UINT32 count = 0;
+  // Use MFT_ENUM_FLAG_HARDWARE only (omit MFT_ENUM_FLAG_ASYNCMFT so async SW MFTs are never mistaken for HW)
   HRESULT hr = api.pMFTEnumEx(
       kMftCategoryVideoEncoder,
-      MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+      MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
       nullptr,
       &outInfo,
       &ppAct,
       &count);
-  bool found = SUCCEEDED(hr) && count > 0 && ppAct != nullptr;
-  if (outBackend) *outBackend = "mf_hw";
-  if (found && outBackend && ppAct[0]) {
-    wchar_t nameBuf[256]{};
-    UINT32 nameLen = 0;
-    if (SUCCEEDED(ppAct[0]->GetString(kMftFriendlyNameAttribute, nameBuf, 255, &nameLen))) {
-      std::string low;
-      low.reserve(nameLen);
-      for (UINT32 k = 0; k < nameLen && nameBuf[k] != 0; ++k) {
-        wchar_t ch = nameBuf[k];
-        if (ch >= L'A' && ch <= L'Z') low.push_back(static_cast<char>(ch - L'A' + L'a'));
-        else if (ch >= 0 && ch < 128) low.push_back(static_cast<char>(ch));
+  if (FAILED(hr) || count == 0 || !ppAct) {
+    if (ppAct) {
+      for (UINT32 i = 0; i < count; ++i) {
+        if (ppAct[i]) ppAct[i]->Release();
       }
-      if (low.find("nvidia") != std::string::npos || low.find("nvenc") != std::string::npos) {
-        *outBackend = "nvenc";
-      } else if (low.find("amd") != std::string::npos || low.find("radeon") != std::string::npos || low.find("amf") != std::string::npos) {
-        *outBackend = "amf";
-      } else if (low.find("intel") != std::string::npos || low.find("quick sync") != std::string::npos || low.find("qsv") != std::string::npos) {
-        *outBackend = "qsv";
-      }
+      api.pCoTaskMemFree(ppAct);
+      ppAct = nullptr;
+      count = 0;
     }
+    // Retry without SORTANDFILTER in case Session 0 DXGI filtering hid registered HW MFTs
+    hr = api.pMFTEnumEx(
+        kMftCategoryVideoEncoder,
+        MFT_ENUM_FLAG_HARDWARE,
+        nullptr,
+        &outInfo,
+        &ppAct,
+        &count);
+  }
+  if (SUCCEEDED(hr) && count > 0 && ppAct) {
+    *outAct = ppAct;
+    *outCount = count;
+    return true;
   }
   if (ppAct) {
     for (UINT32 i = 0; i < count; ++i) {
@@ -203,6 +250,35 @@ inline bool hasHardwareMftForCodec(VideoCodec codec, std::string* outBackend = n
     }
     api.pCoTaskMemFree(ppAct);
   }
+  return false;
+}
+
+inline bool hasHardwareMftForCodec(VideoCodec codec, std::string* outBackend = nullptr) {
+  DynamicMfApi& api = getDynamicMfApi();
+  if (!api.load() || !api.pMFTEnumEx || !api.pCoTaskMemFree) return false;
+  IMFActivate** ppAct = nullptr;
+  UINT32 count = 0;
+  bool found = false;
+  std::string bestBackend = "mf_hw";
+  if (enumHardwareActivates(api, codec, &ppAct, &count)) {
+    for (UINT32 i = 0; i < count; ++i) {
+      if (!ppAct[i]) continue;
+      bool isSwName = false;
+      std::string candBackend = classifyHwMftBackend(ppAct[i], &isSwName);
+      if (isSwName) continue;
+      if (!found) {
+        found = true;
+        bestBackend = candBackend;
+      } else if (bestBackend == "mf_hw" && candBackend != "mf_hw") {
+        bestBackend = candBackend;
+      }
+    }
+    for (UINT32 i = 0; i < count; ++i) {
+      if (ppAct[i]) ppAct[i]->Release();
+    }
+    api.pCoTaskMemFree(ppAct);
+  }
+  if (outBackend) *outBackend = bestBackend;
   return found;
 }
 
@@ -290,31 +366,42 @@ class WinH264Encoder {
     bool createdHw = false;
     // Try Intel QSV / AMD AMF / NVIDIA NVENC Hardware MFTs first
     if ((hwFailedMask & codecBit) == 0 && api.pMFTEnumEx && api.pCoTaskMemFree) {
-      MFT_REGISTER_TYPE_INFO outInfo{kMfMediaTypeVideo, codecSubtypeGuid(requestedCodec)};
       IMFActivate** ppAct = nullptr;
       UINT32 count = 0;
-      if (SUCCEEDED(api.pMFTEnumEx(
-              kMftCategoryVideoEncoder,
-              MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-              nullptr,
-              &outInfo,
-              &ppAct,
-              &count)) && ppAct && count > 0) {
+      if (enumHardwareActivates(api, requestedCodec, &ppAct, &count)) {
         for (UINT32 i = 0; i < count; ++i) {
           if (!ppAct[i]) continue;
+          bool isSwName = false;
+          classifyHwMftBackend(ppAct[i], &isSwName);
+          if (isSwName) continue;
           IMFTransform* cand = nullptr;
           if (SUCCEEDED(ppAct[i]->ActivateObject(kIidImfTransform, reinterpret_cast<void**>(&cand))) && cand) {
             IMFAttributes* attrs = nullptr;
             bool isAsync = false;
+            bool d3dAware = false;
             if (SUCCEEDED(cand->GetAttributes(&attrs)) && attrs) {
               UINT32 asyncFlag = 0;
               if (SUCCEEDED(attrs->GetUINT32(kMfTransformAsync, &asyncFlag)) && asyncFlag != 0) {
                 isAsync = true;
                 attrs->SetUINT32(kMfTransformAsyncUnlock, 1);
               }
+              UINT32 d3dFlag = 0;
+              if (SUCCEEDED(attrs->GetUINT32(kMfSaD3d11Aware, &d3dFlag)) && d3dFlag != 0) {
+                d3dAware = true;
+              }
               attrs->Release();
             }
-            if (configureTransform(api, cand, requestedCodec, width, height, fps, meanBps, peakBps)) {
+            bool configured = configureTransform(api, cand, requestedCodec, width, height, fps, meanBps, peakBps);
+            if (!configured && (d3dAware || api.pD3D11CreateDevice)) {
+              // Retry with a D3D11 hardware device manager for drivers requiring MFT_MESSAGE_SET_D3D_MANAGER
+              if (tryAttachD3dManager(api, cand)) {
+                configured = configureTransform(api, cand, requestedCodec, width, height, fps, meanBps, peakBps);
+                if (!configured) {
+                  releaseD3dResources();
+                }
+              }
+            }
+            if (configured) {
               encoder = cand;
               activeHardware = true;
               activeCodec = requestedCodec;
@@ -324,6 +411,7 @@ class WinH264Encoder {
               createdHw = true;
               break;
             }
+            releaseD3dResources();
             cand->Release();
           }
         }
@@ -376,6 +464,8 @@ class WinH264Encoder {
     curBitrate = meanBps;
     curMaxBitrate = peakBps;
     sampleIndex = 0;
+    pendingInputCredits = 0;
+    emptyAsyncStreak = 0;
     initialized = true;
     return true;
   }
@@ -435,13 +525,27 @@ class WinH264Encoder {
 
     if (eventGen) {
       bool inputSent = false;
-      DWORD deadline = GetTickCount() + 150;
-      for (int iter = 0; iter < 32 && GetTickCount() <= deadline; ++iter) {
+      if (pendingInputCredits > 0) {
+        HRESULT hrIn = encoder->ProcessInput(0, inSample, 0);
+        if (SUCCEEDED(hrIn)) {
+          --pendingInputCredits;
+          inputSent = true;
+        } else if (hrIn != MF_E_NOTACCEPTING) {
+          inSample->Release();
+          lastError = fmtHr("ProcessInput(async)", hrIn);
+          hwFailedMask |= (1 << static_cast<int>(activeCodec));
+          shutdown();
+          return false;
+        }
+      }
+      DWORD timeoutMs = (sampleIndex <= 2) ? 600 : 200;
+      DWORD deadline = GetTickCount() + timeoutMs;
+      while (GetTickCount() <= deadline) {
         IMFMediaEvent* ev = nullptr;
         HRESULT evHr = eventGen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
         if (evHr == MF_E_NO_EVENTS_AVAILABLE) {
           if (inputSent && !outSamples.empty()) break;
-          Sleep(2);
+          Sleep(1);
           continue;
         }
         if (FAILED(evHr) || !ev) {
@@ -454,22 +558,39 @@ class WinH264Encoder {
         MediaEventType met = MEUnknown;
         ev->GetType(&met);
         ev->Release();
-        if (met == METransformNeedInput && !inputSent) {
-          HRESULT hrIn = encoder->ProcessInput(0, inSample, 0);
-          inputSent = true;
-          if (FAILED(hrIn)) {
-            inSample->Release();
-            lastError = fmtHr("ProcessInput(async)", hrIn);
-            hwFailedMask |= (1 << static_cast<int>(activeCodec));
-            shutdown();
-            return false;
+        if (met == METransformNeedInput) {
+          ++pendingInputCredits;
+          if (!inputSent) {
+            HRESULT hrIn = encoder->ProcessInput(0, inSample, 0);
+            if (SUCCEEDED(hrIn)) {
+              --pendingInputCredits;
+              inputSent = true;
+            } else if (hrIn != MF_E_NOTACCEPTING) {
+              inSample->Release();
+              lastError = fmtHr("ProcessInput(async)", hrIn);
+              hwFailedMask |= (1 << static_cast<int>(activeCodec));
+              shutdown();
+              return false;
+            }
           }
         } else if (met == METransformHaveOutput) {
-          drainSingleOutput(api, outSamples);
-          if (inputSent) break;
+          bool streamChanged = false;
+          drainSingleOutput(api, outSamples, &streamChanged);
+          if (streamChanged) {
+            drainSingleOutput(api, outSamples, &streamChanged);
+          }
+          if (inputSent && !outSamples.empty()) break;
         }
       }
       inSample->Release();
+      if (!outSamples.empty()) {
+        emptyAsyncStreak = 0;
+      } else if (++emptyAsyncStreak >= 15) {
+        lastError = "Async hardware encoder stalled (no output frames)";
+        hwFailedMask |= (1 << static_cast<int>(activeCodec));
+        shutdown();
+        return false;
+      }
       return true;
     }
 
@@ -502,6 +623,7 @@ class WinH264Encoder {
       encoder->Release();
       encoder = nullptr;
     }
+    releaseD3dResources();
     if (mfStarted) {
       if (api.pMFShutdown) api.pMFShutdown();
       mfStarted = false;
@@ -512,6 +634,8 @@ class WinH264Encoder {
     }
     initialized = false;
     activeHardware = false;
+    pendingInputCredits = 0;
+    emptyAsyncStreak = 0;
     curWidth = 0;
     curHeight = 0;
   }
@@ -519,6 +643,11 @@ class WinH264Encoder {
  private:
   IMFTransform* encoder = nullptr;
   IMFMediaEventGenerator* eventGen = nullptr;
+  ID3D11Device* d3dDevice = nullptr;
+  ID3D11DeviceContext* d3dCtx = nullptr;
+  IMFDXGIDeviceManager* dxgiMgr = nullptr;
+  int pendingInputCredits = 0;
+  int emptyAsyncStreak = 0;
   bool initialized = false;
   bool activeHardware = false;
   int hwFailedMask = 0;
@@ -535,6 +664,81 @@ class WinH264Encoder {
   int curMaxBitrate = 4400000;
   LONGLONG sampleIndex = 0;
   std::vector<uint8_t> nv12Buf;
+
+  void releaseD3dResources() {
+    if (dxgiMgr) {
+      dxgiMgr->Release();
+      dxgiMgr = nullptr;
+    }
+    if (d3dCtx) {
+      d3dCtx->Release();
+      d3dCtx = nullptr;
+    }
+    if (d3dDevice) {
+      d3dDevice->Release();
+      d3dDevice = nullptr;
+    }
+  }
+
+  bool tryAttachD3dManager(DynamicMfApi& api, IMFTransform* mft) {
+    releaseD3dResources();
+    if (!api.pD3D11CreateDevice || !api.pMFCreateDXGIDeviceManager || !mft) return false;
+    const D3D_FEATURE_LEVEL levels[] = {
+      D3D_FEATURE_LEVEL_11_1,
+      D3D_FEATURE_LEVEL_11_0,
+      D3D_FEATURE_LEVEL_10_1,
+      D3D_FEATURE_LEVEL_10_0
+    };
+    D3D_FEATURE_LEVEL chosen = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = api.pD3D11CreateDevice(
+        nullptr,
+        D3D_DRIVER_TYPE_HARDWARE,
+        nullptr,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        levels,
+        static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
+        D3D11_SDK_VERSION,
+        &d3dDevice,
+        &chosen,
+        &d3dCtx);
+    if (FAILED(hr) || !d3dDevice) {
+      releaseD3dResources();
+      hr = api.pD3D11CreateDevice(
+          nullptr,
+          D3D_DRIVER_TYPE_HARDWARE,
+          nullptr,
+          0,
+          levels,
+          static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
+          D3D11_SDK_VERSION,
+          &d3dDevice,
+          &chosen,
+          &d3dCtx);
+    }
+    if (FAILED(hr) || !d3dDevice) {
+      releaseD3dResources();
+      return false;
+    }
+    ID3D10Multithread* mt = nullptr;
+    if (SUCCEEDED(d3dDevice->QueryInterface(kIidId3d10Multithread, reinterpret_cast<void**>(&mt))) && mt) {
+      mt->SetMultithreadProtected(TRUE);
+      mt->Release();
+    }
+    UINT resetToken = 0;
+    if (FAILED(api.pMFCreateDXGIDeviceManager(&resetToken, &dxgiMgr)) || !dxgiMgr) {
+      releaseD3dResources();
+      return false;
+    }
+    if (FAILED(dxgiMgr->ResetDevice(d3dDevice, resetToken))) {
+      releaseD3dResources();
+      return false;
+    }
+    if (FAILED(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgiMgr)))) {
+      releaseD3dResources();
+      return false;
+    }
+    return true;
+  }
 
   bool configureTransform(
       DynamicMfApi& api,
@@ -600,8 +804,6 @@ class WinH264Encoder {
       }
     };
 
-    applySettings(codec == VideoCodec::H264);
-
     auto buildOut = [&](UINT32 profile) -> IMFMediaType* {
       IMFMediaType* t = nullptr;
       if (FAILED(api.pMFCreateMediaType(&t)) || !t) return nullptr;
@@ -616,43 +818,76 @@ class WinH264Encoder {
       return t;
     };
 
-    bool usedMainProfile = (codec == VideoCodec::H264);
-    IMFMediaType* outType = buildOut(codec == VideoCodec::H264 ? 77 : 0);
-    if (!outType) return false;
-    HRESULT hrOut = mft->SetOutputType(0, outType, 0);
-    outType->Release();
-    if (FAILED(hrOut) && codec == VideoCodec::H264) {
-      usedMainProfile = false;
-      IMFMediaType* baseOut = buildOut(66);
-      if (!baseOut) return false;
-      hrOut = mft->SetOutputType(0, baseOut, 0);
-      baseOut->Release();
-    }
-    if (FAILED(hrOut)) {
-      lastError = fmtHr("SetOutputType", hrOut);
-      return false;
+    auto buildIn = [&]() -> IMFMediaType* {
+      IMFMediaType* t = nullptr;
+      if (FAILED(api.pMFCreateMediaType(&t)) || !t) return nullptr;
+      t->SetGUID(kMfMtMajorType, kMfMediaTypeVideo);
+      t->SetGUID(kMfMtSubtype, kMfVideoFormatNv12);
+      t->SetUINT32(kMfMtInterlaceMode, 2);
+      t->SetUINT32(kMfMtDefaultStride, static_cast<UINT32>(width));
+      t->SetUINT64(kMfMtFrameSize, (static_cast<UINT64>(width) << 32) | static_cast<UINT32>(height));
+      t->SetUINT64(kMfMtFrameRate, (static_cast<UINT64>(fps) << 32) | 1ULL);
+      t->SetUINT64(kMfMtPixelAspectRatio, (1ULL << 32) | 1ULL);
+      return t;
+    };
+
+    auto trySetOutputProfiles = [&](bool* outUsedMain) -> HRESULT {
+      const UINT32 h264Profiles[] = {77, 66, 0};
+      const UINT32 otherProfiles[] = {0};
+      const UINT32* profiles = (codec == VideoCodec::H264) ? h264Profiles : otherProfiles;
+      const size_t profCount = (codec == VideoCodec::H264) ? 3 : 1;
+      HRESULT hrLast = E_FAIL;
+      for (size_t pi = 0; pi < profCount; ++pi) {
+        IMFMediaType* outType = buildOut(profiles[pi]);
+        if (!outType) return E_OUTOFMEMORY;
+        hrLast = mft->SetOutputType(0, outType, 0);
+        outType->Release();
+        if (SUCCEEDED(hrLast)) {
+          if (outUsedMain) *outUsedMain = (codec == VideoCodec::H264 && profiles[pi] == 77);
+          return S_OK;
+        }
+      }
+      return hrLast;
+    };
+
+    bool usedMainProfile = false;
+    bool typesOk = false;
+    HRESULT hrFirst = trySetOutputProfiles(&usedMainProfile);
+    if (SUCCEEDED(hrFirst)) {
+      IMFMediaType* inType = buildIn();
+      if (!inType) return false;
+      HRESULT hrIn = mft->SetInputType(0, inType, 0);
+      inType->Release();
+      if (SUCCEEDED(hrIn)) {
+        typesOk = true;
+      } else {
+        lastError = fmtHr("SetInputType", hrIn);
+      }
     }
 
-    IMFMediaType* inType = nullptr;
-    if (FAILED(api.pMFCreateMediaType(&inType)) || !inType) return false;
-    inType->SetGUID(kMfMtMajorType, kMfMediaTypeVideo);
-    inType->SetGUID(kMfMtSubtype, kMfVideoFormatNv12);
-    inType->SetUINT32(kMfMtInterlaceMode, 2);
-    inType->SetUINT64(kMfMtFrameSize, (static_cast<UINT64>(width) << 32) | static_cast<UINT32>(height));
-    inType->SetUINT64(kMfMtFrameRate, (static_cast<UINT64>(fps) << 32) | 1ULL);
-    inType->SetUINT64(kMfMtPixelAspectRatio, (1ULL << 32) | 1ULL);
-    HRESULT hrIn = mft->SetInputType(0, inType, 0);
-    inType->Release();
-    if (FAILED(hrIn)) {
-      lastError = fmtHr("SetInputType", hrIn);
-      return false;
+    if (!typesOk) {
+      // Fallback: Input-then-Output order (required by several AMD AMF / Intel QSV HW MFTs)
+      IMFMediaType* inType = buildIn();
+      if (!inType) return false;
+      HRESULT hrIn = mft->SetInputType(0, inType, 0);
+      inType->Release();
+      if (FAILED(hrIn)) {
+        lastError = SUCCEEDED(hrFirst) ? fmtHr("SetInputType", hrIn) : fmtHr("SetOutputType", hrFirst);
+        return false;
+      }
+      HRESULT hrOut = trySetOutputProfiles(&usedMainProfile);
+      if (FAILED(hrOut)) {
+        lastError = fmtHr("SetOutputType", hrOut);
+        return false;
+      }
     }
 
     applySettings(usedMainProfile);
     return true;
   }
 
-  bool drainSingleOutput(DynamicMfApi& api, std::vector<EncodedH264Sample>& outSamples) {
+  bool drainSingleOutput(DynamicMfApi& api, std::vector<EncodedH264Sample>& outSamples, bool* outStreamChanged = nullptr) {
+    if (outStreamChanged) *outStreamChanged = false;
     MFT_OUTPUT_DATA_BUFFER outData{};
     IMFSample* allocSample = nullptr;
     if (!mftProvidesSamples) {
@@ -677,6 +912,7 @@ class WinH264Encoder {
     }
     if (hrOut == MF_E_TRANSFORM_STREAM_CHANGE) {
       if (allocSample) allocSample->Release();
+      if (outStreamChanged) *outStreamChanged = true;
       IMFMediaType* availOut = nullptr;
       if (SUCCEEDED(encoder->GetOutputAvailableType(0, 0, &availOut)) && availOut) {
         encoder->SetOutputType(0, availOut, 0);

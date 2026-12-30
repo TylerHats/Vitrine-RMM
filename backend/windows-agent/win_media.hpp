@@ -52,10 +52,12 @@ class WinMediaSessionManager {
   HANDLE hStopEvent = nullptr;
   HANDLE hWakeEvent = nullptr;
   static constexpr DWORD kHelperDesktopSwitchExitCode = 42;
+  static constexpr DWORD kHelperFatalExitCode = 43;
   volatile LONG stopFlag = 0;
   volatile LONG pipeClosedFlag = 0;
   volatile LONG forceKeyFrame = 0;
   volatile LONG desktopSwitchRespawn = 0;
+  volatile LONG fatalErrorFlag = 0;
 
   bool isSessionProxy = false;
   HANDLE hPipeUp = INVALID_HANDLE_VALUE;
@@ -1945,16 +1947,19 @@ class WinMediaSessionManager {
       ghostDeskFullName = L"WinSta0\\" + ghostDeskShortName;
       hGhostDesk = CreateDesktopW(ghostDeskShortName.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
       if (!hGhostDesk) {
+        InterlockedExchange(&fatalErrorFlag, 1);
         postStatus(activeSessionId, "error", "Failed to create isolated Win32 Ghost desktop (CreateDesktopW)");
         return;
       }
       if (!SetThreadDesktop(hGhostDesk)) {
+        InterlockedExchange(&fatalErrorFlag, 1);
         postStatus(activeSessionId, "error", "Failed to bind worker thread to isolated Ghost desktop");
         return;
       }
+      enableDpiAwareness();
       postStatus(activeSessionId, "active", "Isolated Win32 Ghost Desktop active (CreateDesktopW)", ghostTag);
     } else {
-      // Bind to the active input desktop BEFORE any User32/GDI call so Winlogon/Default is selected cleanly
+      // Bind to the active input desktop BEFORE any User32/GDI/DPI call so Winlogon/Default is selected cleanly
       HDESK hInitDesk = openCurrentInputDesktop();
       if (hInitDesk) {
         if (SetThreadDesktop(hInitDesk)) {
@@ -1967,6 +1972,17 @@ class WinMediaSessionManager {
           CloseDesktop(hInitDesk);
         }
       }
+      if (prevDeskName.empty()) {
+        HDESK hCurDesk = GetThreadDesktop(GetCurrentThreadId());
+        if (hCurDesk) {
+          wchar_t dname[128]{};
+          DWORD dlen = 0;
+          if (GetUserObjectInformationW(hCurDesk, UOI_NAME, dname, sizeof(dname), &dlen)) {
+            prevDeskName = std::wstring(dname);
+          }
+        }
+      }
+      enableDpiAwareness();
       std::vector<MonitorInfo> initMons = enumerateMonitors();
       lastDisplaysJson = serializeMonitorsJson(initMons);
       lastMonCheckTick = GetTickCount64();
@@ -2116,8 +2132,26 @@ class WinMediaSessionManager {
         if (hDirectPipeUp != INVALID_HANDLE_VALUE && mySessionId != 0) {
           DWORD activeSess = WTSGetActiveConsoleSessionId();
           if (activeSess != 0xFFFFFFFFu && activeSess != 0 && activeSess != mySessionId) {
+            postStatus(activeSessionId, "desktop_switched", "Console session switched; reattaching capture...");
             InterlockedExchange(&desktopSwitchRespawn, 1);
             break;
+          }
+          WTS_CONNECTSTATE_CLASS* pConnState = nullptr;
+          DWORD cbConnState = 0;
+          if (WTSQuerySessionInformationW(
+                  WTS_CURRENT_SERVER_HANDLE,
+                  mySessionId,
+                  WTSConnectState,
+                  reinterpret_cast<LPWSTR*>(&pConnState),
+                  &cbConnState) &&
+              pConnState) {
+            WTS_CONNECTSTATE_CLASS connState = *pConnState;
+            WTSFreeMemory(pConnState);
+            if (connState == WTSDisconnected || connState == WTSDown) {
+              postStatus(activeSessionId, "desktop_switched", "Interactive session disconnected; reattaching capture...");
+              InterlockedExchange(&desktopSwitchRespawn, 1);
+              break;
+            }
           }
         }
         HDESK hDesk = openCurrentInputDesktop();
@@ -2470,8 +2504,22 @@ class WinMediaSessionManager {
   void runSessionProxyLoop() {
     uint64_t respawnWindowStart = GetTickCount64();
     int respawnCount = 0;
+    int spawnRetryCount = 0;
     while (InterlockedCompareExchange(&stopFlag, 0, 0) == 0 && wsPtr && wsPtr->isConnected()) {
-      DWORD targetSess = findTargetInteractiveSessionId();
+      DWORD targetSess = WTSGetActiveConsoleSessionId();
+      if (targetSess == 0xFFFFFFFFu || targetSess == 0) {
+        for (int waitIdx = 0; waitIdx < 20 && InterlockedCompareExchange(&stopFlag, 0, 0) == 0; ++waitIdx) {
+          sleepInterruptible(150);
+          DWORD candSess = WTSGetActiveConsoleSessionId();
+          if (candSess != 0xFFFFFFFFu && candSess != 0) {
+            targetSess = candSess;
+            break;
+          }
+        }
+        if (targetSess == 0xFFFFFFFFu || targetSess == 0) {
+          targetSess = findTargetInteractiveSessionId();
+        }
+      }
       uint64_t pipeRand = 0;
       if (!fillRandomBytes(&pipeRand, sizeof(pipeRand))) {
         postStatus(activeSessionId, "error", "Failed generating CSPRNG identifier for Session 0->1 media IPC pipes");
@@ -2594,8 +2642,14 @@ class WinMediaSessionManager {
     CloseHandle(hDupTok);
 
     if (!launched) {
-      postStatus(activeSessionId, "error", "CreateProcessAsUserW failed launching session media helper (err=" + fmtInt(static_cast<int64_t>(GetLastError())) + ")");
+      DWORD launchErr = GetLastError();
       cleanupSessionProxyResources();
+      if (InterlockedCompareExchange(&stopFlag, 0, 0) == 0 && wsPtr && wsPtr->isConnected() && ++spawnRetryCount <= 8) {
+        postStatus(activeSessionId, "desktop_switched", "Waiting for desktop session to become ready...");
+        sleepInterruptible(350);
+        continue;
+      }
+      postStatus(activeSessionId, "error", "CreateProcessAsUserW failed launching session media helper (err=" + fmtInt(static_cast<int64_t>(launchErr)) + ")");
       return;
     }
 
@@ -2622,12 +2676,18 @@ class WinMediaSessionManager {
         connectNamedPipeInterruptible(newPipeDn, hStopEvent, hProcForWait, 5000);
     if (hProcForWait) CloseHandle(hProcForWait);
     if (!pipesConnected) {
+      cleanupSessionProxyResources();
+      if (InterlockedCompareExchange(&stopFlag, 0, 0) == 0 && wsPtr && wsPtr->isConnected() && ++spawnRetryCount <= 8) {
+        postStatus(activeSessionId, "desktop_switched", "Waiting for desktop session to become ready...");
+        sleepInterruptible(350);
+        continue;
+      }
       if (InterlockedCompareExchange(&stopFlag, 0, 0) == 0) {
         postStatus(activeSessionId, "error", "Session media helper failed to connect unidirectional IPC pipes");
       }
-      cleanupSessionProxyResources();
       return;
     }
+    spawnRetryCount = 0;
 
     ULONG clientPidUp = 0;
     ULONG clientPidDn = 0;
@@ -2669,17 +2729,19 @@ class WinMediaSessionManager {
     if (InterlockedCompareExchange(&stopFlag, 0, 0) == 0 && wsPtr && wsPtr->isConnected()) {
       HANDLE hWaitCopy = nullptr;
       EnterCriticalSection(&proxyCs);
+      // Close outbound command pipe first so the helper reader thread unblocks immediately
+      closePipeHandleSafe(hPipeDn, true);
       if (hHelperProc) {
         DuplicateHandle(GetCurrentProcess(), hHelperProc, GetCurrentProcess(), &hWaitCopy,
             SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0);
       }
       LeaveCriticalSection(&proxyCs);
       if (hWaitCopy) {
-        WaitForSingleObject(hWaitCopy, 500);
+        WaitForSingleObject(hWaitCopy, 2000);
         GetExitCodeProcess(hWaitCopy, &helperExitCode);
         CloseHandle(hWaitCopy);
       }
-      if (helperExitCode == kHelperDesktopSwitchExitCode || findTargetInteractiveSessionId() != targetSess) {
+      if (helperExitCode != kHelperFatalExitCode) {
         shouldRespawn = true;
       }
     }
@@ -2691,9 +2753,12 @@ class WinMediaSessionManager {
         respawnCount = 0;
       }
       if (++respawnCount <= 30) {
+        if (helperExitCode != kHelperDesktopSwitchExitCode) {
+          postStatus(activeSessionId, "desktop_switched", "Reattaching capture after desktop transition...");
+        }
         InterlockedExchange(&forceKeyFrame, 1);
         InterlockedExchange(&forceH264Keyframe, 1);
-        sleepInterruptible(120);
+        sleepInterruptible(150);
         continue;
       }
     }
@@ -2742,7 +2807,7 @@ class WinMediaSessionManager {
       int monIdx = 0,
       int initCodecId = 0,
       bool initShowCursor = true) {
-    enableDpiAwareness();
+    // Do NOT call enableDpiAwareness() before SetThreadDesktop() in runCaptureLoop()
     WinMediaSessionManager mgr;
     mgr.activeSessionId = sid;
     mgr.mode = modeStr.empty() ? "interactive" : modeStr;
@@ -2778,17 +2843,24 @@ class WinMediaSessionManager {
 
     InterlockedExchange(&mgr.stopFlag, 1);
     if (mgr.hStopEvent) SetEvent(mgr.hStopEvent);
+    if (mgr.hDirectPipeDn != INVALID_HANDLE_VALUE) {
+      CancelIoEx(mgr.hDirectPipeDn, nullptr);
+    }
     mgr.closePipeHandleSafe(mgr.hDirectPipeUp, false);
     mgr.cleanupGhostDesktop();
     if (hReader) {
-      WaitForSingleObject(hReader, INFINITE);
+      WaitForSingleObject(hReader, 2000);
       CloseHandle(hReader);
       hReader = nullptr;
     }
     mgr.closePipeHandleSafe(mgr.hDirectPipeDn, false);
-    return (InterlockedCompareExchange(&mgr.desktopSwitchRespawn, 0, 0) != 0)
-        ? static_cast<int>(kHelperDesktopSwitchExitCode)
-        : 0;
+    if (InterlockedCompareExchange(&mgr.desktopSwitchRespawn, 0, 0) != 0) {
+      return static_cast<int>(kHelperDesktopSwitchExitCode);
+    }
+    if (InterlockedCompareExchange(&mgr.fatalErrorFlag, 0, 0) != 0) {
+      return static_cast<int>(kHelperFatalExitCode);
+    }
+    return 0;
   }
 
  private:

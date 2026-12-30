@@ -267,6 +267,155 @@ function extractDelimitedJson(raw: string): string {
 }
 
 
+export function buildWindowsTelemetryScript(detailed: boolean): string {
+  const psDetailed = detailed
+    ? `
+$mods = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | ForEach-Object { @{ slot = [string]$_.DeviceLocator; capacityGb = [Math]::Round(($_.Capacity / 1GB), 2); speedMhz = [int]$_.ConfiguredClockSpeed; manufacturer = ([string]$_.Manufacturer).Trim(); partNumber = ([string]$_.PartNumber).Trim() } })
+$disks = @(Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | ForEach-Object { @{ name = [string]$_.DeviceID; model = [string]$_.Model; sizeGb = [Math]::Round(($_.Size / 1GB), 1); interfaceType = [string]$_.InterfaceType; status = [string]$_.Status } })
+$gpus = @()
+$regGpuVram = @{}
+try {
+  Get-ChildItem 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\\d{4}$' } | ForEach-Object {
+    $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+    if ($p -and $p.DriverDesc) {
+      $rawMem = if ($p.'HardwareInformation.qwMemorySize' -ne $null) { $p.'HardwareInformation.qwMemorySize' } else { $p.'HardwareInformation.MemorySize' }
+      if ($rawMem -ne $null) {
+        $memBytes = $null
+        if ($rawMem -is [byte[]]) {
+          if ($rawMem.Length -ge 8) { $memBytes = [double][BitConverter]::ToUInt64($rawMem, 0) }
+          elseif ($rawMem.Length -ge 4) { $memBytes = [double][BitConverter]::ToUInt32($rawMem, 0) }
+        } else {
+          try { $memBytes = [double]$rawMem } catch {}
+        }
+        if ($memBytes -ne $null -and $memBytes -gt 0) {
+          $mb = [Math]::Round($memBytes / 1MB, 0)
+          if ($mb -gt 0) { $regGpuVram[[string]$p.DriverDesc] = $mb }
+        }
+      }
+    }
+  }
+} catch {}
+$gpuUsageTotal = $null
+$gpuDedUsedMb = $null
+$gpuSharedUsedMb = $null
+try {
+  $engRows = @(Get-CimInstance -ClassName Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -Property UtilizationPercentage -Filter 'UtilizationPercentage > 0' -OperationTimeoutSec 3 -ErrorAction SilentlyContinue)
+  if ($engRows.Count -gt 0) {
+    $sumUtil = ($engRows | Measure-Object -Property UtilizationPercentage -Sum).Sum
+    $gpuUsageTotal = [Math]::Min(100, [Math]::Max(0, [Math]::Round([double]$sumUtil, 1)))
+  }
+} catch {}
+try {
+  $memRows = @(Get-CimInstance -ClassName Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory -Property DedicatedUsage,SharedUsage -OperationTimeoutSec 3 -ErrorAction SilentlyContinue)
+  if ($memRows.Count -gt 0) {
+    $gpuDedUsedMb = [Math]::Round([double](($memRows | Measure-Object -Property DedicatedUsage -Sum).Sum) / 1MB, 0)
+    $gpuSharedUsedMb = [Math]::Round([double](($memRows | Measure-Object -Property SharedUsage -Sum).Sum) / 1MB, 0)
+  }
+} catch {}
+$nvSmiList = @()
+try {
+  $nvExe = $null
+  foreach ($c in @('nvidia-smi', 'C:\\Windows\\System32\\nvidia-smi.exe', 'C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe')) {
+    if ($c -eq 'nvidia-smi') {
+      $cmd = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+      if ($cmd) { $nvExe = $cmd.Source; break }
+    } elseif (Test-Path $c) { $nvExe = $c; break }
+  }
+  if ($nvExe) {
+    $nvOut = & $nvExe --query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu,temperature.gpu --format=csv,noheader,nounits 2>$null
+    foreach ($ln in @($nvOut)) {
+      $parts = [string]$ln -split ','
+      if ($parts.Count -ge 6) {
+        $vTot = 0; $vUsed = 0; $uPct = 0.0; $tempC = 0.0
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        [void][int]::TryParse($parts[2].Trim(), [System.Globalization.NumberStyles]::Integer, $inv, [ref]$vTot)
+        [void][int]::TryParse($parts[3].Trim(), [System.Globalization.NumberStyles]::Integer, $inv, [ref]$vUsed)
+        $hasU = [double]::TryParse($parts[4].Trim(), [System.Globalization.NumberStyles]::Float, $inv, [ref]$uPct)
+        $hasT = [double]::TryParse($parts[5].Trim(), [System.Globalization.NumberStyles]::Float, $inv, [ref]$tempC)
+        $nvObj = @{ name = $parts[0].Trim(); driverVersion = $parts[1].Trim(); vramMb = $vTot; vramUsedMb = $vUsed }
+        if ($hasU) { $nvObj.usagePct = $uPct }
+        if ($hasT) { $nvObj.temperatureC = $tempC }
+        $nvSmiList += $nvObj
+      }
+    }
+  }
+} catch {}
+$vcList = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+$physVcList = @($vcList | Where-Object { ([string]$_.Name).ToLower() -notmatch 'microsoft basic|parsec|indirect|virtual|citrix|mirror|remote display|rdpidd|vmware|vbox' })
+$gpus = @($vcList | ForEach-Object {
+  $gName = [string]$_.Name
+  $gLow = $gName.ToLower()
+  $isVirtual = $gLow -match 'microsoft basic|parsec|indirect|virtual|citrix|mirror|remote display|rdpidd|vmware|vbox'
+  $vendor = if ($gLow -match 'nvidia|geforce|quadro|rtx|gtx') { 'nvidia' } elseif ($gLow -match 'amd|radeon|ati') { 'amd' } elseif ($gLow -match 'intel|arc|iris|uhd') { 'intel' } else { 'other' }
+  $vramMb = if ($regGpuVram.ContainsKey($gName)) { $regGpuVram[$gName] } elseif ($_.AdapterRAM) { [Math]::Round([double]$_.AdapterRAM / 1MB, 0) } else { $null }
+  $entry = @{ name = $gName; vendor = $vendor; vramMb = $vramMb; driverVersion = [string]$_.DriverVersion; status = [string]$_.Status }
+  $nvMatch = $nvSmiList | Where-Object { $gLow.Contains($_.name.ToLower()) -or $_.name.ToLower().Contains($gLow) } | Select-Object -First 1
+  if ($nvMatch) {
+    if ($nvMatch.vramMb -gt 0) { $entry.vramMb = $nvMatch.vramMb }
+    $entry.vramUsedMb = $nvMatch.vramUsedMb
+    if ($nvMatch.usagePct -ne $null) { $entry.usagePct = $nvMatch.usagePct }
+    if ($nvMatch.temperatureC -ne $null) { $entry.temperatureC = $nvMatch.temperatureC }
+    if ($nvMatch.driverVersion) { $entry.driverVersion = $nvMatch.driverVersion }
+  } elseif ($vcList.Count -eq 1 -or ($physVcList.Count -eq 1 -and -not $isVirtual)) {
+    if ($gpuUsageTotal -ne $null) { $entry.usagePct = $gpuUsageTotal }
+    if ($gpuDedUsedMb -ne $null -and $gpuDedUsedMb -gt 0) { $entry.vramUsedMb = $gpuDedUsedMb }
+    if ($gpuSharedUsedMb -ne $null -and $gpuSharedUsedMb -gt 0) { $entry.sharedVramUsedMb = $gpuSharedUsedMb }
+  }
+  $entry
+})
+$bb = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1
+$bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue | Select-Object -First 1
+$enc = Get-CimInstance Win32_SystemEnclosure -ErrorAction SilentlyContinue | Select-Object -First 1
+$chassis = if ($enc -and $enc.ChassisTypes) { [int]$enc.ChassisTypes[0] } else { 0 }
+$hasBat = (@(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue).Count -gt 0)
+$osProd = switch ([int]$os.ProductType) { 2 { 'domain_controller' } 3 { 'server' } default { 'workstation' } }
+$isHvHost = ($osProd -eq 'server' -and (Get-Service -Name vmms -ErrorAction SilentlyContinue) -ne $null)
+$cpuObj = $cpuList | Select-Object -First 1
+$nics = @(Get-CimInstance Win32_NetworkAdapterConfiguration -Filter "IPEnabled=True" -ErrorAction SilentlyContinue | ForEach-Object { @{ name = [string]$_.Description; mac = [string]$_.MACAddress; ipv4 = if ($_.IPAddress) { [string]$_.IPAddress[0] } else { $null } } })
+$hw = @{
+  system = @{
+    manufacturer = [string]$cs.Manufacturer; model = [string]$cs.Model; serialNumber = [string]$bios.SerialNumber;
+    motherboardVendor = [string]$bb.Manufacturer; motherboardName = [string]$bb.Product; motherboardSerial = [string]$bb.SerialNumber;
+    biosVendor = [string]$bios.Manufacturer; biosVersion = [string]$bios.SMBIOSBIOSVersion; biosDate = if ($bios.ReleaseDate) { ([string]$bios.ReleaseDate).Substring(0, [Math]::Min(10, ([string]$bios.ReleaseDate).Length)) } else { '' };
+    chassisType = $chassis; hasBattery = $hasBat; osProductType = $osProd; isHypervisorHost = $isHvHost
+  };
+  cpu = @{ model = [string]$cpuObj.Name; physicalCores = [int]$cpuObj.NumberOfCores; logicalCores = [int]$cpuObj.NumberOfLogicalProcessors; maxClockMhz = [int]$cpuObj.MaxClockSpeed };
+  memory = @{ totalGb = $ramTotalGb; modules = $mods };
+  storage = @{ physicalDisks = $disks; volumes = $vols };
+  gpus = $gpus;
+  networkAdapters = $nics
+}
+`
+    : `$hw = @{ storage = @{ volumes = $vols } }`;
+  return `
+$ErrorActionPreference = 'SilentlyContinue'
+$os = Get-CimInstance Win32_OperatingSystem
+$cpuList = @(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue)
+$cpuLoad = [double](($cpuList | Measure-Object -Property LoadPercentage -Average).Average)
+$ramTotalGb = if ($os -and $os.TotalVisibleMemorySize -gt 0) { [Math]::Round($os.TotalVisibleMemorySize / 1048576, 2) } else { 0 }
+$ramUsedGb = if ($os -and $os.TotalVisibleMemorySize -gt 0) { [Math]::Round(($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / 1048576, 2) } else { 0 }
+$vols = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Where-Object { $_.Size -gt 0 } | ForEach-Object { @{ mount = [string]$_.DeviceID; label = [string]$_.VolumeName; filesystem = [string]$_.FileSystem; totalGb = [Math]::Round($_.Size / 1GB, 2); freeGb = [Math]::Round($_.FreeSpace / 1GB, 2); usedPct = [Math]::Round((($_.Size - $_.FreeSpace) / $_.Size) * 100, 1) } })
+$diskTotalGb = [Math]::Round((($vols | Measure-Object -Property totalGb -Sum).Sum), 2)
+$diskFreeGb = [Math]::Round((($vols | Measure-Object -Property freeGb -Sum).Sum), 2)
+$uptimeSec = if ($os -and $os.LastBootUpTime) { [int][Math]::Max(0, ((Get-Date) - $os.LastBootUpTime).TotalSeconds) } else { 0 }
+$cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue | Select-Object -First 1
+$loggedUser = [string]$cs.UserName
+$rxMbps = 0.0; $txMbps = 0.0
+try {
+  $n1 = Get-CimInstance Win32_PerfRawData_Tcpip_NetworkInterface -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 1000
+  $n2 = Get-CimInstance Win32_PerfRawData_Tcpip_NetworkInterface -ErrorAction SilentlyContinue
+  $rx1 = ($n1 | Measure-Object -Property BytesReceivedPersec -Sum).Sum; $tx1 = ($n1 | Measure-Object -Property BytesSentPersec -Sum).Sum
+  $rx2 = ($n2 | Measure-Object -Property BytesReceivedPersec -Sum).Sum; $tx2 = ($n2 | Measure-Object -Property BytesSentPersec -Sum).Sum
+  $rxMbps = [Math]::Round(([Math]::Max(0, $rx2 - $rx1) * 8) / 1000000.0, 3)
+  $txMbps = [Math]::Round(([Math]::Max(0, $tx2 - $tx1) * 8) / 1000000.0, 3)
+} catch {}
+${psDetailed}
+$out = @{ cpuUsage = $cpuLoad; ramUsedGb = $ramUsedGb; ramTotalGb = $ramTotalGb; diskFreeGb = $diskFreeGb; diskTotalGb = $diskTotalGb; netRxMbps = $rxMbps; netTxMbps = $txMbps; uptimeSeconds = $uptimeSec; loggedInUser = $loggedUser; hardwareDetails = $hw } | ConvertTo-Json -Depth 6 -Compress
+Write-Output "__VJ_START__$out__VJ_END__"
+`.trim();
+}
+
 export class DeviceExecutor {
   private liveTelemetryInFlight = new Map<string, Promise<{ sampled: boolean; sample?: any; reason?: string }>>();
   private toolErrorsByDevice = new Map<string, string | null>();
@@ -666,135 +815,7 @@ export class DeviceExecutor {
       let script = '';
 
       if (osType === 'windows') {
-        const psDetailed = detailed
-          ? `
-$mods = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | ForEach-Object { @{ slot = [string]$_.DeviceLocator; capacityGb = [Math]::Round(($_.Capacity / 1GB), 2); speedMhz = [int]$_.ConfiguredClockSpeed; manufacturer = ([string]$_.Manufacturer).Trim(); partNumber = ([string]$_.PartNumber).Trim() } })
-$disks = @(Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | ForEach-Object { @{ name = [string]$_.DeviceID; model = [string]$_.Model; sizeGb = [Math]::Round(($_.Size / 1GB), 1); interfaceType = [string]$_.InterfaceType; status = [string]$_.Status } })
-$gpus = @()
-$regGpuVram = @{}
-try {
-  Get-ChildItem 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' } | ForEach-Object {
-    $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
-    if ($p -and $p.DriverDesc -and $p.'HardwareInformation.qwMemorySize') {
-      $mb = [Math]::Round([double]$p.'HardwareInformation.qwMemorySize' / 1MB, 0)
-      if ($mb -gt 0) { $regGpuVram[[string]$p.DriverDesc] = $mb }
-    }
-  }
-} catch {}
-$gpuUsageTotal = $null
-$gpuDedUsedMb = $null
-$gpuSharedUsedMb = $null
-try {
-  $engRows = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction SilentlyContinue)
-  if ($engRows.Count -gt 0) {
-    $sumUtil = ($engRows | Measure-Object -Property UtilizationPercentage -Sum).Sum
-    $gpuUsageTotal = [Math]::Min(100, [Math]::Max(0, [Math]::Round([double]$sumUtil, 1)))
-  }
-} catch {}
-try {
-  $memRows = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory -ErrorAction SilentlyContinue)
-  if ($memRows.Count -gt 0) {
-    $gpuDedUsedMb = [Math]::Round([double](($memRows | Measure-Object -Property DedicatedUsage -Sum).Sum) / 1MB, 0)
-    $gpuSharedUsedMb = [Math]::Round([double](($memRows | Measure-Object -Property SharedUsage -Sum).Sum) / 1MB, 0)
-  }
-} catch {}
-$nvSmiList = @()
-try {
-  $nvExe = $null
-  foreach ($c in @('nvidia-smi', 'C:\Windows\System32\nvidia-smi.exe', 'C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe')) {
-    if ($c -eq 'nvidia-smi') {
-      $cmd = Get-Command nvidia-smi -ErrorAction SilentlyContinue
-      if ($cmd) { $nvExe = $cmd.Source; break }
-    } elseif (Test-Path $c) { $nvExe = $c; break }
-  }
-  if ($nvExe) {
-    $nvOut = & $nvExe --query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu,temperature.gpu --format=csv,noheader,nounits 2>$null
-    foreach ($ln in @($nvOut)) {
-      $parts = [string]$ln -split ','
-      if ($parts.Count -ge 6) {
-        $nvSmiList += @{
-          name = $parts[0].Trim()
-          driverVersion = $parts[1].Trim()
-          vramMb = [int]($parts[2].Trim())
-          vramUsedMb = [int]($parts[3].Trim())
-          usagePct = [double]($parts[4].Trim())
-          temperatureC = [double]($parts[5].Trim())
-        }
-      }
-    }
-  }
-} catch {}
-$vcList = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
-$gpus = @($vcList | ForEach-Object {
-  $gName = [string]$_.Name
-  $gLow = $gName.ToLower()
-  $vendor = if ($gLow -match 'nvidia|geforce|quadro|rtx|gtx') { 'nvidia' } elseif ($gLow -match 'amd|radeon|ati') { 'amd' } elseif ($gLow -match 'intel|arc|iris|uhd') { 'intel' } else { 'other' }
-  $vramMb = if ($regGpuVram.ContainsKey($gName)) { $regGpuVram[$gName] } elseif ($_.AdapterRAM) { [Math]::Round([double]$_.AdapterRAM / 1MB, 0) } else { $null }
-  $entry = @{ name = $gName; vendor = $vendor; vramMb = $vramMb; driverVersion = [string]$_.DriverVersion; status = [string]$_.Status }
-  $nvMatch = $nvSmiList | Where-Object { $gLow.Contains($_.name.ToLower()) -or $_.name.ToLower().Contains($gLow) } | Select-Object -First 1
-  if ($nvMatch) {
-    if ($nvMatch.vramMb -gt 0) { $entry.vramMb = $nvMatch.vramMb }
-    $entry.vramUsedMb = $nvMatch.vramUsedMb
-    $entry.usagePct = $nvMatch.usagePct
-    $entry.temperatureC = $nvMatch.temperatureC
-    if ($nvMatch.driverVersion) { $entry.driverVersion = $nvMatch.driverVersion }
-  } elseif ($vcList.Count -eq 1) {
-    if ($gpuUsageTotal -ne $null) { $entry.usagePct = $gpuUsageTotal }
-    if ($gpuDedUsedMb -ne $null -and $gpuDedUsedMb -gt 0) { $entry.vramUsedMb = $gpuDedUsedMb }
-    if ($gpuSharedUsedMb -ne $null -and $gpuSharedUsedMb -gt 0) { $entry.sharedVramUsedMb = $gpuSharedUsedMb }
-  }
-  $entry
-})
-$bb = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1
-$bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue | Select-Object -First 1
-$cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue | Select-Object -First 1
-$enc = Get-CimInstance Win32_SystemEnclosure -ErrorAction SilentlyContinue | Select-Object -First 1
-$chassis = if ($enc -and $enc.ChassisTypes) { [int]$enc.ChassisTypes[0] } else { 0 }
-$hasBat = (@(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue).Count -gt 0)
-$osProd = switch ([int]$os.ProductType) { 2 { 'domain_controller' } 3 { 'server' } default { 'workstation' } }
-$isHvHost = ($osProd -eq 'server' -and (Get-Service -Name vmms -ErrorAction SilentlyContinue) -ne $null)
-$cpuObj = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
-$nics = @(Get-CimInstance Win32_NetworkAdapterConfiguration -Filter "IPEnabled=True" -ErrorAction SilentlyContinue | ForEach-Object { @{ name = [string]$_.Description; mac = [string]$_.MACAddress; ipv4 = if ($_.IPAddress) { [string]$_.IPAddress[0] } else { $null } } })
-$hw = @{
-  system = @{
-    manufacturer = [string]$cs.Manufacturer; model = [string]$cs.Model; serialNumber = [string]$bios.SerialNumber;
-    motherboardVendor = [string]$bb.Manufacturer; motherboardName = [string]$bb.Product; motherboardSerial = [string]$bb.SerialNumber;
-    biosVendor = [string]$bios.Manufacturer; biosVersion = [string]$bios.SMBIOSBIOSVersion; biosDate = if ($bios.ReleaseDate) { ([string]$bios.ReleaseDate).Substring(0, [Math]::Min(10, ([string]$bios.ReleaseDate).Length)) } else { '' };
-    chassisType = $chassis; hasBattery = $hasBat; osProductType = $osProd; isHypervisorHost = $isHvHost
-  };
-  cpu = @{ model = [string]$cpuObj.Name; physicalCores = [int]$cpuObj.NumberOfCores; logicalCores = [int]$cpuObj.NumberOfLogicalProcessors; maxClockMhz = [int]$cpuObj.MaxClockSpeed };
-  memory = @{ totalGb = $ramTotalGb; modules = $mods };
-  storage = @{ physicalDisks = $disks; volumes = $vols };
-  gpus = $gpus;
-  networkAdapters = $nics
-}
-`
-          : `$hw = @{ storage = @{ volumes = $vols } }`;
-        script = `
-$ErrorActionPreference = 'SilentlyContinue'
-$os = Get-CimInstance Win32_OperatingSystem
-$cpuLoad = [double]((Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average)
-$ramTotalGb = if ($os -and $os.TotalVisibleMemorySize -gt 0) { [Math]::Round($os.TotalVisibleMemorySize / 1048576, 2) } else { 0 }
-$ramUsedGb = if ($os -and $os.TotalVisibleMemorySize -gt 0) { [Math]::Round(($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / 1048576, 2) } else { 0 }
-$vols = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Where-Object { $_.Size -gt 0 } | ForEach-Object { @{ mount = [string]$_.DeviceID; label = [string]$_.VolumeName; filesystem = [string]$_.FileSystem; totalGb = [Math]::Round($_.Size / 1GB, 2); freeGb = [Math]::Round($_.FreeSpace / 1GB, 2); usedPct = [Math]::Round((($_.Size - $_.FreeSpace) / $_.Size) * 100, 1) } })
-$diskTotalGb = [Math]::Round((($vols | Measure-Object -Property totalGb -Sum).Sum), 2)
-$diskFreeGb = [Math]::Round((($vols | Measure-Object -Property freeGb -Sum).Sum), 2)
-$uptimeSec = if ($os -and $os.LastBootUpTime) { [int][Math]::Max(0, ((Get-Date) - $os.LastBootUpTime).TotalSeconds) } else { 0 }
-$loggedUser = [string](Get-CimInstance Win32_ComputerSystem).UserName
-$rxMbps = 0.0; $txMbps = 0.0
-try {
-  $n1 = Get-CimInstance Win32_PerfRawData_Tcpip_NetworkInterface -ErrorAction SilentlyContinue
-  Start-Sleep -Milliseconds 1000
-  $n2 = Get-CimInstance Win32_PerfRawData_Tcpip_NetworkInterface -ErrorAction SilentlyContinue
-  $rx1 = ($n1 | Measure-Object -Property BytesReceivedPersec -Sum).Sum; $tx1 = ($n1 | Measure-Object -Property BytesSentPersec -Sum).Sum
-  $rx2 = ($n2 | Measure-Object -Property BytesReceivedPersec -Sum).Sum; $tx2 = ($n2 | Measure-Object -Property BytesSentPersec -Sum).Sum
-  $rxMbps = [Math]::Round(([Math]::Max(0, $rx2 - $rx1) * 8) / 1000000.0, 3)
-  $txMbps = [Math]::Round(([Math]::Max(0, $tx2 - $tx1) * 8) / 1000000.0, 3)
-} catch {}
-${psDetailed}
-$out = @{ cpuUsage = $cpuLoad; ramUsedGb = $ramUsedGb; ramTotalGb = $ramTotalGb; diskFreeGb = $diskFreeGb; diskTotalGb = $diskTotalGb; netRxMbps = $rxMbps; netTxMbps = $txMbps; uptimeSeconds = $uptimeSec; loggedInUser = $loggedUser; hardwareDetails = $hw } | ConvertTo-Json -Depth 6 -Compress
-Write-Output "__VJ_START__$out__VJ_END__"
-`.trim();
+        script = buildWindowsTelemetryScript(detailed);
       } else if (osType === 'linux') {
         const pyScript = `
 import json, os, re, subprocess, time
@@ -1170,7 +1191,7 @@ VITRINE_PY`;
       const execRes = await this.executeCommandOnNode(deviceId, script, {
         runAs: 'system',
         shell: osType === 'windows' ? 'powershell' : osType === 'linux' ? 'bash' : 'zsh',
-        timeoutMs: detailed ? 16000 : 11000
+        timeoutMs: detailed ? 25000 : 12000
       });
 
       if (!execRes.live) {
@@ -1182,7 +1203,12 @@ VITRINE_PY`;
       try {
         parsed = JSON.parse(jsonStr);
       } catch {
-        return { sampled: false, reason: 'Telemetry probe returned unparseable payload' };
+        const detail = !jsonStr
+          ? ` (exit ${execRes.exitCode}, empty output)`
+          : execRes.exitCode !== 0
+            ? ` (exit ${execRes.exitCode})`
+            : '';
+        return { sampled: false, reason: `Telemetry probe returned unparseable payload${detail}` };
       }
 
       if (!parsed || typeof parsed !== 'object') {
