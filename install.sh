@@ -655,6 +655,44 @@ if [ -z "${PORT:-}" ] && ui_is_interactive; then
     ui_ok "Vitrine RMM will listen on port ${DEFAULT_PORT}."
 fi
 
+# 3b. Bind Host IP Validation & Interactive Prompt (defaults to 127.0.0.1 loopback)
+validate_bind_host() {
+    local h="$1"
+    [ -n "$h" ] || return 1
+    node -e "const net=require('net'); const h=process.argv[1]; process.exit(h==='localhost'||net.isIP(h)!==0?0:1);" "$h" 2>/dev/null
+}
+
+ENV_HOST="$(read_env_key "HOST" || true)"
+EXISTING_UNIT_HOST=""
+if [ -f /etc/systemd/system/vitrine-rmm.service ]; then
+    EXISTING_UNIT_HOST="$(sed -n 's/^Environment="HOST=\([^"]*\)"/\1/p' /etc/systemd/system/vitrine-rmm.service | head -n 1 | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g' -e 's/%%/%/g' || true)"
+fi
+
+HOST_FROM_ENV="${VITRINE_HOST:-${HOST:-}}"
+DEFAULT_HOST=""
+if [ -n "$HOST_FROM_ENV" ]; then
+    if ! validate_bind_host "$HOST_FROM_ENV"; then
+        ui_err "Invalid HOST='${HOST_FROM_ENV}'. Enter a valid IPv4/IPv6 address (e.g. 127.0.0.1, 0.0.0.0, or a LAN IP) or 'localhost'."
+        exit 1
+    fi
+    DEFAULT_HOST="$HOST_FROM_ENV"
+    ui_ok "Using requested bind host: ${DEFAULT_HOST}"
+elif [ -n "$ENV_HOST" ] && validate_bind_host "$ENV_HOST"; then
+    DEFAULT_HOST="$ENV_HOST"
+    ui_ok "Preserving existing .env bind host: ${DEFAULT_HOST}"
+elif [ -n "$EXISTING_UNIT_HOST" ] && validate_bind_host "$EXISTING_UNIT_HOST"; then
+    DEFAULT_HOST="$EXISTING_UNIT_HOST"
+    ui_ok "Preserving existing service bind host: ${DEFAULT_HOST}"
+else
+    DEFAULT_HOST="127.0.0.1"
+fi
+
+if [ -z "$HOST_FROM_ENV" ] && ui_is_interactive; then
+    ui_input DEFAULT_HOST "Bind host IP (127.0.0.1 for local proxy, LAN IP or 0.0.0.0 for remote proxy)" "$DEFAULT_HOST" validate_bind_host \
+        "Enter a valid IPv4/IPv6 address (e.g. 127.0.0.1, 0.0.0.0, or a LAN IP) or press Enter to keep ${DEFAULT_HOST}."
+fi
+ui_ok "Vitrine RMM will bind to ${DEFAULT_HOST}:${DEFAULT_PORT}."
+
 install_pkg_deps() {
     local pkg_dir="$1"
     cd "$pkg_dir"
@@ -979,8 +1017,7 @@ if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]]; then
 
     ENV_DISABLE_SELF_PULL="$(read_env_key "VITRINE_DISABLE_GIT_SELF_PULL" || true)"
     ENV_ENABLE_SELF_PULL="$(read_env_key "VITRINE_ENABLE_GIT_SELF_PULL" || true)"
-    ENV_HOST="$(read_env_key "HOST" || true)"
-    EFF_HOST="${VITRINE_HOST:-${HOST:-${ENV_HOST:-127.0.0.1}}}"
+    EFF_HOST="$DEFAULT_HOST"
     EFF_DISABLE_SELF_PULL="${VITRINE_DISABLE_GIT_SELF_PULL:-${ENV_DISABLE_SELF_PULL:-}}"
     EFF_ENABLE_SELF_PULL="${VITRINE_ENABLE_GIT_SELF_PULL:-${ENV_ENABLE_SELF_PULL:-}}"
 
@@ -1022,7 +1059,6 @@ Type=simple
 User=$SERVICE_USER
 Group=$SERVICE_GROUP
 WorkingDirectory=$(esc_systemd_raw "$WORK_DIR")
-EnvironmentFile=-$(esc_systemd_raw "$ENV_FILE_PATH")
 Environment="NODE_ENV=production"
 Environment="DATA_DIR=$(esc_systemd_quoted "$DATA_PATH")"
 Environment="BRANDING_DIR=$(esc_systemd_quoted "$BRAND_PATH")"
@@ -1030,6 +1066,8 @@ Environment="PATH=$(esc_systemd_quoted "${NODE_BIN_DIR}:/usr/local/sbin:/usr/loc
 Environment="HOST=$(esc_systemd_quoted "$EFF_HOST")"
 Environment="PORT=$DEFAULT_PORT"
 $GIT_SELF_PULL_DIRECTIVE
+# Loaded after defaults so edits to .env take effect on 'systemctl restart vitrine-rmm'
+EnvironmentFile=-$(esc_systemd_raw "$ENV_FILE_PATH")
 ExecStart=$(quote_systemd_arg "$NODE_PATH") $(quote_systemd_arg "$SERVER_PATH")
 Restart=always
 RestartSec=5
@@ -1154,7 +1192,9 @@ case "$SETUP_CODE_OUT" in
 esac
 
 if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]] && { [ "${EFF_HOST:-127.0.0.1}" = "127.0.0.1" ] || [ "${EFF_HOST:-}" = "::1" ] || [ "${EFF_HOST:-}" = "localhost" ]; }; then
-    CONSOLE_URL="http://127.0.0.1:${DEFAULT_PORT}/ (loopback only; place behind a reverse proxy or set VITRINE_HOST=0.0.0.0)"
+    CONSOLE_URL="http://127.0.0.1:${DEFAULT_PORT}/ (loopback only; re-run ./install.sh or set HOST in .env for a remote proxy)"
+elif [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]] && [ "${EFF_HOST:-}" != "0.0.0.0" ] && [ "${EFF_HOST:-}" != "::" ] && [ -n "${EFF_HOST:-}" ]; then
+    CONSOLE_URL="http://${EFF_HOST}:${DEFAULT_PORT}/"
 else
     HOST_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
     [ -n "$HOST_ADDR" ] || HOST_ADDR="localhost"
