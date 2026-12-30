@@ -4112,13 +4112,33 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
             lastOkEpoch = sessStart;
             writeAgentStatusFile(trayPaths.inboxDir, true, lastOkEpoch,
                                  sessStart, sleepSec, 101);
-            bool winH264Ok = vitrine_h264::probeWindowsH264Support();
+            auto winEncs = vitrine_h264::enumWindowsVideoEncoders(selfDir);
+            SYSTEM_INFO siCpu{};
+            GetSystemInfo(&siCpu);
+            int cpuCores = siCpu.dwNumberOfProcessors > 0 ? static_cast<int>(siCpu.dwNumberOfProcessors) : 1;
+            std::string capsJson = "[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\",\"key_tap\"";
+            bool addedH264 = false, addedVp9 = false, addedAv1 = false;
+            bool addedHwH264 = false, addedHwVp9 = false, addedHwAv1 = false;
+            std::string encsJson = "[";
+            for (size_t ei = 0; ei < winEncs.size(); ++ei) {
+              const auto& e = winEncs[ei];
+              if (ei > 0) encsJson += ",";
+              encsJson += "{\"codec\":\"" + e.codec + "\",\"hw\":" + (e.hw ? "true" : "false") + ",\"backend\":\"" + e.backend + "\"}";
+              if (e.codec == "h264" && !addedH264) { capsJson += ",\"h264\""; addedH264 = true; }
+              if (e.codec == "vp9" && !addedVp9) { capsJson += ",\"vp9\""; addedVp9 = true; }
+              if (e.codec == "av1" && !addedAv1) { capsJson += ",\"av1\""; addedAv1 = true; }
+              if (e.codec == "h264" && e.hw && !addedHwH264) { capsJson += ",\"hw_h264\""; addedHwH264 = true; }
+              if (e.codec == "vp9" && e.hw && !addedHwVp9) { capsJson += ",\"hw_vp9\""; addedHwVp9 = true; }
+              if (e.codec == "av1" && e.hw && !addedHwAv1) { capsJson += ",\"hw_av1\""; addedHwAv1 = true; }
+            }
+            capsJson += "]";
+            encsJson += "]";
             ws.sendText(
-                std::string("{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":"
-                "\"windows\",\"version\":\"3.6.1\",\"trayVersion\":\"3.6.1\","
-                "\"protocolVersion\":3,\"capabilities\":[\"vft1\",\"fs_"
-                "native\",\"multi_monitor\",\"autotype\",\"key_tap\"") +
-                (winH264Ok ? ",\"h264\"" : "") + "]}");
+                "{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":\"windows\","
+                "\"version\":\"3.6.1\",\"trayVersion\":\"3.6.1\",\"protocolVersion\":3,"
+                "\"cpuCores\":" + std::to_string(cpuCores) +
+                ",\"capabilities\":" + capsJson +
+                ",\"videoEncoders\":" + encsJson + "}");
 
             bool fullInv = (checkinCount % 24 == 0);
             checkinCount++;
@@ -4552,12 +4572,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     int maxW = atoi(wideToUtf8(argv[6]).c_str());
     int qual = atoi(wideToUtf8(argv[7]).c_str());
     int monIdx = (argc >= 9) ? atoi(wideToUtf8(argv[8]).c_str()) : 0;
-    bool initH264 = (argc >= 10) ? (atoi(wideToUtf8(argv[9]).c_str()) != 0) : false;
+    int initCodecId = (argc >= 10) ? atoi(wideToUtf8(argv[9]).c_str()) : 0;
     bool initShowCursor = (argc >= 11) ? (atoi(wideToUtf8(argv[10]).c_str()) != 0) : true;
     LocalFree(argv);
     return WinMediaSessionManager::runAsSessionHelper(pipeName, sid, modeStr,
                                                       fps, maxW, qual, monIdx,
-                                                      initH264, initShowCursor);
+                                                      initCodecId, initShowCursor);
   }
   bool userMode = false;
   bool installService = false;

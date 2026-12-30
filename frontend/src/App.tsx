@@ -133,6 +133,68 @@ import './styles/components.css';
 import { resolveEnabledModules, type EnabledModulesMap } from './utils/modules.js';
 import { SetPasswordFromLinkView, ForgotPasswordView } from './components/PasswordLinkView.js';
 import { getPasswordLinkTokenFromUrl } from './utils/passwordLink.js';
+import { formatSsoErrorCode } from './utils/ssoErrors.js';
+
+function SsoStepUpPopupView() {
+  const params = new URLSearchParams(window.location.search);
+  const ssoError = params.get('sso_error');
+  const isDone = params.get('sso_stepup') === 'done';
+  const ok = !ssoError && isDone;
+  const message = ok ? 'Verification complete. Closing this window...' : formatSsoErrorCode(ssoError);
+
+  useEffect(() => {
+    try {
+      if (window.opener && !window.opener.closed) {
+        window.opener.postMessage(
+          {
+            type: 'vitrine_sso_stepup',
+            ok,
+            errorCode: ssoError || (!isDone ? 'sso_failed' : null)
+          },
+          window.location.origin
+        );
+      }
+    } catch {
+      // Fallback: parent window polling /api/auth/status still completes verification.
+    }
+    const t = window.setTimeout(() => {
+      try {
+        window.close();
+      } catch {
+        // Browser may block script-initiated close if opened manually.
+      }
+    }, ok ? 80 : 350);
+    return () => window.clearTimeout(t);
+  }, [ok, isDone, ssoError]);
+
+  return (
+    <div
+      style={{
+        minHeight: '100vh',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        background: 'var(--bg-canvas, #090e1a)',
+        color: 'var(--text-main, #f1f5f9)',
+        padding: '1.5rem',
+        textAlign: 'center'
+      }}
+    >
+      <div className="glass-card" style={{ maxWidth: '380px', width: '100%', padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '0.85rem', alignItems: 'center' }}>
+        <ShieldCheck size={32} style={{ color: ok ? 'var(--accent-success, #10b981)' : 'var(--accent-danger, #ef4444)' }} />
+        <h2 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600 }}>
+          {ok ? 'Identity Verified' : 'Verification Failed'}
+        </h2>
+        <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--text-muted, #94a3b8)', lineHeight: 1.45 }}>
+          {message}
+        </p>
+        <button type="button" className="btn-glass" onClick={() => window.close()}>
+          Close Window
+        </button>
+      </div>
+    </div>
+  );
+}
 
 function parseHexRgb(hex: string): [number, number, number] | null {
   const clean = hex.trim().replace(/^#/, '');
@@ -259,6 +321,13 @@ function computeTenantsSignature(tens: Tenant[]): string {
 }
 
 export function App() {
+  if (new URLSearchParams(window.location.search).get('sso_stepup_popup') === '1') {
+    return <SsoStepUpPopupView />;
+  }
+  return <MainConsoleApp />;
+}
+
+function MainConsoleApp() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authMeta, setAuthMeta] = useState<{
     initialized: boolean;

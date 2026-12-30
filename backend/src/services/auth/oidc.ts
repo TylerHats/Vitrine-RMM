@@ -26,6 +26,7 @@ interface PendingPkceState {
   sessionTokenHash?: string;
   userId?: string;
   returnTo?: string;
+  popup?: boolean;
 }
 
 export type OidcErrorCode =
@@ -734,9 +735,22 @@ export async function testOidcDiscoveryConfig(override?: {
   }
 }
 
+export function peekPendingOidcStatePopup(state?: string | null): boolean {
+  if (!state) return false;
+  prunePendingStates();
+  return Boolean(pendingStates.get(state)?.popup);
+}
+
 export async function createOidcAuthorizationRedirect(
   req: FastifyRequest,
-  stepUp?: { sessionTokenHash: string; userId: string; returnTo?: string }
+  stepUp?: {
+    sessionTokenHash: string;
+    userId: string;
+    returnTo?: string;
+    popup?: boolean;
+    loginHint?: string;
+    acrValues?: string;
+  }
 ): Promise<string> {
   prunePendingStates();
   const clientIp = String(req.ip || 'unknown');
@@ -775,7 +789,8 @@ export async function createOidcAuthorizationRedirect(
     mode: stepUp ? 'stepup' : 'login',
     sessionTokenHash: stepUp?.sessionTokenHash,
     userId: stepUp?.userId,
-    returnTo: stepUp?.returnTo
+    returnTo: stepUp?.returnTo,
+    popup: Boolean(stepUp?.popup)
   });
 
   const authUrl = new URL(meta.authorization_endpoint);
@@ -788,9 +803,26 @@ export async function createOidcAuthorizationRedirect(
   authUrl.searchParams.set('code_challenge', codeChallenge);
   authUrl.searchParams.set('code_challenge_method', 'S256');
   if (stepUp) {
-    // Force a live sign-in at the provider (no silent reuse of its session cookie).
+    // Force a live re-auth at the IdP. Use max_age=5 (not 0) because Authentik treats 0 as falsy
+    // (`if self.params.max_age:`) and ignores max_age=0 after the first prompt=login step-up.
     authUrl.searchParams.set('prompt', 'login');
-    authUrl.searchParams.set('max_age', '0');
+    authUrl.searchParams.set('max_age', '5');
+    const loginHint = String(stepUp.loginHint || '').trim();
+    if (loginHint) {
+      authUrl.searchParams.set('login_hint', loginHint);
+    }
+    let acr = String(stepUp.acrValues || '').trim();
+    if (!acr) {
+      try {
+        const sRow = db.prepare('SELECT oidc_stepup_acr_values FROM settings WHERE id = 1').get() as
+          | { oidc_stepup_acr_values?: string }
+          | undefined;
+        acr = String(sRow?.oidc_stepup_acr_values || '').trim();
+      } catch {}
+    }
+    if (acr) {
+      authUrl.searchParams.set('acr_values', acr);
+    }
   }
 
   return authUrl.toString();
@@ -802,6 +834,7 @@ export interface OidcCallbackResult {
   idToken: string;
   sessionTokenHash?: string;
   returnTo?: string;
+  popup?: boolean;
   /** True when the provider reports a sign-in within the step-up window (fresh credentials + MFA). */
   freshAuth: boolean;
   roleChange?: { fromRole: string; toRole: string; fromTenant: string | null; toTenant: string | null; rule: string } | null;
@@ -947,6 +980,7 @@ export async function completeOidcCallbackDetailed(params: {
       idToken: tokenData.id_token,
       sessionTokenHash: pending.sessionTokenHash,
       returnTo: pending.returnTo,
+      popup: Boolean(pending.popup),
       freshAuth
     };
   }

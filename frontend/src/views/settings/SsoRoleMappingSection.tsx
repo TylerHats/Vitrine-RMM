@@ -17,6 +17,7 @@ interface MappingState {
   noMatch: 'keep' | 'deny';
   rpLogoutEnabled: boolean;
   jitEnabled: boolean;
+  stepUpAcrValues?: string;
   stepUpWindowMinutes: number;
   stepUpMinMinutes: number;
   stepUpMaxMinutes: number;
@@ -55,7 +56,15 @@ export const SsoRoleMappingSection: React.FC<{ requestMfaRetry?: RequestMfaRetry
     try {
       const res = await requestJson<MappingState & { mfaRequired?: boolean }>('/settings/sso-role-mapping', {
         method: 'PUT',
-        body: JSON.stringify({ enabled: st.enabled, rules: st.rules, noMatch: st.noMatch, rpLogoutEnabled: st.rpLogoutEnabled, jitEnabled: st.jitEnabled, stepUpWindowMinutes: st.stepUpWindowMinutes }),
+        body: JSON.stringify({
+          enabled: st.enabled,
+          rules: st.rules,
+          noMatch: st.noMatch,
+          rpLogoutEnabled: st.rpLogoutEnabled,
+          jitEnabled: st.jitEnabled,
+          stepUpWindowMinutes: st.stepUpWindowMinutes,
+          stepUpAcrValues: st.stepUpAcrValues || ''
+        }),
         returnErrorPayload: true
       });
       if (res.mfaRequired) {
@@ -156,6 +165,22 @@ export const SsoRoleMappingSection: React.FC<{ requestMfaRetry?: RequestMfaRetry
         <input type="checkbox" checked={st.rpLogoutEnabled} onChange={(e) => update({ rpLogoutEnabled: e.target.checked })} />
         Signing out of Vitrine also signs out of the sign-in provider
       </label>
+      <div className="form-group" style={{ marginTop: '0.25rem', maxWidth: '480px' }}>
+        <label className="form-label" style={{ fontSize: '0.78rem' }}>
+          Step-Up ACR Values (optional — Keycloak / Entra ID / Okta)
+        </label>
+        <input
+          className="glass-input"
+          type="text"
+          placeholder="Leave blank for Authentik (uses dedicated Authentication Flow)"
+          value={st.stepUpAcrValues || ''}
+          onChange={(e) => update({ stepUpAcrValues: e.target.value })}
+          style={{ fontSize: '0.78rem' }}
+        />
+        <span style={{ display: 'block', marginTop: '0.25rem', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+          Sent as <code>acr_values</code> during SSO step-up requests. Authentik ignores <code>acr_values</code>; assign a dedicated MFA-only Authentication Flow to the Vitrine OAuth2 Provider instead.
+        </span>
+      </div>
       <div>
         <button type="button" className="btn-glass btn-primary" disabled={saving} onClick={() => void save()}>
           {saving ? 'Saving...' : 'Save SSO role settings'}

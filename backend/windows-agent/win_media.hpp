@@ -72,7 +72,20 @@ class WinMediaSessionManager {
   volatile LONG jpegQuality = 75;
   volatile LONG activeMonitorIndex = 0;
   volatile LONG monitorStatusDirty = 0;
-  volatile LONG useH264 = 0;
+  volatile LONG useH264 = 0; // 0=jpeg, 1=h264, 2=vp9, 3=av1
+  static LONG parseCodecId(const std::string& raw) {
+    std::string c = toLowerAscii(trimAscii(raw));
+    if (c == "h264" || c == "1") return 1;
+    if (c == "vp9" || c == "2") return 2;
+    if (c == "av1" || c == "3") return 3;
+    return 0;
+  }
+  static const char* codecIdToName(LONG id) {
+    if (id == 1) return "h264";
+    if (id == 2) return "vp9";
+    if (id == 3) return "av1";
+    return "jpeg";
+  }
   volatile LONG forceH264Keyframe = 0;
   volatile LONG showRemoteCursor = 1;
   vitrine_h264::WinH264Encoder h264Enc;
@@ -542,9 +555,9 @@ class WinMediaSessionManager {
     InterlockedExchange(&activeMonitorIndex, static_cast<LONG>(std::max<int64_t>(-1, std::min<int64_t>(32, msg.getInt("monitorIndex", 0)))));
     InterlockedExchange(&showRemoteCursor, msg.getBool("showRemoteCursor", true) ? 1L : 0L);
     InterlockedExchange(&monitorStatusDirty, 0);
-    std::string reqCodec = toLowerAscii(trimAscii(msg.getStr("codec", "jpeg")));
-    InterlockedExchange(&useH264, (reqCodec == "h264") ? 1 : 0);
-    InterlockedExchange(&forceH264Keyframe, (reqCodec == "h264") ? 1 : 0);
+    LONG reqCodecId = parseCodecId(msg.getStr("codec", "jpeg"));
+    InterlockedExchange(&useH264, reqCodecId);
+    InterlockedExchange(&forceH264Keyframe, (reqCodecId != 0) ? 1 : 0);
 
     lastFrameHash = 0;
     lastHashW = 0;
@@ -707,8 +720,8 @@ class WinMediaSessionManager {
         int monIdx = static_cast<int>(std::max<int64_t>(-1, std::min<int64_t>(32, msg.getInt("monitorIndex", 0))));
         InterlockedExchange(&activeMonitorIndex, static_cast<LONG>(monIdx));
       } else if (mtype == "set_codec") {
-        std::string c = toLowerAscii(trimAscii(msg.getStr("codec", "jpeg")));
-        InterlockedExchange(&useH264, (c == "h264") ? 1 : 0);
+        LONG cid = parseCodecId(msg.getStr("codec", "jpeg"));
+        InterlockedExchange(&useH264, cid);
         InterlockedExchange(&forceH264Keyframe, 1);
       } else if (mtype == "request_keyframe") {
         InterlockedExchange(&forceKeyFrame, 1);
@@ -734,8 +747,8 @@ class WinMediaSessionManager {
       return;
     }
     if (mtype == "set_codec") {
-      std::string c = toLowerAscii(trimAscii(msg.getStr("codec", "jpeg")));
-      InterlockedExchange(&useH264, (c == "h264") ? 1 : 0);
+      LONG cid = parseCodecId(msg.getStr("codec", "jpeg"));
+      InterlockedExchange(&useH264, cid);
       InterlockedExchange(&forceKeyFrame, 1);
       InterlockedExchange(&forceH264Keyframe, 1);
       if (hWakeEvent) SetEvent(hWakeEvent);
@@ -1814,10 +1827,11 @@ class WinMediaSessionManager {
 
     int qual = static_cast<int>(InterlockedCompareExchange(&jpegQuality, 0, 0));
     int fps = static_cast<int>(InterlockedCompareExchange(&targetFps, 0, 0));
-    bool h264Mode = (InterlockedCompareExchange(&useH264, 0, 0) != 0);
+    LONG codecModeId = InterlockedCompareExchange(&useH264, 0, 0);
     bool forceH264Kf = (InterlockedExchange(&forceH264Keyframe, 0) != 0) || forceKey;
 
-    if (h264Mode) {
+    if (codecModeId >= 1 && codecModeId <= 3) {
+      h264Enc.setCodec(static_cast<vitrine_h264::VideoCodec>(codecModeId));
       double areaRatio = (static_cast<double>(w) * static_cast<double>(h)) / (1920.0 * 1080.0);
       double areaScale = areaRatio > 0.0 ? areaRatio : 1.0;
       for (int i = 0; i < 6; ++i) {
@@ -1825,7 +1839,9 @@ class WinMediaSessionManager {
       }
       areaScale = std::clamp(areaScale, 0.55, 1.80);
       int baseMean = (qual <= 55) ? 950000 : (qual <= 75) ? 2000000 : (qual <= 80) ? 3000000 : 4200000;
-      int meanBps = std::clamp(static_cast<int>(baseMean * areaScale), 450000, 7500000);
+      if (codecModeId == 2) baseMean = static_cast<int>(baseMean * 0.78); // VP9 efficiency
+      if (codecModeId == 3) baseMean = static_cast<int>(baseMean * 0.65); // AV1 efficiency
+      int meanBps = std::clamp(static_cast<int>(baseMean * areaScale), 350000, 7500000);
       int peakBps = std::clamp(static_cast<int>(meanBps * 2.2), meanBps + 300000, 12000000);
       std::vector<vitrine_h264::EncodedH264Sample> samples;
       if (h264Enc.encodeBgra(bgra, w, h, stride, fps, meanBps, forceH264Kf, samples, peakBps)) {
@@ -1847,8 +1863,8 @@ class WinMediaSessionManager {
             pkt.push_back('V'); pkt.push_back('M'); pkt.push_back('F'); pkt.push_back('2');
             pkt.push_back(sidLen);
             pkt.insert(pkt.end(), activeSessionId.data(), activeSessionId.data() + sidLen);
-            pkt.push_back(0x01); // codecId = 1 (H.264 Annex-B)
-            pkt.push_back(smp.isKeyframe ? 0x01 : 0x00);
+            pkt.push_back(static_cast<uint8_t>(smp.codec)); // 1=H.264, 2=VP9, 3=AV1
+            pkt.push_back(static_cast<uint8_t>((smp.isKeyframe ? 0x01 : 0x00) | (smp.isHardware ? 0x02 : 0x00)));
             pkt.push_back(static_cast<uint8_t>((encW >> 8) & 0xFF));
             pkt.push_back(static_cast<uint8_t>(encW & 0xFF));
             pkt.push_back(static_cast<uint8_t>((encH >> 8) & 0xFF));
@@ -1870,7 +1886,7 @@ class WinMediaSessionManager {
         }
         return;
       }
-      // Graceful fallback to JPEG if MF H.264 encoder unavailable on this host (e.g. Server Core)
+      // Graceful fallback to JPEG if MF encoder unavailable on this host (e.g. Server Core)
       if (!h264Enc.lastError.empty()) {
         postStatus(activeSessionId, "h264_fallback", h264Enc.lastError);
       }
@@ -2548,13 +2564,13 @@ class WinMediaSessionManager {
     int curMaxW = static_cast<int>(InterlockedCompareExchange(&targetMaxWidth, 0, 0));
     int curQual = static_cast<int>(InterlockedCompareExchange(&jpegQuality, 0, 0));
     int curMon = static_cast<int>(InterlockedCompareExchange(&activeMonitorIndex, 0, 0));
-    int curH264 = (InterlockedCompareExchange(&useH264, 0, 0) != 0) ? 1 : 0;
+    int curCodecId = static_cast<int>(InterlockedCompareExchange(&useH264, 0, 0));
     int curShowCursor = (InterlockedCompareExchange(&showRemoteCursor, 0, 0) != 0) ? 1 : 0;
     std::wstring cmdLine = L"\"" + std::wstring(exeBuf) + L"\" --media-helper \"" + pipePrefix + L"\" \"" +
         utf8ToWide(sanitizeIdentifier(activeSessionId, "s", 64)) + L"\" \"" +
         utf8ToWide(mode) + L"\" " + utf8ToWide(fmtInt(curFps)) + L" " +
         utf8ToWide(fmtInt(curMaxW)) + L" " + utf8ToWide(fmtInt(curQual)) + L" " +
-        utf8ToWide(fmtInt(curMon)) + L" " + utf8ToWide(fmtInt(curH264)) + L" " +
+        utf8ToWide(fmtInt(curMon)) + L" " + utf8ToWide(fmtInt(curCodecId)) + L" " +
         utf8ToWide(fmtInt(curShowCursor));
     std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
     cmdBuf.push_back(L'\0');
@@ -2624,8 +2640,9 @@ class WinMediaSessionManager {
       return;
     }
 
-    if (InterlockedCompareExchange(&useH264, 0, 0) != 0) {
-      const std::string codecMsg = "{\"type\":\"set_codec\",\"codec\":\"h264\"}";
+    LONG curCodecAfter = InterlockedCompareExchange(&useH264, 0, 0);
+    if (curCodecAfter >= 1 && curCodecAfter <= 3) {
+      const std::string codecMsg = std::string("{\"type\":\"set_codec\",\"codec\":\"") + codecIdToName(curCodecAfter) + "\"}";
       pipeSendPacket(newPipeDn, 3, codecMsg.data(), static_cast<uint32_t>(codecMsg.size()));
     }
     if (InterlockedCompareExchange(&showRemoteCursor, 0, 0) == 0) {
@@ -2723,7 +2740,7 @@ class WinMediaSessionManager {
       int maxW,
       int qual,
       int monIdx = 0,
-      bool initH264 = false,
+      int initCodecId = 0,
       bool initShowCursor = true) {
     enableDpiAwareness();
     WinMediaSessionManager mgr;
@@ -2733,7 +2750,7 @@ class WinMediaSessionManager {
     InterlockedExchange(&mgr.targetMaxWidth, static_cast<LONG>(std::max(640, std::min(3840, maxW))));
     InterlockedExchange(&mgr.jpegQuality, static_cast<LONG>(std::max(30, std::min(95, qual))));
     InterlockedExchange(&mgr.activeMonitorIndex, static_cast<LONG>(std::max(-1, std::min(32, monIdx))));
-    InterlockedExchange(&mgr.useH264, initH264 ? 1 : 0);
+    InterlockedExchange(&mgr.useH264, static_cast<LONG>(std::max(0, std::min(3, initCodecId))));
     InterlockedExchange(&mgr.showRemoteCursor, initShowCursor ? 1 : 0);
     mgr.launchDefaultPending = (mgr.mode == "ghost");
 

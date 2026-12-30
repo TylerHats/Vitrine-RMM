@@ -57,6 +57,8 @@ interface ConnectedAgentSession {
   companionVersion: string;
   protocolVersion: number;
   capabilities: Set<string>;
+  videoEncoders: Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean; backend?: string }>;
+  cpuCores: number;
   connectedAt: number;
   lastPongAt: number;
   cleaned: boolean;
@@ -230,6 +232,14 @@ export class AgentSocketHub {
     mediaHub.registerCapabilityChecker((deviceId, cap) => {
       const s = this.sessions.get(deviceId);
       return Boolean(s && s.capabilities.has(String(cap || '').toLowerCase()));
+    });
+    mediaHub.registerAgentMediaInfoProvider((deviceId) => {
+      const s = this.sessions.get(deviceId);
+      if (!s) return null;
+      return {
+        videoEncoders: s.videoEncoders,
+        cpuCores: s.cpuCores
+      };
     });
     registerConsentPromptSender((deviceId, payload) => this.sendConsentPrompt(deviceId, payload));
     this.heartbeatTimer = setInterval(() => {
@@ -853,6 +863,8 @@ export class AgentSocketHub {
       companionVersion: String(dev.companion_version || '').trim(),
       protocolVersion: Number(dev.agent_protocol_version || 2),
       capabilities: new Set<string>(),
+      videoEncoders: [],
+      cpuCores: Number((dev as any).cpu_cores || 0),
       connectedAt: Date.now(),
       lastPongAt: Date.now(),
       cleaned: false
@@ -926,8 +938,16 @@ export class AgentSocketHub {
               const height = buf.readUInt16BE(9 + sidLen);
               const timestampMs = buf.readUInt32BE(11 + sidLen);
               const payload = buf.subarray(15 + sidLen);
-              if (codecId === 1 && payload.length > 0 && payload.length <= MAX_INCOMING_MEDIA_FRAME_BYTES) {
-                mediaHub.handleAgentH264Frame(sessionId, width, height, (flags & 0x01) !== 0, timestampMs, payload);
+              if (payload.length > 0 && payload.length <= MAX_INCOMING_MEDIA_FRAME_BYTES) {
+                const isKey = (flags & 0x01) !== 0;
+                const isHw = (flags & 0x02) !== 0;
+                if (codecId === 1) {
+                  mediaHub.handleAgentVideoFrame(sessionId, 'h264', width, height, isKey, isHw, timestampMs, payload);
+                } else if (codecId === 2) {
+                  mediaHub.handleAgentVideoFrame(sessionId, 'vp9', width, height, isKey, isHw, timestampMs, payload);
+                } else if (codecId === 3) {
+                  mediaHub.handleAgentVideoFrame(sessionId, 'av1', width, height, isKey, isHw, timestampMs, payload);
+                }
               }
             }
           }
@@ -1093,6 +1113,32 @@ export class AgentSocketHub {
                 if (cleanCap && session.capabilities.size < 64) {
                   session.capabilities.add(cleanCap);
                 }
+              }
+            }
+          }
+          if (Number.isFinite(Number(msg.cpuCores)) && Number(msg.cpuCores) > 0) {
+            session.cpuCores = Math.min(512, Math.floor(Number(msg.cpuCores)));
+          }
+          if (Array.isArray(msg.videoEncoders)) {
+            const parsedEncoders: Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean; backend?: string }> = [];
+            for (const entry of msg.videoEncoders.slice(0, 24)) {
+              if (!entry || typeof entry !== 'object') continue;
+              const c = String((entry as any).codec || '').trim().toLowerCase();
+              if (c !== 'h264' && c !== 'vp9' && c !== 'av1') continue;
+              const hw = Boolean((entry as any).hw);
+              const backend = typeof (entry as any).backend === 'string' ? (entry as any).backend.trim().slice(0, 24) : undefined;
+              parsedEncoders.push({ codec: c, hw, ...(backend ? { backend } : {}) });
+            }
+            if (parsedEncoders.length > 0) {
+              session.videoEncoders = parsedEncoders;
+            }
+          } else if (session.videoEncoders.length === 0) {
+            for (const c of ['h264', 'vp9', 'av1'] as const) {
+              if (session.capabilities.has(`hw_${c}`)) {
+                session.videoEncoders.push({ codec: c, hw: true });
+              }
+              if (session.capabilities.has(c)) {
+                session.videoEncoders.push({ codec: c, hw: false });
               }
             }
           }

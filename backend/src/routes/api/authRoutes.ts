@@ -14,7 +14,8 @@ import {
   resolveOriginFromCustomDomain,
   mapOidcErrorToCode,
   normalizeIdpOAuthError,
-  getOidcStepUpWindowMs
+  getOidcStepUpWindowMs,
+  peekPendingOidcStatePopup
 } from '../../services/auth/oidc.js';
 import { encryptVaultSecret, decryptVaultSecret } from '../../services/vault/index.js';
 import {
@@ -129,7 +130,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
   server.get('/api/auth/status', async (request) => {
     const settings = (db
       .prepare(
-        'SELECT is_onboarded, oobe_completed, oidc_enabled, oidc_issuer_url, oidc_client_id, passkeys_enabled, h264_streaming_enabled, brand_name, brand_logo_url, primary_color, theme_mode, enabled_modules_json FROM settings WHERE id = 1'
+        'SELECT is_onboarded, oobe_completed, oidc_enabled, oidc_issuer_url, oidc_client_id, passkeys_enabled, h264_streaming_enabled, media_hw_accel_mode, media_preferred_codec, brand_name, brand_logo_url, primary_color, theme_mode, enabled_modules_json FROM settings WHERE id = 1'
       )
       .get() || {}) as any;
     const hasOidcConfig = Boolean(
@@ -150,6 +151,8 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       passkeysEnabled: settings.passkeys_enabled === undefined || settings.passkeys_enabled === null ? true : Boolean(settings.passkeys_enabled),
       userPasskeyCount: Number(userPasskeyCount),
       h264StreamingEnabled: settings.h264_streaming_enabled === undefined || settings.h264_streaming_enabled === null ? true : Boolean(settings.h264_streaming_enabled),
+      mediaHwAccelMode: String(settings.media_hw_accel_mode || 'auto'),
+      mediaPreferredCodec: String(settings.media_preferred_codec || 'auto'),
       enabled_modules: parseEnabledModules(settings.enabled_modules_json),
       branding: {
         brand_name: settings.brand_name || 'Vitrine RMM',
@@ -197,18 +200,21 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       error?: string;
       error_description?: string;
     };
+    const isPopup = peekPendingOidcStatePopup(query.state);
+    const errorRedirect = (code: string) =>
+      isPopup ? `/?sso_stepup_popup=1&sso_error=${code}` : `/?sso_error=${code}`;
     if (query.error) {
       const code = normalizeIdpOAuthError(query.error);
       request.log.warn({ idpError: query.error, idpDescription: query.error_description, code }, 'OIDC IdP returned error');
-      return reply.redirect(`/?sso_error=${code}`);
+      return reply.redirect(errorRedirect(code));
     }
     if (!query.code || !query.state) {
-      return reply.redirect('/?sso_error=missing_code');
+      return reply.redirect(errorRedirect('missing_code'));
     }
     const cookies = parseCookies(request.headers.cookie);
     const cookieState = cookies.vitrine_oidc_state || '';
     if (!cookieState || !constantTimeEquals(cookieState, query.state)) {
-      return reply.redirect('/?sso_error=invalid_state');
+      return reply.redirect(errorRedirect('invalid_state'));
     }
     try {
       const result = await completeOidcCallbackDetailed({ code: query.code, state: query.state });
@@ -216,7 +222,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
         // The step-up must land in the same browser session that asked for it.
         const current = extractAuthContext(request);
         if (!current || !result.sessionTokenHash || current.tokenHash !== result.sessionTokenHash) {
-          return reply.redirect('/?sso_error=stepup_session_changed');
+          return reply.redirect(errorRedirect('stepup_session_changed'));
         }
         const until = new Date(Date.now() + getOidcStepUpWindowMs()).toISOString();
         db.prepare('UPDATE auth_sessions SET mfa_verified_until = ?, oidc_id_token = ? WHERE token_hash = ?').run(
@@ -225,13 +231,18 @@ export function registerAuthRoutes(server: FastifyInstance): void {
           current.tokenHash
         );
         const target = new URL(sanitizeReturnPath(result.returnTo), 'https://vitrine.invalid');
+        if (result.popup || isPopup) {
+          target.searchParams.set('sso_stepup_popup', '1');
+        }
         target.searchParams.set('sso_stepup', 'done');
         const safeLocation =
           target.origin === 'https://vitrine.invalid' &&
           target.pathname.startsWith('/') &&
           !target.pathname.startsWith('//')
             ? `${target.pathname}${target.search}`
-            : '/?sso_stepup=done';
+            : result.popup || isPopup
+              ? '/?sso_stepup_popup=1&sso_stepup=done'
+              : '/?sso_stepup=done';
         return reply.redirect(safeLocation);
       }
       const user = result.user;
@@ -258,7 +269,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
     } catch (err: any) {
       const code = mapOidcErrorToCode(err);
       request.log.warn({ err, code }, 'OIDC callback failed');
-      return reply.redirect(`/?sso_error=${code}`);
+      return reply.redirect(errorRedirect(code));
     }
   });
 
@@ -422,20 +433,25 @@ export function registerAuthRoutes(server: FastifyInstance): void {
 
   // Live re-authentication with the identity provider before a sensitive action (SSO sessions).
   server.get('/api/auth/oidc/step-up', async (request, reply) => {
+    const q = (request.query || {}) as { returnTo?: string; popup?: string };
+    const isPopup = q.popup === '1' || String(q.returnTo || '').includes('sso_stepup_popup=1');
+    const errorRedirect = (code: string) =>
+      isPopup ? `/?sso_stepup_popup=1&sso_error=${code}` : `/?sso_error=${code}`;
     const auth = request.auth;
     if (!auth || auth.authMethod !== 'oidc') {
-      return reply.redirect('/?sso_error=stepup_sso_only');
+      return reply.redirect(errorRedirect('stepup_sso_only'));
     }
     const rate = checkRateLimit(`oidc-stepup:${auth.user.id}`, 10, 5 * 60_000);
     if (!rate.allowed) {
-      return reply.redirect('/?sso_error=rate_limited');
+      return reply.redirect(errorRedirect('rate_limited'));
     }
-    const q = (request.query || {}) as { returnTo?: string };
     try {
       const redirectUrl = await createOidcAuthorizationRedirect(request, {
         sessionTokenHash: auth.tokenHash,
         userId: auth.user.id,
-        returnTo: sanitizeReturnPath(q.returnTo)
+        returnTo: sanitizeReturnPath(q.returnTo),
+        popup: isPopup,
+        loginHint: auth.user.email || auth.user.username
       });
       const stateParam = new URL(redirectUrl).searchParams.get('state') || '';
       const isSecure = shouldUseSecureCookie(request);
@@ -446,7 +462,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
     } catch (err: any) {
       const code = mapOidcErrorToCode(err);
       request.log.warn({ err, code }, 'OIDC step-up initiation failed');
-      return reply.redirect(`/?sso_error=${code}`);
+      return reply.redirect(errorRedirect(code));
     }
   });
 

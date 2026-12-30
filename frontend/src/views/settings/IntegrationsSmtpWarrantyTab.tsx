@@ -339,6 +339,29 @@ export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabPr
             {oidcTestResult}
           </div>
         )}
+        <div
+          style={{
+            marginTop: '0.85rem',
+            padding: '0.75rem 0.95rem',
+            borderRadius: '8px',
+            background: 'rgba(56, 189, 248, 0.08)',
+            border: '1px solid rgba(56, 189, 248, 0.28)',
+            fontSize: '0.76rem',
+            color: 'var(--text-muted)',
+            lineHeight: 1.5
+          }}
+        >
+          <strong style={{ color: 'var(--text-main)' }}>MFA-Only Step-Up (Authentik / Duo / Passkey):</strong>{' '}
+          By default, SSO step-up opens a small verification popup and asks your provider to re-check your identity. In Authentik, bind a dedicated Authentication Flow to the Vitrine OAuth2 Provider to skip username/password when already signed in and jump straight to Duo/TOTP/Passkey (or pass through immediately if no MFA device is enrolled).{' '}
+          <a
+            href="https://github.com/TylerHats/Vitrine-RMM/wiki/Installation-and-Setup#authentik-mfa-only-step-up-authentication"
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{ color: 'var(--primary)', textDecoration: 'underline' }}
+          >
+            View Authentik Step-Up Setup Guide in Wiki ↗
+          </a>
+        </div>
         <SsoRoleMappingSection requestMfaRetry={requestMfaRetry} />
       </div>
 

@@ -3,6 +3,7 @@ import { ShieldCheck, Lock, AlertCircle, X, Check, KeyRound } from 'lucide-react
 import { verifyMfa, getPasskeyStepUpOptions, verifyPasskeyStepUp } from '../services/api.js';
 import { requestJson } from '../services/api/client.js';
 import { authenticatePasskeyInBrowser, isWebAuthnSupported } from '../utils/webauthn.js';
+import { formatSsoErrorCode } from '../utils/ssoErrors.js';
 
 interface MfaChallengeModalProps {
   isOpen: boolean;
@@ -84,38 +85,69 @@ const MfaChallengeModalDialog: React.FC<Omit<MfaChallengeModalProps, 'isOpen'>> 
   useEffect(() => {
     if (!waitingForSso) return;
     let pollInFlight = false;
+    let settled = false;
+    const finishOk = () => {
+      if (settled) return;
+      settled = true;
+      window.clearInterval(timer);
+      try {
+        popupRef.current?.close();
+      } catch {
+        // The pop-up may already be closed or on another origin.
+      }
+      setWaitingForSso(false);
+      onSuccess();
+      onClose();
+    };
+    const finishErr = (message: string) => {
+      if (settled) return;
+      settled = true;
+      window.clearInterval(timer);
+      try {
+        popupRef.current?.close();
+      } catch {
+        // Ignore close error
+      }
+      setWaitingForSso(false);
+      setError(message);
+    };
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as { type?: string; ok?: boolean; errorCode?: string | null } | null;
+      if (!data || data.type !== 'vitrine_sso_stepup') return;
+      if (data.ok) {
+        finishOk();
+      } else {
+        finishErr(formatSsoErrorCode(data.errorCode));
+      }
+    };
+    window.addEventListener('message', onMessage);
     const timer = window.setInterval(async () => {
-      if (pollInFlight) return;
+      if (pollInFlight || settled) return;
       pollInFlight = true;
       try {
         const st = await requestJson<{ mfaVerified?: boolean }>('/auth/status', { suppressAuthEvent: true });
         if (st.mfaVerified) {
-          window.clearInterval(timer);
-          try {
-            popupRef.current?.close();
-          } catch {
-            // The pop-up may already be closed or on another origin.
-          }
-          setWaitingForSso(false);
-          onSuccess();
-          onClose();
+          finishOk();
         } else if (popupRef.current && popupRef.current.closed) {
-          window.clearInterval(timer);
-          setWaitingForSso(false);
-          setError('The sign-in window was closed before you finished. Try again.');
+          finishErr('The sign-in window was closed before you finished. Try again.');
         }
       } catch {
         // Network hiccup: keep polling until the pop-up closes.
       } finally {
         pollInFlight = false;
       }
-    }, 1500);
-    return () => window.clearInterval(timer);
+    }, 1200);
+    return () => {
+      settled = true;
+      window.removeEventListener('message', onMessage);
+      window.clearInterval(timer);
+    };
   }, [waitingForSso, onSuccess, onClose]);
 
   const startSsoStepUp = () => {
     setError(null);
-    const url = `/api/auth/oidc/step-up?returnTo=${encodeURIComponent('/?sso_stepup_popup=1')}`;
+    const url = `/api/auth/oidc/step-up?popup=1&returnTo=${encodeURIComponent('/?sso_stepup_popup=1')}`;
     const w = window.open(url, 'vitrine-sso-stepup', 'width=520,height=720');
     if (!w) {
       // Pop-ups blocked: do it in this tab and come back here afterwards.

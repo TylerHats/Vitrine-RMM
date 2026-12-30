@@ -699,6 +699,9 @@ export interface Settings {
   last_audit_anchor_status?: string | null;
   passkeys_enabled?: number | boolean;
   h264_streaming_enabled?: number | boolean;
+  media_hw_accel_mode?: 'auto' | 'disabled' | 'vaapi' | 'nvenc' | 'qsv';
+  media_preferred_codec?: 'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg';
+  oidc_stepup_acr_values?: string;
   scim_enabled?: number | boolean;
   scim_token_configured?: boolean;
   scim_token_prefix?: string | null;
@@ -1471,6 +1474,8 @@ export interface AuthStatusResponse {
   passkeysEnabled?: boolean;
   userPasskeyCount?: number;
   h264StreamingEnabled?: boolean;
+  mediaHwAccelMode?: string;
+  mediaPreferredCodec?: string;
   enabled_modules?: Record<string, boolean>;
   branding: {
     brand_name: string;

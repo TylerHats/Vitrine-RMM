@@ -20,6 +20,7 @@ import {
   Send
 } from 'lucide-react';
 import { Settings } from '../types/index.js';
+import { HwAccelTestCard } from './HwAccelTestCard.js';
 import {
   updateSettings,
   uploadBrandLogo,
@@ -82,7 +83,8 @@ Content-Type: multipart/form-data; name="file"
     bullets: [
       'Local First-Boot Access: During initial guided setup, access Vitrine directly via http://localhost:8080 or your LAN IP.',
       'Option A (Reverse Proxy Handles TLS — Recommended): If using Nginx, Nginx Proxy Manager, Caddy, Traefik, or Cloudflare Tunnel in front of Vitrine, pass WebSocket Upgrade headers and increase proxy_read_timeout so live PTY shells and KVM streams do not drop every 60 seconds.',
-      'Option B (External Let\'s Encrypt / ACME Certificates): Terminate TLS with Caddy/Traefik/Certbot and supply the issued certificate paths in your container or reverse proxy.'
+      'Option B (External Let\'s Encrypt / ACME Certificates): Terminate TLS with Caddy/Traefik/Certbot and supply the issued certificate paths in your container or reverse proxy.',
+      'Optional GPU Hardware Acceleration: Test Intel, AMD, or NVIDIA encoding below (or later in Settings → Agents & Signing). Live streams relay with zero transcoding even without a GPU.'
     ],
     codeSnippet: `# Critical Reverse Proxy Headers for Vitrine WebSockets:
 proxy_http_version 1.1;
@@ -110,6 +112,7 @@ From: alerts@yourdomain.com`
     subtitle: 'Securing technician logins and scheduling automated self-restoring backups',
     bullets: [
       'OpenID Connect (Authentik / Entra ID / Okta): Create an OAuth2/OIDC Provider with Redirect URI https://rmm.yourdomain.com/api/auth/oidc/callback.',
+      'MFA-Only Step-Up (Authentik): Bind a dedicated Authentication Flow to the Vitrine provider to jump straight to Duo/TOTP/Passkey during step-up without re-entering username/password (see Wiki: Installation-and-Setup#authentik-mfa-only-step-up-authentication).',
       'Unified Self-Backup System: Every scheduled or pre-update backup bundles vitrine.db, the AES-256 LAPS vault, branding logos, and a schema version manifest into data/backups/.'
     ],
     codeSnippet: `# OIDC Redirect URI to register in Authentik / Keycloak / Entra ID:
@@ -1081,6 +1084,14 @@ ingress:
                 >
                   {getGeneratedProxyConfig()}
                 </pre>
+              </div>
+
+              <div style={{ marginTop: '0.85rem' }}>
+                <HwAccelTestCard
+                  compact
+                  formData={formData}
+                  updateFormField={(key, val) => setFormData((prev) => ({ ...prev, [key]: val }))}
+                />
               </div>
             </div>
           )}

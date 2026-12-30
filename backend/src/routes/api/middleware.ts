@@ -237,6 +237,9 @@ export function sanitizeSettingsRowForResponse(row: any): any {
   delete copy.scim_token_hash;
   copy.passkeys_enabled = row.passkeys_enabled === undefined || row.passkeys_enabled === null ? true : Boolean(row.passkeys_enabled);
   copy.h264_streaming_enabled = row.h264_streaming_enabled === undefined || row.h264_streaming_enabled === null ? true : Boolean(row.h264_streaming_enabled);
+  copy.media_hw_accel_mode = String(row.media_hw_accel_mode || 'auto');
+  copy.media_preferred_codec = String(row.media_preferred_codec || 'auto');
+  copy.oidc_stepup_acr_values = String(row.oidc_stepup_acr_values || '');
   copy.meshcentral_connected = 0;
   copy.backup_key_acknowledged = Boolean(copy.backup_key_acknowledged);
   copy.enabled_modules = parseEnabledModules(copy.enabled_modules_json);

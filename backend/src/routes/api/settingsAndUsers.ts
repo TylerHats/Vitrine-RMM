@@ -117,6 +117,8 @@ const UI_SAFE_SETTINGS_KEYS = [
   'enabled_modules',
   'enabled_modules_json',
   'h264_streaming_enabled',
+  'media_hw_accel_mode',
+  'media_preferred_codec',
   'is_onboarded',
   'oobe_completed',
   'update_notify_webui',
@@ -1058,6 +1060,9 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         tls_cert_pin_backup_sha256 = COALESCE(?, tls_cert_pin_backup_sha256),
         passkeys_enabled = COALESCE(?, passkeys_enabled),
         h264_streaming_enabled = COALESCE(?, h264_streaming_enabled),
+        media_hw_accel_mode = COALESCE(?, media_hw_accel_mode),
+        media_preferred_codec = COALESCE(?, media_preferred_codec),
+        oidc_stepup_acr_values = COALESCE(?, oidc_stepup_acr_values),
         updated_at = CURRENT_TIMESTAMP
       WHERE id = 1
     `).run(
@@ -1203,7 +1208,16 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       normalizedPrimaryPin,
       normalizedBackupPin,
       body.passkeys_enabled != null ? (body.passkeys_enabled ? 1 : 0) : null,
-      body.h264_streaming_enabled != null ? (body.h264_streaming_enabled ? 1 : 0) : null
+      body.h264_streaming_enabled != null ? (body.h264_streaming_enabled ? 1 : 0) : null,
+      body.media_hw_accel_mode !== undefined &&
+        ['auto', 'disabled', 'vaapi', 'nvenc', 'qsv'].includes(String(body.media_hw_accel_mode).trim().toLowerCase())
+        ? String(body.media_hw_accel_mode).trim().toLowerCase()
+        : null,
+      body.media_preferred_codec !== undefined &&
+        ['auto', 'h264', 'vp9', 'av1', 'jpeg'].includes(String(body.media_preferred_codec).trim().toLowerCase())
+        ? String(body.media_preferred_codec).trim().toLowerCase()
+        : null,
+      body.oidc_stepup_acr_values !== undefined ? String(body.oidc_stepup_acr_values || '').trim().slice(0, 256) : null
     );
 
     amtMpsServer.syncFromDatabase();
@@ -1284,11 +1298,12 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
   });
   // SSO group / claim -> role mapping (Settings > SSO)
   const ssoSettingsPayload = () => {
-    const row = (db.prepare('SELECT oidc_rp_logout_enabled, oidc_jit_enabled FROM settings WHERE id = 1').get() || {}) as any;
+    const row = (db.prepare('SELECT oidc_rp_logout_enabled, oidc_jit_enabled, oidc_stepup_acr_values FROM settings WHERE id = 1').get() || {}) as any;
     return {
       ...getOidcRoleMappingConfig(),
       rpLogoutEnabled: row.oidc_rp_logout_enabled !== 0,
       jitEnabled: Boolean(row.oidc_jit_enabled),
+      stepUpAcrValues: String(row.oidc_stepup_acr_values || ''),
       stepUpWindowMinutes: Math.round(getOidcStepUpWindowMs() / 60000),
       stepUpMinMinutes: OIDC_STEPUP_MIN_MIN,
       stepUpMaxMinutes: OIDC_STEPUP_MAX_MIN,
@@ -1312,6 +1327,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       rpLogoutEnabled?: boolean;
       jitEnabled?: boolean;
       stepUpWindowMinutes?: number;
+      stepUpAcrValues?: string;
     };
     const before = ssoSettingsPayload();
     let rules = before.rules;
@@ -1331,9 +1347,11 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     const enabled = body.enabled !== undefined ? Boolean(body.enabled) : before.enabled;
     const noMatch = body.noMatch === 'deny' ? 'deny' : body.noMatch === 'keep' ? 'keep' : before.noMatch;
     const jit = body.jitEnabled !== undefined ? Boolean(body.jitEnabled) : before.jitEnabled;
+    const acrValues =
+      body.stepUpAcrValues !== undefined ? String(body.stepUpAcrValues || '').trim().slice(0, 256) : before.stepUpAcrValues;
     db.prepare(
-      'UPDATE settings SET oidc_role_mapping_enabled = ?, oidc_role_mapping_json = ?, oidc_role_mapping_no_match = ?, oidc_rp_logout_enabled = COALESCE(?, oidc_rp_logout_enabled), oidc_jit_enabled = ?, oidc_stepup_window_min = ? WHERE id = 1'
-    ).run(enabled ? 1 : 0, JSON.stringify(rules), noMatch, body.rpLogoutEnabled === undefined ? null : body.rpLogoutEnabled ? 1 : 0, jit ? 1 : 0, windowMin);
+      'UPDATE settings SET oidc_role_mapping_enabled = ?, oidc_role_mapping_json = ?, oidc_role_mapping_no_match = ?, oidc_rp_logout_enabled = COALESCE(?, oidc_rp_logout_enabled), oidc_jit_enabled = ?, oidc_stepup_window_min = ?, oidc_stepup_acr_values = ? WHERE id = 1'
+    ).run(enabled ? 1 : 0, JSON.stringify(rules), noMatch, body.rpLogoutEnabled === undefined ? null : body.rpLogoutEnabled ? 1 : 0, jit ? 1 : 0, windowMin, acrValues);
     const audit = (action: string, details: string) =>
       db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, ?, ?)`).run(`aud-sso-${crypto.randomUUID()}`, getActorUsername(request), action, details);
     audit('SSO Role Mapping Updated', `Mapping ${enabled ? 'on' : 'off'}, ${rules.length} rule(s), no match: ${noMatch}.`);

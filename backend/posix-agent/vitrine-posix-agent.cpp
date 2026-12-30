@@ -442,19 +442,29 @@ int main(int argc, char* argv[]) {
 #else
             "linux";
 #endif
-          bool hasH264Cap =
-#ifdef __APPLE__
-            true;
-#else
-            (::access("/usr/bin/ffmpeg", X_OK) == 0 ||
-             ::access("/usr/local/bin/ffmpeg", X_OK) == 0 ||
-             ::access("/bin/ffmpeg", X_OK) == 0);
-#endif
+          auto encs = vitrine_posix::PosixMediaManager::probeVideoEncoders(baseDir);
+          long cpuCores = ::sysconf(_SC_NPROCESSORS_ONLN);
+          if (cpuCores < 1) cpuCores = 1;
           std::string capsJson = "[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\",\"key_tap\"";
-          if (hasH264Cap) capsJson += ",\"h264\"";
+          bool addedH264 = false, addedVp9 = false, addedAv1 = false;
+          bool addedHwH264 = false, addedHwVp9 = false, addedHwAv1 = false;
+          std::string encsJson = "[";
+          for (size_t ei = 0; ei < encs.size(); ++ei) {
+            const auto& e = encs[ei];
+            if (ei > 0) encsJson += ",";
+            encsJson += "{\"codec\":\"" + e.codec + "\",\"hw\":" + (e.hw ? "true" : "false") + ",\"backend\":\"" + e.ffmpegEnc + "\"}";
+            if (e.codec == "h264" && !addedH264) { capsJson += ",\"h264\""; addedH264 = true; }
+            if (e.codec == "vp9" && !addedVp9) { capsJson += ",\"vp9\""; addedVp9 = true; }
+            if (e.codec == "av1" && !addedAv1) { capsJson += ",\"av1\""; addedAv1 = true; }
+            if (e.codec == "h264" && e.hw && !addedHwH264) { capsJson += ",\"hw_h264\""; addedHwH264 = true; }
+            if (e.codec == "vp9" && e.hw && !addedHwVp9) { capsJson += ",\"hw_vp9\""; addedHwVp9 = true; }
+            if (e.codec == "av1" && e.hw && !addedHwAv1) { capsJson += ",\"hw_av1\""; addedHwAv1 = true; }
+          }
           capsJson += "]";
+          encsJson += "]";
           ws.sendText("{\"type\":\"hello\",\"variant\":\"" + vitrine_posix::jsonEscape(variantStr) +
-                      "\",\"osType\":\"" + osTag + "\",\"version\":\"3.6.1-posix\",\"trayVersion\":\"3.6.1\",\"protocolVersion\":3,\"capabilities\":" + capsJson + "}");
+                      "\",\"osType\":\"" + osTag + "\",\"version\":\"3.6.1-posix\",\"trayVersion\":\"3.6.1\",\"protocolVersion\":3,\"cpuCores\":" +
+                      std::to_string(cpuCores) + ",\"capabilities\":" + capsJson + ",\"videoEncoders\":" + encsJson + "}");
 
           bool fullInv = (checkinCount % 24 == 0);
           checkinCount++;

@@ -384,9 +384,22 @@ class PosixMediaManager {
   std::atomic<int> selectedMonitorIndex{-1};
   std::atomic<bool> monitorSwitchRequested{false};
   std::atomic<bool> macQualityUpdateRequested{false};
-  std::atomic<bool> useH264{false};
+  std::atomic<int> activeCodecId{0}; // 0=jpeg, 1=h264, 2=vp9, 3=av1
   std::atomic<bool> forceH264Keyframe{false};
   std::atomic<bool> showRemoteCursor{true};
+  static int parsePosixCodecId(const std::string& raw) {
+    std::string c = toLowerAscii(trimStr(raw));
+    if (c == "h264" || c == "1") return 1;
+    if (c == "vp9" || c == "2") return 2;
+    if (c == "av1" || c == "3") return 3;
+    return 0;
+  }
+  static const char* posixCodecIdToName(int cid) {
+    if (cid == 1) return "h264";
+    if (cid == 2) return "vp9";
+    if (cid == 3) return "av1";
+    return "jpeg";
+  }
   std::atomic<uint32_t> macMouseButtons_{0};
   std::atomic<bool> blockUserInput{false};
   std::atomic<bool> blankUserScreen{false};
@@ -465,7 +478,7 @@ class PosixMediaManager {
     selectedMonitorIndex.store(static_cast<int>(std::max<int64_t>(-1, std::min<int64_t>(32, msg.getInt("monitorIndex", -1)))));
     monitorSwitchRequested.store(false);
     macQualityUpdateRequested.store(false);
-    useH264.store(toLowerAscii(trimStr(msg.getStr("codec", "jpeg"))) == "h264");
+    activeCodecId.store(parsePosixCodecId(msg.getStr("codec", "jpeg")));
     forceH264Keyframe.store(true);
     showRemoteCursor.store(msg.getBool("showRemoteCursor", true));
     blockUserInput.store(false);
@@ -527,8 +540,7 @@ class PosixMediaManager {
       return;
     }
     if (mtype == "set_codec") {
-      std::string c = toLowerAscii(trimStr(msg.getStr("codec", "jpeg")));
-      useH264.store(c == "h264");
+      activeCodecId.store(parsePosixCodecId(msg.getStr("codec", "jpeg")));
       forceH264Keyframe.store(true);
       macQualityUpdateRequested.store(true);
       return;
@@ -1128,23 +1140,160 @@ finally:
     wsPtr->sendBinary(pkt.data(), pkt.size());
   }
 
-  void sendH264Pkt(
+ public:
+  struct PosixVideoEncoderCap {
+    std::string codec;        // "h264" | "vp9" | "av1"
+    bool hw = false;
+    std::string ffmpegEnc;
+    std::string vaapiDevice;
+    std::string ffmpegBin;
+  };
+
+  static std::vector<PosixVideoEncoderCap> probeVideoEncoders(const std::string& baseDir = "") {
+    static std::mutex probeMtx;
+    static bool probed = false;
+    static std::vector<PosixVideoEncoderCap> cached;
+    std::lock_guard<std::mutex> lk(probeMtx);
+    if (probed) return cached;
+    probed = true;
+#ifdef __APPLE__
+    cached.push_back({"h264", true, "videotoolbox", "", ""});
+    return cached;
+#else
+    std::string ffBin;
+    if (!baseDir.empty()) {
+      std::string packFf = baseDir + "/codecs/ffmpeg";
+      if (::access(packFf.c_str(), X_OK) == 0) ffBin = packFf;
+    }
+    if (ffBin.empty()) ffBin = findBinaryInPath({"ffmpeg"});
+    if (ffBin.empty()) return cached;
+
+    auto runCapture = [](const std::vector<std::string>& args, int timeoutMs) -> std::pair<int, std::string> {
+      int pOut[2]{-1, -1};
+      if (::pipe(pOut) != 0) return {-1, ""};
+      setFdCloexec(pOut[0]); setFdCloexec(pOut[1]);
+      pid_t pid = ::fork();
+      if (pid == 0) {
+        ::dup2(pOut[1], STDOUT_FILENO);
+        int dn = ::open("/dev/null", O_RDWR);
+        if (dn >= 0) ::dup2(dn, STDERR_FILENO);
+        closeAllFdsFrom(STDERR_FILENO + 1);
+        std::vector<char*> argv;
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        ::execv(argv[0], argv.data());
+        ::_exit(127);
+      }
+      ::close(pOut[1]);
+      if (pid < 0) { ::close(pOut[0]); return {-1, ""}; }
+      std::string out;
+      char buf[4096];
+      auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+      while (std::chrono::steady_clock::now() < deadline) {
+        struct pollfd pfd{pOut[0], POLLIN | POLLHUP | POLLERR, 0};
+        int pr = ::poll(&pfd, 1, 100);
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+          ssize_t n = ::read(pOut[0], buf, sizeof(buf));
+          if (n <= 0) break;
+          if (out.size() < 262144) out.append(buf, static_cast<size_t>(n));
+        } else if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR))) {
+          break;
+        }
+      }
+      ::close(pOut[0]);
+      int status = 0;
+      pid_t wr = ::waitpid(pid, &status, WNOHANG);
+      if (wr == 0) {
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, &status, 0);
+        return {-1, out};
+      }
+      return {(WIFEXITED(status) ? WEXITSTATUS(status) : -1), out};
+    };
+
+    auto encRes = runCapture({ffBin, "-hide_banner", "-encoders"}, 4000);
+    if (encRes.first != 0) return cached;
+    auto hasEnc = [&](const char* name) {
+      return encRes.second.find(std::string(" ") + name + " ") != std::string::npos;
+    };
+
+    std::string vaapiDev;
+    for (int i = 128; i <= 135; ++i) {
+      std::string cand = "/dev/dri/renderD" + std::to_string(i);
+      if (::access(cand.c_str(), R_OK | W_OK) == 0) {
+        vaapiDev = cand;
+        break;
+      }
+    }
+    bool hasNvidiaDev = (::access("/dev/nvidia0", R_OK | W_OK) == 0);
+    long cpuCores = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (cpuCores < 1) cpuCores = 1;
+
+    auto testHwEnc = [&](const char* enc, bool isVaapi) -> bool {
+      std::vector<std::string> a = {ffBin, "-hide_banner", "-loglevel", "error"};
+      if (isVaapi && !vaapiDev.empty()) {
+        a.push_back("-vaapi_device");
+        a.push_back(vaapiDev);
+      }
+      a.insert(a.end(), {"-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1", "-frames:v", "1"});
+      if (isVaapi) {
+        a.insert(a.end(), {"-vf", "format=nv12,hwupload"});
+      } else {
+        a.insert(a.end(), {"-pix_fmt", "yuv420p"});
+      }
+      a.insert(a.end(), {"-c:v", enc, "-f", "null", "-"});
+      return runCapture(a, 3500).first == 0;
+    };
+
+    struct Spec { const char* codec; const char* enc; bool hw; bool vaapi; bool nv; };
+    const Spec specs[] = {
+        {"h264", "h264_nvenc", true, false, true},
+        {"h264", "h264_vaapi", true, true, false},
+        {"h264", "h264_qsv", true, false, false},
+        {"h264", "libx264", false, false, false},
+        {"vp9", "vp9_vaapi", true, true, false},
+        {"vp9", "vp9_qsv", true, false, false},
+        {"vp9", "libvpx-vp9", false, false, false},
+        {"av1", "av1_nvenc", true, false, true},
+        {"av1", "av1_vaapi", true, true, false},
+        {"av1", "av1_qsv", true, false, false},
+        {"av1", "libsvtav1", false, false, false},
+    };
+    for (const auto& s : specs) {
+      if (!hasEnc(s.enc)) continue;
+      if (std::string(s.enc) == "libsvtav1" && cpuCores < 4) continue;
+      if (s.hw) {
+        if (s.nv && !hasNvidiaDev) continue;
+        if (s.vaapi && vaapiDev.empty()) continue;
+        if (!s.nv && !s.vaapi && vaapiDev.empty()) continue;
+        if (!testHwEnc(s.enc, s.vaapi)) continue;
+      }
+      cached.push_back({s.codec, s.hw, s.enc, s.vaapi ? vaapiDev : "", ffBin});
+    }
+    return cached;
+#endif
+  }
+
+ private:
+  void sendVideoPkt(
       const std::string& sid,
-      const uint8_t* annexBData,
-      size_t annexBLen,
+      uint8_t codecId,
+      const uint8_t* frameData,
+      size_t frameLen,
       int w,
       int h,
       bool isKey,
+      bool isHw,
       uint32_t tsMs) {
-    if (!wsPtr || !wsPtr->connected.load() || !annexBData || annexBLen == 0 || sid.empty()) return;
+    if (!wsPtr || !wsPtr->connected.load() || !frameData || frameLen == 0 || sid.empty()) return;
     uint8_t sidLen = static_cast<uint8_t>(std::min<size_t>(200, sid.size()));
     std::vector<uint8_t> pkt;
-    pkt.reserve(15 + sidLen + annexBLen);
+    pkt.reserve(15 + sidLen + frameLen);
     pkt.push_back('V'); pkt.push_back('M'); pkt.push_back('F'); pkt.push_back('2');
     pkt.push_back(sidLen);
     pkt.insert(pkt.end(), sid.data(), sid.data() + sidLen);
-    pkt.push_back(1);  // codecId = 1 (H.264 Annex-B)
-    pkt.push_back(isKey ? 0x01 : 0x00);
+    pkt.push_back(codecId);  // 1=H.264, 2=VP9, 3=AV1
+    pkt.push_back(static_cast<uint8_t>((isKey ? 0x01 : 0x00) | (isHw ? 0x02 : 0x00)));
     pkt.push_back(static_cast<uint8_t>((w >> 8) & 0xFF));
     pkt.push_back(static_cast<uint8_t>(w & 0xFF));
     pkt.push_back(static_cast<uint8_t>((h >> 8) & 0xFF));
@@ -1153,12 +1302,23 @@ finally:
     pkt.push_back(static_cast<uint8_t>((tsMs >> 16) & 0xFF));
     pkt.push_back(static_cast<uint8_t>((tsMs >> 8) & 0xFF));
     pkt.push_back(static_cast<uint8_t>(tsMs & 0xFF));
-    pkt.insert(pkt.end(), annexBData, annexBData + annexBLen);
+    pkt.insert(pkt.end(), frameData, frameData + frameLen);
     wsPtr->sendBinary(pkt.data(), pkt.size());
   }
 
+  void sendH264Pkt(
+      const std::string& sid,
+      const uint8_t* annexBData,
+      size_t annexBLen,
+      int w,
+      int h,
+      bool isKey,
+      uint32_t tsMs) {
+    sendVideoPkt(sid, 1, annexBData, annexBLen, w, h, isKey, false, tsMs);
+  }
+
 #ifndef __APPLE__
-  // Runtime ffmpeg child-process H.264 encoder for X11 (zero static lib dependencies)
+  // Runtime ffmpeg child-process multi-codec encoder (H.264 / VP9 / AV1) with Intel/AMD/NVIDIA HW accel
   struct PosixFfmpegH264Pipe {
     pid_t pid = -1;
     int inFd = -1;
@@ -1166,6 +1326,8 @@ finally:
     int width = 0;
     int height = 0;
     int fps = 12;
+    int codecId = 1;
+    bool activeHw = false;
     std::atomic<bool> failed{false};
     std::atomic<bool> stopReader{false};
     std::thread readerThread;
@@ -1186,20 +1348,44 @@ finally:
     }
 
     template <typename SendFn>
-    bool ensureStarted(int w, int h, int targetFps, bool forceReset, SendFn&& onAu) {
+    bool ensureStarted(int w, int h, int targetFps, bool forceReset, SendFn&& onAu, int reqCodecId = 1) {
       w = (w + 1) & ~1;
       h = (h + 1) & ~1;
       if (w < 16 || h < 16) return false;
       targetFps = std::max(2, std::min(30, targetFps));
-      if (!forceReset && !failed.load() && pid > 0 && inFd >= 0 && width == w && height == h && fps == targetFps) {
+      if (!forceReset && !failed.load() && pid > 0 && inFd >= 0 && width == w && height == h && fps == targetFps && codecId == reqCodecId) {
         return true;
       }
       close();
-      std::string ff = findBinaryInPath({"ffmpeg"});
+      const char* reqName = posixCodecIdToName(reqCodecId);
+      std::string chosenEnc = (reqCodecId == 1) ? "libx264" : (reqCodecId == 2) ? "libvpx-vp9" : "libsvtav1";
+      std::string vaapiDev;
+      std::string ff;
+      bool chosenHw = false;
+      auto probed = probeVideoEncoders();
+      bool foundMatch = false;
+      for (const auto& e : probed) {
+        if (e.codec == reqName) {
+          chosenEnc = e.ffmpegEnc;
+          vaapiDev = e.vaapiDevice;
+          ff = e.ffmpegBin;
+          chosenHw = e.hw;
+          foundMatch = true;
+          break;
+        }
+      }
+      if (!foundMatch && reqCodecId != 1) {
+        failed.store(true);
+        return false;
+      }
+      if (ff.empty()) {
+        ff = findBinaryInPath({"ffmpeg"});
+      }
       if (ff.empty()) {
         failed.store(true);
         return false;
       }
+
       int pIn[2]{-1, -1};
       int pOut[2]{-1, -1};
       if (::pipe(pIn) != 0 || ::pipe(pOut) != 0) {
@@ -1213,6 +1399,52 @@ finally:
 
       std::string sizeStr = std::to_string(w) + "x" + std::to_string(h);
       std::string fpsStr = std::to_string(targetFps);
+      int gop = std::max(60, std::min(450, targetFps * 15));
+      std::string gopStr = std::to_string(gop);
+      std::string x264Params = "aud=1:keyint=" + gopStr + ":min-keyint=" + gopStr + ":scenecut=0:repeat-headers=1:annexb=1";
+      bool isIvf = (reqCodecId == 2 || reqCodecId == 3);
+
+      std::vector<std::string> ffArgs;
+      ffArgs.push_back(ff);
+      ffArgs.push_back("-loglevel"); ffArgs.push_back("error");
+      if (!vaapiDev.empty()) {
+        ffArgs.push_back("-vaapi_device"); ffArgs.push_back(vaapiDev);
+      }
+      ffArgs.insert(ffArgs.end(), {
+          "-f", "rawvideo", "-pix_fmt", "bgra",
+          "-s", sizeStr, "-r", fpsStr, "-i", "pipe:0"});
+      if (!vaapiDev.empty()) {
+        ffArgs.insert(ffArgs.end(), {"-vf", "format=nv12,hwupload"});
+      }
+      ffArgs.push_back("-c:v"); ffArgs.push_back(chosenEnc);
+      if (chosenEnc == "libx264") {
+        ffArgs.insert(ffArgs.end(), {
+            "-preset", "ultrafast", "-tune", "zerolatency",
+            "-profile:v", "main", "-pix_fmt", "yuv420p",
+            "-b:v", "2200k", "-maxrate", "4800k", "-bufsize", "4400k",
+            "-x264-params", x264Params});
+      } else if (chosenEnc == "h264_nvenc" || chosenEnc == "av1_nvenc") {
+        ffArgs.insert(ffArgs.end(), {"-preset", "p2", "-tune", "ull", "-rc", "vbr", "-b:v", "2200k", "-maxrate", "4800k", "-g", gopStr});
+        if (chosenEnc == "h264_nvenc") {
+          ffArgs.insert(ffArgs.end(), {"-bsf:v", "h264_metadata=aud=insert"});
+        }
+      } else if (chosenEnc == "h264_vaapi" || chosenEnc == "vp9_vaapi" || chosenEnc == "av1_vaapi") {
+        ffArgs.insert(ffArgs.end(), {"-b:v", "2200k", "-maxrate", "4800k", "-g", gopStr});
+        if (chosenEnc == "h264_vaapi") {
+          ffArgs.insert(ffArgs.end(), {"-bsf:v", "h264_metadata=aud=insert"});
+        }
+      } else if (chosenEnc == "h264_qsv" || chosenEnc == "vp9_qsv" || chosenEnc == "av1_qsv") {
+        ffArgs.insert(ffArgs.end(), {"-look_ahead", "0", "-b:v", "2200k", "-maxrate", "4800k", "-g", gopStr});
+        if (chosenEnc == "h264_qsv") {
+          ffArgs.insert(ffArgs.end(), {"-bsf:v", "h264_metadata=aud=insert"});
+        }
+      } else if (chosenEnc == "libvpx-vp9") {
+        ffArgs.insert(ffArgs.end(), {"-pix_fmt", "yuv420p", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1", "-b:v", "1800k", "-g", gopStr});
+      } else if (chosenEnc == "libsvtav1") {
+        ffArgs.insert(ffArgs.end(), {"-pix_fmt", "yuv420p", "-preset", "10", "-b:v", "1500k", "-g", gopStr});
+      }
+      ffArgs.insert(ffArgs.end(), {"-f", isIvf ? "ivf" : "h264", "pipe:1"});
+
       pid_t cpid = ::fork();
       if (cpid == 0) {
         ::dup2(pIn[0], STDIN_FILENO);
@@ -1220,16 +1452,10 @@ finally:
         int dn = ::open("/dev/null", O_RDWR);
         if (dn >= 0) ::dup2(dn, STDERR_FILENO);
         closeAllFdsFrom(STDERR_FILENO + 1);
-        const char* argv[] = {
-            ff.c_str(), "-loglevel", "error",
-            "-f", "rawvideo", "-pix_fmt", "bgra",
-            "-s", sizeStr.c_str(), "-r", fpsStr.c_str(),
-            "-i", "pipe:0",
-            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-            "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-            "-x264-params", "aud=1:keyint=60:min-keyint=60:scenecut=0:repeat-headers=1:annexb=1",
-            "-f", "h264", "pipe:1", nullptr};
-        ::execv(ff.c_str(), const_cast<char* const*>(argv));
+        std::vector<char*> argv;
+        for (const auto& a : ffArgs) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        ::execv(ff.c_str(), argv.data());
         ::_exit(127);
       }
       ::close(pIn[0]);
@@ -1246,19 +1472,26 @@ finally:
       width = w;
       height = h;
       fps = targetFps;
+      codecId = reqCodecId;
+      activeHw = chosenHw;
       failed.store(false);
       stopReader.store(false);
 
       int captureW = w;
       int captureH = h;
+      int capCodecId = reqCodecId;
+      bool capHw = chosenHw;
+      int capGop = gop;
       int readFd = outFd;
       auto callback = std::move(onAu);
       auto tStart = std::chrono::steady_clock::now();
-      readerThread = std::thread([this, readFd, captureW, captureH, tStart, callback]() {
+      readerThread = std::thread([this, readFd, captureW, captureH, capCodecId, capHw, capGop, isIvf, tStart, callback]() {
         std::vector<uint8_t> buf;
         buf.reserve(256 * 1024);
         uint8_t chunk[32768];
         bool seenFirstAud = false;
+        bool ivfHeaderRead = false;
+        uint64_t ivfFrameIdx = 0;
         while (!stopReader.load()) {
           struct pollfd pfd{readFd, POLLIN | POLLHUP | POLLERR, 0};
           int pr = ::poll(&pfd, 1, 100);
@@ -1280,7 +1513,35 @@ finally:
             }
             buf.insert(buf.end(), chunk, chunk + n);
 
-            // Split on AUD (00 00 00 01 09) boundaries so complete AUs are emitted cleanly
+            if (isIvf) {
+              if (!ivfHeaderRead) {
+                if (buf.size() < 32) continue;
+                buf.erase(buf.begin(), buf.begin() + 32);
+                ivfHeaderRead = true;
+              }
+              while (buf.size() >= 12) {
+                uint32_t fLen = static_cast<uint32_t>(buf[0]) |
+                                (static_cast<uint32_t>(buf[1]) << 8) |
+                                (static_cast<uint32_t>(buf[2]) << 16) |
+                                (static_cast<uint32_t>(buf[3]) << 24);
+                if (fLen > 8u * 1024u * 1024u) { failed.store(true); break; }
+                if (buf.size() < 12u + fLen) break;
+                const uint8_t* payload = buf.data() + 12;
+                bool isKey = (ivfFrameIdx == 0) || (capGop > 0 && (ivfFrameIdx % static_cast<uint64_t>(capGop) == 0));
+                if (capCodecId == 2 && fLen > 0 && (payload[0] & 0xC0) == 0x80) {
+                  // VP9 uncompressed header: bit 2 = frame_type (0 == keyframe) for profiles 0-2
+                  isKey = ((payload[0] & 0x04) == 0);
+                }
+                uint32_t tsMs = static_cast<uint32_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tStart).count());
+                callback(static_cast<uint8_t>(capCodecId), payload, fLen, captureW, captureH, isKey, capHw, tsMs);
+                ivfFrameIdx++;
+                buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(12u + fLen));
+              }
+              continue;
+            }
+
+            // Split H.264 Annex-B on AUD (00 00 00 01 09) boundaries so complete AUs are emitted cleanly
             size_t searchFrom = 0;
             while (buf.size() >= 6) {
               size_t scLen = 0;
@@ -1314,7 +1575,7 @@ finally:
                 }
                 uint32_t tsMs = static_cast<uint32_t>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tStart).count());
-                callback(buf.data(), audPos, captureW, captureH, isKey, tsMs);
+                callback(1, buf.data(), audPos, captureW, captureH, isKey, capHw, tsMs);
                 buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(audPos));
                 searchFrom = 4;
               } else {
@@ -2281,8 +2542,34 @@ fd_res, fd_list = bus.call_with_unix_fd_list_sync(
 )
 pw_fd = fd_list.steal_fds()[fd_res.unpack()[0]]
 
-def has_h264_gst():
-    return bool((Gst.ElementFactory.find('x264enc') or Gst.ElementFactory.find('openh264enc')) and Gst.ElementFactory.find('h264parse'))
+def pick_gst_encoder(codec):
+    if codec == 'h264' and Gst.ElementFactory.find('h264parse'):
+        for elem, hw, p_tpl in [
+            ('nvh264enc', True, 'pipewiresrc name=pwsrc fd={fd} path={nid} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! videorate max-rate={fps} ! video/x-raw,format=NV12 ! nvh264enc preset=low-latency-hq zerolatency=true gop-size=180 ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'),
+            ('vah264enc', True, 'pipewiresrc name=pwsrc fd={fd} path={nid} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! videorate max-rate={fps} ! video/x-raw,format=NV12 ! vah264enc key-int-max=180 ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'),
+            ('vaapih264enc', True, 'pipewiresrc name=pwsrc fd={fd} path={nid} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! videorate max-rate={fps} ! video/x-raw,format=NV12 ! vaapih264enc keyframe-period=180 ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'),
+            ('x264enc', False, 'pipewiresrc name=pwsrc fd={fd} path={nid} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! videorate max-rate={fps} ! video/x-raw,format=I420 ! x264enc name=henc tune=zerolatency speed-preset=ultrafast key-int-max=180 bframes=0 ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'),
+            ('openh264enc', False, 'pipewiresrc name=pwsrc fd={fd} path={nid} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! videorate max-rate={fps} ! video/x-raw,format=I420 ! openh264enc name=henc complexity=low gop-size=180 ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'),
+        ]:
+            if Gst.ElementFactory.find(elem):
+                return (1, hw, p_tpl)
+    if codec == 'vp9':
+        for elem, hw, p_tpl in [
+            ('vavp9enc', True, 'pipewiresrc name=pwsrc fd={fd} path={nid} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! videorate max-rate={fps} ! video/x-raw,format=NV12 ! vavp9enc key-int-max=180 ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'),
+            ('vaapivp9enc', True, 'pipewiresrc name=pwsrc fd={fd} path={nid} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! videorate max-rate={fps} ! video/x-raw,format=NV12 ! vaapivp9enc keyframe-period=180 ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'),
+            ('vp9enc', False, 'pipewiresrc name=pwsrc fd={fd} path={nid} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! videorate max-rate={fps} ! video/x-raw,format=I420 ! vp9enc deadline=1 cpu-used=8 keyframe-max-dist=180 ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'),
+        ]:
+            if Gst.ElementFactory.find(elem):
+                return (2, hw, p_tpl)
+    if codec == 'av1':
+        for elem, hw, p_tpl in [
+            ('nvav1enc', True, 'pipewiresrc name=pwsrc fd={fd} path={nid} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! videorate max-rate={fps} ! video/x-raw,format=NV12 ! nvav1enc gop-size=180 ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'),
+            ('vaav1enc', True, 'pipewiresrc name=pwsrc fd={fd} path={nid} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! videorate max-rate={fps} ! video/x-raw,format=NV12 ! vaav1enc key-int-max=180 ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'),
+            ('svtav1enc', False, 'pipewiresrc name=pwsrc fd={fd} path={nid} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! videorate max-rate={fps} ! video/x-raw,format=I420 ! svtav1enc preset=10 ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'),
+        ]:
+            if Gst.ElementFactory.find(elem):
+                return (3, hw, p_tpl)
+    return None
 
 src_dim = [cur_mon['width'], cur_mon['height']]
 out_dim = [src_dim[0], src_dim[1]]
@@ -2291,7 +2578,8 @@ state_cfg = {
     'fps': INIT_FPS, 'max_w': MAX_W, 'qual': INIT_QUAL,
     'last_frame': 0.0, 'scaled_caps_set': False,
     'active_idx': active_idx, 'node_id': node_id,
-    'codec': 'h264' if (INIT_CODEC == 'h264' and has_h264_gst()) else 'jpeg'
+    'codec': INIT_CODEC if (INIT_CODEC in ('h264', 'vp9', 'av1') and pick_gst_encoder(INIT_CODEC)) else 'jpeg',
+    'codec_id': 0, 'codec_hw': False
 }
 main_loop = GLib.MainLoop()
 pl_refs = {'pipeline': None, 'pw_src': None, 'sc_filt': None, 'jenc': None, 'sink': None}
@@ -2313,7 +2601,7 @@ def on_sample(app_sink):
         return Gst.FlowReturn.OK
     now = time.monotonic()
     min_dt = 1.0 / max(2, state_cfg['fps'])
-    if state_cfg['codec'] != 'h264' and state_cfg['last_frame'] > 0 and (now - state_cfg['last_frame']) < min_dt * 0.85:
+    if state_cfg['codec'] == 'jpeg' and state_cfg['last_frame'] > 0 and (now - state_cfg['last_frame']) < min_dt * 0.85:
         return Gst.FlowReturn.OK
     caps = sample.get_caps()
     w, h = out_dim[0], out_dim[1]
@@ -2340,11 +2628,16 @@ def on_sample(app_sink):
     if ok_m:
         try:
             state_cfg['last_frame'] = now
-            if state_cfg['codec'] == 'h264':
+            if state_cfg['codec'] in ('h264', 'vp9', 'av1') and state_cfg['codec_id'] in (1, 2, 3):
                 is_key = not buf.has_flags(Gst.BufferFlags.DELTA_UNIT)
+                fl = (1 if is_key else 0) | (2 if state_cfg['codec_hw'] else 0)
                 ts_ms = int((now - T0_MONO) * 1000) & 0xFFFFFFFF
-                hdr_ex = struct.pack('>BI', 1 if is_key else 0, ts_ms)
-                write_pkt(b'H264', w, h, hdr_ex + bytes(map_info.data))
+                if state_cfg['codec_id'] == 1:
+                    hdr_ex = struct.pack('>BI', fl, ts_ms)
+                    write_pkt(b'H264', w, h, hdr_ex + bytes(map_info.data))
+                else:
+                    hdr_ex = struct.pack('>BBI', state_cfg['codec_id'], fl, ts_ms)
+                    write_pkt(b'VVID', w, h, hdr_ex + bytes(map_info.data))
             else:
                 write_pkt(b'FRAM', w, h, bytes(map_info.data))
         except Exception:
@@ -2355,34 +2648,25 @@ def on_sample(app_sink):
 
 def on_gst_err(b, m):
     if m.type == Gst.MessageType.ERROR:
-        if state_cfg['codec'] == 'h264':
+        if state_cfg['codec'] in ('h264', 'vp9', 'av1'):
             state_cfg['codec'] = 'jpeg'
+            state_cfg['codec_id'] = 0
+            state_cfg['codec_hw'] = False
             GLib.idle_add(rebuild_pipeline, 'jpeg')
         else:
             GLib.idle_add(main_loop.quit)
 
 def build_and_start_pipeline(target_codec):
     cur_nid = state_cfg['node_id']
-    if target_codec == 'h264' and has_h264_gst():
+    picked = pick_gst_encoder(target_codec) if target_codec in ('h264', 'vp9', 'av1') else None
+    if picked is not None:
+        cid, is_hw, p_tpl = picked
         try:
-            if Gst.ElementFactory.find('x264enc'):
-                p_str = (f'pipewiresrc name=pwsrc fd={pw_fd} path={cur_nid} do-timestamp=true keepalive-time=500 ! '
-                         f'videoconvert ! videoscale ! capsfilter name=sc ! '
-                         f'videorate max-rate={state_cfg["fps"]} ! video/x-raw,format=I420 ! '
-                         f'x264enc name=henc tune=zerolatency speed-preset=ultrafast key-int-max=60 bframes=0 ! '
-                         f'h264parse config-interval=-1 ! '
-                         f'video/x-h264,stream-format=byte-stream,alignment=au ! '
-                         f'appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false')
-            else:
-                p_str = (f'pipewiresrc name=pwsrc fd={pw_fd} path={cur_nid} do-timestamp=true keepalive-time=500 ! '
-                         f'videoconvert ! videoscale ! capsfilter name=sc ! '
-                         f'videorate max-rate={state_cfg["fps"]} ! video/x-raw,format=I420 ! '
-                         f'openh264enc name=henc complexity=low gop-size=60 ! '
-                         f'h264parse config-interval=-1 ! '
-                         f'video/x-h264,stream-format=byte-stream,alignment=au ! '
-                         f'appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false')
+            p_str = p_tpl.format(fd=pw_fd, nid=cur_nid, fps=state_cfg['fps'])
             pl = Gst.parse_launch(p_str)
-            state_cfg['codec'] = 'h264'
+            state_cfg['codec'] = target_codec
+            state_cfg['codec_id'] = cid
+            state_cfg['codec_hw'] = is_hw
         except Exception:
             pl = None
             target_codec = 'jpeg'
@@ -2390,6 +2674,8 @@ def build_and_start_pipeline(target_codec):
         pl = None
     if pl is None:
         state_cfg['codec'] = 'jpeg'
+        state_cfg['codec_id'] = 0
+        state_cfg['codec_hw'] = False
         p_str = f'pipewiresrc name=pwsrc fd={pw_fd} path={cur_nid} do-timestamp=true keepalive-time=500 ! videoconvert ! videoscale ! capsfilter name=sc ! jpegenc name=jenc quality={state_cfg["qual"]} ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'
         pl = Gst.parse_launch(p_str)
     pl_refs['pipeline'] = pl
@@ -2466,13 +2752,14 @@ def dispatch_ev(ev):
     if kind in ('set_cursor_options', 'set_privacy_mode'):
         return False
     if kind == 'set_codec':
-        want = 'h264' if str(ev.get('codec', 'jpeg')).lower() == 'h264' else 'jpeg'
+        raw_want = str(ev.get('codec', 'jpeg')).lower()
+        want = raw_want if raw_want in ('h264', 'vp9', 'av1', 'jpeg') else 'jpeg'
         if want != state_cfg['codec']:
             rebuild_pipeline(want)
         return False
     if kind == 'request_keyframe':
         pl = pl_refs.get('pipeline')
-        if pl and state_cfg['codec'] == 'h264':
+        if pl and state_cfg['codec'] in ('h264', 'vp9', 'av1'):
             st = Gst.Structure.new_from_string('GstForceKeyUnit,all-headers=true')
             if st:
                 pl.send_event(Gst.Event.new_custom(Gst.EventType.CUSTOM_DOWNSTREAM, st))
@@ -2633,12 +2920,12 @@ finally:
     int curMaxW = maxWidth.load();
     int curQual = quality.load();
     int curMon = selectedMonitorIndex.load();
-    bool curH264 = useH264.load();
+    int curCodecId = activeCodecId.load();
     std::string fpsStr = std::to_string(curFps);
     std::string maxWStr = std::to_string(curMaxW);
     std::string qualStr = std::to_string(curQual);
     std::string monStr = std::to_string(curMon);
-    std::string codecStr = curH264 ? "h264" : "jpeg";
+    std::string codecStr = posixCodecIdToName(curCodecId);
     std::string curStr = showRemoteCursor.load() ? "1" : "0";
     std::string wScript(waylandPortalHelperScript());
     std::map<std::string, std::string> envOverrides;
@@ -2732,7 +3019,7 @@ finally:
     int lastSentMaxW = curMaxW;
     int lastSentQual = curQual;
     int lastSentMon = curMon;
-    bool lastSentH264 = curH264;
+    int lastSentCodecId = curCodecId;
     std::string cachedDisplaysJson;
     int cachedActiveMon = 0;
     std::vector<uint8_t> rxBuf;
@@ -2758,13 +3045,13 @@ finally:
         std::string mLine = "{\"type\":\"select_monitor\",\"monitorIndex\":" + std::to_string(lastSentMon) + "}\n";
         if (!writeFdAll(toChild[1], mLine.data(), mLine.size())) break;
       }
-      bool nH264 = useH264.load();
-      if (nH264 != lastSentH264) {
-        lastSentH264 = nH264;
-        std::string cLine = std::string("{\"type\":\"set_codec\",\"codec\":\"") + (nH264 ? "h264" : "jpeg") + "\"}\n";
+      int nCodecId = activeCodecId.load();
+      if (nCodecId != lastSentCodecId) {
+        lastSentCodecId = nCodecId;
+        std::string cLine = std::string("{\"type\":\"set_codec\",\"codec\":\"") + posixCodecIdToName(nCodecId) + "\"}\n";
         if (!writeFdAll(toChild[1], cLine.data(), cLine.size())) break;
       }
-      if (forceH264Keyframe.exchange(false) && nH264) {
+      if (forceH264Keyframe.exchange(false) && nCodecId != 0) {
         std::string kLine = "{\"type\":\"request_keyframe\"}\n";
         if (!writeFdAll(toChild[1], kLine.data(), kLine.size())) break;
       }
@@ -2833,11 +3120,23 @@ finally:
           sendJpegPkt(sid, payload, plen, w, h);
         } else if (std::memcmp(p, "H264", 4) == 0 && plen > 5) {
           bool isKey = (payload[0] & 0x01) != 0;
+          bool isHw = (payload[0] & 0x02) != 0;
           uint32_t tsMs = (static_cast<uint32_t>(payload[1]) << 24) |
                           (static_cast<uint32_t>(payload[2]) << 16) |
                           (static_cast<uint32_t>(payload[3]) << 8) |
                           static_cast<uint32_t>(payload[4]);
-          sendH264Pkt(sid, payload + 5, plen - 5, w, h, isKey, tsMs);
+          sendVideoPkt(sid, 1, payload + 5, plen - 5, w, h, isKey, isHw, tsMs);
+        } else if (std::memcmp(p, "VVID", 4) == 0 && plen > 6) {
+          uint8_t cid = payload[0];
+          bool isKey = (payload[1] & 0x01) != 0;
+          bool isHw = (payload[1] & 0x02) != 0;
+          uint32_t tsMs = (static_cast<uint32_t>(payload[2]) << 24) |
+                          (static_cast<uint32_t>(payload[3]) << 16) |
+                          (static_cast<uint32_t>(payload[4]) << 8) |
+                          static_cast<uint32_t>(payload[5]);
+          if (cid >= 1 && cid <= 3) {
+            sendVideoPkt(sid, cid, payload + 6, plen - 6, w, h, isKey, isHw, tsMs);
+          }
         } else if (std::memcmp(p, "DISP", 4) == 0) {
           cachedDisplaysJson.assign(reinterpret_cast<const char*>(payload), plen);
           cachedActiveMon = static_cast<int>(w);
@@ -3375,7 +3674,7 @@ finally:
       int lastSentMaxW = maxWidth.load();
       int lastSentQual = quality.load();
       int lastSentMon = selectedMonitorIndex.load();
-      bool lastSentH264 = useH264.load();
+      bool lastSentH264 = (activeCodecId.load() == 1);
       bool lastSentCursor = showRemoteCursor.load();
 
       while (!stopReq && wsPtr && wsPtr->connected) {
@@ -3383,7 +3682,7 @@ finally:
         int nMaxW = maxWidth.load();
         int nQual = quality.load();
         int nMon = selectedMonitorIndex.load();
-        bool nH264 = useH264.load();
+        bool nH264 = (activeCodecId.load() == 1);
         bool nCursor = showRemoteCursor.load();
         bool cursorChanged = (nCursor != lastSentCursor);
         bool codecChanged = (nH264 != lastSentH264);
@@ -3635,7 +3934,7 @@ finally:
                         << ",\"maxWidth\":" << std::max(640, maxWidth.load())
                         << ",\"quality\":" << std::max(30, quality.load())
                         << ",\"monitorIndex\":" << curMacDispIdx
-                        << ",\"codec\":\"" << (useH264.load() ? "h264" : "jpeg")
+                        << ",\"codec\":\"" << (activeCodecId.load() == 1 ? "h264" : "jpeg")
                         << "\",\"showRemoteCursor\":" << (showRemoteCursor.load() ? "true" : "false") << "}";
                   writeTextFileAtomic(reqPath, reqJs.str(), 0644);
 
@@ -3703,7 +4002,7 @@ finally:
       std::string mwArg = std::to_string(std::max(640, maxWidth.load()));
       std::string qArg = std::to_string(std::max(30, quality.load()));
       std::string mArg = std::to_string(curMacDispIdx);
-      std::string cArg = useH264.load() ? "h264" : "jpeg";
+      std::string cArg = (activeCodecId.load() == 1) ? "h264" : "jpeg";
 
       pid_t helperPid = ::fork();
       if (helperPid == 0) {
@@ -4556,16 +4855,16 @@ finally:
                 }
               }
 
-              bool wantH264 = useH264.load();
+              int wantCodecId = activeCodecId.load();
               bool forceKey = forceH264Keyframe.exchange(false);
-              bool sentH264 = false;
-              if (wantH264) {
+              bool sentVideo = false;
+              if (wantCodecId >= 1 && wantCodecId <= 3) {
                 if (x11H264Pipe.ensureStarted(outW, outH, targetFps.load(), forceKey,
-                        [this, sid](const uint8_t* au, size_t auLen, int w, int h, bool isKey, uint32_t tsMs) {
-                          sendH264Pkt(sid, au, auLen, w, h, isKey, tsMs);
-                        })) {
+                        [this, sid](uint8_t cid, const uint8_t* au, size_t auLen, int w, int h, bool isKey, bool isHw, uint32_t tsMs) {
+                          sendVideoPkt(sid, cid, au, auLen, w, h, isKey, isHw, tsMs);
+                        }, wantCodecId)) {
                   if (x11H264Pipe.writeBgraFrame(frameBgra, outW, outH, frameStride)) {
-                    sentH264 = true;
+                    sentVideo = true;
                   } else {
                     x11H264Pipe.close();
                   }
@@ -4573,7 +4872,7 @@ finally:
               } else {
                 x11H264Pipe.close();
               }
-              if (!sentH264 && (fHash != lastX11Hash || (nowMs - lastX11SentMs) >= 1000)) {
+              if (!sentVideo && (fHash != lastX11Hash || (nowMs - lastX11SentMs) >= 1000)) {
                 sendEncodedFrame(sid, frameBgra, outW, outH, frameStride);
                 lastX11Hash = fHash;
                 lastX11SentMs = nowMs;

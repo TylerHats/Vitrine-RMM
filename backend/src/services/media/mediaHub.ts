@@ -5,6 +5,7 @@ import { spawn, type ChildProcessByStdio } from 'child_process';
 import type { Writable, Readable } from 'stream';
 import { db, RECORDINGS_DIR_PATH } from '../../db/index.js';
 import { type BlankScreenHoldTheme, getDefaultBlankScreenHoldTheme } from '../policy/holdTheme.js';
+import { getActiveServerRecordingEncoder, getMediaHwSettings } from './hwAccel.js';
 
 interface ConsentGraceHooks {
   grant: (params: {
@@ -34,7 +35,22 @@ function getConsentGraceHooks(): ConsentGraceHooks | null {
 }
 
 export type MediaSessionMode = 'interactive' | 'ghost' | 'view_only';
-export type MediaStreamCodec = 'jpeg' | 'h264';
+export type MediaStreamCodec = 'jpeg' | 'h264' | 'vp9' | 'av1';
+export type VideoStreamCodec = 'h264' | 'vp9' | 'av1';
+
+export interface AgentVideoEncoderEntry {
+  codec: VideoStreamCodec;
+  hw: boolean;
+  backend?: string;
+}
+
+export interface ViewerCodecCapability {
+  codecs: Set<MediaStreamCodec>;
+  hwCodecs: Set<VideoStreamCodec>;
+  supportsVvid: boolean;
+  downlinkMbps?: number;
+  rttMs?: number;
+}
 
 export interface ViewerMessageContext {
   isGuest?: boolean;
@@ -81,9 +97,16 @@ export interface ActiveMediaSession {
   displays?: any[];
   activeMonitorIndex?: number;
   codec: MediaStreamCodec;
+  codecHw: boolean;
   agentSupportsH264: boolean;
+  agentEncoders: AgentVideoEncoderEntry[];
+  agentCpuCores: number;
+  manualCodecOverride?: MediaStreamCodec | 'auto';
   viewerH264Sockets: Set<any>;
+  viewerCodecMap: Map<any, ViewerCodecCapability>;
   viewerNeedsKeyframe: Set<any>;
+  networkConstrained: boolean;
+  backpressureCount: number;
   lastKeyframeReqAt?: number;
   lastFrame?: Buffer;
   lastFrameWidth?: number;
@@ -92,7 +115,15 @@ export interface ActiveMediaSession {
   lastH264KeyframeWidth?: number;
   lastH264KeyframeHeight?: number;
   lastH264KeyframeTsMs?: number;
-  ffmpegInputCodec?: 'mjpeg' | 'h264';
+  lastVideoKeyframe?: Buffer;
+  lastVideoKeyframeCodec?: VideoStreamCodec;
+  lastVideoKeyframeWidth?: number;
+  lastVideoKeyframeHeight?: number;
+  lastVideoKeyframeTsMs?: number;
+  lastVideoKeyframeHw?: boolean;
+  ffmpegInputCodec?: 'mjpeg' | 'h264' | 'vp9' | 'av1';
+  ffmpegOutputMimeType?: 'video/mp4' | 'video/webm';
+  ffmpegIvfHeaderWritten?: boolean;
   waitingForH264KeyframeForRec?: boolean;
   showRemoteCursor: boolean;
   blockUserInput: boolean;
@@ -240,16 +271,39 @@ const MAX_CONCURRENT_FFMPEG_RECORDERS = 8;
 
 type AgentCommandSender = (deviceId: string, payload: Record<string, any>) => boolean;
 type AgentCapabilityChecker = (deviceId: string, cap: string) => boolean;
+type AgentMediaInfoProvider = (deviceId: string) => { videoEncoders: AgentVideoEncoderEntry[]; cpuCores: number } | null;
 type PolicyHoldThemeResolver = (deviceId: string) => {
   blankScreenTheme?: BlankScreenHoldTheme;
   trayBrandName?: string;
   trayIconUrl?: string;
 } | null;
 
+function buildIvfFileHeader(fourcc: 'VP90' | 'AV01', width: number, height: number, fps = 15): Buffer {
+  const hdr = Buffer.alloc(32, 0);
+  hdr.write('DKIF', 0, 'ascii');
+  hdr.writeUInt16LE(0, 4);
+  hdr.writeUInt16LE(32, 6);
+  hdr.write(fourcc, 8, 'ascii');
+  hdr.writeUInt16LE(Math.max(16, Math.min(65535, width)), 12);
+  hdr.writeUInt16LE(Math.max(16, Math.min(65535, height)), 14);
+  hdr.writeUInt32LE(Math.max(1, fps), 16);
+  hdr.writeUInt32LE(1, 20);
+  hdr.writeUInt32LE(0, 24);
+  return hdr;
+}
+
+function buildIvfFramePacket(frameBuf: Buffer, pts: number): Buffer {
+  const hdr = Buffer.allocUnsafe(12);
+  hdr.writeUInt32LE(frameBuf.length, 0);
+  hdr.writeBigUInt64LE(BigInt(Math.max(0, pts)), 4);
+  return Buffer.concat([hdr, frameBuf]);
+}
+
 class MediaRelayHub {
   private sessions = new Map<string, ActiveMediaSession>();
   private sendToAgent: AgentCommandSender | null = null;
   private checkAgentCap: AgentCapabilityChecker | null = null;
+  private getAgentMediaInfo: AgentMediaInfoProvider | null = null;
   private resolvePolicyHoldTheme: PolicyHoldThemeResolver | null = null;
   private ffmpegAvailableChecked = false;
   private ffmpegAvailable = true;
@@ -260,6 +314,10 @@ class MediaRelayHub {
 
   public registerCapabilityChecker(checker: AgentCapabilityChecker): void {
     this.checkAgentCap = checker;
+  }
+
+  public registerAgentMediaInfoProvider(provider: AgentMediaInfoProvider): void {
+    this.getAgentMediaInfo = provider;
   }
 
   public registerPolicyHoldThemeResolver(resolver: PolicyHoldThemeResolver): void {
@@ -335,6 +393,21 @@ class MediaRelayHub {
     const recEnabled = Boolean(opts.recordingEnabled);
 
     const agentSupportsH264 = Boolean(this.checkAgentCap && this.checkAgentCap(opts.deviceId, 'h264'));
+    const mediaInfo = this.getAgentMediaInfo?.(opts.deviceId) || null;
+    const agentEncoders: AgentVideoEncoderEntry[] = [];
+    if (mediaInfo?.videoEncoders?.length) {
+      agentEncoders.push(...mediaInfo.videoEncoders);
+    } else if (this.checkAgentCap) {
+      for (const c of ['h264', 'vp9', 'av1'] as const) {
+        if (this.checkAgentCap(opts.deviceId, `hw_${c}`)) {
+          agentEncoders.push({ codec: c, hw: true });
+        }
+        if (this.checkAgentCap(opts.deviceId, c)) {
+          agentEncoders.push({ codec: c, hw: false });
+        }
+      }
+    }
+    const agentCpuCores = mediaInfo?.cpuCores && mediaInfo.cpuCores > 0 ? mediaInfo.cpuCores : 4;
     let h264EnabledSetting = true;
     try {
       const st = db.prepare('SELECT h264_streaming_enabled FROM settings WHERE id = 1').get() as
@@ -346,6 +419,10 @@ class MediaRelayHub {
     } catch {
       h264EnabledSetting = true;
     }
+    const mediaHwCfg = getMediaHwSettings();
+    const effectivePref: MediaStreamCodec | 'auto' = !h264EnabledSetting
+      ? 'jpeg'
+      : mediaHwCfg.preferredCodec;
 
     let initialHoldMode = 'branded_message';
     try {
@@ -388,9 +465,16 @@ class MediaRelayHub {
       recordingPresetHeight: preset.recHeight,
       recordingPresetBitrate: preset.bitrate,
       codec: 'jpeg',
-      agentSupportsH264: agentSupportsH264 && h264EnabledSetting,
+      codecHw: false,
+      agentSupportsH264: h264EnabledSetting && (agentSupportsH264 || agentEncoders.some((e) => e.codec === 'h264')),
+      agentEncoders: h264EnabledSetting ? agentEncoders : [],
+      agentCpuCores,
+      manualCodecOverride: effectivePref === 'auto' ? undefined : effectivePref,
       viewerH264Sockets: new Set(),
+      viewerCodecMap: new Map(),
       viewerNeedsKeyframe: new Set(),
+      networkConstrained: false,
+      backpressureCount: 0,
       lastKeyframeReqAt: 0,
       showRemoteCursor: true,
       blockUserInput: false,
@@ -430,7 +514,10 @@ class MediaRelayHub {
     return session;
   }
 
-  private ensureFfmpegRecorder(sess: ActiveMediaSession, inputCodec: 'mjpeg' | 'h264' = 'mjpeg'): void {
+  private ensureFfmpegRecorder(
+    sess: ActiveMediaSession,
+    inputCodec: 'mjpeg' | 'h264' | 'vp9' | 'av1' = 'mjpeg'
+  ): void {
     if (!sess.recordingEnabled || sess.recordingPaused || sess.recordingSaved || sess.ffmpegProc || sess.ffmpegFailed || sess.closing) return;
     if (this.ffmpegAvailableChecked && !this.ffmpegAvailable) {
       sess.ffmpegFailed = true;
@@ -451,19 +538,42 @@ class MediaRelayHub {
       fs.mkdirSync(RECORDINGS_DIR_PATH, { recursive: true });
       const recId = sess.recordingId || `rec-${crypto.randomUUID().slice(0, 8)}`;
       sess.recordingId = recId;
-      const outPath = path.join(RECORDINGS_DIR_PATH, `${recId}.webm`);
+      const recEnc = getActiveServerRecordingEncoder();
+      const outPath = path.join(RECORDINGS_DIR_PATH, `${recId}.${recEnc.container}`);
       sess.videoPath = outPath;
       sess.ffmpegInputCodec = inputCodec;
+      sess.ffmpegOutputMimeType = recEnc.mimeType;
+      sess.ffmpegIvfHeaderWritten = false;
 
       const targetW = sess.recordingPresetWidth || 1920;
       const targetH = sess.recordingPresetHeight || 1080;
       const targetBitrate = sess.recordingPresetBitrate || '2M';
       // Scale & pad incoming frames to constant dimensions so monitor/resolution changes mid-session never kill ffmpeg
-      const safeVf = `scale=w=min(iw\\,${targetW}):h=min(ih\\,${targetH}):force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2`;
+      const baseScale = `scale=w=min(iw\\,${targetW}):h=min(ih\\,${targetH}):force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2`;
       const inputArgs =
         inputCodec === 'h264'
           ? ['-f', 'h264', '-i', '-']
-          : ['-f', 'image2pipe', '-vcodec', 'mjpeg', '-i', '-'];
+          : inputCodec === 'vp9' || inputCodec === 'av1'
+            ? ['-f', 'ivf', '-i', '-']
+            : ['-f', 'image2pipe', '-vcodec', 'mjpeg', '-i', '-'];
+
+      const hwPreArgs: string[] = [];
+      let vfArg = baseScale;
+      const encArgs: string[] = [];
+      if (recEnc.hw && recEnc.backend === 'vaapi' && recEnc.vaapiDevice) {
+        hwPreArgs.push('-vaapi_device', recEnc.vaapiDevice);
+        vfArg = `${baseScale},format=nv12,hwupload`;
+        encArgs.push('-c:v', recEnc.encoder, '-b:v', targetBitrate);
+      } else if (recEnc.hw && (recEnc.backend === 'nvenc' || recEnc.backend === 'qsv')) {
+        encArgs.push('-c:v', recEnc.encoder, '-b:v', targetBitrate);
+      } else if (recEnc.encoder === 'libx264') {
+        encArgs.push('-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-b:v', targetBitrate);
+      } else {
+        encArgs.push('-c:v', 'libvpx-vp9', '-b:v', targetBitrate, '-deadline', 'realtime', '-cpu-used', '8', '-row-mt', '1');
+      }
+      if (recEnc.container === 'mp4') {
+        encArgs.push('-movflags', '+frag_keyframe+empty_moov+default_base_moof');
+      }
 
       const proc = spawn(
         'ffmpeg',
@@ -472,21 +582,13 @@ class MediaRelayHub {
           '-loglevel',
           'error',
           '-y',
+          ...hwPreArgs,
           '-use_wallclock_as_timestamps',
           '1',
           ...inputArgs,
           '-vf',
-          safeVf,
-          '-c:v',
-          'libvpx',
-          '-b:v',
-          targetBitrate,
-          '-deadline',
-          'realtime',
-          '-cpu-used',
-          '6',
-          '-auto-alt-ref',
-          '0',
+          vfArg,
+          ...encArgs,
           outPath
         ],
         { stdio: ['pipe', 'ignore', 'pipe'] }
@@ -695,7 +797,7 @@ class MediaRelayHub {
         durationSec,
         videoPath || metaFilePath,
         videoPath,
-        videoPath ? 'video/webm' : 'application/json',
+        videoPath ? sess.ffmpegOutputMimeType || 'video/webm' : 'application/json',
         fileSizeBytes,
         sizeMb,
         sha256,
@@ -735,7 +837,7 @@ class MediaRelayHub {
       }
       if (sess.recordingEnabled && sess.recordingPaused) {
         sess.recordingPaused = false;
-        if (sess.codec === 'h264' && this.sendToAgent) {
+        if (sess.codec !== 'jpeg' && this.sendToAgent) {
           sess.waitingForH264KeyframeForRec = true;
           this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
         }
@@ -766,14 +868,14 @@ class MediaRelayHub {
       sess.ffmpegFailed = false;
       sess.ffmpegBackpressured = false;
       sess.ffmpegInputCodec = undefined;
-      sess.waitingForH264KeyframeForRec = sess.codec === 'h264';
+      sess.waitingForH264KeyframeForRec = sess.codec !== 'jpeg';
       sess.recordingSaved = false;
       sess.recordedFrames = 0;
       sess.recordingEnabled = true;
       sess.recordingPaused = false;
       sess.recordingStartedAt = Date.now();
       sess.recordingActor = actor || sess.technician;
-      if (sess.codec === 'h264' && this.sendToAgent) {
+      if (sess.codec !== 'jpeg' && this.sendToAgent) {
         this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
       }
 
@@ -908,6 +1010,9 @@ class MediaRelayHub {
           deviceId: sess.deviceId,
           mode: sess.mode,
           codec: sess.codec,
+          codecHw: sess.codecHw,
+          availableCodecs: this.getAvailableCodecsForSession(sess),
+          networkConstrained: sess.networkConstrained,
           recordingEnabled: sess.recordingEnabled,
           recordingPaused: sess.recordingPaused,
           recordingId: sess.recordingId,
@@ -938,14 +1043,37 @@ class MediaRelayHub {
           })
         );
       }
-      if (sess.codec === 'h264') {
+      if (sess.codec === 'vp9' || sess.codec === 'av1') {
+        if (
+          sess.lastVideoKeyframe &&
+          sess.lastVideoKeyframeCodec === sess.codec &&
+          sess.lastVideoKeyframeWidth &&
+          sess.lastVideoKeyframeHeight
+        ) {
+          const cid = sess.codec === 'vp9' ? 2 : 3;
+          const pkt = this.buildVvidViewerPacket(
+            cid,
+            true,
+            Boolean(sess.lastVideoKeyframeHw),
+            sess.lastVideoKeyframeWidth,
+            sess.lastVideoKeyframeHeight,
+            sess.lastVideoKeyframeTsMs || 0,
+            sess.lastVideoKeyframe
+          );
+          viewerSocket.send(pkt, { binary: true });
+        }
+        if (this.sendToAgent) {
+          this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
+        }
+      } else if (sess.codec === 'h264') {
         if (sess.lastH264Keyframe && sess.lastH264KeyframeWidth && sess.lastH264KeyframeHeight) {
           const pkt = this.buildH264ViewerPacket(
             sess.lastH264KeyframeWidth,
             sess.lastH264KeyframeHeight,
             true,
             sess.lastH264KeyframeTsMs || 0,
-            sess.lastH264Keyframe
+            sess.lastH264Keyframe,
+            Boolean(sess.lastVideoKeyframeCodec === 'h264' && sess.lastVideoKeyframeHw)
           );
           viewerSocket.send(pkt, { binary: true });
         }
@@ -968,6 +1096,7 @@ class MediaRelayHub {
     if (!sess) return;
     sess.viewers.delete(viewerSocket);
     sess.viewerH264Sockets.delete(viewerSocket);
+    sess.viewerCodecMap.delete(viewerSocket);
     sess.viewerNeedsKeyframe.delete(viewerSocket);
     this.renegotiateStreamCodec(sess);
 
@@ -989,19 +1118,121 @@ class MediaRelayHub {
     height: number,
     isKeyframe: boolean,
     timestampMs: number,
-    h264Buf: Buffer
+    h264Buf: Buffer,
+    isHw = false
   ): Buffer {
-    // 13-byte header: "VH26" (4B) + flags (1B) + width (2B BE) + height (2B BE) + timestampMs (4B BE)
+    // 13-byte header: "VH26" (4B) + flags (1B: bit0=key,bit1=hw) + width (2B BE) + height (2B BE) + timestampMs (4B BE)
     const header = Buffer.allocUnsafe(13);
     header[0] = 0x56;
     header[1] = 0x48;
     header[2] = 0x32;
     header[3] = 0x36;
-    header[4] = isKeyframe ? 0x01 : 0x00;
+    header[4] = (isKeyframe ? 0x01 : 0x00) | (isHw ? 0x02 : 0x00);
     header.writeUInt16BE(Math.max(1, Math.min(65535, width)), 5);
     header.writeUInt16BE(Math.max(1, Math.min(65535, height)), 7);
     header.writeUInt32BE((Number(timestampMs) >>> 0), 9);
     return Buffer.concat([header, h264Buf]);
+  }
+
+  private buildVvidViewerPacket(
+    codecId: 1 | 2 | 3,
+    isKeyframe: boolean,
+    isHw: boolean,
+    width: number,
+    height: number,
+    timestampMs: number,
+    payloadBuf: Buffer
+  ): Buffer {
+    // 14-byte header: "VVID" (4B) + codecId (1B: 1=h264,2=vp9,3=av1) + flags (1B: bit0=key,bit1=hw) + width (2B BE) + height (2B BE) + timestampMs (4B BE)
+    const header = Buffer.allocUnsafe(14);
+    header[0] = 0x56;
+    header[1] = 0x56;
+    header[2] = 0x49;
+    header[3] = 0x44;
+    header[4] = codecId;
+    header[5] = (isKeyframe ? 0x01 : 0x00) | (isHw ? 0x02 : 0x00);
+    header.writeUInt16BE(Math.max(1, Math.min(65535, width)), 6);
+    header.writeUInt16BE(Math.max(1, Math.min(65535, height)), 8);
+    header.writeUInt32BE((Number(timestampMs) >>> 0), 10);
+    return Buffer.concat([header, payloadBuf]);
+  }
+
+  private getAvailableCodecsForSession(sess: ActiveMediaSession): MediaStreamCodec[] {
+    const out = new Set<MediaStreamCodec>(['jpeg']);
+    if (sess.agentSupportsH264 || sess.agentEncoders.some((e) => e.codec === 'h264')) out.add('h264');
+    if (sess.agentEncoders.some((e) => e.codec === 'vp9')) out.add('vp9');
+    if (sess.agentEncoders.some((e) => e.codec === 'av1')) out.add('av1');
+    return Array.from(out);
+  }
+
+  private isSessionNetworkConstrained(sess: ActiveMediaSession): boolean {
+    if (sess.backpressureCount >= 3) return true;
+    for (const vInfo of sess.viewerCodecMap.values()) {
+      if (vInfo.downlinkMbps !== undefined && vInfo.downlinkMbps > 0 && vInfo.downlinkMbps < 3) return true;
+      if (vInfo.rttMs !== undefined && vInfo.rttMs > 120) return true;
+    }
+    return false;
+  }
+
+  private selectOptimalCodec(sess: ActiveMediaSession): { codec: MediaStreamCodec; hw: boolean } {
+    if (sess.viewers.size === 0) return { codec: 'jpeg', hw: false };
+    const agentHas = (c: VideoStreamCodec, hw: boolean): boolean => {
+      if (sess.agentEncoders.some((e) => e.codec === c && e.hw === hw)) return true;
+      if (c === 'h264' && !hw && sess.agentSupportsH264) return true;
+      return false;
+    };
+    const allViewersSupport = (c: MediaStreamCodec): boolean => {
+      for (const v of sess.viewers) {
+        const cap = sess.viewerCodecMap.get(v);
+        if (cap) {
+          if (!cap.codecs.has(c)) return false;
+          if ((c === 'vp9' || c === 'av1') && !cap.supportsVvid) return false;
+        } else {
+          // Legacy viewer without rich capability map: only h264 (via viewerH264Sockets) or jpeg
+          if (c === 'h264') {
+            if (!sess.viewerH264Sockets.has(v)) return false;
+          } else if (c !== 'jpeg') {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    const pref = sess.manualCodecOverride && sess.manualCodecOverride !== 'auto' ? sess.manualCodecOverride : null;
+    if (pref === 'jpeg') return { codec: 'jpeg', hw: false };
+    if (pref && allViewersSupport(pref)) {
+      if (agentHas(pref, true)) return { codec: pref, hw: true };
+      if (agentHas(pref, false)) return { codec: pref, hw: false };
+    }
+
+    const constrained = this.isSessionNetworkConstrained(sess);
+    sess.networkConstrained = constrained;
+    const allowSwAv1 = sess.agentCpuCores >= 4;
+    const priority: Array<{ codec: VideoStreamCodec; hw: boolean }> = constrained
+      ? [
+          { codec: 'av1', hw: true },
+          { codec: 'vp9', hw: true },
+          ...(allowSwAv1 ? [{ codec: 'av1' as const, hw: false }] : []),
+          { codec: 'vp9', hw: false },
+          { codec: 'h264', hw: true },
+          { codec: 'h264', hw: false }
+        ]
+      : [
+          { codec: 'h264', hw: true },
+          { codec: 'av1', hw: true },
+          { codec: 'vp9', hw: true },
+          { codec: 'h264', hw: false },
+          { codec: 'vp9', hw: false },
+          ...(allowSwAv1 ? [{ codec: 'av1' as const, hw: false }] : [])
+        ];
+
+    for (const cand of priority) {
+      if (agentHas(cand.codec, cand.hw) && allViewersSupport(cand.codec)) {
+        return cand;
+      }
+    }
+    return { codec: 'jpeg', hw: false };
   }
 
   private broadcastViewerBinaryPacket(
@@ -1025,6 +1256,7 @@ class MediaRelayHub {
         ) {
           if (isH264) {
             sess.viewerNeedsKeyframe.add(viewer);
+            sess.backpressureCount = Math.min(20, (sess.backpressureCount || 0) + 1);
             shouldRequestKeyframe = true;
           }
           continue; // Drop frame for slow viewer rather than growing heap unboundedly
@@ -1058,51 +1290,53 @@ class MediaRelayHub {
 
   private renegotiateStreamCodec(sess: ActiveMediaSession): void {
     if (sess.closing || !this.sendToAgent) return;
-    // Lock codec while an active ffmpeg pipe is already ingesting either format (prevents silent frame drop)
-    if (sess.ffmpegProc && sess.ffmpegInputCodec === 'mjpeg') {
-      if (sess.codec !== 'jpeg') {
-        sess.codec = 'jpeg';
-        this.sendToAgent(sess.deviceId, { type: 'set_codec', sessionId: sess.sessionId, codec: 'jpeg' });
-        this.broadcastToViewers(sess, { type: 'media_info', sessionId: sess.sessionId, codec: 'jpeg' });
-      }
-      return;
-    }
-    if (sess.ffmpegProc && sess.ffmpegInputCodec === 'h264') {
-      if (sess.codec !== 'h264') {
-        sess.codec = 'h264';
-        this.sendToAgent(sess.deviceId, { type: 'set_codec', sessionId: sess.sessionId, codec: 'h264' });
-        this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
-        this.broadcastToViewers(sess, { type: 'media_info', sessionId: sess.sessionId, codec: 'h264' });
+    // Lock codec while an active ffmpeg pipe is already ingesting a format (prevents silent frame drop)
+    if (sess.ffmpegProc && sess.ffmpegInputCodec) {
+      const lockedCodec: MediaStreamCodec =
+        sess.ffmpegInputCodec === 'mjpeg' ? 'jpeg' : sess.ffmpegInputCodec;
+      if (sess.codec !== lockedCodec) {
+        sess.codec = lockedCodec;
+        this.sendToAgent(sess.deviceId, { type: 'set_codec', sessionId: sess.sessionId, codec: lockedCodec });
+        if (lockedCodec !== 'jpeg') {
+          this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
+        }
+        this.broadcastToViewers(sess, {
+          type: 'media_info',
+          sessionId: sess.sessionId,
+          codec: lockedCodec,
+          codecHw: sess.codecHw,
+          availableCodecs: this.getAvailableCodecsForSession(sess),
+          networkConstrained: sess.networkConstrained
+        });
       }
       return;
     }
 
-    let allViewersSupportH264 = sess.viewers.size > 0;
-    for (const v of sess.viewers) {
-      if (!sess.viewerH264Sockets.has(v)) {
-        allViewersSupportH264 = false;
-        break;
-      }
-    }
-
-    const desiredCodec: MediaStreamCodec =
-      sess.agentSupportsH264 && allViewersSupportH264 && sess.ffmpegInputCodec !== 'mjpeg' ? 'h264' : 'jpeg';
+    const picked = this.selectOptimalCodec(sess);
+    const desiredCodec = picked.codec;
+    const changed = desiredCodec !== sess.codec || picked.hw !== sess.codecHw;
+    sess.codecHw = picked.hw;
 
     if (desiredCodec !== sess.codec) {
       sess.codec = desiredCodec;
-      if (desiredCodec === 'h264') {
+      if (desiredCodec !== 'jpeg') {
         sess.waitingForH264KeyframeForRec = sess.recordingEnabled;
       }
       this.sendToAgent(sess.deviceId, { type: 'set_codec', sessionId: sess.sessionId, codec: desiredCodec });
-      if (desiredCodec === 'h264') {
+      if (desiredCodec !== 'jpeg') {
         this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
       }
+    }
+    if (changed) {
       this.broadcastToViewers(sess, {
         type: 'media_info',
         sessionId: sess.sessionId,
         deviceId: sess.deviceId,
         mode: sess.mode,
         codec: desiredCodec,
+        codecHw: sess.codecHw,
+        availableCodecs: this.getAvailableCodecsForSession(sess),
+        networkConstrained: sess.networkConstrained,
         recordingEnabled: sess.recordingEnabled,
         recordingPaused: sess.recordingPaused,
         recordingId: sess.recordingId
@@ -1143,38 +1377,63 @@ class MediaRelayHub {
     }
   }
 
-  public handleAgentH264Frame(
+  public handleAgentVideoFrame(
     sessionId: string,
+    codec: VideoStreamCodec,
     width: number,
     height: number,
     isKeyframe: boolean,
+    isHw: boolean,
     timestampMs: number,
-    h264Buf: Buffer
+    frameBuf: Buffer
   ): void {
     const sess = this.sessions.get(sessionId);
-    if (!sess || sess.closing || h264Buf.length === 0 || h264Buf.length > MAX_MEDIA_FRAME_BYTES) return;
+    if (!sess || sess.closing || frameBuf.length === 0 || frameBuf.length > MAX_MEDIA_FRAME_BYTES) return;
 
-    sess.codec = 'h264';
+    const hwChanged = sess.codec !== codec || sess.codecHw !== isHw;
+    sess.codec = codec;
+    sess.codecHw = isHw;
     sess.lastFrameAt = Date.now();
     sess.width = width || sess.width;
     sess.height = height || sess.height;
     sess.framesReceived += 1;
     if (isKeyframe) {
-      sess.lastH264Keyframe = h264Buf;
-      sess.lastH264KeyframeWidth = sess.width;
-      sess.lastH264KeyframeHeight = sess.height;
-      sess.lastH264KeyframeTsMs = timestampMs;
+      sess.lastVideoKeyframe = frameBuf;
+      sess.lastVideoKeyframeCodec = codec;
+      sess.lastVideoKeyframeWidth = sess.width;
+      sess.lastVideoKeyframeHeight = sess.height;
+      sess.lastVideoKeyframeTsMs = timestampMs;
+      sess.lastVideoKeyframeHw = isHw;
+      if (codec === 'h264') {
+        sess.lastH264Keyframe = frameBuf;
+        sess.lastH264KeyframeWidth = sess.width;
+        sess.lastH264KeyframeHeight = sess.height;
+        sess.lastH264KeyframeTsMs = timestampMs;
+      }
     }
 
-    const packet = this.buildH264ViewerPacket(sess.width, sess.height, isKeyframe, timestampMs, h264Buf);
+    if (hwChanged && sess.viewers.size > 0) {
+      this.broadcastToViewers(sess, {
+        type: 'media_info',
+        sessionId: sess.sessionId,
+        codec: sess.codec,
+        codecHw: sess.codecHw,
+        availableCodecs: this.getAvailableCodecsForSession(sess),
+        networkConstrained: sess.networkConstrained
+      });
+    }
+
+    const packet =
+      codec === 'h264'
+        ? this.buildH264ViewerPacket(sess.width, sess.height, isKeyframe, timestampMs, frameBuf, isHw)
+        : this.buildVvidViewerPacket(codec === 'vp9' ? 2 : 3, isKeyframe, isHw, sess.width, sess.height, timestampMs, frameBuf);
     this.broadcastViewerBinaryPacket(sess, packet, true, isKeyframe);
 
     if (sess.recordingEnabled && !sess.recordingPaused && !sess.recordingSaved && !sess.closing && !sess.ffmpegFailed) {
-      if (sess.ffmpegProc && sess.ffmpegInputCodec && sess.ffmpegInputCodec !== 'h264') {
+      if (sess.ffmpegProc && sess.ffmpegInputCodec && sess.ffmpegInputCodec !== codec) {
         return;
       }
       if (!sess.ffmpegProc && !isKeyframe) {
-        // Ensure FFmpeg H.264 stream always starts cleanly on SPS/PPS + IDR keyframe
         sess.waitingForH264KeyframeForRec = true;
         if (this.sendToAgent) {
           this.sendToAgent(sess.deviceId, { type: 'request_keyframe', sessionId: sess.sessionId });
@@ -1185,11 +1444,20 @@ class MediaRelayHub {
         return;
       }
       sess.waitingForH264KeyframeForRec = false;
-      this.ensureFfmpegRecorder(sess, 'h264');
+      this.ensureFfmpegRecorder(sess, codec);
       const stdin = sess.ffmpegProc?.stdin;
       if (stdin && stdin.writable && !sess.ffmpegBackpressured) {
         try {
-          const ok = stdin.write(h264Buf);
+          let payloadToWrite = frameBuf;
+          if (codec === 'vp9' || codec === 'av1') {
+            if (!sess.ffmpegIvfHeaderWritten) {
+              const fourcc = codec === 'vp9' ? 'VP90' : 'AV01';
+              stdin.write(buildIvfFileHeader(fourcc, sess.width || 1280, sess.height || 720, 15));
+              sess.ffmpegIvfHeaderWritten = true;
+            }
+            payloadToWrite = buildIvfFramePacket(frameBuf, sess.recordedFrames);
+          }
+          const ok = stdin.write(payloadToWrite);
           sess.recordedFrames += 1;
           if (!ok) sess.ffmpegBackpressured = true;
         } catch {
@@ -1197,6 +1465,17 @@ class MediaRelayHub {
         }
       }
     }
+  }
+
+  public handleAgentH264Frame(
+    sessionId: string,
+    width: number,
+    height: number,
+    isKeyframe: boolean,
+    timestampMs: number,
+    h264Buf: Buffer
+  ): void {
+    this.handleAgentVideoFrame(sessionId, 'h264', width, height, isKeyframe, false, timestampMs, h264Buf);
   }
 
   public handleAgentStatus(sessionId: string, status: Record<string, any>): void {
@@ -1277,17 +1556,81 @@ class MediaRelayHub {
 
     const msgType = String(msg.type || '');
     if (msgType === 'viewer_capabilities') {
-      const codecs = Array.isArray(msg.codecs) ? msg.codecs.map((c: any) => String(c || '').toLowerCase()) : [];
-      const supportsH264 = codecs.includes('h264');
+      const allowedCodecs = new Set<MediaStreamCodec>(['jpeg', 'h264', 'vp9', 'av1']);
+      const codecsRaw = Array.isArray(msg.codecs) ? msg.codecs : [];
+      const codecSet = new Set<MediaStreamCodec>();
+      for (const item of codecsRaw) {
+        const c = String(item || '').trim().toLowerCase() as MediaStreamCodec;
+        if (allowedCodecs.has(c)) codecSet.add(c);
+      }
+      const hwCodecSet = new Set<VideoStreamCodec>();
+      if (Array.isArray(msg.codecDetails)) {
+        for (const d of msg.codecDetails) {
+          if (!d || typeof d !== 'object') continue;
+          const c = String((d as any).codec || '').trim().toLowerCase();
+          if ((c === 'h264' || c === 'vp9' || c === 'av1') && (d as any).hw) {
+            hwCodecSet.add(c);
+          }
+        }
+      }
+      const supportsH264 = codecSet.has('h264');
       const vSock = typeof viewerCtx === 'object' ? viewerCtx?.viewerSocket : undefined;
+      const dl = Number(msg.downlinkMbps);
+      const rtt = Number(msg.rttMs);
       if (vSock) {
         if (supportsH264) sess.viewerH264Sockets.add(vSock);
         else sess.viewerH264Sockets.delete(vSock);
+        sess.viewerCodecMap.set(vSock, {
+          codecs: codecSet.size > 0 ? codecSet : new Set<MediaStreamCodec>(['jpeg']),
+          hwCodecs: hwCodecSet,
+          supportsVvid: Boolean(msg.supportsVvid),
+          downlinkMbps: Number.isFinite(dl) && dl > 0 ? dl : undefined,
+          rttMs: Number.isFinite(rtt) && rtt >= 0 ? rtt : undefined
+        });
       } else if (!supportsH264) {
         sess.viewerH264Sockets.clear();
       }
+      if (typeof msg.preferredCodec === 'string') {
+        const p = msg.preferredCodec.trim().toLowerCase();
+        if (p === 'auto' || p === 'jpeg' || p === 'h264' || p === 'vp9' || p === 'av1') {
+          sess.manualCodecOverride = p;
+        }
+      }
       this.renegotiateStreamCodec(sess);
       return true;
+    }
+    if (msgType === 'media_ping') {
+      const vSock = typeof viewerCtx === 'object' ? viewerCtx?.viewerSocket : undefined;
+      if (vSock && vSock.readyState === 1) {
+        try {
+          vSock.send(JSON.stringify({ type: 'media_pong', t: msg.t ?? Date.now() }));
+        } catch {}
+      }
+      return true;
+    }
+    if (msgType === 'network_metrics') {
+      const vSock = typeof viewerCtx === 'object' ? viewerCtx?.viewerSocket : undefined;
+      const dl = Number(msg.downlinkMbps);
+      const rtt = Number(msg.rttMs);
+      if (vSock) {
+        const cur = sess.viewerCodecMap.get(vSock);
+        if (cur) {
+          if (Number.isFinite(dl) && dl > 0) cur.downlinkMbps = dl;
+          if (Number.isFinite(rtt) && rtt >= 0) cur.rttMs = rtt;
+        }
+      }
+      this.renegotiateStreamCodec(sess);
+      return true;
+    }
+    if (msgType === 'set_codec') {
+      if (isGuest || isViewOnly) return false;
+      const c = String(msg.codec || 'auto').trim().toLowerCase();
+      if (c === 'auto' || c === 'jpeg' || c === 'h264' || c === 'vp9' || c === 'av1') {
+        sess.manualCodecOverride = c;
+        this.renegotiateStreamCodec(sess);
+        return true;
+      }
+      return false;
     }
     if (msgType === 'request_keyframe') {
       const now = Date.now();

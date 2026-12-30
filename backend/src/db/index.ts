@@ -2043,6 +2043,9 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', 'scim_default_tenant_id TEXT');
   safeAddColumn('settings', 'passkeys_enabled INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'h264_streaming_enabled INTEGER NOT NULL DEFAULT 1');
+  safeAddColumn('settings', "oidc_stepup_acr_values TEXT NOT NULL DEFAULT ''");
+  safeAddColumn('settings', "media_hw_accel_mode TEXT NOT NULL DEFAULT 'auto'");
+  safeAddColumn('settings', "media_preferred_codec TEXT NOT NULL DEFAULT 'auto'");
 
   safeAddColumn('devices', 'cis_score_pct REAL');
   safeAddColumn('devices', 'cis_last_scan_at TEXT');

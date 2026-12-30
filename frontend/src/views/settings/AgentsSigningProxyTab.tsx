@@ -14,6 +14,7 @@ import {
 import { ReverseProxySelfTestPanel } from '../../components/ReverseProxySelfTestPanel.js';
 import { SigningApiGuideBox } from '../../components/SigningApiGuideBox.js';
 import { TlsCertPinningSection } from '../../components/TlsCertPinningSection.js';
+import { HwAccelTestCard } from '../../components/HwAccelTestCard.js';
 import {
   getErrorMessage,
   isMfaRequiredResponse,
@@ -463,19 +464,11 @@ export const AgentsSigningProxyTab: React.FC<AgentsSigningProxyTabProps> = ({
           </div>
         </div>
 
+        <div style={{ marginBottom: '1rem' }}>
+          <HwAccelTestCard formData={formData} updateFormField={updateFormField} />
+        </div>
+
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem' }}>
-          <div className="form-group">
-            <label className="form-label">H.264 Low-Latency Streaming (WSS + WebCodecs)</label>
-            <select
-              className="glass-select"
-              value={(formData.h264_streaming_enabled ?? 1) ? 'enabled' : 'disabled'}
-              onChange={(e) => updateFormField('h264_streaming_enabled', e.target.value === 'enabled' ? 1 : 0)}
-              id="h264-streaming-select"
-            >
-              <option value="enabled">Enabled (Auto-negotiate H.264, fallback to JPEG)</option>
-              <option value="disabled">Disabled (Force JPEG frames for all viewers)</option>
-            </select>
-          </div>
           <div className="form-group">
             <label className="form-label">Minimum Role to Download Installers</label>
             <select

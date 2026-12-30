@@ -196,10 +196,12 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [remoteClipboardText, setRemoteClipboardText] = useState<string | null>(null);
   const [copiedRemoteClip, setCopiedRemoteClip] = useState(false);
   const [lockingScreen, setLockingScreen] = useState(false);
-  const [activeCodec, setActiveCodec] = useState<'h264' | 'jpeg'>('jpeg');
+  const [activeCodec, setActiveCodec] = useState<'h264' | 'vp9' | 'av1' | 'jpeg'>('jpeg');
+  const [activeCodecHw, setActiveCodecHw] = useState<boolean>(false);
   const [liveFps, setLiveFps] = useState<number>(0);
-  const [codecPreference, setCodecPreference] = useState<'auto' | 'jpeg'>('auto');
-  const [browserSupportsH264, setBrowserSupportsH264] = useState<boolean>(false);
+  const [codecPreference, setCodecPreference] = useState<'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg'>('auto');
+  const [browserCodecs, setBrowserCodecs] = useState<Array<'h264' | 'vp9' | 'av1'>>([]);
+  const [availableSessionCodecs, setAvailableSessionCodecs] = useState<Array<'h264' | 'vp9' | 'av1' | 'jpeg'>>(['jpeg']);
   const [showRemoteCursor, setShowRemoteCursor] = useState<boolean>(true);
   const [localCursorStyle, setLocalCursorStyle] = useState<'crosshair' | 'arrow' | 'dot' | 'none'>(() => {
     try {
@@ -218,7 +220,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
 
   const initialQualityRef = useRef({ maxWidth: 3840, quality: 80, fps: 15 });
   const fpsWindowCountRef = useRef<number>(0);
-  const codecPrefRef = useRef<'auto' | 'jpeg'>('auto');
+  const codecPrefRef = useRef<'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg'>('auto');
+  const browserCodecListRef = useRef<Array<'h264' | 'vp9' | 'av1'>>([]);
+  const browserCodecDetailsRef = useRef<Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean }>>([]);
   const showRemoteCursorRef = useRef<boolean>(true);
   const clipCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingMouseMoveRef = useRef<{ x: number; y: number } | null>(null);
@@ -1132,6 +1136,13 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     let decoderFailed = false;
     let decoderDim = { w: 0, h: 0 };
     let chosenH264Codec: string | null = null;
+    let chosenVp9Codec: string | null = null;
+    let chosenAv1Codec: string | null = null;
+    let activeDecoderCodecName: 'h264' | 'vp9' | 'av1' | null = null;
+    let currentFrameHw = false;
+    let pingTimer: number | null = null;
+    let lastRttSent: number | null = null;
+    const probedDetails: Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean }> = [];
     const mediaPath = sessionDescriptor.mediaWsPath;
     const streamKey = `${mediaPath}:${sessionRetrySeq}:${isGuestPortal ? guestGrantId || '' : 'tech'}`;
     nativeFramesRef.current = 0;
@@ -1166,6 +1177,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       }
       decoderConfigured = false;
       configuredCodec = null;
+      activeDecoderCodecName = null;
       waitingForKeyframe = true;
       decoderDim = { w: 0, h: 0 };
     };
@@ -1174,9 +1186,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       decoderFailed = true;
       closeVideoDecoder();
       setActiveCodec('jpeg');
+      setActiveCodecHw(false);
       try {
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'viewer_capabilities', codecs: ['jpeg'] }));
+          ws.send(JSON.stringify({ type: 'viewer_capabilities', codecs: ['jpeg'], supportsVvid: true }));
         }
       } catch {
         // Ignore capability downgrade send failure
@@ -1194,6 +1207,11 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         if (st && st.h264StreamingEnabled === false) {
           globalH264Allowed = false;
         }
+        if (st && st.mediaPreferredCodec && ['auto', 'h264', 'vp9', 'av1', 'jpeg'].includes(st.mediaPreferredCodec) && codecPrefRef.current === 'auto') {
+          if (st.mediaPreferredCodec === 'jpeg') {
+            globalH264Allowed = false;
+          }
+        }
         if (tk?.ticket) {
           const sep = mediaPath.includes('?') ? '&' : '?';
           query = `${sep}ticket=${encodeURIComponent(tk.ticket)}`;
@@ -1203,18 +1221,45 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       }
 
       if (globalH264Allowed && typeof VideoDecoder !== 'undefined' && typeof VideoDecoder.isConfigSupported === 'function') {
-        for (const candidate of ['avc1.4D402A', 'avc1.4D4028', 'avc1.42E028', 'avc1.42E01F', 'avc1.42001f']) {
-          try {
-            const sup = await VideoDecoder.isConfigSupported({ codec: candidate, optimizeForLatency: true });
-            if (sup.supported) {
-              chosenH264Codec = candidate;
-              break;
+        const probeCodec = async (candidates: string[]): Promise<{ codec: string; hw: boolean } | null> => {
+          for (const accel of ['prefer-hardware', 'no-preference'] as const) {
+            for (const candidate of candidates) {
+              try {
+                const sup = await VideoDecoder.isConfigSupported({
+                  codec: candidate,
+                  optimizeForLatency: true,
+                  hardwareAcceleration: accel
+                });
+                if (sup.supported) {
+                  return { codec: candidate, hw: accel === 'prefer-hardware' };
+                }
+              } catch {
+                // Try next profile/level string
+              }
             }
-          } catch {
-            // Try next profile level string
           }
+          return null;
+        };
+        const [h264Hit, vp9Hit, av1Hit] = await Promise.all([
+          probeCodec(['avc1.4D402A', 'avc1.4D4028', 'avc1.42E028', 'avc1.42E01F', 'avc1.42001f']),
+          probeCodec(['vp09.00.41.08', 'vp09.00.31.08', 'vp09.00.10.08']),
+          probeCodec(['av01.0.08M.08', 'av01.0.05M.08', 'av01.0.04M.08'])
+        ]);
+        if (h264Hit) {
+          chosenH264Codec = h264Hit.codec;
+          probedDetails.push({ codec: 'h264', hw: h264Hit.hw });
+        }
+        if (vp9Hit) {
+          chosenVp9Codec = vp9Hit.codec;
+          probedDetails.push({ codec: 'vp9', hw: vp9Hit.hw });
+        }
+        if (av1Hit) {
+          chosenAv1Codec = av1Hit.codec;
+          probedDetails.push({ codec: 'av1', hw: av1Hit.hw });
         }
       }
+      browserCodecDetailsRef.current = probedDetails;
+      browserCodecListRef.current = probedDetails.map((d) => d.codec);
 
       if (cancelled) return;
       const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1231,7 +1276,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           setPrivacyBlankScreen(false);
           setPrivacyHoldThemeInfo('');
           setActiveCodec('jpeg');
-          setBrowserSupportsH264(Boolean(chosenH264Codec));
+          setActiveCodecHw(false);
+          setBrowserCodecs(probedDetails.map((d) => d.codec));
           setNativeStreamState({
             key: streamKey,
             wsState: 'live',
@@ -1241,16 +1287,22 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             frames: 0
           });
           try {
-            const wantH264 = Boolean(chosenH264Codec) && codecPrefRef.current === 'auto';
+            const navConn = (navigator as Navigator & { connection?: { downlink?: number; rtt?: number } }).connection;
+            const downlinkMbps = typeof navConn?.downlink === 'number' && navConn.downlink > 0 ? navConn.downlink : undefined;
+            const rttMs = typeof navConn?.rtt === 'number' && navConn.rtt >= 0 ? navConn.rtt : undefined;
+            const capCodecs: string[] =
+              codecPrefRef.current === 'jpeg' ? ['jpeg'] : [...probedDetails.map((d) => d.codec), 'jpeg'];
             ws?.send(
               JSON.stringify({
                 type: 'viewer_capabilities',
-                codecs: wantH264 ? ['h264', 'jpeg'] : ['jpeg']
+                codecs: capCodecs,
+                codecDetails: probedDetails,
+                supportsVvid: true,
+                preferredCodec: codecPrefRef.current,
+                ...(downlinkMbps !== undefined ? { downlinkMbps } : {}),
+                ...(rttMs !== undefined ? { rttMs } : {})
               })
             );
-            if (codecPrefRef.current === 'jpeg') {
-              ws?.send(JSON.stringify({ type: 'set_codec', codec: 'jpeg' }));
-            }
             if (!showRemoteCursorRef.current) {
               ws?.send(JSON.stringify({ type: 'set_cursor_options', showRemoteCursor: false }));
             }
@@ -1262,6 +1314,11 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 fps: initialQualityRef.current.fps
               })
             );
+            pingTimer = window.setInterval(() => {
+              if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'media_ping', t: Date.now() }));
+              }
+            }, 5000);
           } catch {
             // Ignore initial quality control error
           }
@@ -1310,7 +1367,35 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               }
               return;
             }
+            if (msg.type === 'media_pong' && typeof msg.t === 'number') {
+              const rttMs = Math.max(0, Date.now() - msg.t);
+              if (lastRttSent === null || Math.abs(rttMs - lastRttSent) >= 25) {
+                lastRttSent = rttMs;
+                const navConn = (navigator as Navigator & { connection?: { downlink?: number } }).connection;
+                ws?.send(
+                  JSON.stringify({
+                    type: 'network_metrics',
+                    rttMs,
+                    ...(typeof navConn?.downlink === 'number' && navConn.downlink > 0 ? { downlinkMbps: navConn.downlink } : {})
+                  })
+                );
+              }
+              return;
+            }
             if (msg.type === 'media_status' || msg.type === 'media_info') {
+              if (msg.type === 'media_info') {
+                if (typeof msg.codecHw === 'boolean') {
+                  setActiveCodecHw(msg.codecHw);
+                }
+                if (Array.isArray(msg.availableCodecs)) {
+                  const filtered = msg.availableCodecs
+                    .map((c: unknown) => String(c || '').toLowerCase())
+                    .filter((c: string): c is 'h264' | 'vp9' | 'av1' | 'jpeg' =>
+                      c === 'h264' || c === 'vp9' || c === 'av1' || c === 'jpeg'
+                    );
+                  if (filtered.length > 0) setAvailableSessionCodecs(filtered);
+                }
+              }
               const nextMsg = msg.detail ? String(msg.detail) : msg.statusMessage ? String(msg.statusMessage) : undefined;
               const infoW = Number(msg.width) > 0 ? Number(msg.width) : undefined;
               const infoH = Number(msg.height) > 0 ? Number(msg.height) : undefined;
@@ -1408,31 +1493,49 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
 
         if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 4) {
           const view = new Uint8Array(ev.data);
-          // Detect H.264 Annex-B media packet: "VH26" + flags(1B) + w(2B) + h(2B) + tsMs(4B) + AU
-          if (
+          const isVh26 =
             view.byteLength > 13 &&
             view[0] === 0x56 &&
             view[1] === 0x48 &&
             view[2] === 0x32 &&
-            view[3] === 0x36
-          ) {
+            view[3] === 0x36;
+          const isVvid =
+            view.byteLength > 14 &&
+            view[0] === 0x56 &&
+            view[1] === 0x56 &&
+            view[2] === 0x49 &&
+            view[3] === 0x44;
+          // Detect "VH26" (legacy H.264) or "VVID" (adaptive multi-codec: 1=H.264, 2=VP9, 3=AV1)
+          if (isVh26 || isVvid) {
             if (codecPrefRef.current === 'jpeg') {
               return;
             }
-            if (decoderFailed || !chosenH264Codec || typeof VideoDecoder === 'undefined') {
+            const pktCodecId = isVh26 ? 1 : view[4];
+            const pktCodecName: 'h264' | 'vp9' | 'av1' =
+              pktCodecId === 2 ? 'vp9' : pktCodecId === 3 ? 'av1' : 'h264';
+            const pktFlags = isVh26 ? view[4] : view[5];
+            const isKey = (pktFlags & 0x01) !== 0;
+            const isHw = (pktFlags & 0x02) !== 0;
+            currentFrameHw = isHw;
+            const fallbackCodecStr =
+              pktCodecName === 'vp9' ? chosenVp9Codec : pktCodecName === 'av1' ? chosenAv1Codec : chosenH264Codec;
+            if (decoderFailed || !fallbackCodecStr || typeof VideoDecoder === 'undefined') {
               fallbackToJpeg();
               return;
             }
-            const isKey = (view[4] & 0x01) !== 0;
-            const w = (view[5] << 8) | view[6];
-            const h = (view[7] << 8) | view[8];
-            const tsMs = ((view[9] << 24) | (view[10] << 16) | (view[11] << 8) | view[12]) >>> 0;
-            const au = view.subarray(13);
+            const w = isVh26 ? (view[5] << 8) | view[6] : (view[6] << 8) | view[7];
+            const h = isVh26 ? (view[7] << 8) | view[8] : (view[8] << 8) | view[9];
+            const tsMs = isVh26
+              ? ((view[9] << 24) | (view[10] << 16) | (view[11] << 8) | view[12]) >>> 0
+              : ((view[10] << 24) | (view[11] << 16) | (view[12] << 8) | view[13]) >>> 0;
+            const au = view.subarray(isVh26 ? 13 : 14);
             if (w <= 0 || h <= 0 || au.byteLength === 0) return;
             frameDimRef.current = { w, h };
 
             try {
-              if (!videoDecoder || videoDecoder.state === 'closed') {
+              if (!videoDecoder || videoDecoder.state === 'closed' || activeDecoderCodecName !== pktCodecName) {
+                closeVideoDecoder();
+                const decCodecLabel = pktCodecName;
                 videoDecoder = new VideoDecoder({
                   output: (frame) => {
                     try {
@@ -1452,7 +1555,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                       nativeFramesRef.current += 1;
                       fpsWindowCountRef.current += 1;
                       const frameCount = nativeFramesRef.current;
-                      setActiveCodec('h264');
+                      setActiveCodec(decCodecLabel);
+                      setActiveCodecHw(currentFrameHw);
                       setNativeStreamState((prev) => {
                         if (
                           prev.key === streamKey &&
@@ -1477,12 +1581,13 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     if (!cancelled) fallbackToJpeg();
                   }
                 });
+                activeDecoderCodecName = pktCodecName;
                 decoderConfigured = false;
                 waitingForKeyframe = true;
               }
 
-              const spsCodec = isKey ? extractAvcCodecFromAnnexB(au) : null;
-              const targetCodec = spsCodec || chosenH264Codec;
+              const spsCodec = pktCodecName === 'h264' && isKey ? extractAvcCodecFromAnnexB(au) : null;
+              const targetCodec = spsCodec || fallbackCodecStr;
               if (
                 !decoderConfigured ||
                 decoderDim.w !== w ||
@@ -1496,14 +1601,14 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   });
                   configuredCodec = targetCodec;
                 } catch {
-                  if (spsCodec && chosenH264Codec && spsCodec !== chosenH264Codec) {
+                  if (spsCodec && fallbackCodecStr && spsCodec !== fallbackCodecStr) {
                     videoDecoder.configure({
-                      codec: chosenH264Codec,
+                      codec: fallbackCodecStr,
                       optimizeForLatency: true
                     });
-                    configuredCodec = chosenH264Codec;
+                    configuredCodec = fallbackCodecStr;
                   } else {
-                    throw new Error('H.264 decoder configure failed');
+                    throw new Error(`${pktCodecName} decoder configure failed`);
                   }
                 }
                 decoderConfigured = true;
@@ -1631,6 +1736,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
 
     return () => {
       cancelled = true;
+      if (pingTimer !== null) window.clearInterval(pingTimer);
       mediaWsRef.current = null;
       closeVideoDecoder();
       if (ws) {
@@ -2208,16 +2314,18 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     {liveFps} FPS
                   </span>
                   <span
-                    className={`status-pill ${activeCodec === 'h264' ? 'status-online' : 'status-offline'}`}
+                    className={`status-pill ${activeCodec !== 'jpeg' ? 'status-online' : 'status-offline'}`}
                     style={{ fontSize: '0.64rem', padding: '0.08rem 0.42rem' }}
                     title={
-                      activeCodec === 'h264'
-                        ? 'Hardware/WebCodecs H.264 stream over WebSocket'
+                      activeCodec !== 'jpeg'
+                        ? `Adaptive WebCodecs ${activeCodec.toUpperCase()} stream (${activeCodecHw ? 'hardware accelerated' : 'software fallback'})`
                         : 'JPEG frame stream (automatic fallback)'
                     }
                     id="remote-stream-codec-pill"
                   >
-                    {activeCodec === 'h264' ? 'H.264' : 'JPEG'}
+                    {activeCodec === 'jpeg'
+                      ? 'JPEG'
+                      : `${activeCodec.toUpperCase()} · ${activeCodecHw ? 'HW' : 'SW'}`}
                   </span>
 
                   {/* Multi-Monitor Selector (Gracefully degrades if 0 or 1 display) */}
@@ -2357,22 +2465,48 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                             style={{ padding: '0.3rem 0.5rem', fontSize: '0.75rem' }}
                             value={codecPreference}
                             onChange={(e) => {
-                              const nextPref = e.target.value === 'jpeg' ? 'jpeg' : 'auto';
+                              const raw = e.target.value;
+                              const nextPref: 'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg' =
+                                raw === 'h264' || raw === 'vp9' || raw === 'av1' || raw === 'jpeg' ? raw : 'auto';
                               setCodecPreference(nextPref);
                               codecPrefRef.current = nextPref;
-                              const wantH264 = nextPref === 'auto' && browserSupportsH264;
+                              const advertised =
+                                nextPref === 'jpeg' ? ['jpeg'] : [...browserCodecListRef.current, 'jpeg'];
                               sendMediaControl({
                                 type: 'viewer_capabilities',
-                                codecs: wantH264 ? ['h264', 'jpeg'] : ['jpeg']
+                                codecs: advertised,
+                                codecDetails: browserCodecDetailsRef.current,
+                                supportsVvid: true,
+                                preferredCodec: nextPref
                               });
                               sendMediaControl({
                                 type: 'set_codec',
-                                codec: wantH264 ? 'h264' : 'jpeg'
+                                codec: nextPref
                               });
                             }}
                           >
-                            <option value="auto" disabled={!browserSupportsH264}>
-                              {browserSupportsH264 ? 'Auto (H.264 / JPEG Fallback)' : 'Auto (Browser JPEG Only)'}
+                            <option value="auto" disabled={browserCodecs.length === 0}>
+                              {browserCodecs.length > 0
+                                ? 'Auto (Best for Network: H.264 / VP9 / AV1)'
+                                : 'Auto (Browser JPEG Only)'}
+                            </option>
+                            <option
+                              value="av1"
+                              disabled={!browserCodecs.includes('av1') || !availableSessionCodecs.includes('av1')}
+                            >
+                              AV1 (Lowest Bandwidth)
+                            </option>
+                            <option
+                              value="vp9"
+                              disabled={!browserCodecs.includes('vp9') || !availableSessionCodecs.includes('vp9')}
+                            >
+                              VP9 (Royalty-Free / Crisp Text)
+                            </option>
+                            <option
+                              value="h264"
+                              disabled={!browserCodecs.includes('h264') || !availableSessionCodecs.includes('h264')}
+                            >
+                              H.264 (Lowest Latency)
                             </option>
                             <option value="jpeg">Force JPEG</option>
                           </select>

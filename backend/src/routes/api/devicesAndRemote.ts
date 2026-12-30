@@ -11,6 +11,14 @@ import { resolveEffectiveDevicePolicy, sanitizeEffectivePolicyForResponse } from
 import { quotePowerShellLiteral } from '../../services/agent/installerGenerator.js';
 import { agentSocketHub } from '../../services/agent/socketHub.js';
 import { mediaHub } from '../../services/media/mediaHub.js';
+import {
+  getCachedServerHwAccelReport,
+  getCodecPackStatus,
+  getMediaHwSettings,
+  probeServerHardwareAcceleration,
+  resolveCodecPackFilePath
+} from '../../services/media/hwAccel.js';
+import { authenticateAgentRequest } from '../../services/agent/agentAuth.js';
 import { getDeviceItflowStatus, syncDeviceAssetToItflow } from '../../services/itflow/index.js';
 import { requireModuleEnabled, isModuleEnabled } from '../../services/modules/index.js';
 import { handleAgentCheckInOrWake } from '../../services/offboarding/index.js';
@@ -3014,4 +3022,55 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
   };
   server.post('/api/devices/:id/provision-amt', handleProvisionAmt);
   server.post('/api/devices/:id/configure-amt', handleProvisionAmt);
+
+  // ============================================================================
+  // Server Hardware Acceleration Probe & Optional Endpoint Codec Packs
+  // ============================================================================
+  server.get('/api/media/hw-accel/status', async () => {
+    const cached = getCachedServerHwAccelReport();
+    const mediaSettings = getMediaHwSettings();
+    return {
+      success: true,
+      report: cached,
+      media_hw_accel_mode: mediaSettings.hwAccelMode,
+      media_preferred_codec: mediaSettings.preferredCodec,
+      codecPacks: getCodecPackStatus()
+    };
+  });
+
+  server.post('/api/media/hw-accel/test', async (request, reply) => {
+    const settingsRow = (db.prepare('SELECT is_onboarded, oobe_completed FROM settings WHERE id = 1').get() || {}) as any;
+    const isOnboarded = Boolean(settingsRow.is_onboarded || settingsRow.oobe_completed);
+    if (isOnboarded && !isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.status(403).send({ error: 'Super Admin privileges required to run hardware acceleration probes.' });
+    }
+    const rate = checkRateLimit(`hw-accel-probe:${request.auth?.user?.id || request.ip}`, 10, 5 * 60_000);
+    if (!rate.allowed) {
+      return reply.status(429).send({ error: 'Too many hardware probe attempts. Please wait a moment.' });
+    }
+    const report = await probeServerHardwareAcceleration({ forceRefresh: true });
+    return { success: true, report };
+  });
+
+  server.get('/api/agent/codec-pack', async (request, reply) => {
+    const agentAuth = authenticateAgentRequest(request, { allowTombstone: false });
+    if (!agentAuth.valid || !agentAuth.device) {
+      return reply.status(401).send({ error: 'Unauthorized agent token' });
+    }
+    const q = (request.query || {}) as { os?: string; arch?: string };
+    const osName = String(q.os || agentAuth.device.os_type || '').trim();
+    const archName = String(q.arch || 'x64').trim();
+    const packPath = resolveCodecPackFilePath(osName, archName);
+    if (!packPath) {
+      return reply.status(404).send({
+        error: 'No optional codec pack is installed on this server for the requested platform.'
+      });
+    }
+    const buf = await fs.promises.readFile(packPath);
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    reply.header('Content-Type', 'application/octet-stream');
+    reply.header('X-Vitrine-Codec-Sha256', sha256);
+    reply.header('Content-Disposition', buildSafeContentDisposition(path.basename(packPath)));
+    return reply.send(buf);
+  });
 }
