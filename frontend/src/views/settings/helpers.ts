@@ -57,9 +57,32 @@ export const ALL_SETTINGS_RESOURCES: SettingsResourceKey[] = [
 
 export function isErrorMessage(msg?: string | null): boolean {
   if (!msg) return false;
-  return /^(error(?!-)\b|failed\b|unable\b|cannot\b|invalid\b|forbidden\b|unauthorized\b|denied\b|rejected\b|offsite (replication|browse) failed|upload rejected|restore (blocked|error)|rollback (failed|error)|agent rebuild\/re-sign (failed|error)|sync (encountered|failed)|oidc discovery failed|verification failed|update (did not|error)|must\b|enter\b|select\b|new password|missing|⚠️)/i.test(
+  return /^(error(?!-)\b|failed\b|unable\b|cannot\b|invalid\b|forbidden\b|unauthorized\b|denied\b|rejected\b|offsite (replication|browse) failed|upload rejected|restore (blocked|error)|rollback (failed|error)|agent rebuild\/re-sign (failed|error)|sync (encountered|failed)|oidc (discovery|check) failed|verification failed|update (did not|error)|must\b|enter\b|select\b|new password|missing|⚠️)/i.test(
     msg.trim()
   );
+}
+
+export function resolveOidcCallbackUrl(customDomain?: string | null): string {
+  const configured = String(customDomain || '').trim();
+  if (configured) {
+    try {
+      if (/^https?:\/\//i.test(configured)) {
+        const parsed = new URL(configured);
+        return `${parsed.protocol}//${parsed.host}/api/auth/oidc/callback`;
+      }
+      const cleanHost = configured.split('/')[0].trim();
+      if (/^[a-zA-Z0-9.:[\]-]+$/.test(cleanHost)) {
+        return `https://${cleanHost}/api/auth/oidc/callback`;
+      }
+    } catch {
+      // Fall through to current browser origin
+    }
+  }
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://rmm.yourdomain.com';
+  return `${origin}/api/auth/oidc/callback`;
 }
 
 export function getErrorMessage(err: unknown, fallback = 'Unknown error'): string {

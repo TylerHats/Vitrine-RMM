@@ -205,12 +205,19 @@ export async function verifyMfa(
 export async function testOidcDiscovery(data?: {
   issuerUrl?: string;
   clientId?: string;
+  customDomain?: string;
 }): Promise<{
   success: boolean;
+  reachable?: boolean;
   issuer?: string;
   authorizationEndpoint?: string;
   tokenEndpoint?: string;
   userinfoEndpoint?: string;
+  expectedRedirectUri?: string;
+  clientIdValid?: boolean;
+  redirectUriValid?: boolean;
+  clientCheckStatus?: 'verified' | 'invalid_client_id' | 'invalid_redirect_uri' | 'error' | 'skipped' | 'inconclusive';
+  warning?: string;
   error?: string;
 }> {
   return requestJson('/auth/oidc/test', {

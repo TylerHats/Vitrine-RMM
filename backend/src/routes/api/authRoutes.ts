@@ -11,6 +11,9 @@ import {
   completeOidcCallbackDetailed,
   buildOidcEndSessionUrl,
   resolveRequestOrigin,
+  resolveOriginFromCustomDomain,
+  mapOidcErrorToCode,
+  normalizeIdpOAuthError,
   getOidcStepUpWindowMs
 } from '../../services/auth/oidc.js';
 import { encryptVaultSecret, decryptVaultSecret } from '../../services/vault/index.js';
@@ -156,7 +159,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
   server.get('/api/auth/oidc/login', async (request, reply) => {
     const rate = checkRateLimit(`oidc-login:${request.ip}`, 15, 5 * 60_000);
     if (!rate.allowed) {
-      return reply.redirect(`/?sso_error=${encodeURIComponent('Too many SSO attempts. Please wait and try again.')}`);
+      return reply.redirect('/?sso_error=rate_limited');
     }
     try {
       const redirectUrl = await createOidcAuthorizationRedirect(request);
@@ -173,9 +176,9 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       reply.header('Set-Cookie', cookieParts.join('; '));
       return reply.redirect(redirectUrl);
     } catch (err: any) {
-      return reply.redirect(
-        `/?sso_error=${encodeURIComponent(err?.message || 'Unable to initiate Enterprise SSO login.')}`
-      );
+      const code = mapOidcErrorToCode(err);
+      request.log.warn({ err, code }, 'OIDC login initiation failed');
+      return reply.redirect(`/?sso_error=${code}`);
     }
   });
 
@@ -191,19 +194,17 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       error_description?: string;
     };
     if (query.error) {
-      return reply.redirect(
-        `/?sso_error=${encodeURIComponent(query.error_description || query.error || 'SSO authentication cancelled.')}`
-      );
+      const code = normalizeIdpOAuthError(query.error);
+      request.log.warn({ idpError: query.error, idpDescription: query.error_description, code }, 'OIDC IdP returned error');
+      return reply.redirect(`/?sso_error=${code}`);
     }
     if (!query.code || !query.state) {
-      return reply.redirect(`/?sso_error=${encodeURIComponent('Missing authorization code or state parameter.')}`);
+      return reply.redirect('/?sso_error=missing_code');
     }
     const cookies = parseCookies(request.headers.cookie);
     const cookieState = cookies.vitrine_oidc_state || '';
     if (!cookieState || !constantTimeEquals(cookieState, query.state)) {
-      return reply.redirect(
-        `/?sso_error=${encodeURIComponent('OIDC state validation failed (missing or mismatched state cookie). Please try again.')}`
-      );
+      return reply.redirect('/?sso_error=invalid_state');
     }
     try {
       const result = await completeOidcCallbackDetailed({ code: query.code, state: query.state });
@@ -211,7 +212,7 @@ export function registerAuthRoutes(server: FastifyInstance): void {
         // The step-up must land in the same browser session that asked for it.
         const current = extractAuthContext(request);
         if (!current || !result.sessionTokenHash || current.tokenHash !== result.sessionTokenHash) {
-          return reply.redirect(`/?sso_error=${encodeURIComponent('Your Vitrine session changed while confirming. Please try again.')}`);
+          return reply.redirect('/?sso_error=stepup_session_changed');
         }
         const until = new Date(Date.now() + getOidcStepUpWindowMs()).toISOString();
         db.prepare('UPDATE auth_sessions SET mfa_verified_until = ?, oidc_id_token = ? WHERE token_hash = ?').run(
@@ -251,9 +252,9 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       }
       return reply.redirect('/');
     } catch (err: any) {
-      return reply.redirect(
-        `/?sso_error=${encodeURIComponent(err?.message || 'Enterprise SSO authentication failed.')}`
-      );
+      const code = mapOidcErrorToCode(err);
+      request.log.warn({ err, code }, 'OIDC callback failed');
+      return reply.redirect(`/?sso_error=${code}`);
     }
   });
 
@@ -419,11 +420,11 @@ export function registerAuthRoutes(server: FastifyInstance): void {
   server.get('/api/auth/oidc/step-up', async (request, reply) => {
     const auth = request.auth;
     if (!auth || auth.authMethod !== 'oidc') {
-      return reply.redirect(`/?sso_error=${encodeURIComponent('Confirming with your sign-in provider is only for accounts signed in with SSO.')}`);
+      return reply.redirect('/?sso_error=stepup_sso_only');
     }
     const rate = checkRateLimit(`oidc-stepup:${auth.user.id}`, 10, 5 * 60_000);
     if (!rate.allowed) {
-      return reply.redirect(`/?sso_error=${encodeURIComponent('Too many confirmation attempts. Please wait a few minutes.')}`);
+      return reply.redirect('/?sso_error=rate_limited');
     }
     const q = (request.query || {}) as { returnTo?: string };
     try {
@@ -439,13 +440,20 @@ export function registerAuthRoutes(server: FastifyInstance): void {
       reply.header('Set-Cookie', cookieParts.join('; '));
       return reply.redirect(redirectUrl);
     } catch (err: any) {
-      return reply.redirect(`/?sso_error=${encodeURIComponent(err?.message || 'Could not start the confirmation with your sign-in provider.')}`);
+      const code = mapOidcErrorToCode(err);
+      request.log.warn({ err, code }, 'OIDC step-up initiation failed');
+      return reply.redirect(`/?sso_error=${code}`);
     }
   });
 
   server.post('/api/auth/oidc/test', async (request) => {
-    const body = (request.body || {}) as { issuerUrl?: string; clientId?: string };
-    return await testOidcDiscoveryConfig(body);
+    const body = (request.body || {}) as { issuerUrl?: string; clientId?: string; customDomain?: string };
+    const origin = resolveOriginFromCustomDomain(body.customDomain) || resolveRequestOrigin(request);
+    return await testOidcDiscoveryConfig({
+      issuerUrl: body.issuerUrl,
+      clientId: body.clientId,
+      redirectUri: `${origin}/api/auth/oidc/callback`
+    });
   });
 
   server.post('/api/auth/setup-initial-admin', async (request, reply) => {

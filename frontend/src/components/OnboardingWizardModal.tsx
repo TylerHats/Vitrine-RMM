@@ -38,6 +38,7 @@ import { ReverseProxySelfTestPanel } from './ReverseProxySelfTestPanel.js';
 import { SigningApiGuideBox } from './SigningApiGuideBox.js';
 import { TlsCertPinningSection } from './TlsCertPinningSection.js';
 import { sanitizeSafeUrl } from '../utils/urlSafety.js';
+import { resolveOidcCallbackUrl } from '../views/settings/helpers.js';
 
 interface OnboardingWizardModalProps {
   settings: Settings;
@@ -159,11 +160,13 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
   const [copiedProxyConfig, setCopiedProxyConfig] = useState(false);
   const proxyCopyTimerRef = useRef<number | null>(null);
   const backupCopyTimerRef = useRef<number | null>(null);
+  const oidcCallbackCopyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       if (proxyCopyTimerRef.current !== null) clearTimeout(proxyCopyTimerRef.current);
       if (backupCopyTimerRef.current !== null) clearTimeout(backupCopyTimerRef.current);
+      if (oidcCallbackCopyTimerRef.current !== null) clearTimeout(oidcCallbackCopyTimerRef.current);
     };
   }, []);
 
@@ -221,6 +224,7 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
   const [testingOidc, setTestingOidc] = useState(false);
   const [oidcTestMsg, setOidcTestMsg] = useState<string | null>(null);
   const [oidcIsError, setOidcIsError] = useState(false);
+  const [copiedOidcCallback, setCopiedOidcCallback] = useState(false);
   const [revealedWizardBackupKey, setRevealedWizardBackupKey] = useState<string | null>(null);
   const [revealingBackupKey, setRevealingBackupKey] = useState(false);
   const [backupKeyError, setBackupKeyError] = useState<string | null>(null);
@@ -1312,17 +1316,30 @@ ingress:
                     try {
                       const res = await testOidcDiscovery({
                         issuerUrl: formData.oidc_issuer_url,
-                        clientId: formData.oidc_client_id
+                        clientId: formData.oidc_client_id,
+                        customDomain: formData.custom_domain
                       });
                       if (res.success && !oidcManuallyToggled) {
                         setFormData((prev) => ({ ...prev, oidc_enabled: 1 }));
                       }
                       setOidcIsError(!res.success);
-                      setOidcTestMsg(
-                        res.success
-                          ? `✓ OIDC Discovery verified (${res.issuer}) — Auth endpoint ready.`
-                          : `OIDC check failed: ${res.error || 'Unable to fetch .well-known/openid-configuration'}`
-                      );
+                      if (!res.success) {
+                        setOidcTestMsg(
+                          `OIDC check failed: ${res.error || 'Unable to fetch .well-known/openid-configuration'}`
+                        );
+                      } else if (res.clientCheckStatus === 'skipped') {
+                        setOidcTestMsg(
+                          res.warning || `✓ OIDC Discovery verified (${res.issuer}) — enter your Client ID and re-test.`
+                        );
+                      } else if (res.clientCheckStatus === 'inconclusive') {
+                        setOidcTestMsg(
+                          `✓ OIDC Discovery verified (${res.issuer}) — Client ID check could not be confirmed automatically. Test a real SSO sign-in after saving.`
+                        );
+                      } else {
+                        setOidcTestMsg(
+                          `✓ OIDC Discovery & Client ID verified (${res.issuer}) — Authorization & Token endpoints ready.`
+                        );
+                      }
                     } catch (err: unknown) {
                       setOidcIsError(true);
                       setOidcTestMsg(`OIDC check failed: ${err instanceof Error ? err.message : 'Unable to reach OIDC issuer'}`);
@@ -1383,6 +1400,38 @@ ingress:
                     onChange={(e) => setFormData({ ...formData, oidc_client_secret: e.target.value })}
                   />
                 </div>
+              </div>
+
+              <div className="form-group" style={{ marginBottom: 0 }}>
+                <label className="form-label">Redirect / Callback URI</label>
+                <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                  <input
+                    type="text"
+                    readOnly
+                    className="glass-input"
+                    value={resolveOidcCallbackUrl(formData.custom_domain)}
+                    style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}
+                  />
+                  <button
+                    type="button"
+                    className="btn-glass"
+                    style={{ flexShrink: 0, fontSize: '0.76rem', padding: '0.48rem 0.75rem' }}
+                    onClick={async () => {
+                      const ok = await copyToClipboard(resolveOidcCallbackUrl(formData.custom_domain));
+                      if (ok) {
+                        setCopiedOidcCallback(true);
+                        if (oidcCallbackCopyTimerRef.current !== null) clearTimeout(oidcCallbackCopyTimerRef.current);
+                        oidcCallbackCopyTimerRef.current = window.setTimeout(() => setCopiedOidcCallback(false), 2000);
+                      }
+                    }}
+                  >
+                    {copiedOidcCallback ? <Check size={14} style={{ color: 'var(--accent-success)' }} /> : <Copy size={14} />}
+                    <span>{copiedOidcCallback ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+                <span style={{ display: 'block', marginTop: '0.3rem', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                  Register this exact URL in your identity provider (e.g. Authentik Strict Redirect URI). Scopes: openid profile email · PKCE S256 · IdP must return email_verified=true.
+                </span>
               </div>
 
               {oidcTestMsg && (

@@ -428,6 +428,7 @@ export interface SafeOutboundFetchOptions {
   timeoutMs?: number;
   maxBytes?: number;
   maxRedirects?: number;
+  returnRedirect?: boolean;
   rejectUnauthorized?: boolean;
   allowSelfSigned?: boolean;
   allowInsecureTls?: boolean;
@@ -465,7 +466,10 @@ function stripBodyHeaders(headers: Record<string, string>): Record<string, strin
 async function performSingleSafeOutboundRequest(
   urlStr: string,
   options?: SafeOutboundFetchOptions
-): Promise<{ response?: SafeOutboundResponse; redirect?: { status: number; location?: string } }> {
+): Promise<{
+  response?: SafeOutboundResponse;
+  redirect?: { status: number; location?: string; headers?: SafeOutboundResponse['headers'] };
+}> {
   const parsed = new URL(urlStr);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Unsupported HTTP protocol: ${parsed.protocol}`);
@@ -502,7 +506,10 @@ async function performSingleSafeOutboundRequest(
   return new Promise<{ response?: SafeOutboundResponse; redirect?: { status: number; location?: string } }>((resolve, reject) => {
     let settled = false;
     let activeRes: http.IncomingMessage | null = null;
-    const finishResolve = (val: { response?: SafeOutboundResponse; redirect?: { status: number; location?: string } }) => {
+    const finishResolve = (val: {
+      response?: SafeOutboundResponse;
+      redirect?: { status: number; location?: string; headers?: SafeOutboundResponse['headers'] };
+    }) => {
       if (settled) return;
       settled = true;
       clearTimeout(hardTimer);
@@ -552,7 +559,7 @@ async function performSingleSafeOutboundRequest(
           const rawLoc = res.headers.location;
           const locStr = Array.isArray(rawLoc) ? rawLoc[0] : rawLoc;
           res.resume();
-          finishResolve({ redirect: { status, location: locStr } });
+          finishResolve({ redirect: { status, location: locStr, headers: res.headers } });
           return;
         }
 
@@ -665,6 +672,19 @@ export async function safeOutboundFetch(
       throw new Error('Unexpected empty outbound HTTP outcome.');
     }
     if (maxRedirects === 0) {
+      if (options?.returnRedirect === true) {
+        return {
+          ok: false,
+          status: redir.status,
+          headers: redir.headers || (redir.location ? { location: redir.location } : {}),
+          body: Buffer.alloc(0),
+          bodyBuffer: Buffer.alloc(0),
+          text: () => '',
+          json: () => {
+            throw new Error(`HTTP ${redir.status} redirect response has no JSON body`);
+          }
+        };
+      }
       throw new Error(`Outbound HTTP redirects (${redir.status}) are not permitted by security policy.`);
     }
     if (hop >= maxRedirects) {

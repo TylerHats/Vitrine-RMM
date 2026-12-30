@@ -28,6 +28,89 @@ interface PendingPkceState {
   returnTo?: string;
 }
 
+export type OidcErrorCode =
+  | 'access_denied'
+  | 'invalid_request'
+  | 'unauthorized_client'
+  | 'invalid_client'
+  | 'invalid_scope'
+  | 'invalid_state'
+  | 'missing_code'
+  | 'rate_limited'
+  | 'oidc_disabled'
+  | 'oidc_not_configured'
+  | 'discovery_failed'
+  | 'issuer_mismatch'
+  | 'token_exchange_failed'
+  | 'invalid_id_token'
+  | 'email_unverified'
+  | 'account_already_linked'
+  | 'user_not_provisioned'
+  | 'user_disabled'
+  | 'role_mapping_denied'
+  | 'stepup_sso_only'
+  | 'stepup_session_changed'
+  | 'stepup_account_mismatch'
+  | 'stepup_missing_auth_time'
+  | 'stepup_reused_session'
+  | 'server_error'
+  | 'temporarily_unavailable'
+  | 'sso_failed';
+
+export class OidcFlowError extends Error {
+  public readonly code: OidcErrorCode;
+
+  constructor(code: OidcErrorCode, message: string) {
+    super(message);
+    this.name = 'OidcFlowError';
+    this.code = code;
+  }
+}
+
+const IDP_OAUTH_ERROR_MAP = new Map<string, OidcErrorCode>([
+  ['access_denied', 'access_denied'],
+  ['invalid_request', 'invalid_request'],
+  ['unauthorized_client', 'unauthorized_client'],
+  ['invalid_client', 'invalid_client'],
+  ['invalid_scope', 'invalid_scope'],
+  ['server_error', 'server_error'],
+  ['temporarily_unavailable', 'temporarily_unavailable'],
+  ['login_required', 'access_denied'],
+  ['interaction_required', 'access_denied'],
+  ['consent_required', 'access_denied']
+]);
+
+export function normalizeIdpOAuthError(rawError?: string | null): OidcErrorCode {
+  const key = String(rawError || '').trim().toLowerCase();
+  if (!key) return 'access_denied';
+  return IDP_OAUTH_ERROR_MAP.get(key) || 'access_denied';
+}
+
+export function mapOidcErrorToCode(err: unknown): OidcErrorCode {
+  if (err instanceof OidcFlowError) {
+    return err.code;
+  }
+  return 'sso_failed';
+}
+
+export function resolveOriginFromCustomDomain(customDomain?: string | null): string | null {
+  const configuredDomain = String(customDomain || '').trim();
+  if (!configuredDomain) return null;
+  try {
+    if (/^https?:\/\//i.test(configuredDomain)) {
+      const parsed = new URL(configuredDomain);
+      return `${parsed.protocol}//${parsed.host}`;
+    }
+    const cleanHost = configuredDomain.split('/')[0].trim();
+    if (/^[a-zA-Z0-9.:[\]-]+$/.test(cleanHost)) {
+      return `https://${cleanHost}`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /** How long a successful SSO step-up unlocks sensitive actions, and how old auth_time may be. */
 export const OIDC_STEPUP_DEFAULT_MIN = 5;
 export const OIDC_STEPUP_MIN_MIN = 1;
@@ -87,16 +170,9 @@ export function resolveRequestOrigin(req: FastifyRequest): string {
   const settings = (db.prepare('SELECT custom_domain FROM settings WHERE id = 1').get() || {}) as {
     custom_domain?: string;
   };
-  const configuredDomain = String(settings.custom_domain || '').trim();
-  if (configuredDomain) {
-    if (/^https?:\/\//i.test(configuredDomain)) {
-      const parsed = new URL(configuredDomain);
-      return `${parsed.protocol}//${parsed.host}`;
-    }
-    const cleanHost = configuredDomain.split('/')[0].trim();
-    if (/^[a-zA-Z0-9.:[\]-]+$/.test(cleanHost)) {
-      return `https://${cleanHost}`;
-    }
+  const customOrigin = resolveOriginFromCustomDomain(settings.custom_domain);
+  if (customOrigin) {
+    return customOrigin;
   }
 
   const publicEnv = (process.env.VITRINE_PUBLIC_URL || '').trim();
@@ -131,7 +207,7 @@ function ensureOidcTransportSecurity(targetUrl: string, allowLoopback: boolean):
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     const isLocal = allowLoopback && (host === 'localhost' || host === '127.0.0.1' || host === '::1');
     if (!isLocal) {
-      throw new Error(`OIDC endpoint '${parsed.origin}' must use HTTPS in production.`);
+      throw new OidcFlowError('discovery_failed', `OIDC endpoint '${parsed.origin}' must use HTTPS in production.`);
     }
   }
 }
@@ -139,7 +215,7 @@ function ensureOidcTransportSecurity(targetUrl: string, allowLoopback: boolean):
 export async function fetchOidcDiscovery(issuerUrlRaw: string): Promise<OidcDiscoveryMetadata> {
   const cleanIssuer = trimEndChars((issuerUrlRaw || '').trim(), '/');
   if (!cleanIssuer) {
-    throw new Error('OIDC Issuer URL is not configured.');
+    throw new OidcFlowError('discovery_failed', 'OIDC Issuer URL is not configured.');
   }
 
   const discoveryUrl = cleanIssuer.endsWith('/.well-known/openid-configuration')
@@ -148,20 +224,31 @@ export async function fetchOidcDiscovery(issuerUrlRaw: string): Promise<OidcDisc
 
   const safetyOpts = allowLocalOidc();
   ensureOidcTransportSecurity(discoveryUrl, safetyOpts.allowLoopback);
-  const res = await safeOutboundFetch(discoveryUrl, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    timeoutMs: 8000,
-    ...safetyOpts
-  });
-
-  if (!res.ok) {
-    throw new Error(`OIDC discovery failed with HTTP ${res.status}`);
+  let res;
+  try {
+    res = await safeOutboundFetch(discoveryUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      timeoutMs: 8000,
+      ...safetyOpts
+    });
+  } catch (err: any) {
+    throw new OidcFlowError('discovery_failed', err?.message || 'Failed to reach OIDC discovery endpoint.');
   }
 
-  const doc = res.json<Partial<OidcDiscoveryMetadata>>();
+  if (!res.ok) {
+    throw new OidcFlowError('discovery_failed', `OIDC discovery failed with HTTP ${res.status}`);
+  }
+
+  let doc: Partial<OidcDiscoveryMetadata>;
+  try {
+    doc = res.json<Partial<OidcDiscoveryMetadata>>();
+  } catch {
+    throw new OidcFlowError('discovery_failed', 'OIDC discovery endpoint returned invalid JSON.');
+  }
   if (!doc.issuer || !doc.authorization_endpoint || !doc.token_endpoint || !doc.jwks_uri) {
-    throw new Error(
+    throw new OidcFlowError(
+      'discovery_failed',
       'OIDC discovery metadata is missing required fields (issuer, authorization_endpoint, token_endpoint, or jwks_uri).'
     );
   }
@@ -176,7 +263,7 @@ export async function fetchOidcDiscovery(issuerUrlRaw: string): Promise<OidcDisc
     ensureOidcTransportSecurity(ep, safetyOpts.allowLoopback);
     const epSafety = await validateOutboundHostSafety(ep, safetyOpts);
     if (!epSafety.safe) {
-      throw new Error(`OIDC endpoint '${ep}' blocked: ${epSafety.reason}`);
+      throw new OidcFlowError('discovery_failed', `OIDC endpoint '${ep}' blocked: ${epSafety.reason}`);
     }
   }
 
@@ -271,7 +358,7 @@ export async function verifyOidcIdToken(params: {
 }): Promise<Record<string, any>> {
   const parts = (params.idToken || '').split('.');
   if (parts.length !== 3) {
-    throw new Error('Malformed OIDC id_token structure.');
+    throw new OidcFlowError('invalid_id_token', 'Malformed OIDC id_token structure.');
   }
 
   let header: Record<string, any>;
@@ -280,12 +367,12 @@ export async function verifyOidcIdToken(params: {
     header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
     payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
   } catch {
-    throw new Error('Malformed OIDC id_token JSON encoding.');
+    throw new OidcFlowError('invalid_id_token', 'Malformed OIDC id_token JSON encoding.');
   }
 
   const alg = String(header.alg || '');
   if (!alg || alg.toLowerCase() === 'none' || alg.startsWith('HS')) {
-    throw new Error(`Rejected insecure or non-asymmetric OIDC JWT algorithm '${alg || 'none'}'.`);
+    throw new OidcFlowError('invalid_id_token', `Rejected insecure or non-asymmetric OIDC JWT algorithm '${alg || 'none'}'.`);
   }
 
   const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, 'ascii');
@@ -319,14 +406,14 @@ export async function verifyOidcIdToken(params: {
   }
 
   if (!verified) {
-    throw new Error('OIDC id_token cryptographic signature verification failed against IdP JWKS.');
+    throw new OidcFlowError('invalid_id_token', 'OIDC id_token cryptographic signature verification failed against IdP JWKS.');
   }
 
   // Validate Issuer
   const cleanExpectedIss = params.expectedIssuer.replace(/\/+$/, '');
   const cleanActualIss = String(payload.iss || '').replace(/\/+$/, '');
   if (!cleanActualIss || cleanActualIss !== cleanExpectedIss) {
-    throw new Error(`OIDC issuer mismatch: expected '${cleanExpectedIss}', received '${cleanActualIss}'.`);
+    throw new OidcFlowError('invalid_id_token', `OIDC issuer mismatch: expected '${cleanExpectedIss}', received '${cleanActualIss}'.`);
   }
 
   // Validate Audience & Authorized Party
@@ -335,40 +422,45 @@ export async function verifyOidcIdToken(params: {
     ? aud.includes(params.expectedAudience)
     : aud === params.expectedAudience;
   if (!audMatches) {
-    throw new Error('OIDC audience (aud) claim does not match configured Client ID.');
+    throw new OidcFlowError('invalid_id_token', 'OIDC audience (aud) claim does not match configured Client ID.');
   }
   if (Array.isArray(aud) && aud.length > 1 && (!payload.azp || payload.azp !== params.expectedAudience)) {
-    throw new Error('OIDC authorized party (azp) claim missing or mismatched for multi-audience token.');
+    throw new OidcFlowError('invalid_id_token', 'OIDC authorized party (azp) claim missing or mismatched for multi-audience token.');
   }
 
   // Validate Time Claims (exp, nbf, iat) with 30s clock skew tolerance
   const nowSec = Math.floor(Date.now() / 1000);
   if (typeof payload.exp !== 'number' || payload.exp < nowSec - 30) {
-    throw new Error('OIDC id_token is expired or missing exp claim.');
+    throw new OidcFlowError('invalid_id_token', 'OIDC id_token is expired or missing exp claim.');
   }
   if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
-    throw new Error('OIDC id_token has invalid or future iat claim.');
+    throw new OidcFlowError('invalid_id_token', 'OIDC id_token has invalid or future iat claim.');
   }
   if (typeof payload.nbf === 'number' && payload.nbf > nowSec + 30) {
-    throw new Error('OIDC id_token is not yet valid (nbf claim).');
+    throw new OidcFlowError('invalid_id_token', 'OIDC id_token is not yet valid (nbf claim).');
   }
 
   // Mandatory Nonce Verification (prevents replay/CSRF token substitution)
   if (!payload.nonce || payload.nonce !== params.expectedNonce) {
-    throw new Error('OIDC nonce missing or mismatched.');
+    throw new OidcFlowError('invalid_id_token', 'OIDC nonce missing or mismatched.');
   }
 
   if (!payload.sub || typeof payload.sub !== 'string') {
-    throw new Error('OIDC id_token is missing mandatory subject (sub) claim.');
+    throw new OidcFlowError('invalid_id_token', 'OIDC id_token is missing mandatory subject (sub) claim.');
   }
 
   return payload;
 }
 
-export async function testOidcDiscoveryConfig(override?: {
-  issuerUrl?: string;
-  clientId?: string;
-}): Promise<{
+export type OidcClientCheckStatus =
+  | 'verified'
+  | 'invalid_client_id'
+  | 'invalid_redirect_uri'
+  | 'error'
+  | 'skipped'
+  | 'inconclusive';
+
+export interface OidcDiscoveryTestResult {
   success: boolean;
   reachable: boolean;
   issuer?: string;
@@ -376,23 +468,262 @@ export async function testOidcDiscoveryConfig(override?: {
   tokenEndpoint?: string;
   userinfoEndpoint?: string;
   jwksUri?: string;
+  expectedRedirectUri?: string;
+  clientIdValid?: boolean;
+  redirectUriValid?: boolean;
+  clientCheckStatus?: OidcClientCheckStatus;
+  warning?: string;
   error?: string;
-}> {
+}
+
+function hasClientIdErrorSignature(text: string): boolean {
+  if (
+    text.includes('client id error') ||
+    text.includes('invalid_client') ||
+    text.includes('unauthorized_client') ||
+    text.includes('client not found') ||
+    text.includes('unknown client') ||
+    text.includes('aadsts700016')
+  ) {
+    return true;
+  }
+  return (
+    text.includes('client_id') &&
+    (text.includes('missing') ||
+      text.includes('invalid') ||
+      text.includes('unknown') ||
+      text.includes('not found') ||
+      text.includes('mismatch'))
+  );
+}
+
+function hasRedirectUriErrorSignature(text: string): boolean {
+  if (
+    text.includes('redirect uri error') ||
+    text.includes('redirect_uri_mismatch') ||
+    text.includes('aadsts50011') ||
+    text.includes('invalid parameter: redirect_uri')
+  ) {
+    return true;
+  }
+  return (
+    text.includes('redirect_uri') &&
+    (text.includes('invalid') ||
+      text.includes('mismatch') ||
+      text.includes('not allowed') ||
+      text.includes('missing') ||
+      text.includes('unregistered'))
+  );
+}
+
+export async function testOidcDiscoveryConfig(override?: {
+  issuerUrl?: string;
+  clientId?: string;
+  redirectUri?: string;
+  customDomain?: string;
+}): Promise<OidcDiscoveryTestResult> {
   try {
     const stored = getStoredOidcSettings();
     const issuerUrl = (override?.issuerUrl ?? stored.issuerUrl).trim();
     if (!issuerUrl) {
       return { success: false, reachable: false, error: 'OIDC Issuer URL is empty.' };
     }
+    const clientId = (override?.clientId !== undefined ? override.clientId : stored.clientId).trim();
+    const customOrigin = resolveOriginFromCustomDomain(override?.customDomain);
+    const expectedRedirectUri =
+      override?.redirectUri?.trim() || (customOrigin ? `${customOrigin}/api/auth/oidc/callback` : undefined);
+
     const meta = await fetchOidcDiscovery(issuerUrl);
-    return {
-      success: true,
+    const baseResult = {
       reachable: true,
       issuer: meta.issuer,
       authorizationEndpoint: meta.authorization_endpoint,
       tokenEndpoint: meta.token_endpoint,
       userinfoEndpoint: meta.userinfo_endpoint,
-      jwksUri: meta.jwks_uri
+      jwksUri: meta.jwks_uri,
+      expectedRedirectUri
+    };
+
+    if (!clientId) {
+      return {
+        ...baseResult,
+        success: true,
+        clientCheckStatus: 'skipped',
+        warning:
+          'OIDC Discovery succeeded, but Client ID is empty — enter your OAuth2 Client ID and re-test to validate it.'
+      };
+    }
+
+    const probeUrl = new URL(meta.authorization_endpoint);
+    probeUrl.searchParams.set('response_type', 'code');
+    probeUrl.searchParams.set('client_id', clientId);
+    if (expectedRedirectUri) {
+      probeUrl.searchParams.set('redirect_uri', expectedRedirectUri);
+    }
+    probeUrl.searchParams.set('scope', 'openid profile email');
+    probeUrl.searchParams.set('state', 'vitrine-discovery-probe');
+    probeUrl.searchParams.set('nonce', 'vitrine-discovery-probe');
+    probeUrl.searchParams.set(
+      'code_challenge',
+      crypto.createHash('sha256').update('vitrine-discovery-probe-verifier-0123456789').digest('base64url')
+    );
+    probeUrl.searchParams.set('code_challenge_method', 'S256');
+
+    let probeRes;
+    try {
+      probeRes = await safeOutboundFetch(probeUrl.toString(), {
+        method: 'GET',
+        headers: { Accept: 'text/html,application/json' },
+        timeoutMs: 8000,
+        maxBytes: 128 * 1024,
+        maxRedirects: 0,
+        returnRedirect: true,
+        ...allowLocalOidc()
+      });
+    } catch {
+      return {
+        ...baseResult,
+        success: true,
+        clientCheckStatus: 'inconclusive'
+      };
+    }
+
+    const status = probeRes.status;
+    if (status >= 300 && status < 400) {
+      const rawLoc = probeRes.headers?.location;
+      const locStr = Array.isArray(rawLoc) ? rawLoc[0] : rawLoc;
+      if (locStr) {
+        try {
+          const redirUrl = new URL(locStr, probeUrl);
+          const errParam = String(redirUrl.searchParams.get('error') || '').trim().toLowerCase();
+          const errDesc = String(redirUrl.searchParams.get('error_description') || '').trim().toLowerCase();
+          const combined = `${errParam} ${errDesc}`.trim();
+          if (
+            errParam === 'invalid_client' ||
+            errParam === 'unauthorized_client' ||
+            errDesc.includes('client_id') ||
+            errDesc.includes('client not found') ||
+            errDesc.includes('unknown client')
+          ) {
+            return {
+              ...baseResult,
+              success: false,
+              clientIdValid: false,
+              clientCheckStatus: 'invalid_client_id',
+              error: `Discovery succeeded, but your identity provider rejected Client ID '${clientId}'. Verify the Client ID copied from your IdP provider.`
+            };
+          }
+          if (errParam === 'redirect_uri_mismatch' || errDesc.includes('redirect_uri') || combined.includes('redirect_uri_mismatch')) {
+            return {
+              ...baseResult,
+              success: false,
+              clientIdValid: true,
+              redirectUriValid: false,
+              clientCheckStatus: 'invalid_redirect_uri',
+              error: `Client ID accepted, but your identity provider rejected Redirect URI${expectedRedirectUri ? ` '${expectedRedirectUri}'` : ''}. Register that exact callback URL in your IdP.`
+            };
+          }
+        } catch {
+          // Non-standard redirect location without error parameters: treat as clean IdP flow redirect.
+        }
+      }
+      return {
+        ...baseResult,
+        success: true,
+        clientIdValid: true,
+        redirectUriValid: expectedRedirectUri ? true : undefined,
+        clientCheckStatus: 'verified'
+      };
+    }
+
+    if (status >= 400 && status < 500) {
+      if (status === 401 || status === 403 || status === 405) {
+        return {
+          ...baseResult,
+          success: true,
+          clientCheckStatus: 'inconclusive'
+        };
+      }
+      const snippet = probeRes.text().slice(0, 32 * 1024).toLowerCase();
+      if (hasClientIdErrorSignature(snippet)) {
+        return {
+          ...baseResult,
+          success: false,
+          clientIdValid: false,
+          clientCheckStatus: 'invalid_client_id',
+          error: `Discovery succeeded, but your identity provider rejected Client ID '${clientId}' (HTTP ${status}). Verify the saved Client ID in your IdP provider.`
+        };
+      }
+      if (hasRedirectUriErrorSignature(snippet)) {
+        return {
+          ...baseResult,
+          success: false,
+          clientIdValid: true,
+          redirectUriValid: false,
+          clientCheckStatus: 'invalid_redirect_uri',
+          error: `Client ID accepted, but your identity provider rejected Redirect URI${expectedRedirectUri ? ` '${expectedRedirectUri}'` : ''} (HTTP ${status}). Add that exact URL to your IdP's allowed Redirect URIs.`
+        };
+      }
+      if (status === 400) {
+        return {
+          ...baseResult,
+          success: false,
+          clientCheckStatus: 'error',
+          error: `Discovery succeeded, but the authorization endpoint returned HTTP 400. Verify Client ID, Redirect URI${expectedRedirectUri ? ` (${expectedRedirectUri})` : ''}, and allowed scopes (openid profile email).`
+        };
+      }
+      return {
+        ...baseResult,
+        success: true,
+        clientCheckStatus: 'inconclusive'
+      };
+    }
+
+    if (status >= 200 && status < 300) {
+      const snippet = probeRes.text().slice(0, 32 * 1024).toLowerCase();
+      if (
+        snippet.includes('aadsts700016') ||
+        snippet.includes('client id error') ||
+        snippet.includes('invalid_client') ||
+        snippet.includes('client not found') ||
+        snippet.includes('unknown client')
+      ) {
+        return {
+          ...baseResult,
+          success: false,
+          clientIdValid: false,
+          clientCheckStatus: 'invalid_client_id',
+          error: `Discovery succeeded, but your identity provider rejected Client ID '${clientId}'. Verify the saved Client ID in your IdP provider.`
+        };
+      }
+      if (
+        snippet.includes('aadsts50011') ||
+        snippet.includes('redirect uri error') ||
+        snippet.includes('redirect_uri_mismatch') ||
+        snippet.includes('invalid parameter: redirect_uri')
+      ) {
+        return {
+          ...baseResult,
+          success: false,
+          clientIdValid: true,
+          redirectUriValid: false,
+          clientCheckStatus: 'invalid_redirect_uri',
+          error: `Client ID accepted, but your identity provider rejected Redirect URI${expectedRedirectUri ? ` '${expectedRedirectUri}'` : ''}. Add that exact URL to your IdP's allowed Redirect URIs.`
+        };
+      }
+      return {
+        ...baseResult,
+        success: true,
+        clientIdValid: true,
+        redirectUriValid: expectedRedirectUri ? true : undefined,
+        clientCheckStatus: 'verified'
+      };
+    }
+
+    return {
+      ...baseResult,
+      success: true,
+      clientCheckStatus: 'inconclusive'
     };
   } catch (err: any) {
     return {
@@ -414,7 +745,7 @@ export async function createOidcAuthorizationRedirect(
     if (st.ip === clientIp) ipActive++;
   }
   if (ipActive >= MAX_PENDING_OIDC_PER_IP) {
-    throw new Error('Too many pending SSO login requests. Please wait a moment and try again.');
+    throw new OidcFlowError('rate_limited', 'Too many pending SSO login requests. Please wait a moment and try again.');
   }
   while (pendingStates.size >= MAX_PENDING_OIDC_STATES) {
     const oldestKey = pendingStates.keys().next().value;
@@ -424,7 +755,7 @@ export async function createOidcAuthorizationRedirect(
 
   const cfg = getStoredOidcSettings();
   if (!cfg.enabled) {
-    throw new Error('Enterprise SSO (OIDC) is not configured.');
+    throw new OidcFlowError('oidc_not_configured', 'Enterprise SSO (OIDC) is not configured.');
   }
 
   const meta = await fetchOidcDiscovery(cfg.issuerUrl);
@@ -489,13 +820,13 @@ export async function completeOidcCallbackDetailed(params: {
   prunePendingStates();
   const pending = pendingStates.get(params.state);
   if (!pending) {
-    throw new Error('OIDC login state expired or invalid. Please initiate SSO sign-in again.');
+    throw new OidcFlowError('invalid_state', 'OIDC login state expired or invalid. Please initiate SSO sign-in again.');
   }
   pendingStates.delete(params.state);
 
   const cfg = getStoredOidcSettings();
   if (!cfg.enabled) {
-    throw new Error('OIDC SSO is not enabled.');
+    throw new OidcFlowError('oidc_disabled', 'OIDC SSO is not enabled.');
   }
 
   const meta = await fetchOidcDiscovery(cfg.issuerUrl);
@@ -504,7 +835,8 @@ export async function completeOidcCallbackDetailed(params: {
     .replace(/\/+$/, '');
   const discoveredMetaIssuer = String(meta.issuer || '').trim().replace(/\/+$/, '');
   if (!discoveredMetaIssuer || discoveredMetaIssuer !== expectedCfgIssuer) {
-    throw new Error(
+    throw new OidcFlowError(
+      'issuer_mismatch',
       `OIDC discovery issuer mismatch: expected '${expectedCfgIssuer}', received '${discoveredMetaIssuer}'.`
     );
   }
@@ -532,7 +864,10 @@ export async function completeOidcCallbackDetailed(params: {
   });
 
   if (!tokenRes.ok) {
-    throw new Error(`OIDC token exchange failed (HTTP ${tokenRes.status}). Verify OIDC Client ID, Secret, and Redirect URI.`);
+    throw new OidcFlowError(
+      'token_exchange_failed',
+      `OIDC token exchange failed (HTTP ${tokenRes.status}). Verify OIDC Client ID, Secret, and Redirect URI.`
+    );
   }
 
   const tokenData = tokenRes.json<{
@@ -541,7 +876,7 @@ export async function completeOidcCallbackDetailed(params: {
   }>();
 
   if (!tokenData.id_token) {
-    throw new Error('Identity provider did not return a signed OIDC id_token.');
+    throw new OidcFlowError('invalid_id_token', 'Identity provider did not return a signed OIDC id_token.');
   }
 
   // Cryptographically verify id_token signature & mandatory OIDC claims
@@ -564,12 +899,12 @@ export async function completeOidcCallbackDetailed(params: {
       if (uiRes.ok) {
         const uiJson = uiRes.json<Record<string, any>>();
         if (uiJson.sub && uiJson.sub !== idClaims.sub) {
-          throw new Error('OIDC userinfo subject mismatch.');
+          throw new OidcFlowError('invalid_id_token', 'OIDC userinfo subject mismatch.');
         }
         userinfoClaims = uiJson;
       }
     } catch (uiErr: any) {
-      if (uiErr?.message?.includes('mismatch')) throw uiErr;
+      if (uiErr instanceof OidcFlowError || uiErr?.message?.includes('mismatch')) throw uiErr;
     }
   }
 
@@ -584,13 +919,22 @@ export async function completeOidcCallbackDetailed(params: {
       .prepare('SELECT id, username, email, role, tenant_id, totp_enabled, totp_confirmed_at, custom_role_id, oidc_issuer, oidc_sub, active FROM users WHERE id = ?')
       .get(pending.userId || '') as any;
     if (!bound || Number(bound.active ?? 1) === 0 || bound.oidc_issuer !== issuer || bound.oidc_sub !== subject) {
-      throw new Error('The account you confirmed with is not the account signed in to Vitrine. Sign in again with your own account.');
+      throw new OidcFlowError(
+        'stepup_account_mismatch',
+        'The account you confirmed with is not the account signed in to Vitrine. Sign in again with your own account.'
+      );
     }
     if (!Number.isFinite(authTime)) {
-      throw new Error('Your identity provider did not report when you signed in (auth_time), so the sensitive action stays locked.');
+      throw new OidcFlowError(
+        'stepup_missing_auth_time',
+        'Your identity provider did not report when you signed in (auth_time), so the sensitive action stays locked.'
+      );
     }
     if (!freshAuth) {
-      throw new Error('Your identity provider reused an earlier sign-in instead of asking you to sign in again. Please try again.');
+      throw new OidcFlowError(
+        'stepup_reused_session',
+        'Your identity provider reused an earlier sign-in instead of asking you to sign in again. Please try again.'
+      );
     }
     db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'SSO Step-Up Verified', ?)`).run(
       `aud-oidc-stepup-${crypto.randomUUID()}`,
@@ -628,7 +972,10 @@ export async function completeOidcCallbackDetailed(params: {
   // 2. First-time linking: strictly verified full email match ONLY (never username or local-part!)
   if (!existing && email) {
     if (!emailVerified) {
-      throw new Error('Your identity provider did not mark this email address as verified (email_verified=true is required). In Authentik, add a scope mapping for the email scope that returns email_verified: True.');
+      throw new OidcFlowError(
+        'email_unverified',
+        'Your identity provider did not mark this email address as verified (email_verified=true is required). In Authentik, add a scope mapping for the email scope that returns email_verified: True.'
+      );
     }
     const byEmail = db
       .prepare(
@@ -638,7 +985,10 @@ export async function completeOidcCallbackDetailed(params: {
 
     if (byEmail) {
       if (byEmail.oidc_sub && (byEmail.oidc_sub !== subject || byEmail.oidc_issuer !== issuer)) {
-        throw new Error('This Vitrine RMM user is already bound to a different OIDC subject identity.');
+        throw new OidcFlowError(
+          'account_already_linked',
+          'This Vitrine RMM user is already bound to a different OIDC subject identity.'
+        );
       }
       db.prepare('UPDATE users SET oidc_issuer = ?, oidc_sub = ? WHERE id = ?').run(issuer, subject, byEmail.id);
       existing = byEmail;
@@ -648,7 +998,7 @@ export async function completeOidcCallbackDetailed(params: {
 
   if (!existing && email && emailVerified) {
     const jit = createJitAccountIfAllowed(email, { ...(userinfoClaims || {}), ...idClaims }, issuer, subject);
-    if (jit.denied) throw new Error(jit.denied);
+    if (jit.denied) throw new OidcFlowError('role_mapping_denied', jit.denied);
     if (jit.user) {
       existing = jit.user;
       createdAccount = true;
@@ -656,17 +1006,21 @@ export async function completeOidcCallbackDetailed(params: {
   }
 
   if (!existing) {
-    throw new Error(
+    throw new OidcFlowError(
+      'user_not_provisioned',
       `No Vitrine RMM user account matches verified SSO email '${email || subject}'. Ask an MSP Super Admin to pre-register this exact email under Settings -> Team & RBAC.`
     );
   }
   if (Number(existing.active ?? 1) === 0) {
-    throw new Error('This Vitrine RMM user account has been disabled by your administrator or identity provider.');
+    throw new OidcFlowError(
+      'user_disabled',
+      'This Vitrine RMM user account has been disabled by your administrator or identity provider.'
+    );
   }
 
   const mapping = applyOidcRoleMapping(existing, { ...(userinfoClaims || {}), ...idClaims });
   if (mapping.denied) {
-    throw new Error(mapping.denied);
+    throw new OidcFlowError('role_mapping_denied', mapping.denied);
   }
   if (mapping.change) {
     existing = db

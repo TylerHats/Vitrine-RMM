@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Globe, Mail, Send, ShieldCheck, Webhook } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { CheckCircle, Copy, Globe, Mail, Send, ShieldCheck, Webhook } from 'lucide-react';
 import { fetchItflowStatus, sendHealthDigestNow, testOidcDiscovery, testSmtp } from '../../services/api.js';
 import { ItflowSetupWizardModal } from '../../components/ItflowSetupWizardModal.js';
-import { getErrorMessage, isErrorMessage } from './helpers.js';
+import { copyToClipboard } from '../../utils/clipboard.js';
+import { getErrorMessage, isErrorMessage, resolveOidcCallbackUrl } from './helpers.js';
 import { SectionHeader } from './SectionHeader.js';
 import type { IntegrationsSmtpWarrantyTabProps } from './types.js';
 import { ScimProvisioningSection } from './ScimProvisioningSection.js';
@@ -26,11 +27,20 @@ export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabPr
   } | null>(null);
   const [testingOidc, setTestingOidc] = useState(false);
   const [oidcTestResult, setOidcTestResult] = useState<string | null>(null);
+  const [oidcTestSuccess, setOidcTestSuccess] = useState(true);
+  const [copiedOidcCallback, setCopiedOidcCallback] = useState(false);
+  const oidcCallbackCopyTimerRef = useRef<number | null>(null);
   const [smtpTestResult, setSmtpTestResult] = useState<string | null>(null);
   const [smtpTestSuccess, setSmtpTestSuccess] = useState(true);
   const [testingSmtp, setTestingSmtp] = useState(false);
   const [sendingDigest, setSendingDigest] = useState(false);
   const [smtpPortDraft, setSmtpPortDraft] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (oidcCallbackCopyTimerRef.current !== null) clearTimeout(oidcCallbackCopyTimerRef.current);
+    };
+  }, []);
 
   const refreshItflowSummary = useCallback(async () => {
     try {
@@ -69,14 +79,29 @@ export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabPr
     try {
       const res = await testOidcDiscovery({
         issuerUrl: formData.oidc_issuer_url,
-        clientId: formData.oidc_client_id
+        clientId: formData.oidc_client_id,
+        customDomain: formData.custom_domain
       });
-      setOidcTestResult(
-        res.success
-          ? `✓ OIDC Discovery verified (${res.issuer}) — Authorization & Token endpoints active.`
-          : `OIDC Discovery failed: ${res.error || 'Verify Issuer URL and network connectivity.'}`
-      );
+      setOidcTestSuccess(Boolean(res.success));
+      if (!res.success) {
+        setOidcTestResult(
+          `OIDC Discovery failed: ${res.error || 'Verify Issuer URL and network connectivity.'}`
+        );
+      } else if (res.clientCheckStatus === 'skipped') {
+        setOidcTestResult(
+          res.warning || `✓ OIDC Discovery verified (${res.issuer}) — enter your Client ID and re-test.`
+        );
+      } else if (res.clientCheckStatus === 'inconclusive') {
+        setOidcTestResult(
+          `✓ OIDC Discovery verified (${res.issuer}) — Client ID check could not be confirmed automatically. Test a real SSO sign-in after saving.`
+        );
+      } else {
+        setOidcTestResult(
+          `✓ OIDC Discovery & Client ID verified (${res.issuer}) — Authorization & Token endpoints active.`
+        );
+      }
     } catch (err: unknown) {
+      setOidcTestSuccess(false);
       setOidcTestResult(`OIDC Discovery failed: ${getErrorMessage(err)}`);
     } finally {
       setTestingOidc(false);
@@ -263,16 +288,52 @@ export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabPr
           </div>
         </div>
 
+        <div className="form-group" style={{ marginTop: '0.85rem', marginBottom: 0 }}>
+          <label className="form-label">Redirect / Callback URI</label>
+          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+            <input
+              type="text"
+              readOnly
+              className="glass-input"
+              value={resolveOidcCallbackUrl(formData.custom_domain)}
+              style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}
+            />
+            <button
+              type="button"
+              className="btn-glass"
+              style={{ flexShrink: 0, fontSize: '0.76rem', padding: '0.48rem 0.75rem' }}
+              onClick={async () => {
+                const ok = await copyToClipboard(resolveOidcCallbackUrl(formData.custom_domain));
+                if (ok) {
+                  setCopiedOidcCallback(true);
+                  if (oidcCallbackCopyTimerRef.current !== null) clearTimeout(oidcCallbackCopyTimerRef.current);
+                  oidcCallbackCopyTimerRef.current = window.setTimeout(() => setCopiedOidcCallback(false), 2000);
+                }
+              }}
+            >
+              {copiedOidcCallback ? (
+                <CheckCircle size={14} style={{ color: 'var(--accent-success)' }} />
+              ) : (
+                <Copy size={14} />
+              )}
+              <span>{copiedOidcCallback ? 'Copied' : 'Copy'}</span>
+            </button>
+          </div>
+          <span style={{ display: 'block', marginTop: '0.3rem', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+            Register this exact URL in your identity provider (e.g. Authentik Strict Redirect URI). Scopes: openid profile email · PKCE S256 · IdP must return email_verified=true.
+          </span>
+        </div>
+
         {oidcTestResult && (
           <div
             style={{
               marginTop: '0.85rem',
               padding: '0.7rem 0.95rem',
               borderRadius: '8px',
-              background: isErrorMessage(oidcTestResult) ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
-              border: `1px solid ${isErrorMessage(oidcTestResult) ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
+              background: !oidcTestSuccess ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
+              border: `1px solid ${!oidcTestSuccess ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
               fontSize: '0.78rem',
-              color: isErrorMessage(oidcTestResult) ? 'var(--accent-danger)' : 'var(--accent-success)'
+              color: !oidcTestSuccess ? 'var(--accent-danger)' : 'var(--accent-success)'
             }}
           >
             {oidcTestResult}
