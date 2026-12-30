@@ -545,7 +545,11 @@ run_node_as_db_owner() {
 
     if [ -n "$db_owner" ] && [ "$db_owner" != "UNKNOWN" ] && [ "$db_owner" != "$(id -un)" ]; then
         if [ "$(id -u)" -eq 0 ]; then
-            su -m -s /bin/sh "$db_owner" -c 'cd "$1" && shift && exec "$@"' _ "$PROJ_ROOT/backend" "$@"
+            if command -v runuser &> /dev/null; then
+                runuser -m -u "$db_owner" -- "$@"
+            else
+                su -m -s /bin/sh -c 'cd "$1" && shift && exec "$@"' -- "$db_owner" _ "$PROJ_ROOT/backend" "$@"
+            fi
         elif command -v sudo &> /dev/null; then
             sudo --preserve-env=PATH,NODE_ENV,DATA_DIR,BRANDING_DIR,VITRINE_SERVER_ACTIVE,VITRINE_PORT,VITRINE_API_TOKEN,VITRINE_ADMIN_TOKEN,VITRINE_API_KEY,VITRINE_LOCAL_URL -u "$db_owner" "$@"
         else
@@ -556,16 +560,22 @@ run_node_as_db_owner() {
     fi
 }
 
-# 0. Optional Vitrine-only endpoint agent cleanup (never touches MeshCentral MeshAgent)
+# 0. Optional Vitrine-only endpoint agent cleanup
 #    Dispatches BEFORE stopping Vitrine processes so running control plane / WSS / checkin can push tasks to online agents!
 DB_EXISTS=0
 if path_check_priv -f "$RESOLVED_DATA_DIR/vitrine.db"; then
     DB_EXISTS=1
 fi
 
-if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ] && [ "$DB_EXISTS" -eq 1 ] && command -v node &> /dev/null; then
+NODE_BIN=""
+if [ -x "$PROJ_ROOT/.node-runtime/bin/node" ]; then
+    NODE_BIN="$PROJ_ROOT/.node-runtime/bin/node"
+elif command -v node &> /dev/null; then
+    NODE_BIN="$(command -v node)"
+fi
+
+if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ] && [ "$DB_EXISTS" -eq 1 ] && [ -n "$NODE_BIN" ]; then
     echo "Optional: Remove the Vitrine agent/companion, tray, and scheduled tasks from connected endpoints?"
-    echo "  (Note: Any neighboring MeshCentral 2 MeshAgent services, certs, and tunnels remain untouched.)"
     read -p "Push Vitrine agent removal to online endpoints before uninstalling? [y/N]: " -n 1 -r
     echo ""
     if [[ "${REPLY:-n}" =~ ^[Yy]$ ]]; then
@@ -573,8 +583,7 @@ if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ] && [ "$DB_EXISTS" -eq 1 ] && command
     fi
 fi
 
-if [ "$REMOVE_AGENTS" -eq 1 ] && [ "$DB_EXISTS" -eq 1 ] && [ -f "$PROJ_ROOT/backend/dist/db/index.js" ] && command -v node &> /dev/null; then
-    NODE_BIN="$(command -v node)"
+if [ "$REMOVE_AGENTS" -eq 1 ] && [ "$DB_EXISTS" -eq 1 ] && [ -f "$PROJ_ROOT/backend/dist/db/index.js" ] && [ -n "$NODE_BIN" ]; then
     SERVER_ACTIVE=0
     if is_vitrine_running; then
         SERVER_ACTIVE=1
@@ -611,62 +620,6 @@ if [ "$REMOVE_AGENTS" -eq 1 ] && [ "$DB_EXISTS" -eq 1 ] && [ -f "$PROJ_ROOT/back
             const devs = db.prepare(`SELECT id, hostname, status, mesh_node_id, agent_auth_token, ${wsColExpr} FROM devices WHERE ${lifecycleExpr}`).all();
 
             const apiCleanedIds = new Set();
-            if (serverActive) {
-              let apiUp = false;
-              try {
-                const hRes = await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(2500) });
-                apiUp = hRes.ok;
-              } catch {}
-
-              if (apiUp) {
-                let bearerToken = (process.env.VITRINE_API_TOKEN || process.env.VITRINE_ADMIN_TOKEN || "").trim();
-                if (!bearerToken) {
-                  try {
-                    const adminUser = db.prepare(
-                      "SELECT id FROM users WHERE role IN ('\''msp_super_admin'\'', '\''super_admin'\'') AND COALESCE(active, 1) = 1 ORDER BY CASE WHEN COALESCE(totp_enabled, 0) = 0 OR totp_confirmed_at IS NOT NULL THEN 0 ELSE 1 END LIMIT 1"
-                    ).get();
-                    if (adminUser && adminUser.id) {
-                      const rawTok = crypto.randomBytes(32).toString("base64url");
-                      const tokHash = crypto.createHash("sha256").update(rawTok).digest("hex");
-                      const expIso = new Date(Date.now() + 120_000).toISOString();
-                      db.prepare(
-                        "INSERT INTO auth_sessions (token_hash, user_id, expires_at, mfa_verified_until, ip_address, user_agent) VALUES (?, ?, ?, ?, '\''127.0.0.1'\'', '\''vitrine-uninstall'\'')"
-                      ).run(tokHash, adminUser.id, expIso, expIso);
-                      transientSessionHash = tokHash;
-                      bearerToken = rawTok;
-                    }
-                  } catch {}
-                }
-
-                if (bearerToken) {
-                  try {
-                    const clnRes = await fetch(`${baseUrl}/api/system/cleanup-vitrine-companions`, {
-                      method: "POST",
-                      headers: {
-                        "Content-Type": "application/json",
-                        "Authorization": `Bearer ${bearerToken}`
-                      },
-                      body: JSON.stringify({ removeLapsAccount: false }),
-                      signal: AbortSignal.timeout(15000)
-                    });
-                    if (clnRes.ok) {
-                      const clnJson = await clnRes.json();
-                      if (Array.isArray(clnJson && clnJson.results)) {
-                        for (const r of clnJson.results) {
-                          if (r && r.deviceId && (r.live || r.status === "cleaned")) {
-                            apiCleanedIds.add(r.deviceId);
-                          }
-                        }
-                      }
-                      if (apiCleanedIds.size > 0) {
-                        console.log(`    [OK] Live API cleaned Vitrine companion on ${apiCleanedIds.size} MeshCentral-managed endpoint(s) (MeshAgent preserved).`);
-                      }
-                    }
-                  } catch {}
-                }
-              }
-            }
-
             const insertStmt = db.prepare(
               "INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status) VALUES (?, ?, '\''self_uninstall'\'', '\''{}'\'', '\''queued'\'')"
             );
@@ -825,17 +778,9 @@ if [ -e /usr/local/bin/vitrine-setup-code ] || [ -L /usr/local/bin/vitrine-setup
     fi
 fi
 
-if [ -n "$LOCAL_MS2_SERVICE" ]; then
-    echo "--> Verified: Neighboring ${LOCAL_MS2_SERVICE} remains intact and untouched."
-elif command -v systemctl &> /dev/null; then
-    UNIT_FILES="$(systemctl list-unit-files --no-pager 2>/dev/null || true)"
-    if [[ "$UNIT_FILES" == *"meshcentral"* ]]; then
-        echo "--> Verified: Neighboring MeshCentral service(s) remain intact and untouched."
-    fi
-fi
-
-# 4. Clean Vitrine build artifacts, dist bundles, and workspace node_modules
+# 4. Clean Vitrine build artifacts, dist bundles, managed Node runtime, and workspace node_modules
 echo "--> Cleaning Vitrine build artifacts and dependencies..."
+safe_rm_path "$PROJ_ROOT/.node-runtime"
 safe_rm_path "$PROJ_ROOT/frontend/dist"
 safe_rm_path "$PROJ_ROOT/backend/dist"
 safe_rm_path "$PROJ_ROOT/node_modules"
@@ -851,9 +796,6 @@ if [ "$HAS_EXPORT_SOURCES" -eq 1 ]; then
             echo "  [1] Keep ALL local data & configuration (data/, branding/, .env)"
             echo "  [2] Choose individually what to retain (DB, Vault Key, Backups, Recordings, Packages/Cache, Branding, .env)"
             echo "  [3] Purge ALL Vitrine local data, vault key, backups, recordings, branding uploads, and .env"
-            if [ "$LOCAL_MS2_FOUND" -eq 1 ]; then
-                echo "      (Note: Neighboring MeshCentral 2 data will NEVER be modified.)"
-            fi
             read -p "Choice [1/2/3] (default 1): " -n 1 -r
             echo ""
             case "${REPLY:-1}" in
@@ -1052,9 +994,6 @@ fi
         echo ""
         echo "=========================================================="
         echo "Vitrine RMM has been cleanly uninstalled."
-        if [ "$LOCAL_MS2_FOUND" -eq 1 ]; then
-            echo "All local MeshCentral 2 services and files remain intact."
-        fi
         echo "Note: If your terminal was inside that folder, run 'cd ~' to refresh your working directory."
         echo "=========================================================="
     else
@@ -1063,9 +1002,6 @@ fi
         echo "Vitrine RMM has been cleanly uninstalled."
         if [ "$ANY_KEPT_IN_PROJ" -eq 1 ]; then
             echo "Retained local artifacts remain intact for future reinstall/upgrade."
-        fi
-        if [ "$LOCAL_MS2_FOUND" -eq 1 ]; then
-            echo "All local MeshCentral 2 services and files remain intact."
         fi
         echo "=========================================================="
     fi
