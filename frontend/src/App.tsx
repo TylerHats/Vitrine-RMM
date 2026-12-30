@@ -387,6 +387,7 @@ function MainConsoleApp() {
 
   const [selectedTenantId, setSelectedTenantId] = useState(initialNav.selectedTenantId);
   const [searchQuery, setSearchQuery] = useState('');
+  const [taskLogInitialSearch, setTaskLogInitialSearch] = useState('');
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(initialNav.selectedDeviceId);
   const [selectedDeviceFallback, setSelectedDeviceFallback] = useState<Device | null>(null);
   const [deviceDetailReturnView, setDeviceDetailReturnView] = useState<'dashboard' | 'devices'>(
@@ -517,6 +518,7 @@ function MainConsoleApp() {
     setSelectedDeviceFallback(null);
     setSelectedTenantId('all');
     setSearchQuery('');
+    setTaskLogInitialSearch('');
     setCurrentView('dashboard');
     setSettingsSection('users');
     pendingScrollYRef.current = null;
@@ -1317,6 +1319,7 @@ function MainConsoleApp() {
       <Sidebar
         currentView={effectiveView}
         onSelectView={(v) => {
+          if (v === 'tasks') setTaskLogInitialSearch('');
           navigateToView(v);
           setIsMobileSidebarOpen(false);
         }}
@@ -1347,6 +1350,7 @@ function MainConsoleApp() {
           devices={devices}
           onSelectDevice={handleDeviceSelect}
           onSelectView={(v) => {
+            if (v === 'tasks') setTaskLogInitialSearch('');
             navigateToView(v);
           }}
           onNavigateDevices={handleNavigateToDevices}
@@ -1474,6 +1478,10 @@ function MainConsoleApp() {
                   }
                   onOpenLaps={(device) => setLapsModal({ open: true, device })}
                   onOpenQuarantine={(device) => setQuarantineModal({ open: true, device })}
+                  onOpenTaskLog={() => {
+                    setTaskLogInitialSearch(activeDeviceForDetail.hostname);
+                    navigateToView('tasks', { forceScrollTop: true });
+                  }}
                   currentUser={currentUser}
                   settings={settings}
                   enabledModules={enabledModules}
@@ -1516,7 +1524,9 @@ function MainConsoleApp() {
               )}
               {effectiveView === 'tasks' && (
                 <TaskActivityView
+                  key={taskLogInitialSearch || 'all'}
                   selectedTenantId={selectedTenantId}
+                  initialSearch={taskLogInitialSearch}
                   onSelectDevice={(deviceId) => {
                     const dev = devices.find((d) => d.id === deviceId);
                     if (dev) handleDeviceSelect(dev);

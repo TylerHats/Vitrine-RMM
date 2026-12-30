@@ -1787,10 +1787,41 @@ export async function revokeDeviceJitGrant(
   );
 }
 
+export type TaskActivityKind =
+  | 'agent_update'
+  | 'server_update'
+  | 'pending_reboot'
+  | 'os_patch'
+  | 'software_deploy'
+  | 'script'
+  | 'scheduled_script'
+  | 'remediation'
+  | 'backup'
+  | 'compliance'
+  | 'elevation'
+  | 'wol'
+  | 'notice'
+  | 'offboard'
+  | 'remote_task';
+
+export type TaskActivitySeverity = 'critical' | 'high' | 'warning' | 'info' | 'success';
+
 export interface TaskActivityItem {
   id: string;
-  source: 'agent_task' | 'script_execution' | 'backup_job' | 'cis_scan' | 'system_update';
+  source:
+    | 'agent_task'
+    | 'script_execution'
+    | 'backup_job'
+    | 'cis_scan'
+    | 'system_update'
+    | 'software_deployment'
+    | 'remediation'
+    | 'patch'
+    | 'device_condition'
+    | 'scheduled_automation';
   category: 'scripts' | 'updates' | 'patches' | 'backups' | 'compliance' | 'remote';
+  kind?: TaskActivityKind;
+  severity?: TaskActivitySeverity;
   action: string;
   status: 'pending' | 'running' | 'completed' | 'failed';
   rawStatus: string;

@@ -74,6 +74,7 @@ export interface DeviceDetailViewProps {
   onOpenBgTools: (device: Device, initialTab?: string) => void;
   onOpenLaps: (device: Device) => void;
   onOpenQuarantine: (device: Device) => void;
+  onOpenTaskLog?: () => void;
   currentUser?: AuthUser | null;
   settings?: Settings | null;
   enabledModules?: EnabledModulesMap;

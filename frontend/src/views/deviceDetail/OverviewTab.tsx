@@ -37,6 +37,7 @@ import type {
   TelemetryHistoryResponse
 } from '../../types/index.js';
 import { TelemetryChartCard } from '../../components/TelemetryCharts.js';
+import { DeviceTasksOverviewCard } from '../../components/DeviceTasksOverviewCard.js';
 import { copyToClipboard } from '../../utils/clipboard.js';
 import { formatWarrantyStatus, sanitizeExternalUrl } from '../../utils/displayFormatters.js';
 import { isIntelAmtEligible } from '../../utils/deviceHelpers.js';
@@ -76,6 +77,7 @@ interface OverviewTabProps {
   samplingTelemetry: boolean;
   onSampleTelemetry: () => void;
   onSelectTab: (tab: DeviceDetailTab) => void;
+  onOpenTaskLog?: () => void;
   warranty: OemWarranty | null;
   loadingWarranty: boolean;
   warrantyNotice: string | null;
@@ -181,6 +183,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   samplingTelemetry,
   onSampleTelemetry,
   onSelectTab,
+  onOpenTaskLog,
   warranty,
   loadingWarranty,
   warrantyNotice,
@@ -365,6 +368,13 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           })()}
         </div>
       </div>
+
+      {/* Device Tasks & Activity Overview */}
+      <DeviceTasksOverviewCard
+        deviceId={device.id}
+        hostname={device.hostname}
+        onOpenFullTaskLog={onOpenTaskLog}
+      />
 
       {/* Telemetry & Hardware Quick Preview */}
       <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>

@@ -3,10 +3,6 @@ import {
   ListChecks,
   RefreshCw,
   Search,
-  Clock,
-  CheckCircle2,
-  XCircle,
-  Loader2,
   ChevronDown,
   ChevronRight
 } from 'lucide-react';
@@ -16,12 +12,19 @@ import {
   type TaskActivitySummary
 } from '../services/api.js';
 import { usePersistedTab } from '../utils/uiPersistence.js';
+import {
+  formatTaskTimestamp,
+  getTaskKindMeta,
+  renderTaskSeverityPill,
+  renderTaskStatusPill
+} from '../utils/taskActivityMeta.js';
 
 const TASK_CATEGORIES = ['all', 'scripts', 'updates', 'patches', 'backups', 'compliance', 'remote'] as const;
 const TASK_STATUSES = ['all', 'pending', 'running', 'completed', 'failed'] as const;
 
 interface TaskActivityViewProps {
   selectedTenantId?: string;
+  initialSearch?: string;
   onSelectDevice?: (deviceId: string) => void;
 }
 
@@ -49,6 +52,7 @@ const CATEGORY_LABELS: Record<string, string> = {
 
 export const TaskActivityView: React.FC<TaskActivityViewProps> = ({
   selectedTenantId = 'all',
+  initialSearch = '',
   onSelectDevice
 }) => {
   const [items, setItems] = useState<TaskActivityItem[]>([]);
@@ -62,7 +66,7 @@ export const TaskActivityView: React.FC<TaskActivityViewProps> = ({
   });
   const [category, setCategory] = usePersistedTab('tasks:category', TASK_CATEGORIES, 'all');
   const [statusFilter, setStatusFilter] = usePersistedTab('tasks:status', TASK_STATUSES, 'all');
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialSearch);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [loading, setLoading] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -102,53 +106,6 @@ export const TaskActivityView: React.FC<TaskActivityViewProps> = ({
     }, 10000);
     return () => window.clearInterval(timer);
   }, [autoRefresh, loadActivity]);
-
-  const renderStatusPill = (status: TaskActivityItem['status']) => {
-    if (status === 'pending') {
-      return (
-        <span className="status-pill status-reboot" style={{ fontSize: '0.7rem', gap: '0.3rem' }}>
-          <Clock size={12} /> Pending
-        </span>
-      );
-    }
-    if (status === 'running') {
-      return (
-        <span
-          className="status-pill"
-          style={{
-            fontSize: '0.7rem',
-            gap: '0.3rem',
-            background: 'rgba(56, 189, 248, 0.16)',
-            color: 'var(--primary)',
-            border: '1px solid rgba(56, 189, 248, 0.4)'
-          }}
-        >
-          <Loader2 size={12} className="spin" /> Running
-        </span>
-      );
-    }
-    if (status === 'failed') {
-      return (
-        <span
-          className="status-pill"
-          style={{
-            fontSize: '0.7rem',
-            gap: '0.3rem',
-            background: 'rgba(239, 68, 68, 0.16)',
-            color: 'var(--accent-danger)',
-            border: '1px solid rgba(239, 68, 68, 0.4)'
-          }}
-        >
-          <XCircle size={12} /> Failed
-        </span>
-      );
-    }
-    return (
-      <span className="status-pill status-online" style={{ fontSize: '0.7rem', gap: '0.3rem' }}>
-        <CheckCircle2 size={12} /> Completed
-      </span>
-    );
-  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }} id="task-activity-view">
@@ -264,6 +221,7 @@ export const TaskActivityView: React.FC<TaskActivityViewProps> = ({
               ) : (
                 items.map((item) => {
                   const isOpen = expandedId === item.id;
+                  const { Icon, label, palette } = getTaskKindMeta(item);
                   return (
                     <React.Fragment key={item.id}>
                       <tr>
@@ -279,9 +237,35 @@ export const TaskActivityView: React.FC<TaskActivityViewProps> = ({
                             </button>
                           ) : null}
                         </td>
-                        <td>{renderStatusPill(item.status)}</td>
+                        <td>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                            {renderTaskStatusPill(item.status)}
+                            {renderTaskSeverityPill(item.severity, item.status)}
+                          </div>
+                        </td>
                         <td style={{ color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>{CATEGORY_LABELS[item.category] || item.category}</td>
-                        <td style={{ fontWeight: 500 }}>{item.action}</td>
+                        <td style={{ fontWeight: 500 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+                            <span
+                              title={label}
+                              style={{
+                                width: '26px',
+                                height: '26px',
+                                minWidth: '26px',
+                                borderRadius: '6px',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                background: palette.bg,
+                                border: `1px solid ${palette.border}`,
+                                color: palette.color
+                              }}
+                            >
+                              <Icon size={14} />
+                            </span>
+                            <span>{item.action}</span>
+                          </div>
+                        </td>
                         <td>
                           {item.deviceId && onSelectDevice ? (
                             <button
@@ -299,7 +283,7 @@ export const TaskActivityView: React.FC<TaskActivityViewProps> = ({
                         <td style={{ color: 'var(--text-muted)' }}>{item.tenantName || '—'}</td>
                         <td style={{ color: 'var(--text-muted)' }}>{item.triggeredBy || '—'}</td>
                         <td style={{ color: 'var(--text-dim)', whiteSpace: 'nowrap', fontSize: '0.74rem' }}>
-                          {item.createdAt || '—'}
+                          {formatTaskTimestamp(item.createdAt)}
                         </td>
                       </tr>
                       {isOpen && item.output && (

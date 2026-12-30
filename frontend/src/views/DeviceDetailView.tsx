@@ -181,6 +181,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   onOpenBgTools,
   onOpenLaps,
   onOpenQuarantine,
+  onOpenTaskLog,
   currentUser,
   settings,
   enabledModules = DEFAULT_ENABLED_MODULES,
@@ -2084,6 +2085,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
           samplingTelemetry={samplingTelemetry}
           onSampleTelemetry={() => handleSampleTelemetry(false)}
           onSelectTab={setActiveTab}
+          onOpenTaskLog={onOpenTaskLog}
           warranty={warranty}
           loadingWarranty={loadingWarranty}
           warrantyNotice={warrantyNotice}

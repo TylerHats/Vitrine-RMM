@@ -2946,25 +2946,78 @@ fi
       limit?: string;
     };
 
+    type CategoryKey = 'scripts' | 'updates' | 'patches' | 'backups' | 'compliance' | 'remote';
+    type StatusKey = 'pending' | 'running' | 'completed' | 'failed';
+    type ActivitySource =
+      | 'agent_task'
+      | 'script_execution'
+      | 'backup_job'
+      | 'cis_scan'
+      | 'system_update'
+      | 'software_deployment'
+      | 'remediation'
+      | 'patch'
+      | 'device_condition'
+      | 'scheduled_automation';
+    type ActivityKind =
+      | 'agent_update'
+      | 'server_update'
+      | 'pending_reboot'
+      | 'os_patch'
+      | 'software_deploy'
+      | 'script'
+      | 'scheduled_script'
+      | 'remediation'
+      | 'backup'
+      | 'compliance'
+      | 'elevation'
+      | 'wol'
+      | 'notice'
+      | 'offboard'
+      | 'remote_task';
+    type ActivitySeverity = 'critical' | 'high' | 'warning' | 'info' | 'success';
+
+    const emptySummary = {
+      total: 0,
+      pending: 0,
+      running: 0,
+      completed: 0,
+      failed: 0,
+      byCategory: { scripts: 0, updates: 0, patches: 0, backups: 0, compliance: 0, remote: 0 }
+    };
+
+    const allowedTenants = getAllowedTenantIds(user);
+    if (allowedTenants !== null && allowedTenants.length === 0) {
+      return { items: [], summary: emptySummary };
+    }
+    const requestedTenantFilter = q.tenantId && q.tenantId !== 'all' ? String(q.tenantId).trim() : null;
+    if (requestedTenantFilter && !canUserAccessTenant(user, requestedTenantFilter)) {
+      return { items: [], summary: emptySummary };
+    }
+
+    const pushTenantSql = (colExpr: string, where: string[], params: any[]) => {
+      if (allowedTenants !== null) {
+        where.push(`${colExpr} IN (${allowedTenants.map(() => '?').join(',')})`);
+        params.push(...allowedTenants);
+      }
+      if (requestedTenantFilter) {
+        where.push(`${colExpr} = ?`);
+        params.push(requestedTenantFilter);
+      }
+    };
+
     const requestedCategory = String(q.category || 'all').toLowerCase();
     const requestedStatus = String(q.status || 'all').toLowerCase();
     const requestedDeviceId = String(q.deviceId || '').trim();
     const search = String(q.search || '').trim().toLowerCase();
     const limit = Math.max(1, Math.min(500, Number(q.limit) || 150));
 
-    const effectiveTenantId =
-      !isSuper && user?.tenant_id
-        ? String(user.tenant_id)
-        : q.tenantId && q.tenantId !== 'all'
-          ? String(q.tenantId)
-          : null;
-
-    type CategoryKey = 'scripts' | 'updates' | 'patches' | 'backups' | 'compliance' | 'remote';
-    type StatusKey = 'pending' | 'running' | 'completed' | 'failed';
     interface ActivityRow {
       id: string;
-      source: 'agent_task' | 'script_execution' | 'backup_job' | 'cis_scan' | 'system_update';
+      source: ActivitySource;
       category: CategoryKey;
+      kind: ActivityKind;
+      severity: ActivitySeverity;
       action: string;
       status: StatusKey;
       rawStatus: string;
@@ -2982,19 +3035,111 @@ fi
     const normalizeStatus = (raw: string): StatusKey => {
       const s = String(raw || '').trim().toLowerCase();
       if (s === 'queued' || s === 'pending' || s === 'scheduled') return 'pending';
-      if (s === 'running' || s === 'dispatched' || s === 'in_progress' || s === 'executing') return 'running';
-      if (s === 'failed' || s === 'error' || s === 'timed_out' || s === 'timeout' || s === 'cancelled' || s === 'canceled') return 'failed';
+      if (s === 'running' || s === 'dispatched' || s === 'in_progress' || s === 'executing' || s === 'installing') {
+        return 'running';
+      }
+      if (s === 'failed' || s === 'error' || s === 'timed_out' || s === 'timeout' || s === 'cancelled' || s === 'canceled') {
+        return 'failed';
+      }
       return 'completed';
     };
 
-    const categorizeAgentTask = (taskType: string): CategoryKey => {
-      const t = String(taskType || '').toLowerCase();
-      if (t === 'self_update' || t === 'agent_update' || t.includes('ota')) return 'updates';
-      if (t === 'run_script' || t === 'script_exec' || t === 'scheduled_script' || t.includes('script')) return 'scripts';
-      if (t.includes('patch') || t.startsWith('software_') || t.startsWith('winget_') || t.startsWith('choco_')) return 'patches';
-      if (t.startsWith('backup_') || t.startsWith('restic_')) return 'backups';
-      if (t.startsWith('cis_') || t.startsWith('compliance_')) return 'compliance';
-      return 'remote';
+    const parseSafePayloadFields = (rawJson: unknown): Record<string, string> => {
+      const out: Record<string, string> = {};
+      if (!rawJson || typeof rawJson !== 'string') return out;
+      try {
+        const parsed = JSON.parse(rawJson);
+        if (!parsed || typeof parsed !== 'object') return out;
+        for (const key of ['targetVersion', 'name', 'scriptName', 'packageName', 'title'] as const) {
+          const val = (parsed as Record<string, unknown>)[key];
+          if (typeof val === 'string' && val.trim()) {
+            out[key] = val.trim().slice(0, 120);
+          }
+        }
+      } catch {
+        // Ignore malformed JSON payloads
+      }
+      return out;
+    };
+
+    const describeAgentTask = (
+      taskType: string,
+      payloadJson: unknown,
+      status: StatusKey
+    ): { category: CategoryKey; kind: ActivityKind; action: string; severity: ActivitySeverity } => {
+      const t = String(taskType || '').trim().toLowerCase();
+      const safe = parseSafePayloadFields(payloadJson);
+      let category: CategoryKey = 'remote';
+      let kind: ActivityKind = 'remote_task';
+      let action = String(taskType || 'agent_task').replace(/_/g, ' ');
+
+      if (t === 'self_update' || t === 'agent_update' || t.includes('ota')) {
+        category = 'updates';
+        kind = 'agent_update';
+        action = safe.targetVersion ? `Agent Update → v${safe.targetVersion}` : 'Agent Update';
+      } else if (t === 'script' || t === 'run_script' || t === 'script_exec' || t === 'scheduled_script' || t.includes('script')) {
+        category = 'scripts';
+        kind = t === 'scheduled_script' ? 'scheduled_script' : 'script';
+        const nm = safe.scriptName || safe.name;
+        action = nm ? `Script: ${nm}` : 'Run Script';
+      } else if (t.startsWith('software_') || t.startsWith('winget_') || t.startsWith('choco_')) {
+        category = 'patches';
+        kind = 'software_deploy';
+        const nm = safe.packageName || safe.name;
+        action = nm ? `Software: ${nm}` : action;
+      } else if (t.includes('patch')) {
+        category = 'patches';
+        kind = 'os_patch';
+        action = safe.title || safe.name || action;
+      } else if (t.startsWith('backup_') || t.startsWith('restic_')) {
+        category = 'backups';
+        kind = 'backup';
+        action = safe.name ? `Backup: ${safe.name}` : action;
+      } else if (t.startsWith('cis_') || t.startsWith('compliance_')) {
+        category = 'compliance';
+        kind = 'compliance';
+        action = safe.name ? `Compliance: ${safe.name}` : action;
+      } else if (t === 'elevate_session') {
+        category = 'remote';
+        kind = 'elevation';
+        action = 'Agent Session Elevation';
+      } else if (t === 'jit_elevate') {
+        category = 'remote';
+        kind = 'elevation';
+        action = 'JIT Admin Elevation';
+      } else if (t === 'jit_revoke') {
+        category = 'remote';
+        kind = 'elevation';
+        action = 'JIT Admin Revocation';
+      } else if (t === 'wol_relay') {
+        category = 'remote';
+        kind = 'wol';
+        action = 'Wake-on-LAN Relay';
+      } else if (t === 'tray_notify' || t === 'banner' || t === 'reboot_banner' || t === 'notice') {
+        category = 'remote';
+        kind = 'notice';
+        action = safe.title ? `Desktop Notice: ${safe.title}` : 'Desktop Notice';
+      } else if (t === 'self_uninstall') {
+        category = 'remote';
+        kind = 'offboard';
+        action = 'Agent Offboarding / Uninstall';
+      }
+
+      let severity: ActivitySeverity = 'info';
+      if (status === 'failed') severity = 'critical';
+      else if (status === 'completed') severity = 'success';
+      else if (status === 'pending' && (kind === 'agent_update' || kind === 'offboard')) severity = 'warning';
+
+      return { category, kind, action, severity };
+    };
+
+    const mapPatchSeverity = (rawSev: string, status: StatusKey): ActivitySeverity => {
+      if (status === 'completed') return 'success';
+      const s = String(rawSev || '').trim().toLowerCase();
+      if (s === 'critical') return 'critical';
+      if (s === 'important' || s === 'high') return 'high';
+      if (s === 'moderate' || s === 'medium') return 'warning';
+      return status === 'failed' ? 'high' : 'info';
     };
 
     const items: ActivityRow[] = [];
@@ -3003,10 +3148,7 @@ fi
     {
       const params: any[] = [];
       const where: string[] = [];
-      if (effectiveTenantId) {
-        where.push('d.tenant_id = ?');
-        params.push(effectiveTenantId);
-      }
+      pushTenantSql('d.tenant_id', where, params);
       if (requestedDeviceId) {
         where.push('t.device_id = ?');
         params.push(requestedDeviceId);
@@ -3014,7 +3156,7 @@ fi
       const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
       const rows = db
         .prepare(
-          `SELECT t.id, t.device_id, t.task_type, t.status, t.exit_code, t.stdout, t.stderr, t.created_at, t.completed_at,
+          `SELECT t.id, t.device_id, t.task_type, t.payload_json, t.created_by, t.status, t.exit_code, t.stdout, t.stderr, t.created_at, t.completed_at,
                   d.hostname, d.tenant_id, tn.name AS tenant_name
            FROM agent_tasks t
            LEFT JOIN devices d ON d.id = t.device_id
@@ -3025,19 +3167,23 @@ fi
         )
         .all(...params) as any[];
       for (const r of rows) {
+        const status = normalizeStatus(r.status);
+        const desc = describeAgentTask(r.task_type, r.payload_json, status);
         const combinedOut = [r.stdout, r.stderr].filter((v) => String(v || '').trim()).join('\n').slice(0, 4000);
         items.push({
           id: `at-${r.id}`,
           source: 'agent_task',
-          category: categorizeAgentTask(r.task_type),
-          action: String(r.task_type || 'agent_task'),
-          status: normalizeStatus(r.status),
+          category: desc.category,
+          kind: desc.kind,
+          severity: desc.severity,
+          action: desc.action,
+          status,
           rawStatus: String(r.status || 'queued'),
           deviceId: r.device_id || null,
           hostname: r.hostname || r.device_id || null,
           tenantId: r.tenant_id || null,
           tenantName: r.tenant_name || null,
-          triggeredBy: 'System / Agent Queue',
+          triggeredBy: r.created_by ? String(r.created_by) : 'System / Agent Queue',
           createdAt: String(r.created_at || ''),
           completedAt: r.completed_at ? String(r.completed_at) : null,
           output: combinedOut,
@@ -3050,10 +3196,7 @@ fi
     {
       const params: any[] = [];
       const where: string[] = [];
-      if (effectiveTenantId) {
-        where.push('d.tenant_id = ?');
-        params.push(effectiveTenantId);
-      }
+      pushTenantSql('d.tenant_id', where, params);
       if (requestedDeviceId) {
         where.push('se.device_id = ?');
         params.push(requestedDeviceId);
@@ -3072,12 +3215,15 @@ fi
         )
         .all(...params) as any[];
       for (const r of rows) {
+        const status = normalizeStatus(r.status);
         items.push({
           id: `se-${r.id}`,
           source: 'script_execution',
           category: 'scripts',
+          kind: 'script',
+          severity: status === 'failed' ? 'critical' : status === 'completed' ? 'success' : 'info',
           action: `Script: ${String(r.script_name || 'Unnamed Script')}`,
-          status: normalizeStatus(r.status),
+          status,
           rawStatus: String(r.status || 'Completed'),
           deviceId: r.device_id || null,
           hostname: r.hostname || r.device_id || null,
@@ -3092,14 +3238,105 @@ fi
       }
     }
 
-    // 3. device_backup_jobs
+    // 3. software_deployments
     {
       const params: any[] = [];
       const where: string[] = [];
-      if (effectiveTenantId) {
-        where.push('d.tenant_id = ?');
-        params.push(effectiveTenantId);
+      pushTenantSql('d.tenant_id', where, params);
+      if (requestedDeviceId) {
+        where.push('sd.device_id = ?');
+        params.push(requestedDeviceId);
       }
+      const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+      const rows = db
+        .prepare(
+          `SELECT sd.id, sd.package_name, sd.device_id, sd.hostname, sd.action, sd.status, sd.output, sd.triggered_by, sd.created_at, sd.completed_at,
+                  d.tenant_id, tn.name AS tenant_name
+           FROM software_deployments sd
+           LEFT JOIN devices d ON d.id = sd.device_id
+           LEFT JOIN tenants tn ON tn.id = d.tenant_id
+           ${whereSql}
+           ORDER BY sd.created_at DESC
+           LIMIT 100`
+        )
+        .all(...params) as any[];
+      for (const r of rows) {
+        const status = normalizeStatus(r.status);
+        const rawVerb = String(r.action || 'install').trim();
+        const verb = rawVerb ? rawVerb.charAt(0).toUpperCase() + rawVerb.slice(1).toLowerCase() : 'Install';
+        items.push({
+          id: `sd-${r.id}`,
+          source: 'software_deployment',
+          category: 'patches',
+          kind: 'software_deploy',
+          severity: status === 'failed' ? 'critical' : status === 'completed' ? 'success' : 'info',
+          action: `${verb} Software: ${String(r.package_name || 'Package')}`,
+          status,
+          rawStatus: String(r.status || 'queued'),
+          deviceId: r.device_id || null,
+          hostname: r.hostname || r.device_id || null,
+          tenantId: r.tenant_id || null,
+          tenantName: r.tenant_name || null,
+          triggeredBy: r.triggered_by ? String(r.triggered_by) : null,
+          createdAt: String(r.created_at || ''),
+          completedAt: r.completed_at ? String(r.completed_at) : null,
+          output: String(r.output || '').slice(0, 4000),
+          exitCode: null
+        });
+      }
+    }
+
+    // 4. remediation_logs
+    {
+      const params: any[] = [];
+      const where: string[] = [];
+      pushTenantSql('d.tenant_id', where, params);
+      if (requestedDeviceId) {
+        where.push('rl.device_id = ?');
+        params.push(requestedDeviceId);
+      }
+      const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+      const rows = db
+        .prepare(
+          `SELECT rl.id, rl.monitor_name, rl.device_id, rl.hostname, rl.status, rl.output, rl.executed_at,
+                  d.tenant_id, tn.name AS tenant_name
+           FROM remediation_logs rl
+           LEFT JOIN devices d ON d.id = rl.device_id
+           LEFT JOIN tenants tn ON tn.id = d.tenant_id
+           ${whereSql}
+           ORDER BY rl.executed_at DESC
+           LIMIT 100`
+        )
+        .all(...params) as any[];
+      for (const r of rows) {
+        const status = normalizeStatus(r.status);
+        items.push({
+          id: `rem-${r.id}`,
+          source: 'remediation',
+          category: 'scripts',
+          kind: 'remediation',
+          severity: status === 'failed' ? 'high' : status === 'completed' ? 'success' : 'info',
+          action: `Self-Healing: ${String(r.monitor_name || 'Monitor')}`,
+          status,
+          rawStatus: String(r.status || 'Success'),
+          deviceId: r.device_id || null,
+          hostname: r.hostname || r.device_id || null,
+          tenantId: r.tenant_id || null,
+          tenantName: r.tenant_name || null,
+          triggeredBy: 'Self-Healing Watchdog',
+          createdAt: String(r.executed_at || ''),
+          completedAt: String(r.executed_at || ''),
+          output: String(r.output || '').slice(0, 4000),
+          exitCode: null
+        });
+      }
+    }
+
+    // 5. device_backup_jobs
+    {
+      const params: any[] = [];
+      const where: string[] = [];
+      pushTenantSql('d.tenant_id', where, params);
       if (requestedDeviceId) {
         where.push('bj.device_id = ?');
         params.push(requestedDeviceId);
@@ -3118,12 +3355,15 @@ fi
         )
         .all(...params) as any[];
       for (const r of rows) {
+        const status = normalizeStatus(r.status);
         items.push({
           id: `bj-${r.id}`,
           source: 'backup_job',
           category: 'backups',
+          kind: 'backup',
+          severity: status === 'failed' ? 'high' : status === 'completed' ? 'success' : 'info',
           action: `Backup (${String(r.engine || 'restic')})`,
-          status: normalizeStatus(r.status),
+          status,
           rawStatus: String(r.status || 'Completed'),
           deviceId: r.device_id || null,
           hostname: r.hostname || r.device_id || null,
@@ -3138,14 +3378,11 @@ fi
       }
     }
 
-    // 4. cis_scan_runs
+    // 6. cis_scan_runs
     {
       const params: any[] = [];
       const where: string[] = [];
-      if (effectiveTenantId) {
-        where.push('c.tenant_id = ?');
-        params.push(effectiveTenantId);
-      }
+      pushTenantSql('c.tenant_id', where, params);
       if (requestedDeviceId) {
         where.push('c.device_id = ?');
         params.push(requestedDeviceId);
@@ -3164,12 +3401,21 @@ fi
         )
         .all(...params) as any[];
       for (const r of rows) {
+        const status = normalizeStatus(r.status);
+        const hasScore = r.score_pct !== null && r.score_pct !== undefined;
+        const score = hasScore ? Number(r.score_pct) : null;
+        let severity: ActivitySeverity = 'info';
+        if (status === 'failed' || (score !== null && score < 50)) severity = 'high';
+        else if (score !== null && score < 80) severity = 'warning';
+        else if (status === 'completed') severity = 'success';
         items.push({
           id: `cis-${r.id}`,
           source: 'cis_scan',
           category: 'compliance',
+          kind: 'compliance',
+          severity,
           action: `CIS Scan (${String(r.benchmark_id || 'benchmark')})`,
-          status: normalizeStatus(r.status),
+          status,
           rawStatus: String(r.status || 'queued'),
           deviceId: r.device_id || null,
           hostname: r.hostname || r.device_id || null,
@@ -3178,17 +3424,186 @@ fi
           triggeredBy: r.triggered_by ? String(r.triggered_by) : null,
           createdAt: String(r.started_at || ''),
           completedAt: null,
-          output:
-            r.score_pct !== null && r.score_pct !== undefined
-              ? `Score: ${Number(r.score_pct).toFixed(1)}% (${r.passed_checks}/${r.total_checks} passed, ${r.failed_checks} failed)`
-              : `Status: ${String(r.status || 'queued')}`,
+          output: hasScore
+            ? `Score: ${Number(r.score_pct).toFixed(1)}% (${r.passed_checks}/${r.total_checks} passed, ${r.failed_checks} failed)`
+            : `Status: ${String(r.status || 'queued')}`,
           exitCode: null
         });
       }
     }
 
-    // 5. system_updates (global Super Admin only)
-    if (isSuper && !effectiveTenantId && !requestedDeviceId) {
+    // 7. Pending System Reboots (device condition)
+    {
+      const params: any[] = [];
+      const where: string[] = ['COALESCE(d.pending_reboot, 0) = 1'];
+      pushTenantSql('d.tenant_id', where, params);
+      if (requestedDeviceId) {
+        where.push('d.id = ?');
+        params.push(requestedDeviceId);
+      }
+      const rows = db
+        .prepare(
+          `SELECT d.id, d.hostname, d.tenant_id, d.pending_reboot_since, d.pending_reboot_reasons_json, d.last_seen, d.enrolled_at,
+                  tn.name AS tenant_name
+           FROM devices d
+           LEFT JOIN tenants tn ON tn.id = d.tenant_id
+           WHERE ${where.join(' AND ')}
+           LIMIT 100`
+        )
+        .all(...params) as any[];
+      for (const r of rows) {
+        let reasons: string[] = [];
+        try {
+          const parsed = JSON.parse(String(r.pending_reboot_reasons_json || '[]'));
+          if (Array.isArray(parsed)) {
+            reasons = parsed.map((v) => String(v || '').trim()).filter(Boolean).slice(0, 8);
+          }
+        } catch {}
+        items.push({
+          id: `cond-reboot-${r.id}`,
+          source: 'device_condition',
+          category: 'updates',
+          kind: 'pending_reboot',
+          severity: 'warning',
+          action: 'Pending System Reboot',
+          status: 'pending',
+          rawStatus: 'pending_reboot',
+          deviceId: r.id,
+          hostname: r.hostname || r.id,
+          tenantId: r.tenant_id || null,
+          tenantName: r.tenant_name || null,
+          triggeredBy: 'OS Watchdog',
+          createdAt: String(r.pending_reboot_since || r.last_seen || r.enrolled_at || ''),
+          completedAt: null,
+          output: reasons.length > 0 ? reasons.join(', ') : 'Endpoint reported a pending reboot to complete updates.',
+          exitCode: null
+        });
+      }
+    }
+
+    // 8. OS Patches
+    {
+      const params: any[] = [];
+      const where: string[] = requestedDeviceId
+        ? ["LOWER(p.status) != 'superseded'", 'p.device_id = ?']
+        : ["LOWER(p.status) IN ('pending', 'installing', 'failed')"];
+      if (requestedDeviceId) params.push(requestedDeviceId);
+      pushTenantSql('d.tenant_id', where, params);
+      const patchLimit = requestedDeviceId ? 60 : 100;
+      const rows = db
+        .prepare(
+          `SELECT p.id, p.device_id, p.title, p.kb_id, p.category, p.severity, p.status, p.release_date,
+                  d.hostname, d.tenant_id, tn.name AS tenant_name
+           FROM patches p
+           JOIN devices d ON d.id = p.device_id
+           LEFT JOIN tenants tn ON tn.id = d.tenant_id
+           WHERE ${where.join(' AND ')}
+           ORDER BY
+             CASE LOWER(p.status)
+               WHEN 'installing' THEN 0
+               WHEN 'failed' THEN 1
+               WHEN 'pending' THEN 2
+               ELSE 3
+             END ASC,
+             CASE LOWER(p.severity)
+               WHEN 'critical' THEN 0
+               WHEN 'important' THEN 1
+               WHEN 'high' THEN 1
+               WHEN 'moderate' THEN 2
+               WHEN 'medium' THEN 2
+               ELSE 3
+             END ASC,
+             p.release_date DESC
+           LIMIT ${patchLimit}`
+        )
+        .all(...params) as any[];
+      for (const r of rows) {
+        const status = normalizeStatus(r.status);
+        const kb = String(r.kb_id || '').trim();
+        const title = String(r.title || 'OS Update').trim();
+        items.push({
+          id: `patch-${r.id}`,
+          source: 'patch',
+          category: 'patches',
+          kind: 'os_patch',
+          severity: mapPatchSeverity(r.severity, status),
+          action: kb ? `${kb} — ${title}` : title,
+          status,
+          rawStatus: String(r.status || 'Pending'),
+          deviceId: r.device_id || null,
+          hostname: r.hostname || r.device_id || null,
+          tenantId: r.tenant_id || null,
+          tenantName: r.tenant_name || null,
+          triggeredBy: 'Patch Manager',
+          createdAt: String(r.release_date || ''),
+          completedAt: status === 'completed' ? String(r.release_date || '') : null,
+          output: `Category: ${String(r.category || 'Update')} • Severity: ${String(r.severity || 'Unknown')} • Status: ${String(r.status || 'Pending')}`,
+          exitCode: null
+        });
+      }
+    }
+
+    // 9. Upcoming Scheduled Scripts (when scoped to a single device)
+    if (requestedDeviceId) {
+      const devParams: any[] = [requestedDeviceId];
+      const devWhere: string[] = ['d.id = ?'];
+      pushTenantSql('d.tenant_id', devWhere, devParams);
+      const devRow = db
+        .prepare(
+          `SELECT d.id, d.hostname, d.tenant_id, tn.name AS tenant_name
+           FROM devices d
+           LEFT JOIN tenants tn ON tn.id = d.tenant_id
+           WHERE ${devWhere.join(' AND ')}
+           LIMIT 1`
+        )
+        .get(...devParams) as { id: string; hostname: string; tenant_id: string | null; tenant_name: string | null } | undefined;
+
+      if (devRow) {
+        const schedRows = db
+          .prepare(
+            `SELECT id, name, trigger_type, cron_expression, next_run_at, last_status, created_by, created_at
+             FROM scheduled_automations
+             WHERE enabled = 1
+               AND (
+                 target_type = 'global'
+                 OR (target_type = 'tenant' AND target_id = ?)
+                 OR (target_type = 'device' AND target_id = ?)
+               )
+             ORDER BY COALESCE(next_run_at, created_at) ASC
+             LIMIT 25`
+          )
+          .all(devRow.tenant_id || '', devRow.id) as any[];
+        for (const sa of schedRows) {
+          const outParts = [
+            `Trigger: ${String(sa.trigger_type || 'cron')} (${String(sa.cron_expression || '')})`
+          ];
+          if (sa.next_run_at) outParts.push(`Next run: ${String(sa.next_run_at)}`);
+          if (sa.last_status) outParts.push(`Last status: ${String(sa.last_status)}`);
+          items.push({
+            id: `sched-${sa.id}-${devRow.id}`,
+            source: 'scheduled_automation',
+            category: 'scripts',
+            kind: 'scheduled_script',
+            severity: 'info',
+            action: `Scheduled: ${String(sa.name || 'Automation')}`,
+            status: 'pending',
+            rawStatus: 'scheduled',
+            deviceId: devRow.id,
+            hostname: devRow.hostname || devRow.id,
+            tenantId: devRow.tenant_id || null,
+            tenantName: devRow.tenant_name || null,
+            triggeredBy: sa.created_by ? String(sa.created_by) : 'Scheduler',
+            createdAt: String(sa.next_run_at || sa.created_at || ''),
+            completedAt: null,
+            output: outParts.join(' • '),
+            exitCode: null
+          });
+        }
+      }
+    }
+
+    // 10. system_updates (global Super Admin only)
+    if (isSuper && allowedTenants === null && !requestedTenantFilter && !requestedDeviceId) {
       const rows = db
         .prepare(
           `SELECT id, channel, from_version, to_version, from_commit, to_commit, status, error_log, executed_at
@@ -3198,12 +3613,15 @@ fi
         )
         .all() as any[];
       for (const r of rows) {
+        const status = normalizeStatus(r.status);
         items.push({
           id: `su-${r.id}`,
           source: 'system_update',
           category: 'updates',
+          kind: 'server_update',
+          severity: status === 'failed' ? 'critical' : status === 'completed' ? 'success' : 'info',
           action: `Server Update (${String(r.channel || 'stable').toUpperCase()}): ${r.from_version} (${r.from_commit}) -> ${r.to_version} (${r.to_commit})`,
-          status: normalizeStatus(r.status),
+          status,
           rawStatus: String(r.status || 'completed'),
           deviceId: null,
           hostname: 'Control Plane',
@@ -3238,6 +3656,20 @@ fi
       else completed++;
     }
 
+    const statusRank: Record<StatusKey, number> = {
+      running: 0,
+      pending: 1,
+      failed: 2,
+      completed: 3
+    };
+    const severityRank: Record<ActivitySeverity, number> = {
+      critical: 4,
+      high: 3,
+      warning: 2,
+      info: 1,
+      success: 0
+    };
+
     const filtered = items
       .filter((item) => {
         if (requestedCategory !== 'all' && item.category !== requestedCategory) return false;
@@ -3250,12 +3682,20 @@ fi
           return false;
         }
         if (search) {
-          const hay = `${item.action} ${item.hostname || ''} ${item.tenantName || ''} ${item.triggeredBy || ''} ${item.output}`.toLowerCase();
+          const hay = `${item.action} ${item.kind} ${item.severity} ${item.hostname || ''} ${item.tenantName || ''} ${item.triggeredBy || ''} ${item.output}`.toLowerCase();
           if (!hay.includes(search)) return false;
         }
         return true;
       })
-      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+      .sort((a, b) => {
+        const sr = statusRank[a.status] - statusRank[b.status];
+        if (sr !== 0) return sr;
+        if (a.status === 'pending') {
+          const sevr = severityRank[b.severity] - severityRank[a.severity];
+          if (sevr !== 0) return sevr;
+        }
+        return String(b.createdAt).localeCompare(String(a.createdAt));
+      })
       .slice(0, limit);
 
     return {
