@@ -60,6 +60,13 @@ Thumbs.db
 # Local bundled Node.js runtime managed by install.sh
 .node-runtime/
 
+# Uploaded custom branding assets (keep default tracked logo.png)
+branding/*
+!branding/logo.png
+
+# npm cache when service user HOME is repo root
+.npm/
+
 # Local dev environment
 dev-meshcentral/
 meshcentral/

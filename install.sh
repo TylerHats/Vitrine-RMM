@@ -26,6 +26,7 @@ Environment Overrides:
   PORT=<port>                  TCP listen port (default: preserve existing/.env or scan 8080..8090)
   HOST=<ip>                    Bind host IP (default: preserve existing/.env or 127.0.0.1)
   VITRINE_TRUST_PROXY=<bool>   Trust reverse proxy X-Forwarded-* headers (true or false, default: false)
+  VITRINE_DISABLE_GIT_SELF_PULL=<bool>  Disable in-app git self-updates (true or false, default: true)
   VITRINE_SERVICE_USER=<user>  Dedicated locked system user for systemd (default: vitrine)
   NO_COLOR=1                   Plain output without colors (also automatic when not on a terminal)
 
@@ -750,6 +751,67 @@ if [ -n "$ENV_TRUST_PROXY" ]; then
     fi
 fi
 
+# 3d. In-App Self-Updates (VITRINE_DISABLE_GIT_SELF_PULL)
+SELF_PULL_DISABLE_FROM_ENV="${VITRINE_DISABLE_GIT_SELF_PULL:-}"
+SELF_PULL_ENABLE_FROM_ENV="${VITRINE_ENABLE_GIT_SELF_PULL:-}"
+ENV_DISABLE_SELF_PULL="$(read_env_key "VITRINE_DISABLE_GIT_SELF_PULL" || true)"
+ENV_ENABLE_SELF_PULL="$(read_env_key "VITRINE_ENABLE_GIT_SELF_PULL" || true)"
+EXISTING_UNIT_DISABLE_SELF_PULL=""
+if [ -f /etc/systemd/system/vitrine-rmm.service ]; then
+    EXISTING_UNIT_DISABLE_SELF_PULL="$(sed -n 's/^Environment="VITRINE_DISABLE_GIT_SELF_PULL=\([^"]*\)"/\1/p' /etc/systemd/system/vitrine-rmm.service | head -n 1 || true)"
+fi
+
+DEFAULT_DISABLE_SELF_PULL=""
+if [ -n "$SELF_PULL_DISABLE_FROM_ENV" ]; then
+    if ! DEFAULT_DISABLE_SELF_PULL="$(normalize_bool_str "$SELF_PULL_DISABLE_FROM_ENV")"; then
+        ui_err "Invalid VITRINE_DISABLE_GIT_SELF_PULL='${SELF_PULL_DISABLE_FROM_ENV}'. Use 'true' or 'false'."
+        exit 1
+    fi
+elif [ -n "$SELF_PULL_ENABLE_FROM_ENV" ]; then
+    _en_norm=""
+    if ! _en_norm="$(normalize_bool_str "$SELF_PULL_ENABLE_FROM_ENV")"; then
+        ui_err "Invalid VITRINE_ENABLE_GIT_SELF_PULL='${SELF_PULL_ENABLE_FROM_ENV}'. Use 'true' or 'false'."
+        exit 1
+    fi
+    if [ "$_en_norm" = "true" ]; then DEFAULT_DISABLE_SELF_PULL="false"; else DEFAULT_DISABLE_SELF_PULL="true"; fi
+elif [ -n "$ENV_DISABLE_SELF_PULL" ] && DEFAULT_DISABLE_SELF_PULL="$(normalize_bool_str "$ENV_DISABLE_SELF_PULL")"; then
+    ui_ok "Preserving existing .env in-app self-update setting: VITRINE_DISABLE_GIT_SELF_PULL=${DEFAULT_DISABLE_SELF_PULL}"
+elif [ -n "$ENV_ENABLE_SELF_PULL" ] && _en_norm="$(normalize_bool_str "$ENV_ENABLE_SELF_PULL")"; then
+    if [ "$_en_norm" = "true" ]; then DEFAULT_DISABLE_SELF_PULL="false"; else DEFAULT_DISABLE_SELF_PULL="true"; fi
+    ui_ok "Preserving existing .env in-app self-update setting: VITRINE_DISABLE_GIT_SELF_PULL=${DEFAULT_DISABLE_SELF_PULL}"
+elif [ -n "$EXISTING_UNIT_DISABLE_SELF_PULL" ] && DEFAULT_DISABLE_SELF_PULL="$(normalize_bool_str "$EXISTING_UNIT_DISABLE_SELF_PULL")"; then
+    ui_ok "Preserving existing service in-app self-update setting: VITRINE_DISABLE_GIT_SELF_PULL=${DEFAULT_DISABLE_SELF_PULL}"
+else
+    DEFAULT_DISABLE_SELF_PULL="true"
+fi
+
+if [ -z "$SELF_PULL_DISABLE_FROM_ENV" ] && [ -z "$SELF_PULL_ENABLE_FROM_ENV" ] && ui_is_interactive; then
+    SELF_UPD_DEF_IDX=2
+    if [ "$DEFAULT_DISABLE_SELF_PULL" = "false" ]; then
+        SELF_UPD_DEF_IDX=1
+    fi
+    ui_choose SELF_UPD_CHOICE "Allow in-app one-click updates from the Web UI (git pull + rebuild)?" "$SELF_UPD_DEF_IDX" \
+        "Yes (enable Web UI self-updates)|Sets VITRINE_DISABLE_GIT_SELF_PULL=false and grants '${VITRINE_SERVICE_USER:-vitrine}' write access to ${PROJ_ROOT}." \
+        "No (manual ./install.sh upgrades only)|Keeps ${PROJ_ROOT} read-only under systemd (VITRINE_DISABLE_GIT_SELF_PULL=true)."
+    if [ "$SELF_UPD_CHOICE" = "1" ]; then
+        DEFAULT_DISABLE_SELF_PULL="false"
+    else
+        DEFAULT_DISABLE_SELF_PULL="true"
+    fi
+fi
+if [ "$DEFAULT_DISABLE_SELF_PULL" = "false" ]; then
+    ui_ok "In-app Web UI self-updates: enabled (VITRINE_DISABLE_GIT_SELF_PULL=false)"
+else
+    ui_ok "In-app Web UI self-updates: disabled (VITRINE_DISABLE_GIT_SELF_PULL=true)"
+fi
+
+if [ -n "$ENV_DISABLE_SELF_PULL" ]; then
+    ENV_DISABLE_SELF_PULL_NORM="$(normalize_bool_str "$ENV_DISABLE_SELF_PULL" || printf '%s' "$ENV_DISABLE_SELF_PULL")"
+    if [ "$ENV_DISABLE_SELF_PULL_NORM" != "$DEFAULT_DISABLE_SELF_PULL" ]; then
+        ui_warn "Note: ${ENV_FILE_PATH} currently sets VITRINE_DISABLE_GIT_SELF_PULL=${ENV_DISABLE_SELF_PULL}, which overrides the systemd default. Update ${ENV_FILE_PATH} if you want ${DEFAULT_DISABLE_SELF_PULL} to take effect."
+    fi
+fi
+
 install_pkg_deps() {
     local pkg_dir="$1"
     cd "$pkg_dir"
@@ -1072,25 +1134,21 @@ if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]]; then
         RW_PATHS="${RW_PATHS} $(quote_systemd_arg "$PROJ_ROOT/branding")"
     fi
 
-    ENV_DISABLE_SELF_PULL="$(read_env_key "VITRINE_DISABLE_GIT_SELF_PULL" || true)"
-    ENV_ENABLE_SELF_PULL="$(read_env_key "VITRINE_ENABLE_GIT_SELF_PULL" || true)"
     EFF_HOST="$DEFAULT_HOST"
     EFF_TRUST_PROXY="$DEFAULT_TRUST_PROXY"
-    EFF_DISABLE_SELF_PULL="${VITRINE_DISABLE_GIT_SELF_PULL:-${ENV_DISABLE_SELF_PULL:-}}"
-    EFF_ENABLE_SELF_PULL="${VITRINE_ENABLE_GIT_SELF_PULL:-${ENV_ENABLE_SELF_PULL:-}}"
+    EFF_DISABLE_SELF_PULL="$DEFAULT_DISABLE_SELF_PULL"
 
-    if [ -n "$EFF_DISABLE_SELF_PULL" ]; then
-        GIT_SELF_PULL_DIRECTIVE="Environment=\"VITRINE_DISABLE_GIT_SELF_PULL=$(esc_systemd_quoted "$EFF_DISABLE_SELF_PULL")\""
-    elif [ "$EFF_ENABLE_SELF_PULL" = "true" ]; then
-        GIT_SELF_PULL_DIRECTIVE='Environment="VITRINE_DISABLE_GIT_SELF_PULL=false"'
-    else
-        GIT_SELF_PULL_DIRECTIVE='Environment="VITRINE_DISABLE_GIT_SELF_PULL=true"'
-    fi
+    GIT_SELF_PULL_DIRECTIVE="Environment=\"VITRINE_DISABLE_GIT_SELF_PULL=$(esc_systemd_quoted "$EFF_DISABLE_SELF_PULL")\""
 
-    if [ "${EFF_DISABLE_SELF_PULL:-}" = "false" ] || { [ -z "${EFF_DISABLE_SELF_PULL:-}" ] && [ "$EFF_ENABLE_SELF_PULL" = "true" ]; }; then
+    if [ "$EFF_DISABLE_SELF_PULL" = "false" ]; then
         RW_PATHS="${RW_PATHS} $(quote_systemd_arg "$PROJ_ROOT")"
         if [ "$WORK_DIR" != "$PROJ_ROOT" ] && [ "$WORK_DIR" != "$PROJ_ROOT/backend" ]; then
             RW_PATHS="${RW_PATHS} $(quote_systemd_arg "$WORK_DIR")"
+        fi
+        ui_step "Granting '${SERVICE_USER}' ownership of ${PROJ_ROOT} for in-app self-updates..."
+        run_priv chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "$PROJ_ROOT"
+        if path_check_priv -f "$ENV_FILE_PATH"; then
+            run_priv chmod 0600 "$ENV_FILE_PATH"
         fi
     fi
 
@@ -1124,6 +1182,7 @@ Environment="PATH=$(esc_systemd_quoted "${NODE_BIN_DIR}:/usr/local/sbin:/usr/loc
 Environment="HOST=$(esc_systemd_quoted "$EFF_HOST")"
 Environment="PORT=$DEFAULT_PORT"
 Environment="VITRINE_TRUST_PROXY=$(esc_systemd_quoted "$EFF_TRUST_PROXY")"
+Environment="npm_config_cache=/tmp/vitrine-npm-cache"
 $GIT_SELF_PULL_DIRECTIVE
 # Loaded after defaults so edits to .env take effect on 'systemctl restart vitrine-rmm'
 EnvironmentFile=-$(esc_systemd_raw "$ENV_FILE_PATH")
@@ -1268,6 +1327,9 @@ fi
 SUMMARY_LINES=("Version|v${APP_VERSION}" "Open|${CONSOLE_URL}")
 if [ "${EFF_TRUST_PROXY:-$DEFAULT_TRUST_PROXY}" = "true" ]; then
     SUMMARY_LINES+=("Proxy trust|enabled (VITRINE_TRUST_PROXY=true)")
+fi
+if [ "${EFF_DISABLE_SELF_PULL:-$DEFAULT_DISABLE_SELF_PULL}" = "false" ]; then
+    SUMMARY_LINES+=("Self-updates|enabled (Web UI in-app git pull)")
 fi
 if [ "$SETUP_DONE" -eq 1 ]; then
     SUMMARY_LINES+=("Sign in|Use your existing administrator account.")
