@@ -24,6 +24,8 @@ Options:
 
 Environment Overrides:
   PORT=<port>                  TCP listen port (default: preserve existing/.env or scan 8080..8090)
+  HOST=<ip>                    Bind host IP (default: preserve existing/.env or 127.0.0.1)
+  VITRINE_TRUST_PROXY=<bool>   Trust reverse proxy X-Forwarded-* headers (true or false, default: false)
   VITRINE_SERVICE_USER=<user>  Dedicated locked system user for systemd (default: vitrine)
   NO_COLOR=1                   Plain output without colors (also automatic when not on a terminal)
 
@@ -693,6 +695,61 @@ if [ -z "$HOST_FROM_ENV" ] && ui_is_interactive; then
 fi
 ui_ok "Vitrine RMM will bind to ${DEFAULT_HOST}:${DEFAULT_PORT}."
 
+# 3c. Reverse Proxy Trust (VITRINE_TRUST_PROXY)
+normalize_bool_str() {
+    local v="${1,,}"
+    case "$v" in
+        true|1|yes|y|on) printf 'true' ;;
+        false|0|no|n|off) printf 'false' ;;
+        *) return 1 ;;
+    esac
+}
+
+TRUST_PROXY_FROM_ENV="${VITRINE_TRUST_PROXY:-}"
+ENV_TRUST_PROXY="$(read_env_key "VITRINE_TRUST_PROXY" || true)"
+EXISTING_UNIT_TRUST_PROXY=""
+if [ -f /etc/systemd/system/vitrine-rmm.service ]; then
+    EXISTING_UNIT_TRUST_PROXY="$(sed -n 's/^Environment="VITRINE_TRUST_PROXY=\([^"]*\)"/\1/p' /etc/systemd/system/vitrine-rmm.service | head -n 1 || true)"
+fi
+
+DEFAULT_TRUST_PROXY=""
+if [ -n "$TRUST_PROXY_FROM_ENV" ]; then
+    if ! DEFAULT_TRUST_PROXY="$(normalize_bool_str "$TRUST_PROXY_FROM_ENV")"; then
+        ui_err "Invalid VITRINE_TRUST_PROXY='${TRUST_PROXY_FROM_ENV}'. Use 'true' or 'false'."
+        exit 1
+    fi
+    ui_ok "Using requested reverse proxy trust: VITRINE_TRUST_PROXY=${DEFAULT_TRUST_PROXY}"
+elif [ -n "$ENV_TRUST_PROXY" ] && DEFAULT_TRUST_PROXY="$(normalize_bool_str "$ENV_TRUST_PROXY")"; then
+    ui_ok "Preserving existing .env reverse proxy trust: VITRINE_TRUST_PROXY=${DEFAULT_TRUST_PROXY}"
+elif [ -n "$EXISTING_UNIT_TRUST_PROXY" ] && DEFAULT_TRUST_PROXY="$(normalize_bool_str "$EXISTING_UNIT_TRUST_PROXY")"; then
+    ui_ok "Preserving existing service reverse proxy trust: VITRINE_TRUST_PROXY=${DEFAULT_TRUST_PROXY}"
+else
+    DEFAULT_TRUST_PROXY="false"
+fi
+
+if [ -z "$TRUST_PROXY_FROM_ENV" ] && ui_is_interactive; then
+    TRUST_PROXY_DEF_IDX=2
+    if [ "$DEFAULT_TRUST_PROXY" = "true" ]; then
+        TRUST_PROXY_DEF_IDX=1
+    fi
+    ui_choose TRUST_PROXY_CHOICE "Is Vitrine RMM behind a reverse proxy (Nginx, Caddy, Traefik, Cloudflare Tunnel)?" "$TRUST_PROXY_DEF_IDX" \
+        "Yes (recommended when behind an HTTPS reverse proxy)|Sets VITRINE_TRUST_PROXY=true so X-Forwarded-Proto and real client IPs work." \
+        "No (direct access without a reverse proxy)|Sets VITRINE_TRUST_PROXY=false (ignores X-Forwarded-* headers)."
+    if [ "$TRUST_PROXY_CHOICE" = "1" ]; then
+        DEFAULT_TRUST_PROXY="true"
+    else
+        DEFAULT_TRUST_PROXY="false"
+    fi
+fi
+ui_ok "Reverse proxy trust: VITRINE_TRUST_PROXY=${DEFAULT_TRUST_PROXY}"
+
+if [ -n "$ENV_TRUST_PROXY" ]; then
+    ENV_TRUST_PROXY_NORM="$(normalize_bool_str "$ENV_TRUST_PROXY" || printf '%s' "$ENV_TRUST_PROXY")"
+    if [ "$ENV_TRUST_PROXY_NORM" != "$DEFAULT_TRUST_PROXY" ]; then
+        ui_warn "Note: ${ENV_FILE_PATH} currently sets VITRINE_TRUST_PROXY=${ENV_TRUST_PROXY}, which overrides the systemd default. Update ${ENV_FILE_PATH} if you want ${DEFAULT_TRUST_PROXY} to take effect."
+    fi
+fi
+
 install_pkg_deps() {
     local pkg_dir="$1"
     cd "$pkg_dir"
@@ -1018,6 +1075,7 @@ if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]]; then
     ENV_DISABLE_SELF_PULL="$(read_env_key "VITRINE_DISABLE_GIT_SELF_PULL" || true)"
     ENV_ENABLE_SELF_PULL="$(read_env_key "VITRINE_ENABLE_GIT_SELF_PULL" || true)"
     EFF_HOST="$DEFAULT_HOST"
+    EFF_TRUST_PROXY="$DEFAULT_TRUST_PROXY"
     EFF_DISABLE_SELF_PULL="${VITRINE_DISABLE_GIT_SELF_PULL:-${ENV_DISABLE_SELF_PULL:-}}"
     EFF_ENABLE_SELF_PULL="${VITRINE_ENABLE_GIT_SELF_PULL:-${ENV_ENABLE_SELF_PULL:-}}"
 
@@ -1065,6 +1123,7 @@ Environment="BRANDING_DIR=$(esc_systemd_quoted "$BRAND_PATH")"
 Environment="PATH=$(esc_systemd_quoted "${NODE_BIN_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")"
 Environment="HOST=$(esc_systemd_quoted "$EFF_HOST")"
 Environment="PORT=$DEFAULT_PORT"
+Environment="VITRINE_TRUST_PROXY=$(esc_systemd_quoted "$EFF_TRUST_PROXY")"
 $GIT_SELF_PULL_DIRECTIVE
 # Loaded after defaults so edits to .env take effect on 'systemctl restart vitrine-rmm'
 EnvironmentFile=-$(esc_systemd_raw "$ENV_FILE_PATH")
@@ -1207,6 +1266,9 @@ else
 fi
 
 SUMMARY_LINES=("Version|v${APP_VERSION}" "Open|${CONSOLE_URL}")
+if [ "${EFF_TRUST_PROXY:-$DEFAULT_TRUST_PROXY}" = "true" ]; then
+    SUMMARY_LINES+=("Proxy trust|enabled (VITRINE_TRUST_PROXY=true)")
+fi
 if [ "$SETUP_DONE" -eq 1 ]; then
     SUMMARY_LINES+=("Sign in|Use your existing administrator account.")
 elif [ -n "$SETUP_CODE" ]; then
