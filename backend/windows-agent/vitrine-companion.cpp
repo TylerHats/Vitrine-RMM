@@ -4117,7 +4117,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                 std::string("{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":"
                 "\"windows\",\"version\":\"3.6.1\",\"trayVersion\":\"3.6.1\","
                 "\"protocolVersion\":3,\"capabilities\":[\"vft1\",\"fs_"
-                "native\",\"multi_monitor\",\"autotype\"") +
+                "native\",\"multi_monitor\",\"autotype\",\"key_tap\"") +
                 (winH264Ok ? ",\"h264\"" : "") + "]}");
 
             bool fullInv = (checkinCount % 24 == 0);
@@ -4552,9 +4552,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     int maxW = atoi(wideToUtf8(argv[6]).c_str());
     int qual = atoi(wideToUtf8(argv[7]).c_str());
     int monIdx = (argc >= 9) ? atoi(wideToUtf8(argv[8]).c_str()) : 0;
+    bool initH264 = (argc >= 10) ? (atoi(wideToUtf8(argv[9]).c_str()) != 0) : false;
+    bool initShowCursor = (argc >= 11) ? (atoi(wideToUtf8(argv[10]).c_str()) != 0) : true;
     LocalFree(argv);
     return WinMediaSessionManager::runAsSessionHelper(pipeName, sid, modeStr,
-                                                      fps, maxW, qual, monIdx);
+                                                      fps, maxW, qual, monIdx,
+                                                      initH264, initShowCursor);
   }
   bool userMode = false;
   bool installService = false;

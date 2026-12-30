@@ -66,7 +66,7 @@ export interface OtaArtifactResolution {
 }
 
 const MIN_SUPPORTED_AGENT_VERSION = '2.4.0';
-const SUPPORTED_PROTOCOL_VERSIONS = [1, 2];
+const SUPPORTED_PROTOCOL_VERSIONS = [1, 2, 3];
 const otaShaCache = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
 const brandedWindowsOtaCache = new Map<string, { buffer: Buffer; sha256: string; size: number }>();
 

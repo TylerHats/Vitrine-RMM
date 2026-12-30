@@ -129,6 +129,7 @@ export function formatConsentSkipReason(reason?: string | null): string {
   if (norm === 'login_screen_or_locked') return 'Skipped while workstation is locked or at login screen';
   if (norm === 'ghost_session_exempt') return 'Ghost Session exempt from user prompt';
   if (norm === 'policy_disabled') return 'Prompt disabled by policy';
+  if (norm === 'reconnect_grace') return 'Prior user consent still active (reconnect grace window)';
   return formatTitleCaseEnum(reason, 'Bypassed');
 }
 

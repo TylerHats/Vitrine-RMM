@@ -53,10 +53,13 @@ import {
 import { authenticateAgentRequest } from '../services/agent/agentAuth.js';
 import { sanitizeLapsAccountName } from '../services/laps/index.js';
 import {
+  buildConsentActorKey,
   cancelRemoteConsentRequest,
   createRemoteConsentRequest,
   getRemoteConsentRequestStatus,
-  recordAgentConsentResponse
+  hasActiveConsentReconnectGrace,
+  recordAgentConsentResponse,
+  resolveDeviceRemoteConsentPolicy
 } from '../services/consent/index.js';
 import {
   runDeepHardwareAndPackageScan,
@@ -2818,6 +2821,27 @@ fi
     const mode = body.mode === 'ghost' ? 'ghost' : 'screen';
     const reason = String(body.reason || 'Interactive remote support session').slice(0, 240);
     const requestedBy = getActorUsername(request);
+    const actorKey = buildConsentActorKey({ userId: user?.id, username: requestedBy });
+    const evaluation = resolveDeviceRemoteConsentPolicy(dev.id, mode);
+    if (evaluation.required) {
+      const grace = hasActiveConsentReconnectGrace({ deviceId: dev.id, mode, actorKey });
+      if (grace.valid) {
+        return {
+          success: true,
+          required: false,
+          approved: true,
+          requestId: null,
+          status: 'auto_skipped',
+          skippedReason: 'reconnect_grace',
+          reconnectGraceRemainingSec: grace.remainingSec,
+          timeoutSec: evaluation.timeoutSec,
+          timeoutAction: evaluation.timeoutAction,
+          skipWhenLocked: evaluation.skipWhenLocked,
+          skipRoles: evaluation.skipRoles,
+          liveDispatched: false
+        };
+      }
+    }
 
     const created = createRemoteConsentRequest({
       deviceId: dev.id,

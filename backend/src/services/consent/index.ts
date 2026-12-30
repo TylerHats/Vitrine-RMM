@@ -20,6 +20,148 @@ export interface ConsentPolicyEvaluation {
   policyName: string;
 }
 
+export const CONSENT_RECONNECT_GRACE_MS = 60_000;
+
+export interface ConsentReconnectGraceEntry {
+  deviceId: string;
+  mode: ConsentSessionMode;
+  actorKey: string;
+  actorUsername: string;
+  activeSessionId: string | null;
+  grantedAtMs: number;
+  expiresAtMs: number | null;
+}
+
+function getConsentReconnectGraceMap(): Map<string, ConsentReconnectGraceEntry> {
+  const sym = Symbol.for('vitrine.consentReconnectGraceMap');
+  const g = globalThis as Record<symbol, unknown>;
+  if (!(g[sym] instanceof Map)) {
+    g[sym] = new Map<string, ConsentReconnectGraceEntry>();
+  }
+  return g[sym] as Map<string, ConsentReconnectGraceEntry>;
+}
+
+function makeConsentGraceKey(deviceId: string, mode: ConsentSessionMode, actorKey: string): string {
+  return `${deviceId}|${mode}|${actorKey}`;
+}
+
+export function buildConsentActorKey(opts: {
+  userId?: string | null;
+  guestGrantId?: string | null;
+  username?: string | null;
+}): string {
+  const guestId = String(opts.guestGrantId || '').trim();
+  if (guestId) return `guest:${guestId}`;
+  const uid = String(opts.userId || '').trim();
+  if (uid) return `user:${uid}`;
+  const uname = String(opts.username || '').trim().toLowerCase();
+  if (uname) return `username:${uname}`;
+  return '';
+}
+
+export function grantConsentReconnectGrace(params: {
+  deviceId: string;
+  mode: ConsentSessionMode;
+  actorKey: string;
+  actorUsername: string;
+  sessionId?: string | null;
+  durationMs?: number;
+  active?: boolean;
+}): void {
+  if (!params.actorKey) return;
+  const durationMs =
+    Number.isFinite(params.durationMs) && (params.durationMs as number) > 0
+      ? Number(params.durationMs)
+      : CONSENT_RECONNECT_GRACE_MS;
+  const activeSessionId = params.active !== false && params.sessionId ? params.sessionId : null;
+  const now = Date.now();
+  getConsentReconnectGraceMap().set(makeConsentGraceKey(params.deviceId, params.mode, params.actorKey), {
+    deviceId: params.deviceId,
+    mode: params.mode,
+    actorKey: params.actorKey,
+    actorUsername: params.actorUsername || '',
+    activeSessionId,
+    grantedAtMs: now,
+    expiresAtMs: activeSessionId ? null : now + durationMs
+  });
+}
+
+export function startConsentReconnectGraceCountdown(params: {
+  deviceId: string;
+  mode: ConsentSessionMode;
+  actorKey: string;
+  sessionId?: string | null;
+  durationMs?: number;
+}): void {
+  if (!params.actorKey) return;
+  const map = getConsentReconnectGraceMap();
+  const key = makeConsentGraceKey(params.deviceId, params.mode, params.actorKey);
+  const entry = map.get(key);
+  if (!entry) return;
+  // Race guard: do not let a superseded session clear a newer replacement session's active grace
+  if (entry.activeSessionId && params.sessionId && entry.activeSessionId !== params.sessionId) {
+    return;
+  }
+  const durationMs =
+    Number.isFinite(params.durationMs) && (params.durationMs as number) > 0
+      ? Number(params.durationMs)
+      : CONSENT_RECONNECT_GRACE_MS;
+  entry.activeSessionId = null;
+  entry.expiresAtMs = Date.now() + durationMs;
+}
+
+export function hasActiveConsentReconnectGrace(params: {
+  deviceId: string;
+  mode: ConsentSessionMode;
+  actorKey: string;
+  nowMs?: number;
+}): { valid: boolean; remainingSec: number } {
+  if (!params.actorKey) return { valid: false, remainingSec: 0 };
+  const map = getConsentReconnectGraceMap();
+  const key = makeConsentGraceKey(params.deviceId, params.mode, params.actorKey);
+  const entry = map.get(key);
+  if (!entry) return { valid: false, remainingSec: 0 };
+  const now = params.nowMs ?? Date.now();
+  if (entry.activeSessionId && entry.expiresAtMs === null) {
+    return { valid: true, remainingSec: Math.ceil(CONSENT_RECONNECT_GRACE_MS / 1000) };
+  }
+  if (entry.expiresAtMs !== null && entry.expiresAtMs > now) {
+    return { valid: true, remainingSec: Math.max(1, Math.ceil((entry.expiresAtMs - now) / 1000)) };
+  }
+  map.delete(key);
+  return { valid: false, remainingSec: 0 };
+}
+
+export function revokeConsentReconnectGraceForDevice(deviceId: string): void {
+  const map = getConsentReconnectGraceMap();
+  for (const [k, v] of Array.from(map.entries())) {
+    if (v.deviceId === deviceId) {
+      map.delete(k);
+    }
+  }
+}
+
+export function revokeConsentReconnectGraceForActor(actorKey: string): void {
+  if (!actorKey) return;
+  const map = getConsentReconnectGraceMap();
+  for (const [k, v] of Array.from(map.entries())) {
+    if (v.actorKey === actorKey) {
+      map.delete(k);
+    }
+  }
+}
+
+export function clearAllConsentReconnectGrace(): void {
+  getConsentReconnectGraceMap().clear();
+}
+
+// Expose grace lifecycle hooks via global symbol so mediaHub avoids circular ESM imports
+(globalThis as Record<symbol, unknown>)[Symbol.for('vitrine.consentGraceHooks')] = {
+  grant: grantConsentReconnectGrace,
+  startCountdown: startConsentReconnectGraceCountdown,
+  defaultDurationMs: CONSENT_RECONNECT_GRACE_MS
+};
+
 export type ConsentRequestStatus = 'pending' | 'approved' | 'denied' | 'timed_out' | 'auto_skipped' | 'consumed';
 
 type ConsentPromptSenderFn = (deviceId: string, payload: Record<string, any>) => boolean;
@@ -378,6 +520,9 @@ export function recordAgentConsentResponse(
     .run(finalStatus, nowIso, actorLabel, cleanId, deviceId);
 
   if (res.changes > 0) {
+    if (finalStatus === 'denied') {
+      revokeConsentReconnectGraceForDevice(deviceId);
+    }
     db.prepare(
       `INSERT INTO audit_logs (id, username, device_id, action, details)
        VALUES (?, ?, ?, 'Remote Consent Decision', ?)`

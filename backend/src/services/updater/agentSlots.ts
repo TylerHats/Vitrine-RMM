@@ -16,7 +16,7 @@ export type AgentFamily = 'windows' | 'linux' | 'macos';
 export type AgentSlotChannel = 'stable' | 'alpha';
 
 export const MIN_SUPPORTED_AGENT_VERSION = '2.4.0';
-export const SUPPORTED_PROTOCOL_VERSIONS = [1, 2];
+export const SUPPORTED_PROTOCOL_VERSIONS = [1, 2, 3];
 
 const RAW_GITHUB_REPO = String(process.env.VITRINE_GITHUB_REPO || 'TylerHats/Vitrine-RMM').trim();
 const GITHUB_REPO =

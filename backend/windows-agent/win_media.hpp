@@ -1818,9 +1818,17 @@ class WinMediaSessionManager {
     bool forceH264Kf = (InterlockedExchange(&forceH264Keyframe, 0) != 0) || forceKey;
 
     if (h264Mode) {
-      int bitrateBps = std::clamp(qual * 30000, 600000, 4000000);
+      double areaRatio = (static_cast<double>(w) * static_cast<double>(h)) / (1920.0 * 1080.0);
+      double areaScale = areaRatio > 0.0 ? areaRatio : 1.0;
+      for (int i = 0; i < 6; ++i) {
+        areaScale = 0.5 * (areaScale + areaRatio / areaScale);
+      }
+      areaScale = std::clamp(areaScale, 0.55, 1.80);
+      int baseMean = (qual <= 55) ? 950000 : (qual <= 75) ? 2000000 : (qual <= 80) ? 3000000 : 4200000;
+      int meanBps = std::clamp(static_cast<int>(baseMean * areaScale), 450000, 7500000);
+      int peakBps = std::clamp(static_cast<int>(meanBps * 2.2), meanBps + 300000, 12000000);
       std::vector<vitrine_h264::EncodedH264Sample> samples;
-      if (h264Enc.encodeBgra(bgra, w, h, stride, fps, bitrateBps, forceH264Kf, samples)) {
+      if (h264Enc.encodeBgra(bgra, w, h, stride, fps, meanBps, forceH264Kf, samples, peakBps)) {
         if (!samples.empty()) {
           lastFrameHash = frameHash;
           lastHashW = w;
@@ -1904,6 +1912,18 @@ class WinMediaSessionManager {
     std::string lastDisplaysJson;
     uint64_t lastMonCheckTick = 0;
 
+    HDESK hPrevDesk = nullptr;
+    std::wstring prevDeskName;
+    auto openCurrentInputDesktop = []() -> HDESK {
+      HDESK hDesk = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+      if (!hDesk) {
+        hDesk = OpenInputDesktop(
+            0, FALSE,
+            DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP | GENERIC_READ | GENERIC_WRITE);
+      }
+      return hDesk;
+    };
+
     if (isGhost) {
       ghostDeskShortName = utf8ToWide(ghostTag);
       ghostDeskFullName = L"WinSta0\\" + ghostDeskShortName;
@@ -1918,6 +1938,19 @@ class WinMediaSessionManager {
       }
       postStatus(activeSessionId, "active", "Isolated Win32 Ghost Desktop active (CreateDesktopW)", ghostTag);
     } else {
+      // Bind to the active input desktop BEFORE any User32/GDI call so Winlogon/Default is selected cleanly
+      HDESK hInitDesk = openCurrentInputDesktop();
+      if (hInitDesk) {
+        if (SetThreadDesktop(hInitDesk)) {
+          wchar_t dname[128]{};
+          DWORD dlen = 0;
+          GetUserObjectInformationW(hInitDesk, UOI_NAME, dname, sizeof(dname), &dlen);
+          hPrevDesk = hInitDesk;
+          prevDeskName = std::wstring(dname);
+        } else {
+          CloseDesktop(hInitDesk);
+        }
+      }
       std::vector<MonitorInfo> initMons = enumerateMonitors();
       lastDisplaysJson = serializeMonitorsJson(initMons);
       lastMonCheckTick = GetTickCount64();
@@ -1946,9 +1979,6 @@ class WinMediaSessionManager {
     HGDIOBJ ghostStageOldBmp = nullptr;
     int ghostStageW = 0;
     int ghostStageH = 0;
-
-    HDESK hPrevDesk = nullptr;
-    std::wstring prevDeskName;
 
     auto ensureDib = [&](int w, int h) -> bool {
       if (w <= 0 || h <= 0) return false;
@@ -2034,6 +2064,8 @@ class WinMediaSessionManager {
 
     DWORD mySessionId = 0;
     ProcessIdToSessionId(GetCurrentProcessId(), &mySessionId);
+    int openDeskFailStreak = 0;
+    int bltFailStreak = 0;
 
     while (InterlockedCompareExchange(&stopFlag, 0, 0) == 0 &&
            ((hDirectPipeUp != INVALID_HANDLE_VALUE) ? (InterlockedCompareExchange(&pipeClosedFlag, 0, 0) == 0)
@@ -2072,15 +2104,32 @@ class WinMediaSessionManager {
             break;
           }
         }
-        HDESK hDesk = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
-        if (!hDesk) hDesk = OpenDesktopW(L"Winlogon", 0, FALSE, MAXIMUM_ALLOWED);
-        if (!hDesk) hDesk = OpenDesktopW(L"Default", 0, FALSE, MAXIMUM_ALLOWED);
-        if (hDesk) {
+        HDESK hDesk = openCurrentInputDesktop();
+        if (!hDesk) {
+          ++openDeskFailStreak;
+          if (hDirectPipeUp != INVALID_HANDLE_VALUE && openDeskFailStreak >= 4) {
+            postStatus(activeSessionId, "desktop_switched", "Reattaching capture after desktop transition...");
+            InterlockedExchange(&desktopSwitchRespawn, 1);
+            break;
+          }
+          sleepInterruptible(40);
+          continue;
+        }
+        openDeskFailStreak = 0;
+        {
           wchar_t dname[128]{};
           DWORD dlen = 0;
           GetUserObjectInformationW(hDesk, UOI_NAME, dname, sizeof(dname), &dlen);
           std::wstring curName(dname);
           if (curName != prevDeskName) {
+            if (!prevDeskName.empty() && hDirectPipeUp != INVALID_HANDLE_VALUE) {
+              CloseDesktop(hDesk);
+              postStatus(
+                  activeSessionId, "desktop_switched",
+                  "Desktop switched (" + wideToUtf8(curName) + "); reattaching...");
+              InterlockedExchange(&desktopSwitchRespawn, 1);
+              break;
+            }
             if (!prevDeskName.empty()) {
               // Release old-desktop GDI/MF handles before attempting SetThreadDesktop
               h264Enc.shutdown();
@@ -2167,8 +2216,27 @@ class WinMediaSessionManager {
 
         HDC desktopDc = GetDC(nullptr);
         if (desktopDc && ensureDib(outW, outH)) {
-          SetStretchBltMode(memDc, HALFTONE);
-          StretchBlt(memDc, 0, 0, outW, outH, desktopDc, srcLeft, srcTop, srcW, srcH, SRCCOPY | CAPTUREBLT);
+          BOOL bltOk = FALSE;
+          if (outW == srcW && outH == srcH) {
+            bltOk = BitBlt(memDc, 0, 0, outW, outH, desktopDc, srcLeft, srcTop, SRCCOPY | CAPTUREBLT);
+          } else {
+            SetStretchBltMode(memDc, HALFTONE);
+            SetBrushOrgEx(memDc, 0, 0, nullptr);
+            bltOk = StretchBlt(memDc, 0, 0, outW, outH, desktopDc, srcLeft, srcTop, srcW, srcH, SRCCOPY | CAPTUREBLT);
+          }
+          if (!bltOk) {
+            ReleaseDC(nullptr, desktopDc);
+            desktopDc = nullptr;
+            ++bltFailStreak;
+            if (hDirectPipeUp != INVALID_HANDLE_VALUE && bltFailStreak >= 3) {
+              postStatus(activeSessionId, "desktop_switched", "Desktop capture surface changed; reattaching...");
+              InterlockedExchange(&desktopSwitchRespawn, 1);
+              break;
+            }
+            sleepInterruptible(40);
+            continue;
+          }
+          bltFailStreak = 0;
           if (InterlockedCompareExchange(&showRemoteCursor, 0, 0) != 0) {
             CURSORINFO ci{};
             ci.cbSize = sizeof(ci);
@@ -2343,8 +2411,14 @@ class WinMediaSessionManager {
           EnterCriticalSection(&cs);
           fastEvs.swap(inputQueue);
           LeaveCriticalSection(&cs);
+          bool hadActionInput = false;
           for (const auto& ev : fastEvs) {
+            if (ev.kind != "mouse_move") hadActionInput = true;
             applyInteractiveInput(ev, lastOutW, lastOutH, lastSrcLeft, lastSrcTop, lastSrcW, lastSrcH);
+          }
+          if (hadActionInput) {
+            uint64_t quickTick = GetTickCount64() + 12ULL;
+            if (quickTick < nextCaptureTick) nextCaptureTick = quickTick;
           }
         } else if (wokeEarly && isGhost) {
           break;
@@ -2474,11 +2548,14 @@ class WinMediaSessionManager {
     int curMaxW = static_cast<int>(InterlockedCompareExchange(&targetMaxWidth, 0, 0));
     int curQual = static_cast<int>(InterlockedCompareExchange(&jpegQuality, 0, 0));
     int curMon = static_cast<int>(InterlockedCompareExchange(&activeMonitorIndex, 0, 0));
+    int curH264 = (InterlockedCompareExchange(&useH264, 0, 0) != 0) ? 1 : 0;
+    int curShowCursor = (InterlockedCompareExchange(&showRemoteCursor, 0, 0) != 0) ? 1 : 0;
     std::wstring cmdLine = L"\"" + std::wstring(exeBuf) + L"\" --media-helper \"" + pipePrefix + L"\" \"" +
         utf8ToWide(sanitizeIdentifier(activeSessionId, "s", 64)) + L"\" \"" +
         utf8ToWide(mode) + L"\" " + utf8ToWide(fmtInt(curFps)) + L" " +
         utf8ToWide(fmtInt(curMaxW)) + L" " + utf8ToWide(fmtInt(curQual)) + L" " +
-        utf8ToWide(fmtInt(curMon));
+        utf8ToWide(fmtInt(curMon)) + L" " + utf8ToWide(fmtInt(curH264)) + L" " +
+        utf8ToWide(fmtInt(curShowCursor));
     std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
     cmdBuf.push_back(L'\0');
 
@@ -2592,14 +2669,14 @@ class WinMediaSessionManager {
     cleanupSessionProxyResources();
     if (shouldRespawn) {
       uint64_t nowR = GetTickCount64();
-      if (nowR - respawnWindowStart > 30000ULL) {
+      if (nowR - respawnWindowStart > 60000ULL) {
         respawnWindowStart = nowR;
         respawnCount = 0;
       }
-      if (++respawnCount <= 12) {
+      if (++respawnCount <= 30) {
         InterlockedExchange(&forceKeyFrame, 1);
         InterlockedExchange(&forceH264Keyframe, 1);
-        sleepInterruptible(200);
+        sleepInterruptible(120);
         continue;
       }
     }
@@ -2645,7 +2722,9 @@ class WinMediaSessionManager {
       int fps,
       int maxW,
       int qual,
-      int monIdx = 0) {
+      int monIdx = 0,
+      bool initH264 = false,
+      bool initShowCursor = true) {
     enableDpiAwareness();
     WinMediaSessionManager mgr;
     mgr.activeSessionId = sid;
@@ -2654,6 +2733,8 @@ class WinMediaSessionManager {
     InterlockedExchange(&mgr.targetMaxWidth, static_cast<LONG>(std::max(640, std::min(3840, maxW))));
     InterlockedExchange(&mgr.jpegQuality, static_cast<LONG>(std::max(30, std::min(95, qual))));
     InterlockedExchange(&mgr.activeMonitorIndex, static_cast<LONG>(std::max(-1, std::min(32, monIdx))));
+    InterlockedExchange(&mgr.useH264, initH264 ? 1 : 0);
+    InterlockedExchange(&mgr.showRemoteCursor, initShowCursor ? 1 : 0);
     mgr.launchDefaultPending = (mgr.mode == "ghost");
 
     std::wstring pipeUpName = pipePrefix + L"_up";

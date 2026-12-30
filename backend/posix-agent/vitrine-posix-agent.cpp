@@ -450,11 +450,11 @@ int main(int argc, char* argv[]) {
              ::access("/usr/local/bin/ffmpeg", X_OK) == 0 ||
              ::access("/bin/ffmpeg", X_OK) == 0);
 #endif
-          std::string capsJson = "[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\"";
+          std::string capsJson = "[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\",\"key_tap\"";
           if (hasH264Cap) capsJson += ",\"h264\"";
           capsJson += "]";
           ws.sendText("{\"type\":\"hello\",\"variant\":\"" + vitrine_posix::jsonEscape(variantStr) +
-                      "\",\"osType\":\"" + osTag + "\",\"version\":\"3.6.1-posix\",\"trayVersion\":\"3.6.1\",\"protocolVersion\":2,\"capabilities\":" + capsJson + "}");
+                      "\",\"osType\":\"" + osTag + "\",\"version\":\"3.6.1-posix\",\"trayVersion\":\"3.6.1\",\"protocolVersion\":3,\"capabilities\":" + capsJson + "}");
 
           bool fullInv = (checkinCount % 24 == 0);
           checkinCount++;

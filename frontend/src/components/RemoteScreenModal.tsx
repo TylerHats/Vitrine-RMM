@@ -349,7 +349,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             });
             consentOutcomeRef.current = 'approved';
             setConsentGranted(true);
-          } else if (res?.consentRequired && guestConsentState.status !== 'approved') {
+          } else if (res?.consentRequired && !guestApprovedReqId) {
             setGuestConsentState({
               status: 'pending',
               requestId: null,
@@ -458,6 +458,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         }
         if (desc.consentRequired && !desc.success) {
           consentOutcomeRef.current = 'pending';
+          setConsentRequestId(null);
           setConsentGranted(false);
           setConsentRetrySeq((s) => s + 1);
         }
@@ -1105,11 +1106,28 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       : { w: 1280, h: 720, frames: 0 };
 
   useEffect(() => {
+    if (!isNativeWss || !effectiveConsentGranted || nativeWsState !== 'live' || isReadOnlyMode || openPopover || showElevateModal) {
+      return;
+    }
+    const activeEl = document.activeElement;
+    if (
+      activeEl instanceof HTMLInputElement ||
+      activeEl instanceof HTMLTextAreaElement ||
+      activeEl instanceof HTMLSelectElement ||
+      (activeEl instanceof HTMLElement && (activeEl.isContentEditable || activeEl.closest('.xterm')))
+    ) {
+      return;
+    }
+    canvasRef.current?.focus({ preventScroll: true });
+  }, [isNativeWss, effectiveConsentGranted, nativeWsState, isReadOnlyMode, openPopover, showElevateModal]);
+
+  useEffect(() => {
     if (!isNativeWss || !effectiveConsentGranted || !sessionDescriptor?.mediaWsPath) return;
     let cancelled = false;
     let ws: WebSocket | null = null;
     let videoDecoder: VideoDecoder | null = null;
     let decoderConfigured = false;
+    let configuredCodec: string | null = null;
     let waitingForKeyframe = true;
     let decoderFailed = false;
     let decoderDim = { w: 0, h: 0 };
@@ -1117,6 +1135,25 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     const mediaPath = sessionDescriptor.mediaWsPath;
     const streamKey = `${mediaPath}:${sessionRetrySeq}:${isGuestPortal ? guestGrantId || '' : 'tech'}`;
     nativeFramesRef.current = 0;
+
+    const extractAvcCodecFromAnnexB = (data: Uint8Array): string | null => {
+      const hex2 = (b: number) => b.toString(16).padStart(2, '0').toUpperCase();
+      for (let i = 0; i + 6 < data.byteLength; i++) {
+        let startLen = 0;
+        if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
+          startLen = 3;
+        } else if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 0 && data[i + 3] === 1) {
+          startLen = 4;
+        }
+        if (startLen === 0) continue;
+        const nalIdx = i + startLen;
+        if (nalIdx + 3 < data.byteLength && (data[nalIdx] & 0x1f) === 7) {
+          return `avc1.${hex2(data[nalIdx + 1])}${hex2(data[nalIdx + 2])}${hex2(data[nalIdx + 3])}`;
+        }
+        i = nalIdx;
+      }
+      return null;
+    };
 
     const closeVideoDecoder = () => {
       if (videoDecoder) {
@@ -1128,6 +1165,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         videoDecoder = null;
       }
       decoderConfigured = false;
+      configuredCodec = null;
       waitingForKeyframe = true;
       decoderDim = { w: 0, h: 0 };
     };
@@ -1165,7 +1203,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       }
 
       if (globalH264Allowed && typeof VideoDecoder !== 'undefined' && typeof VideoDecoder.isConfigSupported === 'function') {
-        for (const candidate of ['avc1.42E01F', 'avc1.42001f', 'avc1.42E028']) {
+        for (const candidate of ['avc1.4D402A', 'avc1.4D4028', 'avc1.42E028', 'avc1.42E01F', 'avc1.42001f']) {
           try {
             const sup = await VideoDecoder.isConfigSupported({ codec: candidate, optimizeForLatency: true });
             if (sup.supported) {
@@ -1321,6 +1359,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   saved: false
                 });
               }
+              if (msg.type === 'media_status' && msg.state === 'desktop_switched') {
+                // Keep decoder alive during Winlogon/Default helper respawn and resync on next IDR keyframe
+                waitingForKeyframe = true;
+              }
               setNativeStreamState((prev) => {
                 const base =
                   prev.key === streamKey
@@ -1334,7 +1376,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   wsState:
                     msg.state === 'error' || msg.state === 'unavailable'
                       ? 'error'
-                      : msg.state === 'active'
+                      : msg.state === 'active' || msg.state === 'desktop_switched'
                         ? 'live'
                         : base.wsState
                 };
@@ -1439,11 +1481,31 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 waitingForKeyframe = true;
               }
 
-              if (!decoderConfigured || decoderDim.w !== w || decoderDim.h !== h) {
-                videoDecoder.configure({
-                  codec: chosenH264Codec,
-                  optimizeForLatency: true
-                });
+              const spsCodec = isKey ? extractAvcCodecFromAnnexB(au) : null;
+              const targetCodec = spsCodec || chosenH264Codec;
+              if (
+                !decoderConfigured ||
+                decoderDim.w !== w ||
+                decoderDim.h !== h ||
+                (spsCodec && spsCodec !== configuredCodec)
+              ) {
+                try {
+                  videoDecoder.configure({
+                    codec: targetCodec,
+                    optimizeForLatency: true
+                  });
+                  configuredCodec = targetCodec;
+                } catch {
+                  if (spsCodec && chosenH264Codec && spsCodec !== chosenH264Codec) {
+                    videoDecoder.configure({
+                      codec: chosenH264Codec,
+                      optimizeForLatency: true
+                    });
+                    configuredCodec = chosenH264Codec;
+                  } else {
+                    throw new Error('H.264 decoder configure failed');
+                  }
+                }
                 decoderConfigured = true;
                 decoderDim = { w, h };
                 waitingForKeyframe = true;
@@ -1452,7 +1514,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               if (waitingForKeyframe) {
                 if (!isKey) return;
                 waitingForKeyframe = false;
-              } else if (!isKey && videoDecoder.decodeQueueSize > 6) {
+              } else if (!isKey && videoDecoder.decodeQueueSize > 3) {
                 // Never drop a single delta frame and keep decoding subsequent deltas (corrupts H.264 DPB).
                 // Resync cleanly on the next IDR keyframe instead.
                 waitingForKeyframe = true;
@@ -2685,7 +2747,11 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     type="button"
                     className="btn-glass"
                     style={{ padding: '0.22rem 0.5rem', fontSize: '0.71rem' }}
-                    onClick={() => setSessionRetrySeq((s) => s + 1)}
+                    onClick={() => {
+                      setConsentRequestId(null);
+                      setGuestConsentState((prev) => ({ ...prev, requestId: null }));
+                      setSessionRetrySeq((s) => s + 1);
+                    }}
                   >
                     <RefreshCw size={11} /> Reconnect
                   </button>
@@ -2897,6 +2963,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   }}
                   onKeyDown={(e) => {
                     if (isReadOnlyMode) return;
+                    if (e.nativeEvent?.isComposing || e.key === 'Process' || e.key === 'Dead') return;
                     e.preventDefault();
                     const isModifier =
                       e.key === 'Shift' ||

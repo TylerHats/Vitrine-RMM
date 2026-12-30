@@ -1736,36 +1736,43 @@ finally:
         CGEventPost(kCGHIDEventTap, cev);
         CFRelease(cev);
       }
-    } else if (ev.kind == "key_down" || ev.kind == "key_up") {
-      bool down = (ev.kind == "key_down");
-      CGKeyCode kc = 0;
-      if (mapDomKeyToMacKeyCode(ev.key, kc)) {
-        if (CGEventRef kev = CGEventCreateKeyboardEvent(nullptr, kc, down)) {
-          if (modFlags != 0) CGEventSetFlags(kev, modFlags);
-          CGEventPost(kCGHIDEventTap, kev);
-          CFRelease(kev);
-        }
-      } else if (!ev.key.empty()) {
-        CFStringRef cfStr = CFStringCreateWithBytes(
-            kCFAllocatorDefault,
-            reinterpret_cast<const UInt8*>(ev.key.data()),
-            static_cast<CFIndex>(ev.key.size()),
-            kCFStringEncodingUTF8,
-            false);
-        if (cfStr) {
-          CFIndex len = std::min<CFIndex>(16, CFStringGetLength(cfStr));
-          if (len > 0) {
-            UniChar ubuf[16]{};
-            CFStringGetCharacters(cfStr, CFRangeMake(0, len), ubuf);
-            if (CGEventRef kev = CGEventCreateKeyboardEvent(nullptr, 0, down)) {
-              if (modFlags != 0) CGEventSetFlags(kev, modFlags);
-              CGEventKeyboardSetUnicodeString(kev, static_cast<UniCharCount>(len), ubuf);
-              CGEventPost(kCGHIDEventTap, kev);
-              CFRelease(kev);
-            }
+    } else if (ev.kind == "key_tap" || ev.kind == "key_down" || ev.kind == "key_up") {
+      auto postMacKey = [&](bool down) {
+        CGKeyCode kc = 0;
+        if (mapDomKeyToMacKeyCode(ev.key, kc)) {
+          if (CGEventRef kev = CGEventCreateKeyboardEvent(nullptr, kc, down)) {
+            if (modFlags != 0) CGEventSetFlags(kev, modFlags);
+            CGEventPost(kCGHIDEventTap, kev);
+            CFRelease(kev);
           }
-          CFRelease(cfStr);
+        } else if (!ev.key.empty()) {
+          CFStringRef cfStr = CFStringCreateWithBytes(
+              kCFAllocatorDefault,
+              reinterpret_cast<const UInt8*>(ev.key.data()),
+              static_cast<CFIndex>(ev.key.size()),
+              kCFStringEncodingUTF8,
+              false);
+          if (cfStr) {
+            CFIndex len = std::min<CFIndex>(16, CFStringGetLength(cfStr));
+            if (len > 0) {
+              UniChar ubuf[16]{};
+              CFStringGetCharacters(cfStr, CFRangeMake(0, len), ubuf);
+              if (CGEventRef kev = CGEventCreateKeyboardEvent(nullptr, 0, down)) {
+                if (modFlags != 0) CGEventSetFlags(kev, modFlags);
+                CGEventKeyboardSetUnicodeString(kev, static_cast<UniCharCount>(len), ubuf);
+                CGEventPost(kCGHIDEventTap, kev);
+                CFRelease(kev);
+              }
+            }
+            CFRelease(cfStr);
+          }
         }
+      };
+      if (ev.kind == "key_tap") {
+        postMacKey(true);
+        postMacKey(false);
+      } else {
+        postMacKey(ev.kind == "key_down");
       }
     }
   }
@@ -2511,13 +2518,17 @@ def dispatch_ev(ev):
             bus.call_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop',
                 'org.freedesktop.portal.RemoteDesktop', 'NotifyPointerAxisDiscrete',
                 GLib.Variant('(oa{sv}ui)', (sess_path, {}, 0, step)), None, Gio.DBusCallFlags.NONE, 1000, None)
-        elif kind in ('key_down', 'key_up'):
+        elif kind in ('key_down', 'key_up', 'key_tap'):
             k = ev.get('key') or ''
             ks = KEY_MAP.get(k)
             if ks is None and len(k) == 1:
                 ks = ks_for_char(k)
             if ks:
-                send_ks(ks, 1 if kind == 'key_down' else 0)
+                if kind == 'key_tap':
+                    send_ks(ks, 1)
+                    send_ks(ks, 0)
+                else:
+                    send_ks(ks, 1 if kind == 'key_down' else 0)
         elif kind == 'text_input':
             txt = ev.get('text') or ''
             i = 0
@@ -3153,7 +3164,7 @@ finally:
             } else if (ev.kind == "send_combo") {
               if (ev.text == "ctrl_c") writeFdAll(masterFd, "\x03", 1);
               else if (ev.text == "ctrl_d") writeFdAll(masterFd, "\x04", 1);
-            } else if (ev.kind == "key_down") {
+            } else if (ev.kind == "key_down" || ev.kind == "key_tap") {
               if (ev.key == "Enter") writeFdAll(masterFd, "\n", 1);
               else if (ev.key == "Backspace") writeFdAll(masterFd, "\b", 1);
               else if (ev.key == "Tab") writeFdAll(masterFd, "\t", 1);
@@ -4395,7 +4406,7 @@ finally:
         } else if (ev.kind == "mouse_wheel" && xfns.button) {
           unsigned int btn = (ev.deltaY < 0) ? 4u : 5u;
           x11PodSendMouse(&xfns, disp, -1, -1, btn, 2, &x11IoDisconnected);
-        } else if ((ev.kind == "key_down" || ev.kind == "key_up") && xfns.key && xfns.strKeysym && xfns.keycode) {
+        } else if ((ev.kind == "key_tap" || ev.kind == "key_down" || ev.kind == "key_up") && xfns.key && xfns.strKeysym && xfns.keycode) {
           bool needShift = false;
           const char* symName = mapKeyToX11KeysymName(ev.key, &needShift);
           if (!symName && ev.key.size() == 1) {
@@ -4404,7 +4415,8 @@ finally:
           }
           unsigned long ks = symName ? xfns.strKeysym(symName) : lookupUtf8Keysym(ev.key);
           if (ks != 0) {
-            sendX11Keysym(ks, (ev.kind == "key_down" ? 1 : 0), needShift && !ev.shift);
+            int kAct = (ev.kind == "key_tap") ? -1 : (ev.kind == "key_down" ? 1 : 0);
+            sendX11Keysym(ks, kAct, needShift && !ev.shift);
           }
         } else if (ev.kind == "text_input" && !ev.text.empty() && xfns.key && xfns.strKeysym && xfns.keycode) {
           for (size_t ti = 0; ti < ev.text.size() && !x11IoDisconnected; ) {

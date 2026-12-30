@@ -25,6 +25,10 @@ import {
   sendPasswordResetEmail
 } from '../../services/email/accountEmails.js';
 import { hashPasswordScryptAsync } from '../../services/vault/index.js';
+import {
+  buildConsentActorKey,
+  revokeConsentReconnectGraceForActor
+} from '../../services/consent/index.js';
 
 /**
  * Links in emails must use the server's configured address (Settings custom domain or
@@ -643,6 +647,9 @@ export function registerAuthRoutes(server: FastifyInstance): void {
     }
     if (auth) {
       db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(auth.tokenHash);
+      revokeConsentReconnectGraceForActor(
+        buildConsentActorKey({ userId: auth.user.id, username: auth.user.username })
+      );
       bumpAuthEpoch();
       db.prepare(`
         INSERT INTO audit_logs (id, username, action, details)

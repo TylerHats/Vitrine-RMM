@@ -35,6 +35,13 @@ static const GUID kMfMtAvgBitrate = {0x20332624, 0xfb0d, 0x4d9e, {0xbd, 0x0d, 0x
 static const GUID kMfMtMpeg2Profile = {0xad76a80b, 0x2d5c, 0x4e0b, {0xb3, 0x75, 0x64, 0xe5, 0x20, 0x13, 0x70, 0x36}};
 static const GUID kMfSampleExtensionCleanPoint = {0x9cdf01d8, 0xa0f0, 0x43ba, {0xb0, 0x77, 0xea, 0xa0, 0x6c, 0xbd, 0x72, 0x8a}};
 static const GUID kCodecApiAvLowLatencyMode = {0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
+static const GUID kCodecApiAvEncCommonRateControlMode = {0x1c0608e9, 0x370c, 0x4710, {0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23}};
+static const GUID kCodecApiAvEncCommonLowLatency = {0x9d3ecd55, 0x89e8, 0x490a, {0x97, 0x0a, 0x0c, 0x95, 0x48, 0xd5, 0xa5, 0x6e}};
+static const GUID kCodecApiAvEncCommonQualityVsSpeed = {0x98332df8, 0x03cd, 0x476b, {0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}};
+static const GUID kCodecApiAvEncCommonMeanBitRate = {0xf7222374, 0x2144, 0x4815, {0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52}};
+static const GUID kCodecApiAvEncCommonMaxBitRate = {0x9651eae4, 0x39b9, 0x4ebf, {0x85, 0xef, 0xd7, 0xf4, 0x44, 0xec, 0x74, 0x65}};
+static const GUID kCodecApiAvEncCommonBufferSize = {0x0db96574, 0xb6a4, 0x4c8b, {0x81, 0x06, 0x37, 0x73, 0xde, 0x03, 0x10, 0xcd}};
+static const GUID kCodecApiAvEncH264CabacEnable = {0xee6cad62, 0xd305, 0x4248, {0xa5, 0x0e, 0xe1, 0xb2, 0x55, 0xf7, 0xca, 0xf8}};
 static const GUID kCodecApiAvEncVideoForceKeyFrame = {0x398c1b98, 0x8353, 0x475a, {0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45}};
 static const GUID kCodecApiAvEncMpvGopSize = {0x95f31b26, 0x95a4, 0x41aa, {0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}};
 static const GUID kCodecApiAvEncMpvDefaultBPictureCount = {0x8d390ff1, 0xdc80, 0x4545, {0x9d, 0x86, 0x81, 0x40, 0xb6, 0x70, 0x20, 0x3f}};
@@ -132,11 +139,16 @@ class WinH264Encoder {
     return std::string(buf);
   }
 
-  bool ensureInitialized(int width, int height, int fps, int bitrateBps) {
+  bool ensureInitialized(int width, int height, int fps, int bitrateBps, int maxBitrateBps = 0) {
     width = std::max(16, width & ~1);
     height = std::max(16, height & ~1);
     fps = std::max(2, std::min(30, fps));
-    if (initialized && curWidth == width && curHeight == height && curFps == fps && std::abs(curBitrate - bitrateBps) < 250000) {
+    int meanBps = std::clamp(bitrateBps, 350000, 8000000);
+    int peakBps = (maxBitrateBps > meanBps)
+        ? std::clamp(maxBitrateBps, meanBps + 250000, 14000000)
+        : std::clamp(static_cast<int>(meanBps * 2.2), meanBps + 250000, 14000000);
+    if (initialized && curWidth == width && curHeight == height && curFps == fps &&
+        std::abs(curBitrate - meanBps) < 300000 && std::abs(curMaxBitrate - peakBps) < 500000) {
       return true;
     }
     shutdown();
@@ -163,13 +175,14 @@ class WinH264Encoder {
       return false;
     }
 
-    auto applyLowLatencyCodecSettings = [&]() {
+    auto applyEncoderCodecSettings = [&](bool enableCabac) {
       IVitrineCodecApi* codecApi = nullptr;
       if (SUCCEEDED(encoder->QueryInterface(kIidICodecApi, reinterpret_cast<void**>(&codecApi))) && codecApi) {
         VARIANT vLow{};
         vLow.vt = VT_BOOL;
         vLow.boolVal = VARIANT_TRUE;
         codecApi->SetValue(&kCodecApiAvLowLatencyMode, &vLow);
+        codecApi->SetValue(&kCodecApiAvEncCommonLowLatency, &vLow);
 
         VARIANT vBFrames{};
         vBFrames.vt = VT_UI4;
@@ -178,33 +191,82 @@ class WinH264Encoder {
 
         VARIANT vGop{};
         vGop.vt = VT_UI4;
-        vGop.ulVal = static_cast<ULONG>(std::max(10, fps * 2));
+        vGop.ulVal = static_cast<ULONG>(std::clamp(fps * 15, 60, 450));
         codecApi->SetValue(&kCodecApiAvEncMpvGopSize, &vGop);
+
+        // eAVEncCommonRateControlMode_PeakConstrainedVBR = 1 (verified in MinGW codecapi.h)
+        VARIANT vRc{};
+        vRc.vt = VT_UI4;
+        vRc.ulVal = 1;
+        codecApi->SetValue(&kCodecApiAvEncCommonRateControlMode, &vRc);
+
+        VARIANT vMean{};
+        vMean.vt = VT_UI4;
+        vMean.ulVal = static_cast<ULONG>(meanBps);
+        codecApi->SetValue(&kCodecApiAvEncCommonMeanBitRate, &vMean);
+
+        VARIANT vMax{};
+        vMax.vt = VT_UI4;
+        vMax.ulVal = static_cast<ULONG>(peakBps);
+        codecApi->SetValue(&kCodecApiAvEncCommonMaxBitRate, &vMax);
+
+        VARIANT vBuf{};
+        vBuf.vt = VT_UI4;
+        vBuf.ulVal = static_cast<ULONG>(std::max<int>(65536, meanBps / 4));
+        codecApi->SetValue(&kCodecApiAvEncCommonBufferSize, &vBuf);
+
+        VARIANT vQvs{};
+        vQvs.vt = VT_UI4;
+        vQvs.ulVal = 35;
+        codecApi->SetValue(&kCodecApiAvEncCommonQualityVsSpeed, &vQvs);
+
+        VARIANT vCabac{};
+        vCabac.vt = VT_BOOL;
+        vCabac.boolVal = enableCabac ? VARIANT_TRUE : VARIANT_FALSE;
+        codecApi->SetValue(&kCodecApiAvEncH264CabacEnable, &vCabac);
         codecApi->Release();
       }
     };
 
-    applyLowLatencyCodecSettings();
+    applyEncoderCodecSettings(true);
 
-    IMFMediaType* outType = nullptr;
-    if (FAILED(api.pMFCreateMediaType(&outType)) || !outType) {
+    auto buildOutputType = [&](UINT32 profile) -> IMFMediaType* {
+      IMFMediaType* t = nullptr;
+      if (FAILED(api.pMFCreateMediaType(&t)) || !t) return nullptr;
+      t->SetGUID(kMfMtMajorType, kMfMediaTypeVideo);
+      t->SetGUID(kMfMtSubtype, kMfVideoFormatH264);
+      t->SetUINT32(kMfMtAvgBitrate, static_cast<UINT32>(meanBps));
+      t->SetUINT32(kMfMtInterlaceMode, 2); // MFVideoInterlace_Progressive
+      t->SetUINT64(kMfMtFrameSize, (static_cast<UINT64>(width) << 32) | static_cast<UINT32>(height));
+      t->SetUINT64(kMfMtFrameRate, (static_cast<UINT64>(fps) << 32) | 1ULL);
+      t->SetUINT64(kMfMtPixelAspectRatio, (1ULL << 32) | 1ULL);
+      t->SetUINT32(kMfMtMpeg2Profile, profile);
+      return t;
+    };
+
+    bool usedMainProfile = true;
+    IMFMediaType* outType = buildOutputType(77); // eAVEncH264VProfile_Main
+    if (!outType) {
       shutdown();
       return false;
     }
-    outType->SetGUID(kMfMtMajorType, kMfMediaTypeVideo);
-    outType->SetGUID(kMfMtSubtype, kMfVideoFormatH264);
-    outType->SetUINT32(kMfMtAvgBitrate, static_cast<UINT32>(std::max(300000, bitrateBps)));
-    outType->SetUINT32(kMfMtInterlaceMode, 2); // MFVideoInterlace_Progressive
-    outType->SetUINT64(kMfMtFrameSize, (static_cast<UINT64>(width) << 32) | static_cast<UINT32>(height));
-    outType->SetUINT64(kMfMtFrameRate, (static_cast<UINT64>(fps) << 32) | 1ULL);
-    outType->SetUINT64(kMfMtPixelAspectRatio, (1ULL << 32) | 1ULL);
-    outType->SetUINT32(kMfMtMpeg2Profile, 66); // eAVEncH264VProfile_Base (Baseline)
     HRESULT hrOut = encoder->SetOutputType(0, outType, 0);
     outType->Release();
     if (FAILED(hrOut)) {
-      lastError = fmtHr("SetOutputType", hrOut);
-      shutdown();
-      return false;
+      usedMainProfile = false;
+      IMFMediaType* baseOut = buildOutputType(66); // eAVEncH264VProfile_Base fallback
+      if (!baseOut) {
+        lastError = fmtHr("SetOutputType", hrOut);
+        shutdown();
+        return false;
+      }
+      hrOut = encoder->SetOutputType(0, baseOut, 0);
+      baseOut->Release();
+      if (FAILED(hrOut)) {
+        lastError = fmtHr("SetOutputType", hrOut);
+        shutdown();
+        return false;
+      }
     }
 
     IMFMediaType* inType = nullptr;
@@ -228,7 +290,7 @@ class WinH264Encoder {
     }
 
     // Re-apply after media type negotiation in case the MFT resets codec attributes
-    applyLowLatencyCodecSettings();
+    applyEncoderCodecSettings(usedMainProfile);
 
     encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -246,7 +308,8 @@ class WinH264Encoder {
     curWidth = width;
     curHeight = height;
     curFps = fps;
-    curBitrate = bitrateBps;
+    curBitrate = meanBps;
+    curMaxBitrate = peakBps;
     sampleIndex = 0;
     initialized = true;
     return true;
@@ -265,10 +328,10 @@ class WinH264Encoder {
   }
 
   bool encodeBgra(const uint8_t* bgra, int width, int height, int stride, int fps, int bitrateBps, bool forceKeyframe,
-                  std::vector<EncodedH264Sample>& outSamples) {
+                  std::vector<EncodedH264Sample>& outSamples, int maxBitrateBps = 0) {
     outSamples.clear();
     if (!bgra || width < 16 || height < 16 || stride < (width & ~1) * 4) return false;
-    if (!ensureInitialized(width, height, fps, bitrateBps)) return false;
+    if (!ensureInitialized(width, height, fps, bitrateBps, maxBitrateBps)) return false;
 
     if (forceKeyframe) {
       requestKeyFrame();
@@ -408,6 +471,7 @@ class WinH264Encoder {
   int curHeight = 0;
   int curFps = 12;
   int curBitrate = 2000000;
+  int curMaxBitrate = 4400000;
   LONGLONG sampleIndex = 0;
   std::vector<uint8_t> nv12Buf;
 
@@ -425,29 +489,34 @@ class WinH264Encoder {
   static void bgraToNv12(const uint8_t* bgra, int w, int h, int stride, uint8_t* nv12) {
     uint8_t* yPlane = nv12;
     uint8_t* uvPlane = nv12 + static_cast<size_t>(w) * static_cast<size_t>(h);
-    for (int y = 0; y < h; ++y) {
-      const uint8_t* row = bgra + static_cast<size_t>(y) * static_cast<size_t>(stride);
-      uint8_t* yRow = yPlane + static_cast<size_t>(y) * static_cast<size_t>(w);
-      for (int x = 0; x < w; ++x) {
-        int b = row[x * 4 + 0];
-        int g = row[x * 4 + 1];
-        int r = row[x * 4 + 2];
-        int yv = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-        yRow[x] = static_cast<uint8_t>(yv < 0 ? 0 : (yv > 255 ? 255 : yv));
-      }
-    }
+    auto clampU8 = [](int v) -> uint8_t {
+      return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+    };
     for (int y = 0; y < h; y += 2) {
       const uint8_t* row0 = bgra + static_cast<size_t>(y) * static_cast<size_t>(stride);
       const uint8_t* row1 = bgra + static_cast<size_t>(y + 1) * static_cast<size_t>(stride);
+      uint8_t* yRow0 = yPlane + static_cast<size_t>(y) * static_cast<size_t>(w);
+      uint8_t* yRow1 = yPlane + static_cast<size_t>(y + 1) * static_cast<size_t>(w);
       uint8_t* uvRow = uvPlane + static_cast<size_t>(y / 2) * static_cast<size_t>(w);
       for (int x = 0; x < w; x += 2) {
-        int b = (row0[x * 4 + 0] + row0[(x + 1) * 4 + 0] + row1[x * 4 + 0] + row1[(x + 1) * 4 + 0]) >> 2;
-        int g = (row0[x * 4 + 1] + row0[(x + 1) * 4 + 1] + row1[x * 4 + 1] + row1[(x + 1) * 4 + 1]) >> 2;
-        int r = (row0[x * 4 + 2] + row0[(x + 1) * 4 + 2] + row1[x * 4 + 2] + row1[(x + 1) * 4 + 2]) >> 2;
-        int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-        int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-        uvRow[x + 0] = static_cast<uint8_t>(u < 0 ? 0 : (u > 255 ? 255 : u));
-        uvRow[x + 1] = static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+        const size_t o0 = static_cast<size_t>(x) * 4u;
+        const size_t o1 = o0 + 4u;
+
+        int b00 = row0[o0 + 0], g00 = row0[o0 + 1], r00 = row0[o0 + 2];
+        int b01 = row0[o1 + 0], g01 = row0[o1 + 1], r01 = row0[o1 + 2];
+        int b10 = row1[o0 + 0], g10 = row1[o0 + 1], r10 = row1[o0 + 2];
+        int b11 = row1[o1 + 0], g11 = row1[o1 + 1], r11 = row1[o1 + 2];
+
+        yRow0[x + 0] = clampU8(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+        yRow0[x + 1] = clampU8(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+        yRow1[x + 0] = clampU8(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+        yRow1[x + 1] = clampU8(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+
+        int b = (b00 + b01 + b10 + b11) >> 2;
+        int g = (g00 + g01 + g10 + g11) >> 2;
+        int r = (r00 + r01 + r10 + r11) >> 2;
+        uvRow[x + 0] = clampU8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+        uvRow[x + 1] = clampU8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
       }
     }
   }

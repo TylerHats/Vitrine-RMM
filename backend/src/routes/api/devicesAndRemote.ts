@@ -49,7 +49,11 @@ import {
   updateManualDeviceWarranty
 } from '../../services/warranty/index.js';
 import {
+  CONSENT_RECONNECT_GRACE_MS,
+  buildConsentActorKey,
   dismissRemoteConsentPromptOnAgent,
+  grantConsentReconnectGrace,
+  hasActiveConsentReconnectGrace,
   resolveDeviceRemoteConsentPolicy,
   verifyApprovedConsentForMediaStart
 } from '../../services/consent/index.js';
@@ -1020,13 +1024,20 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     if (!access.allowed || !access.device) return reply;
     const evaluation = resolveDeviceRemoteConsentPolicy(id, 'screen');
     const policy = resolveEffectiveDevicePolicy(id);
+    const actorKey = buildConsentActorKey({
+      userId: request.auth?.user?.id,
+      username: getActorUsername(request)
+    });
+    const grace = evaluation.required
+      ? hasActiveConsentReconnectGrace({ deviceId: id, mode: 'screen', actorKey })
+      : { valid: false, remainingSec: 0 };
     const screenLocked = Boolean(access.device.screen_locked);
     const atLoginScreen = Boolean(access.device.at_login_screen);
     const bypassedDueToLockScreen = evaluation.skippedReason === 'login_screen_or_locked';
     const bypassedByRole = evaluation.skippedReason === 'device_role_exempt';
     return {
-      requireConsent: evaluation.required,
-      skippedReason: evaluation.skippedReason || null,
+      requireConsent: grace.valid ? false : evaluation.required,
+      skippedReason: grace.valid ? 'reconnect_grace' : evaluation.skippedReason || null,
       matchedRole: evaluation.matchedRole || null,
       timeoutSec: evaluation.timeoutSec,
       timeoutAction: evaluation.timeoutAction,
@@ -1035,6 +1046,8 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       autoLockOnDisconnect: policy.autoLockOnDisconnect,
       bypassedDueToLockScreen,
       bypassedByRole,
+      reconnectGraceActive: grace.valid,
+      reconnectGraceRemainingSec: grace.remainingSec,
       screenLocked,
       atLoginScreen
     };
@@ -2245,48 +2258,66 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     }
     const settings = (db.prepare('SELECT * FROM settings WHERE id = 1').get() || {}) as any;
     const actor = getActorUsername(request);
+    const actorKey = buildConsentActorKey({
+      userId: request.auth?.user?.id,
+      username: actor
+    });
 
     const enforceRemoteConsentGate = (
       consentMode: 'screen' | 'ghost'
-    ): { ok: true; requireConsent: boolean } | { ok: false } => {
+    ): { ok: true; requireConsent: boolean; grantGrace: boolean } | { ok: false } => {
       const consentPolicy = resolveDeviceRemoteConsentPolicy(id, consentMode);
-      let requireConsent = consentPolicy.required;
-      if (requireConsent) {
-        if (body.adminBypassConsent === true) {
-          if (!isSuperAdminRole(request.auth?.user.role) && !hasUserPermission(request.auth?.user, 'remote:unattended')) {
-            reply.status(403).send({
-              success: false,
-              error: "Forbidden: missing required permission 'remote:unattended' to bypass remote consent.",
-              requiredPermission: 'remote:unattended'
-            });
-            return { ok: false };
-          }
-          requireConsent = false;
-          const reason = String(body.bypassReason || 'Unattended administrative override').trim().slice(0, 240);
+      if (!consentPolicy.required) {
+        return { ok: true, requireConsent: false, grantGrace: false };
+      }
+      if (body.adminBypassConsent === true) {
+        if (!isSuperAdminRole(request.auth?.user.role) && !hasUserPermission(request.auth?.user, 'remote:unattended')) {
+          reply.status(403).send({
+            success: false,
+            error: "Forbidden: missing required permission 'remote:unattended' to bypass remote consent.",
+            requiredPermission: 'remote:unattended'
+          });
+          return { ok: false };
+        }
+        const reason = String(body.bypassReason || 'Unattended administrative override').trim().slice(0, 240);
+        db.prepare(`
+          INSERT INTO audit_logs (id, username, device_id, action, details)
+          VALUES (?, ?, ?, 'Remote Consent Bypassed', ?)
+        `).run(
+          `aud-cbyp-${crypto.randomUUID()}`,
+          actor,
+          id,
+          `Operator '${actor}' bypassed interactive consent on ${dev.hostname}: ${reason}`
+        );
+        return { ok: true, requireConsent: false, grantGrace: true };
+      }
+      if (!body.consentRequestId) {
+        const grace = hasActiveConsentReconnectGrace({ deviceId: id, mode: consentMode, actorKey });
+        if (grace.valid) {
           db.prepare(`
             INSERT INTO audit_logs (id, username, device_id, action, details)
-            VALUES (?, ?, ?, 'Remote Consent Bypassed', ?)
+            VALUES (?, ?, ?, 'Remote Consent Grace Reused', ?)
           `).run(
-            `aud-cbyp-${crypto.randomUUID()}`,
+            `aud-cgrc-${crypto.randomUUID()}`,
             actor,
             id,
-            `Operator '${actor}' bypassed interactive consent on ${dev.hostname}: ${reason}`
+            `Operator '${actor}' reconnected to ${dev.hostname} using active same-user consent grace (${grace.remainingSec}s window).`
           );
-        } else {
-          const consentCheck = verifyApprovedConsentForMediaStart(id, consentMode, body.consentRequestId, actor);
-          if (!consentCheck.allowed) {
-            reply.status(403).send({
-              success: false,
-              consentRequired: true,
-              timeoutSec: consentPolicy.timeoutSec,
-              timeoutAction: consentPolicy.timeoutAction,
-              error: consentCheck.error || 'User consent is required before starting this remote session.'
-            });
-            return { ok: false };
-          }
+          return { ok: true, requireConsent: false, grantGrace: true };
         }
       }
-      return { ok: true, requireConsent };
+      const consentCheck = verifyApprovedConsentForMediaStart(id, consentMode, body.consentRequestId, actor);
+      if (!consentCheck.allowed) {
+        reply.status(403).send({
+          success: false,
+          consentRequired: true,
+          timeoutSec: consentPolicy.timeoutSec,
+          timeoutAction: consentPolicy.timeoutAction,
+          error: consentCheck.error || 'User consent is required before starting this remote session.'
+        });
+        return { ok: false };
+      }
+      return { ok: true, requireConsent: true, grantGrace: true };
     };
 
     if (mode === 'amt_kvm' || mode === 'amt_sol') {
@@ -2309,6 +2340,16 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       const amtConsent = enforceRemoteConsentGate('screen');
       if (!amtConsent.ok) {
         return reply;
+      }
+      if (amtConsent.grantGrace) {
+        grantConsentReconnectGrace({
+          deviceId: id,
+          mode: 'screen',
+          actorKey,
+          actorUsername: actor,
+          active: false,
+          durationMs: CONSENT_RECONNECT_GRACE_MS
+        });
       }
       const amtSessionId = `rsess-amt-${crypto.randomUUID().slice(0, 8)}`;
       const amtWsToken = issueAmtWsToken({
@@ -2366,6 +2407,8 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
         mode: mediaMode,
         technician: actor,
         ownerUserId: request.auth?.user?.id || null,
+        consentActorKey: consentResult.grantGrace ? actorKey : null,
+        consentMode: consentResult.grantGrace ? consentMode : null,
         recordingEnabled: Boolean(settings.session_recording_enabled)
       });
 

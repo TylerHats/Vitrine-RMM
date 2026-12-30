@@ -334,7 +334,7 @@ test('4. Updater agent-policy, fleet-status & ota-manifest routes enforce auth &
   assert.equal(manifestRes.statusCode, 200);
   const manifest = manifestRes.json();
   assert.equal(manifest.protocolVersion, 2);
-  assert.deepEqual(manifest.supportedProtocolVersions, [1, 2]);
+  assert.deepEqual(manifest.supportedProtocolVersions, [1, 2, 3]);
   assert.equal(manifest.minSupportedAgentVersion, '2.4.0');
   assert.ok(manifest.platforms['linux-tray']);
 

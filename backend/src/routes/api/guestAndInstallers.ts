@@ -12,9 +12,12 @@ import { deviceExecutor } from '../../services/agent/deviceExecutor.js';
 import { getLapsCredential } from '../../services/laps/index.js';
 import { resolvePolicyForInstallerScope } from '../../services/policy/index.js';
 import {
+  buildConsentActorKey,
   createRemoteConsentRequest,
   getRemoteConsentRequestStatus,
+  hasActiveConsentReconnectGrace,
   resolveDeviceRemoteConsentPolicy,
+  revokeConsentReconnectGraceForActor,
   verifyApprovedConsentForMediaStart
 } from '../../services/consent/index.js';
 import { installerGenerator } from '../../services/agent/installerGenerator.js';
@@ -326,6 +329,7 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
       }
     }
     db.prepare("UPDATE guest_access_grants SET status = 'revoked' WHERE id = ?").run(id);
+    revokeConsentReconnectGraceForActor(buildConsentActorKey({ guestGrantId: id }));
     db.prepare(`
       INSERT INTO audit_logs (id, username, action, details)
       VALUES (?, ?, 'Guest Vendor Pass Revoked', ?)
@@ -465,6 +469,27 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
     }
 
     const actor = authz.authMethod === 'guest_token' ? String(authz.grant.temp_username || '') : getActorUsername(request);
+    const actorKey = buildConsentActorKey({ guestGrantId: authz.grant.id });
+    const evaluation = resolveDeviceRemoteConsentPolicy(dev.id, mode);
+    if (evaluation.required) {
+      const grace = hasActiveConsentReconnectGrace({ deviceId: dev.id, mode, actorKey });
+      if (grace.valid) {
+        return {
+          success: true,
+          required: false,
+          approved: true,
+          requestId: null,
+          status: 'auto_skipped',
+          skippedReason: 'reconnect_grace',
+          reconnectGraceRemainingSec: grace.remainingSec,
+          timeoutSec: evaluation.timeoutSec,
+          timeoutAction: evaluation.timeoutAction,
+          skipWhenLocked: evaluation.skipWhenLocked,
+          skipRoles: evaluation.skipRoles,
+          liveDispatched: false
+        };
+      }
+    }
     const reason = String(body.reason || `Vendor remote support (${authz.grant.vendor_name || 'Guest'})`).slice(0, 240);
     const created = createRemoteConsentRequest({
       deviceId: dev.id,
@@ -578,18 +603,26 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
     if (!dev) return reply.status(404).send({ error: 'Device not found.' });
 
     const actor = authz.authMethod === 'guest_token' ? authz.grant.temp_username : getActorUsername(request);
+    const actorKey = buildConsentActorKey({ guestGrantId: authz.grant.id });
     const consentMode: 'screen' | 'ghost' = mode === 'ghost' ? 'ghost' : 'screen';
     const consentPolicy = resolveDeviceRemoteConsentPolicy(deviceId, consentMode);
+    let grantGrace = false;
     if (consentPolicy.required) {
-      const consentCheck = verifyApprovedConsentForMediaStart(deviceId, consentMode, body.consentRequestId, actor);
-      if (!consentCheck.allowed) {
-        return reply.status(403).send({
-          success: false,
-          consentRequired: true,
-          timeoutSec: consentPolicy.timeoutSec,
-          timeoutAction: consentPolicy.timeoutAction,
-          error: consentCheck.error || 'User consent is required before starting this remote session.'
-        });
+      grantGrace = true;
+      const grace = !body.consentRequestId
+        ? hasActiveConsentReconnectGrace({ deviceId, mode: consentMode, actorKey })
+        : { valid: false, remainingSec: 0 };
+      if (!grace.valid) {
+        const consentCheck = verifyApprovedConsentForMediaStart(deviceId, consentMode, body.consentRequestId, actor);
+        if (!consentCheck.allowed) {
+          return reply.status(403).send({
+            success: false,
+            consentRequired: true,
+            timeoutSec: consentPolicy.timeoutSec,
+            timeoutAction: consentPolicy.timeoutAction,
+            error: consentCheck.error || 'User consent is required before starting this remote session.'
+          });
+        }
       }
     }
 
@@ -603,6 +636,8 @@ export function registerGuestAndInstallersRoutes(server: FastifyInstance): void 
         technician: authz.grant.temp_username,
         ownerUserId: authz.authMethod === 'guest_token' ? null : request.auth?.user?.id || null,
         guestGrantId: authz.grant.id,
+        consentActorKey: grantGrace ? actorKey : null,
+        consentMode: grantGrace ? consentMode : null,
         recordingEnabled: true
       });
       db.prepare(`

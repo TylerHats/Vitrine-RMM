@@ -6,6 +6,33 @@ import type { Writable, Readable } from 'stream';
 import { db, RECORDINGS_DIR_PATH } from '../../db/index.js';
 import { type BlankScreenHoldTheme, getDefaultBlankScreenHoldTheme } from '../policy/holdTheme.js';
 
+interface ConsentGraceHooks {
+  grant: (params: {
+    deviceId: string;
+    mode: 'screen' | 'ghost';
+    actorKey: string;
+    actorUsername: string;
+    sessionId?: string | null;
+    durationMs?: number;
+    active?: boolean;
+  }) => void;
+  startCountdown: (params: {
+    deviceId: string;
+    mode: 'screen' | 'ghost';
+    actorKey: string;
+    sessionId?: string | null;
+    durationMs?: number;
+  }) => void;
+  defaultDurationMs: number;
+}
+
+function getConsentGraceHooks(): ConsentGraceHooks | null {
+  return (
+    ((globalThis as Record<symbol, unknown>)[Symbol.for('vitrine.consentGraceHooks')] as ConsentGraceHooks | null) ??
+    null
+  );
+}
+
 export type MediaSessionMode = 'interactive' | 'ghost' | 'view_only';
 export type MediaStreamCodec = 'jpeg' | 'h264';
 
@@ -24,6 +51,8 @@ export interface ActiveMediaSession {
   technician: string;
   ownerUserId?: string | null;
   guestGrantId?: string | null;
+  consentActorKey?: string | null;
+  consentMode?: 'screen' | 'ghost' | null;
   startedAt: number;
   lastFrameAt: number;
   width: number;
@@ -204,7 +233,8 @@ function sanitizeGhostLaunchCommand(rawInput: unknown): string | null {
   return null;
 }
 
-const MAX_VIEWER_BUFFERED_BYTES = 2 * 1024 * 1024;
+const MAX_VIEWER_BUFFERED_BYTES_JPEG = 2 * 1024 * 1024;
+const MAX_VIEWER_BUFFERED_BYTES_H264 = 512 * 1024;
 const MAX_MEDIA_FRAME_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_FFMPEG_RECORDERS = 8;
 
@@ -283,6 +313,8 @@ class MediaRelayHub {
     technician: string;
     ownerUserId?: string | null;
     guestGrantId?: string | null;
+    consentActorKey?: string | null;
+    consentMode?: 'screen' | 'ghost' | null;
     recordingEnabled: boolean;
     fps?: number;
     maxWidth?: number;
@@ -332,6 +364,8 @@ class MediaRelayHub {
       technician: initialActor,
       ownerUserId: opts.ownerUserId ?? null,
       guestGrantId: opts.guestGrantId ?? null,
+      consentActorKey: opts.consentActorKey ?? null,
+      consentMode: opts.consentMode ?? null,
       startedAt: Date.now(),
       lastFrameAt: 0,
       width: 0,
@@ -365,6 +399,17 @@ class MediaRelayHub {
     };
 
     this.sessions.set(opts.sessionId, session);
+
+    if (opts.consentActorKey && opts.consentMode) {
+      getConsentGraceHooks()?.grant({
+        deviceId: opts.deviceId,
+        mode: opts.consentMode,
+        actorKey: opts.consentActorKey,
+        actorUsername: initialActor,
+        sessionId: opts.sessionId,
+        active: true
+      });
+    }
 
     if (this.sendToAgent) {
       this.sendToAgent(opts.deviceId, {
@@ -974,7 +1019,10 @@ class MediaRelayHub {
         } else if (isH264 && sess.viewerNeedsKeyframe.has(viewer)) {
           continue; // Wait for next IDR keyframe instead of feeding broken delta chain
         }
-        if (typeof viewer.bufferedAmount === 'number' && viewer.bufferedAmount > MAX_VIEWER_BUFFERED_BYTES) {
+        if (
+          typeof viewer.bufferedAmount === 'number' &&
+          viewer.bufferedAmount > (isH264 ? MAX_VIEWER_BUFFERED_BYTES_H264 : MAX_VIEWER_BUFFERED_BYTES_JPEG)
+        ) {
           if (isH264) {
             sess.viewerNeedsKeyframe.add(viewer);
             shouldRequestKeyframe = true;
@@ -1449,6 +1497,16 @@ class MediaRelayHub {
     }
 
     if (!sanitized) return false;
+    if (
+      sanitized.type === 'media_input' &&
+      sanitized.event === 'key_tap' &&
+      this.checkAgentCap &&
+      !this.checkAgentCap(sess.deviceId, 'key_tap')
+    ) {
+      const downOk = this.sendToAgent(sess.deviceId, { ...sanitized, event: 'key_down' });
+      const upOk = this.sendToAgent(sess.deviceId, { ...sanitized, event: 'key_up' });
+      return downOk || upOk;
+    }
     return this.sendToAgent(sess.deviceId, sanitized);
   }
 
@@ -1471,6 +1529,17 @@ class MediaRelayHub {
       sess.idleCloseTimer = undefined;
     }
     this.sessions.delete(sessionId);
+
+    if (sess.consentActorKey && sess.consentMode) {
+      const graceHooks = getConsentGraceHooks();
+      graceHooks?.startCountdown({
+        deviceId: sess.deviceId,
+        mode: sess.consentMode,
+        actorKey: sess.consentActorKey,
+        sessionId: sess.sessionId,
+        durationMs: graceHooks.defaultDurationMs
+      });
+    }
 
     if (this.sendToAgent) {
       if (sess.blockUserInput || sess.blankUserScreen) {
