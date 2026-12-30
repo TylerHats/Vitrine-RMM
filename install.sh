@@ -778,6 +778,32 @@ if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]]; then
         exit 1
     fi
 
+    # Verify the selected node binary is executable by the dedicated service user (catches /root/.nvm)
+    if ! run_priv su -s /bin/sh "$SERVICE_USER" -c 'test -x "$1"' _ "$NODE_PATH" 2>/dev/null; then
+        FALLBACK_NODE=""
+        for cand_node in /usr/local/bin/node /usr/bin/node; do
+            if [ -x "$cand_node" ] && run_priv su -s /bin/sh "$SERVICE_USER" -c 'test -x "$1"' _ "$cand_node" 2>/dev/null; then
+                cand_ver="$("$cand_node" -v 2>/dev/null | sed 's/^v//' || true)"
+                cand_maj="$(printf '%s' "$cand_ver" | cut -d'.' -f1)"
+                cand_min="$(printf '%s' "$cand_ver" | cut -d'.' -f2)"
+                if [[ "$cand_maj" =~ ^[0-9]+$ ]] && [[ "$cand_min" =~ ^[0-9]+$ ]] && \
+                   { [ "$cand_maj" -gt 22 ] || { [ "$cand_maj" -eq 22 ] && [ "$cand_min" -ge 13 ]; }; }; then
+                    FALLBACK_NODE="$cand_node"
+                    break
+                fi
+            fi
+        done
+        if [ -n "$FALLBACK_NODE" ]; then
+            ui_warn "System user '${SERVICE_USER}' cannot execute '${NODE_PATH}' (e.g. under 0700 /root/.nvm); using '${FALLBACK_NODE}' instead."
+            NODE_PATH="$FALLBACK_NODE"
+            NODE_BIN_DIR="$(dirname "$NODE_PATH")"
+        else
+            ui_err "System user '${SERVICE_USER}' cannot execute '${NODE_PATH}' (likely inside a 0700 directory such as /root/.nvm)."
+            ui_hint "Install Node.js 22 LTS system-wide (e.g. via NodeSource/apt into /usr/bin/node) or move nvm to /usr/local/nvm so '${SERVICE_USER}' can run it."
+            exit 1
+        fi
+    fi
+
     TMP_UNIT="$(mktemp "${TMPDIR:-/tmp}/vitrine-rmm.service.XXXXXX")"
 
     # Systemd specifier/quoting helpers:
