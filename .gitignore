@@ -57,6 +57,9 @@ Thumbs.db
 *.swp
 *.swo
 
+# Local bundled Node.js runtime managed by install.sh
+.node-runtime/
+
 # Local dev environment
 dev-meshcentral/
 meshcentral/

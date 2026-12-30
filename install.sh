@@ -269,25 +269,157 @@ apt_install_pkgs() {
     run_priv env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@" < /dev/null
 }
 
-# 1. Check Node.js version (>=22.13.0 required by @simplewebauthn/server 14 / eslint 10 / Vite 8; Node 22 LTS recommended) and npm
-if ! command -v node &> /dev/null; then
-    ui_err "node is not installed. Please install Node.js 22.13+ LTS."
-    exit 1
-fi
-if ! command -v npm &> /dev/null; then
-    ui_err "npm is not installed. Please install npm alongside Node.js 22.13+ LTS."
-    exit 1
-fi
+# 1. Ensure a self-contained or system-wide Node.js 22 LTS (>=22.13.0, <23) runtime is available
+#    (avoids private /root/.nvm or incompatible major Node versions like Node 26).
+is_node22_lts_bin() {
+    local bin="$1"
+    [ -x "$bin" ] || return 1
+    local bindir
+    bindir="$(dirname -- "$bin")"
+    [ -x "$bindir/npm" ] || return 1
+    local raw maj min
+    raw="$("$bin" -v 2>/dev/null | sed 's/^v//' || true)"
+    maj="$(printf '%s' "$raw" | cut -d'.' -f1)"
+    min="$(printf '%s' "$raw" | cut -d'.' -f2)"
+    [[ "$maj" =~ ^[0-9]+$ ]] && [[ "$min" =~ ^[0-9]+$ ]] || return 1
+    [ "$maj" -eq 22 ] && [ "$min" -ge 13 ]
+}
 
-NODE_RAW_VER="$(node -v | sed 's/^v//')"
-NODE_MAJOR="$(printf '%s' "$NODE_RAW_VER" | cut -d'.' -f1)"
-NODE_MINOR="$(printf '%s' "$NODE_RAW_VER" | cut -d'.' -f2)"
-if ! [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || ! [[ "$NODE_MINOR" =~ ^[0-9]+$ ]] || \
-   [ "$NODE_MAJOR" -lt 22 ] || \
-   { [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -lt 13 ]; }; then
-    ui_err "Node.js version must be >=22.13.0 (Node 22.13+ LTS recommended). Detected: $(node -v)"
-    exit 1
-fi
+is_path_private_home() {
+    local real_p
+    real_p="$(readlink -f "$1" 2>/dev/null || printf '%s' "$1")"
+    case "$real_p" in
+        /root/*|/home/*|/run/user/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ensure_vitrine_node_runtime() {
+    local managed_dir="$PROJ_ROOT/.node-runtime"
+    local managed_node="$managed_dir/bin/node"
+
+    # 1) Reuse previously provisioned local runtime if healthy
+    if is_node22_lts_bin "$managed_node"; then
+        export PATH="$managed_dir/bin:$PATH"
+        return 0
+    fi
+
+    # 2) Reuse an existing system-accessible Node 22 LTS (unless forced to download)
+    if [ "${VITRINE_FORCE_MANAGED_NODE:-false}" != "true" ]; then
+        local cur_node=""
+        cur_node="$(command -v node 2>/dev/null || true)"
+        for cand in "$cur_node" /usr/local/bin/node /usr/bin/node; do
+            [ -n "$cand" ] || continue
+            if is_node22_lts_bin "$cand" && ! is_path_private_home "$cand"; then
+                export PATH="$(dirname -- "$cand"):$PATH"
+                return 0
+            fi
+        done
+    fi
+
+    # 3) Download & SHA-256 verify official Node.js 22 LTS into $PROJ_ROOT/.node-runtime
+    local machine node_arch
+    machine="$(uname -m)"
+    case "$machine" in
+        x86_64|amd64) node_arch="x64" ;;
+        aarch64|arm64) node_arch="arm64" ;;
+        *)
+            ui_err "Unsupported CPU architecture for automatic Node.js 22 LTS install: ${machine}."
+            ui_hint "Install Node.js 22.13+ LTS manually and re-run ./install.sh."
+            exit 1
+            ;;
+    esac
+
+    local prev_node_info="none detected"
+    if command -v node &> /dev/null; then
+        prev_node_info="$(node -v 2>/dev/null || echo 'unknown') at $(command -v node)"
+    fi
+    ui_step "Provisioning self-contained Node.js 22 LTS into ${managed_dir} (current: ${prev_node_info})..."
+
+    # Ensure download/verify/extract utilities are available
+    if ! command -v curl &> /dev/null && ! command -v wget &> /dev/null; then
+        if command -v apt-get &> /dev/null; then
+            apt_install_pkgs curl ca-certificates tar gzip coreutils
+        else
+            ui_err "Neither curl nor wget is available to download Node.js 22 LTS."
+            exit 1
+        fi
+    elif ! command -v tar &> /dev/null || ! command -v sha256sum &> /dev/null; then
+        if command -v apt-get &> /dev/null; then
+            apt_install_pkgs ca-certificates tar gzip coreutils
+        else
+            ui_err "tar and sha256sum are required to install Node.js 22 LTS."
+            exit 1
+        fi
+    fi
+
+    local base_url="https://nodejs.org/dist/latest-v22.x"
+    local tmp_dir=""
+    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/vitrine-node22.XXXXXX")"
+    trap 'if [ -n "${tmp_dir:-}" ] && [ -d "${tmp_dir:-}" ]; then rm -rf "$tmp_dir"; fi' RETURN
+
+    if command -v curl &> /dev/null; then
+        curl -fsSL --retry 3 --retry-delay 2 "${base_url}/SHASUMS256.txt" -o "${tmp_dir}/SHASUMS256.txt"
+    else
+        wget -qO "${tmp_dir}/SHASUMS256.txt" "${base_url}/SHASUMS256.txt"
+    fi
+
+    local sha_line expected_sha tarball_name
+    sha_line="$(grep -E "  node-v22\.[0-9]+\.[0-9]+-linux-${node_arch}\.tar\.gz$" "${tmp_dir}/SHASUMS256.txt" | head -n 1 || true)"
+    expected_sha="$(printf '%s' "$sha_line" | awk '{print $1}')"
+    tarball_name="$(printf '%s' "$sha_line" | awk '{print $2}')"
+    if [ -z "$expected_sha" ] || [ -z "$tarball_name" ] || ! [[ "$expected_sha" =~ ^[a-fA-F0-9]{64}$ ]]; then
+        ui_err "Could not parse Node.js 22 LTS tarball checksum from ${base_url}/SHASUMS256.txt."
+        exit 1
+    fi
+
+    ui_info "Downloading ${tarball_name}..."
+    if command -v curl &> /dev/null; then
+        curl -fsSL --retry 3 --retry-delay 2 "${base_url}/${tarball_name}" -o "${tmp_dir}/${tarball_name}"
+    else
+        wget -qO "${tmp_dir}/${tarball_name}" "${base_url}/${tarball_name}"
+    fi
+
+    local actual_sha
+    actual_sha="$(sha256sum "${tmp_dir}/${tarball_name}" | awk '{print $1}')"
+    if [ "$actual_sha" != "$expected_sha" ]; then
+        ui_err "SHA-256 mismatch for ${tarball_name} (expected ${expected_sha}, got ${actual_sha}). Aborting."
+        exit 1
+    fi
+    ui_ok "Verified SHA-256 checksum for ${tarball_name}."
+
+    local stage_dir="${PROJ_ROOT}/.node-runtime.tmp.$$"
+    if [ -w "$PROJ_ROOT" ]; then
+        rm -rf "$stage_dir"
+        mkdir -p "$stage_dir"
+        tar -xzf "${tmp_dir}/${tarball_name}" -C "$stage_dir" --strip-components=1
+        if ! is_node22_lts_bin "$stage_dir/bin/node"; then
+            rm -rf "$stage_dir"
+            ui_err "Extracted Node.js 22 LTS runtime failed validation."
+            exit 1
+        fi
+        rm -rf "$managed_dir"
+        mv "$stage_dir" "$managed_dir"
+        chmod -R a+rX "$managed_dir"
+    else
+        run_priv rm -rf "$stage_dir"
+        run_priv mkdir -p "$stage_dir"
+        run_priv tar -xzf "${tmp_dir}/${tarball_name}" -C "$stage_dir" --strip-components=1
+        if ! is_node22_lts_bin "$stage_dir/bin/node"; then
+            run_priv rm -rf "$stage_dir"
+            ui_err "Extracted Node.js 22 LTS runtime failed validation."
+            exit 1
+        fi
+        run_priv rm -rf "$managed_dir"
+        run_priv mv "$stage_dir" "$managed_dir"
+        run_priv chmod -R a+rX "$managed_dir"
+    fi
+
+    export PATH="$managed_dir/bin:$PATH"
+    ui_ok "Installed Vitrine-managed Node.js $(node -v) and npm $(npm -v) at ${managed_dir}."
+}
+
+ensure_vitrine_node_runtime
 
 CURR_USER="${SUDO_USER:-$(id -un)}"
 CURR_GROUP="$(id -gn "$CURR_USER" 2>/dev/null || id -gn)"
@@ -769,6 +901,9 @@ if [[ "$SETUP_SERVICE" =~ ^[Yy]$ ]]; then
         "$PROJ_ROOT/backend/node_modules" \
         "$PROJ_ROOT/frontend/dist" \
         "$PROJ_ROOT/frontend/node_modules"
+    if [ -d "$PROJ_ROOT/.node-runtime" ]; then
+        run_priv chmod -R a+rX "$PROJ_ROOT/.node-runtime"
+    fi
     run_priv chmod a+r "$PROJ_ROOT/package.json" "$PROJ_ROOT/backend/package.json" 2>/dev/null || true
 
     # Verify parent directory traversal permission for dedicated service user
