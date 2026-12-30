@@ -68,6 +68,7 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
   const copyBackupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [resigningAgents, setResigningAgents] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
   const [updaterNotice, setUpdaterNotice] = useState<string | null>(null);
@@ -92,6 +93,16 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
       }
     };
   }, []);
+
+  const handleCheckUpdatesNow = async () => {
+    setCheckingUpdates(true);
+    setUpdaterNotice(null);
+    try {
+      await refreshResources(['updaterStatus']);
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
 
   const handleSwitchChannel = async (targetChannel: 'stable' | 'alpha') => {
     setChannelGuardrailError(null);
@@ -517,6 +528,16 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
           </div>
 
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn-glass"
+              style={{ fontSize: '0.78rem' }}
+              disabled={checkingUpdates}
+              onClick={() => void handleCheckUpdatesNow()}
+            >
+              <RefreshCw size={13} className={checkingUpdates ? 'spin' : ''} />
+              <span>{checkingUpdates ? 'Checking...' : 'Check for Updates'}</span>
+            </button>
             <button
               type="button"
               className={`btn-glass ${(updaterStatus?.channel || formData.update_channel) === 'stable' ? 'btn-primary' : ''}`}

@@ -183,15 +183,15 @@ export class SystemUpdaterService {
         const [relRes, comRes, tagRes] = await Promise.allSettled([
           safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=30`, {
             headers,
-            timeoutMs: 4500
+            timeoutMs: 8000
           }),
           safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/commits?sha=main&per_page=30`, {
             headers,
-            timeoutMs: 4500
+            timeoutMs: 8000
           }),
           safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/tags?per_page=30`, {
             headers,
-            timeoutMs: 4500
+            timeoutMs: 8000
           })
         ]);
 
@@ -229,6 +229,35 @@ export class SystemUpdaterService {
               }));
             this.upstreamSource = 'github_live';
             fetchedOk = true;
+          }
+        } else if (!isRunningInDocker()) {
+          // Fallback when GitHub unauthenticated REST API is rate-limited or times out
+          const repoRoot = this.findBareMetalRepoRoot();
+          if (repoRoot) {
+            try {
+              const { stdout } = await execFileAsync('git', ['ls-remote', 'origin', 'refs/heads/main'], {
+                cwd: repoRoot,
+                encoding: 'utf8',
+                timeout: 6000
+              });
+              const shaMatch = String(stdout || '').trim().match(/^([0-9a-f]{40})\s+/i);
+              if (shaMatch) {
+                const short = shaMatch[1].slice(0, 7).toLowerCase();
+                const lastCached = this.cachedCommits[this.cachedCommits.length - 1]?.sha.slice(0, 7).toLowerCase();
+                if (short !== lastCached) {
+                  this.cachedCommits.push({
+                    sha: short,
+                    date: new Date().toISOString(),
+                    author: 'origin/main',
+                    message: 'Newer commit available on origin/main (detected via git ls-remote)',
+                    schemaVersion: APP_SCHEMA_VERSION
+                  });
+                }
+                fetchedOk = true;
+              }
+            } catch {
+              // Ignore offline / git errors
+            }
           }
         }
 

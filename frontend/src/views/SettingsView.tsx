@@ -227,7 +227,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const loadedResourcesRef = useRef<Set<SettingsResourceKey>>(new Set());
   const inFlightResourcesRef = useRef<Map<SettingsResourceKey, Promise<void>>>(new Map());
 
-  const fetchSingleResource = useCallback(async (key: SettingsResourceKey) => {
+  const fetchSingleResource = useCallback(async (key: SettingsResourceKey, forceRefresh = false) => {
     switch (key) {
       case 'users': {
         const list = await fetchUsers();
@@ -338,7 +338,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         break;
       }
       case 'updaterStatus': {
-        const st = await fetchUpdaterStatus();
+        const st = await fetchUpdaterStatus(forceRefresh);
         if (mountedRef.current) setUpdaterStatus(st);
         break;
       }
@@ -360,7 +360,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         await existingInFlight;
         if (!forceRefresh) return;
       }
-      const job = fetchSingleResource(key)
+      const job = fetchSingleResource(key, forceRefresh)
         .then(() => {
           loadedResourcesRef.current.add(key);
         })
