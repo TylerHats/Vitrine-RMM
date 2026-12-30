@@ -4127,6 +4127,43 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
             appendOtaStatusFields(initTel, otaVerifiedPendingReport, selfDir);
             ws.sendText("{\"type\":\"telemetry\",\"payload\":" + initTel + "}");
             uint64_t lastSentMs = GetTickCount64();
+            volatile LONG telemetryInFlight = 0;
+            CRITICAL_SECTION telemetrySamplerCs{};
+            InitializeCriticalSection(&telemetrySamplerCs);
+
+            struct AsyncTelArgs {
+              WinHttpWsClient* ws;
+              TelemetrySampler* sampler;
+              CRITICAL_SECTION* samplerCs;
+              volatile LONG* inFlight;
+              std::string devId;
+              bool doFull;
+              std::wstring selfDir;
+              std::wstring inboxDir;
+              int64_t sleepSec;
+              int64_t* lastOkEpochPtr;
+              bool otaPending;
+            };
+            auto asyncTelProc = [](LPVOID param) -> DWORD {
+              AsyncTelArgs* a = static_cast<AsyncTelArgs*>(param);
+              if (a->ws && a->ws->isConnected()) {
+                std::string payload;
+                EnterCriticalSection(a->samplerCs);
+                payload = collectCheckinPayloadJson(a->devId, *a->sampler, a->doFull);
+                LeaveCriticalSection(a->samplerCs);
+                appendOtaStatusFields(payload, a->otaPending, a->selfDir);
+                if (a->ws->isConnected() &&
+                    a->ws->sendText("{\"type\":\"telemetry\",\"payload\":" + payload + "}")) {
+                  int64_t curEp = getCurrentUnixEpochSec();
+                  if (a->lastOkEpochPtr) *a->lastOkEpochPtr = curEp;
+                  writeAgentStatusFile(a->inboxDir, true, curEp, curEp, a->sleepSec, 200);
+                }
+              }
+              volatile LONG* flag = a->inFlight;
+              delete a;
+              InterlockedExchange(flag, 0);
+              return 0;
+            };
 
             while (ws.isConnected()) {
               if (g_stopEvent &&
@@ -4150,7 +4187,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                 sweepExpiredJitGrantsWin();
                 lastJitSweepMs = loopMs;
               }
-              if (loopMs - lastTrayEnsureMs >= 30000ULL) {
+              if (loopMs - lastTrayEnsureMs >= 30000ULL && !mediaMgr.isActive()) {
                 ensureWindowsTrayInActiveSessions(cfg);
                 lastTrayEnsureMs = loopMs;
               }
@@ -4358,20 +4395,22 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                       10, std::min<int64_t>(
                               3600, cfg.getInt("TelemetryIntervalSec", 25)));
                 }
-                bool doFull = (checkinCount % 24 == 0);
-                checkinCount++;
-                std::string payload =
-                    collectCheckinPayloadJson(devId, sampler, doFull);
-                appendOtaStatusFields(payload, otaVerifiedPendingReport,
-                                      selfDir);
-                if (!ws.sendText(
-                        "{\"type\":\"telemetry\",\"payload\":" + payload + "}"))
-                  break;
-                lastSentMs = curMs;
-                int64_t curEp = getCurrentUnixEpochSec();
-                lastOkEpoch = curEp;
-                writeAgentStatusFile(trayPaths.inboxDir, true, lastOkEpoch,
-                                     curEp, sleepSec, 200);
+                if (InterlockedCompareExchange(&telemetryInFlight, 1, 0) == 0) {
+                  bool doFull = (checkinCount % 24 == 0);
+                  checkinCount++;
+                  auto* args = new AsyncTelArgs{
+                      &ws, &sampler, &telemetrySamplerCs, &telemetryInFlight,
+                      devId, doFull, selfDir, trayPaths.inboxDir, sleepSec,
+                      &lastOkEpoch, otaVerifiedPendingReport};
+                  HANDLE hTel = CreateThread(nullptr, 0, asyncTelProc, args, 0, nullptr);
+                  if (hTel) {
+                    CloseHandle(hTel);
+                    lastSentMs = curMs;
+                  } else {
+                    delete args;
+                    InterlockedExchange(&telemetryInFlight, 0);
+                  }
+                }
               }
 
               if (g_stopEvent && ws.msgEvent) {
@@ -4385,6 +4424,12 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                 Sleep(1500);
               }
             }
+
+            // Wait briefly for any in-flight background telemetry worker before closing ws
+            for (int tw = 0; tw < 100 && InterlockedCompareExchange(&telemetryInFlight, 0, 0) != 0; ++tw) {
+              Sleep(50);
+            }
+            DeleteCriticalSection(&telemetrySamplerCs);
 
             rpcRunner.stop();
             vftMgr.stopAll();

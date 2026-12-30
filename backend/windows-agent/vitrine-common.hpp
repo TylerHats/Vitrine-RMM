@@ -1072,6 +1072,7 @@ class WinHttpWsClient {
   HANDLE msgEvent = nullptr;
   CRITICAL_SECTION queueCs{};
   CRITICAL_SECTION sendCs{};
+  CRITICAL_SECTION handleCs{};
   bool csInitialized = false;
   volatile LONG closedFlag = 1;
   std::deque<WsMessage> rxQueue;
@@ -1089,6 +1090,7 @@ class WinHttpWsClient {
   WinHttpWsClient() {
     InitializeCriticalSection(&queueCs);
     InitializeCriticalSection(&sendCs);
+    InitializeCriticalSection(&handleCs);
     csInitialized = true;
     msgEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   }
@@ -1102,6 +1104,7 @@ class WinHttpWsClient {
     if (csInitialized) {
       DeleteCriticalSection(&queueCs);
       DeleteCriticalSection(&sendCs);
+      DeleteCriticalSection(&handleCs);
       csInitialized = false;
     }
   }
@@ -1118,11 +1121,11 @@ class WinHttpWsClient {
     std::vector<char> buf(65536);
     for (;;) {
       HINTERNET wsHandle = nullptr;
-      EnterCriticalSection(&self->sendCs);
+      EnterCriticalSection(&self->handleCs);
       if (InterlockedCompareExchange(&self->closedFlag, 0, 0) == 0 && self->hWs != nullptr) {
         wsHandle = self->hWs;
       }
-      LeaveCriticalSection(&self->sendCs);
+      LeaveCriticalSection(&self->handleCs);
       if (!wsHandle) break;
 
       DWORD bytesRead = 0;
@@ -1236,12 +1239,15 @@ class WinHttpWsClient {
       return false;
     }
 
-    hWs = fnUpgrade(hReq, 0);
+    HINTERNET newWs = fnUpgrade(hReq, 0);
     WinHttpCloseHandle(hReq);
-    if (!hWs) {
+    if (!newWs) {
       close();
       return false;
     }
+    EnterCriticalSection(&handleCs);
+    hWs = newWs;
+    LeaveCriticalSection(&handleCs);
 
     EnterCriticalSection(&queueCs);
     rxQueue.clear();
@@ -1337,12 +1343,14 @@ class WinHttpWsClient {
     }
 
     EnterCriticalSection(&sendCs);
+    EnterCriticalSection(&handleCs);
     HINTERNET wsToClose = hWs;
     hWs = nullptr;
     HINTERNET connToClose = hConn;
     hConn = nullptr;
     HINTERNET sessToClose = hSession;
     hSession = nullptr;
+    LeaveCriticalSection(&handleCs);
     LeaveCriticalSection(&sendCs);
 
     if (wsToClose) WinHttpCloseHandle(wsToClose);

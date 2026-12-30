@@ -51,9 +51,11 @@ class WinMediaSessionManager {
   HANDLE hThread = nullptr;
   HANDLE hStopEvent = nullptr;
   HANDLE hWakeEvent = nullptr;
+  static constexpr DWORD kHelperDesktopSwitchExitCode = 42;
   volatile LONG stopFlag = 0;
   volatile LONG pipeClosedFlag = 0;
   volatile LONG forceKeyFrame = 0;
+  volatile LONG desktopSwitchRespawn = 0;
 
   bool isSessionProxy = false;
   HANDLE hPipeUp = INVALID_HANDLE_VALUE;
@@ -1460,6 +1462,28 @@ class WinMediaSessionManager {
       return;
     }
 
+    if (ev.kind == "key_tap") {
+      int vk = resolveVirtualKey(ev);
+      if (vk > 0) {
+        sendInteractiveVkTap(static_cast<WORD>(vk));
+      } else if (!ev.ctrl && !ev.alt) {
+        std::wstring wk = utf8ToWide(ev.key);
+        if (wk.size() == 1 && wk[0] >= 0x20) {
+          INPUT inps[2]{};
+          inps[0].type = INPUT_KEYBOARD;
+          inps[0].ki.wScan = wk[0];
+          inps[0].ki.dwFlags = KEYEVENTF_UNICODE;
+          inps[0].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
+          inps[1].type = INPUT_KEYBOARD;
+          inps[1].ki.wScan = wk[0];
+          inps[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+          inps[1].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
+          SendInput(2, inps, sizeof(INPUT));
+        }
+      }
+      return;
+    }
+
     if (ev.kind == "key_down" || ev.kind == "key_up") {
       int vk = resolveVirtualKey(ev);
       if (vk <= 0) {
@@ -1709,7 +1733,15 @@ class WinMediaSessionManager {
       return;
     }
 
-    if (ev.kind == "key_down" || ev.kind == "key_up") {
+    if (ev.kind == "key_tap" || ev.kind == "key_down" || ev.kind == "key_up") {
+      if ((ev.kind == "key_tap" || ev.kind == "key_down") && !ev.ctrl && !ev.alt) {
+        std::wstring wk = utf8ToWide(ev.key);
+        if (wk.size() == 1 && wk[0] >= 0x20) {
+          // Post ONLY WM_CHAR for printable chars so apps calling TranslateMessage never double-type
+          PostMessageW(kTarget, WM_CHAR, static_cast<WPARAM>(wk[0]), 1);
+          return;
+        }
+      }
       int vk = resolveVirtualKey(ev);
       if (vk > 0) {
         DWORD myTid = GetCurrentThreadId();
@@ -1726,25 +1758,17 @@ class WinMediaSessionManager {
           nextState[VK_SHIFT] = ev.shift ? 0x80 : 0;
           SetKeyboardState(nextState);
         }
-        if (ev.kind == "key_down") {
+        if (ev.kind == "key_tap") {
           PostMessageW(kTarget, WM_KEYDOWN, static_cast<WPARAM>(vk), 1);
-          if (!ev.ctrl && !ev.alt) {
-            std::wstring wk = utf8ToWide(ev.key);
-            if (wk.size() == 1 && wk[0] >= 0x20) {
-              PostMessageW(kTarget, WM_CHAR, static_cast<WPARAM>(wk[0]), 1);
-            }
-          }
+          PostMessageW(kTarget, WM_KEYUP, static_cast<WPARAM>(vk), 0xC0000001);
+        } else if (ev.kind == "key_down") {
+          PostMessageW(kTarget, WM_KEYDOWN, static_cast<WPARAM>(vk), 1);
         } else {
           PostMessageW(kTarget, WM_KEYUP, static_cast<WPARAM>(vk), 0xC0000001);
         }
         if (attached) {
           SetKeyboardState(prevState);
           AttachThreadInput(myTid, targetTid, FALSE);
-        }
-      } else if (ev.kind == "key_down" && !ev.ctrl && !ev.alt) {
-        std::wstring wk = utf8ToWide(ev.key);
-        if (wk.size() == 1 && wk[0] >= 0x20) {
-          PostMessageW(kTarget, WM_CHAR, static_cast<WPARAM>(wk[0]), 1);
         }
       }
     }
@@ -2008,6 +2032,9 @@ class WinMediaSessionManager {
     int lastSrcLeft = 0, lastSrcTop = 0, lastSrcW = 1920, lastSrcH = 1080;
     int lastOutW = 1920, lastOutH = 1080;
 
+    DWORD mySessionId = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &mySessionId);
+
     while (InterlockedCompareExchange(&stopFlag, 0, 0) == 0 &&
            ((hDirectPipeUp != INVALID_HANDLE_VALUE) ? (InterlockedCompareExchange(&pipeClosedFlag, 0, 0) == 0)
                                                     : (wsPtr && wsPtr->isConnected()))) {
@@ -2038,6 +2065,13 @@ class WinMediaSessionManager {
       int curMaxWidth = static_cast<int>(InterlockedCompareExchange(&targetMaxWidth, 0, 0));
 
       if (!isGhost) {
+        if (hDirectPipeUp != INVALID_HANDLE_VALUE && mySessionId != 0) {
+          DWORD activeSess = WTSGetActiveConsoleSessionId();
+          if (activeSess != 0xFFFFFFFFu && activeSess != 0 && activeSess != mySessionId) {
+            InterlockedExchange(&desktopSwitchRespawn, 1);
+            break;
+          }
+        }
         HDESK hDesk = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
         if (!hDesk) hDesk = OpenDesktopW(L"Winlogon", 0, FALSE, MAXIMUM_ALLOWED);
         if (!hDesk) hDesk = OpenDesktopW(L"Default", 0, FALSE, MAXIMUM_ALLOWED);
@@ -2047,11 +2081,34 @@ class WinMediaSessionManager {
           GetUserObjectInformationW(hDesk, UOI_NAME, dname, sizeof(dname), &dlen);
           std::wstring curName(dname);
           if (curName != prevDeskName) {
+            if (!prevDeskName.empty()) {
+              // Release old-desktop GDI/MF handles before attempting SetThreadDesktop
+              h264Enc.shutdown();
+              if (memDc && oldDibBmp) {
+                SelectObject(memDc, oldDibBmp);
+                oldDibBmp = nullptr;
+              }
+              if (hBmp) { DeleteObject(hBmp); hBmp = nullptr; }
+              if (memDc) { DeleteDC(memDc); memDc = nullptr; }
+              pBits = nullptr;
+              dibW = 0;
+              dibH = 0;
+            }
             if (SetThreadDesktop(hDesk)) {
               if (hPrevDesk) CloseDesktop(hPrevDesk);
               hPrevDesk = hDesk;
               prevDeskName = curName;
               hDesk = nullptr;
+              lastFrameHash = 0;
+              lastHashW = 0;
+              lastHashH = 0;
+              InterlockedExchange(&forceKeyFrame, 1);
+              InterlockedExchange(&forceH264Keyframe, 1);
+              InterlockedExchange(&monitorStatusDirty, 1);
+            } else if (hDirectPipeUp != INVALID_HANDLE_VALUE) {
+              CloseDesktop(hDesk);
+              InterlockedExchange(&desktopSwitchRespawn, 1);
+              break;
             }
           }
           if (hDesk) CloseDesktop(hDesk);
@@ -2321,18 +2378,20 @@ class WinMediaSessionManager {
   }
 
   void runSessionProxyLoop() {
-    if (InterlockedCompareExchange(&stopFlag, 0, 0) != 0) return;
-    DWORD targetSess = findTargetInteractiveSessionId();
-    uint64_t pipeRand = 0;
-    if (!fillRandomBytes(&pipeRand, sizeof(pipeRand))) {
-      postStatus(activeSessionId, "error", "Failed generating CSPRNG identifier for Session 0->1 media IPC pipes");
-      return;
-    }
-    std::wstring pipePrefix = L"\\\\.\\pipe\\VitrineMedia_" +
-        utf8ToWide(sanitizeIdentifier(activeSessionId, "s", 24)) + L"_" +
-        utf8ToWide(fmtUint64(pipeRand));
-    std::wstring pipeUpName = pipePrefix + L"_up";
-    std::wstring pipeDnName = pipePrefix + L"_dn";
+    uint64_t respawnWindowStart = GetTickCount64();
+    int respawnCount = 0;
+    while (InterlockedCompareExchange(&stopFlag, 0, 0) == 0 && wsPtr && wsPtr->isConnected()) {
+      DWORD targetSess = findTargetInteractiveSessionId();
+      uint64_t pipeRand = 0;
+      if (!fillRandomBytes(&pipeRand, sizeof(pipeRand))) {
+        postStatus(activeSessionId, "error", "Failed generating CSPRNG identifier for Session 0->1 media IPC pipes");
+        return;
+      }
+      std::wstring pipePrefix = L"\\\\.\\pipe\\VitrineMedia_" +
+          utf8ToWide(sanitizeIdentifier(activeSessionId, "s", 24)) + L"_" +
+          utf8ToWide(fmtUint64(pipeRand));
+      std::wstring pipeUpName = pipePrefix + L"_up";
+      std::wstring pipeDnName = pipePrefix + L"_dn";
 
     PSECURITY_DESCRIPTOR pPipeSd = nullptr;
     SECURITY_ATTRIBUTES pipeSa{};
@@ -2510,7 +2569,42 @@ class WinMediaSessionManager {
       }
     }
     if (hIoEv) CloseHandle(hIoEv);
+
+    DWORD helperExitCode = 0;
+    bool shouldRespawn = false;
+    if (InterlockedCompareExchange(&stopFlag, 0, 0) == 0 && wsPtr && wsPtr->isConnected()) {
+      HANDLE hWaitCopy = nullptr;
+      EnterCriticalSection(&proxyCs);
+      if (hHelperProc) {
+        DuplicateHandle(GetCurrentProcess(), hHelperProc, GetCurrentProcess(), &hWaitCopy,
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0);
+      }
+      LeaveCriticalSection(&proxyCs);
+      if (hWaitCopy) {
+        WaitForSingleObject(hWaitCopy, 500);
+        GetExitCodeProcess(hWaitCopy, &helperExitCode);
+        CloseHandle(hWaitCopy);
+      }
+      if (helperExitCode == kHelperDesktopSwitchExitCode || findTargetInteractiveSessionId() != targetSess) {
+        shouldRespawn = true;
+      }
+    }
     cleanupSessionProxyResources();
+    if (shouldRespawn) {
+      uint64_t nowR = GetTickCount64();
+      if (nowR - respawnWindowStart > 30000ULL) {
+        respawnWindowStart = nowR;
+        respawnCount = 0;
+      }
+      if (++respawnCount <= 12) {
+        InterlockedExchange(&forceKeyFrame, 1);
+        InterlockedExchange(&forceH264Keyframe, 1);
+        sleepInterruptible(200);
+        continue;
+      }
+    }
+    break;
+    }
   }
 
   static DWORD WINAPI helperReaderThreadProc(LPVOID param) {
@@ -2594,7 +2688,9 @@ class WinMediaSessionManager {
       hReader = nullptr;
     }
     mgr.closePipeHandleSafe(mgr.hDirectPipeDn, false);
-    return 0;
+    return (InterlockedCompareExchange(&mgr.desktopSwitchRespawn, 0, 0) != 0)
+        ? static_cast<int>(kHelperDesktopSwitchExitCode)
+        : 0;
   }
 
  private:

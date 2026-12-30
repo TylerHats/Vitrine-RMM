@@ -6,6 +6,7 @@ import {
   RefreshCw,
   Code2,
   HeartPulse,
+  ListChecks,
   Network,
   Server,
   Ticket,
@@ -70,6 +71,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'patching', label: 'Patch & Software', icon: RefreshCw, allowClient: true, allowAuditor: true },
     { id: 'scripts', label: 'Scripts & Schedules', icon: Code2, allowClient: false, allowAuditor: false },
     { id: 'self-healing', label: 'Self-Healing', icon: HeartPulse, allowClient: false, allowAuditor: false },
+    { id: 'tasks', label: 'Task Log', icon: ListChecks, allowClient: true, allowAuditor: true },
     { id: 'recordings', label: 'Session Recordings', icon: Video, allowClient: false, allowAuditor: false }
   ].filter((item) => (!isClientAdmin || item.allowClient) && (!isAuditor || item.allowAuditor));
 

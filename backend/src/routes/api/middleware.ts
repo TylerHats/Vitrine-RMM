@@ -802,6 +802,9 @@ export function getRequiredRoutePermission(
   if (pathname === '/api/audit' || pathname.startsWith('/api/audit/') || pathname.startsWith('/api/audit-logs')) {
     return 'audit:export';
   }
+  if (pathname === '/api/tasks/activity') {
+    return 'devices:read';
+  }
   if (pathname === '/api/recordings' || pathname.startsWith('/api/recordings/')) {
     return 'remote:connect';
   }

@@ -1786,3 +1786,49 @@ export async function revokeDeviceJitGrant(
     }
   );
 }
+
+export interface TaskActivityItem {
+  id: string;
+  source: 'agent_task' | 'script_execution' | 'backup_job' | 'cis_scan' | 'system_update';
+  category: 'scripts' | 'updates' | 'patches' | 'backups' | 'compliance' | 'remote';
+  action: string;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  rawStatus: string;
+  deviceId: string | null;
+  hostname: string | null;
+  tenantId: string | null;
+  tenantName: string | null;
+  triggeredBy: string | null;
+  createdAt: string;
+  completedAt: string | null;
+  output: string;
+  exitCode: number | null;
+}
+
+export interface TaskActivitySummary {
+  total: number;
+  pending: number;
+  running: number;
+  completed: number;
+  failed: number;
+  byCategory: Record<'scripts' | 'updates' | 'patches' | 'backups' | 'compliance' | 'remote', number>;
+}
+
+export async function fetchTaskActivity(params?: {
+  category?: string;
+  status?: string;
+  tenantId?: string;
+  deviceId?: string;
+  search?: string;
+  limit?: number;
+}): Promise<{ items: TaskActivityItem[]; summary: TaskActivitySummary }> {
+  const qs = new URLSearchParams();
+  if (params?.category && params.category !== 'all') qs.set('category', params.category);
+  if (params?.status && params.status !== 'all') qs.set('status', params.status);
+  if (params?.tenantId && params.tenantId !== 'all') qs.set('tenantId', params.tenantId);
+  if (params?.deviceId) qs.set('deviceId', params.deviceId);
+  if (params?.search) qs.set('search', params.search);
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return requestJson<{ items: TaskActivityItem[]; summary: TaskActivitySummary }>(`/tasks/activity${suffix}`);
+}

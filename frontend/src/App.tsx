@@ -58,6 +58,9 @@ const MigrationsHubView = lazy(() =>
 const SessionRecordingsView = lazy(() =>
   import('./views/SessionRecordingsView.js').then((m) => ({ default: m.SessionRecordingsView }))
 );
+const TaskActivityView = lazy(() =>
+  import('./views/TaskActivityView.js').then((m) => ({ default: m.TaskActivityView }))
+);
 const SettingsView = lazy(() =>
   import('./views/SettingsView.js').then((m) => ({ default: m.SettingsView }))
 );
@@ -1249,6 +1252,15 @@ export function App() {
               )}
               {effectiveView === 'self-healing' && currentUser.role !== 'client_admin' && (
                 <SelfHealingView selectedTenantId={selectedTenantId} currentUser={currentUser} />
+              )}
+              {effectiveView === 'tasks' && (
+                <TaskActivityView
+                  selectedTenantId={selectedTenantId}
+                  onSelectDevice={(deviceId) => {
+                    const dev = devices.find((d) => d.id === deviceId);
+                    if (dev) handleDeviceSelect(dev);
+                  }}
+                />
               )}
               {effectiveView === 'topology' && enabledModules.network_topology && currentUser.role !== 'client_admin' && (
                 <NetworkTopologyView selectedTenantId={selectedTenantId} currentUser={currentUser} />

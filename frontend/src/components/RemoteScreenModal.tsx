@@ -223,6 +223,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const clipCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingMouseMoveRef = useRef<{ x: number; y: number } | null>(null);
   const mouseMoveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pressedModifiersRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     return () => {
       if (mouseMoveTimerRef.current !== null) {
@@ -2897,6 +2898,42 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   onKeyDown={(e) => {
                     if (isReadOnlyMode) return;
                     e.preventDefault();
+                    const isModifier =
+                      e.key === 'Shift' ||
+                      e.key === 'Control' ||
+                      e.key === 'Alt' ||
+                      e.key === 'Meta' ||
+                      e.key === 'OS';
+                    if (isModifier) {
+                      pressedModifiersRef.current.add(e.key);
+                      sendMediaControl({
+                        type: 'media_input',
+                        event: 'key_down',
+                        key: e.key,
+                        code: e.code,
+                        keyCode: e.keyCode,
+                        ctrl: e.ctrlKey,
+                        alt: e.altKey,
+                        shift: e.shiftKey,
+                        meta: e.metaKey
+                      });
+                      return;
+                    }
+                    if (!e.ctrlKey && !e.altKey && !e.metaKey) {
+                      // Atomic key_tap prevents network jitter from sticking a key down & triggering remote OS auto-repeat
+                      sendMediaControl({
+                        type: 'media_input',
+                        event: 'key_tap',
+                        key: e.key,
+                        code: e.code,
+                        keyCode: e.keyCode,
+                        ctrl: false,
+                        alt: false,
+                        shift: e.shiftKey,
+                        meta: false
+                      });
+                      return;
+                    }
                     sendMediaControl({
                       type: 'media_input',
                       event: 'key_down',
@@ -2912,6 +2949,18 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   onKeyUp={(e) => {
                     if (isReadOnlyMode) return;
                     e.preventDefault();
+                    const isModifier =
+                      e.key === 'Shift' ||
+                      e.key === 'Control' ||
+                      e.key === 'Alt' ||
+                      e.key === 'Meta' ||
+                      e.key === 'OS';
+                    if (isModifier) {
+                      pressedModifiersRef.current.delete(e.key);
+                    } else if (!e.ctrlKey && !e.altKey && !e.metaKey) {
+                      // Already released atomically via key_tap on keyDown
+                      return;
+                    }
                     sendMediaControl({
                       type: 'media_input',
                       event: 'key_up',
@@ -2923,6 +2972,21 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                       shift: e.shiftKey,
                       meta: e.metaKey
                     });
+                  }}
+                  onBlur={() => {
+                    if (pressedModifiersRef.current.size === 0) return;
+                    for (const modKey of pressedModifiersRef.current) {
+                      sendMediaControl({
+                        type: 'media_input',
+                        event: 'key_up',
+                        key: modKey,
+                        ctrl: false,
+                        alt: false,
+                        shift: false,
+                        meta: false
+                      });
+                    }
+                    pressedModifiersRef.current.clear();
                   }}
                 />
               </div>
