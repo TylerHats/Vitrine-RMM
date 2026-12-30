@@ -95,6 +95,7 @@ import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { canMutateFleet } from '../utils/permissions.js';
 import { DEFAULT_ENABLED_MODULES } from '../utils/modules.js';
+import { usePersistedTab } from '../utils/uiPersistence.js';
 import { DeviceDetailHeader } from './deviceDetail/DeviceDetailHeader.js';
 import { OverviewTab } from './deviceDetail/OverviewTab.js';
 const PerformanceTab = lazy(() =>
@@ -146,6 +147,17 @@ import type {
   WarrantyDraft
 } from './deviceDetail/types.js';
 
+const DEVICE_DETAIL_TABS: readonly DeviceDetailTab[] = [
+  'overview',
+  'performance',
+  'hardware',
+  'history',
+  'software',
+  'compliance',
+  'attributes',
+  'chat'
+];
+
 const DESTRUCTIVE_AMT_ACTIONS: ReadonlySet<AmtPowerAction> = new Set([
   'hard_off',
   'hard_reset',
@@ -176,7 +188,11 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
 }) => {
   const canMutate = canMutateFleet(currentUser);
 
-  const [activeTab, setActiveTab] = useState<DeviceDetailTab>('overview');
+  const [activeTab, setActiveTab] = usePersistedTab<DeviceDetailTab>(
+    `device-detail:${device.id}`,
+    DEVICE_DETAIL_TABS,
+    'overview'
+  );
 
   // Maintenance state (with baseline-tracked optimistic override)
   const propMaintActive = Boolean(device.maintenance_active);

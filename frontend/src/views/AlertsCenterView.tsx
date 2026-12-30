@@ -26,7 +26,10 @@ import {
   testNotificationChannel
 } from '../services/api.js';
 import { canMutateFleet, isSuperAdmin } from '../utils/permissions.js';
+import { usePersistedTab } from '../utils/uiPersistence.js';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
+
+const ALERT_TABS = ['incidents', 'channels'] as const;
 
 interface AlertsCenterViewProps {
   tenants: Tenant[];
@@ -39,7 +42,8 @@ export const AlertsCenterView: React.FC<AlertsCenterViewProps> = ({
   selectedTenantId,
   currentUser
 }) => {
-  const [activeTab, setActiveTab] = useState<'incidents' | 'channels'>('incidents');
+  const [storedTab, setActiveTab] = usePersistedTab('alerts', ALERT_TABS, 'incidents');
+  const activeTab = currentUser?.role === 'client_admin' && storedTab === 'channels' ? 'incidents' : storedTab;
   const [statusFilter, setStatusFilter] = useState<string>('open');
   const [severityFilter, setSeverityFilter] = useState<string>('all');
   const [incidents, setIncidents] = useState<AlertIncident[]>([]);

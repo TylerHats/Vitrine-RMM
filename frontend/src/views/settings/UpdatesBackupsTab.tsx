@@ -37,6 +37,7 @@ import { copyToClipboard } from '../../utils/clipboard.js';
 import {
   extractApiError,
   formatSafeLocaleDate,
+  formatServerUptime,
   getErrorMessage,
   isErrorMessage
 } from './helpers.js';
@@ -761,7 +762,7 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
                 <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
                   <Activity size={13} color="var(--accent-success)" />
                   Server Status: {systemHealth.status === 'ok' || systemHealth.status === 'healthy' ? 'Healthy' : systemHealth.status} • Uptime{' '}
-                  {Number.isFinite(Number(systemHealth.uptime)) ? `${Math.floor(Number(systemHealth.uptime) / 60)}m` : 'Online'}
+                  {formatServerUptime(systemHealth.uptime)}
                 </span>
               )}
             </div>

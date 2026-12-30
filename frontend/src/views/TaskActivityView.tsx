@@ -15,6 +15,10 @@ import {
   type TaskActivityItem,
   type TaskActivitySummary
 } from '../services/api.js';
+import { usePersistedTab } from '../utils/uiPersistence.js';
+
+const TASK_CATEGORIES = ['all', 'scripts', 'updates', 'patches', 'backups', 'compliance', 'remote'] as const;
+const TASK_STATUSES = ['all', 'pending', 'running', 'completed', 'failed'] as const;
 
 interface TaskActivityViewProps {
   selectedTenantId?: string;
@@ -56,8 +60,8 @@ export const TaskActivityView: React.FC<TaskActivityViewProps> = ({
     failed: 0,
     byCategory: { scripts: 0, updates: 0, patches: 0, backups: 0, compliance: 0, remote: 0 }
   });
-  const [category, setCategory] = useState<'all' | 'scripts' | 'updates' | 'patches' | 'backups' | 'compliance' | 'remote'>('all');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'running' | 'completed' | 'failed'>('all');
+  const [category, setCategory] = usePersistedTab('tasks:category', TASK_CATEGORIES, 'all');
+  const [statusFilter, setStatusFilter] = usePersistedTab('tasks:status', TASK_STATUSES, 'all');
   const [search, setSearch] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [loading, setLoading] = useState(false);
@@ -183,7 +187,7 @@ export const TaskActivityView: React.FC<TaskActivityViewProps> = ({
               key={card.key}
               type="button"
               className="glass-card"
-              onClick={() => setStatusFilter((prev) => (prev === card.key ? 'all' : card.key))}
+              onClick={() => setStatusFilter(statusFilter === card.key ? 'all' : card.key)}
               style={{
                 padding: '0.9rem 1rem',
                 textAlign: 'left',

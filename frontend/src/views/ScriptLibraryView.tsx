@@ -118,6 +118,10 @@ function normalizeScriptApprovalMode(raw?: string | null): ScriptApprovalMode {
   return 'inherit';
 }
 
+import { usePersistedTab } from '../utils/uiPersistence.js';
+
+const SCRIPT_TABS = ['library', 'schedules'] as const;
+
 /** Mirrors the server's clampScriptTimeoutSec (5 to 3600 seconds, default 300). */
 function clampTimeoutSec(raw: number): number {
   const n = Math.round(Number(raw));
@@ -130,7 +134,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
   const normalizedUserRole = String(currentUser?.role || '').trim().toLowerCase();
   const isStrictSuperAdmin =
     normalizedUserRole === 'msp_super_admin' || normalizedUserRole === 'super_admin';
-  const [activeTab, setActiveTab] = useState<'library' | 'schedules'>('library');
+  const [activeTab, setActiveTab] = usePersistedTab('scripts', SCRIPT_TABS, 'library');
   const [scripts, setScripts] = useState<ScriptItem[]>([]);
   const [tenants, setTenants] = useState<Tenant[]>([]);
   const [smartGroups, setSmartGroups] = useState<SmartGroup[]>([]);

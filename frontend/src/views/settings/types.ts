@@ -124,6 +124,8 @@ export interface SettingsViewProps {
   onUpdated: (s: Settings) => void;
   onOpenWizard: () => void;
   tenants?: Tenant[];
+  activeSection?: SettingsSectionId;
+  onSelectSection?: (section: SettingsSectionId) => void;
 }
 
 export type RefreshResourcesFn = (keys: SettingsResourceKey[]) => Promise<void>;

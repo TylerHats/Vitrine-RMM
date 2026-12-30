@@ -18,6 +18,31 @@ export const SETTINGS_TABS: readonly SettingsTabDescriptor[] = [
   { id: 'all', label: 'All Sections' }
 ];
 
+export const SETTINGS_SECTION_IDS: readonly SettingsSectionId[] = SETTINGS_TABS.map((t) => t.id);
+
+export function formatServerUptime(seconds?: number | null): string {
+  if (seconds === null || seconds === undefined) return 'Online';
+  const raw = Number(seconds);
+  if (!Number.isFinite(raw) || raw < 0) return 'Online';
+  const total = Math.floor(raw);
+  if (total < 60) return `${total}s`;
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const parts: string[] = [];
+  if (days > 0) {
+    parts.push(`${days}d`);
+    if (hours > 0 || mins > 0) parts.push(`${hours}h`);
+    if (mins > 0) parts.push(`${mins}m`);
+  } else if (hours > 0) {
+    parts.push(`${hours}h`);
+    if (mins > 0) parts.push(`${mins}m`);
+  } else {
+    parts.push(`${mins}m`);
+  }
+  return parts.join(' ');
+}
+
 export const SAVEABLE_SECTIONS: ReadonlySet<SettingsSectionId> = new Set([
   'branding',
   'agents',

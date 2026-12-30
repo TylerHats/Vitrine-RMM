@@ -15,6 +15,9 @@ import {
   RefreshCw
 } from 'lucide-react';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
+import { usePersistedTab } from '../utils/uiPersistence.js';
+
+const PATCH_TABS = ['patches', 'catalog', 'blacklist', 'oem'] as const;
 import {
   Patch,
   Settings,
@@ -66,7 +69,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
   const canApprovePatches = hasPermission(currentUser, 'patches:approve');
   const canDeploySoftware = hasPermission(currentUser, 'software:deploy');
   const isSuper = isSuperAdmin(currentUser);
-  const [activeTab, setActiveTab] = useState<'patches' | 'catalog' | 'blacklist' | 'oem'>('patches');
+  const [activeTab, setActiveTab] = usePersistedTab('patching', PATCH_TABS, 'patches');
   const [autoPatching, setAutoPatching] = useState(false);
   const [selectedOemDeviceId, setSelectedOemDeviceId] = useState('');
   const [oemAutoInstallTool, setOemAutoInstallTool] = useState(false);
@@ -149,6 +152,19 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (activeTab !== 'oem' || !selectedOemDeviceId) return;
+    let cancelled = false;
+    fetchDeviceOemDriverUpdates(selectedOemDeviceId)
+      .then((res) => {
+        if (!cancelled) setOemScanRes(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, selectedOemDeviceId]);
 
   const showNotification = useCallback((msg: string) => {
     setActionMessage(msg);
@@ -396,12 +412,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
           </button>
           <button
             className={`btn-glass ${activeTab === 'oem' ? 'btn-primary' : ''}`}
-            onClick={() => {
-              setActiveTab('oem');
-              if (selectedOemDeviceId) {
-                fetchDeviceOemDriverUpdates(selectedOemDeviceId).then(setOemScanRes).catch(() => {});
-              }
-            }}
+            onClick={() => setActiveTab('oem')}
           >
             <Cpu size={14} /> OEM Drivers &amp; Firmware
           </button>

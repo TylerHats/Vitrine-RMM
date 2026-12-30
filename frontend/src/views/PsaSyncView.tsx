@@ -43,6 +43,9 @@ import {
   ItflowClientRecord,
   AuthUser
 } from '../types/index.js';
+import { usePersistedTab } from '../utils/uiPersistence.js';
+
+const PSA_TABS = ['tickets', 'itflow', 'connectors'] as const;
 import { canMutateFleet, isSuperAdmin as checkIsSuperAdmin } from '../utils/permissions.js';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import { ItflowSetupWizardModal } from '../components/ItflowSetupWizardModal.js';
@@ -72,7 +75,8 @@ interface PsaSyncViewProps {
 export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, devices: propDevices, currentUser }) => {
   const canMutate = canMutateFleet(currentUser);
   const isSuperAdmin = Boolean(currentUser && checkIsSuperAdmin(currentUser));
-  const [activeTab, setActiveTab] = useState<'tickets' | 'itflow' | 'connectors'>('tickets');
+  const [storedTab, setActiveTab] = usePersistedTab('psa', PSA_TABS, 'tickets');
+  const activeTab = !isSuperAdmin && storedTab !== 'tickets' ? 'tickets' : storedTab;
   const [tickets, setTickets] = useState<PsaTicket[]>([]);
   const [fetchedTenants, setFetchedTenants] = useState<Tenant[]>([]);
   const [fetchedDevices, setFetchedDevices] = useState<Device[]>([]);

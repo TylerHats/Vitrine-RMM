@@ -50,12 +50,14 @@ import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import {
   ALL_SETTINGS_RESOURCES,
   SAVEABLE_SECTIONS,
+  SETTINGS_SECTION_IDS,
   SETTINGS_TABS,
   TAB_REQUIRED_RESOURCES,
   getErrorMessage,
   isErrorMessage,
   normalizeInstallerDownloadRole
 } from './settings/helpers.js';
+import { usePersistedTab } from '../utils/uiPersistence.js';
 import type {
   AmtDraftState,
   AmtStatusSnapshot,
@@ -83,9 +85,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   onUpdated,
   onOpenWizard,
-  tenants: propTenants
+  tenants: propTenants,
+  activeSection: controlledSection,
+  onSelectSection
 }) => {
-  const [activeSection, setActiveSection] = useState<SettingsSectionId>('users');
+  const [localSection, setLocalSection] = usePersistedTab<SettingsSectionId>(
+    'settings',
+    SETTINGS_SECTION_IDS,
+    'users'
+  );
+  const activeSection = controlledSection ?? localSection;
+  const setActiveSection = useCallback(
+    (next: SettingsSectionId) => {
+      if (onSelectSection) {
+        onSelectSection(next);
+      } else {
+        setLocalSection(next);
+      }
+    },
+    [onSelectSection, setLocalSection]
+  );
 
   // Track user-edited form fields separately from server-synced settings so
   // auxiliary actions and scoped refreshes never clobber unsaved edits or

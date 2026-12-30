@@ -9,6 +9,14 @@ import { ErrorBoundary } from './components/ErrorBoundary.js';
 import { isSuperAdmin as checkIsSuperAdmin, canMutateFleet } from './utils/permissions.js';
 import { sanitizeSafeUrl } from './utils/urlSafety.js';
 import { formatOsLabel, formatPrivilegeLevel, formatQuickSupportStatus } from './utils/displayFormatters.js';
+import {
+  clearPersistedUiState,
+  readPersistedNavState,
+  usePersistedTab,
+  writePersistedNavState
+} from './utils/uiPersistence.js';
+import { SETTINGS_SECTION_IDS } from './views/settings/helpers.js';
+import type { SettingsSectionId } from './views/settings/types.js';
 
 const DevicesView = lazy(() =>
   import('./views/DevicesView.js').then((m) => ({ default: m.DevicesView }))
@@ -273,7 +281,14 @@ export function App() {
     secretType: 'step_up_action'
   });
 
-  const [currentView, setCurrentView] = useState('dashboard');
+  const [initialNav] = useState(() => readPersistedNavState());
+  const [currentView, setCurrentView] = useState(initialNav.view);
+  const [settingsSection, setSettingsSection] = usePersistedTab<SettingsSectionId>(
+    'settings',
+    SETTINGS_SECTION_IDS,
+    'users'
+  );
+  const pendingScrollYRef = useRef<number | null>(initialNav.scrollY > 0 ? initialNav.scrollY : null);
   const [themeOverride, setThemeOverride] = useState<'dark' | 'light' | null>(() => {
     try {
       const saved = localStorage.getItem('vitrine_theme_override');
@@ -301,11 +316,13 @@ export function App() {
     updater: null
   });
 
-  const [selectedTenantId, setSelectedTenantId] = useState('all');
+  const [selectedTenantId, setSelectedTenantId] = useState(initialNav.selectedTenantId);
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(initialNav.selectedDeviceId);
   const [selectedDeviceFallback, setSelectedDeviceFallback] = useState<Device | null>(null);
-  const [deviceDetailReturnView, setDeviceDetailReturnView] = useState<'dashboard' | 'devices'>('devices');
+  const [deviceDetailReturnView, setDeviceDetailReturnView] = useState<'dashboard' | 'devices'>(
+    initialNav.deviceDetailReturnView
+  );
   const [devicesPresetFilter, setDevicesPresetFilter] = useState<DevicesPresetFilter | null>(null);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [forceDesktopView, setForceDesktopView] = useState<boolean>(() => {
@@ -432,6 +449,9 @@ export function App() {
     setSelectedTenantId('all');
     setSearchQuery('');
     setCurrentView('dashboard');
+    setSettingsSection('users');
+    pendingScrollYRef.current = null;
+    clearPersistedUiState();
     setIsMobileSidebarOpen(false);
     hasAutoCheckedOobeRef.current = false;
     setDismissedUpdateBanner(false);
@@ -453,7 +473,7 @@ export function App() {
     setQuickSupportQueueOpen(false);
     setQsElevationMfaOpen(false);
     setGlobalMfaModal({ open: false, secretType: 'step_up_action' });
-  }, []);
+  }, [setSettingsSection]);
 
   // Check public config & auth status on startup
   const refreshAuthAndPublic = useCallback(async () => {
@@ -689,12 +709,176 @@ export function App() {
     psa: 'psa_ticketing'
   };
   const activeModKey = viewModuleMap[currentView];
+  const isSuperAdminView = currentView === 'settings' || currentView === 'migrations';
+  const isNonClientAdminView =
+    currentView === 'audit' ||
+    currentView === 'policies' ||
+    currentView === 'scripts' ||
+    currentView === 'self-healing' ||
+    currentView === 'topology' ||
+    currentView === 'virtualization' ||
+    currentView === 'recordings' ||
+    currentView === 'psa' ||
+    currentView === 'backups' ||
+    currentView === 'shadow-it';
+  const deviceDetailMissingAfterLoad =
+    currentView === 'device-detail' && (!selectedDeviceId || (devicesLoaded && !activeDeviceForDetail));
   const effectiveView =
     authChecked &&
     currentUser &&
-    ((activeModKey && !enabledModules[activeModKey]) || (currentView === 'device-detail' && !activeDeviceForDetail))
+    ((activeModKey && !enabledModules[activeModKey]) ||
+      deviceDetailMissingAfterLoad ||
+      (isSuperAdminView && !checkIsSuperAdmin(currentUser)) ||
+      (isNonClientAdminView && currentUser.role === 'client_admin'))
       ? 'dashboard'
       : currentView;
+
+  const canPersistUi =
+    authChecked &&
+    Boolean(currentUser) &&
+    !needsInitialMfaConfirm &&
+    !isGuestRoute &&
+    !isQuickSupportRoute &&
+    !popoutMode;
+
+  useEffect(() => {
+    if (!canPersistUi) return;
+    writePersistedNavState({
+      view: currentView,
+      selectedDeviceId,
+      deviceDetailReturnView,
+      selectedTenantId
+    });
+  }, [canPersistUi, currentView, selectedDeviceId, deviceDetailReturnView, selectedTenantId]);
+
+  useEffect(() => {
+    if (!canPersistUi) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const persistScroll = () => {
+      if (pendingScrollYRef.current !== null) return;
+      writePersistedNavState({ scrollY: Math.max(0, Math.round(window.scrollY)) });
+    };
+    const onScroll = () => {
+      if (pendingScrollYRef.current !== null) return;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        persistScroll();
+      }, 120);
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('pagehide', persistScroll);
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('pagehide', persistScroll);
+    };
+  }, [canPersistUi]);
+
+  const waitingForDeviceDetail = effectiveView === 'device-detail' && !activeDeviceForDetail;
+
+  useEffect(() => {
+    if (!canPersistUi || waitingForDeviceDetail) return;
+    const targetY = pendingScrollYRef.current;
+    if (targetY === null) return;
+
+    const prevScrollRestoration =
+      'scrollRestoration' in window.history ? window.history.scrollRestoration : undefined;
+    if ('scrollRestoration' in window.history) {
+      window.history.scrollRestoration = 'manual';
+    }
+
+    let cleanedUp = false;
+    let rafId: number | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let observer: ResizeObserver | null = null;
+
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (fallbackTimer !== null) clearTimeout(fallbackTimer);
+      observer?.disconnect();
+      window.removeEventListener('wheel', cancelRestore);
+      window.removeEventListener('touchstart', cancelRestore);
+      window.removeEventListener('pointerdown', cancelRestore);
+      window.removeEventListener('keydown', onKeyCancel);
+      if (prevScrollRestoration !== undefined && 'scrollRestoration' in window.history) {
+        window.history.scrollRestoration = prevScrollRestoration;
+      }
+    };
+
+    const cancelRestore = () => {
+      pendingScrollYRef.current = null;
+      cleanup();
+    };
+
+    const onKeyCancel = (e: KeyboardEvent) => {
+      if (
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'PageUp' ||
+        e.key === 'PageDown' ||
+        e.key === 'Home' ||
+        e.key === 'End' ||
+        e.key === ' '
+      ) {
+        cancelRestore();
+      }
+    };
+
+    const tryRestore = () => {
+      if (cleanedUp || pendingScrollYRef.current === null) return;
+      const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+      if (maxScroll >= targetY - 2) {
+        window.scrollTo(0, targetY);
+        pendingScrollYRef.current = null;
+        cleanup();
+      }
+    };
+
+    window.addEventListener('wheel', cancelRestore, { passive: true });
+    window.addEventListener('touchstart', cancelRestore, { passive: true });
+    window.addEventListener('pointerdown', cancelRestore, { passive: true });
+    window.addEventListener('keydown', onKeyCancel);
+
+    if (typeof ResizeObserver !== 'undefined' && document.body) {
+      observer = new ResizeObserver(tryRestore);
+      observer.observe(document.body);
+    }
+
+    rafId = requestAnimationFrame(tryRestore);
+    fallbackTimer = setTimeout(() => {
+      if (!cleanedUp && pendingScrollYRef.current !== null) {
+        const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+        window.scrollTo(0, Math.min(targetY, maxScroll));
+        pendingScrollYRef.current = null;
+      }
+      cleanup();
+    }, 2500);
+
+    return cleanup;
+  }, [canPersistUi, waitingForDeviceDetail]);
+
+  const navigateToView = useCallback(
+    (nextView: string, opts?: { clearDevice?: boolean; forceScrollTop?: boolean }) => {
+      pendingScrollYRef.current = null;
+      const shouldClearDevice = opts?.clearDevice !== false;
+      const changed = nextView !== currentView || (shouldClearDevice && selectedDeviceId !== null);
+      if (shouldClearDevice) {
+        setSelectedDeviceId(null);
+      }
+      setCurrentView(nextView);
+      if (changed || opts?.forceScrollTop) {
+        writePersistedNavState({ scrollY: 0 });
+        window.scrollTo(0, 0);
+      }
+      if (nextView === 'settings') {
+        void loadUpdaterStatus(true);
+      }
+    },
+    [currentView, selectedDeviceId, loadUpdaterStatus]
+  );
   const loadQuickSupportQueue = async () => {
     try {
       const list = await fetchQuickSupportSessions();
@@ -924,6 +1108,9 @@ export function App() {
   };
 
   const handleDeviceSelect = (dev: Device) => {
+    pendingScrollYRef.current = null;
+    writePersistedNavState({ scrollY: 0 });
+    window.scrollTo(0, 0);
     setDeviceDetailReturnView(currentView === 'dashboard' ? 'dashboard' : 'devices');
     setSelectedDeviceId(dev.id);
     setSelectedDeviceFallback(dev);
@@ -931,6 +1118,9 @@ export function App() {
   };
 
   const handleNavigateToDevices = (preset?: DevicesPresetFilter) => {
+    pendingScrollYRef.current = null;
+    writePersistedNavState({ scrollY: 0 });
+    window.scrollTo(0, 0);
     if (preset) {
       setDevicesPresetFilter(preset);
     }
@@ -1058,10 +1248,8 @@ export function App() {
       <Sidebar
         currentView={effectiveView}
         onSelectView={(v) => {
-          setCurrentView(v);
-          setSelectedDeviceId(null);
+          navigateToView(v);
           setIsMobileSidebarOpen(false);
-          if (v === 'settings') void loadUpdaterStatus(true);
         }}
         theme={theme}
         onToggleTheme={toggleTheme}
@@ -1090,9 +1278,7 @@ export function App() {
           devices={devices}
           onSelectDevice={handleDeviceSelect}
           onSelectView={(v) => {
-            setCurrentView(v);
-            setSelectedDeviceId(null);
-            if (v === 'settings') void loadUpdaterStatus(true);
+            navigateToView(v);
           }}
           onNavigateDevices={handleNavigateToDevices}
           currentUser={currentUser}
@@ -1140,9 +1326,8 @@ export function App() {
                     className="btn-glass btn-primary"
                     style={{ padding: '0.3rem 0.75rem', fontSize: '0.76rem' }}
                     onClick={() => {
-                      setCurrentView('settings');
-                      setSelectedDeviceId(null);
-                      void loadUpdaterStatus(true);
+                      setSettingsSection('updates');
+                      navigateToView('settings', { forceScrollTop: true });
                     }}
                   >
                     Review Release Notes &amp; Update
@@ -1172,7 +1357,7 @@ export function App() {
             />
           )}
 
-          <ErrorBoundary fallbackTitle="Module Rendering Error" onReset={() => setCurrentView('dashboard')}>
+          <ErrorBoundary fallbackTitle="Module Rendering Error" onReset={() => navigateToView('dashboard', { forceScrollTop: true })}>
             <Suspense
               fallback={
                 <div className="glass-card" style={{ padding: '2.5rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.88rem' }}>
@@ -1203,10 +1388,17 @@ export function App() {
                 />
               )}
 
+              {effectiveView === 'device-detail' && !activeDeviceForDetail && !devicesLoaded && (
+                <div className="glass-card" style={{ padding: '2.5rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.88rem' }}>
+                  Loading endpoint details...
+                </div>
+              )}
+
               {effectiveView === 'device-detail' && activeDeviceForDetail && (
                 <DeviceDetailView
+                  key={activeDeviceForDetail.id}
                   device={activeDeviceForDetail}
-                  onBack={() => setCurrentView(deviceDetailReturnView)}
+                  onBack={() => navigateToView(deviceDetailReturnView, { forceScrollTop: true })}
                   onOpenRemote={(device, isGhost) => setRemoteModal({ open: true, device, isGhost })}
                   onOpenBgTools={(device, initialTab) =>
                     setBgToolsModal({ open: true, device, initialTab: initialTab || 'terminal' })
@@ -1300,6 +1492,8 @@ export function App() {
                   onUpdated={handleSettingsUpdated}
                   onOpenWizard={() => setOnboardingOpen(true)}
                   tenants={tenants}
+                  activeSection={settingsSection}
+                  onSelectSection={setSettingsSection}
                 />
               )}
             </Suspense>
@@ -1632,8 +1826,7 @@ export function App() {
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     setMobileSearchOpen(false);
-                    setSelectedDeviceId(null);
-                    setCurrentView('devices');
+                    navigateToView('devices');
                   }
                 }}
               />
@@ -1642,8 +1835,7 @@ export function App() {
                 className="btn-glass btn-primary"
                 onClick={() => {
                   setMobileSearchOpen(false);
-                  setSelectedDeviceId(null);
-                  setCurrentView('devices');
+                  navigateToView('devices');
                 }}
               >
                 Go
@@ -1658,10 +1850,7 @@ export function App() {
           <button
             type="button"
             className={`mobile-bottom-item ${effectiveView === 'devices' || effectiveView === 'device-detail' ? 'active' : ''}`}
-            onClick={() => {
-              setSelectedDeviceId(null);
-              setCurrentView('devices');
-            }}
+            onClick={() => navigateToView('devices')}
           >
             <Monitor size={18} />
             <span>Devices</span>
@@ -1669,10 +1858,7 @@ export function App() {
           <button
             type="button"
             className={`mobile-bottom-item ${effectiveView === 'alerts' ? 'active' : ''}`}
-            onClick={() => {
-              setSelectedDeviceId(null);
-              setCurrentView('alerts');
-            }}
+            onClick={() => navigateToView('alerts')}
           >
             <BellRing size={18} />
             <span>Alerts</span>
@@ -1696,10 +1882,7 @@ export function App() {
             <button
               type="button"
               className={`mobile-bottom-item ${effectiveView === 'psa' ? 'active' : ''}`}
-              onClick={() => {
-                setSelectedDeviceId(null);
-                setCurrentView('psa');
-              }}
+              onClick={() => navigateToView('psa')}
             >
               <Ticket size={18} />
               <span>Tickets</span>
