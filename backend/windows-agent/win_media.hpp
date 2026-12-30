@@ -1925,6 +1925,17 @@ class WinMediaSessionManager {
   }
 
   void runCaptureLoop() {
+    {
+      wchar_t selfExeBuf[MAX_PATH]{};
+      DWORD selfLen = GetModuleFileNameW(nullptr, selfExeBuf, MAX_PATH);
+      if (selfLen > 0 && selfLen < MAX_PATH) {
+        std::wstring full(selfExeBuf, selfLen);
+        size_t slash = full.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+          h264Enc.setSelfDir(full.substr(0, slash));
+        }
+      }
+    }
     bool isGhost = (mode == "ghost");
     std::string ghostTag = "VitrineGhost_" + sanitizeIdentifier(activeSessionId, "g", 24);
     std::string lastDisplaysJson;
@@ -2344,8 +2355,16 @@ class WinMediaSessionManager {
               }
               if (!belongsToGhost || !IsWindow(targetHwnd)) continue;
               if (act.action == "ghost_focus_window") {
-                if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
-                activateGhostWindowAndFocus(targetHwnd, targetHwnd);
+                if (IsIconic(targetHwnd)) {
+                  ShowWindow(targetHwnd, SW_RESTORE);
+                  activateGhostWindowAndFocus(targetHwnd, targetHwnd);
+                } else if (targetHwnd == ghostActiveTopHwnd) {
+                  ShowWindow(targetHwnd, SW_MINIMIZE);
+                  ghostActiveTopHwnd = nullptr;
+                  ghostFocusHwnd = nullptr;
+                } else {
+                  activateGhostWindowAndFocus(targetHwnd, targetHwnd);
+                }
                 InterlockedExchange(&forceKeyFrame, 1);
               } else if (act.action == "ghost_close_window") {
                 PostMessageW(targetHwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
@@ -2369,6 +2388,10 @@ class WinMediaSessionManager {
             EnumDesktopWindows(hGhostDesk, collectGhostWindowProc, reinterpret_cast<LPARAM>(&gctx));
             taskbarCtx.hwnds.clear();
             EnumDesktopWindows(hGhostDesk, collectGhostTaskbarProc, reinterpret_cast<LPARAM>(&taskbarCtx));
+          }
+
+          if ((!ghostActiveTopHwnd || !IsWindow(ghostActiveTopHwnd) || IsIconic(ghostActiveTopHwnd)) && !gctx.hwnds.empty()) {
+            ghostActiveTopHwnd = gctx.hwnds.front();
           }
 
           std::string curWinJson = serializeGhostTaskbarWindows(taskbarCtx.hwnds);

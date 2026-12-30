@@ -1870,6 +1870,7 @@ export interface DeviceHardwareDetails {
     online: boolean;
     cpuCores: number;
     videoEncoders: Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean; backend?: string }>;
+    videoDecoders?: Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean; backend?: string }>;
     probedAt: string | null;
   };
   network: {

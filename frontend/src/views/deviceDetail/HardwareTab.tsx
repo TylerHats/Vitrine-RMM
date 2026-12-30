@@ -545,12 +545,12 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
               )}
             </div>
 
-            {/* Right Card: Endpoint Video Encode Capabilities */}
+            {/* Right Card: Endpoint Video Codec Capabilities */}
             <div className="glass-card" id="device-video-encoders-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
                   <Activity size={18} color="var(--accent-success)" />
-                  <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>Endpoint Video Encode Capabilities</h4>
+                  <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>Endpoint Video Codec Capabilities</h4>
                 </div>
                 <span
                   className={`status-pill ${
@@ -571,9 +571,9 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
               </div>
 
               <div style={{ fontSize: '0.73rem', color: 'var(--text-dim)' }}>
-                Local remote-desktop encoder support reported by the native endpoint agent
+                Local remote-desktop encoder and decoder support reported by the native endpoint agent
                 {hwMediaCaps?.cpuCores ? ` (${hwMediaCaps.cpuCores} logical CPU cores)` : ''}.
-                {' '}VP9/AV1 hardware encode requires GPU silicon with VP9/AV1 encode support (e.g., Intel Arc / 12th+ Gen QSV, NVIDIA RTX 40+, AMD RDNA3+) or an optional software codec pack.
+                {' '}GPUs such as AMD RDNA 2 / Ryzen 7000 iGPUs support HW Decode for VP9/AV1 and HW Encode for H.264; software VP9/AV1 encode uses Windows MF extensions or an optional <code>ffmpeg</code> codec pack (<code>Settings → Hardware Acceleration</code>).
               </div>
 
               {(!hwMediaCaps?.videoEncoders?.length ||
@@ -595,7 +595,8 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
                 {(['h264', 'vp9', 'av1', 'jpeg'] as const).map((codec) => {
                   const codecLabel = codec === 'h264' ? 'H.264 (AVC)' : codec === 'vp9' ? 'VP9' : codec === 'av1' ? 'AV1' : 'JPEG';
-                  const matches = codec === 'jpeg' ? [] : (hwMediaCaps?.videoEncoders || []).filter((e) => e.codec === codec);
+                  const encMatches = codec === 'jpeg' ? [] : (hwMediaCaps?.videoEncoders || []).filter((e) => e.codec === codec);
+                  const decMatches = codec === 'jpeg' ? [] : (hwMediaCaps?.videoDecoders || []).filter((d) => d.codec === codec);
                   const formatBackend = (raw?: string) => {
                     const b = String(raw || '').toLowerCase();
                     if (b === 'nvenc' || b.includes('nvenc')) return 'NVENC';
@@ -603,6 +604,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                     if (b === 'qsv' || b.includes('qsv')) return 'Intel QSV';
                     if (b.includes('vaapi')) return 'VA-API';
                     if (b.includes('videotoolbox')) return 'VideoToolbox';
+                    if (b === 'ffmpeg' || b.includes('ffmpeg')) return 'FFmpeg';
                     if (b === 'mf_sw') return 'MF';
                     if (b === 'mf_hw') return 'MF HW';
                     return raw || '';
@@ -629,24 +631,41 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                           <span className="status-pill status-online" style={{ fontSize: '0.65rem', padding: '0.1rem 0.45rem' }}>
                             Built-in Baseline
                           </span>
-                        ) : matches.length > 0 ? (
-                          matches.map((m, mi) => {
-                            const bLabel = formatBackend(m.backend);
-                            return (
-                              <span
-                                key={`${codec}-${m.hw ? 'hw' : 'sw'}-${m.backend || mi}`}
-                                className={`status-pill ${m.hw ? 'status-online' : 'status-info'}`}
-                                style={{ fontSize: '0.65rem', padding: '0.1rem 0.45rem' }}
-                              >
-                                {m.hw ? 'HW' : 'SW'}
-                                {bLabel ? ` · ${bLabel}` : ''}
-                              </span>
-                            );
-                          })
                         ) : (
-                          <span className="status-pill status-offline" style={{ fontSize: '0.65rem', padding: '0.1rem 0.45rem' }}>
-                            Not Available
-                          </span>
+                          <>
+                            {encMatches.length > 0 ? (
+                              encMatches.map((m, mi) => {
+                                const bLabel = formatBackend(m.backend);
+                                return (
+                                  <span
+                                    key={`${codec}-enc-${m.hw ? 'hw' : 'sw'}-${m.backend || mi}`}
+                                    className={`status-pill ${m.hw ? 'status-online' : 'status-info'}`}
+                                    style={{ fontSize: '0.65rem', padding: '0.1rem 0.45rem' }}
+                                  >
+                                    Enc: {m.hw ? 'HW' : 'SW'}
+                                    {bLabel ? ` · ${bLabel}` : ''}
+                                  </span>
+                                );
+                              })
+                            ) : (
+                              <span className="status-pill status-offline" style={{ fontSize: '0.65rem', padding: '0.1rem 0.45rem' }}>
+                                Enc: None
+                              </span>
+                            )}
+                            {decMatches.map((d, di) => {
+                              const bLabel = formatBackend(d.backend);
+                              return (
+                                <span
+                                  key={`${codec}-dec-${d.hw ? 'hw' : 'sw'}-${d.backend || di}`}
+                                  className={`status-pill ${d.hw ? 'status-online' : 'status-info'}`}
+                                  style={{ fontSize: '0.65rem', padding: '0.1rem 0.45rem' }}
+                                >
+                                  Dec: {d.hw ? 'HW' : 'SW'}
+                                  {bLabel && bLabel !== 'MF' && bLabel !== 'MF HW' ? ` · ${bLabel}` : ''}
+                                </span>
+                              );
+                            })}
+                          </>
                         )}
                       </div>
                     </div>

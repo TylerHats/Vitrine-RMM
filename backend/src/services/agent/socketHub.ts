@@ -59,6 +59,7 @@ interface ConnectedAgentSession {
   protocolVersion: number;
   capabilities: Set<string>;
   videoEncoders: Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean; backend?: string }>;
+  videoDecoders: Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean; backend?: string }>;
   cpuCores: number;
   connectedAt: number;
   lastPongAt: number;
@@ -239,6 +240,7 @@ export class AgentSocketHub {
       if (!s) return null;
       return {
         videoEncoders: s.videoEncoders,
+        videoDecoders: s.videoDecoders,
         cpuCores: s.cpuCores
       };
     });
@@ -362,6 +364,7 @@ export class AgentSocketHub {
   public getAgentMediaInfo(deviceId: string): {
     online: boolean;
     videoEncoders: Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean; backend?: string }>;
+    videoDecoders: Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean; backend?: string }>;
     cpuCores: number;
   } | null {
     const sess = this.sessions.get(deviceId);
@@ -369,6 +372,7 @@ export class AgentSocketHub {
     return {
       online: true,
       videoEncoders: sess.videoEncoders,
+      videoDecoders: sess.videoDecoders,
       cpuCores: sess.cpuCores
     };
   }
@@ -879,6 +883,7 @@ export class AgentSocketHub {
       protocolVersion: Number(dev.agent_protocol_version || 2),
       capabilities: new Set<string>(),
       videoEncoders: [],
+      videoDecoders: [],
       cpuCores: Number((dev as any).cpu_cores || 0),
       connectedAt: Date.now(),
       lastPongAt: Date.now(),
@@ -1157,15 +1162,30 @@ export class AgentSocketHub {
               }
             }
           }
+          if (Array.isArray(msg.videoDecoders)) {
+            const parsedDecoders: Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean; backend?: string }> = [];
+            for (const entry of msg.videoDecoders.slice(0, 24)) {
+              if (!entry || typeof entry !== 'object') continue;
+              const c = String((entry as any).codec || '').trim().toLowerCase();
+              if (c !== 'h264' && c !== 'vp9' && c !== 'av1') continue;
+              const hw = Boolean((entry as any).hw);
+              const backend = typeof (entry as any).backend === 'string' ? (entry as any).backend.trim().slice(0, 24) : undefined;
+              parsedDecoders.push({ codec: c, hw, ...(backend ? { backend } : {}) });
+            }
+            if (parsedDecoders.length > 0) {
+              session.videoDecoders = parsedDecoders;
+            }
+          }
           try {
             let nextHwJson: string | null = null;
-            if (session.videoEncoders.length > 0 || session.cpuCores > 0) {
+            if (session.videoEncoders.length > 0 || session.videoDecoders.length > 0 || session.cpuCores > 0) {
               const curHwRow = db.prepare('SELECT hardware_details_json FROM devices WHERE id = ?').get(dev.id) as
                 | { hardware_details_json?: string | null }
                 | undefined;
               nextHwJson = mergeHardwareDetailsJson(curHwRow?.hardware_details_json || null, {
                 mediaCapabilities: {
                   videoEncoders: session.videoEncoders,
+                  videoDecoders: session.videoDecoders,
                   cpuCores: session.cpuCores,
                   probedAt: new Date().toISOString()
                 }

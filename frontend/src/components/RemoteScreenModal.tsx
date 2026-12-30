@@ -1272,6 +1272,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           nativeFramesRef.current = 0;
           fpsWindowCountRef.current = 0;
           setLiveFps(0);
+          setGhostWindows([]);
+          setGhostStartOpen(false);
           setPrivacyBlockInput(false);
           setPrivacyBlankScreen(false);
           setPrivacyHoldThemeInfo('');
@@ -1727,6 +1729,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           closeVideoDecoder();
           fpsWindowCountRef.current = 0;
           setLiveFps(0);
+          setGhostWindows([]);
+          setGhostStartOpen(false);
           setPrivacyBlockInput(false);
           setPrivacyBlankScreen(false);
           setPrivacyHoldThemeInfo('');
@@ -2262,7 +2266,16 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         {/* Live Native WSS Canvas & Intel AMT KVM Tunnel */}
         <div
           ref={viewerStageRef}
-          style={{ flex: 1, position: 'relative', background: '#070b14', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+          style={{
+            flex: 1,
+            minHeight: 0,
+            minWidth: 0,
+            position: 'relative',
+            background: '#070b14',
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden'
+          }}
         >
           {activeMode === 'amt_kvm' && effectiveConsentGranted && sessionNegotiated && (!sessionDescriptor?.consentRequired || Boolean(amtToken)) ? (
             <React.Suspense fallback={<div style={{ padding: '2rem', color: 'var(--text-dim)', textAlign: 'center' }}>Loading Intel AMT KVM console...</div>}>
@@ -2392,7 +2405,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                       type="button"
                       className={`btn-glass ${openPopover === 'quality' ? 'btn-primary' : ''}`}
                       style={{ padding: '0.22rem 0.52rem', fontSize: '0.71rem' }}
-                      onClick={() => setOpenPopover(openPopover === 'quality' ? null : 'quality')}
+                      onClick={() => {
+                        setGhostStartOpen(false);
+                        setOpenPopover(openPopover === 'quality' ? null : 'quality');
+                      }}
                       id="remote-quality-btn"
                     >
                       <Sliders size={12} />
@@ -2950,7 +2966,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                         className={`btn-glass ${openPopover === 'ghost_apps' ? 'btn-primary' : ''}`}
                         style={{ padding: '0.18rem 0.48rem', fontSize: '0.7rem' }}
                         disabled={isReadOnlyMode}
-                        onClick={() => setOpenPopover(openPopover === 'ghost_apps' ? null : 'ghost_apps')}
+                        onClick={() => {
+                          setGhostStartOpen(false);
+                          setOpenPopover(openPopover === 'ghost_apps' ? null : 'ghost_apps');
+                        }}
                       >
                         <span>More Tools</span>
                         <ChevronDown size={10} />
@@ -3025,10 +3044,12 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               <div
                 style={{
                   flex: 1,
+                  minHeight: 0,
+                  minWidth: 0,
                   display: 'flex',
                   alignItems: scaleMode === 'fit' ? 'center' : 'flex-start',
                   justifyContent: scaleMode === 'fit' ? 'center' : 'flex-start',
-                  overflow: 'auto',
+                  overflow: scaleMode === 'fit' ? 'hidden' : 'auto',
                   background: '#050811',
                   padding: '0.5rem'
                 }}
@@ -3039,7 +3060,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   id="vitrine-native-media-canvas"
                   style={{
                     ...(scaleMode === 'fit'
-                      ? { maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' as const }
+                      ? { maxWidth: '100%', maxHeight: '100%', width: 'auto', height: 'auto', objectFit: 'contain' as const }
                       : { width: `${frameStats.w}px`, height: `${frameStats.h}px`, maxWidth: 'none', maxHeight: 'none', flexShrink: 0 }),
                     borderRadius: '6px',
                     boxShadow: '0 8px 32px rgba(0, 0, 0, 0.7)',
@@ -3085,6 +3106,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   onMouseDown={(e) => {
                     if (isReadOnlyMode) return;
                     setOpenPopover(null);
+                    setGhostStartOpen(false);
                     canvasRef.current?.focus();
                     const { x, y } = mapCanvasCoords(e);
                     const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
@@ -3198,36 +3220,37 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   }}
                 />
               </div>
-              {activeMode === 'ghost' && !isReadOnlyMode && (
+              {activeMode === 'ghost' && (
                 <div
                   id="ghost-session-taskbar"
                   style={{
-                    height: '38px',
+                    height: '42px',
                     flexShrink: 0,
                     display: 'flex',
                     alignItems: 'center',
                     gap: '0.45rem',
-                    padding: '0 0.65rem',
+                    padding: '0 0.7rem',
                     background: 'rgba(10, 15, 28, 0.96)',
-                    borderTop: '1px solid rgba(148, 163, 184, 0.2)',
+                    borderTop: '1px solid rgba(56, 189, 248, 0.28)',
                     position: 'relative',
                     zIndex: 25
                   }}
                 >
                   <button
                     type="button"
+                    disabled={isReadOnlyMode}
                     className={`btn-glass ${ghostStartOpen ? 'btn-primary' : ''}`}
-                    style={{ fontSize: '0.73rem', padding: '0.24rem 0.65rem', flexShrink: 0 }}
+                    style={{ fontSize: '0.73rem', padding: '0.26rem 0.68rem', flexShrink: 0 }}
                     onClick={() => setGhostStartOpen((v) => !v)}
                   >
                     <Terminal size={13} /> Apps
                   </button>
-                  {ghostStartOpen && (
+                  {ghostStartOpen && !isReadOnlyMode && (
                     <div
                       style={{
                         position: 'absolute',
-                        bottom: '44px',
-                        left: '0.65rem',
+                        bottom: '48px',
+                        left: '0.7rem',
                         width: '220px',
                         background: 'rgba(15, 23, 42, 0.98)',
                         border: '1px solid rgba(56, 189, 248, 0.35)',
@@ -3240,17 +3263,25 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                         zIndex: 40
                       }}
                     >
-                      {[
-                        { label: 'Command Prompt', cmd: 'cmd.exe' },
-                        { label: 'PowerShell', cmd: 'powershell.exe' },
-                        { label: 'File Explorer', cmd: 'explorer.exe' },
-                        { label: 'Task Manager', cmd: 'taskmgr.exe' },
-                        { label: 'Registry Editor', cmd: 'regedit.exe' },
-                        { label: 'Control Panel', cmd: 'control.exe' },
-                        { label: 'Services', cmd: 'services.msc' },
-                        { label: 'Event Viewer', cmd: 'eventvwr.msc' },
-                        { label: 'Notepad', cmd: 'notepad.exe' }
-                      ].map((app) => (
+                      {(device.os_type === 'windows'
+                        ? [
+                            { label: 'Command Prompt', cmd: 'cmd.exe' },
+                            { label: 'PowerShell', cmd: 'powershell.exe' },
+                            { label: 'File Explorer', cmd: 'explorer.exe' },
+                            { label: 'Task Manager', cmd: 'taskmgr.exe' },
+                            { label: 'Registry Editor', cmd: 'regedit.exe' },
+                            { label: 'Control Panel', cmd: 'control.exe' },
+                            { label: 'Services', cmd: 'services.msc' },
+                            { label: 'Event Viewer', cmd: 'eventvwr.msc' },
+                            { label: 'Notepad', cmd: 'notepad.exe' }
+                          ]
+                        : [
+                            { label: 'Terminal', cmd: 'terminal' },
+                            { label: 'File Manager', cmd: 'file-manager' },
+                            { label: 'Settings', cmd: 'settings' },
+                            { label: 'System Monitor (htop)', cmd: 'htop' }
+                          ]
+                      ).map((app) => (
                         <button
                           key={app.cmd}
                           type="button"
@@ -3286,14 +3317,16 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                             alignItems: 'center',
                             borderRadius: '6px',
                             border: `1px solid ${win.active ? 'rgba(56, 189, 248, 0.55)' : 'rgba(148, 163, 184, 0.2)'}`,
+                            borderBottom: win.active ? '2px solid #38bdf8' : undefined,
                             background: win.active ? 'rgba(56, 189, 248, 0.16)' : 'rgba(30, 41, 59, 0.7)',
-                            maxWidth: '210px',
+                            maxWidth: '215px',
                             flexShrink: 0
                           }}
                         >
                           <button
                             type="button"
-                            title={win.title}
+                            disabled={isReadOnlyMode}
+                            title={`${win.title} — Click to focus / minimize`}
                             onClick={() => sendMediaControl({ type: 'ghost_focus_window', windowId: win.id })}
                             style={{
                               background: 'none',
@@ -3301,8 +3334,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                               color: win.minimized ? 'var(--text-muted)' : 'var(--text-main)',
                               fontStyle: win.minimized ? 'italic' : 'normal',
                               fontSize: '0.72rem',
-                              padding: '0.22rem 0.5rem',
-                              cursor: 'pointer',
+                              padding: '0.24rem 0.5rem',
+                              cursor: isReadOnlyMode ? 'default' : 'pointer',
                               whiteSpace: 'nowrap',
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
@@ -3313,6 +3346,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                           </button>
                           <button
                             type="button"
+                            disabled={isReadOnlyMode}
                             aria-label={`Close ${win.title}`}
                             title={`Close ${win.title}`}
                             onClick={() => sendMediaControl({ type: 'ghost_close_window', windowId: win.id })}
@@ -3321,8 +3355,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                               border: 'none',
                               color: 'var(--text-dim)',
                               fontSize: '0.78rem',
-                              padding: '0.18rem 0.4rem 0.18rem 0.1rem',
-                              cursor: 'pointer',
+                              padding: '0.2rem 0.42rem 0.2rem 0.1rem',
+                              cursor: isReadOnlyMode ? 'default' : 'pointer',
                               lineHeight: 1
                             }}
                           >
@@ -3333,7 +3367,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     )}
                   </div>
                   <span style={{ fontSize: '0.69rem', color: 'var(--secondary)', whiteSpace: 'nowrap', flexShrink: 0 }}>
-                    Isolated Ghost Desktop
+                    {isReadOnlyMode ? 'Ghost Desktop (View Only)' : 'Isolated Ghost Desktop'}
                   </span>
                 </div>
               )}

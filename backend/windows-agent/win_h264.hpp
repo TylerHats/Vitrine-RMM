@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -29,11 +30,18 @@ enum class VideoCodec : int {
 struct VideoEncoderCap {
   std::string codec;    // "h264" | "vp9" | "av1"
   bool hw = false;
-  std::string backend;  // "mf_hw" | "mf_sw" | "nvenc" | "amf" | "qsv" | "software"
+  std::string backend;  // "mf_hw" | "mf_sw" | "nvenc" | "amf" | "qsv" | "ffmpeg" | "software"
+};
+
+struct VideoDecoderCap {
+  std::string codec;    // "h264" | "vp9" | "av1"
+  bool hw = false;
+  std::string backend;  // "mf_hw" | "mf_sw" | "nvenc" | "amf" | "qsv"
 };
 
 // Inline GUID definitions avoid linking -lmfuuid or -lole32 statically, preserving headless Server Core compatibility
 static const GUID kClsidCmsH264EncoderMft = {0x6ca50344, 0x051a, 0x4ded, {0x97, 0x79, 0xa4, 0x33, 0x05, 0x16, 0x5e, 0x35}};
+static const GUID kMftCategoryVideoDecoder = {0xd6c02d4b, 0x6833, 0x45b4, {0x97, 0x1a, 0x05, 0xa4, 0xb0, 0x4b, 0xab, 0x91}};
 static const GUID kMftCategoryVideoEncoder = {0xf79eac7d, 0xe545, 0x4387, {0xbd, 0xee, 0xd6, 0x47, 0xd7, 0xbd, 0xe4, 0x2a}};
 static const GUID kIidImfTransform = {0xbf94c121, 0x5b05, 0x4e6f, {0x80, 0x00, 0xba, 0x59, 0x89, 0x61, 0x41, 0x4d}};
 static const GUID kIidImfMediaEventGenerator = {0x2cd0bd52, 0xbcd5, 0x4b89, {0xb6, 0x2c, 0xea, 0xdc, 0x0c, 0x03, 0x1e, 0x7d}};
@@ -205,7 +213,13 @@ inline std::string classifyHwMftBackend(IMFActivate* act, bool* outIsSoftwareNam
   return "mf_hw";
 }
 
-inline bool enumHardwareActivates(DynamicMfApi& api, VideoCodec codec, IMFActivate*** outAct, UINT32* outCount) {
+inline bool enumHardwareActivatesByCategory(
+    DynamicMfApi& api,
+    const GUID& category,
+    UINT32 extraFlags,
+    VideoCodec codec,
+    IMFActivate*** outAct,
+    UINT32* outCount) {
   if (!outAct || !outCount) return false;
   *outAct = nullptr;
   *outCount = 0;
@@ -215,8 +229,8 @@ inline bool enumHardwareActivates(DynamicMfApi& api, VideoCodec codec, IMFActiva
   UINT32 count = 0;
   // Use MFT_ENUM_FLAG_HARDWARE only (omit MFT_ENUM_FLAG_ASYNCMFT so async SW MFTs are never mistaken for HW)
   HRESULT hr = api.pMFTEnumEx(
-      kMftCategoryVideoEncoder,
-      MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+      category,
+      MFT_ENUM_FLAG_HARDWARE | extraFlags | MFT_ENUM_FLAG_SORTANDFILTER,
       nullptr,
       &outInfo,
       &ppAct,
@@ -232,13 +246,49 @@ inline bool enumHardwareActivates(DynamicMfApi& api, VideoCodec codec, IMFActiva
     }
     // Retry without SORTANDFILTER in case Session 0 DXGI filtering hid registered HW MFTs
     hr = api.pMFTEnumEx(
-        kMftCategoryVideoEncoder,
-        MFT_ENUM_FLAG_HARDWARE,
+        category,
+        MFT_ENUM_FLAG_HARDWARE | extraFlags,
         nullptr,
         &outInfo,
         &ppAct,
         &count);
   }
+  if (SUCCEEDED(hr) && count > 0 && ppAct) {
+    *outAct = ppAct;
+    *outCount = count;
+    return true;
+  }
+  if (ppAct) {
+    for (UINT32 i = 0; i < count; ++i) {
+      if (ppAct[i]) ppAct[i]->Release();
+    }
+    api.pCoTaskMemFree(ppAct);
+  }
+  return false;
+}
+
+inline bool enumHardwareActivates(DynamicMfApi& api, VideoCodec codec, IMFActivate*** outAct, UINT32* outCount) {
+  return enumHardwareActivatesByCategory(
+      api, kMftCategoryVideoEncoder, MFT_ENUM_FLAG_TRANSCODE_ONLY, codec, outAct, outCount);
+}
+
+inline bool enumSoftwareActivates(
+    DynamicMfApi& api,
+    const GUID& category,
+    VideoCodec codec,
+    IMFActivate*** outAct,
+    UINT32* outCount) {
+  if (!outAct || !outCount) return false;
+  *outAct = nullptr;
+  *outCount = 0;
+  if (!api.pMFTEnumEx || !api.pCoTaskMemFree) return false;
+  MFT_REGISTER_TYPE_INFO outInfo{kMfMediaTypeVideo, codecSubtypeGuid(codec)};
+  IMFActivate** ppAct = nullptr;
+  UINT32 count = 0;
+  const UINT32 swFlags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT |
+                         MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_TRANSCODE_ONLY |
+                         MFT_ENUM_FLAG_SORTANDFILTER;
+  HRESULT hr = api.pMFTEnumEx(category, swFlags, nullptr, &outInfo, &ppAct, &count);
   if (SUCCEEDED(hr) && count > 0 && ppAct) {
     *outAct = ppAct;
     *outCount = count;
@@ -282,9 +332,186 @@ inline bool hasHardwareMftForCodec(VideoCodec codec, std::string* outBackend = n
   return found;
 }
 
+inline bool hasSoftwareMftForCodec(VideoCodec codec) {
+  DynamicMfApi& api = getDynamicMfApi();
+  if (!api.load() || !api.pMFTEnumEx || !api.pCoTaskMemFree) return false;
+  IMFActivate** ppAct = nullptr;
+  UINT32 count = 0;
+  bool usable = false;
+  if (enumSoftwareActivates(api, kMftCategoryVideoEncoder, codec, &ppAct, &count)) {
+    for (UINT32 i = 0; i < count; ++i) {
+      if (!ppAct[i]) continue;
+      IMFTransform* testMft = nullptr;
+      // Verify ActivateObject succeeds so inaccessible Store-packaged MFTs are not falsely advertised
+      if (SUCCEEDED(ppAct[i]->ActivateObject(kIidImfTransform, reinterpret_cast<void**>(&testMft))) && testMft) {
+        usable = true;
+        testMft->Release();
+        break;
+      }
+    }
+    for (UINT32 i = 0; i < count; ++i) {
+      if (ppAct[i]) ppAct[i]->Release();
+    }
+    api.pCoTaskMemFree(ppAct);
+  }
+  return usable;
+}
+
+inline std::vector<VideoDecoderCap> enumWindowsVideoDecoders() {
+  std::vector<VideoDecoderCap> out;
+  DynamicMfApi& api = getDynamicMfApi();
+  if (!api.load()) return out;
+  HRESULT coHr = api.pCoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  bool didCom = SUCCEEDED(coHr);
+  if (SUCCEEDED(api.pMFStartup(MF_VERSION, 1))) {
+    for (VideoCodec vc : {VideoCodec::H264, VideoCodec::VP9, VideoCodec::AV1}) {
+      const std::string cName = codecNameFromEnum(vc);
+      IMFActivate** ppHw = nullptr;
+      UINT32 hwCount = 0;
+      bool foundHw = false;
+      std::string bestBackend = "mf_hw";
+      if (enumHardwareActivatesByCategory(api, kMftCategoryVideoDecoder, 0, vc, &ppHw, &hwCount)) {
+        for (UINT32 i = 0; i < hwCount; ++i) {
+          if (!ppHw[i]) continue;
+          bool isSwName = false;
+          std::string candBackend = classifyHwMftBackend(ppHw[i], &isSwName);
+          if (isSwName) continue;
+          if (!foundHw) {
+            foundHw = true;
+            bestBackend = candBackend;
+          } else if (bestBackend == "mf_hw" && candBackend != "mf_hw") {
+            bestBackend = candBackend;
+          }
+        }
+        for (UINT32 i = 0; i < hwCount; ++i) {
+          if (ppHw[i]) ppHw[i]->Release();
+        }
+        api.pCoTaskMemFree(ppHw);
+      }
+      if (foundHw) {
+        out.push_back({cName, true, bestBackend});
+      }
+
+      IMFActivate** ppSw = nullptr;
+      UINT32 swCount = 0;
+      if (enumSoftwareActivates(api, kMftCategoryVideoDecoder, vc, &ppSw, &swCount)) {
+        out.push_back({cName, false, "mf_sw"});
+        for (UINT32 i = 0; i < swCount; ++i) {
+          if (ppSw[i]) ppSw[i]->Release();
+        }
+        api.pCoTaskMemFree(ppSw);
+      }
+    }
+    api.pMFShutdown();
+  }
+  if (didCom && api.pCoUninitialize) api.pCoUninitialize();
+  return out;
+}
+
+inline std::wstring findWindowsFfmpegPath(const std::wstring& selfDir) {
+  auto isValidFile = [](const std::wstring& p) -> bool {
+    DWORD attr = GetFileAttributesW(p.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+  };
+  if (!selfDir.empty()) {
+    std::wstring base = selfDir;
+    while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
+    std::wstring c1 = base + L"\\codecs\\ffmpeg.exe";
+    if (isValidFile(c1)) return c1;
+    std::wstring c2 = base + L"\\ffmpeg.exe";
+    if (isValidFile(c2)) return c2;
+  }
+  wchar_t foundBuf[MAX_PATH]{};
+  DWORD fLen = SearchPathW(nullptr, L"ffmpeg.exe", nullptr, MAX_PATH, foundBuf, nullptr);
+  if (fLen > 0 && fLen < MAX_PATH && isValidFile(foundBuf)) {
+    return std::wstring(foundBuf, fLen);
+  }
+  return L"";
+}
+
+inline DWORD runHiddenCaptureWin(const std::wstring& cmdLine, DWORD timeoutMs, std::string& outStdout) {
+  outStdout.clear();
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = TRUE;
+  HANDLE hRead = nullptr, hWrite = nullptr;
+  if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return 0xFFFFFFFFu;
+  SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+  HANDLE hNull = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  si.hStdInput = hNull != INVALID_HANDLE_VALUE ? hNull : nullptr;
+  si.hStdOutput = hWrite;
+  si.hStdError = hNull != INVALID_HANDLE_VALUE ? hNull : nullptr;
+
+  std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+  cmdBuf.push_back(L'\0');
+  PROCESS_INFORMATION pi{};
+  BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+  CloseHandle(hWrite);
+  if (hNull != INVALID_HANDLE_VALUE) CloseHandle(hNull);
+  if (!ok) {
+    CloseHandle(hRead);
+    return 0xFFFFFFFFu;
+  }
+
+  DWORD startTick = GetTickCount();
+  char buf[4096];
+  while (true) {
+    DWORD avail = 0;
+    if (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+      DWORD toRead = std::min<DWORD>(avail, sizeof(buf));
+      DWORD got = 0;
+      if (ReadFile(hRead, buf, toRead, &got, nullptr) && got > 0) {
+        if (outStdout.size() < 262144) outStdout.append(buf, got);
+      }
+      continue;
+    }
+    if (WaitForSingleObject(pi.hProcess, 15) == WAIT_OBJECT_0) {
+      while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+        DWORD toRead = std::min<DWORD>(avail, sizeof(buf));
+        DWORD got = 0;
+        if (!ReadFile(hRead, buf, toRead, &got, nullptr) || got == 0) break;
+        if (outStdout.size() < 262144) outStdout.append(buf, got);
+      }
+      break;
+    }
+    if (GetTickCount() - startTick >= timeoutMs) {
+      TerminateProcess(pi.hProcess, 1);
+      WaitForSingleObject(pi.hProcess, 500);
+      CloseHandle(hRead);
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+      return 0xFFFFFFFFu;
+    }
+  }
+  DWORD exitCode = 1;
+  GetExitCodeProcess(pi.hProcess, &exitCode);
+  CloseHandle(hRead);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return exitCode;
+}
+
+inline bool hasFfmpegEncoderListed(const std::string& encOut, const char* name) {
+  return encOut.find(std::string(" ") + name + " ") != std::string::npos;
+}
+
+struct FfmpegWinEncSpec {
+  const char* codec;
+  const char* ffName;
+  bool hw;
+  const char* backend;
+};
+
 inline std::vector<VideoEncoderCap> enumWindowsVideoEncoders(const std::wstring& selfDir = L"") {
-  (void)selfDir;
   std::vector<VideoEncoderCap> out;
+  bool hasHwVp9 = false, hasHwAv1 = false;
+  bool hasSwVp9 = false, hasSwAv1 = false;
+
   DynamicMfApi& api = getDynamicMfApi();
   if (api.load()) {
     HRESULT coHr = api.pCoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -294,6 +521,8 @@ inline std::vector<VideoEncoderCap> enumWindowsVideoEncoders(const std::wstring&
         std::string backend = "mf_hw";
         if (hasHardwareMftForCodec(vc, &backend)) {
           out.push_back({codecNameFromEnum(vc), true, backend});
+          if (vc == VideoCodec::VP9) hasHwVp9 = true;
+          if (vc == VideoCodec::AV1) hasHwAv1 = true;
         }
       }
       IMFTransform* mft = nullptr;
@@ -301,12 +530,344 @@ inline std::vector<VideoEncoderCap> enumWindowsVideoEncoders(const std::wstring&
         out.push_back({"h264", false, "mf_sw"});
         mft->Release();
       }
+      for (VideoCodec vc : {VideoCodec::VP9, VideoCodec::AV1}) {
+        if (hasSoftwareMftForCodec(vc)) {
+          out.push_back({codecNameFromEnum(vc), false, "mf_sw"});
+          if (vc == VideoCodec::VP9) hasSwVp9 = true;
+          if (vc == VideoCodec::AV1) hasSwAv1 = true;
+        }
+      }
       api.pMFShutdown();
     }
     if (didCom && api.pCoUninitialize) api.pCoUninitialize();
   }
+
+  std::wstring ffPath = findWindowsFfmpegPath(selfDir);
+  if (!ffPath.empty()) {
+    std::string encList;
+    std::wstring listCmd = L"\"" + ffPath + L"\" -hide_banner -encoders";
+    if (runHiddenCaptureWin(listCmd, 3000, encList) == 0 && !encList.empty()) {
+      SYSTEM_INFO si{};
+      GetSystemInfo(&si);
+      DWORD cpuCores = si.dwNumberOfProcessors > 0 ? si.dwNumberOfProcessors : 1;
+      auto testFfHw = [&](const char* ffName) -> bool {
+        if (!hasFfmpegEncoderListed(encList, ffName)) return false;
+        std::wstring wEnc(ffName, ffName + std::strlen(ffName));
+        std::string dummy;
+        std::wstring testCmd = L"\"" + ffPath + L"\" -hide_banner -loglevel error -f lavfi -i color=c=black:s=64x64:d=0.1 -frames:v 1 -pix_fmt nv12 -c:v " + wEnc + L" -f null -";
+        return runHiddenCaptureWin(testCmd, 3500, dummy) == 0;
+      };
+      if (!hasHwVp9 && testFfHw("vp9_qsv")) {
+        out.push_back({"vp9", true, "qsv"});
+        hasHwVp9 = true;
+      }
+      if (!hasHwAv1) {
+        if (testFfHw("av1_nvenc")) {
+          out.push_back({"av1", true, "nvenc"});
+          hasHwAv1 = true;
+        } else if (testFfHw("av1_amf")) {
+          out.push_back({"av1", true, "amf"});
+          hasHwAv1 = true;
+        } else if (testFfHw("av1_qsv")) {
+          out.push_back({"av1", true, "qsv"});
+          hasHwAv1 = true;
+        }
+      }
+      if (!hasSwVp9 && hasFfmpegEncoderListed(encList, "libvpx-vp9")) {
+        out.push_back({"vp9", false, "ffmpeg"});
+      }
+      if (!hasSwAv1 && cpuCores >= 4 && hasFfmpegEncoderListed(encList, "libsvtav1")) {
+        out.push_back({"av1", false, "ffmpeg"});
+      }
+    }
+  }
   return out;
 }
+
+class WinFfmpegPipeEncoder {
+ public:
+  std::string lastError;
+  WinFfmpegPipeEncoder() {
+    InitializeCriticalSection(&queueCs);
+    hFrameEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  }
+  ~WinFfmpegPipeEncoder() {
+    shutdown();
+    if (hFrameEvent) CloseHandle(hFrameEvent);
+    DeleteCriticalSection(&queueCs);
+  }
+  WinFfmpegPipeEncoder(const WinFfmpegPipeEncoder&) = delete;
+  WinFfmpegPipeEncoder& operator=(const WinFfmpegPipeEncoder&) = delete;
+
+  bool isHardwareAccelerated() const { return activeHw; }
+
+  bool encodeBgra(
+      const std::wstring& selfDir,
+      VideoCodec codec,
+      const uint8_t* bgra,
+      int width,
+      int height,
+      int stride,
+      int fps,
+      int bitrateBps,
+      bool forceKeyframe,
+      std::vector<EncodedH264Sample>& outSamples) {
+    outSamples.clear();
+    if (codec != VideoCodec::VP9 && codec != VideoCodec::AV1) return false;
+    width = std::max(16, width & ~1);
+    height = std::max(16, height & ~1);
+    fps = std::max(2, std::min(30, fps));
+    int meanKbps = std::clamp(bitrateBps / 1000, 300, 8000);
+
+    bool needRestart = forceKeyframe || !hProc || activeCodec != codec ||
+                       curWidth != width || curHeight != height || curFps != fps ||
+                       std::abs(curKbps - meanKbps) > 400;
+    if (needRestart) {
+      if (!start(selfDir, codec, width, height, fps, meanKbps)) return false;
+    }
+
+    const size_t rowBytes = static_cast<size_t>(width) * 4u;
+    if (stride == static_cast<int>(rowBytes)) {
+      DWORD written = 0;
+      if (!WriteFile(hStdinWrite, bgra, static_cast<DWORD>(rowBytes * static_cast<size_t>(height)), &written, nullptr) ||
+          written != static_cast<DWORD>(rowBytes * static_cast<size_t>(height))) {
+        lastError = "ffmpeg stdin write failed";
+        shutdown();
+        return false;
+      }
+    } else {
+      for (int y = 0; y < height; ++y) {
+        DWORD written = 0;
+        if (!WriteFile(hStdinWrite, bgra + static_cast<size_t>(y) * static_cast<size_t>(stride), static_cast<DWORD>(rowBytes), &written, nullptr) ||
+            written != static_cast<DWORD>(rowBytes)) {
+          lastError = "ffmpeg stdin row write failed";
+          shutdown();
+          return false;
+        }
+      }
+    }
+    ++sentFrames;
+
+    DWORD waitMs = (sentFrames <= 2) ? 450 : 45;
+    WaitForSingleObject(hFrameEvent, waitMs);
+    EnterCriticalSection(&queueCs);
+    while (!frameQueue.empty()) {
+      outSamples.push_back(std::move(frameQueue.front()));
+      frameQueue.pop_front();
+    }
+    LeaveCriticalSection(&queueCs);
+    return true;
+  }
+
+  void shutdown() {
+    InterlockedExchange(&stopReader, 1);
+    if (hStdinWrite != INVALID_HANDLE_VALUE) {
+      CloseHandle(hStdinWrite);
+      hStdinWrite = INVALID_HANDLE_VALUE;
+    }
+    if (hProc) {
+      if (WaitForSingleObject(hProc, 150) == WAIT_TIMEOUT) {
+        TerminateProcess(hProc, 0);
+        WaitForSingleObject(hProc, 300);
+      }
+      CloseHandle(hProc);
+      hProc = nullptr;
+    }
+    if (hStdoutRead != INVALID_HANDLE_VALUE) {
+      CloseHandle(hStdoutRead);
+      hStdoutRead = INVALID_HANDLE_VALUE;
+    }
+    if (hReader) {
+      WaitForSingleObject(hReader, 500);
+      CloseHandle(hReader);
+      hReader = nullptr;
+    }
+    EnterCriticalSection(&queueCs);
+    frameQueue.clear();
+    LeaveCriticalSection(&queueCs);
+    activeHw = false;
+    curWidth = 0;
+    curHeight = 0;
+    sentFrames = 0;
+  }
+
+ private:
+  CRITICAL_SECTION queueCs{};
+  HANDLE hFrameEvent = nullptr;
+  HANDLE hProc = nullptr;
+  HANDLE hStdinWrite = INVALID_HANDLE_VALUE;
+  HANDLE hStdoutRead = INVALID_HANDLE_VALUE;
+  HANDLE hReader = nullptr;
+  volatile LONG stopReader = 0;
+  std::deque<EncodedH264Sample> frameQueue;
+  VideoCodec activeCodec = VideoCodec::VP9;
+  bool activeHw = false;
+  int curWidth = 0;
+  int curHeight = 0;
+  int curFps = 12;
+  int curKbps = 1500;
+  int curGop = 180;
+  uint64_t sentFrames = 0;
+
+  static uint32_t readLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+  }
+
+  static DWORD WINAPI readerThreadProc(LPVOID param) {
+    auto* self = static_cast<WinFfmpegPipeEncoder*>(param);
+    std::vector<uint8_t> buf;
+    buf.reserve(256 * 1024);
+    uint8_t chunk[32768];
+    bool headerRead = false;
+    uint64_t frameIdx = 0;
+    while (InterlockedCompareExchange(&self->stopReader, 0, 0) == 0 && self->hStdoutRead != INVALID_HANDLE_VALUE) {
+      DWORD got = 0;
+      if (!ReadFile(self->hStdoutRead, chunk, sizeof(chunk), &got, nullptr) || got == 0) break;
+      if (buf.size() + got > 16u * 1024u * 1024u) break;
+      buf.insert(buf.end(), chunk, chunk + got);
+      if (!headerRead) {
+        if (buf.size() < 32) continue;
+        buf.erase(buf.begin(), buf.begin() + 32);
+        headerRead = true;
+      }
+      while (buf.size() >= 12) {
+        uint32_t frameSz = readLe32(buf.data());
+        if (frameSz == 0 || frameSz > 8u * 1024u * 1024u) {
+          buf.clear();
+          break;
+        }
+        if (buf.size() < 12u + frameSz) break;
+        EncodedH264Sample smp;
+        smp.codec = self->activeCodec;
+        smp.isHardware = self->activeHw;
+        smp.isKeyframe = (frameIdx == 0) || (self->curGop > 0 && (frameIdx % static_cast<uint64_t>(self->curGop)) == 0);
+        smp.annexB.assign(buf.begin() + 12, buf.begin() + 12 + frameSz);
+        buf.erase(buf.begin(), buf.begin() + 12 + frameSz);
+        ++frameIdx;
+        EnterCriticalSection(&self->queueCs);
+        if (self->frameQueue.size() < 16) {
+          self->frameQueue.push_back(std::move(smp));
+        }
+        LeaveCriticalSection(&self->queueCs);
+        if (self->hFrameEvent) SetEvent(self->hFrameEvent);
+      }
+    }
+    return 0;
+  }
+
+  bool start(const std::wstring& selfDir, VideoCodec codec, int w, int h, int fps, int kbps) {
+    shutdown();
+    std::wstring ffPath = findWindowsFfmpegPath(selfDir);
+    if (ffPath.empty()) {
+      lastError = "No optional ffmpeg.exe codec pack installed";
+      return false;
+    }
+    std::string encList;
+    if (runHiddenCaptureWin(L"\"" + ffPath + L"\" -hide_banner -encoders", 3000, encList) != 0) {
+      lastError = "ffmpeg -encoders failed";
+      return false;
+    }
+    std::string chosenEnc;
+    bool isHw = false;
+    auto probeEnc = [&](const char* name) -> bool {
+      if (!hasFfmpegEncoderListed(encList, name)) return false;
+      std::wstring wEnc(name, name + std::strlen(name));
+      std::string dummy;
+      std::wstring cmd = L"\"" + ffPath + L"\" -hide_banner -loglevel error -f lavfi -i color=c=black:s=64x64:d=0.1 -frames:v 1 -pix_fmt nv12 -c:v " + wEnc + L" -f null -";
+      return runHiddenCaptureWin(cmd, 3500, dummy) == 0;
+    };
+    if (codec == VideoCodec::VP9) {
+      if (probeEnc("vp9_qsv")) { chosenEnc = "vp9_qsv"; isHw = true; }
+      else if (hasFfmpegEncoderListed(encList, "libvpx-vp9")) { chosenEnc = "libvpx-vp9"; }
+    } else if (codec == VideoCodec::AV1) {
+      if (probeEnc("av1_nvenc")) { chosenEnc = "av1_nvenc"; isHw = true; }
+      else if (probeEnc("av1_amf")) { chosenEnc = "av1_amf"; isHw = true; }
+      else if (probeEnc("av1_qsv")) { chosenEnc = "av1_qsv"; isHw = true; }
+      else if (hasFfmpegEncoderListed(encList, "libsvtav1")) { chosenEnc = "libsvtav1"; }
+    }
+    if (chosenEnc.empty()) {
+      lastError = std::string("ffmpeg codec pack lacks encoder for ") + codecNameFromEnum(codec);
+      return false;
+    }
+
+    auto intToWstr = [](int v) -> std::wstring {
+      char nb[32]{};
+      std::snprintf(nb, sizeof(nb), "%d", v);
+      std::wstring ws;
+      for (const char* p = nb; *p; ++p) ws.push_back(static_cast<wchar_t>(*p));
+      return ws;
+    };
+    int gop = std::clamp(fps * 15, 60, 450);
+    std::wstring wEnc(chosenEnc.begin(), chosenEnc.end());
+    std::wstring cmd = L"\"" + ffPath + L"\" -hide_banner -loglevel error"
+        L" -f rawvideo -pix_fmt bgra -s " + intToWstr(w) + L"x" + intToWstr(h) +
+        L" -r " + intToWstr(fps) + L" -i pipe:0";
+    if (chosenEnc == "libvpx-vp9") {
+      cmd += L" -pix_fmt yuv420p -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -row-mt 1 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop);
+    } else if (chosenEnc == "libsvtav1") {
+      cmd += L" -pix_fmt yuv420p -c:v libsvtav1 -preset 10 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop);
+    } else {
+      cmd += L" -pix_fmt nv12 -c:v " + wEnc + L" -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop);
+    }
+    cmd += L" -f ivf pipe:1";
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE inRd = nullptr, inWr = nullptr, outRd = nullptr, outWr = nullptr;
+    if (!CreatePipe(&inRd, &inWr, &sa, 0) || !CreatePipe(&outRd, &outWr, &sa, 0)) {
+      if (inRd) CloseHandle(inRd);
+      if (inWr) CloseHandle(inWr);
+      if (outRd) CloseHandle(outRd);
+      if (outWr) CloseHandle(outWr);
+      lastError = "CreatePipe failed for ffmpeg encoder";
+      return false;
+    }
+    SetHandleInformation(inWr, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(outRd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE hNull = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = inRd;
+    si.hStdOutput = outWr;
+    si.hStdError = hNull != INVALID_HANDLE_VALUE ? hNull : nullptr;
+
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(inRd);
+    CloseHandle(outWr);
+    if (hNull != INVALID_HANDLE_VALUE) CloseHandle(hNull);
+    if (!ok) {
+      CloseHandle(inWr);
+      CloseHandle(outRd);
+      lastError = "Failed spawning ffmpeg encoder";
+      return false;
+    }
+    CloseHandle(pi.hThread);
+    hProc = pi.hProcess;
+    hStdinWrite = inWr;
+    hStdoutRead = outRd;
+    activeCodec = codec;
+    activeHw = isHw;
+    curWidth = w;
+    curHeight = h;
+    curFps = fps;
+    curKbps = kbps;
+    curGop = gop;
+    sentFrames = 0;
+    InterlockedExchange(&stopReader, 0);
+    hReader = CreateThread(nullptr, 0, readerThreadProc, this, 0, nullptr);
+    return true;
+  }
+};
 
 class WinH264Encoder {
  public:
@@ -322,6 +883,8 @@ class WinH264Encoder {
     std::snprintf(buf, sizeof(buf), "%s failed hr=0x%08lX", step, static_cast<unsigned long>(hr));
     return std::string(buf);
   }
+
+  void setSelfDir(const std::wstring& dir) { selfDir = dir; }
 
   void setCodec(VideoCodec codec) {
     if (requestedCodec != codec) {
@@ -341,6 +904,9 @@ class WinH264Encoder {
     int peakBps = (maxBitrateBps > meanBps)
         ? std::clamp(maxBitrateBps, meanBps + 250000, 14000000)
         : std::clamp(static_cast<int>(meanBps * 2.2), meanBps + 250000, 14000000);
+    if (usingFfmpegPipe && activeCodec == requestedCodec) {
+      return true;
+    }
     if (initialized && activeCodec == requestedCodec && curWidth == width && curHeight == height && curFps == fps &&
         std::abs(curBitrate - meanBps) < 300000 && std::abs(curMaxBitrate - peakBps) < 500000) {
       return true;
@@ -427,22 +993,72 @@ class WinH264Encoder {
 
     if (!createdHw) {
       if (requestedCodec != VideoCodec::H264) {
-        lastError = std::string("No hardware Media Foundation encoder available for ") + codecNameFromEnum(requestedCodec);
-        shutdown();
-        return false;
+        // Try registered software Media Foundation encoder MFT (e.g., VP9 Video Extensions)
+        bool createdSwMft = false;
+        if (api.pMFTEnumEx && api.pCoTaskMemFree) {
+          IMFActivate** ppSw = nullptr;
+          UINT32 swCount = 0;
+          if (enumSoftwareActivates(api, kMftCategoryVideoEncoder, requestedCodec, &ppSw, &swCount)) {
+            for (UINT32 i = 0; i < swCount; ++i) {
+              if (!ppSw[i]) continue;
+              IMFTransform* cand = nullptr;
+              if (SUCCEEDED(ppSw[i]->ActivateObject(kIidImfTransform, reinterpret_cast<void**>(&cand))) && cand) {
+                IMFAttributes* attrs = nullptr;
+                bool isAsync = false;
+                if (SUCCEEDED(cand->GetAttributes(&attrs)) && attrs) {
+                  UINT32 asyncFlag = 0;
+                  if (SUCCEEDED(attrs->GetUINT32(kMfTransformAsync, &asyncFlag)) && asyncFlag != 0) {
+                    isAsync = true;
+                    attrs->SetUINT32(kMfTransformAsyncUnlock, 1);
+                  }
+                  attrs->Release();
+                }
+                if (configureTransform(api, cand, requestedCodec, width, height, fps, meanBps, peakBps)) {
+                  encoder = cand;
+                  activeHardware = false;
+                  activeCodec = requestedCodec;
+                  if (isAsync) {
+                    cand->QueryInterface(kIidImfMediaEventGenerator, reinterpret_cast<void**>(&eventGen));
+                  }
+                  createdSwMft = true;
+                  break;
+                }
+                cand->Release();
+              }
+            }
+            for (UINT32 i = 0; i < swCount; ++i) {
+              if (ppSw[i]) ppSw[i]->Release();
+            }
+            api.pCoTaskMemFree(ppSw);
+          }
+        }
+        if (!createdSwMft) {
+          if (!findWindowsFfmpegPath(selfDir).empty()) {
+            // Hand off to optional ffmpeg.exe codec-pack pipe encoder for VP9/AV1
+            shutdown();
+            usingFfmpegPipe = true;
+            activeCodec = requestedCodec;
+            activeHardware = false;
+            return true;
+          }
+          lastError = std::string("No encoder available for ") + codecNameFromEnum(requestedCodec);
+          shutdown();
+          return false;
+        }
+      } else {
+        HRESULT coMftHr = api.pCoCreateInstance(kClsidCmsH264EncoderMft, nullptr, CLSCTX_INPROC_SERVER, kIidImfTransform, reinterpret_cast<void**>(&encoder));
+        if (FAILED(coMftHr) || !encoder) {
+          lastError = fmtHr("CoCreateInstance", coMftHr);
+          shutdown();
+          return false;
+        }
+        if (!configureTransform(api, encoder, VideoCodec::H264, width, height, fps, meanBps, peakBps)) {
+          shutdown();
+          return false;
+        }
+        activeHardware = false;
+        activeCodec = VideoCodec::H264;
       }
-      HRESULT coMftHr = api.pCoCreateInstance(kClsidCmsH264EncoderMft, nullptr, CLSCTX_INPROC_SERVER, kIidImfTransform, reinterpret_cast<void**>(&encoder));
-      if (FAILED(coMftHr) || !encoder) {
-        lastError = fmtHr("CoCreateInstance", coMftHr);
-        shutdown();
-        return false;
-      }
-      if (!configureTransform(api, encoder, VideoCodec::H264, width, height, fps, meanBps, peakBps)) {
-        shutdown();
-        return false;
-      }
-      activeHardware = false;
-      activeCodec = VideoCodec::H264;
     }
 
     encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -487,6 +1103,17 @@ class WinH264Encoder {
     outSamples.clear();
     if (!bgra || width < 16 || height < 16 || stride < (width & ~1) * 4) return false;
     if (!ensureInitialized(width, height, fps, bitrateBps, maxBitrateBps)) return false;
+
+    if (usingFfmpegPipe) {
+      bool okFf = ffmpegPipe.encodeBgra(selfDir, requestedCodec, bgra, width, height, stride, fps, bitrateBps, forceKeyframe, outSamples);
+      if (!okFf) {
+        lastError = ffmpegPipe.lastError;
+        usingFfmpegPipe = false;
+        return false;
+      }
+      activeHardware = ffmpegPipe.isHardwareAccelerated();
+      return true;
+    }
 
     if (forceKeyframe) {
       requestKeyFrame();
@@ -613,6 +1240,8 @@ class WinH264Encoder {
   }
 
   void shutdown() {
+    ffmpegPipe.shutdown();
+    usingFfmpegPipe = false;
     DynamicMfApi& api = getDynamicMfApi();
     if (eventGen) {
       eventGen->Release();
@@ -641,6 +1270,9 @@ class WinH264Encoder {
   }
 
  private:
+  std::wstring selfDir;
+  WinFfmpegPipeEncoder ffmpegPipe;
+  bool usingFfmpegPipe = false;
   IMFTransform* encoder = nullptr;
   IMFMediaEventGenerator* eventGen = nullptr;
   ID3D11Device* d3dDevice = nullptr;

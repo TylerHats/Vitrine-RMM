@@ -884,6 +884,11 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
             : Array.isArray(storedMedia?.videoEncoders)
               ? storedMedia.videoEncoders
               : [],
+          videoDecoders: liveMedia?.videoDecoders?.length
+            ? liveMedia.videoDecoders
+            : Array.isArray(storedMedia?.videoDecoders)
+              ? storedMedia.videoDecoders
+              : [],
           probedAt: liveMedia?.online ? new Date().toISOString() : storedMedia?.probedAt || null
         };
       })(),

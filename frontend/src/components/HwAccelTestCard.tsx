@@ -87,17 +87,25 @@ export const HwAccelTestCard: React.FC<HwAccelTestCardProps> = ({
   compact = false
 }) => {
   const [report, setReport] = useState<HwAccelReport | null>(null);
+  const [codecPacks, setCodecPacks] = useState<Array<{ platform: string; installed: boolean; filename: string; sizeBytes: number }>>([]);
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showGuide, setShowGuide] = useState(false);
 
   useEffect(() => {
     let active = true;
-    requestJson<{ success?: boolean; report?: HwAccelReport | null }>('/media/hw-accel/status', {
+    requestJson<{
+      success?: boolean;
+      report?: HwAccelReport | null;
+      codecPacks?: Array<{ platform: string; installed: boolean; filename: string; sizeBytes: number }>;
+    }>('/media/hw-accel/status', {
       suppressAuthEvent: true
     })
       .then((res) => {
-        if (active && res?.report) setReport(res.report);
+        if (!active) return;
+        if (res?.report) setReport(res.report);
+        if (Array.isArray(res?.codecPacks)) setCodecPacks(res.codecPacks);
+        else if (Array.isArray(res?.report?.codecPacks)) setCodecPacks(res.report.codecPacks);
       })
       .catch(() => {
         // Ignore initial status failure
@@ -121,6 +129,7 @@ export const HwAccelTestCard: React.FC<HwAccelTestCardProps> = ({
       );
       if (res?.report) {
         setReport(res.report);
+        if (Array.isArray(res.report.codecPacks)) setCodecPacks(res.report.codecPacks);
         if (!res.report.gpus.some((g) => g.accessible)) {
           setShowGuide(true);
         }
@@ -348,6 +357,41 @@ export const HwAccelTestCard: React.FC<HwAccelTestCardProps> = ({
                 ))}
             </div>
           )}
+        </div>
+      )}
+
+      {((codecPacks.length > 0 ? codecPacks : report?.codecPacks) || []).length > 0 && (
+        <div
+          id="optional-codec-packs-section"
+          style={{
+            padding: '0.6rem 0.75rem',
+            borderRadius: '8px',
+            background: 'var(--surface-panel-muted)',
+            border: '1px solid var(--glass-border)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.42rem',
+            fontSize: '0.73rem'
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+            <strong style={{ color: 'var(--text-main)' }}>Optional Endpoint Codec Packs (Software VP9 / AV1)</strong>
+            <span style={{ color: 'var(--text-dim)', fontSize: '0.68rem' }}>
+              Place binary at <code>data/codec-packs/&lt;platform&gt;/ffmpeg[.exe]</code>
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+            {((codecPacks.length > 0 ? codecPacks : report?.codecPacks) || []).map((cp) => (
+              <span
+                key={cp.platform}
+                className={`status-pill ${cp.installed ? 'status-online' : 'status-offline'}`}
+                style={{ fontSize: '0.66rem', padding: '0.1rem 0.5rem' }}
+                title={cp.installed ? `${cp.filename} (${Math.round(cp.sizeBytes / 1024 / 1024)} MB)` : `Missing ${cp.platform}/${cp.filename}`}
+              >
+                {cp.platform}: {cp.installed ? 'Installed' : 'Not Installed'}
+              </span>
+            ))}
+          </div>
         </div>
       )}
 

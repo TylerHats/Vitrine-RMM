@@ -4112,33 +4112,103 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
             lastOkEpoch = sessStart;
             writeAgentStatusFile(trayPaths.inboxDir, true, lastOkEpoch,
                                  sessStart, sleepSec, 101);
-            auto winEncs = vitrine_h264::enumWindowsVideoEncoders(selfDir);
-            SYSTEM_INFO siCpu{};
-            GetSystemInfo(&siCpu);
-            int cpuCores = siCpu.dwNumberOfProcessors > 0 ? static_cast<int>(siCpu.dwNumberOfProcessors) : 1;
-            std::string capsJson = "[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\",\"key_tap\"";
-            bool addedH264 = false, addedVp9 = false, addedAv1 = false;
-            bool addedHwH264 = false, addedHwVp9 = false, addedHwAv1 = false;
-            std::string encsJson = "[";
-            for (size_t ei = 0; ei < winEncs.size(); ++ei) {
-              const auto& e = winEncs[ei];
-              if (ei > 0) encsJson += ",";
-              encsJson += "{\"codec\":\"" + e.codec + "\",\"hw\":" + (e.hw ? "true" : "false") + ",\"backend\":\"" + e.backend + "\"}";
-              if (e.codec == "h264" && !addedH264) { capsJson += ",\"h264\""; addedH264 = true; }
-              if (e.codec == "vp9" && !addedVp9) { capsJson += ",\"vp9\""; addedVp9 = true; }
-              if (e.codec == "av1" && !addedAv1) { capsJson += ",\"av1\""; addedAv1 = true; }
-              if (e.codec == "h264" && e.hw && !addedHwH264) { capsJson += ",\"hw_h264\""; addedHwH264 = true; }
-              if (e.codec == "vp9" && e.hw && !addedHwVp9) { capsJson += ",\"hw_vp9\""; addedHwVp9 = true; }
-              if (e.codec == "av1" && e.hw && !addedHwAv1) { capsJson += ",\"hw_av1\""; addedHwAv1 = true; }
+            auto sendWinHello = [&ws, &selfDir]() {
+              auto winEncs = vitrine_h264::enumWindowsVideoEncoders(selfDir);
+              auto winDecs = vitrine_h264::enumWindowsVideoDecoders();
+              SYSTEM_INFO siCpu{};
+              GetSystemInfo(&siCpu);
+              int cpuCores = siCpu.dwNumberOfProcessors > 0 ? static_cast<int>(siCpu.dwNumberOfProcessors) : 1;
+              std::string capsJson = "[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\",\"key_tap\"";
+              bool addedH264 = false, addedVp9 = false, addedAv1 = false;
+              bool addedHwH264 = false, addedHwVp9 = false, addedHwAv1 = false;
+              std::string encsJson = "[";
+              for (size_t ei = 0; ei < winEncs.size(); ++ei) {
+                const auto& e = winEncs[ei];
+                if (ei > 0) encsJson += ",";
+                encsJson += "{\"codec\":\"" + e.codec + "\",\"hw\":" + (e.hw ? "true" : "false") + ",\"backend\":\"" + e.backend + "\"}";
+                if (e.codec == "h264" && !addedH264) { capsJson += ",\"h264\""; addedH264 = true; }
+                if (e.codec == "vp9" && !addedVp9) { capsJson += ",\"vp9\""; addedVp9 = true; }
+                if (e.codec == "av1" && !addedAv1) { capsJson += ",\"av1\""; addedAv1 = true; }
+                if (e.codec == "h264" && e.hw && !addedHwH264) { capsJson += ",\"hw_h264\""; addedHwH264 = true; }
+                if (e.codec == "vp9" && e.hw && !addedHwVp9) { capsJson += ",\"hw_vp9\""; addedHwVp9 = true; }
+                if (e.codec == "av1" && e.hw && !addedHwAv1) { capsJson += ",\"hw_av1\""; addedHwAv1 = true; }
+              }
+              capsJson += "]";
+              encsJson += "]";
+              std::string decsJson = "[";
+              for (size_t di = 0; di < winDecs.size(); ++di) {
+                const auto& d = winDecs[di];
+                if (di > 0) decsJson += ",";
+                decsJson += "{\"codec\":\"" + d.codec + "\",\"hw\":" + (d.hw ? "true" : "false") + ",\"backend\":\"" + d.backend + "\"}";
+              }
+              decsJson += "]";
+              ws.sendText(
+                  "{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":\"windows\","
+                  "\"version\":\"3.6.1\",\"trayVersion\":\"3.6.1\",\"protocolVersion\":3,"
+                  "\"cpuCores\":" + std::to_string(cpuCores) +
+                  ",\"capabilities\":" + capsJson +
+                  ",\"videoEncoders\":" + encsJson +
+                  ",\"videoDecoders\":" + decsJson + "}");
+            };
+            sendWinHello();
+
+            // Optional non-blocking fetch of server-hosted Windows ffmpeg.exe codec pack
+            struct CodecPackFetchArgs {
+              std::string url;
+              std::string tok;
+              std::wstring selfDir;
+              bool allowSelfSigned;
+              WinHttpCancelCtx cancelCtx;
+              volatile LONG state; // 1=running, 2=downloaded_resend_hello, 3=done
+            };
+            auto codecPackFetchProc = [](LPVOID param) -> DWORD {
+              auto* a = static_cast<CodecPackFetchArgs*>(param);
+              std::wstring codecsDir = joinPath(a->selfDir, L"codecs");
+              CreateDirectoryW(codecsDir.c_str(), nullptr);
+              std::wstring stagePath = joinPath(codecsDir, L"ffmpeg.exe.stage");
+              std::wstring finalPath = joinPath(codecsDir, L"ffmpeg.exe");
+              std::string dlErr;
+              bool ok = httpDownloadToFile(
+                  a->url, stagePath, a->allowSelfSigned, dlErr, 25000,
+                  {{"x-vitrine-agent-token", a->tok}}, &a->cancelCtx);
+              if (ok && !a->cancelCtx.isCancelled()) {
+                HANDLE hf = CreateFileW(stagePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                bool validPe = false;
+                if (hf != INVALID_HANDLE_VALUE) {
+                  LARGE_INTEGER sz{};
+                  uint8_t magic[2]{};
+                  DWORD rd = 0;
+                  if (GetFileSizeEx(hf, &sz) && sz.QuadPart >= 65536 &&
+                      ReadFile(hf, magic, 2, &rd, nullptr) && rd == 2 &&
+                      magic[0] == 'M' && magic[1] == 'Z') {
+                    validPe = true;
+                  }
+                  CloseHandle(hf);
+                }
+                if (validPe && MoveFileExW(stagePath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                  InterlockedExchange(&a->state, 2);
+                  return 0;
+                }
+              }
+              DeleteFileW(stagePath.c_str());
+              InterlockedExchange(&a->state, 3);
+              return 0;
+            };
+            CodecPackFetchArgs* codecFetchArgs = nullptr;
+            HANDLE hCodecFetchThread = nullptr;
+            if (!fileExists(joinPath(joinPath(selfDir, L"codecs"), L"ffmpeg.exe"))) {
+              codecFetchArgs = new CodecPackFetchArgs();
+              codecFetchArgs->url = srv + "/api/agent/codec-pack?os=windows&arch=x64";
+              codecFetchArgs->tok = tok;
+              codecFetchArgs->selfDir = selfDir;
+              codecFetchArgs->allowSelfSigned = allowSelfSigned;
+              InterlockedExchange(&codecFetchArgs->state, 1);
+              hCodecFetchThread = CreateThread(nullptr, 0, codecPackFetchProc, codecFetchArgs, 0, nullptr);
+              if (!hCodecFetchThread) {
+                delete codecFetchArgs;
+                codecFetchArgs = nullptr;
+              }
             }
-            capsJson += "]";
-            encsJson += "]";
-            ws.sendText(
-                "{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":\"windows\","
-                "\"version\":\"3.6.1\",\"trayVersion\":\"3.6.1\",\"protocolVersion\":3,"
-                "\"cpuCores\":" + std::to_string(cpuCores) +
-                ",\"capabilities\":" + capsJson +
-                ",\"videoEncoders\":" + encsJson + "}");
 
             bool fullInv = (checkinCount % 24 == 0);
             checkinCount++;
@@ -4210,6 +4280,10 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
               if (loopMs - lastTrayEnsureMs >= 30000ULL && !mediaMgr.isActive()) {
                 ensureWindowsTrayInActiveSessions(cfg);
                 lastTrayEnsureMs = loopMs;
+              }
+              if (codecFetchArgs &&
+                  InterlockedCompareExchange(&codecFetchArgs->state, 3, 2) == 2) {
+                sendWinHello();
               }
               if (loopMs - lastFlushMs >= 1500) {
                 flushTrayOutbox(trayPaths, srv, tok, devId, allowSelfSigned,
@@ -4445,6 +4519,17 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
               }
             }
 
+            if (hCodecFetchThread) {
+              codecFetchArgs->cancelCtx.cancel();
+              if (WaitForSingleObject(hCodecFetchThread, 3000) == WAIT_OBJECT_0) {
+                CloseHandle(hCodecFetchThread);
+                delete codecFetchArgs;
+              } else {
+                CloseHandle(hCodecFetchThread);
+              }
+              hCodecFetchThread = nullptr;
+              codecFetchArgs = nullptr;
+            }
             // Wait briefly for any in-flight background telemetry worker before closing ws
             for (int tw = 0; tw < 100 && InterlockedCompareExchange(&telemetryInFlight, 0, 0) != 0; ++tw) {
               Sleep(50);

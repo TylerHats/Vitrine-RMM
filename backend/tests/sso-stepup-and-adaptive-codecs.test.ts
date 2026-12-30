@@ -407,7 +407,7 @@ test('4. OIDC/passkey sessions skip TOTP enrollment gate and migration clears st
   assert.equal(invitedRow.totp_secret, 'enc-inv');
 });
 
-test('5. GET /api/devices/:id/hardware exposes enriched GPU stats and persisted mediaCapabilities.videoEncoders', async () => {
+test('5. GET /api/devices/:id/hardware exposes enriched GPU stats and persisted mediaCapabilities.videoEncoders & videoDecoders', async () => {
   dbMod.db
     .prepare(
       `INSERT INTO tenants (id, name, slug, contact_email, lifecycle_state)
@@ -431,6 +431,11 @@ test('5. GET /api/devices/:id/hardware exposes enriched GPU stats and persisted 
       videoEncoders: [
         { codec: 'h264', hw: true, backend: 'amf' },
         { codec: 'av1', hw: true, backend: 'amf' }
+      ],
+      videoDecoders: [
+        { codec: 'h264', hw: true, backend: 'amf' },
+        { codec: 'vp9', hw: true, backend: 'mf_hw' },
+        { codec: 'av1', hw: true, backend: 'mf_hw' }
       ],
       probedAt: '2026-12-30T15:00:00.000Z'
     }
@@ -460,4 +465,12 @@ test('5. GET /api/devices/:id/hardware exposes enriched GPU stats and persisted 
   assert.equal(body.mediaCapabilities.videoEncoders.length, 2);
   assert.equal(body.mediaCapabilities.videoEncoders[0].backend, 'amf');
   assert.equal(body.mediaCapabilities.videoEncoders[1].codec, 'av1');
+  assert.equal(body.mediaCapabilities.videoDecoders.length, 3);
+  assert.equal(body.mediaCapabilities.videoDecoders[1].codec, 'vp9');
+  assert.equal(body.mediaCapabilities.videoDecoders[1].hw, true);
+  assert.equal(body.mediaCapabilities.videoDecoders[2].codec, 'av1');
+  assert.ok(
+    body.mediaCapabilities.videoDecoders.every((d: { codec: string }) => d.codec === 'h264' || d.codec === 'vp9' || d.codec === 'av1'),
+    'Decoders must exclude HEVC and VP8'
+  );
 });
