@@ -32,6 +32,25 @@ export interface EncoderTestResult {
   error?: string;
 }
 
+export interface DecoderTestResult {
+  codec: 'h264' | 'vp9' | 'av1';
+  backend: 'vaapi' | 'qsv' | 'nvdec' | 'software';
+  vendor: HwVendor | 'cpu';
+  ok: boolean;
+  devicePath?: string;
+  detail?: string;
+}
+
+export interface RelayCodecSupport {
+  codec: 'h264' | 'vp9' | 'av1';
+  liveRelay: 'passthrough';
+  hwDecode: boolean;
+  hwDecodeBackend: 'vaapi' | 'qsv' | 'nvdec' | null;
+  hwEncode: boolean;
+  hwEncodeBackend: 'vaapi' | 'qsv' | 'nvenc' | null;
+  recordingPath: string;
+}
+
 export interface ActiveRecordingEncoderConfig {
   encoder: string;
   codec: 'h264' | 'vp9';
@@ -40,6 +59,8 @@ export interface ActiveRecordingEncoderConfig {
   container: 'mp4' | 'webm';
   mimeType: 'video/mp4' | 'video/webm';
   vaapiDevice?: string;
+  hwDecodeCodecs: Array<'h264' | 'vp9' | 'av1'>;
+  hwDecodeBackend: 'vaapi' | 'qsv' | 'nvdec' | null;
 }
 
 export interface CodecPackInfo {
@@ -57,6 +78,8 @@ export interface HwAccelProbeReport {
   ffmpegVersion: string | null;
   gpus: DetectedGpuDevice[];
   encoders: EncoderTestResult[];
+  decoders: DecoderTestResult[];
+  relaySupport: RelayCodecSupport[];
   recommendedRecording: ActiveRecordingEncoderConfig;
   configuredMode: ServerHwAccelMode;
   configuredPreferredCodec: 'auto' | MediaCodecId;
@@ -326,8 +349,32 @@ usermod -aG render,video vitrine && systemctl restart vitrine-rmm`
   };
 }
 
+function computeHwDecodeForBackend(
+  decoders: DecoderTestResult[],
+  encBackend: 'vaapi' | 'qsv' | 'nvenc' | 'software',
+  mode: ServerHwAccelMode
+): { hwDecodeCodecs: Array<'h264' | 'vp9' | 'av1'>; hwDecodeBackend: 'vaapi' | 'qsv' | 'nvdec' | null } {
+  if (mode === 'disabled' || encBackend === 'software') {
+    return { hwDecodeCodecs: [], hwDecodeBackend: null };
+  }
+  const wantDecBackend: 'vaapi' | 'qsv' | 'nvdec' =
+    encBackend === 'nvenc' ? 'nvdec' : encBackend === 'qsv' ? 'qsv' : 'vaapi';
+  const codecs = Array.from(
+    new Set(
+      decoders
+        .filter((d) => d.ok && d.backend === wantDecBackend)
+        .map((d) => d.codec)
+    )
+  );
+  return {
+    hwDecodeCodecs: codecs,
+    hwDecodeBackend: codecs.length > 0 ? wantDecBackend : null
+  };
+}
+
 function chooseRecordingEncoder(
   encoders: EncoderTestResult[],
+  decoders: DecoderTestResult[],
   mode: ServerHwAccelMode
 ): ActiveRecordingEncoderConfig {
   const usableHw = encoders.filter((e) => e.backend !== 'software' && e.ok);
@@ -338,28 +385,32 @@ function chooseRecordingEncoder(
     for (const cand of ['h264_nvenc', 'h264_vaapi', 'h264_qsv']) {
       const hit = pickHw(cand);
       if (hit) {
+        const backend = hit.backend as 'vaapi' | 'qsv' | 'nvenc';
         return {
           encoder: hit.encoder,
           codec: 'h264',
           hw: true,
-          backend: hit.backend as 'vaapi' | 'qsv' | 'nvenc',
+          backend,
           container: 'mp4',
           mimeType: 'video/mp4',
-          vaapiDevice: hit.devicePath
+          vaapiDevice: hit.devicePath,
+          ...computeHwDecodeForBackend(decoders, backend, mode)
         };
       }
     }
     for (const cand of ['vp9_vaapi', 'vp9_qsv']) {
       const hit = pickHw(cand);
       if (hit) {
+        const backend = hit.backend as 'vaapi' | 'qsv';
         return {
           encoder: hit.encoder,
           codec: 'vp9',
           hw: true,
-          backend: hit.backend as 'vaapi' | 'qsv',
+          backend,
           container: 'webm',
           mimeType: 'video/webm',
-          vaapiDevice: hit.devicePath
+          vaapiDevice: hit.devicePath,
+          ...computeHwDecodeForBackend(decoders, backend, mode)
         };
       }
     }
@@ -373,7 +424,9 @@ function chooseRecordingEncoder(
       hw: false,
       backend: 'software',
       container: 'mp4',
-      mimeType: 'video/mp4'
+      mimeType: 'video/mp4',
+      hwDecodeCodecs: [],
+      hwDecodeBackend: null
     };
   }
   return {
@@ -382,8 +435,135 @@ function chooseRecordingEncoder(
     hw: false,
     backend: 'software',
     container: 'webm',
-    mimeType: 'video/webm'
+    mimeType: 'video/webm',
+    hwDecodeCodecs: [],
+    hwDecodeBackend: null
   };
+}
+
+function buildRelayCodecSupport(
+  encoders: EncoderTestResult[],
+  decoders: DecoderTestResult[],
+  rec: ActiveRecordingEncoderConfig,
+  mode: ServerHwAccelMode
+): RelayCodecSupport[] {
+  const byEncMode = (e: EncoderTestResult) => mode === 'auto' || e.backend === mode;
+  const byDecMode = (d: DecoderTestResult) => {
+    if (mode === 'auto') return true;
+    if (mode === 'nvenc') return d.backend === 'nvdec';
+    return d.backend === mode;
+  };
+  return (['h264', 'vp9', 'av1'] as const).map((codec) => {
+    const hwDec =
+      mode === 'disabled'
+        ? undefined
+        : decoders.find((d) => d.codec === codec && d.ok && d.backend !== 'software' && byDecMode(d));
+    const hwEnc =
+      mode === 'disabled'
+        ? undefined
+        : encoders.find((e) => e.codec === codec && e.ok && e.backend !== 'software' && byEncMode(e));
+    const decMatchesRec = rec.hw && rec.hwDecodeCodecs.includes(codec) && rec.hwDecodeBackend;
+    const recordingPath = rec.hw
+      ? decMatchesRec
+        ? `HW Decode (${rec.hwDecodeBackend}) → HW Encode (${rec.encoder})`
+        : `CPU Decode → HW Encode (${rec.encoder})`
+      : `Software CPU (${rec.encoder})`;
+    return {
+      codec,
+      liveRelay: 'passthrough',
+      hwDecode: Boolean(hwDec),
+      hwDecodeBackend: hwDec ? (hwDec.backend as 'vaapi' | 'qsv' | 'nvdec') : null,
+      hwEncode: Boolean(hwEnc),
+      hwEncodeBackend: hwEnc ? (hwEnc.backend as 'vaapi' | 'qsv' | 'nvenc') : null,
+      recordingPath
+    };
+  });
+}
+
+async function probeDecoders(params: {
+  availableDecoders: Set<string>;
+  accessibleVaapi?: DetectedGpuDevice;
+  accessibleIntelQsv?: DetectedGpuDevice;
+  accessibleNvenc: boolean;
+}): Promise<DecoderTestResult[]> {
+  const results: DecoderTestResult[] = [];
+  if (params.accessibleVaapi) {
+    const vaProfiles = new Set<'h264' | 'vp9' | 'av1'>();
+    try {
+      const { stdout } = await execFileAsync(
+        'vainfo',
+        ['--display', 'drm', '--device', params.accessibleVaapi.path],
+        { timeout: 2500 }
+      );
+      for (const line of stdout.split('\n')) {
+        if (!line.includes('VAEntrypointVLD')) continue;
+        if (line.includes('VAProfileH264')) vaProfiles.add('h264');
+        if (line.includes('VAProfileVP9')) vaProfiles.add('vp9');
+        if (line.includes('VAProfileAV1')) vaProfiles.add('av1');
+      }
+    } catch {}
+    for (const codec of ['h264', 'vp9', 'av1'] as const) {
+      results.push({
+        codec,
+        backend: 'vaapi',
+        vendor: params.accessibleVaapi.vendor,
+        ok: vaProfiles.has(codec),
+        devicePath: params.accessibleVaapi.path,
+        detail: vaProfiles.has(codec)
+          ? `VAEntrypointVLD supported on ${params.accessibleVaapi.path}`
+          : 'No VA-API decode entrypoint reported'
+      });
+    }
+  }
+  if (params.accessibleNvenc) {
+    for (const [codec, decName] of [
+      ['h264', 'h264_cuvid'],
+      ['vp9', 'vp9_cuvid'],
+      ['av1', 'av1_cuvid']
+    ] as const) {
+      const ok = params.availableDecoders.has(decName);
+      results.push({
+        codec,
+        backend: 'nvdec',
+        vendor: 'nvidia',
+        ok,
+        devicePath: '/dev/nvidia0',
+        detail: ok ? `${decName} available in ffmpeg` : `${decName} not compiled in host ffmpeg`
+      });
+    }
+  }
+  if (params.accessibleIntelQsv) {
+    for (const [codec, decName] of [
+      ['h264', 'h264_qsv'],
+      ['vp9', 'vp9_qsv'],
+      ['av1', 'av1_qsv']
+    ] as const) {
+      const ok = params.availableDecoders.has(decName);
+      results.push({
+        codec,
+        backend: 'qsv',
+        vendor: 'intel',
+        ok,
+        devicePath: params.accessibleIntelQsv.path,
+        detail: ok ? `${decName} available in ffmpeg` : `${decName} not compiled in host ffmpeg`
+      });
+    }
+  }
+  for (const [codec, candidates] of [
+    ['h264', ['h264']],
+    ['vp9', ['vp9', 'libvpx-vp9']],
+    ['av1', ['av1', 'libdav1d']]
+  ] as const) {
+    const found = candidates.find((c) => params.availableDecoders.has(c));
+    results.push({
+      codec,
+      backend: 'software',
+      vendor: 'cpu',
+      ok: Boolean(found),
+      detail: found ? `Software decoder (${found})` : 'Software decoder not compiled in host ffmpeg'
+    });
+  }
+  return results;
 }
 
 export async function probeServerHardwareAcceleration(opts?: {
@@ -391,11 +571,13 @@ export async function probeServerHardwareAcceleration(opts?: {
 }): Promise<HwAccelProbeReport> {
   const settings = getMediaHwSettings();
   if (!opts?.forceRefresh && cachedReport && Date.now() - cachedAtMs < PROBE_CACHE_TTL_MS) {
+    const rec = chooseRecordingEncoder(cachedReport.encoders, cachedReport.decoders, settings.hwAccelMode);
     return {
       ...cachedReport,
       configuredMode: settings.hwAccelMode,
       configuredPreferredCodec: settings.preferredCodec,
-      recommendedRecording: chooseRecordingEncoder(cachedReport.encoders, settings.hwAccelMode),
+      recommendedRecording: rec,
+      relaySupport: buildRelayCodecSupport(cachedReport.encoders, cachedReport.decoders, rec, settings.hwAccelMode),
       codecPacks: getCodecPackStatus()
     };
   }
@@ -409,6 +591,7 @@ export async function probeServerHardwareAcceleration(opts?: {
   let ffmpegFound = false;
   let ffmpegVersion: string | null = null;
   const availableEncoders = new Set<string>();
+  const availableDecoders = new Set<string>();
   try {
     const { stdout: verOut } = await execFileAsync('ffmpeg', ['-version'], { timeout: 3000 });
     ffmpegFound = true;
@@ -423,6 +606,13 @@ export async function probeServerHardwareAcceleration(opts?: {
       for (const line of encOut.split('\n')) {
         const m = line.match(/^\s*V[A-Z.]{5}\s+([a-zA-Z0-9_-]+)/);
         if (m) availableEncoders.add(m[1]);
+      }
+    } catch {}
+    try {
+      const { stdout: decOut } = await execFileAsync('ffmpeg', ['-hide_banner', '-decoders'], { timeout: 4000 });
+      for (const line of decOut.split('\n')) {
+        const m = line.match(/^\s*V[A-Z.]{5}\s+([a-zA-Z0-9_-]+)/);
+        if (m) availableDecoders.add(m[1]);
       }
     } catch {}
   }
@@ -498,6 +688,15 @@ export async function probeServerHardwareAcceleration(opts?: {
     });
   }
 
+  const decoders = await probeDecoders({
+    availableDecoders,
+    accessibleVaapi,
+    accessibleIntelQsv,
+    accessibleNvenc
+  });
+  const recommendedRecording = chooseRecordingEncoder(encoders, decoders, settings.hwAccelMode);
+  const relaySupport = buildRelayCodecSupport(encoders, decoders, recommendedRecording, settings.hwAccelMode);
+
   const report: HwAccelProbeReport = {
     checkedAt: new Date().toISOString(),
     environment,
@@ -505,7 +704,9 @@ export async function probeServerHardwareAcceleration(opts?: {
     ffmpegVersion,
     gpus,
     encoders,
-    recommendedRecording: chooseRecordingEncoder(encoders, settings.hwAccelMode),
+    decoders,
+    relaySupport,
+    recommendedRecording,
     configuredMode: settings.hwAccelMode,
     configuredPreferredCodec: settings.preferredCodec,
     codecPacks: getCodecPackStatus(),
@@ -520,11 +721,13 @@ export async function probeServerHardwareAcceleration(opts?: {
 export function getCachedServerHwAccelReport(): HwAccelProbeReport | null {
   if (!cachedReport) return null;
   const settings = getMediaHwSettings();
+  const rec = chooseRecordingEncoder(cachedReport.encoders, cachedReport.decoders, settings.hwAccelMode);
   return {
     ...cachedReport,
     configuredMode: settings.hwAccelMode,
     configuredPreferredCodec: settings.preferredCodec,
-    recommendedRecording: chooseRecordingEncoder(cachedReport.encoders, settings.hwAccelMode),
+    recommendedRecording: rec,
+    relaySupport: buildRelayCodecSupport(cachedReport.encoders, cachedReport.decoders, rec, settings.hwAccelMode),
     codecPacks: getCodecPackStatus()
   };
 }
@@ -532,7 +735,12 @@ export function getCachedServerHwAccelReport(): HwAccelProbeReport | null {
 export function getActiveServerRecordingEncoder(): ActiveRecordingEncoderConfig {
   const settings = getMediaHwSettings();
   if (settings.hwAccelMode === 'disabled' || !cachedReport) {
-    return chooseRecordingEncoder(cachedReport?.encoders || [], settings.hwAccelMode);
+    return chooseRecordingEncoder(cachedReport?.encoders || [], cachedReport?.decoders || [], settings.hwAccelMode);
   }
-  return chooseRecordingEncoder(cachedReport.encoders, settings.hwAccelMode);
+  return chooseRecordingEncoder(cachedReport.encoders, cachedReport.decoders, settings.hwAccelMode);
+}
+
+export function warmServerHwAccelCache(): void {
+  if (process.env.NODE_ENV === 'test' || cachedReport) return;
+  void probeServerHardwareAcceleration().catch(() => {});
 }

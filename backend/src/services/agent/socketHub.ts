@@ -16,6 +16,7 @@ import {
 import { buildEffectiveTrayConfigForDevice } from '../policy/index.js';
 import { mediaHub } from '../media/mediaHub.js';
 import { registerConsentPromptSender, recordAgentConsentResponse } from '../consent/index.js';
+import { mergeHardwareDetailsJson } from '../telemetry/index.js';
 
 const MAX_INCOMING_MEDIA_FRAME_BYTES = 4 * 1024 * 1024;
 const MAX_VFT_FRAME_BYTES = 2 * 1024 * 1024;
@@ -356,6 +357,20 @@ export class AgentSocketHub {
   public isConnected(deviceId: string): boolean {
     const sess = this.sessions.get(deviceId);
     return Boolean(sess && sess.socket && sess.socket.readyState === 1);
+  }
+
+  public getAgentMediaInfo(deviceId: string): {
+    online: boolean;
+    videoEncoders: Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean; backend?: string }>;
+    cpuCores: number;
+  } | null {
+    const sess = this.sessions.get(deviceId);
+    if (!sess || !sess.socket || sess.socket.readyState !== 1) return null;
+    return {
+      online: true,
+      videoEncoders: sess.videoEncoders,
+      cpuCores: sess.cpuCores
+    };
   }
 
   public isNativeVftCapable(deviceId: string): boolean {
@@ -1143,15 +1158,29 @@ export class AgentSocketHub {
             }
           }
           try {
+            let nextHwJson: string | null = null;
+            if (session.videoEncoders.length > 0 || session.cpuCores > 0) {
+              const curHwRow = db.prepare('SELECT hardware_details_json FROM devices WHERE id = ?').get(dev.id) as
+                | { hardware_details_json?: string | null }
+                | undefined;
+              nextHwJson = mergeHardwareDetailsJson(curHwRow?.hardware_details_json || null, {
+                mediaCapabilities: {
+                  videoEncoders: session.videoEncoders,
+                  cpuCores: session.cpuCores,
+                  probedAt: new Date().toISOString()
+                }
+              });
+            }
             db.prepare(
               `UPDATE devices
                SET agent_binary_variant = COALESCE(NULLIF(?, ''), agent_binary_variant),
                    agent_protocol_version = COALESCE(?, agent_protocol_version),
                    tray_version = COALESCE(?, tray_version),
                    companion_version = COALESCE(?, companion_version),
+                   hardware_details_json = COALESCE(?, hardware_details_json),
                    last_seen = CURRENT_TIMESTAMP
                WHERE id = ?`
-            ).run(nextVariant, nextProto, nextTrayVer, nextCompVer, dev.id);
+            ).run(nextVariant, nextProto, nextTrayVer, nextCompVer, nextHwJson, dev.id);
           } catch {}
           // Immediately push the latest resolved tray branding/menu config upon WSS connect
           this.pushTrayConfigIfConnected(dev.id);

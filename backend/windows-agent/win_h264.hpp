@@ -52,6 +52,7 @@ static const GUID kMfMtAvgBitrate = {0x20332624, 0xfb0d, 0x4d9e, {0xbd, 0x0d, 0x
 static const GUID kMfMtMpeg2Profile = {0xad76a80b, 0x2d5c, 0x4e0b, {0xb3, 0x75, 0x64, 0xe5, 0x20, 0x13, 0x70, 0x36}};
 static const GUID kMfTransformAsync = {0xf81a699a, 0x649a, 0x497d, {0x8c, 0x73, 0x29, 0xf8, 0xfe, 0xd6, 0xad, 0x7a}};
 static const GUID kMfTransformAsyncUnlock = {0xe5666d6b, 0x3422, 0x4eb6, {0xa4, 0x21, 0xda, 0x7d, 0xb1, 0xf8, 0xe2, 0x07}};
+static const GUID kMftFriendlyNameAttribute = {0x314ffbae, 0x5b41, 0x4c95, {0x9c, 0x19, 0x4e, 0x7d, 0x58, 0x6f, 0xac, 0xe3}};
 static const GUID kMfSampleExtensionCleanPoint = {0x9cdf01d8, 0xa0f0, 0x43ba, {0xb0, 0x77, 0xea, 0xa0, 0x6c, 0xbd, 0x72, 0x8a}};
 static const GUID kCodecApiAvLowLatencyMode = {0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
 static const GUID kCodecApiAvEncCommonRateControlMode = {0x1c0608e9, 0x370c, 0x4710, {0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23}};
@@ -161,7 +162,7 @@ inline bool probeWindowsH264Support() {
   return ok;
 }
 
-inline bool hasHardwareMftForCodec(VideoCodec codec) {
+inline bool hasHardwareMftForCodec(VideoCodec codec, std::string* outBackend = nullptr) {
   DynamicMfApi& api = getDynamicMfApi();
   if (!api.load() || !api.pMFTEnumEx || !api.pCoTaskMemFree) return false;
   MFT_REGISTER_TYPE_INFO outInfo{kMfMediaTypeVideo, codecSubtypeGuid(codec)};
@@ -175,6 +176,27 @@ inline bool hasHardwareMftForCodec(VideoCodec codec) {
       &ppAct,
       &count);
   bool found = SUCCEEDED(hr) && count > 0 && ppAct != nullptr;
+  if (outBackend) *outBackend = "mf_hw";
+  if (found && outBackend && ppAct[0]) {
+    wchar_t nameBuf[256]{};
+    UINT32 nameLen = 0;
+    if (SUCCEEDED(ppAct[0]->GetString(kMftFriendlyNameAttribute, nameBuf, 255, &nameLen))) {
+      std::string low;
+      low.reserve(nameLen);
+      for (UINT32 k = 0; k < nameLen && nameBuf[k] != 0; ++k) {
+        wchar_t ch = nameBuf[k];
+        if (ch >= L'A' && ch <= L'Z') low.push_back(static_cast<char>(ch - L'A' + L'a'));
+        else if (ch >= 0 && ch < 128) low.push_back(static_cast<char>(ch));
+      }
+      if (low.find("nvidia") != std::string::npos || low.find("nvenc") != std::string::npos) {
+        *outBackend = "nvenc";
+      } else if (low.find("amd") != std::string::npos || low.find("radeon") != std::string::npos || low.find("amf") != std::string::npos) {
+        *outBackend = "amf";
+      } else if (low.find("intel") != std::string::npos || low.find("quick sync") != std::string::npos || low.find("qsv") != std::string::npos) {
+        *outBackend = "qsv";
+      }
+    }
+  }
   if (ppAct) {
     for (UINT32 i = 0; i < count; ++i) {
       if (ppAct[i]) ppAct[i]->Release();
@@ -193,8 +215,9 @@ inline std::vector<VideoEncoderCap> enumWindowsVideoEncoders(const std::wstring&
     bool didCom = SUCCEEDED(coHr);
     if (SUCCEEDED(api.pMFStartup(MF_VERSION, 1))) {
       for (VideoCodec vc : {VideoCodec::H264, VideoCodec::VP9, VideoCodec::AV1}) {
-        if (hasHardwareMftForCodec(vc)) {
-          out.push_back({codecNameFromEnum(vc), true, "mf_hw"});
+        std::string backend = "mf_hw";
+        if (hasHardwareMftForCodec(vc, &backend)) {
+          out.push_back({codecNameFromEnum(vc), true, backend});
         }
       }
       IMFTransform* mft = nullptr;

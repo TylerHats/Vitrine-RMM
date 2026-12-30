@@ -670,7 +670,81 @@ export class DeviceExecutor {
           ? `
 $mods = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | ForEach-Object { @{ slot = [string]$_.DeviceLocator; capacityGb = [Math]::Round(($_.Capacity / 1GB), 2); speedMhz = [int]$_.ConfiguredClockSpeed; manufacturer = ([string]$_.Manufacturer).Trim(); partNumber = ([string]$_.PartNumber).Trim() } })
 $disks = @(Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | ForEach-Object { @{ name = [string]$_.DeviceID; model = [string]$_.Model; sizeGb = [Math]::Round(($_.Size / 1GB), 1); interfaceType = [string]$_.InterfaceType; status = [string]$_.Status } })
-$gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { @{ name = [string]$_.Name; vramMb = if ($_.AdapterRAM) { [Math]::Round($_.AdapterRAM / 1MB, 0) } else { $null }; driverVersion = [string]$_.DriverVersion } })
+$gpus = @()
+$regGpuVram = @{}
+try {
+  Get-ChildItem 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' } | ForEach-Object {
+    $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+    if ($p -and $p.DriverDesc -and $p.'HardwareInformation.qwMemorySize') {
+      $mb = [Math]::Round([double]$p.'HardwareInformation.qwMemorySize' / 1MB, 0)
+      if ($mb -gt 0) { $regGpuVram[[string]$p.DriverDesc] = $mb }
+    }
+  }
+} catch {}
+$gpuUsageTotal = $null
+$gpuDedUsedMb = $null
+$gpuSharedUsedMb = $null
+try {
+  $engRows = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction SilentlyContinue)
+  if ($engRows.Count -gt 0) {
+    $sumUtil = ($engRows | Measure-Object -Property UtilizationPercentage -Sum).Sum
+    $gpuUsageTotal = [Math]::Min(100, [Math]::Max(0, [Math]::Round([double]$sumUtil, 1)))
+  }
+} catch {}
+try {
+  $memRows = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory -ErrorAction SilentlyContinue)
+  if ($memRows.Count -gt 0) {
+    $gpuDedUsedMb = [Math]::Round([double](($memRows | Measure-Object -Property DedicatedUsage -Sum).Sum) / 1MB, 0)
+    $gpuSharedUsedMb = [Math]::Round([double](($memRows | Measure-Object -Property SharedUsage -Sum).Sum) / 1MB, 0)
+  }
+} catch {}
+$nvSmiList = @()
+try {
+  $nvExe = $null
+  foreach ($c in @('nvidia-smi', 'C:\Windows\System32\nvidia-smi.exe', 'C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe')) {
+    if ($c -eq 'nvidia-smi') {
+      $cmd = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+      if ($cmd) { $nvExe = $cmd.Source; break }
+    } elseif (Test-Path $c) { $nvExe = $c; break }
+  }
+  if ($nvExe) {
+    $nvOut = & $nvExe --query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu,temperature.gpu --format=csv,noheader,nounits 2>$null
+    foreach ($ln in @($nvOut)) {
+      $parts = [string]$ln -split ','
+      if ($parts.Count -ge 6) {
+        $nvSmiList += @{
+          name = $parts[0].Trim()
+          driverVersion = $parts[1].Trim()
+          vramMb = [int]($parts[2].Trim())
+          vramUsedMb = [int]($parts[3].Trim())
+          usagePct = [double]($parts[4].Trim())
+          temperatureC = [double]($parts[5].Trim())
+        }
+      }
+    }
+  }
+} catch {}
+$vcList = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+$gpus = @($vcList | ForEach-Object {
+  $gName = [string]$_.Name
+  $gLow = $gName.ToLower()
+  $vendor = if ($gLow -match 'nvidia|geforce|quadro|rtx|gtx') { 'nvidia' } elseif ($gLow -match 'amd|radeon|ati') { 'amd' } elseif ($gLow -match 'intel|arc|iris|uhd') { 'intel' } else { 'other' }
+  $vramMb = if ($regGpuVram.ContainsKey($gName)) { $regGpuVram[$gName] } elseif ($_.AdapterRAM) { [Math]::Round([double]$_.AdapterRAM / 1MB, 0) } else { $null }
+  $entry = @{ name = $gName; vendor = $vendor; vramMb = $vramMb; driverVersion = [string]$_.DriverVersion; status = [string]$_.Status }
+  $nvMatch = $nvSmiList | Where-Object { $gLow.Contains($_.name.ToLower()) -or $_.name.ToLower().Contains($gLow) } | Select-Object -First 1
+  if ($nvMatch) {
+    if ($nvMatch.vramMb -gt 0) { $entry.vramMb = $nvMatch.vramMb }
+    $entry.vramUsedMb = $nvMatch.vramUsedMb
+    $entry.usagePct = $nvMatch.usagePct
+    $entry.temperatureC = $nvMatch.temperatureC
+    if ($nvMatch.driverVersion) { $entry.driverVersion = $nvMatch.driverVersion }
+  } elseif ($vcList.Count -eq 1) {
+    if ($gpuUsageTotal -ne $null) { $entry.usagePct = $gpuUsageTotal }
+    if ($gpuDedUsedMb -ne $null -and $gpuDedUsedMb -gt 0) { $entry.vramUsedMb = $gpuDedUsedMb }
+    if ($gpuSharedUsedMb -ne $null -and $gpuSharedUsedMb -gt 0) { $entry.sharedVramUsedMb = $gpuSharedUsedMb }
+  }
+  $entry
+})
 $bb = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1
 $bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue | Select-Object -First 1
 $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -723,7 +797,7 @@ Write-Output "__VJ_START__$out__VJ_END__"
 `.trim();
       } else if (osType === 'linux') {
         const pyScript = `
-import json, os, subprocess, time
+import json, os, re, subprocess, time
 def read_cpu():
     try:
         with open('/proc/stat') as f:
@@ -831,11 +905,89 @@ if ${detailed ? 'True' : 'False'}:
     except Exception:
         pass
     gpus = []
+    seen_gpu_names = set()
     try:
-        lp = subprocess.check_output(['lspci'], text=True, timeout=4)
+        nv_out = subprocess.check_output(
+            ['nvidia-smi', '--query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu,temperature.gpu', '--format=csv,noheader,nounits'],
+            text=True, timeout=4, stderr=subprocess.DEVNULL
+        )
+        for ln in nv_out.splitlines():
+            parts = [p.strip() for p in ln.split(',')]
+            if len(parts) >= 6 and parts[0]:
+                g = {'name': parts[0], 'vendor': 'nvidia', 'driverVersion': parts[1]}
+                try: g['vramMb'] = int(float(parts[2]))
+                except Exception: pass
+                try: g['vramUsedMb'] = int(float(parts[3]))
+                except Exception: pass
+                try: g['usagePct'] = round(float(parts[4]), 1)
+                except Exception: pass
+                try: g['temperatureC'] = round(float(parts[5]), 1)
+                except Exception: pass
+                gpus.append(g)
+                seen_gpu_names.add(parts[0].lower())
+    except Exception:
+        pass
+    try:
+        drm_root = '/sys/class/drm'
+        if os.path.isdir(drm_root):
+            for entry in sorted(os.listdir(drm_root)):
+                if not re.match(r'^card\d+$', entry):
+                    continue
+                dev_dir = os.path.join(drm_root, entry, 'device')
+                ven = rf(os.path.join(dev_dir, 'vendor')).lower()
+                if ven not in ('0x1002', '0x8086'):
+                    continue
+                vendor_name = 'amd' if ven == '0x1002' else 'intel'
+                gname = ''
+                try:
+                    slot = os.path.basename(os.path.realpath(dev_dir))
+                    lp_line = subprocess.check_output(['lspci', '-s', slot], text=True, timeout=3, stderr=subprocess.DEVNULL).strip()
+                    if ':' in lp_line:
+                        gname = lp_line.split(':', 2)[-1].strip()
+                except Exception:
+                    pass
+                if not gname:
+                    gname = 'AMD Radeon GPU/iGPU' if vendor_name == 'amd' else 'Intel GPU/iGPU'
+                if gname.lower() in seen_gpu_names:
+                    continue
+                g = {'name': gname, 'vendor': vendor_name}
+                busy_s = rf(os.path.join(dev_dir, 'gpu_busy_percent'))
+                if busy_s:
+                    try: g['usagePct'] = round(float(busy_s), 1)
+                    except Exception: pass
+                vt_s = rf(os.path.join(dev_dir, 'mem_info_vram_total')) or rf(os.path.join(dev_dir, 'lmem_total'))
+                if vt_s:
+                    try: g['vramMb'] = int(round(int(vt_s) / (1024.0 * 1024.0)))
+                    except Exception: pass
+                vu_s = rf(os.path.join(dev_dir, 'mem_info_vram_used'))
+                if vu_s:
+                    try: g['vramUsedMb'] = int(round(int(vu_s) / (1024.0 * 1024.0)))
+                    except Exception: pass
+                hwmon_dir = os.path.join(dev_dir, 'hwmon')
+                if os.path.isdir(hwmon_dir):
+                    for hm in sorted(os.listdir(hwmon_dir)):
+                        ts = rf(os.path.join(hwmon_dir, hm, 'temp1_input'))
+                        if ts:
+                            try:
+                                g['temperatureC'] = round(int(ts) / 1000.0, 1)
+                                break
+                            except Exception:
+                                pass
+                gpus.append(g)
+                seen_gpu_names.add(gname.lower())
+    except Exception:
+        pass
+    try:
+        lp = subprocess.check_output(['lspci'], text=True, timeout=4, stderr=subprocess.DEVNULL)
         for ln in lp.splitlines():
             if 'VGA compatible controller' in ln or '3D controller' in ln:
-                gpus.append({'name': ln.split(':', 2)[-1].strip()})
+                desc = ln.split(':', 2)[-1].strip()
+                dl = desc.lower()
+                if any(dl in s or s in dl for s in seen_gpu_names):
+                    continue
+                ven = 'nvidia' if 'nvidia' in dl else ('amd' if ('amd' in dl or 'radeon' in dl or 'ati' in dl) else ('intel' if 'intel' in dl else 'other'))
+                gpus.append({'name': desc, 'vendor': ven})
+                seen_gpu_names.add(dl)
     except Exception:
         pass
     nics = []
@@ -990,7 +1142,22 @@ if ${detailed ? 'True' : 'False'}:
             if any(x in mdl.lower() for x in ('virtualmac', 'vmware', 'parallels')): is_vm = True
             hw['system'] = {'manufacturer': 'Apple Inc.', 'model': mdl, 'serialNumber': h0.get('serial_number', ''), 'biosVersion': h0.get('boot_rom_version', ''), 'hasBattery': has_bat, 'isVirtualMachine': is_vm, 'osProductType': 'server' if mdl.lower().startswith('xserve') else 'workstation'}
             hw['cpu'] = {'model': h0.get('chip_type') or h0.get('cpu_type') or '', 'logicalCores': os.cpu_count() or 0}
-        gpus = [{'name': g.get('sppci_model', '')} for g in sp.get('SPDisplaysDataType', []) if g.get('sppci_model')]
+        gpus = []
+        for g in sp.get('SPDisplaysDataType', []):
+            gname = g.get('sppci_model', '')
+            if not gname: continue
+            gl = gname.lower()
+            entry = {'name': gname, 'vendor': 'apple' if 'apple' in gl else ('amd' if 'amd' in gl or 'radeon' in gl else ('intel' if 'intel' in gl else ('nvidia' if 'nvidia' in gl else 'other')))}
+            vram_raw = str(g.get('spdisplays_vram') or g.get('spdisplays_vram_shared') or '')
+            if vram_raw:
+                vm = re.search(r'([\d.]+)\s*(gb|mb)', vram_raw, re.I)
+                if vm:
+                    val = float(vm.group(1))
+                    entry['vramMb'] = int(round(val * 1024 if vm.group(2).lower() == 'gb' else val))
+            if g.get('sppci_cores'):
+                try: entry['cores'] = int(g.get('sppci_cores'))
+                except Exception: pass
+            gpus.append(entry)
         if gpus: hw['gpus'] = gpus
     except Exception: pass
 print('__VJ_START__' + json.dumps({'cpuUsage': cpu, 'ramUsedGb': ram_used, 'ramTotalGb': ram_tot, 'diskFreeGb': d_free, 'diskTotalGb': d_tot, 'netRxMbps': rx_mbps, 'netTxMbps': tx_mbps, 'uptimeSeconds': up, 'loggedInUser': luser, 'hardwareDetails': hw}) + '__VJ_END__')

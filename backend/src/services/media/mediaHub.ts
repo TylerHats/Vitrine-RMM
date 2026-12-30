@@ -561,10 +561,30 @@ class MediaRelayHub {
       let vfArg = baseScale;
       const encArgs: string[] = [];
       if (recEnc.hw && recEnc.backend === 'vaapi' && recEnc.vaapiDevice) {
-        hwPreArgs.push('-vaapi_device', recEnc.vaapiDevice);
+        const useHwDecode =
+          inputCodec !== 'mjpeg' &&
+          recEnc.hwDecodeBackend === 'vaapi' &&
+          recEnc.hwDecodeCodecs.includes(inputCodec);
+        if (useHwDecode) {
+          hwPreArgs.push(
+            '-init_hw_device',
+            `vaapi=va:${recEnc.vaapiDevice}`,
+            '-hwaccel',
+            'vaapi',
+            '-hwaccel_device',
+            'va',
+            '-filter_hw_device',
+            'va'
+          );
+        } else {
+          hwPreArgs.push('-vaapi_device', recEnc.vaapiDevice);
+        }
         vfArg = `${baseScale},format=nv12,hwupload`;
         encArgs.push('-c:v', recEnc.encoder, '-b:v', targetBitrate);
       } else if (recEnc.hw && (recEnc.backend === 'nvenc' || recEnc.backend === 'qsv')) {
+        if (inputCodec !== 'mjpeg' && recEnc.hwDecodeCodecs.includes(inputCodec)) {
+          hwPreArgs.push('-hwaccel', recEnc.backend === 'nvenc' ? 'cuda' : 'qsv');
+        }
         encArgs.push('-c:v', recEnc.encoder, '-b:v', targetBitrate);
       } else if (recEnc.encoder === 'libx264') {
         encArgs.push('-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-b:v', targetBitrate);

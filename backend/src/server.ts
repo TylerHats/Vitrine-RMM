@@ -12,6 +12,7 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { initDatabase, closeDatabase, db, BRANDING_DIR_PATH, APP_VERSION } from './db/index.js';
 import { backfillAuditLogChain } from './services/audit/index.js';
+import { warmServerHwAccelCache } from './services/media/hwAccel.js';
 import { registerApiRoutes } from './routes/api.js';
 import {
   canonicalizeRequestPath,
@@ -1805,6 +1806,7 @@ async function startServer() {
   try {
     await server.listen({ port: PORT, host: HOST });
     systemUpdaterService.markPostRestartHealthy();
+    warmServerHwAccelCache();
     console.log(`\n🔮 Vitrine RMM v${APP_VERSION} control plane listening on http://${HOST}:${PORT}`);
     try {
       if (!hasConfiguredAdminUser()) {

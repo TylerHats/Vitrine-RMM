@@ -1854,7 +1854,24 @@ export interface DeviceHardwareDetails {
       usedPct?: number;
     }>;
   };
-  gpus: Array<{ name?: string; vramMb?: number | null; driverVersion?: string }>;
+  gpus: Array<{
+    name?: string;
+    vendor?: string;
+    vramMb?: number | null;
+    vramUsedMb?: number | null;
+    sharedVramUsedMb?: number | null;
+    usagePct?: number | null;
+    temperatureC?: number | null;
+    cores?: number | null;
+    driverVersion?: string;
+    status?: string;
+  }>;
+  mediaCapabilities?: {
+    online: boolean;
+    cpuCores: number;
+    videoEncoders: Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean; backend?: string }>;
+    probedAt: string | null;
+  };
   network: {
     primaryIp: string;
     primaryMac: string;

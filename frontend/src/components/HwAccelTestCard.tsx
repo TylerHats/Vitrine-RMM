@@ -24,6 +24,25 @@ interface EncoderTest {
   error?: string;
 }
 
+interface DecoderTest {
+  codec: 'h264' | 'vp9' | 'av1';
+  backend: 'vaapi' | 'qsv' | 'nvdec' | 'software';
+  vendor: string;
+  ok: boolean;
+  devicePath?: string;
+  detail?: string;
+}
+
+interface RelayCodecSupport {
+  codec: 'h264' | 'vp9' | 'av1';
+  liveRelay: 'passthrough';
+  hwDecode: boolean;
+  hwDecodeBackend: 'vaapi' | 'qsv' | 'nvdec' | null;
+  hwEncode: boolean;
+  hwEncodeBackend: 'vaapi' | 'qsv' | 'nvenc' | null;
+  recordingPath: string;
+}
+
 interface HwAccelReport {
   checkedAt: string;
   environment: 'docker' | 'lxc' | 'bare_metal';
@@ -31,6 +50,8 @@ interface HwAccelReport {
   ffmpegVersion: string | null;
   gpus: DetectedGpu[];
   encoders: EncoderTest[];
+  decoders?: DecoderTest[];
+  relaySupport?: RelayCodecSupport[];
   recommendedRecording: {
     encoder: string;
     codec: 'h264' | 'vp9';
@@ -38,6 +59,8 @@ interface HwAccelReport {
     backend: string;
     container: 'mp4' | 'webm';
     mimeType: string;
+    hwDecodeCodecs?: Array<'h264' | 'vp9' | 'av1'>;
+    hwDecodeBackend?: 'vaapi' | 'qsv' | 'nvdec' | null;
   };
   codecPacks?: Array<{
     platform: string;
@@ -237,6 +260,64 @@ export const HwAccelTestCard: React.FC<HwAccelTestCardProps> = ({
           ) : (
             <div style={{ color: 'var(--text-muted)' }}>
               No GPU render node (<code>/dev/dri/renderD*</code> or <code>/dev/nvidia0</code>) detected inside this {report.environment.replace('_', ' ')}. Live streaming still works as zero-transcode relay, and recordings fall back safely to CPU encoding.
+            </div>
+          )}
+
+          {report.relaySupport && report.relaySupport.length > 0 && (
+            <div
+              id="server-relay-codec-matrix"
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))',
+                gap: '0.45rem'
+              }}
+            >
+              {report.relaySupport.map((rs) => {
+                const label = rs.codec === 'h264' ? 'H.264' : rs.codec.toUpperCase();
+                return (
+                  <div
+                    key={rs.codec}
+                    style={{
+                      padding: '0.5rem 0.65rem',
+                      borderRadius: '8px',
+                      background: 'var(--surface-panel-muted)',
+                      border: '1px solid var(--glass-border)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.32rem'
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.35rem' }}>
+                      <strong style={{ fontSize: '0.76rem', color: 'var(--text-main)' }}>{label}</strong>
+                      <span className="status-pill status-online" style={{ fontSize: '0.62rem', padding: '0.08rem 0.4rem' }}>
+                        Live: Passthrough
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: '0.3rem', flexWrap: 'wrap' }}>
+                      <span
+                        className={`status-pill ${rs.hwDecode ? 'status-online' : 'status-offline'}`}
+                        style={{ fontSize: '0.62rem', padding: '0.08rem 0.4rem' }}
+                      >
+                        Decode: {rs.hwDecode && rs.hwDecodeBackend ? rs.hwDecodeBackend.toUpperCase() : 'CPU'}
+                      </span>
+                      <span
+                        className={`status-pill ${rs.hwEncode ? 'status-online' : rs.hwDecode ? 'status-info' : 'status-offline'}`}
+                        style={{ fontSize: '0.62rem', padding: '0.08rem 0.4rem' }}
+                      >
+                        Encode:{' '}
+                        {rs.hwEncode && rs.hwEncodeBackend
+                          ? rs.hwEncodeBackend.toUpperCase()
+                          : rs.hwDecode
+                            ? 'Decode-only'
+                            : 'CPU'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '0.65rem', color: 'var(--text-dim)' }} title={rs.recordingPath}>
+                      Rec: {rs.recordingPath}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
 

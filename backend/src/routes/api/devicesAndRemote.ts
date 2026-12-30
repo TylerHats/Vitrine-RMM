@@ -870,6 +870,23 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
         volumes: Array.isArray(parsedDetails.storage?.volumes) ? parsedDetails.storage.volumes : []
       },
       gpus: Array.isArray(parsedDetails.gpus) ? parsedDetails.gpus : [],
+      mediaCapabilities: (() => {
+        const liveMedia = agentSocketHub.getAgentMediaInfo(dev.id);
+        const storedMedia =
+          parsedDetails.mediaCapabilities && typeof parsedDetails.mediaCapabilities === 'object'
+            ? parsedDetails.mediaCapabilities
+            : null;
+        return {
+          online: Boolean(liveMedia?.online),
+          cpuCores: Number(liveMedia?.cpuCores || storedMedia?.cpuCores || dev.cpu_cores || 0),
+          videoEncoders: liveMedia?.videoEncoders?.length
+            ? liveMedia.videoEncoders
+            : Array.isArray(storedMedia?.videoEncoders)
+              ? storedMedia.videoEncoders
+              : [],
+          probedAt: liveMedia?.online ? new Date().toISOString() : storedMedia?.probedAt || null
+        };
+      })(),
       network: {
         primaryIp: dev.ip_address || '',
         primaryMac: dev.mac_address || '',

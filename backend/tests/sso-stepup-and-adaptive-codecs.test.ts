@@ -295,6 +295,21 @@ test('3. HW accel probe and status APIs return clean codec list (no HEVC/VP8) an
     assert.doesNotMatch(String(enc.encoder || ''), /hevc|h265|vp8|^libvpx$/i);
     assert.doesNotMatch(String(enc.codec || ''), /hevc|h265|vp8/i);
   }
+  assert.ok(Array.isArray(body.report.decoders));
+  for (const dec of body.report.decoders) {
+    assert.doesNotMatch(String(dec.codec || ''), /hevc|h265|vp8/i);
+  }
+  assert.ok(Array.isArray(body.report.relaySupport));
+  assert.deepEqual(
+    body.report.relaySupport.map((r: any) => r.codec),
+    ['h264', 'vp9', 'av1']
+  );
+  for (const rs of body.report.relaySupport) {
+    assert.equal(rs.liveRelay, 'passthrough');
+    assert.equal(typeof rs.hwDecode, 'boolean');
+    assert.equal(typeof rs.hwEncode, 'boolean');
+    assert.ok(typeof rs.recordingPath === 'string' && rs.recordingPath.length > 0);
+  }
   assert.notEqual(body.report.recommendedRecording?.encoder, 'libvpx');
   assert.ok(body.report.setupGuides?.bareMetalLinux);
   assert.ok(body.report.setupGuides?.dockerCompose);
@@ -390,4 +405,59 @@ test('4. OIDC/passkey sessions skip TOTP enrollment gate and migration clears st
     .get('u-local-invited') as { totp_enabled: number; totp_secret: string | null };
   assert.equal(invitedRow.totp_enabled, 1);
   assert.equal(invitedRow.totp_secret, 'enc-inv');
+});
+
+test('5. GET /api/devices/:id/hardware exposes enriched GPU stats and persisted mediaCapabilities.videoEncoders', async () => {
+  dbMod.db
+    .prepare(
+      `INSERT INTO tenants (id, name, slug, contact_email, lifecycle_state)
+       VALUES ('t-gpu-hw', 'GPU Test Tenant', 'gpu-test', 'gpu@test.local', 'active')`
+    )
+    .run();
+  const hwJson = JSON.stringify({
+    gpus: [
+      {
+        name: 'AMD Radeon RX 7800 XT',
+        vendor: 'amd',
+        vramMb: 16384,
+        vramUsedMb: 4096,
+        usagePct: 42.5,
+        temperatureC: 58,
+        driverVersion: '24.10.1'
+      }
+    ],
+    mediaCapabilities: {
+      cpuCores: 12,
+      videoEncoders: [
+        { codec: 'h264', hw: true, backend: 'amf' },
+        { codec: 'av1', hw: true, backend: 'amf' }
+      ],
+      probedAt: '2026-12-30T15:00:00.000Z'
+    }
+  });
+  dbMod.db
+    .prepare(
+      `INSERT INTO devices (
+         id, mesh_node_id, tenant_id, hostname, os_type, status, lifecycle_state, cpu_cores, hardware_details_json
+       ) VALUES ('dev-gpu-hw-01', 'node//gpu-01', 't-gpu-hw', 'GPU-WS-01', 'windows', 'online', 'active', 12, ?)`
+    )
+    .run(hwJson);
+
+  const res = await app.inject({
+    method: 'GET',
+    url: '/api/devices/dev-gpu-hw-01/hardware',
+    headers: superAdminHeaders
+  });
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.equal(body.gpus.length, 1);
+  assert.equal(body.gpus[0].vendor, 'amd');
+  assert.equal(body.gpus[0].usagePct, 42.5);
+  assert.equal(body.gpus[0].vramMb, 16384);
+  assert.equal(body.gpus[0].vramUsedMb, 4096);
+  assert.equal(body.gpus[0].temperatureC, 58);
+  assert.equal(body.mediaCapabilities.cpuCores, 12);
+  assert.equal(body.mediaCapabilities.videoEncoders.length, 2);
+  assert.equal(body.mediaCapabilities.videoEncoders[0].backend, 'amf');
+  assert.equal(body.mediaCapabilities.videoEncoders[1].codec, 'av1');
 });
