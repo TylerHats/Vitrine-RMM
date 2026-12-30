@@ -251,6 +251,9 @@ export function sanitizeSettingsRowForResponse(row: any): any {
 export function sanitizeUserRowForResponse(row: any): any {
   if (!row) return row;
   const copy = { ...row };
+  const hasLocalPassword = Boolean(String(row.password_hash || '').trim());
+  copy.has_local_password = hasLocalPassword;
+  copy.sso_only = !hasLocalPassword;
   copy.totp_enabled = Boolean(copy.totp_enabled);
   delete copy.password_hash;
   delete copy.totp_secret;

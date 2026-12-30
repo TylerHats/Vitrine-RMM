@@ -239,6 +239,7 @@ export async function createUser(data: {
   email: string;
   password?: string;
   sendInvite?: boolean;
+  ssoOnly?: boolean;
   role: string;
   custom_role_id?: string | null;
   tenant_id?: string | null;
@@ -258,6 +259,7 @@ export async function updateUser(
     tenant_id?: string | null;
     email?: string;
     password?: string;
+    ssoOnly?: boolean;
   }
 ): Promise<{ success: boolean; user?: RbacUser; mfaRequired?: boolean; approvalRequired?: boolean; message?: string; error?: string }> {
   return requestJson(`/users/${encodeURIComponent(id)}`, {

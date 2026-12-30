@@ -179,24 +179,35 @@ async function sendUserInvite(request: any, userId: string): Promise<{ sent: boo
 }
 
 export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
+  const countOtherActiveLocalSuperAdmins = (excludeUserId: string): number =>
+    (
+      db
+        .prepare(
+          "SELECT COUNT(*) as c FROM users WHERE id != ? AND role IN ('msp_super_admin', 'super_admin', 'admin') AND COALESCE(active, 1) = 1 AND password_hash IS NOT NULL AND password_hash != ''"
+        )
+        .get(excludeUserId) as { c: number }
+    ).c;
+
   const insertElevatedUserRecord = (params: {
     username: string;
     email: string;
     role: string;
     customRoleId: string | null;
     tenantId: string | null;
-    passwordHash: string;
-    totpSecret: string;
-    hashedCodesJson: string;
+    passwordHash: string | null;
+    totpSecret: string | null;
+    hashedCodesJson: string | null;
+    totpEnabled?: 0 | 1;
     actorUsername: string;
     auditSuffix?: string;
     /** 1 = role chosen by a super admin (SSO groups ignored), 0 = managed by SSO groups. */
     roleManual?: 0 | 1;
   }) => {
     const id = `u-${crypto.randomUUID().slice(0, 8)}`;
+    const totpEnabled = params.totpEnabled ?? (params.passwordHash ? 1 : 0);
     db.prepare(`
       INSERT INTO users (id, username, email, role, custom_role_id, tenant_id, password_hash, totp_secret, totp_enabled, recovery_codes_json, role_manual)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       params.username,
@@ -206,6 +217,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       params.tenantId,
       params.passwordHash,
       params.totpSecret,
+      totpEnabled,
       params.hashedCodesJson,
       params.roleManual ?? 1
     );
@@ -216,7 +228,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     `).run(
       `aud-usr-${crypto.randomUUID()}`,
       params.actorUsername,
-      `Created user '${params.username}' (${params.role}, ${managedBy})${params.auditSuffix ? ` ${params.auditSuffix}` : ''}`
+      `Created user '${params.username}' (${params.role}, ${managedBy}${params.passwordHash ? '' : ', SSO-only'})${params.auditSuffix ? ` ${params.auditSuffix}` : ''}`
     );
     if (params.roleManual === 0) {
       db.prepare(`INSERT INTO audit_logs (id, username, action, details) VALUES (?, ?, 'User Role Returned To SSO', ?)`).run(
@@ -237,6 +249,8 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     emailChanged: boolean;
     nextTenantId: string | null;
     nextPassHash: string | null;
+    clearLocalPassword?: boolean;
+    provisionLocalMfa?: { totpSecret: string; hashedCodesJson: string } | null;
     actorUsername: string;
     auditSuffix?: string;
     /** The request named a role, so a super admin chose it by hand. */
@@ -244,31 +258,87 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     /** The request chose "Managed by SSO". */
     ssoManaged?: boolean;
   }) => {
-    db.prepare(`
-      UPDATE users
-      SET role = ?,
-          custom_role_id = ?,
-          email = COALESCE(?, email),
-          oidc_issuer = CASE WHEN ? = 1 THEN NULL ELSE oidc_issuer END,
-          oidc_sub = CASE WHEN ? = 1 THEN NULL ELSE oidc_sub END,
-          tenant_id = ?,
-          password_hash = COALESCE(?, password_hash),
-          password_changed_at = CASE WHEN ? IS NOT NULL THEN CURRENT_TIMESTAMP ELSE password_changed_at END
-      WHERE id = ?
-    `).run(
-      params.nextRole,
-      params.nextCustomRoleId,
-      params.nextEmail,
-      params.emailChanged ? 1 : 0,
-      params.emailChanged ? 1 : 0,
-      params.nextTenantId,
-      params.nextPassHash,
-      params.nextPassHash,
-      params.id
-    );
+    if (params.clearLocalPassword) {
+      db.prepare(`
+        UPDATE users
+        SET role = ?,
+            custom_role_id = ?,
+            email = COALESCE(?, email),
+            oidc_issuer = CASE WHEN ? = 1 THEN NULL ELSE oidc_issuer END,
+            oidc_sub = CASE WHEN ? = 1 THEN NULL ELSE oidc_sub END,
+            tenant_id = ?,
+            password_hash = NULL,
+            totp_secret = NULL,
+            totp_enabled = 0,
+            totp_confirmed_at = NULL,
+            recovery_codes_json = NULL
+        WHERE id = ?
+      `).run(
+        params.nextRole,
+        params.nextCustomRoleId,
+        params.nextEmail,
+        params.emailChanged ? 1 : 0,
+        params.emailChanged ? 1 : 0,
+        params.nextTenantId,
+        params.id
+      );
+    } else if (params.provisionLocalMfa) {
+      db.prepare(`
+        UPDATE users
+        SET role = ?,
+            custom_role_id = ?,
+            email = COALESCE(?, email),
+            oidc_issuer = CASE WHEN ? = 1 THEN NULL ELSE oidc_issuer END,
+            oidc_sub = CASE WHEN ? = 1 THEN NULL ELSE oidc_sub END,
+            tenant_id = ?,
+            password_hash = COALESCE(?, password_hash),
+            password_changed_at = CASE WHEN ? IS NOT NULL THEN CURRENT_TIMESTAMP ELSE password_changed_at END,
+            totp_secret = ?,
+            totp_enabled = 1,
+            totp_confirmed_at = NULL,
+            recovery_codes_json = ?
+        WHERE id = ?
+      `).run(
+        params.nextRole,
+        params.nextCustomRoleId,
+        params.nextEmail,
+        params.emailChanged ? 1 : 0,
+        params.emailChanged ? 1 : 0,
+        params.nextTenantId,
+        params.nextPassHash,
+        params.nextPassHash,
+        params.provisionLocalMfa.totpSecret,
+        params.provisionLocalMfa.hashedCodesJson,
+        params.id
+      );
+    } else {
+      db.prepare(`
+        UPDATE users
+        SET role = ?,
+            custom_role_id = ?,
+            email = COALESCE(?, email),
+            oidc_issuer = CASE WHEN ? = 1 THEN NULL ELSE oidc_issuer END,
+            oidc_sub = CASE WHEN ? = 1 THEN NULL ELSE oidc_sub END,
+            tenant_id = ?,
+            password_hash = COALESCE(?, password_hash),
+            password_changed_at = CASE WHEN ? IS NOT NULL THEN CURRENT_TIMESTAMP ELSE password_changed_at END
+        WHERE id = ?
+      `).run(
+        params.nextRole,
+        params.nextCustomRoleId,
+        params.nextEmail,
+        params.emailChanged ? 1 : 0,
+        params.emailChanged ? 1 : 0,
+        params.nextTenantId,
+        params.nextPassHash,
+        params.nextPassHash,
+        params.id
+      );
+    }
 
     if (
       params.nextPassHash ||
+      params.clearLocalPassword ||
       params.nextRole !== params.existing.role ||
       params.nextTenantId !== (params.existing.tenant_id ?? null) ||
       params.nextCustomRoleId !== (params.existing.custom_role_id ?? null) ||
@@ -308,7 +378,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     `).run(
       `aud-uedit-${crypto.randomUUID()}`,
       params.actorUsername,
-      `Updated user '${params.existing.username}' (${params.nextRole})${params.auditSuffix ? ` ${params.auditSuffix}` : ''}`
+      `Updated user '${params.existing.username}' (${params.nextRole})${params.clearLocalPassword ? ' (switched to SSO-only)' : ''}${params.auditSuffix ? ` ${params.auditSuffix}` : ''}`
     );
 
     return db.prepare('SELECT * FROM users WHERE id = ?').get(params.id);
@@ -320,6 +390,26 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     const requesterName = String(reqRow.requester_username || ctx.approverUsername || 'super_admin');
 
     if (payload.kind === 'create_super_admin') {
+      const isSsoOnly = Boolean(payload.ssoOnly);
+      if (isSsoOnly) {
+        if (!payload.username || !payload.email || !payload.role) {
+          throw new Error('Pending Super Admin SSO-only user creation fields are missing.');
+        }
+        const created = insertElevatedUserRecord({
+          username: String(payload.username),
+          email: String(payload.email),
+          role: String(payload.role),
+          customRoleId: payload.custom_role_id || null,
+          tenantId: null,
+          passwordHash: null,
+          totpSecret: null,
+          hashedCodesJson: null,
+          totpEnabled: 0,
+          actorUsername: requesterName,
+          auditSuffix: `(Dual-Control approved by ${ctx.approverUsername})`
+        });
+        return { success: true, user: sanitizeUserRowForResponse(created) };
+      }
       const stashed = pendingUserCreateCredentials.get(shaKey);
       pendingUserCreateCredentials.delete(shaKey);
       const passwordHash = stashed?.passwordHash || (typeof payload.passwordHash === 'string' ? payload.passwordHash : '');
@@ -357,6 +447,14 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       }
       const stashedPwd = pendingUserElevatePasswords.get(shaKey);
       pendingUserElevatePasswords.delete(shaKey);
+      const clearLocalPassword = Boolean(payload.clearLocalPassword);
+      const provisionLocalMfa =
+        !clearLocalPassword && !String(existing.password_hash || '').trim() && stashedPwd?.passwordHash
+          ? {
+              totpSecret: encryptVaultSecret(generateRandomBase32(20)),
+              hashedCodesJson: JSON.stringify(generateOneTimeRecoveryCodes(8).hashedCodes)
+            }
+          : null;
       const updated = applyUserUpdateRecord({
         id: existing.id,
         existing,
@@ -365,7 +463,9 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         nextEmail: payload.email ?? null,
         emailChanged: Boolean(payload.emailChanged),
         nextTenantId: isSuperAdminRole(nextRole) ? null : payload.tenant_id ?? null,
-        nextPassHash: stashedPwd?.passwordHash || null,
+        nextPassHash: clearLocalPassword ? null : stashedPwd?.passwordHash || null,
+        clearLocalPassword,
+        provisionLocalMfa,
         actorUsername: requesterName,
         auditSuffix: `(Dual-Control approved by ${ctx.approverUsername})`
       });
@@ -1432,9 +1532,15 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       soloSuperAdminBreakGlass?: boolean;
       /** Email the person a one-time link to set their own password instead of giving them one. */
       sendInvite?: boolean;
+      /** Create a passwordless SSO-only account (local password login, invites, and resets disabled). */
+      ssoOnly?: boolean;
     };
-    const sendInvite = Boolean(body.sendInvite);
-    if (sendInvite && !body.password) {
+    const ssoOnly = Boolean(body.ssoOnly);
+    if (ssoOnly && body.password && String(body.password).length > 0) {
+      return reply.status(400).send({ error: 'SSO-only accounts cannot have a local password.' });
+    }
+    const effectiveSendInvite = !ssoOnly && Boolean(body.sendInvite);
+    if (effectiveSendInvite && !body.password) {
       // Unusable random password until the invite link is used.
       body.password = crypto.randomBytes(32).toString('base64url');
     }
@@ -1454,7 +1560,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     if (!username || !email || !email.includes('@')) {
       return reply.status(400).send({ error: 'Valid username and email are required.' });
     }
-    if (!body.password || body.password.length < 10) {
+    if (!ssoOnly && (!body.password || body.password.length < 10)) {
       return reply.status(400).send({ error: 'User password must be at least 10 characters.' });
     }
     const cleanTenantId = body.tenant_id ? String(body.tenant_id).trim() : '';
@@ -1469,11 +1575,18 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       return reply.status(409).send({ error: 'Username or email already exists.' });
     }
 
-    const passwordHash = await hashPasswordScryptAsync(body.password);
-    const rawBase32 = generateRandomBase32(20);
-    const totpSecret = encryptVaultSecret(rawBase32);
-    const { plaintextCodes, hashedCodes } = generateOneTimeRecoveryCodes(8);
-    const hashedCodesJson = JSON.stringify(hashedCodes);
+    let passwordHash: string | null = null;
+    let totpSecret: string | null = null;
+    let plaintextCodes: string[] | null = null;
+    let hashedCodesJson: string | null = null;
+    if (!ssoOnly) {
+      passwordHash = await hashPasswordScryptAsync(String(body.password));
+      const rawBase32 = generateRandomBase32(20);
+      totpSecret = encryptVaultSecret(rawBase32);
+      const generatedCodes = generateOneTimeRecoveryCodes(8);
+      plaintextCodes = generatedCodes.plaintextCodes;
+      hashedCodesJson = JSON.stringify(generatedCodes.hashedCodes);
+    }
 
     let approvalRes: EvaluateApprovalResult | null = null;
     if (isSuperAdminRole(role)) {
@@ -1485,23 +1598,30 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         role,
         custom_role_id: body.custom_role_id || null,
         tenant_id: null,
-        passwordCommitment: crypto
-          .createHmac('sha256', deriveVaultSubkey('approval-user-payload-v1'))
-          .update(body.password, 'utf8')
-          .digest('hex')
+        ssoOnly,
+        ...(!ssoOnly
+          ? {
+              passwordCommitment: crypto
+                .createHmac('sha256', deriveVaultSubkey('approval-user-payload-v1'))
+                .update(String(body.password), 'utf8')
+                .digest('hex')
+            }
+          : {})
       };
       const { sha256 } = canonicalPayloadHash(payloadForHash);
-      pendingUserCreateCredentials.set(sha256, {
-        passwordHash,
-        totpSecret,
-        hashedCodesJson,
-        expiresAt: Date.now() + 24 * 60 * 60_000
-      });
+      if (!ssoOnly && passwordHash && totpSecret && hashedCodesJson) {
+        pendingUserCreateCredentials.set(sha256, {
+          passwordHash,
+          totpSecret,
+          hashedCodesJson,
+          expiresAt: Date.now() + 24 * 60 * 60_000
+        });
+      }
 
       approvalRes = evaluateOrConsumeApproval({
         actionKey: 'user_role_elevation',
         actorUser: request.auth?.user,
-        targetSummary: `Create Super Admin account '${username}' (${role})`,
+        targetSummary: `Create Super Admin account '${username}' (${role}${ssoOnly ? ', SSO-only' : ''})`,
         payloadForHash,
         approvalRequestId: body.approvalRequestId || null,
         soloSuperAdminBreakGlass: Boolean(body.soloSuperAdminBreakGlass),
@@ -1528,6 +1648,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         passwordHash,
         totpSecret,
         hashedCodesJson,
+        totpEnabled: ssoOnly ? 0 : 1,
         actorUsername: getActorUsername(request),
         roleManual: ssoManaged ? 0 : 1
       });
@@ -1536,7 +1657,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     }
 
     let invite: { sent: boolean; error?: string } | undefined;
-    if (sendInvite && created?.id) {
+    if (effectiveSendInvite && created?.id) {
       invite = await sendUserInvite(request, created.id);
     }
 
@@ -1544,7 +1665,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       success: true,
       user: sanitizeUserRowForResponse(created),
       ...(invite ? { invite } : {}),
-      recoveryCodes: plaintextCodes,
+      ...(plaintextCodes ? { recoveryCodes: plaintextCodes } : {}),
       ...(approvalRes?.usedBreakGlass ? { usedBreakGlass: true } : {}),
       ...(approvalRes?.consumedRequestId ? { consumedRequestId: approvalRes.consumedRequestId } : {})
     };
@@ -1564,12 +1685,27 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       tenant_id?: string | null;
       password?: string;
       email?: string;
+      ssoOnly?: boolean;
       approvalRequestId?: string;
       soloSuperAdminBreakGlass?: boolean;
     };
     const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as any;
     if (!existing) return reply.status(404).send({ error: 'User not found' });
 
+    const currentlyHasLocalPassword = Boolean(String(existing.password_hash || '').trim());
+    if (body.ssoOnly === true && body.password && body.password.trim()) {
+      return reply.status(400).send({ error: 'SSO-only accounts cannot have a local password.' });
+    }
+    if (!currentlyHasLocalPassword && body.ssoOnly !== false && body.password && body.password.trim()) {
+      return reply.status(400).send({
+        error: 'This account is SSO-only. Uncheck SSO-only mode to assign a local password.'
+      });
+    }
+    if (!currentlyHasLocalPassword && body.ssoOnly === false && (!body.password || body.password.length < 10)) {
+      return reply.status(400).send({
+        error: 'Provide a password (10+ characters) when switching an SSO-only account to local password sign-in.'
+      });
+    }
     if (body.password !== undefined && body.password !== '' && body.password.length < 10) {
       return reply.status(400).send({ error: 'User password must be at least 10 characters.' });
     }
@@ -1605,6 +1741,17 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         return reply.status(400).send({ error: 'Cannot demote the last MSP Super Admin account.' });
       }
     }
+    if (
+      currentlyHasLocalPassword &&
+      isSuperAdminRole(existing.role) &&
+      (!isSuperAdminRole(nextRole) || body.ssoOnly === true) &&
+      countOtherActiveLocalSuperAdmins(id) < 1
+    ) {
+      return reply.status(400).send({
+        error:
+          'Cannot remove local password sign-in from the last break-glass local MSP Super Admin account. Keep at least one Super Admin with a local password.'
+      });
+    }
 
     const nextTenantId = isSuperAdminRole(nextRole)
       ? null
@@ -1625,8 +1772,18 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     const nextCustomRoleId =
       body.custom_role_id !== undefined ? body.custom_role_id || null : existing.custom_role_id ?? null;
 
+    const clearLocalPassword = Boolean(body.ssoOnly === true && currentlyHasLocalPassword);
     const nextPassHash =
-      body.password && body.password.length >= 10 ? await hashPasswordScryptAsync(body.password) : null;
+      !clearLocalPassword && body.password && body.password.length >= 10
+        ? await hashPasswordScryptAsync(body.password)
+        : null;
+    const provisionLocalMfa =
+      !currentlyHasLocalPassword && body.ssoOnly === false && nextPassHash
+        ? {
+            totpSecret: encryptVaultSecret(generateRandomBase32(20)),
+            hashedCodesJson: JSON.stringify(generateOneTimeRecoveryCodes(8).hashedCodes)
+          }
+        : null;
 
     let approvalRes: EvaluateApprovalResult | null = null;
     if (!isSuperAdminRole(existing.role) && isSuperAdminRole(nextRole)) {
@@ -1641,7 +1798,8 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         tenant_id: nextTenantId,
         email: nextEmail,
         emailChanged,
-        ...(body.password
+        clearLocalPassword,
+        ...(body.password && !clearLocalPassword
           ? {
               passwordCommitment: crypto
                 .createHmac('sha256', deriveVaultSubkey('approval-user-payload-v1'))
@@ -1688,6 +1846,8 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         emailChanged,
         nextTenantId,
         nextPassHash,
+        clearLocalPassword,
+        provisionLocalMfa,
         actorUsername: getActorUsername(request),
         roleExplicit: body.role !== undefined && !wantsSsoManaged,
         ssoManaged: wantsSsoManaged
@@ -1742,6 +1902,11 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     const { id } = request.params as { id: string };
     const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as any;
     if (!existing) return reply.status(404).send({ error: 'User not found' });
+    if (!String(existing.password_hash || '').trim()) {
+      return reply.status(400).send({
+        error: 'SSO-only accounts authenticate and verify MFA through your identity provider and do not use local TOTP.'
+      });
+    }
 
     const details = getOrEnrollUserMfaDetails(id, { resetEnrollment: true, callerMfaVerified: true });
     revokeUserSessions(id);
@@ -1770,7 +1935,7 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     if (request.auth?.user.id === id) {
       return reply.status(400).send({ error: 'Cannot delete your currently signed-in account.' });
     }
-    const target = db.prepare('SELECT id, username, role FROM users WHERE id = ?').get(id) as any;
+    const target = db.prepare('SELECT id, username, role, password_hash FROM users WHERE id = ?').get(id) as any;
     if (!target) return reply.status(404).send({ error: 'User not found' });
 
     const quorumCheck = assertUserChangePreservesApprovalQuorum(id, null, true);
@@ -1786,6 +1951,12 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       ).c;
       if (adminCount <= 1) {
         return reply.status(400).send({ error: 'Cannot delete the last MSP Super Admin account.' });
+      }
+      if (Boolean(String(target.password_hash || '').trim()) && countOtherActiveLocalSuperAdmins(id) < 1) {
+        return reply.status(400).send({
+          error:
+            'Cannot delete the last break-glass local MSP Super Admin account. Keep at least one Super Admin with a local password.'
+        });
       }
     }
 

@@ -58,6 +58,7 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserName, setNewUserName] = useState('');
   const [newUserPassword, setNewUserPassword] = useState('');
+  const [newUserSsoOnly, setNewUserSsoOnly] = useState(false);
   const [newUserRole, setNewUserRole] = useState<'super_admin' | 'technician' | 'client_admin' | 'auditor' | 'sso'>('technician');
   const [newUserCustomRoleId, setNewUserCustomRoleId] = useState('');
   const [newUserTenantId, setNewUserTenantId] = useState('');
@@ -105,6 +106,7 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
   const [editUserCustomRoleId, setEditUserCustomRoleId] = useState<string>('');
   const [editUserTenantId, setEditUserTenantId] = useState<string>('');
   const [editUserPassword, setEditUserPassword] = useState<string>('');
+  const [editUserSsoOnly, setEditUserSsoOnly] = useState<boolean>(false);
   const [showSessionsDrawer, setShowSessionsDrawer] = useState(false);
 
   const [newRoleName, setNewRoleName] = useState('');
@@ -153,8 +155,8 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
       setUserNotice('Error: Name and email address are required.');
       return;
     }
-    const sendInvite = newUserPassword.length === 0;
-    if (!sendInvite && newUserPassword.length < 10) {
+    const sendInvite = !newUserSsoOnly && newUserPassword.length === 0;
+    if (!newUserSsoOnly && !sendInvite && newUserPassword.length < 10) {
       setUserNotice('Error: Initial password must be at least 10 characters (or leave it empty to email an invite).');
       return;
     }
@@ -167,7 +169,11 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
       const res = await createUser({
         username: newUserName.trim(),
         email: newUserEmail.trim(),
-        ...(sendInvite ? { sendInvite: true } : { password: newUserPassword }),
+        ...(newUserSsoOnly
+          ? { ssoOnly: true }
+          : sendInvite
+            ? { sendInvite: true }
+            : { password: newUserPassword }),
         role: newUserRole,
         custom_role_id: newUserCustomRoleId || null,
         tenant_id: newUserRole === 'client_admin' ? effectiveNewUserTenantId : null
@@ -184,10 +190,13 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
         setNewUserEmail('');
         setNewUserName('');
         setNewUserPassword('');
+        setNewUserSsoOnly(false);
         setNewUserCustomRoleId('');
         const invite = (res as { invite?: { sent: boolean; error?: string } }).invite;
         setUserNotice(
-          invite
+          newUserSsoOnly || res.user.sso_only
+            ? `✓ Created SSO-only account ${res.user.email} (${formatRoleLabel(res.user.role)}). They can sign in via SSO once their verified email matches.`
+            : invite
             ? invite.sent
               ? `✓ Created ${res.user.email} and emailed an invite to set their password.`
               : `Created ${res.user.email}, but the invite email was not sent (${invite.error || 'check SMTP settings'}).`
@@ -200,6 +209,7 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
         setNewUserEmail('');
         setNewUserName('');
         setNewUserPassword('');
+        setNewUserSsoOnly(false);
         setNewUserCustomRoleId('');
         setUserNotice(`⏳ ${res.message || 'User creation queued for Dual-Control approval.'}`);
       } else {
@@ -218,17 +228,28 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
       setUserNotice('Error: Client Admin accounts must be scoped to a specific Client organization.');
       return;
     }
+    const targetUser = users.find((x) => x.id === userId);
     const payload: {
       role?: string;
       custom_role_id?: string | null;
       tenant_id?: string | null;
       password?: string;
+      ssoOnly?: boolean;
     } = {
       role: editUserRole,
       custom_role_id: editUserCustomRoleId || null,
       ...(editUserRole === 'sso' ? {} : { tenant_id: editUserRole === 'client_admin' ? editUserTenantId : null })
     };
-    if (editUserPassword.trim()) {
+    if (editUserSsoOnly) {
+      payload.ssoOnly = true;
+    } else if (targetUser?.sso_only && !editUserSsoOnly) {
+      if (editUserPassword.trim().length < 10) {
+        setUserNotice('Provide a password (10+ characters) when switching an SSO-only account to local password sign-in.');
+        return;
+      }
+      payload.ssoOnly = false;
+      payload.password = editUserPassword.trim();
+    } else if (editUserPassword.trim()) {
       if (editUserPassword.trim().length < 10) {
         setUserNotice('New password must be at least 10 characters.');
         return;
@@ -607,8 +628,17 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
             <input
               type="password"
               className="glass-input"
-              style={{ fontSize: '0.78rem' }}
-              placeholder="Password (10+ chars), or leave empty to email an invite"
+              style={{
+                fontSize: '0.78rem',
+                opacity: newUserSsoOnly ? 0.5 : 1,
+                cursor: newUserSsoOnly ? 'not-allowed' : undefined
+              }}
+              placeholder={
+                newUserSsoOnly
+                  ? 'Disabled — signs in with SSO only'
+                  : 'Password (10+ chars), or leave empty to email an invite'
+              }
+              disabled={newUserSsoOnly}
               value={newUserPassword}
               onChange={(e) => setNewUserPassword(e.target.value)}
             />
@@ -619,6 +649,9 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
               onChange={(e) => {
                 const nextRole = e.target.value as 'super_admin' | 'technician' | 'client_admin' | 'auditor' | 'sso';
                 setNewUserRole(nextRole);
+                if (nextRole === 'sso' && newUserPassword === '') {
+                  setNewUserSsoOnly(true);
+                }
                 if (nextRole === 'client_admin' && !newUserTenantId && assignableTenants[0]?.id) {
                   setNewUserTenantId(assignableTenants[0].id);
                 }
@@ -630,6 +663,33 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
               <option value="client_admin">Client Admin (Tenant Scoped)</option>
               <option value="sso">Managed by SSO</option>
             </select>
+            <label
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.45rem',
+                fontSize: '0.76rem',
+                color: 'var(--text-main)',
+                cursor: 'pointer',
+                flexBasis: '100%'
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={newUserSsoOnly}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setNewUserSsoOnly(checked);
+                  if (checked) setNewUserPassword('');
+                }}
+              />
+              <span>SSO-Only Account (no local password)</span>
+            </label>
+            {newUserSsoOnly && (
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', flexBasis: '100%' }}>
+                Signs in through SSO only (matched by verified email). Local password sign-in, password invites, and local password resets are permanently blocked.
+              </div>
+            )}
             {newUserRole === 'sso' && (
               <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', flexBasis: '100%' }}>
                 SSO group rules choose this person&apos;s role when they first sign in with SSO. Until then the account is Read-Only Auditor, so it has no extra access.
@@ -767,7 +827,23 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
                     <React.Fragment key={u.id}>
                       <tr>
                         <td>
-                          <div style={{ fontWeight: 600, fontSize: '0.8rem' }}>{u.username}</div>
+                          <div style={{ fontWeight: 600, fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                            <span>{u.username}</span>
+                            {u.sso_only && (
+                              <span
+                                className="status-pill"
+                                style={{
+                                  fontSize: '0.62rem',
+                                  padding: '0.1rem 0.4rem',
+                                  background: 'rgba(0, 242, 254, 0.12)',
+                                  border: '1px solid rgba(0, 242, 254, 0.35)',
+                                  color: 'var(--primary)'
+                                }}
+                              >
+                                SSO-Only
+                              </span>
+                            )}
+                          </div>
                           <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>{u.email}</div>
                         </td>
                         <td>
@@ -803,27 +879,32 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
                                   setEditUserCustomRoleId(u.custom_role_id || '');
                                   setEditUserTenantId(u.tenant_id || '');
                                   setEditUserPassword('');
+                                  setEditUserSsoOnly(Boolean(u.sso_only));
                                 }
                               }}
                             >
                               <Edit3 size={13} />
                             </button>
-                            <button
-                              type="button"
-                              className="btn-glass btn-icon"
-                              title="Resend Invite / Password Setup Link"
-                              onClick={() => void handleResendInvite(u.id, u.email)}
-                            >
-                              <Mail size={13} />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-glass btn-icon"
-                              title="Reset User TOTP MFA"
-                              onClick={() => handleResetUserMfa(u.id, u.username)}
-                            >
-                              <KeyRound size={13} color="var(--accent-warning)" />
-                            </button>
+                            {!u.sso_only && (
+                              <button
+                                type="button"
+                                className="btn-glass btn-icon"
+                                title="Resend Invite / Password Setup Link"
+                                onClick={() => void handleResendInvite(u.id, u.email)}
+                              >
+                                <Mail size={13} />
+                              </button>
+                            )}
+                            {!u.sso_only && (
+                              <button
+                                type="button"
+                                className="btn-glass btn-icon"
+                                title="Reset User TOTP MFA"
+                                onClick={() => handleResetUserMfa(u.id, u.username)}
+                              >
+                                <KeyRound size={13} color="var(--accent-warning)" />
+                              </button>
+                            )}
                             {users.length > 1 && (
                               <button
                                 type="button"
@@ -892,11 +973,45 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
                                   ))}
                                 </select>
                               )}
+                              <label
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '0.35rem',
+                                  fontSize: '0.73rem',
+                                  color: 'var(--text-main)',
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={editUserSsoOnly}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    setEditUserSsoOnly(checked);
+                                    if (checked) setEditUserPassword('');
+                                  }}
+                                />
+                                <span>SSO-Only</span>
+                              </label>
                               <input
                                 type="password"
                                 className="glass-input"
-                                style={{ flex: 1, minWidth: '140px', fontSize: '0.74rem' }}
-                                placeholder="Optional new password (10+ chars)"
+                                style={{
+                                  flex: 1,
+                                  minWidth: '140px',
+                                  fontSize: '0.74rem',
+                                  opacity: editUserSsoOnly ? 0.5 : 1,
+                                  cursor: editUserSsoOnly ? 'not-allowed' : undefined
+                                }}
+                                disabled={editUserSsoOnly}
+                                placeholder={
+                                  editUserSsoOnly
+                                    ? 'Disabled — SSO-only account'
+                                    : u.sso_only
+                                      ? 'Required: new password (10+ chars) to enable local sign-in'
+                                      : 'Optional new password (10+ chars)'
+                                }
                                 value={editUserPassword}
                                 onChange={(e) => setEditUserPassword(e.target.value)}
                               />

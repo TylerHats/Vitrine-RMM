@@ -898,6 +898,8 @@ export interface RbacUser {
   custom_role_name?: string | null;
   totp_enabled?: number | boolean;
   totp_confirmed?: boolean;
+  has_local_password?: boolean;
+  sso_only?: boolean;
   oidc_issuer?: string | null;
   /** 1 when a super admin set the role by hand, so SSO groups do not change it. */
   role_manual?: number | boolean;
