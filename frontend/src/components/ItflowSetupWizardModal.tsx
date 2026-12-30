@@ -432,7 +432,7 @@ const ItflowSetupWizardDialog: React.FC<Omit<ItflowSetupWizardModalProps, 'isOpe
                   }}
                 >
                   <strong>How to generate your ITFlow API Key:</strong> Log into ITFlow as an Administrator &rarr;{' '}
-                  <strong>Administration &rarr; Settings &rarr; API Keys &rarr; New Key</strong>. Paste the base URL (e.g.{' '}
+                  <strong>Admin &rarr; Users &rarr; API Keys &rarr; New API Key</strong> (or <em>Settings &rarr; API Keys</em> on older ITFlow builds). Paste the base URL (e.g.{' '}
                   <code>https://itflow.yourmsp.com</code> or <code>https://itflow.yourmsp.com/api/v1</code>) and key below. Vitrine never alters ITFlow until you explicitly review client mappings in Step 2.
                 </div>
 
@@ -545,6 +545,24 @@ const ItflowSetupWizardDialog: React.FC<Omit<ItflowSetupWizardModalProps, 'isOpe
                 </div>
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.7rem', maxHeight: '42vh', overflowY: 'auto', paddingRight: '0.25rem' }}>
+                  {suggestions.length === 0 && (
+                    <div
+                      style={{
+                        background: 'rgba(56, 189, 248, 0.08)',
+                        border: '1px solid rgba(56, 189, 248, 0.28)',
+                        borderRadius: '10px',
+                        padding: '1rem 1.1rem',
+                        fontSize: '0.8rem',
+                        lineHeight: 1.5,
+                        color: 'var(--text-main)'
+                      }}
+                    >
+                      <strong>No Vitrine client organizations to map yet.</strong>{' '}
+                      ITFlow discovery succeeded and found <strong>{itflowClients.length}</strong> client(s) in ITFlow, but Vitrine currently has{' '}
+                      <strong>0 client organizations</strong>. You can finish saving the ITFlow connection now, create your clients under{' '}
+                      <strong>Clients</strong>, and then re-open the ITFlow Setup Wizard to map them.
+                    </div>
+                  )}
                   {filteredSuggestions.map((s) => {
                     const d = drafts[s.tenant_id];
                     if (!d) return null;

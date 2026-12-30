@@ -459,7 +459,7 @@ export const AgentsSigningProxyTab: React.FC<AgentsSigningProxyTabProps> = ({
               border: '1px solid rgba(245, 158, 11, 0.25)'
             }}
           >
-            <strong>Relay &amp; Bandwidth Note:</strong> Server-side session recording processes relayed remote screen media through the Vitrine server. In any future direct P2P WebRTC mode, enabling server-side recording would force sessions through the server relay — increasing server bandwidth usage and adding a relay hop.
+            <strong>Server Load &amp; Bandwidth Note:</strong> Remote screen sessions stream over relayed WSS (<code>/ws/media</code>) and server-side recording transcodes frames to <code>.webm</code> on the Vitrine host via <code>ffmpeg</code>. Enabling automatic recording increases server CPU (encoding), bandwidth, and disk usage proportionally to concurrent recorded sessions.
           </div>
         </div>
 
