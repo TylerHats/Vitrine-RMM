@@ -1275,7 +1275,12 @@ export function App() {
                 <ShadowItView selectedTenantId={selectedTenantId} currentUser={currentUser} />
               )}
               {effectiveView === 'migrations' && checkIsSuperAdmin(currentUser) && (
-                <MigrationsHubView tenants={tenants} selectedTenantId={selectedTenantId} currentUser={currentUser} />
+                <MigrationsHubView
+                  tenants={tenants}
+                  selectedTenantId={selectedTenantId}
+                  currentUser={currentUser}
+                  onFleetChanged={() => void loadFleetData(true)}
+                />
               )}
               {effectiveView === 'settings' && checkIsSuperAdmin(currentUser) && (
                 <SettingsView

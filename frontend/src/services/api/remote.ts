@@ -480,13 +480,28 @@ export async function testDiscoverMeshMigration(payload: {
   });
 }
 
+export interface MeshMigrationGroupMapping {
+  mode: 'create' | 'existing' | 'unassigned' | 'skip';
+  tenantId?: string;
+  newTenantName?: string;
+  contactEmail?: string;
+}
+
 export async function importMeshMigrationNodes(payload: {
   url?: string;
   apiToken?: string;
   allowSelfSigned?: boolean;
   selectedNodeIds?: string[];
   tenantId?: string;
-}): Promise<{ success?: boolean; importedCount?: number; totalDiscovered?: number; error?: string }> {
+  groupMappings?: Record<string, MeshMigrationGroupMapping>;
+}): Promise<{
+  success?: boolean;
+  importedCount?: number;
+  createdTenants?: number;
+  skippedCount?: number;
+  totalDiscovered?: number;
+  error?: string;
+}> {
   return requestJson('/migrations/meshcentral/import', {
     method: 'POST',
     body: JSON.stringify(payload),

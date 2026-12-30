@@ -2443,6 +2443,12 @@ fi
       allowSelfSigned?: boolean;
       selectedNodeIds?: string[];
       tenantId?: string;
+      groupMappings?: Record<string, {
+        mode?: 'create' | 'existing' | 'unassigned' | 'skip';
+        tenantId?: string;
+        newTenantName?: string;
+        contactEmail?: string;
+      }>;
     };
     const saved = (db
       .prepare('SELECT meshcentral_url, meshcentral_api_token, meshcentral_allow_self_signed FROM settings WHERE id = 1')
@@ -2463,24 +2469,84 @@ fi
     if (!report.reachable || !report.authenticated) {
       return reply.code(400).send({ error: report.error || 'Failed to connect to MeshCentral.' });
     }
+
+    const ensureUnassignedTenant = (): string => {
+      const existing = db.prepare("SELECT id FROM tenants WHERE id = 't-unassigned'").get() as { id?: string } | undefined;
+      if (!existing?.id) {
+        db.prepare(
+          "INSERT INTO tenants (id, name, slug, contact_email, device_count, lifecycle_state, is_system_sandbox) VALUES ('t-unassigned', 'Unassigned Endpoints', 'unassigned-endpoints', 'admin@internal', 0, 'active', 0)"
+        ).run();
+      }
+      return 't-unassigned';
+    };
+
+    const createOrReuseTenantByName = (rawName: string, contactEmail?: string): { id: string; created: boolean } => {
+      const cleanName = String(rawName || '').trim() || 'Imported MeshCentral Client';
+      const existing = db
+        .prepare(
+          "SELECT id FROM tenants WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) AND COALESCE(is_system_sandbox, 0) = 0 AND COALESCE(lifecycle_state, 'active') != 'deleted' LIMIT 1"
+        )
+        .get(cleanName) as { id?: string } | undefined;
+      if (existing?.id) return { id: existing.id, created: false };
+
+      const id = `t-${crypto.randomUUID().slice(0, 8)}`;
+      const baseSlug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'client';
+      const slugTaken = db.prepare('SELECT id FROM tenants WHERE slug = ?').get(baseSlug) as { id?: string } | undefined;
+      const slug = slugTaken?.id ? `${baseSlug}-${id.slice(2, 6)}` : baseSlug;
+      const email = String(contactEmail || '').trim() || `admin@${slug}.local`;
+      db.prepare(
+        "INSERT INTO tenants (id, name, slug, contact_email, device_count, lifecycle_state, is_system_sandbox) VALUES (?, ?, ?, ?, 0, 'active', 0)"
+      ).run(id, cleanName, slug, email);
+      return { id, created: true };
+    };
+
     const wantedIds = Array.isArray(b.selectedNodeIds) && b.selectedNodeIds.length > 0 ? new Set(b.selectedNodeIds) : null;
-    const defaultTenant =
-      (b.tenantId && db.prepare('SELECT id FROM tenants WHERE id = ?').get(b.tenantId) ? b.tenantId : null) ||
-      ((db.prepare("SELECT id FROM tenants WHERE id = 't-unassigned'").get() as { id?: string } | undefined)?.id) ||
-      ((db.prepare('SELECT id FROM tenants WHERE COALESCE(is_system_sandbox, 0) = 0 ORDER BY created_at ASC LIMIT 1').get() as { id?: string } | undefined)?.id) ||
-      't-unassigned';
-    if (defaultTenant === 't-unassigned' && !db.prepare("SELECT id FROM tenants WHERE id = 't-unassigned'").get()) {
-      db.prepare("INSERT INTO tenants (id, name, slug, contact_email, device_count) VALUES ('t-unassigned', 'Unassigned Endpoints', 'unassigned-endpoints', 'admin@internal', 0)").run();
-    }
+    const defaultTenantId =
+      b.tenantId && db.prepare('SELECT id FROM tenants WHERE id = ?').get(b.tenantId)
+        ? b.tenantId
+        : null;
 
     let importedCount = 0;
+    let createdTenants = 0;
+    let skippedCount = 0;
+    const touchedTenantIds = new Set<string>();
+
     for (const agent of report.agents || []) {
       if (wantedIds && !wantedIds.has(agent.nodeId)) continue;
-      const existing = db.prepare('SELECT id FROM devices WHERE mesh_node_id = ?').get(agent.nodeId) as { id?: string } | undefined;
+      const gm = b.groupMappings && agent.meshId ? b.groupMappings[agent.meshId] : undefined;
+      if (gm?.mode === 'skip') {
+        skippedCount++;
+        continue;
+      }
+
+      let targetTenantId: string;
+      if (gm?.mode === 'create') {
+        const res = createOrReuseTenantByName(gm.newTenantName || agent.meshName || 'Imported MeshCentral Client', gm.contactEmail);
+        targetTenantId = res.id;
+        if (res.created) createdTenants++;
+      } else if (gm?.mode === 'existing' && gm.tenantId && db.prepare('SELECT id FROM tenants WHERE id = ?').get(gm.tenantId)) {
+        targetTenantId = gm.tenantId;
+      } else if (gm?.mode === 'unassigned') {
+        targetTenantId = ensureUnassignedTenant();
+      } else if (defaultTenantId) {
+        targetTenantId = defaultTenantId;
+      } else {
+        targetTenantId = ensureUnassignedTenant();
+      }
+      touchedTenantIds.add(targetTenantId);
+
+      const existing = db.prepare('SELECT id, tenant_id FROM devices WHERE mesh_node_id = ?').get(agent.nodeId) as
+        | { id?: string; tenant_id?: string }
+        | undefined;
       if (existing?.id) {
+        if (gm && gm.mode !== 'unassigned' && existing.tenant_id === 't-unassigned' && targetTenantId !== 't-unassigned') {
+          db.prepare('UPDATE devices SET tenant_id = ? WHERE id = ?').run(targetTenantId, existing.id);
+          touchedTenantIds.add('t-unassigned');
+        }
         importedCount++;
         continue;
       }
+
       const newId = `dev-${crypto.randomUUID().slice(0, 8)}`;
       db.prepare(`
         INSERT INTO devices (
@@ -2491,20 +2557,34 @@ fi
       `).run(
         newId,
         agent.nodeId,
-        defaultTenant,
-        agent.hostname || agent.nodeId.slice(0, 24),
-        agent.osType || 'windows',
-        agent.osDesc || '',
-        agent.ipAddress || '',
+        targetTenantId,
+        String(agent.hostname || agent.nodeId.slice(0, 24) || 'Unknown'),
+        String(agent.osType || 'windows'),
+        String(agent.osDesc || 'Unknown OS'),
+        String(agent.ipAddress || '0.0.0.0'),
         agent.online ? 'online' : 'offline',
-        agent.manufacturer || null,
-        agent.model || null,
-        agent.serialNumber || null
+        String(agent.manufacturer || ''),
+        String(agent.model || ''),
+        String(agent.serialNumber || '')
       );
       importedCount++;
     }
+
+    const updateTenantCount = db.prepare(
+      "UPDATE tenants SET device_count = (SELECT COUNT(*) FROM devices WHERE tenant_id = tenants.id AND COALESCE(lifecycle_state, 'active') = 'active') WHERE id = ?"
+    );
+    for (const tid of touchedTenantIds) {
+      updateTenantCount.run(tid);
+    }
+
     await meshBridge.reconnectAndWait(3500);
-    return { success: true, importedCount, totalDiscovered: (report.agents || []).length };
+    return {
+      success: true,
+      importedCount,
+      createdTenants,
+      skippedCount,
+      totalDiscovered: (report.agents || []).length
+    };
   });
 
   server.post('/api/migrations/meshcentral/disconnect', async (request: any, reply: any) => {

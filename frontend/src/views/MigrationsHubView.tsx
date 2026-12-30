@@ -13,7 +13,8 @@ import {
   importMeshMigrationNodes,
   disconnectMeshMigration,
   type MeshMigrationDiscoveredAgent,
-  type MeshMigrationDiscoveredGroup
+  type MeshMigrationDiscoveredGroup,
+  type MeshMigrationGroupMapping
 } from '../services/api.js';
 import { formatMigrationStage, formatOsLabel } from '../utils/displayFormatters.js';
 import { isSuperAdmin as checkIsSuperAdmin } from '../utils/permissions.js';
@@ -49,9 +50,15 @@ interface MigrationsHubViewProps {
   tenants: Tenant[];
   selectedTenantId?: string;
   currentUser?: AuthUser | null;
+  onFleetChanged?: () => void;
 }
 
-export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ tenants, selectedTenantId = 'all', currentUser }) => {
+export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
+  tenants,
+  selectedTenantId = 'all',
+  currentUser,
+  onFleetChanged
+}) => {
   const [providers, setProviders] = useState<MigrationProviderItem[]>([]);
   const [providersLoaded, setProvidersLoaded] = useState(false);
   const [providerId, setProviderId] = useState('meshcentral2');
@@ -80,7 +87,7 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ tenants, s
   const [mcGroups, setMcGroups] = useState<MeshMigrationDiscoveredGroup[]>([]);
   const [mcAgents, setMcAgents] = useState<MeshMigrationDiscoveredAgent[]>([]);
   const [mcSelectedNodes, setMcSelectedNodes] = useState<string[]>([]);
-  const [mcTargetTenantId, setMcTargetTenantId] = useState('');
+  const [mcGroupMappings, setMcGroupMappings] = useState<Record<string, MeshMigrationGroupMapping>>({});
 
   useEffect(() => {
     if (!isSuperAdmin || providerId !== 'meshcentral2') return;
@@ -152,11 +159,32 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ tenants, s
         setMcAgents([]);
         return;
       }
-      setMcGroups(report.groups || []);
-      setMcAgents(report.agents || []);
-      setMcSelectedNodes((report.agents || []).map((a) => a.nodeId));
+      const discoveredGroups = report.groups || [];
+      const discoveredAgents = report.agents || [];
+      setMcGroups(discoveredGroups);
+      setMcAgents(discoveredAgents);
+      setMcSelectedNodes(discoveredAgents.map((a) => a.nodeId));
+      const initialMappings: Record<string, MeshMigrationGroupMapping> = {};
+      const seenMeshIds = new Set<string>();
+      for (const g of discoveredGroups) {
+        if (!g.meshid) continue;
+        seenMeshIds.add(g.meshid);
+        const match = tenants.find((t) => t.name.trim().toLowerCase() === String(g.name || '').trim().toLowerCase());
+        initialMappings[g.meshid] = match
+          ? { mode: 'existing', tenantId: match.id }
+          : { mode: 'create', newTenantName: g.name || 'Imported Client' };
+      }
+      for (const a of discoveredAgents) {
+        if (!a.meshId || seenMeshIds.has(a.meshId)) continue;
+        seenMeshIds.add(a.meshId);
+        const match = tenants.find((t) => t.name.trim().toLowerCase() === String(a.meshName || '').trim().toLowerCase());
+        initialMappings[a.meshId] = match
+          ? { mode: 'existing', tenantId: match.id }
+          : { mode: 'create', newTenantName: a.meshName || 'Imported Client' };
+      }
+      setMcGroupMappings(initialMappings);
       setMcStatusErr(false);
-      setMcStatusMsg(`Discovered ${report.groups?.length || 0} group(s) and ${report.agents?.length || 0} endpoint(s) in ${report.latencyMs}ms.`);
+      setMcStatusMsg(`Discovered ${discoveredGroups.length} group(s) and ${discoveredAgents.length} endpoint(s) in ${report.latencyMs}ms.`);
     } catch (err) {
       setMcStatusErr(true);
       setMcStatusMsg(err instanceof Error ? err.message : 'Discovery failed.');
@@ -164,6 +192,46 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ tenants, s
       setMcBusy(null);
     }
   };
+
+  const setGroupMapping = (meshId: string, patch: Partial<MeshMigrationGroupMapping>) => {
+    setMcGroupMappings((prev) => {
+      const current = prev[meshId] || { mode: 'create', newTenantName: '' };
+      const next: MeshMigrationGroupMapping = { ...current, ...patch };
+      return { ...prev, [meshId]: next };
+    });
+    if (patch.mode === 'skip') {
+      const groupNodeIds = new Set(mcAgents.filter((a) => a.meshId === meshId).map((a) => a.nodeId));
+      setMcSelectedNodes((prev) => prev.filter((id) => !groupNodeIds.has(id)));
+    } else if (patch.mode) {
+      const groupNodeIds = mcAgents.filter((a) => a.meshId === meshId).map((a) => a.nodeId);
+      setMcSelectedNodes((prev) => Array.from(new Set([...prev, ...groupNodeIds])));
+    }
+  };
+
+  const unifiedDiscoveredGroups = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const a of mcAgents) {
+      if (a.meshId) counts.set(a.meshId, (counts.get(a.meshId) || 0) + 1);
+    }
+    const map = new Map<string, { meshid: string; name: string; count: number }>();
+    for (const g of mcGroups) {
+      if (!g.meshid) continue;
+      map.set(g.meshid, {
+        meshid: g.meshid,
+        name: g.name || g.meshid,
+        count: counts.get(g.meshid) ?? g.deviceCount ?? 0
+      });
+    }
+    for (const a of mcAgents) {
+      if (!a.meshId || map.has(a.meshId)) continue;
+      map.set(a.meshId, {
+        meshid: a.meshId,
+        name: a.meshName || a.meshId,
+        count: counts.get(a.meshId) || 0
+      });
+    }
+    return Array.from(map.values());
+  }, [mcGroups, mcAgents]);
 
   const handleMcImport = async () => {
     setMcBusy('import');
@@ -174,14 +242,21 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ tenants, s
         apiToken: mcToken.trim() || undefined,
         allowSelfSigned: mcAllowSelfSigned,
         selectedNodeIds: mcSelectedNodes,
-        tenantId: mcTargetTenantId || undefined
+        groupMappings: mcGroupMappings
       });
       if (res.success) {
         setMcConnected(true);
         setMcHasSavedToken(true);
         setMcToken('');
         setMcStatusErr(false);
-        setMcStatusMsg(`Imported ${res.importedCount || 0} of ${res.totalDiscovered || 0} endpoint(s) into the migration queue.`);
+        const createdPart =
+          res.createdTenants && res.createdTenants > 0 ? ` and created ${res.createdTenants} new client(s)` : '';
+        const skippedPart =
+          res.skippedCount && res.skippedCount > 0 ? ` (${res.skippedCount} skipped)` : '';
+        setMcStatusMsg(
+          `Imported ${res.importedCount || 0} of ${res.totalDiscovered || 0} endpoint(s)${createdPart}${skippedPart} into the migration queue.`
+        );
+        onFleetChanged?.();
         await handleScan(providerId);
       } else {
         setMcStatusErr(true);
@@ -207,6 +282,7 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ tenants, s
         setMcGroups([]);
         setMcAgents([]);
         setMcSelectedNodes([]);
+        setMcGroupMappings({});
       }
       setMcStatusErr(false);
       setMcStatusMsg(clearCredentials ? 'Disconnected and cleared saved MeshCentral credentials.' : 'Disconnected from MeshCentral.');
@@ -461,22 +537,142 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ tenants, s
               )}
 
               {mcAgents.length > 0 && (
-                <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '0.85rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '0.85rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                  {unifiedDiscoveredGroups.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                        <div>
+                          <div style={{ fontWeight: 600, fontSize: '0.85rem' }}>Group &rarr; Vitrine Client Mapping Matrix</div>
+                          <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
+                            Choose how each MeshCentral group maps to a Vitrine client. Tip: giving two groups the same new client name merges them into one client.
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="btn-glass"
+                            style={{ fontSize: '0.72rem', padding: '0.28rem 0.6rem' }}
+                            onClick={() => {
+                              const next: Record<string, MeshMigrationGroupMapping> = {};
+                              for (const g of unifiedDiscoveredGroups) {
+                                next[g.meshid] = { mode: 'create', newTenantName: g.name };
+                              }
+                              setMcGroupMappings(next);
+                              setMcSelectedNodes(mcAgents.map((a) => a.nodeId));
+                            }}
+                          >
+                            Create New Client for All
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-glass"
+                            style={{ fontSize: '0.72rem', padding: '0.28rem 0.6rem' }}
+                            onClick={() => {
+                              const next: Record<string, MeshMigrationGroupMapping> = {};
+                              for (const g of unifiedDiscoveredGroups) {
+                                next[g.meshid] = { mode: 'unassigned' };
+                              }
+                              setMcGroupMappings(next);
+                              setMcSelectedNodes(mcAgents.map((a) => a.nodeId));
+                            }}
+                          >
+                            Unassigned for All
+                          </button>
+                        </div>
+                      </div>
+                      <div style={{ border: '1px solid var(--glass-border)', borderRadius: '6px', overflowX: 'auto' }}>
+                        <table className="glass-table" style={{ fontSize: '0.78rem' }}>
+                          <thead>
+                            <tr>
+                              <th>MeshCentral Group</th>
+                              <th style={{ width: '215px' }}>Import Action</th>
+                              <th>Target Vitrine Client</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {unifiedDiscoveredGroups.map((g) => {
+                              const mapping = mcGroupMappings[g.meshid] || { mode: 'create', newTenantName: g.name };
+                              return (
+                                <tr key={g.meshid}>
+                                  <td>
+                                    <div style={{ fontWeight: 600 }}>{g.name}</div>
+                                    <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>{g.count} endpoint(s)</div>
+                                  </td>
+                                  <td>
+                                    <select
+                                      className="glass-select"
+                                      style={{ fontSize: '0.76rem', padding: '0.28rem 0.5rem' }}
+                                      value={mapping.mode}
+                                      onChange={(e) => {
+                                        const mode = e.target.value as MeshMigrationGroupMapping['mode'];
+                                        setGroupMapping(g.meshid, {
+                                          mode,
+                                          newTenantName: mode === 'create' ? mapping.newTenantName || g.name : mapping.newTenantName,
+                                          tenantId: mode === 'existing' ? mapping.tenantId || tenants[0]?.id || '' : mapping.tenantId
+                                        });
+                                      }}
+                                    >
+                                      <option value="create">Create New Vitrine Client</option>
+                                      <option value="existing" disabled={tenants.length === 0}>
+                                        Map to Existing Client
+                                      </option>
+                                      <option value="unassigned">Unassigned Endpoints</option>
+                                      <option value="skip">Skip Group</option>
+                                    </select>
+                                  </td>
+                                  <td>
+                                    {mapping.mode === 'create' && (
+                                      <input
+                                        type="text"
+                                        className="glass-input"
+                                        style={{ fontSize: '0.76rem', padding: '0.28rem 0.55rem' }}
+                                        placeholder="New client name"
+                                        value={mapping.newTenantName ?? g.name}
+                                        onChange={(e) => setGroupMapping(g.meshid, { newTenantName: e.target.value })}
+                                      />
+                                    )}
+                                    {mapping.mode === 'existing' && (
+                                      <select
+                                        className="glass-select"
+                                        style={{ fontSize: '0.76rem', padding: '0.28rem 0.5rem' }}
+                                        value={mapping.tenantId || ''}
+                                        onChange={(e) => setGroupMapping(g.meshid, { tenantId: e.target.value })}
+                                      >
+                                        <option value="">-- Select Existing Client --</option>
+                                        {tenants.map((t) => (
+                                          <option key={t.id} value={t.id}>
+                                            {t.name}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    )}
+                                    {mapping.mode === 'unassigned' && (
+                                      <span style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>
+                                        Will import under &ldquo;Unassigned Endpoints&rdquo;
+                                      </span>
+                                    )}
+                                    {mapping.mode === 'skip' && (
+                                      <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>
+                                        Endpoints in this group will be skipped
+                                      </span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
                     <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                      {mcGroups.length} group(s) • Selected {mcSelectedNodes.length} / {mcAgents.length} endpoint(s)
+                      {unifiedDiscoveredGroups.length} group(s) • Selected {mcSelectedNodes.length} / {mcAgents.length} endpoint(s)
                     </span>
-                    <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
-                      <select className="glass-select" style={{ width: 'auto', fontSize: '0.78rem' }} value={mcTargetTenantId} onChange={(e) => setMcTargetTenantId(e.target.value)}>
-                        <option value="">Default / Unassigned Tenant</option>
-                        {tenants.map((t) => (
-                          <option key={t.id} value={t.id}>{t.name}</option>
-                        ))}
-                      </select>
-                      <button type="button" className="btn-glass btn-primary" disabled={Boolean(mcBusy) || mcSelectedNodes.length === 0} onClick={handleMcImport}>
-                        <Download size={14} /> {mcBusy === 'import' ? 'Importing...' : `Import Selected (${mcSelectedNodes.length})`}
-                      </button>
-                    </div>
+                    <button type="button" className="btn-glass btn-primary" disabled={Boolean(mcBusy) || mcSelectedNodes.length === 0} onClick={handleMcImport}>
+                      <Download size={14} /> {mcBusy === 'import' ? 'Importing...' : `Import Selected (${mcSelectedNodes.length})`}
+                    </button>
                   </div>
                   <div style={{ maxHeight: '220px', overflowY: 'auto', border: '1px solid var(--glass-border)', borderRadius: '6px' }}>
                     <table className="glass-table" style={{ fontSize: '0.78rem' }}>
@@ -491,30 +687,43 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ tenants, s
                           </th>
                           <th>Hostname</th>
                           <th>Group</th>
+                          <th>Target Client</th>
                           <th>OS</th>
                           <th>Status</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {mcAgents.map((a) => (
-                          <tr key={a.nodeId}>
-                            <td>
-                              <input
-                                type="checkbox"
-                                checked={mcSelectedNodes.includes(a.nodeId)}
-                                onChange={(e) =>
-                                  setMcSelectedNodes((prev) =>
-                                    e.target.checked ? [...prev, a.nodeId] : prev.filter((id) => id !== a.nodeId)
-                                  )
-                                }
-                              />
-                            </td>
-                            <td>{a.hostname}</td>
-                            <td>{a.meshName}</td>
-                            <td>{formatOsLabel(a.osType)}</td>
-                            <td>{a.online ? 'Online' : 'Offline'}</td>
-                          </tr>
-                        ))}
+                        {mcAgents.map((a) => {
+                          const gm = a.meshId ? mcGroupMappings[a.meshId] : undefined;
+                          const targetLabel =
+                            gm?.mode === 'skip'
+                              ? 'Skipped'
+                              : gm?.mode === 'unassigned'
+                                ? 'Unassigned Endpoints'
+                                : gm?.mode === 'existing'
+                                  ? tenants.find((t) => t.id === gm.tenantId)?.name || 'Existing Client'
+                                  : gm?.newTenantName || a.meshName || 'Imported Client';
+                          return (
+                            <tr key={a.nodeId}>
+                              <td>
+                                <input
+                                  type="checkbox"
+                                  checked={mcSelectedNodes.includes(a.nodeId)}
+                                  onChange={(e) =>
+                                    setMcSelectedNodes((prev) =>
+                                      e.target.checked ? [...prev, a.nodeId] : prev.filter((id) => id !== a.nodeId)
+                                    )
+                                  }
+                                />
+                              </td>
+                              <td>{a.hostname}</td>
+                              <td>{a.meshName}</td>
+                              <td style={{ color: gm?.mode === 'skip' ? 'var(--text-dim)' : 'var(--primary)' }}>{targetLabel}</td>
+                              <td>{formatOsLabel(a.osType)}</td>
+                              <td>{a.online ? 'Online' : 'Offline'}</td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
