@@ -116,8 +116,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
             alt={`${brandName || 'Vitrine RMM'} Logo`}
             className="brand-logo-img"
           />
-          <span className="brand-title">{brandName || 'Vitrine RMM'}</span>
-          {appVersion && <span className="brand-badge">v{appVersion}</span>}
+          <div className="brand-meta">
+            <span className="brand-title" title={brandName || 'Vitrine RMM'}>
+              {brandName || 'Vitrine RMM'}
+            </span>
+            {appVersion && <span className="brand-badge">v{appVersion}</span>}
+          </div>
         </div>
 
         <nav className="sidebar-nav">

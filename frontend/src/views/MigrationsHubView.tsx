@@ -16,6 +16,7 @@ import {
   type MeshMigrationDiscoveredGroup
 } from '../services/api.js';
 import { formatMigrationStage, formatOsLabel } from '../utils/displayFormatters.js';
+import { isSuperAdmin as checkIsSuperAdmin } from '../utils/permissions.js';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 
 interface MigrationProviderItem {
@@ -62,8 +63,8 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({ tenants, s
   const [serverOverrideUrl, setServerOverrideUrl] = useState('');
 
   // Self-contained MeshCentral 2 connection & import state (Super Admin only)
-  const isSuperAdmin = currentUser?.role === 'super_admin';
-  const [mcPanelOpen, setMcPanelOpen] = useState(false);
+  const isSuperAdmin = checkIsSuperAdmin(currentUser);
+  const [mcPanelOpen, setMcPanelOpen] = useState(true);
   const [mcUrl, setMcUrl] = useState('');
   const [mcToken, setMcToken] = useState('');
   const [mcHasSavedToken, setMcHasSavedToken] = useState(false);
