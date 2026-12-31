@@ -192,6 +192,12 @@ Open `http://localhost:8080/` (or your reverse-proxy HTTPS URL) in your browser:
 *   **Bare-Metal Media & macOS Cache**: Install `ffmpeg` and `openssl` on bare-metal servers for server-side `.webm` recordings and TLS cert generation. Use `VITRINE_MACOS_PINNED_SHA256` to pin expected macOS universal bundle digests in air-gapped or high-assurance setups.
 *   **Agent Migrations**: Existing fleets can move off legacy **MeshCentral 2** safely using the self-contained **Agent Migrations** wizard (`MigrationsHubView`), which connects lazily only while migrating endpoints.
 
+### 6. Rust Agent Workspace & Native Backend Accelerator (Opt-In Coexistence)
+Vitrine RMM includes a parallel Rust agent workspace and an optional `napi-rs` backend native accelerator alongside the default C++17 agents:
+*   **Rust Agent Workspace (`agents/`)**: Houses `vitrine-core`, `vitrine-agent-posix`, `vitrine-win-common`, `vitrine-installer`, `vitrine-companion`, `vitrine-tray`, and `vitrine-quicksupport` — verified in CI via `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
+*   **Opt-In `VITRINE_AGENT_IMPL=rust`**: Set `VITRINE_AGENT_IMPL=rust` when running `backend/posix-agent/build.sh`, `./install.sh`, Docker builds (`--build-arg VITRINE_AGENT_IMPL=rust`), or manual `agent-bundles.yml` / `macos-agent.yml` dispatches. **`cpp` remains the default** pending full VM E2E sign-off. The macOS Swift menu-bar/capture helper (`VitrineHelper.swift`) and Linux Python GTK3 tray UI remain unchanged.
+*   **Backend Native Accelerator (`backend/native/vitrine-native`)**: Optional `napi-rs` addon accelerating `VRMMENC2` chunked AEAD crypto, `VFT1` file-transfer framing, `VMF1`/`VMF2`/`VH26`/`VVID` media framing, SHA-256, and gzip. Built automatically in Docker (`VITRINE_BUILD_NATIVE_ACCEL=true`) and best-effort in `./install.sh` when `cargo` is installed. If absent—or when `VITRINE_DISABLE_NATIVE=1` is set—the backend falls back seamlessly to pure JavaScript.
+
 ---
 
 ## 🛡️ What's New & Comprehensive Matrix (`v3.7.0`)

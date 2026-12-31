@@ -12,6 +12,9 @@ RUN npm run build
 FROM node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS backend-builder
 
 ARG TARGETARCH
+ARG VITRINE_AGENT_IMPL=cpp
+ARG VITRINE_BUILD_NATIVE_ACCEL=true
+
 RUN ARCH_SEL="${TARGETARCH:-$(dpkg --print-architecture)}" && \
     apt-get update && apt-get install -y --no-install-recommends \
     python3 \
@@ -19,10 +22,28 @@ RUN ARCH_SEL="${TARGETARCH:-$(dpkg --print-architecture)}" && \
     g++ \
     clang \
     lld \
+    curl \
+    ca-certificates \
     g++-mingw-w64-x86-64 \
     binutils-mingw-w64-x86-64 \
     $([ "$ARCH_SEL" = "arm64" ] && echo "g++-x86-64-linux-gnu" || echo "g++-aarch64-linux-gnu") \
     && rm -rf /var/lib/apt/lists/*
+
+# Install Rust ONLY inside backend-builder when building the native accelerator or opt-in Rust agents
+ENV CARGO_HOME=/root/.cargo
+ENV RUSTUP_HOME=/root/.rustup
+ENV PATH="/root/.cargo/bin:${PATH}"
+RUN if [ "$VITRINE_AGENT_IMPL" = "rust" ] || [ "$VITRINE_BUILD_NATIVE_ACCEL" = "true" ]; then \
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable && \
+      if [ "$VITRINE_AGENT_IMPL" = "rust" ]; then \
+        ARCH_SEL="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+        if [ "$ARCH_SEL" = "arm64" ]; then \
+          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu || true; \
+        else \
+          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu || true; \
+        fi; \
+      fi; \
+    fi
 
 WORKDIR /app
 
@@ -30,8 +51,14 @@ COPY backend/package.json backend/package-lock.json* ./backend/
 RUN cd /app/backend && npm ci --no-audit
 
 COPY backend/ ./backend/
+COPY agents/ ./agents/
 COPY branding/ ./branding/
-RUN cd /app/backend && npm run build && npm prune --omit=dev
+RUN cd /app/backend && VITRINE_AGENT_IMPL="${VITRINE_AGENT_IMPL}" npm run build && npm prune --omit=dev && \
+    mkdir -p /app/backend/native/vitrine-native/out && \
+    if [ "$VITRINE_BUILD_NATIVE_ACCEL" = "true" ] && [ -f /app/backend/native/vitrine-native/build.sh ]; then \
+      bash /app/backend/native/vitrine-native/build.sh && \
+      cp -f /app/backend/native/vitrine-native/vitrine-native.*.node /app/backend/native/vitrine-native/out/; \
+    fi
 
 # Stage 2: Minimal Production Runtime
 FROM node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS runner
@@ -75,6 +102,7 @@ ENV VITRINE_GIT_COMMIT=${VITRINE_GIT_COMMIT}
 COPY backend/package.json ./package.json
 COPY --from=backend-builder /app/backend/node_modules ./node_modules
 COPY --from=backend-builder /app/backend/dist ./dist
+COPY --from=backend-builder /app/backend/native/vitrine-native/out/ ./native/vitrine-native/
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 COPY --from=backend-builder /app/branding ./branding-defaults
 

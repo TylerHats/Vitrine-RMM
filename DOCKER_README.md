@@ -154,6 +154,7 @@ docker compose up -d
 | `VITRINE_ENABLE_GIT_SELF_PULL` / `VITRINE_DISABLE_GIT_SELF_PULL` | *(unset in Docker; `DISABLE=true` on systemd)* | Explicit overrides controlling bare-metal git self-updater pulls outside Docker deployments (`install.sh` sets `VITRINE_DISABLE_GIT_SELF_PULL=true` by default under `ProtectSystem=strict`). |
 | `VITRINE_AMT_TLS` / `VITRINE_AMT_TLS_REJECT_UNAUTHORIZED` | *(unset / `false`)* | Optional Intel AMT TLS overrides for CIRA MPS / WS-MAN TLS verification (`VITRINE_AMT_TLS_REJECT_UNAUTHORIZED=true` enables strict certificate verification). |
 | `VITRINE_SKIP_AGENT_COMPILE` | `false` | Optional build-time toggle skipping native agent compilation during backend builds (not read at runtime). |
+| `VITRINE_DISABLE_NATIVE` | `0` | Set `1` to disable the optional `vitrine-native` `napi-rs` accelerator addon and force the pure-JS fallback at runtime. |
 | `VITRINE_ALLOW_LOCAL_SELF_EXEC` | `false` | Enables local self-execution bridge paths for testing only. Keep `false` in production. |
 
 ### Exposed Ports
@@ -178,6 +179,14 @@ docker compose up -d
 *   `/app/branding`: Stores custom uploaded white-label logos (`logo.png`). On first boot with an empty volume or bind mount, the container automatically seeds the default Vitrine logo from `/app/branding-defaults/logo.png`.
 
 > **Important**: Store your **Backup Encryption Recovery Key** offline in your password vault! Super Admins can reveal, copy, or download a `.txt` escrow copy at any time via **Settings -> Updates & System Backups -> Reveal / Export Recovery Key (MFA)**.
+
+---
+
+## 🦀 Rust Agent Workspace & Native Accelerator (Opt-In Coexistence)
+
+*   **Rust Agent Workspace (`agents/`)**: Contains `vitrine-core`, `vitrine-agent-posix`, `vitrine-win-common`, `vitrine-installer`, `vitrine-companion`, `vitrine-tray`, and `vitrine-quicksupport` — continuously tested and linted in CI (`cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`).
+*   **Opt-In `VITRINE_AGENT_IMPL=rust`**: The `Dockerfile` defaults to `ARG VITRINE_AGENT_IMPL=cpp` pending full VM E2E sign-off. Pass `--build-arg VITRINE_AGENT_IMPL=rust` to build the Rust POSIX agents in parallel (Rust is installed strictly inside the `backend-builder` stage and never enters the minimal `runner` image). macOS `VitrineHelper.swift` and the Linux Python GTK3 tray UI remain unchanged.
+*   **Backend Native Accelerator (`backend/native/vitrine-native`)**: Compiled in `backend-builder` when `ARG VITRINE_BUILD_NATIVE_ACCEL=true` (default) to accelerate `VRMMENC2` chunked AEAD crypto, `VFT1` file-transfer framing, `VMF1`/`VMF2`/`VH26`/`VVID` media framing, SHA-256, and gzip. Only the compiled `.node` addon is copied into `/app/native/vitrine-native/` in the `runner` stage. If omitted or when `VITRINE_DISABLE_NATIVE=1` is set, the backend falls back automatically to pure JavaScript.
 
 ---
 

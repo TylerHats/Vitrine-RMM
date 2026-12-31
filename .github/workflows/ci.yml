@@ -124,3 +124,37 @@ jobs:
           fi
           shellcheck -S warning install.sh uninstall.sh
           shellcheck -S error backend/windows-agent/build.sh backend/posix-agent/build.sh
+
+  rust-checks:
+    name: Rust Agent Workspace & Native Accelerator Checks
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain (clippy + rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            agents
+            backend/native/vitrine-native
+
+      - name: Test Rust agent workspace
+        working-directory: agents
+        run: cargo test --workspace
+
+      - name: Clippy Rust agent workspace
+        working-directory: agents
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build and verify backend native accelerator (vitrine-native)
+        run: |
+          bash backend/native/vitrine-native/build.sh
+          ls -lh backend/native/vitrine-native/vitrine-native.*.node

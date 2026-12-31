@@ -28,6 +28,7 @@ Environment Overrides:
   VITRINE_TRUST_PROXY=<bool>   Trust reverse proxy X-Forwarded-* headers (true or false, default: false)
   VITRINE_DISABLE_GIT_SELF_PULL=<bool>  Disable in-app git self-updates (true or false, default: true)
   VITRINE_SERVICE_USER=<user>  Dedicated locked system user for systemd (default: vitrine)
+  VITRINE_AGENT_IMPL=<cpp|rust>  Native agent implementation to build (default: cpp; rust opt-in)
   NO_COLOR=1                   Plain output without colors (also automatic when not on a terminal)
 
 After installing:
@@ -913,9 +914,37 @@ ui_step "Building Production Frontend Assets (Vite)..."
 cd "$PROJ_ROOT/frontend"
 run_as_owner npm run build < /dev/null
 
-ui_step "Building Production Backend Service (TypeScript & Native Agents)..."
+AGENT_IMPL="${VITRINE_AGENT_IMPL:-cpp}"
+case "$AGENT_IMPL" in
+    cpp|rust) ;;
+    *)
+        ui_err "Invalid VITRINE_AGENT_IMPL='${AGENT_IMPL}'. Use 'cpp' (default) or 'rust'."
+        exit 1
+        ;;
+esac
+if [ "$AGENT_IMPL" = "rust" ] && ! command -v cargo &> /dev/null; then
+    ui_err "VITRINE_AGENT_IMPL=rust requires 'cargo' (Rust toolchain) on PATH."
+    ui_hint "Install Rust via https://rustup.rs or unset VITRINE_AGENT_IMPL to use the default C++ agents."
+    exit 1
+fi
+
+ui_step "Building Production Backend Service (TypeScript & Native Agents, impl=${AGENT_IMPL})..."
 cd "$PROJ_ROOT/backend"
-run_as_owner npm run build < /dev/null
+run_as_owner env VITRINE_AGENT_IMPL="$AGENT_IMPL" npm run build < /dev/null
+
+# Optional best-effort build of the napi-rs backend native accelerator (falls back to pure JS if cargo is absent)
+if [ -f "$PROJ_ROOT/backend/native/vitrine-native/build.sh" ] && [ "${VITRINE_DISABLE_NATIVE:-0}" != "1" ]; then
+    if command -v cargo &> /dev/null; then
+        ui_step "Building optional vitrine-native backend accelerator (cargo detected)..."
+        if run_as_owner bash "$PROJ_ROOT/backend/native/vitrine-native/build.sh" < /dev/null; then
+            ui_ok "Built vitrine-native accelerator addon."
+        else
+            ui_warn "Optional vitrine-native build failed; backend will use pure-JS fallback automatically."
+        fi
+    else
+        ui_info "cargo not found; skipping optional vitrine-native accelerator build (backend uses pure-JS fallback)."
+    fi
+fi
 
 cd "$PROJ_ROOT"
 

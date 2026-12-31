@@ -32,6 +32,13 @@ on:
         description: 'Optional existing GitHub release tag (e.g. v3.7.0, agent-windows-v3.7.0, alpha-agents)'
         required: false
         default: ''
+      agent_impl:
+        description: 'Native agent implementation to build (cpp default; rust opt-in)'
+        type: choice
+        default: 'cpp'
+        options:
+          - cpp
+          - rust
 
 permissions:
   contents: read
@@ -172,6 +179,18 @@ jobs:
             g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 \
             g++-aarch64-linux-gnu g++ clang lld make
 
+      - name: Install Rust stable toolchain (opt-in rust agent implementation)
+        if: inputs.agent_impl == 'rust'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Cache Cargo dependencies (opt-in rust agent implementation)
+        if: inputs.agent_impl == 'rust'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agents
+
       - name: Install backend dependencies & compile TypeScript helpers
         if: needs.plan.outputs.build_windows == 'true'
         working-directory: backend
@@ -182,6 +201,8 @@ jobs:
       - name: Build Windows PE Agent Templates
         if: needs.plan.outputs.build_windows == 'true'
         working-directory: backend
+        env:
+          VITRINE_AGENT_IMPL: ${{ inputs.agent_impl || 'cpp' }}
         run: |
           bash windows-agent/build.sh
           ls -lh dist/windows-agents
@@ -189,6 +210,8 @@ jobs:
       - name: Build Linux x86_64 & ARM64 Native Agents
         if: needs.plan.outputs.build_linux == 'true'
         working-directory: backend
+        env:
+          VITRINE_AGENT_IMPL: ${{ inputs.agent_impl || 'cpp' }}
         run: |
           bash posix-agent/build.sh
           ls -lh dist/posix-agents

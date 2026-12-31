@@ -33,6 +33,13 @@ on:
         description: 'Publish/update rolling alpha-agents prerelease when no release_tag is supplied'
         type: boolean
         default: true
+      agent_impl:
+        description: 'Native agent implementation to build (cpp default; rust opt-in)'
+        type: choice
+        default: 'cpp'
+        options:
+          - cpp
+          - rust
 
 permissions:
   contents: read
@@ -132,7 +139,22 @@ jobs:
       - name: Create staging output directory
         run: mkdir -p dist-macos
 
+      - name: Install Rust stable toolchain (opt-in rust agent implementation)
+        if: inputs.agent_impl == 'rust'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies (opt-in rust agent implementation)
+        if: inputs.agent_impl == 'rust'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agents
+
       - name: Compile Universal C++ POSIX Agent (arm64 + x86_64)
+        if: inputs.agent_impl != 'rust'
+        env:
+          VITRINE_AGENT_IMPL: ${{ inputs.agent_impl || 'cpp' }}
         run: |
           COMMON_FLAGS="-std=c++17 -O2 -fno-vectorize -fno-slp-vectorize -mmacosx-version-min=12.0 -Wall -Wextra -Wno-unused-result -fPIE -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Ibackend/posix-agent"
           MAC_FRAMEWORKS="-framework CoreGraphics -framework CoreFoundation -framework ApplicationServices"
@@ -140,6 +162,17 @@ jobs:
           clang++ $COMMON_FLAGS -arch x86_64 backend/posix-agent/vitrine-posix-agent.cpp $MAC_FRAMEWORKS -o dist-macos/vitrine-agent-x86_64
           lipo -create dist-macos/vitrine-agent-arm64 dist-macos/vitrine-agent-x86_64 -output dist-macos/vitrine-agent-macos-universal
           rm -f dist-macos/vitrine-agent-arm64 dist-macos/vitrine-agent-x86_64
+          chmod 755 dist-macos/vitrine-agent-macos-universal
+          lipo -info dist-macos/vitrine-agent-macos-universal
+          ./dist-macos/vitrine-agent-macos-universal --version
+
+      - name: Compile Universal Rust POSIX Agent (arm64 + x86_64)
+        if: inputs.agent_impl == 'rust'
+        env:
+          VITRINE_AGENT_IMPL: rust
+        run: |
+          bash backend/posix-agent/build.sh
+          cp backend/dist/posix-agents/vitrine-agent-macos-universal dist-macos/vitrine-agent-macos-universal
           chmod 755 dist-macos/vitrine-agent-macos-universal
           lipo -info dist-macos/vitrine-agent-macos-universal
           ./dist-macos/vitrine-agent-macos-universal --version
