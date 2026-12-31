@@ -347,7 +347,7 @@ int main(int argc, char* argv[]) {
 #endif
 
   if (printVersion) {
-    std::printf("vitrine-posix-agent 3.6.1 (%s)\n", headlessFlag ? "headless" : "desktop");
+    std::printf("vitrine-posix-agent 3.7.0 (%s)\n", headlessFlag ? "headless" : "desktop");
     return 0;
   }
 
@@ -569,7 +569,7 @@ int main(int argc, char* argv[]) {
             }
             decsJson += "]";
             return "{\"type\":\"hello\",\"variant\":\"" + vitrine_posix::jsonEscape(variantStr) +
-                   "\",\"osType\":\"" + osTag + "\",\"version\":\"3.6.1-posix\",\"trayVersion\":\"3.6.1\",\"protocolVersion\":3,\"cpuCores\":" +
+                   "\",\"osType\":\"" + osTag + "\",\"version\":\"3.7.0-posix\",\"trayVersion\":\"3.7.0\",\"protocolVersion\":3,\"cpuCores\":" +
                    std::to_string(cpuCores) + ",\"capabilities\":" + capsJson +
                    ",\"videoEncoders\":" + encsJson + ",\"videoDecoders\":" + decsJson + "}";
           };

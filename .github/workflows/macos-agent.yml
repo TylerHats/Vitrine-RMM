@@ -26,7 +26,7 @@ on:
           - macos-15
           - macos-14
       release_tag:
-        description: 'Optional existing GitHub release tag (e.g. v3.6.1, agent-macos-v3.6.1, alpha-agents)'
+        description: 'Optional existing GitHub release tag (e.g. v3.7.0, agent-macos-v3.7.0, alpha-agents)'
         required: false
         default: ''
       publish_alpha:

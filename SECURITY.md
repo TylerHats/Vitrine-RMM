@@ -6,10 +6,11 @@ Only the latest stable release series receives active security patches and depen
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `3.6.x` | Yes | Current release (Schema `v24`, alpha) |
-| `3.5.x` | Upgrade recommended | Please upgrade to `3.6.0+` |
-| `3.4.x` | Upgrade recommended | Please upgrade to `3.6.0+` |
-| `3.3.x` | Upgrade recommended | Please upgrade to `3.6.0+` |
+| `3.7.x` | Yes | Current release (Schema `v24`, alpha) |
+| `3.6.x` | Upgrade recommended | Please upgrade to `3.7.0+` |
+| `3.5.x` | Upgrade recommended | Please upgrade to `3.7.0+` |
+| `3.4.x` | Upgrade recommended | Please upgrade to `3.7.0+` |
+| `3.3.x` | Upgrade recommended | Please upgrade to `3.7.0+` |
 | `<= 3.2.x` | No | End of support |
 
 ---

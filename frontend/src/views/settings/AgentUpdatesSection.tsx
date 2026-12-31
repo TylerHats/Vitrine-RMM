@@ -476,7 +476,7 @@ export const AgentUpdatesSection: React.FC<AgentUpdatesSectionProps> = ({
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
           <ShieldCheck size={16} color="var(--accent-success)" />
           <span>
-            <strong>Control Plane:</strong> v{serverCompatibility?.serverVersion || '3.6.0'}
+            <strong>Control Plane:</strong> v{serverCompatibility?.serverVersion || '3.7.0'}
           </span>
           <span style={{ color: 'var(--text-dim)' }}>•</span>
           <span>
@@ -607,7 +607,7 @@ export const AgentUpdatesSection: React.FC<AgentUpdatesSectionProps> = ({
               <input
                 type="text"
                 className="glass-input"
-                placeholder="e.g. 3.6.0"
+                placeholder="e.g. 3.7.0"
                 value={pinnedVersion}
                 onChange={(e) => setPinnedVersion(e.target.value)}
               />

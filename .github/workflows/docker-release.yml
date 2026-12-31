@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional release tag override (e.g., v3.6.0)'
+        description: 'Optional release tag override (e.g., v3.7.0)'
         required: false
         default: ''
 
@@ -52,11 +52,11 @@ jobs:
           COMMIT_SHORT="${GITHUB_SHA_VAL:0:12}"
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             if [ -z "$INPUT_TAG" ]; then
-              echo "::error::workflow_dispatch requires an explicit semver tag (e.g., v3.6.0)."
+              echo "::error::workflow_dispatch requires an explicit semver tag (e.g., v3.7.0)."
               exit 1
             fi
             if ! [[ "$INPUT_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-              echo "::error::Invalid semver tag '$INPUT_TAG'. Expected format like v3.6.0."
+              echo "::error::Invalid semver tag '$INPUT_TAG'. Expected format like v3.7.0."
               exit 1
             fi
           fi
