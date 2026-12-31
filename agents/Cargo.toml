@@ -4,6 +4,9 @@ members = [
     "crates/vitrine-core",
     "crates/vitrine-win-smoke",
     "crates/vitrine-agent-posix",
+    "crates/vitrine-win-common",
+    "crates/vitrine-installer",
+    "crates/vitrine-companion",
 ]
 
 [workspace.package]
