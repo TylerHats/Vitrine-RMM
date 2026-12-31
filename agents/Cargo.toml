@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/vitrine-core",
     "crates/vitrine-win-smoke",
+    "crates/vitrine-win-common",
+    "crates/vitrine-installer",
+    "crates/vitrine-companion",
 ]
 
 [workspace.package]
