@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { normalizeMemoryModules } from '../../utils/hardwareNormalize.js';
 import { classifyFileTransferError } from '../../utils/fileTransferErrors.js';
 import fs from 'fs';
 import path from 'path';
@@ -1230,7 +1231,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
           Number(dev.ram_total_gb || 0) > 0
             ? Number(((Number(dev.ram_used_gb || 0) / Number(dev.ram_total_gb)) * 100).toFixed(1))
             : 0,
-        modules: Array.isArray(parsedDetails.memory?.modules) ? parsedDetails.memory.modules : []
+        modules: normalizeMemoryModules(parsedDetails.memory?.modules)
       },
       storage: {
         totalGb: Number(dev.disk_total_gb || 0),

@@ -11,6 +11,7 @@ import {
   Cpu,
   Plus,
   Download,
+  Play,
   RefreshCw,
   Trash2,
   X,
@@ -51,6 +52,8 @@ import {
   fetchDeviceFilterOptions
 } from '../services/api.js';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
+import { DeviceActionsModal } from '../components/DeviceActionsModal.js';
+import { DEFAULT_ENABLED_MODULES, type EnabledModulesMap } from '../utils/modules.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { isSuperAdmin, canMutateFleet } from '../utils/permissions.js';
 import { matchesDeviceSearch } from '../utils/deviceHelpers.js';
@@ -425,6 +428,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   ]);
   const [newGroupDesc, setNewGroupDesc] = useState('');
   const [bulkStatusMsg, setBulkStatusMsg] = useState<string | null>(null);
+  const [showBulkActionsModal, setShowBulkActionsModal] = useState(false);
   const [showBreakGlassMfa, setShowBreakGlassMfa] = useState(false);
   const [breakGlassRows, setBreakGlassRows] = useState<BreakGlassRecoveryEntry[] | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<{
@@ -1645,13 +1649,23 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
             {canMutate && selectedIds.length > 0 && (
-              <button
-                className="btn-glass btn-primary"
-                style={{ fontSize: '0.78rem', padding: '0.38rem 0.8rem' }}
-                onClick={handleBulkPatchScan}
-              >
-                <RefreshCw size={14} /> Scan Selected ({selectedIds.length})
-              </button>
+              <>
+                <button
+                  className="btn-glass btn-primary"
+                  style={{ fontSize: '0.78rem', padding: '0.38rem 0.8rem' }}
+                  onClick={() => setShowBulkActionsModal(true)}
+                  id="btn-bulk-actions-modal"
+                >
+                  <Play size={14} /> Actions ({selectedIds.length})
+                </button>
+                <button
+                  className="btn-glass"
+                  style={{ fontSize: '0.78rem', padding: '0.38rem 0.8rem' }}
+                  onClick={handleBulkPatchScan}
+                >
+                  <RefreshCw size={14} /> Scan Selected ({selectedIds.length})
+                </button>
+              </>
             )}
             <button className="btn-glass" style={{ fontSize: '0.78rem', padding: '0.38rem 0.8rem' }} onClick={handleExportCsv}>
               <Download size={14} /> Export CSV
@@ -2239,6 +2253,13 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           </div>
         </div>
       )}
+      <DeviceActionsModal
+        isOpen={showBulkActionsModal && selectedIds.length > 0}
+        onClose={() => setShowBulkActionsModal(false)}
+        devices={filteredDevices.filter((d) => selectedIds.includes(d.id))}
+        enabledModules={DEFAULT_ENABLED_MODULES as EnabledModulesMap}
+        onScriptExecuted={() => onRefreshFleet?.()}
+      />
       <ConfirmActionModal
         isOpen={Boolean(pendingConfirm)}
         onClose={() => {

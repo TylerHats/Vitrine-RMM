@@ -66,19 +66,33 @@ if (-not $pk) {
 }
 $out.osProductKey = [string]$pk
 
-# 2. Physical Disk SMART Telemetry (with serial, firmware, bus/interface, wear & errors)
+# 2. Physical Disk SMART Telemetry (merge Get-PhysicalDisk + Get-Disk + Win32_DiskDrive so no drives are omitted)
 $smartList = @()
+$smartSeenIds = @{}
+$smartSeenSerials = @{}
+$wmiPredictByKey = @{}
+try {
+  Get-CimInstance -Namespace root\\wmi -ClassName MSStorageDriver_FailurePredictStatus -ErrorAction SilentlyContinue | ForEach-Object {
+    if ($_.InstanceName) {
+      $wmiPredictByKey[([string]$_.InstanceName).ToLower()] = [bool]$_.PredictFailure
+    }
+  }
+} catch {}
 try {
   Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
     $rel = $null
     try { $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue } catch {}
     $szGb = 0.0
     try { if ($_.Size) { $szGb = [math]::Round(([double]$_.Size / 1GB), 1) } } catch {}
+    $devIdStr = ([string]$_.DeviceId).Trim()
+    $serStr = ([string]$_.SerialNumber).Trim()
+    if ($devIdStr) { $smartSeenIds[$devIdStr] = $true }
+    if ($serStr) { $smartSeenSerials[$serStr.ToLower()] = $true }
     $smartList += @{
-      deviceId = [string]$_.DeviceId
+      deviceId = $devIdStr
       model = [string]$_.FriendlyName
       manufacturer = ([string]$_.Manufacturer).Trim()
-      serialNumber = ([string]$_.SerialNumber).Trim()
+      serialNumber = $serStr
       firmwareVersion = ([string]$_.FirmwareVersion).Trim()
       mediaType = [string]$_.MediaType
       busType = [string]$_.BusType
@@ -94,6 +108,70 @@ try {
     }
   }
 } catch {}
+try {
+  Get-Disk -ErrorAction SilentlyContinue | ForEach-Object {
+    $devIdStr = ([string]$_.Number).Trim()
+    $serStr = ([string]$_.SerialNumber).Trim()
+    if (($devIdStr -and $smartSeenIds.ContainsKey($devIdStr)) -or ($serStr -and $smartSeenSerials.ContainsKey($serStr.ToLower()))) { return }
+    $szGb = 0.0
+    try { if ($_.Size) { $szGb = [math]::Round(([double]$_.Size / 1GB), 1) } } catch {}
+    if ($devIdStr) { $smartSeenIds[$devIdStr] = $true }
+    if ($serStr) { $smartSeenSerials[$serStr.ToLower()] = $true }
+    $smartList += @{
+      deviceId = $devIdStr
+      model = ([string]$_.FriendlyName).Trim()
+      manufacturer = ([string]$_.Manufacturer).Trim()
+      serialNumber = $serStr
+      firmwareVersion = ([string]$_.FirmwareVersion).Trim()
+      mediaType = 'Unknown'
+      busType = [string]$_.BusType
+      health = if ($_.HealthStatus) { [string]$_.HealthStatus } else { 'Healthy' }
+      operationalStatus = (@($_.OperationalStatus) -join ', ')
+      sizeGb = $szGb
+      spindleSpeed = $null
+      temperatureC = $null
+      wearPct = $null
+      powerOnHours = $null
+      readErrors = $null
+      writeErrors = $null
+    }
+  }
+} catch {}
+try {
+  Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | ForEach-Object {
+    $devIdStr = ([string]$_.Index).Trim()
+    $serStr = ([string]$_.SerialNumber).Trim()
+    if (($devIdStr -and $smartSeenIds.ContainsKey($devIdStr)) -or ($serStr -and $smartSeenSerials.ContainsKey($serStr.ToLower()))) { return }
+    $szGb = 0.0
+    try { if ($_.Size) { $szGb = [math]::Round(([double]$_.Size / 1GB), 1) } } catch {}
+    $healthStr = if ($_.Status) { [string]$_.Status } else { 'OK' }
+    if ($_.PNPDeviceID) {
+      $pnpLow = ([string]$_.PNPDeviceID).ToLower()
+      foreach ($k in $wmiPredictByKey.Keys) {
+        if ($k.Contains($pnpLow) -and $wmiPredictByKey[$k]) { $healthStr = 'Warning (SMART Predict Failure)'; break }
+      }
+    }
+    $smartList += @{
+      deviceId = $devIdStr
+      model = ([string]$_.Model).Trim()
+      manufacturer = ([string]$_.Manufacturer).Trim()
+      serialNumber = $serStr
+      firmwareVersion = ([string]$_.FirmwareRevision).Trim()
+      mediaType = if ($_.MediaType) { [string]$_.MediaType } else { 'Unknown' }
+      busType = [string]$_.InterfaceType
+      health = if ($healthStr -eq 'OK') { 'Healthy' } else { $healthStr }
+      operationalStatus = [string]$_.Status
+      sizeGb = $szGb
+      spindleSpeed = $null
+      temperatureC = $null
+      wearPct = $null
+      powerOnHours = $null
+      readErrors = $null
+      writeErrors = $null
+    }
+  }
+} catch {}
+$smartList = @($smartList | Sort-Object { $n = 0; if ([int]::TryParse([string]$_.deviceId, [ref]$n)) { $n } else { 999 } })
 $out.smart = $smartList
 
 # 2b. Per-Volume BitLocker Protection Status & Recovery Key Escrow Map

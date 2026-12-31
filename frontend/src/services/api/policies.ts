@@ -36,11 +36,27 @@ export async function createPolicy(
 
 export async function updatePolicy(
   id: string,
-  updates: Partial<Policy>
+  updates: Partial<Policy> & { overridesExplicit?: boolean }
 ): Promise<{ success: boolean; policy: Policy; mfaRequired?: boolean; error?: string }> {
   return requestJson(`/policies/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: JSON.stringify(updates),
+    returnErrorPayload: true
+  });
+}
+
+export async function clonePolicy(
+  id: string,
+  data: {
+    name: string;
+    tier: 'client' | 'site' | 'role' | 'device';
+    target_id: string;
+    overrides?: string[];
+  }
+): Promise<{ success: boolean; id?: string; policy?: Policy; error?: string }> {
+  return requestJson(`/policies/${encodeURIComponent(id)}/clone`, {
+    method: 'POST',
+    body: JSON.stringify(data),
     returnErrorPayload: true
   });
 }

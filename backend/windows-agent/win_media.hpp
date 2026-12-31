@@ -7,6 +7,7 @@
 #include "tiny_jpeg.hpp"
 #include "win_h264.hpp"
 #include "win_privacy.hpp"
+#include <dxgi1_2.h>
 
 #ifndef PW_RENDERFULLCONTENT
 #define PW_RENDERFULLCONTENT 0x00000002
@@ -25,6 +26,206 @@
 #endif
 
 namespace vitrine {
+
+struct WinHighResTimerGuard {
+  using FnPeriod = UINT(WINAPI*)(UINT);
+  HMODULE hWinmm = nullptr;
+  FnPeriod pEnd = nullptr;
+  bool active = false;
+  WinHighResTimerGuard() {
+    hWinmm = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hWinmm) return;
+    auto pBegin = reinterpret_cast<FnPeriod>(reinterpret_cast<void*>(GetProcAddress(hWinmm, "timeBeginPeriod")));
+    pEnd = reinterpret_cast<FnPeriod>(reinterpret_cast<void*>(GetProcAddress(hWinmm, "timeEndPeriod")));
+    if (pBegin && pBegin(1) == 0) active = true;
+  }
+  ~WinHighResTimerGuard() {
+    if (active && pEnd) pEnd(1);
+    if (hWinmm) FreeLibrary(hWinmm);
+  }
+};
+
+inline uint64_t nowMonotonicUs() {
+  static LARGE_INTEGER s_freq{};
+  if (s_freq.QuadPart == 0) QueryPerformanceFrequency(&s_freq);
+  LARGE_INTEGER cnt{};
+  QueryPerformanceCounter(&cnt);
+  if (s_freq.QuadPart <= 0) return GetTickCount64() * 1000ULL;
+  return static_cast<uint64_t>((static_cast<long double>(cnt.QuadPart) * 1000000.0L) / static_cast<long double>(s_freq.QuadPart));
+}
+
+class WinDxgiDuplicator {
+ public:
+  enum class Status { CapturedNew, Unchanged, Failed };
+
+  WinDxgiDuplicator() = default;
+  ~WinDxgiDuplicator() { release(); }
+  WinDxgiDuplicator(const WinDxgiDuplicator&) = delete;
+  WinDxgiDuplicator& operator=(const WinDxgiDuplicator&) = delete;
+
+  void release() {
+    if (dup) { dup->Release(); dup = nullptr; }
+    if (staging) { staging->Release(); staging = nullptr; }
+    if (ctx) { ctx->Release(); ctx = nullptr; }
+    if (dev) { dev->Release(); dev = nullptr; }
+    dupLeft = 0; dupTop = 0; dupW = 0; dupH = 0;
+    stagingW = 0; stagingH = 0;
+    hasCached = false;
+  }
+
+  Status capture(int srcLeft, int srcTop, int srcW, int srcH, int outW, int outH, std::vector<uint8_t>& outBuf) {
+    static const GUID kIidDxgiDevice = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+    static const GUID kIidDxgiOutput1 = {0x00cddea8, 0x939b, 0x4b83, {0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc}};
+    static const GUID kIidD3d11Tex2d = {0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
+
+    if (!dup || dupLeft != srcLeft || dupTop != srcTop || dupW != srcW || dupH != srcH) {
+      if (!init(srcLeft, srcTop, srcW, srcH, kIidDxgiDevice, kIidDxgiOutput1)) {
+        release();
+        return Status::Failed;
+      }
+    }
+
+    DXGI_OUTDUPL_FRAME_INFO fi{};
+    IDXGIResource* res = nullptr;
+    HRESULT hr = dup->AcquireNextFrame(0, &fi, &res);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+      if (hasCached && cachedW == outW && cachedH == outH && outBuf.size() == static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u) {
+        return Status::Unchanged;
+      }
+      return Status::Unchanged;
+    }
+    if (FAILED(hr) || !res) {
+      release();
+      return Status::Failed;
+    }
+
+    ID3D11Texture2D* tex = nullptr;
+    hr = res->QueryInterface(kIidD3d11Tex2d, reinterpret_cast<void**>(&tex));
+    res->Release();
+    if (FAILED(hr) || !tex) {
+      dup->ReleaseFrame();
+      release();
+      return Status::Failed;
+    }
+
+    D3D11_TEXTURE2D_DESC desc{};
+    tex->GetDesc(&desc);
+    if (!staging || stagingW != static_cast<int>(desc.Width) || stagingH != static_cast<int>(desc.Height)) {
+      if (staging) { staging->Release(); staging = nullptr; }
+      D3D11_TEXTURE2D_DESC sd = desc;
+      sd.Usage = D3D11_USAGE_STAGING;
+      sd.BindFlags = 0;
+      sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      sd.MiscFlags = 0;
+      sd.MipLevels = 1;
+      sd.ArraySize = 1;
+      sd.SampleDesc.Count = 1;
+      sd.SampleDesc.Quality = 0;
+      if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging)) || !staging) {
+        tex->Release();
+        dup->ReleaseFrame();
+        release();
+        return Status::Failed;
+      }
+      stagingW = static_cast<int>(desc.Width);
+      stagingH = static_cast<int>(desc.Height);
+    }
+
+    ctx->CopyResource(staging, tex);
+    tex->Release();
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+      dup->ReleaseFrame();
+      release();
+      return Status::Failed;
+    }
+
+    const size_t dstStride = static_cast<size_t>(outW) * 4u;
+    outBuf.resize(dstStride * static_cast<size_t>(outH));
+    const uint8_t* srcBase = static_cast<const uint8_t*>(mapped.pData);
+    if (outW == stagingW && outH == stagingH) {
+      for (int y = 0; y < outH; ++y) {
+        std::memcpy(outBuf.data() + static_cast<size_t>(y) * dstStride,
+                    srcBase + static_cast<size_t>(y) * mapped.RowPitch,
+                    dstStride);
+      }
+    } else {
+      for (int y = 0; y < outH; ++y) {
+        int sy = (y * stagingH) / std::max(1, outH);
+        const uint32_t* sRow = reinterpret_cast<const uint32_t*>(srcBase + static_cast<size_t>(sy) * mapped.RowPitch);
+        uint32_t* dRow = reinterpret_cast<uint32_t*>(outBuf.data() + static_cast<size_t>(y) * dstStride);
+        for (int x = 0; x < outW; ++x) {
+          int sx = (x * stagingW) / std::max(1, outW);
+          dRow[x] = sRow[sx];
+        }
+      }
+    }
+    ctx->Unmap(staging, 0);
+    dup->ReleaseFrame();
+    cachedW = outW;
+    cachedH = outH;
+    hasCached = true;
+    return Status::CapturedNew;
+  }
+
+  bool hasCachedFrame(int outW, int outH) const {
+    return hasCached && cachedW == outW && cachedH == outH;
+  }
+
+ private:
+  ID3D11Device* dev = nullptr;
+  ID3D11DeviceContext* ctx = nullptr;
+  IDXGIOutputDuplication* dup = nullptr;
+  ID3D11Texture2D* staging = nullptr;
+  int dupLeft = 0, dupTop = 0, dupW = 0, dupH = 0;
+  int stagingW = 0, stagingH = 0;
+  int cachedW = 0, cachedH = 0;
+  bool hasCached = false;
+
+  bool init(int srcLeft, int srcTop, int srcW, int srcH, const GUID& iidDxgiDev, const GUID& iidDxgiOut1) {
+    release();
+    vitrine_h264::DynamicMfApi& api = vitrine_h264::getDynamicMfApi();
+    if (!api.load() || !api.pD3D11CreateDevice) return false;
+    const D3D_FEATURE_LEVEL lvls[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+    D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = api.pD3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, lvls, 3, D3D11_SDK_VERSION, &dev, &got, &ctx);
+    if (FAILED(hr) || !dev || !ctx) return false;
+    IDXGIDevice* dxDev = nullptr;
+    if (FAILED(dev->QueryInterface(iidDxgiDev, reinterpret_cast<void**>(&dxDev))) || !dxDev) return false;
+    IDXGIAdapter* ad = nullptr;
+    hr = dxDev->GetAdapter(&ad);
+    dxDev->Release();
+    if (FAILED(hr) || !ad) return false;
+    IDXGIOutput* bestOut = nullptr;
+    for (UINT idx = 0; idx < 16; ++idx) {
+      IDXGIOutput* out = nullptr;
+      if (FAILED(ad->EnumOutputs(idx, &out)) || !out) break;
+      DXGI_OUTPUT_DESC od{};
+      if (SUCCEEDED(out->GetDesc(&od))) {
+        int ow = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
+        int oh = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
+        if (od.DesktopCoordinates.left == srcLeft && od.DesktopCoordinates.top == srcTop && ow == srcW && oh == srcH) {
+          bestOut = out;
+          break;
+        }
+      }
+      out->Release();
+    }
+    ad->Release();
+    if (!bestOut) return false;
+    IDXGIOutput1* out1 = nullptr;
+    hr = bestOut->QueryInterface(iidDxgiOut1, reinterpret_cast<void**>(&out1));
+    bestOut->Release();
+    if (FAILED(hr) || !out1) return false;
+    hr = out1->DuplicateOutput(dev, &dup);
+    out1->Release();
+    if (FAILED(hr) || !dup) return false;
+    dupLeft = srcLeft; dupTop = srcTop; dupW = srcW; dupH = srcH;
+    return true;
+  }
+};
 
 class WinMediaSessionManager {
  public:
@@ -227,6 +428,13 @@ class WinMediaSessionManager {
     if (!hw) return 0;
     SetWindowLongPtrW(hw, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     SetLayeredWindowAttributes(hw, RGB(1, 2, 3), 0, LWA_COLORKEY);
+    // Exclude overlay from DXGI/GDI screen capture so annotations are shown on the user's
+    // screen without being baked back into the tech's video stream (where canvas renders them).
+    if (HMODULE hUser = GetModuleHandleW(L"user32.dll")) {
+      using FnSetAffinity = BOOL(WINAPI*)(HWND, DWORD);
+      auto pSetAffinity = reinterpret_cast<FnSetAffinity>(reinterpret_cast<void*>(GetProcAddress(hUser, "SetWindowDisplayAffinity")));
+      if (pSetAffinity) pSetAffinity(hw, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */);
+    }
     self->hAnnWnd = hw;
     ShowWindow(hw, SW_SHOWNOACTIVATE);
     MSG m{};
@@ -2417,10 +2625,17 @@ class WinMediaSessionManager {
       if (hInputThread) SetThreadPriority(hInputThread, THREAD_PRIORITY_ABOVE_NORMAL);
     }
 
+    WinHighResTimerGuard timerGuard;
+    WinDxgiDuplicator dxgiDup;
+    std::vector<uint8_t> dxgiBuf;
+    bool dxgiDisabled = false;
+    int dxgiFailStreak = 0;
+
     while (InterlockedCompareExchange(&stopFlag, 0, 0) == 0 &&
            ((hDirectPipeUp != INVALID_HANDLE_VALUE) ? (InterlockedCompareExchange(&pipeClosedFlag, 0, 0) == 0)
                                                     : (wsPtr && wsPtr->isConnected()))) {
       uint64_t loopStart = GetTickCount64();
+      uint64_t loopStartUs = nowMonotonicUs();
 
       // Launch any requested ghost apps & window actions
       bool ghostLaunchedAny = false;
@@ -2585,6 +2800,56 @@ class WinMediaSessionManager {
           }
         }
 
+        bool sentViaDxgi = false;
+        if (monIdx >= 0 && !dxgiDisabled) {
+          WinDxgiDuplicator::Status dSt = dxgiDup.capture(srcLeft, srcTop, srcW, srcH, outW, outH, dxgiBuf);
+          if (dSt == WinDxgiDuplicator::Status::CapturedNew && dxgiBuf.size() == static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u) {
+            dxgiFailStreak = 0;
+            bltFailStreak = 0;
+            if (InterlockedCompareExchange(&showRemoteCursor, 0, 0) != 0 && ensureDib(outW, outH)) {
+              std::memcpy(pBits, dxgiBuf.data(), dxgiBuf.size());
+              CURSORINFO ci{};
+              ci.cbSize = sizeof(ci);
+              if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor != nullptr) {
+                if (ci.ptScreenPos.x >= srcLeft && ci.ptScreenPos.x < srcLeft + srcW &&
+                    ci.ptScreenPos.y >= srcTop && ci.ptScreenPos.y < srcTop + srcH) {
+                  int xHot = 0, yHot = 0;
+                  ICONINFO ii{};
+                  if (GetIconInfo(ci.hCursor, &ii)) {
+                    xHot = static_cast<int>(ii.xHotspot);
+                    yHot = static_cast<int>(ii.yHotspot);
+                    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                  }
+                  int drawX = static_cast<int>(std::llround((static_cast<double>(ci.ptScreenPos.x - xHot - srcLeft) * outW) / std::max(1, srcW)));
+                  int drawY = static_cast<int>(std::llround((static_cast<double>(ci.ptScreenPos.y - yHot - srcTop) * outH) / std::max(1, srcH)));
+                  int drawW = std::max(12, static_cast<int>(std::llround((static_cast<double>(std::max(16, GetSystemMetrics(SM_CXCURSOR))) * outW) / std::max(1, srcW))));
+                  int drawH = std::max(12, static_cast<int>(std::llround((static_cast<double>(std::max(16, GetSystemMetrics(SM_CYCURSOR))) * outH) / std::max(1, srcH))));
+                  DrawIconEx(memDc, drawX, drawY, ci.hCursor, drawW, drawH, 0, nullptr, DI_NORMAL);
+                  GdiFlush();
+                }
+              }
+              sendEncodedFrame(static_cast<const uint8_t*>(pBits), outW, outH, outW * 4);
+            } else {
+              sendEncodedFrame(dxgiBuf.data(), outW, outH, outW * 4);
+            }
+            sentViaDxgi = true;
+          } else if (dSt == WinDxgiDuplicator::Status::Unchanged && dxgiDup.hasCachedFrame(outW, outH)) {
+            dxgiFailStreak = 0;
+            bltFailStreak = 0;
+            bool cfrOn = (InterlockedCompareExchange(&lockFps, 0, 0) != 0);
+            bool needKeepalive = (lastFrameSentTick != 0 && (GetTickCount64() - lastFrameSentTick) >= 1000ULL);
+            bool forceKeyNow = (InterlockedCompareExchange(&forceKeyFrame, 0, 0) != 0);
+            if (cfrOn || needKeepalive || forceKeyNow) {
+              sendEncodedFrame(dxgiBuf.data(), outW, outH, outW * 4);
+            }
+            sentViaDxgi = true;
+          } else if (dSt == WinDxgiDuplicator::Status::Failed) {
+            if (++dxgiFailStreak >= 5) dxgiDisabled = true;
+          }
+        }
+
+        if (!sentViaDxgi) {
         HDC desktopDc = GetDC(nullptr);
         if (desktopDc && ensureDib(outW, outH)) {
           BOOL bltOk = FALSE;
@@ -2646,6 +2911,7 @@ class WinMediaSessionManager {
           sendEncodedFrame(static_cast<const uint8_t*>(pBits), outW, outH, outW * 4);
         }
         if (desktopDc) ReleaseDC(nullptr, desktopDc);
+        } // end if (!sentViaDxgi)
       } else {
         int outW = (curMaxWidth >= 1920) ? 1920 : 1280;
         int outH = (curMaxWidth >= 1920) ? 1080 : 720;
@@ -2780,14 +3046,17 @@ class WinMediaSessionManager {
       }
 
       int fps = static_cast<int>(InterlockedCompareExchange(&targetFps, 0, 0));
-      uint64_t frameMs = static_cast<uint64_t>(1000 / std::max(2, fps));
-      uint64_t nextCaptureTick = loopStart + frameMs;
+      uint64_t frameUs = 1000000ULL / static_cast<uint64_t>(std::max(2, fps));
+      uint64_t nextCaptureUs = loopStartUs + frameUs;
       while (InterlockedCompareExchange(&stopFlag, 0, 0) == 0) {
-        uint64_t nowW = GetTickCount64();
-        if (nowW >= nextCaptureTick) break;
-        DWORD rem = static_cast<DWORD>(nextCaptureTick - nowW);
-        // Strictly pace capture to targetFps in both Interactive and Ghost sessions
-        sleepInterruptible(rem);
+        uint64_t nowU = nowMonotonicUs();
+        if (nowU >= nextCaptureUs) break;
+        uint64_t remUs = nextCaptureUs - nowU;
+        if (remUs > 1800ULL) {
+          sleepInterruptible(static_cast<DWORD>((remUs - 1000ULL) / 1000ULL));
+        } else {
+          SwitchToThread();
+        }
       }
     }
 

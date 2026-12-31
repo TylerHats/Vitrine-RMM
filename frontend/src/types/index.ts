@@ -1390,6 +1390,20 @@ export interface AgentSlotStatusView {
   pendingCiBuild: boolean;
   pendingReleaseTag: string | null;
   updateAvailable: boolean;
+  alignment?: {
+    status:
+      | 'no_remote_bundle'
+      | 'remote_older_than_installed'
+      | 'update_ready'
+      | 'newer_not_matching_server'
+      | 'installed_behind_server'
+      | 'up_to_date';
+    headline: string;
+    detail: string;
+    matchesServer: boolean;
+    remoteVsInstalled: 'newer' | 'same' | 'older' | 'unknown';
+    canOfferPrimaryUpdate: boolean;
+  };
   preflight: AgentUpdatePreflight;
 }
 
@@ -1397,6 +1411,7 @@ export interface AgentSlotsOverview {
   deploymentMode: 'docker' | 'bare_metal';
   dockerAgentUpdatesSupported: boolean;
   serverVersion: string;
+  serverCommit?: string;
   minSupportedAgentVersion: string;
   upstreamSource: 'github_live' | 'none';
   slots: Record<AgentFamily, AgentSlotStatusView>;

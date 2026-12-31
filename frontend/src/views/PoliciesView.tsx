@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { ArrowRight, Sliders, Edit3, X, Clock, KeyRound, ShieldCheck, Database, Zap, Plus, Trash2, Bell, AlertCircle, Upload, Monitor } from 'lucide-react';
+import { ArrowRight, Copy, Sliders, Edit3, X, Clock, KeyRound, ShieldCheck, Database, Zap, Plus, Trash2, Bell, AlertCircle, Upload, Monitor } from 'lucide-react';
 import { Policy, Device, Tenant, ConditionAlertRule, BackupPolicy, AuthUser, TrayMenuItem, TrayMenuItemType, BannerConfig, BlankScreenHoldTheme, RbacUser, CustomFieldDefinition, CustomRole } from '../types/index.js';
 import {
   fetchPolicies,
   updatePolicy,
   createPolicy,
+  clonePolicy,
   deletePolicy,
   evaluatePolicyConditions,
   fetchEffectiveDevicePolicy,
@@ -23,6 +24,95 @@ import { DEFAULT_ENABLED_MODULES, type EnabledModulesMap } from '../utils/module
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { IconCropModal } from '../components/IconCropModal.js';
+
+const POLICY_OVERRIDE_SECTIONS: ReadonlyArray<{
+  id: string;
+  label: string;
+  cols: readonly string[];
+}> = [
+  { id: 'telemetry_patch', label: 'Telemetry & Patch Window', cols: ['telemetry_interval_sec', 'patch_schedule'] },
+  {
+    id: 'patch_security_backup',
+    label: 'Patch Ring, Security & Backup',
+    cols: ['patch_ring', 'patch_delay_days', 'backup_policy_id', 'defender_managed', 'bitlocker_enforced']
+  },
+  {
+    id: 'remote_consent',
+    label: 'Remote Access, Consent & Chat Archives',
+    cols: [
+      'require_remote_consent',
+      'consent_timeout_sec',
+      'consent_timeout_action',
+      'consent_skip_when_locked',
+      'consent_skip_roles_json',
+      'auto_lock_on_disconnect',
+      'chat_archive_min_role'
+    ]
+  },
+  {
+    id: 'reboot_snooze',
+    label: 'Reboot Snooze & Force Timer',
+    cols: ['patch_reboot_enforcement', 'max_snooze_hours', 'force_reboot_after_snooze', 'final_countdown_sec']
+  },
+  {
+    id: 'laps_offboarding',
+    label: 'LAPS & Offboarding',
+    cols: [
+      'laps_enabled',
+      'laps_account_name',
+      'laps_auto_create_account',
+      'laps_password_mode',
+      'laps_passphrase_words',
+      'laps_passphrase_separator',
+      'laps_static_password',
+      'laps_password_length',
+      'laps_complexity',
+      'laps_rotation_days',
+      'laps_rotate_on_access',
+      'laps_post_access_grace_hours',
+      'laps_cleanup_old_account_on_rename',
+      'laps_disable_builtin_sid500_admin',
+      'laps_offboard_explicit_device_action',
+      'laps_offboard_client_archived_action',
+      'laps_offboard_client_deleted_action',
+      'offboard_offline_auto_archive_days'
+    ]
+  },
+  { id: 'mfa_secrets', label: 'MFA for Secrets', cols: ['require_mfa_for_secrets'] },
+  {
+    id: 'telemetry_audit',
+    label: 'Telemetry Retention & Drift Audit',
+    cols: ['telemetry_history_retention_days', 'hardware_audit_enabled', 'network_drift_detection_enabled']
+  },
+  {
+    id: 'self_healing',
+    label: 'Self-Healing Circuit Breaker',
+    cols: ['self_healing_enabled', 'self_healing_max_hourly_runs', 'self_healing_alert_psa']
+  },
+  {
+    id: 'tray_branding',
+    label: 'System Tray & Branding',
+    cols: [
+      'tray_brand_name',
+      'tray_icon_url',
+      'tray_theme_mode',
+      'tray_enabled',
+      'tray_tooltip',
+      'tray_support_url',
+      'tray_support_phone',
+      'tray_support_email',
+      'tray_menu_items_json',
+      'companion_auto_deploy'
+    ]
+  },
+  { id: 'interactive_banner', label: 'Interactive Banner & Hold Theme', cols: ['banner_config_json', 'blank_screen_theme_json'] },
+  { id: 'alert_rules', label: 'Condition Alert Rules', cols: ['alert_rules_json'] }
+];
+
+const POLICY_OVERRIDE_COL_TO_SECTION = new Map<string, string>();
+for (const sec of POLICY_OVERRIDE_SECTIONS) {
+  for (const c of sec.cols) POLICY_OVERRIDE_COL_TO_SECTION.set(c, sec.id);
+}
 
 interface PoliciesViewProps {
   devices: Device[];
@@ -192,6 +282,13 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(devices[0]?.id || '');
   const [effectivePolicy, setEffectivePolicy] = useState<EffectivePolicy | null>(null);
   const [editingPolicy, setEditingPolicy] = useState<Policy | null>(null);
+  const [enabledSections, setEnabledSections] = useState<Record<string, boolean>>({});
+  const [cloningPolicy, setCloningPolicy] = useState<Policy | null>(null);
+  const [cloneName, setCloneName] = useState('');
+  const [cloneTier, setCloneTier] = useState<'client' | 'site' | 'role' | 'device'>('client');
+  const [cloneTargetId, setCloneTargetId] = useState('');
+  const [cloneBusy, setCloneBusy] = useState(false);
+  const [cloneError, setCloneError] = useState<string | null>(null);
   const [directEmailDrafts, setDirectEmailDrafts] = useState<Record<string, string>>({});
   const [snoozeCsvDraft, setSnoozeCsvDraft] = useState<string | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
@@ -725,9 +822,25 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         }
       }
 
+      const isBasePolicy = isGlobal || editingPolicy.tier === 'quicksupport';
+      const finalOverrides = isBasePolicy
+        ? []
+        : Array.from(ovSet).filter((col) => {
+            const secId = POLICY_OVERRIDE_COL_TO_SECTION.get(col);
+            if (!secId) return true;
+            return Boolean(enabledSections[secId]);
+          });
+
       const res = await updatePolicy(editingPolicy.id, {
         name: editingPolicy.name,
-        overrides: isGlobal ? [] : Array.from(ovSet),
+        ...(isBasePolicy
+          ? {}
+          : {
+              tier: editingPolicy.tier,
+              target_id: editingPolicy.target_id,
+              overridesExplicit: true
+            }),
+        overrides: finalOverrides,
         telemetry_interval_sec: editingPolicy.telemetry_interval_sec,
         require_remote_consent: editingPolicy.require_remote_consent,
         consent_timeout_sec: editingPolicy.consent_timeout_sec,
@@ -821,12 +934,68 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
       loadPolicies();
       loadEffective();
       setEditingPolicy(null);
+      setEnabledSections({});
       setDirectEmailDrafts({});
       setSnoozeCsvDraft(null);
     } catch (err: unknown) {
       setPolicyError(err instanceof Error ? err.message : 'Failed to update policy.');
     } finally {
       setSavingPolicy(false);
+    }
+  };
+
+  const getPolicyTargetLabel = (p: Policy): string => {
+    if (p.tier === 'global') return 'All Devices (Base)';
+    if (p.tier === 'quicksupport') return 'QuickSupport Sandbox';
+    if (!p.target_id) return 'Unassigned';
+    if (p.tier === 'client') return tenants.find((t) => t.id === p.target_id)?.name || p.target_id;
+    if (p.tier === 'site') return allSites.find((s) => s.id === p.target_id)?.name || p.target_id;
+    if (p.tier === 'device') return devices.find((d) => d.id === p.target_id)?.hostname || p.target_id;
+    return p.target_id;
+  };
+
+  const handleOpenCloneModal = (p: Policy) => {
+    setCloningPolicy(p);
+    setCloneName(`${p.name} (Copy)`);
+    const nextTier: 'client' | 'site' | 'role' | 'device' =
+      p.tier === 'client' || p.tier === 'site' || p.tier === 'role' || p.tier === 'device'
+        ? p.tier
+        : 'client';
+    setCloneTier(nextTier);
+    if (nextTier === 'client') setCloneTargetId(tenants[0]?.id || '');
+    else if (nextTier === 'site') setCloneTargetId(allSites[0]?.id || '');
+    else if (nextTier === 'device') setCloneTargetId(devices[0]?.id || '');
+    else setCloneTargetId('Workstation');
+    setCloneError(null);
+  };
+
+  const handleConfirmClone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cloningPolicy) return;
+    if (!cloneName.trim() || !cloneTargetId.trim()) {
+      setCloneError('Policy name and target scope are required.');
+      return;
+    }
+    setCloneBusy(true);
+    setCloneError(null);
+    try {
+      const res = await clonePolicy(cloningPolicy.id, {
+        name: cloneName.trim(),
+        tier: cloneTier,
+        target_id: cloneTargetId.trim()
+      });
+      if (!res.success) {
+        setCloneError(res.error || 'Failed to clone policy.');
+        return;
+      }
+      setListNotice({ text: `✓ Cloned "${cloningPolicy.name}" to "${cloneName.trim()}".` });
+      setCloningPolicy(null);
+      loadPolicies();
+      loadEffective();
+    } catch (err: unknown) {
+      setCloneError(err instanceof Error ? err.message : 'Failed to clone policy.');
+    } finally {
+      setCloneBusy(false);
     }
   };
 
@@ -940,7 +1109,16 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {policies.map((p) => (
+                {policies.map((p) => {
+                  const isBase = p.tier === 'global' || p.tier === 'quicksupport';
+                  const ovSetRow = new Set(p.overrides || []);
+                  const overriddenSecCount = isBase
+                    ? POLICY_OVERRIDE_SECTIONS.length
+                    : POLICY_OVERRIDE_SECTIONS.filter((sec) => sec.cols.some((c) => ovSetRow.has(c))).length;
+                  const ovTelemetry = isBase || ovSetRow.has('telemetry_interval_sec');
+                  const ovSnooze = isBase || ovSetRow.has('max_snooze_hours');
+                  const ovForceReboot = isBase || ovSetRow.has('force_reboot_after_snooze') || ovSetRow.has('final_countdown_sec');
+                  return (
                   <tr key={p.id}>
                     <td>
                       <span
@@ -954,15 +1132,33 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                         {formatPolicyTier(p.tier)}
                       </span>
                     </td>
-                    <td><strong>{p.name}</strong></td>
-                    <td>{p.telemetry_interval_sec}s</td>
                     <td>
-                      <span style={{ fontWeight: 600, color: 'var(--primary)' }}>
-                        {p.max_snooze_hours ?? 8}h Max
-                      </span>
+                      <div><strong>{p.name}</strong></div>
+                      <div style={{ fontSize: '0.71rem', color: 'var(--text-dim)', display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                        <span>{getPolicyTargetLabel(p)}</span>
+                        {!isBase && (
+                          <span style={{ opacity: 0.85 }}>
+                            • {overriddenSecCount === 0 ? 'Inherits All' : `${overriddenSecCount}/${POLICY_OVERRIDE_SECTIONS.length} overridden`}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td>
-                      {p.force_reboot_after_snooze ? (
+                      {ovTelemetry ? `${p.telemetry_interval_sec}s` : <span style={{ color: 'var(--text-dim)', fontSize: '0.72rem' }}>Inherited</span>}
+                    </td>
+                    <td>
+                      {ovSnooze ? (
+                        <span style={{ fontWeight: 600, color: 'var(--primary)' }}>
+                          {p.max_snooze_hours ?? 8}h Max
+                        </span>
+                      ) : (
+                        <span style={{ color: 'var(--text-dim)', fontSize: '0.72rem' }}>Inherited</span>
+                      )}
+                    </td>
+                    <td>
+                      {!ovForceReboot ? (
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>Inherited</span>
+                      ) : p.force_reboot_after_snooze ? (
                         <span style={{ fontSize: '0.72rem', padding: '0.15rem 0.45rem', borderRadius: '4px', background: 'rgba(239, 68, 68, 0.2)', color: 'var(--accent-danger)' }}>
                           {p.final_countdown_sec ?? 300}s Timer
                         </span>
@@ -980,6 +1176,11 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                               setDirectEmailDrafts({});
                               setSnoozeCsvDraft(null);
                               const ov = new Set(p.overrides || []);
+                              const initSecs: Record<string, boolean> = {};
+                              for (const sec of POLICY_OVERRIDE_SECTIONS) {
+                                initSecs[sec.id] = isBase || sec.cols.some((c) => ov.has(c));
+                              }
+                              setEnabledSections(initSecs);
                               setEditingPolicy(
                                 p.tier === 'global'
                                   ? p
@@ -1000,6 +1201,14 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                             <Edit3 size={12} />
                             <span>Edit</span>
                           </button>
+                          <button
+                            className="btn-glass btn-icon"
+                            title="Clone Policy to Another Target"
+                            style={{ padding: '0.2rem 0.4rem' }}
+                            onClick={() => handleOpenCloneModal(p)}
+                          >
+                            <Copy size={12} />
+                          </button>
                           {p.tier !== 'global' && p.tier !== 'quicksupport' && (
                             <button
                               className="btn-glass btn-icon"
@@ -1016,7 +1225,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                       )}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1497,6 +1707,129 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   onChange={(e) => setEditingPolicy({ ...editingPolicy, name: e.target.value })}
                 />
               </div>
+
+              {editingPolicy.tier !== 'global' && editingPolicy.tier !== 'quicksupport' && (
+                <>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+                    <div>
+                      <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dim)', display: 'block', marginBottom: '0.35rem' }}>
+                        Hierarchy Tier
+                      </label>
+                      <select
+                        className="glass-select"
+                        value={editingPolicy.tier}
+                        onChange={(e) => {
+                          const tier = e.target.value as 'client' | 'site' | 'role' | 'device';
+                          const nextTarget =
+                            tier === 'client'
+                              ? tenants[0]?.id || ''
+                              : tier === 'site'
+                                ? allSites[0]?.id || ''
+                                : tier === 'device'
+                                  ? devices[0]?.id || ''
+                                  : 'Workstation';
+                          setEditingPolicy({ ...editingPolicy, tier, target_id: nextTarget });
+                        }}
+                      >
+                        <option value="client">Tier 2: Client Tenant</option>
+                        <option value="site">Tier 3: Site Location</option>
+                        <option value="role">Tier 4: Device Role</option>
+                        <option value="device">Tier 5: Specific Device</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dim)', display: 'block', marginBottom: '0.35rem' }}>
+                        Target Scope ({editingPolicy.tier})
+                      </label>
+                      {editingPolicy.tier === 'client' ? (
+                        <select
+                          className="glass-select"
+                          value={editingPolicy.target_id || ''}
+                          onChange={(e) => setEditingPolicy({ ...editingPolicy, target_id: e.target.value })}
+                        >
+                          {tenants.map((t) => (
+                            <option key={t.id} value={t.id}>{t.name}</option>
+                          ))}
+                        </select>
+                      ) : editingPolicy.tier === 'site' ? (
+                        <select
+                          className="glass-select"
+                          value={editingPolicy.target_id || ''}
+                          onChange={(e) => setEditingPolicy({ ...editingPolicy, target_id: e.target.value })}
+                        >
+                          {allSites.map((s) => (
+                            <option key={s.id} value={s.id}>{s.name} ({s.subnet})</option>
+                          ))}
+                        </select>
+                      ) : editingPolicy.tier === 'device' ? (
+                        <select
+                          className="glass-select"
+                          value={editingPolicy.target_id || ''}
+                          onChange={(e) => setEditingPolicy({ ...editingPolicy, target_id: e.target.value })}
+                        >
+                          {devices.map((d) => (
+                            <option key={d.id} value={d.id}>{d.hostname} ({d.tenant_name || 'Unassigned'})</option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type="text"
+                          className="glass-input"
+                          value={editingPolicy.target_id || ''}
+                          onChange={(e) => setEditingPolicy({ ...editingPolicy, target_id: e.target.value })}
+                        />
+                      )}
+                    </div>
+                  </div>
+
+                  <div style={{ background: 'rgba(148, 163, 184, 0.06)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '0.85rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                      <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-main)' }}>
+                        Section Overrides (Unchecked sections climb parent chain)
+                      </span>
+                      <span style={{ fontSize: '0.71rem', color: 'var(--text-dim)' }}>
+                        Device → Role → Site → Client → Global
+                      </span>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.4rem' }}>
+                      {POLICY_OVERRIDE_SECTIONS.map((sec) => {
+                        const checked = Boolean(enabledSections[sec.id]);
+                        return (
+                          <label
+                            key={sec.id}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '0.45rem',
+                              padding: '0.32rem 0.5rem',
+                              borderRadius: '6px',
+                              border: `1px solid ${checked ? 'rgba(56, 189, 248, 0.45)' : 'var(--glass-border)'}`,
+                              background: checked ? 'rgba(56, 189, 248, 0.1)' : 'transparent',
+                              fontSize: '0.74rem',
+                              color: checked ? 'var(--text-main)' : 'var(--text-dim)',
+                              cursor: 'pointer'
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                const on = e.target.checked;
+                                setEnabledSections((prev) => ({ ...prev, [sec.id]: on }));
+                                const curOv = new Set(editingPolicy.overrides || []);
+                                if (on) sec.cols.forEach((c) => curOv.add(c));
+                                else sec.cols.forEach((c) => curOv.delete(c));
+                                setEditingPolicy({ ...editingPolicy, overrides: Array.from(curOv) });
+                              }}
+                            />
+                            <span>{sec.label}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
+              )}
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                 <div>
@@ -3550,6 +3883,110 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         onCancel={() => setCropPolicyIconFile(null)}
         onConfirm={handleTrayIconCropped}
       />
+
+      {cloningPolicy && (
+        <div
+          className="modal-overlay"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(2, 6, 23, 0.72)', zIndex: 1100, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem' }}
+          onClick={() => { if (!cloneBusy) setCloningPolicy(null); }}
+        >
+          <div
+            className="glass-modal"
+            style={{ width: '100%', maxWidth: '480px', padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <Copy size={17} color="var(--primary)" />
+                <h3 style={{ margin: 0, fontSize: '1.08rem', fontWeight: 700 }}>Clone Policy</h3>
+              </div>
+              <button type="button" className="btn-glass btn-icon" onClick={() => setCloningPolicy(null)} disabled={cloneBusy}>
+                <X size={16} />
+              </button>
+            </div>
+            <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>
+              Cloning from <strong>{cloningPolicy.name}</strong> ({formatPolicyTier(cloningPolicy.tier)}).
+            </div>
+            {cloneError && (
+              <div style={{ padding: '0.6rem 0.8rem', borderRadius: '8px', background: 'rgba(239, 68, 68, 0.14)', border: '1px solid rgba(239, 68, 68, 0.35)', color: 'var(--accent-danger)', fontSize: '0.78rem' }}>
+                {cloneError}
+              </div>
+            )}
+            <form onSubmit={handleConfirmClone} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+              <div>
+                <label style={{ fontSize: '0.78rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
+                  New Policy Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  className="glass-input"
+                  value={cloneName}
+                  onChange={(e) => setCloneName(e.target.value)}
+                />
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                <div>
+                  <label style={{ fontSize: '0.78rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
+                    Target Tier
+                  </label>
+                  <select
+                    className="glass-select"
+                    value={cloneTier}
+                    onChange={(e) => {
+                      const tier = e.target.value as 'client' | 'site' | 'role' | 'device';
+                      setCloneTier(tier);
+                      if (tier === 'client') setCloneTargetId(tenants[0]?.id || '');
+                      else if (tier === 'site') setCloneTargetId(allSites[0]?.id || '');
+                      else if (tier === 'device') setCloneTargetId(devices[0]?.id || '');
+                      else setCloneTargetId('Workstation');
+                    }}
+                  >
+                    <option value="client">Tier 2: Client Tenant</option>
+                    <option value="site">Tier 3: Site Location</option>
+                    <option value="role">Tier 4: Device Role</option>
+                    <option value="device">Tier 5: Specific Device</option>
+                  </select>
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.78rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
+                    Target Scope ({cloneTier})
+                  </label>
+                  {cloneTier === 'client' ? (
+                    <select className="glass-select" value={cloneTargetId} onChange={(e) => setCloneTargetId(e.target.value)}>
+                      {tenants.map((t) => (
+                        <option key={t.id} value={t.id}>{t.name}</option>
+                      ))}
+                    </select>
+                  ) : cloneTier === 'site' ? (
+                    <select className="glass-select" value={cloneTargetId} onChange={(e) => setCloneTargetId(e.target.value)}>
+                      {allSites.map((s) => (
+                        <option key={s.id} value={s.id}>{s.name} ({s.subnet})</option>
+                      ))}
+                    </select>
+                  ) : cloneTier === 'device' ? (
+                    <select className="glass-select" value={cloneTargetId} onChange={(e) => setCloneTargetId(e.target.value)}>
+                      {devices.map((d) => (
+                        <option key={d.id} value={d.id}>{d.hostname}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input type="text" className="glass-input" value={cloneTargetId} onChange={(e) => setCloneTargetId(e.target.value)} />
+                  )}
+                </div>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.25rem' }}>
+                <button type="button" className="btn-glass" onClick={() => setCloningPolicy(null)} disabled={cloneBusy}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn-glass btn-primary" disabled={cloneBusy}>
+                  {cloneBusy ? 'Cloning...' : 'Create Clone'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

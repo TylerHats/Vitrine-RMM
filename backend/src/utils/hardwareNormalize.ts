@@ -158,12 +158,32 @@ const PART_NUMBER_PREFIXES: ReadonlyArray<readonly [string, string]> = [
   ['AX4', 'ADATA'],
   ['AX5', 'ADATA'],
   // TeamGroup
+  ['UD5-', 'TeamGroup'],
+  ['UD4-', 'TeamGroup'],
+  ['SO5-', 'TeamGroup'],
+  ['SO4-', 'TeamGroup'],
+  ['FLBD', 'TeamGroup'],
+  ['FLRD', 'TeamGroup'],
+  ['CTCWD', 'TeamGroup'],
+  ['TTD', 'TeamGroup'],
   ['FF3D', 'TeamGroup'],
   ['FF4D', 'TeamGroup'],
   ['TED', 'TeamGroup'],
   ['TLZ', 'TeamGroup'],
   ['TPD', 'TeamGroup'],
   ['TF', 'TeamGroup'],
+  // Silicon Power
+  ['SP0', 'Silicon Power'],
+  ['SPG', 'Silicon Power'],
+  // KLEVV
+  ['KLEVV', 'KLEVV'],
+  ['KD5', 'KLEVV'],
+  ['KD4', 'KLEVV'],
+  // ADATA extra
+  ['AX5U', 'ADATA'],
+  ['AD5U', 'ADATA'],
+  // Samsung extra
+  ['M425', 'Samsung'],
   // Patriot
   ['PSD', 'Patriot'],
   ['PVS', 'Patriot'],
@@ -221,12 +241,27 @@ export function resolveRamManufacturer(rawManufacturer?: unknown, rawPartNumber?
 
 export function normalizeMemoryModules(modules: unknown): Array<Record<string, any>> {
   if (!Array.isArray(modules)) return [];
+  const slotCounts = new Map<string, number>();
+  for (const mod of modules) {
+    if (!mod || typeof mod !== 'object') continue;
+    const slotKey = String((mod as Record<string, any>).slot || '').trim();
+    if (slotKey) slotCounts.set(slotKey, (slotCounts.get(slotKey) || 0) + 1);
+  }
+  const slotSeen = new Map<string, number>();
   return modules.map((mod) => {
     if (!mod || typeof mod !== 'object') return mod as any;
     const m = mod as Record<string, any>;
     const resolvedMfg = resolveRamManufacturer(m.manufacturer, m.partNumber);
+    const rawSlot = String(m.slot || '').trim();
+    let slot = rawSlot;
+    if (rawSlot && (slotCounts.get(rawSlot) || 0) > 1) {
+      const idx = (slotSeen.get(rawSlot) || 0) + 1;
+      slotSeen.set(rawSlot, idx);
+      slot = `${rawSlot} (#${idx})`;
+    }
     return {
       ...m,
+      slot: slot || m.slot,
       manufacturer: resolvedMfg
     };
   });

@@ -6,6 +6,9 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <mfapi.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <mfidl.h>
 #include <mfobjects.h>
 #include <mftransform.h>
@@ -1022,7 +1025,7 @@ class WinFfmpegPipeEncoder {
       cmd += L" -pix_fmt nv12 -c:v h264_qsv -preset veryfast -bf 0 -async_depth 1 -look_ahead 0 -b:v " +
              intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -bsf:v h264_metadata=aud=insert -f h264 pipe:1";
     } else if (chosenEnc == "h264_amf") {
-      cmd += L" -pix_fmt nv12 -c:v h264_amf -usage ultralowlatency -quality speed -bf 0 -b:v " +
+      cmd += L" -pix_fmt nv12 -c:v h264_amf -profile:v constrained_baseline -usage ultralowlatency -quality speed -bf 0 -b_ref_mode 0 -b:v " +
              intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -bsf:v h264_metadata=aud=insert -f h264 pipe:1";
     } else if (codec == VideoCodec::H264) {
       cmd += L" -pix_fmt nv12 -c:v " + wEnc + L" -bf 0 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -bsf:v h264_metadata=aud=insert -f h264 pipe:1";
@@ -1466,9 +1469,26 @@ class WinH264Encoder {
           }
         } else if (met == METransformHaveOutput) {
           bool streamChanged = false;
-          drainSingleOutput(api, outSamples, &streamChanged);
+          bool sawBSlice = false;
+          drainSingleOutput(api, outSamples, &streamChanged, &sawBSlice);
+          if (sawBSlice) {
+            inSample->Release();
+            lastError = "Async HW encoder emitted B-slice; switching to Baseline/SW";
+            forceBaselineProfile = true;
+            hwFailedMask |= (1 << static_cast<int>(activeCodec));
+            shutdown();
+            return false;
+          }
           if (streamChanged) {
-            drainSingleOutput(api, outSamples, &streamChanged);
+            drainSingleOutput(api, outSamples, &streamChanged, &sawBSlice);
+            if (sawBSlice) {
+              inSample->Release();
+              lastError = "Async HW encoder emitted B-slice; switching to Baseline/SW";
+              forceBaselineProfile = true;
+              hwFailedMask |= (1 << static_cast<int>(activeCodec));
+              shutdown();
+              return false;
+            }
           }
           if (inputSent && !outSamples.empty()) break;
         }
@@ -1497,7 +1517,17 @@ class WinH264Encoder {
     }
 
     for (int iter = 0; iter < 16; ++iter) {
-      if (!drainSingleOutput(api, outSamples)) break;
+      bool sawBSlice = false;
+      if (!drainSingleOutput(api, outSamples, nullptr, &sawBSlice)) {
+        if (sawBSlice) {
+          lastError = "HW encoder emitted B-slice; switching to Baseline/SW";
+          forceBaselineProfile = true;
+          hwFailedMask |= (1 << static_cast<int>(activeCodec));
+          shutdown();
+          return false;
+        }
+        break;
+      }
     }
 
     return true;
@@ -1731,13 +1761,11 @@ class WinH264Encoder {
     };
 
     auto trySetOutputProfiles = [&](bool* outUsedMain) -> HRESULT {
-      // Constrained Baseline (66) mathematically forbids B-frames on all H.264 HW drivers.
-      const UINT32 h264ProfilesBaselineFirst[] = {66, 77, 0};
-      const UINT32 h264ProfilesMainFirst[] = {77, 66, 0};
+      // Constrained Baseline (66) mathematically forbids B-frames on all H.264 HW drivers
+      // (AMD AMF, Intel QSV, NVIDIA NVENC, Microsoft SW MFT), eliminating frame reordering.
+      const UINT32 h264Profiles[] = {66, 77, 0};
       const UINT32 otherProfiles[] = {0};
-      const UINT32* profiles = (codec == VideoCodec::H264)
-          ? (forceBaselineProfile ? h264ProfilesBaselineFirst : h264ProfilesMainFirst)
-          : otherProfiles;
+      const UINT32* profiles = (codec == VideoCodec::H264) ? h264Profiles : otherProfiles;
       const size_t profCount = (codec == VideoCodec::H264) ? 3 : 1;
       HRESULT hrLast = E_FAIL;
       for (size_t pi = 0; pi < profCount; ++pi) {
@@ -1793,8 +1821,13 @@ class WinH264Encoder {
     return true;
   }
 
-  bool drainSingleOutput(DynamicMfApi& api, std::vector<EncodedH264Sample>& outSamples, bool* outStreamChanged = nullptr) {
+  bool drainSingleOutput(
+      DynamicMfApi& api,
+      std::vector<EncodedH264Sample>& outSamples,
+      bool* outStreamChanged = nullptr,
+      bool* outSawBSlice = nullptr) {
     if (outStreamChanged) *outStreamChanged = false;
+    if (outSawBSlice) *outSawBSlice = false;
     MFT_OUTPUT_DATA_BUFFER outData{};
     IMFSample* allocSample = nullptr;
     if (!mftProvidesSamples) {
@@ -1860,12 +1893,10 @@ class WinH264Encoder {
           containsIdrNalu(sampleOut.annexB.data(), sampleOut.annexB.size())) {
         sampleOut.isKeyframe = true;
       }
-      if (activeCodec == VideoCodec::H264 && !forceBaselineProfile &&
-          containsBSliceNalu(sampleOut.annexB.data(), sampleOut.annexB.size())) {
-        // Driver ignored CODECAPI_AVEncMPVDefaultBPictureCount=0 and emitted a B-slice;
-        // latch Baseline profile (66) which forbids B-frames per H.264 spec.
-        forceBaselineProfile = true;
-        shutdown();
+      if (activeCodec == VideoCodec::H264 && containsBSliceNalu(sampleOut.annexB.data(), sampleOut.annexB.size())) {
+        // Driver ignored Baseline/BFrame=0 and emitted a B-slice; signal caller to safely
+        // shut down and fall back outside the event/drain loop (never call shutdown() here).
+        if (outSawBSlice) *outSawBSlice = true;
         return false;
       }
       outSamples.push_back(std::move(sampleOut));
@@ -1935,13 +1966,51 @@ class WinH264Encoder {
     auto clampU8 = [](int v) -> uint8_t {
       return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
     };
+#if defined(__SSE2__)
+    const __m128i kMaskFF = _mm_set1_epi16(0x00FF);
+    const __m128i kY_B = _mm_set1_epi16(25);
+    const __m128i kY_G = _mm_set1_epi16(129);
+    const __m128i kY_R = _mm_set1_epi16(66);
+    const __m128i kC128 = _mm_set1_epi16(128);
+    const __m128i kC16 = _mm_set1_epi16(16);
+    auto calcY8 = [&](const uint8_t* row, int x, uint8_t* dst) {
+      __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + static_cast<size_t>(x) * 4u));
+      __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + static_cast<size_t>(x + 4) * 4u));
+      __m128i b0 = _mm_and_si128(p0, kMaskFF);
+      __m128i b1 = _mm_and_si128(p1, kMaskFF);
+      __m128i b16 = _mm_packs_epi32(_mm_and_si128(p0, _mm_set1_epi32(0xFF)), _mm_and_si128(p1, _mm_set1_epi32(0xFF)));
+      __m128i g16 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0, 8), _mm_set1_epi32(0xFF)), _mm_and_si128(_mm_srli_epi32(p1, 8), _mm_set1_epi32(0xFF)));
+      __m128i r16 = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0, 16), _mm_set1_epi32(0xFF)), _mm_and_si128(_mm_srli_epi32(p1, 16), _mm_set1_epi32(0xFF)));
+      (void)b0; (void)b1;
+      __m128i y16 = _mm_add_epi16(_mm_mullo_epi16(r16, kY_R), _mm_add_epi16(_mm_mullo_epi16(g16, kY_G), _mm_mullo_epi16(b16, kY_B)));
+      y16 = _mm_add_epi16(_mm_srli_epi16(_mm_add_epi16(y16, kC128), 8), kC16);
+      __m128i y8 = _mm_packus_epi16(y16, y16);
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + x), y8);
+    };
+#endif
     for (int y = 0; y < h; y += 2) {
       const uint8_t* row0 = bgra + static_cast<size_t>(y) * static_cast<size_t>(stride);
       const uint8_t* row1 = bgra + static_cast<size_t>(y + 1) * static_cast<size_t>(stride);
       uint8_t* yRow0 = yPlane + static_cast<size_t>(y) * static_cast<size_t>(w);
       uint8_t* yRow1 = yPlane + static_cast<size_t>(y + 1) * static_cast<size_t>(w);
       uint8_t* uvRow = uvPlane + static_cast<size_t>(y / 2) * static_cast<size_t>(w);
-      for (int x = 0; x < w; x += 2) {
+      int x = 0;
+#if defined(__SSE2__)
+      for (; x + 8 <= w; x += 8) {
+        calcY8(row0, x, yRow0);
+        calcY8(row1, x, yRow1);
+        for (int k = 0; k < 8; k += 2) {
+          const size_t o0 = static_cast<size_t>(x + k) * 4u;
+          const size_t o1 = o0 + 4u;
+          int b = (row0[o0 + 0] + row0[o1 + 0] + row1[o0 + 0] + row1[o1 + 0]) >> 2;
+          int g = (row0[o0 + 1] + row0[o1 + 1] + row1[o0 + 1] + row1[o1 + 1]) >> 2;
+          int r = (row0[o0 + 2] + row0[o1 + 2] + row1[o0 + 2] + row1[o1 + 2]) >> 2;
+          uvRow[x + k + 0] = clampU8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+          uvRow[x + k + 1] = clampU8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+        }
+      }
+#endif
+      for (; x < w; x += 2) {
         const size_t o0 = static_cast<size_t>(x) * 4u;
         const size_t o1 = o0 + 4u;
 

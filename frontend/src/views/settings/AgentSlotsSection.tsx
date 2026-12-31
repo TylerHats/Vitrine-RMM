@@ -494,15 +494,44 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                   <div style={{ fontSize: '0.8rem', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                       <span style={{ color: 'var(--text-muted)' }}>Active Version:</span>
-                      <strong>{slot.installedVersion ? `v${slot.installedVersion}` : 'Missing'}</strong>
+                      <strong>
+                        {slot.installedVersion ? `v${slot.installedVersion}` : 'Missing'}
+                        {slot.installedCommit ? (
+                          <span style={{ color: 'var(--text-dim)', fontWeight: 400, marginLeft: '0.3rem', fontSize: '0.73rem' }}>
+                            ({slot.installedCommit.slice(0, 7)})
+                          </span>
+                        ) : null}
+                      </strong>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span style={{ color: 'var(--text-muted)' }}>Running Server:</span>
+                      <span style={{ fontSize: '0.76rem' }}>
+                        <strong>v{overview?.serverVersion || '—'}</strong>
+                        {overview?.serverCommit ? (
+                          <span style={{ color: 'var(--text-dim)', marginLeft: '0.3rem' }}>
+                            ({overview.serverCommit.slice(0, 7)})
+                          </span>
+                        ) : null}
+                      </span>
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                       <span style={{ color: 'var(--text-muted)' }}>Available ({slot.channel}):</span>
                       <span>
                         {slot.latestAvailable ? (
-                          <strong style={{ color: slot.updateAvailable ? 'var(--primary)' : 'var(--accent-success)' }}>
+                          <strong
+                            style={{
+                              color:
+                                slot.alignment?.status === 'remote_older_than_installed'
+                                  ? 'var(--accent-danger)'
+                                  : slot.alignment?.canOfferPrimaryUpdate
+                                    ? 'var(--primary)'
+                                    : slot.alignment?.status === 'up_to_date'
+                                      ? 'var(--accent-success)'
+                                      : 'var(--accent-warning)'
+                            }}
+                          >
                             v{slot.latestAvailable.version}
-                            {slot.latestAvailable.commit ? ` (${slot.latestAvailable.commit})` : ''}
+                            {slot.latestAvailable.commit ? ` (${slot.latestAvailable.commit.slice(0, 7)})` : ''}
                           </strong>
                         ) : (
                           <span style={{ color: 'var(--text-dim)' }}>No published bundle</span>
@@ -516,6 +545,61 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {/* 3-Way Alignment Status (Installed vs GitHub vs Running Server) */}
+                  {slot.alignment && slot.alignment.status !== 'no_remote_bundle' && (() => {
+                    const st = slot.alignment.status;
+                    const isDanger = st === 'remote_older_than_installed';
+                    const isOk = st === 'up_to_date';
+                    const isReady = st === 'update_ready';
+                    const bg = isDanger
+                      ? 'rgba(239, 68, 68, 0.14)'
+                      : isOk
+                        ? 'rgba(16, 185, 129, 0.12)'
+                        : isReady
+                          ? 'rgba(56, 189, 248, 0.12)'
+                          : 'rgba(245, 158, 11, 0.12)';
+                    const border = isDanger
+                      ? 'rgba(239, 68, 68, 0.4)'
+                      : isOk
+                        ? 'rgba(16, 185, 129, 0.35)'
+                        : isReady
+                          ? 'rgba(56, 189, 248, 0.35)'
+                          : 'rgba(245, 158, 11, 0.35)';
+                    const color = isDanger
+                      ? 'var(--accent-danger)'
+                      : isOk
+                        ? 'var(--accent-success)'
+                        : isReady
+                          ? 'var(--primary)'
+                          : 'var(--accent-warning)';
+                    return (
+                      <div
+                        style={{
+                          padding: '0.5rem 0.65rem',
+                          borderRadius: '6px',
+                          background: bg,
+                          border: `1px solid ${border}`,
+                          color,
+                          fontSize: '0.72rem',
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          gap: '0.4rem',
+                          lineHeight: 1.38
+                        }}
+                      >
+                        {isOk ? (
+                          <CheckCircle2 size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                        ) : (
+                          <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                        )}
+                        <div>
+                          <div style={{ fontWeight: 700 }}>{slot.alignment.headline}</div>
+                          <div style={{ opacity: 0.9 }}>{slot.alignment.detail}</div>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {/* Per-Slot Stable / Alpha toggle */}
                   <div style={{ display: 'flex', gap: '0.35rem' }}>
@@ -638,7 +722,7 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                   <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
                     <button
                       type="button"
-                      className={`btn-glass ${slot.updateAvailable || !slot.installedVersion ? 'btn-primary' : ''}`}
+                      className={`btn-glass ${(slot.alignment ? slot.alignment.canOfferPrimaryUpdate : slot.updateAvailable || !slot.installedVersion) ? 'btn-primary' : ''}`}
                       style={{ flex: 1, fontSize: '0.75rem', padding: '0.4rem 0.65rem', justifyContent: 'center' }}
                       disabled={isBusy || !slot.latestAvailable}
                       onClick={() => {
@@ -656,9 +740,13 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                       {isBusy
                         ? 'Updating...'
                         : slot.latestAvailable
-                          ? slot.updateAvailable || !slot.installedVersion
-                            ? `Install v${slot.latestAvailable.version}`
-                            : `Re-Sync v${slot.latestAvailable.version}`
+                          ? slot.alignment?.status === 'update_ready'
+                            ? `Update to v${slot.latestAvailable.version}`
+                            : slot.alignment?.status === 'remote_older_than_installed'
+                              ? `Install Older v${slot.latestAvailable.version}`
+                              : slot.alignment?.status === 'newer_not_matching_server'
+                                ? `Install Intermediate v${slot.latestAvailable.version}`
+                                : `Re-Sync v${slot.latestAvailable.version}`
                           : 'No GitHub Bundle'}
                     </button>
 

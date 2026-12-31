@@ -27,6 +27,7 @@ import {
 import {
   checkRateLimit,
   isSuperAdminRole,
+  isTechnicianOrAbove,
   canUserAccessTenant,
   getAllowedTenantIds,
   getActorUsername
@@ -461,6 +462,19 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
 
     const nextTier = body.tier !== undefined ? String(body.tier).trim().toLowerCase() : String(existing.tier || 'client').toLowerCase();
     const nextTargetId = body.target_id !== undefined ? body.target_id : existing.target_id;
+    const existingTier = String(existing.tier || '').toLowerCase();
+    if (
+      (existingTier === 'global' || existingTier === 'quicksupport') &&
+      (nextTier !== existingTier || (body.target_id !== undefined && String(body.target_id || '') !== String(existing.target_id || '')))
+    ) {
+      return reply.status(400).send({ success: false, error: 'Base Global and QuickSupport policies cannot change tier or target.' });
+    }
+    if (existingTier !== 'global' && existingTier !== 'quicksupport' && (nextTier === 'global' || nextTier === 'quicksupport')) {
+      return reply.status(400).send({ success: false, error: 'Cannot change a custom policy into a base Global or QuickSupport policy.' });
+    }
+    if (nextTier !== 'global' && nextTier !== 'quicksupport' && !String(nextTargetId || '').trim()) {
+      return reply.status(400).send({ success: false, error: 'A target scope is required for non-global policies.' });
+    }
     if (!['global', 'quicksupport', 'role', 'client', 'site', 'device'].includes(nextTier)) {
       return reply.status(400).send({ success: false, error: `Invalid policy tier '${nextTier}'.` });
     }
@@ -567,16 +581,19 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
         }
       }
     }
-    const mergedOverrides = Array.isArray(body.overrides)
-      ? Array.from(
-          new Set([
-            ...body.overrides,
-            ...(['tray_menu_items_json', 'banner_config_json', 'blank_screen_theme_json', 'laps_static_password'].filter((k) =>
-              newlyChanged.has(k)
-            ))
-          ])
-        )
-      : Array.from(prevOverrides);
+    const mergedOverrides =
+      Array.isArray(body.overrides) && body.overridesExplicit === true
+        ? Array.from(new Set(body.overrides.map((c: any) => String(c || '').trim()).filter(Boolean)))
+        : Array.isArray(body.overrides)
+          ? Array.from(
+              new Set([
+                ...body.overrides,
+                ...(['tray_menu_items_json', 'banner_config_json', 'blank_screen_theme_json', 'laps_static_password'].filter((k) =>
+                  newlyChanged.has(k)
+                ))
+              ])
+            )
+          : Array.from(prevOverrides);
 
     let staticPass = existing.laps_static_password ?? '';
     if (body.laps_static_password !== undefined) {
@@ -863,6 +880,92 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
       success: true,
       policy: formatPolicyRowForResponse(savedRow),
       trayPushCount
+    };
+  });
+
+  server.post('/api/policies/:id/clone', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    if (!isTechnicianOrAbove(request.auth?.user.role)) {
+      return reply.status(403).send({ success: false, error: 'Technician role required to clone policies.' });
+    }
+    const source = db.prepare('SELECT * FROM policies WHERE id = ?').get(id) as any;
+    if (!source) {
+      return reply.status(404).send({ success: false, error: 'Source policy not found.' });
+    }
+    const srcTier = String(source.tier || '').toLowerCase();
+    if (srcTier !== 'global' && srcTier !== 'quicksupport' && srcTier !== 'role') {
+      const srcTenant = resolvePolicyTenantId(srcTier, source.target_id);
+      if (srcTenant && !canUserAccessTenant(request.auth?.user, srcTenant)) {
+        return reply.status(403).send({ success: false, error: 'Forbidden for source policy scope.' });
+      }
+    }
+
+    const body = (request.body || {}) as {
+      name?: string;
+      tier?: string;
+      target_id?: string;
+      overrides?: string[];
+    };
+    const nextName = String(body.name || `${source.name} (Copy)`).trim();
+    if (!nextName) {
+      return reply.status(400).send({ success: false, error: 'Policy name is required.' });
+    }
+    const nextTier = String(body.tier || (srcTier === 'global' || srcTier === 'quicksupport' ? 'client' : srcTier))
+      .trim()
+      .toLowerCase();
+    if (!['client', 'site', 'role', 'device'].includes(nextTier)) {
+      return reply.status(400).send({ success: false, error: 'Cloned policies must target client, site, role, or device.' });
+    }
+    const nextTargetId = String(body.target_id || '').trim();
+    if (!nextTargetId) {
+      return reply.status(400).send({ success: false, error: 'Target scope is required for cloned policy.' });
+    }
+    if (nextTier === 'role' && !isSuperAdminRole(request.auth?.user.role)) {
+      return reply.status(403).send({ success: false, error: 'Only MSP Super Admins can create role-tier policies.' });
+    }
+    if (nextTier !== 'role') {
+      const destTenant = resolvePolicyTenantId(nextTier, nextTargetId);
+      if (!destTenant || !canUserAccessTenant(request.auth?.user, destTenant)) {
+        return reply.status(403).send({ success: false, error: 'Forbidden for target policy scope.' });
+      }
+    }
+
+    const overridesJson = Array.isArray(body.overrides)
+      ? JSON.stringify(Array.from(new Set(body.overrides.map((c) => String(c || '').trim()).filter(Boolean))))
+      : srcTier === 'global' || srcTier === 'quicksupport'
+        ? '[]'
+        : String(source.overrides_json || '[]');
+
+    const newId = `pol-${crypto.randomUUID().slice(0, 8)}`;
+    const cols = (db.prepare('PRAGMA table_info(policies)').all() as Array<{ name: string }>).map((c) => c.name);
+    const copyRow: Record<string, any> = { ...source };
+    copyRow.id = newId;
+    copyRow.name = nextName;
+    copyRow.tier = nextTier;
+    copyRow.target_id = nextTargetId;
+    copyRow.overrides_json = overridesJson;
+    if (cols.includes('created_at')) delete copyRow.created_at;
+    if (cols.includes('updated_at')) delete copyRow.updated_at;
+
+    const insertCols = cols.filter((c) => Object.prototype.hasOwnProperty.call(copyRow, c));
+    db.prepare(
+      `INSERT INTO policies (${insertCols.join(', ')}) VALUES (${insertCols.map(() => '?').join(', ')})`
+    ).run(...insertCols.map((c) => copyRow[c]));
+
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, NULL, 'Policy Cloned', ?)
+    `).run(
+      `aud-polc-${crypto.randomUUID().slice(0, 8)}`,
+      getActorUsername(request),
+      `Cloned policy "${source.name}" (${id}) to "${nextName}" (${newId}, tier=${nextTier}, target=${nextTargetId}).`
+    );
+
+    const clonedRow = db.prepare('SELECT * FROM policies WHERE id = ?').get(newId) as any;
+    return {
+      success: true,
+      id: newId,
+      policy: formatPolicyRowForResponse(clonedRow)
     };
   });
 

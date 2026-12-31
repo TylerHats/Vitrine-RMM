@@ -1447,6 +1447,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       mediaWsRef.current = ws;
       let lastDecodedTsUs = -1;
       let lastEncodedTsUs = -1;
+      let lastEncodedRawMs = -1;
 
       ws.onopen = () => {
         if (!cancelled) {
@@ -1762,6 +1763,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 closeVideoDecoder();
                 lastDecodedTsUs = -1;
                 lastEncodedTsUs = -1;
+                lastEncodedRawMs = -1;
                 const decCodecLabel = pktCodecName;
                 videoDecoder = new VideoDecoder({
                   output: (frame) => {
@@ -1850,6 +1852,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 waitingForKeyframe = true;
                 lastDecodedTsUs = -1;
                 lastEncodedTsUs = -1;
+                lastEncodedRawMs = -1;
               }
 
               if (waitingForKeyframe) {
@@ -1873,11 +1876,15 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               let chunkTsUs = tsMs * 1000;
               if (isKey) {
                 lastEncodedTsUs = chunkTsUs;
-              } else if (lastEncodedTsUs >= 0 && chunkTsUs <= lastEncodedTsUs) {
+                lastEncodedRawMs = tsMs;
+              } else if (lastEncodedRawMs >= 0 && tsMs === lastEncodedRawMs) {
+                // Only bump same-ms duplicate timestamps; never mask genuinely backward PTS
+                // so the output timestamp guard accurately drops out-of-order frames.
                 chunkTsUs = lastEncodedTsUs + 1000;
                 lastEncodedTsUs = chunkTsUs;
-              } else {
+              } else if (lastEncodedRawMs < 0 || tsMs > lastEncodedRawMs) {
                 lastEncodedTsUs = chunkTsUs;
+                lastEncodedRawMs = tsMs;
               }
 
               videoDecoder.decode(

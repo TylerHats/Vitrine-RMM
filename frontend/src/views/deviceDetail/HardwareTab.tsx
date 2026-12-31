@@ -52,8 +52,6 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
   refreshingLive,
   liveRam,
   liveRamTotal,
-  liveDiskFree,
-  liveDiskTotal,
   oemUpdateInfo,
   scanningOem,
   applyingOem,
@@ -68,7 +66,6 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
   const hwSys = hardwareDetails?.system;
   const hwCpu = hardwareDetails?.cpu;
   const hwMem = hardwareDetails?.memory;
-  const hwStor = hardwareDetails?.storage;
   const hwGpus = hardwareDetails?.gpus || [];
   const hwMediaCaps = hardwareDetails?.mediaCapabilities;
   const hwNet = hardwareDetails?.network;
@@ -622,106 +619,8 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
             )}
           </div>
 
-          {/* Storage Drives & Volumes */}
+          {/* Network Interfaces & SMART Drive Telemetry */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '1.25rem' }}>
-            <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                <HardDrive size={18} color="var(--accent-warning)" />
-                <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>Physical Disks &amp; Volumes</h4>
-              </div>
-              {(hwStor?.physicalDisks || []).length > 0 ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-                  {(hwStor?.physicalDisks || []).map((disk, idx) => (
-                    <div
-                      key={`${disk.name || disk.model || 'disk'}-${idx}`}
-                      style={{
-                        padding: '0.55rem 0.7rem',
-                        borderRadius: '6px',
-                        background: 'var(--surface-panel-muted)',
-                        border: '1px solid var(--glass-border)',
-                        fontSize: '0.78rem'
-                      }}
-                    >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
-                        <span>{disk.model || disk.name || `Disk ${idx}`}</span>
-                        <span>{disk.sizeGb != null ? `${disk.sizeGb} GB` : ''}</span>
-                      </div>
-                      <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '0.15rem', display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
-                        {[disk.busType || disk.interfaceType, disk.mediaType, disk.status ? `Health: ${disk.status}` : null]
-                          .filter(Boolean)
-                          .join(' • ') || `SMART: ${hwStor?.smartStatus || device.smart_status}`}
-                      </div>
-                      {(disk.serialNumber || disk.firmwareVersion || disk.manufacturer) && (
-                        <div style={{ fontSize: '0.69rem', color: 'var(--text-dim)', marginTop: '0.15rem', fontFamily: 'var(--font-mono)', display: 'flex', flexWrap: 'wrap', gap: '0.55rem' }}>
-                          {disk.serialNumber && <span>S/N: {disk.serialNumber}</span>}
-                          {disk.firmwareVersion && <span>FW: {disk.firmwareVersion}</span>}
-                          {disk.manufacturer && !disk.model?.toLowerCase().includes(disk.manufacturer.toLowerCase()) && (
-                            <span>Mfg: {disk.manufacturer}</span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>
-                  Primary capacity: {formatFixed(liveDiskFree, 0)} GB free of {formatFixed(liveDiskTotal, 0)} GB (SMART:{' '}
-                  {(hwStor?.smartStatus || device.smart_status) === 'Unknown' ? 'not checked' : hwStor?.smartStatus || device.smart_status} •{' '}
-                  {hwStor?.encryptionStatus || device.bitlocker_status || 'Unknown'}).
-                </div>
-              )}
-
-              {(hwStor?.volumes || []).length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginTop: '0.25rem' }}>
-                  {(hwStor?.volumes || []).map((vol, idx) => {
-                    const total = Number(vol.totalGb ?? 0);
-                    const free = Number(vol.freeGb ?? 0);
-                    const pct =
-                      vol.usedPct != null
-                        ? Number(vol.usedPct)
-                        : total > 0
-                          ? Math.round(((total - free) / total) * 100)
-                          : 0;
-                    return (
-                      <div key={`${vol.mount || 'vol'}-${idx}`} style={{ fontSize: '0.76rem' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem', marginBottom: '0.2rem' }}>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
-                            <strong>{vol.mount || '/'}</strong> {vol.label ? `(${vol.label})` : ''}{' '}
-                            {vol.filesystem ? `• ${vol.filesystem}` : ''}
-                            {vol.bitlockerStatus && (
-                              <span
-                                className={`status-pill ${
-                                  vol.bitlockerStatus.toLowerCase().includes('encrypted') &&
-                                  !vol.bitlockerStatus.toLowerCase().includes('not')
-                                    ? 'status-online'
-                                    : 'status-reboot'
-                                }`}
-                                style={{ fontSize: '0.6rem', padding: '0.05rem 0.35rem' }}
-                              >
-                                {vol.bitlockerStatus}
-                              </span>
-                            )}
-                          </span>
-                          <span>
-                            {formatFixed(free, 1)} GB free / {formatFixed(total, 1)} GB ({pct}% used)
-                          </span>
-                        </div>
-                        <div style={{ width: '100%', height: '6px', background: 'rgba(148, 163, 184, 0.16)', borderRadius: '999px', overflow: 'hidden' }}>
-                          <div
-                            style={{
-                              width: `${Math.min(100, Math.max(0, pct))}%`,
-                              height: '100%',
-                              background: pct > 88 ? 'var(--accent-danger)' : 'var(--accent-warning)'
-                            }}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
             {/* Network Interfaces */}
             <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
@@ -757,10 +656,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                 </div>
               )}
             </div>
-          </div>
 
-          {/* Detailed SMART Physical Health & OEM Drivers */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '1.25rem' }}>
             <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
                 <HardDrive size={18} color="var(--accent-success)" />
@@ -773,7 +669,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                   Click <strong>Refresh Live Telemetry &amp; Inventory</strong> above to inspect SMART temperature, media wear, and bus counters.
                 </div>
               ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', maxHeight: '220px', overflowY: 'auto' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', maxHeight: '340px', overflowY: 'auto' }}>
                   {smartDetails.map((sd, i) => {
                     const driveTitle = readStr(sd, 'model', 'device') || `Drive ${i + 1}`;
                     const healthStr = readStr(sd, 'health', 'status') || 'Healthy';
@@ -836,7 +732,10 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                 </div>
               )}
             </div>
+          </div>
 
+          {/* OEM Drivers */}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '1.25rem' }}>
             <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }} id="device-oem-drivers-card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
