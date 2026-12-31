@@ -17,6 +17,7 @@ import { buildEffectiveTrayConfigForDevice } from '../policy/index.js';
 import { mediaHub } from '../media/mediaHub.js';
 import { registerConsentPromptSender, recordAgentConsentResponse } from '../consent/index.js';
 import { mergeHardwareDetailsJson } from '../telemetry/index.js';
+import { decodeVft1Frame, encodeVft1Frame, parseVmfFrame } from '../native/index.js';
 
 const MAX_INCOMING_MEDIA_FRAME_BYTES = 4 * 1024 * 1024;
 const MAX_VFT_FRAME_BYTES = 2 * 1024 * 1024;
@@ -183,24 +184,7 @@ function isVersionAtLeast(raw: string | null | undefined, minMaj: number, minMin
  * [4B "VFT1"][1B flags][1B tidLen][tidLen B transferId][4B seq uint32 BE][8B offset uint64 BE][raw payload]
  */
 function encodeVftFrame(transferId: string, flags: number, seq: number, offset: bigint, payload: Buffer): Buffer {
-  const tidBuf = Buffer.from(transferId, 'utf8');
-  if (tidBuf.length === 0 || tidBuf.length > 128) {
-    throw new Error('Invalid VFT1 transferId length');
-  }
-  const out = Buffer.allocUnsafe(18 + tidBuf.length + payload.length);
-  out[0] = 0x56; // V
-  out[1] = 0x46; // F
-  out[2] = 0x54; // T
-  out[3] = 0x31; // 1
-  out[4] = flags & 0xff;
-  out[5] = tidBuf.length;
-  tidBuf.copy(out, 6);
-  out.writeUInt32BE(seq >>> 0, 6 + tidBuf.length);
-  out.writeBigUInt64BE(offset, 10 + tidBuf.length);
-  if (payload.length > 0) {
-    payload.copy(out, 18 + tidBuf.length);
-  }
-  return out;
+  return encodeVft1Frame(transferId, flags, seq, offset, payload);
 }
 
 export class AgentSocketHub {
@@ -959,53 +943,25 @@ export class AgentSocketHub {
           buf[0] === 0x56 &&
           buf[1] === 0x4d &&
           buf[2] === 0x46 &&
-          buf[3] === 0x31
+          (buf[3] === 0x31 || buf[3] === 0x32)
         ) {
-          const sidLen = buf[4];
-          if (sidLen > 0 && 9 + sidLen < buf.length) {
-            const sessionId = buf.subarray(5, 5 + sidLen).toString('utf8');
-            const msess = mediaHub.getSession(sessionId);
-            if (msess && msess.deviceId === dev.id) {
-              const width = buf.readUInt16BE(5 + sidLen);
-              const height = buf.readUInt16BE(7 + sidLen);
-              const jpegBuf = buf.subarray(9 + sidLen);
-              if (jpegBuf.length > 0 && jpegBuf.length <= MAX_INCOMING_MEDIA_FRAME_BYTES) {
-                mediaHub.handleAgentFrame(sessionId, width, height, jpegBuf);
-              }
-            }
-          }
-          return;
-        }
-        if (
-          (isBinary || buf) &&
-          buf &&
-          buf.length >= 16 &&
-          buf[0] === 0x56 &&
-          buf[1] === 0x4d &&
-          buf[2] === 0x46 &&
-          buf[3] === 0x32
-        ) {
-          const sidLen = buf[4];
-          if (sidLen > 0 && 15 + sidLen < buf.length) {
-            const sessionId = buf.subarray(5, 5 + sidLen).toString('utf8');
-            const msess = mediaHub.getSession(sessionId);
-            if (msess && msess.deviceId === dev.id) {
-              const codecId = buf[5 + sidLen];
-              const flags = buf[6 + sidLen];
-              const width = buf.readUInt16BE(7 + sidLen);
-              const height = buf.readUInt16BE(9 + sidLen);
-              const timestampMs = buf.readUInt32BE(11 + sidLen);
-              const payload = buf.subarray(15 + sidLen);
-              if (payload.length > 0 && payload.length <= MAX_INCOMING_MEDIA_FRAME_BYTES) {
-                const isKey = (flags & 0x01) !== 0;
-                const isHw = (flags & 0x02) !== 0;
-                if (codecId === 1) {
-                  mediaHub.handleAgentVideoFrame(sessionId, 'h264', width, height, isKey, isHw, timestampMs, payload);
-                } else if (codecId === 2) {
-                  mediaHub.handleAgentVideoFrame(sessionId, 'vp9', width, height, isKey, isHw, timestampMs, payload);
-                } else if (codecId === 3) {
-                  mediaHub.handleAgentVideoFrame(sessionId, 'av1', width, height, isKey, isHw, timestampMs, payload);
-                }
+          const parsed = parseVmfFrame(buf);
+          if (parsed) {
+            const msess = mediaHub.getSession(parsed.sessionId);
+            if (msess && msess.deviceId === dev.id && parsed.payload.length > 0 && parsed.payload.length <= MAX_INCOMING_MEDIA_FRAME_BYTES) {
+              if (parsed.version === 1) {
+                mediaHub.handleAgentFrame(parsed.sessionId, parsed.width, parsed.height, parsed.payload);
+              } else if (parsed.version === 2 && parsed.codec) {
+                mediaHub.handleAgentVideoFrame(
+                  parsed.sessionId,
+                  parsed.codec,
+                  parsed.width,
+                  parsed.height,
+                  Boolean(parsed.isKeyframe),
+                  Boolean(parsed.isHw),
+                  parsed.timestampMs ?? 0,
+                  parsed.payload
+                );
               }
             }
           }
@@ -1020,14 +976,16 @@ export class AgentSocketHub {
           buf[2] === 0x54 &&
           buf[3] === 0x31
         ) {
-          const flags = buf[4];
-          const tidLen = buf[5];
-          if (tidLen > 0 && tidLen <= 128 && 18 + tidLen <= buf.length) {
-            const transferId = buf.subarray(6, 6 + tidLen).toString('utf8');
-            const seq = buf.readUInt32BE(6 + tidLen);
-            const offset = buf.readBigUInt64BE(10 + tidLen);
-            const payload = buf.subarray(18 + tidLen);
-            this.handleInboundVftFrame(dev.id, transferId, flags, seq, offset, payload);
+          const decoded = decodeVft1Frame(buf);
+          if (decoded) {
+            this.handleInboundVftFrame(
+              dev.id,
+              decoded.transferId,
+              decoded.flags,
+              decoded.seq,
+              decoded.offset,
+              decoded.payload
+            );
           }
           return;
         }

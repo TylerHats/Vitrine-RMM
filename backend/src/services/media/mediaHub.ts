@@ -6,6 +6,7 @@ import type { Writable, Readable } from 'stream';
 import { db, RECORDINGS_DIR_PATH } from '../../db/index.js';
 import { type BlankScreenHoldTheme, getDefaultBlankScreenHoldTheme } from '../policy/holdTheme.js';
 import { getActiveServerRecordingEncoder, getMediaHwSettings } from './hwAccel.js';
+import { buildVh26Packet, buildVvidPacket } from '../native/index.js';
 
 interface ConsentGraceHooks {
   grant: (params: {
@@ -1146,16 +1147,7 @@ class MediaRelayHub {
     isHw = false
   ): Buffer {
     // 13-byte header: "VH26" (4B) + flags (1B: bit0=key,bit1=hw) + width (2B BE) + height (2B BE) + timestampMs (4B BE)
-    const header = Buffer.allocUnsafe(13);
-    header[0] = 0x56;
-    header[1] = 0x48;
-    header[2] = 0x32;
-    header[3] = 0x36;
-    header[4] = (isKeyframe ? 0x01 : 0x00) | (isHw ? 0x02 : 0x00);
-    header.writeUInt16BE(Math.max(1, Math.min(65535, width)), 5);
-    header.writeUInt16BE(Math.max(1, Math.min(65535, height)), 7);
-    header.writeUInt32BE((Number(timestampMs) >>> 0), 9);
-    return Buffer.concat([header, h264Buf]);
+    return buildVh26Packet(width, height, isKeyframe, timestampMs, h264Buf, isHw);
   }
 
   private buildVvidViewerPacket(
@@ -1168,17 +1160,7 @@ class MediaRelayHub {
     payloadBuf: Buffer
   ): Buffer {
     // 14-byte header: "VVID" (4B) + codecId (1B: 1=h264,2=vp9,3=av1) + flags (1B: bit0=key,bit1=hw) + width (2B BE) + height (2B BE) + timestampMs (4B BE)
-    const header = Buffer.allocUnsafe(14);
-    header[0] = 0x56;
-    header[1] = 0x56;
-    header[2] = 0x49;
-    header[3] = 0x44;
-    header[4] = codecId;
-    header[5] = (isKeyframe ? 0x01 : 0x00) | (isHw ? 0x02 : 0x00);
-    header.writeUInt16BE(Math.max(1, Math.min(65535, width)), 6);
-    header.writeUInt16BE(Math.max(1, Math.min(65535, height)), 8);
-    header.writeUInt32BE((Number(timestampMs) >>> 0), 10);
-    return Buffer.concat([header, payloadBuf]);
+    return buildVvidPacket(codecId, isKeyframe, isHw, width, height, timestampMs, payloadBuf);
   }
 
   private getAvailableCodecsForSession(sess: ActiveMediaSession): MediaStreamCodec[] {

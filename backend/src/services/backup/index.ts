@@ -8,6 +8,7 @@ import { bumpAuthEpoch } from '../auth/index.js';
 import { codeSigningService } from '../signing/index.js';
 import { invalidateOtaShaCache } from '../agent/checkinProcessor.js';
 import { invalidateSecurityHeaderCaches } from '../../routes/api/middleware.js';
+import { sha256Hex } from '../native/index.js';
 
 const UPDATE_SIGNING_KEY_FILENAME = 'agent-update-signing.key';
 import { PassThrough, Readable, Transform, Writable } from 'stream';
@@ -2118,7 +2119,7 @@ export class BackupService {
     finalDiskBuffer: Buffer,
     options?: { notes?: string }
   ) {
-    const sha256Hash = crypto.createHash('sha256').update(finalDiskBuffer).digest('hex');
+    const sha256Hash = sha256Hex(finalDiskBuffer);
     const sizeBytes = finalDiskBuffer.length;
     return this.finalizeBackupRecordFromDigest(prep, sizeBytes, sha256Hash, {
       notes: options?.notes,
@@ -3584,7 +3585,7 @@ export class BackupService {
     dbSchemaVersion: number;
     notes?: string;
   }) {
-    const sha256Hash = crypto.createHash('sha256').update(params.bufferToWrite).digest('hex');
+    const sha256Hash = sha256Hex(params.bufferToWrite);
 
     db.prepare(`
       INSERT INTO system_backups (
