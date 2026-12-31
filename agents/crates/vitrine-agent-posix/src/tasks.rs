@@ -12,7 +12,7 @@ use std::os::fd::FromRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 use vitrine_core::config::CompanionConfig;
-use vitrine_core::crypto::{sha256_file, verify_ota_signature, Sha256Hasher};
+use vitrine_core::crypto::{verify_ota_signature, Sha256Hasher};
 use vitrine_core::ota::{check_anti_downgrade, OtaStateMachine};
 use vitrine_core::protocol::{
     AgentTask, AgentToServerMessage, BannerAckPayload, BannerNoticePayload, ChatMessage,
@@ -55,6 +55,7 @@ pub struct TaskContext {
     pub pinned_update_key: Arc<tokio::sync::RwLock<Option<String>>>,
     pub http: HttpFallbackClient,
     pub outbound_tx: mpsc::UnboundedSender<AgentToServerMessage>,
+    pub wss_connected: Arc<AtomicBool>,
     pub tray_seq: Arc<AtomicU64>,
     pub vft_root: PathBuf,
 }
@@ -608,7 +609,10 @@ pub fn handle_fs_op(root: &Path, req: &FsOpRequest) -> FsOpResponse {
             },
         },
         "delete" | "rm" => {
-            let res = if target.is_dir() {
+            let is_dir = fs::symlink_metadata(&target)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            let res = if is_dir {
                 fs::remove_dir_all(&target)
             } else {
                 fs::remove_file(&target)
@@ -642,7 +646,10 @@ struct VftWriteSession {
     path: PathBuf,
     file: File,
     bytes_written: u64,
+    expected_seq: u32,
+    expected_offset: u64,
     expected_sha256: Option<String>,
+    eof_received: bool,
     hasher: Sha256Hasher,
     fc: CreditFlowControl,
 }
@@ -650,7 +657,7 @@ struct VftWriteSession {
 /// Active VFT1 download reader state.
 struct VftReadSession {
     file: File,
-    chunker: Vft1Chunker,
+    chunker: Option<Vft1Chunker>,
     remaining: Option<u64>,
     fc: CreditFlowControl,
     eof_sent: bool,
@@ -714,7 +721,10 @@ impl VftWorker {
                 path: target,
                 file,
                 bytes_written: 0,
+                expected_seq: 0,
+                expected_offset: 0,
                 expected_sha256: msg.sha256.clone(),
+                eof_received: false,
                 hasher: Sha256Hasher::new(),
                 fc: CreditFlowControl::default(),
             },
@@ -738,10 +748,27 @@ impl VftWorker {
             }
         };
         let sess = self.writes.get_mut(&frame.transfer_id)?;
+        if frame.seq != sess.expected_seq || frame.offset != sess.expected_offset {
+            let tid = frame.transfer_id;
+            let err_msg = format!(
+                "out-of-order VFT1 frame (expected seq={} offset={}, got seq={} offset={})",
+                sess.expected_seq, sess.expected_offset, frame.seq, frame.offset
+            );
+            let removed = self.writes.remove(&tid);
+            if let Some(s) = removed {
+                let _ = fs::remove_file(&s.path);
+            }
+            return Some(AgentToServerMessage::FtError(FtErrorMessage {
+                transfer_id: tid,
+                error: err_msg,
+            }));
+        }
         if !frame.payload.is_empty() {
             if let Err(e) = sess.file.write_all(&frame.payload) {
                 let tid = frame.transfer_id;
-                self.writes.remove(&tid);
+                if let Some(s) = self.writes.remove(&tid) {
+                    let _ = fs::remove_file(&s.path);
+                }
                 return Some(AgentToServerMessage::FtError(FtErrorMessage {
                     transfer_id: tid,
                     error: e.to_string(),
@@ -750,10 +777,13 @@ impl VftWorker {
             sess.hasher.update(&frame.payload);
             sess.bytes_written = sess.bytes_written.saturating_add(frame.payload.len() as u64);
         }
-        let grant = sess.fc.record_received(frame.payload.len());
+        sess.expected_seq = sess.expected_seq.wrapping_add(1);
+        sess.expected_offset = sess.expected_offset.saturating_add(frame.payload.len() as u64);
         if frame.is_eof() {
-            return Some(self.finish_write(&frame.transfer_id));
+            // Do NOT drop the transfer yet; wait for explicit `ft_finish` per socketHub.ts contract.
+            sess.eof_received = true;
         }
+        let grant = sess.fc.record_received(frame.payload.len());
         grant.map(|g| {
             AgentToServerMessage::FtCredit(FtCreditMessage {
                 transfer_id: frame.transfer_id,
@@ -763,7 +793,12 @@ impl VftWorker {
         })
     }
 
-    pub fn finish_write(&mut self, transfer_id: &str) -> AgentToServerMessage {
+    pub fn finish_write(
+        &mut self,
+        transfer_id: &str,
+        expected_total_bytes: Option<u64>,
+        finish_sha256: Option<&str>,
+    ) -> AgentToServerMessage {
         let Some(mut sess) = self.writes.remove(transfer_id) else {
             return AgentToServerMessage::FtError(FtErrorMessage {
                 transfer_id: transfer_id.to_string(),
@@ -772,9 +807,27 @@ impl VftWorker {
         };
         let _ = sess.file.flush();
         let digest = sess.hasher.finalize_hex();
-        let verified = match &sess.expected_sha256 {
+        let size_ok = expected_total_bytes
+            .map(|exp| exp == sess.bytes_written)
+            .unwrap_or(true);
+        let open_sha_ok = match &sess.expected_sha256 {
             Some(exp) => digest.eq_ignore_ascii_case(exp.trim()),
             None => true,
+        };
+        let finish_sha_ok = match finish_sha256 {
+            Some(exp) if !exp.trim().is_empty() => digest.eq_ignore_ascii_case(exp.trim()),
+            _ => true,
+        };
+        let verified = size_ok && open_sha_ok && finish_sha_ok;
+        let error = if !size_ok {
+            Some(format!(
+                "size mismatch: expected {:?}, wrote {}",
+                expected_total_bytes, sess.bytes_written
+            ))
+        } else if !open_sha_ok || !finish_sha_ok {
+            Some("SHA-256 mismatch".to_string())
+        } else {
+            None
         };
         if !verified {
             let _ = fs::remove_file(&sess.path);
@@ -785,14 +838,14 @@ impl VftWorker {
             bytes_written: Some(sess.bytes_written),
             sha256: Some(digest),
             verified: Some(verified),
-            error: (!verified).then(|| "SHA-256 mismatch".to_string()),
+            error,
         })
     }
 
     pub fn open_read(
         &mut self,
         msg: &FtOpenReadMessage,
-    ) -> (AgentToServerMessage, Vec<Vec<u8>>) {
+    ) -> (AgentToServerMessage, Vec<Vec<u8>>, Option<AgentToServerMessage>) {
         let target = match contain_path(&self.root, Path::new(&msg.path)) {
             Ok(p) => p,
             Err(e) => {
@@ -806,6 +859,7 @@ impl VftWorker {
                         error: Some(e.to_string()),
                     }),
                     Vec::new(),
+                    None,
                 );
             }
         };
@@ -822,6 +876,7 @@ impl VftWorker {
                         error: Some(e.to_string()),
                     }),
                     Vec::new(),
+                    None,
                 );
             }
         };
@@ -830,7 +885,8 @@ impl VftWorker {
         if offset > 0 {
             let _ = file.seek(SeekFrom::Start(offset));
         }
-        let digest = sha256_file(&target).ok();
+        // Omit sha256 in ft_meta to avoid TOCTOU path re-open and wrong digest on ranged reads;
+        // trailing ft_complete carries the exact streamed chunker SHA-256 digest.
         let Ok(chunker) = Vft1Chunker::with_default_chunk_size(&msg.transfer_id, offset) else {
             return (
                 AgentToServerMessage::FtMeta(FtMetaMessage {
@@ -842,6 +898,7 @@ impl VftWorker {
                     error: Some("invalid transferId".to_string()),
                 }),
                 Vec::new(),
+                None,
             );
         };
         let max_len = total_size.saturating_sub(offset);
@@ -854,27 +911,31 @@ impl VftWorker {
             msg.transfer_id.clone(),
             VftReadSession {
                 file,
-                chunker,
+                chunker: Some(chunker),
                 remaining,
                 fc,
                 eof_sent: false,
             },
         );
-        let out_frames = self.drain_read_credits(&msg.transfer_id);
+        let (out_frames, trailing) = self.drain_read_credits(&msg.transfer_id);
         (
             AgentToServerMessage::FtMeta(FtMetaMessage {
                 transfer_id: msg.transfer_id.clone(),
                 ok: true,
-                size: Some(total_size),
+                size: Some(max_len),
                 total_size: Some(total_size),
-                sha256: digest,
+                sha256: None,
                 error: None,
             }),
             out_frames,
+            trailing,
         )
     }
 
-    pub fn grant_credit(&mut self, msg: &FtCreditMessage) -> Vec<Vec<u8>> {
+    pub fn grant_credit(
+        &mut self,
+        msg: &FtCreditMessage,
+    ) -> (Vec<Vec<u8>>, Option<AgentToServerMessage>) {
         if let Some(sess) = self.reads.get_mut(&msg.transfer_id) {
             if let Some(c) = msg.credits {
                 sess.fc.grant_chunks(c);
@@ -886,27 +947,47 @@ impl VftWorker {
         self.drain_read_credits(&msg.transfer_id)
     }
 
-    fn drain_read_credits(&mut self, transfer_id: &str) -> Vec<Vec<u8>> {
+    fn drain_read_credits(
+        &mut self,
+        transfer_id: &str,
+    ) -> (Vec<Vec<u8>>, Option<AgentToServerMessage>) {
         let mut out = Vec::new();
+        let mut trailing_complete = None;
         let mut done = false;
         if let Some(sess) = self.reads.get_mut(transfer_id) {
             while !sess.eof_sent && sess.fc.can_send(1) {
-                let mut buf = vec![0u8; VFT1_DEFAULT_CHUNK_BYTES];
+                let byte_cap = if sess.fc.is_byte_credit_mode() {
+                    let avail = sess.fc.available_bytes();
+                    if avail == 0 {
+                        break;
+                    }
+                    (avail as usize).min(VFT1_DEFAULT_CHUNK_BYTES)
+                } else {
+                    VFT1_DEFAULT_CHUNK_BYTES
+                };
                 let to_read = match sess.remaining {
-                    Some(rem) => (rem as usize).min(buf.len()),
-                    None => buf.len(),
+                    Some(rem) => (rem as usize).min(byte_cap),
+                    None => byte_cap,
+                };
+                let Some(chunker) = sess.chunker.as_mut() else {
+                    done = true;
+                    break;
                 };
                 if to_read == 0 {
-                    if let Ok(encoded) =
-                        encode_vft1_frame(transfer_id, VFT1_FLAG_EOF, sess.chunker.next_seq(), sess.chunker.next_offset(), &[])
-                    {
+                    if let Ok(encoded) = encode_vft1_frame(
+                        transfer_id,
+                        VFT1_FLAG_EOF,
+                        chunker.next_seq(),
+                        chunker.next_offset(),
+                        &[],
+                    ) {
                         out.push(encoded);
                     }
                     sess.eof_sent = true;
                     done = true;
                     break;
                 }
-                buf.truncate(to_read);
+                let mut buf = vec![0u8; to_read];
                 let n = match sess.file.read(&mut buf) {
                     Ok(n) => n,
                     Err(_) => {
@@ -918,10 +999,12 @@ impl VftWorker {
                 if let Some(rem) = sess.remaining.as_mut() {
                     *rem = rem.saturating_sub(n as u64);
                 }
-                let frames = sess.chunker.chunk_slice(&buf[..n], is_eof);
+                let frames = chunker.chunk_slice(&buf[..n], is_eof);
                 for f in frames {
+                    if sess.fc.consume(f.payload.len()).is_err() {
+                        break;
+                    }
                     if let Ok(enc) = f.encode() {
-                        let _ = sess.fc.consume(f.payload.len());
                         out.push(enc);
                     }
                 }
@@ -933,9 +1016,22 @@ impl VftWorker {
             }
         }
         if done {
-            self.reads.remove(transfer_id);
+            if let Some(mut sess) = self.reads.remove(transfer_id) {
+                if let Some(chunker) = sess.chunker.take() {
+                    let bytes_sent = chunker.bytes_emitted();
+                    let sha = chunker.finalize_sha256_hex();
+                    trailing_complete = Some(AgentToServerMessage::FtComplete(FtCompleteMessage {
+                        transfer_id: transfer_id.to_string(),
+                        ok: Some(true),
+                        bytes_written: Some(bytes_sent),
+                        sha256: Some(sha),
+                        verified: Some(true),
+                        error: None,
+                    }));
+                }
+            }
         }
-        out
+        (out, trailing_complete)
     }
 
     pub fn cancel(&mut self, transfer_id: &str) {
@@ -946,7 +1042,7 @@ impl VftWorker {
     }
 
     pub fn finish(&mut self, msg: &FtFinishMessage) -> AgentToServerMessage {
-        self.finish_write(&msg.transfer_id)
+        self.finish_write(&msg.transfer_id, Some(msg.total_bytes), msg.sha256.as_deref())
     }
 }
 
@@ -1110,10 +1206,17 @@ pub async fn execute_task(ctx: &TaskContext, task: AgentTask) -> (bool, bool) {
         duration_ms: Some(duration_ms),
     };
 
-    let _ = ctx
-        .outbound_tx
-        .send(AgentToServerMessage::TaskResult(result.clone()));
-    let _ = ctx.http.post_task_result(&task.id, &result).await;
+    if ctx.wss_connected.load(Ordering::Acquire) {
+        if ctx
+            .outbound_tx
+            .send(AgentToServerMessage::TaskResult(result.clone()))
+            .is_err()
+        {
+            let _ = ctx.http.post_task_result(&task.id, &result).await;
+        }
+    } else {
+        let _ = ctx.http.post_task_result(&task.id, &result).await;
+    }
 
     (keep_running, restart)
 }
@@ -1349,23 +1452,51 @@ mod tests {
         assert!(matches!(ack, AgentToServerMessage::FtAck(a) if a.ok));
 
         let frame = encode_vft1_frame("tx-up", VFT1_FLAG_EOF, 0, 0, b"hello world").unwrap();
-        let done = worker.handle_binary_vft1(&frame).unwrap();
+        // EOF binary frame must NOT finalize before explicit ft_finish.
+        assert!(worker.handle_binary_vft1(&frame).is_none());
+        let expected_sha = vitrine_core::crypto::sha256_hex(b"hello world");
+        let done = worker.finish(&FtFinishMessage {
+            transfer_id: "tx-up".into(),
+            total_bytes: 11,
+            total_chunks: 1,
+            sha256: Some(expected_sha.clone()),
+        });
         assert!(matches!(
             done,
             AgentToServerMessage::FtComplete(c) if c.ok == Some(true) && c.verified == Some(true)
         ));
 
-        let (meta, frames) = worker.open_read(&FtOpenReadMessage {
+        let (meta, frames, trailing) = worker.open_read(&FtOpenReadMessage {
             transfer_id: "tx-down".into(),
             path: "uploaded.bin".into(),
             offset: Some(0),
             length: None,
             initial_credits: Some(4),
         });
-        assert!(matches!(meta, AgentToServerMessage::FtMeta(m) if m.ok && m.size == Some(11)));
+        assert!(matches!(meta, AgentToServerMessage::FtMeta(m) if m.ok && m.size == Some(11) && m.sha256.is_none()));
         assert_eq!(frames.len(), 1);
         let decoded = decode_vft1_frame(&frames[0]).unwrap();
         assert_eq!(decoded.payload, b"hello world");
         assert!(decoded.is_eof());
+        assert!(matches!(
+            trailing,
+            Some(AgentToServerMessage::FtComplete(c)) if c.ok == Some(true) && c.sha256.as_deref() == Some(expected_sha.as_str())
+        ));
+
+        // Out-of-order seq/offset must fail and abort transfer
+        let ack2 = worker.open_write(&FtOpenWriteMessage {
+            transfer_id: "tx-ooo".into(),
+            path: "ooo.bin".into(),
+            size: 5,
+            total_size: Some(5),
+            sha256: None,
+            chunk_size: None,
+        });
+        assert!(matches!(ack2, AgentToServerMessage::FtAck(a) if a.ok));
+        let bad_frame = encode_vft1_frame("tx-ooo", 0, 1, 0, b"hello").unwrap();
+        assert!(matches!(
+            worker.handle_binary_vft1(&bad_frame),
+            Some(AgentToServerMessage::FtError(_))
+        ));
     }
 }

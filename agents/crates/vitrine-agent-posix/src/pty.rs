@@ -43,17 +43,31 @@ impl PtySession {
                 libc::kill(self.pid, libc::SIGTERM);
             }
         }
+        // Join reader thread FIRST so it cannot poll()/read() a closed/reused FD.
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
         if self.master_fd >= 0 {
             unsafe { libc::close(self.master_fd) };
             self.master_fd = -1;
         }
-        if let Some(handle) = self.reader.take() {
-            let _ = handle.join();
-        }
         if self.pid > 0 {
-            unsafe {
-                let mut status: libc::c_int = 0;
-                libc::waitpid(self.pid, &mut status, libc::WNOHANG);
+            let mut status: libc::c_int = 0;
+            let mut reaped = false;
+            for _ in 0..10 {
+                let r = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+                if r == self.pid || r < 0 {
+                    reaped = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            if !reaped {
+                unsafe {
+                    libc::kill(-self.pid, libc::SIGKILL);
+                    libc::kill(self.pid, libc::SIGKILL);
+                    libc::waitpid(self.pid, &mut status, 0);
+                }
             }
             self.pid = -1;
         }
@@ -222,12 +236,14 @@ impl PtyManager {
             }
         }
 
-        let c_user_name = drop_target
-            .as_ref()
-            .and_then(|t| CString::new(t.username.as_str()).ok());
         let c_home = drop_target
             .as_ref()
             .and_then(|t| CString::new(t.home.as_str()).ok());
+        // Pre-resolve supplementary GIDs strictly BEFORE fork() (getgrouplist may allocate/call NSS).
+        let sup_groups: Vec<libc::gid_t> = drop_target
+            .as_ref()
+            .map(|t| resolve_supplementary_groups(&t.username, t.gid))
+            .unwrap_or_default();
 
         let pid = unsafe { libc::fork() };
         if pid < 0 {
@@ -258,8 +274,17 @@ impl PtyManager {
                 libc::close(master_fd);
 
                 if let Some(target) = &drop_target {
-                    if let Some(uname) = &c_user_name {
-                        libc::initgroups(uname.as_ptr(), target.gid as _);
+                    #[cfg(target_os = "macos")]
+                    {
+                        if !sup_groups.is_empty() {
+                            libc::setgroups(sup_groups.len() as _, sup_groups.as_ptr() as *const _);
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        if !sup_groups.is_empty() {
+                            libc::setgroups(sup_groups.len(), sup_groups.as_ptr());
+                        }
                     }
                     if libc::setgid(target.gid) != 0 || libc::setuid(target.uid) != 0 {
                         libc::_exit(126);
@@ -486,6 +511,67 @@ fn resolve_console_user_passwd() -> Option<TargetUser> {
         home,
         shell,
     })
+}
+
+fn resolve_supplementary_groups(username: &str, primary_gid: libc::gid_t) -> Vec<libc::gid_t> {
+    let Ok(c_uname) = CString::new(username) else {
+        return vec![primary_gid];
+    };
+    let mut ngroups: libc::c_int = 64;
+    let mut groups: Vec<libc::gid_t> = vec![0; ngroups as usize];
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        libc::getgrouplist(
+            c_uname.as_ptr(),
+            primary_gid as libc::c_int,
+            groups.as_mut_ptr() as *mut libc::c_int,
+            &mut ngroups,
+        )
+    };
+    #[cfg(not(target_os = "macos"))]
+    let rc = unsafe {
+        libc::getgrouplist(
+            c_uname.as_ptr(),
+            primary_gid,
+            groups.as_mut_ptr(),
+            &mut ngroups,
+        )
+    };
+    if rc >= 0 {
+        groups.truncate(ngroups.max(0) as usize);
+        if groups.is_empty() {
+            groups.push(primary_gid);
+        }
+        groups
+    } else if ngroups > 0 {
+        groups.resize(ngroups as usize, 0);
+        #[cfg(target_os = "macos")]
+        let rc2 = unsafe {
+            libc::getgrouplist(
+                c_uname.as_ptr(),
+                primary_gid as libc::c_int,
+                groups.as_mut_ptr() as *mut libc::c_int,
+                &mut ngroups,
+            )
+        };
+        #[cfg(not(target_os = "macos"))]
+        let rc2 = unsafe {
+            libc::getgrouplist(
+                c_uname.as_ptr(),
+                primary_gid,
+                groups.as_mut_ptr(),
+                &mut ngroups,
+            )
+        };
+        if rc2 >= 0 {
+            groups.truncate(ngroups.max(0) as usize);
+            groups
+        } else {
+            vec![primary_gid]
+        }
+    } else {
+        vec![primary_gid]
+    }
 }
 
 fn get_ptsname(master_fd: RawFd) -> Option<String> {

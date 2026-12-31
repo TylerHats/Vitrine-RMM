@@ -18,7 +18,7 @@ use std::env;
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -137,30 +137,29 @@ fn resolve_base_dir(cli: &CliArgs, current_exe: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn build_tls_policy(cfg: &CompanionConfig) -> TlsPolicy {
-    let custom_ca_pem = cfg
-        .custom_ca_pem
-        .as_ref()
-        .map(|s| s.as_bytes().to_vec())
-        .or_else(|| {
-            cfg.custom_ca_path
-                .as_ref()
-                .and_then(|p| fs::read(p).ok())
-        });
+fn build_tls_policy(cfg: &CompanionConfig) -> Result<TlsPolicy, String> {
+    let custom_ca_pem = if let Some(pem) = &cfg.custom_ca_pem {
+        Some(pem.as_bytes().to_vec())
+    } else if let Some(path) = &cfg.custom_ca_path {
+        if path.trim().is_empty() {
+            None
+        } else {
+            Some(
+                fs::read(path)
+                    .map_err(|e| format!("failed to read custom CA file '{path}': {e}"))?,
+            )
+        }
+    } else {
+        None
+    };
+
     TlsPolicy {
         allow_self_signed: cfg.allow_self_signed_tls,
         custom_ca_pem,
         pinned_spki_sha256: Vec::new(),
     }
     .with_pin_strings(&cfg.pinned_spki_sha256)
-    .unwrap_or_else(|e| {
-        warn!("invalid SPKI pin ignored: {e}");
-        TlsPolicy {
-            allow_self_signed: cfg.allow_self_signed_tls,
-            custom_ca_pem: None,
-            pinned_spki_sha256: Vec::new(),
-        }
-    })
+    .map_err(|e| format!("invalid TLS SPKI pin configuration: {e}"))
 }
 
 fn build_capabilities(headless: bool) -> Vec<String> {
@@ -295,7 +294,13 @@ async fn main() {
     let effective_headless = cli.headless || cfg.headless || !cfg!(feature = "desktop");
     let host = HostInfoCache::gather(effective_headless);
     let mut sampler = TelemetrySampler::new();
-    let tls_policy = build_tls_policy(&cfg);
+    let tls_policy = match build_tls_policy(&cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("TLS policy error (failing closed): {e}");
+            std::process::exit(2);
+        }
+    };
     let backoff_policy = BackoffPolicy::default();
 
     let http = match HttpFallbackClient::new(
@@ -331,6 +336,7 @@ async fn main() {
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<AgentToServerMessage>();
     let (outbound_bin_tx, mut outbound_bin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let pinned_update_key = Arc::new(RwLock::new(cfg.update_signing_public_key.clone()));
+    let wss_connected = Arc::new(AtomicBool::new(false));
 
     let task_ctx = TaskContext {
         base_dir: base_dir.clone(),
@@ -347,6 +353,7 @@ async fn main() {
         pinned_update_key: Arc::clone(&pinned_update_key),
         http: http.clone(),
         outbound_tx: outbound_tx.clone(),
+        wss_connected: Arc::clone(&wss_connected),
         tray_seq: Arc::new(AtomicU64::new(0)),
         vft_root: PathBuf::from("/"),
     };
@@ -396,6 +403,7 @@ async fn main() {
         match wss_client.connect_once().await {
             Ok(mut conn) => {
                 backoff.reset();
+                wss_connected.store(true, Ordering::Release);
                 info!("WSS connected");
 
                 let hello = AgentToServerMessage::Hello(HelloMessage {
@@ -412,7 +420,8 @@ async fn main() {
                 });
                 let _ = conn.send_json(&hello).await;
 
-                // Send initial check-in / deep inventory on connect
+                // Send initial check-in / deep inventory on connect.
+                // Do NOT call ota.mark_verified() until CheckinAck { success: true } arrives.
                 let include_deep = sampler.should_run_deep_inventory(inventory_interval_sec);
                 let init_payload = collect_checkin_payload(
                     &identity.device_id,
@@ -421,8 +430,8 @@ async fn main() {
                     include_deep,
                     &video_encoders,
                     &video_decoders,
-                    ota_status.take(),
-                    ota_rollback_reason.take(),
+                    ota_status.clone(),
+                    ota_rollback_reason.clone(),
                 );
                 let _ = conn
                     .send_json(&AgentToServerMessage::Telemetry(Box::new(
@@ -431,8 +440,6 @@ async fn main() {
                         },
                     )))
                     .await;
-                let _ = ota.mark_verified();
-                let _ = ota.clear_rollback_report();
 
                 let mut telemetry_timer = tokio::time::interval(telemetry_interval);
                 telemetry_timer.tick().await; // consume immediate tick
@@ -486,6 +493,9 @@ async fn main() {
                                         handle_server_message(
                                             srv_msg,
                                             &task_ctx,
+                                            &ota,
+                                            &mut ota_status,
+                                            &mut ota_rollback_reason,
                                             &mut cfg,
                                             &cfg_path,
                                             &mut pty_mgr,
@@ -499,6 +509,7 @@ async fn main() {
                                             &mut restart_requested,
                                         ).await;
                                         if !keep_running || restart_requested {
+                                            wss_connected.store(false, Ordering::Release);
                                             let _ = conn.close().await;
                                             break 'outer;
                                         }
@@ -527,8 +538,10 @@ async fn main() {
                         }
                     }
                 }
+                wss_connected.store(false, Ordering::Release);
             }
             Err(e) => {
+                wss_connected.store(false, Ordering::Release);
                 warn!("WSS connect failed ({e}); falling back to HTTP check-in");
                 let deep = sampler.should_run_deep_inventory(inventory_interval_sec);
                 let payload = collect_checkin_payload(
@@ -542,13 +555,12 @@ async fn main() {
                     ota_rollback_reason.clone(),
                 );
                 if let Ok(ack) = http.post_checkin(&payload).await {
-                    ota_status = None;
-                    ota_rollback_reason = None;
-                    let _ = ota.mark_verified();
-                    let _ = ota.clear_rollback_report();
                     apply_checkin_ack(
                         *Box::new(ack),
                         &task_ctx,
+                        &ota,
+                        &mut ota_status,
+                        &mut ota_rollback_reason,
                         &mut cfg,
                         &cfg_path,
                         &mut seen_tasks,
@@ -574,15 +586,25 @@ async fn main() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_checkin_ack(
     ack: CheckinAck,
     ctx: &TaskContext,
+    ota: &OtaStateMachine,
+    ota_status: &mut Option<String>,
+    ota_rollback_reason: &mut Option<String>,
     cfg: &mut CompanionConfig,
     cfg_path: &Path,
     seen_tasks: &mut SeenTasksCache,
     keep_running: &mut bool,
     restart_requested: &mut bool,
 ) {
+    if ack.success {
+        *ota_status = None;
+        *ota_rollback_reason = None;
+        let _ = ota.mark_verified();
+        let _ = ota.clear_rollback_report();
+    }
     if let Some(tc) = &ack.tray_config {
         ctx.sync_tray_config(tc, cfg, cfg_path);
     }
@@ -615,6 +637,9 @@ async fn apply_checkin_ack(
 async fn handle_server_message(
     msg: ServerToAgentMessage,
     ctx: &TaskContext,
+    ota: &OtaStateMachine,
+    ota_status: &mut Option<String>,
+    ota_rollback_reason: &mut Option<String>,
     cfg: &mut CompanionConfig,
     cfg_path: &Path,
     pty_mgr: &mut PtyManager,
@@ -634,8 +659,19 @@ async fn handle_server_message(
             );
         }
         ServerToAgentMessage::CheckinAck(ack) => {
-            apply_checkin_ack(*ack, ctx, cfg, cfg_path, seen_tasks, keep_running, restart_requested)
-                .await;
+            apply_checkin_ack(
+                *ack,
+                ctx,
+                ota,
+                ota_status,
+                ota_rollback_reason,
+                cfg,
+                cfg_path,
+                seen_tasks,
+                keep_running,
+                restart_requested,
+            )
+            .await;
         }
         ServerToAgentMessage::Task(tm) => {
             if !seen_tasks.seen_or_add(&tm.task.id) {
@@ -695,15 +731,22 @@ async fn handle_server_message(
             let _ = outbound_tx.send(ack);
         }
         ServerToAgentMessage::FtOpenRead(m) => {
-            let (meta, frames) = vft_worker.open_read(&m);
+            let (meta, frames, trailing) = vft_worker.open_read(&m);
             let _ = outbound_tx.send(meta);
             for f in frames {
                 let _ = outbound_bin_tx.send(f);
             }
+            if let Some(done) = trailing {
+                let _ = outbound_tx.send(done);
+            }
         }
         ServerToAgentMessage::FtCredit(m) => {
-            for f in vft_worker.grant_credit(&m) {
+            let (frames, trailing) = vft_worker.grant_credit(&m);
+            for f in frames {
                 let _ = outbound_bin_tx.send(f);
+            }
+            if let Some(done) = trailing {
+                let _ = outbound_tx.send(done);
             }
         }
         ServerToAgentMessage::FtFinish(m) => {
