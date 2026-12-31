@@ -70,3 +70,6 @@ branding/*
 # Local dev environment
 dev-meshcentral/
 meshcentral/
+
+# Rust build artifacts
+agents/target/
