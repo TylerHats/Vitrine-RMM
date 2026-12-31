@@ -1,0 +1,18 @@
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"
+
+[target.x86_64-pc-windows-gnullvm]
+linker = "crates/vitrine-core/scripts/gnullvm-ucrt-linker.sh"
+rustflags = [
+    "-C", "link-arg=-Wl,--nxcompat",
+    "-C", "link-arg=-Wl,--dynamicbase",
+    "-C", "link-arg=-Wl,--high-entropy-va",
+    "-C", "link-arg=-Wl,--tsaware",
+]
+
+[env]
+CC_aarch64_unknown_linux_gnu = "aarch64-linux-gnu-gcc"
+AR_aarch64_unknown_linux_gnu = "aarch64-linux-gnu-ar"
+CC_x86_64_pc_windows_gnullvm = "clang"
+CFLAGS_x86_64_pc_windows_gnullvm = "--target=x86_64-w64-mingw32 -isystem /usr/x86_64-w64-mingw32/include -D_UCRT"
+AR_x86_64_pc_windows_gnullvm = "llvm-ar"
