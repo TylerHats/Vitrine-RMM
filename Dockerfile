@@ -8,6 +8,9 @@ RUN npm ci --no-audit
 COPY frontend/ ./
 RUN npm run build
 
+# Stage 1A-R: Pinned multi-arch Rust toolchain (copied into backend-builder only; never in runner)
+FROM rust:1-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS rust-toolchain
+
 # Stage 1B: Build Backend (with native better-sqlite3 & C++17 agent toolchains)
 FROM node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS backend-builder
 
@@ -23,27 +26,20 @@ RUN ARCH_SEL="${TARGETARCH:-$(dpkg --print-architecture)}" && \
     clang \
     lld \
     llvm \
-    curl \
     ca-certificates \
     g++-mingw-w64-x86-64 \
     binutils-mingw-w64-x86-64 \
     $([ "$ARCH_SEL" = "arm64" ] && echo "g++-x86-64-linux-gnu" || echo "g++-aarch64-linux-gnu") \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Rust ONLY inside backend-builder when building the native accelerator or opt-in Rust agents
-ENV CARGO_HOME=/root/.cargo
-ENV RUSTUP_HOME=/root/.rustup
-ENV PATH="/root/.cargo/bin:${PATH}"
-RUN if [ "$VITRINE_AGENT_IMPL" = "rust" ] || [ "$VITRINE_BUILD_NATIVE_ACCEL" = "true" ]; then \
-      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable && \
-      if [ "$VITRINE_AGENT_IMPL" = "rust" ]; then \
-        ARCH_SEL="${TARGETARCH:-$(dpkg --print-architecture)}"; \
-        if [ "$ARCH_SEL" = "arm64" ]; then \
-          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu x86_64-pc-windows-gnullvm || true; \
-        else \
-          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnullvm || true; \
-        fi; \
-      fi; \
+# Pinned Rust toolchain (ONLY inside backend-builder; never copied to runner)
+ENV CARGO_HOME=/usr/local/cargo
+ENV RUSTUP_HOME=/usr/local/rustup
+ENV PATH="/usr/local/cargo/bin:${PATH}"
+COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
+COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
+RUN if [ "$VITRINE_AGENT_IMPL" = "rust" ]; then \
+      rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnullvm; \
     fi
 
 WORKDIR /app

@@ -1,2 +1,5 @@
 # Synthetic unit-test token string in commit 17353c17e667f0a4a6a7446bf4a046a61e52385d (non-secret test fixture)
 17353c17e667f0a4a6a7446bf4a046a61e52385d:backend/tests/rate-limit-and-tls-pin.test.ts:generic-api-key:119
+
+# Synthetic unit-test placeholder API key in commit cae9c526b3b63e2fbb6c51bfdc2568fdb1256224 (non-secret test fixture)
+cae9c526b3b63e2fbb6c51bfdc2568fdb1256224:backend/tests/r1-r5-batch.test.ts:generic-api-key:836

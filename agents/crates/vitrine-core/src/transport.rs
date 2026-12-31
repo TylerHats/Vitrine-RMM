@@ -252,9 +252,10 @@ pub fn build_rustls_client_config(policy: &TlsPolicy) -> Result<Arc<ClientConfig
         None
     } else if let Some(pem_bytes) = &policy.custom_ca_pem {
         let mut cursor = Cursor::new(pem_bytes.as_slice());
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cursor)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| TransportError::InvalidCustomCa(e.to_string()))?;
+        let certs: Vec<CertificateDer<'static>> =
+            <CertificateDer<'static> as rustls_pki_types::pem::PemObject>::pem_reader_iter(&mut cursor)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| TransportError::InvalidCustomCa(e.to_string()))?;
         if certs.is_empty() {
             return Err(TransportError::InvalidCustomCa(
                 "no certificates found in custom CA PEM".to_string(),

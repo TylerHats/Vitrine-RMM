@@ -859,10 +859,11 @@ test('R4: Conditional software metadata, 11-brand warranties, network classifica
     json: <T = any>() => data as T
   });
   warrantyMod.setWarrantyFetcherForTests(async (url) => {
-    if (url.includes('apigtwb2c.us.dell.com/auth')) {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'apigtwb2c.us.dell.com' && parsed.pathname.startsWith('/auth')) {
       return mkRes(200, { access_token: 'dell-tok', expires_in: 3600 });
     }
-    if (url.includes('apigtwb2c.us.dell.com/PROD/sbil')) {
+    if (parsed.hostname === 'apigtwb2c.us.dell.com' && parsed.pathname.startsWith('/PROD/sbil')) {
       return mkRes(200, [
         {
           shipDate: '2024-01-15',
@@ -870,17 +871,17 @@ test('R4: Conditional software metadata, 11-brand warranties, network classifica
         }
       ]);
     }
-    if (url.includes('pcsupport.lenovo.com')) {
+    if (parsed.hostname === 'pcsupport.lenovo.com') {
       return mkRes(200, {
         data: {
           baseWarranties: [{ startDate: '2024-03-01', endDate: '2027-03-01', name: 'Depot Support' }]
         }
       });
     }
-    if (url.includes('login.microsoftonline.com')) {
+    if (parsed.hostname === 'login.microsoftonline.com') {
       return mkRes(200, { access_token: 'ms-tok', expires_in: 3600 });
     }
-    if (url.includes('graph.microsoft.com')) {
+    if (parsed.hostname === 'graph.microsoft.com') {
       return mkRes(200, {
         value: [
           {

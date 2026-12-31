@@ -4,7 +4,7 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import { Readable } from 'stream';
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import { db } from '../../db/index.js';
 import { decryptVaultSecret, encryptVaultSecret } from '../vault/index.js';
 import { quotePowerShellLiteral, quoteBashLiteral } from './installerGenerator.js';
@@ -575,24 +575,53 @@ export class DeviceExecutor {
       }
     }
     return new Promise((resolve) => {
-      execFile(
-        '/bin/bash',
-        ['-c', command],
-        {
-          timeout: timeoutMs,
-          maxBuffer: 2 * 1024 * 1024,
-          env: cleanEnv
-        },
-        (err, stdout, stderr) => {
-          const combined = `${stdout || ''}${stderr ? (stdout ? '\n' : '') + stderr : ''}`.trimEnd();
-          if (err) {
-            const code = typeof (err as any).code === 'number' ? (err as any).code : 1;
-            resolve({ exitCode: code, output: combined || err.message });
-          } else {
-            resolve({ exitCode: 0, output: combined });
-          }
+      const MAX_BYTES = 2 * 1024 * 1024;
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      let settled = false;
+      let timedOut = false;
+
+      const child = spawn('/bin/bash', ['--noprofile', '--norc', '-s'], {
+        env: cleanEnv,
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill('SIGKILL');
+        } catch {}
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      const finish = (exitCode: number, fallbackMsg?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const combined = `${stdoutBuf}${stderrBuf ? (stdoutBuf ? '\n' : '') + stderrBuf : ''}`.trimEnd();
+        resolve({ exitCode, output: combined || fallbackMsg || '' });
+      };
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        if (stdoutBuf.length < MAX_BYTES) {
+          stdoutBuf += chunk.toString('utf8').slice(0, MAX_BYTES - stdoutBuf.length);
         }
-      );
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        if (stderrBuf.length < MAX_BYTES) {
+          stderrBuf += chunk.toString('utf8').slice(0, MAX_BYTES - stderrBuf.length);
+        }
+      });
+      child.on('error', (err) => finish(1, err.message));
+      child.on('close', (code) => {
+        if (timedOut) {
+          finish(124, `Command timed out after ${timeoutMs}ms`);
+        } else {
+          finish(typeof code === 'number' ? code : 1);
+        }
+      });
+      child.stdin.on('error', () => {});
+      child.stdin.end(command, 'utf8');
     });
   }
 

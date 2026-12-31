@@ -1389,7 +1389,15 @@ export class MeshCentralBridge {
           let openTimer: ReturnType<typeof setTimeout> | null = null;
           let enrichTimer: ReturnType<typeof setTimeout> | null = null;
 
-          const ws = new WebSocket(wsUrl, {
+          const parsedWs = new URL(wsUrl);
+          if (parsedWs.protocol !== 'wss:' && parsedWs.protocol !== 'ws:') {
+            resolve({ ok: false, meshes: [], nodes: [], error: 'Invalid MeshCentral WebSocket protocol.' });
+            return;
+          }
+          parsedWs.pathname = '/control.ashx';
+          const safeWsUrl = parsedWs.toString();
+
+          const ws = new WebSocket(safeWsUrl, {
             headers,
             lookup: buildPinnedWsLookup(dnsSafety.resolvedAddresses) as any,
             rejectUnauthorized: !allowInsecure,

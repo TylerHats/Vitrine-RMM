@@ -233,7 +233,19 @@ struct QsState {
     cleaning_up: Mutex<bool>,
 }
 
-static mut G_QS: *mut QsState = ptr::null_mut();
+use std::cell::RefCell;
+
+thread_local! {
+    static QS_STATE: RefCell<Option<Box<QsState>>> = const { RefCell::new(None) };
+}
+
+fn with_qs_mut<R>(f: impl FnOnce(&mut QsState) -> R) -> Option<R> {
+    QS_STATE.with(|slot| {
+        let mut borrow = slot.try_borrow_mut().ok()?;
+        let st = borrow.as_deref_mut()?;
+        Some(f(st))
+    })
+}
 
 fn get_self_exe_path() -> Option<PathBuf> {
     let mut buf = vec![0u16; 512];
@@ -924,10 +936,20 @@ unsafe extern "system" fn qs_wnd_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
-    if G_QS.is_null() {
-        return DefWindowProcW(hwnd, msg, wp, lp);
+    if let Some(res) = with_qs_mut(|st| qs_wnd_proc_inner(st, hwnd, msg, wp, lp)) {
+        res
+    } else {
+        DefWindowProcW(hwnd, msg, wp, lp)
     }
-    let st = &mut *G_QS;
+}
+
+unsafe fn qs_wnd_proc_inner(
+    st: &mut QsState,
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
     match msg {
         WM_CTLCOLORSTATIC => {
             let hdc = wp as *mut c_void;
@@ -1406,22 +1428,31 @@ pub fn run_quicksupport_main() -> i32 {
             h_worker_proc: Mutex::new(0),
             cleaning_up: Mutex::new(false),
         });
-        G_QS = Box::into_raw(st);
-        let st = &mut *G_QS;
-
-        let cls = to_wide_null("VitrineQuickSupportWnd");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(qs_wnd_proc),
-            hInstance: h_inst,
-            hIcon: LoadIconW(h_inst, ptr::without_provenance(1)),
-            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-            lpszClassName: cls.as_ptr(),
-            ..std::mem::zeroed()
+        let worker_ctx = std::sync::Arc::new(st.cancel_flag.clone());
+        let st_addr = st.as_ref() as *const QsState as usize;
+        let _ = worker_ctx;
+        QS_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(st);
+        });
+        let hwnd = with_qs_mut(|st| {
+            let cls = to_wide_null("VitrineQuickSupportWnd");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(qs_wnd_proc),
+                hInstance: h_inst,
+                hIcon: LoadIconW(h_inst, ptr::without_provenance(1)),
+                hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+                lpszClassName: cls.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            RegisterClassW(&wc);
+            let w_title = to_wide_null(&format!("{brand_name} - QuickSupport"));
+            (cls, w_title, st.use_dark)
+        });
+        let (cls, w_title, init_use_dark) = match hwnd {
+            Some(v) => v,
+            None => return 1,
         };
-        RegisterClassW(&wc);
-
-        let w_title = to_wide_null(&format!("{brand_name} - QuickSupport"));
-        st.hwnd = CreateWindowExW(
+        let created_hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
             w_title.as_ptr(),
@@ -1435,40 +1466,50 @@ pub fn run_quicksupport_main() -> i32 {
             h_inst,
             ptr::null(),
         );
-        apply_title_bar_theme(st.hwnd, st.use_dark);
+        with_qs_mut(|st| {
+            st.hwnd = created_hwnd;
+        });
+        apply_title_bar_theme(created_hwnd, init_use_dark);
         if !h_icon_big.is_null() {
-            SendMessageW(st.hwnd, WM_SETICON, ICON_BIG as WPARAM, h_icon_big as LPARAM);
+            SendMessageW(created_hwnd, WM_SETICON, ICON_BIG as WPARAM, h_icon_big as LPARAM);
         }
         if !h_icon_small.is_null() {
-            SendMessageW(st.hwnd, WM_SETICON, ICON_SMALL as WPARAM, h_icon_small as LPARAM);
+            SendMessageW(created_hwnd, WM_SETICON, ICON_SMALL as WPARAM, h_icon_small as LPARAM);
         }
 
         let cls_static = to_wide_null("STATIC");
         let cls_btn = to_wide_null("BUTTON");
-        let h_icon_ctl = CreateWindowExW(0, cls_static.as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | SS_ICON | SS_CENTERIMAGE, 24, 20, 40, 40, st.hwnd, ID_QS_ICON as _, h_inst, ptr::null());
+        let h_icon_ctl = CreateWindowExW(0, cls_static.as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | SS_ICON | SS_CENTERIMAGE, 24, 20, 40, 40, created_hwnd, ID_QS_ICON as _, h_inst, ptr::null());
         if !h_icon_ctl.is_null() && !h_icon_big.is_null() {
             SendMessageW(h_icon_ctl, STM_SETICON, h_icon_big as WPARAM, 0);
         }
-        st.h_title_lbl = CreateWindowExW(0, cls_static.as_ptr(), to_wide_null(&format!("{brand_name} QuickSupport")).as_ptr(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 74, 18, 366, 28, st.hwnd, ID_QS_TITLE as _, h_inst, ptr::null());
-        st.h_code_lbl = CreateWindowExW(0, cls_static.as_ptr(), to_wide_null(&format!("Session Code: {session_code}")).as_ptr(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 74, 50, 366, 36, st.hwnd, ID_QS_CODE as _, h_inst, ptr::null());
-        st.h_status = CreateWindowExW(0, cls_static.as_ptr(), to_wide_null("Establishing encrypted support tunnel...").as_ptr(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 24, 134, 416, 36, st.hwnd, ID_QS_STATUS as _, h_inst, ptr::null());
-        st.h_chat_btn = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Chat").as_ptr(), WS_CHILD | BS_OWNERDRAW as u32, 24, 184, 80, 32, st.hwnd, ID_BTN_QS_CHAT as _, h_inst, ptr::null());
-        st.h_disconnect_btn = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Cancel").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, 240, 184, 200, 32, st.hwnd, ID_BTN_DISCONNECT as _, h_inst, ptr::null());
+        let h_title_lbl = CreateWindowExW(0, cls_static.as_ptr(), to_wide_null(&format!("{brand_name} QuickSupport")).as_ptr(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 74, 18, 366, 28, created_hwnd, ID_QS_TITLE as _, h_inst, ptr::null());
+        let h_code_lbl = CreateWindowExW(0, cls_static.as_ptr(), to_wide_null(&format!("Session Code: {session_code}")).as_ptr(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 74, 50, 366, 36, created_hwnd, ID_QS_CODE as _, h_inst, ptr::null());
+        let h_status = CreateWindowExW(0, cls_static.as_ptr(), to_wide_null("Establishing encrypted support tunnel...").as_ptr(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 24, 134, 416, 36, created_hwnd, ID_QS_STATUS as _, h_inst, ptr::null());
+        let h_chat_btn = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Chat").as_ptr(), WS_CHILD | BS_OWNERDRAW as u32, 24, 184, 80, 32, created_hwnd, ID_BTN_QS_CHAT as _, h_inst, ptr::null());
+        let h_disconnect_btn = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Cancel").as_ptr(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32, 240, 184, 200, 32, created_hwnd, ID_BTN_DISCONNECT as _, h_inst, ptr::null());
 
-        SendMessageW(st.h_title_lbl, WM_SETFONT, h_font_title as WPARAM, 1);
-        SendMessageW(st.h_code_lbl, WM_SETFONT, h_font_code as WPARAM, 1);
-        SendMessageW(st.h_status, WM_SETFONT, h_font_body as WPARAM, 1);
-        SendMessageW(st.h_chat_btn, WM_SETFONT, h_font_body as WPARAM, 1);
-        SendMessageW(st.h_disconnect_btn, WM_SETFONT, h_font_body as WPARAM, 1);
+        with_qs_mut(|st| {
+            st.h_title_lbl = h_title_lbl;
+            st.h_code_lbl = h_code_lbl;
+            st.h_status = h_status;
+            st.h_chat_btn = h_chat_btn;
+            st.h_disconnect_btn = h_disconnect_btn;
+        });
+
+        SendMessageW(h_title_lbl, WM_SETFONT, h_font_title as WPARAM, 1);
+        SendMessageW(h_code_lbl, WM_SETFONT, h_font_code as WPARAM, 1);
+        SendMessageW(h_status, WM_SETFONT, h_font_body as WPARAM, 1);
+        SendMessageW(h_chat_btn, WM_SETFONT, h_font_body as WPARAM, 1);
+        SendMessageW(h_disconnect_btn, WM_SETFONT, h_font_body as WPARAM, 1);
 
         let mut rc = zero_rect();
-        GetWindowRect(st.hwnd, &mut rc);
+        GetWindowRect(created_hwnd, &mut rc);
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let sh = GetSystemMetrics(SM_CYSCREEN);
-        SetWindowPos(st.hwnd, ptr::null_mut(), (sw - (rc.right - rc.left)) / 2, (sh - (rc.bottom - rc.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-        ShowWindow(st.hwnd, SW_SHOW);
+        SetWindowPos(created_hwnd, ptr::null_mut(), (sw - (rc.right - rc.left)) / 2, (sh - (rc.bottom - rc.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        ShowWindow(created_hwnd, SW_SHOW);
 
-        let st_addr = st as *mut QsState as usize;
         let worker = std::thread::spawn(move || run_qs_worker(st_addr));
 
         let mut msg: MSG = std::mem::zeroed();
@@ -1476,19 +1517,24 @@ pub fn run_quicksupport_main() -> i32 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        request_qs_stop(st);
+        with_qs_mut(|st| {
+            request_qs_stop(st);
+        });
         let _ = worker.join();
-        if !st.staging_dir.as_os_str().is_empty() {
-            let _ = fs::remove_file(st.staging_dir.join("agent-identity.json"));
-            let _ = fs::remove_file(st.staging_dir.join("companion-config.json"));
-            let _ = fs::remove_dir_all(&st.staging_dir);
+        let finished_state = QS_STATE.with(|slot| slot.borrow_mut().take());
+        if let Some(st) = finished_state {
+            if !st.staging_dir.as_os_str().is_empty() {
+                let _ = fs::remove_file(st.staging_dir.join("agent-identity.json"));
+                let _ = fs::remove_file(st.staging_dir.join("companion-config.json"));
+                let _ = fs::remove_dir_all(&st.staging_dir);
+            }
+            DeleteObject(st.h_bg_brush.cast::<c_void>());
         }
         DeleteObject(h_font_title.cast::<c_void>());
         DeleteObject(h_font_code.cast::<c_void>());
         DeleteObject(h_font_body.cast::<c_void>());
         DeleteObject(h_font_bar_title.cast::<c_void>());
         DeleteObject(h_font_bar_small.cast::<c_void>());
-        DeleteObject(st.h_bg_brush.cast::<c_void>());
         if !h_icon_bar.is_null() {
             DestroyIcon(h_icon_bar);
         }
@@ -1498,8 +1544,6 @@ pub fn run_quicksupport_main() -> i32 {
         if !h_icon_small.is_null() {
             DestroyIcon(h_icon_small);
         }
-        let _ = Box::from_raw(G_QS);
-        G_QS = ptr::null_mut();
         0
     }
 }

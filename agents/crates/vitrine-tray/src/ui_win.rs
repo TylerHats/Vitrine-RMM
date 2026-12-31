@@ -242,8 +242,36 @@ struct TrayState {
     is_qs_embedded: bool,
 }
 
-static mut G_TRAY: *mut TrayState = ptr::null_mut();
-static mut G_CHAT: *mut LiveChatState = ptr::null_mut();
+use std::cell::RefCell;
+
+thread_local! {
+    static TRAY_STATE: RefCell<Option<Box<TrayState>>> = const { RefCell::new(None) };
+    static CHAT_STATE: RefCell<Option<Box<LiveChatState>>> = const { RefCell::new(None) };
+}
+
+fn with_tray<R>(f: impl FnOnce(&TrayState) -> R) -> Option<R> {
+    TRAY_STATE.with(|slot| {
+        let borrow = slot.try_borrow().ok()?;
+        let tray = borrow.as_deref()?;
+        Some(f(tray))
+    })
+}
+
+fn with_tray_mut<R>(f: impl FnOnce(&mut TrayState) -> R) -> Option<R> {
+    TRAY_STATE.with(|slot| {
+        let mut borrow = slot.try_borrow_mut().ok()?;
+        let tray = borrow.as_deref_mut()?;
+        Some(f(tray))
+    })
+}
+
+fn with_chat_mut<R>(f: impl FnOnce(&mut LiveChatState) -> R) -> Option<R> {
+    CHAT_STATE.with(|slot| {
+        let mut borrow = slot.try_borrow_mut().ok()?;
+        let st = borrow.as_deref_mut()?;
+        Some(f(st))
+    })
+}
 
 fn now_epoch_sec() -> i64 {
     SystemTime::now()
@@ -861,8 +889,9 @@ unsafe extern "system" fn info_modal_proc(
         }
         WM_SETTINGCHANGE => {
             if is_theme_setting_change(lp) {
-                let tray = &*G_TRAY;
-                st.is_dark = resolve_use_dark_theme(&tray.cfg.theme_mode, read_apps_use_dark_theme());
+                if let Some(theme_mode) = with_tray(|tray| tray.cfg.theme_mode.clone()) {
+                    st.is_dark = resolve_use_dark_theme(&theme_mode, read_apps_use_dark_theme());
+                }
                 st.pal = get_win_theme_palette(st.is_dark);
                 DeleteObject(st.h_bg_brush.cast::<c_void>());
                 DeleteObject(st.h_surface_brush.cast::<c_void>());
@@ -882,9 +911,9 @@ unsafe extern "system" fn info_modal_proc(
             let cmd = wp & 0xFFFF;
             if cmd == ID_INFO_COPY && !st.copy_text.is_empty() {
                 copy_utf8_to_clipboard(hwnd, &st.copy_text);
-                if !G_TRAY.is_null() {
-                    show_balloon(&*G_TRAY, &st.brand_name, "Endpoint details copied to clipboard.");
-                }
+                with_tray(|tray| {
+                    show_balloon(tray, &st.brand_name, "Endpoint details copied to clipboard.");
+                });
             } else if cmd == ID_INFO_OK || cmd == ID_REBOOT_SNOOZE || cmd == ID_REBOOT_NOW {
                 st.done = true;
                 DestroyWindow(hwnd);
@@ -1259,11 +1288,14 @@ unsafe extern "system" fn banner_modal_proc(
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_SETTINGCHANGE => {
-            if is_theme_setting_change(lp) && !G_TRAY.is_null() {
-                let mode = if st.theme_override.is_empty() {
-                    (*G_TRAY).cfg.theme_mode.as_str()
-                } else {
+            if is_theme_setting_change(lp) {
+                let tray_mode = with_tray(|tray| tray.cfg.theme_mode.clone());
+                let mode = if !st.theme_override.is_empty() {
                     st.theme_override.as_str()
+                } else if let Some(ref m) = tray_mode {
+                    m.as_str()
+                } else {
+                    return 0;
                 };
                 st.is_dark = resolve_use_dark_theme(mode, read_apps_use_dark_theme());
                 st.pal = get_win_theme_palette(st.is_dark);
@@ -1732,8 +1764,10 @@ unsafe extern "system" fn remote_consent_proc(
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_SETTINGCHANGE => {
-            if is_theme_setting_change(lp) && !G_TRAY.is_null() {
-                st.is_dark = resolve_use_dark_theme(&(*G_TRAY).cfg.theme_mode, read_apps_use_dark_theme());
+            if is_theme_setting_change(lp) {
+                if let Some(mode) = with_tray(|tray| tray.cfg.theme_mode.clone()) {
+                    st.is_dark = resolve_use_dark_theme(&mode, read_apps_use_dark_theme());
+                }
                 st.pal = get_win_theme_palette(st.is_dark);
                 st.accent_rgb = resolve_contrast_safe_accent("", false, st.is_dark, &st.pal);
                 DeleteObject(st.h_bg_brush.cast::<c_void>());
@@ -2011,13 +2045,12 @@ fn write_typing_preview_outbox(st: &mut LiveChatState, text: &str, active: bool)
     let Some((clipped, act)) = st.typing_throttle.should_send(text, active, now_ms) else {
         return;
     };
-    let tray = unsafe {
-        if G_TRAY.is_null() {
-            return;
-        }
-        &*G_TRAY
+    let Some((service_name, is_qs_embedded)) =
+        with_tray(|tray| (tray.cfg.service_name.clone(), tray.is_qs_embedded))
+    else {
+        return;
     };
-    let outbox_dir = get_tray_outbox_dir(&get_self_dir(), &tray.cfg.service_name, tray.is_qs_embedded);
+    let outbox_dir = get_tray_outbox_dir(&get_self_dir(), &service_name, is_qs_embedded);
     if !is_safe_directory_no_reparse(&outbox_dir) {
         return;
     }
@@ -2157,11 +2190,9 @@ fn pick_chat_attachment(st: &mut LiveChatState, images_only: bool) {
         return;
     };
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CHAT_ATTACHMENT_BYTES {
-        unsafe {
-            if !G_TRAY.is_null() {
-                show_balloon(&*G_TRAY, &(*G_TRAY).cfg.brand_name, "Attachments must be between 1 byte and 25 MB.");
-            }
-        }
+        with_tray(|tray| {
+            show_balloon(tray, &tray.cfg.brand_name, "Attachments must be between 1 byte and 25 MB.");
+        });
         return;
     }
     clear_pending_att(st, true);
@@ -2184,13 +2215,12 @@ fn pick_chat_attachment(st: &mut LiveChatState, images_only: bool) {
 }
 
 fn capture_desktop_screenshot(st: &mut LiveChatState) {
-    let tray = unsafe {
-        if G_TRAY.is_null() {
-            return;
-        }
-        &*G_TRAY
+    let Some((service_name, is_qs_embedded)) =
+        with_tray(|tray| (tray.cfg.service_name.clone(), tray.is_qs_embedded))
+    else {
+        return;
     };
-    let outbox_dir = get_tray_outbox_dir(&get_self_dir(), &tray.cfg.service_name, tray.is_qs_embedded);
+    let outbox_dir = get_tray_outbox_dir(&get_self_dir(), &service_name, is_qs_embedded);
     if !is_safe_directory_no_reparse(&outbox_dir) {
         return;
     }
@@ -2291,13 +2321,13 @@ fn send_current_chat_message(st: &mut LiveChatState) {
     if text.is_empty() && st.pending_att.is_none() {
         return;
     }
-    let tray = unsafe {
-        if G_TRAY.is_null() {
-            return;
-        }
-        &mut *G_TRAY
+    let Some((service_name, is_qs_embedded, seq)) = with_tray_mut(|tray| {
+        tray.chat_outbox_seq += 1;
+        (tray.cfg.service_name.clone(), tray.is_qs_embedded, tray.chat_outbox_seq)
+    }) else {
+        return;
     };
-    let outbox_dir = get_tray_outbox_dir(&get_self_dir(), &tray.cfg.service_name, tray.is_qs_embedded);
+    let outbox_dir = get_tray_outbox_dir(&get_self_dir(), &service_name, is_qs_embedded);
     if !is_safe_directory_no_reparse(&outbox_dir) {
         return;
     }
@@ -2310,8 +2340,6 @@ fn send_current_chat_message(st: &mut LiveChatState) {
         delete_after_send: a.delete_after_send,
     });
     let payload = build_chat_outbox_payload(&user_name, &text, att_json);
-    tray.chat_outbox_seq += 1;
-    let seq = tray.chat_outbox_seq;
     let tick = unsafe { GetTickCount64() };
     let out_file = outbox_dir.join(format!("chat-outbox-{tick}-{seq}.json"));
     let _ = write_text_file_atomic(&out_file, payload.as_bytes());
@@ -2349,13 +2377,12 @@ fn send_current_chat_message(st: &mut LiveChatState) {
 }
 
 fn refresh_chat_from_disk(st: &mut LiveChatState, force_bottom: bool) {
-    let tray = unsafe {
-        if G_TRAY.is_null() {
-            return;
-        }
-        &*G_TRAY
+    let Some((service_name, is_qs_embedded)) =
+        with_tray(|tray| (tray.cfg.service_name.clone(), tray.is_qs_embedded))
+    else {
+        return;
     };
-    let inbox_dir = get_tray_inbox_dir(&get_self_dir(), &tray.cfg.service_name, tray.is_qs_embedded);
+    let inbox_dir = get_tray_inbox_dir(&get_self_dir(), &service_name, is_qs_embedded);
     if !is_safe_directory_no_reparse(&inbox_dir) {
         return;
     }
@@ -2426,10 +2453,20 @@ unsafe extern "system" fn chat_transcript_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
-    if G_CHAT.is_null() {
-        return DefWindowProcW(hwnd, msg, wp, lp);
+    if let Some(res) = with_chat_mut(|st| chat_transcript_proc_inner(st, hwnd, msg, wp, lp)) {
+        res
+    } else {
+        DefWindowProcW(hwnd, msg, wp, lp)
     }
-    let st = &mut *G_CHAT;
+}
+
+unsafe fn chat_transcript_proc_inner(
+    st: &mut LiveChatState,
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
         WM_MOUSEWHEEL => {
@@ -2564,16 +2601,14 @@ unsafe extern "system" fn chat_compose_edit_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
-    if G_CHAT.is_null() {
-        return DefWindowProcW(hwnd, msg, wp, lp);
-    }
-    let st = &mut *G_CHAT;
-    let orig = st.orig_edit_proc;
+    let orig = with_chat_mut(|st| st.orig_edit_proc).flatten();
     if msg == WM_KEYDOWN && wp == VK_RETURN as WPARAM {
         let shift = (GetKeyState(VK_SHIFT as i32) & 0x8000u16 as i16) != 0;
         let ctrl = (GetKeyState(VK_CONTROL as i32) & 0x8000u16 as i16) != 0;
         if !shift && !ctrl {
-            send_current_chat_message(st);
+            with_chat_mut(|st| {
+                send_current_chat_message(st);
+            });
             return 0;
         }
     }
@@ -2586,10 +2621,26 @@ unsafe extern "system" fn live_chat_wnd_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
-    if G_CHAT.is_null() {
-        return DefWindowProcW(hwnd, msg, wp, lp);
+    let mut destroy_chat = false;
+    let res = with_chat_mut(|st| live_chat_wnd_proc_inner(st, hwnd, msg, wp, lp, &mut destroy_chat));
+    if destroy_chat {
+        CHAT_STATE.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                *guard = None;
+            }
+        });
     }
-    let st = &mut *G_CHAT;
+    res.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+}
+
+unsafe fn live_chat_wnd_proc_inner(
+    st: &mut LiveChatState,
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    destroy_chat: &mut bool,
+) -> LRESULT {
     match msg {
         WM_ERASEBKGND => {
             let mut rc = zero_rect();
@@ -2625,8 +2676,10 @@ unsafe extern "system" fn live_chat_wnd_proc(
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_SETTINGCHANGE => {
-            if is_theme_setting_change(lp) && !G_TRAY.is_null() {
-                st.is_dark = resolve_use_dark_theme(&(*G_TRAY).cfg.theme_mode, read_apps_use_dark_theme());
+            if is_theme_setting_change(lp) {
+                if let Some(mode) = with_tray(|tray| tray.cfg.theme_mode.clone()) {
+                    st.is_dark = resolve_use_dark_theme(&mode, read_apps_use_dark_theme());
+                }
                 st.pal = get_win_theme_palette(st.is_dark);
                 DeleteObject(st.h_bg_brush.cast::<c_void>());
                 DeleteObject(st.h_surface_brush.cast::<c_void>());
@@ -2689,9 +2742,9 @@ unsafe extern "system" fn live_chat_wnd_proc(
             KillTimer(hwnd, ID_CHAT_TYPING_SEND_TIMER);
             write_typing_preview_outbox(st, "", false);
             clear_pending_att(st, true);
-            if !G_TRAY.is_null() {
-                (*G_TRAY).h_chat_wnd = ptr::null_mut();
-            }
+            with_tray_mut(|tray| {
+                tray.h_chat_wnd = ptr::null_mut();
+            });
             if !st.h_font_title.is_null() {
                 DeleteObject(st.h_font_title.cast::<c_void>());
             }
@@ -2713,9 +2766,7 @@ unsafe extern "system" fn live_chat_wnd_proc(
             if !st.h_icon.is_null() {
                 DestroyIcon(st.h_icon);
             }
-            let boxed = Box::from_raw(G_CHAT);
-            G_CHAT = ptr::null_mut();
-            drop(boxed);
+            *destroy_chat = true;
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -2724,12 +2775,21 @@ unsafe extern "system" fn live_chat_wnd_proc(
 
 fn open_live_chat_window(tray: &mut TrayState, bring_to_front: bool) {
     unsafe {
-        if !G_CHAT.is_null() && !(*G_CHAT).hwnd.is_null() && IsWindow((*G_CHAT).hwnd) != 0 {
-            ShowWindow((*G_CHAT).hwnd, SW_SHOW);
-            if bring_to_front {
-                SetForegroundWindow((*G_CHAT).hwnd);
+        if let Some(existing_hwnd) = with_chat_mut(|st| {
+            if !st.hwnd.is_null() && IsWindow(st.hwnd) != 0 {
+                ShowWindow(st.hwnd, SW_SHOW);
+                if bring_to_front {
+                    SetForegroundWindow(st.hwnd);
+                }
+                refresh_chat_from_disk(st, true);
+                Some(st.hwnd)
+            } else {
+                None
             }
-            refresh_chat_from_disk(&mut *G_CHAT, true);
+        })
+        .flatten()
+        {
+            tray.h_chat_wnd = existing_hwnd;
             return;
         }
 
@@ -2754,6 +2814,7 @@ fn open_live_chat_window(tray: &mut TrayState, bring_to_front: bool) {
 
         let is_dark = resolve_use_dark_theme(&tray.cfg.theme_mode, read_apps_use_dark_theme());
         let pal = get_win_theme_palette(is_dark);
+        let h_icon = LoadImageW(tray.h_inst, ptr::without_provenance(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR) as HICON;
         let st = Box::new(LiveChatState {
             hwnd: ptr::null_mut(),
             h_header: ptr::null_mut(),
@@ -2772,7 +2833,7 @@ fn open_live_chat_window(tray: &mut TrayState, bring_to_front: bool) {
             h_bg_brush: CreateSolidBrush(pal.bg),
             h_surface_brush: CreateSolidBrush(pal.surface),
             h_edit_brush: CreateSolidBrush(pal.input_bg),
-            h_icon: LoadImageW(tray.h_inst, ptr::without_provenance(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR) as HICON,
+            h_icon,
             pal,
             is_dark,
             messages: Vec::new(),
@@ -2789,8 +2850,9 @@ fn open_live_chat_window(tray: &mut TrayState, bring_to_front: bool) {
             typing_throttle: TypingThrottle::default(),
             typing_timer_armed: false,
         });
-        G_CHAT = Box::into_raw(st);
-        let st = &mut *G_CHAT;
+        CHAT_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(st);
+        });
 
         let cap = format!("{} - Live IT Support Chat", tray.cfg.brand_name);
         let hwnd = CreateWindowExW(
@@ -2808,44 +2870,65 @@ fn open_live_chat_window(tray: &mut TrayState, bring_to_front: bool) {
             ptr::null(),
         );
         if hwnd.is_null() {
-            let boxed = Box::from_raw(G_CHAT);
-            G_CHAT = ptr::null_mut();
-            drop(boxed);
+            CHAT_STATE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    *guard = None;
+                }
+            });
             return;
         }
-        st.hwnd = hwnd;
+        with_chat_mut(|st| {
+            st.hwnd = hwnd;
+        });
         tray.h_chat_wnd = hwnd;
-        apply_title_bar_theme(hwnd, st.is_dark);
-        if !st.h_icon.is_null() {
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, st.h_icon as LPARAM);
+        apply_title_bar_theme(hwnd, is_dark);
+        if !h_icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, h_icon as LPARAM);
         }
 
         let cls_static = to_wide_null("STATIC");
         let cls_btn = to_wide_null("BUTTON");
         let cls_edit = to_wide_null("EDIT");
         let hdr = format!("{} Live Support", tray.cfg.brand_name);
-        st.h_header = CreateWindowExW(0, cls_static.as_ptr(), to_wide_null(&hdr).as_ptr(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 12, 12, 480, 28, hwnd, ptr::null_mut(), tray.h_inst, ptr::null());
-        st.h_transcript = CreateWindowExW(0, cls_trans.as_ptr(), to_wide_null("").as_ptr(), WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP, 12, 48, 480, 340, hwnd, ID_CHAT_TRANSCRIPT as _, tray.h_inst, ptr::null());
-        st.h_att_label = CreateWindowExW(0, cls_static.as_ptr(), to_wide_null("").as_ptr(), WS_CHILD | SS_NOPREFIX | SS_PATHELLIPSIS, 12, 400, 380, 22, hwnd, ID_CHAT_ATT_LABEL as _, tray.h_inst, ptr::null());
-        st.h_btn_remove_att = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Remove").as_ptr(), WS_CHILD | BS_OWNERDRAW as u32, 400, 398, 76, 26, hwnd, ID_CHAT_REMOVE_ATT as _, tray.h_inst, ptr::null());
-        st.h_btn_attach_file = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Attach File").as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 12, 430, 96, 28, hwnd, ID_CHAT_ATTACH_FILE as _, tray.h_inst, ptr::null());
-        st.h_btn_attach_img = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Attach Image").as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 116, 430, 106, 28, hwnd, ID_CHAT_ATTACH_IMG as _, tray.h_inst, ptr::null());
-        st.h_btn_capture = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Capture Screenshot").as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 230, 430, 138, 28, hwnd, ID_CHAT_CAPTURE_SCREEN as _, tray.h_inst, ptr::null());
-        st.h_edit = CreateWindowExW(WS_EX_CLIENTEDGE, cls_edit.as_ptr(), to_wide_null("").as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32 | WS_VSCROLL, 12, 466, 400, 66, hwnd, ID_CHAT_EDIT as _, tray.h_inst, ptr::null());
-        apply_control_theme(st.h_edit, if st.is_dark { "DarkMode_Explorer" } else { "Explorer" });
-        let prev = SetWindowLongPtrW(st.h_edit, GWLP_WNDPROC, chat_compose_edit_proc as *const () as isize);
-        st.orig_edit_proc = std::mem::transmute::<isize, WNDPROC>(prev);
-        st.h_send = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Send").as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32 | BS_DEFPUSHBUTTON as u32, 420, 480, 86, 36, hwnd, ID_CHAT_SEND as _, tray.h_inst, ptr::null());
+        let h_header = CreateWindowExW(0, cls_static.as_ptr(), to_wide_null(&hdr).as_ptr(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 12, 12, 480, 28, hwnd, ptr::null_mut(), tray.h_inst, ptr::null());
+        let h_transcript = CreateWindowExW(0, cls_trans.as_ptr(), to_wide_null("").as_ptr(), WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP, 12, 48, 480, 340, hwnd, ID_CHAT_TRANSCRIPT as _, tray.h_inst, ptr::null());
+        let h_att_label = CreateWindowExW(0, cls_static.as_ptr(), to_wide_null("").as_ptr(), WS_CHILD | SS_NOPREFIX | SS_PATHELLIPSIS, 12, 400, 380, 22, hwnd, ID_CHAT_ATT_LABEL as _, tray.h_inst, ptr::null());
+        let h_btn_remove_att = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Remove").as_ptr(), WS_CHILD | BS_OWNERDRAW as u32, 400, 398, 76, 26, hwnd, ID_CHAT_REMOVE_ATT as _, tray.h_inst, ptr::null());
+        let h_btn_attach_file = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Attach File").as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 12, 430, 96, 28, hwnd, ID_CHAT_ATTACH_FILE as _, tray.h_inst, ptr::null());
+        let h_btn_attach_img = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Attach Image").as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 116, 430, 106, 28, hwnd, ID_CHAT_ATTACH_IMG as _, tray.h_inst, ptr::null());
+        let h_btn_capture = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Capture Screenshot").as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 230, 430, 138, 28, hwnd, ID_CHAT_CAPTURE_SCREEN as _, tray.h_inst, ptr::null());
+        let h_edit = CreateWindowExW(WS_EX_CLIENTEDGE, cls_edit.as_ptr(), to_wide_null("").as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32 | WS_VSCROLL, 12, 466, 400, 66, hwnd, ID_CHAT_EDIT as _, tray.h_inst, ptr::null());
+        apply_control_theme(h_edit, if is_dark { "DarkMode_Explorer" } else { "Explorer" });
+        let prev = SetWindowLongPtrW(h_edit, GWLP_WNDPROC, chat_compose_edit_proc as *const () as isize);
+        let orig_edit_proc = std::mem::transmute::<isize, WNDPROC>(prev);
+        let h_send = CreateWindowExW(0, cls_btn.as_ptr(), to_wide_null("Send").as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32 | BS_DEFPUSHBUTTON as u32, 420, 480, 86, 36, hwnd, ID_CHAT_SEND as _, tray.h_inst, ptr::null());
 
-        SendMessageW(st.h_header, WM_SETFONT, st.h_font_title as WPARAM, 1);
-        for c in [st.h_att_label, st.h_btn_remove_att, st.h_btn_attach_file, st.h_btn_attach_img, st.h_btn_capture] {
-            SendMessageW(c, WM_SETFONT, st.h_font_small as WPARAM, 1);
+        let fonts = with_chat_mut(|st| {
+            st.h_header = h_header;
+            st.h_transcript = h_transcript;
+            st.h_att_label = h_att_label;
+            st.h_btn_remove_att = h_btn_remove_att;
+            st.h_btn_attach_file = h_btn_attach_file;
+            st.h_btn_attach_img = h_btn_attach_img;
+            st.h_btn_capture = h_btn_capture;
+            st.h_edit = h_edit;
+            st.orig_edit_proc = orig_edit_proc;
+            st.h_send = h_send;
+            (st.h_font_title, st.h_font_small, st.h_font_body)
+        });
+        if let Some((h_font_title, h_font_small, h_font_body)) = fonts {
+            SendMessageW(h_header, WM_SETFONT, h_font_title as WPARAM, 1);
+            for c in [h_att_label, h_btn_remove_att, h_btn_attach_file, h_btn_attach_img, h_btn_capture] {
+                SendMessageW(c, WM_SETFONT, h_font_small as WPARAM, 1);
+            }
+            SendMessageW(h_edit, WM_SETFONT, h_font_body as WPARAM, 1);
+            SendMessageW(h_send, WM_SETFONT, h_font_body as WPARAM, 1);
         }
-        SendMessageW(st.h_edit, WM_SETFONT, st.h_font_body as WPARAM, 1);
-        SendMessageW(st.h_send, WM_SETFONT, st.h_font_body as WPARAM, 1);
 
-        refresh_chat_from_disk(st, true);
-        layout_live_chat(st);
+        with_chat_mut(|st| {
+            refresh_chat_from_disk(st, true);
+            layout_live_chat(st);
+        });
 
         let mut wrc = zero_rect();
         GetWindowRect(hwnd, &mut wrc);
@@ -2856,7 +2939,7 @@ fn open_live_chat_window(tray: &mut TrayState, bring_to_front: bool) {
         if bring_to_front {
             SetForegroundWindow(hwnd);
         }
-        SetFocus(st.h_edit);
+        SetFocus(h_edit);
 
         SetTimer(hwnd, ID_CHAT_POLL_TIMER, 400, None);
         SetTimer(hwnd, ID_CHAT_TYPING_ANIM_TIMER, 350, None);
@@ -3016,11 +3099,9 @@ fn process_inbox_file(tray: &mut TrayState, file_path: &Path, self_dir: &Path) {
         TrayInboxEvent::ClipboardSet { text } => copy_utf8_to_clipboard(tray.h_main_wnd, &text),
         TrayInboxEvent::ChatOpen => {
             open_live_chat_window(tray, true);
-            unsafe {
-                if !G_CHAT.is_null() {
-                    refresh_chat_from_disk(&mut *G_CHAT, true);
-                }
-            }
+            with_chat_mut(|st| {
+                refresh_chat_from_disk(st, true);
+            });
         }
         TrayInboxEvent::ShowNotice { payload } => open_interactive_banner_modal(tray, &payload, false),
         TrayInboxEvent::RebootPrompt { payload } => open_interactive_banner_modal(tray, &payload, true),
@@ -3103,10 +3184,20 @@ unsafe extern "system" fn main_wnd_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
-    if G_TRAY.is_null() {
-        return DefWindowProcW(hwnd, msg, wp, lp);
+    if let Some(res) = with_tray_mut(|tray| main_wnd_proc_inner(tray, hwnd, msg, wp, lp)) {
+        res
+    } else {
+        DefWindowProcW(hwnd, msg, wp, lp)
     }
-    let tray = &mut *G_TRAY;
+}
+
+unsafe fn main_wnd_proc_inner(
+    tray: &mut TrayState,
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
     if tray.wm_taskbar_created != 0 && msg == tray.wm_taskbar_created {
         apply_tray_config(tray, true);
         return 0;
@@ -3402,8 +3493,9 @@ pub fn run_tray_main() -> i32 {
             chat_outbox_seq: 0,
             is_qs_embedded,
         });
-        G_TRAY = Box::into_raw(tray);
-        let tray = &mut *G_TRAY;
+        TRAY_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(tray);
+        });
 
         let cls = to_wide_null("VitrineTrayMsgWnd");
         let wc = WNDCLASSW {
@@ -3413,7 +3505,7 @@ pub fn run_tray_main() -> i32 {
             ..std::mem::zeroed()
         };
         RegisterClassW(&wc);
-        tray.h_main_wnd = CreateWindowExW(
+        let h_main_wnd = CreateWindowExW(
             0,
             cls.as_ptr(),
             to_wide_null("Vitrine Tray").as_ptr(),
@@ -3427,18 +3519,24 @@ pub fn run_tray_main() -> i32 {
             h_inst,
             ptr::null(),
         );
-        if !tray.h_main_wnd.is_null() {
-            ShowWindow(tray.h_main_wnd, SW_HIDE);
+        with_tray_mut(|tray| {
+            tray.h_main_wnd = h_main_wnd;
+        });
+        if !h_main_wnd.is_null() {
+            ShowWindow(h_main_wnd, SW_HIDE);
         }
 
-        apply_tray_config(tray, true);
-        SetTimer(tray.h_main_wnd, ID_TRAY_TIMER, 1500, None);
+        with_tray_mut(|tray| {
+            apply_tray_config(tray, true);
+        });
+        SetTimer(h_main_wnd, ID_TRAY_TIMER, 1500, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-            if !tray.h_chat_wnd.is_null()
-                && IsWindow(tray.h_chat_wnd) != 0
-                && IsDialogMessageW(tray.h_chat_wnd, &msg) != 0
+            let h_chat_wnd = with_tray(|tray| tray.h_chat_wnd).unwrap_or(ptr::null_mut());
+            if !h_chat_wnd.is_null()
+                && IsWindow(h_chat_wnd) != 0
+                && IsDialogMessageW(h_chat_wnd, &msg) != 0
             {
                 continue;
             }
@@ -3446,11 +3544,12 @@ pub fn run_tray_main() -> i32 {
             DispatchMessageW(&msg);
         }
 
-        if !tray.current_icon.is_null() {
-            DestroyIcon(tray.current_icon);
+        let finished_tray = TRAY_STATE.with(|slot| slot.borrow_mut().take());
+        if let Some(tray) = finished_tray {
+            if !tray.current_icon.is_null() {
+                DestroyIcon(tray.current_icon);
+            }
         }
-        let _ = Box::from_raw(G_TRAY);
-        G_TRAY = ptr::null_mut();
         if !h_mutex.is_null() {
             CloseHandle(h_mutex);
         }

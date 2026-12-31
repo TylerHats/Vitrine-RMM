@@ -37,7 +37,7 @@ function execFileWithStdinAsync(
   });
 }
 import { db, DATA_DIR_PATH, APP_VERSION } from '../../db/index.js';
-import { decryptVaultSecret, isBlockedOutboundIp, safeOutboundFetch, isLoopbackIntegrationAllowed } from '../vault/index.js';
+import { decryptVaultSecret, deriveVaultSubkey, isBlockedOutboundIp, safeOutboundFetch, isLoopbackIntegrationAllowed } from '../vault/index.js';
 import {
   getActiveAgentSlotBinaryPath,
   getActiveWindowsSigningStampKey,
@@ -566,11 +566,21 @@ export class CodeSigningService {
     return { Authorization: `Bearer ${cfg.apiKey}` };
   }
 
+  private cachedSigningKeyFp: { rawKey: string; digest: string } | null = null;
+
   public getSigningConfigFingerprint(): string {
     const cfg = this.getSigningConfig();
-    const keyHash = cfg.apiKey
-      ? crypto.createHash('sha256').update(cfg.apiKey).digest('hex').slice(0, 16)
-      : '';
+    let keyHash = '';
+    if (cfg.apiKey) {
+      if (this.cachedSigningKeyFp && this.cachedSigningKeyFp.rawKey === cfg.apiKey) {
+        keyHash = this.cachedSigningKeyFp.digest;
+      } else {
+        keyHash = crypto
+          .scryptSync(cfg.apiKey, deriveVaultSubkey('signing-config-fp-v1'), 16)
+          .toString('hex');
+        this.cachedSigningKeyFp = { rawKey: cfg.apiKey, digest: keyHash };
+      }
+    }
     return crypto
       .createHash('sha256')
       .update(

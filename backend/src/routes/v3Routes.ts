@@ -2504,7 +2504,12 @@ fi
       if (existing?.id) return { id: existing.id, created: false };
 
       const id = `t-${crypto.randomUUID().slice(0, 8)}`;
-      const baseSlug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'client';
+      const rawSlug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      let slugStart = 0;
+      let slugEnd = rawSlug.length;
+      while (slugStart < slugEnd && rawSlug.charCodeAt(slugStart) === 45) slugStart += 1;
+      while (slugEnd > slugStart && rawSlug.charCodeAt(slugEnd - 1) === 45) slugEnd -= 1;
+      const baseSlug = rawSlug.slice(slugStart, slugEnd) || 'client';
       const slugTaken = db.prepare('SELECT id FROM tenants WHERE slug = ?').get(baseSlug) as { id?: string } | undefined;
       const slug = slugTaken?.id ? `${baseSlug}-${id.slice(2, 6)}` : baseSlug;
       const email = String(contactEmail || '').trim() || `admin@${slug}.local`;

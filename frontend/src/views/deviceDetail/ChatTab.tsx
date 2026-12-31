@@ -37,6 +37,16 @@ function isImageAttachment(msg: ChatMessage): boolean {
   return false;
 }
 
+const SAFE_CHAT_ATTACHMENT_PATH_RE = /^\/api\/devices\/[A-Za-z0-9._-]+\/chat\/[A-Za-z0-9._-]+\/attachment$/;
+
+function sanitizeChatAttachmentUrl(raw?: string | null, fallback?: string | null): string | null {
+  for (const cand of [raw, fallback]) {
+    const trimmed = String(cand || '').trim();
+    if (SAFE_CHAT_ATTACHMENT_PATH_RE.test(trimmed)) return trimmed;
+  }
+  return null;
+}
+
 export const ChatTab: React.FC<ChatTabProps> = ({
   deviceId,
   currentUserName,
@@ -387,7 +397,10 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               const isTech = msg.sender_role === 'technician';
               const hasAttachment = Boolean(msg.attachment_name || msg.attachment_data_path || msg.attachment_url);
               const attUrl = hasAttachment
-                ? msg.attachment_url || getChatAttachmentUrl(msg.device_id || resolvedDeviceId, msg.id)
+                ? sanitizeChatAttachmentUrl(
+                    msg.attachment_url,
+                    getChatAttachmentUrl(msg.device_id || resolvedDeviceId, msg.id)
+                  )
                 : null;
               const isImg = hasAttachment && isImageAttachment(msg);
               const attSizeLabel = formatChatBytes(msg.attachment_size);

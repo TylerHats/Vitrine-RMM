@@ -1617,9 +1617,8 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         ...(!ssoOnly
           ? {
               passwordCommitment: crypto
-                .createHmac('sha256', deriveVaultSubkey('approval-user-payload-v1'))
-                .update(String(body.password), 'utf8')
-                .digest('hex')
+                .scryptSync(String(body.password), deriveVaultSubkey('approval-user-payload-v1'), 32)
+                .toString('hex')
             }
           : {})
       };

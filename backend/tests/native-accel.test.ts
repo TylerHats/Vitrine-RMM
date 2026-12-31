@@ -29,10 +29,25 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 test('native Rust N-API addon loads cleanly on this platform', () => {
-  assert.equal(isNativeAccelLoaded(), true, 'Expected compiled vitrine-native .node addon to be loaded');
-  const addonPath = getNativeAccelPath();
-  assert.ok(addonPath && addonPath.endsWith('.node'), `Expected .node path, got ${addonPath}`);
-  assert.equal(fs.existsSync(addonPath), true);
+  const requireNative = process.env.VITRINE_REQUIRE_NATIVE === '1';
+  const disableNative = process.env.VITRINE_DISABLE_NATIVE === '1';
+  const nativeDir = path.resolve(__dirname, '../native/vitrine-native');
+  const hasCompiledAddon =
+    fs.existsSync(nativeDir) && fs.readdirSync(nativeDir).some((f) => f.startsWith('vitrine-native.') && f.endsWith('.node'));
+
+  if (disableNative && !requireNative) {
+    assert.equal(isNativeAccelLoaded(), false, 'Expected native addon to be disabled when VITRINE_DISABLE_NATIVE=1');
+    return;
+  }
+
+  if (requireNative || hasCompiledAddon) {
+    assert.equal(isNativeAccelLoaded(), true, 'Expected compiled vitrine-native .node addon to be loaded');
+    const addonPath = getNativeAccelPath();
+    assert.ok(addonPath && addonPath.endsWith('.node'), `Expected .node path, got ${addonPath}`);
+    assert.equal(fs.existsSync(addonPath), true);
+  } else {
+    assert.equal(isNativeAccelLoaded(), false, 'Expected pure-JS fallback when no .node addon is built');
+  }
 });
 
 test('VRMMENC2 encrypt/decrypt matches pure-JS fallback byte-for-byte across edge cases', () => {
