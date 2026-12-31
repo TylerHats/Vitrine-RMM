@@ -48,6 +48,15 @@ export async function revealDeviceBitlockerKey(id: string): Promise<{
   success: boolean;
   bitlocker_key?: string | null;
   bitlocker_status?: string;
+  volume_keys?: Record<string, string>;
+  volumes?: Array<{
+    mount: string;
+    label?: string;
+    bitlockerStatus?: string;
+    protectionStatus?: string;
+    encryptionPercentage?: number | null;
+    hasRecoveryKey?: boolean;
+  }>;
   mfaRequired?: boolean;
   approvalRequired?: boolean;
   message?: string;
@@ -488,6 +497,37 @@ export async function sendChatTyping(
 
 export function getChatAttachmentUrl(deviceId: string, attId: string): string {
   return `${API_BASE}/devices/${encodeURIComponent(deviceId)}/chat/attachments/${encodeURIComponent(attId)}`;
+}
+
+export async function fetchChatWindowStatus(deviceId: string): Promise<{ chatWindowOpen: boolean }> {
+  return requestJson<{ chatWindowOpen: boolean }>(`/devices/${encodeURIComponent(deviceId)}/chat/status`);
+}
+
+export async function clearDeviceChat(deviceId: string): Promise<{
+  success: boolean;
+  archived: boolean;
+  archive?: import('../../types/index.js').ChatArchiveSummary | null;
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/chat/clear`, {
+    method: 'POST',
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchDeviceChatArchives(deviceId: string): Promise<{
+  allowed: boolean;
+  minRole: string;
+  archives: import('../../types/index.js').ChatArchiveSummary[];
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/chat/archives`);
+}
+
+export async function fetchDeviceChatArchiveDetail(
+  deviceId: string,
+  archiveId: string
+): Promise<import('../../types/index.js').ChatArchiveDetail> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/chat/archives/${encodeURIComponent(archiveId)}`);
 }
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
@@ -1986,7 +2026,7 @@ export interface TaskActivityItem {
   kind?: TaskActivityKind;
   severity?: TaskActivitySeverity;
   action: string;
-  status: 'pending' | 'running' | 'completed' | 'failed';
+  status: 'scheduled' | 'pending' | 'running' | 'completed' | 'failed';
   rawStatus: string;
   deviceId: string | null;
   hostname: string | null;
@@ -2001,6 +2041,7 @@ export interface TaskActivityItem {
 
 export interface TaskActivitySummary {
   total: number;
+  scheduled?: number;
   pending: number;
   running: number;
   completed: number;

@@ -26,6 +26,7 @@ import {
 import { formatApplianceProtocol, formatDeviceStatus } from '../utils/displayFormatters.js';
 import { NetworkAppliance, AuthUser, TopologyLink, RelayDeviceCandidate } from '../types/index.js';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
+import { FloatingToastStack, type FloatingToastItem } from '../components/FloatingToastStack.js';
 import {
   fetchTopology,
   triggerTopologyScan,
@@ -73,7 +74,8 @@ interface NetworkTopologyViewProps {
   currentUser?: AuthUser | null;
 }
 
-export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ currentUser }) => {
+export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ selectedTenantId, currentUser }) => {
+  const activeTenantId = selectedTenantId && selectedTenantId !== 'all' ? selectedTenantId : undefined;
   const canMutate = canMutateFleet(currentUser);
   const [data, setData] = useState<TopologyData | null>(null);
   const [appliances, setAppliances] = useState<NetworkAppliance[]>([]);
@@ -82,6 +84,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
   const [scanning, setScanning] = useState(false);
   const [walkingL2, setWalkingL2] = useState(false);
   const [scanMsg, setScanMsg] = useState<string | null>(null);
+  const [sweepSubnet, setSweepSubnet] = useState('');
   const [walkSwitchIp, setWalkSwitchIp] = useState('');
   const [walkCommunity, setWalkCommunity] = useState('public');
   const [walkRelayId, setWalkRelayId] = useState('');
@@ -269,32 +272,38 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     setErrorBanner(null);
     try {
       const [topoRes, appRes, relayRes] = await Promise.all([
-        fetchTopology(),
-        fetchNetworkAppliances(),
-        fetchRelays().catch(() => ({ candidates: [] }))
+        fetchTopology(activeTenantId),
+        fetchNetworkAppliances(activeTenantId),
+        fetchRelays(activeTenantId).catch(() => ({ candidates: [] }))
       ]);
+      const nextCandidates = Array.isArray(relayRes?.candidates) ? relayRes.candidates : [];
       setData(topoRes as unknown as TopologyData);
       setAppliances(Array.isArray(appRes) ? appRes : []);
-      setRelayCandidates(Array.isArray(relayRes?.candidates) ? relayRes.candidates : []);
+      setRelayCandidates(nextCandidates);
+      setWalkRelayId((prev) => (prev && !nextCandidates.some((c) => c.id === prev) ? '' : prev));
+      setAppRelayDeviceId((prev) => (prev && !nextCandidates.some((c) => c.id === prev) ? '' : prev));
     } catch (err: unknown) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to load topology and network appliances.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [activeTenantId]);
 
   useEffect(() => {
     let active = true;
     Promise.all([
-      fetchTopology(),
-      fetchNetworkAppliances(),
-      fetchRelays().catch(() => ({ candidates: [] }))
+      fetchTopology(activeTenantId),
+      fetchNetworkAppliances(activeTenantId),
+      fetchRelays(activeTenantId).catch(() => ({ candidates: [] }))
     ])
       .then(([topoRes, appRes, relayRes]) => {
         if (!active) return;
+        const nextCandidates = Array.isArray(relayRes?.candidates) ? relayRes.candidates : [];
         setData(topoRes as unknown as TopologyData);
         setAppliances(Array.isArray(appRes) ? appRes : []);
-        setRelayCandidates(Array.isArray(relayRes?.candidates) ? relayRes.candidates : []);
+        setRelayCandidates(nextCandidates);
+        setWalkRelayId((prev) => (prev && !nextCandidates.some((c) => c.id === prev) ? '' : prev));
+        setAppRelayDeviceId((prev) => (prev && !nextCandidates.some((c) => c.id === prev) ? '' : prev));
       })
       .catch((err: unknown) => {
         if (!active) return;
@@ -306,13 +315,14 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     return () => {
       active = false;
     };
-  }, []);
+  }, [activeTenantId]);
 
   const handleWalkL2Topology = async () => {
     setWalkingL2(true);
     setErrorBanner(null);
     try {
       const res = await walkL2Topology({
+        tenantId: activeTenantId,
         switchIp: walkSwitchIp.trim() || undefined,
         snmpCommunity: walkCommunity.trim() || 'public',
         relayDeviceId: walkRelayId || null
@@ -321,6 +331,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
         res.message ||
           `L2 Walk (${res.mode}): ${res.discoveredPorts} ports, ${res.discoveredLinks} LLDP/CDP/ARP links.`
       );
+      scheduleTimer(() => setScanMsg(null), 6000);
       await loadTopology();
     } catch (err: unknown) {
       setErrorBanner(err instanceof Error ? err.message : 'L2 topology walk failed.');
@@ -379,14 +390,18 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
     setScanning(true);
     setErrorBanner(null);
     try {
-      const res = await triggerTopologyScan();
+      const res = await triggerTopologyScan({
+        subnet: sweepSubnet.trim() || undefined,
+        tenantId: activeTenantId,
+        relayDeviceId: walkRelayId || undefined
+      });
       if (!res.success) {
         setErrorBanner(res.error || 'Failed to execute subnet sweep.');
         return;
       }
-      setScanMsg('ARP, LLDP & SNMPv3 local agent probe sweep complete.');
+      setScanMsg(res.message || 'ARP, LLDP & SNMP local agent probe sweep complete.');
       await loadTopology();
-      scheduleTimer(() => setScanMsg(null), 4000);
+      scheduleTimer(() => setScanMsg(null), 6000);
     } catch (err: unknown) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to execute subnet sweep.');
     } finally {
@@ -430,6 +445,7 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
         integration_protocol: appProtocol,
         vendor_api_endpoint: appApiEndpoint.trim() || deriveProtocolEndpoint(appProtocol, cleanIp),
         vendor_api_token: appApiToken.trim() || undefined,
+        tenant_id: activeTenantId,
         relay_device_id: appRelayDeviceId || null,
         redfish_enabled: isRedfish,
         redfish_url: appRedfishUrl.trim() || (isRedfish ? `https://${cleanIp}` : undefined),
@@ -484,7 +500,8 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
         vlan: newVlan,
         speed: newSpeed,
         status: 'Up',
-        lldpNeighbor: newNeighbor.trim()
+        lldpNeighbor: newNeighbor.trim(),
+        tenantId: activeTenantId
       });
       if (!res.success) {
         const msg = res.error || 'Failed to map switch port.';
@@ -542,6 +559,14 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
               <button className="btn-glass" onClick={() => setShowAddPort(true)}>
                 <Plus size={15} /> Map Switch Port
               </button>
+              <input
+                type="text"
+                className="glass-input"
+                style={{ width: '175px', fontSize: '0.78rem', padding: '0.38rem 0.65rem' }}
+                placeholder="Subnet CIDR (auto if blank)"
+                value={sweepSubnet}
+                onChange={(e) => setSweepSubnet(e.target.value)}
+              />
               <button className="btn-glass btn-primary" onClick={handleTriggerSweep} disabled={scanning}>
                 <RefreshCw size={15} /> {scanning ? 'Sweeping Subnets...' : 'Trigger Subnet Sweep'}
               </button>
@@ -550,41 +575,30 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
         </div>
       </div>
 
-      {errorBanner && (
-        <div
-          className="glass-card"
-          style={{
-            padding: '0.75rem 1.25rem',
-            background: 'rgba(239, 68, 68, 0.14)',
-            borderColor: 'rgba(239, 68, 68, 0.38)',
-            color: 'var(--accent-danger)',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: '0.75rem'
-          }}
-        >
-          <span style={{ fontSize: '0.84rem' }}>{errorBanner}</span>
-          <button type="button" className="btn-glass" style={{ padding: '0.2rem 0.55rem', fontSize: '0.74rem' }} onClick={() => setErrorBanner(null)}>
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      {scanMsg && (
-        <div
-          className="glass-card"
-          style={{
-            padding: '0.75rem 1.25rem',
-            background: 'rgba(56, 189, 248, 0.12)',
-            borderColor: 'rgba(56, 189, 248, 0.35)',
-            color: 'var(--primary)',
-            fontSize: '0.85rem'
-          }}
-        >
-          ✓ {scanMsg}
-        </div>
-      )}
+      <FloatingToastStack
+        items={[
+          ...(errorBanner
+            ? [
+                {
+                  id: 'topo-error',
+                  message: errorBanner,
+                  tone: 'error' as const,
+                  onDismiss: () => setErrorBanner(null)
+                }
+              ]
+            : []),
+          ...(scanMsg
+            ? [
+                {
+                  id: 'topo-scan',
+                  message: scanMsg,
+                  tone: 'info' as const,
+                  onDismiss: () => setScanMsg(null)
+                }
+              ]
+            : [])
+        ] satisfies FloatingToastItem[]}
+      />
 
       {/* Agent-Relayed Network Appliances & SNMP Infrastructure Monitors */}
       <div className="glass-card">
@@ -993,19 +1007,27 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
               </tr>
             </thead>
             <tbody>
-              {data.coreSwitch.ports.map((p: SwitchPort) => (
-                <tr key={p.port}>
-                  <td><strong>{p.port}</strong></td>
-                  <td><span className="status-pill status-reboot" style={{ fontSize: '0.72rem' }}>VLAN {p.vlan}</span></td>
-                  <td>{p.speed}</td>
-                  <td><span className="status-pill status-online">{p.status}</span></td>
-                  <td>
-                    <span style={{ fontWeight: 600, color: 'var(--primary)' }}>
-                      🖥️ {p.lldpNeighbor}
-                    </span>
+              {data.coreSwitch.ports.length === 0 ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', color: 'var(--text-dim)', padding: '1.25rem' }}>
+                    No switch ports mapped yet for this client. Use <strong>Discover Switch Topology</strong> with a Switch IP or click <strong>Map Switch Port</strong>.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                data.coreSwitch.ports.map((p: SwitchPort) => (
+                  <tr key={p.port}>
+                    <td><strong>{p.port}</strong></td>
+                    <td><span className="status-pill status-reboot" style={{ fontSize: '0.72rem' }}>VLAN {p.vlan}</span></td>
+                    <td>{p.speed}</td>
+                    <td><span className="status-pill status-online">{p.status}</span></td>
+                    <td>
+                      <span style={{ fontWeight: 600, color: 'var(--primary)' }}>
+                        🖥️ {p.lldpNeighbor}
+                      </span>
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
@@ -1016,18 +1038,24 @@ export const NetworkTopologyView: React.FC<NetworkTopologyViewProps> = ({ curren
         <h3 style={{ fontSize: '1.05rem', fontWeight: 600, marginBottom: '0.75rem' }}>
           Designated Subnet ARP &amp; IP Sweeps
         </h3>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1rem' }}>
-          {data.discoveredSubnets.map((s: DiscoveredSubnet, idx: number) => (
-            <div key={idx} className="glass-card" style={{ padding: '1rem', background: 'var(--glass-bg)' }}>
-              <div style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--primary)' }}>{s.subnet}</div>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginTop: '0.2rem' }}>Probe Host: {s.probeHost}</div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '0.85rem', fontSize: '0.8rem' }}>
-                <span>Discovered: <strong>{s.totalDiscovered} hosts</strong></span>
-                <span style={{ color: 'var(--accent-warning)' }}>Unmanaged: <strong>{s.unmanaged} devices</strong></span>
+        {data.discoveredSubnets.length === 0 ? (
+          <div style={{ color: 'var(--text-dim)', fontSize: '0.84rem', padding: '0.5rem 0' }}>
+            No subnets scanned yet for this client. Click <strong>Trigger Subnet Sweep</strong> (leave Subnet CIDR blank to auto-detect from online agents) or enter a CIDR like <code>10.0.10.0/24</code>.
+          </div>
+        ) : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1rem' }}>
+            {data.discoveredSubnets.map((s: DiscoveredSubnet, idx: number) => (
+              <div key={idx} className="glass-card" style={{ padding: '1rem', background: 'var(--glass-bg)' }}>
+                <div style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--primary)' }}>{s.subnet}</div>
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginTop: '0.2rem' }}>Probe Host: {s.probeHost}</div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '0.85rem', fontSize: '0.8rem' }}>
+                  <span>Discovered: <strong>{s.totalDiscovered} hosts</strong></span>
+                  <span style={{ color: 'var(--accent-warning)' }}>Unmanaged: <strong>{s.unmanaged} devices</strong></span>
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {showAddPort && (

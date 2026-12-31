@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { ArrowRight, Sliders, Edit3, X, Clock, KeyRound, ShieldCheck, Database, Zap, Plus, Trash2, Bell, AlertCircle, Upload, Monitor } from 'lucide-react';
-import { Policy, Device, Tenant, ConditionAlertRule, BackupPolicy, AuthUser, TrayMenuItem, TrayMenuItemType, BannerConfig, BlankScreenHoldTheme, RbacUser, CustomFieldDefinition } from '../types/index.js';
+import { Policy, Device, Tenant, ConditionAlertRule, BackupPolicy, AuthUser, TrayMenuItem, TrayMenuItemType, BannerConfig, BlankScreenHoldTheme, RbacUser, CustomFieldDefinition, CustomRole } from '../types/index.js';
 import {
   fetchPolicies,
   updatePolicy,
@@ -13,7 +13,8 @@ import {
   uploadPolicyHoldThemeVideo,
   deletePolicyHoldThemeVideo,
   fetchUsers,
-  fetchCustomFields
+  fetchCustomFields,
+  fetchCustomRoles
 } from '../services/api.js';
 import { hasPermission } from '../utils/permissions.js';
 import { sanitizeSafeUrl, sanitizeHttpUrl } from '../utils/urlSafety.js';
@@ -187,6 +188,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   const [backupPolicies, setBackupPolicies] = useState<BackupPolicy[]>([]);
   const [usersList, setUsersList] = useState<RbacUser[]>([]);
   const [customFieldDefs, setCustomFieldDefs] = useState<CustomFieldDefinition[]>([]);
+  const [customRoles, setCustomRoles] = useState<CustomRole[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(devices[0]?.id || '');
   const [effectivePolicy, setEffectivePolicy] = useState<EffectivePolicy | null>(null);
   const [editingPolicy, setEditingPolicy] = useState<Policy | null>(null);
@@ -459,6 +461,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
       fetchUsers().then(setUsersList).catch(() => {});
     }
     fetchCustomFields().then(setCustomFieldDefs).catch(() => {});
+    fetchCustomRoles().then((r) => setCustomRoles(Array.isArray(r.roles) ? r.roles : [])).catch(() => {});
   }, [canManageBackups, canManageUsers]);
 
   useEffect(() => {
@@ -710,7 +713,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
           'consent_timeout_action',
           'consent_skip_when_locked',
           'consent_skip_roles_json',
-          'auto_lock_on_disconnect'
+          'auto_lock_on_disconnect',
+          'chat_archive_min_role'
         ] as const;
         for (const col of inheritConsentCols) {
           if (editRec[col] === undefined || editRec[col] === null) {
@@ -736,6 +740,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
               : 0,
         consent_skip_roles_json: editingPolicy.consent_skip_roles_json,
         auto_lock_on_disconnect: editingPolicy.auto_lock_on_disconnect,
+        chat_archive_min_role: editingPolicy.chat_archive_min_role,
         bitlocker_enforced: isGlobal
           ? (editingPolicy.bitlocker_enforced ?? editingPolicy.bitlocker_enforcement ?? 1)
           : (editingPolicy.bitlocker_enforced ?? editingPolicy.bitlocker_enforcement ?? undefined),
@@ -1705,6 +1710,36 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                       {editingPolicy.tier !== 'global' && <option value="">Inherit from Parent Tier</option>}
                       <option value="1">Auto-Lock Screen on Disconnect</option>
                       <option value="0">Leave Session Unlocked</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label style={{ fontSize: '0.76rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>
+                      Live Chat Archive Log Access
+                    </label>
+                    <select
+                      className="glass-select"
+                      value={editingPolicy.chat_archive_min_role || (editingPolicy.tier === 'global' ? 'technician' : '')}
+                      onChange={(e) => {
+                        const nextVal = e.target.value === '' ? undefined : e.target.value;
+                        const nextOv = (editingPolicy.overrides || []).filter((c) => c !== 'chat_archive_min_role');
+                        if (nextVal !== undefined) nextOv.push('chat_archive_min_role');
+                        setEditingPolicy({
+                          ...editingPolicy,
+                          chat_archive_min_role: nextVal,
+                          overrides: nextOv
+                        });
+                      }}
+                    >
+                      {editingPolicy.tier !== 'global' && <option value="">Inherit from Parent Tier</option>}
+                      <option value="technician">Technicians &amp; Admins (Default)</option>
+                      <option value="admin">Admins &amp; Super Admins Only</option>
+                      <option value="super_admin">Super Admins Only</option>
+                      {customRoles.map((r) => (
+                        <option key={r.id} value={`role:${r.id}`}>
+                          Custom Role: {r.name} (+ Super Admins)
+                        </option>
+                      ))}
                     </select>
                   </div>
 

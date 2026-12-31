@@ -1,6 +1,6 @@
 import React from 'react';
 import { RotateCw } from 'lucide-react';
-import type { Device, TelemetryHistoryResponse } from '../../types/index.js';
+import type { Device, DeviceHardwareDetails, TelemetryHistoryResponse } from '../../types/index.js';
 import { TelemetryChartCard } from '../../components/TelemetryCharts.js';
 import type { TelemetryRange } from './types.js';
 import { formatFixed, formatUpper } from './helpers.js';
@@ -23,6 +23,7 @@ interface PerformanceTabProps {
   liveDiskTotal: number;
   liveNetRxMbps: number;
   liveNetTxMbps: number;
+  hardwareDetails?: DeviceHardwareDetails | null;
 }
 
 const TELEMETRY_RANGES: readonly TelemetryRange[] = ['1h', '6h', '24h', '7d', '30d'];
@@ -36,7 +37,6 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
   telemetryHistory,
   loadingTelemetry,
   samplingTelemetry,
-  telemetryNotice,
   onSampleTelemetry,
   liveCpu,
   liveRam,
@@ -44,7 +44,8 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
   liveDiskFree,
   liveDiskTotal,
   liveNetRxMbps,
-  liveNetTxMbps
+  liveNetTxMbps,
+  hardwareDetails
 }) => {
   const safeRamTotal = Number(liveRamTotal ?? 0);
   const safeRam = Number(liveRam ?? 0);
@@ -52,6 +53,7 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
   const safeDiskTotal = Number(liveDiskTotal ?? 0);
   const safeNetRx = Number(liveNetRxMbps ?? 0);
   const safeNetTx = Number(liveNetTxMbps ?? 0);
+  const volumes = hardwareDetails?.storage?.volumes || [];
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
@@ -119,27 +121,6 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
         </div>
       </div>
 
-      {telemetryNotice && (
-        <div
-          style={{
-            padding: '0.6rem 0.9rem',
-            borderRadius: '8px',
-            fontSize: '0.78rem',
-            background: telemetryNotice.startsWith('✓')
-              ? 'rgba(16, 185, 129, 0.12)'
-              : 'rgba(245, 158, 11, 0.12)',
-            border: `1px solid ${
-              telemetryNotice.startsWith('✓')
-                ? 'rgba(16, 185, 129, 0.35)'
-                : 'rgba(245, 158, 11, 0.35)'
-            }`,
-            color: telemetryNotice.startsWith('✓') ? 'var(--accent-success)' : 'var(--accent-warning)'
-          }}
-        >
-          {telemetryNotice}
-        </div>
-      )}
-
       {loadingTelemetry && !telemetryHistory ? (
         <div
           className="glass-card"
@@ -198,37 +179,130 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
             emptyMessage="No memory utilization samples recorded yet."
           />
 
-          <TelemetryChartCard
-            title="Storage Utilization"
-            subtitle={`${formatFixed(safeDiskFree, 0)} GB free of ${formatFixed(safeDiskTotal, 0)} GB total`}
-            unit="%"
-            range={telemetryRange}
-            primaryLabel="Disk Used %"
-            primaryColor="var(--accent-warning)"
-            maxY={100}
-            points={(telemetryHistory?.points || []).map((p) => {
-              const pTotal = Number(p.disk_total_gb ?? 0);
-              const pFree = Number(p.disk_free_gb ?? 0);
-              const pPct = Number(p.disk_used_pct ?? 0);
-              return {
-                timestamp: p.recorded_at,
-                primary:
-                  pPct > 0
-                    ? pPct
-                    : pTotal > 0
-                      ? Number((((pTotal - pFree) / pTotal) * 100).toFixed(1))
-                      : 0
-              };
-            })}
-            currentText={`${formatFixed(
-              telemetryHistory?.summary?.diskUsedPct?.current ??
-                (safeDiskTotal > 0 ? ((safeDiskTotal - safeDiskFree) / safeDiskTotal) * 100 : 0),
-              1
-            )}%`}
-            avgText={`${formatFixed(telemetryHistory?.summary?.diskUsedPct?.avg, 1)}%`}
-            peakText={`${formatFixed(telemetryHistory?.summary?.diskUsedPct?.max, 1)}%`}
-            emptyMessage="No disk utilization history recorded yet."
-          />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+            <TelemetryChartCard
+              title="Storage Utilization"
+              subtitle={
+                volumes.length > 1
+                  ? `${volumes.length} volumes • ${formatFixed(safeDiskFree, 0)} GB free of ${formatFixed(safeDiskTotal, 0)} GB total`
+                  : `${formatFixed(safeDiskFree, 0)} GB free of ${formatFixed(safeDiskTotal, 0)} GB total`
+              }
+              unit="%"
+              range={telemetryRange}
+              primaryLabel="Aggregate Disk Used %"
+              primaryColor="var(--accent-warning)"
+              maxY={100}
+              points={(telemetryHistory?.points || []).map((p) => {
+                const pTotal = Number(p.disk_total_gb ?? 0);
+                const pFree = Number(p.disk_free_gb ?? 0);
+                const pPct = Number(p.disk_used_pct ?? 0);
+                return {
+                  timestamp: p.recorded_at,
+                  primary:
+                    pPct > 0
+                      ? pPct
+                      : pTotal > 0
+                        ? Number((((pTotal - pFree) / pTotal) * 100).toFixed(1))
+                        : 0
+                };
+              })}
+              currentText={`${formatFixed(
+                telemetryHistory?.summary?.diskUsedPct?.current ??
+                  (safeDiskTotal > 0 ? ((safeDiskTotal - safeDiskFree) / safeDiskTotal) * 100 : 0),
+                1
+              )}%`}
+              avgText={`${formatFixed(telemetryHistory?.summary?.diskUsedPct?.avg, 1)}%`}
+              peakText={`${formatFixed(telemetryHistory?.summary?.diskUsedPct?.max, 1)}%`}
+              emptyMessage="No disk utilization history recorded yet."
+            />
+            {volumes.length > 0 && (
+              <div
+                className="glass-card"
+                style={{
+                  padding: '0.75rem 0.95rem',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.55rem'
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: '0.72rem',
+                    fontWeight: 600,
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.04em',
+                    color: 'var(--text-dim)'
+                  }}
+                >
+                  Per-Volume Storage Utilization ({volumes.length})
+                </div>
+                {volumes.map((vol, idx) => {
+                  const total = Number(vol.totalGb ?? 0);
+                  const free = Number(vol.freeGb ?? 0);
+                  const used = Math.max(0, total - free);
+                  const pct =
+                    vol.usedPct != null
+                      ? Number(vol.usedPct)
+                      : total > 0
+                        ? Number(((used / total) * 100).toFixed(1))
+                        : 0;
+                  const blStatus = String(vol.bitlockerStatus || '').trim();
+                  const isEncrypted =
+                    blStatus.toLowerCase().includes('encrypted') && !blStatus.toLowerCase().includes('not');
+                  return (
+                    <div key={`${vol.mount || 'vol'}-${idx}`} style={{ fontSize: '0.76rem' }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: '0.5rem',
+                          flexWrap: 'wrap',
+                          marginBottom: '0.2rem'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                          <strong>{vol.mount || '/'}</strong>
+                          {vol.label && <span style={{ color: 'var(--text-dim)' }}>({vol.label})</span>}
+                          {vol.filesystem && (
+                            <span style={{ color: 'var(--text-dim)', fontSize: '0.7rem' }}>• {vol.filesystem}</span>
+                          )}
+                          {blStatus && (
+                            <span
+                              className={`status-pill ${isEncrypted ? 'status-online' : 'status-reboot'}`}
+                              style={{ fontSize: '0.62rem', padding: '0.06rem 0.4rem' }}
+                            >
+                              {blStatus}
+                            </span>
+                          )}
+                        </div>
+                        <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem' }}>
+                          {formatFixed(free, 1)} GB free / {formatFixed(total, 1)} GB ({formatFixed(pct, 1)}%)
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          width: '100%',
+                          height: '6px',
+                          background: 'rgba(148, 163, 184, 0.16)',
+                          borderRadius: '999px',
+                          overflow: 'hidden'
+                        }}
+                      >
+                        <div
+                          style={{
+                            width: `${Math.min(100, Math.max(0, pct))}%`,
+                            height: '100%',
+                            background: pct > 88 ? 'var(--accent-danger)' : pct > 75 ? 'var(--accent-warning)' : 'var(--primary)'
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
           <TelemetryChartCard
             title="Network Throughput"

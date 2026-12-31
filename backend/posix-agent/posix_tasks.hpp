@@ -1085,6 +1085,15 @@ inline void flushTrayOutbox(
                            "\",\"active\":" + (tpActive ? "true" : "false") + "}";
         httpPostJson(srvUrl + "/api/agent/chat/typing-preview", body, {{"x-vitrine-agent-token", token}}, allowSelfSigned, 4000);
       }
+    } else if (act == "chat_window_state") {
+      bool isOpen = item.getBool("open", false);
+      if (ws && ws->connected.load()) {
+        ws->sendText("{\"type\":\"chat_window_state\",\"open\":" + std::string(isOpen ? "true" : "false") + "}");
+      } else if (!srvUrl.empty() && !token.empty() && !deviceId.empty()) {
+        std::string body = "{\"deviceId\":\"" + jsonEscape(deviceId) +
+                           "\",\"open\":" + std::string(isOpen ? "true" : "false") + "}";
+        httpPostJson(srvUrl + "/api/agent/chat/window-state", body, {{"x-vitrine-agent-token", token}}, allowSelfSigned, 4000);
+      }
     } else if (act == "chat_sync" && !srvUrl.empty() && !token.empty()) {
       syncChatHistoryFromServer(trayDir, srvUrl, token, deviceId, allowSelfSigned, headlessMode);
     } else if (act == "chat" && !srvUrl.empty() && !token.empty()) {

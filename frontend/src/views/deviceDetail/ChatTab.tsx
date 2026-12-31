@@ -1,7 +1,11 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { Send, ImagePlus, Paperclip, FileText, Download, X } from 'lucide-react';
-import type { ChatMessage, ChatTypingPreview } from '../../types/index.js';
+import { Send, ImagePlus, Paperclip, FileText, Download, X, Trash2, History, Lock } from 'lucide-react';
+import type { ChatArchiveDetail, ChatArchiveSummary, ChatMessage, ChatTypingPreview } from '../../types/index.js';
 import {
+  clearDeviceChat,
+  fetchChatWindowStatus,
+  fetchDeviceChatArchiveDetail,
+  fetchDeviceChatArchives,
   fetchWsTicket,
   getChatAttachmentUrl,
   sendChatTyping,
@@ -37,7 +41,7 @@ function isImageAttachment(msg: ChatMessage): boolean {
   return false;
 }
 
-const SAFE_CHAT_ATTACHMENT_PATH_RE = /^\/api\/devices\/[A-Za-z0-9._-]+\/chat\/[A-Za-z0-9._-]+\/attachment$/;
+const SAFE_CHAT_ATTACHMENT_PATH_RE = /^\/api\/devices\/[A-Za-z0-9._%-]+\/chat\/attachments\/[A-Za-z0-9._%-]+(?:\?.*)?$/;
 
 function sanitizeChatAttachmentUrl(raw?: string | null, fallback?: string | null): string | null {
   for (const cand of [raw, fallback]) {
@@ -65,6 +69,14 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 
   const [wsMessages, setWsMessages] = useState<ChatMessage[]>([]);
   const [wsTypingPreview, setWsTypingPreview] = useState<ChatTypingPreview | null>(null);
+  const [userChatWindowOpen, setUserChatWindowOpen] = useState<boolean>(false);
+  const [confirmClearChat, setConfirmClearChat] = useState<boolean>(false);
+  const [clearingChat, setClearingChat] = useState<boolean>(false);
+  const [archivesAllowed, setArchivesAllowed] = useState<boolean>(true);
+  const [archivesMinRole, setArchivesMinRole] = useState<string>('technician');
+  const [archives, setArchives] = useState<ChatArchiveSummary[]>([]);
+  const [selectedArchive, setSelectedArchive] = useState<ChatArchiveDetail | null>(null);
+  const [loadingArchiveDetail, setLoadingArchiveDetail] = useState<boolean>(false);
   const [pendingAttachment, setPendingAttachment] = useState<{
     file: File;
     kind: 'image' | 'file';
@@ -131,6 +143,79 @@ export const ChatTab: React.FC<ChatTabProps> = ({
     };
   }, [resolvedDeviceId]);
 
+  const refreshArchives = useCallback(async () => {
+    if (!resolvedDeviceId) return;
+    try {
+      const res = await fetchDeviceChatArchives(resolvedDeviceId);
+      setArchivesAllowed(Boolean(res.allowed));
+      setArchivesMinRole(String(res.minRole || 'technician'));
+      setArchives(Array.isArray(res.archives) ? res.archives : []);
+    } catch {
+      // Ignore archive refresh errors
+    }
+  }, [resolvedDeviceId]);
+
+  useEffect(() => {
+    if (!resolvedDeviceId) return;
+    let active = true;
+    fetchChatWindowStatus(resolvedDeviceId)
+      .then((res) => {
+        if (active) setUserChatWindowOpen(Boolean(res.chatWindowOpen));
+      })
+      .catch(() => {});
+    fetchDeviceChatArchives(resolvedDeviceId)
+      .then((res) => {
+        if (!active) return;
+        setArchivesAllowed(Boolean(res.allowed));
+        setArchivesMinRole(String(res.minRole || 'technician'));
+        setArchives(Array.isArray(res.archives) ? res.archives : []);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [resolvedDeviceId]);
+
+  const handleClearChat = async () => {
+    if (!resolvedDeviceId || !canMutate) return;
+    if (!confirmClearChat) {
+      setConfirmClearChat(true);
+      return;
+    }
+    setConfirmClearChat(false);
+    setClearingChat(true);
+    setLocalError(null);
+    try {
+      const res = await clearDeviceChat(resolvedDeviceId);
+      if (!res.success) {
+        setLocalError(res.error || 'Failed to clear chat log.');
+        return;
+      }
+      setWsMessages([]);
+      setWsTypingPreview(null);
+      onRefreshMessages?.();
+      await refreshArchives();
+    } catch (err: unknown) {
+      setLocalError(err instanceof Error ? err.message : 'Failed to clear chat log.');
+    } finally {
+      setClearingChat(false);
+    }
+  };
+
+  const handleOpenArchive = async (archiveId: string) => {
+    if (!resolvedDeviceId) return;
+    setLoadingArchiveDetail(true);
+    setLocalError(null);
+    try {
+      const detail = await fetchDeviceChatArchiveDetail(resolvedDeviceId, archiveId);
+      setSelectedArchive(detail);
+    } catch (err: unknown) {
+      setLocalError(err instanceof Error ? err.message : 'Failed to open archived chat log.');
+    } finally {
+      setLoadingArchiveDetail(false);
+    }
+  };
+
   // Subscribe to live /ws/telemetry chat_message & chat_typing_preview events when deviceId is known
   useEffect(() => {
     if (!resolvedDeviceId || userTypingPreview !== undefined) return;
@@ -183,6 +268,15 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                 setWsTypingPreview(null);
               }, 8000);
             }
+          } else if (msg.type === 'chat_window_state') {
+            if (msg.deviceId && msg.deviceId !== resolvedDeviceId) return;
+            setUserChatWindowOpen(Boolean(msg.open));
+          } else if (msg.type === 'chat_cleared') {
+            if (msg.deviceId && msg.deviceId !== resolvedDeviceId) return;
+            setWsMessages([]);
+            setWsTypingPreview(null);
+            onRefreshMessages?.();
+            void refreshArchives();
           } else if (msg.type === 'chat_message' && msg.message && typeof msg.message === 'object') {
             const incoming = msg.message as ChatMessage;
             if (incoming.device_id && incoming.device_id !== resolvedDeviceId) return;
@@ -223,7 +317,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
         }
       }
     };
-  }, [resolvedDeviceId, userTypingPreview, onMessageAppended, onRefreshMessages]);
+  }, [resolvedDeviceId, userTypingPreview, onMessageAppended, onRefreshMessages, refreshArchives]);
 
   const effectiveTypingPreview = userTypingPreview !== undefined ? userTypingPreview : wsTypingPreview;
 
@@ -364,11 +458,62 @@ export const ChatTab: React.FC<ChatTabProps> = ({
         .vitrine-typing-dots span:nth-child(3) { animation-delay: 0s; }
       `}</style>
 
-      <div>
-        <h3 style={{ fontSize: '1.15rem', fontWeight: 600 }}>Real-Time End-User Chat</h3>
-        <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-          Live conversation with the Vitrine Live Chat popout window on the user&apos;s Windows/macOS/Linux desktop — supports text, images, screenshots, and files.
-        </span>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.75rem', flexWrap: 'wrap' }}>
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
+            <h3 style={{ fontSize: '1.15rem', fontWeight: 600, margin: 0 }}>Real-Time End-User Chat</h3>
+            <span
+              id="chat-user-window-status"
+              className={`status-pill ${userChatWindowOpen ? 'status-online' : 'status-offline'}`}
+              style={{ fontSize: '0.68rem', padding: '0.12rem 0.5rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+              title={
+                userChatWindowOpen
+                  ? 'The Vitrine Live Chat popout window is currently open on the user desktop.'
+                  : 'The Vitrine Live Chat popout window is currently closed on the user desktop.'
+              }
+            >
+              <span
+                style={{
+                  width: '6px',
+                  height: '6px',
+                  borderRadius: '50%',
+                  background: userChatWindowOpen ? '#34d399' : '#94a3b8',
+                  display: 'inline-block'
+                }}
+              />
+              {userChatWindowOpen ? 'User Chat Open' : 'User Chat Closed'}
+            </span>
+          </div>
+          <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+            Live conversation with the Vitrine Live Chat popout window on the user&apos;s Windows/macOS/Linux desktop — supports text, images, screenshots, and files.
+          </span>
+        </div>
+        {canMutate && mergedMessages.length > 0 && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+            {confirmClearChat && (
+              <button
+                type="button"
+                className="btn-glass"
+                style={{ fontSize: '0.74rem', padding: '0.28rem 0.6rem' }}
+                onClick={() => setConfirmClearChat(false)}
+              >
+                Cancel
+              </button>
+            )}
+            <button
+              type="button"
+              className={`btn-glass ${confirmClearChat ? 'btn-danger' : ''}`}
+              style={{ fontSize: '0.74rem', padding: '0.28rem 0.65rem' }}
+              disabled={clearingChat}
+              onClick={() => void handleClearChat()}
+              id="chat-clear-archive-btn"
+              title="Archives the current chat log and clears the view for both tech and end user"
+            >
+              <Trash2 size={13} />
+              <span>{clearingChat ? 'Archiving...' : confirmClearChat ? 'Confirm Clear & Archive' : 'Clear Chat'}</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Chat Message Stream */}
@@ -659,6 +804,193 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             <Send size={15} /> {uploadingAttachment ? 'Uploading...' : 'Send Message'}
           </button>
         </form>
+      )}
+
+      {/* Archived Chat Logs History */}
+      <div
+        style={{
+          borderTop: '1px solid var(--glass-border)',
+          paddingTop: '0.8rem',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '0.5rem'
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-muted)' }}>
+          <History size={14} color="var(--primary)" />
+          <span>Cleared Chat Log Archives ({archivesAllowed ? archives.length : 'Restricted'})</span>
+        </div>
+        {!archivesAllowed ? (
+          <div
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.4rem',
+              fontSize: '0.75rem',
+              color: 'var(--text-dim)',
+              padding: '0.4rem 0.65rem',
+              borderRadius: '6px',
+              background: 'var(--surface-panel-muted)',
+              border: '1px solid var(--glass-border)'
+            }}
+          >
+            <Lock size={13} />
+            <span>
+              Viewing cleared chat archives is restricted by policy to <strong>{archivesMinRole}</strong> or higher.
+            </span>
+          </div>
+        ) : archives.length === 0 ? (
+          <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>
+            No cleared chat logs archived yet. Clicking <strong>Clear Chat</strong> saves a read-only verbatim snapshot here.
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', maxHeight: '150px', overflowY: 'auto' }}>
+            {archives.map((arc) => (
+              <button
+                key={arc.id}
+                type="button"
+                className="btn-glass"
+                onClick={() => void handleOpenArchive(arc.id)}
+                disabled={loadingArchiveDetail}
+                style={{
+                  justifyContent: 'space-between',
+                  padding: '0.4rem 0.7rem',
+                  fontSize: '0.75rem',
+                  textAlign: 'left',
+                  flexShrink: 0
+                }}
+              >
+                <span>
+                  Cleared by <strong>{arc.cleared_by}</strong> • {new Date(arc.cleared_at).toLocaleString()}
+                </span>
+                <span style={{ color: 'var(--text-dim)', fontFamily: 'var(--font-mono)' }}>
+                  {arc.message_count} msg{arc.message_count === 1 ? '' : 's'}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Read-Only Verbatim Archive Popup */}
+      {selectedArchive && (
+        <div
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSelectedArchive(null);
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(2, 6, 23, 0.75)',
+            backdropFilter: 'blur(6px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1100,
+            padding: '1rem'
+          }}
+        >
+          <div
+            className="glass-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Archived Chat Log"
+            style={{
+              width: 'min(720px, 100%)',
+              maxHeight: '85vh',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.75rem',
+              background: 'var(--surface-elevated)',
+              border: '1px solid var(--border-glass)',
+              overflow: 'hidden'
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem' }}>
+              <div>
+                <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 700 }}>
+                  Archived Chat Log (Read-Only)
+                </h4>
+                <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                  Cleared by <strong>{selectedArchive.cleared_by}</strong> on{' '}
+                  {new Date(selectedArchive.cleared_at).toLocaleString()} • {selectedArchive.message_count} message(s)
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn-glass btn-icon"
+                onClick={() => setSelectedArchive(null)}
+                aria-label="Close archived chat log"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div
+              style={{
+                flex: 1,
+                overflowY: 'auto',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.6rem',
+                padding: '0.6rem',
+                borderRadius: '8px',
+                background: 'var(--surface-panel-muted)'
+              }}
+            >
+              {(selectedArchive.messages || []).map((msg) => {
+                const isTech = msg.sender_role === 'technician';
+                const hasAttachment = Boolean(msg.attachment_name || msg.attachment_data_path || msg.attachment_url);
+                const attUrl = hasAttachment
+                  ? sanitizeChatAttachmentUrl(
+                      msg.attachment_url,
+                      getChatAttachmentUrl(msg.device_id || resolvedDeviceId, msg.id)
+                    )
+                  : null;
+                const isImg = hasAttachment && isImageAttachment(msg);
+                return (
+                  <div
+                    key={msg.id}
+                    style={{
+                      alignSelf: isTech ? 'flex-end' : 'flex-start',
+                      maxWidth: '80%',
+                      background: isTech ? 'rgba(0, 242, 254, 0.12)' : 'var(--glass-bg)',
+                      border: `1px solid ${isTech ? 'rgba(0, 242, 254, 0.3)' : 'var(--glass-border)'}`,
+                      borderRadius: '10px',
+                      padding: '0.55rem 0.85rem',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.35rem'
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.85rem', fontSize: '0.7rem', color: isTech ? 'var(--primary)' : 'var(--text-muted)' }}>
+                      <strong>{msg.sender}</strong>
+                      <span>{new Date(msg.created_at).toLocaleString()}</span>
+                    </div>
+                    {isImg && attUrl && (
+                      <a href={attUrl} target="_blank" rel="noopener noreferrer">
+                        <img
+                          src={attUrl}
+                          alt={msg.attachment_name || 'Archived attachment'}
+                          style={{ maxWidth: '240px', maxHeight: '190px', borderRadius: '6px', objectFit: 'contain', display: 'block' }}
+                        />
+                      </a>
+                    )}
+                    {hasAttachment && attUrl && !isImg && (
+                      <a href={attUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.74rem', color: 'var(--primary)' }}>
+                        {msg.attachment_name || 'Attachment'}
+                      </a>
+                    )}
+                    {msg.message && (
+                      <div style={{ fontSize: '0.82rem', color: 'var(--text-main)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                        {msg.message}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

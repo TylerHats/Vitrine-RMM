@@ -16,6 +16,7 @@ import {
   shouldAutoUpdateDeviceRole
 } from '../../utils/deviceRole.js';
 import { trimEndChars } from '../../utils/safeTrim.js';
+import { normalizeMemoryModules } from '../../utils/hardwareNormalize.js';
 
 export interface ProcessItem {
   pid: number;
@@ -289,7 +290,40 @@ export function buildWindowsTelemetryScript(detailed: boolean): string {
   const psDetailed = detailed
     ? `
 $mods = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | ForEach-Object { @{ slot = [string]$_.DeviceLocator; capacityGb = [Math]::Round(($_.Capacity / 1GB), 2); speedMhz = [int]$_.ConfiguredClockSpeed; manufacturer = ([string]$_.Manufacturer).Trim(); partNumber = ([string]$_.PartNumber).Trim() } })
-$disks = @(Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | ForEach-Object { @{ name = [string]$_.DeviceID; model = [string]$_.Model; sizeGb = [Math]::Round(($_.Size / 1GB), 1); interfaceType = [string]$_.InterfaceType; status = [string]$_.Status } })
+$disks = @()
+try {
+  $disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
+    @{
+      name = "PhysicalDrive$($_.DeviceId)"
+      model = [string]$_.FriendlyName
+      manufacturer = ([string]$_.Manufacturer).Trim()
+      serialNumber = ([string]$_.SerialNumber).Trim()
+      firmwareVersion = ([string]$_.FirmwareVersion).Trim()
+      sizeGb = if ($_.Size) { [Math]::Round(([double]$_.Size / 1GB), 1) } else { 0 }
+      interfaceType = [string]$_.BusType
+      busType = [string]$_.BusType
+      mediaType = [string]$_.MediaType
+      status = [string]$_.HealthStatus
+      operationalStatus = (@($_.OperationalStatus) -join ', ')
+    }
+  })
+} catch {}
+if ($disks.Count -eq 0) {
+  $disks = @(Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | ForEach-Object {
+    @{
+      name = [string]$_.DeviceID
+      model = [string]$_.Model
+      manufacturer = ([string]$_.Manufacturer).Trim()
+      serialNumber = ([string]$_.SerialNumber).Trim()
+      firmwareVersion = ([string]$_.FirmwareRevision).Trim()
+      sizeGb = [Math]::Round(($_.Size / 1GB), 1)
+      interfaceType = [string]$_.InterfaceType
+      busType = [string]$_.InterfaceType
+      mediaType = [string]$_.MediaType
+      status = [string]$_.Status
+    }
+  })
+}
 $gpus = @()
 $regGpuVram = @{}
 try {
@@ -420,7 +454,35 @@ $cpuList = @(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue)
 $cpuLoad = [double](($cpuList | Measure-Object -Property LoadPercentage -Average).Average)
 $ramTotalGb = if ($os -and $os.TotalVisibleMemorySize -gt 0) { [Math]::Round($os.TotalVisibleMemorySize / 1048576, 2) } else { 0 }
 $ramUsedGb = if ($os -and $os.TotalVisibleMemorySize -gt 0) { [Math]::Round(($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / 1048576, 2) } else { 0 }
-$vols = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Where-Object { $_.Size -gt 0 } | ForEach-Object { @{ mount = [string]$_.DeviceID; label = [string]$_.VolumeName; filesystem = [string]$_.FileSystem; totalGb = [Math]::Round($_.Size / 1GB, 2); freeGb = [Math]::Round($_.FreeSpace / 1GB, 2); usedPct = [Math]::Round((($_.Size - $_.FreeSpace) / $_.Size) * 100, 1) } })
+$blMap = @{}
+try {
+  Get-BitLockerVolume -ErrorAction SilentlyContinue | ForEach-Object {
+    $mp = ([string]$_.MountPoint).Trim().TrimEnd('\\').ToUpper()
+    if (-not $mp) { return }
+    $vs = [string]$_.VolumeStatus
+    $ps = [string]$_.ProtectionStatus
+    $pct = if ($_.EncryptionPercentage -ne $null) { [int]$_.EncryptionPercentage } else { $null }
+    $hasRk = [bool]($_.KeyProtector | Where-Object { $_.KeyProtectorType -eq 'RecoveryPassword' } | Select-Object -First 1)
+    $st = if ($ps -eq 'On') { 'Encrypted' } elseif ($vs -match 'EncryptionInProgress') { 'Encrypting' } elseif ($vs -match 'DecryptionInProgress') { 'Decrypting' } elseif ($pct -gt 0 -and $ps -eq 'Off') { 'Encrypted (Suspended)' } else { 'Not Encrypted' }
+    $blMap[$mp] = @{ bitlockerStatus = $st; protectionStatus = if ($ps) { $ps } else { 'Unknown' }; encryptionPercentage = $pct; hasRecoveryKey = $hasRk }
+  }
+} catch {}
+$vols = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Where-Object { $_.Size -gt 0 } | ForEach-Object {
+  $mp = ([string]$_.DeviceID).Trim().ToUpper()
+  $bl = if ($blMap.ContainsKey($mp)) { $blMap[$mp] } else { $null }
+  @{
+    mount = [string]$_.DeviceID
+    label = [string]$_.VolumeName
+    filesystem = [string]$_.FileSystem
+    totalGb = [Math]::Round($_.Size / 1GB, 2)
+    freeGb = [Math]::Round($_.FreeSpace / 1GB, 2)
+    usedPct = [Math]::Round((($_.Size - $_.FreeSpace) / $_.Size) * 100, 1)
+    bitlockerStatus = if ($bl) { $bl.bitlockerStatus } else { 'Unknown' }
+    protectionStatus = if ($bl) { $bl.protectionStatus } else { 'Unknown' }
+    encryptionPercentage = if ($bl) { $bl.encryptionPercentage } else { $null }
+    hasRecoveryKey = if ($bl) { $bl.hasRecoveryKey } else { $false }
+  }
+})
 $diskTotalGb = [Math]::Round((($vols | Measure-Object -Property totalGb -Sum).Sum), 2)
 $diskFreeGb = [Math]::Round((($vols | Measure-Object -Property freeGb -Sum).Sum), 2)
 $uptimeSec = if ($os -and $os.LastBootUpTime) { [int][Math]::Max(0, ((Get-Date) - $os.LastBootUpTime).TotalSeconds) } else { 0 }
@@ -1270,6 +1332,18 @@ VITRINE_PY`;
         return { sampled: false, reason: 'Telemetry probe returned empty payload' };
       }
 
+      const rawHwDetails = parsed.hardwareDetails || null;
+      const normalizedHwDetails =
+        rawHwDetails && rawHwDetails.memory && Array.isArray(rawHwDetails.memory.modules)
+          ? {
+              ...rawHwDetails,
+              memory: {
+                ...rawHwDetails.memory,
+                modules: normalizeMemoryModules(rawHwDetails.memory.modules)
+              }
+            }
+          : rawHwDetails;
+
       const recorded = recordDeviceTelemetrySample(deviceId, {
         cpuUsage: parsed.cpuUsage,
         ramUsedGb: parsed.ramUsedGb,
@@ -1280,7 +1354,7 @@ VITRINE_PY`;
         netTxMbps: parsed.netTxMbps,
         uptimeSeconds: parsed.uptimeSeconds,
         loggedInUser: parsed.loggedInUser,
-        hardwareDetails: parsed.hardwareDetails || null,
+        hardwareDetails: normalizedHwDetails,
         forceHistoryInsert: Boolean(options?.forceHistoryInsert)
       });
 

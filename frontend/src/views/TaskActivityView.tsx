@@ -20,7 +20,7 @@ import {
 } from '../utils/taskActivityMeta.js';
 
 const TASK_CATEGORIES = ['all', 'scripts', 'updates', 'patches', 'backups', 'compliance', 'remote'] as const;
-const TASK_STATUSES = ['all', 'pending', 'running', 'completed', 'failed'] as const;
+const TASK_STATUSES = ['all', 'scheduled', 'pending', 'running', 'completed', 'failed'] as const;
 
 interface TaskActivityViewProps {
   selectedTenantId?: string;
@@ -58,6 +58,7 @@ export const TaskActivityView: React.FC<TaskActivityViewProps> = ({
   const [items, setItems] = useState<TaskActivityItem[]>([]);
   const [summary, setSummary] = useState<TaskActivitySummary>({
     total: 0,
+    scheduled: 0,
     pending: 0,
     running: 0,
     completed: 0,
@@ -133,6 +134,7 @@ export const TaskActivityView: React.FC<TaskActivityViewProps> = ({
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '0.85rem' }}>
         {[
+          { key: 'scheduled' as const, label: 'SCHEDULED', count: summary.scheduled ?? 0, color: '#a78bfa' },
           { key: 'pending' as const, label: 'PENDING', count: summary.pending, color: 'var(--accent-warning)' },
           { key: 'running' as const, label: 'RUNNING', count: summary.running, color: 'var(--primary)' },
           { key: 'completed' as const, label: 'COMPLETED', count: summary.completed, color: 'var(--accent-success)' },

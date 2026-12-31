@@ -1082,6 +1082,7 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       pathname === '/api/agent/chat' ||
       pathname === '/api/agent/chat/typing' ||
       pathname === '/api/agent/chat/typing-preview' ||
+      pathname === '/api/agent/chat/window-state' ||
       pathname === '/api/agent/codec-pack' ||
       pathname === '/api/agent/binary' ||
       pathname === '/api/agent/quicksupport/promote' ||

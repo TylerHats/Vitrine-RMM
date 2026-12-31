@@ -1266,9 +1266,15 @@ export async function registerV3Routes(server: FastifyInstance) {
   // ============================================================================
   // Milestone 4: Client/Site Relays, L2 Topology Walker, Redfish OOB & Virt
   // ============================================================================
-  server.get('/api/relays', async (request: any) => {
-    const allowedTenants = getAllowedTenantIds(request.auth?.user);
-    return listRelayConfiguration(allowedTenants);
+  server.get('/api/relays', async (request: any, reply: any) => {
+    const user = request.auth?.user;
+    const allowedTenants = getAllowedTenantIds(user);
+    const qTenantRaw = String((request.query as { tenantId?: string } | undefined)?.tenantId || '').trim();
+    const filterTenantId = qTenantRaw && qTenantRaw !== 'all' ? qTenantRaw : null;
+    if (filterTenantId && !canUserAccessTenant(user, filterTenantId)) {
+      return reply.code(403).send({ error: 'Forbidden for requested client scope.' });
+    }
+    return listRelayConfiguration(allowedTenants, filterTenantId);
   });
 
   server.put('/api/relays/tenant/:tenantId', async (request: any, reply: any) => {
@@ -1314,10 +1320,19 @@ export async function registerV3Routes(server: FastifyInstance) {
     return getDeviceRelayAssignments(dev.id);
   });
 
-  server.get('/api/discovery/links', async (request: any) => {
-    const allowedTenants = getAllowedTenantIds(request.auth?.user);
+  server.get('/api/discovery/links', async (request: any, reply: any) => {
+    const user = request.auth?.user;
+    const allowedTenants = getAllowedTenantIds(user);
+    const qTenantRaw = String((request.query as { tenantId?: string } | undefined)?.tenantId || '').trim();
+    const filterTenantId = qTenantRaw && qTenantRaw !== 'all' ? qTenantRaw : null;
+    if (filterTenantId && !canUserAccessTenant(user, filterTenantId)) {
+      return reply.code(403).send({ error: 'Forbidden for requested client scope.' });
+    }
     const rows = db.prepare('SELECT * FROM network_topology_links ORDER BY protocol ASC, target_name ASC').all() as any[];
-    return rows.filter((r) => allowedTenants === null || (Boolean(r.tenant_id) && allowedTenants.includes(r.tenant_id)));
+    return rows.filter((r) => {
+      if (filterTenantId) return r.tenant_id === filterTenantId;
+      return allowedTenants === null || (Boolean(r.tenant_id) && allowedTenants.includes(r.tenant_id));
+    });
   });
 
   server.post('/api/discovery/lldp-walk', async (request: any, reply: any) => {
@@ -3020,7 +3035,7 @@ fi
     };
 
     type CategoryKey = 'scripts' | 'updates' | 'patches' | 'backups' | 'compliance' | 'remote';
-    type StatusKey = 'pending' | 'running' | 'completed' | 'failed';
+    type StatusKey = 'scheduled' | 'pending' | 'running' | 'completed' | 'failed';
     type ActivitySource =
       | 'agent_task'
       | 'script_execution'
@@ -3052,6 +3067,7 @@ fi
 
     const emptySummary = {
       total: 0,
+      scheduled: 0,
       pending: 0,
       running: 0,
       completed: 0,
@@ -3663,7 +3679,7 @@ fi
             kind: 'scheduled_script',
             severity: 'info',
             action: `Scheduled: ${String(sa.name || 'Automation')}`,
-            status: 'pending',
+            status: 'scheduled',
             rawStatus: 'scheduled',
             deviceId: devRow.id,
             hostname: devRow.hostname || devRow.id,
@@ -3721,13 +3737,15 @@ fi
       compliance: 0,
       remote: 0
     };
+    let scheduled = 0;
     let pending = 0;
     let running = 0;
     let completed = 0;
     let failed = 0;
     for (const item of items) {
       byCategory[item.category] = (byCategory[item.category] || 0) + 1;
-      if (item.status === 'pending') pending++;
+      if (item.status === 'scheduled') scheduled++;
+      else if (item.status === 'pending') pending++;
       else if (item.status === 'running') running++;
       else if (item.status === 'failed') failed++;
       else completed++;
@@ -3736,8 +3754,9 @@ fi
     const statusRank: Record<StatusKey, number> = {
       running: 0,
       pending: 1,
-      failed: 2,
-      completed: 3
+      scheduled: 2,
+      failed: 3,
+      completed: 4
     };
     const severityRank: Record<ActivitySeverity, number> = {
       critical: 4,
@@ -3751,9 +3770,11 @@ fi
       .filter((item) => {
         if (requestedCategory !== 'all' && item.category !== requestedCategory) return false;
         if (requestedStatus === 'active' && item.status !== 'pending' && item.status !== 'running') return false;
+        if (requestedStatus === 'complete' && item.status !== 'completed' && item.status !== 'failed') return false;
         if (
           requestedStatus !== 'all' &&
           requestedStatus !== 'active' &&
+          requestedStatus !== 'complete' &&
           item.status !== requestedStatus
         ) {
           return false;
@@ -3779,6 +3800,7 @@ fi
       items: filtered,
       summary: {
         total: items.length,
+        scheduled,
         pending,
         running,
         completed,

@@ -636,7 +636,8 @@ class PosixMediaManager {
 
   std::string sessionId;
   std::string mode = "interactive";
-  std::atomic<int> targetFps{12};
+  std::atomic<int> targetFps{30};
+  std::atomic<bool> lockFps{false};
   std::atomic<int> maxWidth{1920};
   std::atomic<int> quality{75};
   std::atomic<int> selectedMonitorIndex{-1};
@@ -737,7 +738,7 @@ class PosixMediaManager {
     sessionId = std::move(sid);
 
     mode = msg.getStr("mode", "interactive");
-    targetFps.store(static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(30, msg.getInt("fps", 12)))));
+    targetFps.store(static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(60, msg.getInt("fps", 30)))));
     maxWidth.store(static_cast<int>(std::max<int64_t>(640, std::min<int64_t>(3840, msg.getInt("maxWidth", 1920)))));
     quality.store(static_cast<int>(std::max<int64_t>(30, std::min<int64_t>(95, msg.getInt("quality", 75)))));
     selectedMonitorIndex.store(static_cast<int>(std::max<int64_t>(-1, std::min<int64_t>(32, msg.getInt("monitorIndex", -1)))));
@@ -763,7 +764,203 @@ class PosixMediaManager {
     worker = std::thread(&PosixMediaManager::runLoop, this);
   }
 
+  struct PosixAnnotationOverlay {
+    std::mutex mtx;
+    pid_t pid = -1;
+    int stdinFd = -1;
+
+    static void closeFdSafe(int& fd) {
+      if (fd >= 0) { ::close(fd); fd = -1; }
+    }
+
+    void stopLocked() {
+      closeFdSafe(stdinFd);
+      if (pid > 0) {
+        ::kill(pid, SIGTERM);
+        int status = 0;
+        for (int i = 0; i < 10; ++i) {
+          pid_t r = ::waitpid(pid, &status, WNOHANG);
+          if (r == pid || r < 0) break;
+          usleep(20000);
+        }
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, &status, WNOHANG);
+        pid = -1;
+      }
+    }
+
+    void stop() {
+      std::lock_guard<std::mutex> lk(mtx);
+      stopLocked();
+    }
+
+    bool ensureStartedLocked() {
+      if (pid > 0 && stdinFd >= 0) {
+        int st = 0;
+        if (::waitpid(pid, &st, WNOHANG) == 0) return true;
+        closeFdSafe(stdinFd);
+        pid = -1;
+      }
+      int pfd[2]{-1, -1};
+      if (::pipe(pfd) != 0) return false;
+      pid_t cpid = ::fork();
+      if (cpid < 0) {
+        ::close(pfd[0]);
+        ::close(pfd[1]);
+        return false;
+      }
+      if (cpid == 0) {
+        ::dup2(pfd[0], STDIN_FILENO);
+        ::close(pfd[0]);
+        ::close(pfd[1]);
+        int dn = ::open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+          ::dup2(dn, STDOUT_FILENO);
+          ::dup2(dn, STDERR_FILENO);
+          ::close(dn);
+        }
+#ifdef __APPLE__
+        const char* jxa =
+            "ObjC.import('AppKit'); ObjC.import('Foundation');"
+            "var items=[];"
+            "function hexCol(h){if(!h||h.length!==7)return $.NSColor.redColor;"
+            "var r=parseInt(h.slice(1,3),16)/255,g=parseInt(h.slice(3,5),16)/255,b=parseInt(h.slice(5,7),16)/255;"
+            "return $.NSColor.colorWithCalibratedRedGreenBlueAlpha(r,g,b,1);}"
+            "var sc=$.NSScreen.mainScreen.frame;"
+            "ObjC.registerSubclass({name:'VAnnView',superclass:'NSView',methods:{"
+            "'drawRect:':{types:['void',['{CGRect={CGPoint=dd}{CGSize=dd}}']],implementation:function(rect){"
+            "$.NSColor.clearColor.set(); $.NSRectFill(rect);"
+            "var w=rect.size.width,h=rect.size.height;"
+            "for(var i=0;i<items.length;i++){var it=items[i];if(!it.points||!it.points.length)continue;"
+            "hexCol(it.color).set();var bp=$.NSBezierPath.bezierPath;bp.lineWidth=Math.max(1,it.width||4);"
+            "bp.lineCapStyle=$.NSLineCapStyleRound;bp.lineJoinStyle=$.NSLineJoinStyleRound;"
+            "var p0=it.points[0],pN=it.points[it.points.length-1];"
+            "var x1=p0[0]*w,y1=(1-p0[1])*h,x2=pN[0]*w,y2=(1-pN[1])*h;"
+            "if(it.tool==='rect'){bp.appendBezierPathWithRect($.NSMakeRect(Math.min(x1,x2),Math.min(y1,y2),Math.abs(x2-x1),Math.abs(y2-y1)));bp.stroke();}"
+            "else if(it.tool==='circle'){bp.appendBezierPathWithOvalInRect($.NSMakeRect(Math.min(x1,x2),Math.min(y1,y2),Math.abs(x2-x1),Math.abs(y2-y1)));bp.stroke();}"
+            "else{bp.moveToPoint($.NSMakePoint(x1,y1));for(var j=1;j<it.points.length;j++){var pj=it.points[j];bp.lineToPoint($.NSMakePoint(pj[0]*w,(1-pj[1])*h));}bp.stroke();}"
+            "}}}}});"
+            "var app=$.NSApplication.sharedApplication;app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);"
+            "var win=$.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(sc,0,$.NSBackingStoreBuffered,false);"
+            "win.setBackgroundColor($.NSColor.clearColor);win.setOpaque(false);win.setIgnoresMouseEvents(true);"
+            "win.setLevel(1000);var v=$.VAnnView.alloc.initWithFrame($.NSMakeRect(0,0,sc.size.width,sc.size.height));"
+            "win.setContentView(v);win.makeKeyAndOrderFront(null);"
+            "var fh=$.NSFileHandle.fileHandleWithStandardInput;"
+            "var buf='';"
+            "fh.readInBackgroundAndNotify;"
+            "var nc=$.NSNotificationCenter.defaultCenter;"
+            "ObjC.registerSubclass({name:'VAnnObs',superclass:'NSObject',methods:{'onData:':{types:['void',['id']],implementation:function(n){"
+            "var d=n.userInfo.objectForKey($.NSFileHandleNotificationDataItem);"
+            "if(!d||d.length===0){app.terminate(null);return;}"
+            "var s=ObjC.unwrap($.NSString.alloc.initWithDataEncoding(d,$.NSUTF8StringEncoding))||'';"
+            "buf+=s;var lines=buf.split('\\n');buf=lines.pop()||'';"
+            "for(var k=0;k<lines.length;k++){try{var m=JSON.parse(lines[k]);"
+            "if(m.action==='clear'){items=[];}else if(m.action==='undo'){items.pop();}"
+            "else if(m.points&&m.points.length){var idx=-1;for(var q=0;q<items.length;q++){if(items[q].id===m.id){idx=q;break;}}"
+            "if(idx>=0)items[idx]=m;else items.push(m);}}catch(e){}}"
+            "v.setNeedsDisplay(true);fh.readInBackgroundAndNotify;}}}});"
+            "var obs=$.VAnnObs.alloc.init;"
+            "nc.addObserverSelectorNameObject(obs,'onData:',$.NSFileHandleReadCompletionNotification,fh);"
+            "app.run;";
+        ::execlp("osascript", "osascript", "-l", "JavaScript", "-e", jxa, static_cast<char*>(nullptr));
+#else
+        const char* py =
+            "import sys,json,threading,math\n"
+            "try:\n"
+            " import gi; gi.require_version('Gtk','3.0')\n"
+            " from gi.repository import Gtk,Gdk,GLib\n"
+            " import cairo\n"
+            "except Exception: sys.exit(0)\n"
+            "items=[]; lock=threading.Lock()\n"
+            "def hexcol(h):\n"
+            " if not h or len(h)!=7: return (0.94,0.27,0.27)\n"
+            " try: return (int(h[1:3],16)/255.0,int(h[3:5],16)/255.0,int(h[5:7],16)/255.0)\n"
+            " except Exception: return (0.94,0.27,0.27)\n"
+            "win=Gtk.Window(type=Gtk.WindowType.TOPLEVEL)\n"
+            "win.set_decorated(False); win.set_app_paintable(True); win.set_keep_above(True)\n"
+            "win.set_accept_focus(False); win.set_skip_taskbar_hint(True); win.set_skip_pager_hint(True)\n"
+            "scr=win.get_screen(); vis=scr.get_rgba_visual()\n"
+            "if vis: win.set_visual(vis)\n"
+            "da=Gtk.DrawingArea()\n"
+            "def on_draw(w,cr):\n"
+            " cr.set_operator(cairo.OPERATOR_SOURCE); cr.set_source_rgba(0,0,0,0); cr.paint()\n"
+            " cr.set_operator(cairo.OPERATOR_OVER); cr.set_line_cap(cairo.LINE_CAP_ROUND); cr.set_line_join(cairo.LINE_JOIN_ROUND)\n"
+            " ww,hh=w.get_allocated_width(),w.get_allocated_height()\n"
+            " with lock:\n"
+            "  snap=list(items)\n"
+            " for it in snap:\n"
+            "  pts=it.get('points') or []\n"
+            "  if not pts: continue\n"
+            "  r,g,b=hexcol(it.get('color'))\n"
+            "  cr.set_source_rgba(r,g,b,1.0); lw=max(1,int(it.get('width') or 4)); cr.set_line_width(lw)\n"
+            "  x1,y1=pts[0][0]*ww,pts[0][1]*hh; x2,y2=pts[-1][0]*ww,pts[-1][1]*hh\n"
+            "  t=it.get('tool','pen')\n"
+            "  if t=='rect': cr.rectangle(min(x1,x2),min(y1,y2),abs(x2-x1),abs(y2-y1)); cr.stroke()\n"
+            "  elif t=='circle':\n"
+            "   rx,ry=max(1.0,abs(x2-x1)/2.0),max(1.0,abs(y2-y1)/2.0)\n"
+            "   cr.save(); cr.translate((x1+x2)/2.0,(y1+y2)/2.0); cr.scale(rx,ry); cr.arc(0,0,1,0,2*math.pi); cr.restore(); cr.stroke()\n"
+            "  elif t=='arrow':\n"
+            "   cr.move_to(x1,y1); cr.line_to(x2,y2); cr.stroke()\n"
+            "   ang=math.atan2(y2-y1,x2-x1); hl=max(14,lw*3.5)\n"
+            "   cr.move_to(x2,y2); cr.line_to(x2-hl*math.cos(ang-0.52),y2-hl*math.sin(ang-0.52)); cr.line_to(x2-hl*math.cos(ang+0.52),y2-hl*math.sin(ang+0.52)); cr.close_path(); cr.fill()\n"
+            "  else:\n"
+            "   cr.move_to(x1,y1)\n"
+            "   for p in pts[1:]: cr.line_to(p[0]*ww,p[1]*hh)\n"
+            "   cr.stroke()\n"
+            " return False\n"
+            "da.connect('draw',on_draw); win.add(da); win.fullscreen(); win.show_all()\n"
+            "try: win.input_shape_combine_region(cairo.Region())\n"
+            "except Exception: pass\n"
+            "def reader():\n"
+            " for line in sys.stdin:\n"
+            "  try: m=json.loads(line)\n"
+            "  except Exception: continue\n"
+            "  act=m.get('action')\n"
+            "  with lock:\n"
+            "   if act=='clear': items.clear()\n"
+            "   elif act=='undo':\n"
+            "    if items: items.pop()\n"
+            "   elif m.get('points'):\n"
+            "    mid=m.get('id'); hit=False\n"
+            "    for i,ex in enumerate(items):\n"
+            "     if mid and ex.get('id')==mid: items[i]=m; hit=True; break\n"
+            "    if not hit:\n"
+            "     items.append(m)\n"
+            "     if len(items)>200: del items[0]\n"
+            "  GLib.idle_add(da.queue_draw)\n"
+            " GLib.idle_add(Gtk.main_quit)\n"
+            "threading.Thread(target=reader,daemon=True).start()\n"
+            "Gtk.main()\n";
+        ::execlp("python3", "python3", "-c", py, static_cast<char*>(nullptr));
+#endif
+        _exit(127);
+      }
+      ::close(pfd[0]);
+      pid = cpid;
+      stdinFd = pfd[1];
+      return true;
+    }
+
+    void sendJsonLine(const std::string& line) {
+      std::lock_guard<std::mutex> lk(mtx);
+      if (!ensureStartedLocked()) return;
+      std::string out = line + "\n";
+      const char* p = out.data();
+      size_t rem = out.size();
+      while (rem > 0) {
+        ssize_t n = ::write(stdinFd, p, rem);
+        if (n <= 0) {
+          stopLocked();
+          return;
+        }
+        p += n;
+        rem -= static_cast<size_t>(n);
+      }
+    }
+  } annOverlay;
+
   void stop() {
+    annOverlay.stop();
     macMouseButtons_.store(0, std::memory_order_relaxed);
     blockUserInput.store(false);
     blankUserScreen.store(false);
@@ -802,9 +999,18 @@ class PosixMediaManager {
     }
     if (mtype == "set_quality") {
       quality.store(static_cast<int>(std::max<int64_t>(30, std::min<int64_t>(95, msg.getInt("quality", quality.load())))));
-      targetFps.store(static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(30, msg.getInt("fps", targetFps.load())))));
+      targetFps.store(static_cast<int>(std::max<int64_t>(2, std::min<int64_t>(60, msg.getInt("fps", targetFps.load())))));
       maxWidth.store(static_cast<int>(std::max<int64_t>(640, std::min<int64_t>(3840, msg.getInt("maxWidth", maxWidth.load())))));
+      if (msg.get("lockFps")) lockFps.store(msg.getBool("lockFps", false));
       macQualityUpdateRequested.store(true);
+      return;
+    }
+    if (mtype == "media_annotate") {
+      if (toLowerAscii(msg.getStr("action")) == "clear") {
+        annOverlay.stop();
+      } else {
+        annOverlay.sendJsonLine(serializeJson(msg));
+      }
       return;
     }
     if (mtype == "select_monitor") {
@@ -1854,7 +2060,7 @@ finally:
       w = (w + 1) & ~1;
       h = (h + 1) & ~1;
       if (w < 16 || h < 16) return false;
-      targetFps = std::max(2, std::min(30, targetFps));
+      targetFps = std::max(2, std::min(60, targetFps));
       if (!forceReset && !failed.load() && pid > 0 && inFd >= 0 && width == w && height == h && fps == targetFps && codecId == reqCodecId) {
         return true;
       }

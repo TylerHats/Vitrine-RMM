@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import type { Device, DeviceHardwareDetails } from '../../types/index.js';
 import type { ExtendedTelemetryData, OemDriverUpdatesPayload } from './types.js';
-import { formatFixed, formatUpper, formatUptime, readNum, readStr } from './helpers.js';
+import { formatFixed, formatUpper, formatUptime, readNum, readStr, resolveRamManufacturer } from './helpers.js';
 
 interface HardwareTabProps {
   device: Device;
@@ -49,7 +49,6 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
   hardwareDetails,
   loadingHardware,
   extendedTelemetry,
-  telemetryNotice,
   refreshingLive,
   liveRam,
   liveRamTotal,
@@ -60,7 +59,6 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
   applyingOem,
   oemAutoInstallTool,
   oemIncludeBios,
-  oemActionNotice,
   onLiveRefresh,
   onChangeOemAutoInstallTool,
   onChangeOemIncludeBios,
@@ -87,6 +85,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
     oemUpdateInfo && oemUpdateInfo.success === false
       ? oemUpdateInfo.error || oemUpdateInfo.toolStatus?.message || 'Unable to query OEM driver updates.'
       : null;
+  void oemErrorMsg;
 
   const smartDetails = extendedTelemetry?.smartDetails || [];
   const oemDrivers = extendedTelemetry?.oemDrivers || [];
@@ -134,27 +133,6 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
           </div>
         )}
       </div>
-
-      {telemetryNotice && (
-        <div
-          style={{
-            padding: '0.6rem 0.9rem',
-            borderRadius: '8px',
-            fontSize: '0.78rem',
-            background: telemetryNotice.startsWith('✓')
-              ? 'rgba(16, 185, 129, 0.12)'
-              : 'rgba(245, 158, 11, 0.12)',
-            border: `1px solid ${
-              telemetryNotice.startsWith('✓')
-                ? 'rgba(16, 185, 129, 0.35)'
-                : 'rgba(245, 158, 11, 0.35)'
-            }`,
-            color: telemetryNotice.startsWith('✓') ? 'var(--accent-success)' : 'var(--accent-warning)'
-          }}
-        >
-          {telemetryNotice}
-        </div>
-      )}
 
       {loadingHardware && !hardwareDetails ? (
         <div
@@ -281,14 +259,17 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                       : '—'}
                   </div>
                 </div>
-                <div>
+                <div style={{ gridColumn: '1 / -1' }}>
                   <span style={{ color: 'var(--text-dim)', fontSize: '0.72rem' }}>OPERATING SYSTEM</span>
-                  <div>{hwOs?.osVersion || formatOsVersion(device.os_version)}</div>
-                </div>
-                <div>
-                  <span style={{ color: 'var(--text-dim)', fontSize: '0.72rem' }}>OS BUILD / PLATFORM</span>
-                  <div>
-                    {hwOs?.osBuild || device.os_build || '—'} ({formatUpper(hwOs?.osType || device.os_type, 'UNKNOWN')})
+                  <div style={{ fontWeight: 500 }}>
+                    {(() => {
+                      const baseOs = hwOs?.osVersion || formatOsVersion(device.os_version);
+                      const buildStr = String(hwOs?.osBuild || device.os_build || '').trim();
+                      if (buildStr && !baseOs.toLowerCase().includes(buildStr.toLowerCase())) {
+                        return `${baseOs} (Build ${buildStr})`;
+                      }
+                      return baseOs;
+                    })()}
                   </div>
                 </div>
                 <div>
@@ -341,7 +322,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                         <td style={{ padding: '0.45rem 0.5rem', fontFamily: 'var(--font-mono)' }}>{m.slot || `DIMM ${idx + 1}`}</td>
                         <td style={{ padding: '0.45rem 0.5rem', fontWeight: 600 }}>{m.capacityGb != null ? `${m.capacityGb} GB` : '—'}</td>
                         <td style={{ padding: '0.45rem 0.5rem' }}>{m.speedMhz ? `${m.speedMhz} MT/s` : '—'}</td>
-                        <td style={{ padding: '0.45rem 0.5rem' }}>{m.manufacturer || '—'}</td>
+                        <td style={{ padding: '0.45rem 0.5rem' }}>{resolveRamManufacturer(m.manufacturer, m.partNumber)}</td>
                         <td style={{ padding: '0.45rem 0.5rem', fontFamily: 'var(--font-mono)' }}>{m.partNumber || '—'}</td>
                       </tr>
                     ))}
@@ -665,11 +646,20 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                         <span>{disk.model || disk.name || `Disk ${idx}`}</span>
                         <span>{disk.sizeGb != null ? `${disk.sizeGb} GB` : ''}</span>
                       </div>
-                      <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '0.15rem' }}>
-                        {[disk.interfaceType, disk.mediaType, disk.status ? `Health: ${disk.status}` : null]
+                      <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '0.15rem', display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                        {[disk.busType || disk.interfaceType, disk.mediaType, disk.status ? `Health: ${disk.status}` : null]
                           .filter(Boolean)
                           .join(' • ') || `SMART: ${hwStor?.smartStatus || device.smart_status}`}
                       </div>
+                      {(disk.serialNumber || disk.firmwareVersion || disk.manufacturer) && (
+                        <div style={{ fontSize: '0.69rem', color: 'var(--text-dim)', marginTop: '0.15rem', fontFamily: 'var(--font-mono)', display: 'flex', flexWrap: 'wrap', gap: '0.55rem' }}>
+                          {disk.serialNumber && <span>S/N: {disk.serialNumber}</span>}
+                          {disk.firmwareVersion && <span>FW: {disk.firmwareVersion}</span>}
+                          {disk.manufacturer && !disk.model?.toLowerCase().includes(disk.manufacturer.toLowerCase()) && (
+                            <span>Mfg: {disk.manufacturer}</span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -694,10 +684,23 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                           : 0;
                     return (
                       <div key={`${vol.mount || 'vol'}-${idx}`} style={{ fontSize: '0.76rem' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.2rem' }}>
-                          <span>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem', marginBottom: '0.2rem' }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
                             <strong>{vol.mount || '/'}</strong> {vol.label ? `(${vol.label})` : ''}{' '}
                             {vol.filesystem ? `• ${vol.filesystem}` : ''}
+                            {vol.bitlockerStatus && (
+                              <span
+                                className={`status-pill ${
+                                  vol.bitlockerStatus.toLowerCase().includes('encrypted') &&
+                                  !vol.bitlockerStatus.toLowerCase().includes('not')
+                                    ? 'status-online'
+                                    : 'status-reboot'
+                                }`}
+                                style={{ fontSize: '0.6rem', padding: '0.05rem 0.35rem' }}
+                              >
+                                {vol.bitlockerStatus}
+                              </span>
+                            )}
                           </span>
                           <span>
                             {formatFixed(free, 1)} GB free / {formatFixed(total, 1)} GB ({pct}% used)
@@ -774,37 +777,59 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                   {smartDetails.map((sd, i) => {
                     const driveTitle = readStr(sd, 'model', 'device') || `Drive ${i + 1}`;
                     const healthStr = readStr(sd, 'health', 'status') || 'Healthy';
-                    const tempC = readNum(sd, 'tempC');
+                    const tempC = readNum(sd, 'temperatureC', 'tempC');
                     const wearPct = readNum(sd, 'wearPct');
                     const powerOnHours = readNum(sd, 'powerOnHours');
-                    const serial = readStr(sd, 'serial');
+                    const readErrs = readNum(sd, 'readErrors');
+                    const writeErrs = readNum(sd, 'writeErrors');
+                    const sizeGb = readNum(sd, 'sizeGb');
+                    const busType = readStr(sd, 'busType', 'interfaceType');
+                    const mediaType = readStr(sd, 'mediaType');
+                    const serial = readStr(sd, 'serialNumber', 'serial');
+                    const firmware = readStr(sd, 'firmwareVersion', 'firmware');
                     return (
                       <div
                         key={i}
                         style={{
-                          padding: '0.5rem 0.7rem',
+                          padding: '0.55rem 0.7rem',
                           borderRadius: '6px',
                           background: 'var(--surface-panel-muted)',
                           border: '1px solid var(--glass-border)',
                           fontSize: '0.76rem'
                         }}
                       >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600 }}>
-                          <span>{driveTitle}</span>
-                          <span style={{ color: healthStr.toLowerCase().includes('fail') ? 'var(--accent-danger)' : 'var(--accent-success)' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600, gap: '0.4rem' }}>
+                          <span>
+                            {driveTitle}
+                            {sizeGb != null && sizeGb > 0 ? (
+                              <span style={{ fontWeight: 400, color: 'var(--text-dim)', marginLeft: '0.35rem' }}>
+                                ({formatFixed(sizeGb, 1)} GB)
+                              </span>
+                            ) : null}
+                          </span>
+                          <span style={{ color: /fail|warn|degrad|unhealth|crit/i.test(healthStr) ? 'var(--accent-danger)' : 'var(--accent-success)' }}>
                             {healthStr}
                           </span>
                         </div>
                         <div style={{ fontSize: '0.71rem', color: 'var(--text-dim)', marginTop: '0.15rem' }}>
                           {[
+                            busType || null,
+                            mediaType || null,
                             tempC != null ? `Temp: ${tempC}°C` : null,
                             wearPct != null ? `Wear: ${wearPct}%` : null,
                             powerOnHours != null ? `${powerOnHours}h` : null,
-                            serial ? `S/N: ${serial}` : null
+                            readErrs != null && readErrs > 0 ? `Read Err: ${readErrs}` : null,
+                            writeErrs != null && writeErrs > 0 ? `Write Err: ${writeErrs}` : null
                           ]
                             .filter(Boolean)
                             .join(' • ') || 'Reported via OS SMART provider'}
                         </div>
+                        {(serial || firmware) && (
+                          <div style={{ fontSize: '0.68rem', color: 'var(--text-dim)', marginTop: '0.15rem', fontFamily: 'var(--font-mono)', display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+                            {serial && <span>S/N: {serial}</span>}
+                            {firmware && <span>FW: {firmware}</span>}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -869,26 +894,6 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                   </div>
                 )}
               </div>
-
-              {(oemActionNotice || oemErrorMsg) && (() => {
-                const msg = oemActionNotice || `⚠ ${oemErrorMsg}`;
-                const isErr = msg.startsWith('⚠') || /error|fail/i.test(msg);
-                return (
-                  <div
-                    role={isErr ? 'alert' : undefined}
-                    style={{
-                      padding: '0.5rem 0.7rem',
-                      borderRadius: '6px',
-                      fontSize: '0.74rem',
-                      background: isErr ? 'rgba(239, 68, 68, 0.12)' : 'rgba(56, 189, 248, 0.1)',
-                      border: `1px solid ${isErr ? 'rgba(239, 68, 68, 0.35)' : 'rgba(56, 189, 248, 0.25)'}`,
-                      color: isErr ? 'var(--accent-danger)' : 'var(--primary)'
-                    }}
-                  >
-                    {msg}
-                  </div>
-                );
-              })()}
 
               {oemUpdates.length > 0 && (
                 <div

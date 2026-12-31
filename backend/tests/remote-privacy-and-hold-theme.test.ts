@@ -313,7 +313,7 @@ test('mediaHub handles 30 FPS cap, set_cursor_options, set_privacy_mode permissi
   sentToAgent.length = 0;
 
   try {
-    // 1. FPS cap supports up to 30
+    // 1. FPS cap supports up to 60
     assert.equal(
       mediaHub.forwardViewerMessage(
         sid,
@@ -323,7 +323,7 @@ test('mediaHub handles 30 FPS cap, set_cursor_options, set_privacy_mode permissi
       true
     );
     const qCmd = sentToAgent.find((m) => m.payload?.type === 'set_quality');
-    assert.equal(qCmd?.payload?.fps, 30);
+    assert.equal(qCmd?.payload?.fps, 60);
 
     // 2. View-only and guest viewers cannot change cursor or privacy mode
     sentToAgent.length = 0;

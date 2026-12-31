@@ -839,6 +839,14 @@ static bool captureDesktopScreenshotPng(HWND hChatWnd, const std::wstring& outPn
   return ok;
 }
 
+static void writeChatWindowStateOutbox(bool open) {
+  if (!g_tray) return;
+  std::wstring outboxDir = getTrayOutboxDir(getSelfDir());
+  if (!isSafeDirectoryNoReparse(outboxDir)) return;
+  std::string body = std::string("{\"action\":\"chat_window_state\",\"open\":") + (open ? "true" : "false") + "}";
+  writeTextFileAtomic(joinPath(outboxDir, L"chat-window-state.json"), body);
+}
+
 static void writeChatTypingPreviewOutbox(LiveChatWindowState* st, const std::string& text, bool active) {
   if (!st || !g_tray) return;
   if (!active && !st->typingPreviewSentActive) return;
@@ -1616,10 +1624,12 @@ static LRESULT CALLBACK liveChatWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM l
         writeChatTypingPreviewOutbox(st, "", false);
         clearPendingAttachment(st, true);
       }
+      writeChatWindowStateOutbox(false);
       DestroyWindow(hWnd);
       return 0;
     }
     case WM_DESTROY: {
+      writeChatWindowStateOutbox(false);
       if (st) {
         KillTimer(hWnd, ID_CHAT_POLL_TIMER);
         KillTimer(hWnd, ID_CHAT_TYPING_ANIM_TIMER);
@@ -1656,6 +1666,7 @@ static void openLiveChatWindow(bool bringToFront = true) {
   if (!g_tray) return;
   if (g_tray->hChatWnd && IsWindow(g_tray->hChatWnd) && g_chat) {
     refreshChatWindowFromDisk(g_chat, true);
+    writeChatWindowStateOutbox(true);
     if (IsIconic(g_tray->hChatWnd)) ShowWindow(g_tray->hChatWnd, SW_RESTORE);
     else ShowWindow(g_tray->hChatWnd, SW_SHOW);
     if (bringToFront) SetForegroundWindow(g_tray->hChatWnd);
@@ -1750,6 +1761,7 @@ static void openLiveChatWindow(bool bringToFront = true) {
   SendMessageW(st->hSend, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFontBody), TRUE);
 
   refreshChatWindowFromDisk(st, true);
+  writeChatWindowStateOutbox(true);
   layoutLiveChatWindow(st);
 
   RECT rc{};

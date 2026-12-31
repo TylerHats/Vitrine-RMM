@@ -593,8 +593,12 @@ export async function elevateRemoteAgent(
   };
 }
 
-export async function fetchRelays(): Promise<import('../../types/index.js').RelayConfigurationResponse> {
-  return requestJson('/relays');
+export async function fetchRelays(
+  tenantId?: string
+): Promise<import('../../types/index.js').RelayConfigurationResponse> {
+  const qs =
+    tenantId && tenantId !== 'all' ? `?tenantId=${encodeURIComponent(tenantId)}` : '';
+  return requestJson(`/relays${qs}`);
 }
 
 export async function updateTenantRelays(

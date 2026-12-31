@@ -172,7 +172,8 @@ export async function scanSubnetViaRelayOrDirect(params: {
   const relay = resolveActiveRelayForScope({
     tenantId: params.tenantId,
     siteId: params.siteId,
-    explicitRelayDeviceId: params.relayDeviceId
+    explicitRelayDeviceId: params.relayDeviceId,
+    allowAutoFallback: !params.relayDeviceId
   });
 
   if (relay.online && relay.relayDeviceId) {
@@ -218,7 +219,14 @@ PY`;
 $ips = @([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${ipsB64}')) | ConvertFrom-Json)
 $ports = @(22, 80, 443, 5001, 8443, 9100)
 $arp = @{}
-arp -a | ForEach-Object { if ($_ -match '^\\s*(\\d+\\.\\d+\\.\\d+\\.\\d+)\\s+([0-9a-fA-F-]+)') { $arp[$matches[1]] = $matches[2].Replace('-', ':') } }
+arp -a | ForEach-Object {
+  if ($_ -match '^\\s*(\\d+\\.\\d+\\.\\d+\\.\\d+)\\s+([0-9a-fA-F-]+)') {
+    $ip = $matches[1]; $mac = $matches[2].Replace('-', ':').ToLower()
+    if ($mac -ne 'ff:ff:ff:ff:ff:ff' -and $ip -notmatch '^(224|239|255)\\.' -and $ip -ne '255.255.255.255') {
+      $arp[$ip] = $mac
+    }
+  }
+}
 $openByIp = @{}
 $latByIp = @{}
 for ($b = 0; $b -lt $ips.Count; $b += 24) {
@@ -265,13 +273,32 @@ foreach ($ip in $ips) {
       const execRes = await executeRelayScriptNoQueue(relay.relayDeviceId, { windowsPs, posixSh }, 25000);
       const parsed = execRes.ok ? extractFirstJsonObjectOrArray(execRes.output) : null;
       if (parsed && Array.isArray(parsed.discovered)) {
-        const discovered = parsed.discovered;
+        const matchEndpoint = createTenantEndpointMatcher(params.tenantId);
+        const discovered = parsed.discovered
+          .filter((d: any) => {
+            const ip = String(d?.ipAddress || '').trim();
+            const mac = String(d?.macAddress || '').trim().toLowerCase();
+            if (!ip) return false;
+            if (ip === '255.255.255.255' || ip.startsWith('224.') || ip.startsWith('239.')) return false;
+            if (mac === 'ff:ff:ff:ff:ff:ff' || mac === 'ff-ff-ff-ff-ff-ff') return false;
+            return true;
+          })
+          .map((d: any) => {
+            const match = matchEndpoint(d.macAddress, d.ipAddress);
+            return {
+              ...d,
+              matchedDeviceId: match.deviceId,
+              managed: Boolean(match.deviceId),
+              hostname: match.hostname || d.sysName || undefined
+            };
+          });
         if (params.autoRegister) {
           const validCols = new Set(
             (db.prepare('PRAGMA table_info(network_appliances)').all() as Array<{ name: string }>).map((c) => c.name)
           );
           const nowIso = new Date().toISOString();
           for (const d of discovered) {
+            if (d.managed) continue;
             const existing = db
               .prepare('SELECT id FROM network_appliances WHERE tenant_id = ? AND ip_address = ?')
               .get(params.tenantId, d.ipAddress) as { id: string } | undefined;
@@ -397,8 +424,23 @@ export async function walkL2Topology(params: {
   const relay = resolveActiveRelayForScope({
     tenantId: params.tenantId,
     siteId: params.siteId,
-    explicitRelayDeviceId: params.relayDeviceId
+    explicitRelayDeviceId: params.relayDeviceId,
+    allowAutoFallback: !params.relayDeviceId
   });
+
+  if (!relay.online && !cleanSwitchIp) {
+    return {
+      success: true,
+      mode: 'direct',
+      relayDeviceId: null,
+      relayHostname: null,
+      failoverUsed: false,
+      discoveredPorts: 0,
+      discoveredLinks: 0,
+      links: [],
+      message: 'No online agent relay found in this client scope and no Switch IP was provided. Ensure an agent is online or enter a managed Switch IP.'
+    };
+  }
 
   let relayMode = false;
   const collectedLinks: Array<{
@@ -488,8 +530,21 @@ print(json.dumps({"links": links}))
 PY`;
     const windowsPs = `
 $links = @()
-Get-NetNeighbor -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.LinkLayerAddress -and $_.LinkLayerAddress -ne '00-00-00-00-00-00' -and $_.State -ne 'Unreachable' } | ForEach-Object {
-  $links += @{ srcPort = $_.InterfaceAlias; targetIp = $_.IPAddress; targetMac = ($_.LinkLayerAddress -replace '-',':'); targetName = $_.IPAddress; targetPort = 'host'; proto = 'arp'; status = $_.State.ToString() }
+Get-NetNeighbor -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
+  $_.LinkLayerAddress -and $_.LinkLayerAddress -ne '00-00-00-00-00-00' -and $_.LinkLayerAddress.ToLower() -ne 'ff-ff-ff-ff-ff-ff' -and
+  $_.State -notin @('Unreachable', 'Incomplete') -and $_.IPAddress -notmatch '^(224|239|255)\\.' -and $_.IPAddress -ne '255.255.255.255'
+} | ForEach-Object {
+  $links += @{ srcPort = $_.InterfaceAlias; targetIp = $_.IPAddress; targetMac = ($_.LinkLayerAddress -replace '-',':').ToLower(); targetName = $_.IPAddress; targetPort = 'host'; proto = 'arp'; status = $_.State.ToString() }
+}
+if ($links.Count -eq 0) {
+  arp -a | ForEach-Object {
+    if ($_ -match '^\\s*(\\d+\\.\\d+\\.\\d+\\.\\d+)\\s+([0-9a-fA-F-]+)\\s+(\\S+)') {
+      $ip = $matches[1]; $mac = $matches[2].Replace('-', ':').ToLower()
+      if ($mac -ne '00:00:00:00:00:00' -and $mac -ne 'ff:ff:ff:ff:ff:ff' -and $ip -notmatch '^(224|239|255)\\.' -and $ip -ne '255.255.255.255') {
+        $links += @{ srcPort = 'lan'; targetIp = $ip; targetMac = $mac; targetName = $ip; targetPort = 'host'; proto = 'arp'; status = $matches[3] }
+      }
+    }
+  }
 }
 @{ links = $links } | ConvertTo-Json -Depth 4 -Compress
 `;

@@ -26,7 +26,10 @@ import {
   Check,
   MousePointer,
   Ban,
-  MonitorOff
+  MonitorOff,
+  PenTool,
+  Undo2,
+  Trash2
 } from 'lucide-react';
 import { Device, RemoteSessionDescriptor } from '../types/index.js';
 import {
@@ -57,9 +60,7 @@ import { isIntelAmtEligible, isTemporaryOrNonServiceAgent } from '../utils/devic
 import {
   formatConsentSkipReason,
   formatDeviceStatus,
-  formatOsLabel,
-  formatPrivilegeLevel,
-  formatRemoteModeLabel
+  formatPrivilegeLevel
 } from '../utils/displayFormatters.js';
 
 interface RemoteScreenModalProps {
@@ -185,9 +186,56 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [techViewOnly, setTechViewOnly] = useState<boolean>(isViewOnly);
   const [scaleMode, setScaleMode] = useState<'fit' | 'actual'>('fit');
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [qualityMaxWidth, setQualityMaxWidth] = useState<3840 | 1920 | 1280>(3840);
-  const [qualityLevel, setQualityLevel] = useState<number>(80);
-  const [qualityFps, setQualityFps] = useState<number>(15);
+  const readSavedPrefs = () => {
+    try {
+      const raw = localStorage.getItem('vitrine_user_preferences');
+      if (raw) return JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      // Ignore storage errors
+    }
+    return {};
+  };
+  const savedPrefsInit = readSavedPrefs();
+  const initMaxW: 3840 | 1920 | 1280 =
+    savedPrefsInit.remoteQualityMaxWidth === 1280 ? 1280 : savedPrefsInit.remoteQualityMaxWidth === 1920 ? 1920 : 3840;
+  const initQualLvl =
+    typeof savedPrefsInit.remoteQualityLevel === 'number' && [90, 80, 75, 55].includes(savedPrefsInit.remoteQualityLevel)
+      ? savedPrefsInit.remoteQualityLevel
+      : 80;
+  const initFps =
+    typeof savedPrefsInit.remoteFps === 'number' && [60, 30, 15, 8, 4].includes(savedPrefsInit.remoteFps)
+      ? savedPrefsInit.remoteFps
+      : 30;
+  const initLockFps = Boolean(savedPrefsInit.remoteLockFps);
+  const initCodecRaw = String(savedPrefsInit.remoteCodec || 'auto').toLowerCase();
+  const initCodecPref: 'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg' =
+    initCodecRaw === 'h264' || initCodecRaw === 'vp9' || initCodecRaw === 'av1' || initCodecRaw === 'jpeg'
+      ? initCodecRaw
+      : 'auto';
+  const initShowRemoteCursor =
+    typeof savedPrefsInit.remoteShowRemoteCursor === 'boolean' ? savedPrefsInit.remoteShowRemoteCursor : true;
+
+  const [qualityMaxWidth, setQualityMaxWidth] = useState<3840 | 1920 | 1280>(initMaxW);
+  const [qualityLevel, setQualityLevel] = useState<number>(initQualLvl);
+  const [qualityFps, setQualityFps] = useState<number>(initFps);
+  const [lockFps, setLockFps] = useState<boolean>(initLockFps);
+  const [liveLatencyMs, setLiveLatencyMs] = useState<number | null>(null);
+  const [annotateActive, setAnnotateActive] = useState<boolean>(false);
+  const [annotateTool, setAnnotateTool] = useState<'pen' | 'arrow' | 'rect' | 'circle'>('pen');
+  const [annotateColor, setAnnotateColor] = useState<string>('#ef4444');
+  const [annotateWidth, setAnnotateWidth] = useState<number>(4);
+  const annotateCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const annotationsRef = useRef<
+    Array<{ id: string; tool: string; color: string; width: number; points: Array<[number, number]> }>
+  >([]);
+  const activeStrokeRef = useRef<{
+    id: string;
+    tool: 'pen' | 'arrow' | 'rect' | 'circle';
+    color: string;
+    width: number;
+    points: Array<[number, number]>;
+    lastEmitAt: number;
+  } | null>(null);
   const [displays, setDisplays] = useState<Array<{ index: number; name?: string; width?: number; height?: number; primary?: boolean }>>([]);
   const [activeMonitorIndex, setActiveMonitorIndex] = useState<number>(0);
   const [openPopover, setOpenPopover] = useState<'quality' | 'keys' | 'autotype' | 'ghost_apps' | null>(null);
@@ -199,10 +247,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [activeCodec, setActiveCodec] = useState<'h264' | 'vp9' | 'av1' | 'jpeg'>('jpeg');
   const [activeCodecHw, setActiveCodecHw] = useState<boolean>(false);
   const [liveFps, setLiveFps] = useState<number>(0);
-  const [codecPreference, setCodecPreference] = useState<'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg'>('auto');
+  const [codecPreference, setCodecPreference] = useState<'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg'>(initCodecPref);
   const [browserCodecs, setBrowserCodecs] = useState<Array<'h264' | 'vp9' | 'av1'>>([]);
   const [availableSessionCodecs, setAvailableSessionCodecs] = useState<Array<'h264' | 'vp9' | 'av1' | 'jpeg'>>(['jpeg']);
-  const [showRemoteCursor, setShowRemoteCursor] = useState<boolean>(true);
+  const [showRemoteCursor, setShowRemoteCursor] = useState<boolean>(initShowRemoteCursor);
   const [localCursorStyle, setLocalCursorStyle] = useState<'crosshair' | 'arrow' | 'dot' | 'none'>(() => {
     try {
       const saved = localStorage.getItem('vitrine_remote_cursor_style');
@@ -218,12 +266,12 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [privacyBlankScreen, setPrivacyBlankScreen] = useState<boolean>(false);
   const [privacyHoldThemeInfo, setPrivacyHoldThemeInfo] = useState<string>('');
 
-  const initialQualityRef = useRef({ maxWidth: 3840, quality: 80, fps: 15 });
+  const initialQualityRef = useRef({ maxWidth: initMaxW, quality: initQualLvl, fps: initFps, lockFps: initLockFps });
   const fpsWindowCountRef = useRef<number>(0);
-  const codecPrefRef = useRef<'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg'>('auto');
+  const codecPrefRef = useRef<'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg'>(initCodecPref);
   const browserCodecListRef = useRef<Array<'h264' | 'vp9' | 'av1'>>([]);
   const browserCodecDetailsRef = useRef<Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean }>>([]);
-  const showRemoteCursorRef = useRef<boolean>(true);
+  const showRemoteCursorRef = useRef<boolean>(initShowRemoteCursor);
   const clipCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingMouseMoveRef = useRef<{ x: number; y: number } | null>(null);
   const mouseMoveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -285,8 +333,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     };
   }, []);
   useEffect(() => {
-    initialQualityRef.current = { maxWidth: qualityMaxWidth, quality: qualityLevel, fps: qualityFps };
-  }, [qualityMaxWidth, qualityLevel, qualityFps]);
+    initialQualityRef.current = { maxWidth: qualityMaxWidth, quality: qualityLevel, fps: qualityFps, lockFps };
+  }, [qualityMaxWidth, qualityLevel, qualityFps, lockFps]);
   useEffect(() => {
     codecPrefRef.current = codecPreference;
   }, [codecPreference]);
@@ -1051,17 +1099,100 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     }
   };
 
-  const handleSendQualityPreset = (nextMaxWidth: 3840 | 1920 | 1280, nextQuality: number, nextFps: number) => {
+  const handleSendQualityPreset = (
+    nextMaxWidth: 3840 | 1920 | 1280,
+    nextQuality: number,
+    nextFps: number,
+    nextLockFps: boolean = lockFps
+  ) => {
     setQualityMaxWidth(nextMaxWidth);
     setQualityLevel(nextQuality);
     setQualityFps(nextFps);
+    setLockFps(nextLockFps);
     sendMediaControl({
       type: 'set_quality',
       maxWidth: nextMaxWidth,
       quality: nextQuality,
-      fps: nextFps
+      fps: nextFps,
+      lockFps: nextLockFps
     });
   };
+
+  const redrawAnnotations = useCallback(() => {
+    const overlay = annotateCanvasRef.current;
+    const base = canvasRef.current;
+    if (!overlay || !base) return;
+    const rect = base.getBoundingClientRect();
+    const dw = Math.max(1, Math.round(rect.width));
+    const dh = Math.max(1, Math.round(rect.height));
+    if (overlay.width !== dw || overlay.height !== dh) {
+      overlay.width = dw;
+      overlay.height = dh;
+    }
+    overlay.style.width = `${rect.width}px`;
+    overlay.style.height = `${rect.height}px`;
+    overlay.style.left = `${base.offsetLeft}px`;
+    overlay.style.top = `${base.offsetTop}px`;
+    const ctx = overlay.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, dw, dh);
+    for (const item of annotationsRef.current) {
+      if (!item.points || item.points.length === 0) continue;
+      ctx.save();
+      ctx.strokeStyle = item.color || '#ef4444';
+      ctx.fillStyle = item.color || '#ef4444';
+      ctx.lineWidth = Math.max(1, item.width || 4);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      const first = item.points[0];
+      const last = item.points[item.points.length - 1];
+      if (item.tool === 'rect') {
+        const x1 = first[0] * dw;
+        const y1 = first[1] * dh;
+        const x2 = last[0] * dw;
+        const y2 = last[1] * dh;
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      } else if (item.tool === 'circle') {
+        const x1 = first[0] * dw;
+        const y1 = first[1] * dh;
+        const x2 = last[0] * dw;
+        const y2 = last[1] * dh;
+        ctx.beginPath();
+        ctx.ellipse((x1 + x2) / 2, (y1 + y2) / 2, Math.abs(x2 - x1) / 2, Math.abs(y2 - y1) / 2, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (item.tool === 'arrow') {
+        const x1 = first[0] * dw;
+        const y1 = first[1] * dh;
+        const x2 = last[0] * dw;
+        const y2 = last[1] * dh;
+        const angle = Math.atan2(y2 - y1, x2 - x1);
+        const headLen = Math.max(12, ctx.lineWidth * 3.5);
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
+        ctx.lineTo(x2 - headLen * Math.cos(angle + Math.PI / 6), y2 - headLen * Math.sin(angle + Math.PI / 6));
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(first[0] * dw, first[1] * dh);
+        for (let i = 1; i < item.points.length; i++) {
+          ctx.lineTo(item.points[i][0] * dw, item.points[i][1] * dh);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener('resize', redrawAnnotations);
+    return () => window.removeEventListener('resize', redrawAnnotations);
+  }, [redrawAnnotations]);
 
   const handleBypassConsent = async () => {
     setBypassingConsent(true);
@@ -1142,7 +1273,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     if (queryIdx === -1) return null;
     return new URLSearchParams(mediaPath.slice(queryIdx + 1)).get('amtToken') || null;
   })();
-  const liveStreamActive = isNativeWss || activeMode === 'amt_kvm' || activeMode === 'amt_sol';
 
   const sendMediaControl = useCallback((payload: Record<string, unknown>) => {
     const ws = mediaWsRef.current;
@@ -1153,7 +1283,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
 
   const currentMediaKey = `${sessionDescriptor?.mediaWsPath || ''}:${sessionRetrySeq}:${isGuestPortal ? guestGrantId || '' : 'tech'}`;
   const nativeWsState = nativeStreamState.key === currentMediaKey ? nativeStreamState.wsState : 'connecting';
-  const nativeStatusMsg = nativeStreamState.key === currentMediaKey ? nativeStreamState.statusMsg : '';
   const frameStats =
     nativeStreamState.key === currentMediaKey
       ? { w: nativeStreamState.w, h: nativeStreamState.h, frames: nativeStreamState.frames }
@@ -1316,6 +1445,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       ws = new WebSocket(`${wsProto}//${window.location.host}${mediaPath}${query}`);
       ws.binaryType = 'arraybuffer';
       mediaWsRef.current = ws;
+      let lastDecodedTsUs = -1;
+      let lastEncodedTsUs = -1;
 
       ws.onopen = () => {
         if (!cancelled) {
@@ -1363,14 +1494,16 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 type: 'set_quality',
                 maxWidth: initialQualityRef.current.maxWidth,
                 quality: initialQualityRef.current.quality,
-                fps: initialQualityRef.current.fps
+                fps: initialQualityRef.current.fps,
+                lockFps: initialQualityRef.current.lockFps
               })
             );
+            ws?.send(JSON.stringify({ type: 'media_ping', t: Date.now() }));
             pingTimer = window.setInterval(() => {
               if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ type: 'media_ping', t: Date.now() }));
               }
-            }, 5000);
+            }, 2500);
           } catch {
             // Ignore initial quality control error
           }
@@ -1421,6 +1554,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             }
             if (msg.type === 'media_pong' && typeof msg.t === 'number') {
               const rttMs = Math.max(0, Date.now() - msg.t);
+              setLiveLatencyMs(rttMs);
               if (lastRttSent === null || Math.abs(rttMs - lastRttSent) >= 25) {
                 lastRttSent = rttMs;
                 const navConn = (navigator as Navigator & { connection?: { downlink?: number } }).connection;
@@ -1432,6 +1566,31 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   })
                 );
               }
+              return;
+            }
+            if (msg.type === 'media_annotations_sync' && Array.isArray(msg.items)) {
+              annotationsRef.current = msg.items;
+              redrawAnnotations();
+              return;
+            }
+            if (msg.type === 'media_annotate') {
+              if (msg.action === 'clear') {
+                annotationsRef.current = [];
+              } else if (msg.action === 'undo') {
+                annotationsRef.current.pop();
+              } else if (Array.isArray(msg.points) && msg.points.length > 0 && msg.id) {
+                const idx = annotationsRef.current.findIndex((a) => a.id === msg.id);
+                const item = {
+                  id: String(msg.id),
+                  tool: String(msg.tool || 'pen'),
+                  color: String(msg.color || '#ef4444'),
+                  width: Number(msg.width || 4),
+                  points: msg.points as Array<[number, number]>
+                };
+                if (idx >= 0) annotationsRef.current[idx] = item;
+                else annotationsRef.current.push(item);
+              }
+              redrawAnnotations();
               return;
             }
             if (msg.type === 'media_status' || msg.type === 'media_info') {
@@ -1534,6 +1693,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             } else if (msg.type === 'media_closed') {
               fpsWindowCountRef.current = 0;
               setLiveFps(0);
+              setLiveLatencyMs(null);
               setPrivacyBlockInput(false);
               closeVideoDecoder();
               setPrivacyBlankScreen(false);
@@ -1600,11 +1760,20 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             try {
               if (!videoDecoder || videoDecoder.state === 'closed' || activeDecoderCodecName !== pktCodecName) {
                 closeVideoDecoder();
+                lastDecodedTsUs = -1;
+                lastEncodedTsUs = -1;
                 const decCodecLabel = pktCodecName;
                 videoDecoder = new VideoDecoder({
                   output: (frame) => {
                     try {
                       if (cancelled) return;
+                      // Drop any late/reordered frame older than the last rendered frame
+                      // (prevents 1-2s time-jump rubberbanding on drivers that emit B-frames).
+                      const fTs = frame.timestamp;
+                      if (lastDecodedTsUs >= 0 && fTs >= 0 && fTs < lastDecodedTsUs && lastDecodedTsUs - fTs < 30_000_000) {
+                        return;
+                      }
+                      lastDecodedTsUs = fTs;
                       const dw = frame.displayWidth || w;
                       const dh = frame.displayHeight || h;
                       frameDimRef.current = { w: dw, h: dh };
@@ -1679,11 +1848,14 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 decoderConfigured = true;
                 decoderDim = { w, h };
                 waitingForKeyframe = true;
+                lastDecodedTsUs = -1;
+                lastEncodedTsUs = -1;
               }
 
               if (waitingForKeyframe) {
                 if (!isKey) return;
                 waitingForKeyframe = false;
+                lastDecodedTsUs = -1;
               } else if (!isKey && videoDecoder.decodeQueueSize > 3) {
                 // Never drop a single delta frame and keep decoding subsequent deltas (corrupts H.264 DPB).
                 // Resync cleanly on the next IDR keyframe instead.
@@ -1698,10 +1870,20 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 return;
               }
 
+              let chunkTsUs = tsMs * 1000;
+              if (isKey) {
+                lastEncodedTsUs = chunkTsUs;
+              } else if (lastEncodedTsUs >= 0 && chunkTsUs <= lastEncodedTsUs) {
+                chunkTsUs = lastEncodedTsUs + 1000;
+                lastEncodedTsUs = chunkTsUs;
+              } else {
+                lastEncodedTsUs = chunkTsUs;
+              }
+
               videoDecoder.decode(
                 new EncodedVideoChunk({
                   type: isKey ? 'key' : 'delta',
-                  timestamp: tsMs * 1000,
+                  timestamp: chunkTsUs,
                   data: au
                 })
               );
@@ -1824,6 +2006,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     isGuestPortal,
     guestGrantId,
     sessionRetrySeq,
+    redrawAnnotations,
     applyRecordingSnapshot,
     showTransientBanner
   ]);
@@ -2157,20 +2340,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           </div>
         </div>
 
-        {effectiveConsentGranted && consentBypassReason && (
-          <div
-            style={{
-              padding: '0.4rem 1.25rem',
-              background: 'rgba(59, 130, 246, 0.1)',
-              borderBottom: '1px solid rgba(59, 130, 246, 0.25)',
-              color: 'var(--primary)',
-              fontSize: '0.76rem'
-            }}
-          >
-            🔓 {consentBypassReason}
-          </div>
-        )}
-
         {recordingSaveError && (
           <div
             style={{
@@ -2362,12 +2531,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                  <span className={`status-pill ${nativeWsState === 'live' ? 'status-online' : 'status-reboot'}`} style={{ fontSize: '0.68rem' }}>
-                    {nativeWsState === 'live' ? 'Live' : nativeWsState === 'connecting' ? 'Connecting' : 'Disconnected'}
-                  </span>
-                  <span style={{ color: 'var(--text-main)', fontWeight: 500 }}>
-                    {nativeStatusMsg || sessionDescriptor?.displayDriver || 'Connected'}
-                  </span>
                   <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.7rem', color: 'var(--text-dim)' }}>
                     {frameStats.w}×{frameStats.h}
                   </span>
@@ -2378,6 +2541,19 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   >
                     {liveFps} FPS
                   </span>
+                  {liveLatencyMs !== null && (
+                    <span
+                      id="remote-stream-latency-pill"
+                      style={{
+                        fontFamily: 'var(--font-mono)',
+                        fontSize: '0.68rem',
+                        color: liveLatencyMs < 60 ? '#34d399' : liveLatencyMs < 150 ? '#fbbf24' : '#f87171'
+                      }}
+                      title="Round-trip latency (viewer <-> server)"
+                    >
+                      {liveLatencyMs} ms
+                    </span>
+                  )}
                   <span
                     className={`status-pill ${activeCodec !== 'jpeg' ? 'status-online' : 'status-offline'}`}
                     style={{ fontSize: '0.64rem', padding: '0.08rem 0.42rem' }}
@@ -2393,7 +2569,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                       : `${activeCodec.toUpperCase()} · ${activeCodecHw ? 'HW' : 'SW'}`}
                   </span>
 
-                  {/* Multi-Monitor Selector (Gracefully degrades if 0 or 1 display) */}
+                  {/* Multi-Monitor Selector (only shown when > 1 display) */}
                   {displays.length > 1 ? (
                     <select
                       className="glass-select"
@@ -2416,30 +2592,42 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                       ))}
                       <option value={-1}>All Displays</option>
                     </select>
-                  ) : displays.length === 1 ? (
-                    <span className="status-pill status-offline" style={{ fontSize: '0.67rem' }}>
-                      {displays[0].name || 'Display 1'}
-                    </span>
                   ) : null}
 
                   {/* View Only Toggle */}
                   {activeMode !== 'view_only' && (
-                    <button
-                      type="button"
-                      className={`btn-glass ${techViewOnly ? 'btn-primary' : ''}`}
-                      style={{ padding: '0.2rem 0.5rem', fontSize: '0.71rem' }}
-                      onClick={() => {
-                        const next = !techViewOnly;
-                        setTechViewOnly(next);
-                        sendMediaControl({ type: 'set_view_only', viewOnly: next });
-                        showTransientBanner(next ? 'View-Only mode enabled — mouse & keyboard input paused.' : 'Interactive control resumed.');
-                      }}
-                      id="remote-view-only-btn"
-                      title="Pause local mouse/keyboard transmission to prevent accidental input"
-                    >
-                      {techViewOnly ? <EyeOff size={12} /> : <Eye size={12} />}
-                      <span>{techViewOnly ? 'View Only (Paused)' : 'View Only'}</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className={`btn-glass ${techViewOnly ? 'btn-primary' : ''}`}
+                        style={{ padding: '0.2rem 0.5rem', fontSize: '0.71rem' }}
+                        onClick={() => {
+                          const next = !techViewOnly;
+                          setTechViewOnly(next);
+                          sendMediaControl({ type: 'set_view_only', viewOnly: next });
+                          showTransientBanner(next ? 'View-Only mode enabled — mouse & keyboard input paused.' : 'Interactive control resumed.');
+                        }}
+                        id="remote-view-only-btn"
+                        title="Pause local mouse/keyboard transmission to prevent accidental input"
+                      >
+                        {techViewOnly ? <EyeOff size={12} /> : <Eye size={12} />}
+                        <span>{techViewOnly ? 'View Only (Paused)' : 'View Only'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn-glass ${annotateActive ? 'btn-primary' : ''}`}
+                        style={{ padding: '0.2rem 0.5rem', fontSize: '0.71rem' }}
+                        onClick={() => {
+                          setAnnotateActive((prev) => !prev);
+                          redrawAnnotations();
+                        }}
+                        id="remote-annotate-btn"
+                        title="Draw on the remote user's screen (visible live on endpoint)"
+                      >
+                        <PenTool size={12} />
+                        <span>{annotateActive ? 'Annotating' : 'Annotate'}</span>
+                      </button>
+                    </>
                   )}
                 </div>
 
@@ -2523,11 +2711,31 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                             value={qualityFps}
                             onChange={(e) => handleSendQualityPreset(qualityMaxWidth, qualityLevel, Number(e.target.value))}
                           >
-                            <option value={30}>30 FPS (Max Smoothness)</option>
+                            <option value={60}>60 FPS (Ultra Smooth)</option>
+                            <option value={30}>30 FPS (Smooth)</option>
                             <option value={15}>15 FPS (Standard)</option>
                             <option value={8}>8 FPS (Conserve CPU/BW)</option>
                             <option value={4}>4 FPS (Low Bandwidth)</option>
                           </select>
+                          <label
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '0.4rem',
+                              marginTop: '0.4rem',
+                              fontSize: '0.7rem',
+                              color: 'var(--text-muted)',
+                              cursor: 'pointer'
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={lockFps}
+                              onChange={(e) => handleSendQualityPreset(qualityMaxWidth, qualityLevel, qualityFps, e.target.checked)}
+                              id="remote-lock-fps-checkbox"
+                            />
+                            <span>Lock to max FPS (Constant Frame Rate)</span>
+                          </label>
                         </div>
                         <div>
                           <label className="form-label" style={{ fontSize: '0.68rem', marginBottom: '0.2rem' }}>Stream Codec</label>
@@ -3112,9 +3320,183 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   justifyContent: scaleMode === 'fit' ? 'center' : 'flex-start',
                   overflow: scaleMode === 'fit' ? 'hidden' : 'auto',
                   background: '#050811',
-                  padding: '0.5rem'
+                  padding: '0.5rem',
+                  position: 'relative'
                 }}
               >
+                {annotateActive && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      top: '12px',
+                      left: '50%',
+                      transform: 'translateX(-50%)',
+                      zIndex: 45,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '0.35rem',
+                      padding: '0.35rem 0.6rem',
+                      borderRadius: '999px',
+                      background: 'rgba(15, 23, 42, 0.92)',
+                      border: '1px solid rgba(56, 189, 248, 0.4)',
+                      boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+                      flexWrap: 'wrap'
+                    }}
+                  >
+                    {(['pen', 'arrow', 'rect', 'circle'] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        className={`btn-glass ${annotateTool === t ? 'btn-primary' : ''}`}
+                        style={{ padding: '0.18rem 0.45rem', fontSize: '0.68rem', textTransform: 'capitalize' }}
+                        onClick={() => setAnnotateTool(t)}
+                      >
+                        {t}
+                      </button>
+                    ))}
+                    <div style={{ width: '1px', height: '16px', background: 'var(--border-glass)' }} />
+                    {['#ef4444', '#facc15', '#22c55e', '#38bdf8', '#ec4899'].map((col) => (
+                      <button
+                        key={col}
+                        type="button"
+                        aria-label={`Color ${col}`}
+                        onClick={() => setAnnotateColor(col)}
+                        style={{
+                          width: '16px',
+                          height: '16px',
+                          borderRadius: '50%',
+                          background: col,
+                          border: annotateColor === col ? '2px solid #fff' : '1px solid rgba(255,255,255,0.25)',
+                          cursor: 'pointer',
+                          padding: 0
+                        }}
+                      />
+                    ))}
+                    <div style={{ width: '1px', height: '16px', background: 'var(--border-glass)' }} />
+                    {[3, 6, 10].map((w) => (
+                      <button
+                        key={w}
+                        type="button"
+                        className={`btn-glass ${annotateWidth === w ? 'btn-primary' : ''}`}
+                        style={{ padding: '0.15rem 0.35rem', fontSize: '0.66rem' }}
+                        onClick={() => setAnnotateWidth(w)}
+                      >
+                        {w}px
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className="btn-glass"
+                      style={{ padding: '0.18rem 0.4rem', fontSize: '0.68rem' }}
+                      onClick={() => {
+                        annotationsRef.current.pop();
+                        redrawAnnotations();
+                        sendMediaControl({ type: 'media_annotate', action: 'undo' });
+                      }}
+                      title="Undo last annotation"
+                    >
+                      <Undo2 size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-glass btn-danger"
+                      style={{ padding: '0.18rem 0.4rem', fontSize: '0.68rem' }}
+                      onClick={() => {
+                        annotationsRef.current = [];
+                        redrawAnnotations();
+                        sendMediaControl({ type: 'media_annotate', action: 'clear' });
+                      }}
+                      title="Clear all annotations"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-glass"
+                      style={{ padding: '0.18rem 0.45rem', fontSize: '0.68rem' }}
+                      onClick={() => setAnnotateActive(false)}
+                    >
+                      Done
+                    </button>
+                  </div>
+                )}
+                <canvas
+                  ref={annotateCanvasRef}
+                  id="vitrine-annotation-overlay-canvas"
+                  style={{
+                    position: 'absolute',
+                    zIndex: 35,
+                    pointerEvents: annotateActive ? 'auto' : 'none',
+                    cursor: annotateActive ? 'crosshair' : 'default'
+                  }}
+                  onPointerDown={(e) => {
+                    if (!annotateActive || e.button !== 0) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+                    const id = `ann-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+                    const stroke = {
+                      id,
+                      tool: annotateTool,
+                      color: annotateColor,
+                      width: annotateWidth,
+                      points: [[x, y] as [number, number]],
+                      lastEmitAt: 0
+                    };
+                    activeStrokeRef.current = stroke;
+                    annotationsRef.current.push({
+                      id: stroke.id,
+                      tool: stroke.tool,
+                      color: stroke.color,
+                      width: stroke.width,
+                      points: stroke.points
+                    });
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    redrawAnnotations();
+                  }}
+                  onPointerMove={(e) => {
+                    const st = activeStrokeRef.current;
+                    if (!st) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+                    if (st.tool === 'pen') {
+                      if (st.points.length < 512) st.points.push([x, y]);
+                    } else {
+                      st.points = [st.points[0], [x, y]];
+                    }
+                    redrawAnnotations();
+                    const now = Date.now();
+                    if (now - st.lastEmitAt >= 40) {
+                      st.lastEmitAt = now;
+                      sendMediaControl({
+                        type: 'media_annotate',
+                        action: st.tool === 'pen' ? 'stroke' : 'shape',
+                        id: st.id,
+                        tool: st.tool,
+                        color: st.color,
+                        width: st.width,
+                        points: st.points,
+                        final: false
+                      });
+                    }
+                  }}
+                  onPointerUp={() => {
+                    const st = activeStrokeRef.current;
+                    if (!st) return;
+                    activeStrokeRef.current = null;
+                    sendMediaControl({
+                      type: 'media_annotate',
+                      action: st.tool === 'pen' ? 'stroke' : 'shape',
+                      id: st.id,
+                      tool: st.tool,
+                      color: st.color,
+                      width: st.width,
+                      points: st.points,
+                      final: true
+                    });
+                  }}
+                />
                 <canvas
                   ref={canvasRef}
                   tabIndex={0}
@@ -3685,42 +4067,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               {statusBanner}
             </div>
           )}
-
-          {/* Honest Session & Relay Status Bar */}
-          <div
-            style={{
-              background: 'var(--surface-elevated)',
-              borderTop: '1px solid var(--glass-border)',
-              padding: '6px 16px',
-              fontSize: '0.72rem',
-              color: 'var(--text-muted)',
-              display: 'flex',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '12px',
-              alignItems: 'center'
-            }}
-          >
-            <div style={{ display: 'flex', gap: '14px', alignItems: 'center', flexWrap: 'wrap' }}>
-              <span>OS: <strong style={{ color: 'var(--primary)' }}>{formatOsLabel(device.os_type)}</strong></span>
-              <span>Mode: <strong>{formatRemoteModeLabel(isReadOnlyMode && activeMode === 'kvm' ? 'view_only' : activeMode)}</strong></span>
-              <span>Isolation: <strong style={{ color: activeMode === 'ghost' ? 'var(--secondary)' : 'var(--accent-success)' }}>{sessionDescriptor?.sessionIsolation || 'Active'}</strong></span>
-            </div>
-            <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
-              <span>
-                Connection:{' '}
-                <strong style={{ color: liveStreamActive ? 'var(--accent-success)' : 'var(--accent-warning)' }}>
-                  {activeMode === 'amt_kvm'
-                    ? 'Intel vPro Hardware KVM'
-                    : activeMode === 'amt_sol'
-                      ? 'Intel vPro Serial Console'
-                      : isNativeWss
-                        ? 'Direct Connection'
-                        : 'Disconnected'}
-                </strong>
-              </span>
-            </div>
-          </div>
         </div>
       </div>
 

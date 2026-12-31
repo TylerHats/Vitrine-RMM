@@ -79,7 +79,7 @@ class WinMediaSessionManager {
 
   std::string activeSessionId;
   std::string mode = "interactive";
-  volatile LONG targetFps = 12;
+  volatile LONG targetFps = 30;
   volatile LONG targetMaxWidth = 1920;
   volatile LONG jpegQuality = 75;
   volatile LONG activeMonitorIndex = 0;
@@ -98,10 +98,249 @@ class WinMediaSessionManager {
     if (id == 3) return "av1";
     return "jpeg";
   }
+  volatile LONG lockFps = 0;
   volatile LONG forceH264Keyframe = 0;
   volatile LONG showRemoteCursor = 1;
   vitrine_h264::WinH264Encoder h264Enc;
   vitrine_privacy::WinPrivacyController privacyCtl;
+
+  struct AnnotationItem {
+    std::string id;
+    std::string tool; // pen, arrow, rect, circle
+    COLORREF color = RGB(239, 68, 68);
+    int width = 4;
+    std::vector<std::pair<double, double>> points;
+  };
+  CRITICAL_SECTION annCs{};
+  bool annCsInit = false;
+  std::vector<AnnotationItem> annotations;
+  HWND hAnnWnd = nullptr;
+  HANDLE hAnnThread = nullptr;
+  volatile LONG annStopFlag = 0;
+  int annLeft = 0, annTop = 0, annW = 1920, annH = 1080;
+
+  static COLORREF parseHexColor(const std::string& hex) {
+    auto hexNib = [](char c) -> int {
+      if (c >= '0' && c <= '9') return c - '0';
+      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+      if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+      return -1;
+    };
+    if (hex.size() == 7 && hex[0] == '#') {
+      int r1 = hexNib(hex[1]), r2 = hexNib(hex[2]);
+      int g1 = hexNib(hex[3]), g2 = hexNib(hex[4]);
+      int b1 = hexNib(hex[5]), b2 = hexNib(hex[6]);
+      if (r1 >= 0 && r2 >= 0 && g1 >= 0 && g2 >= 0 && b1 >= 0 && b2 >= 0) {
+        unsigned int r = static_cast<unsigned int>((r1 << 4) | r2);
+        unsigned int g = static_cast<unsigned int>((g1 << 4) | g2);
+        unsigned int b = static_cast<unsigned int>((b1 << 4) | b2);
+        if (r == 1 && g == 2 && b == 3) b = 4; // avoid chroma-key collision
+        return RGB(r, g, b);
+      }
+    }
+    return RGB(239, 68, 68);
+  }
+
+  static LRESULT CALLBACK annWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_PAINT) {
+      auto* self = reinterpret_cast<WinMediaSessionManager*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+      PAINTSTRUCT ps{};
+      HDC hdc = BeginPaint(hWnd, &ps);
+      RECT rc{};
+      GetClientRect(hWnd, &rc);
+      HBRUSH keyBrush = CreateSolidBrush(RGB(1, 2, 3));
+      FillRect(hdc, &rc, keyBrush);
+      DeleteObject(keyBrush);
+      if (self && self->annCsInit) {
+        int cw = std::max(1, static_cast<int>(rc.right - rc.left));
+        int ch = std::max(1, static_cast<int>(rc.bottom - rc.top));
+        EnterCriticalSection(&self->annCs);
+        for (const auto& item : self->annotations) {
+          if (item.points.empty()) continue;
+          HPEN pen = CreatePen(PS_SOLID, std::max(1, item.width), item.color);
+          HGDIOBJ oldPen = SelectObject(hdc, pen);
+          HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+          int x1 = static_cast<int>(item.points.front().first * cw);
+          int y1 = static_cast<int>(item.points.front().second * ch);
+          int x2 = static_cast<int>(item.points.back().first * cw);
+          int y2 = static_cast<int>(item.points.back().second * ch);
+          if (item.tool == "rect") {
+            Rectangle(hdc, std::min(x1, x2), std::min(y1, y2), std::max(x1, x2), std::max(y1, y2));
+          } else if (item.tool == "circle") {
+            Ellipse(hdc, std::min(x1, x2), std::min(y1, y2), std::max(x1, x2), std::max(y1, y2));
+          } else if (item.tool == "arrow") {
+            MoveToEx(hdc, x1, y1, nullptr);
+            LineTo(hdc, x2, y2);
+            double dx = static_cast<double>(x2 - x1);
+            double dy = static_cast<double>(y2 - y1);
+            double d2 = dx * dx + dy * dy;
+            if (d2 > 1.0) {
+              double len = d2;
+              for (int k = 0; k < 8; ++k) len = 0.5 * (len + d2 / len);
+              double ux = dx / len;
+              double uy = dy / len;
+              double headLen = std::max(14.0, item.width * 3.5);
+              double side = headLen * 0.5;
+              double bx = x2 - ux * headLen;
+              double by = y2 - uy * headLen;
+              POINT tri[3];
+              tri[0] = { x2, y2 };
+              tri[1] = { static_cast<LONG>(bx - uy * side), static_cast<LONG>(by + ux * side) };
+              tri[2] = { static_cast<LONG>(bx + uy * side), static_cast<LONG>(by - ux * side) };
+              HBRUSH fbr = CreateSolidBrush(item.color);
+              HGDIOBJ prevB = SelectObject(hdc, fbr);
+              Polygon(hdc, tri, 3);
+              SelectObject(hdc, prevB);
+              DeleteObject(fbr);
+            }
+          } else {
+            MoveToEx(hdc, x1, y1, nullptr);
+            for (size_t i = 1; i < item.points.size(); ++i) {
+              LineTo(hdc, static_cast<int>(item.points[i].first * cw), static_cast<int>(item.points[i].second * ch));
+            }
+          }
+          SelectObject(hdc, oldBrush);
+          SelectObject(hdc, oldPen);
+          DeleteObject(pen);
+        }
+        LeaveCriticalSection(&self->annCs);
+      }
+      EndPaint(hWnd, &ps);
+      return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wp, lp);
+  }
+
+  static DWORD WINAPI annThreadProc(LPVOID param) {
+    auto* self = static_cast<WinMediaSessionManager*>(param);
+    if (!self) return 0;
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = annWndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"VitrineAnnotateOverlay";
+    RegisterClassW(&wc);
+    HWND hw = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        wc.lpszClassName, L"", WS_POPUP,
+        self->annLeft, self->annTop, self->annW, self->annH,
+        nullptr, nullptr, wc.hInstance, nullptr);
+    if (!hw) return 0;
+    SetWindowLongPtrW(hw, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    SetLayeredWindowAttributes(hw, RGB(1, 2, 3), 0, LWA_COLORKEY);
+    self->hAnnWnd = hw;
+    ShowWindow(hw, SW_SHOWNOACTIVATE);
+    MSG m{};
+    while (InterlockedCompareExchange(&self->annStopFlag, 0, 0) == 0) {
+      while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+        if (m.message == WM_QUIT) break;
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+      }
+      if (m.message == WM_QUIT) break;
+      Sleep(16);
+    }
+    self->hAnnWnd = nullptr;
+    DestroyWindow(hw);
+    return 0;
+  }
+
+  void ensureAnnOverlay() {
+    if (!annCsInit) {
+      InitializeCriticalSection(&annCs);
+      annCsInit = true;
+    }
+    if (hAnnThread && hAnnWnd && IsWindow(hAnnWnd)) return;
+    if (hAnnThread) {
+      InterlockedExchange(&annStopFlag, 1);
+      WaitForSingleObject(hAnnThread, 1000);
+      CloseHandle(hAnnThread);
+      hAnnThread = nullptr;
+    }
+    InterlockedExchange(&annStopFlag, 0);
+    EnterCriticalSection(&inputGeomCs);
+    annLeft = sharedSrcLeft;
+    annTop = sharedSrcTop;
+    annW = std::max(64, sharedSrcW);
+    annH = std::max(64, sharedSrcH);
+    LeaveCriticalSection(&inputGeomCs);
+    hAnnThread = CreateThread(nullptr, 0, annThreadProc, this, 0, nullptr);
+  }
+
+  void stopAnnOverlay() {
+    if (hAnnThread) {
+      InterlockedExchange(&annStopFlag, 1);
+      WaitForSingleObject(hAnnThread, 1500);
+      CloseHandle(hAnnThread);
+      hAnnThread = nullptr;
+    }
+    hAnnWnd = nullptr;
+    if (annCsInit) {
+      EnterCriticalSection(&annCs);
+      annotations.clear();
+      LeaveCriticalSection(&annCs);
+    }
+  }
+
+  void handleAnnotateMsg(const JsonVal& msg) {
+    if (!annCsInit) {
+      InitializeCriticalSection(&annCs);
+      annCsInit = true;
+    }
+    std::string act = toLowerAscii(msg.getStr("action"));
+    if (act == "clear") {
+      EnterCriticalSection(&annCs);
+      annotations.clear();
+      LeaveCriticalSection(&annCs);
+      stopAnnOverlay();
+      return;
+    }
+    if (act == "undo") {
+      EnterCriticalSection(&annCs);
+      if (!annotations.empty()) annotations.pop_back();
+      bool empty = annotations.empty();
+      LeaveCriticalSection(&annCs);
+      if (empty) {
+        stopAnnOverlay();
+      } else if (hAnnWnd && IsWindow(hAnnWnd)) {
+        InvalidateRect(hAnnWnd, nullptr, TRUE);
+      }
+      return;
+    }
+    if (act == "stroke" || act == "shape") {
+      const JsonVal* pts = msg.get("points");
+      if (!pts || pts->type != JsonVal::J_ARR || pts->arrVal.empty()) return;
+      AnnotationItem item;
+      item.id = msg.getStr("id");
+      item.tool = toLowerAscii(msg.getStr("tool", "pen"));
+      item.color = parseHexColor(msg.getStr("color", "#ef4444"));
+      item.width = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(24, msg.getInt("width", 4))));
+      for (const auto& pv : pts->arrVal) {
+        if (pv.type != JsonVal::J_ARR || pv.arrVal.size() < 2) continue;
+        double x = (pv.arrVal[0].type == JsonVal::J_NUM) ? pv.arrVal[0].numVal : 0.0;
+        double y = (pv.arrVal[1].type == JsonVal::J_NUM) ? pv.arrVal[1].numVal : 0.0;
+        item.points.emplace_back(std::clamp(x, 0.0, 1.0), std::clamp(y, 0.0, 1.0));
+      }
+      if (item.points.empty()) return;
+      EnterCriticalSection(&annCs);
+      bool replaced = false;
+      for (auto& ex : annotations) {
+        if (!item.id.empty() && ex.id == item.id) {
+          ex = item;
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) {
+        annotations.push_back(std::move(item));
+        if (annotations.size() > 200) annotations.erase(annotations.begin());
+      }
+      LeaveCriticalSection(&annCs);
+      ensureAnnOverlay();
+      if (hAnnWnd && IsWindow(hAnnWnd)) {
+        InvalidateRect(hAnnWnd, nullptr, TRUE);
+      }
+    }
+  }
 
   HDESK hGhostDesk = nullptr;
   HANDLE hGhostJob = nullptr;
@@ -568,9 +807,10 @@ class WinMediaSessionManager {
     if (activeSessionId.empty()) return;
 
     mode = msg.getStr("mode", "interactive");
-    InterlockedExchange(&targetFps, static_cast<LONG>(std::max<int64_t>(2, std::min<int64_t>(30, msg.getInt("fps", 12)))));
+    InterlockedExchange(&targetFps, static_cast<LONG>(std::max<int64_t>(2, std::min<int64_t>(60, msg.getInt("fps", 30)))));
     InterlockedExchange(&targetMaxWidth, static_cast<LONG>(std::max<int64_t>(640, std::min<int64_t>(3840, msg.getInt("maxWidth", 1920)))));
     InterlockedExchange(&jpegQuality, static_cast<LONG>(std::max<int64_t>(30, std::min<int64_t>(95, msg.getInt("quality", 75)))));
+    InterlockedExchange(&lockFps, msg.getBool("lockFps", false) ? 1L : 0L);
     InterlockedExchange(&activeMonitorIndex, static_cast<LONG>(std::max<int64_t>(-1, std::min<int64_t>(32, msg.getInt("monitorIndex", 0)))));
     InterlockedExchange(&showRemoteCursor, msg.getBool("showRemoteCursor", true) ? 1L : 0L);
     InterlockedExchange(&monitorStatusDirty, 0);
@@ -733,8 +973,9 @@ class WinMediaSessionManager {
         LONG curFps = InterlockedCompareExchange(&targetFps, 0, 0);
         LONG curMaxW = InterlockedCompareExchange(&targetMaxWidth, 0, 0);
         InterlockedExchange(&jpegQuality, static_cast<LONG>(std::max<int64_t>(30, std::min<int64_t>(95, msg.getInt("quality", curQ)))));
-        InterlockedExchange(&targetFps, static_cast<LONG>(std::max<int64_t>(2, std::min<int64_t>(30, msg.getInt("fps", curFps)))));
+        InterlockedExchange(&targetFps, static_cast<LONG>(std::max<int64_t>(2, std::min<int64_t>(60, msg.getInt("fps", curFps)))));
         InterlockedExchange(&targetMaxWidth, static_cast<LONG>(std::max<int64_t>(640, std::min<int64_t>(3840, msg.getInt("maxWidth", curMaxW)))));
+        if (msg.get("lockFps")) InterlockedExchange(&lockFps, msg.getBool("lockFps", false) ? 1L : 0L);
       } else if (mtype == "select_monitor") {
         int monIdx = static_cast<int>(std::max<int64_t>(-1, std::min<int64_t>(32, msg.getInt("monitorIndex", 0))));
         InterlockedExchange(&activeMonitorIndex, static_cast<LONG>(monIdx));
@@ -748,7 +989,7 @@ class WinMediaSessionManager {
       } else if (mtype == "set_cursor_options") {
         InterlockedExchange(&showRemoteCursor, msg.getBool("showRemoteCursor", true) ? 1L : 0L);
         InterlockedExchange(&forceKeyFrame, 1);
-      } else if (mtype == "set_privacy_mode") {
+      } else if (mtype == "set_privacy_mode" || mtype == "media_annotate") {
         // Forwarded intact to Session 1 helper over hPipeDn
       }
       std::string fwd = serializeJson(msg);
@@ -824,10 +1065,15 @@ class WinMediaSessionManager {
       int fps = static_cast<int>(msg.getInt("fps", curFps));
       int mw = static_cast<int>(msg.getInt("maxWidth", curMaxW));
       InterlockedExchange(&jpegQuality, static_cast<LONG>(std::max(30, std::min(95, q))));
-      InterlockedExchange(&targetFps, static_cast<LONG>(std::max(2, std::min(30, fps))));
+      InterlockedExchange(&targetFps, static_cast<LONG>(std::max(2, std::min(60, fps))));
       InterlockedExchange(&targetMaxWidth, static_cast<LONG>(std::max(640, std::min(3840, mw))));
+      if (msg.get("lockFps")) InterlockedExchange(&lockFps, msg.getBool("lockFps", false) ? 1L : 0L);
       InterlockedExchange(&forceKeyFrame, 1);
       if (hWakeEvent) SetEvent(hWakeEvent);
+      return;
+    }
+    if (mtype == "media_annotate") {
+      handleAnnotateMsg(msg);
       return;
     }
     if (mtype == "select_monitor") {
@@ -1850,17 +2096,13 @@ class WinMediaSessionManager {
     if (!bgra || w <= 0 || h <= 0 || stride < w * 4) return 0;
     uint64_t hash = 14695981039346656037ULL;
     const size_t rowBytes = static_cast<size_t>(w) * 4u;
-    for (int y = 0; y < h; ++y) {
+    for (int y = 0; y < h; y += 4) {
       const uint8_t* row = bgra + static_cast<size_t>(y) * static_cast<size_t>(stride);
       size_t i = 0;
-      for (; i + 8 <= rowBytes; i += 8) {
+      for (; i + 8 <= rowBytes; i += 16) {
         uint64_t v = 0;
         std::memcpy(&v, row + i, 8);
         hash ^= v;
-        hash *= 1099511628211ULL;
-      }
-      for (; i < rowBytes; ++i) {
-        hash ^= row[i];
         hash *= 1099511628211ULL;
       }
     }
@@ -1874,7 +2116,9 @@ class WinMediaSessionManager {
     uint64_t nowTick = GetTickCount64();
     uint64_t frameHash = hashBgraFrameFast(bgra, w, h, stride);
     bool forceKey = (InterlockedExchange(&forceKeyFrame, 0) != 0);
+    bool cfrLocked = (InterlockedCompareExchange(&lockFps, 0, 0) != 0);
     if (!forceKey &&
+        !cfrLocked &&
         frameHash != 0 &&
         frameHash == lastFrameHash &&
         w == lastHashW &&
@@ -1903,7 +2147,7 @@ class WinMediaSessionManager {
       int meanBps = std::clamp(static_cast<int>(baseMean * areaScale), 350000, 7500000);
       int peakBps = std::clamp(static_cast<int>(meanBps * 2.2), meanBps + 300000, 12000000);
       std::vector<vitrine_h264::EncodedH264Sample> samples;
-      if (h264Enc.encodeBgra(bgra, w, h, stride, fps, meanBps, forceH264Kf, samples, peakBps)) {
+      if (h264Enc.encodeBgra(bgra, w, h, stride, fps, meanBps, forceH264Kf, samples, peakBps, nowTick)) {
         if (!samples.empty()) {
           lastFrameHash = frameHash;
           lastHashW = w;
@@ -1916,7 +2160,9 @@ class WinMediaSessionManager {
           for (size_t sIdx = 0; sIdx < samples.size(); ++sIdx) {
             const auto& smp = samples[sIdx];
             if (smp.annexB.empty()) continue;
-            uint32_t tsMs = static_cast<uint32_t>((nowTick + sIdx) & 0xFFFFFFFFULL);
+            uint32_t tsMs = smp.ptsMs != 0
+                ? smp.ptsMs
+                : static_cast<uint32_t>((nowTick + sIdx) & 0xFFFFFFFFULL);
             std::vector<uint8_t> pkt;
             pkt.reserve(15 + sidLen + smp.annexB.size());
             pkt.push_back('V'); pkt.push_back('M'); pkt.push_back('F'); pkt.push_back('2');
@@ -2343,11 +2589,10 @@ class WinMediaSessionManager {
         if (desktopDc && ensureDib(outW, outH)) {
           BOOL bltOk = FALSE;
           if (outW == srcW && outH == srcH) {
-            bltOk = BitBlt(memDc, 0, 0, outW, outH, desktopDc, srcLeft, srcTop, SRCCOPY | CAPTUREBLT);
+            bltOk = BitBlt(memDc, 0, 0, outW, outH, desktopDc, srcLeft, srcTop, SRCCOPY);
           } else {
-            SetStretchBltMode(memDc, HALFTONE);
-            SetBrushOrgEx(memDc, 0, 0, nullptr);
-            bltOk = StretchBlt(memDc, 0, 0, outW, outH, desktopDc, srcLeft, srcTop, srcW, srcH, SRCCOPY | CAPTUREBLT);
+            SetStretchBltMode(memDc, COLORONCOLOR);
+            bltOk = StretchBlt(memDc, 0, 0, outW, outH, desktopDc, srcLeft, srcTop, srcW, srcH, SRCCOPY);
           }
           if (!bltOk) {
             ReleaseDC(nullptr, desktopDc);
@@ -2541,15 +2786,12 @@ class WinMediaSessionManager {
         uint64_t nowW = GetTickCount64();
         if (nowW >= nextCaptureTick) break;
         DWORD rem = static_cast<DWORD>(nextCaptureTick - nowW);
-        bool wokeEarly = waitForStopOrWake(rem);
-        if (wokeEarly && !isGhost) {
-          uint64_t quickTick = GetTickCount64() + 12ULL;
-          if (quickTick < nextCaptureTick) nextCaptureTick = quickTick;
-        } else if (wokeEarly && isGhost) {
-          break;
-        }
+        // Strictly pace capture to targetFps in both Interactive and Ghost sessions
+        sleepInterruptible(rem);
       }
     }
+
+    stopAnnOverlay();
 
     InterlockedExchange(&stopFlag, 1);
     if (hStopEvent) SetEvent(hStopEvent);
@@ -2895,7 +3137,7 @@ class WinMediaSessionManager {
     WinMediaSessionManager mgr;
     mgr.activeSessionId = sid;
     mgr.mode = modeStr.empty() ? "interactive" : modeStr;
-    InterlockedExchange(&mgr.targetFps, static_cast<LONG>(std::max(2, std::min(30, fps))));
+    InterlockedExchange(&mgr.targetFps, static_cast<LONG>(std::max(2, std::min(60, fps))));
     InterlockedExchange(&mgr.targetMaxWidth, static_cast<LONG>(std::max(640, std::min(3840, maxW))));
     InterlockedExchange(&mgr.jpegQuality, static_cast<LONG>(std::max(30, std::min(95, qual))));
     InterlockedExchange(&mgr.activeMonitorIndex, static_cast<LONG>(std::max(-1, std::min(32, monIdx))));

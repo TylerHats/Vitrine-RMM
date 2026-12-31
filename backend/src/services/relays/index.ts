@@ -111,7 +111,7 @@ export interface ResolvedRelayCandidate {
   hostname?: string;
   osType?: string;
   ipAddress?: string;
-  slot: 'explicit' | 'site_primary' | 'site_fallback' | 'tenant_primary' | 'tenant_fallback' | 'none';
+  slot: 'explicit' | 'site_primary' | 'site_fallback' | 'tenant_primary' | 'tenant_fallback' | 'auto_online' | 'none';
   online: boolean;
   wsConnected: boolean;
   failoverUsed: boolean;
@@ -121,11 +121,14 @@ export interface ResolvedRelayCandidate {
 /**
  * Resolve the best online relay agent for a site/client/explicit override using
  * deterministic precedence: explicit -> site primary -> site fallback -> tenant primary -> tenant fallback.
+ * When `allowAutoFallback` is true and no explicit/configured relay is online, selects the best
+ * online non-QuickSupport agent in scope (preferring WSS-connected server/infrastructure roles).
  */
 export function resolveActiveRelayForScope(params: {
   tenantId?: string | null;
   siteId?: string | null;
   explicitRelayDeviceId?: string | null;
+  allowAutoFallback?: boolean;
 }): ResolvedRelayCandidate {
   const candidates: Array<{ id: string; slot: ResolvedRelayCandidate['slot'] }> = [];
 
@@ -192,6 +195,48 @@ export function resolveActiveRelayForScope(params: {
       };
     }
     offlineRelays.push({ id: dev.id, hostname: dev.hostname || cand.id, slot: cand.slot });
+  }
+
+  if (params.allowAutoFallback && !params.explicitRelayDeviceId) {
+    const autoRows = db
+      .prepare(
+        `SELECT id, tenant_id, hostname, os_type, ip_address, status, device_role, lifecycle_state
+         FROM devices
+         WHERE COALESCE(lifecycle_state, 'active') = 'active'
+           AND LOWER(COALESCE(device_role, '')) != 'quicksupport'
+           AND (? IS NULL OR tenant_id = ?)`
+      )
+      .all(effectiveTenantId, effectiveTenantId) as any[];
+    const onlineAuto = autoRows
+      .map((d) => ({ d, ws: agentSocketHub.isConnected(d.id) }))
+      .filter(({ d, ws }) => ws || d.status === 'online');
+    if (onlineAuto.length > 0) {
+      const roleRank = (roleRaw: unknown): number => {
+        const r = String(roleRaw || '').toLowerCase();
+        if (r === 'domain controller') return 0;
+        if (r === 'hypervisor') return 1;
+        if (r === 'server' || r === 'virtual server') return 2;
+        return 3;
+      };
+      onlineAuto.sort((a, b) => {
+        if (a.ws !== b.ws) return a.ws ? -1 : 1;
+        const rr = roleRank(a.d.device_role) - roleRank(b.d.device_role);
+        if (rr !== 0) return rr;
+        return String(a.d.hostname || '').localeCompare(String(b.d.hostname || ''));
+      });
+      const best = onlineAuto[0];
+      return {
+        relayDeviceId: best.d.id,
+        hostname: best.d.hostname,
+        osType: best.d.os_type,
+        ipAddress: best.d.ip_address,
+        slot: 'auto_online',
+        online: true,
+        wsConnected: best.ws,
+        failoverUsed: offlineRelays.length > 0,
+        offlineRelays
+      };
+    }
   }
 
   return {
@@ -293,12 +338,21 @@ export function setSiteRelays(
   };
 }
 
-export function listRelayConfiguration(allowedTenants: string[] | null) {
+export function listRelayConfiguration(allowedTenants: string[] | null, filterTenantId?: string | null) {
+  const cleanFilter = filterTenantId && filterTenantId.trim() && filterTenantId.trim() !== 'all' ? filterTenantId.trim() : null;
+  const effectiveAllowed: string[] | null = cleanFilter
+    ? allowedTenants === null
+      ? [cleanFilter]
+      : allowedTenants.includes(cleanFilter)
+        ? [cleanFilter]
+        : []
+    : allowedTenants;
+
   const tenants = (db.prepare('SELECT * FROM tenants ORDER BY name ASC').all() as any[]).filter(
-    (t) => allowedTenants === null || allowedTenants.includes(t.id)
+    (t) => effectiveAllowed === null || effectiveAllowed.includes(t.id)
   );
   const sites = (db.prepare('SELECT * FROM sites ORDER BY name ASC').all() as any[]).filter(
-    (s) => allowedTenants === null || allowedTenants.includes(s.tenant_id)
+    (s) => effectiveAllowed === null || effectiveAllowed.includes(s.tenant_id)
   );
   const devices = (
     db
@@ -306,7 +360,7 @@ export function listRelayConfiguration(allowedTenants: string[] | null) {
         "SELECT id, tenant_id, site_id, hostname, os_type, ip_address, status, lifecycle_state FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active' ORDER BY status DESC, hostname ASC"
       )
       .all() as any[]
-  ).filter((d) => allowedTenants === null || allowedTenants.includes(d.tenant_id));
+  ).filter((d) => effectiveAllowed === null || effectiveAllowed.includes(d.tenant_id));
 
   const devMap = new Map<string, any>();
   for (const d of devices) {

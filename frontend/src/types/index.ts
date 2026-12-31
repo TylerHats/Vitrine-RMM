@@ -219,6 +219,7 @@ export interface Policy {
   consent_skip_roles_json?: string | null;
   consent_skip_roles?: string[];
   auto_lock_on_disconnect?: number | boolean;
+  chat_archive_min_role?: string;
   patch_schedule: string;
   patch_reboot_enforcement: string;
   self_healing_enabled: number;
@@ -1500,6 +1501,32 @@ export interface UpdaterStatus {
 
 
 
+export interface UserPreferences {
+  themeMode: 'system' | 'dark' | 'light';
+  remoteQualityMaxWidth: 3840 | 1920 | 1280;
+  remoteQualityLevel: 90 | 80 | 75 | 55;
+  remoteFps: 60 | 30 | 15 | 8 | 4;
+  remoteLockFps: boolean;
+  remoteCodec: 'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg';
+  remoteCursorStyle: 'crosshair' | 'arrow' | 'dot' | 'none';
+  remoteShowRemoteCursor: boolean;
+  remoteAutoLockDefault: 'policy' | 'on' | 'off';
+}
+
+export interface ChatArchiveSummary {
+  id: string;
+  device_id: string;
+  cleared_by: string;
+  cleared_at: string;
+  started_at: string | null;
+  ended_at: string | null;
+  message_count: number;
+}
+
+export interface ChatArchiveDetail extends ChatArchiveSummary {
+  messages: ChatMessage[];
+}
+
 export interface AuthUser {
   id: string;
   username: string;
@@ -1511,6 +1538,7 @@ export interface AuthUser {
   custom_role_id?: string | null;
   custom_role_name?: string | null;
   permissions?: string[];
+  preferences?: UserPreferences;
 }
 
 export interface AuthStatusResponse {
@@ -1891,10 +1919,15 @@ export interface DeviceHardwareDetails {
     physicalDisks: Array<{
       name?: string;
       model?: string;
+      manufacturer?: string;
+      serialNumber?: string;
+      firmwareVersion?: string;
       sizeGb?: number;
       interfaceType?: string;
+      busType?: string;
       mediaType?: string;
       status?: string;
+      operationalStatus?: string;
     }>;
     volumes: Array<{
       mount?: string;
@@ -1903,6 +1936,10 @@ export interface DeviceHardwareDetails {
       totalGb?: number;
       freeGb?: number;
       usedPct?: number;
+      bitlockerStatus?: string;
+      protectionStatus?: string;
+      encryptionPercentage?: number | null;
+      hasRecoveryKey?: boolean;
     }>;
   };
   gpus: Array<{

@@ -66,7 +66,7 @@ if (-not $pk) {
 }
 $out.osProductKey = [string]$pk
 
-# 2. Physical Disk SMART Telemetry
+# 2. Physical Disk SMART Telemetry (with serial, firmware, bus/interface, wear & errors)
 $smartList = @()
 try {
   Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
@@ -75,11 +75,17 @@ try {
     $szGb = 0.0
     try { if ($_.Size) { $szGb = [math]::Round(([double]$_.Size / 1GB), 1) } } catch {}
     $smartList += @{
+      deviceId = [string]$_.DeviceId
       model = [string]$_.FriendlyName
+      manufacturer = ([string]$_.Manufacturer).Trim()
+      serialNumber = ([string]$_.SerialNumber).Trim()
+      firmwareVersion = ([string]$_.FirmwareVersion).Trim()
       mediaType = [string]$_.MediaType
       busType = [string]$_.BusType
       health = [string]$_.HealthStatus
+      operationalStatus = (@($_.OperationalStatus) -join ', ')
       sizeGb = $szGb
+      spindleSpeed = if ($_.SpindleSpeed -ne $null -and [int]$_.SpindleSpeed -gt 0) { [int]$_.SpindleSpeed } else { $null }
       temperatureC = if ($rel -and $rel.Temperature -ne $null) { [int]$rel.Temperature } else { $null }
       wearPct = if ($rel -and $rel.Wear -ne $null) { [int]$rel.Wear } else { $null }
       powerOnHours = if ($rel -and $rel.PowerOnHours -ne $null) { [long]$rel.PowerOnHours } else { $null }
@@ -89,6 +95,31 @@ try {
   }
 } catch {}
 $out.smart = $smartList
+
+# 2b. Per-Volume BitLocker Protection Status & Recovery Key Escrow Map
+$blVolStatus = @()
+$blKeys = @{}
+try {
+  Get-BitLockerVolume -ErrorAction SilentlyContinue | ForEach-Object {
+    $mp = ([string]$_.MountPoint).Trim().TrimEnd('\\').ToUpper()
+    if (-not $mp) { return }
+    $vs = [string]$_.VolumeStatus
+    $ps = [string]$_.ProtectionStatus
+    $pct = if ($_.EncryptionPercentage -ne $null) { [int]$_.EncryptionPercentage } else { $null }
+    $rk = ($_.KeyProtector | Where-Object { $_.KeyProtectorType -eq 'RecoveryPassword' } | Select-Object -First 1).RecoveryPassword
+    if ($rk) { $blKeys[$mp] = [string]$rk }
+    $st = if ($ps -eq 'On') { 'Encrypted' } elseif ($vs -match 'EncryptionInProgress') { 'Encrypting' } elseif ($vs -match 'DecryptionInProgress') { 'Decrypting' } elseif ($pct -gt 0 -and $ps -eq 'Off') { 'Encrypted (Suspended)' } else { 'Not Encrypted' }
+    $blVolStatus += @{
+      mount = $mp
+      bitlockerStatus = $st
+      protectionStatus = if ($ps) { $ps } else { 'Unknown' }
+      encryptionPercentage = $pct
+      hasRecoveryKey = [bool]$rk
+    }
+  }
+} catch {}
+$out.bitlockerVolumes = $blVolStatus
+$out.bitlockerRecoveryKeys = $blKeys
 
 # 3. OEM Hardware Drivers
 $drvList = @()
@@ -264,6 +295,9 @@ try:
           size_b = node.get("size_in_bytes")
           out["smart"].append({
             "model": str(model).strip(),
+            "serialNumber": str(node.get("device_serial") or "").strip(),
+            "firmwareVersion": str(node.get("device_revision") or "").strip(),
+            "busType": str(node.get("device_protocol") or "").strip(),
             "mediaType": "nvme" if "nvme" in str(node.get("device_protocol", "")).lower() or "ssd" in str(node.get("medium_type", "")).lower() else "disk",
             "health": map_smart_status(node.get("smart_status")),
             "sizeGb": round(float(size_b) / (1024**3), 1) if isinstance(size_b, (int, float)) else None,
@@ -369,6 +403,9 @@ if shutil.which("smartctl"):
           health = "Unknown"
         out["smart"].append({
           "model": d.get("model_name") or dev,
+          "serialNumber": str(d.get("serial_number") or "").strip(),
+          "firmwareVersion": str(d.get("firmware_version") or "").strip(),
+          "busType": str(d.get("device", {}).get("protocol") or d.get("device", {}).get("type") or "").strip(),
           "mediaType": d.get("device", {}).get("type", "disk"),
           "health": health,
           "temperatureC": d.get("temperature", {}).get("current"),
@@ -379,7 +416,7 @@ if shutil.which("smartctl"):
   except Exception: pass
 if not out["smart"] and shutil.which("lsblk"):
   try:
-    lb = subprocess.check_output(["lsblk", "-d", "-b", "-J", "-o", "NAME,MODEL,TRAN,SIZE,STATE,ROTA"], stderr=subprocess.DEVNULL, text=True)
+    lb = subprocess.check_output(["lsblk", "-d", "-b", "-J", "-o", "NAME,MODEL,SERIAL,REV,TRAN,SIZE,STATE,ROTA"], stderr=subprocess.DEVNULL, text=True)
     for bd in json.loads(lb).get("blockdevices", []):
       name = str(bd.get("name") or "")
       if not name or name.startswith(("loop", "ram", "sr", "dm-")): continue
@@ -389,6 +426,9 @@ if not out["smart"] and shutil.which("lsblk"):
       sz = bd.get("size")
       out["smart"].append({
         "model": str(bd.get("model") or name).strip(),
+        "serialNumber": str(bd.get("serial") or "").strip(),
+        "firmwareVersion": str(bd.get("rev") or "").strip(),
+        "busType": tran.upper() if tran else "",
         "mediaType": tran or ("disk" if bd.get("rota") else "ssd"),
         "health": health,
         "sizeGb": round(float(sz) / (1024**3), 1) if isinstance(sz, (int, float)) else None,
@@ -539,9 +579,59 @@ PY`;
 
   const smartJson = smartArr.length > 0 ? JSON.stringify(smartArr.slice(0, 24)) : null;
 
+  // Per-volume BitLocker encryption status (no plaintext keys stored in hardware_details_json)
+  const blVolArr = Array.isArray(parsed.bitlockerVolumes) ? parsed.bitlockerVolumes : [];
+  const rawBlKeys =
+    parsed.bitlockerRecoveryKeys && typeof parsed.bitlockerRecoveryKeys === 'object'
+      ? Object.entries(parsed.bitlockerRecoveryKeys).reduce<Record<string, string>>((acc, [mp, kv]) => {
+          const cleanMp = String(mp || '').trim().toUpperCase();
+          const cleanKey = String(kv || '').trim();
+          if (cleanMp && cleanKey.length >= 8) acc[cleanMp] = cleanKey;
+          return acc;
+        }, {})
+      : {};
+  const encBlKey =
+    Object.keys(rawBlKeys).length > 0
+      ? encryptVaultSecret(JSON.stringify({ __volumes: rawBlKeys }))
+      : null;
+
+  let mergedHwJson: string | null = null;
+  if (blVolArr.length > 0) {
+    try {
+      const existingHw = JSON.parse(String(dev.hardware_details_json || '{}'));
+      const blByMount = new Map<string, any>();
+      for (const bv of blVolArr) {
+        const mp = String(bv?.mount || '').trim().toUpperCase();
+        if (mp) blByMount.set(mp, bv);
+      }
+      const existingVols = Array.isArray(existingHw?.storage?.volumes) ? existingHw.storage.volumes : [];
+      if (existingVols.length > 0) {
+        const nextVols = existingVols.map((v: any) => {
+          const mp = String(v?.mount || '').trim().toUpperCase();
+          const bl = blByMount.get(mp);
+          return bl
+            ? {
+                ...v,
+                bitlockerStatus: String(bl.bitlockerStatus || 'Unknown'),
+                protectionStatus: String(bl.protectionStatus || 'Unknown'),
+                encryptionPercentage: bl.encryptionPercentage ?? null,
+                hasRecoveryKey: Boolean(bl.hasRecoveryKey)
+              }
+            : v;
+        });
+        existingHw.storage = { ...(existingHw.storage || {}), volumes: nextVols };
+        mergedHwJson = JSON.stringify(existingHw);
+      }
+    } catch {
+      mergedHwJson = null;
+    }
+  }
+
   db.prepare(`
     UPDATE devices SET
       os_product_key_encrypted = COALESCE(?, os_product_key_encrypted),
+      bitlocker_key = COALESCE(?, bitlocker_key),
+      hardware_details_json = COALESCE(?, hardware_details_json),
       smart_details_json = COALESCE(?, smart_details_json),
       smart_status = COALESCE(?, smart_status),
       oem_drivers_json = ?,
@@ -553,6 +643,8 @@ PY`;
     WHERE id = ?
   `).run(
     encKey,
+    encBlKey,
+    mergedHwJson,
     smartJson,
     smartHealth,
     JSON.stringify(drvArr.slice(0, 80)),

@@ -37,6 +37,8 @@ import {
 import { canMutateFleet, isSuperAdmin } from '../utils/permissions.js';
 import { DEFAULT_ENABLED_MODULES, type EnabledModulesMap } from '../utils/modules.js';
 import { MfaChallengeModal } from './MfaChallengeModal.js';
+import { UserPreferencesModal } from './UserPreferencesModal.js';
+import type { UserPreferences } from '../types/index.js';
 
 interface TopNavbarProps {
   searchQuery: string;
@@ -54,6 +56,7 @@ interface TopNavbarProps {
   onNavigateDevices?: (preset?: DevicesPresetFilter) => void;
   currentUser?: AuthUser | null;
   onLogout?: () => void;
+  onPreferencesSaved?: (prefs: UserPreferences) => void;
   enabledModules?: EnabledModulesMap;
 }
 
@@ -84,8 +87,10 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
   onNavigateDevices,
   currentUser,
   onLogout,
+  onPreferencesSaved,
   enabledModules = DEFAULT_ENABLED_MODULES
 }) => {
+  const [prefsOpen, setPrefsOpen] = useState(false);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [isOpen, setIsOpen] = useState(false);
   const [actingId, setActingId] = useState<string | null>(null);
@@ -871,29 +876,47 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', marginLeft: '0.25rem' }}>
-          <div
-            className="topbar-user-avatar"
+          <button
+            type="button"
+            onClick={() => setPrefsOpen(true)}
+            title="Profile Preferences (Theme & Remote Desktop Defaults)"
             style={{
-              width: '32px',
-              height: '32px',
-              borderRadius: '50%',
-              background: 'linear-gradient(135deg, var(--primary) 0%, #7f00ff 100%)',
               display: 'flex',
               alignItems: 'center',
-              justifyContent: 'center',
-              color: '#fff'
+              gap: '0.5rem',
+              background: 'transparent',
+              border: 'none',
+              padding: '0.15rem 0.35rem',
+              borderRadius: '8px',
+              cursor: 'pointer',
+              color: 'inherit',
+              textAlign: 'left'
             }}
           >
-            <User size={16} />
-          </div>
-          <div className="topbar-user-meta" style={{ display: 'flex', flexDirection: 'column' }}>
-            <span style={{ fontSize: '0.82rem', fontWeight: 600 }}>
-              {currentUser?.username || 'Authenticated User'}
-            </span>
-            <span style={{ fontSize: '0.68rem', color: 'var(--text-dim)' }}>
-              {ROLE_LABELS[currentUser?.role || ''] || currentUser?.role || 'Technician'}
-            </span>
-          </div>
+            <div
+              className="topbar-user-avatar"
+              style={{
+                width: '32px',
+                height: '32px',
+                borderRadius: '50%',
+                background: 'linear-gradient(135deg, var(--primary) 0%, #7f00ff 100%)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: '#fff'
+              }}
+            >
+              <User size={16} />
+            </div>
+            <div className="topbar-user-meta" style={{ display: 'flex', flexDirection: 'column' }}>
+              <span style={{ fontSize: '0.82rem', fontWeight: 600 }}>
+                {currentUser?.username || 'Authenticated User'}
+              </span>
+              <span style={{ fontSize: '0.68rem', color: 'var(--text-dim)' }}>
+                {ROLE_LABELS[currentUser?.role || ''] || currentUser?.role || 'Technician'}
+              </span>
+            </div>
+          </button>
           {onLogout && (
             <button
               type="button"
@@ -923,6 +946,21 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
             title="Verify Your Identity"
             description="Enter the 6-digit code from your authenticator app or a recovery code to authorize this action."
             secretType="notification_action"
+          />,
+          document.body
+        )}
+
+      {typeof document !== 'undefined' &&
+        prefsOpen &&
+        createPortal(
+          <UserPreferencesModal
+            isOpen={prefsOpen}
+            onClose={() => setPrefsOpen(false)}
+            username={currentUser?.username}
+            initialPreferences={currentUser?.preferences}
+            onSaved={(prefs) => {
+              onPreferencesSaved?.(prefs);
+            }}
           />,
           document.body
         )}

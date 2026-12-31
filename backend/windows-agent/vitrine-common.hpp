@@ -2688,6 +2688,90 @@ inline std::string cleanSmbiosString(const std::string& raw) {
   return s;
 }
 
+inline std::string resolveRamManufacturer(const std::string& rawMfg, const std::string& rawPart, uint16_t smbiosMfgId = 0) {
+  auto toUpper = [](std::string s) {
+    for (char& c : s) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    return s;
+  };
+  auto toLower = [](std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+  };
+  auto lookupHex = [](const std::string& hex4) -> const char* {
+    static const struct { const char* code; const char* name; } kJedec[] = {
+      {"00CE", "Samsung"}, {"80CE", "Samsung"}, {"04CE", "Samsung"},
+      {"00AD", "SK Hynix"}, {"80AD", "SK Hynix"},
+      {"002C", "Micron"}, {"802C", "Micron"}, {"01BA", "Micron"}, {"81BA", "Micron"},
+      {"059B", "Crucial"}, {"859B", "Crucial"}, {"0B9B", "Crucial"}, {"8B9B", "Crucial"},
+      {"0198", "Kingston"}, {"8198", "Kingston"}, {"0763", "Kingston"}, {"8763", "Kingston"},
+      {"029E", "Corsair"}, {"829E", "Corsair"},
+      {"04CD", "G.Skill"}, {"84CD", "G.Skill"}, {"0420", "G.Skill"}, {"8420", "G.Skill"},
+      {"04CB", "ADATA"}, {"84CB", "ADATA"}, {"0132", "ADATA"}, {"8132", "ADATA"},
+      {"030B", "Nanya"}, {"830B", "Nanya"}, {"000B", "Nanya"}, {"800B", "Nanya"},
+      {"02FE", "Elpida"}, {"82FE", "Elpida"},
+      {"04EF", "TeamGroup"}, {"84EF", "TeamGroup"},
+      {"0502", "Patriot"}, {"8502", "Patriot"},
+      {"014F", "Transcend"}, {"814F", "Transcend"},
+      {"00C1", "Infineon"}, {"80C1", "Infineon"},
+      {"0098", "Toshiba"}, {"8098", "Toshiba"},
+      {"017A", "Apacer"}, {"817A", "Apacer"},
+      {"0634", "Mushkin"}, {"8634", "Mushkin"},
+      {"0443", "Ramaxel"}, {"8443", "Ramaxel"},
+      {"0194", "Smart Modular"}, {"8194", "Smart Modular"}, {"0707", "Smart Modular"}, {"8707", "Smart Modular"},
+      {"00B5", "SpecTek"}, {"80B5", "SpecTek"},
+      {"06F1", "Innodisk"}, {"86F1", "Innodisk"},
+      {"02BA", "Qimonda"}, {"82BA", "Qimonda"}, {"0551", "Qimonda"}
+    };
+    for (const auto& entry : kJedec) {
+      if (hex4 == entry.code) return entry.name;
+    }
+    return nullptr;
+  };
+  std::string mfg = trimAscii(rawMfg);
+  std::string mLow = toLower(mfg);
+  bool isUnknown = mfg.empty() || mLow == "unknown" || mLow == "undefined" || mLow == "not specified" ||
+                   mLow == "to be filled by o.e.m." || mLow == "default string" || mLow == "none" ||
+                   mLow == "n/a" || mLow == "0" || mLow == "0000" || mLow == "0x0000" || mLow == "ffff" ||
+                   mLow == "0xffff" || mLow == "manufacturer0" || mLow == "manufacturer1" ||
+                   mLow == "manufacturer2" || mLow == "manufacturer3" || mLow == "manufacturer";
+  if (!isUnknown) {
+    std::string hx = toUpper(mfg);
+    if (hx.size() == 6 && hx[0] == '0' && hx[1] == 'X') hx = hx.substr(2);
+    if (hx.size() == 4) {
+      if (const char* name = lookupHex(hx)) return name;
+    }
+    return mfg;
+  }
+  if (smbiosMfgId != 0 && smbiosMfgId != 0xFFFF) {
+    char idBuf[8];
+    // SMBIOS 3.2+ stores bank continuation count in LSB and JEDEC ID in MSB (swap for big-endian hex)
+    std::snprintf(idBuf, sizeof(idBuf), "%02X%02X", (smbiosMfgId & 0xFF), ((smbiosMfgId >> 8) & 0xFF));
+    if (const char* name = lookupHex(idBuf)) return name;
+    std::snprintf(idBuf, sizeof(idBuf), "%04X", smbiosMfgId);
+    if (const char* name = lookupHex(idBuf)) return name;
+  }
+  std::string part = toUpper(trimAscii(rawPart));
+  if (!part.empty()) {
+    static const struct { const char* pfx; const char* name; } kParts[] = {
+      {"M393", "Samsung"}, {"M378", "Samsung"}, {"M471", "Samsung"}, {"M323", "Samsung"}, {"M324", "Samsung"}, {"M391", "Samsung"},
+      {"HMAA", "SK Hynix"}, {"HMCG", "SK Hynix"}, {"HMA", "SK Hynix"}, {"HMC", "SK Hynix"}, {"HMT", "SK Hynix"},
+      {"MTA", "Micron"}, {"MTC", "Micron"}, {"MT18", "Micron"}, {"MT36", "Micron"}, {"MT16", "Micron"}, {"MT8", "Micron"},
+      {"CP2K", "Crucial"}, {"BLS", "Crucial"}, {"BLT", "Crucial"}, {"CT", "Crucial"}, {"BL", "Crucial"},
+      {"KVR", "Kingston"}, {"KHX", "Kingston"}, {"KSM", "Kingston"}, {"KTD", "Kingston"}, {"KTH", "Kingston"}, {"KCP", "Kingston"}, {"KF", "Kingston"}, {"CBD", "Kingston"},
+      {"CMK", "Corsair"}, {"CMW", "Corsair"}, {"CMH", "Corsair"}, {"CMT", "Corsair"}, {"CMS", "Corsair"}, {"CMV", "Corsair"}, {"CMP", "Corsair"},
+      {"F3-", "G.Skill"}, {"F4-", "G.Skill"}, {"F5-", "G.Skill"},
+      {"AD4", "ADATA"}, {"AD5", "ADATA"}, {"AX4", "ADATA"}, {"AX5", "ADATA"},
+      {"FF3D", "TeamGroup"}, {"FF4D", "TeamGroup"}, {"TED", "TeamGroup"}, {"TLZ", "TeamGroup"}, {"TPD", "TeamGroup"}, {"TF", "TeamGroup"},
+      {"PSD", "Patriot"}, {"PVS", "Patriot"}, {"PVB", "Patriot"}, {"PV", "Patriot"},
+      {"NMUD", "Nanya"}, {"NT", "Nanya"}, {"TS", "Transcend"}, {"JM", "Transcend"}, {"SQR", "Advantech"}, {"SNP", "Dell"}
+    };
+    for (const auto& entry : kParts) {
+      if (part.rfind(entry.pfx, 0) == 0) return entry.name;
+    }
+  }
+  return "Unknown";
+}
+
 inline std::string getSmbiosString(const std::vector<std::string>& strings, uint8_t idx1Based) {
   if (idx1Based == 0 || static_cast<size_t>(idx1Based - 1) >= strings.size()) return "";
   return cleanSmbiosString(strings[idx1Based - 1]);
@@ -2781,8 +2865,13 @@ inline SmbiosInfo readSmbiosInfo() {
           if (m.slot.empty() && tblLen >= 18) m.slot = getSmbiosString(strings, buf[off + 17]);
           uint16_t spd = static_cast<uint16_t>(buf[off + 21]) | (static_cast<uint16_t>(buf[off + 22]) << 8);
           m.speedMhz = spd;
-          m.manufacturer = getSmbiosString(strings, buf[off + 23]);
+          std::string rawMfg = getSmbiosString(strings, buf[off + 23]);
           m.partNumber = getSmbiosString(strings, buf[off + 26]);
+          uint16_t modMfgId = 0;
+          if (tblLen >= 52) {
+            modMfgId = static_cast<uint16_t>(buf[off + 50]) | (static_cast<uint16_t>(buf[off + 51]) << 8);
+          }
+          m.manufacturer = resolveRamManufacturer(rawMfg, m.partNumber, modMfgId);
           info.modules.push_back(std::move(m));
         }
       }

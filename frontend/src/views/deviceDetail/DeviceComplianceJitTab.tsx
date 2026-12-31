@@ -23,6 +23,7 @@ import {
   scanDeviceCis
 } from '../../services/api.js';
 import { MfaChallengeModal } from '../../components/MfaChallengeModal.js';
+import { FloatingToastStack, type FloatingToastItem } from '../../components/FloatingToastStack.js';
 import { isTemporaryOrNonServiceAgent } from '../../utils/deviceHelpers.js';
 import { getErrorMessage } from './helpers.js';
 
@@ -410,22 +411,6 @@ export const DeviceComplianceJitTab: React.FC<DeviceComplianceJitTabProps> = ({
           </div>
         </div>
 
-        {cisNotice && (
-          <div
-            style={{
-              marginBottom: '0.85rem',
-              padding: '0.65rem 0.85rem',
-              borderRadius: '8px',
-              fontSize: '0.8rem',
-              background: cisNoticeIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
-              border: `1px solid ${cisNoticeIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
-              color: cisNoticeIsError ? 'var(--accent-danger)' : 'var(--accent-success)'
-            }}
-          >
-            {cisNotice}
-          </div>
-        )}
-
         {latestRun?.status === 'failed' && latestRun.error_message && (
           <div
             style={{
@@ -587,22 +572,6 @@ export const DeviceComplianceJitTab: React.FC<DeviceComplianceJitTabProps> = ({
           </div>
         ) : (
           <>
-            {jitNotice && (
-              <div
-                style={{
-                  marginBottom: '0.85rem',
-                  padding: '0.65rem 0.85rem',
-                  borderRadius: '8px',
-                  fontSize: '0.8rem',
-                  background: jitNoticeIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
-                  border: `1px solid ${jitNoticeIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
-                  color: jitNoticeIsError ? 'var(--accent-danger)' : 'var(--accent-success)'
-                }}
-              >
-                {jitNotice}
-              </div>
-            )}
-
             {activeGrants.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', marginBottom: '1rem' }}>
                 {activeGrants.map((g) => (
@@ -826,6 +795,31 @@ export const DeviceComplianceJitTab: React.FC<DeviceComplianceJitTabProps> = ({
           </>
         )}
       </div>
+
+      <FloatingToastStack
+        items={[
+          ...(cisNotice
+            ? [
+                {
+                  id: 'cis-notice',
+                  message: cisNotice,
+                  tone: (cisNoticeIsError ? 'error' : 'success') as FloatingToastItem['tone'],
+                  onDismiss: () => setCisNotice(null)
+                }
+              ]
+            : []),
+          ...(jitNotice
+            ? [
+                {
+                  id: 'jit-notice',
+                  message: jitNotice,
+                  tone: (jitNoticeIsError ? 'error' : 'success') as FloatingToastItem['tone'],
+                  onDismiss: () => setJitNotice(null)
+                }
+              ]
+            : [])
+        ]}
+      />
 
       <MfaChallengeModal
         isOpen={Boolean(pendingMfaAction)}

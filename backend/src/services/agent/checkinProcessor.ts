@@ -1,4 +1,5 @@
 import { safeJsonParse } from '../../utils/json.js';
+import { normalizeMemoryModules } from '../../utils/hardwareNormalize.js';
 import crypto from 'crypto';
 import { getUpdateSigningPublicKey, signOtaArtifact } from './updateSigning.js';
 import net from 'net';
@@ -45,6 +46,7 @@ export interface AgentCheckinPayload {
   bitlockerStatus?: string;
   bitlockerEncrypted?: boolean;
   bitlockerRecoveryKey?: string;
+  bitlockerRecoveryKeys?: Record<string, string>;
   loggedInUser?: string;
   screenLocked?: boolean;
   atLoginScreen?: boolean;
@@ -643,16 +645,37 @@ export function processAgentCheckin(
   remoteIp: string,
   transport: 'http' | 'wss' = 'http'
 ) {
-  const encryptedRecoveryKey =
-    body.bitlockerRecoveryKey && String(body.bitlockerRecoveryKey).trim().length >= 8
+  const rawVolKeys =
+    body.bitlockerRecoveryKeys && typeof body.bitlockerRecoveryKeys === 'object'
+      ? Object.entries(body.bitlockerRecoveryKeys).reduce<Record<string, string>>((acc, [mp, keyVal]) => {
+          const cleanMp = String(mp || '').trim().toUpperCase();
+          const cleanKey = String(keyVal || '').trim();
+          if (cleanMp && cleanKey.length >= 8) acc[cleanMp] = cleanKey;
+          return acc;
+        }, {})
+      : {};
+  const hasVolKeys = Object.keys(rawVolKeys).length > 0;
+  const encryptedRecoveryKey = hasVolKeys
+    ? encryptVaultSecret(JSON.stringify({ __volumes: rawVolKeys }))
+    : body.bitlockerRecoveryKey && String(body.bitlockerRecoveryKey).trim().length >= 8
       ? encryptVaultSecret(String(body.bitlockerRecoveryKey).trim())
       : null;
 
-  const hwDetailsSanitized = sanitizeHardwareDetailsMedia(
+  const rawHwDetails = sanitizeHardwareDetailsMedia(
     body.hardwareDetails ?? null,
     body.videoEncoders,
     body.videoDecoders
   );
+  const hwDetailsSanitized =
+    rawHwDetails && rawHwDetails.memory && Array.isArray(rawHwDetails.memory.modules)
+      ? {
+          ...rawHwDetails,
+          memory: {
+            ...rawHwDetails.memory,
+            modules: normalizeMemoryModules(rawHwDetails.memory.modules)
+          }
+        }
+      : rawHwDetails;
   const hwSys = hwDetailsSanitized?.system;
   const hwCpu = hwDetailsSanitized?.cpu;
   const hwNet = hwDetailsSanitized?.network;

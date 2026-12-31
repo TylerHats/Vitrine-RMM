@@ -130,6 +130,8 @@ export interface ActiveMediaSession {
   blockUserInput: boolean;
   blankUserScreen: boolean;
   activeHoldThemeMode: string;
+  lockFps?: boolean;
+  annotations: Array<Record<string, any>>;
   idleCloseTimer?: ReturnType<typeof setTimeout>;
   recordingTransitionChain?: Promise<any>;
   recordingTransitionDepth?: number;
@@ -181,7 +183,7 @@ function resolveRecordingQualityPreset(): RecordingQualityPreset {
       recWidth: 854,
       recHeight: 480,
       bitrate: '500k',
-      fps: 8,
+      fps: 15,
       maxWidth: 1280,
       quality: 60
     };
@@ -191,7 +193,7 @@ function resolveRecordingQualityPreset(): RecordingQualityPreset {
       recWidth: 1280,
       recHeight: 720,
       bitrate: '1M',
-      fps: 12,
+      fps: 24,
       maxWidth: 1920,
       quality: 75
     };
@@ -201,7 +203,7 @@ function resolveRecordingQualityPreset(): RecordingQualityPreset {
       recWidth: 1920,
       recHeight: 1080,
       bitrate: '2.5M',
-      fps: 12,
+      fps: 30,
       maxWidth: 1920,
       quality: 85
     };
@@ -211,7 +213,7 @@ function resolveRecordingQualityPreset(): RecordingQualityPreset {
     recWidth: 1920,
     recHeight: 1080,
     bitrate: '2M',
-    fps: 12,
+    fps: 30,
     maxWidth: 1920,
     quality: 75
   };
@@ -466,6 +468,7 @@ class MediaRelayHub {
       ffmpegBackpressured: false,
       closing: false,
       recordingSaved: false,
+      annotations: [],
       recordingPresetWidth: preset.recWidth,
       recordingPresetHeight: preset.recHeight,
       recordingPresetBitrate: preset.bitrate,
@@ -1065,6 +1068,15 @@ class MediaRelayHub {
             windows: sess.ghostWindows || undefined,
             displays: sess.displays || undefined,
             activeMonitorIndex: sess.activeMonitorIndex
+          })
+        );
+      }
+      if (sess.annotations.length > 0) {
+        viewerSocket.send(
+          JSON.stringify({
+            type: 'media_annotations_sync',
+            sessionId: sess.sessionId,
+            items: sess.annotations
           })
         );
       }
@@ -1742,13 +1754,73 @@ class MediaRelayHub {
       if (!text) return false;
       sanitized = { type: 'media_clipboard', sessionId, text };
     } else if (msgType === 'set_quality') {
+      const lockFps = Boolean(msg.lockFps);
+      sess.lockFps = lockFps;
       sanitized = {
         type: 'set_quality',
         sessionId,
-        fps: clampInt(msg.fps, 2, 30, 15),
+        fps: clampInt(msg.fps, 2, 60, 30),
         maxWidth: clampInt(msg.maxWidth, 640, 3840, 1920),
-        quality: clampInt(msg.quality, 30, 95, 75)
+        quality: clampInt(msg.quality, 30, 95, 75),
+        lockFps
       };
+    } else if (msgType === 'media_annotate') {
+      if (isViewOnly) return false;
+      const action = String(msg.action || '').trim().toLowerCase();
+      if (action === 'clear') {
+        sess.annotations = [];
+        sanitized = { type: 'media_annotate', sessionId, action: 'clear' };
+        this.broadcastToViewers(sess, sanitized);
+      } else if (action === 'undo') {
+        if (sess.annotations.length > 0) sess.annotations.pop();
+        sanitized = { type: 'media_annotate', sessionId, action: 'undo' };
+        this.broadcastToViewers(sess, sanitized);
+      } else if (action === 'stroke' || action === 'shape') {
+        const rawTool = String(msg.tool || 'pen').toLowerCase();
+        const tool =
+          rawTool === 'arrow' || rawTool === 'rect' || rawTool === 'circle' || rawTool === 'highlight'
+            ? rawTool
+            : 'pen';
+        const rawColor = String(msg.color || '#ef4444').trim();
+        const color = /^#[0-9a-fA-F]{6}$/.test(rawColor) ? rawColor : '#ef4444';
+        const width = clampInt(msg.width, 1, 24, 4);
+        const annId = String(msg.id || crypto.randomUUID().slice(0, 12)).replace(/[^A-Za-z0-9._-]/g, '').slice(0, 48);
+        const rawPts = Array.isArray(msg.points) ? msg.points : [];
+        const points: Array<[number, number]> = [];
+        for (let i = 0; i < Math.min(rawPts.length, 512); i++) {
+          const p = rawPts[i];
+          if (!Array.isArray(p) || p.length < 2) continue;
+          const x = Number(p[0]);
+          const y = Number(p[1]);
+          if (Number.isFinite(x) && Number.isFinite(y)) {
+            points.push([
+              Number(Math.max(0, Math.min(1, x)).toFixed(4)),
+              Number(Math.max(0, Math.min(1, y)).toFixed(4))
+            ]);
+          }
+        }
+        if (points.length === 0) return false;
+        const item = {
+          id: annId,
+          action,
+          tool,
+          color,
+          width,
+          points,
+          final: Boolean(msg.final)
+        };
+        const existingIdx = sess.annotations.findIndex((a) => a.id === annId);
+        if (existingIdx >= 0) {
+          sess.annotations[existingIdx] = item;
+        } else {
+          sess.annotations.push(item);
+          if (sess.annotations.length > 200) sess.annotations.shift();
+        }
+        sanitized = { type: 'media_annotate', sessionId, ...item };
+        this.broadcastToViewers(sess, sanitized);
+      } else {
+        return false;
+      }
     } else if (msgType === 'set_cursor_options') {
       if (isGuest || isViewOnly) return false;
       const show = msg.showRemoteCursor !== undefined ? Boolean(msg.showRemoteCursor) : true;
@@ -1887,6 +1959,12 @@ class MediaRelayHub {
     const sess = this.sessions.get(sessionId);
     if (!sess || sess.closing) {
       return { saved: false };
+    }
+    if (sess.annotations.length > 0 && this.sendToAgent) {
+      sess.annotations = [];
+      try {
+        this.sendToAgent(sess.deviceId, { type: 'media_annotate', sessionId, action: 'clear' });
+      } catch {}
     }
     sess.closing = true;
     if (sess.idleCloseTimer) {

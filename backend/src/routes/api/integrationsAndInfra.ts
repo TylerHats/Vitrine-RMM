@@ -5,6 +5,7 @@ import crypto from 'crypto';
 import { db } from '../../db/index.js';
 import { codeSigningService } from '../../services/signing/index.js';
 import { installerGenerator } from '../../services/agent/installerGenerator.js';
+import { agentSocketHub } from '../../services/agent/socketHub.js';
 import { scanSubnetViaRelayOrDirect } from '../../services/network/redfishAndSnmp.js';
 import {
   getItflowRuntimeConfig,
@@ -1069,44 +1070,53 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
   // ============================================================================
   // Network Topology & Specialty Appliances (Encrypted Tokens + Real Probes)
   // ============================================================================
-  server.get('/api/discovery/topology', async (request) => {
+  server.get('/api/discovery/topology', async (request, reply) => {
     const user = request.auth?.user;
     const allowedTenants = getAllowedTenantIds(user);
-    const portRows = allowedTenants === null
+    const qTenantRaw = String((request.query as { tenantId?: string } | undefined)?.tenantId || '').trim();
+    const filterTenantId = qTenantRaw && qTenantRaw !== 'all' ? qTenantRaw : null;
+    if (filterTenantId && !canUserAccessTenant(user, filterTenantId)) {
+      return reply.status(403).send({ error: 'Forbidden for requested client scope.' });
+    }
+    const effectiveAllowed: string[] | null = filterTenantId ? [filterTenantId] : allowedTenants;
+
+    const portRows = effectiveAllowed === null
       ? (db.prepare('SELECT * FROM topology_ports ORDER BY port ASC').all() as any[])
-      : allowedTenants.length === 0
+      : effectiveAllowed.length === 0
         ? []
         : (db
             .prepare(
-              `SELECT * FROM topology_ports WHERE tenant_id IN (${allowedTenants.map(() => '?').join(',')}) ORDER BY port ASC`
+              `SELECT * FROM topology_ports WHERE tenant_id IN (${effectiveAllowed.map(() => '?').join(',')}) ORDER BY port ASC`
             )
-            .all(...allowedTenants) as any[]);
+            .all(...effectiveAllowed) as any[]);
     const subnetRowsRaw = db.prepare('SELECT * FROM topology_subnets ORDER BY subnet ASC').all() as any[];
     const subnetRows =
-      allowedTenants === null
+      effectiveAllowed === null
         ? subnetRowsRaw
-        : allowedTenants.length === 0
+        : effectiveAllowed.length === 0
           ? []
           : (() => {
               const allowedSiteSubnets = new Set(
                 (
                   db
-                    .prepare(`SELECT subnet FROM sites WHERE tenant_id IN (${allowedTenants.map(() => '?').join(',')})`)
-                    .all(...allowedTenants) as Array<{ subnet?: string }>
+                    .prepare(`SELECT subnet FROM sites WHERE tenant_id IN (${effectiveAllowed.map(() => '?').join(',')})`)
+                    .all(...effectiveAllowed) as Array<{ subnet?: string }>
                 )
                   .map((s) => s.subnet)
                   .filter(Boolean)
               );
               return subnetRowsRaw.filter((s) =>
                 s.tenant_id
-                  ? allowedTenants.includes(s.tenant_id)
+                  ? effectiveAllowed.includes(s.tenant_id)
                   : Boolean(s.subnet && allowedSiteSubnets.has(s.subnet))
               );
             })();
     const firstSwitch = portRows[0];
 
     const linkRows = (db.prepare('SELECT * FROM network_topology_links ORDER BY protocol ASC, target_name ASC').all() as any[]).filter((l) =>
-      allowedTenants === null || !l.tenant_id ? allowedTenants === null : allowedTenants.includes(l.tenant_id)
+      effectiveAllowed === null
+        ? true
+        : Boolean(l.tenant_id) && effectiveAllowed.includes(l.tenant_id)
     );
 
     return {
@@ -1185,47 +1195,151 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
       targetTenantId ||
       (db.prepare('SELECT id FROM tenants ORDER BY created_at ASC LIMIT 1').get() as { id?: string } | undefined)?.id ||
       'default';
+    const deriveLanSlash24 = (ipRaw: unknown): string | null => {
+      const ip = String(ipRaw || '').trim();
+      const parts = ip.split('.');
+      if (parts.length !== 4) return null;
+      const nums = parts.map((p) => Number(p));
+      if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+      if (nums[0] === 0 || nums[0] === 127 || nums[0] >= 224) return null;
+      if (nums[0] === 169 && nums[1] === 254) return null;
+      return `${nums[0]}.${nums[1]}.${nums[2]}.0/24`;
+    };
+
+    const upsertTopologySubnet = (
+      tId: string | null,
+      cleanSubnet: string,
+      probeHostLabel: string,
+      hosts: any[]
+    ) => {
+      const existingSubnet = db
+        .prepare("SELECT id FROM topology_subnets WHERE subnet = ? AND COALESCE(tenant_id, '') = COALESCE(?, '') LIMIT 1")
+        .get(cleanSubnet, tId) as { id: string } | undefined;
+      const unmanagedCount = hosts.filter((h: any) => !h.managed && !h.matchedDeviceId).length;
+      if (existingSubnet) {
+        db.prepare(
+          'UPDATE topology_subnets SET tenant_id = COALESCE(tenant_id, ?), probe_host = ?, total_discovered = ?, unmanaged = ?, last_scanned = CURRENT_TIMESTAMP WHERE id = ?'
+        ).run(tId, probeHostLabel, hosts.length, unmanagedCount, existingSubnet.id);
+      } else {
+        db.prepare(
+          'INSERT INTO topology_subnets (id, tenant_id, subnet, probe_host, total_discovered, unmanaged, last_scanned) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)'
+        ).run(`ts-${crypto.randomUUID().slice(0, 8)}`, tId, cleanSubnet, probeHostLabel, hosts.length, unmanagedCount);
+      }
+      return unmanagedCount;
+    };
+
     let discoveredHosts: any[] = [];
+    const scannedSubnets: string[] = [];
     let scanMeta: { mode?: string; relayHostname?: string | null; failoverUsed?: boolean } = {};
-    if (body.subnet) {
+    let totalUnmanaged = 0;
+
+    if (body.subnet && body.subnet.trim()) {
+      const cleanSubnet = body.subnet.trim();
       try {
         const scanRes = await scanSubnetViaRelayOrDirect({
           tenantId: scanTenantId,
           siteId: body.site_id || null,
           relayDeviceId: effectiveRelayId,
-          cidr: body.subnet,
+          cidr: cleanSubnet,
           community: body.snmpCommunity || 'public',
           autoRegister: true
         });
         discoveredHosts = scanRes.discovered;
+        scannedSubnets.push(cleanSubnet);
         scanMeta = {
           mode: scanRes.mode,
           relayHostname: scanRes.relayHostname,
           failoverUsed: scanRes.failoverUsed
         };
-        const cleanSubnet = body.subnet.trim();
-        const existingSubnet = db
-          .prepare("SELECT id FROM topology_subnets WHERE subnet = ? AND COALESCE(tenant_id, '') = COALESCE(?, '') LIMIT 1")
-          .get(cleanSubnet, targetTenantId) as { id: string } | undefined;
-        const unmanagedCount = discoveredHosts.filter((h: any) => !h.managed && !h.matchedDeviceId).length;
         const probeHostLabel = scanMeta.relayHostname || body.probeHost || 'Direct Server';
-        if (existingSubnet) {
-          db.prepare(
-            'UPDATE topology_subnets SET tenant_id = COALESCE(tenant_id, ?), probe_host = ?, total_discovered = ?, unmanaged = ?, last_scanned = CURRENT_TIMESTAMP WHERE id = ?'
-          ).run(targetTenantId, probeHostLabel, discoveredHosts.length, unmanagedCount, existingSubnet.id);
-        } else {
-          db.prepare(
-            'INSERT INTO topology_subnets (id, tenant_id, subnet, probe_host, total_discovered, unmanaged, last_scanned) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)'
-          ).run(`ts-${crypto.randomUUID().slice(0, 8)}`, targetTenantId, cleanSubnet, probeHostLabel, discoveredHosts.length, unmanagedCount);
-        }
+        totalUnmanaged += upsertTopologySubnet(scanTenantId, cleanSubnet, probeHostLabel, discoveredHosts);
       } catch (err: any) {
         return reply.status(400).send({ error: err?.message || 'Invalid subnet CIDR' });
       }
-    } else if (targetTenantId) {
-      db.prepare('UPDATE topology_subnets SET last_scanned = CURRENT_TIMESTAMP WHERE tenant_id = ?').run(targetTenantId);
-    } else if (allowedTenants === null) {
-      db.prepare('UPDATE topology_subnets SET last_scanned = CURRENT_TIMESTAMP').run();
+    } else {
+      const scopeTenants: string[] = requestedTenantId
+        ? [requestedTenantId]
+        : allowedTenants !== null
+          ? allowedTenants
+          : (db.prepare('SELECT id FROM tenants ORDER BY created_at ASC').all() as Array<{ id: string }>).map((t) => t.id);
+
+      const targets: Array<{ tenantId: string; subnet: string; relayDeviceId: string | null }> = [];
+      const seenKeys = new Set<string>();
+      const addTarget = (tId: string | null | undefined, cidr: string | null | undefined, rId: string | null) => {
+        const cleanT = String(tId || '').trim();
+        const cleanC = String(cidr || '').trim();
+        if (!cleanT || !cleanC || !/^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(cleanC)) return;
+        const key = `${cleanT}|${cleanC}`;
+        if (seenKeys.has(key) || targets.length >= 6) return;
+        seenKeys.add(key);
+        targets.push({ tenantId: cleanT, subnet: cleanC, relayDeviceId: rId });
+      };
+
+      if (scopeTenants.length > 0) {
+        const ph = scopeTenants.map(() => '?').join(',');
+        const existingSubnets = db
+          .prepare(`SELECT tenant_id, subnet FROM topology_subnets WHERE tenant_id IN (${ph}) ORDER BY last_scanned DESC`)
+          .all(...scopeTenants) as Array<{ tenant_id: string; subnet: string }>;
+        for (const s of existingSubnets) addTarget(s.tenant_id, s.subnet, effectiveRelayId);
+
+        const siteSubnets = db
+          .prepare(`SELECT tenant_id, subnet FROM sites WHERE tenant_id IN (${ph})`)
+          .all(...scopeTenants) as Array<{ tenant_id: string; subnet: string }>;
+        for (const s of siteSubnets) addTarget(s.tenant_id, s.subnet, effectiveRelayId);
+
+        const onlineDevices = db
+          .prepare(
+            `SELECT id, tenant_id, hostname, ip_address, status FROM devices
+             WHERE tenant_id IN (${ph})
+               AND COALESCE(lifecycle_state, 'active') = 'active'
+               AND LOWER(COALESCE(device_role, '')) != 'quicksupport'`
+          )
+          .all(...scopeTenants) as Array<{ id: string; tenant_id: string; hostname: string; ip_address: string; status: string }>;
+        for (const d of onlineDevices) {
+          if (d.status !== 'online' && !agentSocketHub.isConnected(d.id)) continue;
+          const derived = deriveLanSlash24(d.ip_address);
+          if (derived) addTarget(d.tenant_id, derived, effectiveRelayId || d.id);
+        }
+      }
+
+      if (targets.length === 0) {
+        return {
+          success: true,
+          discoveredHosts: [],
+          scannedSubnets: [],
+          message: 'No online agents or registered subnets found for the selected client. Enter a subnet CIDR or bring an agent online.'
+        };
+      }
+
+      for (const tgt of targets) {
+        try {
+          const scanRes = await scanSubnetViaRelayOrDirect({
+            tenantId: tgt.tenantId,
+            siteId: body.site_id || null,
+            relayDeviceId: tgt.relayDeviceId,
+            cidr: tgt.subnet,
+            community: body.snmpCommunity || 'public',
+            autoRegister: true
+          });
+          scannedSubnets.push(tgt.subnet);
+          discoveredHosts.push(...scanRes.discovered);
+          scanMeta = {
+            mode: scanRes.mode,
+            relayHostname: scanRes.relayHostname || scanMeta.relayHostname || null,
+            failoverUsed: scanRes.failoverUsed || scanMeta.failoverUsed || false
+          };
+          const probeHostLabel = scanRes.relayHostname || body.probeHost || 'Direct Server';
+          totalUnmanaged += upsertTopologySubnet(tgt.tenantId, tgt.subnet, probeHostLabel, scanRes.discovered);
+        } catch {
+          // Continue sweeping other subnets if one fails
+        }
+      }
     }
+
+    const summaryMsg =
+      scannedSubnets.length > 0
+        ? `Swept ${scannedSubnets.length} subnet${scannedSubnets.length === 1 ? '' : 's'} (${scannedSubnets.join(', ')}) via ${scanMeta.relayHostname || 'direct'}: ${discoveredHosts.length} active host(s), ${totalUnmanaged} unmanaged.`
+        : 'Subnet sweep completed with no scannable subnets.';
 
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
@@ -1233,18 +1347,16 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
     `).run(
       `aud-net-${crypto.randomUUID()}`,
       getActorUsername(request),
-      `Executed live discovery scan across ${body.subnet || 'registered subnets'} via ${scanMeta.relayHostname || 'direct'} (${discoveredHosts.length} active host(s))`
+      summaryMsg
     );
 
-    return { success: true, discoveredHosts, ...scanMeta };
+    return { success: true, discoveredHosts, scannedSubnets, ...scanMeta, message: summaryMsg };
   };
   server.post('/api/discovery/scan', handleSubnetScan);
   server.post('/api/network-appliances/scan-subnet', handleSubnetScan);
 
   server.post('/api/discovery/ports', async (request, reply) => {
-    if (getAllowedTenantIds(request.auth?.user) !== null) {
-      return reply.status(403).send({ error: 'Forbidden: global switch topology management requires unrestricted access.' });
-    }
+    const user = request.auth?.user;
     const body = (request.body || {}) as {
       switchName?: string;
       switchIp?: string;
@@ -1256,8 +1368,15 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
       tenantId?: string;
       tenant_id?: string;
     };
-    if (!body.port) return reply.status(400).send({ error: 'Port identifier is required.' });
     const targetTenantId = String(body.tenantId || body.tenant_id || '').trim() || null;
+    if (targetTenantId) {
+      if (!isTechnicianOrAbove(user?.role) || !canUserAccessTenant(user, targetTenantId)) {
+        return reply.status(403).send({ error: 'Forbidden for target client scope.' });
+      }
+    } else if (getAllowedTenantIds(user) !== null) {
+      return reply.status(403).send({ error: 'Forbidden: global switch topology management requires unrestricted access.' });
+    }
+    if (!body.port) return reply.status(400).send({ error: 'Port identifier is required.' });
     const id = `tp-${crypto.randomUUID().slice(0, 6)}`;
     db.prepare(`
       INSERT INTO topology_ports (id, tenant_id, switch_name, switch_ip, port, vlan, status, speed, lldp_neighbor)
@@ -1344,9 +1463,14 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
     return { ok: true };
   };
 
-  server.get('/api/discovery/appliances', async (request) => {
+  server.get('/api/discovery/appliances', async (request, reply) => {
     const user = request.auth?.user;
     const isGlobalUser = getAllowedTenantIds(user) === null;
+    const qTenantRaw = String((request.query as { tenantId?: string } | undefined)?.tenantId || '').trim();
+    const filterTenantId = qTenantRaw && qTenantRaw !== 'all' ? qTenantRaw : null;
+    if (filterTenantId && !canUserAccessTenant(user, filterTenantId)) {
+      return reply.status(403).send({ error: 'Forbidden for requested client scope.' });
+    }
     const rows = db
       .prepare(`
         SELECT a.*, t.name as tenant_name, s.name as site_name
@@ -1358,7 +1482,10 @@ export function registerIntegrationsAndInfraRoutes(server: FastifyInstance): voi
       .all() as any[];
 
     return rows
-      .filter((r) => (r.tenant_id ? canUserAccessTenant(user, r.tenant_id) : isGlobalUser))
+      .filter((r) => {
+        if (filterTenantId) return r.tenant_id === filterTenantId;
+        return r.tenant_id ? canUserAccessTenant(user, r.tenant_id) : isGlobalUser;
+      })
       .map(formatApplianceForResponse);
   });
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, Eye, EyeOff, Save } from 'lucide-react';
+import { Eye, EyeOff, Save } from 'lucide-react';
 import type { CustomFieldDefinition } from '../../types/index.js';
 import { parseFieldOptions } from './helpers.js';
 
@@ -24,8 +24,6 @@ export const AttributesTab: React.FC<AttributesTabProps> = ({
   onToggleRevealSecretField,
   canMutate,
   savingFields,
-  fieldsSavedNotice,
-  fieldsErrorNotice,
   onSaveCustomFields
 }) => {
   return (
@@ -48,39 +46,6 @@ export const AttributesTab: React.FC<AttributesTabProps> = ({
           </button>
         )}
       </div>
-
-      {fieldsSavedNotice && (
-        <div
-          style={{
-            background: 'rgba(16, 185, 129, 0.15)',
-            border: '1px solid rgba(16, 185, 129, 0.35)',
-            padding: '0.65rem 1rem',
-            borderRadius: '6px',
-            color: 'var(--accent-success)',
-            fontSize: '0.82rem',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '0.5rem'
-          }}
-        >
-          <CheckCircle2 size={16} /> Attributes saved successfully and synchronized across policy inheritance hierarchy.
-        </div>
-      )}
-
-      {fieldsErrorNotice && (
-        <div
-          style={{
-            background: 'rgba(239, 68, 68, 0.15)',
-            border: '1px solid rgba(239, 68, 68, 0.35)',
-            padding: '0.65rem 1rem',
-            borderRadius: '6px',
-            color: 'var(--accent-danger)',
-            fontSize: '0.82rem'
-          }}
-        >
-          {fieldsErrorNotice}
-        </div>
-      )}
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.5rem' }}>
         {customFields.map((f) => {

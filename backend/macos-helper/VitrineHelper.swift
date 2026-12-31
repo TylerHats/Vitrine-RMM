@@ -2177,6 +2177,9 @@ final class LiveChatWindowController: NSObject, NSWindowDelegate, NSTextViewDele
     window.makeFirstResponder(inputView)
     layoutControls()
     writeOutbox("outbox-sync-\(Int64(Date().timeIntervalSince1970 * 1000)).json", ["action": "chat_sync"])
+    let stOutbox = (trayDir as NSString).appendingPathComponent("outbox")
+    let stPath = (stOutbox as NSString).appendingPathComponent("chat-window-state.json")
+    try? "{\"action\":\"chat_window_state\",\"open\":true}".write(toFile: stPath, atomically: true, encoding: .utf8)
     lastHistorySig = ""
     refreshChatState()
     startRefreshTimer()
@@ -2214,6 +2217,9 @@ final class LiveChatWindowController: NSObject, NSWindowDelegate, NSTextViewDele
     pendingTypingWork?.cancel()
     pendingTypingWork = nil
     writeTypingPreview(text: "", active: false)
+    let outboxDir = (trayDir as NSString).appendingPathComponent("outbox")
+    let statePath = (outboxDir as NSString).appendingPathComponent("chat-window-state.json")
+    try? "{\"action\":\"chat_window_state\",\"open\":false}".write(toFile: statePath, atomically: true, encoding: .utf8)
   }
 
   private func layoutControls() {

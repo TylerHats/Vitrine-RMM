@@ -93,6 +93,8 @@ import {
   wakeDeviceOnLan
 } from '../services/api.js';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
+import { DeviceActionsModal } from '../components/DeviceActionsModal.js';
+import { FloatingToastStack, type FloatingToastItem } from '../components/FloatingToastStack.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { canMutateFleet } from '../utils/permissions.js';
 import { DEFAULT_ENABLED_MODULES } from '../utils/modules.js';
@@ -335,6 +337,8 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   // BitLocker, OS Product Key & Elevation MFA state
   const [isBitlockerRevealed, setIsBitlockerRevealed] = useState(false);
   const [revealedBitlockerKey, setRevealedBitlockerKey] = useState<string | null>(null);
+  const [revealedBitlockerVolumeKeys, setRevealedBitlockerVolumeKeys] = useState<Record<string, string>>({});
+  const [showActionsModal, setShowActionsModal] = useState(false);
   const [showBitlockerMfa, setShowBitlockerMfa] = useState(false);
   const [bitlockerError, setBitlockerError] = useState<string | null>(null);
   const [showElevateMfa, setShowElevateMfa] = useState(false);
@@ -496,6 +500,38 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
       }
     };
   }, []);
+
+  // Auto-dismiss floating device tab toasts (6s non-error, 9s warning/error)
+  useEffect(() => {
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const schedule = (val: string | null, clear: () => void) => {
+      if (!val) return;
+      const isErrOrWarn = /^(failed|error|⚠|wol configuration failed)/i.test(val.trim()) || /\bfail(ed)?\b/i.test(val);
+      timers.push(setTimeout(clear, isErrOrWarn ? 9000 : 6000));
+    };
+    schedule(companionDeployNotice, () => setCompanionDeployNotice(null));
+    schedule(wolNotice, () => setWolNotice(null));
+    schedule(amtNotice, () => setAmtNotice(null));
+    schedule(telemetryNotice, () => setTelemetryNotice(null));
+    schedule(warrantyNotice, () => setWarrantyNotice(null));
+    schedule(itflowNotice, () => setItflowNotice(null));
+    schedule(resticNotice, () => setResticNotice(null));
+    schedule(oemActionNotice, () => setOemActionNotice(null));
+    schedule(fieldsErrorNotice, () => setFieldsErrorNotice(null));
+    return () => {
+      timers.forEach((t) => clearTimeout(t));
+    };
+  }, [
+    companionDeployNotice,
+    wolNotice,
+    amtNotice,
+    telemetryNotice,
+    warrantyNotice,
+    itflowNotice,
+    resticNotice,
+    oemActionNotice,
+    fieldsErrorNotice
+  ]);
 
   // Fetch core device resources on device switch with cancellation guard
   useEffect(() => {
@@ -1013,6 +1049,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
       }
       if (res.success) {
         setRevealedBitlockerKey(res.bitlocker_key || null);
+        setRevealedBitlockerVolumeKeys(res.volume_keys || {});
         setIsBitlockerRevealed(true);
       } else if (res.approvalRequired) {
         setBitlockerError(res.message || 'Recovery key reveal queued for Dual-Control approval.');
@@ -1033,6 +1070,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
       const res = await revealDeviceBitlockerKey(device.id);
       if (res.success) {
         setRevealedBitlockerKey(res.bitlocker_key || null);
+        setRevealedBitlockerVolumeKeys(res.volume_keys || {});
         setIsBitlockerRevealed(true);
       } else if (res.approvalRequired) {
         setBitlockerError(res.message || 'Recovery key reveal queued for Dual-Control approval.');
@@ -1717,9 +1755,15 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
       }
 
       if (res.queued && res.taskId) {
-        setWolNotice(
-          `⏳ Wake-on-LAN enablement queued (Task ${res.taskId}). Will execute automatically when ${device.hostname} comes online.`
-        );
+        if (rawRes.dispatchedLive || deviceStatus === 'online') {
+          setWolNotice(
+            `✓ Wake-on-LAN enablement dispatched to ${device.hostname} (Task ${res.taskId}). Running now — status will update shortly.`
+          );
+        } else {
+          setWolNotice(
+            `⏳ Wake-on-LAN enablement queued (Task ${res.taskId}). Will execute automatically when ${device.hostname} comes online.`
+          );
+        }
       } else if (res.success) {
         setWolNotice(
           `✓ Wake-on-LAN configured successfully. Network adapter wake packets enabled, fast startup disabled, and firmware wake settings updated${warranty?.manufacturer ? ` (${warranty.manufacturer})` : ''}.`
@@ -2145,6 +2189,8 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         extendedTelemetry={extendedTelemetry}
         isMaintenanceActive={isMaintenanceActive}
         maintenanceUntil={maintenanceUntil}
+        maintenanceDuration={maintenanceDuration}
+        onChangeMaintenanceDuration={setMaintenanceDuration}
         currentRole={currentRole}
         isManualRole={isManualRole}
         savingRole={savingRole}
@@ -2153,15 +2199,12 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         onOpenRemote={onOpenRemote}
         onOpenBgTools={onOpenBgTools}
         onOpenLaps={onOpenLaps}
+        onOpenActionsModal={() => setShowActionsModal(true)}
         onOpenQuarantine={onOpenQuarantine}
-        wakingUp={wakingUp}
-        enablingWol={enablingWol}
         cancellingWol={cancellingWol}
         pendingWolTaskId={pendingWolTaskId}
         provisioningAmt={provisioningAmt}
         refreshingLive={refreshingLiveTelemetry}
-        onWakeOnLan={handleWakeOnLan}
-        onEnableWol={handleEnableWol}
         onCancelEnableWol={handleCancelEnableWol}
         onProvisionAmt={handleProvisionAmt}
         onLiveRefresh={handleLiveRefresh}
@@ -2316,16 +2359,13 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
           onOpenManualWarranty={handleOpenManualWarranty}
           onLookupWarranty={handleLookupWarranty}
           onSaveManualWarranty={handleSaveManualWarranty}
-          isMaintenanceActive={isMaintenanceActive}
-          maintenanceDuration={maintenanceDuration}
-          onChangeMaintenanceDuration={setMaintenanceDuration}
-          onToggleMaintenance={handleToggleMaintenance}
           itflowInfo={itflowInfo}
           syncingItflow={syncingItflow}
           itflowNotice={itflowNotice}
           onSyncItflow={handleSyncItflow}
           isBitlockerRevealed={isBitlockerRevealed}
           revealedBitlockerKey={revealedBitlockerKey}
+          revealedBitlockerVolumeKeys={revealedBitlockerVolumeKeys}
           bitlockerError={bitlockerError}
           onRequestBitlockerReveal={handleRequestBitlockerReveal}
           revealedOsKey={revealedOsKey}
@@ -2406,6 +2446,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
             liveDiskTotal={liveDiskTotal}
             liveNetRxMbps={liveNetRxMbps}
             liveNetTxMbps={liveNetTxMbps}
+            hardwareDetails={hardwareDetails}
           />
         )}
 
@@ -2558,6 +2599,115 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
           />
         )}
       </Suspense>
+
+      <FloatingToastStack
+        items={(() => {
+          const inferTone = (msg: string): FloatingToastItem['tone'] => {
+            const t = msg.trim();
+            if (/^(failed|error|⚠|wol configuration failed)/i.test(t) || /\bfail(ed)?\b/i.test(t)) return 'error';
+            if (/^✓/.test(t)) return 'success';
+            if (/^⏳/.test(t)) return 'info';
+            return 'info';
+          };
+          const out: FloatingToastItem[] = [];
+          if (companionDeployNotice) {
+            out.push({
+              id: 'dev-companion',
+              message: companionDeployNotice,
+              tone: /fail|error/i.test(companionDeployNotice) ? 'error' : 'success',
+              onDismiss: () => setCompanionDeployNotice(null)
+            });
+          }
+          if (wolNotice) {
+            out.push({
+              id: 'dev-wol',
+              message: wolNotice,
+              tone: inferTone(wolNotice),
+              actionLabel: pendingWolTaskId ? (cancellingWol ? 'Cancelling...' : 'Cancel Pending Task') : undefined,
+              actionDisabled: cancellingWol,
+              onAction: pendingWolTaskId ? () => void handleCancelEnableWol(pendingWolTaskId) : undefined,
+              onDismiss: () => setWolNotice(null)
+            });
+          }
+          if (amtNotice) {
+            out.push({
+              id: 'dev-amt',
+              message: amtNotice,
+              tone: /fail|error/i.test(amtNotice) ? 'error' : 'success',
+              onDismiss: () => setAmtNotice(null)
+            });
+          }
+          if (telemetryNotice) {
+            out.push({
+              id: 'dev-telemetry',
+              message: telemetryNotice,
+              tone: telemetryNotice.startsWith('✓') ? 'success' : 'warning',
+              onDismiss: () => setTelemetryNotice(null)
+            });
+          }
+          if (warrantyNotice) {
+            out.push({
+              id: 'dev-warranty',
+              message: warrantyNotice,
+              tone: warrantyNotice.startsWith('✓') ? 'success' : 'warning',
+              onDismiss: () => setWarrantyNotice(null)
+            });
+          }
+          if (itflowNotice) {
+            out.push({
+              id: 'dev-itflow',
+              message: itflowNotice,
+              tone: itflowNotice.startsWith('⚠') ? 'error' : 'success',
+              onDismiss: () => setItflowNotice(null)
+            });
+          }
+          if (resticNotice) {
+            out.push({
+              id: 'dev-restic',
+              message: resticNotice,
+              tone: resticNotice.startsWith('⚠') ? 'error' : 'success',
+              onDismiss: () => setResticNotice(null)
+            });
+          }
+          if (oemActionNotice) {
+            out.push({
+              id: 'dev-oem',
+              message: oemActionNotice,
+              tone: /fail|error|⚠/i.test(oemActionNotice) ? 'error' : 'info',
+              onDismiss: () => setOemActionNotice(null)
+            });
+          }
+          if (fieldsSavedNotice) {
+            out.push({
+              id: 'dev-fields-saved',
+              message: 'Attributes saved successfully and synchronized across policy inheritance hierarchy.',
+              tone: 'success',
+              onDismiss: () => setFieldsSavedNotice(false)
+            });
+          }
+          if (fieldsErrorNotice) {
+            out.push({
+              id: 'dev-fields-err',
+              message: fieldsErrorNotice,
+              tone: 'error',
+              onDismiss: () => setFieldsErrorNotice(null)
+            });
+          }
+          return out;
+        })()}
+      />
+
+      <DeviceActionsModal
+        isOpen={showActionsModal}
+        onClose={() => setShowActionsModal(false)}
+        device={effectiveDevice}
+        deviceStatus={deviceStatus}
+        enabledModules={enabledModules}
+        wakingUp={wakingUp}
+        enablingWol={enablingWol}
+        onWakeOnLan={handleWakeOnLan}
+        onEnableWol={handleEnableWol}
+      />
 
       {/* Step-Up MFA Modals */}
       <MfaChallengeModal

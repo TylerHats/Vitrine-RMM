@@ -699,6 +699,13 @@ int main(int argc, char* argv[]) {
                   });
                 } else if (mtype == "chat") {
                   vitrine_posix::handleInboundChatMessage(trayDir, srv, tok, devId, insecure, headlessFlag, traySeq, msg);
+                } else if (mtype == "chat_cleared") {
+                  if (!trayDir.empty()) {
+                    std::string histPath = trayDir + "/inbox/chat-history.json";
+                    vitrine_posix::writeTextFileAtomic(histPath, "[]", 0600);
+                    std::string typingPath = trayDir + "/inbox/chat-typing.json";
+                    unlink(typingPath.c_str());
+                  }
                 } else if (mtype == "chat_typing") {
                   bool active = msg.getBool("isTyping", msg.getBool("active", msg.getBool("typing", true)));
                   std::string sender = msg.getStr("sender", "IT Support");

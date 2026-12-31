@@ -741,7 +741,7 @@ mod win_proxy {
                     "\"{exe_path}\" --media-helper \"{pipe_prefix}\" \"{}\" \"{}\" {} {} {} 0 {} {}",
                     sanitize_identifier(&start.session_id, "s", 64),
                     start.mode,
-                    start.fps.unwrap_or(15).clamp(2, 30),
+                    start.fps.unwrap_or(30).clamp(2, 60),
                     start.max_width.unwrap_or(1920).clamp(640, 3840),
                     start.quality.unwrap_or(75).clamp(30, 95),
                     media_codec_to_cli_id(start.codec),
@@ -914,7 +914,7 @@ mod win_helper {
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
         GetDC, ReleaseDC, SelectObject, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HMONITOR, SetStretchBltMode, SRCCOPY,
+        DIB_RGB_COLORS, COLORONCOLOR, HBITMAP, HDC, HMONITOR, SetStretchBltMode, SRCCOPY,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING,
@@ -1238,9 +1238,10 @@ mod win_helper {
 
             let stop = Arc::new(AtomicBool::new(false));
             let desk_switched = Arc::new(AtomicBool::new(false));
-            let target_fps = Arc::new(AtomicI32::new(fps.clamp(2, 30)));
+            let target_fps = Arc::new(AtomicI32::new(fps.clamp(2, 60)));
             let target_max_w = Arc::new(AtomicI32::new(max_width.clamp(640, 3840)));
             let target_qual = Arc::new(AtomicI32::new(quality.clamp(30, 95)));
+            let lock_fps = Arc::new(AtomicBool::new(false));
             let active_mon = Arc::new(AtomicI32::new(monitor_index));
             let show_cur = Arc::new(AtomicBool::new(show_cursor));
             let geom = Arc::new(Mutex::new(CaptureGeom {
@@ -1287,6 +1288,7 @@ mod win_helper {
             let r_fps = Arc::clone(&target_fps);
             let r_maxw = Arc::clone(&target_max_w);
             let r_qual = Arc::clone(&target_qual);
+            let r_lock_fps = Arc::clone(&lock_fps);
             let r_mon = Arc::clone(&active_mon);
             let r_cur = Arc::clone(&show_cur);
             let r_priv = Arc::clone(&privacy);
@@ -1325,13 +1327,16 @@ mod win_helper {
                             }
                             "set_quality" => {
                                 if let Some(f) = val.get("fps").and_then(Value::as_i64) {
-                                    r_fps.store(f.clamp(2, 30) as i32, Ordering::Relaxed);
+                                    r_fps.store(f.clamp(2, 60) as i32, Ordering::Relaxed);
                                 }
                                 if let Some(w) = val.get("maxWidth").and_then(Value::as_i64) {
                                     r_maxw.store(w.clamp(640, 3840) as i32, Ordering::Relaxed);
                                 }
                                 if let Some(q) = val.get("quality").and_then(Value::as_i64) {
                                     r_qual.store(q.clamp(30, 95) as i32, Ordering::Relaxed);
+                                }
+                                if let Some(lf) = val.get("lockFps").and_then(Value::as_bool) {
+                                    r_lock_fps.store(lf, Ordering::Relaxed);
                                 }
                             }
                             "select_monitor" => {
@@ -1466,7 +1471,7 @@ mod win_helper {
                         if out_w == src_w && out_h == src_h {
                             BitBlt(hdc_mem, 0, 0, out_w, out_h, hdc_screen, src_l, src_t, SRCCOPY);
                         } else {
-                            SetStretchBltMode(hdc_mem, HALFTONE);
+                            SetStretchBltMode(hdc_mem, COLORONCOLOR);
                             StretchBlt(
                                 hdc_mem, 0, 0, out_w, out_h, hdc_screen, src_l, src_t, src_w,
                                 src_h, SRCCOPY,
@@ -1536,7 +1541,7 @@ mod win_helper {
                     ReleaseDC(ptr::null_mut(), hdc_screen);
                 }
 
-                let target_ms = 1000 / target_fps.load(Ordering::Relaxed).clamp(2, 30) as u64;
+                let target_ms = 1000 / target_fps.load(Ordering::Relaxed).clamp(2, 60) as u64;
                 let elapsed = frame_start.elapsed();
                 if elapsed < Duration::from_millis(target_ms) {
                     std::thread::sleep(Duration::from_millis(target_ms) - elapsed);

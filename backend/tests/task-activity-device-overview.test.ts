@@ -146,7 +146,7 @@ test('1. Device overview task activity aggregates tasks, updates, reboot flags, 
 
   const { items, summary } = res.json() as {
     items: Array<Record<string, any>>;
-    summary: { total: number; pending: number; running: number; completed: number; failed: number };
+    summary: { total: number; scheduled: number; pending: number; running: number; completed: number; failed: number };
   };
 
   // Running software_deployment should be ordered first
@@ -183,12 +183,13 @@ test('1. Device overview task activity aggregates tasks, updates, reboot flags, 
   assert.equal(byId.get('rem-rem-fail-1')?.severity, 'high');
 
   assert.equal(byId.get(`sched-sched-1-${devA}`)?.kind, 'scheduled_script');
-  assert.equal(byId.get(`sched-sched-1-${devA}`)?.status, 'pending');
+  assert.equal(byId.get(`sched-sched-1-${devA}`)?.status, 'scheduled');
 
-  // Verify summary counts: 1 running (sd-run-1), 5 pending (ota, reboot, p-crit, p-mod, sched-1), 1 completed (p-inst), 2 failed (scr-1, rem-fail-1)
+  // Verify summary counts: 1 running (sd-run-1), 1 scheduled (sched-1), 4 pending (ota, reboot, p-crit, p-mod), 1 completed (p-inst), 2 failed (scr-1, rem-fail-1)
   assert.equal(summary.total, 9);
   assert.equal(summary.running, 1);
-  assert.equal(summary.pending, 5);
+  assert.equal(summary.scheduled, 1);
+  assert.equal(summary.pending, 4);
   assert.equal(summary.completed, 1);
   assert.equal(summary.failed, 2);
 });

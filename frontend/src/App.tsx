@@ -621,6 +621,16 @@ function MainConsoleApp() {
   }, [refreshAuthAndPublic, purgeSensitiveSessionState]);
 
   useEffect(() => {
+    if (currentUser?.preferences) {
+      try {
+        localStorage.setItem('vitrine_user_preferences', JSON.stringify(currentUser.preferences));
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }, [currentUser?.preferences]);
+
+  useEffect(() => {
     const mediaQuery = window.matchMedia('(prefers-color-scheme: light)');
     const applyResolvedTheme = () => {
       const resolved = resolveEffectiveTheme(themeOverride, settings?.theme_mode, publicConfig?.theme_mode);
@@ -1378,6 +1388,10 @@ function MainConsoleApp() {
           onNavigateDevices={handleNavigateToDevices}
           currentUser={currentUser}
           onLogout={handleLogout}
+          onPreferencesSaved={(prefs) => {
+            setCurrentUser((prev) => (prev ? { ...prev, preferences: prefs } : prev));
+            setThemeOverride(prefs.themeMode === 'system' ? null : prefs.themeMode);
+          }}
           enabledModules={enabledModules}
         />
 

@@ -82,6 +82,7 @@ struct EncodedH264Sample {
   std::vector<uint8_t> annexB;
   bool isKeyframe = false;
   bool isHardware = false;
+  uint32_t ptsMs = 0;
   VideoCodec codec = VideoCodec::H264;
 };
 
@@ -705,7 +706,7 @@ class WinFfmpegPipeEncoder {
     if (codec != VideoCodec::H264 && codec != VideoCodec::VP9 && codec != VideoCodec::AV1) return false;
     width = std::max(16, width & ~1);
     height = std::max(16, height & ~1);
-    fps = std::max(2, std::min(30, fps));
+    fps = std::max(2, std::min(60, fps));
     int meanKbps = std::clamp(bitrateBps / 1000, 300, 8000);
 
     // Never tear down/restart running FFmpeg pipeline on periodic/keyframe requests;
@@ -1012,16 +1013,33 @@ class WinFfmpegPipeEncoder {
         L" -f rawvideo -pix_fmt bgra -s " + intToWstr(w) + L"x" + intToWstr(h) +
         L" -r " + intToWstr(fps) + L" -i pipe:0";
     if (chosenEnc == "libx264") {
-      cmd += L" -pix_fmt yuv420p -c:v libx264 -preset ultrafast -tune zerolatency -x264-params aud=1:repeat-headers=1:bframes=0 -b:v " +
+      cmd += L" -pix_fmt yuv420p -c:v libx264 -preset ultrafast -tune zerolatency -bf 0 -x264-params aud=1:repeat-headers=1:bframes=0 -b:v " +
              intToWstr(kbps) + L"k -maxrate " + intToWstr(kbps * 2) + L"k -bufsize " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f h264 pipe:1";
+    } else if (chosenEnc == "h264_nvenc") {
+      cmd += L" -pix_fmt nv12 -c:v h264_nvenc -preset p1 -tune ull -bf 0 -rc-lookahead 0 -zerolatency 1 -forced-idr 1 -b:v " +
+             intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -bsf:v h264_metadata=aud=insert -f h264 pipe:1";
+    } else if (chosenEnc == "h264_qsv") {
+      cmd += L" -pix_fmt nv12 -c:v h264_qsv -preset veryfast -bf 0 -async_depth 1 -look_ahead 0 -b:v " +
+             intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -bsf:v h264_metadata=aud=insert -f h264 pipe:1";
+    } else if (chosenEnc == "h264_amf") {
+      cmd += L" -pix_fmt nv12 -c:v h264_amf -usage ultralowlatency -quality speed -bf 0 -b:v " +
+             intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -bsf:v h264_metadata=aud=insert -f h264 pipe:1";
     } else if (codec == VideoCodec::H264) {
-      cmd += L" -pix_fmt nv12 -c:v " + wEnc + L" -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -bsf:v h264_metadata=aud=insert -f h264 pipe:1";
+      cmd += L" -pix_fmt nv12 -c:v " + wEnc + L" -bf 0 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -bsf:v h264_metadata=aud=insert -f h264 pipe:1";
     } else if (chosenEnc == "libvpx-vp9") {
-      cmd += L" -pix_fmt yuv420p -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -row-mt 1 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f ivf pipe:1";
+      cmd += L" -pix_fmt yuv420p -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -row-mt 1 -lag-in-frames 0 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f ivf pipe:1";
+    } else if (chosenEnc == "vp9_qsv") {
+      cmd += L" -pix_fmt nv12 -c:v vp9_qsv -bf 0 -async_depth 1 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f ivf pipe:1";
     } else if (chosenEnc == "libsvtav1") {
-      cmd += L" -pix_fmt yuv420p -c:v libsvtav1 -preset 10 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f ivf pipe:1";
+      cmd += L" -pix_fmt yuv420p -c:v libsvtav1 -preset 10 -svtav1-params lp=1:pred-struct=1 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f ivf pipe:1";
+    } else if (chosenEnc == "av1_nvenc") {
+      cmd += L" -pix_fmt nv12 -c:v av1_nvenc -preset p1 -tune ull -bf 0 -rc-lookahead 0 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f ivf pipe:1";
+    } else if (chosenEnc == "av1_qsv") {
+      cmd += L" -pix_fmt nv12 -c:v av1_qsv -bf 0 -async_depth 1 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f ivf pipe:1";
+    } else if (chosenEnc == "av1_amf") {
+      cmd += L" -pix_fmt nv12 -c:v av1_amf -usage ultralowlatency -quality speed -bf 0 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f ivf pipe:1";
     } else {
-      cmd += L" -pix_fmt nv12 -c:v " + wEnc + L" -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f ivf pipe:1";
+      cmd += L" -pix_fmt nv12 -c:v " + wEnc + L" -bf 0 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f ivf pipe:1";
     }
 
     SECURITY_ATTRIBUTES sa{};
@@ -1109,7 +1127,7 @@ class WinH264Encoder {
   bool ensureInitialized(int width, int height, int fps, int bitrateBps, int maxBitrateBps = 0) {
     width = std::max(16, width & ~1);
     height = std::max(16, height & ~1);
-    fps = std::max(2, std::min(30, fps));
+    fps = std::max(2, std::min(60, fps));
     int meanBps = std::clamp(bitrateBps, 350000, 8000000);
     int peakBps = (maxBitrateBps > meanBps)
         ? std::clamp(maxBitrateBps, meanBps + 250000, 14000000)
@@ -1337,7 +1355,7 @@ class WinH264Encoder {
   }
 
   bool encodeBgra(const uint8_t* bgra, int width, int height, int stride, int fps, int bitrateBps, bool forceKeyframe,
-                  std::vector<EncodedH264Sample>& outSamples, int maxBitrateBps = 0) {
+                  std::vector<EncodedH264Sample>& outSamples, int maxBitrateBps = 0, uint64_t captureTickMs = 0) {
     outSamples.clear();
     if (!bgra || width < 16 || height < 16 || stride < (width & ~1) * 4) return false;
     if (!ensureInitialized(width, height, fps, bitrateBps, maxBitrateBps)) return false;
@@ -1351,6 +1369,11 @@ class WinH264Encoder {
         return false;
       }
       activeHardware = ffmpegPipe.isHardwareAccelerated();
+      for (size_t i = 0; i < outSamples.size(); ++i) {
+        if (outSamples[i].ptsMs == 0 && captureTickMs != 0) {
+          outSamples[i].ptsMs = static_cast<uint32_t>((captureTickMs + i) & 0xFFFFFFFFULL);
+        }
+      }
       return true;
     }
 
@@ -1384,7 +1407,9 @@ class WinH264Encoder {
     inBuf->Release();
 
     LONGLONG dur100ns = 10000000LL / std::max(1, curFps);
-    LONGLONG pts100ns = sampleIndex * dur100ns;
+    LONGLONG pts100ns = (captureTickMs > 0)
+        ? static_cast<LONGLONG>(captureTickMs) * 10000LL
+        : sampleIndex * dur100ns;
     sampleIndex++;
     inSample->SetSampleTime(pts100ns);
     inSample->SetSampleDuration(dur100ns);
@@ -1524,6 +1549,7 @@ class WinH264Encoder {
   bool initialized = false;
   bool activeHardware = false;
   int hwFailedMask = 0;
+  bool forceBaselineProfile = false;
   VideoCodec requestedCodec = VideoCodec::H264;
   VideoCodec activeCodec = VideoCodec::H264;
   bool mfStarted = false;
@@ -1705,9 +1731,13 @@ class WinH264Encoder {
     };
 
     auto trySetOutputProfiles = [&](bool* outUsedMain) -> HRESULT {
-      const UINT32 h264Profiles[] = {77, 66, 0};
+      // Constrained Baseline (66) mathematically forbids B-frames on all H.264 HW drivers.
+      const UINT32 h264ProfilesBaselineFirst[] = {66, 77, 0};
+      const UINT32 h264ProfilesMainFirst[] = {77, 66, 0};
       const UINT32 otherProfiles[] = {0};
-      const UINT32* profiles = (codec == VideoCodec::H264) ? h264Profiles : otherProfiles;
+      const UINT32* profiles = (codec == VideoCodec::H264)
+          ? (forceBaselineProfile ? h264ProfilesBaselineFirst : h264ProfilesMainFirst)
+          : otherProfiles;
       const size_t profCount = (codec == VideoCodec::H264) ? 3 : 1;
       HRESULT hrLast = E_FAIL;
       for (size_t pi = 0; pi < profCount; ++pi) {
@@ -1722,6 +1752,10 @@ class WinH264Encoder {
       }
       return hrLast;
     };
+
+    // Apply low-latency & 0 B-frames BEFORE media type negotiation so HW MFTs (QSV/NVENC/AMF)
+    // latch them during SetOutputType/SetInputType, and re-apply AFTER negotiation below.
+    applySettings(false);
 
     bool usedMainProfile = false;
     bool typesOk = false;
@@ -1805,6 +1839,10 @@ class WinH264Encoder {
     if (SUCCEEDED(outData.pSample->GetUINT32(kMfSampleExtensionCleanPoint, &cleanPt)) && cleanPt != 0) {
       sampleOut.isKeyframe = true;
     }
+    LONGLONG outPts100ns = 0;
+    if (SUCCEEDED(outData.pSample->GetSampleTime(&outPts100ns)) && outPts100ns > 0) {
+      sampleOut.ptsMs = static_cast<uint32_t>((outPts100ns / 10000LL) & 0xFFFFFFFFULL);
+    }
 
     IMFMediaBuffer* flatBuf = nullptr;
     if (SUCCEEDED(outData.pSample->ConvertToContiguousBuffer(&flatBuf)) && flatBuf) {
@@ -1822,9 +1860,62 @@ class WinH264Encoder {
           containsIdrNalu(sampleOut.annexB.data(), sampleOut.annexB.size())) {
         sampleOut.isKeyframe = true;
       }
+      if (activeCodec == VideoCodec::H264 && !forceBaselineProfile &&
+          containsBSliceNalu(sampleOut.annexB.data(), sampleOut.annexB.size())) {
+        // Driver ignored CODECAPI_AVEncMPVDefaultBPictureCount=0 and emitted a B-slice;
+        // latch Baseline profile (66) which forbids B-frames per H.264 spec.
+        forceBaselineProfile = true;
+        shutdown();
+        return false;
+      }
       outSamples.push_back(std::move(sampleOut));
     }
     return true;
+  }
+
+  static uint32_t readUeGolomb(const uint8_t* data, size_t len, size_t& bitPos) {
+    size_t zeros = 0;
+    while (bitPos < len * 8) {
+      uint8_t bit = (data[bitPos / 8] >> (7 - (bitPos % 8))) & 1;
+      ++bitPos;
+      if (bit == 1) break;
+      ++zeros;
+      if (zeros > 16) return 0xFFFFFFFFu;
+    }
+    uint32_t val = 0;
+    for (size_t i = 0; i < zeros && bitPos < len * 8; ++i) {
+      uint8_t bit = (data[bitPos / 8] >> (7 - (bitPos % 8))) & 1;
+      ++bitPos;
+      val = (val << 1) | bit;
+    }
+    return ((1u << zeros) - 1u) + val;
+  }
+
+  static bool containsBSliceNalu(const uint8_t* data, size_t len) {
+    for (size_t i = 0; i + 5 < len; ++i) {
+      size_t startLen = 0;
+      if (data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x01) {
+        startLen = 3;
+      } else if (data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x00 && data[i + 3] == 0x01) {
+        startLen = 4;
+      }
+      if (startLen == 0) continue;
+      size_t hdrIdx = i + startLen;
+      if (hdrIdx + 2 >= len) break;
+      uint8_t naluType = data[hdrIdx] & 0x1F;
+      if (naluType == 1) {
+        size_t bitPos = 0;
+        const uint8_t* slicePayload = data + hdrIdx + 1;
+        size_t rem = std::min<size_t>(8, len - (hdrIdx + 1));
+        readUeGolomb(slicePayload, rem, bitPos); // first_mb_in_slice
+        uint32_t sliceType = readUeGolomb(slicePayload, rem, bitPos);
+        if (sliceType != 0xFFFFFFFFu && (sliceType % 5u) == 1u) {
+          return true;
+        }
+      }
+      i = hdrIdx;
+    }
+    return false;
   }
 
   static bool containsIdrNalu(const uint8_t* data, size_t len) {

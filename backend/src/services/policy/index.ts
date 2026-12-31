@@ -622,6 +622,41 @@ export function parsePolicyBannerConfig(rawJson?: string | null): BannerConfig {
   }
 }
 
+export function normalizeChatArchiveMinRole(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (s === 'super_admin' || s === 'admin' || s === 'technician') return s;
+  if (s.startsWith('role:') && /^[A-Za-z0-9._-]{1,80}$/.test(s.slice(5))) return s;
+  return 'technician';
+}
+
+export function canUserViewChatArchives(user: any, policy: { chatArchiveMinRole?: string } | null | undefined): boolean {
+  if (!user) return false;
+  const role = String(user.role || '').trim().toLowerCase();
+  if (role === 'super_admin' || role === 'msp_super_admin') return true;
+  const minRole = normalizeChatArchiveMinRole(policy?.chatArchiveMinRole);
+  if (minRole === 'super_admin') return false;
+  if (minRole === 'admin') {
+    if (role === 'admin') return true;
+    if (user.custom_role_id) {
+      try {
+        const cr = db.prepare('SELECT base_tier FROM custom_roles WHERE id = ?').get(String(user.custom_role_id)) as
+          | { base_tier?: string }
+          | undefined;
+        const bt = String(cr?.base_tier || '').toLowerCase();
+        return bt === 'admin' || bt === 'super_admin';
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  if (minRole.startsWith('role:')) {
+    const reqRoleId = minRole.slice(5);
+    return Boolean(user.custom_role_id && String(user.custom_role_id) === reqRoleId);
+  }
+  return true;
+}
+
 export interface PolicyRule {
   id: string;
   name: string;
@@ -634,6 +669,7 @@ export interface PolicyRule {
   consentSkipWhenLocked: boolean;
   consentSkipRoles: string[];
   autoLockOnDisconnect: boolean;
+  chatArchiveMinRole: string;
   patchSchedule: string;
   patchRebootEnforcement: string;
   selfHealingEnabled: boolean;
@@ -745,6 +781,7 @@ function buildBaseEffectivePolicy(
     consentSkipWhenLocked: Boolean(globalRow?.consent_skip_when_locked ?? 1),
     consentSkipRoles: parseConsentSkipRoles(globalRow?.consent_skip_roles_json),
     autoLockOnDisconnect: Boolean(globalRow?.auto_lock_on_disconnect ?? 1),
+    chatArchiveMinRole: normalizeChatArchiveMinRole(globalRow?.chat_archive_min_role),
     patchSchedule: globalRow?.patch_schedule ?? 'Tuesdays @ 02:00 AM',
     patchRebootEnforcement: globalRow?.patch_reboot_enforcement ?? 'Prompt 4h, then force reboot',
     selfHealingEnabled: Boolean(globalRow?.self_healing_enabled ?? 1),
@@ -1054,6 +1091,7 @@ const SQLITE_POLICY_DEFAULTS: Record<string, unknown> = {
   consent_skip_when_locked: 1,
   consent_skip_roles_json: '["Server","Domain Controller"]',
   auto_lock_on_disconnect: 1,
+  chat_archive_min_role: 'technician',
   patch_schedule: 'Tuesdays @ 02:00 AM',
   patch_reboot_enforcement: 'Prompt 4h, then force reboot',
   self_healing_enabled: 1,
@@ -1144,6 +1182,7 @@ function applyOverrides(target: EffectiveDevicePolicy, source: any, _globalRow?:
   if (shouldApply('consent_skip_when_locked')) target.consentSkipWhenLocked = Boolean(source.consent_skip_when_locked);
   if (shouldApply('consent_skip_roles_json')) target.consentSkipRoles = parseConsentSkipRoles(source.consent_skip_roles_json);
   if (shouldApply('auto_lock_on_disconnect')) target.autoLockOnDisconnect = Boolean(source.auto_lock_on_disconnect);
+  if (shouldApply('chat_archive_min_role')) target.chatArchiveMinRole = normalizeChatArchiveMinRole(source.chat_archive_min_role);
   if (shouldApply('patch_schedule')) target.patchSchedule = source.patch_schedule;
   if (shouldApply('patch_reboot_enforcement')) target.patchRebootEnforcement = source.patch_reboot_enforcement;
   if (shouldApply('self_healing_enabled')) target.selfHealingEnabled = Boolean(source.self_healing_enabled);

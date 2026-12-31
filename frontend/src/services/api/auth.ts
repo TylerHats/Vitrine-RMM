@@ -2,12 +2,27 @@ import type {
   AuthStatusResponse,
   AuthUser,
   PublicPortalConfig,
-  ActiveAuthSession
+  ActiveAuthSession,
+  UserPreferences
 } from '../../types/index.js';
 import { setStoredSessionToken, requestJson } from './client.js';
 
 export async function fetchAuthStatus(): Promise<AuthStatusResponse> {
   return requestJson<AuthStatusResponse>('/auth/status', { suppressAuthEvent: true });
+}
+
+export async function fetchUserPreferences(): Promise<{ success: boolean; preferences: UserPreferences }> {
+  return requestJson<{ success: boolean; preferences: UserPreferences }>('/auth/preferences');
+}
+
+export async function saveUserPreferences(
+  prefs: Partial<UserPreferences>
+): Promise<{ success: boolean; preferences: UserPreferences; error?: string }> {
+  return requestJson<{ success: boolean; preferences: UserPreferences; error?: string }>('/auth/preferences', {
+    method: 'PUT',
+    body: JSON.stringify(prefs),
+    returnErrorPayload: true
+  });
 }
 
 export async function setupInitialSuperAdmin(data: {

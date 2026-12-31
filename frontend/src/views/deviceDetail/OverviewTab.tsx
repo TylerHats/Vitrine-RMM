@@ -4,7 +4,6 @@ import {
   Award,
   BarChart3,
   Check,
-  Clock,
   Copy,
   Cpu,
   Download,
@@ -99,16 +98,13 @@ interface OverviewTabProps {
   onOpenManualWarranty: () => void;
   onLookupWarranty: () => void;
   onSaveManualWarranty: (e: React.FormEvent) => void;
-  isMaintenanceActive: boolean;
-  maintenanceDuration: number;
-  onChangeMaintenanceDuration: (minutes: number) => void;
-  onToggleMaintenance: () => void;
   itflowInfo: DeviceItflowStatus | null;
   syncingItflow: boolean;
   itflowNotice: string | null;
   onSyncItflow: () => void;
   isBitlockerRevealed: boolean;
   revealedBitlockerKey: string | null;
+  revealedBitlockerVolumeKeys?: Record<string, string>;
   bitlockerError: string | null;
   onRequestBitlockerReveal: () => void;
   revealedOsKey: string | null;
@@ -202,7 +198,6 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   onCancelEnableWol,
   warranty,
   loadingWarranty,
-  warrantyNotice,
   editingWarranty,
   savingWarranty,
   warrantyDraft,
@@ -211,16 +206,12 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   onOpenManualWarranty,
   onLookupWarranty,
   onSaveManualWarranty,
-  isMaintenanceActive,
-  maintenanceDuration,
-  onChangeMaintenanceDuration,
-  onToggleMaintenance,
   itflowInfo,
   syncingItflow,
-  itflowNotice,
   onSyncItflow,
   isBitlockerRevealed,
   revealedBitlockerKey,
+  revealedBitlockerVolumeKeys,
   bitlockerError,
   onRequestBitlockerReveal,
   revealedOsKey,
@@ -240,7 +231,6 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   resticIncludePaths,
   onChangeResticIncludePaths,
   runningRestic,
-  resticNotice,
   resticSnapshots,
   restoringSnapshotId,
   browsingSnapshotId,
@@ -487,7 +477,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
               : isWolConfigured
                 ? `NIC wake packets & OS power settings configured${device.wol_configured_at ? ` (${new Date(device.wol_configured_at).toLocaleString()})` : ''}.`
                 : isWolFailed
-                  ? `Last enablement attempt reported: ${wolStatusRaw}. Retry configuration when online.`
+                  ? `Last enablement attempt reported: ${wolStatusRaw}. ${deviceStatus === 'online' ? 'Retry configuration from the Actions menu.' : 'Retry configuration when online.'}`
                   : isWolUnavailable
                     ? 'No network card (MAC) address has been reported for this device.'
                     : isWolPending
@@ -536,19 +526,17 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                       >
                         {cancellingWol ? 'Cancelling...' : 'Cancel Pending WoL'}
                       </button>
-                    ) : (
-                      onEnableWol && (
-                        <button
-                          type="button"
-                          className="btn-glass"
-                          style={{ fontSize: '0.7rem', padding: '0.2rem 0.55rem' }}
-                          disabled={enablingWol}
-                          onClick={onEnableWol}
-                        >
-                          {enablingWol ? 'Queueing...' : isWolConfigured ? 'Re-Verify WoL' : 'Enable / Queue WoL'}
-                        </button>
-                      )
-                    )}
+                    ) : !isWolConfigured && onEnableWol ? (
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{ fontSize: '0.7rem', padding: '0.2rem 0.55rem' }}
+                        disabled={enablingWol}
+                        onClick={onEnableWol}
+                      >
+                        {enablingWol ? 'Queueing...' : 'Enable / Queue WoL'}
+                      </button>
+                    ) : null}
                   </div>
                 )}
               </>
@@ -668,8 +656,8 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
         </div>
       </div>
 
-      {/* OEM Warranty Lifecycle & Maintenance Toolbar */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr', gap: '1.5rem' }}>
+      {/* OEM Warranty Lifecycle */}
+      <div style={{ display: 'block' }}>
         {/* Warranty Lifecycle Card */}
         <div className="glass-card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
@@ -700,24 +688,6 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
               </div>
             )}
           </div>
-
-          {warrantyNotice && (
-            <div
-              style={{
-                marginBottom: '0.85rem',
-                padding: '0.55rem 0.85rem',
-                borderRadius: '6px',
-                fontSize: '0.78rem',
-                background: warrantyNotice.startsWith('✓') ? 'rgba(16, 185, 129, 0.12)' : 'rgba(245, 158, 11, 0.12)',
-                border: `1px solid ${
-                  warrantyNotice.startsWith('✓') ? 'rgba(16, 185, 129, 0.35)' : 'rgba(245, 158, 11, 0.35)'
-                }`,
-                color: warrantyNotice.startsWith('✓') ? 'var(--accent-success)' : 'var(--accent-warning)'
-              }}
-            >
-              {warrantyNotice}
-            </div>
-          )}
 
           {editingWarranty ? (
             <form
@@ -952,51 +922,6 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
             </div>
           )}
         </div>
-
-        {/* Maintenance Mode Scheduler */}
-        <div className="glass-card">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', marginBottom: '1.25rem' }}>
-            <Clock size={20} color="var(--accent-warning)" />
-            <h3 style={{ fontSize: '1.1rem', fontWeight: 600 }}>Maintenance &amp; Mute Window</h3>
-          </div>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', fontSize: '0.85rem' }}>
-            <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
-              Temporarily mute condition watchdogs and ticketing alerts while performing maintenance or manual driver installs.
-            </p>
-
-            <div className="form-group">
-              <label className="form-label">Duration Preset</label>
-              <select
-                className="glass-select"
-                value={maintenanceDuration}
-                onChange={(e) => onChangeMaintenanceDuration(parseInt(e.target.value, 10))}
-                disabled={isMaintenanceActive || !canMutate}
-              >
-                <option value={30}>30 Minutes</option>
-                <option value={60}>1 Hour</option>
-                <option value={240}>4 Hours</option>
-                <option value={1440}>24 Hours (Full Day)</option>
-              </select>
-            </div>
-
-            {canMutate && (
-              <button
-                type="button"
-                className={`btn-glass ${isMaintenanceActive ? 'btn-danger' : 'btn-primary'}`}
-                onClick={onToggleMaintenance}
-                style={{ width: '100%', justifyContent: 'center' }}
-              >
-                <Clock size={15} />
-                <span>
-                  {isMaintenanceActive
-                    ? 'Cancel Active Maintenance Window'
-                    : `Engage Maintenance (${maintenanceDuration}m)`}
-                </span>
-              </button>
-            )}
-          </div>
-        </div>
       </div>
 
       {/* ITFlow Asset Synchronization Card */}
@@ -1056,24 +981,6 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
             )}
           </div>
         </div>
-
-        {itflowNotice && (
-          <div
-            style={{
-              marginBottom: '0.85rem',
-              padding: '0.55rem 0.8rem',
-              borderRadius: '8px',
-              fontSize: '0.8rem',
-              background: itflowNotice.startsWith('⚠') ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
-              color: itflowNotice.startsWith('⚠') ? 'var(--accent-danger)' : 'var(--accent-success)',
-              border: `1px solid ${
-                itflowNotice.startsWith('⚠') ? 'rgba(239, 68, 68, 0.3)' : 'rgba(16, 185, 129, 0.3)'
-              }`
-            }}
-          >
-            {itflowNotice}
-          </div>
-        )}
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '1rem', fontSize: '0.84rem' }}>
           <div>
@@ -1206,6 +1113,64 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
               </div>
               {bitlockerError && (
                 <div style={{ marginTop: '0.4rem', fontSize: '0.76rem', color: 'var(--accent-danger)' }}>{bitlockerError}</div>
+              )}
+              {(hardwareDetails?.storage?.volumes || []).length > 0 && (
+                <div
+                  style={{
+                    marginTop: '0.6rem',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.35rem'
+                  }}
+                >
+                  <span style={{ color: 'var(--text-dim)', fontSize: '0.7rem', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                    Per-Volume Encryption Status
+                  </span>
+                  {(hardwareDetails?.storage?.volumes || []).map((vol, idx) => {
+                    const mp = String(vol.mount || '/').trim();
+                    const mpKey = mp.toUpperCase();
+                    const blStat = String(vol.bitlockerStatus || '').trim();
+                    const isEnc =
+                      blStat.toLowerCase().includes('encrypted') && !blStat.toLowerCase().includes('not');
+                    const volKey =
+                      isBitlockerRevealed && revealedBitlockerVolumeKeys
+                        ? revealedBitlockerVolumeKeys[mpKey] || ''
+                        : '';
+                    return (
+                      <div
+                        key={`${mp}-${idx}`}
+                        style={{
+                          padding: '0.38rem 0.55rem',
+                          borderRadius: '6px',
+                          background: 'var(--surface-panel-muted)',
+                          border: '1px solid var(--glass-border)',
+                          fontSize: '0.74rem',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '0.2rem'
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem' }}>
+                          <span style={{ fontWeight: 600 }}>
+                            {mp} {vol.label ? <span style={{ fontWeight: 400, color: 'var(--text-dim)' }}>({vol.label})</span> : null}
+                          </span>
+                          <span
+                            className={`status-pill ${isEnc ? 'status-online' : 'status-reboot'}`}
+                            style={{ fontSize: '0.62rem', padding: '0.05rem 0.38rem' }}
+                          >
+                            {blStat || 'Not Reported'}
+                            {vol.hasRecoveryKey ? ' · Key Escrowed' : ''}
+                          </span>
+                        </div>
+                        {isBitlockerRevealed && (
+                          <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem', color: volKey ? 'var(--primary)' : 'var(--text-dim)', wordBreak: 'break-all' }}>
+                            {volKey || (isEnc ? 'No recovery key escrowed for this volume' : 'Not encrypted — no BitLocker recovery key detected')}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
 
@@ -1467,11 +1432,6 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                         {runningRestic ? 'Backing Up...' : 'Run Backup'}
                       </button>
                     )}
-                  </div>
-                )}
-                {resticNotice && (
-                  <div style={{ fontSize: '0.74rem', color: resticNotice.startsWith('✓') ? 'var(--accent-success)' : 'var(--accent-danger)' }}>
-                    {resticNotice}
                   </div>
                 )}
                 {resticSnapshots.length > 0 && (

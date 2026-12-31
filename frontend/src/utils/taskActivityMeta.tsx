@@ -77,6 +77,7 @@ export function getTaskSeverityPalette(
   if (status === 'failed') return SEVERITY_PALETTE.critical;
   if (status === 'completed') return SEVERITY_PALETTE.success;
   if (status === 'pending') return SEVERITY_PALETTE.warning;
+  if (status === 'scheduled') return SEVERITY_PALETTE.info;
   return SEVERITY_PALETTE.info;
 }
 
@@ -154,6 +155,23 @@ export function getTaskKindMeta(item: TaskActivityItem): {
 }
 
 export function renderTaskStatusPill(status: TaskActivityItem['status']): React.ReactElement {
+  if (status === 'scheduled') {
+    return (
+      <span
+        className="status-pill"
+        style={{
+          fontSize: '0.7rem',
+          gap: '0.3rem',
+          whiteSpace: 'nowrap',
+          background: 'rgba(139, 92, 246, 0.16)',
+          color: '#a78bfa',
+          border: '1px solid rgba(139, 92, 246, 0.42)'
+        }}
+      >
+        <CalendarClock size={12} /> Scheduled
+      </span>
+    );
+  }
   if (status === 'pending') {
     return (
       <span className="status-pill status-reboot" style={{ fontSize: '0.7rem', gap: '0.3rem', whiteSpace: 'nowrap' }}>

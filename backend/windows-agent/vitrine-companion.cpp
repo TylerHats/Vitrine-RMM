@@ -811,6 +811,27 @@ static void flushTrayOutbox(const HardenedTrayPaths &trayPaths,
     }
   }
 
+  // 1b. Live chat window open/closed state from tray
+  std::wstring winStatePath = joinPath(outboxDir, L"chat-window-state.json");
+  if (fileExists(winStatePath)) {
+    std::string rawWs;
+    bool readWsOk = readTrayIpcFileBounded(winStatePath, rawWs, 4096);
+    DeleteFileW(winStatePath.c_str());
+    JsonVal wj;
+    if (readWsOk && parseJson(rawWs, wj) && wj.type == JsonVal::J_OBJ) {
+      bool isOpen = wj.getBool("open", false);
+      std::string wsPayload = "{\"type\":\"chat_window_state\",\"deviceId\":\"" + jsonEscape(deviceId) +
+          "\",\"open\":" + std::string(isOpen ? "true" : "false") + "}";
+      if (ws && ws->isConnected()) {
+        ws->sendText(wsPayload);
+      } else {
+        httpRequest(serverUrl + "/api/agent/chat/window-state", "POST", wsPayload,
+                    {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", token}},
+                    allowSelfSigned, 3000);
+      }
+    }
+  }
+
   // 2. Outbound chat messages (legacy tray-outbox.json + chat-outbox-*.json with optional attachment)
   std::vector<std::wstring> chatOutboxFiles;
   std::wstring outboxPath = joinPath(outboxDir, L"tray-outbox.json");
@@ -4822,6 +4843,15 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                     const JsonVal *pv = msg.get("payload");
                     JsonVal chObj = (pv && pv->type == JsonVal::J_OBJ) ? *pv : msg;
                     deliverInboundChatMessageWin(trayPaths, traySeq, srv, tok, devId, allowSelfSigned, chObj);
+                  } else if (mtype == "chat_cleared") {
+                    if (isSafeDirectoryNoReparse(trayPaths.inboxDir)) {
+                      // Remove persisted chat history so the tray renders a clean fresh chat log
+                      std::wstring histPath = joinPath(trayPaths.inboxDir, L"chat-history.json");
+                      DeleteFileW(histPath.c_str());
+                      std::wstring typingPath = joinPath(trayPaths.inboxDir, L"chat-typing.json");
+                      DeleteFileW(typingPath.c_str());
+                      writeTextFileAtomic(joinPath(trayPaths.inboxDir, L"chat-history.json"), "[]");
+                    }
                   } else if (mtype == "chat_typing") {
                     std::string role = toLowerAscii(msg.getStr("senderRole", "technician"));
                     if (role != "end_user") {

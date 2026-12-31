@@ -3,7 +3,6 @@ import {
   Archive,
   ArrowLeft,
   Bell,
-  CheckCircle2,
   ChevronDown,
   Clock,
   Cpu,
@@ -12,13 +11,12 @@ import {
   KeyRound,
   Monitor,
   Network,
-  Power,
+  Play,
   RotateCw,
   ShieldAlert,
   ShieldCheck,
   Terminal,
-  Trash2,
-  Zap
+  Trash2
 } from 'lucide-react';
 import type {
   Device,
@@ -47,6 +45,8 @@ interface DeviceDetailHeaderProps {
   extendedTelemetry: ExtendedTelemetryData | null;
   isMaintenanceActive: boolean;
   maintenanceUntil: string | null;
+  maintenanceDuration: number;
+  onChangeMaintenanceDuration: (minutes: number) => void;
   currentRole: string;
   isManualRole: boolean;
   savingRole: boolean;
@@ -55,15 +55,12 @@ interface DeviceDetailHeaderProps {
   onOpenRemote: (device: Device, isGhost: boolean) => void;
   onOpenBgTools: (device: Device, initialTab?: string) => void;
   onOpenLaps: (device: Device) => void;
+  onOpenActionsModal: () => void;
   onOpenQuarantine: (device: Device) => void;
-  wakingUp: boolean;
-  enablingWol: boolean;
   cancellingWol?: boolean;
   pendingWolTaskId?: string | null;
   provisioningAmt: boolean;
   refreshingLive: boolean;
-  onWakeOnLan: (bootTarget?: 'normal' | 'bios_uefi' | 'pxe') => void;
-  onEnableWol: () => void;
   onCancelEnableWol?: (taskId: string) => void;
   onProvisionAmt: () => void;
   onLiveRefresh: () => void;
@@ -131,6 +128,8 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
   extendedTelemetry,
   isMaintenanceActive,
   maintenanceUntil,
+  maintenanceDuration,
+  onChangeMaintenanceDuration,
   currentRole,
   isManualRole,
   savingRole,
@@ -139,16 +138,10 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
   onOpenRemote,
   onOpenBgTools,
   onOpenLaps,
+  onOpenActionsModal,
   onOpenQuarantine,
-  wakingUp,
-  enablingWol,
-  cancellingWol,
-  pendingWolTaskId,
   provisioningAmt,
   refreshingLive,
-  onWakeOnLan,
-  onEnableWol,
-  onCancelEnableWol,
   onProvisionAmt,
   onLiveRefresh,
   onOpenSendNoticeModal,
@@ -182,14 +175,8 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
   onRequestOffboard,
   onRequestForceArchive,
   onRequestPurgeFromArchive,
-  companionDeployNotice,
-  onDismissCompanionNotice,
-  wolNotice,
-  onDismissWolNotice,
   wolChainResult,
   onHideWolTrace,
-  amtNotice,
-  onDismissAmtNotice,
   onToggleMaintenance
 }) => {
   const [showMoreActions, setShowMoreActions] = useState(false);
@@ -349,37 +336,68 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
           </div>
         </div>
 
-        {/* Quick Action Toolbar */}
+        {/* Quick Action Toolbar (compact rounded-square icon buttons) */}
         {canMutate && (
-          <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', alignItems: 'center' }}>
-            {deviceStatus === 'offline' && (
-              <button
-                type="button"
-                className="btn-glass"
-                style={{
-                  background: 'rgba(56, 189, 248, 0.16)',
-                  color: 'var(--primary)',
-                  border: '1px solid rgba(56, 189, 248, 0.4)'
-                }}
-                onClick={() => onWakeOnLan('normal')}
-                disabled={wakingUp}
-                title="Send Wake-on-LAN / peer-relayed wake signal and verify endpoint reachability"
-              >
-                <Zap size={15} /> {wakingUp ? 'Waking Device...' : 'Wake Device'}
-              </button>
-            )}
-
-            <button type="button" className="btn-glass btn-primary" onClick={() => onOpenRemote(device, false)}>
-              <Monitor size={15} /> Remote Desktop
+          <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
+            <button
+              type="button"
+              className="btn-glass btn-primary"
+              onClick={() => onOpenRemote(device, false)}
+              title="Remote Desktop"
+              aria-label="Remote Desktop"
+              style={{ width: '38px', height: '38px', padding: 0, borderRadius: '10px', justifyContent: 'center' }}
+            >
+              <Monitor size={17} />
             </button>
-            <button type="button" className="btn-glass" onClick={() => onOpenRemote(device, true)}>
-              <EyeOff size={15} color="var(--secondary)" /> Ghost Session
+            <button
+              type="button"
+              className="btn-glass"
+              onClick={() => onOpenRemote(device, true)}
+              title="Ghost Session"
+              aria-label="Ghost Session"
+              style={{ width: '38px', height: '38px', padding: 0, borderRadius: '10px', justifyContent: 'center' }}
+            >
+              <EyeOff size={17} color="var(--secondary)" />
             </button>
-            <button type="button" className="btn-glass" onClick={() => onOpenBgTools(device, 'terminal')}>
-              <Terminal size={15} /> Shell
+            <button
+              type="button"
+              className="btn-glass"
+              onClick={() => onOpenBgTools(device, 'terminal')}
+              title="Shell / Terminal"
+              aria-label="Shell / Terminal"
+              style={{ width: '38px', height: '38px', padding: 0, borderRadius: '10px', justifyContent: 'center' }}
+            >
+              <Terminal size={17} />
             </button>
-            <button type="button" className="btn-glass" onClick={() => onOpenLaps(device)}>
-              <KeyRound size={15} color="var(--accent-warning)" /> LAPS Vault
+            <button
+              type="button"
+              className="btn-glass"
+              onClick={() => onOpenLaps(device)}
+              title="LAPS Vault"
+              aria-label="LAPS Vault"
+              style={{ width: '38px', height: '38px', padding: 0, borderRadius: '10px', justifyContent: 'center' }}
+            >
+              <KeyRound size={17} color="var(--accent-warning)" />
+            </button>
+            <button
+              type="button"
+              className="btn-glass"
+              onClick={onOpenActionsModal}
+              title="Run Actions, Power & Scripts"
+              aria-label="Run Actions, Power & Scripts"
+              id="btn-device-actions-modal"
+              style={{
+                width: '38px',
+                height: '38px',
+                padding: 0,
+                borderRadius: '10px',
+                justifyContent: 'center',
+                background: 'rgba(16, 185, 129, 0.14)',
+                border: '1px solid rgba(16, 185, 129, 0.42)',
+                color: 'var(--accent-success)'
+              }}
+            >
+              <Play size={16} />
             </button>
             {isTemporaryOrNonServiceAgent(device) && (
               <button
@@ -435,52 +453,52 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
                     boxShadow: '0 16px 36px rgba(15, 23, 42, 0.28)'
                   }}
                 >
-                  {deviceStatus === 'online' && (
-                    <button
-                      type="button"
-                      className="btn-glass"
-                      style={{ justifyContent: 'flex-start', width: '100%', fontSize: '0.8rem', border: 'none' }}
-                      onClick={() => {
-                        setShowMoreActions(false);
-                        onWakeOnLan('normal');
-                      }}
-                      disabled={wakingUp}
-                    >
-                      <Zap size={14} color="var(--primary)" /> {wakingUp ? 'Waking Device...' : 'Test Wake Reachability'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn-glass"
-                    style={{ justifyContent: 'flex-start', width: '100%', fontSize: '0.8rem', border: 'none' }}
-                    onClick={() => {
-                      setShowMoreActions(false);
-                      onEnableWol();
+                  {/* Maintenance Mode Control */}
+                  <div
+                    style={{
+                      padding: '0.4rem 0.55rem',
+                      borderRadius: '8px',
+                      background: 'var(--surface-panel-muted)',
+                      border: '1px solid var(--glass-border)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.35rem',
+                      marginBottom: '0.2rem'
                     }}
-                    disabled={enablingWol}
-                    id="btn-enable-wol-action"
                   >
-                    <Zap size={14} color="var(--primary)" />{' '}
-                    {enablingWol
-                      ? 'Queueing WoL...'
-                      : deviceStatus === 'online'
-                        ? 'Enable WoL (OS & BIOS)'
-                        : 'Enable WoL (Queue for Online)'}
-                  </button>
-                  {enabledModules.intel_amt && Boolean(device.intel_amt_enabled) && isIntelAmtEligible(device) && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.73rem', fontWeight: 600, color: isMaintenanceActive ? 'var(--accent-warning)' : 'var(--text-main)' }}>
+                      <Clock size={13} color="var(--accent-warning)" />
+                      <span>{isMaintenanceActive ? 'Maintenance Active' : 'Maintenance Mode'}</span>
+                    </div>
+                    {!isMaintenanceActive && (
+                      <select
+                        className="glass-select"
+                        aria-label="Maintenance mode duration"
+                        value={maintenanceDuration}
+                        onChange={(e) => onChangeMaintenanceDuration(parseInt(e.target.value, 10))}
+                        style={{ fontSize: '0.74rem', padding: '0.22rem 0.45rem', minHeight: 'auto' }}
+                      >
+                        <option value={30}>30 Minutes</option>
+                        <option value={60}>1 Hour</option>
+                        <option value={240}>4 Hours</option>
+                        <option value={1440}>24 Hours</option>
+                      </select>
+                    )}
                     <button
                       type="button"
-                      className="btn-glass"
-                      style={{ justifyContent: 'flex-start', width: '100%', fontSize: '0.8rem', border: 'none', color: 'var(--accent-warning)' }}
+                      className={`btn-glass ${isMaintenanceActive ? 'btn-danger' : 'btn-primary'}`}
+                      style={{ width: '100%', justifyContent: 'center', fontSize: '0.74rem', padding: '0.26rem 0.5rem' }}
                       onClick={() => {
                         setShowMoreActions(false);
-                        onWakeOnLan('bios_uefi');
+                        onToggleMaintenance();
                       }}
-                      disabled={wakingUp}
                     >
-                      <Power size={14} /> Peer-Relayed AMT Boot
+                      {isMaintenanceActive
+                        ? 'Cancel Maintenance Window'
+                        : `Engage Maintenance (${maintenanceDuration}m)`}
                     </button>
-                  )}
+                  </div>
+                  <div style={{ height: '1px', background: 'var(--border-glass)', margin: '0.2rem 0.4rem' }} />
                   {enabledModules.intel_amt && deviceStatus === 'online' && isIntelAmtEligible(device) && (
                     <button
                       type="button"
@@ -829,84 +847,6 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
         </div>
       )}
 
-      {companionDeployNotice && (() => {
-        const isCompErr = /fail|error/i.test(companionDeployNotice);
-        return (
-          <div
-            style={{
-              padding: '0.85rem 1.25rem',
-              background: isCompErr ? 'rgba(239, 68, 68, 0.12)' : 'rgba(16, 185, 129, 0.12)',
-              border: `1px solid ${isCompErr ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
-              borderRadius: '10px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              color: isCompErr ? 'var(--accent-danger)' : 'var(--accent-success)',
-              fontSize: '0.82rem'
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-              <CheckCircle2 size={18} />
-              <span>{companionDeployNotice}</span>
-            </div>
-            <button
-              type="button"
-              className="btn-glass"
-              style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-              onClick={onDismissCompanionNotice}
-            >
-              Dismiss
-            </button>
-          </div>
-        );
-      })()}
-
-      {/* WoL Status Notice */}
-      {wolNotice && (() => {
-        const isWolErr = /^(failed|error|wol configuration failed)/i.test(wolNotice.trim());
-        return (
-          <div
-            style={{
-              padding: '0.85rem 1.25rem',
-              background: isWolErr ? 'rgba(239, 68, 68, 0.12)' : 'rgba(56, 189, 248, 0.12)',
-              border: `1px solid ${isWolErr ? 'rgba(239, 68, 68, 0.35)' : 'rgba(56, 189, 248, 0.35)'}`,
-              borderRadius: '10px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              color: isWolErr ? 'var(--accent-danger)' : 'var(--primary)',
-              fontSize: '0.82rem'
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-              <Zap size={18} />
-              <span>{wolNotice}</span>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-              {pendingWolTaskId && onCancelEnableWol && (
-                <button
-                  type="button"
-                  className="btn-glass btn-danger"
-                  style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
-                  disabled={cancellingWol}
-                  onClick={() => onCancelEnableWol(pendingWolTaskId)}
-                >
-                  {cancellingWol ? 'Cancelling...' : 'Cancel Pending Task'}
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn-glass"
-                style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                onClick={onDismissWolNotice}
-              >
-                Dismiss
-              </button>
-            </div>
-          </div>
-        );
-      })()}
-
       {/* Wake-on-LAN & Out-of-Band Reachability Trace Card */}
       {wolChainResult?.stages && (
         <div className="glass-card" style={{ border: '1px solid rgba(56, 189, 248, 0.35)', background: 'var(--glass-bg)' }}>
@@ -980,38 +920,6 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
           </div>
         </div>
       )}
-
-      {amtNotice && (() => {
-        const isAmtErr = /fail|error/i.test(amtNotice);
-        return (
-          <div
-            style={{
-              padding: '0.85rem 1.25rem',
-              background: isAmtErr ? 'rgba(239, 68, 68, 0.12)' : 'rgba(16, 185, 129, 0.12)',
-              border: `1px solid ${isAmtErr ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
-              borderRadius: '10px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              color: isAmtErr ? 'var(--accent-danger)' : 'var(--accent-success)',
-              fontSize: '0.82rem'
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-              <Cpu size={18} />
-              <span>{amtNotice}</span>
-            </div>
-            <button
-              type="button"
-              className="btn-glass"
-              style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-              onClick={onDismissAmtNotice}
-            >
-              Dismiss
-            </button>
-          </div>
-        );
-      })()}
 
       {isMaintenanceActive && (
         <div

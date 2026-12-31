@@ -9,7 +9,7 @@ import { computeSubnetCidrFallback } from '../../services/agent/checkinProcessor
 import { runLiveRefreshForDevice } from '../../services/tools/telemetryDeepScan.js';
 import { getLapsCredential, rotateLapsPasswordVerifiedAsync } from '../../services/laps/index.js';
 import { evaluateOrConsumeApproval, type EvaluateApprovalResult } from '../../services/approvals/index.js';
-import { resolveEffectiveDevicePolicy, sanitizeEffectivePolicyForResponse } from '../../services/policy/index.js';
+import { canUserViewChatArchives, resolveEffectiveDevicePolicy, sanitizeEffectivePolicyForResponse } from '../../services/policy/index.js';
 import { quotePowerShellLiteral } from '../../services/agent/installerGenerator.js';
 import { agentSocketHub } from '../../services/agent/socketHub.js';
 import { mediaHub } from '../../services/media/mediaHub.js';
@@ -1350,7 +1350,49 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       return reply;
     }
 
-    const decryptedKey = decryptVaultSecret(access.device.bitlocker_key);
+    const decryptedRaw = decryptVaultSecret(access.device.bitlocker_key);
+    let volumeKeys: Record<string, string> = {};
+    let primaryKey: string | null = null;
+    if (decryptedRaw) {
+      const trimmed = decryptedRaw.trim();
+      if (trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed) as { __volumes?: Record<string, unknown> };
+          if (parsed && parsed.__volumes && typeof parsed.__volumes === 'object') {
+            for (const [mp, val] of Object.entries(parsed.__volumes)) {
+              const s = String(val || '').trim();
+              if (mp && s) volumeKeys[mp] = s;
+            }
+            const firstKey = Object.values(volumeKeys)[0];
+            primaryKey = firstKey || null;
+          } else {
+            primaryKey = decryptedRaw;
+          }
+        } catch {
+          primaryKey = decryptedRaw;
+        }
+      } else {
+        primaryKey = decryptedRaw;
+      }
+    }
+
+    let volumeStatuses: Array<Record<string, any>> = [];
+    try {
+      const parsedHw = JSON.parse(String(access.device.hardware_details_json || '{}'));
+      if (Array.isArray(parsedHw?.storage?.volumes)) {
+        volumeStatuses = parsedHw.storage.volumes.map((v: any) => ({
+          mount: String(v?.mount || ''),
+          label: String(v?.label || ''),
+          bitlockerStatus: String(v?.bitlockerStatus || ''),
+          protectionStatus: String(v?.protectionStatus || ''),
+          encryptionPercentage: v?.encryptionPercentage ?? null,
+          hasRecoveryKey: Boolean(v?.hasRecoveryKey || (v?.mount && volumeKeys[String(v.mount).toUpperCase()]))
+        }));
+      }
+    } catch {
+      volumeStatuses = [];
+    }
+
     db.prepare(`
       INSERT INTO audit_logs (id, username, device_id, action, details)
       VALUES (?, ?, ?, 'Disk Encryption Recovery Key Revealed', ?)
@@ -1366,7 +1408,9 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       deviceId: id,
       hostname: access.device.hostname,
       bitlocker_status: access.device.bitlocker_status,
-      bitlocker_key: decryptedKey || null
+      bitlocker_key: primaryKey,
+      volume_keys: volumeKeys,
+      volumes: volumeStatuses
     };
   });
 
@@ -2170,15 +2214,50 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
         }
       | undefined;
 
-    if (!row || !row.attachment_data_path || !fs.existsSync(CHAT_ATTACHMENTS_DIR_PATH)) {
+    let resolvedRow = row;
+    if (!resolvedRow) {
+      // Fallback: check archived chat logs (enforcing 4-tier chat_archive_min_role for human callers)
+      if (!hasAgentHeader) {
+        const devForPol = db
+          .prepare('SELECT id, tenant_id, site_id, device_role FROM devices WHERE id = ?')
+          .get(id) as any;
+        const effPol = devForPol ? resolveEffectiveDevicePolicy(devForPol.id) : null;
+        if (!canUserViewChatArchives(request.auth?.user, effPol)) {
+          return reply.status(403).send({ error: 'Forbidden: chat archive policy restricts access to this attachment.' });
+        }
+      }
+      const archives = db
+        .prepare('SELECT messages_json FROM device_chat_archives WHERE device_id = ? ORDER BY cleared_at DESC LIMIT 100')
+        .all(id) as Array<{ messages_json: string }>;
+      for (const arc of archives) {
+        try {
+          const parsed = JSON.parse(arc.messages_json || '[]');
+          if (!Array.isArray(parsed)) continue;
+          const hit = parsed.find((m: any) => m && m.id === safeAttId && m.attachment_data_path);
+          if (hit) {
+            resolvedRow = {
+              id: String(hit.id),
+              device_id: id,
+              attachment_name: hit.attachment_name,
+              attachment_mime: hit.attachment_mime,
+              attachment_size: hit.attachment_size,
+              attachment_data_path: hit.attachment_data_path
+            };
+            break;
+          }
+        } catch {}
+      }
+    }
+
+    if (!resolvedRow || !resolvedRow.attachment_data_path || !fs.existsSync(CHAT_ATTACHMENTS_DIR_PATH)) {
       return reply.status(404).send({ error: 'Chat attachment not found.' });
     }
 
     let resolvedPath: string | null = null;
     try {
       const realRoot = fs.realpathSync(CHAT_ATTACHMENTS_DIR_PATH);
-      if (!fs.lstatSync(row.attachment_data_path).isSymbolicLink()) {
-        const candidate = fs.realpathSync(row.attachment_data_path);
+      if (!fs.lstatSync(resolvedRow.attachment_data_path).isSymbolicLink()) {
+        const candidate = fs.realpathSync(resolvedRow.attachment_data_path);
         if (
           candidate.startsWith(realRoot + path.sep) &&
           !fs.lstatSync(candidate).isSymbolicLink() &&
@@ -2195,14 +2274,14 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       return reply.status(404).send({ error: 'Chat attachment file unavailable.' });
     }
 
-    const rawMime = String(row.attachment_mime || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const rawMime = String(resolvedRow.attachment_mime || 'application/octet-stream').split(';')[0].trim().toLowerCase();
     const q = (request.query || {}) as { download?: string };
     const forceDownload = q.download === '1' || q.download === 'true';
     const isSafeRaster = SAFE_INLINE_RASTER_MIMES.has(rawMime);
     const outMime = ACTIVE_UNSAFE_ATTACHMENT_MIMES.has(rawMime)
       ? 'application/octet-stream'
       : rawMime || 'application/octet-stream';
-    const cleanFilename = sanitizeChatAttachmentFilename(row.attachment_name || 'attachment.bin');
+    const cleanFilename = sanitizeChatAttachmentFilename(resolvedRow.attachment_name || 'attachment.bin');
 
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Content-Security-Policy', "default-src 'none'; sandbox");
@@ -2270,6 +2349,175 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
   };
   server.post('/api/agent/chat/typing', handleAgentChatTyping);
   server.post('/api/agent/chat/typing-preview', handleAgentChatTyping);
+
+  server.post('/api/agent/chat/window-state', async (request, reply) => {
+    const body = (request.body || {}) as { deviceId?: string; open?: boolean; isOpen?: boolean };
+    const auth = authenticateAgentRequest(request, {
+      deviceIdHint: body.deviceId,
+      allowTombstone: false
+    });
+    if (!auth.valid || !auth.device) {
+      return reply.status(401).send({ error: 'Invalid x-vitrine-agent-token' });
+    }
+    agentSocketHub.setChatWindowOpen(auth.device.id, Boolean(body.open ?? body.isOpen));
+    return { success: true };
+  });
+
+  server.get('/api/devices/:id/chat/status', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
+    return { chatWindowOpen: agentSocketHub.isChatWindowOpen(id) };
+  });
+
+  server.post('/api/devices/:id/chat/clear', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    if (!isTechnicianOrAbove(request.auth?.user.role)) {
+      return reply.status(403).send({ error: 'Technician privileges required to clear chat logs.' });
+    }
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+
+    const actor = getActorUsername(request).trim().slice(0, 120) || 'technician';
+    let archivedMeta: {
+      id: string;
+      cleared_by: string;
+      cleared_at: string;
+      started_at: string | null;
+      ended_at: string | null;
+      message_count: number;
+    } | null = null;
+
+    const clearTx = db.transaction(() => {
+      const existing = db
+        .prepare('SELECT * FROM chat_messages WHERE device_id = ? ORDER BY created_at ASC')
+        .all(id) as any[];
+      if (existing.length > 0) {
+        const archiveId = `carc-${crypto.randomUUID().slice(0, 12)}`;
+        const startedAt = existing[0]?.created_at ? String(existing[0].created_at) : null;
+        const endedAt = existing[existing.length - 1]?.created_at
+          ? String(existing[existing.length - 1].created_at)
+          : null;
+        const nowIso = new Date().toISOString();
+        db.prepare(`
+          INSERT INTO device_chat_archives (
+            id, device_id, tenant_id, cleared_by, cleared_at, started_at, ended_at, message_count, messages_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          archiveId,
+          id,
+          access.device.tenant_id || null,
+          actor,
+          nowIso,
+          startedAt,
+          endedAt,
+          existing.length,
+          JSON.stringify(existing)
+        );
+        db.prepare('DELETE FROM chat_messages WHERE device_id = ?').run(id);
+        archivedMeta = {
+          id: archiveId,
+          cleared_by: actor,
+          cleared_at: nowIso,
+          started_at: startedAt,
+          ended_at: endedAt,
+          message_count: existing.length
+        };
+        db.prepare(`
+          INSERT INTO audit_logs (id, username, device_id, action, details)
+          VALUES (?, ?, ?, 'Live Chat Cleared & Archived', ?)
+        `).run(
+          `aud-chat-clr-${crypto.randomUUID().slice(0, 8)}`,
+          actor,
+          id,
+          `Archived ${existing.length} chat message(s) (${archiveId}) and cleared active chat on ${access.device.hostname}`
+        );
+      }
+    });
+    clearTx();
+
+    agentSocketHub.sendChatClearedToAgent(id);
+    agentSocketHub.broadcastChatCleared(id, archivedMeta ? (archivedMeta as any).id : null, actor);
+
+    return {
+      success: true,
+      archived: Boolean(archivedMeta),
+      archive: archivedMeta
+    };
+  });
+
+  server.get('/api/devices/:id/chat/archives', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+    const effPol = resolveEffectiveDevicePolicy(access.device.id);
+    if (!canUserViewChatArchives(request.auth?.user, effPol)) {
+      return {
+        allowed: false,
+        minRole: effPol.chatArchiveMinRole,
+        archives: []
+      };
+    }
+    const rows = db
+      .prepare(
+        `SELECT id, device_id, cleared_by, cleared_at, started_at, ended_at, message_count
+         FROM device_chat_archives
+         WHERE device_id = ?
+         ORDER BY cleared_at DESC
+         LIMIT 100`
+      )
+      .all(id);
+    return {
+      allowed: true,
+      minRole: effPol.chatArchiveMinRole,
+      archives: rows
+    };
+  });
+
+  server.get('/api/devices/:id/chat/archives/:archiveId', async (request, reply) => {
+    const { id, archiveId } = request.params as { id: string; archiveId: string };
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+    const effPol = resolveEffectiveDevicePolicy(access.device.id);
+    if (!canUserViewChatArchives(request.auth?.user, effPol)) {
+      return reply.status(403).send({
+        error: 'Forbidden: policy restricts archived chat log access.',
+        minRole: effPol.chatArchiveMinRole
+      });
+    }
+    const safeArcId = validateSafeChatId(archiveId);
+    if (!safeArcId) {
+      return reply.status(400).send({ error: 'Invalid archive identifier.' });
+    }
+    const row = db
+      .prepare(
+        `SELECT id, device_id, cleared_by, cleared_at, started_at, ended_at, message_count, messages_json
+         FROM device_chat_archives
+         WHERE id = ? AND device_id = ?`
+      )
+      .get(safeArcId, id) as any;
+    if (!row) {
+      return reply.status(404).send({ error: 'Archived chat log not found.' });
+    }
+    let messages: any[] = [];
+    try {
+      const parsed = JSON.parse(row.messages_json || '[]');
+      if (Array.isArray(parsed)) {
+        messages = parsed.map((m) => sanitizeChatMessageRow(m, id));
+      }
+    } catch {
+      messages = [];
+    }
+    return {
+      id: row.id,
+      device_id: row.device_id,
+      cleared_by: row.cleared_by,
+      cleared_at: row.cleared_at,
+      started_at: row.started_at,
+      ended_at: row.ended_at,
+      message_count: row.message_count,
+      messages
+    };
+  });
 
   server.get('/api/recordings', async (request, reply) => {
     const rate = checkRateLimit(`recordings-read:${request.auth?.user?.id || request.ip}`, 60, 60_000);

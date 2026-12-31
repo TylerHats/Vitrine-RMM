@@ -288,7 +288,7 @@ export async function fetchQbrReport(tenantId?: string): Promise<{
   return requestJson(`/reports/qbr${q}`);
 }
 
-export async function fetchTopology(): Promise<{
+export async function fetchTopology(tenantId?: string): Promise<{
   coreSwitch: {
     name: string;
     ip: string;
@@ -301,16 +301,37 @@ export async function fetchTopology(): Promise<{
     unmanaged: number;
   }>;
 }> {
-  return requestJson('/discovery/topology');
+  const qs =
+    tenantId && tenantId !== 'all' ? `?tenantId=${encodeURIComponent(tenantId)}` : '';
+  return requestJson(`/discovery/topology${qs}`);
 }
 
 export async function triggerTopologyScan(
-  subnet?: string,
+  options?:
+    | string
+    | {
+        subnet?: string;
+        probeHost?: string;
+        tenantId?: string;
+        relayDeviceId?: string;
+      },
   probeHost?: string
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{
+  success: boolean;
+  discoveredHosts?: unknown[];
+  scannedSubnets?: string[];
+  mode?: string;
+  relayHostname?: string | null;
+  message?: string;
+  error?: string;
+}> {
+  const payload =
+    typeof options === 'object' && options !== null
+      ? options
+      : { subnet: options, probeHost };
   return requestJson('/discovery/scan', {
     method: 'POST',
-    body: JSON.stringify({ subnet, probeHost }),
+    body: JSON.stringify(payload),
     returnErrorPayload: true
   });
 }
@@ -323,6 +344,7 @@ export async function addTopologyPort(data: {
   lldpNeighbor: string;
   switchName?: string;
   switchIp?: string;
+  tenantId?: string;
 }): Promise<{ success: boolean; id: string; error?: string }> {
   return requestJson('/discovery/ports', {
     method: 'POST',
@@ -331,8 +353,10 @@ export async function addTopologyPort(data: {
   });
 }
 
-export async function fetchNetworkAppliances(): Promise<NetworkAppliance[]> {
-  return requestJson<NetworkAppliance[]>('/discovery/appliances');
+export async function fetchNetworkAppliances(tenantId?: string): Promise<NetworkAppliance[]> {
+  const qs =
+    tenantId && tenantId !== 'all' ? `?tenantId=${encodeURIComponent(tenantId)}` : '';
+  return requestJson<NetworkAppliance[]>(`/discovery/appliances${qs}`);
 }
 
 export async function createNetworkAppliance(data: {

@@ -123,6 +123,55 @@ export function isSsoOnlyLocalPasswordBlocked(
   return !hasLocalPassword || (hasOidc && !hasTotp);
 }
 
+function parseUserPreferences(rawJson: unknown): {
+  themeMode: 'system' | 'dark' | 'light';
+  remoteQualityMaxWidth: 3840 | 1920 | 1280;
+  remoteQualityLevel: 90 | 80 | 75 | 55;
+  remoteFps: 60 | 30 | 15 | 8 | 4;
+  remoteLockFps: boolean;
+  remoteCodec: 'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg';
+  remoteCursorStyle: 'crosshair' | 'arrow' | 'dot' | 'none';
+  remoteShowRemoteCursor: boolean;
+  remoteAutoLockDefault: 'policy' | 'on' | 'off';
+} {
+  let obj: Record<string, unknown> = {};
+  if (rawJson && typeof rawJson === 'string') {
+    try {
+      const p = JSON.parse(rawJson);
+      if (p && typeof p === 'object') obj = p as Record<string, unknown>;
+    } catch {}
+  } else if (rawJson && typeof rawJson === 'object') {
+    obj = rawJson as Record<string, unknown>;
+  }
+  const themeMode = obj.themeMode === 'dark' || obj.themeMode === 'light' ? obj.themeMode : 'system';
+  const maxW = Number(obj.remoteQualityMaxWidth);
+  const remoteQualityMaxWidth: 3840 | 1920 | 1280 = maxW === 1280 ? 1280 : maxW === 1920 ? 1920 : 3840;
+  const qLvl = Number(obj.remoteQualityLevel);
+  const remoteQualityLevel: 90 | 80 | 75 | 55 = qLvl === 90 ? 90 : qLvl === 75 ? 75 : qLvl === 55 ? 55 : 80;
+  const fpsVal = Number(obj.remoteFps);
+  const remoteFps: 60 | 30 | 15 | 8 | 4 = fpsVal === 60 ? 60 : fpsVal === 15 ? 15 : fpsVal === 8 ? 8 : fpsVal === 4 ? 4 : 30;
+  const rawCodec = String(obj.remoteCodec || 'auto').toLowerCase();
+  const remoteCodec: 'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg' =
+    rawCodec === 'h264' || rawCodec === 'vp9' || rawCodec === 'av1' || rawCodec === 'jpeg' ? rawCodec : 'auto';
+  const rawCur = String(obj.remoteCursorStyle || 'crosshair').toLowerCase();
+  const remoteCursorStyle: 'crosshair' | 'arrow' | 'dot' | 'none' =
+    rawCur === 'arrow' || rawCur === 'dot' || rawCur === 'none' ? rawCur : 'crosshair';
+  const rawLock = String(obj.remoteAutoLockDefault || 'policy').toLowerCase();
+  const remoteAutoLockDefault: 'policy' | 'on' | 'off' =
+    rawLock === 'on' || rawLock === 'off' ? rawLock : 'policy';
+  return {
+    themeMode,
+    remoteQualityMaxWidth,
+    remoteQualityLevel,
+    remoteFps,
+    remoteLockFps: Boolean(obj.remoteLockFps),
+    remoteCodec,
+    remoteCursorStyle,
+    remoteShowRemoteCursor: obj.remoteShowRemoteCursor !== undefined ? Boolean(obj.remoteShowRemoteCursor) : true,
+    remoteAutoLockDefault
+  };
+}
+
 export function registerAuthRoutes(server: FastifyInstance): void {
   // ============================================================================
   // Authentication, Initial Admin Bootstrap & Step-Up MFA
@@ -139,10 +188,20 @@ export function registerAuthRoutes(server: FastifyInstance): void {
     const userPasskeyCount = request.auth?.user?.id
       ? ((db.prepare('SELECT COUNT(*) as c FROM user_passkeys WHERE user_id = ?').get(request.auth.user.id) as any)?.c || 0)
       : 0;
+    let userWithPrefs = request.auth?.user || null;
+    if (userWithPrefs?.id) {
+      const prefRow = db.prepare('SELECT preferences_json FROM users WHERE id = ?').get(userWithPrefs.id) as
+        | { preferences_json?: string }
+        | undefined;
+      userWithPrefs = {
+        ...userWithPrefs,
+        preferences: parseUserPreferences(prefRow?.preferences_json)
+      } as any;
+    }
     return {
       initialized: hasConfiguredAdminUser(),
       authenticated: Boolean(request.auth),
-      user: request.auth?.user || null,
+      user: userWithPrefs,
       mfaVerified: Boolean(request.auth?.mfaVerified),
       mfaVerifiedUntil: request.auth?.mfaVerifiedUntil || null,
       authMethod: request.auth ? request.auth.authMethod || 'password' : null,
@@ -162,6 +221,33 @@ export function registerAuthRoutes(server: FastifyInstance): void {
         theme_mode: settings.theme_mode || 'system'
       }
     };
+  });
+
+  server.get('/api/auth/preferences', async (request, reply) => {
+    if (!request.auth?.user?.id) {
+      return reply.status(401).send({ error: 'Authentication required' });
+    }
+    const row = db.prepare('SELECT preferences_json FROM users WHERE id = ?').get(request.auth.user.id) as
+      | { preferences_json?: string }
+      | undefined;
+    return { success: true, preferences: parseUserPreferences(row?.preferences_json) };
+  });
+
+  server.put('/api/auth/preferences', async (request, reply) => {
+    if (!request.auth?.user?.id) {
+      return reply.status(401).send({ error: 'Authentication required' });
+    }
+    const existingRow = db.prepare('SELECT preferences_json FROM users WHERE id = ?').get(request.auth.user.id) as
+      | { preferences_json?: string }
+      | undefined;
+    const existing = parseUserPreferences(existingRow?.preferences_json);
+    const body = (request.body && typeof request.body === 'object' ? request.body : {}) as Record<string, unknown>;
+    const merged = parseUserPreferences({ ...existing, ...body });
+    db.prepare('UPDATE users SET preferences_json = ? WHERE id = ?').run(
+      JSON.stringify(merged),
+      request.auth.user.id
+    );
+    return { success: true, preferences: merged };
   });
 
   server.get('/api/auth/oidc/login', async (request, reply) => {

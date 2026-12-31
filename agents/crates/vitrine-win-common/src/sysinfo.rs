@@ -27,6 +27,115 @@ pub struct WindowsFormFactor {
     pub inferred_role: String,
 }
 
+/// Resolves SMBIOS / JEDEC JEP106 memory manufacturer codes and DIMM part numbers
+/// into human-readable vendor names (e.g. `"80CE"` or `"M393..."` -> `"Samsung"`).
+#[must_use]
+pub fn resolve_ram_manufacturer(raw_mfg: &str, raw_part: &str, smbios_mfg_id: u16) -> String {
+    fn lookup_hex(hex4: &str) -> Option<&'static str> {
+        match hex4 {
+            "00CE" | "80CE" | "04CE" => Some("Samsung"),
+            "00AD" | "80AD" => Some("SK Hynix"),
+            "002C" | "802C" | "01BA" | "81BA" => Some("Micron"),
+            "059B" | "859B" | "0B9B" | "8B9B" => Some("Crucial"),
+            "0198" | "8198" | "0763" | "8763" => Some("Kingston"),
+            "029E" | "829E" => Some("Corsair"),
+            "04CD" | "84CD" | "0420" | "8420" => Some("G.Skill"),
+            "04CB" | "84CB" | "0132" | "8132" => Some("ADATA"),
+            "030B" | "830B" | "000B" | "800B" => Some("Nanya"),
+            "02FE" | "82FE" => Some("Elpida"),
+            "04EF" | "84EF" => Some("TeamGroup"),
+            "0502" | "8502" => Some("Patriot"),
+            "014F" | "814F" => Some("Transcend"),
+            "00C1" | "80C1" => Some("Infineon"),
+            "0098" | "8098" => Some("Toshiba"),
+            "017A" | "817A" => Some("Apacer"),
+            "0634" | "8634" => Some("Mushkin"),
+            "0443" | "8443" => Some("Ramaxel"),
+            "0194" | "8194" | "0707" | "8707" => Some("Smart Modular"),
+            "00B5" | "80B5" => Some("SpecTek"),
+            "06F1" | "86F1" => Some("Innodisk"),
+            "02BA" | "82BA" | "0551" | "8551" => Some("Qimonda"),
+            _ => None,
+        }
+    }
+
+    let mfg = raw_mfg.trim();
+    let mlow = mfg.to_ascii_lowercase();
+    let is_unknown = matches!(
+        mlow.as_str(),
+        "" | "unknown"
+            | "undefined"
+            | "not specified"
+            | "to be filled by o.e.m."
+            | "default string"
+            | "none"
+            | "n/a"
+            | "0"
+            | "0000"
+            | "0x0000"
+            | "ffff"
+            | "0xffff"
+            | "manufacturer0"
+            | "manufacturer1"
+            | "manufacturer2"
+            | "manufacturer3"
+            | "manufacturer"
+    );
+    if !is_unknown {
+        let up = mfg.to_ascii_uppercase();
+        let hx = up.strip_prefix("0X").unwrap_or(&up);
+        if hx.len() == 4 {
+            if let Some(name) = lookup_hex(hx) {
+                return name.to_string();
+            }
+        }
+        return mfg.to_string();
+    }
+    if smbios_mfg_id != 0 && smbios_mfg_id != 0xFFFF {
+        let swapped = format!(
+            "{:02X}{:02X}",
+            smbios_mfg_id & 0xFF,
+            (smbios_mfg_id >> 8) & 0xFF
+        );
+        if let Some(name) = lookup_hex(&swapped) {
+            return name.to_string();
+        }
+        let direct = format!("{smbios_mfg_id:04X}");
+        if let Some(name) = lookup_hex(&direct) {
+            return name.to_string();
+        }
+    }
+    let part = raw_part.trim().to_ascii_uppercase();
+    const PART_PREFIXES: &[(&str, &str)] = &[
+        ("M393", "Samsung"), ("M378", "Samsung"), ("M471", "Samsung"),
+        ("M323", "Samsung"), ("M324", "Samsung"), ("M391", "Samsung"),
+        ("HMAA", "SK Hynix"), ("HMCG", "SK Hynix"), ("HMA", "SK Hynix"),
+        ("HMC", "SK Hynix"), ("HMT", "SK Hynix"),
+        ("MTA", "Micron"), ("MTC", "Micron"), ("MT18", "Micron"),
+        ("MT36", "Micron"), ("MT16", "Micron"), ("MT8", "Micron"),
+        ("CP2K", "Crucial"), ("BLS", "Crucial"), ("BLT", "Crucial"),
+        ("CT", "Crucial"), ("BL", "Crucial"),
+        ("KVR", "Kingston"), ("KHX", "Kingston"), ("KSM", "Kingston"),
+        ("KTD", "Kingston"), ("KTH", "Kingston"), ("KCP", "Kingston"),
+        ("KF", "Kingston"), ("CBD", "Kingston"),
+        ("CMK", "Corsair"), ("CMW", "Corsair"), ("CMH", "Corsair"),
+        ("CMT", "Corsair"), ("CMS", "Corsair"), ("CMV", "Corsair"), ("CMP", "Corsair"),
+        ("F3-", "G.Skill"), ("F4-", "G.Skill"), ("F5-", "G.Skill"),
+        ("AD4", "ADATA"), ("AD5", "ADATA"), ("AX4", "ADATA"), ("AX5", "ADATA"),
+        ("FF3D", "TeamGroup"), ("FF4D", "TeamGroup"), ("TED", "TeamGroup"),
+        ("TLZ", "TeamGroup"), ("TPD", "TeamGroup"), ("TF", "TeamGroup"),
+        ("PSD", "Patriot"), ("PVS", "Patriot"), ("PVB", "Patriot"), ("PV", "Patriot"),
+        ("NMUD", "Nanya"), ("NT", "Nanya"), ("TS", "Transcend"), ("JM", "Transcend"),
+        ("SQR", "Advantech"), ("SNP", "Dell"),
+    ];
+    for &(pfx, brand) in PART_PREFIXES {
+        if part.starts_with(pfx) {
+            return brand.to_string();
+        }
+    }
+    "Unknown".to_string()
+}
+
 /// Cleans SMBIOS placeholder strings (`"To Be Filled By O.E.M."`, `"Default string"`, etc.).
 #[must_use]
 pub fn clean_smbios_string(raw: &str) -> String {
@@ -598,5 +707,27 @@ mod tests {
         assert!(vm_ff.is_virtual_machine);
         assert_eq!(vm_ff.hypervisor_vendor, "VMware");
         assert_eq!(vm_ff.inferred_role, "vm");
+    }
+
+    #[test]
+    fn resolves_ram_manufacturer_jedec_and_part_number() {
+        assert_eq!(resolve_ram_manufacturer("04CB", "", 0), "ADATA");
+        assert_eq!(resolve_ram_manufacturer("80CE", "", 0), "Samsung");
+        assert_eq!(resolve_ram_manufacturer("0x80AD", "", 0), "SK Hynix");
+        assert_eq!(resolve_ram_manufacturer("059B", "", 0), "Crucial");
+        assert_eq!(resolve_ram_manufacturer("Unknown", "", 0xCE80), "Samsung");
+        assert_eq!(
+            resolve_ram_manufacturer("Unknown", "M393A2K40CB2", 0),
+            "Samsung"
+        );
+        assert_eq!(
+            resolve_ram_manufacturer("Undefined", "CMK32GX4M2E", 0),
+            "Corsair"
+        );
+        assert_eq!(
+            resolve_ram_manufacturer("", "F5-6000J3038F16G", 0),
+            "G.Skill"
+        );
+        assert_eq!(resolve_ram_manufacturer("Unknown", "", 0), "Unknown");
     }
 }

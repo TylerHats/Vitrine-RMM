@@ -2327,7 +2327,26 @@ export function runDatabaseMigrations() {
   safeAddColumn('chat_messages', 'attachment_data_path TEXT');
   safeAddColumn('chat_messages', 'attachment_kind TEXT');
 
+  safeAddColumn('policies', "chat_archive_min_role TEXT NOT NULL DEFAULT 'technician'");
+  safeAddColumn('users', "preferences_json TEXT NOT NULL DEFAULT '{}'");
+
   db.exec(`
+    CREATE TABLE IF NOT EXISTS device_chat_archives (
+      id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL,
+      tenant_id TEXT,
+      cleared_by TEXT NOT NULL,
+      cleared_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      started_at TEXT,
+      ended_at TEXT,
+      message_count INTEGER NOT NULL DEFAULT 0,
+      messages_json TEXT NOT NULL,
+      FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_device_chat_archives_device
+      ON device_chat_archives(device_id, cleared_at DESC);
+
     CREATE TABLE IF NOT EXISTS mesh_migration_queue (
       device_id TEXT PRIMARY KEY,
       mesh_node_id TEXT NOT NULL,
@@ -2810,9 +2829,10 @@ $keys | ConvertTo-Json -Compress`,
     {
       id: 'scr-4',
       name: 'Emergency: isolate device from the network',
-      description: 'Blocks all inbound and outbound traffic with Windows Firewall, except DNS and the connection back to this RMM server and MeshAgent.',
+      description: 'Blocks all inbound and outbound traffic with Windows Firewall, except DNS and the connection back to this RMM server and Vitrine agent.',
       language: 'powershell',
-      code: `New-NetFirewallRule -DisplayName "VITRINE_QUARANTINE_ALLOW_AGENT" -Direction Outbound -Action Allow -Program "$env:ProgramFiles\\Mesh Agent\\MeshAgent.exe" -Profile Any -ErrorAction SilentlyContinue
+      os_type: 'windows',
+      code: `New-NetFirewallRule -DisplayName "VITRINE_QUARANTINE_ALLOW_AGENT" -Direction Outbound -Action Allow -Program "$env:ProgramFiles\\Vitrine RMM\\vitrine-companion.exe" -Profile Any -ErrorAction SilentlyContinue
 New-NetFirewallRule -DisplayName "VITRINE_QUARANTINE_ALLOW_DNS" -Direction Outbound -Action Allow -Protocol UDP -RemotePort 53 -Profile Any -ErrorAction SilentlyContinue
 New-NetFirewallRule -DisplayName "VITRINE_QUARANTINE_ALLOW_RMM" -Direction Outbound -Action Allow -Protocol TCP -RemotePort 443, 4430, 8080 -Profile Any -ErrorAction SilentlyContinue
 Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultInboundAction Block -DefaultOutboundAction Block
@@ -2917,6 +2937,7 @@ df -h /`,
       name: 'Collect Cross-Platform Diagnostic Summary',
       description: 'Captures hostname, OS build, uptime, and primary IPv4 configuration.',
       language: 'powershell',
+      os_type: 'windows',
       code: `$os = Get-CimInstance Win32_OperatingSystem
 [PSCustomObject]@{
     ComputerName = $env:COMPUTERNAME
@@ -2926,21 +2947,359 @@ df -h /`,
 } | ConvertTo-Json`,
       category: 'Diagnostic',
       required_role: 'technician'
+    },
+    // --- Expanded Windows MSP & Power Actions ---
+    {
+      id: 'scr-win-reboot-graceful',
+      name: 'Graceful Restart (60s Warning)',
+      description: 'Schedules a Windows restart in 60 seconds with a user-facing notification message.',
+      language: 'powershell',
+      os_type: 'windows',
+      code: `shutdown.exe /r /t 60 /c "Your IT administrator has scheduled a system restart in 60 seconds. Please save your work."
+Write-Output "Scheduled graceful restart in 60 seconds on $env:COMPUTERNAME."`,
+      category: 'Power',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-win-reboot-force',
+      name: 'Force Immediate Restart',
+      description: 'Immediately forces Windows to restart without waiting for open applications.',
+      language: 'powershell',
+      os_type: 'windows',
+      code: `shutdown.exe /r /f /t 5 /c "Forced immediate restart initiated by IT."
+Write-Output "Forced restart initiated on $env:COMPUTERNAME."`,
+      category: 'Power',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-win-shutdown',
+      name: 'Shutdown Endpoint (60s Warning)',
+      description: 'Schedules a clean Windows shutdown in 60 seconds with a user notification.',
+      language: 'powershell',
+      os_type: 'windows',
+      code: `shutdown.exe /s /t 60 /c "Your IT administrator has scheduled a system shutdown in 60 seconds. Please save your work."
+Write-Output "Scheduled shutdown in 60 seconds on $env:COMPUTERNAME."`,
+      category: 'Power',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-win-cancel-power',
+      name: 'Cancel Pending Restart / Shutdown',
+      description: 'Aborts any active shutdown.exe restart or shutdown countdown.',
+      language: 'powershell',
+      os_type: 'windows',
+      code: `shutdown.exe /a
+Write-Output "Cancelled pending restart/shutdown on $env:COMPUTERNAME."`,
+      category: 'Power',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-win-bl-status',
+      name: 'Check BitLocker Status (All Volumes)',
+      description: 'Reports BitLocker volume status, protection state, encryption percentage, and protector types.',
+      language: 'powershell',
+      os_type: 'windows',
+      code: `Get-BitLockerVolume | ForEach-Object {
+  [PSCustomObject]@{
+    MountPoint = $_.MountPoint
+    VolumeStatus = [string]$_.VolumeStatus
+    ProtectionStatus = [string]$_.ProtectionStatus
+    EncryptionPct = $_.EncryptionPercentage
+    Protectors = ($_.KeyProtector | ForEach-Object { [string]$_.KeyProtectorType }) -join ', '
+  }
+} | Format-Table -AutoSize | Out-String`,
+      category: 'BitLocker',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-win-bl-enable',
+      name: 'Enable BitLocker on OS Drive (TPM + Recovery Password)',
+      description: 'Enables BitLocker with TPM and adds a recovery password protector on the system drive.',
+      language: 'powershell',
+      os_type: 'windows',
+      code: `$drive = $env:SystemDrive
+$bl = Get-BitLockerVolume -MountPoint $drive -ErrorAction Stop
+if ($bl.ProtectionStatus -eq 'On') {
+  Write-Output "BitLocker is already enabled on $drive."
+  exit 0
+}
+Add-BitLockerKeyProtector -MountPoint $drive -RecoveryPasswordProtector -ErrorAction SilentlyContinue | Out-Null
+Enable-BitLocker -MountPoint $drive -EncryptionMethod XtsAes256 -UsedSpaceOnly -TpmProtector -ErrorAction Stop
+Write-Output "BitLocker encryption started on $drive (XTS-AES-256)."`,
+      category: 'BitLocker',
+      required_role: 'msp_super_admin'
+    },
+    {
+      id: 'scr-win-bl-suspend',
+      name: 'Suspend BitLocker (1 Reboot for BIOS/Firmware)',
+      description: 'Temporarily suspends BitLocker protection on the OS drive for 1 reboot cycle.',
+      language: 'powershell',
+      os_type: 'windows',
+      code: `Suspend-BitLocker -MountPoint $env:SystemDrive -RebootCount 1 -ErrorAction Stop
+Write-Output "BitLocker suspended on $env:SystemDrive for 1 reboot."`,
+      category: 'BitLocker',
+      required_role: 'msp_super_admin'
+    },
+    {
+      id: 'scr-win-sfc-dism',
+      name: 'Run DISM RestoreHealth & SFC Scan',
+      description: 'Repairs the Windows component store via DISM and verifies system files via SFC.',
+      language: 'powershell',
+      os_type: 'windows',
+      code: `Write-Output "Running DISM /RestoreHealth..."
+Dism.exe /Online /Cleanup-Image /RestoreHealth
+Write-Output "Running SFC /scannow..."
+sfc.exe /scannow`,
+      category: 'Remediation',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-win-wu-scan',
+      name: 'Force Windows Update Scan & Check',
+      description: 'Triggers an immediate Windows Update detection cycle and lists pending updates.',
+      language: 'powershell',
+      os_type: 'windows',
+      code: `UsoClient.exe StartScan
+$sess = New-Object -ComObject Microsoft.Update.Session
+$res = $sess.CreateUpdateSearcher().Search("IsInstalled=0 and Type='Software'")
+Write-Output "Pending updates found: $($res.Updates.Count)"
+$res.Updates | ForEach-Object { Write-Output " - $($_.Title)" }`,
+      category: 'Maintenance',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-win-gpupdate',
+      name: 'Force Group Policy Update (gpupdate /force)',
+      description: 'Refreshes computer and user Group Policy settings immediately.',
+      language: 'powershell',
+      os_type: 'windows',
+      code: `gpupdate.exe /force /wait:30`,
+      category: 'Maintenance',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-win-defender-quick',
+      name: 'Run Quick Microsoft Defender Scan',
+      description: 'Updates Defender signatures and executes a quick malware scan.',
+      language: 'powershell',
+      os_type: 'windows',
+      code: `Update-MpSignature -ErrorAction SilentlyContinue
+Start-MpScan -ScanType QuickScan
+Write-Output "Quick Defender scan completed on $env:COMPUTERNAME."`,
+      category: 'Security',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-win-net-diag',
+      name: 'Renew DHCP Lease & NIC Diagnostics',
+      description: 'Displays IP configuration, active adapters, and tests gateway/DNS connectivity.',
+      language: 'powershell',
+      os_type: 'windows',
+      code: `Clear-DnsClientCache
+ipconfig /renew | Out-Null
+Get-NetIPConfiguration | Format-Table InterfaceAlias, IPv4Address, IPv4DefaultGateway, DNSServer -AutoSize | Out-String
+Test-NetConnection -ComputerName 1.1.1.1 -Port 443 | Select-Object ComputerName, RemoteAddress, TcpTestSucceeded, PingSucceeded | Format-List | Out-String`,
+      category: 'Networking',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-win-top-procs',
+      name: 'Top Resource Processes & Recent System Errors',
+      description: 'Lists top CPU/memory processes and the 10 most recent Critical/Error System events.',
+      language: 'powershell',
+      os_type: 'windows',
+      code: `Write-Output "=== TOP 10 PROCESSES BY CPU ==="
+Get-Process | Sort-Object CPU -Descending | Select-Object -First 10 Name, Id, @{N='CPU(s)';E={[math]::Round($_.CPU,1)}}, @{N='RAM(MB)';E={[math]::Round($_.WorkingSet64/1MB,1)}} | Format-Table -AutoSize | Out-String
+Write-Output "=== RECENT SYSTEM ERRORS ==="
+Get-WinEvent -FilterHashtable @{LogName='System'; Level=1,2} -MaxEvents 10 -ErrorAction SilentlyContinue | Format-Table TimeCreated, ProviderName, Id, Message -Wrap | Out-String`,
+      category: 'Diagnostic',
+      required_role: 'technician'
+    },
+    // --- Expanded Linux Actions ---
+    {
+      id: 'scr-linux-reboot',
+      name: 'Linux Graceful Reboot (1 min)',
+      description: 'Schedules a graceful Linux reboot in 1 minute with wall message.',
+      language: 'bash',
+      os_type: 'linux',
+      code: `#!/usr/bin/env bash
+shutdown -r +1 "IT administrator scheduled a system reboot in 1 minute."
+echo "Reboot scheduled in 1 minute on $(hostname)."`,
+      category: 'Power',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-linux-shutdown',
+      name: 'Linux Shutdown Endpoint (1 min)',
+      description: 'Schedules a clean Linux shutdown in 1 minute with wall message.',
+      language: 'bash',
+      os_type: 'linux',
+      code: `#!/usr/bin/env bash
+shutdown -h +1 "IT administrator scheduled a system shutdown in 1 minute."
+echo "Shutdown scheduled in 1 minute on $(hostname)."`,
+      category: 'Power',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-linux-luks-status',
+      name: 'Linux LUKS Disk Encryption Status',
+      description: 'Checks block devices and crypttab/dm-crypt mapping for LUKS encrypted volumes.',
+      language: 'bash',
+      os_type: 'linux',
+      code: `#!/usr/bin/env bash
+lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
+echo "---"
+command -v dmsetup >/dev/null 2>&1 && dmsetup ls --target crypt || echo "No dm-crypt targets active"`,
+      category: 'Security',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-linux-updates',
+      name: 'Linux Apply Security Updates (apt/dnf)',
+      description: 'Refreshes package metadata and installs available upgrades non-interactively.',
+      language: 'bash',
+      os_type: 'linux',
+      code: `#!/usr/bin/env bash
+set -e
+if command -v apt-get >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -y && apt-get upgrade -y
+elif command -v dnf >/dev/null 2>&1; then
+  dnf upgrade -y
+else
+  echo "No supported package manager (apt/dnf) found."
+fi`,
+      category: 'Maintenance',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-linux-net-diag',
+      name: 'Linux Flush DNS & Network Diagnostics',
+      description: 'Flushes systemd-resolved cache and outputs IP addresses, routes, and sockets.',
+      language: 'bash',
+      os_type: 'linux',
+      code: `#!/usr/bin/env bash
+command -v resolvectl >/dev/null 2>&1 && resolvectl flush-caches || true
+ip -br addr
+echo "---"
+ip route
+echo "---"
+ping -c 3 1.1.1.1 || true`,
+      category: 'Networking',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-linux-diag',
+      name: 'Linux Disk Usage & Failed Systemd Units',
+      description: 'Shows filesystem usage, inode pressure, uptime, and any failed systemd services.',
+      language: 'bash',
+      os_type: 'linux',
+      code: `#!/usr/bin/env bash
+uptime
+echo "---"
+df -h -x tmpfs -x devtmpfs
+echo "---"
+df -ih -x tmpfs -x devtmpfs
+echo "---"
+command -v systemctl >/dev/null 2>&1 && systemctl --failed --no-pager || true`,
+      category: 'Diagnostic',
+      required_role: 'technician'
+    },
+    // --- Expanded macOS Actions ---
+    {
+      id: 'scr-mac-reboot',
+      name: 'macOS Graceful Reboot',
+      description: 'Initiates a clean macOS restart via shutdown -r.',
+      language: 'bash',
+      os_type: 'macos',
+      code: `#!/usr/bin/env bash
+shutdown -r +1 "IT administrator scheduled a system restart in 1 minute."
+echo "Reboot scheduled in 1 minute on $(scutil --get ComputerName 2>/dev/null || hostname)."`,
+      category: 'Power',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-mac-shutdown',
+      name: 'macOS Shutdown Endpoint',
+      description: 'Initiates a clean macOS shutdown via shutdown -h.',
+      language: 'bash',
+      os_type: 'macos',
+      code: `#!/usr/bin/env bash
+shutdown -h +1 "IT administrator scheduled a system shutdown in 1 minute."
+echo "Shutdown scheduled in 1 minute on $(scutil --get ComputerName 2>/dev/null || hostname)."`,
+      category: 'Power',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-mac-filevault',
+      name: 'macOS FileVault & Gatekeeper Status',
+      description: 'Reports FileVault encryption status, Gatekeeper assessment, and SIP status.',
+      language: 'bash',
+      os_type: 'macos',
+      code: `#!/usr/bin/env bash
+echo "FileVault: $(fdesetup status 2>&1)"
+echo "Gatekeeper: $(spctl --status 2>&1)"
+echo "SIP: $(csrutil status 2>&1)"`,
+      category: 'Security',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-mac-updates',
+      name: 'macOS Check Available Software Updates',
+      description: 'Lists pending Apple software updates without rebooting.',
+      language: 'bash',
+      os_type: 'macos',
+      code: `#!/usr/bin/env bash
+softwareupdate --list`,
+      category: 'Maintenance',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-mac-net-diag',
+      name: 'macOS Flush DNS & Network Diagnostics',
+      description: 'Flushes macOS mDNSResponder cache and reports active interface/gateway info.',
+      language: 'bash',
+      os_type: 'macos',
+      code: `#!/usr/bin/env bash
+dscacheutil -flushcache 2>/dev/null || true
+killall -HUP mDNSResponder 2>/dev/null || true
+ifconfig | grep -E "^[a-z]|inet "
+echo "---"
+route -n get default 2>/dev/null | grep -E "gateway|interface" || true`,
+      category: 'Networking',
+      required_role: 'technician'
+    },
+    {
+      id: 'scr-mac-clean-cache',
+      name: 'macOS Disk Usage & Cache Audit',
+      description: 'Reports APFS disk space and top cache directory sizes.',
+      language: 'bash',
+      os_type: 'macos',
+      code: `#!/usr/bin/env bash
+df -h /
+echo "---"
+du -sh /Library/Caches /var/log 2>/dev/null || true`,
+      category: 'Diagnostic',
+      required_role: 'technician'
     }
   ];
 
   const insertScript = db.prepare(`
-    INSERT OR IGNORE INTO scripts (id, name, description, language, code, category, enabled, required_role, is_builtin)
-    VALUES (?, ?, ?, ?, ?, ?, 1, ?, 1)
+    INSERT OR IGNORE INTO scripts (id, name, description, language, code, category, enabled, required_role, is_builtin, os_type)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, 1, ?)
   `);
   for (const s of builtinScripts) {
-    insertScript.run(s.id, s.name, s.description, s.language, s.code, s.category, s.required_role);
+    const inferredOs = (s as { os_type?: string }).os_type || (s.id.startsWith('scr-linux') ? 'linux' : s.language === 'powershell' || s.language === 'batch' ? 'windows' : 'all');
+    insertScript.run(s.id, s.name, s.description, s.language, s.code, s.category, s.required_role, inferredOs);
   }
+  // Backfill os_type on older built-in script rows that defaulted to 'all'
+  db.prepare("UPDATE scripts SET os_type = 'windows' WHERE is_builtin = 1 AND os_type = 'all' AND language IN ('powershell', 'batch')").run();
+  db.prepare("UPDATE scripts SET os_type = 'linux' WHERE is_builtin = 1 AND os_type = 'all' AND id = 'scr-linux-maint'").run();
   db.prepare(
     "UPDATE scripts SET name = ?, description = ? WHERE id = 'scr-4' AND is_builtin = 1 AND name = 'Cyber Isolation: Emergency Network Quarantine'"
   ).run(
     'Emergency: isolate device from the network',
-    'Blocks all inbound and outbound traffic with Windows Firewall, except DNS and the connection back to this RMM server and MeshAgent.'
+    'Blocks all inbound and outbound traffic with Windows Firewall, except DNS and the connection back to this RMM server and Vitrine agent.'
   );
 
   // 3. Default Self-Healing Watchdog Rules

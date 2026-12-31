@@ -28,6 +28,17 @@ button {
   }
 }
 
+@keyframes vitrineToastSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(28px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
 .spin,
 .animate-spin {
   animation: spin 1s linear infinite;

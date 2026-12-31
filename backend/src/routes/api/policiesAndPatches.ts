@@ -15,6 +15,7 @@ import {
   parsePolicyBannerConfig,
   parsePolicyBlankScreenTheme,
   normalizeConsentTimeoutAction,
+  normalizeChatArchiveMinRole,
   evaluateFleetAlertConditions
 } from '../../services/policy/index.js';
 import {
@@ -134,6 +135,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
     'consent_skip_when_locked',
     'consent_skip_roles_json',
     'auto_lock_on_disconnect',
+    'chat_archive_min_role',
     'patch_schedule',
     'patch_reboot_enforcement',
     'self_healing_enabled',
@@ -305,7 +307,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
       INSERT INTO policies (
         id, name, tier, target_id, telemetry_interval_sec, require_remote_consent,
         consent_timeout_sec, consent_timeout_action, consent_skip_when_locked, consent_skip_roles_json,
-        auto_lock_on_disconnect, patch_schedule, patch_reboot_enforcement, self_healing_enabled,
+        auto_lock_on_disconnect, chat_archive_min_role, patch_schedule, patch_reboot_enforcement, self_healing_enabled,
         max_snooze_hours, force_reboot_after_snooze, final_countdown_sec,
         laps_enabled, laps_auto_create_account, laps_account_name, laps_password_mode,
         laps_password_length, laps_complexity, laps_passphrase_words, laps_passphrase_separator,
@@ -324,7 +326,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
         tray_menu_items_json, banner_config_json, blank_screen_theme_json, companion_auto_deploy,
         overrides_json, alert_rules_json
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `).run(
       id,
@@ -338,6 +340,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
       body.consent_skip_when_locked !== undefined ? (body.consent_skip_when_locked ? 1 : 0) : 1,
       consentSkipRolesJson,
       body.auto_lock_on_disconnect !== undefined ? (body.auto_lock_on_disconnect ? 1 : 0) : 1,
+      normalizeChatArchiveMinRole(body.chat_archive_min_role),
       body.patch_schedule || 'Tuesdays @ 02:00 AM',
       body.patch_reboot_enforcement || 'Prompt 4h, then force reboot',
       body.self_healing_enabled !== undefined ? (body.self_healing_enabled ? 1 : 0) : 1,
@@ -602,6 +605,10 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
           : existing.consent_skip_roles_json ?? '["Server","Domain Controller"]',
       auto_lock_on_disconnect:
         body.auto_lock_on_disconnect !== undefined ? (body.auto_lock_on_disconnect ? 1 : 0) : existing.auto_lock_on_disconnect,
+      chat_archive_min_role:
+        body.chat_archive_min_role !== undefined
+          ? normalizeChatArchiveMinRole(body.chat_archive_min_role)
+          : normalizeChatArchiveMinRole(existing.chat_archive_min_role),
       patch_schedule: body.patch_schedule ?? existing.patch_schedule,
       patch_reboot_enforcement: body.patch_reboot_enforcement ?? existing.patch_reboot_enforcement,
       self_healing_enabled:
@@ -709,7 +716,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
         name = ?, tier = ?, target_id = ?, telemetry_interval_sec = ?,
         require_remote_consent = ?, consent_timeout_sec = ?, consent_timeout_action = ?,
         consent_skip_when_locked = ?, consent_skip_roles_json = ?,
-        auto_lock_on_disconnect = ?, patch_schedule = ?, patch_reboot_enforcement = ?,
+        auto_lock_on_disconnect = ?, chat_archive_min_role = ?, patch_schedule = ?, patch_reboot_enforcement = ?,
         self_healing_enabled = ?, max_snooze_hours = ?, force_reboot_after_snooze = ?,
         final_countdown_sec = ?, laps_enabled = ?, laps_auto_create_account = ?,
         laps_account_name = ?, laps_password_mode = ?, laps_password_length = ?,
@@ -737,6 +744,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
       updated.consent_skip_when_locked,
       updated.consent_skip_roles_json,
       updated.auto_lock_on_disconnect,
+      updated.chat_archive_min_role,
       updated.patch_schedule,
       updated.patch_reboot_enforcement,
       updated.self_healing_enabled,

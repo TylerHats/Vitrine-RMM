@@ -200,6 +200,7 @@ export class AgentSocketHub {
   private wssAuthFailRate = new Map<string, { windowStart: number; count: number }>();
   private telemetrySubscribers = new Map<string, Set<any>>();
   private latestTypingPreview = new Map<string, ChatTypingPreviewState>();
+  private chatWindowStateByDevice = new Map<string, { open: boolean; updatedAt: number }>();
   private heartbeatTimer: ReturnType<typeof setInterval>;
 
   private isWindowRateLimited(
@@ -296,6 +297,9 @@ export class AgentSocketHub {
       try {
         db.prepare('UPDATE devices SET ws_connected = 0 WHERE id = ?').run(devId);
       } catch {}
+      if (this.chatWindowStateByDevice.get(devId)?.open) {
+        this.setChatWindowOpen(devId, false);
+      }
     }
 
     for (const [reqId, w] of this.pendingRpc.entries()) {
@@ -1409,6 +1413,12 @@ export class AgentSocketHub {
           }
           return;
         }
+
+        if (msgType === 'chat_window_state') {
+          const isOpen = Boolean(msg.open ?? msg.isOpen ?? msg.visible);
+          this.setChatWindowOpen(dev.id, isOpen);
+          return;
+        }
       });
 
       socket.on('close', cleanup);
@@ -1977,6 +1987,14 @@ export class AgentSocketHub {
         ...preview
       });
     }
+    if (socket.readyState === 1) {
+      this.sendJson(socket, {
+        type: 'chat_window_state',
+        deviceId,
+        open: this.isChatWindowOpen(deviceId),
+        ts: Date.now()
+      });
+    }
   }
 
   public unregisterTelemetrySubscriber(deviceId: string, socket: any): void {
@@ -2018,6 +2036,46 @@ export class AgentSocketHub {
       type: 'chat_message',
       deviceId,
       message
+    });
+  }
+
+  public setChatWindowOpen(deviceId: string, open: boolean): number {
+    const next = Boolean(open);
+    const now = Date.now();
+    if (next) {
+      this.chatWindowStateByDevice.set(deviceId, { open: true, updatedAt: now });
+    } else {
+      this.chatWindowStateByDevice.delete(deviceId);
+    }
+    return this.broadcastToTelemetrySubscribers(deviceId, {
+      type: 'chat_window_state',
+      deviceId,
+      open: next,
+      ts: now
+    });
+  }
+
+  public isChatWindowOpen(deviceId: string): boolean {
+    return Boolean(this.chatWindowStateByDevice.get(deviceId)?.open);
+  }
+
+  public sendChatClearedToAgent(deviceId: string): boolean {
+    const sess = this.sessions.get(deviceId);
+    if (!sess || sess.socket.readyState !== 1) return false;
+    return this.sendJson(sess.socket, {
+      type: 'chat_cleared',
+      deviceId
+    });
+  }
+
+  public broadcastChatCleared(deviceId: string, archiveId: string | null, clearedBy: string): number {
+    this.latestTypingPreview.delete(deviceId);
+    return this.broadcastToTelemetrySubscribers(deviceId, {
+      type: 'chat_cleared',
+      deviceId,
+      archiveId,
+      clearedBy,
+      ts: Date.now()
     });
   }
 
