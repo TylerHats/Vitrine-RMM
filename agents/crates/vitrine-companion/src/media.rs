@@ -923,6 +923,7 @@ mod win_helper {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
+    use windows_sys::Win32::System::IO::CancelIoEx;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -1250,11 +1251,17 @@ mod win_helper {
             }));
 
             // Dedicated rubberbanding-free input thread bound to active input desktop
+            // (or isolated Ghost desktop in Ghost Mode so technician input never hits user's visible desktop).
             let (in_tx, in_rx) = std::sync::mpsc::channel::<MediaInputMessage>();
             let in_stop = Arc::clone(&stop);
             let in_geom = Arc::clone(&geom);
+            let ghost_desk_raw = h_ghost_desk as isize;
             let input_thread = std::thread::spawn(move || {
-                if !is_ghost {
+                if is_ghost {
+                    if ghost_desk_raw != 0 {
+                        let _ = SetThreadDesktop(ghost_desk_raw as HDESK);
+                    }
+                } else {
                     let h_desk = OpenInputDesktop(0, 0, 0x0200_0000);
                     if !h_desk.is_null() {
                         let _ = SetThreadDesktop(h_desk);
@@ -1539,10 +1546,14 @@ mod win_helper {
             if let Ok(mut pc) = privacy.lock() {
                 pc.reset();
             }
-            CloseHandle(h_up);
-            CloseHandle(h_dn);
-            let _ = input_thread.join();
+            // Signal shutdown and cancel pending overlapped pipe reads BEFORE joining worker threads;
+            // only close pipe/desktop handles after both threads have exited to prevent handle use-after-close.
+            stop.store(true, Ordering::SeqCst);
+            let _ = CancelIoEx(h_dn, ptr::null());
             let _ = reader_thread.join();
+            let _ = input_thread.join();
+            CloseHandle(h_dn);
+            CloseHandle(h_up);
             if !h_ghost_job.is_null() {
                 CloseHandle(h_ghost_job);
             }

@@ -3,10 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::net::UdpSocket;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -122,12 +124,97 @@ pub fn sweep_expired_jit_grants(self_dir: &Path) -> Vec<String> {
     revoked
 }
 
-/// Executes a command in PowerShell or cmd.exe with blocked env-var filtering.
+const MAX_CAPTURED_STREAM_BYTES: usize = 2 * 1024 * 1024;
+
+fn drain_bounded_stream<R: Read + Send + 'static>(
+    stream: Option<R>,
+) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let shared_clone = Arc::clone(&shared);
+    let handle = std::thread::spawn(move || {
+        let Some(mut r) = stream else {
+            return;
+        };
+        let mut buf = [0u8; 8192];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut out) = shared_clone.lock() {
+                        if out.len() < MAX_CAPTURED_STREAM_BYTES {
+                            let keep = n.min(MAX_CAPTURED_STREAM_BYTES - out.len());
+                            out.extend_from_slice(&buf[..keep]);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    (shared, handle)
+}
+
+#[cfg(windows)]
+struct KillTreeJob {
+    h_job: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl KillTreeJob {
+    fn attach_pid(pid: u32) -> Option<Self> {
+        use core::ptr;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+
+        unsafe {
+            let h_job = CreateJobObjectW(ptr::null(), ptr::null());
+            if h_job.is_null() {
+                return None;
+            }
+            let mut jeli: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = core::mem::zeroed();
+            jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                h_job,
+                JobObjectExtendedLimitInformation,
+                (&jeli as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                core::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            let h_proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if !h_proc.is_null() {
+                let _ = AssignProcessToJobObject(h_job, h_proc);
+                CloseHandle(h_proc);
+            }
+            Some(Self { h_job })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for KillTreeJob {
+    fn drop(&mut self) {
+        if !self.h_job.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.h_job);
+            }
+        }
+    }
+}
+
+/// Executes a command in PowerShell or cmd.exe with blocked env-var filtering
+/// and strict wall-clock timeout enforcement (kills & reaps hung process trees on expiry).
 pub fn execute_shell_command(
     command: &str,
     shell: Option<&str>,
     env_vars: Option<&BTreeMap<String, String>>,
-    _timeout: Duration,
+    timeout: Duration,
 ) -> (i32, String, String) {
     let shell_low = shell.unwrap_or("powershell").trim().to_ascii_lowercase();
     let mut cmd = if cfg!(windows) {
@@ -163,16 +250,61 @@ pub fn execute_shell_command(
         }
     }
 
-    cmd.stdin(Stdio::null());
-    match cmd.output() {
-        Ok(out) => {
-            let code = out.status.code().unwrap_or(-1);
-            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-            (code, stdout, stderr)
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (-1, String::new(), e.to_string()),
+    };
+
+    #[cfg(windows)]
+    let _tree_job = KillTreeJob::attach_pid(child.id());
+
+    let (stdout_buf, stdout_reader) = drain_bounded_stream(child.stdout.take());
+    let (stderr_buf, stderr_reader) = drain_bounded_stream(child.stderr.take());
+
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
+    let mut timed_out = false;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break -1;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break -1;
+            }
         }
-        Err(e) => (-1, String::new(), e.to_string()),
+    };
+
+    #[cfg(windows)]
+    drop(_tree_job);
+
+    if !timed_out {
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
     }
+    let stdout_bytes = stdout_buf.lock().map(|v| v.clone()).unwrap_or_default();
+    let stderr_bytes = stderr_buf.lock().map(|v| v.clone()).unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    if timed_out {
+        if !stderr.is_empty() {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!("Command timed out after {}ms", timeout.as_millis()));
+    }
+    (exit_code, stdout, stderr)
 }
 
 /// Executes a live `rpc_exec` request and produces `RpcResponseMessage`.
@@ -470,5 +602,20 @@ mod tests {
         );
         let revoked = sweep_expired_jit_grants(dir.path());
         assert_eq!(revoked, vec!["tempadmin".to_string()]);
+    }
+
+    #[test]
+    fn shell_command_enforces_timeout_and_captures_output() {
+        let (code_ok, out_ok, _err_ok) =
+            execute_shell_command("echo vitrine_ok", None, None, Duration::from_secs(5));
+        assert_eq!(code_ok, 0);
+        assert!(out_ok.contains("vitrine_ok"));
+
+        let start = Instant::now();
+        let (code_to, _out_to, err_to) =
+            execute_shell_command("exec sleep 10", None, None, Duration::from_millis(150));
+        assert_eq!(code_to, -1);
+        assert!(err_to.contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 }

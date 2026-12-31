@@ -56,7 +56,6 @@ pub struct WinPtyManager {
 struct PtySessionHandle {
     hpcon: isize,
     h_in_write: isize,
-    h_out_read: isize,
     h_proc: isize,
     h_job: isize,
     fn_resize: Option<unsafe extern "system" fn(*mut core::ffi::c_void, windows_sys::Win32::System::Console::COORD) -> i32>,
@@ -210,6 +209,9 @@ impl WinPtyManager {
     fn cleanup_handle(s: PtySessionHandle) {
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
         use windows_sys::Win32::System::Threading::TerminateProcess;
+        // Note: `h_out_read` is exclusively owned and closed by the reader thread on exit.
+        // Closing `hpcon`, `h_in_write`, `h_proc`, and `h_job` releases the write end of the
+        // output pipe so `ReadFile` unblocks cleanly with zero handle use-after-close.
         unsafe {
             if s.hpcon != 0 {
                 if let Some(close_fn) = s.fn_close {
@@ -218,9 +220,6 @@ impl WinPtyManager {
             }
             if s.h_in_write != 0 {
                 CloseHandle(s.h_in_write as HANDLE);
-            }
-            if s.h_out_read != 0 {
-                CloseHandle(s.h_out_read as HANDLE);
             }
             if s.h_proc != 0 {
                 TerminateProcess(s.h_proc as HANDLE, 0);
@@ -466,7 +465,6 @@ impl WinPtyManager {
                     PtySessionHandle {
                         hpcon: hpcon as isize,
                         h_in_write: h_in_write as isize,
-                        h_out_read: out_read_raw,
                         h_proc: h_proc as isize,
                         h_job: h_job as isize,
                         fn_resize,
@@ -507,6 +505,10 @@ impl WinPtyManager {
                     {
                         break;
                     }
+                }
+                // Reader thread exclusively owns `out_read_raw`; close only after ReadFile loop exits.
+                if out_read_raw != 0 {
+                    CloseHandle(out_read_raw as HANDLE);
                 }
                 let _ = tx.send(AgentToServerMessage::PtyExit(PtyExitMessage {
                     pty_id: pid_str.clone(),
