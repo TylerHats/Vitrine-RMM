@@ -58,12 +58,15 @@ interface DeviceDetailHeaderProps {
   onOpenQuarantine: (device: Device) => void;
   wakingUp: boolean;
   enablingWol: boolean;
+  cancellingWol?: boolean;
+  pendingWolTaskId?: string | null;
   provisioningAmt: boolean;
-  syncingHardware: boolean;
+  refreshingLive: boolean;
   onWakeOnLan: (bootTarget?: 'normal' | 'bios_uefi' | 'pxe') => void;
   onEnableWol: () => void;
+  onCancelEnableWol?: (taskId: string) => void;
   onProvisionAmt: () => void;
-  onSyncHardware: () => void;
+  onLiveRefresh: () => void;
   onOpenSendNoticeModal: () => void;
   onTriggerOtaUpdate: () => void;
   showElevateCard: boolean;
@@ -139,12 +142,15 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
   onOpenQuarantine,
   wakingUp,
   enablingWol,
+  cancellingWol,
+  pendingWolTaskId,
   provisioningAmt,
-  syncingHardware,
+  refreshingLive,
   onWakeOnLan,
   onEnableWol,
+  onCancelEnableWol,
   onProvisionAmt,
-  onSyncHardware,
+  onLiveRefresh,
   onOpenSendNoticeModal,
   onTriggerOtaUpdate,
   showElevateCard,
@@ -443,20 +449,24 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
                       <Zap size={14} color="var(--primary)" /> {wakingUp ? 'Waking Device...' : 'Test Wake Reachability'}
                     </button>
                   )}
-                  {deviceStatus === 'online' && (
-                    <button
-                      type="button"
-                      className="btn-glass"
-                      style={{ justifyContent: 'flex-start', width: '100%', fontSize: '0.8rem', border: 'none' }}
-                      onClick={() => {
-                        setShowMoreActions(false);
-                        onEnableWol();
-                      }}
-                      disabled={enablingWol}
-                    >
-                      <Zap size={14} color="var(--primary)" /> {enablingWol ? 'Configuring WoL...' : 'Enable WoL (OS & BIOS)'}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="btn-glass"
+                    style={{ justifyContent: 'flex-start', width: '100%', fontSize: '0.8rem', border: 'none' }}
+                    onClick={() => {
+                      setShowMoreActions(false);
+                      onEnableWol();
+                    }}
+                    disabled={enablingWol}
+                    id="btn-enable-wol-action"
+                  >
+                    <Zap size={14} color="var(--primary)" />{' '}
+                    {enablingWol
+                      ? 'Queueing WoL...'
+                      : deviceStatus === 'online'
+                        ? 'Enable WoL (OS & BIOS)'
+                        : 'Enable WoL (Queue for Online)'}
+                  </button>
                   {enabledModules.intel_amt && Boolean(device.intel_amt_enabled) && isIntelAmtEligible(device) && (
                     <button
                       type="button"
@@ -499,12 +509,12 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
                       style={{ justifyContent: 'flex-start', width: '100%', fontSize: '0.8rem', border: 'none' }}
                       onClick={() => {
                         setShowMoreActions(false);
-                        onSyncHardware();
+                        onLiveRefresh();
                       }}
-                      disabled={syncingHardware}
+                      disabled={refreshingLive}
                     >
-                      <RotateCw size={14} className={syncingHardware ? 'spin' : ''} />{' '}
-                      {syncingHardware ? 'Syncing Inventory...' : 'Sync Hardware Inventory'}
+                      <RotateCw size={14} className={refreshingLive ? 'spin' : ''} />{' '}
+                      {refreshingLive ? 'Refreshing Telemetry & Inventory...' : 'Refresh Live Telemetry & Inventory'}
                     </button>
                   )}
                   {deviceStatus === 'online' && (
@@ -533,21 +543,6 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
                       <Download size={14} /> Push Agent OTA Update
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="btn-glass"
-                    style={{ justifyContent: 'flex-start', width: '100%', fontSize: '0.8rem', border: 'none' }}
-                    onClick={() => {
-                      setShowMoreActions(false);
-                      window.open(
-                        `/popout/terminal/${encodeURIComponent(device.id)}`,
-                        '_blank',
-                        'noopener,noreferrer,width=1280,height=820'
-                      );
-                    }}
-                  >
-                    <Terminal size={14} /> Pop Out Dedicated Terminal
-                  </button>
                   <div style={{ height: '1px', background: 'var(--border-glass)', margin: '0.25rem 0.4rem' }} />
                   {!device.quarantined && (
                     <button
@@ -887,14 +882,27 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
               <Zap size={18} />
               <span>{wolNotice}</span>
             </div>
-            <button
-              type="button"
-              className="btn-glass"
-              style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-              onClick={onDismissWolNotice}
-            >
-              Dismiss
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              {pendingWolTaskId && onCancelEnableWol && (
+                <button
+                  type="button"
+                  className="btn-glass btn-danger"
+                  style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                  disabled={cancellingWol}
+                  onClick={() => onCancelEnableWol(pendingWolTaskId)}
+                >
+                  {cancellingWol ? 'Cancelling...' : 'Cancel Pending Task'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-glass"
+                style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
+                onClick={onDismissWolNotice}
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         );
       })()}

@@ -1780,6 +1780,15 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                           ? 'Reboot Pending'
                           : formatDeviceStatus(d.status)}
                       </span>
+                      {(Boolean(d.companion_deploy_pending) || d.mesh_migration_status === 'pending_online') && (
+                        <span
+                          className="status-pill status-info"
+                          style={{ fontSize: '0.66rem', padding: '0.15rem 0.5rem' }}
+                          title="Native Vitrine agent deployment is queued and will auto-push as soon as this endpoint comes online."
+                        >
+                          Pending Auto-Push
+                        </span>
+                      )}
                     </div>
                   </td>
 

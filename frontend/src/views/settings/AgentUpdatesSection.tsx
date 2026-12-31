@@ -480,8 +480,8 @@ export const AgentUpdatesSection: React.FC<AgentUpdatesSectionProps> = ({
           </span>
           <span style={{ color: 'var(--text-dim)' }}>•</span>
           <span>
-            <strong>Wire Protocol:</strong> v{serverCompatibility?.protocolVersion ?? 2} (Backward compat: v
-            {(serverCompatibility?.supportedProtocolVersions || [1, 2]).join(', v')})
+            <strong>Wire Protocol:</strong> v{serverCompatibility?.protocolVersion ?? 3} (Backward compat: v
+            {(serverCompatibility?.supportedProtocolVersions || [1, 2, 3]).join(', v')})
           </span>
           <span style={{ color: 'var(--text-dim)' }}>•</span>
           <span>

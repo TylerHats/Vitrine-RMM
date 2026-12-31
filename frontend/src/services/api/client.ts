@@ -124,6 +124,7 @@ export async function requestJson<T>(
   try {
     res = await fetch(`${API_BASE}${path}`, {
       ...fetchOpts,
+      cache: fetchOpts.cache ?? 'no-store',
       signal,
       credentials: 'include',
       headers
@@ -196,7 +197,8 @@ export async function requestJson<T>(
 
 export async function requestBackgroundToolJson<T>(path: string, fallbackError: string): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
-    credentials: 'include'
+    credentials: 'include',
+    cache: 'no-store'
   });
 
   const text = await res.text();

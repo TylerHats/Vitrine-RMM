@@ -8,11 +8,14 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   UserCheck,
   XCircle
 } from 'lucide-react';
-import type { Device, DeviceCisResponse, JitElevationGrant } from '../../types/index.js';
+import type { Device, DeviceCisResponse, JitElevationGrant, JitEligibleUser } from '../../types/index.js';
 import {
+  clearDeviceCis,
+  fetchJitEligibleUsers,
   getDeviceCis,
   listDeviceJitGrants,
   requestDeviceJitGrant,
@@ -48,16 +51,16 @@ export const DeviceComplianceJitTab: React.FC<DeviceComplianceJitTabProps> = ({
   const [cisFilter, setCisFilter] = useState<'all' | 'fail' | 'warn' | 'pass'>('all');
   const [loadingCis, setLoadingCis] = useState(true);
   const [scanningCis, setScanningCis] = useState(false);
+  const [clearingCis, setClearingCis] = useState(false);
   const [cisNotice, setCisNotice] = useState<string | null>(null);
   const [cisNoticeIsError, setCisNoticeIsError] = useState(false);
 
   const [jitGrants, setJitGrants] = useState<JitElevationGrant[]>([]);
   const [loadingJit, setLoadingJit] = useState(true);
-  const [targetUsername, setTargetUsername] = useState(() => {
-    const raw = String(device.logged_in_user || '').trim();
-    if (!raw) return '';
-    return raw.includes('\\') ? raw.split('\\').pop() || '' : raw;
-  });
+  const [eligibleUsers, setEligibleUsers] = useState<JitEligibleUser[]>([]);
+  const [loadingEligibleUsers, setLoadingEligibleUsers] = useState(false);
+  const [eligibleUsersError, setEligibleUsersError] = useState<string | null>(null);
+  const [targetUsername, setTargetUsername] = useState('');
   const [durationMinutes, setDurationMinutes] = useState(30);
   const [jitReason, setJitReason] = useState('');
   const [submittingJit, setSubmittingJit] = useState(false);
@@ -87,9 +90,67 @@ export const DeviceComplianceJitTab: React.FC<DeviceComplianceJitTabProps> = ({
     }
   }, [device.id]);
 
+  const loadEligibleUsers = useCallback(async () => {
+    if (isQuickSupport || device.lifecycle_state === 'archived') {
+      setEligibleUsers([]);
+      setTargetUsername('');
+      return;
+    }
+    setLoadingEligibleUsers(true);
+    setEligibleUsersError(null);
+    try {
+      const res = await fetchJitEligibleUsers(device.id);
+      const list = Array.isArray(res?.users) ? res.users : [];
+      setEligibleUsers(list);
+      if (res?.error && list.length === 0) {
+        setEligibleUsersError(res.error);
+      }
+      setTargetUsername((prev) => {
+        if (prev && list.some((u) => u.username === prev)) return prev;
+        const loggedIn = String(device.logged_in_user || '').trim();
+        const shortLogged = loggedIn.includes('\\') ? loggedIn.split('\\').pop() || '' : loggedIn;
+        const matched = list.find((u) => u.username.toLowerCase() === shortLogged.toLowerCase());
+        return matched ? matched.username : list[0]?.username || '';
+      });
+    } catch (err: unknown) {
+      setEligibleUsers([]);
+      setTargetUsername('');
+      setEligibleUsersError(getErrorMessage(err, 'Failed to query eligible local accounts.'));
+    } finally {
+      setLoadingEligibleUsers(false);
+    }
+  }, [device.id, device.lifecycle_state, device.logged_in_user, isQuickSupport]);
+
   useEffect(() => {
     void refreshAll();
-  }, [refreshAll]);
+    if (isQuickSupport || device.lifecycle_state === 'archived') {
+      return;
+    }
+    let cancelled = false;
+    fetchJitEligibleUsers(device.id)
+      .then((res) => {
+        if (cancelled) return;
+        const list = Array.isArray(res?.users) ? res.users : [];
+        setEligibleUsers(list);
+        setEligibleUsersError(res?.error && list.length === 0 ? res.error : null);
+        setTargetUsername((prev) => {
+          if (prev && list.some((u) => u.username === prev)) return prev;
+          const loggedIn = String(device.logged_in_user || '').trim();
+          const shortLogged = loggedIn.includes('\\') ? loggedIn.split('\\').pop() || '' : loggedIn;
+          const matched = list.find((u) => u.username.toLowerCase() === shortLogged.toLowerCase());
+          return matched ? matched.username : list[0]?.username || '';
+        });
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setEligibleUsers([]);
+        setTargetUsername('');
+        setEligibleUsersError(getErrorMessage(err, 'Failed to query eligible local accounts.'));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshAll, device.id, device.lifecycle_state, device.logged_in_user, isQuickSupport]);
 
   const hasLiveGrantOrQueuedRun =
     jitGrants.some((g) => g.status === 'active' || g.status === 'pending_dispatch' || g.status === 'revoking') ||
@@ -138,6 +199,42 @@ export const DeviceComplianceJitTab: React.FC<DeviceComplianceJitTabProps> = ({
       setCisNotice(`Failed to trigger CIS audit: ${getErrorMessage(err)}`);
     } finally {
       setScanningCis(false);
+    }
+  };
+
+  const handleClearCisResults = async () => {
+    setClearingCis(true);
+    setCisNotice(null);
+    setCisNoticeIsError(false);
+    try {
+      const res = await clearDeviceCis(device.id);
+      if (!res.success) {
+        setCisNoticeIsError(true);
+        setCisNotice(res.error || 'Failed to clear CIS Level 1 results.');
+        return;
+      }
+      setCisData({
+        success: true,
+        summary: {
+          cis_score_pct: null,
+          cis_last_scan_at: null,
+          cis_benchmark_id: null,
+          cis_failed_count: null
+        },
+        latestRun: null,
+        latestCompletedRun: null,
+        checks: [],
+        history: []
+      });
+      setCisNoticeIsError(false);
+      setCisNotice('✓ Cleared stored CIS Level 1 audit results.');
+      await refreshAll();
+      onDeviceDataChanged?.();
+    } catch (err: unknown) {
+      setCisNoticeIsError(true);
+      setCisNotice(`Failed to clear CIS results: ${getErrorMessage(err)}`);
+    } finally {
+      setClearingCis(false);
     }
   };
 
@@ -287,6 +384,18 @@ export const DeviceComplianceJitTab: React.FC<DeviceComplianceJitTabProps> = ({
             >
               <RefreshCw size={14} /> Refresh
             </button>
+            {canMutate && !isQuickSupport && (scorePct !== null && scorePct !== undefined || checks.length > 0) && (
+              <button
+                type="button"
+                className="btn-glass btn-danger"
+                onClick={() => void handleClearCisResults()}
+                disabled={clearingCis}
+                id="btn-clear-cis-results"
+                title="Clear stored CIS Level 1 results and score badge"
+              >
+                <Trash2 size={14} /> {clearingCis ? 'Clearing...' : 'Clear Results'}
+              </button>
+            )}
             {canMutate && !isQuickSupport && (
               <button
                 type="button"
@@ -553,25 +662,58 @@ export const DeviceComplianceJitTab: React.FC<DeviceComplianceJitTabProps> = ({
                   borderRadius: '8px',
                   background: 'var(--surface-panel-muted)',
                   border: '1px solid var(--glass-border)',
-                  marginBottom: '1rem'
+                  marginBottom: '1rem',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.55rem'
                 }}
               >
-                <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 0.8fr 2fr auto', gap: '0.65rem', alignItems: 'end' }}>
-                  <div className="form-group">
-                    <label className="form-label">Target Local Account</label>
-                    <input
-                      type="text"
-                      className="glass-input"
-                      placeholder="e.g. jdoe"
+                <div style={{ display: 'grid', gridTemplateColumns: '1.35fr 0.85fr 2fr auto', gap: '0.65rem', alignItems: 'end' }}>
+                  <div className="form-group" style={{ marginBottom: 0 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
+                      <label className="form-label" style={{ marginBottom: 0 }}>Target Local Account</label>
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{ padding: '0.1rem 0.4rem', fontSize: '0.66rem' }}
+                        disabled={loadingEligibleUsers}
+                        onClick={() => void loadEligibleUsers()}
+                        title="Refresh eligible non-admin local accounts"
+                      >
+                        <RefreshCw size={10} className={loadingEligibleUsers ? 'spin' : ''} /> Refresh
+                      </button>
+                    </div>
+                    <select
+                      className="glass-select"
+                      style={{ height: '38px' }}
                       value={targetUsername}
+                      disabled={loadingEligibleUsers || eligibleUsers.length === 0}
                       onChange={(e) => setTargetUsername(e.target.value)}
                       id="jit-target-username"
-                    />
+                    >
+                      {loadingEligibleUsers ? (
+                        <option value="">Loading non-admin users...</option>
+                      ) : eligibleUsers.length === 0 ? (
+                        <option value="">
+                          {device.status !== 'online'
+                            ? 'Endpoint offline — cannot query users'
+                            : 'No eligible non-admin accounts'}
+                        </option>
+                      ) : (
+                        eligibleUsers.map((u) => (
+                          <option key={u.username} value={u.username}>
+                            {u.username}
+                            {u.fullName && u.fullName !== u.username ? ` (${u.fullName})` : ''}
+                          </option>
+                        ))
+                      )}
+                    </select>
                   </div>
-                  <div className="form-group">
+                  <div className="form-group" style={{ marginBottom: 0 }}>
                     <label className="form-label">Duration</label>
                     <select
                       className="glass-select"
+                      style={{ height: '38px' }}
                       value={durationMinutes}
                       onChange={(e) => setDurationMinutes(Number(e.target.value))}
                       id="jit-duration-select"
@@ -583,11 +725,12 @@ export const DeviceComplianceJitTab: React.FC<DeviceComplianceJitTabProps> = ({
                       <option value={240}>4 Hours</option>
                     </select>
                   </div>
-                  <div className="form-group">
+                  <div className="form-group" style={{ marginBottom: 0 }}>
                     <label className="form-label">Business Justification / Ticket #</label>
                     <input
                       type="text"
                       className="glass-input"
+                      style={{ height: '38px' }}
                       placeholder="Ticket #4821 — Install CAD software update"
                       value={jitReason}
                       onChange={(e) => setJitReason(e.target.value)}
@@ -597,12 +740,22 @@ export const DeviceComplianceJitTab: React.FC<DeviceComplianceJitTabProps> = ({
                   <button
                     type="button"
                     className="btn-glass btn-primary"
-                    disabled={submittingJit || !targetUsername.trim() || !jitReason.trim()}
+                    style={{ height: '38px', whiteSpace: 'nowrap' }}
+                    disabled={submittingJit || loadingEligibleUsers || eligibleUsers.length === 0 || !targetUsername.trim() || !jitReason.trim()}
                     onClick={() => void submitJitElevation()}
                     id="btn-request-jit-elevation"
                   >
                     <UserCheck size={14} /> {submittingJit ? 'Requesting...' : 'Grant Temp Admin'}
                   </button>
+                </div>
+                <div style={{ fontSize: '0.72rem', color: eligibleUsersError ? 'var(--accent-warning)' : 'var(--text-dim)' }}>
+                  {eligibleUsersError
+                    ? `⚠ ${eligibleUsersError}`
+                    : eligibleUsers.length === 0 && !loadingEligibleUsers
+                      ? device.status !== 'online'
+                        ? 'Endpoint must be online to enumerate eligible non-admin local accounts.'
+                        : 'No non-admin local accounts were found (existing Administrators / sudoers are excluded automatically).'
+                      : 'Dropdown excludes existing local administrators, sudoers, and built-in system accounts.'}
                 </div>
               </div>
             )}

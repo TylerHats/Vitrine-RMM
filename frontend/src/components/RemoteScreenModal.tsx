@@ -228,6 +228,54 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const pendingMouseMoveRef = useRef<{ x: number; y: number } | null>(null);
   const mouseMoveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pressedModifiersRef = useRef<Set<string>>(new Set());
+  const popoutHandoffRef = useRef<boolean>(false);
+  const qualityBtnRef = useRef<HTMLButtonElement | null>(null);
+  const keysBtnRef = useRef<HTMLButtonElement | null>(null);
+  const autotypeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const ghostAppsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [popoverLeftOffset, setPopoverLeftOffset] = useState<number | null>(null);
+  const [popoverMaxWidth, setPopoverMaxWidth] = useState<number | null>(null);
+
+  const updatePopoverPosition = useCallback(
+    (target: 'quality' | 'keys' | 'autotype' | 'ghost_apps' | null) => {
+      if (!target || typeof window === 'undefined') {
+        setPopoverLeftOffset(null);
+        setPopoverMaxWidth(null);
+        return;
+      }
+      const configMap = {
+        quality: { el: qualityBtnRef.current, width: 275, align: 'right' as const },
+        keys: { el: keysBtnRef.current, width: 220, align: 'right' as const },
+        autotype: { el: autotypeBtnRef.current, width: 320, align: 'right' as const },
+        ghost_apps: { el: ghostAppsBtnRef.current, width: 210, align: 'left' as const }
+      };
+      const cfg = configMap[target];
+      if (!cfg.el) {
+        setPopoverLeftOffset(null);
+        setPopoverMaxWidth(null);
+        return;
+      }
+      const rect = cfg.el.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const stageRect = !isStandalonePopout ? viewerStageRef.current?.getBoundingClientRect() : null;
+      const minLeft = Math.max(12, (stageRect?.left ?? 0) + 8);
+      const maxRight = Math.min(vw - 12, (stageRect?.right ?? vw) - 8);
+      const availableWidth = Math.max(160, maxRight - minLeft);
+      const effectiveWidth = Math.min(cfg.width, availableWidth);
+      const preferredLeft = cfg.align === 'left' ? rect.left : rect.right - effectiveWidth;
+      const clampedScreenLeft = Math.max(minLeft, Math.min(preferredLeft, maxRight - effectiveWidth));
+      setPopoverLeftOffset(Math.round(clampedScreenLeft - rect.left));
+      setPopoverMaxWidth(Math.floor(availableWidth));
+    },
+    [isStandalonePopout]
+  );
+
+  useEffect(() => {
+    if (!openPopover) return;
+    const onResize = () => updatePopoverPosition(openPopover);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [openPopover, updatePopoverPosition]);
   useEffect(() => {
     return () => {
       if (mouseMoveTimerRef.current !== null) {
@@ -253,7 +301,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     bannerTimerRef.current = setTimeout(() => {
       setStatusBanner(null);
       setStatusBannerIsError(false);
-    }, 4500);
+    }, 2500);
   }, []);
 
   useEffect(() => {
@@ -840,7 +888,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       cancelled = true;
       if (pollTimer) clearInterval(pollTimer);
       if (tickTimer) clearInterval(tickTimer);
-      if (activeReqId && consentOutcomeRef.current === 'pending') {
+      if (activeReqId && consentOutcomeRef.current === 'pending' && !popoutHandoffRef.current) {
         cancelRemoteConsentRequest(device.id, activeReqId).catch(() => {});
       }
     };
@@ -970,8 +1018,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const handleOpenAutotypePopover = async () => {
     if (openPopover === 'autotype') {
       setOpenPopover(null);
+      updatePopoverPosition(null);
       return;
     }
+    updatePopoverPosition('autotype');
     setOpenPopover('autotype');
     setAutotypeError(null);
     if (navigator.clipboard?.readText) {
@@ -1410,11 +1460,17 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               if (Array.isArray(msg.windows)) {
                 setGhostWindows(
                   msg.windows
-                    .filter((w: unknown): w is { id: string; title?: string; active?: boolean; minimized?: boolean } =>
-                      Boolean(w && typeof w === 'object' && 'id' in w && typeof (w as { id: unknown }).id === 'string')
+                    .filter(
+                      (w: unknown): w is { id: string | number; title?: string; active?: boolean; minimized?: boolean } =>
+                        Boolean(
+                          w &&
+                            typeof w === 'object' &&
+                            'id' in w &&
+                            (typeof (w as { id: unknown }).id === 'string' || typeof (w as { id: unknown }).id === 'number')
+                        )
                     )
-                    .map((w: { id: string; title?: string; active?: boolean; minimized?: boolean }) => ({
-                      id: w.id,
+                    .map((w: { id: string | number; title?: string; active?: boolean; minimized?: boolean }) => ({
+                      id: String(w.id),
                       title: String(w.title || 'Window'),
                       active: Boolean(w.active),
                       minimized: Boolean(w.minimized)
@@ -1752,7 +1808,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       closeVideoDecoder();
       if (ws) {
         try {
-          if (ws.readyState === WebSocket.OPEN) {
+          if (ws.readyState === WebSocket.OPEN && !popoutHandoffRef.current) {
             ws.send(JSON.stringify({ type: 'media_stop' }));
           }
           ws.close();
@@ -2011,9 +2067,12 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 style={{ padding: '0.28rem 0.55rem', fontSize: '0.72rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}
                 onClick={() => {
                   const popType = activeMode === 'ghost' ? 'ghost' : 'remote';
+                  popoutHandoffRef.current = true;
                   window.open(`/popout/${popType}/${encodeURIComponent(device.id)}`, '_blank', 'noopener,noreferrer,width=1360,height=860');
+                  onClose();
                 }}
                 title="Open remote control window in a dedicated browser pop-out window"
+                id="remote-popout-btn"
               >
                 <ExternalLink size={13} />
                 <span>Pop Out</span>
@@ -2098,20 +2157,6 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           </div>
         </div>
 
-        {statusBanner && (
-          <div
-            style={{
-              padding: '0.45rem 1.25rem',
-              background: statusBannerIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.14)',
-              borderBottom: `1px solid ${statusBannerIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
-              color: statusBannerIsError ? 'var(--accent-danger)' : 'var(--accent-success)',
-              fontSize: '0.78rem'
-            }}
-          >
-            {statusBannerIsError ? '⚠ ' : '✓ '}
-            {statusBanner}
-          </div>
-        )}
         {effectiveConsentGranted && consentBypassReason && (
           <div
             style={{
@@ -2402,12 +2447,15 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   {/* Display / Quality Popover */}
                   <div style={{ position: 'relative' }}>
                     <button
+                      ref={qualityBtnRef}
                       type="button"
                       className={`btn-glass ${openPopover === 'quality' ? 'btn-primary' : ''}`}
                       style={{ padding: '0.22rem 0.52rem', fontSize: '0.71rem' }}
                       onClick={() => {
                         setGhostStartOpen(false);
-                        setOpenPopover(openPopover === 'quality' ? null : 'quality');
+                        const next = openPopover === 'quality' ? null : 'quality';
+                        updatePopoverPosition(next);
+                        setOpenPopover(next);
                       }}
                       id="remote-quality-btn"
                     >
@@ -2420,8 +2468,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                         style={{
                           position: 'absolute',
                           top: 'calc(100% + 6px)',
-                          right: 0,
+                          ...(popoverLeftOffset !== null ? { left: `${popoverLeftOffset}px`, right: 'auto' } : { right: 0 }),
                           width: '275px',
+                          maxWidth: popoverMaxWidth !== null ? `${popoverMaxWidth}px` : 'calc(100vw - 24px)',
                           background: 'var(--surface-elevated)',
                           border: '1px solid var(--glass-border-highlight)',
                           borderRadius: '10px',
@@ -2669,10 +2718,15 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   {!isGuestPortal && !isReadOnlyMode && (
                     <div style={{ position: 'relative' }}>
                       <button
+                        ref={keysBtnRef}
                         type="button"
                         className={`btn-glass ${openPopover === 'keys' ? 'btn-primary' : ''}`}
                         style={{ padding: '0.22rem 0.52rem', fontSize: '0.71rem' }}
-                        onClick={() => setOpenPopover(openPopover === 'keys' ? null : 'keys')}
+                        onClick={() => {
+                          const next = openPopover === 'keys' ? null : 'keys';
+                          updatePopoverPosition(next);
+                          setOpenPopover(next);
+                        }}
                         id="remote-keys-btn"
                       >
                         <Keyboard size={12} />
@@ -2684,8 +2738,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                           style={{
                             position: 'absolute',
                             top: 'calc(100% + 6px)',
-                            right: 0,
+                            ...(popoverLeftOffset !== null ? { left: `${popoverLeftOffset}px`, right: 'auto' } : { right: 0 }),
                             width: '220px',
+                            maxWidth: popoverMaxWidth !== null ? `${popoverMaxWidth}px` : 'calc(100vw - 24px)',
                             background: 'var(--surface-elevated)',
                             border: '1px solid var(--glass-border-highlight)',
                             borderRadius: '10px',
@@ -2735,6 +2790,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   {!isReadOnlyMode && (
                     <div style={{ position: 'relative' }}>
                       <button
+                        ref={autotypeBtnRef}
                         type="button"
                         className={`btn-glass ${openPopover === 'autotype' ? 'btn-primary' : ''}`}
                         style={{ padding: '0.22rem 0.52rem', fontSize: '0.71rem' }}
@@ -2749,8 +2805,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                           style={{
                             position: 'absolute',
                             top: 'calc(100% + 6px)',
-                            right: 0,
+                            ...(popoverLeftOffset !== null ? { left: `${popoverLeftOffset}px`, right: 'auto' } : { right: 0 }),
                             width: '320px',
+                            maxWidth: popoverMaxWidth !== null ? `${popoverMaxWidth}px` : 'calc(100vw - 24px)',
                             background: 'var(--surface-elevated)',
                             border: '1px solid var(--glass-border-highlight)',
                             borderRadius: '10px',
@@ -2962,13 +3019,16 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   {device.os_type === 'windows' && (
                     <div style={{ position: 'relative' }}>
                       <button
+                        ref={ghostAppsBtnRef}
                         type="button"
                         className={`btn-glass ${openPopover === 'ghost_apps' ? 'btn-primary' : ''}`}
                         style={{ padding: '0.18rem 0.48rem', fontSize: '0.7rem' }}
                         disabled={isReadOnlyMode}
                         onClick={() => {
                           setGhostStartOpen(false);
-                          setOpenPopover(openPopover === 'ghost_apps' ? null : 'ghost_apps');
+                          const next = openPopover === 'ghost_apps' ? null : 'ghost_apps';
+                          updatePopoverPosition(next);
+                          setOpenPopover(next);
                         }}
                       >
                         <span>More Tools</span>
@@ -2979,8 +3039,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                           style={{
                             position: 'absolute',
                             top: 'calc(100% + 5px)',
-                            left: 0,
+                            ...(popoverLeftOffset !== null ? { left: `${popoverLeftOffset}px`, right: 'auto' } : { left: 0 }),
                             width: '210px',
+                            maxWidth: popoverMaxWidth !== null ? `${popoverMaxWidth}px` : 'calc(100vw - 24px)',
                             background: 'var(--surface-elevated)',
                             border: '1px solid var(--glass-border-highlight)',
                             borderRadius: '8px',
@@ -3109,12 +3170,30 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     setGhostStartOpen(false);
                     canvasRef.current?.focus();
                     const { x, y } = mapCanvasCoords(e);
+                    if (mouseMoveTimerRef.current !== null) {
+                      clearTimeout(mouseMoveTimerRef.current);
+                      mouseMoveTimerRef.current = null;
+                    }
+                    if (pendingMouseMoveRef.current) {
+                      pendingMouseMoveRef.current = null;
+                      lastMoveAtRef.current = Date.now();
+                      sendMediaControl({ type: 'media_input', event: 'mouse_move', x, y });
+                    }
                     const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
                     sendMediaControl({ type: 'media_input', event: 'mouse_down', x, y, button });
                   }}
                   onMouseUp={(e) => {
                     if (isReadOnlyMode) return;
                     const { x, y } = mapCanvasCoords(e);
+                    if (mouseMoveTimerRef.current !== null) {
+                      clearTimeout(mouseMoveTimerRef.current);
+                      mouseMoveTimerRef.current = null;
+                    }
+                    if (pendingMouseMoveRef.current) {
+                      pendingMouseMoveRef.current = null;
+                      lastMoveAtRef.current = Date.now();
+                      sendMediaControl({ type: 'media_input', event: 'mouse_move', x, y });
+                    }
                     const button = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
                     sendMediaControl({ type: 'media_input', event: 'mouse_up', x, y, button });
                   }}
@@ -3122,6 +3201,15 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   onWheel={(e) => {
                     if (isReadOnlyMode) return;
                     const { x, y } = mapCanvasCoords(e);
+                    if (mouseMoveTimerRef.current !== null) {
+                      clearTimeout(mouseMoveTimerRef.current);
+                      mouseMoveTimerRef.current = null;
+                    }
+                    if (pendingMouseMoveRef.current) {
+                      pendingMouseMoveRef.current = null;
+                      lastMoveAtRef.current = Date.now();
+                      sendMediaControl({ type: 'media_input', event: 'mouse_move', x, y });
+                    }
                     sendMediaControl({ type: 'media_input', event: 'mouse_wheel', x, y, deltaY: Math.round(e.deltaY) });
                   }}
                   onKeyDown={(e) => {
@@ -3204,6 +3292,11 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     });
                   }}
                   onBlur={() => {
+                    if (mouseMoveTimerRef.current !== null) {
+                      clearTimeout(mouseMoveTimerRef.current);
+                      mouseMoveTimerRef.current = null;
+                    }
+                    pendingMouseMoveRef.current = null;
                     if (pressedModifiersRef.current.size === 0) return;
                     for (const modKey of pressedModifiersRef.current) {
                       sendMediaControl({
@@ -3560,6 +3653,36 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   </div>
                 )}
               </div>
+            </div>
+          )}
+
+          {/* Floating Non-Shifting Overlay Toast over Viewer Stage */}
+          {statusBanner && (
+            <div
+              role="status"
+              aria-live="polite"
+              id="remote-overlay-toast"
+              style={{
+                position: 'absolute',
+                top: activeMode === 'ghost' ? '92px' : '54px',
+                right: '16px',
+                zIndex: 55,
+                pointerEvents: 'none',
+                maxWidth: 'min(400px, calc(100% - 32px))',
+                padding: '0.48rem 0.85rem',
+                borderRadius: '10px',
+                background: statusBannerIsError ? 'rgba(127, 29, 29, 0.92)' : 'rgba(6, 78, 59, 0.92)',
+                border: `1px solid ${statusBannerIsError ? 'rgba(248, 113, 113, 0.55)' : 'rgba(52, 211, 153, 0.55)'}`,
+                color: statusBannerIsError ? '#fecaca' : '#d1fae5',
+                backdropFilter: 'blur(10px)',
+                boxShadow: '0 10px 28px rgba(0, 0, 0, 0.45)',
+                fontSize: '0.78rem',
+                fontWeight: 500,
+                animation: 'slideUp 0.2s cubic-bezier(0.16, 1, 0.3, 1)'
+              }}
+            >
+              {statusBannerIsError ? '⚠ ' : '✓ '}
+              {statusBanner}
             </div>
           )}
 

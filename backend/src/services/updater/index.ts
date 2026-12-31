@@ -3,7 +3,7 @@ import { nextLocalTicketNumber } from '../../utils/ticketNumbers.js';
 import fs from 'fs';
 import path from 'path';
 import util from 'util';
-import { execFile } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import {
   db,
@@ -417,26 +417,75 @@ export class SystemUpdaterService {
     const currentIdx = this.findCommitIndex(normalizedInstalledCommit);
     const latestStableIdx = this.findCommitIndex(latestStableCommitShort);
     const latestAlphaIdx = this.cachedCommits.length - 1;
+    const repoRoot = !isRunningInDocker() ? this.findBareMetalRepoRoot() : null;
 
     const alphaAlreadyMatchesLatest = Boolean(
       latestAlphaShaShort && normalizedInstalledCommit && normalizedInstalledCommit === latestAlphaShaShort
     );
-    const pendingAlphaCommits = alphaAlreadyMatchesLatest
-      ? []
-      : currentIdx >= 0
-        ? this.cachedCommits.slice(currentIdx + 1).reverse()
-        : this.cachedCommits.slice(-3).reverse();
+    const alphaAlreadyApplied =
+      alphaAlreadyMatchesLatest ||
+      Boolean(
+        currentIdx === -1 &&
+          repoRoot &&
+          latestAlphaShaShort &&
+          normalizedInstalledCommit &&
+          this.isGitAncestor(repoRoot, latestAlphaShaShort, normalizedInstalledCommit) === true
+      );
+
+    let pendingAlphaCommits: CommitInfo[];
+    if (alphaAlreadyApplied) {
+      pendingAlphaCommits = [];
+    } else if (currentIdx >= 0) {
+      pendingAlphaCommits = this.cachedCommits.slice(currentIdx + 1).reverse();
+    } else if (repoRoot && /^[0-9a-f]{4,40}$/i.test(normalizedInstalledCommit)) {
+      let anyKnownInGit = false;
+      const unapplied = this.cachedCommits.filter((c) => {
+        const cShort = c.sha.slice(0, 7).toLowerCase();
+        if (cShort === normalizedInstalledCommit) {
+          anyKnownInGit = true;
+          return false;
+        }
+        const anc = this.isGitAncestor(repoRoot, c.sha, normalizedInstalledCommit);
+        if (anc !== null) anyKnownInGit = true;
+        return anc !== true;
+      });
+      pendingAlphaCommits = anyKnownInGit ? unapplied.reverse() : this.cachedCommits.slice(-3).reverse();
+    } else {
+      pendingAlphaCommits = this.cachedCommits.slice(-3).reverse();
+    }
 
     // Determine Alpha -> Stable eligibility safely even if commit SHAs came from a tag or fell off the recent commit list
     const isInstalledAlphaBuild = installedVersion.includes('-alpha');
     let canSwitchAlphaToStable = true;
     if (channel === 'alpha' || isInstalledAlphaBuild) {
-      if (stableMatchesAlpha && alphaAlreadyMatchesLatest) {
+      if (stableMatchesAlpha && alphaAlreadyApplied) {
         canSwitchAlphaToStable = true;
       } else if (compareSemver(installedVersion, latestStable.version) < 0) {
         canSwitchAlphaToStable = true;
       } else if (currentIdx >= 0 && latestStableIdx >= 0) {
         canSwitchAlphaToStable = currentIdx <= latestStableIdx;
+      } else if (
+        repoRoot &&
+        /^[0-9a-f]{7,}$/i.test(latestStableCommitShort) &&
+        /^[0-9a-f]{7,}$/i.test(normalizedInstalledCommit)
+      ) {
+        const installedAtOrBehindStable = this.isGitAncestor(
+          repoRoot,
+          normalizedInstalledCommit,
+          latestStableCommitShort
+        );
+        const stableBehindInstalled = this.isGitAncestor(
+          repoRoot,
+          latestStableCommitShort,
+          normalizedInstalledCommit
+        );
+        if (installedAtOrBehindStable === true) {
+          canSwitchAlphaToStable = true;
+        } else if (stableBehindInstalled === true) {
+          canSwitchAlphaToStable = false;
+        } else {
+          canSwitchAlphaToStable = compareSemver(installedVersion, latestStable.version) <= 0 && !isInstalledAlphaBuild;
+        }
       } else {
         canSwitchAlphaToStable = compareSemver(installedVersion, latestStable.version) <= 0 && !isInstalledAlphaBuild;
       }
@@ -450,7 +499,7 @@ export class SystemUpdaterService {
     if (channel === 'stable') {
       updateAvailable = compareSemver(installedVersion, latestStable.version) < 0;
     } else {
-      if (alphaAlreadyMatchesLatest) {
+      if (alphaAlreadyApplied) {
         updateAvailable = false;
       } else if (currentIdx >= 0) {
         updateAvailable = currentIdx < latestAlphaIdx;
@@ -492,8 +541,8 @@ export class SystemUpdaterService {
       lastCompletedUpdate: lastCompletedUpdate || null,
       serverCompatibility: {
         serverVersion: APP_VERSION,
-        protocolVersion: 2,
-        supportedProtocolVersions: [1, 2],
+        protocolVersion: 3,
+        supportedProtocolVersions: [1, 2, 3],
         minSupportedAgentVersion: '2.4.0'
       },
       serverPreflight: getAgentSlotUpdatePreflight('server', {
@@ -880,6 +929,61 @@ export class SystemUpdaterService {
     }
   }
 
+  private isGitAncestor(repoRoot: string, ancestorRef: string, descendantRef: string): boolean | null {
+    if (!/^[0-9a-f]{4,40}$/i.test(ancestorRef) || !/^[0-9a-f]{4,40}$/i.test(descendantRef)) {
+      return null;
+    }
+    try {
+      execFileSync(
+        'git',
+        [
+          '-c',
+          `safe.directory=${repoRoot}`,
+          'merge-base',
+          '--is-ancestor',
+          `${ancestorRef}^{commit}`,
+          `${descendantRef}^{commit}`
+        ],
+        { cwd: repoRoot, stdio: 'ignore', timeout: 1000 }
+      );
+      return true;
+    } catch (err: any) {
+      if (err && typeof err.status === 'number' && err.status === 1) {
+        return false;
+      }
+      return null;
+    }
+  }
+
+  private writeInstallMetaJson(commit: string, version: string): void {
+    const metaPath = path.join(DATA_DIR_PATH, 'install-meta.json');
+    const nowIso = new Date().toISOString();
+    let installedAt = nowIso;
+    try {
+      if (fs.existsSync(metaPath) && !fs.lstatSync(metaPath).isSymbolicLink()) {
+        const prev = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        if (prev?.installedAt) installedAt = String(prev.installedAt);
+      }
+    } catch {}
+    const shortCommit = String(commit || '').trim().slice(0, 12);
+    const payload = {
+      version,
+      installed_version: version,
+      commit: shortCommit,
+      installed_commit: shortCommit,
+      installedAt,
+      updated_at: nowIso
+    };
+    try {
+      fs.mkdirSync(DATA_DIR_PATH, { recursive: true, mode: 0o700 });
+      const tmpPath = `${metaPath}.tmp.${crypto.randomUUID()}`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+      fs.renameSync(tmpPath, metaPath);
+    } catch {
+      // Non-fatal on read-only test mount
+    }
+  }
+
   private findBareMetalRepoRoot(): string | null {
     const repoCandidates = [path.resolve(__dirname, '../../..'), path.resolve(__dirname, '../../../..')];
     return repoCandidates.find((r) => fs.existsSync(path.join(r, '.git'))) || null;
@@ -1003,6 +1107,19 @@ export class SystemUpdaterService {
         dbRestored = Boolean(res.success);
       }
 
+      const rolledBackVersion = lastCompleted?.from_version || APP_VERSION;
+      const rolledBackCommit = (rollbackRef || currentCommit).slice(0, 7);
+      if (codeRolledBack || dbRestored) {
+        try {
+          db.prepare('UPDATE settings SET installed_version = ?, installed_commit = ? WHERE id = 1').run(
+            rolledBackVersion,
+            rolledBackCommit
+          );
+        } catch {}
+        this.writeInstallMetaJson(rolledBackCommit, rolledBackVersion);
+        this.invalidateStatusCache();
+      }
+
       try {
         db.prepare(`
           INSERT INTO system_updates (
@@ -1012,9 +1129,9 @@ export class SystemUpdaterService {
           `rb-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
           lastCompleted?.channel || currentChannel,
           currentVersion,
-          lastCompleted?.from_version || APP_VERSION,
+          rolledBackVersion,
           preRollbackSha.slice(0, 7),
-          (rollbackRef || currentCommit).slice(0, 7),
+          rolledBackCommit,
           rollbackBackupId,
           actor === 'watchdog' ? 'Boot watchdog triggered automatic rollback' : 'Operator initiated rollback',
           `Rolled back to '${rollbackRef || 'unchanged'}' (DB backup restored: ${dbRestored ? rollbackBackupId : 'none'})`
@@ -1326,6 +1443,8 @@ export class SystemUpdaterService {
             db_schema_version = CASE WHEN ? = 1 THEN db_schema_version ELSE ? END
           WHERE id = 1
         `).run(targetVersion, recordedCommit, restartScheduled || restartRequired ? 1 : 0, APP_SCHEMA_VERSION);
+        this.writeInstallMetaJson(recordedCommit, targetVersion);
+        this.invalidateStatusCache();
 
         const updateId = `upd-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
         db.prepare(`
@@ -1479,6 +1598,10 @@ export class SystemUpdaterService {
         }
 
         const rolledBack = Boolean(settings.update_auto_rollback) && (needsGitRollback || needsDbRollback) && gitRolledBack && dbRolledBack;
+        if (rolledBack) {
+          this.writeInstallMetaJson(fromCommit, fromVersion);
+          this.invalidateStatusCache();
+        }
         const restartScheduled = Boolean(
           needsGitRollback &&
             gitRolledBack &&

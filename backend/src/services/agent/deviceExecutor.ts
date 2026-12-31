@@ -108,7 +108,11 @@ const PROTECTED_WINDOWS_PATHS = new Set([
 ]);
 
 function normalizeWindowsRegistryLiteralPath(regPath: string): string {
-  const trimmed = String(regPath || '').trim().replace(/\0/g, '');
+  let trimmed = String(regPath || '').trim().replace(/\0/g, '').replace(/\//g, '\\');
+  trimmed = trimmed
+    .replace(/^Microsoft\.PowerShell\.Core\\Registry::/i, '')
+    .replace(/^Registry::/i, '')
+    .replace(/^(HKLM|HKCU|HKU|HKCR|HKCC):(?=(\\|$))/i, '$1');
   if (/^HKLM(\\|$)/i.test(trimmed)) {
     return trimmed.replace(/^HKLM/i, 'Registry::HKEY_LOCAL_MACHINE');
   }
@@ -124,11 +128,20 @@ function normalizeWindowsRegistryLiteralPath(regPath: string): string {
   if (/^HKU(\\|$)/i.test(trimmed)) {
     return trimmed.replace(/^HKU/i, 'Registry::HKEY_USERS');
   }
+  if (/^HKEY_USERS(\\|$)/i.test(trimmed)) {
+    return `Registry::${trimmed}`;
+  }
   if (/^HKCR(\\|$)/i.test(trimmed)) {
     return trimmed.replace(/^HKCR/i, 'Registry::HKEY_CLASSES_ROOT');
   }
+  if (/^HKEY_CLASSES_ROOT(\\|$)/i.test(trimmed)) {
+    return `Registry::${trimmed}`;
+  }
   if (/^HKCC(\\|$)/i.test(trimmed)) {
     return trimmed.replace(/^HKCC/i, 'Registry::HKEY_CURRENT_CONFIG');
+  }
+  if (/^HKEY_CURRENT_CONFIG(\\|$)/i.test(trimmed)) {
+    return `Registry::${trimmed}`;
   }
   throw new Error('Registry path must begin with HKLM\\, HKCU\\, HKU\\, HKCR\\, or HKCC\\.');
 }
@@ -136,7 +149,12 @@ function normalizeWindowsRegistryLiteralPath(regPath: string): string {
 export function normalizeRegistryCachePath(osType: string, regPath: string): string {
   const trimmed = String(regPath || '').trim().replace(/\0/g, '');
   if (osType === 'windows') {
-    let p = trimmed.replace(/\//g, '\\').replace(/\\+/g, '\\');
+    let p = trimmed
+      .replace(/\//g, '\\')
+      .replace(/^Microsoft\.PowerShell\.Core\\Registry::/i, '')
+      .replace(/^Registry::/i, '')
+      .replace(/\\+/g, '\\')
+      .replace(/^(HKLM|HKCU|HKU|HKCR|HKCC):(?=(\\|$))/i, '$1');
     p = p.replace(/^HKEY_LOCAL_MACHINE(?=(\\|$))/i, 'HKLM');
     p = p.replace(/^HKEY_CURRENT_USER(?=(\\|$))/i, 'HKCU');
     p = p.replace(/^HKEY_USERS(?=(\\|$))/i, 'HKU');
@@ -368,15 +386,20 @@ $bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue | Select-Object
 $enc = Get-CimInstance Win32_SystemEnclosure -ErrorAction SilentlyContinue | Select-Object -First 1
 $chassis = if ($enc -and $enc.ChassisTypes) { [int]$enc.ChassisTypes[0] } else { 0 }
 $hasBat = (@(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue).Count -gt 0)
-$osProd = switch ([int]$os.ProductType) { 2 { 'domain_controller' } 3 { 'server' } default { 'workstation' } }
+$osProd = if ($os) { switch ([int]$os.ProductType) { 2 { 'domain_controller' } 3 { 'server' } default { 'workstation' } } } else { 'workstation' }
 $isHvHost = ($osProd -eq 'server' -and (Get-Service -Name vmms -ErrorAction SilentlyContinue) -ne $null)
 $cpuObj = $cpuList | Select-Object -First 1
 $nics = @(Get-CimInstance Win32_NetworkAdapterConfiguration -Filter "IPEnabled=True" -ErrorAction SilentlyContinue | ForEach-Object { @{ name = [string]$_.Description; mac = [string]$_.MACAddress; ipv4 = if ($_.IPAddress) { [string]$_.IPAddress[0] } else { $null } } })
+$biosDateStr = ''
+try {
+  if ($bios -and $bios.ReleaseDate -is [datetime]) { $biosDateStr = $bios.ReleaseDate.ToString('yyyy-MM-dd') }
+  elseif ($bios -and $bios.ReleaseDate) { $biosDateStr = ([string]$bios.ReleaseDate).Substring(0, [Math]::Min(10, ([string]$bios.ReleaseDate).Length)) }
+} catch {}
 $hw = @{
   system = @{
     manufacturer = [string]$cs.Manufacturer; model = [string]$cs.Model; serialNumber = [string]$bios.SerialNumber;
     motherboardVendor = [string]$bb.Manufacturer; motherboardName = [string]$bb.Product; motherboardSerial = [string]$bb.SerialNumber;
-    biosVendor = [string]$bios.Manufacturer; biosVersion = [string]$bios.SMBIOSBIOSVersion; biosDate = if ($bios.ReleaseDate) { ([string]$bios.ReleaseDate).Substring(0, [Math]::Min(10, ([string]$bios.ReleaseDate).Length)) } else { '' };
+    biosVendor = [string]$bios.Manufacturer; biosVersion = [string]$bios.SMBIOSBIOSVersion; biosDate = $biosDateStr;
     chassisType = $chassis; hasBattery = $hasBat; osProductType = $osProd; isHypervisorHost = $isHvHost
   };
   cpu = @{ model = [string]$cpuObj.Name; physicalCores = [int]$cpuObj.NumberOfCores; logicalCores = [int]$cpuObj.NumberOfLogicalProcessors; maxClockMhz = [int]$cpuObj.MaxClockSpeed };
@@ -388,7 +411,10 @@ $hw = @{
 `
     : `$hw = @{ storage = @{ volumes = $vols } }`;
   return `
+$ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $os = Get-CimInstance Win32_OperatingSystem
 $cpuList = @(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue)
 $cpuLoad = [double](($cpuList | Measure-Object -Property LoadPercentage -Average).Average)
@@ -1577,7 +1603,7 @@ PYMACLAPS`;
 
     const osType = this.getDeviceOs(deviceId);
     if (osType === 'windows') {
-      const ps = `Write-Output "__VJ_START__"; Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 250 Id, ProcessName, @{N='CpuSec';E={[math]::Round($_.CPU,1)}}, @{N='MemMb';E={[math]::Round($_.WorkingSet64/1MB,1)}}, @{N='Threads';E={$_.Threads.Count}} | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
+      const ps = `$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output "__VJ_START__"; Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 250 Id, ProcessName, @{N='CpuSec';E={[math]::Round($_.CPU,1)}}, @{N='MemMb';E={[math]::Round($_.WorkingSet64/1MB,1)}}, @{N='Threads';E={$_.Threads.Count}} | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
@@ -1654,7 +1680,7 @@ PYMACLAPS`;
 
     const osType = this.getDeviceOs(deviceId);
     if (osType === 'windows') {
-      const ps = `Write-Output "__VJ_START__"; Get-Service | Sort-Object @{E={if($_.Status -eq 'Running'){0}else{1}}}, Name | Select-Object -First 400 Name, DisplayName, @{N='StatusStr';E={$_.Status.ToString()}}, @{N='StartStr';E={$_.StartType.ToString()}} | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
+      const ps = `$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output "__VJ_START__"; Get-Service | Sort-Object @{E={if($_.Status -eq 'Running'){0}else{1}}}, Name | Select-Object -First 400 Name, DisplayName, @{N='StatusStr';E={$_.Status.ToString()}}, @{N='StartStr';E={$_.StartType.ToString()}} | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
@@ -1766,7 +1792,7 @@ PYMACLAPS`;
 
     if (osType === 'windows') {
       const litPath = normalizeWindowsRegistryLiteralPath(normalizedPath);
-      const ps = `Write-Output "__VJ_START__"; $p = ${quotePowerShellLiteral(litPath)}; $subs = @(Get-ChildItem -LiteralPath $p -ErrorAction SilentlyContinue | Select-Object -ExpandProperty PSChildName); $vals = @(); $item = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue; if ($item) { foreach ($vn in $item.GetValueNames()) { $vals += @{ path = ${quotePowerShellLiteral(normalizedPath)}; name = if ($vn) { $vn } else { '(Default)' }; type = 'REG_' + $item.GetValueKind($vn).ToString().ToUpper(); value = [string]$item.GetValue($vn) } } }; @{ subkeys = $subs; values = $vals } | ConvertTo-Json -Depth 4 -Compress; Write-Output "__VJ_END__"`;
+      const ps = `$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output "__VJ_START__"; $p = ${quotePowerShellLiteral(litPath)}; $subs = @(Get-ChildItem -LiteralPath $p -ErrorAction SilentlyContinue | Select-Object -ExpandProperty PSChildName); $vals = @(); $item = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue; if ($item) { foreach ($vn in $item.GetValueNames()) { $vals += @{ path = ${quotePowerShellLiteral(normalizedPath)}; name = if ($vn) { $vn } else { '(Default)' }; type = 'REG_' + $item.GetValueKind($vn).ToString().ToUpper(); value = [string]$item.GetValue($vn) } } }; @{ subkeys = $subs; values = $vals } | ConvertTo-Json -Depth 4 -Compress; Write-Output "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
@@ -1929,8 +1955,8 @@ PYMACLAPS`;
 
     const osType = this.getDeviceOs(deviceId);
     if (osType === 'windows') {
-      const ps = `Write-Output "__VJ_START__"; Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\\Microsoft\\Windows\\*' } | Select-Object -First 60 TaskName, TaskPath, @{N='StateStr';E={$_.State.ToString()}} | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000 });
+      const ps = `$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output "__VJ_START__"; Get-ScheduledTask | Select-Object -First 1000 TaskName, TaskPath, @{N='StateStr';E={$_.State.ToString()}} | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
+      const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 20000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const parsed = JSON.parse(extractDelimitedJson(res.output));
@@ -1961,7 +1987,7 @@ for l in out.splitlines():
     act=p[idx+1] if idx+1 < len(p) else unit
     nxt="n/a" if p[0] in ("-","n/a") else " ".join(p[:min(3,idx)])
     items.append({"name":unit,"path":"/lib/systemd/system/"+unit,"state":"Ready","lastRunTime":act,"nextRunTime":nxt,"lastResult":"0"})
-print(json.dumps(items[:60]))'; echo "__VJ_END__"`;
+print(json.dumps(items[:1000]))'; echo "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
@@ -1977,7 +2003,7 @@ print(json.dumps(items[:60]))'; echo "__VJ_END__"`;
         this.setToolError(deviceId, res.output || 'Endpoint did not respond to live timer query.');
       }
     } else if (osType === 'macos') {
-      const py = `echo "__VJ_START__"; python3 -c 'import subprocess,json; out=subprocess.check_output(["launchctl","list"],text=True); items=[]; [items.append({"name":p[2],"path":"/Library/LaunchDaemons/"+p[2]+".plist","state":"Running" if p[0]!="-" else "Ready","lastRunTime":"launchd","nextRunTime":"OnDemand","lastResult":p[1]}) for l in out.splitlines()[1:61] for p in [l.split(None,2)] if len(p)==3]; print(json.dumps(items))'; echo "__VJ_END__"`;
+      const py = `echo "__VJ_START__"; python3 -c 'import subprocess,json; out=subprocess.check_output(["launchctl","list"],text=True); items=[]; [items.append({"name":p[2],"path":"/Library/LaunchDaemons/"+p[2]+".plist","state":"Running" if p[0]!="-" else "Ready","lastRunTime":"launchd","nextRunTime":"OnDemand","lastResult":p[1]}) for l in out.splitlines()[1:1001] for p in [l.split(None,2)] if len(p)==3]; print(json.dumps(items))'; echo "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
@@ -2104,7 +2130,7 @@ print(json.dumps(items[:60]))'; echo "__VJ_END__"`;
     }
 
     if (osType === 'windows') {
-      const ps = `Write-Output "__VJ_START__"; Get-ChildItem -LiteralPath ${quotePowerShellLiteral(normalizedDir)} -Force -ErrorAction Stop | Select-Object -First 150 Name, FullName, @{N='Size';E={if ($_.PSIsContainer) {0} else {[long]$_.Length}}}, PSIsContainer, @{N='Mod';E={$_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')}}, Mode | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
+      const ps = `$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output "__VJ_START__"; Get-ChildItem -LiteralPath ${quotePowerShellLiteral(normalizedDir)} -Force -ErrorAction Stop | Select-Object -First 150 Name, FullName, @{N='Size';E={if ($_.PSIsContainer) {0} else {[long]$_.Length}}}, PSIsContainer, @{N='Mod';E={$_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')}}, Mode | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
@@ -2761,7 +2787,7 @@ print(json.dumps(items[:60]))'; echo "__VJ_END__"`;
 
     if (osType === 'windows') {
       const logName = channel && channel !== 'All' && channel !== 'all' ? channel : 'System';
-      const ps = `Write-Output "__VJ_START__"; Get-WinEvent -LogName ${quotePowerShellLiteral(logName)} -MaxEvents ${safeLimit} -ErrorAction SilentlyContinue | Select-Object RecordId, @{N='TimeIso';E={$_.TimeCreated.ToUniversalTime().ToString('o')}}, ProviderName, Id, LevelDisplayName, LogName, Message | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
+      const ps = `$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output "__VJ_START__"; Get-WinEvent -LogName ${quotePowerShellLiteral(logName)} -MaxEvents ${safeLimit} -ErrorAction SilentlyContinue | Select-Object RecordId, @{N='TimeIso';E={$_.TimeCreated.ToUniversalTime().ToString('o')}}, ProviderName, Id, LevelDisplayName, LogName, Message | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {

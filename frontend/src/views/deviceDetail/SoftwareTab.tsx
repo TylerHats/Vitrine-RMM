@@ -10,8 +10,8 @@ interface SoftwareTabProps {
   cveStatus: DeviceCveStatus | null;
   checkingCves: boolean;
   onCheckCves: () => void;
-  runningDeepScan: boolean;
-  onDeepTelemetryScan: () => void;
+  refreshingLive: boolean;
+  onLiveRefresh: () => void;
   softActionMsg: string | null;
   upgradingSoftId: string | null;
   uninstallingSoftId: string | null;
@@ -68,8 +68,8 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
   cveStatus,
   checkingCves,
   onCheckCves,
-  runningDeepScan,
-  onDeepTelemetryScan,
+  refreshingLive,
+  onLiveRefresh,
   softActionMsg,
   upgradingSoftId,
   uninstallingSoftId,
@@ -80,8 +80,11 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
   const isChecked = (s: SoftwareItem) => s.cve_check_status === 'checked';
   const vulnerableCount = softwareItems.filter((s) => isChecked(s) && Number(s.cve_count ?? 0) > 0).length;
   const highCveCount = softwareItems.filter((s) => isChecked(s) && Number(s.highest_cvss ?? 0) >= 7.0).length;
+  const kevTotalCount = softwareItems.reduce((sum, s) => sum + Number(s.kev_count ?? 0), 0);
   const checkedCount = softwareItems.filter(isChecked).length;
   const lastChecked = cveStatus?.lastCheckedAt ? new Date(cveStatus.lastCheckedAt).toLocaleString() : null;
+  const feedLabel = cveStatus?.source || 'OSV.dev / NIST NVD';
+  const ecosystemsLabel = (cveStatus?.ecosystems || []).join(', ');
 
   let cveSummary: string;
   if (!cveStatus) {
@@ -91,20 +94,20 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
   } else if (!cveStatus.supported) {
     cveSummary = cveStatus.reason || 'Packages on this system are not checked for CVEs.';
   } else if (cveStatus.running || cveStatus.queued) {
-    cveSummary = `Checking packages against OSV.dev (${cveStatus.ecosystems.join(', ')})...`;
+    cveSummary = `Checking packages against ${feedLabel}${ecosystemsLabel ? ` (${ecosystemsLabel})` : ''}...`;
   } else if (checkedCount === 0) {
     cveSummary = cveStatus.offline
-      ? `OSV.dev can't be reached right now, so packages haven't been checked yet.${cveStatus.lastError ? ` (${cveStatus.lastError})` : ''}`
-      : `Packages haven't been checked against OSV.dev (${cveStatus.ecosystems.join(', ')}) yet.`;
+      ? `${feedLabel} can't be reached right now, so packages haven't been checked yet.${cveStatus.lastError ? ` (${cveStatus.lastError})` : ''}`
+      : `Packages haven't been checked against ${feedLabel}${ecosystemsLabel ? ` (${ecosystemsLabel})` : ''} yet.`;
   } else {
-    cveSummary = `CVE data from OSV.dev (${cveStatus.ecosystems.join(', ')}), last checked ${lastChecked}. CVSS is shown only when OSV publishes a score.${
-      cveStatus.offline ? " OSV.dev can't be reached right now; showing the last results." : ''
+    cveSummary = `CVE data from ${feedLabel}${ecosystemsLabel ? ` (${ecosystemsLabel})` : ''}, last checked ${lastChecked}. CVSS is shown when published by the advisory feed.${
+      cveStatus.offline ? ` ${feedLabel} can't be reached right now; showing the last results.` : ''
     }`;
   }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-      <div className="glass-card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <div className="glass-card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
         <div>
           <h3 style={{ fontSize: '1.15rem', fontWeight: 600, margin: 0 }}>
             Installed Software
@@ -113,17 +116,18 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
             Applications and packages reported by the agent. {cveSummary}
           </span>
         </div>
-        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
           {canMutate && deviceStatus === 'online' && (
             <button
               type="button"
               className="btn-glass"
               style={{ fontSize: '0.74rem' }}
-              disabled={runningDeepScan}
-              onClick={onDeepTelemetryScan}
+              disabled={refreshingLive}
+              onClick={onLiveRefresh}
+              id="software-live-refresh-btn"
             >
-              <RotateCw size={12} className={runningDeepScan ? 'spin' : ''} />{' '}
-              {runningDeepScan ? 'Scanning Packages...' : 'Rescan Packages'}
+              <RotateCw size={12} className={refreshingLive ? 'spin' : ''} />{' '}
+              {refreshingLive ? 'Refreshing Telemetry & Inventory...' : 'Refresh Live Telemetry & Inventory'}
             </button>
           )}
           {canMutate && cveStatus?.enabled && cveStatus.supported && softwareItems.length > 0 && (
@@ -133,7 +137,7 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
               style={{ fontSize: '0.74rem' }}
               disabled={checkingCves}
               onClick={onCheckCves}
-              title="Check installed packages against OSV.dev now"
+              title={`Check installed packages against ${feedLabel} now`}
             >
               <ShieldCheck size={12} className={checkingCves ? 'spin' : ''} /> {checkingCves ? 'Checking CVEs...' : 'Check CVEs now'}
             </button>
@@ -142,6 +146,7 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
             <span className="status-pill status-isolated" style={{ fontSize: '0.72rem' }}>
               {vulnerableCount} package{vulnerableCount === 1 ? '' : 's'} with known CVEs
               {highCveCount > 0 ? ` (${highCveCount} CVSS 7+)` : ''}
+              {kevTotalCount > 0 ? ` · ${kevTotalCount} CISA KEV` : ''}
             </span>
           ) : checkedCount > 0 ? (
             <span className="status-pill status-online" style={{ fontSize: '0.72rem' }}>
@@ -170,8 +175,8 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
         </div>
       )}
 
-      <div className="glass-card" style={{ padding: 0 }}>
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+      <div className="glass-card glass-card-table">
+        <div className="table-wrapper" style={{ border: 'none' }}>
           <table className="glass-table">
             <thead>
               <tr>
@@ -194,13 +199,22 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
                 softwareItems.map((soft) => {
                   const cvss = Number(soft.highest_cvss ?? 0);
                   const hasHighCve = cvss >= 7.0;
+                  const kevCount = Number(soft.kev_count ?? 0);
                   const cves = normalizeCveList((soft as unknown as { cve_list?: unknown }).cve_list);
+                  const currentVer = String(soft.version || '').trim();
+                  const availVer = String(soft.available_version || '').trim();
+                  const hasAvailableUpdate = Boolean(availVer && availVer !== currentVer);
+                  const providerName = soft.update_provider || soft.package_manager || '';
+                  const isAutoPatchable = Boolean(soft.auto_patchable && soft.update_provider);
+                  const canSilentUninstall = Boolean(soft.silent_uninstall_supported);
+                  const showUpdateBtn = canMutate && (hasAvailableUpdate || (isChecked(soft) && soft.cve_count > 0));
+
                   return (
                     <tr key={soft.id}>
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                           <strong>{soft.name}</strong>
-                          {soft.package_manager && (
+                          {(soft.update_provider || soft.package_manager) && (
                             <span
                               className="status-pill"
                               style={{
@@ -210,7 +224,7 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
                                 border: '1px solid rgba(56,189,248,0.25)'
                               }}
                             >
-                              {soft.package_manager}
+                              {soft.update_provider || soft.package_manager}
                             </span>
                           )}
                         </div>
@@ -219,23 +233,34 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
                         {soft.publisher && soft.publisher !== 'Installed Package' ? soft.publisher : 'Not reported'}
                       </td>
                       <td>
-                        <code>{soft.version}</code>
+                        {hasAvailableUpdate ? (
+                          <span
+                            className="version-diff-wrap"
+                            title={`Installed: ${currentVer} → Available via ${providerName || 'package provider'}: ${availVer}`}
+                          >
+                            <code>{currentVer || '—'}</code>
+                            <span className="version-arrow" aria-hidden="true">&gt;</span>
+                            <code className="new-version-subtle">{availVer}</code>
+                          </span>
+                        ) : (
+                          <code>{currentVer || '—'}</code>
+                        )}
                       </td>
                       <td>
                         {!isChecked(soft) ? (
                           <span
                             style={{ color: 'var(--text-dim)', fontSize: '0.78rem' }}
-                            title={soft.cve_check_note || (soft.cve_check_status === 'unsupported' ? 'OSV.dev has no data for this system.' : 'Waiting for the next CVE check.')}
+                            title={soft.cve_check_note || (soft.cve_check_status === 'unsupported' ? 'Vulnerability feed has no data for this system.' : 'Waiting for the next CVE check.')}
                           >
                             Not checked
                           </span>
                         ) : soft.cve_count > 0 ? (
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                             <button
                               type="button"
                               className="status-pill"
                               onClick={() => setExpandedSoftId(expandedSoftId === soft.id ? null : soft.id)}
-                              title="Show the advisories"
+                              title="Show matching vulnerability advisories"
                               style={{
                                 cursor: 'pointer',
                                 background: hasHighCve ? 'rgba(239, 68, 68, 0.2)' : 'rgba(245, 158, 11, 0.2)',
@@ -245,8 +270,31 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
                               }}
                             >
                               {soft.cve_count} CVE{soft.cve_count === 1 ? '' : 's'}
-                              {cvss > 0 ? ` · CVSS ${formatFixed(soft.highest_cvss, 1)}` : ' · no CVSS from OSV'}
+                              {cvss > 0 ? ` · CVSS ${formatFixed(soft.highest_cvss, 1)}` : ''}
                             </button>
+                            {kevCount > 0 && (
+                              <span
+                                className="status-pill status-isolated"
+                                style={{ fontSize: '0.65rem', padding: '0.12rem 0.45rem' }}
+                                title={`${kevCount} advisory/advisories listed in CISA Known Exploited Vulnerabilities (KEV) catalog`}
+                              >
+                                CISA KEV ({kevCount})
+                              </span>
+                            )}
+                            {soft.cve_source && (
+                              <span
+                                className="status-pill"
+                                style={{
+                                  fontSize: '0.63rem',
+                                  padding: '0.1rem 0.42rem',
+                                  background: 'rgba(148, 163, 184, 0.12)',
+                                  color: 'var(--text-muted)',
+                                  border: '1px solid var(--glass-border)'
+                                }}
+                              >
+                                {soft.cve_source.toUpperCase()}
+                              </span>
+                            )}
                             {cves[0] && (
                               <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>
                                 {cves[0].id}
@@ -261,42 +309,63 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
                         )}
                         {expandedSoftId === soft.id && (soft.cve_details?.length ?? 0) > 0 && (
                           <ul style={{ margin: '0.4rem 0 0', paddingLeft: '1rem', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                            {soft.cve_details!.map((d) => (
-                              <li key={d.id}>
-                                <a href={`https://osv.dev/vulnerability/${encodeURIComponent(d.id)}`} target="_blank" rel="noreferrer">
-                                  {d.cves[0] || d.id}
-                                </a>
-                                {d.cvss != null ? ` CVSS ${formatFixed(d.cvss, 1)}` : ''}
-                                {d.severity ? ` (${d.severity})` : ''}
-                                {d.summary ? ` – ${d.summary}` : ''}
-                              </li>
-                            ))}
+                            {soft.cve_details!.map((d) => {
+                              const advisoryId = d.cves[0] || d.id;
+                              const advisoryHref =
+                                /^CVE-\d{4}-\d+$/i.test(advisoryId) && (d.source === 'nvd' || soft.cve_source === 'nvd')
+                                  ? `https://nvd.nist.gov/vuln/detail/${encodeURIComponent(advisoryId)}`
+                                  : `https://osv.dev/vulnerability/${encodeURIComponent(d.id)}`;
+                              return (
+                                <li key={d.id}>
+                                  <a href={advisoryHref} target="_blank" rel="noreferrer">
+                                    {advisoryId}
+                                  </a>
+                                  {d.cvss != null ? ` CVSS ${formatFixed(d.cvss, 1)}` : ''}
+                                  {d.severity ? ` (${d.severity})` : ''}
+                                  {d.kev ? ' [CISA KEV]' : ''}
+                                  {d.summary ? ` – ${d.summary}` : ''}
+                                </li>
+                              );
+                            })}
                           </ul>
                         )}
                       </td>
                       <td>
-                        {soft.auto_patchable ? (
-                          <span style={{ color: 'var(--accent-success)', fontSize: '0.78rem' }}>
-                            Supported{soft.package_manager ? ` (${soft.package_manager})` : ''}
+                        {isAutoPatchable ? (
+                          <span
+                            style={{ color: 'var(--accent-success)', fontSize: '0.78rem', cursor: 'help' }}
+                            title={`Automatically patchable via ${soft.update_provider}. When third-party auto-patching is enabled and not blocked by KB/Package Blocklist, Vitrine upgrades this package during scheduled patch windows or manual Auto-Patch runs.`}
+                          >
+                            Supported ({soft.update_provider})
                           </span>
                         ) : (
-                          <span style={{ color: 'var(--text-dim)', fontSize: '0.78rem' }}>Manual update</span>
+                          <span
+                            style={{ color: 'var(--text-dim)', fontSize: '0.78rem' }}
+                            title="No supported automated package provider mapping (winget/choco/apt/dnf/brew) matched this application."
+                          >
+                            Manual update
+                          </span>
                         )}
                       </td>
                       <td>
                         <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
-                          {isChecked(soft) && soft.cve_count > 0 && canMutate && (
+                          {showUpdateBtn && (
                             <button
                               type="button"
                               className="btn-glass btn-primary"
-                              style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
+                              style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
                               disabled={upgradingSoftId === soft.id}
                               onClick={() => onUpgradeSoftware(soft)}
+                              title={
+                                hasAvailableUpdate
+                                  ? `Upgrade ${soft.name} from ${currentVer} to ${availVer}${providerName ? ` via ${providerName}` : ''}`
+                                  : `Upgrade / remediate ${soft.name}`
+                              }
                             >
-                              {upgradingSoftId === soft.id ? 'Updating...' : 'Update package'}
+                              {upgradingSoftId === soft.id ? 'Updating...' : 'Update'}
                             </button>
                           )}
-                          {canMutate && (
+                          {canMutate && canSilentUninstall && (
                             <button
                               type="button"
                               className="btn-glass btn-danger"

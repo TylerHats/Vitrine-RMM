@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import {
   encryptVaultSecret,
@@ -108,12 +108,36 @@ export const PACKAGES_DIR_PATH = PACKAGES_DIR;
 export const TMP_DIR_PATH = TMP_DIR;
 export const DB_FILE_PATH = DB_PATH;
 export const APP_VERSION = '3.6.1';
-export const APP_SCHEMA_VERSION = 24;
+export const APP_SCHEMA_VERSION = 25;
 export const QUICKSUPPORT_SANDBOX_TENANT_ID = 't-quicksupport';
 
 function detectInstalledCommit(): string {
   if (process.env.VITRINE_GIT_COMMIT && process.env.VITRINE_GIT_COMMIT.trim()) {
     return process.env.VITRINE_GIT_COMMIT.trim().slice(0, 12);
+  }
+  const gitCandidates = [
+    path.resolve(__dirname, '../../..'),
+    path.resolve(__dirname, '../../../..')
+  ];
+  for (const gitRoot of gitCandidates) {
+    try {
+      if (fs.existsSync(path.join(gitRoot, '.git'))) {
+        const sha = execFileSync(
+          'git',
+          ['-c', `safe.directory=${gitRoot}`, 'rev-parse', '--short', 'HEAD'],
+          {
+            cwd: gitRoot,
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 2000
+          }
+        )
+          .toString('utf8')
+          .trim();
+        if (sha) return sha.slice(0, 12);
+      }
+    } catch {
+      // Git binary or repo unavailable
+    }
   }
   const metaCandidates = [
     path.join(DATA_DIR, 'install-meta.json'),
@@ -124,28 +148,14 @@ function detectInstalledCommit(): string {
     if (fs.existsSync(metaPath)) {
       try {
         const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-        if (meta?.commit && meta.commit !== 'release-build') {
-          return String(meta.commit).slice(0, 12);
+        const candidate = String(meta?.installed_commit || meta?.commit || '').trim();
+        if (candidate && candidate !== 'release-build') {
+          return candidate.slice(0, 12);
         }
       } catch {
         // Ignore malformed metadata
       }
     }
-  }
-  try {
-    const gitRoot = path.resolve(__dirname, '../../..');
-    if (fs.existsSync(path.join(gitRoot, '.git'))) {
-      const sha = execSync('git rev-parse --short HEAD', {
-        cwd: gitRoot,
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 2000
-      })
-        .toString('utf8')
-        .trim();
-      if (sha) return sha;
-    }
-  } catch {
-    // Git binary or repo unavailable
   }
   return `v${APP_VERSION}`;
 }
@@ -1410,7 +1420,17 @@ export function runDatabaseMigrations() {
   }
   safeAddColumn('devices', 'intel_amt_reachable INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', 'wol_supported INTEGER NOT NULL DEFAULT 1');
-  safeAddColumn('devices', "wol_status TEXT NOT NULL DEFAULT 'Enabled'");
+  safeAddColumn('devices', "wol_status TEXT NOT NULL DEFAULT 'Not Configured'");
+  safeAddColumn('devices', 'wol_configured_at DATETIME');
+  try {
+    db.exec(`
+      UPDATE devices
+      SET wol_status = 'Not Configured'
+      WHERE wol_status = 'Enabled' AND wol_configured_at IS NULL
+    `);
+  } catch {
+    // Ignore if empty
+  }
   safeAddColumn('devices', 'amt_supported INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', 'amt_provisioned INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', "amt_version TEXT NOT NULL DEFAULT ''");
@@ -2285,6 +2305,53 @@ export function runDatabaseMigrations() {
     insertDefaultRule.run(k, label, desc, cat, minCount);
   }
 
+  safeAddColumn('settings', 'cve_nvd_api_key_encrypted TEXT');
+  safeAddColumn('settings', 'warranty_ms_tenant_id TEXT');
+  safeAddColumn('settings', 'warranty_ms_client_id TEXT');
+  safeAddColumn('settings', 'warranty_ms_client_secret_encrypted TEXT');
+
+  safeAddColumn('software_inventory', 'available_version TEXT');
+  safeAddColumn('software_inventory', 'update_provider TEXT');
+  safeAddColumn('software_inventory', 'silent_uninstall_supported INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('software_inventory', 'cve_source TEXT');
+  safeAddColumn('software_inventory', 'kev_count INTEGER NOT NULL DEFAULT 0');
+
+  safeAddColumn('network_history', 'connection_type TEXT');
+  safeAddColumn('network_history', "approval_status TEXT NOT NULL DEFAULT 'unrated'");
+  safeAddColumn('network_history', 'approved_by TEXT');
+  safeAddColumn('network_history', 'approved_at DATETIME');
+
+  safeAddColumn('chat_messages', 'attachment_name TEXT');
+  safeAddColumn('chat_messages', 'attachment_mime TEXT');
+  safeAddColumn('chat_messages', 'attachment_size INTEGER');
+  safeAddColumn('chat_messages', 'attachment_data_path TEXT');
+  safeAddColumn('chat_messages', 'attachment_kind TEXT');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS mesh_migration_queue (
+      device_id TEXT PRIMARY KEY,
+      mesh_node_id TEXT NOT NULL,
+      tenant_id TEXT,
+      status TEXT NOT NULL DEFAULT 'pending_online',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_attempt_at DATETIME,
+      last_error TEXT,
+      created_by TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_mesh_migration_queue_status
+      ON mesh_migration_queue(status, updated_at);
+
+    CREATE TABLE IF NOT EXISTS nvd_cpe_cache (
+      cache_key TEXT PRIMARY KEY,
+      vulns_json TEXT NOT NULL,
+      checked_at TEXT NOT NULL
+    );
+  `);
+
   initDevicesFtsSchema();
 
   // Deduplicate custom_field_values & software_inventory before enforcing UNIQUE constraints
@@ -2439,6 +2506,8 @@ function migrateSecretsAndRuntimeMetadata() {
       'warranty_lenovo_api_key_encrypted',
       'warranty_hp_api_key_encrypted',
       'warranty_hp_api_secret_encrypted',
+      'warranty_ms_client_secret_encrypted',
+      'cve_nvd_api_key_encrypted',
       'siem_auth_header_encrypted',
       'audit_anchor_auth_encrypted'
     ];

@@ -72,6 +72,8 @@ export interface AgentCheckinPayload {
   netTxMbps?: number;
   networkMbps?: number;
   hardwareDetails?: Record<string, any>;
+  videoEncoders?: Array<{ codec?: string; hw?: boolean; backend?: string }>;
+  videoDecoders?: Array<{ codec?: string; hw?: boolean; backend?: string }>;
   companionVersion?: string;
   trayVersion?: string;
   protocolVersion?: number;
@@ -81,6 +83,10 @@ export interface AgentCheckinPayload {
   ipAddress?: string;
   publicIp?: string;
   gatewayIp?: string;
+  gatewayMac?: string;
+  subnet?: string;
+  ssid?: string;
+  connectionType?: string;
   interfaceName?: string;
   arpNeighbors?: Array<{ ip: string; mac: string }>;
   installedSoftware?: Array<{
@@ -89,6 +95,12 @@ export interface AgentCheckinPayload {
     publisher?: string;
     packageManager?: string;
     uninstallCommand?: string;
+    quietUninstallString?: string;
+    silentUninstallSupported?: boolean;
+    availableVersion?: string;
+    updateProvider?: string;
+    autoPatchable?: boolean;
+    wingetId?: string;
     /** Debian/Ubuntu source package or Alpine origin; what OSV.dev indexes advisories by. */
     sourceName?: string;
     /** Debian/Ubuntu source version, or RPM epoch:version-release, used for OSV.dev matching. */
@@ -109,6 +121,249 @@ export interface AgentTaskResultPayload {
 
 /** Packages accepted per check-in (agents send up to this many). */
 const MAX_REPORTED_SOFTWARE = 1500;
+
+const SUPPORTED_AUTO_PATCH_PROVIDERS = new Set(['winget', 'choco', 'apt', 'dnf', 'brew', 'apk', 'pacman']);
+const SUPPORTED_POSIX_SILENT_PMS = new Set(['apt', 'dnf', 'brew', 'apk', 'pacman', 'snap', 'flatpak']);
+const ALLOWED_MEDIA_CODECS = new Set(['h264', 'vp9', 'av1']);
+
+export function sanitizeHardwareDetailsMedia(
+  rawHw: Record<string, any> | undefined | null,
+  topLevelVideoEncoders?: unknown,
+  topLevelVideoDecoders?: unknown
+): Record<string, any> | null {
+  const filterEntries = (arr: any) =>
+    Array.isArray(arr)
+      ? arr
+          .filter((e) => e && typeof e === 'object' && ALLOWED_MEDIA_CODECS.has(String(e.codec || '').trim().toLowerCase()))
+          .slice(0, 24)
+          .map((e) => ({
+            codec: String(e.codec).trim().toLowerCase() as 'h264' | 'vp9' | 'av1',
+            hw: Boolean(e.hw),
+            ...(typeof e.backend === 'string' && e.backend.trim() ? { backend: e.backend.trim().slice(0, 24) } : {})
+          }))
+      : [];
+
+  const hasTopEnc = Array.isArray(topLevelVideoEncoders);
+  const hasTopDec = Array.isArray(topLevelVideoDecoders);
+  const baseHw = rawHw && typeof rawHw === 'object' ? { ...rawHw } : hasTopEnc || hasTopDec ? {} : null;
+  if (!baseHw) return null;
+
+  const existingMc =
+    baseHw.mediaCapabilities && typeof baseHw.mediaCapabilities === 'object' ? baseHw.mediaCapabilities : null;
+  if (!existingMc && !hasTopEnc && !hasTopDec) {
+    return baseHw;
+  }
+
+  const rawEnc = hasTopEnc ? topLevelVideoEncoders : existingMc?.videoEncoders;
+  const rawDec = hasTopDec ? topLevelVideoDecoders : existingMc?.videoDecoders;
+  const mergedEnc = filterEntries(rawEnc);
+  const mergedDec = filterEntries(rawDec);
+
+  return {
+    ...baseHw,
+    mediaCapabilities: {
+      ...(existingMc || {}),
+      videoEncoders: mergedEnc,
+      videoDecoders: mergedDec,
+      ...(hasTopEnc || hasTopDec ? { probedAt: new Date().toISOString() } : {})
+    }
+  };
+}
+
+export function comparePackageVersions(aRaw?: string | null, bRaw?: string | null): number {
+  const clean = (v?: string | null) =>
+    String(v || '')
+      .trim()
+      .replace(/^v(?=\d)/i, '')
+      .replace(/^\d+:/, ''); // strip RPM/deb epoch prefix if comparing raw strings
+  const a = clean(aRaw);
+  const b = clean(bRaw);
+  if (!a || !b) return 0;
+  if (a.toLowerCase() === b.toLowerCase()) return 0;
+  const pa = a.split(/[^0-9A-Za-z]+/).filter(Boolean);
+  const pb = b.split(/[^0-9A-Za-z]+/).filter(Boolean);
+  const maxLen = Math.max(pa.length, pb.length);
+  for (let i = 0; i < maxLen; i++) {
+    const sa = pa[i] ?? '0';
+    const sb = pb[i] ?? '0';
+    const na = /^\d+$/.test(sa) ? Number(sa) : NaN;
+    const nb = /^\d+$/.test(sb) ? Number(sb) : NaN;
+    if (Number.isFinite(na) && Number.isFinite(nb)) {
+      if (na !== nb) return na < nb ? -1 : 1;
+    } else {
+      const cmp = sa.localeCompare(sb, undefined, { numeric: true, sensitivity: 'base' });
+      if (cmp !== 0) return cmp < 0 ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+export function sanitizeSoftwareUninstallCommand(rawUninstall?: string | null): string {
+  const raw = String(rawUninstall || '').trim().slice(0, 500);
+  if (!raw) return '';
+  const msiMatch = raw.match(/^msiexec(?:\.exe)?\s+\/[ix]\s*(\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\})/i);
+  if (msiMatch) {
+    return `msiexec.exe /x ${msiMatch[1]} /qn /norestart`;
+  }
+  // Allow valid Windows double-quoted paths & "(x86)" parentheses while rejecting HKCU, traversal, and shell metacharacters
+  if (/hkcu|\\users\\|\.\.[\\/]|[&|;`$><\r\n%'{}\u2018\u2019\u201A\u201B\u201C\u201D\0^@#!\[\]]/i.test(raw)) {
+    return '';
+  }
+  return raw;
+}
+
+export function evaluateSoftwarePatchAndUninstall(
+  sw: {
+    version?: string | null;
+    packageManager?: string | null;
+    uninstallCommand?: string | null;
+    quietUninstallString?: string | null;
+    silentUninstallSupported?: boolean;
+    availableVersion?: string | null;
+    updateProvider?: string | null;
+    wingetId?: string | null;
+  },
+  osType?: string | null
+): {
+  safeUninstallCmd: string;
+  silentUninstallSupported: number;
+  updateProvider: string | null;
+  autoPatchable: number;
+  availableVersion: string | null;
+} {
+  const osNorm = String(osType || 'windows').toLowerCase();
+  const pm = String(sw.packageManager || '').trim().toLowerCase();
+  const rawProvider = String(sw.updateProvider || '').trim().toLowerCase();
+  let updateProvider: string | null = null;
+  if (rawProvider && SUPPORTED_AUTO_PATCH_PROVIDERS.has(rawProvider)) {
+    updateProvider = rawProvider;
+  } else if (pm && SUPPORTED_AUTO_PATCH_PROVIDERS.has(pm)) {
+    updateProvider = pm;
+  } else if (osNorm === 'windows' && sw.wingetId && String(sw.wingetId).trim()) {
+    updateProvider = 'winget';
+  }
+
+  const autoPatchable = updateProvider && SUPPORTED_AUTO_PATCH_PROVIDERS.has(updateProvider) ? 1 : 0;
+
+  const rawAvail = String(sw.availableVersion || '').trim().slice(0, 80);
+  const curVer = String(sw.version || 'unknown').trim().slice(0, 80);
+  const availableVersion =
+    rawAvail &&
+    !/^(unknown|none|n\/a)$/i.test(rawAvail) &&
+    curVer &&
+    !/^(unknown|none|n\/a)$/i.test(curVer) &&
+    comparePackageVersions(curVer, rawAvail) < 0
+      ? rawAvail
+      : null;
+
+  const rawUninst = String(sw.uninstallCommand || '').trim().slice(0, 500);
+  const rawQuiet = String(sw.quietUninstallString || '').trim().slice(0, 500);
+  const combinedUninst = rawQuiet || rawUninst;
+  const safeUninstallCmd = sanitizeSoftwareUninstallCommand(combinedUninst);
+
+  let silentUninstallSupported = 0;
+  if (osNorm !== 'windows') {
+    if (SUPPORTED_POSIX_SILENT_PMS.has(pm) || (updateProvider && SUPPORTED_POSIX_SILENT_PMS.has(updateProvider))) {
+      silentUninstallSupported = 1;
+    }
+  } else {
+    const hasMsiGuid = /\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}/.test(safeUninstallCmd);
+    const hasSilentFlag = /(?:^|\s)(\/S|\/SILENT|\/VERYSILENT|\/qn|\/quiet|-s|--silent|--quiet)(?=\s|$)/i.test(safeUninstallCmd);
+    const hasQuietString = Boolean(rawQuiet) && Boolean(safeUninstallCmd) && !/hkcu|\\users\\/i.test(rawQuiet);
+    const explicitSilent =
+      sw.silentUninstallSupported === true &&
+      Boolean(safeUninstallCmd) &&
+      (hasQuietString || hasMsiGuid || hasSilentFlag);
+    if (
+      (safeUninstallCmd && (hasMsiGuid || hasSilentFlag || hasQuietString || explicitSilent)) ||
+      updateProvider === 'winget' ||
+      updateProvider === 'choco'
+    ) {
+      silentUninstallSupported = 1;
+    }
+  }
+
+  return {
+    safeUninstallCmd,
+    silentUninstallSupported,
+    updateProvider,
+    autoPatchable,
+    availableVersion
+  };
+}
+
+function ipv4IntToStr(n: number): string {
+  return [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff].join('.');
+}
+
+function netmaskToPrefix(mask: string): number | null {
+  if (!net.isIPv4(mask)) return null;
+  const parts = mask.split('.').map(Number);
+  const n = ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+  let seenZero = false;
+  let bits = 0;
+  for (let i = 31; i >= 0; i--) {
+    const bit = (n >>> i) & 1;
+    if (bit === 1) {
+      if (seenZero) return null;
+      bits += 1;
+    } else {
+      seenZero = true;
+    }
+  }
+  return bits;
+}
+
+export function computeSubnetCidrFallback(
+  localIp?: string | null,
+  explicitSubnet?: string | null,
+  hardwareDetails?: Record<string, any> | null
+): string {
+  const cleanExplicit = String(explicitSubnet || '').trim();
+  if (/^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(cleanExplicit)) {
+    return cleanExplicit;
+  }
+  const ip = normalizeIpAddress(localIp);
+  if (!ip) return cleanExplicit;
+  if (net.isIPv4(ip)) {
+    const adapters: any[] = [
+      ...(Array.isArray(hardwareDetails?.network?.adapters) ? hardwareDetails.network.adapters : []),
+      ...(Array.isArray(hardwareDetails?.networkAdapters) ? hardwareDetails.networkAdapters : [])
+    ];
+    let prefix = 24;
+    for (const ad of adapters) {
+      const adIp = normalizeIpAddress(ad?.ipv4 || ad?.ipAddress || ad?.ip);
+      if (adIp !== ip) continue;
+      if (typeof ad?.subnet === 'string' && /^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(ad.subnet.trim())) {
+        return ad.subnet.trim();
+      }
+      if (Number.isInteger(Number(ad?.prefixLength)) && Number(ad.prefixLength) >= 8 && Number(ad.prefixLength) <= 32) {
+        prefix = Number(ad.prefixLength);
+        break;
+      }
+      if (typeof ad?.netmask === 'string') {
+        const p = netmaskToPrefix(ad.netmask.trim());
+        if (p !== null && p >= 8 && p <= 32) {
+          prefix = p;
+          break;
+        }
+      }
+    }
+    const octets = ip.split('.').map(Number);
+    const ipInt = ((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
+    const maskInt = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+    return `${ipv4IntToStr((ipInt & maskInt) >>> 0)}/${prefix}`;
+  }
+  return cleanExplicit;
+}
+
+function normalizeMacFormat(rawMac?: string | null): string {
+  const s = String(rawMac || '').trim();
+  if (!s) return '';
+  const hex = s.replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+  if (hex.length !== 12 || hex === '000000000000' || hex === 'FFFFFFFFFFFF') return '';
+  return hex.match(/.{2}/g)!.join(':');
+}
 
 export function normalizeIpAddress(rawIp?: string | null): string {
   const cleaned = String(rawIp || '').trim();
@@ -393,13 +648,18 @@ export function processAgentCheckin(
       ? encryptVaultSecret(String(body.bitlockerRecoveryKey).trim())
       : null;
 
-  const hwSys = body.hardwareDetails?.system;
-  const hwCpu = body.hardwareDetails?.cpu;
-  const hwNet = body.hardwareDetails?.network;
+  const hwDetailsSanitized = sanitizeHardwareDetailsMedia(
+    body.hardwareDetails ?? null,
+    body.videoEncoders,
+    body.videoDecoders
+  );
+  const hwSys = hwDetailsSanitized?.system;
+  const hwCpu = hwDetailsSanitized?.cpu;
+  const hwNet = hwDetailsSanitized?.network;
   const selectedLan = selectPrimaryLanNetworkInfo(
     body.ipAddress,
     body.macAddress || hwNet?.primaryMac,
-    body.hardwareDetails
+    hwDetailsSanitized
   );
 
   const reqIp = normalizeIpAddress(remoteIp);
@@ -483,6 +743,7 @@ export function processAgentCheckin(
       UPDATE devices SET
         status = CASE WHEN quarantined = 1 THEN 'isolated' ELSE 'online' END,
         companion_installed = 1,
+        companion_deploy_pending = 0,
         companion_version = COALESCE(?, companion_version),
         os_version = COALESCE(?, os_version),
         os_build = COALESCE(NULLIF(?, ''), os_build),
@@ -628,31 +889,148 @@ export function processAgentCheckin(
           ? Math.floor(Number(body.uptimeSeconds))
           : null,
       loggedInUser: body.loggedInUser ?? null,
-      hardwareDetails: body.hardwareDetails ?? null
+      hardwareDetails: hwDetailsSanitized
     });
 
-    if (body.gatewayIp || safeCheckinIp || resolvedPublicIp) {
+    if (body.gatewayIp || safeCheckinIp || resolvedPublicIp || body.ssid || body.subnet || body.gatewayMac) {
       const lastNet = db
-        .prepare('SELECT local_ip, gateway_ip, public_ip FROM network_history WHERE device_id = ? ORDER BY connected_at DESC LIMIT 1')
-        .get(dev.id) as { local_ip?: string; gateway_ip?: string; public_ip?: string } | undefined;
-      const curIp = safeCheckinIp || dev.ip_address;
+        .prepare(
+          `SELECT local_ip, gateway_ip, public_ip, ssid, gateway_mac, subnet, connection_type
+           FROM network_history
+           WHERE device_id = ?
+           ORDER BY connected_at DESC LIMIT 1`
+        )
+        .get(dev.id) as
+        | {
+            local_ip?: string;
+            gateway_ip?: string;
+            public_ip?: string;
+            ssid?: string;
+            gateway_mac?: string;
+            subnet?: string;
+            connection_type?: string;
+          }
+        | undefined;
+      const curIp = safeCheckinIp || dev.ip_address || '';
       const curPub = resolvedPublicIp || reqIp || '';
+      const curGatewayIp = normalizeIpAddress(body.gatewayIp) || '';
+      const curIface = String(body.interfaceName || hwNet?.primaryInterface || 'primary').trim().slice(0, 64);
+      const rawSsid = String(body.ssid ?? hwNet?.ssid ?? '').trim().slice(0, 128);
+      const rawConn = String(body.connectionType ?? hwNet?.connectionType ?? '').trim().toLowerCase();
+      const connectionType: 'wifi' | 'ethernet' | 'vpn' | 'unknown' =
+        rawConn === 'wifi' || rawConn === 'wireless' || rawConn === 'wlan' || Boolean(rawSsid)
+          ? 'wifi'
+          : rawConn === 'vpn' || VIRTUAL_ADAPTER_NAME_RE.test(curIface)
+            ? 'vpn'
+            : rawConn === 'ethernet' || rawConn === 'wired' || rawConn === 'lan' || Boolean(curIp)
+              ? 'ethernet'
+              : 'unknown';
+      // Never default empty SSID to "Wired Corporate Ethernet"
+      const curSsid = connectionType === 'wifi' ? rawSsid : '';
+      let curGatewayMac = normalizeMacFormat(body.gatewayMac ?? hwNet?.gatewayMac);
+      if (!curGatewayMac && curGatewayIp && Array.isArray(body.arpNeighbors)) {
+        const hit = body.arpNeighbors.find((n) => normalizeIpAddress(n?.ip) === curGatewayIp);
+        if (hit?.mac) curGatewayMac = normalizeMacFormat(hit.mac);
+      }
+      const curSubnet = computeSubnetCidrFallback(curIp, body.subnet ?? hwNet?.subnet, hwDetailsSanitized);
+
       if (
         !lastNet ||
-        lastNet.local_ip !== curIp ||
-        (body.gatewayIp && lastNet.gateway_ip !== body.gatewayIp) ||
-        (curPub && lastNet.public_ip !== curPub)
+        (lastNet.local_ip || '') !== curIp ||
+        (curGatewayIp && (lastNet.gateway_ip || '') !== curGatewayIp) ||
+        (curPub && (lastNet.public_ip || '') !== curPub) ||
+        (lastNet.ssid || '') !== curSsid ||
+        (lastNet.connection_type || '') !== connectionType ||
+        (curGatewayMac && (lastNet.gateway_mac || '') !== curGatewayMac) ||
+        (curSubnet && (lastNet.subnet || '') !== curSubnet)
       ) {
+        // Match against an already-approved (or rejected) rule on this device or site/tenant
+        let matchedRule:
+          | { approval_status?: string; approved_by?: string | null; approved_at?: string | null }
+          | undefined;
+        if (connectionType === 'wifi' && curSsid) {
+          matchedRule = db
+            .prepare(
+              `SELECT nh.approval_status, nh.approved_by, nh.approved_at
+               FROM network_history nh
+               JOIN devices d ON d.id = nh.device_id
+               WHERE nh.approval_status IN ('approved', 'rejected')
+                 AND (nh.device_id = ? OR (d.tenant_id = ? AND (? IS NULL OR d.site_id = ?)))
+                 AND LOWER(COALESCE(nh.ssid, '')) = LOWER(?)
+                 AND (? = '' OR COALESCE(nh.subnet, '') = '' OR LOWER(nh.subnet) = LOWER(?))
+               ORDER BY CASE WHEN nh.device_id = ? THEN 0 ELSE 1 END,
+                        COALESCE(nh.approved_at, nh.connected_at) DESC
+               LIMIT 1`
+            )
+            .get(
+              dev.id,
+              dev.tenant_id || '',
+              dev.site_id || null,
+              dev.site_id || null,
+              curSsid,
+              curSubnet,
+              curSubnet,
+              dev.id
+            ) as any;
+        } else if (curSubnet || curGatewayMac) {
+          matchedRule = db
+            .prepare(
+              `SELECT nh.approval_status, nh.approved_by, nh.approved_at
+               FROM network_history nh
+               JOIN devices d ON d.id = nh.device_id
+               WHERE nh.approval_status IN ('approved', 'rejected')
+                 AND (nh.device_id = ? OR (d.tenant_id = ? AND (? IS NULL OR d.site_id = ?)))
+                 AND (? = '' OR LOWER(COALESCE(nh.subnet, '')) = LOWER(?))
+                 AND (? = '' OR COALESCE(nh.gateway_mac, '') = '' OR LOWER(nh.gateway_mac) = LOWER(?))
+                 AND (? != '' OR ? != '')
+               ORDER BY CASE WHEN nh.device_id = ? THEN 0 ELSE 1 END,
+                        COALESCE(nh.approved_at, nh.connected_at) DESC
+               LIMIT 1`
+            )
+            .get(
+              dev.id,
+              dev.tenant_id || '',
+              dev.site_id || null,
+              dev.site_id || null,
+              curSubnet,
+              curSubnet,
+              curGatewayMac,
+              curGatewayMac,
+              curSubnet,
+              curGatewayMac,
+              dev.id
+            ) as any;
+        }
+
+        const approvalStatus =
+          matchedRule?.approval_status === 'approved'
+            ? 'approved'
+            : matchedRule?.approval_status === 'rejected'
+              ? 'rejected'
+              : 'unrated';
+        const isFlaggedDrift = approvalStatus === 'rejected' ? 1 : 0;
+
         db.prepare(`
-          INSERT INTO network_history (id, device_id, interface_name, local_ip, gateway_ip, public_ip)
-          VALUES (?, ?, ?, ?, ?, ?)
+          INSERT INTO network_history (
+            id, device_id, ssid, interface_name, local_ip, gateway_ip, gateway_mac, subnet,
+            public_ip, connection_type, approval_status, approved_by, approved_at, is_flagged_drift
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           `nh-${crypto.randomUUID().slice(0, 8)}`,
           dev.id,
-          body.interfaceName || 'primary',
+          curSsid,
+          curIface,
           curIp,
-          body.gatewayIp || '',
-          curPub
+          curGatewayIp,
+          curGatewayMac,
+          curSubnet,
+          curPub,
+          connectionType,
+          approvalStatus,
+          approvalStatus !== 'unrated' ? matchedRule?.approved_by || null : null,
+          approvalStatus !== 'unrated' ? matchedRule?.approved_at || null : null,
+          isFlaggedDrift
         );
       }
     }
@@ -668,8 +1046,11 @@ export function processAgentCheckin(
     if (Array.isArray(body.installedSoftware)) {
       // A changed version or source package invalidates the stored CVE result for that row.
       const upsertSw = db.prepare(`
-        INSERT INTO software_inventory (id, device_id, name, version, publisher, package_manager, uninstall_command, install_date, source_name, source_version)
-        VALUES (?, ?, ?, ?, ?, ?, ?, date('now'), ?, ?)
+        INSERT INTO software_inventory (
+          id, device_id, name, version, publisher, package_manager, uninstall_command, install_date,
+          source_name, source_version, available_version, update_provider, silent_uninstall_supported, auto_patchable
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, date('now'), ?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id, name COLLATE NOCASE) DO UPDATE SET
           cve_check_status = CASE WHEN software_inventory.version IS excluded.version
                                    AND COALESCE(software_inventory.source_name, '') = COALESCE(excluded.source_name, '')
@@ -679,12 +1060,51 @@ export function processAgentCheckin(
                                  AND COALESCE(software_inventory.source_name, '') = COALESCE(excluded.source_name, '')
                                  AND COALESCE(software_inventory.source_version, '') = COALESCE(excluded.source_version, '')
                                 THEN software_inventory.cve_checked_at ELSE NULL END,
+          cve_count = CASE WHEN software_inventory.version IS excluded.version
+                            AND COALESCE(software_inventory.source_name, '') = COALESCE(excluded.source_name, '')
+                            AND COALESCE(software_inventory.source_version, '') = COALESCE(excluded.source_version, '')
+                           THEN software_inventory.cve_count ELSE 0 END,
+          highest_cvss = CASE WHEN software_inventory.version IS excluded.version
+                               AND COALESCE(software_inventory.source_name, '') = COALESCE(excluded.source_name, '')
+                               AND COALESCE(software_inventory.source_version, '') = COALESCE(excluded.source_version, '')
+                              THEN software_inventory.highest_cvss ELSE 0.0 END,
+          cve_list_json = CASE WHEN software_inventory.version IS excluded.version
+                                AND COALESCE(software_inventory.source_name, '') = COALESCE(excluded.source_name, '')
+                                AND COALESCE(software_inventory.source_version, '') = COALESCE(excluded.source_version, '')
+                               THEN software_inventory.cve_list_json ELSE '[]' END,
+          cve_details_json = CASE WHEN software_inventory.version IS excluded.version
+                                   AND COALESCE(software_inventory.source_name, '') = COALESCE(excluded.source_name, '')
+                                   AND COALESCE(software_inventory.source_version, '') = COALESCE(excluded.source_version, '')
+                                  THEN software_inventory.cve_details_json ELSE NULL END,
+          cve_source = CASE WHEN software_inventory.version IS excluded.version
+                             AND COALESCE(software_inventory.source_name, '') = COALESCE(excluded.source_name, '')
+                             AND COALESCE(software_inventory.source_version, '') = COALESCE(excluded.source_version, '')
+                            THEN software_inventory.cve_source ELSE NULL END,
+          kev_count = CASE WHEN software_inventory.version IS excluded.version
+                            AND COALESCE(software_inventory.source_name, '') = COALESCE(excluded.source_name, '')
+                            AND COALESCE(software_inventory.source_version, '') = COALESCE(excluded.source_version, '')
+                           THEN software_inventory.kev_count ELSE 0 END,
           version = excluded.version,
           source_name = excluded.source_name,
           source_version = excluded.source_version,
           publisher = COALESCE(excluded.publisher, software_inventory.publisher),
           package_manager = COALESCE(NULLIF(excluded.package_manager, ''), software_inventory.package_manager),
-          uninstall_command = COALESCE(NULLIF(excluded.uninstall_command, ''), software_inventory.uninstall_command)
+          uninstall_command = COALESCE(NULLIF(excluded.uninstall_command, ''), software_inventory.uninstall_command),
+          available_version = excluded.available_version,
+          update_provider = COALESCE(excluded.update_provider, software_inventory.update_provider),
+          silent_uninstall_supported = CASE
+            WHEN excluded.silent_uninstall_supported = 1 THEN 1
+            WHEN excluded.update_provider IS NULL
+              AND software_inventory.update_provider IN ('winget', 'choco', 'apt', 'dnf', 'brew', 'apk', 'pacman')
+              THEN software_inventory.silent_uninstall_supported
+            ELSE excluded.silent_uninstall_supported
+          END,
+          auto_patchable = CASE
+            WHEN excluded.update_provider IS NOT NULL THEN excluded.auto_patchable
+            WHEN software_inventory.update_provider IN ('winget', 'choco', 'apt', 'dnf', 'brew', 'apk', 'pacman')
+              THEN software_inventory.auto_patchable
+            ELSE excluded.auto_patchable
+          END
       `);
       const reportedNames: string[] = [];
       for (const sw of body.installedSoftware.slice(0, MAX_REPORTED_SOFTWARE)) {
@@ -692,22 +1112,34 @@ export function processAgentCheckin(
         const cleanName = String(sw.name).trim().slice(0, 180);
         if (!cleanName) continue;
         reportedNames.push(cleanName);
-        const rawUninst = sw.uninstallCommand ? String(sw.uninstallCommand).trim().slice(0, 500) : '';
-        // Strip untrusted HKCU, quotes, grouping, or shell/PowerShell metacharacter uninstall strings at ingestion (C9)
-        const safeUninst =
-          !rawUninst || /hkcu|\\users\\|[&|;`$><\r\n%'"(){}\u2018\u2019\u201A\u201B\u201C\u201D\0^@#!\[\]]/i.test(rawUninst)
-            ? ''
-            : rawUninst;
+        const cleanVer = String(sw.version || 'unknown').slice(0, 80);
+        const caps = evaluateSoftwarePatchAndUninstall(
+          {
+            version: cleanVer,
+            packageManager: sw.packageManager,
+            uninstallCommand: sw.uninstallCommand,
+            quietUninstallString: sw.quietUninstallString,
+            silentUninstallSupported: sw.silentUninstallSupported,
+            availableVersion: sw.availableVersion,
+            updateProvider: sw.updateProvider,
+            wingetId: sw.wingetId
+          },
+          dev.os_type
+        );
         upsertSw.run(
           `sw-${crypto.randomUUID().slice(0, 8)}`,
           dev.id,
           cleanName,
-          String(sw.version || 'unknown').slice(0, 80),
+          cleanVer,
           String(sw.publisher || '').slice(0, 120),
           String(sw.packageManager || '').slice(0, 24),
-          safeUninst,
+          caps.safeUninstallCmd,
           sw.sourceName ? String(sw.sourceName).trim().slice(0, 180) || null : null,
-          sw.sourceVersion ? String(sw.sourceVersion).trim().slice(0, 120) || null : null
+          sw.sourceVersion ? String(sw.sourceVersion).trim().slice(0, 120) || null : null,
+          caps.availableVersion,
+          caps.updateProvider,
+          caps.silentUninstallSupported,
+          caps.autoPatchable
         );
       }
 
@@ -747,7 +1179,8 @@ export function processAgentCheckin(
 
     unreadChats = db
       .prepare(`
-        SELECT id, sender, message, created_at
+        SELECT id, sender, message, created_at,
+               attachment_name, attachment_mime, attachment_size, attachment_kind
         FROM chat_messages
         WHERE device_id = ? AND sender_role = 'technician' AND read_status = 0
         ORDER BY created_at ASC
@@ -755,12 +1188,34 @@ export function processAgentCheckin(
       `)
       .all(dev.id) as any[];
     if (unreadChats.length > 0) {
+      for (const ch of unreadChats) {
+        if (ch.attachment_name) {
+          ch.attachment = {
+            id: ch.id,
+            name: ch.attachment_name,
+            mime: ch.attachment_mime || 'application/octet-stream',
+            size: Number(ch.attachment_size || 0),
+            kind: ch.attachment_kind || 'file',
+            url: `/api/devices/${encodeURIComponent(dev.id)}/chat/attachments/${encodeURIComponent(ch.id)}`
+          };
+        }
+      }
       const chatIds = unreadChats.map((c) => c.id).filter(Boolean);
       if (chatIds.length > 0) {
         const placeholders = chatIds.map(() => '?').join(', ');
         db.prepare(`UPDATE chat_messages SET read_status = 1 WHERE id IN (${placeholders})`).run(...chatIds);
       }
     }
+
+    try {
+      db.prepare(
+        `UPDATE mesh_migration_queue
+         SET status = 'completed',
+             last_error = NULL,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE device_id = ? AND status IN ('pending_online', 'deploying')`
+      ).run(dev.id);
+    } catch {}
   });
   checkinTx();
 
@@ -866,8 +1321,8 @@ export function processAgentCheckin(
     success: true,
     deviceId: dev.id,
     serverVersion: APP_VERSION,
-    protocolVersion: 2,
-    supportedProtocolVersions: [1, 2],
+    protocolVersion: 3,
+    supportedProtocolVersions: [1, 2, 3],
     lifecycle,
     trayConfig,
     tasks: buildPendingTasksPayload(pendingTasks, isSigningEnabled),
@@ -1125,6 +1580,45 @@ export function processAgentTaskResult(task: any, body: AgentTaskResultPayload) 
     try {
       handleJitTaskCompletion(task, finalStatus, stdout, stderr);
     } catch {}
+  }
+
+  if (task.task_type === 'enable_wol' && task.device_id) {
+    const combinedOut = [stdout, stderr].filter(Boolean).join('\n').trim().slice(0, 1500);
+    if (finalStatus === 'completed' && exitCode === 0) {
+      db.prepare(`
+        UPDATE devices
+        SET wol_status = 'configured',
+            wol_supported = 1,
+            wol_configured_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(task.device_id);
+      try {
+        db.prepare(`
+          INSERT INTO audit_logs (id, username, device_id, action, details)
+          VALUES (?, 'agent-task', ?, 'Wake-on-LAN Configured', ?)
+        `).run(
+          `aud-wol-${crypto.randomUUID().slice(0, 8)}`,
+          task.device_id,
+          `Wake-on-LAN configuration succeeded (exitCode=${exitCode})${combinedOut ? `: ${combinedOut.slice(0, 400)}` : '.'}`
+        );
+      } catch {}
+    } else {
+      db.prepare(`
+        UPDATE devices
+        SET wol_status = 'failed'
+        WHERE id = ?
+      `).run(task.device_id);
+      try {
+        db.prepare(`
+          INSERT INTO audit_logs (id, username, device_id, action, details)
+          VALUES (?, 'agent-task', ?, 'Wake-on-LAN Configuration Failed', ?)
+        `).run(
+          `aud-wol-${crypto.randomUUID().slice(0, 8)}`,
+          task.device_id,
+          `Wake-on-LAN configuration failed (exitCode=${exitCode})${combinedOut ? `: ${combinedOut.slice(0, 400)}` : '.'}`
+        );
+      } catch {}
+    }
   }
 
   return { success: true, taskId: task.id, status: finalStatus };

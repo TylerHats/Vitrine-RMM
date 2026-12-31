@@ -608,7 +608,7 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
             </button>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '0.5rem', alignItems: 'center' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))', gap: '0.5rem', alignItems: 'center' }}>
             <input
               type="text"
               className="glass-input"
@@ -633,10 +633,11 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
                 opacity: newUserSsoOnly ? 0.5 : 1,
                 cursor: newUserSsoOnly ? 'not-allowed' : undefined
               }}
-              placeholder={
+              placeholder={newUserSsoOnly ? 'SSO-Only (disabled)' : 'Password (10+ chars) or blank'}
+              title={
                 newUserSsoOnly
                   ? 'Disabled — signs in with SSO only'
-                  : 'Password (10+ chars), or leave empty to email an invite'
+                  : 'Enter a password (10+ chars), or leave blank to email an invite'
               }
               disabled={newUserSsoOnly}
               value={newUserPassword}
@@ -671,7 +672,7 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
                 fontSize: '0.76rem',
                 color: 'var(--text-main)',
                 cursor: 'pointer',
-                flexBasis: '100%'
+                gridColumn: '1 / -1'
               }}
             >
               <input
@@ -685,18 +686,23 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
               />
               <span>SSO-Only Account (no local password)</span>
             </label>
+            {!newUserSsoOnly && (
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', gridColumn: '1 / -1' }}>
+                Leave Password blank to email an invite link so the user can set their own password.
+              </div>
+            )}
             {newUserSsoOnly && (
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', flexBasis: '100%' }}>
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', gridColumn: '1 / -1' }}>
                 Signs in through SSO only (matched by verified email). Local password sign-in, password invites, and local password resets are permanently blocked.
               </div>
             )}
             {newUserRole === 'sso' && (
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', flexBasis: '100%' }}>
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', gridColumn: '1 / -1' }}>
                 SSO group rules choose this person&apos;s role when they first sign in with SSO. Until then the account is Read-Only Auditor, so it has no extra access.
               </div>
             )}
             {newUserRole !== 'sso' && (
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', flexBasis: '100%' }}>
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', gridColumn: '1 / -1' }}>
                 A role you choose here is set by hand, and SSO groups will not change it. Pick &quot;Managed by SSO&quot; to let SSO group rules decide instead.
               </div>
             )}

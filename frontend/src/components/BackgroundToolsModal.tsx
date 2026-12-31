@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   Terminal,
   Cpu,
@@ -13,6 +13,7 @@ import {
   Trash2,
   RefreshCw,
   Folder,
+  FolderOpen,
   File,
   FileText,
   CornerLeftUp,
@@ -22,7 +23,9 @@ import {
   Shield,
   Plus,
   Rocket,
-  Check
+  Check,
+  ChevronRight,
+  ChevronDown
 } from 'lucide-react';
 import { Device, ProcessItem, ProcessTreeItem, ServiceItem, EventLogItem, StartupItem } from '../types/index.js';
 import { MultiTabTerminalPanel } from './MultiTabTerminalPanel.js';
@@ -52,6 +55,7 @@ import {
   manageRemoteFile,
   uploadFileChunked,
   downloadFileChunked,
+  MAX_CHUNKED_UPLOAD_BYTES,
   ChunkedUploadProgress,
   ChunkedDownloadProgress,
   fetchFilePermissions,
@@ -86,7 +90,199 @@ function getErrMsg(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
 }
 
-const MAX_CHUNKED_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB backend limit
+const WIN_REG_ROOT_HIVES = ['HKLM', 'HKCU', 'HKU', 'HKCR', 'HKCC'] as const;
+const LINUX_REG_ROOTS = ['kernel', 'net.ipv4', 'net.ipv6', 'vm', 'fs'] as const;
+const MACOS_REG_ROOTS = [
+  'NSGlobalDomain',
+  '/Library/Preferences/.GlobalPreferences.plist',
+  '/Library/Preferences/com.apple.SoftwareUpdate.plist'
+] as const;
+
+function normalizeRegistrySearchJumpPath(rawPath: string, osType: string): string {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed || osType !== 'windows') return trimmed;
+  return trimmed
+    .replace(/^Microsoft\.PowerShell\.Core\\Registry::/i, '')
+    .replace(/^Registry::/i, '')
+    .replace(/^HKEY_LOCAL_MACHINE(?=\\|:|$)/i, 'HKLM')
+    .replace(/^HKEY_CURRENT_USER(?=\\|:|$)/i, 'HKCU')
+    .replace(/^HKEY_USERS(?=\\|:|$)/i, 'HKU')
+    .replace(/^HKEY_CLASSES_ROOT(?=\\|:|$)/i, 'HKCR')
+    .replace(/^HKEY_CURRENT_CONFIG(?=\\|:|$)/i, 'HKCC')
+    .replace(/^(HKLM|HKCU|HKU|HKCR|HKCC):(?=\\|$)/i, (_, hive: string) => hive.toUpperCase());
+}
+
+function getRegistryRootsForOs(osType: string): readonly string[] {
+  if (osType === 'windows') return WIN_REG_ROOT_HIVES;
+  if (osType === 'macos') return MACOS_REG_ROOTS;
+  return LINUX_REG_ROOTS;
+}
+
+function getParentRegistryPath(path: string, osType: string): string | null {
+  const trimmed = normalizeRegistrySearchJumpPath(path, osType);
+  if (!trimmed) return null;
+  if (osType === 'windows') {
+    const cleaned = trimmed.replace(/\\+$/, '');
+    const idx = cleaned.lastIndexOf('\\');
+    if (idx <= 0) return null;
+    return cleaned.slice(0, idx);
+  }
+  if (osType === 'macos') {
+    if (trimmed === 'NSGlobalDomain' || trimmed === '/') return null;
+    const cleaned = trimmed.replace(/\/+$/, '');
+    const idx = cleaned.lastIndexOf('/');
+    if (idx < 0) return null;
+    if (idx === 0) return '/';
+    return cleaned.slice(0, idx);
+  }
+  // Linux: dotted sysctl prefixes (e.g. net.ipv4.conf -> net.ipv4)
+  if (trimmed.startsWith('/')) {
+    const cleaned = trimmed.replace(/\/+$/, '');
+    if (cleaned === '/' || cleaned === '') return null;
+    const idx = cleaned.lastIndexOf('/');
+    return idx <= 0 ? '/' : cleaned.slice(0, idx);
+  }
+  const cleanSysctl = trimmed.replace(/\.+$/, '');
+  if ((LINUX_REG_ROOTS as readonly string[]).includes(cleanSysctl)) return null;
+  const dotIdx = cleanSysctl.lastIndexOf('.');
+  if (dotIdx <= 0) return null;
+  return cleanSysctl.slice(0, dotIdx);
+}
+
+function joinRegistryChildPath(parentPath: string, childName: string, osType: string): string {
+  const sub = childName.trim();
+  if (!sub) return parentPath;
+  if (osType === 'windows') {
+    if ((WIN_REG_ROOT_HIVES as readonly string[]).includes(sub.toUpperCase())) return sub.toUpperCase();
+    const base = parentPath.replace(/\\+$/, '');
+    return base ? `${base}\\${sub}` : sub;
+  }
+  if (osType === 'macos') {
+    if (sub.startsWith('/') || sub === 'NSGlobalDomain') return sub;
+    const base = parentPath.replace(/\/+$/, '');
+    return base ? `${base}/${sub}` : sub;
+  }
+  if (sub.startsWith('/')) return sub;
+  if ((LINUX_REG_ROOTS as readonly string[]).includes(sub) || ['net', 'dev', 'user'].includes(sub)) {
+    return sub;
+  }
+  if (parentPath.startsWith('/')) {
+    const base = parentPath.replace(/\/+$/, '');
+    return base ? `${base}/${sub}` : `/${sub}`;
+  }
+  const base = parentPath.replace(/\.+$/, '');
+  return base ? `${base}.${sub}` : sub;
+}
+
+function buildRegistryTreeChildPaths(parentPath: string, subkeys: string[], osType: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const sub of subkeys) {
+    const childPath = joinRegistryChildPath(parentPath, sub, osType);
+    if (!childPath || childPath === parentPath || seen.has(childPath)) continue;
+    if (
+      osType === 'linux' &&
+      (LINUX_REG_ROOTS as readonly string[]).includes(childPath) &&
+      !childPath.startsWith(`${parentPath.replace(/\.+$/, '')}.`)
+    ) {
+      continue;
+    }
+    seen.add(childPath);
+    out.push(childPath);
+  }
+  return out;
+}
+
+interface TaskFolderNode {
+  key: string;
+  name: string;
+  directCount: number;
+  totalCount: number;
+  children: TaskFolderNode[];
+}
+
+function normalizeTaskFolderKey(rawPath: string, osType: string): string {
+  const raw = String(rawPath || '').trim();
+  if (osType === 'windows' || raw.includes('\\')) {
+    let norm = raw.replace(/\//g, '\\');
+    if (!norm || norm === '\\') return '\\';
+    if (!norm.startsWith('\\')) norm = `\\${norm}`;
+    if (!norm.endsWith('\\')) norm = `${norm}\\`;
+    return norm;
+  }
+  if (!raw || raw === '/') return '/';
+  const cleaned = raw.replace(/\/+$/, '');
+  return cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+}
+
+function buildTaskFolderTree(
+  tasks: Array<{ path: string }>,
+  osType: string
+): TaskFolderNode {
+  const isWin = osType === 'windows';
+  const rootKey = isWin ? '\\' : '/';
+  const rootName = isWin ? 'Task Scheduler Library' : osType === 'macos' ? 'launchd Jobs' : 'Scheduled Tasks';
+
+  type MutableNode = {
+    key: string;
+    name: string;
+    directCount: number;
+    totalCount: number;
+    childrenMap: Map<string, MutableNode>;
+  };
+
+  const root: MutableNode = {
+    key: rootKey,
+    name: rootName,
+    directCount: 0,
+    totalCount: 0,
+    childrenMap: new Map()
+  };
+
+  for (const t of tasks) {
+    const normKey = normalizeTaskFolderKey(t.path, osType);
+    if (normKey === rootKey) {
+      root.directCount += 1;
+      continue;
+    }
+    const sep = isWin || normKey.includes('\\') ? '\\' : '/';
+    const parts = normKey.split(sep).filter(Boolean);
+    let curr = root;
+    let accum = sep === '\\' ? '\\' : '';
+    for (const part of parts) {
+      accum = sep === '\\' ? `${accum}${part}\\` : `${accum}/${part}`;
+      let child = curr.childrenMap.get(accum);
+      if (!child) {
+        child = {
+          key: accum,
+          name: part,
+          directCount: 0,
+          totalCount: 0,
+          childrenMap: new Map()
+        };
+        curr.childrenMap.set(accum, child);
+      }
+      curr = child;
+    }
+    curr.directCount += 1;
+  }
+
+  const finalize = (node: MutableNode): TaskFolderNode => {
+    const children = Array.from(node.childrenMap.values())
+      .map(finalize)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const totalCount = node.directCount + children.reduce((sum, c) => sum + c.totalCount, 0);
+    return {
+      key: node.key,
+      name: node.name,
+      directCount: node.directCount,
+      totalCount,
+      children
+    };
+  };
+
+  return finalize(root);
+}
 
 function formatBytesCompact(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -136,16 +332,30 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
   const [svcFilter, setSvcFilter] = useState('');
   const [loadingSvcs, setLoadingSvcs] = useState(initialTab === 'services');
 
-  // Registry / sysctl / plist state (+ Recursive Search & All Types #12)
+  // Registry / sysctl / plist state (+ Up Navigation, Left Tree Hierarchy & Recursive Search #12)
   const [regPath, setRegPath] = useState(
     osType === 'windows'
       ? 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion'
       : osType === 'macos'
         ? '/Library/Preferences/com.apple.SoftwareUpdate.plist'
-        : 'kernel.'
+        : 'kernel'
   );
   const [regData, setRegData] = useState<{ subkeys: string[]; values: Array<{ path: string; name: string; type: string; value: string }> }>({ subkeys: [], values: [] });
   const [loadingReg, setLoadingReg] = useState(initialTab === 'registry');
+  const [regTreeChildren, setRegTreeChildren] = useState<Record<string, string[]>>({});
+  const [regExpandedNodes, setRegExpandedNodes] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    if (osType === 'windows') {
+      initial['HKLM'] = true;
+      initial['HKLM\\SOFTWARE'] = true;
+    } else if (osType === 'macos') {
+      initial['NSGlobalDomain'] = true;
+    } else {
+      initial['kernel'] = true;
+    }
+    return initial;
+  });
+  const [regLoadingNodes, setRegLoadingNodes] = useState<Record<string, boolean>>({});
   const [newRegName, setNewRegName] = useState('');
   const [newRegType, setNewRegType] = useState('REG_SZ');
   const [newRegVal, setNewRegVal] = useState('');
@@ -153,9 +363,13 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
   const [searchingReg, setSearchingReg] = useState(false);
   const [regSearchMatches, setRegSearchMatches] = useState<Array<{ path: string; name: string; type: string; value: string }> | null>(null);
 
-  // Scheduled Tasks state (+ Rich Create/Edit Modal #13)
+  // Scheduled Tasks state (+ Hierarchical Folder Tree & Rich Create/Edit Modal #13)
   const [tasks, setTasks] = useState<Array<{ name: string; path: string; state: string; lastRunTime: string; nextRunTime: string; lastResult: string }>>([]);
   const [loadingTasks, setLoadingTasks] = useState(initialTab === 'tasks');
+  const [selectedTaskFolder, setSelectedTaskFolder] = useState<string>(osType === 'windows' ? '\\' : '/');
+  const [expandedTaskFolders, setExpandedTaskFolders] = useState<Record<string, boolean>>({ '\\': true, '/': true });
+  const [taskIncludeSubfolders, setTaskIncludeSubfolders] = useState<boolean>(true);
+  const [taskSearchQuery, setTaskSearchQuery] = useState<string>('');
   const [showTaskModal, setShowTaskModal] = useState(false);
   const [editingTaskName, setEditingTaskName] = useState<string | null>(null);
   const [taskDraft, setTaskDraft] = useState({
@@ -322,21 +536,51 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
 
   // Load registry
   const loadRegistry = async (path: string) => {
+    const normalizedPath = normalizeRegistrySearchJumpPath(path, osType);
     setLoadingReg(true);
     setToolError(null);
     try {
-      const data = await fetchRegistry(device.id, path);
+      const data = await fetchRegistry(device.id, normalizedPath);
+      const subkeys = Array.isArray(data?.subkeys) ? data.subkeys : [];
       setRegData({
-        subkeys: Array.isArray(data?.subkeys) ? data.subkeys : [],
+        subkeys,
         values: Array.isArray(data?.values) ? data.values : []
       });
-      setRegPath(path);
+      setRegPath(normalizedPath);
+      const childPaths = buildRegistryTreeChildPaths(normalizedPath, subkeys, osType);
+      setRegTreeChildren((prev) => ({ ...prev, [normalizedPath]: childPaths }));
+      setRegExpandedNodes((prev) => ({ ...prev, [normalizedPath]: true }));
     } catch (err: unknown) {
       setRegData({ subkeys: [], values: [] });
       setToolError(getErrMsg(err, 'Failed to read remote registry/configuration path.'));
     } finally {
       setLoadingReg(false);
     }
+  };
+
+  const toggleRegistryTreeNode = async (nodePath: string) => {
+    const nextExpanded = !regExpandedNodes[nodePath];
+    setRegExpandedNodes((prev) => ({ ...prev, [nodePath]: nextExpanded }));
+    if (nextExpanded && !regTreeChildren[nodePath]) {
+      setRegLoadingNodes((prev) => ({ ...prev, [nodePath]: true }));
+      try {
+        const data = await fetchRegistry(device.id, nodePath);
+        const subkeys = Array.isArray(data?.subkeys) ? data.subkeys : [];
+        const childPaths = buildRegistryTreeChildPaths(nodePath, subkeys, osType);
+        setRegTreeChildren((prev) => ({ ...prev, [nodePath]: childPaths }));
+      } catch {
+        setRegTreeChildren((prev) => ({ ...prev, [nodePath]: [] }));
+      } finally {
+        setRegLoadingNodes((prev) => ({ ...prev, [nodePath]: false }));
+      }
+    }
+  };
+
+  const handleNavigateRegistryUp = () => {
+    const parent = getParentRegistryPath(regPath, osType);
+    if (!parent) return;
+    setRegSearchMatches(null);
+    void loadRegistry(parent);
   };
 
   // Load tasks
@@ -435,12 +679,18 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
         }
       } else if (activeTab === 'registry') {
         try {
-          const data = await fetchRegistry(device.id, regPathRef.current);
+          const targetPath = normalizeRegistrySearchJumpPath(regPathRef.current, osType);
+          const data = await fetchRegistry(device.id, targetPath);
           if (active) {
+            const subkeys = Array.isArray(data?.subkeys) ? data.subkeys : [];
             setRegData({
-              subkeys: Array.isArray(data?.subkeys) ? data.subkeys : [],
+              subkeys,
               values: Array.isArray(data?.values) ? data.values : []
             });
+            setRegTreeChildren((prev) => ({
+              ...prev,
+              [targetPath]: buildRegistryTreeChildPaths(targetPath, subkeys, osType)
+            }));
           }
         } catch (err: unknown) {
           if (active) {
@@ -503,7 +753,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     return () => {
       active = false;
     };
-  }, [activeTab, device.id]);
+  }, [activeTab, device.id, osType]);
 
   useEffect(() => {
     if (activeTab !== 'processes') return;
@@ -632,7 +882,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
       return;
     }
     if (file.size > MAX_CHUNKED_UPLOAD_BYTES) {
-      setToolError('File exceeds the 2 GiB chunked transfer limit.');
+      setToolError('File exceeds the 10 GiB transfer limit.');
       if (fileUploadInputRef.current) fileUploadInputRef.current.value = '';
       return;
     }
@@ -802,6 +1052,219 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
     } catch (err: unknown) {
       setToolError(getErrMsg(err, `Failed to ${action} task ${name}.`));
     }
+  };
+
+  const taskFolderTree = useMemo(() => buildTaskFolderTree(tasks, osType), [tasks, osType]);
+
+  const filteredTasks = useMemo(() => {
+    const query = taskSearchQuery.trim().toLowerCase();
+    const normSelected = normalizeTaskFolderKey(selectedTaskFolder, osType);
+    return tasks.filter((t) => {
+      if (query) {
+        return (
+          t.name.toLowerCase().includes(query) ||
+          t.path.toLowerCase().includes(query) ||
+          t.state.toLowerCase().includes(query)
+        );
+      }
+      const normTaskPath = normalizeTaskFolderKey(t.path, osType);
+      if (taskIncludeSubfolders) {
+        if (normSelected === '\\' || normSelected === '/') return true;
+        return normTaskPath === normSelected || normTaskPath.startsWith(normSelected);
+      }
+      return normTaskPath === normSelected;
+    });
+  }, [tasks, taskSearchQuery, selectedTaskFolder, taskIncludeSubfolders, osType]);
+
+  const renderRegistryTreeNode = (
+    nodePath: string,
+    label: string,
+    depth: number,
+    ancestors: Set<string> = new Set()
+  ): React.ReactNode => {
+    if (depth > 12 || ancestors.has(nodePath)) return null;
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(nodePath);
+    const isExpanded = Boolean(regExpandedNodes[nodePath]);
+    const isSelected = regPath === nodePath;
+    const isLoadingNode = Boolean(regLoadingNodes[nodePath]);
+    const rawChildren =
+      regTreeChildren[nodePath] ||
+      (isSelected ? buildRegistryTreeChildPaths(nodePath, regData.subkeys, osType) : []);
+    const children = rawChildren.filter((c) => !nextAncestors.has(c));
+
+    return (
+      <div key={nodePath} style={{ display: 'flex', flexDirection: 'column' }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.2rem',
+            paddingLeft: `${depth * 0.85}rem`,
+            borderRadius: '6px',
+            background: isSelected ? 'rgba(0, 242, 254, 0.14)' : 'transparent',
+            border: isSelected ? '1px solid rgba(0, 242, 254, 0.35)' : '1px solid transparent'
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => void toggleRegistryTreeNode(nodePath)}
+            aria-label={isExpanded ? `Collapse ${label}` : `Expand ${label}`}
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: 'var(--text-dim)',
+              cursor: 'pointer',
+              padding: '0.25rem 0.15rem',
+              display: 'inline-flex',
+              alignItems: 'center',
+              flexShrink: 0
+            }}
+          >
+            {isLoadingNode ? (
+              <RefreshCw size={12} className="spin" />
+            ) : isExpanded ? (
+              <ChevronDown size={13} />
+            ) : (
+              <ChevronRight size={13} />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setRegSearchMatches(null);
+              void loadRegistry(nodePath);
+            }}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              background: 'transparent',
+              border: 'none',
+              color: isSelected ? 'var(--primary)' : 'var(--text-main)',
+              fontWeight: isSelected ? 600 : 400,
+              fontSize: '0.78rem',
+              padding: '0.32rem 0.35rem',
+              textAlign: 'left',
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.38rem',
+              overflow: 'hidden'
+            }}
+            title={nodePath}
+          >
+            {isExpanded ? <FolderOpen size={13} color="var(--primary)" style={{ flexShrink: 0 }} /> : <Folder size={13} color="var(--primary)" style={{ flexShrink: 0 }} />}
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
+          </button>
+        </div>
+        {isExpanded && children.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.1rem' }}>
+            {children.map((childPath) => {
+              const sep = osType === 'windows' ? '\\' : childPath.includes('/') ? '/' : '.';
+              const parts = childPath.split(sep).filter(Boolean);
+              const childLabel = parts.length > 0 ? parts[parts.length - 1] : childPath;
+              return renderRegistryTreeNode(childPath, childLabel, depth + 1, nextAncestors);
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderTaskFolderNode = (node: TaskFolderNode, depth: number): React.ReactNode => {
+    const isExpanded = expandedTaskFolders[node.key] ?? depth < 2;
+    const isSelected = normalizeTaskFolderKey(selectedTaskFolder, osType) === node.key;
+    const hasChildren = node.children.length > 0;
+
+    return (
+      <div key={node.key} style={{ display: 'flex', flexDirection: 'column' }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.2rem',
+            paddingLeft: `${depth * 0.85}rem`,
+            borderRadius: '6px',
+            background: isSelected ? 'rgba(0, 242, 254, 0.14)' : 'transparent',
+            border: isSelected ? '1px solid rgba(0, 242, 254, 0.35)' : '1px solid transparent'
+          }}
+        >
+          {hasChildren ? (
+            <button
+              type="button"
+              onClick={() =>
+                setExpandedTaskFolders((prev) => ({
+                  ...prev,
+                  [node.key]: !isExpanded
+                }))
+              }
+              aria-label={isExpanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: 'var(--text-dim)',
+                cursor: 'pointer',
+                padding: '0.25rem 0.15rem',
+                display: 'inline-flex',
+                alignItems: 'center',
+                flexShrink: 0
+              }}
+            >
+              {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            </button>
+          ) : (
+            <span style={{ width: '18px', flexShrink: 0 }} />
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedTaskFolder(node.key);
+              if (depth > 0) {
+                setTaskIncludeSubfolders(false);
+              }
+              if (hasChildren && !isExpanded) {
+                setExpandedTaskFolders((prev) => ({ ...prev, [node.key]: true }));
+              }
+            }}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              background: 'transparent',
+              border: 'none',
+              color: isSelected ? 'var(--primary)' : 'var(--text-main)',
+              fontWeight: isSelected ? 600 : 400,
+              fontSize: '0.78rem',
+              padding: '0.32rem 0.35rem',
+              textAlign: 'left',
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.35rem',
+              overflow: 'hidden'
+            }}
+            title={node.key}
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: '0.38rem', minWidth: 0, overflow: 'hidden' }}>
+              {isExpanded && hasChildren ? (
+                <FolderOpen size={13} color="var(--primary)" style={{ flexShrink: 0 }} />
+              ) : (
+                <Folder size={13} color="var(--primary)" style={{ flexShrink: 0 }} />
+              )}
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.name}</span>
+            </span>
+            <span style={{ fontSize: '0.68rem', color: 'var(--text-dim)', flexShrink: 0 }}>
+              {node.totalCount}
+            </span>
+          </button>
+        </div>
+        {isExpanded && hasChildren && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.1rem' }}>
+            {node.children.map((child) => renderTaskFolderNode(child, depth + 1))}
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -995,6 +1458,8 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                 identityBadge={identityBadge}
                 isStandalonePopout={isStandalonePopout}
                 isVisible={activeTab === 'terminal'}
+                onClose={onClose}
+                onPopOutClose={onClose}
               />
             </div>
           )}
@@ -1413,13 +1878,26 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
           {/* TAB 5: REGISTRY / SYSCTL / DEFAULTS (#12) */}
           {activeTab === 'registry' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr auto auto', gap: '0.6rem' }}>
+              <div style={{ display: 'flex', gap: '0.6rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn-glass"
+                  id="registry-up-btn"
+                  onClick={handleNavigateRegistryUp}
+                  disabled={!getParentRegistryPath(regPath, osType) || loadingReg}
+                  title="Navigate up one level"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', padding: '0.45rem 0.75rem' }}
+                >
+                  <CornerLeftUp size={15} />
+                  <span>Up</span>
+                </button>
                 <input
                   type="text"
                   className="glass-input"
+                  style={{ flex: 1, minWidth: '220px' }}
                   value={regPath}
                   onChange={(e) => setRegPath(e.target.value)}
-                  placeholder={osType === 'windows' ? 'Registry Hive Path (HKLM\\SOFTWARE\\...)' : osType === 'macos' ? 'Defaults domain (e.g. NSGlobalDomain)' : 'sysctl prefix (e.g. net.ipv4.)'}
+                  placeholder={osType === 'windows' ? 'Registry Hive Path (HKLM\\SOFTWARE\\...)' : osType === 'macos' ? 'Defaults domain (e.g. NSGlobalDomain)' : 'sysctl prefix (e.g. net.ipv4)'}
                 />
                 <button className="btn-glass btn-primary" onClick={() => { setRegSearchMatches(null); loadRegistry(regPath); }} disabled={loadingReg}>
                   <RefreshCw size={14} className={loadingReg ? 'spin' : ''} /> {loadingReg ? 'Reading...' : 'Browse'}
@@ -1498,7 +1976,10 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                               type="button"
                               className="btn-glass"
                               style={{ padding: '0.18rem 0.5rem', fontSize: '0.72rem' }}
-                              onClick={() => { setRegSearchMatches(null); loadRegistry(m.path); }}
+                              onClick={() => {
+                                setRegSearchMatches(null);
+                                void loadRegistry(normalizeRegistrySearchJumpPath(m.path, osType));
+                              }}
                             >
                               Jump
                             </button>
@@ -1509,36 +1990,39 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                   </table>
                 </div>
               ) : (
-                <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', gap: '1rem', minHeight: '360px' }}>
-                  <div className="glass-card" style={{ padding: '1rem' }}>
-                    <div style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-dim)', marginBottom: '0.5rem' }}>SUBKEYS / PREFIXES</div>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
-                      {loadingReg && regData.subkeys.length === 0 ? (
-                        <div style={{ fontSize: '0.76rem', color: 'var(--text-dim)' }}>Loading subkeys...</div>
-                      ) : regData.subkeys.length === 0 ? (
-                        <div style={{ fontSize: '0.76rem', color: 'var(--text-dim)' }}>No subkeys at this path.</div>
-                      ) : regData.subkeys.map((sub) => (
-                        <button
-                          key={sub}
-                          className="btn-glass"
-                          style={{ textAlign: 'left', justifyContent: 'flex-start', padding: '0.4rem 0.65rem', fontSize: '0.78rem' }}
-                          onClick={() => {
-                            if (sub.startsWith('/')) {
-                              loadRegistry(sub);
-                            } else if (osType === 'windows') {
-                              loadRegistry(`${regPath.replace(/\\+$/, '')}\\${sub}`);
-                            } else if (osType === 'macos') {
-                              loadRegistry(`${regPath.replace(/\/+$/, '')}/${sub}`);
-                            } else {
-                              loadRegistry(regPath ? `${regPath.replace(/\.+$/, '')}.${sub}` : sub);
-                            }
-                          }}
-                        >
-                          <Folder size={14} color="var(--primary)" />
-                          <span>{sub}</span>
-                        </button>
-                      ))}
+                <div style={{ display: 'grid', gridTemplateColumns: '280px 1fr', gap: '1rem', minHeight: '380px' }}>
+                  <div className="glass-card" style={{ padding: '0.85rem', maxHeight: '480px', overflowY: 'auto' }}>
+                    <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-dim)', marginBottom: '0.5rem', letterSpacing: '0.04em' }}>
+                      {osType === 'windows' ? 'REGISTRY HIVE TREE' : osType === 'macos' ? 'DEFAULTS / PLIST TREE' : 'SYSCTL TREE'}
                     </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.15rem' }}>
+                      {getRegistryRootsForOs(osType).map((rootPath) => renderRegistryTreeNode(rootPath, rootPath, 0))}
+                    </div>
+
+                    {regData.subkeys.length > 0 && (
+                      <div style={{ marginTop: '0.85rem', paddingTop: '0.75rem', borderTop: '1px solid var(--glass-border)' }}>
+                        <div style={{ fontSize: '0.69rem', fontWeight: 600, color: 'var(--text-dim)', marginBottom: '0.35rem' }}>
+                          SUBKEYS IN CURRENT PATH
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                          {regData.subkeys.map((sub) => (
+                            <button
+                              key={sub}
+                              type="button"
+                              className="btn-glass"
+                              style={{ textAlign: 'left', justifyContent: 'flex-start', padding: '0.32rem 0.55rem', fontSize: '0.75rem' }}
+                              onClick={() => {
+                                setRegSearchMatches(null);
+                                void loadRegistry(joinRegistryChildPath(regPath, sub, osType));
+                              }}
+                            >
+                              <Folder size={13} color="var(--primary)" />
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sub}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div className="table-wrapper" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
@@ -1674,13 +2158,14 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                 />
                 <button
                   className="btn-glass btn-primary"
+                  id="files-upload-btn"
                   onClick={() => fileUploadInputRef.current?.click()}
                   disabled={uploadStatus !== null}
                 >
                   <Upload size={14} />{' '}
                   {uploadStatus !== null
                     ? `${formatUploadStageLabel(uploadStatus.stage)} (${uploadStatus.percent}%)`
-                    : 'Upload (2 MiB Chunked, up to 2 GiB)'}
+                    : 'Upload File'}
                 </button>
               </div>
 
@@ -1877,151 +2362,206 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
             </div>
           )}
 
-          {/* TAB 7: TASKS (+ RICH CREATE/EDIT & DELETE #13) */}
+          {/* TAB 7: TASKS (+ HIERARCHICAL FOLDER TREE & RICH CREATE/EDIT & DELETE #13) */}
           {activeTab === 'tasks' && (
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.85rem' }}>
-                <button
-                  type="button"
-                  className="btn-glass btn-primary"
-                  onClick={() => {
-                    setEditingTaskName(null);
-                    setTaskDraft({
-                      name: '',
-                      command: '',
-                      arguments: '',
-                      triggerType: 'daily',
-                      startTime: '03:00',
-                      daysOfWeek: 'Monday',
-                      intervalMinutes: 60,
-                      cronExpr: '0 3 * * *',
-                      runAsSystem: true,
-                      enabled: true,
-                      description: ''
-                    });
-                    setShowTaskModal(true);
-                  }}
-                >
-                  <Plus size={14} /> New Scheduled Task
-                </button>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap', flex: 1 }}>
+                  <button
+                    type="button"
+                    className="btn-glass btn-primary"
+                    onClick={() => {
+                      setEditingTaskName(null);
+                      setTaskDraft({
+                        name: '',
+                        command: '',
+                        arguments: '',
+                        triggerType: 'daily',
+                        startTime: '03:00',
+                        daysOfWeek: 'Monday',
+                        intervalMinutes: 60,
+                        cronExpr: '0 3 * * *',
+                        runAsSystem: true,
+                        enabled: true,
+                        description: ''
+                      });
+                      setShowTaskModal(true);
+                    }}
+                  >
+                    <Plus size={14} /> New Scheduled Task
+                  </button>
+                  <div style={{ position: 'relative', flex: '1 1 220px', maxWidth: '320px' }}>
+                    <Search size={14} style={{ position: 'absolute', left: '0.65rem', top: '0.65rem', color: 'var(--text-dim)' }} />
+                    <input
+                      type="text"
+                      className="glass-input"
+                      style={{ paddingLeft: '2rem', fontSize: '0.8rem' }}
+                      placeholder="Filter tasks across all folders..."
+                      value={taskSearchQuery}
+                      onChange={(e) => setTaskSearchQuery(e.target.value)}
+                    />
+                  </div>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.78rem', color: 'var(--text-muted)', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={taskIncludeSubfolders}
+                      onChange={(e) => setTaskIncludeSubfolders(e.target.checked)}
+                    />
+                    <span>Include subfolders</span>
+                  </label>
+                </div>
                 <button className="btn-glass" onClick={loadTasks} disabled={loadingTasks}>
                   <RefreshCw size={14} className={loadingTasks ? 'spin' : ''} /> {loadingTasks ? 'Loading...' : 'Refresh Tasks'}
                 </button>
               </div>
-              <div className="table-wrapper">
-                <table className="glass-table">
-                  <thead>
-                    <tr>
-                      <th>Task Name</th>
-                      <th>Path</th>
-                      <th>State</th>
-                      <th>Last Run</th>
-                      <th>Next Run</th>
-                      <th>Result</th>
-                      <th>Controls</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {loadingTasks && tasks.length === 0 ? (
+
+              <div style={{ display: 'grid', gridTemplateColumns: '270px 1fr', gap: '1rem', minHeight: '380px' }}>
+                <div className="glass-card" style={{ padding: '0.85rem', maxHeight: '480px', overflowY: 'auto' }}>
+                  <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-dim)', marginBottom: '0.5rem', letterSpacing: '0.04em' }}>
+                    {osType === 'windows' ? 'TASK SCHEDULER FOLDERS' : 'TASK FOLDERS'}
+                  </div>
+                  {loadingTasks && tasks.length === 0 ? (
+                    <div style={{ fontSize: '0.76rem', color: 'var(--text-dim)' }}>Loading folder tree...</div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.12rem' }}>
+                      {renderTaskFolderNode(taskFolderTree, 0)}
+                    </div>
+                  )}
+                </div>
+
+                <div className="table-wrapper" style={{ display: 'flex', flexDirection: 'column' }}>
+                  <div
+                    style={{
+                      padding: '0.55rem 0.85rem',
+                      borderBottom: '1px solid var(--glass-border)',
+                      fontSize: '0.75rem',
+                      color: 'var(--text-muted)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center'
+                    }}
+                  >
+                    <span>
+                      Folder: <code style={{ color: 'var(--primary)' }}>{taskSearchQuery.trim() ? 'All Folders (Filtered)' : selectedTaskFolder}</code>
+                    </span>
+                    <span>{filteredTasks.length} task(s)</span>
+                  </div>
+                  <table className="glass-table">
+                    <thead>
                       <tr>
-                        <td colSpan={7} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-dim)' }}>
-                          Querying scheduled tasks from {device.hostname}...
-                        </td>
+                        <th>Task Name</th>
+                        <th>Path</th>
+                        <th>State</th>
+                        <th>Last Run</th>
+                        <th>Next Run</th>
+                        <th>Result</th>
+                        <th>Controls</th>
                       </tr>
-                    ) : tasks.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-dim)' }}>
-                          No scheduled tasks returned by endpoint.
-                        </td>
-                      </tr>
-                    ) : tasks.map((t, i) => (
-                      <tr key={i}>
-                        <td><strong>{t.name}</strong></td>
-                        <td>{t.path}</td>
-                        <td>
-                          <span className={`status-pill ${t.state === 'Disabled' ? 'status-offline' : 'status-online'}`}>
-                            {t.state}
-                          </span>
-                        </td>
-                        <td>{t.lastRunTime}</td>
-                        <td>{t.nextRunTime}</td>
-                        <td><code>{t.lastResult}</code></td>
-                        <td>
-                          <div className="action-group">
-                            <button
-                              className="btn-glass"
-                              style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                              onClick={() => {
-                                setEditingTaskName(t.name);
-                                setTaskDraft({
-                                  name: t.name,
-                                  command: '',
-                                  arguments: '',
-                                  triggerType: 'daily',
-                                  startTime: '03:00',
-                                  daysOfWeek: 'Monday',
-                                  intervalMinutes: 60,
-                                  cronExpr: '0 3 * * *',
-                                  runAsSystem: true,
-                                  enabled: t.state !== 'Disabled',
-                                  description: ''
-                                });
-                                setShowTaskModal(true);
-                              }}
-                              title="Edit Scheduled Task"
-                            >
-                              Edit
-                            </button>
-                            <button
-                              className="btn-glass btn-primary"
-                              style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                              onClick={() => handleTaskAction(t.name, 'run', t.path)}
-                            >
-                              <Play size={11} /> Run Now
-                            </button>
-                            {t.state === 'Disabled' ? (
+                    </thead>
+                    <tbody>
+                      {loadingTasks && tasks.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-dim)' }}>
+                            Querying scheduled tasks from {device.hostname}...
+                          </td>
+                        </tr>
+                      ) : filteredTasks.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-dim)' }}>
+                            {tasks.length === 0
+                              ? 'No scheduled tasks returned by endpoint.'
+                              : 'No tasks in this folder matching current filter.'}
+                          </td>
+                        </tr>
+                      ) : filteredTasks.map((t, i) => (
+                        <tr key={`${t.path}-${t.name}-${i}`}>
+                          <td><strong>{t.name}</strong></td>
+                          <td style={{ fontSize: '0.74rem', fontFamily: 'monospace' }}>{t.path}</td>
+                          <td>
+                            <span className={`status-pill ${t.state === 'Disabled' ? 'status-offline' : 'status-online'}`}>
+                              {t.state}
+                            </span>
+                          </td>
+                          <td>{t.lastRunTime}</td>
+                          <td>{t.nextRunTime}</td>
+                          <td><code>{t.lastResult}</code></td>
+                          <td>
+                            <div className="action-group">
                               <button
                                 className="btn-glass"
                                 style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                                onClick={() => handleTaskAction(t.name, 'enable', t.path)}
+                                onClick={() => {
+                                  setEditingTaskName(t.name);
+                                  setTaskDraft({
+                                    name: t.name,
+                                    command: '',
+                                    arguments: '',
+                                    triggerType: 'daily',
+                                    startTime: '03:00',
+                                    daysOfWeek: 'Monday',
+                                    intervalMinutes: 60,
+                                    cronExpr: '0 3 * * *',
+                                    runAsSystem: true,
+                                    enabled: t.state !== 'Disabled',
+                                    description: ''
+                                  });
+                                  setShowTaskModal(true);
+                                }}
+                                title="Edit Scheduled Task"
                               >
-                                Enable
+                                Edit
                               </button>
-                            ) : (
                               <button
-                                className="btn-glass"
+                                className="btn-glass btn-primary"
                                 style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                                onClick={() => handleTaskAction(t.name, 'disable', t.path)}
+                                onClick={() => handleTaskAction(t.name, 'run', t.path)}
                               >
-                                Disable
+                                <Play size={11} /> Run Now
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              className="btn-glass btn-danger"
-                              style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
-                              onClick={() => {
-                                requestConfirm(
-                                  'Delete Scheduled Task',
-                                  `Delete scheduled task "${t.name}" on ${device.hostname}?`,
-                                  'Delete Task',
-                                  async () => {
-                                    setToolError(null);
-                                    const res = await deleteDeviceScheduledTask(device.id, t.name, t.path);
-                                    if (!res.success) setToolError(res.error || `Failed to delete task ${t.name}.`);
-                                    await loadTasks();
-                                  }
-                                );
-                              }}
-                            >
-                              <Trash2 size={11} /> Delete
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                              {t.state === 'Disabled' ? (
+                                <button
+                                  className="btn-glass"
+                                  style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
+                                  onClick={() => handleTaskAction(t.name, 'enable', t.path)}
+                                >
+                                  Enable
+                                </button>
+                              ) : (
+                                <button
+                                  className="btn-glass"
+                                  style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
+                                  onClick={() => handleTaskAction(t.name, 'disable', t.path)}
+                                >
+                                  Disable
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn-glass btn-danger"
+                                style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
+                                onClick={() => {
+                                  requestConfirm(
+                                    'Delete Scheduled Task',
+                                    `Delete scheduled task "${t.name}" on ${device.hostname}?`,
+                                    'Delete Task',
+                                    async () => {
+                                      setToolError(null);
+                                      const res = await deleteDeviceScheduledTask(device.id, t.name, t.path);
+                                      if (!res.success) setToolError(res.error || `Failed to delete task ${t.name}.`);
+                                      await loadTasks();
+                                    }
+                                  );
+                                }}
+                              >
+                                <Trash2 size={11} /> Delete
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
           )}

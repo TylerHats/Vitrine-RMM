@@ -3,6 +3,8 @@ import { db, QUICKSUPPORT_SANDBOX_TENANT_ID } from '../../db/index.js';
 import { AuthenticatedUser } from '../auth/index.js';
 import { evaluateOrConsumeApproval, registerApprovalExecutor } from '../approvals/index.js';
 import { agentSocketHub } from '../agent/socketHub.js';
+import { deviceExecutor } from '../agent/deviceExecutor.js';
+import { extractJsonBetweenMarkers } from '../tools/deviceTools.js';
 import { normalizeCisOsFamily } from './cisBenchmarks.js';
 
 const FORBIDDEN_JIT_ACCOUNTS = new Set([
@@ -531,4 +533,175 @@ export function registerJitApprovalExecutor(): void {
 
     return { executed: true, grantId, taskId };
   });
+}
+
+export interface EligibleJitUser {
+  username: string;
+  fullName?: string;
+  uid?: number;
+}
+
+export async function listEligibleJitUsers(deviceId: string): Promise<{
+  users: EligibleJitUser[];
+  error?: string;
+}> {
+  const dev = db
+    .prepare('SELECT id, tenant_id, os_type, status, lifecycle_state FROM devices WHERE id = ?')
+    .get(deviceId) as
+    | { id: string; tenant_id: string; os_type?: string; status?: string; lifecycle_state?: string }
+    | undefined;
+  if (!dev) {
+    return { users: [], error: 'Device not found.' };
+  }
+  if (dev.tenant_id === QUICKSUPPORT_SANDBOX_TENANT_ID) {
+    return { users: [], error: 'JIT admin elevation is disabled on QuickSupport devices.' };
+  }
+  if (dev.lifecycle_state === 'archived') {
+    return { users: [], error: 'Device is archived.' };
+  }
+  if (dev.status !== 'online' && dev.status !== 'isolated') {
+    return { users: [], error: 'Endpoint is offline; eligible local accounts can only be queried while online.' };
+  }
+
+  const osFamily = normalizeCisOsFamily(dev.os_type);
+  let cmd = '';
+  if (osFamily === 'windows') {
+    cmd = `
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$adminSids = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$adminNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+try {
+  Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue | ForEach-Object {
+    if ($_.SID -and $_.SID.Value) { [void]$adminSids.Add([string]$_.SID.Value) }
+    if ($_.Name) {
+      $leaf = ([string]$_.Name).Split('\\')[-1]
+      if ($leaf) { [void]$adminNames.Add($leaf) }
+    }
+  }
+} catch {}
+$eligible = @(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object {
+  $_.Enabled -eq $true -and
+  $_.SID.Value -notmatch '-(500|501|503|504)$' -and
+  -not $adminSids.Contains([string]$_.SID.Value) -and
+  -not $adminNames.Contains([string]$_.Name)
+} | ForEach-Object {
+  @{
+    username = [string]$_.Name
+    fullName = [string]$_.FullName
+  }
+})
+Write-Output '__VITRINE_JSON__'
+ConvertTo-Json -InputObject $eligible -Depth 3 -Compress
+Write-Output '__VITRINE_END__'
+`;
+  } else if (osFamily === 'macos') {
+    cmd = `python3 - <<'PY'
+import json, subprocess
+admins = set(["root"])
+try:
+    out = subprocess.check_output(["dscl", ".", "-read", "/Groups/admin", "GroupMembership"], text=True, stderr=subprocess.DEVNULL)
+    for tok in out.replace("GroupMembership:", "").split():
+        admins.add(tok.strip())
+except Exception:
+    pass
+users = []
+try:
+    raw = subprocess.check_output(["dscl", ".", "-list", "/Users", "UniqueID"], text=True, stderr=subprocess.DEVNULL)
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) < 2: continue
+        uname = parts[0].strip()
+        try: uid = int(parts[1])
+        except Exception: continue
+        if uid < 501 or uname.startswith("_") or uname in admins or uname in ("daemon", "nobody"):
+            continue
+        rc = subprocess.call(["dseditgroup", "-o", "checkmember", "-m", uname, "admin"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if rc == 0:
+            continue
+        fn = ""
+        try:
+            rn = subprocess.check_output(["dscl", ".", "-read", f"/Users/{uname}", "RealName"], text=True, stderr=subprocess.DEVNULL)
+            rn_lines = [l.strip() for l in rn.splitlines() if l.strip() and not l.strip().startswith("RealName:")]
+            if rn_lines: fn = rn_lines[0]
+        except Exception:
+            pass
+        users.append({"username": uname, "fullName": fn, "uid": uid})
+except Exception:
+    pass
+print("__VITRINE_JSON__")
+print(json.dumps(users))
+print("__VITRINE_END__")
+PY`;
+  } else {
+    cmd = `python3 - <<'PY'
+import grp, json, pwd
+admin_gids = set([0])
+admin_users = set(["root", "nobody", "nfsnobody"])
+for gname in ("sudo", "wheel", "admin", "root"):
+    try:
+        gr = grp.getgrnam(gname)
+        admin_gids.add(gr.gr_gid)
+        for m in gr.gr_mem:
+            admin_users.add(m)
+    except KeyError:
+        pass
+users = []
+for p in pwd.getpwall():
+    if p.pw_uid < 1000 or p.pw_uid >= 65534:
+        continue
+    if p.pw_name in admin_users or p.pw_gid in admin_gids:
+        continue
+    sh = (p.pw_shell or "").strip()
+    if sh.endswith("/nologin") or sh.endswith("/false") or sh.endswith("/sync"):
+        continue
+    gecos = (p.pw_gecos or "").split(",")[0].strip()
+    users.append({"username": p.pw_name, "fullName": gecos, "uid": p.pw_uid})
+print("__VITRINE_JSON__")
+print(json.dumps(users))
+print("__VITRINE_END__")
+PY`;
+  }
+
+  const res = await deviceExecutor.executeCommandOnNode(deviceId, cmd, {
+    runAs: 'system',
+    shell: osFamily === 'windows' ? 'powershell' : 'bash',
+    timeoutMs: 12_000,
+    noQueue: true
+  });
+
+  if (!res.live || res.exitCode !== 0) {
+    return {
+      users: [],
+      error: res.output || 'Unable to query local accounts on endpoint.'
+    };
+  }
+
+  const parsed = extractJsonBetweenMarkers(res.output);
+  const arr = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' ? [parsed] : [];
+  const users: EligibleJitUser[] = [];
+  const seen = new Set<string>();
+
+  for (const item of arr) {
+    if (!item || typeof item !== 'object') continue;
+    const uname = String((item as any).username || '').trim();
+    if (!uname || FORBIDDEN_JIT_ACCOUNTS.has(uname.toLowerCase())) continue;
+    const lower = uname.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    const fullName = typeof (item as any).fullName === 'string' && (item as any).fullName.trim()
+      ? (item as any).fullName.trim().slice(0, 120)
+      : undefined;
+    const uid = Number.isInteger(Number((item as any).uid)) ? Number((item as any).uid) : undefined;
+    users.push({
+      username: uname,
+      ...(fullName ? { fullName } : {}),
+      ...(uid !== undefined ? { uid } : {})
+    });
+  }
+
+  users.sort((a, b) => a.username.localeCompare(b.username));
+  return { users };
 }

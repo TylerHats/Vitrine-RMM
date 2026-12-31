@@ -678,6 +678,250 @@ inline bool isPosixSessionLockedOrLogin() {
 #endif
 }
 
+inline std::string sanitizeAttachmentFilename(const std::string& raw) {
+  std::string base = raw;
+  size_t sl = base.find_last_of("/\\");
+  if (sl != std::string::npos) base = base.substr(sl + 1);
+  std::string out;
+  out.reserve(std::min<size_t>(base.size(), 80));
+  for (char c : base) {
+    unsigned char uc = static_cast<unsigned char>(c);
+    if (std::isalnum(uc) || c == '.' || c == '_' || c == '-') {
+      out.push_back(c);
+      if (out.size() >= 80) break;
+    } else if (c == ' ') {
+      out.push_back('_');
+      if (out.size() >= 80) break;
+    }
+  }
+  while (!out.empty() && out.front() == '.') out.erase(out.begin());
+  return out.empty() ? "attachment.bin" : out;
+}
+
+inline std::string ensureChatAttachmentsDir(const std::string& trayDir, bool isQs, const PosixGuiSession* guiSess) {
+  std::string attDir = trayDir + "/attachments";
+  ensureDir(attDir, isQs ? 0700 : 0755);
+  struct stat st{};
+  int fd = openVerifiedDirFd(attDir, &st);
+  if (fd < 0) return "";
+  if (!isQs && ::geteuid() == 0) {
+    if (guiSess && guiSess->uid != 0) {
+      ::fchown(fd, guiSess->uid, guiSess->gid);
+    }
+    ::fchmod(fd, 0775);
+  } else {
+    ::fchmod(fd, 0700);
+  }
+  ::close(fd);
+  return attDir;
+}
+
+inline void writeTechTypingFile(
+    const std::string& trayDir,
+    bool active,
+    const std::string& sender,
+    int64_t ttlMs,
+    bool headlessMode) {
+#ifdef VITRINE_HEADLESS_ONLY
+  (void)trayDir; (void)active; (void)sender; (void)ttlMs; (void)headlessMode;
+  return;
+#else
+  if (headlessMode || trayDir.empty()) return;
+  bool isQs = isQuickSupportBaseDir(trayDir) || (::geteuid() != 0);
+  ensureDir(trayDir, isQs ? 0700 : 0755);
+  int64_t nowMs = static_cast<int64_t>(std::time(nullptr)) * 1000LL;
+  int64_t expMs = active ? (nowMs + std::max<int64_t>(1000, std::min<int64_t>(15000, ttlMs))) : 0;
+  std::ostringstream js;
+  js << "{\"active\":" << (active ? "true" : "false")
+     << ",\"sender\":\"" << jsonEscape(sender.empty() ? "IT Support" : sender) << "\""
+     << ",\"expiresAtMs\":" << expMs << "}";
+  writeTextFileAtomic(trayDir + "/tech-typing.json", js.str(), isQs ? 0600 : 0644);
+#endif
+}
+
+inline void appendChatHistoryEntry(
+    const std::string& trayDir,
+    const JsonVal& entry,
+    bool headlessMode) {
+#ifdef VITRINE_HEADLESS_ONLY
+  (void)trayDir; (void)entry; (void)headlessMode;
+  return;
+#else
+  if (headlessMode || trayDir.empty() || entry.type != JsonVal::J_OBJ) return;
+  static std::mutex histMtx;
+  std::lock_guard<std::mutex> lk(histMtx);
+  bool isQs = isQuickSupportBaseDir(trayDir) || (::geteuid() != 0);
+  ensureDir(trayDir, isQs ? 0700 : 0755);
+  std::string histPath = trayDir + "/chat-history.json";
+  JsonVal arr;
+  if (!parseJson(readTextFile(histPath), arr) || arr.type != JsonVal::J_ARR) {
+    arr = JsonVal{};
+    arr.type = JsonVal::J_ARR;
+  }
+  std::string eid = entry.getStr("id");
+  if (!eid.empty()) {
+    for (auto& existing : arr.arrVal) {
+      if (existing.type == JsonVal::J_OBJ && existing.getStr("id") == eid) {
+        existing = entry;
+        writeTextFileAtomic(histPath, serializeJson(arr), isQs ? 0600 : 0644);
+        return;
+      }
+    }
+  }
+  arr.arrVal.push_back(entry);
+  if (arr.arrVal.size() > 100) {
+    arr.arrVal.erase(arr.arrVal.begin(), arr.arrVal.begin() + static_cast<ptrdiff_t>(arr.arrVal.size() - 100));
+  }
+  writeTextFileAtomic(histPath, serializeJson(arr), isQs ? 0600 : 0644);
+#endif
+}
+
+inline bool downloadChatAttachmentIfNeeded(
+    const std::string& trayDir,
+    const std::string& srvUrl,
+    const std::string& token,
+    const std::string& deviceId,
+    bool allowSelfSigned,
+    JsonVal& attObj,
+    bool headlessMode) {
+#ifdef VITRINE_HEADLESS_ONLY
+  (void)trayDir; (void)srvUrl; (void)token; (void)deviceId; (void)allowSelfSigned; (void)attObj; (void)headlessMode;
+  return false;
+#else
+  if (headlessMode || trayDir.empty() || srvUrl.empty() || token.empty() || attObj.type != JsonVal::J_OBJ) return false;
+  std::string attId = sanitizeId(attObj.getStr("id"), "", 64);
+  std::string attName = sanitizeAttachmentFilename(attObj.getStr("name", "attachment.bin"));
+  std::string relUrl = trimStr(attObj.getStr("url"));
+  if (relUrl.empty() && !attId.empty() && !deviceId.empty()) {
+    relUrl = "/api/devices/" + urlEncodeParam(deviceId) + "/chat/attachments/" + urlEncodeParam(attId);
+  }
+  if (relUrl.empty() || relUrl[0] != '/' || relUrl.find("..") != std::string::npos) return false;
+  bool isQs = isQuickSupportBaseDir(trayDir) || (::geteuid() != 0);
+  PosixGuiSession guiSess;
+  bool hasGui = resolveActiveGuiSession(guiSess);
+  std::string attDir = ensureChatAttachmentsDir(trayDir, isQs, hasGui ? &guiSess : nullptr);
+  if (attDir.empty()) return false;
+  std::string prefix = attId.empty() ? std::to_string(static_cast<long long>(std::time(nullptr))) : attId;
+  std::string localPath = attDir + "/" + prefix + "-" + attName;
+  struct stat existingSt{};
+  if (::lstat(localPath.c_str(), &existingSt) == 0 && S_ISREG(existingSt.st_mode) && existingSt.st_size > 0) {
+    JsonVal lp; lp.type = JsonVal::J_STR; lp.strVal = localPath;
+    attObj.setObj("localPath", std::move(lp));
+    return true;
+  }
+  HttpResponse resp = httpGetBinary(srvUrl + relUrl, {{"x-vitrine-agent-token", token}}, allowSelfSigned, 25000);
+  if (resp.statusCode >= 200 && resp.statusCode < 300 && !resp.body.empty() && resp.body.size() <= 25u * 1024u * 1024u) {
+    if (writeTextFileAtomic(localPath, resp.body, isQs ? 0600 : 0644)) {
+      if (!isQs && ::geteuid() == 0 && hasGui && guiSess.uid != 0) {
+        (void)::chown(localPath.c_str(), guiSess.uid, guiSess.gid);
+      }
+      JsonVal lp; lp.type = JsonVal::J_STR; lp.strVal = localPath;
+      attObj.setObj("localPath", std::move(lp));
+      return true;
+    }
+  }
+  return false;
+#endif
+}
+
+inline void handleInboundChatMessage(
+    const std::string& trayDir,
+    const std::string& srvUrl,
+    const std::string& token,
+    const std::string& deviceId,
+    bool allowSelfSigned,
+    bool headlessMode,
+    std::atomic<uint64_t>& traySeq,
+    const JsonVal& chatMsg) {
+#ifdef VITRINE_HEADLESS_ONLY
+  (void)trayDir; (void)srvUrl; (void)token; (void)deviceId; (void)allowSelfSigned; (void)headlessMode; (void)traySeq; (void)chatMsg;
+  return;
+#else
+  if (headlessMode || trayDir.empty() || chatMsg.type != JsonVal::J_OBJ) return;
+  std::string msg = trimStr(chatMsg.getStr("message"));
+  const JsonVal* attPtr = chatMsg.get("attachment");
+  if (msg.empty() && (!attPtr || attPtr->type != JsonVal::J_OBJ)) return;
+  std::string sender = chatMsg.getStr("sender", "IT Support");
+  std::string id = chatMsg.getStr("id");
+  if (id.empty()) id = "chat-" + std::to_string(static_cast<long long>(std::time(nullptr))) + "-" + std::to_string(traySeq.load() + 1);
+  std::string createdAt = chatMsg.getStr("createdAt", chatMsg.getStr("created_at"));
+  if (createdAt.empty()) {
+    time_t nowT = std::time(nullptr);
+    struct tm tmUtc{};
+    ::gmtime_r(&nowT, &tmUtc);
+    char tbuf[64]{};
+    std::snprintf(tbuf, sizeof(tbuf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                  tmUtc.tm_year + 1900, tmUtc.tm_mon + 1, tmUtc.tm_mday,
+                  tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
+    createdAt = tbuf;
+  }
+
+  JsonVal entry;
+  entry.type = JsonVal::J_OBJ;
+  auto setStr = [&](JsonVal& obj, const std::string& k, const std::string& v) {
+    JsonVal sv; sv.type = JsonVal::J_STR; sv.strVal = v; obj.setObj(k, std::move(sv));
+  };
+  setStr(entry, "id", id);
+  setStr(entry, "sender", sender);
+  setStr(entry, "senderRole", chatMsg.getStr("senderRole", "technician"));
+  setStr(entry, "message", msg);
+  setStr(entry, "createdAt", createdAt);
+  if (attPtr && attPtr->type == JsonVal::J_OBJ) {
+    JsonVal attCopy = *attPtr;
+    downloadChatAttachmentIfNeeded(trayDir, srvUrl, token, deviceId, allowSelfSigned, attCopy, headlessMode);
+    entry.setObj("attachment", std::move(attCopy));
+  }
+
+  writeTechTypingFile(trayDir, false, sender, 0, headlessMode);
+  appendChatHistoryEntry(trayDir, entry, headlessMode);
+
+  JsonVal inboxItem = entry;
+  setStr(inboxItem, "type", "chat_message");
+  setStr(inboxItem, "title", "Message from " + sender);
+  enqueueTrayInboxItem(trayDir, ++traySeq, serializeJson(inboxItem), headlessMode);
+#endif
+}
+
+inline void syncChatHistoryFromServer(
+    const std::string& trayDir,
+    const std::string& srvUrl,
+    const std::string& token,
+    const std::string& deviceId,
+    bool allowSelfSigned,
+    bool headlessMode) {
+#ifdef VITRINE_HEADLESS_ONLY
+  (void)trayDir; (void)srvUrl; (void)token; (void)deviceId; (void)allowSelfSigned; (void)headlessMode;
+  return;
+#else
+  if (headlessMode || trayDir.empty() || srvUrl.empty() || token.empty() || deviceId.empty()) return;
+  HttpResponse resp = httpGetBinary(
+      srvUrl + "/api/agent/chat?deviceId=" + urlEncodeParam(deviceId),
+      {{"x-vitrine-agent-token", token}},
+      allowSelfSigned,
+      10000);
+  if (resp.statusCode < 200 || resp.statusCode >= 300 || resp.body.empty()) return;
+  JsonVal parsed;
+  if (!parseJson(resp.body, parsed)) return;
+  const JsonVal* arrPtr = nullptr;
+  if (parsed.type == JsonVal::J_ARR) arrPtr = &parsed;
+  else if (parsed.type == JsonVal::J_OBJ) arrPtr = parsed.get("messages");
+  if (!arrPtr || arrPtr->type != JsonVal::J_ARR) return;
+
+  for (const auto& m : arrPtr->arrVal) {
+    if (m.type != JsonVal::J_OBJ) continue;
+    JsonVal norm = m;
+    if (const JsonVal* sr = m.get("sender_role"); sr && !m.get("senderRole")) norm.setObj("senderRole", *sr);
+    if (const JsonVal* ca = m.get("created_at"); ca && !m.get("createdAt")) norm.setObj("createdAt", *ca);
+    if (const JsonVal* att = m.get("attachment"); att && att->type == JsonVal::J_OBJ) {
+      JsonVal attCopy = *att;
+      downloadChatAttachmentIfNeeded(trayDir, srvUrl, token, deviceId, allowSelfSigned, attCopy, headlessMode);
+      norm.setObj("attachment", std::move(attCopy));
+    }
+    appendChatHistoryEntry(trayDir, norm, headlessMode);
+  }
+#endif
+}
+
 inline void flushTrayOutbox(
     const std::string& trayDir,
     const std::string& srvUrl,
@@ -698,6 +942,7 @@ inline void flushTrayOutbox(
 
   std::string outboxDir = trayDir + "/outbox";
   ensureUserOwnedOutboxDir(outboxDir, isQs, hasGui ? &guiSess : nullptr);
+  ensureChatAttachmentsDir(trayDir, isQs, hasGui ? &guiSess : nullptr);
 
   int dirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
 #ifdef O_CLOEXEC
@@ -716,6 +961,38 @@ inline void flushTrayOutbox(
   if (!d) {
     ::close(dirFd);
     return;
+  }
+
+  // Process atomic live typing-preview file if present
+  {
+    int tpFlags = O_RDONLY | O_NOFOLLOW;
+#ifdef O_CLOEXEC
+    tpFlags |= O_CLOEXEC;
+#endif
+    int tpFd = ::openat(dirFd, "typing-preview.json", tpFlags);
+    if (tpFd >= 0) {
+      std::string tpRaw;
+      bool okTp = readOutboxFdSafe(tpFd, tpRaw, true, allowedUid);
+      ::unlinkat(dirFd, "typing-preview.json", 0);
+      JsonVal tpItem;
+      if (okTp && parseJson(tpRaw, tpItem) && tpItem.type == JsonVal::J_OBJ) {
+        std::string tpSender = trimStr(tpItem.getStr("sender", "Desktop User"));
+        std::string tpText = tpItem.getStr("text");
+        if (tpText.size() > 1000) tpText.resize(1000);
+        bool tpActive = tpItem.getBool("active", !tpText.empty());
+        if (ws && ws->connected.load()) {
+          ws->sendText("{\"type\":\"chat_typing_preview\",\"sender\":\"" + jsonEscape(tpSender) +
+                       "\",\"text\":\"" + jsonEscape(tpText) +
+                       "\",\"active\":" + (tpActive ? "true" : "false") + "}");
+        } else if (!srvUrl.empty() && !token.empty() && !deviceId.empty()) {
+          std::string body = "{\"deviceId\":\"" + jsonEscape(deviceId) +
+                             "\",\"sender\":\"" + jsonEscape(tpSender) +
+                             "\",\"text\":\"" + jsonEscape(tpText) +
+                             "\",\"active\":" + (tpActive ? "true" : "false") + "}";
+          httpPostJson(srvUrl + "/api/agent/chat/typing-preview", body, {{"x-vitrine-agent-token", token}}, allowSelfSigned, 4000);
+        }
+      }
+    }
   }
 
   std::vector<std::string> files;
@@ -792,16 +1069,139 @@ inline void flushTrayOutbox(
           {{"Content-Type", "application/json"}, {"x-vitrine-agent-token", token}},
           allowSelfSigned,
           8000);
+    } else if (act == "chat_typing_preview") {
+      std::string tpSender = trimStr(item.getStr("sender", "Desktop User"));
+      std::string tpText = item.getStr("text");
+      if (tpText.size() > 1000) tpText.resize(1000);
+      bool tpActive = item.getBool("active", !tpText.empty());
+      if (ws && ws->connected.load()) {
+        ws->sendText("{\"type\":\"chat_typing_preview\",\"sender\":\"" + jsonEscape(tpSender) +
+                     "\",\"text\":\"" + jsonEscape(tpText) +
+                     "\",\"active\":" + (tpActive ? "true" : "false") + "}");
+      } else if (!srvUrl.empty() && !token.empty() && !deviceId.empty()) {
+        std::string body = "{\"deviceId\":\"" + jsonEscape(deviceId) +
+                           "\",\"sender\":\"" + jsonEscape(tpSender) +
+                           "\",\"text\":\"" + jsonEscape(tpText) +
+                           "\",\"active\":" + (tpActive ? "true" : "false") + "}";
+        httpPostJson(srvUrl + "/api/agent/chat/typing-preview", body, {{"x-vitrine-agent-token", token}}, allowSelfSigned, 4000);
+      }
+    } else if (act == "chat_sync" && !srvUrl.empty() && !token.empty()) {
+      syncChatHistoryFromServer(trayDir, srvUrl, token, deviceId, allowSelfSigned, headlessMode);
     } else if (act == "chat" && !srvUrl.empty() && !token.empty()) {
       std::string msg = trimStr(item.getStr("message"));
       std::string sender = trimStr(item.getStr("sender", "Desktop User"));
-      if (msg.empty()) continue;
+      std::string attPath = trimStr(item.getStr("attachmentPath"));
+      std::string attName = sanitizeAttachmentFilename(item.getStr("attachmentName", attPath));
+      std::string attMime = trimStr(item.getStr("attachmentMime", "application/octet-stream"));
+      std::string attKind = trimStr(item.getStr("attachmentKind", "file"));
+      bool deleteAfter = item.getBool("deleteAttachmentAfterSend", false);
+      if (msg.empty() && attPath.empty()) continue;
+
+      std::string attBytes;
+      bool hasAttachment = false;
+      std::string attDir = trayDir + "/attachments";
+      if (!attPath.empty()) {
+        // Restrict outbox attachment reads strictly inside trayDir/attachments or trayDir/outbox
+        bool allowedPath = (attPath.rfind(attDir + "/", 0) == 0 || attPath.rfind(outboxDir + "/", 0) == 0) &&
+                           attPath.find("..") == std::string::npos;
+        if (allowedPath) {
+          int afd = ::open(attPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+          if (afd >= 0) {
+            struct stat ast{};
+            if (::fstat(afd, &ast) == 0 && S_ISREG(ast.st_mode) && ast.st_size > 0 &&
+                static_cast<uint64_t>(ast.st_size) <= 25ULL * 1024ULL * 1024ULL) {
+              attBytes.resize(static_cast<size_t>(ast.st_size));
+              size_t off = 0;
+              while (off < attBytes.size()) {
+                ssize_t r = ::read(afd, &attBytes[off], attBytes.size() - off);
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) break;
+                off += static_cast<size_t>(r);
+              }
+              attBytes.resize(off);
+              hasAttachment = !attBytes.empty();
+            }
+            ::close(afd);
+          }
+          if (deleteAfter && attPath.rfind(outboxDir + "/", 0) == 0) {
+            ::unlink(attPath.c_str());
+          }
+        }
+      }
+
       if (ws && ws->connected.load()) {
+        ws->sendText("{\"type\":\"chat_typing_preview\",\"sender\":\"" + jsonEscape(sender) +
+                     "\",\"text\":\"\",\"active\":false}");
+      }
+
+      std::string clientId = trimStr(item.getStr("clientId"));
+      std::string localId = clientId;
+      if (localId.empty()) localId = "local-" + std::to_string(static_cast<long long>(std::time(nullptr))) + "-" + std::to_string(files.size());
+      std::string serverAttJson;
+      if (hasAttachment) {
+        std::string b64 = base64Encode(reinterpret_cast<const uint8_t*>(attBytes.data()), attBytes.size());
+        std::ostringstream body;
+        body << "{\"deviceId\":\"" << jsonEscape(deviceId) << "\""
+             << ",\"sender\":\"" << jsonEscape(sender) << "\""
+             << ",\"message\":\"" << jsonEscape(msg.empty() ? ("[Attachment: " + attName + "]") : msg) << "\""
+             << ",\"attachment\":{\"name\":\"" << jsonEscape(attName) << "\""
+             << ",\"mime\":\"" << jsonEscape(attMime) << "\""
+             << ",\"kind\":\"" << jsonEscape(attKind) << "\""
+             << ",\"size\":" << attBytes.size()
+             << ",\"dataB64\":\"" << b64 << "\"}}";
+        HttpResponse hr = httpPostJson(srvUrl + "/api/agent/chat", body.str(), {{"x-vitrine-agent-token", token}}, allowSelfSigned, 30000);
+        JsonVal hrJson;
+        if (hr.statusCode >= 200 && hr.statusCode < 300 && parseJson(hr.body, hrJson)) {
+          if (!hrJson.getStr("id").empty()) localId = hrJson.getStr("id");
+          if (const JsonVal* ap = hrJson.get("attachment"); ap && ap->type == JsonVal::J_OBJ) {
+            serverAttJson = serializeJson(*ap);
+          }
+        }
+      } else if (ws && ws->connected.load()) {
         ws->sendText("{\"type\":\"chat\",\"sender\":\"" + jsonEscape(sender) + "\",\"message\":\"" + jsonEscape(msg) + "\"}");
       } else {
         std::string body = "{\"deviceId\":\"" + jsonEscape(deviceId) + "\",\"sender\":\"" + jsonEscape(sender) + "\",\"message\":\"" + jsonEscape(msg) + "\"}";
-        httpPostJson(srvUrl + "/api/agent/chat", body, {{"x-vitrine-agent-token", token}}, allowSelfSigned, 8000);
+        HttpResponse hr = httpPostJson(srvUrl + "/api/agent/chat", body, {{"x-vitrine-agent-token", token}}, allowSelfSigned, 8000);
+        JsonVal hrJson;
+        if (hr.statusCode >= 200 && hr.statusCode < 300 && parseJson(hr.body, hrJson) && !hrJson.getStr("id").empty()) {
+          localId = hrJson.getStr("id");
+        }
       }
+
+      JsonVal histEntry;
+      histEntry.type = JsonVal::J_OBJ;
+      auto setS = [&](JsonVal& obj, const std::string& k, const std::string& v) {
+        JsonVal sv; sv.type = JsonVal::J_STR; sv.strVal = v; obj.setObj(k, std::move(sv));
+      };
+      setS(histEntry, "id", localId);
+      if (!clientId.empty()) setS(histEntry, "clientId", clientId);
+      setS(histEntry, "sender", sender);
+      setS(histEntry, "senderRole", "end_user");
+      setS(histEntry, "message", msg.empty() && hasAttachment ? ("[Attachment: " + attName + "]") : msg);
+      time_t nowT = std::time(nullptr);
+      struct tm tmUtc{};
+      ::gmtime_r(&nowT, &tmUtc);
+      char tbuf[64]{};
+      std::snprintf(tbuf, sizeof(tbuf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                    tmUtc.tm_year + 1900, tmUtc.tm_mon + 1, tmUtc.tm_mday,
+                    tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
+      setS(histEntry, "createdAt", tbuf);
+      if (hasAttachment) {
+        JsonVal attObj;
+        if (!serverAttJson.empty() && parseJson(serverAttJson, attObj) && attObj.type == JsonVal::J_OBJ) {
+          // keep server fields
+        } else {
+          attObj.type = JsonVal::J_OBJ;
+          setS(attObj, "name", attName);
+          setS(attObj, "mime", attMime);
+          setS(attObj, "kind", attKind);
+          JsonVal szv; szv.type = JsonVal::J_NUM; szv.numVal = static_cast<double>(attBytes.size());
+          attObj.setObj("size", std::move(szv));
+        }
+        setS(attObj, "localPath", attPath);
+        histEntry.setObj("attachment", std::move(attObj));
+      }
+      appendChatHistoryEntry(trayDir, histEntry, headlessMode);
     }
   }
   ::closedir(d);
@@ -2802,10 +3202,15 @@ inline bool executeAgentTask(
     return true;
   }
 
-  if (ttype == "script" || ttype == "run_script" || ttype == "patch_scan" ||
+  if (ttype == "script" || ttype == "run_script" || ttype == "enable_wol" || ttype == "patch_scan" ||
       ttype == "patch_install" || ttype == "software_deploy" || ttype == "backup_job") {
     std::string code = payload.getStr("code");
     if (code.empty()) code = payload.getStr("command");
+    if (code.empty() && ttype == "enable_wol") {
+      sendTaskResult(srvUrl, token, deviceId, taskId, 1, "", "Missing Wake-on-LAN configuration command",
+          payload.getStr("backupJobId"), allowSelfSigned, ws);
+      return true;
+    }
     if (code.empty()) code = resolveDefaultPkgTaskCmd(ttype, payload);
     if (code.empty()) {
       sendTaskResult(srvUrl, token, deviceId, taskId, 1, "", "Invalid package identifier",

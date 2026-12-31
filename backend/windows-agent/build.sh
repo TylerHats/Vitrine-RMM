@@ -220,7 +220,7 @@ build_target "vitrine-companion-template.exe" "vitrine-companion.cpp" "vitrine-c
   -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lwtsapi32 -lshell32 -luser32 -lgdi32 -lbcrypt
 
 build_target "vitrine-tray-template.exe" "vitrine-tray.cpp" "vitrine-tray.rc" \
-  -lwinhttp -ladvapi32 -liphlpapi -lws2_32 -lshell32 -luser32 -lgdi32 -lole32 -lgdiplus
+  -lwinhttp -ladvapi32 -liphlpapi -lws2_32 -lshell32 -luser32 -lgdi32 -lole32 -lgdiplus -lcomdlg32
 
 build_target "vitrine-installer-template.exe" "vitrine-installer.cpp" "vitrine-installer.rc" \
   -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lcomctl32 -lshell32 -luser32 -lgdi32 -lbcrypt
@@ -230,6 +230,6 @@ build_target "vitrine-companion-setup-template.exe" "vitrine-installer.cpp" "vit
 
 # QuickSupport is one program: the launcher/toolbar plus the companion and tray code built in.
 build_target "vitrine-quicksupport-template.exe" "vitrine-quicksupport.cpp qs-embed-companion.cpp qs-embed-tray.cpp" "vitrine-quicksupport.rc" \
-  -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lwtsapi32 -lcomctl32 -lshell32 -luser32 -lgdi32 -lole32 -lgdiplus -lbcrypt
+  -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lwtsapi32 -lcomctl32 -lshell32 -luser32 -lgdi32 -lole32 -lgdiplus -lcomdlg32 -lbcrypt
 
 echo "[OK] Built all 5 native Windows PE templates in $OUT_DIR"

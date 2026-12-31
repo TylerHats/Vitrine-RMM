@@ -210,17 +210,25 @@ export function sanitizeSettingsRowForResponse(row: any): any {
     'warranty_dell_client_secret_encrypted',
     'warranty_lenovo_api_key_encrypted',
     'warranty_hp_api_key_encrypted',
-    'warranty_hp_api_secret_encrypted'
+    'warranty_hp_api_secret_encrypted',
+    'warranty_ms_client_secret_encrypted',
+    'cve_nvd_api_key_encrypted'
   ];
   for (const col of secretCols) {
     copy[col] = maskSecretValue(copy[col]);
   }
   copy.has_amt_mps_tls_key = Boolean(row.amt_mps_tls_key_encrypted && String(row.amt_mps_tls_key_encrypted).trim() !== '');
+  copy.cve_nvd_api_key_configured = Boolean(row.cve_nvd_api_key_encrypted && String(row.cve_nvd_api_key_encrypted).trim() !== '');
+  copy.warranty_ms_configured = Boolean(
+    row.warranty_ms_tenant_id && row.warranty_ms_client_id && row.warranty_ms_client_secret_encrypted
+  );
   delete copy.amt_mps_tls_key_encrypted;
   delete copy.warranty_dell_client_secret_encrypted;
   delete copy.warranty_lenovo_api_key_encrypted;
   delete copy.warranty_hp_api_key_encrypted;
   delete copy.warranty_hp_api_secret_encrypted;
+  delete copy.warranty_ms_client_secret_encrypted;
+  delete copy.cve_nvd_api_key_encrypted;
   const warrantySummary = getWarrantyApiConfigurationSummary();
   Object.assign(copy, warrantySummary);
   copy.warranty_dell_configured = warrantySummary.dellConfigured;
@@ -964,7 +972,35 @@ export function checkGlobalApiRateLimit(params: {
   return { ...checkRateLimit(bucket, limit, windowMs), bucket };
 }
 
+export function applyStrictNoCacheHeaders(reply: FastifyReply): void {
+  const existingCc = String(reply.getHeader('cache-control') || '');
+  const contentDisp = String(reply.getHeader('content-disposition') || '');
+  const isAttachmentOrNoTransform =
+    contentDisp.length > 0 || /\bno-transform\b/i.test(existingCc);
+
+  if (isAttachmentOrNoTransform) {
+    if (!/\bno-transform\b/i.test(existingCc)) {
+      reply.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, no-transform');
+    } else if (!/\bno-store\b/i.test(existingCc) && !/\bno-cache\b/i.test(existingCc)) {
+      reply.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, no-transform');
+    }
+    return;
+  }
+
+  reply.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  reply.header('Pragma', 'no-cache');
+  reply.header('Expires', '0');
+}
+
 export function registerGlobalAuthHook(server: FastifyInstance): void {
+  server.addHook('onSend', (_request, reply, payload, done) => {
+    try {
+      applyStrictNoCacheHeaders(reply);
+    } catch {
+      // Never block response delivery if header serialization throws
+    }
+    done(null, payload);
+  });
   configureRateLimitKeyResolvers({
     resolveVerifiedAgentDeviceId: (rawToken: string) => {
       const tok = String(rawToken || '').trim();
@@ -1029,6 +1065,14 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       request.auth = extractAuthContext(request);
     }
 
+    const hasAgentTokenHeader =
+      typeof request.headers['x-vitrine-agent-token'] === 'string' &&
+      request.headers['x-vitrine-agent-token'].trim().length > 0;
+    const isAgentChatAttachmentRequest =
+      (request.method === 'GET' || request.method === 'HEAD') &&
+      hasAgentTokenHeader &&
+      /^\/api\/devices\/[^/]+\/chat\/attachments\/[^/]+$/.test(pathname);
+
     // Explicitly scoped public or agent-token endpoints (each enforces its own token/rate-limit check inside its handler)
     const isPublicEndpoint =
       pathname === '/api/health' ||
@@ -1036,6 +1080,9 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       pathname === '/api/agent/consent-response' ||
       pathname === '/api/agent/checkin' ||
       pathname === '/api/agent/chat' ||
+      pathname === '/api/agent/chat/typing' ||
+      pathname === '/api/agent/chat/typing-preview' ||
+      pathname === '/api/agent/codec-pack' ||
       pathname === '/api/agent/binary' ||
       pathname === '/api/agent/quicksupport/promote' ||
       pathname === '/api/agent/ota-manifest' ||
@@ -1043,6 +1090,7 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       pathname === '/api/agent/banner-ack' ||
       pathname === '/api/agent/filevault-escrow' ||
       pathname === '/api/agent/laps-escrow' ||
+      isAgentChatAttachmentRequest ||
       /^\/api\/agent\/tasks\/[^/]+\/result$/.test(pathname) ||
       /^\/api\/software-packages\/[^/]+\/download$/.test(pathname) ||
       /^\/api\/hold-themes\/media\/[^/]+$/.test(pathname) ||

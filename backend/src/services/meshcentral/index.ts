@@ -527,6 +527,10 @@ export class MeshCentralBridge {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private configEpoch = 0;
+  private onlineMeshNodeIds = new Set<string>();
+  private migrationMonitorTimer: ReturnType<typeof setInterval> | null = null;
+  private processingQueueDevices = new Set<string>();
+  private lastServerUrlHint: string | undefined = undefined;
   private pendingCmdWaiters = new Map<
     string,
     {
@@ -540,7 +544,38 @@ export class MeshCentralBridge {
   private connectWaiters: Array<{ resolve: (ok: boolean) => void; timer: ReturnType<typeof setTimeout> }> = [];
 
   constructor() {
-    // Migration-only: never open a MeshCentral WebSocket on server startup.
+    // Migration-only on boot unless pending queued migrations exist in DB
+    if (process.env.NODE_ENV !== 'test') {
+      const t = setTimeout(() => {
+        try {
+          this.start();
+        } catch {}
+      }, 1500);
+      if (typeof t.unref === 'function') t.unref();
+    }
+  }
+
+  public start(): void {
+    this.recoverStaleMigrationQueue();
+  }
+
+  public recoverStaleMigrationQueue(): void {
+    try {
+      db.prepare(
+        `UPDATE mesh_migration_queue
+         SET status = 'pending_online',
+             updated_at = CURRENT_TIMESTAMP
+         WHERE status = 'deploying'`
+      ).run();
+      const pending = db
+        .prepare("SELECT 1 FROM mesh_migration_queue WHERE status = 'pending_online' LIMIT 1")
+        .get();
+      if (pending) {
+        this.ensureMigrationQueueMonitor();
+      }
+    } catch {
+      // Ignore if DB is not initialized yet
+    }
   }
 
   private closeExistingSocket() {
@@ -581,8 +616,329 @@ export class MeshCentralBridge {
     this.connectedServerUrl = null;
     this.lastConnectionError = null;
     this.reconnectAttempts = 0;
+    this.onlineMeshNodeIds.clear();
+    this.stopMigrationQueueMonitor();
     this.closeExistingSocket();
     this.resolveConnectWaiters(false);
+  }
+
+  public stopMigrationQueueMonitor(): void {
+    if (this.migrationMonitorTimer) {
+      clearInterval(this.migrationMonitorTimer);
+      this.migrationMonitorTimer = null;
+    }
+  }
+
+  public ensureMigrationQueueMonitor(): void {
+    if (this.migrationMonitorTimer || process.env.NODE_ENV === 'test') return;
+    this.migrationMonitorTimer = setInterval(() => {
+      void this.pollQueuedMigrationsTick();
+    }, 15_000);
+    if (typeof this.migrationMonitorTimer.unref === 'function') {
+      this.migrationMonitorTimer.unref();
+    }
+  }
+
+  private async pollQueuedMigrationsTick(): Promise<void> {
+    let pending: Array<{ device_id: string; mesh_node_id: string }> = [];
+    try {
+      pending = db
+        .prepare(
+          `SELECT q.device_id, q.mesh_node_id
+           FROM mesh_migration_queue q
+           JOIN devices d ON d.id = q.device_id
+           WHERE q.status = 'pending_online'
+             AND COALESCE(d.lifecycle_state, 'active') = 'active'
+           ORDER BY q.updated_at ASC
+           LIMIT 25`
+        )
+        .all() as Array<{ device_id: string; mesh_node_id: string }>;
+    } catch {
+      return;
+    }
+    if (pending.length === 0) {
+      this.stopMigrationQueueMonitor();
+      return;
+    }
+    if (!this.isConnected) {
+      if (!this.isConfigured) {
+        this.checkConfig();
+      }
+      return;
+    }
+    if (this.meshWs && this.meshWs.readyState === WebSocket.OPEN) {
+      try {
+        this.meshWs.send(JSON.stringify({ action: 'nodes' }));
+      } catch {}
+    }
+    await this.processQueuedMigrations();
+  }
+
+  public queueOfflineMigration(params: {
+    deviceId: string;
+    meshNodeId: string;
+    tenantId?: string | null;
+    createdBy?: string | null;
+    lastError?: string | null;
+    vitrineServerUrl?: string;
+  }): void {
+    if (params.vitrineServerUrl) {
+      this.lastServerUrlHint = params.vitrineServerUrl;
+    }
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO mesh_migration_queue (
+           device_id, mesh_node_id, tenant_id, status, attempts, last_error, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, 'pending_online', 0, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         ON CONFLICT(device_id) DO UPDATE SET
+           mesh_node_id = excluded.mesh_node_id,
+           tenant_id = COALESCE(excluded.tenant_id, mesh_migration_queue.tenant_id),
+           status = 'pending_online',
+           last_error = excluded.last_error,
+           updated_at = CURRENT_TIMESTAMP`
+      ).run(
+        params.deviceId,
+        params.meshNodeId,
+        params.tenantId || null,
+        params.lastError || null,
+        params.createdBy || null
+      );
+      db.prepare('UPDATE devices SET companion_deploy_pending = 1 WHERE id = ?').run(params.deviceId);
+    })();
+    this.ensureMigrationQueueMonitor();
+  }
+
+  public markMigrationCompleted(deviceId: string): void {
+    try {
+      db.transaction(() => {
+        db.prepare(
+          `UPDATE mesh_migration_queue
+           SET status = 'completed',
+               last_error = NULL,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE device_id = ? AND status IN ('pending_online', 'deploying')`
+        ).run(deviceId);
+        db.prepare('UPDATE devices SET companion_deploy_pending = 0 WHERE id = ?').run(deviceId);
+      })();
+    } catch {}
+  }
+
+  public listMigrationQueue(): Array<{
+    device_id: string;
+    mesh_node_id: string;
+    tenant_id: string | null;
+    hostname?: string;
+    os_type?: string;
+    status: string;
+    attempts: number;
+    last_attempt_at: string | null;
+    last_error: string | null;
+    created_by: string | null;
+    created_at: string;
+    updated_at: string;
+  }> {
+    return db
+      .prepare(
+        `SELECT q.*, d.hostname, d.os_type
+         FROM mesh_migration_queue q
+         LEFT JOIN devices d ON d.id = q.device_id
+         ORDER BY q.updated_at DESC
+         LIMIT 200`
+      )
+      .all() as any[];
+  }
+
+  public cancelQueuedMigration(deviceId: string): boolean {
+    let changed = false;
+    db.transaction(() => {
+      const res = db
+        .prepare(
+          `UPDATE mesh_migration_queue
+           SET status = 'cancelled',
+               updated_at = CURRENT_TIMESTAMP
+           WHERE device_id = ? AND status IN ('pending_online', 'deploying')`
+        )
+        .run(deviceId);
+      db.prepare('UPDATE devices SET companion_deploy_pending = 0 WHERE id = ?').run(deviceId);
+      changed = res.changes > 0;
+    })();
+    return changed;
+  }
+
+  public async processQueuedMigrationForDevice(
+    deviceId: string,
+    vitrineServerUrl?: string,
+    opts?: { bypassBackoff?: boolean }
+  ): Promise<{ processed: boolean; status: string; message?: string }> {
+    if (this.processingQueueDevices.has(deviceId)) {
+      return { processed: false, status: 'deploying' };
+    }
+    this.processingQueueDevices.add(deviceId);
+    try {
+      const row = db
+        .prepare(
+          `SELECT q.device_id, q.mesh_node_id, q.status, q.attempts, q.last_attempt_at,
+                  d.hostname, d.status AS device_status, d.companion_installed, d.lifecycle_state
+           FROM mesh_migration_queue q
+           JOIN devices d ON d.id = q.device_id
+           WHERE q.device_id = ?`
+        )
+        .get(deviceId) as any;
+      if (!row || row.status !== 'pending_online' || row.lifecycle_state === 'archived') {
+        return { processed: false, status: row?.status || 'none' };
+      }
+      if (Number(row.companion_installed || 0) === 1) {
+        this.markMigrationCompleted(deviceId);
+        return { processed: true, status: 'completed', message: 'Native agent already installed.' };
+      }
+      const meshNodeId = String(row.mesh_node_id || '');
+      const isOnline =
+        row.device_status === 'online' ||
+        row.device_status === 'isolated' ||
+        (meshNodeId && this.onlineMeshNodeIds.has(meshNodeId));
+      if (!isOnline) {
+        return { processed: false, status: 'pending_online' };
+      }
+
+      const prevAttempts = Number(row.attempts || 0);
+      if (!opts?.bypassBackoff && prevAttempts > 0 && row.last_attempt_at) {
+        const lastMs = Date.parse(String(row.last_attempt_at).includes('T') ? row.last_attempt_at : `${row.last_attempt_at.replace(' ', 'T')}Z`);
+        const backoffMs = Math.min(300_000, 15_000 * Math.pow(2, Math.min(4, prevAttempts - 1)));
+        if (Number.isFinite(lastMs) && Date.now() - lastMs < backoffMs) {
+          return { processed: false, status: 'pending_online' };
+        }
+      }
+
+      const nextAttempts = prevAttempts + 1;
+      const claimRes = db
+        .prepare(
+          `UPDATE mesh_migration_queue
+           SET status = 'deploying',
+               attempts = ?,
+               last_attempt_at = CURRENT_TIMESTAMP,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE device_id = ? AND status = 'pending_online'`
+        )
+        .run(nextAttempts, deviceId);
+      if (claimRes.changes === 0) {
+        return { processed: false, status: 'cancelled' };
+      }
+
+      const deployRes = await this.deployCompanionOverMesh(deviceId, vitrineServerUrl || this.lastServerUrlHint);
+      if (deployRes.dispatched) {
+        db.transaction(() => {
+          const upd = db
+            .prepare(
+              `UPDATE mesh_migration_queue
+               SET status = 'completed',
+                   last_error = NULL,
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE device_id = ? AND status = 'deploying'`
+            )
+            .run(deviceId);
+          if (upd.changes > 0) {
+            db.prepare('UPDATE devices SET companion_deploy_pending = 0 WHERE id = ?').run(deviceId);
+            db.prepare(
+              `INSERT INTO audit_logs (id, username, device_id, action, details)
+               VALUES (?, 'mesh-auto-push', ?, 'Queued Native Agent Push Dispatched', ?)`
+            ).run(
+              `aud-mpush-${crypto.randomUUID().slice(0, 8)}`,
+              deviceId,
+              `Automatically pushed native Vitrine agent to ${row.hostname || deviceId} upon coming online.`
+            );
+          }
+        })();
+        return { processed: true, status: 'completed', message: deployRes.output };
+      }
+
+      const terminalFail = !deployRes.queuedOffline && nextAttempts >= 5;
+      const nextStatus = terminalFail ? 'failed' : 'pending_online';
+      db.transaction(() => {
+        const upd = db
+          .prepare(
+            `UPDATE mesh_migration_queue
+             SET status = ?,
+                 last_error = ?,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE device_id = ? AND status = 'deploying'`
+          )
+          .run(nextStatus, String(deployRes.output || 'Push failed').slice(0, 500), deviceId);
+        if (upd.changes > 0 && terminalFail) {
+          db.prepare('UPDATE devices SET companion_deploy_pending = 0 WHERE id = ?').run(deviceId);
+        }
+      })();
+      return { processed: true, status: nextStatus, message: deployRes.output };
+    } finally {
+      this.processingQueueDevices.delete(deviceId);
+    }
+  }
+
+  public async processQueuedMigrations(vitrineServerUrl?: string): Promise<number> {
+    if (vitrineServerUrl) {
+      this.lastServerUrlHint = vitrineServerUrl;
+    }
+    const rows = db
+      .prepare(
+        `SELECT q.device_id, q.mesh_node_id, d.status AS device_status
+         FROM mesh_migration_queue q
+         JOIN devices d ON d.id = q.device_id
+         WHERE q.status = 'pending_online'
+           AND COALESCE(d.lifecycle_state, 'active') = 'active'
+         ORDER BY q.updated_at ASC
+         LIMIT 25`
+      )
+      .all() as Array<{ device_id: string; mesh_node_id: string; device_status: string }>;
+
+    let processedCount = 0;
+    for (const r of rows) {
+      const online =
+        r.device_status === 'online' ||
+        r.device_status === 'isolated' ||
+        this.onlineMeshNodeIds.has(String(r.mesh_node_id || ''));
+      if (!online) continue;
+      const res = await this.processQueuedMigrationForDevice(r.device_id, vitrineServerUrl);
+      if (res.processed) processedCount += 1;
+    }
+    return processedCount;
+  }
+
+  public isMeshNodeOnline(meshNodeId: string): boolean {
+    return this.onlineMeshNodeIds.has(meshNodeId);
+  }
+
+  public handleNodeOnlineStateChange(meshNodeId: string, online: boolean): void {
+    const cleanId = String(meshNodeId || '').trim();
+    if (!cleanId) return;
+    if (online) {
+      this.onlineMeshNodeIds.add(cleanId);
+      try {
+        db.prepare(
+          `UPDATE devices
+           SET status = 'online', last_seen = CURRENT_TIMESTAMP
+           WHERE mesh_node_id = ? AND status = 'offline' AND COALESCE(companion_installed, 0) = 0`
+        ).run(cleanId);
+        const queued = db
+          .prepare(
+            `SELECT device_id FROM mesh_migration_queue
+             WHERE mesh_node_id = ? AND status = 'pending_online'`
+          )
+          .all(cleanId) as Array<{ device_id: string }>;
+        for (const q of queued) {
+          void this.processQueuedMigrationForDevice(q.device_id, undefined, { bypassBackoff: true });
+        }
+      } catch {}
+    } else {
+      this.onlineMeshNodeIds.delete(cleanId);
+      try {
+        db.prepare(
+          `UPDATE devices
+           SET status = 'offline'
+           WHERE mesh_node_id = ?
+             AND status IN ('online', 'isolated')
+             AND COALESCE(companion_installed, 0) = 0`
+        ).run(cleanId);
+      } catch {}
+    }
   }
 
   public getStatus() {
@@ -757,6 +1113,34 @@ export class MeshCentralBridge {
         this.resolveConnectWaiters(true);
       }
 
+      if (msg.action === 'nodes' && msg.nodes && typeof msg.nodes === 'object') {
+        for (const arr of Object.values(msg.nodes)) {
+          if (!Array.isArray(arr)) continue;
+          for (const n of arr as any[]) {
+            const nid = String(n?._id || '').trim();
+            if (!nid) continue;
+            const online = Boolean(n?.conn && (Number(n.conn) & 1) !== 0);
+            this.handleNodeOnlineStateChange(nid, online);
+          }
+        }
+      }
+
+      if (msg.action === 'event' && msg.event && typeof msg.event === 'object') {
+        const ev = msg.event as any;
+        if (ev.etype === 'node') {
+          const nid = String(ev.nodeid || ev.node?._id || '').trim();
+          const evAction = String(ev.action || '').toLowerCase();
+          const connVal = ev.conn ?? ev.node?.conn;
+          if (nid) {
+            if (evAction === 'nodeconnect' || (connVal !== undefined && (Number(connVal) & 1) !== 0)) {
+              this.handleNodeOnlineStateChange(nid, true);
+            } else if (evAction === 'nodedisconnect' || (connVal !== undefined && (Number(connVal) & 1) === 0)) {
+              this.handleNodeOnlineStateChange(nid, false);
+            }
+          }
+        }
+      }
+
       if (msg.action === 'msg' && msg.type === 'console' && msg.value) {
         const text = String(msg.value);
         for (const [id, waiter] of this.pendingCmdWaiters.entries()) {
@@ -861,11 +1245,19 @@ export class MeshCentralBridge {
       return { dispatched: false, output: 'Device is not linked to a MeshCentral node ID.' };
     }
 
-    if (dev.status !== 'online' && dev.status !== 'isolated') {
+    if (dev.status !== 'online' && dev.status !== 'isolated' && !this.onlineMeshNodeIds.has(String(dev.mesh_node_id))) {
       return {
         dispatched: false,
         queuedOffline: true,
-        output: `Endpoint '${dev.hostname}' is offline; retry migration when the endpoint is online.`
+        output: `Endpoint '${dev.hostname}' is offline; queued for automatic push when it comes online.`
+      };
+    }
+
+    if (!this.meshWs || this.meshWs.readyState !== WebSocket.OPEN) {
+      return {
+        dispatched: false,
+        queuedOffline: true,
+        output: `MeshCentral control tunnel is not connected; queued '${dev.hostname}' for automatic push when online.`
       };
     }
 

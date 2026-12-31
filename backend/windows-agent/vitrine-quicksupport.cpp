@@ -14,6 +14,7 @@ using namespace vitrine;
 #define ID_QS_CODE 203
 #define ID_QS_STATUS 204
 #define ID_QS_ICON 205
+#define ID_BTN_QS_CHAT 206
 
 struct QsState {
   HWND hWnd = nullptr;
@@ -21,6 +22,7 @@ struct QsState {
   HWND hCodeLbl = nullptr;
   HWND hStatus = nullptr;
   HWND hDisconnectBtn = nullptr;
+  HWND hChatBtn = nullptr;
   HFONT hFontTitle = nullptr;
   HFONT hFontCode = nullptr;
   HFONT hFontBody = nullptr;
@@ -64,7 +66,7 @@ static std::wstring qsBarDockPath(const std::wstring& dir) {
   return joinPath(dir, L"bar-dock.txt");
 }
 
-static const int QS_BAR_W = 400;
+static const int QS_BAR_W = 468;
 static const int QS_BAR_H = 40;
 
 // Keeps the bar fully inside the work area of the monitor it is (mostly) on, so it can never be
@@ -572,6 +574,7 @@ static void refreshQsTheme(QsState* st) {
     if (st->hTitleLbl) InvalidateRect(st->hTitleLbl, nullptr, TRUE);
     if (st->hCodeLbl) InvalidateRect(st->hCodeLbl, nullptr, TRUE);
     if (st->hStatus) InvalidateRect(st->hStatus, nullptr, TRUE);
+    if (st->hChatBtn) InvalidateRect(st->hChatBtn, nullptr, TRUE);
     if (st->hDisconnectBtn) InvalidateRect(st->hDisconnectBtn, nullptr, TRUE);
   }
 }
@@ -619,7 +622,11 @@ static LRESULT CALLBACK qsWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DRAWITEM: {
       auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
       if (g_qs && dis && dis->CtlType == ODT_BUTTON) {
-        drawThemedButton(dis, g_qs->palette, !g_qs->connected, g_qs->connected);
+        if (dis->CtlID == ID_BTN_QS_CHAT) {
+          drawThemedButton(dis, g_qs->palette, true, false);
+        } else {
+          drawThemedButton(dis, g_qs->palette, !g_qs->connected, g_qs->connected);
+        }
         return TRUE;
       }
       break;
@@ -663,9 +670,14 @@ static LRESULT CALLBACK qsWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             MoveWindow(hIco, 8, 8, 24, 24, TRUE);
             if (g_qs->hIconSmallBar) SendMessageW(hIco, STM_SETICON, reinterpret_cast<WPARAM>(g_qs->hIconSmallBar), 0);
           }
-          MoveWindow(g_qs->hTitleLbl, 40, 3, bw - 140, 17, TRUE);
-          MoveWindow(g_qs->hCodeLbl, 40, 20, bw - 140, 16, TRUE);
+          MoveWindow(g_qs->hTitleLbl, 40, 3, bw - 204, 17, TRUE);
+          MoveWindow(g_qs->hCodeLbl, 40, 20, bw - 204, 16, TRUE);
           ShowWindow(g_qs->hStatus, SW_HIDE);
+          if (g_qs->hChatBtn) {
+            MoveWindow(g_qs->hChatBtn, bw - 156, 7, 56, 24, TRUE);
+            ShowWindow(g_qs->hChatBtn, SW_SHOW);
+            SendMessageW(g_qs->hChatBtn, WM_SETFONT, reinterpret_cast<WPARAM>(g_qs->hFontBarSmall), TRUE);
+          }
           MoveWindow(g_qs->hDisconnectBtn, bw - 94, 7, 86, 24, TRUE);
           SendMessageW(g_qs->hTitleLbl, WM_SETFONT, reinterpret_cast<WPARAM>(g_qs->hFontBarTitle), TRUE);
           SendMessageW(g_qs->hCodeLbl, WM_SETFONT, reinterpret_cast<WPARAM>(g_qs->hFontBarSmall), TRUE);
@@ -741,6 +753,12 @@ static LRESULT CALLBACK qsWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return 0;
     case WM_COMMAND:
+      if (LOWORD(wp) == ID_BTN_QS_CHAT && g_qs && !g_qs->stagingDir.empty()) {
+        std::wstring inboxDir = joinPath(joinPath(g_qs->stagingDir, L"tray"), L"inbox");
+        ensureDirRecursive(inboxDir);
+        writeTextFileAtomic(joinPath(inboxDir, L"open-chat.flag"), "1");
+        return 0;
+      }
       if (LOWORD(wp) == ID_BTN_DISCONNECT) {
         requestQuickSupportStop(g_qs);
         DestroyWindow(hWnd);
@@ -955,11 +973,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nCmdShow
   st.hTitleLbl = CreateWindowW(L"STATIC", utf8ToWide(brandName + " QuickSupport").c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 74, 18, 366, 28, st.hWnd, reinterpret_cast<HMENU>(ID_QS_TITLE), hInst, nullptr);
   st.hCodeLbl = CreateWindowW(L"STATIC", utf8ToWide("Session Code: " + sessionCode).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 74, 50, 366, 36, st.hWnd, reinterpret_cast<HMENU>(ID_QS_CODE), hInst, nullptr);
   st.hStatus = CreateWindowW(L"STATIC", L"Establishing encrypted support tunnel...", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 24, 134, 416, 36, st.hWnd, reinterpret_cast<HMENU>(ID_QS_STATUS), hInst, nullptr);
+  st.hChatBtn = CreateWindowW(L"BUTTON", L"Chat", WS_CHILD | BS_OWNERDRAW, 24, 184, 80, 32, st.hWnd, reinterpret_cast<HMENU>(ID_BTN_QS_CHAT), hInst, nullptr);
   st.hDisconnectBtn = CreateWindowW(L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 240, 184, 200, 32, st.hWnd, reinterpret_cast<HMENU>(ID_BTN_DISCONNECT), hInst, nullptr);
 
   SendMessageW(st.hTitleLbl, WM_SETFONT, reinterpret_cast<WPARAM>(st.hFontTitle), TRUE);
   SendMessageW(st.hCodeLbl, WM_SETFONT, reinterpret_cast<WPARAM>(st.hFontCode), TRUE);
   SendMessageW(st.hStatus, WM_SETFONT, reinterpret_cast<WPARAM>(st.hFontBody), TRUE);
+  if (st.hChatBtn) SendMessageW(st.hChatBtn, WM_SETFONT, reinterpret_cast<WPARAM>(st.hFontBody), TRUE);
   SendMessageW(st.hDisconnectBtn, WM_SETFONT, reinterpret_cast<WPARAM>(st.hFontBody), TRUE);
 
   RECT rc{};

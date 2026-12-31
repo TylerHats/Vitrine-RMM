@@ -246,7 +246,7 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
     setBusyFamily(family);
     setNotice(null);
     try {
-      const res = (await pushAgentUpdates({ scopeTier: 'all', osFamily: family })) as {
+      const res = (await pushAgentUpdates({ scopeTier: 'all', osFamily: family, force: true })) as {
         success?: boolean;
         mfaRequired?: boolean;
         approvalRequired?: boolean;
@@ -616,11 +616,21 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                     >
                       <CheckCircle2 size={13} />
                       <span>
-                        {slot.preflight.totalDevices} {slot.family} endpoint(s) compatible (&ge; v
-                        {slot.preflight.minSupportedAgentVersion})
+                        {slot.preflight.totalDevices} {slot.family} native endpoint(s) compatible (&ge; v
+                        {slot.preflight.minSupportedAgentVersion}, Protocol v3)
                       </span>
                     </div>
                   )}
+                  {(() => {
+                    const unmigratedCount =
+                      (slot.preflight as AgentUpdatePreflight & { unmigratedDevicesCount?: number }).unmigratedDevicesCount ?? 0;
+                    if (unmigratedCount <= 0) return null;
+                    return (
+                      <div style={{ fontSize: '0.69rem', color: 'var(--text-dim)' }}>
+                        {unmigratedCount} unmigrated MeshCentral node(s) excluded until native agent deployed
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Slot Actions */}
@@ -675,7 +685,7 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                           runSlotActionWithRiskCheck(
                             slot,
                             `Push ${slot.label} v${slot.installedVersion} to Fleet`,
-                            `Queue live OTA updates for active ${slot.label.toLowerCase()} endpoints targeting v${slot.installedVersion}.`,
+                            `Immediately dispatch live OTA updates across ${slot.preflight.totalDevices} compatible ${slot.label.toLowerCase()} native endpoint(s) targeting v${slot.installedVersion}.`,
                             'Dispatch Updates',
                             () => executeSlotPush(slot.family)
                           )

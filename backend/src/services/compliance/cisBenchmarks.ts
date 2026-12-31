@@ -750,3 +750,40 @@ export function getFleetCisSummary(tenantId?: string | null, allowedTenants: str
     devices: rows
   };
 }
+
+export function clearDeviceCisResults(
+  deviceId: string,
+  actorUsername = 'admin'
+): { success: boolean; deviceId: string } {
+  const dev = db.prepare('SELECT id, hostname FROM devices WHERE id = ?').get(deviceId) as
+    | { id: string; hostname?: string }
+    | undefined;
+  if (!dev) {
+    throw new Error('Device not found.');
+  }
+
+  const txn = db.transaction(() => {
+    db.prepare('DELETE FROM cis_check_results WHERE device_id = ?').run(deviceId);
+    db.prepare('DELETE FROM cis_scan_runs WHERE device_id = ?').run(deviceId);
+    db.prepare(
+      `UPDATE devices
+       SET cis_score_pct = NULL,
+           cis_benchmark_id = NULL,
+           cis_last_scan_at = NULL,
+           cis_failed_count = 0
+       WHERE id = ?`
+    ).run(deviceId);
+    db.prepare(
+      `INSERT INTO audit_logs (id, username, device_id, action, details)
+       VALUES (?, ?, ?, 'CIS Benchmark Results Cleared', ?)`
+    ).run(
+      `aud-cis-clr-${crypto.randomUUID().slice(0, 8)}`,
+      actorUsername,
+      deviceId,
+      `Cleared CIS Level 1 compliance scan history and score badge for ${dev.hostname || deviceId}.`
+    );
+  });
+  txn();
+
+  return { success: true, deviceId };
+}

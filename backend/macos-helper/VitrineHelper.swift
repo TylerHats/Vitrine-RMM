@@ -13,6 +13,7 @@ import Darwin
 import Foundation
 import ImageIO
 import ScreenCaptureKit
+import UniformTypeIdentifiers
 import VideoToolbox
 
 func safeHttpUrl(_ raw: String?) -> URL? {
@@ -1953,6 +1954,782 @@ final class ConsentPanelController: NSObject {
   }
 }
 
+// MARK: - Persistent Live Chat Popout Window
+
+private struct ChatAttachmentMeta: Decodable {
+  let id: String?
+  let name: String?
+  let mime: String?
+  let size: Int64?
+  let kind: String?
+  let url: String?
+  let localPath: String?
+}
+
+private struct ChatHistoryEntry: Decodable {
+  let id: String?
+  let clientId: String?
+  let sender: String?
+  let senderRole: String?
+  let message: String?
+  let createdAt: String?
+  let attachment: ChatAttachmentMeta?
+}
+
+private struct PendingChatAttachment {
+  let localPath: String
+  let name: String
+  let mime: String
+  let kind: String
+  let size: Int64
+  let deleteAfterSend: Bool
+}
+
+private struct TechTypingPayload: Decodable {
+  let active: Bool?
+  let sender: String?
+  let expiresAtMs: Int64?
+}
+
+private final class FlippedChatDocumentView: NSView {
+  override var isFlipped: Bool { true }
+}
+
+private final class FlippedChatCardView: NSView {
+  override var isFlipped: Bool { true }
+}
+
+private final class ChatInputTextView: NSTextView {
+  var onEnterSend: (() -> Void)?
+
+  override func keyDown(with event: NSEvent) {
+    // Return (36) or Numpad Enter (76) without Shift sends message
+    if (event.keyCode == 36 || event.keyCode == 76),
+       !event.modifierFlags.contains(.shift) {
+      onEnterSend?()
+      return
+    }
+    super.keyDown(with: event)
+  }
+}
+
+final class LiveChatWindowController: NSObject, NSWindowDelegate, NSTextViewDelegate {
+  private let baseDir: URL
+  private var brandName: String
+  private let writeOutbox: (String, [String: Any]) -> Void
+  private let window: NSWindow
+  private let headerLabel: NSTextField
+  private let scrollView: NSScrollView
+  private let documentView: FlippedChatDocumentView
+  private let typingLabel: NSTextField
+  private let pendingBar: NSView
+  private let pendingThumb: NSImageView
+  private let pendingLabel: NSTextField
+  private let pendingRemoveBtn: NSButton
+  private let inputScroll: NSScrollView
+  private let inputView: ChatInputTextView
+  private let attachFileBtn: NSButton
+  private let attachImgBtn: NSButton
+  private let captureBtn: NSButton
+  private let refreshBtn: NSButton
+  private let sendBtn: NSButton
+
+  private var refreshTimer: Timer?
+  private var pendingTypingWork: DispatchWorkItem?
+  private var lastTypingSentAt: TimeInterval = 0
+  private var lastTypingText: String = ""
+  private var lastHistorySig: String = ""
+  private var dotPhase: Int = 0
+  private var pendingAttachment: PendingChatAttachment?
+  private var pendingLocalEntries: [ChatHistoryEntry] = []
+  private var chipPathsByTag: [Int: String] = [:]
+
+  init(baseDir: URL, brandName: String, writeOutbox: @escaping (String, [String: Any]) -> Void) {
+    self.baseDir = baseDir
+    self.brandName = brandName
+    self.writeOutbox = writeOutbox
+
+    let w = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 520, height: 620),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable],
+      backing: .buffered,
+      defer: false
+    )
+    w.title = "Live Support Chat — \(brandName)"
+    w.minSize = NSSize(width: 460, height: 500)
+    w.isReleasedWhenClosed = false
+    w.appearance = NSApp.appearance
+    self.window = w
+
+    self.headerLabel = NSTextField(labelWithString: "Live Support Chat — \(brandName)")
+    self.headerLabel.font = NSFont.systemFont(ofSize: 15, weight: .bold)
+
+    self.refreshBtn = NSButton(title: "Refresh", target: nil, action: nil)
+    self.refreshBtn.bezelStyle = .rounded
+
+    self.scrollView = NSScrollView(frame: .zero)
+    self.scrollView.hasVerticalScroller = true
+    self.scrollView.autohidesScrollers = true
+    self.scrollView.borderType = .bezelBorder
+    self.documentView = FlippedChatDocumentView(frame: NSRect(x: 0, y: 0, width: 480, height: 400))
+    self.scrollView.documentView = self.documentView
+
+    self.typingLabel = NSTextField(labelWithString: "")
+    self.typingLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+    self.typingLabel.textColor = NSColor.controlAccentColor
+    self.typingLabel.isHidden = true
+
+    self.pendingBar = NSView(frame: .zero)
+    self.pendingBar.wantsLayer = true
+    self.pendingBar.layer?.cornerRadius = 6
+    self.pendingBar.isHidden = true
+
+    self.pendingThumb = NSImageView(frame: .zero)
+    self.pendingThumb.imageScaling = .scaleProportionallyDown
+
+    self.pendingLabel = NSTextField(labelWithString: "")
+    self.pendingLabel.font = NSFont.systemFont(ofSize: 12)
+    self.pendingLabel.lineBreakMode = .byTruncatingMiddle
+
+    self.pendingRemoveBtn = NSButton(title: "Remove", target: nil, action: nil)
+    self.pendingRemoveBtn.bezelStyle = .rounded
+
+    self.attachFileBtn = NSButton(title: "Attach File", target: nil, action: nil)
+    self.attachFileBtn.bezelStyle = .rounded
+
+    self.attachImgBtn = NSButton(title: "Attach Image", target: nil, action: nil)
+    self.attachImgBtn.bezelStyle = .rounded
+
+    self.captureBtn = NSButton(title: "Capture Screenshot", target: nil, action: nil)
+    self.captureBtn.bezelStyle = .rounded
+
+    self.inputScroll = NSScrollView(frame: .zero)
+    self.inputScroll.hasVerticalScroller = true
+    self.inputScroll.autohidesScrollers = true
+    self.inputScroll.borderType = .bezelBorder
+
+    self.inputView = ChatInputTextView(frame: NSRect(x: 0, y: 0, width: 380, height: 64))
+    self.inputView.isRichText = false
+    self.inputView.isEditable = true
+    self.inputView.isSelectable = true
+    self.inputView.font = NSFont.systemFont(ofSize: 13)
+    self.inputView.isVerticallyResizable = true
+    self.inputView.isHorizontallyResizable = false
+    self.inputView.textContainer?.widthTracksTextView = true
+    self.inputScroll.documentView = self.inputView
+
+    self.sendBtn = NSButton(title: "Send", target: nil, action: nil)
+    self.sendBtn.bezelStyle = .rounded
+
+    super.init()
+
+    w.delegate = self
+    self.inputView.delegate = self
+    self.inputView.onEnterSend = { [weak self] in
+      self?.handleSend()
+    }
+
+    self.refreshBtn.target = self
+    self.refreshBtn.action = #selector(handleSyncAction)
+    self.pendingRemoveBtn.target = self
+    self.pendingRemoveBtn.action = #selector(handleRemoveAttachment)
+    self.attachFileBtn.target = self
+    self.attachFileBtn.action = #selector(handleAttachFile)
+    self.attachImgBtn.target = self
+    self.attachImgBtn.action = #selector(handleAttachImage)
+    self.captureBtn.target = self
+    self.captureBtn.action = #selector(handleCaptureScreenshot)
+    self.sendBtn.target = self
+    self.sendBtn.action = #selector(handleSend)
+
+    guard let content = w.contentView else { return }
+    content.addSubview(headerLabel)
+    content.addSubview(refreshBtn)
+    content.addSubview(scrollView)
+    content.addSubview(typingLabel)
+    pendingBar.addSubview(pendingThumb)
+    pendingBar.addSubview(pendingLabel)
+    pendingBar.addSubview(pendingRemoveBtn)
+    content.addSubview(pendingBar)
+    content.addSubview(attachFileBtn)
+    content.addSubview(attachImgBtn)
+    content.addSubview(captureBtn)
+    content.addSubview(inputScroll)
+    content.addSubview(sendBtn)
+
+    layoutControls()
+  }
+
+  func updateBrand(_ brand: String) {
+    self.brandName = brand
+    window.title = "Live Support Chat — \(brand)"
+    headerLabel.stringValue = "Live Support Chat — \(brand)"
+    window.appearance = NSApp.appearance
+  }
+
+  func showAndFocus() {
+    window.appearance = NSApp.appearance
+    NSApp.activate(ignoringOtherApps: true)
+    if !window.isVisible {
+      window.center()
+    }
+    window.makeKeyAndOrderFront(nil)
+    window.makeFirstResponder(inputView)
+    layoutControls()
+    writeOutbox("outbox-sync-\(Int64(Date().timeIntervalSince1970 * 1000)).json", ["action": "chat_sync"])
+    lastHistorySig = ""
+    refreshChatState()
+    startRefreshTimer()
+  }
+
+  func notifyNewInboundMessage() {
+    if window.isVisible {
+      lastHistorySig = ""
+      refreshChatState()
+    }
+  }
+
+  private func startRefreshTimer() {
+    if refreshTimer != nil { return }
+    let t = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
+      self?.refreshChatState()
+    }
+    RunLoop.main.add(t, forMode: .common)
+    refreshTimer = t
+  }
+
+  private func stopRefreshTimer() {
+    refreshTimer?.invalidate()
+    refreshTimer = nil
+  }
+
+  func windowDidResize(_ notification: Notification) {
+    layoutControls()
+    lastHistorySig = ""
+    refreshChatState()
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    stopRefreshTimer()
+    pendingTypingWork?.cancel()
+    pendingTypingWork = nil
+    writeTypingPreview(text: "", active: false)
+  }
+
+  private func layoutControls() {
+    guard let content = window.contentView else { return }
+    let bounds = content.bounds
+    let pad: CGFloat = 14
+    let width = max(320, bounds.width - pad * 2)
+
+    let topY = bounds.height - pad - 24
+    headerLabel.frame = NSRect(x: pad, y: topY, width: width - 90, height: 24)
+    refreshBtn.frame = NSRect(x: bounds.width - pad - 82, y: topY - 2, width: 82, height: 26)
+
+    let sendBtnW: CGFloat = 82
+    let inputH: CGFloat = 68
+    let inputY: CGFloat = pad
+    inputScroll.frame = NSRect(x: pad, y: inputY, width: width - sendBtnW - 8, height: inputH)
+    sendBtn.frame = NSRect(x: bounds.width - pad - sendBtnW, y: inputY + 18, width: sendBtnW, height: 32)
+
+    let toolY = inputY + inputH + 8
+    let btnH: CGFloat = 26
+    attachFileBtn.frame = NSRect(x: pad, y: toolY, width: 102, height: btnH)
+    attachImgBtn.frame = NSRect(x: pad + 108, y: toolY, width: 112, height: btnH)
+    captureBtn.frame = NSRect(x: pad + 226, y: toolY, width: 152, height: btnH)
+
+    var bottomOfScroll = toolY + btnH + 8
+    if pendingAttachment != nil {
+      pendingBar.isHidden = false
+      let barH: CGFloat = 46
+      pendingBar.frame = NSRect(x: pad, y: bottomOfScroll, width: width, height: barH)
+      pendingBar.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
+      let hasThumb = !(pendingThumb.image == nil)
+      pendingThumb.isHidden = !hasThumb
+      let textX: CGFloat = hasThumb ? 56 : 10
+      if hasThumb {
+        pendingThumb.frame = NSRect(x: 6, y: 5, width: 42, height: 36)
+      }
+      pendingRemoveBtn.frame = NSRect(x: width - 82, y: 10, width: 74, height: 26)
+      pendingLabel.frame = NSRect(x: textX, y: 14, width: max(80, width - textX - 90), height: 18)
+      bottomOfScroll += barH + 6
+    } else {
+      pendingBar.isHidden = true
+    }
+
+    let typingH: CGFloat = 20
+    typingLabel.frame = NSRect(x: pad, y: bottomOfScroll, width: width, height: typingH)
+    let scrollBottom = bottomOfScroll + typingH + 4
+    let scrollH = max(120, topY - 8 - scrollBottom)
+    scrollView.frame = NSRect(x: pad, y: scrollBottom, width: width, height: scrollH)
+  }
+
+  private func formatBytes(_ n: Int64) -> String {
+    if n < 1024 { return "\(n) B" }
+    if n < 1024 * 1024 { return String(format: "%.1f KB", Double(n) / 1024.0) }
+    return String(format: "%.1f MB", Double(n) / (1024.0 * 1024.0))
+  }
+
+  private func mimeForFilename(_ name: String, defaultKind: String) -> String {
+    let ext = (name as NSString).pathExtension.lowercased()
+    switch ext {
+    case "png": return "image/png"
+    case "jpg", "jpeg": return "image/jpeg"
+    case "webp": return "image/webp"
+    case "gif": return "image/gif"
+    case "pdf": return "application/pdf"
+    case "txt", "log": return "text/plain"
+    case "json": return "application/json"
+    case "zip": return "application/zip"
+    default: return defaultKind == "image" ? "image/png" : "application/octet-stream"
+    }
+  }
+
+  private func sanitizeFilename(_ raw: String) -> String {
+    let base = (raw as NSString).lastPathComponent
+    let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+    var out = ""
+    for scalar in base.unicodeScalars {
+      out.append(allowed.contains(scalar) ? Character(scalar) : "_")
+    }
+    if out.isEmpty { out = "attachment.bin" }
+    return String(out.prefix(120))
+  }
+
+  private func writableAttachmentDir() -> (url: URL, isOutbox: Bool) {
+    let attDir = baseDir.appendingPathComponent("tray/attachments", isDirectory: true)
+    do {
+      try FileManager.default.createDirectory(at: attDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+      if FileManager.default.isWritableFile(atPath: attDir.path) {
+        return (attDir, false)
+      }
+    } catch {}
+    let outboxDir = baseDir.appendingPathComponent("tray/outbox", isDirectory: true)
+    try? FileManager.default.createDirectory(at: outboxDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    return (outboxDir, true)
+  }
+
+  private func stageAttachment(from srcUrl: URL, defaultKind: String) -> PendingChatAttachment? {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: srcUrl.path),
+          let size = (attrs[.size] as? NSNumber)?.int64Value,
+          size > 0,
+          size <= 25 * 1024 * 1024 else {
+      return nil
+    }
+    let cleanName = sanitizeFilename(srcUrl.lastPathComponent)
+    let ts = Int64(Date().timeIntervalSince1970 * 1000)
+    let target = writableAttachmentDir()
+    var dstUrl = target.url.appendingPathComponent("send-\(ts)-\(cleanName)")
+    var usedOutbox = target.isOutbox
+    do {
+      try FileManager.default.copyItem(at: srcUrl, to: dstUrl)
+      try? FileManager.default.setAttributes([.posixPermissions: usedOutbox ? 0o600 : 0o644], ofItemAtPath: dstUrl.path)
+    } catch {
+      guard !usedOutbox else { return nil }
+      let fallbackDir = baseDir.appendingPathComponent("tray/outbox", isDirectory: true)
+      try? FileManager.default.createDirectory(at: fallbackDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      dstUrl = fallbackDir.appendingPathComponent("send-\(ts)-\(cleanName)")
+      do {
+        try FileManager.default.copyItem(at: srcUrl, to: dstUrl)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dstUrl.path)
+        usedOutbox = true
+      } catch {
+        return nil
+      }
+    }
+    let mime = mimeForFilename(cleanName, defaultKind: defaultKind)
+    let kind = mime.hasPrefix("image/") ? "image" : defaultKind
+    return PendingChatAttachment(localPath: dstUrl.path, name: cleanName, mime: mime, kind: kind, size: size, deleteAfterSend: usedOutbox)
+  }
+
+  private func setPendingAttachment(_ att: PendingChatAttachment?) {
+    pendingAttachment = att
+    if let att = att {
+      pendingLabel.stringValue = "Attached: \(att.name) (\(formatBytes(att.size)))"
+      if att.kind == "image" {
+        pendingThumb.image = NSImage(contentsOfFile: att.localPath)
+      } else {
+        pendingThumb.image = nil
+      }
+    } else {
+      pendingThumb.image = nil
+    }
+    layoutControls()
+  }
+
+  private func writeTypingPreview(text: String, active: Bool) {
+    let trimmed = String(text.prefix(1000))
+    writeOutbox("typing-preview.json", [
+      "action": "chat_typing_preview",
+      "sender": NSUserName(),
+      "text": trimmed,
+      "active": active
+    ])
+  }
+
+  func textDidChange(_ notification: Notification) {
+    let txt = inputView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+    pendingTypingWork?.cancel()
+    pendingTypingWork = nil
+    if txt.isEmpty {
+      lastTypingText = ""
+      lastTypingSentAt = Date().timeIntervalSince1970
+      writeTypingPreview(text: "", active: false)
+      return
+    }
+    let now = Date().timeIntervalSince1970
+    if now - lastTypingSentAt >= 0.25 {
+      lastTypingSentAt = now
+      lastTypingText = txt
+      writeTypingPreview(text: txt, active: true)
+    } else {
+      let work = DispatchWorkItem { [weak self] in
+        guard let self = self else { return }
+        let latest = self.inputView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        if latest != self.lastTypingText {
+          self.lastTypingText = latest
+          self.lastTypingSentAt = Date().timeIntervalSince1970
+          self.writeTypingPreview(text: latest, active: !latest.isEmpty)
+        }
+      }
+      pendingTypingWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+  }
+
+  private func refreshChatState() {
+    guard window.isVisible else { return }
+
+    let histUrl = baseDir.appendingPathComponent("tray/chat-history.json")
+    var entries: [ChatHistoryEntry] = []
+    if let data = try? Data(contentsOf: histUrl),
+       let parsed = try? JSONDecoder().decode([ChatHistoryEntry].self, from: data) {
+      entries = parsed
+    }
+
+    var syncedIds = Set(entries.compactMap { $0.id })
+    for c in entries.compactMap({ $0.clientId }) { syncedIds.insert(c) }
+    let syncedPairs = Set(entries.map { "\($0.senderRole ?? "")|\($0.message ?? "")" })
+    let syncedAttNames = Set(entries.compactMap { e -> String? in
+      guard let an = e.attachment?.name, !an.isEmpty else { return nil }
+      return "\(e.senderRole ?? "")|\(an)"
+    })
+    pendingLocalEntries.removeAll { p in
+      if let pid = p.id, syncedIds.contains(pid) { return true }
+      if let pcid = p.clientId, syncedIds.contains(pcid) { return true }
+      if syncedPairs.contains("\(p.senderRole ?? "")|\(p.message ?? "")") { return true }
+      if let pan = p.attachment?.name, !pan.isEmpty, syncedAttNames.contains("\(p.senderRole ?? "")|\(pan)") {
+        return true
+      }
+      return false
+    }
+    let combined = entries + pendingLocalEntries
+    let sig = combined.map {
+      "\($0.id ?? ""):\($0.sender ?? ""):\($0.message ?? ""):\($0.attachment?.localPath ?? ""):\($0.attachment?.name ?? "")"
+    }.joined(separator: "\n")
+
+    if sig != lastHistorySig {
+      lastHistorySig = sig
+      renderTranscript(combined)
+    }
+
+    let typUrl = baseDir.appendingPathComponent("tray/tech-typing.json")
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+    if let tdata = try? Data(contentsOf: typUrl),
+       let typ = try? JSONDecoder().decode(TechTypingPayload.self, from: tdata),
+       typ.active == true,
+       (typ.expiresAtMs ?? 0) > nowMs {
+      dotPhase = (dotPhase + 1) % 3
+      let dots = ["●  ○  ○", "○  ●  ○", "○  ○  ●"][dotPhase]
+      let sender = (typ.sender?.isEmpty == false) ? typ.sender! : "IT Support"
+      typingLabel.stringValue = "\(sender) is typing   \(dots)"
+      typingLabel.isHidden = false
+    } else {
+      typingLabel.isHidden = true
+    }
+  }
+
+  private func renderTranscript(_ entries: [ChatHistoryEntry]) {
+    for sub in documentView.subviews {
+      sub.removeFromSuperview()
+    }
+    chipPathsByTag.removeAll()
+
+    let viewW = max(280, scrollView.contentSize.width)
+    let pad: CGFloat = 10
+    var y: CGFloat = pad
+
+    if entries.isEmpty {
+      let emptyLbl = NSTextField(labelWithString: "No messages yet. Start a live chat with IT Support below.")
+      emptyLbl.font = NSFont.systemFont(ofSize: 12)
+      emptyLbl.textColor = .secondaryLabelColor
+      emptyLbl.frame = NSRect(x: pad, y: y + 12, width: viewW - pad * 2, height: 20)
+      documentView.addSubview(emptyLbl)
+      y += 48
+    } else {
+      var chipTag = 1
+      let maxCardW = min(360, viewW - 44)
+      let innerPad: CGFloat = 10
+      for entry in entries {
+        let isUser = (entry.senderRole == "end_user")
+        let sender = entry.sender ?? (isUser ? "You" : "IT Support")
+        var timeShort = ""
+        if let rawTs = entry.createdAt, rawTs.count >= 16 {
+          let sIdx = rawTs.index(rawTs.startIndex, offsetBy: 11)
+          let eIdx = rawTs.index(rawTs.startIndex, offsetBy: 16)
+          timeShort = String(rawTs[sIdx..<eIdx])
+        }
+        let metaText = timeShort.isEmpty ? sender : "\(sender)  •  \(timeShort)"
+
+        var cardInnerH: CGFloat = 16 // meta line
+        let textW = maxCardW - innerPad * 2
+
+        let bodyText = (entry.message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var bodyLbl: NSTextField? = nil
+        var bodyH: CGFloat = 0
+        if !bodyText.isEmpty {
+          let lbl = NSTextField(wrappingLabelWithString: bodyText)
+          lbl.font = NSFont.systemFont(ofSize: 13)
+          lbl.isSelectable = true
+          let measured = lbl.sizeThatFits(NSSize(width: textW, height: CGFloat.greatestFiniteMagnitude))
+          bodyH = ceil(measured.height) + 2
+          bodyLbl = lbl
+          cardInnerH += 6 + bodyH
+        }
+
+        var thumbView: NSImageView? = nil
+        var thumbSize = NSSize.zero
+        var chipBtn: NSButton? = nil
+        var missingLbl: NSTextField? = nil
+
+        if let att = entry.attachment {
+          let attName = att.name ?? "Attachment"
+          let lp = att.localPath ?? ""
+          let lower = attName.lowercased()
+          let isImg = (att.kind == "image") || (att.mime?.hasPrefix("image/") == true) ||
+                      lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") ||
+                      lower.hasSuffix(".webp") || lower.hasSuffix(".gif")
+          if isImg, !lp.isEmpty, FileManager.default.fileExists(atPath: lp),
+             let img = NSImage(contentsOfFile: lp) {
+            let iw = max(1, img.size.width)
+            let ih = max(1, img.size.height)
+            let scale = min(240.0 / iw, 160.0 / ih, 1.0)
+            thumbSize = NSSize(width: max(48, floor(iw * scale)), height: max(36, floor(ih * scale)))
+            let iv = NSImageView(frame: .zero)
+            iv.image = img
+            iv.imageScaling = .scaleProportionallyDown
+            thumbView = iv
+            cardInnerH += 6 + thumbSize.height
+          }
+          let szStr = (att.size ?? 0) > 0 ? " (\(formatBytes(att.size ?? 0)))" : ""
+          if !lp.isEmpty, FileManager.default.fileExists(atPath: lp) {
+            let btn = NSButton(title: "Open \(attName)\(szStr)", target: self, action: #selector(handleOpenAttachmentChip(_:)))
+            btn.bezelStyle = .rounded
+            btn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+            btn.tag = chipTag
+            chipPathsByTag[chipTag] = lp
+            chipTag += 1
+            chipBtn = btn
+            cardInnerH += 6 + 24
+          } else {
+            let ml = NSTextField(labelWithString: "Attachment: \(attName)\(szStr)")
+            ml.font = NSFont.systemFont(ofSize: 11)
+            ml.textColor = .secondaryLabelColor
+            missingLbl = ml
+            cardInnerH += 6 + 16
+          }
+        }
+
+        let cardH = cardInnerH + innerPad * 2
+        let cardX = isUser ? (viewW - pad - maxCardW) : pad
+        let card = FlippedChatCardView(frame: NSRect(x: cardX, y: y, width: maxCardW, height: cardH))
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 10
+        card.layer?.borderWidth = 1
+        if isUser {
+          card.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+          card.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+        } else {
+          card.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+          card.layer?.borderColor = NSColor.separatorColor.cgColor
+        }
+
+        var cy = innerPad
+        let metaLbl = NSTextField(labelWithString: metaText)
+        metaLbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        metaLbl.textColor = .secondaryLabelColor
+        metaLbl.frame = NSRect(x: innerPad, y: cy, width: textW, height: 16)
+        card.addSubview(metaLbl)
+        cy += 16
+
+        if let b = bodyLbl {
+          cy += 6
+          b.frame = NSRect(x: innerPad, y: cy, width: textW, height: bodyH)
+          card.addSubview(b)
+          cy += bodyH
+        }
+        if let iv = thumbView {
+          cy += 6
+          iv.frame = NSRect(x: innerPad, y: cy, width: thumbSize.width, height: thumbSize.height)
+          card.addSubview(iv)
+          cy += thumbSize.height
+        }
+        if let btn = chipBtn {
+          cy += 6
+          btn.frame = NSRect(x: innerPad, y: cy, width: min(textW, 280), height: 24)
+          card.addSubview(btn)
+          cy += 24
+        } else if let ml = missingLbl {
+          cy += 6
+          ml.frame = NSRect(x: innerPad, y: cy, width: textW, height: 16)
+          card.addSubview(ml)
+          cy += 16
+        }
+
+        documentView.addSubview(card)
+        y += cardH + 8
+      }
+    }
+
+    let docH = max(scrollView.contentSize.height, y + pad)
+    documentView.frame = NSRect(x: 0, y: 0, width: viewW, height: docH)
+    let scrollPt = NSPoint(x: 0, y: max(0, docH - scrollView.contentSize.height))
+    documentView.scroll(scrollPt)
+  }
+
+  @objc private func handleOpenAttachmentChip(_ sender: NSButton) {
+    guard let path = chipPathsByTag[sender.tag], FileManager.default.fileExists(atPath: path) else { return }
+    NSWorkspace.shared.open(URL(fileURLWithPath: path))
+  }
+
+  @objc private func handleSyncAction() {
+    writeOutbox("outbox-sync-\(Int64(Date().timeIntervalSince1970 * 1000)).json", ["action": "chat_sync"])
+    lastHistorySig = ""
+    refreshChatState()
+  }
+
+  @objc private func handleRemoveAttachment() {
+    setPendingAttachment(nil)
+  }
+
+  @objc private func handleAttachFile() {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    panel.prompt = "Attach File"
+    panel.beginSheetModal(for: window) { [weak self] resp in
+      guard let self = self, resp == .OK, let url = panel.url else { return }
+      if let staged = self.stageAttachment(from: url, defaultKind: "file") {
+        self.setPendingAttachment(staged)
+      }
+    }
+  }
+
+  @objc private func handleAttachImage() {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    panel.allowedContentTypes = [.image]
+    panel.prompt = "Attach Image"
+    panel.beginSheetModal(for: window) { [weak self] resp in
+      guard let self = self, resp == .OK, let url = panel.url else { return }
+      if let staged = self.stageAttachment(from: url, defaultKind: "image") {
+        self.setPendingAttachment(staged)
+      }
+    }
+  }
+
+  @objc private func handleCaptureScreenshot() {
+    let ts = Int64(Date().timeIntervalSince1970 * 1000)
+    let fileName = "screenshot-\(ts).png"
+    let target = writableAttachmentDir()
+    let dstUrl = target.url.appendingPathComponent(fileName)
+    var ok = false
+    if let cgImg = CGDisplayCreateImage(CGMainDisplayID()),
+       let dest = CGImageDestinationCreateWithURL(dstUrl as CFURL, "public.png" as CFString, 1, nil) {
+      CGImageDestinationAddImage(dest, cgImg, nil)
+      ok = CGImageDestinationFinalize(dest)
+    }
+    if !ok {
+      let proc = Process()
+      proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+      proc.arguments = ["-x", "-t", "png", dstUrl.path]
+      try? proc.run()
+      proc.waitUntilExit()
+      ok = (proc.terminationStatus == 0 && FileManager.default.fileExists(atPath: dstUrl.path))
+    }
+    if ok,
+       let attrs = try? FileManager.default.attributesOfItem(atPath: dstUrl.path),
+       let sz = (attrs[.size] as? NSNumber)?.int64Value,
+       sz > 0 {
+      try? FileManager.default.setAttributes([.posixPermissions: target.isOutbox ? 0o600 : 0o644], ofItemAtPath: dstUrl.path)
+      setPendingAttachment(PendingChatAttachment(localPath: dstUrl.path, name: fileName, mime: "image/png", kind: "image", size: sz, deleteAfterSend: target.isOutbox))
+    }
+  }
+
+  @objc private func handleSend() {
+    let msg = inputView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+    let att = pendingAttachment
+    if msg.isEmpty && att == nil { return }
+
+    let sender = NSUserName()
+    let ts = Int64(Date().timeIntervalSince1970 * 1000)
+    let rnd = String(UUID().uuidString.prefix(8))
+    let cid = "local-\(ts)-\(rnd)"
+
+    var body: [String: Any] = [
+      "action": "chat",
+      "clientId": cid,
+      "sender": sender,
+      "message": msg
+    ]
+    var localAtt: ChatAttachmentMeta? = nil
+    if let att = att {
+      body["attachmentPath"] = att.localPath
+      body["attachmentName"] = att.name
+      body["attachmentMime"] = att.mime
+      body["attachmentKind"] = att.kind
+      body["deleteAttachmentAfterSend"] = att.deleteAfterSend
+      localAtt = ChatAttachmentMeta(
+        id: nil,
+        name: att.name,
+        mime: att.mime,
+        size: att.size,
+        kind: att.kind,
+        url: nil,
+        localPath: att.localPath
+      )
+    }
+
+    pendingTypingWork?.cancel()
+    pendingTypingWork = nil
+    lastTypingText = ""
+    writeTypingPreview(text: "", active: false)
+    writeOutbox("outbox-\(ts)-\(rnd).json", body)
+
+    let iso = ISO8601DateFormatter().string(from: Date())
+    let displayMsg = msg.isEmpty ? (att.map { "[Attachment: \($0.name)]" } ?? "") : msg
+    pendingLocalEntries.append(
+      ChatHistoryEntry(
+        id: cid,
+        clientId: cid,
+        sender: sender,
+        senderRole: "end_user",
+        message: displayMsg,
+        createdAt: iso,
+        attachment: localAtt
+      )
+    )
+
+    inputView.string = ""
+    setPendingAttachment(nil)
+    lastHistorySig = ""
+    refreshChatState()
+  }
+}
+
 // MARK: - Menu Bar Agent Delegate
 
 final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
@@ -1967,6 +2744,7 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
   private var seenBannerOrder: [String] = []
   private var activeBannerControllers: [BannerPanelController] = []
   private var activeConsentControllers: [ConsentPanelController] = []
+  private var liveChatController: LiveChatWindowController?
   private var trayConfig: TrayConfig?
   private var lastConfigSig: String = ""
 
@@ -2038,7 +2816,7 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
     statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     reloadConfigAndMenu()
 
-    let pt = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+    let pt = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
       self?.pollInbox()
     }
     RunLoop.main.add(pt, forMode: .common)
@@ -2289,24 +3067,15 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
   }
 
   @objc private func promptMessageSupport() {
-    NSApp.activate(ignoringOtherApps: true)
-    let alert = NSAlert()
-    alert.window.appearance = NSApp.appearance
-    alert.messageText = "\(trayConfig?.brandName ?? "Vitrine RMM") — Message IT Support"
-    alert.informativeText = "Send a direct message or support request to your IT technician team."
-    let inputField = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 64))
-    inputField.placeholderString = "Describe what you need help with..."
-    alert.accessoryView = inputField
-    alert.addButton(withTitle: "Send Message")
-    alert.addButton(withTitle: "Cancel")
-    if alert.runModal() == .alertFirstButtonReturn {
-      let msg = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !msg.isEmpty {
-        let ts = Int64(Date().timeIntervalSince1970 * 1000)
-        let rnd = UUID().uuidString.prefix(8)
-        writeOutboxFile("outbox-\(ts)-\(rnd).json", body: ["action": "chat", "sender": NSUserName(), "message": msg])
+    let brand = trayConfig?.brandName ?? "Vitrine RMM"
+    if liveChatController == nil {
+      liveChatController = LiveChatWindowController(baseDir: baseDir, brandName: brand) { [weak self] name, body in
+        self?.writeOutboxFile(name, body: body)
       }
+    } else {
+      liveChatController?.updateBrand(brand)
     }
+    liveChatController?.showAndFocus()
   }
 
   @objc private func handleCustomMenuItem(_ sender: NSMenuItem) {
@@ -2393,9 +3162,6 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
     if sigNow != lastConfigSig {
       reloadConfigAndMenu()
     }
-    guard activeBannerControllers.isEmpty && activeConsentControllers.isEmpty else {
-      return
-    }
     let inboxDir = baseDir.appendingPathComponent("tray/inbox")
     guard let files = try? FileManager.default.contentsOfDirectory(
       at: inboxDir,
@@ -2404,21 +3170,37 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
       return
     }
     for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-      guard activeBannerControllers.isEmpty && activeConsentControllers.isEmpty else { break }
       guard file.pathExtension == "json" else { continue }
       let fname = file.lastPathComponent
       let mtime = ((try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast).timeIntervalSince1970
       let seenKey = "\(fname):\(Int64(mtime * 1000))"
-      if seenBanners.contains(seenKey) { continue }
-      recordSeenBanner(seenKey)
+      if seenBanners.contains(seenKey) {
+        try? FileManager.default.removeItem(at: file)
+        continue
+      }
       guard let data = try? Data(contentsOf: file) else {
         try? FileManager.default.removeItem(at: file)
         continue
       }
+      let topObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      let topType = topObj?["type"] as? String ?? ""
+      if topType == "chat_message" {
+        recordSeenBanner(seenKey)
+        try? FileManager.default.removeItem(at: file)
+        if let ctrl = liveChatController {
+          ctrl.notifyNewInboundMessage()
+          ctrl.showAndFocus()
+        } else {
+          promptMessageSupport()
+        }
+        continue
+      }
+      guard activeBannerControllers.isEmpty && activeConsentControllers.isEmpty else {
+        continue
+      }
+      recordSeenBanner(seenKey)
       try? FileManager.default.removeItem(at: file)
-      if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-         let topType = obj["type"] as? String,
-         topType == "remote_consent_prompt" {
+      if let obj = topObj, topType == "remote_consent_prompt" {
         let p = (obj["payload"] as? [String: Any]) ?? obj
         let reqId = (p["requestId"] as? String) ?? ""
         if !reqId.isEmpty {
@@ -2434,7 +3216,7 @@ final class VitrineHelperDelegate: NSObject, NSApplicationDelegate {
         }
       }
       let bannerData: Data
-      if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      if let obj = topObj,
          var merged = obj["payload"] as? [String: Any] {
         if merged["id"] == nil, let topId = obj["id"] { merged["id"] = topId }
         if merged["nonce"] == nil, let topNonce = obj["nonce"] { merged["nonce"] = topNonce }

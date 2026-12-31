@@ -540,8 +540,8 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
             </button>
           </div>
 
-          <div className="glass-card" style={{ padding: 0 }}>
-            <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <div className="glass-card glass-card-table">
+            <div className="table-wrapper" style={{ border: 'none' }}>
               <table className="glass-table">
                 <thead>
                   <tr>
@@ -717,8 +717,8 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
             </div>
           </div>
 
-          <div className="glass-card" style={{ padding: 0 }}>
-            <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <div className="glass-card glass-card-table">
+            <div className="table-wrapper" style={{ border: 'none' }}>
               <table className="glass-table">
                 <thead>
                   <tr>
@@ -882,8 +882,8 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
             </form>
           )}
 
-          <div className="glass-card" style={{ padding: 0 }}>
-            <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <div className="glass-card glass-card-table">
+            <div className="table-wrapper" style={{ border: 'none' }}>
               <table className="glass-table">
                 <thead>
                   <tr>

@@ -20,6 +20,7 @@ interface SingleTerminalPaneProps {
   identityBadge: string;
   onUpdateTab: (patch: Partial<TerminalTabDef>) => void;
   onRegisterFit: (tabId: string, fn: (() => void) | null) => void;
+  onNotify?: (msg: string, isError?: boolean) => void;
 }
 
 const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
@@ -28,7 +29,8 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
   isActive,
   identityBadge,
   onUpdateTab,
-  onRegisterFit
+  onRegisterFit,
+  onNotify
 }) => {
   const osType = device.os_type || 'windows';
   const [wsState, setWsState] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
@@ -206,6 +208,11 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
           } else if (msg.type === 'status' && msg.mode) {
             setTerminalMode(msg.mode);
             if (msg.reason) setTerminalModeReason(String(msg.reason));
+            if (msg.mode === 'line_fallback') {
+              onNotify?.('Switched to basic command mode (interactive PTY unavailable)', true);
+            } else if (msg.mode === 'unavailable') {
+              onNotify?.('No user signed in — switch to System context', true);
+            }
           }
         } catch {
           term.write(stripUnsafeOsc(String(ev.data || '')));
@@ -265,6 +272,8 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
     onUpdateTab({ runAs: nextRunAs, shell: nextShell });
     setTerminalMode('connecting');
     setTerminalModeReason(null);
+    const contextLabel = nextRunAs === 'system' ? (osType === 'windows' ? 'SYSTEM' : 'root') : 'Logged-In User';
+    onNotify?.(`Switched shell to ${contextLabel} (${nextShell})`);
     const s = wsRef.current;
     if (s && s.readyState === WebSocket.OPEN) {
       s.send(
@@ -407,7 +416,15 @@ const SingleTerminalPane: React.FC<SingleTerminalPaneProps> = ({
                 : 'Disconnected'}
           </span>
           {wsState === 'disconnected' && (
-            <button type="button" className="btn-glass" style={{ padding: '0.18rem 0.45rem', fontSize: '0.7rem' }} onClick={() => setReconnectSeq((n) => n + 1)}>
+            <button
+              type="button"
+              className="btn-glass"
+              style={{ padding: '0.18rem 0.45rem', fontSize: '0.7rem' }}
+              onClick={() => {
+                onNotify?.('Reconnecting terminal session...');
+                setReconnectSeq((n) => n + 1);
+              }}
+            >
               Reconnect
             </button>
           )}
@@ -469,13 +486,17 @@ interface MultiTabTerminalPanelProps {
   identityBadge: string;
   isStandalonePopout?: boolean;
   isVisible?: boolean;
+  onClose?: () => void;
+  onPopOutClose?: () => void;
 }
 
 export const MultiTabTerminalPanel: React.FC<MultiTabTerminalPanelProps> = ({
   device,
   identityBadge,
   isStandalonePopout = false,
-  isVisible = true
+  isVisible = true,
+  onClose,
+  onPopOutClose
 }) => {
   const osType = device.os_type || 'windows';
   const defaultShell = osType === 'macos' ? 'zsh' : osType === 'linux' ? 'bash' : 'powershell';
@@ -486,6 +507,22 @@ export const MultiTabTerminalPanel: React.FC<MultiTabTerminalPanelProps> = ({
   const nextCounterRef = useRef(2);
   const fitHandlersRef = useRef<Record<string, () => void>>({});
   const wasVisibleRef = useRef(isVisible);
+  const [overlayToast, setOverlayToast] = useState<{ message: string; isError?: boolean } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showOverlayToast = useCallback((message: string, isError = false) => {
+    setOverlayToast({ message, isError });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setOverlayToast(null);
+    }, 2500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   const handleRegisterFit = useCallback((tabId: string, fn: (() => void) | null) => {
     if (fn) {
@@ -530,7 +567,7 @@ export const MultiTabTerminalPanel: React.FC<MultiTabTerminalPanelProps> = ({
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', gap: '0.6rem', minHeight: 0 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', gap: '0.6rem', minHeight: 0, position: 'relative' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
           {tabs.map((t) => {
@@ -587,8 +624,12 @@ export const MultiTabTerminalPanel: React.FC<MultiTabTerminalPanelProps> = ({
             type="button"
             className="btn-glass"
             style={{ padding: '0.28rem 0.6rem', fontSize: '0.74rem' }}
-            onClick={() => window.open(`/popout/terminal/${encodeURIComponent(device.id)}`, '_blank', 'noopener,noreferrer,width=1280,height=820')}
+            onClick={() => {
+              window.open(`/popout/terminal/${encodeURIComponent(device.id)}`, '_blank', 'noopener,noreferrer,width=1280,height=820');
+              (onPopOutClose || onClose)?.();
+            }}
             title="Open dedicated full-window terminal pop-out"
+            id="terminal-popout-btn"
           >
             <ExternalLink size={13} /> Pop Out Terminal
           </button>
@@ -604,8 +645,38 @@ export const MultiTabTerminalPanel: React.FC<MultiTabTerminalPanelProps> = ({
           identityBadge={identityBadge}
           onUpdateTab={(patch) => setTabs((prev) => prev.map((item) => (item.id === t.id ? { ...item, ...patch } : item)))}
           onRegisterFit={handleRegisterFit}
+          onNotify={showOverlayToast}
         />
       ))}
+
+      {overlayToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          id="terminal-overlay-toast"
+          style={{
+            position: 'absolute',
+            bottom: '34px',
+            right: '12px',
+            zIndex: 35,
+            pointerEvents: 'none',
+            maxWidth: 'min(380px, calc(100% - 24px))',
+            padding: '0.45rem 0.85rem',
+            borderRadius: '10px',
+            background: overlayToast.isError ? 'rgba(127, 29, 29, 0.92)' : 'rgba(6, 78, 59, 0.92)',
+            border: `1px solid ${overlayToast.isError ? 'rgba(248, 113, 113, 0.55)' : 'rgba(52, 211, 153, 0.55)'}`,
+            color: overlayToast.isError ? '#fecaca' : '#d1fae5',
+            backdropFilter: 'blur(10px)',
+            boxShadow: '0 10px 28px rgba(0, 0, 0, 0.45)',
+            fontSize: '0.76rem',
+            fontWeight: 500,
+            animation: 'slideUp 0.2s cubic-bezier(0.16, 1, 0.3, 1)'
+          }}
+        >
+          {overlayToast.isError ? '⚠ ' : '✓ '}
+          {overlayToast.message}
+        </div>
+      )}
     </div>
   );
 };

@@ -1041,6 +1041,194 @@ inline bool httpDownloadToFile(
   return true;
 }
 
+inline bool httpStreamDownloadToFile(
+    const std::string& url,
+    const std::wstring& destPath,
+    bool allowSelfSignedTls,
+    std::string& outErr,
+    std::string& outSha256Hex,
+    std::string* outHeaderSha256 = nullptr,
+    size_t maxBytes = 256u * 1024u * 1024u,
+    DWORD timeoutMs = 120000,
+    const std::vector<std::pair<std::string, std::string>>& headers = {},
+    WinHttpCancelCtx* cancelCtx = nullptr) {
+  outErr.clear();
+  outSha256Hex.clear();
+  if (outHeaderSha256) outHeaderSha256->clear();
+  if (cancelCtx && cancelCtx->isCancelled()) {
+    outErr = "Download cancelled";
+    return false;
+  }
+  ParsedUrl u = crackHttpUrl(url);
+  if (!u.valid) {
+    outErr = "Invalid URL: " + url;
+    return false;
+  }
+
+  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.6.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.6.1", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hSession) {
+    outErr = "WinHttpOpen failed";
+    return false;
+  }
+
+  WinHttpSetTimeouts(hSession, 15000, 15000, timeoutMs, timeoutMs);
+  DWORD secProto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+  WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secProto, sizeof(secProto));
+  DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+  WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
+
+  HINTERNET hConn = WinHttpConnect(hSession, u.host.c_str(), u.port, 0);
+  if (!hConn) {
+    outErr = "WinHttpConnect failed";
+    WinHttpCloseHandle(hSession);
+    return false;
+  }
+
+  DWORD flags = u.isHttps ? WINHTTP_FLAG_SECURE : 0;
+  HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", u.pathAndQuery.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+  if (!hReq) {
+    outErr = "WinHttpOpenRequest failed";
+    WinHttpCloseHandle(hConn);
+    WinHttpCloseHandle(hSession);
+    return false;
+  }
+
+  if (u.isHttps && allowSelfSignedTls) {
+    DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+    WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
+  }
+
+  std::wstring hdrBlock;
+  for (const auto& kv : headers) {
+    hdrBlock += utf8ToWide(kv.first) + L": " + utf8ToWide(kv.second) + L"\r\n";
+  }
+  if (cancelCtx && !cancelCtx->attachRequest(hReq)) {
+    WinHttpCloseHandle(hReq);
+    WinHttpCloseHandle(hConn);
+    WinHttpCloseHandle(hSession);
+    outErr = "Download cancelled";
+    return false;
+  }
+
+  typedef LONG(WINAPI *PFN_BCryptOpenAlg)(PVOID*, LPCWSTR, LPCWSTR, ULONG);
+  typedef LONG(WINAPI *PFN_BCryptCloseAlg)(PVOID, ULONG);
+  typedef LONG(WINAPI *PFN_BCryptCreateHash)(PVOID, PVOID*, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+  typedef LONG(WINAPI *PFN_BCryptHashData)(PVOID, PUCHAR, ULONG, ULONG);
+  typedef LONG(WINAPI *PFN_BCryptFinishHash)(PVOID, PUCHAR, ULONG, ULONG);
+  typedef LONG(WINAPI *PFN_BCryptDestroyHash)(PVOID);
+  HMODULE hBc = loadSystemLibrary(L"bcrypt.dll");
+  auto fnOpen = hBc ? reinterpret_cast<PFN_BCryptOpenAlg>(reinterpret_cast<void*>(GetProcAddress(hBc, "BCryptOpenAlgorithmProvider"))) : nullptr;
+  auto fnClose = hBc ? reinterpret_cast<PFN_BCryptCloseAlg>(reinterpret_cast<void*>(GetProcAddress(hBc, "BCryptCloseAlgorithmProvider"))) : nullptr;
+  auto fnCreate = hBc ? reinterpret_cast<PFN_BCryptCreateHash>(reinterpret_cast<void*>(GetProcAddress(hBc, "BCryptCreateHash"))) : nullptr;
+  auto fnData = hBc ? reinterpret_cast<PFN_BCryptHashData>(reinterpret_cast<void*>(GetProcAddress(hBc, "BCryptHashData"))) : nullptr;
+  auto fnFinish = hBc ? reinterpret_cast<PFN_BCryptFinishHash>(reinterpret_cast<void*>(GetProcAddress(hBc, "BCryptFinishHash"))) : nullptr;
+  auto fnDestroy = hBc ? reinterpret_cast<PFN_BCryptDestroyHash>(reinterpret_cast<void*>(GetProcAddress(hBc, "BCryptDestroyHash"))) : nullptr;
+
+  std::wstring tmpPath = destPath + L".tmp." + utf8ToWide(randomHexStr(4));
+  HANDLE hOut = INVALID_HANDLE_VALUE;
+  PVOID hAlg = nullptr;
+  PVOID hHash = nullptr;
+  bool success = false;
+
+  BOOL ok = WinHttpSendRequest(
+      hReq,
+      hdrBlock.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdrBlock.c_str(),
+      hdrBlock.empty() ? 0 : static_cast<DWORD>(hdrBlock.size()),
+      WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+
+  if (ok && (!cancelCtx || !cancelCtx->isCancelled()) && WinHttpReceiveResponse(hReq, nullptr)) {
+    DWORD code = 0, codeSz = sizeof(code);
+    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &codeSz, WINHTTP_NO_HEADER_INDEX);
+    if (code >= 200 && code < 300) {
+      if (outHeaderSha256) {
+        wchar_t shaHdr[128]{};
+        DWORD shaHdrBytes = sizeof(shaHdr);
+        if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_CUSTOM, L"X-Vitrine-Codec-Sha256", shaHdr, &shaHdrBytes, WINHTTP_NO_HEADER_INDEX)) {
+          *outHeaderSha256 = toLowerAscii(trimAscii(wideToUtf8(shaHdr)));
+        }
+      }
+      hOut = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (hOut != INVALID_HANDLE_VALUE) {
+        if (fnOpen && fnCreate && fnData && fnFinish && fnDestroy && fnClose) {
+          if (fnOpen(&hAlg, L"SHA256", nullptr, 0) == 0) {
+            if (fnCreate(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) != 0) {
+              fnClose(hAlg, 0);
+              hAlg = nullptr;
+            }
+          }
+        }
+        size_t totalBytes = 0;
+        DWORD avail = 0;
+        bool writeOk = true;
+        std::vector<uint8_t> chunkBuf;
+        while ((!cancelCtx || !cancelCtx->isCancelled()) && WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+          if (totalBytes + avail > maxBytes) {
+            outErr = "Streamed download exceeded maximum allowed size";
+            writeOk = false;
+            break;
+          }
+          chunkBuf.resize(avail);
+          DWORD readGot = 0;
+          if (!WinHttpReadData(hReq, chunkBuf.data(), avail, &readGot) || readGot == 0) break;
+          if (!writeBytesWithHandle(hOut, chunkBuf.data(), readGot)) {
+            outErr = "Disk write failed during download";
+            writeOk = false;
+            break;
+          }
+          if (hHash) fnData(hHash, chunkBuf.data(), readGot, 0);
+          totalBytes += readGot;
+        }
+        FlushFileBuffers(hOut);
+        CloseHandle(hOut);
+        hOut = INVALID_HANDLE_VALUE;
+
+        if (writeOk && totalBytes > 0 && (!cancelCtx || !cancelCtx->isCancelled())) {
+          if (hHash) {
+            BYTE digest[32]{};
+            if (fnFinish(hHash, digest, sizeof(digest), 0) == 0) {
+              char hex[65]{};
+              for (int i = 0; i < 32; ++i) std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
+              outSha256Hex = hex;
+            }
+          }
+          if (MoveFileExW(tmpPath.c_str(), destPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            success = true;
+          } else {
+            outErr = "Failed finalizing streamed download";
+          }
+        } else if (outErr.empty()) {
+          outErr = (cancelCtx && cancelCtx->isCancelled()) ? "Download cancelled" : "Empty download response";
+        }
+      } else {
+        outErr = "Failed creating temporary download file";
+      }
+    } else {
+      outErr = "HTTP " + fmtInt(static_cast<int>(code)) + " downloading " + url;
+    }
+  } else {
+    outErr = (cancelCtx && cancelCtx->isCancelled())
+        ? "Download cancelled"
+        : ("WinHttp request failed (err=" + fmtInt(GetLastError()) + ")");
+  }
+
+  if (hOut != INVALID_HANDLE_VALUE) CloseHandle(hOut);
+  if (!success) DeleteFileW(tmpPath.c_str());
+  if (hHash && fnDestroy) fnDestroy(hHash);
+  if (hAlg && fnClose) fnClose(hAlg, 0);
+
+  if (cancelCtx) {
+    HINTERNET owned = cancelCtx->detachRequest();
+    if (owned) WinHttpCloseHandle(owned);
+    cancelCtx->waitForPendingCancelClose();
+  } else {
+    WinHttpCloseHandle(hReq);
+  }
+  WinHttpCloseHandle(hConn);
+  WinHttpCloseHandle(hSession);
+  return success;
+}
+
 // ============================================================================
 // Dynamic WinHTTP WebSocket Client (WSS/WS with runtime Win8+ API resolution)
 // ============================================================================
@@ -2037,6 +2225,32 @@ inline std::wstring resolveExeInEnvBlockPath(const void* pEnvBlock, const wchar_
  * Assigns a suspended child process to an optional Job Object, resumes it,
  * drains its redirected output pipe up to timeoutMs, and closes all process/pipe/job handles.
  */
+inline void normalizeCapturedOutputToUtf8(std::string& raw) {
+  if (raw.empty()) return;
+  if (raw.size() >= 3 &&
+      static_cast<unsigned char>(raw[0]) == 0xEF &&
+      static_cast<unsigned char>(raw[1]) == 0xBB &&
+      static_cast<unsigned char>(raw[2]) == 0xBF) {
+    raw.erase(0, 3);
+  }
+  if (raw.empty()) return;
+  // Validate strict UTF-8; if invalid, transcode from Windows ANSI/OEM codepage -> UTF-8
+  int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+  if (wlen > 0) return;
+
+  UINT fallbackCp = CP_ACP;
+  wlen = MultiByteToWideChar(fallbackCp, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+  if (wlen <= 0) {
+    fallbackCp = GetOEMCP();
+    wlen = MultiByteToWideChar(fallbackCp, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+  }
+  if (wlen <= 0) return;
+  std::wstring wide(static_cast<size_t>(wlen), L'\0');
+  MultiByteToWideChar(fallbackCp, 0, raw.data(), static_cast<int>(raw.size()), &wide[0], wlen);
+  std::string converted = wideToUtf8(wide);
+  if (!converted.empty()) raw = std::move(converted);
+}
+
 inline void waitAndCaptureProcess(
     PROCESS_INFORMATION& pi,
     HANDLE hJob,
@@ -2050,6 +2264,7 @@ inline void waitAndCaptureProcess(
 
   r.launched = true;
   uint64_t startTick = GetTickCount64();
+  constexpr size_t kMaxCaptureBytes = 4u * 1024u * 1024u;
   char buf[4096];
   auto drainPipe = [&](DWORD maxReads) {
     DWORD avail = 0;
@@ -2057,7 +2272,10 @@ inline void waitAndCaptureProcess(
     while (reads < maxReads && PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
       DWORD got = 0;
       if (!ReadFile(hRead, buf, sizeof(buf), &got, nullptr) || got == 0) break;
-      if (r.output.size() < 512 * 1024) r.output.append(buf, got);
+      if (r.output.size() < kMaxCaptureBytes) {
+        size_t take = std::min<size_t>(got, kMaxCaptureBytes - r.output.size());
+        r.output.append(buf, take);
+      }
       ++reads;
     }
   };
@@ -2077,6 +2295,7 @@ inline void waitAndCaptureProcess(
       }
       TerminateProcess(pi.hProcess, 124);
       WaitForSingleObject(pi.hProcess, 1000);
+      normalizeCapturedOutputToUtf8(r.output);
       r.output += "\n[Command timed out]";
       r.exitCode = 124;
       CloseHandle(hRead);
@@ -2093,6 +2312,7 @@ inline void waitAndCaptureProcess(
   CloseHandle(hRead);
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
+  normalizeCapturedOutputToUtf8(r.output);
 }
 
 inline ExecResult runProcessCapture(
@@ -2710,7 +2930,33 @@ inline std::string regReadStringValue(HKEY hKey, const wchar_t* valName) {
   return "";
 }
 
-inline std::string collectInstalledSoftwareJson() {
+inline std::string regReadDwordOrStr(HKEY hKey, const wchar_t* valName, DWORD& outDword, bool& hasDword) {
+  hasDword = false;
+  outDword = 0;
+  DWORD sz = sizeof(outDword);
+  DWORD ty = 0;
+  if (RegQueryValueExW(hKey, valName, nullptr, &ty, reinterpret_cast<LPBYTE>(&outDword), &sz) == ERROR_SUCCESS && ty == REG_DWORD) {
+    hasDword = true;
+    return "";
+  }
+  return regReadStringValue(hKey, valName);
+}
+
+inline bool isMsiGuidString(const std::string& s) {
+  if (s.size() != 38 || s.front() != '{' || s.back() != '}') return false;
+  for (size_t i = 1; i + 1 < s.size(); ++i) {
+    char c = s[i];
+    if (i == 9 || i == 14 || i == 19 || i == 24) {
+      if (c != '-') return false;
+    } else if (!std::isxdigit(static_cast<unsigned char>(c))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline std::string collectInstalledSoftwareJson(
+    const std::vector<std::pair<std::string, std::string>>& wingetUpdates = {}) {
   const REGSAM views[2] = {KEY_READ | KEY_WOW64_64KEY, KEY_READ | KEY_WOW64_32KEY};
   const HKEY roots[2] = {HKEY_LOCAL_MACHINE, HKEY_LOCAL_MACHINE};
   const wchar_t* subKey = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
@@ -2718,11 +2964,12 @@ inline std::string collectInstalledSoftwareJson() {
   std::string out = "[";
   bool first = true;
   size_t count = 0;
+  constexpr size_t kMaxSw = 1500;
 
-  for (int v = 0; v < 2 && count < 300; v++) {
+  for (int v = 0; v < 2 && count < kMaxSw; v++) {
     HKEY hkParent = nullptr;
     if (RegOpenKeyExW(roots[v], subKey, 0, views[v], &hkParent) != ERROR_SUCCESS) continue;
-    for (DWORD idx = 0; count < 300; idx++) {
+    for (DWORD idx = 0; count < kMaxSw; idx++) {
       wchar_t keyName[256]{};
       DWORD keyLen = 255;
       if (RegEnumKeyExW(hkParent, idx, keyName, &keyLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
@@ -2736,6 +2983,11 @@ inline std::string collectInstalledSoftwareJson() {
       std::string dispName = skip ? "" : regReadStringValue(hkItem, L"DisplayName");
       std::string dispVer = skip ? "" : regReadStringValue(hkItem, L"DisplayVersion");
       std::string publisher = skip ? "" : regReadStringValue(hkItem, L"Publisher");
+      std::string quietUninst = skip ? "" : regReadStringValue(hkItem, L"QuietUninstallString");
+      std::string rawUninst = skip ? "" : regReadStringValue(hkItem, L"UninstallString");
+      DWORD winInst = 0;
+      bool hasWinInst = false;
+      if (!skip) regReadDwordOrStr(hkItem, L"WindowsInstaller", winInst, hasWinInst);
       RegCloseKey(hkItem);
 
       if (dispName.empty()) continue;
@@ -2748,11 +3000,66 @@ inline std::string collectInstalledSoftwareJson() {
       }
       if (dup) continue;
       seenNames.push_back(dispName);
+
+      std::string keyNameUtf8 = wideToUtf8(std::wstring(keyName, keyLen));
+      bool isMsiGuid = isMsiGuidString(keyNameUtf8);
+      std::string rawLow = toLowerAscii(rawUninst);
+      std::string quietLow = toLowerAscii(quietUninst);
+      bool isMsi = (hasWinInst && winInst == 1) || isMsiGuid ||
+                   rawLow.find("msiexec") != std::string::npos ||
+                   quietLow.find("msiexec") != std::string::npos;
+
+      bool hasSilentFlag =
+          rawLow.find(" /s") != std::string::npos ||
+          rawLow.find(" /silent") != std::string::npos ||
+          rawLow.find(" /verysilent") != std::string::npos ||
+          rawLow.find(" /quiet") != std::string::npos ||
+          rawLow.find(" /qn") != std::string::npos ||
+          rawLow.find(" --uninstall") != std::string::npos;
+      bool isInnoUnins = rawLow.find("unins0") != std::string::npos && rawLow.find(".exe") != std::string::npos;
+      bool silentSupported = !quietUninst.empty() || isMsi || hasSilentFlag || isInnoUnins;
+
+      std::string finalUninst;
+      if (!quietUninst.empty()) {
+        finalUninst = quietUninst;
+      } else if (isMsi && isMsiGuid) {
+        finalUninst = "msiexec.exe /x " + keyNameUtf8 + " /qn /norestart";
+      } else if (!rawUninst.empty()) {
+        finalUninst = rawUninst;
+        if (isInnoUnins && !hasSilentFlag) {
+          finalUninst += " /VERYSILENT /NORESTART";
+        }
+      }
+
+      std::string pkgMgr = isMsi ? "msi" : "win32";
+      std::string availVer;
+      std::string updProvider;
+      std::string dispLow = toLowerAscii(dispName);
+      for (const auto& wu : wingetUpdates) {
+        std::string wLow = toLowerAscii(wu.first);
+        if (!wLow.empty() && (dispLow == wLow || dispLow.find(wLow) != std::string::npos || wLow.find(dispLow) != std::string::npos)) {
+          availVer = wu.second;
+          updProvider = "winget";
+          break;
+        }
+      }
+
       if (!first) out += ",";
       first = false;
       out += "{\"name\":\"" + jsonEscape(dispName) + "\","
              "\"version\":\"" + jsonEscape(dispVer.empty() ? "unknown" : dispVer) + "\","
-             "\"publisher\":\"" + jsonEscape(publisher.empty() ? "Installed Application" : publisher) + "\"}";
+             "\"publisher\":\"" + jsonEscape(publisher.empty() ? "Installed Application" : publisher) + "\","
+             "\"packageManager\":\"" + pkgMgr + "\","
+             "\"silentUninstallSupported\":" + std::string(silentSupported ? "true" : "false");
+      if (!finalUninst.empty()) {
+        out += ",\"uninstallCommand\":\"" + jsonEscape(finalUninst) + "\"";
+      }
+      if (!availVer.empty()) {
+        out += ",\"availableVersion\":\"" + jsonEscape(availVer) + "\","
+               "\"updateProvider\":\"" + jsonEscape(updProvider) + "\","
+               "\"autoPatchable\":true";
+      }
+      out += "}";
       count++;
     }
     RegCloseKey(hkParent);
@@ -3570,6 +3877,685 @@ inline std::string collectRecentWinEventAlertsJson() {
   return arr;
 }
 
+struct PrimaryNetworkTelemetry {
+  std::string interfaceName;
+  std::string localIp;
+  std::string mac;
+  std::string gatewayIp;
+  std::string gatewayMac;
+  std::string subnet;
+  std::string ssid;
+  std::string connectionType = "ethernet";
+};
+
+inline std::string resolveGatewayMacFromArp(const std::string& gatewayIp) {
+  if (gatewayIp.empty()) return "";
+  IN_ADDR gwIn{};
+  if (InetPtonA(AF_INET, gatewayIp.c_str(), &gwIn) != 1) return "";
+  DWORD targetAddr = gwIn.S_un.S_addr;
+
+  ULONG tblSz = 0;
+  if (GetIpNetTable(nullptr, &tblSz, FALSE) == ERROR_INSUFFICIENT_BUFFER && tblSz > 0) {
+    std::vector<uint8_t> netBuf(tblSz);
+    auto* nt = reinterpret_cast<PMIB_IPNETTABLE>(netBuf.data());
+    if (GetIpNetTable(nt, &tblSz, FALSE) == NO_ERROR) {
+      for (DWORD i = 0; i < nt->dwNumEntries; ++i) {
+        if (nt->table[i].dwAddr == targetAddr && nt->table[i].dwPhysAddrLen >= 6) {
+          bool allZero = true;
+          for (DWORD b = 0; b < 6; ++b) {
+            if (nt->table[i].bPhysAddr[b] != 0) { allZero = false; break; }
+          }
+          if (!allZero) {
+            char macBuf[24]{};
+            std::snprintf(macBuf, sizeof(macBuf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                nt->table[i].bPhysAddr[0], nt->table[i].bPhysAddr[1], nt->table[i].bPhysAddr[2],
+                nt->table[i].bPhysAddr[3], nt->table[i].bPhysAddr[4], nt->table[i].bPhysAddr[5]);
+            return std::string(macBuf);
+          }
+        }
+      }
+    }
+  }
+
+  ULONG macAddr[2]{};
+  ULONG macLen = 6;
+  if (SendARP(targetAddr, 0, macAddr, &macLen) == NO_ERROR && macLen >= 6) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(macAddr);
+    char macBuf[24]{};
+    std::snprintf(macBuf, sizeof(macBuf), "%02X:%02X:%02X:%02X:%02X:%02X",
+        p[0], p[1], p[2], p[3], p[4], p[5]);
+    return std::string(macBuf);
+  }
+  return "";
+}
+
+inline std::string queryActiveWifiSsid() {
+  // Dynamic wlanapi.dll load preserves Windows Server Core compatibility without -lwlanapi
+  HMODULE hWlan = loadSystemLibrary(L"wlanapi.dll");
+  if (hWlan) {
+    struct VitrineDot11Ssid {
+      ULONG uSSIDLength;
+      UCHAR ucSSID[32];
+    };
+    struct VitrineWlanIfInfo {
+      GUID InterfaceGuid;
+      WCHAR strInterfaceDescription[256];
+      DWORD isState;
+    };
+    struct VitrineWlanIfList {
+      DWORD dwNumberOfItems;
+      DWORD dwIndex;
+      VitrineWlanIfInfo InterfaceInfo[1];
+    };
+    struct VitrineWlanAssocAttrs {
+      VitrineDot11Ssid dot11Ssid;
+      DWORD dot11BssType;
+      UCHAR dot11Bssid[6];
+      DWORD dot11PhyType;
+      ULONG uDot11PhyIndex;
+      ULONG wlanSignalQuality;
+      ULONG ulRxRate;
+      ULONG ulTxRate;
+    };
+    struct VitrineWlanConnAttrs {
+      DWORD isState;
+      DWORD wlanConnectionMode;
+      WCHAR strProfileName[256];
+      VitrineWlanAssocAttrs wlanAssociationAttributes;
+      BYTE rest[128];
+    };
+    typedef DWORD(WINAPI *PFN_WlanOpenHandle)(DWORD, PVOID, PDWORD, PHANDLE);
+    typedef DWORD(WINAPI *PFN_WlanCloseHandle)(HANDLE, PVOID);
+    typedef DWORD(WINAPI *PFN_WlanEnumInterfaces)(HANDLE, PVOID, VitrineWlanIfList**);
+    typedef DWORD(WINAPI *PFN_WlanQueryInterface)(HANDLE, const GUID*, DWORD, PVOID, PDWORD, PVOID*, PVOID);
+    typedef VOID(WINAPI *PFN_WlanFreeMemory)(PVOID);
+
+    auto fnOpen = reinterpret_cast<PFN_WlanOpenHandle>(reinterpret_cast<void*>(GetProcAddress(hWlan, "WlanOpenHandle")));
+    auto fnClose = reinterpret_cast<PFN_WlanCloseHandle>(reinterpret_cast<void*>(GetProcAddress(hWlan, "WlanCloseHandle")));
+    auto fnEnum = reinterpret_cast<PFN_WlanEnumInterfaces>(reinterpret_cast<void*>(GetProcAddress(hWlan, "WlanEnumInterfaces")));
+    auto fnQuery = reinterpret_cast<PFN_WlanQueryInterface>(reinterpret_cast<void*>(GetProcAddress(hWlan, "WlanQueryInterface")));
+    auto fnFree = reinterpret_cast<PFN_WlanFreeMemory>(reinterpret_cast<void*>(GetProcAddress(hWlan, "WlanFreeMemory")));
+    if (fnOpen && fnClose && fnEnum && fnQuery && fnFree) {
+      DWORD negVer = 0;
+      HANDLE hClient = nullptr;
+      if (fnOpen(2, nullptr, &negVer, &hClient) == ERROR_SUCCESS && hClient) {
+        VitrineWlanIfList* pList = nullptr;
+        std::string ssid;
+        if (fnEnum(hClient, nullptr, &pList) == ERROR_SUCCESS && pList) {
+          for (DWORD i = 0; i < pList->dwNumberOfItems; ++i) {
+            if (pList->InterfaceInfo[i].isState != 1 /* wlan_interface_state_connected */) continue;
+            DWORD dataSz = 0;
+            VitrineWlanConnAttrs* pConn = nullptr;
+            if (fnQuery(hClient, &pList->InterfaceInfo[i].InterfaceGuid, 7 /* wlan_intf_opcode_current_connection */,
+                        nullptr, &dataSz, reinterpret_cast<PVOID*>(&pConn), nullptr) == ERROR_SUCCESS && pConn) {
+              ULONG sl = std::min<ULONG>(32, pConn->wlanAssociationAttributes.dot11Ssid.uSSIDLength);
+              if (sl > 0) {
+                ssid.assign(reinterpret_cast<const char*>(pConn->wlanAssociationAttributes.dot11Ssid.ucSSID), sl);
+                ssid = trimAscii(ssid);
+              }
+              fnFree(pConn);
+              if (!ssid.empty()) break;
+            }
+          }
+          fnFree(pList);
+        }
+        fnClose(hClient, nullptr);
+        if (!ssid.empty()) return ssid;
+      }
+    }
+  }
+
+  std::wstring netshExe = getSystemBinaryPath(L"netsh.exe");
+  if (netshExe.empty()) netshExe = L"netsh.exe";
+  ExecResult er = runProcessCapture(L"\"" + netshExe + L"\" wlan show interfaces", true, 3000);
+  if (er.launched && er.exitCode == 0 && !er.output.empty()) {
+    size_t pos = 0;
+    while (pos < er.output.size()) {
+      size_t nl = er.output.find('\n', pos);
+      if (nl == std::string::npos) nl = er.output.size();
+      std::string line = trimAscii(er.output.substr(pos, nl - pos));
+      if (line.rfind("SSID", 0) == 0 && line.rfind("BSSID", 0) != 0) {
+        size_t colon = line.find(':');
+        if (colon != std::string::npos) {
+          std::string val = trimAscii(line.substr(colon + 1));
+          if (!val.empty()) return val;
+        }
+      }
+      pos = nl + 1;
+    }
+  }
+  return "";
+}
+
+inline PrimaryNetworkTelemetry collectPrimaryNetworkTelemetry() {
+  PrimaryNetworkTelemetry net;
+  ULONG sz = 16384;
+  std::vector<uint8_t> buf(sz);
+  DWORD flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS;
+  DWORD ret = GetAdaptersAddresses(AF_INET, flags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &sz);
+  if (ret == ERROR_BUFFER_OVERFLOW) {
+    buf.resize(sz);
+    ret = GetAdaptersAddresses(AF_INET, flags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &sz);
+  }
+  if (ret != NO_ERROR) return net;
+
+  int bestScore = -100000;
+  for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()); a != nullptr; a = a->Next) {
+    if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+    std::string mac;
+    bool hasRealMac = false;
+    if (a->PhysicalAddressLength >= 6) {
+      bool allZero = true;
+      for (ULONG i = 0; i < 6; ++i) {
+        if (a->PhysicalAddress[i] != 0) { allZero = false; break; }
+      }
+      if (!allZero) {
+        hasRealMac = true;
+        char macBuf[32];
+        std::snprintf(macBuf, sizeof(macBuf), "%02X:%02X:%02X:%02X:%02X:%02X",
+            a->PhysicalAddress[0], a->PhysicalAddress[1], a->PhysicalAddress[2],
+            a->PhysicalAddress[3], a->PhysicalAddress[4], a->PhysicalAddress[5]);
+        mac = macBuf;
+      }
+    }
+    std::string gwIp;
+    for (auto* gw = a->FirstGatewayAddress; gw != nullptr; gw = gw->Next) {
+      if (gw->Address.lpSockaddr && gw->Address.lpSockaddr->sa_family == AF_INET) {
+        char gwStr[64]{};
+        auto* gsin = reinterpret_cast<sockaddr_in*>(gw->Address.lpSockaddr);
+        if (InetNtopA(AF_INET, &gsin->sin_addr, gwStr, sizeof(gwStr))) {
+          gwIp = gwStr;
+          if (!gwIp.empty() && gwIp != "0.0.0.0") break;
+        }
+      }
+    }
+    bool hasGateway = !gwIp.empty() && gwIp != "0.0.0.0";
+    std::string friendly = a->FriendlyName ? wideToUtf8(std::wstring(a->FriendlyName)) : "Adapter";
+    std::string desc = a->Description ? wideToUtf8(std::wstring(a->Description)) : "";
+    bool virtualName = isVirtualWinAdapterHint(friendly) || isVirtualWinAdapterHint(desc);
+    bool tunnelType = (a->IfType == IF_TYPE_TUNNEL || a->IfType == IF_TYPE_PPP || a->IfType == IF_TYPE_PROP_VIRTUAL);
+
+    for (auto* ua = a->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+      if (ua->Address.lpSockaddr && ua->Address.lpSockaddr->sa_family == AF_INET) {
+        char ipStr[64]{};
+        auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
+        if (InetNtopA(AF_INET, &sin->sin_addr, ipStr, sizeof(ipStr))) {
+          std::string ip(ipStr);
+          if (ip.rfind("127.", 0) == 0 || ip.rfind("169.254.", 0) == 0) continue;
+          int score = 0;
+          if (hasRealMac) score += 100;
+          if (hasGateway) score += 80;
+          if (a->IfType == IF_TYPE_ETHERNET_CSMACD) score += 60;
+          else if (a->IfType == IF_TYPE_IEEE80211) score += 50;
+          if (!tunnelType) score += 50;
+          else score -= 60;
+          if (!isCgnatIpv4Str(ip)) score += 40;
+          else score -= 40;
+          if (!virtualName) score += 30;
+          else score -= 30;
+
+          if (score > bestScore) {
+            bestScore = score;
+            net.interfaceName = friendly;
+            net.localIp = ip;
+            net.mac = mac;
+            net.gatewayIp = hasGateway ? gwIp : "";
+            net.connectionType = (a->IfType == IF_TYPE_IEEE80211) ? "wifi" : "ethernet";
+            uint8_t plen = ua->OnLinkPrefixLength;
+            if (plen >= 1 && plen <= 32) {
+              uint32_t ipHost = ntohl(sin->sin_addr.S_un.S_addr);
+              uint32_t mask = (plen == 32) ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32 - plen));
+              uint32_t netHost = ipHost & mask;
+              IN_ADDR netAddr{};
+              netAddr.S_un.S_addr = htonl(netHost);
+              char netStr[64]{};
+              if (InetNtopA(AF_INET, &netAddr, netStr, sizeof(netStr))) {
+                net.subnet = std::string(netStr) + "/" + fmtInt(plen);
+              }
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  if (!net.gatewayIp.empty()) {
+    net.gatewayMac = resolveGatewayMacFromArp(net.gatewayIp);
+  }
+  if (net.connectionType == "wifi") {
+    net.ssid = queryActiveWifiSsid();
+  }
+  return net;
+}
+
+inline std::string readWindowsOsProductKey() {
+  constexpr DWORD kMsdm = 0x4D53444D;
+  UINT sz = GetSystemFirmwareTable(kMsdm, 0, nullptr, 0);
+  if (sz >= 85 && sz <= 4096) {
+    std::vector<uint8_t> msdm(sz);
+    if (GetSystemFirmwareTable(kMsdm, 0, msdm.data(), sz) == sz) {
+      uint32_t keyLen = static_cast<uint32_t>(msdm[52]) |
+                        (static_cast<uint32_t>(msdm[53]) << 8) |
+                        (static_cast<uint32_t>(msdm[54]) << 16) |
+                        (static_cast<uint32_t>(msdm[55]) << 24);
+      if (keyLen >= 20 && keyLen <= 64 && 56u + keyLen <= sz) {
+        std::string oa3(reinterpret_cast<const char*>(&msdm[56]), keyLen);
+        oa3 = trimAscii(oa3);
+        if (oa3.size() >= 25) return oa3;
+      }
+    }
+  }
+
+  HKEY hk = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                    0, KEY_READ | KEY_WOW64_64KEY, &hk) == ERROR_SUCCESS) {
+    BYTE buf[512]{};
+    DWORD bSz = sizeof(buf);
+    DWORD ty = 0;
+    if (RegQueryValueExW(hk, L"DigitalProductId", nullptr, &ty, buf, &bSz) == ERROR_SUCCESS &&
+        ty == REG_BINARY && bSz >= 67) {
+      const char* chars = "BCDFGHJKMPQRTVWXY2346789";
+      bool isWin8 = ((buf[66] / 6) & 1) != 0;
+      buf[66] = static_cast<BYTE>((buf[66] & 0xF7) | ((isWin8 ? 1 : 0) << 2));
+      std::string key;
+      for (int i = 24; i >= 0; --i) {
+        int cur = 0;
+        for (int j = 14; j >= 0; --j) {
+          cur = cur * 256 + buf[j + 52];
+          buf[j + 52] = static_cast<BYTE>(cur / 24);
+          cur = cur % 24;
+        }
+        key.insert(key.begin(), chars[cur]);
+      }
+      if (isWin8 && !key.empty()) {
+        const char* p = std::strchr(chars, key[0]);
+        if (p) {
+          size_t last = static_cast<size_t>(p - chars);
+          key = key.substr(1, last) + "N" + key.substr(last + 1);
+        }
+      }
+      std::string formatted;
+      for (size_t i = 0; i < key.size(); ++i) {
+        if (i > 0 && (i % 5) == 0) formatted.push_back('-');
+        formatted.push_back(key[i]);
+      }
+      RegCloseKey(hk);
+      return formatted;
+    }
+    RegCloseKey(hk);
+  }
+  return "";
+}
+
+inline std::string collectPendingRebootReasonsJson() {
+  std::string out = "[";
+  bool first = true;
+  auto pushReason = [&](const std::string& r) {
+    if (r.empty()) return;
+    if (!first) out += ",";
+    first = false;
+    out += "\"" + jsonEscape(r) + "\"";
+  };
+  if (regKeyExistsHklm(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending")) {
+    pushReason("CBS Component RebootPending");
+  }
+  if (regKeyExistsHklm(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired")) {
+    pushReason("Windows Update RebootRequired");
+  }
+  HKEY hkSm = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager", 0, KEY_READ | KEY_WOW64_64KEY, &hkSm) == ERROR_SUCCESS) {
+    DWORD sz = 0, ty = 0;
+    if (RegQueryValueExW(hkSm, L"PendingFileRenameOperations", nullptr, &ty, nullptr, &sz) == ERROR_SUCCESS && sz > 4) {
+      pushReason("PendingFileRenameOperations queued");
+    }
+    RegCloseKey(hkSm);
+  }
+  std::string actName, pendName;
+  HKEY hkAct = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName", 0, KEY_READ, &hkAct) == ERROR_SUCCESS) {
+    actName = regReadStringValue(hkAct, L"ComputerName");
+    RegCloseKey(hkAct);
+  }
+  HKEY hkPend = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName", 0, KEY_READ, &hkPend) == ERROR_SUCCESS) {
+    pendName = regReadStringValue(hkPend, L"ComputerName");
+    RegCloseKey(hkPend);
+  }
+  if (!actName.empty() && !pendName.empty() && _stricmp(actName.c_str(), pendName.c_str()) != 0) {
+    pushReason("Pending Computer Rename (" + actName + " -> " + pendName + ")");
+  }
+  out += "]";
+  return out;
+}
+
+inline void collectDeepInventoryDetails(
+    std::string& outSmartJson,
+    std::string& outDriversJson,
+    std::string& outAvJson,
+    std::string& outGpusJson,
+    std::vector<std::pair<std::string, std::string>>& outWingetUpdates) {
+  outSmartJson = "[]";
+  outDriversJson = "[]";
+  outAvJson = "[]";
+  outGpusJson = "[]";
+  outWingetUpdates.clear();
+
+  std::wstring psExe = getSystemBinaryPath(L"WindowsPowerShell\\v1.0\\powershell.exe");
+  if (psExe.empty() || !fileExists(psExe)) psExe = L"powershell.exe";
+
+  std::wstring cmd = L"\"" + psExe + L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
+      L"$ProgressPreference='SilentlyContinue';$ErrorActionPreference='SilentlyContinue';"
+      L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;$OutputEncoding=[System.Text.Encoding]::UTF8;"
+      L"$smart=@();try{Get-PhysicalDisk|ForEach-Object{$r=$_ |Get-StorageReliabilityCounter;$smart+=@{model=[string]$_.FriendlyName;mediaType=[string]$_.MediaType;busType=[string]$_.BusType;health=[string]$_.HealthStatus;sizeGb=[math]::Round(($_.Size/1GB),1);temperatureC=if($r){$r.Temperature}else{$null};wearPct=if($r){$r.Wear}else{$null};powerOnHours=if($r){$r.PowerOnHours}else{$null}}}}catch{};"
+      L"$drv=@();try{$drv=@(Get-CimInstance Win32_PnPSignedDriver|Where-Object{$_.DeviceName -and $_.DriverProviderName -and $_.DriverProviderName -ne 'Microsoft'}|Select-Object -First 80|ForEach-Object{$dt='';try{if($_.DriverDate){$dt=([datetime]$_.DriverDate).ToString('yyyy-MM-dd')}}catch{};@{device=[string]$_.DeviceName;provider=[string]$_.DriverProviderName;version=[string]$_.DriverVersion;date=$dt;deviceClass=[string]$_.DeviceClass}})}catch{};"
+      L"$av=@();try{Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct|ForEach-Object{$av+=@{name=[string]$_.displayName;enabled=(($_.productState -band 0x1000) -ne 0);upToDate=(($_.productState -band 0x10) -eq 0);stateHex=('0x{0:X}' -f $_.productState)}}}catch{};"
+      L"try{$mp=Get-MpComputerStatus;if($mp){$av+=@{name='Microsoft Defender Antivirus';enabled=[bool]$mp.RealTimeProtectionEnabled;upToDate=(-not $mp.AntivirusSignatureAge -or $mp.AntivirusSignatureAge -le 3);signatureVersion=[string]$mp.AntivirusSignatureVersion}}}catch{};"
+      L"$regV=@{};try{Get-ChildItem 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}'|Where-Object{$_.PSChildName -match '^\\d{4}$'}|ForEach-Object{$p=Get-ItemProperty $_.PSPath;if($p -and $p.DriverDesc){$rm=if($p.'HardwareInformation.qwMemorySize' -ne $null){$p.'HardwareInformation.qwMemorySize'}else{$p.'HardwareInformation.MemorySize'};if($rm -ne $null){$mb=0;if($rm -is [byte[]] -and $rm.Length -ge 8){$mb=[double][BitConverter]::ToUInt64($rm,0)}elseif($rm -is [byte[]] -and $rm.Length -ge 4){$mb=[double][BitConverter]::ToUInt32($rm,0)}else{try{$mb=[double]$rm}catch{}};if($mb -gt 0){$regV[[string]$p.DriverDesc]=[math]::Round($mb/1MB,0)}}}}}catch{};"
+      L"$gpus=@(Get-CimInstance Win32_VideoController|ForEach-Object{$gn=[string]$_.Name;$gl=$gn.ToLower();$vn=if($gl -match 'nvidia|geforce|quadro|rtx|gtx'){'nvidia'}elseif($gl -match 'amd|radeon|ati'){'amd'}elseif($gl -match 'intel|arc|iris|uhd'){'intel'}else{'other'};$vm=if($regV.ContainsKey($gn)){$regV[$gn]}elseif($_.AdapterRAM){[math]::Round([double]$_.AdapterRAM/1MB,0)}else{$null};@{name=$gn;vendor=$vn;vramMb=$vm;driverVersion=[string]$_.DriverVersion;status=[string]$_.Status}});"
+      L"$wu=@();try{$wg=$null;$wc=Get-Command winget -ErrorAction SilentlyContinue;if($wc){$wg=$wc.Source}else{$wg=(Get-Item 'C:\\Program Files\\WindowsApps\\Microsoft.DesktopAppInstaller_*\\winget.exe'|Select-Object -First 1).FullName};if($wg){$lines=& $wg upgrade --accept-source-agreements --disable-interactivity 2>$null;$inTbl=$false;foreach($l in $lines){$s=[string]$l;if($s -match '^-+$'){$inTbl=$true;continue};if($inTbl -and $s.Trim() -and $s -notmatch 'upgrades available'){$cols=$s.Trim() -split '\\s{2,}';if($cols.Count -ge 4){$wu+=@{name=$cols[0].Trim();availableVersion=$cols[3].Trim()}}}}}}catch{};"
+      L"Write-Output ('__VDEEP__' + (@{smart=$smart;drivers=$drv;avProducts=$av;gpus=$gpus;wingetUpdates=$wu}|ConvertTo-Json -Depth 5 -Compress) + '__VDEEP_END__')\"";
+
+  ExecResult er = runProcessCapture(cmd, true, 30000);
+  if (!er.launched || er.output.empty()) return;
+  size_t sPos = er.output.find("__VDEEP__");
+  if (sPos == std::string::npos) return;
+  sPos += 9;
+  size_t ePos = er.output.find("__VDEEP_END__", sPos);
+  if (ePos == std::string::npos || ePos <= sPos) return;
+  std::string rawJson = er.output.substr(sPos, ePos - sPos);
+  JsonVal parsed;
+  if (!parseJson(rawJson, parsed) || parsed.type != JsonVal::J_OBJ) return;
+
+  if (const JsonVal* v = parsed.get("smart"); v && v->type == JsonVal::J_ARR) {
+    outSmartJson = serializeJson(*v);
+  }
+  if (const JsonVal* v = parsed.get("drivers"); v && v->type == JsonVal::J_ARR) {
+    outDriversJson = serializeJson(*v);
+  }
+  if (const JsonVal* v = parsed.get("avProducts"); v && v->type == JsonVal::J_ARR) {
+    outAvJson = serializeJson(*v);
+  }
+  if (const JsonVal* v = parsed.get("gpus"); v && v->type == JsonVal::J_ARR) {
+    outGpusJson = serializeJson(*v);
+  }
+  if (const JsonVal* v = parsed.get("wingetUpdates"); v && v->type == JsonVal::J_ARR) {
+    for (const auto& item : v->arrVal) {
+      std::string nm = trimAscii(item.getStr("name"));
+      std::string av = trimAscii(item.getStr("availableVersion"));
+      if (!nm.empty() && !av.empty()) {
+        outWingetUpdates.emplace_back(nm, av);
+      }
+    }
+  }
+}
+
+inline ExecResult executeWindowsEnableWol() {
+  std::wstring psExe = getSystemBinaryPath(L"WindowsPowerShell\\v1.0\\powershell.exe");
+  if (psExe.empty() || !fileExists(psExe)) psExe = L"powershell.exe";
+  std::wstring cmd = L"\"" + psExe + L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
+      L"$ProgressPreference='SilentlyContinue';$ErrorActionPreference='Continue';"
+      L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;$OutputEncoding=[System.Text.Encoding]::UTF8;"
+      L"$okCount=0;$logs=@();"
+      L"$nics=@(Get-NetAdapter -Physical -ErrorAction SilentlyContinue|Where-Object{$_.Status -eq 'Up' -or $_.MediaConnectionState -eq 'Connected'});"
+      L"if($nics.Count -eq 0){$nics=@(Get-NetAdapter -Physical -ErrorAction SilentlyContinue)};"
+      L"if($nics.Count -eq 0){Write-Error 'No physical network adapters found for Wake-on-LAN';exit 1};"
+      L"foreach($n in $nics){"
+        L"$logs+=('Configuring NIC: ' + $n.Name + ' (' + $n.InterfaceDescription + ')');"
+        L"try{Set-NetAdapterPowerManagement -Name $n.Name -WakeOnMagicPacket Enabled -ErrorAction Stop;$logs+='  Set-NetAdapterPowerManagement WakeOnMagicPacket=Enabled';$okCount++}catch{$logs+=('  Set-NetAdapterPowerManagement: ' + $_.Exception.Message)};"
+        L"foreach($prop in @('*WakeOnMagicPacket','WakeOnMagicPacket','ShutdownWakeOnLan')){"
+          L"$ap=Get-NetAdapterAdvancedProperty -Name $n.Name -RegistryKeyword $prop -ErrorAction SilentlyContinue;"
+          L"if($ap){try{Set-NetAdapterAdvancedProperty -Name $n.Name -RegistryKeyword $prop -RegistryValue 1 -ErrorAction Stop;$logs+=('  AdvancedProperty ' + $prop + '=1');$okCount++}catch{try{Set-NetAdapterAdvancedProperty -Name $n.Name -RegistryKeyword $prop -DisplayValue 'Enabled' -ErrorAction Stop;$logs+=('  AdvancedProperty ' + $prop + '=Enabled');$okCount++}catch{}}}"
+        L"};"
+        L"try{$pc=& powercfg /deviceenablewake $n.InterfaceDescription 2>&1;$logs+=('  powercfg /deviceenablewake: ' + ($pc -join ' '));if($LASTEXITCODE -eq 0){$okCount++}}catch{};"
+        L"try{Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue|Where-Object{$_.PSChildName -match '^\\d{4}$'}|ForEach-Object{$p=Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue;if($p -and $p.NetCfgInstanceId -eq $n.InterfaceGuid){Set-ItemProperty -Path $_.PSPath -Name 'PnPCapabilities' -Value 256 -Type DWord -ErrorAction SilentlyContinue;$logs+='  Registry PnPCapabilities=256'}}}catch{}"
+      L"};"
+      L"$armed=(powercfg /devicequery wake_armed 2>&1|Out-String).Trim();"
+      L"$logs+=('wake_armed: ' + $armed);"
+      L"$logs|ForEach-Object{Write-Output $_};"
+      L"if($okCount -gt 0){exit 0}else{Write-Error 'Unable to enable Wake-on-LAN on any physical adapter';exit 1}\"";
+  return runProcessCapture(cmd, true, 30000);
+}
+
+inline bool isValidPeBinaryFile(const std::wstring& path, uint64_t minBytes = 65536) {
+  HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (hf == INVALID_HANDLE_VALUE) return false;
+  LARGE_INTEGER sz{};
+  bool ok = false;
+  if (GetFileSizeEx(hf, &sz) && static_cast<uint64_t>(sz.QuadPart) >= minBytes) {
+    IMAGE_DOS_HEADER dos{};
+    DWORD rd = 0;
+    if (ReadFile(hf, &dos, sizeof(dos), &rd, nullptr) && rd == sizeof(dos) &&
+        dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0 &&
+        static_cast<uint64_t>(dos.e_lfanew) + sizeof(DWORD) <= static_cast<uint64_t>(sz.QuadPart)) {
+      LARGE_INTEGER off{};
+      off.QuadPart = dos.e_lfanew;
+      DWORD ntSig = 0;
+      if (SetFilePointerEx(hf, off, nullptr, FILE_BEGIN) &&
+          ReadFile(hf, &ntSig, sizeof(ntSig), &rd, nullptr) && rd == sizeof(ntSig) &&
+          ntSig == IMAGE_NT_SIGNATURE) {
+        ok = true;
+      }
+    }
+  }
+  CloseHandle(hf);
+  return ok;
+}
+
+inline bool parseExpectedSha256FromText(const std::string& raw, const std::string& targetFilename, std::string& outHex) {
+  outHex.clear();
+  auto isHex64 = [](const std::string& s) -> bool {
+    if (s.size() != 64) return false;
+    for (char c : s) {
+      if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+    }
+    return true;
+  };
+  std::string trimmed = trimAscii(raw);
+  if (isHex64(trimmed)) {
+    outHex = toLowerAscii(trimmed);
+    return true;
+  }
+  size_t pos = 0;
+  std::string targetLow = toLowerAscii(targetFilename);
+  while (pos < raw.size()) {
+    size_t nl = raw.find('\n', pos);
+    if (nl == std::string::npos) nl = raw.size();
+    std::string line = trimAscii(raw.substr(pos, nl - pos));
+    if (line.size() >= 64) {
+      std::string cand = line.substr(0, 64);
+      if (isHex64(cand)) {
+        if (targetLow.empty() || toLowerAscii(line).find(targetLow) != std::string::npos || line.size() == 64) {
+          outHex = toLowerAscii(cand);
+          return true;
+        }
+      }
+    }
+    pos = nl + 1;
+  }
+  return false;
+}
+
+inline bool ensureWindowsFfmpegInstalled(
+    const std::wstring& selfDir,
+    const std::string& serverUrl,
+    const std::string& authHeaderName,
+    const std::string& authHeaderVal,
+    bool allowSelfSignedTls,
+    std::string& outStatus,
+    WinHttpCancelCtx* cancelCtx = nullptr) {
+  outStatus.clear();
+  if (selfDir.empty() || !isSafeDirectoryNoReparse(selfDir)) {
+    outStatus = "unsafe_self_dir";
+    return false;
+  }
+  HANDLE hSetupMtx = CreateMutexW(nullptr, FALSE, L"Global\\VitrineFfmpegSetupLock");
+  if (!hSetupMtx) hSetupMtx = CreateMutexW(nullptr, FALSE, L"Local\\VitrineFfmpegSetupLock");
+  struct ScopedMtx {
+    HANDLE h;
+    bool locked;
+    ~ScopedMtx() {
+      if (h) {
+        if (locked) ReleaseMutex(h);
+        CloseHandle(h);
+      }
+    }
+  } mtxGuard{hSetupMtx, false};
+  if (hSetupMtx) {
+    DWORD wr = WaitForSingleObject(hSetupMtx, 180000);
+    if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) {
+      mtxGuard.locked = true;
+    } else {
+      outStatus = "lock_timeout";
+      return false;
+    }
+  }
+  std::wstring codecsDir = joinPath(selfDir, L"codecs");
+  std::wstring finalPath = joinPath(codecsDir, L"ffmpeg.exe");
+  if (fileExists(finalPath) && isValidPeBinaryFile(finalPath, 1024 * 1024)) {
+    outStatus = "already_installed";
+    return true;
+  }
+  if (!ensureDirRecursive(codecsDir) || !isSafeDirectoryNoReparse(codecsDir)) {
+    outStatus = "codecs_dir_failed";
+    return false;
+  }
+  if (isWinProcessElevated()) {
+    grantUsersReadExecAcl(codecsDir);
+  }
+
+  std::string arch = detectWindowsArch();
+  if (!serverUrl.empty() && !authHeaderVal.empty()) {
+    std::string srvBase = serverUrl;
+    while (!srvBase.empty() && srvBase.back() == '/') srvBase.pop_back();
+    std::string packUrl = srvBase + "/api/agent/codec-pack?os=windows&arch=" + urlEncodeAscii(arch);
+    std::wstring stagePath = joinPath(codecsDir, L"ffmpeg.exe.stage." + utf8ToWide(randomHexStr(4)));
+    std::string dlErr, actualSha, hdrSha;
+    std::vector<std::pair<std::string, std::string>> hdrs = {{authHeaderName, authHeaderVal}};
+    if (httpStreamDownloadToFile(packUrl, stagePath, allowSelfSignedTls, dlErr, actualSha, &hdrSha, 160u * 1024u * 1024u, 60000, hdrs, cancelCtx)) {
+      bool shaOk = hdrSha.empty() || actualSha == hdrSha;
+      if (shaOk && isValidPeBinaryFile(stagePath, 1024 * 1024)) {
+        if (MoveFileExW(stagePath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+          if (isWinProcessElevated()) grantUsersReadExecAcl(finalPath);
+          outStatus = "installed_from_server";
+          return true;
+        }
+      }
+      DeleteFileW(stagePath.c_str());
+    }
+  }
+
+  if (cancelCtx && cancelCtx->isCancelled()) {
+    outStatus = "cancelled";
+    return false;
+  }
+
+  struct FfmpegReleaseSource {
+    const char* zipUrl;
+    const char* shaUrl;
+    const char* zipFilename;
+  };
+  std::vector<FfmpegReleaseSource> sources;
+  if (arch == "arm64") {
+    sources.push_back({
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-winarm64-gpl.zip",
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256",
+        "ffmpeg-master-latest-winarm64-gpl.zip"});
+  } else {
+    sources.push_back({
+        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256",
+        "ffmpeg-release-essentials.zip"});
+    sources.push_back({
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256",
+        "ffmpeg-master-latest-win64-gpl.zip"});
+  }
+
+  for (const auto& src : sources) {
+    if (cancelCtx && cancelCtx->isCancelled()) {
+      outStatus = "cancelled";
+      return false;
+    }
+    HttpResponse shaRes = httpRequest(src.shaUrl, "GET", "", {}, false, 15000, cancelCtx);
+    std::string expectedSha;
+    if (shaRes.statusCode < 200 || shaRes.statusCode >= 300 ||
+        !parseExpectedSha256FromText(shaRes.body, src.zipFilename, expectedSha)) {
+      continue;
+    }
+
+    std::wstring stageDir = joinPath(codecsDir, L"stage-" + utf8ToWide(randomHexStr(6)));
+    if (!ensureDirRecursive(stageDir) || !isSafeDirectoryNoReparse(stageDir)) continue;
+    std::wstring zipPath = joinPath(stageDir, L"ffmpeg.zip");
+    std::wstring unpackDir = joinPath(stageDir, L"unpacked");
+    ensureDirRecursive(unpackDir);
+
+    std::string dlErr, actualSha;
+    bool dlOk = httpStreamDownloadToFile(
+        src.zipUrl, zipPath, false, dlErr, actualSha, nullptr,
+        240u * 1024u * 1024u, 180000, {}, cancelCtx);
+    if (!dlOk || actualSha.empty() || actualSha != expectedSha) {
+      deleteDirectoryTreeNative(stageDir, false);
+      continue;
+    }
+
+    WIN32_FILE_ATTRIBUTE_DATA zfad{};
+    uint64_t zipSize = 0;
+    if (GetFileAttributesExW(zipPath.c_str(), GetFileExInfoStandard, &zfad)) {
+      zipSize = (static_cast<uint64_t>(zfad.nFileSizeHigh) << 32) | zfad.nFileSizeLow;
+    }
+    if (zipSize < 10ULL * 1024ULL * 1024ULL) {
+      deleteDirectoryTreeNative(stageDir, false);
+      continue;
+    }
+
+    std::wstring psExe = getSystemBinaryPath(L"WindowsPowerShell\\v1.0\\powershell.exe");
+    if (psExe.empty() || !fileExists(psExe)) psExe = L"powershell.exe";
+    std::wstring expandCmd = L"\"" + psExe + L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
+        L"$ProgressPreference='SilentlyContinue';Expand-Archive -LiteralPath '" + zipPath + L"' -DestinationPath '" + unpackDir + L"' -Force\"";
+    ExecResult ex = runProcessCapture(expandCmd, true, 120000);
+    std::wstring extractedFfmpeg;
+    if (ex.launched && ex.exitCode == 0) {
+      WIN32_FIND_DATAW ffd{};
+      HANDLE hFind = FindFirstFileW(joinPath(unpackDir, L"*").c_str(), &ffd);
+      if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+          if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0) continue;
+          if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            std::wstring cand = joinPath(joinPath(joinPath(unpackDir, ffd.cFileName), L"bin"), L"ffmpeg.exe");
+            if (fileExists(cand)) { extractedFfmpeg = cand; break; }
+            std::wstring candRoot = joinPath(joinPath(unpackDir, ffd.cFileName), L"ffmpeg.exe");
+            if (fileExists(candRoot)) { extractedFfmpeg = candRoot; break; }
+          } else if (_wcsicmp(ffd.cFileName, L"ffmpeg.exe") == 0) {
+            extractedFfmpeg = joinPath(unpackDir, ffd.cFileName);
+            break;
+          }
+        } while (FindNextFileW(hFind, &ffd));
+        FindClose(hFind);
+      }
+    }
+
+    if (!extractedFfmpeg.empty() && isValidPeBinaryFile(extractedFfmpeg, 10ULL * 1024ULL * 1024ULL)) {
+      ExecResult ver = runProcessCapture(L"\"" + extractedFfmpeg + L"\" -hide_banner -version", true, 5000);
+      if (ver.launched && ver.exitCode == 0) {
+        std::wstring stageExe = joinPath(codecsDir, L"ffmpeg.exe.stage");
+        if (CopyFileW(extractedFfmpeg.c_str(), stageExe.c_str(), FALSE) &&
+            MoveFileExW(stageExe.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+          if (isWinProcessElevated()) grantUsersReadExecAcl(finalPath);
+          deleteDirectoryTreeNative(stageDir, false);
+          outStatus = "installed_from_official_https";
+          return true;
+        }
+        DeleteFileW(stageExe.c_str());
+      }
+    }
+    deleteDirectoryTreeNative(stageDir, false);
+  }
+
+  outStatus = "download_or_verify_failed";
+  return false;
+}
+
 struct CachedWinHostInfo {
   SmbiosInfo smbios;
   WindowsFormFactor ff;
@@ -3633,6 +4619,20 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
 
   std::string primaryIp, primaryMac;
   std::string adaptersJson = collectNetworkAdaptersJson(primaryIp, primaryMac);
+  PrimaryNetworkTelemetry netInfo = collectPrimaryNetworkTelemetry();
+  if (primaryIp.empty() || primaryIp == "127.0.0.1") {
+    if (!netInfo.localIp.empty()) primaryIp = netInfo.localIp;
+  }
+  if (primaryMac.empty() && !netInfo.mac.empty()) primaryMac = netInfo.mac;
+
+  std::string smartJson, driversJson, avProductsJson, gpusJson, osProdKey, rebootReasonsJson, softwareJson;
+  if (includeFullInventory) {
+    std::vector<std::pair<std::string, std::string>> wingetUpdates;
+    collectDeepInventoryDetails(smartJson, driversJson, avProductsJson, gpusJson, wingetUpdates);
+    osProdKey = readWindowsOsProductKey();
+    rebootReasonsJson = collectPendingRebootReasonsJson();
+    softwareJson = collectInstalledSoftwareJson(wingetUpdates);
+  }
 
   const CachedWinHostInfo& hostInfo = getCachedWinHostInfo();
   const SmbiosInfo& smbios = hostInfo.smbios;
@@ -3679,12 +4679,20 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
   out += "\"companionVersion\":\"3.6.1\",";
   out += "\"trayVersion\":\"3.6.1\",";
   out += "\"protocolVersion\":3,";
+  out += std::string("\"fullInventory\":") + (includeFullInventory ? "true" : "false") + ",";
   out += "\"hostname\":\"" + jsonEscape(hostInfo.hostname) + "\",";
   out += "\"osType\":\"windows\",";
   out += "\"osVersion\":\"" + jsonEscape(osVer) + "\",";
   out += "\"deviceRole\":\"" + jsonEscape(ff.inferredRole) + "\",";
   out += "\"ipAddress\":\"" + jsonEscape(primaryIp) + "\",";
+  out += "\"localIp\":\"" + jsonEscape(netInfo.localIp.empty() ? primaryIp : netInfo.localIp) + "\",";
   out += "\"macAddress\":\"" + jsonEscape(primaryMac) + "\",";
+  out += "\"interfaceName\":\"" + jsonEscape(netInfo.interfaceName) + "\",";
+  out += "\"gatewayIp\":\"" + jsonEscape(netInfo.gatewayIp) + "\",";
+  out += "\"gatewayMac\":\"" + jsonEscape(netInfo.gatewayMac) + "\",";
+  out += "\"subnet\":\"" + jsonEscape(netInfo.subnet) + "\",";
+  out += "\"ssid\":\"" + jsonEscape(netInfo.ssid) + "\",";
+  out += "\"connectionType\":\"" + jsonEscape(netInfo.connectionType) + "\",";
   out += "\"serialNumber\":\"" + jsonEscape(smbios.serialNumber) + "\",";
   out += "\"cpuUsage\":" + fmtDouble(cpuUsage) + ",";
   out += "\"ramUsage\":" + fmtInt(ramPct) + ",";
@@ -3741,13 +4749,27 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
          "\"volumes\":" + volumesJson + "},";
   out += "\"network\":{\"primaryIp\":\"" + jsonEscape(primaryIp) + "\","
          "\"primaryMac\":\"" + jsonEscape(primaryMac) + "\","
+         "\"interfaceName\":\"" + jsonEscape(netInfo.interfaceName) + "\","
+         "\"gatewayIp\":\"" + jsonEscape(netInfo.gatewayIp) + "\","
+         "\"gatewayMac\":\"" + jsonEscape(netInfo.gatewayMac) + "\","
+         "\"subnet\":\"" + jsonEscape(netInfo.subnet) + "\","
+         "\"ssid\":\"" + jsonEscape(netInfo.ssid) + "\","
+         "\"connectionType\":\"" + jsonEscape(netInfo.connectionType) + "\","
          "\"netRxMbps\":" + fmtDouble(rxMbps) + ","
          "\"netTxMbps\":" + fmtDouble(txMbps) + ","
          "\"adapters\":" + adaptersJson + "},";
+  if (includeFullInventory && !gpusJson.empty()) {
+    out += "\"gpus\":" + gpusJson + ",";
+  }
   out += "\"os\":{\"osType\":\"windows\",\"osVersion\":\"" + jsonEscape(osVer) + "\",\"uptimeSeconds\":" + fmtUint64(upSec) + "}";
   out += "}";
   if (includeFullInventory) {
-    out += ",\"installedSoftware\":" + collectInstalledSoftwareJson();
+    if (!osProdKey.empty()) out += ",\"osProductKey\":\"" + jsonEscape(osProdKey) + "\"";
+    if (!rebootReasonsJson.empty()) out += ",\"rebootReasons\":" + rebootReasonsJson;
+    if (!smartJson.empty()) out += ",\"smartDetails\":" + smartJson;
+    if (!driversJson.empty()) out += ",\"oemDrivers\":" + driversJson;
+    if (!avProductsJson.empty()) out += ",\"avProducts\":" + avProductsJson;
+    out += ",\"installedSoftware\":" + (softwareJson.empty() ? collectInstalledSoftwareJson() : softwareJson);
   }
   out += "}";
   return out;

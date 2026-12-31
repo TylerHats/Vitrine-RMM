@@ -13,6 +13,7 @@
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <unordered_map>
 
 #ifdef __APPLE__
 #include <net/if_dl.h>
@@ -405,15 +406,246 @@ inline std::string detectPosixPreferredSourceIp() {
   return outIp;
 }
 
-inline std::string collectPosixNetworkAdaptersJson(std::string& outPrimaryIp, std::string& outPrimaryMac) {
+struct PosixPrimaryNetDetails {
+  std::string interfaceName;
+  std::string localIp;
+  std::string macAddress;
+  std::string publicIp;
+  std::string gatewayIp;
+  std::string gatewayMac;
+  std::string subnet;
+  std::string ssid;
+  std::string connectionType = "ethernet";
+};
+
+inline bool isPublicIpv4(const std::string& ip) {
+  unsigned int a = 0, b = 0, c = 0, d = 0;
+  if (std::sscanf(ip.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return false;
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  if (a == 0 || a == 10 || a == 127) return false;
+  if (a == 169 && b == 254) return false;
+  if (a == 172 && b >= 16 && b <= 31) return false;
+  if (a == 192 && b == 168) return false;
+  if (a == 100 && b >= 64 && b <= 127) return false;
+  if (a >= 224) return false;
+  return true;
+}
+
+inline std::string computeCidrSubnet(uint32_t ipNetOrder, uint32_t maskNetOrder) {
+  if (maskNetOrder == 0) return "";
+  uint32_t netAddr = ipNetOrder & maskNetOrder;
+  uint32_t mHost = ntohl(maskNetOrder);
+  int prefix = 0;
+  while (prefix < 32 && (mHost & (1u << (31 - prefix))) != 0) {
+    ++prefix;
+  }
+  struct in_addr na{};
+  na.s_addr = netAddr;
+  char buf[64]{};
+  if (!::inet_ntop(AF_INET, &na, buf, sizeof(buf))) return "";
+  return std::string(buf) + "/" + std::to_string(prefix);
+}
+
+inline std::string detectPosixDefaultGatewayIp(const std::string& preferredIface) {
+#ifdef __linux__
+  std::ifstream rifs("/proc/net/route");
+  std::string ln;
+  std::getline(rifs, ln);
+  std::string fallbackGw;
+  int bestMetric = 0x7FFFFFFF;
+  while (std::getline(rifs, ln)) {
+    std::istringstream iss(ln);
+    std::string iface, dest, gwHex, flagsStr;
+    int refcnt = 0, use = 0, metric = 0;
+    if (!(iss >> iface >> dest >> gwHex >> flagsStr >> refcnt >> use >> metric)) continue;
+    if (dest != "00000000" || gwHex.size() != 8) continue;
+    uint32_t rawGw = static_cast<uint32_t>(std::strtoul(gwHex.c_str(), nullptr, 16));
+    if (rawGw == 0) continue;
+    struct in_addr ga{};
+    ga.s_addr = rawGw;
+    char buf[64]{};
+    if (!::inet_ntop(AF_INET, &ga, buf, sizeof(buf))) continue;
+    std::string gwIp(buf);
+    if (!preferredIface.empty() && iface == preferredIface) {
+      return gwIp;
+    }
+    if (metric < bestMetric) {
+      bestMetric = metric;
+      fallbackGw = gwIp;
+    }
+  }
+  return fallbackGw;
+#else
+  (void)preferredIface;
+  std::string out = trimStr(runSimpleCmd("route -n get default 2>/dev/null | awk '/gateway:/ {print $2; exit}'", 2000));
+  if (!out.empty()) return out;
+  return "";
+#endif
+}
+
+inline std::string normalizeMacStr(const std::string& raw) {
+  std::string hex;
+  hex.reserve(12);
+  for (char c : raw) {
+    if (std::isxdigit(static_cast<unsigned char>(c))) {
+      hex.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+    }
+  }
+  if (hex.size() != 12) return "";
+  std::string out;
+  for (size_t i = 0; i < 12; i += 2) {
+    if (i > 0) out.push_back(':');
+    out.push_back(hex[i]);
+    out.push_back(hex[i + 1]);
+  }
+  if (out == "00:00:00:00:00:00" || out == "FF:FF:FF:FF:FF:FF") return "";
+  return out;
+}
+
+inline std::string lookupPosixGatewayMac(const std::string& gatewayIp, const std::string& iface) {
+  if (gatewayIp.empty()) return "";
+#ifdef __linux__
+  {
+    std::ifstream aifs("/proc/net/arp");
+    std::string ln;
+    std::getline(aifs, ln);
+    while (std::getline(aifs, ln)) {
+      std::istringstream iss(ln);
+      std::string ip, hwType, flags, hwAddr, mask, dev;
+      if (!(iss >> ip >> hwType >> flags >> hwAddr >> mask >> dev)) continue;
+      if (ip == gatewayIp && (iface.empty() || dev == iface)) {
+        std::string mac = normalizeMacStr(hwAddr);
+        if (!mac.empty()) return mac;
+      }
+    }
+  }
+  if (pathExists("/sbin/ip") || pathExists("/usr/sbin/ip") || pathExists("/bin/ip") || pathExists("/usr/bin/ip")) {
+    bool safeIp = !gatewayIp.empty() && gatewayIp.size() <= 45;
+    for (char c : gatewayIp) {
+      if (!std::isxdigit(static_cast<unsigned char>(c)) && c != '.' && c != ':') { safeIp = false; break; }
+    }
+    if (safeIp) {
+      std::string nOut = runSimpleCmd("ip neigh show " + gatewayIp + " 2>/dev/null", 1500);
+      size_t llp = nOut.find("lladdr ");
+      if (llp != std::string::npos) {
+        std::istringstream iss(nOut.substr(llp + 7));
+        std::string rawMac;
+        if (iss >> rawMac) {
+          std::string mac = normalizeMacStr(rawMac);
+          if (!mac.empty()) return mac;
+        }
+      }
+    }
+  }
+  return "";
+#else
+  (void)iface;
+  bool safeIp = !gatewayIp.empty() && gatewayIp.size() <= 45;
+  for (char c : gatewayIp) {
+    if (!std::isxdigit(static_cast<unsigned char>(c)) && c != '.' && c != ':') { safeIp = false; break; }
+  }
+  if (!safeIp) return "";
+  std::string arpOut = runSimpleCmd("arp -n " + gatewayIp + " 2>/dev/null", 1500);
+  size_t atPos = arpOut.find(" at ");
+  if (atPos != std::string::npos) {
+    std::istringstream iss(arpOut.substr(atPos + 4));
+    std::string rawMac;
+    if (iss >> rawMac) {
+      std::istringstream mss(rawMac);
+      std::string oct, normalized;
+      int cnt = 0;
+      while (std::getline(mss, oct, ':')) {
+        if (oct.size() == 1) oct = "0" + oct;
+        if (oct.size() != 2) { cnt = 0; break; }
+        if (cnt > 0) normalized.push_back(':');
+        normalized += toLowerAscii(oct);
+        cnt++;
+      }
+      if (cnt == 6) return normalizeMacStr(normalized);
+    }
+  }
+  return "";
+#endif
+}
+
+inline void detectPosixConnectionTypeAndSsid(
+    const std::string& iface,
+    std::string& outConnType,
+    std::string& outSsid) {
+  outConnType = "ethernet";
+  outSsid.clear();
+  if (iface.empty()) return;
+  bool safeIf = iface.size() <= 32;
+  for (char c : iface) {
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_' && c != '.') {
+      safeIf = false;
+      break;
+    }
+  }
+  if (!safeIf) return;
+
+#ifdef __linux__
+  bool isWifi = pathExists("/sys/class/net/" + iface + "/wireless") ||
+                pathExists("/sys/class/net/" + iface + "/phy80211");
+  if (!isWifi) {
+    std::string lo = toLowerAscii(iface);
+    if (lo.rfind("wl", 0) == 0) isWifi = true;
+  }
+  if (isWifi) {
+    outConnType = "wifi";
+    std::string s = trimStr(runSimpleCmd("iwgetid -r " + iface + " 2>/dev/null || iwgetid -r 2>/dev/null", 1500));
+    if (s.empty()) {
+      s = trimStr(runSimpleCmd("nmcli -t -f active,ssid dev wifi 2>/dev/null | awk -F: '$1==\"yes\"{print $2; exit}'", 1500));
+    }
+    outSsid = s;
+  }
+#else
+  std::string hwPorts = runSimpleCmd("networksetup -listallhardwareports 2>/dev/null", 2000);
+  if (!hwPorts.empty()) {
+    std::istringstream iss(hwPorts);
+    std::string ln, curPort;
+    while (std::getline(iss, ln)) {
+      if (ln.rfind("Hardware Port:", 0) == 0) {
+        curPort = toLowerAscii(trimStr(ln.substr(14)));
+      } else if (ln.rfind("Device:", 0) == 0) {
+        std::string dev = trimStr(ln.substr(7));
+        if (dev == iface) {
+          if (curPort.find("wi-fi") != std::string::npos || curPort.find("airport") != std::string::npos) {
+            outConnType = "wifi";
+          }
+          break;
+        }
+      }
+    }
+  }
+  if (outConnType == "wifi") {
+    std::string s = trimStr(runSimpleCmd("networksetup -getairportnetwork " + iface + " 2>/dev/null", 1500));
+    const std::string pfx = "Current Wi-Fi Network: ";
+    if (s.rfind(pfx, 0) == 0) {
+      outSsid = trimStr(s.substr(pfx.size()));
+    }
+    if (outSsid.empty()) {
+      std::string sum = trimStr(runSimpleCmd("ipconfig getsummary " + iface + " 2>/dev/null | awk -F' : ' '/^  SSID : /{print $2; exit}'", 1500));
+      if (!sum.empty() && sum != "<redacted>") outSsid = sum;
+    }
+  }
+#endif
+}
+
+inline std::string collectPosixNetworkAdaptersJson(
+    std::string& outPrimaryIp,
+    std::string& outPrimaryMac,
+    PosixPrimaryNetDetails* outDetails = nullptr) {
   outPrimaryIp.clear();
   outPrimaryMac.clear();
+  if (outDetails) *outDetails = PosixPrimaryNetDetails{};
   struct NetEntry {
     std::string name;
     bool isUp = false;
     bool isRunning = false;
     bool isP2P = false;
     std::string ipv4;
+    std::string subnet;
     std::string mac;
   };
   std::vector<NetEntry> entries;
@@ -421,7 +653,7 @@ inline std::string collectPosixNetworkAdaptersJson(std::string& outPrimaryIp, st
     for (auto& e : entries) {
       if (e.name == name) return e;
     }
-    entries.push_back(NetEntry{name, false, false, false, "", ""});
+    entries.push_back(NetEntry{name, false, false, false, "", "", ""});
     return entries.back();
   };
 
@@ -442,6 +674,10 @@ inline std::string collectPosixNetworkAdaptersJson(std::string& outPrimaryIp, st
           std::string ip(ipBuf);
           if (ip.rfind("127.", 0) != 0 && ip.rfind("169.254.", 0) != 0 && ent.ipv4.empty()) {
             ent.ipv4 = ip;
+            if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+              auto* msin = reinterpret_cast<const struct sockaddr_in*>(ifa->ifa_netmask);
+              ent.subnet = computeCidrSubnet(sin->sin_addr.s_addr, msin->sin_addr.s_addr);
+            }
           }
         }
 #ifdef __APPLE__
@@ -478,8 +714,10 @@ inline std::string collectPosixNetworkAdaptersJson(std::string& outPrimaryIp, st
   std::string routeSrcIp = detectPosixPreferredSourceIp();
 
   int bestScore = -100000;
+  std::string bestIface;
   std::string bestIp;
   std::string bestMac;
+  std::string bestSubnet;
   std::string fallbackMac;
 
   std::string out = "[";
@@ -513,8 +751,10 @@ inline std::string collectPosixNetworkAdaptersJson(std::string& outPrimaryIp, st
 
       if (score > bestScore) {
         bestScore = score;
+        bestIface = e.name;
         bestIp = e.ipv4;
         bestMac = e.mac;
+        bestSubnet = e.subnet;
       }
     }
 
@@ -522,10 +762,22 @@ inline std::string collectPosixNetworkAdaptersJson(std::string& outPrimaryIp, st
     first = false;
     out += "{\"name\":\"" + jsonEscape(e.name) + "\","
            "\"mac\":\"" + jsonEscape(e.mac) + "\","
-           "\"ipv4\":\"" + jsonEscape(e.ipv4) + "\"}";
+           "\"ipv4\":\"" + jsonEscape(e.ipv4) + "\"";
+    if (!e.subnet.empty()) out += ",\"subnet\":\"" + jsonEscape(e.subnet) + "\"";
+    out += "}";
   }
   outPrimaryIp = bestIp;
   outPrimaryMac = !bestMac.empty() ? bestMac : fallbackMac;
+  if (outDetails) {
+    outDetails->interfaceName = !bestIface.empty() ? bestIface : defRouteIface;
+    outDetails->localIp = bestIp;
+    outDetails->macAddress = outPrimaryMac;
+    outDetails->publicIp = isPublicIpv4(bestIp) ? bestIp : "";
+    outDetails->subnet = bestSubnet;
+    outDetails->gatewayIp = detectPosixDefaultGatewayIp(outDetails->interfaceName);
+    outDetails->gatewayMac = lookupPosixGatewayMac(outDetails->gatewayIp, outDetails->interfaceName);
+    detectPosixConnectionTypeAndSsid(outDetails->interfaceName, outDetails->connectionType, outDetails->ssid);
+  }
   out += "]";
   return out;
 }
@@ -598,36 +850,126 @@ struct InstalledPackage {
   std::string version;
   std::string sourceName;     // Debian/Ubuntu source package, Alpine origin (what OSV.dev indexes)
   std::string sourceVersion;  // Debian/Ubuntu source version, or RPM [epoch:]version-release
-  InstalledPackage(std::string n, std::string v, std::string sn = "", std::string sv = "")
-      : name(std::move(n)), version(std::move(v)), sourceName(std::move(sn)), sourceVersion(std::move(sv)) {}
+  std::string packageManager;
+  std::string availableVersion;
+  std::string updateProvider;
+  bool silentUninstallSupported = false;
+  InstalledPackage(
+      std::string n,
+      std::string v,
+      std::string sn = "",
+      std::string sv = "",
+      std::string pm = "",
+      std::string av = "",
+      std::string up = "",
+      bool su = false)
+      : name(std::move(n)),
+        version(std::move(v)),
+        sourceName(std::move(sn)),
+        sourceVersion(std::move(sv)),
+        packageManager(std::move(pm)),
+        availableVersion(std::move(av)),
+        updateProvider(std::move(up)),
+        silentUninstallSupported(su) {}
 };
 
 static const size_t kMaxReportedPackages = 1500;
 
 inline std::vector<InstalledPackage> collectInstalledSoftwareList(const std::string& family) {
   std::vector<InstalledPackage> items;
+  std::unordered_map<std::string, std::pair<std::string, std::string>> updatesMap;
 #ifdef __APPLE__
   (void)family;
+  std::string brewBin;
+  if (pathExists("/opt/homebrew/bin/brew")) brewBin = "/opt/homebrew/bin/brew";
+  else if (pathExists("/usr/local/bin/brew")) brewBin = "/usr/local/bin/brew";
+  if (!brewBin.empty()) {
+    std::string brewUser = trimStr(runSimpleCmd("stat -f %Su '" + brewBin + "' 2>/dev/null", 1500));
+    std::string brewPfx = (!brewUser.empty() && ::geteuid() == 0 && brewUser != "root")
+        ? ("su -m " + brewUser + " -c ")
+        : "";
+    auto runBrewCmd = [&](const std::string& sub) -> std::string {
+      if (brewPfx.empty()) return runSimpleCmd(brewBin + " " + sub + " 2>/dev/null", 8000);
+      return runSimpleCmd(brewPfx + "'" + brewBin + " " + sub + "' 2>/dev/null", 8000);
+    };
+    std::string outUp = runBrewCmd("outdated --verbose");
+    std::istringstream uiss(outUp);
+    std::string uln;
+    while (std::getline(uiss, uln)) {
+      std::string t = trimStr(uln);
+      if (t.empty()) continue;
+      size_t sp = t.find(' ');
+      if (sp == std::string::npos) continue;
+      std::string pkg = t.substr(0, sp);
+      size_t lt = t.rfind('<');
+      size_t ne = t.rfind("!=");
+      std::string newVer;
+      if (lt != std::string::npos) newVer = trimStr(t.substr(lt + 1));
+      else if (ne != std::string::npos) newVer = trimStr(t.substr(ne + 2));
+      if (!pkg.empty() && !newVer.empty()) {
+        updatesMap[pkg] = {newVer, "brew"};
+      }
+    }
+    std::string brewList = runBrewCmd("list --versions");
+    std::istringstream liss(brewList);
+    std::string lln;
+    while (std::getline(liss, lln) && items.size() < kMaxReportedPackages) {
+      std::istringstream bss(lln);
+      std::string pkg, ver;
+      if (!(bss >> pkg >> ver) || pkg.empty()) continue;
+      auto uit = updatesMap.find(pkg);
+      items.emplace_back(
+          pkg, ver, "", "", "brew",
+          uit != updatesMap.end() ? uit->second.first : "",
+          uit != updatesMap.end() ? uit->second.second : "",
+          true);
+    }
+  }
   const char* appDirs[] = {"/Applications", "/System/Applications", nullptr};
   for (int i = 0; appDirs[i]; i++) {
     DIR* d = ::opendir(appDirs[i]);
     if (!d) continue;
     struct dirent* ent;
-    while ((ent = ::readdir(d)) != nullptr && items.size() < 300) {
+    while ((ent = ::readdir(d)) != nullptr && items.size() < kMaxReportedPackages) {
       std::string name = ent->d_name;
       if (name.size() > 4 && name.compare(name.size() - 4, 4, ".app") == 0) {
-        items.emplace_back(name.substr(0, name.size() - 4), "installed");
+        items.emplace_back(name.substr(0, name.size() - 4), "installed", "", "", "app", "", "", false);
       }
     }
     ::closedir(d);
   }
 #else
   if (family == "alpine" || pathExists("/lib/apk/db/installed")) {
+    std::string apkUp = runSimpleCmd("apk version -l '<' 2>/dev/null", 6000);
+    {
+      std::istringstream uiss(apkUp);
+      std::string uln;
+      while (std::getline(uiss, uln)) {
+        size_t lt = uln.find(" < ");
+        if (lt == std::string::npos) continue;
+        std::string left = trimStr(uln.substr(0, lt));
+        std::string right = trimStr(uln.substr(lt + 3));
+        size_t dash = std::string::npos;
+        for (size_t k = 1; k + 1 < left.size(); ++k) {
+          if (left[k] == '-' && std::isdigit(static_cast<unsigned char>(left[k + 1]))) dash = k;
+        }
+        if (dash != std::string::npos && !right.empty()) {
+          updatesMap[left.substr(0, dash)] = {right, "apk"};
+        }
+      }
+    }
     // apk database: blank-line separated records with P: (name), V: (version), o: (origin/source)
     std::ifstream db("/lib/apk/db/installed");
     std::string line, p, v, o;
     auto flush = [&]() {
-      if (!p.empty() && items.size() < kMaxReportedPackages) items.emplace_back(p, v, o, "");
+      if (!p.empty() && items.size() < kMaxReportedPackages) {
+        auto uit = updatesMap.find(p);
+        items.emplace_back(
+            p, v, o, "", "apk",
+            uit != updatesMap.end() ? uit->second.first : "",
+            uit != updatesMap.end() ? uit->second.second : "",
+            true);
+      }
       p.clear(); v.clear(); o.clear();
     };
     while (std::getline(db, line)) {
@@ -642,12 +984,68 @@ inline std::vector<InstalledPackage> collectInstalledSoftwareList(const std::str
     if (!items.empty()) return items;
   }
   std::string out;
+  std::string pmName;
   if (family == "debian" && pathExists("/usr/bin/dpkg-query")) {
+    pmName = "apt";
+    std::string aptUp = runSimpleCmd("apt list --upgradable 2>/dev/null", 8000);
+    std::istringstream uiss(aptUp);
+    std::string uln;
+    while (std::getline(uiss, uln)) {
+      size_t sl = uln.find('/');
+      if (sl == std::string::npos) continue;
+      std::string pkg = trimStr(uln.substr(0, sl));
+      std::istringstream rest(uln.substr(sl + 1));
+      std::string suite, newVer;
+      if ((rest >> suite >> newVer) && !pkg.empty() && !newVer.empty()) {
+        updatesMap[pkg] = {newVer, "apt"};
+      }
+    }
     out = runSimpleCmd("dpkg-query -W -f='${Package}\\t${Version}\\t${source:Package}\\t${source:Version}\\n' 2>/dev/null | head -n 1500");
   } else if (family == "rhel" && (pathExists("/usr/bin/rpm") || pathExists("/bin/rpm"))) {
+    pmName = pathExists("/usr/bin/dnf") ? "dnf" : "yum";
+    std::string rpmUp = runSimpleCmd(
+        "(command -v dnf >/dev/null 2>&1 && dnf -q check-update || yum -q check-update) 2>/dev/null || true", 10000);
+    std::istringstream uiss(rpmUp);
+    std::string uln;
+    while (std::getline(uiss, uln)) {
+      std::istringstream rss(uln);
+      std::string pkgArch, newVer, repo;
+      if (!(rss >> pkgArch >> newVer >> repo)) continue;
+      size_t dot = pkgArch.rfind('.');
+      std::string pkg = (dot != std::string::npos) ? pkgArch.substr(0, dot) : pkgArch;
+      if (!pkg.empty() && !newVer.empty()) {
+        updatesMap[pkg] = {newVer, pmName};
+      }
+    }
     out = runSimpleCmd("rpm -qa --qf '%{NAME}\\t%{VERSION}-%{RELEASE}\\t\\t%{EPOCH}\\n' 2>/dev/null | head -n 1500");
   } else if (family == "arch" && pathExists("/usr/bin/pacman")) {
+    pmName = "pacman";
+    std::string pacUp = runSimpleCmd("pacman -Qu 2>/dev/null || true", 6000);
+    std::istringstream uiss(pacUp);
+    std::string uln;
+    while (std::getline(uiss, uln)) {
+      std::istringstream pss(uln);
+      std::string pkg, oldVer, arrow, newVer;
+      if ((pss >> pkg >> oldVer >> arrow >> newVer) && arrow == "->" && !pkg.empty() && !newVer.empty()) {
+        updatesMap[pkg] = {newVer, "pacman"};
+      }
+    }
     out = runSimpleCmd("pacman -Q 2>/dev/null | tr ' ' '\\t' | head -n 1500");
+  } else if (family == "suse" && (pathExists("/usr/bin/rpm") || pathExists("/bin/rpm"))) {
+    pmName = "zypper";
+    std::string zypUp = runSimpleCmd("zypper -q list-updates 2>/dev/null || true", 8000);
+    std::istringstream uiss(zypUp);
+    std::string uln;
+    while (std::getline(uiss, uln)) {
+      std::vector<std::string> cells;
+      std::istringstream css(uln);
+      std::string cell;
+      while (std::getline(css, cell, '|')) cells.push_back(trimStr(cell));
+      if (cells.size() >= 5 && !cells[2].empty() && !cells[4].empty() && cells[2] != "Name") {
+        updatesMap[cells[2]] = {cells[4], "zypper"};
+      }
+    }
+    out = runSimpleCmd("rpm -qa --qf '%{NAME}\\t%{VERSION}-%{RELEASE}\\t\\t%{EPOCH}\\n' 2>/dev/null | head -n 1500");
   }
   std::istringstream iss(out);
   std::string line;
@@ -663,13 +1061,18 @@ inline std::vector<InstalledPackage> collectInstalledSoftwareList(const std::str
     if (cols.size() < 2 || cols[0].empty()) continue;
     std::string srcName = cols.size() > 2 ? cols[2] : "";
     std::string srcVer = cols.size() > 3 ? cols[3] : "";
-    if (family == "rhel") {
+    if (family == "rhel" || family == "suse") {
       // column 4 is %{EPOCH}; OSV matches on [epoch:]version-release
       std::string epoch = srcVer;
       srcVer = (epoch.empty() || epoch == "(none)" || epoch == "0") ? cols[1] : epoch + ":" + cols[1];
       srcName.clear();
     }
-    items.emplace_back(cols[0], cols[1], srcName, srcVer);
+    auto uit = updatesMap.find(cols[0]);
+    items.emplace_back(
+        cols[0], cols[1], srcName, srcVer, pmName,
+        uit != updatesMap.end() ? uit->second.first : "",
+        uit != updatesMap.end() ? uit->second.second : "",
+        !pmName.empty());
   }
 #endif
   return items;
@@ -749,7 +1152,8 @@ inline std::string collectTelemetryPayload(
   }
 
   std::string primaryIp, primaryMac;
-  std::string adaptersJson = collectPosixNetworkAdaptersJson(primaryIp, primaryMac);
+  PosixPrimaryNetDetails netDetails;
+  std::string adaptersJson = collectPosixNetworkAdaptersJson(primaryIp, primaryMac, &netDetails);
   std::string volumesJson = collectPosixVolumesJson();
 
   std::string loggedUser;
@@ -911,7 +1315,8 @@ inline std::string collectTelemetryPayload(
     js << "\"hostname\":\"" << jsonEscape(hostname) << "\","
        << "\"osType\":\"" << jsonEscape(osType) << "\","
        << "\"companionVersion\":\"3.6.1-posix\","
-       << "\"protocolVersion\":2,"
+       << "\"protocolVersion\":3,"
+       << "\"fullInventory\":" << (includeFullInventory ? "true" : "false") << ","
        << "\"agentVariant\":\"" << jsonEscape(variantTag) << "\",";
   } else {
     js << "\"agentVariant\":\"" << jsonEscape(variantTag) << "\",";
@@ -923,6 +1328,14 @@ inline std::string collectTelemetryPayload(
   js << "\"osVersion\":\"" << jsonEscape(osVer) << "\","
      << "\"osBuild\":\"" << jsonEscape(osBuild) << "\","
      << "\"ipAddress\":\"" << jsonEscape(primaryIp) << "\","
+     << "\"localIp\":\"" << jsonEscape(netDetails.localIp) << "\","
+     << "\"publicIp\":\"" << jsonEscape(netDetails.publicIp) << "\","
+     << "\"interfaceName\":\"" << jsonEscape(netDetails.interfaceName) << "\","
+     << "\"gatewayIp\":\"" << jsonEscape(netDetails.gatewayIp) << "\","
+     << "\"gatewayMac\":\"" << jsonEscape(netDetails.gatewayMac) << "\","
+     << "\"subnet\":\"" << jsonEscape(netDetails.subnet) << "\","
+     << "\"ssid\":\"" << jsonEscape(netDetails.ssid) << "\","
+     << "\"connectionType\":\"" << jsonEscape(netDetails.connectionType) << "\","
      << "\"macAddress\":\"" << jsonEscape(primaryMac) << "\","
      << "\"manufacturer\":\"" << jsonEscape(manufacturer) << "\","
      << "\"model\":\"" << jsonEscape(model) << "\","
@@ -987,6 +1400,14 @@ inline std::string collectTelemetryPayload(
      << "\"encryptionStatus\":\"" << (encrypted ? (distroFamily == "macos" ? "Encrypted" : "LUKS Encrypted") : "Unencrypted") << "\","
      << "\"volumes\":" << volumesJson << "},"
      << "\"network\":{\"primaryIp\":\"" << jsonEscape(primaryIp) << "\","
+     << "\"localIp\":\"" << jsonEscape(netDetails.localIp) << "\","
+     << "\"publicIp\":\"" << jsonEscape(netDetails.publicIp) << "\","
+     << "\"interfaceName\":\"" << jsonEscape(netDetails.interfaceName) << "\","
+     << "\"gatewayIp\":\"" << jsonEscape(netDetails.gatewayIp) << "\","
+     << "\"gatewayMac\":\"" << jsonEscape(netDetails.gatewayMac) << "\","
+     << "\"subnet\":\"" << jsonEscape(netDetails.subnet) << "\","
+     << "\"ssid\":\"" << jsonEscape(netDetails.ssid) << "\","
+     << "\"connectionType\":\"" << jsonEscape(netDetails.connectionType) << "\","
      << "\"primaryMac\":\"" << jsonEscape(primaryMac) << "\","
      << "\"netRxMbps\":" << nRx << ","
      << "\"netTxMbps\":" << nTx << ","
@@ -1001,6 +1422,10 @@ inline std::string collectTelemetryPayload(
       js << "{\"name\":\"" << jsonEscape(sw[i].name) << "\",\"version\":\"" << jsonEscape(sw[i].version) << "\"";
       if (!sw[i].sourceName.empty()) js << ",\"sourceName\":\"" << jsonEscape(sw[i].sourceName) << "\"";
       if (!sw[i].sourceVersion.empty()) js << ",\"sourceVersion\":\"" << jsonEscape(sw[i].sourceVersion) << "\"";
+      if (!sw[i].packageManager.empty()) js << ",\"packageManager\":\"" << jsonEscape(sw[i].packageManager) << "\"";
+      if (!sw[i].availableVersion.empty()) js << ",\"availableVersion\":\"" << jsonEscape(sw[i].availableVersion) << "\"";
+      if (!sw[i].updateProvider.empty()) js << ",\"updateProvider\":\"" << jsonEscape(sw[i].updateProvider) << "\"";
+      js << ",\"silentUninstallSupported\":" << (sw[i].silentUninstallSupported ? "true" : "false");
       js << "}";
     }
     js << "]";

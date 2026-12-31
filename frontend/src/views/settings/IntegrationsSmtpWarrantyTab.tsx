@@ -367,15 +367,15 @@ export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabPr
 
       <ScimProvisioningSection tenants={tenants} requestMfaRetry={requestMfaRetry} />
 
-      {/* OEM Warranty Lookup API Keys Card */}
+      {/* OEM Warranty Lookup & Vulnerability CVE Feed API Keys Card */}
       <div className="glass-card" id="oem-warranty-api-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.65rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
             <ShieldCheck size={20} color="var(--accent-success)" />
             <div>
-              <h3 style={{ fontSize: '1.1rem', fontWeight: 600, margin: 0 }}>OEM Hardware Warranty Lookup APIs</h3>
+              <h3 style={{ fontSize: '1.1rem', fontWeight: 600, margin: 0 }}>OEM Warranty Lookup &amp; CVE Feed APIs</h3>
               <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                Configure vendor API credentials for automated hardware warranty verification. Unconfigured vendors preserve manual entries or report Unknown status.
+                Configure OEM warranty credentials and NIST NVD API v2.0 key for Windows CVE matching. Unconfigured vendors preserve manual entries and provide self-check portal links.
               </span>
             </div>
           </div>
@@ -384,10 +384,16 @@ export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabPr
               Dell: {formData.warranty_dell_configured ? 'Configured' : 'Not Configured'}
             </span>
             <span className={`status-pill ${formData.warranty_lenovo_configured ? 'status-online' : 'status-offline'}`} style={{ fontSize: '0.7rem' }}>
-              Lenovo: {formData.warranty_lenovo_configured ? 'Configured' : 'Not Configured'}
+              Lenovo: {formData.warranty_lenovo_configured ? 'Configured' : 'Public / No-Key Fallback'}
             </span>
             <span className={`status-pill ${formData.warranty_hp_configured ? 'status-online' : 'status-offline'}`} style={{ fontSize: '0.7rem' }}>
               HP: {formData.warranty_hp_configured ? 'Configured' : 'Not Configured'}
+            </span>
+            <span className={`status-pill ${formData.warranty_ms_configured ? 'status-online' : 'status-offline'}`} style={{ fontSize: '0.7rem' }}>
+              Microsoft: {formData.warranty_ms_configured ? 'Configured' : 'Not Configured'}
+            </span>
+            <span className={`status-pill ${formData.cve_nvd_api_key_configured ? 'status-online' : 'status-info'}`} style={{ fontSize: '0.7rem' }}>
+              NVD API: {formData.cve_nvd_api_key_configured ? 'Key Configured (50 req/30s)' : 'Public Tier (5 req/30s)'}
             </span>
           </div>
         </div>
@@ -414,11 +420,11 @@ export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabPr
             />
           </div>
           <div className="form-group">
-            <label className="form-label">Lenovo Support API Key</label>
+            <label className="form-label">Lenovo Support API Key (Optional)</label>
             <input
               type="password"
               className="glass-input"
-              placeholder={formData.warranty_lenovo_configured ? '•••••••• (Configured)' : 'Enter Lenovo API Key'}
+              placeholder={formData.warranty_lenovo_configured ? '•••••••• (Configured)' : 'Optional — falls back to public lookup'}
               value={formData.warranty_lenovo_api_key ?? ''}
               onChange={(e) => updateFormField('warranty_lenovo_api_key', e.target.value)}
             />
@@ -443,6 +449,66 @@ export const IntegrationsSmtpWarrantyTab: React.FC<IntegrationsSmtpWarrantyTabPr
               onChange={(e) => updateFormField('warranty_hp_api_secret', e.target.value)}
             />
           </div>
+          <div className="form-group">
+            <label className="form-label">Microsoft Surface Tenant ID</label>
+            <input
+              type="text"
+              className="glass-input"
+              placeholder="Entra / Azure AD Tenant ID"
+              value={formData.warranty_ms_tenant_id ?? ''}
+              onChange={(e) => updateFormField('warranty_ms_tenant_id', e.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">Microsoft Surface Client ID</label>
+            <input
+              type="text"
+              className="glass-input"
+              placeholder="App Registration Client ID"
+              value={formData.warranty_ms_client_id ?? ''}
+              onChange={(e) => updateFormField('warranty_ms_client_id', e.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">Microsoft Surface Client Secret</label>
+            <input
+              type="password"
+              className="glass-input"
+              placeholder={formData.warranty_ms_configured ? '•••••••• (Configured)' : 'Enter MS Client Secret'}
+              value={formData.warranty_ms_client_secret ?? ''}
+              onChange={(e) => updateFormField('warranty_ms_client_secret', e.target.value)}
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label">NIST NVD API Key (Free)</label>
+            <input
+              type="password"
+              className="glass-input"
+              placeholder={formData.cve_nvd_api_key_configured ? '•••••••• (Configured)' : 'Optional free key from nvd.nist.gov'}
+              value={formData.cve_nvd_api_key ?? ''}
+              onChange={(e) => updateFormField('cve_nvd_api_key', e.target.value)}
+              id="settings-cve-nvd-api-key"
+            />
+          </div>
+        </div>
+
+        <div
+          style={{
+            marginTop: '0.35rem',
+            padding: '0.7rem 0.9rem',
+            borderRadius: '8px',
+            background: 'var(--surface-panel-muted)',
+            border: '1px solid var(--glass-border)',
+            fontSize: '0.74rem',
+            color: 'var(--text-muted)',
+            lineHeight: 1.5
+          }}
+        >
+          <strong style={{ color: 'var(--text-main)' }}>11-Brand Warranty Support Notes:</strong>{' '}
+          <strong>Lenovo</strong> supports automatic no-key public serial lookup (or API v2.5 key above).{' '}
+          <strong>Dell</strong> (TechDirect OAuth2), <strong>HP</strong> (Warranty v2 OAuth2), and <strong>Microsoft Surface</strong> (Entra/Intune Warranty API) support automated lookup once free/partner tenant credentials are saved above.{' '}
+          <strong>Apple</strong>, <strong>Acer</strong>, <strong>Asus</strong>, <strong>Samsung</strong>, <strong>MSI</strong>, <strong>Razer</strong>, and <strong>Framework</strong> gate warranty portals behind CAPTCHA or owner login — Vitrine provides direct OEM self-check portal links and supports manual purchase/expiry tracking.{' '}
+          <strong>Windows CVEs</strong> use NIST NVD API v2.0 + CISA KEV (a free NVD API key increases rate limits from 5 to 50 requests per 30s).
         </div>
       </div>
 

@@ -118,6 +118,8 @@ import {
   listMigrationProviders,
   getMigrationProvider
 } from '../services/migrations/index.js';
+import { clearDeviceCisResults } from '../services/compliance/cisBenchmarks.js';
+import { listEligibleJitUsers } from '../services/compliance/jitElevation.js';
 import { amtMpsServer } from '../services/amt/mpsServer.js';
 import { dispatchAmtPowerAction, type AmtPowerAction } from '../services/amt/wsmanClient.js';
 import { execFile } from 'child_process';
@@ -127,11 +129,16 @@ import os from 'os';
 const execFileAsyncV3 = promisify(execFile);
 
 const MAX_CHUNK_PART_BYTES = Math.floor(10 * 1024 * 1024); // 10 MiB per HTTP chunk
-const MAX_CHUNK_TOTAL_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+const MAX_CHUNK_TOTAL_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
 const MAX_CHUNK_COUNT = 65_536;
-const CHUNK_STAGING_TTL_MS = 3600_000;
+const CHUNK_STAGING_TTL_MS = 6 * 3600_000; // 6 hours idle timeout since last chunk/activity
 const TRANSFER_STATUS_TTL_MS = 30 * 60_000;
 const MAX_TRANSFER_STATUS_ENTRIES = 1000;
+
+function isChunkStagingExpired(meta: { createdAt?: number; updatedAt?: number }, now = Date.now()): boolean {
+  const lastActivityAt = Math.max(Number(meta?.createdAt || 0), Number(meta?.updatedAt || 0));
+  return now - lastActivityAt > CHUNK_STAGING_TTL_MS;
+}
 
 interface ChunkTransferStatus {
   uploadId: string;
@@ -241,7 +248,7 @@ async function sweepExpiredChunkStagingDirs(): Promise<void> {
       try {
         const rawMeta = await fs.promises.readFile(metaPath, 'utf8');
         const meta = JSON.parse(rawMeta);
-        expired = now - Number(meta.createdAt || 0) > CHUNK_STAGING_TTL_MS;
+        expired = isChunkStagingExpired(meta, now);
       } catch {
         try {
           const st = await fs.promises.stat(dirPath);
@@ -468,7 +475,7 @@ export async function registerV3Routes(server: FastifyInstance) {
   });
 
   // ============================================================================
-  // Milestone 3: Async Streaming Chunked File Transfer (up to 2 GiB) & Range Downloads
+  // Milestone 3: Async Streaming Chunked File Transfer (up to 10 GiB) & Range Downloads
   // ============================================================================
   server.post('/api/devices/:id/files/chunked-upload/init', async (request: any, reply: any) => {
     const { id } = request.params as { id: string };
@@ -478,7 +485,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!body.fileName?.trim()) return reply.code(400).send({ error: 'fileName required' });
     const totalSize = Number(body.totalSize ?? 0);
     if (!Number.isFinite(totalSize) || totalSize < 0 || totalSize > MAX_CHUNK_TOTAL_BYTES) {
-      return reply.code(400).send({ error: 'File size must be <= 2 GiB' });
+      return reply.code(400).send({ error: 'File size must be <= 10 GiB' });
     }
     const totalChunks = Number(body.totalChunks ?? 1);
     if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_CHUNK_COUNT) {
@@ -490,12 +497,14 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (!cleanFileName || cleanFileName === '.' || cleanFileName === '..' || cleanFileName.includes('\0')) {
       return reply.code(400).send({ error: "That file name isn't allowed. Choose a different name." });
     }
+    const nowMs = Date.now();
     await writeFileAtomic(
       path.join(dir, 'meta.json'),
       JSON.stringify({
         deviceId: dev.id,
         userId: request.auth?.user?.id || null,
-        createdAt: Date.now(),
+        createdAt: nowMs,
+        updatedAt: nowMs,
         directory: String(body.directory || ''),
         fileName: cleanFileName,
         totalSize,
@@ -513,7 +522,7 @@ export async function registerV3Routes(server: FastifyInstance) {
       bytesTransferred: 0,
       totalBytes: totalSize,
       percent: 0,
-      updatedAt: Date.now()
+      updatedAt: nowMs
     });
     return { success: true, uploadId, chunkSize: 2 * 1024 * 1024, maxTotalBytes: MAX_CHUNK_TOTAL_BYTES };
   });
@@ -532,7 +541,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (meta.deviceId !== dev.id || (meta.userId && meta.userId !== request.auth?.user?.id && !isSuperAdminRole(request.auth?.user?.role))) {
       return reply.code(403).send({ error: 'Forbidden' });
     }
-    if (Date.now() - Number(meta.createdAt || 0) > CHUNK_STAGING_TTL_MS) {
+    if (isChunkStagingExpired(meta)) {
       await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
       return reply.code(410).send({ error: 'File upload session expired.' });
     }
@@ -634,7 +643,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (meta.deviceId !== dev.id || (meta.userId && meta.userId !== request.auth?.user?.id && !isSuperAdminRole(request.auth?.user?.role))) {
       return reply.code(403).send({ error: 'Forbidden' });
     }
-    if (Date.now() - Number(meta.createdAt || 0) > CHUNK_STAGING_TTL_MS) {
+    if (isChunkStagingExpired(meta)) {
       await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
       return reply.code(410).send({ error: 'File upload session expired. Please retry.' });
     }
@@ -671,9 +680,11 @@ export async function registerV3Routes(server: FastifyInstance) {
       } catch {}
     }
     if (cumulativeBytes > MAX_CHUNK_TOTAL_BYTES) {
-      return reply.code(400).send({ error: 'Cumulative uploaded size exceeds 2 GiB maximum.' });
+      return reply.code(400).send({ error: 'Cumulative uploaded size exceeds 10 GiB maximum.' });
     }
     await writeFileAtomic(path.join(dir, currentChunkName), chunkBuf);
+    const touchedAt = Date.now();
+    await writeFileAtomic(metaPath, JSON.stringify({ ...meta, updatedAt: touchedAt }));
     const totalBytesEst = Number(meta.totalSize || cumulativeBytes);
     updateChunkTransferStatus({
       uploadId: safeUploadId,
@@ -684,7 +695,7 @@ export async function registerV3Routes(server: FastifyInstance) {
       bytesTransferred: cumulativeBytes,
       totalBytes: totalBytesEst,
       percent: totalBytesEst > 0 ? Math.min(99, Math.round((cumulativeBytes / totalBytesEst) * 100)) : 0,
-      updatedAt: Date.now()
+      updatedAt: touchedAt
     });
     return { success: true, index, receivedBytes: chunkBuf.length, cumulativeBytes };
   });
@@ -712,7 +723,7 @@ export async function registerV3Routes(server: FastifyInstance) {
     if (meta.deviceId !== dev.id || (meta.userId && meta.userId !== request.auth?.user?.id && !isSuperAdminRole(request.auth?.user?.role))) {
       return reply.code(403).send({ error: 'Forbidden' });
     }
-    if (Date.now() - Number(meta.createdAt || 0) > CHUNK_STAGING_TTL_MS) {
+    if (isChunkStagingExpired(meta)) {
       await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
       return reply.code(410).send({ error: 'File upload session expired. Please retry.' });
     }
@@ -777,7 +788,7 @@ export async function registerV3Routes(server: FastifyInstance) {
             outStream.destroy();
             await fs.promises.unlink(assembledTmpPath).catch(() => {});
             await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
-            return reply.code(400).send({ error: 'Uploaded file exceeds 2 GiB maximum limit.' });
+            return reply.code(400).send({ error: 'Uploaded file exceeds 10 GiB maximum limit.' });
           }
           await new Promise<void>((resolve, reject) => {
             if (streamWriteError) {
@@ -2347,7 +2358,7 @@ fi
       }
       safeServerUrl = parsed.origin;
     }
-    return await prov.deployNative(Array.isArray(b.deviceIds) ? b.deviceIds : [], safeServerUrl);
+    return await prov.deployNative(Array.isArray(b.deviceIds) ? b.deviceIds : [], safeServerUrl, getActorUsername(request));
   });
 
   server.post('/api/migrations/:providerId/verify', async (request: any, reply: any) => {
@@ -2600,6 +2611,63 @@ fi
       db.prepare("UPDATE settings SET meshcentral_url = '', meshcentral_api_token = '' WHERE id = 1").run();
     }
     return { success: true, connected: false };
+  });
+
+  server.get('/api/migrations/meshcentral/queue', async (request: any, reply: any) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.code(403).send({ error: 'Super Admin role required' });
+    }
+    return meshBridge.listMigrationQueue();
+  });
+
+  server.delete('/api/migrations/meshcentral/queue/:deviceId', async (request: any, reply: any) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.code(403).send({ error: 'Super Admin role required' });
+    }
+    const { deviceId } = request.params as { deviceId: string };
+    const cancelled = meshBridge.cancelQueuedMigration(deviceId);
+    if (!cancelled) {
+      return reply.code(404).send({
+        success: false,
+        error: 'No active queued MeshCentral migration found for this device.'
+      });
+    }
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, ?, 'MeshCentral Queued Push Cancelled', ?)
+    `).run(
+      `aud-mqcan-${crypto.randomUUID().slice(0, 8)}`,
+      getActorUsername(request),
+      deviceId,
+      `Cancelled queued MeshCentral native agent auto-push for device ${deviceId}.`
+    );
+    return { success: true, cancelled: true };
+  });
+
+  // ============================================================================
+  // JIT Eligible Non-Admin Users & CIS Benchmark Clear
+  // ============================================================================
+  server.get('/api/devices/:id/jit/eligible-users', async (request: any, reply: any) => {
+    const { id } = request.params as { id: string };
+    const dev = authorizeDeviceRequest(request, reply, id);
+    if (!dev) return reply;
+    const res = await listEligibleJitUsers(id);
+    return {
+      success: !res.error,
+      users: res.users,
+      ...(res.error ? { error: res.error } : {})
+    };
+  });
+
+  server.delete('/api/devices/:id/cis', async (request: any, reply: any) => {
+    const { id } = request.params as { id: string };
+    const dev = authorizeDeviceRequest(request, reply, id);
+    if (!dev) return reply;
+    try {
+      return clearDeviceCisResults(id, getActorUsername(request));
+    } catch (err: any) {
+      return reply.code(400).send({ success: false, error: err?.message || 'Failed to clear CIS benchmark results.' });
+    }
   });
 
   // ============================================================================
@@ -3111,6 +3179,10 @@ fi
         category = 'remote';
         kind = 'elevation';
         action = 'JIT Admin Revocation';
+      } else if (t === 'enable_wol') {
+        category = 'remote';
+        kind = 'wol';
+        action = 'Enable Wake-on-LAN';
       } else if (t === 'wol_relay') {
         category = 'remote';
         kind = 'wol';

@@ -3,6 +3,7 @@ import { db } from '../../db/index.js';
 import { executeOnDevice } from '../agent/deviceExecutor.js';
 import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGenerator.js';
 import { extractJsonBetweenMarkers } from './deviceTools.js';
+import { detectOemVendor, type OemVendor } from '../warranty/index.js';
 
 export type OemPlatformKind = 'dell' | 'lenovo' | 'hp' | 'lvfs' | 'generic';
 
@@ -30,16 +31,14 @@ export interface OemToolStatus {
 
 export function detectOemPlatform(device: any): OemPlatformKind {
   const os = String(device?.os_type || '').toLowerCase();
-  const hint = `${device?.manufacturer || ''} ${device?.model || ''} ${device?.bios_version || ''}`.toLowerCase();
   if (os === 'windows') {
-    if (/\b(dell|latitude|optiplex|precision|poweredge)\b/.test(hint)) {
-      return 'dell';
-    }
-    if (/\b(lenovo|thinkpad|thinkcentre|thinkstation)\b/.test(hint)) {
-      return 'lenovo';
-    }
-    if (/\bhp\b/.test(hint) || /\bhewlett(?:-|\s+)?packard\b/.test(hint) || /\b(prodesk|elitebook|elitedesk|zbook|probook|proliant)\b/.test(hint)) {
-      return 'hp';
+    const vendor = detectOemVendor(
+      String(device?.manufacturer || ''),
+      String(device?.bios_version || ''),
+      String(device?.model || '')
+    );
+    if (vendor === 'dell' || vendor === 'lenovo' || vendor === 'hp') {
+      return vendor;
     }
     return 'generic';
   }
@@ -49,10 +48,17 @@ export function detectOemPlatform(device: any): OemPlatformKind {
 
 export function getStoredOemUpdates(device: any): {
   platform: OemPlatformKind;
+  supported: boolean;
+  detectedVendor: OemVendor;
   toolStatus: OemToolStatus;
   updates: OemDriverUpdateItem[];
 } {
   const platform = detectOemPlatform(device);
+  const detectedVendor = detectOemVendor(
+    String(device?.manufacturer || ''),
+    String(device?.bios_version || ''),
+    String(device?.model || '')
+  );
   let updates: OemDriverUpdateItem[] = [];
   let toolStatus: OemToolStatus = {
     platform,
@@ -65,20 +71,23 @@ export function getStoredOemUpdates(device: any): {
             ? 'HP Image Assistant / HPCMSL'
             : platform === 'lvfs'
               ? 'Linux fwupd (LVFS)'
-              : 'Standard Hardware (No Vendor Update Utility)',
+              : 'No Vendor Driver Catalog',
     installed: false
   };
+  if (platform === 'generic') {
+    return { platform, supported: false, detectedVendor, toolStatus, updates: [] };
+  }
   try {
     const u = JSON.parse(device?.oem_updates_json || '[]');
     if (Array.isArray(u)) updates = u;
   } catch {}
   try {
     const st = JSON.parse(device?.oem_tool_status_json || '{}');
-    if (st && typeof st === 'object' && st.platform) {
+    if (st && typeof st === 'object' && st.platform === platform) {
       toolStatus = { ...toolStatus, ...st };
     }
   } catch {}
-  return { platform, toolStatus, updates };
+  return { platform, supported: true, detectedVendor, toolStatus, updates };
 }
 
 function sanitizeUpdateIds(ids: string[] | undefined): string[] {

@@ -40,6 +40,10 @@ import { TelemetryChartCard } from '../../components/TelemetryCharts.js';
 import { DeviceTasksOverviewCard } from '../../components/DeviceTasksOverviewCard.js';
 import { copyToClipboard } from '../../utils/clipboard.js';
 import { formatWarrantyStatus, sanitizeExternalUrl } from '../../utils/displayFormatters.js';
+import {
+  openWarrantyPortalWithClipboard,
+  resolveDeviceWarrantyPortal
+} from '../../utils/oemWarrantyPortal.js';
 import { isIntelAmtEligible } from '../../utils/deviceHelpers.js';
 import type { EnabledModulesMap } from '../../utils/modules.js';
 import type {
@@ -78,6 +82,12 @@ interface OverviewTabProps {
   onSampleTelemetry: () => void;
   onSelectTab: (tab: DeviceDetailTab) => void;
   onOpenTaskLog?: () => void;
+  pendingWolTaskId?: string | null;
+  wolTaskOutput?: string | null;
+  enablingWol?: boolean;
+  cancellingWol?: boolean;
+  onEnableWol?: () => void;
+  onCancelEnableWol?: (taskId: string) => void;
   warranty: OemWarranty | null;
   loadingWarranty: boolean;
   warrantyNotice: string | null;
@@ -184,6 +194,12 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   onSampleTelemetry,
   onSelectTab,
   onOpenTaskLog,
+  pendingWolTaskId,
+  wolTaskOutput,
+  enablingWol,
+  cancellingWol,
+  onEnableWol,
+  onCancelEnableWol,
   warranty,
   loadingWarranty,
   warrantyNotice,
@@ -255,15 +271,83 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
 }) => {
   const [bitlockerCopied, setBitlockerCopied] = useState(false);
   const [playingRecId, setPlayingRecId] = useState<string | null>(null);
+  const [portalFeedback, setPortalFeedback] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const portalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
       }
+      if (portalTimerRef.current !== null) {
+        clearTimeout(portalTimerRef.current);
+      }
     };
   }, []);
+
+  const resolvedPortal = resolveDeviceWarrantyPortal(device, warranty, hardwareDetails);
+
+  const handleOpenWarrantyPortal = async () => {
+    if (!resolvedPortal) return;
+    const { copied } = await openWarrantyPortalWithClipboard(resolvedPortal);
+    if (copied && resolvedPortal.serialInjected) {
+      setPortalFeedback(`Copied S/N ${resolvedPortal.serial} & opened ${resolvedPortal.shortName} lookup (pre-filled)`);
+    } else if (copied && resolvedPortal.serial) {
+      setPortalFeedback(`Copied S/N ${resolvedPortal.serial} to clipboard & opened ${resolvedPortal.shortName} lookup`);
+    } else if (resolvedPortal.serialInjected && resolvedPortal.serial) {
+      setPortalFeedback(`Opened ${resolvedPortal.shortName} lookup with S/N ${resolvedPortal.serial}`);
+    } else {
+      setPortalFeedback(`Opened ${resolvedPortal.shortName} warranty lookup`);
+    }
+    if (portalTimerRef.current !== null) {
+      clearTimeout(portalTimerRef.current);
+    }
+    portalTimerRef.current = setTimeout(() => {
+      setPortalFeedback(null);
+      portalTimerRef.current = null;
+    }, 4000);
+  };
+
+  const renderWarrantyPortalAction = () => {
+    if (!resolvedPortal) return null;
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="btn-glass"
+            onClick={handleOpenWarrantyPortal}
+            style={{
+              fontSize: '0.74rem',
+              padding: '0.28rem 0.65rem',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.35rem'
+            }}
+          >
+            <ExternalLink size={12} /> Open {resolvedPortal.shortName} Warranty Lookup
+            {resolvedPortal.serial && (
+              <span style={{ opacity: 0.75, fontSize: '0.68rem' }}>
+                {resolvedPortal.serialInjected ? '(Pre-fills & Copies S/N)' : '(Copies S/N)'}
+              </span>
+            )}
+          </button>
+          {(resolvedPortal.detectedVia === 'serial' || resolvedPortal.detectedVia === 'hardware') && (
+            <span style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>
+              Auto-detected as {resolvedPortal.shortName} from{' '}
+              {resolvedPortal.detectedVia === 'serial' ? 'serial number' : 'hardware metadata'}
+            </span>
+          )}
+        </div>
+        {portalFeedback && (
+          <div style={{ fontSize: '0.72rem', color: 'var(--accent-success)' }}>
+            ✓ {portalFeedback}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const safeCpu = Number(liveCpu ?? 0);
   const safeRam = Number(liveRam ?? 0);
@@ -347,22 +431,126 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           {(() => {
             const amt = isIntelAmtEligible(device) && device.intel_amt_enabled;
             const hasMac = Boolean(device.mac_address && device.mac_address.trim() && !/^0{1,2}([:-]0{1,2}){5}$/.test(device.mac_address.trim()));
-            // Wake-on-LAN is never tested, so don't show it as a green "active" state.
+            const wolStatusRaw = String(device.wol_status || '').trim();
+            const wolStatusNorm = wolStatusRaw.toLowerCase();
+
+            // Check terminal / non-pending statuses BEFORE pendingWolTaskId so stale state never overrides configured/failed
+            const isWolConfigured =
+              wolStatusNorm === 'configured' ||
+              (wolStatusNorm.startsWith('enabled') && Boolean(device.wol_configured_at)) ||
+              (wolStatusNorm !== 'pending' &&
+                !wolStatusNorm.includes('pending') &&
+                wolStatusNorm !== 'queued' &&
+                !wolStatusNorm.startsWith('failed') &&
+                wolStatusNorm !== 'not configured' &&
+                wolStatusNorm !== 'unavailable' &&
+                Boolean(device.wol_configured_at));
+            const isWolFailed = !isWolConfigured && wolStatusNorm.startsWith('failed');
+            const isWolUnavailable = !isWolConfigured && !isWolFailed && (!hasMac || wolStatusNorm === 'unavailable');
+            const isWolNotConfiguredExplicit = wolStatusNorm === 'not configured';
+            const isWolPending =
+              !isWolConfigured &&
+              !isWolFailed &&
+              !isWolUnavailable &&
+              !isWolNotConfiguredExplicit &&
+              (wolStatusNorm === 'pending' ||
+                wolStatusNorm.includes('pending') ||
+                wolStatusNorm === 'queued' ||
+                Boolean(pendingWolTaskId));
+
+            const headline = amt
+              ? device.intel_amt_reachable
+                ? 'vPro Online (OOB)'
+                : 'Intel vPro Ready'
+              : isWolConfigured
+                ? 'Wake-on-LAN Configured'
+                : isWolFailed
+                  ? 'Wake-on-LAN Configuration Failed'
+                  : isWolUnavailable
+                    ? 'Wake-on-LAN Unavailable'
+                    : isWolPending
+                      ? 'Wake-on-LAN Enablement Queued (Pending)'
+                      : 'Wake-on-LAN Available — Not Configured';
+
+            const headlineColor = amt && device.intel_amt_reachable
+              ? 'var(--accent-success)'
+              : isWolConfigured
+                ? 'var(--accent-success)'
+                : isWolPending
+                  ? 'var(--accent-warning)'
+                  : isWolFailed
+                    ? 'var(--accent-danger)'
+                    : 'var(--text-main)';
+
+            const subtext = amt
+              ? 'Hardware-level remote power cycling & KVM'
+              : isWolConfigured
+                ? `NIC wake packets & OS power settings configured${device.wol_configured_at ? ` (${new Date(device.wol_configured_at).toLocaleString()})` : ''}.`
+                : isWolFailed
+                  ? `Last enablement attempt reported: ${wolStatusRaw}. Retry configuration when online.`
+                  : isWolUnavailable
+                    ? 'No network card (MAC) address has been reported for this device.'
+                    : isWolPending
+                      ? 'Waiting for endpoint check-in to configure OS NIC & BIOS wake settings (persisted in task queue).'
+                      : 'NIC reported, but Wake-on-LAN has not been configured on the OS/BIOS yet.';
+
+            const canCancelPendingWol =
+              isWolPending &&
+              (wolStatusNorm === 'pending' || wolStatusNorm.includes('pending') || wolStatusNorm === 'queued') &&
+              Boolean(pendingWolTaskId) &&
+              Boolean(onCancelEnableWol);
+
             return (
               <>
-                <div
-                  className="metric-value"
-                  style={{ fontSize: '1.4rem', color: amt && device.intel_amt_reachable ? 'var(--accent-success)' : 'var(--text-main)' }}
-                >
-                  {amt ? (device.intel_amt_reachable ? 'vPro Online (OOB)' : 'Intel vPro Ready') : hasMac ? 'Wake-on-LAN possible' : 'Wake-on-LAN unavailable'}
+                <div className="metric-value" style={{ fontSize: '1.15rem', lineHeight: 1.25, color: headlineColor }}>
+                  {headline}
                 </div>
-                <div className="metric-subtext">
-                  {amt
-                    ? 'Hardware-level remote power cycling & KVM'
-                    : hasMac
-                      ? 'Not tested. Needs Wake-on-LAN enabled in the BIOS/network card and another online device on the same network.'
-                      : 'No network card (MAC) address has been reported for this device.'}
-                </div>
+                <div className="metric-subtext">{subtext}</div>
+                {wolTaskOutput && (
+                  <pre
+                    style={{
+                      margin: '0.45rem 0 0',
+                      padding: '0.4rem 0.55rem',
+                      borderRadius: '6px',
+                      background: 'var(--surface-panel-muted)',
+                      border: '1px solid var(--glass-border)',
+                      fontSize: '0.68rem',
+                      color: 'var(--text-muted)',
+                      whiteSpace: 'pre-wrap',
+                      maxHeight: '72px',
+                      overflowY: 'auto'
+                    }}
+                  >
+                    {wolTaskOutput}
+                  </pre>
+                )}
+                {!amt && canMutate && hasMac && (
+                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginTop: '0.55rem' }}>
+                    {canCancelPendingWol && pendingWolTaskId && onCancelEnableWol ? (
+                      <button
+                        type="button"
+                        className="btn-glass btn-danger"
+                        style={{ fontSize: '0.7rem', padding: '0.2rem 0.55rem' }}
+                        disabled={cancellingWol}
+                        onClick={() => onCancelEnableWol(pendingWolTaskId)}
+                      >
+                        {cancellingWol ? 'Cancelling...' : 'Cancel Pending WoL'}
+                      </button>
+                    ) : (
+                      onEnableWol && (
+                        <button
+                          type="button"
+                          className="btn-glass"
+                          style={{ fontSize: '0.7rem', padding: '0.2rem 0.55rem' }}
+                          disabled={enablingWol}
+                          onClick={onEnableWol}
+                        >
+                          {enablingWol ? 'Queueing...' : isWolConfigured ? 'Re-Verify WoL' : 'Enable / Queue WoL'}
+                        </button>
+                      )
+                    )}
+                  </div>
+                )}
               </>
             );
           })()}
@@ -718,18 +906,21 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                 </div>
               </div>
               {warranty.notes && <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>{warranty.notes}</div>}
+              {renderWarrantyPortalAction()}
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', fontSize: '0.85rem' }}>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                 <div>
                   <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>MANUFACTURER</span>
-                  <div style={{ fontWeight: 600 }}>{device.manufacturer || 'Unknown'}</div>
+                  <div style={{ fontWeight: 600 }}>
+                    {device.manufacturer || resolvedPortal?.displayName || 'Unknown'}
+                  </div>
                 </div>
                 <div>
                   <span style={{ color: 'var(--text-dim)', fontSize: '0.75rem' }}>SERIAL / SERVICE TAG</span>
                   <div style={{ fontFamily: 'var(--font-mono)', fontWeight: 600, color: 'var(--primary)' }}>
-                    {device.serial_number || 'Unknown'}
+                    {resolvedPortal?.serial || device.serial_number || 'Unknown'}
                   </div>
                 </div>
               </div>
@@ -753,6 +944,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                   <div style={{ fontWeight: 600 }}>{device.last_seen || 'Unknown'}</div>
                 </div>
               </div>
+              {renderWarrantyPortalAction()}
               <div style={{ color: 'var(--text-dim)', fontSize: '0.82rem' }}>
                 No warranty details recorded yet. Click <strong>Refresh OEM</strong> to query vendor APIs or{' '}
                 <strong>Edit Manually</strong> to enter coverage dates.

@@ -17,6 +17,11 @@ export interface MigrationScanItem {
   agentTransport: string | null;
   stage: 'legacy_only' | 'dual_stack_unverified' | 'native_verified' | 'migrated_clean' | 'native_offline';
   hasLegacyAgent: boolean;
+  companionInstalled?: boolean;
+  companionDeployPending?: boolean;
+  queueStatus?: string | null;
+  queueAttempts?: number;
+  queueLastError?: string | null;
 }
 
 export interface MigrationProvider {
@@ -25,7 +30,20 @@ export interface MigrationProvider {
   description: string;
   supportedOs: Array<'windows' | 'linux' | 'macos'>;
   scan: (opts?: { tenantId?: string }) => Promise<MigrationScanItem[]>;
-  deployNative: (deviceIds: string[], vitrineServerUrl?: string) => Promise<Array<{ deviceId: string; hostname: string; dispatched: boolean; queuedOffline?: boolean; message: string }>>;
+  deployNative: (
+    deviceIds: string[],
+    vitrineServerUrl?: string,
+    actorUsername?: string
+  ) => Promise<
+    Array<{
+      deviceId: string;
+      hostname: string;
+      dispatched: boolean;
+      queuedOffline?: boolean;
+      queueStatus?: string;
+      message: string;
+    }>
+  >;
   verifyHealth: (deviceIds: string[]) => Promise<Array<{ deviceId: string; hostname: string; wsConnected: boolean; rpcHealthy: boolean; verified: boolean; detail: string }>>;
   uninstallLegacy: (deviceIds: string[], actorUsername: string) => Promise<Array<{ deviceId: string; hostname: string; removed: boolean; detail: string }>>;
 }
@@ -38,12 +56,18 @@ const meshCentralMigrationProvider: MigrationProvider = {
   supportedOs: ['windows', 'linux', 'macos'],
 
   async scan(opts) {
+    meshBridge.recoverStaleMigrationQueue();
     const params: any[] = [];
     let sql = `
       SELECT d.id, d.hostname, d.os_type, d.ip_address, d.status, d.mesh_node_id,
-             d.agent_transport, d.agent_binary_variant, d.ws_connected, t.name AS tenant_name
+             d.agent_transport, d.agent_binary_variant, d.ws_connected,
+             COALESCE(d.companion_installed, 0) AS companion_installed,
+             COALESCE(d.companion_deploy_pending, 0) AS companion_deploy_pending,
+             q.status AS queue_status, q.attempts AS queue_attempts, q.last_error AS queue_last_error,
+             t.name AS tenant_name
       FROM devices d
       LEFT JOIN tenants t ON d.tenant_id = t.id
+      LEFT JOIN mesh_migration_queue q ON q.device_id = d.id
       WHERE COALESCE(d.lifecycle_state, 'active') = 'active'
     `;
     if (opts?.tenantId && opts.tenantId !== 'all') {
@@ -80,41 +104,78 @@ const meshCentralMigrationProvider: MigrationProvider = {
         agentVariant: row.agent_binary_variant || null,
         agentTransport: row.agent_transport || null,
         stage,
-        hasLegacyAgent
+        hasLegacyAgent,
+        companionInstalled: Boolean(row.companion_installed),
+        companionDeployPending: Boolean(row.companion_deploy_pending),
+        queueStatus: row.queue_status || null,
+        queueAttempts: Number(row.queue_attempts || 0),
+        queueLastError: row.queue_last_error || null
       };
     });
   },
 
-  async deployNative(deviceIds, vitrineServerUrl) {
+  async deployNative(deviceIds, vitrineServerUrl, actorUsername) {
+    meshBridge.recoverStaleMigrationQueue();
     if (!meshBridge.getStatus().connected) {
       await meshBridge.reconnectAndWait(3500);
     }
-    const results: Array<{ deviceId: string; hostname: string; dispatched: boolean; queuedOffline?: boolean; message: string }> = [];
+    const results: Array<{
+      deviceId: string;
+      hostname: string;
+      dispatched: boolean;
+      queuedOffline?: boolean;
+      queueStatus?: string;
+      message: string;
+    }> = [];
     for (const deviceId of deviceIds) {
-      const dev = db.prepare('SELECT id, hostname FROM devices WHERE id = ?').get(deviceId) as { id: string; hostname: string } | undefined;
+      const dev = db
+        .prepare('SELECT id, hostname, tenant_id, mesh_node_id FROM devices WHERE id = ?')
+        .get(deviceId) as { id: string; hostname: string; tenant_id?: string | null; mesh_node_id?: string | null } | undefined;
       const hostname = dev?.hostname || deviceId;
       if (!dev) {
         results.push({ deviceId, hostname, dispatched: false, message: 'Device not found' });
         continue;
       }
       if (agentSocketHub.isConnected(deviceId)) {
-        results.push({ deviceId, hostname, dispatched: true, message: 'Native agent is already connected.' });
+        meshBridge.markMigrationCompleted(deviceId);
+        results.push({ deviceId, hostname, dispatched: true, queueStatus: 'completed', message: 'Native agent is already connected.' });
         continue;
       }
       const res = await meshBridge.deployCompanionOverMesh(deviceId, vitrineServerUrl);
-      if (!res.dispatched && agentSocketHub.isConnected(deviceId)) {
+      if (res.dispatched || agentSocketHub.isConnected(deviceId)) {
+        meshBridge.markMigrationCompleted(deviceId);
         results.push({
           deviceId,
           hostname,
           dispatched: true,
-          message: 'Vitrine native agent installed and connected.'
+          queueStatus: 'completed',
+          message: res.dispatched ? res.output : 'Vitrine native agent installed and connected.'
+        });
+        continue;
+      }
+      if (res.queuedOffline && dev.mesh_node_id) {
+        meshBridge.queueOfflineMigration({
+          deviceId: dev.id,
+          meshNodeId: String(dev.mesh_node_id),
+          tenantId: dev.tenant_id || null,
+          createdBy: actorUsername || 'admin',
+          lastError: res.output,
+          vitrineServerUrl
+        });
+        results.push({
+          deviceId,
+          hostname,
+          dispatched: false,
+          queuedOffline: true,
+          queueStatus: 'pending_online',
+          message: res.output
         });
         continue;
       }
       results.push({
         deviceId,
         hostname,
-        dispatched: res.dispatched,
+        dispatched: false,
         queuedOffline: res.queuedOffline,
         message: res.output
       });

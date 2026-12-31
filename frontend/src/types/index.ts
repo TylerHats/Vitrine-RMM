@@ -29,6 +29,16 @@ export interface Device {
   model?: string;
   wol_supported?: number | boolean;
   wol_status?: string;
+  wol_configured_at?: string | null;
+  pending_wol_task_id?: string | null;
+  latest_wol_task?: {
+    id: string;
+    status: string;
+    stdout?: string | null;
+    stderr?: string | null;
+    exit_code?: number | null;
+    updated_at?: string | null;
+  } | null;
   amt_supported?: number | boolean;
   amt_provisioned?: number | boolean;
   amt_version?: string;
@@ -56,6 +66,8 @@ export interface Device {
   agent_privilege_level?: 'standard_user' | 'elevated_admin' | 'system_service';
   companion_installed?: number | boolean;
   companion_deploy_pending?: number | boolean;
+  agent_protocol_version?: number;
+  mesh_migration_status?: string | null;
   logged_in_user?: string | null;
   agent_code_signed?: number | boolean;
   laps_account?: string;
@@ -533,10 +545,16 @@ export interface NetworkHistoryItem {
   device_id: string;
   ssid?: string;
   bssid?: string;
+  local_ip?: string | null;
+  public_ip?: string | null;
   gateway_ip?: string;
   gateway_mac?: string;
   subnet?: string;
   interface_name?: string;
+  connection_type?: 'ethernet' | 'wifi' | 'vpn' | 'unknown' | string | null;
+  approval_status?: 'unrated' | 'approved' | 'rejected' | string | null;
+  approved_by?: string | null;
+  approved_at?: string | null;
   connected_at: string;
   disconnected_at?: string | null;
   is_flagged_drift: number | boolean;
@@ -595,6 +613,12 @@ export interface Settings {
   warranty_hp_api_key?: string;
   warranty_hp_api_secret?: string;
   warranty_hp_configured?: boolean;
+  warranty_ms_tenant_id?: string;
+  warranty_ms_client_id?: string;
+  warranty_ms_client_secret?: string;
+  warranty_ms_configured?: boolean;
+  cve_nvd_api_key?: string;
+  cve_nvd_api_key_configured?: boolean;
   oidc_enabled: number;
   oidc_issuer_url: string;
   oidc_client_id: string;
@@ -757,6 +781,20 @@ export interface ChatMessage {
   message: string;
   read_status: number;
   created_at: string;
+  attachment_name?: string | null;
+  attachment_mime?: string | null;
+  attachment_size?: number | null;
+  attachment_data_path?: string | null;
+  attachment_kind?: 'image' | 'file' | 'screenshot' | null;
+  attachment_url?: string | null;
+}
+
+export interface ChatTypingPreview {
+  deviceId: string;
+  sender: string;
+  text: string;
+  active: boolean;
+  ts?: number;
 }
 
 export interface SessionRecording {
@@ -790,6 +828,11 @@ export interface OemWarranty {
   source?: string | null;
   provider?: string | null;
   notes?: string | null;
+  vendor?: string | null;
+  vendor_display_name?: string | null;
+  portal_url?: string | null;
+  portal_serial_injected?: boolean;
+  lookup_supported?: boolean;
   last_checked: string;
 }
 
@@ -843,6 +886,11 @@ export interface SoftwareItem {
   auto_patchable: number | boolean;
   package_manager?: string | null;
   uninstall_command?: string | null;
+  available_version?: string | null;
+  update_provider?: 'winget' | 'choco' | 'apt' | 'dnf' | 'brew' | 'apk' | 'pacman' | string | null;
+  silent_uninstall_supported?: number | boolean;
+  cve_source?: 'osv' | 'nvd' | 'osv+nvd' | string | null;
+  kev_count?: number;
 }
 
 export interface SoftwareCveDetail {
@@ -852,11 +900,13 @@ export interface SoftwareCveDetail {
   cvss_version: string | null;
   severity: string | null;
   summary: string;
+  kev?: boolean;
+  source?: string;
 }
 
 export interface DeviceCveStatus {
   enabled: boolean;
-  source: 'OSV.dev';
+  source: 'OSV.dev' | 'NIST NVD + CISA KEV' | 'OSV.dev + NVD' | string;
   supported: boolean;
   osLabel: string;
   ecosystems: string[];
@@ -1316,6 +1366,7 @@ export interface AgentUpdatePreflight {
   criticalCount: number;
   warningCount: number;
   offlineCount: number;
+  unmigratedDevicesCount?: number;
   atRiskDevices: AgentAtRiskDevice[];
 }
 
@@ -2163,4 +2214,25 @@ export interface JitElevationGrant {
   revoke_reason?: string | null;
   last_error?: string | null;
   created_at: string;
+}
+
+export interface JitEligibleUser {
+  username: string;
+  fullName?: string;
+  uid?: number;
+}
+
+export interface MeshMigrationQueueItem {
+  device_id: string;
+  mesh_node_id: string;
+  tenant_id?: string | null;
+  hostname?: string;
+  os_type?: string;
+  status: 'pending_online' | 'deploying' | 'completed' | 'failed' | 'cancelled' | string;
+  attempts: number;
+  last_attempt_at?: string | null;
+  last_error?: string | null;
+  created_by?: string | null;
+  created_at: string;
+  updated_at: string;
 }

@@ -15,6 +15,7 @@ import { backfillAuditLogChain } from './services/audit/index.js';
 import { warmServerHwAccelCache } from './services/media/hwAccel.js';
 import { registerApiRoutes } from './routes/api.js';
 import {
+  applyStrictNoCacheHeaders,
   canonicalizeRequestPath,
   getSecurityHeaderCacheEpoch,
   invalidateSecurityHeaderCaches as bumpSecurityHeaderCacheEpoch
@@ -44,6 +45,7 @@ import { amtMpsServer } from './services/amt/mpsServer.js';
 import { handleAmtKvmWebSocket, handleAmtSolWebSocket } from './services/amt/kvmRedir.js';
 import { codeSigningService } from './services/signing/index.js';
 import { startScheduler, stopScheduler } from './services/scheduler/index.js';
+import { meshBridge } from './services/meshcentral/index.js';
 import { systemUpdaterService } from './services/updater/index.js';
 import { isModuleEnabled } from './services/modules/index.js';
 
@@ -99,20 +101,10 @@ function sendVerifiedStaticFile(
 
     const ext = path.extname(realTarget).toLowerCase();
     const contentType = MIME_MAP[ext] || 'application/octet-stream';
-    const baseName = path.basename(realTarget);
 
-    if (
-      baseName === 'index.html' ||
-      baseName === 'sw.js' ||
-      baseName === 'manifest.json' ||
-      baseName === 'manifest.webmanifest'
-    ) {
-      reply.header('Cache-Control', 'no-cache, no-store, must-revalidate');
-    } else if (cleanedRel.startsWith('assets/')) {
-      reply.header('Cache-Control', 'public, max-age=31536000, immutable');
-    } else {
-      reply.header('Cache-Control', 'public, max-age=300');
-    }
+    reply.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    reply.header('Pragma', 'no-cache');
+    reply.header('Expires', '0');
 
     reply.header('Content-Type', contentType);
 
@@ -406,11 +398,16 @@ async function startServer() {
         reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
       }
       const canonPath = canonicalizeRequestPath(req.raw.url || '/');
-      if (canonPath && canonPath.startsWith('/branding/')) {
+      if (
+        canonPath &&
+        (canonPath.startsWith('/branding/') ||
+          /^\/api\/devices\/[^/]+\/chat\/attachments\/[^/]+$/.test(canonPath))
+      ) {
         reply.header('Content-Security-Policy', "default-src 'none'; sandbox");
-      } else {
+      } else if (!reply.hasHeader('content-security-policy')) {
         reply.header('Content-Security-Policy', buildContentSecurityPolicy());
       }
+      applyStrictNoCacheHeaders(reply);
     } catch {
       // Never block response delivery if header serialization throws
     }
@@ -1116,6 +1113,14 @@ async function startServer() {
 
     const targetDeviceId = authorizedGuestDeviceId || query.deviceId || '';
     let lastLiveProbeAt = 0;
+    let registeredTelemetryDeviceId: string | null = null;
+
+    const unregisterTelemetry = () => {
+      if (registeredTelemetryDeviceId) {
+        agentSocketHub.unregisterTelemetrySubscriber(registeredTelemetryDeviceId, socket);
+        registeredTelemetryDeviceId = null;
+      }
+    };
 
     const triggerLiveTelemetryProbeIfStale = (dev: any) => {
       if (!dev || dev.lifecycle_state === 'archived' || !agentSocketHub.isConnected(dev.id)) return;
@@ -1150,6 +1155,7 @@ async function startServer() {
       if (auth) {
         const liveUser = isSessionTokenActive(auth.tokenHash);
         if (!liveUser) {
+          unregisterTelemetry();
           socket.close(1008, 'Session expired or revoked');
           return;
         }
@@ -1197,8 +1203,15 @@ async function startServer() {
           !dev ||
           (auth && (!hasUserPermission(auth.user, 'devices:read') || !canUserAccessTenant(auth.user, resolveEffectiveDeviceTenantId(dev))))
         ) {
+          unregisterTelemetry();
           socket.close(1008, 'Unauthorized device');
           return;
+        }
+
+        if (auth && registeredTelemetryDeviceId !== dev.id) {
+          unregisterTelemetry();
+          registeredTelemetryDeviceId = dev.id;
+          agentSocketHub.registerTelemetrySubscriber(dev.id, socket);
         }
 
         const isOnline = dev.status === 'online' && (dev.lifecycle_state || 'active') === 'active';
@@ -1290,7 +1303,26 @@ async function startServer() {
       }
     }, 2500);
 
-    const cleanup = () => clearInterval(interval);
+    const cleanup = () => {
+      clearInterval(interval);
+      unregisterTelemetry();
+    };
+    socket.on('message', (raw: Buffer | string) => {
+      try {
+        if (!targetDeviceId || !auth || registeredTelemetryDeviceId !== targetDeviceId) return;
+        if (!isTechnicianOrAbove(auth.user.role)) return;
+        const parsed = JSON.parse(raw.toString());
+        if (parsed?.type === 'chat_typing') {
+          agentSocketHub.sendChatTypingToAgent(
+            targetDeviceId,
+            Boolean(parsed.isTyping),
+            auth.user.username
+          );
+        }
+      } catch {
+        // Ignore malformed WS frames
+      }
+    });
     socket.on('close', cleanup);
     socket.on('error', cleanup);
   });
@@ -1781,6 +1813,21 @@ async function startServer() {
   // Start periodic background tasks & opt-in Intel AMT MPS listener (if configured + enabled)
   startScheduler();
   amtMpsServer.syncFromDatabase();
+  try {
+    const pendingMigrations = db
+      .prepare("SELECT COUNT(*) AS c FROM mesh_migration_queue WHERE status = 'pending_online'")
+      .get() as { c?: number } | undefined;
+    if (Number(pendingMigrations?.c || 0) > 0) {
+      if (typeof (meshBridge as any).resumePendingMigrationsOnBoot === 'function') {
+        (meshBridge as any).resumePendingMigrationsOnBoot();
+      } else {
+        meshBridge.checkConfig();
+        meshBridge.ensureMigrationQueueMonitor();
+      }
+    }
+  } catch {
+    // Non-fatal if migration queue check fails on boot
+  }
 
   const PORT = parseInt(process.env.PORT || '8080', 10);
   const HOST = process.env.HOST || '0.0.0.0';

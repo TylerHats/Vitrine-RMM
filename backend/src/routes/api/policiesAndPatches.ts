@@ -35,7 +35,8 @@ import {
   ensureDeviceTenantAccess,
   requireStepUpMfaIfEnforced,
   saveValidatedBrandingRasterImage,
-  isValidOutboundHttpUrl
+  isValidOutboundHttpUrl,
+  applyStrictNoCacheHeaders
 } from './middleware.js';
 
 export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void {
@@ -1107,7 +1108,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
     const mime = filename.endsWith('.webm') ? 'video/webm' : 'video/mp4';
     reply.header('Content-Type', mime);
     reply.header('Accept-Ranges', 'bytes');
-    reply.header('Cache-Control', 'private, max-age=3600');
+    applyStrictNoCacheHeaders(reply);
     reply.header('X-Content-Type-Options', 'nosniff');
 
     const rangeHdr = String(request.headers.range || '').trim();

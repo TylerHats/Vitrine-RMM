@@ -342,6 +342,11 @@ static DWORD WINAPI installerWorkerThread(LPVOID param) {
     return failWith("Failed to start Companion service: " + svcErr);
   }
 
+  // Trigger background FFmpeg codec setup if missing without blocking installer completion
+  if (!fileExists(joinPath(joinPath(installDir, L"codecs"), L"ffmpeg.exe"))) {
+    runProcessCapture(L"\"" + companionExe + L"\" --setup-codecs", false, 1000, installDir);
+  }
+
   setRegistryRunValue(wSvc + L"-Tray", L"\"" + trayExe + L"\"");
   registerUninstallEntry(
       wSvc,

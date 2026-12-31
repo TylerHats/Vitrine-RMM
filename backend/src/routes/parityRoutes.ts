@@ -14,6 +14,7 @@ import {
   safeOutboundFetch
 } from '../services/vault/index.js';
 import { getVerifiedNonMfaUser } from './api/middleware.js';
+import { handleAgentChatPost } from './api/devicesAndRemote.js';
 import { authenticateAgentRequest, constantTimeTokenEquals } from '../services/agent/agentAuth.js';
 import {
   checkRateLimit,
@@ -247,41 +248,8 @@ export async function registerParityRoutes(server: FastifyInstance): Promise<voi
     return processAgentTaskResult(task, body);
   });
 
-  // Allow end-user System Tray helper to send chat reply or quick ticket!
-  server.post('/api/agent/chat', async (request, reply) => {
-    const rate = checkRateLimit(`agent-chat:${request.ip}`, 30, 60_000);
-    if (!rate.allowed) {
-      return reply.status(429).send({ error: 'Too many chat messages', retryAfterSec: rate.retryAfterSec });
-    }
-    const body = (request.body || {}) as { deviceId?: string; sender?: string; message?: string };
-    const auth = authenticateAgentRequest(request, {
-      deviceIdHint: body.deviceId,
-      allowTombstone: false
-    });
-    if (!auth.valid || !auth.device) {
-      return reply.status(401).send({ error: 'Invalid x-vitrine-agent-token' });
-    }
-    const clean = String(body.message || '').trim();
-    if (!clean) return reply.status(400).send({ error: 'Message required' });
-
-    const id = `chat-${crypto.randomUUID().slice(0, 8)}`;
-    db.prepare(`
-      INSERT INTO chat_messages (id, device_id, sender, sender_role, message, read_status)
-      VALUES (?, ?, ?, 'end_user', ?, 0)
-    `).run(id, auth.device.id, body.sender || auth.device.logged_in_user || auth.device.hostname, clean);
-
-    db.prepare(`
-      INSERT INTO notifications (id, tenant_id, type, title, message, severity, is_read)
-      VALUES (?, ?, 'endpoint_chat', ?, ?, 'info', 0)
-    `).run(
-      `notif-chat-${crypto.randomUUID().slice(0, 8)}`,
-      auth.device.tenant_id,
-      `End-User Chat from ${auth.device.hostname}`,
-      clean.slice(0, 200)
-    );
-
-    return { success: true, id };
-  });
+  // Allow end-user live chat helper / agent to send messages + attachments (multipart or JSON)
+  server.post('/api/agent/chat', { bodyLimit: 40 * 1024 * 1024 }, handleAgentChatPost);
 
   // ============================================================================
   // 2. Scheduled Automations Engine (Cron + Smart Group / Tenant / Device Targets)

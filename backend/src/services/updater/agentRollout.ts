@@ -66,7 +66,7 @@ export interface OtaArtifactResolution {
 }
 
 const MIN_SUPPORTED_AGENT_VERSION = '2.4.0';
-const SUPPORTED_PROTOCOL_VERSIONS = [1, 2, 3];
+export const SUPPORTED_PROTOCOL_VERSIONS = [1, 2, 3];
 const otaShaCache = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
 const brandedWindowsOtaCache = new Map<string, { buffer: Buffer; sha256: string; size: number }>();
 
@@ -1290,6 +1290,7 @@ export function listAgentFleetUpdateStatus(allowedTenantIds: string[] | null) {
       LEFT JOIN tenants t ON t.id = d.tenant_id
       LEFT JOIN sites s ON s.id = d.site_id
       WHERE COALESCE(d.lifecycle_state, 'active') = 'active'
+        AND COALESCE(d.companion_installed, 0) = 1
       ORDER BY d.hostname ASC
     `)
     .all() as any[];
@@ -1312,7 +1313,9 @@ export function listAgentFleetUpdateStatus(allowedTenantIds: string[] | null) {
       const compat = classifyAgentCompatibility(d.companion_version, targetVersion);
       const platforms = resolveDeviceOtaPlatforms(d);
       const artifactAvailable = isPlatAvailable(platforms.agentPlat);
-      const updateEligible = isDeviceEligibleForAutoUpdate(compat, policy, artifactAvailable, targetVersion);
+      const updateEligible =
+        Boolean(d.companion_installed) &&
+        isDeviceEligibleForAutoUpdate(compat, policy, artifactAvailable, targetVersion);
 
       return {
         id: d.id,
@@ -1401,6 +1404,17 @@ export async function pushAgentUpdatesForScope(opts: {
   const results: Array<{ deviceId: string; hostname: string; queued: boolean; live?: boolean; reason?: string }> = [];
 
   for (const dev of devs) {
+    if (Number(dev.companion_installed || 0) !== 1) {
+      skippedCount++;
+      results.push({
+        deviceId: dev.id,
+        hostname: dev.hostname,
+        queued: false,
+        reason: 'Skipped: native companion agent is not installed'
+      });
+      continue;
+    }
+
     const policy = resolvePolicy(dev);
     const targetVer = getTargetVersionForOs(dev.os_type);
     const compat = classifyAgentCompatibility(dev.companion_version, targetVer);

@@ -41,6 +41,10 @@ export async function getDeviceProcessTree(device: any): Promise<any[]> {
   const osType = String(device.os_type || 'windows').toLowerCase();
   if (osType === 'windows') {
     const ps = `
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $owners = @{}
 $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
   $own = ''
@@ -182,6 +186,10 @@ export async function searchDeviceRegistryOrConfig(device: any, rootPath: string
       return { matches: [], error: 'Invalid Windows registry root path' };
     }
     const ps = `
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $root = ${quotePowerShellLiteral(psDrive)}
 $term = ${quotePowerShellLiteral(qStr)}
 $max = ${limit}
@@ -516,6 +524,10 @@ export async function getDeviceStartupItems(device: any): Promise<any[]> {
   const osType = String(device.os_type || 'windows').toLowerCase();
   if (osType === 'windows') {
     const ps = `
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $items = New-Object System.Collections.Generic.List[object]
 $paths = @(
   @{ loc = 'HKLM Run'; p = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' },
@@ -665,6 +677,10 @@ export async function getDeviceFilePermissions(device: any, filePath: string) {
   const osType = String(device.os_type || 'windows').toLowerCase();
   if (osType === 'windows') {
     const ps = `
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $p = ${quotePowerShellLiteral(filePath)}
 $acl = Get-Acl -LiteralPath $p -ErrorAction Stop
 $entries = $acl.Access | ForEach-Object {

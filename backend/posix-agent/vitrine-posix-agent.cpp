@@ -9,10 +9,13 @@
 
 #include <atomic>
 #include <deque>
+#include <fcntl.h>
 #include <random>
 #include <libgen.h>
 #include <limits.h>
 #include <signal.h>
+#include <sys/wait.h>
+#include <thread>
 #include <unordered_set>
 
 #ifdef __APPLE__
@@ -26,6 +29,88 @@ volatile sig_atomic_t g_stopRequested = 0;
 void handleSignal(int) {
   g_stopRequested = 1;
 }
+
+#ifndef __APPLE__
+std::atomic<bool> g_ffmpegBootstrapStarted{false};
+std::atomic<bool> g_ffmpegNewlyInstalled{false};
+
+bool isFfmpegBinaryPresent(const std::string& baseDir) {
+  if (!baseDir.empty() && ::access((baseDir + "/codecs/ffmpeg").c_str(), X_OK) == 0) return true;
+  const char* paths[] = {"/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/bin/ffmpeg", "/snap/bin/ffmpeg"};
+  for (const char* p : paths) {
+    if (::access(p, X_OK) == 0) return true;
+  }
+  const char* envPath = std::getenv("PATH");
+  if (envPath && envPath[0]) {
+    std::string pStr(envPath);
+    size_t start = 0;
+    while (start <= pStr.size()) {
+      size_t colon = pStr.find(':', start);
+      std::string dir = (colon == std::string::npos) ? pStr.substr(start) : pStr.substr(start, colon - start);
+      if (!dir.empty() && ::access((dir + "/ffmpeg").c_str(), X_OK) == 0) return true;
+      if (colon == std::string::npos) break;
+      start = colon + 1;
+    }
+  }
+  return false;
+}
+
+void maybeBootstrapLinuxFfmpegAsync(const std::string& baseDir) {
+  if (::geteuid() != 0) return;
+  if (g_ffmpegBootstrapStarted.exchange(true)) return;
+  if (isFfmpegBinaryPresent(baseDir)) return;
+  std::thread([baseDir]() {
+    pid_t pid = ::fork();
+    if (pid == 0) {
+      int fd = ::open("/dev/null", O_RDWR);
+      if (fd >= 0) {
+        ::dup2(fd, STDIN_FILENO);
+        ::dup2(fd, STDOUT_FILENO);
+        ::dup2(fd, STDERR_FILENO);
+        if (fd > 2) ::close(fd);
+      }
+      const char* cmd =
+        "export DEBIAN_FRONTEND=noninteractive; "
+        "i=0; while [ $i -lt 24 ]; do "
+        "  if command -v fuser >/dev/null 2>&1; then "
+        "    if ! fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock /var/lib/rpm/.rpm.lock >/dev/null 2>&1; then break; fi; "
+        "  else sleep 2; break; fi; "
+        "  sleep 3; i=$((i+1)); "
+        "done; "
+        "if command -v apt-get >/dev/null 2>&1; then "
+        "  apt-get update -qq && apt-get install -y -qq ffmpeg; "
+        "elif command -v dnf >/dev/null 2>&1; then "
+        "  dnf install -y -q ffmpeg || dnf install -y -q ffmpeg-free || true; "
+        "elif command -v yum >/dev/null 2>&1; then "
+        "  yum install -y -q ffmpeg || yum install -y -q ffmpeg-free || true; "
+        "elif command -v apk >/dev/null 2>&1; then "
+        "  apk add --no-cache ffmpeg; "
+        "elif command -v pacman >/dev/null 2>&1; then "
+        "  pacman -Sy --noconfirm --needed ffmpeg; "
+        "elif command -v zypper >/dev/null 2>&1; then "
+        "  zypper --non-interactive install ffmpeg; "
+        "fi";
+      const char* argv[] = {"/bin/sh", "-c", cmd, nullptr};
+      ::execvp("/bin/sh", const_cast<char* const*>(argv));
+      ::_exit(127);
+    } else if (pid > 0) {
+      int status = 0;
+      for (int w = 0; w < 180; ++w) {
+        pid_t r = ::waitpid(pid, &status, WNOHANG);
+        if (r == pid) break;
+        if (g_stopRequested) {
+          ::kill(pid, SIGTERM);
+          break;
+        }
+        ::sleep(1);
+      }
+      if (isFfmpegBinaryPresent(baseDir)) {
+        g_ffmpegNewlyInstalled.store(true);
+      }
+    }
+  }).detach();
+}
+#endif
 
 std::string getExecutableDir(const char* argv0) {
   char buf[PATH_MAX] = {0};
@@ -135,12 +220,7 @@ bool applyInboundResponsePayload(
 
   if (const vitrine_posix::JsonVal* chats = rJson.get("unreadChats"); chats && chats->type == vitrine_posix::JsonVal::J_ARR) {
     for (const auto& ch : chats->arrVal) {
-      std::string msg = vitrine_posix::trimStr(ch.getStr("message"));
-      if (msg.empty()) continue;
-      std::string sender = ch.getStr("sender", "IT Support");
-      std::string noteJson = "{\"title\":\"Message from " + vitrine_posix::jsonEscape(sender) +
-                             "\",\"message\":\"" + vitrine_posix::jsonEscape(msg) + "\"}";
-      vitrine_posix::enqueueTrayInboxItem(trayDir, ++traySeq, noteJson, headlessMode);
+      vitrine_posix::handleInboundChatMessage(trayDir, srvUrl, token, deviceId, allowSelfSigned, headlessMode, traySeq, ch);
     }
   }
 
@@ -313,7 +393,8 @@ int main(int argc, char* argv[]) {
     return 0;
   }
 
-  uint64_t checkinCount = 0;
+  bool initialFullInventorySent = false;
+  int64_t lastFullInventoryMonoMs = 0;
   std::atomic<uint64_t> traySeq{0};
   int64_t lastOkEpoch = 0;
   int64_t wsBackoffMs = 5000;
@@ -322,6 +403,16 @@ int main(int argc, char* argv[]) {
   bool httpCheckinFailed = false;
   SeenTasksCache seenTasks;
   std::string lastFileVaultStatus;
+
+  auto needsFullInventory = [&](const vitrine_posix::JsonVal& curCfg, int64_t nowMonoMs) -> bool {
+    if (!initialFullInventorySent) return true;
+    int64_t invSec = std::max<int64_t>(300, std::min<int64_t>(86400, curCfg.getInt("InventoryIntervalSec", 21600)));
+    return (nowMonoMs - lastFullInventoryMonoMs >= invSec * 1000LL);
+  };
+  auto markFullInventorySent = [&](int64_t nowMonoMs) {
+    initialFullInventorySent = true;
+    lastFullInventoryMonoMs = nowMonoMs;
+  };
 
   bool otaWatchActive = false;
   bool otaWatchAutoRollback = true;
@@ -349,6 +440,9 @@ int main(int argc, char* argv[]) {
     }
   }
   vitrine_posix::ensureLinuxTrayRunning(baseDir, headlessFlag);
+#ifndef __APPLE__
+  if (!onceFlag) maybeBootstrapLinuxFfmpegAsync(baseDir);
+#endif
 
   auto appendOtaFields = [&](std::string& jsonPayload) {
     std::string extra;
@@ -376,6 +470,9 @@ int main(int argc, char* argv[]) {
         ::unlink((baseDir + "/vitrine-tray.py.ota.prev").c_str());
         ::unlink((baseDir + "/VitrineHelper.ota.prev").c_str());
         vitrine_posix::ensureLinuxTrayRunning(baseDir, headlessFlag);
+#ifndef __APPLE__
+  if (!onceFlag) maybeBootstrapLinuxFfmpegAsync(baseDir);
+#endif
       } else if (otaVerifiedPendingReport) {
         otaVerifiedPendingReport = false;
       }
@@ -436,42 +533,61 @@ int main(int argc, char* argv[]) {
           lastOkEpoch = sessionStartEpoch;
           vitrine_posix::writeAgentStatusFile(trayDir, true, lastOkEpoch, lastOkEpoch, sleepSec, 101, "wss");
 
-          std::string osTag =
+          auto buildHelloPayload = [&](bool forceReprobe) -> std::string {
+            std::string osTag =
 #ifdef __APPLE__
-            "macos";
+              "macos";
 #else
-            "linux";
+              "linux";
 #endif
-          auto encs = vitrine_posix::PosixMediaManager::probeVideoEncoders(baseDir);
-          long cpuCores = ::sysconf(_SC_NPROCESSORS_ONLN);
-          if (cpuCores < 1) cpuCores = 1;
-          std::string capsJson = "[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\",\"key_tap\"";
-          bool addedH264 = false, addedVp9 = false, addedAv1 = false;
-          bool addedHwH264 = false, addedHwVp9 = false, addedHwAv1 = false;
-          std::string encsJson = "[";
-          for (size_t ei = 0; ei < encs.size(); ++ei) {
-            const auto& e = encs[ei];
-            if (ei > 0) encsJson += ",";
-            encsJson += "{\"codec\":\"" + e.codec + "\",\"hw\":" + (e.hw ? "true" : "false") + ",\"backend\":\"" + e.ffmpegEnc + "\"}";
-            if (e.codec == "h264" && !addedH264) { capsJson += ",\"h264\""; addedH264 = true; }
-            if (e.codec == "vp9" && !addedVp9) { capsJson += ",\"vp9\""; addedVp9 = true; }
-            if (e.codec == "av1" && !addedAv1) { capsJson += ",\"av1\""; addedAv1 = true; }
-            if (e.codec == "h264" && e.hw && !addedHwH264) { capsJson += ",\"hw_h264\""; addedHwH264 = true; }
-            if (e.codec == "vp9" && e.hw && !addedHwVp9) { capsJson += ",\"hw_vp9\""; addedHwVp9 = true; }
-            if (e.codec == "av1" && e.hw && !addedHwAv1) { capsJson += ",\"hw_av1\""; addedHwAv1 = true; }
-          }
-          capsJson += "]";
-          encsJson += "]";
-          ws.sendText("{\"type\":\"hello\",\"variant\":\"" + vitrine_posix::jsonEscape(variantStr) +
-                      "\",\"osType\":\"" + osTag + "\",\"version\":\"3.6.1-posix\",\"trayVersion\":\"3.6.1\",\"protocolVersion\":3,\"cpuCores\":" +
-                      std::to_string(cpuCores) + ",\"capabilities\":" + capsJson + ",\"videoEncoders\":" + encsJson + "}");
+            auto encs = vitrine_posix::PosixMediaManager::probeVideoEncoders(baseDir, forceReprobe);
+            auto decs = vitrine_posix::PosixMediaManager::probeVideoDecoders(baseDir, forceReprobe);
+            long cpuCores = ::sysconf(_SC_NPROCESSORS_ONLN);
+            if (cpuCores < 1) cpuCores = 1;
+            std::string capsJson = "[\"vft1\",\"fs_native\",\"multi_monitor\",\"autotype\",\"key_tap\"";
+            bool addedH264 = false, addedVp9 = false, addedAv1 = false;
+            bool addedHwH264 = false, addedHwVp9 = false, addedHwAv1 = false;
+            std::string encsJson = "[";
+            for (size_t ei = 0; ei < encs.size(); ++ei) {
+              const auto& e = encs[ei];
+              if (ei > 0) encsJson += ",";
+              encsJson += "{\"codec\":\"" + e.codec + "\",\"hw\":" + (e.hw ? "true" : "false") + ",\"backend\":\"" + e.ffmpegEnc + "\"}";
+              if (e.codec == "h264" && !addedH264) { capsJson += ",\"h264\""; addedH264 = true; }
+              if (e.codec == "vp9" && !addedVp9) { capsJson += ",\"vp9\""; addedVp9 = true; }
+              if (e.codec == "av1" && !addedAv1) { capsJson += ",\"av1\""; addedAv1 = true; }
+              if (e.codec == "h264" && e.hw && !addedHwH264) { capsJson += ",\"hw_h264\""; addedHwH264 = true; }
+              if (e.codec == "vp9" && e.hw && !addedHwVp9) { capsJson += ",\"hw_vp9\""; addedHwVp9 = true; }
+              if (e.codec == "av1" && e.hw && !addedHwAv1) { capsJson += ",\"hw_av1\""; addedHwAv1 = true; }
+            }
+            capsJson += "]";
+            encsJson += "]";
+            std::string decsJson = "[";
+            for (size_t di = 0; di < decs.size(); ++di) {
+              const auto& d = decs[di];
+              if (di > 0) decsJson += ",";
+              decsJson += "{\"codec\":\"" + d.codec + "\",\"hw\":" + (d.hw ? "true" : "false") + ",\"backend\":\"" + d.ffmpegDec + "\"}";
+            }
+            decsJson += "]";
+            return "{\"type\":\"hello\",\"variant\":\"" + vitrine_posix::jsonEscape(variantStr) +
+                   "\",\"osType\":\"" + osTag + "\",\"version\":\"3.6.1-posix\",\"trayVersion\":\"3.6.1\",\"protocolVersion\":3,\"cpuCores\":" +
+                   std::to_string(cpuCores) + ",\"capabilities\":" + capsJson +
+                   ",\"videoEncoders\":" + encsJson + ",\"videoDecoders\":" + decsJson + "}";
+          };
+#ifndef __APPLE__
+          bool needReprobe = g_ffmpegNewlyInstalled.exchange(false);
+#else
+          bool needReprobe = false;
+#endif
+          ws.sendText(buildHelloPayload(needReprobe));
 
-          bool fullInv = (checkinCount % 24 == 0);
-          checkinCount++;
+          int64_t initNowMonoMs = vitrine_posix::getMonotonicMs();
+          bool fullInv = needsFullInventory(cfg, initNowMonoMs);
           vitrine_posix::tryEscrowMacOsFileVault(baseDir, srv, tok, insecure, lastFileVaultStatus);
           std::string initTel = vitrine_posix::collectTelemetryPayload(sampler, devId, fullInv, headlessFlag, false);
           appendOtaFields(initTel);
-          ws.sendText("{\"type\":\"telemetry\",\"payload\":" + initTel + "}");
+          if (ws.sendText("{\"type\":\"telemetry\",\"payload\":" + initTel + "}") && fullInv) {
+            markFullInventorySent(initNowMonoMs);
+          }
           int64_t lastTelemetryMonoMs = vitrine_posix::getMonotonicMs();
 
           while (!g_stopRequested && ws.connected.load()) {
@@ -491,14 +607,19 @@ int main(int argc, char* argv[]) {
               vitrine_posix::sweepExpiredJitGrantsPosix(baseDir);
               lastJitSweepMonoMs = loopMonoMs;
             }
-            if (loopMonoMs - lastFlushMonoMs >= 1500) {
+            if (loopMonoMs - lastFlushMonoMs >= 250) {
               vitrine_posix::flushTrayOutbox(trayDir, srv, tok, devId, insecure, &ws, headlessFlag);
               lastFlushMonoMs = loopMonoMs;
             }
+#ifndef __APPLE__
+            if (g_ffmpegNewlyInstalled.exchange(false)) {
+              ws.sendText(buildHelloPayload(true));
+            }
+#endif
 
             std::string frameText;
             bool isBinFrame = false;
-            int pr = ws.pollMessage(1000, frameText, isBinFrame);
+            int pr = ws.pollMessage(250, frameText, isBinFrame);
             if (pr < 0) break;
             if (pr > 0) {
               if (isBinFrame) {
@@ -562,7 +683,8 @@ int main(int argc, char* argv[]) {
                 } else if (mtype == "media_start") {
                   mediaMgr.start(&ws, msg);
                 } else if (mtype == "media_stop" || mtype == "media_input" || mtype == "media_clipboard" ||
-                           mtype == "ghost_launch" || mtype == "set_quality" || mtype == "select_monitor" ||
+                           mtype == "ghost_launch" || mtype == "ghost_focus_window" || mtype == "ghost_close_window" ||
+                           mtype == "set_quality" || mtype == "select_monitor" ||
                            mtype == "set_codec" || mtype == "request_keyframe" ||
                            mtype == "set_cursor_options" || mtype == "set_privacy_mode" ||
                            mtype == "send_combo" || mtype == "send_sas") {
@@ -576,13 +698,12 @@ int main(int argc, char* argv[]) {
                         baseDir, trayDir, srv, tok, devId, insecure, headlessFlag, cPayload, nullptr, *traySeqPtr);
                   });
                 } else if (mtype == "chat") {
-                  std::string cmsg = vitrine_posix::trimStr(msg.getStr("message"));
-                  if (!cmsg.empty()) {
-                    std::string sender = msg.getStr("sender", "IT Support");
-                    std::string noteJson = "{\"title\":\"Message from " + vitrine_posix::jsonEscape(sender) +
-                                           "\",\"message\":\"" + vitrine_posix::jsonEscape(cmsg) + "\"}";
-                    vitrine_posix::enqueueTrayInboxItem(trayDir, ++traySeq, noteJson, headlessFlag);
-                  }
+                  vitrine_posix::handleInboundChatMessage(trayDir, srv, tok, devId, insecure, headlessFlag, traySeq, msg);
+                } else if (mtype == "chat_typing") {
+                  bool active = msg.getBool("isTyping", msg.getBool("active", msg.getBool("typing", true)));
+                  std::string sender = msg.getStr("sender", "IT Support");
+                  int64_t ttlMs = msg.getInt("ttlMs", 5000);
+                  vitrine_posix::writeTechTypingFile(trayDir, active, sender, ttlMs, headlessFlag);
                 } else if (mtype == "tray_config") {
                   vitrine_posix::syncTrayConfigFromResp(msg, cfg, cfgPath, headlessFlag, trayDir, srv, insecure);
                 } else if (mtype == "checkin_ack") {
@@ -607,12 +728,12 @@ int main(int argc, char* argv[]) {
             if (curMonoMs - lastTelemetryMonoMs >= sleepSec * 1000LL) {
               vitrine_posix::parseJson(vitrine_posix::readTextFile(cfgPath), cfg);
               sleepSec = std::max<int64_t>(10, std::min<int64_t>(3600, cfg.getInt("TelemetryIntervalSec", 25)));
-              bool doFull = (checkinCount % 24 == 0);
-              checkinCount++;
+              bool doFull = needsFullInventory(cfg, curMonoMs);
               if (doFull) vitrine_posix::tryEscrowMacOsFileVault(baseDir, srv, tok, insecure, lastFileVaultStatus);
               std::string telJson = vitrine_posix::collectTelemetryPayload(sampler, devId, doFull, headlessFlag, false);
               appendOtaFields(telJson);
               if (!ws.sendText("{\"type\":\"telemetry\",\"payload\":" + telJson + "}")) break;
+              if (doFull) markFullInventorySent(curMonoMs);
               lastTelemetryMonoMs = curMonoMs;
               lastOkEpoch = static_cast<int64_t>(std::time(nullptr));
               vitrine_posix::writeAgentStatusFile(trayDir, true, lastOkEpoch, lastOkEpoch, sleepSec, 200, "wss");
@@ -644,9 +765,31 @@ int main(int argc, char* argv[]) {
         vitrine_posix::flushTrayOutbox(trayDir, srv, tok, devId, insecure, nullptr, headlessFlag);
         lastFlushMonoMs = httpFlushMonoMs;
       }
-      bool fullInv = (checkinCount % 24 == 0);
-      checkinCount++;
+      int64_t httpMonoMs = vitrine_posix::getMonotonicMs();
+      bool fullInv = needsFullInventory(cfg, httpMonoMs);
       std::string metricsJson = vitrine_posix::collectTelemetryPayload(sampler, devId, fullInv, headlessFlag, false);
+      {
+        auto encs = vitrine_posix::PosixMediaManager::probeVideoEncoders(baseDir, false);
+        auto decs = vitrine_posix::PosixMediaManager::probeVideoDecoders(baseDir, false);
+        std::string encsJson = "[";
+        for (size_t ei = 0; ei < encs.size(); ++ei) {
+          const auto& e = encs[ei];
+          if (ei > 0) encsJson += ",";
+          encsJson += "{\"codec\":\"" + e.codec + "\",\"hw\":" + (e.hw ? "true" : "false") + ",\"backend\":\"" + e.ffmpegEnc + "\"}";
+        }
+        encsJson += "]";
+        std::string decsJson = "[";
+        for (size_t di = 0; di < decs.size(); ++di) {
+          const auto& d = decs[di];
+          if (di > 0) decsJson += ",";
+          decsJson += "{\"codec\":\"" + d.codec + "\",\"hw\":" + (d.hw ? "true" : "false") + ",\"backend\":\"" + d.ffmpegDec + "\"}";
+        }
+        decsJson += "]";
+        if (metricsJson.size() > 2 && metricsJson.back() == '}') {
+          metricsJson.pop_back();
+          metricsJson += ",\"videoEncoders\":" + encsJson + ",\"videoDecoders\":" + decsJson + "}";
+        }
+      }
       appendOtaFields(metricsJson);
       vitrine_posix::HttpResponse hresp = vitrine_posix::httpPostJson(
           srv + "/api/agent/checkin",
@@ -657,6 +800,7 @@ int main(int argc, char* argv[]) {
       int64_t attemptEpoch = static_cast<int64_t>(std::time(nullptr));
       vitrine_posix::JsonVal rJson;
       if (hresp.statusCode >= 200 && hresp.statusCode < 300 && vitrine_posix::parseJson(hresp.body, rJson)) {
+        if (fullInv) markFullInventorySent(httpMonoMs);
         lastOkEpoch = attemptEpoch;
         vitrine_posix::writeAgentStatusFile(trayDir, true, lastOkEpoch, attemptEpoch, sleepSec, hresp.statusCode, "http");
         handleServerAckOta(rJson);

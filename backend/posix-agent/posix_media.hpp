@@ -127,6 +127,48 @@ struct VitrineXImage {
 };
 
 #ifndef __APPLE__
+struct VitrineXWindowAttributes {
+  int x;
+  int y;
+  int width;
+  int height;
+  int border_width;
+  int depth;
+  void* visual;
+  unsigned long root;
+  int c_class;
+  int bit_gravity;
+  int win_gravity;
+  int backing_store;
+  unsigned long backing_planes;
+  unsigned long backing_pixel;
+  int save_under;
+  unsigned long colormap;
+  int map_installed;
+  int map_state;
+  long all_event_masks;
+  long your_event_mask;
+  long do_not_propagate_mask;
+  int override_redirect;
+  void* screen;
+};
+
+struct VitrineXClientMessageEvent {
+  int type;
+  unsigned long serial;
+  int send_event;
+  void* display;
+  unsigned long window;
+  unsigned long message_type;
+  int format;
+  union {
+    char b[20];
+    short s[10];
+    long l[5];
+  } data;
+  long pad[16];
+};
+
 struct VitrineX11Fns {
   void* (*open)(const char*) = nullptr;
   int (*close)(void*) = nullptr;
@@ -158,6 +200,15 @@ struct VitrineX11Fns {
   unsigned long (*xrrGetPrimary)(void*, unsigned long) = nullptr;
   int (*xfree)(void*) = nullptr;
   void* (*xfixesGetCursorImage)(void*) = nullptr;
+  unsigned long (*internAtom)(void*, const char*, int) = nullptr;
+  int (*getWindowProperty)(void*, unsigned long, unsigned long, long, long, int, unsigned long, unsigned long*, int*, unsigned long*, unsigned long*, unsigned char**) = nullptr;
+  int (*queryTree)(void*, unsigned long, unsigned long*, unsigned long*, unsigned long**, unsigned int*) = nullptr;
+  int (*getWindowAttributes)(void*, unsigned long, VitrineXWindowAttributes*) = nullptr;
+  int (*mapRaised)(void*, unsigned long) = nullptr;
+  int (*setInputFocus)(void*, unsigned long, int, unsigned long) = nullptr;
+  int (*getInputFocus)(void*, unsigned long*, int*) = nullptr;
+  int (*sendEvent)(void*, unsigned long, int, long, void*) = nullptr;
+  int (*getWMProtocols)(void*, unsigned long, unsigned long**, int*) = nullptr;
 };
 
 struct VitrineXFixesCursorImage {
@@ -363,6 +414,213 @@ inline __attribute__((noinline)) VitrineXFixesCursorImage* x11PodGetCursorImage(
   g_vitrineX11IoArmed = false;
   return ci;
 }
+
+inline __attribute__((noinline)) unsigned long x11PodInternAtom(
+    const VitrineX11Fns* fns,
+    void* disp,
+    const char* name,
+    int onlyIfExists,
+    bool* outIoErr) {
+  if (!fns->internAtom) return 0;
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return 0;
+  }
+  g_vitrineX11IoArmed = true;
+  unsigned long a = fns->internAtom(disp, name, onlyIfExists);
+  g_vitrineX11IoArmed = false;
+  return a;
+}
+
+inline __attribute__((noinline)) int x11PodGetWindowProperty(
+    const VitrineX11Fns* fns,
+    void* disp,
+    unsigned long win,
+    unsigned long prop,
+    long longLen,
+    unsigned long reqType,
+    unsigned long* outType,
+    int* outFmt,
+    unsigned long* outNItems,
+    unsigned char** outData,
+    bool* outIoErr) {
+  *outData = nullptr;
+  *outNItems = 0;
+  if (!fns->getWindowProperty || !win || !prop) return -1;
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return -1;
+  }
+  g_vitrineX11IoArmed = true;
+  unsigned long bytesAfter = 0;
+  int rc = fns->getWindowProperty(
+      disp, win, prop, 0, longLen, 0 /* False */, reqType,
+      outType, outFmt, outNItems, &bytesAfter, outData);
+  g_vitrineX11IoArmed = false;
+  return rc;
+}
+
+inline __attribute__((noinline)) int x11PodQueryTree(
+    const VitrineX11Fns* fns,
+    void* disp,
+    unsigned long win,
+    unsigned long** outChildren,
+    unsigned int* outNChildren,
+    bool* outIoErr) {
+  *outChildren = nullptr;
+  *outNChildren = 0;
+  if (!fns->queryTree || !win) return 0;
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return 0;
+  }
+  g_vitrineX11IoArmed = true;
+  unsigned long dummyRoot = 0, dummyParent = 0;
+  int rc = fns->queryTree(disp, win, &dummyRoot, &dummyParent, outChildren, outNChildren);
+  g_vitrineX11IoArmed = false;
+  return rc;
+}
+
+inline __attribute__((noinline)) int x11PodGetWindowAttributes(
+    const VitrineX11Fns* fns,
+    void* disp,
+    unsigned long win,
+    VitrineXWindowAttributes* outAttrs,
+    bool* outIoErr) {
+  if (!fns->getWindowAttributes || !win) return 0;
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return 0;
+  }
+  g_vitrineX11IoArmed = true;
+  int rc = fns->getWindowAttributes(disp, win, outAttrs);
+  g_vitrineX11IoArmed = false;
+  return rc;
+}
+
+inline __attribute__((noinline)) unsigned long x11PodGetInputFocus(
+    const VitrineX11Fns* fns,
+    void* disp,
+    bool* outIoErr) {
+  if (!fns->getInputFocus) return 0;
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return 0;
+  }
+  g_vitrineX11IoArmed = true;
+  unsigned long focusWin = 0;
+  int revertTo = 0;
+  fns->getInputFocus(disp, &focusWin, &revertTo);
+  g_vitrineX11IoArmed = false;
+  return focusWin;
+}
+
+inline __attribute__((noinline)) void x11PodFocusWindow(
+    const VitrineX11Fns* fns,
+    void* disp,
+    unsigned long rootWin,
+    unsigned long targetWin,
+    unsigned long netActiveAtom,
+    bool* outIoErr) {
+  if (!targetWin) return;
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return;
+  }
+  g_vitrineX11IoArmed = true;
+  if (fns->mapRaised) fns->mapRaised(disp, targetWin);
+  if (fns->sendEvent && netActiveAtom) {
+    VitrineXClientMessageEvent ev{};
+    ev.type = 33; // ClientMessage
+    ev.send_event = 1;
+    ev.display = disp;
+    ev.window = targetWin;
+    ev.message_type = netActiveAtom;
+    ev.format = 32;
+    ev.data.l[0] = 2; // pager/remote request
+    ev.data.l[1] = 0; // CurrentTime
+    ev.data.l[2] = 0;
+    fns->sendEvent(disp, rootWin, 0 /* False */, (1L << 20) | (1L << 19) /* SubstructureRedirect|SubstructureNotify */, &ev);
+  }
+  if (fns->setInputFocus) {
+    fns->setInputFocus(disp, targetWin, 1 /* RevertToParent */, 0 /* CurrentTime */);
+  }
+  if (fns->flush) fns->flush(disp);
+  g_vitrineX11IoArmed = false;
+}
+
+inline __attribute__((noinline)) void x11PodCloseWindow(
+    const VitrineX11Fns* fns,
+    void* disp,
+    unsigned long rootWin,
+    unsigned long targetWin,
+    unsigned long netCloseAtom,
+    unsigned long wmProtoAtom,
+    unsigned long wmDelAtom,
+    bool* outIoErr) {
+  if (!targetWin) return;
+  if (sigsetjmp(g_vitrineX11IoJmp, 1) != 0) {
+    g_vitrineX11IoArmed = false;
+    *outIoErr = true;
+    return;
+  }
+  g_vitrineX11IoArmed = true;
+  bool sentWmDelete = false;
+  if (fns->sendEvent && fns->getWMProtocols && wmProtoAtom && wmDelAtom) {
+    unsigned long* protos = nullptr;
+    int pCount = 0;
+    if (fns->getWMProtocols(disp, targetWin, &protos, &pCount) != 0 && protos && pCount > 0) {
+      for (int i = 0; i < pCount; ++i) {
+        if (protos[i] == wmDelAtom) {
+          VitrineXClientMessageEvent ev{};
+          ev.type = 33; // ClientMessage
+          ev.send_event = 1;
+          ev.display = disp;
+          ev.window = targetWin;
+          ev.message_type = wmProtoAtom;
+          ev.format = 32;
+          ev.data.l[0] = static_cast<long>(wmDelAtom);
+          ev.data.l[1] = 0; // CurrentTime
+          fns->sendEvent(disp, targetWin, 0 /* False */, 0L /* NoEventMask */, &ev);
+          sentWmDelete = true;
+          break;
+        }
+      }
+      if (fns->xfree) fns->xfree(protos);
+    }
+  }
+  if (fns->sendEvent && netCloseAtom) {
+    VitrineXClientMessageEvent ev{};
+    ev.type = 33; // ClientMessage
+    ev.send_event = 1;
+    ev.display = disp;
+    ev.window = targetWin;
+    ev.message_type = netCloseAtom;
+    ev.format = 32;
+    ev.data.l[0] = 0; // CurrentTime
+    ev.data.l[1] = 2; // source indication: pager
+    fns->sendEvent(disp, rootWin, 0 /* False */, (1L << 20) | (1L << 19), &ev);
+  } else if (!sentWmDelete && fns->sendEvent && wmProtoAtom && wmDelAtom) {
+    VitrineXClientMessageEvent ev{};
+    ev.type = 33;
+    ev.send_event = 1;
+    ev.display = disp;
+    ev.window = targetWin;
+    ev.message_type = wmProtoAtom;
+    ev.format = 32;
+    ev.data.l[0] = static_cast<long>(wmDelAtom);
+    ev.data.l[1] = 0;
+    fns->sendEvent(disp, targetWin, 0, 0L, &ev);
+  }
+  if (fns->flush) fns->flush(disp);
+  g_vitrineX11IoArmed = false;
+}
 #endif
 
 class PosixMediaManager {
@@ -416,6 +674,11 @@ class PosixMediaManager {
   std::vector<pid_t> ghostChildPids;
   bool pendingInitialGhostApp = false;
   std::vector<std::string> pendingLaunches;
+  struct GhostWinAction {
+    std::string kind; // "focus" | "close"
+    std::string windowId;
+  };
+  std::vector<GhostWinAction> pendingWindowActions;
 
   struct InboundEv {
     std::string kind;
@@ -452,13 +715,15 @@ class PosixMediaManager {
       const std::string& detail,
       const std::string& ghostDisp = "",
       const std::string& displaysJson = "",
-      int activeMonitorIdx = -2) {
+      int activeMonitorIdx = -2,
+      const std::string& windowsJson = "") {
     if (!wsPtr || !wsPtr->connected.load()) return;
     std::string j = "{\"type\":\"media_status\",\"sessionId\":\"" + jsonEscape(sid) +
         "\",\"state\":\"" + jsonEscape(state) + "\",\"detail\":\"" + jsonEscape(detail) + "\"";
     if (!ghostDisp.empty()) j += ",\"ghostDesktop\":\"" + jsonEscape(ghostDisp) + "\"";
     if (!displaysJson.empty()) j += ",\"displays\":" + displaysJson;
     if (activeMonitorIdx >= -1) j += ",\"activeMonitorIndex\":" + std::to_string(activeMonitorIdx);
+    if (!windowsJson.empty()) j += ",\"windows\":" + windowsJson;
     j += "}";
     wsPtr->sendText(j);
   }
@@ -489,6 +754,7 @@ class PosixMediaManager {
       std::lock_guard<std::mutex> lk(queueMtx);
       inputEvents.clear();
       pendingLaunches.clear();
+      pendingWindowActions.clear();
       pendingPrivacyMsg = JsonVal();
       pendingInitialGhostApp = (mode == "ghost");
     }
@@ -522,6 +788,16 @@ class PosixMediaManager {
       if (cmd.empty()) cmd = trimStr(msg.getStr("app", "terminal"));
       std::lock_guard<std::mutex> lk(queueMtx);
       if (pendingLaunches.size() < 64) pendingLaunches.push_back(cmd);
+      return;
+    }
+    if (mtype == "ghost_focus_window" || mtype == "ghost_close_window") {
+      std::string winId = trimStr(msg.getStr("windowId"));
+      if (!winId.empty()) {
+        std::lock_guard<std::mutex> lk(queueMtx);
+        if (pendingWindowActions.size() < 64) {
+          pendingWindowActions.push_back({mtype == "ghost_focus_window" ? "focus" : "close", winId});
+        }
+      }
       return;
     }
     if (mtype == "set_quality") {
@@ -1149,15 +1425,26 @@ finally:
     std::string ffmpegBin;
   };
 
-  static std::vector<PosixVideoEncoderCap> probeVideoEncoders(const std::string& baseDir = "") {
+  struct PosixVideoDecoderCap {
+    std::string codec;        // "h264" | "vp9" | "av1"
+    bool hw = false;
+    std::string ffmpegDec;
+    std::string ffmpegBin;
+  };
+
+  static std::vector<PosixVideoEncoderCap> probeVideoEncoders(const std::string& baseDir = "", bool forceReprobe = false) {
     static std::mutex probeMtx;
     static bool probed = false;
+    static std::string cachedFfBin;
     static std::vector<PosixVideoEncoderCap> cached;
     std::lock_guard<std::mutex> lk(probeMtx);
-    if (probed) return cached;
-    probed = true;
 #ifdef __APPLE__
-    cached.push_back({"h264", true, "videotoolbox", "", ""});
+    (void)baseDir;
+    (void)forceReprobe;
+    if (!probed) {
+      probed = true;
+      cached.push_back({"h264", true, "videotoolbox", "", ""});
+    }
     return cached;
 #else
     std::string ffBin;
@@ -1166,6 +1453,11 @@ finally:
       if (::access(packFf.c_str(), X_OK) == 0) ffBin = packFf;
     }
     if (ffBin.empty()) ffBin = findBinaryInPath({"ffmpeg"});
+    if (probed && !forceReprobe && (!cachedFfBin.empty() || ffBin.empty())) {
+      return cached;
+    }
+    cached.clear();
+    cachedFfBin = ffBin;
     if (ffBin.empty()) return cached;
 
     auto runCapture = [](const std::vector<std::string>& args, int timeoutMs) -> std::pair<int, std::string> {
@@ -1202,17 +1494,25 @@ finally:
       }
       ::close(pOut[0]);
       int status = 0;
-      pid_t wr = ::waitpid(pid, &status, WNOHANG);
+      pid_t wr = 0;
+      auto waitEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+      do {
+        wr = ::waitpid(pid, &status, WNOHANG);
+        if (wr == pid || (wr < 0 && errno != EINTR)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      } while (std::chrono::steady_clock::now() < waitEnd);
       if (wr == 0) {
         ::kill(pid, SIGKILL);
-        ::waitpid(pid, &status, 0);
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         return {-1, out};
       }
+      if (wr < 0) return {-1, out};
       return {(WIFEXITED(status) ? WEXITSTATUS(status) : -1), out};
     };
 
     auto encRes = runCapture({ffBin, "-hide_banner", "-encoders"}, 4000);
     if (encRes.first != 0) return cached;
+    probed = true;
     auto hasEnc = [&](const char* name) {
       return encRes.second.find(std::string(" ") + name + " ") != std::string::npos;
     };
@@ -1270,6 +1570,208 @@ finally:
       }
       cached.push_back({s.codec, s.hw, s.enc, s.vaapi ? vaapiDev : "", ffBin});
     }
+    return cached;
+#endif
+  }
+
+  static std::vector<PosixVideoDecoderCap> probeVideoDecoders(const std::string& baseDir = "", bool forceReprobe = false) {
+    static std::mutex decProbeMtx;
+    static bool probed = false;
+    static std::string cachedFfBin;
+    static std::vector<PosixVideoDecoderCap> cached;
+    std::lock_guard<std::mutex> lk(decProbeMtx);
+#ifdef __APPLE__
+    (void)baseDir;
+    (void)forceReprobe;
+    if (!probed) {
+      probed = true;
+      cached.push_back({"h264", true, "videotoolbox", ""});
+    }
+    return cached;
+#else
+    std::string ffBin;
+    if (!baseDir.empty()) {
+      std::string packFf = baseDir + "/codecs/ffmpeg";
+      if (::access(packFf.c_str(), X_OK) == 0) ffBin = packFf;
+    }
+    if (ffBin.empty()) ffBin = findBinaryInPath({"ffmpeg"});
+    if (probed && !forceReprobe && (!cachedFfBin.empty() || ffBin.empty())) {
+      return cached;
+    }
+    cached.clear();
+    cachedFfBin = ffBin;
+    if (ffBin.empty()) return cached;
+
+    auto runCap = [](const std::vector<std::string>& args, int timeoutMs) -> std::pair<int, std::string> {
+      int pOut[2]{-1, -1};
+      if (::pipe(pOut) != 0) return {-1, ""};
+      setFdCloexec(pOut[0]); setFdCloexec(pOut[1]);
+      pid_t pid = ::fork();
+      if (pid == 0) {
+        ::dup2(pOut[1], STDOUT_FILENO);
+        int dn = ::open("/dev/null", O_RDWR);
+        if (dn >= 0) ::dup2(dn, STDERR_FILENO);
+        closeAllFdsFrom(STDERR_FILENO + 1);
+        std::vector<char*> argv;
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        ::execv(argv[0], argv.data());
+        ::_exit(127);
+      }
+      ::close(pOut[1]);
+      if (pid < 0) { ::close(pOut[0]); return {-1, ""}; }
+      std::string out;
+      char buf[4096];
+      auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+      while (std::chrono::steady_clock::now() < deadline) {
+        struct pollfd pfd{pOut[0], POLLIN | POLLHUP | POLLERR, 0};
+        int pr = ::poll(&pfd, 1, 100);
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+          ssize_t n = ::read(pOut[0], buf, sizeof(buf));
+          if (n <= 0) break;
+          if (out.size() < 262144) out.append(buf, static_cast<size_t>(n));
+        } else if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR))) {
+          break;
+        }
+      }
+      ::close(pOut[0]);
+      int status = 0;
+      pid_t wr = 0;
+      auto waitEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+      do {
+        wr = ::waitpid(pid, &status, WNOHANG);
+        if (wr == pid || (wr < 0 && errno != EINTR)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      } while (std::chrono::steady_clock::now() < waitEnd);
+      if (wr == 0) {
+        ::kill(pid, SIGKILL);
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        return {-1, out};
+      }
+      if (wr < 0) return {-1, out};
+      return {(WIFEXITED(status) ? WEXITSTATUS(status) : -1), out};
+    };
+
+    auto decRes = runCap({ffBin, "-hide_banner", "-decoders"}, 4000);
+    if (decRes.first != 0) return cached;
+    probed = true;
+
+    std::vector<std::string> decNames;
+    {
+      std::istringstream iss(decRes.second);
+      std::string ln;
+      bool afterSep = false;
+      while (std::getline(iss, ln)) {
+        if (!afterSep) {
+          if (ln.find("------") != std::string::npos) afterSep = true;
+          continue;
+        }
+        std::istringstream lss(ln);
+        std::string flags, name;
+        if (lss >> flags >> name) {
+          if (!flags.empty() && flags[0] == 'V') decNames.push_back(name);
+        }
+      }
+    }
+    auto hasDec = [&](const char* name) {
+      for (const auto& d : decNames) {
+        if (d == name) return true;
+      }
+      return false;
+    };
+
+    auto hwRes = runCap({ffBin, "-hide_banner", "-hwaccels"}, 3000);
+    auto hasHwAccel = [&](const char* name) {
+      if (hwRes.first != 0) return false;
+      std::istringstream iss(hwRes.second);
+      std::string ln;
+      while (std::getline(iss, ln)) {
+        if (toLowerAscii(trimStr(ln)) == name) return true;
+      }
+      return false;
+    };
+
+    std::string vaapiDev;
+    for (int i = 128; i <= 135; ++i) {
+      std::string cand = "/dev/dri/renderD" + std::to_string(i);
+      if (::access(cand.c_str(), R_OK | W_OK) == 0) {
+        vaapiDev = cand;
+        break;
+      }
+    }
+    bool hasNvidiaDev = (::access("/dev/nvidia0", R_OK | W_OK) == 0);
+    bool hasVaapi = !vaapiDev.empty() && hasHwAccel("vaapi");
+    bool hasNvdec = hasNvidiaDev && (hasHwAccel("nvdec") || hasHwAccel("cuda"));
+
+    // Only H.264, VP9, AV1 decoders (strictly NO HEVC/H.265 and NO VP8)
+    bool addedH264Cuvid = false;
+    if (hasNvidiaDev && hasDec("h264_cuvid")) {
+      cached.push_back({"h264", true, "h264_cuvid", ffBin});
+      addedH264Cuvid = true;
+    }
+    if (hasNvdec && !addedH264Cuvid && hasDec("h264")) {
+      cached.push_back({"h264", true, "h264_nvdec", ffBin});
+    }
+    if (hasVaapi && hasDec("h264")) {
+      cached.push_back({"h264", true, "h264_vaapi", ffBin});
+    }
+    if (!vaapiDev.empty() && hasDec("h264_qsv")) {
+      cached.push_back({"h264", true, "h264_qsv", ffBin});
+    }
+    if (hasDec("h264_v4l2m2m")) {
+      cached.push_back({"h264", true, "h264_v4l2m2m", ffBin});
+    }
+    if (hasDec("h264")) {
+      cached.push_back({"h264", false, "h264", ffBin});
+    } else if (hasDec("libopenh264")) {
+      cached.push_back({"h264", false, "libopenh264", ffBin});
+    }
+
+    bool addedVp9Cuvid = false;
+    if (hasNvidiaDev && hasDec("vp9_cuvid")) {
+      cached.push_back({"vp9", true, "vp9_cuvid", ffBin});
+      addedVp9Cuvid = true;
+    }
+    if (hasNvdec && !addedVp9Cuvid && (hasDec("vp9") || hasDec("libvpx-vp9"))) {
+      cached.push_back({"vp9", true, "vp9_nvdec", ffBin});
+    }
+    if (hasVaapi && (hasDec("vp9") || hasDec("libvpx-vp9"))) {
+      cached.push_back({"vp9", true, "vp9_vaapi", ffBin});
+    }
+    if (!vaapiDev.empty() && hasDec("vp9_qsv")) {
+      cached.push_back({"vp9", true, "vp9_qsv", ffBin});
+    }
+    if (hasDec("vp9_v4l2m2m")) {
+      cached.push_back({"vp9", true, "vp9_v4l2m2m", ffBin});
+    }
+    if (hasDec("vp9")) {
+      cached.push_back({"vp9", false, "vp9", ffBin});
+    } else if (hasDec("libvpx-vp9")) {
+      cached.push_back({"vp9", false, "libvpx-vp9", ffBin});
+    }
+
+    bool addedAv1Cuvid = false;
+    if (hasNvidiaDev && hasDec("av1_cuvid")) {
+      cached.push_back({"av1", true, "av1_cuvid", ffBin});
+      addedAv1Cuvid = true;
+    }
+    if (hasNvdec && !addedAv1Cuvid && (hasDec("av1") || hasDec("libdav1d") || hasDec("libaom-av1"))) {
+      cached.push_back({"av1", true, "av1_nvdec", ffBin});
+    }
+    if (hasVaapi && (hasDec("av1") || hasDec("libdav1d") || hasDec("libaom-av1"))) {
+      cached.push_back({"av1", true, "av1_vaapi", ffBin});
+    }
+    if (!vaapiDev.empty() && hasDec("av1_qsv")) {
+      cached.push_back({"av1", true, "av1_qsv", ffBin});
+    }
+    if (hasDec("libdav1d")) {
+      cached.push_back({"av1", false, "libdav1d", ffBin});
+    } else if (hasDec("av1")) {
+      cached.push_back({"av1", false, "av1", ffBin});
+    } else if (hasDec("libaom-av1")) {
+      cached.push_back({"av1", false, "libaom-av1", ffBin});
+    }
+
     return cached;
 #endif
   }
@@ -4221,6 +4723,15 @@ finally:
     xfns.xfixesGetCursorImage = hXfixes
         ? reinterpret_cast<decltype(VitrineX11Fns::xfixesGetCursorImage)>(::dlsym(hXfixes, "XFixesGetCursorImage"))
         : nullptr;
+    xfns.internAtom = reinterpret_cast<decltype(VitrineX11Fns::internAtom)>(::dlsym(hX11, "XInternAtom"));
+    xfns.getWindowProperty = reinterpret_cast<decltype(VitrineX11Fns::getWindowProperty)>(::dlsym(hX11, "XGetWindowProperty"));
+    xfns.queryTree = reinterpret_cast<decltype(VitrineX11Fns::queryTree)>(::dlsym(hX11, "XQueryTree"));
+    xfns.getWindowAttributes = reinterpret_cast<decltype(VitrineX11Fns::getWindowAttributes)>(::dlsym(hX11, "XGetWindowAttributes"));
+    xfns.mapRaised = reinterpret_cast<decltype(VitrineX11Fns::mapRaised)>(::dlsym(hX11, "XMapRaised"));
+    xfns.setInputFocus = reinterpret_cast<decltype(VitrineX11Fns::setInputFocus)>(::dlsym(hX11, "XSetInputFocus"));
+    xfns.getInputFocus = reinterpret_cast<decltype(VitrineX11Fns::getInputFocus)>(::dlsym(hX11, "XGetInputFocus"));
+    xfns.sendEvent = reinterpret_cast<decltype(VitrineX11Fns::sendEvent)>(::dlsym(hX11, "XSendEvent"));
+    xfns.getWMProtocols = reinterpret_cast<decltype(VitrineX11Fns::getWMProtocols)>(::dlsym(hX11, "XGetWMProtocols"));
 
     xfns.motion = hXtst ? reinterpret_cast<FnMotion>(::dlsym(hXtst, "XTestFakeMotionEvent")) : nullptr;
     xfns.button = hXtst ? reinterpret_cast<FnBtn>(::dlsym(hXtst, "XTestFakeButtonEvent")) : nullptr;
@@ -4368,16 +4879,31 @@ finally:
       std::string wmBin = findBinaryInPath({"openbox", "fluxbox", "xfwm4", "metacity", "kwin_x11"});
       if (!wmBin.empty()) {
         std::string wmCmd = wmBin;
+        if (wmBin.rfind("/openbox") != std::string::npos || wmBin == "openbox") {
+          wmCmd += " --sm-disable";
+        }
         if (ghostDbusAddr.empty()) {
           std::string drs = findBinaryInPath({"dbus-run-session"});
-          if (!drs.empty()) wmCmd = drs + " -- " + wmBin;
+          if (!drs.empty()) wmCmd = drs + " -- " + wmCmd;
         }
         wmPid = spawnOnDisplay(targetDisp, wmCmd);
+        // Wait briefly for EWMH WM to claim the display before mapping initial windows
+        unsigned long wmChkAtom = x11PodInternAtom(&xfns, disp, "_NET_SUPPORTING_WM_CHECK", 0, &x11IoDisconnected);
+        for (int wi = 0; wi < 16 && !stopReq && !x11IoDisconnected && wmChkAtom; ++wi) {
+          unsigned long actualT = 0, nItems = 0;
+          int actualF = 0;
+          unsigned char* pData = nullptr;
+          int rc = x11PodGetWindowProperty(&xfns, disp, xfns.root(disp, xfns.screen(disp)),
+                                           wmChkAtom, 1, 0, &actualT, &actualF, &nItems, &pData, &x11IoDisconnected);
+          if (pData && xfns.xfree) xfns.xfree(pData);
+          if (rc == 0 && nItems > 0) break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
       }
       std::string ghostDispJson = "[{\"index\":0,\"name\":\"Ghost Virtual Display\",\"width\":" +
           std::to_string(ghostW) + ",\"height\":" + std::to_string(ghostH) +
           ",\"left\":0,\"top\":0,\"primary\":true}]";
-      sendStatus(sid, "active", "Isolated Xvfb Ghost Display active on " + targetDisp, targetDisp, ghostDispJson, 0);
+      sendStatus(sid, "active", "Isolated Xvfb Ghost Display active on " + targetDisp, targetDisp, ghostDispJson, 0, "[]");
     } else {
       std::string xauthPath;
       detectActiveLinuxX11(targetDisp, xauthPath);
@@ -4459,6 +4985,167 @@ finally:
     int lastSentMonIdx = activeMonIdx;
     PosixFfmpegH264Pipe x11H264Pipe;
     unsigned int shiftKc = (xfns.strKeysym && xfns.keycode) ? xfns.keycode(disp, xfns.strKeysym("Shift_L")) : 0;
+
+    unsigned long atomNetClientList = isGhost ? x11PodInternAtom(&xfns, disp, "_NET_CLIENT_LIST", 0, &x11IoDisconnected) : 0;
+    unsigned long atomNetActiveWindow = isGhost ? x11PodInternAtom(&xfns, disp, "_NET_ACTIVE_WINDOW", 0, &x11IoDisconnected) : 0;
+    unsigned long atomNetWmName = isGhost ? x11PodInternAtom(&xfns, disp, "_NET_WM_NAME", 0, &x11IoDisconnected) : 0;
+    unsigned long atomUtf8String = isGhost ? x11PodInternAtom(&xfns, disp, "UTF8_STRING", 0, &x11IoDisconnected) : 0;
+    unsigned long atomWmName = isGhost ? x11PodInternAtom(&xfns, disp, "WM_NAME", 0, &x11IoDisconnected) : 0;
+    unsigned long atomNetWmState = isGhost ? x11PodInternAtom(&xfns, disp, "_NET_WM_STATE", 0, &x11IoDisconnected) : 0;
+    unsigned long atomNetWmStateHidden = isGhost ? x11PodInternAtom(&xfns, disp, "_NET_WM_STATE_HIDDEN", 0, &x11IoDisconnected) : 0;
+    unsigned long atomNetWmPid = isGhost ? x11PodInternAtom(&xfns, disp, "_NET_WM_PID", 0, &x11IoDisconnected) : 0;
+    unsigned long atomWmClass = isGhost ? x11PodInternAtom(&xfns, disp, "WM_CLASS", 0, &x11IoDisconnected) : 0;
+    unsigned long atomWmState = isGhost ? x11PodInternAtom(&xfns, disp, "WM_STATE", 0, &x11IoDisconnected) : 0;
+    unsigned long atomNetCloseWindow = isGhost ? x11PodInternAtom(&xfns, disp, "_NET_CLOSE_WINDOW", 0, &x11IoDisconnected) : 0;
+    unsigned long atomWmProtocols = isGhost ? x11PodInternAtom(&xfns, disp, "WM_PROTOCOLS", 0, &x11IoDisconnected) : 0;
+    unsigned long atomWmDeleteWindow = isGhost ? x11PodInternAtom(&xfns, disp, "WM_DELETE_WINDOW", 0, &x11IoDisconnected) : 0;
+
+    auto readX11TextProp = [&](unsigned long w, unsigned long propAtom) -> std::string {
+      if (!w || !propAtom || x11IoDisconnected) return "";
+      unsigned long actualT = 0, nItems = 0;
+      int actualF = 0;
+      unsigned char* pData = nullptr;
+      int rc = x11PodGetWindowProperty(&xfns, disp, w, propAtom, 256, 0 /* AnyPropertyType */,
+                                       &actualT, &actualF, &nItems, &pData, &x11IoDisconnected);
+      std::string res;
+      if (rc == 0 && pData && nItems > 0 && actualF == 8) {
+        size_t len = static_cast<size_t>(nItems);
+        const char* cp = reinterpret_cast<const char*>(pData);
+        size_t nul = 0;
+        while (nul < len && cp[nul] != '\0') ++nul;
+        res.assign(cp, nul);
+      }
+      if (pData && xfns.xfree) xfns.xfree(pData);
+      return res;
+    };
+
+    auto readX11CardProp = [&](unsigned long w, unsigned long propAtom) -> unsigned long {
+      if (!w || !propAtom || x11IoDisconnected) return 0;
+      unsigned long actualT = 0, nItems = 0;
+      int actualF = 0;
+      unsigned char* pData = nullptr;
+      int rc = x11PodGetWindowProperty(&xfns, disp, w, propAtom, 2, 0,
+                                       &actualT, &actualF, &nItems, &pData, &x11IoDisconnected);
+      unsigned long val = 0;
+      if (rc == 0 && pData && nItems > 0 && actualF == 32) {
+        val = *reinterpret_cast<unsigned long*>(pData);
+      }
+      if (pData && xfns.xfree) xfns.xfree(pData);
+      return val;
+    };
+
+    auto parseWindowId = [](const std::string& raw) -> unsigned long {
+      std::string s = trimStr(raw);
+      if (s.empty()) return 0;
+      char* endPtr = nullptr;
+      errno = 0;
+      unsigned long v = 0;
+      if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        v = std::strtoul(s.c_str() + 2, &endPtr, 16);
+      } else {
+        v = std::strtoul(s.c_str(), &endPtr, 10);
+      }
+      if (errno == ERANGE || !endPtr || *endPtr != '\0') return 0;
+      return v;
+    };
+
+    auto collectGhostWindows = [&](std::vector<unsigned long>& outIds) -> std::string {
+      outIds.clear();
+      if (x11IoDisconnected) return "[]";
+      std::vector<unsigned long> wins;
+      if (atomNetClientList) {
+        unsigned long actualT = 0, nItems = 0;
+        int actualF = 0;
+        unsigned char* pData = nullptr;
+        int rc = x11PodGetWindowProperty(&xfns, disp, rootWin, atomNetClientList, 256, 0,
+                                         &actualT, &actualF, &nItems, &pData, &x11IoDisconnected);
+        if (rc == 0 && pData && actualF == 32 && nItems > 0) {
+          unsigned long* arr = reinterpret_cast<unsigned long*>(pData);
+          for (unsigned long i = 0; i < nItems && wins.size() < 64; ++i) {
+            if (arr[i] && arr[i] != rootWin) wins.push_back(arr[i]);
+          }
+        }
+        if (pData && xfns.xfree) xfns.xfree(pData);
+      }
+      if (wins.empty() && !x11IoDisconnected) {
+        unsigned long* children = nullptr;
+        unsigned int nChild = 0;
+        if (x11PodQueryTree(&xfns, disp, rootWin, &children, &nChild, &x11IoDisconnected) != 0 && children) {
+          for (unsigned int i = 0; i < nChild && wins.size() < 64; ++i) {
+            unsigned long cw = children[i];
+            if (!cw || cw == rootWin) continue;
+            VitrineXWindowAttributes wat{};
+            if (x11PodGetWindowAttributes(&xfns, disp, cw, &wat, &x11IoDisconnected) != 0) {
+              if (wat.override_redirect == 0 && (wat.map_state == 2 /* IsViewable */ || readX11CardProp(cw, atomWmState) == 3)) {
+                std::string tCheck = readX11TextProp(cw, atomNetWmName);
+                if (tCheck.empty()) tCheck = readX11TextProp(cw, atomWmName);
+                if (!tCheck.empty()) wins.push_back(cw);
+              }
+            }
+          }
+          if (xfns.xfree) xfns.xfree(children);
+        }
+      }
+
+      unsigned long activeWin = atomNetActiveWindow ? readX11CardProp(rootWin, atomNetActiveWindow) : 0;
+      if (!activeWin && !x11IoDisconnected) {
+        activeWin = x11PodGetInputFocus(&xfns, disp, &x11IoDisconnected);
+      }
+
+      std::string out = "[";
+      bool first = true;
+      for (unsigned long w : wins) {
+        if (x11IoDisconnected) break;
+        std::string title = readX11TextProp(w, atomNetWmName);
+        if (title.empty()) title = readX11TextProp(w, atomWmName);
+        std::string procName;
+        unsigned long wPid = readX11CardProp(w, atomNetWmPid);
+        if (wPid > 1) {
+          procName = trimStr(readTextFile("/proc/" + std::to_string(wPid) + "/comm"));
+        }
+        if (procName.empty()) procName = readX11TextProp(w, atomWmClass);
+        if (title.empty()) title = !procName.empty() ? procName : "Window";
+
+        bool minimized = false;
+        if (atomNetWmState && atomNetWmStateHidden) {
+          unsigned long actualT = 0, nItems = 0;
+          int actualF = 0;
+          unsigned char* pData = nullptr;
+          int rc = x11PodGetWindowProperty(&xfns, disp, w, atomNetWmState, 32, 0,
+                                           &actualT, &actualF, &nItems, &pData, &x11IoDisconnected);
+          if (rc == 0 && pData && actualF == 32 && nItems > 0) {
+            unsigned long* states = reinterpret_cast<unsigned long*>(pData);
+            for (unsigned long si = 0; si < nItems; ++si) {
+              if (states[si] == atomNetWmStateHidden) { minimized = true; break; }
+            }
+          }
+          if (pData && xfns.xfree) xfns.xfree(pData);
+        }
+        if (!minimized && atomWmState && readX11CardProp(w, atomWmState) == 3 /* IconicState */) {
+          minimized = true;
+        }
+        bool isActive = (w == activeWin && !minimized);
+        outIds.push_back(w);
+        char idBuf[32]{};
+        std::snprintf(idBuf, sizeof(idBuf), "0x%lx", w);
+        if (!first) out += ",";
+        first = false;
+        out += "{\"id\":\"" + std::string(idBuf) +
+               "\",\"title\":\"" + jsonEscape(title) +
+               "\",\"processName\":\"" + jsonEscape(procName) +
+               "\",\"active\":" + (isActive ? "true" : "false") +
+               ",\"minimized\":" + (minimized ? "true" : "false") + "}";
+      }
+      out += "]";
+      (void)atomUtf8String;
+      return out;
+    };
+
+    std::vector<GhostWinAction> winActsBuf;
+    std::vector<unsigned long> knownGhostWinIds;
+    std::string lastGhostWinJson = "[]";
+    int64_t lastGhostWinPollMs = 0;
+    bool forceGhostWinRefresh = isGhost;
 
     std::vector<std::string> disabledXinputIds;
     std::vector<std::string> blankedOutputs;
@@ -4645,14 +5332,54 @@ finally:
       if (isGhost) {
         bool doDef = false;
         cmdsBuf.clear();
+        winActsBuf.clear();
         {
           std::lock_guard<std::mutex> lk(queueMtx);
           doDef = pendingInitialGhostApp;
           pendingInitialGhostApp = false;
           cmdsBuf.swap(pendingLaunches);
+          winActsBuf.swap(pendingWindowActions);
         }
-        if (doDef) launchGhostApp(targetDisp, "terminal");
-        for (const auto& c : cmdsBuf) launchGhostApp(targetDisp, c);
+        if (doDef) {
+          launchGhostApp(targetDisp, "terminal");
+          forceGhostWinRefresh = true;
+        }
+        for (const auto& c : cmdsBuf) {
+          launchGhostApp(targetDisp, c);
+          forceGhostWinRefresh = true;
+        }
+        if (!winActsBuf.empty()) {
+          if (knownGhostWinIds.empty()) {
+            lastGhostWinJson = collectGhostWindows(knownGhostWinIds);
+          }
+          for (const auto& act : winActsBuf) {
+            unsigned long tw = parseWindowId(act.windowId);
+            if (!tw) continue;
+            bool isKnown = std::find(knownGhostWinIds.begin(), knownGhostWinIds.end(), tw) != knownGhostWinIds.end();
+            if (!isKnown) {
+              // Refresh once in case the window just opened
+              lastGhostWinJson = collectGhostWindows(knownGhostWinIds);
+              isKnown = std::find(knownGhostWinIds.begin(), knownGhostWinIds.end(), tw) != knownGhostWinIds.end();
+            }
+            if (!isKnown || x11IoDisconnected) continue;
+            if (act.kind == "focus") {
+              x11PodFocusWindow(&xfns, disp, rootWin, tw, atomNetActiveWindow, &x11IoDisconnected);
+            } else if (act.kind == "close") {
+              x11PodCloseWindow(&xfns, disp, rootWin, tw, atomNetCloseWindow, atomWmProtocols, atomWmDeleteWindow, &x11IoDisconnected);
+            }
+          }
+          forceGhostWinRefresh = true;
+        }
+        int64_t nowWinMs = getMonotonicMs();
+        if (forceGhostWinRefresh || (nowWinMs - lastGhostWinPollMs) >= 600) {
+          forceGhostWinRefresh = false;
+          lastGhostWinPollMs = nowWinMs;
+          std::string curWinJson = collectGhostWindows(knownGhostWinIds);
+          if (!x11IoDisconnected && curWinJson != lastGhostWinJson) {
+            lastGhostWinJson = curWinJson;
+            sendStatus(sid, "active", "Isolated Xvfb Ghost Display active on " + targetDisp, targetDisp, "", 0, lastGhostWinJson);
+          }
+        }
       }
 
       if (monitorSwitchRequested.exchange(false)) {

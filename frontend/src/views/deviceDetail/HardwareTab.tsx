@@ -8,8 +8,7 @@ import {
   Laptop,
   Network,
   Package,
-  RotateCw,
-  Server
+  RotateCw
 } from 'lucide-react';
 import type { Device, DeviceHardwareDetails } from '../../types/index.js';
 import type { ExtendedTelemetryData, OemDriverUpdatesPayload } from './types.js';
@@ -24,9 +23,7 @@ interface HardwareTabProps {
   loadingHardware: boolean;
   extendedTelemetry: ExtendedTelemetryData | null;
   telemetryNotice: string | null;
-  syncingHardware: boolean;
-  deepScanningHardware: boolean;
-  runningDeepScan: boolean;
+  refreshingLive: boolean;
   liveRam: number;
   liveRamTotal: number;
   liveDiskFree: number;
@@ -37,9 +34,7 @@ interface HardwareTabProps {
   oemAutoInstallTool: boolean;
   oemIncludeBios: boolean;
   oemActionNotice: string | null;
-  onSyncHardware: () => void;
-  onDeepHardwareScan: () => void;
-  onDeepTelemetryScan: () => void;
+  onLiveRefresh: () => void;
   onChangeOemAutoInstallTool: (checked: boolean) => void;
   onChangeOemIncludeBios: (checked: boolean) => void;
   onScanOemUpdates: () => void;
@@ -55,9 +50,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
   loadingHardware,
   extendedTelemetry,
   telemetryNotice,
-  syncingHardware,
-  deepScanningHardware,
-  runningDeepScan,
+  refreshingLive,
   liveRam,
   liveRamTotal,
   liveDiskFree,
@@ -68,9 +61,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
   oemAutoInstallTool,
   oemIncludeBios,
   oemActionNotice,
-  onSyncHardware,
-  onDeepHardwareScan,
-  onDeepTelemetryScan,
+  onLiveRefresh,
   onChangeOemAutoInstallTool,
   onChangeOemIncludeBios,
   onScanOemUpdates,
@@ -118,45 +109,27 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
           </h3>
           <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
             {hardwareDetails?.lastHardwareScanAt
-              ? `Last deep hardware scan: ${new Date(hardwareDetails.lastHardwareScanAt).toLocaleString()}`
-              : 'Run a Deep Hardware Scan on an online endpoint to collect DIMMs, physical disks, motherboard, BIOS, and GPUs.'}
+              ? `Last full inventory collection: ${new Date(hardwareDetails.lastHardwareScanAt).toLocaleString()}`
+              : 'Inventory is collected automatically at onboarding and periodically. Click Refresh Live Telemetry & Inventory to poll the agent now.'}
           </span>
         </div>
         {canMutate && (
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
             <button
               type="button"
-              className="btn-glass"
-              style={{ fontSize: '0.78rem' }}
-              onClick={onSyncHardware}
-              disabled={syncingHardware}
-            >
-              <RotateCw size={13} className={syncingHardware ? 'spin' : ''} />{' '}
-              {syncingHardware ? 'Syncing...' : 'Sync Inventory'}
-            </button>
-            <button
-              type="button"
               className="btn-glass btn-primary"
               style={{ fontSize: '0.78rem' }}
-              onClick={onDeepHardwareScan}
-              disabled={deepScanningHardware || deviceStatus !== 'online'}
+              onClick={onLiveRefresh}
+              disabled={refreshingLive || deviceStatus !== 'online'}
+              id="refresh-live-telemetry-inventory-btn"
               title={
                 deviceStatus !== 'online'
-                  ? 'Device must be online to run a deep OS hardware scan'
-                  : 'Collect full SMBIOS, DIMM, storage, GPU, and NIC specifications'
+                  ? 'Device must be online to poll live telemetry and full inventory'
+                  : 'Poll the agent for live metrics, SMBIOS/DIMM hardware, SMART, OEM drivers, OS keys, and installed packages'
               }
             >
-              <Server size={13} /> {deepScanningHardware ? 'Scanning Hardware...' : 'Deep Hardware Scan'}
-            </button>
-            <button
-              type="button"
-              className="btn-glass"
-              style={{ fontSize: '0.78rem', borderColor: 'rgba(56, 189, 248, 0.4)', color: 'var(--primary)' }}
-              onClick={onDeepTelemetryScan}
-              disabled={runningDeepScan || deviceStatus !== 'online'}
-              id="deep-telemetry-scan-btn"
-            >
-              <Cpu size={13} /> {runningDeepScan ? 'Running Deep OS Scan...' : 'Deep OS, SMART & Keys Scan'}
+              <RotateCw size={13} className={refreshingLive ? 'spin' : ''} />{' '}
+              {refreshingLive ? 'Refreshing Telemetry & Inventory...' : 'Refresh Live Telemetry & Inventory'}
             </button>
           </div>
         )}
@@ -377,308 +350,295 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
               </div>
             ) : (
               <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>
-                Per-slot DIMM metadata has not been collected yet. Click <strong>Deep Hardware Scan</strong> above while the endpoint is online.
+                Per-slot DIMM metadata has not been collected yet. Click <strong>Refresh Live Telemetry &amp; Inventory</strong> above while the endpoint is online.
               </div>
             )}
           </div>
 
-          {/* Graphics (GPU) & Endpoint Video Encode Capabilities (Adjacent Cards) */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '1.25rem' }}>
-            {/* Left Card: GPU Telemetry & Info */}
-            <div className="glass-card" id="device-gpu-info-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                  <Cpu size={18} color="var(--primary)" />
-                  <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>Graphics Processing Units (GPU)</h4>
-                </div>
+          {/* Graphics (GPU) with Collapsed Video Codec Capabilities (Windows & Linux only; hidden on macOS) */}
+          <div className="glass-card" id="device-gpu-info-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                <Cpu size={18} color="var(--primary)" />
+                <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>Graphics Processing Units (GPU)</h4>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                 {hwGpus.length > 0 && (
                   <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>
                     {hwGpus.length} detected
                   </span>
                 )}
+                {device.os_type !== 'macos' && hwMediaCaps?.videoEncoders?.length ? (
+                  <span
+                    className={`status-pill ${hwMediaCaps.online ? 'status-online' : 'status-reboot'}`}
+                    style={{ fontSize: '0.66rem' }}
+                  >
+                    {hwMediaCaps.online ? 'Live Codec Probe' : 'Cached Codec Probe'}
+                  </span>
+                ) : null}
               </div>
-              {hwGpus.length === 0 ? (
-                <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>
-                  No GPU telemetry collected yet. Run <strong>Deep Hardware Scan</strong> above while the endpoint is online to inspect GPU model, driver, utilization, temperature, and VRAM.
-                </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                  {hwGpus.map((g, idx) => {
-                    const vendorKey = String(g.vendor || '').toLowerCase();
-                    const vendorLabel =
-                      vendorKey === 'nvidia'
-                        ? 'NVIDIA'
-                        : vendorKey === 'amd'
-                          ? 'AMD'
-                          : vendorKey === 'intel'
-                            ? 'Intel'
-                            : vendorKey === 'apple'
-                              ? 'Apple'
-                              : '';
-                    const usageVal = g.usagePct != null && Number.isFinite(Number(g.usagePct)) ? Math.min(100, Math.max(0, Number(g.usagePct))) : null;
-                    const vramTotMb = g.vramMb != null && Number(g.vramMb) > 0 ? Number(g.vramMb) : null;
-                    const vramUsedMb = g.vramUsedMb != null && Number(g.vramUsedMb) >= 0 ? Number(g.vramUsedMb) : null;
-                    const vramPct = vramTotMb && vramUsedMb != null ? Math.min(100, Math.round((vramUsedMb / vramTotMb) * 100)) : null;
-                    const sharedMb = g.sharedVramUsedMb != null && Number(g.sharedVramUsedMb) > 0 ? Number(g.sharedVramUsedMb) : null;
-                    return (
-                      <div
-                        key={`${g.name || 'gpu'}-${idx}`}
-                        style={{
-                          padding: '0.7rem 0.8rem',
-                          borderRadius: '8px',
-                          background: 'var(--surface-panel-muted)',
-                          border: '1px solid var(--glass-border)',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: '0.5rem',
-                          fontSize: '0.78rem'
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
-                            {vendorLabel && (
-                              <span
-                                className="status-pill"
-                                style={{
-                                  fontSize: '0.64rem',
-                                  padding: '0.1rem 0.42rem',
-                                  background:
-                                    vendorKey === 'nvidia'
-                                      ? 'rgba(16, 185, 129, 0.14)'
-                                      : vendorKey === 'amd'
-                                        ? 'rgba(239, 68, 68, 0.14)'
-                                        : 'rgba(56, 189, 248, 0.14)',
-                                  color:
-                                    vendorKey === 'nvidia'
-                                      ? '#34d399'
-                                      : vendorKey === 'amd'
-                                        ? '#f87171'
-                                        : '#38bdf8',
-                                  border: `1px solid ${
-                                    vendorKey === 'nvidia'
-                                      ? 'rgba(16, 185, 129, 0.36)'
-                                      : vendorKey === 'amd'
-                                        ? 'rgba(239, 68, 68, 0.36)'
-                                        : 'rgba(56, 189, 248, 0.36)'
-                                  }`
-                                }}
-                              >
-                                {vendorLabel}
-                              </span>
-                            )}
-                            <strong>{g.name || 'Display Adapter'}</strong>
-                          </div>
-                          <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center', flexWrap: 'wrap' }}>
-                            {g.cores != null && Number(g.cores) > 0 && (
-                              <span style={{ fontSize: '0.69rem', color: 'var(--text-dim)' }}>{g.cores} cores</span>
-                            )}
-                            {g.temperatureC != null && Number.isFinite(Number(g.temperatureC)) && (
-                              <span
-                                className={`status-pill ${Number(g.temperatureC) >= 85 ? 'status-critical' : Number(g.temperatureC) >= 72 ? 'status-reboot' : 'status-online'}`}
-                                style={{ fontSize: '0.65rem', padding: '0.08rem 0.42rem' }}
-                              >
-                                {Math.round(Number(g.temperatureC))}°C
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        {g.driverVersion && (
-                          <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>
-                            Driver: <code>{g.driverVersion}</code>
-                          </div>
-                        )}
-
-                        {usageVal != null && (
-                          <div>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', marginBottom: '0.18rem' }}>
-                              <span style={{ color: 'var(--text-dim)' }}>GPU Utilization</span>
-                              <span style={{ fontWeight: 600 }}>{formatFixed(usageVal, 1)}%</span>
-                            </div>
-                            <div style={{ width: '100%', height: '6px', background: 'rgba(148, 163, 184, 0.16)', borderRadius: '999px', overflow: 'hidden' }}>
-                              <div
-                                style={{
-                                  width: `${usageVal}%`,
-                                  height: '100%',
-                                  background: usageVal > 85 ? 'var(--accent-danger)' : 'var(--primary)'
-                                }}
-                              />
-                            </div>
-                          </div>
-                        )}
-
-                        {(vramTotMb != null || vramUsedMb != null) && (
-                          <div>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', marginBottom: '0.18rem' }}>
-                              <span style={{ color: 'var(--text-dim)' }}>Dedicated VRAM</span>
-                              <span style={{ fontWeight: 600 }}>
-                                {vramUsedMb != null && vramTotMb != null
-                                  ? `${formatFixed(vramUsedMb / 1024, 1)} / ${formatFixed(vramTotMb / 1024, 1)} GB (${vramPct}%)`
-                                  : vramTotMb != null
-                                    ? `${formatFixed(vramTotMb / 1024, 1)} GB Total`
-                                    : `${formatFixed((vramUsedMb || 0) / 1024, 1)} GB Used`}
-                              </span>
-                            </div>
-                            {vramPct != null && (
-                              <div style={{ width: '100%', height: '6px', background: 'rgba(148, 163, 184, 0.16)', borderRadius: '999px', overflow: 'hidden' }}>
-                                <div
-                                  style={{
-                                    width: `${vramPct}%`,
-                                    height: '100%',
-                                    background: vramPct > 88 ? 'var(--accent-danger)' : 'var(--secondary)'
-                                  }}
-                                />
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        {sharedMb != null && (
-                          <div style={{ fontSize: '0.69rem', color: 'var(--text-dim)' }}>
-                            Shared System GPU Memory Used: {formatFixed(sharedMb / 1024, 2)} GB
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
             </div>
-
-            {/* Right Card: Endpoint Video Codec Capabilities */}
-            <div className="glass-card" id="device-video-encoders-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                  <Activity size={18} color="var(--accent-success)" />
-                  <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>Endpoint Video Codec Capabilities</h4>
-                </div>
-                <span
-                  className={`status-pill ${
-                    hwMediaCaps?.videoEncoders?.length
-                      ? hwMediaCaps.online
-                        ? 'status-online'
-                        : 'status-reboot'
-                      : 'status-offline'
-                  }`}
-                  style={{ fontSize: '0.66rem' }}
-                >
-                  {hwMediaCaps?.videoEncoders?.length
-                    ? hwMediaCaps.online
-                      ? 'Live Probe'
-                      : 'Last Cached Probe'
-                    : 'Awaiting Agent Probe'}
-                </span>
+            {hwGpus.length === 0 ? (
+              <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>
+                No GPU telemetry collected yet. Click <strong>Refresh Live Telemetry &amp; Inventory</strong> above while the endpoint is online to inspect GPU model, driver, utilization, temperature, and VRAM.
               </div>
-
-              <div style={{ fontSize: '0.73rem', color: 'var(--text-dim)' }}>
-                Local remote-desktop encoder and decoder support reported by the native endpoint agent
-                {hwMediaCaps?.cpuCores ? ` (${hwMediaCaps.cpuCores} logical CPU cores)` : ''}.
-                {' '}GPUs such as AMD RDNA 2 / Ryzen 7000 iGPUs support HW Decode for VP9/AV1 and HW Encode for H.264; software VP9/AV1 encode uses Windows MF extensions or an optional <code>ffmpeg</code> codec pack (<code>Settings → Hardware Acceleration</code>).
-              </div>
-
-              {(!hwMediaCaps?.videoEncoders?.length ||
-                (hwMediaCaps.cpuCores === 0 && hwMediaCaps.videoEncoders.every((e) => !e.backend))) && (
-                <div
-                  style={{
-                    fontSize: '0.72rem',
-                    color: 'var(--accent-warning)',
-                    background: 'var(--surface-panel-muted)',
-                    border: '1px solid var(--glass-border)',
-                    borderRadius: '8px',
-                    padding: '0.45rem 0.65rem'
-                  }}
-                >
-                  This endpoint&apos;s agent has not reported hardware encoder probe metadata yet — push an agent update (Force Push on alpha builds) to refresh GPU encoder capabilities.
-                </div>
-              )}
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-                {(['h264', 'vp9', 'av1', 'jpeg'] as const).map((codec) => {
-                  const codecLabel = codec === 'h264' ? 'H.264 (AVC)' : codec === 'vp9' ? 'VP9' : codec === 'av1' ? 'AV1' : 'JPEG';
-                  const encMatches = codec === 'jpeg' ? [] : (hwMediaCaps?.videoEncoders || []).filter((e) => e.codec === codec);
-                  const decMatches = codec === 'jpeg' ? [] : (hwMediaCaps?.videoDecoders || []).filter((d) => d.codec === codec);
-                  const formatBackend = (raw?: string) => {
-                    const b = String(raw || '').toLowerCase();
-                    if (b === 'nvenc' || b.includes('nvenc')) return 'NVENC';
-                    if (b === 'amf' || b.includes('amf')) return 'AMD AMF';
-                    if (b === 'qsv' || b.includes('qsv')) return 'Intel QSV';
-                    if (b.includes('vaapi')) return 'VA-API';
-                    if (b.includes('videotoolbox')) return 'VideoToolbox';
-                    if (b === 'ffmpeg' || b.includes('ffmpeg')) return 'FFmpeg';
-                    if (b === 'mf_sw') return 'MF';
-                    if (b === 'mf_hw') return 'MF HW';
-                    return raw || '';
-                  };
+            ) : (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '0.75rem' }}>
+                {hwGpus.map((g, idx) => {
+                  const vendorKey = String(g.vendor || '').toLowerCase();
+                  const vendorLabel =
+                    vendorKey === 'nvidia'
+                      ? 'NVIDIA'
+                      : vendorKey === 'amd'
+                        ? 'AMD'
+                        : vendorKey === 'intel'
+                          ? 'Intel'
+                          : vendorKey === 'apple'
+                            ? 'Apple'
+                            : '';
+                  const usageVal = g.usagePct != null && Number.isFinite(Number(g.usagePct)) ? Math.min(100, Math.max(0, Number(g.usagePct))) : null;
+                  const vramTotMb = g.vramMb != null && Number(g.vramMb) > 0 ? Number(g.vramMb) : null;
+                  const vramUsedMb = g.vramUsedMb != null && Number(g.vramUsedMb) >= 0 ? Number(g.vramUsedMb) : null;
+                  const vramPct = vramTotMb && vramUsedMb != null ? Math.min(100, Math.round((vramUsedMb / vramTotMb) * 100)) : null;
+                  const sharedMb = g.sharedVramUsedMb != null && Number(g.sharedVramUsedMb) > 0 ? Number(g.sharedVramUsedMb) : null;
                   return (
                     <div
-                      key={codec}
+                      key={`${g.name || 'gpu'}-${idx}`}
                       style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: '0.5rem',
-                        flexWrap: 'wrap',
-                        padding: '0.5rem 0.7rem',
+                        padding: '0.7rem 0.8rem',
                         borderRadius: '8px',
                         background: 'var(--surface-panel-muted)',
                         border: '1px solid var(--glass-border)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.5rem',
                         fontSize: '0.78rem'
                       }}
                     >
-                      <strong style={{ color: 'var(--text-main)' }}>{codecLabel}</strong>
-                      <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
-                        {codec === 'jpeg' ? (
-                          <span className="status-pill status-online" style={{ fontSize: '0.65rem', padding: '0.1rem 0.45rem' }}>
-                            Built-in Baseline
-                          </span>
-                        ) : (
-                          <>
-                            {encMatches.length > 0 ? (
-                              encMatches.map((m, mi) => {
-                                const bLabel = formatBackend(m.backend);
-                                return (
-                                  <span
-                                    key={`${codec}-enc-${m.hw ? 'hw' : 'sw'}-${m.backend || mi}`}
-                                    className={`status-pill ${m.hw ? 'status-online' : 'status-info'}`}
-                                    style={{ fontSize: '0.65rem', padding: '0.1rem 0.45rem' }}
-                                  >
-                                    Enc: {m.hw ? 'HW' : 'SW'}
-                                    {bLabel ? ` · ${bLabel}` : ''}
-                                  </span>
-                                );
-                              })
-                            ) : (
-                              <span className="status-pill status-offline" style={{ fontSize: '0.65rem', padding: '0.1rem 0.45rem' }}>
-                                Enc: None
-                              </span>
-                            )}
-                            {decMatches.map((d, di) => {
-                              const bLabel = formatBackend(d.backend);
-                              return (
-                                <span
-                                  key={`${codec}-dec-${d.hw ? 'hw' : 'sw'}-${d.backend || di}`}
-                                  className={`status-pill ${d.hw ? 'status-online' : 'status-info'}`}
-                                  style={{ fontSize: '0.65rem', padding: '0.1rem 0.45rem' }}
-                                >
-                                  Dec: {d.hw ? 'HW' : 'SW'}
-                                  {bLabel && bLabel !== 'MF' && bLabel !== 'MF HW' ? ` · ${bLabel}` : ''}
-                                </span>
-                              );
-                            })}
-                          </>
-                        )}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                          {vendorLabel && (
+                            <span
+                              className="status-pill"
+                              style={{
+                                fontSize: '0.64rem',
+                                padding: '0.1rem 0.42rem',
+                                background:
+                                  vendorKey === 'nvidia'
+                                    ? 'rgba(16, 185, 129, 0.14)'
+                                    : vendorKey === 'amd'
+                                      ? 'rgba(239, 68, 68, 0.14)'
+                                      : 'rgba(56, 189, 248, 0.14)',
+                                color:
+                                  vendorKey === 'nvidia'
+                                    ? '#34d399'
+                                    : vendorKey === 'amd'
+                                      ? '#f87171'
+                                      : '#38bdf8',
+                                border: `1px solid ${
+                                  vendorKey === 'nvidia'
+                                    ? 'rgba(16, 185, 129, 0.36)'
+                                    : vendorKey === 'amd'
+                                      ? 'rgba(239, 68, 68, 0.36)'
+                                      : 'rgba(56, 189, 248, 0.36)'
+                                }`
+                              }}
+                            >
+                              {vendorLabel}
+                            </span>
+                          )}
+                          <strong>{g.name || 'Display Adapter'}</strong>
+                        </div>
+                        <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                          {g.cores != null && Number(g.cores) > 0 && (
+                            <span style={{ fontSize: '0.69rem', color: 'var(--text-dim)' }}>{g.cores} cores</span>
+                          )}
+                          {g.temperatureC != null && Number.isFinite(Number(g.temperatureC)) && (
+                            <span
+                              className={`status-pill ${Number(g.temperatureC) >= 85 ? 'status-critical' : Number(g.temperatureC) >= 72 ? 'status-reboot' : 'status-online'}`}
+                              style={{ fontSize: '0.65rem', padding: '0.08rem 0.42rem' }}
+                            >
+                              {Math.round(Number(g.temperatureC))}°C
+                            </span>
+                          )}
+                        </div>
                       </div>
+
+                      {g.driverVersion && (
+                        <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>
+                          Driver: <code>{g.driverVersion}</code>
+                        </div>
+                      )}
+
+                      {usageVal != null && (
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', marginBottom: '0.18rem' }}>
+                            <span style={{ color: 'var(--text-dim)' }}>GPU Utilization</span>
+                            <span style={{ fontWeight: 600 }}>{formatFixed(usageVal, 1)}%</span>
+                          </div>
+                          <div style={{ width: '100%', height: '6px', background: 'rgba(148, 163, 184, 0.16)', borderRadius: '999px', overflow: 'hidden' }}>
+                            <div
+                              style={{
+                                width: `${usageVal}%`,
+                                height: '100%',
+                                background: usageVal > 85 ? 'var(--accent-danger)' : 'var(--primary)'
+                              }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {(vramTotMb != null || vramUsedMb != null) && (
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', marginBottom: '0.18rem' }}>
+                            <span style={{ color: 'var(--text-dim)' }}>Dedicated VRAM</span>
+                            <span style={{ fontWeight: 600 }}>
+                              {vramUsedMb != null && vramTotMb != null
+                                ? `${formatFixed(vramUsedMb / 1024, 1)} / ${formatFixed(vramTotMb / 1024, 1)} GB (${vramPct}%)`
+                                : vramTotMb != null
+                                  ? `${formatFixed(vramTotMb / 1024, 1)} GB Total`
+                                  : `${formatFixed((vramUsedMb || 0) / 1024, 1)} GB Used`}
+                            </span>
+                          </div>
+                          {vramPct != null && (
+                            <div style={{ width: '100%', height: '6px', background: 'rgba(148, 163, 184, 0.16)', borderRadius: '999px', overflow: 'hidden' }}>
+                              <div
+                                style={{
+                                  width: `${vramPct}%`,
+                                  height: '100%',
+                                  background: vramPct > 88 ? 'var(--accent-danger)' : 'var(--secondary)'
+                                }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {sharedMb != null && (
+                        <div style={{ fontSize: '0.69rem', color: 'var(--text-dim)' }}>
+                          Shared System GPU Memory Used: {formatFixed(sharedMb / 1024, 2)} GB
+                        </div>
+                      )}
                     </div>
                   );
                 })}
               </div>
+            )}
 
-              {hwMediaCaps?.probedAt && (
-                <div style={{ fontSize: '0.69rem', color: 'var(--text-dim)' }}>
-                  Last probed: {new Date(hwMediaCaps.probedAt).toLocaleString()}
+            {/* Collapsed Video Encoder / Decoder Pills (Windows & Linux only; hidden on macOS) */}
+            {device.os_type !== 'macos' && (
+              <div
+                id="gpu-collapsed-codecs"
+                style={{
+                  borderTop: '1px solid var(--glass-border)',
+                  paddingTop: '0.7rem',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.45rem'
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                  <span style={{ fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-dim)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                    Video Encode / Decode Support{hwMediaCaps?.cpuCores ? ` · ${hwMediaCaps.cpuCores} Logical Cores` : ''}
+                  </span>
+                  {hwMediaCaps?.probedAt && (
+                    <span style={{ fontSize: '0.68rem', color: 'var(--text-dim)' }}>
+                      Probed {new Date(hwMediaCaps.probedAt).toLocaleString()}
+                    </span>
+                  )}
                 </div>
-              )}
-            </div>
+
+                {(!hwMediaCaps?.videoEncoders?.length ||
+                  (hwMediaCaps.cpuCores === 0 && hwMediaCaps.videoEncoders.every((e) => !e.backend))) && (
+                  <div style={{ fontSize: '0.72rem', color: 'var(--accent-warning)' }}>
+                    Awaiting endpoint codec probe — push an agent update or refresh live telemetry to populate encoder/decoder capabilities.
+                  </div>
+                )}
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.45rem' }}>
+                  {(['h264', 'vp9', 'av1', 'jpeg'] as const).map((codec) => {
+                    const codecLabel = codec === 'h264' ? 'H.264' : codec === 'vp9' ? 'VP9' : codec === 'av1' ? 'AV1' : 'JPEG';
+                    const encMatches = codec === 'jpeg' ? [] : (hwMediaCaps?.videoEncoders || []).filter((e) => e.codec === codec);
+                    const decMatches = codec === 'jpeg' ? [] : (hwMediaCaps?.videoDecoders || []).filter((d) => d.codec === codec);
+                    const formatBackend = (raw?: string) => {
+                      const b = String(raw || '').toLowerCase();
+                      if (b === 'nvenc' || b.includes('nvenc')) return 'NVENC';
+                      if (b === 'amf' || b.includes('amf')) return 'AMD AMF';
+                      if (b === 'qsv' || b.includes('qsv')) return 'Intel QSV';
+                      if (b.includes('vaapi')) return 'VA-API';
+                      if (b.includes('v4l2')) return 'V4L2';
+                      if (b.includes('nvdec')) return 'NVDEC';
+                      if (b.includes('dxva') || b.includes('d3d11')) return 'D3D11/DXVA';
+                      if (b === 'ffmpeg' || b.includes('ffmpeg')) return 'FFmpeg';
+                      if (b === 'mf_sw') return 'MF';
+                      if (b === 'mf_hw') return 'MF HW';
+                      return raw || '';
+                    };
+                    return (
+                      <div
+                        key={codec}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: '0.4rem',
+                          flexWrap: 'wrap',
+                          padding: '0.42rem 0.6rem',
+                          borderRadius: '8px',
+                          background: 'var(--surface-panel-muted)',
+                          border: '1px solid var(--glass-border)',
+                          fontSize: '0.75rem'
+                        }}
+                      >
+                        <strong style={{ color: 'var(--text-main)' }}>{codecLabel}</strong>
+                        <div style={{ display: 'flex', gap: '0.3rem', flexWrap: 'wrap' }}>
+                          {codec === 'jpeg' ? (
+                            <span className="status-pill status-online" style={{ fontSize: '0.64rem', padding: '0.08rem 0.4rem' }}>
+                              Built-in
+                            </span>
+                          ) : (
+                            <>
+                              {encMatches.length > 0 ? (
+                                encMatches.map((m, mi) => {
+                                  const bLabel = formatBackend(m.backend);
+                                  return (
+                                    <span
+                                      key={`${codec}-enc-${m.hw ? 'hw' : 'sw'}-${m.backend || mi}`}
+                                      className={`status-pill ${m.hw ? 'status-online' : 'status-info'}`}
+                                      style={{ fontSize: '0.64rem', padding: '0.08rem 0.4rem' }}
+                                    >
+                                      enc: {m.hw ? 'HW' : 'SW'}
+                                      {bLabel ? ` · ${bLabel}` : ''}
+                                    </span>
+                                  );
+                                })
+                              ) : (
+                                <span className="status-pill status-offline" style={{ fontSize: '0.64rem', padding: '0.08rem 0.4rem' }}>
+                                  enc: None
+                                </span>
+                              )}
+                              {decMatches.map((d, di) => {
+                                const bLabel = formatBackend(d.backend);
+                                return (
+                                  <span
+                                    key={`${codec}-dec-${d.hw ? 'hw' : 'sw'}-${d.backend || di}`}
+                                    className={`status-pill ${d.hw ? 'status-online' : 'status-info'}`}
+                                    style={{ fontSize: '0.64rem', padding: '0.08rem 0.4rem' }}
+                                  >
+                                    dec: {d.hw ? 'HW' : 'SW'}
+                                    {bLabel && bLabel !== 'MF' && bLabel !== 'MF HW' ? ` · ${bLabel}` : ''}
+                                  </span>
+                                );
+                              })}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Storage Drives & Volumes */}
@@ -807,7 +767,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
               </div>
               {smartDetails.length === 0 ? (
                 <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>
-                  Run <strong>Deep OS, SMART &amp; Keys Scan</strong> to inspect SMART temperature, media wear, and bus counters.
+                  Click <strong>Refresh Live Telemetry &amp; Inventory</strong> above to inspect SMART temperature, media wear, and bus counters.
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', maxHeight: '220px', overflowY: 'auto' }}>
@@ -979,7 +939,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
 
               {oemDrivers.length === 0 ? (
                 <div style={{ fontSize: '0.78rem', color: 'var(--text-dim)' }}>
-                  Run <strong>Deep OS, SMART &amp; Keys Scan</strong> to capture hardware driver versions, or click{' '}
+                  Click <strong>Refresh Live Telemetry &amp; Inventory</strong> above to capture hardware driver versions, or click{' '}
                   <strong>Scan OEM Updates</strong> for Dell DCU / Lenovo LSU / HP HPIA / LVFS checks.
                 </div>
               ) : (

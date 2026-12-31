@@ -271,7 +271,11 @@ const MAX_CONCURRENT_FFMPEG_RECORDERS = 8;
 
 type AgentCommandSender = (deviceId: string, payload: Record<string, any>) => boolean;
 type AgentCapabilityChecker = (deviceId: string, cap: string) => boolean;
-type AgentMediaInfoProvider = (deviceId: string) => { videoEncoders: AgentVideoEncoderEntry[]; cpuCores: number } | null;
+type AgentMediaInfoProvider = (deviceId: string) => {
+  videoEncoders: AgentVideoEncoderEntry[];
+  videoDecoders?: AgentVideoEncoderEntry[];
+  cpuCores: number;
+} | null;
 type PolicyHoldThemeResolver = (deviceId: string) => {
   blankScreenTheme?: BlankScreenHoldTheme;
   trayBrandName?: string;
@@ -1871,7 +1875,7 @@ class MediaRelayHub {
       !isViewOnly
     ) {
       const winId = String(msg.windowId || '').trim();
-      if (!/^0x[0-9a-fA-F]{1,16}$/.test(winId)) return false;
+      if (!/^(0x[0-9a-fA-F]{1,16}|[1-9][0-9]{0,19})$/.test(winId)) return false;
       sanitized = { type: msgType, sessionId, windowId: winId };
     }
 

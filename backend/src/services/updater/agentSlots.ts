@@ -128,6 +128,7 @@ export interface AgentUpdatePreflightResult {
   minSupportedAgentVersion: string;
   targetVersion: string;
   totalDevices: number;
+  unmigratedDevicesCount?: number;
   atRiskCount: number;
   criticalCount: number;
   warningCount: number;
@@ -696,7 +697,8 @@ export function getAgentSlotUpdatePreflight(
               d.companion_version, d.agent_protocol_version
        FROM devices d
        LEFT JOIN tenants t ON t.id = d.tenant_id
-       WHERE COALESCE(d.lifecycle_state, 'active') = 'active' ${osFilterSql}
+       WHERE COALESCE(d.lifecycle_state, 'active') = 'active'
+         AND COALESCE(d.companion_installed, 0) = 1 ${osFilterSql}
        ORDER BY d.hostname ASC`
     )
     .all() as Array<{
@@ -708,6 +710,16 @@ export function getAgentSlotUpdatePreflight(
     companion_version?: string | null;
     agent_protocol_version?: number | null;
   }>;
+
+  const unmigratedRow = db
+    .prepare(
+      `SELECT COUNT(*) AS c
+       FROM devices d
+       WHERE COALESCE(d.lifecycle_state, 'active') = 'active'
+         AND COALESCE(d.companion_installed, 0) = 0 ${osFilterSql}`
+    )
+    .get() as { c?: number } | undefined;
+  const unmigratedDevicesCount = Number(unmigratedRow?.c || 0);
 
   const atRiskDevices: AgentAtRiskDevice[] = [];
   let offlineCount = 0;
@@ -773,6 +785,7 @@ export function getAgentSlotUpdatePreflight(
     minSupportedAgentVersion: effectiveMin,
     targetVersion,
     totalDevices: rows.length,
+    unmigratedDevicesCount,
     atRiskCount: atRiskDevices.length,
     criticalCount,
     warningCount: atRiskDevices.length - criticalCount,
@@ -952,7 +965,7 @@ export async function installAgentSlotFromUpload(
         bundleSha256,
         minSupportedAgentVersion:
           cleanSlotSemver(opts.minSupportedAgentVersion) || MIN_SUPPORTED_AGENT_VERSION,
-        protocolVersion: 2,
+        protocolVersion: 3,
         installedAt: new Date().toISOString(),
         files
       };
@@ -1045,7 +1058,7 @@ export async function installAgentSlotFromGithub(
         releaseTag: candidate.releaseTag,
         bundleSha256: actualSha,
         minSupportedAgentVersion: candidate.minSupportedAgentVersion || MIN_SUPPORTED_AGENT_VERSION,
-        protocolVersion: 2,
+        protocolVersion: 3,
         installedAt: new Date().toISOString(),
         files
       };
@@ -1115,7 +1128,7 @@ export async function compileAgentSlotLocally(
       releaseTag: `local-${APP_INSTALLED_COMMIT}`,
       bundleSha256: hash.digest('hex'),
       minSupportedAgentVersion: MIN_SUPPORTED_AGENT_VERSION,
-      protocolVersion: 2,
+      protocolVersion: 3,
       installedAt: new Date().toISOString(),
       files
     };
@@ -1181,6 +1194,8 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
   dockerAgentUpdatesSupported: boolean;
   serverVersion: string;
   minSupportedAgentVersion: string;
+  protocolVersion: number;
+  supportedProtocolVersions: number[];
   upstreamSource: 'github_live' | 'none';
   slots: Record<AgentFamily, AgentSlotStatusView>;
 }> {
@@ -1190,10 +1205,10 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
   try {
     const ds = db
       .prepare(
-        "SELECT COUNT(*) as c, COALESCE(MAX(last_seen), '') as m, COALESCE(MAX(companion_version), '') as v FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active'"
+        "SELECT COUNT(*) as c, COALESCE(SUM(CASE WHEN COALESCE(companion_installed, 0) = 1 THEN 1 ELSE 0 END), 0) as ci, COALESCE(MAX(last_seen), '') as m, COALESCE(MAX(companion_version), '') as v FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active'"
       )
-      .get() as { c?: number; m?: string; v?: string } | undefined;
-    devFp = `${ds?.c || 0}:${ds?.m || ''}:${ds?.v || ''}`;
+      .get() as { c?: number; ci?: number; m?: string; v?: string } | undefined;
+    devFp = `${ds?.c || 0}:${ds?.ci || 0}:${ds?.m || ''}:${ds?.v || ''}`;
   } catch {}
   const slotMetaFp = (['windows', 'linux', 'macos'] as AgentFamily[])
     .map((f) => {
@@ -1336,6 +1351,8 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
     dockerAgentUpdatesSupported: true,
     serverVersion: APP_VERSION,
     minSupportedAgentVersion: MIN_SUPPORTED_AGENT_VERSION,
+    protocolVersion: 3,
+    supportedProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS,
     upstreamSource: catalog.source,
     slots
   };

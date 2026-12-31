@@ -277,7 +277,7 @@ test('2. Cache consistency: v3Routes mutations invalidate process/service/regist
         output: JSON.stringify([{ Name: 'Spooler', DisplayName: 'Print Spooler', StatusStr: 'Running', StartStr: serviceRun === 1 ? 'Manual' : 'Automatic' }])
       };
     }
-    if (cmd.includes('Write-Output "__VJ_START__"; Get-ScheduledTask | Where-Object')) {
+    if (cmd.includes('Write-Output "__VJ_START__"; Get-ScheduledTask')) {
       taskRun++;
       return {
         live: true,
@@ -487,16 +487,19 @@ test('3. Security hardening: scripts:run RBAC, GET /api/settings safe projection
   const adminSettings = adminSettingsRes.json() as Record<string, any>;
   assert.equal(adminSettings.backup_offsite_bucket, 'secret-s3-bucket');
   assert.equal(adminSettings.siem_endpoint_url, 'https://siem.internal');
-  assert.ok(adminSettingsRes.headers.etag);
-  assert.notEqual(adminSettingsRes.headers.etag, techSettingsRes.headers.etag);
+  assert.equal(adminSettingsRes.headers.etag, undefined);
+  assert.match(String(adminSettingsRes.headers['cache-control'] || ''), /no-store/);
+  assert.match(String(adminSettingsRes.headers['cache-control'] || ''), /no-cache/);
+  assert.equal(adminSettingsRes.headers.pragma, 'no-cache');
+  assert.equal(adminSettingsRes.headers.expires, '0');
 
-  // ETag 304 Not Modified on GET /api/settings and GET /api/devices
-  const settings304 = await app.inject({
+  // R5 strict no-cache policy: GET /api/settings and GET /api/devices never return ETag or 304 Not Modified
+  const settingsNo304 = await app.inject({
     method: 'GET',
     url: '/api/settings',
-    headers: { cookie: techSettingsRes ? noScriptsCookie : noScriptsCookie, 'if-none-match': String(techSettingsRes.headers.etag) }
+    headers: { cookie: noScriptsCookie, 'if-none-match': '"stale-etag"' }
   });
-  assert.equal(settings304.statusCode, 304);
+  assert.equal(settingsNo304.statusCode, 200);
 
   const devRes = await app.inject({
     method: 'GET',
@@ -504,13 +507,14 @@ test('3. Security hardening: scripts:run RBAC, GET /api/settings safe projection
     headers: { cookie: noScriptsCookie }
   });
   assert.equal(devRes.statusCode, 200);
-  assert.ok(devRes.headers.etag);
-  const dev304 = await app.inject({
+  assert.equal(devRes.headers.etag, undefined);
+  assert.match(String(devRes.headers['cache-control'] || ''), /no-store/);
+  const devNo304 = await app.inject({
     method: 'GET',
     url: '/api/devices',
-    headers: { cookie: noScriptsCookie, 'if-none-match': String(devRes.headers.etag) }
+    headers: { cookie: noScriptsCookie, 'if-none-match': '"stale-etag"' }
   });
-  assert.equal(dev304.statusCode, 304);
+  assert.equal(devNo304.statusCode, 200);
 
   // Audit verify permissions: global auditor allowed, scoped auditor & technician blocked
   const globalAudCookie = await createVerifiedUserCookie({
@@ -1273,32 +1277,28 @@ test('12. Final remediation: network.adapters + virtual NICs + IPv6 fallback, re
     execAny.executeCommandOnNode = origExec;
   }
 
-  // (c) Weak ETag (W/"...") If-None-Match -> 304 on /api/devices and /api/settings
+  // (c) Strict no-cache headers & no ETag / 304 on /api/devices and /api/settings (R5)
   const devListRes = await app.inject({ method: 'GET', url: '/api/devices', headers: { cookie: superAdminCookie } });
   assert.equal(devListRes.statusCode, 200);
-  const devEtag = String(devListRes.headers.etag);
-  const devWeak304 = await app.inject({
+  assert.equal(devListRes.headers.etag, undefined);
+  assert.match(String(devListRes.headers['cache-control'] || ''), /no-store/);
+  const devWeakNo304 = await app.inject({
     method: 'GET',
     url: '/api/devices',
-    headers: { cookie: superAdminCookie, 'if-none-match': `W/${devEtag}` }
+    headers: { cookie: superAdminCookie, 'if-none-match': 'W/"12345"' }
   });
-  assert.equal(devWeak304.statusCode, 304);
-  const devMultiWeak304 = await app.inject({
-    method: 'GET',
-    url: '/api/devices',
-    headers: { cookie: superAdminCookie, 'if-none-match': `"stale", w/${devEtag}` }
-  });
-  assert.equal(devMultiWeak304.statusCode, 304);
+  assert.equal(devWeakNo304.statusCode, 200);
 
   const setRes = await app.inject({ method: 'GET', url: '/api/settings', headers: { cookie: superAdminCookie } });
   assert.equal(setRes.statusCode, 200);
-  const setEtag = String(setRes.headers.etag);
-  const setWeak304 = await app.inject({
+  assert.equal(setRes.headers.etag, undefined);
+  assert.match(String(setRes.headers['cache-control'] || ''), /no-store/);
+  const setWeakNo304 = await app.inject({
     method: 'GET',
     url: '/api/settings',
-    headers: { cookie: superAdminCookie, 'if-none-match': `W/${setEtag}` }
+    headers: { cookie: superAdminCookie, 'if-none-match': 'W/"12345"' }
   });
-  assert.equal(setWeak304.statusCode, 304);
+  assert.equal(setWeakNo304.statusCode, 200);
 
   // (d) Malformed # SIG # PKCS#7 .ps1 rejection in signFile() and wrapPowerShellExecutionIfSigningEnabled()
   const psScriptBody = "Write-Output 'hello-m2'\n";

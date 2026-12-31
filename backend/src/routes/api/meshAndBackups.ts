@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { db, RECORDINGS_DIR_PATH } from '../../db/index.js';
+import { db, RECORDINGS_DIR_PATH, DATA_DIR_PATH } from '../../db/index.js';
 import { deviceExecutor } from '../../services/agent/deviceExecutor.js';
 import { exportLapsBreakGlassSheet } from '../../services/laps/index.js';
 import { assertDeviceNotActiveRelay } from '../../services/relays/index.js';
@@ -1063,7 +1063,40 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       }
     }
 
+    const chatAttachmentsRoot = path.join(DATA_DIR_PATH, 'chat-attachments');
+    if (fs.existsSync(chatAttachmentsRoot)) {
+      try {
+        const realChatRoot = fs.realpathSync(chatAttachmentsRoot);
+        const attRows = db
+          .prepare('SELECT attachment_data_path FROM chat_messages WHERE device_id = ? AND attachment_data_path IS NOT NULL')
+          .all(id) as Array<{ attachment_data_path?: string | null }>;
+        for (const att of attRows) {
+          if (att.attachment_data_path && fs.existsSync(att.attachment_data_path)) {
+            try {
+              if (!fs.lstatSync(att.attachment_data_path).isSymbolicLink()) {
+                const resolvedAtt = fs.realpathSync(att.attachment_data_path);
+                if (resolvedAtt.startsWith(realChatRoot + path.sep) && fs.statSync(resolvedAtt).isFile()) {
+                  fs.unlinkSync(resolvedAtt);
+                }
+              }
+            } catch {}
+          }
+        }
+        const safeDevDirName = path.basename(String(id || '')).replace(/[^a-zA-Z0-9._-]/g, '_');
+        if (safeDevDirName && safeDevDirName !== '.' && safeDevDirName !== '..') {
+          const devChatDir = path.resolve(realChatRoot, safeDevDirName);
+          if (devChatDir.startsWith(realChatRoot + path.sep) && fs.existsSync(devChatDir)) {
+            const realDevChatDir = fs.realpathSync(devChatDir);
+            if (realDevChatDir.startsWith(realChatRoot + path.sep)) {
+              fs.rmSync(realDevChatDir, { recursive: true, force: true });
+            }
+          }
+        }
+      } catch {}
+    }
+
     const purgeTx = db.transaction(() => {
+      db.prepare('DELETE FROM mesh_migration_queue WHERE device_id = ?').run(id);
       db.prepare('DELETE FROM remote_consent_requests WHERE device_id = ?').run(id);
       db.prepare('DELETE FROM shadow_it_detections WHERE device_id = ?').run(id);
       db.prepare('DELETE FROM device_banner_acks WHERE device_id = ?').run(id);

@@ -3,8 +3,10 @@ import { classifyFileTransferError } from '../../utils/fileTransferErrors.js';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { db, RECORDINGS_DIR_PATH, getDbMetadataGeneration } from '../../db/index.js';
+import { db, RECORDINGS_DIR_PATH, DATA_DIR_PATH, getDbMetadataGeneration } from '../../db/index.js';
 import { deviceExecutor } from '../../services/agent/deviceExecutor.js';
+import { computeSubnetCidrFallback } from '../../services/agent/checkinProcessor.js';
+import { runLiveRefreshForDevice } from '../../services/tools/telemetryDeepScan.js';
 import { getLapsCredential, rotateLapsPasswordVerifiedAsync } from '../../services/laps/index.js';
 import { evaluateOrConsumeApproval, type EvaluateApprovalResult } from '../../services/approvals/index.js';
 import { resolveEffectiveDevicePolicy, sanitizeEffectivePolicyForResponse } from '../../services/policy/index.js';
@@ -78,10 +80,339 @@ import {
   sanitizeDeviceRowForResponse,
   ensureDeviceTenantAccess,
   requireStepUpMfaIfEnforced,
-  setBackgroundToolHeaders
+  setBackgroundToolHeaders,
+  applyStrictNoCacheHeaders
 } from './middleware.js';
 
+const CHAT_ATTACHMENTS_DIR_PATH = path.join(DATA_DIR_PATH, 'chat-attachments');
+const MAX_CHAT_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const SAFE_INLINE_RASTER_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const ACTIVE_UNSAFE_ATTACHMENT_MIMES = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'image/svg+xml',
+  'text/xml',
+  'application/xml',
+  'application/javascript',
+  'text/javascript',
+  'application/x-javascript'
+]);
+
+function validateSafeChatId(raw: string): string | null {
+  const s = String(raw || '').trim();
+  if (!s || s === '.' || s === '..' || !/^[a-zA-Z0-9._-]{1,96}$/.test(s)) return null;
+  return s;
+}
+
+function sanitizeChatAttachmentFilename(raw: string): string {
+  const base = path.basename(String(raw || 'attachment.bin')).replace(/[\r\n"\\<>|?*:\0/]/g, '_').trim();
+  return (base && base !== '.' && base !== '..' ? base : 'attachment.bin').slice(0, 180);
+}
+
+function sanitizeChatMessageRow(row: any, deviceId: string): any {
+  if (!row) return row;
+  const copy = { ...row };
+  delete copy.attachment_data_path;
+  if (copy.attachment_name) {
+    copy.attachment_url = `/api/devices/${encodeURIComponent(deviceId)}/chat/attachments/${encodeURIComponent(copy.id)}`;
+  } else {
+    copy.attachment_url = null;
+  }
+  return copy;
+}
+
+function normalizeChatAttachmentKind(rawKind?: string | null, mime?: string | null): 'image' | 'file' | 'screenshot' {
+  const k = String(rawKind || '').trim().toLowerCase();
+  if (k === 'screenshot') return 'screenshot';
+  if (k === 'image') return 'image';
+  const m = String(mime || '').trim().toLowerCase();
+  if (SAFE_INLINE_RASTER_MIMES.has(m)) return 'image';
+  return 'file';
+}
+
+function saveChatAttachmentToDisk(
+  deviceId: string,
+  attId: string,
+  rawFilename: string,
+  data: Buffer
+): { diskPath: string; cleanName: string } {
+  const safeDevId = validateSafeChatId(deviceId);
+  const safeAttId = validateSafeChatId(attId);
+  if (!safeDevId || !safeAttId) {
+    throw new Error('Invalid chat attachment identifier.');
+  }
+  if (!Buffer.isBuffer(data) || data.length === 0 || data.length > MAX_CHAT_ATTACHMENT_BYTES) {
+    throw new Error('Attachment must be between 1 byte and 25 MiB.');
+  }
+
+  fs.mkdirSync(CHAT_ATTACHMENTS_DIR_PATH, { recursive: true, mode: 0o700 });
+  const realRoot = fs.realpathSync(CHAT_ATTACHMENTS_DIR_PATH);
+  const devDir = path.resolve(realRoot, safeDevId);
+  if (!devDir.startsWith(realRoot + path.sep)) {
+    throw new Error('Invalid chat attachment directory.');
+  }
+  fs.mkdirSync(devDir, { recursive: true, mode: 0o700 });
+  const realDevDir = fs.realpathSync(devDir);
+  if (!realDevDir.startsWith(realRoot + path.sep)) {
+    throw new Error('Invalid chat attachment directory.');
+  }
+
+  const cleanName = sanitizeChatAttachmentFilename(rawFilename);
+  const rawExt = path.extname(cleanName).toLowerCase().replace(/[^a-z0-9.]/g, '');
+  const safeExt = rawExt && rawExt.length <= 12 && /^\.[a-z0-9]+$/.test(rawExt) ? rawExt : '.bin';
+  const diskFilename = `${safeAttId}-${crypto.randomUUID().slice(0, 8)}${safeExt}`;
+  const targetPath = path.resolve(realDevDir, diskFilename);
+  if (!targetPath.startsWith(realDevDir + path.sep)) {
+    throw new Error('Invalid chat attachment path.');
+  }
+
+  const tmpPath = `${targetPath}.tmp-${crypto.randomUUID().slice(0, 8)}`;
+  fs.writeFileSync(tmpPath, data, { mode: 0o600 });
+  fs.renameSync(tmpPath, targetPath);
+  const resolvedReal = fs.realpathSync(targetPath);
+  if (!resolvedReal.startsWith(realRoot + path.sep) || fs.lstatSync(resolvedReal).isSymbolicLink()) {
+    try {
+      fs.unlinkSync(targetPath);
+    } catch {}
+    throw new Error('Chat attachment containment check failed.');
+  }
+  return { diskPath: resolvedReal, cleanName };
+}
+
+function parseMultipartFormDataBuffer(
+  rawBuf: Buffer,
+  contentTypeHeader: string
+): {
+  fields: Record<string, string>;
+  file?: { fieldName: string; filename: string; mimeType: string; data: Buffer };
+} | null {
+  const m = String(contentTypeHeader || '').match(/boundary=(?:"([^"]+)"|([^\s;]+))/i);
+  const boundary = (m?.[1] || m?.[2] || '').trim();
+  if (!boundary || rawBuf.length === 0) return null;
+
+  const boundaryMarker = Buffer.from(`--${boundary}`);
+  const headerSep = Buffer.from('\r\n\r\n');
+  const fields: Record<string, string> = {};
+  let file: { fieldName: string; filename: string; mimeType: string; data: Buffer } | undefined;
+
+  let pos = rawBuf.indexOf(boundaryMarker);
+  if (pos < 0) return null;
+
+  let partsParsed = 0;
+  while (pos >= 0 && partsParsed < 32) {
+    pos += boundaryMarker.length;
+    if (pos + 2 <= rawBuf.length && rawBuf[pos] === 0x2d && rawBuf[pos + 1] === 0x2d) {
+      break; // "--" closing boundary
+    }
+    if (pos + 2 <= rawBuf.length && rawBuf[pos] === 0x0d && rawBuf[pos + 1] === 0x0a) {
+      pos += 2;
+    } else if (pos < rawBuf.length && rawBuf[pos] === 0x0a) {
+      pos += 1;
+    }
+
+    const nextBoundary = rawBuf.indexOf(boundaryMarker, pos);
+    if (nextBoundary < 0) break;
+
+    const hdrEnd = rawBuf.indexOf(headerSep, pos);
+    if (hdrEnd < 0 || hdrEnd >= nextBoundary) {
+      pos = nextBoundary;
+      continue;
+    }
+
+    const hdrStr = rawBuf.subarray(pos, hdrEnd).toString('utf8');
+    let bodyEnd = nextBoundary;
+    if (bodyEnd >= 2 && rawBuf[bodyEnd - 2] === 0x0d && rawBuf[bodyEnd - 1] === 0x0a) {
+      bodyEnd -= 2;
+    } else if (bodyEnd >= 1 && rawBuf[bodyEnd - 1] === 0x0a) {
+      bodyEnd -= 1;
+    }
+    const partBody = rawBuf.subarray(hdrEnd + 4, bodyEnd);
+
+    const dispMatch = hdrStr.match(/Content-Disposition:\s*form-data;\s*([^\r\n]+)/i);
+    if (dispMatch) {
+      const disp = dispMatch[1];
+      const nameMatch = disp.match(/\bname="([^"]+)"/i);
+      const fileMatch = disp.match(/\bfilename="([^"]*)"/i);
+      const ctMatch = hdrStr.match(/Content-Type:\s*([^\r\n;]+)/i);
+      const fieldName = nameMatch?.[1] || '';
+      if (fileMatch) {
+        file = {
+          fieldName,
+          filename: sanitizeChatAttachmentFilename(fileMatch[1] || 'attachment.bin'),
+          mimeType: (ctMatch?.[1] || 'application/octet-stream').trim().toLowerCase(),
+          data: partBody
+        };
+      } else if (fieldName) {
+        fields[fieldName] = partBody.toString('utf8');
+      }
+    }
+    partsParsed++;
+    pos = nextBoundary;
+  }
+
+  return { fields, file };
+}
+
+export async function handleAgentChatPost(request: FastifyRequest, reply: FastifyReply) {
+  const rawCt = String(request.headers['content-type'] || '');
+  const ctLower = rawCt.toLowerCase();
+  let deviceIdHint = '';
+  let rawSender = '';
+  let rawMessage = '';
+  let attName = '';
+  let attMime = 'application/octet-stream';
+  let attKindRaw = '';
+  let attBuffer: Buffer | null = null;
+
+  if (ctLower.includes('multipart/form-data') && Buffer.isBuffer(request.body)) {
+    const parsed = parseMultipartFormDataBuffer(request.body, rawCt);
+    if (!parsed) {
+      return reply.status(400).send({ error: 'Malformed multipart/form-data chat payload.' });
+    }
+    deviceIdHint = String(parsed.fields.deviceId || '').trim();
+    rawSender = String(parsed.fields.sender || '').trim();
+    rawMessage = String(parsed.fields.message || '').trim();
+    attKindRaw = String(parsed.fields.attachmentKind || parsed.fields.kind || '').trim();
+    if (parsed.file) {
+      attName = parsed.file.filename;
+      attMime = parsed.file.mimeType || 'application/octet-stream';
+      attBuffer = parsed.file.data;
+    }
+  } else {
+    const body = (request.body || {}) as {
+      deviceId?: string;
+      sender?: string;
+      message?: string;
+      attachment?: {
+        name?: string;
+        filename?: string;
+        mime?: string;
+        mimeType?: string;
+        kind?: string;
+        size?: number;
+        dataB64?: string;
+        base64Data?: string;
+      };
+    };
+    deviceIdHint = String(body.deviceId || '').trim();
+    rawSender = String(body.sender || '').trim();
+    rawMessage = String(body.message || '').trim();
+    if (body.attachment && typeof body.attachment === 'object') {
+      attName = sanitizeChatAttachmentFilename(body.attachment.name || body.attachment.filename || 'attachment.bin');
+      attMime = String(body.attachment.mime || body.attachment.mimeType || 'application/octet-stream')
+        .trim()
+        .slice(0, 128);
+      attKindRaw = String(body.attachment.kind || '').trim();
+      const b64Raw = String(body.attachment.dataB64 || body.attachment.base64Data || '').trim();
+      if (b64Raw) {
+        const cleanB64 = b64Raw.includes(',') ? b64Raw.split(',').pop()! : b64Raw;
+        attBuffer = Buffer.from(cleanB64, 'base64');
+      }
+    }
+  }
+
+  const auth = authenticateAgentRequest(request, {
+    deviceIdHint: deviceIdHint || undefined,
+    allowTombstone: false
+  });
+  if (!auth.valid || !auth.device) {
+    return reply.status(401).send({ error: 'Invalid x-vitrine-agent-token' });
+  }
+
+  const rate = checkRateLimit(`agent-chat:${auth.device.id}:${request.ip}`, 60, 60_000);
+  if (!rate.allowed) {
+    return reply.status(429).send({ error: 'Too many chat messages', retryAfterSec: rate.retryAfterSec });
+  }
+
+  const cleanMsg = rawMessage.slice(0, 4000);
+  if (!cleanMsg && (!attBuffer || attBuffer.length === 0)) {
+    return reply.status(400).send({ error: 'Message or attachment is required.' });
+  }
+  if (attBuffer && (attBuffer.length === 0 || attBuffer.length > MAX_CHAT_ATTACHMENT_BYTES)) {
+    return reply.status(400).send({ error: 'Attachment must be between 1 byte and 25 MiB.' });
+  }
+
+  const chatId = `chat-${crypto.randomUUID().slice(0, 8)}`;
+  const sender =
+    rawSender.slice(0, 120) ||
+    String(auth.device.logged_in_user || '').trim() ||
+    String(auth.device.hostname || 'Desktop User');
+
+  let savedDiskPath: string | null = null;
+  let savedName: string | null = null;
+  let savedMime: string | null = null;
+  let savedSize: number | null = null;
+  let savedKind: 'image' | 'file' | 'screenshot' | null = null;
+
+  if (attBuffer && attBuffer.length > 0) {
+    const saved = saveChatAttachmentToDisk(auth.device.id, chatId, attName || 'attachment.bin', attBuffer);
+    savedDiskPath = saved.diskPath;
+    savedName = saved.cleanName;
+    savedMime = String(attMime || 'application/octet-stream').split(';')[0].trim().toLowerCase().slice(0, 128) || 'application/octet-stream';
+    savedSize = attBuffer.length;
+    savedKind = normalizeChatAttachmentKind(attKindRaw, savedMime);
+  }
+
+  db.prepare(`
+    INSERT INTO chat_messages (
+      id, device_id, sender, sender_role, message, read_status,
+      attachment_name, attachment_mime, attachment_size, attachment_data_path, attachment_kind
+    )
+    VALUES (?, ?, ?, 'end_user', ?, 0, ?, ?, ?, ?, ?)
+  `).run(
+    chatId,
+    auth.device.id,
+    sender,
+    cleanMsg,
+    savedName,
+    savedMime,
+    savedSize,
+    savedDiskPath,
+    savedKind
+  );
+
+  const inserted = db.prepare('SELECT * FROM chat_messages WHERE id = ?').get(chatId) as any;
+  const sanitized = sanitizeChatMessageRow(inserted, auth.device.id);
+
+  agentSocketHub.broadcastChatTypingPreview(auth.device.id, { sender, text: '', active: false });
+  agentSocketHub.broadcastChatMessage(auth.device.id, sanitized);
+
+  db.prepare(`
+    INSERT INTO notifications (id, tenant_id, type, title, message, severity, is_read)
+    VALUES (?, ?, 'endpoint_chat', ?, ?, 'info', 0)
+  `).run(
+    `notif-chat-${crypto.randomUUID().slice(0, 8)}`,
+    auth.device.tenant_id || null,
+    `End-User Chat from ${auth.device.hostname || auth.device.id}`,
+    (cleanMsg || `Sent attachment: ${savedName || 'file'}`).slice(0, 200)
+  );
+
+  const attachmentMeta = savedName
+    ? {
+        id: chatId,
+        name: savedName,
+        mime: savedMime || 'application/octet-stream',
+        size: savedSize || 0,
+        kind: savedKind || 'file',
+        url: sanitized.attachment_url
+      }
+    : undefined;
+
+  return {
+    success: true,
+    id: chatId,
+    message: sanitized,
+    ...(attachmentMeta ? { attachment: attachmentMeta } : {})
+  };
+}
+
 export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
+  if (!server.hasContentTypeParser('multipart/form-data')) {
+    server.addContentTypeParser('multipart/form-data', { parseAs: 'buffer' }, (_req, payload, done) => {
+      done(null, payload);
+    });
+  }
+
   // ============================================================================
   // Devices Inventory, Advanced Querying/Sorting, MFA-Gated BitLocker & LAPS
   // ============================================================================
@@ -112,6 +443,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       siteFilter?: string | null;
       roleFilter?: string | null;
       statusFilter?: string | null;
+      includeUnattemptedMigrations?: boolean;
       limit?: number;
       offset?: number;
     }
@@ -131,6 +463,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
              t.lifecycle_state as tenant_lifecycle_state,
              s.name as site_name,
              l.account_name as laps_account,
+             mmq.status as mesh_migration_status,
              COALESCE(NULLIF(d.public_ip, ''), lnh.public_ip, '') as public_ip,
              COALESCE(pc.pending_patch_count, 0) as pending_patch_count,
              COALESCE(sc.software_count, 0) as software_count
@@ -138,6 +471,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       LEFT JOIN tenants t ON d.tenant_id = t.id
       LEFT JOIN sites s ON d.site_id = s.id
       LEFT JOIN laps_vault l ON d.id = l.device_id
+      LEFT JOIN mesh_migration_queue mmq ON mmq.device_id = d.id
       LEFT JOIN (
         SELECT nh.device_id, nh.public_ip
         FROM network_history nh
@@ -199,6 +533,11 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
         whereClauses.push('d.maintenance_until IS NOT NULL AND d.maintenance_until > ?');
         sqlParams.push(nowIso);
       }
+    }
+    if (!opts?.includeUnattemptedMigrations) {
+      whereClauses.push(
+        `(COALESCE(d.companion_installed, 0) = 1 OR COALESCE(d.companion_deploy_pending, 0) = 1 OR mmq.status IN ('pending_online', 'deploying'))`
+      );
     }
     const whereSql = whereClauses.length > 0 ? ` WHERE ${whereClauses.join(' AND ')}` : '';
     const limitSql =
@@ -395,32 +734,23 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
   }
 
   server.get('/api/devices', async (request, reply) => {
-    const query = (request.query || {}) as { limit?: string; offset?: string };
+    const query = (request.query || {}) as {
+      limit?: string;
+      offset?: string;
+      includeUnattemptedMigrations?: string;
+    };
+    const includeUnattemptedMigrations =
+      query.includeUnattemptedMigrations === 'true' || query.includeUnattemptedMigrations === '1';
     const rows =
       query.limit !== undefined || query.offset !== undefined
         ? listScopedDevicesWithMetrics(request.auth?.user, {
+            includeUnattemptedMigrations,
             limit: Math.min(5000, Math.max(1, parseInt(String(query.limit || '500'), 10) || 500)),
             offset: Math.max(0, parseInt(String(query.offset || '0'), 10) || 0)
           })
-        : listScopedDevicesWithMetrics(request.auth?.user);
-    const bodyJson = JSON.stringify(rows);
-    const etag = `"vdev-${crypto.createHash('sha1').update(bodyJson).digest('hex').slice(0, 16)}"`;
-    reply.header('ETag', etag);
-    reply.header('Cache-Control', 'private, no-cache');
-    reply.header('Vary', 'Cookie, Authorization, X-API-Key');
-    const ifNoneMatch = String(request.headers['if-none-match'] || '').trim();
-    const matchesEtag =
-      Boolean(ifNoneMatch) &&
-      (ifNoneMatch === '*' ||
-        ifNoneMatch.split(',').some((token) => {
-          const cleaned = token.trim();
-          return cleaned === '*' || cleaned.replace(/^W\//i, '') === etag;
-        }));
-    if (matchesEtag) {
-      return reply.status(304).send();
-    }
-    reply.type('application/json; charset=utf-8');
-    return bodyJson;
+        : listScopedDevicesWithMetrics(request.auth?.user, { includeUnattemptedMigrations });
+    applyStrictNoCacheHeaders(reply);
+    return rows;
   });
 
   server.get('/api/devices/filter-options', async (request) => {
@@ -493,6 +823,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       smartGroupId?: string;
       combinator?: 'AND' | 'OR';
       filters?: SmartGroupRule[];
+      includeUnattemptedMigrations?: boolean;
       sortBy?: string;
       sortDir?: 'asc' | 'desc';
       limit?: number;
@@ -509,7 +840,8 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       lifecycleFilter,
       siteFilter,
       roleFilter,
-      statusFilter
+      statusFilter,
+      includeUnattemptedMigrations: Boolean(body.includeUnattemptedMigrations)
     });
     const searchQ = String(body.search || '').trim().toLowerCase();
 
@@ -654,6 +986,27 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
         : null);
     safeDevice.itflow = getDeviceItflowStatus(id);
 
+    const activeWolTask = db
+      .prepare(
+        `SELECT id FROM agent_tasks
+         WHERE device_id = ? AND task_type = 'enable_wol' AND status IN ('queued', 'dispatched')
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(id) as { id: string } | undefined;
+    const latestWolTask = db
+      .prepare(
+        `SELECT id, status, stdout, stderr, exit_code,
+                COALESCE(completed_at, dispatched_at, created_at) AS updated_at
+         FROM agent_tasks
+         WHERE device_id = ? AND task_type = 'enable_wol'
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(id) as
+      | { id: string; status: string; stdout: string; stderr: string; exit_code: number | null; updated_at: string | null }
+      | undefined;
+    safeDevice.pending_wol_task_id = activeWolTask?.id || null;
+    safeDevice.latest_wol_task = latestWolTask || null;
+
     return safeDevice;
   });
 
@@ -700,6 +1053,26 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       sample: res.sample || null,
       device: sanitizeDeviceRowForResponse(updated)
     };
+  });
+
+  server.post('/api/devices/:id/telemetry/live-refresh', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    if (!isTechnicianOrAbove(request.auth?.user?.role)) {
+      return reply.status(403).send({ error: 'Technician role required to refresh live telemetry.' });
+    }
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+
+    const res = await runLiveRefreshForDevice(id);
+    if (res.device) {
+      res.device = sanitizeDeviceRowForResponse(res.device);
+    }
+    if (!res.success) {
+      const statusCode =
+        access.device.status !== 'online' && access.device.status !== 'isolated' ? 409 : 502;
+      return reply.status(statusCode).send(res);
+    }
+    return res;
   });
 
   server.patch('/api/devices/:id/role', async (request, reply) => {
@@ -1495,33 +1868,84 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
   server.get('/api/devices/:id/chat', async (request, reply) => {
     const { id } = request.params as { id: string };
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
-    return db
+    const rows = db
       .prepare('SELECT * FROM chat_messages WHERE device_id = ? ORDER BY created_at ASC LIMIT 200')
-      .all(id);
+      .all(id) as any[];
+    return rows.map((r) => sanitizeChatMessageRow(r, id));
   });
 
   server.post('/api/devices/:id/chat', async (request, reply) => {
     const { id } = request.params as { id: string };
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
-    const body = (request.body || {}) as { message?: string };
+    const body = (request.body || {}) as {
+      message?: string;
+      sender?: string;
+      attachmentId?: string;
+    };
     const cleanMsg = String(body.message || '').trim().slice(0, 4000);
-    if (!cleanMsg) {
+    const attRefId = body.attachmentId ? validateSafeChatId(String(body.attachmentId)) : null;
+
+    let copiedAtt: {
+      attachment_name: string;
+      attachment_mime: string;
+      attachment_size: number;
+      attachment_data_path: string;
+      attachment_kind: string;
+    } | null = null;
+    if (attRefId) {
+      const refRow = db
+        .prepare(
+          `SELECT attachment_name, attachment_mime, attachment_size, attachment_data_path, attachment_kind
+           FROM chat_messages WHERE id = ? AND device_id = ?`
+        )
+        .get(attRefId, id) as any;
+      if (!refRow?.attachment_name) {
+        return reply.status(404).send({ error: 'Referenced chat attachment not found.' });
+      }
+      copiedAtt = refRow;
+    }
+
+    if (!cleanMsg && !copiedAtt) {
       return reply.status(400).send({ error: 'Chat message cannot be empty.' });
     }
-    const sender = getActorUsername(request).trim().slice(0, 120) || 'technician';
+
+    const sender =
+      String(body.sender || '').trim().slice(0, 120) ||
+      getActorUsername(request).trim().slice(0, 120) ||
+      'technician';
     const role = 'technician';
     const msgId = `chat-${crypto.randomUUID().slice(0, 8)}`;
 
     db.prepare(`
-      INSERT INTO chat_messages (id, device_id, sender, sender_role, message, read_status)
-      VALUES (?, ?, ?, ?, ?, 0)
-    `).run(msgId, id, sender, role, cleanMsg);
+      INSERT INTO chat_messages (
+        id, device_id, sender, sender_role, message, read_status,
+        attachment_name, attachment_mime, attachment_size, attachment_data_path, attachment_kind
+      )
+      VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+    `).run(
+      msgId,
+      id,
+      sender,
+      role,
+      cleanMsg,
+      copiedAtt?.attachment_name || null,
+      copiedAtt?.attachment_mime || null,
+      copiedAtt?.attachment_size ?? null,
+      copiedAtt?.attachment_data_path || null,
+      copiedAtt?.attachment_kind || null
+    );
 
-    // Queue notification for Vitrine Companion Tray if installed
+    const inserted = db.prepare('SELECT * FROM chat_messages WHERE id = ?').get(msgId) as any;
+    const sanitized = sanitizeChatMessageRow(inserted, id);
+
+    // Push to Vitrine Companion if installed
     if (access.device.companion_installed) {
       const chatTaskId = `task-chat-${crypto.randomUUID().slice(0, 8)}`;
-      const chatPayload = JSON.stringify({ title: `IT Support (${sender})`, message: cleanMsg });
+      const chatPayload = JSON.stringify({
+        title: `IT Support (${sender})`,
+        message: cleanMsg || (copiedAtt ? `[Attachment: ${copiedAtt.attachment_name}]` : '')
+      });
       db.prepare(`
         INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status)
         VALUES (?, ?, 'tray_notify', ?, 'queued')
@@ -1529,7 +1953,20 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       const pushedDirect = agentSocketHub.pushChatIfConnected(id, {
         id: msgId,
         sender,
-        message: cleanMsg
+        message: cleanMsg,
+        createdAt: inserted?.created_at,
+        ...(copiedAtt
+          ? {
+              attachment: {
+                id: msgId,
+                name: copiedAtt.attachment_name,
+                mime: copiedAtt.attachment_mime || 'application/octet-stream',
+                size: Number(copiedAtt.attachment_size || 0),
+                kind: copiedAtt.attachment_kind || 'file',
+                url: sanitized.attachment_url
+              }
+            }
+          : {})
       });
       if (!pushedDirect) {
         agentSocketHub.dispatchTaskIfConnected(id, {
@@ -1541,10 +1978,7 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
         db.prepare('UPDATE chat_messages SET read_status = 1 WHERE id = ?').run(msgId);
         db.prepare("UPDATE agent_tasks SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ?").run(chatTaskId);
       }
-    }
-
-    // Push safe toast/chat notification over MeshCentral bridge if endpoint is online (zero shell/PS interpolation!)
-    if (access.device.status === 'online') {
+    } else if (access.device.status === 'online') {
       const safePsSender = quotePowerShellLiteral(sender);
       const safePsMsg = quotePowerShellLiteral(cleanMsg);
       const safePosixTitle = `'${`IT Support (${sender})`.replace(/'/g, "'\\''")}'`;
@@ -1558,11 +1992,284 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       );
     }
 
+    agentSocketHub.broadcastChatMessage(id, sanitized);
+
     return {
       success: true,
-      message: db.prepare('SELECT * FROM chat_messages WHERE id = ?').get(msgId)
+      message: sanitized
     };
   });
+
+  server.post('/api/devices/:id/chat/upload', { bodyLimit: 40 * 1024 * 1024 }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+
+    const rawCt = String(request.headers['content-type'] || '');
+    const ctLower = rawCt.toLowerCase();
+    let filename = '';
+    let mimeType = 'application/octet-stream';
+    let kindRaw = '';
+    let cleanMsg = '';
+    let rawSender = '';
+    let fileBuf: Buffer | null = null;
+
+    if (ctLower.includes('multipart/form-data') && Buffer.isBuffer(request.body)) {
+      const parsed = parseMultipartFormDataBuffer(request.body, rawCt);
+      if (!parsed || !parsed.file) {
+        return reply.status(400).send({ error: 'Multipart file upload is missing an attachment.' });
+      }
+      filename = parsed.file.filename;
+      mimeType = parsed.file.mimeType || 'application/octet-stream';
+      fileBuf = parsed.file.data;
+      kindRaw = String(parsed.fields.kind || parsed.fields.attachmentKind || '').trim();
+      cleanMsg = String(parsed.fields.message || '').trim().slice(0, 4000);
+      rawSender = String(parsed.fields.sender || '').trim();
+    } else {
+      const body = (request.body || {}) as {
+        filename?: string;
+        mimeType?: string;
+        size?: number;
+        kind?: string;
+        message?: string;
+        sender?: string;
+        base64Data?: string;
+      };
+      filename = String(body.filename || '').trim();
+      mimeType = String(body.mimeType || 'application/octet-stream').trim().toLowerCase().slice(0, 128);
+      kindRaw = String(body.kind || '').trim();
+      cleanMsg = String(body.message || '').trim().slice(0, 4000);
+      rawSender = String(body.sender || '').trim();
+      if (body.base64Data) {
+        const cleanB64 = String(body.base64Data).includes(',')
+          ? String(body.base64Data).split(',').pop()!
+          : String(body.base64Data);
+        fileBuf = Buffer.from(cleanB64, 'base64');
+      }
+    }
+
+    mimeType = String(mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase().slice(0, 128) || 'application/octet-stream';
+
+    if (!filename || !fileBuf || fileBuf.length === 0) {
+      return reply.status(400).send({ error: 'Attachment filename and non-empty file data are required.' });
+    }
+    if (fileBuf.length > MAX_CHAT_ATTACHMENT_BYTES) {
+      return reply.status(400).send({ error: 'Attachment exceeds the 25 MiB limit.' });
+    }
+
+    const msgId = `chat-${crypto.randomUUID().slice(0, 8)}`;
+    const { diskPath, cleanName } = saveChatAttachmentToDisk(id, msgId, filename, fileBuf);
+    const attKind = normalizeChatAttachmentKind(kindRaw, mimeType);
+    const sender =
+      rawSender.slice(0, 120) ||
+      getActorUsername(request).trim().slice(0, 120) ||
+      'technician';
+
+    db.prepare(`
+      INSERT INTO chat_messages (
+        id, device_id, sender, sender_role, message, read_status,
+        attachment_name, attachment_mime, attachment_size, attachment_data_path, attachment_kind
+      )
+      VALUES (?, ?, ?, 'technician', ?, 0, ?, ?, ?, ?, ?)
+    `).run(msgId, id, sender, cleanMsg, cleanName, mimeType, fileBuf.length, diskPath, attKind);
+
+    const inserted = db.prepare('SELECT * FROM chat_messages WHERE id = ?').get(msgId) as any;
+    const sanitized = sanitizeChatMessageRow(inserted, id);
+
+    if (access.device.companion_installed) {
+      const pushedDirect = agentSocketHub.pushChatIfConnected(id, {
+        id: msgId,
+        sender,
+        message: cleanMsg,
+        createdAt: inserted?.created_at,
+        attachment: {
+          id: msgId,
+          name: cleanName,
+          mime: mimeType,
+          size: fileBuf.length,
+          kind: attKind,
+          url: sanitized.attachment_url
+        }
+      });
+      if (pushedDirect) {
+        db.prepare('UPDATE chat_messages SET read_status = 1 WHERE id = ?').run(msgId);
+      } else {
+        const chatTaskId = `task-chat-${crypto.randomUUID().slice(0, 8)}`;
+        const chatPayload = JSON.stringify({
+          title: `IT Support (${sender})`,
+          message: cleanMsg || `[Attachment: ${cleanName}]`
+        });
+        db.prepare(`
+          INSERT INTO agent_tasks (id, device_id, task_type, payload_json, status)
+          VALUES (?, ?, 'tray_notify', ?, 'queued')
+        `).run(chatTaskId, id, chatPayload);
+      }
+    }
+
+    agentSocketHub.broadcastChatMessage(id, sanitized);
+
+    return {
+      success: true,
+      message: sanitized
+    };
+  });
+
+  server.post('/api/devices/:id/chat/typing', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+    const body = (request.body || {}) as { isTyping?: boolean };
+    const sender = getActorUsername(request).trim().slice(0, 64) || 'IT Support';
+    agentSocketHub.sendChatTypingToAgent(id, Boolean(body.isTyping), sender);
+    return { success: true };
+  });
+
+  server.get('/api/devices/:id/chat/attachments/:attId', async (request, reply) => {
+    const { id, attId } = request.params as { id: string; attId: string };
+    const hasAgentHeader = Boolean(String(request.headers['x-vitrine-agent-token'] || '').trim());
+
+    if (hasAgentHeader) {
+      const agentAuth = authenticateAgentRequest(request, {
+        deviceIdHint: id,
+        requireDeviceIdMatch: true,
+        allowTombstone: false
+      });
+      if (!agentAuth.valid || !agentAuth.device || agentAuth.device.id !== id) {
+        return reply.status(403).send({ error: 'Invalid or unauthorized x-vitrine-agent-token for attachment' });
+      }
+    } else {
+      if (!request.auth || request.auth.mfaEnrollmentOnly) {
+        return reply.status(401).send({ error: 'Authentication required.', code: 'AUTH_REQUIRED' });
+      }
+      if (!hasUserPermission(request.auth.user, 'devices:read')) {
+        return reply.status(403).send({ error: 'Forbidden: missing devices:read permission.' });
+      }
+      const access = ensureDeviceTenantAccess(request, reply, id);
+      if (!access.allowed || !access.device) return reply;
+    }
+
+    const safeAttId = validateSafeChatId(attId);
+    if (!safeAttId) {
+      return reply.status(400).send({ error: 'Invalid attachment identifier.' });
+    }
+
+    const row = db
+      .prepare(
+        `SELECT id, device_id, attachment_name, attachment_mime, attachment_size, attachment_data_path
+         FROM chat_messages
+         WHERE id = ? AND device_id = ?`
+      )
+      .get(safeAttId, id) as
+      | {
+          id: string;
+          device_id: string;
+          attachment_name?: string | null;
+          attachment_mime?: string | null;
+          attachment_size?: number | null;
+          attachment_data_path?: string | null;
+        }
+      | undefined;
+
+    if (!row || !row.attachment_data_path || !fs.existsSync(CHAT_ATTACHMENTS_DIR_PATH)) {
+      return reply.status(404).send({ error: 'Chat attachment not found.' });
+    }
+
+    let resolvedPath: string | null = null;
+    try {
+      const realRoot = fs.realpathSync(CHAT_ATTACHMENTS_DIR_PATH);
+      if (!fs.lstatSync(row.attachment_data_path).isSymbolicLink()) {
+        const candidate = fs.realpathSync(row.attachment_data_path);
+        if (
+          candidate.startsWith(realRoot + path.sep) &&
+          !fs.lstatSync(candidate).isSymbolicLink() &&
+          fs.statSync(candidate).isFile()
+        ) {
+          resolvedPath = candidate;
+        }
+      }
+    } catch {
+      resolvedPath = null;
+    }
+
+    if (!resolvedPath) {
+      return reply.status(404).send({ error: 'Chat attachment file unavailable.' });
+    }
+
+    const rawMime = String(row.attachment_mime || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const q = (request.query || {}) as { download?: string };
+    const forceDownload = q.download === '1' || q.download === 'true';
+    const isSafeRaster = SAFE_INLINE_RASTER_MIMES.has(rawMime);
+    const outMime = ACTIVE_UNSAFE_ATTACHMENT_MIMES.has(rawMime)
+      ? 'application/octet-stream'
+      : rawMime || 'application/octet-stream';
+    const cleanFilename = sanitizeChatAttachmentFilename(row.attachment_name || 'attachment.bin');
+
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Content-Security-Policy', "default-src 'none'; sandbox");
+    reply.header('Content-Type', outMime);
+    if (!forceDownload && isSafeRaster) {
+      reply.header('Content-Disposition', `inline; filename="${cleanFilename.replace(/"/g, '_')}"`);
+    } else {
+      reply.header('Content-Disposition', buildSafeContentDisposition(cleanFilename));
+    }
+    return reply.send(fs.createReadStream(resolvedPath));
+  });
+
+  server.get('/api/agent/chat', async (request, reply) => {
+    const q = (request.query || {}) as { deviceId?: string };
+    const auth = authenticateAgentRequest(request, {
+      deviceIdHint: q.deviceId,
+      allowTombstone: false
+    });
+    if (!auth.valid || !auth.device) {
+      return reply.status(401).send({ error: 'Invalid x-vitrine-agent-token' });
+    }
+    const rows = db
+      .prepare('SELECT * FROM chat_messages WHERE device_id = ? ORDER BY created_at ASC LIMIT 100')
+      .all(auth.device.id) as any[];
+    const messages = rows.map((r) => {
+      const s = sanitizeChatMessageRow(r, auth.device.id);
+      if (s.attachment_name) {
+        s.attachment = {
+          id: s.id,
+          name: s.attachment_name,
+          mime: s.attachment_mime || 'application/octet-stream',
+          size: Number(s.attachment_size || 0),
+          kind: s.attachment_kind || 'file',
+          url: s.attachment_url
+        };
+      }
+      return s;
+    });
+    return { success: true, messages };
+  });
+
+  const handleAgentChatTyping = async (request: FastifyRequest, reply: FastifyReply) => {
+    const body = (request.body || {}) as {
+      deviceId?: string;
+      sender?: string;
+      text?: string;
+      active?: boolean;
+      isTyping?: boolean;
+    };
+    const auth = authenticateAgentRequest(request, {
+      deviceIdHint: body.deviceId,
+      allowTombstone: false
+    });
+    if (!auth.valid || !auth.device) {
+      return reply.status(401).send({ error: 'Invalid x-vitrine-agent-token' });
+    }
+    const sender =
+      String(body.sender || '').trim().slice(0, 64) ||
+      String(auth.device.logged_in_user || '').trim() ||
+      'Desktop User';
+    const text = typeof body.text === 'string' ? body.text.slice(0, 2000) : '';
+    const active = body.active !== undefined ? Boolean(body.active) : Boolean(body.isTyping ?? text.length > 0);
+    agentSocketHub.broadcastChatTypingPreview(auth.device.id, { sender, text, active });
+    return { success: true };
+  };
+  server.post('/api/agent/chat/typing', handleAgentChatTyping);
+  server.post('/api/agent/chat/typing-preview', handleAgentChatTyping);
 
   server.get('/api/recordings', async (request, reply) => {
     const rate = checkRateLimit(`recordings-read:${request.auth?.user?.id || request.ip}`, 60, 60_000);
@@ -2018,7 +2725,122 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
   server.get('/api/devices/:id/network-history', async (request, reply) => {
     const { id } = request.params as { id: string };
     if (!ensureDeviceTenantAccess(request, reply, id).allowed) return reply;
-    return db.prepare('SELECT * FROM network_history WHERE device_id = ? ORDER BY connected_at DESC').all(id);
+    const rows = db.prepare('SELECT * FROM network_history WHERE device_id = ? ORDER BY connected_at DESC').all(id) as any[];
+    return rows.map((r) => {
+      const connType =
+        r.connection_type ||
+        (r.ssid && String(r.ssid).trim() ? 'wifi' : 'ethernet');
+      const approvalStatus =
+        r.approval_status ||
+        (r.is_flagged_drift ? 'rejected' : 'unrated');
+      const subnet =
+        r.subnet && String(r.subnet).trim()
+          ? r.subnet
+          : computeSubnetCidrFallback(r.local_ip, null, null) || '';
+      return {
+        ...r,
+        connection_type: connType,
+        approval_status: approvalStatus,
+        approved_by: r.approved_by || null,
+        approved_at: r.approved_at || null,
+        subnet,
+        gateway_mac: r.gateway_mac || '',
+        local_ip: r.local_ip || '',
+        public_ip: r.public_ip || ''
+      };
+    });
+  });
+
+  server.post('/api/devices/:id/network-history/:nhId/classification', async (request, reply) => {
+    const { id, nhId } = request.params as { id: string; nhId: string };
+    if (!isTechnicianOrAbove(request.auth?.user?.role)) {
+      return reply.status(403).send({ error: 'Technician role required to classify network history.' });
+    }
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+
+    const body = (request.body || {}) as { status?: string; rememberRule?: boolean };
+    const status = String(body.status || '').trim().toLowerCase();
+    if (status !== 'approved' && status !== 'rejected' && status !== 'unrated') {
+      return reply.status(400).send({ error: "status must be 'approved', 'rejected', or 'unrated'." });
+    }
+
+    const existing = db
+      .prepare('SELECT * FROM network_history WHERE id = ? AND device_id = ?')
+      .get(nhId, id) as any;
+    if (!existing) {
+      return reply.status(404).send({ error: 'Network history entry not found.' });
+    }
+
+    const actor = getActorUsername(request);
+    const isRejected = status === 'rejected' ? 1 : 0;
+    if (status === 'unrated') {
+      db.prepare(`
+        UPDATE network_history
+        SET approval_status = 'unrated',
+            approved_by = NULL,
+            approved_at = NULL,
+            is_flagged_drift = 0
+        WHERE id = ? AND device_id = ?
+      `).run(nhId, id);
+    } else {
+      db.prepare(`
+        UPDATE network_history
+        SET approval_status = ?,
+            approved_by = ?,
+            approved_at = CURRENT_TIMESTAMP,
+            is_flagged_drift = ?
+        WHERE id = ? AND device_id = ?
+      `).run(status, actor, isRejected, nhId, id);
+
+      if (body.rememberRule) {
+        if (existing.connection_type === 'wifi' && existing.ssid) {
+          db.prepare(`
+            UPDATE network_history
+            SET approval_status = ?,
+                approved_by = ?,
+                approved_at = CURRENT_TIMESTAMP,
+                is_flagged_drift = ?
+            WHERE device_id = ? AND id != ? AND approval_status = 'unrated'
+              AND LOWER(COALESCE(ssid, '')) = LOWER(?)
+          `).run(status, actor, isRejected, id, nhId, existing.ssid);
+        } else if (existing.subnet || existing.gateway_mac) {
+          db.prepare(`
+            UPDATE network_history
+            SET approval_status = ?,
+                approved_by = ?,
+                approved_at = CURRENT_TIMESTAMP,
+                is_flagged_drift = ?
+            WHERE device_id = ? AND id != ? AND approval_status = 'unrated'
+              AND (? = '' OR LOWER(COALESCE(subnet, '')) = LOWER(?))
+              AND (? = '' OR LOWER(COALESCE(gateway_mac, '')) = LOWER(?))
+          `).run(
+            status,
+            actor,
+            isRejected,
+            id,
+            nhId,
+            existing.subnet || '',
+            existing.subnet || '',
+            existing.gateway_mac || '',
+            existing.gateway_mac || ''
+          );
+        }
+      }
+    }
+
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, ?, 'Network Connection Classified', ?)
+    `).run(
+      `aud-nh-${crypto.randomUUID().slice(0, 8)}`,
+      actor,
+      id,
+      `Marked network entry ${nhId} (${existing.ssid || existing.subnet || existing.local_ip || 'interface'}) on ${access.device.hostname} as '${status}'.`
+    );
+
+    const updated = db.prepare('SELECT * FROM network_history WHERE id = ? AND device_id = ?').get(nhId, id) as any;
+    return { success: true, item: updated };
   });
 
   server.get('/api/smart-groups', async (request) => {
@@ -2203,30 +3025,41 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       return reply.status(400).send({ error: 'Invalid software package identifier for upgrade.' });
     }
     const shPkg = safePkg.replace(/'/g, '');
+    const provider = String(soft.update_provider || soft.package_manager || '').trim().toLowerCase();
     const upgradeCmd =
       access.device.os_type === 'windows'
-        ? `winget upgrade --name '${safePkg.replace(/'/g, "''")}' --silent --accept-package-agreements --accept-source-agreements`
+        ? provider === 'choco'
+          ? `choco upgrade '${shPkg}' -y --no-progress`
+          : `winget upgrade --name '${safePkg.replace(/'/g, "''")}' --silent --accept-package-agreements --accept-source-agreements`
         : access.device.os_type === 'macos'
           ? `brew upgrade -- '${shPkg}'`
-          : `if command -v apt-get >/dev/null 2>&1; then apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y -- '${shPkg}'; ` +
-            `elif command -v dnf >/dev/null 2>&1; then dnf upgrade -y -- '${shPkg}'; ` +
-            `elif command -v yum >/dev/null 2>&1; then yum update -y -- '${shPkg}'; ` +
-            `elif command -v apk >/dev/null 2>&1; then apk upgrade -- '${shPkg}'; ` +
-            `elif command -v pacman >/dev/null 2>&1; then pacman -S --noconfirm --needed -- '${shPkg}'; ` +
-            `elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive update -- '${shPkg}'; ` +
-            `else echo 'No supported package manager found.' >&2; exit 127; fi`;
+          : provider === 'dnf'
+            ? `dnf upgrade -y -- '${shPkg}'`
+            : provider === 'apt'
+              ? `apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y -- '${shPkg}'`
+              : `if command -v apt-get >/dev/null 2>&1; then apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y -- '${shPkg}'; ` +
+                `elif command -v dnf >/dev/null 2>&1; then dnf upgrade -y -- '${shPkg}'; ` +
+                `elif command -v yum >/dev/null 2>&1; then yum update -y -- '${shPkg}'; ` +
+                `elif command -v apk >/dev/null 2>&1; then apk upgrade -- '${shPkg}'; ` +
+                `elif command -v pacman >/dev/null 2>&1; then pacman -S --noconfirm --needed -- '${shPkg}'; ` +
+                `elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive update -- '${shPkg}'; ` +
+                `else echo 'No supported package manager found.' >&2; exit 127; fi`;
 
     const execRes = await deviceExecutor.executeCommandOnNode(id, upgradeCmd, { runAs: 'system' });
     const dispatched = execRes.live;
     const isQueued = execRes.output.startsWith('[Vitrine Companion Queue]') || (!execRes.live && execRes.exitCode === 0);
     const liveSucceeded = Boolean(execRes.live && execRes.exitCode === 0);
 
-    const updatedVersion = soft.version;
+    const updatedVersion = liveSucceeded && soft.available_version ? soft.available_version : soft.version;
     if (liveSucceeded) {
       // Don't assume the upgrade fixed anything: the next inventory report carries the new version,
-      // which resets this row and triggers a fresh OSV.dev check.
+      // which resets this row and triggers a fresh CVE check.
       db.prepare(`
-        UPDATE software_inventory SET cve_check_status = 'not_checked', cve_checked_at = NULL WHERE id = ?
+        UPDATE software_inventory
+        SET cve_check_status = 'not_checked',
+            cve_checked_at = NULL,
+            available_version = NULL
+        WHERE id = ?
       `).run(softId);
     }
 
@@ -2886,11 +3719,40 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
 
   server.post('/api/devices/:id/enable-wol', async (request, reply) => {
     const { id } = request.params as { id: string };
+    if (!isTechnicianOrAbove(request.auth?.user?.role)) {
+      return reply.status(403).send({ error: 'Technician role required to enable Wake-on-LAN.' });
+    }
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
     const dev = access.device;
 
-    const mfg = String(dev.manufacturer || '').toLowerCase();
+    const existingActive = db
+      .prepare(
+        `SELECT id, status, payload_json FROM agent_tasks
+         WHERE device_id = ? AND task_type = 'enable_wol' AND status IN ('queued', 'dispatched')
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(id) as { id: string; status: string; payload_json?: string } | undefined;
+    if (existingActive) {
+      db.prepare("UPDATE devices SET wol_status = 'pending' WHERE id = ? AND LOWER(COALESCE(wol_status, '')) != 'pending'").run(id);
+      const dispatchedLive =
+        existingActive.status === 'queued'
+          ? agentSocketHub.dispatchTaskIfConnected(id, {
+              id: existingActive.id,
+              task_type: 'enable_wol',
+              payload_json: existingActive.payload_json
+            })
+          : true;
+      return {
+        success: true,
+        queued: true,
+        alreadyQueued: true,
+        taskId: existingActive.id,
+        wol_status: 'pending',
+        dispatchedLive
+      };
+    }
+
     const cmd =
       dev.os_type === 'windows'
         ? `$adapters = Get-NetAdapter | Where-Object Status -eq 'Up'; if (-not $adapters) { Write-Error 'No active network adapter found'; exit 1 }; $adapters | Enable-NetAdapterPowerManagement -WakeOnMagicPacket -ErrorAction Stop`
@@ -2898,30 +3760,108 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
           ? `configured=0; for i in $(ls /sys/class/net | grep -v '^lo$'); do if ethtool -s "$i" wol g; then configured=$((configured+1)); fi; done; [ "$configured" -gt 0 ] || { echo "No NIC accepted Wake-on-LAN configuration" >&2; exit 1; }`
           : `pmset -a womp 1`;
 
-    const execRes = await deviceExecutor.executeCommandOnNode(id, cmd, { runAs: 'system' });
-    const dispatched = execRes.live;
-    const confirmed = Boolean(execRes.live && execRes.exitCode === 0);
-    const nextWolStatus = confirmed
-      ? 'Enabled (NIC + OS Power Policy)'
-      : execRes.live
-        ? `Failed (Exit ${execRes.exitCode})`
-        : 'Pending (Endpoint Offline)';
+    const actor = getActorUsername(request);
+    const taskId = `task-wol-${crypto.randomUUID().slice(0, 10)}`;
+    const payloadJson = JSON.stringify({
+      action: 'enable_wol',
+      command: cmd,
+      code: cmd,
+      shell: dev.os_type === 'windows' ? 'powershell' : 'bash',
+      runAs: 'system'
+    });
 
-    if (confirmed) {
-      db.prepare('UPDATE devices SET wol_supported = 1, wol_status = ? WHERE id = ?').run(nextWolStatus, id);
-    } else {
-      db.prepare('UPDATE devices SET wol_status = ? WHERE id = ?').run(nextWolStatus, id);
-    }
+    db.prepare(`
+      INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status, created_by)
+      VALUES (?, ?, ?, 'enable_wol', ?, 'queued', ?)
+    `).run(taskId, id, dev.tenant_id || null, payloadJson, actor);
+
+    db.prepare("UPDATE devices SET wol_status = 'pending' WHERE id = ?").run(id);
+
+    const dispatchedLive = agentSocketHub.dispatchTaskIfConnected(id, {
+      id: taskId,
+      task_type: 'enable_wol',
+      payload_json: payloadJson
+    });
+
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, ?, 'Wake-on-LAN Enablement Queued', ?)
+    `).run(
+      `aud-wolq-${crypto.randomUUID().slice(0, 8)}`,
+      actor,
+      id,
+      `Queued persistent Wake-on-LAN enablement task ${taskId} on ${dev.hostname} (dispatchedLive=${dispatchedLive}).`
+    );
 
     return {
-      success: confirmed,
-      dispatched,
-      live: execRes.live,
-      exitCode: execRes.exitCode,
-      wol_supported: confirmed ? 1 : Number(dev.wol_supported || 0),
-      manufacturer: dev.manufacturer || (mfg ? mfg : 'Generic OEM'),
-      wol_status: nextWolStatus,
-      output: execRes.output
+      success: true,
+      queued: true,
+      taskId,
+      wol_status: 'pending',
+      dispatchedLive
+    };
+  });
+
+  server.delete('/api/devices/:id/enable-wol/:taskId', async (request, reply) => {
+    const { id, taskId } = request.params as { id: string; taskId: string };
+    if (!isTechnicianOrAbove(request.auth?.user?.role)) {
+      return reply.status(403).send({ error: 'Technician role required to cancel Wake-on-LAN task.' });
+    }
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+
+    const task = db
+      .prepare("SELECT * FROM agent_tasks WHERE id = ? AND device_id = ? AND task_type = 'enable_wol'")
+      .get(taskId, id) as any;
+    if (!task) {
+      return reply.status(404).send({ success: false, error: 'Wake-on-LAN enablement task not found.' });
+    }
+    if (task.status !== 'queued' && task.status !== 'dispatched' && task.status !== 'cancelled') {
+      return reply.status(409).send({
+        success: false,
+        error: `Cannot cancel Wake-on-LAN task in status '${task.status}'.`
+      });
+    }
+
+    const actor = getActorUsername(request);
+    db.transaction(() => {
+      db.prepare(`
+        UPDATE agent_tasks
+        SET status = 'cancelled',
+            stderr = COALESCE(NULLIF(stderr, ''), 'Cancelled by technician'),
+            completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP)
+        WHERE id = ? AND device_id = ?
+      `).run(taskId, id);
+
+      db.prepare(`
+        UPDATE devices
+        SET wol_status = CASE
+          WHEN LOWER(COALESCE(wol_status, '')) IN ('configured', 'enabled') AND wol_configured_at IS NOT NULL
+            THEN wol_status
+          ELSE 'Not Configured'
+        END
+        WHERE id = ?
+      `).run(id);
+
+      db.prepare(`
+        INSERT INTO audit_logs (id, username, device_id, action, details)
+        VALUES (?, ?, ?, 'Wake-on-LAN Enablement Cancelled', ?)
+      `).run(
+        `aud-wolc-${crypto.randomUUID().slice(0, 8)}`,
+        actor,
+        id,
+        `Cancelled Wake-on-LAN enablement task ${taskId} on ${access.device.hostname}.`
+      );
+    })();
+
+    const updated = db.prepare('SELECT wol_status FROM devices WHERE id = ?').get(id) as
+      | { wol_status?: string }
+      | undefined;
+
+    return {
+      success: true,
+      taskId,
+      wol_status: updated?.wol_status || 'Not Configured'
     };
   });
 

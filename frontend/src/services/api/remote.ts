@@ -3,7 +3,8 @@ import type {
   ScriptItem,
   SessionRecording,
   GuestAccessGrant,
-  RemoteSessionDescriptor
+  RemoteSessionDescriptor,
+  MeshMigrationQueueItem
 } from '../../types/index.js';
 import { API_BASE, setStoredGuestToken, requestJson } from './client.js';
 
@@ -682,5 +683,18 @@ export async function uninstallLegacyMigrationAgents(providerId: string, deviceI
   return requestJson(`/migrations/${encodeURIComponent(providerId)}/uninstall`, {
     method: 'POST',
     body: JSON.stringify({ deviceIds })
+  });
+}
+
+export async function fetchMeshMigrationQueue(): Promise<MeshMigrationQueueItem[]> {
+  return requestJson<MeshMigrationQueueItem[]>('/migrations/meshcentral/queue');
+}
+
+export async function cancelMeshMigrationQueueItem(
+  deviceId: string
+): Promise<{ success: boolean; error?: string }> {
+  return requestJson(`/migrations/meshcentral/queue/${encodeURIComponent(deviceId)}`, {
+    method: 'DELETE',
+    returnErrorPayload: true
   });
 }

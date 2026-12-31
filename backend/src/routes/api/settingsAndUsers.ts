@@ -65,7 +65,8 @@ import {
   requireStepUpMfaIfEnforced,
   saveValidatedBrandingRasterImage,
   invalidateSecurityHeaderCaches,
-  sendApprovalBlockedResponse
+  sendApprovalBlockedResponse,
+  applyStrictNoCacheHeaders
 } from './middleware.js';
 
 const ALLOWED_SIEM_FORMATS = new Set(['json', 'cef', 'splunk_hec']);
@@ -491,24 +492,8 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
     const payload = isFullAccess
       ? sanitizeSettingsWithSiemAndAnchors(row)
       : sanitizeSettingsUiSafeProjection(row);
-    const bodyJson = JSON.stringify(payload);
-    const etag = `"vset-${isFullAccess ? 'full' : 'ui'}-${crypto.createHash('sha1').update(bodyJson).digest('hex').slice(0, 16)}"`;
-    reply.header('ETag', etag);
-    reply.header('Cache-Control', 'private, no-cache');
-    reply.header('Vary', 'Cookie, Authorization, X-API-Key');
-    const ifNoneMatch = String(request.headers['if-none-match'] || '').trim();
-    const matchesEtag =
-      Boolean(ifNoneMatch) &&
-      (ifNoneMatch === '*' ||
-        ifNoneMatch.split(',').some((token) => {
-          const cleaned = token.trim();
-          return cleaned === '*' || cleaned.replace(/^W\//i, '') === etag;
-        }));
-    if (matchesEtag) {
-      return reply.status(304).send();
-    }
-    reply.type('application/json; charset=utf-8');
-    return bodyJson;
+    applyStrictNoCacheHeaders(reply);
+    return payload;
   });
 
   // ============================================================================
@@ -767,6 +752,10 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         hasAliasSecretChanged(['warranty_lenovo_api_key', 'lenovo_warranty_api_key'], 'warranty_lenovo_api_key_encrypted') ||
         hasAliasSecretChanged(['warranty_hp_api_key', 'hp_warranty_api_key'], 'warranty_hp_api_key_encrypted') ||
         hasAliasSecretChanged(['warranty_hp_api_secret', 'hp_warranty_api_secret'], 'warranty_hp_api_secret_encrypted') ||
+        hasPlainSettingChanged('warranty_ms_tenant_id') ||
+        hasPlainSettingChanged('warranty_ms_client_id') ||
+        hasAliasSecretChanged(['warranty_ms_client_secret'], 'warranty_ms_client_secret_encrypted') ||
+        hasAliasSecretChanged(['cve_nvd_api_key'], 'cve_nvd_api_key_encrypted') ||
         hasBoolSettingChanged('quicksupport_require_tech_code') ||
         hasBoolSettingChanged('siem_enabled') ||
         hasPlainSettingChanged('siem_endpoint_url') ||
@@ -1046,6 +1035,10 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
         warranty_lenovo_api_key_encrypted = COALESCE(?, warranty_lenovo_api_key_encrypted),
         warranty_hp_api_key_encrypted = COALESCE(?, warranty_hp_api_key_encrypted),
         warranty_hp_api_secret_encrypted = COALESCE(?, warranty_hp_api_secret_encrypted),
+        warranty_ms_tenant_id = COALESCE(?, warranty_ms_tenant_id),
+        warranty_ms_client_id = COALESCE(?, warranty_ms_client_id),
+        warranty_ms_client_secret_encrypted = COALESCE(?, warranty_ms_client_secret_encrypted),
+        cve_nvd_api_key_encrypted = COALESCE(?, cve_nvd_api_key_encrypted),
         siem_enabled = COALESCE(?, siem_enabled),
         siem_endpoint_url = COALESCE(?, siem_endpoint_url),
         siem_auth_header_encrypted = COALESCE(?, siem_auth_header_encrypted),
@@ -1191,6 +1184,10 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       resolveAliasSecretUpdate('warranty_lenovo_api_key', 'warranty_lenovo_api_key_encrypted', ['lenovo_warranty_api_key']),
       resolveAliasSecretUpdate('warranty_hp_api_key', 'warranty_hp_api_key_encrypted', ['hp_warranty_api_key']),
       resolveAliasSecretUpdate('warranty_hp_api_secret', 'warranty_hp_api_secret_encrypted', ['hp_warranty_api_secret']),
+      body.warranty_ms_tenant_id !== undefined ? String(body.warranty_ms_tenant_id || '').trim() : null,
+      body.warranty_ms_client_id !== undefined ? String(body.warranty_ms_client_id || '').trim() : null,
+      resolveAliasSecretUpdate('warranty_ms_client_secret', 'warranty_ms_client_secret_encrypted'),
+      resolveAliasSecretUpdate('cve_nvd_api_key', 'cve_nvd_api_key_encrypted'),
       body.siem_enabled != null ? (body.siem_enabled ? 1 : 0) : null,
       body.siem_endpoint_url !== undefined ? String(body.siem_endpoint_url || '').trim() : null,
       resolveAliasSecretUpdate('siem_auth_header', 'siem_auth_header_encrypted'),

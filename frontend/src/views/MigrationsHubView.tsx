@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { ArrowRightLeft, Search, Rocket, ShieldCheck, Trash2, CheckCircle2, AlertTriangle, ChevronDown, ChevronUp, KeyRound, Plug, Unplug, Download } from 'lucide-react';
-import { AuthUser, Tenant } from '../types/index.js';
+import { ArrowRightLeft, Search, Rocket, ShieldCheck, Trash2, CheckCircle2, AlertTriangle, ChevronDown, ChevronUp, KeyRound, Plug, Unplug, Download, Clock, X } from 'lucide-react';
+import { AuthUser, MeshMigrationQueueItem, Tenant } from '../types/index.js';
 import {
   fetchMigrationProviders,
   scanMigrationProvider,
@@ -12,6 +12,8 @@ import {
   testDiscoverMeshMigration,
   importMeshMigrationNodes,
   disconnectMeshMigration,
+  fetchMeshMigrationQueue,
+  cancelMeshMigrationQueueItem,
   type MeshMigrationDiscoveredAgent,
   type MeshMigrationDiscoveredGroup,
   type MeshMigrationGroupMapping
@@ -88,6 +90,8 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
   const [mcAgents, setMcAgents] = useState<MeshMigrationDiscoveredAgent[]>([]);
   const [mcSelectedNodes, setMcSelectedNodes] = useState<string[]>([]);
   const [mcGroupMappings, setMcGroupMappings] = useState<Record<string, MeshMigrationGroupMapping>>({});
+  const [meshQueue, setMeshQueue] = useState<MeshMigrationQueueItem[]>([]);
+  const [cancellingQueueId, setCancellingQueueId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isSuperAdmin || providerId !== 'meshcentral2') return;
@@ -298,8 +302,16 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
     if (!pid) return;
     setBusyAction('scan');
     try {
-      const list = await scanMigrationProvider(pid, selectedTenantId);
+      const [list, queueItems] = await Promise.all([
+        scanMigrationProvider(pid, selectedTenantId),
+        pid === 'meshcentral2' ? fetchMeshMigrationQueue().catch(() => [] as MeshMigrationQueueItem[]) : Promise.resolve([] as MeshMigrationQueueItem[])
+      ]);
       setItems(list as unknown as MigrationEndpointItem[]);
+      if (pid === 'meshcentral2') {
+        setMeshQueue(Array.isArray(queueItems) ? queueItems : []);
+      } else {
+        setMeshQueue([]);
+      }
     } catch (err: unknown) {
       setResultsLog((prev) => [
         `⚠ Migration scan failed: ${err instanceof Error ? err.message : 'Request failed'}`,
@@ -334,9 +346,16 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
     if (!providersLoaded || !providerId) return;
     let cancelled = false;
     setSelectedIds([]);
-    scanMigrationProvider(providerId, selectedTenantId)
-      .then((list) => {
-        if (!cancelled) setItems(list as unknown as MigrationEndpointItem[]);
+    Promise.all([
+      scanMigrationProvider(providerId, selectedTenantId),
+      providerId === 'meshcentral2'
+        ? fetchMeshMigrationQueue().catch(() => [] as MeshMigrationQueueItem[])
+        : Promise.resolve([] as MeshMigrationQueueItem[])
+    ])
+      .then(([list, queueItems]) => {
+        if (cancelled) return;
+        setItems(list as unknown as MigrationEndpointItem[]);
+        setMeshQueue(providerId === 'meshcentral2' && Array.isArray(queueItems) ? queueItems : []);
       })
       .catch((err: unknown) => {
         if (!cancelled) {
@@ -350,6 +369,43 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
       cancelled = true;
     };
   }, [providersLoaded, providerId, selectedTenantId]);
+
+  const queueByDeviceId = React.useMemo(() => {
+    const map = new Map<string, MeshMigrationQueueItem>();
+    for (const q of meshQueue) {
+      if (q.status === 'pending_online' || q.status === 'deploying') {
+        map.set(q.device_id, q);
+      }
+    }
+    return map;
+  }, [meshQueue]);
+
+  const handleCancelQueueItem = async (deviceId: string, hostname?: string) => {
+    setCancellingQueueId(deviceId);
+    try {
+      const res = await cancelMeshMigrationQueueItem(deviceId);
+      if (res.success) {
+        setMeshQueue((prev) => prev.filter((q) => q.device_id !== deviceId));
+        setResultsLog((prev) => [
+          `${hostname || deviceId}: ✓ Cancelled queued auto-push`,
+          ...prev
+        ]);
+        onFleetChanged?.();
+      } else {
+        setResultsLog((prev) => [
+          `${hostname || deviceId}: ⚠ ${res.error || 'Failed to cancel queued push'}`,
+          ...prev
+        ]);
+      }
+    } catch (err: unknown) {
+      setResultsLog((prev) => [
+        `${hostname || deviceId}: ⚠ ${err instanceof Error ? err.message : 'Failed to cancel queued push'}`,
+        ...prev
+      ]);
+    } finally {
+      setCancellingQueueId(null);
+    }
+  };
 
   const toggleId = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -376,6 +432,7 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
         setResultsLog(res.map((r) => `${r.hostname}: ${r.removed ? '✓ UNINSTALLED' : '⚠ SKIPPED'} — ${r.detail || ''}`));
       }
       await handleScan(providerId);
+      onFleetChanged?.();
     } catch (err: unknown) {
       setResultsLog((prev) => [
         `⚠ Migration action failed: ${err instanceof Error ? err.message : 'Request failed'}`,
@@ -796,8 +853,8 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
         </div>
       )}
 
-      <div className="glass-card" style={{ padding: 0 }}>
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+      <div className="glass-card glass-card-table">
+        <div className="table-wrapper" style={{ border: 'none' }}>
           <table className="glass-table">
             <thead>
               <tr>
@@ -819,6 +876,7 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
               ) : (
                 items.map((item) => {
                   const checked = selectedIds.includes(item.deviceId);
+                  const queuedEntry = queueByDeviceId.get(item.deviceId);
                   const transportLabel =
                     item.agentTransport === 'native_wss' || item.agentTransport === 'native'
                       ? 'Vitrine Native'
@@ -856,12 +914,39 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
                         )}
                       </td>
                       <td>
-                        <span
-                          className={`status-pill ${item.stage === 'migrated_clean' ? 'status-online' : item.stage === 'native_verified' ? 'status-info' : item.stage === 'native_offline' ? 'status-offline' : 'status-reboot'}`}
-                          style={{ fontSize: '0.7rem' }}
-                        >
-                          {formatMigrationStage(item.stage)}
-                        </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                          <span
+                            className={`status-pill ${item.stage === 'migrated_clean' ? 'status-online' : item.stage === 'native_verified' ? 'status-info' : item.stage === 'native_offline' ? 'status-offline' : 'status-reboot'}`}
+                            style={{ fontSize: '0.7rem' }}
+                          >
+                            {formatMigrationStage(item.stage)}
+                          </span>
+                          {queuedEntry && (
+                            <>
+                              <span
+                                className="status-pill status-info"
+                                style={{ fontSize: '0.68rem' }}
+                                title={
+                                  queuedEntry.last_error
+                                    ? `Pending Auto-Push (Attempts: ${queuedEntry.attempts}) — Last error: ${queuedEntry.last_error}`
+                                    : `Queued for automatic native agent deployment once online (Attempts: ${queuedEntry.attempts})`
+                                }
+                              >
+                                <Clock size={11} /> {queuedEntry.status === 'deploying' ? 'Deploying' : 'Pending'}
+                              </span>
+                              <button
+                                type="button"
+                                className="btn-glass"
+                                style={{ fontSize: '0.66rem', padding: '0.12rem 0.42rem', color: 'var(--accent-danger)' }}
+                                disabled={cancellingQueueId === item.deviceId}
+                                onClick={() => void handleCancelQueueItem(item.deviceId, item.hostname)}
+                                title="Cancel queued auto-push"
+                              >
+                                <X size={10} /> {cancellingQueueId === item.deviceId ? 'Cancelling...' : 'Cancel'}
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );

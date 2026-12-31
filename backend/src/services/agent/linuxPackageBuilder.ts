@@ -485,7 +485,7 @@ function prepareDebianPackageEntries(spec: LinuxPackageSpec): {
     `Architecture: ${debArch}`,
     `Installed-Size: ${installedKb}`,
     hasNativeBinary ? `Depends: systemd | bash` : `Depends: python3, systemd | bash`,
-    ...(hasNativeBinary ? [`Recommends: python3`] : []),
+    hasNativeBinary ? `Recommends: python3, ffmpeg` : `Recommends: ffmpeg`,
     `Maintainer: ${cleanMaintainer}`,
     ...(cleanUrl ? [`Homepage: ${cleanUrl}`] : []),
     `Description: ${cleanSummary}`,

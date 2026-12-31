@@ -4,6 +4,7 @@
 #include "vitrine-common.hpp"
 #include <objidl.h>
 #include <gdiplus.h>
+#include <commdlg.h>
 #include <winsvc.h>
 
 using namespace vitrine;
@@ -16,6 +17,15 @@ using namespace vitrine;
 #define ID_CHAT_EDIT 3001
 #define ID_CHAT_SEND 3002
 #define ID_CHAT_CANCEL 3003
+#define ID_CHAT_TRANSCRIPT 3004
+#define ID_CHAT_ATTACH_FILE 3005
+#define ID_CHAT_ATTACH_IMG 3006
+#define ID_CHAT_CAPTURE_SCREEN 3007
+#define ID_CHAT_REMOVE_ATT 3008
+#define ID_CHAT_ATT_LABEL 3009
+#define ID_CHAT_POLL_TIMER 1008
+#define ID_CHAT_TYPING_ANIM_TIMER 1009
+#define ID_CHAT_TYPING_SEND_TIMER 1010
 #define ID_INFO_BODY 3101
 #define ID_INFO_OK 3102
 #define ID_INFO_COPY 3103
@@ -118,14 +128,21 @@ struct TrayState {
   WinHttpCancelCtx iconCancel{};
   std::vector<TrayBgJob*> bgJobs;
   ULONG_PTR gdiplusToken = 0;
+  HWND hChatWnd = nullptr;
+  uint64_t chatOutboxSeq = 0;
 };
 
 static TrayState* g_tray = nullptr;
 
 static bool isQuickSupportUserModeDir(const std::wstring& selfDir) {
+#ifdef VITRINE_QS_EMBEDDED
+  (void)selfDir;
+  return true;
+#else
   std::wstring localApp = getEnvVar(L"LOCALAPPDATA");
   return !localApp.empty() && selfDir.size() >= localApp.size() &&
       _wcsnicmp(selfDir.c_str(), localApp.c_str(), localApp.size()) == 0;
+#endif
 }
 
 static std::wstring getTrayBaseDir(const std::wstring& selfDir) {
@@ -587,59 +604,879 @@ static DWORD WINAPI bgHttpJobThreadProc(LPVOID param) {
   return 0;
 }
 
-static void submitSupportChatMessage(const std::string& userMsg) {
-  if (!g_tray || trimAscii(userMsg).empty()) return;
-  reapFinishedBgJobs();
-  std::wstring selfDir = getSelfDir();
-  std::wstring outboxDir = getTrayOutboxDir(selfDir);
-  auto* job = new TrayBgJob();
-  job->hMainWnd = g_tray->hMainWnd;
-  job->selfDir = selfDir;
-  job->outboxDir = outboxDir;
-  job->brandName = g_tray->brandName;
-  job->allowSelfSigned = g_tray->allowSelfSigned;
-  job->isChat = true;
-  job->userMsg = userMsg;
-  HANDLE hThr = CreateThread(nullptr, 0, bgHttpJobThreadProc, job, 0, nullptr);
-  if (hThr) {
-    job->hThread = hThr;
-    g_tray->bgJobs.push_back(job);
-  } else {
-    job->release();
-    job->release();
-    if (isSafeDirectoryNoReparse(outboxDir)) {
-      std::string userName = wideToUtf8(getEnvVar(L"USERNAME"));
-      if (userName.empty()) userName = "Desktop User";
-      std::string body = "{\"sender\":\"" + jsonEscape(userName) + "\",\"message\":\"" + jsonEscape(userMsg) + "\"}";
-      writeTextFileAtomic(joinPath(outboxDir, L"tray-outbox.json"), body);
-      showBalloon(g_tray->brandName, "Your message has been queued for IT Support.");
-    }
-  }
-}
+// ============================================================================
+// Sub-Tray GUI #1: Dedicated Resizable Modeless Live Chat Window
+// ============================================================================
+struct ChatAttachmentInfo {
+  std::string id;
+  std::string name;
+  std::string mime;
+  std::string kind;
+  std::string localPath;
+  uint64_t size = 0;
+  bool isImage = false;
+};
 
-// ============================================================================
-// Sub-Tray GUI #1: Themed Message IT Support Modal
-// ============================================================================
-struct ChatDialogState {
+struct ChatMsgItem {
+  std::string id;
+  std::string sender;
+  std::string senderRole;
+  std::string message;
+  std::string createdAt;
+  bool hasAttachment = false;
+  ChatAttachmentInfo att;
+};
+
+struct ChatHitTarget {
+  RECT rect{};
+  std::string localPath;
+};
+
+struct ChatThumbCacheEntry {
+  std::string path;
+  Gdiplus::Bitmap* bmp = nullptr;
+  int w = 0;
+  int h = 0;
+};
+
+struct LiveChatWindowState {
+  HWND hWnd = nullptr;
+  HWND hHeader = nullptr;
+  HWND hTranscript = nullptr;
+  HWND hAttLabel = nullptr;
+  HWND hBtnRemoveAtt = nullptr;
+  HWND hBtnAttachFile = nullptr;
+  HWND hBtnAttachImg = nullptr;
+  HWND hBtnCapture = nullptr;
   HWND hEdit = nullptr;
-  HWND hLbl = nullptr;
   HWND hSend = nullptr;
-  HWND hCancel = nullptr;
-  HFONT hFont = nullptr;
+  WNDPROC origEditProc = nullptr;
+  HFONT hFontTitle = nullptr;
+  HFONT hFontBody = nullptr;
+  HFONT hFontSmall = nullptr;
   HBRUSH hBgBrush = nullptr;
+  HBRUSH hSurfaceBrush = nullptr;
   HBRUSH hEditBrush = nullptr;
   WinThemePalette pal{};
   bool isDark = false;
-  bool done = false;
-  std::string submittedText;
+  HICON hChatIcon = nullptr;
+
+  std::vector<ChatMsgItem> messages;
+  std::vector<ChatHitTarget> hitTargets;
+  std::vector<ChatThumbCacheEntry> thumbCache;
+  int scrollY = 0;
+  int contentHeight = 0;
+  bool stickToBottom = true;
+
+  bool techTypingActive = false;
+  std::string techTypingSender = "IT Support";
+  int64_t techTypingExpiresAtMs = 0;
+  int typingDotPhase = 0;
+
+  bool hasPendingAtt = false;
+  std::string pendingAttPath;
+  std::string pendingAttName;
+  std::string pendingAttMime;
+  std::string pendingAttKind;
+  uint64_t pendingAttSize = 0;
+  bool pendingAttDeleteAfter = false;
+
+  FILETIME histMtime{};
+  DWORD histSize = 0;
+  FILETIME typingMtime{};
+  DWORD typingSize = 0;
+  bool typingPreviewSentActive = false;
+  bool typingTimerArmed = false;
+  std::string lastSentPreviewText;
 };
 
-static LRESULT CALLBACK chatDlgProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
-  auto* st = reinterpret_cast<ChatDialogState*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+static LiveChatWindowState* g_chat = nullptr;
+static void pollTrayInboxFiles(const std::wstring& selfDir);
+
+static bool isImageAttachmentKindOrMime(const std::string& kind, const std::string& mime, const std::string& name) {
+  std::string k = toLowerAscii(kind);
+  std::string m = toLowerAscii(mime);
+  std::string n = toLowerAscii(name);
+  if (k == "image" || k == "screenshot") return true;
+  if (m.rfind("image/", 0) == 0) return true;
+  auto ends = [&](const char* ext) {
+    size_t el = std::strlen(ext);
+    return n.size() >= el && n.compare(n.size() - el, el, ext) == 0;
+  };
+  return ends(".png") || ends(".jpg") || ends(".jpeg") || ends(".gif") || ends(".bmp") || ends(".webp");
+}
+
+static std::string formatByteSizeCompact(uint64_t bytes) {
+  char buf[32]{};
+  if (bytes < 1024ULL) {
+    std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+  } else if (bytes < 1024ULL * 1024ULL) {
+    std::snprintf(buf, sizeof(buf), "%.1f KB", static_cast<double>(bytes) / 1024.0);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+  }
+  return std::string(buf);
+}
+
+static std::string guessChatMimeFromPath(const std::string& name) {
+  std::string lo = toLowerAscii(name);
+  auto ends = [&](const char* ext) {
+    size_t el = std::strlen(ext);
+    return lo.size() >= el && lo.compare(lo.size() - el, el, ext) == 0;
+  };
+  if (ends(".png")) return "image/png";
+  if (ends(".jpg") || ends(".jpeg")) return "image/jpeg";
+  if (ends(".gif")) return "image/gif";
+  if (ends(".bmp")) return "image/bmp";
+  if (ends(".webp")) return "image/webp";
+  if (ends(".pdf")) return "application/pdf";
+  if (ends(".txt") || ends(".log")) return "text/plain";
+  if (ends(".zip")) return "application/zip";
+  return "application/octet-stream";
+}
+
+static ChatThumbCacheEntry* getOrLoadChatThumb(LiveChatWindowState* st, const std::string& localPath) {
+  if (!st || localPath.empty()) return nullptr;
+  for (auto& c : st->thumbCache) {
+    if (c.path == localPath) return c.bmp ? &c : nullptr;
+  }
+  if (st->thumbCache.size() >= 32) {
+    if (st->thumbCache.front().bmp) delete st->thumbCache.front().bmp;
+    st->thumbCache.erase(st->thumbCache.begin());
+  }
+  ChatThumbCacheEntry entry;
+  entry.path = localPath;
+  std::wstring wp = utf8ToWide(localPath);
+  if (fileExists(wp)) {
+    Gdiplus::Bitmap* bmp = new Gdiplus::Bitmap(wp.c_str());
+    if (bmp && bmp->GetLastStatus() == Gdiplus::Ok && bmp->GetWidth() > 0 && bmp->GetHeight() > 0) {
+      entry.bmp = bmp;
+      entry.w = static_cast<int>(bmp->GetWidth());
+      entry.h = static_cast<int>(bmp->GetHeight());
+    } else {
+      delete bmp;
+    }
+  }
+  st->thumbCache.push_back(entry);
+  return st->thumbCache.back().bmp ? &st->thumbCache.back() : nullptr;
+}
+
+static bool getPngEncoderClsid(CLSID* outClsid) {
+  if (!outClsid) return false;
+  UINT num = 0, size = 0;
+  Gdiplus::GetImageEncodersSize(&num, &size);
+  if (size == 0) return false;
+  std::vector<uint8_t> buf(size);
+  auto* info = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+  if (Gdiplus::GetImageEncoders(num, size, info) != Gdiplus::Ok) return false;
+  for (UINT i = 0; i < num; ++i) {
+    if (info[i].MimeType && wcscmp(info[i].MimeType, L"image/png") == 0) {
+      *outClsid = info[i].Clsid;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool captureDesktopScreenshotPng(HWND hChatWnd, const std::wstring& outPngPath, uint64_t& outSizeBytes) {
+  outSizeBytes = 0;
+  CLSID pngClsid{};
+  if (!getPngEncoderClsid(&pngClsid)) return false;
+
+  bool wasVisible = (hChatWnd && IsWindowVisible(hChatWnd) != FALSE);
+  if (wasVisible) {
+    ShowWindow(hChatWnd, SW_HIDE);
+    Sleep(180);
+  }
+
+  int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+  int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+  int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+  int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  if (vw <= 0 || vh <= 0) {
+    vx = 0; vy = 0;
+    vw = GetSystemMetrics(SM_CXSCREEN);
+    vh = GetSystemMetrics(SM_CYSCREEN);
+  }
+
+  bool ok = false;
+  if (vw > 0 && vh > 0) {
+    HDC screenDc = GetDC(nullptr);
+    HDC memDc = screenDc ? CreateCompatibleDC(screenDc) : nullptr;
+    void* pBits = nullptr;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = vw;
+    bmi.bmiHeader.biHeight = -vh;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    HBITMAP hBmp = memDc ? CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0) : nullptr;
+    HGDIOBJ oldBmp = (memDc && hBmp) ? SelectObject(memDc, hBmp) : nullptr;
+    if (screenDc && memDc && hBmp && pBits) {
+      if (BitBlt(memDc, 0, 0, vw, vh, screenDc, vx, vy, SRCCOPY | CAPTUREBLT)) {
+        Gdiplus::Bitmap gdipBmp(vw, vh, vw * 4, PixelFormat32bppRGB, static_cast<BYTE*>(pBits));
+        if (gdipBmp.GetLastStatus() == Gdiplus::Ok &&
+            gdipBmp.Save(outPngPath.c_str(), &pngClsid, nullptr) == Gdiplus::Ok) {
+          WIN32_FILE_ATTRIBUTE_DATA fad{};
+          if (GetFileAttributesExW(outPngPath.c_str(), GetFileExInfoStandard, &fad)) {
+            outSizeBytes = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+            ok = (outSizeBytes > 0);
+          }
+        }
+      }
+    }
+    if (memDc && oldBmp) SelectObject(memDc, oldBmp);
+    if (hBmp) DeleteObject(hBmp);
+    if (memDc) DeleteDC(memDc);
+    if (screenDc) ReleaseDC(nullptr, screenDc);
+  }
+
+  if (wasVisible && hChatWnd && IsWindow(hChatWnd)) {
+    ShowWindow(hChatWnd, SW_SHOW);
+    SetForegroundWindow(hChatWnd);
+  }
+  return ok;
+}
+
+static void writeChatTypingPreviewOutbox(LiveChatWindowState* st, const std::string& text, bool active) {
+  if (!st || !g_tray) return;
+  if (!active && !st->typingPreviewSentActive) return;
+  if (active && st->typingPreviewSentActive && text == st->lastSentPreviewText) return;
+  std::wstring outboxDir = getTrayOutboxDir(getSelfDir());
+  if (!isSafeDirectoryNoReparse(outboxDir)) return;
+  std::string userName = wideToUtf8(getEnvVar(L"USERNAME"));
+  if (userName.empty()) userName = "Desktop User";
+  std::string clipped = text;
+  if (clipped.size() > 2000) clipped.resize(2000);
+  std::string body = "{\"action\":\"chat_typing_preview\",\"sender\":\"" + jsonEscape(userName) +
+      "\",\"text\":\"" + jsonEscape(clipped) +
+      "\",\"active\":" + std::string(active ? "true" : "false") + "}";
+  writeTextFileAtomic(joinPath(outboxDir, L"chat-typing-preview.json"), body);
+  st->typingPreviewSentActive = active;
+  st->lastSentPreviewText = active ? clipped : "";
+}
+
+static ChatMsgItem parseChatMsgItemFromJson(const JsonVal& obj) {
+  ChatMsgItem item;
+  item.id = obj.getStr("id");
+  item.sender = obj.getStr("sender", "IT Support");
+  item.senderRole = obj.getStr("senderRole", obj.getStr("sender_role", "technician"));
+  item.message = obj.getStr("message");
+  item.createdAt = obj.getStr("createdAt", obj.getStr("created_at"));
+  if (const JsonVal* av = obj.get("attachment"); av && av->type == JsonVal::J_OBJ) {
+    item.hasAttachment = true;
+    item.att.id = av->getStr("id");
+    item.att.name = av->getStr("name", "attachment");
+    item.att.mime = av->getStr("mime");
+    item.att.kind = av->getStr("kind", "file");
+    item.att.localPath = av->getStr("localPath");
+    item.att.size = static_cast<uint64_t>(std::max<int64_t>(0, av->getInt("size", 0)));
+    item.att.isImage = isImageAttachmentKindOrMime(item.att.kind, item.att.mime, item.att.name);
+  }
+  return item;
+}
+
+static void syncChatTranscriptScrollBar(LiveChatWindowState* st) {
+  if (!st || !st->hTranscript || !IsWindow(st->hTranscript)) return;
+  RECT rc{};
+  GetClientRect(st->hTranscript, &rc);
+  int viewH = std::max(1, static_cast<int>(rc.bottom - rc.top));
+  int maxScroll = std::max(0, st->contentHeight - viewH);
+  if (st->stickToBottom) {
+    st->scrollY = maxScroll;
+  } else {
+    st->scrollY = std::max(0, std::min(maxScroll, st->scrollY));
+  }
+  SCROLLINFO si{};
+  si.cbSize = sizeof(si);
+  si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+  si.nMin = 0;
+  si.nMax = std::max(0, st->contentHeight - 1);
+  si.nPage = static_cast<UINT>(viewH);
+  si.nPos = st->scrollY;
+  SetScrollInfo(st->hTranscript, SB_VERT, &si, TRUE);
+}
+
+static void refreshChatWindowFromDisk(LiveChatWindowState* st, bool forceScrollBottom = false) {
+  if (!st) return;
+  std::wstring inboxDir = getTrayInboxDir(getSelfDir());
+  if (!isSafeDirectoryNoReparse(inboxDir)) return;
+
+  bool needRepaint = false;
+  std::wstring histPath = joinPath(inboxDir, L"chat-history.json");
+  WIN32_FILE_ATTRIBUTE_DATA fad{};
+  if (GetFileAttributesExW(histPath.c_str(), GetFileExInfoStandard, &fad)) {
+    if (CompareFileTime(&fad.ftLastWriteTime, &st->histMtime) != 0 || fad.nFileSizeLow != st->histSize) {
+      st->histMtime = fad.ftLastWriteTime;
+      st->histSize = fad.nFileSizeLow;
+      std::string raw;
+      if (readTrayIpcFileBounded(histPath, raw, 2 * 1024 * 1024)) {
+        JsonVal arr;
+        if (parseJson(raw, arr) && arr.type == JsonVal::J_ARR) {
+          std::vector<ChatMsgItem> loaded;
+          for (const auto& el : arr.arrVal) {
+            if (el.type != JsonVal::J_OBJ) continue;
+            ChatMsgItem it = parseChatMsgItemFromJson(el);
+            if (!it.message.empty() || it.hasAttachment) {
+              loaded.push_back(std::move(it));
+            }
+          }
+          // Keep any optimistic local messages not yet in history
+          for (const auto& cur : st->messages) {
+            if (cur.id.rfind("local-pending-", 0) == 0) {
+              bool matched = false;
+              for (const auto& ld : loaded) {
+                if (ld.senderRole == "end_user" && ld.message == cur.message &&
+                    ld.hasAttachment == cur.hasAttachment) {
+                  matched = true;
+                  break;
+                }
+              }
+              if (!matched) loaded.push_back(cur);
+            }
+          }
+          st->messages = std::move(loaded);
+          if (forceScrollBottom) st->stickToBottom = true;
+          needRepaint = true;
+        }
+      }
+    }
+  }
+
+  std::wstring typPath = joinPath(inboxDir, L"tech-typing.json");
+  WIN32_FILE_ATTRIBUTE_DATA tfad{};
+  if (GetFileAttributesExW(typPath.c_str(), GetFileExInfoStandard, &tfad)) {
+    if (CompareFileTime(&tfad.ftLastWriteTime, &st->typingMtime) != 0 || tfad.nFileSizeLow != st->typingSize) {
+      st->typingMtime = tfad.ftLastWriteTime;
+      st->typingSize = tfad.nFileSizeLow;
+      std::string traw;
+      if (readTrayIpcFileBounded(typPath, traw, 16384)) {
+        JsonVal tj;
+        if (parseJson(traw, tj) && tj.type == JsonVal::J_OBJ) {
+          st->techTypingActive = tj.getBool("active", false);
+          st->techTypingSender = tj.getStr("sender", "IT Support");
+          st->techTypingExpiresAtMs = tj.getInt("expiresAtMs", 0);
+          needRepaint = true;
+        }
+      }
+    }
+  }
+
+  if (st->techTypingActive) {
+    int64_t nowMs = getCurrentUnixEpochSec() * 1000LL;
+    if (st->techTypingExpiresAtMs > 0 && nowMs > st->techTypingExpiresAtMs) {
+      st->techTypingActive = false;
+      needRepaint = true;
+    }
+  }
+
+  if (needRepaint && st->hTranscript && IsWindow(st->hTranscript)) {
+    InvalidateRect(st->hTranscript, nullptr, FALSE);
+  }
+}
+
+static void layoutLiveChatWindow(LiveChatWindowState* st) {
+  if (!st || !st->hWnd || !IsWindow(st->hWnd)) return;
+  RECT rc{};
+  GetClientRect(st->hWnd, &rc);
+  int cw = std::max(320, static_cast<int>(rc.right - rc.left));
+  int ch = std::max(300, static_cast<int>(rc.bottom - rc.top));
+
+  int pad = 12;
+  int headerH = 30;
+  int composeH = 66;
+  int toolbarH = 30;
+  int attBarH = st->hasPendingAtt ? 28 : 0;
+  int bottomReserved = pad + composeH + 6 + toolbarH + (attBarH > 0 ? attBarH + 6 : 0) + pad;
+  int transY = pad + headerH + 6;
+  int transH = std::max(100, ch - transY - bottomReserved);
+
+  if (st->hHeader) MoveWindow(st->hHeader, pad, pad, cw - pad * 2, headerH, TRUE);
+  if (st->hTranscript) MoveWindow(st->hTranscript, pad, transY, cw - pad * 2, transH, TRUE);
+
+  int curY = transY + transH + 8;
+  if (st->hAttLabel && st->hBtnRemoveAtt) {
+    if (st->hasPendingAtt) {
+      MoveWindow(st->hAttLabel, pad, curY + 4, std::max(120, cw - pad * 2 - 84), 22, TRUE);
+      MoveWindow(st->hBtnRemoveAtt, cw - pad - 76, curY, 76, 26, TRUE);
+      ShowWindow(st->hAttLabel, SW_SHOW);
+      ShowWindow(st->hBtnRemoveAtt, SW_SHOW);
+      curY += attBarH + 6;
+    } else {
+      ShowWindow(st->hAttLabel, SW_HIDE);
+      ShowWindow(st->hBtnRemoveAtt, SW_HIDE);
+    }
+  }
+
+  int bx = pad;
+  if (st->hBtnAttachFile) { MoveWindow(st->hBtnAttachFile, bx, curY, 96, 28, TRUE); bx += 104; }
+  if (st->hBtnAttachImg) { MoveWindow(st->hBtnAttachImg, bx, curY, 106, 28, TRUE); bx += 114; }
+  if (st->hBtnCapture) { MoveWindow(st->hBtnCapture, bx, curY, 138, 28, TRUE); }
+  curY += toolbarH + 6;
+
+  int sendW = 86;
+  int editW = std::max(160, cw - pad * 2 - sendW - 8);
+  if (st->hEdit) MoveWindow(st->hEdit, pad, curY, editW, composeH, TRUE);
+  if (st->hSend) MoveWindow(st->hSend, pad + editW + 8, curY + (composeH - 36) / 2, sendW, 36, TRUE);
+
+  syncChatTranscriptScrollBar(st);
+  if (st->hTranscript) InvalidateRect(st->hTranscript, nullptr, FALSE);
+}
+
+static void updatePendingAttachmentUi(LiveChatWindowState* st) {
+  if (!st) return;
+  if (st->hasPendingAtt && st->hAttLabel) {
+    std::string prefix = (st->pendingAttKind == "screenshot") ? "Screenshot: " :
+                         (st->pendingAttKind == "image") ? "Image: " : "File: ";
+    std::string lbl = prefix + st->pendingAttName + " (" + formatByteSizeCompact(st->pendingAttSize) + ")";
+    SetWindowTextW(st->hAttLabel, utf8ToWide(lbl).c_str());
+  } else if (st->hAttLabel) {
+    SetWindowTextW(st->hAttLabel, L"");
+  }
+  layoutLiveChatWindow(st);
+}
+
+static void clearPendingAttachment(LiveChatWindowState* st, bool deleteTempFile) {
+  if (!st) return;
+  if (deleteTempFile && st->pendingAttDeleteAfter && !st->pendingAttPath.empty()) {
+    DeleteFileW(utf8ToWide(st->pendingAttPath).c_str());
+  }
+  st->hasPendingAtt = false;
+  st->pendingAttPath.clear();
+  st->pendingAttName.clear();
+  st->pendingAttMime.clear();
+  st->pendingAttKind.clear();
+  st->pendingAttSize = 0;
+  st->pendingAttDeleteAfter = false;
+  updatePendingAttachmentUi(st);
+}
+
+static void pickChatAttachmentFile(LiveChatWindowState* st, bool imagesOnly) {
+  if (!st || !st->hWnd) return;
+  wchar_t fileBuf[MAX_PATH * 2]{};
+  OPENFILENAMEW ofn{};
+  ofn.lStructSize = sizeof(ofn);
+  ofn.hwndOwner = st->hWnd;
+  ofn.lpstrFile = fileBuf;
+  ofn.nMaxFile = static_cast<DWORD>(sizeof(fileBuf) / sizeof(fileBuf[0]));
+  ofn.lpstrFilter = imagesOnly
+      ? L"Images (*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp)\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp\0All Files (*.*)\0*.*\0"
+      : L"All Files (*.*)\0*.*\0";
+  ofn.nFilterIndex = 1;
+  ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+  if (!GetOpenFileNameW(&ofn)) return;
+
+  WIN32_FILE_ATTRIBUTE_DATA fad{};
+  if (!GetFileAttributesExW(fileBuf, GetFileExInfoStandard, &fad) ||
+      (fad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+    return;
+  }
+  uint64_t fsz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+  if (fsz == 0 || fsz > 25ULL * 1024ULL * 1024ULL) {
+    showBalloon(g_tray ? g_tray->brandName : "Vitrine RMM", "Attachments must be between 1 byte and 25 MB.");
+    return;
+  }
+  clearPendingAttachment(st, true);
+  std::string utf8Path = wideToUtf8(std::wstring(fileBuf));
+  size_t sp = utf8Path.find_last_of("\\/");
+  std::string fname = (sp == std::string::npos) ? utf8Path : utf8Path.substr(sp + 1);
+  std::string mime = guessChatMimeFromPath(fname);
+  bool isImg = imagesOnly || isImageAttachmentKindOrMime("", mime, fname);
+  st->hasPendingAtt = true;
+  st->pendingAttPath = utf8Path;
+  st->pendingAttName = fname;
+  st->pendingAttMime = mime;
+  st->pendingAttKind = isImg ? "image" : "file";
+  st->pendingAttSize = fsz;
+  st->pendingAttDeleteAfter = false;
+  updatePendingAttachmentUi(st);
+}
+
+static void captureChatScreenshot(LiveChatWindowState* st) {
+  if (!st || !g_tray) return;
+  std::wstring outboxDir = getTrayOutboxDir(getSelfDir());
+  if (!isSafeDirectoryNoReparse(outboxDir)) return;
+  std::wstring shotPath = joinPath(outboxDir, L"pending-screenshot-" + utf8ToWide(randomHexStr(4)) + L".png");
+  uint64_t shotSz = 0;
+  if (!captureDesktopScreenshotPng(st->hWnd, shotPath, shotSz)) {
+    DeleteFileW(shotPath.c_str());
+    return;
+  }
+  clearPendingAttachment(st, true);
+  std::string utf8Path = wideToUtf8(shotPath);
+  size_t sp = utf8Path.find_last_of("\\/");
+  st->hasPendingAtt = true;
+  st->pendingAttPath = utf8Path;
+  st->pendingAttName = (sp == std::string::npos) ? "screenshot.png" : utf8Path.substr(sp + 1);
+  st->pendingAttMime = "image/png";
+  st->pendingAttKind = "screenshot";
+  st->pendingAttSize = shotSz;
+  st->pendingAttDeleteAfter = true;
+  updatePendingAttachmentUi(st);
+}
+
+static void sendCurrentLiveChatMessage(LiveChatWindowState* st) {
+  if (!st || !g_tray || !st->hEdit) return;
+  int len = GetWindowTextLengthW(st->hEdit);
+  std::string text;
+  if (len > 0) {
+    std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
+    GetWindowTextW(st->hEdit, &buf[0], len + 1);
+    buf.resize(static_cast<size_t>(len));
+    text = trimAscii(wideToUtf8(buf));
+  }
+  if (text.empty() && !st->hasPendingAtt) return;
+
+  std::wstring outboxDir = getTrayOutboxDir(getSelfDir());
+  if (!isSafeDirectoryNoReparse(outboxDir)) return;
+
+  std::string userName = wideToUtf8(getEnvVar(L"USERNAME"));
+  if (userName.empty()) userName = "Desktop User";
+
+  JsonVal outObj;
+  outObj.type = JsonVal::J_OBJ;
+  auto setS = [&](const char* k, const std::string& v) {
+    JsonVal sv; sv.type = JsonVal::J_STR; sv.strVal = v; outObj.setObj(k, std::move(sv));
+  };
+  setS("action", "chat");
+  setS("sender", userName);
+  setS("message", text);
+  if (st->hasPendingAtt) {
+    setS("attachmentPath", st->pendingAttPath);
+    setS("attachmentName", st->pendingAttName);
+    setS("attachmentMime", st->pendingAttMime);
+    setS("attachmentKind", st->pendingAttKind);
+    JsonVal bv; bv.type = JsonVal::J_BOOL; bv.boolVal = st->pendingAttDeleteAfter;
+    outObj.setObj("deleteAttachmentAfterSend", std::move(bv));
+  }
+
+  uint64_t seq = ++g_tray->chatOutboxSeq;
+  std::wstring outFile = joinPath(outboxDir,
+      L"chat-outbox-" + utf8ToWide(fmtUint64(GetTickCount64())) + L"-" + utf8ToWide(fmtUint64(seq)) + L".json");
+  writeTextFileAtomic(outFile, serializeJson(outObj));
+
+  // Optimistically display sent message & clear compose state immediately
+  ChatMsgItem localMsg;
+  localMsg.id = "local-pending-" + fmtUint64(seq);
+  localMsg.sender = userName;
+  localMsg.senderRole = "end_user";
+  localMsg.message = text;
+  if (st->hasPendingAtt) {
+    localMsg.hasAttachment = true;
+    localMsg.att.name = st->pendingAttName;
+    localMsg.att.mime = st->pendingAttMime;
+    localMsg.att.kind = st->pendingAttKind;
+    localMsg.att.localPath = st->pendingAttPath;
+    localMsg.att.size = st->pendingAttSize;
+    localMsg.att.isImage = isImageAttachmentKindOrMime(st->pendingAttKind, st->pendingAttMime, st->pendingAttName);
+  }
+  st->messages.push_back(std::move(localMsg));
+  st->stickToBottom = true;
+
+  SetWindowTextW(st->hEdit, L"");
+  KillTimer(st->hWnd, ID_CHAT_TYPING_SEND_TIMER);
+  st->typingTimerArmed = false;
+  writeChatTypingPreviewOutbox(st, "", false);
+  clearPendingAttachment(st, false /* companion deletes temp screenshot after upload */);
+  if (st->hTranscript) InvalidateRect(st->hTranscript, nullptr, FALSE);
+  SetFocus(st->hEdit);
+}
+
+static LRESULT CALLBACK chatTranscriptProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* st = g_chat;
+  switch (msg) {
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_MOUSEWHEEL: {
+      if (st) {
+        short delta = GET_WHEEL_DELTA_WPARAM(wp);
+        RECT rc{};
+        GetClientRect(hWnd, &rc);
+        int viewH = std::max(1, static_cast<int>(rc.bottom - rc.top));
+        int maxScroll = std::max(0, st->contentHeight - viewH);
+        st->scrollY = std::max(0, std::min(maxScroll, st->scrollY - (delta / WHEEL_DELTA) * 44));
+        st->stickToBottom = (st->scrollY >= maxScroll - 8);
+        syncChatTranscriptScrollBar(st);
+        InvalidateRect(hWnd, nullptr, FALSE);
+      }
+      return 0;
+    }
+    case WM_VSCROLL: {
+      if (st) {
+        SCROLLINFO si{};
+        si.cbSize = sizeof(si);
+        si.fMask = SIF_ALL;
+        GetScrollInfo(hWnd, SB_VERT, &si);
+        int pos = si.nPos;
+        switch (LOWORD(wp)) {
+          case SB_LINEUP: pos -= 32; break;
+          case SB_LINEDOWN: pos += 32; break;
+          case SB_PAGEUP: pos -= static_cast<int>(si.nPage); break;
+          case SB_PAGEDOWN: pos += static_cast<int>(si.nPage); break;
+          case SB_THUMBTRACK: pos = si.nTrackPos; break;
+          default: break;
+        }
+        int maxScroll = std::max(0, st->contentHeight - static_cast<int>(si.nPage));
+        st->scrollY = std::max(0, std::min(maxScroll, pos));
+        st->stickToBottom = (st->scrollY >= maxScroll - 8);
+        syncChatTranscriptScrollBar(st);
+        InvalidateRect(hWnd, nullptr, FALSE);
+      }
+      return 0;
+    }
+    case WM_LBUTTONUP: {
+      if (st) {
+        POINT pt{LOWORD(lp), HIWORD(lp)};
+        for (const auto& ht : st->hitTargets) {
+          if (PtInRect(&ht.rect, pt) && !ht.localPath.empty()) {
+            std::wstring wp2 = utf8ToWide(ht.localPath);
+            if (fileExists(wp2)) {
+              ShellExecuteW(nullptr, L"open", wp2.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
+          }
+        }
+      }
+      return 0;
+    }
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      HDC hdc = BeginPaint(hWnd, &ps);
+      RECT rc{};
+      GetClientRect(hWnd, &rc);
+      int w = std::max(1, static_cast<int>(rc.right - rc.left));
+      int h = std::max(1, static_cast<int>(rc.bottom - rc.top));
+
+      HDC memDc = CreateCompatibleDC(hdc);
+      HBITMAP hBmp = CreateCompatibleBitmap(hdc, w, h);
+      HGDIOBJ oldBmp = SelectObject(memDc, hBmp);
+
+      WinThemePalette pal = st ? st->pal : getWinThemePalette(true);
+      HBRUSH bgBr = CreateSolidBrush(pal.surface);
+      FillRect(memDc, &rc, bgBr);
+      DeleteObject(bgBr);
+
+      if (st) {
+        st->hitTargets.clear();
+        Gdiplus::Graphics g(memDc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        auto toGdipColor = [](COLORREF c, BYTE a = 255) {
+          return Gdiplus::Color(a, GetRValue(c), GetGValue(c), GetBValue(c));
+        };
+
+        Gdiplus::FontFamily ff(L"Segoe UI");
+        Gdiplus::Font fSender(&ff, 11.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fBody(&ff, 13.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font fMeta(&ff, 11.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+
+        int maxBubbleW = std::max(180, (w * 74) / 100);
+        int curY = 12;
+
+        if (st->messages.empty()) {
+          Gdiplus::SolidBrush mutedBr(toGdipColor(pal.muted));
+          Gdiplus::StringFormat sf;
+          sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+          Gdiplus::RectF emptyRc(16.0f, 28.0f, static_cast<Gdiplus::REAL>(w - 32), 48.0f);
+          g.DrawString(L"Send a message, image, file, or screenshot to IT Support.", -1, &fBody, emptyRc, &sf, &mutedBr);
+          curY = 84;
+        }
+
+        for (const auto& m : st->messages) {
+          bool isUser = (m.senderRole == "end_user");
+          int innerPad = 10;
+          int textAvailW = maxBubbleW - innerPad * 2;
+          int headerH = 18;
+          int bodyH = 0;
+          int attH = 0;
+          int thumbW = 0, thumbH = 0;
+          ChatThumbCacheEntry* thumb = nullptr;
+
+          std::wstring wMsg = utf8ToWide(m.message);
+          if (!wMsg.empty()) {
+            Gdiplus::RectF layout(0, 0, static_cast<Gdiplus::REAL>(textAvailW), 4000.0f);
+            Gdiplus::RectF bound{};
+            g.MeasureString(wMsg.c_str(), -1, &fBody, layout, &bound);
+            bodyH = static_cast<int>(bound.Height + 4.0f);
+          }
+
+          if (m.hasAttachment) {
+            if (m.att.isImage && !m.att.localPath.empty()) {
+              thumb = getOrLoadChatThumb(st, m.att.localPath);
+              if (thumb && thumb->w > 0 && thumb->h > 0) {
+                int maxTw = std::min(220, textAvailW);
+                int maxTh = 140;
+                double scale = std::min(static_cast<double>(maxTw) / thumb->w,
+                                        static_cast<double>(maxTh) / thumb->h);
+                if (scale > 1.0) scale = 1.0;
+                thumbW = std::max(48, static_cast<int>(thumb->w * scale));
+                thumbH = std::max(36, static_cast<int>(thumb->h * scale));
+                attH = thumbH + 22;
+              } else {
+                attH = 38;
+              }
+            } else {
+              attH = 38;
+            }
+          }
+
+          int bubbleH = innerPad + headerH + (bodyH > 0 ? bodyH + 4 : 0) + (attH > 0 ? attH + 4 : 0) + innerPad;
+          int bubbleW = maxBubbleW;
+          int bx = isUser ? (w - 14 - bubbleW) : 14;
+          int by = curY - st->scrollY;
+
+          if (by + bubbleH >= 0 && by <= h) {
+            COLORREF bFill = isUser ? (st->isDark ? RGB(23, 55, 94) : RGB(224, 242, 254)) : pal.bg;
+            COLORREF bBorder = isUser ? pal.accent : pal.border;
+            Gdiplus::GraphicsPath path;
+            int rad = 10;
+            path.AddArc(bx, by, rad, rad, 180, 90);
+            path.AddArc(bx + bubbleW - rad, by, rad, rad, 270, 90);
+            path.AddArc(bx + bubbleW - rad, by + bubbleH - rad, rad, rad, 0, 90);
+            path.AddArc(bx, by + bubbleH - rad, rad, rad, 90, 90);
+            path.CloseFigure();
+
+            Gdiplus::SolidBrush fillBr(toGdipColor(bFill));
+            Gdiplus::Pen borderPen(toGdipColor(bBorder), 1.0f);
+            g.FillPath(&fillBr, &path);
+            g.DrawPath(&borderPen, &path);
+
+            int iy = by + innerPad;
+            std::wstring wSender = utf8ToWide(m.sender.empty() ? (isUser ? "You" : "IT Support") : m.sender);
+            Gdiplus::SolidBrush senderBr(toGdipColor(isUser ? pal.accent : pal.text));
+            Gdiplus::RectF sRc(static_cast<Gdiplus::REAL>(bx + innerPad), static_cast<Gdiplus::REAL>(iy),
+                               static_cast<Gdiplus::REAL>(textAvailW), static_cast<Gdiplus::REAL>(headerH));
+            g.DrawString(wSender.c_str(), -1, &fSender, sRc, nullptr, &senderBr);
+            iy += headerH + 2;
+
+            if (bodyH > 0) {
+              Gdiplus::SolidBrush textBr(toGdipColor(pal.text));
+              Gdiplus::RectF tRc(static_cast<Gdiplus::REAL>(bx + innerPad), static_cast<Gdiplus::REAL>(iy),
+                                 static_cast<Gdiplus::REAL>(textAvailW), static_cast<Gdiplus::REAL>(bodyH + 4));
+              g.DrawString(wMsg.c_str(), -1, &fBody, tRc, nullptr, &textBr);
+              iy += bodyH + 4;
+            }
+
+            if (m.hasAttachment) {
+              if (thumb && thumb->bmp && thumbW > 0 && thumbH > 0) {
+                g.DrawImage(thumb->bmp, bx + innerPad, iy, thumbW, thumbH);
+                Gdiplus::Pen imgPen(toGdipColor(pal.border), 1.0f);
+                g.DrawRectangle(&imgPen, bx + innerPad, iy, thumbW, thumbH);
+                std::wstring cap = utf8ToWide(m.att.name + " (click to open)");
+                Gdiplus::SolidBrush capBr(toGdipColor(pal.muted));
+                Gdiplus::RectF cRc(static_cast<Gdiplus::REAL>(bx + innerPad), static_cast<Gdiplus::REAL>(iy + thumbH + 3),
+                                   static_cast<Gdiplus::REAL>(textAvailW), 16.0f);
+                g.DrawString(cap.c_str(), -1, &fMeta, cRc, nullptr, &capBr);
+                st->hitTargets.push_back({RECT{bx + innerPad, iy, bx + innerPad + thumbW, iy + thumbH + 18}, m.att.localPath});
+              } else {
+                RECT chipRc{bx + innerPad, iy, bx + innerPad + textAvailW, iy + 34};
+                Gdiplus::SolidBrush chipBr(toGdipColor(pal.surface));
+                Gdiplus::Pen chipPen(toGdipColor(pal.border), 1.0f);
+                g.FillRectangle(&chipBr, chipRc.left, chipRc.top, chipRc.right - chipRc.left, 34);
+                g.DrawRectangle(&chipPen, chipRc.left, chipRc.top, chipRc.right - chipRc.left, 34);
+                std::string label = m.att.name + " (" + formatByteSizeCompact(m.att.size) + ")";
+                if (!m.att.localPath.empty()) label += " - Click to open";
+                Gdiplus::SolidBrush chipTxtBr(toGdipColor(pal.text));
+                Gdiplus::RectF fRc(static_cast<Gdiplus::REAL>(chipRc.left + 8), static_cast<Gdiplus::REAL>(chipRc.top + 8),
+                                   static_cast<Gdiplus::REAL>(textAvailW - 16), 20.0f);
+                g.DrawString(utf8ToWide(label).c_str(), -1, &fMeta, fRc, nullptr, &chipTxtBr);
+                if (!m.att.localPath.empty()) {
+                  st->hitTargets.push_back({chipRc, m.att.localPath});
+                }
+              }
+            }
+          }
+          curY += bubbleH + 10;
+        }
+
+        if (st->techTypingActive) {
+          int by = curY - st->scrollY;
+          int bubbleH = 34;
+          int bubbleW = std::min(maxBubbleW, 250);
+          if (by + bubbleH >= 0 && by <= h) {
+            Gdiplus::SolidBrush fillBr(toGdipColor(pal.bg));
+            Gdiplus::Pen borderPen(toGdipColor(pal.border), 1.0f);
+            g.FillRectangle(&fillBr, 14, by, bubbleW, bubbleH);
+            g.DrawRectangle(&borderPen, 14, by, bubbleW, bubbleH);
+            std::wstring typLbl = utf8ToWide(st->techTypingSender + " is typing");
+            Gdiplus::SolidBrush typBr(toGdipColor(pal.muted));
+            Gdiplus::RectF tRc(24.0f, static_cast<Gdiplus::REAL>(by + 8), static_cast<Gdiplus::REAL>(bubbleW - 58), 20.0f);
+            g.DrawString(typLbl.c_str(), -1, &fMeta, tRc, nullptr, &typBr);
+            for (int d = 0; d < 3; ++d) {
+              BYTE alpha = (d == st->typingDotPhase) ? 255 : 95;
+              Gdiplus::SolidBrush dotBr(toGdipColor(pal.accent, alpha));
+              g.FillEllipse(&dotBr, static_cast<Gdiplus::REAL>(bubbleW - 22 + d * 9), static_cast<Gdiplus::REAL>(by + 14), 5.5f, 5.5f);
+            }
+          }
+          curY += bubbleH + 10;
+        }
+
+        st->contentHeight = curY + 6;
+        syncChatTranscriptScrollBar(st);
+      }
+
+      HPEN outerPen = CreatePen(PS_SOLID, 1, pal.border);
+      HGDIOBJ oldPen = SelectObject(memDc, outerPen);
+      HGDIOBJ oldNullBr = SelectObject(memDc, GetStockObject(NULL_BRUSH));
+      Rectangle(memDc, 0, 0, w, h);
+      SelectObject(memDc, oldNullBr);
+      SelectObject(memDc, oldPen);
+      DeleteObject(outerPen);
+
+      BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+      SelectObject(memDc, oldBmp);
+      DeleteObject(hBmp);
+      DeleteDC(memDc);
+      EndPaint(hWnd, &ps);
+      return 0;
+    }
+  }
+  return DefWindowProcW(hWnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK chatComposeEditProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* st = g_chat;
+  if (msg == WM_GETDLGCODE) {
+    return DLGC_WANTALLKEYS;
+  }
+  if (msg == WM_KEYDOWN) {
+    if (wp == VK_RETURN && (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+      if (st && st->hWnd) {
+        PostMessageW(st->hWnd, WM_COMMAND, ID_CHAT_SEND, 0);
+      }
+      return 0;
+    }
+    if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+      SendMessageW(hWnd, EM_SETSEL, 0, -1);
+      return 0;
+    }
+  }
+  if (st && st->origEditProc) {
+    return CallWindowProcW(st->origEditProc, hWnd, msg, wp, lp);
+  }
+  return DefWindowProcW(hWnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK liveChatWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* st = reinterpret_cast<LiveChatWindowState*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
   switch (msg) {
     case WM_CREATE: {
       auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
       SetWindowLongPtrW(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+      return 0;
+    }
+    case WM_GETMINMAXINFO: {
+      auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+      if (mmi) {
+        mmi->ptMinTrackSize.x = 460;
+        mmi->ptMinTrackSize.y = 430;
+      }
+      return 0;
+    }
+    case WM_SIZE: {
+      if (st) layoutLiveChatWindow(st);
       return 0;
     }
     case WM_ERASEBKGND: {
@@ -651,31 +1488,12 @@ static LRESULT CALLBACK chatDlgProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       break;
     }
-    case WM_PAINT: {
-      if (st) {
-        PAINTSTRUCT ps{};
-        HDC hdc = BeginPaint(hWnd, &ps);
-        RECT box{15, 39, 417, 137};
-        HPEN pen = CreatePen(PS_SOLID, 1, st->pal.border);
-        HBRUSH br = CreateSolidBrush(st->pal.inputBg);
-        HGDIOBJ oldPen = SelectObject(hdc, pen);
-        HGDIOBJ oldBr = SelectObject(hdc, br);
-        RoundRect(hdc, box.left, box.top, box.right, box.bottom, 6, 6);
-        SelectObject(hdc, oldBr);
-        SelectObject(hdc, oldPen);
-        DeleteObject(br);
-        DeleteObject(pen);
-        EndPaint(hWnd, &ps);
-        return 0;
-      }
-      break;
-    }
     case WM_CTLCOLORSTATIC: {
       if (st) {
         HDC hdc = reinterpret_cast<HDC>(wp);
         SetBkMode(hdc, OPAQUE);
         SetBkColor(hdc, st->pal.bg);
-        SetTextColor(hdc, st->pal.text);
+        SetTextColor(hdc, (reinterpret_cast<HWND>(lp) == st->hAttLabel) ? st->pal.accent : st->pal.text);
         return reinterpret_cast<LRESULT>(st->hBgBrush);
       }
       break;
@@ -694,7 +1512,7 @@ static LRESULT CALLBACK chatDlgProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (st) {
         auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
         if (dis && dis->CtlType == ODT_BUTTON) {
-          drawThemedButton(dis, st->pal, dis->CtlID == ID_CHAT_SEND);
+          drawThemedButton(dis, st->pal, dis->CtlID == ID_CHAT_SEND, dis->CtlID == ID_CHAT_REMOVE_ATT);
           return TRUE;
         }
       }
@@ -702,136 +1520,252 @@ static LRESULT CALLBACK chatDlgProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SETTINGCHANGE: {
       if (st && isThemeSettingChange(lp)) {
-        refreshThemePalette(st->isDark, st->pal, st->hBgBrush, &st->hEditBrush);
+        refreshThemePalette(st->isDark, st->pal, st->hBgBrush, &st->hSurfaceBrush, true, &st->hEditBrush);
         applyDarkMenuBarAndContextSupport(st->isDark);
         applyWindowTitleBarTheme(hWnd, st->isDark);
         if (st->hEdit) applyControlTheme(st->hEdit, st->isDark ? L"DarkMode_Explorer" : L"Explorer");
         InvalidateRect(hWnd, nullptr, TRUE);
-        if (st->hLbl) InvalidateRect(st->hLbl, nullptr, TRUE);
-        if (st->hEdit) InvalidateRect(st->hEdit, nullptr, TRUE);
-        if (st->hSend) InvalidateRect(st->hSend, nullptr, TRUE);
-        if (st->hCancel) InvalidateRect(st->hCancel, nullptr, TRUE);
+        if (st->hTranscript) InvalidateRect(st->hTranscript, nullptr, FALSE);
       }
       return 0;
+    }
+    case WM_TIMER: {
+      if (!st) break;
+      if (wp == ID_CHAT_POLL_TIMER) {
+        pollTrayInboxFiles(getSelfDir());
+        refreshChatWindowFromDisk(st, false);
+        return 0;
+      }
+      if (wp == ID_CHAT_TYPING_ANIM_TIMER) {
+        if (st->techTypingActive) {
+          int64_t nowMs = getCurrentUnixEpochSec() * 1000LL;
+          if (st->techTypingExpiresAtMs > 0 && nowMs > st->techTypingExpiresAtMs) {
+            st->techTypingActive = false;
+          } else {
+            st->typingDotPhase = (st->typingDotPhase + 1) % 3;
+          }
+          if (st->hTranscript) InvalidateRect(st->hTranscript, nullptr, FALSE);
+        }
+        return 0;
+      }
+      if (wp == ID_CHAT_TYPING_SEND_TIMER) {
+        KillTimer(hWnd, ID_CHAT_TYPING_SEND_TIMER);
+        st->typingTimerArmed = false;
+        if (st->hEdit) {
+          int len = GetWindowTextLengthW(st->hEdit);
+          std::string curText;
+          if (len > 0) {
+            std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
+            GetWindowTextW(st->hEdit, &buf[0], len + 1);
+            buf.resize(static_cast<size_t>(len));
+            curText = wideToUtf8(buf);
+          }
+          bool nonEmpty = !trimAscii(curText).empty();
+          writeChatTypingPreviewOutbox(st, nonEmpty ? curText : "", nonEmpty);
+        }
+        return 0;
+      }
+      break;
     }
     case WM_COMMAND: {
       WORD cmdId = LOWORD(wp);
-      if (cmdId == ID_CHAT_SEND && st) {
-        int len = GetWindowTextLengthW(st->hEdit);
-        if (len > 0) {
-          std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
-          GetWindowTextW(st->hEdit, &buf[0], len + 1);
-          buf.resize(static_cast<size_t>(len));
-          st->submittedText = wideToUtf8(buf);
+      WORD code = HIWORD(wp);
+      if (!st) break;
+      if (cmdId == ID_CHAT_EDIT && code == EN_CHANGE) {
+        int len = st->hEdit ? GetWindowTextLengthW(st->hEdit) : 0;
+        if (len <= 0) {
+          KillTimer(hWnd, ID_CHAT_TYPING_SEND_TIMER);
+          st->typingTimerArmed = false;
+          writeChatTypingPreviewOutbox(st, "", false);
+        } else if (!st->typingTimerArmed) {
+          st->typingTimerArmed = true;
+          SetTimer(hWnd, ID_CHAT_TYPING_SEND_TIMER, 250, nullptr);
         }
-        st->done = true;
-        DestroyWindow(hWnd);
-      } else if ((cmdId == ID_CHAT_CANCEL || cmdId == IDCANCEL) && st) {
-        st->done = true;
-        DestroyWindow(hWnd);
+        return 0;
+      }
+      if (cmdId == ID_CHAT_SEND) {
+        sendCurrentLiveChatMessage(st);
+        return 0;
+      }
+      if (cmdId == ID_CHAT_ATTACH_FILE) {
+        pickChatAttachmentFile(st, false);
+        return 0;
+      }
+      if (cmdId == ID_CHAT_ATTACH_IMG) {
+        pickChatAttachmentFile(st, true);
+        return 0;
+      }
+      if (cmdId == ID_CHAT_CAPTURE_SCREEN) {
+        captureChatScreenshot(st);
+        return 0;
+      }
+      if (cmdId == ID_CHAT_REMOVE_ATT) {
+        clearPendingAttachment(st, true);
+        return 0;
+      }
+      if (cmdId == IDCANCEL) {
+        SendMessageW(hWnd, WM_CLOSE, 0, 0);
+        return 0;
+      }
+      break;
+    }
+    case WM_CLOSE: {
+      if (st) {
+        KillTimer(hWnd, ID_CHAT_TYPING_SEND_TIMER);
+        st->typingTimerArmed = false;
+        writeChatTypingPreviewOutbox(st, "", false);
+        clearPendingAttachment(st, true);
+      }
+      DestroyWindow(hWnd);
+      return 0;
+    }
+    case WM_DESTROY: {
+      if (st) {
+        KillTimer(hWnd, ID_CHAT_POLL_TIMER);
+        KillTimer(hWnd, ID_CHAT_TYPING_ANIM_TIMER);
+        KillTimer(hWnd, ID_CHAT_TYPING_SEND_TIMER);
+        st->typingTimerArmed = false;
+        writeChatTypingPreviewOutbox(st, "", false);
+        clearPendingAttachment(st, true);
+        if (st->hEdit && st->origEditProc) {
+          SetWindowLongPtrW(st->hEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(st->origEditProc));
+          st->origEditProc = nullptr;
+        }
+        for (auto& tc : st->thumbCache) {
+          if (tc.bmp) delete tc.bmp;
+        }
+        st->thumbCache.clear();
+        if (st->hFontTitle) DeleteObject(st->hFontTitle);
+        if (st->hFontBody) DeleteObject(st->hFontBody);
+        if (st->hFontSmall) DeleteObject(st->hFontSmall);
+        if (st->hBgBrush) DeleteObject(st->hBgBrush);
+        if (st->hSurfaceBrush) DeleteObject(st->hSurfaceBrush);
+        if (st->hEditBrush) DeleteObject(st->hEditBrush);
+        if (st->hChatIcon) DestroyIcon(st->hChatIcon);
+        if (g_tray && g_tray->hChatWnd == hWnd) g_tray->hChatWnd = nullptr;
+        if (g_chat == st) g_chat = nullptr;
+        delete st;
       }
       return 0;
     }
-    case WM_CLOSE:
-      if (st) st->done = true;
-      DestroyWindow(hWnd);
-      return 0;
   }
   return DefWindowProcW(hWnd, msg, wp, lp);
 }
 
-static void openSupportChatModal() {
-  if (!g_tray || g_tray->modalOpen) return;
-  g_tray->modalOpen = true;
-  static bool reg = false;
-  if (!reg) {
-    WNDCLASSW wc{};
-    wc.lpfnWndProc = chatDlgProc;
-    wc.hInstance = g_tray->hInst;
-    wc.hbrBackground = nullptr;
-    wc.lpszClassName = L"VitrineChatModalWnd";
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    RegisterClassW(&wc);
-    reg = true;
-  }
-
-  ChatDialogState state;
-  refreshThemePalette(state.isDark, state.pal, state.hBgBrush, &state.hEditBrush);
-  applyDarkMenuBarAndContextSupport(state.isDark);
-  std::wstring title = utf8ToWide(g_tray->brandName + " - Message IT Support");
-  HWND hDlg = CreateWindowExW(
-      WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
-      L"VitrineChatModalWnd",
-      title.c_str(),
-      WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-      CW_USEDEFAULT, CW_USEDEFAULT, 448, 236,
-      nullptr, nullptr, g_tray->hInst, &state);
-  if (!hDlg) {
-    if (state.hBgBrush) DeleteObject(state.hBgBrush);
-    if (state.hEditBrush) DeleteObject(state.hEditBrush);
-    g_tray->modalOpen = false;
+static void openLiveChatWindow(bool bringToFront = true) {
+  if (!g_tray) return;
+  if (g_tray->hChatWnd && IsWindow(g_tray->hChatWnd) && g_chat) {
+    refreshChatWindowFromDisk(g_chat, true);
+    if (IsIconic(g_tray->hChatWnd)) ShowWindow(g_tray->hChatWnd, SW_RESTORE);
+    else ShowWindow(g_tray->hChatWnd, SW_SHOW);
+    if (bringToFront) SetForegroundWindow(g_tray->hChatWnd);
+    if (g_chat->hEdit) SetFocus(g_chat->hEdit);
     return;
   }
-  applyWindowTitleBarTheme(hDlg, state.isDark);
-  HICON hChatIcon = static_cast<HICON>(LoadImageW(g_tray->hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
-  if (hChatIcon) SendMessageW(hDlg, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hChatIcon));
 
-  state.hFont = createUiFont(0, FW_NORMAL);
-  state.hLbl = CreateWindowW(L"STATIC", L"Describe your IT issue or request:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
-      16, 14, 398, 20, hDlg, nullptr, g_tray->hInst, nullptr);
-  state.hEdit = CreateWindowExW(0, L"EDIT", L"",
-      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
-      18, 42, 396, 92, hDlg, reinterpret_cast<HMENU>(ID_CHAT_EDIT), g_tray->hInst, nullptr);
-  applyControlTheme(state.hEdit, state.isDark ? L"DarkMode_Explorer" : L"Explorer");
-  state.hCancel = CreateWindowW(L"BUTTON", L"Cancel",
-      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-      154, 148, 88, 30, hDlg, reinterpret_cast<HMENU>(ID_CHAT_CANCEL), g_tray->hInst, nullptr);
-  state.hSend = CreateWindowW(L"BUTTON", L"Send to IT Support",
-      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
-      250, 148, 166, 30, hDlg, reinterpret_cast<HMENU>(ID_CHAT_SEND), g_tray->hInst, nullptr);
+  static bool chatReg = false;
+  if (!chatReg) {
+    WNDCLASSW tc{};
+    tc.lpfnWndProc = chatTranscriptProc;
+    tc.hInstance = g_tray->hInst;
+    tc.hbrBackground = nullptr;
+    tc.lpszClassName = L"VitrineChatTranscriptWnd";
+    tc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassW(&tc);
 
-  SendMessageW(state.hLbl, WM_SETFONT, reinterpret_cast<WPARAM>(state.hFont), TRUE);
-  SendMessageW(state.hEdit, WM_SETFONT, reinterpret_cast<WPARAM>(state.hFont), TRUE);
-  SendMessageW(state.hSend, WM_SETFONT, reinterpret_cast<WPARAM>(state.hFont), TRUE);
-  SendMessageW(state.hCancel, WM_SETFONT, reinterpret_cast<WPARAM>(state.hFont), TRUE);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = liveChatWndProc;
+    wc.hInstance = g_tray->hInst;
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = L"VitrineLiveChatWnd";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassW(&wc);
+    chatReg = true;
+  }
+
+  auto* st = new LiveChatWindowState();
+  refreshThemePalette(st->isDark, st->pal, st->hBgBrush, &st->hSurfaceBrush, true, &st->hEditBrush);
+  applyDarkMenuBarAndContextSupport(st->isDark);
+  std::wstring title = utf8ToWide(g_tray->brandName + " - Live IT Support Chat");
+
+  g_chat = st;
+  HWND hWnd = CreateWindowExW(
+      WS_EX_APPWINDOW,
+      L"VitrineLiveChatWnd",
+      title.c_str(),
+      WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+      CW_USEDEFAULT, CW_USEDEFAULT, 540, 620,
+      nullptr, nullptr, g_tray->hInst, st);
+  if (!hWnd) {
+    if (st->hBgBrush) DeleteObject(st->hBgBrush);
+    if (st->hSurfaceBrush) DeleteObject(st->hSurfaceBrush);
+    if (st->hEditBrush) DeleteObject(st->hEditBrush);
+    g_chat = nullptr;
+    delete st;
+    return;
+  }
+  st->hWnd = hWnd;
+  g_tray->hChatWnd = hWnd;
+
+  applyWindowTitleBarTheme(hWnd, st->isDark);
+  st->hChatIcon = static_cast<HICON>(LoadImageW(g_tray->hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+  if (st->hChatIcon) SendMessageW(hWnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(st->hChatIcon));
+
+  st->hFontTitle = createUiFont(-16, FW_BOLD);
+  st->hFontBody = createUiFont(0, FW_NORMAL);
+  st->hFontSmall = createUiFont(-12, FW_NORMAL);
+
+  std::string hdrText = g_tray->brandName + " Live Support";
+  st->hHeader = CreateWindowW(L"STATIC", utf8ToWide(hdrText).c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+      12, 12, 480, 28, hWnd, nullptr, g_tray->hInst, nullptr);
+  st->hTranscript = CreateWindowExW(0, L"VitrineChatTranscriptWnd", L"",
+      WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP,
+      12, 48, 480, 340, hWnd, reinterpret_cast<HMENU>(ID_CHAT_TRANSCRIPT), g_tray->hInst, nullptr);
+  st->hAttLabel = CreateWindowW(L"STATIC", L"", WS_CHILD | SS_NOPREFIX | SS_PATHELLIPSIS,
+      12, 400, 380, 22, hWnd, reinterpret_cast<HMENU>(ID_CHAT_ATT_LABEL), g_tray->hInst, nullptr);
+  st->hBtnRemoveAtt = CreateWindowW(L"BUTTON", L"Remove", WS_CHILD | BS_OWNERDRAW,
+      400, 398, 76, 26, hWnd, reinterpret_cast<HMENU>(ID_CHAT_REMOVE_ATT), g_tray->hInst, nullptr);
+  st->hBtnAttachFile = CreateWindowW(L"BUTTON", L"Attach File", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+      12, 430, 96, 28, hWnd, reinterpret_cast<HMENU>(ID_CHAT_ATTACH_FILE), g_tray->hInst, nullptr);
+  st->hBtnAttachImg = CreateWindowW(L"BUTTON", L"Attach Image", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+      116, 430, 106, 28, hWnd, reinterpret_cast<HMENU>(ID_CHAT_ATTACH_IMG), g_tray->hInst, nullptr);
+  st->hBtnCapture = CreateWindowW(L"BUTTON", L"Capture Screenshot", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+      230, 430, 138, 28, hWnd, reinterpret_cast<HMENU>(ID_CHAT_CAPTURE_SCREEN), g_tray->hInst, nullptr);
+  st->hEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL,
+      12, 466, 400, 66, hWnd, reinterpret_cast<HMENU>(ID_CHAT_EDIT), g_tray->hInst, nullptr);
+  applyControlTheme(st->hEdit, st->isDark ? L"DarkMode_Explorer" : L"Explorer");
+  st->origEditProc = reinterpret_cast<WNDPROC>(
+      SetWindowLongPtrW(st->hEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(chatComposeEditProc)));
+  st->hSend = CreateWindowW(L"BUTTON", L"Send", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
+      420, 480, 86, 36, hWnd, reinterpret_cast<HMENU>(ID_CHAT_SEND), g_tray->hInst, nullptr);
+
+  SendMessageW(st->hHeader, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFontTitle), TRUE);
+  SendMessageW(st->hAttLabel, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFontSmall), TRUE);
+  SendMessageW(st->hBtnRemoveAtt, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFontSmall), TRUE);
+  SendMessageW(st->hBtnAttachFile, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFontSmall), TRUE);
+  SendMessageW(st->hBtnAttachImg, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFontSmall), TRUE);
+  SendMessageW(st->hBtnCapture, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFontSmall), TRUE);
+  SendMessageW(st->hEdit, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFontBody), TRUE);
+  SendMessageW(st->hSend, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFontBody), TRUE);
+
+  refreshChatWindowFromDisk(st, true);
+  layoutLiveChatWindow(st);
 
   RECT rc{};
-  GetWindowRect(hDlg, &rc);
+  GetWindowRect(hWnd, &rc);
   int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-  SetWindowPos(hDlg, HWND_TOPMOST, (sw - (rc.right - rc.left)) / 2, (sh - (rc.bottom - rc.top)) / 2, 0, 0, SWP_NOSIZE);
-  ShowWindow(hDlg, SW_SHOW);
-  SetForegroundWindow(hDlg);
-  SetFocus(state.hEdit);
+  SetWindowPos(hWnd, HWND_TOP, (sw - (rc.right - rc.left)) / 2, (sh - (rc.bottom - rc.top)) / 2, 0, 0, SWP_NOSIZE);
+  ShowWindow(hWnd, SW_SHOW);
+  if (bringToFront) SetForegroundWindow(hWnd);
+  SetFocus(st->hEdit);
 
-  MSG m{};
-  bool gotQuit = false;
-  while (!state.done) {
-    BOOL gm = GetMessageW(&m, nullptr, 0, 0);
-    if (gm == 0) {
-      gotQuit = true;
-      break;
-    }
-    if (gm < 0) break;
-    if (!IsDialogMessageW(hDlg, &m)) {
-      TranslateMessage(&m);
-      DispatchMessageW(&m);
-    }
-  }
-  if (IsWindow(hDlg)) {
-    SetWindowLongPtrW(hDlg, GWLP_USERDATA, 0);
-    DestroyWindow(hDlg);
-  }
-  if (gotQuit) {
-    PostQuitMessage(static_cast<int>(m.wParam));
-  }
-  if (state.hFont) DeleteObject(state.hFont);
-  if (state.hBgBrush) DeleteObject(state.hBgBrush);
-  if (state.hEditBrush) DeleteObject(state.hEditBrush);
-  if (hChatIcon) DestroyIcon(hChatIcon);
-  g_tray->modalOpen = false;
-  if (!trimAscii(state.submittedText).empty()) {
-    submitSupportChatMessage(state.submittedText);
-  }
+  SetTimer(hWnd, ID_CHAT_POLL_TIMER, 400, nullptr);
+  SetTimer(hWnd, ID_CHAT_TYPING_ANIM_TIMER, 350, nullptr);
+}
+
+static void openSupportChatModal() {
+  openLiveChatWindow(true);
 }
 
 // ============================================================================
@@ -2177,6 +3111,11 @@ static void processTrayInboxFile(const std::wstring& filePath, const std::wstrin
     }
     return;
   }
+  if (ttype == "chat_message" || ttype == "chat") {
+    openLiveChatWindow(true);
+    if (g_chat) refreshChatWindowFromDisk(g_chat, true);
+    return;
+  }
   std::string title = p.getStr("title", "IT Support");
   std::string msg = p.getStr("message", "IT Support Notification");
   if (ttype == "show_notice" || ttype == "reboot_prompt") {
@@ -2197,6 +3136,41 @@ static void processTrayInboxFile(const std::wstring& filePath, const std::wstrin
     return;
   }
   showBalloon(title, msg);
+}
+
+static void pollTrayInboxFiles(const std::wstring& selfDir) {
+  if (!g_tray || g_tray->modalOpen) return;
+  std::wstring inboxDir = getTrayInboxDir(selfDir);
+  if (!isSafeDirectoryNoReparse(inboxDir)) return;
+
+  std::wstring openChatFlag = joinPath(inboxDir, L"open-chat.flag");
+  if (fileExists(openChatFlag)) {
+    DeleteFileW(openChatFlag.c_str());
+    openLiveChatWindow(true);
+  }
+
+  std::wstring legacyInboxPath = joinPath(inboxDir, L"tray-inbox.json");
+  if (fileExists(legacyInboxPath)) {
+    processTrayInboxFile(legacyInboxPath, selfDir);
+  }
+  if (g_tray->modalOpen) return;
+
+  WIN32_FIND_DATAW ffd{};
+  HANDLE hFind = FindFirstFileW(joinPath(inboxDir, L"inbox-*.json").c_str(), &ffd);
+  if (hFind != INVALID_HANDLE_VALUE) {
+    std::vector<std::wstring> files;
+    do {
+      if (!(ffd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        files.push_back(joinPath(inboxDir, ffd.cFileName));
+      }
+    } while (FindNextFileW(hFind, &ffd));
+    FindClose(hFind);
+    std::sort(files.begin(), files.end());
+    for (const auto& fp : files) {
+      if (g_tray->modalOpen) break;
+      processTrayInboxFile(fp, selfDir);
+    }
+  }
 }
 
 static LRESULT CALLBACK mainWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2438,41 +3412,16 @@ static LRESULT CALLBACK mainWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
             applyTrayConfig(false);
           }
         }
-        if (g_tray->modalOpen) {
-          return 0;
-        }
-        std::wstring inboxDir = getTrayInboxDir(selfDir);
-        if (!isSafeDirectoryNoReparse(inboxDir)) {
-          return 0;
-        }
-        std::wstring legacyInboxPath = joinPath(inboxDir, L"tray-inbox.json");
-        if (fileExists(legacyInboxPath)) {
-          processTrayInboxFile(legacyInboxPath, selfDir);
-        }
-        if (g_tray->modalOpen) {
-          return 0;
-        }
-        WIN32_FIND_DATAW ffd{};
-        HANDLE hFind = FindFirstFileW(joinPath(inboxDir, L"inbox-*.json").c_str(), &ffd);
-        if (hFind != INVALID_HANDLE_VALUE) {
-          std::vector<std::wstring> files;
-          do {
-            if (!(ffd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
-              files.push_back(joinPath(inboxDir, ffd.cFileName));
-            }
-          } while (FindNextFileW(hFind, &ffd));
-          FindClose(hFind);
-          std::sort(files.begin(), files.end());
-          for (const auto& fp : files) {
-            if (g_tray->modalOpen) break;
-            processTrayInboxFile(fp, selfDir);
-          }
-        }
+        pollTrayInboxFiles(selfDir);
       }
       return 0;
     }
     case WM_DESTROY:
       if (g_tray) {
+        if (g_tray->hChatWnd && IsWindow(g_tray->hChatWnd)) {
+          DestroyWindow(g_tray->hChatWnd);
+          g_tray->hChatWnd = nullptr;
+        }
         g_tray->iconCancel.cancel();
         if (g_tray->hIconThread) {
           WaitForSingleObject(g_tray->hIconThread, 2000);
@@ -2548,6 +3497,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    if (st.hChatWnd && IsWindow(st.hChatWnd) && IsDialogMessageW(st.hChatWnd, &msg)) {
+      continue;
+    }
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }

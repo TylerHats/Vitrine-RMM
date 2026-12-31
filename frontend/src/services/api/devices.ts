@@ -16,13 +16,17 @@ import type {
   TelemetryHistoryResponse,
   DeviceHardwareDetails,
   DeviceQueryRequest,
-  DeviceFilterOptions
+  DeviceFilterOptions,
+  JitEligibleUser
 } from '../../types/index.js';
 import { API_BASE, requestJson, requestBackgroundToolJson, getStoredSessionToken, setStoredSessionToken } from './client.js';
 import { IncrementalSha256 } from './sha256.js';
 
-export async function fetchDevices(): Promise<Device[]> {
-  return requestJson<Device[]>('/devices');
+export const MAX_CHUNKED_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
+
+export async function fetchDevices(options?: { includeUnattemptedMigrations?: boolean }): Promise<Device[]> {
+  const qs = options?.includeUnattemptedMigrations ? '?includeUnattemptedMigrations=true' : '';
+  return requestJson<Device[]>(`/devices${qs}`);
 }
 
 export async function fetchDeviceFilterOptions(): Promise<DeviceFilterOptions> {
@@ -453,10 +457,10 @@ export async function sendChatMessage(
   message: string,
   sender?: string,
   senderRole: 'technician' | 'end_user' = 'technician'
-): Promise<{ success: boolean; id?: string; timestamp?: string }> {
+): Promise<{ success: boolean; id?: string; timestamp?: string; message?: ChatMessage }> {
   const res = await requestJson<{
     success?: boolean;
-    message?: { id?: string; created_at?: string };
+    message?: ChatMessage;
   }>(`/devices/${encodeURIComponent(deviceId)}/chat`, {
     method: 'POST',
     body: JSON.stringify({ message, sender, sender_role: senderRole }),
@@ -465,7 +469,86 @@ export async function sendChatMessage(
   return {
     success: Boolean(res.success),
     id: res.message?.id,
-    timestamp: res.message?.created_at
+    timestamp: res.message?.created_at,
+    message: res.message
+  };
+}
+
+export async function sendChatTyping(
+  deviceId: string,
+  isTyping: boolean
+): Promise<{ success: boolean; error?: string }> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/chat/typing`, {
+    method: 'POST',
+    body: JSON.stringify({ isTyping }),
+    returnErrorPayload: true,
+    suppressAuthEvent: true
+  });
+}
+
+export function getChatAttachmentUrl(deviceId: string, attId: string): string {
+  return `${API_BASE}/devices/${encodeURIComponent(deviceId)}/chat/attachments/${encodeURIComponent(attId)}`;
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(parts.join(''));
+}
+
+export async function uploadChatAttachment(
+  deviceId: string,
+  file: File,
+  options?: {
+    message?: string;
+    sender?: string;
+    kind?: 'image' | 'file' | 'screenshot';
+  }
+): Promise<{
+  success: boolean;
+  message?: ChatMessage;
+  id?: string;
+  timestamp?: string;
+  error?: string;
+}> {
+  const maxChatAttachmentBytes = 25 * 1024 * 1024;
+  if (file.size <= 0) {
+    return { success: false, error: 'Cannot send an empty (0-byte) attachment.' };
+  }
+  if (file.size > maxChatAttachmentBytes) {
+    return { success: false, error: 'Attachment exceeds the 25 MiB live chat limit.' };
+  }
+  const buf = await file.arrayBuffer();
+  const base64Data = arrayBufferToBase64(buf);
+  const inferredKind: 'image' | 'file' | 'screenshot' =
+    options?.kind || (file.type && file.type.startsWith('image/') ? 'image' : 'file');
+  const res = await requestJson<{
+    success?: boolean;
+    message?: ChatMessage;
+    error?: string;
+  }>(`/devices/${encodeURIComponent(deviceId)}/chat/upload`, {
+    method: 'POST',
+    body: JSON.stringify({
+      filename: file.name,
+      mimeType: file.type || 'application/octet-stream',
+      size: file.size,
+      kind: inferredKind,
+      message: options?.message || '',
+      sender: options?.sender,
+      base64Data
+    }),
+    returnErrorPayload: true
+  });
+  return {
+    success: Boolean(res.success),
+    message: res.message,
+    id: res.message?.id,
+    timestamp: res.message?.created_at,
+    error: res.error
   };
 }
 
@@ -517,6 +600,22 @@ export async function acknowledgeHardwareDrift(
 
 export async function fetchNetworkHistory(deviceId: string): Promise<NetworkHistoryItem[]> {
   return requestJson<NetworkHistoryItem[]>(`/devices/${encodeURIComponent(deviceId)}/network-history`);
+}
+
+export async function classifyNetworkHistory(
+  deviceId: string,
+  nhId: string,
+  status: 'approved' | 'rejected' | 'unrated',
+  rememberRule?: boolean
+): Promise<{ success: boolean; item?: NetworkHistoryItem; error?: string }> {
+  return requestJson(
+    `/devices/${encodeURIComponent(deviceId)}/network-history/${encodeURIComponent(nhId)}/classification`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ status, ...(rememberRule !== undefined ? { rememberRule } : {}) }),
+      returnErrorPayload: true
+    }
+  );
 }
 
 export async function fetchDeviceSoftware(deviceId: string): Promise<SoftwareItem[]> {
@@ -614,22 +713,43 @@ export async function wakeDeviceOnLan(
 
 export async function enableDeviceWakeOnLan(id: string): Promise<{
   success: boolean;
+  queued?: boolean;
+  taskId?: string;
+  wol_status?: string;
   actionsApplied?: string[];
   currentStatus?: string;
   error?: string;
 }> {
-  const res = await requestJson<{ success?: boolean; wol_status?: string; error?: string }>(
-    `/devices/${encodeURIComponent(id)}/enable-wol`,
-    {
+  const res = await requestJson<{
+    success?: boolean;
+    queued?: boolean;
+    taskId?: string;
+    wol_status?: string;
+    error?: string;
+  }>(`/devices/${encodeURIComponent(id)}/enable-wol`, {
     method: 'POST',
+    body: JSON.stringify({}),
     returnErrorPayload: true
   });
   return {
     success: Boolean(res.success),
-    actionsApplied: ['Enabled NIC Magic Packet Wake', 'Configured OS Power Policy'],
-    currentStatus: res.wol_status || 'Enabled',
+    queued: Boolean(res.queued),
+    taskId: res.taskId,
+    wol_status: res.wol_status,
+    actionsApplied: ['Queued Wake-on-LAN NIC & BIOS Configuration'],
+    currentStatus: res.wol_status || (res.queued ? 'pending' : 'configured'),
     error: res.error
   };
+}
+
+export async function cancelEnableDeviceWakeOnLan(
+  deviceId: string,
+  taskId: string
+): Promise<{ success: boolean; wol_status?: string; error?: string }> {
+  return requestJson(
+    `/devices/${encodeURIComponent(deviceId)}/enable-wol/${encodeURIComponent(taskId)}`,
+    { method: 'DELETE', returnErrorPayload: true }
+  );
 }
 
 export async function provisionDeviceAmt(id: string): Promise<{
@@ -1118,6 +1238,7 @@ export async function downloadFileChunked(
   const url = getChunkedFileDownloadUrl(deviceId, filePath);
   const res = await fetch(url, {
     credentials: 'include',
+    cache: 'no-store',
     headers: buildAuthHeaders(),
     signal: options?.signal
   });
@@ -1358,6 +1479,7 @@ export async function uploadFileChunked(
           {
             method: 'POST',
             credentials: 'include',
+            cache: 'no-store',
             signal,
             headers: buildAuthHeaders({
               'Content-Type': 'application/octet-stream',
@@ -1598,6 +1720,27 @@ export async function runDeviceDeepTelemetryScan(deviceId: string): Promise<{
   });
 }
 
+export async function refreshDeviceLiveTelemetry(deviceId: string): Promise<{
+  success: boolean;
+  device?: Device;
+  hardware?: DeviceHardwareDetails;
+  extendedTelemetry?: {
+    hasOsProductKey: boolean;
+    smartDetails: Array<Record<string, unknown>>;
+    avProducts: Array<Record<string, unknown>>;
+    oemDrivers: Array<Record<string, unknown>>;
+    pendingRebootReasons: string[];
+  };
+  software?: SoftwareItem[];
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/telemetry/live-refresh`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+    returnErrorPayload: true
+  });
+}
+
 export async function fetchDeviceExtendedTelemetry(deviceId: string): Promise<{
   hasOsProductKey: boolean;
   smartDetails: Array<Record<string, unknown>>;
@@ -1730,6 +1873,26 @@ export async function scanDeviceCis(deviceId: string): Promise<{
   return requestJson(`/devices/${encodeURIComponent(deviceId)}/cis/scan`, {
     method: 'POST',
     body: '{}',
+    returnErrorPayload: true
+  });
+}
+
+export async function clearDeviceCis(deviceId: string): Promise<{
+  success: boolean;
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/cis`, {
+    method: 'DELETE',
+    returnErrorPayload: true
+  });
+}
+
+export async function fetchJitEligibleUsers(deviceId: string): Promise<{
+  success?: boolean;
+  users: JitEligibleUser[];
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/jit/eligible-users`, {
     returnErrorPayload: true
   });
 }

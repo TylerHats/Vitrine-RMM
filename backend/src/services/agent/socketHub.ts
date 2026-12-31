@@ -28,8 +28,27 @@ const WSS_CHECKIN_WINDOW_MS = 60_000;
 const WSS_CHECKIN_MAX_PER_WINDOW = 12;
 const WSS_CHAT_WINDOW_MS = 60_000;
 const WSS_CHAT_MAX_PER_WINDOW = 30;
+const WSS_TYPING_WINDOW_MS = 60_000;
+const WSS_TYPING_MAX_PER_WINDOW = 300;
 const WSS_AUTH_FAIL_WINDOW_MS = 60_000;
 const WSS_AUTH_FAIL_MAX_PER_IP = 25;
+
+export interface ChatAttachmentMeta {
+  id?: string;
+  name: string;
+  mime: string;
+  size: number;
+  kind: 'image' | 'file' | 'screenshot' | string;
+  url?: string;
+}
+
+export interface ChatTypingPreviewState {
+  deviceId: string;
+  sender: string;
+  text: string;
+  active: boolean;
+  ts: number;
+}
 
 export interface NativeFileItem {
   name: string;
@@ -193,7 +212,10 @@ export class AgentSocketHub {
   private activePtys = new Map<string, ActivePtyWaiter>();
   private wssCheckinRate = new Map<string, { windowStart: number; count: number }>();
   private wssChatRate = new Map<string, { windowStart: number; count: number }>();
+  private wssTypingRate = new Map<string, { windowStart: number; count: number }>();
   private wssAuthFailRate = new Map<string, { windowStart: number; count: number }>();
+  private telemetrySubscribers = new Map<string, Set<any>>();
+  private latestTypingPreview = new Map<string, ChatTypingPreviewState>();
   private heartbeatTimer: ReturnType<typeof setInterval>;
 
   private isWindowRateLimited(
@@ -527,17 +549,33 @@ export class AgentSocketHub {
 
       const unreadChats = db
         .prepare(
-          "SELECT id, sender, message, created_at FROM chat_messages WHERE device_id = ? AND sender_role = 'technician' AND read_status = 0 ORDER BY created_at ASC LIMIT 10"
+          `SELECT id, sender, message, created_at,
+                  attachment_name, attachment_mime, attachment_size, attachment_kind
+           FROM chat_messages
+           WHERE device_id = ? AND sender_role = 'technician' AND read_status = 0
+           ORDER BY created_at ASC LIMIT 10`
         )
         .all(deviceId) as any[];
       if (unreadChats.length > 0) {
         const sentIds: string[] = [];
         for (const ch of unreadChats) {
+          const attachment: ChatAttachmentMeta | undefined = ch.attachment_name
+            ? {
+                id: ch.id,
+                name: String(ch.attachment_name),
+                mime: String(ch.attachment_mime || 'application/octet-stream'),
+                size: Number(ch.attachment_size || 0),
+                kind: (ch.attachment_kind || 'file') as ChatAttachmentMeta['kind'],
+                url: `/api/devices/${encodeURIComponent(deviceId)}/chat/attachments/${encodeURIComponent(ch.id)}`
+              }
+            : undefined;
           const ok = this.sendJson(sess.socket, {
             type: 'chat',
             id: ch.id,
             sender: ch.sender || 'IT Support',
-            message: ch.message || ''
+            message: ch.message || '',
+            createdAt: ch.created_at || new Date().toISOString(),
+            ...(attachment ? { attachment } : {})
           });
           if (ok && ch.id) {
             sentIds.push(ch.id);
@@ -1324,12 +1362,56 @@ export class AgentSocketHub {
           }
           const text = String(msg.message || '').trim().slice(0, 2000);
           const sender = String(msg.sender || 'Desktop User').trim().slice(0, 64) || 'Desktop User';
-          if (text) {
+          const rawAtt = msg.attachment && typeof msg.attachment === 'object' ? msg.attachment : null;
+          const attName = rawAtt?.name ? String(rawAtt.name).trim().slice(0, 255) : '';
+          const attMime = rawAtt?.mime ? String(rawAtt.mime).trim().slice(0, 128) : 'application/octet-stream';
+          const attSize = rawAtt?.size !== undefined && Number.isFinite(Number(rawAtt.size)) ? Math.max(0, Math.floor(Number(rawAtt.size))) : null;
+          const attKindRaw = rawAtt?.kind ? String(rawAtt.kind).trim().toLowerCase() : '';
+          const attKind = attKindRaw === 'image' || attKindRaw === 'screenshot' || attKindRaw === 'file' ? attKindRaw : null;
+
+          if (text || attName) {
+            const chatId =
+              typeof msg.id === 'string' && /^chat-[a-zA-Z0-9_-]{4,40}$/.test(msg.id.trim())
+                ? msg.id.trim()
+                : `chat-${crypto.randomUUID().slice(0, 8)}`;
             try {
               db.prepare(
-                `INSERT INTO chat_messages (id, device_id, sender, sender_role, message, read_status)
-                 VALUES (?, ?, ?, 'end_user', ?, 0)`
-              ).run(`chat-${crypto.randomUUID().slice(0, 8)}`, dev.id, sender, text);
+                `INSERT INTO chat_messages (
+                   id, device_id, sender, sender_role, message, read_status,
+                   attachment_name, attachment_mime, attachment_size, attachment_kind
+                 ) VALUES (?, ?, ?, 'end_user', ?, 0, ?, ?, ?, ?)`
+              ).run(
+                chatId,
+                dev.id,
+                sender,
+                text,
+                attName || null,
+                attName ? attMime : null,
+                attName ? attSize : null,
+                attName ? attKind || 'file' : null
+              );
+              const inserted = db.prepare('SELECT * FROM chat_messages WHERE id = ?').get(chatId) as any;
+              this.broadcastChatTypingPreview(dev.id, { sender, text: '', active: false });
+              this.broadcastChatMessage(
+                dev.id,
+                inserted || {
+                  id: chatId,
+                  device_id: dev.id,
+                  sender,
+                  sender_role: 'end_user',
+                  message: text,
+                  read_status: 0,
+                  created_at: new Date().toISOString(),
+                  ...(attName
+                    ? {
+                        attachment_name: attName,
+                        attachment_mime: attMime,
+                        attachment_size: attSize,
+                        attachment_kind: attKind || 'file'
+                      }
+                    : {})
+                }
+              );
               db.prepare(
                 `INSERT INTO notifications (id, tenant_id, type, title, message, severity, is_read)
                  VALUES (?, ?, 'endpoint_chat', ?, ?, 'info', 0)`
@@ -1337,9 +1419,35 @@ export class AgentSocketHub {
                 `notif-chat-${crypto.randomUUID().slice(0, 8)}`,
                 dev.tenant_id || null,
                 `End-User Chat from ${dev.hostname || dev.id}`,
-                text.slice(0, 200)
+                (text || `Sent attachment: ${attName}`).slice(0, 200)
               );
             } catch {}
+          }
+          return;
+        }
+
+        if (msgType === 'chat_typing' || msgType === 'chat_typing_preview') {
+          if (this.isWindowRateLimited(this.wssTypingRate, dev.id, WSS_TYPING_WINDOW_MS, WSS_TYPING_MAX_PER_WINDOW)) {
+            return;
+          }
+          const sender = String(msg.sender || 'Desktop User').trim().slice(0, 64) || 'Desktop User';
+          const hasText = typeof msg.text === 'string';
+          const text = hasText ? msg.text.slice(0, 2000) : '';
+          const active = msg.active !== undefined ? Boolean(msg.active) : Boolean(msg.isTyping ?? text.length > 0);
+          if (msgType === 'chat_typing_preview') {
+            this.broadcastChatTypingPreview(dev.id, { sender, text, active });
+          } else {
+            // chat_typing without explicit text must never clobber an active live typing preview
+            if (!active) {
+              this.broadcastChatTypingPreview(dev.id, { sender, text: '', active: false });
+            } else if (hasText) {
+              this.broadcastChatTypingPreview(dev.id, { sender, text, active: true });
+            } else {
+              const existing = this.getLatestChatTypingPreview(dev.id);
+              if (!existing || !existing.active || !existing.text) {
+                this.broadcastChatTypingPreview(dev.id, { sender, text: '', active: true });
+              }
+            }
           }
           return;
         }
@@ -1353,8 +1461,8 @@ export class AgentSocketHub {
       type: 'welcome',
       deviceId: dev.id,
       serverVersion: APP_VERSION,
-      protocolVersion: 2,
-      supportedProtocolVersions: [1, 2],
+      protocolVersion: 3,
+      supportedProtocolVersions: [1, 2, 3],
       minSupportedAgentVersion: '2.4.0',
       serverTime: new Date().toISOString(),
       heartbeatSec: 25
@@ -1865,7 +1973,13 @@ export class AgentSocketHub {
 
   public pushChatIfConnected(
     deviceId: string,
-    chat: { id?: string; sender: string; message: string }
+    chat: {
+      id?: string;
+      sender: string;
+      message: string;
+      createdAt?: string;
+      attachment?: ChatAttachmentMeta;
+    }
   ): boolean {
     const sess = this.sessions.get(deviceId);
     if (!sess || sess.socket.readyState !== 1) return false;
@@ -1873,8 +1987,118 @@ export class AgentSocketHub {
       type: 'chat',
       id: chat.id || `chat-${crypto.randomUUID().slice(0, 8)}`,
       sender: chat.sender || 'IT Support',
-      message: chat.message
+      message: chat.message,
+      ...(chat.createdAt ? { createdAt: chat.createdAt } : {}),
+      ...(chat.attachment ? { attachment: chat.attachment } : {})
     });
+  }
+
+  public sendChatTypingToAgent(deviceId: string, isTyping: boolean, sender?: string): boolean {
+    const sess = this.sessions.get(deviceId);
+    if (!sess || sess.socket.readyState !== 1) return false;
+    return this.sendJson(sess.socket, {
+      type: 'chat_typing',
+      senderRole: 'technician',
+      isTyping: Boolean(isTyping),
+      ...(sender ? { sender: String(sender).slice(0, 64) } : {})
+    });
+  }
+
+  public registerTelemetrySubscriber(deviceId: string, socket: any): void {
+    if (!deviceId || !socket) return;
+    let set = this.telemetrySubscribers.get(deviceId);
+    if (!set) {
+      set = new Set<any>();
+      this.telemetrySubscribers.set(deviceId, set);
+    }
+    set.add(socket);
+    const preview = this.getLatestChatTypingPreview(deviceId);
+    if (preview && preview.active && socket.readyState === 1) {
+      this.sendJson(socket, {
+        type: 'chat_typing_preview',
+        ...preview
+      });
+    }
+  }
+
+  public unregisterTelemetrySubscriber(deviceId: string, socket: any): void {
+    const set = this.telemetrySubscribers.get(deviceId);
+    if (!set) return;
+    set.delete(socket);
+    if (set.size === 0) {
+      this.telemetrySubscribers.delete(deviceId);
+    }
+  }
+
+  private broadcastToTelemetrySubscribers(deviceId: string, payload: Record<string, any>): number {
+    const set = this.telemetrySubscribers.get(deviceId);
+    if (!set || set.size === 0) return 0;
+    const serialized = JSON.stringify(payload);
+    let sent = 0;
+    for (const sock of Array.from(set)) {
+      if (!sock || sock.readyState !== 1) {
+        if (!sock || sock.readyState >= 2) {
+          set.delete(sock);
+        }
+        continue;
+      }
+      try {
+        sock.send(serialized);
+        sent += 1;
+      } catch {
+        set.delete(sock);
+      }
+    }
+    if (set.size === 0) {
+      this.telemetrySubscribers.delete(deviceId);
+    }
+    return sent;
+  }
+
+  public broadcastChatMessage(deviceId: string, message: Record<string, any>): number {
+    return this.broadcastToTelemetrySubscribers(deviceId, {
+      type: 'chat_message',
+      deviceId,
+      message
+    });
+  }
+
+  public broadcastChatTypingPreview(
+    deviceId: string,
+    preview: { sender: string; text: string; active: boolean; ts?: number }
+  ): number {
+    const now = Date.now();
+    const state: ChatTypingPreviewState = {
+      deviceId,
+      sender: String(preview.sender || 'Desktop User').slice(0, 64),
+      text: String(preview.text || '').slice(0, 2000),
+      active: Boolean(preview.active),
+      ts: preview.ts ?? now
+    };
+    if (state.active) {
+      if (this.latestTypingPreview.size > 4096) {
+        for (const [k, v] of this.latestTypingPreview.entries()) {
+          if (now - v.ts > 30_000) this.latestTypingPreview.delete(k);
+        }
+      }
+      this.latestTypingPreview.set(deviceId, state);
+    } else {
+      this.latestTypingPreview.delete(deviceId);
+    }
+    return this.broadcastToTelemetrySubscribers(deviceId, {
+      type: 'chat_typing_preview',
+      ...state
+    });
+  }
+
+  public getLatestChatTypingPreview(deviceId: string): ChatTypingPreviewState | null {
+    const state = this.latestTypingPreview.get(deviceId);
+    if (!state) return null;
+    if (Date.now() - state.ts > 15_000) {
+      this.latestTypingPreview.delete(deviceId);
+      return null;
+    }
+    return state;
   }
 
   /**

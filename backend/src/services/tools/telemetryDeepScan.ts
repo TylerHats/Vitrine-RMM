@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { db } from '../../db/index.js';
-import { executeOnDevice } from '../agent/deviceExecutor.js';
+import { executeOnDevice, deviceExecutor } from '../agent/deviceExecutor.js';
+import { evaluateSoftwarePatchAndUninstall } from '../agent/checkinProcessor.js';
 import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGenerator.js';
 import { encryptVaultSecret } from '../vault/index.js';
 import { extractJsonBetweenMarkers } from './deviceTools.js';
@@ -29,6 +30,10 @@ export async function runDeepHardwareAndPackageScan(dev: any): Promise<DeepScanR
 
   const cmd = isWin
     ? `
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $out = @{}
 # 1. OS Product Key (OA3x OEM + DigitalProductId fallback)
 $pk = ''
@@ -65,18 +70,21 @@ $out.osProductKey = [string]$pk
 $smartList = @()
 try {
   Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
-    $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+    $rel = $null
+    try { $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue } catch {}
+    $szGb = 0.0
+    try { if ($_.Size) { $szGb = [math]::Round(([double]$_.Size / 1GB), 1) } } catch {}
     $smartList += @{
       model = [string]$_.FriendlyName
       mediaType = [string]$_.MediaType
       busType = [string]$_.BusType
       health = [string]$_.HealthStatus
-      sizeGb = [math]::Round(($_.Size / 1GB), 1)
-      temperatureC = if ($rel) { $rel.Temperature } else { $null }
-      wearPct = if ($rel) { $rel.Wear } else { $null }
-      powerOnHours = if ($rel) { $rel.PowerOnHours } else { $null }
-      readErrors = if ($rel) { $rel.ReadErrorsTotal } else { $null }
-      writeErrors = if ($rel) { $rel.WriteErrorsTotal } else { $null }
+      sizeGb = $szGb
+      temperatureC = if ($rel -and $rel.Temperature -ne $null) { [int]$rel.Temperature } else { $null }
+      wearPct = if ($rel -and $rel.Wear -ne $null) { [int]$rel.Wear } else { $null }
+      powerOnHours = if ($rel -and $rel.PowerOnHours -ne $null) { [long]$rel.PowerOnHours } else { $null }
+      readErrors = if ($rel -and $rel.ReadErrorsTotal -ne $null) { [long]$rel.ReadErrorsTotal } else { $null }
+      writeErrors = if ($rel -and $rel.WriteErrorsTotal -ne $null) { [long]$rel.WriteErrorsTotal } else { $null }
     }
   }
 } catch {}
@@ -88,11 +96,19 @@ try {
   $drvList = @(Get-CimInstance Win32_PnPSignedDriver -ErrorAction SilentlyContinue |
     Where-Object { $_.DeviceName -and $_.DriverProviderName -and $_.DriverProviderName -ne 'Microsoft' } |
     Select-Object -First 80 | ForEach-Object {
+      $dStr = ''
+      try {
+        if ($_.DriverDate -is [datetime]) { $dStr = $_.DriverDate.ToString('yyyy-MM-dd') }
+        elseif ($_.DriverDate) {
+          $rawD = [string]$_.DriverDate
+          $dStr = if ($rawD.Length -ge 10) { $rawD.Substring(0, 10) } else { $rawD }
+        }
+      } catch {}
       @{
         device = [string]$_.DeviceName
         provider = [string]$_.DriverProviderName
         version = [string]$_.DriverVersion
-        date = if ($_.DriverDate) { $_.DriverDate.ToString('yyyy-MM-dd') } else { '' }
+        date = $dStr
         deviceClass = [string]$_.DeviceClass
       }
     })
@@ -118,9 +134,11 @@ $out.rebootReasons = $reasons
 $avList = @()
 try {
   Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue | ForEach-Object {
-    $enabled = (($_.productState -band 0x1000) -ne 0)
-    $upToDate = (($_.productState -band 0x10) -eq 0)
-    $avList += @{ name = [string]$_.displayName; enabled = $enabled; upToDate = $upToDate; stateHex = ('0x{0:X}' -f $_.productState) }
+    $psVal = 0
+    try { $psVal = [int]$_.productState } catch {}
+    $enabled = (($psVal -band 0x1000) -ne 0)
+    $upToDate = (($psVal -band 0x10) -eq 0)
+    $avList += @{ name = [string]$_.displayName; enabled = $enabled; upToDate = $upToDate; stateHex = ('0x{0:X}' -f $psVal) }
   }
 } catch {}
 try {
@@ -137,7 +155,40 @@ try {
 } catch {}
 $out.avProducts = $avList
 
-# 6. Packages + Silent Uninstall Strings
+# 6. Packages + Silent Uninstall Detection + Winget Available Updates
+$wingetUpgrades = @{}
+$wingetInstalled = @{}
+try {
+  $wgCmd = Get-Command winget -ErrorAction SilentlyContinue
+  if (-not $wgCmd) {
+    $wgCand = Get-ChildItem 'C:\\Program Files\\WindowsApps\\Microsoft.DesktopAppInstaller_*\\winget.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($wgCand) { $wgCmd = $wgCand }
+  }
+  if ($wgCmd) {
+    $wgExe = if ($wgCmd.Source) { $wgCmd.Source } else { $wgCmd.FullName }
+    $wgList = & $wgExe list --accept-source-agreements --disable-interactivity 2>$null
+    foreach ($ln in @($wgList)) {
+      if ($ln -match '^(.+?)\s{2,}([A-Za-z0-9._-]+\.[A-Za-z0-9._-]+)\s+([^\s]+)(?:\s+([^\s]+))?') {
+        $wName = $matches[1].Trim().ToLower()
+        $wId = $matches[2].Trim()
+        if ($wName) { $wingetInstalled[$wName] = $wId }
+      }
+    }
+    $wgOut = & $wgExe upgrade --accept-source-agreements --disable-interactivity 2>$null
+    foreach ($ln in @($wgOut)) {
+      if ($ln -match '^(.+?)\s{2,}([A-Za-z0-9._-]+\.[A-Za-z0-9._-]+)\s+([^\s]+)\s+([^\s]+)\s+winget') {
+        $uName = $matches[1].Trim().ToLower()
+        $uId = $matches[2].Trim()
+        $uAvail = $matches[4].Trim()
+        if ($uName -and $uAvail) {
+          $wingetUpgrades[$uName] = @{ id = $uId; availableVersion = $uAvail }
+          $wingetUpgrades[$uId.ToLower()] = @{ id = $uId; availableVersion = $uAvail }
+        }
+      }
+    }
+  }
+} catch {}
+
 $pkgs = @()
 $regPaths = @(
   'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
@@ -145,14 +196,38 @@ $regPaths = @(
 )
 foreach ($rp in $regPaths) {
   Get-ItemProperty $rp -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } | ForEach-Object {
-    $u = if ($_.QuietUninstallString) { [string]$_.QuietUninstallString } elseif ($_.UninstallString) { [string]$_.UninstallString } else { '' }
-    $pm = if ($u -match 'msiexec') { 'msi' } else { 'win32' }
+    $dName = ([string]$_.DisplayName -replace '[\\x00-\\x1F]', '').Trim()
+    if (-not $dName) { return }
+    $qUninst = if ($_.QuietUninstallString) { ([string]$_.QuietUninstallString -replace '[\\x00-\\x1F]', '').Trim() } else { '' }
+    $rUninst = if ($_.UninstallString) { ([string]$_.UninstallString -replace '[\\x00-\\x1F]', '').Trim() } else { '' }
+    $u = if ($qUninst) { $qUninst } else { $rUninst }
+    $hasMsi = ($u -match '\\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\}' -or $u -match '(?i)msiexec')
+    $hasSilentFlag = ($u -match '(?i)(?:^|\\s)(\\/S|\\/SILENT|\\/VERYSILENT|\\/qn|\\/quiet|-s|--silent|--quiet)(?=\\s|$)')
+    $wgId = $null
+    $availVer = $null
+    $uProv = $null
+    $dKey = $dName.ToLower()
+    if ($wingetUpgrades.ContainsKey($dKey)) {
+      $wgId = $wingetUpgrades[$dKey].id
+      $availVer = $wingetUpgrades[$dKey].availableVersion
+      $uProv = 'winget'
+    } elseif ($wingetInstalled.ContainsKey($dKey)) {
+      $wgId = $wingetInstalled[$dKey]
+      $uProv = 'winget'
+    }
+    $pm = if ($uProv) { $uProv } elseif ($hasMsi) { 'msi' } else { 'win32' }
+    $silentOk = [bool]($qUninst -or $hasMsi -or $hasSilentFlag -or ($uProv -eq 'winget'))
     $pkgs += @{
-      name = [string]$_.DisplayName
-      version = [string]($_.DisplayVersion)
-      publisher = [string]($_.Publisher)
+      name = $dName
+      version = ([string]$_.DisplayVersion -replace '[\\x00-\\x1F]', '').Trim()
+      publisher = ([string]$_.Publisher -replace '[\\x00-\\x1F]', '').Trim()
       packageManager = $pm
       uninstallCommand = $u
+      quietUninstallString = $qUninst
+      silentUninstallSupported = $silentOk
+      availableVersion = $availVer
+      updateProvider = $uProv
+      wingetId = $wgId
     }
   }
 }
@@ -226,10 +301,30 @@ try:
 except Exception: pass
 try:
   if os.path.exists("/opt/homebrew/bin/brew") or os.path.exists("/usr/local/bin/brew"):
+    outdated = {}
+    try:
+      bo = json.loads(subprocess.check_output(["brew", "outdated", "--json=v2"], stderr=subprocess.DEVNULL, text=True))
+      for f in bo.get("formulae", []):
+        if f.get("name") and f.get("current_version"):
+          outdated[f["name"]] = str(f["current_version"])
+      for c in bo.get("casks", []):
+        if c.get("name") and c.get("current_version"):
+          outdated[c["name"]] = str(c["current_version"])
+    except Exception: pass
     bw = subprocess.check_output(["brew", "list", "--versions"], stderr=subprocess.DEVNULL, text=True)
     for l in bw.splitlines():
       p = l.split()
-      if p: out["packages"].append({"name": p[0], "version": p[1] if len(p)>1 else "", "publisher": "Homebrew", "packageManager": "brew", "uninstallCommand": f"brew uninstall {p[0]}"})
+      if p:
+        out["packages"].append({
+          "name": p[0],
+          "version": p[1] if len(p)>1 else "",
+          "publisher": "Homebrew",
+          "packageManager": "brew",
+          "uninstallCommand": f"brew uninstall {p[0]}",
+          "availableVersion": outdated.get(p[0]),
+          "updateProvider": "brew",
+          "silentUninstallSupported": True
+        })
   if os.path.exists("/Applications"):
     for app_name in sorted(os.listdir("/Applications")):
       if app_name.endswith(".app"):
@@ -328,13 +423,32 @@ for svc, nm in [("mdatp","Microsoft Defender"),("falcon-sensor","CrowdStrike Fal
   if subprocess.call(["systemctl", "is-active", "--quiet", svc]) == 0:
     out["avProducts"].append({"name": nm, "enabled": True, "upToDate": True})
 if shutil.which("dpkg-query"):
+  apt_avail = {}
+  try:
+    au = subprocess.check_output(["apt", "list", "--upgradable"], stderr=subprocess.DEVNULL, text=True)
+    for l in au.splitlines():
+      if "/" in l and "[" in l:
+        pkg_n = l.split("/", 1)[0].strip()
+        rest = l.split(None, 2)
+        if len(rest) >= 2 and pkg_n:
+          apt_avail[pkg_n] = rest[1].strip()
+  except Exception: pass
   try:
     dq = subprocess.check_output(["dpkg-query", "-W", "-f=\${Package}\\t\${Version}\\t\${Maintainer}\\t\${source:Package}\\t\${source:Version}\\n"], stderr=subprocess.DEVNULL, text=True)
     for l in dq.splitlines()[:2000]:
       c = l.split("\\t")
-      if len(c) >= 2: out["packages"].append({"name": c[0], "version": c[1], "publisher": c[2] if len(c)>2 else "apt", "packageManager": "apt", "uninstallCommand": f"DEBIAN_FRONTEND=noninteractive apt-get remove -y {c[0]}", "sourceName": c[3] if len(c)>3 else "", "sourceVersion": c[4] if len(c)>4 else ""})
+      if len(c) >= 2: out["packages"].append({"name": c[0], "version": c[1], "publisher": c[2] if len(c)>2 else "apt", "packageManager": "apt", "uninstallCommand": f"DEBIAN_FRONTEND=noninteractive apt-get remove -y {c[0]}", "sourceName": c[3] if len(c)>3 else "", "sourceVersion": c[4] if len(c)>4 else "", "availableVersion": apt_avail.get(c[0]), "updateProvider": "apt", "silentUninstallSupported": True})
   except Exception: pass
 elif shutil.which("rpm"):
+  dnf_avail = {}
+  if shutil.which("dnf"):
+    try:
+      du = subprocess.run(["dnf", "-q", "check-update"], capture_output=True, text=True, timeout=15)
+      for l in (du.stdout or "").splitlines():
+        p = l.split()
+        if len(p) >= 2 and "." in p[0]:
+          dnf_avail[p[0].rsplit(".", 1)[0]] = p[1]
+    except Exception: pass
   try:
     rq = subprocess.check_output(["rpm", "-qa", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{VENDOR}\\t%{EPOCH}\\n"], stderr=subprocess.DEVNULL, text=True)
     for l in rq.splitlines()[:2000]:
@@ -342,7 +456,7 @@ elif shutil.which("rpm"):
       if len(c) >= 2:
         ep = c[3].strip() if len(c)>3 else ""
         evr = (ep + ":" + c[1]) if ep and ep != "(none)" and ep != "0" else c[1]
-        out["packages"].append({"name": c[0], "version": c[1], "publisher": c[2] if len(c)>2 else "dnf", "packageManager": "dnf", "uninstallCommand": f"dnf remove -y {c[0]}", "sourceVersion": evr})
+        out["packages"].append({"name": c[0], "version": c[1], "publisher": c[2] if len(c)>2 else "dnf", "packageManager": "dnf", "uninstallCommand": f"dnf remove -y {c[0]}", "sourceVersion": evr, "availableVersion": dnf_avail.get(c[0]), "updateProvider": "dnf", "silentUninstallSupported": True})
   except Exception: pass
 elif os.path.exists("/lib/apk/db/installed"):
   try:
@@ -469,13 +583,36 @@ PY`;
           cve_checked_at = CASE WHEN version IS @ver AND COALESCE(source_name, '') = COALESCE(@src, '')
                                  AND COALESCE(source_version, '') = COALESCE(@srcVer, '')
                                 THEN cve_checked_at ELSE NULL END,
+          cve_count = CASE WHEN version IS @ver AND COALESCE(source_name, '') = COALESCE(@src, '')
+                            AND COALESCE(source_version, '') = COALESCE(@srcVer, '')
+                           THEN cve_count ELSE 0 END,
+          highest_cvss = CASE WHEN version IS @ver AND COALESCE(source_name, '') = COALESCE(@src, '')
+                               AND COALESCE(source_version, '') = COALESCE(@srcVer, '')
+                              THEN highest_cvss ELSE 0.0 END,
+          cve_list_json = CASE WHEN version IS @ver AND COALESCE(source_name, '') = COALESCE(@src, '')
+                                AND COALESCE(source_version, '') = COALESCE(@srcVer, '')
+                               THEN cve_list_json ELSE '[]' END,
+          cve_details_json = CASE WHEN version IS @ver AND COALESCE(source_name, '') = COALESCE(@src, '')
+                                   AND COALESCE(source_version, '') = COALESCE(@srcVer, '')
+                                  THEN cve_details_json ELSE NULL END,
+          cve_source = CASE WHEN version IS @ver AND COALESCE(source_name, '') = COALESCE(@src, '')
+                             AND COALESCE(source_version, '') = COALESCE(@srcVer, '')
+                            THEN cve_source ELSE NULL END,
+          kev_count = CASE WHEN version IS @ver AND COALESCE(source_name, '') = COALESCE(@src, '')
+                            AND COALESCE(source_version, '') = COALESCE(@srcVer, '')
+                           THEN kev_count ELSE 0 END,
           version = @ver, publisher = @pub, package_manager = @pm, uninstall_command = @unCmd,
-          source_name = @src, source_version = @srcVer
+          source_name = @src, source_version = @srcVer,
+          available_version = @availVer, update_provider = COALESCE(@updProv, update_provider),
+          silent_uninstall_supported = @silentOk, auto_patchable = @autoPatch
         WHERE id = @id
       `);
       const insertStmt = db.prepare(`
-        INSERT INTO software_inventory (id, device_id, name, version, publisher, package_manager, uninstall_command, install_date, source_name, source_version)
-        VALUES (?, ?, ?, ?, ?, ?, ?, date('now'), ?, ?)
+        INSERT INTO software_inventory (
+          id, device_id, name, version, publisher, package_manager, uninstall_command, install_date,
+          source_name, source_version, available_version, update_provider, silent_uninstall_supported, auto_patchable
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, date('now'), ?, ?, ?, ?, ?, ?)
       `);
       const seenNames = new Set<string>();
 
@@ -489,14 +626,52 @@ PY`;
         const ver = String(pkg.version || 'unknown').slice(0, 80);
         const pub = String(pkg.publisher || '').slice(0, 120);
         const pm = String(pkg.packageManager || '').slice(0, 24);
-        const unCmd = String(pkg.uninstallCommand || '').slice(0, 500);
         const src = String(pkg.sourceName || '').trim().slice(0, 180) || null;
         const srcVer = String(pkg.sourceVersion || '').trim().slice(0, 120) || null;
+        const caps = evaluateSoftwarePatchAndUninstall(
+          {
+            version: ver,
+            packageManager: pm,
+            uninstallCommand: pkg.uninstallCommand,
+            quietUninstallString: pkg.quietUninstallString,
+            silentUninstallSupported: pkg.silentUninstallSupported,
+            availableVersion: pkg.availableVersion,
+            updateProvider: pkg.updateProvider,
+            wingetId: pkg.wingetId
+          },
+          dev.os_type
+        );
         const existingId = existingByName.get(lname);
         if (existingId) {
-          updateStmt.run({ ver, pub, pm, unCmd, src, srcVer, id: existingId });
+          updateStmt.run({
+            ver,
+            pub,
+            pm,
+            unCmd: caps.safeUninstallCmd,
+            src,
+            srcVer,
+            availVer: caps.availableVersion,
+            updProv: caps.updateProvider,
+            silentOk: caps.silentUninstallSupported,
+            autoPatch: caps.autoPatchable,
+            id: existingId
+          });
         } else {
-          insertStmt.run(`sw-${crypto.randomUUID().slice(0, 8)}`, dev.id, name, ver, pub, pm, unCmd, src, srcVer);
+          insertStmt.run(
+            `sw-${crypto.randomUUID().slice(0, 8)}`,
+            dev.id,
+            name,
+            ver,
+            pub,
+            pm,
+            caps.safeUninstallCmd,
+            src,
+            srcVer,
+            caps.availableVersion,
+            caps.updateProvider,
+            caps.silentUninstallSupported,
+            caps.autoPatchable
+          );
         }
         packagesUpdated++;
       }
@@ -520,6 +695,83 @@ PY`;
     avCount: avArr.length,
     rebootReasons: reasonsArr,
     packagesUpdated
+  };
+}
+
+export async function runLiveRefreshForDevice(deviceId: string): Promise<{
+  success: boolean;
+  telemetrySampled: boolean;
+  deepScanSucceeded: boolean;
+  device?: any;
+  hardware?: any;
+  extendedTelemetry?: {
+    hasOsProductKey: boolean;
+    smartDetails: Array<Record<string, unknown>>;
+    avProducts: Array<Record<string, unknown>>;
+    oemDrivers: Array<Record<string, unknown>>;
+    pendingRebootReasons: string[];
+  };
+  software?: any[];
+  telemetryResult?: { sampled: boolean; sample?: any; reason?: string };
+  deepScanResult?: DeepScanResult;
+  error?: string;
+}> {
+  const dev = db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceId) as any;
+  if (!dev) {
+    return { success: false, telemetrySampled: false, deepScanSucceeded: false, error: 'Device not found.' };
+  }
+  if ((dev.lifecycle_state || 'active') !== 'active') {
+    return { success: false, telemetrySampled: false, deepScanSucceeded: false, error: 'Device is archived.' };
+  }
+  if (dev.status !== 'online' && dev.status !== 'isolated') {
+    return { success: false, telemetrySampled: false, deepScanSucceeded: false, error: `Device is ${dev.status || 'offline'}.` };
+  }
+
+  const [telemetryResult, deepScanResult] = await Promise.all([
+    deviceExecutor.sampleLiveTelemetry(deviceId, { includeDetailedHardware: true, forceHistoryInsert: true }),
+    runDeepHardwareAndPackageScan(dev)
+  ]);
+
+  const refreshedDev = db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceId) as any;
+  const parseJsonSafe = <T>(raw: any, fallback: T): T => {
+    if (!raw || typeof raw !== 'string') return fallback;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  };
+  const hardware = parseJsonSafe<Record<string, any>>(refreshedDev?.hardware_details_json, {});
+  const software = db
+    .prepare('SELECT * FROM software_inventory WHERE device_id = ? ORDER BY name ASC')
+    .all(deviceId) as any[];
+  const extendedTelemetry = {
+    hasOsProductKey: Boolean(refreshedDev?.os_product_key_encrypted),
+    smartDetails: parseJsonSafe<Array<Record<string, unknown>>>(refreshedDev?.smart_details_json, []),
+    avProducts: parseJsonSafe<Array<Record<string, unknown>>>(refreshedDev?.av_products_json, []),
+    oemDrivers: parseJsonSafe<Array<Record<string, unknown>>>(refreshedDev?.oem_drivers_json, []),
+    pendingRebootReasons: parseJsonSafe<string[]>(refreshedDev?.pending_reboot_reasons_json, [])
+  };
+
+  if (refreshedDev && 'agent_auth_token' in refreshedDev) delete refreshedDev.agent_auth_token;
+  if (refreshedDev && 'agent_token_hash' in refreshedDev) delete refreshedDev.agent_token_hash;
+  if (refreshedDev && 'bitlocker_key' in refreshedDev) delete refreshedDev.bitlocker_key;
+  if (refreshedDev && 'os_product_key_encrypted' in refreshedDev) delete refreshedDev.os_product_key_encrypted;
+
+  const success = Boolean(telemetryResult.sampled || deepScanResult.success);
+  return {
+    success,
+    telemetrySampled: Boolean(telemetryResult.sampled),
+    deepScanSucceeded: Boolean(deepScanResult.success),
+    device: refreshedDev || undefined,
+    hardware,
+    extendedTelemetry,
+    software,
+    telemetryResult,
+    deepScanResult,
+    ...(success
+      ? {}
+      : { error: deepScanResult.error || telemetryResult.reason || 'Live refresh failed.' })
   };
 }
 
@@ -639,6 +891,10 @@ export async function enforceWindowsDefenderPolicy(dev: any, customPrefs?: Recor
   const asrActions = cleanAsrIds.map(() => `'Enabled'`).join(', ');
 
   const ps = `
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 Set-MpPreference -DisableRealtimeMonitoring ${rtDisabled} -PUAProtection ${pua} -MAPSReporting ${maps} -SubmitSamplesConsent SendSafeSamples -DisableBehaviorMonitoring $false -DisableIOAVProtection $false
 ${exclusions ? `Add-MpPreference -ExclusionPath @(${exclusions})` : ''}
 ${cleanAsrIds.length ? `Set-MpPreference -AttackSurfaceReductionRules_Ids @(${asrIds}) -AttackSurfaceReductionRules_Actions @(${asrActions})` : ''}

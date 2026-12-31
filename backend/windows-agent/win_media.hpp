@@ -47,10 +47,20 @@ class WinMediaSessionManager {
   CRITICAL_SECTION cs{};
   CRITICAL_SECTION pipeWriteCs{};
   CRITICAL_SECTION proxyCs{};
+  CRITICAL_SECTION inputGeomCs{};
   bool csInit = false;
   HANDLE hThread = nullptr;
+  HANDLE hInputThread = nullptr;
   HANDLE hStopEvent = nullptr;
   HANDLE hWakeEvent = nullptr;
+  HANDLE hInputEvent = nullptr;
+  volatile LONG inputDeskDirty = 1;
+  int sharedOutW = 1920;
+  int sharedOutH = 1080;
+  int sharedSrcLeft = 0;
+  int sharedSrcTop = 0;
+  int sharedSrcW = 1920;
+  int sharedSrcH = 1080;
   static constexpr DWORD kHelperDesktopSwitchExitCode = 42;
   static constexpr DWORD kHelperFatalExitCode = 43;
   volatile LONG stopFlag = 0;
@@ -143,8 +153,10 @@ class WinMediaSessionManager {
     InitializeCriticalSection(&cs);
     InitializeCriticalSection(&pipeWriteCs);
     InitializeCriticalSection(&proxyCs);
+    InitializeCriticalSection(&inputGeomCs);
     hStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     hWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    hInputEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     csInit = true;
   }
 
@@ -153,6 +165,10 @@ class WinMediaSessionManager {
 
   ~WinMediaSessionManager() {
     stop();
+    if (hInputEvent) {
+      CloseHandle(hInputEvent);
+      hInputEvent = nullptr;
+    }
     if (hWakeEvent) {
       CloseHandle(hWakeEvent);
       hWakeEvent = nullptr;
@@ -162,6 +178,7 @@ class WinMediaSessionManager {
       hStopEvent = nullptr;
     }
     if (csInit) {
+      DeleteCriticalSection(&inputGeomCs);
       DeleteCriticalSection(&proxyCs);
       DeleteCriticalSection(&pipeWriteCs);
       DeleteCriticalSection(&cs);
@@ -830,6 +847,7 @@ class WinMediaSessionManager {
         EnterCriticalSection(&cs);
         if (inputQueue.size() < 256) inputQueue.push_back(std::move(ev));
         LeaveCriticalSection(&cs);
+        if (mode != "ghost" && hInputEvent) SetEvent(hInputEvent);
         if (hWakeEvent) SetEvent(hWakeEvent);
       }
       return;
@@ -843,6 +861,7 @@ class WinMediaSessionManager {
         EnterCriticalSection(&cs);
         if (inputQueue.size() < 256) inputQueue.push_back(std::move(ev));
         LeaveCriticalSection(&cs);
+        if (mode != "ghost" && hInputEvent) SetEvent(hInputEvent);
         if (hWakeEvent) SetEvent(hWakeEvent);
       }
       return;
@@ -863,6 +882,7 @@ class WinMediaSessionManager {
       ev.meta = msg.getBool("meta", false);
       ev.text = msg.getStr("text");
 
+      bool wakeCapture = (mode == "ghost") || (ev.kind != "mouse_move");
       EnterCriticalSection(&cs);
       if (ev.kind == "mouse_move" && !inputQueue.empty() && inputQueue.back().kind == "mouse_move") {
         // Coalesce consecutive queued mouse_move samples to cut lag/jitter
@@ -873,7 +893,8 @@ class WinMediaSessionManager {
         inputQueue.push_back(std::move(ev));
       }
       LeaveCriticalSection(&cs);
-      if (hWakeEvent) SetEvent(hWakeEvent);
+      if (mode != "ghost" && hInputEvent) SetEvent(hInputEvent);
+      if (wakeCapture && hWakeEvent) SetEvent(hWakeEvent);
     }
   }
 
@@ -1223,10 +1244,14 @@ class WinMediaSessionManager {
     if (k == "PrintScreen") return VK_SNAPSHOT;
     if (k == "Pause") return VK_PAUSE;
     if (k == "ContextMenu") return VK_APPS;
-    if (k == "Control") return VK_CONTROL;
-    if (k == "Alt" || k == "Menu") return VK_MENU;
-    if (k == "Shift") return VK_SHIFT;
-    if (k == "Meta" || k == "OS" || k == "Super") return VK_LWIN;
+    if (k == "Control" || k == "ControlLeft") return VK_LCONTROL;
+    if (k == "ControlRight") return VK_RCONTROL;
+    if (k == "Alt" || k == "Menu" || k == "AltLeft") return VK_LMENU;
+    if (k == "AltRight") return VK_RMENU;
+    if (k == "Shift" || k == "ShiftLeft") return VK_LSHIFT;
+    if (k == "ShiftRight") return VK_RSHIFT;
+    if (k == "Meta" || k == "OS" || k == "Super" || k == "Win" || k == "MetaLeft") return VK_LWIN;
+    if (k == "MetaRight") return VK_RWIN;
     if (k.size() >= 2 && (k[0] == 'F' || k[0] == 'f')) {
       bool allDigits = true;
       for (size_t i = 1; i < k.size(); ++i) {
@@ -1423,13 +1448,15 @@ class WinMediaSessionManager {
             wchar_t checkBuf[4]{};
             int tr = ToUnicodeEx(vk, sc, ks, checkBuf, 4, 0x04, hkl);
             if (tr == 1 && checkBuf[0] == ch) {
+              bool shiftAlreadyDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
               bool needShift = (mods & 0x01) != 0;
               if (capsOn && vk >= 'A' && vk <= 'Z') needShift = !needShift;
+              bool pressShift = needShift && !shiftAlreadyDown;
               INPUT seq[4]{};
               UINT n = 0;
-              WORD lshiftSc = needShift ? static_cast<WORD>(MapVirtualKeyExW(VK_LSHIFT, MAPVK_VK_TO_VSC, hkl)) : 0;
+              WORD lshiftSc = pressShift ? static_cast<WORD>(MapVirtualKeyExW(VK_LSHIFT, MAPVK_VK_TO_VSC, hkl)) : 0;
               DWORD ext = isExtendedVirtualKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0;
-              if (needShift) {
+              if (pressShift) {
                 seq[n].type = INPUT_KEYBOARD;
                 seq[n].ki.wVk = VK_LSHIFT;
                 seq[n].ki.wScan = lshiftSc;
@@ -1448,7 +1475,7 @@ class WinMediaSessionManager {
               seq[n].ki.dwFlags = KEYEVENTF_KEYUP | ext;
               seq[n].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
               ++n;
-              if (needShift) {
+              if (pressShift) {
                 seq[n].type = INPUT_KEYBOARD;
                 seq[n].ki.wVk = VK_LSHIFT;
                 seq[n].ki.wScan = lshiftSc;
@@ -1478,10 +1505,29 @@ class WinMediaSessionManager {
     }
 
     if (ev.kind == "key_tap") {
+      // Preserve any already-held modifier state while pressing only requested modifiers not currently down
+      std::vector<WORD> pressedMods;
+      auto ensureMod = [&](bool want, int queryVk, WORD pressVk) {
+        if (want && (GetAsyncKeyState(queryVk) & 0x8000) == 0) {
+          INPUT m{};
+          m.type = INPUT_KEYBOARD;
+          m.ki.wVk = pressVk;
+          m.ki.wScan = static_cast<WORD>(MapVirtualKeyW(pressVk, MAPVK_VK_TO_VSC));
+          if (isExtendedVirtualKey(pressVk)) m.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+          m.ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
+          SendInput(1, &m, sizeof(INPUT));
+          pressedMods.push_back(pressVk);
+        }
+      };
+      ensureMod(ev.ctrl, VK_CONTROL, VK_LCONTROL);
+      ensureMod(ev.alt, VK_MENU, VK_LMENU);
+      ensureMod(ev.shift, VK_SHIFT, VK_LSHIFT);
+      ensureMod(ev.meta, VK_LWIN, VK_LWIN);
+
       int vk = resolveVirtualKey(ev);
       if (vk > 0) {
         sendInteractiveVkTap(static_cast<WORD>(vk));
-      } else if (!ev.ctrl && !ev.alt) {
+      } else if (!ev.ctrl && !ev.alt && !ev.meta) {
         std::wstring wk = utf8ToWide(ev.key);
         if (wk.size() == 1 && wk[0] >= 0x20) {
           INPUT inps[2]{};
@@ -1495,6 +1541,17 @@ class WinMediaSessionManager {
           inps[1].ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
           SendInput(2, inps, sizeof(INPUT));
         }
+      }
+
+      for (size_t i = pressedMods.size(); i > 0; --i) {
+        WORD modVk = pressedMods[i - 1];
+        INPUT m{};
+        m.type = INPUT_KEYBOARD;
+        m.ki.wVk = modVk;
+        m.ki.wScan = static_cast<WORD>(MapVirtualKeyW(modVk, MAPVK_VK_TO_VSC));
+        m.ki.dwFlags = KEYEVENTF_KEYUP | (isExtendedVirtualKey(modVk) ? KEYEVENTF_EXTENDEDKEY : 0);
+        m.ki.dwExtraInfo = vitrine_privacy::VITRINE_INJECTED_INPUT_TAG;
+        SendInput(1, &m, sizeof(INPUT));
       }
       return;
     }
@@ -2102,13 +2159,17 @@ class WinMediaSessionManager {
     int prevCanvasH = 1080;
     HBRUSH ghostBgBrush = isGhost ? CreateSolidBrush(RGB(12, 18, 34)) : nullptr;
     std::string lastGhostWindowsJson;
-    int lastSrcLeft = 0, lastSrcTop = 0, lastSrcW = 1920, lastSrcH = 1080;
-    int lastOutW = 1920, lastOutH = 1080;
 
     DWORD mySessionId = 0;
     ProcessIdToSessionId(GetCurrentProcessId(), &mySessionId);
     int openDeskFailStreak = 0;
     int bltFailStreak = 0;
+
+    if (!isGhost) {
+      InterlockedExchange(&inputDeskDirty, 1);
+      hInputThread = CreateThread(nullptr, 0, interactiveInputThreadProc, this, 0, nullptr);
+      if (hInputThread) SetThreadPriority(hInputThread, THREAD_PRIORITY_ABOVE_NORMAL);
+    }
 
     while (InterlockedCompareExchange(&stopFlag, 0, 0) == 0 &&
            ((hDirectPipeUp != INVALID_HANDLE_VALUE) ? (InterlockedCompareExchange(&pipeClosedFlag, 0, 0) == 0)
@@ -2118,6 +2179,7 @@ class WinMediaSessionManager {
       // Launch any requested ghost apps & window actions
       bool ghostLaunchedAny = false;
       std::vector<GhostWindowAction> winActions;
+      std::vector<InboundMediaEvent> evs;
       if (isGhost) {
         bool doDefault = false;
         std::vector<std::string> cmds;
@@ -2126,16 +2188,11 @@ class WinMediaSessionManager {
         launchDefaultPending = false;
         cmds.swap(pendingLaunches);
         winActions.swap(pendingGhostWindowActions);
+        evs.swap(inputQueue);
         LeaveCriticalSection(&cs);
         if (doDefault) { launchGhostApp("cmd.exe"); ghostLaunchedAny = true; }
         for (const auto& c : cmds) { launchGhostApp(c); ghostLaunchedAny = true; }
       }
-
-      // Grab input queue
-      std::vector<InboundMediaEvent> evs;
-      EnterCriticalSection(&cs);
-      evs.swap(inputQueue);
-      LeaveCriticalSection(&cs);
 
       int curMaxWidth = static_cast<int>(InterlockedCompareExchange(&targetMaxWidth, 0, 0));
 
@@ -2212,6 +2269,8 @@ class WinMediaSessionManager {
               lastFrameHash = 0;
               lastHashW = 0;
               lastHashH = 0;
+              InterlockedExchange(&inputDeskDirty, 1);
+              if (hInputEvent) SetEvent(hInputEvent);
               InterlockedExchange(&forceKeyFrame, 1);
               InterlockedExchange(&forceH264Keyframe, 1);
               InterlockedExchange(&monitorStatusDirty, 1);
@@ -2264,15 +2323,20 @@ class WinMediaSessionManager {
         int outH = std::max(8, (srcH * outW) / std::max(1, srcW));
         outW = (outW + 7) & ~7;
         outH = (outH + 7) & ~7;
-        lastSrcLeft = srcLeft;
-        lastSrcTop = srcTop;
-        lastSrcW = srcW;
-        lastSrcH = srcH;
-        lastOutW = outW;
-        lastOutH = outH;
 
-        for (const auto& ev : evs) {
-          applyInteractiveInput(ev, outW, outH, srcLeft, srcTop, srcW, srcH);
+        EnterCriticalSection(&inputGeomCs);
+        sharedOutW = outW;
+        sharedOutH = outH;
+        sharedSrcLeft = srcLeft;
+        sharedSrcTop = srcTop;
+        sharedSrcW = srcW;
+        sharedSrcH = srcH;
+        LeaveCriticalSection(&inputGeomCs);
+
+        if (!hInputThread) {
+          for (const auto& ev : evs) {
+            applyInteractiveInput(ev, outW, outH, srcLeft, srcTop, srcW, srcH);
+          }
         }
 
         HDC desktopDc = GetDC(nullptr);
@@ -2479,24 +2543,21 @@ class WinMediaSessionManager {
         DWORD rem = static_cast<DWORD>(nextCaptureTick - nowW);
         bool wokeEarly = waitForStopOrWake(rem);
         if (wokeEarly && !isGhost) {
-          // Immediately dispatch interactive input on wakeup without waiting for next capture tick
-          std::vector<InboundMediaEvent> fastEvs;
-          EnterCriticalSection(&cs);
-          fastEvs.swap(inputQueue);
-          LeaveCriticalSection(&cs);
-          bool hadActionInput = false;
-          for (const auto& ev : fastEvs) {
-            if (ev.kind != "mouse_move") hadActionInput = true;
-            applyInteractiveInput(ev, lastOutW, lastOutH, lastSrcLeft, lastSrcTop, lastSrcW, lastSrcH);
-          }
-          if (hadActionInput) {
-            uint64_t quickTick = GetTickCount64() + 12ULL;
-            if (quickTick < nextCaptureTick) nextCaptureTick = quickTick;
-          }
+          uint64_t quickTick = GetTickCount64() + 12ULL;
+          if (quickTick < nextCaptureTick) nextCaptureTick = quickTick;
         } else if (wokeEarly && isGhost) {
           break;
         }
       }
+    }
+
+    InterlockedExchange(&stopFlag, 1);
+    if (hStopEvent) SetEvent(hStopEvent);
+    if (hInputThread) {
+      if (hInputEvent) SetEvent(hInputEvent);
+      WaitForSingleObject(hInputThread, INFINITE);
+      CloseHandle(hInputThread);
+      hInputThread = nullptr;
     }
 
     if (ghostBgBrush) DeleteObject(ghostBgBrush);
@@ -2889,6 +2950,62 @@ class WinMediaSessionManager {
  private:
   static DWORD WINAPI proxyThreadProc(LPVOID param) {
     static_cast<WinMediaSessionManager*>(param)->runSessionProxyLoop();
+    return 0;
+  }
+
+  static DWORD WINAPI interactiveInputThreadProc(LPVOID param) {
+    auto* self = static_cast<WinMediaSessionManager*>(param);
+    HDESK hBoundDesk = nullptr;
+    auto bindDesktop = [&]() {
+      HDESK hDesk = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+      if (!hDesk) {
+        hDesk = OpenInputDesktop(
+            0, FALSE,
+            DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP | GENERIC_READ | GENERIC_WRITE);
+      }
+      if (hDesk) {
+        if (SetThreadDesktop(hDesk)) {
+          if (hBoundDesk) CloseDesktop(hBoundDesk);
+          hBoundDesk = hDesk;
+        } else {
+          CloseDesktop(hDesk);
+        }
+      }
+    };
+    bindDesktop();
+    InterlockedExchange(&self->inputDeskDirty, 0);
+
+    HANDLE waits[2] = {self->hStopEvent, self->hInputEvent};
+    while (InterlockedCompareExchange(&self->stopFlag, 0, 0) == 0) {
+      if (InterlockedExchange(&self->inputDeskDirty, 0) != 0) {
+        bindDesktop();
+      }
+      std::vector<InboundMediaEvent> batch;
+      EnterCriticalSection(&self->cs);
+      batch.swap(self->inputQueue);
+      LeaveCriticalSection(&self->cs);
+
+      if (!batch.empty()) {
+        int ow = 1920, oh = 1080, sl = 0, st = 0, sw = 1920, sh = 1080;
+        EnterCriticalSection(&self->inputGeomCs);
+        ow = self->sharedOutW;
+        oh = self->sharedOutH;
+        sl = self->sharedSrcLeft;
+        st = self->sharedSrcTop;
+        sw = self->sharedSrcW;
+        sh = self->sharedSrcH;
+        LeaveCriticalSection(&self->inputGeomCs);
+        for (const auto& ev : batch) {
+          if (InterlockedCompareExchange(&self->stopFlag, 0, 0) != 0) break;
+          self->applyInteractiveInput(ev, ow, oh, sl, st, sw, sh);
+        }
+        continue;
+      }
+
+      DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 500);
+      if (wr == WAIT_OBJECT_0) break;
+    }
+    if (hBoundDesk) CloseDesktop(hBoundDesk);
     return 0;
   }
 

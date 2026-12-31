@@ -32,6 +32,7 @@ import type { OemDriverUpdatesResponse } from '../services/api.js';
 import {
   acknowledgeHardwareDrift,
   applyDeviceOemDriverUpdates,
+  cancelEnableDeviceWakeOnLan,
   createDeviceNote,
   deleteDeviceNote,
   dispatchDeviceAmtPower,
@@ -67,13 +68,13 @@ import {
   provisionDeviceAmt,
   provisionDeviceAmtMebx,
   purgeArchivedDevice,
+  refreshDeviceLiveTelemetry,
   restoreDeviceResticSnapshot,
   revealDeviceAmtMebx,
   revealDeviceBitlockerKey,
   revealDeviceOsKey,
   revealDeviceSecretCustomFields,
   runDeviceBackupNow,
-  runDeviceDeepTelemetryScan,
   runDeviceResticBackup,
   runEndpointSecurityAction,
   sampleDeviceTelemetryNow,
@@ -164,6 +165,47 @@ const DESTRUCTIVE_AMT_ACTIONS: ReadonlySet<AmtPowerAction> = new Set([
   'power_cycle'
 ]);
 
+interface LatestWolTaskInfo {
+  id?: string;
+  status?: string;
+  stdout?: string | null;
+  stderr?: string | null;
+  exit_code?: number | null;
+  updated_at?: string | null;
+}
+
+type DeviceWithWolDetails = Device & {
+  pending_wol_task_id?: string | null;
+  latest_wol_task?: LatestWolTaskInfo | null;
+};
+
+function isTerminalWolStatus(dev?: { wol_status?: string | null; wol_configured_at?: string | null } | null): boolean {
+  if (!dev) return false;
+  const s = String(dev.wol_status || '').trim().toLowerCase();
+  if (!s) return false;
+  if (
+    s === 'configured' ||
+    s === 'failed' ||
+    s.startsWith('failed') ||
+    s === 'not configured' ||
+    s === 'unavailable'
+  ) {
+    return true;
+  }
+  if (s.startsWith('enabled') && Boolean(dev.wol_configured_at)) {
+    return true;
+  }
+  return false;
+}
+
+function formatLatestWolTaskOutput(task?: LatestWolTaskInfo | null): string | null {
+  if (!task) return null;
+  const parts = [task.stdout, task.stderr]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts.join('\n') : null;
+}
+
 const AMT_POWER_LABELS: Record<AmtPowerAction, string> = {
   power_on: 'Power On',
   graceful_off: 'Graceful Shutdown',
@@ -234,11 +276,23 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   const [requestingCveCheck, setRequestingCveCheck] = useState(false);
   const [wakingUp, setWakingUp] = useState(false);
   const [enablingWol, setEnablingWol] = useState(false);
+  const [cancellingWol, setCancellingWol] = useState(false);
+  const [wolDetailOverride, setWolDetailOverride] = useState<{
+    device: DeviceWithWolDetails;
+    propBaselineStatus?: string | null;
+    propBaselineConfiguredAt?: string | null;
+  } | null>(null);
+  const [wolTaskState, setWolTaskState] = useState<{
+    pendingTaskId: string | null;
+    output: string | null;
+    propBaselineStatus?: string | null;
+    propBaselineConfiguredAt?: string | null;
+  } | null>(null);
   const [provisioningAmt, setProvisioningAmt] = useState(false);
   const [wolNotice, setWolNotice] = useState<string | null>(null);
   const [wolChainResult, setWolChainResult] = useState<WakeOnLanResult | null>(null);
   const [companionDeployNotice, setCompanionDeployNotice] = useState<string | null>(null);
-  const [syncingHardware, setSyncingHardware] = useState(false);
+  const [refreshingLiveTelemetry, setRefreshingLiveTelemetry] = useState(false);
 
   // Warranty state
   const [warranty, setWarranty] = useState<OemWarranty | null>(device.warranty || null);
@@ -319,7 +373,6 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   }>({ loaded: false, data: null });
   const hardwareDetails = hardwareState.data;
   const loadingHardware = !hardwareState.loaded;
-  const [deepScanningHardware, setDeepScanningHardware] = useState(false);
 
   // Role state
   const [currentRole, setCurrentRole] = useState<string>(device.device_role || 'Workstation');
@@ -351,7 +404,6 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   const [bannerAcks, setBannerAcks] = useState<BannerAckItem[]>([]);
 
   const [extendedTelemetry, setExtendedTelemetry] = useState<ExtendedTelemetryData | null>(null);
-  const [runningDeepScan, setRunningDeepScan] = useState(false);
 
   // Restic Backup & Restore state
   const [backupTargets, setBackupTargets] = useState<BackupStorageTargetItem[]>([]);
@@ -464,12 +516,6 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
       .catch(() => {
         if (!cancelled) setBannerAcks([]);
       });
-
-    fetchDeviceDetail(device.id)
-      .then((full) => {
-        if (!cancelled && full?.itflow) setItflowOverride(full.itflow);
-      })
-      .catch(() => {});
 
     fetchWarranty(device.id)
       .then((w) => {
@@ -1208,31 +1254,6 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
     });
   };
 
-  const handleDeepTelemetryScan = async () => {
-    setRunningDeepScan(true);
-    setTelemetryNotice(null);
-    try {
-      const res = await runDeviceDeepTelemetryScan(device.id);
-      if (res.success) {
-        setTelemetryNotice(
-          `✓ Deep OS Scan finished: ${res.smartCount} disk(s), ${res.driverCount} OEM driver(s), ${res.avCount} AV/EDR engine(s), ${res.packagesUpdated} unified package(s).`
-        );
-        const [ext, sw] = await Promise.all([
-          fetchDeviceExtendedTelemetry(device.id).catch(() => null),
-          fetchDeviceSoftware(device.id).catch(() => null)
-        ]);
-        if (ext) setExtendedTelemetry(ext);
-        if (sw) setSoftwareItems(sw);
-      } else {
-        setTelemetryNotice(`⚠ Deep telemetry scan failed: ${res.error || 'Agent offline or timed out'}`);
-      }
-    } catch (err: unknown) {
-      setTelemetryNotice(`⚠ Deep telemetry scan failed: ${getErrorMessage(err, 'Request failed')}`);
-    } finally {
-      setRunningDeepScan(false);
-    }
-  };
-
   const handleRunResticBackup = async () => {
     setRunningRestic(true);
     setResticNotice(null);
@@ -1602,22 +1623,178 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
     }
   };
 
+  const deviceWithWolProp = device as DeviceWithWolDetails;
+  const activeWolOverride =
+    wolDetailOverride !== null &&
+    wolDetailOverride.propBaselineStatus === (device.wol_status ?? null) &&
+    wolDetailOverride.propBaselineConfiguredAt === (device.wol_configured_at ?? null)
+      ? wolDetailOverride.device
+      : null;
+
+  const effectiveDevice: DeviceWithWolDetails = activeWolOverride
+    ? {
+        ...device,
+        wol_status: activeWolOverride.wol_status ?? device.wol_status,
+        wol_configured_at: activeWolOverride.wol_configured_at ?? device.wol_configured_at,
+        wol_supported: activeWolOverride.wol_supported ?? device.wol_supported,
+        pending_wol_task_id: activeWolOverride.pending_wol_task_id ?? deviceWithWolProp.pending_wol_task_id,
+        latest_wol_task: activeWolOverride.latest_wol_task ?? deviceWithWolProp.latest_wol_task
+      }
+    : deviceWithWolProp;
+
+  const wolTaskMatchesPropBaseline =
+    wolTaskState !== null &&
+    wolTaskState.propBaselineStatus === (device.wol_status ?? null) &&
+    wolTaskState.propBaselineConfiguredAt === (device.wol_configured_at ?? null);
+
+  const rawPendingWolTaskId = wolTaskMatchesPropBaseline
+    ? wolTaskState.pendingTaskId
+    : (effectiveDevice.pending_wol_task_id ?? null);
+  const pendingWolTaskId = isTerminalWolStatus(effectiveDevice) ? null : rawPendingWolTaskId;
+  const wolTaskOutput =
+    (wolTaskMatchesPropBaseline ? wolTaskState.output : null) ??
+    formatLatestWolTaskOutput(effectiveDevice.latest_wol_task) ??
+    null;
+
+  // Hydrate WoL & ITFlow detail on mount and whenever parent device prop updates wol_status / wol_configured_at
+  useEffect(() => {
+    let cancelled = false;
+    fetchDeviceDetail(device.id)
+      .then((full) => {
+        if (cancelled || !full) return;
+        if (full.itflow) setItflowOverride(full.itflow);
+        const fullWol = full as DeviceWithWolDetails;
+        setWolDetailOverride({
+          device: fullWol,
+          propBaselineStatus: device.wol_status ?? null,
+          propBaselineConfiguredAt: device.wol_configured_at ?? null
+        });
+        setWolTaskState({
+          pendingTaskId: isTerminalWolStatus(fullWol) ? null : (fullWol.pending_wol_task_id ?? null),
+          output: formatLatestWolTaskOutput(fullWol.latest_wol_task),
+          propBaselineStatus: device.wol_status ?? null,
+          propBaselineConfiguredAt: device.wol_configured_at ?? null
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [device.id, device.wol_status, device.wol_configured_at]);
+
   const handleEnableWol = async () => {
     setEnablingWol(true);
-    setWolNotice('Configuring OS NIC properties, disabling Fast Startup, and triggering OEM WMI BIOS commands...');
+    setWolNotice(
+      deviceStatus === 'online'
+        ? 'Configuring OS NIC properties, disabling Fast Startup, and triggering OEM BIOS WoL settings...'
+        : 'Queueing persistent Wake-on-LAN enablement task for next endpoint check-in...'
+    );
     try {
       const res = await enableDeviceWakeOnLan(device.id);
-      if (res.success) {
+      const rawRes = res as unknown as {
+        output?: string;
+        dispatchedLive?: boolean;
+        live?: boolean;
+      };
+      const nextOut = rawRes.output ? String(rawRes.output) : null;
+      const nextPendingId = res.queued && res.taskId ? res.taskId : null;
+      setWolTaskState({
+        pendingTaskId: nextPendingId,
+        output: nextOut,
+        propBaselineStatus: device.wol_status ?? null,
+        propBaselineConfiguredAt: device.wol_configured_at ?? null
+      });
+      if (res.wol_status) {
+        setWolDetailOverride((prev) => ({
+          device: {
+            ...(prev?.device || deviceWithWolProp),
+            wol_status: res.wol_status,
+            pending_wol_task_id: nextPendingId
+          },
+          propBaselineStatus: device.wol_status ?? null,
+          propBaselineConfiguredAt: device.wol_configured_at ?? null
+        }));
+      }
+
+      if (res.queued && res.taskId) {
         setWolNotice(
-          `Wake-on-LAN configured successfully. Network adapter wake packets enabled, fast startup disabled, and firmware wake settings updated${warranty?.manufacturer ? ` (${warranty.manufacturer})` : ''}.`
+          `⏳ Wake-on-LAN enablement queued (Task ${res.taskId}). Will execute automatically when ${device.hostname} comes online.`
+        );
+      } else if (res.success) {
+        setWolNotice(
+          `✓ Wake-on-LAN configured successfully. Network adapter wake packets enabled, fast startup disabled, and firmware wake settings updated${warranty?.manufacturer ? ` (${warranty.manufacturer})` : ''}.`
         );
       } else {
         setWolNotice(`Wake-on-LAN configuration failed: ${res.error || 'Unknown error'}`);
       }
+
+      const fresh = await fetchDeviceDetail(device.id).catch(() => null);
+      if (fresh) {
+        const freshWol = fresh as DeviceWithWolDetails;
+        setWolDetailOverride({
+          device: freshWol,
+          propBaselineStatus: device.wol_status ?? null,
+          propBaselineConfiguredAt: device.wol_configured_at ?? null
+        });
+        setWolTaskState({
+          pendingTaskId: isTerminalWolStatus(freshWol) ? null : (freshWol.pending_wol_task_id ?? nextPendingId),
+          output: formatLatestWolTaskOutput(freshWol.latest_wol_task) ?? nextOut,
+          propBaselineStatus: device.wol_status ?? null,
+          propBaselineConfiguredAt: device.wol_configured_at ?? null
+        });
+      }
+      onRefreshFleet?.();
     } catch {
       setWolNotice('Error dispatching Wake-on-LAN configuration task.');
     } finally {
       setEnablingWol(false);
+    }
+  };
+
+  const handleCancelEnableWol = async (taskId: string) => {
+    setCancellingWol(true);
+    try {
+      const res = await cancelEnableDeviceWakeOnLan(device.id, taskId);
+      if (res.success) {
+        setWolTaskState({
+          pendingTaskId: null,
+          output: null,
+          propBaselineStatus: device.wol_status ?? null,
+          propBaselineConfiguredAt: device.wol_configured_at ?? null
+        });
+        setWolDetailOverride((prev) => ({
+          device: {
+            ...(prev?.device || deviceWithWolProp),
+            wol_status: res.wol_status || 'Not Configured',
+            pending_wol_task_id: null
+          },
+          propBaselineStatus: device.wol_status ?? null,
+          propBaselineConfiguredAt: device.wol_configured_at ?? null
+        }));
+        setWolNotice('✓ Cancelled queued Wake-on-LAN enablement task.');
+        const fresh = await fetchDeviceDetail(device.id).catch(() => null);
+        if (fresh) {
+          const freshWol = fresh as DeviceWithWolDetails;
+          setWolDetailOverride({
+            device: freshWol,
+            propBaselineStatus: device.wol_status ?? null,
+            propBaselineConfiguredAt: device.wol_configured_at ?? null
+          });
+          setWolTaskState({
+            pendingTaskId: isTerminalWolStatus(freshWol) ? null : (freshWol.pending_wol_task_id ?? null),
+            output: formatLatestWolTaskOutput(freshWol.latest_wol_task),
+            propBaselineStatus: device.wol_status ?? null,
+            propBaselineConfiguredAt: device.wol_configured_at ?? null
+          });
+        }
+        onRefreshFleet?.();
+      } else {
+        setWolNotice(`Failed to cancel queued WoL task: ${res.error || 'Unknown error'}`);
+      }
+    } catch (err: unknown) {
+      setWolNotice(`Failed to cancel queued WoL task: ${getErrorMessage(err)}`);
+    } finally {
+      setCancellingWol(false);
     }
   };
 
@@ -1660,11 +1837,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   };
 
   const handleSampleTelemetry = async (includeDetailedHardware = false) => {
-    if (includeDetailedHardware) {
-      setDeepScanningHardware(true);
-    } else {
-      setSamplingTelemetry(true);
-    }
+    setSamplingTelemetry(true);
     setTelemetryNotice(null);
     try {
       const res = await sampleDeviceTelemetryNow(device.id, includeDetailedHardware);
@@ -1679,11 +1852,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         ]);
         if (hist) setTelemetryState({ key: `${device.id}:${activeRange}`, data: hist });
         if (hw) setHardwareState({ loaded: true, data: hw });
-        setTelemetryNotice(
-          includeDetailedHardware
-            ? '✓ Deep hardware inventory scan & live telemetry sample completed.'
-            : '✓ Live CPU, memory, disk, and network sample recorded.'
-        );
+        setTelemetryNotice('✓ Live CPU, memory, disk, and network sample recorded.');
         onRefreshFleet?.();
       } else {
         setTelemetryNotice(
@@ -1694,17 +1863,61 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
       setTelemetryNotice(`Telemetry sampling failed: ${getErrorMessage(err, 'Request failed')}`);
     } finally {
       setSamplingTelemetry(false);
-      setDeepScanningHardware(false);
     }
   };
 
-  const handleSyncHardware = async () => {
-    setSyncingHardware(true);
+  const handleLiveRefresh = async () => {
+    setRefreshingLiveTelemetry(true);
+    setTelemetryNotice(null);
     setCompanionDeployNotice(null);
     try {
-      await handleSampleTelemetry(true);
+      const res = await refreshDeviceLiveTelemetry(device.id);
+      if (res.success) {
+        if (res.device) {
+          setLiveMetrics(liveMetricsFromDevice(res.device));
+        }
+        if (res.hardware) {
+          setHardwareState({ loaded: true, data: res.hardware });
+        }
+        if (res.extendedTelemetry) {
+          setExtendedTelemetry(res.extendedTelemetry);
+        }
+        if (Array.isArray(res.software)) {
+          setSoftwareItems(res.software);
+        }
+        const activeRange = telemetryRangeRef.current;
+        const [hist, hwHist, netHist, freshDev] = await Promise.all([
+          fetchDeviceTelemetryHistory(device.id, activeRange).catch(() => null),
+          fetchHardwareHistory(device.id).catch(() => null),
+          fetchNetworkHistory(device.id).catch(() => null),
+          fetchDeviceDetail(device.id).catch(() => null)
+        ]);
+        if (hist) setTelemetryState({ key: `${device.id}:${activeRange}`, data: hist });
+        if (hwHist) setHardwareHistory(hwHist);
+        if (netHist) setNetworkHistory(netHist);
+        if (freshDev) {
+          const freshWol = freshDev as DeviceWithWolDetails;
+          setWolDetailOverride({
+            device: freshWol,
+            propBaselineStatus: device.wol_status ?? null,
+            propBaselineConfiguredAt: device.wol_configured_at ?? null
+          });
+          setWolTaskState({
+            pendingTaskId: isTerminalWolStatus(freshWol) ? null : (freshWol.pending_wol_task_id ?? null),
+            output: formatLatestWolTaskOutput(freshWol.latest_wol_task),
+            propBaselineStatus: device.wol_status ?? null,
+            propBaselineConfiguredAt: device.wol_configured_at ?? null
+          });
+        }
+        setTelemetryNotice('✓ Live telemetry, hardware inventory, OEM/keys, and installed software refreshed.');
+        onRefreshFleet?.();
+      } else {
+        setTelemetryNotice(`⚠ Live refresh failed: ${res.error || 'Endpoint agent did not respond in time.'}`);
+      }
+    } catch (err: unknown) {
+      setTelemetryNotice(`⚠ Live refresh failed: ${getErrorMessage(err, 'Request failed')}`);
     } finally {
-      setSyncingHardware(false);
+      setRefreshingLiveTelemetry(false);
     }
   };
 
@@ -1943,12 +2156,15 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         onOpenQuarantine={onOpenQuarantine}
         wakingUp={wakingUp}
         enablingWol={enablingWol}
+        cancellingWol={cancellingWol}
+        pendingWolTaskId={pendingWolTaskId}
         provisioningAmt={provisioningAmt}
-        syncingHardware={syncingHardware}
+        refreshingLive={refreshingLiveTelemetry}
         onWakeOnLan={handleWakeOnLan}
         onEnableWol={handleEnableWol}
+        onCancelEnableWol={handleCancelEnableWol}
         onProvisionAmt={handleProvisionAmt}
-        onSyncHardware={handleSyncHardware}
+        onLiveRefresh={handleLiveRefresh}
         onOpenSendNoticeModal={() => setShowSendNoticeModal(true)}
         onTriggerOtaUpdate={handleTriggerOtaUpdate}
         showElevateCard={showElevateCard}
@@ -2007,7 +2223,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
           onClick={() => setActiveTab('performance')}
         >
           <BarChart3 size={16} />
-          <span>Performance &amp; Graphs{telemetryHistory?.sampleCount ? ` (${telemetryHistory.sampleCount})` : ''}</span>
+          <span>Performance &amp; Graphs</span>
         </button>
         <button
           type="button"
@@ -2023,7 +2239,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
           onClick={() => setActiveTab('history')}
         >
           <History size={16} />
-          <span>Audit &amp; Drift History ({hardwareHistory.length + networkHistory.length})</span>
+          <span>Audit &amp; Drift History</span>
         </button>
         <button
           type="button"
@@ -2031,7 +2247,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
           onClick={() => setActiveTab('software')}
         >
           <Package size={16} />
-          <span>Software ({softwareItems.length})</span>
+          <span>Software</span>
         </button>
         <button
           type="button"
@@ -2039,10 +2255,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
           onClick={() => setActiveTab('compliance')}
         >
           <ShieldCheck size={16} />
-          <span>
-            Security &amp; Compliance
-            {device.cis_score_pct !== null && device.cis_score_pct !== undefined ? ` (${device.cis_score_pct}%)` : ''}
-          </span>
+          <span>Security &amp; Compliance</span>
         </button>
         <button
           type="button"
@@ -2050,7 +2263,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
           onClick={() => setActiveTab('attributes')}
         >
           <Award size={16} />
-          <span>Attributes &amp; Custom Fields ({customFields.length})</span>
+          <span>Attributes &amp; Custom Fields</span>
         </button>
         <button
           type="button"
@@ -2058,13 +2271,13 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
           onClick={() => setActiveTab('chat')}
         >
           <MessageSquare size={16} />
-          <span>Live End-User Chat ({chatMessages.length})</span>
+          <span>Live End-User Chat</span>
         </button>
       </div>
 
       {activeTab === 'overview' && (
         <OverviewTab
-          device={device}
+          device={effectiveDevice}
           deviceStatus={deviceStatus}
           canMutate={canMutate}
           settings={settings}
@@ -2086,6 +2299,12 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
           onSampleTelemetry={() => handleSampleTelemetry(false)}
           onSelectTab={setActiveTab}
           onOpenTaskLog={onOpenTaskLog}
+          pendingWolTaskId={pendingWolTaskId}
+          wolTaskOutput={wolTaskOutput}
+          enablingWol={enablingWol}
+          cancellingWol={cancellingWol}
+          onEnableWol={handleEnableWol}
+          onCancelEnableWol={handleCancelEnableWol}
           warranty={warranty}
           loadingWarranty={loadingWarranty}
           warrantyNotice={warrantyNotice}
@@ -2200,9 +2419,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
             loadingHardware={loadingHardware}
             extendedTelemetry={extendedTelemetry}
             telemetryNotice={telemetryNotice}
-            syncingHardware={syncingHardware}
-            deepScanningHardware={deepScanningHardware}
-            runningDeepScan={runningDeepScan}
+            refreshingLive={refreshingLiveTelemetry}
             liveRam={liveRam}
             liveRamTotal={liveRamTotal}
             liveDiskFree={liveDiskFree}
@@ -2213,9 +2430,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
             oemAutoInstallTool={oemAutoInstallTool}
             oemIncludeBios={oemIncludeBios}
             oemActionNotice={oemActionNotice}
-            onSyncHardware={handleSyncHardware}
-            onDeepHardwareScan={() => handleSampleTelemetry(true)}
-            onDeepTelemetryScan={handleDeepTelemetryScan}
+            onLiveRefresh={handleLiveRefresh}
             onChangeOemAutoInstallTool={setOemAutoInstallTool}
             onChangeOemIncludeBios={setOemIncludeBios}
             onScanOemUpdates={handleScanOemUpdates}
@@ -2225,12 +2440,17 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
 
         {activeTab === 'history' && (
           <HistoryTab
+            device={device}
+            hardwareDetails={hardwareDetails}
             hardwareHistory={hardwareHistory}
             networkHistory={networkHistory}
             warranty={warranty}
             canMutate={canMutate}
             ackingHistId={ackingHistId}
             onAckHardwareDrift={handleAckHardwareDrift}
+            onNetworkHistoryUpdated={(updated) =>
+              setNetworkHistory((prev) => prev.map((nh) => (nh.id === updated.id ? updated : nh)))
+            }
           />
         )}
 
@@ -2242,8 +2462,8 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
             cveStatus={cveStatus}
             checkingCves={requestingCveCheck || cveBusy}
             onCheckCves={handleCheckCves}
-            runningDeepScan={runningDeepScan}
-            onDeepTelemetryScan={handleDeepTelemetryScan}
+            refreshingLive={refreshingLiveTelemetry}
+            onLiveRefresh={handleLiveRefresh}
             softActionMsg={softActionMsg}
             upgradingSoftId={upgradingSoftId}
             uninstallingSoftId={uninstallingSoftId}
@@ -2279,6 +2499,8 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
 
         {activeTab === 'chat' && (
           <ChatTab
+            deviceId={device.id}
+            currentUserName={currentUser?.username || currentUser?.email || 'Technician'}
             chatMessages={chatMessages}
             chatInput={chatInput}
             onChangeChatInput={setChatInput}
@@ -2286,6 +2508,14 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
             canMutate={canMutate}
             chatError={chatError}
             onSendChat={handleSendChat}
+            onMessageAppended={(msg) =>
+              setChatMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]))
+            }
+            onRefreshMessages={() => {
+              void fetchChatMessages(device.id)
+                .then(setChatMessages)
+                .catch(() => {});
+            }}
           />
         )}
       </Suspense>
