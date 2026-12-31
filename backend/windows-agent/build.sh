@@ -5,8 +5,58 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT_DIR="$(cd "$BACKEND_DIR/.." && pwd)"
 OUT_DIR="$BACKEND_DIR/dist/windows-agents"
+AGENT_IMPL="${VITRINE_AGENT_IMPL:-cpp}"
 
 mkdir -p "$OUT_DIR"
+
+if [ "$AGENT_IMPL" = "rust" ]; then
+  AGENTS_DIR="$ROOT_DIR/agents"
+  TARGET="x86_64-pc-windows-gnullvm"
+  RUST_OUT="$AGENTS_DIR/target/$TARGET/release"
+
+  if [ ! -f "$AGENTS_DIR/Cargo.toml" ]; then
+    echo "[!] ERROR: Rust workspace not found at $AGENTS_DIR/Cargo.toml" >&2
+    exit 1
+  fi
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "[!] ERROR: cargo toolchain not found for VITRINE_AGENT_IMPL=rust" >&2
+    exit 1
+  fi
+
+  echo "[INFO] Building Rust Windows PE templates (target: $TARGET)"
+  (
+    cd "$AGENTS_DIR"
+    cargo build --release --target "$TARGET" \
+      -p vitrine-installer \
+      -p vitrine-companion \
+      -p vitrine-tray
+  )
+
+  for exe in \
+    vitrine-installer-template.exe \
+    vitrine-companion-setup-template.exe \
+    vitrine-companion-template.exe \
+    vitrine-tray-template.exe; do
+    cp -f "$RUST_OUT/$exe" "$OUT_DIR/$exe"
+  done
+
+  echo "--> Building vitrine-quicksupport-template.exe (embedding companion + tray templates)"
+  (
+    cd "$AGENTS_DIR"
+    VITRINE_QS_EMBED_DIR="$OUT_DIR" \
+      cargo build --release --target "$TARGET" -p vitrine-quicksupport
+  )
+  cp -f "$RUST_OUT/vitrine-quicksupport-template.exe" "$OUT_DIR/vitrine-quicksupport-template.exe"
+
+  echo "[OK] Built all 5 Rust Windows PE templates in $OUT_DIR"
+  ls -lh "$OUT_DIR"/vitrine-{installer,companion-setup,companion,tray,quicksupport}-template.exe
+  exit 0
+fi
+
+if [ "$AGENT_IMPL" != "cpp" ]; then
+  echo "[!] ERROR: Unknown VITRINE_AGENT_IMPL='$AGENT_IMPL' (expected 'cpp' or 'rust')" >&2
+  exit 1
+fi
 
 CXX=""
 WINDRES=""

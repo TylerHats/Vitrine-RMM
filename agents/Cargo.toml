@@ -7,6 +7,8 @@ members = [
     "crates/vitrine-win-common",
     "crates/vitrine-installer",
     "crates/vitrine-companion",
+    "crates/vitrine-tray",
+    "crates/vitrine-quicksupport",
 ]
 
 [workspace.package]
