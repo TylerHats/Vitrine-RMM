@@ -22,6 +22,7 @@ RUN ARCH_SEL="${TARGETARCH:-$(dpkg --print-architecture)}" && \
     g++ \
     clang \
     lld \
+    llvm \
     curl \
     ca-certificates \
     g++-mingw-w64-x86-64 \
@@ -38,9 +39,9 @@ RUN if [ "$VITRINE_AGENT_IMPL" = "rust" ] || [ "$VITRINE_BUILD_NATIVE_ACCEL" = "
       if [ "$VITRINE_AGENT_IMPL" = "rust" ]; then \
         ARCH_SEL="${TARGETARCH:-$(dpkg --print-architecture)}"; \
         if [ "$ARCH_SEL" = "arm64" ]; then \
-          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu || true; \
+          rustup target add aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu x86_64-pc-windows-gnullvm || true; \
         else \
-          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu || true; \
+          rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnullvm || true; \
         fi; \
       fi; \
     fi
