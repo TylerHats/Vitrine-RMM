@@ -10,11 +10,62 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="$BACKEND_DIR/dist/posix-agents"
 SRC="$SCRIPT_DIR/vitrine-posix-agent.cpp"
+AGENT_IMPL="${VITRINE_AGENT_IMPL:-cpp}"
 
 mkdir -p "$OUT_DIR"
 
 HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
+
+if [ "$AGENT_IMPL" = "rust" ]; then
+  AGENTS_DIR="$(cd "$BACKEND_DIR/../agents" && pwd)"
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "[!] ERROR: cargo not found; cannot build Rust POSIX native agents." >&2
+    exit 1
+  fi
+
+  build_rust_pair() {
+    local rust_target="$1"
+    local arch_tag="$2"
+    echo "[*] Building Rust Linux Desktop agent ($rust_target) -> vitrine-agent-linux-$arch_tag"
+    (cd "$AGENTS_DIR" && cargo build --release --target "$rust_target" -p vitrine-agent-posix)
+    cp "$AGENTS_DIR/target/$rust_target/release/vitrine-agent-posix" "$OUT_DIR/vitrine-agent-linux-$arch_tag"
+    chmod 755 "$OUT_DIR/vitrine-agent-linux-$arch_tag"
+
+    echo "[*] Building Rust Linux Headless agent ($rust_target) -> vitrine-agent-linux-headless-$arch_tag"
+    (cd "$AGENTS_DIR" && cargo build --release --no-default-features --target "$rust_target" -p vitrine-agent-posix)
+    cp "$AGENTS_DIR/target/$rust_target/release/vitrine-agent-posix" "$OUT_DIR/vitrine-agent-linux-headless-$arch_tag"
+    chmod 755 "$OUT_DIR/vitrine-agent-linux-headless-$arch_tag"
+  }
+
+  if [ "$HOST_OS" = "Linux" ]; then
+    build_rust_pair "x86_64-unknown-linux-gnu" "x86_64"
+    if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+      build_rust_pair "aarch64-unknown-linux-gnu" "arm64"
+    else
+      echo "[*] Skipping Rust Linux ARM64 cross-build (aarch64-linux-gnu-gcc not found)."
+    fi
+  elif [ "$HOST_OS" = "Darwin" ]; then
+    echo "[*] Building Rust macOS Universal native agent -> vitrine-agent-macos-universal"
+    (cd "$AGENTS_DIR" && cargo build --release --target aarch64-apple-darwin -p vitrine-agent-posix)
+    (cd "$AGENTS_DIR" && cargo build --release --target x86_64-apple-darwin -p vitrine-agent-posix)
+    if command -v lipo >/dev/null 2>&1; then
+      lipo -create \
+        "$AGENTS_DIR/target/aarch64-apple-darwin/release/vitrine-agent-posix" \
+        "$AGENTS_DIR/target/x86_64-apple-darwin/release/vitrine-agent-posix" \
+        -output "$OUT_DIR/vitrine-agent-macos-universal"
+      chmod 755 "$OUT_DIR/vitrine-agent-macos-universal"
+    else
+      echo "[!] ERROR: lipo not found for macOS universal binary." >&2
+      exit 1
+    fi
+  else
+    echo "[*] Rust POSIX agent builder skipped on unsupported host OS: $HOST_OS"
+  fi
+
+  ls -lh "$OUT_DIR" || true
+  exit 0
+fi
 
 pick_cxx() {
   for cand in clang++ g++ c++; do
