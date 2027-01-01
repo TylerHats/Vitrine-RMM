@@ -230,21 +230,34 @@ const meshCentralMigrationProvider: MigrationProvider = {
         continue;
       }
       const osType = dev?.os_type || 'windows';
+      const cmd =
+        osType === 'windows'
+          ? `Write-Output "VITRINE_HEALTH_OK|$env:COMPUTERNAME|$([Environment]::OSVersion.VersionString)"`
+          : `echo "VITRINE_HEALTH_OK|$(hostname)|$(uname -sr)"`;
       const rpc = await agentSocketHub.executeRpcCommand(deviceId, {
-        command: osType === 'windows' ? 'Write-Output VITRINE_HEALTH_OK' : 'echo VITRINE_HEALTH_OK',
+        command: cmd,
         shell: osType === 'windows' ? 'powershell' : 'bash',
         timeoutMs: 9000
       });
-      const rpcHealthy = Boolean(rpc && rpc.live && rpc.exitCode === 0 && rpc.output.includes('VITRINE_HEALTH_OK'));
+      const out = String(rpc?.output || '').trim();
+      const matchLine = out.split(/\r?\n/).find((l) => l.includes('VITRINE_HEALTH_OK|'));
+      const rpcHealthy = Boolean(rpc && rpc.live && rpc.exitCode === 0 && matchLine);
+      let detail = '';
+      if (rpcHealthy && matchLine) {
+        const parts = matchLine.split('|');
+        const repHost = (parts[1] || hostname).trim();
+        const repOs = (parts[2] || osType).trim();
+        detail = `Bidirectional WSS + RPC + telemetry check passed (${repHost} — ${repOs}).`;
+      } else {
+        detail = `Connected, but bidirectional verification failed (${rpc ? `exit ${rpc.exitCode}: ${out.slice(0, 120)}` : 'timeout'}).`;
+      }
       results.push({
         deviceId,
         hostname,
         wsConnected: true,
         rpcHealthy,
         verified: rpcHealthy,
-        detail: rpcHealthy
-          ? 'Agent connection and command check passed.'
-          : `Connected, but command verification failed (${rpc ? `exit ${rpc.exitCode}: ${rpc.output.slice(0, 120)}` : 'timeout'}).`
+        detail
       });
     }
     return results;

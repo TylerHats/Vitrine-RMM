@@ -10,7 +10,7 @@
   },
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "build": "tsc && bash windows-agent/build.sh && bash posix-agent/build.sh",
+    "build": "tsc && bash -c 'bash windows-agent/build.sh & p1=$!; bash posix-agent/build.sh & p2=$!; wait \"$p1\"; r1=$?; wait \"$p2\"; r2=$?; exit $((r1 | r2))'",
     "start": "node dist/server.js",
     "test": "node --import tsx --test tests/*.test.ts",
     "seed": "node --input-type=module -e \"import('./dist/db/index.js').then(m => m.initDatabase())\"",

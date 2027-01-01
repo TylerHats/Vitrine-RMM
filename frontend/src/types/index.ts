@@ -10,6 +10,8 @@ export interface Device {
   os_version: string;
   os_build: string;
   ip_address: string;
+  public_ip?: string;
+  public_ipv6?: string;
   mac_address: string;
   status: 'online' | 'offline' | 'isolated' | 'reboot_pending';
   device_role: string;
@@ -75,7 +77,6 @@ export interface Device {
   net_tx_mbps?: number;
   uptime_seconds?: number;
   hardware_details_json?: string;
-  public_ip?: string;
   ws_connected?: number | boolean;
   agent_transport?: string;
   agent_binary_variant?: string;
@@ -142,6 +143,7 @@ export interface ConditionAlertRule {
   thresholdValue: number;
   thresholdUnit: 'hours' | 'days' | 'percent' | 'cvss' | 'state';
   severity: 'info' | 'warning' | 'critical';
+  sustainMinutes?: number;
   notifyWebUi: boolean;
   notifyEmail: boolean;
   createPsaTicket: boolean;
@@ -1009,6 +1011,8 @@ export interface NetworkAppliance {
   appliance_type: SpecialtyApplianceType;
   vendor_model: string;
   ip_address: string;
+  public_ip?: string;
+  public_ipv6?: string;
   mac_address: string;
   snmp_version: string;
   integration_protocol?: string;
@@ -1850,6 +1854,30 @@ export interface TelemetryUptimeSegment {
   start: string;
   end: string;
   durationMs: number;
+  actualStart?: string;
+  actualEnd?: string;
+  actualDurationMs?: number;
+}
+
+export interface TelemetryOfflineInterval {
+  start: string;
+  end: string;
+}
+
+export interface TelemetryNicSnapshot {
+  name: string;
+  mac?: string;
+  connected: boolean;
+  rxMbps: number;
+  txMbps: number;
+}
+
+export interface TelemetryKnownNic {
+  name: string;
+  mac?: string;
+  connected?: boolean;
+  ipv4?: string;
+  ipv6?: string;
 }
 
 export interface TelemetryHistoryPoint {
@@ -1865,6 +1893,7 @@ export interface TelemetryHistoryPoint {
   net_tx_mbps: number;
   net_total_mbps: number;
   volumes?: TelemetryVolumeSnapshot[];
+  nics?: TelemetryNicSnapshot[];
 }
 
 export interface TelemetrySeriesStats {
@@ -1884,6 +1913,8 @@ export interface TelemetryHistoryResponse {
   gapThresholdMs?: number;
   uptimePct?: number | null;
   uptimeSegments?: TelemetryUptimeSegment[];
+  offlineIntervals?: TelemetryOfflineInterval[];
+  knownNics?: TelemetryKnownNic[];
   current: {
     cpu_usage: number;
     ram_used_gb: number;
@@ -2004,9 +2035,11 @@ export interface DeviceHardwareDetails {
   network: {
     primaryIp: string;
     primaryMac: string;
+    publicIp?: string;
+    publicIpv6?: string;
     netRxMbps: number;
     netTxMbps: number;
-    adapters: Array<{ name?: string; mac?: string; ipv4?: string; ipv6?: string }>;
+    adapters: Array<{ name?: string; mac?: string; ipv4?: string; ipv6?: string; connected?: boolean }>;
   };
   os: {
     osType: string;

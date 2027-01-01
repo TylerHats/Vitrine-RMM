@@ -852,7 +852,7 @@ class WinMediaSessionManager {
     HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
     if (hJob) {
       JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
-      jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
       SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
     }
     return hJob;
@@ -1408,13 +1408,13 @@ class WinMediaSessionManager {
 
     if (hProc) {
       if (WaitForSingleObject(hProc, 200) == WAIT_TIMEOUT) {
-        if (hJob) TerminateJobObject(hJob, 0);
+        if (hJob && mode != "ghost") TerminateJobObject(hJob, 0);
         TerminateProcess(hProc, 0);
       }
       CloseHandle(hProc);
     }
     if (hJob) {
-      TerminateJobObject(hJob, 0);
+      if (mode != "ghost") TerminateJobObject(hJob, 0);
       CloseHandle(hJob);
     }
   }
@@ -1442,13 +1442,13 @@ class WinMediaSessionManager {
 
       if (hProcDup) {
         if (WaitForSingleObject(hProcDup, 1500) == WAIT_TIMEOUT) {
-          if (hJobDup) TerminateJobObject(hJobDup, 0);
+          if (hJobDup && mode != "ghost") TerminateJobObject(hJobDup, 0);
           TerminateProcess(hProcDup, 0);
         }
         CloseHandle(hProcDup);
       }
       if (hJobDup) {
-        TerminateJobObject(hJobDup, 0);
+        if (mode != "ghost") TerminateJobObject(hJobDup, 0);
         CloseHandle(hJobDup);
       }
 
@@ -1941,18 +1941,14 @@ class WinMediaSessionManager {
       wchar_t winDir[MAX_PATH]{};
       UINT wLen = GetWindowsDirectoryW(winDir, MAX_PATH);
       std::wstring baseWin = (wLen > 0 && wLen < MAX_PATH) ? std::wstring(winDir, wLen) : L"C:\\Windows";
-      // /n,/separate opens a standalone File Explorer window reliably on Win11 without starting Progman
-      return L"\"" + joinPath(baseWin, L"explorer.exe") + L"\" /n,/separate,::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+      // Space-separated /separate with real path opens a standalone Explorer window reliably on Win11
+      return L"\"" + joinPath(baseWin, L"explorer.exe") + L"\" /separate C:\\";
     }
     if (cLow == "mmc" || cLow == "mmc.exe") {
       return L"\"" + getSystemBinaryPath(L"mmc.exe") + L"\"";
     }
     if (cLow == "control" || cLow == "control.exe") {
-      wchar_t winDir[MAX_PATH]{};
-      UINT wLen = GetWindowsDirectoryW(winDir, MAX_PATH);
-      std::wstring baseWin = (wLen > 0 && wLen < MAX_PATH) ? std::wstring(winDir, wLen) : L"C:\\Windows";
-      // Launch Control Panel via standalone explorer /n,/separate so it works reliably across repeated sessions
-      return L"\"" + joinPath(baseWin, L"explorer.exe") + L"\" /n,/separate,::{26EE0668-A00A-44D7-9371-BEB064C98683}";
+      return L"\"" + getSystemBinaryPath(L"control.exe") + L"\"";
     }
     if (cLow == "msiexec" || cLow == "msiexec.exe") {
       return L"\"" + getSystemBinaryPath(L"msiexec.exe") + L"\"";
@@ -1990,10 +1986,6 @@ class WinMediaSessionManager {
 
   void launchGhostApp(const std::string& cmd) {
     if (ghostDeskFullName.empty() || InterlockedCompareExchange(&stopFlag, 0, 0) != 0) return;
-    EnterCriticalSection(&cs);
-    if (!hGhostJob) hGhostJob = createKillOnCloseJob();
-    HANDLE jobHandle = hGhostJob;
-    LeaveCriticalSection(&cs);
     std::wstring wCmd = sanitizeGhostAppCmd(cmd);
     if (wCmd.empty()) return;
     std::vector<wchar_t> cmdBuf(wCmd.begin(), wCmd.end());
@@ -2009,7 +2001,12 @@ class WinMediaSessionManager {
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_SHOWNORMAL;
     PROCESS_INFORMATION pi{};
-    if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP, nullptr, sysDirStr.c_str(), &si, &pi)) {
+    DWORD baseFlags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP;
+    BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, baseFlags | CREATE_BREAKAWAY_FROM_JOB, nullptr, sysDirStr.c_str(), &si, &pi);
+    if (!ok && GetLastError() == ERROR_ACCESS_DENIED) {
+      ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, baseFlags, nullptr, sysDirStr.c_str(), &si, &pi);
+    }
+    if (ok) {
       CloseHandle(pi.hThread);
       CloseHandle(pi.hProcess);
     }
@@ -3232,9 +3229,21 @@ class WinMediaSessionManager {
       }
       enableDpiAwareness();
       if (reopenedExisting) {
-        GhostCombinedEnumCtx existCtx{};
-        EnumDesktopWindows(hGhostDesk, collectGhostAllWindowsProc, reinterpret_cast<LPARAM>(&existCtx));
-        if (!existCtx.taskbarHwnds.empty()) {
+        int anyGhostWinCount = 0;
+        EnumDesktopWindows(
+            hGhostDesk,
+            [](HWND hwnd, LPARAM lp) -> BOOL {
+              wchar_t cls[64]{};
+              GetClassNameW(hwnd, cls, 64);
+              if (isGhostIgnoredHelperClass(cls)) return TRUE;
+              if (GetWindowTextLengthW(hwnd) > 0 || IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+                *reinterpret_cast<int*>(lp) += 1;
+                return FALSE;
+              }
+              return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&anyGhostWinCount));
+        if (anyGhostWinCount > 0) {
           EnterCriticalSection(&cs);
           launchDefaultPending = false;
           LeaveCriticalSection(&cs);

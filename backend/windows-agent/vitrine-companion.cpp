@@ -2342,7 +2342,8 @@ static bool executeSingleAgentTask(
                                       allowSelfSigned, uErr);
     sendTaskResultDual(srv, tok, devId, taskId, ok ? 0 : 1,
                        ok ? ("OTA update staged (" +
-                             pObj.getStr("targetVersion", "latest") +
+                             pObj.getStr("displayVersion",
+                                         pObj.getStr("targetVersion", "latest")) +
                              "); restarting service")
                           : "",
                        uErr, "", allowSelfSigned, ws);

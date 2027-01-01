@@ -1433,6 +1433,8 @@ export function runDatabaseMigrations() {
   }
   safeAddColumn('devices', 'amt_supported INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('device_telemetry_history', 'volumes_json TEXT');
+  safeAddColumn('device_telemetry_history', 'nics_json TEXT');
+  safeAddColumn('devices', "public_ipv6 TEXT NOT NULL DEFAULT ''");
   safeAddColumn('devices', 'amt_provisioned INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', "amt_version TEXT NOT NULL DEFAULT ''");
   safeAddColumn('devices', "mesh_server_id TEXT NOT NULL DEFAULT 'ms2-primary'");
@@ -2370,6 +2372,25 @@ export function runDatabaseMigrations() {
       cache_key TEXT PRIMARY KEY,
       vulns_json TEXT NOT NULL,
       checked_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS device_availability_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      device_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('online', 'offline')),
+      recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_device_avail_dev_ts
+      ON device_availability_events (device_id, recorded_at DESC);
+
+    CREATE TABLE IF NOT EXISTS alert_condition_breach_state (
+      device_id TEXT NOT NULL,
+      condition_id TEXT NOT NULL,
+      first_breached_at TEXT NOT NULL,
+      consecutive_breaches INTEGER NOT NULL DEFAULT 1,
+      last_checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (device_id, condition_id)
     );
   `);
 

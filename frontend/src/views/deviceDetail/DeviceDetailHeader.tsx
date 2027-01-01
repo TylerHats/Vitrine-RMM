@@ -12,6 +12,7 @@ import {
   Monitor,
   Network,
   Play,
+  Power,
   RotateCw,
   ShieldAlert,
   ShieldCheck,
@@ -105,6 +106,8 @@ interface DeviceDetailHeaderProps {
   amtNotice: string | null;
   onDismissAmtNotice: () => void;
   onToggleMaintenance: () => void;
+  onTriggerPowerAction?: (payload: { action: 'reboot' | 'shutdown'; scheduleAt?: string | null }) => void;
+  powerBusy?: boolean;
 }
 
 export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
@@ -165,21 +168,30 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
   onRequestPurgeFromArchive,
   wolChainResult,
   onHideWolTrace,
-  onToggleMaintenance
+  onToggleMaintenance,
+  onTriggerPowerAction,
+  powerBusy = false
 }) => {
   const [showMoreActions, setShowMoreActions] = useState(false);
   const moreActionsRef = useRef<HTMLDivElement | null>(null);
+  const [showPowerMenu, setShowPowerMenu] = useState(false);
+  const powerMenuRef = useRef<HTMLDivElement | null>(null);
+  const [schedPowerAction, setSchedPowerAction] = useState<'reboot' | 'shutdown'>('reboot');
+  const [schedPowerAt, setSchedPowerAt] = useState('');
 
   useEffect(() => {
-    if (!showMoreActions) return;
+    if (!showMoreActions && !showPowerMenu) return;
     const onDocClick = (e: MouseEvent) => {
-      if (moreActionsRef.current && !moreActionsRef.current.contains(e.target as Node)) {
+      if (showMoreActions && moreActionsRef.current && !moreActionsRef.current.contains(e.target as Node)) {
         setShowMoreActions(false);
+      }
+      if (showPowerMenu && powerMenuRef.current && !powerMenuRef.current.contains(e.target as Node)) {
+        setShowPowerMenu(false);
       }
     };
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
-  }, [showMoreActions]);
+  }, [showMoreActions, showPowerMenu]);
 
   return (
     <>
@@ -378,6 +390,115 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
             >
               <Play size={16} />
             </button>
+            {onTriggerPowerAction && (
+              <div ref={powerMenuRef} style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  className="btn-glass"
+                  onClick={() => setShowPowerMenu((v) => !v)}
+                  disabled={powerBusy}
+                  title="Power Actions (Reboot / Shut Down / Schedule)"
+                  aria-label="Power Actions"
+                  id="btn-device-power-menu"
+                  style={{
+                    width: '38px',
+                    height: '38px',
+                    padding: 0,
+                    borderRadius: '10px',
+                    justifyContent: 'center',
+                    background: showPowerMenu ? 'rgba(239, 68, 68, 0.22)' : 'rgba(239, 68, 68, 0.1)',
+                    border: '1px solid rgba(239, 68, 68, 0.38)',
+                    color: '#f87171'
+                  }}
+                >
+                  <Power size={16} />
+                </button>
+                {showPowerMenu && (
+                  <div
+                    className="glass-card"
+                    style={{
+                      position: 'absolute',
+                      top: 'calc(100% + 6px)',
+                      right: 0,
+                      width: '268px',
+                      padding: '0.75rem',
+                      zIndex: 80,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.5rem',
+                      background: 'var(--surface-elevated)',
+                      border: '1px solid var(--glass-border-highlight)',
+                      boxShadow: '0 16px 36px rgba(0, 0, 0, 0.55)'
+                    }}
+                  >
+                    <div style={{ fontSize: '0.73rem', fontWeight: 700, color: 'var(--text-dim)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                      Immediate Power
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.4rem' }}>
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{ fontSize: '0.74rem', padding: '0.35rem 0.5rem', justifyContent: 'center', color: 'var(--accent-warning)', borderColor: 'rgba(245, 158, 11, 0.35)' }}
+                        disabled={powerBusy}
+                        onClick={() => {
+                          setShowPowerMenu(false);
+                          onTriggerPowerAction({ action: 'reboot' });
+                        }}
+                      >
+                        <RotateCw size={12} /> Reboot Now
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{ fontSize: '0.74rem', padding: '0.35rem 0.5rem', justifyContent: 'center', color: '#f87171', borderColor: 'rgba(239, 68, 68, 0.35)' }}
+                        disabled={powerBusy}
+                        onClick={() => {
+                          setShowPowerMenu(false);
+                          onTriggerPowerAction({ action: 'shutdown' });
+                        }}
+                      >
+                        <Power size={12} /> Shut Down
+                      </button>
+                    </div>
+                    <div style={{ borderTop: '1px solid var(--glass-border)', paddingTop: '0.5rem', display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                      <div style={{ fontSize: '0.73rem', fontWeight: 700, color: 'var(--text-dim)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                        Schedule Power Action
+                      </div>
+                      <select
+                        className="glass-select"
+                        value={schedPowerAction}
+                        onChange={(e) => setSchedPowerAction(e.target.value as 'reboot' | 'shutdown')}
+                        style={{ fontSize: '0.74rem', padding: '0.28rem 0.5rem' }}
+                      >
+                        <option value="reboot">Schedule Reboot</option>
+                        <option value="shutdown">Schedule Shut Down</option>
+                      </select>
+                      <input
+                        type="datetime-local"
+                        className="glass-input"
+                        value={schedPowerAt}
+                        onChange={(e) => setSchedPowerAt(e.target.value)}
+                        style={{ fontSize: '0.74rem', padding: '0.28rem 0.5rem' }}
+                      />
+                      <button
+                        type="button"
+                        className="btn-glass btn-primary"
+                        disabled={!schedPowerAt || powerBusy}
+                        style={{ fontSize: '0.74rem', padding: '0.35rem 0.55rem', justifyContent: 'center' }}
+                        onClick={() => {
+                          const iso = new Date(schedPowerAt).toISOString();
+                          setShowPowerMenu(false);
+                          setSchedPowerAt('');
+                          onTriggerPowerAction({ action: schedPowerAction, scheduleAt: iso });
+                        }}
+                      >
+                        <Clock size={12} /> Schedule {schedPowerAction === 'reboot' ? 'Reboot' : 'Shut Down'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
             {isTemporaryOrNonServiceAgent(device) && (
               <button
                 type="button"

@@ -15,6 +15,7 @@ import {
 } from './checkinProcessor.js';
 import { buildEffectiveTrayConfigForDevice } from '../policy/index.js';
 import { mediaHub } from '../media/mediaHub.js';
+import { recordDeviceAvailabilityTransition } from '../telemetry/index.js';
 import { registerConsentPromptSender, recordAgentConsentResponse } from '../consent/index.js';
 import { mergeHardwareDetailsJson } from '../telemetry/index.js';
 import { decodeVft1Frame, encodeVft1Frame, parseVmfFrame } from '../native/index.js';
@@ -201,6 +202,7 @@ export class AgentSocketHub {
   private telemetrySubscribers = new Map<string, Set<any>>();
   private latestTypingPreview = new Map<string, ChatTypingPreviewState>();
   private chatWindowStateByDevice = new Map<string, { open: boolean; updatedAt: number }>();
+  private offlineGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private heartbeatTimer: ReturnType<typeof setInterval>;
 
   private isWindowRateLimited(
@@ -255,7 +257,7 @@ export class AgentSocketHub {
     this.heartbeatTimer = setInterval(() => {
       const now = Date.now();
       for (const session of Array.from(this.sessions.values())) {
-        if (now - session.lastPongAt > 70_000 || session.socket.readyState !== 1) {
+        if (now - session.lastPongAt > 40_000 || session.socket.readyState !== 1) {
           this.cleanupSession(session, 'Heartbeat timeout', false);
           try {
             session.socket.terminate ? session.socket.terminate() : session.socket.close(4000, 'Heartbeat timeout');
@@ -267,7 +269,7 @@ export class AgentSocketHub {
         } catch {}
         this.sendJson(session.socket, { type: 'ping', ts: now });
       }
-    }, 25_000);
+    }, 15_000);
     if (typeof this.heartbeatTimer.unref === 'function') this.heartbeatTimer.unref();
   }
 
@@ -300,6 +302,7 @@ export class AgentSocketHub {
       if (this.chatWindowStateByDevice.get(devId)?.open) {
         this.setChatWindowOpen(devId, false);
       }
+      this.scheduleOfflineVerification(devId);
     }
 
     for (const [reqId, w] of this.pendingRpc.entries()) {
@@ -919,6 +922,11 @@ export class AgentSocketHub {
     const cleanup = () => this.cleanupSession(session, 'Agent WebSocket disconnected', false);
     session.cleanup = cleanup;
     this.sessions.set(dev.id, session);
+    const pendingOffline = this.offlineGraceTimers.get(dev.id);
+    if (pendingOffline) {
+      clearTimeout(pendingOffline);
+      this.offlineGraceTimers.delete(dev.id);
+    }
 
     try {
       db.prepare(
@@ -930,6 +938,7 @@ export class AgentSocketHub {
              last_seen = CURRENT_TIMESTAMP
          WHERE id = ?`
       ).run(variant, dev.id);
+      recordDeviceAvailabilityTransition(dev.id, 'online');
     } catch {}
 
     if (typeof socket.on === 'function') {
@@ -2280,8 +2289,80 @@ export class AgentSocketHub {
     };
   }
 
+  private scheduleOfflineVerification(deviceId: string): void {
+    const existing = this.offlineGraceTimers.get(deviceId);
+    if (existing) clearTimeout(existing);
+    if (process.env.NODE_ENV === 'test') return;
+
+    let pollSec = 60;
+    try {
+      const row = db
+        .prepare("SELECT telemetry_interval_sec FROM policies WHERE tier = 'global' LIMIT 1")
+        .get() as { telemetry_interval_sec?: number } | undefined;
+      if (row?.telemetry_interval_sec && Number.isFinite(Number(row.telemetry_interval_sec))) {
+        pollSec = Math.max(15, Math.min(3600, Number(row.telemetry_interval_sec)));
+      }
+    } catch {}
+    const retrySec = Math.min(60, Math.max(5, Math.round(pollSec / 4)));
+    let checksRemaining = 2;
+    let disconnectSeenAt = '';
+    try {
+      const r = db.prepare('SELECT last_seen FROM devices WHERE id = ?').get(deviceId) as { last_seen?: string } | undefined;
+      disconnectSeenAt = String(r?.last_seen || '');
+    } catch {}
+
+    const runCheck = () => {
+      if (this.sessions.has(deviceId)) {
+        this.offlineGraceTimers.delete(deviceId);
+        return;
+      }
+      try {
+        const r = db
+          .prepare('SELECT status, last_seen FROM devices WHERE id = ?')
+          .get(deviceId) as { status?: string; last_seen?: string } | undefined;
+        if (!r || r.status !== 'online') {
+          this.offlineGraceTimers.delete(deviceId);
+          return;
+        }
+        if (String(r.last_seen || '') !== disconnectSeenAt && r.last_seen) {
+          this.offlineGraceTimers.delete(deviceId);
+          return;
+        }
+      } catch {
+        this.offlineGraceTimers.delete(deviceId);
+        return;
+      }
+
+      checksRemaining -= 1;
+      if (checksRemaining > 0) {
+        const t = setTimeout(runCheck, retrySec * 1000);
+        if (typeof t.unref === 'function') t.unref();
+        this.offlineGraceTimers.set(deviceId, t);
+        return;
+      }
+
+      this.offlineGraceTimers.delete(deviceId);
+      try {
+        const upd = db
+          .prepare("UPDATE devices SET status = 'offline', ws_connected = 0 WHERE id = ? AND status = 'online'")
+          .run(deviceId);
+        if (upd.changes > 0) {
+          recordDeviceAvailabilityTransition(deviceId, 'offline');
+        }
+      } catch {}
+    };
+
+    const first = setTimeout(runCheck, retrySec * 1000);
+    if (typeof first.unref === 'function') first.unref();
+    this.offlineGraceTimers.set(deviceId, first);
+  }
+
   public shutdown(): void {
     clearInterval(this.heartbeatTimer);
+    for (const t of this.offlineGraceTimers.values()) {
+      clearTimeout(t);
+    }
+    this.offlineGraceTimers.clear();
     for (const sess of Array.from(this.sessions.values())) {
       this.cleanupSession(sess, 'Server shutting down', false);
       try {

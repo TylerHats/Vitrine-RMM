@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { normalizeMemoryModules } from '../../utils/hardwareNormalize.js';
 import { classifyFileTransferError } from '../../utils/fileTransferErrors.js';
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
 import crypto from 'crypto';
 import { db, RECORDINGS_DIR_PATH, DATA_DIR_PATH, getDbMetadataGeneration } from '../../db/index.js';
@@ -1031,8 +1032,135 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     const { id } = request.params as { id: string };
     const access = ensureDeviceTenantAccess(request, reply, id);
     if (!access.allowed || !access.device) return reply;
-    const query = (request.query || {}) as { range?: string };
-    return queryDeviceTelemetryHistory(id, query.range || '24h');
+    const query = (request.query || {}) as { range?: string; start?: string; end?: string };
+    return queryDeviceTelemetryHistory(id, query.range || '24h', {
+      start: query.start,
+      end: query.end
+    });
+  });
+
+  server.post('/api/devices/:id/power', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+    if (!isTechnicianOrAbove(request.auth?.user?.role) && !hasUserPermission(request.auth?.user, 'scripts:run')) {
+      return reply.status(403).send({ error: 'Forbidden: insufficient permissions to run power actions' });
+    }
+    const body = (request.body || {}) as {
+      action?: 'reboot' | 'shutdown';
+      scheduleAt?: string | null;
+      reason?: string;
+    };
+    const action = body.action === 'shutdown' ? 'shutdown' : body.action === 'reboot' ? 'reboot' : null;
+    if (!action) {
+      return reply.status(400).send({ error: 'action must be "reboot" or "shutdown"' });
+    }
+
+    const dev = access.device as { id: string; hostname: string; os_type?: string; tenant_id?: string | null };
+    const osType = String(dev.os_type || 'windows').toLowerCase();
+    const isWin = osType === 'windows';
+    const label = action === 'reboot' ? 'Reboot Endpoint' : 'Shut Down Endpoint';
+    const powerCmd = isWin
+      ? action === 'reboot'
+        ? 'shutdown.exe /r /t 5 /f'
+        : 'shutdown.exe /s /t 5 /f'
+      : action === 'reboot'
+        ? 'shutdown -r now'
+        : 'shutdown -h now';
+    const actor = getActorUsername(request);
+
+    if (body.scheduleAt && String(body.scheduleAt).trim()) {
+      const schedMs = Date.parse(String(body.scheduleAt).trim());
+      if (!Number.isFinite(schedMs) || schedMs <= Date.now() + 10_000) {
+        return reply.status(400).send({ error: 'Scheduled time must be in the future.' });
+      }
+      const runAtIso = new Date(schedMs).toISOString();
+      const autoId = `auto-pwr-${crypto.randomUUID().slice(0, 8)}`;
+      const scriptId = `scr-sys-pwr-${action}-${isWin ? 'win' : 'posix'}`;
+      try {
+        db.prepare(
+          `INSERT OR IGNORE INTO scripts (id, name, description, language, code, category)
+           VALUES (?, ?, ?, ?, ?, 'Power')`
+        ).run(
+          scriptId,
+          label,
+          `System quick ${action} action`,
+          isWin ? 'powershell' : 'bash',
+          powerCmd
+        );
+      } catch {}
+      db.prepare(
+        `INSERT INTO scheduled_automations (
+           id, name, script_id, target_type, target_id, trigger_type, schedule_type, next_run_at, enabled, created_by, tenant_id
+         ) VALUES (?, ?, ?, 'device', ?, 'once', 'once', ?, 1, ?, ?)`
+      ).run(
+        autoId,
+        `${label}: ${dev.hostname}`,
+        scriptId,
+        dev.id,
+        runAtIso,
+        actor,
+        dev.tenant_id || null
+      );
+      db.prepare(
+        `INSERT INTO audit_logs (id, username, device_id, action, details)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(
+        `aud-pwr-${crypto.randomUUID().slice(0, 8)}`,
+        actor,
+        dev.id,
+        `Scheduled ${label}`,
+        `Scheduled ${action} on ${dev.hostname} for ${runAtIso}${body.reason ? ` (${String(body.reason).slice(0, 160)})` : ''}.`
+      );
+      return { success: true, scheduled: true, automationId: autoId, action, runAt: runAtIso };
+    }
+
+    const taskId = `task-pwr-${crypto.randomUUID().slice(0, 10)}`;
+    const payloadJson = JSON.stringify({
+      name: label,
+      shell: isWin ? 'powershell' : 'bash',
+      language: isWin ? 'powershell' : 'bash',
+      code: powerCmd,
+      runAs: 'system',
+      action
+    });
+    db.prepare(
+      `INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status, created_by)
+       VALUES (?, ?, ?, 'script', ?, 'queued', ?)`
+    ).run(taskId, dev.id, dev.tenant_id || null, payloadJson, actor);
+
+    const dispatched = agentSocketHub.dispatchTaskIfConnected(dev.id, {
+      id: taskId,
+      task_type: 'script',
+      payload_json: payloadJson
+    });
+
+    db.prepare(
+      `INSERT INTO audit_logs (id, username, device_id, action, details)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(
+      `aud-pwr-${crypto.randomUUID().slice(0, 8)}`,
+      actor,
+      dev.id,
+      `Immediate ${label}`,
+      `${dispatched ? 'Dispatched' : 'Queued'} immediate ${action} on ${dev.hostname}${body.reason ? ` (${String(body.reason).slice(0, 160)})` : ''}.`
+    );
+
+    return {
+      success: true,
+      scheduled: false,
+      dispatched,
+      taskId,
+      action
+    };
+  });
+
+  // Lightweight agent IP echo endpoint so dual-stack agents can probe their IPv4 egress without external APIs
+  server.get('/api/agent/my-ip', async (request, reply) => {
+    const rawIp = String(request.ip || '').trim();
+    const norm = rawIp.startsWith('::ffff:') ? rawIp.slice(7) : rawIp;
+    const family = net.isIP(norm);
+    return reply.send({ ip: family ? norm : '', family });
   });
 
   server.post('/api/devices/:id/telemetry-sample', async (request, reply) => {
@@ -1269,6 +1397,8 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       network: {
         primaryIp: dev.ip_address || '',
         primaryMac: dev.mac_address || '',
+        publicIp: String(dev.public_ip || ''),
+        publicIpv6: String(dev.public_ipv6 || ''),
         netRxMbps: Number(dev.net_rx_mbps || 0),
         netTxMbps: Number(dev.net_tx_mbps || 0),
         adapters: Array.isArray(parsedDetails.networkAdapters)

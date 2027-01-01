@@ -1308,7 +1308,8 @@ VITRINE_PY`;
       const execRes = await this.executeCommandOnNode(deviceId, script, {
         runAs: 'system',
         shell: osType === 'windows' ? 'powershell' : osType === 'linux' ? 'bash' : 'zsh',
-        timeoutMs: detailed ? 25000 : 12000
+        timeoutMs: detailed ? 25000 : 12000,
+        noQueue: true
       });
 
       if (!execRes.live) {
@@ -1352,6 +1353,7 @@ VITRINE_PY`;
         diskTotalGb: parsed.diskTotalGb,
         netRxMbps: parsed.netRxMbps,
         netTxMbps: parsed.netTxMbps,
+        nics: Array.isArray(parsed.nics) ? parsed.nics : null,
         uptimeSeconds: parsed.uptimeSeconds,
         loggedInUser: parsed.loggedInUser,
         hardwareDetails: normalizedHwDetails,
@@ -1707,7 +1709,7 @@ PYMACLAPS`;
     const osType = this.getDeviceOs(deviceId);
     if (osType === 'windows') {
       const ps = `$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $cores = [Math]::Max(1, [Environment]::ProcessorCount); $t1 = @{}; Get-Process | ForEach-Object { try { if ($_.TotalProcessorTime) { $t1[$_.Id] = $_.TotalProcessorTime.TotalSeconds } } catch {} }; $sw = [System.Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds 350; $elapsed = [Math]::Max(0.1, $sw.Elapsed.TotalSeconds); $rows = Get-Process | ForEach-Object { $pct = 0.0; try { if ($t1.ContainsKey($_.Id) -and $_.TotalProcessorTime) { $d = $_.TotalProcessorTime.TotalSeconds - $t1[$_.Id]; if ($d -gt 0) { $pct = [math]::Min(100.0, [math]::Round(($d / ($elapsed * $cores)) * 100.0, 1)) } } } catch {}; [PSCustomObject]@{ Id = [int]$_.Id; ProcessName = [string]$_.ProcessName; CpuPct = $pct; MemMb = [math]::Round($_.WorkingSet64/1MB,1); Threads = [int]$_.Threads.Count } }; Write-Output "__VJ_START__"; ($rows | Sort-Object @{E={$_.CpuPct};Descending=$true}, @{E={$_.MemMb};Descending=$true} | Select-Object -First 250) | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const parsed = JSON.parse(extractDelimitedJson(res.output));
@@ -1732,7 +1734,7 @@ PYMACLAPS`;
       }
     } else {
       const cmd = `echo "__VJ_START__"; if command -v python3 >/dev/null 2>&1; then python3 -c 'import os,subprocess,json; cores=max(1,os.cpu_count() or 1); out=subprocess.check_output(["ps","-axo","pid,user,pcpu,rss,comm"],text=True); rows=[]; [rows.append({"pid":int(p[0]),"user":p[1],"cpu":round(min(100.0,float(p[2])/cores),1),"memoryMb":round(int(p[3])/1024.0,1),"threads":1,"name":p[4]}) for line in out.splitlines()[1:] for p in [line.split(None,4)] if len(p)==5 and p[0].isdigit()]; rows.sort(key=lambda x:(x["cpu"],x["memoryMb"]),reverse=True); print(json.dumps(rows[:250]))'; else CORES=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1); ps -axo pid,user,pcpu,rss,comm | tail -n +2 | head -n 250 | awk -v cores="$CORES" '{if(cores<1) cores=1; u=$2; name=$5; for(i=6;i<=NF;i++) name=name" "$i; gsub(/\\\\/,"\\\\\\\\",u); gsub(/"/,"\\\\\"",u); gsub(/\\\\/,"\\\\\\\\",name); gsub(/"/,"\\\\\"",name); cpu=$3/cores; if(cpu>100) cpu=100; printf "%s{\\"pid\\":%s,\\"user\\":\\"%s\\",\\"cpu\\":%.1f,\\"memoryMb\\":%.1f,\\"threads\\":1,\\"name\\":\\"%s\\"}", (NR>1?",":""), $1, u, cpu, $4/1024.0, name}' | awk 'BEGIN{printf "["} {print} END{print "]"}'; fi; echo "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as ProcessItem[];
@@ -1784,7 +1786,7 @@ PYMACLAPS`;
     const osType = this.getDeviceOs(deviceId);
     if (osType === 'windows') {
       const ps = `$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output "__VJ_START__"; Get-Service | Sort-Object @{E={if($_.Status -eq 'Running'){0}else{1}}}, Name | Select-Object -First 400 Name, DisplayName, @{N='StatusStr';E={$_.Status.ToString()}}, @{N='StartStr';E={$_.StartType.ToString()}} | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const parsed = JSON.parse(extractDelimitedJson(res.output));
@@ -1805,7 +1807,7 @@ PYMACLAPS`;
       }
     } else if (osType === 'linux') {
       const cmd = `echo "__VJ_START__"; if command -v python3 >/dev/null 2>&1; then python3 -c 'import subprocess,json; out=subprocess.check_output(["systemctl","list-units","--type=service","--all","--no-pager","--no-legend"],text=True); items=[]; [items.append({"name":p[0],"displayName":p[4] if len(p)>4 else p[0],"status":"Running" if p[2]=="active" and p[3]=="running" else "Stopped","startType":"Automatic"}) for l in out.splitlines() for p in [l.lstrip("● ").split(None,4)] if len(p)>=4 and p[0].endswith(".service")]; items.sort(key=lambda x:(0 if x["status"]=="Running" else 1, x["name"])); print(json.dumps(items[:400]))'; else systemctl list-units --type=service --all --no-pager --no-legend | head -n 400 | awk '{st=($3=="active"&&$4=="running")?"Running":"Stopped"; gsub(/"/,"",$0); printf "%s{\\"name\\":\\"%s\\",\\"displayName\\":\\"%s\\",\\"status\\":\\"%s\\",\\"startType\\":\\"Automatic\\"}", (NR>1?",":""), $1, $1, st}' | awk 'BEGIN{printf "["} {print} END{print "]"}'; fi; echo "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as ServiceItem[];
@@ -1821,7 +1823,7 @@ PYMACLAPS`;
       }
     } else {
       const py = `echo "__VJ_START__"; python3 -c 'import subprocess,json; out=subprocess.check_output(["launchctl","list"],text=True); items=[]; [items.append({"name":p[2],"displayName":p[2],"status":"Running" if p[0]!="-" else "Stopped","startType":"Automatic"}) for l in out.splitlines()[1:] for p in [l.split(None,2)] if len(p)==3]; items.sort(key=lambda x:(0 if x["status"]=="Running" else 1, x["name"])); print(json.dumps(items[:400]))'; echo "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as ServiceItem[];
@@ -1896,7 +1898,7 @@ PYMACLAPS`;
     if (osType === 'windows') {
       const litPath = normalizeWindowsRegistryLiteralPath(normalizedPath);
       const ps = `$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output "__VJ_START__"; $p = ${quotePowerShellLiteral(litPath)}; $subs = @(Get-ChildItem -LiteralPath $p -ErrorAction SilentlyContinue | Select-Object -ExpandProperty PSChildName); $vals = @(); $item = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue; if ($item) { foreach ($vn in $item.GetValueNames()) { $vals += @{ path = ${quotePowerShellLiteral(normalizedPath)}; name = if ($vn) { $vn } else { '(Default)' }; type = 'REG_' + $item.GetValueKind($vn).ToString().ToUpper(); value = [string]$item.GetValue($vn) } } }; @{ subkeys = $subs; values = $vals } | ConvertTo-Json -Depth 4 -Compress; Write-Output "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const parsed = JSON.parse(extractDelimitedJson(res.output));
@@ -1918,7 +1920,7 @@ PYMACLAPS`;
         .replace(/\//g, '.')
         .replace(/[^a-zA-Z0-9_.-]/g, '') || 'kernel';
       const py = `echo "__VJ_START__"; python3 - ${quoteBashLiteral(sysctlPrefix)} <<'PY'\nimport subprocess,json,sys\npref = sys.argv[1]\nout = subprocess.check_output(["sysctl","-a"],text=True,stderr=subprocess.DEVNULL)\nvals = []\nfor l in out.splitlines():\n  if "=" not in l: continue\n  k,v = l.split("=",1)\n  k = k.strip()\n  if pref in ("all","*") or k.startswith(pref + ".") or k == pref:\n    vals.append({"path": pref, "name": k, "type": "REG_SZ", "value": v.strip()})\n  if len(vals) >= 100: break\nprint(json.dumps({"subkeys":["kernel","net.ipv4","vm","fs"],"values":vals}))\nPY\necho "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const parsed = JSON.parse(extractDelimitedJson(res.output));
@@ -1933,7 +1935,7 @@ PYMACLAPS`;
     } else if (osType === 'macos') {
       const domainArg = normalizedPath.replace(/[^a-zA-Z0-9._/-]/g, '') || 'NSGlobalDomain';
       const py = `echo "__VJ_START__"; python3 - ${quoteBashLiteral(domainArg)} <<'PY'\nimport subprocess,json,plistlib,sys\ndom = sys.argv[1]\nout = subprocess.check_output(["defaults","export",dom,"-"],stderr=subprocess.DEVNULL)\ndata = plistlib.loads(out)\nvals = [{"path":dom,"name":str(k),"type":"REG_SZ","value":str(v)[:200]} for k,v in list(data.items())[:80]]\nprint(json.dumps({"subkeys":["NSGlobalDomain","/Library/Preferences/.GlobalPreferences.plist"],"values":vals}))\nPY\necho "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const parsed = JSON.parse(extractDelimitedJson(res.output));
@@ -2091,7 +2093,7 @@ for l in out.splitlines():
     nxt="n/a" if p[0] in ("-","n/a") else " ".join(p[:min(3,idx)])
     items.append({"name":unit,"path":"/lib/systemd/system/"+unit,"state":"Ready","lastRunTime":act,"nextRunTime":nxt,"lastResult":"0"})
 print(json.dumps(items[:1000]))'; echo "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as ScheduledTaskItem[];
@@ -2107,7 +2109,7 @@ print(json.dumps(items[:1000]))'; echo "__VJ_END__"`;
       }
     } else if (osType === 'macos') {
       const py = `echo "__VJ_START__"; python3 -c 'import subprocess,json; out=subprocess.check_output(["launchctl","list"],text=True); items=[]; [items.append({"name":p[2],"path":"/Library/LaunchDaemons/"+p[2]+".plist","state":"Running" if p[0]!="-" else "Ready","lastRunTime":"launchd","nextRunTime":"OnDemand","lastResult":p[1]}) for l in out.splitlines()[1:1001] for p in [l.split(None,2)] if len(p)==3]; print(json.dumps(items))'; echo "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as ScheduledTaskItem[];
@@ -2891,7 +2893,7 @@ print(json.dumps(items[:1000]))'; echo "__VJ_END__"`;
     if (osType === 'windows') {
       const logName = channel && channel !== 'All' && channel !== 'all' ? channel : 'System';
       const ps = `$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output "__VJ_START__"; Get-WinEvent -LogName ${quotePowerShellLiteral(logName)} -MaxEvents ${safeLimit} -ErrorAction SilentlyContinue | Select-Object RecordId, @{N='TimeIso';E={$_.TimeCreated.ToUniversalTime().ToString('o')}}, ProviderName, Id, LevelDisplayName, LogName, Message | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const parsed = JSON.parse(extractDelimitedJson(res.output));
@@ -2924,7 +2926,7 @@ print(json.dumps(items[:1000]))'; echo "__VJ_END__"`;
       }
     } else if (osType === 'linux') {
       const py = `echo "__VJ_START__"; python3 -c 'import subprocess,json,datetime; out=subprocess.check_output(["journalctl","-n","${safeLimit}","-o","json","--no-pager"],text=True); items=[]; \nfor idx,l in enumerate(out.splitlines()):\n  try:\n    j=json.loads(l); p=int(j.get("PRIORITY",6)); lvl="Critical" if p<=2 else "Error" if p==3 else "Warning" if p==4 else "Information"; ts=int(j.get("__REALTIME_TIMESTAMP",0))/1e6; iso=datetime.datetime.fromtimestamp(ts,datetime.timezone.utc).isoformat() if ts else ""; items.append({"id":idx+1,"timeGenerated":iso,"source":j.get("SYSLOG_IDENTIFIER") or j.get("_COMM") or "kernel","eventId":int(j.get("_PID",0) or 0),"level":lvl,"channel":"journald","message":str(j.get("MESSAGE",""))[:500]})\n  except Exception: pass\nprint(json.dumps(items))'; echo "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as EventLogItem[];
@@ -2942,7 +2944,7 @@ print(json.dumps(items[:1000]))'; echo "__VJ_END__"`;
       }
     } else if (osType === 'macos') {
       const py = `echo "__VJ_START__"; python3 -c 'import subprocess,json; out=subprocess.check_output(["log","show","--style","compact","--last","30m"],text=True,stderr=subprocess.DEVNULL); lines=[l for l in out.splitlines() if l and not l.startswith("Timestamp")][-${safeLimit}:]; items=[]\nfor idx,l in enumerate(lines):\n  parts=l.split(None,4)\n  if len(parts)<5: continue\n  ts=parts[0]+"T"+parts[1]; ty=parts[2]; proc=parts[3]; msg=parts[4]\n  lvl="Critical" if ty=="F" else "Error" if ty=="E" else "Warning" if ty in ("W","A") else "Information"\n  items.append({"id":idx+1,"timeGenerated":ts,"source":proc.split("[")[0],"eventId":0,"level":lvl,"channel":"unified-log","message":msg[:500]})\nprint(json.dumps(items))'; echo "__VJ_END__"`;
-      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000 });
+      const res = await this.executeCommandOnNode(deviceId, py, { runAs: 'system', timeoutMs: 15000, noQueue: true });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
           const items = JSON.parse(extractDelimitedJson(res.output)) as EventLogItem[];

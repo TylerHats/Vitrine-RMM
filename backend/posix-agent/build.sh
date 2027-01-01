@@ -84,27 +84,73 @@ if [ -z "$CXX_BIN" ]; then
 fi
 
 if [ "$HOST_OS" = "Linux" ]; then
+  JOBS="${VITRINE_BUILD_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+  if ! [[ "$JOBS" =~ ^[0-9]+$ ]] || [ "$JOBS" -lt 1 ]; then JOBS=4; fi
   COMMON_FLAGS=(-std=c++17 -O2 -Wall -Wextra -Wno-unused-result -fPIE -pie -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,relro,-z,now -Wl,-z,noexecstack -I"$SCRIPT_DIR" -pthread -ldl)
   ARCH_TAG="x86_64"
   if [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
     ARCH_TAG="arm64"
   fi
 
-  echo "[*] Building Linux Desktop native agent ($CXX_BIN) -> vitrine-agent-linux-$ARCH_TAG"
-  "$CXX_BIN" "${COMMON_FLAGS[@]}" "$SRC" -o "$OUT_DIR/vitrine-agent-linux-$ARCH_TAG"
+  POSIX_PIDS=()
+  POSIX_FAILED=0
+  posix_wait_slot() {
+    while [ "${#POSIX_PIDS[@]}" -ge "$JOBS" ]; do
+      local new_pids=()
+      local reaped=0
+      for pid in "${POSIX_PIDS[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+          new_pids+=("$pid")
+        else
+          if ! wait "$pid"; then POSIX_FAILED=1; fi
+          reaped=1
+        fi
+      done
+      POSIX_PIDS=("${new_pids[@]}")
+      if [ "$reaped" -eq 0 ]; then
+        sleep 0.2
+      fi
+    done
+  }
+  posix_wait_all() {
+    for pid in "${POSIX_PIDS[@]}"; do
+      if ! wait "$pid"; then POSIX_FAILED=1; fi
+    done
+    POSIX_PIDS=()
+    if [ "$POSIX_FAILED" -ne 0 ]; then
+      echo "[!] ERROR: One or more POSIX native agent builds failed." >&2
+      exit 1
+    fi
+  }
 
-  echo "[*] Building Linux Headless Server native agent ($CXX_BIN) -> vitrine-agent-linux-headless-$ARCH_TAG"
-  "$CXX_BIN" "${COMMON_FLAGS[@]}" -DVITRINE_HEADLESS_ONLY "$SRC" -o "$OUT_DIR/vitrine-agent-linux-headless-$ARCH_TAG"
+  echo "[*] Building Linux native agents in parallel (max jobs: $JOBS, cxx: $CXX_BIN)..."
+  posix_wait_slot
+  "$CXX_BIN" "${COMMON_FLAGS[@]}" "$SRC" -o "$OUT_DIR/vitrine-agent-linux-$ARCH_TAG" &
+  POSIX_PIDS+=($!)
+
+  posix_wait_slot
+  "$CXX_BIN" "${COMMON_FLAGS[@]}" -DVITRINE_HEADLESS_ONLY "$SRC" -o "$OUT_DIR/vitrine-agent-linux-headless-$ARCH_TAG" &
+  POSIX_PIDS+=($!)
 
   if [ "$ARCH_TAG" = "x86_64" ] && command -v aarch64-linux-gnu-g++ >/dev/null 2>&1; then
     echo "[*] Cross-compiling Linux ARM64 native agents..."
-    aarch64-linux-gnu-g++ "${COMMON_FLAGS[@]}" "$SRC" -o "$OUT_DIR/vitrine-agent-linux-arm64"
-    aarch64-linux-gnu-g++ "${COMMON_FLAGS[@]}" -DVITRINE_HEADLESS_ONLY "$SRC" -o "$OUT_DIR/vitrine-agent-linux-headless-arm64"
+    posix_wait_slot
+    aarch64-linux-gnu-g++ "${COMMON_FLAGS[@]}" "$SRC" -o "$OUT_DIR/vitrine-agent-linux-arm64" &
+    POSIX_PIDS+=($!)
+    posix_wait_slot
+    aarch64-linux-gnu-g++ "${COMMON_FLAGS[@]}" -DVITRINE_HEADLESS_ONLY "$SRC" -o "$OUT_DIR/vitrine-agent-linux-headless-arm64" &
+    POSIX_PIDS+=($!)
   elif [ "$ARCH_TAG" = "arm64" ] && command -v x86_64-linux-gnu-g++ >/dev/null 2>&1; then
     echo "[*] Cross-compiling Linux x86_64 native agents..."
-    x86_64-linux-gnu-g++ "${COMMON_FLAGS[@]}" "$SRC" -o "$OUT_DIR/vitrine-agent-linux-x86_64"
-    x86_64-linux-gnu-g++ "${COMMON_FLAGS[@]}" -DVITRINE_HEADLESS_ONLY "$SRC" -o "$OUT_DIR/vitrine-agent-linux-headless-x86_64"
+    posix_wait_slot
+    x86_64-linux-gnu-g++ "${COMMON_FLAGS[@]}" "$SRC" -o "$OUT_DIR/vitrine-agent-linux-x86_64" &
+    POSIX_PIDS+=($!)
+    posix_wait_slot
+    x86_64-linux-gnu-g++ "${COMMON_FLAGS[@]}" -DVITRINE_HEADLESS_ONLY "$SRC" -o "$OUT_DIR/vitrine-agent-linux-headless-x86_64" &
+    POSIX_PIDS+=($!)
   fi
+
+  posix_wait_all
 
   MAC_UNIVERSAL_OUT="$OUT_DIR/vitrine-agent-macos-universal"
   PREBUILT_MAC="$SCRIPT_DIR/prebuilt/vitrine-agent-macos-universal"

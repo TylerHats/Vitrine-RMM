@@ -628,6 +628,36 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                 <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>Network Interfaces</h4>
               </div>
 
+              {(() => {
+                const pubV4 = hwNet?.publicIp || device.public_ip || '';
+                const pubV6 = hwNet?.publicIpv6 || device.public_ipv6 || '';
+                return (
+                  <div
+                    style={{
+                      display: 'flex',
+                      gap: '0.9rem',
+                      flexWrap: 'wrap',
+                      fontSize: '0.75rem',
+                      padding: '0.45rem 0.65rem',
+                      borderRadius: '6px',
+                      background: 'rgba(148, 163, 184, 0.07)',
+                      border: '1px solid var(--glass-border)'
+                    }}
+                  >
+                    <span>
+                      <span style={{ color: 'var(--text-dim)' }}>Public IPv4: </span>
+                      <code style={{ fontFamily: 'var(--font-mono)' }}>{pubV4 && !pubV4.includes(':') ? pubV4 : 'Not detected'}</code>
+                    </span>
+                    {(pubV6 || (pubV4 && pubV4.includes(':'))) && (
+                      <span>
+                        <span style={{ color: 'var(--text-dim)' }}>Public IPv6: </span>
+                        <code style={{ fontFamily: 'var(--font-mono)' }}>{pubV6 || pubV4}</code>
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
+
               {(hwNet?.adapters || []).length > 0 ? (
                 <div style={{ overflowX: 'auto' }}>
                   <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.75rem' }}>
@@ -635,6 +665,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                       <tr style={{ textAlign: 'left', color: 'var(--text-dim)', borderBottom: '1px solid var(--glass-border)' }}>
                         <th style={{ padding: '0.35rem 0.45rem' }}>Interface</th>
                         <th style={{ padding: '0.35rem 0.45rem' }}>IPv4</th>
+                        <th style={{ padding: '0.35rem 0.45rem' }}>IPv6</th>
                         <th style={{ padding: '0.35rem 0.45rem' }}>MAC</th>
                       </tr>
                     </thead>
@@ -642,7 +673,8 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                       {(hwNet?.adapters || []).map((nic, idx) => (
                         <tr key={`${nic.name || nic.mac || 'nic'}-${idx}`} style={{ borderBottom: '1px solid rgba(148, 163, 184, 0.08)' }}>
                           <td style={{ padding: '0.4rem 0.45rem', fontWeight: 500 }}>{nic.name || `eth${idx}`}</td>
-                          <td style={{ padding: '0.4rem 0.45rem', fontFamily: 'var(--font-mono)' }}>{nic.ipv4 || nic.ipv6 || '—'}</td>
+                          <td style={{ padding: '0.4rem 0.45rem', fontFamily: 'var(--font-mono)' }}>{nic.ipv4 || '—'}</td>
+                          <td style={{ padding: '0.4rem 0.45rem', fontFamily: 'var(--font-mono)', fontSize: '0.71rem', color: 'var(--text-muted)' }}>{nic.ipv6 || '—'}</td>
                           <td style={{ padding: '0.4rem 0.45rem', fontFamily: 'var(--font-mono)' }}>{nic.mac || '—'}</td>
                         </tr>
                       ))}

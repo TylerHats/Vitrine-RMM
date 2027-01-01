@@ -3153,7 +3153,7 @@ inline bool executeAgentTask(
     std::string updErr;
     bool ok = performPosixOtaUpdate(baseDir, srvUrl, token, payload, headlessMode, allowSelfSigned, updErr);
     sendTaskResult(srvUrl, token, deviceId, taskId, ok ? 0 : 1,
-        ok ? ("Updated binary to " + payload.getStr("targetVersion", "latest") + "; restarting") : "",
+        ok ? ("Updated binary to " + payload.getStr("displayVersion", payload.getStr("targetVersion", "latest")) + "; restarting") : "",
         updErr, "", allowSelfSigned, ws);
     if (ok) {
       if (outRestartRequested) *outRestartRequested = true;

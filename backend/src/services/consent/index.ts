@@ -21,6 +21,7 @@ export interface ConsentPolicyEvaluation {
 }
 
 export const CONSENT_RECONNECT_GRACE_MS = 60_000;
+export const CONSENT_INVOLUNTARY_DISCONNECT_GRACE_MS = 5 * 60_000;
 
 export interface ConsentReconnectGraceEntry {
   deviceId: string;
@@ -159,7 +160,8 @@ export function clearAllConsentReconnectGrace(): void {
 (globalThis as Record<symbol, unknown>)[Symbol.for('vitrine.consentGraceHooks')] = {
   grant: grantConsentReconnectGrace,
   startCountdown: startConsentReconnectGraceCountdown,
-  defaultDurationMs: CONSENT_RECONNECT_GRACE_MS
+  defaultDurationMs: CONSENT_RECONNECT_GRACE_MS,
+  involuntaryDisconnectDurationMs: CONSENT_INVOLUNTARY_DISCONNECT_GRACE_MS
 };
 
 export type ConsentRequestStatus = 'pending' | 'approved' | 'denied' | 'timed_out' | 'auto_skipped' | 'consumed';

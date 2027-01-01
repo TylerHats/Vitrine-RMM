@@ -96,6 +96,7 @@ export interface ConditionAlertRule {
   thresholdValue: number;
   thresholdUnit: 'hours' | 'days' | 'percent' | 'cvss' | 'state';
   severity: 'info' | 'warning' | 'critical';
+  sustainMinutes?: number;
   notifyWebUi: boolean;
   notifyEmail: boolean;
   createPsaTicket: boolean;
@@ -145,6 +146,7 @@ export function getDefaultConditionAlertRules(tier?: string, targetId?: string |
       enabled: true,
       thresholdValue: 10,
       thresholdUnit: 'percent',
+      sustainMinutes: 15,
       severity: 'critical',
       notifyWebUi: true,
       notifyEmail: true,
@@ -171,6 +173,7 @@ export function getDefaultConditionAlertRules(tier?: string, targetId?: string |
       enabled: true,
       thresholdValue: 90,
       thresholdUnit: 'percent',
+      sustainMinutes: 15,
       severity: 'warning',
       notifyWebUi: true,
       notifyEmail: false,
@@ -2523,6 +2526,48 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
     });
   };
 
+  const checkConditionSustained = (deviceId: string, conditionId: string, sustainMinutes?: number): boolean => {
+    const mins = Number(sustainMinutes ?? 0);
+    if (!Number.isFinite(mins) || mins <= 0) return true;
+    const nowIso = new Date().toISOString();
+    try {
+      const existing = db
+        .prepare(
+          'SELECT first_breached_at, consecutive_breaches FROM alert_condition_breach_state WHERE device_id = ? AND condition_id = ?'
+        )
+        .get(deviceId, conditionId) as { first_breached_at?: string; consecutive_breaches?: number } | undefined;
+      if (!existing?.first_breached_at) {
+        db.prepare(
+          `INSERT INTO alert_condition_breach_state (device_id, condition_id, first_breached_at, consecutive_breaches, last_checked_at)
+           VALUES (?, ?, ?, 1, ?)
+           ON CONFLICT(device_id, condition_id) DO UPDATE SET
+             first_breached_at = excluded.first_breached_at,
+             consecutive_breaches = 1,
+             last_checked_at = excluded.last_checked_at`
+        ).run(deviceId, conditionId, nowIso, nowIso);
+        return false;
+      }
+      const nextCount = Number(existing.consecutive_breaches || 1) + 1;
+      db.prepare(
+        'UPDATE alert_condition_breach_state SET consecutive_breaches = ?, last_checked_at = ? WHERE device_id = ? AND condition_id = ?'
+      ).run(nextCount, nowIso, deviceId, conditionId);
+      const firstMs = parseSqlTimestampMs(existing.first_breached_at);
+      if (Number.isNaN(firstMs)) return false;
+      return nextCount >= 2 && Date.now() - firstMs >= mins * 60_000;
+    } catch {
+      return false;
+    }
+  };
+
+  const clearConditionBreachState = (deviceId: string, conditionId: string): void => {
+    try {
+      db.prepare('DELETE FROM alert_condition_breach_state WHERE device_id = ? AND condition_id = ?').run(
+        deviceId,
+        conditionId
+      );
+    } catch {}
+  };
+
   for (const d of activeDevices) {
     const devMaintUntil = d.maintenance_until ? parseSqlTimestampMs(d.maintenance_until) : NaN;
     if (
@@ -2570,16 +2615,20 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
     const diskRule = findRule('disk_free_low');
     if (diskRule && diskRule.enabled) {
       if (diskPct < diskRule.thresholdValue) {
-        await dispatchConditionAlert(
-          d.id,
-          d.hostname,
-          clientLabel,
-          diskRule,
-          `System disk free space is ${diskPct.toFixed(1)}% (< ${diskRule.thresholdValue}% policy threshold)`,
-          graceMin,
-          d.tenant_id
-        );
+        const sustainMin = diskRule.sustainMinutes !== undefined ? Number(diskRule.sustainMinutes) : 15;
+        if (checkConditionSustained(d.id, 'disk_free_low', sustainMin)) {
+          await dispatchConditionAlert(
+            d.id,
+            d.hostname,
+            clientLabel,
+            diskRule,
+            `System disk free space is ${diskPct.toFixed(1)}% (< ${diskRule.thresholdValue}% policy threshold for ${sustainMin}m)`,
+            graceMin,
+            d.tenant_id
+          );
+        }
       } else {
+        clearConditionBreachState(d.id, 'disk_free_low');
         await autoResolveConditionState(d.id, d.hostname, clientLabel, diskRule, false, d.tenant_id);
       }
     }
@@ -2611,16 +2660,20 @@ export async function evaluateFleetAlertConditions(allowedTenants?: string[] | n
     if (loadRule && loadRule.enabled && d.status === 'online') {
       const ramPct = d.ram_total_gb > 0 ? (d.ram_used_gb / d.ram_total_gb) * 100 : 0;
       if (d.cpu_usage >= loadRule.thresholdValue || ramPct >= loadRule.thresholdValue) {
-        await dispatchConditionAlert(
-          d.id,
-          d.hostname,
-          clientLabel,
-          loadRule,
-          `Resource utilization exceeded ${loadRule.thresholdValue}% (CPU: ${Number(d.cpu_usage).toFixed(1)}%, RAM: ${ramPct.toFixed(1)}%)`,
-          graceMin,
-          d.tenant_id
-        );
+        const sustainMin = loadRule.sustainMinutes !== undefined ? Number(loadRule.sustainMinutes) : 15;
+        if (checkConditionSustained(d.id, 'cpu_ram_sustained', sustainMin)) {
+          await dispatchConditionAlert(
+            d.id,
+            d.hostname,
+            clientLabel,
+            loadRule,
+            `Resource utilization exceeded ${loadRule.thresholdValue}% for ${sustainMin}m (CPU: ${Number(d.cpu_usage).toFixed(1)}%, RAM: ${ramPct.toFixed(1)}%)`,
+            graceMin,
+            d.tenant_id
+          );
+        }
       } else {
+        clearConditionBreachState(d.id, 'cpu_ram_sustained');
         await autoResolveConditionState(d.id, d.hostname, clientLabel, loadRule, false, d.tenant_id);
       }
     }

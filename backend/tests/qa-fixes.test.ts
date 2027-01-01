@@ -132,7 +132,7 @@ test('Stale device sweep marks devices that stopped checking in as offline', asy
   assert.equal(status('dev-sweep-fresh'), 'online');
   assert.equal(status('dev-sweep-ws'), 'online');
   assert.equal(status('dev-sweep-iso'), 'isolated');
-  assert.ok(sched.resolveOfflineThresholdSec() >= 300);
+  assert.ok(sched.resolveOfflineThresholdSec() >= 90);
 });
 
 test('Fabricated hardware placeholders are reset to "not reported"', () => {

@@ -10,7 +10,7 @@ import { encryptVaultSecret, decryptVaultSecret } from '../vault/index.js';
 import { codeSigningService } from '../signing/index.js';
 import { handleAgentCheckInOrWake } from '../offboarding/index.js';
 import { buildEffectiveTrayConfigForDevice, type EffectiveTrayConfigPayload } from '../policy/index.js';
-import { recordDeviceTelemetrySample } from '../telemetry/index.js';
+import { recordDeviceTelemetrySample, recordDeviceAvailabilityTransition } from '../telemetry/index.js';
 import { enqueueDeviceVulnerabilityCheck } from '../vulnerability/osv.js';
 import { ingestScriptCustomFieldsFromOutput } from '../automation/customFields.js';
 import { ingestCisAuditTaskResult } from '../compliance/cisBenchmarks.js';
@@ -85,6 +85,8 @@ export interface AgentCheckinPayload {
   agentVariant?: string;
   ipAddress?: string;
   publicIp?: string;
+  publicIpv6?: string;
+  nics?: Array<{ name: string; mac?: string; connected?: boolean; rxMbps?: number; txMbps?: number }>;
   gatewayIp?: string;
   gatewayMac?: string;
   subnet?: string;
@@ -526,20 +528,43 @@ export function resolvePublicIpForDevice(
   remoteIp?: string | null,
   existingPublicIp?: string | null
 ): string {
+  const isPubV4 = (ip: string) => Boolean(ip && net.isIP(ip) === 4 && !isPrivateOrLoopbackIp(ip));
+  const isPubV6 = (ip: string) => Boolean(ip && net.isIP(ip) === 6 && !isPrivateOrLoopbackIp(ip));
   const normReported = normalizeIpAddress(reportedPublicIp);
-  if (normReported && net.isIP(normReported) !== 0 && !isPrivateOrLoopbackIp(normReported)) {
-    return normReported;
-  }
   const normRemote = normalizeIpAddress(remoteIp);
-  if (normRemote && net.isIP(normRemote) !== 0 && !isLoopbackIp(normRemote)) {
-    if (!isPrivateOrLoopbackIp(normRemote) || !existingPublicIp) {
-      return normRemote;
-    }
+  const normExisting = normalizeIpAddress(existingPublicIp);
+
+  // Strictly prefer public IPv4 over IPv6 so dual-stack endpoints never show IPv6 when IPv4 is known
+  if (isPubV4(normReported)) return normReported;
+  if (isPubV4(normRemote)) return normRemote;
+  if (isPubV4(normExisting)) return normExisting;
+
+  if (isPubV6(normReported)) return normReported;
+  if (isPubV6(normRemote)) return normRemote;
+  if (isPubV6(normExisting)) return normExisting;
+
+  if (normRemote && net.isIP(normRemote) !== 0 && !isLoopbackIp(normRemote) && !normExisting) {
+    return normRemote;
   }
-  if (normReported && net.isIP(normReported) !== 0 && !isLoopbackIp(normReported) && !existingPublicIp) {
+  if (normReported && net.isIP(normReported) !== 0 && !isLoopbackIp(normReported) && !normExisting) {
     return normReported;
   }
   return '';
+}
+
+export function resolvePublicIpv6ForDevice(
+  reportedPublicIpv6?: string | null,
+  reportedPublicIp?: string | null,
+  remoteIp?: string | null,
+  existingPublicIpv6?: string | null
+): string {
+  const isPubV6 = (ip: string) => Boolean(ip && net.isIP(ip) === 6 && !isPrivateOrLoopbackIp(ip));
+  for (const candidate of [reportedPublicIpv6, reportedPublicIp, remoteIp]) {
+    const norm = normalizeIpAddress(candidate);
+    if (isPubV6(norm)) return norm;
+  }
+  const normExisting = normalizeIpAddress(existingPublicIpv6);
+  return isPubV6(normExisting) ? normExisting : '';
 }
 
 const otaBinarySha256Cache = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
@@ -693,6 +718,12 @@ export function processAgentCheckin(
   const reportedIsLoopback = isValidIp ? isLoopbackIp(rawIp) : false;
   const safeCheckinIp = isValidIp && (!reportedIsLoopback || reqIsLoopback) ? rawIp : null;
   const resolvedPublicIp = resolvePublicIpForDevice(body.publicIp, remoteIp, dev.public_ip);
+  const resolvedPublicIpv6 = resolvePublicIpv6ForDevice(
+    body.publicIpv6,
+    body.publicIp,
+    remoteIp,
+    dev.public_ipv6
+  );
 
   const effRamTotal =
     body.ramTotalGb != null && Number.isFinite(Number(body.ramTotalGb))
@@ -763,6 +794,7 @@ export function processAgentCheckin(
   let unreadChats: any[] = [];
 
   const checkinTx = db.transaction(() => {
+    recordDeviceAvailabilityTransition(dev.id, 'online');
     db.prepare(`
       UPDATE devices SET
         status = CASE WHEN quarantined = 1 THEN 'isolated' ELSE 'online' END,
@@ -773,6 +805,7 @@ export function processAgentCheckin(
         os_build = COALESCE(NULLIF(?, ''), os_build),
         ip_address = COALESCE(?, ip_address),
         public_ip = COALESCE(NULLIF(?, ''), public_ip),
+        public_ipv6 = COALESCE(NULLIF(?, ''), public_ipv6),
         mac_address = COALESCE(NULLIF(?, ''), mac_address),
         serial_number = COALESCE(NULLIF(?, ''), serial_number),
         manufacturer = COALESCE(NULLIF(?, ''), manufacturer),
@@ -829,6 +862,7 @@ export function processAgentCheckin(
       body.osBuild ?? '',
       safeCheckinIp,
       resolvedPublicIp,
+      resolvedPublicIpv6,
       resolvedMac,
       resolvedSerial,
       resolvedManufacturer,
@@ -913,7 +947,16 @@ export function processAgentCheckin(
           ? Math.floor(Number(body.uptimeSeconds))
           : null,
       loggedInUser: body.loggedInUser ?? null,
-      hardwareDetails: hwDetailsSanitized
+      hardwareDetails: hwDetailsSanitized,
+      nics: Array.isArray(body.nics)
+        ? body.nics.map((n) => ({
+            name: String(n.name || ''),
+            mac: n.mac ? String(n.mac) : undefined,
+            connected: Boolean(n.connected ?? true),
+            rxMbps: Number.isFinite(Number(n.rxMbps)) ? Number(n.rxMbps) : 0,
+            txMbps: Number.isFinite(Number(n.txMbps)) ? Number(n.txMbps) : 0
+          }))
+        : null
     });
 
     if (body.gatewayIp || safeCheckinIp || resolvedPublicIp || body.ssid || body.subnet || body.gatewayMac) {

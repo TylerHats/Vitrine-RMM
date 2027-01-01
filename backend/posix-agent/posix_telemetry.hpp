@@ -103,6 +103,8 @@ struct TelemetrySampler {
   uint64_t prevNetRx = 0;
   uint64_t prevNetTx = 0;
   int64_t prevNetMonoMs = 0;
+  std::map<std::string, std::pair<uint64_t, uint64_t>> prevNicOctets;
+  std::string lastNicsJson;
 
   void warm() {
 #ifdef __linux__
@@ -150,22 +152,53 @@ struct TelemetrySampler {
     std::getline(ifs, ln);
     std::getline(ifs, ln);
     uint64_t rx = 0, tx = 0;
+    int64_t nowMs = getMonotonicMs();
+    double dt = (prevNetMonoMs > 0 && nowMs > prevNetMonoMs)
+                    ? (static_cast<double>(nowMs - prevNetMonoMs) / 1000.0)
+                    : 0.0;
+    std::map<std::string, std::pair<uint64_t, uint64_t>> nextNicOctets;
+    std::ostringstream njs;
+    njs << "[";
+    size_t nicCount = 0;
     while (std::getline(ifs, ln)) {
       size_t col = ln.find(':');
       if (col == std::string::npos) continue;
       std::string iface = trimStr(ln.substr(0, col));
-      if (iface == "lo") continue;
+      if (iface == "lo" || iface.empty()) continue;
       std::istringstream iss(ln.substr(col + 1));
       uint64_t c0 = 0, skip = 0, c8 = 0;
       if (iss >> c0 >> skip >> skip >> skip >> skip >> skip >> skip >> skip >> c8) {
-        rx += c0;
-        tx += c8;
+        std::string oper = trimStr(readTextFile("/sys/class/net/" + iface + "/operstate"));
+        std::string mac = trimStr(readTextFile("/sys/class/net/" + iface + "/address"));
+        bool connected = (oper != "down" && oper != "notpresent");
+        double nRx = 0.0, nTx = 0.0;
+        if (connected) {
+          rx += c0;
+          tx += c8;
+          auto it = prevNicOctets.find(iface);
+          if (it != prevNicOctets.end() && dt > 0.1) {
+            if (c0 >= it->second.first) nRx = ((c0 - it->second.first) * 8.0) / (dt * 1000000.0);
+            if (c8 >= it->second.second) nTx = ((c8 - it->second.second) * 8.0) / (dt * 1000000.0);
+          }
+          nextNicOctets[iface] = {c0, c8};
+        }
+        if (nicCount < 16) {
+          if (nicCount > 0) njs << ",";
+          char rBuf[32], tBuf[32];
+          std::snprintf(rBuf, sizeof(rBuf), "%.3f", nRx);
+          std::snprintf(tBuf, sizeof(tBuf), "%.3f", nTx);
+          njs << "{\"name\":\"" << jsonEscape(iface) << "\",\"mac\":\"" << jsonEscape(mac)
+              << "\",\"connected\":" << (connected ? "true" : "false")
+              << ",\"rxMbps\":" << rBuf << ",\"txMbps\":" << tBuf << "}";
+          ++nicCount;
+        }
       }
     }
-    int64_t nowMs = getMonotonicMs();
+    njs << "]";
+    if (nicCount > 0) lastNicsJson = njs.str();
+    prevNicOctets.swap(nextNicOctets);
     double rxMbps = 0.0, txMbps = 0.0;
-    if (prevNetMonoMs > 0 && nowMs > prevNetMonoMs) {
-      double dt = static_cast<double>(nowMs - prevNetMonoMs) / 1000.0;
+    if (dt > 0.1) {
       if (rx >= prevNetRx) rxMbps = ((rx - prevNetRx) * 8.0) / (dt * 1000000.0);
       if (tx >= prevNetTx) txMbps = ((tx - prevNetTx) * 8.0) / (dt * 1000000.0);
     }
@@ -1330,6 +1363,7 @@ inline std::string collectTelemetryPayload(
      << "\"ipAddress\":\"" << jsonEscape(primaryIp) << "\","
      << "\"localIp\":\"" << jsonEscape(netDetails.localIp) << "\","
      << "\"publicIp\":\"" << jsonEscape(netDetails.publicIp) << "\","
+     << (!sampler.lastNicsJson.empty() ? ("\"nics\":" + sampler.lastNicsJson + ",") : "")
      << "\"interfaceName\":\"" << jsonEscape(netDetails.interfaceName) << "\","
      << "\"gatewayIp\":\"" << jsonEscape(netDetails.gatewayIp) << "\","
      << "\"gatewayMac\":\"" << jsonEscape(netDetails.gatewayMac) << "\","
@@ -1402,6 +1436,7 @@ inline std::string collectTelemetryPayload(
      << "\"network\":{\"primaryIp\":\"" << jsonEscape(primaryIp) << "\","
      << "\"localIp\":\"" << jsonEscape(netDetails.localIp) << "\","
      << "\"publicIp\":\"" << jsonEscape(netDetails.publicIp) << "\","
+     << (!sampler.lastNicsJson.empty() ? ("\"nics\":" + sampler.lastNicsJson + ",") : "")
      << "\"interfaceName\":\"" << jsonEscape(netDetails.interfaceName) << "\","
      << "\"gatewayIp\":\"" << jsonEscape(netDetails.gatewayIp) << "\","
      << "\"gatewayMac\":\"" << jsonEscape(netDetails.gatewayMac) << "\","

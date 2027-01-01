@@ -26,6 +26,7 @@ interface ConsentGraceHooks {
     durationMs?: number;
   }) => void;
   defaultDurationMs: number;
+  involuntaryDisconnectDurationMs?: number;
 }
 
 function getConsentGraceHooks(): ConsentGraceHooks | null {
@@ -1970,12 +1971,16 @@ class MediaRelayHub {
   public handleAgentDisconnect(deviceId: string): void {
     for (const [sid, sess] of Array.from(this.sessions.entries())) {
       if (sess.deviceId === deviceId) {
-        void this.closeMediaSession(sid, 'Endpoint WebSocket disconnected');
+        void this.closeMediaSession(sid, 'Endpoint WebSocket disconnected', { involuntaryDisconnect: true });
       }
     }
   }
 
-  public async closeMediaSession(sessionId: string, reason = 'Session closed'): Promise<{ recordingId?: string; saved: boolean }> {
+  public async closeMediaSession(
+    sessionId: string,
+    reason = 'Session closed',
+    opts?: { involuntaryDisconnect?: boolean }
+  ): Promise<{ recordingId?: string; saved: boolean }> {
     const sess = this.sessions.get(sessionId);
     if (!sess || sess.closing) {
       return { saved: false };
@@ -2000,7 +2005,9 @@ class MediaRelayHub {
         mode: sess.consentMode,
         actorKey: sess.consentActorKey,
         sessionId: sess.sessionId,
-        durationMs: graceHooks.defaultDurationMs
+        durationMs: opts?.involuntaryDisconnect
+          ? graceHooks.involuntaryDisconnectDurationMs || graceHooks.defaultDurationMs
+          : graceHooks.defaultDurationMs
       });
     }
 

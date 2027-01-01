@@ -112,6 +112,7 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
   const [meshQueue, setMeshQueue] = useState<MeshMigrationQueueItem[]>([]);
   const [cancellingQueueId, setCancellingQueueId] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<MigrationEndpointItem | null>(null);
+  const [cleanupTarget, setCleanupTarget] = useState<MigrationEndpointItem | null>(null);
   const [confirmResyncOpen, setConfirmResyncOpen] = useState(false);
   const tableSort = useTableSort<'hostname' | 'client' | 'transport' | 'status' | 'stage'>();
 
@@ -574,10 +575,34 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
   };
 
   const activeProvider = providers.find((p) => p.id === providerId);
+  const activeMigrationItems = items.filter((i) => i.stage !== 'migrated_clean');
   const legacyCount = items.filter((i) => i.stage === 'legacy_only').length;
   const offlineCount = items.filter((i) => i.stage === 'native_offline').length;
   const dualCount = items.filter((i) => i.stage === 'dual_stack_unverified' || i.stage === 'native_verified' || i.stage === 'native_offline').length;
   const cleanCount = items.filter((i) => i.stage === 'migrated_clean').length;
+
+  const runSingleDeviceStep = async (action: 'deploy' | 'verify' | 'uninstall', target: MigrationEndpointItem) => {
+    setBusyAction(`${action}-${target.deviceId}`);
+    try {
+      if (action === 'deploy') {
+        const res = (await deployMigrationNativeAgents(providerId, [target.deviceId], serverOverrideUrl.trim() || undefined)) as unknown as MigrationStepResult[];
+        setResultsLog((prev) => [...res.map((r) => `${r.hostname}: ${r.dispatched ? '✓' : '⚠'} ${r.message || ''}`), ...prev]);
+      } else if (action === 'verify') {
+        const res = (await verifyMigrationHealth(providerId, [target.deviceId])) as unknown as MigrationStepResult[];
+        setResultsLog((prev) => [...res.map((r) => `${r.hostname}: ${r.verified ? '✓ HEALTHY' : '⚠ FAILED'} — ${r.detail || ''}`), ...prev]);
+      } else {
+        const res = (await uninstallLegacyMigrationAgents(providerId, [target.deviceId])) as unknown as MigrationStepResult[];
+        setResultsLog((prev) => [...res.map((r) => `${r.hostname}: ${r.removed ? '✓ UNINSTALLED' : '⚠ SKIPPED'} — ${r.detail || ''}`), ...prev]);
+        setSelectedIds((prev) => prev.filter((id) => id !== target.deviceId));
+      }
+      await handleScan(providerId);
+      onFleetChanged?.();
+    } catch (err: unknown) {
+      setResultsLog((prev) => [`${target.hostname}: ⚠ ${err instanceof Error ? err.message : 'Request failed'}`, ...prev]);
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }} id="migrations-hub-view">
@@ -588,25 +613,8 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
             <span>Agent Migrations Hub</span>
           </h2>
           <span style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
-            {activeProvider?.description || 'Phased migration workflow with automatic agent health verification before removing legacy remote access software.'}
+            {activeProvider?.description || 'Phased migration workflow from MeshCentral to the native Vitrine agent with automatic health verification before removing legacy software.'}
           </span>
-        </div>
-
-        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
-          <select className="glass-select" value={providerId} onChange={(e) => setProviderId(e.target.value)} style={{ width: 'auto', minWidth: '240px' }}>
-            {providers.length === 0 ? (
-              <option value="meshcentral2">MeshCentral to Vitrine Agent</option>
-            ) : (
-              providers.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))
-            )}
-          </select>
-          <button type="button" className="btn-glass btn-primary" disabled={Boolean(busyAction)} onClick={() => handleScan(providerId)}>
-            <Search size={14} /> {busyAction === 'scan' ? 'Scanning...' : 'Rescan Fleet'}
-          </button>
         </div>
       </div>
 
@@ -1022,14 +1030,14 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
               </tr>
             </thead>
             <tbody>
-              {items.length === 0 ? (
+              {activeMigrationItems.length === 0 ? (
                 <tr>
                   <td colSpan={isSuperAdmin && providerId === 'meshcentral2' ? 7 : 6} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-dim)' }}>
-                    No managed endpoints discovered in fleet.
+                    No endpoints pending migration.
                   </td>
                 </tr>
               ) : (
-                tableSort.sortItems(items, (item, key) => {
+                tableSort.sortItems(activeMigrationItems, (item, key) => {
                   switch (key) {
                     case 'hostname': return item.hostname || '';
                     case 'client': return `${item.tenantName || ''} ${item.osType || ''}`;
@@ -1142,19 +1150,57 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
                         </div>
                       </td>
                       {isSuperAdmin && providerId === 'meshcentral2' && (
-                        <td style={{ textAlign: 'right' }}>
-                          {canRemoveImported && (
-                            <button
-                              type="button"
-                              className="btn-glass"
-                              style={{ fontSize: '0.68rem', padding: '0.2rem 0.5rem', color: 'var(--accent-danger)' }}
-                              disabled={Boolean(busyAction)}
-                              onClick={() => setRemoveTarget(item)}
-                              title={queuedEntry ? 'Remove imported endpoint and cancel pending auto-deploy' : 'Remove imported endpoint from migration list'}
-                            >
-                              <Trash2 size={12} /> Remove
-                            </button>
-                          )}
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', gap: '0.35rem', alignItems: 'center', justifyContent: 'flex-end' }}>
+                            {item.stage === 'legacy_only' && (
+                              <button
+                                type="button"
+                                className="btn-glass"
+                                style={{ fontSize: '0.68rem', padding: '0.2rem 0.5rem', color: 'var(--primary)' }}
+                                disabled={Boolean(busyAction)}
+                                onClick={() => void runSingleDeviceStep('deploy', item)}
+                                title="Deploy native Vitrine agent to this endpoint"
+                              >
+                                <Rocket size={12} /> {busyAction === `deploy-${item.deviceId}` ? 'Deploying...' : 'Deploy'}
+                              </button>
+                            )}
+                            {item.stage === 'dual_stack_unverified' && (
+                              <button
+                                type="button"
+                                className="btn-glass btn-primary"
+                                style={{ fontSize: '0.68rem', padding: '0.2rem 0.55rem' }}
+                                disabled={Boolean(busyAction)}
+                                onClick={() => void runSingleDeviceStep('verify', item)}
+                                title="Test bidirectional WSS, command, and telemetry communication"
+                              >
+                                <ShieldCheck size={12} /> {busyAction === `verify-${item.deviceId}` ? 'Verifying...' : 'Verify'}
+                              </button>
+                            )}
+                            {item.stage === 'native_verified' && (
+                              <button
+                                type="button"
+                                className="btn-glass btn-danger"
+                                style={{ fontSize: '0.68rem', padding: '0.2rem 0.5rem' }}
+                                disabled={Boolean(busyAction)}
+                                onClick={() => setCleanupTarget(item)}
+                                title="Uninstall legacy MeshAgent and remove this completed device from the migration list"
+                              >
+                                <CheckCircle2 size={12} /> Cleanup
+                              </button>
+                            )}
+                            {canRemoveImported && (
+                              <button
+                                type="button"
+                                className="btn-glass"
+                                style={{ fontSize: '0.68rem', padding: '0.2rem 0.5rem', color: 'var(--accent-danger)' }}
+                                disabled={Boolean(busyAction)}
+                                onClick={() => setRemoveTarget(item)}
+                                title={queuedEntry ? 'Remove imported endpoint and cancel pending auto-deploy' : 'Remove imported endpoint from migration list'}
+                              >
+                                <Trash2 size={12} /> Remove
+                              </button>
+                            )}
+                          </div>
                         </td>
                       )}
                     </tr>
@@ -1189,6 +1235,27 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
         confirmLabel="Remove Endpoint"
         variant="danger"
         loading={busyAction === 'remove-device'}
+      />
+      <ConfirmActionModal
+        isOpen={Boolean(cleanupTarget)}
+        onClose={() => {
+          if (!busyAction?.startsWith('uninstall-')) setCleanupTarget(null);
+        }}
+        onConfirm={async () => {
+          if (cleanupTarget) {
+            await runSingleDeviceStep('uninstall', cleanupTarget);
+          }
+          setCleanupTarget(null);
+        }}
+        title="Cleanup Legacy Agent & Complete Migration"
+        description={
+          cleanupTarget
+            ? `Uninstall legacy MeshAgent on "${cleanupTarget.hostname}" and remove it from the migration list? Its native Vitrine agent has already been verified.`
+            : ''
+        }
+        confirmLabel="Cleanup & Complete"
+        variant="danger"
+        loading={Boolean(busyAction?.startsWith('uninstall-'))}
       />
       <ConfirmActionModal
         isOpen={confirmResyncOpen}

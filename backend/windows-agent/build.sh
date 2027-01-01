@@ -6,6 +6,8 @@ BACKEND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT_DIR="$(cd "$BACKEND_DIR/.." && pwd)"
 OUT_DIR="$BACKEND_DIR/dist/windows-agents"
 AGENT_IMPL="${VITRINE_AGENT_IMPL:-cpp}"
+JOBS="${VITRINE_BUILD_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+if ! [[ "$JOBS" =~ ^[0-9]+$ ]] || [ "$JOBS" -lt 1 ]; then JOBS=4; fi
 
 mkdir -p "$OUT_DIR"
 
@@ -23,10 +25,10 @@ if [ "$AGENT_IMPL" = "rust" ]; then
     exit 1
   fi
 
-  echo "[INFO] Building Rust Windows PE templates (target: $TARGET)"
+  echo "[INFO] Building Rust Windows PE templates (target: $TARGET, jobs: $JOBS)"
   (
     cd "$AGENTS_DIR"
-    cargo build --release --target "$TARGET" \
+    cargo build --release --jobs "$JOBS" --target "$TARGET" \
       -p vitrine-installer \
       -p vitrine-companion \
       -p vitrine-tray
@@ -44,7 +46,7 @@ if [ "$AGENT_IMPL" = "rust" ]; then
   (
     cd "$AGENTS_DIR"
     VITRINE_QS_EMBED_DIR="$OUT_DIR" \
-      cargo build --release --target "$TARGET" -p vitrine-quicksupport
+      cargo build --release --jobs "$JOBS" --target "$TARGET" -p vitrine-quicksupport
   )
   cp -f "$RUST_OUT/vitrine-quicksupport-template.exe" "$OUT_DIR/vitrine-quicksupport-template.exe"
 
@@ -266,20 +268,67 @@ build_target() {
   rm -f "$res_obj"
 }
 
+BUILD_PIDS=()
+BUILD_FAILED=0
+
+wait_for_slot() {
+  while [ "${#BUILD_PIDS[@]}" -ge "$JOBS" ]; do
+    local new_pids=()
+    local reaped=0
+    for pid in "${BUILD_PIDS[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        new_pids+=("$pid")
+      else
+        if ! wait "$pid"; then BUILD_FAILED=1; fi
+        reaped=1
+      fi
+    done
+    BUILD_PIDS=("${new_pids[@]}")
+    if [ "$reaped" -eq 0 ]; then
+      sleep 0.2
+    fi
+  done
+}
+
+wait_all_builds() {
+  for pid in "${BUILD_PIDS[@]}"; do
+    if ! wait "$pid"; then BUILD_FAILED=1; fi
+  done
+  BUILD_PIDS=()
+  if [ "$BUILD_FAILED" -ne 0 ]; then
+    echo "[!] ERROR: One or more Windows PE template builds failed." >&2
+    exit 1
+  fi
+}
+
+echo "[INFO] Compiling 5 Windows PE templates in parallel (max jobs: $JOBS)"
+
+wait_for_slot
 build_target "vitrine-companion-template.exe" "vitrine-companion.cpp" "vitrine-companion.rc" \
-  -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lwtsapi32 -lshell32 -luser32 -lgdi32 -lole32 -loleaut32 -luuid -lbcrypt
+  -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lwtsapi32 -lshell32 -luser32 -lgdi32 -lole32 -loleaut32 -luuid -lbcrypt &
+BUILD_PIDS+=($!)
 
+wait_for_slot
 build_target "vitrine-tray-template.exe" "vitrine-tray.cpp" "vitrine-tray.rc" \
-  -lwinhttp -ladvapi32 -liphlpapi -lws2_32 -lshell32 -luser32 -lgdi32 -lole32 -lgdiplus -lcomdlg32
+  -lwinhttp -ladvapi32 -liphlpapi -lws2_32 -lshell32 -luser32 -lgdi32 -lole32 -lgdiplus -lcomdlg32 &
+BUILD_PIDS+=($!)
 
+wait_for_slot
 build_target "vitrine-installer-template.exe" "vitrine-installer.cpp" "vitrine-installer.rc" \
-  -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lcomctl32 -lshell32 -luser32 -lgdi32 -lbcrypt
+  -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lcomctl32 -lshell32 -luser32 -lgdi32 -lbcrypt &
+BUILD_PIDS+=($!)
 
+wait_for_slot
 build_target "vitrine-companion-setup-template.exe" "vitrine-installer.cpp" "vitrine-companion-setup.rc" \
-  -DVITRINE_COMPANION_ONLY_DEFAULT -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lcomctl32 -lshell32 -luser32 -lgdi32 -lbcrypt
+  -DVITRINE_COMPANION_ONLY_DEFAULT -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lcomctl32 -lshell32 -luser32 -lgdi32 -lbcrypt &
+BUILD_PIDS+=($!)
 
+wait_for_slot
 # QuickSupport is one program: the launcher/toolbar plus the companion and tray code built in.
 build_target "vitrine-quicksupport-template.exe" "vitrine-quicksupport.cpp qs-embed-companion.cpp qs-embed-tray.cpp" "vitrine-quicksupport.rc" \
-  -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lwtsapi32 -lcomctl32 -lshell32 -luser32 -lgdi32 -lole32 -loleaut32 -luuid -lgdiplus -lcomdlg32 -lbcrypt
+  -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lwtsapi32 -lcomctl32 -lshell32 -luser32 -lgdi32 -lole32 -loleaut32 -luuid -lgdiplus -lcomdlg32 -lbcrypt &
+BUILD_PIDS+=($!)
+
+wait_all_builds
 
 echo "[OK] Built all 5 native Windows PE templates in $OUT_DIR"

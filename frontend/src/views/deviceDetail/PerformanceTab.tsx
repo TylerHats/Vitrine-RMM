@@ -11,6 +11,9 @@ interface PerformanceTabProps {
   canMutate: boolean;
   telemetryRange: TelemetryRange;
   onChangeTelemetryRange: (range: TelemetryRange) => void;
+  customTelemetryWindow?: { start: string; end: string } | null;
+  onSelectCustomTelemetryWindow?: (startIso: string, endIso: string) => void;
+  onResetTelemetryZoom?: () => void;
   telemetryHistory: TelemetryHistoryResponse | null;
   loadingTelemetry: boolean;
   samplingTelemetry: boolean;
@@ -34,6 +37,9 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
   canMutate,
   telemetryRange,
   onChangeTelemetryRange,
+  customTelemetryWindow,
+  onSelectCustomTelemetryWindow,
+  onResetTelemetryZoom,
   telemetryHistory,
   loadingTelemetry,
   samplingTelemetry,
@@ -48,6 +54,7 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
   hardwareDetails
 }) => {
   const [selectedVolumeMount, setSelectedVolumeMount] = useState<string | null>(null);
+  const [selectedNicName, setSelectedNicName] = useState<string | null>(null);
   const safeRamTotal = Number(liveRamTotal ?? 0);
   const safeRam = Number(liveRam ?? 0);
   const safeDiskFree = Number(liveDiskFree ?? 0);
@@ -99,6 +106,102 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
         }
       : null;
 
+  // Build unified NIC list from telemetryHistory.knownNics + hardwareDetails.network.adapters
+  const nicList = (() => {
+    const map = new Map<string, { name: string; mac?: string; connected?: boolean; ipv4?: string; ipv6?: string }>();
+    for (const ad of hardwareDetails?.network?.adapters || []) {
+      const name = String(ad.name || '').trim();
+      if (!name) continue;
+      map.set(name.toLowerCase(), {
+        name,
+        mac: ad.mac,
+        ipv4: ad.ipv4,
+        ipv6: ad.ipv6,
+        connected: ad.connected
+      });
+    }
+    for (const kn of telemetryHistory?.knownNics || []) {
+      const name = String(kn.name || '').trim();
+      if (!name) continue;
+      const k = name.toLowerCase();
+      const prev = map.get(k);
+      map.set(k, {
+        ...(prev || { name }),
+        name: prev?.name || name,
+        mac: kn.mac || prev?.mac,
+        ipv4: kn.ipv4 || prev?.ipv4,
+        ipv6: kn.ipv6 || prev?.ipv6,
+        connected: kn.connected !== undefined ? kn.connected : prev?.connected
+      });
+    }
+    return Array.from(map.values());
+  })();
+
+  const selectedNic = selectedNicName
+    ? nicList.find((n) => n.name.toLowerCase() === selectedNicName.toLowerCase()) ?? null
+    : null;
+
+  const { networkPoints, nicOfflineIntervals, selectedNicStats } = (() => {
+    const pts = telemetryHistory?.points || [];
+    if (!selectedNicName) {
+      return {
+        networkPoints: pts.map((p) => ({
+          timestamp: p.recorded_at,
+          primary: Number(p.net_rx_mbps ?? 0),
+          secondary: Number(p.net_tx_mbps ?? 0)
+        })),
+        nicOfflineIntervals: telemetryHistory?.offlineIntervals || [],
+        selectedNicStats: null
+      };
+    }
+
+    const key = selectedNicName.toLowerCase();
+    const outPts: Array<{ timestamp: string; primary: number; secondary: number }> = [];
+    const disconnIntervals: Array<{ start: string; end: string }> = [...(telemetryHistory?.offlineIntervals || [])];
+    let discStart: string | null = null;
+    let lastConnectedTs: string | null = null;
+
+    for (const p of pts) {
+      const match = p.nics?.find((n) => n.name.toLowerCase() === key);
+      const hasNicArray = Array.isArray(p.nics) && p.nics.length > 0;
+      const isConnected = match ? Boolean(match.connected) : !hasNicArray ? null : false;
+      if (isConnected === false) {
+        if (!discStart) discStart = lastConnectedTs || p.recorded_at;
+        continue;
+      }
+      if (isConnected === null) continue;
+      if (discStart) {
+        disconnIntervals.push({ start: discStart, end: p.recorded_at });
+        discStart = null;
+      }
+      lastConnectedTs = p.recorded_at;
+      outPts.push({
+        timestamp: p.recorded_at,
+        primary: Number(match?.rxMbps ?? 0),
+        secondary: Number(match?.txMbps ?? 0)
+      });
+    }
+    if (discStart && pts.length > 0) {
+      disconnIntervals.push({ start: discStart, end: telemetryHistory?.windowEnd || pts[pts.length - 1].recorded_at });
+    }
+
+    const totals = outPts.map((pt) => pt.primary + pt.secondary);
+    const lastPt = outPts.length > 0 ? outPts[outPts.length - 1] : null;
+    return {
+      networkPoints: outPts,
+      nicOfflineIntervals: disconnIntervals,
+      selectedNicStats:
+        outPts.length > 0
+          ? {
+              rx: lastPt!.primary,
+              tx: lastPt!.secondary,
+              avg: totals.reduce((a, b) => a + b, 0) / totals.length,
+              max: Math.max(...totals)
+            }
+          : null
+    };
+  })();
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
       <div
@@ -116,17 +219,20 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
             Tracked Resource Usage &amp; Telemetry History
           </h3>
           <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-            {telemetryHistory?.sampleCount
-              ? (() => {
-                  const rawTs = String(telemetryHistory.current?.last_seen || device.last_seen || '').trim();
-                  const norm = rawTs.includes('T') ? rawTs : rawTs.replace(' ', 'T');
-                  const withTz = norm && !/([zZ]|[+-]\d{2}:?\d{2})$/.test(norm) ? `${norm}Z` : norm;
-                  const ts = withTz ? new Date(withTz).getTime() : NaN;
-                  return Number.isNaN(ts)
-                    ? `${telemetryHistory.sampleCount} persisted samples in selected window`
-                    : `${telemetryHistory.sampleCount} persisted samples in selected window • Last check-in ${new Date(ts).toLocaleString()}`;
-                })()
-              : 'Waiting for endpoint telemetry samples'}
+            {customTelemetryWindow
+              ? `Zoomed: ${new Date(customTelemetryWindow.start).toLocaleString()} → ${new Date(customTelemetryWindow.end).toLocaleString()} (${telemetryHistory?.sampleCount ?? 0} samples)`
+              : telemetryHistory?.sampleCount
+                ? (() => {
+                    const rawTs = String(telemetryHistory.current?.last_seen || device.last_seen || '').trim();
+                    const norm = rawTs.includes('T') ? rawTs : rawTs.replace(' ', 'T');
+                    const withTz = norm && !/([zZ]|[+-]\d{2}:?\d{2})$/.test(norm) ? `${norm}Z` : norm;
+                    const ts = withTz ? new Date(withTz).getTime() : NaN;
+                    return Number.isNaN(ts)
+                      ? `${telemetryHistory.sampleCount} persisted samples in selected window`
+                      : `${telemetryHistory.sampleCount} persisted samples in selected window • Last check-in ${new Date(ts).toLocaleString()}`;
+                  })()
+                : 'Waiting for endpoint telemetry samples'}
+            {!customTelemetryWindow && ' • Drag across any graph to zoom'}
           </span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -134,13 +240,28 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
             <button
               key={r}
               type="button"
-              className={`btn-glass ${telemetryRange === r ? 'btn-primary' : ''}`}
-              style={{ fontSize: '0.74rem', padding: '0.3rem 0.65rem' }}
+              disabled={Boolean(customTelemetryWindow)}
+              className={`btn-glass ${!customTelemetryWindow && telemetryRange === r ? 'btn-primary' : ''}`}
+              style={{
+                fontSize: '0.74rem',
+                padding: '0.3rem 0.65rem',
+                opacity: customTelemetryWindow ? 0.4 : 1
+              }}
               onClick={() => onChangeTelemetryRange(r)}
             >
               {formatUpper(r)}
             </button>
           ))}
+          {customTelemetryWindow && onResetTelemetryZoom && (
+            <button
+              type="button"
+              className="btn-glass btn-primary"
+              style={{ fontSize: '0.74rem', padding: '0.3rem 0.7rem' }}
+              onClick={onResetTelemetryZoom}
+            >
+              Reset Zoom (24H)
+            </button>
+          )}
           {canMutate && (
             <button
               type="button"
@@ -196,6 +317,8 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
             windowStart={telemetryHistory?.windowStart}
             windowEnd={telemetryHistory?.windowEnd}
             gapThresholdMs={telemetryHistory?.gapThresholdMs}
+            offlineIntervals={telemetryHistory?.offlineIntervals}
+            onSelectTimeRange={onSelectCustomTelemetryWindow}
             primaryLabel="CPU %"
             primaryColor="var(--primary)"
             maxY={100}
@@ -217,6 +340,8 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
             windowStart={telemetryHistory?.windowStart}
             windowEnd={telemetryHistory?.windowEnd}
             gapThresholdMs={telemetryHistory?.gapThresholdMs}
+            offlineIntervals={telemetryHistory?.offlineIntervals}
+            onSelectTimeRange={onSelectCustomTelemetryWindow}
             primaryLabel="RAM Used"
             primaryColor="var(--secondary)"
             maxY={Math.max(safeRamTotal || 1, 1)}
@@ -256,6 +381,8 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
               windowStart={telemetryHistory?.windowStart}
               windowEnd={telemetryHistory?.windowEnd}
               gapThresholdMs={telemetryHistory?.gapThresholdMs}
+              offlineIntervals={telemetryHistory?.offlineIntervals}
+              onSelectTimeRange={onSelectCustomTelemetryWindow}
               primaryLabel={selectedVol ? `${selectedVol.mount || '/'} Used %` : 'Aggregate Disk Used %'}
               primaryColor="var(--accent-warning)"
               maxY={100}
@@ -429,29 +556,145 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
             )}
           </div>
 
-          <TelemetryChartCard
-            title="Network Throughput"
-            subtitle={`Primary NIC: ${device.ip_address || 'Unknown IP'} • MAC: ${device.mac_address || 'Unknown'}`}
-            unit=" Mbps"
-            range={telemetryRange}
-            windowStart={telemetryHistory?.windowStart}
-            windowEnd={telemetryHistory?.windowEnd}
-            gapThresholdMs={telemetryHistory?.gapThresholdMs}
-            primaryLabel="Download (Rx)"
-            primaryColor="var(--accent-success)"
-            secondaryLabel="Upload (Tx)"
-            secondaryColor="var(--accent-info)"
-            points={(telemetryHistory?.points || []).map((p) => ({
-              timestamp: p.recorded_at,
-              primary: Number(p.net_rx_mbps ?? 0),
-              secondary: Number(p.net_tx_mbps ?? 0)
-            }))}
-            currentText={`${formatFixed(safeNetRx + safeNetTx, 2)} Mbps (${formatFixed(safeNetRx, 2)}↓ / ${formatFixed(safeNetTx, 2)}↑)`}
-            avgText={`${formatFixed(telemetryHistory?.summary?.netMbps?.avg, 2)} Mbps`}
-            peakText={`${formatFixed(telemetryHistory?.summary?.netMbps?.max, 2)} Mbps`}
-            formatValue={(v) => `${formatFixed(v, 2)} Mbps`}
-            emptyMessage="No network throughput samples recorded yet."
-          />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+            <TelemetryChartCard
+              title={selectedNic ? `Network Throughput — ${selectedNic.name}` : 'Network Throughput'}
+              subtitle={
+                selectedNic
+                  ? `${selectedNic.ipv4 || selectedNic.ipv6 || 'No IP'}${selectedNic.mac ? ` • MAC: ${selectedNic.mac}` : ''}${selectedNic.connected === false ? ' • Disconnected' : ''}`
+                  : `Primary NIC: ${device.ip_address || 'Unknown IP'} • MAC: ${device.mac_address || 'Unknown'}`
+              }
+              unit=" Mbps"
+              range={telemetryRange}
+              windowStart={telemetryHistory?.windowStart}
+              windowEnd={telemetryHistory?.windowEnd}
+              gapThresholdMs={telemetryHistory?.gapThresholdMs}
+              offlineIntervals={nicOfflineIntervals}
+              onSelectTimeRange={onSelectCustomTelemetryWindow}
+              primaryLabel="Download (Rx)"
+              primaryColor="var(--accent-success)"
+              secondaryLabel="Upload (Tx)"
+              secondaryColor="var(--accent-info)"
+              points={networkPoints}
+              currentText={
+                selectedNic
+                  ? selectedNic.connected === false
+                    ? 'Disconnected'
+                    : selectedNicStats
+                      ? `${formatFixed(selectedNicStats.rx + selectedNicStats.tx, 2)} Mbps (${formatFixed(selectedNicStats.rx, 2)}↓ / ${formatFixed(selectedNicStats.tx, 2)}↑)`
+                      : 'No data'
+                  : `${formatFixed(safeNetRx + safeNetTx, 2)} Mbps (${formatFixed(safeNetRx, 2)}↓ / ${formatFixed(safeNetTx, 2)}↑)`
+              }
+              avgText={
+                selectedNic
+                  ? selectedNicStats
+                    ? `${formatFixed(selectedNicStats.avg, 2)} Mbps`
+                    : '—'
+                  : `${formatFixed(telemetryHistory?.summary?.netMbps?.avg, 2)} Mbps`
+              }
+              peakText={
+                selectedNic
+                  ? selectedNicStats
+                    ? `${formatFixed(selectedNicStats.max, 2)} Mbps`
+                    : '—'
+                  : `${formatFixed(telemetryHistory?.summary?.netMbps?.max, 2)} Mbps`
+              }
+              formatValue={(v) => `${formatFixed(v, 2)} Mbps`}
+              emptyMessage={
+                selectedNic
+                  ? 'Per-interface history begins recording on the next telemetry sample (disconnected periods stay blank).'
+                  : 'No network throughput samples recorded yet.'
+              }
+            />
+            {nicList.length > 0 && (
+              <div
+                className="glass-card"
+                style={{
+                  padding: '0.75rem 0.95rem',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.45rem'
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                  <div
+                    style={{
+                      fontSize: '0.72rem',
+                      fontWeight: 600,
+                      textTransform: 'uppercase',
+                      letterSpacing: '0.04em',
+                      color: 'var(--text-dim)'
+                    }}
+                  >
+                    Per-Interface Network Activity ({nicList.length})
+                  </div>
+                  {selectedNicName && (
+                    <button
+                      type="button"
+                      className="btn-glass"
+                      style={{ fontSize: '0.68rem', padding: '0.14rem 0.45rem' }}
+                      onClick={() => setSelectedNicName(null)}
+                    >
+                      All Interfaces
+                    </button>
+                  )}
+                </div>
+                {nicList.map((nic, idx) => {
+                  const isSelected = Boolean(selectedNicName && selectedNicName.toLowerCase() === nic.name.toLowerCase());
+                  const isUp = nic.connected !== false;
+                  return (
+                    <div
+                      key={`${nic.name}-${idx}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedNicName(isSelected ? null : nic.name)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedNicName(isSelected ? null : nic.name);
+                        }
+                      }}
+                      title={isSelected ? 'Showing this interface above — click to return to all interfaces' : 'Click to view historical throughput for this interface'}
+                      style={{
+                        fontSize: '0.76rem',
+                        cursor: 'pointer',
+                        padding: '0.32rem 0.48rem',
+                        borderRadius: '6px',
+                        border: isSelected ? '1px solid rgba(16, 185, 129, 0.5)' : '1px solid transparent',
+                        background: isSelected ? 'rgba(16, 185, 129, 0.08)' : 'transparent',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '0.5rem',
+                        flexWrap: 'wrap'
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                        <span
+                          style={{
+                            width: '7px',
+                            height: '7px',
+                            borderRadius: '50%',
+                            background: isUp ? '#22c55e' : 'rgba(148,163,184,0.45)',
+                            display: 'inline-block'
+                          }}
+                        />
+                        <strong>{nic.name}</strong>
+                        {nic.mac && (
+                          <span style={{ color: 'var(--text-dim)', fontFamily: 'var(--font-mono)', fontSize: '0.68rem' }}>
+                            {nic.mac}
+                          </span>
+                        )}
+                      </div>
+                      <span style={{ fontSize: '0.71rem', color: isUp ? 'var(--text-muted)' : 'var(--text-dim)' }}>
+                        {isUp ? nic.ipv4 || nic.ipv6 || 'Connected' : 'Disconnected'}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
         </>
       )}

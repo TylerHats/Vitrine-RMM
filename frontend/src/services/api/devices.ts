@@ -936,11 +936,36 @@ export const runEndpointSecurityAction = triggerDeviceSecurityAction;
 
 export async function fetchDeviceTelemetryHistory(
   deviceId: string,
-  range: '1h' | '6h' | '24h' | '7d' | '30d' | '90d' | '180d' | '360d' = '24h'
+  range: '1h' | '6h' | '24h' | '7d' | '30d' | '90d' | '180d' | '360d' = '24h',
+  customWindow?: { start: string; end: string } | null
 ): Promise<TelemetryHistoryResponse> {
+  const params = new URLSearchParams({ range });
+  if (customWindow?.start && customWindow?.end) {
+    params.set('start', customWindow.start);
+    params.set('end', customWindow.end);
+  }
   return requestJson<TelemetryHistoryResponse>(
-    `/devices/${encodeURIComponent(deviceId)}/telemetry-history?range=${encodeURIComponent(range)}`
+    `/devices/${encodeURIComponent(deviceId)}/telemetry-history?${params.toString()}`
   );
+}
+
+export async function triggerDevicePowerAction(
+  deviceId: string,
+  payload: { action: 'reboot' | 'shutdown'; scheduleAt?: string | null; reason?: string }
+): Promise<{
+  success: boolean;
+  scheduled?: boolean;
+  dispatched?: boolean;
+  taskId?: string;
+  automationId?: string;
+  runAt?: string;
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/power`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    returnErrorPayload: true
+  });
 }
 
 export async function sampleDeviceTelemetryNow(

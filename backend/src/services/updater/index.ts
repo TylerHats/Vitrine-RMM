@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { nextLocalTicketNumber } from '../../utils/ticketNumbers.js';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import util from 'util';
 import { execFile, execFileSync } from 'child_process';
@@ -1035,25 +1036,39 @@ export class SystemUpdaterService {
     onPackagePhase?: (pkg: 'frontend' | 'backend', step: 'install' | 'build') => void
   ): Promise<void> {
     const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    const buildEnv = { ...process.env, NODE_ENV: 'development' };
-    for (const pkgDir of ['frontend', 'backend'] as const) {
-      onPackagePhase?.(pkgDir, 'install');
-      const hasLockfile = fs.existsSync(path.join(repoRoot, pkgDir, 'package-lock.json'));
-      const installArgs = hasLockfile
-        ? ['ci', '--include=dev', '--no-audit', '--no-fund', '--prefix', pkgDir]
-        : ['install', '--include=dev', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', pkgDir];
-      await execFileAsync(npmBin, installArgs, {
-        cwd: repoRoot,
-        env: buildEnv,
-        timeout: 180000
-      });
-      onPackagePhase?.(pkgDir, 'build');
-      await execFileAsync(npmBin, ['run', 'build', '--prefix', pkgDir], {
-        cwd: repoRoot,
-        env: buildEnv,
-        timeout: 180000
-      });
-    }
+    const cpuCount = Math.max(1, os.cpus().length || 2);
+    const buildEnv = {
+      ...process.env,
+      NODE_ENV: 'development',
+      VITRINE_BUILD_JOBS: String(cpuCount)
+    };
+    const pkgs = ['frontend', 'backend'] as const;
+
+    onPackagePhase?.('frontend', 'install');
+    await Promise.all(
+      pkgs.map(async (pkgDir) => {
+        const hasLockfile = fs.existsSync(path.join(repoRoot, pkgDir, 'package-lock.json'));
+        const installArgs = hasLockfile
+          ? ['ci', '--include=dev', '--no-audit', '--no-fund', '--prefix', pkgDir]
+          : ['install', '--include=dev', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', pkgDir];
+        await execFileAsync(npmBin, installArgs, {
+          cwd: repoRoot,
+          env: buildEnv,
+          timeout: 180000
+        });
+      })
+    );
+
+    onPackagePhase?.('backend', 'build');
+    await Promise.all(
+      pkgs.map(async (pkgDir) => {
+        await execFileAsync(npmBin, ['run', 'build', '--prefix', pkgDir], {
+          cwd: repoRoot,
+          env: buildEnv,
+          timeout: 240000
+        });
+      })
+    );
   }
 
   private isGitAncestor(repoRoot: string, ancestorRef: string, descendantRef: string): boolean | null {

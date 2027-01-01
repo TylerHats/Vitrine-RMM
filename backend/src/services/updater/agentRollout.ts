@@ -18,6 +18,7 @@ import { resolveEffectiveDevicePolicy } from '../policy/index.js';
 import { installerGenerator } from '../agent/installerGenerator.js';
 import { cutAtFirst } from '../../utils/safeTrim.js';
 import {
+  formatLookAheadAlphaVersion,
   getActiveAgentSlotBinaryPath,
   getActiveAgentSlotVersion,
   readAgentSlotMetadata,
@@ -1220,6 +1221,9 @@ export async function queueAgentOtaUpdateForDevice(
   const slotMeta = slotFam ? readAgentSlotMetadata(slotFam) : null;
   const payloadObj: Record<string, unknown> = {
     targetVersion: targetVer,
+    ...(slotMeta?.channel === 'alpha' && slotMeta?.commit
+      ? { displayVersion: formatLookAheadAlphaVersion(targetVer, slotMeta.commit) }
+      : {}),
     ...(slotMeta?.channel ? { channel: slotMeta.channel } : {}),
     ...(slotMeta?.commit ? { commit: slotMeta.commit } : {}),
     ...(slotMeta?.releaseTag ? { releaseTag: slotMeta.releaseTag } : {}),

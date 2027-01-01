@@ -1,6 +1,6 @@
 import React, { useState, useId } from 'react';
 import { Activity } from 'lucide-react';
-import type { TelemetryUptimeSegment } from '../types/index.js';
+import type { TelemetryOfflineInterval, TelemetryUptimeSegment } from '../types/index.js';
 
 export interface TelemetryChartPoint {
   timestamp: string;
@@ -16,6 +16,8 @@ interface TelemetryChartCardProps {
   windowStart?: string;
   windowEnd?: string;
   gapThresholdMs?: number;
+  offlineIntervals?: TelemetryOfflineInterval[];
+  onSelectTimeRange?: (startIso: string, endIso: string) => void;
   points: TelemetryChartPoint[];
   primaryLabel: string;
   primaryColor: string;
@@ -72,6 +74,8 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
   windowStart,
   windowEnd,
   gapThresholdMs,
+  offlineIntervals,
+  onSelectTimeRange,
   points,
   primaryLabel,
   primaryColor,
@@ -88,6 +92,8 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
 }) => {
   const gradId = useId().replace(/:/g, '_');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [dragStartX, setDragStartX] = useState<number | null>(null);
+  const [dragCurrentX, setDragCurrentX] = useState<number | null>(null);
 
   const svgWidth = 640;
   const svgHeight = height;
@@ -172,7 +178,22 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
     ? points.map((p, i) => ({ x: toX(i), y: toY(p.secondary ?? 0), ts: pointTimestamps[i] }))
     : [];
 
-  // Split paths across offline gaps (> effectiveGapMs) so downtime renders blank instead of extrapolating
+  const parsedOfflineIntervals = (offlineIntervals || [])
+    .map((iv) => ({
+      s: parseTelemetryDate(iv.start)?.getTime() ?? NaN,
+      e: parseTelemetryDate(iv.end)?.getTime() ?? NaN
+    }))
+    .filter((iv) => Number.isFinite(iv.s) && Number.isFinite(iv.e) && iv.e > iv.s);
+
+  const straddlesOffline = (prevTs: number, curTs: number): boolean => {
+    if (parsedOfflineIntervals.length === 0) return false;
+    for (const iv of parsedOfflineIntervals) {
+      if (iv.s < curTs && iv.e > prevTs) return true;
+    }
+    return false;
+  };
+
+  // Split paths across offline intervals & telemetry gaps (> effectiveGapMs) so downtime renders blank
   const buildSegments = (coords: Array<{ x: number; y: number; ts: number }>) => {
     const segs: Array<Array<{ x: number; y: number; ts: number }>> = [];
     for (let i = 0; i < coords.length; i++) {
@@ -183,7 +204,11 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
         continue;
       }
       const prev = prevSeg[prevSeg.length - 1];
-      if (Number.isFinite(cur.ts) && Number.isFinite(prev.ts) && cur.ts - prev.ts > effectiveGapMs) {
+      if (
+        Number.isFinite(cur.ts) &&
+        Number.isFinite(prev.ts) &&
+        (cur.ts - prev.ts > effectiveGapMs || straddlesOffline(prev.ts, cur.ts))
+      ) {
         segs.push([cur]);
       } else {
         prevSeg.push(cur);
@@ -253,16 +278,55 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
         <div style={{ position: 'relative' }}>
           <svg
             viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-            style={{ width: '100%', height: `${height}px`, display: 'block', overflow: 'visible' }}
-            onMouseLeave={() => setHoverIdx(null)}
+            style={{
+              width: '100%',
+              height: `${height}px`,
+              display: 'block',
+              overflow: 'visible',
+              cursor: onSelectTimeRange && spanMs > 0 ? 'crosshair' : 'default',
+              userSelect: 'none'
+            }}
+            onMouseDown={(e) => {
+              if (!onSelectTimeRange || spanMs <= 0 || e.button !== 0) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * svgWidth;
+              const clamped = Math.min(padLeft + plotW, Math.max(padLeft, relX));
+              setDragStartX(clamped);
+              setDragCurrentX(clamped);
+              setHoverIdx(null);
+            }}
+            onMouseUp={() => {
+              if (dragStartX !== null && dragCurrentX !== null && onSelectTimeRange && spanMs > 0) {
+                const minX = Math.min(dragStartX, dragCurrentX);
+                const maxX = Math.max(dragStartX, dragCurrentX);
+                if (maxX - minX >= 8) {
+                  const sMs = domainStartMs + ((minX - padLeft) / Math.max(1, plotW)) * spanMs;
+                  const eMs = domainStartMs + ((maxX - padLeft) / Math.max(1, plotW)) * spanMs;
+                  if (eMs - sMs >= 15_000) {
+                    onSelectTimeRange(new Date(sMs).toISOString(), new Date(eMs).toISOString());
+                  }
+                }
+              }
+              setDragStartX(null);
+              setDragCurrentX(null);
+            }}
+            onMouseLeave={() => {
+              setHoverIdx(null);
+              setDragStartX(null);
+              setDragCurrentX(null);
+            }}
             onMouseMove={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
               const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * svgWidth;
+              const clamped = Math.min(padLeft + plotW, Math.max(padLeft, relX));
+              if (dragStartX !== null) {
+                setDragCurrentX(clamped);
+                return;
+              }
               if (points.length === 1) {
                 setHoverIdx(0);
                 return;
               }
-              const clamped = Math.min(padLeft + plotW, Math.max(padLeft, relX));
               if (spanMs > 0) {
                 const ratio = (clamped - padLeft) / Math.max(1, plotW);
                 const hoverMs = domainStartMs + ratio * spanMs;
@@ -391,6 +455,19 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
                   </text>
                 )}
               </>
+            )}
+
+            {/* Drag-to-Zoom Selection Band */}
+            {dragStartX !== null && dragCurrentX !== null && Math.abs(dragCurrentX - dragStartX) > 2 && (
+              <rect
+                x={Math.min(dragStartX, dragCurrentX)}
+                y={padTop}
+                width={Math.abs(dragCurrentX - dragStartX)}
+                height={plotH}
+                fill="rgba(56, 189, 248, 0.22)"
+                stroke="rgba(56, 189, 248, 0.85)"
+                strokeWidth="1"
+              />
             )}
 
             {/* Interactive Hover Crosshair */}
@@ -601,11 +678,19 @@ export const UptimeTimelineCard: React.FC<UptimeTimelineCardProps> = ({
             }}
           >
             <span style={{ fontWeight: 700, color: hovered.state === 'online' ? '#4ade80' : hovered.state === 'offline' ? '#94a3b8' : 'var(--text-dim)' }}>
-              {labelForState(hovered.state)} • {formatDurationMs(hovered.durationMs)}
+              {labelForState(hovered.state)} • {formatDurationMs(hovered.actualDurationMs ?? hovered.durationMs)}
             </span>
             <span style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: '0.7rem' }}>
-              {parseTelemetryDate(hovered.start)?.toLocaleString() || hovered.start} →{' '}
-              {parseTelemetryDate(hovered.end)?.toLocaleString() || hovered.end}
+              {(() => {
+                const effStart = hovered.actualStart || hovered.start;
+                const effEnd = hovered.actualEnd || hovered.end;
+                const sDate = parseTelemetryDate(effStart);
+                const eDate = parseTelemetryDate(effEnd);
+                const startedBefore = Boolean(sDate && startMs > 0 && sDate.getTime() < startMs - 1000);
+                return `${sDate ? sDate.toLocaleString() : effStart}${startedBefore ? ' (before view)' : ''} → ${
+                  eDate ? eDate.toLocaleString() : effEnd
+                }`;
+              })()}
             </span>
           </div>
         )}

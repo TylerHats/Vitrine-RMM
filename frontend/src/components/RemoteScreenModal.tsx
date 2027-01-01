@@ -2442,25 +2442,27 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             )}
 
             {!isGuestPortal && (() => {
-              const pureGhost = sessionMode === 'ghost' && !hadInteractiveSession;
+              const inGhostMode = sessionMode === 'ghost';
               return (
               <button
                 type="button"
                 className="btn-glass"
-                disabled={pureGhost}
+                disabled={inGhostMode}
                 style={{
                   padding: '0.28rem 0.55rem',
                   fontSize: '0.72rem',
-                  opacity: pureGhost ? 0.45 : 1,
-                  borderColor: !pureGhost && autoLockOnDisconnect ? 'rgba(16, 185, 129, 0.45)' : undefined,
-                  color: !pureGhost && autoLockOnDisconnect ? 'var(--accent-success)' : 'var(--text-muted)'
+                  opacity: inGhostMode ? 0.45 : 1,
+                  borderColor: !inGhostMode && autoLockOnDisconnect ? 'rgba(16, 185, 129, 0.45)' : undefined,
+                  color: !inGhostMode && autoLockOnDisconnect ? 'var(--accent-success)' : 'var(--text-muted)'
                 }}
                 onClick={() => {
-                  if (!pureGhost) setAutoLockOnDisconnect(!autoLockOnDisconnect);
+                  if (!inGhostMode) setAutoLockOnDisconnect(!autoLockOnDisconnect);
                 }}
                 title={
-                  pureGhost
-                    ? 'Auto-Lock only applies to Interactive Desktop sessions (not Ghost sessions)'
+                  inGhostMode
+                    ? hadInteractiveSession
+                      ? 'Auto-Lock is disabled while viewing Ghost Mode — you will be asked whether to lock Interactive Desktop when closing'
+                      : 'Auto-Lock only applies to Interactive Desktop sessions (not Ghost sessions)'
                     : autoLockOnDisconnect
                       ? 'Endpoint screen will lock automatically when this session disconnects'
                       : 'Auto-Lock on Disconnect is disabled'
@@ -3194,6 +3196,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                             const safeClip = clip.slice(0, 8192);
                             sendMediaControl({ type: 'media_input', event: 'text_input', text: safeClip });
                             showTransientBanner(`Auto-typed ${safeClip.length} character(s) from clipboard.`);
+                            (document.activeElement as HTMLElement | null)?.blur?.();
+                            requestAnimationFrame(() => canvasRef.current?.focus());
                           } catch {
                             showTransientBanner('Browser blocked clipboard access — open the Typing dropdown to paste.', true);
                           }
@@ -3280,6 +3284,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                                 sendMediaControl({ type: 'media_input', event: 'text_input', text: autotypeText });
                                 setOpenPopover(null);
                                 showTransientBanner(`Autotyped ${autotypeText.length} character(s) into session.`);
+                                (document.activeElement as HTMLElement | null)?.blur?.();
+                                requestAnimationFrame(() => canvasRef.current?.focus());
                               }}
                               id="remote-type-into-session-btn"
                             >
@@ -3720,6 +3726,14 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     borderRadius: '6px',
                     boxShadow: '0 8px 32px rgba(0, 0, 0, 0.7)',
                     outline: 'none',
+                    transition: 'filter 0.25s ease',
+                    filter:
+                      isNativeWss &&
+                      effectiveConsentGranted &&
+                      frameStats.frames > 0 &&
+                      (nativeStreamState.wsState === 'closed' || nativeStreamState.wsState === 'error')
+                        ? 'blur(6px) brightness(0.62)'
+                        : 'none',
                     cursor: isReadOnlyMode
                       ? 'default'
                       : localCursorStyle === 'arrow'
@@ -3994,6 +4008,69 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     pressedModifiersRef.current.clear();
                   }}
                 />
+                {isNativeWss &&
+                  effectiveConsentGranted &&
+                  frameStats.frames > 0 &&
+                  (nativeStreamState.wsState === 'closed' || nativeStreamState.wsState === 'error') && (
+                    <div
+                      id="remote-connection-lost-overlay"
+                      style={{
+                        position: 'absolute',
+                        inset: 0,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        zIndex: 30,
+                        background: 'rgba(2, 6, 23, 0.35)',
+                        padding: '1rem'
+                      }}
+                    >
+                      <div
+                        className="glass-card"
+                        style={{
+                          maxWidth: '400px',
+                          width: '100%',
+                          padding: '1.35rem 1.5rem',
+                          textAlign: 'center',
+                          border: '1px solid rgba(248, 113, 113, 0.45)',
+                          background: 'rgba(15, 23, 42, 0.88)',
+                          backdropFilter: 'blur(12px)',
+                          boxShadow: '0 18px 44px rgba(0, 0, 0, 0.65)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '0.85rem'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem', color: '#f87171', fontWeight: 700, fontSize: '1.05rem' }}>
+                          <AlertTriangle size={20} />
+                          <span>Connection Lost</span>
+                        </div>
+                        <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                          The endpoint disconnected or may be rebooting. Your remote consent remains valid during reconnection.
+                        </p>
+                        <div style={{ display: 'flex', justifyContent: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="btn-glass btn-primary"
+                            onClick={() => {
+                              setSessionRetrySeq((s) => s + 1);
+                            }}
+                            style={{ fontSize: '0.82rem', padding: '0.45rem 1rem' }}
+                          >
+                            <RefreshCw size={14} /> Retry Connection
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-glass"
+                            onClick={() => void handleClose()}
+                            style={{ fontSize: '0.82rem', padding: '0.45rem 0.9rem' }}
+                          >
+                            Close Session
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
               </div>
               {activeMode === 'ghost' && (
                 <div

@@ -24,6 +24,7 @@ import { DEFAULT_ENABLED_MODULES, type EnabledModulesMap } from '../utils/module
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
 import { IconCropModal } from '../components/IconCropModal.js';
+import { SortableTh, useTableSort } from '../utils/tableSort.js';
 
 const POLICY_OVERRIDE_SECTIONS: ReadonlyArray<{
   id: string;
@@ -275,6 +276,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   const [uploadingHoldVideo, setUploadingHoldVideo] = useState(false);
   const [holdVideoStatus, setHoldVideoStatus] = useState<string | null>(null);
   const [policies, setPolicies] = useState<Policy[]>([]);
+  const policySort = useTableSort<'tier' | 'name' | 'telemetry' | 'snooze' | 'reboot'>();
   const [backupPolicies, setBackupPolicies] = useState<BackupPolicy[]>([]);
   const [usersList, setUsersList] = useState<RbacUser[]>([]);
   const [customFieldDefs, setCustomFieldDefs] = useState<CustomFieldDefinition[]>([]);
@@ -1103,16 +1105,24 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
             <table className="glass-table">
               <thead>
                 <tr>
-                  <th>Tier</th>
-                  <th>Policy Name</th>
-                  <th>Telemetry</th>
-                  <th>Max Snooze</th>
-                  <th>Forced Reboot</th>
+                  <SortableTh label="Tier" columnKey="tier" activeKey={policySort.sortKey} direction={policySort.sortDir} onSort={policySort.toggleSort} />
+                  <SortableTh label="Policy Name" columnKey="name" activeKey={policySort.sortKey} direction={policySort.sortDir} onSort={policySort.toggleSort} />
+                  <SortableTh label="Telemetry" columnKey="telemetry" activeKey={policySort.sortKey} direction={policySort.sortDir} onSort={policySort.toggleSort} />
+                  <SortableTh label="Max Snooze" columnKey="snooze" activeKey={policySort.sortKey} direction={policySort.sortDir} onSort={policySort.toggleSort} />
+                  <SortableTh label="Forced Reboot" columnKey="reboot" activeKey={policySort.sortKey} direction={policySort.sortDir} onSort={policySort.toggleSort} />
                   <th>Action</th>
                 </tr>
               </thead>
               <tbody>
-                {policies.map((p) => {
+                {policySort.sortItems(policies, (p, key) => {
+                  switch (key) {
+                    case 'tier': return p.tier || '';
+                    case 'name': return p.name || '';
+                    case 'telemetry': return Number(p.telemetry_interval_sec ?? 0);
+                    case 'snooze': return Number(p.max_snooze_hours ?? 0);
+                    case 'reboot': return p.force_reboot_after_snooze ? Number(p.final_countdown_sec ?? 300) : -1;
+                  }
+                }).map((p) => {
                   const isBase = p.tier === 'global' || p.tier === 'quicksupport';
                   const ovSetRow = new Set(p.overrides || []);
                   const overriddenSecCount = isBase
@@ -1194,7 +1204,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                       {!ovForceReboot ? (
                         <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>Inherited</span>
                       ) : p.force_reboot_after_snooze ? (
-                        <span style={{ fontSize: '0.72rem', padding: '0.15rem 0.45rem', borderRadius: '4px', background: 'rgba(239, 68, 68, 0.2)', color: 'var(--accent-danger)' }}>
+                        <span style={{ fontSize: '0.72rem', padding: '0.15rem 0.45rem', borderRadius: '4px', background: 'rgba(239, 68, 68, 0.2)', color: 'var(--accent-danger)', whiteSpace: 'nowrap', display: 'inline-block' }}>
                           {p.final_countdown_sec ?? 300}s Timer
                         </span>
                       ) : (
@@ -3662,6 +3672,24 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                                 </select>
                               ) : (
                                 <span style={{ fontSize: '0.72rem', color: 'var(--primary)' }}>{rule.thresholdUnit}</span>
+                              )}
+                              {(rule.conditionId === 'disk_free_low' || rule.conditionId === 'cpu_ram_sustained') && (
+                                <label
+                                  style={{ display: 'inline-flex', alignItems: 'center', gap: '0.28rem', fontSize: '0.7rem', color: 'var(--text-muted)', marginLeft: '0.4rem' }}
+                                  title="Minutes the threshold must remain breached before firing an alert or ticket (prevents false alerts from single-sample glitches)"
+                                >
+                                  <span>Sustain</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={1440}
+                                    className="glass-input"
+                                    style={{ width: '56px', padding: '0.18rem 0.35rem', fontSize: '0.72rem' }}
+                                    value={rule.sustainMinutes ?? 15}
+                                    onChange={(e) => handleUpdateAlertRule(idx, { sustainMinutes: Math.max(0, Math.min(1440, Number(e.target.value) || 0)) })}
+                                  />
+                                  <span>min</span>
+                                </label>
                               )}
                             </div>
                           )}

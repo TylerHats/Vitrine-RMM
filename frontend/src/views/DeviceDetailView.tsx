@@ -86,6 +86,7 @@ import {
   toggleDeviceMaintenance,
   triggerAgentOtaUpdate,
   triggerWarrantyLookup,
+  triggerDevicePowerAction,
   uninstallDeviceSoftware,
   updateDeviceRole,
   updateDeviceSite,
@@ -362,7 +363,11 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
     : (liveNetRxMbps + liveNetTxMbps).toFixed(2);
 
   const [telemetryRange, setTelemetryRange] = useState<TelemetryRange>('24h');
-  const telemetryRequestKey = `${device.id}:${telemetryRange}`;
+  const [customTelemetryWindow, setCustomTelemetryWindow] = useState<{ start: string; end: string } | null>(null);
+  const telemetryRequestKey = customTelemetryWindow
+    ? `${device.id}:custom:${customTelemetryWindow.start}:${customTelemetryWindow.end}`
+    : `${device.id}:${telemetryRange}`;
+  const [powerBusy, setPowerBusy] = useState(false);
   const [telemetryState, setTelemetryState] = useState<{
     key: string;
     data: TelemetryHistoryResponse | null;
@@ -723,12 +728,14 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
     };
   }, [device.id, device.tenant_id, enabledModules.backups, activeTab]);
 
-  // Fetch telemetry history only when switching devices or changing timeframe
+  // Fetch telemetry history only when switching devices, changing timeframe, or dragging a zoom window
   useEffect(() => {
     let cancelled = false;
-    const reqKey = `${device.id}:${telemetryRange}`;
+    const reqKey = customTelemetryWindow
+      ? `${device.id}:custom:${customTelemetryWindow.start}:${customTelemetryWindow.end}`
+      : `${device.id}:${telemetryRange}`;
 
-    fetchDeviceTelemetryHistory(device.id, telemetryRange)
+    fetchDeviceTelemetryHistory(device.id, telemetryRange, customTelemetryWindow)
       .then((res) => {
         if (cancelled) return;
         setTelemetryState({ key: reqKey, data: res });
@@ -760,7 +767,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [device.id, telemetryRange]);
+  }, [device.id, telemetryRange, customTelemetryWindow]);
 
   // Auto-sample telemetry once per online device if initial metrics/history are missing
   useEffect(() => {
@@ -2246,6 +2253,45 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         onOpenBgTools={onOpenBgTools}
         onOpenLaps={onOpenLaps}
         onOpenActionsModal={() => setShowActionsModal(true)}
+        powerBusy={powerBusy}
+        onTriggerPowerAction={({ action, scheduleAt }) => {
+          const label = action === 'reboot' ? 'Reboot' : 'Shut Down';
+          if (scheduleAt) {
+            setPowerBusy(true);
+            void triggerDevicePowerAction(device.id, { action, scheduleAt })
+              .then((res) => {
+                if (res.success) {
+                  setTelemetryNotice(`Scheduled ${label} for ${new Date(scheduleAt).toLocaleString()}.`);
+                } else {
+                  setTelemetryNotice(res.error || `Failed to schedule ${label.toLowerCase()}.`);
+                }
+              })
+              .catch((err: unknown) => {
+                setTelemetryNotice(err instanceof Error ? err.message : `Failed to schedule ${label.toLowerCase()}.`);
+              })
+              .finally(() => setPowerBusy(false));
+            return;
+          }
+          setConfirmModal({
+            title: `${label} ${device.hostname}?`,
+            description: `Send an immediate ${action} command to ${device.hostname}. Active user sessions and open applications may be closed.`,
+            confirmLabel: `${label} Now`,
+            variant: 'danger',
+            onConfirm: async () => {
+              setPowerBusy(true);
+              try {
+                const res = await triggerDevicePowerAction(device.id, { action });
+                setTelemetryNotice(
+                  res.success
+                    ? `${label} command ${res.dispatched ? 'dispatched live' : 'queued'} for ${device.hostname}.`
+                    : res.error || `Failed to send ${action} command.`
+                );
+              } finally {
+                setPowerBusy(false);
+              }
+            }
+          });
+        }}
         onOpenQuarantine={onOpenQuarantine}
         cancellingWol={cancellingWol}
         pendingWolTaskId={pendingWolTaskId}
@@ -2479,7 +2525,16 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
             deviceStatus={deviceStatus}
             canMutate={canMutate}
             telemetryRange={telemetryRange}
-            onChangeTelemetryRange={setTelemetryRange}
+            onChangeTelemetryRange={(r) => {
+              setCustomTelemetryWindow(null);
+              setTelemetryRange(r);
+            }}
+            customTelemetryWindow={customTelemetryWindow}
+            onSelectCustomTelemetryWindow={(start, end) => setCustomTelemetryWindow({ start, end })}
+            onResetTelemetryZoom={() => {
+              setCustomTelemetryWindow(null);
+              setTelemetryRange('24h');
+            }}
             telemetryHistory={telemetryHistory}
             loadingTelemetry={loadingTelemetry}
             samplingTelemetry={samplingTelemetry}

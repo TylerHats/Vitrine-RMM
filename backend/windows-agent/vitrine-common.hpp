@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -3157,14 +3158,24 @@ inline std::string collectInstalledSoftwareJson(
   return out;
 }
 
+struct NicTelemetrySample {
+  std::string name;
+  std::string mac;
+  bool connected = false;
+  double rxMbps = 0.0;
+  double txMbps = 0.0;
+};
+
 struct TelemetrySample {
   double cpuUsage = 0.0;
   double ramUsedGb = 0.0;
   double ramTotalGb = 0.0;
   double diskFreeGb = 0.0;
   double diskTotalGb = 0.0;
+  bool diskValid = false;
   double rxMbps = 0.0;
   double txMbps = 0.0;
+  std::vector<NicTelemetrySample> nics;
   uint64_t uptimeSeconds = 0;
   std::string loggedInUser;
 };
@@ -3176,14 +3187,28 @@ struct TelemetrySampler {
   uint64_t prevNetRx = 0;
   uint64_t prevNetTx = 0;
   uint64_t prevTick = 0;
+  std::map<std::string, std::pair<uint64_t, uint64_t>> prevNicOctets;
 
   static uint64_t ftToU64(const FILETIME& ft) {
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
   }
 
-  static bool readIfOctets64(uint64_t& outRxSum, uint64_t& outTxSum) {
+  static std::string formatMacBytes(const UCHAR* addr, ULONG len) {
+    if (!addr || len != 6) return "";
+    char buf[24]{};
+    snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+             addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+    return std::string(buf);
+  }
+
+  bool readIfOctetsPerNic(
+      uint64_t& outRxSum,
+      uint64_t& outTxSum,
+      double dtSec,
+      std::vector<NicTelemetrySample>& outNics) {
     outRxSum = 0;
     outTxSum = 0;
+    outNics.clear();
     typedef DWORD (WINAPI *PFN_GetIfTable2)(PMIB_IF_TABLE2*);
     typedef VOID (WINAPI *PFN_FreeMibTable)(PVOID);
     static HMODULE s_iphlp = nullptr;
@@ -3202,14 +3227,43 @@ struct TelemetrySampler {
     if (s_getIfTable2 && s_freeMib) {
       PMIB_IF_TABLE2 tbl2 = nullptr;
       if (s_getIfTable2(&tbl2) == NO_ERROR && tbl2) {
+        std::map<std::string, std::pair<uint64_t, uint64_t>> nextNicOctets;
         for (ULONG i = 0; i < tbl2->NumEntries; ++i) {
           const MIB_IF_ROW2& row = tbl2->Table[i];
           if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK) continue;
           if (row.InterfaceAndOperStatusFlags.FilterInterface) continue;
-          if (row.OperStatus != IfOperStatusUp) continue;
-          outRxSum += row.InOctets;
-          outTxSum += row.OutOctets;
+          std::string name = wideToUtf8(row.Alias);
+          if (name.empty()) name = wideToUtf8(row.Description);
+          if (name.empty()) continue;
+          std::string nameLow = toLowerAscii(name);
+          if (row.Type == IF_TYPE_TUNNEL &&
+              nameLow.find("vpn") == std::string::npos &&
+              nameLow.find("wireguard") == std::string::npos &&
+              nameLow.find("tailscale") == std::string::npos) {
+            continue;
+          }
+          bool connected = (row.OperStatus == IfOperStatusUp);
+          NicTelemetrySample ns;
+          ns.name = name;
+          ns.mac = formatMacBytes(row.PhysicalAddress, row.PhysicalAddressLength);
+          ns.connected = connected;
+          if (connected) {
+            outRxSum += row.InOctets;
+            outTxSum += row.OutOctets;
+            auto it = prevNicOctets.find(name);
+            if (it != prevNicOctets.end() && dtSec > 0.1) {
+              if (row.InOctets >= it->second.first) {
+                ns.rxMbps = std::round((((row.InOctets - it->second.first) * 8.0) / (dtSec * 1e6)) * 100.0) / 100.0;
+              }
+              if (row.OutOctets >= it->second.second) {
+                ns.txMbps = std::round((((row.OutOctets - it->second.second) * 8.0) / (dtSec * 1e6)) * 100.0) / 100.0;
+              }
+            }
+            nextNicOctets[name] = {static_cast<uint64_t>(row.InOctets), static_cast<uint64_t>(row.OutOctets)};
+          }
+          if (outNics.size() < 16) outNics.push_back(std::move(ns));
         }
+        prevNicOctets.swap(nextNicOctets);
         s_freeMib(tbl2);
         return true;
       }
@@ -3259,20 +3313,19 @@ struct TelemetrySampler {
     std::wstring sysDrive = getEnvVar(L"SystemDrive");
     if (sysDrive.empty()) sysDrive = L"C:";
     if (sysDrive.back() != L'\\') sysDrive.push_back(L'\\');
-    if (GetDiskFreeSpaceExW(sysDrive.c_str(), &availBytes, &totalBytes, &freeBytes)) {
+    if (GetDiskFreeSpaceExW(sysDrive.c_str(), &availBytes, &totalBytes, &freeBytes) && totalBytes.QuadPart > 0) {
       out.diskTotalGb = std::round((static_cast<double>(totalBytes.QuadPart) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0;
       out.diskFreeGb = std::round((static_cast<double>(availBytes.QuadPart) / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0;
+      out.diskValid = true;
     }
 
     uint64_t nowTick = GetTickCount64();
+    double dtSec = (prevTick != 0 && nowTick > prevTick) ? (static_cast<double>(nowTick - prevTick) / 1000.0) : 0.0;
     uint64_t rxSum = 0, txSum = 0;
-    if (readIfOctets64(rxSum, txSum)) {
-      if (prevTick != 0 && nowTick > prevTick) {
-        double dt = static_cast<double>(nowTick - prevTick) / 1000.0;
-        if (dt > 0.1) {
-          if (rxSum >= prevNetRx) out.rxMbps = std::round((((rxSum - prevNetRx) * 8.0) / (dt * 1e6)) * 100.0) / 100.0;
-          if (txSum >= prevNetTx) out.txMbps = std::round((((txSum - prevNetTx) * 8.0) / (dt * 1e6)) * 100.0) / 100.0;
-        }
+    if (readIfOctetsPerNic(rxSum, txSum, dtSec, out.nics)) {
+      if (dtSec > 0.1) {
+        if (rxSum >= prevNetRx) out.rxMbps = std::round((((rxSum - prevNetRx) * 8.0) / (dtSec * 1e6)) * 100.0) / 100.0;
+        if (txSum >= prevNetTx) out.txMbps = std::round((((txSum - prevNetTx) * 8.0) / (dtSec * 1e6)) * 100.0) / 100.0;
       }
       prevNetRx = rxSum; prevNetTx = txSum;
     }
@@ -3301,10 +3354,23 @@ struct TelemetrySampler {
     json += "\"cpuUsage\":" + fmtDouble(s.cpuUsage) + ",";
     json += "\"ramUsedGb\":" + fmtDouble(s.ramUsedGb) + ",";
     json += "\"ramTotalGb\":" + fmtDouble(s.ramTotalGb) + ",";
-    json += "\"diskFreeGb\":" + fmtDouble(s.diskFreeGb) + ",";
-    json += "\"diskTotalGb\":" + fmtDouble(s.diskTotalGb) + ",";
+    if (s.diskValid && s.diskTotalGb > 0.0) {
+      json += "\"diskFreeGb\":" + fmtDouble(s.diskFreeGb) + ",";
+      json += "\"diskTotalGb\":" + fmtDouble(s.diskTotalGb) + ",";
+    }
     json += "\"netRxMbps\":" + fmtDouble(s.rxMbps) + ",";
     json += "\"netTxMbps\":" + fmtDouble(s.txMbps) + ",";
+    if (!s.nics.empty()) {
+      json += "\"nics\":[";
+      for (size_t i = 0; i < s.nics.size(); ++i) {
+        if (i > 0) json += ",";
+        const auto& n = s.nics[i];
+        json += "{\"name\":\"" + jsonEscape(n.name) + "\",\"mac\":\"" + jsonEscape(n.mac) +
+                "\",\"connected\":" + std::string(n.connected ? "true" : "false") +
+                ",\"rxMbps\":" + fmtDouble(n.rxMbps) + ",\"txMbps\":" + fmtDouble(n.txMbps) + "}";
+      }
+      json += "],";
+    }
     json += "\"uptimeSeconds\":" + fmtUint64(s.uptimeSeconds) + ",";
     json += "\"loggedInUser\":\"" + jsonEscape(s.loggedInUser) + "\",";
     json += "\"hardwareDetails\":{";

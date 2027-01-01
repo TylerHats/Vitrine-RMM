@@ -17,7 +17,7 @@ import { computeNextCronRunIso, executeScheduledAutomationNow, matchesCronExpres
 import { quoteBashLiteral, quotePowerShellLiteral } from '../agent/installerGenerator.js';
 import { agentSocketHub } from '../agent/socketHub.js';
 import { deviceExecutor } from '../agent/deviceExecutor.js';
-import { pruneTelemetryHistory } from '../telemetry/index.js';
+import { pruneTelemetryHistory, recordDeviceAvailabilityTransition } from '../telemetry/index.js';
 import { decryptVaultSecret, encryptVaultSecret } from '../vault/index.js';
 import { codeSigningService } from '../signing/index.js';
 import { sendHealthDigestSummaryIfDue } from '../smtp/index.js';
@@ -200,15 +200,29 @@ function buildBackupJobCommand(
  * "online" forever, which hid them from offline alerts and inflated availability.
  * Override with VITRINE_OFFLINE_AFTER_SEC.
  */
+export function getDeviceRetryPollIntervalSec(_deviceId?: string): number {
+  let pollSec = 60;
+  try {
+    const row = db
+      .prepare("SELECT telemetry_interval_sec FROM policies WHERE tier = 'global' LIMIT 1")
+      .get() as { telemetry_interval_sec?: number } | undefined;
+    if (row?.telemetry_interval_sec && Number.isFinite(Number(row.telemetry_interval_sec))) {
+      pollSec = Math.max(15, Math.min(3600, Number(row.telemetry_interval_sec)));
+    }
+  } catch {}
+  return Math.min(60, Math.max(5, Math.round(pollSec / 4)));
+}
+
 export function resolveOfflineThresholdSec(): number {
   const override = Number(process.env.VITRINE_OFFLINE_AFTER_SEC || '');
   if (Number.isFinite(override) && override >= 60) return Math.floor(override);
-  let maxInterval = 30;
+  let maxInterval = 60;
   try {
     const row = db.prepare('SELECT MAX(telemetry_interval_sec) AS m FROM policies').get() as { m?: number } | undefined;
-    if (row?.m && Number.isFinite(Number(row.m))) maxInterval = Math.max(maxInterval, Number(row.m));
+    if (row?.m && Number.isFinite(Number(row.m))) maxInterval = Math.max(15, Number(row.m));
   } catch {}
-  return Math.max(300, Math.min(3 * 3600, Math.ceil(maxInterval * 3)));
+  const retryStep = Math.min(60, Math.max(5, Math.round(maxInterval / 4)));
+  return Math.max(90, Math.min(3600, Math.ceil(maxInterval + retryStep * 2)));
 }
 
 export function sweepStaleDeviceStatus(
@@ -241,7 +255,10 @@ export function sweepStaleDeviceStatus(
       : db.prepare("UPDATE devices SET status = 'offline' WHERE id = ? AND status = 'online'");
     for (const row of stale) {
       if (agentSocketHub.isConnected(row.id)) continue;
-      if (mark.run(row.id).changes > 0) markedOffline.push(row.id);
+      if (mark.run(row.id).changes > 0) {
+        markedOffline.push(row.id);
+        recordDeviceAvailabilityTransition(row.id, 'offline');
+      }
     }
   } catch (err) {
     console.error('[Scheduler] Stale device status sweep failed:', err);
@@ -264,6 +281,13 @@ export function expireStaleQueuedScriptTasks(
 ): { expired: string[] } {
   const expired: string[] = [];
   try {
+    // Purge any legacy queued live-telemetry scripts so offline devices never accumulate phantom script tasks
+    db.prepare(
+      `DELETE FROM agent_tasks
+       WHERE status = 'queued'
+         AND task_type = 'script'
+         AND payload_json LIKE '%__VJ_START__%'`
+    ).run();
     const rows = db
       .prepare(
         `SELECT id, payload_json FROM agent_tasks

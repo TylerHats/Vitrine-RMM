@@ -1260,7 +1260,11 @@ class SocketStream {
     }
 
     int connectedFd = -1;
+    // Try IPv4 first on dual-stack hosts so server logs public IPv4 natively when reachable, then fall back to IPv6
+    for (int pass = 0; pass < 2 && connectedFd < 0; ++pass) {
     for (struct addrinfo* p = res; p; p = p->ai_next) {
+      if (pass == 0 && p->ai_family != AF_INET) continue;
+      if (pass == 1 && p->ai_family == AF_INET) continue;
       int sockType = p->ai_socktype;
 #ifdef SOCK_CLOEXEC
       sockType |= SOCK_CLOEXEC;
@@ -1291,6 +1295,7 @@ class SocketStream {
       ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
       connectedFd = s;
       break;
+    }
     }
     ::freeaddrinfo(res);
     if (connectedFd < 0) return false;

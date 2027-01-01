@@ -600,7 +600,21 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
                 Control Plane (Server &amp; Web UI) Self-Update Engine &amp; Watchdog Auto-Rollback
               </h3>
               <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0.2rem 0 0 0' }}>
-                Installed Version: <strong>v{updaterStatus?.installedVersion || formData.installed_version || '3.7.0'}</strong> • Revision:{' '}
+                Installed Version:{' '}
+                <strong>
+                  {(() => {
+                    const rawBase = String(updaterStatus?.installedVersion || formData.installed_version || '3.7.0').replace(/^v/i, '');
+                    const instCommit = String(updaterStatus?.installedCommit || formData.installed_commit || '').trim();
+                    const activeCh = updaterStatus?.channel || formData.update_channel;
+                    if (activeCh === 'alpha' && /^[0-9a-f]{7,40}$/i.test(instCommit)) {
+                      const m = rawBase.match(/^(\d+)\.(\d+)\.(\d+)/);
+                      const nextVer = m ? `${m[1]}.${m[2]}.${Number(m[3]) + 1}` : rawBase;
+                      return `v${nextVer}-alpha.${instCommit.slice(0, 7)}`;
+                    }
+                    return `v${rawBase}`;
+                  })()}
+                </strong>{' '}
+                • Revision:{' '}
                 <code>{updaterStatus?.installedCommit || formData.installed_commit || 'release'}</code> • Data Format:{' '}
                 <code>v{backupStorage.currentAppSchemaVersion}</code> • Mode:{' '}
                 <strong>
