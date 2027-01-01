@@ -840,6 +840,11 @@ class PosixMediaManager {
             "var x1=p0[0]*w,y1=(1-p0[1])*h,x2=pN[0]*w,y2=(1-pN[1])*h;"
             "if(it.tool==='rect'){bp.appendBezierPathWithRect($.NSMakeRect(Math.min(x1,x2),Math.min(y1,y2),Math.abs(x2-x1),Math.abs(y2-y1)));bp.stroke();}"
             "else if(it.tool==='circle'){bp.appendBezierPathWithOvalInRect($.NSMakeRect(Math.min(x1,x2),Math.min(y1,y2),Math.abs(x2-x1),Math.abs(y2-y1)));bp.stroke();}"
+            "else if(it.tool==='arrow'){bp.moveToPoint($.NSMakePoint(x1,y1));bp.lineToPoint($.NSMakePoint(x2,y2));bp.stroke();"
+            "var ang=Math.atan2(y2-y1,x2-x1),hl=Math.max(14,(it.width||4)*3.5),ah=$.NSBezierPath.bezierPath;"
+            "ah.moveToPoint($.NSMakePoint(x2,y2));"
+            "ah.lineToPoint($.NSMakePoint(x2-hl*Math.cos(ang-0.52),y2-hl*Math.sin(ang-0.52)));"
+            "ah.lineToPoint($.NSMakePoint(x2-hl*Math.cos(ang+0.52),y2-hl*Math.sin(ang+0.52)));ah.closePath();ah.fill();}"
             "else{bp.moveToPoint($.NSMakePoint(x1,y1));for(var j=1;j<it.points.length;j++){var pj=it.points[j];bp.lineToPoint($.NSMakePoint(pj[0]*w,(1-pj[1])*h));}bp.stroke();}"
             "}}}}});"
             "var app=$.NSApplication.sharedApplication;app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);"
@@ -864,6 +869,12 @@ class PosixMediaManager {
             "var obs=$.VAnnObs.alloc.init;"
             "nc.addObserverSelectorNameObject(obs,'onData:',$.NSFileHandleReadCompletionNotification,fh);"
             "app.run;";
+        uid_t cUid = 0;
+        if (::geteuid() == 0 && detectActiveMacConsoleUid(cUid)) {
+          std::string uidStr = std::to_string(static_cast<unsigned long>(cUid));
+          ::execl("/bin/launchctl", "launchctl", "asuser", uidStr.c_str(),
+                  "/usr/bin/osascript", "-l", "JavaScript", "-e", jxa, static_cast<char*>(nullptr));
+        }
         ::execlp("osascript", "osascript", "-l", "JavaScript", "-e", jxa, static_cast<char*>(nullptr));
 #else
         const char* py =
@@ -1076,6 +1087,13 @@ class PosixMediaManager {
         std::lock_guard<std::mutex> lk(queueMtx);
         if (inputEvents.size() < 256) inputEvents.push_back(std::move(ev));
       }
+      return;
+    }
+    if (mtype == "media_clipboard_pull") {
+      InboundEv ev;
+      ev.kind = "clipboard_pull";
+      std::lock_guard<std::mutex> lk(queueMtx);
+      if (inputEvents.size() < 256) inputEvents.push_back(std::move(ev));
       return;
     }
     if (mtype == "media_input") {
@@ -2542,6 +2560,28 @@ finally:
   }
 
   void injectMacOsInput(const InboundEv& ev, int fbW, int fbH, const CGRect* targetBounds = nullptr) {
+    if (ev.kind == "clipboard_pull") {
+      std::string out;
+      uid_t cUid = 0;
+      bool asConsole = (::geteuid() == 0) && detectActiveMacConsoleUid(cUid);
+      std::string cmd = asConsole
+          ? ("/bin/launchctl asuser " + std::to_string(static_cast<unsigned long>(cUid)) + " /usr/bin/pbpaste 2>/dev/null")
+          : "/usr/bin/pbpaste 2>/dev/null";
+      FILE* fp = ::popen(cmd.c_str(), "r");
+      if (fp) {
+        char buf[1024];
+        while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
+          out.append(buf, n);
+          if (out.size() >= 65536) { out.resize(65536); break; }
+        }
+        ::pclose(fp);
+      }
+      if (wsPtr && wsPtr->connected && !sessionId.empty()) {
+        wsPtr->sendText("{\"type\":\"media_clipboard_data\",\"sessionId\":\"" + jsonEscape(sessionId) +
+                        "\",\"text\":\"" + jsonEscape(out) + "\"}");
+      }
+      return;
+    }
     if (ev.kind == "clipboard" && !ev.text.empty()) {
       int pfd[2]{-1, -1};
       if (::pipe(pfd) == 0) {
@@ -4037,6 +4077,32 @@ finally:
   }
 
 #ifndef __APPLE__
+  static std::string readLinuxX11Clipboard(
+      const std::string& dispStr,
+      const std::string& xauthPath) {
+    if (dispStr.empty()) return "";
+    std::string envPrefix = "DISPLAY='" + dispStr + "' ";
+    if (!xauthPath.empty()) envPrefix += "XAUTHORITY='" + xauthPath + "' ";
+    std::string cmds[] = {
+      envPrefix + "xclip -o -selection clipboard 2>/dev/null",
+      envPrefix + "xsel -ob 2>/dev/null",
+      "wl-paste --no-newline 2>/dev/null"
+    };
+    for (const auto& cmd : cmds) {
+      FILE* fp = ::popen(cmd.c_str(), "r");
+      if (!fp) continue;
+      std::string out;
+      char buf[1024];
+      while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
+        out.append(buf, n);
+        if (out.size() >= 65536) { out.resize(65536); break; }
+      }
+      int rc = ::pclose(fp);
+      if (rc == 0 && !out.empty()) return out;
+    }
+    return "";
+  }
+
   static void sendLinuxX11Clipboard(
       const std::string& text,
       const std::string& dispStr,
@@ -5654,6 +5720,12 @@ finally:
         if (x11IoDisconnected) break;
         if (ev.kind == "clipboard" && !ev.text.empty()) {
           sendLinuxX11Clipboard(ev.text, targetDisp, activeXauthPath);
+        } else if (ev.kind == "clipboard_pull") {
+          std::string out = readLinuxX11Clipboard(targetDisp, activeXauthPath);
+          if (wsPtr && wsPtr->connected && !sessionId.empty()) {
+            wsPtr->sendText("{\"type\":\"media_clipboard_data\",\"sessionId\":\"" + jsonEscape(sessionId) +
+                            "\",\"text\":\"" + jsonEscape(out) + "\"}");
+          }
         } else if ((ev.kind == "mouse_move" || ev.kind == "mouse_down" || ev.kind == "mouse_up") && xfns.motion && xfns.button) {
           int cx = srcX + std::max(0, std::min(srcW - 1, (ev.x * srcW) / std::max(1, outW)));
           int cy = srcY + std::max(0, std::min(srcH - 1, (ev.y * srcH) / std::max(1, outH)));

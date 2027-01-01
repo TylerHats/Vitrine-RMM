@@ -347,7 +347,7 @@ int main(int argc, char* argv[]) {
 #endif
 
   if (printVersion) {
-    std::printf("vitrine-posix-agent 3.8.0 (%s)\n", headlessFlag ? "headless" : "desktop");
+    std::printf("vitrine-posix-agent 3.8.1 (%s)\n", headlessFlag ? "headless" : "desktop");
     return 0;
   }
 
@@ -382,6 +382,10 @@ int main(int argc, char* argv[]) {
     if (tok.empty()) tok = ident.getStr("agentAuthToken");
     std::string devId = ident.getStr("deviceId");
     bool insecure = ident.getBool("insecureTls", false) || cfg.getBool("AllowSelfSignedTls", false);
+    if (!srv.empty()) {
+      vitrine_posix::cachedPosixServerUrl() = srv;
+      vitrine_posix::cachedPosixAllowSelfSigned() = insecure;
+    }
     const char* userEnv = std::getenv("USER");
     std::string sender = (userEnv && userEnv[0]) ? userEnv : "Desktop User";
     if (!srv.empty() && !tok.empty() && !devId.empty()) {
@@ -514,6 +518,10 @@ int main(int argc, char* argv[]) {
     if (tok.empty()) tok = ident.getStr("agentAuthToken");
     std::string devId = ident.getStr("deviceId");
     bool insecure = ident.getBool("insecureTls", false) || cfg.getBool("AllowSelfSignedTls", false);
+    if (!srv.empty()) {
+      vitrine_posix::cachedPosixServerUrl() = srv;
+      vitrine_posix::cachedPosixAllowSelfSigned() = insecure;
+    }
 
     httpCheckinFailed = false;
     if (hasIdent && !srv.empty() && !tok.empty() && !devId.empty()) {
@@ -569,7 +577,7 @@ int main(int argc, char* argv[]) {
             }
             decsJson += "]";
             return "{\"type\":\"hello\",\"variant\":\"" + vitrine_posix::jsonEscape(variantStr) +
-                   "\",\"osType\":\"" + osTag + "\",\"version\":\"3.8.0-posix\",\"trayVersion\":\"3.8.0\",\"protocolVersion\":3,\"cpuCores\":" +
+                   "\",\"osType\":\"" + osTag + "\",\"version\":\"3.8.1-posix\",\"trayVersion\":\"3.8.1\",\"protocolVersion\":3,\"cpuCores\":" +
                    std::to_string(cpuCores) + ",\"capabilities\":" + capsJson +
                    ",\"videoEncoders\":" + encsJson + ",\"videoDecoders\":" + decsJson + "}";
           };
@@ -683,6 +691,7 @@ int main(int argc, char* argv[]) {
                 } else if (mtype == "media_start") {
                   mediaMgr.start(&ws, msg);
                 } else if (mtype == "media_stop" || mtype == "media_input" || mtype == "media_clipboard" ||
+                           mtype == "media_clipboard_pull" || mtype == "media_annotate" || mtype == "ghost_clear" ||
                            mtype == "ghost_launch" || mtype == "ghost_focus_window" || mtype == "ghost_close_window" ||
                            mtype == "set_quality" || mtype == "select_monitor" ||
                            mtype == "set_codec" || mtype == "request_keyframe" ||

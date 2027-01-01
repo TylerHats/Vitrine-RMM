@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Vitrine RMM"
             VALUE "FileDescription", "Vitrine RMM Companion Setup"
-            VALUE "FileVersion", "3.8.0.0"
+            VALUE "FileVersion", "3.8.1.0"
             VALUE "InternalName", "CompanionSetup-VitrineAgent.exe"
             VALUE "LegalCopyright", "GNU AGPL v3"
             VALUE "OriginalFilename", "CompanionSetup-VitrineAgent.exe"
             VALUE "ProductName", "Vitrine RMM"
-            VALUE "ProductVersion", "3.8.0.0"
+            VALUE "ProductVersion", "3.8.1.0"
         END
     END
     BLOCK "VarFileInfo"

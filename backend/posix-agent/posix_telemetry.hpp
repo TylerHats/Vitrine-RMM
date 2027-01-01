@@ -734,6 +734,43 @@ inline void detectPosixConnectionTypeAndSsid(
 #endif
 }
 
+inline std::string& cachedPosixServerUrl() {
+  static std::string s;
+  return s;
+}
+inline bool& cachedPosixAllowSelfSigned() {
+  static bool b = false;
+  return b;
+}
+
+inline std::string probePosixPublicIpv4Cached(const std::string& serverUrl, bool allowSelfSigned) {
+  static std::string cachedIp;
+  static int64_t lastProbeMs = 0;
+  int64_t nowMs = getMonotonicMs();
+  if (lastProbeMs > 0) {
+    int64_t ttl = cachedIp.empty() ? 60000 : 600000;
+    if (nowMs - lastProbeMs < ttl) return cachedIp;
+  }
+  lastProbeMs = nowMs;
+  if (serverUrl.empty()) return cachedIp;
+  std::string base = serverUrl;
+  while (!base.empty() && base.back() == '/') base.pop_back();
+  HttpResponse resp = httpGetBinary(base + "/api/agent/my-ip", {}, allowSelfSigned, 4000);
+  if (resp.statusCode >= 200 && resp.statusCode < 300 && !resp.body.empty()) {
+    size_t pos = resp.body.find("\"ip\"");
+    if (pos != std::string::npos) {
+      size_t col = resp.body.find(':', pos);
+      size_t q1 = col != std::string::npos ? resp.body.find('"', col + 1) : std::string::npos;
+      size_t q2 = q1 != std::string::npos ? resp.body.find('"', q1 + 1) : std::string::npos;
+      if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
+        std::string cand = resp.body.substr(q1 + 1, q2 - q1 - 1);
+        if (isPublicIpv4(cand)) cachedIp = cand;
+      }
+    }
+  }
+  return cachedIp;
+}
+
 inline std::string collectPosixNetworkAdaptersJson(
     std::string& outPrimaryIp,
     std::string& outPrimaryMac,
@@ -875,6 +912,10 @@ inline std::string collectPosixNetworkAdaptersJson(
     outDetails->localIp = bestIp;
     outDetails->macAddress = outPrimaryMac;
     outDetails->publicIp = isPublicIpv4(bestIp) ? bestIp : "";
+    if (outDetails->publicIp.empty()) {
+      std::string probed = probePosixPublicIpv4Cached(cachedPosixServerUrl(), cachedPosixAllowSelfSigned());
+      if (!probed.empty()) outDetails->publicIp = probed;
+    }
     outDetails->subnet = bestSubnet;
     outDetails->gatewayIp = detectPosixDefaultGatewayIp(outDetails->interfaceName);
     outDetails->gatewayMac = lookupPosixGatewayMac(outDetails->gatewayIp, outDetails->interfaceName);
@@ -1421,7 +1462,7 @@ inline std::string collectTelemetryPayload(
   if (!forEnrollOnly) {
     js << "\"hostname\":\"" << jsonEscape(hostname) << "\","
        << "\"osType\":\"" << jsonEscape(osType) << "\","
-       << "\"companionVersion\":\"3.8.0-posix\","
+       << "\"companionVersion\":\"3.8.1-posix\","
        << "\"protocolVersion\":3,"
        << "\"fullInventory\":" << (includeFullInventory ? "true" : "false") << ","
        << "\"agentVariant\":\"" << jsonEscape(variantTag) << "\",";

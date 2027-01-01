@@ -1718,7 +1718,7 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
   bool compSigned = pObj.getBool("signed", false);
   bool checkRev = pObj.getBool("checkRevocation", false);
   bool autoRb = pObj.getBool("autoRollback", true);
-  std::string targetVer = pObj.getStr("targetVersion", "3.8.0");
+  std::string targetVer = pObj.getStr("targetVersion", "3.8.1");
   std::string pinnedPubB64 =
       trimAscii(readTextFile(joinPath(selfDir, L"update-signing-key")));
 
@@ -1732,11 +1732,11 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
 
   // Semver anti-downgrade check (fail closed on unparseable targetVersion unless allowDowngrade + Ed25519 signature)
   int verCmp = 0;
-  bool parsedVer = compareWinSemver(targetVer, "3.8.0", verCmp);
+  bool parsedVer = compareWinSemver(targetVer, "3.8.1", verCmp);
   if (!parsedVer || verCmp < 0) {
     bool allowDowngrade = pObj.getBool("allowDowngrade", false) && !pinnedPubB64.empty() && !trimAscii(compSig).empty();
     if (!allowDowngrade) {
-      outErr = "Refusing OTA downgrade from 3.8.0 to " + targetVer;
+      outErr = "Refusing OTA downgrade from 3.8.1 to " + targetVer;
       return false;
     }
   }
@@ -1814,7 +1814,7 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
   DeleteFileW(oldExe.c_str());
 
   std::string pendJson =
-      "{\"previousVersion\":\"3.8.0\",\"targetVersion\":\"" +
+      "{\"previousVersion\":\"3.8.1\",\"targetVersion\":\"" +
       jsonEscape(targetVer) + "\",\"attempts\":0,\"hasTrayPrev\":" +
       std::string(hasTrayPrev ? "true" : "false") +
       ",\"autoRollback\":" + std::string(autoRb ? "true" : "false") + "}";
@@ -4584,7 +4584,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
               decsJson += "]";
               ws.sendText(
                   "{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":\"windows\","
-                  "\"version\":\"3.8.0\",\"trayVersion\":\"3.8.0\",\"protocolVersion\":3,"
+                  "\"version\":\"3.8.1\",\"trayVersion\":\"3.8.1\",\"protocolVersion\":3,"
                   "\"cpuCores\":" + std::to_string(cpuCores) +
                   ",\"capabilities\":" + capsJson +
                   ",\"videoEncoders\":" + encsJson +

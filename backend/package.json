@@ -1,6 +1,6 @@
 {
   "name": "vitrine-rmm-backend",
-  "version": "3.8.0",
+  "version": "3.8.1",
   "type": "module",
   "description": "Backend control plane and native WSS agent platform for Vitrine RMM",
   "license": "AGPL-3.0-or-later",
