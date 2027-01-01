@@ -285,6 +285,29 @@ test('PUT /api/devices/:id/reboot-schedule round-trips via GET device and tasks/
   assert.equal(devBody.reboot_schedule.enabled, true);
   assert.equal(devBody.reboot_schedule_next_run_at, putBody.next_run_at);
 
+  // Case 1: next run > 24h in the future -> hidden from tasks/activity
+  const farFutureIso = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
+  dbMod.db
+    .prepare('UPDATE devices SET reboot_schedule_next_run_at = ? WHERE id = ?')
+    .run(farFutureIso, devId);
+  const actFarRes = await app.inject({
+    method: 'GET',
+    url: `/api/tasks/activity?deviceId=${devId}`,
+    headers: { cookie: adminCookie }
+  });
+  assert.equal(actFarRes.statusCode, 200);
+  const actFarBody = actFarRes.json();
+  assert.equal(
+    actFarBody.items.find((it: any) => it.id === `sched-reboot-${devId}`),
+    undefined,
+    'scheduled reboot > 24h away should not appear in tasks/activity'
+  );
+
+  // Case 2: next run within 24h -> visible in tasks/activity
+  const soonIso = new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString();
+  dbMod.db
+    .prepare('UPDATE devices SET reboot_schedule_next_run_at = ? WHERE id = ?')
+    .run(soonIso, devId);
   const actRes = await app.inject({
     method: 'GET',
     url: `/api/tasks/activity?deviceId=${devId}`,
@@ -293,7 +316,7 @@ test('PUT /api/devices/:id/reboot-schedule round-trips via GET device and tasks/
   assert.equal(actRes.statusCode, 200);
   const actBody = actRes.json();
   const schedItem = actBody.items.find((it: any) => it.id === `sched-reboot-${devId}`);
-  assert.ok(schedItem, 'expected scheduled reboot item in tasks/activity');
+  assert.ok(schedItem, 'expected scheduled reboot item within 24h in tasks/activity');
   assert.equal(schedItem.status, 'scheduled');
   assert.equal(schedItem.action, 'Scheduled Reboot');
 });

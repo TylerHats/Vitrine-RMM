@@ -991,6 +991,8 @@ class PosixMediaManager {
   void handleControl(const JsonVal& msg, const std::string& mtype) {
     if (sessionId.empty()) return;
     if (mtype == "media_stop") {
+      std::string stopSid = msg.getStr("sessionId");
+      if (!stopSid.empty() && stopSid != sessionId) return;
       stop();
       return;
     }

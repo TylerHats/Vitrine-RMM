@@ -1504,6 +1504,8 @@ class WinMediaSessionManager {
 
     if (isSessionProxy) {
       if (mtype == "media_stop") {
+        std::string stopSid = msg.getStr("sessionId");
+        if (!stopSid.empty() && stopSid != activeSessionId) return;
         stop();
         return;
       }
@@ -1537,6 +1539,8 @@ class WinMediaSessionManager {
     }
 
     if (mtype == "media_stop") {
+      std::string stopSid = msg.getStr("sessionId");
+      if (!stopSid.empty() && stopSid != activeSessionId) return;
       if (hDirectPipeUp == INVALID_HANDLE_VALUE) {
         stop();
       } else {
@@ -1993,8 +1997,36 @@ class WinMediaSessionManager {
     return L"";
   }
 
+  static DWORD findGhostTargetSessionId() {
+    PWTS_SESSION_INFOW pInfo = nullptr;
+    DWORD count = 0;
+    if (WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &pInfo, &count) && pInfo) {
+      DWORD foundAnchorSess = 0;
+      for (DWORD i = 0; i < count; ++i) {
+        DWORD sid = pInfo[i].SessionId;
+        if (sid == 0) continue;
+        if (pInfo[i].State == WTSDown || pInfo[i].State == WTSInit) continue;
+        if (vitrine_ghost_apps::hasGhostAnchorInSession(sid)) {
+          foundAnchorSess = sid;
+          break;
+        }
+      }
+      WTSFreeMemory(pInfo);
+      if (foundAnchorSess != 0) return foundAnchorSess;
+    }
+    DWORD consoleSess = WTSGetActiveConsoleSessionId();
+    if (consoleSess != 0xFFFFFFFFu && consoleSess != 0) return consoleSess;
+    return findTargetInteractiveSessionId();
+  }
+
   void launchGhostApp(const std::string& cmd) {
     if (ghostDeskFullName.empty() || InterlockedCompareExchange(&stopFlag, 0, 0) != 0) return;
+    if (mode == "ghost") {
+      wchar_t selfExe[MAX_PATH]{};
+      if (GetModuleFileNameW(nullptr, selfExe, MAX_PATH) > 0) {
+        vitrine_ghost_apps::ensureGhostAnchorRunning(selfExe);
+      }
+    }
     std::wstring wCmd = sanitizeGhostAppCmd(cmd);
     if (wCmd.empty()) return;
     std::vector<wchar_t> cmdBuf(wCmd.begin(), wCmd.end());
@@ -4027,7 +4059,9 @@ class WinMediaSessionManager {
                 _wcsicmp(cls, L"#32770") == 0 ||
                 _wcsicmp(cls, L"MMCMainFrame") == 0 ||
                 _wcsicmp(cls, L"RegEdit_RegEdit") == 0 ||
-                _wcsicmp(cls, L"ConsoleWindowClass") == 0;
+                _wcsicmp(cls, L"ConsoleWindowClass") == 0 ||
+                _wcsicmp(cls, L"VitrineGhostExplorerWnd") == 0 ||
+                _wcsicmp(cls, L"VitrineGhostControlPanelWnd") == 0;
 
             // Auto-reposition context menus that appeared at (0,0) on an inactive Ghost desktop
             if (isMenu && ghostRepositionedMenus.find(hw) == ghostRepositionedMenus.end() &&
@@ -4072,6 +4106,14 @@ class WinMediaSessionManager {
 
             if (shouldRefresh) {
               HDC dstPrint = ensurePrintScratch(ww, wh) ? printScratchDc : surf.dc;
+              if (dstPrint != surf.dc) {
+                if (surf.valid) {
+                  BitBlt(dstPrint, 0, 0, ww, wh, surf.dc, 0, 0, SRCCOPY);
+                } else if (ghostBgBrush) {
+                  RECT scratchRc{ 0, 0, ww, wh };
+                  FillRect(dstPrint, &scratchRc, ghostBgBrush);
+                }
+              }
               bool printed = false;
               if (isClassicWin32) {
                 printed = (PrintWindow(hw, dstPrint, 0) != FALSE);
@@ -4216,18 +4258,23 @@ class WinMediaSessionManager {
     int respawnCount = 0;
     int spawnRetryCount = 0;
     while (InterlockedCompareExchange(&stopFlag, 0, 0) == 0 && wsPtr && wsPtr->isConnected()) {
-      DWORD targetSess = WTSGetActiveConsoleSessionId();
-      if (targetSess == 0xFFFFFFFFu || targetSess == 0) {
-        for (int waitIdx = 0; waitIdx < 20 && InterlockedCompareExchange(&stopFlag, 0, 0) == 0; ++waitIdx) {
-          sleepInterruptible(150);
-          DWORD candSess = WTSGetActiveConsoleSessionId();
-          if (candSess != 0xFFFFFFFFu && candSess != 0) {
-            targetSess = candSess;
-            break;
-          }
-        }
+      DWORD targetSess = 0xFFFFFFFFu;
+      if (mode == "ghost") {
+        targetSess = findGhostTargetSessionId();
+      } else {
+        targetSess = WTSGetActiveConsoleSessionId();
         if (targetSess == 0xFFFFFFFFu || targetSess == 0) {
-          targetSess = findTargetInteractiveSessionId();
+          for (int waitIdx = 0; waitIdx < 20 && InterlockedCompareExchange(&stopFlag, 0, 0) == 0; ++waitIdx) {
+            sleepInterruptible(150);
+            DWORD candSess = WTSGetActiveConsoleSessionId();
+            if (candSess != 0xFFFFFFFFu && candSess != 0) {
+              targetSess = candSess;
+              break;
+            }
+          }
+          if (targetSess == 0xFFFFFFFFu || targetSess == 0) {
+            targetSess = findTargetInteractiveSessionId();
+          }
         }
       }
       uint64_t pipeRand = 0;

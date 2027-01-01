@@ -5,11 +5,16 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <sddl.h>
 #include <algorithm>
 #include <cstdio>
 #include <cwctype>
 #include <string>
 #include <vector>
+
+#ifndef LVS_EX_DOUBLEBUFFER
+#define LVS_EX_DOUBLEBUFFER 0x00010000
+#endif
 
 namespace vitrine_ghost_apps {
 
@@ -30,7 +35,7 @@ inline std::wstring getWinDir() {
   return (n > 0 && n < MAX_PATH) ? std::wstring(buf, n) : L"C:\\Windows";
 }
 
-inline bool launchOnGhostDesktop(const std::wstring& cmdLine, const std::wstring& workDir = L"") {
+inline bool launchOnGhostDesktop(const std::wstring& cmdLine, const std::wstring& workDir = L"", bool noWindow = false) {
   std::vector<wchar_t> buf(cmdLine.begin(), cmdLine.end());
   buf.push_back(L'\0');
   std::wstring dir = workDir.empty() ? getSysDir() : workDir;
@@ -38,9 +43,9 @@ inline bool launchOnGhostDesktop(const std::wstring& cmdLine, const std::wstring
   si.cb = sizeof(si);
   si.lpDesktop = const_cast<LPWSTR>(kGhostDeskFull);
   si.dwFlags = STARTF_USESHOWWINDOW;
-  si.wShowWindow = SW_SHOWNORMAL;
+  si.wShowWindow = noWindow ? SW_HIDE : SW_SHOWNORMAL;
   PROCESS_INFORMATION pi{};
-  DWORD flags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP;
+  DWORD flags = (noWindow ? CREATE_NO_WINDOW : CREATE_NEW_CONSOLE) | CREATE_NEW_PROCESS_GROUP;
   BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, flags | CREATE_BREAKAWAY_FROM_JOB, nullptr, dir.c_str(), &si, &pi);
   if (!ok && GetLastError() == ERROR_ACCESS_DENIED) {
     ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, flags, nullptr, dir.c_str(), &si, &pi);
@@ -60,7 +65,16 @@ inline void ensureGhostAnchorRunning(const std::wstring& selfExePath) {
     return;
   }
   std::wstring cmd = L"\"" + selfExePath + L"\" --ghost-anchor";
-  launchOnGhostDesktop(cmd);
+  if (launchOnGhostDesktop(cmd, L"", true)) {
+    for (int i = 0; i < 25; ++i) {
+      HANDLE hWait = OpenMutexW(SYNCHRONIZE, FALSE, kGhostAnchorMutex);
+      if (hWait) {
+        CloseHandle(hWait);
+        return;
+      }
+      Sleep(20);
+    }
+  }
 }
 
 inline void signalGhostClearEvent() {
@@ -72,9 +86,21 @@ inline void signalGhostClearEvent() {
 }
 
 inline int runGhostAnchor() {
-  HANDLE hMutex = CreateMutexW(nullptr, TRUE, kGhostAnchorMutex);
+  PSECURITY_DESCRIPTOR pSd = nullptr;
+  SECURITY_ATTRIBUTES sa{};
+  LPSECURITY_ATTRIBUTES pSa = nullptr;
+  if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &pSd, nullptr) && pSd) {
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = pSd;
+    sa.bInheritHandle = FALSE;
+    pSa = &sa;
+  }
+
+  HANDLE hMutex = CreateMutexW(pSa, TRUE, kGhostAnchorMutex);
   if (!hMutex || GetLastError() == ERROR_ALREADY_EXISTS) {
     if (hMutex) CloseHandle(hMutex);
+    if (pSd) LocalFree(pSd);
     return 0;
   }
   HDESK hDesk = OpenDesktopW(kGhostDeskShort, 0, FALSE, GENERIC_ALL);
@@ -84,7 +110,8 @@ inline int runGhostAnchor() {
   if (hDesk) {
     SetThreadDesktop(hDesk);
   }
-  HANDLE hClear = CreateEventW(nullptr, TRUE, FALSE, kGhostClearEvent);
+  HANDLE hClear = CreateEventW(pSa, TRUE, FALSE, kGhostClearEvent);
+  if (pSd) LocalFree(pSd);
   if (hClear) {
     ResetEvent(hClear);
     WaitForSingleObject(hClear, INFINITE);
@@ -131,6 +158,16 @@ static std::wstring uintToWStr(unsigned long long v) {
     v /= 10;
   }
   return std::wstring(buf + pos + 1, 31 - pos);
+}
+
+inline bool hasGhostAnchorInSession(DWORD sessionId) {
+  std::wstring name = L"Session\\" + uintToWStr(sessionId) + L"\\VitrineGhostAnchorMutex";
+  HANDLE hMutex = OpenMutexW(SYNCHRONIZE, FALSE, name.c_str());
+  if (hMutex) {
+    CloseHandle(hMutex);
+    return true;
+  }
+  return false;
 }
 
 static std::wstring intToWStr(long long v) {
@@ -207,6 +244,7 @@ static void refreshExplorerList(ExplorerState* st, const std::wstring& targetDir
   }
   st->currentDir = dir;
   SetWindowTextW(st->hPath, dir.c_str());
+  SendMessageW(st->hList, WM_SETREDRAW, FALSE, 0);
   SendMessageW(st->hList, LVM_DELETEALLITEMS, 0, 0);
   st->itemNames.clear();
   st->itemIsDir.clear();
@@ -276,6 +314,8 @@ static void refreshExplorerList(ExplorerState* st, const std::wstring& targetDir
     SendMessageW(st->hList, LVM_SETITEMTEXTW, row, reinterpret_cast<LPARAM>(&sub3));
     row++;
   }
+  SendMessageW(st->hList, WM_SETREDRAW, TRUE, 0);
+  InvalidateRect(st->hList, nullptr, FALSE);
   std::wstring statusText = intToWStr(row) + L" item(s)  \x2014  " + dir;
   SetWindowTextW(st->hStatus, statusText.c_str());
 }
@@ -410,7 +450,7 @@ inline int runGhostFileExplorer(const std::wstring& startDir = L"C:\\") {
 
   HWND hwnd = CreateWindowExW(
       0, wc.lpszClassName, L"Vitrine Ghost File Explorer",
-      WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+      WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VISIBLE,
       120, 90, 920, 560, nullptr, nullptr, wc.hInstance, nullptr);
   if (!hwnd) {
     if (st.hFont) DeleteObject(st.hFont);
@@ -420,17 +460,17 @@ inline int runGhostFileExplorer(const std::wstring& startDir = L"C:\\") {
   st.hwnd = hwnd;
   SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
 
-  st.hDrive = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 0, 0, 62, 160, hwnd, reinterpret_cast<HMENU>(101), wc.hInstance, nullptr);
-  st.hUp = CreateWindowExW(0, L"BUTTON", L"Up", WS_CHILD | WS_VISIBLE, 0, 0, 38, 26, hwnd, reinterpret_cast<HMENU>(103), wc.hInstance, nullptr);
-  st.hRefresh = CreateWindowExW(0, L"BUTTON", L"Refresh", WS_CHILD | WS_VISIBLE, 0, 0, 64, 26, hwnd, reinterpret_cast<HMENU>(104), wc.hInstance, nullptr);
-  st.hPath = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 300, 26, hwnd, reinterpret_cast<HMENU>(107), wc.hInstance, nullptr);
-  st.hGo = CreateWindowExW(0, L"BUTTON", L"Go", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 0, 0, 54, 26, hwnd, reinterpret_cast<HMENU>(102), wc.hInstance, nullptr);
-  st.hNewDir = CreateWindowExW(0, L"BUTTON", L"New Folder", WS_CHILD | WS_VISIBLE, 0, 0, 86, 26, hwnd, reinterpret_cast<HMENU>(105), wc.hInstance, nullptr);
-  st.hCmd = CreateWindowExW(0, L"BUTTON", L"CMD Here", WS_CHILD | WS_VISIBLE, 0, 0, 78, 26, hwnd, reinterpret_cast<HMENU>(106), wc.hInstance, nullptr);
-  st.hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 600, 400, hwnd, reinterpret_cast<HMENU>(200), wc.hInstance, nullptr);
-  st.hStatus = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP, 0, 0, 600, 22, hwnd, nullptr, wc.hInstance, nullptr);
+  st.hDrive = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | CBS_DROPDOWNLIST, 0, 0, 62, 160, hwnd, reinterpret_cast<HMENU>(101), wc.hInstance, nullptr);
+  st.hUp = CreateWindowExW(0, L"BUTTON", L"Up", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 38, 26, hwnd, reinterpret_cast<HMENU>(103), wc.hInstance, nullptr);
+  st.hRefresh = CreateWindowExW(0, L"BUTTON", L"Refresh", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 64, 26, hwnd, reinterpret_cast<HMENU>(104), wc.hInstance, nullptr);
+  st.hPath = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | ES_AUTOHSCROLL, 0, 0, 300, 26, hwnd, reinterpret_cast<HMENU>(107), wc.hInstance, nullptr);
+  st.hGo = CreateWindowExW(0, L"BUTTON", L"Go", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | BS_DEFPUSHBUTTON, 0, 0, 54, 26, hwnd, reinterpret_cast<HMENU>(102), wc.hInstance, nullptr);
+  st.hNewDir = CreateWindowExW(0, L"BUTTON", L"New Folder", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 86, 26, hwnd, reinterpret_cast<HMENU>(105), wc.hInstance, nullptr);
+  st.hCmd = CreateWindowExW(0, L"BUTTON", L"CMD Here", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 78, 26, hwnd, reinterpret_cast<HMENU>(106), wc.hInstance, nullptr);
+  st.hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 600, 400, hwnd, reinterpret_cast<HMENU>(200), wc.hInstance, nullptr);
+  st.hStatus = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | SS_LEFTNOWORDWRAP, 0, 0, 600, 22, hwnd, nullptr, wc.hInstance, nullptr);
 
-  SendMessageW(st.hList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+  SendMessageW(st.hList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
   HWND ctrls[] = {st.hDrive, st.hUp, st.hRefresh, st.hPath, st.hGo, st.hNewDir, st.hCmd, st.hList, st.hStatus};
   for (HWND c : ctrls) {
     if (st.hFont) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(st.hFont), TRUE);
@@ -563,7 +603,7 @@ inline int runGhostControlPanel() {
 
   HWND hwnd = CreateWindowExW(
       0, wc.lpszClassName, L"Control Panel (Ghost Session)",
-      WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+      WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VISIBLE,
       160, 120, 760, 480, nullptr, nullptr, wc.hInstance, nullptr);
   if (!hwnd) {
     if (st.hFont) DeleteObject(st.hFont);
@@ -571,9 +611,9 @@ inline int runGhostControlPanel() {
     return 1;
   }
   SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
-  st.hHint = CreateWindowExW(0, L"STATIC", L"Double-click an applet to open it inside this isolated Ghost session:", WS_CHILD | WS_VISIBLE, 8, 8, 740, 22, hwnd, nullptr, wc.hInstance, nullptr);
-  st.hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 8, 34, 740, 400, hwnd, reinterpret_cast<HMENU>(300), wc.hInstance, nullptr);
-  SendMessageW(st.hList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+  st.hHint = CreateWindowExW(0, L"STATIC", L"Double-click an applet to open it inside this isolated Ghost session:", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 8, 8, 740, 22, hwnd, nullptr, wc.hInstance, nullptr);
+  st.hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 8, 34, 740, 400, hwnd, reinterpret_cast<HMENU>(300), wc.hInstance, nullptr);
+  SendMessageW(st.hList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
   if (st.hFont) {
     SendMessageW(st.hHint, WM_SETFONT, reinterpret_cast<WPARAM>(st.hFont), TRUE);
     SendMessageW(st.hList, WM_SETFONT, reinterpret_cast<WPARAM>(st.hFont), TRUE);
@@ -586,6 +626,7 @@ inline int runGhostControlPanel() {
   col.cx = 400; col.pszText = const_cast<LPWSTR>(L"Description"); SendMessageW(st.hList, LVM_INSERTCOLUMNW, 2, reinterpret_cast<LPARAM>(&col));
 
   int count = static_cast<int>(sizeof(kCplEntries) / sizeof(kCplEntries[0]));
+  SendMessageW(st.hList, WM_SETREDRAW, FALSE, 0);
   for (int i = 0; i < count; ++i) {
     LVITEMW item{};
     item.mask = LVIF_TEXT;
@@ -597,6 +638,8 @@ inline int runGhostControlPanel() {
     LVITEMW sub2{}; sub2.iSubItem = 2; sub2.pszText = const_cast<LPWSTR>(kCplEntries[i].desc);
     SendMessageW(st.hList, LVM_SETITEMTEXTW, i, reinterpret_cast<LPARAM>(&sub2));
   }
+  SendMessageW(st.hList, WM_SETREDRAW, TRUE, 0);
+  InvalidateRect(st.hList, nullptr, FALSE);
 
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

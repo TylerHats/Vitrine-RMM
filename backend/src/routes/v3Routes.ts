@@ -3995,7 +3995,17 @@ fi
 
       if (devRow) {
         const parsedReboot = parseStoredRebootSchedule(devRow.reboot_schedule_json);
-        if (parsedReboot && parsedReboot.enabled && devRow.reboot_schedule_next_run_at) {
+        const REBOOT_LOOKAHEAD_MS = 24 * 60 * 60 * 1000;
+        const nextRebootMs = devRow.reboot_schedule_next_run_at
+          ? Date.parse(String(devRow.reboot_schedule_next_run_at))
+          : Number.NaN;
+        if (
+          parsedReboot &&
+          parsedReboot.enabled &&
+          devRow.reboot_schedule_next_run_at &&
+          Number.isFinite(nextRebootMs) &&
+          nextRebootMs <= Date.now() + REBOOT_LOOKAHEAD_MS
+        ) {
           const rebootSummary = formatRebootScheduleSummary(parsedReboot) || 'Recurring reboot';
           const outParts = [rebootSummary, `Next run: ${devRow.reboot_schedule_next_run_at}`];
           if (parsedReboot.skipIfOffline !== false) outParts.push('Skip if offline');
