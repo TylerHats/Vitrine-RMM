@@ -77,6 +77,12 @@ import {
   osvDisabledMessage
 } from '../../services/vulnerability/osv.js';
 import {
+  computeNextRebootRunIso,
+  formatRebootScheduleSummary,
+  normalizeAndValidateRebootSchedule,
+  parseStoredRebootSchedule
+} from '../../services/scheduler/rebootSchedule.js';
+import {
   safeJsonParse,
   buildSafeContentDisposition,
   sanitizeDeviceRowForResponse,
@@ -1008,8 +1014,94 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
       | undefined;
     safeDevice.pending_wol_task_id = activeWolTask?.id || null;
     safeDevice.latest_wol_task = latestWolTask || null;
+    const parsedRebootSched = parseStoredRebootSchedule(device.reboot_schedule_json);
+    safeDevice.reboot_schedule = parsedRebootSched;
+    safeDevice.reboot_schedule_next_run_at = device.reboot_schedule_next_run_at || null;
+    safeDevice.reboot_schedule_last_run_at = device.reboot_schedule_last_run_at || null;
+    safeDevice.reboot_schedule_summary = formatRebootScheduleSummary(parsedRebootSched);
 
     return safeDevice;
+  });
+
+  server.get('/api/devices/:id/reboot-schedule', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+    const row = db
+      .prepare('SELECT reboot_schedule_json, reboot_schedule_next_run_at, reboot_schedule_last_run_at FROM devices WHERE id = ?')
+      .get(id) as
+      | {
+          reboot_schedule_json?: string | null;
+          reboot_schedule_next_run_at?: string | null;
+          reboot_schedule_last_run_at?: string | null;
+        }
+      | undefined;
+    const schedule = parseStoredRebootSchedule(row?.reboot_schedule_json);
+    return {
+      schedule,
+      next_run_at: row?.reboot_schedule_next_run_at || null,
+      last_run_at: row?.reboot_schedule_last_run_at || null,
+      summary: formatRebootScheduleSummary(schedule)
+    };
+  });
+
+  server.put('/api/devices/:id/reboot-schedule', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+    if (!isTechnicianOrAbove(request.auth?.user?.role) && !hasUserPermission(request.auth?.user, 'scripts:run')) {
+      return reply.status(403).send({ error: 'Forbidden: insufficient permissions to update reboot schedules' });
+    }
+
+    const { schedule, error } = normalizeAndValidateRebootSchedule(request.body);
+    if (error) {
+      return reply.status(400).send({ error });
+    }
+
+    const nextRunAt = schedule && schedule.enabled ? computeNextRebootRunIso(schedule, new Date()) : null;
+    const serialized = schedule ? JSON.stringify(schedule) : null;
+    db.prepare(
+      'UPDATE devices SET reboot_schedule_json = ?, reboot_schedule_next_run_at = ? WHERE id = ?'
+    ).run(serialized, nextRunAt, id);
+
+    const dev = access.device as { id: string; hostname: string };
+    const actor = getActorUsername(request);
+    const summary = formatRebootScheduleSummary(schedule);
+    db.prepare(
+      `INSERT INTO audit_logs (id, username, device_id, action, details)
+       VALUES (?, ?, ?, 'Device Reboot Schedule Updated', ?)`
+    ).run(
+      `aud-rbsch-${crypto.randomUUID().slice(0, 8)}`,
+      actor,
+      dev.id,
+      schedule && schedule.enabled
+        ? `Enabled reboot schedule on ${dev.hostname}: ${summary}${nextRunAt ? ` (next: ${nextRunAt})` : ''}`
+        : `Disabled reboot schedule on ${dev.hostname}`
+    );
+
+    const updatedRow = db
+      .prepare(`
+        SELECT d.*, t.name as tenant_name, s.name as site_name
+        FROM devices d
+        LEFT JOIN tenants t ON d.tenant_id = t.id
+        LEFT JOIN sites s ON d.site_id = s.id
+        WHERE d.id = ?
+      `)
+      .get(id) as any;
+    const safeUpdated = sanitizeDeviceRowForResponse(updatedRow);
+    safeUpdated.reboot_schedule = schedule;
+    safeUpdated.reboot_schedule_next_run_at = nextRunAt;
+    safeUpdated.reboot_schedule_last_run_at = updatedRow?.reboot_schedule_last_run_at || null;
+    safeUpdated.reboot_schedule_summary = summary;
+
+    return {
+      success: true,
+      schedule,
+      next_run_at: nextRunAt,
+      last_run_at: updatedRow?.reboot_schedule_last_run_at || null,
+      summary,
+      device: safeUpdated
+    };
   });
 
   server.post('/api/devices/:id/itflow-sync', async (request, reply) => {

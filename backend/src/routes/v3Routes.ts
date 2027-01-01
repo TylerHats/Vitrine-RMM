@@ -1,3 +1,4 @@
+import { formatRebootScheduleSummary, parseStoredRebootSchedule } from '../services/scheduler/rebootSchedule.js';
 import type { FastifyInstance } from 'fastify';
 import { classifyFileTransferError } from '../utils/fileTransferErrors.js';
 import crypto from 'crypto';
@@ -3973,15 +3974,58 @@ fi
       pushTenantSql('d.tenant_id', devWhere, devParams);
       const devRow = db
         .prepare(
-          `SELECT d.id, d.hostname, d.tenant_id, tn.name AS tenant_name
+          `SELECT d.id, d.hostname, d.tenant_id, tn.name AS tenant_name,
+                  d.reboot_schedule_json, d.reboot_schedule_next_run_at, d.reboot_schedule_last_run_at
            FROM devices d
            LEFT JOIN tenants tn ON tn.id = d.tenant_id
            WHERE ${devWhere.join(' AND ')}
            LIMIT 1`
         )
-        .get(...devParams) as { id: string; hostname: string; tenant_id: string | null; tenant_name: string | null } | undefined;
+        .get(...devParams) as
+        | {
+            id: string;
+            hostname: string;
+            tenant_id: string | null;
+            tenant_name: string | null;
+            reboot_schedule_json?: string | null;
+            reboot_schedule_next_run_at?: string | null;
+            reboot_schedule_last_run_at?: string | null;
+          }
+        | undefined;
 
       if (devRow) {
+        const parsedReboot = parseStoredRebootSchedule(devRow.reboot_schedule_json);
+        if (parsedReboot && parsedReboot.enabled && devRow.reboot_schedule_next_run_at) {
+          const rebootSummary = formatRebootScheduleSummary(parsedReboot) || 'Recurring reboot';
+          const outParts = [rebootSummary, `Next run: ${devRow.reboot_schedule_next_run_at}`];
+          if (parsedReboot.skipIfOffline !== false) outParts.push('Skip if offline');
+          if (parsedReboot.onlyIfPendingReboot) outParts.push('Only if reboot pending');
+          if (devRow.reboot_schedule_last_run_at) outParts.push(`Last run: ${devRow.reboot_schedule_last_run_at}`);
+          items.push({
+            id: `sched-reboot-${devRow.id}`,
+            source: 'scheduled_automation',
+            sourceLabel: 'Scheduled Reboot',
+            category: 'scripts',
+            kind: 'scheduled_script',
+            severity: 'info',
+            action: 'Scheduled Reboot',
+            status: 'scheduled',
+            rawStatus: 'scheduled',
+            taskType: 'reboot',
+            schedule: rebootSummary,
+            deviceId: devRow.id,
+            hostname: devRow.hostname || devRow.id,
+            tenantId: devRow.tenant_id || null,
+            tenantName: devRow.tenant_name || null,
+            triggeredBy: 'Scheduler',
+            createdAt: String(devRow.reboot_schedule_next_run_at),
+            startedAt: null,
+            completedAt: null,
+            durationMs: null,
+            output: outParts.join(' • '),
+            exitCode: null
+          });
+        }
         const schedRows = db
           .prepare(
             `SELECT id, name, trigger_type, cron_expression, next_run_at, last_status, created_by, created_at

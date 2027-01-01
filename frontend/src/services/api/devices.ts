@@ -17,7 +17,8 @@ import type {
   DeviceHardwareDetails,
   DeviceQueryRequest,
   DeviceFilterOptions,
-  JitEligibleUser
+  JitEligibleUser,
+  DeviceRebootSchedule
 } from '../../types/index.js';
 import { API_BASE, requestJson, requestBackgroundToolJson, getStoredSessionToken, setStoredSessionToken } from './client.js';
 import { IncrementalSha256 } from './sha256.js';
@@ -2122,6 +2123,25 @@ export async function cancelDeviceTask(
   const cleanTaskId = taskId.startsWith('at-') ? taskId.slice(3) : taskId;
   return requestJson(`/devices/${encodeURIComponent(deviceId)}/agent-tasks/${encodeURIComponent(cleanTaskId)}`, {
     method: 'DELETE',
+    returnErrorPayload: true
+  });
+}
+
+export async function updateDeviceRebootSchedule(
+  id: string,
+  schedule: DeviceRebootSchedule | null
+): Promise<{
+  success: boolean;
+  schedule: DeviceRebootSchedule | null;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  summary: string | null;
+  device?: Device;
+  error?: string;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(id)}/reboot-schedule`, {
+    method: 'PUT',
+    body: JSON.stringify(schedule),
     returnErrorPayload: true
   });
 }

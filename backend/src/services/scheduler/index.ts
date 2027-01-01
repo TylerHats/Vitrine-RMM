@@ -27,6 +27,11 @@ import { addItflowTicketNote, getItflowRuntimeConfig, pullItflowTicketUpdates, s
 import { anchorAuditChainTip } from '../audit/index.js';
 import { sweepExpiredJitElevationGrants } from '../compliance/jitElevation.js';
 import { parseUtcSqlTimestampMs } from '../../utils/time.js';
+import {
+  computeNextRebootRunIso,
+  formatRebootScheduleSummary,
+  parseStoredRebootSchedule
+} from './rebootSchedule.js';
 
 let fastTimer: ReturnType<typeof setInterval> | null = null;
 let conditionTimer: ReturnType<typeof setInterval> | null = null;
@@ -734,6 +739,13 @@ export async function runMaintenanceAndLifecycleTick(options?: {
     }
   } catch {}
 
+  // 6b. Execute Per-Device Recurring Reboot Schedules
+  try {
+    automationsTriggered += processScheduledDeviceReboots(now);
+  } catch (err) {
+    console.error('[Scheduler] Scheduled device reboot sweep failed:', err);
+  }
+
   // 7. Execute Scheduled Endpoint Backup Policies (`backup_policies`) with cron catchup
   try {
     const bPolicies = db.prepare('SELECT * FROM backup_policies WHERE enabled = 1').all() as Array<any>;
@@ -1116,6 +1128,121 @@ export async function runSelfHealingWatchdogSweep(): Promise<void> {
       }
     }
   } catch {}
+}
+
+export function processScheduledDeviceReboots(now: Date = new Date()): number {
+  const nowIso = now.toISOString();
+  const dueDevices = db
+    .prepare(
+      `SELECT id, hostname, os_type, tenant_id, status, pending_reboot,
+              reboot_schedule_json, reboot_schedule_next_run_at, reboot_schedule_last_run_at
+       FROM devices
+       WHERE COALESCE(lifecycle_state, 'active') = 'active'
+         AND reboot_schedule_json IS NOT NULL
+         AND reboot_schedule_next_run_at IS NOT NULL
+         AND datetime(reboot_schedule_next_run_at) <= datetime(?)`
+    )
+    .all(nowIso) as Array<{
+    id: string;
+    hostname: string;
+    os_type?: string | null;
+    tenant_id?: string | null;
+    status?: string | null;
+    pending_reboot?: number | null;
+    reboot_schedule_json?: string | null;
+    reboot_schedule_next_run_at?: string | null;
+    reboot_schedule_last_run_at?: string | null;
+  }>;
+
+  let dispatchedCount = 0;
+  for (const dev of dueDevices) {
+    const schedule = parseStoredRebootSchedule(dev.reboot_schedule_json);
+    if (!schedule || !schedule.enabled) {
+      db.prepare('UPDATE devices SET reboot_schedule_next_run_at = NULL WHERE id = ?').run(dev.id);
+      continue;
+    }
+
+    if (dev.reboot_schedule_last_run_at) {
+      const lastMs = parseUtcSqlTimestampMs(dev.reboot_schedule_last_run_at);
+      if (!Number.isNaN(lastMs) && now.getTime() - lastMs < 55_000) {
+        continue;
+      }
+    }
+
+    const nextRunIso = computeNextRebootRunIso(schedule, now);
+    db.prepare(
+      'UPDATE devices SET reboot_schedule_last_run_at = ?, reboot_schedule_next_run_at = ? WHERE id = ?'
+    ).run(nowIso, nextRunIso, dev.id);
+
+    const summary = formatRebootScheduleSummary(schedule) || schedule.frequency;
+
+    if (schedule.onlyIfPendingReboot && !dev.pending_reboot) {
+      try {
+        db.prepare(
+          `INSERT INTO audit_logs (id, username, device_id, action, details)
+           VALUES (?, 'scheduler', ?, 'Scheduled Reboot Skipped', ?)`
+        ).run(
+          `aud-rbsk-${crypto.randomUUID().slice(0, 8)}`,
+          dev.id,
+          `Skipped scheduled reboot on ${dev.hostname} (${summary}): no reboot pending.`
+        );
+      } catch {}
+      continue;
+    }
+
+    if (schedule.skipIfOffline !== false && dev.status !== 'online') {
+      try {
+        db.prepare(
+          `INSERT INTO audit_logs (id, username, device_id, action, details)
+           VALUES (?, 'scheduler', ?, 'Scheduled Reboot Skipped', ?)`
+        ).run(
+          `aud-rbsk-${crypto.randomUUID().slice(0, 8)}`,
+          dev.id,
+          `Skipped scheduled reboot on ${dev.hostname} (${summary}): device is offline.`
+        );
+      } catch {}
+      continue;
+    }
+
+    const isWin = String(dev.os_type || 'windows').toLowerCase() === 'windows';
+    const powerCmd = isWin ? 'shutdown.exe /r /t 5 /f' : 'shutdown -r now';
+    const taskId = `task-pwr-${crypto.randomUUID().slice(0, 10)}`;
+    const payloadJson = JSON.stringify({
+      name: 'Scheduled Reboot',
+      shell: isWin ? 'powershell' : 'bash',
+      language: isWin ? 'powershell' : 'bash',
+      code: powerCmd,
+      runAs: 'system',
+      action: 'reboot',
+      scheduleSummary: summary
+    });
+
+    db.prepare(
+      `INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, status, created_by)
+       VALUES (?, ?, ?, 'script', ?, 'queued', 'scheduler')`
+    ).run(taskId, dev.id, dev.tenant_id || null, payloadJson);
+
+    const dispatched = agentSocketHub.dispatchTaskIfConnected(dev.id, {
+      id: taskId,
+      task_type: 'script',
+      payload_json: payloadJson
+    });
+
+    try {
+      db.prepare(
+        `INSERT INTO audit_logs (id, username, device_id, action, details)
+         VALUES (?, 'scheduler', ?, 'Scheduled Reboot Dispatched', ?)`
+      ).run(
+        `aud-rbd-${crypto.randomUUID().slice(0, 8)}`,
+        dev.id,
+        `${dispatched ? 'Dispatched' : 'Queued'} scheduled reboot on ${dev.hostname} (${summary})${nextRunIso ? `; next run ${nextRunIso}` : ''}.`
+      );
+    } catch {}
+
+    dispatchedCount++;
+  }
+
+  return dispatchedCount;
 }
 
 export function startScheduler(): void {

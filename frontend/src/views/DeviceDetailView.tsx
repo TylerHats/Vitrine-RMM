@@ -17,6 +17,7 @@ import type {
   DeviceHardwareDetails,
   DeviceItflowStatus,
   DeviceNote,
+  DeviceRebootSchedule,
   DeviceRelayAssignments,
   DocumentationArticle,
   HardwareHistoryItem,
@@ -90,6 +91,7 @@ import {
   uninstallDeviceSoftware,
   updateDeviceRole,
   updateDeviceSite,
+  updateDeviceRebootSchedule,
   fetchTenants,
   updateManualWarranty,
   upgradeDeviceSoftware,
@@ -396,6 +398,31 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   const availableSites = device.tenant_id && availableSitesByTenant.tenantId === device.tenant_id ? availableSitesByTenant.sites : [];
   const [savingSite, setSavingSite] = useState(false);
   const [siteRoleNotice, setSiteRoleNotice] = useState<string | null>(null);
+  const [rebootScheduleOverride, setRebootScheduleOverride] = useState<{
+    deviceId: string;
+    schedule: DeviceRebootSchedule | null;
+    nextRunAt: string | null;
+    lastRunAt: string | null;
+    summary: string | null;
+  } | null>(null);
+  const [savingRebootSchedule, setSavingRebootSchedule] = useState(false);
+  const [rebootScheduleNotice, setRebootScheduleNotice] = useState<string | null>(null);
+  const currentRebootSchedule =
+    rebootScheduleOverride?.deviceId === device.id
+      ? rebootScheduleOverride.schedule
+      : (device.reboot_schedule ?? null);
+  const currentRebootNextRunAt =
+    rebootScheduleOverride?.deviceId === device.id
+      ? rebootScheduleOverride.nextRunAt
+      : (device.reboot_schedule_next_run_at ?? null);
+  const currentRebootLastRunAt =
+    rebootScheduleOverride?.deviceId === device.id
+      ? rebootScheduleOverride.lastRunAt
+      : (device.reboot_schedule_last_run_at ?? null);
+  const currentRebootSummary =
+    rebootScheduleOverride?.deviceId === device.id
+      ? rebootScheduleOverride.summary
+      : (device.reboot_schedule_summary ?? null);
 
   useEffect(() => {
     let cancelled = false;
@@ -1042,6 +1069,36 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
       setSiteRoleNotice('⚠ Failed to update client site assignment.');
     } finally {
       setSavingSite(false);
+    }
+  };
+
+  const handleSaveRebootSchedule = async (schedule: DeviceRebootSchedule) => {
+    if (savingRebootSchedule) return;
+    setSavingRebootSchedule(true);
+    setRebootScheduleNotice(null);
+    try {
+      const res = await updateDeviceRebootSchedule(device.id, schedule);
+      if (res.success) {
+        setRebootScheduleOverride({
+          deviceId: device.id,
+          schedule: res.schedule,
+          nextRunAt: res.next_run_at,
+          lastRunAt: res.last_run_at,
+          summary: res.summary
+        });
+        setRebootScheduleNotice(
+          res.schedule?.enabled
+            ? `✓ Reboot schedule saved${res.next_run_at ? ` (next: ${new Date(res.next_run_at).toLocaleString()})` : ''}.`
+            : '✓ Scheduled reboot disabled.'
+        );
+        onRefreshFleetRef.current?.();
+      } else {
+        setRebootScheduleNotice(`⚠ ${res.error || 'Failed to save reboot schedule.'}`);
+      }
+    } catch (err: unknown) {
+      setRebootScheduleNotice(`⚠ ${getErrorMessage(err, 'Failed to save reboot schedule.')}`);
+    } finally {
+      setSavingRebootSchedule(false);
     }
   };
 
@@ -2624,6 +2681,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
 
         {activeTab === 'attributes' && (
           <AttributesTab
+            deviceId={device.id}
             customFields={customFields}
             fieldValues={fieldValues}
             onChangeFieldValue={(fieldId, value) =>
@@ -2645,6 +2703,13 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
             savingSite={savingSite}
             onSiteChange={handleSiteChange}
             siteRoleNotice={siteRoleNotice}
+            rebootSchedule={currentRebootSchedule}
+            rebootScheduleNextRunAt={currentRebootNextRunAt}
+            rebootScheduleLastRunAt={currentRebootLastRunAt}
+            rebootScheduleSummary={currentRebootSummary}
+            savingRebootSchedule={savingRebootSchedule}
+            rebootScheduleNotice={rebootScheduleNotice}
+            onSaveRebootSchedule={handleSaveRebootSchedule}
           />
         )}
 

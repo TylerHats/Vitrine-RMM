@@ -1,3 +1,30 @@
+export type RebootFrequency =
+  | 'daily'
+  | 'weekly'
+  | 'biweekly'
+  | 'monthly'
+  | 'quarterly'
+  | 'semiannual'
+  | 'annually';
+
+export type MonthlyMode = 'day_of_month' | 'nth_weekday';
+
+export interface DeviceRebootSchedule {
+  enabled: boolean;
+  frequency: RebootFrequency;
+  time: string;
+  timezone: string;
+  dayOfWeek?: number;
+  anchorDate?: string;
+  monthlyMode?: MonthlyMode;
+  dayOfMonth?: number;
+  nthWeek?: number;
+  nthWeekday?: number;
+  monthOfYear?: number;
+  skipIfOffline?: boolean;
+  onlyIfPendingReboot?: boolean;
+}
+
 export interface Device {
   id: string;
   mesh_node_id: string;
@@ -50,6 +77,10 @@ export interface Device {
   edr_name: string;
   edr_status: string;
   pending_reboot: number;
+  reboot_schedule?: DeviceRebootSchedule | null;
+  reboot_schedule_next_run_at?: string | null;
+  reboot_schedule_last_run_at?: string | null;
+  reboot_schedule_summary?: string | null;
   quarantined: number;
   intel_amt_enabled: number;
   intel_amt_reachable?: number;

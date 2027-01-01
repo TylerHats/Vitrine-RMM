@@ -1482,6 +1482,9 @@ export function runDatabaseMigrations() {
   safeAddColumn('devices', "companion_version TEXT NOT NULL DEFAULT '3.7.0'");
   safeAddColumn('devices', 'logged_in_user TEXT');
   safeAddColumn('devices', 'reboot_required INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('devices', 'reboot_schedule_json TEXT');
+  safeAddColumn('devices', 'reboot_schedule_next_run_at TEXT');
+  safeAddColumn('devices', 'reboot_schedule_last_run_at TEXT');
   safeAddColumn('devices', 'uptime_seconds INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', 'device_role_manual INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', "public_ip TEXT NOT NULL DEFAULT ''");
